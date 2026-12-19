@@ -10073,6 +10073,13 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     warn: { label: "存在警告", tone: "warn" },
     error: { label: "需要处理", tone: "error" }
   };
+  var CONCURRENCY_POOL_ORDER = ["codex_bridge", "codex_exec", "antigravity", "global_worker"];
+  var CONCURRENCY_POOL_LABELS = {
+    codex_bridge: "Codex Bridge",
+    codex_exec: "Codex Exec",
+    antigravity: "Antigravity",
+    global_worker: "全局 Worker"
+  };
   function createHealth({
     net: net2,
     i18n: i18n2 = null,
@@ -10307,6 +10314,151 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         ...alerts
       );
     }
+    function renderAidenGatewayCard() {
+      const aiden = health2?.aiden_gateway && typeof health2.aiden_gateway === "object" ? health2.aiden_gateway : {};
+      const configured = Boolean(aiden.configured);
+      const online = Boolean(aiden.online);
+      const availableModels = Array.isArray(aiden.available_models) ? aiden.available_models : [];
+      const cooldownEntries = aiden.cooldowns && typeof aiden.cooldowns === "object" ? Object.entries(aiden.cooldowns) : [];
+      const aiden61Ready = Boolean(aiden.aiden_61_ready);
+      const lastError = typeof aiden.last_ensure_error === "string" ? aiden.last_ensure_error.trim() : "";
+      const offline = configured && (!online || !aiden61Ready && availableModels.length === 0);
+      let statusLabel = "未配置";
+      let statusTone = "muted";
+      if (configured) {
+        if (offline) {
+          statusLabel = "已离线";
+          statusTone = "warn";
+        } else if (aiden61Ready) {
+          statusLabel = "在线";
+          statusTone = "ok";
+        } else {
+          statusLabel = "部分受限";
+          statusTone = "warn";
+        }
+      }
+      const card = el(
+        doc2,
+        "div",
+        {
+          className: offline ? "cn-card cn-card-highlight" : "cn-card",
+          dataset: { healthChannel: "aiden_gateway" }
+        },
+        el(
+          doc2,
+          "div",
+          { className: "cn-card-head" },
+          el(
+            doc2,
+            "div",
+            { className: "cn-card-title-group" },
+            el(doc2, "h4", { className: "cn-card-title", text: "Aiden 轻快网关" }),
+            badge(doc2, statusLabel, statusTone)
+          )
+        )
+      );
+      if (!configured) {
+        card.append(el(doc2, "p", { className: "cn-muted", text: "未配置 Aiden 本地网关（默认使用官方模型通道）。" }));
+        return card;
+      }
+      card.append(
+        el(
+          doc2,
+          "div",
+          { className: "cn-kv-line" },
+          el(doc2, "span", { className: "cn-kv-label", text: "模型状态：" }),
+          el(doc2, "span", {
+            className: "cn-kv-value",
+            text: `可用模型 ${availableModels.length} 个 · 冷却中 ${cooldownEntries.length} 个`
+          }),
+          aiden.base_url ? el(doc2, "span", { className: "cn-kv-hint", text: `（${aiden.base_url}）` }) : null
+        )
+      );
+      if (cooldownEntries.length) {
+        const pills = el(doc2, "div", { className: "cn-pill-row" });
+        for (const [modelName, info] of cooldownEntries.slice(0, 4)) {
+          const secs = Number(info?.remaining_secs);
+          const label = Number.isFinite(secs) && secs > 0 ? `${modelName} (${Math.ceil(secs)}s)` : modelName;
+          pills.append(badge(doc2, label, "warn"));
+        }
+        card.append(pills);
+      }
+      if (offline) {
+        const msg = lastError ? `轻快通道已离线，编排轻任务已退回官方模型（${lastError}）` : "轻快通道已离线，编排轻任务已退回官方模型";
+        card.append(noticeBox(doc2, msg, "warn"));
+      } else if (lastError && !aiden61Ready) {
+        card.append(noticeBox(doc2, lastError, "warn"));
+      }
+      return card;
+    }
+    function renderConcurrencySection() {
+      const pools = health2?.concurrency;
+      if (!pools || typeof pools !== "object") return null;
+      const poolKeys = [
+        ...CONCURRENCY_POOL_ORDER.filter((k) => pools[k] && typeof pools[k] === "object"),
+        ...Object.keys(pools).filter((k) => !CONCURRENCY_POOL_ORDER.includes(k) && pools[k] && typeof pools[k] === "object")
+      ];
+      if (!poolKeys.length) return null;
+      let totalActive = 0;
+      let totalQueued = 0;
+      let totalTimeouts = 0;
+      for (const key of poolKeys) {
+        const st = pools[key];
+        totalActive += Number(st.active_total) || 0;
+        totalQueued += Number(st.queued) || 0;
+        totalTimeouts += Number(st.total_timeouts) || 0;
+      }
+      const headBadges = [
+        badge(doc2, `活跃 ${totalActive}`, totalActive > 0 ? "info" : "muted"),
+        badge(doc2, `排队 ${totalQueued}`, totalQueued > 0 ? "warn" : "muted")
+      ];
+      if (totalTimeouts > 0) {
+        headBadges.push(badge(doc2, `超时 ${totalTimeouts}`, "warn"));
+      }
+      const grid = el(doc2, "div", { className: "cn-kv-grid" });
+      for (const key of poolKeys) {
+        const st = pools[key];
+        const activeTotal = Number(st.active_total) || 0;
+        const limitTotal = Number(st.limit_total) || 0;
+        const queued = Number(st.queued) || 0;
+        const acquired = Number(st.total_acquired) || 0;
+        const maxWaitMs = Number(st.max_wait_ms) || 0;
+        const timeouts = Number(st.total_timeouts) || 0;
+        const hintParts = [];
+        if (acquired > 0) hintParts.push(`累计 ${acquired} 次`);
+        if (maxWaitMs > 0) hintParts.push(`峰值等待 ${Math.round(maxWaitMs)}ms`);
+        if (timeouts > 0) hintParts.push(`超时 ${timeouts} 次`);
+        grid.append(
+          el(
+            doc2,
+            "div",
+            { className: "cn-kv-line", dataset: { concurrencyPool: key } },
+            el(doc2, "span", { className: "cn-kv-label", text: `${CONCURRENCY_POOL_LABELS[key] || key}：` }),
+            badge(doc2, `活跃 ${activeTotal}/${limitTotal}`, activeTotal > 0 ? "info" : "muted"),
+            badge(doc2, `排队 ${queued}`, queued > 0 ? "warn" : "muted"),
+            hintParts.length ? el(doc2, "span", { className: "cn-kv-hint", text: hintParts.join(" · ") }) : null
+          )
+        );
+      }
+      return el(
+        doc2,
+        "div",
+        { className: "cn-card", dataset: { section: "concurrency-lanes" } },
+        el(
+          doc2,
+          "div",
+          { className: "cn-card-head" },
+          el(
+            doc2,
+            "div",
+            { className: "cn-card-title-group" },
+            el(doc2, "h4", { className: "cn-card-title", text: "并发槽位概览" }),
+            ...headBadges
+          )
+        ),
+        grid
+      );
+    }
     function renderChannelsSection() {
       const remote = health2?.remote || {};
       const feishu = health2?.feishu || {};
@@ -10399,7 +10551,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
             )
           ),
           feishu.last_error ? noticeBox(doc2, feishu.last_error, "error") : feishu.reason ? el(doc2, "p", { className: "cn-muted", text: feishu.reason }) : null
-        )
+        ),
+        renderAidenGatewayCard()
       );
     }
     function renderHookDiagnostics() {
@@ -10522,6 +10675,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         if (row) bodyEl.append(row);
       }
       bodyEl.append(renderChannelsSection());
+      const concurrencyCard = renderConcurrencySection();
+      if (concurrencyCard) bodyEl.append(concurrencyCard);
       bodyEl.append(renderHookDiagnostics());
     }
     function buildModal() {
@@ -23451,7 +23606,7 @@ function quotaShortWindow(minutes,win=null){
   return minutes+'m'
 }
 
-function updateQuotaSummaryPill(host,windows,fallbackText=''){
+function updateQuotaSummaryPill(host,windows,fallbackText='',opts=null){
   const pill=$('quota-pill-'+host),winEl=$('quota-pill-'+host+'-win'),valEl=$('quota-pill-'+host+'-val');
   if(!pill||!valEl)return;
   const label=host==='claude'?'Claude':host==='antigravity'?'Antigravity':host==='aiden_neon'?'Gemini Neon (Aiden)':'Codex';
@@ -23471,11 +23626,12 @@ function updateQuotaSummaryPill(host,windows,fallbackText=''){
     pill.title=label+'：'+summary+(precise?'（无周额度限制）':'');
     return
   }
-  pill.className='quota-pill unavailable';
+  const offline=opts?.offline===true;
+  pill.className='quota-pill '+(offline?'low is-offline':'unavailable');
   if(winEl)winEl.textContent='';
-  valEl.textContent=fallbackText||'--';
-  pill.title=action;
-  pill.setAttribute?.('aria-label',action);
+  valEl.textContent=fallbackText||(offline?'离线':'--');
+  pill.title=offline&&opts?.offlineTitle?opts.offlineTitle:action;
+  pill.setAttribute?.('aria-label',offline&&opts?.offlineTitle?(action+'，'+opts.offlineTitle):action);
   globalThis.Tatai?.quotaUsage?.updateLimit(host,valEl.textContent)
 }
 
@@ -23586,10 +23742,14 @@ async function loadAidenUsage(force=false){
       syncQuotaVisibility();
       return
     }
-    updateQuotaSummaryPill('aiden_neon',null,'--');
+    const offline=Boolean(data.gatewayOffline);
+    updateQuotaSummaryPill('aiden_neon',null,offline?'离线':'--',offline?{
+      offline:true,
+      offlineTitle:'Aiden 本地网关已离线，轻快通道暂不可用',
+    }:null);
     const hint=Object.assign(document.createElement('span'),{
       className:'quota-unavailable',
-      textContent:data.gatewayOffline?'Aiden 本地网关未启动':'暂时无法读取配额',
+      textContent:offline?'Aiden 本地网关未启动':'暂时无法读取配额',
     });
     const sync=document.createElement('button');
     sync.type='button';
@@ -25702,6 +25862,57 @@ function appendTeamEffortBadge(head, meta) {
   head.append(badge);
 }
 
+function appendTeamAidenFallbackBadge(head, meta) {
+  if (!head || !meta) return;
+  const reason = typeof meta.aiden_unavailable_reason === 'string' ? meta.aiden_unavailable_reason.trim() : '';
+  const fromModel = typeof meta.aiden_fallback_from === 'string' ? meta.aiden_fallback_from.trim() : '';
+  if (!reason && !fromModel) return;
+  const tag = document.createElement('span');
+  tag.className = 'msg-team-model-tag is-aiden-fallback';
+  tag.dataset.teamTag = 'aiden-fallback';
+  tag.textContent = '退回官方';
+  const tipParts = [
+    fromModel
+      ? `原轻快模型 ${fromModel} 不可用，已自动退回官方模型${meta.model ? `（${meta.model}）` : ''}`
+      : 'Aiden 轻快通道不可用，已自动退回官方模型',
+    reason ? `原因：${reason}` : '',
+  ].filter(Boolean);
+  tag.title = tipParts.join(' · ');
+  head.append(tag);
+}
+
+function appendTeamEffortAdjustBadges(head, meta) {
+  if (!head || !meta) return;
+  const clampedFrom = typeof meta.effort_clamped_from === 'string' ? meta.effort_clamped_from.trim() : '';
+  if (clampedFrom) {
+    const currentRaw = String(meta.effective_effort || meta.effort || meta.effort_override || '').trim();
+    const fromLabel = TEAM_EFFORT_LABELS[clampedFrom] || clampedFrom;
+    const toLabel = TEAM_EFFORT_LABELS[currentRaw] || currentRaw || '当前档';
+    const reason = typeof meta.effort_clamp_reason === 'string' ? meta.effort_clamp_reason.trim() : '';
+    const tag = document.createElement('span');
+    tag.className = 'msg-team-model-tag is-effort-clamped';
+    tag.dataset.teamTag = 'effort-clamped';
+    tag.textContent = '智能调档';
+    tag.title = [
+      `已透明将思考深度从「${fromLabel}」调至「${toLabel}」`,
+      reason ? `原因：${reason}` : '',
+    ].filter(Boolean).join(' · ');
+    head.append(tag);
+  }
+  if (meta.rework_effort_escalated === true) {
+    const currentRaw = String(meta.effective_effort || meta.effort || meta.effort_override || '').trim();
+    const toLabel = TEAM_EFFORT_LABELS[currentRaw] || currentRaw;
+    const tag = document.createElement('span');
+    tag.className = 'msg-team-effort-tag is-rework-escalated';
+    tag.dataset.teamTag = 'rework-escalated';
+    tag.textContent = '返工升档';
+    tag.title = toLabel
+      ? `返工步骤已自动提升思考深度至「${toLabel}」`
+      : '返工步骤已自动提升思考深度';
+    head.append(tag);
+  }
+}
+
 const TEAM_VERIFY_LABELS = {
   none: {
     label: '免测',
@@ -26775,7 +26986,9 @@ function decorateTeamAssistantHead(head, label, item, process) {
     mtag.textContent = hostModelText;
     head.append(mtag);
   }
+  appendTeamAidenFallbackBadge(head, tm);
   appendTeamEffortBadge(head, tm);
+  appendTeamEffortAdjustBadges(head, tm);
   appendTeamVerifyBadge(head, tm);
   appendTeamSliceBadge(head, tm);
   appendTeamRotatedBadge(head, tm);
@@ -28890,6 +29103,35 @@ function renderTeamAcceptanceBar(task) {
   keepBottomAfterTeamBarChange(bar, previousHidden, previousHeight);
 }
 
+const TEAM_AIDEN_CHANNEL_LABELS = {
+  aiden_codex: 'Aiden Codex (6.1)',
+  aiden_gemini: 'Aiden Gemini',
+};
+
+function formatTeamAidenDegradedInfo(team) {
+  const channels = Array.isArray(team?.aiden_degraded_channels)
+    ? team.aiden_degraded_channels.map((c) => String(c || '').trim()).filter(Boolean)
+    : [];
+  if (!channels.length) return null;
+  const models = Array.isArray(team?.aiden_degraded_models)
+    ? team.aiden_degraded_models.map((m) => String(m || '').trim()).filter(Boolean)
+    : [];
+  const reason = typeof team?.aiden_degraded_reason === 'string' ? team.aiden_degraded_reason.trim() : '';
+  const channelLabels = channels.map((c) => TEAM_AIDEN_CHANNEL_LABELS[c] || c);
+  const tipParts = [
+    `本会话以下轻快通道已降级并退回官方模型：${channelLabels.join('、')}`,
+    models.length ? `受影响模型：${models.join('、')}` : '',
+    reason ? `原因：${reason}` : '',
+  ].filter(Boolean);
+  return {
+    channels,
+    models,
+    reason,
+    label: 'Aiden 轻快通道离线 · 已退回官方',
+    title: tipParts.join(' · '),
+  };
+}
+
 function renderTeamFlowBar(task) {
   if (!task) renderTeamGateRulingBar(null);
   renderTeamAcceptanceBar(task);
@@ -28968,6 +29210,10 @@ function renderTeamFlowBar(task) {
       r.brief,
     ]))
     : '';
+  const aidenDegraded = formatTeamAidenDegradedInfo(task.team);
+  const aidenDegradedKey = aidenDegraded
+    ? JSON.stringify([aidenDegraded.channels, aidenDegraded.models, aidenDegraded.reason])
+    : '';
   const renderKey = JSON.stringify([
     sid,
     collapsed,
@@ -28980,6 +29226,7 @@ function renderTeamFlowBar(task) {
     model.totalDurationMs,
     model.gate?.status,
     model.gate?.label,
+    aidenDegradedKey,
     activeRolesKey,
     nodesKey,
     summaryKey,
@@ -29075,6 +29322,14 @@ function renderTeamFlowBar(task) {
     rev.className = 'team-flow-chip is-revise';
     rev.textContent = `返修 ${model.revisionCount} 次`;
     right.append(rev);
+  }
+  if (aidenDegraded) {
+    const degChip = document.createElement('span');
+    degChip.className = 'team-flow-chip is-revise is-aiden-degraded';
+    degChip.dataset.aidenDegraded = aidenDegraded.channels.join(',');
+    degChip.textContent = aidenDegraded.label;
+    degChip.title = aidenDegraded.title;
+    right.append(degChip);
   }
   const toggleBtn = document.createElement('button');
   toggleBtn.type = 'button';
@@ -38518,7 +38773,7 @@ function isTeamOrchestrationDiagnostic(item){
   if(protectedDiagnosticKinds.has(kind)||protectedDiagnosticKinds.has(item?.kind)||protectedDiagnosticKinds.has(meta?.event))return false;
   return item?.role!=='user'&&(
     ['hook_policy_diagnostic','readonly_host_failover'].includes(meta?.event)||
-    ['aiden_model_fallback','aiden_gemini_fallback','quota_fallback'].includes(kind));
+    ['aiden_model_fallback','aiden_gemini_fallback','aiden_codex_preflight_fallback','quota_fallback'].includes(kind));
 }
 
 function acceptedOutboxWasSuperseded(id,item,messages){

@@ -386,7 +386,7 @@ function quotaShortWindow(minutes,win=null){
   return minutes+'m'
 }
 
-function updateQuotaSummaryPill(host,windows,fallbackText=''){
+function updateQuotaSummaryPill(host,windows,fallbackText='',opts=null){
   const pill=$('quota-pill-'+host),winEl=$('quota-pill-'+host+'-win'),valEl=$('quota-pill-'+host+'-val');
   if(!pill||!valEl)return;
   const label=host==='claude'?'Claude':host==='antigravity'?'Antigravity':host==='aiden_neon'?'Gemini Neon (Aiden)':'Codex';
@@ -406,11 +406,12 @@ function updateQuotaSummaryPill(host,windows,fallbackText=''){
     pill.title=label+'：'+summary+(precise?'（无周额度限制）':'');
     return
   }
-  pill.className='quota-pill unavailable';
+  const offline=opts?.offline===true;
+  pill.className='quota-pill '+(offline?'low is-offline':'unavailable');
   if(winEl)winEl.textContent='';
-  valEl.textContent=fallbackText||'--';
-  pill.title=action;
-  pill.setAttribute?.('aria-label',action);
+  valEl.textContent=fallbackText||(offline?'离线':'--');
+  pill.title=offline&&opts?.offlineTitle?opts.offlineTitle:action;
+  pill.setAttribute?.('aria-label',offline&&opts?.offlineTitle?(action+'，'+opts.offlineTitle):action);
   globalThis.Tatai?.quotaUsage?.updateLimit(host,valEl.textContent)
 }
 
@@ -521,10 +522,14 @@ async function loadAidenUsage(force=false){
       syncQuotaVisibility();
       return
     }
-    updateQuotaSummaryPill('aiden_neon',null,'--');
+    const offline=Boolean(data.gatewayOffline);
+    updateQuotaSummaryPill('aiden_neon',null,offline?'离线':'--',offline?{
+      offline:true,
+      offlineTitle:'Aiden 本地网关已离线，轻快通道暂不可用',
+    }:null);
     const hint=Object.assign(document.createElement('span'),{
       className:'quota-unavailable',
-      textContent:data.gatewayOffline?'Aiden 本地网关未启动':'暂时无法读取配额',
+      textContent:offline?'Aiden 本地网关未启动':'暂时无法读取配额',
     });
     const sync=document.createElement('button');
     sync.type='button';

@@ -289,6 +289,9 @@ async function socketIsOccupied() {
 }
 
 let ownedInode = null;
+const STANDBY_MAX_PROBE_FAILURES = 3;
+let standbyProbeFailures = 0;
+let stdinClosed = false;
 async function claimRelaySocket() {
   // MCP servers may be started for several tasks. One serves the board while
   // the others stay ready to take over if that task's process closes.
@@ -304,6 +307,7 @@ async function claimRelaySocket() {
           await shutdown(); return;
         }
         appSeen = true;
+        standbyProbeFailures = 0;
         await new Promise((resolve, reject) => {
           server.once('error', reject);
           server.listen(relaySocket, () => {
@@ -315,6 +319,10 @@ async function claimRelaySocket() {
         ownedInode = fs.statSync(relaySocket).ino;
         console.error(`Codex board relay ready: ${relaySocket}`);
         return;
+      }
+      if (!appSeen && (await probeSocket(appPipe)).ready) {
+        appSeen = true;
+        standbyProbeFailures = 0;
       }
     } catch (error) {
       console.error(`Codex board relay waiting: ${error.message}`);
@@ -339,10 +347,35 @@ process.on('SIGINT', shutdown);
 process.on('SIGHUP', shutdown);
 let monitorBusy = false;
 setInterval(async () => {
-  if (monitorBusy || stopping || (!appSeen && Date.now() < startupDeadline)) return;
+  if (monitorBusy || stopping) return;
+  if (stdinClosed || process.stdin.destroyed || process.stdin.readableEnded) {
+    await shutdown();
+    return;
+  }
   monitorBusy = true;
-  try { if (!fs.existsSync(appPipe) || (ownedInode != null && !(await probeSocket(appPipe)).ready)) await shutdown(); }
-  finally { monitorBusy = false; }
+  try {
+    if (!fs.existsSync(appPipe)) {
+      if (appSeen || Date.now() >= startupDeadline) await shutdown();
+      return;
+    }
+    const probe = await probeSocket(appPipe);
+    if (probe.ready) {
+      appSeen = true;
+      standbyProbeFailures = 0;
+      return;
+    }
+    if (!appSeen && Date.now() < startupDeadline) return;
+    if (ownedInode != null) {
+      await shutdown();
+      return;
+    }
+    standbyProbeFailures += 1;
+    if (standbyProbeFailures >= STANDBY_MAX_PROBE_FAILURES) {
+      await shutdown();
+    }
+  } finally {
+    monitorBusy = false;
+  }
 }, 1000).unref();
 void claimRelaySocket();
 process.on('exit', () => {
@@ -352,8 +385,15 @@ process.on('exit', () => {
 });
 
 // Minimal MCP server so Codex App owns this process for its lifetime.
+const onStdinClosed = () => {
+  stdinClosed = true;
+  void shutdown();
+};
 const input = readline.createInterface({ input: process.stdin });
-input.on('close', shutdown);
+input.on('close', onStdinClosed);
+process.stdin.on('end', onStdinClosed);
+process.stdin.on('close', onStdinClosed);
+process.stdin.on('error', onStdinClosed);
 input.on('line', async line => {
   let request;
   try { request = JSON.parse(line); } catch { return; }

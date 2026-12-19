@@ -2613,12 +2613,13 @@ def _get_session_aiden_degradation(root_sid):
     return channels, models
 
 
-def _mark_session_aiden_degraded(root_sid, *, channel=None, model=None, at=None):
+def _mark_session_aiden_degraded(root_sid, *, channel=None, model=None, reason=None, at=None):
     """Record Aiden gateway degradation and timestamp for `root_sid` until passive recovery unlocks it on a new turn."""
     if not root_sid or (not channel and not model):
         return
     clean_ch = str(channel).strip().lower() if isinstance(channel, str) and channel.strip() else None
     clean_model = str(model).strip().lower() if isinstance(model, str) and model.strip() else None
+    clean_reason = ' '.join(str(reason).split())[:160].strip() if isinstance(reason, str) and reason.strip() else None
     if not clean_ch and not clean_model:
         return
     ts = float(time.time() if at is None else at)
@@ -2640,6 +2641,8 @@ def _mark_session_aiden_degraded(root_sid, *, channel=None, model=None, at=None)
                 if ts > model_at.get(clean_model, 0.0):
                     model_at[clean_model] = ts
                     updates['aiden_degraded_model_at'] = dict(model_at)
+            if clean_reason:
+                updates['aiden_degraded_reason'] = clean_reason
             if updates:
                 teams.update_team_state(root_sid, **updates)
     except Exception:
@@ -2687,13 +2690,17 @@ def _reconcile_session_aiden_recovery_for_new_turn(root_sid):
             for m in unlocked_models:
                 models.discard(m)
                 model_at.pop(m, None)
-            teams.update_team_state(
-                root_sid,
-                aiden_degraded_channels=sorted(channels),
-                aiden_degraded_models=sorted(models),
-                aiden_degraded_channel_at=dict(channel_at),
-                aiden_degraded_model_at=dict(model_at),
-            )
+            state_updates = {
+                'aiden_degraded_channels': sorted(channels),
+                'aiden_degraded_models': sorted(models),
+                'aiden_degraded_channel_at': dict(channel_at),
+                'aiden_degraded_model_at': dict(model_at),
+            }
+            if 'aiden_codex' in unlocked_channels:
+                state_updates['aiden_codex_preflight_notified'] = False
+            if not channels and not models:
+                state_updates['aiden_degraded_reason'] = None
+            teams.update_team_state(root_sid, **state_updates)
             _LOG.info(
                 'Unlocked recovered Aiden channels=%s models=%s for new turn on %s',
                 unlocked_channels, unlocked_models, root_sid,
@@ -3745,6 +3752,7 @@ def _launch_or_resume_antigravity_worker(
         stage=None,
         task=wtask_copy,
         workflow_read_only=workflow_read_only,
+        lane='priority' if is_coordinator else 'worker',
     )
     if worker_sid != root_sid and native:
         schedule_hide_background_conversation(native, force=True)
@@ -3907,6 +3915,9 @@ def _role_routing_metadata(role, phase_label=''):
         **({'phase_label': phase} if phase else {}),
         **({'ops_demoted_from': role['ops_demoted_from']} if role.get('ops_demoted_from') else {}),
         **({'ops_effort_optimized': role['ops_effort_optimized']} if role.get('ops_effort_optimized') else {}),
+        **({'effort_clamped_from': role['effort_clamped_from']} if role.get('effort_clamped_from') else {}),
+        **({'effort_clamp_reason': role['effort_clamp_reason']} if role.get('effort_clamp_reason') else {}),
+        **({'rework_effort_escalated': True} if role.get('rework_effort_escalated') else {}),
         **({'review_routed_from': role['review_routed_from']} if role.get('review_routed_from') else {}),
         **({'code_demoted_from': role['code_demoted_from']} if role.get('code_demoted_from') else {}),
         **({'code_demote_reason': role['code_demote_reason']} if role.get('code_demote_reason') else {}),
@@ -5068,6 +5079,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                     root_sid,
                     channel='aiden_codex' if degraded_off_aiden else None,
                     model=prev_model,
+                    reason=str(exc)[:160] if degraded_off_aiden else None,
                 )
                 aiden_fallback_hops += 1
                 next_role = dict(
@@ -8776,6 +8788,7 @@ def _normalize_routing_meta(raw):
     action = teams.normalize_action_mode(raw.get('action_mode'))
     auto_shards = _safe_nonneg_int(raw.get('auto_review_shards'))
     esc_reason = ' '.join(str(raw.get('escalation_reason') or '').split())[:64].strip()
+    effort_reason = ' '.join(str(raw.get('effort_reason') or '').split())[:80].strip()
     auto_chained_from = ' '.join(str(raw.get('auto_chained_from') or '').split())[:64].strip()
     return {
         **({'level': level} if level else {}),
@@ -8783,6 +8796,7 @@ def _normalize_routing_meta(raw):
         **({'escalate': True} if raw.get('escalate') is True else {}),
         **({'confirm_design': raw['confirm_design']} if isinstance(raw.get('confirm_design'), bool) else {}),
         **({'escalation_reason': esc_reason} if esc_reason else {}),
+        **({'effort_reason': effort_reason} if effort_reason else {}),
         **({'auto_sharded_review': True} if raw.get('auto_sharded_review') is True else {}),
         **({'auto_review_shards': auto_shards} if auto_shards > 0 else {}),
         **({'auto_chained_from': auto_chained_from} if auto_chained_from else {}),
@@ -8986,7 +9000,9 @@ def _apply_level_and_mode_routing(
 
     if action != 'research' and override and not teams.normalize_delegate_effort(effort_override):
         current_effort = teams.normalize_delegate_effort(role.get('effort'))
-        target_effort = {'1-2': 'medium', '2-1': 'high', '2-2': 'high', '3-1': 'xhigh'}[override]
+        # Decouple 2-1 role level from default reasoning depth: 2-1 defaults to 'medium',
+        # escalating to 'high' only on rework, high-risk scope, or explicit effort_reason.
+        target_effort = {'1-2': 'medium', '2-1': 'medium', '2-2': 'high', '3-1': 'xhigh'}[override]
         if override != '1-2' or current_effort in {'high', 'xhigh', 'max'}:
             role = apply_step_effort_override(role, target_effort)
             if role['host'] == 'antigravity' and role.get('model') != target_role.get('model'):
@@ -9108,6 +9124,127 @@ def _is_aiden_code_rework(
 
 
 _LEGACY_TIERED_RESEARCH_ROUTE = team_policy.LEGACY_TIERED_RESEARCH_ROUTE
+_CODEX_EFFORT_CLAMP_ROLE_IDS = frozenset({'1-2', '2-1', 'qa'})
+PARALLEL_STRAGGLER_NOTICE_MS = 120_000
+
+
+def _has_strong_high_effort_evidence(*, is_rework=False, routing=None, scope_paths=None) -> bool:
+    """Return True for high-confidence escalation evidence (rework, explicit effort_reason, high-risk/sensitive scope)."""
+    routing = routing if isinstance(routing, dict) else {}
+    if bool(is_rework) or routing.get('auto_chained_from') == 'review_revise':
+        return True
+    if str(routing.get('effort_reason') or '').strip():
+        return True
+    if scope_paths and (
+        final_gate.has_high_risk_changed_files(scope_paths)
+        or final_gate.has_sensitive_changes(scope_paths)
+    ):
+        return True
+    return False
+
+
+def _has_high_effort_escalation_evidence(
+    *,
+    action=None,
+    is_rework=False,
+    is_revision=False,
+    routing=None,
+    scope_paths=None,
+    explicit_verify=None,
+) -> bool:
+    """Return True when single-step delegation carries valid evidence to run Codex at high/xhigh/max."""
+    if _has_strong_high_effort_evidence(is_rework=is_rework, routing=routing, scope_paths=scope_paths):
+        return True
+    if bool(is_revision):
+        return True
+    if action in {'review', 'plan'}:
+        return True
+    if scope_paths and len(scope_paths) > 5:
+        return True
+    if explicit_verify == 'full' and action == 'code':
+        return True
+    return False
+
+
+def _planned_batch_item_effort(item, routed) -> str:
+    if routed.get('action_mode') == 'research':
+        return teams.normalize_delegate_effort(routed.get('effort')) or 'medium'
+    return (
+        teams.normalize_delegate_effort(routed.get('effective_effort_override'))
+        or teams.normalize_delegate_effort(item[3])
+        or teams.normalize_delegate_effort(routed.get('effort'))
+        or 'medium'
+    )
+
+
+def _rebalance_parallel_batch_efforts(batch, batch_routed, *, batch_rework_flags=None):
+    """Clamp mixed-speed Codex high-effort slices without strong evidence to medium to avoid parallel stragglers."""
+    if len(batch) < 2 or len(batch) != len(batch_routed):
+        return list(batch_routed)
+    planned = [_planned_batch_item_effort(item, routed) for item, routed in zip(batch, batch_routed)]
+    has_fast_slice = any(eff in {'minimal', 'low', 'medium'} for eff in planned)
+    if not has_fast_slice:
+        return list(batch_routed)
+    rebalanced = []
+    for idx, (item, routed) in enumerate(zip(batch, batch_routed)):
+        eff = planned[idx]
+        base_id = teams.base_role_id(routed.get('id') or '')
+        action = routed.get('action_mode')
+        if (
+            eff in {'high', 'xhigh', 'max'}
+            and routed.get('host') == 'codex'
+            and base_id in _CODEX_EFFORT_CLAMP_ROLE_IDS
+            and action not in {'review', 'plan'}
+        ):
+            brief = item[1]
+            parallel_meta = item[6] if len(item) > 6 and isinstance(item[6], dict) else {}
+            routing_meta = item[7] if len(item) > 7 and isinstance(item[7], dict) else {}
+            scope_paths = _extract_micro_code_scope_paths(parallel_meta, brief)
+            item_is_rework = (
+                bool(batch_rework_flags[idx])
+                if batch_rework_flags is not None and idx < len(batch_rework_flags)
+                else bool(routed.get('_is_rework_step') or routed.get('rework_effort_escalated'))
+            )
+            if not _has_strong_high_effort_evidence(
+                is_rework=item_is_rework,
+                routing=routing_meta,
+                scope_paths=scope_paths,
+            ):
+                clamped = apply_step_effort_override(routed, 'medium')
+                clamped['effort_clamped_from'] = eff
+                clamped['effort_clamp_reason'] = 'parallel_fanout_balance'
+                clamped['effective_effort_override'] = 'medium'
+                rebalanced.append(clamped)
+                continue
+        rebalanced.append(routed)
+    return rebalanced
+
+
+def _extract_step_duration_ms(sub_res, fallback_ms=0) -> int:
+    reply_meta = (sub_res or {}).get('reply_meta') or {}
+    tm = reply_meta.get('turn_metrics') or {}
+    raw = tm.get('duration_ms')
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw >= 0:
+        return int(round(raw))
+    return max(0, int(round(fallback_ms or 0)))
+
+
+def _compute_parallel_batch_timing(slice_durations):
+    """Compute straggler spread from `[(label, duration_ms), ...]` for a parallel batch."""
+    if len(slice_durations) < 2:
+        return None
+    min_label, min_ms = min(slice_durations, key=lambda pair: pair[1])
+    max_label, max_ms = max(slice_durations, key=lambda pair: pair[1])
+    straggler_ms = max(0, int(max_ms) - int(min_ms))
+    return {
+        'batch_straggler_ms': straggler_ms,
+        'batch_min_ms': int(min_ms),
+        'batch_max_ms': int(max_ms),
+        'fastest_slice': min_label,
+        'slowest_slice': max_label,
+        'slice_durations_ms': {label: int(ms) for label, ms in slice_durations},
+        'batch_straggler_alert': straggler_ms >= PARALLEL_STRAGGLER_NOTICE_MS,
+    }
 
 
 def _record_preflight_aiden_codex_degradation(root_sid, routed):
@@ -9116,7 +9253,51 @@ def _record_preflight_aiden_codex_degradation(root_sid, routed):
     if routed.get('aiden_unavailable_reason') or (
         routed.get('aiden_fallback_from') and routed.get('aiden_route_tier') == 'official'
     ):
-        _mark_session_aiden_degraded(root_sid, channel='aiden_codex', model=routed.get('aiden_fallback_from'))
+        reason = str(routed.get('aiden_unavailable_reason') or '').strip()
+        if not reason:
+            fallback_from = str(routed.get('aiden_fallback_from') or '').strip()
+            reason = f'{fallback_from} 不可用，已回退官方模型' if fallback_from else 'aiden_codex_unavailable'
+        should_notify = False
+        try:
+            with _parallel_state_lock:
+                info = teams.get_team_session(root_sid, allow_migration=False)
+                if info:
+                    state = info.get('state') or {}
+                    prev_channels = {
+                        str(ch).strip().lower()
+                        for ch in (state.get('aiden_degraded_channels') or ())
+                        if isinstance(ch, str) and ch.strip()
+                    }
+                    already_notified = bool(state.get('aiden_codex_preflight_notified'))
+                    should_notify = (not already_notified) and ('aiden_codex' not in prev_channels)
+                    if should_notify:
+                        teams.update_team_state(
+                            root_sid,
+                            aiden_degraded_reason=reason,
+                            aiden_codex_preflight_notified=True,
+                        )
+        except Exception:
+            should_notify = False
+        _mark_session_aiden_degraded(
+            root_sid,
+            channel='aiden_codex',
+            model=routed.get('aiden_fallback_from'),
+            reason=reason,
+        )
+        if should_notify:
+            try:
+                teams.append_ledger_entry(
+                    root_sid,
+                    'system',
+                    f'Aiden Codex 通道预检降级（{reason}），本会话后续步骤自动回退官方 Codex 模型。',
+                    meta={
+                        'kind': 'aiden_codex_preflight_fallback',
+                        'reason': reason,
+                        'channel': 'aiden_codex',
+                    },
+                )
+            except Exception:
+                _LOG.debug('Unable to append Aiden Codex preflight fallback notice for %s', root_sid, exc_info=True)
     elif routed.get('aiden_fallback_from') and routed.get('aiden_route_tier') == 'aiden_fallback':
         _mark_session_aiden_degraded(root_sid, model=routed.get('aiden_fallback_from'))
 
@@ -9164,6 +9345,7 @@ def _route_dynamic_delegation(
     explicit_effort = teams.normalize_delegate_effort(effort_override)
     explicit_level = teams.normalize_role_level(routing.get('level'))
     explicit_verify_norm = teams.normalize_verify_mode(explicit_verify)
+    scope_paths = _extract_micro_code_scope_paths(parallel_meta, brief)
     if (
         action == 'ops'
         and role['id'] == '2-1'
@@ -9203,7 +9385,6 @@ def _route_dynamic_delegation(
         and routing.get('auto_chained_from') != 'review_revise'
         and team_cfg
     ):
-        scope_paths = _extract_micro_code_scope_paths(parallel_meta, brief)
         if (
             scope_paths
             and not final_gate.has_high_risk_changed_files(scope_paths)
@@ -9269,6 +9450,48 @@ def _route_dynamic_delegation(
     if role['id'] in {coordinator_id, entry_id} and action in {'plan', 'review'}:
         routed.setdefault('worker_binding_role_id', f"{role['id']}#{routed['action_mode']}")
     effective_rework = bool(is_revision) if is_rework is None else bool(is_rework)
+    is_rework_step = bool(effective_rework or routing.get('auto_chained_from') == 'review_revise')
+    if is_rework_step:
+        routed['_is_rework_step'] = True
+
+    routed_base_id = teams.base_role_id(routed.get('id') or '')
+    if (
+        routed.get('host') == 'codex'
+        and routed_base_id in _CODEX_EFFORT_CLAMP_ROLE_IDS
+        and action != 'research'
+        and explicit_effort in {'high', 'xhigh', 'max'}
+    ):
+        has_evidence = _has_high_effort_escalation_evidence(
+            action=action,
+            is_rework=effective_rework,
+            is_revision=bool(is_revision),
+            routing=routing,
+            scope_paths=scope_paths,
+            explicit_verify=explicit_verify_norm,
+        )
+        if not has_evidence:
+            if action == 'ops' and _is_deterministic_routine_ops(brief, is_revision=bool(is_revision)):
+                clamped_effort = 'low'
+                clamp_reason = 'routine_ops_clamped'
+            else:
+                clamped_effort = 'medium'
+                clamp_reason = 'first_round_no_escalation_evidence'
+            routed = apply_step_effort_override(routed, clamped_effort)
+            routed['effort_clamped_from'] = explicit_effort
+            routed['effort_clamp_reason'] = clamp_reason
+            routed['effective_effort_override'] = clamped_effort
+        else:
+            routed = apply_step_effort_override(routed, explicit_effort)
+    elif (
+        is_rework_step
+        and routed_base_id == '2-1'
+        and action == 'code'
+        and explicit_effort in {None, 'medium'}
+    ):
+        routed = apply_step_effort_override(routed, 'high')
+        routed['rework_effort_escalated'] = True
+        routed['effective_effort_override'] = 'high'
+
     routed = _apply_aiden_61_dynamic_route(routed, action=action, is_rework=effective_rework, root_sid=root_sid)
     return routed
 
@@ -9280,9 +9503,10 @@ def _prepare_dynamic_step_role(board, target_role, effort_override, worker_execu
         if target_role['host'] == 'codex':
             codex_options = (target_role.get('model') or None, target_role.get('effort') or None)
         return dict(target_role), codex_options
-    step_role = apply_step_effort_override(target_role, effort_override)
+    resolved_effort_override = target_role.get('effective_effort_override') or effort_override
+    step_role = apply_step_effort_override(target_role, resolved_effort_override)
     codex_options = None
-    if step_role['host'] == 'codex' and (effort_override or not callable(worker_executor)):
+    if step_role['host'] == 'codex' and (resolved_effort_override or not callable(worker_executor)):
         codex_options = _normalize_codex_model_effort(board, step_role.get('model'), step_role.get('effort'))
         step_role.update(model=codex_options[0] or '', effort=codex_options[1] or '')
     return step_role, codex_options
@@ -9296,10 +9520,28 @@ def _format_delegation_feedback(target_role, sub_res, *, slice_label=None):
     changed = _step_changed_files(sub_res)
     files_info = f"\n变更文件：{', '.join(changed)}" if changed else ''
     verdict_info = f"\n评审结论：{sub_res['verdict']}" if sub_res['verdict'] else ''
-    failover = (sub_res.get('reply_meta') or {}).get('failover')
+    reply_meta = sub_res.get('reply_meta') or {}
+    failover = reply_meta.get('failover')
     failover_info = f"\n已切换至 Codex CLI 容灾：{failover['reason']}" if failover else ''
+    effort_note = ''
+    clamped_from = reply_meta.get('effort_clamped_from') or target_role.get('effort_clamped_from')
+    clamp_reason = reply_meta.get('effort_clamp_reason') or target_role.get('effort_clamp_reason')
+    rework_esc = bool(reply_meta.get('rework_effort_escalated') or target_role.get('rework_effort_escalated'))
+    eff_effort = (
+        reply_meta.get('effective_effort')
+        or target_role.get('effective_effort_override')
+        or target_role.get('effort')
+        or 'medium'
+    )
+    if clamped_from:
+        if clamp_reason == 'parallel_fanout_balance':
+            effort_note = f"\n[档位说明：本步为避免并行木桶等待已按 {eff_effort} 透明执行，如需深化请返工或附 effort_reason]"
+        else:
+            effort_note = f"\n[档位说明：本步按 {eff_effort} 透明执行，如需深化请返工或附 effort_reason]"
+    elif rework_esc:
+        effort_note = f"\n[档位说明：返工自动升档 {eff_effort} 兜底]"
     return (
-        f"[@{target_role['mention']} {target_role['name']}{slice_part} 执行反馈]{verdict_info}{files_info}{failover_info}\n"
+        f"[@{target_role['mention']} {target_role['name']}{slice_part} 执行反馈]{verdict_info}{files_info}{failover_info}{effort_note}\n"
         f"{sub_res['clean_reply'][:3000]}"
     )
 
@@ -12257,6 +12499,7 @@ def _run_dynamic_flow(
             batch_id = uuid.uuid4().hex[:10]
             batch_size = len(batch)
             is_parallel_write_batch = routed_role.get('permission_mode') == 'write'
+            batch_routed = _rebalance_parallel_batch_efforts(batch, batch_routed)
             prepared = [
                 _prepare_dynamic_step_role(board, batch_routed[b_idx], item[3], worker_executor)
                 for b_idx, item in enumerate(batch)
@@ -12442,6 +12685,7 @@ def _run_dynamic_flow(
                 item_attach_key = _worker_attach_key(
                     s_role['id'], slice_label=s_info['slice_label'], slot_id=s_info['slot_id'],
                 )
+                item_t0 = time.monotonic()
                 try:
                     sub_res = _execute_role_step(
                         board,
@@ -12490,11 +12734,14 @@ def _run_dynamic_flow(
                         cancel_event=handle.cancel_event,
                         on_worker_bound=lambda sid: _bind_subtask_worker(board, ctx, handle, sid),
                     )
-                    return (b_idx, sub_res, None, None)
+                    item_elapsed_ms = max(0, round((time.monotonic() - item_t0) * 1000))
+                    return (b_idx, sub_res, None, None, item_elapsed_ms)
                 except _HarnessUnavailablePause as pause_exc:
-                    return (b_idx, None, pause_exc, None)
+                    item_elapsed_ms = max(0, round((time.monotonic() - item_t0) * 1000))
+                    return (b_idx, None, pause_exc, None, item_elapsed_ms)
                 except BaseException as err_exc:
-                    return (b_idx, None, None, err_exc)
+                    item_elapsed_ms = max(0, round((time.monotonic() - item_t0) * 1000))
+                    return (b_idx, None, None, err_exc, item_elapsed_ms)
 
             batch_t0 = time.monotonic()
             handles = [
@@ -12508,12 +12755,23 @@ def _run_dynamic_flow(
             _check_step_cancellation(stop_event)
             batch_ended_at = time.monotonic()
 
+            settled_results = [(handle, handle.future.result()) for handle in handles]
+            slice_durations = []
+            for handle, (b_idx, sub_res, _pause_exc, err_exc, item_elapsed_ms) in settled_results:
+                if handle.canceled_by_coordinator or isinstance(err_exc, _SubtaskCanceledByCoordinator):
+                    continue
+                if sub_res is not None:
+                    b_role = prepared[b_idx][0]
+                    s_info = batch_slot_infos[b_idx]
+                    label = s_info.get('slice_label') or s_info.get('slot_id') or f"@{b_role['mention']}#{b_idx + 1}"
+                    slice_durations.append((label, _extract_step_duration_ms(sub_res, fallback_ms=item_elapsed_ms)))
+            batch_timing = _compute_parallel_batch_timing(slice_durations)
+
             paused_items = []
             fatal_errors = []
             wave_steps = []
             review_updated = False
-            for handle in handles:
-                b_idx, sub_res, pause_exc, err_exc = handle.future.result()
+            for handle, (b_idx, sub_res, pause_exc, err_exc, _item_elapsed_ms) in settled_results:
                 if handle.canceled_by_coordinator or isinstance(err_exc, _SubtaskCanceledByCoordinator):
                     changes = sub_res['reply_meta'] if sub_res else getattr(err_exc, 'step_changes', None)
                     record_canceled(handle, changes)
@@ -12523,6 +12781,10 @@ def _run_dynamic_flow(
                 rev_ctx = batch_review_ctx[b_idx]
                 if sub_res is not None:
                     reply_meta = dict(sub_res.get('reply_meta') or {})
+                    if batch_timing is not None:
+                        reply_meta['batch_straggler_ms'] = batch_timing['batch_straggler_ms']
+                        reply_meta['parallel_batch_metrics'] = dict(batch_timing)
+                        sub_res = dict(sub_res, reply_meta=reply_meta)
                     if not (sub_res.get('clean_reply') or '').strip():
                         err_detail = str(reply_meta.get('error') or '').strip()
                         synth_text = (
@@ -12558,6 +12820,13 @@ def _run_dynamic_flow(
                     paused_items.append((b_idx, pause_exc))
                 elif err_exc is not None:
                     fatal_errors.append((b_idx, err_exc))
+            if batch_timing is not None and batch_timing['batch_straggler_alert']:
+                feedback_blocks.append(
+                    f"[并行批次耗时观测：本批 {len(slice_durations)} 片存在显著木桶等待"
+                    f"（最长 {batch_timing['slowest_slice']} {batch_timing['batch_max_ms'] / 1000:.1f}s "
+                    f"vs 最短 {batch_timing['fastest_slice']} {batch_timing['batch_min_ms'] / 1000:.1f}s，"
+                    f"木桶差值 {batch_timing['batch_straggler_ms'] / 1000:.1f}s），后续并发分片请保持轻重一致]"
+                )
             if review_updated:
                 _persist_recent_review_history(root_sid, review_history)
 

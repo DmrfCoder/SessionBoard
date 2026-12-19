@@ -260,7 +260,7 @@
           "host": "codex",
           "harness": "cli",
           "model": "gpt-6.2-sol",
-          "effort": "high",
+          "effort": "medium",
           "level": "2-1",
           "permission_mode": "write",
           "archive_mode": "auto",

@@ -1384,6 +1384,57 @@ function appendTeamEffortBadge(head, meta) {
   head.append(badge);
 }
 
+function appendTeamAidenFallbackBadge(head, meta) {
+  if (!head || !meta) return;
+  const reason = typeof meta.aiden_unavailable_reason === 'string' ? meta.aiden_unavailable_reason.trim() : '';
+  const fromModel = typeof meta.aiden_fallback_from === 'string' ? meta.aiden_fallback_from.trim() : '';
+  if (!reason && !fromModel) return;
+  const tag = document.createElement('span');
+  tag.className = 'msg-team-model-tag is-aiden-fallback';
+  tag.dataset.teamTag = 'aiden-fallback';
+  tag.textContent = '退回官方';
+  const tipParts = [
+    fromModel
+      ? `原轻快模型 ${fromModel} 不可用，已自动退回官方模型${meta.model ? `（${meta.model}）` : ''}`
+      : 'Aiden 轻快通道不可用，已自动退回官方模型',
+    reason ? `原因：${reason}` : '',
+  ].filter(Boolean);
+  tag.title = tipParts.join(' · ');
+  head.append(tag);
+}
+
+function appendTeamEffortAdjustBadges(head, meta) {
+  if (!head || !meta) return;
+  const clampedFrom = typeof meta.effort_clamped_from === 'string' ? meta.effort_clamped_from.trim() : '';
+  if (clampedFrom) {
+    const currentRaw = String(meta.effective_effort || meta.effort || meta.effort_override || '').trim();
+    const fromLabel = TEAM_EFFORT_LABELS[clampedFrom] || clampedFrom;
+    const toLabel = TEAM_EFFORT_LABELS[currentRaw] || currentRaw || '当前档';
+    const reason = typeof meta.effort_clamp_reason === 'string' ? meta.effort_clamp_reason.trim() : '';
+    const tag = document.createElement('span');
+    tag.className = 'msg-team-model-tag is-effort-clamped';
+    tag.dataset.teamTag = 'effort-clamped';
+    tag.textContent = '智能调档';
+    tag.title = [
+      `已透明将思考深度从「${fromLabel}」调至「${toLabel}」`,
+      reason ? `原因：${reason}` : '',
+    ].filter(Boolean).join(' · ');
+    head.append(tag);
+  }
+  if (meta.rework_effort_escalated === true) {
+    const currentRaw = String(meta.effective_effort || meta.effort || meta.effort_override || '').trim();
+    const toLabel = TEAM_EFFORT_LABELS[currentRaw] || currentRaw;
+    const tag = document.createElement('span');
+    tag.className = 'msg-team-effort-tag is-rework-escalated';
+    tag.dataset.teamTag = 'rework-escalated';
+    tag.textContent = '返工升档';
+    tag.title = toLabel
+      ? `返工步骤已自动提升思考深度至「${toLabel}」`
+      : '返工步骤已自动提升思考深度';
+    head.append(tag);
+  }
+}
+
 const TEAM_VERIFY_LABELS = {
   none: {
     label: '免测',
@@ -2457,7 +2508,9 @@ function decorateTeamAssistantHead(head, label, item, process) {
     mtag.textContent = hostModelText;
     head.append(mtag);
   }
+  appendTeamAidenFallbackBadge(head, tm);
   appendTeamEffortBadge(head, tm);
+  appendTeamEffortAdjustBadges(head, tm);
   appendTeamVerifyBadge(head, tm);
   appendTeamSliceBadge(head, tm);
   appendTeamRotatedBadge(head, tm);
@@ -4572,6 +4625,35 @@ function renderTeamAcceptanceBar(task) {
   keepBottomAfterTeamBarChange(bar, previousHidden, previousHeight);
 }
 
+const TEAM_AIDEN_CHANNEL_LABELS = {
+  aiden_codex: 'Aiden Codex (6.1)',
+  aiden_gemini: 'Aiden Gemini',
+};
+
+function formatTeamAidenDegradedInfo(team) {
+  const channels = Array.isArray(team?.aiden_degraded_channels)
+    ? team.aiden_degraded_channels.map((c) => String(c || '').trim()).filter(Boolean)
+    : [];
+  if (!channels.length) return null;
+  const models = Array.isArray(team?.aiden_degraded_models)
+    ? team.aiden_degraded_models.map((m) => String(m || '').trim()).filter(Boolean)
+    : [];
+  const reason = typeof team?.aiden_degraded_reason === 'string' ? team.aiden_degraded_reason.trim() : '';
+  const channelLabels = channels.map((c) => TEAM_AIDEN_CHANNEL_LABELS[c] || c);
+  const tipParts = [
+    `本会话以下轻快通道已降级并退回官方模型：${channelLabels.join('、')}`,
+    models.length ? `受影响模型：${models.join('、')}` : '',
+    reason ? `原因：${reason}` : '',
+  ].filter(Boolean);
+  return {
+    channels,
+    models,
+    reason,
+    label: 'Aiden 轻快通道离线 · 已退回官方',
+    title: tipParts.join(' · '),
+  };
+}
+
 function renderTeamFlowBar(task) {
   if (!task) renderTeamGateRulingBar(null);
   renderTeamAcceptanceBar(task);
@@ -4650,6 +4732,10 @@ function renderTeamFlowBar(task) {
       r.brief,
     ]))
     : '';
+  const aidenDegraded = formatTeamAidenDegradedInfo(task.team);
+  const aidenDegradedKey = aidenDegraded
+    ? JSON.stringify([aidenDegraded.channels, aidenDegraded.models, aidenDegraded.reason])
+    : '';
   const renderKey = JSON.stringify([
     sid,
     collapsed,
@@ -4662,6 +4748,7 @@ function renderTeamFlowBar(task) {
     model.totalDurationMs,
     model.gate?.status,
     model.gate?.label,
+    aidenDegradedKey,
     activeRolesKey,
     nodesKey,
     summaryKey,
@@ -4757,6 +4844,14 @@ function renderTeamFlowBar(task) {
     rev.className = 'team-flow-chip is-revise';
     rev.textContent = `返修 ${model.revisionCount} 次`;
     right.append(rev);
+  }
+  if (aidenDegraded) {
+    const degChip = document.createElement('span');
+    degChip.className = 'team-flow-chip is-revise is-aiden-degraded';
+    degChip.dataset.aidenDegraded = aidenDegraded.channels.join(',');
+    degChip.textContent = aidenDegraded.label;
+    degChip.title = aidenDegraded.title;
+    right.append(degChip);
   }
   const toggleBtn = document.createElement('button');
   toggleBtn.type = 'button';

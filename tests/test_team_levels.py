@@ -375,7 +375,7 @@ class TeamLevelTests(unittest.TestCase):
         expected = {
             '3-1': ('antigravity', 'auto', 'gemini-4-neon-xhigh', 'xhigh', 'write', '#1e3a8a'),
             '2-2': ('antigravity', 'auto', 'gemini-4-neon-high', 'high', 'write', '#7c3aed'),
-            '2-1': ('codex', 'cli', 'gpt-6.2-sol', 'high', 'write', '#0f766e'),
+            '2-1': ('codex', 'cli', 'gpt-6.2-sol', 'medium', 'write', '#0f766e'),
             '1-2': ('codex', 'cli', 'gpt-6.2-sol', 'medium', 'write', '#0284c7'),
             'operator': ('codex', 'app', 'gpt-6.1-terra', 'medium', 'standard', '#059669'),
             'qa': ('codex', 'cli', 'gpt-6.2-sol', 'medium', 'standard', '#16a34a'),
@@ -828,7 +828,7 @@ class TeamLevelTests(unittest.TestCase):
         protocol = prompt.split('一线首接协议：', 1)[1].split('\n\n', 1)[0]
         for rule in (
             '零派单', '纯文档/样式/文案/纯单测',
-            '根因唯一、单模块 ≤2–3 源码文件的局部小修', '单片禁塞 >2–3 大核源码', '可设 effort="medium"',
+            '根因唯一、单模块 ≤2–3 源码文件的局部小修', '单片禁塞 >2–3 大核源码', '省略 effort 默认 medium', 'effort_reason',
             '新方案、机制/状态机/策略/协议/高敏核心变更', '跨模块或需 ≥2 路并行编码',
             '复盘定治理路线、终验暴露系统性缺陷', '最多 1 步只读摸底',
             '禁止自行出 <tower-spec>、抛改造方案选项或启动超限编码',
@@ -860,7 +860,7 @@ class TeamLevelTests(unittest.TestCase):
             '并发派 @1-2 mode="research" 分片调研',
             '测试适配/UI微调/单模块小改与常规 ops 交 @1-2（mode="code"/"ops"，medium）',
             '禁将常规 ops 派 @2-1',
-            '改点明确且非并发/安全可设 effort="medium"',
+            '默认 medium、同批轻重一致防木桶',
         ):
             self.assertIn(rule, protocol)
         self.assertNotIn('@2-2（mode="plan"）', prompt)
@@ -952,11 +952,11 @@ class TeamLevelTests(unittest.TestCase):
         self.assertNotIn('worker_binding_role_id', route(read_only_role, action_mode='research'))
         down = route(dev, level_override='1-2', action_mode='code')
         self.assertEqual((down['effort'], down['effective_level'], down['phase_label']), ('medium', '1-2', '轻量修改'))
-        self.assertEqual(route(light, level_override='2-1')['effort'], 'high')
+        self.assertEqual(route(light, level_override='2-1')['effort'], 'medium')
         self.assertEqual(route(reviewer, level_override='1-2')['model'], 'gemini-4-neon-medium')
         effort = route(dev, level_override='1-2', effort_override='xhigh')
         self.assertEqual(orchestrator.apply_step_effort_override(effort, 'xhigh')['effort'], 'xhigh')
-        self.assertEqual(effort['effort'], 'high')
+        self.assertEqual(effort['effort'], 'medium')
         self.assertEqual(route(dev, action_mode='plan')['permission_mode'], 'read_only')
         self.assertEqual(route(dev, action_mode='ops')['permission_mode'], 'standard')
         self.assertEqual(route(dict(reviewer, permission_mode='read_only'), action_mode='code')['permission_mode'], 'read_only')
@@ -968,10 +968,10 @@ class TeamLevelTests(unittest.TestCase):
         route = orchestrator._apply_level_and_mode_routing
         dev = self.roles['2-1']
         self.assertEqual(route(dev, level_override='3-1')['effort'], 'xhigh')
-        for level in ('2-1', '2-2'):
+        for level, expected_effort in (('2-1', 'medium'), ('2-2', 'high')):
             for effort in ('minimal', 'low', 'medium', 'xhigh', 'max'):
                 with self.subTest(level=level, effort=effort):
-                    self.assertEqual(route(dict(dev, effort=effort), level_override=level)['effort'], 'high')
+                    self.assertEqual(route(dict(dev, effort=effort), level_override=level)['effort'], expected_effort)
         for effort in ('high', 'xhigh', 'max'):
             with self.subTest(effort=effort):
                 self.assertEqual(route(dict(dev, effort=effort), level_override='1-2')['effort'], 'medium')

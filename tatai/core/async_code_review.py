@@ -12,7 +12,7 @@ import uuid
 import app_server_bridge
 import claude_launch
 
-from tatai.core import final_gate, team_policy, teams
+from tatai.core import concurrency, final_gate, team_policy, teams
 
 ASYNC_REVIEW_TIMEOUT = 120
 _GIT_TIMEOUT = 5
@@ -408,6 +408,7 @@ def cancel_async_review(root_session_id: str, *, reason: str = 'superseded') -> 
     if entry is None:
         return False
     entry['stop_event'].set()
+    concurrency.notify_all()
     with entry['emit_lock']:
         if entry.get('completed'):
             return False
@@ -541,6 +542,7 @@ def schedule_async_code_review(
                             app_preamble=ASYNC_REVIEW_APP_PREAMBLE,
                             timeout=ASYNC_REVIEW_TIMEOUT,
                             stop_event=stop_event,
+                            lane=concurrency.LANE_WORKER,
                         )
                     normalized = normalize_async_review_result(raw)
                     used_target = candidate

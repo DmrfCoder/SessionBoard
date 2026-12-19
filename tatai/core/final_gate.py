@@ -16,7 +16,7 @@ import app_server_bridge
 import claude_launch
 
 from tatai import identity
-from tatai.core import final_gate_evidence, goal_anchor, team_policy, teams
+from tatai.core import concurrency, final_gate_evidence, goal_anchor, team_policy, teams
 
 ISSUE_CATEGORIES = ('unmet_criterion', 'hidden_failure', 'scope_shrinkage')
 ISSUE_ACTIONS = ('needs_execution', 'needs_report_fix', 'needs_user_waiver', 'disclosed_blocker')
@@ -1234,32 +1234,40 @@ def run_readonly_structured_call(
     app_preamble='',
     timeout=LIGHT_GATE_TIMEOUT,
     stop_event=None,
+    lane=concurrency.LANE_PRIORITY,
 ) -> dict:
     """Invoke a headless read-only structured JSON call on codex, claude, or antigravity app."""
     if stop_event is not None and stop_event.is_set():
         raise InterruptedError('协同任务已停止')
+    effective_lane = concurrency.normalize_lane(lane, default=concurrency.LANE_PRIORITY)
     with tempfile.TemporaryDirectory(prefix='tower-final-gate-') as tmp:
         temp = Path(tmp)
         workspace = os.fspath(cwd) if cwd and os.path.isdir(cwd) else tmp
         if target['host'] == 'antigravity':
-            if (
-                (output_schema is None or output_schema is OUTPUT_SCHEMA)
-                and app_title == APP_GATE_TITLE
-                and not app_preamble
-            ):
-                return _evaluate_via_antigravity_app(
-                    target, workspace, prompt, timeout=timeout, stop_event=stop_event,
-                )
-            return _evaluate_via_antigravity_app(
-                target,
-                workspace,
-                prompt,
-                timeout=timeout,
-                stop_event=stop_event,
-                output_schema=output_schema,
-                app_title=app_title,
-                app_preamble=app_preamble,
-            )
+            try:
+                with concurrency.slot(
+                    'antigravity', lane=effective_lane, cancel_event=stop_event, timeout=timeout,
+                ):
+                    if (
+                        (output_schema is None or output_schema is OUTPUT_SCHEMA)
+                        and app_title == APP_GATE_TITLE
+                        and not app_preamble
+                    ):
+                        return _evaluate_via_antigravity_app(
+                            target, workspace, prompt, timeout=timeout, stop_event=stop_event,
+                        )
+                    return _evaluate_via_antigravity_app(
+                        target,
+                        workspace,
+                        prompt,
+                        timeout=timeout,
+                        stop_event=stop_event,
+                        output_schema=output_schema,
+                        app_title=app_title,
+                        app_preamble=app_preamble,
+                    )
+            except concurrency.SlotTimeoutError as exc:
+                raise GateTimeoutError('gemini-app-final-gate', timeout, stderr_tail=str(exc)) from exc
         if output_schema is None or output_schema is OUTPUT_SCHEMA:
             command, stdin, output = _gate_command(target, workspace, temp, prompt)
         else:
@@ -1267,14 +1275,30 @@ def run_readonly_structured_call(
                 target, workspace, temp, prompt, output_schema=output_schema,
             )
         process_cwd = workspace if target['host'] == 'claude' else tmp
-        stdout = _run_process(
-            command,
-            cwd=process_cwd,
-            env=isolated_environment(),
-            prompt=stdin,
-            timeout=timeout,
-            stop_event=stop_event,
-        )
+        if target['host'] == 'codex':
+            try:
+                with concurrency.slot(
+                    'codex_exec', lane=effective_lane, cancel_event=stop_event, timeout=timeout,
+                ):
+                    stdout = _run_process(
+                        command,
+                        cwd=process_cwd,
+                        env=isolated_environment(),
+                        prompt=stdin,
+                        timeout=timeout,
+                        stop_event=stop_event,
+                    )
+            except concurrency.SlotTimeoutError as exc:
+                raise GateTimeoutError(command[0], timeout, stderr_tail=str(exc)) from exc
+        else:
+            stdout = _run_process(
+                command,
+                cwd=process_cwd,
+                env=isolated_environment(),
+                prompt=stdin,
+                timeout=timeout,
+                stop_event=stop_event,
+            )
         return json.loads(output.read_text(encoding='utf-8')) if output else _claude_result(stdout)
 
 
@@ -1470,6 +1494,7 @@ def evaluate(
                 is_queue_err = getattr(app_server_bridge, 'is_aiden_queue_or_quota_error', None)
                 if (
                     allow_fallback
+                    and not isinstance(exc, ValueError)
                     and _is_aiden_target(attempt_target)
                     and aiden_hops < 2
                     and callable(is_queue_err)

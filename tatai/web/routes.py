@@ -2889,14 +2889,19 @@ def get_runtime_metrics(self, path, match):
     import resource
     import sys
     import threading
-    from tatai.core import teams
+    from tatai.core import concurrency, teams
     from tatai.core.transcript_cache import transcript_cache_stats
     from tatai.storage.conn_pool import pool_stats
     import antigravity_sessions
     import app_server_bridge
     def stats(target, method, *args):
         fn = getattr(target, method, None)
-        return fn(*args) if callable(fn) else {}
+        if not callable(fn):
+            return {}
+        try:
+            return fn(*args)
+        except Exception:
+            return {}
     usage = resource.getrusage(resource.RUSAGE_SELF)
     self.send_json(200, dict(
         pid=os.getpid(), uptime_seconds=max(0, time.monotonic() - _RUNTIME_METRICS_STARTED),
@@ -2906,6 +2911,8 @@ def get_runtime_metrics(self, path, match):
         caches=dict(transcripts=transcript_cache_stats(self.server), teams=stats(teams, 'cache_stats'),
                     quota=stats(getattr(self.server, 'quota_usage', None), 'memory_stats'),
                     antigravity=stats(antigravity_sessions, 'cache_stats')),
-        sqlite_pool=pool_stats(), codex_bridges=stats(app_server_bridge, 'bridge_runtime_stats')))
+        sqlite_pool=pool_stats(), codex_bridges=stats(app_server_bridge, 'bridge_runtime_stats'),
+        aiden_gateway=stats(app_server_bridge, 'aiden_gateway_runtime_status'),
+        concurrency_lanes=stats(concurrency, 'concurrency_runtime_stats')))
 
 GET_ROUTES.insert(0, (lambda path: path == '/api/runtime-metrics', get_runtime_metrics))

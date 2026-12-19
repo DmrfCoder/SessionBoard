@@ -1111,13 +1111,22 @@ test('11. Aiden Gemini Neon 24h quota pill splits cleanly from Codex, stays hidd
   assert.equal(getEl('quota-pill-aiden_neon-val').textContent, '12%');
   assert.equal(neonTab.lastElementChild.textContent, '12%');
 
-  // 4. Offline gateway shows offline hint + sync button while keeping pill visible
+  // 4. Offline gateway shows prominent alert styling + offline hint + sync button while keeping pill visible
   aidenResponse = {status: 200, ok: true, body: {installed: true, configured: true, gatewayOffline: true, windows: []}};
   await scope.loadAidenUsage(false);
   assert.equal(getEl('quota-pill-aiden_neon').hidden, false);
-  assert.equal(getEl('quota-pill-aiden_neon-val').textContent, '--');
+  assert.match(getEl('quota-pill-aiden_neon').className, /\blow\b/);
+  assert.match(getEl('quota-pill-aiden_neon').className, /\bis-offline\b/);
+  assert.equal(getEl('quota-pill-aiden_neon-val').textContent, '离线');
+  assert.match(getEl('quota-pill-aiden_neon').title, /离线/);
   assert.match(neonWindows.children[0].textContent, /本地网关未启动/);
   assert.equal(neonWindows.children[1].textContent, '点此同步');
+
+  // 5. Non-offline empty windows stays neutral unavailable ('--')
+  aidenResponse = {status: 200, ok: true, body: {installed: true, configured: true, gatewayOffline: false, windows: []}};
+  await scope.loadAidenUsage(false);
+  assert.equal(getEl('quota-pill-aiden_neon').className, 'quota-pill unavailable');
+  assert.equal(getEl('quota-pill-aiden_neon-val').textContent, '--');
 });
 
 test('Claude high-context & cold-cache watermark, sidebar indicator, and one-click carry-over draft', () => {
@@ -1249,4 +1258,230 @@ test('Claude high-context & cold-cache watermark, sidebar indicator, and one-cli
   assert.equal(addedRefs[0].session_id, heavyColdTask.session_id);
   assert.ok(savedPrompts.some(([k, v]) => k === heavyColdTask.session_id && v === ''));
   assert.ok(toasts.some((msg) => msg.includes('新开轻量会话')));
+});
+
+test('12. Health panel Aiden gateway & concurrency overview, team flow degradation pill, assistant head tags, and preflight fallback diagnostic exclusion', async () => {
+  const flattenText = node => {
+    if (!node) return '';
+    if (typeof node === 'string') return node;
+    return [node.textContent || '', ...(node.children || []).map(flattenText)].filter(Boolean).join(' ');
+  };
+  const findAll = (node, pred, out = []) => {
+    if (!node || typeof node !== 'object') return out;
+    if (pred(node)) out.push(node);
+    for (const ch of node.children || []) findAll(ch, pred, out);
+    return out;
+  };
+
+  // A. Health panel: Aiden gateway card (unconfigured -> online -> offline) & concurrency lanes overview
+  const {createHealth} = await import('../web/src/health/index.js');
+  const root = makeEl('div', 'console-modal-root');
+  const doc = {
+    body: root,
+    documentElement: root,
+    getElementById: id => (id === 'console-modal-root' ? root : null),
+    createElement: tag => makeEl(tag),
+    createTextNode: text => String(text),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  let healthPayload = {
+    overall_status: 'ok',
+    issue_count: 0,
+    checked_at: Date.now() / 1000,
+    hosts: {},
+    remote: {enabled: false, state: 'disabled'},
+    feishu: {enabled: false, connection_state: 'idle'},
+    aiden_gateway: {
+      configured: false, online: false, base_url: '',
+      available_models: [], cooldowns: {}, aiden_61_ready: false, last_ensure_error: null,
+    },
+    concurrency: {
+      codex_bridge: {active_total: 1, limit_total: 4, queued: 0, total_acquired: 5, max_wait_ms: 12, total_timeouts: 0},
+      codex_exec: {active_total: 0, limit_total: 3, queued: 0, total_acquired: 2, max_wait_ms: 0, total_timeouts: 0},
+      antigravity: {active_total: 1, limit_total: 2, queued: 2, total_acquired: 4, max_wait_ms: 85, total_timeouts: 0},
+      global_worker: {active_total: 2, limit_total: 6, queued: 2, total_acquired: 9, max_wait_ms: 85, total_timeouts: 0},
+    },
+    hook_failures: {total: 0, recent_24h: 0, categories: {}, recent: []},
+    spool_pending: 0,
+  };
+  const net = {
+    transport: 'local',
+    async request() {
+      return {ok: true, status: 200, json: async () => healthPayload, text: async () => JSON.stringify(healthPayload)};
+    },
+  };
+  const health = createHealth({net, document: doc});
+  await health.open({probe: false, refresh: false});
+
+  const aidenCardUnconf = findAll(root, n => n.dataset?.healthChannel === 'aiden_gateway')[0];
+  assert.ok(aidenCardUnconf, 'Aiden gateway card rendered');
+  assert.match(flattenText(aidenCardUnconf), /Aiden 轻快网关/);
+  assert.match(flattenText(aidenCardUnconf), /未配置/);
+  assert.doesNotMatch(aidenCardUnconf.className, /cn-card-highlight/);
+
+  const concCard = findAll(root, n => n.dataset?.section === 'concurrency-lanes')[0];
+  assert.ok(concCard, 'Concurrency overview card rendered');
+  const concText = flattenText(concCard);
+  assert.match(concText, /并发槽位概览/);
+  assert.match(concText, /Codex Bridge/);
+  assert.match(concText, /Antigravity/);
+  assert.match(concText, /全局 Worker/);
+  assert.match(concText, /活跃 1\/4/);
+  assert.match(concText, /排队 2/);
+
+  // Online with cooldown
+  healthPayload = {
+    ...healthPayload,
+    aiden_gateway: {
+      configured: true, online: true, base_url: 'http://127.0.0.1:4141/v1',
+      available_models: ['gpt-6.1-sol', 'team-gpt-6.1', 'gemini-4-neon'],
+      cooldowns: {'gpt-6.1-sol': {remaining_secs: 42.3, reason: 'rate_limit'}},
+      aiden_61_ready: true, last_ensure_error: null,
+    },
+  };
+  await health.load({probe: false, refresh: false});
+  const aidenCardOnline = findAll(root, n => n.dataset?.healthChannel === 'aiden_gateway')[0];
+  assert.match(flattenText(aidenCardOnline), /在线/);
+  assert.match(flattenText(aidenCardOnline), /可用模型 3 个 · 冷却中 1 个/);
+  assert.match(flattenText(aidenCardOnline), /gpt-6\.1-sol \(43s\)/);
+
+  // Offline warning state
+  healthPayload = {
+    ...healthPayload,
+    overall_status: 'warn',
+    issue_count: 1,
+    aiden_gateway: {
+      configured: true, online: false, base_url: 'http://127.0.0.1:4141/v1',
+      available_models: [], cooldowns: {}, aiden_61_ready: false,
+      last_ensure_error: 'gateway exit 1',
+    },
+  };
+  await health.load({probe: false, refresh: false});
+  const aidenCardOffline = findAll(root, n => n.dataset?.healthChannel === 'aiden_gateway')[0];
+  assert.match(aidenCardOffline.className, /cn-card-highlight/);
+  assert.match(flattenText(aidenCardOffline), /已离线/);
+  assert.match(flattenText(aidenCardOffline), /已退回官方模型/);
+  assert.match(flattenText(aidenCardOffline), /gateway exit 1/);
+  health.close();
+
+  // B. Team flow bar degradation pill + assistant head lightweight tags + followups.js exclusion
+  const nodes = new Map();
+  const detailParent = makeEl('div', 'detail-root');
+  const conv = makeEl('div', 'conversation');
+  detailParent.append(conv);
+  conv.parentElement = detailParent;
+  nodes.set('conversation', conv);
+  const teamDoc = {
+    getElementById: id => nodes.get(id) || null,
+    createElement: tag => {
+      const e = makeEl(tag);
+      Object.defineProperty(e, 'parentElement', {get: () => e.parentNode, set(v) { e.parentNode = v; }});
+      return e;
+    },
+    createTextNode: text => String(text),
+    activeElement: null,
+  };
+  const teamScope = {
+    Date, Math, Number, Object, Array, Map, Set, JSON, String, Boolean, RegExp, Intl,
+    numberFormat: new Intl.NumberFormat('zh-CN'),
+    document: teamDoc,
+    window: {innerWidth: 1280},
+    $: id => nodes.get(id) || null,
+    serverMessages: [],
+    selected: 'team-deg-1',
+    providerName: p => ({codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity'}[p] || p),
+    hostIcon: h => makeEl('span', `icon-${h}`),
+    exactTokensText: n => String(n),
+    renderTeamGateRulingBar: () => {},
+  };
+  vm.createContext(teamScope);
+  vm.runInContext(legacy('followups.js', 'teams.js'), teamScope);
+
+  // B1. followups.js excludes aiden_codex_preflight_fallback as diagnostic
+  assert.equal(teamScope.isTeamOrchestrationDiagnostic({role: 'system', team_meta: {kind: 'aiden_codex_preflight_fallback'}}), true);
+  const accepted = {createdAt: 1797000000, baselineCount: 0, requestId: 'req-preflight'};
+  assert.equal(teamScope.acceptedOutboxWasSuperseded('team-deg-1', accepted, [{
+    role: 'system',
+    timestamp: accepted.createdAt + 2,
+    team_meta: {kind: 'aiden_codex_preflight_fallback'},
+  }]), false);
+
+  // B2. renderTeamFlowBar renders degraded pill when aiden_degraded_channels is non-empty, omits when empty
+  const baseTeamTask = {
+    session_id: 'team-deg-1',
+    status: 'running',
+    team: {
+      enabled: true,
+      status: 'running',
+      active_role_id: 'coder',
+      active_role_name: '开发者',
+      active_mention: 'coder',
+      step_count: 1,
+      max_steps: 6,
+      roles: [{id: 'coder', name: '开发者', mention: 'coder', host: 'codex'}],
+      aiden_degraded_channels: [],
+      aiden_degraded_models: [],
+      aiden_degraded_reason: null,
+    },
+  };
+  teamScope.renderTeamFlowBar(baseTeamTask);
+  const flowBar = detailParent.children.find(c => c.id === 'team-flow-bar');
+  assert.ok(flowBar);
+  nodes.set('team-flow-bar', flowBar);
+  assert.equal(findAll(flowBar, n => n.dataset?.aidenDegraded).length, 0);
+
+  teamScope.renderTeamFlowBar({
+    ...baseTeamTask,
+    team: {
+      ...baseTeamTask.team,
+      aiden_degraded_channels: ['aiden_codex'],
+      aiden_degraded_models: ['gpt-6.1-sol'],
+      aiden_degraded_reason: 'aiden_gw_unavailable',
+    },
+  });
+  const degPills = findAll(flowBar, n => n.dataset?.aidenDegraded);
+  assert.equal(degPills.length, 1);
+  assert.match(degPills[0].textContent, /Aiden 轻快通道离线.*已退回官方/);
+  assert.match(degPills[0].title, /Aiden Codex/);
+  assert.match(degPills[0].title, /gpt-6\.1-sol/);
+  assert.match(degPills[0].title, /aiden_gw_unavailable/);
+
+  // B3. decorateTeamAssistantHead renders lightweight tags only when fields exist
+  const plainHead = makeEl('div');
+  teamScope.decorateTeamAssistantHead(plainHead, makeEl('span'), {
+    role: 'assistant',
+    team_meta: {role_id: 'coder', role_name: '开发者', mention: 'coder', host: 'codex', model: 'gpt-5.4'},
+  }, false);
+  assert.equal(findAll(plainHead, n => n.dataset?.teamTag).length, 0);
+
+  const taggedHead = makeEl('div');
+  teamScope.decorateTeamAssistantHead(taggedHead, makeEl('span'), {
+    role: 'assistant',
+    team_meta: {
+      role_id: 'coder',
+      role_name: '开发者',
+      mention: 'coder',
+      host: 'codex',
+      model: 'gpt-5.4',
+      effective_effort: 'medium',
+      aiden_fallback_from: 'gpt-6.1-sol',
+      aiden_unavailable_reason: 'aiden_gw_unavailable',
+      effort_clamped_from: 'high',
+      effort_clamp_reason: 'lightweight_step',
+      rework_effort_escalated: true,
+    },
+  }, false);
+  const fallbackTag = findAll(taggedHead, n => n.dataset?.teamTag === 'aiden-fallback')[0];
+  const clampTag = findAll(taggedHead, n => n.dataset?.teamTag === 'effort-clamped')[0];
+  const reworkTag = findAll(taggedHead, n => n.dataset?.teamTag === 'rework-escalated')[0];
+  assert.equal(fallbackTag?.textContent, '退回官方');
+  assert.match(fallbackTag?.title || '', /gpt-6\.1-sol/);
+  assert.match(fallbackTag?.title || '', /aiden_gw_unavailable/);
+  assert.equal(clampTag?.textContent, '智能调档');
+  assert.match(clampTag?.title || '', /高.*中/);
+  assert.match(clampTag?.title || '', /lightweight_step/);
+  assert.equal(reworkTag?.textContent, '返工升档');
+  assert.match(reworkTag?.title || '', /返工步骤/);
 });

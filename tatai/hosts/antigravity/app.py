@@ -20,6 +20,7 @@ import followup_outbox
 import session_hosts
 
 from tatai import identity, paths
+from tatai.core import concurrency
 from tatai.core.followup_state import _set_followup_state
 from tatai.core.ids import UUID_TEXT
 from tatai.core.observed import persist_observed
@@ -538,6 +539,8 @@ def run_direct_agentapi_job(
     timeout=DIRECT_AGENTAPI_TIMEOUT,
     run=subprocess.run,
     lsof_runner=None,
+    lane=None,
+    cancel_event=None,
 ):
     """Execute `send_message` or `new_conversation` directly against the owning local hub daemon."""
     job_id = job.get('job_id')
@@ -551,6 +554,68 @@ def run_direct_agentapi_job(
             'stderr': 'agentapi command is not available',
             'conversation_id': None,
         }
+
+    raw_lane = lane if lane is not None else (job.get('lane') if isinstance(job, dict) else None)
+    if raw_lane is None and isinstance(job, dict) and (
+        job.get('internal_team_step') or job.get('is_team_worker')
+    ):
+        raw_lane = concurrency.LANE_WORKER
+    effective_lane = concurrency.normalize_lane(raw_lane, default=concurrency.LANE_PRIORITY)
+    lease = None
+    if not concurrency.antigravity_limiter().held_by_current_thread():
+        try:
+            lease = concurrency.acquire_slot(
+                'antigravity',
+                lane=effective_lane,
+                cancel_event=cancel_event,
+                timeout=timeout,
+            )
+        except concurrency.SlotCancelledError as exc:
+            return {
+                'job_id': job_id,
+                'ok': False,
+                'returncode': 130,
+                'stdout': '',
+                'stderr': str(exc),
+                'conversation_id': None,
+            }
+        except concurrency.SlotTimeoutError as exc:
+            return {
+                'job_id': job_id,
+                'ok': False,
+                'returncode': 124,
+                'stdout': '',
+                'stderr': str(exc),
+                'conversation_id': None,
+            }
+    try:
+        return _run_direct_agentapi_job_unlocked(
+            job,
+            base_cmd=base_cmd,
+            gemini_home=gemini_home,
+            home=home,
+            wake_timeout=wake_timeout,
+            timeout=timeout,
+            run=run,
+            lsof_runner=lsof_runner,
+        )
+    finally:
+        if lease is not None:
+            lease.release()
+
+
+def _run_direct_agentapi_job_unlocked(
+    job,
+    *,
+    base_cmd,
+    gemini_home=None,
+    home=None,
+    wake_timeout=DIRECT_WAKE_TIMEOUT,
+    timeout=DIRECT_AGENTAPI_TIMEOUT,
+    run=subprocess.run,
+    lsof_runner=None,
+):
+    job_id = job.get('job_id')
 
     hubs = discover_local_hubs(gemini_home=gemini_home, home=home)
     if not hubs and wake_timeout > 0:
@@ -914,6 +979,7 @@ def start_direct_antigravity_send(
     cwd=None,
     request_id=None,
     now=None,
+    lane=None,
 ):
     """Run a direct local-hub `send_message` on a background thread without exposing it to Sidecar polling."""
     job = {
@@ -926,6 +992,8 @@ def start_direct_antigravity_send(
         'request_id': request_id,
         'created_at': time.time() if now is None else float(now),
     }
+    if lane is not None:
+        job['lane'] = concurrency.normalize_lane(lane, default=concurrency.LANE_PRIORITY)
 
     def _worker():
         result = run_direct_agentapi_job(job)
@@ -956,6 +1024,14 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
     saved_images = [str(p) for p in (spec.get('image_paths') or [])]
     status = 'starting' if connected else 'waiting_relay'
     notice = None if connected else '正在连接 Antigravity 桌面端桥接…'
+    is_team_step = bool(
+        spec.get('internal_team_step')
+        or (isinstance(request_id, str) and request_id.startswith('team_') and not request_id.startswith('team_req_'))
+    )
+    effective_lane = concurrency.normalize_lane(
+        spec.get('lane'),
+        default=concurrency.LANE_WORKER if is_team_step else concurrency.LANE_PRIORITY,
+    )
     with board.lock:
         task = board.sessions.get(session_id)
         if not task:
@@ -982,7 +1058,7 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
             'model': model,
             'effort': spec.get('effort') if model else None,
             'image_paths': saved_images,
-            **({'internal_team_step': True} if spec.get('internal_team_step') or (isinstance(request_id, str) and request_id.startswith('team_') and not request_id.startswith('team_req_')) else {}),
+            **({'internal_team_step': True} if is_team_step else {}),
             **({'guest_tool_policy': spec['guest_tool_policy']} if spec.get('guest_tool_policy') else {}),
             **({'workflow_read_only': True} if spec.get('workflow_read_only') else {}),
             **({'guest_name': spec['guest_name']} if spec.get('guest_name') else {}),
@@ -998,6 +1074,7 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
             cwd=task_cwd,
             request_id=request_id,
             now=now,
+            lane=effective_lane,
         )
     job = sidecar.enqueue(
         'send_message',
@@ -1042,6 +1119,7 @@ def send_antigravity_mid_turn_followup(board, session_id, spec) -> dict:
         'request_id': spec['request_id'],
         'created_at': time.time(),
         'mid_turn': True,
+        'lane': concurrency.LANE_PRIORITY,
     }
     if model is None and direct_bridge_available():
         job['cwd'] = cwd

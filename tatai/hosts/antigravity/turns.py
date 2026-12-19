@@ -12,6 +12,7 @@ import followup_outbox
 import session_hosts
 
 from tatai import paths
+from tatai.core import concurrency
 from tatai.core.approvals.policy import ASK as TIER_ASK
 from tatai.core.followup_state import _set_followup_state
 from tatai.core.permissions import board_approvals, board_permissions, effective_tier
@@ -32,7 +33,7 @@ def _use_legacy_agy_cli():
 
 def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt,
                                 read_only, request_id, stage, task, guest_tool_policy=None, workflow_read_only=False,
-                                read_only_tool_denial=None):
+                                read_only_tool_denial=None, lane=concurrency.LANE_PRIORITY):
     """Start a board follow-up turn on an Antigravity session with `AcpTurnRunner` (or patched legacy `CliTurnRunner`)."""
     with board.lock:
         hints = dict(getattr(board, 'antigravity_transcripts', {}))
@@ -217,6 +218,7 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             clean_prompt=clean_prompt,
             read_only=effective_read_only,
             read_only_tool_denial=read_only_tool_denial or (workflow_tool_denial if workflow_read_only else None),
+            lane=concurrency.normalize_lane(lane, default=concurrency.LANE_PRIORITY),
         )
 
     now = time.time()

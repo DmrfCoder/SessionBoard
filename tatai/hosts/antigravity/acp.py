@@ -38,11 +38,13 @@ import antigravity_launch
 import cli_turn_runner
 
 from tatai import identity
+from tatai.core import concurrency
 from tatai.core.approvals import model as amodel, policy as apolicy, rules as arules
 
 PROTOCOL_VERSION = 1
 ENDPOINT = 'antigravity_cli'
 CHANNEL = 'agy_acp'
+ANTIGRAVITY_SLOT_WAIT_TIMEOUT = 120.0
 TIER_MODES = {apolicy.ASK: 'default', apolicy.AUTO_EDIT: 'accept-edits', apolicy.TURBO: 'default'}
 # A mode at least as strict as the wanted one, tried when the wanted one is refused.
 STRICTER_MODE = {'accept-edits': 'default'}
@@ -219,6 +221,8 @@ class AcpTurnRunner:
         clean_prompt='',
         read_only=False,
         read_only_tool_denial=None,
+        lane=concurrency.LANE_PRIORITY,
+        slot_wait_timeout=None,
     ):
         if tier not in TIER_MODES:
             raise ValueError('不支持的权限档位')
@@ -227,6 +231,11 @@ class AcpTurnRunner:
         self.read_only = bool(read_only)
         self.read_only_tool_denial = read_only_tool_denial
         self.clean_prompt = clean_prompt
+        self.lane = concurrency.normalize_lane(lane, default=concurrency.LANE_PRIORITY)
+        self.slot_wait_timeout = (
+            ANTIGRAVITY_SLOT_WAIT_TIMEOUT if slot_wait_timeout is None else float(slot_wait_timeout)
+        )
+        self._slot_lease = None
         effective_tier = apolicy.ASK if self.read_only else tier
         if not self.read_only and tier != apolicy.TURBO and store is None:
             # Without a ticket store nobody could answer the agent's permission requests.
@@ -382,6 +391,7 @@ class AcpTurnRunner:
         if self.completed:
             return False
         self.stop_requested.set()
+        concurrency.antigravity_limiter().notify_all()
         threading.Thread(target=self._stop, daemon=True, name='acp-runner-stop').start()
         return True
 
@@ -799,6 +809,12 @@ class AcpTurnRunner:
             else:
                 self.notes.append('agy acp 不提供思考深度 %s，按模型默认' % self.effort)
 
+    def _release_slot(self):
+        lease = self._slot_lease
+        if lease is not None:
+            self._slot_lease = None
+            lease.release()
+
     # -- main --------------------------------------------------------------
     def run(self):
         result = None
@@ -809,6 +825,12 @@ class AcpTurnRunner:
             # Antigravity resolves symlinks itself; an unresolved cwd makes workspace files look
             # outside the workspace (A2), so always pass the real path.
             self.real_cwd = os.path.realpath(str(self.cwd))
+            self._slot_lease = concurrency.acquire_slot(
+                'antigravity',
+                lane=self.lane,
+                cancel_event=self.stop_requested,
+                timeout=self.slot_wait_timeout,
+            )
             self.process = self._popen(
                 self.command, cwd=self.real_cwd, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace', bufsize=1,
@@ -840,8 +862,10 @@ class AcpTurnRunner:
             self.stop_reason = result.get('stopReason')
             if isinstance(result.get('usage'), dict):
                 self.usage = result['usage']
-        except _Stopped:
+        except (concurrency.SlotCancelledError, _Stopped):
             failure = None
+        except concurrency.SlotTimeoutError as exc:
+            failure = str(exc)
         except AcpError as exc:
             failure = str(exc)
         except Exception as exc:  # spawn failures and the like
@@ -849,13 +873,19 @@ class AcpTurnRunner:
         finally:
             self._finished.set()
             self.session_ready.set()
-        self._finish(result, failure)
+        try:
+            self._finish(result, failure)
+        finally:
+            self._release_slot()
 
     def _finish(self, result, failure):
         process_gone = self._conn is not None and self._conn.closed.is_set()
         self._drop_open_requests(amodel.CANCELLED if process_gone and result is None else amodel.SUPERSEDED,
                                  PROCESS_GONE_REASON if process_gone and result is None else amodel.REASON_TURN_ENDED)
-        self._shutdown()
+        try:
+            self._shutdown()
+        finally:
+            self._release_slot()
         self.completed = True
         if self.stop_requested.is_set():
             if self.root_session_id:

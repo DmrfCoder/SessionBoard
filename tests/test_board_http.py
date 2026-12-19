@@ -966,5 +966,33 @@ class BoardHTTPTest(unittest.TestCase):
                     self.assertIsNone(response.getheader('Cross-Origin-Resource-Policy'))
                     self.assertIsNone(response.getheader('Access-Control-Allow-Origin'))
 
+    def test_runtime_metrics_exposes_aiden_gateway_and_concurrency_lanes(self):
+        fake_aiden = {
+            'configured': True,
+            'online': True,
+            'base_url': 'http://127.0.0.1:4141/v1',
+            'available_models': ['gpt-6.1-sol'],
+            'cooldowns': {},
+            'aiden_61_ready': True,
+            'last_ensure_error': None,
+        }
+        with patch.object(app_server_bridge, 'aiden_gateway_runtime_status', return_value=fake_aiden), \
+             closing(http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)) as conn:
+            conn.request('GET', '/api/runtime-metrics', headers={'X-Board-Token': self.board.token})
+            response = conn.getresponse()
+            status = response.status
+            body = response.read()
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual(payload['aiden_gateway'], fake_aiden)
+        self.assertIn('concurrency_lanes', payload)
+        lanes = payload['concurrency_lanes']
+        self.assertTrue({'codex_bridge', 'codex_exec', 'antigravity', 'global_worker'} <= set(lanes.keys()))
+        for pool in ('codex_bridge', 'codex_exec', 'antigravity', 'global_worker'):
+            self.assertTrue({
+                'active_worker', 'active_priority', 'active_total', 'queued',
+                'limit_worker', 'limit_total', 'total_acquired', 'total_timeouts',
+            } <= set(lanes[pool].keys()))
+
 
 if __name__=='__main__':unittest.main()

@@ -176,12 +176,17 @@ class Plan1RoutineOpsEffortTests(_IsolatedOptimizationTestCase):
         self.assertEqual(routed_demoted['effort'], 'medium')
         self.assertNotIn('ops_effort_optimized', routed_demoted)
 
-        # 2-1:code NEVER downgraded from high
+        # 2-1:code defaults to medium on first round (never downgraded to ops low) and escalates to high on rework
         code_item = (roles['2-1'], '修改核心实现并跑单测', False, None, False, None, {}, {'action_mode': 'code'})
         routed_code = team_orchestrator._route_dynamic_delegation(code_item, '3-1', '2-2', team_cfg=cfg)
         self.assertEqual(routed_code['id'], '2-1')
-        self.assertEqual(routed_code['effort'], 'high')
+        self.assertEqual(routed_code['effort'], 'medium')
         self.assertNotIn('ops_effort_optimized', routed_code)
+        routed_rework = team_orchestrator._route_dynamic_delegation(
+            code_item, '3-1', '2-2', team_cfg=cfg, is_rework=True,
+        )
+        self.assertEqual(routed_rework['effort'], 'high')
+        self.assertTrue(routed_rework.get('rework_effort_escalated'))
 
 
 class Plan2OpsQaLeanRotationTests(_IsolatedOptimizationTestCase):

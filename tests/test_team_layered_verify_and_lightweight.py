@@ -2967,6 +2967,17 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
         self.assertEqual(routed_high['id'], '2-1')
         self.assertNotIn('ops_demoted_from', routed_high)
 
+        high_effort_reason_item = (
+            roles['2-1'], '深层排障', False, 'high', False, None, {},
+            {'action_mode': 'ops', 'effort_reason': '线上死锁根因追踪'},
+        )
+        routed_high_reason = team_orchestrator._route_dynamic_delegation(
+            high_effort_reason_item, '3-1', '2-2', team_cfg=cfg,
+        )
+        self.assertEqual(routed_high_reason['id'], '2-1')
+        self.assertEqual(routed_high_reason['effort'], 'high')
+        self.assertNotIn('effort_clamped_from', routed_high_reason)
+
         high_level_item = (roles['2-1'], '深层排障', False, None, False, None, {}, {'action_mode': 'ops', 'level': '2-1'})
         routed_level = team_orchestrator._route_dynamic_delegation(high_level_item, '3-1', '2-2', team_cfg=cfg)
         self.assertEqual(routed_level['id'], '2-1')

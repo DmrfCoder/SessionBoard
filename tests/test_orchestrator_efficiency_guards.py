@@ -385,12 +385,26 @@ class DelegationRoutingTests(unittest.TestCase):
         self.assertEqual(routed_high_risk['id'], '2-1')
         self.assertIsNone(routed_high_risk.get('code_demoted_from'))
 
-        # 4. Explicit effort="high" stays on 2-1
+        # 4. Explicit effort="high" stays on 2-1 (clamped to medium without escalation evidence, kept high with effort_reason)
         routed_high_effort = team_orchestrator._route_dynamic_delegation(
             self._item('2-1', '修改单测', scope=['tests/test_sample.py'], effort='high', mode='code'),
             '3-1', '3-1', team_cfg=self.cfg,
         )
         self.assertEqual(routed_high_effort['id'], '2-1')
+        self.assertEqual(routed_high_effort['effort'], 'medium')
+        self.assertEqual(routed_high_effort.get('effort_clamped_from'), 'high')
+
+        item_with_reason = (
+            self.roles['2-1'], '修改单测', False, 'high', False, None,
+            {'scope': ['tests/test_sample.py']},
+            {'action_mode': 'code', 'effort_reason': '复杂状态机边界核验'},
+        )
+        routed_reason = team_orchestrator._route_dynamic_delegation(
+            item_with_reason, '3-1', '3-1', team_cfg=self.cfg,
+        )
+        self.assertEqual(routed_reason['id'], '2-1')
+        self.assertEqual(routed_reason['effort'], 'high')
+        self.assertNotIn('effort_clamped_from', routed_reason)
 
 
 class AcceptedSnapshotAndGateCtxTests(_IsolatedTeamTestCase):

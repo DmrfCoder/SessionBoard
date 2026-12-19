@@ -805,6 +805,7 @@ def tiered_dev_preset():
             + _TIERED_DEV_COMPACT_REVIEW
         ),
     )
+    roles['2-1']['effort'] = 'medium'
     return preset
 
 
@@ -1553,6 +1554,7 @@ _REQUIRED_SEED_MARKERS = frozenset({
     'seed_tiered_dev_v8',
     'seed_tiered_dev_v9',
     'seed_tiered_dev_v10',
+    'seed_tiered_dev_v11',
     'seed_tiered_dev_research_role_v1',
     'seed_tiered_dev_entry_archive_v1',
     'seed_archive_multi_reader_v1',
@@ -1721,6 +1723,9 @@ def ensure_seeded(data_dir=None):
                     }
                     _upgrade_preset_role_prompts(conn, factory['id'], replacements, now)
                     conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_v10', '1')")
+                if 'seed_tiered_dev_v11' not in applied:
+                    _migrate_tiered_dev_v11(conn, now)
+                    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_v11', '1')")
                 if 'seed_tiered_dev_research_role_v1' not in applied:
                     _migrate_tiered_dev_research_role_v1(conn, now)
                     conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_research_role_v1', '1')")
@@ -1737,6 +1742,41 @@ def ensure_seeded(data_dir=None):
         # The new revision invalidates detail reads without evicting their cache
         # from a slim read that happens to trigger a legacy catalog migration.
         _invalidate_cache(clear_detail_cache=False)
+
+
+def _is_legacy_tiered_2_1_high_role(role):
+    """Return True when `role` is tiered-dev `2-1` on default Codex model with legacy `high` effort."""
+    if not isinstance(role, dict) or role.get('id') != '2-1':
+        return False
+    if str(role.get('host') or '').strip().lower() != 'codex':
+        return False
+    if str(role.get('model') or '').strip().lower() not in ('', 'gpt-6.2-sol'):
+        return False
+    return str(role.get('effort') or '').strip().lower() == 'high'
+
+
+def _migrate_tiered_dev_v11(conn, now):
+    """Non-destructively lower tiered-dev `2-1` default effort from `high` to `medium`."""
+    row = conn.execute("SELECT spec_json FROM team_presets WHERE preset_id='tiered-dev'").fetchone()
+    if not row:
+        return
+    try:
+        preset = json.loads(row['spec_json'])
+        raw_roles = preset.get('roles') if isinstance(preset, dict) else None
+    except (TypeError, ValueError):
+        return
+    if not isinstance(raw_roles, list) or not raw_roles:
+        return
+    changed = False
+    for role in raw_roles:
+        if _is_legacy_tiered_2_1_high_role(role):
+            role['effort'] = 'medium'
+            changed = True
+    if changed:
+        conn.execute(
+            "UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id='tiered-dev'",
+            (json.dumps(preset, ensure_ascii=False), now),
+        )
 
 
 def _migrate_tiered_dev_research_role_v1(conn, now):
@@ -2627,6 +2667,8 @@ def _legacy_session_overrides(config, baseline, snapshot):
         if ' '.join(spec['prompt'].split()) in {' '.join(prompt.split()) for prompt in prompts}:
             changes.pop('prompt', None)
         if not tiered and _is_unmodified_v5_ops_role(spec):
+            changes.pop('effort', None)
+        if tiered and _is_legacy_tiered_2_1_high_role(spec):
             changes.pop('effort', None)
         if _is_unmodified_legacy_qa_role(spec):
             changes.pop('archive_mode', None)
@@ -4492,6 +4534,21 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
         'checkpoint': st.get('checkpoint'),
         'stage_duration_notice': st.get('stage_duration_notice'),
         'last_error': st.get('last_error'),
+        'aiden_degraded_channels': [
+            str(ch).strip().lower()
+            for ch in (st.get('aiden_degraded_channels') or ())
+            if isinstance(ch, str) and ch.strip()
+        ],
+        'aiden_degraded_models': [
+            str(m).strip().lower()
+            for m in (st.get('aiden_degraded_models') or ())
+            if isinstance(m, str) and m.strip()
+        ],
+        'aiden_degraded_reason': (
+            str(st.get('aiden_degraded_reason')).strip()
+            if isinstance(st.get('aiden_degraded_reason'), str) and st.get('aiden_degraded_reason').strip()
+            else None
+        ),
         'hosts': list(dict.fromkeys(r['host'] for r in active_roles(cfg))),
         'roles': public_roles,
     }
@@ -6290,6 +6347,9 @@ def _parse_delegations(text, roles, include_fresh, include_verify, include_paral
                 esc_reason = ' '.join((attrs.get('escalation_reason') or '').split())[:64].strip()
                 if esc_reason:
                     routing_info['escalation_reason'] = esc_reason
+                effort_reason = ' '.join((attrs.get('effort_reason') or '').split())[:80].strip()
+                if effort_reason:
+                    routing_info['effort_reason'] = effort_reason
                 row.append(routing_info)
             delegations.append(tuple(row))
     return delegations
@@ -7275,7 +7335,7 @@ def build_worker_prompt_with_delta(
             '一线首接协议：'
             f'快通道闭环：已知事实/1–2 条只读轻查直接答零派单；长日志/外部会话/跨仓查证派 @{light_m}（mode="research" 只读或 mode="ops" 取证，可并发）；'
             f'纯文档/样式/文案/纯单测派 @{light_m}（mode="code"）；根因唯一、单模块 ≤2–3 源码文件的局部小修可直改，或派 @{senior_m} 单路编码'
-            '（标 slice/scope，单片禁塞 >2–3 大核源码，可设 effort="medium"）；写入后热步定向自测收口。'
+            '（标 slice/scope，单片禁塞 >2–3 大核源码，省略 effort 默认 medium，返工/高危附 effort_reason 升 high）；写入后热步定向自测收口。'
             '禁止自行出 <tower-spec>、抛改造方案选项或启动超限编码。'
         )
         if allow_escalation and allow_delegation and coord:
@@ -7387,26 +7447,31 @@ def build_worker_prompt_with_delta(
             coder_mention = coder_role['mention'] if coder_role else downward_roles[0]['mention']
         spec_hint = '' if is_first_line else '多文件编码先出 <tower-spec> 按里程碑推进。'
         delegation_notes = (
-            'effort 按职级；无需桌面/登录态才可 fallback="cli"。同角色复用会话与缓存。'
-            'slice/scope 无重叠自动并发，只读可并发，依赖/重叠标 parallel="false"。'
-            '仅用 `<tower-delegate>` 派名册角色，禁宿主子 Agent/Task。'
+            'effort(low≈1-2m/medium≈3-4m/high≈9m)省略默认 medium，返工/高危/大改或附 effort_reason 升 high；非桌面加 fallback="cli"，同角色复用。'
+            'slice/scope 零重叠并发，同批轻重一致防木桶，依赖标 parallel="false"。禁宿主子 Agent/Task。'
             if is_tiered_coord else
-            '省略 effort 按职级调档；仅无需桌面/登录态加 fallback="cli"；同角色默认持续复用原会话共享上下文与热缓存。'
-            '零重叠切片标 slice/scope 自动并发（只读/非写验证可同回复并发），有依赖/入口重叠标 parallel="false"。'
+            'effort（low≈1-2m / medium≈3-4m / high≈9m）日常省略默认 medium，仅返工/核心高危/跨多文件大改或附 effort_reason 才升 high；仅无需桌面/登录态加 fallback="cli"；同角色默认持续复用原会话共享上下文与热缓存。'
+            '零重叠切片标 slice/scope 自动并发（只读/非写验证可同回复并发），同批并行分片保持轻重一致防木桶干等（避免 high 重片与轻片混批），有依赖/入口重叠标 parallel="false"。'
             '调研、编码、审查与取证一律用 `<tower-delegate>` 派给名册内角色；严禁用宿主自带的子 Agent、Task 或并行子任务工具代替派单'
             '（它们不走编队职级、调研路由与额度降级，也不进台账）。'
         )
         delegation_heading = (
-            f'主控拆解与委派协议（{valid_mentions}）：拆工单并前置验收命令；达标直接交付，勿附控制标签。\n'
+            f'主控拆解与委派协议（{valid_mentions}）：拆工单前置验收命令；达标直交勿附标签。\n'
             if is_tiered_coord else
             f'主控拆解与委派协议（意图翻译官，可选：{valid_mentions}）：将目标译为可执行工单并前置验收命令；达标直接交付，勿附控制标签。\n'
+        )
+        mode_verify_line = (
+            'mode="research" 仅静态只读（待证问题/停止条件/锚点），脚本/探接口/复现派 mode="ops"（禁改码）；'
+            'verify：targeted(默认)/full(全量)/none(纯文档)。'
+            if is_tiered_coord else
+            'mode="research" 仅静态只读（待证问题/停止条件/锚点），跑脚本/探接口/无头复现派 mode="ops"（禁改源码）；'
+            'verify="targeted"（改码/集中返修默认）、verify="full"（收口全量）、verify="none"（纯文档）。'
         )
         parts.append(
             delegation_heading
             + f'`<tower-delegate to="{coder_mention}" verify="targeted" mode="research|plan|code|ops|review" '
-            'level="1-2|2-1|2-2|3-1" effort="medium|high" slice="简短需求名" scope="路径1,路径2" parallel="false" fallback="cli">任务与必交验收命令</tower-delegate>`\n'
-            'mode="research" 仅静态只读（待证问题/停止条件/锚点），跑脚本/探接口/无头复现派 mode="ops"（禁改源码）；'
-            'verify="targeted"（改码/集中返修默认）、verify="full"（收口全量）、verify="none"（纯文档）。'
+            'level="1-2|2-1|2-2|3-1" effort="low|medium|high" effort_reason="理由" slice="简短需求名" scope="路径1,路径2" parallel="false" fallback="cli">任务与验收命令</tower-delegate>`\n'
+            + mode_verify_line
             + spec_hint
             + delegation_notes
             + extra_hints
@@ -7458,7 +7523,7 @@ def build_worker_prompt_with_delta(
             + _ARCHITECT_PROPOSAL_STEPS
             + '多文件编码先写 <tower-spec>（边界/接口/红线/必测命令），首段写问题本质、核心不变量与根治机制或例外取舍。'
             '>12 文件或 ≥3 阶段先验 Milestone 1 再开下阶段。'
-            f'均衡并发拆派 @{senior_m} 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码，改点明确且非并发/安全可设 effort="medium"）；'
+            f'均衡并发拆派 @{senior_m} 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码，默认 medium、同批轻重一致防木桶）；'
             f'测试适配/UI微调/单模块小改与常规 ops 交 @{light_m}（mode="code"/"ops"，medium）。禁将常规 ops 派 @{senior_m}。'
         )
 
