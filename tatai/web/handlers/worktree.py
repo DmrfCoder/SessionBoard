@@ -633,7 +633,7 @@ def _deploy_status(board, handoff, active_sid):
 
 
 def public_worktree(record, *, default_auto_merge=_DEFAULT_AUTO_MERGE, board=None, deploy_state=None, store=None,
-                    snapshot=None, integration_index=None):
+                    snapshot=None, integration_index=None, slim=False):
     if record is None:
         return None
     if default_auto_merge is _DEFAULT_AUTO_MERGE:
@@ -649,16 +649,35 @@ def public_worktree(record, *, default_auto_merge=_DEFAULT_AUTO_MERGE, board=Non
     if handoff and handoff.get('state') == 'settled' and not handoff.get('integrator_session_id'):
         handoff = {**handoff, 'state': 'started'}
     auto = meta.get('auto_merge')
-    if auto and handoff and handoff.get('merged_commit') == meta.get('merged_commit'):
+    if slim:
+        legacy_handoff = (auto or {}).get('deploy_handoff')
+        handoff = handoff or legacy_handoff
+        if handoff:
+            handoff = {key: value for key, value in handoff.items() if key != 'final_answer_summary'}
+            if not handoff.get('post_deploy_commit') and (legacy_handoff or {}).get('post_deploy_commit'):
+                handoff['post_deploy_commit'] = legacy_handoff['post_deploy_commit']
+        if auto and 'deploy_handoff' in auto:
+            auto = {key: value for key, value in auto.items() if key != 'deploy_handoff'}
+        public_meta = {key: meta[key] for key in (
+            'default_target_branch', 'merged_target', 'merged_head', 'merged_commit', 'merged_at',
+            'bound_session_id', 'auto_merge_on_complete', 'title',
+        ) if key in meta}
+        # Older deploys can have child history with no current handoff. The UI only checks whether it exists.
+        if meta.get('deploy_session_ids'):
+            entry = meta['deploy_session_ids'][0]
+            public_meta['deploy_session_ids'] = [{'session_id': entry.get('session_id')} if isinstance(entry, dict) else entry]
+    else:
+        public_meta = {key: value for key, value in meta.items()
+                       if key not in {'deferred_deploy_context', 'pending_post_deploy_continuation',
+                                      'pending_post_deploy_continuations'}}
+    if not slim and auto and handoff and handoff.get('merged_commit') == meta.get('merged_commit'):
         auto = {**auto, 'deploy_handoff': handoff}
     if snapshot is not None or integration_index is not None:
         integration = _integration_status(store, record, snapshot=snapshot, integration_index=integration_index)
     else:
         store = store or (worktree_store(board) if board is not None else None)
         integration = _integration_status(store, record) if store else {}
-    return {**record, **integration, 'meta': {key: value for key, value in meta.items()
-                                             if key not in {'deferred_deploy_context', 'pending_post_deploy_continuation',
-                                                            'pending_post_deploy_continuations'}},
+    return {**record, **integration, 'meta': public_meta,
             'auto_merge_on_complete': enabled, 'auto_merge': auto,
             'deferred_deploy': meta.get('deferred_deploy'), 'deploy_handoff': handoff,
             'deploy_handoff_warning': meta.get('deploy_handoff_warning'),
@@ -1215,7 +1234,7 @@ def mark_deploy_children_read(board, parent_sid):
             board.read_markers[parent_sid] = max(board.read_markers.get(parent_sid, 0), persisted)
 
 
-def annotate_sessions(board, sessions, *, records=None, readonly=None, snapshot=None):
+def annotate_sessions(board, sessions, *, records=None, readonly=None, snapshot=None, slim=False):
     store = worktree_store(board)
     if snapshot is None:
         settings = store.get_settings()
@@ -1257,7 +1276,8 @@ def annotate_sessions(board, sessions, *, records=None, readonly=None, snapshot=
             deploy_state = project_deploy_activity(board, task, record, include_usage=True)
         task.update(
             worktree=public_worktree(record, default_auto_merge=settings['auto_merge_on_complete'],
-                                     deploy_state=deploy_state, store=store, integration_index=integration_index),
+                                     deploy_state=deploy_state, store=store, integration_index=integration_index,
+                                     slim=slim),
             worktree_wait=waiters.get(sid), main_concurrency_warning=None,
         )
         if sid in post_deploy:

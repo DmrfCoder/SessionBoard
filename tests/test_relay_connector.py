@@ -50,19 +50,19 @@ if DEPS:
 
     from tatai.remote import envelope, routes
     from tatai.remote.agent import DeviceRecord
-    from tatai.remote.constants import EnvelopeType, ErrorCode, InnerType, MAX_ENVELOPE_SIZE
+    from tatai.remote.constants import EnvelopeType, ErrorCode, InnerType, MAX_ENVELOPE_SIZE, STREAM_WINDOW
     from tatai.remote.device_store import PersistentDeviceRegistry
     from tatai.remote.forward import ForwardTimeouts
     from tatai.remote.handshake import DeviceHandshake
     from tatai.remote.identity_store import IdentityStore
     from tatai.remote.keys import Identity, SystemRandomness
-    from tatai.remote.link import (FATAL, NETWORK, RATE_LIMITED, REPLACED, ReconnectPolicy, RelayEndpoint, classify,
-                                   verified_context)
+    from tatai.remote.link import (FATAL, NETWORK, RATE_LIMITED, REPLACED, ReconnectPolicy, RelayEndpoint, RelayLink,
+                                   classify, verified_context)
     from tatai.remote.pairing import DevicePairing, parse_pairing_link
     from tatai.remote import peer_hub
     from tatai.remote.schedule import agent_id_for, device_id_for
     from tatai.remote.service import RelayConfig, RelayService, RelayUnavailable
-    from tatai.remote.session import (DataReceived, ResponseReceived, SecureSession, SessionClosed,
+    from tatai.remote.session import (DataReceived, PongReceived, ResponseReceived, SecureSession, SessionClosed,
                                       StreamCancelled)
     from tatai.remote.storage import StorageError
     from tatai.remote.wire import b64url_encode
@@ -1220,8 +1220,21 @@ class WhitelistTest(unittest.TestCase):
                  for r in routes.ROUTES]
         u, s = routes.UUID, '/api/sessions/' + routes.UUID
         a, t, sh = routes.ATTEMPT_ID, routes.TICKET_ID, routes.SHARE_ID
+        sched, run = '/api/schedules/' + routes.SCHED_ID, '/api/schedules/runs/' + routes.SRUN_ID
         j, k, m = 'json', 1024, 1024 * 1024
         self.assertEqual(table, [
+            ('GET', '/api/schedules', ('job_kind', 'root_run_id', 'session_id', 'status'), None, 0, None),
+            ('GET', '/api/schedules/runs', ('limit',), None, 0, None),
+            ('GET', sched, ('include_script', 'limit'), None, 0, None),
+            ('GET', sched + '/runs', ('limit',), None, 0, None),
+            ('POST', '/api/schedules', (), j, 256 * k, None),
+            ('POST', '/api/schedules/preview', (), j, 16 * k, None),
+            ('PUT', sched, (), j, 256 * k, None),
+            ('POST', sched + '/delete', (), j, 4 * k, None),
+            ('POST', sched + '/pause', (), j, 4 * k, None),
+            ('POST', sched + '/resume', (), j, 4 * k, None),
+            ('POST', sched + '/run-now', (), j, 4 * k, None),
+            ('POST', run + '/cancel', (), j, 4 * k, None),
             ('GET', '/api/summary', (), None, 0, None),
             ('GET', '/api/sessions', ('detail',), None, 0, None),
             ('GET', '/api/sessions/search', ('include_archived', 'limit', 'q'), None, 0, None),
@@ -1399,6 +1412,101 @@ class ConfigTest(unittest.TestCase):
 
 
 # ----- full flow through the fake relay ---------------------------------------------------------------------------
+
+@requires_deps
+class RelayPacingTest(unittest.IsolatedAsyncioTestCase):
+    async def test_writer_paces_multiple_connections_and_sends_late_controls_first(self):
+        from tests.test_relay_protocol import FakeRelay as ProtocolRelay, T0, connect, make_connector, pair, pump
+
+        connector = make_connector(require_confirmation=False)
+        relay = ProtocolRelay(connector)
+        peers, bulk_streams = {}, {}
+        for _ in range(3):
+            identity, public_key, _ = pair(relay)
+            conn_id, session = connect(relay, identity, public_key)
+            peers[conn_id] = session
+            bulk_streams[conn_id] = session.open_request('GET', '/api/sessions')
+            pump(relay, conn_id, session)
+        first_conn = next(iter(peers))
+        fast_stream = peers[first_conn].open_request('GET', '/api/events')
+        pump(relay, first_conn, peers[first_conn])
+        body = b'x' * STREAM_WINDOW
+        for conn_id, stream_id in bulk_streams.items():
+            connector.respond(conn_id, stream_id, 200)
+            connector.send_body(conn_id, stream_id, body, end_stream=True)
+
+        flush_depths = []
+        outbox = asyncio.Queue()
+        link = RelayLink(RelayEndpoint('ws://127.0.0.1', allow_insecure_loopback=True), lambda: connector,
+                         lambda events: None, on_flushed=lambda: flush_depths.append(outbox.qsize()))
+        link._outbox = outbox
+        link.flush()
+        self.assertEqual(outbox.qsize(), 3 + 8)  # initial response heads, plus the shared DATA budget
+        initial = outbox.qsize()
+
+        first_send = asyncio.Event()
+        unblock = asyncio.Event()
+        completed = asyncio.Event()
+        data_order, controls = [], []
+        received = {conn_id: bytearray() for conn_id in peers}
+        sent = 0
+
+        async def send(raw):
+            nonlocal sent
+            if not sent:
+                first_send.set()
+                await unblock.wait()
+            sent += 1
+            message = envelope.parse_envelope(raw)
+            if message.type == EnvelopeType.PONG:
+                controls.append(('relay pong', sent))
+                return
+            peer = peers[message.conn_id]
+            for event in peer.receive(message.payload, T0):
+                if isinstance(event, DataReceived):
+                    data_order.append(message.conn_id)
+                    received[message.conn_id] += event.data
+                elif isinstance(event, PongReceived):
+                    controls.append(('session pong', sent))
+                elif isinstance(event, ResponseReceived) and event.status == 204:
+                    self.assertEqual((message.conn_id, event.stream_id, event.end_stream),
+                                     (first_conn, fast_stream, True))
+                    controls.append(('fast response', sent))
+            if peer.has_pending_frames():
+                controls.append(('session ping', sent))
+                pump(relay, message.conn_id, peer)
+            if all(len(payload) == len(body) for payload in received.values()):
+                completed.set()
+
+        writer = asyncio.create_task(link._writer(mock.Mock(send=send), outbox))
+        try:
+            await asyncio.wait_for(first_send.wait(), 3)
+            link.flush()
+            self.assertEqual(outbox.qsize(), initial - 1)
+            connector.receive(envelope.encode_ping(EnvelopeType.PING, b'12345678'), T0)
+            peers[first_conn].ping()
+            pump(relay, first_conn, peers[first_conn])
+            connector._conns[first_conn].session.ping()
+            connector.respond(first_conn, fast_stream, 204, end_stream=True)
+            link.flush()
+            self.assertEqual(outbox.qsize(), initial - 1 + 4)
+            unblock.set()
+            await asyncio.wait_for(completed.wait(), 3)
+        finally:
+            writer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await writer
+
+        self.assertEqual(controls, [(kind, initial + index) for index, kind in enumerate(
+            ('relay pong', 'session pong', 'session ping', 'fast response'), start=1,
+        )])
+        self.assertEqual(data_order[:12], [conn_id for conn_id in peers for _ in range(4)])
+        self.assertEqual(received, {conn_id: body for conn_id in peers})
+        self.assertGreater(len(flush_depths), 3)
+        self.assertLessEqual(max(flush_depths[3:]), 8)
+        self.assertFalse(connector.has_pending_data())
+        self.assertTrue(outbox.empty())
+
 
 @requires_deps
 class ConnectorFlowTest(unittest.TestCase):

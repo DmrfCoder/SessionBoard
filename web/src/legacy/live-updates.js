@@ -105,7 +105,8 @@ function kick(){
   if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.markEventDirty==='function')Tatai.approvals.markEventDirty();
   if(typeof Tatai!=='undefined'&&Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
   clearTimeout(kickTimer);
-  kickTimer=setTimeout(()=>{if(!boardUpdatesHidden())refresh()},120)
+  const remote=typeof Tatai!=='undefined'&&(Tatai.net?.isRelay||Tatai.computers?.isActiveRemote?.());
+  kickTimer=setTimeout(()=>{if(!boardUpdatesHidden())refresh()},remote?350:120)
 }
 
 let lastEventAt=0,resumeQueued=null;

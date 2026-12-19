@@ -2317,7 +2317,7 @@ def integrator_runtime_fields(board, task):
     }
 
 
-def integrator_session_views(board, *, session_id=None, snapshot=None):
+def integrator_session_views(board, *, session_id=None, snapshot=None, slim=False, content_stamp_for=None):
     store = _store(board)
     records_by_root, jobs_by_root = {}, {}
     read_snapshot = getattr(store, 'read_snapshot', None)
@@ -2366,8 +2366,9 @@ def integrator_session_views(board, *, session_id=None, snapshot=None):
         pending_deploy_count = sum(
             (source['job_id'], source['record_id'], source['request_at']) not in active_sources for source in pending
         ) + int(bool(manual) and not _is_troubleshoot(manual) and not pending)
+        if not slim or content_stamp_for is not None:
+            view.update(batches=[_public_batch(batch) for batch in batches], events=events)
         view.update(
-            batches=[_public_batch(batch) for batch in batches], events=events,
             latest_batch=_public_batch(latest_batch) if latest_batch else None,
             active_batch=_public_batch(active) if active else None, pending=bool(manual),
             blocked_batch=_public_batch(blocked) if blocked else None,
@@ -2389,6 +2390,15 @@ def integrator_session_views(board, *, session_id=None, snapshot=None):
             'updated_at': latest, 'created_at': row['created_at'], 'last_activity_at': latest,
             'created_by_board': True, 'integrator': view, 'worktree_deploy_running': bool(active),
         }
+        if content_stamp_for is not None:
+            # The list and messages endpoint must agree on a stamp for the full timeline.
+            task['content_stamp'] = content_stamp_for(task)
+        if slim:
+            view.pop('batches', None)
+            view.pop('events', None)
+            view.update(slim=True, batch_count=len(batches), event_count=len(events))
+            if not view['target_branch'] and events:
+                view['target_branch'] = events[-1].get('target_branch')
         views.append(task)
     with board.lock:
         for task in views:

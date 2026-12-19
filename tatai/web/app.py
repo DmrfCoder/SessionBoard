@@ -4,6 +4,7 @@ scripts/server.py is the thin entry point that captures RUNTIME before importing
 serve()."""
 import faulthandler
 import json
+import logging
 import os
 import signal
 import sys
@@ -40,6 +41,13 @@ def _ensure_spotlight_excluded(data_dir):
 
 
 def serve():
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s %(levelname)s [%(name)s] %(message)s',
+            datefmt='%Y-%m-%d %H:%M:%S',
+        )
+        logging.getLogger('websockets').setLevel(logging.WARNING)
     if hasattr(signal, 'SIGUSR1'):
         try:
             faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)

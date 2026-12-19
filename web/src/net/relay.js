@@ -98,12 +98,18 @@ async function gunzipBytes(bytes, maxBytes = MAX_RESPONSE_BODY) {
   return joinChunks(chunks, size);
 }
 
-function createEtagCache({maxEntries = 64, maxBytes = 8 * 1024 * 1024} = {}) {
+function createEtagCache(connection, {maxEntries = 64, maxBytes = 8 * 1024 * 1024} = {}) {
   const entries = new Map();
   let size = 0;
   let disposed = false;
-  let currentGen = 0;
-  let lastClient;
+  let clearGen = 0;
+  let clientGen = 0;
+  let activeClient = null;
+  let activeSession;
+  let activeVersion;
+  let agentId;
+  let canChat;
+  let terminal = false;
   function remove(key) {
     const entry = entries.get(key);
     if (!entry) return;
@@ -113,19 +119,49 @@ function createEtagCache({maxEntries = 64, maxBytes = 8 * 1024 * 1024} = {}) {
   function clear() {
     entries.clear();
     size = 0;
-    lastClient = null;
-    currentGen++;
+    clearGen++;
   }
+  function useClient(client, session) {
+    if (client === activeClient && session === activeSession) return;
+    activeClient = client;
+    activeSession = session;
+    clientGen++;
+  }
+  function sync(status = connection.status, resolvedClient = activeClient) {
+    if (disposed) return;
+    const nextAgentId = connection.agentId ?? status?.agentId;
+    const nextCanChat = status?.canChat;
+    const nextTerminal = Boolean(status?.terminal);
+    const connected = !status?.state || status.state === 'connected';
+    const client = connected && !nextTerminal
+      ? ('client' in connection ? connection.client : resolvedClient) ?? null
+      : null;
+    const version = client ? client.version ?? 1 : null;
+    const downgraded = version !== null && version < 2
+      && (client !== activeClient || version !== activeVersion);
+    if ((nextTerminal && !terminal) || nextAgentId !== agentId || nextCanChat !== canChat || downgraded) clear();
+    agentId = nextAgentId;
+    canChat = nextCanChat;
+    terminal = nextTerminal;
+    activeVersion = version;
+    useClient(client, status?.session);
+  }
+  function isCurrent(lease) {
+    if (disposed || !lease) return false;
+    sync();
+    return lease.client === activeClient
+      && lease.clientGen === clientGen && lease.clearGen === clearGen;
+  }
+  sync();
   return {
-    clear,
-    generation: () => currentGen,
-    useClient(client) {
-      if (!disposed && lastClient !== client) {
-        clear();
-        lastClient = client;
-      }
+    sync,
+    isCurrent,
+    bind(client) {
+      sync(connection.status, client);
+      if (!disposed && client === activeClient && activeVersion >= 2) return {client, clientGen, clearGen};
     },
-    get(key) {
+    get(key, lease) {
+      if (!isCurrent(lease)) return undefined;
       const entry = entries.get(key);
       if (entry) {
         entries.delete(key);
@@ -133,8 +169,8 @@ function createEtagCache({maxEntries = 64, maxBytes = 8 * 1024 * 1024} = {}) {
       }
       return entry;
     },
-    set(key, entry, gen) {
-      if (disposed || gen !== currentGen) return;
+    set(key, entry, lease) {
+      if (!isCurrent(lease)) return;
       remove(key);
       if (entry.bytes.length > maxBytes) return;
       entries.set(key, entry);
@@ -143,6 +179,7 @@ function createEtagCache({maxEntries = 64, maxBytes = 8 * 1024 * 1024} = {}) {
     },
     dispose() {
       disposed = true;
+      activeClient = null;
       clear();
     },
   };
@@ -157,21 +194,24 @@ export async function relayFetch(connection, path, init = {}, etagCache = null) 
     ? JSON.stringify([path, requestHeaders.get('accept') ?? ''])
     : null;
   let cacheEntry;
-  let gen;
-  let version = 1;
+  let lease;
+  // Capture the cache generations before openStream can queue for a slot on this client.
+  const streamConnection = cacheKey === null ? connection : {
+    get status() { return connection.status; },
+    async whenConnected(options) {
+      const client = await connection.whenConnected(options);
+      lease = etagCache.bind(client);
+      return client;
+    },
+  };
   const prepareHeaders = (client) => {
-    version = client.version ?? 1;
-    // A request waiting for a stream slot can still hold a retired client.
-    if (etagCache && (!('client' in connection) || connection.client === client)) {
-      etagCache.useClient(client);
-      gen = etagCache.generation();
-    }
+    const version = client.version ?? 1;
     if (version >= 2) {
       if (!requestHeaders.has('accept-encoding') && typeof DecompressionStream === 'function') {
         requestHeaders.set('accept-encoding', 'gzip');
       }
-      if (gen !== undefined && cacheKey !== null && !requestHeaders.has('if-none-match')) {
-        cacheEntry = etagCache.get(cacheKey);
+      if (lease && !requestHeaders.has('if-none-match')) {
+        cacheEntry = etagCache.get(cacheKey, lease);
         if (cacheEntry) requestHeaders.set('if-none-match', cacheEntry.etag);
       }
     }
@@ -179,7 +219,7 @@ export async function relayFetch(connection, path, init = {}, etagCache = null) 
   };
   let opened;
   try {
-    opened = await openStream(connection, {...parts, path, signal, prepareHeaders, priority: init?.priority});
+    opened = await openStream(streamConnection, {...parts, path, signal, prepareHeaders, priority: init?.priority});
   } catch (err) {
     if (signal?.aborted) throw abortError(signal);
     throw networkError(err);
@@ -188,7 +228,8 @@ export async function relayFetch(connection, path, init = {}, etagCache = null) 
   let {status} = response;
   const headers = new Map(new RelayHeaders(response.headers));
   const etag = headers.get('etag');
-  const revalidated = status === 304 && cacheEntry && (!etag || etag === cacheEntry.etag);
+  const revalidated = status === 304 && cacheEntry && (!etag || etag === cacheEntry.etag)
+    && etagCache.isCurrent(lease);
   const gzipped = parts.method !== 'HEAD' && status !== 304
     && headers.get('content-encoding')?.trim().toLowerCase() === 'gzip';
   if (gzipped || revalidated) {
@@ -202,14 +243,14 @@ export async function relayFetch(connection, path, init = {}, etagCache = null) 
     }
   }
 
-  const store = version >= 2 && gen !== undefined && cacheKey !== null && response.status === 200 && etag
+  const store = lease && response.status === 200 && etag
     && /^application\/json\s*(?:;|$)/i.test(headers.get('content-type') ?? '');
   const body = drain(response, release).then(async (bytes) => {
     // Pin the body whose ETag was sent, even if another request replaced it during revalidation.
     if (revalidated) return cacheEntry.bytes.slice();
     if (gzipped) bytes = await gunzipBytes(bytes);
     if (store && bytes.length <= MAX_ETAG_BODY) {
-      etagCache.set(cacheKey, {etag, bytes: bytes.slice(), headers}, gen);
+      etagCache.set(cacheKey, {etag, bytes: bytes.slice(), headers}, lease);
     }
     return bytes;
   }).catch((err) => {
@@ -220,12 +261,8 @@ export async function relayFetch(connection, path, init = {}, etagCache = null) 
 }
 
 export function createRelayTransport({connection, images = null, document = globalThis.document} = {}) {
-  const etagCache = createEtagCache();
-  let session = connection.status?.session;
-  const unsubscribe = connection.subscribe?.((status) => {
-    if (status.state !== 'connected' || status.session !== session) etagCache.clear();
-    session = status.session;
-  });
+  const etagCache = createEtagCache(connection);
+  const unsubscribe = connection.subscribe?.(etagCache.sync);
   const request = (path, init) => relayFetch(connection, path, init, etagCache);
   const cache = images ?? new ImageCache({
     fetchImage: (path) => request(path, {headers: {accept: 'image/*'}}),

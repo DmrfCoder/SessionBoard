@@ -99,8 +99,8 @@ class WorktreeAPITests(GitWorktreeFixture):
         finally:
             conn.close()
 
-    def sessions(self):
-        code, body = self.call('/api/sessions')
+    def sessions(self, *, detail=None):
+        code, body = self.call('/api/sessions' if detail is None else f'/api/sessions?detail={detail}')
         self.assertEqual(code, 200, body)
         return {item['session_id']: item for item in body['sessions']}
 
@@ -270,7 +270,8 @@ class WorktreeAPITests(GitWorktreeFixture):
                 self.board.followups[sid]['status'] = 'completed'
             self.dispatch_auto_merges()
             public = self.sessions()[sid]['worktree']
-            handoff = public['auto_merge']['deploy_handoff']
+            handoff = public['deploy_handoff']
+            self.assertNotIn('deploy_handoff', public['auto_merge'])
             commit = self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip()
             self.assertEqual((handoff['state'], handoff['target_commit'], handoff['target_branch']),
                              ('started', commit, 'main'))
@@ -1865,7 +1866,7 @@ class WorktreeAPITests(GitWorktreeFixture):
         self.assertEqual(managed['meta']['default_target_branch'], 'other')
         self.assertEqual(launched, [managed['worktree_path']])
         _, listing = self.call('/api/worktrees')
-        self.assertEqual(listing['worktrees'], [managed])
+        self.assertEqual(listing['worktrees'], [self.sessions(detail='full')[result['threadId']]['worktree']])
         self.assertEqual(listing['managed_total_bytes'], managed['size_bytes'])
         self.assertEqual(self.call('/api/worktrees/preference', {'repo_root': str(self.repo), 'preference': None})[0], 200)
         self.assertIsNone(self.store.get_repo_preference(str(self.repo)))

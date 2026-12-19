@@ -132,8 +132,16 @@ class RelayServerTest(unittest.TestCase):
 
         # Authentic revocation must flush encrypted CLOSE(REVOKED) before closing WS with 4034.
         dev_id_b64 = svc.list_devices()[0]['device_id']
-        self.assertTrue(svc.revoke_device(dev_id_b64))
-        self.assertEqual(sess_dev.closed_code(timeout=5), ErrorCode.REVOKED)
+        with self.assertLogs('tower.relay', 'INFO') as logged:
+            self.assertTrue(svc.revoke_device(dev_id_b64))
+            self.assertEqual(sess_dev.closed_code(timeout=5), ErrorCode.REVOKED)
+            wait_for(lambda: any('source=agent' in record.getMessage() for record in logged.records))
+        lines = '\n'.join(logged.output)
+        self.assertIn(f'agent_short_id={agent_id.hex()[:8]} conn_id=2 source=agent code=34 ws_code=4034', lines)
+        self.assertIn('duration_ms=', lines)
+        self.assertIn('queue_len=', lines)
+        self.assertNotIn(agent_id.hex(), lines)
+        self.assertNotIn('/tower/v1/client', lines)
 
     def test_wrong_relay_host_signature_rejected(self):
         other = _RunningRelay(relay_hosts=('expected.example.com',))

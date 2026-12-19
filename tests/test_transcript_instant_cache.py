@@ -16,8 +16,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import followup_outbox
 import session_hosts
 from tatai import paths
-from tatai.core import events, team_orchestrator, teams, transcripts
+from tatai.core import events, team_orchestrator, teams, transcripts, worktree_integrator
 from tatai.hosts.codex import transcript as codex
+from tatai.storage.stores import WorktreeStore
 from tatai.web import routes
 
 
@@ -81,6 +82,50 @@ class TranscriptInstantCacheTests(unittest.TestCase):
         code, payload = handler.send_json.call_args.args
         self.assertEqual(code, 200)
         return payload
+
+    def test_settled_integrator_incremental_reads_reuse_parent_and_historical_child(self):
+        path = self.add_codex_log(WORKER, log_message('assistant', '发布成功'))
+        self.add_task(ROOT, title='原工作区标题')
+        store = self.board.worktree_store = WorktreeStore(self.data)
+        sid = worktree_integrator.integrator_session_id(self.data)
+        batch = {
+            'batch_id': 'batch-1', 'batch_seq': 1, 'batch_size': 1, 'state': 'settled', 'target_branch': 'main',
+            'target_commit': 'commit', 'run_session_id': WORKER, 'launch_id': None, 'job_ids': [],
+            'source_sessions': [{'session_id': ROOT}], 'queued_at': 1, 'started_at': 2, 'completed_at': 3,
+            'message': '发布完成', 'post_deploy_commit': None,
+        }
+        event = {'kind': 'merge', 'at': 1, 'message': '已合回', 'source_session_id': ROOT}
+        store.upsert_repo_integrator(str(self.data), sid, title='集成与发布', host='codex', status='idle',
+                                     meta={'batches': [batch], 'events': [event]})
+
+        first = self.get_messages(sid)
+        self.assertTrue(any(msg.get('text') == '发布成功' for msg in first['messages']))
+        with patch.object(routes, 'read_transcript', side_effect=AssertionError('integrator snapshot missed')):
+            second = self.get_messages(sid, first)
+        self.assertTrue(second['unchanged'])
+        self.assertEqual(second['messages'], [])
+
+        self.board.custom_titles = {ROOT: '更新的工作区标题'}
+        with patch.object(transcripts, '_read_projected_transcript', side_effect=AssertionError('child snapshot missed')):
+            renamed = self.get_messages(sid)
+        self.assertNotEqual(renamed['revision'], first['revision'])
+        self.assertEqual(renamed['messages'][0]['source_title'], '更新的工作区标题')
+
+        store.update_repo_integrator(str(self.data), meta={
+            'batches': [dict(batch, message='发布已核对')], 'events': [dict(event, message='合回已核对')],
+        })
+        changed = self.get_messages(sid)
+        self.assertNotEqual(changed['revision'], renamed['revision'])
+        self.assertEqual(changed['messages'][0]['text'], '合回已核对')
+        self.assertTrue(any(msg.get('text') == '发布已核对' for msg in changed['messages']))
+
+        with path.open('a', encoding='utf-8') as native_log:
+            native_log.write(log_message('assistant', '发布补充说明'))
+        self.assertTrue(any(msg.get('text') == '发布补充说明' for msg in self.get_messages(sid)['messages']))
+        store.update_repo_integrator(str(self.data), active_batch_id=batch['batch_id'])
+        self.assertIsNone(transcripts.cached_transcript_snapshot(
+            self.board, sid, has_history=False, include_question_cards=True,
+        ))
 
     def test_board_without_sessions_reads_native_log_and_skips_prewarm(self):
         path = self.add_codex_log(ROOT, log_message('assistant', 'native answer'))

@@ -745,6 +745,7 @@ class _BoardEventStreams(threading.Condition):
 
 class Board(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 64
 
     def __init__(self, address, handler):
         super().__init__(address, handler)

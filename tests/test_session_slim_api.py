@@ -97,6 +97,66 @@ class SessionSlimAPITest(unittest.TestCase):
         self.assertEqual(status, 200, raw)
         return {row['session_id']: row for row in json.loads(raw)['sessions']}, len(raw)
 
+    def test_worktree_and_integrator_keep_list_state_without_duplicate_history(self):
+        store = self.board.worktree_store
+        repo = Path(self.board.worktree_store.data_dir).resolve() / 'repo'
+        self.add_session(PLAIN_SID, cwd=str(repo / 'isolated'))
+        handoff = {
+            'state': 'settled', 'integrator_session_id': ROOT_SID, 'batch_id': 'batch-19', 'batch_seq': 19,
+            'merged_commit': 'commit', 'target_branch': 'main', 'final_answer_summary': '发布说明' * 2000,
+            'final_answer_excerpt': '发布摘要', 'error_detail_excerpt': '排查摘要',
+        }
+        meta = {
+            'merged_at': 2, 'merged_head': 'head', 'merged_target': 'main', 'merged_commit': 'commit',
+            'default_target_branch': 'main', 'title': '独立任务', 'bound_session_id': PLAIN_SID,
+            'auto_merge': {'state': 'merged', 'deploy_handoff': handoff}, 'deploy_handoff': handoff,
+            'deploy_session_ids': [{'session_id': WORKER_SID, 'message': '发布历史' * 1500}],
+            'deferred_deploy': {'requested': False}, 'gc': {'reason': 'idle'},
+        }
+        record = store.create_worktree(
+            PLAIN_SID, repo_root=str(repo), worktree_path=str(repo / 'isolated'), branch_name='isolated',
+            base_ref='main', base_commit='base', host='codex', managed_by_tower=True, status='merged', meta=meta,
+        )
+        events = [{'at': i + 1, 'kind': 'merge', 'target_branch': 'main', 'message': '历史事件' * 1000}
+                  for i in range(20)]
+        batches = [{
+            'batch_id': f'batch-{i}', 'batch_seq': i, 'batch_size': 0, 'state': 'settled', 'target_branch': 'main',
+            'target_commit': 'commit', 'run_session_id': None, 'launch_id': None, 'job_ids': [],
+            'source_sessions': [], 'queued_at': i + 21, 'started_at': None, 'completed_at': i + 22,
+            'message': '历史批次' * 1000, 'post_deploy_commit': None,
+        } for i in range(20)]
+        store.upsert_repo_integrator(str(repo), ROOT_SID, title='集成与发布', host='codex', status='idle',
+                                     meta={'batches': batches, 'events': events})
+
+        slim, slim_size = self.list_rows()
+        full, full_size = self.list_rows('?detail=full')
+        self.assertLess(slim_size, full_size // 10)
+        slim_worktree, full_worktree = slim[PLAIN_SID]['worktree'], full[PLAIN_SID]['worktree']
+        self.assertEqual(full_worktree['meta'], record['meta'])
+        self.assertEqual(slim_worktree['meta'], {key: full_worktree['meta'][key] for key in (
+            'merged_at', 'merged_head', 'merged_target', 'merged_commit', 'default_target_branch', 'title',
+            'bound_session_id',
+        )} | {'deploy_session_ids': [{'session_id': WORKER_SID}]})
+        self.assertEqual(slim_worktree['auto_merge'], {'state': 'merged'})
+        self.assertEqual(full_worktree['auto_merge']['deploy_handoff'], handoff)
+        self.assertEqual(slim_worktree['deploy_handoff'], {
+            key: value for key, value in handoff.items() if key != 'final_answer_summary'
+        })
+        for key in full_worktree.keys() - {'meta', 'auto_merge', 'deploy_handoff'}:
+            self.assertEqual(slim_worktree[key], full_worktree[key], key)
+
+        slim_integrator, full_integrator = slim[ROOT_SID]['integrator'], full[ROOT_SID]['integrator']
+        self.assertEqual(full_integrator['events'], events)
+        self.assertEqual(len(full_integrator['batches']), len(batches))
+        expected = {key: value for key, value in full_integrator.items() if key not in {'batches', 'events'}}
+        self.assertEqual(slim_integrator, dict(expected, slim=True, batch_count=len(batches), event_count=len(events)))
+        self.assertEqual(slim[ROOT_SID]['content_stamp'], full[ROOT_SID]['content_stamp'])
+        self.assertEqual(routes.serialize_session_by_id(self.board, ROOT_SID)['integrator'], full_integrator)
+        self.assertEqual(routes.serialize_session_by_id(self.board, PLAIN_SID)['worktree'], full_worktree)
+        messages_status, _, messages = self.call(f'/api/sessions/{ROOT_SID}/messages')
+        self.assertEqual(messages_status, 200, messages)
+        self.assertEqual(json.loads(messages)['stamp'], slim[ROOT_SID]['content_stamp'])
+
     def test_default_list_is_slim_and_keeps_context_questions_and_live_state(self):
         self.add_team(ROOT_SID)
         self.add_team(HISTORY_SID)

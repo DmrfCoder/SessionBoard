@@ -4,6 +4,7 @@ Sans-I/O: feed records with ``receive()``, collect outgoing records with ``data_
 and drive timers with ``tick(now)``. Nothing here touches sockets, threads or clocks.
 """
 
+from collections import deque
 import struct
 
 from . import crypto, mux
@@ -86,7 +87,8 @@ class BufferFull(ValueError):
 
 class _Stream:
     __slots__ = ('id', 'send_window', 'recv_window', 'pending', 'pending_end', 'local_end', 'remote_end',
-                 'responded', 'body_length', 'body_sent', 'body_seen', 'event_stream', 'unacked', 'consumed')
+                 'queued_bytes', 'end_queued', 'responded', 'body_length', 'body_sent', 'body_seen', 'event_stream',
+                 'unacked', 'consumed')
 
     def __init__(self, stream_id):
         self.id = stream_id
@@ -96,6 +98,8 @@ class _Stream:
         self.pending_end = False
         self.local_end = False
         self.remote_end = False
+        self.queued_bytes = 0
+        self.end_queued = False
         self.responded = False
         self.body_length = 0     # request body length declared by the device
         self.body_sent = 0       # device: request body bytes queued so far
@@ -163,7 +167,8 @@ class SecureSession:
         self.role = role
         self.version = version
         self._records = RecordLayer(role, keys, version, max_records)
-        self._queue = []
+        self._control_queue = deque()
+        self._data_queue = deque()
         self.state = 'new' if role == 'agent' else 'awaiting_accept'
         self.close_code = None
         self.max_streams = max_streams
@@ -173,6 +178,7 @@ class SecureSession:
         self._streams = {}
         self._last_stream = 0          # highest stream id opened (by the device) so far
         self._conn_send_window = CONNECTION_WINDOW
+        self._conn_queued_bytes = 0
         self._conn_recv_window = CONNECTION_WINDOW
         self._conn_unacked = 0
         self._conn_consumed = 0
@@ -183,20 +189,35 @@ class SecureSession:
         self._sent_since_tick = False
         self._ping_counter = 0
 
-    def data_to_send(self):
-        """Encrypt every queued frame in order. A sender about to use its last sequence number sends CLOSE(rekey)."""
+    def has_pending_frames(self):
+        return bool(self._control_queue or self._data_queue)
+
+    def data_to_send(self, max_data_frames=None):
+        """Seal control frames first, then up to the given number of DATA frames."""
         records = []
         layer = self._records
-        while self._queue:
-            frame = self._queue.pop(0)
+        while self._control_queue or (self._data_queue and (max_data_frames is None or max_data_frames > 0)):
             if layer.send_seq >= layer.max_records:
-                self._queue = []
-                break
-            if layer.send_seq == layer.max_records - 1 and frame[0] != MuxType.CLOSE:
-                frame = mux.encode_close(ErrorCode.REKEY)
-                self._queue = []
                 self._mark_closed(ErrorCode.REKEY)
+                break
+            frame = self._control_queue.popleft() if self._control_queue else None
+            if layer.send_seq == layer.max_records - 1 and (frame is None or frame[0] != MuxType.CLOSE):
+                frame = mux.encode_close(ErrorCode.REKEY)
+                self._mark_closed(ErrorCode.REKEY)
+            elif frame is None:
+                stream_id, chunk, end = self._data_queue.popleft()
+                frame = mux.encode_data(stream_id, chunk, end)
+                stream = self._streams[stream_id]
+                stream.queued_bytes -= len(chunk)
+                self._conn_queued_bytes -= len(chunk)
+                if end:
+                    stream.end_queued = False
+                    self._maybe_finish(stream)
+                if max_data_frames is not None:
+                    max_data_frames -= 1
             records.append(layer.seal(frame))
+            if frame[0] == MuxType.CLOSE:
+                break
         if records:
             self._sent_since_tick = True
         return records
@@ -211,22 +232,25 @@ class SecureSession:
         self.state = 'closed'
         if self.close_code is None:
             self.close_code = code
+        self._control_queue.clear()
+        self._data_queue.clear()
         self._streams.clear()
         self._pending_total = 0
+        self._conn_queued_bytes = 0
 
     def accept(self, agent_name, now_ms):
         """Agent only: the first record of every session; tells the device the handshake succeeded."""
         if self.role != 'agent' or self.state != 'new':
             raise ValueError('accept is only valid once, on the agent')
-        self._queue.append(mux.encode_accept(agent_name, self.max_streams, self.heartbeat, int(now_ms)))
+        self._control_queue.append(mux.encode_accept(agent_name, self.max_streams, self.heartbeat, int(now_ms)))
         self.state = 'open'
 
     def close(self, code=ErrorCode.SHUTDOWN):
         """Immediately end the session: unsent frames are dropped and CLOSE is the last record."""
         if self.state == 'closed':
             return
-        self._queue = [mux.encode_close(code)]
         self._mark_closed(code)
+        self._control_queue.append(mux.encode_close(code))
 
     def _fail(self, code):
         self.close(code)
@@ -250,7 +274,7 @@ class SecureSession:
     def ping(self):
         self._require_open()
         self._ping_counter += 1
-        self._queue.append(mux.encode_ping(struct.pack('>Q', self._ping_counter)))
+        self._control_queue.append(mux.encode_ping(struct.pack('>Q', self._ping_counter)))
 
     # ----- outbound streams ---------------------------------------------------------------------------------------
 
@@ -282,7 +306,7 @@ class SecureSession:
         stream.body_length = body_length
         stream.local_end = body_length == 0
         self._streams[stream_id] = stream
-        self._queue.append(frame)
+        self._control_queue.append(frame)
         return stream_id
 
     def send_response(self, stream_id, status, headers=(), end_stream=False):
@@ -290,7 +314,7 @@ class SecureSession:
         stream = self._stream(stream_id)
         if self.role != 'agent' or stream.responded:
             raise ValueError('response already sent')
-        self._queue.append(mux.encode_response(stream_id, status, headers, end_stream, self.version))
+        self._control_queue.append(mux.encode_response(stream_id, status, headers, end_stream, self.version))
         stream.responded = True
         if end_stream:
             stream.local_end = True
@@ -318,11 +342,11 @@ class SecureSession:
         self._pump()
 
     def pending_bytes(self, stream_id=None):
-        """Queued but not yet window-permitted bytes; I/O layers use this for backpressure on their source."""
+        """Body bytes still waiting for flow credit or encryption."""
         if stream_id is None:
-            return self._pending_total
+            return self._pending_total + self._conn_queued_bytes
         stream = self._streams.get(stream_id)
-        return len(stream.pending) if stream else 0
+        return len(stream.pending) + stream.queued_bytes if stream else 0
 
     def cancel(self, stream_id, code=ErrorCode.CANCELLED):
         if self.state != 'open':
@@ -330,7 +354,7 @@ class SecureSession:
         stream = self._streams.pop(stream_id, None)
         if stream is None:
             return
-        self._queue.append(mux.encode_cancel(stream_id, code))
+        self._control_queue.append(mux.encode_cancel(stream_id, code))
         self._release(stream)
 
     def ack(self, stream_id, size):
@@ -347,7 +371,7 @@ class SecureSession:
             if not stream.remote_end:
                 stream.consumed += size
                 if stream.consumed >= STREAM_WINDOW // 2:
-                    self._queue.append(mux.encode_window(stream_id, stream.consumed))
+                    self._control_queue.append(mux.encode_window(stream_id, stream.consumed))
                     stream.recv_window += stream.consumed
                     stream.consumed = 0
         self._conn_unacked -= size
@@ -356,21 +380,26 @@ class SecureSession:
     def _credit_connection(self, size):
         self._conn_consumed += size
         if self._conn_consumed >= CONNECTION_WINDOW // 2:
-            self._queue.append(mux.encode_window(0, self._conn_consumed))
+            self._control_queue.append(mux.encode_window(0, self._conn_consumed))
             self._conn_recv_window += self._conn_consumed
             self._conn_consumed = 0
 
     def _release(self, stream):
-        """Forget a stream: drop its unsent data and return its unconsumed bytes to the connection window."""
+        """Release a cancelled stream's unsealed send and unconsumed receive credit."""
         self._pending_total -= len(stream.pending)
         stream.pending = bytearray()
+        if stream.queued_bytes or stream.end_queued:
+            self._data_queue = deque(entry for entry in self._data_queue if entry[0] != stream.id)
+            self._conn_queued_bytes -= stream.queued_bytes
+            self._conn_send_window += stream.queued_bytes
+            self._pump()
         if stream.unacked:
             self._conn_unacked -= stream.unacked
             self._credit_connection(stream.unacked)
             stream.unacked = 0
 
     def _maybe_finish(self, stream):
-        if stream.local_end and stream.remote_end and not stream.pending:
+        if stream.local_end and stream.remote_end and not stream.end_queued:
             self._streams.pop(stream.id, None)
 
     def _pump(self):
@@ -388,14 +417,16 @@ class SecureSession:
                 del stream.pending[:size]
                 stream.send_window -= size
                 self._conn_send_window -= size
+                stream.queued_bytes += size
+                self._conn_queued_bytes += size
                 self._pending_total -= size
                 end = stream.pending_end and not stream.pending
-                self._queue.append(mux.encode_data(stream.id, chunk, end))
+                self._data_queue.append((stream.id, chunk, end))
                 progress = True
                 if end:
                     stream.local_end = True
                     stream.pending_end = False
-                    self._maybe_finish(stream)
+                    stream.end_queued = True
 
     # ----- inbound ------------------------------------------------------------------------------------------------
 
@@ -423,17 +454,15 @@ class SecureSession:
                 return [Accepted(frame.agent_name, frame.max_streams, frame.heartbeat, frame.agent_time_ms)]
             if kind == MuxType.CLOSE:
                 self._mark_closed(frame.code)
-                self._queue = []
                 return [SessionClosed(frame.code, True)]
             raise _error(ErrorCode.UNEXPECTED_MESSAGE, 'expected ACCEPT')
         if self.state != 'open':
             raise _error(ErrorCode.UNEXPECTED_MESSAGE, 'session not accepted')
         if kind == MuxType.CLOSE:
             self._mark_closed(frame.code)
-            self._queue = []
             return [SessionClosed(frame.code, True)]
         if kind == MuxType.PING:
-            self._queue.append(mux.encode_pong(frame.payload))
+            self._control_queue.append(mux.encode_pong(frame.payload))
             return []
         if kind == MuxType.PONG:
             return [PongReceived(frame.payload)]
@@ -458,7 +487,7 @@ class SecureSession:
     def _on_window(self, frame):
         if frame.stream_id == 0:
             self._conn_send_window += frame.increment
-            if self._conn_send_window > MAX_WINDOW:
+            if self._conn_send_window + self._conn_queued_bytes > MAX_WINDOW:
                 raise _error(ErrorCode.FLOW_CONTROL_ERROR, 'connection window overflow')
         else:
             stream = self._streams.get(frame.stream_id)
@@ -467,7 +496,7 @@ class SecureSession:
                     raise _error(ErrorCode.PROTOCOL_ERROR, 'window for an unknown stream')
                 return []
             stream.send_window += frame.increment
-            if stream.send_window > MAX_WINDOW:
+            if stream.send_window + stream.queued_bytes > MAX_WINDOW:
                 raise _error(ErrorCode.FLOW_CONTROL_ERROR, 'stream window overflow')
         self._pump()
         return []
@@ -480,10 +509,10 @@ class SecureSession:
         self._last_stream = frame.stream_id
         # Refused streams never reach the application; their late DATA only returns connection credit.
         if frame.body_length > MAX_REQUEST_BODY:
-            self._queue.append(mux.encode_cancel(frame.stream_id, ErrorCode.MESSAGE_TOO_LARGE))
+            self._control_queue.append(mux.encode_cancel(frame.stream_id, ErrorCode.MESSAGE_TOO_LARGE))
             return []
         if len(self._streams) >= self.max_streams:
-            self._queue.append(mux.encode_cancel(frame.stream_id, ErrorCode.REFUSED_STREAM))
+            self._control_queue.append(mux.encode_cancel(frame.stream_id, ErrorCode.REFUSED_STREAM))
             return []
         stream = _Stream(frame.stream_id)
         stream.body_length = frame.body_length
@@ -534,7 +563,7 @@ class SecureSession:
                 raise _error(ErrorCode.PROTOCOL_ERROR, 'request body length mismatch')
         elif not stream.event_stream and stream.body_seen > MAX_RESPONSE_BODY:
             self._streams.pop(stream.id, None)
-            self._queue.append(mux.encode_cancel(stream.id, ErrorCode.MESSAGE_TOO_LARGE))
+            self._control_queue.append(mux.encode_cancel(stream.id, ErrorCode.MESSAGE_TOO_LARGE))
             self._release(stream)
             return [StreamCancelled(stream.id, ErrorCode.MESSAGE_TOO_LARGE, False)]
         if frame.end_stream:

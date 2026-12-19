@@ -46,7 +46,7 @@ from tatai.core import archive_bridge, hook_protocol, runtime_updater, schedule_
 from tatai.core.approvals.policy import HOST as TIER_HOST, TURBO as TIER_TURBO
 from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
-from tatai.core.events import board_signature, cached_host_stamp_probe, content_stamp, worktree_view_snapshot
+from tatai.core.events import _worktree_snapshot, board_signature, cached_host_stamp_probe, content_stamp
 from tatai.core.followup_state import _is_cli_runner, single_model_task_view
 from tatai.core.mid_turn import session_followup_wait_reason, session_supports_mid_turn_followup
 from tatai.core.outbox import build_session_outbox, list_unlanded_by_session
@@ -626,8 +626,26 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         agy_bridge_ready = antigravity_mid_turn_bridge_ready(server, probe_direct=True)
     if readonly is None:
         readonly = storage.get_all_session_prefs(worktree.worktree_store(server).data_dir, 'worktree')
-    records, deployments, children, integrators, conflicts, wt_snapshot = worktree_view_snapshot(
-        server, session_id=session_id,
+    wt_store = worktree.worktree_store(server)
+    wt_snapshot = _worktree_snapshot(server, wt_store)
+    records = wt_store.list_worktrees() if wt_snapshot is None else wt_snapshot['worktrees']
+    deployments = worktree.deployment_records(server, records=records)
+    conflicts = worktree.conflict_records(server, records=records)
+    children = worktree_integrator.hidden_session_ids(
+        server, rows=None if wt_snapshot is None else wt_snapshot['repo_integrators'],
+    )
+    slim_list = slim and session_id is None
+
+    def integrator_stamp(task):
+        return content_stamp(
+            server, task, continuations=continuations_map, outbox_stamps=outbox_stamps,
+            team_flags=team_flags, deploy_records=deployments, team_stamp_meta=team_stamp_meta,
+            team_ledger_stamps=team_ledger_stamps, _probe=host_probe,
+        )
+
+    integrators = worktree_integrator.integrator_session_views(
+        server, session_id=session_id, snapshot=wt_snapshot, slim=slim_list,
+        content_stamp_for=integrator_stamp if slim_list else None,
     )
     list_snapshot = getattr(perms, 'list_snapshot', None)
     permission_snapshot = list_snapshot() if callable(list_snapshot) else None
@@ -798,11 +816,8 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             task['async_watches'] = [_serialize_session_watch(job) for job in watches[task['session_id']]]
         if task.get('is_repo_integrator'):
             task['supports_mid_turn_followup'] = False
-            task['content_stamp'] = content_stamp(
-                server, task, continuations=continuations_map, outbox_stamps=outbox_stamps,
-                team_flags=team_flags, deploy_records=deployments, team_stamp_meta=team_stamp_meta,
-                team_ledger_stamps=team_ledger_stamps, _probe=host_probe,
-            )
+            if not slim_list:
+                task['content_stamp'] = integrator_stamp(task)
             active_run_sid = (task.get('integrator') or {}).get('active_run_session_id')
             if active_run_sid:
                 question_views.append((
@@ -981,7 +996,8 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         if (data or {}).get('pending') or task.get('needs_input') or task.get('needs_approval'):
             task['supports_mid_turn_followup'] = False
     if sessions:
-        worktree.annotate_sessions(server, sessions, records=records, readonly=readonly, snapshot=wt_snapshot)
+        worktree.annotate_sessions(server, sessions, records=records, readonly=readonly, snapshot=wt_snapshot,
+                                   slim=slim_list)
     for task in summaries:
         sid = task['session_id']
         if task.get('worktree_conflict_running'):
@@ -1197,7 +1213,7 @@ def _session_list_inputs(server, include_known_computers):
     payload = {
         'booted_at': server.booted_at, 'relay_connected': relay_connected(), 'trae': session_hosts.status(),
         'claude': claude_status(server), 'antigravity': antigravity_status(server),
-        'installed_hosts': _installed_hosts_map(server, sessions=[]),
+        'installed_hosts': _installed_hosts_map(server, sessions=None),
         'ui_preferences': load_ui_preferences(server, include_known_computers=include_known_computers),
     }
     # The SSE signature covers transcript/ledger changes. The list also exposes
@@ -1275,7 +1291,8 @@ def get_sessions(self, path, match):
         hit = cacheable and previous is not None and previous.fingerprint == fingerprint
         if hit:
             cache.move_to_end(partition)
-        elif use_fast_send and cacheable:
+        elif use_fast_send:
+            # Expired questions need a fresh poll. Concurrent callers can still share that poll.
             flight = in_flight.get(flight_key)
             if flight is None:
                 flight = in_flight[flight_key] = _SessionsFlight()
@@ -1288,8 +1305,7 @@ def get_sessions(self, path, match):
         return
 
     if flight is not None and not leader:
-        flight.done.wait()
-        if flight.response is not None:
+        if flight.done.wait(timeout=15.0) and flight.response is not None:
             _send_sessions_response(self, flight.response)
             return
 
@@ -1736,7 +1752,10 @@ def get_messages(self, path, match):
         if task is not None:
             task = dict(task)
     if task is None:
-        task = next(iter(worktree_integrator.integrator_session_views(self.server, session_id=session_id)), None)
+        snapshot = _worktree_snapshot(self.server, worktree.worktree_store(self.server))
+        task = next(iter(worktree_integrator.integrator_session_views(
+            self.server, session_id=session_id, snapshot=snapshot,
+        )), None)
     has_history = teams.has_team_history(session_id)
     # The authorization check is scoped to the requested path for share guests.
     if task is None and not has_history and not is_guest and query.get('resolve_alias') == ['1']:
@@ -1780,12 +1799,16 @@ def get_messages(self, path, match):
         )
         if (cached is not None and since_int == cached['message_count']
                 and rev_param == str(cached['revision'])):
-            target = teams.resolve_single_model_target(session_id)
-            if not (followup_outbox.has_unlanded(session_id) or (target and followup_outbox.has_unlanded(target))):
-                # Outbox state is reconciled separately from the stored transcript.
-                snapshot_stamp = stamp if task is None else content_stamp(self.server, task, include_outbox=False)
-                if snapshot_stamp == cached['content_stamp']:
-                    raw = cached['result']
+            if task and task.get('is_repo_integrator'):
+                # This snapshot validates each child version, source title and pending outbox entry.
+                raw = cached['result']
+            else:
+                target = teams.resolve_single_model_target(session_id)
+                if not (followup_outbox.has_unlanded(session_id) or (target and followup_outbox.has_unlanded(target))):
+                    # Outbox state is reconciled separately from the stored transcript.
+                    snapshot_stamp = stamp if task is None else content_stamp(self.server, task, include_outbox=False)
+                    if snapshot_stamp == cached['content_stamp']:
+                        raw = cached['result']
     if raw is None:
         raw = read_transcript(
             self.server, session_id, ledger_only=task is None, include_question_cards=include_question_cards,

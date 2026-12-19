@@ -602,6 +602,30 @@ test('mountComputerSwitcher renders trigger, popover, rename, 2-step unbind, bin
   assert.ok(doc.getElementById('computer-bind-backdrop'), 'quick add button opens bind modal directly');
   ui.closeBindModal();
 
+  // A transient reconnect hides the banner until the grace period has expired.
+  const originalSetTimeout = win.setTimeout;
+  const originalClearTimeout = win.clearTimeout;
+  const timers = new Map();
+  let timerId = 0;
+  win.setTimeout = (fn, delay) => { timers.set(++timerId, {fn, delay}); return timerId; };
+  win.clearTimeout = (id) => timers.delete(id);
+  const recoveryUntil = Date.now() + 2500;
+  items = items.map((x) => (x.id === 'peer-2' ? { ...x, state: 'waiting', reason: 'interrupted', recoveryUntil } : x));
+  notify();
+  assert.equal(detail.querySelector('#computer-status-banner'), null);
+  const expiry = [...timers.values()].find(({delay}) => delay > 2000 && delay <= 2500);
+  assert.ok(expiry, 'grace period should schedule a redraw');
+  const realNow = Date.now;
+  try {
+    Date.now = () => recoveryUntil;
+    expiry.fn();
+    assert.ok(detail.querySelector('#computer-status-banner'));
+  } finally {
+    Date.now = realNow;
+    win.setTimeout = originalSetTimeout;
+    win.clearTimeout = originalClearTimeout;
+  }
+
   // Offline banner renders when active remote peer goes offline
   items = items.map((x) => (x.id === 'peer-2' ? { ...x, state: 'offline', reason: 'offline' } : x));
   notify();

@@ -43,9 +43,10 @@ _antigravity_wake_lock = threading.Lock()
 _antigravity_last_wake = 0.0
 _LIBSYSTEM_PIDPATH = []
 _direct_bridge_cache_lock = threading.Lock()
-_direct_bridge_cache = {'ts': None, 'value': False}
-_running_direct_bridge_cache = {'ts': None, 'value': False}
+_direct_bridge_cache = {}
+_running_direct_bridge_cache = {}
 _DIRECT_BRIDGE_CACHE_TTL = 2.0
+_DIRECT_BRIDGE_CACHE_LIMIT = 16
 
 
 def _resolve_gemini_home(*, gemini_home=None, home=None):
@@ -258,13 +259,17 @@ def direct_bridge_available(*, gemini_home=None, home=None, require_running=Fals
     if not ANTIGRAVITY_DIRECT_HUB_ENABLED:
         return False
     cache = _running_direct_bridge_cache if require_running else _direct_bridge_cache
-    use_cache = gemini_home is None and home is None and not os.environ.get('TATAI_TEST_GUARD_LOG')
-    if use_cache:
-        now = time.monotonic()
+    if not os.environ.get('TATAI_TEST_GUARD_LOG'):
+        # System bundle fallback is available only when neither path was supplied.
+        key = (str(_resolve_gemini_home(gemini_home=gemini_home, home=home).absolute()),
+               str(Path(home).absolute() if home is not None else Path.home().absolute()),
+               _allow_system_bundles(gemini_home=gemini_home, home=home))
         with _direct_bridge_cache_lock:
-            cached_ts = cache['ts']
-            if cached_ts is not None and (now - cached_ts) < _DIRECT_BRIDGE_CACHE_TTL:
-                return cache['value']
+            cached = cache.get(key)
+            if cached is not None and time.monotonic() - cached[0] < _DIRECT_BRIDGE_CACHE_TTL:
+                return cached[1]
+    else:
+        key = None
     available = False
     if resolve_direct_agentapi(gemini_home=gemini_home, home=home) is not None:
         if discover_local_hubs(gemini_home=gemini_home, home=home):
@@ -272,10 +277,12 @@ def direct_bridge_available(*, gemini_home=None, home=None, require_running=Fals
         elif (not require_running and _allow_system_bundles(gemini_home=gemini_home, home=home)
               and _desktop_bundle_candidates(home=home)):
             available = True
-    if use_cache:
+    if key is not None:
         with _direct_bridge_cache_lock:
-            cache['ts'] = time.monotonic()
-            cache['value'] = available
+            cache.pop(key, None)
+            cache[key] = (time.monotonic(), available)
+            if len(cache) > _DIRECT_BRIDGE_CACHE_LIMIT:
+                del cache[next(iter(cache))]
     return available
 
 

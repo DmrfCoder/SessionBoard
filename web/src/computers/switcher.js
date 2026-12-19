@@ -1,6 +1,8 @@
 // Unified Multi-Computer Switcher UI (zero-reload hot-swap, in-board PIN binding, inline rename/unbind,
 // keyboard shortcuts, and non-blocking offline recovery banner). Shared by both the local board and the
-// remote web shell without importing any socket or relay modules.
+// remote web shell without owning a socket or relay connection.
+
+import { isRecoveryBuffered } from '../remote/status.js';
 
 const LAPTOP_SVG = '<svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.25" width="13" height="9" rx="1.75"/><path d="M1.25 14.5h15.5"/></svg>';
 const PLUS_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>';
@@ -584,7 +586,7 @@ export function mountComputerSwitcher({
 
   function displayedComputer(comp) {
     if (comp && peerActions.get(comp.id) === 'reconnect') {
-      return {...comp, state: 'connecting', reason: null, retryAt: 0};
+      return {...comp, state: 'connecting', reason: null, retryAt: 0, recoveryUntil: 0};
     }
     return comp;
   }
@@ -1310,6 +1312,7 @@ export function mountComputerSwitcher({
   }
 
   let bannerTickTimer = 0;
+  let bannerRecoveryTimer = 0;
 
   function syncBannerTick(needsTick) {
     if (!needsTick) {
@@ -1328,6 +1331,8 @@ export function mountComputerSwitcher({
   }
 
   function renderOfflineBanner() {
+    win.clearTimeout?.(bannerRecoveryTimer);
+    bannerRecoveryTimer = 0;
     const active = displayedComputer(manager.active());
     const items = manager.list();
     const detailSection = typeof doc.querySelector === 'function' ? doc.querySelector('section.detail') : null;
@@ -1342,7 +1347,17 @@ export function mountComputerSwitcher({
       && ['offline', 'waiting', 'connecting', 'revoked', 'keyLost'].includes(active.state),
     );
 
-    if (!needsBanner) {
+    const isRevoked = active?.state === 'revoked' || active?.state === 'keyLost';
+    const now = Date.now();
+    const buffered = needsBanner && isRecoveryBuffered({
+      ...active, terminal: isRevoked, agentOnline: active.state !== 'offline',
+    }, now);
+    if (buffered) {
+      bannerRecoveryTimer = win.setTimeout?.(renderOfflineBanner, active.recoveryUntil - now);
+      bannerRecoveryTimer?.unref?.();
+    }
+
+    if (!needsBanner || buffered) {
       syncBannerTick(false);
       if (bannerEl) {
         bannerEl.remove();
@@ -1353,7 +1368,6 @@ export function mountComputerSwitcher({
 
     const alternatives = items.filter((c) => c.id !== active.id && c.state !== 'unpaired' && !c.needsUnlock);
     const otherOnline = alternatives.find((c) => c.state === 'connected') || alternatives[0];
-    const isRevoked = active.state === 'revoked' || active.state === 'keyLost';
     const retrySec = !isRevoked && Number(active.retryAt) > 0
       ? Math.max(0, Math.round((Number(active.retryAt) - Date.now()) / 1000))
       : 0;
@@ -1477,6 +1491,7 @@ export function mountComputerSwitcher({
       clearDragState({commit: false, animateSettle: false});
       unsub?.();
       syncBannerTick(false);
+      win.clearTimeout?.(bannerRecoveryTimer);
       closePopover();
       closeBindModal();
       if (bannerEl) bannerEl.remove();

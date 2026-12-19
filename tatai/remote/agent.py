@@ -236,6 +236,7 @@ class AgentConnector:
         self._out = []
         self._events = []
         self._conns = {}
+        self._last_data_conn = None
         self.link_state = 'closed'
         self.require_confirmation = require_confirmation
         self.confirmation_timeout = confirmation_timeout
@@ -265,6 +266,7 @@ class AgentConnector:
             share_id = conn.share_scope.share_id if conn.share_scope is not None else None
             self._events.append(ConnectionEnded(conn.id, conn.device_id, code, by_peer, share_id=share_id))
         self._conns = {}
+        self._last_data_conn = None
 
     def _forget_pairing(self, conn, code, now=None):
         """However a connection ends: give back its attempt slot and retire its pending confirmation request."""
@@ -348,22 +350,47 @@ class AgentConnector:
         events, self._events = self._events, []
         return events
 
-    def data_to_send(self):
+    def has_pending_data(self):
+        return bool(self._out) or any(conn.session is not None and conn.session.has_pending_frames()
+                                      for conn in self._conns.values())
+
+    def data_to_send(self, max_data_per_conn=None, *, max_data_frames=None):
+        """Drain relay and session control frames, then share the DATA budget across connections."""
         for conn in list(self._conns.values()):
-            self._flush(conn)
+            self._flush(conn, max_data_frames=0)
+        if max_data_per_conn != 0 and max_data_frames != 0:
+            conns = list(self._conns.values())
+            if max_data_frames is not None:
+                # Resume after the last served connection if the shared budget ran out.
+                for index, conn in enumerate(conns):
+                    if conn.id == self._last_data_conn:
+                        conns = conns[index + 1:] + conns[:index + 1]
+                        break
+            for conn in conns:
+                limit = max_data_per_conn
+                if max_data_frames is not None:
+                    limit = max_data_frames if limit is None else min(limit, max_data_frames)
+                sent = self._flush(conn, max_data_frames=limit)
+                if sent and max_data_frames is not None:
+                    self._last_data_conn = conn.id
+                    max_data_frames -= sent
+                    if max_data_frames == 0:
+                        break
         out, self._out = self._out, []
         if out:
             self._link_sent_since_tick = True
         return out
 
-    def _flush(self, conn):
+    def _flush(self, conn, max_data_frames=None):
         session = conn.session
         if session is None:
-            return
-        for record in session.data_to_send():
+            return 0
+        records = session.data_to_send(max_data_frames=max_data_frames)
+        for record in records:
             self._out.append(envelope.encode_data(conn.id, record))
         if session.state == 'closed' and conn.id in self._conns:
             self._end(conn, session.close_code, by_peer=False)
+        return len(records)
 
     def _send_inner(self, conn, payload):
         self._out.append(envelope.encode_data(conn.id, payload))

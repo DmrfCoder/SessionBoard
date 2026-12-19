@@ -178,7 +178,7 @@ class SessionsRoutePerfTest(unittest.TestCase):
             self.assertEqual(row['title'], 'New title')
             self.assertEqual(project.call_count, 2)
 
-    def check_single_flight(self, *, fail_leader, write_during_build=False):
+    def check_single_flight(self, *, fail_leader, write_during_build=False, expired_questions=False):
         self.add_session('ordinary')
         routes._session_list_inputs(self.server, True)
         entered, release, waiters_ready = (threading.Event() for _ in range(3))
@@ -189,14 +189,16 @@ class SessionsRoutePerfTest(unittest.TestCase):
         done = threading.Event()
         joins = 0
 
-        def wait():
+        def wait(*, timeout):
             nonlocal joins
+            self.assertEqual(timeout, 15.0)
             with join_lock:
                 joins += 1
                 if joins == request_count - 1:
                     waiters_ready.set()
             if not done.wait(10):
                 raise AssertionError('flight did not wake its waiters')
+            return True
 
         def project(*args, **kwargs):
             if not entered.is_set():
@@ -209,7 +211,14 @@ class SessionsRoutePerfTest(unittest.TestCase):
                 return result
             return original_project(*args, **kwargs)
 
-        with patch.object(routes, '_SessionsFlight', side_effect=lambda: flight_class(
+        question_state = routes._session_question_cache_state
+
+        def cache_state(*args):
+            questions, expired = question_state(*args)
+            return questions, expired or expired_questions
+
+        with patch.object(routes, '_session_question_cache_state', side_effect=cache_state), \
+             patch.object(routes, '_SessionsFlight', side_effect=lambda: flight_class(
             done=SimpleNamespace(wait=wait, set=done.set),
         )), patch.object(routes, '_session_summary_rows', side_effect=project) as builds, \
              ThreadPoolExecutor(request_count) as pool:
@@ -236,6 +245,8 @@ class SessionsRoutePerfTest(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(body)['sessions'][0]['session_id'], 'ordinary')
             self.assertFalse(self.server._sessions_in_flight)
+            if expired_questions:
+                self.assertFalse(self.server._sessions_cache)
             if write_during_build:
                 self.assertEqual(json.loads(body)['sessions'][0]['title'], 'ordinary')
                 self.assertFalse(self.server._sessions_cache)
@@ -249,6 +260,48 @@ class SessionsRoutePerfTest(unittest.TestCase):
 
     def test_single_flight_delivers_built_snapshot_after_a_write(self):
         self.check_single_flight(fail_leader=False, write_during_build=True)
+
+    def test_single_flight_shares_expired_questions_without_persisting_result(self):
+        self.check_single_flight(fail_leader=False, expired_questions=True)
+
+    def test_single_flight_timeout_calculates_without_replacing_leader(self):
+        self.add_session('ordinary')
+        entered, release = threading.Event(), threading.Event()
+        done = Mock()
+        done.wait.return_value = False
+        flight = routes._SessionsFlight(done=done)
+        original_project = routes._session_summary_rows
+
+        def project(*args, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                self.assertTrue(release.wait(10))
+            return original_project(*args, **kwargs)
+
+        with patch.object(routes, '_SessionsFlight', return_value=flight) as create, \
+             patch.object(routes, '_session_summary_rows', side_effect=project) as builds, \
+             ThreadPoolExecutor(1) as pool:
+            leader = pool.submit(self.request)
+            try:
+                self.assertTrue(entered.wait(10))
+                fallback = self.request()
+                self.assertIs(next(iter(self.server._sessions_in_flight.values())), flight)
+                self.assertIsNone(flight.response)
+                done.wait.assert_called_once_with(timeout=15.0)
+                create.assert_called_once()
+                self.assertEqual(builds.call_count, 2)
+            finally:
+                release.set()
+            self.assertEqual(leader.result(timeout=10), fallback)
+            done.set.assert_called_once()
+            self.assertFalse(self.server._sessions_in_flight)
+
+    def test_list_inputs_reuse_observed_hosts(self):
+        for host in ('codex', 'claude', 'antigravity'):
+            self.add_session(host, provider=host)
+        installed_hosts_map = routes._installed_hosts_map
+        routes._session_list_inputs(self.server, True)
+        installed_hosts_map.assert_called_once_with(self.server, sessions=None)
 
     def test_incremental_wire_response_matches_full_projection(self):
         self.seed_teams()
@@ -465,6 +518,7 @@ class SessionsRoutePerfTest(unittest.TestCase):
             with patch.object(events, 'transcript_file_stamp', wraps=events.transcript_file_stamp) as probe:
                 second = events.board_signature(self.server)
                 self.assertIn(cold_path, [call.args[0] for call in probe.call_args_list])
+            stamps = self.server._signature_cache.host_stamps
             self.assertNotEqual(first, second)
             self.assertNotEqual(stamps['cold'], original)
             self.assertNotIn('orphan', stamps)

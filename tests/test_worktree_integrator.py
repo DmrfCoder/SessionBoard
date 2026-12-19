@@ -408,8 +408,10 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         pending = self.store.get_worktree(sid)['meta']['pending_post_deploy_continuation']
         self.assertEqual(pending['mode'], 'report')
         self.assertGreater(len(pending['final_answer_summary']), 320)
+        prompt = integration._post_deploy_report_prompt(pending)
+        self.assertEqual(launched['prompt'], f"<session-board-request>{pending['request_id']}</session-board-request>\n{prompt}")
         self.report_followup.assert_called_once_with(
-            self.board, sid, launched['prompt'], pending['request_id'], task_kind='post_deploy_report',
+            self.board, sid, prompt, pending['request_id'], task_kind='post_deploy_report',
         )
 
     def test_transcript_hides_native_deploy_report_trigger(self):

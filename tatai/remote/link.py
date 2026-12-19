@@ -50,6 +50,9 @@ _WS_LOGGER = logging.getLogger('tatai.remote.link.websockets')
 _WS_LOGGER.setLevel(logging.WARNING)
 
 WEBSOCKETS_MISSING = '中继功能需要 Python 依赖 websockets，当前未安装；其他功能不受影响'
+_OUTBOX_DATA_HIGH_WATER = 8
+_OUTBOX_DATA_LOW_WATER = 4
+_DATA_FRAMES_PER_CONN = 4
 
 
 class WebsocketsUnavailable(RuntimeError):
@@ -414,10 +417,16 @@ class RelayLink:
 
     def flush(self):
         connector = self._get_connector()
-        out = connector.data_to_send() if connector is not None else []
-        if self._outbox is not None:
-            for raw in out:
-                self._outbox.put_nowait(raw)
+        outbox = self._outbox
+        if connector is not None:
+            if outbox is None:
+                connector.data_to_send()
+            else:
+                # Leave bulk DATA unsealed so a later control frame can still take the next sequence number.
+                room = max(0, _OUTBOX_DATA_HIGH_WATER - outbox.qsize())
+                for raw in connector.data_to_send(max_data_per_conn=_DATA_FRAMES_PER_CONN if room else 0,
+                                                  max_data_frames=room):
+                    outbox.put_nowait(raw)
         if self._on_flushed is not None:
             self._on_flushed()
 
@@ -602,6 +611,14 @@ class RelayLink:
             while True:
                 raw = await outbox.get()
                 await ws.send(raw)
+                if self._outbox is outbox and outbox.qsize() <= _OUTBOX_DATA_LOW_WATER:
+                    connector = self._get_connector()
+                    if connector is not None and connector.has_pending_data():
+                        # A writable socket can complete send() without yielding. Let the reader and
+                        # posted callbacks queue any controls before sealing the next DATA batch.
+                        await asyncio.sleep(0)
+                        if self._outbox is outbox and outbox.qsize() <= _OUTBOX_DATA_LOW_WATER:
+                            self.flush()
         except asyncio.CancelledError:
             raise
         except Exception:
