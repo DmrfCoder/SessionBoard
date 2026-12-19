@@ -711,7 +711,8 @@ def _unique_branch(root, session_id, title):
 
 
 def create_worktree(repo_root, *, session_id, title='', host='codex', channel=None,
-                    base_ref=None, store=None, data_dir=None, meta=None, auto_merge_on_complete=True):
+                    base_ref=None, store=None, data_dir=None, meta=None, auto_merge_on_complete=True,
+                    auto_deploy_after_merge=True):
     """Create a clean checkout pinned to the resolved base commit and persist its identity.
 
     A successful result contains the store record plus `ok`. A failed Git
@@ -749,7 +750,8 @@ def create_worktree(repo_root, *, session_id, title='', host='codex', channel=No
         _mkdir_owned(bucket)
         path = bucket / uuid.uuid4().hex
         metadata = {**(meta or {}), 'default_target_branch': _local_branch(root, ref) or _branch(root),
-                    'auto_merge_on_complete': bool(auto_merge_on_complete)}
+                    'auto_merge_on_complete': bool(auto_merge_on_complete),
+                    'auto_deploy_after_merge': bool(auto_deploy_after_merge)}
         row = store.create_worktree(
             session_id, repo_root=root, worktree_path=str(path), branch_name=branch,
             base_ref=ref, base_commit=commit, host=host, channel=channel, status='creating',

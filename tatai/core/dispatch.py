@@ -372,15 +372,21 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
     request_id = spec['request_id']
     raw = spec.get('raw_prompt') or editable_prompt(spec['prompt'], keep_worktree_context=True) or ''
     clean_prompt = spec.get('clean_prompt') or editable_prompt(raw) or ''
-    internal = bool((spec.get('internal_worktree_task') and not continuation) or spec.get('internal_team_step')
+    team_step = bool(spec.get('internal_team_step'))
+    internal = bool((spec.get('internal_worktree_task') and not continuation)
                     or request_id.startswith('worktree_conflict_') or spec.get('stage') == 'restating'
                     or spec.get('guest_tool_policy') in {'readonly', 'owner_approval'} or spec.get('workflow_read_only'))
-    prompt = antigravity_queue.delivery_text(raw if reporting else antigravity_worktree_prompt(raw, record), request_id)
+    allow_auto_deploy = not internal and (
+        spec.get('coordinator_auto_deploy') is True if team_step else not teams.root_for_worker_session(session_id)
+    )
+    if not reporting:
+        raw = antigravity_worktree_prompt(raw, record, board=board, allow_auto_deploy=allow_auto_deploy)
+    prompt = antigravity_queue.delivery_text(raw, request_id)
     register_followup_intent(board, session_id, spec, prompt)
     if spec.get('team_step_model') is not None or not direct_bridge_available():
         result = dispatch_app_followup(board, session_id, dict(spec, prompt=prompt))
         if not reporting:
-            arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
+            arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal or team_step,
                                     request_id=request_id, **({'continuation': True} if continuation else {}))
         return result
 
@@ -408,7 +414,7 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
             ) if spec.get(key)},
         })
         if not reporting:
-            arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
+            arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal or team_step,
                                     request_id=request_id, **({'continuation': True} if continuation else {}))
     followup_outbox.sync_from_followup(session_id, request_id, status='starting')
     return start_direct_antigravity_send(
@@ -573,7 +579,8 @@ def _launch_cli_followup_spec(board, session_id, spec):
         if record and not Path(record['worktree_path']).is_dir():
             cwd = record['repo_root']
     else:
-        prompt = worktree_deploy_prompt(prompt, record)
+        allow_auto_deploy = not (internal or task.get('is_team_worker') or teams.root_for_worker_session(session_id))
+        prompt = worktree_deploy_prompt(prompt, record, board=board, allow_auto_deploy=allow_auto_deploy)
     native = task.get('native_session_id') or session_id
     if provider in ('claude', 'antigravity'):
         model, effort = sticky_model_effort(provider, task, model, effort)

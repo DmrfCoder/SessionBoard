@@ -268,26 +268,26 @@ class WorktreeCoreTests(GitWorktreeFixture):
         commit = 'auto_commit_main_after_deploy'
         isolated = 'enforce_isolated_writes'
         sync = 'sync_remote_before_deploy'
-        self.assertEqual(self.store.get_settings(), {merge: True, commit: True, isolated: True, sync: True})
+        deploy = 'auto_deploy_after_merge'
+        defaults = {merge: True, commit: True, isolated: True, sync: True, deploy: True}
+        self.assertEqual(self.store.get_settings(), defaults)
         self.assertEqual(
-            self.store.set_settings({merge: False}), {merge: False, commit: True, isolated: True, sync: True},
+            self.store.set_settings({merge: False}), {**defaults, merge: False},
         )
         self.assertEqual(
-            self.store.set_settings({commit: False}), {merge: False, commit: False, isolated: True, sync: True},
+            self.store.set_settings({commit: False}), {**defaults, merge: False, commit: False},
         )
+        saved = {**defaults, commit: False, sync: False, deploy: False}
         self.assertEqual(
-            self.store.set_settings({merge: True, commit: False, sync: False}),
-            {merge: True, commit: False, isolated: True, sync: False},
+            self.store.set_settings({merge: True, commit: False, sync: False, deploy: False}), saved,
         )
-        for key in (merge, commit, sync):
+        for key in (merge, commit, sync, deploy):
             for invalid in (None, 0, 1, 'false', [], {}):
                 with self.subTest(key=key, invalid=invalid), self.assertRaises(ValueError):
                     self.store.set_settings({key: invalid})
         with self.assertRaises(ValueError):
             self.store.set_settings({merge: False, 'unknown': True})
-        self.assertEqual(
-            get_worktree_store(self.data).get_settings(), {merge: True, commit: False, isolated: True, sync: False},
-        )
+        self.assertEqual(get_worktree_store(self.data).get_settings(), saved)
 
     def test_auto_merge_no_changes_and_disabled_recheck_do_not_commit(self):
         row, path = self.create()

@@ -859,7 +859,8 @@ class ScheduleEngine:
             'folderPath': config['cwd'], 'prompt': prompt,
             'worktree_mode': mode,
         }
-        for key in ('model', 'effort', 'team', 'referenced_sessions', 'worktree_base_ref', 'worktree_auto_merge'):
+        for key in ('model', 'effort', 'team', 'referenced_sessions', 'worktree_base_ref', 'worktree_auto_merge',
+                    'worktree_auto_deploy'):
             if key in config:
                 payload[key] = config[key]
         if team_id:

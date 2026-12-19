@@ -242,7 +242,7 @@ class ClaudeHandlers:
             question = append_referenced_sessions_prompt(image_prompt(prompt, paths, tool='Read'), context_block)
             if question:
                 question = with_reply_style(question)
-            full_prompt = worktree_deploy_prompt(question, launch.record if launch else None)
+            full_prompt = worktree_deploy_prompt(question, launch.record if launch else None, board=self.server)
             readonly = bool(launch and launch.main_readonly)
             if readonly:
                 full_prompt = main_readonly_prompt(full_prompt)

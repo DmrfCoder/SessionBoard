@@ -208,6 +208,13 @@ function resetTitleEdit(){
   saveCustomTitle(titleEditSessionId,'')
 }
 
+function supportsAutoDeployToggle(task){
+  const guest=typeof isShareGuest==='function'&&isShareGuest();
+  return !guest&&!!task&&!task.is_draft_creating&&task.provider!=='trae'&&
+    task.is_repo_integrator!==true&&task.main_readonly!==true&&task.worktree?.managed_by_tower===true&&
+    !['creating','cleaned','orphaned'].includes(task.worktree.status)
+}
+
 function showTask(){
   const task=tasks.find(x=>x.session_id===selected);
   if(typeof Tatai!=='undefined'){
@@ -299,6 +306,24 @@ function showTask(){
     if(pinLabelEl)pinLabelEl.textContent=pinLabel;
     else pinBtn.textContent=pinLabel;
     pinBtn.title=pinTip
+  }
+  const autoDeployBtn=$('auto-deploy-toggle');
+  if(autoDeployBtn){
+    const visible=supportsAutoDeployToggle(task);
+    const enabled=task?.worktree?.auto_deploy_after_merge!==false;
+    const busy=visible&&sessionMutationBusy(pendingAutoDeployOverrides,task.session_id);
+    const label=!enabled?'合回后自动部署：已关闭（点击开启；仅在明确要求或手动操作时部署）'
+      :task?.worktree?.auto_merge_on_complete===false
+        ?'合回后自动部署：已开启（当前未开启自动合回，手动合并时默认勾选部署；点击关闭）'
+        :'合回后自动部署：已开启（点击关闭；本会话代码合回主干后将自动触发部署）';
+    autoDeployBtn.hidden=!visible;
+    autoDeployBtn.disabled=busy;
+    autoDeployBtn.classList.toggle('is-enabled',enabled);
+    autoDeployBtn.classList.toggle('is-action-busy',busy);
+    autoDeployBtn.setAttribute('aria-busy',String(busy));
+    autoDeployBtn.setAttribute('aria-pressed',String(enabled));
+    autoDeployBtn.setAttribute('aria-label',label);
+    autoDeployBtn.title=label
   }
   const shareBtn=$('share-session-btn');
   if(shareBtn){

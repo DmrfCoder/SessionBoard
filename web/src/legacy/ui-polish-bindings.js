@@ -96,6 +96,12 @@
     })
   }
 
+  $('auto-deploy-toggle')?.addEventListener('click',()=>{
+    const task=tasks.find(x=>x.session_id===selected);
+    if(!supportsAutoDeployToggle(task))return;
+    setWorktreeAutoDeploy(task.session_id,task.worktree.auto_deploy_after_merge===false)
+  });
+
   const chatSearchToggle=$('chat-search-toggle');
   const chatSearchInput=$('chat-search-input');
   const chatSearchPrev=$('chat-search-prev');

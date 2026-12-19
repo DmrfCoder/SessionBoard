@@ -20,6 +20,7 @@ RECORD = {
     'worktree_path': '/example/isolated checkout',
     'repo_root': '/example/main',
     'branch_name': 'tower/task',
+    'meta': {},
 }
 WORKSPACE = f"请在工作目录 {RECORD['worktree_path']} 下处理以下任务：\n\n"
 USER_TEXT = '修改筛选交互\n\n保留历史选择'
@@ -27,7 +28,7 @@ USER_TEXT = '修改筛选交互\n\n保留历史选择'
 
 class WorktreePromptDisplayTest(unittest.TestCase):
     def test_host_injections_keep_model_constraints_and_display_user_text(self):
-        deployment = worktree_guard.WORKTREE_DEPLOY_CONSTRAINT + '\n\n'
+        deployment = worktree_guard.WORKTREE_AUTO_DEPLOY_CONSTRAINT + '\n\n'
         for transport, prompt, expected in (
             ('Antigravity desktop new', antigravity_worktree_prompt(WORKSPACE + USER_TEXT, RECORD),
              deployment + WORKSPACE + USER_TEXT),
@@ -39,12 +40,27 @@ class WorktreePromptDisplayTest(unittest.TestCase):
             with self.subTest(transport=transport):
                 if transport.startswith('Antigravity desktop'):
                     context = worktree_guard.build_worktree_prompt_context(
-                        RECORD['worktree_path'], RECORD['repo_root'], RECORD['branch_name'])
+                        RECORD['worktree_path'], RECORD['repo_root'], RECORD['branch_name'], auto_deploy=True)
                     expected = context + '\n\n' + expected
                 self.assertEqual(prompt, expected)
                 self.assertEqual(presented_prompt(prompt), (USER_TEXT, None, None, []))
                 self.assertEqual(editable_prompt(prompt), USER_TEXT)
                 self.assertEqual(editable_prompt(prompt, keep_worktree_context=True), prompt)
+
+    def test_auto_deploy_guidance_is_replaced_when_turn_or_session_policy_changes(self):
+        enabled = antigravity_worktree_prompt(USER_TEXT, RECORD)
+        for record, allowed in (
+            (RECORD, False),
+            ({**RECORD, 'meta': {'auto_merge_on_complete': False}}, True),
+            ({**RECORD, 'meta': {'auto_deploy_after_merge': False}}, True),
+        ):
+            with self.subTest(record=record, allowed=allowed):
+                disabled = antigravity_worktree_prompt(enabled, record, allow_auto_deploy=allowed)
+                self.assertNotIn(worktree_guard.AUTO_DEPLOY_HANDOFF_GUIDANCE, disabled)
+                self.assertEqual(disabled.count(worktree_guard.WORKTREE_DEPLOY_CONSTRAINT), 1)
+                self.assertEqual(disabled.count(worktree_guard._CONTEXT_DEPLOY_HANDOFF_GUIDANCE), 1)
+                self.assertEqual(presented_prompt(disabled)[0], USER_TEXT)
+                self.assertEqual(antigravity_worktree_prompt(disabled, RECORD), enabled)
 
     def test_visual_guidance_is_hidden_with_language_references_images_and_quote(self):
         sid = '01234567-89ab-4cde-8123-0123456789ab'

@@ -90,6 +90,7 @@ function syncActiveDraftState({saveContent=false,touch=false}={}){
     team:d.team,teamCustomized:d.teamCustomized,
     worktreeMode:d.worktree?.manualMode||null,
     worktreeAutoMerge:d.worktree?.autoMergeManual?d.worktree.autoMerge:null,
+    worktreeAutoDeploy:d.worktree?.autoDeployManual?d.worktree.autoDeploy:null,
     worktreeBaseRef:d.worktree?.baseRef||'',
     previewText:text.trimStart().split(/\r?\n/,1)[0].slice(0,160),
     photoCount,refCount:d.refCount||0,
@@ -317,7 +318,7 @@ function startDraft(preset,pendingDraft=null){
       const host=(saved&&preset?.preserveHostIfExisting?saved.host:requestedHost)||saved?.host||'team';
       const hostChanged=saved&&host!==saved.host;
       const worktree=preset?.worktree;
-      const hasWorktreeOverride=worktree&&(worktree.manualMode||worktree.autoMergeManual||
+      const hasWorktreeOverride=worktree&&(worktree.manualMode||worktree.autoMergeManual||worktree.autoDeployManual||
         (worktree.baseRef&&worktree.baseRef!==(worktree.preflight?.current_branch||worktree.preflight?.base_ref)));
       draft={
         id:saved?.id||newDraftId(),scope,root,name:preset?.name||saved?.name||'',
@@ -424,6 +425,10 @@ function renderDraftIntro(){
       if(typeof saved.worktreeAutoMerge==='boolean'){
         choice.autoMerge=saved.worktreeAutoMerge;
         choice.autoMergeManual=true
+      }
+      if(typeof saved.worktreeAutoDeploy==='boolean'){
+        choice.autoDeploy=saved.worktreeAutoDeploy;
+        choice.autoDeployManual=true
       }
       if(choice.cwd&&saved.worktreeBaseRef&&choice.baseRef!==saved.worktreeBaseRef&&typeof refreshWorktreeChoice==='function'){
         choice.baseRef=saved.worktreeBaseRef;

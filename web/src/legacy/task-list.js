@@ -977,7 +977,13 @@ function visibleTasks(){
 }
 
 const pendingPinOverrides=new Map(),pendingTitleOverrides=new Map();
+const pendingAutoDeployOverrides=new Map();
 const SESSION_MUTATION_SETTLE_MS=5000;
+
+function applySessionFieldPatch(task,patch,group){
+  if(!group)Object.assign(task,patch);
+  else if(task[group])task[group]={...task[group],...patch}
+}
 
 function sessionMutationBusy(overrides,id){
   const entry=overrides.get(archiveOverrideKey(archiveScope(),id));
@@ -986,7 +992,7 @@ function sessionMutationBusy(overrides,id){
 
 function applySessionListOverrides(items,{scope=archiveScope(),authoritative=true,startedAt=Date.now()}={}){
   let visible=applyPendingArchiveOverrides(items,{scope,authoritative});
-  for(const overrides of [pendingPinOverrides,pendingTitleOverrides]){
+  for(const overrides of [pendingPinOverrides,pendingTitleOverrides,pendingAutoDeployOverrides]){
     for(const [key,entry] of overrides){
       if(entry.scope===scope&&entry.settled&&startedAt>=entry.expiresAt)overrides.delete(key);
     }
@@ -995,11 +1001,14 @@ function applySessionListOverrides(items,{scope=archiveScope(),authoritative=tru
       const key=archiveOverrideKey(scope,task.session_id);
       const entry=overrides.get(key);
       if(!entry)return task;
-      if(authoritative&&entry.settled&&entry.matches(task,entry.patch)){
+      if(authoritative&&entry.settled&&(!entry.group||startedAt>=entry.settledAt)&&entry.matches(task,entry.patch)){
         overrides.delete(key);
         return task
       }
-      return {...task,...entry.patch}
+      if(entry.group&&!task[entry.group])return task;
+      const updated={...task};
+      applySessionFieldPatch(updated,entry.patch,entry.group);
+      return updated
     })
   }
   return typeof applyMarkedReadStamps==='function'?applyMarkedReadStamps(visible,scope,authoritative,startedAt):visible
@@ -1040,21 +1049,22 @@ function renderSessionMutation(id){
   if(typeof showTask==='function'&&selected===id)showTask()
 }
 
-async function changeSessionFields(id,overrides,makePatch,matches,send,onStart,onError){
+async function changeSessionFields(id,overrides,makePatch,matches,send,onStart,onError,group){
   const scope=archiveScope(),key=archiveOverrideKey(scope,id);
   const task=tasks.find(item=>item.session_id===id);
   if(!task||task.is_draft_creating||sessionMutationBusy(overrides,id))return false;
   const previous=overrides.get(key);
   const patch=makePatch(task);
-  const confirmed=Object.fromEntries(Object.keys(patch).map(field=>[field,task[field]]));
-  const entry={scope,patch,confirmed,matches,settled:false,expiresAt:Infinity};
+  const fields=group?task[group]:task;
+  const confirmed=Object.fromEntries(Object.keys(patch).map(field=>[field,fields[field]]));
+  const entry={scope,patch,confirmed,matches,group,settled:false,expiresAt:Infinity};
   overrides.set(key,entry);
   const sendRequest=archiveRequest();
   const signal=globalThis.AbortSignal?.timeout?.(20000);
   const request=(url,options)=>sendRequest(url,{...options,signal});
   const activeTask=()=>archiveScope()===scope?tasks.find(item=>item.session_id===id):null;
   onStart?.();
-  Object.assign(task,patch);
+  applySessionFieldPatch(task,patch,group);
   renderSessionMutation(id);
   try{
     entry.patch=await send(request,patch,scope);
@@ -1062,19 +1072,43 @@ async function changeSessionFields(id,overrides,makePatch,matches,send,onStart,o
     if(previous&&Date.now()<previous.expiresAt)overrides.set(key,previous);
     else overrides.delete(key);
     const current=activeTask();
-    if(current)Object.assign(current,confirmed);
+    if(current)applySessionFieldPatch(current,confirmed,group);
     if(archiveScope()===scope)renderSessionMutation(id);
     onError(signal?.aborted?Error('请求超时，请重试'):error,scope);
     return false
   }
   entry.confirmed=entry.patch;
   entry.settled=true;
-  entry.expiresAt=Date.now()+SESSION_MUTATION_SETTLE_MS;
-  updateComputerSnapshotTask(scope,id,item=>Object.assign(item,entry.patch));
+  entry.settledAt=Date.now();
+  entry.expiresAt=entry.settledAt+SESSION_MUTATION_SETTLE_MS;
+  updateComputerSnapshotTask(scope,id,item=>applySessionFieldPatch(item,entry.patch,group));
   const current=activeTask();
-  if(current)Object.assign(current,entry.patch);
+  if(current)applySessionFieldPatch(current,entry.patch,group);
   if(archiveScope()===scope)renderSessionMutation(id);
   return true
+}
+
+async function setWorktreeAutoDeploy(id,enabled){
+  if(!supportsAutoDeployToggle(tasks.find(task=>task.session_id===id)))return false;
+  let saved=enabled;
+  const ok=await changeSessionFields(
+    id,pendingAutoDeployOverrides,()=>({auto_deploy_after_merge:enabled}),
+    (task,patch)=>task.worktree?.auto_deploy_after_merge===patch.auto_deploy_after_merge,
+    async(request,patch)=>{
+      const response=await request('/api/sessions/'+encodeURIComponent(id)+'/worktree/settings',{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(patch)
+      });
+      const data=await readJson(response);
+      if(!response.ok||data?.ok===false)throw Error(data?.error||'HTTP '+response.status);
+      const setting=data?.worktree?.auto_deploy_after_merge;
+      if(typeof setting==='boolean')saved=setting;
+      return {auto_deploy_after_merge:saved}
+    },
+    null,(error,scope)=>reportSessionMutationError('保存合回后自动部署设置失败：'+error.message,scope),
+    'worktree'
+  );
+  if(ok)globalThis.Tatai?.toast?.show?.(saved?'已开启本会话合回后自动部署':'已关闭本会话合回后自动部署','success');
+  return ok
 }
 
 function setPinned(id,pinned){
@@ -1140,6 +1174,8 @@ function archiveSnapshotTasks(list,scope=archiveScope()){
     const entry=pendingArchiveOverrides.get(key);
     const snapshot={...task,board_archived:entry?.confirmed.archived??task.board_archived,
       ...pendingPinOverrides.get(key)?.confirmed,...pendingTitleOverrides.get(key)?.confirmed};
+    const autoDeploy=pendingAutoDeployOverrides.get(key);
+    if(autoDeploy)applySessionFieldPatch(snapshot,autoDeploy.confirmed,'worktree');
     return typeof confirmedReadSnapshot==='function'?confirmedReadSnapshot(snapshot,scope):snapshot
   })
 }

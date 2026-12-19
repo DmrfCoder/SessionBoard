@@ -53,6 +53,7 @@ _WORKTREE_PREFIX_RE = re.compile(
     rf'.*?^{re.escape(worktree_guard.WORKTREE_STATUS_END)}{_LINE_END}'
     rf'|{re.escape(worktree_guard.WORKTREE_DEPLOY_NOTICE)}'
     rf'(?:{re.escape(worktree_guard.DEPLOY_HANDOFF_GUIDANCE)}'
+    rf'|{re.escape(worktree_guard.AUTO_DEPLOY_HANDOFF_GUIDANCE)}'
     rf'|{re.escape(worktree_guard.LEGACY_DEPLOY_HANDOFF_GUIDANCE)})?{_LINE_END}'
     rf'|{re.escape(worktree_guard.MAIN_READONLY_REASON)}(?:。{_LINE_END}|(?=[ \t]*\r?\n))',
     re.DOTALL | re.MULTILINE,
@@ -225,7 +226,9 @@ def clean_automatic_title(title):
             or (probe.startswith(worktree_guard.WORKTREE_STATUS_MARKER)
                 and ('\n' in probe or len(cleaned) >= 80 or probe != cleaned))
             or (probe.startswith(worktree_guard.WORKTREE_DEPLOY_INTRO)
-                and worktree_guard.WORKTREE_DEPLOY_CONSTRAINT.startswith(probe))):
+                and any(constraint.startswith(probe) for constraint in (
+                    worktree_guard.WORKTREE_DEPLOY_CONSTRAINT, worktree_guard.WORKTREE_AUTO_DEPLOY_CONSTRAINT,
+                )))):
         return ''
     return cleaned
 

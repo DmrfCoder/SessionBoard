@@ -3353,6 +3353,7 @@ def _launch_or_resume_antigravity_worker(
     team_mode='dynamic',
     scope_paths=None,
     dispatch_intent=None,
+    allow_auto_deploy=True,
 ):
     from tatai.web.handlers.worktree import antigravity_worktree_prompt, bound_worktree
 
@@ -3366,6 +3367,7 @@ def _launch_or_resume_antigravity_worker(
     )
     read_only = team_permission_mode == 'read_only' or bool(role.get('coordinator_delegate_only'))
     workflow_read_only = bool(role.get('workflow_read_only'))
+    allow_auto_deploy = bool(allow_auto_deploy and is_coordinator and not workflow_read_only)
     model = role.get('model') or None
     effort = role.get('effort') or None
     try:
@@ -3432,7 +3434,8 @@ def _launch_or_resume_antigravity_worker(
             prefix = f'请在工作目录 {cwd} 下处理以下任务：\n\n' if cwd else ''
             launch_req_id = 'launch_' + launch_id.replace('-', '')
             envelope = antigravity_queue.delivery_text(
-                antigravity_worktree_prompt(prefix + prompt_with_imgs, record), request_id=launch_req_id,
+                antigravity_worktree_prompt(prefix + prompt_with_imgs, record, board=board,
+                                           allow_auto_deploy=allow_auto_deploy), request_id=launch_req_id,
             )
             excluded_conv_ids = excluded_launch_conv_ids(
                 launch_id=launch_id,
@@ -3711,6 +3714,7 @@ def _launch_or_resume_antigravity_worker(
             'provider': 'antigravity',
             'transport': 'app_sidecar',
             'internal_team_step': True,
+            'coordinator_auto_deploy': allow_auto_deploy,
             'request_id': req_id,
             'prompt': envelope,
             'raw_prompt': prompt_with_imgs,
@@ -5807,7 +5811,11 @@ def _execute_role_attempt(
         review_warm_reuse=bool(review_warm_reuse),
         **review_prompt_kw,
     )
-    full_prompt = worktree_deploy_prompt(full_prompt, checkout)
+    allow_auto_deploy = bool(
+        is_coordinator and not turn_read_only and not role.get('workflow_read_only')
+        and not state.get('active_internal_worktree_task')
+    )
+    full_prompt = worktree_deploy_prompt(full_prompt, checkout, board=board, allow_auto_deploy=allow_auto_deploy)
 
     _wait_workspace_accessible(
         board, root_sid, cwd, stop_event, **({'cancel_event': cancel_event} if cancel_event is not None else {}),
@@ -6039,7 +6047,7 @@ def _execute_role_attempt(
                     harness_override=harness_override, override_app_model=override_app_model,
                     binding_role_id=binding_role_id, archive_mode=archive_mode,
                     is_coordinator=is_coordinator, team_mode=team_cfg.get('mode') or 'dynamic',
-                    dispatch_intent=dispatch_intent,
+                    dispatch_intent=dispatch_intent, allow_auto_deploy=allow_auto_deploy,
                     **({'scope_paths': norm_scope_paths} if norm_scope_paths else {}),
                 )
             elif host == 'trae' and coordinated_workflow and is_coordinator:

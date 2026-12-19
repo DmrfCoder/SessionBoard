@@ -156,6 +156,23 @@ class WorktreeGuardTests(unittest.TestCase):
         self.assertEqual(injected, context + '\n\n修复登录')
         self.assertEqual(inject_worktree_prompt_context(injected, **scope), injected)
 
+    def test_context_switches_deploy_authority_without_changing_isolation_rules(self):
+        scope = {'repo_root': self.repo, 'worktree_path': self.worktree, 'branch_name': 'tower/test'}
+        explicit = inject_worktree_prompt_context('修复登录', **scope, auto_deploy=False)
+        automatic = inject_worktree_prompt_context('修复登录', **scope, auto_deploy=True)
+        self.assertIn('若用户本轮明确要求部署、发布或安装', explicit)
+        self.assertIn('本会话已开启「合回后自动部署」', automatic)
+        self.assertIn('无需询问是否部署', automatic)
+        self.assertIn('纯问答、调研或本轮无代码改动', automatic)
+        self.assertIn('用户明确要求暂不部署', automatic)
+        self.assertNotIn('若用户本轮明确要求部署、发布或安装', automatic)
+        for guidance in (explicit, automatic):
+            self.assertIn('严禁在隔离区内直接覆盖安装', guidance)
+            self.assertIn('请勿宣称已上线', guidance)
+            self.assertIn('取得真实回执后自动唤醒本会话', guidance)
+            self.assertIn(f'<{DEPLOY_HANDOFF_TAG} continue="true">', guidance)
+        self.assertEqual(inject_worktree_prompt_context(automatic, **scope, auto_deploy=True), automatic)
+
     def deploy(self, command, tool='Bash'):
         return evaluate_worktree_deploy_command(
             tool, {'CommandLine': command, 'cwd': str(self.worktree)}, repo_root=self.repo,

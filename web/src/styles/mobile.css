@@ -92,6 +92,9 @@
   .pill-toggle.icon-action svg,.icon-more svg{width:16px;height:16px}
   .pill-toggle:active{transform:scale(.95);background:#E4E4E7}
   .pill-toggle.active,.pill-toggle[aria-pressed="true"]{background:var(--accent-ink);border-color:var(--accent-ink);color:#FFFFFF;font-weight:620}
+  .pill-toggle.icon-action.auto-deploy-toggle.is-enabled{
+    background:var(--auto-deploy-bg);border-color:var(--auto-deploy-border);color:var(--auto-deploy-ink)
+  }
   .pin-toggle.is-pinned{background:var(--blue-50);border-color:#BFDBFE;color:#1D4ED8}
   .icon-more{width:32px;height:32px;border-radius:999px;border:1px solid transparent;background:#F4F4F5;color:#3F3F46}
   .icon-more:active,.icon-more[aria-expanded="true"]{background:#E4E4E7;color:var(--text-primary)}

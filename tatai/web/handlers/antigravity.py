@@ -902,7 +902,7 @@ class AntigravityHandlers:
                 if question:
                     question = with_reply_style(question)
                 raw_prompt = prefix + question
-                raw_prompt = antigravity_worktree_prompt(raw_prompt, record)
+                raw_prompt = antigravity_worktree_prompt(raw_prompt, record, board=self.server)
                 if readonly:
                     raw_prompt = main_readonly_prompt(raw_prompt)
                 envelope = antigravity_queue.delivery_text(raw_prompt, request_id=launch_req_id)
@@ -1034,7 +1034,7 @@ class AntigravityHandlers:
             question = append_referenced_sessions_prompt(image_prompt(prompt, paths, tool='read_file'), context_block)
             if question:
                 question = with_reply_style(question)
-            full_prompt = worktree_deploy_prompt(question, record)
+            full_prompt = worktree_deploy_prompt(question, record, board=self.server)
             if readonly:
                 full_prompt = main_readonly_prompt(full_prompt)
             full_prompt = antigravity_queue.delivery_text(full_prompt, request_id=launch_req_id)

@@ -15,7 +15,7 @@ from tatai.core import worktree
 from tatai.core import worktree_queue as queue
 from tatai.core.dispatch import dispatch_ready_worktree_waiters
 from tatai.storage.db import open_db
-from tatai.storage.schema import DB_FILENAME, SCHEMA_V1_DDL, SCHEMA_V1_NAME
+from tatai.storage.schema import DB_FILENAME, SCHEMA_V1_DDL, SCHEMA_V1_NAME, SCHEMA_VERSION
 from tatai.storage.stores import get_worktree_store
 from tatai.web.handlers import worktree as orchestration
 from tests.test_worktree_core import GitWorktreeFixture
@@ -35,7 +35,7 @@ class WorktreeQueueTests(GitWorktreeFixture):
                                followups={}, pending_cli_followups={}, bump_event_seq=Mock())
 
     def session_checkout(self, board, sid):
-        row, checkout = self.create(sid)
+        row, checkout = self.create(sid, auto_deploy_after_merge=False)
         board.sessions[sid] = {'session_id': sid, 'cwd': str(checkout), 'status': 'completed'}
         (checkout / f'{sid}.txt').write_text(sid)
         orchestration.arm_worktree_auto_merge(board, sid)
@@ -492,12 +492,12 @@ class SchemaMigrationTests(unittest.TestCase):
             store = get_worktree_store(data)
             self.assertEqual(store.list_worktrees(), [])
             with open_db(data, readonly=True) as conn:
-                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 3)
+                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], SCHEMA_VERSION)
                 self.assertEqual(
                     [tuple(row) for row in conn.execute('SELECT version, applied_at FROM schema_migrations ORDER BY version')][0],
                     (1, 42),
                 )
-                self.assertEqual(conn.execute('SELECT count(*) FROM schema_migrations').fetchone()[0], 3)
+                self.assertEqual(conn.execute('SELECT count(*) FROM schema_migrations').fetchone()[0], SCHEMA_VERSION)
                 self.assertEqual(conn.execute('SELECT metadata_json FROM observed_sessions').fetchone()[0],
                                  '{"existing":true}')
                 self.assertEqual(conn.execute('SELECT value_json FROM runtime_kv').fetchone()[0], '123')

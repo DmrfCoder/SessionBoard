@@ -239,7 +239,7 @@ class CodexHandlers:
             if question:
                 question = with_reply_style(question)
             if question and launch:
-                question = worktree_deploy_prompt(question, launch.record)
+                question = worktree_deploy_prompt(question, launch.record, board=self.server)
             if readonly and question:
                 question = main_readonly_prompt(question)
             session_row = {

@@ -113,7 +113,7 @@ function updateWorktreeChoice(container,previous,{cwd,host,team=null,newFolder=f
   const transport=host==='antigravity'&&antigravityUsesCli()?'cli':'';
   const key=JSON.stringify([path,host,transport,epoch,newFolder]);
   const choice=previous?.key===key?previous:{
-    key,cwd:path,host,epoch,newFolder,baseRef:'',trust:false,autoMerge:true,autoMergeManual:false
+    key,cwd:path,host,epoch,newFolder,baseRef:'',trust:false,autoMerge:true,autoMergeManual:false,autoDeploy:true,autoDeployManual:false
   };
   if(choice!==previous)disposeWorktreeChoice(previous);
   choice.container=container;
@@ -137,7 +137,8 @@ function applyWorktreePreflight(choice,preflight,baseRef,at){
   choice.baseRef=baseRef||preflight.current_branch||preflight.base_ref||'';
   choice.preflightBaseRef=choice.baseRef;
   if(choice.manualMode==='readonly_main'&&preflight.supports_main_readonly===false)choice.manualMode='worktree';
-  if(!choice.autoMergeManual)choice.autoMerge=preflight.default_auto_merge_on_complete??true
+  if(!choice.autoMergeManual)choice.autoMerge=preflight.default_auto_merge_on_complete??true;
+  if(!choice.autoDeployManual)choice.autoDeploy=preflight.default_auto_deploy_after_merge??true
 }
 
 function refreshWorktreeChoice(choice,{preserveDecision=false,immediate=false}={}){
@@ -323,7 +324,12 @@ function renderWorktreeChoice(choice){
     autoMerge.input.setAttribute('aria-describedby',autoMergeHint.id);
     const autoMergeField=worktreeNode('div','','worktree-auto-merge-choice');
     autoMergeField.append(autoMerge.wrapper,autoMergeHint);
-    box.append(autoMergeField);
+    const autoDeploy=worktreeCheck('合回后自动部署',choice.autoDeploy,value=>{
+      choice.autoDeploy=value;
+      choice.autoDeployManual=true
+    });
+    autoDeploy.input.dataset.wtControl='auto-deploy';
+    box.append(autoMergeField,autoDeploy.wrapper);
     if(pf.main_dirty)box.append(worktreeNode('div','主仓未提交改动不会被带入隔离区。','worktree-hint'));
     if(pf.host_support?.mode==='antigravity_app_guard')box.append(worktreeNode('div','Gemini App 桌面端免 CLI 隔离。自动启用路径注入与工具调用前主仓防误改护栏。','worktree-hint'));
     if(!choice.pending&&!choice.error&&worktreeHasRisk(pf)){
@@ -417,6 +423,7 @@ async function worktreeLaunchChoice(choice,forcedPreflight){
     choice.preflight=forcedPreflight;
     choice.preflightAt=0;
     if(!choice.autoMergeManual)choice.autoMerge=forcedPreflight.default_auto_merge_on_complete??true;
+    if(!choice.autoDeployManual)choice.autoDeploy=forcedPreflight.default_auto_deploy_after_merge??true;
     choice.result=null
   }
   const mode=worktreeChoiceMode(choice);
@@ -440,7 +447,9 @@ async function worktreeLaunchChoice(choice,forcedPreflight){
   }
   return {
     worktree_mode:result.mode,worktree_base_ref:choice.baseRef||pf?.base_ref||undefined,
-    ...(['worktree','wait_main'].includes(result.mode)?{worktree_auto_merge:Boolean(choice.autoMerge)}:{}),
+    ...(['worktree','wait_main'].includes(result.mode)?{
+      worktree_auto_merge:Boolean(choice.autoMerge),worktree_auto_deploy:Boolean(choice.autoDeploy)
+    }:{}),
     worktree_confirm_disk:!!result.confirmed,worktree_remember_pref:result.remember?WORKTREE_PREFERENCES[result.mode]:undefined,
     claude_trust_worktree:result.mode==='worktree'&&choice.trust
   }
@@ -623,12 +632,14 @@ async function changeWorktreeAutoMerge(state,checked){
   }catch(error){
     if(!worktreeStateCurrent(state))return;
     state.notice=controller.signal?.aborted?'保存自动合回设置超时，请重试。':'保存自动合回设置失败。'+error.message;
-    state.noticeError=true
+    state.noticeError=true;
+    return
   }finally{
     clearTimeout(timeout);
     state.autoMergeRequest=null;
     if(worktreeStateCurrent(state))drawWorktreeDetail(state)
   }
+  if(typeof showTask==='function'&&selected===state.task.session_id)showTask()
 }
 
 function worktreeBusyMergeReason(message,peer){
@@ -1470,6 +1481,7 @@ async function promoteWorktreeWait(state){
   const payload={claude_trust_worktree:choice.trust,base_ref:waiter.base_ref||undefined};
   // Older wait responses omit this value. The server retains the stored launch choice in that case.
   if(typeof choice.autoMerge==='boolean')payload.worktree_auto_merge=choice.autoMerge;
+  if(typeof waiter.worktree_auto_deploy==='boolean')payload.worktree_auto_deploy=waiter.worktree_auto_deploy;
   let data;
   // The server validates Claude trust and fresh disk usage before claiming the waiter.
   for(;;){
@@ -1612,7 +1624,7 @@ function openWorktreeMerge(state){
   message.placeholder='留空使用默认提交信息';
   const messageField=worktreeField('提交信息',message);
   const cleanup=worktreeCheck('合并后自动清理隔离目录与临时分支',true);
-  const deploy=worktreeCheck('合回后立即基于主分支部署',Boolean(wt.deferred_deploy?.requested));
+  const deploy=worktreeCheck('合回后立即基于主分支部署',Boolean(wt.deferred_deploy?.requested||wt.auto_deploy_after_merge!==false));
   deploy.wrapper.classList.add('worktree-deploy-option');
   const apply=worktreeButton('执行合并',merge,'send');
   const actions=worktreeNode('div','','modal-actions');

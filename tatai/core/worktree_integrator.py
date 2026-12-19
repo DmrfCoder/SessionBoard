@@ -972,6 +972,7 @@ def _batch_request(row, batch, manual, *, launch_request=None):
 
     item_limit = max(48, (MAX_PROMPT_CHARS - 2000) // max(1, len(explicit_sources)) - 170)
     authority_notice = '\n请核对原任务的部署授权；缺少授权时停止并回报。'
+    setting_notice = '\n部署授权：本会话已开启「合回后自动部署」开关，合回主干后默认授权执行主干部署与基础健康核验。'
     explicit_sections = []
     for source in explicit_sources:
         intent = source['request']
@@ -982,12 +983,16 @@ def _batch_request(row, batch, manual, *, launch_request=None):
             context += f'\n拦截命令（供核对）：{command!r}'
         if change_summary := source.get('change_summary'):
             context += '\n改动摘要：' + ' '.join(change_summary.splitlines())
-        needs_authority = intent.get('source') in {'guard_blocked', 'agent_handoff'}
+        notice = ''
+        if intent.get('source') == 'auto_deploy_setting' or intent.get('authorized_by_setting') is True:
+            notice = setting_notice
+        elif intent.get('source') in {'guard_blocked', 'agent_handoff'}:
+            notice = authority_notice
         details = (
             f'原会话：{source["session_id"]}\n来源分支：{source["branch_name"]}\n'
             f'已合入提交：{source["merged_commit"]}\n{context[:item_limit]}'
         )
-        explicit_sections.append((details, authority_notice if needs_authority else ''))
+        explicit_sections.append((details, notice))
     header = (
         f'【Tower 主干部署】集成与发布 · 第 {batch["batch_seq"]} 批\n'
         f'主仓：{root}\n目标分支：{branch}\n目标提交：{commit}'
@@ -1028,10 +1033,16 @@ def _batch_request(row, batch, manual, *, launch_request=None):
         if detail_limit >= 48:
             sections = [details[:detail_limit] + notice for details, notice in explicit_sections]
         else:
-            sections = [
+            summary = (
                 f'本批有 {len(explicit_sections)} 笔主动部署来源。请逐笔查阅批次中的原会话和部署要求。'
-                '无法核对任一来源的部署要求时停止并回报。' + authority_notice
-            ]
+                '无法核对任一来源的部署要求时停止并回报。'
+            )
+            notices = {notice for _, notice in explicit_sections}
+            if setting_notice in notices:
+                summary += '\n由「合回后自动部署」开关授权的来源可执行主干部署与基础健康核验。'
+            if authority_notice in notices:
+                summary += authority_notice
+            sections = [summary]
     if implicit_sources:
         remaining = budget - sum(len(section) + len(separator) for section in sections) - len(separator)
         implicit_section = _implicit_prompt_section(implicit_sources, commit, min(3000, remaining))

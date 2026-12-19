@@ -19,8 +19,11 @@ function makeElement(tagName = 'div') {
   const element = {
     tagName, className: '', textContent: '', value: '', children: [], dataset: {}, style: {},
     hidden: true, scrollTop: 0,
+    get options() { return this.children; },
+    add(option) { this.append(option); },
     append(...children) { this.children.push(...children); },
     replaceChildren(...children) { this.children = children; },
+    contains(node) { return this === node || this.children.some(child => child.contains?.(node)); },
     querySelector(selector) {
       const name = selector.slice(1);
       for (const child of this.children) {
@@ -68,7 +71,7 @@ function makeStorage() {
 
 function fixture({
   storage = makeStorage(), photoRecords = new Map(), device = 'local',
-  guest = false, mobile = false, create = async () => ({threadId: createdId}),
+  guest = false, mobile = false, create = async () => ({threadId: createdId}), preflight,
 } = {}) {
   const elements = new Map();
   const get = id => {
@@ -126,6 +129,9 @@ function fixture({
       return ctx.optimisticBySession.get(id);
     },
     async fetch(path, options) {
+      if (path === '/api/worktrees/preflight' && preflight) {
+        return {ok: true, status: 200, text: async () => JSON.stringify(preflight)};
+      }
       assert.equal(path, '/api/threads');
       const data = await create(JSON.parse(options.body));
       return {ok: !data.error, status: data.error ? 503 : 201, text: async () => JSON.stringify(data)};
@@ -138,6 +144,7 @@ function fixture({
   });
   vm.runInContext(legacy('api.js', 'prompt-drafts.js', 'task-list.js', 'photos.js', 'draft.js',
     'draft-composer.js', 'navigation.js', 'computer-switch.js', 'message-cache.js'), ctx);
+  if (preflight) vm.runInContext(legacy('worktree.js'), ctx);
   ctx.promptDrafts = ctx.createDraftStore(storage, 'codex-session-board-draft:');
   ctx.photoDrafts = ctx.createPhotoDraftStore({
     get: async key => photoRecords.get(key),
@@ -219,6 +226,36 @@ test('草稿固定在会话列表上方，切走后可恢复内容和配置', ()
   assert.equal(h.rows()[0].querySelector('.draft-dock-project').textContent, 'Beta');
   assert.equal(h.get('prompt').value, '');
   assert.equal(h.ctx.pendingPhotos.length, 0);
+});
+
+test('草稿重新打开后保留自动部署选择，预检刷新沿用手动选择', async () => {
+  const preflight = {ok: true, is_git_repo: true, current_branch: 'main', default_auto_deploy_after_merge: true};
+  const h = fixture({preflight});
+  h.open({...alpha, host: 'codex'});
+  const choice = () => h.ctx.draft.worktree;
+  const checkbox = () => choice().container.children
+    .find(label => label.children?.[0]?.dataset?.wtControl === 'auto-deploy')?.children[0];
+  choice().startPreflight();
+  await choice().pending;
+  assert.equal(checkbox().checked, true);
+  checkbox().checked = false;
+  checkbox().dispatch('change');
+  choice().container.dispatch('change');
+  assert.equal(h.ctx.getOpenDrafts()[0].worktreeAutoDeploy, false);
+  h.ctx.navigateToTask(existingId);
+  h.resume();
+  await choice().pending;
+  assert.equal(checkbox().checked, false);
+  await h.ctx.refreshWorktreeChoice(choice(), {immediate: true});
+  assert.equal(checkbox().checked, false);
+
+  h.ctx.navigateToTask(existingId);
+  const picker = h.ctx.updateWorktreeChoice(makeElement('div'), null, {cwd: alpha.root, host: 'codex'});
+  picker.autoDeploy = true;
+  picker.autoDeployManual = true;
+  h.open({...alpha, host: 'codex', worktree: picker});
+  assert.equal(h.ctx.draft.worktree, picker);
+  assert.equal(checkbox().checked, true);
 });
 
 test('刷新恢复草稿和照片，弃稿清空兼容存储，访客隐藏草稿区', async () => {

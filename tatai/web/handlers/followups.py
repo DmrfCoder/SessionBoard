@@ -64,7 +64,7 @@ from tatai.hosts.claude.state import claude_stops, claude_waits, restore_claude_
 from tatai.hosts.origins import resolve_session_origin
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.handlers.worktree import (
-    antigravity_worktree_prompt, apply_conflict_activity_guard, bound_worktree, conflict_records,
+    antigravity_worktree_prompt, apply_conflict_activity_guard, arm_worktree_auto_merge, bound_worktree, conflict_records,
     restore_cleaned_worktree_cwd, worktree_gc_admission, worktree_store,
 )
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS, MAX_QUESTION_CHARS, MAX_WORKFLOW_PROMPT_CHARS
@@ -770,7 +770,12 @@ class FollowupHandlers:
         send_prompt = req_prompt
         if snapshot.get('transport') == 'app_sidecar':
             record = bound_worktree(self.server, session_id)
-            send_prompt = antigravity_queue.delivery_text(antigravity_worktree_prompt(req_prompt, record), req_id)
+            readonly = (snapshot.get('guest_tool_policy') in {'readonly', 'owner_approval'}
+                        or snapshot.get('workflow_read_only') or task.get('is_team_worker')
+                        or teams.root_for_worker_session(session_id))
+            send_prompt = antigravity_queue.delivery_text(antigravity_worktree_prompt(
+                req_prompt, record, board=self.server, allow_auto_deploy=not (restating or readonly),
+            ), req_id)
 
         with self.server.lock:
             if (getattr(self.server, '_mid_turn_followups', {}).get(session_id) == req_id
@@ -1282,8 +1287,12 @@ class FollowupHandlers:
             )
             if use_app_sidecar:
                 record = bound_worktree(self.server, session_id)
+                internal = bool(stage == 'restating' or guest_extra.get('workflow_read_only')
+                                or guest_extra.get('guest_tool_policy') in {'readonly', 'owner_approval'}
+                                or task.get('is_team_worker') or teams.root_for_worker_session(session_id))
                 sidecar_envelope = antigravity_queue.delivery_text(
-                    antigravity_worktree_prompt(request_prompt, record), request_id,
+                    antigravity_worktree_prompt(request_prompt, record, board=self.server,
+                                               allow_auto_deploy=not internal), request_id,
                 )
                 spec = {
                     'provider': 'antigravity',
@@ -1450,6 +1459,9 @@ class FollowupHandlers:
             )
         if launch_now:
             if use_app_sidecar:
+                if record:
+                    arm_worktree_auto_merge(self.server, session_id, record=record, prompt=intent_text,
+                                            internal=internal, request_id=request_id)
                 register_followup_intent(self.server, session_id, spec, sidecar_envelope)
                 if direct_app:
                     start_direct_antigravity_send(

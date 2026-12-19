@@ -54,6 +54,22 @@
 .row-pin.is-pinned{background:var(--blue-50);border-color:#BFDBFE;color:var(--status-run)}
 .row-archive.row-restore{border-color:#BFDBFE;background:var(--blue-50);color:var(--status-run)}
 .row-archive.row-restore:hover{background:#DBEAFE}
+.auto-deploy-toggle{
+  --auto-deploy-bg:#ECFDF5;--auto-deploy-border:#A7F3D0;--auto-deploy-ink:#047857;
+  --auto-deploy-hover-bg:#D1FAE5;--auto-deploy-hover-border:#6EE7B7
+}
+@media (prefers-color-scheme:dark){
+  html:not([data-theme="peach-cat"]) .auto-deploy-toggle{
+    --auto-deploy-bg:rgba(16,185,129,.16);--auto-deploy-border:rgba(16,185,129,.38);--auto-deploy-ink:#34D399;
+    --auto-deploy-hover-bg:rgba(16,185,129,.24);--auto-deploy-hover-border:rgba(16,185,129,.55)
+  }
+}
+.pill-toggle.icon-action.auto-deploy-toggle.is-enabled{
+  background:var(--auto-deploy-bg);border-color:var(--auto-deploy-border);color:var(--auto-deploy-ink)
+}
+.pill-toggle.icon-action.auto-deploy-toggle.is-enabled:hover{
+  background:var(--auto-deploy-hover-bg);border-color:var(--auto-deploy-hover-border)
+}
 .pin-toggle.is-pinned{border-color:#BFDBFE;background:var(--blue-50);color:var(--status-run);font-weight:650}
 .detail-actions{display:flex;align-items:center;gap:5px;flex:none}
 

@@ -733,7 +733,7 @@ class WorktreeStore:
     _SETTINGS_KEY = 'worktree_settings'
     _SETTINGS_DEFAULTS = {
         'auto_merge_on_complete': True, 'auto_commit_main_after_deploy': True, 'enforce_isolated_writes': True,
-        'sync_remote_before_deploy': True,
+        'sync_remote_before_deploy': True, 'auto_deploy_after_merge': True,
     }
     _WORKTREE_FIELDS = frozenset({
         'repo_root', 'worktree_path', 'branch_name', 'base_ref', 'base_commit',

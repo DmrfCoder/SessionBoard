@@ -52,7 +52,7 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
 
     def add_merge(self, name, *, deploy=True, host='codex'):
         sid = self.add_task(self.repo, title=name)
-        record, checkout = self.create(sid, host=host)
+        record, checkout = self.create(sid, host=host, auto_deploy_after_merge=deploy)
         self.board.sessions[sid]['cwd'] = str(checkout)
         (checkout / f'{name}.txt').write_text(name)
         handlers.arm_worktree_auto_merge(self.board, sid, prompt='修复问题并部署到生产环境' if deploy else None)
@@ -1692,6 +1692,42 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         self.assertEqual(self.store.get_latest_integration_job(explicit)['meta']['state'], 'blocked')
         self.assertNotIn(old_requirement, self.launched[1][1])
         self.assertNotIn(explicit, self.launched[1][1])
+
+    def test_auto_deploy_setting_defaults_and_persists_per_worktree(self):
+        self.assertIs(self.store.get_settings()['auto_deploy_after_merge'], True)
+        self.assertIs(self.store.set_settings({'auto_deploy_after_merge': False})['auto_deploy_after_merge'], False)
+        default, _ = self.create('default')
+        disabled, _ = self.create('disabled', auto_deploy_after_merge=False)
+        self.assertIs(self.store.get_worktree(default['session_id'])['meta']['auto_deploy_after_merge'], True)
+        self.assertIs(self.store.get_worktree(disabled['session_id'])['meta']['auto_deploy_after_merge'], False)
+        self.assertIs(self.store.get_settings()['auto_deploy_after_merge'], False)
+
+    def test_setting_authorizes_explicit_batch_sources_and_keeps_their_callback(self):
+        sid = self.add_merge('setting-authorized')
+        record = self.store.get_worktree(sid)
+        deferred = dict(record['meta']['deferred_deploy'], source='auto_deploy_setting')
+        record = self.store.update_worktree_meta(sid, {'deferred_deploy': deferred})
+        self.assertEqual(integration.resolve_deploy_callback(record)['state'], 'armed')
+        self.dispatch()
+        batch = self.latest_batch()
+        source, = batch['sources']
+        self.assertFalse(integration._is_implicit_source(source))
+        self.assertEqual(source['request']['source'], 'auto_deploy_setting')
+        self.assertEqual(self.callback(sid)['batch_id'], batch['batch_id'])
+
+        for intent, authorized in (
+            ({'source': 'auto_deploy_setting'}, True),
+            ({'source': 'agent_handoff', 'authorized_by_setting': True}, True),
+            ({'source': 'guard_blocked', 'authorized_by_setting': True}, True),
+            ({'source': 'agent_handoff'}, False),
+            ({'source': 'guard_blocked', 'authorized_by_setting': False}, False),
+        ):
+            with self.subTest(intent=intent):
+                origin = integration._source(self.board, record, handoff={'request': intent})
+                self.assertFalse(integration._is_implicit_source(origin))
+                prompt = integration._batch_request(self.row(), dict(batch, sources=[origin]), None)['prompt']
+                self.assertEqual('默认授权执行主干部署与基础健康核验' in prompt, authorized)
+                self.assertEqual('请核对原任务的部署授权；缺少授权时停止并回报。' in prompt, not authorized)
 
     def test_batch_prompt_budgets_implicit_merges_after_explicit_authorization(self):
         row = integration.ensure_repo_integrator(self.store, self.repo)

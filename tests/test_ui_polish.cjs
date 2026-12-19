@@ -367,6 +367,7 @@ function createHarness({tasks = [], selected = null, withBindings = false} = {})
   getEl('task-search', 'input');
   getEl('task-search-clear', 'button');
   getEl('pin-task', 'button');
+  getEl('auto-deploy-toggle', 'button');
   getEl('chat-search-toggle', 'button');
   getEl('chat-search-bar', 'div');
   getEl('chat-search-input', 'input');
@@ -654,6 +655,92 @@ test('pinned sessions sort into top pinned-group in recent and project modes and
   assert.equal(pinTaskBtn.textContent, '已置顶');
   assert.equal(pinTaskBtn.getAttribute('aria-pressed'), 'true');
   assert.equal(h.getEl('list').querySelector('.pinned-group').querySelectorAll('a.task').length, 3);
+});
+
+test('auto-deploy only appears for eligible managed Worktrees', () => {
+  const task = {session_id: 'wt-ui', provider: 'codex', status: 'completed',
+    worktree: {managed_by_tower: true, status: 'active'}};
+  const {scope, getEl} = createHarness({tasks: [task], selected: task.session_id});
+  const button = getEl('auto-deploy-toggle');
+  scope.worktreeIntegratorInfo = () => ({});
+  scope.worktreeIntegratorSubtitle = () => '空闲';
+  scope.showTask();
+  assert.equal(button.hidden, false);
+  assert.equal(button.getAttribute('aria-pressed'), 'true');
+  assert.equal(button.classList.contains('is-enabled'), true);
+  assert.match(button.title, /将自动触发部署/);
+  task.worktree.auto_merge_on_complete = false;
+  scope.showTask();
+  assert.match(button.title, /手动合并时默认勾选部署/);
+  for (const patch of [
+    {provider: 'trae'}, {is_repo_integrator: true}, {main_readonly: true}, {is_draft_creating: true}, {worktree: null},
+    {worktree: {managed_by_tower: false, status: 'active'}},
+    ...['creating', 'cleaned', 'orphaned'].map(status => ({worktree: {...task.worktree, status}})),
+  ]) {
+    scope.tasks = [{...task, ...patch}];
+    scope.showTask();
+    assert.equal(button.hidden, true, JSON.stringify(patch));
+  }
+  scope.tasks = [task];
+  scope.isShareGuest = () => true;
+  scope.showTask();
+  assert.equal(button.hidden, true);
+});
+
+test('auto-deploy saves per session, survives stale lists and rolls back a denied change', async () => {
+  const task = {session_id: 'wt/ui', provider: 'codex', status: 'completed', updated_at: 500,
+    worktree: {managed_by_tower: true, status: 'active'}};
+  const {scope, getEl, requests} = createHarness({tasks: [task], selected: task.session_id, withBindings: true});
+  const button = getEl('auto-deploy-toggle');
+  const toasts = [];
+  let reply;
+  scope.activeComputerScope = () => 'one:';
+  scope.computerCacheScope = id => id + ':';
+  scope.computerSnapshots = new Map([['one', {tasks: [{...task}]}], ['two', {tasks: [{...task}]}]]);
+  scope.Tatai.toast = {show: (...args) => toasts.push(args)};
+  scope.Tatai.net.request = (url, init) => {
+    requests.push({url, init});
+    return new Promise(resolve => { reply = resolve; });
+  };
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const refresh = (worktree, startedAt) => {
+    scope.tasks = scope.applySessionListOverrides([{...task, worktree}], {startedAt});
+    scope.showTask();
+  };
+  scope.showTask();
+  const startedAt = Date.now() - 1;
+  button.dispatch('click');
+  button.dispatch('click');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/api/sessions/wt%2Fui/worktree/settings');
+  assert.equal(requests[0].init.method, 'POST');
+  assert.deepEqual(JSON.parse(requests[0].init.body), {auto_deploy_after_merge: false});
+  assert.equal(button.disabled, true);
+  assert.equal(button.getAttribute('aria-pressed'), 'false');
+  const newer = {...task.worktree, status: 'merged'};
+  refresh(newer, startedAt);
+  assert.equal(button.getAttribute('aria-pressed'), 'false');
+  assert.equal(scope.tasks[0].worktree.status, 'merged');
+  assert.equal(scope.applySessionListOverrides([task], {scope: 'two:'})[0].worktree.auto_deploy_after_merge, undefined);
+  assert.equal(scope.archiveSnapshotTasks(scope.tasks)[0].worktree.auto_deploy_after_merge, undefined);
+  reply({ok: true, text: async () => '{"ok":true}'});
+  await settle();
+  refresh(newer, startedAt);
+  assert.equal(button.disabled, false);
+  assert.equal(button.getAttribute('aria-pressed'), 'false');
+  assert.match(toasts.at(-1)[0], /已关闭/);
+  assert.equal(scope.computerSnapshots.get('one').tasks[0].worktree.auto_deploy_after_merge, false);
+  assert.equal(scope.computerSnapshots.get('two').tasks[0].worktree.auto_deploy_after_merge, undefined);
+
+  button.dispatch('click');
+  assert.equal(button.getAttribute('aria-pressed'), 'true');
+  refresh({...newer, auto_deploy_after_merge: false, latest_integration_job: {state: 'merged'}}, startedAt);
+  reply({ok: false, status: 403, text: async () => '{"error":"保存被拒绝"}'});
+  await settle();
+  assert.equal(button.getAttribute('aria-pressed'), 'false');
+  assert.equal(button.disabled, false);
+  assert.equal(scope.tasks[0].worktree.latest_integration_job.state, 'merged');
+  assert.match(toasts.at(-1)[0], /保存被拒绝/);
 });
 
 test('project view allows collapsing the folder of the currently open session via header click and collapse-all', () => {

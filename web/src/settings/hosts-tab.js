@@ -37,6 +37,13 @@ const WORKTREE_SETTINGS = [
     description: '新建托管 Worktree 会话的默认设置。任务干净完成、主仓干净且无冲突时自动提交并合回原分支，同时保留隔离目录支持继续追问；遇冲突或主仓脏则跳过并提示人工处理。',
   },
   {
+    key: 'auto_deploy_after_merge',
+    section: 'worktree-auto-deploy',
+    title: '合回后默认自动部署',
+    label: '合回后默认自动部署',
+    description: '新建托管 Worktree 会话的默认设置。代码改动成功合回主干后自动触发主干部署。纯问答无改动，或本轮明确暂不部署时，跳过部署。可在单个会话顶栏随时切换。',
+  },
+  {
     key: 'auto_commit_main_after_deploy',
     section: 'worktree-auto-commit-deploy',
     title: '全量部署后自动提交主干',

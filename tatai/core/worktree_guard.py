@@ -35,6 +35,19 @@ WORKTREE_DEPLOY_NOTICE = WORKTREE_DEPLOY_INTRO + (
     '部署由 Tower 在合回后基于主仓目录接力。'
 )
 WORKTREE_DEPLOY_CONSTRAINT = WORKTREE_DEPLOY_NOTICE + DEPLOY_HANDOFF_GUIDANCE
+AUTO_DEPLOY_HANDOFF_GUIDANCE = (
+    '本会话已开启「合回后自动部署」。本轮产生实际代码改动且用户未明确要求暂不部署时，'
+    '完成隔离区修改与验证后，无需询问是否部署，请在最终回复末尾单独一行附上 '
+    f'<{DEPLOY_HANDOFF_TAG}>部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
+    '仅写实际主干部署目标与基础健康核验。纯问答、调研或本轮无代码改动时，以及用户明确要求暂不部署时，不要添加这个标签。'
+    '长耗时评测、业务验收与多轮迭代留给原隔离会话。若发布完成后需唤醒本隔离会话继续验收或迭代，请改用 '
+    f'<{DEPLOY_HANDOFF_TAG} continue="true">部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
+)
+_CONTEXT_AUTO_DEPLOY_HANDOFF_GUIDANCE = AUTO_DEPLOY_HANDOFF_GUIDANCE + (
+    '交接时只需简述隔离区验证。部署提交后仍在等待结果，请勿宣称已上线。'
+    'Tower 会在主干部署结束并取得真实回执后自动唤醒本会话，由你输出最终验收回复。'
+)
+WORKTREE_AUTO_DEPLOY_CONSTRAINT = WORKTREE_DEPLOY_NOTICE + AUTO_DEPLOY_HANDOFF_GUIDANCE
 
 _HANDOFF_OPEN = re.compile(rf'<{DEPLOY_HANDOFF_TAG}(?=$|[^\w:-])', re.IGNORECASE)
 _HANDOFF_ATTRIBUTE = re.compile(
@@ -399,8 +412,9 @@ _UNSAFE_SHELL_ENVIRONMENT = {
 }
 
 
-def build_worktree_prompt_context(worktree_path, repo_root, branch_name=''):
+def build_worktree_prompt_context(worktree_path, repo_root, branch_name='', *, auto_deploy=False):
     branch = f'（分支 {branch_name}）' if branch_name else ''
+    guidance = _CONTEXT_AUTO_DEPLOY_HANDOFF_GUIDANCE if auto_deploy else _CONTEXT_DEPLOY_HANDOFF_GUIDANCE
     return (
         f'{WORKTREE_CONTEXT_MARKER}\n'
         f'{WORKTREE_CONTEXT_INTRO}{worktree_path}{branch} 中执行。\n'
@@ -409,16 +423,16 @@ def build_worktree_prompt_context(worktree_path, repo_root, branch_name=''):
         f'执行终端命令时，将工作目录设为 {worktree_path}，或先切换到该目录。\n'
         '严禁在隔离区内直接覆盖安装本机应用或同步发布线上生产环境。'
         '如需部署，请先完成开发、单测与提交收口，待系统合回主干后再基于主干目录执行部署。\n'
-        f'{_CONTEXT_DEPLOY_HANDOFF_GUIDANCE}\n'
+        f'{guidance}\n'
         '</tower-worktree-context>'
     )
 
 
-def inject_worktree_prompt_context(prompt, *, worktree_path, repo_root, branch_name=''):
+def inject_worktree_prompt_context(prompt, *, worktree_path, repo_root, branch_name='', auto_deploy=False):
     before_close, close, _ = prompt.partition('</tower-worktree-context>')
     if close and WORKTREE_CONTEXT_MARKER in before_close:
         return prompt
-    context = build_worktree_prompt_context(worktree_path, repo_root, branch_name)
+    context = build_worktree_prompt_context(worktree_path, repo_root, branch_name, auto_deploy=auto_deploy)
     return f'{context}\n\n{prompt}' if prompt else context
 
 

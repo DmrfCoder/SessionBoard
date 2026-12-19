@@ -906,6 +906,10 @@ test('10. Quota bar hides uninstalled hosts, aligns desktop host filters, and ic
   assert.match(html, /\.sidebar-footer\{[^}]*backdrop-filter:none;-webkit-backdrop-filter:none/);
   assert.match(html, /\.detail-head\{[^}]*backdrop-filter:none;-webkit-backdrop-filter:none/);
   assert.match(html, /\.detail-actions\{[^}]*overflow:visible/);
+  assert.match(html, /id="pin-task"[\s\S]*?id="auto-deploy-toggle"[\s\S]*?id="detail-more-wrap"/);
+  assert.match(html, /id="auto-deploy-toggle"[^>]+aria-pressed="true"[^>]+hidden/);
+  assert.match(html, /:not\(\.pin-toggle\):not\(\.auto-deploy-toggle\)/);
+  assert.match(html, /html:not\(\[data-theme="peach-cat"\]\) \.auto-deploy-toggle\{[^}]*#34D399/);
   for (const id of ['share-session-btn', 'team-mode-btn', 'final-only-btn', 'chat-search-toggle', 'pin-task']) {
     assert.match(html, new RegExp(`class="pill-toggle icon-action[^"]*" id="${id}"[\\s\\S]*?<svg[\\s\\S]*?<span class="sr-only"`));
   }
