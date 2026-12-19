@@ -805,25 +805,33 @@ class _PeerWorker:
                 pass
 
     def _ingest_sessions_metrics(self, body_bytes):
+        from tatai.web.handlers import worktree
+
         try:
             doc = json.loads(body_bytes.decode('utf-8'))
             sessions = doc.get('sessions') if isinstance(doc, dict) else None
             if not isinstance(sessions, list):
                 return
             active = [s for s in sessions if isinstance(s, dict) and not s.get('board_archived')]
-            def _is_pend(s):
-                return bool(
+            pending = running = unread = attention = 0
+            for s in active:
+                team = s.get('team') or {}
+                needs_ruling = (team.get('enabled') and team.get('status') != 'running'
+                                and (team.get('final_gate_state') or {}).get('status') == 'fuse_warning')
+                needs_input = s.get('needs_input') or team.get('checkpoint')
+                is_pending = bool(
+                    needs_ruling or
                     s.get('needs_approval') or int(s.get('pending_approvals') or 0) > 0
-                    or s.get('awaiting') == 'question' or (s.get('status') == 'running' and s.get('needs_input'))
+                    or s.get('awaiting') == 'question' or (s.get('status') == 'running' and needs_input)
                 )
-            pending = sum(1 for s in active if _is_pend(s))
-            running = sum(1 for s in active if s.get('status') == 'running' and not _is_pend(s))
-            unread = sum(1 for s in active if s.get('unread'))
-            attention = sum(
-                1 for s in active
-                if s.get('unread') or s.get('needs_approval') or int(s.get('pending_approvals') or 0) > 0
-                or s.get('awaiting') or s.get('needs_input')
-            )
+                if is_pending:
+                    pending += 1
+                elif (s.get('status') in ('running', 'launching') or s.get('is_draft_creating')
+                      or worktree.session_background_executing(s)):
+                    running += 1
+                is_unread = bool(s.get('unread'))
+                unread += is_unread
+                attention += bool(is_unread or is_pending or s.get('awaiting') or needs_input)
             with self._lock:
                 self.metrics = {
                     'total': len(active),

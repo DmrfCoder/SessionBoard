@@ -671,10 +671,16 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             watches = schedule_store.list_watches_by_session(include_paused=True)
         except Exception as exc:
             _LOG.warning('Unable to load session watches (%s)', type(exc).__name__)
-    active_watch_sids = (
-        {sid for sid, jobs in watches.items() if any(job['status'] == 'active' for job in jobs)}
-        if watches is not None else schedule_store.active_watch_session_ids()
-    )
+    if watches is None:
+        active_watch_armed = schedule_store.active_watch_armed_times()
+    else:
+        active_watch_armed = {}
+        for sid, jobs in watches.items():
+            armed_at = max((schedule_store._watch_armed_at(job) for job in jobs if job['status'] == 'active'),
+                           default=None)
+            if armed_at is not None:
+                active_watch_armed[sid] = armed_at
+    active_watch_sids = set(active_watch_armed)
     watches = watches or {}
     from tatai.core import team_orchestrator
     active_team_runs = team_orchestrator.active_team_run_ids()
@@ -981,7 +987,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         if task.get('worktree_conflict_running'):
             task['supports_mid_turn_followup'] = False
         task['unread'] = worktree.business_session_unread(
-            task, read_markers.get(sid, 0), active_watch=sid in active_watch_sids,
+            task, read_markers.get(sid, 0), watch_armed_at=active_watch_armed.get(sid),
         )
         for key in ('app_unread', '_conflict_business_activity', '_conflict_alert_unread', '_deploy_terminal_notice_unread'):
             task.pop(key, None)

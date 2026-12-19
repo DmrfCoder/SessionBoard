@@ -32,19 +32,31 @@ PNG = b'\x89PNG\r\n\x1a\n' + b'\x01' * 8
 
 
 class ClaudeHTTPTests(unittest.TestCase):
-    def test_stop_active_watch_is_silent_but_stop_failure_is_unread(self):
+    def test_stop_silences_watch_handoff_and_delivers_followup_or_failure(self):
         from tatai.core import schedule_store
         sid = self.hook('UserPromptSubmit', prompt='检查任务')[1]['session_id']
-        def active(_sid):
+        watch = schedule_store.create_job({
+            'name': '查询守望', 'job_kind': 'async_watch', 'target_kind': 'session_followup',
+            'delay_seconds': 120, 'target_config': {'session_id': sid, 'prompt': '读取结果'},
+        })
+        lookup = schedule_store.session_watch_armed_at
+
+        def active(session_id):
             self.assertFalse(self.board.lock._is_owned())
-            return True
-        with patch.object(schedule_store, 'session_has_active_watch', side_effect=active):
+            return lookup(session_id)
+
+        with patch.object(schedule_store, 'session_watch_armed_at', side_effect=active) as query:
             self.hook('Stop')
-        self.assertFalse(self.board.sessions[sid]['app_unread'])
-        self.hook('UserPromptSubmit', prompt='再次检查')
-        with patch.object(schedule_store, 'session_has_active_watch', return_value=True):
+            self.assertFalse(self.board.sessions[sid]['app_unread'])
+            self.hook('UserPromptSubmit', prompt='再次检查')
+            self.assertGreater(self.board.sessions[sid]['prompt_at'], watch['watch_meta']['handoff_at'])
+            self.hook('Stop')
+            self.assertTrue(self.board.sessions[sid]['app_unread'])
+            self.hook('UserPromptSubmit', prompt='查看错误')
             self.hook('StopFailure', error='真实错误')
-        self.assertTrue(self.board.sessions[sid]['app_unread'])
+            self.assertTrue(self.board.sessions[sid]['app_unread'])
+            self.assertEqual(query.call_count, 2)
+        self.assertEqual(lookup(sid), watch['watch_meta']['handoff_at'])
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

@@ -15,6 +15,22 @@ import { createComputerPool } from '../web/src/remote/computer-pool.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+function backgroundExecutionSessions() {
+  const watch = {status: 'completed', async_watches: [{status: 'active'}]};
+  return [
+    {...watch, unread: true, last_error: '本轮报错'},
+    {handoff_report_pending: true},
+    {worktree_deploy_running: true},
+    {worktree_conflict_running: true},
+    {worktree: {deploy_callback: {state: 'armed', batch_state: 'started'}}},
+    {is_draft_creating: true},
+    {async_watches: [{status: 'paused_error'}]},
+    {...watch, needs_approval: true},
+    {...watch, awaiting: 'question'},
+    {...watch, board_archived: true},
+  ].map((task, index) => ({session_id: 'background-' + index, status: 'completed', ...task}));
+}
+
 function makeMiniNode(tag, doc) {
   const attrs = new Map();
   const listeners = new Map();
@@ -318,7 +334,15 @@ test('createComputerPool manages warm multi-computer switching, aliases, URL syn
   }
 
   const primaryConn = makeFakeConn('Home Mac');
-  const primaryTr = { name: 'primary', dispose() {} };
+  const primaryTr = {
+    name: 'primary',
+    async request(url) {
+      if (url === '/api/summary') return {ok: false, status: 404};
+      assert.equal(url, '/api/sessions');
+      return {ok: true, json: async () => ({sessions: backgroundExecutionSessions()})};
+    },
+    dispose() {},
+  };
   const usedTransports = [];
   const net = { use(tr) { usedTransports.push(tr); } };
   const deletedKeys = [];
@@ -378,6 +402,12 @@ test('createComputerPool manages warm multi-computer switching, aliases, URL syn
     assert.equal(switchEvents[0].prevId, 'agent-A');
     assert.equal(switchEvents[0].id, 'agent-B');
     assert.equal(historyUrls[historyUrls.length - 1], '/tower/work-mac/');
+
+    await pool.syncBackgroundMetrics('agent-A', {afterCurrent: true});
+    const background = pool.list().find((item) => item.id === 'agent-A');
+    assert.equal(background.runningCount, 6);
+    assert.equal(background.unreadCount, 1);
+    assert.equal(background.pendingCount, 2);
 
     // Remove active B auto-switches back to A
     await pool.remove('agent-B');
@@ -880,7 +910,7 @@ test('background computers poll summary badges and fall back to sessions only fo
       if (url === '/api/sessions') {
         return {
           ok: true,
-          json: async () => ({ sessions: [{ session_id: 'sid-peer-1', status: 'completed', unread: true }] }),
+          json: async () => ({ sessions: backgroundExecutionSessions() }),
         };
       }
       return { ok: false, status: 404 };
@@ -924,7 +954,7 @@ test('background computers poll summary badges and fall back to sessions only fo
   assert.deepEqual(reportedMetrics.splice(0), [
     { id: 'peer-mini', total: 4, running: 1, unread: 2, pending: 1, attention: 2 },
   ]);
-  assert.equal(scope.messageCache.peekFor('peer-mini', 'sid-peer-1'), null);
+  assert.equal(scope.messageCache.peekFor('peer-mini', 'background-0'), null);
 
   for (const status of [403, 404, 503]) {
     summaryStatus = status;
@@ -938,9 +968,9 @@ test('background computers poll summary badges and fall back to sessions only fo
     const legacy = status === 403 || status === 404;
     assert.deepEqual(requestPaths.splice(0), legacy ? ['/api/summary', '/api/sessions'] : ['/api/summary']);
     assert.deepEqual(reportedMetrics.splice(0), legacy ? [
-      { id: 'peer-mini', total: 1, running: 0, unread: 1, pending: 0, attention: 1 },
+      { id: 'peer-mini', total: 9, running: 6, unread: 1, pending: 2, attention: 3 },
     ] : []);
-    assert.equal(scope.messageCache.peekFor('peer-mini', 'sid-peer-1'), null);
+    assert.equal(scope.messageCache.peekFor('peer-mini', 'background-0'), null);
   }
 
   assert.deepEqual(eventPaths, [], 'background peers must not open SSE');
@@ -1479,6 +1509,34 @@ test('multi-computer drag-reorder shifts sibling tabs live during drag and settl
   assert.equal(tabs[3].style.transform, '');
 
   ui.dispose();
+});
+
+test('sidebar refresh counts active watches in running filters and project headers', () => {
+  const {doc} = makeMiniDom();
+  const task = {
+    session_id: 'watch', project_name: 'Tower', status: 'completed', last_error: '本轮报错',
+    unread: true, async_watches: [{status: 'active'}],
+  };
+  const ctx = vm.createContext({
+    document: doc, localStorage: {getItem: (key) => key === 'board-list-mode' ? 'project' : null},
+    matchMedia: () => ({matches: false}), list: doc.createElement('div'), tasks: [task],
+    selected: null, listNotice: '', listSignature: '', uiText: (_key, fallback) => fallback,
+  });
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'web/src/legacy/task-list.js'), 'utf8'), ctx);
+  ctx.listRow = () => doc.createElement('div');
+  ctx.taskRowError = (row) => row.last_error;
+  const render = () => ctx.renderList(true);
+  const filterCount = (status) => queryAll(ctx.list, '.status-filter')
+    .find((node) => node.dataset.status === status)?.querySelector('.filter-count')?.textContent;
+  const projectCount = () => queryAll(ctx.list, '.project-count')[0]?.textContent;
+  render();
+  assert.equal(filterCount('running'), '1');
+  assert.equal(filterCount('unread'), '1');
+  assert.equal(projectCount(), '1 · 1 运行');
+  task.async_watches[0].status = 'paused_error';
+  render();
+  assert.equal(filterCount('running'), undefined);
+  assert.equal(projectCount(), '1');
 });
 
 test('cold-open boardSnapshotCache hydrates instantly and uncached initial load shows loading skeleton instead of empty state', async () => {

@@ -43,8 +43,8 @@ class CodexWatchPerfTests(unittest.TestCase):
         state = {'electron-thread-read-state-v1': {'unreadByIdentity': {'user': {'local': [sid]}}}}
         def active():
             self.assertFalse(self.board.lock._is_owned())
-            return {sid}
-        with patch.object(schedule_store, 'active_watch_session_ids', side_effect=active), \
+            return {sid: self.now}
+        with patch.object(schedule_store, 'active_watch_armed_times', side_effect=active), \
                 patch.object(worktree, 'deployment_records', return_value={}):
             watch.sync_codex_app_unread(self.board, state)
             self.assertFalse(self.board.sessions[sid]['app_unread'])
@@ -53,10 +53,55 @@ class CodexWatchPerfTests(unittest.TestCase):
                 watch.sync_codex_app_unread(self.board, state)
                 self.assertTrue(self.board.sessions[sid]['app_unread'])
                 self.board.sessions[sid].pop(field)
-        with patch.object(schedule_store, 'active_watch_session_ids', return_value=set()), \
+        with patch.object(schedule_store, 'active_watch_armed_times', return_value={}), \
+                patch.object(worktree, 'deployment_records', return_value={}), \
+                patch('tatai.core.teams.all_team_summaries') as team_lookup:
+            watch.sync_codex_app_unread(self.board, state)
+        team_lookup.assert_not_called()
+        self.assertTrue(self.board.sessions[sid]['app_unread'])
+
+    def test_app_unread_keeps_watch_followups_and_respects_team_outcomes_and_read_markers(self):
+        from tatai.core import schedule_store, teams
+        from tatai.web.handlers import worktree
+
+        for sid, event, prompt_at in (
+            ('browser', 'browser_followup', self.now - 1),
+            ('rollout', 'task_complete', self.now - 1),
+            ('team-done', 'team_turn_done', self.now - 3),
+            ('team-handoff', 'team_turn_done', self.now - 1),
+            ('single-handoff', 'browser_followup', self.now - 3),
+        ):
+            self.board.sessions[sid] = self.row(self.now, last_event=event, prompt_at=prompt_at, app_unread=True)
+
+        def team_summaries():
+            self.assertFalse(self.board.lock._is_owned())
+            return {
+                'team-done': {'public': {'last_turn_outcome': 'completed', 'final_gate_state': None}},
+                'team-handoff': {'public': {'last_turn_outcome': 'awaiting_async'}},
+            }
+
+        state = {'electron-thread-read-state-v1': {'unreadByIdentity': {'user': {
+            'local': ['team-handoff', 'single-handoff'],
+        }}}}
+        watch_times = {sid: self.now - 2 for sid in self.board.sessions}
+        self.board.sessions.allow_scan = False
+        with patch.object(schedule_store, 'active_watch_armed_times', return_value=watch_times), \
+                patch.object(teams, 'all_team_summaries', side_effect=team_summaries) as team_lookup, \
                 patch.object(worktree, 'deployment_records', return_value={}):
             watch.sync_codex_app_unread(self.board, state)
-        self.assertTrue(self.board.sessions[sid]['app_unread'])
+            team_lookup.assert_called_once_with()
+            for sid in ('browser', 'rollout', 'team-done'):
+                self.assertTrue(self.board.sessions[sid]['app_unread'], sid)
+            for sid in ('team-handoff', 'single-handoff'):
+                self.assertFalse(self.board.sessions[sid]['app_unread'], sid)
+
+            self.board.read_markers = {'browser': self.now}
+            state['electron-thread-read-state-v1']['unreadByIdentity']['user']['local'].append('browser')
+            watch.sync_codex_app_unread(self.board, state)
+            self.assertFalse(self.board.sessions['browser']['app_unread'])
+            self.board.sessions['browser']['last_activity_at'] = self.now + 1
+            watch.sync_codex_app_unread(self.board, state)
+            self.assertTrue(self.board.sessions['browser']['app_unread'])
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

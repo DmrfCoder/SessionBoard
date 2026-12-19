@@ -37,7 +37,7 @@ from tatai.hosts.origins import apply_session_origin
 import tatai.paths  # for functions whose own local variable is called `paths`
 from tatai.web.handlers.worktree import (
     WorktreeLaunch, WorktreeRequestError, check_worktree_deploy_guard, main_readonly_prompt,
-    observe_main_deploy_hook, worktree_deploy_prompt,
+    observe_main_deploy_hook, watch_handoff_suppressed, worktree_deploy_prompt,
 )
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS
 
@@ -373,10 +373,10 @@ class CodexHandlers:
         key = hashlib.sha256(json.dumps({k: payload.get(k) for k in ('session_id', 'turn_id', 'hook_event_name', 'prompt', 'last_assistant_message')}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         now = time.time()
         dispatch_pending = False
-        watch_active = False
+        watch_armed_at = None
         if payload.get('provider') == 'trae' and name == 'Stop':
             from tatai.core import schedule_store
-            watch_active = schedule_store.session_has_active_watch(sid)
+            watch_armed_at = schedule_store.session_watch_armed_at(sid)
         with self.server.lock:
             seen = getattr(self.server, 'plugin_hook_seen', {})
             self.server.plugin_hook_seen = {k: t for (k, t) in seen.items() if now - t < 15}
@@ -391,7 +391,10 @@ class CodexHandlers:
                     current = {'session_id': sid, 'title': title, 'created_at': now}
                     self.server.sessions[sid] = current
                 cwd = payload.get('cwd')
-                current.update(provider='trae', native_session_id=payload['native_session_id'], cwd=cwd, project_name=Path(cwd).name if cwd else '本地任务', app_unread=name == 'Stop' and not watch_active, origin='app', endpoint='trae')
+                current.update(provider='trae', native_session_id=payload['native_session_id'], cwd=cwd,
+                               project_name=Path(cwd).name if cwd else '本地任务', origin='app', endpoint='trae')
+                if name != 'Stop':
+                    current['app_unread'] = False
             if name == 'UserPromptSubmit':
                 if current is None:
                     prompt_title = clean_automatic_title(payload.get('prompt'))
@@ -415,6 +418,8 @@ class CodexHandlers:
                 if payload.get('turn_id'):
                     current.update(observed_by_board=True, status_pending=False, status='running', turn_id=payload.get('turn_id'), updated_at=now, last_activity_at=now, last_event=name)
             elif name != 'PreToolUse' and current and (not current.get('turn_id') or not payload.get('turn_id') or current['turn_id'] == payload['turn_id']):
+                if name == 'Stop' and payload.get('provider') == 'trae':
+                    current['app_unread'] = not watch_handoff_suppressed(current, watch_armed_at=watch_armed_at)
                 current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=now, last_activity_at=now, last_event=name)
                 dispatch_pending = sid in pending_cli_followups(self.server)
         persist_observed(self.server)

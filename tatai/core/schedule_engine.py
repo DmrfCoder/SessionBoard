@@ -1057,7 +1057,7 @@ class ScheduleEngine:
     def _successful_turn(self, run, summary, is_team, flags):
         handed_off = (
             flags.get('last_turn_outcome') == 'awaiting_async' if is_team else
-            bool(schedule_store.has_active_watch(run['target_session_id'], created_after=run['started_at']))
+            bool(schedule_store.has_active_watch(run['target_session_id'], armed_after=run['started_at']))
         )
         return {'status': 'succeeded', 'summary': summary or None, 'handed_off': handed_off}
 

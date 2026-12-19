@@ -451,6 +451,60 @@ class ScheduleStoreTests(unittest.TestCase):
         self.assertIsNone(resumed['watch_meta']['paused_by_user_at'])
         self.assertEqual(store.list_jobs(job_kind='async_watch', root_run_id=first['root_run_id']), [resumed])
 
+    def test_watch_armed_times_track_registration_and_explicit_handoff(self):
+        self.assertEqual(store.active_watch_armed_times(), {})
+        self.assertIsNone(store.session_watch_armed_at('abc-123'))
+        payload = self.watch(dedupe_key='query-42', watch_meta={'handoff_at': 0})
+        job = store.create_job(payload, now=self.now)
+        job_id = job['job_id']
+        self.assertEqual(job['watch_meta']['handoff_at'], self.now)
+        legacy = store.create_job(self.watch(target_config={'session_id': 'peer-123', 'prompt': '读取结果'}),
+                                  now=self.now + 1)
+        legacy_meta = dict(legacy['watch_meta'])
+        legacy_meta.pop('handoff_at')
+        with store._connection(write=True) as conn:
+            store._update_watch_metadata(conn, legacy, legacy_meta)
+        newer = store.create_job(self.watch(dedupe_key='query-43'), now=self.now + 2)
+        self.assertEqual(store.active_watch_armed_times(), {'abc-123': self.now + 2, 'peer-123': self.now + 1})
+        self.assertEqual(store.session_watch_armed_at('abc-123'), self.now + 2)
+
+        rearmed = store.create_job(payload, now=self.now + 3)
+        self.assertEqual((rearmed['job_id'], rearmed['created_at'], rearmed['watch_meta']['handoff_at']),
+                         (job_id, self.now, self.now + 3))
+        self.assertEqual(store.session_watch_armed_at('abc-123'), self.now + 3)
+        self.assertFalse(store.has_active_watch('abc-123', created_after=self.now + 3))
+        self.assertEqual([watch['job_id'] for watch in store.has_active_watch('abc-123', armed_after=self.now + 3)],
+                         [job_id])
+        checked = store.record_watch_check(job_id, checked_at=self.now + 4, excerpt='排队中')
+        self.assertEqual(checked['watch_meta']['handoff_at'], self.now + 3)
+        self.assertFalse(store.has_active_watch('abc-123', armed_after=self.now + 4))
+        with self.assertRaisesRegex(store.ScheduleValidationError, 'handoff_at'):
+            store.update_job(job_id, {'watch_meta': {'handoff_at': self.now + 4}}, now=self.now + 4)
+
+        marked = store.mark_watch_handoff(job_id, at=self.now + 5, summary='查询 42')
+        self.assertEqual((marked['created_at'], marked['next_run_at']), (self.now, rearmed['next_run_at']))
+        self.assertEqual((marked['watch_meta']['handoff_at'], marked['watch_meta']['summary']),
+                         (self.now + 5, '查询 42'))
+        self.assertEqual(store.get_job(job_id), marked)
+        marked = store.mark_watch_handoff(job_id, at=self.now + 6, summary='保留原摘要')
+        self.assertEqual(marked['watch_meta']['summary'], '查询 42')
+        self.assertEqual(store.pause_job(job_id)['watch_meta']['handoff_at'], self.now + 6)
+        self.assertEqual(store.session_watch_armed_at('abc-123'), newer['created_at'])
+        self.assertIsNone(store.mark_watch_handoff(job_id, at=self.now + 7))
+        self.assertEqual(store.resume_job(job_id, now=self.now + 8)['watch_meta']['handoff_at'], self.now + 6)
+        self.assertEqual(store.session_watch_armed_at('abc-123'), self.now + 6)
+
+        with patch.object(store, '_connection', side_effect=sqlite3.OperationalError):
+            self.assertEqual(store.active_watch_armed_times(), {})
+            self.assertIsNone(store.session_watch_armed_at('abc-123'))
+
+    def test_watch_metadata_accepts_only_nonnegative_finite_handoff_timestamps(self):
+        self.assertEqual(store._watch_metadata({}, {'handoff_at': 1.5})['handoff_at'], 1.5)
+        self.assertEqual(store._watch_metadata({'handoff_at': 0}, {})['handoff_at'], 0)
+        for invalid in (True, None, '1', -1, float('inf'), float('nan')):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(store.ScheduleValidationError, 'handoff_at'):
+                store._watch_metadata({'handoff_at': invalid}, {})
+
     def test_watch_validates_target_interval_and_budget_and_consumes_atomically(self):
         escalation = {'target_kind': 'session_followup', 'target_config': {'session_id': 's-1', 'prompt': '回访'}}
         base = self.payload(job_kind='async_watch', target_kind='script_check', interval_seconds=30,

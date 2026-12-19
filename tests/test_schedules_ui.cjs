@@ -406,6 +406,14 @@ test('renders both session-row watch badges while keeping the title and time on 
   assert.match(make('idle', ['paused', 'paused_error']).textContent, /守望已暂停/);
   assert.doesNotMatch(make('idle', []).textContent, /守望/);
   assert.match(legacy('task-list.js'), /JSON\.stringify\(taskWatchBadge\(x\)\)/);
+
+  const reply = scope.taskRow({
+    session_id: SESSION, status: 'completed', title: '人工追问回复', unread: true,
+    async_watches: [{status: 'active'}], last_activity_at: 1,
+  });
+  assert.equal(reply.matches(node => node.className === 'unread-dot').length, 1);
+  assert.match(reply.textContent, /守望中/);
+  assert.equal(reply.matches(node => node.className?.startsWith('spin-dot')).length, 0);
 });
 
 test('relay details distinguish the next check from the expiry and omit paused countdowns', async t => {

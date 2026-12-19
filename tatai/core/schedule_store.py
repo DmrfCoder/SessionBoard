@@ -360,9 +360,14 @@ def _root_id(value):
 def _watch_metadata(value, previous):
     text_fields = ('summary', 'stage', 'next_action', 'parent_job_id', 'parent_run_id')
     list_fields = ('external_ids', 'artifact_paths')
-    if not isinstance(value, dict) or value.keys() - set(text_fields + list_fields):
+    if not isinstance(value, dict) or value.keys() - set(text_fields + list_fields + ('handoff_at',)):
         raise ScheduleValidationError('watch_meta 包含无效字段')
     meta = dict(previous or {})
+    if 'handoff_at' in value:
+        handoff_at = value['handoff_at']
+        if type(handoff_at) not in (int, float) or not 0 <= handoff_at < math.inf:
+            raise ScheduleValidationError('watch_meta.handoff_at 必须为非负时间戳')
+        meta['handoff_at'] = handoff_at
     for key in text_fields:
         if key in value:
             meta[key] = _required_text(value[key], f'watch_meta.{key}').strip()
@@ -868,6 +873,7 @@ def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None, pre
     try:
         with _connection(write=True) as conn:
             if fields['job_kind'] == 'async_watch':
+                fields['watch_meta']['handoff_at'] = now
                 existing = _job(conn.execute("""
                     SELECT * FROM schedule_jobs WHERE job_kind = 'async_watch'
                       AND created_by_session_id = ? AND dedupe_key = ?
@@ -884,7 +890,7 @@ def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None, pre
                         enabled=existing['enabled'], status=existing['status'],
                         spawn_depth=max(fields['spawn_depth'], existing['spawn_depth']),
                     )
-                    meta = dict(payload.get('watch_meta', {}))
+                    meta = dict(payload.get('watch_meta', {}), handoff_at=now)
                     if parent_job_id or parent_run_id:
                         meta.update(parent_job_id=parent_job_id, parent_run_id=parent_run_id)
                     fields['watch_meta'] = _watch_metadata(meta, existing['watch_meta'])
@@ -974,6 +980,8 @@ def update_job(job_id, payload, *, now=None, preflight_excerpt='', preflight_met
         if is_watch:
             if job['status'] == 'completed':
                 raise ScheduleValidationError('异步守望已结束', status=409)
+            if fields['watch_meta'].get('handoff_at') != (job['watch_meta'] or {}).get('handoff_at'):
+                raise ScheduleValidationError('watch_meta.handoff_at 仅在守望登记或交棒时更新')
             if fields['enabled'] and job['status'] != 'active':
                 raise ScheduleValidationError('请通过 resume 恢复异步守望', status=409)
             if fields['dedupe_key'] != job['dedupe_key']:
@@ -1141,10 +1149,15 @@ def list_watches_by_session(*, include_paused=True):
     return grouped
 
 
-def has_active_watch(session_id, *, created_after=None, job_id=None):
+def _watch_armed_at(job) -> float:
+    return float(max(job['created_at'], (job.get('watch_meta') or {}).get('handoff_at') or 0))
+
+
+def has_active_watch(session_id, *, created_after=None, armed_after=None, job_id=None):
     return [
         job for job in list_active_watches(session_id)
         if (created_after is None or job['created_at'] >= created_after)
+        and (armed_after is None or _watch_armed_at(job) >= armed_after)
         and (job_id is None or job['job_id'] == job_id)
     ]
 
@@ -1172,9 +1185,60 @@ def session_has_active_watch(session_id) -> bool:
         return False
 
 
+def _active_watch_armed_times(session_id=None) -> dict[str, float]:
+    sql = """
+        SELECT created_by_session_id, created_at, watch_meta_json FROM schedule_jobs
+        WHERE job_kind = 'async_watch' AND status = 'active'
+          AND created_by_session_id IS NOT NULL
+    """
+    args = ()
+    try:
+        if session_id is not None:
+            sql += ' AND created_by_session_id = ?'
+            args = (_session_id(session_id, 'session_id'),)
+        with _connection(query_only=True) as conn:
+            if conn is None:
+                return {}
+            armed_times = {}
+            for sid, created_at, meta_json in conn.execute(sql, args):
+                armed_at = _watch_armed_at({
+                    'created_at': created_at,
+                    'watch_meta': json.loads(meta_json) if meta_json is not None else None,
+                })
+                armed_times[sid] = max(armed_times.get(sid, armed_at), armed_at)
+            return armed_times
+    except (OSError, sqlite3.Error, ScheduleValidationError, json.JSONDecodeError):
+        return {}
+
+
+def active_watch_armed_times() -> dict[str, float]:
+    return _active_watch_armed_times()
+
+
+def session_watch_armed_at(session_id) -> float | None:
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    return _active_watch_armed_times(session_id).get(session_id)
+
+
 def _update_watch_metadata(conn, job, meta, **fields):
     _update(conn, 'schedule_jobs', 'job_id', job['job_id'],
             dict(fields, watch_meta_json=json.dumps(meta, ensure_ascii=False)))
+
+
+def mark_watch_handoff(job_id, *, at=None, summary=None):
+    _check_job_id(job_id)
+    now = _now(at)
+    with _connection(write=True) as conn:
+        job = _find_job(conn, job_id, required=False)
+        if job is None or job['job_kind'] != 'async_watch' or job['status'] != 'active':
+            return None
+        meta = dict(job['watch_meta'] or {}, handoff_at=now)
+        summary = (summary or '').strip()
+        if summary and not (meta.get('summary') or '').strip():
+            meta['summary'] = summary
+        _update_watch_metadata(conn, job, meta, updated_at=now)
+        return dict(job, watch_meta=meta, updated_at=now)
 
 
 def _cancel_pending_watch_wakeups(conn, job, now, reason):

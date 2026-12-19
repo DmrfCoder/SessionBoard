@@ -42,16 +42,26 @@ class AntigravityHttpTests(unittest.TestCase):
     def test_stop_active_watch_is_silent_but_error_is_unread(self):
         from tatai.core import schedule_store
         sid = self.hook('PreInvocation', invocationNum=1)['session_id']
-        def active(_sid):
+        task = self.board.sessions[sid]
+        armed_at = task['prompt_at']
+
+        def watch_armed_at(session_id):
+            self.assertEqual(session_id, sid)
             self.assertFalse(self.board.lock._is_owned())
-            return True
-        with patch.object(schedule_store, 'session_has_active_watch', side_effect=active):
+            return armed_at
+
+        with patch.object(schedule_store, 'session_watch_armed_at', side_effect=watch_armed_at) as lookup:
             self.hook('Stop', executionNum=1, terminationReason='SUCCESS', fullyIdle=True)
-        self.assertFalse(self.board.sessions[sid]['app_unread'])
-        self.hook('PreInvocation', invocationNum=2)
-        with patch.object(schedule_store, 'session_has_active_watch', return_value=True):
-            self.hook('Stop', executionNum=2, terminationReason='ERROR', error='真实错误')
-        self.assertTrue(self.board.sessions[sid]['app_unread'])
+            self.assertFalse(task['app_unread'])
+            self.hook('PreInvocation', invocationNum=2)
+            self.assertGreater(task['prompt_at'], armed_at)
+            self.hook('Stop', executionNum=2, terminationReason='SUCCESS', fullyIdle=True)
+            self.assertTrue(task['app_unread'])
+            self.hook('PreInvocation', invocationNum=3)
+            armed_at = task['prompt_at']
+            self.hook('Stop', executionNum=3, terminationReason='ERROR', error='真实错误')
+            self.assertTrue(task['app_unread'])
+        self.assertEqual(lookup.call_count, 2)
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

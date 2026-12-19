@@ -42,9 +42,25 @@ function activeComputerScope(){
 
 function summarizeTaskMetrics(listItems){
   const active=Array.isArray(listItems)?listItems.filter(t=>t&&!t.board_archived):[];
-  const isPend=t=>typeof isTaskPending==='function'?isTaskPending(t):!!(t.needs_approval||Number(t.pending_approvals||0)>0||t.awaiting==='question'||(t.status==='running'&&t.needs_input));
+  const isPend=t=>typeof isTaskPending==='function'?isTaskPending(t):!!(
+    (t.team?.enabled&&t.team.status!=='running'&&t.team.final_gate_state?.status==='fuse_warning')
+    ||t.needs_approval||Number(t.pending_approvals||0)>0||t.awaiting==='question'||(t.status==='running'&&t.needs_input)
+  );
   const pending=active.filter(isPend).length;
-  const running=active.filter(t=>(t.status==='running'||t.status==='launching'||t.is_draft_creating)&&!isPend(t)).length;
+  const running=active.filter(t=>{
+    if(typeof isRunningListTask==='function')return isRunningListTask(t);
+    if(isPend(t))return false;
+    if(t.status==='running'||t.status==='launching'||t.is_draft_creating)return true;
+    if(Array.isArray(t.async_watches)&&t.async_watches.some(watch=>watch?.status==='active'))return true;
+    const gateErrorCleared=t.team?.final_gate_state?.status==='accepted'
+      &&String(t.last_error||'').startsWith('终验门禁熔断，待人工裁决。');
+    if(t.last_error&&!gateErrorCleared)return false;
+    const callback=t.deploy_callback||t.worktree?.deploy_callback;
+    return t.handoff_report_pending===true||t.worktree_deploy_running===true||t.worktree_conflict_running===true
+      ||(t.team?.status!=='running'&&(callback?.state==='pending'||(
+        callback?.state==='armed'&&['merging','queued','started','deferred_waiting'].includes(callback.batch_state)
+      )));
+  }).length;
   const unread=active.filter(t=>t.unread).length;
   const attention=active.filter(t=>!!(t.unread||t.needs_approval||Number(t.pending_approvals||0)>0||t.awaiting||t.needs_input)).length;
   return {total:active.length,running,unread,pending,attention};

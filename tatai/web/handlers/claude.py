@@ -25,6 +25,7 @@ from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
 from tatai.core.dispatch import dispatch_ready_cli_followups, resolve_board_session, wake_worktree_waiters
 from tatai.web.handlers.worktree import (
     check_worktree_deploy_guard, main_readonly_prompt, observe_main_deploy_hook, worktree_deploy_prompt,
+    watch_handoff_suppressed,
 )
 from tatai.core.worktree_guard import evaluate_main_readonly_guard
 from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
@@ -571,7 +572,7 @@ class ClaudeHandlers:
             policy_block = bool(policy.get('block'))
             pretool_block = event['hook_event_name'] == 'PreToolUse' and bool(policy_block or policy.get('stop_reason'))
             soft_question = pretool_block and not policy.get('enforced') and _claude_hook_questions(event)
-            waiting_non_terminal = self._claude_waiting_non_terminal(event)
+            watch_armed_at, deploy_suppressed = self._claude_waiting_non_terminal(event)
             with self.server.lock:
                 if pretool_block and not soft_question:
                     output, wait, continuing, standby_until = None, None, False, None
@@ -586,7 +587,7 @@ class ClaudeHandlers:
                     continuing = True
                 post_io = self._record_claude_activity_locked(
                     event, continuing=continuing, standby_until=standby_until,
-                    waiting_non_terminal=waiting_non_terminal,
+                    watch_armed_at=watch_armed_at, deploy_suppressed=deploy_suppressed,
                 )
                 if event.get('board_stopped'):
                     mark_claude_stopped(self.server.sessions.get(root_sid))
@@ -761,25 +762,29 @@ class ClaudeHandlers:
 
     def record_claude_activity(self, event, continuing=False, standby_until=None):
         """Drive Claude session observation from official Hook events while keeping child CLI runs merged."""
-        waiting_non_terminal = self._claude_waiting_non_terminal(event, continuing)
+        watch_armed_at, deploy_suppressed = self._claude_waiting_non_terminal(event, continuing)
         with self.server.lock:
             post_io = self._record_claude_activity_locked(
                 event, continuing=continuing, standby_until=standby_until,
-                waiting_non_terminal=waiting_non_terminal,
+                watch_armed_at=watch_armed_at, deploy_suppressed=deploy_suppressed,
             )
         self._finish_claude_activity_io(post_io)
 
     def _claude_waiting_non_terminal(self, event, continuing=False):
         if event.get('hook_event_name') != 'Stop' or continuing:
-            return False
+            return None, False
         from tatai.core import schedule_store
         from tatai.web.handlers import worktree
+        sid = event['session_id']
+        watch_armed_at = schedule_store.session_watch_armed_at(sid)
         try:
-            return schedule_store.session_has_active_watch(event['session_id']) or worktree.handoff_completion_suppressed(self.server, event['session_id'])
+            deploy_suppressed = worktree.handoff_completion_suppressed(self.server, sid)
         except Exception:
-            return False
+            deploy_suppressed = False
+        return watch_armed_at, deploy_suppressed
 
-    def _record_claude_activity_locked(self, event, continuing=False, standby_until=None, waiting_non_terminal=False):
+    def _record_claude_activity_locked(self, event, continuing=False, standby_until=None, *,
+                                       watch_armed_at=None, deploy_suppressed=False):
         """Update in-memory Claude session state under `self.server.lock` and return deferred I/O work."""
         name, sid = event['hook_event_name'], event['session_id']
         root_sid = event.get('root_board_sid') or sid
@@ -924,6 +929,9 @@ class ClaudeHandlers:
                                    last_activity_at=now, last_event=name)
                     changed = True
                 elif name in {'Stop', 'StopFailure', 'SessionEnd'} and (name != 'SessionEnd' or current.get('status') == 'running'):
+                    waiting_non_terminal = name == 'Stop' and (
+                        deploy_suppressed or watch_handoff_suppressed(current, watch_armed_at=watch_armed_at)
+                    )
                     started = current.pop('turn_started_at', None)
                     current.pop('current_turn_tokens', None)
                     current.pop('current_turn_usage', None)

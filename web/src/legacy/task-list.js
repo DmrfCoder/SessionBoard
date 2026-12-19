@@ -581,12 +581,17 @@ const RECENT_FINISHED_ICON_SVG='<svg viewBox="0 0 16 16" fill="none" stroke="cur
 const seenRunningInView=new Set();
 const runningRecentFinished=new Map();
 
+function hasActiveAsyncWatch(task){
+  return Array.isArray(task?.async_watches)&&task.async_watches.some(watch=>watch&&watch.status==='active')
+}
+
 function isNonTerminalAutoProgress(task){
-  if(!task||isTaskPending(task)||taskRowError(task))return false;
-  return (task.async_watches||[]).some(watch=>watch.status==='active')
+  if(!task||isTaskPending(task))return false;
+  const progressing=hasActiveAsyncWatch(task)
     ||task.handoff_report_pending===true||task.worktree_deploy_running===true
     ||(typeof taskDeployCallbackBadge==='function'&&taskDeployCallbackBadge(task)?.tone==='watching')
     ||task.worktree_conflict_running===true;
+  return progressing&&!(typeof taskRowError==='function'?taskRowError(task):task.last_error)
 }
 
 function syncRunningRecentFinished(){
@@ -602,7 +607,7 @@ function syncRunningRecentFinished(){
     if(isActivelyRunning){
       seenRunningInView.add(sid);
       runningRecentFinished.delete(sid);
-    }else if(!task.board_archived&&isNonTerminalAutoProgress(task)){
+    }else if(!task.board_archived&&(hasActiveAsyncWatch(task)||isNonTerminalAutoProgress(task))){
       seenRunningInView.delete(sid);
       runningRecentFinished.delete(sid);
     }else if(seenRunningInView.has(sid)){
@@ -615,7 +620,7 @@ function syncRunningRecentFinished(){
   }
   for(const sid of runningRecentFinished.keys()){
     const task=byId.get(sid);
-    if(!task||task.board_archived||isNonTerminalAutoProgress(task))runningRecentFinished.delete(sid);
+    if(!task||task.board_archived||hasActiveAsyncWatch(task)||isNonTerminalAutoProgress(task))runningRecentFinished.delete(sid);
   }
 }
 
@@ -761,7 +766,7 @@ function groupedListRows(shown,recentFinished){
     label.textContent=name;
     const count=document.createElement('span');
     count.className='project-count';
-    const running=items.filter(isRunningListTask).length,unread=items.filter(task=>task.unread).length;
+    const running=items.filter(task=>!task.board_archived&&isRunningListTask(task)).length,unread=items.filter(task=>task.unread).length;
     count.textContent=items.length+(running?' · '+running+' 运行':'');
     head.append(chevron,folder,label);
     if(unread){
@@ -958,7 +963,9 @@ function matchesStatusFilter(task){
 }
 
 function isRunningListTask(task){
-  return (task.status==='running'||task.status==='launching'||task.is_draft_creating)&&!isTaskPending(task)
+  if(!task||isTaskPending(task))return false;
+  return task.status==='running'||task.status==='launching'||!!task.is_draft_creating
+    ||hasActiveAsyncWatch(task)||isNonTerminalAutoProgress(task)
 }
 
 function visibleTasks(){
@@ -1500,7 +1507,7 @@ function renderList(restoring=false,force=false){
     const hit=contentSearchHits.get(task.session_id);
     return [task.session_id,hit.snippet,hit.match_count]
   })]);
-  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+hostFilter+'#'+statusFilter+'#'+recentKey+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+ordinary.map(x=>[x.session_id,x.is_draft_creating?1:0,x.provider,x.project_name,x.project_root,x.title,x.custom_title||'',x.cwd,x.status,typeof taskWatchBadge==='function'?JSON.stringify(taskWatchBadge(x)):'',typeof taskDeployCallbackBadge==='function'?JSON.stringify(taskDeployCallbackBadge(x)):'',x.handoff_report_pending===true?(x.deploy_callback||x.worktree?.deploy_callback)?.batch_seq??true:false,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof worktreeRowSignature==='function'?worktreeRowSignature(x):'',typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)+':'+(x.team.final_gate_state?.status||'')):''].join(':')).join('|')+'@'+(ordinary.some(task=>task.session_id===selected)?selected:'')+'#'+(typeof draft==='undefined'?'':draft?.id||'')+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
+  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+hostFilter+'#'+statusFilter+'#'+recentKey+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+ordinary.map(x=>[x.session_id,x.is_draft_creating?1:0,x.provider,x.project_name,x.project_root,x.title,x.custom_title||'',x.cwd,x.status,hasActiveAsyncWatch(x),isRunningListTask(x),typeof taskWatchBadge==='function'?JSON.stringify(taskWatchBadge(x)):'',typeof taskDeployCallbackBadge==='function'?JSON.stringify(taskDeployCallbackBadge(x)):'',x.handoff_report_pending===true?(x.deploy_callback||x.worktree?.deploy_callback)?.batch_seq??true:false,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof worktreeRowSignature==='function'?worktreeRowSignature(x):'',typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)+':'+(x.team.final_gate_state?.status||'')):''].join(':')).join('|')+'@'+(ordinary.some(task=>task.session_id===selected)?selected:'')+'#'+(typeof draft==='undefined'?'':draft?.id||'')+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
   const nextSignature=signature+'#'+contentSearchSignature;
   if(!force&&nextSignature===listSignature)return;
   const listVisible=isListVisible();

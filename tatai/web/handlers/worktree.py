@@ -2,6 +2,7 @@
 from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 import logging
+import math
 import os
 from pathlib import Path
 import shutil
@@ -345,16 +346,71 @@ def session_has_active_watch(task, *, active_watch_sids=None) -> bool:
     return any(watch.get('status') == 'active' for watch in (task.get('async_watches') or ()))
 
 
-def business_session_unread(task, seen_at, *, status=None, active_watch=False, needs_human=None) -> bool:
+def session_background_executing(task, *, active_watch=False, active_watch_sids=None) -> bool:
+    if active_watch or session_has_active_watch(task, active_watch_sids=active_watch_sids):
+        return True
+    team = task.get('team') or {}
+    error = task.get('last_error')
+    if error and not (
+        (team.get('final_gate_state') or {}).get('status') == 'accepted'
+        and str(error).startswith('终验门禁熔断，待人工裁决。')
+    ):
+        return False
+    if (task.get('handoff_report_pending') is True
+            or task.get('worktree_deploy_running') is True
+            or task.get('worktree_conflict_running') is True):
+        return True
+    if task.get('is_draft_creating') or task.get('status') in ('running', 'launching') or team.get('status') == 'running':
+        return False
+    callback = task.get('deploy_callback') or (task.get('worktree') or {}).get('deploy_callback') or {}
+    return (
+        callback.get('state') == 'pending'
+        or (callback.get('state') == 'armed'
+            and callback.get('batch_state') in {'merging', 'queued', 'started', 'deferred_waiting'})
+    )
+
+
+def _latest_positive_timestamp(timestamps):
+    return max((value for value in timestamps if type(value) in (int, float) and 0 < value < math.inf),
+               default=None)
+
+
+def watch_handoff_suppressed(task, *, watch_armed_at=None, active_watch=False, team=None,
+                             turn_started_at=None) -> bool:
+    """Suppress delivery when an active watch belongs to the completed turn."""
+    if watch_armed_at is None and not active_watch and not session_has_active_watch(task):
+        return False
+    if team is None:
+        team = task.get('team')
+    if isinstance(team, dict) and team.get('enabled') is not False:
+        outcome = team.get('last_turn_outcome')
+        if outcome == 'awaiting_async':
+            return True
+        if outcome in ('completed', 'paused_checkpoint', 'fuse_warning', 'failed', 'stopped'):
+            return False
+    if watch_armed_at is None:
+        watch_armed_at = _latest_positive_timestamp(
+            watch.get(key)
+            for watch in (task.get('async_watches') or ()) if watch.get('status') == 'active'
+            for key in ('created_at', 'handoff_at')
+        )
+    turn_start = _latest_positive_timestamp((turn_started_at, task.get('turn_started_at'), task.get('prompt_at')))
+    return watch_armed_at is None or turn_start is None or watch_armed_at >= turn_start
+
+
+def business_session_unread(task, seen_at, *, status=None, active_watch=False, watch_armed_at=None,
+                            team=None, needs_human=None) -> bool:
     if task.get('_conflict_alert_unread') or task.get('_deploy_terminal_notice_unread'):
         return True
     waiting_non_terminal = (
-        active_watch or session_has_active_watch(task)
+        watch_handoff_suppressed(task, watch_armed_at=watch_armed_at, active_watch=active_watch, team=team)
         or task.get('handoff_report_pending') or task.get('worktree_deploy_running')
     )
     if waiting_non_terminal:
         if needs_human is None:
-            team = task.get('team') or {}
+            if team is None:
+                team = task.get('team')
+            team = team if isinstance(team, dict) else {}
             needs_human = (
                 task.get('needs_input') or task.get('needs_approval')
                 or int(task.get('pending_approvals') or 0) > 0 or task.get('awaiting') or task.get('last_error')

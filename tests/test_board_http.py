@@ -28,6 +28,7 @@ from tatai.web.handlers import followups as followup_handlers
 import session_hosts
 from tatai.core import board as core_board
 from tatai.core import prompts as core_prompts
+from tatai.core import schedule_store
 from tatai.core import team_orchestrator
 from tatai.core import teams
 from tatai.core.transcripts import read_raw_host_transcript
@@ -144,6 +145,33 @@ class BoardHTTPTest(unittest.TestCase):
             {'total_count': 4, 'running_count': 2, 'unread_count': 1, 'pending_count': 2,
              'active_running_count': 1, 'attention_count': 3},
         )
+
+    def test_watch_reply_remains_running_after_mark_read(self):
+        schedule_store.create_job({
+            'name': '查询守望', 'job_kind': 'async_watch', 'target_kind': 'session_followup',
+            'schedule_kind': 'once', 'delay_seconds': 120,
+            'target_config': {'session_id': SID, 'prompt': '拉取查询结果'},
+        }, now=10)
+        self.board.sessions[SID].update(prompt_at=20, last_activity_at=21)
+
+        def assert_counts(unread):
+            status, raw = self.call('/api/summary')
+            self.assertEqual(status, 200)
+            counts = json.loads(raw)
+            self.assertEqual((counts['unread_count'], counts['active_running_count'], counts['running_count']),
+                             (unread, 1, 0))
+            self.assertEqual(counts['hosts']['codex']['running'], 0)
+            status, raw = self.call('/api/sessions')
+            self.assertEqual(status, 200)
+            row = json.loads(raw)['sessions'][0]
+            self.assertIs(row['unread'], bool(unread))
+            self.assertEqual((row['status'], row['async_watches'][0]['status']), ('completed', 'active'))
+
+        browser = web_auth.Principal(kind='browser', is_local=True, via='local')
+        with patch.object(web_handler.Handler, '_resolve_current_principal', return_value=(browser, None)):
+            assert_counts(1)
+            self.assertEqual(self.call(f'/api/sessions/{SID}/read', 'POST', {})[0], 200)
+            assert_counts(0)
 
     def test_teams_catalog_returns_only_the_current_default_preset_and_role_templates(self):
         status, body = self.call('/api/teams/catalog')
@@ -726,7 +754,8 @@ class BoardHTTPTest(unittest.TestCase):
             self.assertEqual(status,201);bridge.return_value.start.assert_called_once()
             # the same process creates the thread and only then sends the first message
             self.assertEqual(bridge.call_args.kwargs['start_params'],{'projectId':SID,'cwd':str(self.folder)})
-            bridge.return_value.proceed.set.assert_called_once();self.assertEqual(bridge.return_value.prompt,'新任务')
+            bridge.return_value.proceed.set.assert_called_once()
+            self.assertEqual(bridge.return_value.prompt, core_prompts.with_reply_style('新任务'))
         self.assertEqual(json.loads(body)['threadId'],'01a13323-1f19-7ec2-af68-1fe2ce0cd6af')
 
     def test_eight_image_limit_for_drafts_followups_and_presented_prompt(self):

@@ -360,12 +360,26 @@ export function createComputerPool({
       if (!Array.isArray(data?.sessions)) return;
       const active = data.sessions.filter((s) => s && !s.board_archived);
       const isPending = (s) => Boolean(
-        s.needs_approval || Number(s.pending_approvals || 0) > 0
+        (s.team?.enabled && s.team.status !== 'running' && s.team.final_gate_state?.status === 'fuse_warning')
+        || s.needs_approval || Number(s.pending_approvals || 0) > 0
         || s.awaiting === 'question' || (s.status === 'running' && s.needs_input)
       );
+      const isRunning = (s) => {
+        if (isPending(s)) return false;
+        if (s.status === 'running' || s.status === 'launching' || s.is_draft_creating) return true;
+        if (Array.isArray(s.async_watches) && s.async_watches.some((watch) => watch?.status === 'active')) return true;
+        const gateErrorCleared = s.team?.final_gate_state?.status === 'accepted'
+          && String(s.last_error || '').startsWith('终验门禁熔断，待人工裁决。');
+        if (s.last_error && !gateErrorCleared) return false;
+        const callback = s.deploy_callback || s.worktree?.deploy_callback;
+        return s.handoff_report_pending === true || s.worktree_deploy_running === true || s.worktree_conflict_running === true
+          || (s.team?.status !== 'running' && (callback?.state === 'pending' || (
+            callback?.state === 'armed' && ['merging', 'queued', 'started', 'deferred_waiting'].includes(callback.batch_state)
+          )));
+      };
       reportMetrics(entry.id, {
         total: active.length,
-        running: active.filter((s) => ['running', 'launching'].includes(s.status) && !isPending(s)).length,
+        running: active.filter(isRunning).length,
         unread: active.filter((s) => s.unread).length,
         pending: active.filter(isPending).length,
         attention: active.filter((s) => Boolean(s.unread || s.awaiting || s.needs_input || isPending(s))).length,

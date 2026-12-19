@@ -252,6 +252,26 @@ test('background summary falls back to the list on 403 and 404 only, with no oth
   }
 });
 
+test('list refresh and active computer metrics agree on background execution', async () => {
+  const f = fixture();
+  const renderList = f.scope.renderList;
+  vm.runInContext(legacy('task-list.js'), f.scope);
+  f.scope.renderList = renderList;
+  f.scope.taskRowError = (task) => task.last_error;
+  const watch = {status: 'completed', async_watches: [{status: 'active'}]};
+  for (const [fields, running] of [
+    [watch, 1],
+    [{...watch, needs_approval: true}, 0],
+    [{...watch, board_archived: true}, 0],
+    [{status: 'completed', worktree_conflict_running: true}, 1],
+  ]) {
+    f.setTask(fields);
+    await f.scope.refreshOnce();
+    assert.equal(f.scope.$('running').textContent, running);
+    assert.equal(f.reports.at(-1)[1].running, running);
+  }
+});
+
 test('computer switch renders the historical list before immediately requesting the current list', async () => {
   const f = fixture();
   const renderOrder = [];

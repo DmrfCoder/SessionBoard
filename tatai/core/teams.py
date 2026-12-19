@@ -4448,6 +4448,7 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
         'final_gate_state': gate_state,
         'async_review_state': st.get('async_review_state'),
         'status': st.get('status', 'idle'),
+        'last_turn_outcome': st.get('last_turn_outcome'),
         'active_role_id': active_role_id,
         'active_role_name': active_role['name'] if active_role else (
             st.get('active_role_name') if active_role_id == '__final_gate__' else None

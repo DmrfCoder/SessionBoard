@@ -257,12 +257,62 @@ test('报错、审批与提问覆盖静默，暂停守望仍可显示未读',()=
     ctx.tasks=[task];ctx.syncRunningRecentFinished();Object.assign(task,human);
     if(human.last_error)task.status='completed';
     assert.equal(ctx.isNonTerminalAutoProgress(task),false);
-    ctx.syncRunningRecentFinished();assert.equal(ctx.recent.has('human'),true);
+    ctx.syncRunningRecentFinished();assert.equal(ctx.recent.has('human'),false);
     ctx.recent.clear();
   }
   const paused={session_id:'paused',status:'completed',async_watches:[{status:'paused_error'}],unread:true};
   assert.equal(ctx.isNonTerminalAutoProgress(paused),false);
   assert.equal(ctx.matchesStatusFilter(paused),true);
+});
+
+test('守望中的回复同时出现在运行中和未读，已读后仍在运行中',()=>{
+  const ctx=recentFinishedHarness();
+  const watch={status:'active'};
+  const task={session_id:'watch',status:'completed',async_watches:[watch],unread:true,last_error:'本轮报错'};
+  ctx.tasks=[task];
+  assert.equal(ctx.isNonTerminalAutoProgress(task),false);
+  assert.equal(ctx.isRunningListTask(task),true);
+  vm.runInContext("statusFilter='unread'",ctx);
+  assert.equal(ctx.visibleTasks().length,1);
+  vm.runInContext("statusFilter='running'",ctx);
+  ctx.recent.set('watch',Date.now());
+  assert.equal(ctx.visibleTasks().length,1);
+  assert.equal(ctx.visibleRunningRecentFinished(ctx.visibleTasks()).length,0);
+  assert.equal(ctx.runningStaleSeconds(task,Date.now()+3600000),0);
+  assert.equal(task.status,'completed');
+
+  task.unread=false;
+  vm.runInContext("statusFilter='unread'",ctx);
+  assert.equal(ctx.visibleTasks().length,0);
+  assert.equal(ctx.isRunningListTask(task),true);
+  for(const status of ['paused','paused_error','completed']){
+    watch.status=status;
+    assert.equal(ctx.isRunningListTask(task),false,status);
+  }
+  task.async_watches=[];
+  assert.equal(ctx.isRunningListTask(task),false);
+  vm.runInContext("statusFilter='pending'",ctx);
+  for(const pending of [{needs_approval:true},{awaiting:'question'}]){
+    const blocked={...task,...pending,async_watches:[{status:'active'}]};
+    assert.equal(ctx.matchesStatusFilter(blocked),true);
+    assert.equal(ctx.isRunningListTask(blocked),false);
+  }
+});
+
+test('活跃守望期间追问报错仍在运行中和未读，且不留在刚完成',()=>{
+  const ctx=recentFinishedHarness();
+  const task={session_id:'watch-error',status:'running',async_watches:[{status:'active'}]};
+  ctx.tasks=[task];
+  ctx.syncRunningRecentFinished();
+  Object.assign(task,{status:'completed',unread:true,last_error:'本轮报错'});
+  ctx.syncRunningRecentFinished();
+  assert.equal(ctx.recent.has(task.session_id),false);
+  assert.equal(ctx.seen.has(task.session_id),false);
+  vm.runInContext("statusFilter='unread'",ctx);
+  assert.equal(ctx.visibleTasks()[0],task);
+  vm.runInContext("statusFilter='running'",ctx);
+  assert.equal(ctx.visibleTasks()[0],task);
+  assert.equal(ctx.visibleRunningRecentFinished([]).length,0);
 });
 
 test('state.js declares readingIds as a Set', () => {

@@ -10096,17 +10096,17 @@ def _verified_async_handoff(root_sid, directive, turn_started_at):
             return None
         query = {'job_id': watch_id}
     else:
-        query = {'created_after': turn_started_at}
+        query = {'armed_after': turn_started_at}
     try:
         for job in schedule_store.has_active_watch(root_sid, **query):
             meta = job['watch_meta']
             summary = ((directive or {}).get('summary') or '').strip()
             stored_summary = (meta.get('summary') or '').strip()
-            if not (meta.get('external_ids') or stored_summary):
-                if not summary:
-                    continue
-                job = schedule_store.update_job(job['job_id'], {'watch_meta': {'summary': summary}})
-                if job['status'] != 'active':
+            if not (meta.get('external_ids') or stored_summary or summary):
+                continue
+            if directive is not None:
+                job = schedule_store.mark_watch_handoff(job['job_id'], summary=summary)
+                if job is None:
                     continue
             return {'watch_id': job['job_id'], 'summary': summary or stored_summary}
     except (OSError, sqlite3.Error, schedule_store.ScheduleValidationError):
@@ -10123,6 +10123,7 @@ def _run_dynamic_flow(
     *,
     user_goal='',
     turn_start_seq=0,
+    turn_started_at=None,
     turn_user_text='',
     role_mandates=None,
     harness_override=None,
@@ -10188,7 +10189,8 @@ def _run_dynamic_flow(
     stage_token_limit = team_cfg.get('stage_budget_uncached_tokens', STAGE_SOFT_GATE_UNCACHED_TOKENS)
     stage_window_started_at = -math.inf
     initial_state = (teams.get_team_session(root_sid) or {}).get('state') or {}
-    turn_started_at = _resolve_turn_started_at(root_sid, turn_start_seq, []) or time.time()
+    if turn_started_at is None:
+        turn_started_at = _resolve_turn_started_at(root_sid, turn_start_seq, []) or time.time()
     async_handoff_rejects = 0
     review_history = {
         str(k): dict(v)
@@ -12784,7 +12786,7 @@ def start_team_turn(
         resume_checkpoint or not record_user_entry or is_system_trigger
         or internal_repair or worktree_task or req_id.startswith('workflow_')
     )
-    now = time.time()
+    now = turn_started_at = time.time()
     clean_text = (prompt or '').strip()
     user_text = teams.strip_async_watch_context(clean_text if display_text is None else display_text).strip()
     active_cfg_roles = teams.active_roles(team_cfg) or roles
@@ -13041,8 +13043,8 @@ def start_team_turn(
                 task.update(
                     status='running',
                     status_pending=False,
-                    prompt_at=now,
-                    turn_started_at=now,
+                    prompt_at=turn_started_at,
+                    turn_started_at=turn_started_at,
                     updated_at=now,
                 )
                 if not is_worktree_conflict:
@@ -13250,6 +13252,7 @@ def start_team_turn(
                     design_instruction,
                     user_goal=saved_goal,
                     turn_start_seq=turn_start_seq,
+                    turn_started_at=turn_started_at,
                     turn_user_text=st.get('last_user_prompt') or user_text,
                     role_mandates=saved_mandates,
                     harness_override=harness_override,
@@ -13280,6 +13283,7 @@ def start_team_turn(
                     instruction,
                     user_goal=turn_goal(stripped_prompt),
                     turn_start_seq=turn_start_seq,
+                    turn_started_at=turn_started_at,
                     turn_user_text=user_text,
                     harness_override=harness_override,
                     root_req_id=req_id,
@@ -13395,6 +13399,7 @@ def start_team_turn(
                         resume_prompt,
                         user_goal=saved_goal,
                         turn_start_seq=turn_start_seq,
+                        turn_started_at=turn_started_at,
                         turn_user_text=st.get("last_user_prompt") or user_text,
                         role_mandates=saved_mandates,
                         harness_override=harness_override,
@@ -13517,6 +13522,7 @@ def start_team_turn(
                         clean_text or '请查看上传的图片并统筹处理。',
                         user_goal=user_goal,
                         turn_start_seq=turn_start_seq,
+                        turn_started_at=turn_started_at,
                         turn_user_text=user_text,
                         role_mandates=role_mandates,
                         harness_override=harness_override,
@@ -13559,6 +13565,12 @@ def start_team_turn(
                 if not is_post_deploy_report and last_gate.get('gate_verdict') == 'FUSE_WARNING':
                     detail = last_gate.get('summary') or '必检项仍需核对'
                     gate_warning = f'终验门禁熔断，待人工裁决。{detail}'[:400]
+            if outcome == 'completed' and not (gate_warning or is_internal or turn_read_only or stop_event.is_set()):
+                try:
+                    if schedule_store.has_active_watch(root_session_id, armed_after=turn_started_at):
+                        outcome = 'awaiting_async'
+                except (OSError, sqlite3.Error, schedule_store.ScheduleValidationError):
+                    _LOG.warning('Unable to check newly armed async watches for %s', root_session_id, exc_info=True)
             waiting_for_deploy = False
             try:
                 from tatai.web.handlers import worktree as worktree_handlers
@@ -13573,9 +13585,6 @@ def start_team_turn(
                     waiting_for_deploy = worktree_handlers.prepare_post_deploy_report_wait(board, root_session_id)
             except Exception:
                 _LOG.exception('Unable to update deployment report state for %s', root_session_id)
-            waiting_for_watch = outcome == 'awaiting_async' or (
-                outcome == 'completed' and not gate_warning and schedule_store.session_has_active_watch(root_session_id)
-            )
             done_at = time.time()
             claim_workspaces = set()
             # Settle durable team state before updating board.sessions/board.followups so UI polls
@@ -13585,6 +13594,7 @@ def start_team_turn(
                     if stop_event.is_set():
                         outcome = 'stopped'
                         gate_warning = None
+                    waiting_for_watch = outcome == 'awaiting_async'
                     if outcome == 'stopped' and not err_msg:
                         err_msg = '这条协同任务已在看板上停止'
                     updates = {

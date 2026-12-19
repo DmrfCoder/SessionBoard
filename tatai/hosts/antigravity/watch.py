@@ -561,9 +561,9 @@ def sync_antigravity_sessions(board, gemini_home=None):
         from tatai.core import schedule_store
         from tatai.web.handlers import worktree
         try:
-            active_watch_sids = schedule_store.active_watch_session_ids()
+            active_watch_armed = schedule_store.active_watch_armed_times()
         except Exception:
-            active_watch_sids = set()
+            active_watch_armed = {}
         try:
             deploy_records = worktree.deployment_records(board)
             deploy_waiting_sids = {
@@ -810,8 +810,11 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 elif can_resume:
                     current.pop('completed_at', None)
                     current.update(status='running', status_pending=False)
-                    if not current.get('turn_started_at'):
-                        current['turn_started_at'] = item.get('turn_started_at') or item.get('prompt_at') or now
+                    started = max(current.get('turn_started_at') or 0,
+                                  item.get('turn_started_at') or item.get('prompt_at') or 0) or now
+                    current['turn_started_at'] = started
+                    if started > (current.get('prompt_at') or 0):
+                        current['prompt_at'] = started
                     streaks.pop(sid, None)
                     changed = True
                 elif current.get('status') == 'running':
@@ -917,7 +920,12 @@ def sync_antigravity_sessions(board, gemini_home=None):
                                 if sidecar_running:
                                     sidecar_idle_completions.append((sid, native_id, item.get('transcript_path'), fstate.get('confirmation_stage')))
                             else:
+                                waiting_non_terminal = sid in deploy_waiting_sids or worktree.watch_handoff_suppressed(
+                                    current, watch_armed_at=active_watch_armed.get(sid),
+                                )
                                 started = current.pop('turn_started_at', None)
+                                if isinstance(started, (int, float)) and started > (current.get('prompt_at') or 0):
+                                    current['prompt_at'] = started
                                 if isinstance(item.get('last_turn_duration_ms'), int):
                                     current['last_turn_duration_ms'] = item['last_turn_duration_ms']
                                 elif isinstance(started, (int, float)):
@@ -925,7 +933,6 @@ def sync_antigravity_sessions(board, gemini_home=None):
                                 current.pop('current_turn_tokens', None)
                                 current.pop('current_turn_usage', None)
                                 current.pop('desktop_awaiting_question', None)
-                                waiting_non_terminal = sid in active_watch_sids or sid in deploy_waiting_sids
                                 current.update(status='completed', status_pending=False, app_unread=bool(current.get('last_error')) or not waiting_non_terminal, last_event='host_idle_verified',
                                                updated_at=now, completed_at=now)
                                 antigravity_stops(board).pop(sid, None)
@@ -939,6 +946,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
                         not current.get('turn_started_at') or item['turn_started_at'] > current['turn_started_at']
                     ):
                         current['turn_started_at'] = item['turn_started_at']
+                        if item['turn_started_at'] > (current.get('prompt_at') or 0):
+                            current['prompt_at'] = item['turn_started_at']
                         changed = True
                     if isinstance(item.get('last_turn_tokens'), int) and current.get('current_turn_tokens') != item['last_turn_tokens']:
                         current['current_turn_tokens'] = item['last_turn_tokens']

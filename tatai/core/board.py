@@ -1640,6 +1640,8 @@ class Board(ThreadingHTTPServer):
             archive_lock.release()
 
     def record_rollout_event(self, session_id, event, when, turn_id=None, title=None):
+        from tatai.web.handlers.worktree import watch_handoff_suppressed
+
         completed_root = False
         ignored_removed = False
         repeated_completion = False
@@ -1647,10 +1649,10 @@ class Board(ThreadingHTTPServer):
         observe_prompt = False
         continuation_root = cli_continuations.root_for_child(session_id, 'codex')
         is_deploy_report = waiting_for_deploy = False
-        waiting_for_watch = (
-            continuation_root is None and event == 'task_complete'
-            and schedule_store.session_has_active_watch(session_id)
-        )
+        waiting_for_watch = False
+        watch_armed_at = None
+        if continuation_root is None and event == 'task_complete':
+            watch_armed_at = schedule_store.session_watch_armed_at(session_id)
         if continuation_root is None and event in {'task_complete', 'turn_aborted'}:
             with self.lock:
                 task = self.sessions.get(session_id)
@@ -1698,7 +1700,10 @@ class Board(ThreadingHTTPServer):
                     else:
                         was_running = current.get('status') == 'running'
                         repeated_completion = event == 'task_complete' and current.get('last_event') == event
-                        waiting_for_watch = waiting_for_watch and not current.get('last_error')
+                        waiting_for_watch = (
+                            watch_armed_at is not None and not current.get('last_error')
+                            and watch_handoff_suppressed(current, watch_armed_at=watch_armed_at)
+                        )
                         current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=when, completed_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
                         if waiting_for_watch:
                             current['app_unread'] = False
@@ -1728,6 +1733,8 @@ class Board(ThreadingHTTPServer):
             threading.Thread(target=dispatch_ready_cli_followups, args=(self,), daemon=True).start()
 
     def update_followup(self, session_id, **values):
+        from tatai.web.handlers.worktree import watch_handoff_suppressed
+
         stats_provider = None
         stats_native_hint = None
         stats_path = None
@@ -1737,10 +1744,10 @@ class Board(ThreadingHTTPServer):
         dispatch_queued_next = False
         preserve_task_status = bool(values.pop('_preserve_task_status', False))
         completed = values.get('status') == 'completed'
-        waiting_for_watch = (
-            completed and not preserve_task_status and not (values.get('error') or values.get('stopped'))
-            and schedule_store.session_has_active_watch(session_id)
-        )
+        waiting_for_watch = False
+        watch_armed_at = None
+        if completed and not preserve_task_status and not (values.get('error') or values.get('stopped')):
+            watch_armed_at = schedule_store.session_watch_armed_at(session_id)
         if 'model' in values:
             cleaned_model = observed_sessions.clean_model_name(values.pop('model'))
             if cleaned_model:
@@ -1797,6 +1804,13 @@ class Board(ThreadingHTTPServer):
                         last_activity_at=now,
                     )
                 else:
+                    submitted_at = state.get('submitted_at')
+                    if isinstance(submitted_at, (int, float)) and submitted_at > (task.get('prompt_at') or 0):
+                        task['prompt_at'] = submitted_at
+                    waiting_for_watch = (
+                        watch_armed_at is not None
+                        and watch_handoff_suppressed(task, watch_armed_at=watch_armed_at, turn_started_at=submitted_at)
+                    )
                     started = task.pop('turn_started_at', None)
                     # A host Stop can be followed by a second completion from the same board request.
                     if not repeated_completion and not (task.get('provider') == 'antigravity' and task.get('status') == 'completed'

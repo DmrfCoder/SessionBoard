@@ -26,7 +26,7 @@ from tatai import paths
 from tatai.core import board as core_board
 from tatai.remote import crypto_available
 from tatai.remote.link import websockets_available
-from tatai.remote.peer_hub import PeerError, PeerHub, PeerStore, parse_target_input
+from tatai.remote.peer_hub import PeerError, PeerHub, PeerStore, _PeerWorker, parse_target_input
 from tatai.remote.relay_server import RelayServer
 from tatai.remote.service import RelayConfig, RelayService
 from tatai.storage import wal_keeper
@@ -54,24 +54,52 @@ class PeerLocalAttentionTest(unittest.TestCase):
 
         def projected_counts():
             view = handler._local_computer_info()
-            return view['unreadCount'], view['attentionCount']
+            return view['unreadCount'], view['attentionCount'], view['runningCount']
 
         with (
-            patch.object(peer_handlers.schedule_store, 'active_watch_session_ids', return_value={SAMPLE_SID}),
+            patch.object(peer_handlers.schedule_store, 'active_watch_armed_times', return_value={SAMPLE_SID: 5}),
             patch.object(peer_handlers.worktree, 'deployment_records', return_value={'deploy-parent': deployment}),
             patch.object(peer_handlers.worktree, 'conflict_records', return_value={}),
             patch.object(peer_handlers.worktree, 'handoff_completion_suppressed', return_value=True),
             patch.object(peer_handlers.worktree, '_deploy_status', return_value='queued'),
             patch.object(peer_handlers.teams, 'all_team_summaries', return_value={}) as summaries,
         ):
-            self.assertEqual(projected_counts(), (0, 0))
+            self.assertEqual(projected_counts(), (0, 0, 2))
             self.assertTrue(deploy['app_unread'])
             self.assertNotIn('handoff_report_pending', deploy)
             watch['last_error'] = '查询失败，待处理'
-            self.assertEqual(projected_counts(), (1, 1))
+            self.assertEqual(projected_counts(), (1, 1, 2))
             watch.pop('last_error')
+            watch['prompt_at'] = 6
+            self.assertEqual(projected_counts(), (1, 1, 2))
+            handler.server.read_markers = {SAMPLE_SID: 8}
+            self.assertEqual(projected_counts(), (0, 0, 2))
+            del handler.server.read_markers
+            watch.pop('prompt_at')
+            summaries.return_value = {SAMPLE_SID: {'public': {'status': 'idle', 'last_turn_outcome': 'completed'}}}
+            self.assertEqual(projected_counts(), (1, 1, 2))
             summaries.return_value = {SAMPLE_SID: {'public': {'checkpoint': {'kind': 'design_confirm'}}}}
-            self.assertEqual(projected_counts(), (1, 1))
+            self.assertEqual(projected_counts(), (1, 1, 2))
+
+    def test_legacy_session_metrics_include_watches_and_background_execution(self):
+        worker = SimpleNamespace(_lock=threading.Lock())
+        watch = {'status': 'completed', 'async_watches': [{'status': 'active'}]}
+        sessions = [
+            dict(watch, unread=True, last_error='本轮报错'),
+            dict(watch, board_archived=True),
+            dict(watch, needs_approval=True),
+            dict(watch, team={'enabled': True, 'status': 'idle', 'final_gate_state': {'status': 'fuse_warning'}}),
+            {'status': 'running', 'team': {'enabled': True, 'status': 'running', 'checkpoint': {'kind': 'confirm'}}},
+            {'status': 'launching'},
+            {'status': 'completed', 'is_draft_creating': True},
+            {'status': 'completed', 'deploy_callback': {'state': 'armed', 'batch_state': 'queued'}},
+            {'status': 'completed', 'worktree_deploy_running': True, 'last_error': '部署失败'},
+            {'status': 'completed', 'worktree_conflict_running': True,
+             'last_error': '终验门禁熔断，待人工裁决。', 'team': {'final_gate_state': {'status': 'accepted'}}},
+            {'status': 'completed', 'async_watches': [{'status': 'paused_error'}]},
+        ]
+        _PeerWorker._ingest_sessions_metrics(worker, json.dumps({'sessions': sessions}).encode())
+        self.assertEqual(worker.metrics, {'total': 10, 'running': 5, 'unread': 1, 'pending': 3, 'attention': 4})
 
 
 class _PeerMockBoard:

@@ -70,9 +70,9 @@ class PeerHandlers:
 
         total = running = unread = pending = attention = 0
         try:
-            active_watch_sids = schedule_store.active_watch_session_ids()
+            active_watch_armed = schedule_store.active_watch_armed_times()
         except Exception:
-            active_watch_sids = set()
+            active_watch_armed = {}
         try:
             deploy_records = worktree.deployment_records(self.server)
         except Exception:
@@ -119,11 +119,13 @@ class PeerHandlers:
             needs_human = needs_ruling or needs_approval or needs_input or awaiting or task.get('last_error')
             is_unread = worktree.business_session_unread(
                 task, read_markers.get(sid, 0), status=status,
-                active_watch=sid in active_watch_sids, needs_human=bool(needs_human),
+                watch_armed_at=active_watch_armed.get(sid), team=team, needs_human=bool(needs_human),
             )
             if is_pend:
                 pending += 1
-            elif status == 'running':
+            elif status in ('running', 'launching') or worktree.session_background_executing(
+                dict(task, status=status, team=team), active_watch=sid in active_watch_armed,
+            ):
                 running += 1
             if is_unread:
                 unread += 1

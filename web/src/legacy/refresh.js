@@ -166,7 +166,10 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false}={}){
     if(selected&&serverMessages.length&&selectedProvider()&&messageNodes.labelProvider!==selectedProvider())renderConversation();
     const ordinary=tasks.filter(task=>task.is_repo_integrator!==true);
     $('total').textContent=ordinary.length;
-    $('running').textContent=ordinary.filter(x=>x.status==='running'||x.status==='launching'||x.is_draft_creating).length;
+    $('running').textContent=ordinary.filter(task=>!task.board_archived&&(
+      typeof isRunningListTask==='function'?isRunningListTask(task)
+        :task.status==='running'||task.status==='launching'||task.is_draft_creating
+    )).length;
     if(typeof syncActiveComputerMetrics==='function')syncActiveComputerMetrics();
     if(!relay||relay.connection?.status?.state==='connected'&&!relay.connection.status.recovering){
       renderRelayConnectionStatus('online')
