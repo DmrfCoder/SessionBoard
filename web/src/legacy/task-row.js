@@ -279,7 +279,9 @@ function taskRow(task,searchHit,searchQuery){
   const needsAction=!!(teamGateNeedsRuling(task)||task.needs_approval||pendingApprovals>0||task.awaiting||(task.status==='running'&&task.needs_input));
   const a=document.createElement('a');
   a.className='task'+(active?' selected':'')+(task.unread?' unread':'')+(task.board_archived?' archived':'');
-  a.href=boardPath(creating?'/':'/?task='+encodeURIComponent(task.session_id));
+  a.href=creating
+    ?(typeof boardListUrl==='function'?boardListUrl():boardPath('/'))
+    :(typeof boardTaskUrl==='function'?boardTaskUrl(task.session_id):boardPath('/?task='+encodeURIComponent(task.session_id)));
   a.setAttribute('aria-current',active?'true':'false');
   const top=document.createElement('div');
   top.className='task-top';
