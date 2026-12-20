@@ -82,38 +82,54 @@ class CapabilitySyncProjectorTests(unittest.TestCase):
 
     def test_divergent_copies_are_reported_and_require_explicit_replacement(self):
         local = self.skill(self.hosts["codex"] / "example", "local edits")
-        report = self.dedup()
+        report = self.dedup(adopt_divergent_to_canonical=False)
         self.assertEqual(report["errors"], [])
         self.assertEqual(report["cleaned_count"], 0)
         conflict, = report["divergent_conflicts"]
         self.assertEqual(conflict["reason"], "different_content")
+        self.assertFalse(conflict["displaced"])
         self.assertEqual((Path(conflict["backup_path"]) / "SKILL.md").read_text(), "local edits")
         self.assertFalse(local.is_symlink())
-        repeated = self.dedup()
+        repeated = self.project(force_replace_duplicates=False)
         self.assertEqual(repeated["divergent_conflicts"], [conflict])
         self.assertIsNone(repeated["backup_path"])
-        report = self.dedup(adopt_divergent_to_canonical=True)
+        report = self.dedup()
         self.assertEqual(report["errors"], [])
+        self.assertTrue(report["divergent_conflicts"][0]["displaced"])
         self.assertEqual(local.readlink(), self.source)
         self.assertEqual((Path(report["backup_path"]) / "codex" / "example" / "SKILL.md").read_text(),
                          "local edits")
 
-    def test_upstream_identical_duplicates_use_anchor_and_divergence_is_retained(self):
+    def test_upstream_identical_duplicates_use_anchor_and_divergence_uses_newest_entity(self):
         for root in self.hosts.values():
             self.skill(root / "bytedcli")
-        self.skill(self.hosts["codex"] / "lark", "one")
-        self.skill(self.hosts["agents"] / "lark", "two")
+        older = self.skill(self.hosts["codex"] / "lark", "one")
+        newest = self.skill(self.hosts["agents"] / "lark", "two")
+        outside = self.skill(self.base / "outside-lark", "three")
+        os.utime(older / "SKILL.md", ns=(1, 1))
+        os.utime(newest / "SKILL.md", ns=(2, 2))
+        os.utime(outside / "SKILL.md", ns=(3, 3))
+        alias = self.hosts["claude"] / "lark"
+        alias.symlink_to(outside)
         report = self.dedup()
         self.assertEqual(report["errors"], [])
-        self.assertEqual(report["cleaned_count"], 2)
+        self.assertEqual(report["cleaned_count"], 4)
         self.assertEqual(len(report["divergent_conflicts"]), 2)
+        self.assertEqual(older.readlink(), newest)
+        self.assertEqual(alias.readlink(), newest)
+        conflicts = {row["host"]: row for row in report["divergent_conflicts"]}
+        self.assertTrue(all(row["displaced"] and row["active_source"] == str(newest)
+                            for row in conflicts.values()))
+        self.assertEqual((Path(conflicts["codex"]["backup_path"]) / "SKILL.md").read_text(), "one")
+        self.assertEqual(Path(conflicts["claude"]["backup_path"]).readlink(), outside)
+        self.assertEqual((Path(conflicts["claude"]["referent_backup"]) / "SKILL.md").read_text(), "three")
         anchor = self.hosts["agents"] / "bytedcli"
         self.assertFalse(anchor.is_symlink())
         for host in ("codex", "claude"):
             self.assertEqual((self.hosts[host] / "bytedcli").readlink(), anchor)
             self.assertFalse((Path(report["backup_path"]) / host / "bytedcli").is_symlink())
         self.assertEqual(self.project({})["removed"], [])
-        self.assertEqual(len(self.uninstall()["removed"]), 2)
+        self.assertEqual(len(self.uninstall()["removed"]), 4)
         self.assertTrue(anchor.is_dir())
 
     def test_antigravity_projects_canonical_and_upstream_pass_excludes_canonical(self):
@@ -141,7 +157,8 @@ class CapabilitySyncProjectorTests(unittest.TestCase):
         local = self.hosts["codex"] / "example"
         runs = []
         for number in range(3):
-            self.skill(local, str(number))
+            self.skill(local)
+            (local / ".DS_Store").write_text(str(number))
             report = self.dedup(backup_retention=2, adopt_divergent_to_canonical=True)
             self.assertEqual(report["errors"], [])
             runs.append(Path(report["backup_path"]))
@@ -168,7 +185,7 @@ class CapabilitySyncProjectorTests(unittest.TestCase):
         local = self.hosts["codex"] / "example"
         original_link = os.path.relpath(outside, local.parent)
         local.symlink_to(original_link)
-        report = self.project()
+        report = self.project(force_replace_duplicates=False)
         self.assertEqual(report["errors"], [])
         self.assertEqual(os.readlink(local), original_link)
         self.assertEqual(report["divergent_conflicts"][0]["reason"], "different_content")
@@ -182,14 +199,27 @@ class CapabilitySyncProjectorTests(unittest.TestCase):
         self.assertEqual(os.readlink(local), original_link)
         self.assertEqual((outside / "SKILL.md").read_text(), "original")
 
-    def test_unknown_link_to_non_skill_directory_is_preserved(self):
+    def test_unknown_link_to_non_skill_directory_is_backed_up_and_replaced(self):
         self.hosts["codex"].mkdir(parents=True)
         local = self.hosts["codex"] / "example"
         local.symlink_to(self.base)
         report = self.project()
-        self.assertEqual(report["cleaned_count"], 0)
+        self.assertEqual(report["cleaned_count"], 1)
         self.assertEqual(report["divergent_conflicts"][0]["reason"], "unsafe_or_unreadable_content")
-        self.assertEqual(local.readlink(), self.base)
+        self.assertEqual(local.readlink(), self.source)
+        self.assertEqual(Path(report["divergent_conflicts"][0]["backup_path"]).readlink(), self.base)
+
+    def test_placeholder_file_is_backed_up_and_can_be_restored_on_uninstall(self):
+        local = self.hosts["codex"] / "example"
+        local.parent.mkdir(parents=True)
+        local.write_bytes(b"placeholder")
+        report = self.project()
+        conflict, = report["divergent_conflicts"]
+        self.assertTrue(conflict["displaced"])
+        self.assertEqual(local.readlink(), self.source)
+        self.assertEqual(Path(conflict["backup_path"]).read_bytes(), b"placeholder")
+        self.assertEqual(self.uninstall(restore_backup_dir=report["backup_path"])["restored"], [str(local)])
+        self.assertEqual(local.read_bytes(), b"placeholder")
 
     def test_internal_link_preserved_and_external_nested_link_rejected(self):
         self.source.joinpath("reference").symlink_to("SKILL.md")

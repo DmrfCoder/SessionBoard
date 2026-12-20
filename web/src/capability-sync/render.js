@@ -247,7 +247,11 @@ function renderAssets(state, ui, v) {
       .map(path => node('code', {text: path})) : []),
     ...rows(dedup.scope_collisions).map(conflict => p(`双仓同名冲突 · ${display(conflict.asset)}`)),
     rows(dedup.errors).length ? p(`清理异常 ${dedup.errors.length} 项`) : null,
-    ...rows(dedup.divergent_conflicts).map(conflict => p(`保留差异副本 · ${display(conflict.name)} · ${display(conflict.host)}`)),
+    ...rows(dedup.divergent_conflicts).map(conflict => {
+      const copy = `${display(conflict.name)} · ${display(conflict.host)}`;
+      return p(conflict.displaced === false ? `保留差异副本 · ${copy}`
+        : `已移出差异副本并收敛至唯一源 · ${copy}（原件已备份至宿主目录外）`);
+    }),
     command('一键收敛清理（仅留 Tower 唯一源）', 'dedup', {}));
   const classification = card('待归类隔离区',
     list(records(quarantine), '暂无待归类 Skill', asset => item(display(asset.name), asset.reason
@@ -258,10 +262,14 @@ function renderAssets(state, ui, v) {
   const conflictList = card('同步冲突',
     list(records(conflicts).filter(asset => scopeVisible(state, asset.scope)), '暂无同步冲突', asset => {
       const data = {asset: asset.asset || asset.id || asset.name, scope: asset.scope};
-      return item(display(asset.name || asset.asset), p(asset.reason || '本机与远端存在不同修改'),
-        actions(command('采用远端', 'conflicts/resolve', {...data, strategy: 'remote'}),
-          button('保留本机覆盖远端', () => ui.confirm('保留本机修改并同步到远端？', 'conflicts/resolve',
-            {...data, strategy: 'local'}))));
+      const displaced = asset.kind === 'divergent_local_displaced';
+      const keep = displaced ? '保持 Tower 唯一源' : '采用远端';
+      const replace = displaced ? '用移出备份覆盖 Tower' : '保留本机覆盖远端';
+      const confirm = displaced ? '用已移出宿主目录的备份覆盖 Tower 唯一源并同步到远端？' : '保留本机修改并同步到远端？';
+      return item(display(asset.name || asset.asset),
+        p(displaced ? '差异副本已移出宿主目录并备份' : asset.reason || '本机与远端存在不同修改'),
+        actions(command(keep, 'conflicts/resolve', {...data, strategy: 'remote'}),
+          button(replace, () => ui.confirm(confirm, 'conflicts/resolve', {...data, strategy: 'local'}))));
     }));
   const assets = Object.entries(GROUPS).flatMap(([group, kind]) => rows(inventory[group]).map(asset => {
     const cliReport = state.cli_health?.[asset.scope];

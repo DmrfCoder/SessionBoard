@@ -5,6 +5,7 @@ the link's filesystem identity, its source kind, and any original backup.
 """
 
 import ctypes
+from dataclasses import dataclass
 import errno
 import hashlib
 import os
@@ -86,6 +87,16 @@ def _rename(first, second, *, exchange):
         raise OSError(error, os.strerror(error), str(second))
 
 
+def _file_fingerprint(path, info, *, dir_fd=None):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags, dir_fd=dir_fd), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or _identity(info) != _identity(opened):
+            raise ValueError(f"Skill changed while scanning: {path}")
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return ("file", digest, bool(info.st_mode & 0o111)), opened.st_size
+
+
 def _fingerprint(path, *, filtered=False, validate=False):
     """Hash regular files and link text without walking through nested links."""
     files = {}
@@ -93,6 +104,9 @@ def _fingerprint(path, *, filtered=False, validate=False):
     root_info = path.lstat()
     if stat.S_ISLNK(root_info.st_mode):
         return {"": ("link", os.readlink(path))}, 0
+    if stat.S_ISREG(root_info.st_mode):
+        fingerprint, size = _file_fingerprint(path, root_info)
+        return {"": fingerprint}, size
     if not stat.S_ISDIR(root_info.st_mode):
         raise ValueError(f"Unsupported Skill entry: {path}")
 
@@ -118,26 +132,23 @@ def _fingerprint(path, *, filtered=False, validate=False):
             elif stat.S_ISDIR(info.st_mode):
                 files[str(entry)] = ("directory",)
             elif stat.S_ISREG(info.st_mode):
-                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-                with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
-                    opened = os.fstat(stream.fileno())
-                    if not stat.S_ISREG(opened.st_mode) or _identity(info) != _identity(opened):
-                        raise ValueError(f"Skill changed while scanning: {entry}")
-                    digest = hashlib.sha256()
-                    for chunk in iter(lambda: stream.read(128 * 1024), b""):
-                        digest.update(chunk)
-                files[str(entry)] = ("file", digest.hexdigest(), bool(info.st_mode & 0o111))
-                size += opened.st_size
+                files[str(entry)], entry_size = _file_fingerprint(name, info, dir_fd=fd)
+                size += entry_size
             else:
                 raise ValueError(f"Unsupported Skill entry: {entry}")
     return files, size
 
 
 def _copy_entry(source, destination):
-    if stat.S_ISLNK(source.lstat().st_mode):
+    mode = source.lstat().st_mode
+    if stat.S_ISLNK(mode):
         destination.symlink_to(os.readlink(source))
-    else:
+    elif stat.S_ISDIR(mode):
         shutil.copytree(source, destination, symlinks=True)
+    elif stat.S_ISREG(mode):
+        shutil.copy2(source, destination, follow_symlinks=False)
+    else:
+        raise ValueError("Unsupported Skill entry")
 
 
 class _Backups:
@@ -191,8 +202,24 @@ class _Backups:
         older = [path for path in runs if path != self.run]
         keep = {self.run, *older[:self.retention - 1]}
         for path in runs:
-            if path not in keep:
+            if path not in keep and _stat(path / ".keep-displaced") is None:
                 shutil.rmtree(path)
+
+    def keep_displaced(self):
+        (self.run / ".keep-displaced").touch()
+
+    def save_referent(self, host, name, source):
+        destination = self.run / ".referents" / host / name
+        if destination.is_relative_to(source):
+            # The external directory stays in place. Archiving it here would
+            # recurse into the archive itself.
+            return None
+        _physical_directory(destination.parent, create=True)
+        snapshot = _fingerprint(source)
+        _copy_entry(source, destination)
+        if _fingerprint(destination) != snapshot or _fingerprint(source) != snapshot:
+            raise ValueError("Skill link target changed during backup")
+        return destination
 
 
 def _result(ledger):
@@ -269,10 +296,13 @@ def _install_link(path, target, kind, ledger, report, *, expected=None,
         report["released_bytes"] += snapshot[1]
 
 
-def _conflict(report, host, path, reason, backup=None):
+def _conflict(report, host, path, reason, backup=None, *, active_source=None, **details):
     report["divergent_conflicts"].append({
         "host": host, "name": path.name, "path": str(path), "reason": reason,
         "backup_path": str(backup) if backup is not None else None,
+        "displaced": active_source is not None,
+        "active_source": str(active_source) if active_source is not None else None,
+        **details,
     })
 
 
@@ -287,7 +317,7 @@ def _same_content(path, canonical_hash, allowed_roots):
     return _fingerprint(path, filtered=True, validate=True)[0] == canonical_hash
 
 
-def _project(canonical_skills, roots, ledger, backups, report, *, force, create):
+def _project(canonical_skills, roots, ledger, backups, report, *, force, create, archive_displaced=None):
     for name, target in canonical_skills.items():
         target = _absolute(target)
         try:
@@ -317,7 +347,7 @@ def _project(canonical_skills, roots, ledger, backups, report, *, force, create)
                     if entry["kind"] == "canonical":
                         _install_link(path, target, "canonical", ledger, report, expected=info)
                         continue
-                if not (stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+                if not (stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or stat.S_ISREG(info.st_mode)):
                     _conflict(report, host, path, "unsupported_entry")
                     continue
                 reason = "different_content"
@@ -329,9 +359,26 @@ def _project(canonical_skills, roots, ledger, backups, report, *, force, create)
                 replacing = identical or force
                 backup, snapshot = backups.save(host, path, reuse=not replacing)
                 if replacing:
+                    details = {}
+                    if not identical:
+                        if archive_displaced is None:
+                            backups.keep_displaced()
+                            if stat.S_ISLNK(info.st_mode):
+                                try:
+                                    source = _skill_directory(path)
+                                except (OSError, RuntimeError, ValueError):
+                                    source = None
+                                if source is not None:
+                                    referent = backups.save_referent(host, path.name, source)
+                                    if referent is not None:
+                                        details["referent_backup"] = str(referent)
+                        else:
+                            details["archive_path"] = str(archive_displaced(host, path, backup, target))
                     _install_link(path, target, "canonical", ledger, report, expected=info,
                                   backup=(entry.get("backup") or backup) if owned else backup,
                                   snapshot=snapshot)
+                    if not identical:
+                        _conflict(report, host, path, reason, backup, active_source=target, **details)
                 else:
                     _conflict(report, host, path, reason, backup)
             except (OSError, RuntimeError, ValueError) as error:
@@ -380,16 +427,45 @@ def _finish(backups, report):
 
 
 def project_skills(canonical_skills, *, host_roots, managed_links, backup_root,
-                   backup_retention=10, force_replace_duplicates=False):
+                   backup_retention=10, force_replace_duplicates=True, archive_displaced=None):
     """Project canonical Skills and reconcile existing entries in enabled hosts."""
     report = _result(managed_links)
     protected = [_absolute(path) for path in (*host_roots.values(), *canonical_skills.values())]
     backups = _Backups(backup_root, protected, backup_retention)
     roots = _host_directories(host_roots, report, create=bool(canonical_skills))
     _project(canonical_skills, roots, managed_links, backups, report,
-             force=force_replace_duplicates, create=True)
+             force=force_replace_duplicates, create=True, archive_displaced=archive_displaced)
     _prune_canonical(canonical_skills, roots, managed_links, report)
     return _finish(backups, report)
+
+
+@dataclass
+class _HostCopy:
+    host: str
+    path: Path
+    info: os.stat_result
+    source: Path | None = None
+    identity: tuple | None = None
+    fingerprint: dict | None = None
+
+
+def _skill_directory(path):
+    source = path.resolve(strict=True)
+    _physical_directory(source)
+    marker = _stat(source / "SKILL.md")
+    if marker is None or not stat.S_ISREG(marker.st_mode):
+        raise ValueError("Not a physical Skill")
+    return source
+
+
+def _latest_file_mtime(path):
+    latest = 0
+    for _, _, names, directory in os.fwalk(path):
+        for name in names:
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode):
+                latest = max(latest, info.st_mtime_ns)
+    return latest
 
 
 def _dedup_upstream(canonical_skills, roots, ledger, backups, report, anchor_host):
@@ -400,46 +476,76 @@ def _dedup_upstream(canonical_skills, roots, ledger, backups, report, anchor_hos
                 if not _valid_name(path.name) or path.name in canonical_skills:
                     continue
                 info = _stat(path)
-                if info is not None and stat.S_ISDIR(info.st_mode):
-                    marker = _stat(path / "SKILL.md")
-                    if marker is not None and stat.S_ISREG(marker.st_mode):
-                        groups.setdefault(path.name, []).append((host, path, info))
+                if info is not None and (
+                    stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or stat.S_ISREG(info.st_mode)
+                ):
+                    groups.setdefault(path.name, []).append(_HostCopy(host, path, info))
         except OSError as error:
             _record_error(report, root, error)
 
     for group in groups.values():
         if len(group) < 2:
             continue
+        candidates = []
+        for copy in group:
+            try:
+                copy.source = _skill_directory(copy.path)
+                if any(root.is_relative_to(copy.source) for root in roots.values()):
+                    copy.source = None
+                    continue
+                copy.identity = _identity(copy.source.lstat())
+                copy.fingerprint = _fingerprint(copy.source, filtered=True, validate=True)[0]
+                candidates.append(copy)
+            except (OSError, RuntimeError, ValueError):
+                # A broken link or file can occupy a slot without being an anchor.
+                continue
+        if not candidates or all(copy.identity == candidates[0].identity for copy in group):
+            continue
+        diverged = any(copy.fingerprint != candidates[0].fingerprint for copy in candidates)
         try:
-            hashes = [_fingerprint(path, validate=True)[0] for _, path, _ in group]
-        except (OSError, RuntimeError, ValueError) as error:
-            _record_error(report, group[0][1], error)
+            selected = min(candidates, key=lambda copy: (
+                not stat.S_ISDIR(copy.info.st_mode),
+                -_latest_file_mtime(copy.source) if diverged else 0,
+                copy.host != anchor_host, _HOSTS.index(copy.host),
+            ))
+        except OSError as error:
+            _record_error(report, group[0].path, error)
             continue
-        if any(content != hashes[0] for content in hashes[1:]):
-            for host, path, _ in group:
-                _conflict(report, host, path, "upstream_different_content")
-            continue
-        _, anchor, anchor_info = next(
-            (item for item in group if item[0] == anchor_host), group[0],
-        )
-        for host, path, info in group:
-            if path == anchor:
+        anchor = selected.source
+        prepared = []
+        for copy in group:
+            if copy.identity == selected.identity:
                 continue
             try:
-                backup, snapshot = backups.save(host, path)
-                if (_identity(anchor.lstat()) != _identity(anchor_info)
-                        or _fingerprint(anchor, validate=True)[0] != snapshot[0]):
-                    raise ValueError("Upstream anchor changed during deduplication")
-                _install_link(path, anchor, "upstream", ledger, report, expected=info,
-                              backup=backup, snapshot=snapshot)
+                backup, snapshot = backups.save(copy.host, copy.path)
+                different = copy.fingerprint != selected.fingerprint
+                referent = None
+                if different:
+                    backups.keep_displaced()
+                    if stat.S_ISLNK(copy.info.st_mode) and copy.source is not None:
+                        referent = backups.save_referent(copy.host, copy.path.name, copy.source)
+                prepared.append((copy, backup, snapshot, different, referent))
             except (OSError, RuntimeError, ValueError) as error:
-                _record_error(report, path, error)
+                _record_error(report, copy.path, error)
+        for copy, backup, snapshot, different, referent in prepared:
+            try:
+                if (_identity(anchor.lstat()) != selected.identity
+                        or _fingerprint(anchor, filtered=True, validate=True)[0] != selected.fingerprint):
+                    raise ValueError("Upstream anchor changed during deduplication")
+                _install_link(copy.path, anchor, "upstream", ledger, report, expected=copy.info,
+                              backup=backup, snapshot=snapshot)
+                if different:
+                    details = {"referent_backup": str(referent)} if referent else {}
+                    _conflict(report, copy.host, copy.path, "upstream_different_content", backup,
+                              active_source=anchor, **details)
+            except (OSError, RuntimeError, ValueError) as error:
+                _record_error(report, copy.path, error)
 
 
 def consolidate_duplicates(*, canonical_skills, host_roots, managed_links, backup_root,
                            upstream_anchor_host="agents", backup_retention=10,
-                           adopt_divergent_to_canonical=False, include_canonical=True):
-    """Back up existing duplicates and converge identical copies on one source."""
+                           adopt_divergent_to_canonical=True, include_canonical=True):
+    """Back up existing duplicates and converge on one source."""
     report = _result(managed_links)
     protected = [_absolute(path) for path in (*host_roots.values(), *canonical_skills.values())]
     backups = _Backups(backup_root, protected, backup_retention)

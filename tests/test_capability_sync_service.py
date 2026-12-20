@@ -1,5 +1,7 @@
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import threading
@@ -389,10 +391,45 @@ class CapabilitySyncServiceTests(unittest.TestCase):
         result = self.a.create_skill('divergent', 'personal', '# Canonical\n')['sync']
         self.assertTrue(result['ok'], result)
         first, = result['dedup']['divergent_conflicts']
+        self.assertTrue(first['displaced'])
+        self.assertEqual(result['dedup']['duplicate_count'], 0)
+        canonical = self.canonical(self.a, 'personal', 'divergent')
+        self.assertEqual(divergent.readlink(), canonical)
         for report in (self.a.dedup_now(), self.a.sync_now()['dedup']):
-            self.assertEqual(report['divergent_conflicts'], [first])
-        self.assertFalse(divergent.is_symlink())
+            self.assertEqual(report['divergent_conflicts'], [])
         self.assertEqual((Path(first['backup_path']) / 'SKILL.md').read_text(), '# Local change\n')
+        asset = 'skills/divergent'
+        conflict = models.load_conflicts(self.a.data_dir)['personal'][asset]
+        self.assertEqual(conflict['kind'], 'divergent_local_displaced')
+        self.assertTrue(conflict['displaced'])
+        self.assertEqual(conflict['active_source'], str(canonical))
+        archive = Path(conflict['backup_path'])
+        self.assertTrue(archive.is_relative_to(self.a.root / 'conflicts'))
+        self.assertEqual((archive / 'local/skills/divergent/SKILL.md').read_text(), '# Local change\n')
+        shutil.rmtree(self.a.root / 'dedup-backups')
+        choice = self.a.resolve_conflict('personal', asset, 'local')
+        self.assertTrue(choice['sync']['ok'], choice)
+        self.assertEqual(self.remote_skill('personal', 'divergent'), '# Local change\n')
+        for root in self.a._host_roots().values():
+            self.assertEqual((root / 'divergent').readlink(), canonical)
+        self.assertNotIn(asset, models.load_conflicts(self.a.data_dir)['personal'])
+
+        divergent.unlink()
+        self.skill(self.a, 'antigravity', 'divergent', '# New local variant\n')
+        claude = self.a._host_roots()['claude'] / 'divergent'
+        claude.unlink()
+        self.skill(self.a, 'claude', 'divergent', '# Claude variant\n')
+        # The existing HTTP route sends False when the board omits the legacy flag.
+        self.assertTrue(self.a.dedup_now(adopt_divergent=False)['ok'])
+        conflict = models.load_conflicts(self.a.data_dir)['personal'][asset]
+        extra, = conflict['additional_backups']
+        self.assertEqual((Path(extra) / 'local/skills/divergent/SKILL.md').read_text(), '# New local variant\n')
+        self.assertTrue(self.a.resolve_conflict('personal', asset, 'remote')['ok'])
+        self.assertEqual((canonical / 'SKILL.md').read_text(), '# Local change\n')
+        self.assertEqual(divergent.readlink(), canonical)
+        self.assertEqual(claude.readlink(), canonical)
+        self.assertNotIn(asset, models.load_conflicts(self.a.data_dir)['personal'])
+        self.assertTrue(Path(extra).is_dir())
 
     def test_live_duplicate_count_drops_to_zero_after_dedup(self):
         self.initialize(self.a)
@@ -412,6 +449,27 @@ class CapabilitySyncServiceTests(unittest.TestCase):
         self.assertGreaterEqual(after['cleaned_count'], 1)
         self.assertTrue(codex.is_symlink() or antigravity.is_symlink())
         self.assertEqual(codex.resolve(), antigravity.resolve())
+
+    def test_divergent_upstream_sources_converge_on_newest_physical_copy(self):
+        self.initialize(self.a)
+        older = self.skill(self.a, 'codex', 'lark-fixture', '# Older\n')
+        newest = self.skill(self.a, 'antigravity', 'lark-fixture', '# Newest\n')
+        os.utime(older / 'SKILL.md', ns=(1, 1))
+        os.utime(newest / 'SKILL.md', ns=(2, 2))
+        target = self.a.home / 'external-copy'
+        target.mkdir()
+        (target / 'SKILL.md').write_text('# Another copy\n')
+        alias = self.a._host_roots()['claude'] / 'lark-fixture'
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(target)
+        self.assertEqual(self.a.get_status()['dedup']['duplicate_count'], 1)
+        report = self.a.dedup_now()
+        self.assertTrue(report['ok'], report)
+        self.assertEqual(report['duplicate_count'], 0)
+        self.assertEqual(older.readlink(), newest)
+        self.assertEqual(alias.readlink(), newest)
+        self.assertTrue(all(row['displaced'] for row in report['divergent_conflicts']))
+        self.assertEqual({row['host'] for row in report['divergent_conflicts']}, {'codex', 'claude'})
 
     def test_init_rejects_duplicate_rule_targets_and_directories_before_any_writes(self):
         def rule(relative):

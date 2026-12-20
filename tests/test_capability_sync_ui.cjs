@@ -220,6 +220,33 @@ test('assets resolve quarantine and conflicts, run dedup and align CLI', async (
     data: {scope: 'company', name: 'new-skill', content: '# New skill'}});
 });
 
+test('displaced Skill copies show backup status and resolve with explicit choices', async () => {
+  const f = await fixture();
+  f.status.dedup.divergent_conflicts = [
+    {name: 'old-copy', host: 'codex'},
+    {name: 'displaced-copy', host: 'claude', displaced: true},
+    {name: 'remaining-copy', host: 'trae', displaced: false},
+  ];
+  f.status.conflicts.push({
+    name: 'displaced-copy', asset: 'skills/displaced-copy', scope: 'company', kind: 'divergent_local_displaced',
+  });
+  await f.board.open('assets');
+  for (const copy of ['old-copy · codex', 'displaced-copy · claude']) {
+    assert.ok(f.dialog().textContent.includes(`已移出差异副本并收敛至唯一源 · ${copy}（原件已备份至宿主目录外）`));
+  }
+  assert.match(f.dialog().textContent, /保留差异副本 · remaining-copy · trae/);
+  const resolve = (strategy) => ({
+    path: `${API}/conflicts/resolve`, method: 'POST',
+    data: {asset: 'skills/displaced-copy', scope: 'company', strategy},
+  });
+  await f.control('保持 Tower 唯一源').click();
+  assert.deepEqual(f.lastWrite(), resolve('remote'));
+  f.control('用移出备份覆盖 Tower').click();
+  assert.deepEqual(f.lastWrite(), resolve('remote'));
+  await f.control('确认执行').click();
+  assert.deepEqual(f.lastWrite(), resolve('local'));
+});
+
 test('setup probes unsaved settings, previews initialization, confirms rollback and uninstall', async () => {
   const f = await fixture();
   await f.board.open('setup');

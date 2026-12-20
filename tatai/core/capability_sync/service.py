@@ -467,7 +467,82 @@ class CapabilitySyncService:
             git_engine._git(checkout, 'reset', '--mixed', '--quiet', commit)
             git_engine._git(checkout, 'update-ref', f'refs/tower-sync/pending/{branch}', commit)
 
-    def _project(self, repos, *, adopt=False):
+    def _archive_displaced_skill(self, host, path, backup, target):
+        scope, kind, name = target.relative_to(self.root / 'repos').parts
+        if scope not in models.SCOPES or kind != 'skills':
+            raise ValueError('Invalid displaced Skill destination')
+        asset = f'skills/{name}'
+        parent = self.root / 'conflicts' / scope / asset
+        projector._physical_directory(parent, create=True)
+        with tempfile.TemporaryDirectory(prefix='.displaced-', dir=parent) as temp:
+            staged = Path(temp) / 'archive'
+            local = staged / 'local' / asset
+            local.parent.mkdir(parents=True)
+            original = projector._fingerprint(backup)
+            projector._copy_entry(backup, local)
+            if projector._fingerprint(local) != original:
+                raise ValueError('Displaced Skill archive could not be verified')
+            modes = {}
+            for relative, entry in original[0].items():
+                if entry[0] != 'directory':
+                    key = f'{asset}/{relative}' if relative else asset
+                    modes[key] = '120000' if entry[0] == 'link' else '100755' if entry[2] else '100644'
+            metadata = {'asset': asset, 'scope': scope, 'host': host, 'local_modes': modes}
+            if backup.is_symlink():
+                try:
+                    referent = projector._skill_directory(path)
+                except (OSError, RuntimeError, ValueError):
+                    referent = None
+                if referent is not None and not staged.is_relative_to(referent):
+                    if path.readlink() != backup.readlink():
+                        raise ValueError('Displaced Skill link changed during backup')
+                    snapshot = projector._fingerprint(referent)
+                    payload = staged / 'referent'
+                    projector._copy_entry(referent, payload)
+                    if (projector._fingerprint(payload) != snapshot
+                            or projector._fingerprint(referent) != snapshot
+                            or path.resolve(strict=True) != referent):
+                        raise ValueError('Displaced Skill link target changed during backup')
+                    metadata['has_referent'] = True
+                    repos = self.root / 'repos'
+                    if referent.is_relative_to(repos):
+                        metadata['referent_scope'] = referent.relative_to(repos).parts[0]
+            (staged / 'conflict.json').write_text(json.dumps(metadata, ensure_ascii=False), encoding='utf-8')
+            destination = parent / f'displaced-{host}-{time.time_ns()}'
+            projector._rename(staged, destination, exchange=False)
+        return destination
+
+    @staticmethod
+    def _keep_conflict_backups(primary, additional):
+        paths = [*primary.get('additional_backups', []), additional.get('backup_path'),
+                 *additional.get('additional_backups', [])]
+        primary['additional_backups'] = list(dict.fromkeys(
+            path for path in paths if path and path != primary.get('backup_path')))
+
+    def _record_displaced_skills(self, rows):
+        if not any(row.get('archive_path') for row in rows):
+            return
+        conflicts = models.load_conflicts(self.data_dir)
+        for row in rows:
+            if not row.get('archive_path'):
+                continue
+            scope, _, name = Path(row['active_source']).relative_to(self.root / 'repos').parts
+            asset = f'skills/{name}'
+            record = {
+                'kind': 'divergent_local_displaced', 'scope': scope, 'asset': asset,
+                'host': row['host'], 'displaced': True,
+                'reason': '本地差异副本已移出宿主目录并备份，当前仅 Tower 唯一源生效',
+                'backup_path': row['archive_path'], 'active_source': row['active_source'],
+                'additional_backups': [],
+            }
+            items = conflicts.setdefault(scope, {})
+            if asset in items:
+                self._keep_conflict_backups(items[asset], record)
+            else:
+                items[asset] = record
+        models.save_conflicts(conflicts, self.data_dir)
+
+    def _project(self, repos, *, adopt=True):
         canonical = {}
         collisions = []
         for scope in models.SCOPES:
@@ -485,7 +560,9 @@ class CapabilitySyncService:
         }
         self._writing = True
         try:
-            first = projector.project_skills(**kwargs, force_replace_duplicates=adopt)
+            first = projector.project_skills(**kwargs, force_replace_duplicates=adopt,
+                                             archive_displaced=self._archive_displaced_skill)
+            self._record_displaced_skills(first['divergent_conflicts'])
             models.save_managed_links(first['managed_links'], self.data_dir)
             kwargs['managed_links'] = first['managed_links']
             second = projector.consolidate_duplicates(**kwargs, include_canonical=False)
@@ -788,11 +865,16 @@ class CapabilitySyncService:
                     if result.get('files_synced'):
                         baseline[scope] = {**result['baseline'], 'assets': self._hashes(self._assets(scope))}
                     scope_conflicts = conflicts.setdefault(scope, {})
-                    scope_conflicts.update({record['asset']: record for record in result.get('conflicts', [])})
+                    for record in result.get('conflicts', []):
+                        previous = scope_conflicts.get(record['asset'], {})
+                        if previous.get('displaced') or previous.get('additional_backups'):
+                            self._keep_conflict_backups(record, previous)
+                        scope_conflicts[record['asset']] = record
                     models.save_baseline(baseline, self.data_dir)
                     models.save_pending_publish(pending, self.data_dir)
                     models.save_conflicts(conflicts, self.data_dir)
                 state['dedup'] = self._project(repos)
+                conflicts = models.load_conflicts(self.data_dir)
                 state['dedup_scopes'] = list(repos)
                 quarantine = {name: row for name, row in quarantine.items()
                               if any(Path(source).is_dir() and not Path(source).is_symlink()
@@ -1065,13 +1147,14 @@ class CapabilitySyncService:
         preview = {'preview_id': plan['preview_id']} if isinstance(plan.get('preview_id'), str) else {}
         return {**synced, 'ok': synced['ok'] and all(row['ok'] for row in imports), 'imports': imports, **preview}
 
-    def dedup_now(self, adopt_divergent=False):
+    def dedup_now(self, adopt_divergent=True):
+        """Converge all host slots. Older board clients may still send the legacy flag."""
         with self._lock:
             repos = _subscribed(models.load_config(self.data_dir))
             if not repos:
                 return _error('no_enabled_repositories')
             state = models.load_state(self.data_dir)
-            result = self._project(repos, adopt=adopt_divergent)
+            result = self._project(repos)
             state['dedup'] = result
             state['dedup_scopes'] = list(repos)
             models.save_state(state, self.data_dir)
@@ -1146,7 +1229,11 @@ class CapabilitySyncService:
                 if backup.parent != root:
                     return _error('unsafe_backup_path')
                 target = self._repo(scope) / asset
-                if record.get('local_deleted'):
+                if record.get('kind') == 'divergent_local_displaced':
+                    result = self._restore_displaced_skill(scope, asset, backup)
+                    if not result['ok']:
+                        return result
+                elif record.get('local_deleted'):
                     if target.exists() or target.is_symlink():
                         self._preserve_for_replacement(target, scope)
                 else:
@@ -1179,6 +1266,24 @@ class CapabilitySyncService:
             return {'ok': True, 'sync': self.sync_now(trigger='resolve_conflict')}
         self._notify()
         return {'ok': True}
+
+    def _restore_displaced_skill(self, scope, asset, backup):
+        try:
+            metadata = json.loads((backup / 'conflict.json').read_text(encoding='utf-8'))
+            if metadata.get('scope') != scope or metadata.get('asset') != asset:
+                return _error('invalid_displaced_skill')
+            source = backup / 'local' / asset
+            if source.is_symlink() and metadata.get('has_referent'):
+                if metadata.get('referent_scope', scope) != scope:
+                    return _error('unsafe_displaced_scope')
+                source = backup / 'referent'
+            projector._physical_directory(source)
+            marker = source / 'SKILL.md'
+            if marker.is_symlink() or not marker.is_file():
+                return _error('invalid_displaced_skill')
+            return self._install_asset(scope, asset, source, replace=True)
+        except (OSError, RuntimeError, ValueError):
+            return _error('invalid_displaced_skill')
 
     def list_history(self, scope, limit=20):
         with self._lock:
