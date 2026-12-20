@@ -267,8 +267,12 @@ class BaseHandler(BaseHTTPRequestHandler):
             self.send_auth_error(err)
             return False
         self._principal = principal
-        schedule_api = path == '/api/schedules' or path.startswith('/api/schedules/')
-        denied = authorize_request(method, path, principal, schedule_api or self._auth_enforce())
+        strict_api = (
+            path == '/api/schedules' or path.startswith('/api/schedules/')
+            or path == '/api/nodes' or path.startswith('/api/nodes/')
+            or (path.startswith('/api/sessions/') and ':' in path)
+        )
+        denied = authorize_request(method, path, principal, strict_api or self._auth_enforce())
         if denied is not None:
             self.send_auth_error(denied)
             return False

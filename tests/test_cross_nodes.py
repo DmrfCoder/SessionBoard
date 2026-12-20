@@ -1,0 +1,400 @@
+"""Unit tests for Phase 3: cross-machine mac:<id> <-> devbox:<id> read, health probe & controlled followup."""
+import contextlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import MagicMock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / 'scripts') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'scripts'))
+
+import read_session
+from tatai import paths
+from tatai.core import board as core_board
+from tatai.core import nodes as cross_nodes
+from tatai.remote.peer_hub import PeerError
+from tatai.web.handler import Handler
+
+SID_MAC = 'aaaa1111-1111-4111-8111-111111111111'
+SID_LOCAL = 'bbbb2222-2222-4222-8222-222222222222'
+
+
+def _unused_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+class _FakeRemoteNodeServer:
+    """Loopback fake Tower node that checks X-Board-Token and records requests."""
+
+    def __init__(self, token='remote-secret-token', *, slow_health_sec=0.0):
+        self.token = token
+        self.slow_health_sec = slow_health_sec
+        self.calls = []
+        outer = self
+
+        class FakeHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, code, payload):
+                raw = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                outer.calls.append(('GET', self.path, dict(self.headers), None))
+                if self.path == '/health':
+                    if outer.slow_health_sec > 0:
+                        time.sleep(outer.slow_health_sec)
+                    self._send(200, {'ok': True, 'service': 'session-board'})
+                    return
+                if self.headers.get('X-Board-Token') != outer.token:
+                    self._send(401, {'error': 'unauthorized'})
+                    return
+                if self.path.startswith(f'/api/sessions/{SID_MAC}/messages'):
+                    self._send(200, {
+                        'messages': [
+                            {'role': 'user', 'text': '来自 Mac 的提问', 'timestamp': 1700000001},
+                            {'role': 'assistant', 'phase': 'final_answer', 'text': 'Mac 节点已完成分析', 'timestamp': 1700000002},
+                        ],
+                        'session_meta': {
+                            'session_id': SID_MAC,
+                            'title': 'Mac 端会话',
+                            'provider': 'codex',
+                            'status': 'completed',
+                            'cwd': '/Users/demo/work',
+                            'team_mode': 'single',
+                            'team_enabled': False,
+                            'team_has_history': False,
+                            'updated_at': 1700000002,
+                        },
+                        'start': 0,
+                        'total': 2,
+                    })
+                    return
+                self._send(404, {'error': 'not found'})
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0') or '0')
+                body = json.loads(self.rfile.read(length).decode('utf-8')) if length else {}
+                outer.calls.append(('POST', self.path, dict(self.headers), body))
+                if self.headers.get('X-Board-Token') != outer.token:
+                    self._send(401, {'error': 'unauthorized'})
+                    return
+                if self.path == f'/api/sessions/{SID_MAC}/followup':
+                    self._send(202, {'ok': True, 'status': 'queued', 'received_keys': sorted(body.keys()), 'prompt': body.get('prompt')})
+                    return
+                self._send(404, {'error': 'not found'})
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), FakeHandler)
+        self.port = self.server.server_port
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.thread.join(2)
+        self.server.server_close()
+
+
+class CrossNodeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.data = self.root / 'data'
+        self.data.mkdir(mode=0o700)
+        self.rollouts = self.root / 'sessions'
+        self.rollouts.mkdir()
+        (self.rollouts / f'{SID_LOCAL}.jsonl').write_text(json.dumps({
+            'timestamp': '2026-12-20T12:00:00Z',
+            'type': 'response_item',
+            'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '本机会话消息'}]},
+        }) + '\n', encoding='utf-8')
+
+        self.remote_mac = _FakeRemoteNodeServer('mac-token-123')
+        self.addCleanup(self.remote_mac.close)
+
+        self.mac_token_file = self.root / 'mac-token'
+        self.mac_token_file.write_text('mac-token-123\n', encoding='ascii')
+        self.mac_token_file.chmod(0o600)
+
+        self.dead_port = _unused_port()
+        self.direct_cfg = self.data / 'direct-nodes.json'
+        self._write_direct_nodes({
+            'nodes': [
+                {'alias': 'mac', 'base_url': f'http://127.0.0.1:{self.remote_mac.port}', 'token_file': str(self.mac_token_file)},
+                {'alias': 'offline-mac', 'base_url': f'http://127.0.0.1:{self.dead_port}', 'token': 'dead-token'},
+            ],
+        })
+
+        patches = [
+            patch.object(paths, 'DATA_DIR', self.data),
+            patch.object(paths, 'SESSIONS_DIR', self.rollouts),
+            patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
+            patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived-sessions.json'),
+            patch.object(paths, 'FOLLOWUP_REQUESTS_FILE', self.data / 'followup-requests.json'),
+            patch.object(paths, 'CREATED_THREADS_FILE', self.data / 'created-threads.json'),
+            patch.object(paths, 'UPLOADS_DIR', self.data / 'uploads'),
+            patch.object(paths, 'DRAFTS_DIR', self.data / 'uploads' / '.drafts'),
+            patch.object(core_board, 'observation_boundary', return_value=1.0),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+        self.board = core_board.Board(('127.0.0.1', 0), Handler)
+        self.addCleanup(self.board.server_close)
+        self.port = self.board.server_port
+        (self.data / 'token').write_text(self.board.token, encoding='ascii')
+        (self.data / 'token').chmod(0o600)
+        now = time.time()
+        with self.board.lock:
+            self.board.sessions[SID_LOCAL] = {
+                'session_id': SID_LOCAL, 'provider': 'codex', 'title': 'DevBox 本地会话',
+                'cwd': str(self.root), 'project_name': 'devbox', 'status': 'completed',
+                'created_at': now - 50, 'updated_at': now - 10, 'last_activity_at': now - 10,
+                'observed_by_board': True,
+            }
+            self.board.rollout_paths[SID_LOCAL] = self.rollouts / f'{SID_LOCAL}.jsonl'
+        t = threading.Thread(target=self.board.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 2)
+        self.addCleanup(self.board.shutdown)
+
+    def _write_direct_nodes(self, payload, mode=0o600):
+        self.direct_cfg.write_text(json.dumps(payload), encoding='utf-8')
+        self.direct_cfg.chmod(mode)
+
+    def call(self, method, path, body=None, *, token=True, extra_headers=None):
+        headers = {}
+        if token is True:
+            headers['X-Board-Token'] = self.board.token
+        elif isinstance(token, str):
+            headers['X-Board-Token'] = token
+        if extra_headers:
+            headers.update(extra_headers)
+        raw = None
+        if body is not None:
+            raw = json.dumps(body, ensure_ascii=False).encode('utf-8')
+            headers['Content-Type'] = 'application/json'
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        try:
+            conn.request(method, path, body=raw, headers=headers)
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode('utf-8'))
+            return resp.status, data
+        finally:
+            conn.close()
+
+    def test_direct_nodes_json_enforces_0600_and_rejects_symlinks(self):
+        loaded = cross_nodes.load_direct_nodes(self.data)
+        self.assertIn('mac', loaded)
+
+        # Looser permissions (0644) must be ignored.
+        self.direct_cfg.chmod(0o644)
+        self.assertEqual(cross_nodes.load_direct_nodes(self.data), {})
+        self.direct_cfg.chmod(0o600)
+
+        # Symlink target must be ignored.
+        real_copy = self.root / 'direct-nodes-real.json'
+        real_copy.write_text(self.direct_cfg.read_text(encoding='utf-8'), encoding='utf-8')
+        real_copy.chmod(0o600)
+        self.direct_cfg.unlink()
+        self.direct_cfg.symlink_to(real_copy)
+        self.assertEqual(cross_nodes.load_direct_nodes(self.data), {})
+
+    def test_node_health_online_offline_timeout_and_auth(self):
+        # Unauthenticated request is rejected with 401.
+        st, _ = self.call('GET', '/api/nodes/mac/health', token=False)
+        self.assertEqual(st, 401)
+
+        # Online direct node returns 200 + {ok, node, online, latency_ms}.
+        st, data = self.call('GET', '/api/nodes/mac/health')
+        self.assertEqual(st, 200)
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['node'], 'mac')
+        self.assertTrue(data['online'])
+        self.assertIsInstance(data['latency_ms'], (int, float))
+        self.assertEqual(data['transport'], 'direct')
+
+        # Local node returns online immediately.
+        st, local_data = self.call('GET', '/api/nodes/local/health')
+        self.assertEqual(st, 200)
+        self.assertEqual((local_data['ok'], local_data['node'], local_data['online']), (True, 'local', True))
+
+        # Offline direct node returns deterministic 503 + peer_offline.
+        st, off = self.call('GET', '/api/nodes/offline-mac/health')
+        self.assertEqual(st, 503)
+        self.assertEqual(off['ok'], False)
+        self.assertEqual(off['error_code'], 'peer_offline')
+        self.assertEqual(off['node'], 'offline-mac')
+        self.assertEqual(off['online'], False)
+        self.assertTrue(off['reason'])
+
+        # Unconfigured node returns deterministic 503 + peer_offline.
+        st, unconf = self.call('GET', '/api/nodes/ghost-node/health')
+        self.assertEqual(st, 503)
+        self.assertEqual(unconf['error_code'], 'peer_offline')
+        self.assertEqual(unconf['node'], 'ghost-node')
+
+        # Slow node times out within <= 1.2s default timeout.
+        slow = _FakeRemoteNodeServer('slow-tok', slow_health_sec=2.0)
+        self.addCleanup(slow.close)
+        self._write_direct_nodes({'nodes': [{'alias': 'slow', 'base_url': f'http://127.0.0.1:{slow.port}', 'token': 'slow-tok'}]})
+        started = time.monotonic()
+        st, slow_res = self.call('GET', '/api/nodes/slow/health?timeout_ms=300')
+        elapsed = time.monotonic() - started
+        self.assertEqual(st, 503)
+        self.assertEqual(slow_res['error_code'], 'peer_offline')
+        self.assertLess(elapsed, 1.5)
+
+    def test_cross_node_messages_both_routes_and_peer_relay_fallback(self):
+        # 1. Explicit /api/nodes/<node>/sessions/<id>/messages
+        st, data = self.call('GET', f'/api/nodes/mac/sessions/{SID_MAC}/messages?include_meta=1')
+        self.assertEqual(st, 200)
+        self.assertEqual(data['node'], 'mac')
+        self.assertEqual(data['namespaced_session_id'], f'mac:{SID_MAC}')
+        self.assertEqual(data['session_meta']['title'], 'Mac 端会话')
+        self.assertEqual(len(data['messages']), 2)
+
+        # 2. Namespaced /api/sessions/<node>:<id>/messages
+        st, ns_data = self.call('GET', f'/api/sessions/mac:{SID_MAC}/messages?include_meta=1')
+        self.assertEqual(st, 200)
+        self.assertEqual(ns_data['namespaced_session_id'], f'mac:{SID_MAC}')
+        self.assertEqual(ns_data['messages'][1]['text'], 'Mac 节点已完成分析')
+
+        # 3. Local alias via /api/sessions/local:<id>/messages
+        st, loc = self.call('GET', f'/api/sessions/local:{SID_LOCAL}/messages?include_meta=1')
+        self.assertEqual(st, 200)
+        self.assertEqual(loc['session_meta']['session_id'], SID_LOCAL)
+
+        # 4. Offline target returns 503 + peer_offline
+        st, off = self.call('GET', f'/api/nodes/offline-mac/sessions/{SID_MAC}/messages?include_meta=1')
+        self.assertEqual(st, 503)
+        self.assertEqual(off['ok'], False)
+        self.assertEqual(off['error_code'], 'peer_offline')
+        self.assertEqual(off['node'], 'offline-mac')
+
+        # 5. PeerHub E2EE relay fallback when node is not in direct-nodes.json
+        fake_hub = MagicMock()
+        fake_hub.list_peers.return_value = [{'id': 'agent_xyz_43', 'alias': 'devbox', 'slug': 'devbox-1', 'state': 'connected'}]
+        fake_hub.proxy_http.return_value = (200, [], json.dumps({'messages': [{'role': 'assistant', 'text': 'via e2ee relay'}]}).encode('utf-8'))
+        with patch.object(self.board, 'peer_hub', return_value=fake_hub):
+            st, relay_msg = self.call('GET', f'/api/nodes/devbox/sessions/{SID_MAC}/messages')
+            self.assertEqual(st, 200)
+            self.assertEqual(relay_msg['node'], 'devbox')
+            self.assertEqual(relay_msg['messages'][0]['text'], 'via e2ee relay')
+
+            # When PeerHub reports offline, returns deterministic 503 + peer_offline.
+            fake_hub.proxy_http.side_effect = PeerError('远程电脑离线', status=503, code='peer_offline')
+            st, relay_off = self.call('GET', f'/api/nodes/devbox/sessions/{SID_MAC}/messages')
+            self.assertEqual(st, 503)
+            self.assertEqual(relay_off['error_code'], 'peer_offline')
+            self.assertEqual(relay_off['node'], 'devbox')
+
+    def test_controlled_cross_node_followup_and_security(self):
+        # Unauthenticated rejected with 401.
+        st, _ = self.call('POST', f'/api/nodes/mac/sessions/{SID_MAC}/followup', {'prompt': 'hi'}, token=False)
+        self.assertEqual(st, 401)
+
+        # Cross-origin request with X-Board-Token is rejected at auth/origin boundary (401/403).
+        st, _ = self.call(
+            'POST', f'/api/nodes/mac/sessions/{SID_MAC}/followup', {'prompt': 'hi'},
+            extra_headers={'Origin': 'https://evil.example.com'},
+        )
+        self.assertIn(st, (401, 403))
+
+        # Looser permissions (0644) on token_file are refused with deterministic 503 peer_offline.
+        self.mac_token_file.chmod(0o644)
+        try:
+            st, bad_tok = self.call('POST', f'/api/nodes/mac/sessions/{SID_MAC}/followup', {'prompt': 'hi'})
+            self.assertEqual(st, 503)
+            self.assertEqual(bad_tok['error_code'], 'peer_offline')
+        finally:
+            self.mac_token_file.chmod(0o600)
+
+        # Controlled followup strips extraneous outbound fields and forwards with X-Board-Token.
+        st, res = self.call('POST', f'/api/nodes/mac/sessions/{SID_MAC}/followup', {
+            'prompt': '请在 Mac 端继续核查',
+            'model': 'aiden_gw/gemini-4-neon',
+            'effort': 'high',
+            'feishu_broadcast': True,
+            'send_to_group': 'oc_bad',
+        })
+        self.assertEqual(st, 202)
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['node'], 'mac')
+        self.assertEqual(res['namespaced_session_id'], f'mac:{SID_MAC}')
+        self.assertEqual(res['received_keys'], ['effort', 'model', 'prompt'])
+        self.assertNotIn('feishu_broadcast', res['received_keys'])
+        self.assertNotIn('send_to_group', res['received_keys'])
+
+        # Offline target returns 503 + peer_offline for fallback to DevBox local.
+        st, off = self.call('POST', f'/api/nodes/offline-mac/sessions/{SID_MAC}/followup', {'prompt': '重试'})
+        self.assertEqual(st, 503)
+        self.assertEqual(off['ok'], False)
+        self.assertEqual(off['error_code'], 'peer_offline')
+        self.assertEqual(off['node'], 'offline-mac')
+
+        # Empty prompt rejected with 400.
+        st, _ = self.call('POST', f'/api/nodes/mac/sessions/{SID_MAC}/followup', {'prompt': '   '})
+        self.assertEqual(st, 400)
+
+    def test_read_session_cli_supports_namespaced_node_and_plugin_byte_parity(self):
+        # 1. Online via local Tower daemon
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = read_session.main([
+                f'mac:{SID_MAC}', '--data-dir', str(self.data), '--port', str(self.port), '--format', 'json',
+            ])
+        self.assertEqual(code, 0, err.getvalue())
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload['node'], 'mac')
+        self.assertEqual(payload['namespaced_session_id'], f'mac:{SID_MAC}')
+        self.assertEqual(payload['messages'][-1]['text'], 'Mac 节点已完成分析')
+
+        # 2. Direct-node fallback when local Tower port is unreachable
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = read_session.main([
+                f'mac:{SID_MAC}', '--data-dir', str(self.data), '--port', str(self.dead_port), '--format', 'json',
+            ])
+        self.assertEqual(code, 0, err.getvalue())
+        direct_payload = json.loads(out.getvalue())
+        self.assertEqual(direct_payload['source'], 'direct_node')
+        self.assertEqual(direct_payload['node'], 'mac')
+        self.assertEqual(direct_payload['messages'][-1]['text'], 'Mac 节点已完成分析')
+
+        # 3. Offline remote node surfaces peer_offline cleanly
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = read_session.main([
+                f'offline-mac:{SID_MAC}', '--data-dir', str(self.data), '--port', str(self.port), '--format', 'json',
+            ])
+        self.assertEqual(code, 1)
+        self.assertIn('peer_offline', err.getvalue())
+
+        # 4. All three plugin copies of read_session.py match scripts/read_session.py byte-for-byte
+        source = (ROOT / 'scripts' / 'read_session.py').read_bytes()
+        for plugin in ('session-board', 'session-board-claude', 'session-board-antigravity'):
+            self.assertEqual((ROOT / 'plugins' / plugin / 'scripts' / 'read_session.py').read_bytes(), source)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -396,6 +396,10 @@ def remote_path_allowed(path):
         return False
     if path == '/api/admin' or path.startswith('/api/admin/'):
         return False
+    if path == '/api/nodes' or path.startswith('/api/nodes/'):
+        return False
+    if path.startswith('/api/sessions/') and ':' in path:
+        return False
     if path == '/api/feishu' or path.startswith('/api/feishu/'):
         return path in _REMOTE_FEISHU_PATHS
     if path == '/api/remote' or path.startswith('/api/remote/'):

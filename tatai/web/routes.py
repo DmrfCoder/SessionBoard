@@ -90,6 +90,10 @@ _LOG = logging.getLogger(__name__)
 CLAUDE_LAUNCH_PATH_RE = re.compile('^/api/claude-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
 ANTIGRAVITY_LAUNCH_PATH_RE = re.compile('^/api/antigravity-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
 MESSAGE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/messages$')
+NAMESPACED_MESSAGE_PATH_RE = re.compile('^/api/sessions/([a-z0-9][a-z0-9_-]{0,63}):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/messages$')
+NODE_HEALTH_RE = re.compile('^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/health$')
+NODE_MESSAGES_RE = re.compile('^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/messages$')
+NODE_FOLLOWUP_RE = re.compile('^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/followup$')
 ARCHIVE_BINDING_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive-binding$')
 IMAGE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/images/(\\d+)/(\\d+)$')
 UPLOAD_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/uploads$')
@@ -2665,6 +2669,22 @@ def get_peer_proxy(self, path, match):
     self.handle_peer_proxy('GET', match.group(1), match.group(2))
 
 
+def get_namespaced_messages(self, path, match):
+    self.handle_node_messages(match.group(1), match.group(2))
+
+
+def get_node_health(self, path, match):
+    self.handle_node_health(match.group(1))
+
+
+def get_node_messages(self, path, match):
+    self.handle_node_messages(match.group(1), match.group(2))
+
+
+def post_node_followup(self, path, match):
+    self.handle_node_followup(match.group(1), match.group(2))
+
+
 def post_peer_proxy(self, path, match):
     self.handle_peer_proxy('POST', match.group(1), match.group(2))
 
@@ -2832,6 +2852,9 @@ GET_ROUTES = [
     (lambda path: path == '/api/aiden-usage-limits', get_aiden_usage_limits),
     (lambda path: path == '/api/quota-usage', get_quota_usage),
     (lambda path: MESSAGE_PATH_RE.fullmatch(path), get_messages),
+    (lambda path: NAMESPACED_MESSAGE_PATH_RE.fullmatch(path), get_namespaced_messages),
+    (lambda path: NODE_HEALTH_RE.fullmatch(path), get_node_health),
+    (lambda path: NODE_MESSAGES_RE.fullmatch(path), get_node_messages),
     (lambda path: ARCHIVE_BINDING_PATH_RE.fullmatch(path), get_archive_binding),
     (lambda path: IMAGE_PATH_RE.fullmatch(path), get_transcript_image),
     (lambda path: UPLOADED_IMAGE_PATH_RE.fullmatch(path), get_uploaded_image),
@@ -2911,6 +2934,7 @@ POST_ROUTES = [
     (lambda path: PEER_REMOVE_RE.fullmatch(path), post_peer_remove),
     (lambda path: PEER_RECONNECT_RE.fullmatch(path), post_peer_reconnect),
     (lambda path: PEER_PROXY_RE.fullmatch(path), post_peer_proxy),
+    (lambda path: NODE_FOLLOWUP_RE.fullmatch(path), post_node_followup),
     (lambda path: SESSION_SHARES_PATH_RE.fullmatch(path), post_session_shares),
     (lambda path: SHARE_REVOKE_PATH_RE.fullmatch(path), post_share_revoke),
     (lambda path: path == '/api/feishu/test-token', post_feishu_test_token),
