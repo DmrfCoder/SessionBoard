@@ -2,6 +2,7 @@
 // Works identically in local mode (`isRelay: false`) and encrypted relay web shell (`isRelay: true`)
 // with graceful degradation banner and full support for permitted remote actions.
 
+import {createCapabilitySyncTab} from './capability-sync-tab.js';
 import {createAboutTab} from './about-tab.js';
 import {createAppearanceTab} from './appearance-tab.js';
 import {clear, el, noticeBox} from './dom.js';
@@ -19,6 +20,7 @@ export const SETTINGS_TABS = [
   {id: 'appearance', label: '外观与皮肤', localOnly: false},
   {id: 'remote', label: '远程访问与设备', localOnly: false},
   {id: 'feishu', label: '通知与集成', localOnly: false},
+  {id: 'capability-sync', label: '能力同步', localOnly: false},
   {id: 'storage', label: '数据与存储', localOnly: true},
   {id: 'about', label: '关于与更新', localOnly: false},
 ];
@@ -40,6 +42,8 @@ export function createSettings({
   onDataCleared = null,
   onOpenOnboarding = null,
   themes = null,
+  capabilitySync = null,
+  isGuest = () => false,
 } = {}) {
   const remoteNow = () => (typeof isRemote === 'function' ? Boolean(isRemote()) : Boolean(isRelay));
   let modalEl = null;
@@ -67,6 +71,9 @@ export function createSettings({
       || doc.body
       || doc.documentElement;
   }
+
+  const availableTabs = () => SETTINGS_TABS.filter(tab =>
+    tab.id !== 'capability-sync' || (capabilitySync && !isGuest()));
 
   function makeTabController(tabId, signal) {
     const transport = net?.transport;
@@ -112,6 +119,14 @@ export function createSettings({
           clearIntervalFn,
           copyText,
         });
+      case 'capability-sync':
+        return createCapabilitySyncTab({...common, isGuest, isRemote: remoteNow, capabilitySync: {
+          refresh: () => capabilitySync.refresh(),
+          open: tab => {
+            close();
+            return capabilitySync.open(tab);
+          },
+        }});
       case 'storage':
         return createStorageTab({...common, onDataCleared: (d) => { if (sameComputer()) hooks.onDataCleared?.(d); }});
       case 'about':
@@ -128,7 +143,7 @@ export function createSettings({
   }
 
   function switchTab(tabId) {
-    const valid = SETTINGS_TABS.some((t) => t.id === tabId) ? tabId : (remoteNow() ? 'permissions' : 'hosts');
+    const valid = availableTabs().some((t) => t.id === tabId) ? tabId : (remoteNow() ? 'permissions' : 'hosts');
     activeTabId = valid;
     for (const [id, btn] of navButtons.entries()) {
       if (id === activeTabId) btn.classList.add('active');
@@ -153,7 +168,7 @@ export function createSettings({
   function buildModal() {
     navButtons = new Map();
     const nav = el(doc, 'div', {className: 'cn-tabs', attrs: {role: 'tablist'}});
-    for (const tab of SETTINGS_TABS) {
+    for (const tab of availableTabs()) {
       const btn = el(doc, 'button', {
         type: 'button',
         className: `cn-tab-btn${tab.id === activeTabId ? ' active' : ''}`,
@@ -230,7 +245,7 @@ export function createSettings({
     const host = getHostRoot();
     if (!host) return Promise.resolve();
     if (!isOpen) {
-      if (tabId && SETTINGS_TABS.some((t) => t.id === tabId)) {
+      if (tabId && availableTabs().some((t) => t.id === tabId)) {
         activeTabId = tabId;
       } else if (remoteNow() && !tabId) {
         activeTabId = 'permissions';

@@ -25,6 +25,7 @@ import {createNet, createDirectTransport, pageBase, boardPath, ImageCache, creat
 import {createQuotaUsage} from './quota-usage/index.js';
 import {createOnboarding} from './onboarding/index.js';
 import {createSettings} from './settings/index.js';
+import {createCapabilitySync} from './capability-sync/index.js';
 import {createSchedules} from './schedules/index.js';
 import {defaultFinalGate, renderFinalGateEditor} from './settings/final-gate.js';
 import {defaultResearchRoute, normalizeResearchRoute, renderResearchRouteEditor} from './settings/research-route.js';
@@ -62,7 +63,12 @@ const computers = createLocalComputerManager({
 const i18n = createI18n({locales: {'zh-CN': ZH_CN, 'en-US': EN_US}});
 const approvals = createApprovals({net, i18n, capabilities});
 const toast = createToast({document: doc});
+const isGuest = () => Boolean(globalThis.Tatai?.shareGuest?.active);
+const capabilitySync = createCapabilitySync({net, i18n, document: doc, isGuest,
+  isRemote: () => computers.isActiveRemote(), onNotify: toast.show});
 const settings = createSettings({
+  capabilitySync,
+  isGuest,
   onNotify: toast.show,
   net,
   i18n,
@@ -111,6 +117,7 @@ if (typeof globalThis.addEventListener === 'function') {
       themes.dispose();
       health.destroy();
       schedules.destroy();
+      capabilitySync.destroy();
       onboarding.close();
       toast.dispose();
     }
@@ -132,6 +139,7 @@ globalThis.Tatai = {
   teamResearchRoute: {defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor},
   health,
   schedules,
+  capabilitySync,
   quotaUsage: createQuotaUsage({net, document: doc}),
   onboarding,
   tabBadge,

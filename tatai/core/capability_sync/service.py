@@ -1,0 +1,1258 @@
+"""Opt-in, per-device coordinator for the two capability repositories."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+import hashlib
+from importlib import import_module
+from itertools import zip_longest
+import json
+import logging
+import math
+import os
+from pathlib import Path, PurePosixPath
+import platform
+import re
+import shutil
+import socket
+import tempfile
+import threading
+import time
+from urllib.parse import urlsplit
+
+from . import git_engine, models, projector, scanner
+
+
+_LOG = logging.getLogger(__name__)
+_KINDS = {'skill': 'skills', 'plugin': 'plugins', 'cli': 'clis', 'rule': 'rules'}
+_SUFFIXES = {'clis': '.json', 'rules': '.md'}
+_IGNORED = {'.git', '__pycache__', '.DS_Store', 'node_modules'}
+_ATTACH_LOCK = threading.RLock()
+_CLI_FIELDS = ('status', 'installed_version', 'min_version', 'auth_ok', 'message')
+_CLI_STATUSES = {'ready', 'auth_required', 'approval_required', 'outdated', 'missing', 'error'}
+
+
+def _merge_config(target, patch):
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(target.get(key), dict):
+            _merge_config(target[key], value)
+        else:
+            target[key] = deepcopy(value)
+    return target
+
+
+def _asset_name(name):
+    if (not isinstance(name, str) or not name or name.startswith('.') or
+            '/' in name or '\\' in name or any(ord(char) < 32 for char in name)):
+        raise ValueError('Invalid capability asset name')
+    return name
+
+
+def _asset_key(kind, name):
+    folder = _KINDS[kind]
+    name = _asset_name(name)
+    suffix = _SUFFIXES.get(folder, '')
+    if suffix and not name.endswith(suffix):
+        name += suffix
+    return f'{folder}/{name}'
+
+
+def _skip(name):
+    return name in _IGNORED or name.startswith('.tower-skill-') or name.endswith('.pyc')
+
+
+def _repo_address(url):
+    if not url:
+        return ''
+    if not isinstance(url, str) or url.startswith('-') or any(ord(char) < 32 for char in url):
+        raise ValueError('Invalid capability Git URL')
+    if '://' in url:
+        parts = urlsplit(url)
+        if parts.scheme == 'file' and parts.netloc in ('', 'localhost'):
+            return str(Path(parts.path).resolve())
+        if parts.scheme not in ('https', 'http', 'ssh') or not parts.hostname:
+            raise ValueError('Unsupported capability Git URL')
+        if parts.password or (parts.scheme in ('https', 'http') and parts.username) or parts.query or parts.fragment:
+            raise ValueError('Use the Git credential helper or SSH credentials')
+        return f'{parts.hostname.lower()}:{parts.port or ""}:{parts.path.strip("/").removesuffix(".git")}'
+    if Path(url).is_absolute():
+        return str(Path(url).resolve())
+    if re.fullmatch(r'(?:[\w.-]+@)?[\w.-]+:[^:]+', url):
+        host, path = url.split(':', 1)
+        return f'{host.rsplit("@", 1)[-1].lower()}::{path.strip("/").removesuffix(".git")}'
+    raise ValueError('Use an absolute path, HTTPS URL or SSH Git address')
+
+
+def _validate_config(config):
+    repos = config.get('repos')
+    if not isinstance(repos, dict) or set(repos) != set(models.SCOPES):
+        raise ValueError('Capability Sync needs separate company and personal repository settings')
+    addresses = []
+    for repo in repos.values():
+        if not isinstance(repo, dict) or not isinstance(repo.get('enabled'), bool):
+            raise ValueError('Invalid capability repository settings')
+        url = repo.get('url')
+        if not isinstance(url, str) or (repo['enabled'] and not url):
+            raise ValueError('An enabled repository needs a Git URL')
+        address = _repo_address(url)
+        if address:
+            addresses.append(address)
+        branch = repo.get('branch')
+        if (not isinstance(branch, str) or not branch or branch.startswith('-') or
+                branch == 'tower-status' or branch.startswith(models.STATUS_BRANCH_PREFIX)):
+            raise ValueError('Invalid capability sync branch')
+    if len(addresses) != len(set(addresses)):
+        raise ValueError('Company and personal capabilities require separate Git repositories')
+    for key in ('enabled', 'auto_sync', 'cli_auto_align', 'global_rules_enabled'):
+        if not isinstance(config.get(key), bool):
+            raise ValueError('Expected a boolean capability setting')
+    for key in ('poll_interval_sec', 'debounce_sec'):
+        value = config.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError('Invalid capability poll timing')
+        if value < (0 if key == 'debounce_sec' else 0.05):
+            raise ValueError('Invalid capability poll timing')
+
+
+def _subscribed(config):
+    if not config['enabled']:
+        return {}
+    return {scope: settings for scope, settings in config['repos'].items()
+            if settings.get('enabled') and settings.get('url')}
+
+
+def _optional_extras():
+    module = f'{__package__}.plugins_cli_rules'
+    try:
+        return import_module(module)
+    except ModuleNotFoundError as exc:
+        if exc.name != module:
+            raise
+        return None
+
+
+def _error(code, **info):
+    return {'ok': False, 'error': code, **info}
+
+
+def _reload_boundaries(config):
+    return {host: {kind: {**rule, 'boundary': rule.get('value', rule.get('boundary'))}
+                   for kind, rule in entries.items()}
+            for host, entries in config['host_reload_matrix'].items()}
+
+
+class CapabilitySyncService:
+    def __init__(self, data_dir: Path | None = None, home: Path | None = None,
+                 is_idle_fn=None, on_change=None):
+        self.data_dir = Path(data_dir).resolve() if data_dir is not None else None
+        self.home = Path(home or Path.home()).resolve()
+        self.is_idle_fn = is_idle_fn or (lambda: False)
+        self.on_change = on_change
+        self._lock = threading.RLock()
+        self._lifecycle = threading.RLock()
+        self._wake = threading.Event()
+        self._stopping = threading.Event()
+        self._thread = None
+        self._revision = 0
+        self._observed = None
+        self._writing = False
+
+    @property
+    def root(self):
+        return models.capability_sync_root(self.data_dir)
+
+    def _repo(self, scope):
+        if scope not in models.SCOPES:
+            raise ValueError('Unknown capability scope')
+        return self.root / 'repos' / scope
+
+    def _host_roots(self):
+        return {host: self.home / relative for host, relative in models.HOST_SKILL_DIRS.items()}
+
+    def _notify(self):
+        if self.on_change is not None:
+            try:
+                self.on_change()
+            except Exception:
+                _LOG.warning('Capability Sync change notification failed', exc_info=True)
+
+    def start(self):
+        with self._lifecycle:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stopping.clear()
+            self._wake.clear()
+            self._thread = threading.Thread(target=self._watch, name='capability-sync', daemon=True)
+            self._thread.start()
+
+    def stop(self):
+        with self._lifecycle:
+            self._stopping.set()
+            self._wake.set()
+            worker = self._thread
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=1)
+
+    def _fingerprint(self, repos):
+        roots = list(self._host_roots().values())
+        roots.extend(self._repo(scope) / folder for scope in repos for folder in _KINDS.values())
+        roots.extend(self.home / relative for names in scanner._RULE_PATHS.values() for relative in names)
+        result = {}
+
+        def record(path):
+            try:
+                info = path.lstat()
+                result[str(path)] = (info.st_mode, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            except FileNotFoundError:
+                pass
+
+        for root in roots:
+            record(root)
+            for directory, folders, files in os.walk(root, followlinks=False):
+                folders[:] = [name for name in folders if not _skip(name)]
+                for name in (*folders, *files):
+                    if not _skip(name):
+                        record(Path(directory) / name)
+        return result
+
+    def _watch(self):
+        last_mono, last_wall = time.monotonic(), time.time()
+        next_remote = last_mono
+        seen_revision = -1
+        due = None
+        while not self._stopping.is_set():
+            timeout = 2.0
+            try:
+                with self._lock:
+                    config = models.load_config(self.data_dir)
+                    repos = _subscribed(config)
+                    now, wall = time.monotonic(), time.time()
+                    enabled = bool(repos and config['auto_sync'])
+                    interval = config['poll_interval_sec']
+                    resumed = abs((wall - last_wall) - (now - last_mono)) > 60 or now - last_mono > 62
+                    last_mono, last_wall = now, wall
+                    if seen_revision != self._revision:
+                        seen_revision = self._revision
+                        next_remote, due = now, None
+                    trigger = None
+                    if enabled and not self._writing:
+                        signature = self._fingerprint(repos)
+                        previous = self._observed
+                        self._observed = signature
+                        if previous is not None and signature != previous:
+                            due = now + config['debounce_sec']
+                        if resumed:
+                            trigger = 'resume'
+                        elif due is not None and due <= now:
+                            trigger = 'local_change'
+                        elif now >= next_remote and due is None:
+                            trigger = 'poll'
+                        timeout = min(timeout, interval)
+                        if due is not None:
+                            timeout = min(timeout, max(0.05, due - now))
+                    else:
+                        next_remote, due = now, None
+                if trigger is not None and not self._stopping.is_set():
+                    self.sync_now(trigger=trigger)
+                    due = None
+                    next_remote = time.monotonic() + interval
+                    last_mono, last_wall = time.monotonic(), time.time()
+            except (OSError, ValueError, RuntimeError):
+                _LOG.warning('Capability Sync background check failed', exc_info=True)
+            self._wake.wait(timeout=timeout)
+            self._wake.clear()
+
+    def _assets(self, scope):
+        repo = self._repo(scope)
+        if repo.resolve() != repo.absolute() or (repo / '.git').is_symlink():
+            raise ValueError('A capability checkout must be a physical directory')
+        assets = {}
+        for folder in _KINDS.values():
+            parent = repo / folder
+            if parent.is_symlink():
+                raise ValueError('A capability asset directory must not be a symlink')
+            if not parent.is_dir():
+                continue
+            suffix = _SUFFIXES.get(folder)
+            for path in sorted(parent.iterdir()):
+                if path.name.startswith('.') or _skip(path.name):
+                    continue
+                if suffix:
+                    if not path.name.endswith(suffix):
+                        continue
+                elif path.is_file() and not path.is_symlink():
+                    continue
+                assets[f'{folder}/{path.name}'] = path
+        return assets
+
+    def _hashes(self, assets):
+        hashes = {}
+        for key, path in assets.items():
+            try:
+                hashes[key] = scanner.normalize_tree_hash(path)[0]
+            except (OSError, RuntimeError, ValueError):
+                hashes[key] = None
+        return hashes
+
+    def _host_skills(self):
+        groups = {}
+        for root in self._host_roots().values():
+            if root.resolve() != root or not root.is_dir():
+                continue
+            for path in sorted(root.iterdir()):
+                if (not path.name.startswith('.') and not path.is_symlink() and path.is_dir()
+                        and (path / 'SKILL.md').is_file() and not (path / 'SKILL.md').is_symlink()):
+                    groups.setdefault(path.name, []).append(path)
+        return groups
+
+    def _install_asset(self, scope, key, source=None, *, content=None, files=None, replace=False):
+        folder, name = key.split('/')
+        target = self._repo(scope) / folder / name
+        if target.parent.resolve() != target.parent.absolute():
+            return _error('unsafe_asset_path')
+        # Build and validate the exact candidate before creating its canonical name.
+        staging_root = self.root / 'staging'
+        staging_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='asset-', dir=staging_root) as directory:
+            staged = Path(directory) / name
+            if source is not None:
+                if source.is_symlink():
+                    return _error('unsafe_asset_path')
+                if folder == 'rules':
+                    if not source.is_file():
+                        return _error('invalid_initialization_plan')
+                    shutil.copy2(source, staged)
+                elif source.is_dir():
+                    shutil.copytree(source, staged, symlinks=True,
+                                    ignore=lambda _path, names: [item for item in names if _skip(item)])
+                else:
+                    shutil.copy2(source, staged)
+            elif folder == 'skills':
+                staged.mkdir()
+                (staged / 'SKILL.md').write_text(content, encoding='utf-8')
+                for relative, value in (files or {}).items():
+                    parts = PurePosixPath(relative)
+                    if not parts.parts or parts.is_absolute() or '..' in parts.parts or any(
+                        part == '.git' or '\\' in part for part in parts.parts
+                    ) or parts == PurePosixPath('SKILL.md'):
+                        raise ValueError('Invalid Skill attachment path')
+                    destination = staged.joinpath(*parts.parts)
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.write_bytes(value if isinstance(value, bytes) else value.encode('utf-8'))
+            else:
+                staged.write_text(content, encoding='utf-8')
+            gate = scanner.run_safety_gate(staged, scope=scope)
+            if not gate['ok']:
+                return _error('safety_gate', blocked=gate['blocked'])
+            if target.exists() or target.is_symlink():
+                if not replace:
+                    if self._hashes({key: target}) == self._hashes({key: staged}):
+                        return {'ok': True, 'asset': key, 'unchanged': True}
+                    return _error('asset_exists', asset=key)
+                backup = self._preserve_for_replacement(target, scope)
+                try:
+                    staged.rename(target)
+                except OSError:
+                    if not target.exists() and not target.is_symlink():
+                        backup.rename(target)
+                    raise
+                return {'ok': True, 'asset': key}
+            target.parent.mkdir(parents=True, exist_ok=True)
+            staged.rename(target)
+        return {'ok': True, 'asset': key}
+
+    def _preserve_for_replacement(self, target, scope):
+        backup_root = self.root / 'replacement-backups' / scope
+        backup_root.mkdir(parents=True, exist_ok=True)
+        destination = Path(tempfile.mkdtemp(prefix='asset-', dir=backup_root)) / target.name
+        target.rename(destination)
+        return destination
+
+    def _collect_skills(self, repos, baseline):
+        quarantine = models.load_quarantine(self.data_dir)
+        host_skills = self._host_skills()
+        known = {key for scope in models.SCOPES for key in self._assets(scope)}
+        for name, sources in host_skills.items():
+            key = _asset_key('skill', name)
+            if key in known or scanner._upstream_cli(name):
+                quarantine.pop(name, None)
+                continue
+            previous = quarantine.get(name, {})
+            if previous.get('ignored'):
+                continue
+            decisions = {
+                scanner.resolve_asset_scope(name, path, baseline=baseline, repos_root=self.root / 'repos')
+                for path in sources
+            }
+            attributed = {scope for scope, _ in decisions}
+            scope = next(iter(attributed)) if len(attributed) == 1 else None
+            if scope and key in baseline.get(scope, {}).get('assets', {}):
+                reason = 'canonical_removed'
+            elif scope in repos:
+                digests = set(self._hashes({str(path): path for path in sources}).values())
+                if len(digests) == 1 and None not in digests:
+                    result = self._install_asset(scope, key, sources[0])
+                    if result['ok']:
+                        quarantine.pop(name, None)
+                        continue
+                    reason = result['error']
+                else:
+                    reason = 'divergent_sources'
+            else:
+                reason = 'scope_unavailable' if scope else 'unattributed'
+            quarantine[name] = {'name': name, 'sources': [str(path) for path in sources], 'reason': reason,
+                                **({'scope': scope} if scope else {})}
+        quarantine = {name: row for name, row in quarantine.items() if name in host_skills}
+        models.save_quarantine(quarantine, self.data_dir)
+        return quarantine
+
+    def _gate(self, scope, assets, old_hashes):
+        deleted = len(old_hashes.keys() - assets.keys())
+        blocked = []
+        if deleted:
+            deletion = scanner.run_safety_gate(
+                self._repo(scope), scope=scope, deleted_count=deleted, total_managed=len(old_hashes))
+            if deletion['mass_delete_blocked']:
+                blocked.append({'reason': 'mass_delete', 'count': deleted})
+        for key, path in assets.items():
+            blocked.extend({'asset': key, **row}
+                           for row in scanner.run_safety_gate(path, scope=scope)['blocked'])
+        return blocked
+
+    def _capture_new_assets(self, checkout, branch, assets, scope):
+        """Keep a recoverable local commit for assets Git has never tracked."""
+        with git_engine._locked_repo(checkout, branch):
+            head = git_engine._oid(checkout, 'HEAD^{commit}')
+            tracked = git_engine._assets(git_engine._entries(checkout, head))
+            new_assets = assets.keys() - tracked.keys()
+            if not new_assets:
+                return
+            with tempfile.TemporaryDirectory(prefix='capture-', dir=self.root) as directory:
+                staging = Path(directory)
+                index = staging / 'index'
+                git_engine._git(checkout, 'read-tree', head or '--empty', index=index)
+                for key in sorted(new_assets):
+                    # Copy first so the files validated here are the files
+                    # captured in the private commit, even during host edits.
+                    source = assets[key]
+                    if source.is_symlink():
+                        raise ValueError('Unexpected capability symlink')
+                    snapshot = staging / 'files' / key
+                    snapshot.parent.mkdir(parents=True, exist_ok=True)
+                    if source.is_dir():
+                        shutil.copytree(source, snapshot, symlinks=True,
+                                        ignore=lambda _path, names: [name for name in names if _skip(name)])
+                    else:
+                        shutil.copy2(source, snapshot)
+                    if not scanner.run_safety_gate(snapshot, scope=scope)['ok']:
+                        raise ValueError('New capability changed during capture')
+                    entries = []
+                    paths = (snapshot, ) if snapshot.is_file() else sorted(snapshot.rglob('*'))
+                    for path in paths:
+                        if path.is_symlink():
+                            mode, content = '120000', os.fsencode(os.readlink(path))
+                        elif path.is_file():
+                            mode = '100755' if path.stat().st_mode & 0o100 else '100644'
+                            content = path.read_bytes()
+                        else:
+                            continue
+                        oid = git_engine._output(checkout, 'hash-object', '-w', '--stdin', data=content).strip()
+                        relative = os.fsencode(path.relative_to(staging / 'files').as_posix())
+                        entries.append(mode.encode() + b' ' + oid + b'\t' + relative + b'\0')
+                    if entries:
+                        git_engine._git(checkout, 'update-index', '-z', '--index-info',
+                                        data=b''.join(entries), index=index)
+                tree = git_engine._output(checkout, 'write-tree', index=index).strip().decode('ascii')
+                commit = git_engine._commit(checkout, tree, head, 'Capture new Tower capabilities')
+            git_engine._git(checkout, 'reset', '--mixed', '--quiet', commit)
+            git_engine._git(checkout, 'update-ref', f'refs/tower-sync/pending/{branch}', commit)
+
+    def _project(self, repos, *, adopt=False):
+        canonical = {}
+        collisions = []
+        for scope in models.SCOPES:
+            if scope not in repos:
+                continue
+            for key, path in self._assets(scope).items():
+                if not key.startswith('skills/') or path.is_symlink() or not path.is_dir():
+                    continue
+                prior = canonical.setdefault(path.name, path)
+                if prior != path:
+                    collisions.append({'asset': key, 'reason': 'duplicate_scope'})
+        kwargs = {
+            'canonical_skills': canonical, 'host_roots': self._host_roots(),
+            'managed_links': models.load_managed_links(self.data_dir), 'backup_root': self.root / 'dedup-backups',
+        }
+        self._writing = True
+        try:
+            first = projector.project_skills(**kwargs, force_replace_duplicates=adopt)
+            models.save_managed_links(first['managed_links'], self.data_dir)
+            kwargs['managed_links'] = first['managed_links']
+            second = projector.consolidate_duplicates(**kwargs, include_canonical=False)
+            models.save_managed_links(second['managed_links'], self.data_dir)
+            return {
+                'ok': not first['errors'] and not second['errors'],
+                'cleaned_count': first['cleaned_count'] + second['cleaned_count'],
+                'released_bytes': first['released_bytes'] + second['released_bytes'],
+                'projected': first['projected'] + second['projected'],
+                'removed': first['removed'] + second['removed'],
+                'backup_path': second['backup_path'] or first['backup_path'],
+                'backup_paths': sorted({path for path in (first['backup_path'], second['backup_path']) if path}),
+                'divergent_conflicts': first['divergent_conflicts'] + second['divergent_conflicts'],
+                'errors': first['errors'] + second['errors'],
+                'scope_collisions': collisions,
+                'duplicate_count': len(scanner.scan_duplicate_skills(self.home, data_dir=self.data_dir)),
+            }
+        finally:
+            self._writing = False
+
+    def _collect_extras(self, module, state, config, repos):
+        if module is None:
+            return
+        plugins = module.sync_host_plugins(
+            self.root / 'repos', home=self.home, enabled_scopes=repos,
+            managed_links=state.get('managed_plugins', {}), direction='collect')
+        state['managed_plugins'] = plugins['managed_links']
+        if config['global_rules_enabled']:
+            previous = state.get('rule_baselines', {})
+            report = module.extract_rule_block_edits(self.home, enabled_scopes=repos, baseline_rules=previous)
+            state['rule_collection'] = report
+            for scope, text in report['edits'].items():
+                key = 'rules/global.md'
+                target = self._repo(scope) / key
+                prior = previous[scope]
+                expected = prior.get('text') if isinstance(prior, dict) else prior
+                current = target.read_text(encoding='utf-8') if target.is_file() and not target.is_symlink() else None
+                if current is None or (current.rstrip() != expected.rstrip() and current.rstrip() != text.rstrip()):
+                    report['conflicts'].append({'scope': scope, 'reason': 'simultaneous_rule_edits'})
+                    continue
+                installed = self._install_asset(scope, key, content=text, replace=True)
+                if not installed['ok']:
+                    report['errors'].append({'scope': scope, 'reason': installed['error']})
+
+    def _project_extras(self, module, state, config, repos, run_cli_reconcile):
+        if module is None:
+            return
+        plugins = module.sync_host_plugins(
+            self.root / 'repos', home=self.home, enabled_scopes=repos,
+            managed_links=state.get('managed_plugins', {}), direction='project')
+        state['managed_plugins'] = plugins['managed_links']
+        state['plugins'] = {key: value for key, value in plugins.items() if key != 'managed_links'}
+        if config['global_rules_enabled']:
+            baselines = state.get('rule_baselines', {})
+            comparison = dict(baselines)
+            collection = state.get('rule_collection', {})
+            conflicted = {row.get('scope') for row in (*collection.get('conflicts', []),
+                                                       *collection.get('errors', []))}
+            for scope, text in collection.get('edits', {}).items():
+                if scope not in conflicted:
+                    previous = baselines[scope]
+                    comparison[scope] = {'text': previous.get('text') if isinstance(previous, dict) else previous,
+                                         'hash': hashlib.sha256(text.encode()).hexdigest()}
+            state['rules'] = module.sync_global_rules(
+                self.root / 'repos', home=self.home, enabled_scopes=repos, baseline_rules=comparison)
+            state['rule_baselines'] = {
+                scope: path.read_text(encoding='utf-8') for scope in repos
+                if (path := self._repo(scope) / 'rules/global.md').is_file() and not path.is_symlink()
+            }
+        state['clis'] = self._reconcile_clis(module, repos, state, apply_changes=(
+            run_cli_reconcile and config['cli_auto_align'] and self.is_idle_fn()))
+
+    def _reconcile_clis(self, module, repos, state, *, apply_changes, force_probe=False):
+        recipes = module.load_cli_recipes(self.root / 'repos', enabled_scopes=repos)
+        backoff = state.setdefault('cli_backoff', {})
+        now = time.time()
+        options = {'bundled_bin_dir': self.home / '.local/bin'}
+        active, waiting = [], []
+        deferred = []
+        for recipe in recipes:
+            key = f"{recipe['scope']}/{recipe['name']}"
+            entry = backoff.get(key, {})
+            deadline = max(entry.get('next_retry_at') or 0, entry.get('retry_after') or 0)
+            if deadline <= now:
+                active.append(recipe)
+                continue
+            waiting.append(recipe)
+            entry['retry_after'] = deadline
+            previous = entry.get('status')
+            deferred.append({
+                'status': 'error', 'installed_version': None, 'auth_ok': None,
+                'min_version': recipe.get('min_version'), **(previous if isinstance(previous, dict) else {}),
+                'name': recipe['name'], 'scope': recipe['scope'], 'manager': recipe['manager'],
+                'message': 'retry_deferred', 'retry_after': deadline,
+            })
+        if apply_changes:
+            health = module.reconcile_cli_recipes(
+                recipes, backoff_state=backoff, now_ts=now, **options)
+            if force_probe and waiting:
+                fresh = module.check_cli_recipes(waiting, **options)
+                waiting_keys = {(row['scope'], row['name']) for row in fresh}
+                health = [row for row in health if (row['scope'], row['name']) not in waiting_keys] + fresh
+        elif force_probe:
+            health = module.check_cli_recipes(recipes, **options)
+        else:
+            health = (module.check_cli_recipes(active, **options) if active else []) + deferred
+        if force_probe:
+            for row in health:
+                if row.get('status') in ('ready', 'auth_required'):
+                    key = f"{row['scope']}/{row['name']}"
+                    entry = backoff.pop(key, {})
+                    if 'script_digest' in entry:
+                        backoff[key] = {'script_digest': entry['script_digest']}
+        return {'ok': not any(row.get('status') == 'error' for row in health), 'scopes': {
+            scope: {'recipes': [row for row in health if row.get('scope') == scope]} for scope in repos}}
+
+    def _sync_scope(self, scope, repo, baseline, pending, device_id):
+        checkout = self._repo(scope)
+        assets = self._assets(scope)
+        old = baseline.get('assets', {})
+        if baseline.get('commit') and not pending and self._hashes(assets) == old:
+            try:
+                refs = git_engine._output(
+                    checkout, 'ls-remote', '--exit-code', '--refs', '--',
+                    repo['url'], f"refs/heads/{repo['branch']}")
+            except git_engine.GitError as exc:
+                return exc.as_result()
+            if (refs.split(b'\t', 1)[0].decode('ascii') == baseline['commit']
+                    and not git_engine._output(checkout, 'status', '--porcelain', '-z', '--', *_KINDS.values())):
+                return {'ok': True, 'files_synced': True, 'local_commit': baseline['commit'],
+                        'baseline': {'commit': baseline['commit']}, 'pending_publish': False, 'conflicts': []}
+        blocked = self._gate(scope, assets, old)
+        if blocked:
+            return _error('safety_gate', blocked=blocked, pending_publish=True,
+                          pending_local={'blocked': blocked}, files_synced=False, baseline=baseline,
+                          gate_blocked=True, gate_report={'ok': False, 'blocked': blocked})
+        if assets:
+            self._capture_new_assets(checkout, repo['branch'], assets, scope)
+        return git_engine.sync_repo(
+            checkout, repo_url=repo['url'], scope=scope, sync_branch=repo['branch'], baseline=baseline,
+            pending_local=pending, conflicts_store=self.root / 'conflicts', device_id=device_id,
+            pre_push_check=self._pre_push_check)
+
+    @staticmethod
+    def _pre_push_check(scope, staged_root, deleted_count, total_managed):
+        return scanner.run_safety_gate(staged_root, scope=scope, deleted_count=deleted_count,
+                                       total_managed=total_managed)
+
+    @staticmethod
+    def _cli_entries(state, scope):
+        return {row['name']: row for row in state.get('clis', {}).get('scopes', {}).get(scope, {}).get('recipes', [])
+                if row.get('scope') == scope and row.get('name')}
+
+    def _device_payload(self, scope, result, config, state, conflicts, quarantine):
+        repo = self._repo(scope)
+        # Share only asset names already reachable from this repository's
+        # published branch. A blocked local name belongs only on this device.
+        published = result.get('baseline', {}).get('commit')
+        try:
+            assets = sorted(git_engine._assets(git_engine._entries(repo, published))) if published else []
+        except git_engine.GitError:
+            assets = []
+        counts = {folder: sum(key.startswith(folder + '/') for key in assets) for folder in _KINDS.values()}
+        stats = state.get('dedup', {})
+        managed = models.load_managed_links(self.data_dir)
+        cleaned = sum(bool(row.get('backup')) for row in managed.values()
+                      if Path(row['target']).is_relative_to(repo))
+        cli = state.get('clis', {}).get('scopes', {}).get(scope, {})
+        payload = {
+            'device_name': socket.gethostname(), 'arch': platform.machine(),
+            'scope': scope, 'timestamp': int(time.time() * 1000),
+            'files_synced': result.get('local_commit') if result.get('files_synced') else None,
+            'version': result.get('local_commit'), 'host_reload_boundary': _reload_boundaries(config),
+            'skills_count': counts['skills'], 'plugins_count': counts['plugins'], 'clis_count': counts['clis'],
+            'asset_counts': counts, 'conflict_count': len(conflicts),
+            'quarantine_count': sum(row.get('scope') == scope and not row.get('ignored')
+                                    for row in quarantine.values()),
+            'dedup_count': cleaned, 'cli_health': self._cli_summary(cli),
+            'pending_publish': bool(result.get('pending_publish')),
+            'projection_ok': stats.get('ok', False),
+            'skills': [], 'plugins': [], 'clis': [], 'details_truncated': False,
+        }
+        health = self._cli_entries(state, scope)
+        # Use the exact JSON representation that the status publisher writes.
+        # Reserve room for the device identifier, which the publisher adds.
+        budget = git_engine._STATUS_MAX_BYTES - 256
+        remaining = budget - len(json.dumps(payload, ensure_ascii=True))
+        if remaining < 0:
+            payload.update(host_reload_boundary={}, details_truncated=True)
+            remaining = budget - len(json.dumps(payload, ensure_ascii=True))
+        details = {folder: [] for folder in ('skills', 'plugins', 'clis')}
+        skill_issues = {row['name'] for row in stats.get('divergent_conflicts', [])}
+        skill_issues.update(row['asset'].removeprefix('skills/') for row in stats.get('scope_collisions', []))
+        plugin = state.get('plugins', {})
+        plugin_issues = {row.get('name') or Path(row.get('path', '')).name
+                         for row in (*plugin.get('conflicts', []), *plugin.get('errors', []))
+                         if row.get('scope', scope) == scope}
+        for key in assets:
+            folder, name = key.split('/', 1)
+            if folder not in details:
+                continue
+            if folder == 'clis':
+                name = name.removesuffix('.json')
+                status = health.get(name, {}).get('status')
+                if status not in _CLI_STATUSES:
+                    status = 'pending'
+            else:
+                issues = skill_issues if folder == 'skills' else plugin_issues
+                status = 'error' if key in conflicts or name in issues else (
+                    'synced' if result.get('files_synced') else 'pending')
+            details[folder].append({'name': name, 'scope': scope, 'status': status})
+        for group in zip_longest(*details.values()):
+            for folder, row in zip(details, group):
+                if row is None:
+                    continue
+                size = len(json.dumps(row, ensure_ascii=True)) + (2 if payload[folder] else 0)
+                if size > remaining:
+                    payload['details_truncated'] = True
+                    continue
+                payload[folder].append(row)
+                remaining -= size
+        return payload
+
+    @staticmethod
+    def _cli_summary(report):
+        if not isinstance(report, dict):
+            return {}
+        entries = report.get('recipes', report.get('results', report.get('entries', [])))
+        if isinstance(entries, dict):
+            entries = list(entries.values())
+        counts = {}
+        for row in entries if isinstance(entries, list) else []:
+            if isinstance(row, dict):
+                status = row.get('status')
+                if status in _CLI_STATUSES:
+                    counts[status] = counts.get(status, 0) + 1
+        return counts
+
+    def _refresh_devices(self, state, scope, repo, payload, device_id, result):
+        repo_state = state.setdefault('repos', {}).setdefault(scope, {})
+        repo_state.update(payload)
+        repo_state.update(last_sync_at=payload['timestamp'],
+                          synced_at=payload['timestamp'] if payload['files_synced'] else repo_state.get('synced_at'),
+                          blocked=result.get('blocked', []), last_error=result.get('error'))
+        if result.get('gate_blocked'):
+            repo_state['gate_blocked'] = True
+            repo_state['gate_report'] = result['gate_report']
+        else:
+            repo_state.pop('gate_blocked', None)
+            repo_state.pop('gate_report', None)
+        repo_state['devices'] = []
+        repo_state.update(status='unavailable', visibility='unavailable', available=False)
+        if result.get('auth_error'):
+            return
+        checkout = self._repo(scope)
+        try:
+            repo_state['devices'] = git_engine.fetch_device_statuses(checkout, repo_url=repo['url'])
+        except (git_engine.GitError, OSError) as exc:
+            repo_state['last_error'] = getattr(exc, 'code', 'local_io_error')
+            return
+        repo_state.update(status='available', visibility='available', available=True)
+        published = git_engine.publish_device_status(
+            checkout, repo_url=repo['url'], device_id=device_id, payload=payload)
+        if published['ok']:
+            repo_state['devices'] = [row for row in repo_state['devices'] if row.get('device_id') != device_id]
+            repo_state['devices'].append({**payload, 'device_id': device_id})
+        else:
+            repo_state['status_publish_error'] = published.get('error')
+            if published.get('auth_error'):
+                repo_state.update(status='unavailable', visibility='unavailable', available=False, devices=[])
+
+    def sync_now(self, trigger='manual', run_cli_reconcile=True):
+        with self._lock:
+            config = models.load_config(self.data_dir)
+            repos = _subscribed(config)
+            if not repos:
+                return _error('no_enabled_repositories')
+            device_id = models.ensure_device_identity(self.data_dir)
+            baseline = models.load_baseline(self.data_dir)
+            pending = models.load_pending_publish(self.data_dir)
+            conflicts = models.load_conflicts(self.data_dir)
+            state = models.load_state(self.data_dir)
+            module = _optional_extras()
+            quarantine = self._collect_skills(repos, baseline)
+            self._writing = True
+            try:
+                self._collect_extras(module, state, config, repos)
+                results = {}
+                for scope, repo in repos.items():
+                    prior = baseline.get(scope, {})
+                    try:
+                        result = self._sync_scope(scope, repo, prior, pending.get(scope, {}), device_id)
+                    except (OSError, RuntimeError, ValueError):
+                        result = _error('local_asset_error')
+                    results[scope] = result
+                    if result.get('pending_publish'):
+                        pending[scope] = result.get('pending_local') or {'pending': True}
+                    elif result.get('ok'):
+                        pending.pop(scope, None)
+                    if result.get('files_synced'):
+                        baseline[scope] = {**result['baseline'], 'assets': self._hashes(self._assets(scope))}
+                    scope_conflicts = conflicts.setdefault(scope, {})
+                    scope_conflicts.update({record['asset']: record for record in result.get('conflicts', [])})
+                    models.save_baseline(baseline, self.data_dir)
+                    models.save_pending_publish(pending, self.data_dir)
+                    models.save_conflicts(conflicts, self.data_dir)
+                state['dedup'] = self._project(repos)
+                state['dedup_scopes'] = list(repos)
+                quarantine = {name: row for name, row in quarantine.items()
+                              if any(Path(source).is_dir() and not Path(source).is_symlink()
+                                     for source in row.get('sources', []))}
+                models.save_quarantine(quarantine, self.data_dir)
+                self._project_extras(module, state, config, repos, run_cli_reconcile)
+                for scope, repo in repos.items():
+                    result = results[scope]
+                    payload = self._device_payload(scope, result, config, state, conflicts[scope], quarantine)
+                    self._refresh_devices(state, scope, repo, payload, device_id, result)
+                state.update(device_id=device_id, last_trigger=trigger, last_sync_at=int(time.time() * 1000))
+                models.save_state(state, self.data_dir)
+                self._observed = self._fingerprint(repos)
+            finally:
+                self._writing = False
+                self._wake.set()
+        self._notify()
+        return {'ok': state['dedup']['ok'] and all(result['ok'] for result in results.values()),
+                'repos': results, 'dedup': state['dedup'], 'trigger': trigger}
+
+    @staticmethod
+    def _unavailable():
+        return {'status': 'unavailable', 'visibility': 'unavailable', 'available': False, 'devices': []}
+
+    def get_devices(self):
+        with self._lock:
+            config = models.load_config(self.data_dir)
+            state = models.load_state(self.data_dir)
+            repos = _subscribed(config)
+            visible = {}
+            devices = {}
+            for scope in models.SCOPES:
+                info = state.get('repos', {}).get(scope, {}) if scope in repos else {}
+                if info.get('visibility') != 'available':
+                    visible[scope] = self._unavailable()
+                    continue
+                visible[scope] = info
+                for row in info.get('devices', []):
+                    if row.get('scope') != scope or not row.get('device_id'):
+                        continue
+                    identity = row['device_id']
+                    device = devices.setdefault(identity, {
+                        'device_id': identity, 'repos': {item: self._unavailable() for item in models.SCOPES},
+                    })
+                    timestamp = row.get('timestamp')
+                    if isinstance(timestamp, (int, float)) and timestamp >= device.get('timestamp', 0):
+                        device.update(device_name=row.get('device_name'), arch=row.get('arch'), timestamp=timestamp)
+                    device['repos'][scope] = {**row, 'status': 'available',
+                                             'visibility': 'available', 'available': True}
+            return {'repos': visible, 'devices': list(devices.values())}
+
+    def get_status(self):
+        with self._lock:
+            state = models.load_state(self.data_dir)
+            config = models.load_config(self.data_dir)
+            shown = self.get_devices()
+            assets = self.get_assets()
+            visible = [scope for scope, row in shown['repos'].items() if row['available']]
+            return {'ok': True, 'config': config, **shown,
+                    'inventory': assets['inventory'],
+                    'cli_health': assets['cli_health'],
+                    'quarantine': assets['quarantine'], 'conflicts': assets['conflicts'],
+                    'dedup': assets['dedup'],
+                    'history': {scope: self.list_history(scope) for scope in visible},
+                    'device_id': state.get('device_id'), 'last_trigger': state.get('last_trigger'),
+                    'last_sync_at': state.get('last_sync_at'), 'host_reload_boundary': _reload_boundaries(config)}
+
+    def get_assets(self):
+        with self._lock:
+            state = models.load_state(self.data_dir)
+            repos = _subscribed(models.load_config(self.data_dir))
+            baseline = models.load_baseline(self.data_dir)
+            conflicts = models.load_conflicts(self.data_dir)
+            pending = models.load_pending_publish(self.data_dir)
+            quarantine = models.load_quarantine(self.data_dir)
+            report = {folder: [] for folder in _KINDS.values()}
+            status = self.get_devices()['repos']
+            for scope, repo in status.items():
+                if scope not in repos or not repo.get('available'):
+                    continue
+                cli = self._cli_entries(state, scope)
+                for key in self._assets(scope):
+                    folder, name = key.split('/')
+                    row = {'scope': scope, 'name': name, 'asset': key,
+                           'version': baseline.get(scope, {}).get('commit')}
+                    if folder == 'clis':
+                        row['name'] = name.removesuffix('.json')
+                        health = cli.get(row['name'], {})
+                        row.update({field: health.get(field) for field in _CLI_FIELDS})
+                    report[folder].append(row)
+            visible_scopes = {scope for scope, repo in status.items() if repo['available']}
+            dedup = (state.get('dedup', {})
+                     if set(state.get('dedup_scopes', models.SCOPES)) <= visible_scopes else {})
+            duplicate_groups = scanner.scan_duplicate_skills(self.home, data_dir=self.data_dir)
+            report.update(
+                ok=True, inventory={folder: report[folder] for folder in _KINDS.values()},
+                dedup={**dedup, 'duplicate_count': len(duplicate_groups)},
+                quarantine=[row for row in quarantine.values() if not row.get('ignored')
+                            and (row.get('scope') is None or row.get('scope') in visible_scopes)],
+                conflicts=[row for scope in visible_scopes for row in conflicts.get(scope, {}).values()],
+                pending_publish={scope: pending[scope] for scope in visible_scopes if scope in pending},
+                cli_health={scope: state.get('clis', {}).get('scopes', {}).get(scope, {})
+                            for scope in visible_scopes},
+            )
+            return report
+
+    def update_config(self, patch):
+        with self._lock:
+            prior = models.load_config(self.data_dir)
+            config = _merge_config(deepcopy(prior), patch)
+            _validate_config(config)
+            state = models.load_state(self.data_dir)
+            for scope in models.SCOPES:
+                previous, proposed = prior['repos'][scope], config['repos'][scope]
+                rebound = any(previous[key] != proposed[key] for key in ('url', 'branch'))
+                if rebound and previous['url'] and self._repo(scope).exists():
+                    return _error('repository_binding_in_use', scope=scope)
+                if rebound or previous['enabled'] != proposed['enabled'] or not config['enabled']:
+                    state.setdefault('repos', {}).pop(scope, None)
+            models.save_config(config, self.data_dir)
+            models.save_state(state, self.data_dir)
+            self._revision += 1
+            self._wake.set()
+        self._notify()
+        return {'ok': True, 'config': config}
+
+    def probe_repo(self, repo_url, sync_branch='main'):
+        try:
+            _repo_address(repo_url)
+        except ValueError:
+            return _error('invalid_repo_url')
+        with self._lock:
+            identity = models.ensure_device_identity(self.data_dir)
+            return git_engine.probe_repo(repo_url, sync_branch=sync_branch, device_id=identity)
+
+    def init_preview(self):
+        with self._lock:
+            inventory = scanner.scan_local_inventory(self.home, data_dir=self.data_dir)
+            preview_id = hashlib.sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
+            return {**inventory, 'preview_id': preview_id}
+
+    def _init_branch(self, scope, repo):
+        identity = models.ensure_device_identity(self.data_dir)
+        result = git_engine.probe_repo(repo['url'], sync_branch=repo['branch'], device_id=identity)
+        if result.get('error') != 'missing_branch':
+            return result
+        checkout = self._repo(scope)
+        try:
+            with git_engine._locked_repo(checkout, repo['branch']):
+                ref = git_engine._asset_ref(checkout, repo['branch'])
+                tree = git_engine._output(checkout, 'mktree', data=b'').strip().decode('ascii')
+                commit = git_engine._commit(checkout, tree, None, 'Initialize Tower capabilities')
+                git_engine._push(checkout, repo['url'], commit, ref)
+        except git_engine.GitError as exc:
+            if exc.code != 'non_fast_forward':
+                return exc.as_result()
+        return {'ok': True}
+
+    @staticmethod
+    def _scoped_selections(scope, rows):
+        if isinstance(rows, dict):
+            kinds = {**{kind: kind for kind in _KINDS}, **{value: key for key, value in _KINDS.items()}}
+            for group, entries in rows.items():
+                if group not in kinds or not isinstance(entries, list):
+                    raise ValueError('Invalid capability assignment group')
+                for row in entries:
+                    if not isinstance(row, (str, dict)):
+                        raise ValueError('Invalid capability assignment')
+                    yield scope, {**({'name': row} if isinstance(row, str) else row), 'kind': kinds[group]}
+        elif isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, (str, dict)):
+                    raise ValueError('Invalid capability assignment')
+                yield scope, {'name': row} if isinstance(row, str) else row
+        else:
+            raise ValueError('Invalid capability assignments')
+
+    def _selections(self, plan):
+        for scope in models.SCOPES:
+            yield from self._scoped_selections(scope, plan.get(scope, []))
+        assignments = plan.get('assignments', [])
+        if isinstance(assignments, dict):
+            for name, value in assignments.items():
+                if name in models.SCOPES and isinstance(value, (list, dict)):
+                    yield from self._scoped_selections(name, value)
+                else:
+                    yield value, {'name': name}
+            return
+        if not isinstance(assignments, list):
+            raise ValueError('Invalid capability assignments')
+        for row in assignments:
+            yield row['scope'], row
+
+    @staticmethod
+    def _initialization_sources(inventory, kind, row):
+        explicit = row.get('source_path', row.get('path'))
+        return [entry for entry in inventory[_KINDS[kind]] if entry['name'] == row['name']
+                and not entry.get('is_symlink') and not entry.get('error')
+                and (not explicit or entry['path'] == explicit)]
+
+    def init_apply(self, plan):
+        try:
+            nested = plan.get('plan', {})
+            if not isinstance(nested, dict):
+                raise ValueError('Invalid capability plan')
+            plan = {**nested, **plan}
+            selections = []
+            rule_keys = set()
+            for scope, row in self._selections(plan):
+                if scope not in models.SCOPES:
+                    raise ValueError('Invalid capability scope')
+                name, kind = row['name'], row.get('kind', 'skill')
+                if not isinstance(name, str) or not name:
+                    raise ValueError('Invalid capability source name')
+                key = _asset_key(kind, row.get('segment', 'global') if kind == 'rule' else name)
+                if kind == 'rule':
+                    if (scope, key) in rule_keys:
+                        raise ValueError('Duplicate capability rule destination')
+                    rule_keys.add((scope, key))
+                selections.append((scope, row, key))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return _error('invalid_initialization_plan')
+        inventory = self.init_preview()
+        rule_sources = {}
+        for scope, row, key in selections:
+            if (scope, key) not in rule_keys:
+                continue
+            paths = self._initialization_sources(inventory, 'rule', row)
+            if (not paths or len({entry.get('tree_hash') for entry in paths}) != 1
+                    or any(not Path(entry['path']).is_file() for entry in paths)):
+                return _error('invalid_initialization_plan')
+            rule_sources[scope, key] = Path(paths[0]['path'])
+        if 'repos' in plan:
+            updated = self.update_config({'enabled': True, 'repos': plan['repos']})
+            if not updated['ok']:
+                return updated
+        with self._lock:
+            repos = _subscribed(models.load_config(self.data_dir))
+            if not repos:
+                return _error('no_enabled_repositories')
+            failures = {scope: result for scope, repo in repos.items()
+                        if not (result := self._init_branch(scope, repo))['ok']}
+            if failures:
+                return _error('repository_setup_failed', repos=failures)
+            imports = []
+            quarantine = models.load_quarantine(self.data_dir)
+            for scope, row, key in selections:
+                name, kind = row['name'], row.get('kind', 'skill')
+                if scope not in repos:
+                    imports.append(_error('scope_unavailable', scope=scope, name=name))
+                    continue
+                if kind == 'cli':
+                    recipe = row.get('recipe')
+                    result = (self._install_asset(scope, key, content=json.dumps(recipe, sort_keys=True) + '\n')
+                              if isinstance(recipe, dict) else _error('recipe_required'))
+                elif kind == 'rule':
+                    result = self._install_asset(scope, key, rule_sources[scope, key])
+                else:
+                    paths = self._initialization_sources(inventory, kind, row)
+                    unique = {entry.get('tree_hash') for entry in paths}
+                    if len(unique) == 1 and paths:
+                        result = self._install_asset(scope, key, Path(paths[0]['path']))
+                    else:
+                        result = _error('asset_missing' if not paths else 'choose_source')
+                if result['ok'] and kind == 'skill':
+                    quarantine.pop(name, None)
+                imports.append({'name': name, 'scope': scope, **result})
+            models.save_quarantine(quarantine, self.data_dir)
+        synced = self.sync_now(trigger='initialize')
+        preview = {'preview_id': plan['preview_id']} if isinstance(plan.get('preview_id'), str) else {}
+        return {**synced, 'ok': synced['ok'] and all(row['ok'] for row in imports), 'imports': imports, **preview}
+
+    def dedup_now(self, adopt_divergent=False):
+        with self._lock:
+            repos = _subscribed(models.load_config(self.data_dir))
+            if not repos:
+                return _error('no_enabled_repositories')
+            state = models.load_state(self.data_dir)
+            result = self._project(repos, adopt=adopt_divergent)
+            state['dedup'] = result
+            state['dedup_scopes'] = list(repos)
+            models.save_state(state, self.data_dir)
+            self._observed = self._fingerprint(repos)
+        self._notify()
+        return result
+
+    def create_skill(self, name, scope, content, files=None):
+        key = _asset_key('skill', name)
+        if not isinstance(content, str):
+            raise ValueError('Skill content must be text')
+        with self._lock:
+            if scope not in _subscribed(models.load_config(self.data_dir)):
+                return _error('scope_unavailable', scope=scope)
+            if any(key in self._assets(other) for other in models.SCOPES if other != scope):
+                return _error('skill_owned_by_other_scope')
+            result = self._install_asset(scope, key, content=content, files=files)
+        if result['ok']:
+            return {**result, 'sync': self.sync_now(trigger='create_skill')}
+        return result
+
+    def resolve_quarantine(self, name, action):
+        key = _asset_key('skill', name)
+        action = {'scope': action} if isinstance(action, str) else action
+        scope = action.get('scope', action.get('action'))
+        with self._lock:
+            quarantine = models.load_quarantine(self.data_dir)
+            record = quarantine.get(name)
+            if record is None:
+                return _error('unknown_quarantine')
+            if scope in ('ignore', 'dismiss'):
+                record['ignored'] = True
+                models.save_quarantine(quarantine, self.data_dir)
+                result = {'ok': True, 'ignored': True}
+            else:
+                if scope not in _subscribed(models.load_config(self.data_dir)):
+                    return _error('scope_unavailable', scope=scope)
+                paths = self._host_skills().get(name, [])
+                source = action.get('source_path')
+                if source:
+                    paths = [path for path in paths if str(path) == source]
+                if not paths:
+                    return _error('asset_missing')
+                if len(set(self._hashes({str(path): path for path in paths}).values())) != 1:
+                    return _error('choose_source', sources=[str(path) for path in paths])
+                result = self._install_asset(scope, key, paths[0])
+                if not result['ok']:
+                    return result
+                del quarantine[name]
+                models.save_quarantine(quarantine, self.data_dir)
+        if result.get('ignored'):
+            self._notify()
+            return result
+        return {**result, 'sync': self.sync_now(trigger='resolve_quarantine')}
+
+    def resolve_conflict(self, scope, asset, strategy):
+        folder, separator, name = asset.partition('/')
+        if not separator or folder not in _KINDS.values():
+            raise ValueError('Invalid capability asset')
+        _asset_name(name)
+        with self._lock:
+            if scope not in _subscribed(models.load_config(self.data_dir)):
+                return _error('scope_unavailable', scope=scope)
+            conflicts = models.load_conflicts(self.data_dir)
+            items = conflicts.get(scope, {})
+            record = items.get(asset)
+            if not record:
+                return _error('unknown_conflict')
+            if strategy in ('keep_local', 'local'):
+                backup = Path(record['backup_path']).resolve()
+                root = (self.root / 'conflicts' / scope / asset).resolve()
+                if backup.parent != root:
+                    return _error('unsafe_backup_path')
+                target = self._repo(scope) / asset
+                if record.get('local_deleted'):
+                    if target.exists() or target.is_symlink():
+                        self._preserve_for_replacement(target, scope)
+                else:
+                    source = backup / 'local' / asset
+                    metadata = json.loads((backup / 'conflict.json').read_text(encoding='utf-8'))
+                    with tempfile.TemporaryDirectory(prefix='resolution-', dir=self.root) as temp:
+                        restored = Path(temp) / name
+                        if source.is_dir():
+                            shutil.copytree(source, restored)
+                        else:
+                            shutil.copy2(source, restored)
+                        for path, mode in metadata.get('local_modes', {}).items():
+                            if mode != '120000':
+                                continue
+                            relative = Path(path).relative_to(asset)
+                            if '..' in relative.parts or not relative.parts:
+                                return _error('unsafe_backup_path')
+                            link = restored / relative
+                            destination = os.fsdecode(link.read_bytes())
+                            link.unlink()
+                            link.symlink_to(destination)
+                        result = self._install_asset(scope, asset, restored, replace=True)
+                        if not result['ok']:
+                            return result
+            elif strategy not in ('keep_remote', 'remote', 'dismiss'):
+                return _error('unknown_strategy')
+            del items[asset]
+            models.save_conflicts(conflicts, self.data_dir)
+        if strategy in ('keep_local', 'local'):
+            return {'ok': True, 'sync': self.sync_now(trigger='resolve_conflict')}
+        self._notify()
+        return {'ok': True}
+
+    def list_history(self, scope, limit=20):
+        with self._lock:
+            if scope not in _subscribed(models.load_config(self.data_dir)):
+                return []
+            return git_engine.list_history(self._repo(scope), limit=limit)
+
+    def rollback(self, scope, commit_sha):
+        with self._lock:
+            repos = _subscribed(models.load_config(self.data_dir))
+            if scope not in repos:
+                return _error('scope_unavailable', scope=scope)
+            result = git_engine.rollback_to_commit(
+                self._repo(scope), commit_sha=commit_sha, sync_branch=repos[scope]['branch'])
+        if result['ok'] and result.get('changed'):
+            return {**result, 'sync': self.sync_now(trigger='rollback')}
+        return result
+
+    def reconcile_clis(self, apply_changes=True):
+        with self._lock:
+            config = models.load_config(self.data_dir)
+            repos = _subscribed(config)
+            module = _optional_extras()
+            if not repos or module is None or not hasattr(module, 'check_cli_recipes'):
+                return _error('cli_reconciliation_unavailable')
+            state = models.load_state(self.data_dir)
+            idle = self.is_idle_fn() if apply_changes else False
+            result = self._reconcile_clis(module, repos, state, apply_changes=bool(idle), force_probe=True)
+            if apply_changes and not idle:
+                result = {**result, 'deferred': 'device_busy'}
+            state['clis'] = result
+            models.save_state(state, self.data_dir)
+        self._notify()
+        return result
+
+    def uninstall(self, restore_backup_dir=None):
+        with self._lock:
+            if restore_backup_dir is not None:
+                restore_backup_dir = Path(restore_backup_dir).resolve()
+                if restore_backup_dir.parent != (self.root / 'dedup-backups').resolve():
+                    return _error('invalid_backup_directory')
+            config = models.load_config(self.data_dir)
+            config['enabled'] = False
+            models.save_config(config, self.data_dir)
+            result = projector.uninstall_managed_projections(
+                managed_links=models.load_managed_links(self.data_dir), restore_backup_dir=restore_backup_dir)
+            models.save_managed_links(result['managed_links'], self.data_dir)
+            state = models.load_state(self.data_dir)
+            module = _optional_extras()
+            if module is not None and hasattr(module, 'uninstall_host_plugins'):
+                plugins = module.uninstall_host_plugins(self.home, managed_links=state.get('managed_plugins', {}))
+                state['managed_plugins'] = plugins['managed_links']
+                result['plugin_errors'] = plugins['errors']
+                result['rule_errors'] = module.uninstall_rule_blocks(self.home)['errors']
+            state['repos'] = {}
+            models.save_state(state, self.data_dir)
+            self._revision += 1
+            self._observed = None
+        self.stop()
+        self._notify()
+        return {'ok': not any(result.get(key) for key in ('errors', 'plugin_errors', 'rule_errors')), **result}
+
+
+def board_capability_sync(board):
+    """Attach one coordinator to a Board. Board owns start and stop."""
+    with _ATTACH_LOCK:
+        existing = getattr(board, 'capability_sync', None)
+        if isinstance(existing, CapabilitySyncService):
+            return existing
+
+        def is_idle():
+            from tatai.web.summary import build_service_activity
+            return build_service_activity(board).get('idle', False)
+
+        service = CapabilitySyncService(is_idle_fn=is_idle, on_change=getattr(board, 'notify_change', None))
+        board.capability_sync = service
+        return service

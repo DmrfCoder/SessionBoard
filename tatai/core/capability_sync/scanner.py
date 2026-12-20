@@ -1,0 +1,459 @@
+"""Read-only inventory and publication checks for Capability Sync."""
+
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+
+from tatai import identity
+from .models import HOST_SKILL_DIRS, SCOPES, capability_sync_root
+
+
+_IGNORED_NAMES = frozenset({'.git', '__pycache__', '.DS_Store', 'node_modules'})
+_MAX_FILE_BYTES = 10 * 1024 * 1024
+_MAX_FRONTMATTER_BYTES = 64 * 1024
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+_PEM = re.compile(r'-----BEGIN [A-Z0-9][A-Z0-9 -]*-----', re.IGNORECASE)
+_CREDENTIAL = re.compile(
+    r'''(?ix)
+    (?:\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@)
+    |(?:\b(?:gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}
+          |xox[baprs]-[a-z0-9-]{10,}|(?:AKIA|ASIA)[A-Z0-9]{16}|sk-[a-z0-9_-]{20,})
+          (?![a-z0-9_-]))
+    |(?:\beyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,})
+    |(?<![\w.-])(?:[a-z0-9_-]*[_-])?
+      (?:token|password|passwd|secret|api[_-]?key|access[_-]?key|private[_-]?key
+        |cookie|set-cookie|authorization|client[_-]?secret|session[_-]?(?:id|key)
+        |accessToken|refreshToken|authToken|apiToken|clientSecret|privateKey)
+      ["']?[ \t]*[:=][ \t]*["']?
+      (?![\s"'$\x60#<>[\]{},]|$)[^\s"',$\x60#<>[\]{}]+
+    '''
+)
+_LOCAL_PATH = re.compile(r'/Users/[^/\s"\'<>]+/')
+_INTERNAL_DOMAIN = re.compile(
+    r'(?<![\w-])(?:byted\.org|bytedance\.(?:net|com|cloud)|byteintl\.(?:net|com)'
+    r'|byteoversea\.(?:net|com)|ibytedapm\.com)(?![\w-]|\.[\w-])',
+    re.IGNORECASE,
+)
+_INTERNAL_NAME = re.compile(
+    r'(?<![\w-])(?:bytedcli|inf-cli|bits-cli|dora-cloud-device|slardar-app-cli'
+    r'|uggt(?:-reverse-platform)?|growthgt|pushsdk|push_android(?:_l3)?|bytedance-settings)'
+    r'(?![\w-])',
+    re.IGNORECASE,
+)
+_SCOPE_KEY = r'''(?:tower_sync_scope|"tower_sync_scope"|'tower_sync_scope')[ \t]*:'''
+_FRONTMATTER_SCOPE = re.compile(
+    _SCOPE_KEY + r'''[ \t]*(?:"(company|personal)"|'(company|personal)'|(company|personal))'''
+    r'(?:[ \t]+#.*)?[ \t]*'
+)
+_CREDENTIAL_FILENAMES = frozenset({
+    '.netrc', '.git-credentials', '.envrc', 'cookies', 'cookies.txt', 'cookies.json',
+    'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519',
+})
+_UPSTREAM_SKILLS = {
+    'bytedcli': 'bytedcli',
+    'slardar-app': 'slardar-app-cli',
+    'bytedance-push-query': 'bytedcli',
+    'bytedance-settings': 'bytedcli',
+}
+_COMPANY_CLIS = ('bytedcli', 'inf-cli', 'bits-cli', 'dora-cloud-device', 'slardar-app-cli', 'uggt')
+_COMMON_CLIS = (
+    *_COMPANY_CLIS, 'lark-cli', 'git', 'gh', 'brew', 'node', 'npm', 'pnpm',
+    'uv', 'python3', 'codex', 'claude', 'agy', 'trae',
+)
+_PLUGIN_ROOTS = {
+    'agents': ('.agents/plugins',),
+    'codex': ('.codex/plugins/local', '.codex/plugins/cache'),
+    'claude': ('.claude/plugins/local', '.claude/plugins/cache'),
+    'antigravity': ('.gemini/config/plugins', '.antigravity/extensions'),
+    'trae': ('.trae/plugins', '.trae/extensions'),
+    'cursor': ('.cursor/plugins', '.cursor/extensions'),
+}
+_RULE_PATHS = {
+    'agents': ('.agents/AGENTS.md',),
+    'codex': ('.codex/AGENTS.md', '.codex/AGENTS.override.md'),
+    'claude': ('.claude/CLAUDE.md',),
+    'antigravity': ('.gemini/GEMINI.md', '.gemini/config/GEMINI.md'),
+    'trae': ('.trae/rules/user_rules.md', '.trae/rules.md'),
+    'cursor': ('.cursor/rules', '.cursor/.cursorrules'),
+}
+_TOWER_PLUGINS = {identity.CODEX_PLUGIN, identity.CLAUDE_PLUGIN, identity.ANTIGRAVITY_PLUGIN}
+
+
+@contextmanager
+def _open_regular(path: Path, directory: int):
+    fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('unsupported_file_type')
+        yield stream, info
+
+
+def _walk_directory(path: Path, directory: int):
+    for name in sorted(os.listdir(directory)):
+        if name in _IGNORED_NAMES or name.endswith('.pyc'):
+            continue
+        yield from _walk_entry(path / name, directory)
+
+
+def _walk_entry(path: Path, parent: int):
+    info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+    yield path, parent, info
+    if stat.S_ISDIR(info.st_mode):
+        directory = os.open(path.name, _DIRECTORY_FLAGS, dir_fd=parent)
+        try:
+            yield from _walk_directory(path, directory)
+        finally:
+            os.close(directory)
+
+
+def _asset_entries(root: Path):
+    parent = os.open(root.parent, _DIRECTORY_FLAGS)
+    try:
+        yield from _walk_entry(root, parent)
+    finally:
+        os.close(parent)
+
+
+def _link_target(path: Path, directory: int, root: Path) -> str:
+    target = os.readlink(path.name, dir_fd=directory)
+    destination = path.parent / target
+    # Git stores the target verbatim. Absolute targets cannot move between devices.
+    if path == root or os.path.isabs(target) or not Path(os.path.normpath(destination)).is_relative_to(root):
+        raise ValueError('escaping_symlink')
+    try:
+        resolved = destination.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError('invalid_symlink') from exc
+    if not resolved.is_relative_to(root):
+        raise ValueError('escaping_symlink')
+    if path.parent.is_relative_to(resolved) or any(
+        part in _IGNORED_NAMES or part.endswith('.pyc') for part in resolved.relative_to(root).parts
+    ):
+        raise ValueError('invalid_symlink')
+    return target
+
+
+def normalize_tree_hash(root: Path) -> tuple[str, dict[str, str]]:
+    """Hash relative paths and contents, preserving Git's symlink and executable bits."""
+    root = root.parent.resolve() / root.name
+    records = []
+    for path, directory, info in _asset_entries(root):
+        if stat.S_ISDIR(info.st_mode):
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            target = _link_target(path, directory, root)
+            kind = 'symlink'
+            digest = hashlib.sha256(os.fsencode(target)).hexdigest()
+        elif stat.S_ISREG(info.st_mode):
+            with _open_regular(path, directory) as (stream, opened):
+                kind = 'executable' if opened.st_mode & stat.S_IXUSR else 'file'
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        else:
+            raise ValueError('unsupported_file_type')
+        records.append((path.relative_to(root).as_posix(), kind, digest))
+    records.sort()
+    manifest = json.dumps(records, separators=(',', ':')).encode('ascii')
+    return hashlib.sha256(manifest).hexdigest(), {name: digest for name, _, digest in records}
+
+
+def _repository_scope(name: str, path: Path, repos_root: Path) -> str | None:
+    try:
+        real = path.resolve()
+        repos = repos_root.parent.resolve() / repos_root.name
+    except (OSError, RuntimeError):
+        return None
+    if not real.is_relative_to(repos):
+        return None
+    parts = real.relative_to(repos).parts
+    if len(parts) == 3 and parts[0] in SCOPES and parts[1:] == ('skills', name):
+        return parts[0]
+    return None
+
+
+def _baseline_scopes(name: str, baseline: dict) -> set[str]:
+    keys = (name, f'skills/{name}')
+    assets = baseline.get('assets', baseline)
+    scopes = set()
+    if isinstance(assets, dict):
+        for key in keys:
+            record = assets.get(key)
+            scope = record.get('scope') if isinstance(record, dict) else record
+            if scope in SCOPES:
+                scopes.add(scope)
+    for scope in SCOPES:
+        repo = baseline.get(scope)
+        if isinstance(repo, dict):
+            entries = repo.get('assets', repo)
+            if isinstance(entries, dict) and any(entries.get(key) is not None for key in keys):
+                scopes.add(scope)
+    return scopes
+
+
+def _frontmatter_scope(source: Path) -> str | None:
+    try:
+        if source.is_symlink():
+            return None
+        document = source / 'SKILL.md' if source.is_dir() else source
+        directory = os.open(document.parent, _DIRECTORY_FLAGS)
+        try:
+            with _open_regular(document, directory) as (stream, _):
+                text = stream.read(_MAX_FRONTMATTER_BYTES).decode('utf-8-sig', errors='replace')
+        finally:
+            os.close(directory)
+    except (OSError, ValueError):
+        return None
+    lines = text.splitlines()
+    if not lines or lines[0].rstrip() != '---':
+        return None
+    declarations = []
+    for line in lines[1:]:
+        if line.rstrip() in ('---', '...'):
+            return declarations[0] if len(declarations) == 1 else None
+        if re.match(_SCOPE_KEY, line):
+            match = _FRONTMATTER_SCOPE.fullmatch(line)
+            declarations.append(next(value for value in match.groups() if value) if match else None)
+    return None
+
+
+def resolve_asset_scope(
+    name: str,
+    source_path: Path,
+    *,
+    baseline: dict,
+    repos_root: Path,
+    explicit_scope: str | None = None,
+) -> tuple[str | None, str]:
+    """Resolve established ownership before considering a declaration for a new asset."""
+    if not name or Path(name).name != name or name in ('.', '..'):
+        return None, 'unattributed'
+    canonical = _repository_scope(name, source_path, repos_root)
+    established = _baseline_scopes(name, baseline)
+    if canonical:
+        if not established or canonical in established:
+            return canonical, 'canonical_repo'
+        return None, 'unattributed'
+    if len(established) == 1:
+        return established.pop(), 'baseline'
+    if established:
+        return None, 'unattributed'
+    if explicit_scope in SCOPES:
+        return explicit_scope, 'explicit_scope'
+    declared = _frontmatter_scope(source_path)
+    if declared:
+        return declared, 'frontmatter'
+    return None, 'unattributed'
+
+
+def _credential_filename(name: str) -> bool:
+    name = name.lower()
+    return name in _CREDENTIAL_FILENAMES or name == '.env' or name.startswith('.env.') or name.endswith('.pem')
+
+
+def _company_marker(text: str) -> bool:
+    return bool(_INTERNAL_DOMAIN.search(text) or _INTERNAL_NAME.search(text))
+
+
+def _file_findings(path: Path, directory: int, size: int, scope: str) -> tuple[list[str], list[str]]:
+    if size > _MAX_FILE_BYTES:
+        return ['file_too_large'], []
+    with _open_regular(path, directory) as (stream, _):
+        content = stream.read(_MAX_FILE_BYTES + 1)
+    if len(content) > _MAX_FILE_BYTES:
+        return ['file_too_large'], []
+    encoding = 'utf-16' if content.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8'
+    text = content.decode(encoding, errors='replace')
+    blocked = []
+    if _PEM.search(text) or _CREDENTIAL.search(text):
+        blocked.append('credential_content')
+    if scope == 'personal' and _company_marker(text):
+        blocked.append('company_reference')
+    return blocked, ['hardcoded_home_path'] if _LOCAL_PATH.search(text) else []
+
+
+def run_safety_gate(
+    asset_root: Path, *, scope: str, deleted_count: int = 0, total_managed: int = 0
+) -> dict:
+    """Inspect an asset before publication. Findings omit matched text and symlink targets."""
+    if scope not in SCOPES:
+        raise ValueError('unknown capability scope')
+    blocked = []
+    warnings = []
+    mass_delete_blocked = deleted_count > 5 and deleted_count * 10 > total_managed * 3
+    if mass_delete_blocked:
+        blocked.append({'path': '.', 'reason': 'mass_delete'})
+    try:
+        root = asset_root.parent.resolve() / asset_root.name
+        for path, directory, info in _asset_entries(root):
+            relative = path.relative_to(root).as_posix()
+            reasons = []
+            if _credential_filename(path.name):
+                reasons.append('credential_file')
+            if scope == 'personal' and _company_marker(path.name):
+                reasons.append('company_reference')
+            if stat.S_ISLNK(info.st_mode):
+                try:
+                    _link_target(path, directory, root)
+                except ValueError as exc:
+                    reasons.append(str(exc))
+            elif stat.S_ISREG(info.st_mode):
+                found, notices = _file_findings(path, directory, info.st_size, scope)
+                reasons.extend(found)
+                warnings.extend({'path': relative, 'reason': reason} for reason in notices)
+            elif not stat.S_ISDIR(info.st_mode):
+                reasons.append('unsupported_file_type')
+            blocked.extend({'path': relative, 'reason': reason} for reason in dict.fromkeys(reasons))
+    except (OSError, RuntimeError, ValueError):
+        blocked.append({'path': '.', 'reason': 'unreadable_asset'})
+    return {
+        'ok': not blocked, 'blocked': blocked, 'warnings': warnings,
+        'mass_delete_blocked': mass_delete_blocked,
+    }
+
+
+def _upstream_cli(name: str) -> str | None:
+    if name.startswith('inf-'):
+        return 'inf-cli'
+    if name.startswith('lark-'):
+        return 'lark-cli'
+    return _UPSTREAM_SKILLS.get(name)
+
+
+def _children(directory: Path, home: Path) -> list[Path]:
+    try:
+        if not directory.resolve().is_relative_to(home):
+            return []
+        return sorted(directory.iterdir())
+    except (FileNotFoundError, NotADirectoryError, RuntimeError):
+        return []
+
+
+def _inventory_entry(path: Path, host: str, kind: str, home: Path, repos: Path) -> dict:
+    entry = {'name': path.name, 'host': host, 'path': str(path), 'kind': kind}
+    try:
+        entry['is_symlink'] = path.is_symlink()
+        if entry['is_symlink']:
+            entry['link_target'] = os.readlink(path)
+        real = path.resolve(strict=True)
+        entry['physical_path'] = str(real)
+        entry['scope'] = _repository_scope(path.name, real, repos) if kind == 'skill' else None
+        if not real.is_relative_to(home) and not entry['scope']:
+            entry['error'] = 'external_target'
+            return entry
+        info = real.stat()
+        entry['physical_id'] = (info.st_dev, info.st_ino)
+        entry['tree_hash'], _ = normalize_tree_hash(real)
+    except ValueError as exc:
+        entry['error'] = str(exc)
+    except (OSError, RuntimeError):
+        entry['error'] = 'unreadable_asset'
+    return entry
+
+
+def _plugin_paths(home: Path, roots: tuple[str, ...]):
+    for relative in roots:
+        location = home / relative
+        children = _children(location, home)
+        if location.name == 'cache':
+            children = [
+                plugin for market in children if not market.is_symlink()
+                for plugin in _children(market, home)
+            ]
+        for path in children:
+            if not path.name.startswith('.') and path.name not in _TOWER_PLUGINS:
+                if path.is_dir() or path.is_symlink():
+                    yield path
+
+
+def _skill_groups(skills_by_name: dict[str, list[dict]]) -> list[dict]:
+    duplicates = []
+    for name, entries in skills_by_name.items():
+        copies = {item['physical_id']: item for item in entries if 'physical_id' in item}
+        if len(copies) < 2 or len({item['host'] for item in entries}) < 2:
+            continue
+        hashes = [item.get('tree_hash') for item in copies.values()]
+        duplicates.append({
+            'name': name, 'entries': entries, 'physical_count': len(copies),
+            'identical': None not in hashes and len(set(hashes)) == 1,
+        })
+    return duplicates
+
+
+def _suggestion(entries: list[dict]) -> tuple[str, str]:
+    first = entries[0]
+    if first.get('upstream_cli'):
+        return 'upstream_cli', 'upstream_cli'
+    if any(item.get('scope') == 'company' for item in entries):
+        return 'company', 'canonical_repo'
+    if first['name'] in _COMPANY_CLIS or _upstream_cli(first['name']) or _company_marker(first['name']):
+        return 'company', 'company_reference'
+    physical_paths = {item['physical_path'] for item in entries if 'tree_hash' in item}
+    for path in sorted(physical_paths):
+        if first['kind'] == 'skill' and _frontmatter_scope(Path(path)) == 'company':
+            return 'company', 'frontmatter'
+        gate = run_safety_gate(Path(path), scope='personal')
+        if any(item['reason'] == 'company_reference' for item in gate['blocked']):
+            return 'company', 'company_reference'
+    return 'personal', 'initial_review'
+
+
+def _scan_skills(home: Path, repos: Path) -> tuple[list[dict], dict[str, list[dict]]]:
+    skills = []
+    skills_by_name = {}
+    for host, relative in HOST_SKILL_DIRS.items():
+        for path in _children(home / relative, home):
+            if path.name.startswith('.') or not (path.is_dir() or path.is_symlink()):
+                continue
+            entry = _inventory_entry(path, host, 'skill', home, repos)
+            entry['upstream_cli'] = _upstream_cli(path.name)
+            skills.append(entry)
+            skills_by_name.setdefault(path.name, []).append(entry)
+    return skills, skills_by_name
+
+
+def scan_duplicate_skills(home: Path, *, data_dir: Path | None = None) -> list[dict]:
+    """Find cross-host physical duplicates without scanning other assets."""
+    _, skills_by_name = _scan_skills(home.resolve(), capability_sync_root(data_dir) / 'repos')
+    return _skill_groups(skills_by_name)
+
+
+def scan_local_inventory(home: Path, *, data_dir: Path | None = None) -> dict:
+    """Read local capabilities and group first-run suggestions for manual review."""
+    home = home.resolve()
+    repos = capability_sync_root(data_dir) / 'repos'
+    skills, skills_by_name = _scan_skills(home, repos)
+    plugins = [
+        _inventory_entry(path, host, 'plugin', home, repos)
+        for host, roots in _PLUGIN_ROOTS.items()
+        for path in _plugin_paths(home, roots)
+    ]
+    rules = [
+        _inventory_entry(home / relative, host, 'rule', home, repos)
+        for host, names in _RULE_PATHS.items()
+        for relative in names
+        if (home / relative).is_file()
+    ]
+    cli_paths = os.pathsep.join(str(path) for path in (
+        home / '.local/bin', home / 'bin', home / '.npm-global/bin', *os.get_exec_path(),
+    ))
+    clis = []
+    for name in _COMMON_CLIS:
+        executable = shutil.which(name, path=cli_paths)
+        if executable:
+            clis.append({'name': name, 'path': executable, 'kind': 'cli'})
+    suggestions = {column: [] for column in ('upstream_cli', *SCOPES)}
+    for group in (*skills_by_name.values(), *([item] for item in plugins + rules + clis)):
+        column, reason = _suggestion(group)
+        suggestions[column].append({
+            'name': group[0]['name'], 'kind': group[0]['kind'], 'entries': group, 'reason': reason,
+        })
+    return {
+        'skills': skills, 'plugins': plugins, 'rules': rules, 'clis': clis,
+        'duplicate_groups': _skill_groups(skills_by_name), 'suggestions': suggestions,
+    }

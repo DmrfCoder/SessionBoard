@@ -160,11 +160,15 @@ def serve():
         log_maintenance.start()
         try:
             board.start_scheduler()
+            board.start_capability_sync()
             board.serve_forever(poll_interval=0.5)
         finally:
             log_maintenance.stop()
             try:
-                board.stop_scheduler()
+                try:
+                    board.stop_capability_sync()
+                finally:
+                    board.stop_scheduler()
             finally:
                 try:
                     updater.stop_background_loop()

@@ -829,6 +829,26 @@ class WhitelistTest(unittest.TestCase):
         for query in ('?', '?x=1', '?since=1', '?refresh=1'):
             self.assertEqual(decide(method, target + query, content_type, body_length), 400, target + query)
 
+    def test_capability_sync_reads(self):
+        base = '/api/capability-sync'
+        for endpoint in ('status', 'devices', 'assets', 'history'):
+            with self.subTest(endpoint=endpoint):
+                self.assertOnly('GET', f'{base}/{endpoint}')
+        self.assertEqual(decide('GET', f'{base}/history?scope=company&limit=20'), 200)
+        for target in ('status?a=1', 'devices?a=1', 'assets?a=1', 'history?a=1',
+                       'history?scope=other', 'history?limit=101'):
+            with self.subTest(target=target):
+                self.assertEqual(decide('GET', f'{base}/{target}'), 400)
+
+    def test_capability_sync_writes_not_forwarded(self):
+        base = '/api/capability-sync'
+        self.assertEqual(decide('PUT', f'{base}/config', 'application/json', 2), 403)
+        for endpoint in ('repos/probe', 'inventory/scan', 'initialize', 'sync', 'dedup',
+                         'skills/create', 'quarantine/resolve', 'conflicts/resolve',
+                         'cli/align', 'rollback', 'uninstall'):
+            with self.subTest(endpoint=endpoint):
+                self.assertEqual(decide('POST', f'{base}/{endpoint}', 'application/json', 2), 403)
+
     def test_row_get_summary(self):
         self.assertOnly('GET', '/api/summary')
         self.assertNoQuery('GET', '/api/summary')
@@ -836,6 +856,8 @@ class WhitelistTest(unittest.TestCase):
     def test_row_get_sessions(self):
         self.assertOnly('GET', '/api/sessions')
         self.assertNoQuery('GET', '/api/sessions')
+        self.assertEqual(decide('GET', '/api/sessions?detail=slim&group_id=group-1'
+                                '&source_kind=feishu_group&topic_limit=20&include_archived=false'), 200)
         self.assertEqual(decide('GET', '/api/sessions', body_length=1), 400)
 
     def test_row_get_session_search(self):
@@ -1223,6 +1245,10 @@ class WhitelistTest(unittest.TestCase):
         sched, run = '/api/schedules/' + routes.SCHED_ID, '/api/schedules/runs/' + routes.SRUN_ID
         j, k, m = 'json', 1024, 1024 * 1024
         self.assertEqual(table, [
+            ('GET', '/api/capability-sync/status', (), None, 0, None),
+            ('GET', '/api/capability-sync/devices', (), None, 0, None),
+            ('GET', '/api/capability-sync/assets', (), None, 0, None),
+            ('GET', '/api/capability-sync/history', ('limit', 'scope'), None, 0, None),
             ('GET', '/api/schedules', ('job_kind', 'root_run_id', 'session_id', 'status'), None, 0, None),
             ('GET', '/api/schedules/runs', ('limit',), None, 0, None),
             ('GET', sched, ('include_script', 'limit'), None, 0, None),
@@ -1236,7 +1262,8 @@ class WhitelistTest(unittest.TestCase):
             ('POST', sched + '/run-now', (), j, 4 * k, None),
             ('POST', run + '/cancel', (), j, 4 * k, None),
             ('GET', '/api/summary', (), None, 0, None),
-            ('GET', '/api/sessions', ('detail',), None, 0, None),
+            ('GET', '/api/sessions', ('detail', 'group_id', 'include_archived', 'source_kind', 'topic_limit'),
+             None, 0, None),
             ('GET', '/api/sessions/search', ('include_archived', 'limit', 'q'), None, 0, None),
             ('GET', '/api/events', (), None, 0, None),
             ('GET', '/api/models', (), None, 0, None), ('GET', '/api/projects', ('host',), None, 0, None),
@@ -1306,6 +1333,7 @@ class WhitelistTest(unittest.TestCase):
             ('POST', s + '/confirmation/resolve', (), j, k, None), ('POST', s + '/read', (), j, k, None),
             ('POST', s + '/archive', (), j, k, None), ('POST', s + '/pin', (), j, k, None),
             ('POST', s + '/title', (), j, k, None),
+            ('POST', s + '/topic', (), j, 4 * k, None),
             ('POST', s + '/team', (), j, 256 * k, None),
             ('POST', s + '/uploads', (), 'image', 8 * m, None),
             ('POST', '/api/drafts/' + u + '/uploads', (), 'image', 8 * m, None),
@@ -1314,6 +1342,7 @@ class WhitelistTest(unittest.TestCase):
             ('PUT', '/api/teams/catalog', (), j, 256 * k, None),
             ('PUT', s + '/confirmation', (), j, k, None),
             ('PUT', s + '/permission', (), j, k, None),
+            ('PUT', s + '/topic', (), j, 4 * k, None),
         ])
 
 

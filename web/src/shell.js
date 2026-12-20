@@ -42,6 +42,7 @@ import { connectionIndicator, isRecoveryBuffered } from './remote/status.js';
 import { mountStatusBar } from './remote/status-bar.js';
 import { ShellKeyStore } from './remote/store.js';
 import { createSettings } from './settings/index.js';
+import {createCapabilitySync} from './capability-sync/index.js';
 import {createSchedules} from './schedules/index.js';
 import {defaultFinalGate, renderFinalGateEditor} from './settings/final-gate.js';
 import {defaultResearchRoute, normalizeResearchRoute, renderResearchRouteEditor} from './settings/research-route.js';
@@ -141,7 +142,12 @@ if (!isShareRoute) {
 }
 
 const toast = createToast({document: doc});
+const isGuest = () => Boolean(isShareRoute || win.Tatai?.shareGuest?.active);
+const capabilitySync = createCapabilitySync({net, i18n, document: doc, isGuest,
+  isRemote: () => true, onNotify: toast.show});
 const settings = createSettings({
+  capabilitySync,
+  isGuest,
   onNotify: toast.show,
   net,
   i18n,
@@ -207,6 +213,7 @@ win.Tatai = {
   teamResearchRoute: {defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor},
   health,
   schedules,
+  capabilitySync,
   onboarding,
   quotaUsage: createQuotaUsage({net, document: doc}),
   tabBadge,
@@ -240,6 +247,7 @@ win.addEventListener('pagehide', (event) => {
     themes.dispose();
     health.destroy();
     schedules.destroy();
+    capabilitySync.destroy();
     onboarding.close();
     toast.dispose();
     if (pool) pool.dispose();

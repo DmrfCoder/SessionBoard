@@ -4061,6 +4061,158 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   border-inline-start-color: var(--status-err);
   background: color-mix(in srgb, var(--status-err) 5%, var(--bg-surface));
 }
+.cap-sync-dialog.cn-modal {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(1120px, calc(100% - 32px));
+  max-width: 100%;
+  max-height: min(90dvh, 920px);
+  padding: 0;
+  background: var(--bg-canvas);
+  overflow-wrap: anywhere;
+}
+.cap-sync-dialog:not([open]) { display: none }
+.cap-sync-dialog::backdrop { background: rgb(15 23 42 / 46%) }
+.cap-sync-dialog :is(button, input, textarea, select, [tabindex]):focus-visible {
+  outline: 2px solid var(--status-run);
+  outline-offset: 2px;
+}
+.cap-sync-tabs, .cap-sync-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px 10px;
+}
+.cap-sync-tabs {
+  flex: none;
+  padding: 8px 20px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.cap-sync-tabs [aria-pressed="true"] {
+  border-color: var(--status-run);
+  color: var(--status-run);
+  background: color-mix(in srgb, var(--status-run) 7%, var(--bg-surface));
+}
+.cap-sync-actions:empty, .cap-sync-feedback:empty { display: none }
+.cap-sync-dialog .cn-btn { min-height: 33px; white-space: normal }
+.cap-sync-body { min-width: 0; min-height: 0; overscroll-behavior: contain }
+.cap-sync-view, .cap-sync-card, .cap-sync-group, .cap-sync-form {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.cap-sync-card {
+  align-content: start;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: 12px;
+  padding: 15px;
+}
+.cap-sync-card :is(h3, h4, p) { margin: 0 }
+.cap-sync-card h3 { font-size: 14px }
+.cap-sync-card h4 { font-size: 13px; color: var(--text-secondary) }
+.cap-sync-packs, .cap-sync-suggestions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.cap-sync-group { align-content: start }
+.cap-sync-suggestions { grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start }
+.cap-sync-packs > .cap-sync-card { border-block-start: 2px solid var(--border-strong) }
+.cap-sync-pack-version {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px 12px;
+}
+.cap-sync-pack-version code {
+  font-size: 18px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+.cap-sync-muted { color: var(--text-secondary); font-size: 12px; margin: 0 }
+.cap-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 5px;
+  padding: 3px 7px;
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 650;
+}
+.cap-sync-pill:not([data-tone="neutral"])::before {
+  content: "";
+  background: currentColor;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.cap-sync-pill[data-tone="ok"] { color: var(--green-600) }
+.cap-sync-pill[data-tone="warn"] { color: var(--status-ask) }
+.cap-sync-pill[data-tone="error"], .cap-sync-feedback[data-tone="error"] { color: var(--status-err) }
+.cap-sync-table-wrap { overflow: auto; min-width: 0 }
+.cap-sync-table { width: 100%; min-width: 790px; border-collapse: collapse; font-size: 12px }
+.cap-sync-table :is(td, th) {
+  padding: 10px 8px;
+  text-align: start;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.cap-sync-table thead th { background: var(--bg-muted); color: var(--text-secondary) }
+.cap-sync-table tr[data-selected="true"] { background: var(--bg-selected) }
+.cap-sync-device {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--status-run);
+  text-align: start;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+.cap-sync-device:hover { text-decoration: underline }
+.cap-sync-drawer {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+  padding: 12px;
+  border-inline-start: 3px solid var(--status-run);
+  background: var(--bg-muted);
+}
+.cap-sync-list { display: grid; gap: 1px; padding: 0; margin: 0; list-style: none }
+.cap-sync-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  flex-wrap: wrap;
+  gap: 5px 10px;
+  padding-block: 8px;
+  border-block-start: 1px solid var(--border-subtle);
+  font-size: 12px;
+}
+.cap-sync-field, .cap-sync-check { display: flex; gap: 7px; font-size: 13px }
+.cap-sync-field { flex-direction: column }
+.cap-sync-check { align-items: center }
+.cap-sync-field :is(input, select, textarea) { max-width: 100%; min-width: 0 }
+.cap-sync-readonly, .cap-sync-confirm, .cap-sync-feedback {
+  margin: 0;
+  padding: 8px 20px;
+  font-size: 13px;
+}
+.cap-sync-readonly, .cap-sync-confirm { background: var(--bg-muted); border-inline-start: 3px solid var(--status-ask) }
+.cap-sync-confirm p { margin: 0 0 7px }
+.cap-sync-confirm button + button { margin-inline-start: 8px }
+.cap-sync-probe { display: grid; gap: 6px }
+@media (max-width: 640px) {
+  .cap-sync-dialog.cn-modal { width: calc(100% - 16px); max-height: 94dvh }
+  .cap-sync-body, .cap-sync-tabs, .cap-sync-dialog .cn-modal-header { padding-inline: 12px }
+  .cap-sync-packs, .cap-sync-suggestions { grid-template-columns: minmax(0, 1fr) }
+  .cap-sync-card { padding: 12px }
+}
 html[data-theme="peach-cat"] {
   --peach-ink: #3B2338;
   --peach-ink-soft: #6D4E67;
@@ -4937,7 +5089,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
 </style>
 </head>
 <body><main class="shell" id="shell">
-  <aside class="sidebar" id="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="5.5,6.6 18.5,6.6 16.3,11 7.7,11" fill="#38bdf8" fill-opacity="0.3"/><path d="M10 6.6L10.5 11M14 6.6L13.5 11" stroke-width="1.25"/><path d="M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8"/><circle cx="12" cy="2.4" r="1.2" fill="#56dcff" stroke="none"/></svg></span><div class="brand-title-wrap"><h1>Tower</h1><span id="connection" class="connection loading" title="看板服务连接中…">看板服务连接中…</span></div><button type="button" class="sidebar-icon-btn sidebar-collapse-btn" id="sidebar-collapse-btn" aria-label="收起会话列表" title="收起左侧会话列表（⌘\）" aria-expanded="true" aria-controls="sidebar"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11"/></svg></button><button type="button" class="sidebar-search-toggle" id="task-search-toggle" aria-label="搜索会话" aria-expanded="false" aria-controls="sidebar-search" title="搜索会话（⌘K 或 /）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg></button><button type="button" class="sidebar-icon-btn" id="open-schedules" aria-label="定时任务" title="定时任务" aria-haspopup="dialog" aria-controls="schedules-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="6.25"/><path d="M9 5.5V9l2.5 1.5"/></svg><span id="schedules-badge" hidden aria-hidden="true"></span></button><button type="button" class="sidebar-icon-btn sidebar-settings-btn" id="open-settings" aria-label="打开设置" title="打开 Tower 设置" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="2.5"/><path d="M14.7 11a1.2 1.2 0 0 0 .24 1.32l.04.04a1.45 1.45 0 1 1-2.05 2.05l-.04-.04a1.2 1.2 0 0 0-1.32-.24 1.2 1.2 0 0 0-.73 1.1v.12a1.45 1.45 0 1 1-2.9 0v-.06a1.2 1.2 0 0 0-.78-1.1 1.2 1.2 0 0 0-1.32.24l-.04.04a1.45 1.45 0 1 1-2.05-2.05l.04-.04a1.2 1.2 0 0 0 .24-1.32 1.2 1.2 0 0 0-1.1-.73h-.12a1.45 1.45 0 1 1 0-2.9h.06a1.2 1.2 0 0 0 1.1-.78 1.2 1.2 0 0 0-.24-1.32l-.04-.04a1.45 1.45 0 1 1 2.05-2.05l.04.04a1.2 1.2 0 0 0 1.32.24h.06a1.2 1.2 0 0 0 .73-1.1v-.12a1.45 1.45 0 1 1 2.9 0v.06a1.2 1.2 0 0 0 .73 1.1 1.2 1.2 0 0 0 1.32-.24l.04-.04a1.45 1.45 0 1 1 2.05 2.05l-.04.04a1.2 1.2 0 0 0-.24 1.32v.06a1.2 1.2 0 0 0 1.1.73h.12a1.45 1.45 0 1 1 0 2.9h-.06a1.2 1.2 0 0 0-1.1.73z"/></svg><span class="console-count-pill settings-icon-badge" id="settings-pairing-badge" hidden>0</span></button><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="computer-switcher-slot" id="computer-switcher-slot" hidden></div><div class="counts" hidden><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span></div></div><div class="sidebar-search" id="sidebar-search" hidden><div class="sidebar-search-field"><svg class="sidebar-search-icon" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg><input type="search" id="task-search" autocomplete="off" spellcheck="false" placeholder="搜索标题、消息内容、项目或 ID（/）" aria-label="搜索会话"><kbd class="sidebar-search-kbd" aria-hidden="true">⌘K</kbd><button type="button" id="task-search-clear" class="sidebar-search-clear" aria-label="清空搜索" hidden>×</button></div><button type="button" id="task-search-cancel" class="sidebar-search-cancel">取消</button></div><div class="listlabel"><span id="list-label" class="sr-only">最近任务</span><div class="view-bar"><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">按项目</button><button type="button" data-mode="group" id="list-mode-group" title="按群组和话题排列，快速切换群内话题会话">按群</button></div><div class="host-filters-slot" id="host-filters-slot" hidden></div></div><div class="quick-utils" id="list-quick-utils"></div></div>
+  <aside class="sidebar" id="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="5.5,6.6 18.5,6.6 16.3,11 7.7,11" fill="#38bdf8" fill-opacity="0.3"/><path d="M10 6.6L10.5 11M14 6.6L13.5 11" stroke-width="1.25"/><path d="M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8"/><circle cx="12" cy="2.4" r="1.2" fill="#56dcff" stroke="none"/></svg></span><div class="brand-title-wrap"><h1>Tower</h1><span id="connection" class="connection loading" title="看板服务连接中…">看板服务连接中…</span></div><button type="button" class="sidebar-icon-btn sidebar-collapse-btn" id="sidebar-collapse-btn" aria-label="收起会话列表" title="收起左侧会话列表（⌘\）" aria-expanded="true" aria-controls="sidebar"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11"/></svg></button><button type="button" class="sidebar-search-toggle" id="task-search-toggle" aria-label="搜索会话" aria-expanded="false" aria-controls="sidebar-search" title="搜索会话（⌘K 或 /）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg></button><button type="button" class="sidebar-icon-btn" id="open-schedules" aria-label="定时任务" title="定时任务" aria-haspopup="dialog" aria-controls="schedules-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="6.25"/><path d="M9 5.5V9l2.5 1.5"/></svg><span id="schedules-badge" hidden aria-hidden="true"></span></button><button type="button" class="sidebar-icon-btn" id="open-capability-sync" aria-label="能力同步" title="能力同步" aria-haspopup="dialog" aria-controls="capability-sync-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h11m-3-3 3 3-3 3M15 12H4m3-3-3 3 3 3"/></svg><span class="console-count-pill settings-icon-badge" id="capability-sync-badge" hidden aria-hidden="true"></span></button><button type="button" class="sidebar-icon-btn sidebar-settings-btn" id="open-settings" aria-label="打开设置" title="打开 Tower 设置" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="2.5"/><path d="M14.7 11a1.2 1.2 0 0 0 .24 1.32l.04.04a1.45 1.45 0 1 1-2.05 2.05l-.04-.04a1.2 1.2 0 0 0-1.32-.24 1.2 1.2 0 0 0-.73 1.1v.12a1.45 1.45 0 1 1-2.9 0v-.06a1.2 1.2 0 0 0-.78-1.1 1.2 1.2 0 0 0-1.32.24l-.04.04a1.45 1.45 0 1 1-2.05-2.05l.04-.04a1.2 1.2 0 0 0 .24-1.32 1.2 1.2 0 0 0-1.1-.73h-.12a1.45 1.45 0 1 1 0-2.9h.06a1.2 1.2 0 0 0 1.1-.78 1.2 1.2 0 0 0-.24-1.32l-.04-.04a1.45 1.45 0 1 1 2.05-2.05l.04.04a1.2 1.2 0 0 0 1.32.24h.06a1.2 1.2 0 0 0 .73-1.1v-.12a1.45 1.45 0 1 1 2.9 0v.06a1.2 1.2 0 0 0 .73 1.1 1.2 1.2 0 0 0 1.32-.24l.04-.04a1.45 1.45 0 1 1 2.05 2.05l-.04.04a1.2 1.2 0 0 0-.24 1.32v.06a1.2 1.2 0 0 0 1.1.73h.12a1.45 1.45 0 1 1 0 2.9h-.06a1.2 1.2 0 0 0-1.1.73z"/></svg><span class="console-count-pill settings-icon-badge" id="settings-pairing-badge" hidden>0</span></button><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="computer-switcher-slot" id="computer-switcher-slot" hidden></div><div class="counts" hidden><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span></div></div><div class="sidebar-search" id="sidebar-search" hidden><div class="sidebar-search-field"><svg class="sidebar-search-icon" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg><input type="search" id="task-search" autocomplete="off" spellcheck="false" placeholder="搜索标题、消息内容、项目或 ID（/）" aria-label="搜索会话"><kbd class="sidebar-search-kbd" aria-hidden="true">⌘K</kbd><button type="button" id="task-search-clear" class="sidebar-search-clear" aria-label="清空搜索" hidden>×</button></div><button type="button" id="task-search-cancel" class="sidebar-search-cancel">取消</button></div><div class="listlabel"><span id="list-label" class="sr-only">最近任务</span><div class="view-bar"><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">按项目</button><button type="button" data-mode="group" id="list-mode-group" title="按群组和话题排列，快速切换群内话题会话">按群</button></div><div class="host-filters-slot" id="host-filters-slot" hidden></div></div><div class="quick-utils" id="list-quick-utils"></div></div>
     <section id="draft-dock" class="draft-dock" aria-label="新建会话草稿" hidden></section>
     <nav id="list" class="task-list"><div class="sidebar-empty">正在读取任务…</div></nav>
     <section id="integrator-dock" class="integrator-dock" aria-labelledby="integrator-dock-title" hidden>
@@ -7317,9 +7469,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
                       cursor.continue();
                       return;
                     }
-                    let count = seen.length;
+                    let count2 = seen.length;
                     let total = seen.reduce((sum, item) => sum + item.size, 0);
-                    if (count <= maxEntries && total <= maxBytes) return;
+                    if (count2 <= maxEntries && total <= maxBytes) return;
                     seen.sort((a, b) => {
                       if (a.savedAt !== b.savedAt) return a.savedAt - b.savedAt;
                       if (a.key === path) return 1;
@@ -7327,10 +7479,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
                       return 0;
                     });
                     for (const item of seen) {
-                      if (count <= maxEntries && total <= maxBytes) break;
+                      if (count2 <= maxEntries && total <= maxBytes) break;
                       if (item.key === path) continue;
                       store.delete(item.key);
-                      count--;
+                      count2--;
                       total -= item.size;
                     }
                   };
@@ -7378,8 +7530,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       __privateSet(this, _timers, timers);
       __privateSet(this, _limits, { maxEntries, maxBytes, idleMs });
       if (observe && document2 && typeof globalThis.MutationObserver === "function") {
-        __privateSet(this, _observer, new globalThis.MutationObserver((records) => {
-          if (records.some((r) => r.removedNodes.length)) this.scheduleSweep();
+        __privateSet(this, _observer, new globalThis.MutationObserver((records2) => {
+          if (records2.some((r) => r.removedNodes.length)) this.scheduleSweep();
         }));
         const root = document2.documentElement ?? document2.body;
         if (root) __privateGet(this, _observer).observe(root, { childList: true, subtree: true });
@@ -7482,14 +7634,14 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         if (referenced.has(entry.url)) entry.unreferencedSince = null;
         else entry.unreferencedSince ?? (entry.unreferencedSince = now);
       }
-      let count = ready.length, bytes = ready.reduce((sum, [, e]) => sum + e.size, 0);
+      let count2 = ready.length, bytes = ready.reduce((sum, [, e]) => sum + e.size, 0);
       for (const [path, entry] of ready) {
         if (entry.unreferencedSince === null) continue;
-        const over = count > __privateGet(this, _limits).maxEntries || bytes > __privateGet(this, _limits).maxBytes;
+        const over = count2 > __privateGet(this, _limits).maxEntries || bytes > __privateGet(this, _limits).maxBytes;
         if (!over && now - entry.unreferencedSince < __privateGet(this, _limits).idleMs) continue;
         __privateGet(this, _URL).revokeObjectURL(entry.url);
         __privateGet(this, _entries).delete(path);
-        count--;
+        count2--;
         bytes -= entry.size;
       }
     }
@@ -10604,8 +10756,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       );
       if (catEntries.length) {
         const pills = el(doc2, "div", { className: "cn-pill-row" });
-        for (const [cat, count] of catEntries) {
-          pills.append(badge(doc2, `${FAILURE_CATEGORY_LABELS[cat] || cat} ×${count}`, "warn"));
+        for (const [cat, count2] of catEntries) {
+          pills.append(badge(doc2, `${FAILURE_CATEGORY_LABELS[cat] || cat} ×${count2}`, "warn"));
         }
         card.append(pills);
       }
@@ -12564,7 +12716,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       ["缓存读", row.cacheReadTokens],
       ["缓存写", row.cacheWriteTokens],
       ["输出", row.outputTokens]
-    ].map(([label, count]) => label + " " + number.format(count || 0)).join(" · ");
+    ].map(([label, count2]) => label + " " + number.format(count2 || 0)).join(" · ");
   }
   function createQuotaUsage({ net: net2, document: doc2 }) {
     let host = "codex";
@@ -12729,9 +12881,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         return;
       }
       const active = doc2.activeElement?.dataset?.quotaModel;
-      const rows = [...models].sort((a, b) => b[metric] - a[metric]);
-      const choices = [{ id: "all", label: rows.length ? "全部模型 100%" : "全部模型" }];
-      for (const row of rows) choices.push({ id: row.id, label: row.label + " " + percent(shareOf(row)) });
+      const rows2 = [...models].sort((a, b) => b[metric] - a[metric]);
+      const choices = [{ id: "all", label: rows2.length ? "全部模型 100%" : "全部模型" }];
+      for (const row of rows2) choices.push({ id: row.id, label: row.label + " " + percent(shareOf(row)) });
       if (!choices.some((choice) => choice.id === model)) choices.push({ id: model, label: modelLabel(model) });
       const nodes = choices.map((choice) => button(choice.label, () => selectModel(choice.id), {
         dataset: { quotaModel: choice.id },
@@ -12875,14 +13027,14 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         return;
       }
       const label = byProject ? "项目" : "会话";
-      const rows = [...byProject ? projects : data.sessions].sort((a, b) => b[metric] - a[metric]);
+      const rows2 = [...byProject ? projects : data.sessions].sort((a, b) => b[metric] - a[metric]);
       const list = el(
         doc2,
         "ol",
         { className: "quota-usage-ranking", attrs: { "aria-label": label + "消耗排名" } },
-        rows.slice(0, expanded ? void 0 : INITIAL_ROWS).map((row, index) => byProject ? projectRow(row, index) : rankRow(row, index))
+        rows2.slice(0, expanded ? void 0 : INITIAL_ROWS).map((row, index) => byProject ? projectRow(row, index) : rankRow(row, index))
       );
-      const more = !expanded && rows.length > INITIAL_ROWS ? button("展开全部 " + number.format(rows.length) + " 个" + label, () => {
+      const more = !expanded && rows2.length > INITIAL_ROWS ? button("展开全部 " + number.format(rows2.length) + " 个" + label, () => {
         expanded = true;
         render();
         const firstNew = get("quota-usage-results").querySelector(".quota-usage-ranking > li:nth-child(31) button");
@@ -13413,8 +13565,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     const [, g1b, g1d, g2b, g2d] = VERSION_M[version];
     const totalData = g1b * g1d + g2b * g2d;
     const bits = [];
-    const pushBits = (val, count) => {
-      for (let i = count - 1; i >= 0; i--) bits.push(val >>> i & 1);
+    const pushBits = (val, count2) => {
+      for (let i = count2 - 1; i >= 0; i--) bits.push(val >>> i & 1);
     };
     pushBits(4, 4);
     pushBits(bytes.length, version < 10 ? 8 : 16);
@@ -14276,7 +14428,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     function renderStep3() {
       const translocated = health2?.allow_hook_registration === false;
       const pendingTargets = HOST_ORDER.filter((h) => selectedHosts.has(h) && !health2?.hosts?.[h]?.hooks?.configured);
-      const rows = el(doc2, "div", { className: "cn-list" });
+      const rows2 = el(doc2, "div", { className: "cn-list" });
       for (const h of HOST_ORDER) {
         const info = health2?.hosts?.[h] || { host: h, display_name: HOST_DISPLAY_NAMES[h], installed: false, hooks: {} };
         const configured = Boolean(info.hooks?.configured);
@@ -14320,7 +14472,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           })
         ) : null;
         const traeHint = h === "trae" && info.installed ? el(doc2, "div", { className: "cn-field-hint", text: "一键配置全局用户级观测钩子，对所有 TRAE 项目生效（无需填写路径）。" }) : null;
-        rows.append(
+        rows2.append(
           el(
             doc2,
             "div",
@@ -14376,7 +14528,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         el(doc2, "h3", { className: "cn-section-title", text: "第 3 步：选择端并安装插件与观测钩子" }),
         el(doc2, "p", { className: "cn-muted", text: "勾选要接入的宿主与 App / CLI 子端；Codex 与 Claude 的插件在底层与对应 CLI 共用目录，下方可控制看板启用哪些端。点击主按钮会自动完成安装并进入下一步。" }),
         translocated ? noticeBox(doc2, health2.app_location?.warning || "请先将应用移入“应用程序”文件夹后再安装宿主插件", "error") : null,
-        rows,
+        rows2,
         el(
           doc2,
           "div",
@@ -15011,6 +15163,1050 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       bindHooks,
       isOpen: () => isOpen,
       currentStep: () => step
+    };
+  }
+
+  // web/src/capability-sync/render.js
+  var SCOPES = ["company", "personal"];
+  var TABS = { overview: "多机总览", assets: "资产与去重", setup: "仓库与设置" };
+  var SCOPE_LABELS = { company: "公司工作包", personal: "个人通用包", upstream_cli: "上游托管" };
+  var SWITCHES = {
+    enabled: "启用能力同步",
+    auto_sync: "全自动同步",
+    cli_auto_align: "CLI 自动对齐",
+    global_rules_enabled: "全局规则同步"
+  };
+  var UNAVAILABLE = "未接入 / 不可见";
+  var READ_ONLY = "远程只读。请在对应电脑本机执行操作。";
+  var KINDS = { skill: "Skill", plugin: "宿主插件", cli: "CLI 配方", rule: "全局规则" };
+  var GROUPS = { skills: "skill", plugins: "plugin", clis: "cli", rules: "rule" };
+  var QUARANTINE_REASONS = {
+    unattributed: "未标注归属仓库，请选择归公司仓或个人仓",
+    divergent_sources: "多个宿主目录内容不一致，请先确认版本",
+    scope_unavailable: "所属仓库尚未在本机启用",
+    canonical_removed: "远端已删除该项，请确认重新纳管或忽略",
+    safety_gate: "未通过同步安全门禁"
+  };
+  var BOUNDARIES = {
+    session_start: "启动会话时加载",
+    current_session: "当前会话加载",
+    session_start_or_manual_reload: "启动会话或手动刷新时加载",
+    unknown: "待验证",
+    new_session: "新会话生效",
+    reload: "刷新后生效",
+    explicit_refresh: "刷新后生效",
+    explicit_catalog_refresh: "技能列表显式刷新后更新",
+    restart: "重启宿主后生效",
+    next_turn: "下一轮生效",
+    every_turn: "每轮重新读取",
+    new_session_recommended: "建议新开会话验证",
+    hot_reload: "自动加载"
+  };
+  var HEALTH = {
+    ok: ["健康", "ok"],
+    healthy: ["健康", "ok"],
+    aligned: ["已对齐", "ok"],
+    synced: ["已同步", "ok"],
+    ready: ["健康", "ok"],
+    auth_required: ["需要登录", "warn"],
+    pending: ["待处理", "warn"],
+    outdated: ["待升级", "warn"],
+    missing: ["未安装", "warn"],
+    failed: ["失败", "error"],
+    blocked: ["已拦截", "error"],
+    error: ["异常", "error"],
+    unavailable: [UNAVAILABLE, "neutral"]
+  };
+  var rows = (value) => Array.isArray(value) ? value : [];
+  var records = (value) => Array.isArray(value) ? value : value && typeof value === "object" ? Object.values(value) : [];
+  var display = (value) => typeof value === "string" || typeof value === "number" ? value : "—";
+  var count = (value) => Math.max(0, Number(Array.isArray(value) ? value.length : value) || 0);
+  var time = (value) => formatTimestamp(typeof value === "string" && /T/.test(value) ? Date.parse(value) : value);
+  var shortVersion = (value) => typeof value === "string" ? value.slice(0, 12) : "—";
+  var visibleRepo = (repo) => repo?.available === true || repo?.available == null && repo?.status === "available";
+  function scopeVisible(state, scope) {
+    return !SCOPES.includes(scope) || visibleRepo(state.repos?.[scope]);
+  }
+  function renderView({ document: doc2, i18n: i18n2, readonly, busy, action }) {
+    const t = (key, fallback) => tr(i18n2, `capabilitySync.${key}`, void 0, fallback);
+    const node = (tag, opts, ...children) => el(doc2, tag, opts, ...children);
+    const p = (text, className = "cap-sync-muted") => node("p", { text, className });
+    const actions = (...children) => node("div", { className: "cap-sync-actions" }, ...children);
+    const card = (title, ...children) => node(
+      "section",
+      { className: "cap-sync-card" },
+      node("h3", { text: title }),
+      ...children
+    );
+    const button = (text, click, { write = true, disabled = false, ...opts } = {}) => node("button", {
+      type: "button",
+      className: "cn-btn cn-btn-secondary",
+      text,
+      disabled: disabled || write && (readonly || busy),
+      on: { click },
+      ...opts
+    });
+    const command = (text, path, data, options) => button(text, () => action(path, data), options);
+    const pill = (text, tone = "neutral") => node("span", {
+      className: "cap-sync-pill",
+      dataset: { tone },
+      text
+    });
+    const health2 = (value) => {
+      const [label, tone] = Object.hasOwn(HEALTH, value) ? HEALTH[value] : [display(value || "待体检"), "neutral"];
+      return pill(label, tone);
+    };
+    const list = (items, empty, renderItem) => items.length ? node("ul", { className: "cap-sync-list" }, ...items.map(renderItem)) : p(empty);
+    const item = (name, detail, ...controls) => node(
+      "li",
+      { className: "cap-sync-item" },
+      node("div", {}, node("strong", { text: name }), detail),
+      ...controls
+    );
+    const field = (label, control, labelClass) => node(
+      "label",
+      { className: "cap-sync-field" },
+      node("span", { text: label, className: labelClass }),
+      control
+    );
+    const fieldOpts = { disabled: readonly || busy, className: "cn-input" };
+    const check = (label, value, change) => node(
+      "label",
+      { className: "cap-sync-check" },
+      node("input", {
+        type: "checkbox",
+        checked: value === true,
+        disabled: readonly || busy,
+        on: { change: (event) => change(event.target.checked) }
+      }),
+      node("span", { text: label })
+    );
+    const select = (options, value, change) => {
+      const control = node(
+        "select",
+        { ...fieldOpts, on: { change: (event) => change(event.target.value) } },
+        ...options.map(([key, label, disabled]) => node("option", { value: key, text: label, disabled }))
+      );
+      control.value = value;
+      return control;
+    };
+    return { t, node, p, actions, card, button, command, pill, health: health2, list, item, field, fieldOpts, check, select };
+  }
+  function renderCapabilitySync(tab, state, ui) {
+    const view = renderView(ui);
+    if (tab === "assets") return renderAssets(state, ui, view);
+    if (tab === "setup") return renderSetup(state, ui, view);
+    return renderOverview(state, ui, view);
+  }
+  function syncedVersion(record) {
+    if (!visibleRepo(record)) return UNAVAILABLE;
+    const files = record.files_synced;
+    if (typeof files === "string") return shortVersion(files);
+    if (files && typeof files === "object" && files.version) return shortVersion(files.version);
+    return files === true ? shortVersion(record.version || record.commit) : "待同步";
+  }
+  function boundaryLines(matrix) {
+    return Object.entries(matrix || {}).flatMap(([host, info]) => {
+      const boundaries = typeof info === "string" || info?.boundary ? [["skill", info]] : Object.entries(info || {});
+      return boundaries.map(([kind, value]) => {
+        if (kind === "skill_symlink_dedup" || !value || !value.boundary && typeof value !== "string") return "";
+        const boundary = value.boundary || value;
+        const label = Object.hasOwn(BOUNDARIES, boundary) ? BOUNDARIES[boundary] : boundary;
+        const hostName = Object.hasOwn(HOST_DISPLAY_NAMES, host) ? HOST_DISPLAY_NAMES[host] : host;
+        const kindName = kind === "global_rules" ? KINDS.rule : Object.hasOwn(KINDS, kind) ? KINDS[kind] : kind;
+        const evidence = { measured: "实测", official_docs: "官方文档" }[value.evidence];
+        const caveat = value.current_conversation === "unverified" ? " · 当前对话待验证" : "";
+        return `${hostName} ${kindName} · ${label}${evidence ? `（${evidence}）` : ""}${caveat}`;
+      }).filter(Boolean);
+    });
+  }
+  function renderOverview(state, ui, v) {
+    const { node, p, card, command, pill, button, list, item } = v;
+    const packs = SCOPES.map((scope) => {
+      const repo = state.repos?.[scope];
+      if (!visibleRepo(repo)) {
+        const canSync = state.config?.enabled && state.config.repos?.[scope]?.enabled;
+        return card(
+          SCOPE_LABELS[scope],
+          pill(UNAVAILABLE),
+          canSync ? command("立即同步", "sync", { scope }) : null
+        );
+      }
+      const synced = syncedVersion(repo);
+      return card(
+        SCOPE_LABELS[scope],
+        node(
+          "div",
+          { className: "cap-sync-pack-version" },
+          node("code", { text: shortVersion(repo.latest_version || repo.version || repo.commit) }),
+          pill(
+            !state.config?.enabled ? "插件已停用" : state.config.auto_sync ? "全自动同步" : "手动同步",
+            state.config?.enabled && state.config.auto_sync ? "ok" : "neutral"
+          )
+        ),
+        p(`文件已同步 ${synced} · ${time(repo.synced_at)}`),
+        node(
+          "div",
+          { className: "cap-sync-actions" },
+          count(repo.pending_publish) ? pill(`待发布 ${count(repo.pending_publish)}`, "warn") : null,
+          count(repo.blocked) ? pill(`门禁拦截 ${count(repo.blocked)}`, "error") : null
+        ),
+        command("立即同步", "sync", { scope }, { disabled: state.config?.enabled === false })
+      );
+    });
+    const visibleScopes = SCOPES.filter((scope) => scopeVisible(state, scope));
+    const devices = visibleScopes.length ? rows(state.devices).filter((device) => visibleScopes.some((scope) => visibleRepo(device.repos?.[scope]))) : [];
+    const selected = devices.find((device) => device.device_id === ui.selectedDevice);
+    const headers = [
+      "电脑 / 架构",
+      "公司包 · 文件已同步",
+      "个人包 · 文件已同步",
+      "Skill 与插件对齐",
+      "CLI 自动体检",
+      "宿主生效边界",
+      "最近心跳"
+    ];
+    const assetRows = (data, fields = Object.keys(GROUPS)) => fields.flatMap((field) => rows(data?.[field]).filter((asset) => scopeVisible(state, asset.scope)).map((asset) => ({ ...asset, kind: GROUPS[field] })));
+    const healthSummary = (assets, empty) => {
+      if (!assets.length) return p(empty);
+      const healthy = assets.filter((asset) => Object.hasOwn(HEALTH, asset.status) && HEALTH[asset.status][1] === "ok").length;
+      const errors = assets.filter((asset) => Object.hasOwn(HEALTH, asset.status) && HEALTH[asset.status][1] === "error").length;
+      return pill(
+        `${healthy}/${assets.length}${errors ? ` · ${errors} 项异常` : ""}`,
+        errors ? "error" : healthy === assets.length ? "ok" : "warn"
+      );
+    };
+    const cell = (content) => node("td", {}, content);
+    const reports = (device) => visibleScopes.map((scope) => device.repos?.[scope]).filter(visibleRepo);
+    const deviceAssets = (device, fields) => {
+      const direct = assetRows(device, fields);
+      if (direct.length) return direct;
+      return reports(device).flatMap((repo) => assetRows(repo, fields));
+    };
+    const deviceBoundaries = (device) => [.../* @__PURE__ */ new Set([
+      ...boundaryLines(device.host_reload_boundary),
+      ...reports(device).flatMap((repo) => boundaryLines(repo.host_reload_boundary))
+    ])];
+    const hubSummary = (device) => {
+      const assets = deviceAssets(device, ["skills", "plugins"]);
+      if (assets.length) return healthSummary(assets, "待上报");
+      const snapshots = reports(device);
+      const skills = snapshots.reduce((total, repo) => total + count(repo.skills_count), 0);
+      const plugins = snapshots.reduce((total, repo) => total + count(repo.plugins_count), 0);
+      const projection = snapshots.every((repo) => repo.projection_ok === true);
+      return skills || plugins ? pill(`${skills} Skill · ${plugins} 插件`, projection ? "ok" : "warn") : p("待上报");
+    };
+    const cliSummary = (device) => {
+      const assets = deviceAssets(device, ["clis"]);
+      if (assets.length) return healthSummary(assets, "待体检");
+      const statuses = {};
+      for (const repo of reports(device)) {
+        for (const [key, value] of Object.entries(repo.cli_health || {})) {
+          if (Object.hasOwn(HEALTH, key)) statuses[key] = (statuses[key] || 0) + count(value);
+        }
+      }
+      const pills = Object.entries(statuses).map(([key, total]) => pill(`${HEALTH[key][0]} ${total}`, HEALTH[key][1]));
+      return pills.length ? pills : p("待体检");
+    };
+    const compactBoundary = (device) => {
+      const lines = deviceBoundaries(device);
+      return lines.length ? lines.slice(0, 4).map((line) => p(line)) : p("待验证");
+    };
+    const matrix = devices.length ? node(
+      "div",
+      { className: "cap-sync-table-wrap", attrs: { tabindex: "0", "aria-label": "多电脑同步矩阵" } },
+      node(
+        "table",
+        { className: "cap-sync-table", attrs: { "aria-label": "多电脑同步矩阵" } },
+        node("thead", {}, node("tr", {}, ...headers.map((text) => node("th", { text, attrs: { scope: "col" } })))),
+        node("tbody", {}, ...devices.map((device) => node(
+          "tr",
+          { dataset: { selected: selected === device } },
+          node(
+            "th",
+            { attrs: { scope: "row" } },
+            button(
+              display(device.device_name || device.name || device.device_id),
+              () => ui.selectDevice(device.device_id),
+              { write: false, className: "cap-sync-device", attrs: { "aria-expanded": selected === device } }
+            ),
+            p(display(device.arch || device.architecture))
+          ),
+          ...SCOPES.map((scope) => cell(scopeVisible(state, scope) ? syncedVersion(device.repos?.[scope]) : UNAVAILABLE)),
+          cell(hubSummary(device)),
+          cell(cliSummary(device)),
+          cell(compactBoundary(device)),
+          cell(time(device.heartbeat_at || device.last_seen_at || device.timestamp))
+        )))
+      )
+    ) : p("暂无可见电脑的同步状态");
+    const drawer = selected ? node(
+      "aside",
+      { className: "cap-sync-drawer", attrs: { "aria-label": "单机详情" } },
+      node(
+        "div",
+        { className: "cap-sync-actions" },
+        node("h3", { text: `${display(selected.device_name || selected.name || selected.device_id)} · 单机详情` }),
+        button("关闭详情", () => ui.selectDevice(null), { write: false })
+      ),
+      node("h4", { text: "宿主生效边界" }),
+      ...deviceBoundaries(selected).length ? deviceBoundaries(selected).map((line) => p(line)) : [p("待验证")],
+      reports(selected).some((repo) => repo.details_truncated) ? p("该电脑仅上报了部分资产明细。") : null,
+      list(deviceAssets(selected), "该电脑尚未上报逐项状态", (asset) => item(
+        `${KINDS[asset.kind]} · ${display(asset.name)}`,
+        asset.reason || asset.error ? p(asset.reason || asset.error) : null,
+        v.health(asset.status)
+      ))
+    ) : null;
+    return node(
+      "div",
+      { className: "cap-sync-view" },
+      node("div", { className: "cap-sync-packs" }, ...packs),
+      card("多电脑同步矩阵", matrix, drawer),
+      ...!ui.readonly && state.host_reload_boundary ? [card(
+        "本机宿主生效边界",
+        ...boundaryLines(state.host_reload_boundary).map((line) => p(line))
+      )] : []
+    );
+  }
+  function renderAssets(state, ui, v) {
+    const { node, p, card, actions, button, command, list, item, health: health2, field, fieldOpts, select } = v;
+    const { dedup = {}, inventory = state, quarantine, conflicts } = state;
+    const duplicateCount = dedup.duplicate_count ?? inventory.duplicate_groups?.length;
+    const create = ui.skill;
+    const eligible = SCOPES.filter((scope) => state.config?.repos?.[scope]?.enabled || scopeVisible(state, scope));
+    const chooseScope = select(
+      [["", "选择归属仓"], ...eligible.map((scope) => [scope, SCOPE_LABELS[scope]])],
+      create.scope,
+      (value) => {
+        create.scope = value;
+      }
+    );
+    const input = (label, key, tag, options) => field(label, node(tag, {
+      ...fieldOpts,
+      ...options,
+      value: create[key],
+      on: { input: (event) => {
+        create[key] = event.target.value;
+      } }
+    }));
+    const newSkill = node(
+      "form",
+      { className: "cap-sync-form", on: { submit: (event) => {
+        event.preventDefault();
+        if (eligible.includes(create.scope) && create.name.trim() && create.content.trim()) {
+          return ui.action("skills/create", { ...create, name: create.name.trim() });
+        }
+        ui.feedback("请选择仓库并填写名称与初始内容。");
+      } } },
+      field("归属仓", chooseScope),
+      input("Skill 名称", "name", "input", { type: "text" }),
+      input("初始内容", "content", "textarea", { rows: 4 }),
+      node("button", {
+        type: "submit",
+        className: "cn-btn cn-btn-primary",
+        text: "创建并同步",
+        disabled: ui.readonly || ui.busy || !eligible.length
+      })
+    );
+    const localDedup = card(
+      "本地存量重复 Skill",
+      p(`存量重复项 ${duplicateCount == null ? "待扫描" : count(duplicateCount)} · 已清理 ${count(dedup.cleaned_count)} 项 · 生效目录释放 ${formatBytes(dedup.released_bytes)}`),
+      ...!ui.readonly ? (dedup.backup_paths?.length ? dedup.backup_paths : [dedup.backup_path].filter(Boolean)).map((path) => node("code", { text: path })) : [],
+      ...rows(dedup.scope_collisions).map((conflict) => p(`双仓同名冲突 · ${display(conflict.asset)}`)),
+      rows(dedup.errors).length ? p(`清理异常 ${dedup.errors.length} 项`) : null,
+      ...rows(dedup.divergent_conflicts).map((conflict) => p(`保留差异副本 · ${display(conflict.name)} · ${display(conflict.host)}`)),
+      command("一键收敛清理（仅留 Tower 唯一源）", "dedup", {})
+    );
+    const classification = card(
+      "待归类隔离区",
+      list(records(quarantine), "暂无待归类 Skill", (asset) => item(
+        display(asset.name),
+        asset.reason ? p(Object.hasOwn(QUARANTINE_REASONS, asset.reason) ? QUARANTINE_REASONS[asset.reason] : asset.reason) : null,
+        actions(
+          ...SCOPES.map((scope, index) => command(
+            ["归公司仓", "归个人仓"][index],
+            "quarantine/resolve",
+            { name: asset.name, scope },
+            { disabled: !eligible.includes(scope) }
+          )),
+          command("忽略", "quarantine/resolve", { name: asset.name, action: "ignore" })
+        )
+      ))
+    );
+    const conflictList = card(
+      "同步冲突",
+      list(records(conflicts).filter((asset) => scopeVisible(state, asset.scope)), "暂无同步冲突", (asset) => {
+        const data = { asset: asset.asset || asset.id || asset.name, scope: asset.scope };
+        return item(
+          display(asset.name || asset.asset),
+          p(asset.reason || "本机与远端存在不同修改"),
+          actions(
+            command("采用远端", "conflicts/resolve", { ...data, strategy: "remote" }),
+            button("保留本机覆盖远端", () => ui.confirm(
+              "保留本机修改并同步到远端？",
+              "conflicts/resolve",
+              { ...data, strategy: "local" }
+            ))
+          )
+        );
+      })
+    );
+    const assets = Object.entries(GROUPS).flatMap(([group, kind]) => rows(inventory[group]).map((asset) => {
+      const cliReport = state.cli_health?.[asset.scope];
+      const cli = kind === "cli" ? records(cliReport?.recipes || cliReport?.results || cliReport).find((entry) => entry?.name === asset.name.replace(/\.json$/, "")) : null;
+      return {
+        ...asset,
+        kind,
+        scope: asset.upstream || asset.upstream_cli ? "upstream_cli" : asset.scope,
+        status: cli?.status || asset.status || (asset.version ? "synced" : void 0),
+        reason: cli?.message || asset.reason
+      };
+    }));
+    return node(
+      "div",
+      { className: "cap-sync-view" },
+      localDedup,
+      classification,
+      conflictList,
+      card("新建 Skill", newSkill),
+      card(
+        "资产清单",
+        assets.some((asset) => asset.kind === "cli") ? command("体检并对齐已订阅仓库的 CLI", "cli/align", { apply_changes: true }) : null,
+        ...[...SCOPES, "upstream_cli"].map((scope) => node(
+          "section",
+          { className: "cap-sync-group" },
+          node("h4", { text: SCOPE_LABELS[scope] }),
+          !scopeVisible(state, scope) ? p(UNAVAILABLE) : list(
+            assets.filter((asset) => asset.scope === scope),
+            "暂无资产",
+            (asset) => item(
+              `${KINDS[asset.kind]} · ${display(asset.name)}`,
+              asset.reason ? p(asset.reason) : null,
+              health2(asset.status)
+            )
+          )
+        ))
+      )
+    );
+  }
+  function renderSetup(state, ui, v) {
+    const { node, p, card, actions, list, item, button, command, pill, field, fieldOpts, check, select } = v;
+    const { configDraft: config } = ui;
+    const switches = Object.entries(SWITCHES).map(([key, label]) => check(
+      label,
+      config[key],
+      (value) => {
+        config[key] = value;
+        ui.updateConfig();
+      }
+    ));
+    const probeResult = (result) => result ? node(
+      "div",
+      { className: "cap-sync-probe", attrs: { role: "status" } },
+      actions(...Object.entries({
+        pull_ok: "拉取",
+        push_ok: "推送",
+        status_read_ok: "状态分支读取",
+        status_write_ok: "状态分支写入"
+      }).map(([key, label]) => {
+        const value = result[key];
+        const dryRun = value === true && result.write_verified !== true && ["push_ok", "status_write_ok"].includes(key);
+        return pill(
+          `${label} · ${dryRun ? "试推通过" : value === true ? "通过" : value === false ? "未通过" : "未检测"}`,
+          dryRun ? "warn" : value === true ? "ok" : value === false ? "error" : "neutral"
+        );
+      })),
+      result.write_verified === false && (result.push_ok || result.status_write_ok) ? p("试推不会写分支，服务器收取规则仍需实际同步确认。") : null,
+      result.branch_protected ? p(`同步分支受保护${result.suggested_sync_branch ? `，建议使用 ${result.suggested_sync_branch}` : ""}`) : null,
+      result.error ? p(result.error) : null
+    ) : null;
+    const repos = SCOPES.map((scope) => {
+      const repo = config.repos[scope];
+      if (ui.readonly) return card(SCOPE_LABELS[scope], p(scopeVisible(state, scope) ? "已接入" : UNAVAILABLE));
+      const textField = (label, key) => field(label, node("input", {
+        ...fieldOpts,
+        type: "text",
+        value: repo[key],
+        on: { input: (event) => {
+          repo[key] = event.target.value;
+          ui.updateConfig();
+        } }
+      }));
+      return card(
+        SCOPE_LABELS[scope],
+        check("订阅此仓库", repo.enabled, (value) => {
+          repo.enabled = value;
+          ui.updateConfig(true);
+        }),
+        textField("Git 仓库 URL", "url"),
+        textField("同步分支", "branch"),
+        button("检测仓库权限", () => repo.url.trim() && repo.branch.trim() ? ui.action("repos/probe", { scope, url: repo.url.trim(), branch: repo.branch.trim() }) : ui.feedback("请填写 Git 仓库 URL 和同步分支。")),
+        probeResult(ui.probes[scope])
+      );
+    });
+    const preview = ui.preview;
+    const canAssignTo = (asset, scope) => asset.canAssign && config.repos[scope]?.enabled;
+    const initialize = () => ui.action("initialize", {
+      preview_id: preview.preview_id,
+      repos: config.repos,
+      assignments: SCOPES.flatMap((scope) => rows(preview.suggestions?.[scope])).filter((asset) => canAssignTo(asset, asset.targetScope)).map((asset) => ({
+        scope: asset.targetScope,
+        name: asset.name,
+        kind: asset.kind,
+        ...asset.recipe ? { recipe: asset.recipe } : {}
+      }))
+    });
+    const previewItem = (asset, scope) => {
+      const name = display(asset.name);
+      if (scope === "upstream_cli") return item(name, p("由上游工具对齐"));
+      const options = [
+        ...SCOPES.map((target) => [target, SCOPE_LABELS[target], !canAssignTo(asset, target)]),
+        ["", "暂不纳入"]
+      ];
+      const selected = canAssignTo(asset, asset.targetScope) ? asset.targetScope : "";
+      const managed = asset.reason === "canonical_repo" || rows(asset.entries).some((entry) => entry.scope);
+      const detail = managed ? p("已纳入该仓库") : asset.canAssign ? null : p(asset.kind === "cli" ? "等待 CLI 配方" : "需先确认本地版本");
+      return item(name, detail, field(`${name} 的目标仓库`, select(options, selected, (value) => {
+        if (!value || canAssignTo(asset, value)) asset.targetScope = value;
+      }), "sr-only"));
+    };
+    const wizard = card(
+      "扫描本机能力并初始化分仓",
+      command("扫描并预览分仓", "inventory/scan", {}),
+      preview ? node(
+        "div",
+        { className: "cap-sync-view" },
+        node(
+          "details",
+          {},
+          node("summary", { text: `检测到 ${rows(preview.duplicate_groups).length} 组重复 Skill` }),
+          list(rows(preview.duplicate_groups), "暂无重复 Skill", (group) => item(
+            display(group.name),
+            p(`${count(group.physical_count)} 份 · ${group.identical ? "内容相同" : "存在差异"}`)
+          ))
+        ),
+        node("div", { className: "cap-sync-suggestions" }, ...["company", "personal", "upstream_cli"].map((scope) => node(
+          "section",
+          { className: "cap-sync-group" },
+          node("h4", { text: SCOPE_LABELS[scope] }),
+          list(rows(preview.suggestions?.[scope]), "暂无建议", (asset) => previewItem(asset, scope))
+        ))),
+        button(
+          "初始化并自动去重清理",
+          initialize,
+          { disabled: !SCOPES.some((scope) => config.repos[scope].enabled && config.repos[scope].url.trim()) }
+        )
+      ) : null
+    );
+    const history = card("版本历史", ...SCOPES.map((scope) => node(
+      "section",
+      { className: "cap-sync-group" },
+      node("h4", { text: SCOPE_LABELS[scope] }),
+      !scopeVisible(state, scope) ? p(UNAVAILABLE) : list(
+        rows(state.history?.[scope]),
+        "暂无版本历史",
+        (version) => item(
+          `${shortVersion(version.commit)} · ${display(version.subject)}`,
+          p(time(version.timestamp)),
+          button("安全回滚到此版本", () => ui.confirm(
+            `回滚到 ${shortVersion(version.commit)}？`,
+            "rollback",
+            { scope, commit_sha: version.commit }
+          ))
+        )
+      )
+    )));
+    return node(
+      "div",
+      { className: "cap-sync-view" },
+      card("同步设置", ...switches),
+      node("div", { className: "cap-sync-packs" }, ...repos),
+      button("保存设置", () => ui.action("config", config)),
+      wizard,
+      history,
+      card("安全卸载", button("停用并清理全部托管软链", () => ui.confirm(
+        "停用能力同步并移除 Tower 创建的托管软链？",
+        "uninstall",
+        { confirmed: true }
+      )))
+    );
+  }
+
+  // web/src/capability-sync/index.js
+  var API = "/api/capability-sync";
+  async function requestCapabilitySync(net2, route, { data, signal } = {}) {
+    const method = data === void 0 ? "GET" : route === "config" ? "PUT" : "POST";
+    const options = { method, cache: "no-store", signal };
+    if (data !== void 0) {
+      options.headers = { "Content-Type": "application/json" };
+      options.body = JSON.stringify(data);
+    }
+    const response = await net2.request(`${API}/${route}`, options);
+    const result = await response.json().catch(() => null);
+    const diagnostic = result?.probe || result;
+    if (route === "repos/probe" && response.status < 500 && typeof diagnostic?.pull_ok === "boolean") {
+      return diagnostic;
+    }
+    if (!response.ok || !result || result.ok === false) {
+      throw new Error(result?.message || result?.error || `能力同步请求失败（${response.status}）`);
+    }
+    return result;
+  }
+  function editableConfig(config) {
+    return {
+      enabled: config?.enabled === true,
+      auto_sync: config?.auto_sync !== false,
+      cli_auto_align: config?.cli_auto_align !== false,
+      global_rules_enabled: config?.global_rules_enabled !== false,
+      repos: Object.fromEntries(SCOPES.map((scope) => {
+        const repo = config?.repos?.[scope];
+        return [scope, { enabled: repo?.enabled === true, url: repo?.url || "", branch: repo?.branch || "main" }];
+      }))
+    };
+  }
+  var emptySkill = () => ({ scope: "", name: "", content: "" });
+  function initializationPreview(inventory, previewId, repos) {
+    const suggestions = Object.fromEntries([...SCOPES, "upstream_cli"].map((scope) => {
+      const assets = inventory.suggestions?.[scope] || [];
+      return [scope, assets.map((asset) => {
+        if (scope === "upstream_cli") return asset;
+        const entries = (asset.entries || []).filter((entry) => !entry.is_symlink && !entry.error);
+        const hashes = new Set(entries.map((entry) => entry.tree_hash));
+        const canAssign = asset.kind === "cli" ? Boolean(asset.recipe) : ["skill", "plugin", "rule"].includes(asset.kind) && hashes.size === 1 && !hashes.has(void 0) && !hashes.has(null);
+        const targetScope = canAssign && repos[scope].enabled && ["skill", "plugin"].includes(asset.kind) ? scope : "";
+        return { ...asset, canAssign, targetScope };
+      })];
+    }));
+    return { ...inventory, suggestions, preview_id: previewId || inventory.preview_id };
+  }
+  function createCapabilitySync({
+    net: net2,
+    i18n: i18n2,
+    document: doc2 = globalThis.document,
+    isGuest: isGuest2 = () => false,
+    isRemote = () => false,
+    onNotify
+  } = {}) {
+    const node = (tag, opts, ...children) => el(doc2, tag, opts, ...children);
+    const t = (key, fallback) => tr(i18n2, `capabilitySync.${key}`, void 0, fallback);
+    let button, badge2, opener, dialog, body, nav, feedbackNode, confirmSlot, reloadButton;
+    let tab = "overview", selectedDevice = null, destroyed = false, dialogOpen = false;
+    let status, configDraft, configDirty = false, skill = emptySkill(), preview, probes = {}, feedback, confirmation;
+    let context, load, mutation, unsubscribeSwitch;
+    const allowed = () => !destroyed && !isGuest2();
+    const belongs = (origin) => allowed() && origin === context && origin?.transport === net2.transport && origin?.remote === Boolean(isRemote());
+    function updateBoard() {
+      if (!button) return;
+      const total = records(status?.quarantine).length + records(status?.conflicts).filter((item) => SCOPES.includes(item.scope) && visibleRepo(status?.repos?.[item.scope])).length;
+      button.hidden = !allowed() || status?.config?.enabled !== true && total === 0;
+      if (badge2) {
+        badge2.hidden = !allowed() || total <= 0;
+        badge2.textContent = total > 99 ? "99+" : String(total);
+      }
+    }
+    function close() {
+      if (dialogOpen) {
+        dialogOpen = false;
+        dialog.close();
+        if (allowed() && !opener?.hidden) opener?.focus();
+      }
+      confirmation = null;
+    }
+    function clearContext() {
+      load?.abort();
+      mutation?.abort();
+      load = mutation = null;
+      status = configDraft = preview = feedback = confirmation = null;
+      configDirty = false;
+      probes = {};
+      skill = emptySkill();
+      selectedDevice = null;
+      context = null;
+    }
+    function currentContext() {
+      if (!allowed()) {
+        clearContext();
+        close();
+        dialog?.remove();
+        dialog = null;
+        updateBoard();
+        return null;
+      }
+      if (!belongs(context)) {
+        clearContext();
+        context = { transport: net2.transport, remote: Boolean(isRemote()) };
+      }
+      return context;
+    }
+    function render() {
+      updateBoard();
+      if (!dialogOpen || !belongs(context)) return;
+      const origin = context;
+      const activeTab = tab;
+      reloadButton.disabled = Boolean(load || mutation);
+      const tabs = Object.entries(TABS).map(([key, label]) => node("button", {
+        type: "button",
+        className: "cn-btn cn-btn-secondary",
+        text: t(key, label),
+        dataset: { tab: key },
+        attrs: { "aria-pressed": activeTab === key },
+        on: { click: () => {
+          if (!belongs(origin)) return refresh();
+          tab = key;
+          confirmation = null;
+          render();
+          nav.children[Object.keys(TABS).indexOf(key)]?.focus();
+        } }
+      }));
+      nav.replaceChildren(...tabs);
+      feedbackNode.textContent = feedback?.text || "";
+      feedbackNode.dataset.tone = feedback?.tone || "";
+      confirmSlot.replaceChildren();
+      if (confirmation) {
+        const pending = confirmation;
+        confirmSlot.append(node(
+          "div",
+          { className: "cap-sync-confirm", attrs: { role: "group", "aria-label": "确认操作" } },
+          node("p", { text: pending.message }),
+          node("button", {
+            type: "button",
+            className: "cn-btn cn-btn-secondary",
+            text: "取消",
+            on: { click: () => {
+              confirmation = null;
+              render();
+            } }
+          }),
+          node("button", {
+            type: "button",
+            className: "cn-btn cn-btn-danger",
+            text: "确认执行",
+            disabled: origin.remote || Boolean(mutation),
+            on: { click: () => {
+              if (confirmation !== pending) return;
+              confirmation = null;
+              return act(origin, pending.route, pending.data);
+            } }
+          })
+        ));
+        confirmSlot.firstElementChild?.children[1]?.focus();
+      }
+      const view = status ? renderCapabilitySync(tab, status, {
+        document: doc2,
+        i18n: i18n2,
+        readonly: origin.remote,
+        busy: Boolean(mutation || load),
+        configDraft: configDraft || editableConfig(status.config),
+        skill,
+        preview,
+        probes,
+        selectedDevice,
+        updateConfig(redraw = false) {
+          configDirty = true;
+          if (redraw && preview) render();
+        },
+        selectDevice(id) {
+          selectedDevice = id === selectedDevice ? null : id;
+          render();
+          const focusTarget = body.querySelector?.(selectedDevice ? ".cap-sync-drawer button" : '.cap-sync-device[aria-expanded="false"]');
+          focusTarget?.focus();
+        },
+        feedback(text) {
+          feedback = { tone: "error", text };
+          render();
+        },
+        action: (route, data) => act(origin, route, data),
+        confirm(message, route, data) {
+          if (!belongs(origin) || origin.remote || mutation || load) return;
+          confirmation = { message, route, data };
+          render();
+        }
+      }) : node("p", { className: "cap-sync-muted", text: load ? "正在加载同步状态…" : "暂无同步状态" });
+      if (origin.remote) {
+        body.replaceChildren(node("p", { className: "cap-sync-readonly", text: t("readOnly", READ_ONLY) }), view);
+      } else {
+        body.replaceChildren(view);
+      }
+    }
+    async function refresh() {
+      const origin = currentContext();
+      if (!origin || mutation) return;
+      load?.abort();
+      const controller = load = new AbortController();
+      if (feedback?.readError) feedback = null;
+      render();
+      try {
+        const result = await requestCapabilitySync(net2, "status", { signal: controller.signal });
+        if (!belongs(origin) || load !== controller) return;
+        status = result.status || result;
+        if (!configDirty) configDraft = editableConfig(status.config);
+        return status;
+      } catch (error) {
+        if (belongs(origin) && load === controller) {
+          feedback = { tone: "error", text: error.message, readError: true };
+        }
+      } finally {
+        if (load === controller) {
+          load = null;
+          if (!allowed()) currentContext();
+          render();
+        }
+      }
+    }
+    async function act(origin, route, data) {
+      if (!belongs(origin) || origin.remote || mutation || load) return;
+      if (route === "config") {
+        const invalid = SCOPES.some((scope) => {
+          const repo = data.repos[scope];
+          return repo.enabled && (!repo.url.trim() || !repo.branch.trim());
+        });
+        if (invalid) {
+          feedback = { tone: "error", text: "请为已启用的仓库填写 Git URL 和同步分支。" };
+          render();
+          return;
+        }
+      }
+      const controller = mutation = new AbortController();
+      feedback = { tone: "neutral", text: "正在处理…" };
+      render();
+      let reload = false;
+      try {
+        const result = await requestCapabilitySync(net2, route, { data, signal: controller.signal });
+        if (!belongs(origin) || mutation !== controller) return;
+        if (route === "repos/probe") {
+          probes[data.scope] = result;
+          feedback = null;
+        } else if (route === "inventory/scan") {
+          preview = initializationPreview(
+            result.inventory || result.preview || result,
+            result.preview_id,
+            configDraft.repos
+          );
+          feedback = { tone: "ok", text: "扫描完成，请核对分仓预览。" };
+        } else {
+          if (route === "config" || route === "uninstall") {
+            configDirty = false;
+            if (result.config) configDraft = editableConfig(result.config);
+          }
+          if (route === "initialize") preview = null;
+          if (route === "skills/create") skill = emptySkill();
+          const message = result.deferred === "device_busy" ? "设备正在忙，已完成体检，安装或升级留待空闲时执行。" : route === "sync" ? "已触发同步" : "操作成功";
+          feedback = { tone: "ok", text: result.message || message };
+          onNotify?.(feedback.text, "ok");
+          reload = true;
+        }
+      } catch (error) {
+        if (belongs(origin) && mutation === controller) {
+          feedback = { tone: "error", text: error.message };
+          onNotify?.(feedback.text, "error");
+        }
+      } finally {
+        if (mutation === controller) {
+          mutation = null;
+          if (!allowed()) currentContext();
+          render();
+        }
+      }
+      if (reload && belongs(origin)) await refresh();
+    }
+    function buildDialog() {
+      const title = node("h2", { id: "cap-sync-title", className: "cn-modal-title", text: t("title", "能力同步") });
+      reloadButton = node("button", {
+        type: "button",
+        className: "cn-btn cn-btn-secondary",
+        text: "刷新",
+        on: { click: refresh }
+      });
+      nav = node("nav", { className: "cap-sync-tabs", attrs: { "aria-label": "能力同步页面" } });
+      feedbackNode = node("p", { className: "cap-sync-feedback", attrs: { role: "status" } });
+      confirmSlot = node("div");
+      body = node("div", { className: "cn-modal-body cap-sync-body" });
+      dialog = node(
+        "dialog",
+        {
+          id: "capability-sync-dialog",
+          className: "cn-modal cap-sync-dialog",
+          attrs: { "aria-labelledby": title.id },
+          on: { cancel: (event) => {
+            event.preventDefault();
+            close();
+          } }
+        },
+        node(
+          "header",
+          { className: "cn-modal-header" },
+          title,
+          node(
+            "div",
+            { className: "cap-sync-actions" },
+            reloadButton,
+            node("button", { type: "button", className: "cn-btn cn-btn-secondary", text: "关闭", on: { click: close } })
+          )
+        ),
+        nav,
+        feedbackNode,
+        confirmSlot,
+        body
+      );
+      (doc2.getElementById("console-modal-root") || doc2.body).append(dialog);
+    }
+    async function open(tabId = "overview") {
+      if (!currentContext()) return;
+      if (Object.hasOwn(TABS, tabId)) tab = tabId;
+      if (!dialog) buildDialog();
+      if (!dialogOpen) {
+        opener = doc2.activeElement || button;
+        dialogOpen = true;
+        dialog.showModal();
+      }
+      render();
+      return refresh();
+    }
+    const openBoard = () => open();
+    function bindBoard(binding = {}) {
+      button?.removeEventListener("click", openBoard);
+      unsubscribeSwitch?.();
+      unsubscribeSwitch = binding.computers?.subscribeSwitch?.(refresh);
+      ({ button, badge: badge2 } = binding);
+      if (button) {
+        button.setAttribute("aria-haspopup", "dialog");
+        button.setAttribute("aria-controls", "capability-sync-dialog");
+        button.addEventListener("click", openBoard);
+      }
+      updateBoard();
+      return refresh();
+    }
+    return { bindBoard, open, close, refresh, refreshBadge() {
+      if (!dialogOpen && !load) return refresh();
+    }, destroy() {
+      close();
+      destroyed = true;
+      unsubscribeSwitch?.();
+      updateBoard();
+      clearContext();
+      button?.removeEventListener("click", openBoard);
+      dialog?.remove();
+      button = badge2 = dialog = null;
+    } };
+  }
+
+  // web/src/settings/capability-sync-tab.js
+  function createCapabilitySyncTab({
+    net: net2,
+    i18n: i18n2,
+    doc: doc2 = globalThis.document,
+    capabilitySync: capabilitySync2,
+    isGuest: isGuest2 = () => false,
+    isRemote = () => false,
+    isRelay = false,
+    onNotify
+  } = {}) {
+    const node = (tag, opts, ...children) => el(doc2, tag, opts, ...children);
+    const t = (key, fallback) => tr(i18n2, `capabilitySync.${key}`, void 0, fallback);
+    const remote = () => Boolean(isRelay || isRemote());
+    let root, status, pending, message, transport;
+    function render() {
+      if (!root) return;
+      root.hidden = isGuest2();
+      root.replaceChildren();
+      if (root.hidden) return;
+      root.append(node(
+        "section",
+        { className: "cap-sync-card" },
+        node("h3", { text: t("title", "能力同步") }),
+        remote() ? node("p", { className: "cap-sync-readonly", text: READ_ONLY }) : null,
+        node(
+          "label",
+          { className: "cap-sync-check" },
+          node("input", {
+            type: "checkbox",
+            checked: status?.config?.enabled,
+            disabled: remote() || Boolean(pending) || !status,
+            on: { change: (event) => toggle(event.target.checked) }
+          }),
+          node("span", { text: "启用能力同步" })
+        ),
+        ...SCOPES.map((scope) => {
+          const repo = status?.repos?.[scope];
+          const version = repo?.latest_version || repo?.version;
+          return node(
+            "div",
+            { className: "cap-sync-item" },
+            node("strong", { text: SCOPE_LABELS[scope] }),
+            node("span", { text: !status ? "待加载" : visibleRepo(repo) ? typeof version === "string" ? version.slice(0, 12) : "已接入" : UNAVAILABLE })
+          );
+        }),
+        node("p", { attrs: { role: "status" }, text: message || (pending ? "正在读取同步状态…" : "") }),
+        node("button", {
+          type: "button",
+          className: "cn-btn cn-btn-secondary",
+          text: "打开多机同步看板",
+          on: { click: () => {
+            if (!isGuest2()) return capabilitySync2.open("overview");
+          } }
+        })
+      ));
+    }
+    async function refresh() {
+      pending?.abort();
+      pending = null;
+      if (!root || isGuest2()) {
+        status = null;
+        render();
+        return;
+      }
+      if (transport !== net2.transport) status = null;
+      transport = net2.transport;
+      await run("status");
+    }
+    async function run(route, data) {
+      const controller = pending = new AbortController();
+      const origin = net2.transport;
+      const wasRemote = remote();
+      const current = () => root && pending === controller && !isGuest2() && net2.transport === origin && remote() === wasRemote;
+      message = "";
+      render();
+      try {
+        const result = await requestCapabilitySync(net2, route, { data, signal: controller.signal });
+        if (!current()) return;
+        if (route === "status") {
+          status = result.status || result;
+        } else {
+          status = { ...status, config: result.config || { ...status.config, ...data } };
+          message = result.message || "已保存能力同步设置";
+          onNotify?.(message, "ok");
+        }
+        return true;
+      } catch (error) {
+        if (current()) message = error.message;
+      } finally {
+        if (pending === controller) {
+          if (!current()) status = null;
+          pending = null;
+          render();
+        }
+      }
+    }
+    async function toggle(enabled) {
+      if (!root || isGuest2() || remote() || pending || !status || transport !== net2.transport) return;
+      const saved = await run("config", { enabled });
+      if (saved && root && transport === net2.transport && !isGuest2() && !remote()) {
+        await capabilitySync2.refresh();
+      }
+    }
+    return {
+      mount(container) {
+        root = container;
+        return refresh();
+      },
+      refresh,
+      destroy() {
+        pending?.abort();
+        pending = null;
+        root?.replaceChildren();
+        root = status = null;
+      }
     };
   }
 
@@ -17401,13 +18597,13 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     unavailable: { label: "依赖不可用", tone: "error" },
     error: { label: "连接异常", tone: "error" }
   };
-  function randomDigits(count) {
-    const arr = new Uint32Array(count);
+  function randomDigits(count2) {
+    const arr = new Uint32Array(count2);
     if (globalThis.crypto?.getRandomValues) {
       globalThis.crypto.getRandomValues(arr);
       return Array.from(arr, (n) => String(n % 10)).join("");
     }
-    return Array.from({ length: count }, () => String(Math.floor(Math.random() * 10))).join("");
+    return Array.from({ length: count2 }, () => String(Math.floor(Math.random() * 10))).join("");
   }
   function randomSlugSuffix() {
     const alphabet = "abcdefghjkmnpqrstuvwxyz23456789";
@@ -20182,6 +21378,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     { id: "appearance", label: "外观与皮肤", localOnly: false },
     { id: "remote", label: "远程访问与设备", localOnly: false },
     { id: "feishu", label: "通知与集成", localOnly: false },
+    { id: "capability-sync", label: "能力同步", localOnly: false },
     { id: "storage", label: "数据与存储", localOnly: true },
     { id: "about", label: "关于与更新", localOnly: false }
   ];
@@ -20201,7 +21398,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     onPairingCountChanged = null,
     onDataCleared = null,
     onOpenOnboarding = null,
-    themes: themes2 = null
+    themes: themes2 = null,
+    capabilitySync: capabilitySync2 = null,
+    isGuest: isGuest2 = () => false
   } = {}) {
     const remoteNow = () => typeof isRemote === "function" ? Boolean(isRemote()) : Boolean(isRelay);
     let modalEl = null;
@@ -20225,6 +21424,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       if (!doc2) return null;
       return typeof doc2.getElementById === "function" && doc2.getElementById("console-modal-root") || doc2.body || doc2.documentElement;
     }
+    const availableTabs = () => SETTINGS_TABS.filter((tab) => tab.id !== "capability-sync" || capabilitySync2 && !isGuest2());
     function makeTabController(tabId, signal) {
       const transport = net2?.transport;
       const sameComputer = () => net2?.transport === transport;
@@ -20275,6 +21475,14 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
             clearIntervalFn,
             copyText
           });
+        case "capability-sync":
+          return createCapabilitySyncTab({ ...common, isGuest: isGuest2, isRemote: remoteNow, capabilitySync: {
+            refresh: () => capabilitySync2.refresh(),
+            open: (tab) => {
+              close();
+              return capabilitySync2.open(tab);
+            }
+          } });
         case "storage":
           return createStorageTab({ ...common, onDataCleared: (d) => {
             if (sameComputer()) hooks.onDataCleared?.(d);
@@ -20292,7 +21500,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       }
     }
     function switchTab(tabId) {
-      const valid = SETTINGS_TABS.some((t) => t.id === tabId) ? tabId : remoteNow() ? "permissions" : "hosts";
+      const valid = availableTabs().some((t) => t.id === tabId) ? tabId : remoteNow() ? "permissions" : "hosts";
       activeTabId = valid;
       for (const [id, btn] of navButtons.entries()) {
         if (id === activeTabId) btn.classList.add("active");
@@ -20316,7 +21524,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     function buildModal() {
       navButtons = /* @__PURE__ */ new Map();
       const nav = el(doc2, "div", { className: "cn-tabs", attrs: { role: "tablist" } });
-      for (const tab of SETTINGS_TABS) {
+      for (const tab of availableTabs()) {
         const btn = el(doc2, "button", {
           type: "button",
           className: `cn-tab-btn${tab.id === activeTabId ? " active" : ""}`,
@@ -20387,7 +21595,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const host = getHostRoot();
       if (!host) return Promise.resolve();
       if (!isOpen) {
-        if (tabId && SETTINGS_TABS.some((t) => t.id === tabId)) {
+        if (tabId && availableTabs().some((t) => t.id === tabId)) {
           activeTabId = tabId;
         } else if (remoteNow() && !tabId) {
           activeTabId = "permissions";
@@ -20448,10 +21656,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
   }
 
   // web/src/schedules/index.js
-  var API = "/api/schedules";
+  var API2 = "/api/schedules";
   var STATES = ["active", "paused", "paused_error", "completed"];
   var TARGETS = ["session_followup", "new_session", "script_check"];
-  var KINDS = ["once", "cron", "interval"];
+  var KINDS2 = ["once", "cron", "interval"];
   var HOSTS2 = ["codex", "claude", "antigravity"];
   var CONDITIONS = ["exit_nonzero", "stdout_regex", "stderr_regex", "output_regex"];
   var UNITS = { seconds: 1, minutes: 60, hours: 3600 };
@@ -20489,7 +21697,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     net: net2,
     i18n: i18n2,
     document: doc2 = globalThis.document,
-    isGuest = () => false,
+    isGuest: isGuest2 = () => false,
     previewDelay = 300
   } = {}) {
     const t = (key, vars) => tr(i18n2, `schedules.${key}`, vars, ZH_CN.schedules[key] ?? key);
@@ -20527,7 +21735,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     let statusFilter = "", sessionFilter = "", rootRunId = "", jobKind = "", opener;
     let detailSignature = "", detailTransport, detailTimer;
     const pendingWatches = /* @__PURE__ */ new Map();
-    const guest = () => Boolean(isGuest() || hooks.isGuest?.());
+    const guest = () => Boolean(isGuest2() || hooks.isGuest?.());
     const current = (v) => Boolean(dialog && view === v && v.transport === net2.transport && !guest());
     const canScheduleSession = (task) => Boolean(!guest() && task?.session_id && !task.is_draft_creating && !task.is_repo_integrator && task.provider !== "trae" && task.host !== "trae");
     const sessionOptions = () => (hooks.sessions?.() || []).filter(canScheduleSession).map((task) => [
@@ -20554,14 +21762,14 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const errors = Number(summary?.paused_error) || 0;
       const active = Number(summary?.active) || 0;
       const watching = Number(summary?.watching) || 0;
-      const count = errors || Math.max(active, watching);
-      const base2 = count ? t(errors ? "badgeErrors" : "badgeActive", { count }) : t("title");
+      const count2 = errors || Math.max(active, watching);
+      const base2 = count2 ? t(errors ? "badgeErrors" : "badgeActive", { count: count2 }) : t("title");
       const label = watching ? `${base2} · 守望中 ${watching}` : base2;
       button.hidden = guest();
       button.title = label;
       button.setAttribute("aria-label", label);
-      badge2.hidden = button.hidden || count <= 0;
-      badge2.textContent = count > 99 ? "99+" : String(count);
+      badge2.hidden = button.hidden || count2 <= 0;
+      badge2.textContent = count2 > 99 ? "99+" : String(count2);
       badge2.dataset.tone = errors ? "error" : watching ? "watching" : "neutral";
     }
     async function refreshSummary() {
@@ -20674,7 +21882,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           message.textContent = "";
           for (const button of mutationButtons) button.disabled = true;
           try {
-            await request(`${API}/${encodeURIComponent(watch.job_id)}/${key}`, { method: "POST" });
+            await request(`${API2}/${encodeURIComponent(watch.job_id)}/${key}`, { method: "POST" });
             if (net2.transport === transport) {
               await refreshSessions?.();
               void refreshSummary();
@@ -20872,7 +22080,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           tick();
         };
         const suffix = query.toString();
-        const data = await v.get(suffix ? `${API}?${suffix}` : API);
+        const data = await v.get(suffix ? `${API2}?${suffix}` : API2);
         if (!current(v)) return;
         timezone = data.timezone || timezone;
         applySummary(data.summary);
@@ -20907,8 +22115,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         const tick = () => {
           const now = Date.now() / 1e3;
           tickWatchDeadlines(deadlines, now);
-          for (const [label, time] of countdowns) {
-            const remaining = Math.ceil(time - now);
+          for (const [label, time2] of countdowns) {
+            const remaining = Math.ceil(time2 - now);
             const amount = remaining >= 86400 ? ["daysLeft", Math.ceil(remaining / 86400)] : remaining >= 3600 ? ["hoursLeft", Math.ceil(remaining / 3600)] : remaining >= 60 ? ["minutesLeft", Math.ceil(remaining / 60)] : ["secondsLeft", remaining];
             const text = remaining <= 0 ? t("due") : t(amount[0], { count: amount[1] });
             if (label.textContent !== text) label.textContent = text;
@@ -20945,7 +22153,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     }
     function jobCard(v, job, countdowns, deadlines, budget) {
       const watch = job.job_kind === "async_watch";
-      const path = `${API}/${encodeURIComponent(job.job_id)}`;
+      const path = `${API2}/${encodeURIComponent(job.job_id)}`;
       const action = (key, after = showList, tone = "secondary", label = key) => btn(label, (event) => mutate(v, event.currentTarget, `${path}/${key}`, "POST", {}, () => {
         void refreshSummary();
         return after();
@@ -21020,7 +22228,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         loading = true;
         v.message.textContent = "";
         try {
-          const data = await v.get(`${API}/${job.job_id}/runs?limit=50`);
+          const data = await v.get(`${API2}/${job.job_id}/runs?limit=50`);
           if (!current(v)) return;
           const runs = data.runs || [];
           const nextSignature = JSON.stringify(runs);
@@ -21076,7 +22284,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           run.status === "running" && job.target_kind === "script_check" ? btn("cancelRun", (event) => mutate(
             v,
             event.currentTarget,
-            `${API}/runs/${run.run_id}/cancel`,
+            `${API2}/runs/${run.run_id}/cancel`,
             "POST",
             {},
             reload
@@ -21093,7 +22301,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const loading = muted(t("loading"));
       body.append(loading);
       try {
-        const data = jobId ? await v.get(`${API}/${jobId}?include_script=1&limit=1`) : timezone ? {} : await v.get(API);
+        const data = jobId ? await v.get(`${API2}/${jobId}?include_script=1&limit=1`) : timezone ? {} : await v.get(API2);
         if (!current(v)) return;
         timezone = data.timezone || timezone;
         applySummary(data.summary);
@@ -21121,7 +22329,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       };
       const input = (type, value, attrs, extra) => node("input", { type, value, attrs, ...extra });
       const select = (keys, value) => selectInput(optionsOf(keys), value);
-      const textarea = (value, rows, className) => node("textarea", { value, rows, className, attrs: { required: true } });
+      const textarea = (value, rows2, className) => node("textarea", { value, rows: rows2, className, attrs: { required: true } });
       const panel = (...children) => node("fieldset", { className: "schedules-fields" }, ...children);
       function showPanel(element, show) {
         element.hidden = element.disabled = !show;
@@ -21237,7 +22445,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         field("escalate", escalate),
         escalatePanel
       );
-      const kind = select(KINDS, job?.schedule_kind || "once");
+      const kind = select(KINDS2, job?.schedule_kind || "once");
       const zone = input("text", job?.timezone || timezone || "", { placeholder: "Asia/Shanghai", spellcheck: "false" });
       const runAt = input("datetime-local", wallTime(job?.run_at, trim(zone)), { required: true }, { step: 1 });
       let chosenInstant = job?.run_at ?? null;
@@ -21376,7 +22584,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         previewTimer = setTimeout(async () => {
           const controller = previewRequest = new AbortController();
           try {
-            const result = await request(`${API}/preview`, { method: "POST", data: { ...data, count: 5 }, signal: controller.signal });
+            const result = await request(`${API2}/preview`, { method: "POST", data: { ...data, count: 5 }, signal: controller.signal });
             if (current(v) && previewRequest === controller) showPreview(result.next_runs || []);
           } catch (error) {
             if (current(v) && previewRequest === controller) preview.textContent = error.message;
@@ -21455,7 +22663,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           };
           data.script_content = script.value;
         }
-        void mutate(v, save, job ? `${API}/${job.job_id}` : API, job ? "PUT" : "POST", data, (result) => {
+        void mutate(v, save, job ? `${API2}/${job.job_id}` : API2, job ? "PUT" : "POST", data, (result) => {
           statusFilter = "";
           if (sessionFilter && ![
             result.job?.target_config?.session_id,
@@ -21489,14 +22697,14 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     "</g>"
   ].join("");
   function buildTowerFaviconDataUri(rawCount = 0) {
-    const count = Number.isFinite(Number(rawCount)) ? Math.max(0, Math.floor(Number(rawCount))) : 0;
+    const count2 = Number.isFinite(Number(rawCount)) ? Math.max(0, Math.floor(Number(rawCount))) : 0;
     let badgeSvg = "";
-    if (count > 0 && count <= 9) {
+    if (count2 > 0 && count2 <= 9) {
       badgeSvg = [
         "<circle cx='17.6' cy='6.4' r='6.1' fill='#ef4444' stroke='#0a1224' stroke-width='1.3'/>",
-        `<text x='17.6' y='6.7' text-anchor='middle' dominant-baseline='central' fill='#ffffff' font-family='system-ui,-apple-system,BlinkMacSystemFont,sans-serif' font-size='8.8' font-weight='800'>${count}</text>`
+        `<text x='17.6' y='6.7' text-anchor='middle' dominant-baseline='central' fill='#ffffff' font-family='system-ui,-apple-system,BlinkMacSystemFont,sans-serif' font-size='8.8' font-weight='800'>${count2}</text>`
       ].join("");
-    } else if (count > 9) {
+    } else if (count2 > 9) {
       badgeSvg = [
         "<rect x='9.6' y='0.4' width='14' height='11.8' rx='5.9' fill='#ef4444' stroke='#0a1224' stroke-width='1.2'/>",
         "<text x='16.6' y='6.6' text-anchor='middle' dominant-baseline='central' fill='#ffffff' font-family='system-ui,-apple-system,BlinkMacSystemFont,sans-serif' font-size='7.4' font-weight='800'>9+</text>"
@@ -21507,20 +22715,20 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
   }
   function countAttentionTasks(tasks) {
     if (!Array.isArray(tasks)) return 0;
-    let count = 0;
+    let count2 = 0;
     for (const task of tasks) {
       if (!task || task.board_archived) continue;
       if (task.unread || task.needs_approval || Number(task.pending_approvals) > 0 || task.awaiting || task.needs_input) {
-        count += 1;
+        count2 += 1;
       }
     }
-    return count;
+    return count2;
   }
   function formatTabTitle(rawCount = 0, baseTitle = "Tower", activeTitle = "", options = {}) {
-    const count = Number.isFinite(Number(rawCount)) ? Math.max(0, Math.floor(Number(rawCount))) : 0;
+    const count2 = Number.isFinite(Number(rawCount)) ? Math.max(0, Math.floor(Number(rawCount))) : 0;
     const cleanBase = String(baseTitle || "Tower").replace(/^\(\d+\+?\)\s*/, "").trim() || "Tower";
     const cleanActive = String(activeTitle || "").replace(/\s+/g, " ").trim();
-    const prefix = count > 0 ? `(${count > 99 ? "99+" : count}) ` : "";
+    const prefix = count2 > 0 ? `(${count2 > 99 ? "99+" : count2}) ` : "";
     if (options?.compact && (!cleanActive || options.showConnectionInSession)) {
       if (options.connectionStatus === "loading") return `${prefix}🟡 ${cleanBase}`;
       if (options.connectionStatus === "error") return `${prefix}🔴 ${cleanBase} · 离线`;
@@ -21861,12 +23069,12 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           "aria-hidden": "true",
           viewBox: "17 4 62 48"
         }, ...catFace());
-        listObserver = new win.MutationObserver((records) => {
-          const changed = records.some((record) => record.type === "attributes" ? record.target !== badge2 : [...record.addedNodes, ...record.removedNodes].some((node) => node !== badge2));
+        listObserver = new win.MutationObserver((records2) => {
+          const changed = records2.some((record) => record.type === "attributes" ? record.target !== badge2 : [...record.addedNodes, ...record.removedNodes].some((node) => node !== badge2));
           if (changed && frame === null) frame = win.requestAnimationFrame(syncBadge);
         });
-        bodyObserver = new win.MutationObserver((records) => {
-          if (records.some(changesStickerHost)) syncDecorations();
+        bodyObserver = new win.MutationObserver((records2) => {
+          if (records2.some(changesStickerHost)) syncDecorations();
         });
         observePage();
         win.addEventListener("pagehide", pausePage);
@@ -22044,7 +23252,18 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
   var i18n = createI18n({ locales: { "zh-CN": ZH_CN, "en-US": EN_US } });
   var approvals = createApprovals({ net, i18n, capabilities });
   var toast = createToast({ document: doc });
+  var isGuest = () => Boolean(globalThis.Tatai?.shareGuest?.active);
+  var capabilitySync = createCapabilitySync({
+    net,
+    i18n,
+    document: doc,
+    isGuest,
+    isRemote: () => computers.isActiveRemote(),
+    onNotify: toast.show
+  });
   var settings = createSettings({
+    capabilitySync,
+    isGuest,
     onNotify: toast.show,
     net,
     i18n,
@@ -22091,6 +23310,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         themes.dispose();
         health.destroy();
         schedules.destroy();
+        capabilitySync.destroy();
         onboarding.close();
         toast.dispose();
       }
@@ -22111,6 +23331,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     teamResearchRoute: { defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor },
     health,
     schedules,
+    capabilitySync,
     quotaUsage: createQuotaUsage({ net, document: doc }),
     onboarding,
     tabBadge
@@ -46654,6 +47875,12 @@ $('create-new-task').addEventListener('click',()=>{
     }catch{}
   }
 
+  Tatai.capabilitySync?.bindBoard({
+    button: document.getElementById('open-capability-sync'),
+    badge: document.getElementById('capability-sync-badge'),
+    computers: Tatai.computers,
+  });
+
   Tatai.schedules?.bindBoard({
     computers: Tatai.computers,
     isGuest: ()=>Tatai.shareGuest?.active,
@@ -46728,6 +47955,7 @@ $('create-new-task').addEventListener('click',()=>{
           }
           Tatai.health?.refreshSummary?.();
           pollPendingPairings();
+          Tatai.capabilitySync?.refreshBadge();
         },30000);
       }
     });

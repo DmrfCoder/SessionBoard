@@ -145,6 +145,12 @@ class Route:
 S = '/api/sessions/' + UUID
 
 ROUTES = (
+    # Capability Sync writes remain local, including probes and scans.
+    Route('GET', '/api/capability-sync/status'),
+    Route('GET', '/api/capability-sync/devices'),
+    Route('GET', '/api/capability-sync/assets'),
+    Route('GET', '/api/capability-sync/history', params=[
+        Param('scope', 'company|personal'), Param('limit', '[1-9][0-9]?|100')]),
     # Native schedules: owner devices only; deliberately absent from share_routes_for.
     Route('GET', '/api/schedules', params=[Param('session_id', UUID),
           Param('status', 'active|paused|paused_error|completed'),

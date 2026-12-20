@@ -1,0 +1,382 @@
+import hashlib
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import stat
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from tatai import paths
+from tatai.core.capability_sync import models, scanner
+
+
+class CapabilitySyncTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.home = self.root / 'home'
+        self.home.mkdir()
+        self.data_dir = self.root / 'data'
+        self.state_root = models.capability_sync_root(self.data_dir)
+        self.repos = self.state_root / 'repos'
+
+    def write(self, path, content):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding='utf-8')
+        return path
+
+    def skill(self, host, name, content='# Test skill\n'):
+        return self.write(self.home / models.HOST_SKILL_DIRS[host] / name / 'SKILL.md', content).parent
+
+    def resolve(self, path, **kwargs):
+        return scanner.resolve_asset_scope(
+            path.name, path, repos_root=self.repos, baseline=kwargs.pop('baseline', {}), **kwargs,
+        )
+
+    def test_default_root_and_config_follow_data_dir_at_call_time(self):
+        with patch.object(paths, 'DATA_DIR', self.data_dir):
+            self.assertEqual(models.capability_sync_root(), self.state_root)
+            config = models.load_config()
+            self.assertFalse(config['enabled'])
+            self.assertTrue(config['auto_sync'])
+            self.assertTrue(config['cli_auto_align'])
+            self.assertTrue(config['global_rules_enabled'])
+            self.assertEqual(config['poll_interval_sec'], 120)
+            self.assertEqual(config['debounce_sec'], 20)
+            self.assertEqual(models.HOST_SKILL_ROOTS, ('agents', 'codex', 'claude', 'antigravity', 'trae', 'cursor'))
+            self.assertEqual(models.HOST_SKILL_DIRS['antigravity'], '.gemini/config/skills')
+            self.assertEqual(models.STATUS_BRANCH_PREFIX, 'tower-status/')
+            self.assertEqual(config['repos'], {
+                scope: {'enabled': False, 'url': '', 'branch': 'main'} for scope in models.SCOPES
+            })
+            self.assertEqual(set(config['host_reload_matrix']), {'codex', 'claude', 'antigravity', 'trae'})
+            self.assertEqual(config['host_reload_matrix']['codex']['skill']['boundary'], 'unknown')
+            self.assertFalse(self.state_root.exists())
+            models.save_config({
+                'enabled': True, 'repos': {'personal': {'branch': 'sync'}},
+                'host_reload_matrix': {'codex': {'skill': {'evidence': 'measured'}}},
+            })
+            loaded = models.load_config()
+            self.assertTrue(loaded['enabled'])
+            self.assertEqual(loaded['repos']['personal'], {'enabled': False, 'url': '', 'branch': 'sync'})
+            self.assertEqual(loaded['repos']['company'], config['repos']['company'])
+            self.assertEqual(loaded['host_reload_matrix']['codex']['skill']['evidence'], 'measured')
+
+    def test_all_state_objects_round_trip_with_private_atomic_replacement(self):
+        for label in ('baseline', 'quarantine', 'conflicts', 'pending_publish', 'managed_links', 'state'):
+            with self.subTest(label=label):
+                load = getattr(models, f'load_{label}')
+                save = getattr(models, f'save_{label}')
+                filename = self.state_root / f"{label.replace('_', '-')}.json"
+                self.assertEqual(load(self.data_dir), {})
+                save({'value': '中文'}, self.data_dir)
+                with filename.open() as previous:
+                    save({'value': 'next'}, self.data_dir)
+                    self.assertEqual(json.load(previous), {'value': '中文'})
+                self.assertEqual(load(self.data_dir), {'value': 'next'})
+                self.assertEqual(stat.S_IMODE(filename.stat().st_mode), 0o600)
+
+    def test_failed_replace_preserves_previous_json_and_cleans_temporary_file(self):
+        models.save_baseline({'before': True}, self.data_dir)
+        with patch.object(models.os, 'replace', side_effect=OSError('write failed')):
+            with self.assertRaises(OSError):
+                models.save_baseline({'after': True}, self.data_dir)
+        self.assertEqual(models.load_baseline(self.data_dir), {'before': True})
+        self.assertEqual([item.name for item in self.state_root.iterdir()], ['baseline.json'])
+
+    def test_symlink_state_targets_and_state_root_are_rejected(self):
+        external_file = self.write(self.root / 'outside.json', '{"outside": true}')
+        self.state_root.mkdir(parents=True)
+        target = self.state_root / 'config.json'
+        target.symlink_to(external_file)
+        with self.assertRaises(OSError):
+            models.load_config(self.data_dir)
+        with self.assertRaises(ValueError):
+            models.save_config({}, self.data_dir)
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(external_file.read_text(), '{"outside": true}')
+        target.unlink()
+        target.symlink_to(self.root / 'missing.json')
+        with self.assertRaises(OSError):
+            models.load_config(self.data_dir)
+        target.unlink()
+        self.state_root.rmdir()
+        self.state_root.symlink_to(self.root, target_is_directory=True)
+        with self.assertRaises(OSError):
+            models.save_state({}, self.data_dir)
+        self.assertFalse((self.root / 'state.json').exists())
+
+    def test_corrupt_state_does_not_look_like_an_empty_baseline(self):
+        target = self.write(self.state_root / 'baseline.json', '{')
+        with self.assertRaises(json.JSONDecodeError):
+            models.load_baseline(self.data_dir)
+        target.write_text('[]')
+        with self.assertRaises(ValueError):
+            models.load_baseline(self.data_dir)
+
+    def test_concurrent_device_identity_creation_has_one_persisted_result(self):
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            identities = set(workers.map(models.ensure_device_identity, [self.data_dir] * 16))
+        self.assertEqual(len(identities), 1)
+        device_id = identities.pop()
+        self.assertRegex(device_id, r'^[0-9a-f]{32}$')
+        self.assertEqual(models.ensure_device_identity(self.data_dir), device_id)
+        target = self.state_root / 'device_id'
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        target.unlink()
+        external_file = self.write(self.root / 'outside-device', device_id)
+        target.symlink_to(external_file)
+        with self.assertRaises(OSError):
+            models.ensure_device_identity(self.data_dir)
+
+    def test_tree_hash_ignores_runtime_files_and_root_path(self):
+        first = self.skill('codex', 'demo')
+        second = self.skill('claude', 'demo')
+        self.write(first / 'references' / 'guide.md', 'Guide')
+        self.write(second / 'references' / 'guide.md', 'Guide')
+        for ignored in (
+            '.git/config', '__pycache__/file', 'node_modules/pkg/index', '.DS_Store', 'code.pyc',
+        ):
+            self.write(first / ignored, 'extra')
+        first_hash, file_map = scanner.normalize_tree_hash(first)
+        self.assertEqual(scanner.normalize_tree_hash(second), (first_hash, file_map))
+        self.assertEqual(set(file_map), {'SKILL.md', 'references/guide.md'})
+        self.assertEqual(file_map['references/guide.md'], hashlib.sha256(b'Guide').hexdigest())
+        self.write(second / 'references' / 'guide.md', 'Updated guide')
+        self.assertNotEqual(scanner.normalize_tree_hash(second)[0], first_hash)
+
+    def test_tree_hash_detects_executable_bits_and_internal_link_targets(self):
+        root = self.skill('codex', 'demo')
+        helper = self.write(root / 'helper.sh', '#!/bin/sh\n')
+        self.write(root / 'other.sh', '#!/bin/sh\n')
+        link = root / 'alias'
+        link.symlink_to('helper.sh')
+        initial = scanner.normalize_tree_hash(root)
+        helper.chmod(0o755)
+        updated = scanner.normalize_tree_hash(root)
+        self.assertNotEqual(initial[0], updated[0])
+        self.assertEqual(initial[1], updated[1])
+        link.unlink()
+        link.symlink_to('other.sh')
+        self.assertNotEqual(scanner.normalize_tree_hash(root)[0], updated[0])
+        self.assertTrue(scanner.run_safety_gate(root, scope='personal')['ok'])
+
+    def test_tree_and_gate_reject_escaping_or_invalid_links(self):
+        root = self.skill('codex', 'demo')
+        self.write(root.parent / 'outside', 'outside')
+        link = root / 'alias'
+        for target, reason in (
+            ('../outside', 'escaping_symlink'),
+            (root / 'SKILL.md', 'escaping_symlink'),
+            ('missing', 'invalid_symlink'),
+            ('.', 'invalid_symlink'),
+        ):
+            with self.subTest(target=target):
+                link.symlink_to(target)
+                with self.assertRaisesRegex(ValueError, reason):
+                    scanner.normalize_tree_hash(root)
+                gate = scanner.run_safety_gate(root, scope='company')
+                self.assertFalse(gate['ok'])
+                self.assertIn({'path': 'alias', 'reason': reason}, gate['blocked'])
+                link.unlink()
+        alias = root.parent / 'linked-skill'
+        alias.symlink_to(root, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'escaping_symlink'):
+            scanner.normalize_tree_hash(alias)
+
+    def test_inventory_reports_physical_copies_and_symlinks_separately(self):
+        one = self.skill('agents', 'demo')
+        two = self.skill('codex', 'demo')
+        shared = self.skill('agents', 'shared')
+        for name, target in (('demo', one), ('shared', shared)):
+            link = self.home / '.claude' / 'skills' / name
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(target, target_is_directory=True)
+        self.skill('trae', 'demo', 'different version')
+        self.skill('cursor', 'cursor-only')
+        antigravity = self.write(self.home / '.gemini/config/skills/demo/SKILL.md', '# Test skill\n').parent
+        inventory = scanner.scan_local_inventory(self.home, data_dir=self.data_dir)
+        self.assertEqual({row['host'] for row in inventory['skills']}, set(models.HOST_SKILL_ROOTS))
+        self.assertEqual(len(inventory['duplicate_groups']), 1)
+        duplicate = inventory['duplicate_groups'][0]
+        self.assertEqual((duplicate['name'], duplicate['physical_count'], duplicate['identical']), ('demo', 4, False))
+        self.assertIn(str(antigravity), {row['path'] for row in duplicate['entries']})
+        link = next(row for row in duplicate['entries'] if row['host'] == 'claude')
+        self.assertTrue(link['is_symlink'])
+        self.assertEqual(link['physical_path'], str(one))
+        self.assertEqual(link['tree_hash'], scanner.normalize_tree_hash(two)[0])
+        self.write(self.home / '.trae/skills/demo/SKILL.md', '# Test skill\n')
+        rescan = scanner.scan_local_inventory(self.home, data_dir=self.data_dir)
+        self.assertTrue(rescan['duplicate_groups'][0]['identical'])
+        with patch.object(scanner, '_plugin_paths', side_effect=AssertionError('unexpected plugin scan')), \
+                patch.object(scanner.shutil, 'which', side_effect=AssertionError('unexpected CLI scan')):
+            self.assertEqual(scanner.scan_duplicate_skills(self.home, data_dir=self.data_dir),
+                             rescan['duplicate_groups'])
+
+    def test_inventory_suggests_upstream_assets_plugins_rules_and_clis(self):
+        self.skill('agents', 'inf-demo')
+        self.skill('agents', 'lark-example')
+        self.skill('codex', 'company-demo', 'Publish with bits-cli.')
+        self.skill('claude', 'plain-demo')
+        self.write(self.home / '.gemini/config/plugins/sample/plugin.json', '{}')
+        self.write(self.home / '.gemini/config/plugins/session-board-antigravity/plugin.json', '{}')
+        self.write(self.home / '.codex/plugins/cache/market/example/1.0/plugin.json', '{}')
+        self.write(self.home / '.claude/CLAUDE.md', '# Rule')
+        binary = self.write(self.home / 'bin' / 'bits-cli', '#!/bin/sh\n')
+        binary.chmod(0o755)
+        with patch.dict(os.environ, {'PATH': str(binary.parent)}):
+            inventory = scanner.scan_local_inventory(self.home, data_dir=self.data_dir)
+        self.assertEqual({row['name'] for row in inventory['plugins']}, {'sample', 'example'})
+        self.assertEqual([row['name'] for row in inventory['rules']], ['CLAUDE.md'])
+        self.assertEqual([row['name'] for row in inventory['clis']], ['bits-cli'])
+        self.assertEqual({
+            entry['name'] for entry in inventory['suggestions']['upstream_cli']
+        }, {'inf-demo', 'lark-example'})
+        self.assertEqual({
+            entry['name'] for entry in inventory['suggestions']['company']
+        }, {'bits-cli', 'company-demo'})
+        self.assertIn('plain-demo', {entry['name'] for entry in inventory['suggestions']['personal']})
+
+    def test_inventory_rules_only_accept_files_and_aliases_to_files(self):
+        cursor = self.home / '.cursor'
+        self.write(cursor / 'rules/local.mdc', 'Directory-based rules')
+        rule = self.write(self.home / '.claude/CLAUDE.md', '# Rule')
+        gemini = self.home / '.gemini/GEMINI.md'
+        gemini.parent.mkdir()
+        gemini.symlink_to(rule)
+        (cursor / '.cursorrules').symlink_to(cursor / 'rules', target_is_directory=True)
+        inventory = scanner.scan_local_inventory(self.home, data_dir=self.data_dir)
+        self.assertEqual({row['path'] for row in inventory['rules']}, {str(rule), str(gemini)})
+        self.assertTrue(next(row['is_symlink'] for row in inventory['rules'] if row['path'] == str(gemini)))
+
+    def test_inventory_recognizes_managed_links_to_a_canonical_checkout(self):
+        canonical = self.write(self.repos / 'company/skills/synced/SKILL.md', '# Managed').parent
+        link = self.home / '.agents/skills/synced'
+        link.parent.mkdir(parents=True)
+        link.symlink_to(canonical, target_is_directory=True)
+        inventory = scanner.scan_local_inventory(self.home, data_dir=self.data_dir)
+        self.assertEqual(inventory['skills'][0]['scope'], 'company')
+        self.assertEqual(inventory['suggestions']['company'][0]['name'], 'synced')
+        self.assertEqual(self.resolve(link), ('company', 'canonical_repo'))
+
+    def test_scope_comes_from_baseline_canonical_or_trusted_input(self):
+        source = self.skill('codex', 'demo')
+        self.assertEqual(self.resolve(source, baseline={'skills/demo': {'scope': 'company'}}), ('company', 'baseline'))
+        self.assertEqual(
+            self.resolve(source, baseline={'personal': {'assets': {'skills/demo': 'digest'}}}),
+            ('personal', 'baseline'),
+        )
+        canonical = self.write(self.repos / 'personal/skills/demo/SKILL.md', '# Demo').parent
+        self.assertEqual(self.resolve(canonical), ('personal', 'canonical_repo'))
+        self.assertEqual(
+            self.resolve(canonical, baseline={'skills/demo': {'scope': 'company'}}), (None, 'unattributed'),
+        )
+        self.assertEqual(self.resolve(source, explicit_scope='personal'), ('personal', 'explicit_scope'))
+        self.assertEqual(
+            self.resolve(source, explicit_scope='personal', baseline={'skills/demo': {'scope': 'company'}}),
+            ('company', 'baseline'),
+        )
+
+    def test_scope_accepts_only_an_explicit_frontmatter_declaration(self):
+        source = self.skill('codex', 'demo', '\ufeff---\ntower_sync_scope: "company" # Scope\n---\nText')
+        self.assertEqual(self.resolve(source), ('company', 'frontmatter'))
+        for content in (
+            '# Body\ntower_sync_scope: personal',
+            '---\ndescription: |\n  tower_sync_scope: personal\n---\n',
+            '---\ntower_sync_scope: personal',
+            '---\ntower_sync_scope: unknown\n---\n',
+            '---\ntower_sync_scope: personal\n"tower_sync_scope": company\n---\n',
+            '---\ndescription: Work with bytedcli\n---\n',
+        ):
+            with self.subTest(content=content):
+                self.write(source / 'SKILL.md', content)
+                self.assertEqual(self.resolve(source), (None, 'unattributed'))
+        marker = source / 'SKILL.md'
+        marker.unlink()
+        outside = self.write(self.home / 'other.md', '---\ntower_sync_scope: personal\n---\n')
+        marker.symlink_to(outside)
+        self.assertEqual(self.resolve(source), (None, 'unattributed'))
+
+    def test_scope_does_not_infer_from_companions_names_or_checkout_aliases(self):
+        unknown = self.skill('agents', 'inf-something')
+        self.assertEqual(self.resolve(unknown, explicit_scope='default'), (None, 'unattributed'))
+        self.assertEqual(
+            self.resolve(unknown, baseline={'company': {unknown.name: 'one'}, 'personal': {unknown.name: 'two'}}),
+            (None, 'unattributed'),
+        )
+        other = self.write(self.root / 'other/skills/inf-something/SKILL.md', '# Unowned').parent
+        self.repos.mkdir(parents=True)
+        (self.repos / 'company').symlink_to(other.parent.parent, target_is_directory=True)
+        self.assertEqual(self.resolve(self.repos / 'company/skills/inf-something'), (None, 'unattributed'))
+
+    def test_security_gate_blocks_secrets_for_both_scopes_without_leaking_the_values(self):
+        root = self.skill('codex', 'demo')
+        fixtures = {
+            '.env.local': 'PUBLIC_FLAG=1',
+            'material.pem': 'content',
+            'private.txt': '-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n',
+            'headers.txt': 'Cookie: sid=synthetic-id\nAuthorization: Bearer synthetic-token\n',
+            'recipes.json': '{"password": "fixture-password", "accessToken": "fixture-accesstoken"}',
+            'setup.sh': 'export SERVICE_TOKEN=fixture-service-token',
+            'uri.txt': 'https://username:fixture-password@public.example.org/',
+            'bare.txt': 'ghp_' + 'a' * 24,
+        }
+        for filename, content in fixtures.items():
+            self.write(root / filename, content)
+        for scope in models.SCOPES:
+            gate = scanner.run_safety_gate(root, scope=scope)
+            self.assertFalse(gate['ok'])
+            self.assertEqual({item['path'] for item in gate['blocked']}, fixtures.keys())
+            self.assertNotIn('fixture-password', repr(gate))
+            self.assertNotIn('synthetic-token', repr(gate))
+
+    def test_personal_gate_blocks_company_dependencies_and_internal_domains(self):
+        root = self.skill('codex', 'demo')
+        for marker in (
+            'https://code.byted.org.', 'git.bytedance.net', 'bytedcli', 'inf-cli', 'bits-cli',
+            'dora-cloud-device', 'slardar-app-cli', 'uggt', 'GrowthGT', 'Push_Android_L3',
+        ):
+            with self.subTest(marker=marker):
+                self.write(root / 'SKILL.md', f'# Setup\n\nUse {marker}\n')
+                self.assertTrue(scanner.run_safety_gate(root, scope='company')['ok'])
+                gate = scanner.run_safety_gate(root, scope='personal')
+                self.assertFalse(gate['ok'])
+                self.assertIn({'path': 'SKILL.md', 'reason': 'company_reference'}, gate['blocked'])
+
+    def test_home_path_warns_and_public_recipe_with_environment_reference_passes(self):
+        root = self.skill(
+            'codex', 'demo',
+            'Basic information at https://public.example.org/\n'
+            'cli_path = /Users/example/bin/cli\n'
+            'password = "$' '{CLI_PASSWORD}"\n',
+        )
+        for scope in models.SCOPES:
+            gate = scanner.run_safety_gate(root, scope=scope)
+            self.assertTrue(gate['ok'])
+            self.assertEqual(gate['warnings'], [{'path': 'SKILL.md', 'reason': 'hardcoded_home_path'}])
+
+    def test_gate_rejects_larger_than_ten_mib_and_non_regular_files(self):
+        root = self.skill('codex', 'demo')
+        with (root / 'data').open('wb') as stream:
+            stream.truncate(10 * 1024 * 1024)
+        self.assertTrue(scanner.run_safety_gate(root, scope='company')['ok'])
+        with (root / 'data').open('r+b') as stream:
+            stream.truncate(10 * 1024 * 1024 + 1)
+        os.mkfifo(root / 'pipe')
+        gate = scanner.run_safety_gate(root, scope='company')
+        self.assertEqual(gate['blocked'], [
+            {'path': 'data', 'reason': 'file_too_large'},
+            {'path': 'pipe', 'reason': 'unsupported_file_type'},
+        ])
+
+    def test_mass_deletion_requires_more_than_five_and_more_than_thirty_percent(self):
+        root = self.skill('codex', 'demo')
+        for scope in models.SCOPES:
+            for deleted, total, blocked in ((5, 5, False), (6, 20, False), (6, 19, True), (7, 20, True)):
+                with self.subTest(scope=scope, deleted=deleted, total=total):
+                    gate = scanner.run_safety_gate(root, scope=scope, deleted_count=deleted, total_managed=total)
+                    self.assertEqual(gate['mass_delete_blocked'], blocked)
+                    self.assertEqual(gate['ok'], not blocked)

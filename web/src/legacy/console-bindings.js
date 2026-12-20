@@ -94,6 +94,12 @@
     }catch{}
   }
 
+  Tatai.capabilitySync?.bindBoard({
+    button: document.getElementById('open-capability-sync'),
+    badge: document.getElementById('capability-sync-badge'),
+    computers: Tatai.computers,
+  });
+
   Tatai.schedules?.bindBoard({
     computers: Tatai.computers,
     isGuest: ()=>Tatai.shareGuest?.active,
@@ -168,6 +174,7 @@
           }
           Tatai.health?.refreshSummary?.();
           pollPendingPairings();
+          Tatai.capabilitySync?.refreshBadge();
         },30000);
       }
     });

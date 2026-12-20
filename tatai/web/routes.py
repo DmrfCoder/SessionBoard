@@ -72,6 +72,7 @@ from tatai.web.auth import (
 )
 from tatai.web.handlers import workflow, worktree
 from tatai.web.handlers.codex import _is_app_bridge
+from tatai.web.handlers.capability_sync import CAPABILITY_GET_ROUTES, CAPABILITY_POST_ROUTES, CAPABILITY_PUT_ROUTES
 from tatai.web.handlers.schedules import ScheduleHandlers
 from tatai.web.handlers.sessions import (
     apply_topic_fields, build_recent_topics, load_custom_titles, load_session_topics,
@@ -2811,6 +2812,7 @@ def route(handler, routes, path):
 
 
 GET_ROUTES = [
+    *CAPABILITY_GET_ROUTES,
     (lambda path: path == '/api/schedules', ScheduleHandlers.get_schedule_jobs),
     (lambda path: path == '/api/schedules/runs', ScheduleHandlers.get_schedule_runs),
     (SCHEDULE_RUNS_PATH_RE.fullmatch, ScheduleHandlers.get_schedule_runs),
@@ -2885,6 +2887,7 @@ GET_ROUTES = [
 
 
 POST_ROUTES = [
+    *CAPABILITY_POST_ROUTES,
     (lambda path: path == '/api/schedules/preview', ScheduleHandlers.post_schedule_preview),
     (lambda path: path == '/api/schedules', ScheduleHandlers.post_schedule_job),
     (SCHEDULE_CANCEL_PATH_RE.fullmatch, ScheduleHandlers.post_schedule_cancel_run),
@@ -2956,6 +2959,7 @@ POST_ROUTES = [
 
 
 PUT_ROUTES = [
+    *CAPABILITY_PUT_ROUTES,
     (SCHEDULE_PATH_RE.fullmatch, ScheduleHandlers.put_schedule_job),
     (lambda path: path == '/api/permissions', put_permissions),
     (lambda path: SESSION_PERMISSION_PATH_RE.fullmatch(path), put_session_permission),

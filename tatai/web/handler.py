@@ -16,6 +16,7 @@ from tatai.core.board import Board, CLIENT_DISCONNECT_ERRORS
 from tatai.web.auth import Principal, authorize_request, header_values, is_page_path, read_auth_enforce, resolve_principal
 from tatai.web.handlers.admin import AdminHandlers
 from tatai.web.handlers.antigravity import AntigravityHandlers
+from tatai.web.handlers.capability_sync import CapabilitySyncHandlers
 from tatai.web.handlers.claude import ClaudeHandlers
 from tatai.web.handlers.codex import CodexHandlers
 from tatai.web.handlers.feishu import FeishuHandlers
@@ -267,8 +268,13 @@ class BaseHandler(BaseHTTPRequestHandler):
             self.send_auth_error(err)
             return False
         self._principal = principal
+        if (path.startswith('/api/capability-sync/') and method in ('POST', 'PUT')
+                and principal.kind == 'remote_device'):
+            self.send_json(403, {'error': 'forbidden', 'message': '能力同步写入仅允许本机机主'})
+            return False
         strict_api = (
             path == '/api/schedules' or path.startswith('/api/schedules/')
+            or path == '/api/capability-sync' or path.startswith('/api/capability-sync/')
             or path == '/api/nodes' or path.startswith('/api/nodes/')
             or (path.startswith('/api/sessions/') and ':' in path)
         )
@@ -309,7 +315,7 @@ class BaseHandler(BaseHTTPRequestHandler):
         return payload
 
 
-class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, PeerHandlers, ShareHandlers, FeishuHandlers, TeamHandlers, AdminHandlers, ScheduleHandlers, BaseHandler):
+class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, PeerHandlers, ShareHandlers, FeishuHandlers, TeamHandlers, AdminHandlers, ScheduleHandlers, CapabilitySyncHandlers, BaseHandler):
     server: Board
 
     def do_GET(self):

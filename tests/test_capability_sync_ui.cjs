@@ -1,0 +1,407 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const {test} = require('node:test');
+
+const API = '/api/capability-sync';
+const UNSAFE = '<img src=x onerror=alert(1)>';
+
+function fixtureDocument() {
+  class Element {
+    constructor(tag) {
+      this.tag = tag;
+      this.children = [];
+      this.dataset = {};
+      this.attributes = new Map();
+      this.classList = {add() {}, remove() {}};
+      this.listeners = new Map();
+    }
+    set innerHTML(_value) { assert.fail('HTML sink used'); }
+    set textContent(value) { this.replaceChildren(); this.text = String(value); }
+    get textContent() { return (this.text || '') + this.children.map(child => child.textContent).join(''); }
+    get firstChild() { return this.children[0]; }
+    removeChild(child) { child.remove(); }
+    get firstElementChild() { return this.children[0]; }
+    setAttribute(key, value) { this.attributes.set(key, String(value)); }
+    getAttribute(key) { return this.attributes.get(key); }
+    addEventListener(type, callback) { this.listeners.set(type, callback); }
+    removeEventListener(type) { this.listeners.delete(type); }
+    append(...children) {
+      for (const child of children) {
+        child.parent = this;
+        this.children.push(child);
+      }
+    }
+    replaceChildren(...children) { this.children = []; this.text = ''; this.append(...children); }
+    remove() { this.parent.children = this.parent.children.filter(child => child !== this); }
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+    focus() { doc.activeElement = this; }
+    query(predicate) { return this.all(predicate)[0]; }
+    all(predicate) {
+      return [...(predicate(this) ? [this] : []), ...this.children.flatMap(child => child.all(predicate))];
+    }
+    fire(type) { return this.listeners.get(type)?.({target: this, preventDefault() {}}); }
+    click() { assert.ok(!this.disabled && !this.hidden); return this.fire('click'); }
+    change(value) {
+      this.checked = value;
+      this.value = value;
+      this.fire('input');
+      return this.fire('change');
+    }
+  }
+  const doc = new Element('document');
+  doc.body = new Element('body');
+  doc.append(doc.body);
+  doc.createElement = tag => new Element(tag);
+  doc.createTextNode = text => Object.assign(new Element('text'), {text});
+  doc.getElementById = id => doc.query(node => node.id === id);
+  return doc;
+}
+
+const available = {available: true, version: 'abcdef0123456789', files_synced: '1234567890abcdef'};
+const state = () => ({
+  config: {enabled: true, auto_sync: true, repos: {
+    company: {enabled: true, url: 'ssh://company.example/capabilities', branch: 'main'},
+    personal: {enabled: false, url: 'ssh://private.example/user', branch: 'main'},
+  }},
+  repos: {company: available, personal: {available: false, version: 'private-version'}},
+  devices: [{
+    device_id: 'device', name: UNSAFE, arch: 'arm64', heartbeat_at: 1700000000,
+    repos: {company: available, personal: {...available, version: 'private-version'}},
+    host_reload_boundary: {codex: {skill: {boundary: 'new_session'}}},
+    skills: [{name: 'visible-skill', scope: 'company', status: 'synced', reason: '开发机上已同步'}],
+    plugins: [{name: 'private-plugin', scope: 'personal', status: 'synced'}],
+    clis: [{name: 'Company CLI', scope: 'company', status: 'failed', reason: '登录过期'}],
+  }, {device_id: 'private', name: 'private-device', repos: {personal: available}}],
+  quarantine: {one: {id: 'one', name: UNSAFE, reason: 'unattributed'}},
+  conflicts: [{id: 'two', name: '有冲突 Skill', scope: 'company'}, {name: 'private-conflict', scope: 'personal'}],
+  dedup: {duplicate_count: 3, released_bytes: 2048, backup_path: '/tmp/backup'},
+  inventory: {clis: [{name: 'Company CLI', scope: 'company', status: 'failed'}]},
+  history: {company: [{commit: 'abcd123400000000012345678901234567890123', subject: '同步改动'}]},
+});
+
+async function fixture({guest = false, remote = false} = {}) {
+  const {createCapabilitySync} = await import('../web/src/capability-sync/index.js');
+  const {createCapabilitySyncTab} = await import('../web/src/settings/capability-sync-tab.js');
+  const doc = fixtureDocument();
+  const button = doc.createElement('button');
+  const badge = doc.createElement('span');
+  button.append(badge);
+  doc.body.append(button);
+  const calls = [];
+  const status = state();
+  const respond = (result, statusCode = 200) => ({
+    ok: statusCode < 400, status: statusCode, json: async () => structuredClone(result),
+  });
+  const net = {
+    transport: {},
+    async request(path, opts) {
+      const data = opts.body && JSON.parse(opts.body);
+      calls.push({path, method: opts.method, data});
+      if (path === `${API}/status`) return respond({status});
+      if (path === `${API}/config`) Object.assign(status.config, data);
+      if (path === `${API}/repos/probe`) return respond({ok: false, pull_ok: true,
+        push_ok: false, status_read_ok: true, status_write_ok: true, write_verified: false,
+        branch_protected: true, suggested_sync_branch: 'tower-sync'});
+      if (path === `${API}/inventory/scan`) return respond({ok: true, preview_id: 'preview', inventory: {
+        suggestions: {
+          company: [{name: '准备纳管', kind: 'skill', entries: [{tree_hash: 'hash'}]},
+            {name: '托管 Skill', kind: 'skill', reason: 'canonical_repo', entries: [{is_symlink: true}]}],
+          personal: [{name: '个人 Skill', kind: 'skill', entries: [{tree_hash: 'hash'}]}],
+        },
+        duplicate_groups: [{name: '重复项', physical_count: 2}],
+      }});
+      return respond({ok: true});
+    },
+  };
+  const isGuest = () => guest;
+  const isRemote = () => remote;
+  const board = createCapabilitySync({net, document: doc, isGuest, isRemote});
+  const dialog = () => doc.getElementById('capability-sync-dialog');
+  const control = (label, root = dialog()) => {
+    const result = root.query(node => node.tag === 'button' && node.textContent === label);
+    assert.ok(result, label);
+    return result;
+  };
+  const tab = id => dialog().query(node => node.dataset.tab === id).click();
+  const lastWrite = () => calls.filter(call => call.method !== 'GET').at(-1);
+  await board.bindBoard({button, badge});
+  return {doc, net, status, dialog, board, button, badge, control, tab, lastWrite, calls, respond,
+    setGuest(value) { guest = value; }, setRemote(value) { remote = value; },
+    createSettings: () => createCapabilitySyncTab({net, doc, capabilitySync: board, isGuest, isRemote})};
+}
+
+test('board opens and closes, updates badge, and guests get no requests or dialog', async () => {
+  const f = await fixture();
+  assert.equal(f.badge.textContent, '2');
+  f.button.focus();
+  await f.button.click();
+  assert.equal(f.dialog().open, true);
+  f.control('关闭').click();
+  assert.equal(f.dialog().open, false);
+  assert.equal(f.doc.activeElement, f.button);
+  await f.board.open();
+  f.setGuest(true);
+  const before = f.calls.length;
+  await f.board.refresh();
+  assert.equal(f.button.hidden, true);
+  assert.equal(f.badge.hidden, true);
+  assert.equal(f.dialog(), undefined);
+  await f.board.open();
+  assert.equal(f.calls.length, before);
+  f.board.destroy();
+  assert.equal(f.button.listeners.has('click'), false);
+});
+
+test('one-repo matrix keeps file versions separate from host reload and redacts unavailable repo', async () => {
+  const f = await fixture();
+  await f.board.open('overview');
+  const table = f.dialog().query(node => node.tag === 'table');
+  assert.match(table.textContent, /公司包 · 文件已同步/);
+  assert.match(table.textContent, /宿主生效边界/);
+  assert.match(table.textContent, /1234567890ab/);
+  assert.match(table.textContent, /Codex Skill · 新会话生效/);
+  assert.match(table.textContent, /未接入 \/ 不可见/);
+  assert.doesNotMatch(f.dialog().textContent, /private-version|private-device|private-plugin/);
+  f.control(UNSAFE).click();
+  assert.match(f.dialog().textContent, /单机详情/);
+  assert.match(f.dialog().textContent, /登录过期/);
+  assert.doesNotMatch(f.dialog().textContent, /private-plugin/);
+  await f.control('立即同步').click();
+  assert.deepEqual(f.lastWrite(), {method: 'POST', path: `${API}/sync`, data: {scope: 'company'}});
+});
+
+test('renders the per-repository device payload and hides unavailable details', async () => {
+  const f = await fixture();
+  f.status.devices = [{
+    device_id: 'device', device_name: '研发 Mac', arch: 'arm64', timestamp: 1700000000000,
+    repos: {company: {...available, skills_count: 2, plugins_count: 1, projection_ok: true,
+      cli_health: {outdated: 1}, host_reload_boundary: {claude: {skill: {boundary: 'reload'}}}}},
+  }];
+  await f.board.open();
+  assert.match(f.dialog().textContent, /研发 Mac/);
+  assert.match(f.dialog().textContent, /2 Skill · 1 插件/);
+  assert.match(f.dialog().textContent, /待升级 1/);
+  assert.match(f.dialog().textContent, /Claude Skill · 刷新后生效/);
+  f.control('研发 Mac').click();
+  assert.match(f.dialog().textContent, /该电脑尚未上报逐项状态/);
+});
+
+test('assets resolve quarantine and conflicts, run dedup and align CLI', async () => {
+  const f = await fixture();
+  await f.board.open('assets');
+  assert.match(f.dialog().textContent, /未标注归属仓库，请选择归公司仓或个人仓/);
+  assert.doesNotMatch(f.dialog().textContent, /unattributed/);
+  assert.match(f.dialog().textContent, /2.0 KB/);
+  assert.match(f.dialog().textContent, /\/tmp\/backup/);
+  assert.equal(f.control('归个人仓').disabled, true);
+  await f.control('归公司仓').click();
+  assert.deepEqual(f.lastWrite(), {method: 'POST', path: `${API}/quarantine/resolve`, data: {name: UNSAFE, scope: 'company'}});
+  await f.control('忽略').click();
+  assert.equal(f.lastWrite().data.action, 'ignore');
+  await f.control('一键收敛清理（仅留 Tower 唯一源）').click();
+  assert.equal(f.lastWrite().path, `${API}/dedup`);
+  await f.control('采用远端').click();
+  assert.deepEqual(f.lastWrite().data, {asset: 'two', scope: 'company', strategy: 'remote'});
+  f.control('保留本机覆盖远端').click();
+  assert.equal(f.lastWrite().data.strategy, 'remote');
+  await f.control('确认执行').click();
+  assert.deepEqual(f.lastWrite(), {method: 'POST', path: `${API}/conflicts/resolve`,
+    data: {asset: 'two', scope: 'company', strategy: 'local'}});
+  await f.control('体检并对齐已订阅仓库的 CLI').click();
+  assert.deepEqual(f.lastWrite(), {method: 'POST', path: `${API}/cli/align`, data: {apply_changes: true}});
+  const form = f.dialog().query(node => node.tag === 'form');
+  form.query(node => node.tag === 'select').change('company');
+  form.query(node => node.tag === 'input').change('new-skill');
+  form.query(node => node.tag === 'textarea').change('# New skill');
+  await form.fire('submit');
+  assert.deepEqual(f.lastWrite(), {method: 'POST', path: `${API}/skills/create`,
+    data: {scope: 'company', name: 'new-skill', content: '# New skill'}});
+});
+
+test('setup probes unsaved settings, previews initialization, confirms rollback and uninstall', async () => {
+  const f = await fixture();
+  await f.board.open('setup');
+  const repoInput = f.dialog().query(node => node.value === 'ssh://company.example/capabilities');
+  repoInput.change('ssh://company.example/updated');
+  await f.control('检测仓库权限').click();
+  assert.deepEqual(f.lastWrite().data, {scope: 'company', url: 'ssh://company.example/updated', branch: 'main'});
+  assert.match(f.dialog().textContent, /拉取 · 通过/);
+  assert.match(f.dialog().textContent, /推送 · 未通过/);
+  assert.match(f.dialog().textContent, /状态分支写入 · 试推通过/);
+  assert.match(f.dialog().textContent, /同步分支受保护/);
+  await f.control('保存设置').click();
+  assert.equal(f.lastWrite().method, 'PUT');
+  assert.equal(f.lastWrite().data.repos.company.url, 'ssh://company.example/updated');
+
+  await f.control('扫描并预览分仓').click();
+  assert.match(f.dialog().textContent, /托管 Skill已纳入该仓库/);
+  assert.ok(f.dialog().query(node => node.textContent === '托管 Skill 的目标仓库' && node.className === 'sr-only'));
+  assert.match(f.dialog().textContent, /准备纳管/);
+  assert.match(f.dialog().textContent, /1 组重复 Skill/);
+  const personalTarget = f.dialog().query(node => node.tag === 'label'
+    && node.textContent.startsWith('个人 Skill 的目标仓库')).query(node => node.tag === 'select');
+  assert.equal(personalTarget.value, '');
+  assert.equal(personalTarget.query(node => node.tag === 'option' && node.value === 'personal').disabled, true);
+  await f.control('初始化并自动去重清理').click();
+  assert.equal(f.lastWrite().data.preview_id, 'preview');
+  assert.deepEqual(f.lastWrite().data.assignments, [{scope: 'company', name: '准备纳管', kind: 'skill'}]);
+  f.control('安全回滚到此版本').click();
+  await f.control('确认执行').click();
+  assert.deepEqual(f.lastWrite(), {method: 'POST', path: `${API}/rollback`,
+    data: {scope: 'company', commit_sha: f.status.history.company[0].commit}});
+  f.control('停用并清理全部托管软链').click();
+  assert.equal(f.lastWrite().path, `${API}/rollback`);
+  f.control('取消').click();
+  assert.equal(f.dialog().query(node => node.textContent === '确认执行'), undefined);
+  f.control('停用并清理全部托管软链').click();
+  await f.control('确认执行').click();
+  assert.equal(f.lastWrite().path, `${API}/uninstall`);
+});
+
+test('shows the friendly backend message ahead of the error code', async () => {
+  const f = await fixture();
+  await f.board.open('assets');
+  const request = f.net.request;
+  f.net.request = (path, opts) => path === `${API}/dedup`
+    ? Promise.resolve(f.respond({ok: false, error: 'safety_gate', message: '本次改动被同步门禁拦截'}, 409))
+    : request(path, opts);
+  await f.control('一键收敛清理（仅留 Tower 唯一源）').click();
+  const feedback = f.dialog().query(node => node.dataset.tone === 'error');
+  assert.equal(feedback.textContent, '本次改动被同步门禁拦截');
+  assert.doesNotMatch(f.dialog().textContent, /safety_gate/);
+});
+
+test('setup submits only selected assignments and resets choices on a fresh scan', async () => {
+  const f = await fixture();
+  f.status.config.repos.personal.enabled = true;
+  await f.board.open('setup');
+  const request = f.net.request;
+  const asset = (name, kind) => ({name, kind, entries: [{tree_hash: 'hash'}]});
+  f.net.request = async (path, opts) => {
+    if (path !== `${API}/inventory/scan`) return request(path, opts);
+    return f.respond({ok: true, preview_id: 'assignable', inventory: {suggestions: {
+      company: [asset(UNSAFE, 'skill'), asset('本地插件', 'plugin'), asset('AGENTS.md', 'rule')],
+      personal: [asset('CLAUDE.md', 'rule'), asset('GEMINI.md', 'rule')],
+      upstream_cli: [asset('上游 Skill', 'skill')],
+    }}});
+  };
+  const assignment = name => f.dialog().query(node => node.tag === 'label'
+    && node.textContent.startsWith(`${name} 的目标仓库`))?.query(node => node.tag === 'select');
+  const scan = () => f.control('扫描并预览分仓').click();
+  await scan();
+  assert.equal(assignment('上游 Skill'), undefined);
+  assert.equal(assignment(UNSAFE).value, 'company');
+  assert.equal(assignment('本地插件').value, 'company');
+  for (const name of ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md']) assert.equal(assignment(name).value, '');
+  assignment(UNSAFE).change('personal');
+  assignment('本地插件').change('');
+  await scan();
+  assert.equal(assignment(UNSAFE).value, 'company');
+  assert.equal(assignment('本地插件').value, 'company');
+  assignment(UNSAFE).change('personal');
+  assignment('本地插件').change('');
+  f.tab('assets');
+  f.tab('setup');
+  assert.equal(assignment(UNSAFE).value, 'personal');
+  assert.equal(assignment('本地插件').value, '');
+  await f.control('初始化并自动去重清理').click();
+  assert.equal(f.lastWrite().path, `${API}/initialize`);
+  assert.equal(f.lastWrite().data.preview_id, 'assignable');
+  assert.deepEqual(f.lastWrite().data.assignments, [{scope: 'personal', name: UNSAFE, kind: 'skill'}]);
+});
+
+test('remote view disables writes and old controls cannot write after switching transport', async () => {
+  const f = await fixture();
+  await f.board.open('assets');
+  const oldButton = f.control('归公司仓');
+  f.setRemote(true);
+  f.net.transport = {};
+  await oldButton.fire('click');
+  await f.board.refresh();
+  assert.match(f.dialog().textContent, /远程只读/);
+  assert.equal(f.control('归公司仓').disabled, true);
+  assert.equal(f.control('一键收敛清理（仅留 Tower 唯一源）').disabled, true);
+  assert.doesNotMatch(f.dialog().textContent, /\/tmp\/backup/);
+  await f.control('归公司仓').fire('click');
+  f.tab('setup');
+  assert.equal(f.control('保存设置').disabled, true);
+  assert.equal(f.dialog().query(node => node.value === f.status.config.repos.personal.url), undefined);
+  assert.equal(f.lastWrite(), undefined);
+});
+
+test('late status response from a previous computer is discarded', async () => {
+  const f = await fixture();
+  let complete;
+  const normalRequest = f.net.request;
+  f.net.request = () => new Promise(resolve => { complete = resolve; });
+  const pending = f.board.open();
+  f.net.transport = {};
+  f.net.request = normalRequest;
+  await f.board.refresh();
+  complete(f.respond({status: {...state(), devices: [{
+    device_id: 'previous', name: '旧电脑', repos: {company: available},
+  }]}}));
+  await pending;
+  assert.doesNotMatch(f.dialog().textContent, /旧电脑/);
+  assert.match(f.dialog().textContent, /arm64/);
+});
+
+test('settings tab reflects switches and launches the board, and hides from guests', async () => {
+  const f = await fixture();
+  f.status.config.enabled = false;
+  f.status.quarantine = [];
+  f.status.conflicts = [];
+  await f.board.refresh();
+  assert.equal(f.button.hidden, true);
+  assert.equal(f.badge.hidden, true);
+  const settings = f.createSettings();
+  const root = f.doc.createElement('div');
+  await settings.mount(root);
+  assert.match(root.textContent, /公司工作包/);
+  assert.match(root.textContent, /未接入 \/ 不可见/);
+  await f.control('打开多机同步看板', root).click();
+  assert.equal(f.dialog().open, true);
+  const toggle = () => root.query(node => node.tag === 'input');
+  assert.equal(toggle().checked, false);
+  await toggle().change(true);
+  assert.equal(f.button.hidden, false);
+  assert.equal(f.badge.hidden, true);
+  await toggle().change(false);
+  assert.deepEqual(f.lastWrite(), {method: 'PUT', path: `${API}/config`, data: {enabled: false}});
+  assert.equal(toggle().checked, false);
+  assert.equal(f.button.hidden, true);
+  f.status.quarantine = [{name: '待归类'}];
+  await f.board.refresh();
+  assert.equal(f.button.hidden, false);
+  assert.equal(f.badge.textContent, '1');
+  f.setRemote(true);
+  await settings.refresh();
+  assert.equal(toggle().disabled, true);
+  f.setGuest(true);
+  await settings.refresh();
+  assert.equal(root.hidden, true);
+  assert.equal(root.textContent, '');
+  settings.destroy();
+});
+
+
+test('settings modal includes capability sync for owners and closes when opening the board', async () => {
+  const {createSettings} = await import('../web/src/settings/index.js');
+  const f = await fixture();
+  let guest = false;
+  const modal = createSettings({
+    net: f.net, document: f.doc, capabilitySync: f.board, isGuest: () => guest,
+  });
+  await modal.open('capability-sync');
+  assert.ok(f.doc.body.query(node => node.dataset.settingsTab === 'capability-sync'));
+  await f.control('打开多机同步看板', f.doc.body).click();
+  assert.equal(modal.isOpen(), false);
+  assert.equal(f.dialog().open, true);
+  f.board.close();
+  guest = true;
+  await modal.open('capability-sync');
+  assert.equal(f.doc.body.query(node => node.dataset.settingsTab === 'capability-sync'), undefined);
+  modal.close();
+});

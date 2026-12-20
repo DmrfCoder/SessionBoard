@@ -22,6 +22,7 @@
     "computers.css",
     "worktree.css",
     "schedules.css",
+    "capability-sync.css",
     "theme-peach-cat.css"
   ],
   "legacy": [

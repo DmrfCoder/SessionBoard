@@ -770,6 +770,7 @@ class Board(ThreadingHTTPServer):
         self.events = _BoardEventStreams()
         self.event_seq = 0
         self.lock = _BoardLock()
+        self._capability_sync_lock = threading.RLock()
         self._scheduler_lock = threading.RLock()
         self._scheduler = None
         self._deferred_auto_merge_arms = {}
@@ -2398,6 +2399,23 @@ class Board(ThreadingHTTPServer):
                 self._scheduler = ScheduleEngine(self)
             return self._scheduler
 
+    def start_capability_sync(self):
+        from tatai.core.capability_sync import board_capability_sync, models
+
+        with self._capability_sync_lock:
+            if models.load_config()['enabled']:
+                board_capability_sync(self).start()
+            else:
+                self.stop_capability_sync()
+
+    def stop_capability_sync(self):
+        lock = getattr(self, '_capability_sync_lock', None)
+        if lock is not None:
+            with lock:
+                service = getattr(self, 'capability_sync', None)
+                if service is not None:
+                    service.stop()
+
     def start_scheduler(self):
         with self._scheduler_lock:
             self.scheduler_engine().start()
@@ -2555,6 +2573,10 @@ class Board(ThreadingHTTPServer):
             self.stop_scheduler()
         except Exception:
             _LOG.exception('Unable to stop the schedule engine')
+        try:
+            self.stop_capability_sync()
+        except Exception:
+            _LOG.exception('Unable to stop Capability Sync')
         with self.lock:
             stop_resume = getattr(self, '_team_native_resume_stop', None)
             if stop_resume is not None:
