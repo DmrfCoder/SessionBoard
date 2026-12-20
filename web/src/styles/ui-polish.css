@@ -146,8 +146,8 @@
 .code-fold-toggle:hover{background:#222630;color:#fff}
 
 .code-block-actions{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px;margin-left:auto}
-.code-block-bar.has-mermaid-feedback{flex-wrap:wrap}
-.has-mermaid-feedback .code-copy-btn{flex:none;margin-inline-start:auto;white-space:nowrap}
+.code-block-bar:is(.has-mermaid-feedback,.has-visual-feedback){flex-wrap:wrap}
+:is(.has-mermaid-feedback,.has-visual-feedback) .code-copy-btn{flex:none;margin-inline-start:auto;white-space:nowrap}
 .mermaid-feedback{display:flex;flex:1 1 auto;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0}
 .mermaid-status{min-width:0;overflow-wrap:anywhere}
 .mermaid-retry-btn{flex:none;min-height:26px;white-space:nowrap}
@@ -233,7 +233,7 @@ tower-visual-host{display:block;width:100%}
   .pin-toggle.is-pinned{background:var(--blue-50);border-color:#BFDBFE;color:#1D4ED8}
   .code-block-wrap{border-radius:11px;margin:.65em 0 .9em}
   .code-block-bar{padding:6px 11px}
-  :is(.has-mermaid-preview,.has-visual-preview) .code-block-bar,.code-block-bar.has-mermaid-feedback{padding:5px 8px;gap:4px}
+  :is(.has-mermaid-preview,.has-visual-preview) .code-block-bar,.code-block-bar:is(.has-mermaid-feedback,.has-visual-feedback){padding:5px 8px;gap:4px}
   .mermaid-retry-btn{min-height:32px}
   :is(.has-mermaid-preview,.has-visual-preview) .code-block-actions{gap:4px}
   .mermaid-view-btn,.mermaid-zoom-btn,:is(.has-mermaid-preview,.has-visual-preview) .code-block-actions .code-copy-btn{padding-inline:6px}

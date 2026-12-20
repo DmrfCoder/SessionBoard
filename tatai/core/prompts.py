@@ -208,14 +208,17 @@ def clean_automatic_title(title):
         title = strip_reply_style(title).partition(REPLY_STYLE_START)[0].rstrip()
     prefix, marker, fragment = title.rpartition('<')
     partial_tag = re.sub(r'(?:…|\.{3})$', '', marker + fragment).rstrip()
-    if (marker and REPLY_STYLE_START.startswith(partial_tag)
-            and (partial_tag.startswith('<tower-') or prefix.replace('\r\n', '\n').endswith('\n\n'))):
+    has_partial_suffix = (
+        marker
+        and any(tag.startswith(partial_tag) for tag in (VISUAL_GUIDANCE_START, REPLY_STYLE_START))
+        and (partial_tag.startswith('<tower-') or prefix.replace('\r\n', '\n').endswith('\n\n'))
+    )
+    if has_partial_suffix:
         title = prefix.rstrip()
-        has_reply_style = True
     if VISUAL_GUIDANCE_START in title:
         title = strip_visual_guidance(title).partition(VISUAL_GUIDANCE_START)[0].rstrip()
         title = presented_prompt(title)[0]
-    elif has_reply_style or SESSION_REFS_START in title:
+    elif has_reply_style or has_partial_suffix or SESSION_REFS_START in title:
         title = presented_prompt(title)[0]
     cleaned = strip_prompt_prefixes(title.strip()).strip()
     if status := _WORKTREE_TITLE_STATUS_RE.match(cleaned):
@@ -232,25 +235,19 @@ def clean_automatic_title(title):
 
 
 def visual_guidance_text(host=None, model=None):
-    model = model.strip().lower().rsplit('/', 1)[-1] if isinstance(model, str) else ''
-    host = host.strip().lower() if isinstance(host, str) else ''
-    family = re.search(r'(?:^|[._:-])(gemini|claude|gpt|o[0-9]+|codex)(?=$|[._:-])', model)
-    name = family[1] if family else {'antigravity': 'gemini', 'claude': 'claude'}.get(host)
-    preference = {
-        'gemini': '优先用 `html-visual`。',
-        'claude': '优先用 `html-visual` 或精排 `svg`。',
-    }.get(name, '优先用结构化 `svg`，需要交互时用 `html-visual`。')
     return (
-        '图示能更直观表达分支、状态或结构关系时，积极用 `html-visual` / `svg` 围栏；'
-        '简单文字或列表能说清时不必强画。'
-        + preference
-        + '除非用户本轮明确要求 Mermaid，否则禁止输出 `mermaid` / `mmd` 代码块。'
+        '图示用于讲清原理、架构、流转、分支或回环机制；纯线性步骤或要点清单直接用文字列表/表格，'
+        '严禁用纵向 HTML 文字卡片夹字符箭头（↓/→）充当图示。'
+        '静态机制图一律优先原生 `svg`：采用二维空间布局、顶部线型/色系图例、真实折线箭头与分支短标签，'
+        '单节点精炼留白，写明固定整数 `viewBox` 与浅色画布，用原生 `<text>`/`<tspan>` 排版并禁 `<foreignObject>`。'
+        '需动画演示步骤流转或交互探索（播放/分步/点击高亮/滑块）时用 `html-visual`，且核心原理画布仍用内嵌 `<svg>` 驱动动效。'
+        '除非用户本轮明确要求 Mermaid，否则禁止输出 `mermaid` / `mmd` 代码块。'
         '单文件100%自包含，禁外部CDN、远程字体、外链图片、100vh、min-height: 100vh。'
     )
 
 
 def with_visual_guidance(text, *, host=None, model=None):
-    """Append the host's visual sandbox instructions once."""
+    """Append the shared visual guidance once."""
     if _VISUAL_GUIDANCE_RE.search(text):
         return text
     return text + '\n\n' + VISUAL_GUIDANCE_START + visual_guidance_text(host, model) + VISUAL_GUIDANCE_END

@@ -7,6 +7,7 @@ import claude_launch
 import server
 import cli_turn_runner
 from tatai import paths
+from tatai.core import prompts
 from tatai.web import limits, static
 
 
@@ -28,7 +29,7 @@ class PromptLimitTests(test_claude_followups.ClaudeFollowupTests):
                 patch.object(cli_turn_runner, 'CliTurnRunner'):
             status, value = self.call('POST', '/api/threads', {'host': 'claude', 'projectId': root, 'prompt': '字' * 20000})
             self.assertEqual(status, 201, value)
-            self.assertEqual(len(build_cmd.call_args.args[1]), 20000)
+            self.assertEqual(prompts.presented_prompt(build_cmd.call_args.args[1])[0], '字' * 20000)
             status, value = self.call('POST', '/api/threads', {'host': 'claude', 'projectId': root, 'prompt': '字' * 20001})
         self.assertEqual((status, value['error']), (400, '请输入不超过 20000 字的任务内容'))
 

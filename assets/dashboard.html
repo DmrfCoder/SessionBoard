@@ -1450,8 +1450,8 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .code-fold-toggle:hover{background:#222630;color:#fff}
 
 .code-block-actions{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px;margin-left:auto}
-.code-block-bar.has-mermaid-feedback{flex-wrap:wrap}
-.has-mermaid-feedback .code-copy-btn{flex:none;margin-inline-start:auto;white-space:nowrap}
+.code-block-bar:is(.has-mermaid-feedback,.has-visual-feedback){flex-wrap:wrap}
+:is(.has-mermaid-feedback,.has-visual-feedback) .code-copy-btn{flex:none;margin-inline-start:auto;white-space:nowrap}
 .mermaid-feedback{display:flex;flex:1 1 auto;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0}
 .mermaid-status{min-width:0;overflow-wrap:anywhere}
 .mermaid-retry-btn{flex:none;min-height:26px;white-space:nowrap}
@@ -1537,7 +1537,7 @@ tower-visual-host{display:block;width:100%}
   .pin-toggle.is-pinned{background:var(--blue-50);border-color:#BFDBFE;color:#1D4ED8}
   .code-block-wrap{border-radius:11px;margin:.65em 0 .9em}
   .code-block-bar{padding:6px 11px}
-  :is(.has-mermaid-preview,.has-visual-preview) .code-block-bar,.code-block-bar.has-mermaid-feedback{padding:5px 8px;gap:4px}
+  :is(.has-mermaid-preview,.has-visual-preview) .code-block-bar,.code-block-bar:is(.has-mermaid-feedback,.has-visual-feedback){padding:5px 8px;gap:4px}
   .mermaid-retry-btn{min-height:32px}
   :is(.has-mermaid-preview,.has-visual-preview) .code-block-actions{gap:4px}
   .mermaid-view-btn,.mermaid-zoom-btn,:is(.has-mermaid-preview,.has-visual-preview) .code-block-actions .code-copy-btn{padding-inline:6px}
@@ -11146,6 +11146,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       collapseLines: "收起",
       htmlVisualTitle: "HTML 交互图",
       htmlVisualFailed: "交互图加载失败",
+      svgVisualFailed: "SVG 渲染失败，已切回源码",
       svgLang: "SVG · 矢量图",
       svgAlt: "SVG 图表预览",
       mermaidLang: "mermaid · 图表",
@@ -11592,6 +11593,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     codeBlock: {
       htmlVisualTitle: "Interactive HTML diagram",
       htmlVisualFailed: "Could not load interactive diagram",
+      svgVisualFailed: "Could not render SVG diagram; showing source",
       svgLang: "SVG · Vector diagram",
       svgAlt: "SVG diagram preview",
       mermaidPreview: "Preview",
@@ -11603,7 +11605,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       mermaidTimeout: "Diagram loading timed out",
       mermaidSyntax: "Diagram syntax error",
       mermaidFailed: "Could not render diagram",
-      mermaidRetry: "Retry"
+      mermaidRetry: "Retry",
+      mermaidScrollHint: "Swipe to scroll · Tap to enlarge"
     }
   };
 
@@ -12230,7 +12233,16 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     return rules.join("\n");
   }
   var BARE_AMPERSAND_RE = /&(?!(?:#(?:\d+|x[0-9a-fA-F]+)|amp|lt|gt|quot|apos);)/g;
-  var VIEWBOX_RE = /^\s*-?\d+(?:\.\d+)?[\s,]+-?\d+(?:\.\d+)?[\s,]+(\d+(?:\.\d+)?)[\s,]+(\d+(?:\.\d+)?)\s*$/;
+  var SVG_NUMBER = "[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?";
+  var VIEWBOX_SEPARATOR = "(?:\\s*,\\s*|\\s+)";
+  var VIEWBOX_RE = new RegExp(
+    `^\\s*${SVG_NUMBER}${VIEWBOX_SEPARATOR}${SVG_NUMBER}${VIEWBOX_SEPARATOR}(${SVG_NUMBER})${VIEWBOX_SEPARATOR}(${SVG_NUMBER})\\s*$`
+  );
+  var SVG_PIXEL_LENGTH_RE = new RegExp(`^(${SVG_NUMBER})(?:px)?$`);
+  function positiveSvgDimension(value) {
+    const dimension = Number(value);
+    return Number.isFinite(dimension) && dimension > 0 ? dimension : void 0;
+  }
   function sanitizeVisualSvg(rawSvg, window2 = globalThis) {
     const invalid = { ok: false };
     if (typeof rawSvg !== "string" || !rawSvg.trim() || /<!doctype\b/i.test(rawSvg)) return invalid;
@@ -12290,19 +12302,25 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         }
       }
       if (!drawable) return invalid;
-      const vbMatch = VIEWBOX_RE.exec(target.documentElement.getAttribute("viewBox") || "");
-      if (vbMatch) {
-        const vbW = Number(vbMatch[1]);
-        const vbH = Number(vbMatch[2]);
-        if (vbW > 0 && vbH > 0) {
-          const wAttr = (target.documentElement.getAttribute("width") || "").trim();
-          const hAttr = (target.documentElement.getAttribute("height") || "").trim();
-          if (!wAttr || wAttr.endsWith("%")) target.documentElement.setAttribute("width", vbMatch[1]);
-          if (!hAttr || hAttr.endsWith("%")) target.documentElement.setAttribute("height", vbMatch[2]);
-        }
+      const cleanRoot = target.documentElement;
+      const vbMatch = VIEWBOX_RE.exec(cleanRoot.getAttribute("viewBox") || "");
+      const vbW = positiveSvgDimension(vbMatch?.[1]);
+      const vbH = positiveSvgDimension(vbMatch?.[2]);
+      const wAttr = (cleanRoot.getAttribute("width") || "").trim();
+      const hAttr = (cleanRoot.getAttribute("height") || "").trim();
+      let width = vbW;
+      let height = vbH;
+      if (vbW && vbH) {
+        if (!wAttr || wAttr.endsWith("%")) cleanRoot.setAttribute("width", vbMatch[1]);
+        if (!hAttr || hAttr.endsWith("%")) cleanRoot.setAttribute("height", vbMatch[2]);
+      } else {
+        width = positiveSvgDimension(SVG_PIXEL_LENGTH_RE.exec(wAttr)?.[1]);
+        height = positiveSvgDimension(SVG_PIXEL_LENGTH_RE.exec(hAttr)?.[1]);
       }
-      const svg = new window2.XMLSerializer().serializeToString(target.documentElement);
-      return { ok: true, dataUrl: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg) };
+      const svg = new window2.XMLSerializer().serializeToString(cleanRoot);
+      const result = { ok: true, dataUrl: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg) };
+      if (width && height) Object.assign(result, { width, height });
+      return result;
     } catch {
       return invalid;
     }
@@ -36095,7 +36113,7 @@ const MERMAID_STREAM_DELAY=180;
 const diagramViewCache=new Map();
 const mermaidStreamTimers=new Map();
 
-function isStreamingMermaidMarkdown({inPreview,sessionId,source}){
+function isStreamingDiagramMarkdown({inPreview,sessionId,source}){
   if(inPreview)return false;
   if(!sessionId||typeof selected==='undefined'||selected!==sessionId||typeof serverMessages==='undefined'||
     typeof tasks==='undefined'||typeof conversationIsRunning!=='function')return false;
@@ -36211,13 +36229,39 @@ function mountDiagramCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,stage,s
   syncView(diagramViewCache.get(viewKey)||'preview');
 }
 
-function mountVisualCodePreview(visual,kind,rawCode,preview){
+function showSvgVisualFailure(bar){
+  bar.removeAttribute('data-svg-preview-pending');
+  bar.classList.add('has-visual-feedback');
+  const status=document.createElement('span');
+  status.className='visual-diagram-status';
+  status.setAttribute('role','status');
+  status.textContent=uiText('codeBlock.svgVisualFailed','SVG 渲染失败，已切回源码');
+  bar.append(status);
+}
+
+function mountVisualCodePreview(visual,kind,rawCode,preview,streaming){
   if(kind==='svg'){
     const result=visual.sanitizeVisualSvg(rawCode);
-    if(!result.ok)return;
+    if(!result.ok){
+      if(streaming&&!/<\/svg\s*>/i.test(rawCode))preview.bar.setAttribute('data-svg-preview-pending','');
+      else showSvgVisualFailure(preview.bar);
+      return;
+    }
     const altText=uiText('codeBlock.svgAlt','SVG 图表预览');
     const open=()=>{if(typeof openLightbox==='function')openLightbox(result.dataUrl,altText)};
-    mountDiagramCodePreview({...preview,kind:'visual',open,stage:makeDiagramImage(result.dataUrl,altText,open),
+    const {width,height}=result;
+    const dimensions=width>0&&height>0?{width,height}:null;
+    const stage=makeDiagramImage(result.dataUrl,altText,open,dimensions);
+    let scrollHint;
+    if(dimensions&&width>=720){
+      stage.classList.add('is-wide-diagram');
+      if(width>=1200&&width/Math.max(1,height)>=2.2)stage.classList.add('is-ultra-wide-diagram');
+      scrollHint=document.createElement('div');
+      scrollHint.className='mermaid-mobile-scroll-hint';
+      scrollHint.textContent=uiText('codeBlock.mermaidScrollHint','左右滑动查看 · 点图放大');
+      preview.wrap.insertBefore(scrollHint,preview.pre);
+    }
+    mountDiagramCodePreview({...preview,kind:'visual',open,stage,scrollHint,
       label:uiText('codeBlock.svgLang','SVG · 矢量图')});
     return;
   }
@@ -36387,7 +36431,8 @@ function enhanceMarkdownCodeBlocks(element,options={}){
     const kind=visual?.classifyVisualCodeBlock(language,rawCode);
     if(kind){
       const viewKey=(options.sessionId||'')+':visual:'+(options.foldPrefix||'')+':'+index+':'+rawCode.length+':'+rawCode.slice(0,40);
-      mountVisualCodePreview(visual,kind,rawCode,{wrap,bar,pre,foldBtn,langLabel,copyBtn,viewKey});
+      if(kind==='svg')streaming??=isStreamingDiagramMarkdown(options);
+      mountVisualCodePreview(visual,kind,rawCode,{wrap,bar,pre,foldBtn,langLabel,copyBtn,viewKey},streaming);
       continue;
     }
     if(language!=='mermaid'&&language!=='mmd')continue;
@@ -36398,7 +36443,7 @@ function enhanceMarkdownCodeBlocks(element,options={}){
     const cached=mermaid.getCached?.(rawCode);
     if(cached){mountMermaidCodePreview({...preview,rendered:cached});continue}
     const render=()=>renderMermaidCodeBlock(mermaid,rawCode,preview);
-    streaming??=isStreamingMermaidMarkdown(options);
+    streaming??=isStreamingDiagramMarkdown(options);
     if(streaming){
       const supported=mermaid.isSupported?.(rawCode);
       if(supported===false)continue;
@@ -37576,6 +37621,9 @@ function renderConversation(){
     });
     let cached=messageNodes.get(group.key);
     if(cached&&JSON.stringify(cached.signatures)===JSON.stringify(signatures)){
+      if(!sessionRunning||group!==lastServerGroup){
+        for(const bar of cached.node.querySelectorAll('[data-svg-preview-pending]'))showSvgVisualFailure(bar);
+      }
       if(group.process)updateProcessSummary(cached.node,group.items,group.replySource,isLive,staleSec,groupSubs,isLive?liveMetricsText:'',isLive?liveMetricsTitle:'');
       nodes.push(cached.node);
       continue

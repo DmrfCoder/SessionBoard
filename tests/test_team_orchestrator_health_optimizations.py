@@ -638,7 +638,10 @@ class MermaidClosingGuardTests(_IsolatedHealthTestCase):
                 )
                 self.assertEqual(len(instructions), 2)
                 self.assertIn('保留所有已经核实的事实', instructions[1])
-                self.assertIn('`svg` 或 `html-visual`', instructions[1])
+                self.assertIn('单文件自包含的二维矢量 `svg`', instructions[1])
+                self.assertIn('动态或交互演示原理时用内嵌 `<svg>` 的 `html-visual`', instructions[1])
+                self.assertIn('直接用文字列表', instructions[1])
+                self.assertIn('禁止用纵向 HTML 文字卡片堆砌', instructions[1])
                 self.assertEqual([e['meta']['bounce_count'] for e in guards], [1])
                 self.assertEqual(published, [self.rewrite])
 
