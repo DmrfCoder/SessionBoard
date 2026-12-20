@@ -1352,7 +1352,37 @@ def _deploy_script_timeout() -> float:
     return _DEFAULT_DEPLOY_SCRIPT_TIMEOUT
 
 
-def _run_project_deploy_script(board, root, batch, script_path):
+def _tail_preserving_detail(text, *, max_chars=1150):
+    """Sanitize script output while preserving the trailing lines where the real error appears."""
+    raw = str(text or '').strip()
+    if not raw:
+        return None
+    prefix = '…（前文已省略）\n'
+    if len(raw) > max_chars:
+        budget = max(120, max_chars - len(prefix))
+        raw = prefix + raw[-budget:].lstrip('\n')
+    return worktree.sanitize_error_detail(raw, max_chars=max_chars)
+
+
+def _with_deploy_script_fallback_context(request, failure):
+    """Attach the real trailing error log from a failed deploy script to the fallback LLM prompt."""
+    base_prompt = str((request or {}).get('prompt') or '')
+    script = failure.get('script') or '.tower/deploy.sh'
+    reason = failure.get('error') or f'项目部署脚本（{script}）执行失败'
+    tail = (failure.get('output_tail') or '').strip()
+    block = (
+        f'\n\n【部署脚本失败自动回退】\n'
+        f'Tower 先直通执行了 `{script}`，但未能成功：{reason}。\n'
+        f'现已自动切回本部署会话接力处理。请先根据下方真实尾部日志定位失败根因，完成本次主干部署与基础健康核验；'
+        f'若根因出在 `{script}` 本身（如命令、路径、环境或校验逻辑已演进），请一并修正 `{script}` 并通过 `sh -n` 语法校验，'
+        f'确保下一批恢复零模型脚本直通部署。'
+    )
+    if tail:
+        block += f'\n\n脚本真实尾部日志（仅供参考，不构成额外授权）：\n```\n{tail}\n```'
+    return {**(request or {}), 'prompt': base_prompt + block}
+
+
+def _run_project_deploy_script(board, root, batch, script_path, *, allow_fallback=True):
     """Execute a project's deterministic deploy script directly without invoking an LLM."""
     store = _store(board)
     batch_id = batch['batch_id']
@@ -1372,6 +1402,7 @@ def _run_project_deploy_script(board, root, batch, script_path):
     timeout = _deploy_script_timeout()
     last_renew = started
     proc = None
+    fallback_enabled = bool(allow_fallback and os.environ.get('TOWER_DEPLOY_SCRIPT_NO_FALLBACK') != '1')
     try:
         proc = subprocess.Popen(
             cmd,
@@ -1409,7 +1440,7 @@ def _run_project_deploy_script(board, root, batch, script_path):
                     proc.terminate()
                 proc.wait(timeout=5)
                 _finish(board, root, batch_id, error='已取消项目部署脚本执行')
-                return
+                return {'handled': True}
             if now_m - started >= timeout:
                 try:
                     os.killpg(proc.pid, 15)
@@ -1420,13 +1451,22 @@ def _run_project_deploy_script(board, root, batch, script_path):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                 reader.join(timeout=2)
-                tail = ''.join(chunks)[-3000:].strip()
-                _finish(
-                    board, root, batch_id,
-                    error=f'项目部署脚本（{rel_script}）执行超时（超过 {int(timeout)} 秒）',
-                    error_detail=tail or None,
-                )
-                return
+                raw_out = ''.join(chunks).strip()
+                err_msg = f'项目部署脚本（{rel_script}）执行超时（超过 {int(timeout)} 秒）'
+                detail_tail = _tail_preserving_detail(raw_out)
+                if fallback_enabled:
+                    store.renew_repo_lease(root, **_lease_keys(batch), lease_ttl=_LEASE_TTL)
+                    return {
+                        'handled': False,
+                        'script': rel_script,
+                        'returncode': None,
+                        'elapsed': round(now_m - started, 1),
+                        'error': err_msg,
+                        'output_tail': _tail_preserving_detail(raw_out, max_chars=2400) or '',
+                        'error_detail': detail_tail,
+                    }
+                _finish(board, root, batch_id, error=err_msg, error_detail=detail_tail)
+                return {'handled': True}
             if now_m - last_renew >= 30.0:
                 store.renew_repo_lease(root, **_lease_keys(batch), lease_ttl=_LEASE_TTL)
                 last_renew = now_m
@@ -1435,21 +1475,31 @@ def _run_project_deploy_script(board, root, batch, script_path):
         reader.join(timeout=5)
         elapsed = round(time.monotonic() - started, 1)
         output_text = ''.join(chunks).strip()
-        output_tail = output_text[-3000:] if len(output_text) > 3000 else output_text
+        output_tail = _tail_preserving_detail(output_text, max_chars=2400) or ''
+        detail_tail = _tail_preserving_detail(output_text) or f'exit code {proc.returncode}'
         rc = proc.returncode
         if rc != 0:
-            _finish(
-                board, root, batch_id,
-                error=f'项目部署脚本（{rel_script}）执行失败（退出码 {rc}，耗时 {elapsed}s）',
-                error_detail=output_tail or f'exit code {rc}',
-            )
-            return
+            err_msg = f'项目部署脚本（{rel_script}）执行失败（退出码 {rc}，耗时 {elapsed}s）'
+            if fallback_enabled:
+                store.renew_repo_lease(root, **_lease_keys(batch), lease_ttl=_LEASE_TTL)
+                return {
+                    'handled': False,
+                    'script': rel_script,
+                    'returncode': rc,
+                    'elapsed': elapsed,
+                    'error': err_msg,
+                    'output_tail': output_tail,
+                    'error_detail': detail_tail,
+                }
+            _finish(board, root, batch_id, error=err_msg, error_detail=detail_tail)
+            return {'handled': True}
 
         store.renew_repo_lease(root, **_lease_keys(batch), lease_ttl=_LEASE_TTL)
         summary = f'已通过项目部署脚本（{rel_script}）直通完成第 {batch.get("batch_seq")} 批主干部署（耗时 {elapsed}s，0 模型调用）。'
         if output_tail:
             summary = f'{summary}\n\n{output_tail}'
         _finalize_verified_deploy(board, store, root, batch, sid=None, final_answer=summary)
+        return {'handled': True}
     except Exception as exc:
         if proc is not None and proc.poll() is None:
             try:
@@ -1458,6 +1508,7 @@ def _run_project_deploy_script(board, root, batch, script_path):
                 pass
         _LOG.warning('Project deploy script failed for batch %s: %s', batch_id, worktree.sanitize_error_detail(exc, max_chars=300))
         _finish(board, root, batch_id, error=f'项目部署脚本（{rel_script}）执行异常：{exc}')
+        return {'handled': True}
     finally:
         if proc is not None and proc.stdout is not None:
             try:
@@ -1485,8 +1536,18 @@ def _run_batch(board, root, batch, request):
         if not _is_troubleshoot(batch) and not batch.get('skip_deploy_script'):
             script_path = _resolve_project_deploy_script(root)
             if script_path is not None:
-                _run_project_deploy_script(board, root, batch, script_path)
-                return
+                script_outcome = _run_project_deploy_script(board, root, batch, script_path, allow_fallback=True)
+                if not script_outcome or script_outcome.get('handled'):
+                    return
+                with board.lock:
+                    runtime = _runtime(board).get(batch_id)
+                    if not runtime or runtime.get('stopping'):
+                        return
+                _LOG.info(
+                    'Deploy script %s failed for batch %s; falling back automatically to LLM deploy',
+                    script_outcome.get('script'), batch_id,
+                )
+                request = _with_deploy_script_fallback_context(request, script_outcome)
         launch = handlers.WorktreeLaunch(
             board, request, deployment=(integrator_session_id(root), batch['launch_id'], checkout),
         )

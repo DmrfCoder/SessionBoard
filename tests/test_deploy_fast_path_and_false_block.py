@@ -143,14 +143,25 @@ class DeployFastPathAndFalseBlockTests(unittest.TestCase):
             self.assertIn('0 模型调用', kwargs['final_answer'])
             self.assertIn('health ok', kwargs['final_answer'])
 
-    def test_project_deploy_script_nonzero_exit_reports_failure_detail(self):
+    def test_project_deploy_script_nonzero_exit_preserves_tail_and_triggers_llm_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / 'repo'
             repo.mkdir()
             head = _init_git_repo(repo)
             script = repo / '.tower' / 'deploy.sh'
             script.parent.mkdir(parents=True)
-            script.write_text('#!/bin/sh\necho "port 8787 unreachable"\nexit 2\n', encoding='utf-8')
+            # Emit >2500 chars of Vite noise followed by the real error at the very bottom.
+            script.write_text(
+                '#!/bin/sh\n'
+                'i=0\n'
+                'while [ $i -lt 60 ]; do\n'
+                '  echo "../internal/webui/dist/assets/chunk-$i.js   120.00 kB | gzip: 40.00 kB"\n'
+                '  i=$((i + 1))\n'
+                'done\n'
+                'echo "REAL_DEPLOY_ERROR: port 8787 unreachable"\n'
+                'exit 2\n',
+                encoding='utf-8',
+            )
             script.chmod(0o755)
 
             board = SimpleNamespace(lock=Lock(), sessions={}, followups={}, bump_event_seq=Mock())
@@ -167,12 +178,29 @@ class DeployFastPathAndFalseBlockTests(unittest.TestCase):
                 'sources': [{'merged_commit': head}],
                 'lease_acquired_at': 1.0,
             }
+            # 1) Direct non-fallback mode finishes with REAL trailing error preserved (not truncated away).
             with patch.object(worktree_integrator, '_finish') as finish_mock:
-                worktree_integrator._run_project_deploy_script(board, str(repo), batch, script.resolve())
+                res_direct = worktree_integrator._run_project_deploy_script(
+                    board, str(repo), batch, script.resolve(), allow_fallback=False,
+                )
+            self.assertTrue(res_direct['handled'])
             finish_mock.assert_called_once()
             _, kwargs = finish_mock.call_args
             self.assertIn('退出码 2', kwargs['error'])
-            self.assertIn('port 8787 unreachable', kwargs['error_detail'])
+            self.assertIn('REAL_DEPLOY_ERROR: port 8787 unreachable', kwargs['error_detail'])
+
+            # 2) Default fallback mode returns handled=False so _run_batch automatically falls back to LLM.
+            with patch.object(worktree_integrator, '_finish') as finish_mock:
+                res_fb = worktree_integrator._run_project_deploy_script(
+                    board, str(repo), batch, script.resolve(), allow_fallback=True,
+                )
+            self.assertFalse(res_fb['handled'])
+            finish_mock.assert_not_called()
+            self.assertIn('REAL_DEPLOY_ERROR: port 8787 unreachable', res_fb['output_tail'])
+
+            enriched = worktree_integrator._with_deploy_script_fallback_context({'prompt': '原部署指令'}, res_fb)
+            self.assertIn('【部署脚本失败自动回退】', enriched['prompt'])
+            self.assertIn('REAL_DEPLOY_ERROR: port 8787 unreachable', enriched['prompt'])
 
     def test_tower_driven_deploy_script_bootstrap_and_troubleshoot_prompts(self):
         with tempfile.TemporaryDirectory() as tmp:
