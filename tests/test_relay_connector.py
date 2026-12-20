@@ -1029,14 +1029,31 @@ class WhitelistTest(unittest.TestCase):
         self.assertEqual(decide('GET', '/api/folders?path=%7E%2Fv2rayN-jp-configs'), 400)
 
     def test_row_get_messages(self):
+        from tatai.core.nodes import ALLOWED_MESSAGE_QUERY_KEYS
+
         self.assertOnly('GET', S + '/messages')
+        route = routes.find_route('GET', S + '/messages')
+        self.assertIsNotNone(route)
+        self.assertEqual(frozenset(route.params.keys()), ALLOWED_MESSAGE_QUERY_KEYS)
         self.assertEqual(decide('GET', S + '/messages?since=0'), 200)
         self.assertEqual(decide('GET', S + '/messages?since=42'), 200)
         self.assertEqual(decide('GET', S + '/messages?since=42&rev=17&stamp=12345%3Acompleted'), 200)
         self.assertEqual(decide('GET', S + '/messages?since=42&rev=17&stamp=123+456:running:o9'), 200)
         self.assertEqual(decide('GET', S + '/messages?since=42&rev=17&stamp=12345%3Acompleted&pv=2'), 200)
+        for flag in ('include_meta', 'final_only', 'resolve_alias'):
+            for ok_val in ('0', '1', 'true', 'false'):
+                self.assertEqual(decide('GET', f'{S}/messages?{flag}={ok_val}'), 200, (flag, ok_val))
+            for bad_val in ('2', 'yes', 'TRUE', 'False', '', '1&' + flag + '=0'):
+                self.assertEqual(decide('GET', f'{S}/messages?{flag}={bad_val}'), 400, (flag, bad_val))
+        for ok_tail in ('0', '1', '200'):
+            self.assertEqual(decide('GET', f'{S}/messages?tail={ok_tail}'), 200, ok_tail)
+        self.assertEqual(
+            decide('GET', S + '/messages?since=0&rev=3&stamp=123%3Arunning&pv=2&include_meta=1&final_only=true&resolve_alias=false&tail=25'),
+            200,
+        )
         for bad in ('?since=-1', '?since=a', '?since=', '?since=1&since=2', '?limit=1', '?since=1&rev=-2',
-                    '?since=1&rev=abc', '?since=1&pv=abc', '?since=1&pv=-1', '?since=1&pv=', '?since=1&pv=1&pv=2'):
+                    '?since=1&rev=abc', '?since=1&pv=abc', '?since=1&pv=-1', '?since=1&pv=', '?since=1&pv=1&pv=2',
+                    '?tail=-1', '?tail=abc', '?tail=1.5', '?tail=', '?tail=1&tail=2'):
             self.assertEqual(decide('GET', S + '/messages' + bad), 400, bad)
 
     def test_row_get_archive_binding(self):
@@ -1236,7 +1253,7 @@ class WhitelistTest(unittest.TestCase):
             ('POST', sched + '/run-now', (), j, 4 * k, None),
             ('POST', run + '/cancel', (), j, 4 * k, None),
             ('GET', '/api/summary', (), None, 0, None),
-            ('GET', '/api/sessions', ('detail',), None, 0, None),
+            ('GET', '/api/sessions', ('detail', 'group_id', 'include_archived', 'source_kind', 'topic_limit'), None, 0, None),
             ('GET', '/api/sessions/search', ('include_archived', 'limit', 'q'), None, 0, None),
             ('GET', '/api/events', (), None, 0, None),
             ('GET', '/api/models', (), None, 0, None), ('GET', '/api/projects', ('host',), None, 0, None),
@@ -1263,7 +1280,7 @@ class WhitelistTest(unittest.TestCase):
             ('GET', s + '/worktree/status', (), None, 0, None),
             ('GET', s + '/worktree/diff', ('file',), None, 0, None),
             ('GET', s + '/team', (), None, 0, None),
-            ('GET', s + '/messages', ('pv', 'rev', 'since', 'stamp'), None, 0, None),
+            ('GET', s + '/messages', ('final_only', 'include_meta', 'pv', 'resolve_alias', 'rev', 'since', 'stamp', 'tail'), None, 0, None),
             ('GET', s + '/archive-binding', (), None, 0, None),
             ('GET', s + '/images/[0-9]+/[0-9]+', (), None, 0, None),
             ('GET', s + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)', (), None, 0, None),
@@ -1306,6 +1323,7 @@ class WhitelistTest(unittest.TestCase):
             ('POST', s + '/confirmation/resolve', (), j, k, None), ('POST', s + '/read', (), j, k, None),
             ('POST', s + '/archive', (), j, k, None), ('POST', s + '/pin', (), j, k, None),
             ('POST', s + '/title', (), j, k, None),
+            ('POST', s + '/topic', (), j, 4 * k, None),
             ('POST', s + '/team', (), j, 256 * k, None),
             ('POST', s + '/uploads', (), 'image', 8 * m, None),
             ('POST', '/api/drafts/' + u + '/uploads', (), 'image', 8 * m, None),
@@ -1314,6 +1332,7 @@ class WhitelistTest(unittest.TestCase):
             ('PUT', '/api/teams/catalog', (), j, 256 * k, None),
             ('PUT', s + '/confirmation', (), j, k, None),
             ('PUT', s + '/permission', (), j, k, None),
+            ('PUT', s + '/topic', (), j, 4 * k, None),
         ])
 
 

@@ -43,10 +43,22 @@ export function createLocalComputerManager({
   let activeId = 'local';
   let pollTimer = 0;
   let disposed = false;
+  let started = false;
+  let peersInFlight = false;
   let savedOrder = readSavedOrder(storage);
   const peerPrefsTs = new Map();
   const pendingPeerActions = new Map();
   let peersRevision = 0;
+  let readyResolved = false;
+  let resolveReady;
+  const readyPromise = new Promise((resolve) => {
+    resolveReady = resolve;
+  });
+  const markReady = () => {
+    if (readyResolved) return;
+    readyResolved = true;
+    resolveReady(allComputers());
+  };
 
   const canonicalKey = (comp) => {
     if (!comp) return '';
@@ -200,9 +212,24 @@ export function createLocalComputerManager({
     return entry;
   }
 
+  function shouldSkipRestoreSaved() {
+    try {
+      const loc = globalThis.location;
+      if (!loc) return false;
+      const params = new URLSearchParams(loc.search || '');
+      const peer = params.get('peer');
+      if (typeof peer === 'string' && peer.trim()) return true;
+      const task = params.get('task');
+      if (typeof task === 'string' && task.trim()) return true;
+      if (/\/tasks\/[^/]+$/.test(String(loc.pathname || ''))) return true;
+    } catch {}
+    return false;
+  }
+
   async function refreshPeers({restoreSaved = false} = {}) {
     if (disposed) return allComputers();
     const revision = ++peersRevision;
+    peersInFlight = true;
     try {
       const res = await directFetch(boardPath(base, '/api/peers'), {cache: 'no-store'});
       if (!res?.ok || typeof res.json !== 'function') return allComputers();
@@ -220,7 +247,7 @@ export function createLocalComputerManager({
       if (data?.ui_preferences && typeof data.ui_preferences === 'object') {
         syncPreferences(data.ui_preferences, 'local');
       }
-      if (restoreSaved) {
+      if (restoreSaved && !shouldSkipRestoreSaved()) {
         const saved = readSavedActive();
         if (saved && saved !== 'local' && remotePeers.some((p) => p.id === saved)) {
           await switchTo(saved, {silentIfSame: true});
@@ -234,6 +261,9 @@ export function createLocalComputerManager({
       notify();
     } catch {
       // keep existing state when local service is briefly unavailable
+    } finally {
+      peersInFlight = false;
+      markReady();
     }
     return allComputers();
   }
@@ -385,6 +415,7 @@ export function createLocalComputerManager({
   }
 
   function start() {
+    started = true;
     refreshPeers({restoreSaved: true});
     if (!pollTimer && typeof setIntervalFn === 'function') {
       pollTimer = setIntervalFn(() => { refreshPeers(); }, 15000);
@@ -401,6 +432,15 @@ export function createLocalComputerManager({
       try { tr.dispose?.(); } catch {}
     }
     peerTransports.clear();
+    markReady();
+  }
+
+  function whenReady() {
+    if (readyResolved || disposed) return Promise.resolve(allComputers());
+    if (!started && !peersInFlight) {
+      return refreshPeers({restoreSaved: false}).then(() => allComputers());
+    }
+    return readyPromise;
   }
 
   return {
@@ -411,7 +451,9 @@ export function createLocalComputerManager({
     active: () => displayPeer(findById(activeId)) || localComputer,
     activeId: () => activeId,
     isActiveRemote: () => activeId !== 'local',
+    whenReady,
     switchTo,
+    selectComputer: switchTo,
     reorder,
     syncPreferences,
     bind,

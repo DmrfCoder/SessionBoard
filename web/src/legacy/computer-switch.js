@@ -270,6 +270,9 @@ function handleComputerSwitched(detail){
   if(!detail)return;
   if(typeof closeTeamMentionPopover==='function')closeTeamMentionPopover();
   const prevId=detail.prevId,nextId=detail.id;
+  const urlTarget=typeof consumePendingUrlTarget==='function'?consumePendingUrlTarget(nextId):null;
+  const targetSessionId=urlTarget?.sessionId||null;
+  if(!urlTarget&&typeof cancelPendingUrlPeer==='function')cancelPendingUrlPeer();
   if(prevId&&prevId!==nextId){
     if(selected&&(!tasksOwnerComputerId||tasksOwnerComputerId===prevId))promptDrafts.save(selected,$('prompt')?.value||'');
     if(!tasksOwnerComputerId||tasksOwnerComputerId===prevId)saveComputerNodeCaches(prevId);
@@ -403,7 +406,9 @@ function handleComputerSwitched(detail){
     if(list&&snap?.listScrollTop)list.scrollTop=snap.listScrollTop;
     const realTasks=tasks.filter(task=>!task.is_draft_creating);
     const wanted=snap?.selected&&realTasks.some(x=>x.session_id===snap.selected)?snap.selected:(realTasks.find(x=>!x.board_archived)?.session_id||realTasks[0]?.session_id||null);
-    if(wanted&&matchMedia('(min-width:761px)').matches){
+    if(targetSessionId){
+      select(targetSessionId,true);
+    }else if(wanted&&matchMedia('(min-width:761px)').matches){
       select(wanted,false,{skipNetworkIfFresh:true});
     }else{
       select(null,false);
@@ -431,12 +436,25 @@ function handleComputerSwitched(detail){
       searchToggle.setAttribute('aria-expanded','false');
       searchToggle.classList?.remove?.('is-open','has-query');
     }
-    select(null,false);
     const targetName=detail.next?.name||'远程电脑';
-    if(typeof loadingListNode==='function')list.replaceChildren(loadingListNode('正在连接「'+targetName+'」…'));
-    else renderComputerLoadingSkeleton();
-    const loadingView=typeof loadingConversationNode==='function'?loadingConversationNode('正在连接「'+targetName+'」并加载会话…'):empty('正在连接「'+targetName+'」并读取会话…');
-    messages.replaceChildren(loadingView);
+    if(targetSessionId){
+      select(targetSessionId,true);
+      if(typeof loadingListNode==='function')list.replaceChildren(loadingListNode('正在连接「'+targetName+'」…'));
+      else renderComputerLoadingSkeleton();
+    }else{
+      select(null,false);
+      if(typeof loadingListNode==='function')list.replaceChildren(loadingListNode('正在连接「'+targetName+'」…'));
+      else renderComputerLoadingSkeleton();
+      const loadingView=typeof loadingConversationNode==='function'?loadingConversationNode('正在连接「'+targetName+'」并加载会话…'):empty('正在连接「'+targetName+'」并读取会话…');
+      messages.replaceChildren(loadingView);
+    }
+  }
+  if(typeof syncUrlForActiveComputer==='function'){
+    syncUrlForActiveComputer({
+      taskId:targetSessionId||selected,
+      preserveTaskPath:Boolean(targetSessionId),
+      peerOverride:detail.next||nextId,
+    });
   }
 
   // Keep connection indicator calm when switching to a background-synced computer.
