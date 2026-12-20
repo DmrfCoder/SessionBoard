@@ -1,5 +1,6 @@
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from threading import Event, Lock
 from types import SimpleNamespace
@@ -241,6 +242,55 @@ class WaitExternalCallbackDeadlockTests(unittest.TestCase):
                 'deploy_callbacks': {'b1': {'batch_id': 'b1', 'state': active_state, 'updated_at': 100.0}},
             }
             self.assertEqual(worktree_integrator.supersede_failed_callback_on_human_turn(meta, at=200.0), {})
+
+    def test_ensure_existing_worker_rehydrates_from_disk_or_rotates_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            native_id = '7238c352-0f19-4dfd-868e-6a8a1fd68f64'
+            worker_sid = '89e006db-ea21-57e2-8d31-80109d43e60e'
+            logs_dir = fake_home / '.gemini' / 'antigravity' / 'brain' / native_id / '.system_generated' / 'logs'
+            logs_dir.mkdir(parents=True)
+            tpath = logs_dir / 'transcript.jsonl'
+            tpath.write_text('{}\n', encoding='utf-8')
+
+            board = SimpleNamespace(
+                lock=Lock(),
+                sessions={},
+                antigravity_transcripts={},
+                rollout_paths={},
+            )
+            role = {'id': '2-2', 'name': '方向技术骨干', 'host': 'antigravity'}
+            existing = {
+                'worker_session_id': worker_sid,
+                'provider': 'antigravity',
+                'native_session_id': native_id,
+                'cursor_seq': 10,
+                'created_at': 100.0,
+                'updated_at': 200.0,
+            }
+            with patch.object(team_orchestrator.Path, 'home', return_value=fake_home), \
+                 patch.object(team_orchestrator, 'persist_observed'):
+                res = team_orchestrator._ensure_existing_worker_registered(
+                    board, self.root_sid, role, '/tmp/work', existing,
+                )
+            self.assertIs(res, existing)
+            self.assertIn(worker_sid, board.sessions)
+            self.assertEqual(board.sessions[worker_sid]['native_session_id'], native_id)
+            self.assertEqual(board.antigravity_transcripts[worker_sid], str(tpath))
+
+            # Missing on disk AND missing from board -> returns None so orchestrator rotates cleanly.
+            missing_existing = {
+                'worker_session_id': 'missing-worker-sid',
+                'provider': 'antigravity',
+                'native_session_id': 'nonexistent-native-id',
+                'cursor_seq': 5,
+            }
+            with patch.object(team_orchestrator.Path, 'home', return_value=fake_home):
+                res2 = team_orchestrator._ensure_existing_worker_registered(
+                    board, self.root_sid, role, '/tmp/work', missing_existing,
+                )
+            self.assertIsNone(res2)
+            self.assertNotIn('missing-worker-sid', board.sessions)
 
 
 if __name__ == '__main__':

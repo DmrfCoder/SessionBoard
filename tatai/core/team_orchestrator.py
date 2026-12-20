@@ -2918,6 +2918,106 @@ def _team_dispatch_spec(root_sid, role, clean_prompt, image_paths, intent):
     }
 
 
+def _find_native_worker_artifact(provider: str, native_id: str) -> tuple[bool, str | None]:
+    """Check whether a team worker's underlying native conversation still exists on disk."""
+    if not native_id:
+        return False, None
+    home = Path.home()
+    if provider == 'antigravity':
+        brain_dir = home / '.gemini' / 'antigravity' / 'brain' / native_id
+        if not brain_dir.is_dir():
+            return False, None
+        tpath = brain_dir / '.system_generated' / 'logs' / 'transcript.jsonl'
+        return True, (str(tpath) if tpath.is_file() else None)
+    if provider == 'codex':
+        sessions_root = home / '.codex' / 'sessions'
+        if sessions_root.is_dir():
+            for suffix in ('.jsonl', '.jsonl.zst'):
+                hit = next(sessions_root.rglob(f'*{native_id}{suffix}'), None)
+                if hit is not None and hit.is_file():
+                    return True, str(hit)
+        return False, None
+    if provider == 'claude':
+        projects_root = home / '.claude' / 'projects'
+        if projects_root.is_dir():
+            hit = next(projects_root.rglob(f'{native_id}.jsonl'), None)
+            if hit is not None and hit.is_file():
+                return True, str(hit)
+        return False, None
+    return False, None
+
+
+def _ensure_existing_worker_registered(board, root_sid, role, cwd, existing_worker):
+    """Ensure a persisted team worker is registered in `board.sessions` before resuming.
+
+    If an older hidden worker aged out of `board.sessions` (e.g. after a restart or eviction)
+    but its native conversation still exists on disk, rehydrate it in `board.sessions` so resume
+    succeeds seamlessly. If the native conversation is gone from disk, return `None` so the
+    caller cleanly rotates to a fresh worker session instead of failing with `任务未被看板收录`.
+    """
+    if not isinstance(existing_worker, dict):
+        return existing_worker
+    worker_sid = existing_worker.get('worker_session_id')
+    if not worker_sid:
+        return None
+    with board.lock:
+        if worker_sid in (getattr(board, 'sessions', None) or {}):
+            return existing_worker
+
+    provider = str(existing_worker.get('provider') or role.get('host') or '').strip().lower()
+    native_id = str(existing_worker.get('native_session_id') or worker_sid).strip()
+    if provider not in {'antigravity', 'codex', 'claude'}:
+        return existing_worker
+
+    exists, artifact_path = _find_native_worker_artifact(provider, native_id)
+    if not exists:
+        _LOG.info(
+            'Persisted worker %s (%s/%s) for %s is missing from board and disk; rotating to fresh session',
+            worker_sid, provider, role.get('id'), root_sid,
+        )
+        return None
+
+    now = time.time()
+    entry = {
+        'session_id': worker_sid,
+        'provider': provider,
+        'native_session_id': native_id,
+        'title': role.get('name') or role.get('id') or '协同角色',
+        'cwd': cwd or '',
+        'project_name': Path(cwd).name if cwd else '本地任务',
+        'created_at': existing_worker.get('created_at') or now,
+        'updated_at': existing_worker.get('updated_at') or now,
+        'last_activity_at': existing_worker.get('updated_at') or now,
+        'status': 'completed',
+        'status_pending': False,
+        'created_by_board': True,
+        'observed_by_board': True,
+        'is_team_worker': True,
+        'origin': 'board',
+    }
+    with board.lock:
+        sessions = getattr(board, 'sessions', None)
+        if isinstance(sessions, dict) and worker_sid not in sessions:
+            sessions[worker_sid] = entry
+        if provider == 'antigravity' and artifact_path:
+            transcripts = getattr(board, 'antigravity_transcripts', None)
+            if isinstance(transcripts, dict):
+                transcripts.setdefault(worker_sid, artifact_path)
+        elif provider == 'codex' and artifact_path:
+            rollouts = getattr(board, 'rollout_paths', None)
+            if isinstance(rollouts, dict):
+                rollouts.setdefault(worker_sid, Path(artifact_path))
+    try:
+        persist_observed(board)
+    except Exception:
+        pass
+    _LOG.info(
+        'Rehydrated missing team worker %s (%s/%s) into board.sessions for %s',
+        worker_sid, provider, role.get('id'), root_sid,
+    )
+    return existing_worker
+
+
 def _launch_or_resume_codex_worker(
     board,
     root_sid,
@@ -5795,6 +5895,17 @@ def _execute_role_attempt(
                 existing_worker = None
                 session_rotated = True
                 rotation_reason = 'coordinator_compaction_limit'
+    if (
+        existing_worker is not None
+        and not is_workflow_actor
+        and not is_root_worker
+        and not callable(worker_executor)
+    ):
+        rehydrated = _ensure_existing_worker_registered(board, root_sid, role, cwd, existing_worker)
+        if rehydrated is None:
+            existing_worker = None
+            session_rotated = True
+            rotation_reason = 'worker_missing_from_board'
     cursor_seq = (existing_worker or {}).get('cursor_seq', 0)
     planned_harness = harness_override or role.get('harness') or 'auto'
     harness_notice = READONLY_CODEX_FAILOVER_NOTICE if role.get('failover_from_host') else ''
