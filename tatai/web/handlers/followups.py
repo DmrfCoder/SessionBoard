@@ -23,7 +23,7 @@ import followup_outbox
 import session_hosts
 
 from tatai import paths
-from tatai.core import hook_bridge, teams
+from tatai.core import hook_bridge, teams, worktree_integrator
 from tatai.core.dispatch import (
     dispatch_antigravity_sidecar_followup, dispatch_ready_cli_followups, launch_cli_followup_spec,
     register_followup_intent, resolve_session_confirmation,
@@ -333,9 +333,32 @@ class FollowupHandlers:
             })
         return items
 
+    def _integrator_followup_target(self, requested_sid):
+        from tatai.web.routes import _integrator_row_for_questions, _question_sids_for_session
+
+        integrator = _integrator_row_for_questions(self, requested_sid)
+        if not integrator:
+            return False, None
+        active_sid = worktree_integrator.active_run_session_id(integrator)
+        if not active_sid:
+            return True, None
+        candidates = [active_sid, *_question_sids_for_session(active_sid)]
+        with self.server.lock:
+            observed = [sid for sid in dict.fromkeys(candidates) if sid in self.server.sessions or sid in self.server.followups]
+            approval_sid = next((sid for sid in observed
+                                 if (self.server.followups.get(sid) or {}).get('status') == 'needs_approval'), None)
+            return True, approval_sid or (observed[0] if observed else None)
+
     def _session_followup_payload(self, sid, *, messages=None):
         """Return `(public_followup, outbox_items, known)` for `sid` without redundant transcript reads."""
         requested_sid = sid
+        with self.server.lock:
+            known = requested_sid in self.server.sessions
+        if not known:
+            is_integrator, child = self._integrator_followup_target(requested_sid)
+            with self.server.lock:
+                state = self.server.followups.get(child) if child else None
+                return _public_followup_state(state), [], is_integrator
         sid = teams.resolve_single_model_target(sid) or sid
         with self.server.lock:
             if requested_sid not in self.server.sessions:
@@ -2220,7 +2243,11 @@ class FollowupHandlers:
         self.send_json(status_code, body)
 
     def handle_approval(self, session_id):
-        session_id = teams.resolve_single_model_target(session_id) or session_id
+        is_integrator, child = self._integrator_followup_target(session_id)
+        if is_integrator and not child:
+            self.send_json(409, {'error': '当前没有待处理的批准请求'})
+            return
+        session_id = child or teams.resolve_single_model_target(session_id) or session_id
         provider = session_hosts.owner(session_id)['provider']
         if provider == 'claude':
             self.handle_claude_approval(session_id)

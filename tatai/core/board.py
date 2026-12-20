@@ -75,6 +75,7 @@ _EVENT_ROW_KEYS = _OBSERVER_NOTIFY_KEYS | frozenset({
     'native_session_id', 'turn_started_at', 'prompt_at', 'total_tokens', 'current_turn_tokens',
     'current_turn_usage', 'last_turn_duration_ms', 'last_turn_tokens', 'last_turn_usage', 'is_team_root',
     'origin', 'sub_origin', 'prompt', 'last_user_input', 'completed_at',
+    'desktop_awaiting_question', 'needs_input', 'awaiting_question', 'awaiting', 'needs_approval', 'pending_approvals',
 })
 
 

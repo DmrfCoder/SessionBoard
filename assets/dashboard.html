@@ -3321,6 +3321,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 }
 .integrator-dock [data-tone="blocked"] { --dock-dot: var(--status-err); }
 .integrator-dock [data-tone="deploying"] { --dock-dot: var(--status-run); }
+.integrator-dock [data-tone="pending"],
 .integrator-dock [data-tone="queued"] { --dock-dot: var(--status-ask); }
 .integrator-dock-toggle {
   min-height: 34px;
@@ -3330,6 +3331,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 }
 .integrator-dock-toggle[data-tone="blocked"] { background: var(--red-50); color: #991B1B; }
 .integrator-dock-toggle[data-tone="deploying"] { background: var(--blue-50); color: #1E40AF; }
+.integrator-dock-toggle[data-tone="pending"] { border-color: #FDE68A; background: var(--amber-50); color: #92400E; }
 .integrator-dock-toggle[data-tone="queued"] { background: var(--amber-50); color: #92400E; }
 .integrator-dock-toggle:hover { border-color: currentColor; }
 .integrator-dock-dot {
@@ -3409,6 +3411,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.task-integrator-subtitle.is-pending { color: var(--status-ask); font-weight: 650; }
 .task-integrator-project { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .worktree-integrator-overview {
   display: grid;
@@ -11138,6 +11141,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     },
     integratorDock: {
       title: "集成与发布",
+      pending: "{count} 个待处理",
       expand: "展开集成与发布",
       collapse: "收起集成与发布",
       blocked: "{count} 个受阻",
@@ -11736,6 +11740,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     },
     integratorDock: {
       title: "Integration & release",
+      pending: "{count} pending",
       expand: "Expand integration and release",
       collapse: "Collapse integration and release",
       blocked: "Blocked · {count}",
@@ -31666,7 +31671,7 @@ function activeSubagentsOf(task){
 
 function runningStaleSeconds(task,nowMs=Date.now(),extraLastMs=0){
   if(!task||task.status!=='running')return 0;
-  if(task.needs_approval||Number(task.pending_approvals)>0||task.awaiting||task.needs_input||task.status_pending)return 0;
+  if(task.needs_approval||Number(task.pending_approvals)>0||task.awaiting||task.pending_questions?.length||task.needs_input||task.status_pending)return 0;
   let subMaxSec=Number(task.subagent_activity_at||0)||0;
   for(const s of activeSubagentsOf(task)){
     if(s.updated_at>subMaxSec)subMaxSec=s.updated_at
@@ -31687,15 +31692,24 @@ function runningStaleSeconds(task,nowMs=Date.now(),extraLastMs=0){
   return elapsedSec>=STALE_RUNNING_SECONDS?elapsedSec:0
 }
 
+function integratorPendingLabel(task){
+  const labels=[];
+  if(task?.needs_approval||Number(task?.pending_approvals)>0)labels.push(uiText('status.needsApproval','待审批'));
+  if(task?.awaiting==='question'||Boolean(task?.pending_questions?.length))labels.push(uiText('status.awaitingQuestion','待回答'));
+  if(!labels.length&&task?.status==='running'&&task?.needs_input)labels.push(uiText('status.waitingInput','等待你处理'));
+  return labels.join(' · ')
+}
+
 // Running: a spinner. Done: a check, green while unread, grey once read.
 function taskStatusLabel(task,detail=false){
   if(task?.is_repo_integrator===true){
     const base=worktreeIntegratorSubtitle(worktreeIntegratorInfo(task));
-    return task.awaiting==='question'||task.pending_questions?.length?base+' · 待回答':base
+    const pending=integratorPendingLabel(task);
+    return pending?base+' · '+pending:base
   }
   if(task?.is_draft_creating||task?.status==='launching')return '创建中…';
   if(task?.needs_approval)return uiText('status.needsApproval','待审批');
-  if(task?.awaiting==='question')return uiText('status.awaitingQuestion','待回答');
+  if(task?.awaiting==='question'||task?.pending_questions?.length)return uiText('status.awaitingQuestion','待回答');
   if(task?.team?.status==='paused_checkpoint'){
     if(task.team.checkpoint?.kind==='service_restart')return '重启恢复中';
     return '待确认阶段';
@@ -31729,7 +31743,7 @@ function taskRowError(task){
 
 function statusIcon(task){
   const icon=document.createElement('i');
-  const needsAction=!!(teamGateNeedsRuling(task)||task.needs_approval||Number(task.pending_approvals)>0||task.awaiting||(task.status==='running'&&task.needs_input));
+  const needsAction=!!(teamGateNeedsRuling(task)||task.needs_approval||Number(task.pending_approvals)>0||task.awaiting||Boolean(task.pending_questions?.length)||(task.status==='running'&&task.needs_input));
   const state=needsAction?'approval':task.status_pending?'pending':task.status==='running'||task.status==='launching'||task.is_draft_creating?'running':task.unread?'done-unread':'done';
   icon.className='status-icon '+state;
   icon.setAttribute('aria-hidden','true');
@@ -31796,7 +31810,7 @@ function taskRow(task,searchHit,searchQuery){
   const staleSec=creating?0:runningStaleSeconds(task,Date.now(),latestServerMessageMs(task));
   const isStalled=staleSec>=STALE_RUNNING_SECONDS;
   const pendingApprovals=Number(task.pending_approvals||0);
-  const needsAction=!!(teamGateNeedsRuling(task)||task.needs_approval||pendingApprovals>0||task.awaiting||(task.status==='running'&&task.needs_input));
+  const needsAction=!!(teamGateNeedsRuling(task)||task.needs_approval||pendingApprovals>0||task.awaiting||Boolean(task.pending_questions?.length)||(task.status==='running'&&task.needs_input));
   const a=document.createElement('a');
   a.className='task'+(active?' selected':'')+(task.unread?' unread':'')+(task.board_archived?' archived':'');
   a.href=creating
@@ -31844,7 +31858,7 @@ function taskRow(task,searchHit,searchQuery){
   bottom.className='task-bottom';
   if(task.is_repo_integrator===true){
     const subtitle=document.createElement('span');
-    subtitle.className='task-integrator-subtitle';
+    subtitle.className='task-integrator-subtitle'+(needsAction?' is-pending':'');
     subtitle.textContent=taskStatusLabel(task);
     subtitle.title=subtitle.textContent;
     bottom.append(subtitle);
@@ -32300,7 +32314,7 @@ function attachRowSwipe(wrap,row,tray){
 
 function isTaskPending(task){
   const needsRuling=typeof teamGateNeedsRuling==='function'?teamGateNeedsRuling(task):!!(task?.team?.enabled&&task.team.status!=='running'&&task.team.final_gate_state?.status==='fuse_warning');
-  return !!(needsRuling||task?.needs_approval||Number(task?.pending_approvals)>0||task?.awaiting==='question'||(task?.status==='running'&&task?.needs_input))
+  return !!(needsRuling||task?.needs_approval||Number(task?.pending_approvals)>0||task?.awaiting==='question'||Boolean(task?.pending_questions?.length)||(task?.status==='running'&&task?.needs_input))
 }
 
 function matchesTaskSearch(task,query){
@@ -32410,6 +32424,15 @@ function setHostFilter(next){
   renderList()
 }
 
+function renderTaskRowTime(row,task){
+  const time=row.querySelector('.task-time');
+  const pt=promptTime(task);
+  if(time&&pt){
+    time.textContent=listTime(pt);
+    time.title=shortDate.format(new Date(pt*1000))
+  }
+}
+
 function listRow(task,{inRecentFinished=false}={}){
   const wrap=document.createElement('div');
   wrap.className='task-swipe';
@@ -32417,6 +32440,13 @@ function listRow(task,{inRecentFinished=false}={}){
   if(task.is_draft_creating){
     wrap.dataset.trayCount='0';
     wrap.append(taskRow(task));
+    return wrap
+  }
+  if(task.is_repo_integrator===true){
+    wrap.dataset.trayCount='0';
+    const row=taskRow(task,contentSearchHits.get(task.session_id),taskSearchQuery);
+    renderTaskRowTime(row,task);
+    wrap.append(row);
     return wrap
   }
   if(rowTitleEditSessionId&&rowTitleEditSessionId===task.session_id){
@@ -32565,12 +32595,7 @@ function listRow(task,{inRecentFinished=false}={}){
     actions.append(archive);
     (worktreeRow||bottom).append(actions)
   }
-  const time=row.querySelector('.task-time');
-  const pt=promptTime(task);
-  if(time&&pt){
-    time.textContent=listTime(pt);
-    time.title=shortDate.format(new Date(pt*1000))
-  }
+  renderTaskRowTime(row,task);
   attachRowSwipe(wrap,row,tray);
   wrap.append(tray,row);
   return wrap
@@ -32720,7 +32745,7 @@ function listRows(){
 }
 
 function groupedListRows(shown,recentFinished){
-  const pinned=sortPinnedTasks(shown.filter(task=>task.pinned));
+  const pinned=sortPinnedTasks(shown.filter(task=>task.pinned&&task.is_repo_integrator!==true));
   const pinnedIds=new Set(pinned.map(task=>task.session_id));
   const regular=shown.filter(task=>!pinnedIds.has(task.session_id));
   const nodes=[];
@@ -32764,7 +32789,7 @@ function groupedListRows(shown,recentFinished){
       const count=document.createElement('span');
       count.className='project-count';
       const running=items.filter(task=>!task.board_archived&&isRunningListTask(task)).length;
-      const unread=items.filter(task=>task.unread).length;
+      const unread=items.filter(task=>task.is_repo_integrator!==true&&task.unread).length;
       count.textContent=items.length+(running?' · '+running+' 运行':'');
       head.append(chevron,label);
       if(unread){
@@ -32853,7 +32878,7 @@ function groupedListRows(shown,recentFinished){
     label.textContent=name;
     const count=document.createElement('span');
     count.className='project-count';
-    const running=items.filter(task=>!task.board_archived&&isRunningListTask(task)).length,unread=items.filter(task=>task.unread).length;
+    const running=items.filter(task=>!task.board_archived&&isRunningListTask(task)).length,unread=items.filter(task=>task.is_repo_integrator!==true&&task.unread).length;
     count.textContent=items.length+(running?' · '+running+' 运行':'');
     head.append(chevron,folder,label);
     if(unread){
@@ -32876,7 +32901,7 @@ function groupedListRows(shown,recentFinished){
       const preferredHost='team';
       if(root)navigateToDraft({host:preferredHost,root,name,preserveHostIfExisting:true});else openNewTask({host:preferredHost})
     });
-    const archivable=items.filter(task=>!task.is_draft_creating);
+    const archivable=items.filter(task=>!task.is_draft_creating&&task.is_repo_integrator!==true);
     const allArchived=archivable.length>0&&archivable.every(task=>task.board_archived);
     const archive=document.createElement('button');
     archive.type='button';
@@ -32899,7 +32924,7 @@ function groupedListRows(shown,recentFinished){
         const row=listRow(task);
         row.classList.add('in-project');
         const titleEl=row.querySelector('.task-title');
-        if(titleEl)titleEl.textContent=typeof cleanTaskTitle==='function'?cleanTaskTitle(task):(task.title||uiText('sidebar.untitledTask','未命名任务'));
+        if(titleEl&&task.is_repo_integrator!==true)titleEl.textContent=typeof cleanTaskTitle==='function'?cleanTaskTitle(task):(task.title||uiText('sidebar.untitledTask','未命名任务'));
         children.append(row)
       }
       group.append(children)
@@ -32921,17 +32946,23 @@ function ordinaryListTasks(){
   return tasks.filter(task=>task&&task.is_repo_integrator!==true)
 }
 
-const integratorDockTones=['blocked','deploying','queued','idle'];
+function pendingIntegratorTasks(){
+  return tasks.filter(task=>task?.is_repo_integrator===true&&!task.board_archived&&isTaskPending(task))
+}
+
+const integratorDockTones=['pending','blocked','deploying','queued','idle'];
 const integratorProjectOrder=new Intl.Collator('zh-CN',{numeric:true,sensitivity:'base'});
 let integratorDockExpanded=false,integratorDockAnchor=null;
 
-function integratorDockTone(info){
+function integratorDockTone(info,task){
+  if(isTaskPending(task))return 'pending';
   if(info.status==='blocked'||info.status==='deploying')return info.status;
   return info.status==='queued'||info.pending||info.pending_merge_count>0||info.pending_deploy_count>0?'queued':'idle'
 }
 
 function integratorDockSummary(tone,entries){
   const count=entries.filter(entry=>entry.tone===tone).length;
+  if(tone==='pending')return uiText('integratorDock.pending','{count} 个待处理',{count});
   if(tone==='blocked')return uiText('integratorDock.blocked','{count} 个受阻',{count});
   if(tone==='deploying')return uiText('integratorDock.deploying','{count} 个发布中',{count});
   if(tone==='idle')return uiText('integratorDock.idle','全部空闲');
@@ -32973,8 +33004,8 @@ function renderIntegratorDock(){
   const entries=tasks.filter(task=>task?.is_repo_integrator===true).map(task=>{
     const info=worktreeIntegratorInfo(task);
     return {
-      id:task.session_id,name:taskProjectName(task),info,tone:integratorDockTone(info),
-      awaitingQuestion:task.awaiting==='question'||Boolean(task.pending_questions?.length),
+      id:task.session_id,name:taskProjectName(task),info,tone:integratorDockTone(info,task),
+      pendingLabel:integratorPendingLabel(task),
     }
   });
   dock.hidden=!entries.length;
@@ -33009,7 +33040,7 @@ function renderIntegratorDock(){
   const existing=new Map(Array.from(rows.children,row=>[row.dataset.sessionId,row]));
   const activeRow=document.activeElement;
   let anchorRow;
-  entries.forEach(({id,name,info,tone,awaitingQuestion},index)=>{
+  entries.forEach(({id,name,info,tone,pendingLabel},index)=>{
     const row=existing.get(id)||integratorDockRow(id);
     existing.delete(id);
     const current=id===selected;
@@ -33017,7 +33048,7 @@ function renderIntegratorDock(){
     row.setAttribute('aria-current',current?'page':'false');
     const [nameEl,subtitleEl]=row.children[1].children;
     if(nameEl.textContent!==name)nameEl.textContent=nameEl.title=name;
-    const subtitle=worktreeIntegratorSubtitle(info)+(awaitingQuestion?' · 待回答':'');
+    const subtitle=worktreeIntegratorSubtitle(info)+(pendingLabel?' · '+pendingLabel:'');
     if(subtitleEl.textContent!==subtitle)subtitleEl.textContent=subtitleEl.title=subtitle;
     if(rows.children[index]!==row)rows.insertBefore(row,rows.children[index]||null);
     if(id===integratorDockAnchor)anchorRow=row
@@ -33057,6 +33088,7 @@ function isRunningListTask(task){
 
 function visibleTasks(){
   let pool=unarchivedPool();
+  if(statusFilter==='pending')pool=pool.concat(pendingIntegratorTasks());
   if(hostFilter!=='all')pool=pool.filter(task=>(task.provider||'codex')===hostFilter);
   if(listMode==='group'&&selectedGroupId)pool=pool.filter(task=>taskGroupId(task)===selectedGroupId);
   pool=pool.filter(matchesStatusFilter);
@@ -33489,10 +33521,11 @@ function listTools(){
 
   const activeByHost=ordinary.filter(t=>!t.board_archived&&(hostFilter==='all'||(t.provider||'codex')===hostFilter));
   const archivedAll=ordinary.filter(t=>!!t.board_archived&&(hostFilter==='all'||(t.provider||'codex')===hostFilter));
+  const pendingIntegratorsByHost=pendingIntegratorTasks().filter(t=>hostFilter==='all'||(t.provider||'codex')===hostFilter);
   const statusCounts={
     all:activeByHost.length,
     running:activeByHost.filter(isRunningListTask).length,
-    pending:activeByHost.filter(isTaskPending).length,
+    pending:activeByHost.filter(isTaskPending).length+pendingIntegratorsByHost.length,
     unread:activeByHost.filter(t=>!!t.unread).length,
     archived:archivedAll.length
   };
@@ -33672,14 +33705,21 @@ function renderList(restoring=false,force=false){
   if(!force&&isRowTitleEditMounted())return;
   syncRunningRecentFinished();
   const ordinary=ordinaryListTasks();
-  const tasksLoadingNow=!contentSearchLoading&&typeof initialTasksLoaded==='boolean'&&!initialTasksLoaded&&!ordinary.length;
+  const pendingIntegrators=pendingIntegratorTasks();
+  const hasListTasks=ordinary.length>0||pendingIntegrators.length>0;
+  const tasksLoadingNow=!contentSearchLoading&&typeof initialTasksLoaded==='boolean'&&!initialTasksLoaded&&!hasListTasks;
   const recentKey=statusFilter==='running'?[...runningRecentFinished.keys()].sort().join(','):'';
-  const contentSearchSignature=JSON.stringify([contentSearchLoading,ordinary.filter(task=>contentSearchHits.has(task.session_id)).map(task=>{
+  const contentSearchSignature=JSON.stringify([contentSearchLoading,ordinary.concat(pendingIntegrators).filter(task=>contentSearchHits.has(task.session_id)).map(task=>{
     const hit=contentSearchHits.get(task.session_id);
     return [task.session_id,hit.snippet,hit.match_count]
   })]);
-  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+selectedGroupId+'#'+hostFilter+'#'+statusFilter+'#'+recentKey+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+[...collapsedGroups].join(',')+'#'+ordinary.map(x=>[x.session_id,x.is_draft_creating?1:0,x.provider,x.project_name,x.project_root,x.title,x.custom_title||'',x.group_id||'',x.group_name||'',x.topic_key||'',x.topic_title||'',x.source_kind||'',x.summary_one_liner||'',x.cwd,x.status,hasActiveAsyncWatch(x),isRunningListTask(x),typeof taskWatchBadge==='function'?JSON.stringify(taskWatchBadge(x)):'',typeof taskDeployCallbackBadge==='function'?JSON.stringify(taskDeployCallbackBadge(x)):'',x.handoff_report_pending===true?(x.deploy_callback||x.worktree?.deploy_callback)?.batch_seq??true:false,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof worktreeRowSignature==='function'?worktreeRowSignature(x):'',typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)+':'+(x.team.final_gate_state?.status||'')):''].join(':')).join('|')+'@'+(ordinary.some(task=>task.session_id===selected)?selected:'')+'#'+(typeof draft==='undefined'?'':draft?.id||'')+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
-  const nextSignature=signature+'#'+contentSearchSignature;
+  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+selectedGroupId+'#'+hostFilter+'#'+statusFilter+'#'+recentKey+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+[...collapsedGroups].join(',')+'#'+ordinary.map(x=>[x.session_id,x.is_draft_creating?1:0,x.provider,x.project_name,x.project_root,x.title,x.custom_title||'',x.group_id||'',x.group_name||'',x.topic_key||'',x.topic_title||'',x.source_kind||'',x.summary_one_liner||'',x.cwd,x.status,hasActiveAsyncWatch(x),isRunningListTask(x),typeof taskWatchBadge==='function'?JSON.stringify(taskWatchBadge(x)):'',typeof taskDeployCallbackBadge==='function'?JSON.stringify(taskDeployCallbackBadge(x)):'',x.handoff_report_pending===true?(x.deploy_callback||x.worktree?.deploy_callback)?.batch_seq??true:false,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.pending_questions?.length,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof worktreeRowSignature==='function'?worktreeRowSignature(x):'',typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)+':'+(x.team.final_gate_state?.status||'')):''].join(':')).join('|')+'@'+(ordinary.some(task=>task.session_id===selected)?selected:'')+'#'+(typeof draft==='undefined'?'':draft?.id||'')+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
+  const pendingSignature=JSON.stringify([pendingIntegrators.map(task=>[
+    task.session_id,task.provider,task.project_name,task.project_root,taskGroupId(task),task.group_name,
+    task.status,task.needs_approval,task.pending_approvals,task.awaiting,task.pending_questions?.length,
+    task.needs_input,task.last_activity_at,typeof worktreeRowSignature==='function'?worktreeRowSignature(task):'',
+  ]),pendingIntegrators.some(task=>task.session_id===selected)?selected:'']);
+  const nextSignature=signature+'#'+contentSearchSignature+'#'+pendingSignature;
   if(!force&&nextSignature===listSignature)return;
   const listVisible=isListVisible();
   if(listVisible&&!restoring)saveListScroll();
@@ -33689,7 +33729,7 @@ function renderList(restoring=false,force=false){
   const rows=tasksLoadingNow?[]:listRows();
   restoringListScroll=true;
   try{
-    list.replaceChildren(...(tasksLoadingNow?[loadingListNode()]:(ordinary.length?[...tools,...(rows.length?rows:[emptyListNode(true)])]:[emptyListNode(false)])));
+    list.replaceChildren(...(tasksLoadingNow?[loadingListNode()]:(hasListTasks?[...tools,...(rows.length?rows:[emptyListNode(true)])]:[emptyListNode(false)])));
     if(listVisible)list.scrollTop=savedListScrollTop
   }finally{restoringListScroll=false}
 }
@@ -34047,17 +34087,17 @@ function showTask(){
     statusEl.className='status running stalled';
     const baseTip=uiText('status.stalledTooltip','已超过 3 分钟未产生新步骤，可能正在等待耗时后台命令或系统权限弹窗');
     statusEl.title=subs.length?baseTip+'\n'+formatSubLines(subs):baseTip
-  }else if(!task?.needs_approval&&!task?.awaiting&&!task?.status_pending&&!task?.needs_input&&subs.length===1){
+  }else if(!task?.needs_approval&&!task?.awaiting&&!task?.status_pending&&!task?.pending_questions?.length&&!task?.needs_input&&subs.length===1){
     statusEl.textContent=uiText('status.runningSubagentOne','正在执行 · 子代理 {name}',{name:subs[0].name});
     statusEl.className='status running';
     statusEl.title=subs[0].name+(subs[0].summary?'：'+subs[0].summary:'')
-  }else if(!task?.needs_approval&&!task?.awaiting&&!task?.status_pending&&!task?.needs_input&&subs.length>1){
+  }else if(!task?.needs_approval&&!task?.awaiting&&!task?.status_pending&&!task?.pending_questions?.length&&!task?.needs_input&&subs.length>1){
     statusEl.textContent=uiText('status.runningSubagentMany','正在执行 · 子代理 {name} 等 {count} 个',{name:subs[0].name,count:subs.length});
     statusEl.className='status running';
     statusEl.title=formatSubLines(subs)
   }else{
     statusEl.textContent=taskStatusLabel(task,true);
-    statusEl.className='status '+(task?.needs_approval||task?.awaiting?'approval':task?.status==='running'?'running':'');
+    statusEl.className='status '+(task?.needs_approval||task?.awaiting||task?.pending_questions?.length||(task?.status==='running'&&task?.needs_input)?'approval':task?.status==='running'?'running':'');
     statusEl.title=''
   }
   if(typeof renderDetailUsage==='function')renderDetailUsage(task);
@@ -35141,6 +35181,21 @@ function blockIntegratorImagePaste(event){
   if(!event.clipboardData.types.includes('text/plain'))event.preventDefault()
 }
 
+function renderLegacyApproval(task){
+  const hasUnifiedApprovals=typeof Tatai!=='undefined'&&!!Tatai.approvals?.hasPendingTickets?.(selected);
+  const attempt=currentApprovalAttempt();
+  const visible=followup?.status==='needs_approval'&&!hasUnifiedApprovals&&!attempt?.resolved;
+  $('approval').hidden=!visible;
+  $('approval-detail').textContent=followup?.approval?.detail||(providerName(task?.provider)+' 请求批准下一步操作');
+  $('approve').disabled=$('decline').disabled=!!attempt?.busy;
+  $('approve').textContent=attempt?.busy==='accept'?'提交中…':'批准一次';
+  $('decline').textContent=attempt?.busy==='decline'?'提交中…':'拒绝';
+  $('approval-error').hidden=!attempt?.error;
+  $('approval-error').textContent=attempt?.error||'';
+  $('approve').title='';
+  return visible||hasUnifiedApprovals
+}
+
 function renderIntegratorComposer(task){
   const info=task.integrator||{};
   const running=info.status==='deploying';
@@ -35151,7 +35206,7 @@ function renderIntegratorComposer(task){
   const submitting=composerSubmitBusy(task.session_id);
   const stopping=!!(stop?.busy||stop?.requested);
   for(const id of ['open-app','copy-screen','photo-picker','settings-panel','settings-toggle','permission-control',
-    'permission-panel','permission-readonly-note','confirmation-review','approval','queued-panel','quote-preview',
+    'permission-panel','permission-readonly-note','confirmation-review','queued-panel','quote-preview',
     'retry-turn-btn','carry-over-btn']){
     const element=$(id);
     if(element)element.hidden=true
@@ -35167,7 +35222,8 @@ function renderIntegratorComposer(task){
   const questionDismissed=hasQuestions&&typeof isQuestionDismissed==='function'&&isQuestionDismissed();
   const runLabel=info.active_batch?.kind==='troubleshoot'?'排查回合':'主干部署';
   const queueLabel=info.pending_kind==='troubleshoot'?'排查':'部署';
-  const activeHint=questionDismissed
+  const hasApprovals=renderLegacyApproval(task)||Number(task.pending_approvals)>0||task.needs_approval;
+  const activeHint=hasApprovals?'模型正在等待审批，请在上方审批卡中处理。':questionDismissed
     ?'已收起待回答问题卡片，可点击右侧重新展开作答。'
     :hasQuestions
       ?'模型正在等待回答，请在上方问题卡片中选择或填写。'
@@ -35245,16 +35301,7 @@ function renderComposer(task){
   const stopNotice=interruptNotice;
   $('confirmation-review').hidden=!confirmationPendingForComposer();
   $('confirmation-review-text').textContent='请先查看上方 '+providerName(task?.provider)+' 对需求的复述。确认后才会执行原任务。';
-  const hasUnifiedApprovals=typeof Tatai!=='undefined'&&!!Tatai.approvals?.hasPendingTickets?.(selected);
-  const attempt=currentApprovalAttempt();
-  $('approval').hidden=followup?.status!=='needs_approval'||hasUnifiedApprovals||!!attempt?.resolved;
-  $('approval-detail').textContent=followup?.approval?.detail||(providerName(task?.provider)+' 请求批准下一步操作');
-  $('approve').disabled=$('decline').disabled=!!attempt?.busy;
-  $('approve').textContent=attempt?.busy==='accept'?'提交中…':'批准一次';
-  $('decline').textContent=attempt?.busy==='decline'?'提交中…':'拒绝';
-  $('approval-error').hidden=!attempt?.error;
-  $('approval-error').textContent=attempt?.error||'';
-  $('approve').title='';
+  renderLegacyApproval(task);
   renderSettings(task);
   renderAntigravityTransportControl(agy&&!isTeam);
   if(isTeam){

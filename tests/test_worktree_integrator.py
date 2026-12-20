@@ -1889,6 +1889,184 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         self.assertEqual(post_status, 409)
         handler.handle_question_answer.assert_not_called()
 
+    def integrator_pending_handler(self):
+        from tatai.web.handler import Handler
+
+        self.add_merge('integrator-pending')
+        self.dispatch()
+        run_sid, _ = self.launched[-1]
+        sid = self.row()['session_id']
+        self.board.booted_at = time.time()
+        self.board.read_markers.update(dict.fromkeys([sid, *self.board.sessions], time.time() + 10))
+        handler = object.__new__(Handler)
+        handler.server = self.board
+        handler.current_principal = Mock(return_value=SimpleNamespace(
+            kind='browser', authenticated=True, is_local=True, device_id=None,
+        ))
+        handler.from_local_browser = Mock(return_value=False)
+        handler.send_json = Mock()
+        return handler, sid, run_sid
+
+    def integrator_pending_row(self, handler, sid):
+        with patch.object(routes, '_installed_hosts_map', return_value={}):
+            routes.get_sessions(handler, '/api/sessions', None)
+        code, data = handler.send_json.call_args.args
+        self.assertEqual(code, 200)
+        return next(row for row in data['sessions'] if row['session_id'] == sid)
+
+    def assert_integrator_pending_counts(self, baseline, pending):
+        counts = summary.build_summary(self.board)
+        for key in ('pending_count', 'needs_action_count', 'attention_count'):
+            self.assertEqual(counts[key], baseline[key] + int(pending), key)
+        for key in ('total_count', 'running_count', 'unread_count'):
+            self.assertEqual(counts[key], baseline[key], key)
+
+    def test_integrator_pending_approvals_project_and_route_to_active_run(self):
+        from tatai.core.approvals.store import ApprovalStore
+
+        handler, sid, run_sid = self.integrator_pending_handler()
+        approvals = self.board.approvals = ApprovalStore(None)
+        baseline = summary.build_summary(self.board)
+        ticket = approvals.open(session_id=run_sid, endpoint='codex_app', channel='cli',
+                                kind='tool', options=['allow_once'], on_decide=Mock())
+        row = self.integrator_pending_row(handler, sid)
+        self.assertEqual((row['pending_approvals'], row['needs_approval']), (1, True))
+        self.assert_integrator_pending_counts(baseline, True)
+
+        handler.path = f'/api/approvals?state=pending&session_id={sid}'
+        routes.get_approvals(handler, handler.path, None)
+        code, data = handler.send_json.call_args.args
+        self.assertEqual(code, 200)
+        projected, = data['approvals']
+        self.assertEqual((projected['id'], projected['session_id'], projected['worker_session_id']),
+                         (ticket['id'], sid, run_sid))
+        self.assertTrue(projected['actions'])
+        handler.read_browser_json = Mock(return_value={'decision': 'allow_once'})
+        routes.post_approval_decide(handler, '', Mock(**{'group.return_value': ticket['id']}))
+        self.assertEqual(handler.send_json.call_args.args[0], 200)
+        self.assertFalse(self.integrator_pending_row(handler, sid)['needs_approval'])
+        self.assert_integrator_pending_counts(baseline, False)
+
+        worker_sid = self.add_task(self.repo, status='running')
+        teams.enable_team_session(run_sid, {'id': 'release-team', 'roles': [{'id': 'lead', 'host': 'codex'}]})
+        teams.bind_worker_session(run_sid, 'lead', worker_sid, 'codex', worker_sid)
+        teams.update_team_state(run_sid, active_worker_sid=worker_sid, status='running')
+        worker_ticket = approvals.open(session_id=worker_sid, endpoint='codex_app', channel='cli',
+                                       kind='tool', options=['allow_once'], on_decide=Mock())
+        self.assertEqual(self.integrator_pending_row(handler, sid)['pending_approvals'], 1)
+        self.assert_integrator_pending_counts(baseline, True)
+        routes.get_approvals(handler, handler.path, None)
+        projected, = handler.send_json.call_args.args[1]['approvals']
+        self.assertEqual((projected['session_id'], projected['worker_session_id']), (sid, worker_sid))
+        routes.post_approval_decide(handler, '', Mock(**{'group.return_value': worker_ticket['id']}))
+        self.assertEqual(handler.send_json.call_args.args[0], 200)
+
+        bridge = Mock()
+        self.board.followups[worker_sid] = {'status': 'needs_approval', 'bridge': bridge, 'approval': {'title': '安装'}}
+        self.assertTrue(self.integrator_pending_row(handler, sid)['needs_approval'])
+        self.assert_integrator_pending_counts(baseline, True)
+        match = Mock(**{'group.return_value': sid})
+        routes.get_followup(handler, '', match)
+        code, response = handler.send_json.call_args.args
+        self.assertEqual(code, 200)
+        self.assertEqual(response['followup']['approval'], {'title': '安装'})
+        self.assertEqual(response['outbox'], [])
+        handler.path = f'/api/sessions/{sid}/messages'
+        routes.get_messages(handler, handler.path, match)
+        code, response = handler.send_json.call_args.args
+        self.assertEqual(code, 200)
+        self.assertEqual(response['followup']['status'], 'needs_approval')
+        self.assertEqual(response['followup']['approval'], {'title': '安装'})
+        self.assertEqual(response['queued_messages'], [])
+        with patch.object(handler, 'current_principal', return_value=SimpleNamespace(kind='share_guest')):
+            routes.get_messages(handler, handler.path, match)
+            self.assertEqual(handler.send_json.call_args.args[0], 200)
+            self.assertIsNone(handler.send_json.call_args.args[1]['followup'])
+        handler.read_browser_json.return_value = {'decision': 'accept'}
+        routes.post_approval(handler, '', match)
+        bridge.approval_reply.put_nowait.assert_called_once_with('accept')
+        self.assertEqual(handler.send_json.call_args.args[0], 200)
+        self.board.followups.pop(worker_sid)
+        self.assert_integrator_pending_counts(baseline, False)
+        integration._finish(self.board, str(self.repo), self.latest_batch()['batch_id'])
+        routes.get_messages(handler, handler.path, match)
+        self.assertEqual(handler.send_json.call_args.args[0], 200)
+        self.assertIsNone(handler.send_json.call_args.args[1]['followup'])
+        routes.get_followup(handler, '', match)
+        self.assertEqual(handler.send_json.call_args.args, (200, {
+            'followup': None, 'queued_messages': [], 'outbox': [],
+        }))
+        routes.post_approval(handler, '', match)
+        self.assertEqual(handler.send_json.call_args.args[0], 409)
+
+    def test_integrator_pending_question_signals_and_launch_fallback(self):
+        from tatai.hosts.antigravity.state import antigravity_waits
+        from tatai.hosts.claude.state import claude_waits
+
+        handler, sid, run_sid = self.integrator_pending_handler()
+        task = self.board.sessions[run_sid]
+        baseline = summary.build_summary(self.board)
+        for provider, waits_for in (('antigravity', antigravity_waits), ('claude', claude_waits), ('codex', None)):
+            with self.subTest(provider=provider):
+                task['provider'] = provider
+                stamp = events.board_signature(self.board)
+                if waits_for:
+                    waits = waits_for(self.board)
+                    ticket = waits.open(run_sid, 'question', 60, {
+                        'questions': [{'question': '确认继续？', 'options': [{'label': '继续'}]}],
+                    })
+                else:
+                    task['desktop_awaiting_question'] = True
+                row = self.integrator_pending_row(handler, sid)
+                self.assertEqual(row['awaiting'], 'question')
+                self.assertTrue(row['needs_input'])
+                self.assertNotEqual(events.board_signature(self.board), stamp)
+                self.assert_integrator_pending_counts(baseline, True)
+                if waits_for:
+                    waits.close(ticket['id'])
+                else:
+                    task.pop('desktop_awaiting_question')
+                self.assertFalse(self.integrator_pending_row(handler, sid).get('needs_input'))
+                self.assert_integrator_pending_counts(baseline, False)
+
+        task['awaiting_question'] = True
+        row = self.integrator_pending_row(handler, sid)
+        self.assertEqual(row['awaiting'], 'question')
+        self.assertTrue(row['needs_input'])
+        task.pop('awaiting_question')
+
+        bridge = Mock()
+        bridge.pending_questions.return_value = [{'id': 'codex-question'}]
+        self.board.followups[run_sid] = {'bridge': bridge, 'status': 'running', 'awaiting_question': False}
+        stamp = events.board_signature(self.board)
+        self.board.followups[run_sid]['awaiting_question'] = True
+        self.assertNotEqual(events.board_signature(self.board), stamp)
+        with patch('tatai.web.handlers.codex.AppServerBridge', Mock()):
+            row = self.integrator_pending_row(handler, sid)
+            self.assertEqual(row['awaiting_ticket'], 'codex-question')
+            self.assert_integrator_pending_counts(baseline, True)
+            bridge.pending_questions.return_value = []
+            self.assertFalse(self.integrator_pending_row(handler, sid).get('needs_input'))
+            self.assert_integrator_pending_counts(baseline, False)
+
+        batch = {'batch_id': 'active', 'launch_id': 'launch-before-bind'}
+        db_row = {'active_batch_id': 'active', 'meta': {'batches': [batch]}}
+        self.assertEqual(integration.active_run_session_id(db_row), 'launch-before-bind')
+        self.assertEqual(integration.active_run_session_id({'active_batch': batch}), 'launch-before-bind')
+        self.assertIsNone(integration.active_run_session_id({'active_run_session_id': run_sid, 'active_batch': None}))
+
+        launch_sid = batch['launch_id']
+        self.assertNotIn(launch_sid, self.board.sessions)
+        self.board.followups[launch_sid] = {'status': 'needs_approval', 'bridge': bridge, 'approval': {'title': '继续'}}
+        with patch.object(integration, 'integrator_row', return_value=db_row):
+            match = Mock(**{'group.return_value': sid})
+            routes.get_followup(handler, '', match)
+            self.assertEqual(handler.send_json.call_args.args[1]['followup']['status'], 'needs_approval')
+            handler.read_browser_json = Mock(return_value={'decision': 'accept'})
+            routes.post_approval(handler, '', match)
+            self.assertEqual(handler.send_json.call_args.args[0], 200)
+            bridge.approval_reply.put_nowait.assert_called_once_with('accept')
+
     def test_deploy_prompt_requires_ask_question_on_guard_and_deferred_marker(self):
         self.add_merge('prompt-contract')
         self.dispatch()
