@@ -384,7 +384,7 @@ function showTask(){
     const label=!enabled?'合回后自动部署：已关闭（点击开启；仅在明确要求或手动操作时部署）'
       :task?.worktree?.auto_merge_on_complete===false
         ?'合回后自动部署：已开启（当前未开启自动合回，手动合并时默认勾选部署；点击关闭）'
-        :'合回后自动部署：已开启（点击关闭；本会话代码合回主干后将自动触发部署）';
+        :'合回后自动部署：已开启（点击关闭；允许模型在改动就绪时自动合回并部署，预览或暂缓时不触发）';
     autoDeployBtn.hidden=!visible;
     autoDeployBtn.disabled=busy;
     autoDeployBtn.classList.toggle('is-enabled',enabled);

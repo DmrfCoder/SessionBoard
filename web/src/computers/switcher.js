@@ -527,12 +527,12 @@ export function mountComputerSwitcher({
         expectedAgentId: target.id,
         lead: `输入「${target.name}」的 6 位访问密码，解锁后即可切换到这台电脑。`,
       });
-      return;
+      return null;
     }
     const activeId = manager.activeId();
     closePopover();
-    if (id === activeId) return;
-    await manager.switchTo(id);
+    if (id === activeId) return target || manager.active?.() || null;
+    return await manager.switchTo(id);
   }
 
   async function runPeerAction(id, action, message, run, onError) {
@@ -1485,6 +1485,7 @@ export function mountComputerSwitcher({
     closePopover,
     openBindModal,
     closeBindModal,
+    selectComputer,
     render: renderAll,
     dispose() {
       clearSettleState();

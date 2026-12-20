@@ -1450,8 +1450,8 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
 .code-fold-toggle:hover{background:#222630;color:#fff}
 
 .code-block-actions{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px;margin-left:auto}
-.code-block-bar.has-mermaid-feedback{flex-wrap:wrap}
-.has-mermaid-feedback .code-copy-btn{flex:none;margin-inline-start:auto;white-space:nowrap}
+.code-block-bar:is(.has-mermaid-feedback,.has-visual-feedback){flex-wrap:wrap}
+:is(.has-mermaid-feedback,.has-visual-feedback) .code-copy-btn{flex:none;margin-inline-start:auto;white-space:nowrap}
 .mermaid-feedback{display:flex;flex:1 1 auto;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0}
 .mermaid-status{min-width:0;overflow-wrap:anywhere}
 .mermaid-retry-btn{flex:none;min-height:26px;white-space:nowrap}
@@ -1537,7 +1537,7 @@ tower-visual-host{display:block;width:100%}
   .pin-toggle.is-pinned{background:var(--blue-50);border-color:#BFDBFE;color:#1D4ED8}
   .code-block-wrap{border-radius:11px;margin:.65em 0 .9em}
   .code-block-bar{padding:6px 11px}
-  :is(.has-mermaid-preview,.has-visual-preview) .code-block-bar,.code-block-bar.has-mermaid-feedback{padding:5px 8px;gap:4px}
+  :is(.has-mermaid-preview,.has-visual-preview) .code-block-bar,.code-block-bar:is(.has-mermaid-feedback,.has-visual-feedback){padding:5px 8px;gap:4px}
   .mermaid-retry-btn{min-height:32px}
   :is(.has-mermaid-preview,.has-visual-preview) .code-block-actions{gap:4px}
   .mermaid-view-btn,.mermaid-zoom-btn,:is(.has-mermaid-preview,.has-visual-preview) .code-block-actions .code-copy-btn{padding-inline:6px}
@@ -7814,10 +7814,22 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     let activeId = "local";
     let pollTimer = 0;
     let disposed = false;
+    let started = false;
+    let peersInFlight = false;
     let savedOrder = readSavedOrder(storage);
     const peerPrefsTs = /* @__PURE__ */ new Map();
     const pendingPeerActions = /* @__PURE__ */ new Map();
     let peersRevision = 0;
+    let readyResolved = false;
+    let resolveReady;
+    const readyPromise = new Promise((resolve) => {
+      resolveReady = resolve;
+    });
+    const markReady = () => {
+      if (readyResolved) return;
+      readyResolved = true;
+      resolveReady(allComputers());
+    };
     const canonicalKey = (comp) => {
       if (!comp) return "";
       if (comp.kind === "local" || comp.id === "local") return comp.agentId || "local";
@@ -7962,9 +7974,24 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       }
       return entry;
     }
+    function shouldSkipRestoreSaved() {
+      try {
+        const loc = globalThis.location;
+        if (!loc) return false;
+        const params = new URLSearchParams(loc.search || "");
+        const peer = params.get("peer");
+        if (typeof peer === "string" && peer.trim()) return true;
+        const task = params.get("task");
+        if (typeof task === "string" && task.trim()) return true;
+        if (/\/tasks\/[^/]+$/.test(String(loc.pathname || ""))) return true;
+      } catch {
+      }
+      return false;
+    }
     async function refreshPeers({ restoreSaved = false } = {}) {
       if (disposed) return allComputers();
       const revision = ++peersRevision;
+      peersInFlight = true;
       try {
         const res = await directFetch2(boardPath(base2, "/api/peers"), { cache: "no-store" });
         if (!res?.ok || typeof res.json !== "function") return allComputers();
@@ -7982,7 +8009,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         if (data?.ui_preferences && typeof data.ui_preferences === "object") {
           syncPreferences(data.ui_preferences, "local");
         }
-        if (restoreSaved) {
+        if (restoreSaved && !shouldSkipRestoreSaved()) {
           const saved = readSavedActive();
           if (saved && saved !== "local" && remotePeers.some((p) => p.id === saved)) {
             await switchTo(saved, { silentIfSame: true });
@@ -7995,6 +8022,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         }
         notify();
       } catch {
+      } finally {
+        peersInFlight = false;
+        markReady();
       }
       return allComputers();
     }
@@ -8135,6 +8165,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       reportMetrics(activeId, metrics);
     }
     function start() {
+      started = true;
       refreshPeers({ restoreSaved: true });
       if (!pollTimer && typeof setIntervalFn === "function") {
         pollTimer = setIntervalFn(() => {
@@ -8155,6 +8186,14 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         }
       }
       peerTransports.clear();
+      markReady();
+    }
+    function whenReady() {
+      if (readyResolved || disposed) return Promise.resolve(allComputers());
+      if (!started && !peersInFlight) {
+        return refreshPeers({ restoreSaved: false }).then(() => allComputers());
+      }
+      return readyPromise;
     }
     return {
       mode: "local",
@@ -8164,7 +8203,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       active: () => displayPeer(findById(activeId)) || localComputer,
       activeId: () => activeId,
       isActiveRemote: () => activeId !== "local",
+      whenReady,
       switchTo,
+      selectComputer: switchTo,
       reorder,
       syncPreferences,
       bind,
@@ -8891,12 +8932,12 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           expectedAgentId: target.id,
           lead: `输入「${target.name}」的 6 位访问密码，解锁后即可切换到这台电脑。`
         });
-        return;
+        return null;
       }
       const activeId = manager.activeId();
       closePopover();
-      if (id === activeId) return;
-      await manager.switchTo(id);
+      if (id === activeId) return target || manager.active?.() || null;
+      return await manager.switchTo(id);
     }
     async function runPeerAction(id, action, message, run, onError) {
       if (peerActions.has(id)) return;
@@ -9793,6 +9834,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       closePopover,
       openBindModal,
       closeBindModal,
+      selectComputer,
       render: renderAll,
       dispose() {
         clearSettleState();
@@ -11298,6 +11340,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       collapseLines: "收起",
       htmlVisualTitle: "HTML 交互图",
       htmlVisualFailed: "交互图加载失败",
+      svgVisualFailed: "SVG 渲染失败，已切回源码",
       svgLang: "SVG · 矢量图",
       svgAlt: "SVG 图表预览",
       mermaidLang: "mermaid · 图表",
@@ -11744,6 +11787,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     codeBlock: {
       htmlVisualTitle: "Interactive HTML diagram",
       htmlVisualFailed: "Could not load interactive diagram",
+      svgVisualFailed: "Could not render SVG diagram; showing source",
       svgLang: "SVG · Vector diagram",
       svgAlt: "SVG diagram preview",
       mermaidPreview: "Preview",
@@ -11755,7 +11799,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       mermaidTimeout: "Diagram loading timed out",
       mermaidSyntax: "Diagram syntax error",
       mermaidFailed: "Could not render diagram",
-      mermaidRetry: "Retry"
+      mermaidRetry: "Retry",
+      mermaidScrollHint: "Swipe to scroll · Tap to enlarge"
     }
   };
 
@@ -12382,7 +12427,16 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     return rules.join("\n");
   }
   var BARE_AMPERSAND_RE = /&(?!(?:#(?:\d+|x[0-9a-fA-F]+)|amp|lt|gt|quot|apos);)/g;
-  var VIEWBOX_RE = /^\s*-?\d+(?:\.\d+)?[\s,]+-?\d+(?:\.\d+)?[\s,]+(\d+(?:\.\d+)?)[\s,]+(\d+(?:\.\d+)?)\s*$/;
+  var SVG_NUMBER = "[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?";
+  var VIEWBOX_SEPARATOR = "(?:\\s*,\\s*|\\s+)";
+  var VIEWBOX_RE = new RegExp(
+    `^\\s*${SVG_NUMBER}${VIEWBOX_SEPARATOR}${SVG_NUMBER}${VIEWBOX_SEPARATOR}(${SVG_NUMBER})${VIEWBOX_SEPARATOR}(${SVG_NUMBER})\\s*$`
+  );
+  var SVG_PIXEL_LENGTH_RE = new RegExp(`^(${SVG_NUMBER})(?:px)?$`);
+  function positiveSvgDimension(value) {
+    const dimension = Number(value);
+    return Number.isFinite(dimension) && dimension > 0 ? dimension : void 0;
+  }
   function sanitizeVisualSvg(rawSvg, window2 = globalThis) {
     const invalid = { ok: false };
     if (typeof rawSvg !== "string" || !rawSvg.trim() || /<!doctype\b/i.test(rawSvg)) return invalid;
@@ -12442,19 +12496,25 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         }
       }
       if (!drawable) return invalid;
-      const vbMatch = VIEWBOX_RE.exec(target.documentElement.getAttribute("viewBox") || "");
-      if (vbMatch) {
-        const vbW = Number(vbMatch[1]);
-        const vbH = Number(vbMatch[2]);
-        if (vbW > 0 && vbH > 0) {
-          const wAttr = (target.documentElement.getAttribute("width") || "").trim();
-          const hAttr = (target.documentElement.getAttribute("height") || "").trim();
-          if (!wAttr || wAttr.endsWith("%")) target.documentElement.setAttribute("width", vbMatch[1]);
-          if (!hAttr || hAttr.endsWith("%")) target.documentElement.setAttribute("height", vbMatch[2]);
-        }
+      const cleanRoot = target.documentElement;
+      const vbMatch = VIEWBOX_RE.exec(cleanRoot.getAttribute("viewBox") || "");
+      const vbW = positiveSvgDimension(vbMatch?.[1]);
+      const vbH = positiveSvgDimension(vbMatch?.[2]);
+      const wAttr = (cleanRoot.getAttribute("width") || "").trim();
+      const hAttr = (cleanRoot.getAttribute("height") || "").trim();
+      let width = vbW;
+      let height = vbH;
+      if (vbW && vbH) {
+        if (!wAttr || wAttr.endsWith("%")) cleanRoot.setAttribute("width", vbMatch[1]);
+        if (!hAttr || hAttr.endsWith("%")) cleanRoot.setAttribute("height", vbMatch[2]);
+      } else {
+        width = positiveSvgDimension(SVG_PIXEL_LENGTH_RE.exec(wAttr)?.[1]);
+        height = positiveSvgDimension(SVG_PIXEL_LENGTH_RE.exec(hAttr)?.[1]);
       }
-      const svg = new window2.XMLSerializer().serializeToString(target.documentElement);
-      return { ok: true, dataUrl: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg) };
+      const svg = new window2.XMLSerializer().serializeToString(cleanRoot);
+      const result = { ok: true, dataUrl: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg) };
+      if (width && height) Object.assign(result, { width, height });
+      return result;
     } catch {
       return invalid;
     }
@@ -18112,14 +18172,14 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       title: "Git Worktree 自动合回原分支",
       label: "Worktree 自动合回默认设置",
       groupLabel: "Git Worktree 自动合回默认设置",
-      description: "新建托管 Worktree 会话的默认设置。任务干净完成、主仓干净且无冲突时自动提交并合回原分支，同时保留隔离目录支持继续追问；遇冲突或主仓脏则跳过并提示人工处理。"
+      description: "新建托管 Worktree 会话的默认设置。开启后授权模型在代码改动就绪时自主决定合回时机；纯问答、Demo 预览或要求暂缓时留在隔离分支，不触发合回或部署。关闭时一律手动合回。"
     },
     {
       key: "auto_deploy_after_merge",
       section: "worktree-auto-deploy",
       title: "合回后默认自动部署",
       label: "合回后默认自动部署",
-      description: "新建托管 Worktree 会话的默认设置。代码改动成功合回主干后自动触发主干部署。纯问答无改动，或本轮明确暂不部署时，跳过部署。可在单个会话顶栏随时切换。"
+      description: "新建托管 Worktree 会话的默认设置。开启后授权模型在改动就绪时自主决定合回并部署；纯问答、Demo 预览或要求暂缓时留在隔离分支，不触发合回或部署。关闭时一律手动部署。可在单个会话顶栏随时切换。"
     },
     {
       key: "auto_commit_main_after_deploy",
@@ -23299,6 +23359,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     }
   });
   if (switcher) {
+    computers.selectComputer = switcher.selectComputer;
     computers.start();
   }
   if (typeof globalThis.addEventListener === "function") {
@@ -23324,6 +23385,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     toast,
     net,
     computers,
+    switcher,
     i18n,
     mermaid,
     visual,
@@ -31737,7 +31799,9 @@ function taskRow(task,searchHit,searchQuery){
   const needsAction=!!(teamGateNeedsRuling(task)||task.needs_approval||pendingApprovals>0||task.awaiting||(task.status==='running'&&task.needs_input));
   const a=document.createElement('a');
   a.className='task'+(active?' selected':'')+(task.unread?' unread':'')+(task.board_archived?' archived':'');
-  a.href=boardPath(creating?'/':'/?task='+encodeURIComponent(task.session_id));
+  a.href=creating
+    ?(typeof boardListUrl==='function'?boardListUrl():boardPath('/'))
+    :(typeof boardTaskUrl==='function'?boardTaskUrl(task.session_id):boardPath('/?task='+encodeURIComponent(task.session_id)));
   a.setAttribute('aria-current',active?'true':'false');
   const top=document.createElement('div');
   top.className='task-top';
@@ -32883,7 +32947,7 @@ function integratorDockRow(id){
   const row=document.createElement('a');
   row.className='integrator-dock-row';
   row.dataset.sessionId=id;
-  row.href=boardPath('/?task='+encodeURIComponent(id));
+  row.href=typeof boardTaskUrl==='function'?boardTaskUrl(id):boardPath('/?task='+encodeURIComponent(id));
   row.addEventListener('click',event=>{
     if(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
     event.preventDefault();
@@ -34025,7 +34089,7 @@ function showTask(){
     const label=!enabled?'合回后自动部署：已关闭（点击开启；仅在明确要求或手动操作时部署）'
       :task?.worktree?.auto_merge_on_complete===false
         ?'合回后自动部署：已开启（当前未开启自动合回，手动合并时默认勾选部署；点击关闭）'
-        :'合回后自动部署：已开启（点击关闭；本会话代码合回主干后将自动触发部署）';
+        :'合回后自动部署：已开启（点击关闭；允许模型在改动就绪时自动合回并部署，预览或暂缓时不触发）';
     autoDeployBtn.hidden=!visible;
     autoDeployBtn.disabled=busy;
     autoDeployBtn.classList.toggle('is-enabled',enabled);
@@ -37319,7 +37383,7 @@ const MERMAID_STREAM_DELAY=180;
 const diagramViewCache=new Map();
 const mermaidStreamTimers=new Map();
 
-function isStreamingMermaidMarkdown({inPreview,sessionId,source}){
+function isStreamingDiagramMarkdown({inPreview,sessionId,source}){
   if(inPreview)return false;
   if(!sessionId||typeof selected==='undefined'||selected!==sessionId||typeof serverMessages==='undefined'||
     typeof tasks==='undefined'||typeof conversationIsRunning!=='function')return false;
@@ -37435,13 +37499,39 @@ function mountDiagramCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,stage,s
   syncView(diagramViewCache.get(viewKey)||'preview');
 }
 
-function mountVisualCodePreview(visual,kind,rawCode,preview){
+function showSvgVisualFailure(bar){
+  bar.removeAttribute('data-svg-preview-pending');
+  bar.classList.add('has-visual-feedback');
+  const status=document.createElement('span');
+  status.className='visual-diagram-status';
+  status.setAttribute('role','status');
+  status.textContent=uiText('codeBlock.svgVisualFailed','SVG 渲染失败，已切回源码');
+  bar.append(status);
+}
+
+function mountVisualCodePreview(visual,kind,rawCode,preview,streaming){
   if(kind==='svg'){
     const result=visual.sanitizeVisualSvg(rawCode);
-    if(!result.ok)return;
+    if(!result.ok){
+      if(streaming&&!/<\/svg\s*>/i.test(rawCode))preview.bar.setAttribute('data-svg-preview-pending','');
+      else showSvgVisualFailure(preview.bar);
+      return;
+    }
     const altText=uiText('codeBlock.svgAlt','SVG 图表预览');
     const open=()=>{if(typeof openLightbox==='function')openLightbox(result.dataUrl,altText)};
-    mountDiagramCodePreview({...preview,kind:'visual',open,stage:makeDiagramImage(result.dataUrl,altText,open),
+    const {width,height}=result;
+    const dimensions=width>0&&height>0?{width,height}:null;
+    const stage=makeDiagramImage(result.dataUrl,altText,open,dimensions);
+    let scrollHint;
+    if(dimensions&&width>=720){
+      stage.classList.add('is-wide-diagram');
+      if(width>=1200&&width/Math.max(1,height)>=2.2)stage.classList.add('is-ultra-wide-diagram');
+      scrollHint=document.createElement('div');
+      scrollHint.className='mermaid-mobile-scroll-hint';
+      scrollHint.textContent=uiText('codeBlock.mermaidScrollHint','左右滑动查看 · 点图放大');
+      preview.wrap.insertBefore(scrollHint,preview.pre);
+    }
+    mountDiagramCodePreview({...preview,kind:'visual',open,stage,scrollHint,
       label:uiText('codeBlock.svgLang','SVG · 矢量图')});
     return;
   }
@@ -37611,7 +37701,8 @@ function enhanceMarkdownCodeBlocks(element,options={}){
     const kind=visual?.classifyVisualCodeBlock(language,rawCode);
     if(kind){
       const viewKey=(options.sessionId||'')+':visual:'+(options.foldPrefix||'')+':'+index+':'+rawCode.length+':'+rawCode.slice(0,40);
-      mountVisualCodePreview(visual,kind,rawCode,{wrap,bar,pre,foldBtn,langLabel,copyBtn,viewKey});
+      if(kind==='svg')streaming??=isStreamingDiagramMarkdown(options);
+      mountVisualCodePreview(visual,kind,rawCode,{wrap,bar,pre,foldBtn,langLabel,copyBtn,viewKey},streaming);
       continue;
     }
     if(language!=='mermaid'&&language!=='mmd')continue;
@@ -37622,7 +37713,7 @@ function enhanceMarkdownCodeBlocks(element,options={}){
     const cached=mermaid.getCached?.(rawCode);
     if(cached){mountMermaidCodePreview({...preview,rendered:cached});continue}
     const render=()=>renderMermaidCodeBlock(mermaid,rawCode,preview);
-    streaming??=isStreamingMermaidMarkdown(options);
+    streaming??=isStreamingDiagramMarkdown(options);
     if(streaming){
       const supported=mermaid.isSupported?.(rawCode);
       if(supported===false)continue;
@@ -38800,6 +38891,9 @@ function renderConversation(){
     });
     let cached=messageNodes.get(group.key);
     if(cached&&JSON.stringify(cached.signatures)===JSON.stringify(signatures)){
+      if(!sessionRunning||group!==lastServerGroup){
+        for(const bar of cached.node.querySelectorAll('[data-svg-preview-pending]'))showSvgVisualFailure(bar);
+      }
       if(group.process)updateProcessSummary(cached.node,group.items,group.replySource,isLive,staleSec,groupSubs,isLive?liveMetricsText:'',isLive?liveMetricsTitle:'');
       nodes.push(cached.node);
       continue
@@ -43561,6 +43655,7 @@ function drawWorktreeIntegrator(state,bar){
 
 function worktreeIsMerged(wt,detail,autoMerge,job){
   if(!wt.managed_by_tower||detail?.has_uncommitted||detail?.has_unmerged_unpushed)return false;
+  if(autoMerge?.state==='skipped'&&autoMerge?.reason==='model_held')return false;
   if(job)return worktreeJobMerged(job)&&
     (!job.head_commit||!detail?.head_commit||job.head_commit===detail.head_commit);
   const mergedHead=wt.meta?.merged_head||autoMerge?.merged_head;
@@ -43780,6 +43875,7 @@ function drawWorktreeDetail(state){
         const toggle=worktreeCheck('完成后自动合回',autoMergeRequest?.checked??(wt.auto_merge_on_complete!==false),
           checked=>changeWorktreeAutoMerge(state,checked));
         toggle.wrapper.classList.add('worktree-auto-merge-toggle');
+        toggle.wrapper.title='开启后允许模型在代码改动就绪时自动合回主干；纯预览、问答或要求暂缓时留在隔离分支';
         toggle.input.disabled=!!autoMergeRequest;
         controls.append(toggle.wrapper)
       }
@@ -43806,6 +43902,11 @@ function drawWorktreeDetail(state){
         leaseBanner.append(actions)
       }
       bar.append(leaseBanner)
+    }
+    if(autoMerge?.state==='skipped'&&autoMerge?.reason==='model_held'&&!isMerged&&!notice){
+      const held=worktreeNode('div',autoMerge.message||'改动暂留隔离分支（本轮未触发合回）','worktree-hint');
+      held.setAttribute('role','status');
+      bar.append(held)
     }
     if(autoMerge?.state==='skipped'&&mergeBlocker==='user_skipped'&&!notice){
       const skipped=worktreeNode('div',autoMerge.message||'已跳过本轮自动合回','worktree-hint');
@@ -46982,6 +47083,238 @@ function pathSelection(){
   return idPattern.test(id||'')?id:null
 }
 
+function peerSelection(search=location.search){
+  const raw=new URLSearchParams(search||'').get('peer');
+  const val=typeof raw==='string'?raw.trim():'';
+  return val||null
+}
+
+function isRemotePeerQuery(val){
+  const clean=typeof val==='string'?val.trim():'';
+  return Boolean(clean&&clean.toLowerCase()!=='local')
+}
+
+function hasRemoteUrlPeer(){
+  return isRemotePeerQuery(peerSelection())
+}
+
+function matchPeerComputer(computers,rawPeer){
+  const query=typeof rawPeer==='string'?rawPeer.trim():'';
+  if(!query||query.toLowerCase()==='local')return null;
+  const candidates=(Array.isArray(computers)?computers:[]).filter(c=>c&&c.id&&c.id!=='local'&&c.kind!=='local');
+  const exact=candidates.find(c=>String(c.id)===query);
+  if(exact)return exact;
+  const lower=query.toLowerCase();
+  for(const field of ['alias','slug','name']){
+    const matched=candidates.find(c=>{
+      const v=typeof c[field]==='string'?c[field].trim():'';
+      return v&&v.toLowerCase()===lower
+    });
+    if(matched)return matched
+  }
+  return null
+}
+
+function peerParamForComputer(comp){
+  if(!comp||comp==='local')return null;
+  if(typeof comp==='string')return comp.toLowerCase()==='local'?null:comp;
+  if(!comp.id||comp.id==='local'||comp.kind==='local')return null;
+  return String(comp.id)
+}
+
+function activePeerParam(){
+  if(typeof Tatai==='undefined'||!Tatai.computers)return null;
+  if(Tatai.computers.mode==='relay')return null;
+  const id=typeof Tatai.computers.activeId==='function'?Tatai.computers.activeId():'';
+  if(!id||id==='local')return null;
+  const comp=typeof Tatai.computers.active==='function'?Tatai.computers.active():null;
+  if(comp&&(comp.id==='local'||comp.kind==='local'))return null;
+  return String(comp?.id||id)
+}
+
+function boardListUrl(peer=activePeerParam()){
+  const p=peerParamForComputer(peer);
+  return p?boardPath('/?peer='+encodeURIComponent(p)):boardPath('/')
+}
+
+function boardTaskUrl(id,peer=activePeerParam()){
+  const p=peerParamForComputer(peer);
+  return p
+    ?boardPath('/?task='+encodeURIComponent(id)+'&peer='+encodeURIComponent(p))
+    :boardPath('/?task='+encodeURIComponent(id))
+}
+
+function syncUrlForActiveComputer({taskId=selected,preserveTaskPath=false,peerOverride=undefined}={}){
+  if(typeof isShareGuest==='function'&&isShareGuest())return;
+  if(typeof Tatai!=='undefined'&&Tatai.computers?.mode==='relay')return;
+  const peer=peerOverride!==undefined?peerParamForComputer(peerOverride):activePeerParam();
+  let nextUrl;
+  const relPath=location.pathname.startsWith(boardBase)?location.pathname.slice(boardBase.length):location.pathname;
+  if(preserveTaskPath&&taskId&&relPath==='/tasks/'+encodeURIComponent(taskId)){
+    const params=new URLSearchParams(location.search||'');
+    if(peer)params.set('peer',peer);
+    else params.delete('peer');
+    const qs=params.toString();
+    nextUrl=location.pathname+(qs?'?'+qs:'');
+  }else{
+    nextUrl=taskId?boardTaskUrl(taskId,peer):boardListUrl(peer);
+  }
+  const curUrl=location.pathname+location.search;
+  const baseState=history.state&&typeof history.state==='object'?history.state:{};
+  const nextState=taskId?{...baseState,sbNav:'detail',taskId}:{...baseState,sbNav:'list'};
+  if(!taskId)delete nextState.taskId;
+  if(curUrl!==nextUrl){
+    history.replaceState(nextState,'',nextUrl);
+  }
+}
+
+let peerNavSeq=0;
+let pendingUrlTarget=null;
+
+function cancelPendingUrlPeer(){
+  peerNavSeq++;
+  pendingUrlTarget=null
+}
+
+function consumePendingUrlTarget(peerId){
+  if(!pendingUrlTarget||pendingUrlTarget.peerId!==peerId)return null;
+  const hit=pendingUrlTarget;
+  pendingUrlTarget=null;
+  return hit
+}
+
+async function waitForComputerList(computers){
+  if(!computers)return [];
+  try{
+    if(typeof computers.whenReady==='function')await computers.whenReady();
+    else if(typeof computers.refreshPeers==='function'){
+      const existing=typeof computers.list==='function'?computers.list():[];
+      if(!existing.some(c=>c&&c.id!=='local'&&c.kind!=='local'))await computers.refreshPeers();
+    }
+  }catch(e){}
+  return typeof computers.list==='function'?computers.list():[]
+}
+
+async function invokeSelectComputer(id){
+  const comp=typeof Tatai!=='undefined'?Tatai.computers:null;
+  const sw=typeof Tatai!=='undefined'?Tatai.switcher:null;
+  if(typeof comp?.selectComputer==='function')return await comp.selectComputer(id);
+  if(typeof sw?.selectComputer==='function')return await sw.selectComputer(id);
+  if(typeof comp?.switchTo==='function')return await comp.switchTo(id);
+  return null
+}
+
+function isOfflinePeerState(comp){
+  if(!comp)return false;
+  return ['offline','waiting','revoked','keyLost','disconnected'].includes(comp.state)
+}
+
+function notifyPeerNotice(kind,target){
+  const show=typeof Tatai!=='undefined'&&typeof Tatai.toast?.show==='function'?Tatai.toast.show:null;
+  if(!show)return;
+  if(kind==='unknown'){
+    show('未找到设备「'+String(target||'')+'」，已保持在当前电脑','info');
+    return
+  }
+  const label=String(target?.name||target?.alias||target?.slug||target?.id||'远程电脑');
+  if(kind==='unpaired'){
+    show('设备「'+label+'」尚未解锁，请先输入访问密码','info');
+  }else if(kind==='revoked'){
+    show('设备「'+label+'」的授权已失效，请重新验证密码','info');
+  }else if(kind==='offline'){
+    show('设备「'+label+'」当前离线，正在等待重连','info');
+  }
+}
+
+async function applyUrlPeer({rawPeer,sessionId=null,fromPopState=false}={}){
+  const seq=++peerNavSeq;
+  const computers=typeof Tatai!=='undefined'?Tatai.computers:null;
+  const wantedRemote=isRemotePeerQuery(rawPeer);
+  if(!computers){
+    if(wantedRemote)notifyPeerNotice('unknown',rawPeer);
+    return {status:wantedRemote?'unknown':'local',switched:false}
+  }
+  const list=await waitForComputerList(computers);
+  if(seq!==peerNavSeq)return {status:'stale',switched:false};
+
+  if(!wantedRemote){
+    const curId=typeof computers.activeId==='function'?computers.activeId():'local';
+    if(computers.mode!=='relay'&&curId&&curId!=='local'){
+      pendingUrlTarget={peerId:'local',sessionId,rawPeer:''};
+      try{
+        await invokeSelectComputer('local');
+      }catch(e){
+        pendingUrlTarget=null;
+        return {status:'error',switched:false}
+      }
+      if(seq!==peerNavSeq)return {status:'stale',switched:false};
+      const unconsumed=consumePendingUrlTarget('local');
+      if(unconsumed){
+        if(sessionId&&selected!==sessionId)select(sessionId,true);
+        else if(!sessionId&&fromPopState&&(selected||draft))select(null,false);
+        syncUrlForActiveComputer({taskId:sessionId||selected,preserveTaskPath:!!sessionId,peerOverride:null});
+      }
+      return {status:'local',switched:true}
+    }
+    if(fromPopState){
+      if(sessionId!==selected||!!draft)select(sessionId,!!sessionId);
+      if(typeof refresh==='function')refresh();
+    }
+    return {status:'local',switched:false}
+  }
+
+  const matched=matchPeerComputer(list,rawPeer);
+  if(!matched){
+    notifyPeerNotice('unknown',rawPeer);
+    return {status:'unknown',switched:false,rawPeer}
+  }
+
+  if(matched.state==='unpaired'||matched.needsUnlock){
+    try{
+      await invokeSelectComputer(matched.id);
+    }catch(e){}
+    if(typeof Tatai==='undefined'||!Tatai.switcher)notifyPeerNotice('unpaired',matched);
+    return {status:'unpaired',switched:false,peer:matched}
+  }
+
+  if(isOfflinePeerState(matched)){
+    notifyPeerNotice(matched.state==='revoked'||matched.state==='keyLost'?'revoked':'offline',matched);
+  }
+
+  const prevActiveId=typeof computers.activeId==='function'?computers.activeId():'';
+  const alreadyActive=prevActiveId===matched.id;
+  pendingUrlTarget={peerId:matched.id,sessionId,rawPeer};
+  try{
+    await invokeSelectComputer(matched.id);
+  }catch(e){
+    pendingUrlTarget=null;
+    notifyPeerNotice('offline',matched);
+    return {status:'error',switched:false,peer:matched}
+  }
+  if(seq!==peerNavSeq)return {status:'stale',switched:false};
+  const unconsumed=consumePendingUrlTarget(matched.id);
+  if(alreadyActive||unconsumed){
+    if(sessionId){
+      if(selected!==sessionId||!!draft)select(sessionId,true);
+    }else if(fromPopState&&(selected||draft)){
+      select(null,false);
+    }
+    syncUrlForActiveComputer({taskId:sessionId||selected,preserveTaskPath:!!sessionId,peerOverride:matched});
+    if(alreadyActive&&typeof refresh==='function')refresh();
+  }
+  return {status:isOfflinePeerState(matched)?'offline':'matched',switched:!alreadyActive,peer:matched}
+}
+
+function defaultLocalInitialSelection(){
+  const mobile=typeof isMobileLayout==='function'&&isMobileLayout();
+  if(mobile||!Array.isArray(tasks)||!tasks.length)return null;
+  const pref=typeof hydratedSelectedId==='string'?hydratedSelectedId:null;
+  return pref&&tasks.some(x=>x&&x.session_id===pref)?pref:(
+    tasks.find(x=>x&&!x.board_archived&&x.is_repo_integrator!==true)?.session_id||
+    tasks.find(x=>x&&!x.board_archived)?.session_id||tasks[0]?.session_id||null
+  )
+}
+
 function select(id,markAsRead=false,opts=null){
   const task=id&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id)||null:null;
   if(typeof cancelOtherMessagePrefetches==='function')cancelOtherMessagePrefetches(id,{keepStamp:task?.content_stamp});
@@ -47179,21 +47512,22 @@ let backPending=false,backFallbackTimer=0;
 
 function initNavigation(){
   let initialId=pathSelection();
+  const rawPeer=peerSelection();
+  const remotePeerRequested=isRemotePeerQuery(rawPeer);
   const preservedFromList=history.state?.sbNav==='detail'&&history.state?.fromList===true&&history.length>1;
   const mobile=typeof isMobileLayout==='function'&&isMobileLayout();
-  if(!initialId&&!mobile&&Array.isArray(tasks)&&tasks.length){
-    const pref=typeof hydratedSelectedId==='string'?hydratedSelectedId:null;
-    initialId=pref&&tasks.some(x=>x&&x.session_id===pref)?pref:(
-      tasks.find(x=>x&&!x.board_archived&&x.is_repo_integrator!==true)?.session_id||
-      tasks.find(x=>x&&!x.board_archived)?.session_id||tasks[0]?.session_id||null
-    );
+  if(!remotePeerRequested&&!initialId){
+    initialId=defaultLocalInitialSelection();
   }
   const detailUrl=location.pathname+location.search;
   if(initialId&&mobile&&!preservedFromList){
-    history.replaceState({sbNav:'list',syntheticBase:true},'',boardPath('/'));
+    history.replaceState({sbNav:'list',syntheticBase:true},'',boardListUrl(remotePeerRequested?rawPeer:null));
     history.pushState({sbNav:'detail',fromList:true,taskId:initialId},'',detailUrl)
   }else{
     history.replaceState(initialId?{sbNav:'detail',fromList:preservedFromList,taskId:initialId}:{sbNav:'list'},'',detailUrl)
+  }
+  if(remotePeerRequested){
+    return applyUrlPeer({rawPeer,sessionId:initialId,fromPopState:false})
   }
   select(initialId,!!initialId)
 }
@@ -47203,7 +47537,7 @@ function navigateToTask(id,markAsRead=true){
   if(typeof id==='string'&&id.startsWith('draft:')){navigateToPendingDraft(id.slice(6));return}
   backPending=false;
   clearTimeout(backFallbackTimer);
-  const url=boardPath('/?task='+encodeURIComponent(id));
+  const url=boardTaskUrl(id);
   if(selected===id&&!draft){
     if(typeof messageCache!=='undefined')messageCache?.touch?.(id,{opened:true});
     if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(true);
@@ -47265,7 +47599,7 @@ function navigateToDraft(preset,pendingDraft=null){
   backPending=false;
   clearTimeout(backFallbackTimer);
   if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(false);
-  const url=boardPath('/'),mobile=isMobileLayout(),inDetail=!!selected||!!draft||history.state?.sbNav==='detail';
+  const url=boardListUrl(),mobile=isMobileLayout(),inDetail=!!selected||!!draft||history.state?.sbNav==='detail';
   if(mobile&&!inDetail)history.pushState({sbNav:'detail',fromList:true,draft:true},'',url);else history.replaceState({sbNav:'detail',fromList:mobile&&!!history.state?.fromList,draft:true},'',url);
   startDraft(preset,pendingDraft)
 }
@@ -47279,12 +47613,12 @@ function navigateBackToList(){
     backFallbackTimer=setTimeout(()=>{
       if(!backPending)return;
       backPending=false;
-      history.replaceState({sbNav:'list'},'',boardPath('/'));
+      history.replaceState({sbNav:'list'},'',boardListUrl());
       select(null)
     },250);
     history.back()
   }else{
-    history.replaceState({sbNav:'list'},'',boardPath('/'));
+    history.replaceState({sbNav:'list'},'',boardListUrl());
     select(null)
   }
 }
@@ -47295,11 +47629,17 @@ function handlePopState(){
   if(typeof filePreviewOpen!=='undefined'&&filePreviewOpen&&!$('lightbox').hidden&&history.state?.sbFilePreview&&!history.state?.sbLightbox){closeLightbox(true);return}
   closeTransientOverlays();
   const id=pathSelection();
-  if(!id&&history.state?.draft)history.replaceState({sbNav:'list'},'',boardPath('/'));else if(history.state?.sbLightbox||history.state?.sbFilePreview){
+  const rawPeer=peerSelection();
+  if(!id&&history.state?.draft)history.replaceState({sbNav:'list'},'',boardListUrl(isRemotePeerQuery(rawPeer)?rawPeer:activePeerParam()));else if(history.state?.sbLightbox||history.state?.sbFilePreview){
     const cleanState={...history.state};
     delete cleanState.sbLightbox;
     delete cleanState.sbFilePreview;
     history.replaceState(cleanState,'',location.pathname+location.search)
+  }
+  const computers=typeof Tatai!=='undefined'?Tatai.computers:null;
+  const needsPeerSync=Boolean(computers&&(isRemotePeerQuery(rawPeer)||(computers.mode!=='relay'&&computers.isActiveRemote?.())));
+  if(needsPeerSync){
+    return applyUrlPeer({rawPeer,sessionId:id,fromPopState:true})
   }
   if(id!==selected||!!draft)select(id,!!id);
   refresh()
@@ -48239,6 +48579,9 @@ function handleComputerSwitched(detail){
   if(!detail)return;
   if(typeof closeTeamMentionPopover==='function')closeTeamMentionPopover();
   const prevId=detail.prevId,nextId=detail.id;
+  const urlTarget=typeof consumePendingUrlTarget==='function'?consumePendingUrlTarget(nextId):null;
+  const targetSessionId=urlTarget?.sessionId||null;
+  if(!urlTarget&&typeof cancelPendingUrlPeer==='function')cancelPendingUrlPeer();
   if(prevId&&prevId!==nextId){
     if(selected&&(!tasksOwnerComputerId||tasksOwnerComputerId===prevId))promptDrafts.save(selected,$('prompt')?.value||'');
     if(!tasksOwnerComputerId||tasksOwnerComputerId===prevId)saveComputerNodeCaches(prevId);
@@ -48372,7 +48715,9 @@ function handleComputerSwitched(detail){
     if(list&&snap?.listScrollTop)list.scrollTop=snap.listScrollTop;
     const realTasks=tasks.filter(task=>!task.is_draft_creating);
     const wanted=snap?.selected&&realTasks.some(x=>x.session_id===snap.selected)?snap.selected:(realTasks.find(x=>!x.board_archived)?.session_id||realTasks[0]?.session_id||null);
-    if(wanted&&matchMedia('(min-width:761px)').matches){
+    if(targetSessionId){
+      select(targetSessionId,true);
+    }else if(wanted&&matchMedia('(min-width:761px)').matches){
       select(wanted,false,{skipNetworkIfFresh:true});
     }else{
       select(null,false);
@@ -48400,12 +48745,25 @@ function handleComputerSwitched(detail){
       searchToggle.setAttribute('aria-expanded','false');
       searchToggle.classList?.remove?.('is-open','has-query');
     }
-    select(null,false);
     const targetName=detail.next?.name||'远程电脑';
-    if(typeof loadingListNode==='function')list.replaceChildren(loadingListNode('正在连接「'+targetName+'」…'));
-    else renderComputerLoadingSkeleton();
-    const loadingView=typeof loadingConversationNode==='function'?loadingConversationNode('正在连接「'+targetName+'」并加载会话…'):empty('正在连接「'+targetName+'」并读取会话…');
-    messages.replaceChildren(loadingView);
+    if(targetSessionId){
+      select(targetSessionId,true);
+      if(typeof loadingListNode==='function')list.replaceChildren(loadingListNode('正在连接「'+targetName+'」…'));
+      else renderComputerLoadingSkeleton();
+    }else{
+      select(null,false);
+      if(typeof loadingListNode==='function')list.replaceChildren(loadingListNode('正在连接「'+targetName+'」…'));
+      else renderComputerLoadingSkeleton();
+      const loadingView=typeof loadingConversationNode==='function'?loadingConversationNode('正在连接「'+targetName+'」并加载会话…'):empty('正在连接「'+targetName+'」并读取会话…');
+      messages.replaceChildren(loadingView);
+    }
+  }
+  if(typeof syncUrlForActiveComputer==='function'){
+    syncUrlForActiveComputer({
+      taskId:targetSessionId||selected,
+      preserveTaskPath:Boolean(targetSessionId),
+      peerOverride:detail.next||nextId,
+    });
   }
 
   // Keep connection indicator calm when switching to a background-synced computer.
@@ -48500,13 +48858,6 @@ function hydrateInitialBoardCache(){
 $('approve').addEventListener('click',()=>decide('accept'));
 $('decline').addEventListener('click',()=>decide('decline'));
 addEventListener('popstate',handlePopState);
-hydrateInitialBoardCache();
-if(typeof hydrateOpenDrafts==='function')hydrateOpenDrafts();
-if(typeof renderDraftDock==='function')renderDraftDock();
-if(!(typeof isShareGuest==='function'&&isShareGuest()))initNavigation();
-const initialRefreshJob=Promise.resolve(refresh());
-schedulePoll();
-connectEvents();
 let secondaryLoaded=false;
 const loadSecondaryBoot=()=>{
   if(secondaryLoaded)return;
@@ -48518,8 +48869,40 @@ const loadSecondaryBoot=()=>{
   loadClaudeUsage();
   loadAntigravityUsage()
 };
-initialRefreshJob.finally(loadSecondaryBoot);
-setTimeout(loadSecondaryBoot,160);
+const isGuestBoot=typeof isShareGuest==='function'&&isShareGuest();
+const hasRemotePeerBoot=!isGuestBoot&&typeof hasRemoteUrlPeer==='function'&&hasRemoteUrlPeer();
+if(hasRemotePeerBoot){
+  if(typeof hydrateOpenDrafts==='function')hydrateOpenDrafts();
+  if(typeof renderDraftDock==='function')renderDraftDock();
+  Promise.resolve(initNavigation()).then(res=>{
+    if(res?.switched||res?.status==='stale')return;
+    if(res?.status==='matched'||res?.status==='offline'){
+      schedulePoll();
+      connectEvents();
+      setTimeout(loadSecondaryBoot,160);
+      return;
+    }
+    hydrateInitialBoardCache();
+    const fallbackId=typeof defaultLocalInitialSelection==='function'?defaultLocalInitialSelection():null;
+    if(fallbackId&&!selected&&!draft)select(fallbackId,true);
+    else if(!selected&&!draft)select(null,false);
+    const initialRefreshJob=Promise.resolve(refresh());
+    schedulePoll();
+    connectEvents();
+    initialRefreshJob.finally(loadSecondaryBoot);
+    setTimeout(loadSecondaryBoot,160);
+  });
+}else{
+  hydrateInitialBoardCache();
+  if(typeof hydrateOpenDrafts==='function')hydrateOpenDrafts();
+  if(typeof renderDraftDock==='function')renderDraftDock();
+  if(!isGuestBoot)initNavigation();
+  const initialRefreshJob=Promise.resolve(refresh());
+  schedulePoll();
+  connectEvents();
+  initialRefreshJob.finally(loadSecondaryBoot);
+  setTimeout(loadSecondaryBoot,160);
+}
 setInterval(loadClaudeUsage,60000);
 setInterval(loadAntigravityUsage,60000);
 setInterval(loadModels,300000);

@@ -381,6 +381,10 @@ function enterBoard(active, records) {
   pool.init(active, records);
   if (!switcherMount) {
     switcherMount = mountComputerSwitcher({manager: pool, doc, win});
+    if (switcherMount) {
+      pool.selectComputer = switcherMount.selectComputer;
+      win.Tatai.switcher = switcherMount;
+    }
   }
   let explained = false;
   primaryConnection.subscribe(async (status) => {

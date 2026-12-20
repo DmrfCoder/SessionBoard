@@ -35,14 +35,14 @@ const WORKTREE_SETTINGS = [
     title: 'Git Worktree 自动合回原分支',
     label: 'Worktree 自动合回默认设置',
     groupLabel: 'Git Worktree 自动合回默认设置',
-    description: '新建托管 Worktree 会话的默认设置。任务干净完成、主仓干净且无冲突时自动提交并合回原分支，同时保留隔离目录支持继续追问；遇冲突或主仓脏则跳过并提示人工处理。',
+    description: '新建托管 Worktree 会话的默认设置。开启后授权模型在代码改动就绪时自主决定合回时机；纯问答、Demo 预览或要求暂缓时留在隔离分支，不触发合回或部署。关闭时一律手动合回。',
   },
   {
     key: 'auto_deploy_after_merge',
     section: 'worktree-auto-deploy',
     title: '合回后默认自动部署',
     label: '合回后默认自动部署',
-    description: '新建托管 Worktree 会话的默认设置。代码改动成功合回主干后自动触发主干部署。纯问答无改动，或本轮明确暂不部署时，跳过部署。可在单个会话顶栏随时切换。',
+    description: '新建托管 Worktree 会话的默认设置。开启后授权模型在改动就绪时自主决定合回并部署；纯问答、Demo 预览或要求暂缓时留在隔离分支，不触发合回或部署。关闭时一律手动部署。可在单个会话顶栏随时切换。',
   },
   {
     key: 'auto_commit_main_after_deploy',

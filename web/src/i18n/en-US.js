@@ -211,6 +211,7 @@ export const EN_US = {
   codeBlock: {
     htmlVisualTitle: 'Interactive HTML diagram',
     htmlVisualFailed: 'Could not load interactive diagram',
+    svgVisualFailed: 'Could not render SVG diagram; showing source',
     svgLang: 'SVG · Vector diagram',
     svgAlt: 'SVG diagram preview',
     mermaidPreview: 'Preview',
@@ -223,5 +224,6 @@ export const EN_US = {
     mermaidSyntax: 'Diagram syntax error',
     mermaidFailed: 'Could not render diagram',
     mermaidRetry: 'Retry',
+    mermaidScrollHint: 'Swipe to scroll · Tap to enlarge',
   },
 };

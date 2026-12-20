@@ -1,5 +1,9 @@
+from pathlib import Path
+import sys
 import unittest
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from tatai.core import prompts, teams
 
@@ -16,33 +20,28 @@ class TeamVisualPromptTests(unittest.TestCase):
         self.assertEqual(teams.strip_team_envelopes(prompt), instruction)
         return prompt
 
-    def test_model_family_wins_over_host_with_host_defaults(self):
-        svg_preference = '优先用结构化 `svg`，需要交互时用 `html-visual`。'
-        cases = [
-            ('codex', 'gemini-4-neon-high', '优先用 `html-visual`。'),
-            ('antigravity', '', '优先用 `html-visual`。'),
-            ('antigravity', 'anthropic/claude-opus-4', '优先用 `html-visual` 或精排 `svg`。'),
-            ('claude', '', '优先用 `html-visual` 或精排 `svg`。'),
-            ('antigravity', 'gpt-6.2-sol', svg_preference),
-            ('claude', 'openai/o3-mini', svg_preference),
-            ('antigravity', 'codex', svg_preference),
-            ('codex', '', svg_preference),
-        ]
-        for host, model, preference in cases:
-            with self.subTest(host=host, model=model):
-                prompt = self._worker_prompt(host, model)
-                guidance = next(line for line in prompt.splitlines() if line.startswith('图示能更直观'))
-                self.assertEqual(guidance, prompts.visual_guidance_text(host, model))
-                self.assertTrue(guidance.startswith(
-                    '图示能更直观表达分支、状态或结构关系时，积极用 `html-visual` / `svg` 围栏；'
-                    '简单文字或列表能说清时不必强画。' + preference
-                ))
-                self.assertIn('除非用户本轮明确要求 Mermaid，否则禁止输出 `mermaid` / `mmd` 代码块。', guidance)
-                for phrase in ('极简直线流程', '可用标签页', '点击展开详情', '图例高亮'):
-                    self.assertNotIn(phrase, guidance)
-                self.assertIn('单文件100%自包含，禁外部CDN、远程字体、外链图片', guidance)
-                self.assertIn('100vh、min-height: 100vh', guidance)
-                self.assertLess(len(guidance), 200)
+    def test_all_hosts_and_models_share_the_visual_contract(self):
+        guidance = prompts.visual_guidance_text()
+        for required in (
+            '图示用于讲清原理、架构、流转、分支或回环机制',
+            '纯线性步骤或要点清单直接用文字列表/表格',
+            '严禁用纵向 HTML 文字卡片夹字符箭头（↓/→）充当图示',
+            '静态机制图一律优先原生 `svg`',
+            '二维空间布局、顶部线型/色系图例、真实折线箭头与分支短标签',
+            '单节点精炼留白，写明固定整数 `viewBox` 与浅色画布',
+            '用原生 `<text>`/`<tspan>` 排版并禁 `<foreignObject>`',
+            '需动画演示步骤流转或交互探索（播放/分步/点击高亮/滑块）时用 `html-visual`',
+            '核心原理画布仍用内嵌 `<svg>` 驱动动效',
+            '除非用户本轮明确要求 Mermaid，否则禁止输出 `mermaid` / `mmd` 代码块。',
+            '单文件100%自包含，禁外部CDN、远程字体、外链图片、100vh、min-height: 100vh。',
+        ):
+            self.assertIn(required, guidance)
+        self.assertLess(len(guidance), 400)
+        for host in ('codex', 'claude', 'antigravity', 'trae'):
+            for model in ('', 'gpt-6.2-sol', 'anthropic/claude-opus-4', 'gemini-4-neon-high'):
+                with self.subTest(host=host, model=model):
+                    self.assertEqual(prompts.visual_guidance_text(host, model), guidance)
+                    self.assertIn(guidance, self._worker_prompt(host, model).splitlines())
 
     def test_read_only_work_has_conditional_guidance_and_preserves_receipt_rules(self):
         for role, action in [('researcher', 'research'), ('reviewer', 'review')]:
@@ -50,9 +49,7 @@ class TeamVisualPromptTests(unittest.TestCase):
                 prompt = self._worker_prompt(
                     'antigravity', '', role_id=role, instruction='核对改动', action_mode=action,
                 )
-                guidance = next(line for line in prompt.splitlines() if line.startswith('图示能更直观'))
-                self.assertIn('简单文字或列表能说清时不必强画。', guidance)
-                self.assertLess(len(guidance), 200)
+                self.assertIn(prompts.visual_guidance_text(), prompt.splitlines())
                 self.assertIn('回执纪律（铁证即止 + 精简回传）', prompt)
 
 

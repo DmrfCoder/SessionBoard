@@ -696,6 +696,7 @@ export function createComputerPool({
     activeConnection: () => entries.get(activeId)?.connection || primaryConnection,
     isActiveRemote: () => true,
     switchTo,
+    selectComputer: switchTo,
     reorder,
     syncPreferences,
     bind,

@@ -28,7 +28,10 @@ from tatai.core.transcript_cache import (
     _session_transcript_lock, _transcript_lock, get_transcript_snapshot, put_transcript_snapshot,
 )
 from tatai.core.turn_metrics import parse_timestamp_seconds
-from tatai.core.worktree_guard import CANCEL_DEPLOY_CALLBACK_TAG, POST_DEPLOY_REPORT_TAG, strip_worktree_deploy_callback_cancel
+from tatai.core.worktree_guard import (
+    CANCEL_DEPLOY_CALLBACK_TAG, MERGE_HANDOFF_TAG, POST_DEPLOY_REPORT_TAG,
+    strip_worktree_deploy_callback_cancel, strip_worktree_merge_handoff_tag,
+)
 from tatai.hosts.antigravity.transcript import read_antigravity_transcript
 from tatai.hosts.claude.transcript import read_claude_transcript
 from tatai.hosts.codex.transcript import _read_codex_transcript
@@ -42,9 +45,12 @@ def _is_post_deploy_report_trigger(message):
     return message.get('role') == 'user' and bool(_POST_DEPLOY_REPORT_TRIGGER.search(message.get('text') or ''))
 
 
-def _has_deploy_callback_tag(message):
+def _has_worktree_control_tag(message):
     text = message.get('text')
-    return message.get('role') == 'assistant' and isinstance(text, str) and CANCEL_DEPLOY_CALLBACK_TAG in text.lower()
+    if message.get('role') != 'assistant' or not isinstance(text, str):
+        return False
+    lowered = text.lower()
+    return CANCEL_DEPLOY_CALLBACK_TAG in lowered or MERGE_HANDOFF_TAG in lowered
 
 
 def _has_hallucinated_turn_tail(message):
@@ -785,9 +791,14 @@ def _read_projected_transcript(board, session_id, visited, image_sources, *, led
         if _is_post_deploy_report_trigger(message):
             changed = True
             continue
-        if _has_deploy_callback_tag(message):
+        if _has_worktree_control_tag(message):
             text = message['text']
-            cleaned = strip_worktree_deploy_callback_cancel(text)
+            cleaned = text
+            while True:
+                stripped = strip_worktree_deploy_callback_cancel(strip_worktree_merge_handoff_tag(cleaned))
+                if stripped == cleaned:
+                    break
+                cleaned = stripped
             if cleaned != text:
                 message = {**message, 'text': cleaned}
                 changed = True
@@ -899,7 +910,7 @@ def cached_transcript_snapshot(board, session_id, *, has_history, ledger_only=Fa
         messages = result['messages']
         if any(
             is_worktree_conflict_trigger(message) or _is_post_deploy_report_trigger(message)
-            or _has_deploy_callback_tag(message) or _has_hallucinated_turn_tail(message) for message in messages
+            or _has_worktree_control_tag(message) or _has_hallucinated_turn_tail(message) for message in messages
         ):
             return None
         # Human follow-ups also have request IDs. Validate candidates against

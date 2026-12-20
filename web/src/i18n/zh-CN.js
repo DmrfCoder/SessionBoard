@@ -362,6 +362,7 @@ export const ZH_CN = {
     collapseLines: '收起',
     htmlVisualTitle: 'HTML 交互图',
     htmlVisualFailed: '交互图加载失败',
+    svgVisualFailed: 'SVG 渲染失败，已切回源码',
     svgLang: 'SVG · 矢量图',
     svgAlt: 'SVG 图表预览',
     mermaidLang: 'mermaid · 图表',

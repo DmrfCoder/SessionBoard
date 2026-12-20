@@ -28,6 +28,7 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         self.store.set_settings({'auto_commit_main_after_deploy': False})
         self.board = self.make_board()
         self.launched = []
+        self.merge_replies = {}
         self.launch = self.enterContext(patch.object(
             handlers.WorktreeLaunch, 'run', autospec=True, side_effect=self.launch_batch,
         ))
@@ -56,6 +57,8 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         self.board.sessions[sid]['cwd'] = str(checkout)
         (checkout / f'{name}.txt').write_text(name)
         handlers.arm_worktree_auto_merge(self.board, sid, prompt='修复问题并部署到生产环境' if deploy else None)
+        if not deploy:
+            self.merge_replies[sid] = self.store.get_worktree(sid)['meta']['auto_merge_armed_at']
         return sid
 
     def launch_batch(self, launch, _handler):
@@ -66,7 +69,14 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         return 201, {'threadId': sid}
 
     def dispatch(self):
-        with patch.object(handlers, '_latest_deploy_handoff', return_value=None):
+        read_reply = handlers._latest_worktree_reply
+
+        def reply(board, sid, at):
+            if sid in self.merge_replies and self.merge_replies[sid] == at:
+                return '<tower-merge-to-main />', None
+            return read_reply(board, sid, at)
+
+        with patch.object(handlers, '_latest_worktree_reply', side_effect=reply):
             handlers.dispatch_ready_worktree_auto_merges(self.board)
             for _ in range(6):
                 workers = [worker for worker in threading.enumerate()
@@ -1707,6 +1717,8 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         record = self.store.get_worktree(sid)
         deferred = dict(record['meta']['deferred_deploy'], source='auto_deploy_setting')
         record = self.store.update_worktree_meta(sid, {'deferred_deploy': deferred})
+        # A persisted job from an earlier release retains its deployment authorization.
+        handlers._create_turn_integration(self.store, record)
         self.assertEqual(integration.resolve_deploy_callback(record)['state'], 'armed')
         self.dispatch()
         batch = self.latest_batch()

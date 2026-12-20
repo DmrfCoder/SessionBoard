@@ -3542,6 +3542,7 @@ def _launch_or_resume_antigravity_worker(
             launch_req_id = 'launch_' + launch_id.replace('-', '')
             envelope = antigravity_queue.delivery_text(
                 antigravity_worktree_prompt(prefix + prompt_with_imgs, record, board=board,
+                                           allow_auto_merge=allow_auto_deploy,
                                            allow_auto_deploy=allow_auto_deploy), request_id=launch_req_id,
             )
             excluded_conv_ids = excluded_launch_conv_ids(
@@ -6054,7 +6055,9 @@ def _execute_role_attempt(
         is_coordinator and not turn_read_only and not role.get('workflow_read_only')
         and not state.get('active_internal_worktree_task')
     )
-    full_prompt = worktree_deploy_prompt(full_prompt, checkout, board=board, allow_auto_deploy=allow_auto_deploy)
+    full_prompt = worktree_deploy_prompt(
+        full_prompt, checkout, board=board, allow_auto_merge=allow_auto_deploy, allow_auto_deploy=allow_auto_deploy,
+    )
 
     _wait_workspace_accessible(
         board, root_sid, cwd, stop_event, **({'cancel_event': cancel_event} if cancel_event is not None else {}),
@@ -6815,7 +6818,7 @@ def _execute_role_attempt(
 
 
 def _commit_role_reply(board, root_sid, role, result, gate_meta=None, *, clear_active_worker=False, allow_mermaid=True):
-    from tatai.core.worktree_guard import strip_worktree_deploy_callback_cancel
+    from tatai.core.worktree_guard import strip_worktree_deploy_callback_cancel, strip_worktree_merge_handoff_tag
 
     meta = dict(result['reply_meta'])
     if gate_meta is not None:
@@ -6830,12 +6833,18 @@ def _commit_role_reply(board, root_sid, role, result, gate_meta=None, *, clear_a
             if cleaned != clean_reply:
                 reply = cleaned
     raw = result['raw_reply']
-    visible = strip_worktree_deploy_callback_cancel(raw)
-    if visible != raw and not (meta.get('slot_id') or meta.get('parallel_batch_id')
-                               or meta.get('is_intermediate') or meta.get('is_mid_turn_reply')):
-        # Keep control metadata out of the reply text, then authorize it at turn settlement.
-        meta['_deploy_callback_cancel_control'] = raw[len(visible):].strip()
-    reply = visible if reply == raw else strip_worktree_deploy_callback_cancel(reply)
+    final = not any(meta.get(key) for key in ('slot_id', 'parallel_batch_id', 'is_intermediate', 'is_mid_turn_reply'))
+    controls = (
+        ('_deploy_callback_cancel_control', strip_worktree_deploy_callback_cancel),
+        ('_worktree_merge_control', strip_worktree_merge_handoff_tag),
+    )
+    # A trailing control can expose the other one on the preceding line.
+    for key, strip in (*controls, controls[0]):
+        visible = strip(raw)
+        if visible != raw and final:
+            meta[key] = raw[len(visible):].strip()
+        reply = visible if reply == raw else strip(reply)
+        raw = visible
     if (spec_turn_seq := result.pop('deferred_spec_seq', None)) is not None:
         teams.append_ledger_entry(
             root_sid, 'spec', result['spec_text'], role_id=role['id'], meta={'turn_start_seq': spec_turn_seq},
@@ -6895,7 +6904,9 @@ def _mermaid_rewrite_instruction(board, root_sid, role, bounce_count):
     board.bump_event_seq()
     return (
         '请重新输出本轮最终回复，保留所有已经核实的事实、验证结果和结论。'
-        '将未获用户要求的 Mermaid 图改写为单文件自包含的 `svg` 或 `html-visual`，或用文字表达同一内容。'
+        '将未获用户要求的 Mermaid 图改写为单文件自包含的二维矢量 `svg`'
+        '（需要动态或交互演示原理时用内嵌 `<svg>` 的 `html-visual`），或直接用文字列表表达同一内容；'
+        '禁止用纵向 HTML 文字卡片堆砌。'
         '请只改写回复，禁止输出 `mermaid` 或 `mmd` 代码块。'
     )
 
@@ -14990,7 +15001,8 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                 'text': teams.clean_display_reply(e['text']),
                 'timestamp': timestamp,
                 'team_meta': {
-                    **{key: value for key, value in meta.items() if key != '_deploy_callback_cancel_control'},
+                    **{key: value for key, value in meta.items()
+                       if key not in {'_deploy_callback_cancel_control', '_worktree_merge_control'}},
                     'kind': 'role_reply',
                     'role_id': e['role_id'],
                     'is_intermediate': is_intermediate,

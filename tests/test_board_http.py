@@ -755,7 +755,9 @@ class BoardHTTPTest(unittest.TestCase):
             # the same process creates the thread and only then sends the first message
             self.assertEqual(bridge.call_args.kwargs['start_params'],{'projectId':SID,'cwd':str(self.folder)})
             bridge.return_value.proceed.set.assert_called_once()
-            self.assertEqual(bridge.return_value.prompt, core_prompts.with_reply_style('新任务'))
+            self.assertEqual(bridge.return_value.prompt, core_prompts.with_reply_style(
+                core_prompts.with_visual_guidance('新任务', host='codex'),
+            ))
         self.assertEqual(json.loads(body)['threadId'],'01a13323-1f19-7ec2-af68-1fe2ce0cd6af')
 
     def test_eight_image_limit_for_drafts_followups_and_presented_prompt(self):

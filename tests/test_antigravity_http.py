@@ -17,7 +17,7 @@ import confirmation_gate
 import feishu_bridge
 import server
 from tatai.core import board as core_board
-from tatai.core import archive_bridge, hook_bridge
+from tatai.core import archive_bridge, hook_bridge, prompts
 from tatai.web import handler as web_handler
 from tatai.web.handlers import antigravity as antigravity_handler
 import claude_statusline
@@ -1289,7 +1289,7 @@ class AntigravityHttpTests(unittest.TestCase):
             self.assertEqual(dispatched_sidecar, [])
             self.assertEqual(len(dispatched_cli), 1)
             self.assertEqual(dispatched_cli[0][1]['prompt'].count('<tower-visual-guidance>'), 1)
-            self.assertIn('优先用 `html-visual`。', dispatched_cli[0][1]['prompt'])
+            self.assertIn(prompts.visual_guidance_text(), dispatched_cli[0][1]['prompt'])
             self.assertIn('立即部署', dispatched_cli[0][1]['clean_prompt'])
             with self.board.lock:
                 self.assertEqual(self.board.sessions[sid].get('answered_desktop_question_step'), 1)

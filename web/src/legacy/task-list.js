@@ -990,7 +990,7 @@ function integratorDockRow(id){
   const row=document.createElement('a');
   row.className='integrator-dock-row';
   row.dataset.sessionId=id;
-  row.href=boardPath('/?task='+encodeURIComponent(id));
+  row.href=typeof boardTaskUrl==='function'?boardTaskUrl(id):boardPath('/?task='+encodeURIComponent(id));
   row.addEventListener('click',event=>{
     if(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
     event.preventDefault();

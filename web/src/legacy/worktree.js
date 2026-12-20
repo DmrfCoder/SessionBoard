@@ -1085,6 +1085,7 @@ function drawWorktreeIntegrator(state,bar){
 
 function worktreeIsMerged(wt,detail,autoMerge,job){
   if(!wt.managed_by_tower||detail?.has_uncommitted||detail?.has_unmerged_unpushed)return false;
+  if(autoMerge?.state==='skipped'&&autoMerge?.reason==='model_held')return false;
   if(job)return worktreeJobMerged(job)&&
     (!job.head_commit||!detail?.head_commit||job.head_commit===detail.head_commit);
   const mergedHead=wt.meta?.merged_head||autoMerge?.merged_head;
@@ -1304,6 +1305,7 @@ function drawWorktreeDetail(state){
         const toggle=worktreeCheck('完成后自动合回',autoMergeRequest?.checked??(wt.auto_merge_on_complete!==false),
           checked=>changeWorktreeAutoMerge(state,checked));
         toggle.wrapper.classList.add('worktree-auto-merge-toggle');
+        toggle.wrapper.title='开启后允许模型在代码改动就绪时自动合回主干；纯预览、问答或要求暂缓时留在隔离分支';
         toggle.input.disabled=!!autoMergeRequest;
         controls.append(toggle.wrapper)
       }
@@ -1330,6 +1332,11 @@ function drawWorktreeDetail(state){
         leaseBanner.append(actions)
       }
       bar.append(leaseBanner)
+    }
+    if(autoMerge?.state==='skipped'&&autoMerge?.reason==='model_held'&&!isMerged&&!notice){
+      const held=worktreeNode('div',autoMerge.message||'改动暂留隔离分支（本轮未触发合回）','worktree-hint');
+      held.setAttribute('role','status');
+      bar.append(held)
     }
     if(autoMerge?.state==='skipped'&&mergeBlocker==='user_skipped'&&!notice){
       const skipped=worktreeNode('div',autoMerge.message||'已跳过本轮自动合回','worktree-hint');

@@ -395,6 +395,50 @@ class CrossNodeTests(unittest.TestCase):
         for plugin in ('session-board', 'session-board-claude', 'session-board-antigravity'):
             self.assertEqual((ROOT / 'plugins' / plugin / 'scripts' / 'read_session.py').read_bytes(), source)
 
+    def test_remote_messages_route_query_whitelist_aligned_with_allowed_keys(self):
+        from tatai.remote import routes as remote_routes
+
+        path = f'/api/sessions/{SID_MAC}/messages'
+        route = remote_routes.find_route('GET', path)
+        self.assertIsNotNone(route)
+        self.assertEqual(frozenset(route.params.keys()), cross_nodes.ALLOWED_MESSAGE_QUERY_KEYS)
+
+        for flag in ('include_meta', 'final_only', 'resolve_alias'):
+            for valid in ('0', '1', 'true', 'false'):
+                dec = remote_routes.check_request('GET', f'{path}?{flag}={valid}', [], 0, {})
+                self.assertTrue(dec.allowed, (flag, valid, dec))
+            for invalid in ('2', 'yes', 'TRUE', 'False', ''):
+                dec = remote_routes.check_request('GET', f'{path}?{flag}={invalid}', [], 0, {})
+                self.assertFalse(dec.allowed, (flag, invalid))
+                self.assertEqual(dec.status, 400, (flag, invalid))
+            dup = remote_routes.check_request('GET', f'{path}?{flag}=1&{flag}=0', [], 0, {})
+            self.assertFalse(dup.allowed)
+            self.assertEqual(dup.status, 400)
+
+        for valid_tail in ('0', '1', '42'):
+            dec = remote_routes.check_request('GET', f'{path}?tail={valid_tail}', [], 0, {})
+            self.assertTrue(dec.allowed, (valid_tail, dec))
+        for invalid_tail in ('-1', '1.5', 'abc', ''):
+            dec = remote_routes.check_request('GET', f'{path}?tail={invalid_tail}', [], 0, {})
+            self.assertFalse(dec.allowed, invalid_tail)
+            self.assertEqual(dec.status, 400, invalid_tail)
+        dup_tail = remote_routes.check_request('GET', f'{path}?tail=5&tail=10', [], 0, {})
+        self.assertFalse(dup_tail.allowed)
+        self.assertEqual(dup_tail.status, 400)
+
+        combined = remote_routes.check_request(
+            'GET',
+            f'{path}?since=0&rev=9&stamp=123%3Acompleted&pv=2&include_meta=1&final_only=false&resolve_alias=true&tail=20',
+            [],
+            0,
+            {},
+        )
+        self.assertTrue(combined.allowed, combined)
+
+        unknown = remote_routes.check_request('GET', f'{path}?unknown_key=1', [], 0, {})
+        self.assertFalse(unknown.allowed)
+        self.assertEqual(unknown.status, 400)
+
 
 if __name__ == '__main__':
     unittest.main()

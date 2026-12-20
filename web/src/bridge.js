@@ -102,6 +102,7 @@ const switcher = mountComputerSwitcher({
   },
 });
 if (switcher) {
+  computers.selectComputer = switcher.selectComputer;
   computers.start();
 }
 
@@ -129,6 +130,7 @@ globalThis.Tatai = {
   toast,
   net,
   computers,
+  switcher,
   i18n,
   mermaid,
   visual,

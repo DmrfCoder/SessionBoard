@@ -27,7 +27,7 @@ from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.runner_identity import validate_hook_runner_claims
-from tatai.core.prompts import with_reply_style, append_referenced_sessions_prompt, clean_automatic_title, image_prompt
+from tatai.core.prompts import with_reply_style, with_visual_guidance, append_referenced_sessions_prompt, clean_automatic_title, image_prompt
 from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
 from tatai.core.uploads import adopt_draft_images, draft_images
 from tatai.core.workspace import chat_folder
@@ -240,6 +240,7 @@ class CodexHandlers:
             paths = adopt_draft_images(images, session_id)
             question = append_referenced_sessions_prompt(image_prompt(prompt, paths), context_block)
             if question:
+                question = with_visual_guidance(question, host='codex', model=model)
                 question = with_reply_style(question)
             if question and launch:
                 question = worktree_deploy_prompt(question, launch.record, board=self.server)
