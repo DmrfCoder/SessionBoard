@@ -116,7 +116,10 @@ try:
     with urllib.request.urlopen(url, timeout=2.0) as resp:
         raw = resp.read(65536).decode("utf-8", errors="replace")
         data = json.loads(raw)
-        if resp.status == 200 and isinstance(data, dict) and data.get("ok") is True:
+        if resp.status == 200 and isinstance(data, dict) and (
+            data.get("ok") is True
+            or (bool(data.get("service")) and isinstance(data.get("pid"), int) and not isinstance(data.get("pid"), bool))
+        ):
             print(json.dumps(data, ensure_ascii=False))
             sys.exit(0)
 except Exception:

@@ -1,11 +1,13 @@
 """Unit tests for Phase 1: Linux headless first-class support."""
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -190,6 +192,119 @@ class LinuxHeadlessScriptTests(unittest.TestCase):
         self.assertEqual(payload['port'], 51999)
         self.assertEqual(payload['binaries']['aiden'], str(self.local_bin / 'aiden'))
         self.assertEqual(payload['workspace_roots'], [str(self.root)])
+
+    def test_health_accepts_real_tower_health_payload_without_ok_field(self):
+        class HealthOnlyHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == '/health':
+                    raw = json.dumps({'service': 'session-board', 'pid': 12345}).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), HealthOnlyHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(t.join, 2)
+        self.addCleanup(srv.shutdown)
+
+        data_dir = self.root / 'devbox-health-ok'
+        data_dir.mkdir(mode=0o700)
+        (data_dir / 'token').write_text('fake-token', encoding='ascii')
+        (data_dir / 'token').chmod(0o600)
+        env = {
+            'HOME': str(self.home),
+            'PATH': f'{self.sys_bin}:/usr/bin:/bin',
+            'BOARD_DATA_DIR': str(data_dir),
+            'BOARD_PORT': str(srv.server_port),
+            'TOWER_PYTHON': sys.executable,
+        }
+        res = subprocess.run([str(self.script), 'health', '--json'], env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        payload = json.loads(res.stdout)
+        self.assertTrue(payload['ok'])
+        self.assertEqual(payload['health'], {'service': 'session-board', 'pid': 12345})
+
+
+class AidenPlaceholderEnvTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        (self.home / '.codex').mkdir(parents=True)
+
+    def _write_codex_config(self, base_url, env_key=None):
+        lines = ['[model_providers.aiden_gw]', f'base_url = "{base_url}"']
+        if env_key is not None:
+            lines.append(f'env_key = "{env_key}"')
+        (self.home / '.codex' / 'config.toml').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+    def test_loopback_placeholder_injected_only_when_missing_or_empty(self):
+        for url in ('http://127.0.0.1:24336/v1', 'http://localhost:24336/v1', 'http://[::1]:24336/v1'):
+            with self.subTest(url=url):
+                self._write_codex_config(url, 'AIDEN_CODEX_APP_PLACEHOLDER')
+                with patch.object(Path, 'home', return_value=self.home):
+                    env_missing = {}
+                    app_server_bridge._apply_aiden_placeholder_env(env_missing)
+                    self.assertEqual(env_missing.get('AIDEN_CODEX_APP_PLACEHOLDER'), 'aiden-local-placeholder')
+
+                    env_empty = {'AIDEN_CODEX_APP_PLACEHOLDER': '   '}
+                    app_server_bridge._apply_aiden_placeholder_env(env_empty)
+                    self.assertEqual(env_empty.get('AIDEN_CODEX_APP_PLACEHOLDER'), 'aiden-local-placeholder')
+
+    def test_existing_placeholder_value_is_never_overwritten(self):
+        self._write_codex_config('http://127.0.0.1:24336/v1', 'AIDEN_CODEX_APP_PLACEHOLDER')
+        with patch.object(Path, 'home', return_value=self.home):
+            env = {'AIDEN_CODEX_APP_PLACEHOLDER': 'user-supplied-value'}
+            app_server_bridge._apply_aiden_placeholder_env(env)
+            self.assertEqual(env['AIDEN_CODEX_APP_PLACEHOLDER'], 'user-supplied-value')
+
+    def test_non_loopback_and_other_env_keys_are_never_fabricated(self):
+        # Non-loopback host must never inject placeholder.
+        self._write_codex_config('https://aiden.internal.example/v1', 'AIDEN_CODEX_APP_PLACEHOLDER')
+        with patch.object(Path, 'home', return_value=self.home):
+            env = {}
+            app_server_bridge._apply_aiden_placeholder_env(env)
+            self.assertNotIn('AIDEN_CODEX_APP_PLACEHOLDER', env)
+
+        # Loopback with any other env_key (e.g. OPENAI_API_KEY) must never fabricate secrets.
+        self._write_codex_config('http://127.0.0.1:24336/v1', 'OPENAI_API_KEY')
+        with patch.object(Path, 'home', return_value=self.home):
+            env = {}
+            app_server_bridge._apply_aiden_placeholder_env(env)
+            self.assertNotIn('OPENAI_API_KEY', env)
+            self.assertNotIn('AIDEN_CODEX_APP_PLACEHOLDER', env)
+
+    def test_bridge_run_passes_placeholder_to_codex_app_server_subprocess(self):
+        self._write_codex_config('http://127.0.0.1:24336/v1', 'AIDEN_CODEX_APP_PLACEHOLDER')
+        log_path = self.home / 'companion.log'
+        runner = app_server_bridge.AppServerBridge(
+            '11111111-1111-4111-8111-111111111111', 'hello', lambda *a, **k: None, log_path,
+            model='aiden_gw/gemini-4-neon', effort='high', cwd=str(self.home),
+        )
+        captured_env = {}
+
+        def fake_start(cmd, **kwargs):
+            captured_env.update(kwargs.get('env') or {})
+            raise app_server_bridge.BridgeError('stop after env capture')
+
+        clean_os_env = {k: v for k, v in os.environ.items() if k != 'AIDEN_CODEX_APP_PLACEHOLDER'}
+        with patch.object(Path, 'home', return_value=self.home), \
+                patch.dict(os.environ, clean_os_env, clear=True), \
+                patch.object(app_server_bridge, 'resolve_codex_cli', return_value='/usr/bin/codex'), \
+                patch.object(app_server_bridge, '_ensure_aiden_gateway_running', return_value=True), \
+                patch.object(runner, '_start_process', side_effect=fake_start):
+            runner.run()
+        self.assertEqual(captured_env.get('AIDEN_CODEX_APP_PLACEHOLDER'), 'aiden-local-placeholder')
 
 
 if __name__ == '__main__':

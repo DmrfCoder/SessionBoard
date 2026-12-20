@@ -61,7 +61,7 @@ class _FakeRemoteNodeServer:
                 if self.path == '/health':
                     if outer.slow_health_sec > 0:
                         time.sleep(outer.slow_health_sec)
-                    self._send(200, {'ok': True, 'service': 'session-board'})
+                    self._send(200, {'service': 'session-board', 'pid': 12345})
                     return
                 if self.headers.get('X-Board-Token') != outer.token:
                     self._send(401, {'error': 'unauthorized'})

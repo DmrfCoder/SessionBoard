@@ -347,7 +347,11 @@ def probe_node_health(server, node_alias, *, timeout=DEFAULT_HEALTH_TIMEOUT, dat
             data = json.loads(raw.decode('utf-8'))
         except (UnicodeError, ValueError) as exc:
             raise NodeOfflineError(alias, 'direct health returned invalid JSON', latency_ms=latency_ms) from exc
-        if not isinstance(data, dict) or data.get('ok') is not True:
+        healthy_body = isinstance(data, dict) and (
+            data.get('ok') is True
+            or (bool(data.get('service')) and isinstance(data.get('pid'), int) and not isinstance(data.get('pid'), bool))
+        )
+        if not healthy_body:
             raise NodeOfflineError(alias, 'direct health not ok', latency_ms=latency_ms)
         return {
             'ok': True,

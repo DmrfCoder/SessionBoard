@@ -194,23 +194,56 @@ def bridge_runtime_stats():
     return stats
 
 
-def _read_aiden_gw_config():
-    """Read `[model_providers.aiden_gw]` base_url from ~/.codex/config.toml if configured."""
+AIDEN_LOCAL_PLACEHOLDER_ENV_KEY = "AIDEN_CODEX_APP_PLACEHOLDER"
+AIDEN_LOCAL_PLACEHOLDER_VALUE = "aiden-local-placeholder"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _read_aiden_gw_provider_settings():
+    """Read `[model_providers.aiden_gw]` base_url and optional env_key from ~/.codex/config.toml."""
     cfg = Path.home() / ".codex" / "config.toml"
     try:
         text = cfg.read_text(encoding="utf-8", errors="ignore")
     except OSError:
-        return None
+        return {}
     m = re.search(r"^\s*\[model_providers\.aiden_gw\]\s*$", text, re.MULTILINE)
     if not m:
-        return None
+        return {}
     rest = text[m.end():]
     next_sec = re.search(r"^\s*\[", rest, re.MULTILINE)
     section = rest[:next_sec.start()] if next_sec else rest
-    bm = re.search(r'^\s*base_url\s*=\s*"([^"]+)"', section, re.MULTILINE)
-    if not bm:
-        return None
-    return bm.group(1).strip().rstrip("/")
+    result = {}
+    bm = re.search(r'^\s*base_url\s*=\s*(["\x27])([^"\x27]+)\1', section, re.MULTILINE)
+    if bm:
+        url = bm.group(2).strip().rstrip("/")
+        if url:
+            result["base_url"] = url
+    em = re.search(r'^\s*env_key\s*=\s*(["\x27])([^"\x27]+)\1', section, re.MULTILINE)
+    if em:
+        env_key = em.group(2).strip()
+        if env_key:
+            result["env_key"] = env_key
+    return result
+
+
+def _read_aiden_gw_config():
+    """Read `[model_providers.aiden_gw]` base_url from ~/.codex/config.toml if configured."""
+    return _read_aiden_gw_provider_settings().get("base_url")
+
+
+def _apply_aiden_placeholder_env(env, *, aiden_cfg=None):
+    """Inject local Aiden placeholder env var ONLY for loopback aiden_gw + AIDEN_CODEX_APP_PLACEHOLDER."""
+    cfg = _read_aiden_gw_provider_settings() if aiden_cfg is None else (aiden_cfg or {})
+    base_url = cfg.get("base_url") if isinstance(cfg, dict) else None
+    env_key = cfg.get("env_key") if isinstance(cfg, dict) else None
+    if env_key != AIDEN_LOCAL_PLACEHOLDER_ENV_KEY or not base_url:
+        return env
+    host = (urlparse(base_url).hostname or "").strip().lower()
+    if host not in _LOOPBACK_HOSTS:
+        return env
+    if not str(env.get(AIDEN_LOCAL_PLACEHOLDER_ENV_KEY) or "").strip():
+        env[AIDEN_LOCAL_PLACEHOLDER_ENV_KEY] = AIDEN_LOCAL_PLACEHOLDER_VALUE
+    return env
 
 
 def _find_aiden_bin():
@@ -2373,6 +2406,7 @@ class AppServerBridge:
                 if not gw_url or not _ensure_aiden_gateway_running(gw_url):
                     raise BridgeError("Aiden 网关不可用")
                 cmd.extend(["-c", 'model_provider="aiden_gw"'])
+            _apply_aiden_placeholder_env(env)
             cmd.extend(["app-server", "--listen", "stdio://"])
             with self.log_path.open("ab") as errors:
                 self._start_process(
@@ -2697,10 +2731,11 @@ def start_named_thread(start_params, name):
     client = AppServerBridge("", "", lambda *args, **kwargs: None, None)
     _acquire_bridge_slot(client, pool="short_rpc")
     try:
+        env = _apply_aiden_placeholder_env(dict(os.environ))
         client._start_process(
             [codex, "app-server", "--listen", "stdio://"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            bufsize=0, close_fds=True,
+            bufsize=0, close_fds=True, env=env,
         )
         client.request("initialize", {"clientInfo": {"name": "codex-session-board", "version": "0.3.0"},
                                       "capabilities": {"experimentalApi": True}}, timeout=15)
@@ -2722,10 +2757,11 @@ def query_app_server(requests, experimental=False, timeout=15):
     client = AppServerBridge("", "", lambda *args, **kwargs: None, None)
     _acquire_bridge_slot(client, pool="short_rpc")
     try:
+        env = _apply_aiden_placeholder_env(dict(os.environ))
         client._start_process(
             [codex, "app-server", "--listen", "stdio://"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            bufsize=0, close_fds=True,
+            bufsize=0, close_fds=True, env=env,
         )
         capabilities = {"experimentalApi": True} if experimental else {}
         client.request("initialize", {"clientInfo": {"name": "codex-session-board", "version": "0.3.0"}, "capabilities": capabilities}, timeout=timeout)
