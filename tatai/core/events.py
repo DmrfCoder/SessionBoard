@@ -614,7 +614,8 @@ def _board_signature_rows(board, cache, *, tracked):
             per_session[sid] = (
                 dict(followup) if isinstance(followup, dict) else {},
                 maps['read_markers'].get(sid, 0), maps['archived_sessions'].get(sid),
-                maps['custom_titles'].get(sid), maps['claude_stop_requests'].get(sid),
+                maps['custom_titles'].get(sid), maps['session_topics'].get(sid),
+                maps['claude_stop_requests'].get(sid),
                 maps['antigravity_stop_requests'].get(sid),
             )
             target_sid = single_targets.get(sid)
@@ -652,7 +653,7 @@ def _board_signature_rows(board, cache, *, tracked):
                 cache.hot_until.pop(sid, None)
                 cache.host_stamps.pop(sid, None)
                 continue
-            followup, seen_at, archived_at, title, claude_stop, antigravity_stop = per_session[sid]
+            followup, seen_at, archived_at, title, topic, claude_stop, antigravity_stop = per_session[sid]
             conflict = conflicts.get(sid)
             activity = worktree.apply_conflict_activity_guard(board, task, conflict) if conflict else task
             active = _is_active(task, followup, sid, outbox_stamps) or sid in active_special
@@ -677,7 +678,7 @@ def _board_signature_rows(board, cache, *, tracked):
                 sid, task.get('status'), task.get('provider'), task.get('endpoint'), task.get('title'),
                 activity.get('last_activity_at'),
                 task.get('subagent_activity_at'), task.get('active_subagents'), bool(activity.get('app_unread')),
-                seen_at, archived_at, title, followup.get('status'), followup.get('stopped'), followup.get('error'),
+                seen_at, archived_at, title, topic, followup.get('status'), followup.get('stopped'), followup.get('error'),
                 followup.get('client_request_id'), followup.get('dismissed'), task.get('turn_id'),
                 task.get('stop_requested'), claude_stop, antigravity_stop,
                 transcript_metrics_version(task) if sid in hidden_deploys else None,

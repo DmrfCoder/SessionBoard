@@ -33,10 +33,22 @@ def duration(value):
 
 
 def data_directories(explicit=None):
+    home = Path.home()
     candidates = [explicit, *(os.environ.get(key) for key in DATA_DIR_ENV)]
-    candidates.extend(Path.home() / rel for rel in (DEFAULT_DATA_DIR,
-                      'Library/Application Support/Tower', 'Library/Application Support/Tatai',
-                      '.codex/session-board-ui'))
+    if sys.platform.startswith('linux'):
+        xdg_data = os.environ.get('XDG_DATA_HOME')
+        candidates.append(home / '.tower-devbox')
+        if xdg_data:
+            candidates.append(Path(xdg_data) / 'tower')
+        candidates.extend(home / rel for rel in (
+            '.local/share/tower', DEFAULT_DATA_DIR, '.codex/session-board-ui',
+            'Library/Application Support/Tower', 'Library/Application Support/Tatai',
+        ))
+    else:
+        candidates.extend(home / rel for rel in (
+            DEFAULT_DATA_DIR, 'Library/Application Support/Tower', 'Library/Application Support/Tatai',
+            '.codex/session-board-ui',
+        ))
     return list(dict.fromkeys(Path(p).expanduser().resolve() for p in candidates if p))
 
 

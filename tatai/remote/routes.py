@@ -163,7 +163,13 @@ ROUTES = (
     Route('POST', '/api/schedules/runs/' + SRUN_ID + '/cancel', body=JSON, max_body=4 * KIB),
     # ---- GET ----
     Route('GET', '/api/summary', note='轻量状态摘要'),
-    Route('GET', '/api/sessions', params=[Param('detail', 'full|slim')], note='会话列表'),
+    Route('GET', '/api/sessions', params=[
+        Param('detail', 'full|slim'),
+        Param('group_id', r'[^\s\x00-\x1f\x7f]{1,128}'),
+        Param('source_kind', 'manual|feishu_group|feishu_dm'),
+        Param('topic_limit', NUMBER),
+        Param('include_archived', '0|1|true|false'),
+    ], note='会话列表'),
     Route('GET', '/api/sessions/search', params=[
         Param('q', _search_query), Param('limit', NUMBER), Param('include_archived', '0|1|true|false'),
     ], note='按消息关键字搜索会话'),
@@ -254,6 +260,7 @@ ROUTES = (
     Route('POST', S + '/archive', body=JSON, max_body=1 * KIB),
     Route('POST', S + '/pin', body=JSON, max_body=1 * KIB, note='置顶或取消置顶会话'),
     Route('POST', S + '/title', body=JSON, max_body=1 * KIB, note='自定义或恢复会话标题'),
+    Route('POST', S + '/topic', body=JSON, max_body=4 * KIB, note='更新会话群组与话题元数据'),
     Route('POST', S + '/team', body=JSON, max_body=256 * KIB, note='会话开启或调整多 Agent 协同编队'),
     Route('POST', S + '/uploads', body=IMAGE, max_body=8 * MIB),
     Route('POST', '/api/drafts/' + UUID + '/uploads', body=IMAGE, max_body=8 * MIB),
@@ -264,6 +271,7 @@ ROUTES = (
     Route('PUT', '/api/teams/catalog', body=JSON, max_body=256 * KIB, note='保存多 Agent 协同编队与角色模板库'),
     Route('PUT', S + '/confirmation', body=JSON, max_body=1 * KIB),
     Route('PUT', S + '/permission', body=JSON, max_body=1 * KIB, note='会话级权限档位覆盖'),
+    Route('PUT', S + '/topic', body=JSON, max_body=4 * KIB, note='更新会话群组与话题元数据'),
 )
 
 

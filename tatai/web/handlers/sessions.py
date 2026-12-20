@@ -30,8 +30,12 @@ from tatai.remote.storage import StorageError
 
 PINNED_SESSIONS_FILENAME = 'pinned-sessions.json'
 CUSTOM_TITLES_FILENAME = 'custom-titles.json'
+SESSION_TOPICS_FILENAME = 'session-topics.json'
 UI_PREFERENCES_FILENAME = 'ui-preferences.json'
 _UI_PREF_ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
+_TOPIC_KEY_RE = re.compile(r'^[^\s\x00-\x1f\x7f]{1,128}$')
+TOPIC_SOURCE_KINDS = frozenset({'manual', 'feishu_group', 'feishu_dm'})
+TOPIC_FIELDS = ('group_id', 'group_name', 'topic_key', 'topic_title', 'source_kind', 'summary_one_liner')
 _UI_PREF_UNSET = object()
 _MAX_KNOWN_COMPUTERS = 24
 
@@ -254,6 +258,176 @@ def normalize_custom_title(raw):
     if not isinstance(raw, str):
         raise ValueError('title')
     return ' '.join(raw.split())[:120]
+
+
+def normalize_topic_field(key, raw):
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f'invalid {key}')
+    if key in ('group_id', 'topic_key'):
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        if not _TOPIC_KEY_RE.fullmatch(cleaned):
+            raise ValueError(f'invalid {key}')
+        return cleaned
+    if key == 'source_kind':
+        cleaned = raw.strip().lower()
+        if not cleaned:
+            return None
+        if cleaned not in TOPIC_SOURCE_KINDS:
+            raise ValueError('invalid source_kind')
+        return cleaned
+    limit = 280 if key == 'summary_one_liner' else 120
+    cleaned = ' '.join(raw.split())[:limit]
+    return cleaned or None
+
+
+def normalize_topic_patch(raw, *, require_any=False):
+    if not isinstance(raw, dict):
+        raise ValueError('topic payload must be an object')
+    patch = {}
+    for key in TOPIC_FIELDS:
+        if key in raw:
+            patch[key] = normalize_topic_field(key, raw[key])
+    if require_any and not patch:
+        raise ValueError('at least one topic field is required')
+    return patch
+
+
+def extract_launch_topic_patch(payload):
+    if not isinstance(payload, dict):
+        return {}
+    patch = normalize_topic_patch(payload, require_any=False)
+    return {key: value for key, value in patch.items() if value is not None}
+
+
+def _clean_stored_topic_entry(raw):
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for key in TOPIC_FIELDS:
+        if key in raw:
+            try:
+                value = normalize_topic_field(key, raw[key])
+            except ValueError:
+                continue
+            if value is not None:
+                out[key] = value
+    return out
+
+
+def load_session_topics(board):
+    """Return the in-memory {session_id: topic_meta_dict} map on `board`, lazily loaded from disk."""
+    topics_path = paths.DATA_DIR / SESSION_TOPICS_FILENAME
+    with board.lock:
+        topics = getattr(board, 'session_topics', None)
+        loaded_path = getattr(board, '_session_topics_path', None)
+        if topics is not None and loaded_path == topics_path:
+            return {sid: dict(val) for sid, val in topics.items() if isinstance(val, dict)}
+    topics = {}
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    fd = -1
+    try:
+        fd = os.open(str(topics_path), flags)
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_size <= 8 * 1024 * 1024:
+            with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+                fd = -1
+                raw = json.load(handle)
+            if isinstance(raw, dict):
+                for sid, val in raw.items():
+                    if isinstance(sid, str):
+                        cleaned = _clean_stored_topic_entry(val)
+                        if cleaned:
+                            topics[sid] = cleaned
+    except (OSError, ValueError):
+        topics = {}
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    with board.lock:
+        if getattr(board, 'session_topics', None) is None or getattr(board, '_session_topics_path', None) != topics_path:
+            board.session_topics = topics
+            board._session_topics_path = topics_path
+        current = board.session_topics
+        return {sid: dict(val) for sid, val in current.items() if isinstance(val, dict)}
+
+
+def set_session_topic(board, session_id, raw_patch, *, require_existing=True):
+    """Merge lightweight group/topic metadata for a session and persist atomically."""
+    patch = normalize_topic_patch(raw_patch, require_any=require_existing)
+    if not patch:
+        existing = load_session_topics(board).get(session_id, {})
+        return True, {key: existing.get(key) for key in TOPIC_FIELDS}
+    topics_path = paths.DATA_DIR / SESSION_TOPICS_FILENAME
+    with _file_persist_lock(board):
+        with board.lock:
+            if require_existing and session_id not in board.sessions:
+                return False, None
+        topics = load_session_topics(board)
+        merged = dict(topics.get(session_id) or {})
+        for key, value in patch.items():
+            if value is None:
+                merged.pop(key, None)
+            else:
+                merged[key] = value
+        if merged:
+            topics[session_id] = merged
+        else:
+            topics.pop(session_id, None)
+        _persist_session_json(topics_path, topics)
+        with board.lock:
+            if merged:
+                board.session_topics[session_id] = dict(merged)
+            else:
+                board.session_topics.pop(session_id, None)
+    events = getattr(board, 'events', None)
+    if events is not None:
+        with events:
+            board.event_seq = getattr(board, 'event_seq', 0) + 1
+            events.notify_all()
+    return True, {key: merged.get(key) for key in TOPIC_FIELDS}
+
+
+def apply_topic_fields(target, meta):
+    if not isinstance(meta, dict) or not meta:
+        return target
+    for key in TOPIC_FIELDS:
+        value = meta.get(key)
+        if value:
+            target[key] = value
+    return target
+
+
+def build_recent_topics(sessions, *, group_id=None, source_kind=None, limit=20, include_archived=False):
+    """Return lightweight recent topic directory rows without concatenating session transcripts."""
+    filtered = []
+    for task in sessions:
+        if not isinstance(task, dict) or task.get('is_repo_integrator'):
+            continue
+        if not include_archived and task.get('board_archived'):
+            continue
+        if group_id is not None and task.get('group_id') != group_id:
+            continue
+        if source_kind is not None and task.get('source_kind') != source_kind:
+            continue
+        updated_at = task.get('updated_at') or task.get('last_activity_at') or task.get('created_at') or 0
+        filtered.append((float(updated_at) if isinstance(updated_at, (int, float)) else 0.0, task))
+    filtered.sort(key=lambda pair: (pair[0], str(pair[1].get('session_id') or '')), reverse=True)
+    cap = max(1, min(100, int(limit)))
+    items = []
+    for updated_at, task in filtered[:cap]:
+        items.append({
+            'session_id': task.get('session_id'),
+            'topic_title': task.get('topic_title') or task.get('custom_title') or task.get('title') or '',
+            'topic_key': task.get('topic_key') or None,
+            'summary_one_liner': task.get('summary_one_liner') or None,
+            'status': task.get('status') or 'unknown',
+            'updated_at': updated_at,
+        })
+    return items
 
 
 def load_custom_titles(board):
@@ -605,6 +779,24 @@ class SessionHandlers:
             'custom_title': custom_title,
             'auto_title': auto_title,
         })
+
+    def handle_session_topic(self, session_id):
+        if self.current_principal().kind == 'share_guest':
+            self.send_json(403, {'error': 'forbidden'})
+            return
+        try:
+            payload = self.read_browser_json(4096)
+            known, topic = set_session_topic(self.server, session_id, payload, require_existing=True)
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {'error': str(exc)[:200] or 'invalid request'})
+            return
+        if not known:
+            self.send_json(404, {'error': 'task not observed'})
+            return
+        self.send_json(200, {'ok': True, 'session_id': session_id, 'topic': topic})
 
     def handle_archive(self, session_id):
         try:

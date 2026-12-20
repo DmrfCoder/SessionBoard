@@ -40,6 +40,7 @@ from tatai.hosts.claude.hooks import claude_stop_output, claude_unanswered_outpu
 from tatai.hosts.claude.state import claude_prefs, claude_stops, claude_waits
 from tatai.hosts.origins import apply_session_origin, read_claude_first_entrypoint
 import tatai.paths  # for functions whose own local variable is called `paths`
+from tatai.web.handlers.sessions import extract_launch_topic_patch, set_session_topic
 from tatai.web.limits import MAX_PROMPT_CHARS
 
 
@@ -177,6 +178,11 @@ class ClaudeHandlers:
 
         respond = launch.respond if launch else self.send_json
         prompt = payload.get('prompt')
+        try:
+            topic_patch = extract_launch_topic_patch(payload)
+        except ValueError as exc:
+            respond(400, {'error': str(exc)[:200]})
+            return
         try:
             images = launch.images(payload) if launch else draft_images(payload.get('draftId'), payload.get('image_ids'))
         except ValueError:
@@ -341,6 +347,8 @@ class ClaudeHandlers:
                     'bridge': runner,
                 }
                 persist_observed(self.server)
+            if topic_patch:
+                set_session_topic(self.server, session_id, topic_patch, require_existing=False)
             _notify_board_changed(self.server)
             runner.start()
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:

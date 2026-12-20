@@ -39,6 +39,7 @@ from tatai.web.handlers.worktree import (
     WorktreeLaunch, WorktreeRequestError, check_worktree_deploy_guard, main_readonly_prompt,
     observe_main_deploy_hook, watch_handoff_suppressed, worktree_deploy_prompt,
 )
+from tatai.web.handlers.sessions import extract_launch_topic_patch, set_session_topic
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS
 
 
@@ -60,6 +61,7 @@ class CodexHandlers:
             mode = payload.get('worktree_mode', 'direct')
             if mode not in ('direct', 'worktree', 'wait_main', 'auto'):
                 raise ValueError('worktree_mode')
+            extract_launch_topic_patch(payload)
         except PermissionError:
             self.send_json(403, {'error': 'origin'})
             return
@@ -78,6 +80,7 @@ class CodexHandlers:
         readonly_request = bool(launch and payload.get('worktree_mode') == 'readonly_main')
         folder_root = None
         try:
+            topic_patch = extract_launch_topic_patch(payload)
             host = payload.get('host')
             launch_options = {'launch': launch} if launch else {}
             if host == 'claude':
@@ -266,6 +269,11 @@ class CodexHandlers:
                 session_row['effort'] = effort
             with self.server.lock:
                 self.server.sessions[session_id] = session_row
+            if topic_patch:
+                try:
+                    set_session_topic(self.server, session_id, topic_patch, require_existing=False)
+                except (OSError, ValueError):
+                    pass
             try:
                 self.server.save_created_threads()
             except OSError:

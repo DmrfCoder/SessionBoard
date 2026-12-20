@@ -213,6 +213,21 @@ def _read_aiden_gw_config():
     return bm.group(1).strip().rstrip("/")
 
 
+def _find_aiden_bin():
+    """Locate the aiden CLI, honoring PATH first, then ~/.local/bin, then system bin dirs."""
+    aiden_bin = shutil.which("aiden")
+    if aiden_bin:
+        return aiden_bin
+    local_candidate = Path.home() / ".local" / "bin" / "aiden"
+    if local_candidate.is_file() and os.access(local_candidate, os.X_OK):
+        return str(local_candidate)
+    if not os.environ.get("TATAI_TEST_GUARD_LOG"):
+        for fallback in (Path("/opt/homebrew/bin/aiden"), Path("/usr/local/bin/aiden")):
+            if fallback.is_file() and os.access(fallback, os.X_OK):
+                return str(fallback)
+    return None
+
+
 def _ensure_aiden_gateway_running(base_url):
     """Ensure local `aiden x gateway` is listening when base_url points to loopback."""
     parsed = urlparse(base_url or "")
@@ -231,9 +246,7 @@ def _ensure_aiden_gateway_running(base_url):
             _AIDEN_ENSURE_STATE["last_failed_at"] = 0.0
             _AIDEN_ENSURE_STATE["last_error"] = None
         return True
-    aiden_bin = shutil.which("aiden")
-    if not aiden_bin and not os.environ.get("TATAI_TEST_GUARD_LOG") and Path("/opt/homebrew/bin/aiden").exists():
-        aiden_bin = "/opt/homebrew/bin/aiden"
+    aiden_bin = _find_aiden_bin()
     if not aiden_bin:
         with _AIDEN_ROUTE_LOCK:
             _AIDEN_ENSURE_STATE["last_error"] = "aiden binary not found"
@@ -1056,10 +1069,12 @@ def aiden_gateway_runtime_status():
 def resolve_codex_cli():
     """Use the desktop runtime so model discovery matches the App version."""
     resources = os.environ.get("CODEX_ELECTRON_RESOURCES_PATH")
-    roots = ([Path(resources)] if resources else []) + [
-        Path("/Applications/ChatGPT.app/Contents/Resources"),
-        Path("/Applications/Codex.app/Contents/Resources"),
-    ]
+    roots = [Path(resources)] if resources else []
+    if sys.platform == "darwin":
+        roots.extend((
+            Path("/Applications/ChatGPT.app/Contents/Resources"),
+            Path("/Applications/Codex.app/Contents/Resources"),
+        ))
     for root in roots:
         for rel in ("codex-cli/bin/codex", "codex"):
             candidate = root / rel
@@ -1068,9 +1083,9 @@ def resolve_codex_cli():
     codex = shutil.which("codex")
     if not codex:
         for fallback in (
+            Path.home() / ".local/bin/codex",
             Path("/opt/homebrew/bin/codex"),
             Path("/usr/local/bin/codex"),
-            Path.home() / ".local/bin/codex",
         ):
             if fallback.is_file() and os.access(fallback, os.X_OK):
                 codex = str(fallback)

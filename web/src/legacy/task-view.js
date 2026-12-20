@@ -59,6 +59,73 @@ function renderDetailArchiveBinding(binding){
   el.hidden=false
 }
 
+function renderDetailTopicBar(task){
+  const bar=typeof $==='function'?$('detail-topic-bar'):null;
+  if(!bar)return;
+  const hasTopic=!!(task&&(task.group_id||task.group_name||task.topic_key||task.topic_title||task.source_kind||task.summary_one_liner));
+  if(!hasTopic){
+    if(!bar.hidden||bar.dataset.sig){
+      bar.hidden=true;
+      bar.replaceChildren();
+      delete bar.dataset.sig
+    }
+    return
+  }
+  const sig=JSON.stringify([task.session_id,task.group_id||'',task.group_name||'',task.topic_key||'',task.topic_title||'',task.source_kind||'',task.summary_one_liner||'']);
+  if(bar.dataset.sig===sig)return;
+  const items=[];
+  if(task.group_id||task.group_name){
+    const gbtn=document.createElement(task.group_id?'button':'span');
+    gbtn.className='detail-topic-group';
+    if(task.group_id){
+      gbtn.type='button';
+      gbtn.title='切换到该群的话题列表（'+task.group_id+'）';
+      gbtn.addEventListener('click',()=>{if(typeof jumpToGroup==='function')jumpToGroup(task.group_id)})
+    }
+    gbtn.textContent=task.group_name||task.group_id;
+    items.push(gbtn)
+  }
+  const srcLabel=typeof taskSourceKindLabel==='function'?taskSourceKindLabel(task.source_kind):'';
+  if(srcLabel){
+    const src=document.createElement('span');
+    src.className='detail-topic-source';
+    src.textContent=srcLabel;
+    items.push(src)
+  }
+  if(task.topic_title||task.topic_key){
+    const topic=document.createElement('span');
+    topic.className='detail-topic-title';
+    topic.textContent=task.topic_title||task.topic_key;
+    if(task.topic_key)topic.title='topic_key: '+task.topic_key;
+    items.push(topic)
+  }
+  if(task.summary_one_liner){
+    const sum=document.createElement('span');
+    sum.className='detail-topic-summary';
+    sum.textContent=task.summary_one_liner;
+    sum.title=task.summary_one_liner;
+    items.push(sum)
+  }
+  if(task.session_id){
+    const copyBtn=document.createElement('button');
+    copyBtn.type='button';
+    copyBtn.id='detail-topic-copy-id';
+    copyBtn.className='detail-topic-copy-id';
+    copyBtn.textContent='复制 session_id';
+    copyBtn.title='复制完整会话 ID：'+task.session_id;
+    copyBtn.addEventListener('click',async()=>{
+      const ok=typeof copyText==='function'?await copyText(task.session_id):false;
+      copyBtn.textContent=ok?'已复制 ID':'复制失败';
+      clearTimeout(copyBtn.resetTimer);
+      copyBtn.resetTimer=setTimeout(()=>{copyBtn.textContent='复制 session_id'},900)
+    });
+    items.push(copyBtn)
+  }
+  bar.replaceChildren(...items);
+  bar.dataset.sig=sig;
+  bar.hidden=false
+}
+
 function abortArchiveBindingFetch(){
   archiveBindingRequest?.abort();
   archiveBindingRequest=null
@@ -223,6 +290,7 @@ function showTask(){
   }
   if(!selected){
     renderDetailArchiveBinding(null);
+    renderDetailTopicBar(null);
     cancelTitleEdit(false);
     if(draft){renderDraft();return}
     if(typeof renderWorktreeDetail==='function')renderWorktreeDetail(null);
@@ -251,6 +319,7 @@ function showTask(){
   syncTitleEditorUI(guest?null:task);
   const bindingKey=archiveBindingKey(selected,task);
   renderDetailArchiveBinding(bindingKey?archiveBindingBySession.get(bindingKey)?.binding:null);
+  renderDetailTopicBar(task);
   $('detail-id').textContent=selected.slice(0,8);
   const pendingCount=Number(task?.pending_approvals||0);
   const subs=typeof activeSubagentsOf==='function'?activeSubagentsOf(task):[];

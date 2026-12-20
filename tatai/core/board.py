@@ -606,13 +606,28 @@ def _persist_followup_request(session_id, request_id, now):
     storage.record_followup_request(directory, session_id, request_id, now, extra_sources=extra)
 
 
+def _system_boot_id():
+    """Return host boot epoch seconds on macOS (sysctl) or Linux (/proc/stat btime), else None."""
+    if sys.platform == 'darwin':
+        try:
+            boot = subprocess.check_output(['/usr/sbin/sysctl', '-n', 'kern.boottime'], text=True, timeout=1)
+            match = re.search('sec = (\\d+)', boot)
+            return int(match.group(1)) if match else None
+        except (OSError, subprocess.SubprocessError, AttributeError, ValueError):
+            return None
+    if sys.platform.startswith('linux'):
+        try:
+            for line in Path('/proc/stat').read_text(encoding='ascii', errors='ignore').splitlines():
+                if line.startswith('btime '):
+                    return int(line.split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+    return None
+
+
 def observation_boundary(now):
-    """Keep the task window across service restarts, but reset after a Mac reboot."""
-    try:
-        boot = subprocess.check_output(['/usr/sbin/sysctl', '-n', 'kern.boottime'], text=True, timeout=1)
-        boot_id = int(re.search('sec = (\\d+)', boot).group(1))
-    except (OSError, subprocess.SubprocessError, AttributeError, ValueError):
-        boot_id = None
+    """Keep the task window across service restarts, but reset after a host reboot."""
+    boot_id = _system_boot_id()
     try:
         state = storage.get_kv(paths.DATA_DIR, 'observation_boundary')
     except (OSError, ValueError):
@@ -726,7 +741,7 @@ class _EventSessionMap(dict):
 
 _EVENT_SESSION_MAPS = (
     'rollout_paths', 'claude_transcripts', 'antigravity_transcripts', 'read_markers',
-    'archived_sessions', 'custom_titles', 'followups', 'claude_stop_requests', 'antigravity_stop_requests',
+    'archived_sessions', 'custom_titles', 'session_topics', 'followups', 'claude_stop_requests', 'antigravity_stop_requests',
 )
 
 
@@ -919,16 +934,18 @@ class Board(ThreadingHTTPServer):
         except (OSError, ValueError):
             self.followup_requests = {}
         try:
-            from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions
+            from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions, load_session_topics
             # Load into private state before the server begins serving requests.
             preferences = SimpleNamespace(lock=nullcontext())
             load_custom_titles(preferences)
             load_pinned_sessions(preferences)
+            load_session_topics(preferences)
             del preferences.lock
             vars(self).update(vars(preferences))
         except (OSError, ValueError):
             vars(self).setdefault('custom_titles', {})
             vars(self).setdefault('pinned_sessions', {})
+            vars(self).setdefault('session_topics', {})
         self._init_event_tracking()
         try:
             restore_queued_cli_followups(self)

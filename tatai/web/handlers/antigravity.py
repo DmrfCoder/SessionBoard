@@ -42,6 +42,7 @@ from tatai.core.session_refs import SessionRefError, build_referenced_sessions_c
 from tatai.core.uploads import adopt_draft_images, antigravity_can_read_upload, draft_images
 from tatai.core.workspace import chat_folder
 from tatai.core.worktree_guard import evaluate_antigravity_tool_call, evaluate_main_readonly_guard
+from tatai.web.handlers.sessions import extract_launch_topic_patch, set_session_topic
 from tatai.hosts.antigravity import acp as agy_acp
 from tatai.hosts.antigravity.app import (
     _bind_antigravity_app_launch as _bind_app_launch,
@@ -211,8 +212,14 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id, *, authoritative=Fal
         prev_sid = info.get('session_id') if isinstance(info, dict) else None
         prev_auth = bool(info.get('bound_authoritative')) if isinstance(info, dict) else False
         had_session = bool(prev_sid and prev_sid in board.sessions)
+        topic_patch = dict(info.get('topic_meta') or {}) if isinstance(info, dict) else {}
     sid = _bind_app_launch(board, launch_id, conv_id, authoritative=authoritative)
     if sid and (sid != prev_sid or not had_session or (authoritative and not prev_auth)):
+        if topic_patch:
+            try:
+                set_session_topic(board, sid, topic_patch, require_existing=False)
+            except (OSError, ValueError):
+                pass
         if main_readonly_root(board, launch_id):
             finish_antigravity_launch(board, launch_id, sid=sid)
         _notify_board_changed(board)
@@ -831,6 +838,11 @@ class AntigravityHandlers:
             respond(exc.status, {'error': exc.message})
             return
         transport_mode = get_antigravity_transport_mode()
+        try:
+            topic_patch = extract_launch_topic_patch(payload)
+        except ValueError as exc:
+            respond(400, {'error': str(exc)[:200]})
+            return
         model = payload.get('model') or None
         if isinstance(model, str):
             model = model.strip() or None
@@ -922,6 +934,7 @@ class AntigravityHandlers:
                         'transport': 'app_sidecar',
                         'excluded_conv_ids': excluded_conv_ids,
                         **({'project_id': project_id} if deployment or readonly else {}),
+                        **({'topic_meta': topic_patch} if topic_patch else {}),
                         **launch_binding,
                     }
                     if model:
@@ -1098,6 +1111,11 @@ class AntigravityHandlers:
                         'bridge': active_runner,
                     }
                     persist_observed(self.server)
+                if topic_patch:
+                    try:
+                        set_session_topic(self.server, sid, topic_patch, require_existing=False)
+                    except (OSError, ValueError):
+                        pass
                 if not finish_antigravity_launch(self.server, launch_id, sid=sid):
                     _notify_board_changed(self.server)
 

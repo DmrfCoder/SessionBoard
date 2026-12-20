@@ -73,7 +73,7 @@ def concise_messages(messages, *, running=False):
 def session_metadata(session_id, task, state, *, has_history, converted=False,
                      updated_at=None, resolved_from=None):
     """Shared metadata for the local API and the offline reader."""
-    return {
+    meta = {
         'session_id': session_id,
         'native_session_id': task.get('native_session_id'),
         'title': task.get('title'),
@@ -88,15 +88,29 @@ def session_metadata(session_id, task, state, *, has_history, converted=False,
                            if isinstance(x, (int, float))), default=None),
         'resolved_from': resolved_from,
     }
+    for key in ('group_id', 'group_name', 'topic_key', 'topic_title', 'source_kind', 'summary_one_liner'):
+        if task.get(key):
+            meta[key] = task[key]
+    return meta
 
 
 def data_directories(explicit):
     home = Path.home()
     candidates = [explicit, *(os.environ.get(key) for key in DATA_DIR_ENV)]
-    candidates.extend(home / rel for rel in (
-        DEFAULT_DATA_DIR, 'Library/Application Support/Tower', 'Library/Application Support/Tatai',
-        '.codex/session-board-ui',
-    ))
+    if sys.platform.startswith('linux'):
+        xdg_data = os.environ.get('XDG_DATA_HOME')
+        candidates.append(home / '.tower-devbox')
+        if xdg_data:
+            candidates.append(Path(xdg_data) / 'tower')
+        candidates.extend(home / rel for rel in (
+            '.local/share/tower', DEFAULT_DATA_DIR, '.codex/session-board-ui',
+            'Library/Application Support/Tower', 'Library/Application Support/Tatai',
+        ))
+    else:
+        candidates.extend(home / rel for rel in (
+            DEFAULT_DATA_DIR, 'Library/Application Support/Tower', 'Library/Application Support/Tatai',
+            '.codex/session-board-ui',
+        ))
     return list(dict.fromkeys(Path(path).expanduser().resolve() for path in candidates if path))
 
 
@@ -194,6 +208,7 @@ def read_snapshot(path, query):
 
 
 def observed_metadata(directory, session_id):
+    meta = {}
     db_path = directory / 'board-state.sqlite3'
     if db_path.is_file():
         try:
@@ -201,10 +216,21 @@ def observed_metadata(directory, session_id):
                 'SELECT metadata_json FROM observed_sessions WHERE session_id=?', (session_id,),
             ).fetchone())
             if row:
-                return json_object(row['metadata_json'])
+                meta = json_object(row['metadata_json'])
         except sqlite3.Error:
             pass
-    return {}
+    topics_path = directory / 'session-topics.json'
+    if not topics_path.is_symlink() and topics_path.is_file():
+        try:
+            topics = json_object(topics_path.read_text(encoding='utf-8'))
+            entry = topics.get(session_id)
+            if isinstance(entry, dict):
+                for key in ('group_id', 'group_name', 'topic_key', 'topic_title', 'source_kind', 'summary_one_liner'):
+                    if isinstance(entry.get(key), str) and entry[key]:
+                        meta[key] = entry[key]
+        except OSError:
+            pass
+    return meta
 
 
 def legacy_response(session_id, directory, data, *, final_only):

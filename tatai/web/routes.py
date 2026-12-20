@@ -73,7 +73,10 @@ from tatai.web.auth import (
 from tatai.web.handlers import workflow, worktree
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.handlers.schedules import ScheduleHandlers
-from tatai.web.handlers.sessions import load_custom_titles, load_ui_preferences, save_ui_preferences, set_custom_session_title
+from tatai.web.handlers.sessions import (
+    apply_topic_fields, build_recent_topics, load_custom_titles, load_session_topics,
+    load_ui_preferences, normalize_topic_field, save_ui_preferences, set_custom_session_title,
+)
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 from tatai.web.limits import MAX_PROMPT_BODY
 from tatai.web.static import (
@@ -104,6 +107,7 @@ READ_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[
 ARCHIVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive$')
 PIN_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/pin$')
 TITLE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/title$')
+TOPIC_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/topic$')
 TEAM_SESSION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/team$')
 INTERRUPT_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/interrupt$')
 CONFIRMATION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation$')
@@ -659,6 +663,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         board_state = _board_state(server)
         pinned_map = dict(_board_dict(board_state, 'pinned_sessions'))
         custom_titles = dict(_board_dict(board_state, 'custom_titles'))
+        session_topics = dict(_board_dict(board_state, 'session_topics'))
         read_markers = dict(_board_dict(board_state, 'read_markers'))
         followups = {sid: dict(row) for sid, row in _board_dict(board_state, 'followups').items()
                      if isinstance(row, dict)}
@@ -776,7 +781,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                     return None
                 worker_key = (worker_stamp, tuple((row_revs.get(wsid), worker) for wsid, worker in workers))
             return (
-                revision, custom_titles.get(sid), pinned_map.get(sid), read_markers.get(sid, 0),
+                revision, custom_titles.get(sid), session_topics.get(sid), pinned_map.get(sid), read_markers.get(sid, 0),
                 archived_sessions.get(sid), (readonly.get(sid) or {}).get('main_readonly') is True,
                 continuations_map.get(sid),
                 (antigravity_transcripts.get(sid) if provider == 'antigravity' else
@@ -842,6 +847,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         task['custom_title'] = custom_title
         if custom_title:
             task['title'] = custom_title
+        apply_topic_fields(task, session_topics.get(sid))
         tpath_hint = (
             antigravity_transcripts.get(native_sid) if task['provider'] == 'antigravity'
             else claude_transcripts.get(native_sid) if task['provider'] == 'claude'
@@ -1135,7 +1141,7 @@ def _session_list_memory(server, child_ids=()):
         extra_state = {name: dict(_board_dict(state, name)) for name in (
             'pinned_sessions', 'claude_stop_requests', 'antigravity_stop_requests',
             'pending_cli_followups', 'rollout_paths', 'claude_transcripts', 'antigravity_transcripts',
-            'custom_titles', 'read_markers', 'archived_sessions',
+            'custom_titles', 'session_topics', 'read_markers', 'archived_sessions',
         )}
         _, deploy_results, _ = worktree._main_deploy_state(server)
         deploy_results = dict(deploy_results)
@@ -1276,6 +1282,57 @@ def get_sessions(self, path, match):
     include_known_computers = _can_sync_known_computers(self)
     query = parse_qs(urlsplit(getattr(self, 'path', path)).query)
     slim = 'full' not in query.get('detail', ())
+    raw_group_id = (query.get('group_id') or [None])[0]
+    raw_source_kind = (query.get('source_kind') or [None])[0]
+    raw_topic_limit = (query.get('topic_limit') or [None])[0]
+    raw_include_archived = (query.get('include_archived') or [None])[0]
+    filter_active = raw_group_id is not None or raw_source_kind is not None
+    if filter_active:
+        try:
+            group_id = normalize_topic_field('group_id', raw_group_id) if raw_group_id is not None else None
+            source_kind = normalize_topic_field('source_kind', raw_source_kind) if raw_source_kind is not None else None
+            topic_limit = int(raw_topic_limit) if raw_topic_limit not in (None, '') else 20
+            if topic_limit < 1 or topic_limit > 100:
+                raise ValueError('invalid topic_limit')
+        except ValueError as exc:
+            self.send_json(400, {'error': str(exc)})
+            return
+        include_archived = str(raw_include_archived or '').lower() in {'1', 'true', 'yes'}
+        (_fp, readonly, roots, payload, _cacheable, bridge_ready, *_rest) = _session_list_inputs(
+            server, include_known_computers,
+        )
+        all_sessions = _session_summary_rows(
+            server, is_local=is_local, include_questions=include_questions, slim=slim,
+            readonly=readonly, project_roots=roots, antigravity_bridge_ready=bridge_ready,
+            row_cache=None,
+        )
+        filtered = [
+            task for task in all_sessions
+            if not task.get('is_repo_integrator')
+            and (group_id is None or task.get('group_id') == group_id)
+            and (source_kind is None or task.get('source_kind') == source_kind)
+            and (include_archived or not task.get('board_archived'))
+        ]
+        recent_topics = build_recent_topics(
+            filtered, group_id=group_id, source_kind=source_kind,
+            limit=topic_limit, include_archived=include_archived,
+        )
+        observed_hosts = {task.get('provider') or 'codex' for task in filtered}
+        installed_hosts = {host: available or host in observed_hosts for host, available in payload['installed_hosts'].items()}
+        body = {
+            'booted_at': payload.pop('booted_at'),
+            'sessions': filtered,
+            **payload,
+            'installed_hosts': installed_hosts,
+            'recent_topics': recent_topics,
+        }
+        if group_id is not None:
+            body['group_id'] = group_id
+            body['group_name'] = next((task.get('group_name') for task in filtered if task.get('group_name')), None)
+        if source_kind is not None:
+            body['source_kind'] = source_kind
+        self.send_json(200, body)
+        return
     partition = (is_local, include_questions, include_known_computers, slim, principal.kind, principal.authenticated)
     cache_lock = vars(server).setdefault('_sessions_cache_lock', threading.Lock())
     cache = vars(server).setdefault('_sessions_cache', OrderedDict())
@@ -1883,6 +1940,7 @@ def get_messages(self, path, match):
                              if worker['worker_session_id'] == session_id), {})
             meta_task = dict(original)
         meta_task['title'] = load_custom_titles(self.server).get(session_id) or meta_task.get('title')
+        apply_topic_fields(meta_task, load_session_topics(self.server).get(session_id))
         converted = bool(info and not (state.get('virtual_root') or meta_task.get('is_team_root'))) or any(
             (m.get('team_meta') or {}).get('imported_baseline') is True for m in raw_messages
         )
@@ -2391,6 +2449,14 @@ def post_title(self, path, match):
     self.handle_title(match.group(1))
 
 
+def post_session_topic(self, path, match):
+    self.handle_session_topic(match.group(1))
+
+
+def put_session_topic(self, path, match):
+    self.handle_session_topic(match.group(1))
+
+
 def get_session_team(self, path, match):
     self.handle_get_session_team(match.group(1))
 
@@ -2829,6 +2895,7 @@ POST_ROUTES = [
     (lambda path: ARCHIVE_PATH_RE.fullmatch(path), post_archive),
     (lambda path: PIN_PATH_RE.fullmatch(path), post_pin),
     (lambda path: TITLE_PATH_RE.fullmatch(path), post_title),
+    (lambda path: TOPIC_PATH_RE.fullmatch(path), post_session_topic),
     (lambda path: TEAM_SESSION_PATH_RE.fullmatch(path), post_session_team),
     (lambda path: path == '/api/remote/pairing', post_remote_pairing),
     (lambda path: path == '/api/remote/pairing/cancel', post_remote_pairing_cancel),
@@ -2868,6 +2935,7 @@ PUT_ROUTES = [
     (SCHEDULE_PATH_RE.fullmatch, ScheduleHandlers.put_schedule_job),
     (lambda path: path == '/api/permissions', put_permissions),
     (lambda path: SESSION_PERMISSION_PATH_RE.fullmatch(path), put_session_permission),
+    (lambda path: TOPIC_PATH_RE.fullmatch(path), put_session_topic),
     (lambda path: CONFIRMATION_PATH_RE.fullmatch(path), put_confirmation),
     (lambda path: path == '/api/remote/settings', put_remote_settings),
     (lambda path: path == '/api/feishu/settings', put_feishu_settings),

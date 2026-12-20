@@ -1215,6 +1215,7 @@ class AdminHandlers:
                     'excluded_sessions',
                     'pinned_sessions',
                     'custom_titles',
+                    'session_topics',
                 ):
                     container = getattr(self.server, attr, None)
                     if hasattr(container, 'clear'):

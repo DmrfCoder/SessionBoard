@@ -20,6 +20,7 @@ from tatai.core.transcripts import read_raw_host_transcript
 from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
 from tatai.core.uploads import adopt_draft_images, draft_images
 from tatai.core.workspace import chat_folder
+from tatai.web.handlers.sessions import extract_launch_topic_patch, set_session_topic
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS
 
 
@@ -159,6 +160,7 @@ class TeamHandlers:
                 raw_team = chosen
             team_cfg = teams.validate_team_config(raw_team)
             root, project_name = _resolve_team_workspace_root(payload)
+            topic_patch = extract_launch_topic_patch(payload)
         except PermissionError:
             respond(403, {'error': 'origin'})
             return
@@ -220,6 +222,11 @@ class TeamHandlers:
         }
         with self.server.lock:
             self.server.sessions[session_id] = session_row
+        if topic_patch:
+            try:
+                set_session_topic(self.server, session_id, topic_patch, require_existing=False)
+            except (OSError, ValueError):
+                pass
         try:
             self.server.save_created_threads()
         except OSError:

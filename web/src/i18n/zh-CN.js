@@ -188,6 +188,9 @@ export const ZH_CN = {
   sidebar: {
     recentTasks: '最近任务',
     byProject: '按项目',
+    byGroup: '按群话题',
+    allGroups: '全部群',
+    ungrouped: '未分组',
     archivedView: '已归档会话',
     searchPlaceholder: '搜索标题、消息内容、项目或 ID（/）',
     searchMessagesLoading: '正在搜索消息内容…',

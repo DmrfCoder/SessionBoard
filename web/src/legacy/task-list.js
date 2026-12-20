@@ -1,13 +1,15 @@
 // The task list: search, multi-dimensional filters, pinning, explicit archived view, recent, project modes, and mobile swipe.
 
-const listModeKey='board-list-mode',collapsedProjectsKey='board-collapsed-projects';
-let listMode='recent',collapsedProjects=new Set(),activeSwipeWrap=null;
+const listModeKey='board-list-mode',collapsedProjectsKey='board-collapsed-projects',collapsedGroupsKey='board-collapsed-groups',selectedGroupKey='board-selected-group';
+let listMode='recent',collapsedProjects=new Set(),collapsedGroups=new Set(),selectedGroupId='',activeSwipeWrap=null;
 let rowTitleEditSessionId=null,rowTitleEditDraft='',rowTitleEditError='',rowTitleEditRequestId=0;
 let restoredRowTitleInput=null;
 
 try{
-  listMode=['recent','project'].includes(localStorage.getItem(listModeKey))?localStorage.getItem(listModeKey):'recent';
-  collapsedProjects=new Set(JSON.parse(localStorage.getItem(collapsedProjectsKey)||'[]'))
+  listMode=['recent','project','group'].includes(localStorage.getItem(listModeKey))?localStorage.getItem(listModeKey):'recent';
+  collapsedProjects=new Set(JSON.parse(localStorage.getItem(collapsedProjectsKey)||'[]'));
+  collapsedGroups=new Set(JSON.parse(localStorage.getItem(collapsedGroupsKey)||'[]'));
+  selectedGroupId=String(localStorage.getItem(selectedGroupKey)||'').trim()
 }catch(e){}
 
 const PIN_ICON_SVG='<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.8 2.2 13.8 6.2 12.6 7.4 11.4 6.7 8.8 9.3 9.4 11.3 8.3 12.4 5.9 10 3 12.9 2.1 12 5 9.1 2.6 6.7 3.7 5.6 5.7 6.2 8.3 3.6 7.6 2.4z" fill="currentColor"/></svg>';
@@ -157,8 +159,48 @@ function rowTitleEditorNode(task){
 
 function setListMode(mode){
   cancelRowTitleEdit(false);
-  listMode=mode;
-  try{localStorage.setItem(listModeKey,mode)}catch(e){}
+  listMode=['recent','project','group'].includes(mode)?mode:'recent';
+  try{localStorage.setItem(listModeKey,listMode)}catch(e){}
+  listSignature='';
+  renderList()
+}
+
+function taskGroupId(task){
+  return String(task?.group_id||'').trim()
+}
+
+function taskGroupName(task){
+  return String(task?.group_name||task?.group_id||'').trim()||uiText('sidebar.ungrouped','未分组')
+}
+
+function taskSourceKindLabel(kind){
+  return ({feishu_group:'飞书群',feishu_dm:'飞书私聊',manual:'手动'})[String(kind||'').trim()]||''
+}
+
+function setGroupFilter(nextGroupId){
+  cancelRowTitleEdit(false);
+  selectedGroupId=String(nextGroupId||'').trim();
+  try{localStorage.setItem(selectedGroupKey,selectedGroupId)}catch(e){}
+  listSignature='';
+  renderList()
+}
+
+function toggleGroup(key){
+  cancelRowTitleEdit(false);
+  collapsedGroups.has(key)?collapsedGroups.delete(key):collapsedGroups.add(key);
+  try{localStorage.setItem(collapsedGroupsKey,JSON.stringify([...collapsedGroups]))}catch(e){}
+  listSignature='';
+  renderList()
+}
+
+function jumpToGroup(groupId){
+  cancelRowTitleEdit(false);
+  listMode='group';
+  selectedGroupId=String(groupId||'').trim();
+  try{
+    localStorage.setItem(listModeKey,'group');
+    localStorage.setItem(selectedGroupKey,selectedGroupId)
+  }catch(e){}
   listSignature='';
   renderList()
 }
@@ -307,7 +349,7 @@ function isTaskPending(task){
 function matchesTaskSearch(task,query){
   const q=String(query||'').trim().toLowerCase();
   if(!q)return true;
-  const hay=[task?.custom_title,task?.auto_title,task?.title,task?.project_name,task?.cwd,task?.project_root,task?.session_id,task?.native_session_id].filter(Boolean).join('\n').toLowerCase();
+  const hay=[task?.custom_title,task?.auto_title,task?.title,task?.topic_title,task?.topic_key,task?.group_name,task?.group_id,task?.summary_one_liner,task?.project_name,task?.cwd,task?.project_root,task?.session_id,task?.native_session_id].filter(Boolean).join('\n').toLowerCase();
   return q.split(/\s+/).every(term=>hay.includes(term))
 }
 
@@ -708,7 +750,7 @@ function listRows(){
   if(labelEl){
     labelEl.textContent=statusFilter==='archived'
       ?uiText('sidebar.archivedView','已归档会话')
-      :{recent:uiText('sidebar.recentTasks','最近任务'),project:uiText('sidebar.byProject','按项目')}[listMode]
+      :{recent:uiText('sidebar.recentTasks','最近任务'),project:uiText('sidebar.byProject','按项目'),group:uiText('sidebar.byGroup','按群话题')}[listMode]
   }
   const recentFinished=visibleRunningRecentFinished(shown);
   if(!contentSearchHits.size)return groupedListRows(shown,recentFinished);
@@ -727,6 +769,94 @@ function groupedListRows(shown,recentFinished){
   const nodes=[];
   if(recentFinished.length)nodes.push(recentFinishedSection(recentFinished));
   if(pinned.length)nodes.push(pinnedSection(pinned));
+  if(listMode==='group'){
+    const byGroup=new Map();
+    for(const task of regular){
+      const gid=taskGroupId(task);
+      if(!byGroup.has(gid))byGroup.set(gid,[]);
+      byGroup.get(gid).push(task)
+    }
+    const orderedGroups=[...byGroup.entries()].map(([gid,items])=>{
+      const sortedItems=[...items].sort((a,b)=>promptTime(b)-promptTime(a)||a.session_id.localeCompare(b.session_id));
+      const name=gid?(sortedItems.find(x=>x.group_name)?.group_name||gid):uiText('sidebar.ungrouped','未分组');
+      const latest=sortedItems.length?promptTime(sortedItems[0]):0;
+      return {gid,name,items:sortedItems,latest}
+    }).sort((a,b)=>{
+      if(!a.gid!==!b.gid)return a.gid?-1:1;
+      return b.latest-a.latest||a.name.localeCompare(b.name,'zh-CN')
+    });
+    for(const {gid,name,items} of orderedGroups){
+      const key=gid||'__ungrouped__';
+      const collapsed=collapsedGroups.has(key)&&!selectedGroupId
+        &&!items.some(task=>task.is_draft_creating||task.session_id===rowTitleEditSessionId)&&!taskSearchQuery.trim();
+      const group=document.createElement('section');
+      group.className='project-group topic-group'+(collapsed?' collapsed':'');
+      group.dataset.groupId=gid;
+      const head=document.createElement('button');
+      head.type='button';
+      head.className='project-head';
+      head.setAttribute('aria-expanded',String(!collapsed));
+      head.title=collapsed?'展开群话题':'折叠群话题';
+      const chevron=document.createElement('span');
+      chevron.className='project-chevron';
+      chevron.setAttribute('aria-hidden','true');
+      chevron.textContent='›';
+      const label=document.createElement('span');
+      label.className='project-name';
+      label.textContent=name;
+      const count=document.createElement('span');
+      count.className='project-count';
+      const running=items.filter(task=>!task.board_archived&&isRunningListTask(task)).length;
+      const unread=items.filter(task=>task.unread).length;
+      count.textContent=items.length+(running?' · '+running+' 运行':'');
+      head.append(chevron,label);
+      if(unread){
+        const badge=document.createElement('span');
+        badge.className='project-unread';
+        badge.textContent=uiText('sidebar.unreadCount','{count} 未读',{count:unread});
+        head.append(badge)
+      }
+      head.append(count);
+      head.addEventListener('click',()=>toggleGroup(key));
+      const headRow=document.createElement('div');
+      headRow.className='project-head-row';
+      headRow.append(head);
+      group.append(headRow);
+      if(!collapsed){
+        const children=document.createElement('div');
+        children.className='project-children';
+        for(const task of items){
+          const row=listRow(task);
+          row.classList.add('in-project','in-topic-group');
+          const titleEl=row.querySelector('.task-title');
+          if(titleEl&&task.topic_title)titleEl.textContent=task.topic_title;
+          if(task.summary_one_liner||task.source_kind){
+            const summaryEl=document.createElement('div');
+            summaryEl.className='task-topic-summary';
+            const srcLabel=taskSourceKindLabel(task.source_kind);
+            if(srcLabel){
+              const tag=document.createElement('span');
+              tag.className='task-source-tag';
+              tag.textContent=srcLabel;
+              summaryEl.append(tag)
+            }
+            if(task.summary_one_liner){
+              const txt=document.createElement('span');
+              txt.className='task-topic-summary-text';
+              txt.textContent=task.summary_one_liner;
+              summaryEl.append(txt)
+            }
+            const anchor=row.querySelector('a.task')||row;
+            anchor.append(summaryEl)
+          }
+          children.append(row)
+        }
+        group.append(children)
+      }
+      nodes.push(group)
+    }
+    return nodes
+  }
   if(listMode!=='project'){
     const sorted=[...regular].sort((a,b)=>promptTime(b)-promptTime(a)||a.session_id.localeCompare(b.session_id));
     for(const task of sorted)nodes.push(listRow(task));
@@ -971,6 +1101,7 @@ function isRunningListTask(task){
 function visibleTasks(){
   let pool=unarchivedPool();
   if(hostFilter!=='all')pool=pool.filter(task=>(task.provider||'codex')===hostFilter);
+  if(listMode==='group'&&selectedGroupId)pool=pool.filter(task=>taskGroupId(task)===selectedGroupId);
   pool=pool.filter(matchesStatusFilter);
   if(taskSearchQuery.trim())pool=pool.filter(matchesTaskListSearch);
   return pool
@@ -1439,7 +1570,54 @@ function listTools(){
   }
   const archivedBanner=statusFilter==='archived'?[Object.assign(document.createElement('div'),{className:'archived-banner',textContent:uiText('sidebar.archivedHint','已归档会话仅在看板隐藏，点击「恢复」可立即放回列表')})]:[];
   const notice=listNotice?[Object.assign(document.createElement('div'),{className:'list-notice',textContent:listNotice,role:'alert'})]:[];
-  return [...hostNodes,statusBar,...archivedBanner,...notice];
+  const groupNodes=[];
+  if(listMode==='group'){
+    const groupMap=new Map();
+    for(const task of pool){
+      const gid=taskGroupId(task);
+      if(!gid)continue;
+      const prev=groupMap.get(gid)||{gid,name:task.group_name||gid,count:0,unread:0,latest:0};
+      prev.count++;
+      if(task.unread)prev.unread++;
+      const pt=promptTime(task);
+      if(pt>=prev.latest){prev.latest=pt;if(task.group_name)prev.name=task.group_name}
+      groupMap.set(gid,prev)
+    }
+    const groups=[...groupMap.values()].sort((a,b)=>b.latest-a.latest||a.name.localeCompare(b.name,'zh-CN'));
+    if(selectedGroupId&&!groupMap.has(selectedGroupId))selectedGroupId='';
+    if(groups.length){
+      const gbar=document.createElement('div');
+      gbar.className='group-filters';
+      gbar.id='group-filters';
+      gbar.setAttribute('role','group');
+      gbar.setAttribute('aria-label',uiText('sidebar.byGroup','按群筛选'));
+      const allBtn=document.createElement('button');
+      allBtn.type='button';
+      allBtn.className='group-filter';
+      allBtn.dataset.groupId='';
+      allBtn.setAttribute('aria-pressed',String(!selectedGroupId));
+      allBtn.textContent=uiText('sidebar.allGroups','全部群');
+      allBtn.addEventListener('click',()=>setGroupFilter(''));
+      gbar.append(allBtn);
+      for(const g of groups){
+        const b=document.createElement('button');
+        b.type='button';
+        b.className='group-filter'+(g.unread?' has-unread':'');
+        b.dataset.groupId=g.gid;
+        b.setAttribute('aria-pressed',String(selectedGroupId===g.gid));
+        b.title=g.name+' ('+g.gid+')';
+        b.append(document.createTextNode(g.name));
+        const c=document.createElement('span');
+        c.className='filter-count';
+        c.textContent=String(g.count);
+        b.append(c);
+        b.addEventListener('click',()=>setGroupFilter(selectedGroupId===g.gid?'':g.gid));
+        gbar.append(b)
+      }
+      groupNodes.push(gbar)
+    }
+  }
+  return [...hostNodes,statusBar,...groupNodes,...archivedBanner,...notice];
 }
 
 function setAllProjects(collapse){
@@ -1543,7 +1721,7 @@ function renderList(restoring=false,force=false){
     const hit=contentSearchHits.get(task.session_id);
     return [task.session_id,hit.snippet,hit.match_count]
   })]);
-  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+hostFilter+'#'+statusFilter+'#'+recentKey+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+ordinary.map(x=>[x.session_id,x.is_draft_creating?1:0,x.provider,x.project_name,x.project_root,x.title,x.custom_title||'',x.cwd,x.status,hasActiveAsyncWatch(x),isRunningListTask(x),typeof taskWatchBadge==='function'?JSON.stringify(taskWatchBadge(x)):'',typeof taskDeployCallbackBadge==='function'?JSON.stringify(taskDeployCallbackBadge(x)):'',x.handoff_report_pending===true?(x.deploy_callback||x.worktree?.deploy_callback)?.batch_seq??true:false,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof worktreeRowSignature==='function'?worktreeRowSignature(x):'',typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)+':'+(x.team.final_gate_state?.status||'')):''].join(':')).join('|')+'@'+(ordinary.some(task=>task.session_id===selected)?selected:'')+'#'+(typeof draft==='undefined'?'':draft?.id||'')+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
+  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+selectedGroupId+'#'+hostFilter+'#'+statusFilter+'#'+recentKey+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+[...collapsedGroups].join(',')+'#'+ordinary.map(x=>[x.session_id,x.is_draft_creating?1:0,x.provider,x.project_name,x.project_root,x.title,x.custom_title||'',x.group_id||'',x.group_name||'',x.topic_key||'',x.topic_title||'',x.source_kind||'',x.summary_one_liner||'',x.cwd,x.status,hasActiveAsyncWatch(x),isRunningListTask(x),typeof taskWatchBadge==='function'?JSON.stringify(taskWatchBadge(x)):'',typeof taskDeployCallbackBadge==='function'?JSON.stringify(taskDeployCallbackBadge(x)):'',x.handoff_report_pending===true?(x.deploy_callback||x.worktree?.deploy_callback)?.batch_seq??true:false,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof worktreeRowSignature==='function'?worktreeRowSignature(x):'',typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)+':'+(x.team.final_gate_state?.status||'')):''].join(':')).join('|')+'@'+(ordinary.some(task=>task.session_id===selected)?selected:'')+'#'+(typeof draft==='undefined'?'':draft?.id||'')+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
   const nextSignature=signature+'#'+contentSearchSignature;
   if(!force&&nextSignature===listSignature)return;
   const listVisible=isListVisible();

@@ -54,7 +54,7 @@ resolve_interpreter() {
     fi
 
     PY="$(command -v python3 2>/dev/null || true)"
-    if [ "$PY" = "$STUB_PY" ] && [ ! -x "$CLT_PY" ] && [ ! -x "$XCODE_PY" ]; then
+    if [ "$(uname -s 2>/dev/null || true)" = "Darwin" ] && [ "$PY" = "$STUB_PY" ] && [ ! -x "$CLT_PY" ] && [ ! -x "$XCODE_PY" ]; then
         return 1
     fi
     if is_usable_file "$PY"; then
