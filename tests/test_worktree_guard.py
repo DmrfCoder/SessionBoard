@@ -7,6 +7,7 @@ import unittest
 from tatai.core.worktree_guard import (
     CANCEL_DEPLOY_CALLBACK_TAG,
     DEPLOY_HANDOFF_TAG,
+    MERGE_HANDOFF_TAG,
     MAIN_READONLY_REASON,
     WORKTREE_CONTEXT_MARKER,
     WORKTREE_DEPLOY_CONSTRAINT,
@@ -22,8 +23,11 @@ from tatai.core.worktree_guard import (
     inject_worktree_prompt_context,
     parse_worktree_deploy_callback_cancel,
     parse_worktree_deploy_handoff,
+    parse_worktree_delivery_decision,
+    parse_worktree_merge_handoff,
     strip_worktree_deploy_callback_cancel,
     strip_worktree_deploy_handoff_tag,
+    strip_worktree_merge_handoff_tag,
 )
 
 
@@ -166,16 +170,22 @@ class WorktreeGuardTests(unittest.TestCase):
         scope = {'repo_root': self.repo, 'worktree_path': self.worktree, 'branch_name': 'tower/test'}
         explicit = inject_worktree_prompt_context('修复登录', **scope, auto_deploy=False)
         automatic = inject_worktree_prompt_context('修复登录', **scope, auto_deploy=True)
+        held = inject_worktree_prompt_context('修复登录', **scope, auto_merge=False, auto_deploy=True)
         explicit_guidance = '若用户本轮明确要求基于当前代码仓部署、发包或覆盖安装'
         self.assertIn(explicit_guidance, explicit)
-        self.assertIn('本会话已开启「合回后自动部署」', automatic)
+        self.assertIn('自动部署已关闭', explicit)
+        self.assertIn('已授权你自主决定何时合回主干与部署', automatic)
         self.assertIn('无需询问是否部署', automatic)
-        self.assertIn('纯问答、调研或本轮无代码改动', automatic)
-        self.assertIn('用户明确要求暂不部署', automatic)
         self.assertNotIn(explicit_guidance, automatic)
-        for guidance in (explicit, automatic):
+        self.assertIn('未开启自动合回', held)
+        self.assertNotIn('已授权你自主决定', held)
+        self.assertEqual(held, inject_worktree_prompt_context('修复登录', **scope, auto_merge=False))
+        for guidance in (explicit, automatic, held):
             self.assertIn('严禁在隔离区内直接覆盖安装', guidance)
             self.assertIn('不依赖当前代码仓合回的独立外部平台操作', guidance)
+        for guidance in (explicit, automatic):
+            self.assertIn(f'<{MERGE_HANDOFF_TAG} />', guidance)
+            self.assertIn('Demo 预览、未验收、等待用户确认或用户要求暂缓', guidance)
             self.assertIn('请勿宣称已上线', guidance)
             self.assertIn('取得真实回执后自动唤醒本会话', guidance)
             self.assertIn(f'<{DEPLOY_HANDOFF_TAG} continue="true">', guidance)
@@ -220,6 +230,25 @@ class WorktreeGuardTests(unittest.TestCase):
             with self.subTest(prompt=prompt):
                 self.assertEqual(detect_worktree_deploy_intent(prompt), {'requested': False})
                 self.assertFalse(detect_worktree_post_deploy_continue(prompt))
+
+    def test_deployment_waits_for_human_approval_but_not_in_turn_checks(self):
+        deferred = (
+            '满意了再部署到生产', '确认后再部署', '等我拍板再上线', '等用户确认后直接发布到线上',
+            'review 后再部署', '看完再部署', '我看完再发', '先出 Demo 给我预览，再部署到生产',
+            '先出一个 Demo，给我看看，再发布到线上', '确认后再部署，部署完成后继续验收',
+            'After approval, deploy to staging', 'Once confirmed, please deploy to production',
+            'Please deploy to production after I approve', 'Deploy when the user approves',
+        )
+        for prompt in deferred:
+            with self.subTest(prompt=prompt):
+                self.assertEqual(detect_worktree_deploy_intent(prompt), {'requested': False})
+                self.assertFalse(detect_worktree_post_deploy_continue(prompt))
+        for prompt in (
+            '改完后再部署到生产', '修好后再部署', '测试通过后再发布', '合回主干后再部署',
+            'After tests pass, deploy to staging', '等我确认后再上线。请现在部署到预发。',
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertTrue(detect_worktree_deploy_intent(prompt)['requested'])
 
     def test_discussion_source_edits_and_negated_deployments_are_not_requests(self):
         for prompt in (
@@ -302,6 +331,68 @@ class WorktreeGuardTests(unittest.TestCase):
         reply = f'示例：\n> {malformed}\n\n已完成修改。\n{handoff}'
         self.assertEqual(extract_worktree_deploy_handoff(reply), '部署 \x60Tower.app\x60')
         self.assertIn(f'> {malformed}', strip_worktree_deploy_handoff_tag(reply))
+
+    def test_merge_handoff_only_strips_a_valid_standalone_tail(self):
+        opening, closing = f'<{MERGE_HANDOFF_TAG}>', f'</{MERGE_HANDOFF_TAG}>'
+        empty_tag = f'<{MERGE_HANDOFF_TAG} />'
+        for tag, summary in ((empty_tag, ''), (opening + closing, ''), (opening + '核验 `A` 通过' + closing, '核验 `A` 通过')):
+            with self.subTest(tag=tag):
+                text = '已验证。\r\n\r\n' + tag + '\r\n'
+                self.assertEqual(parse_worktree_merge_handoff(text), {
+                    'requested': True, 'summary': summary, 'rejected_reason': '', 'warning': '',
+                })
+                self.assertEqual(strip_worktree_merge_handoff_tag(text), '已验证。')
+        for text, reason in (
+            (opening, 'invalid_tag'), (f'<{MERGE_HANDOFF_TAG} mode="force" />', 'invalid_tag'),
+            (f'{empty_tag}\n{empty_tag}', 'multiple_tags'), (opening + empty_tag + closing, 'multiple_tags'),
+            (f'附在同一行 {empty_tag}', 'not_trailing'), (f'{empty_tag}\n后续正文', 'not_trailing'),
+            (f'示例：\n{empty_tag}', ''), (f'> {empty_tag}', ''), (f'    {empty_tag}', ''),
+            (f'`{empty_tag}`', ''), (f'```xml\n{empty_tag}\n```', ''),
+        ):
+            with self.subTest(text=text):
+                parsed = parse_worktree_merge_handoff(text)
+                self.assertFalse(parsed['requested'])
+                self.assertEqual(parsed['rejected_reason'], reason)
+                self.assertEqual(bool(parsed['warning']), bool(reason))
+                self.assertEqual(strip_worktree_merge_handoff_tag(text), text)
+        explanation = f'示例：\n{empty_tag}\n\n修改已经验证。'
+        self.assertEqual(strip_worktree_merge_handoff_tag(f'{explanation}\n{empty_tag}'), explanation)
+
+    def test_delivery_decision_rejects_conflicting_tags_and_preserves_reasons(self):
+        merge = f'<{MERGE_HANDOFF_TAG} />'
+        deploy = f'<{DEPLOY_HANDOFF_TAG} continue="true">预发并核验首页</{DEPLOY_HANDOFF_TAG}>'
+        for text in (f'{merge}\n{deploy}', f'{deploy}\n{merge}'):
+            with self.subTest(text=text):
+                decision = parse_worktree_delivery_decision(text)
+                self.assertEqual((decision['action'], decision['rejected_reason']), ('hold', 'conflicting_tags'))
+                self.assertEqual(decision['warning'], '交付交接未生效：不能同时输出合回标签与部署交接标签。')
+        for example in (f'`{merge}`', f'示例：\n{merge}', f'> {merge}'):
+            decision = parse_worktree_delivery_decision(f'{example}\n\n交付已就绪。\n{deploy}')
+            self.assertEqual((decision['action'], decision['summary'], decision['continue_after_deploy']),
+                             ('deploy', '预发并核验首页', True))
+        self.assertEqual(parse_worktree_delivery_decision(f'Example:\n{deploy}\n\n验证通过。\n{merge}')['action'], 'merge')
+        self.assertEqual(parse_worktree_delivery_decision('请先确认预览')['action'], 'hold')
+        for tag in (f'<{MERGE_HANDOFF_TAG}>', f'<{DEPLOY_HANDOFF_TAG}>'):
+            decision = parse_worktree_delivery_decision(tag)
+            self.assertEqual((decision['action'], decision['rejected_reason']), ('hold', 'invalid_tag'))
+            self.assertTrue(decision['warning'])
+            self.assertIn('deploy_parsed', decision)
+            self.assertIn('merge_parsed', decision)
+
+    def test_delivery_decision_accepts_only_a_valid_trailing_callback_cancel(self):
+        merge = f'<{MERGE_HANDOFF_TAG} />'
+        deploy = f'<{DEPLOY_HANDOFF_TAG} continue="true">部署并核验首页</{DEPLOY_HANDOFF_TAG}>'
+        cancel = '<tower-cancel-deploy-callback batch_seq="1" />'
+        for action, tag in (('merge', merge), ('deploy', deploy)):
+            for tags in ((tag, cancel), (cancel, tag)):
+                with self.subTest(action=action, tags=tags):
+                    reply = '\n'.join(('已验收。', *tags))
+                    self.assertEqual(parse_worktree_delivery_decision(reply), parse_worktree_delivery_decision(tag))
+        for tail in (cancel.replace('"1"', '"0"'), f'> {cancel}', f'`{cancel}`'):
+            decision = parse_worktree_delivery_decision(f'{merge}\n{tail}')
+            self.assertEqual((decision['action'], decision['rejected_reason']), ('hold', 'not_trailing'))
+        decision = parse_worktree_delivery_decision(f'{deploy}\n{merge}\n{cancel}')
+        self.assertEqual((decision['action'], decision['rejected_reason']), ('hold', 'conflicting_tags'))
 
     def test_post_deploy_continuation_intent_requires_an_explicit_action(self):
         for text in (

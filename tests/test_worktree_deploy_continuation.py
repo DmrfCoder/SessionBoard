@@ -276,7 +276,7 @@ class WorktreeDeployContinuationTests(GitWorktreeFixture):
         self.arm(request_id='original-deploy')
         original = self.meta()['deferred_deploy']
         self.assertTrue(handlers.handoff_completion_suppressed(self.board, SID))
-        self.arm('这轮先不部署，解释一下原部署的进度', request_id='progress-question')
+        self.arm('解释一下原部署的进度', request_id='progress-question')
         carried = self.meta()['deferred_deploy']
         self.assertTrue(carried['requested'])
         self.assertEqual(carried['handoff_request_id'], 'original-deploy')

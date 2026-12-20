@@ -494,13 +494,50 @@ test('saving auto-merge immediately updates the auto-deploy title and accessible
   vm.runInContext(legacy('task-view.js'), context);
   context.showTask();
   const button = elements['auto-deploy-toggle'];
-  assert.match(button.title, /代码合回主干后将自动触发部署/);
+  assert.match(button.title, /允许模型在改动就绪时自动合回并部署，预览或暂缓时不触发/);
   const checkbox = detail.findAll(matchesClass('worktree-auto-merge-toggle'))[0].children[0];
   checkbox.checked = false;
   await checkbox.fire('change');
   assert.match(button.title, /手动合并时默认勾选部署/);
   assert.equal(button.attributes['aria-label'], button.title);
   assert.equal(button.attributes['aria-pressed'], 'true');
+});
+
+test('model-held changes stay unmerged with neutral feedback and usable manual actions', () => {
+  const task = {session_id: 'held', status: 'completed', worktree: {
+    managed_by_tower: true, status: 'merged',
+    meta: {merged_commit: 'old-merge', merged_head: 'same-head'},
+    auto_merge: {state: 'skipped', reason: 'model_held', merged_commit: 'old-merge'},
+  }};
+  const {context, detail} = setup(() => reply({ok: true}), task);
+  const button = label => detail.findAll(withText('button', label))[0];
+  for (const asJob of [false, true]) {
+    task.worktree.latest_integration_job = asJob ? {
+      ...task.worktree.auto_merge, job_id: 'held-job', meta: {reason: 'model_held'},
+    } : null;
+    for (const message of ['', '先预览，等确认后再合回']) {
+      task.worktree.auto_merge.message = message;
+      if (asJob) task.worktree.latest_integration_job.message = message;
+      context.renderWorktreeDetail(task);
+      assert.equal(context.worktreeIsMerged(task.worktree, {head_commit: 'same-head'},
+        task.worktree.latest_integration_job || task.worktree.auto_merge,
+        task.worktree.latest_integration_job), false);
+      const hint = detail.findAll(node => node.attributes.role === 'status' &&
+        node.textContent === (message || '改动暂留隔离分支（本轮未触发合回）'))[0];
+      assert.ok(hint);
+      assert.ok(matchesClass('worktree-hint')(hint));
+      assert.equal(detail.findAll(matchesClass('worktree-auto-merge-success')).length, 0);
+      for (const label of ['合并回主仓', '合回并部署']) {
+        assert.equal(button(label).disabled, false);
+        assert.equal(typeof button(label).listeners.click, 'function');
+      }
+      const toggle = detail.findAll(matchesClass('worktree-auto-merge-toggle'))[0];
+      assert.equal(toggle.title, '开启后允许模型在代码改动就绪时自动合回主干；纯预览、问答或要求暂缓时留在隔离分支');
+      assert.match(toggle.textContent, /完成后自动合回/);
+    }
+  }
+  vm.runInContext("worktreeDetailState.notice='保存成功';drawWorktreeDetail(worktreeDetailState)", context);
+  assert.doesNotMatch(detail.textContent, /先预览，等确认后再合回/);
 });
 
 test('managed Worktree shows merging, merged, and blocked results, with literal conflict filenames', () => {
@@ -1477,6 +1514,11 @@ test('global auto-deploy defaults to on and saves independently from auto-merge'
   const card = section => root.findAll(node => node.dataset.section === section)[0];
   const button = label => card('worktree-auto-deploy').findAll(withText('button', label))[0];
   assert.match(card('worktree-auto-deploy').textContent, /合回后默认自动部署/);
+  for (const section of ['worktree-auto-merge', 'worktree-auto-deploy']) {
+    assert.match(card(section).textContent, /授权模型.*自主决定/);
+    assert.match(card(section).textContent, /纯问答、Demo 预览或要求暂缓时留在隔离分支，不触发合回或部署/);
+    assert.match(card(section).textContent, /关闭时一律手动/);
+  }
   assert.equal(button('开启（默认）').attributes['aria-pressed'], 'true');
   await button('关闭').fire('click');
   assert.deepEqual(writes, [{auto_deploy_after_merge: false}]);

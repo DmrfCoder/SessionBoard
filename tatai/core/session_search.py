@@ -33,6 +33,7 @@ _WORKTREE_TAGS = {
     worktree_guard.WORKTREE_CONTEXT_MARKER[1:-1],
     worktree_guard.WORKTREE_STATUS_MARKER[1:-1],
     worktree_guard.DEPLOY_HANDOFF_TAG,
+    worktree_guard.MERGE_HANDOFF_TAG,
 }
 _PROTOCOL_TAG = re.compile(
     r'<(/?)(tower-[a-z][a-z0-9-]*|session-board-[a-z][a-z0-9-]*|board-reply-language|SYSTEM_MESSAGE)'

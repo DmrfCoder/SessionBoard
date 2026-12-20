@@ -11,6 +11,7 @@ WORKTREE_CONTEXT_INTRO = '本会话在 Tower Git Worktree 隔离目录 '
 WORKTREE_STATUS_MARKER = '<tower-worktree-status>'
 WORKTREE_STATUS_END = '</tower-worktree-status>'
 DEPLOY_HANDOFF_TAG = 'tower-deploy-after-merge'
+MERGE_HANDOFF_TAG = 'tower-merge-to-main'
 CANCEL_DEPLOY_CALLBACK_TAG = 'tower-cancel-deploy-callback'
 POST_DEPLOY_REPORT_TAG = 'tower-post-deploy-report'
 LEGACY_DEPLOY_HANDOFF_GUIDANCE = (
@@ -36,12 +37,12 @@ _REPO_DEPLOY_HANDOFF = (
     f'请在最终回复末尾单独一行附上 <{DEPLOY_HANDOFF_TAG}>部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
     '使用实际部署目标和要求替换摘要，未获授权时不要添加这个标签。'
 )
-DEPLOY_HANDOFF_GUIDANCE = _REPO_DEPLOY_HANDOFF + (
+_PREVIOUS_REPO_DEPLOY_HANDOFF_GUIDANCE = _REPO_DEPLOY_HANDOFF + (
     '摘要仅写主干部署与基础健康核验。长耗时评测、业务验收与多轮迭代留给原隔离会话。'
     '若发布完成后需唤醒本隔离会话继续验收或迭代，请改用 '
     f'<{DEPLOY_HANDOFF_TAG} continue="true">部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
 )
-_CONTEXT_DEPLOY_HANDOFF_GUIDANCE = _REPO_DEPLOY_HANDOFF + (
+_PREVIOUS_CONTEXT_DEPLOY_HANDOFF_GUIDANCE = _REPO_DEPLOY_HANDOFF + (
     '交接时只需简述隔离区验证，标签摘要仅写主干部署与基础健康核验。部署提交后仍在等待结果，请勿宣称已上线。'
     'Tower 会在主干部署结束并取得真实回执后自动唤醒本会话，由你输出最终验收回复。'
     '若部署后还需继续评测或迭代，请改用 '
@@ -52,11 +53,10 @@ _PREVIOUS_WORKTREE_DEPLOY_NOTICE = WORKTREE_DEPLOY_INTRO + (
     '严禁在隔离副本直接覆盖安装、发布或生产部署。请先完成本轮并合回主干，'
     '部署由 Tower 在合回后基于主仓目录接力。'
 )
-WORKTREE_DEPLOY_NOTICE = WORKTREE_DEPLOY_INTRO + _REPO_DEPLOY_RESTRICTION + (
+_PREVIOUS_REPO_WORKTREE_DEPLOY_NOTICE = WORKTREE_DEPLOY_INTRO + _REPO_DEPLOY_RESTRICTION + (
     '请先完成本轮并合回主干，部署由 Tower 在合回后基于主仓目录接力。'
 ) + _EXTERNAL_PLATFORM_GUIDANCE
-WORKTREE_DEPLOY_CONSTRAINT = WORKTREE_DEPLOY_NOTICE + DEPLOY_HANDOFF_GUIDANCE
-AUTO_DEPLOY_HANDOFF_GUIDANCE = (
+_PREVIOUS_AUTO_DEPLOY_HANDOFF_GUIDANCE = (
     '本会话已开启「合回后自动部署」。本轮产生实际代码改动且用户未明确要求暂不部署时，'
     '完成隔离区修改与验证后，无需询问是否部署，请在最终回复末尾单独一行附上 '
     f'<{DEPLOY_HANDOFF_TAG}>部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
@@ -64,14 +64,55 @@ AUTO_DEPLOY_HANDOFF_GUIDANCE = (
     '长耗时评测、业务验收与多轮迭代留给原隔离会话。若发布完成后需唤醒本隔离会话继续验收或迭代，请改用 '
     f'<{DEPLOY_HANDOFF_TAG} continue="true">部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
 )
-_CONTEXT_AUTO_DEPLOY_HANDOFF_GUIDANCE = AUTO_DEPLOY_HANDOFF_GUIDANCE + (
+WORKTREE_DEPLOY_NOTICE = WORKTREE_DEPLOY_INTRO + _REPO_DEPLOY_RESTRICTION + (
+    '需要合回或部署时，由 Tower 基于主仓目录接力执行。'
+) + _EXTERNAL_PLATFORM_GUIDANCE
+_HOLD_DELIVERY_GUIDANCE = (
+    '结合对话上下文自主决定本轮是否交付。纯问答、调研、Demo 预览、未验收、等待用户确认或用户要求暂缓时，'
+    '请省略所有交接标签，改动会暂留隔离分支。每轮最多输出一种交接标签。'
+)
+_MERGE_DELIVERY_GUIDANCE = (
+    '代码已完成并验证、适合合回但暂不部署时，在最终回复末尾单独一行附上 '
+    f'<{MERGE_HANDOFF_TAG} />，Tower 仅合回主干。'
+)
+_DEPLOY_DELIVERY_DETAILS = (
+    '标签摘要仅写主干部署目标与基础健康核验。若部署后仍需唤醒原隔离会话继续验收或迭代，请改用 '
+    f'<{DEPLOY_HANDOFF_TAG} continue="true">部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
+)
+MERGE_ONLY_HANDOFF_GUIDANCE = (
+    '本会话已授权你自主决定何时合回主干，自动部署已关闭。'
+    + _HOLD_DELIVERY_GUIDANCE + _MERGE_DELIVERY_GUIDANCE + _REPO_DEPLOY_HANDOFF + _DEPLOY_DELIVERY_DETAILS
+)
+AUTO_DEPLOY_HANDOFF_GUIDANCE = (
+    '本会话已授权你自主决定何时合回主干与部署。'
+    + _HOLD_DELIVERY_GUIDANCE + _MERGE_DELIVERY_GUIDANCE
+    + '代码已完成并验证、符合用户意图且适合上线时，无需询问是否部署，在最终回复末尾单独一行附上 '
+    f'<{DEPLOY_HANDOFF_TAG}>部署要求摘要</{DEPLOY_HANDOFF_TAG}>。'
+    + _DEPLOY_DELIVERY_DETAILS
+)
+HOLD_ONLY_HANDOFF_GUIDANCE = (
+    '本会话未开启自动合回。改动完成后留在隔离分支，由用户手动合并或在后续回合处理。'
+    f'不要添加 <{MERGE_HANDOFF_TAG} /> 或部署交接标签。'
+)
+DEPLOY_HANDOFF_GUIDANCE = MERGE_ONLY_HANDOFF_GUIDANCE
+_CONTEXT_DEPLOY_RECEIPT_GUIDANCE = (
     '交接时只需简述隔离区验证。部署提交后仍在等待结果，请勿宣称已上线。'
     'Tower 会在主干部署结束并取得真实回执后自动唤醒本会话，由你输出最终验收回复。'
 )
+_PREVIOUS_CONTEXT_AUTO_DEPLOY_HANDOFF_GUIDANCE = _PREVIOUS_AUTO_DEPLOY_HANDOFF_GUIDANCE + _CONTEXT_DEPLOY_RECEIPT_GUIDANCE
+_CONTEXT_DEPLOY_HANDOFF_GUIDANCE = MERGE_ONLY_HANDOFF_GUIDANCE + _CONTEXT_DEPLOY_RECEIPT_GUIDANCE
+_CONTEXT_AUTO_DEPLOY_HANDOFF_GUIDANCE = AUTO_DEPLOY_HANDOFF_GUIDANCE + _CONTEXT_DEPLOY_RECEIPT_GUIDANCE
+WORKTREE_MERGE_ONLY_CONSTRAINT = WORKTREE_DEPLOY_NOTICE + MERGE_ONLY_HANDOFF_GUIDANCE
+WORKTREE_DEPLOY_CONSTRAINT = WORKTREE_MERGE_ONLY_CONSTRAINT
 WORKTREE_AUTO_DEPLOY_CONSTRAINT = WORKTREE_DEPLOY_NOTICE + AUTO_DEPLOY_HANDOFF_GUIDANCE
-WORKTREE_DEPLOY_NOTICES = (WORKTREE_DEPLOY_NOTICE, _PREVIOUS_WORKTREE_DEPLOY_NOTICE)
+WORKTREE_HOLD_ONLY_CONSTRAINT = WORKTREE_DEPLOY_NOTICE + HOLD_ONLY_HANDOFF_GUIDANCE
+WORKTREE_DEPLOY_NOTICES = (
+    WORKTREE_DEPLOY_NOTICE, _PREVIOUS_REPO_WORKTREE_DEPLOY_NOTICE, _PREVIOUS_WORKTREE_DEPLOY_NOTICE,
+)
 DEPLOY_HANDOFF_GUIDANCES = (
-    DEPLOY_HANDOFF_GUIDANCE, AUTO_DEPLOY_HANDOFF_GUIDANCE,
+    MERGE_ONLY_HANDOFF_GUIDANCE, AUTO_DEPLOY_HANDOFF_GUIDANCE, HOLD_ONLY_HANDOFF_GUIDANCE,
+    _PREVIOUS_CONTEXT_DEPLOY_HANDOFF_GUIDANCE, _PREVIOUS_CONTEXT_AUTO_DEPLOY_HANDOFF_GUIDANCE,
+    _PREVIOUS_REPO_DEPLOY_HANDOFF_GUIDANCE, _PREVIOUS_AUTO_DEPLOY_HANDOFF_GUIDANCE,
     _PREVIOUS_DEPLOY_HANDOFF_GUIDANCE, LEGACY_DEPLOY_HANDOFF_GUIDANCE,
 )
 WORKTREE_DEPLOY_CONSTRAINTS = tuple(
@@ -86,6 +127,11 @@ _HANDOFF_BLOCK = re.compile(
     rf'<{DEPLOY_HANDOFF_TAG}(?P<attrs>(?:[ \t]+{_HANDOFF_ATTRIBUTE.pattern})*)[ \t]*>'
     rf'(?P<summary>.*?)</{DEPLOY_HANDOFF_TAG}>',
     re.IGNORECASE | re.DOTALL,
+)
+_MERGE_HANDOFF_OPEN = re.compile(rf'<{MERGE_HANDOFF_TAG}(?=$|[^\w:-])', re.IGNORECASE)
+_MERGE_HANDOFF_BLOCK = re.compile(
+    rf'<{MERGE_HANDOFF_TAG}[ \t]*(?:/>|>(?P<summary>[^\r\n]*?)</{MERGE_HANDOFF_TAG}>)',
+    re.IGNORECASE,
 )
 _CALLBACK_CANCEL_OPEN = re.compile(rf'<{CANCEL_DEPLOY_CALLBACK_TAG}(?=$|[^\w:-])', re.IGNORECASE)
 _CALLBACK_CANCEL_BLOCK = re.compile(
@@ -107,6 +153,24 @@ _HANDOFF_EXAMPLE = re.compile(
     re.IGNORECASE,
 )
 _DEPLOY_ACTION = r'(?:部署|发布|发包|上线|(?:覆盖|重新)?安装|\b(?:re-?deploy|deploy|publish|release|reinstall|install|go live)\b)'
+_ZH_DEPLOY_APPROVAL = (
+    r'(?:(?:等(?:到)?|待)\s*)?(?:(?:我|用户|人工|负责人|你)\s*)?'
+    r'(?:满意|确认|拍板|审批(?:通过)?|审阅(?:通过)?|看完|\breview\b)(?:了|完毕|完成|完|一下)?'
+)
+_EN_DEPLOY_APPROVAL = (
+    r'(?:(?:manual|human|user|my|your|our|the)\s+)?'
+    r'(?:approval|confirmation|sign[- ]?off|review|approved|confirmed|signed off|reviewed\b'
+    r'|(?:i|we|you|(?:the )?(?:user|reviewer))\s+(?:approv(?:e|es)|confirms?|signs? off|reviews?)\b)'
+)
+_MANUAL_DEPLOY_GATE = re.compile(
+    rf'{_ZH_DEPLOY_APPROVAL}(?:\s*(?:以后|之后|后)[,，\s]*(?:再|才)?|[,，\s]*(?:再|才))'
+    rf'\s*(?:(?:会|能|可以|开始|直接|正式|帮我)\s*)*(?:{_DEPLOY_ACTION}|发(?=$|[,，。\s]))'
+    rf'|先\s*(?:出|做|看|给我看|给我出|给我做)\s*(?:[一两]?(?:个|版|份))?\s*(?:demo(?![a-z0-9_-])|预览|演示)'
+    rf'[^。！？!?]{{0,100}}?(?:再|才)\s*{_DEPLOY_ACTION}'
+    rf'|\b(?:after|once|when|until|pending)\s+{_EN_DEPLOY_APPROVAL}\b[^.!?]{{0,80}}?{_DEPLOY_ACTION}'
+    rf'|{_DEPLOY_ACTION}[^.!?]{{0,80}}?\b(?:after|once|when|until|pending)\s+{_EN_DEPLOY_APPROVAL}\b',
+    re.IGNORECASE,
+)
 _DEPLOY_NEGATION = re.compile(
     rf'(?:不要|暂不|先不|不必|无需|不需要|不允许|拒绝|取消|禁止|别|仅讨论|只讨论)\s*'
     rf'(?:(?:实际|直接|自动|立即|先|再|执行|帮我|做|进行|本轮|这次)\s*)*(?:在(?:生产|线上|本机)\s*)?{_DEPLOY_ACTION}'
@@ -257,7 +321,7 @@ def _deploy_sentences(prose):
 
 def _post_deploy_continue_sentence(prose):
     for sentence, ending, external in _deploy_sentences(prose):
-        if _DEPLOY_DISCUSSION.search(sentence):
+        if _DEPLOY_DISCUSSION.search(sentence) or _MANUAL_DEPLOY_GATE.search(sentence):
             continue
         if ending in ('?', '？') and not re.match(r'^(?:can|could|would) you\b', sentence, re.IGNORECASE):
             continue
@@ -278,7 +342,7 @@ def detect_worktree_deploy_intent(prompt):
     prose = _worktree_deploy_prose(prompt)
     continuation = _post_deploy_continue_sentence(prose)
     for sentence, _, external in _deploy_sentences(prose):
-        if _DEPLOY_DISCUSSION.search(sentence):
+        if _DEPLOY_DISCUSSION.search(sentence) or _MANUAL_DEPLOY_GATE.search(sentence):
             continue
         clauses = re.split(
             r'[,，]|然后|并且|(?:并|后再|再)(?=\s*(?:重新部署|部署|发布|发包|上线|覆盖安装|安装))'
@@ -304,15 +368,21 @@ def detect_worktree_deploy_intent(prompt):
     return {'requested': False}
 
 
+def _handoff_openings(prose, pattern):
+    return [
+        item for item in pattern.finditer(prose)
+        if not _HANDOFF_EXAMPLE.search(prose[:item.start()].rstrip().rsplit('\n', 1)[-1].strip())
+    ]
+
+
 def parse_worktree_deploy_handoff(text):
     """Read a standalone trailing handoff and explain rejected protocol declarations."""
     empty = {'summary': '', 'continue_after_deploy': False, 'rejected_reason': '', 'warning': ''}
     if not isinstance(text, str) or WORKTREE_CONTEXT_MARKER in text:
         return empty
     prose = _request_prose(text)
-    openings = list(_HANDOFF_OPEN.finditer(prose))
-    if not openings or all(_HANDOFF_EXAMPLE.search(prose[:item.start()].rstrip().rsplit('\n', 1)[-1].strip())
-                           for item in openings):
+    openings = _handoff_openings(prose, _HANDOFF_OPEN)
+    if not openings:
         return empty
 
     def rejected(reason, detail):
@@ -349,15 +419,64 @@ def strip_worktree_deploy_handoff_tag(text):
     return text.rstrip()
 
 
+def _merge_handoff(text):
+    empty = {'requested': False, 'summary': '', 'rejected_reason': '', 'warning': ''}
+    if not isinstance(text, str) or WORKTREE_CONTEXT_MARKER in text:
+        return empty, None
+    prose = _request_prose(text)
+    openings = _handoff_openings(prose, _MERGE_HANDOFF_OPEN)
+    if not openings:
+        return empty, None
+
+    def rejected(reason, detail):
+        return {**empty, 'rejected_reason': reason, 'warning': f'合回交接未生效：{detail}'}, None
+
+    if len(openings) != 1:
+        return rejected('multiple_tags', '仅允许一处合回标签，且不能嵌套。')
+    start = openings[0].start()
+    match = _MERGE_HANDOFF_BLOCK.match(text, start)
+    prose_match = _MERGE_HANDOFF_BLOCK.match(prose, start)
+    if not match or not prose_match or match.end() != prose_match.end():
+        return rejected('invalid_tag', '合回标签未闭合或格式有误。')
+    if text[match.end():].strip() or text[:start].rsplit('\n', 1)[-1].strip():
+        return rejected('not_trailing', '请将合回标签单独放在回复末尾。')
+    return {**empty, 'requested': True, 'summary': (match['summary'] or '').strip()[:1200]}, match
+
+
+def parse_worktree_merge_handoff(text):
+    return _merge_handoff(text)[0]
+
+
+def strip_worktree_merge_handoff_tag(text):
+    _, match = _merge_handoff(text)
+    return text[:match.start()].rstrip() if match else text
+
+
+def parse_worktree_delivery_decision(text):
+    text = strip_worktree_deploy_callback_cancel(text)
+    deploy = parse_worktree_deploy_handoff(text)
+    merge = parse_worktree_merge_handoff(text)
+    decision = {
+        'action': 'hold', 'summary': '', 'continue_after_deploy': False,
+        'rejected_reason': '', 'warning': '', 'deploy_parsed': deploy, 'merge_parsed': merge,
+    }
+    if (deploy['summary'] or deploy['rejected_reason']) and (merge['requested'] or merge['rejected_reason']):
+        decision.update(rejected_reason='conflicting_tags', warning='交付交接未生效：不能同时输出合回标签与部署交接标签。')
+    elif deploy['summary']:
+        decision.update(action='deploy', summary=deploy['summary'], continue_after_deploy=deploy['continue_after_deploy'])
+    elif merge['requested']:
+        decision.update(action='merge', summary=merge['summary'])
+    elif rejected := next((parsed for parsed in (deploy, merge) if parsed['rejected_reason']), None):
+        decision.update(rejected_reason=rejected['rejected_reason'], warning=rejected['warning'])
+    return decision
+
+
 def _deploy_callback_cancel(text):
     empty = {'requested': False, 'batch_seq': None, 'batch_id': None, 'reason': ''}
     if not isinstance(text, str) or WORKTREE_CONTEXT_MARKER in text:
         return empty, None
     prose = _request_prose(text)
-    openings = [
-        item for item in _CALLBACK_CANCEL_OPEN.finditer(prose)
-        if not _HANDOFF_EXAMPLE.search(prose[:item.start()].rstrip().rsplit('\n', 1)[-1].strip())
-    ]
+    openings = _handoff_openings(prose, _CALLBACK_CANCEL_OPEN)
     if len(openings) != 1:
         return empty, None
     start = openings[0].start()
@@ -495,9 +614,12 @@ _UNSAFE_SHELL_ENVIRONMENT = {
 }
 
 
-def build_worktree_prompt_context(worktree_path, repo_root, branch_name='', *, auto_deploy=False):
+def build_worktree_prompt_context(worktree_path, repo_root, branch_name='', *, auto_merge=True, auto_deploy=False):
     branch = f'（分支 {branch_name}）' if branch_name else ''
-    guidance = _CONTEXT_AUTO_DEPLOY_HANDOFF_GUIDANCE if auto_deploy else _CONTEXT_DEPLOY_HANDOFF_GUIDANCE
+    if not auto_merge:
+        guidance = HOLD_ONLY_HANDOFF_GUIDANCE
+    else:
+        guidance = _CONTEXT_AUTO_DEPLOY_HANDOFF_GUIDANCE if auto_deploy else _CONTEXT_DEPLOY_HANDOFF_GUIDANCE
     return (
         f'{WORKTREE_CONTEXT_MARKER}\n'
         f'{WORKTREE_CONTEXT_INTRO}{worktree_path}{branch} 中执行。\n'
@@ -512,11 +634,12 @@ def build_worktree_prompt_context(worktree_path, repo_root, branch_name='', *, a
     )
 
 
-def inject_worktree_prompt_context(prompt, *, worktree_path, repo_root, branch_name='', auto_deploy=False):
+def inject_worktree_prompt_context(prompt, *, worktree_path, repo_root, branch_name='', auto_merge=True, auto_deploy=False):
     before_close, close, _ = prompt.partition('</tower-worktree-context>')
     if close and WORKTREE_CONTEXT_MARKER in before_close:
         return prompt
-    context = build_worktree_prompt_context(worktree_path, repo_root, branch_name, auto_deploy=auto_deploy)
+    context = build_worktree_prompt_context(worktree_path, repo_root, branch_name,
+                                            auto_merge=auto_merge, auto_deploy=auto_deploy)
     return f'{context}\n\n{prompt}' if prompt else context
 
 

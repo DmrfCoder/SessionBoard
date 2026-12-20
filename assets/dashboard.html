@@ -16913,14 +16913,14 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       title: "Git Worktree 自动合回原分支",
       label: "Worktree 自动合回默认设置",
       groupLabel: "Git Worktree 自动合回默认设置",
-      description: "新建托管 Worktree 会话的默认设置。任务干净完成、主仓干净且无冲突时自动提交并合回原分支，同时保留隔离目录支持继续追问；遇冲突或主仓脏则跳过并提示人工处理。"
+      description: "新建托管 Worktree 会话的默认设置。开启后授权模型在代码改动就绪时自主决定合回时机；纯问答、Demo 预览或要求暂缓时留在隔离分支，不触发合回或部署。关闭时一律手动合回。"
     },
     {
       key: "auto_deploy_after_merge",
       section: "worktree-auto-deploy",
       title: "合回后默认自动部署",
       label: "合回后默认自动部署",
-      description: "新建托管 Worktree 会话的默认设置。代码改动成功合回主干后自动触发主干部署。纯问答无改动，或本轮明确暂不部署时，跳过部署。可在单个会话顶栏随时切换。"
+      description: "新建托管 Worktree 会话的默认设置。开启后授权模型在改动就绪时自主决定合回并部署；纯问答、Demo 预览或要求暂缓时留在隔离分支，不触发合回或部署。关闭时一律手动部署。可在单个会话顶栏随时切换。"
     },
     {
       key: "auto_commit_main_after_deploy",
@@ -32801,7 +32801,7 @@ function showTask(){
     const label=!enabled?'合回后自动部署：已关闭（点击开启；仅在明确要求或手动操作时部署）'
       :task?.worktree?.auto_merge_on_complete===false
         ?'合回后自动部署：已开启（当前未开启自动合回，手动合并时默认勾选部署；点击关闭）'
-        :'合回后自动部署：已开启（点击关闭；本会话代码合回主干后将自动触发部署）';
+        :'合回后自动部署：已开启（点击关闭；允许模型在改动就绪时自动合回并部署，预览或暂缓时不触发）';
     autoDeployBtn.hidden=!visible;
     autoDeployBtn.disabled=busy;
     autoDeployBtn.classList.toggle('is-enabled',enabled);
@@ -42337,6 +42337,7 @@ function drawWorktreeIntegrator(state,bar){
 
 function worktreeIsMerged(wt,detail,autoMerge,job){
   if(!wt.managed_by_tower||detail?.has_uncommitted||detail?.has_unmerged_unpushed)return false;
+  if(autoMerge?.state==='skipped'&&autoMerge?.reason==='model_held')return false;
   if(job)return worktreeJobMerged(job)&&
     (!job.head_commit||!detail?.head_commit||job.head_commit===detail.head_commit);
   const mergedHead=wt.meta?.merged_head||autoMerge?.merged_head;
@@ -42556,6 +42557,7 @@ function drawWorktreeDetail(state){
         const toggle=worktreeCheck('完成后自动合回',autoMergeRequest?.checked??(wt.auto_merge_on_complete!==false),
           checked=>changeWorktreeAutoMerge(state,checked));
         toggle.wrapper.classList.add('worktree-auto-merge-toggle');
+        toggle.wrapper.title='开启后允许模型在代码改动就绪时自动合回主干；纯预览、问答或要求暂缓时留在隔离分支';
         toggle.input.disabled=!!autoMergeRequest;
         controls.append(toggle.wrapper)
       }
@@ -42582,6 +42584,11 @@ function drawWorktreeDetail(state){
         leaseBanner.append(actions)
       }
       bar.append(leaseBanner)
+    }
+    if(autoMerge?.state==='skipped'&&autoMerge?.reason==='model_held'&&!isMerged&&!notice){
+      const held=worktreeNode('div',autoMerge.message||'改动暂留隔离分支（本轮未触发合回）','worktree-hint');
+      held.setAttribute('role','status');
+      bar.append(held)
     }
     if(autoMerge?.state==='skipped'&&mergeBlocker==='user_skipped'&&!notice){
       const skipped=worktreeNode('div',autoMerge.message||'已跳过本轮自动合回','worktree-hint');

@@ -668,7 +668,8 @@ test('auto-deploy only appears for eligible managed Worktrees', () => {
   assert.equal(button.hidden, false);
   assert.equal(button.getAttribute('aria-pressed'), 'true');
   assert.equal(button.classList.contains('is-enabled'), true);
-  assert.match(button.title, /将自动触发部署/);
+  assert.match(button.title, /允许模型在改动就绪时自动合回并部署，预览或暂缓时不触发/);
+  assert.equal(button.getAttribute('aria-label'), button.title);
   task.worktree.auto_merge_on_complete = false;
   scope.showTask();
   assert.match(button.title, /手动合并时默认勾选部署/);
