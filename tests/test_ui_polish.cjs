@@ -947,6 +947,75 @@ test('Mermaid flowchart previews by default, toggles source and folding, zooms, 
   assert.deepEqual(renderCalls, [rawCode, rawCode]);
 });
 
+test('SVG preview applies width tiers and hides the scroll hint in source view', () => {
+  const {scope} = createHarness();
+  const container = makeEl('div');
+  scope.Tatai.visual = {classifyVisualCodeBlock: lang => lang === 'svg' ? 'svg' : null};
+  for (const [width, height, wide, ultra] of [
+    [980, 530, true, false],
+    [1400, 500, true, true],
+    [400, 300, false, false],
+  ]) {
+    scope.Tatai.visual.sanitizeVisualSvg = () => ({ok: true, dataUrl: MERMAID_DATA_URL, width, height});
+    scope.renderMarkdown(container, '```svg\n<svg><rect/></svg>\n```', [], {foldPrefix: String(width)});
+    const stage = container.querySelector('.mermaid-preview-stage');
+    const img = stage.querySelector('img');
+    const hint = container.querySelector('.mermaid-mobile-scroll-hint');
+    assert.equal(stage.classList.contains('is-wide-diagram'), wide);
+    assert.equal(stage.classList.contains('is-ultra-wide-diagram'), ultra);
+    assert.equal(img.getAttribute('width'), String(width));
+    assert.equal(img.getAttribute('height'), String(height));
+    assert.equal(Boolean(hint), wide);
+    if (hint) {
+      assert.equal(hint.textContent, '左右滑动查看 · 点图放大');
+      assert.equal(hint.hidden, false);
+      const [preview, source] = container.querySelectorAll('.mermaid-view-btn');
+      source.dispatch('click');
+      assert.equal(stage.hidden, true);
+      assert.equal(hint.hidden, true);
+      preview.dispatch('click');
+      assert.equal(stage.hidden, false);
+      assert.equal(hint.hidden, false);
+    }
+  }
+});
+
+test('SVG failure stays silent while incomplete and streaming, then appears on completion', () => {
+  const sid = 'cccc0003-0000-4000-8000-000000000003';
+  const task = {session_id: sid, provider: 'codex', status: 'running'};
+  const h = createHarness({selected: sid, tasks: [task]});
+  h.scope.Tatai.visual = {
+    classifyVisualCodeBlock: lang => lang === 'svg' ? 'svg' : null,
+    sanitizeVisualSvg: () => ({ok: false}),
+  };
+  const message = text => ({role: 'assistant', phase: 'final_answer', text});
+  const incomplete = '```svg\n<svg><rect';
+  const selector = '.code-block-bar .visual-diagram-status';
+  const messages = h.getEl('messages');
+  const render = text => {
+    h.scope.serverMessages = [message(text)];
+    h.scope.renderConversation();
+  };
+  render(incomplete);
+  assert.equal(messages.querySelector(selector), null);
+  const bar = messages.querySelector('.code-block-bar');
+  assert.equal(bar.classList.contains('has-visual-feedback'), false);
+  assert.ok(messages.querySelector('[data-svg-preview-pending]'), 'the unfinished SVG is marked pending');
+  const pre = messages.querySelector('.code-block-wrap pre');
+  assert.equal(pre.hidden, false);
+  assert.ok(messages.querySelector('.code-block-wrap .code-copy-btn'));
+  h.scope.tasks[0].status = 'completed';
+  h.scope.renderConversation();
+  assert.equal(messages.querySelector('.code-block-wrap pre'), pre);
+  assert.equal(messages.querySelector(selector).getAttribute('role'), 'status');
+  assert.equal(bar.classList.contains('has-visual-feedback'), true);
+  assert.equal(messages.querySelector(selector).textContent, 'SVG 渲染失败，已切回源码');
+  h.scope.tasks[0].status = 'running';
+  render('```svg\n<svg><rect></SVG >\n```');
+  assert.equal(messages.querySelector(selector).textContent, 'SVG 渲染失败，已切回源码');
+  assert.equal(messages.querySelector('.code-block-bar').classList.contains('has-visual-feedback'), true);
+});
+
 test('Markdown file preview supports uppercase MMD fences', () => {
   const {scope} = createHarness();
   scope.Tatai.mermaid = {render: () => ({ok: true, dataUrl: MERMAID_DATA_URL, width: 320, height: 180})};

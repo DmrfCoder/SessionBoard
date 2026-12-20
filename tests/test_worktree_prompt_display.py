@@ -133,6 +133,16 @@ class WorktreePromptDisplayTest(unittest.TestCase):
         flat_end = flat.index(prompts.REPLY_STYLE_START) + len('<tower-reply')
         self.assertEqual(clean_automatic_title(flat[:flat_end] + '...'), ' '.join(USER_TEXT.split()))
 
+    def test_first_turn_guidance_is_hidden_even_when_the_title_is_truncated(self):
+        annotated = prompts.with_visual_guidance(USER_TEXT)
+        raw = prompts.with_reply_style(annotated)
+        self.assertEqual(prompts.strip_visual_guidance(raw), prompts.with_reply_style(USER_TEXT))
+        self.assertEqual(prompts.presented_prompt(raw)[0], USER_TEXT)
+        marker_at = annotated.index(prompts.VISUAL_GUIDANCE_START)
+        for end in range(marker_at + 1, len(annotated)):
+            with self.subTest(end=end):
+                self.assertEqual(clean_automatic_title(raw[:end] + '…'), USER_TEXT)
+
     def test_historical_constraints_and_confirmation_wrapper(self):
         legacy = worktree_guard.WORKTREE_DEPLOY_NOTICE + '\r\n\r\n'
         readonly = worktree_guard.MAIN_READONLY_REASON + '\r\n'

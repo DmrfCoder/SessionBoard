@@ -6904,7 +6904,9 @@ def _mermaid_rewrite_instruction(board, root_sid, role, bounce_count):
     board.bump_event_seq()
     return (
         '请重新输出本轮最终回复，保留所有已经核实的事实、验证结果和结论。'
-        '将未获用户要求的 Mermaid 图改写为单文件自包含的 `svg` 或 `html-visual`，或用文字表达同一内容。'
+        '将未获用户要求的 Mermaid 图改写为单文件自包含的二维矢量 `svg`'
+        '（需要动态或交互演示原理时用内嵌 `<svg>` 的 `html-visual`），或直接用文字列表表达同一内容；'
+        '禁止用纵向 HTML 文字卡片堆砌。'
         '请只改写回复，禁止输出 `mermaid` 或 `mmd` 代码块。'
     )
 

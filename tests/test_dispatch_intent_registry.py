@@ -149,6 +149,13 @@ class DispatchIntentTests(unittest.TestCase):
                 self.assertTrue(intent['quote_present'])
                 self.assertEqual(intent['resolution'], 'tower_unwrap')
 
+    def test_first_turn_fallback_removes_visual_guidance_and_reply_style(self):
+        raw = with_reply_style(with_visual_guidance('解释模块关系'))
+        intent, record = hook_protocol.resolve_user_input(self.board, {}, host_root=SID, raw_prompt_text=raw)
+        self.assertIsNone(record)
+        self.assertEqual(intent['text'], '解释模块关系')
+        self.assertEqual(intent['resolution'], 'tower_unwrap')
+
     def test_reply_style_alone_marks_prompt_as_wrapped(self):
         raw = with_reply_style('继续验证')
         intent, record = hook_protocol.resolve_user_input(self.board, {}, host_root=SID, raw_prompt_text=raw)

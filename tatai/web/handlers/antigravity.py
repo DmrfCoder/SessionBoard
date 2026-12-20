@@ -912,6 +912,7 @@ class AntigravityHandlers:
                 context_block, _ = build_referenced_sessions_context(self.server, resolved_refs)
                 question = append_referenced_sessions_prompt(image_prompt(prompt, paths, tool='read_file'), context_block)
                 if question:
+                    question = with_visual_guidance(question, host='antigravity', model=model)
                     question = with_reply_style(question)
                 raw_prompt = prefix + question
                 raw_prompt = antigravity_worktree_prompt(raw_prompt, record, board=self.server)
@@ -1046,6 +1047,7 @@ class AntigravityHandlers:
             context_block, _ = build_referenced_sessions_context(self.server, resolved_refs)
             question = append_referenced_sessions_prompt(image_prompt(prompt, paths, tool='read_file'), context_block)
             if question:
+                question = with_visual_guidance(question, host='antigravity', model=model)
                 question = with_reply_style(question)
             full_prompt = worktree_deploy_prompt(question, record, board=self.server)
             if readonly:

@@ -768,6 +768,9 @@ function renderConversation(){
     });
     let cached=messageNodes.get(group.key);
     if(cached&&JSON.stringify(cached.signatures)===JSON.stringify(signatures)){
+      if(!sessionRunning||group!==lastServerGroup){
+        for(const bar of cached.node.querySelectorAll('[data-svg-preview-pending]'))showSvgVisualFailure(bar);
+      }
       if(group.process)updateProcessSummary(cached.node,group.items,group.replySource,isLive,staleSec,groupSubs,isLive?liveMetricsText:'',isLive?liveMetricsTitle:'');
       nodes.push(cached.node);
       continue
