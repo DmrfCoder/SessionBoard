@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+import subprocess
 import threading
 import time
 import uuid
@@ -1297,6 +1298,159 @@ def _sync_batch_before_launch(board, root, batch, request):
     return batch, request
 
 
+_PROJECT_DEPLOY_SCRIPT_CANDIDATES = ('.tower/deploy.sh', 'scripts/tower-deploy.sh')
+_DEFAULT_DEPLOY_SCRIPT_TIMEOUT = 600.0
+
+
+def _resolve_project_deploy_script(root):
+    """Return a repository-local deterministic deploy script if present and safe."""
+    if os.environ.get('TOWER_DISABLE_DEPLOY_SCRIPT') == '1':
+        return None
+    try:
+        repo_path = Path(root).resolve()
+    except OSError:
+        return None
+    for rel in _PROJECT_DEPLOY_SCRIPT_CANDIDATES:
+        candidate = repo_path / rel
+        try:
+            if not candidate.is_file():
+                continue
+            resolved = candidate.resolve()
+            resolved.relative_to(repo_path)
+            if resolved.stat().st_size <= 0:
+                continue
+            return resolved
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _deploy_script_timeout() -> float:
+    raw = os.environ.get('TOWER_DEPLOY_SCRIPT_TIMEOUT')
+    if raw is not None:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val > 0:
+                return val
+        except ValueError:
+            pass
+    return _DEFAULT_DEPLOY_SCRIPT_TIMEOUT
+
+
+def _run_project_deploy_script(board, root, batch, script_path):
+    """Execute a project's deterministic deploy script directly without invoking an LLM."""
+    store = _store(board)
+    batch_id = batch['batch_id']
+    rel_script = str(script_path.relative_to(Path(root).resolve()))
+    cmd = [str(script_path)] if os.access(script_path, os.X_OK) else ['/bin/sh', str(script_path)]
+    env = dict(os.environ)
+    env.update({
+        'TOWER_DEPLOY_REPO_ROOT': str(root),
+        'TOWER_DEPLOY_BRANCH': str(batch.get('target_branch') or ''),
+        'TOWER_DEPLOY_COMMIT': str(batch.get('target_commit') or ''),
+        'TOWER_DEPLOY_BATCH_ID': str(batch_id),
+        'TOWER_DEPLOY_BATCH_SEQ': str(batch.get('batch_seq') if batch.get('batch_seq') is not None else ''),
+        'TOWER_DEPLOY_SOURCE_COUNT': str(len(batch.get('sources') or ())),
+        'TOWER_DEPLOY_MODE': 'script',
+    })
+    started = time.monotonic()
+    timeout = _deploy_script_timeout()
+    last_renew = started
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors='replace',
+            start_new_session=True,
+        )
+        chunks = []
+
+        def _drain():
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    chunks.append(line)
+                    if len(chunks) > 400:
+                        del chunks[:200]
+            except Exception:
+                pass
+
+        reader = threading.Thread(target=_drain, daemon=True, name=f'deploy-script-io-{batch_id[:8]}')
+        reader.start()
+
+        while proc.poll() is None:
+            now_m = time.monotonic()
+            with board.lock:
+                stopping = bool((_runtime(board).get(batch_id) or {}).get('stopping'))
+            if stopping:
+                try:
+                    os.killpg(proc.pid, 15)
+                except OSError:
+                    proc.terminate()
+                proc.wait(timeout=5)
+                _finish(board, root, batch_id, error='已取消项目部署脚本执行')
+                return
+            if now_m - started >= timeout:
+                try:
+                    os.killpg(proc.pid, 15)
+                except OSError:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                reader.join(timeout=2)
+                tail = ''.join(chunks)[-3000:].strip()
+                _finish(
+                    board, root, batch_id,
+                    error=f'项目部署脚本（{rel_script}）执行超时（超过 {int(timeout)} 秒）',
+                    error_detail=tail or None,
+                )
+                return
+            if now_m - last_renew >= 30.0:
+                store.renew_repo_lease(root, **_lease_keys(batch), lease_ttl=_LEASE_TTL)
+                last_renew = now_m
+            time.sleep(0.25)
+
+        reader.join(timeout=5)
+        elapsed = round(time.monotonic() - started, 1)
+        output_text = ''.join(chunks).strip()
+        output_tail = output_text[-3000:] if len(output_text) > 3000 else output_text
+        rc = proc.returncode
+        if rc != 0:
+            _finish(
+                board, root, batch_id,
+                error=f'项目部署脚本（{rel_script}）执行失败（退出码 {rc}，耗时 {elapsed}s）',
+                error_detail=output_tail or f'exit code {rc}',
+            )
+            return
+
+        store.renew_repo_lease(root, **_lease_keys(batch), lease_ttl=_LEASE_TTL)
+        summary = f'已通过项目部署脚本（{rel_script}）直通完成第 {batch.get("batch_seq")} 批主干部署（耗时 {elapsed}s，0 模型调用）。'
+        if output_tail:
+            summary = f'{summary}\n\n{output_tail}'
+        _finalize_verified_deploy(board, store, root, batch, sid=None, final_answer=summary)
+    except Exception as exc:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        _LOG.warning('Project deploy script failed for batch %s: %s', batch_id, worktree.sanitize_error_detail(exc, max_chars=300))
+        _finish(board, root, batch_id, error=f'项目部署脚本（{rel_script}）执行异常：{exc}')
+    finally:
+        if proc is not None and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+
 def _run_batch(board, root, batch, request):
     from tatai.web.handlers import worktree as handlers
 
@@ -1313,6 +1467,11 @@ def _run_batch(board, root, batch, request):
                 return
         checkout = {**batch, 'repo_root': root}
         check_launch(board, checkout)
+        if not _is_troubleshoot(batch) and not batch.get('skip_deploy_script'):
+            script_path = _resolve_project_deploy_script(root)
+            if script_path is not None:
+                _run_project_deploy_script(board, root, batch, script_path)
+                return
         launch = handlers.WorktreeLaunch(
             board, request, deployment=(integrator_session_id(root), batch['launch_id'], checkout),
         )
@@ -1623,6 +1782,65 @@ def _detect_deferred_install(board, root, batch, final_answer):
     return None
 
 
+def _finalize_verified_deploy(board, store, root, batch, *, sid=None, final_answer=None):
+    """Run post-deploy branch/commit verification, optional auto-commit/push, and settle the batch."""
+    from tatai.web.handlers import worktree as handlers
+
+    batch_id, branch, target = batch['batch_id'], batch['target_branch'], batch['target_commit']
+    receipt = None
+    detail = None
+    try:
+        if (worktree._branch(root) != branch or not worktree._ancestor(root, target, 'HEAD')
+                or any(not worktree._ancestor(root, source['merged_commit'], target) for source in batch['sources'])):
+            raise worktree.WorktreeError('发布提交与当前主干不符，请核对部署结果')
+        settings = store.get_settings()
+        if settings['auto_commit_main_after_deploy']:
+            result = worktree.auto_commit_main_after_deploy(
+                root, active_main_fn=lambda repo: handlers.active_main_sessions(board, repo, exclude_session_id=sid),
+                expected_branch=branch, store=store,
+            )
+            if not result['ok'] and result.get('blocker') == 'main_checkout_busy':
+                # Deployment itself already succeeded; do not block the entire batch just because
+                # optional post-deploy auto-commit was skipped while another main session is active.
+                receipt = handlers._commit_receipt(
+                    branch, 'skipped', '主目录有其他活跃会话，已跳过本次部署后自动提交（部署已完成）',
+                    blocker='main_checkout_busy', reason='main_checkout_busy',
+                )
+            else:
+                receipt = handlers._commit_receipt(
+                    branch, result['state'], result['message'], blocker=result.get('blocker'),
+                    **{key: result[key] for key in ('commit', 'reason', 'file_count') if key in result},
+                    flagged_files=[worktree.sanitize_error_detail(path, max_chars=300) or ''
+                                   for path in result.get('flagged_files', [])],
+                )
+                if not result['ok']:
+                    detail = result.get('error_detail') or '\n'.join(receipt['flagged_files'])
+                    raise worktree.WorktreeError(result['message'])
+        final_head = worktree._commit(root, 'HEAD')
+        deployed_commit = None
+        if batch.get('sync_remote_before_deploy', settings['sync_remote_before_deploy']) and final_head != target:
+            if peers := handlers.active_main_sessions(board, root, exclude_session_id=sid):
+                detail = '\n'.join(f'{peer.get("title") or ""}（{peer["session_id"]}）' for peer in peers[:3])
+                raise worktree.WorktreeError('部署后主仓有其他活跃会话，请核对部署提交')
+            if not worktree._ancestor(root, target, final_head):
+                raise worktree.WorktreeError('部署后主干已变化，请核对部署提交')
+            pushed = worktree.push_main_to_remote(root, expected_branch=branch, expected_commit=final_head, store=store)
+            if not receipt or receipt.get('state') != 'committed':
+                receipt = handlers._commit_receipt(branch, 'committed', '部署期间已提交主干', commit=final_head)
+            receipt = handlers._apply_post_deploy_push(receipt, pushed)
+            if not pushed['ok']:
+                detail = worktree.sanitize_error_detail(pushed.get('error_detail'))
+                receipt['error_detail'] = detail
+                raise worktree.WorktreeError(pushed['message'])
+            if pushed['pushed']:
+                deployed_commit = final_head
+        _finish(board, root, batch_id, receipt=receipt, deployed_commit=deployed_commit, final_answer=final_answer)
+    except Exception as exc:
+        _LOG.warning('Cannot settle Worktree batch %s: %s', batch_id, worktree.sanitize_error_detail(exc, max_chars=300))
+        _finish(board, root, batch_id, error=str(exc) or '主干部署未通过验收', error_detail=detail, receipt=receipt,
+                final_answer=final_answer)
+
+
 def _settle_batch(board, row, batch):
     from tatai.web.handlers import worktree as handlers
 
@@ -1671,43 +1889,7 @@ def _settle_batch(board, row, batch):
             _finish(board, root, batch_id, error=msg, error_detail=final_answer, deferred_install=deferred,
                     final_answer=final_answer)
             return
-        if (worktree._branch(root) != branch or not worktree._ancestor(root, target, 'HEAD')
-                or any(not worktree._ancestor(root, source['merged_commit'], target) for source in batch['sources'])):
-            raise worktree.WorktreeError('发布提交与当前主干不符，请核对部署结果')
-        settings = store.get_settings()
-        if settings['auto_commit_main_after_deploy']:
-            result = worktree.auto_commit_main_after_deploy(
-                root, active_main_fn=lambda repo: handlers.active_main_sessions(board, repo, exclude_session_id=sid),
-                expected_branch=branch, store=store,
-            )
-            receipt = handlers._commit_receipt(
-                branch, result['state'], result['message'], blocker=result.get('blocker'),
-                **{key: result[key] for key in ('commit', 'reason', 'file_count') if key in result},
-                flagged_files=[worktree.sanitize_error_detail(path, max_chars=300) or ''
-                               for path in result.get('flagged_files', [])],
-            )
-            if not result['ok']:
-                detail = result.get('error_detail') or '\n'.join(receipt['flagged_files'])
-                raise worktree.WorktreeError(result['message'])
-        final_head = worktree._commit(root, 'HEAD')
-        deployed_commit = None
-        if batch.get('sync_remote_before_deploy', settings['sync_remote_before_deploy']) and final_head != target:
-            if peers := handlers.active_main_sessions(board, root, exclude_session_id=sid):
-                detail = '\n'.join(f'{peer.get("title") or ""}（{peer["session_id"]}）' for peer in peers[:3])
-                raise worktree.WorktreeError('部署后主仓有其他活跃会话，请核对部署提交')
-            if not worktree._ancestor(root, target, final_head):
-                raise worktree.WorktreeError('部署后主干已变化，请核对部署提交')
-            pushed = worktree.push_main_to_remote(root, expected_branch=branch, expected_commit=final_head, store=store)
-            if not receipt or receipt.get('state') != 'committed':
-                receipt = handlers._commit_receipt(branch, 'committed', '部署期间已提交主干', commit=final_head)
-            receipt = handlers._apply_post_deploy_push(receipt, pushed)
-            if not pushed['ok']:
-                detail = worktree.sanitize_error_detail(pushed.get('error_detail'))
-                receipt['error_detail'] = detail
-                raise worktree.WorktreeError(pushed['message'])
-            if pushed['pushed']:
-                deployed_commit = final_head
-        _finish(board, root, batch_id, receipt=receipt, deployed_commit=deployed_commit, final_answer=final_answer)
+        _finalize_verified_deploy(board, store, root, batch, sid=sid, final_answer=final_answer)
     except Exception as exc:
         _LOG.warning('Cannot settle Worktree batch %s: %s', batch_id, worktree.sanitize_error_detail(exc, max_chars=300))
         _finish(board, root, batch_id, error=str(exc) or '主干部署未通过验收', error_detail=detail, receipt=receipt,

@@ -633,16 +633,19 @@ def auto_commit_main_after_deploy(repo_root, *, active_main_fn=None, commit_mess
     if not root:
         return blocked('invalid_repo', '未找到部署对应的 Git 主目录')
     with _repo_lock(root, _worktrees_root(data_dir, store)):
-        if active_main_fn is not None and (busy := active_main_fn(root)):
-            branch = _branch(root)
-            return blocked('main_checkout_busy', '主目录仍有其他活跃会话，已跳过部署后自动提交以免混入未完成改动',
-                           error_detail=_active_session_details(busy))
         branch = _branch(root)
         if operation := _ongoing_git_operation(root):
             return blocked('main_operation_in_progress', '主目录仍有未完成的 Git 操作，已跳过部署后自动提交',
                            error_detail=operation)
         if not branch or (expected_branch and branch != expected_branch):
             return blocked('branch_mismatch', '主目录当前分支与部署分支不符，已跳过部署后自动提交')
+        # Fast clean-tree check: if there are no uncommitted changes at all, skip immediately
+        # without blocking on active main sessions or running the heavier unsafe-file scanner.
+        if not _output(root, 'status', '--porcelain', '--untracked-files=normal', check=False).strip():
+            return clean()
+        if active_main_fn is not None and (busy := active_main_fn(root)):
+            return blocked('main_checkout_busy', '主目录仍有其他活跃会话，已跳过部署后自动提交以免混入未完成改动',
+                           error_detail=_active_session_details(busy))
         scan = scan_unsafe_main_commit_files(root, max_untracked_bytes=max_untracked_bytes)
         if not scan['has_changes']:
             return clean()

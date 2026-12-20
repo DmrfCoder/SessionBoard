@@ -1094,7 +1094,8 @@ def _main_sessions(active, store, *, by_id=None, by_path=None, external_cache=No
         cwd = task.get('cwd')
         record = _checkout_for(task, by_id, by_path, str(store.data_dir),
                                external_cache=external_cache, folder_cache=folder_cache)
-        if not cwd or (record and not (record.get('status') == 'cleaned' and cwd == record['repo_root'])):
+        if not cwd or (record and (record.get('managed_by_tower')
+                                   or not (record.get('status') == 'cleaned' and cwd == record['repo_root']))):
             continue
         root = project_groups._git_root(os.path.realpath(cwd))
         if root:
