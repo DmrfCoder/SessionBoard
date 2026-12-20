@@ -174,6 +174,49 @@ class DeployFastPathAndFalseBlockTests(unittest.TestCase):
             self.assertIn('退出码 2', kwargs['error'])
             self.assertIn('port 8787 unreachable', kwargs['error_detail'])
 
+    def test_tower_driven_deploy_script_bootstrap_and_troubleshoot_prompts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / 'repo'
+            repo.mkdir()
+            head = _init_git_repo(repo)
+            row = {'repo_root': str(repo), 'host': 'codex', 'session_id': 'int-1', 'meta': {}}
+            batch = {
+                'batch_id': 'b-boot-1',
+                'batch_seq': 1,
+                'target_branch': 'main',
+                'target_commit': head,
+                'sources': [{
+                    'session_id': 's-1',
+                    'title': 'feature',
+                    'branch_name': 'tower/s-1',
+                    'merged_commit': head,
+                    'host': 'codex',
+                    'request': {'source': 'auto_deploy_setting', 'authorized_by_setting': True},
+                }],
+            }
+            req_without = worktree_integrator._batch_request(row, batch, manual=None)
+            self.assertIn('【自动沉淀部署脚本】', req_without['prompt'])
+            self.assertIn('.tower/deploy.sh', req_without['prompt'])
+
+            script = repo / '.tower' / 'deploy.sh'
+            script.parent.mkdir(parents=True)
+            script.write_text('#!/bin/sh\necho ok\n', encoding='utf-8')
+            req_with = worktree_integrator._batch_request(row, batch, manual=None)
+            self.assertNotIn('【自动沉淀部署脚本】', req_with['prompt'])
+
+            tb_batch = {
+                'batch_id': 'b-tb-1',
+                'batch_seq': 2,
+                'kind': 'troubleshoot',
+                'target_branch': 'main',
+                'target_commit': head,
+                'target_batch_id': None,
+                'target_batch_seq': None,
+                'user_prompt': '排查部署脚本失败',
+            }
+            tb_prompt = worktree_integrator._troubleshoot_prompt(row, tb_batch, host='codex', max_chars=20000)
+            self.assertIn('同步修正该脚本', tb_prompt)
+
 
 if __name__ == '__main__':
     unittest.main()
