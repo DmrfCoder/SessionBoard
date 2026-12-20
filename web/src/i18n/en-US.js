@@ -160,6 +160,7 @@ export const EN_US = {
   },
   integratorDock: {
     title: 'Integration & release',
+    pending: '{count} pending',
     expand: 'Expand integration and release',
     collapse: 'Collapse integration and release',
     blocked: 'Blocked · {count}',

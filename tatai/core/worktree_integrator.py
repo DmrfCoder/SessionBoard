@@ -143,6 +143,16 @@ def _active_batch(row):
     return next((batch for batch in reversed(_batches(row)) if batch['batch_id'] == row['active_batch_id']), None)
 
 
+def active_run_session_id(integrator_or_row):
+    if not integrator_or_row:
+        return None
+    row = integrator_or_row
+    batch = row.get('active_batch') if 'active_batch' in row else _active_batch(row)
+    if not batch:
+        return None
+    return row.get('active_run_session_id') or batch.get('run_session_id') or batch.get('launch_id')
+
+
 def _is_troubleshoot(batch):
     return (batch or {}).get('kind') == 'troubleshoot'
 
@@ -2610,7 +2620,7 @@ def _public_batch(batch):
 
 def integrator_runtime_fields(board, task):
     info = task['integrator']
-    child = board.sessions.get(info['active_run_session_id']) or {}
+    child = board.sessions.get(active_run_session_id(info)) or {}
     return {
         'app_unread': task['last_activity_at'] > (getattr(board, 'read_markers', {}) or {}).get(task['session_id'], 0),
         'turn_id': child.get('turn_id'),

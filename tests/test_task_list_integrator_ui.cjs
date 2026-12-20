@@ -173,6 +173,68 @@ test('integrators never enter recent, pinned, project, search, status or archive
   assert.deepEqual(rows(elements.list), []);
 });
 
+test('pending integrator popups appear in every pending list mode and return to the deployment dock after resolution', () => {
+  const active = integrator('deploy', {status: 'deploying'}, {status: 'running', pinned: true, unread: true});
+  const {context, elements, toggle, dockList, summary, navigated, requests} = setup([active, task('ordinary')]);
+  const filter = status => elements.list.findAll(node => node.dataset.status === status)[0];
+  const pending = () => filter('pending');
+  for (const [signal, value, label] of [
+    ['pending_questions', [{id: 'question'}], '待回答'],
+    ['pending_approvals', 2, '待审批'],
+    ['needs_input', true, '等待你处理'],
+  ]) {
+    context.setStatusFilter('all');
+    active[signal] = value;
+    context.renderList();
+    assert.deepEqual(rows(elements.list), ['ordinary']);
+    assert.equal(pending().querySelector('.filter-count').textContent, '1');
+    assert.ok(pending().classList.contains('has-attention'));
+    assert.equal(toggle.dataset.tone, 'pending');
+    assert.equal(summary.textContent, '1 个待处理');
+    toggle.click();
+    assert.match(dockList.querySelector('.integrator-dock-subtitle').textContent, new RegExp(label));
+    toggle.click();
+    pending().click();
+    for (const mode of ['recent', 'project', 'group']) {
+      context.setListMode(mode);
+      assert.deepEqual(rows(elements.list), ['deploy']);
+      const wrap = elements.list.querySelector('.task-swipe');
+      assert.equal(wrap.dataset.trayCount, '0');
+      assert.equal(wrap.querySelector('.task-integrator-badge').textContent, '集成与发布');
+      assert.ok(wrap.querySelector('.ask-dot'));
+      const subtitle = wrap.querySelector('.task-integrator-subtitle');
+      assert.ok(subtitle.classList.contains('is-pending'));
+      assert.match(subtitle.textContent, new RegExp(label));
+      for (const action of ['row-pin', 'row-rename', 'row-archive', 'task-swipe-tray']) {
+        assert.equal(wrap.querySelector('.' + action), undefined);
+      }
+      assert.equal(elements.list.querySelector('.pinned-group'), undefined);
+      if (mode === 'project') assert.equal(elements.list.querySelector('.project-archive').hidden, true);
+      wrap.querySelector('.task').click();
+      assert.equal(navigated.at(-1), 'deploy');
+      assert.equal(elements.list.querySelector('.task').attributes['aria-current'], 'true');
+    }
+    delete active[signal];
+    context.renderList();
+    assert.deepEqual(rows(elements.list), []);
+    assert.equal(pending().querySelector('.filter-count'), undefined);
+    assert.equal(pending().classList.contains('has-attention'), false);
+    assert.equal(toggle.dataset.tone, 'deploying');
+    assert.equal(summary.textContent, '1 个发布中');
+  }
+  assert.deepEqual(requests, []);
+});
+
+test('pending filters render when the only session is a deployment awaiting approval', () => {
+  const {context, elements} = setup([integrator('deploy', {status: 'deploying'}, {needs_approval: true})]);
+  context.initialTasksLoaded = false;
+  context.renderList();
+  const pending = elements.list.findAll(node => node.dataset.status === 'pending')[0];
+  assert.equal(pending.textContent, '待处理1');
+  pending.click();
+  assert.deepEqual(rows(elements.list), ['deploy']);
+});
+
 test('project batch archive removes the empty project and skips integrators', async () => {
   const active = integrator('integrator', {}, {pinned: true});
   const ordinary = task('ordinary');
@@ -352,7 +414,7 @@ test('dock markup, styles and localized strings preserve CSP and touch targets',
   for (const locale of ['zh-CN', 'en-US']) {
     const dictionary = web('i18n/' + locale + '.js');
     assert.match(dictionary, /integratorDock:\s*\{[^}]*title:/);
-    for (const key of ['expand', 'collapse', 'blocked', 'deploying', 'queued', 'pendingMerge', 'pendingDeploy', 'idle']) {
+    for (const key of ['expand', 'collapse', 'pending', 'blocked', 'deploying', 'queued', 'pendingMerge', 'pendingDeploy', 'idle']) {
       assert.ok(dictionary.match(/integratorDock: \{[^]*?\n  \},/)[0].includes(key + ':'));
     }
   }

@@ -342,17 +342,17 @@ function showTask(){
     statusEl.className='status running stalled';
     const baseTip=uiText('status.stalledTooltip','已超过 3 分钟未产生新步骤，可能正在等待耗时后台命令或系统权限弹窗');
     statusEl.title=subs.length?baseTip+'\n'+formatSubLines(subs):baseTip
-  }else if(!task?.needs_approval&&!task?.awaiting&&!task?.status_pending&&!task?.needs_input&&subs.length===1){
+  }else if(!task?.needs_approval&&!task?.awaiting&&!task?.status_pending&&!task?.pending_questions?.length&&!task?.needs_input&&subs.length===1){
     statusEl.textContent=uiText('status.runningSubagentOne','正在执行 · 子代理 {name}',{name:subs[0].name});
     statusEl.className='status running';
     statusEl.title=subs[0].name+(subs[0].summary?'：'+subs[0].summary:'')
-  }else if(!task?.needs_approval&&!task?.awaiting&&!task?.status_pending&&!task?.needs_input&&subs.length>1){
+  }else if(!task?.needs_approval&&!task?.awaiting&&!task?.status_pending&&!task?.pending_questions?.length&&!task?.needs_input&&subs.length>1){
     statusEl.textContent=uiText('status.runningSubagentMany','正在执行 · 子代理 {name} 等 {count} 个',{name:subs[0].name,count:subs.length});
     statusEl.className='status running';
     statusEl.title=formatSubLines(subs)
   }else{
     statusEl.textContent=taskStatusLabel(task,true);
-    statusEl.className='status '+(task?.needs_approval||task?.awaiting?'approval':task?.status==='running'?'running':'');
+    statusEl.className='status '+(task?.needs_approval||task?.awaiting||task?.pending_questions?.length||(task?.status==='running'&&task?.needs_input)?'approval':task?.status==='running'?'running':'');
     statusEl.title=''
   }
   if(typeof renderDetailUsage==='function')renderDetailUsage(task);
