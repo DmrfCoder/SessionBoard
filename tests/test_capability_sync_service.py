@@ -102,6 +102,50 @@ class CapabilitySyncServiceTests(unittest.TestCase):
         self.assertEqual(codex['skill']['current_conversation'], 'unverified')
         self.assertEqual(codex['skill_symlink_dedup']['evidence'], 'measured')
 
+    def test_explicit_waiver_syncs_unchanged_skill_and_expires_on_peer_edit(self):
+        self.skill(self.a, 'agents', 'other-skill', '# Other\n')
+        self.initialize(self.a, company=['other-skill'])
+        source = self.skill(self.a, 'agents', 'test-skill', '# Tests\n')
+        contents = b'const token = "fixture-password";\n'
+        (source / 'sample.js').write_bytes(contents)
+        self.assertTrue(self.a.sync_now()['ok'])
+        denied = self.a.resolve_quarantine('test-skill', 'company')
+        self.assertEqual(denied['error'], 'safety_gate')
+        result = self.a.resolve_quarantine('test-skill', {'scope': 'company', 'allow_heuristic_waiver': True})
+        self.assertTrue(result['ok'] and result['sync']['ok'], result)
+        waiver = self.a._repo('company') / 'waivers/skills--test-skill.json'
+        record = json.loads(waiver.read_bytes())
+        self.assertEqual(record['asset'], 'skills/test-skill')
+        self.assertEqual(set(record['files']), {'sample.js'})
+        for host_dir in models.HOST_SKILL_DIRS.values():
+            link = self.a.home / host_dir / 'test-skill'
+            self.assertTrue(link.is_symlink())
+            self.assertEqual((link / 'sample.js').read_bytes(), contents)
+
+        self.configure(self.b, ('company',))
+        self.assertTrue(self.b.sync_now()['ok'])
+        self.assertEqual((self.b._repo('company') / 'waivers' / waiver.name).read_bytes(), waiver.read_bytes())
+        (self.canonical(self.b, 'company', 'other-skill') / 'SKILL.md').write_text('# Updated\n')
+        self.assertTrue(self.b.sync_now()['ok'])
+        changed = self.canonical(self.b, 'company', 'test-skill') / 'sample.js'
+        changed.write_bytes(contents + b' ')
+        denied = self.b.sync_now()
+        self.assertEqual(denied['repos']['company']['error'], 'safety_gate')
+        remote_bytes = git_engine._output(self.remotes['company'], 'show', 'main:skills/test-skill/sample.js')
+        self.assertEqual(remote_bytes, contents)
+
+    def test_explicit_waiver_cannot_import_hard_credentials_or_personal_company_references(self):
+        self.initialize(self.a)
+        hard = self.skill(self.a, 'agents', 'hard', '# Hard\n')
+        (hard / 'sample.txt').write_text('token=ghp_' + 'a' * 24)
+        internal = self.skill(self.a, 'agents', 'internal', '# bytedcli\n')
+        (internal / 'sample.txt').write_text('token=fixture-secret')
+        self.assertTrue(self.a.sync_now()['ok'])
+        for name, scope in (('hard', 'company'), ('internal', 'personal')):
+            result = self.a.resolve_quarantine(name, {'scope': scope, 'allow_heuristic_waiver': True})
+            self.assertEqual(result['error'], 'safety_gate')
+            self.assertFalse((self.a._repo(scope) / 'waivers').exists())
+
     def test_preview_and_probe_do_not_wait_for_sync_lock(self):
         self.skill(self.a, 'codex', 'local-skill', '# Local\n')
         with ThreadPoolExecutor(max_workers=2) as executor:

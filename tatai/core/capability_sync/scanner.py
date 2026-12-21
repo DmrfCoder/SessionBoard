@@ -374,38 +374,96 @@ def _text_encoding(header: bytes) -> str | None:
     return None if b'\x00' in header else 'utf-8'
 
 
-def _file_findings(path: Path, directory: int, size: int, scope: str) -> tuple[list[str], list[str]]:
+def load_waived_hashes(waivers_dir: Path, *, scope: str, asset: str | None = None) -> dict[str, str]:
+    """Load only regular, scope-bound records with canonical asset and file paths."""
+    hashes = {}
+    try:
+        directory = os.open(waivers_dir, _DIRECTORY_FLAGS)
+    except OSError:
+        return hashes
+    try:
+        names = os.listdir(directory) if asset is None else [asset.replace('/', '--') + '.json']
+        for name in names:
+            if not name.endswith('.json') or Path(name).name != name:
+                continue
+            try:
+                with _open_regular(Path(name), directory) as (stream, _):
+                    raw = stream.read(_MAX_FILE_BYTES + 1)
+                if len(raw) > _MAX_FILE_BYTES:
+                    continue
+                record = json.loads(raw)
+            except (OSError, ValueError, RecursionError):
+                continue
+            if (not isinstance(record, dict) or record.get('kind') != 'heuristic_credential_waiver'
+                    or record.get('scope') != scope):
+                continue
+            key = record.get('asset')
+            if (not isinstance(key, str) or (asset is not None and key != asset)
+                    or not re.fullmatch(r'(?:skills|plugins|clis|rules)/[^./\\\\][^/\\\\]*', key)
+                    or name != key.replace('/', '--') + '.json'):
+                continue
+            files = record.get('files')
+            if not isinstance(files, dict) or not all(
+                (relative == '.' or all(part not in ('', '.', '..') for part in relative.split('/')))
+                and '\\\\' not in relative and all(ord(char) >= 32 for char in relative)
+                and isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest)
+                for relative, digest in files.items()
+            ):
+                continue
+            for relative, digest in files.items():
+                path = relative if asset is not None else (key if relative == '.' else f'{key}/{relative}')
+                hashes[path] = digest
+    finally:
+        os.close(directory)
+    return hashes
+
+
+def _file_findings(path: Path, directory: int, size: int, scope: str, *, waived_sha256=None):
     if size > _MAX_FILE_BYTES:
-        return ['file_too_large'], []
+        return ['file_too_large'], [], None
     with _open_regular(path, directory) as (stream, opened):
         if opened.st_size > _MAX_FILE_BYTES:
-            return ['file_too_large'], []
+            return ['file_too_large'], [], None
         header = stream.read(_TEXT_PROBE_BYTES)
         encoding = _text_encoding(header)
         if encoding is None:
-            return [], []
+            return [], [], None
         content = header + stream.read(_MAX_FILE_BYTES + 1 - len(header))
     if len(content) > _MAX_FILE_BYTES:
-        return ['file_too_large'], []
+        return ['file_too_large'], [], None
     text = content.decode(encoding, errors='replace')
     blocked = []
-    if _PEM.search(text) or _STRONG_CREDENTIAL.search(text) or _has_credential_assignment(
-        text, suffix=path.suffix.lower()
-    ):
+    warnings = ['hardcoded_home_path'] if _LOCAL_PATH.search(text) else []
+    hard_secret = bool(_PEM.search(text) or _STRONG_CREDENTIAL.search(text))
+    heuristic_secret = not hard_secret and _has_credential_assignment(text, suffix=path.suffix.lower())
+    company_ref = scope == 'personal' and _company_marker(text)
+    waivable = None
+    if hard_secret:
         blocked.append('credential_content')
-    if scope == 'personal' and _company_marker(text):
+    if heuristic_secret:
+        digest = hashlib.sha256(content).hexdigest()
+        if not company_ref and waived_sha256 == digest:
+            warnings.append('credential_heuristic_waived')
+        else:
+            blocked.append('credential_content')
+            if not company_ref:
+                waivable = digest
+    if company_ref:
         blocked.append('company_reference')
-    return blocked, ['hardcoded_home_path'] if _LOCAL_PATH.search(text) else []
+    return blocked, warnings, waivable
 
 
 def run_safety_gate(
-    asset_root: Path, *, scope: str, deleted_count: int = 0, total_managed: int = 0
+    asset_root: Path, *, scope: str, deleted_count: int = 0, total_managed: int = 0,
+    waived_hashes: dict[str, str] | None = None,
 ) -> dict:
     """Inspect an asset before publication. Findings omit matched text and symlink targets."""
     if scope not in SCOPES:
         raise ValueError('unknown capability scope')
     blocked = []
     warnings = []
+    waivable_files = {}
+    waived_hashes = waived_hashes or {}
     mass_delete_blocked = deleted_count > 5 and deleted_count * 10 > total_managed * 3
     if mass_delete_blocked:
         blocked.append({'path': '.', 'reason': 'mass_delete'})
@@ -424,7 +482,12 @@ def run_safety_gate(
                 except ValueError as exc:
                     reasons.append(str(exc))
             elif stat.S_ISREG(info.st_mode):
-                found, notices = _file_findings(path, directory, info.st_size, scope)
+                found, notices, digest = _file_findings(
+                    path, directory, info.st_size, scope,
+                    waived_sha256=None if reasons else waived_hashes.get(relative),
+                )
+                if digest is not None and not reasons:
+                    waivable_files[relative] = digest
                 reasons.extend(found)
                 warnings.extend({'path': relative, 'reason': reason} for reason in notices)
             elif not stat.S_ISDIR(info.st_mode):
@@ -434,7 +497,9 @@ def run_safety_gate(
         blocked.append({'path': '.', 'reason': 'unreadable_asset'})
     return {
         'ok': not blocked, 'blocked': blocked, 'warnings': warnings,
-        'mass_delete_blocked': mass_delete_blocked,
+        'mass_delete_blocked': mass_delete_blocked, 'waivable_files': waivable_files,
+        'has_non_waivable': any(row['path'] not in waivable_files or row['reason'] != 'credential_content'
+                                for row in blocked),
     }
 
 

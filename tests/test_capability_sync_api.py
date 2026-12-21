@@ -36,6 +36,25 @@ class _AuthenticatedHandler(Handler):
 
 
 class CapabilitySyncHTTPTests(unittest.TestCase):
+    def test_quarantine_waiver_requires_boolean_and_passes_explicit_consent(self):
+        path = 'quarantine/resolve'
+        for payload in (
+            {'name': 'demo', 'scope': 'company', 'allow_heuristic_waiver': True},
+            {'name': 'demo', 'action': {'scope': 'company', 'allow_heuristic_waiver': True}},
+            {'name': 'demo', 'action': {'scope': 'company'}, 'allow_heuristic_waiver': True},
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(self.request('POST', path, payload)[0], 200)
+                self.service.resolve_quarantine.assert_called_with(
+                    'demo', {'scope': 'company', 'allow_heuristic_waiver': True})
+        for value in ('true', 1, None):
+            self.assertEqual(self.request('POST', path, {
+                'name': 'demo', 'scope': 'company', 'allow_heuristic_waiver': value,
+            })[0], 400)
+            self.assertEqual(self.request('POST', path, {
+                'name': 'demo', 'action': {'scope': 'company', 'allow_heuristic_waiver': value},
+            })[0], 400)
+
     def setUp(self):
         self.service = Mock()
         for name in ('get_status', 'get_devices', 'get_assets', 'update_config', 'probe_repo',

@@ -174,20 +174,27 @@ def _post_arguments(endpoint, data):
             raise ValueError('invalid attachments')
         return 'create_skill', (_text(data['name']), _scope(data['scope']), _text(data['content'])), {'files': files}
     if endpoint == 'quarantine/resolve':
-        _object(data, ('name', 'action', 'scope', 'source_path'), ('name',))
+        _object(data, ('name', 'action', 'scope', 'source_path', 'allow_heuristic_waiver'), ('name',))
         action = data.get('action')
         if isinstance(action, dict):
             if 'scope' in data or 'source_path' in data:
                 raise ValueError('ambiguous action')
-            _object(action, ('action', 'scope', 'source_path'))
+            _object(action, ('action', 'scope', 'source_path', 'allow_heuristic_waiver'))
+            if 'allow_heuristic_waiver' in data:
+                if 'allow_heuristic_waiver' in action:
+                    raise ValueError('ambiguous waiver')
+                action = {**action, 'allow_heuristic_waiver': data['allow_heuristic_waiver']}
         else:
-            action = {key: data[key] for key in ('action', 'scope', 'source_path') if key in data}
+            action = {key: data[key] for key in ('action', 'scope', 'source_path', 'allow_heuristic_waiver')
+                      if key in data}
         if 'scope' in action and 'action' in action:
             raise ValueError('ambiguous action')
         if action.get('scope', action.get('action')) not in (*SCOPES, 'ignore', 'dismiss'):
             raise ValueError('invalid action')
         if 'source_path' in action:
             _text(action['source_path'])
+        if 'allow_heuristic_waiver' in action:
+            _bool(action, 'allow_heuristic_waiver', False)
         return 'resolve_quarantine', (_text(data['name']), action), {}
     if endpoint == 'conflicts/resolve':
         _object(data, ('scope', 'asset', 'strategy'), ('scope', 'asset', 'strategy'))

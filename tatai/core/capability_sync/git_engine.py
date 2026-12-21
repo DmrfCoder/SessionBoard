@@ -24,7 +24,7 @@ from time import sleep
 
 _STATUS_PREFIX = "refs/heads/tower-status/"
 _STATUS_TRACKING = "refs/tower-sync/status/"
-_ASSET_ROOTS = {"skills": None, "plugins": None, "clis": ".json", "rules": ".md"}
+_ASSET_ROOTS = {"skills": None, "plugins": None, "clis": ".json", "rules": ".md", "waivers": ".json"}
 _EXCLUDES = tuple(
     f":(top,glob,exclude)**/{pattern}"
     for pattern in (".git", ".git/**", "__pycache__", "__pycache__/**",
@@ -245,6 +245,10 @@ def _assets(entries: dict) -> dict:
         if len(parts) < 2:
             raise GitError("invalid_asset", "A capability root must be a directory.")
         suffix = _ASSET_ROOTS[root]
+        if root == "waivers" and (
+            len(parts) != 2 or not parts[1].endswith(".json") or entry[0] not in {"100644", "100755"}
+        ):
+            raise GitError("invalid_asset", "Waiver records must be regular JSON files.")
         if (suffix is None and len(parts) >= 3) or (
             suffix is not None and len(parts) == 2 and parts[1].endswith(suffix)
         ):
@@ -307,7 +311,7 @@ def _snapshot(repo: Path, head: str | None) -> tuple[str, dict]:
                 eligible = child.name.endswith(suffix) and child.is_file() and not child.is_symlink()
             if eligible:
                 paths.add(f"{root}/{child.name}")
-            elif f"{root}/{child.name}" in previous:
+            elif root == "waivers" or f"{root}/{child.name}" in previous:
                 raise GitError("invalid_asset", "An asset changed to an unsupported file type.")
     with TemporaryDirectory(prefix="tower-capability-index-") as temp:
         index = Path(temp) / "index"
@@ -471,14 +475,17 @@ def _check_candidate(repo, remote, candidate, scope, pre_push_check):
     """Export exact object bytes. Checkout filters and attributes play no part."""
     upstream = _assets(_entries(repo, remote))
     after = _assets(_entries(repo, candidate))
-    deleted_count = len(upstream.keys() - after.keys())
+    managed = {name for name in upstream if not name.startswith("waivers/")}
+    deleted_count = len(managed - after.keys())
     with TemporaryDirectory(prefix=".tower-pre-push-", dir=repo.parent) as temp:
         root = Path(temp)
         links = []
         directories = {root}
         try:
             for name, entries in after.items():
-                if entries == upstream.get(name):
+                waiver = f"waivers/{name.replace('/', '--')}.json"
+                if (not name.startswith("waivers/") and entries == upstream.get(name)
+                        and after.get(waiver) == upstream.get(waiver)):
                     continue
                 for path, (mode, oid) in entries.items():
                     parts = path.split("/")
@@ -501,7 +508,7 @@ def _check_candidate(repo, remote, candidate, scope, pre_push_check):
                 target.symlink_to(destination)
             for directory in directories:
                 directory.chmod(0o500)
-            report = pre_push_check(scope, root, deleted_count, len(upstream))
+            report = pre_push_check(scope, root, deleted_count, len(managed))
             if isinstance(report, dict) and report.get("ok") is True:
                 return report
             return report if isinstance(report, dict) else {

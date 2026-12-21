@@ -421,6 +421,56 @@ class CapabilitySyncTests(unittest.TestCase):
             self.assertNotIn('fixture-password', repr(gate))
             self.assertNotIn('synthetic-token', repr(gate))
 
+    def test_waiver_matches_exact_bytes_and_never_clears_hard_findings(self):
+        root = self.skill('codex', 'demo')
+        file = self.write(root / 'example.js', 'const token = "fixture-password";\n')
+        digest = hashlib.sha256(file.read_bytes()).hexdigest()
+        waived = {'example.js': digest}
+        gate = scanner.run_safety_gate(root, scope='company')
+        self.assertEqual(gate['waivable_files'], waived)
+        self.assertFalse(gate['has_non_waivable'])
+        gate = scanner.run_safety_gate(root, scope='company', waived_hashes=waived)
+        self.assertTrue(gate['ok'])
+        self.assertIn({'path': 'example.js', 'reason': 'credential_heuristic_waived'}, gate['warnings'])
+        self.write(file, file.read_text() + ' ')
+        self.assertFalse(scanner.run_safety_gate(root, scope='company', waived_hashes=waived)['ok'])
+        file.unlink()
+        fixtures = {
+            'pem.txt': '-----BEGIN OPENSSH PRIVATE KEY-----',
+            'uri.txt': 'https://user:fixture-password@public.example.org/',
+            'github.txt': 'ghp_' + 'A' * 24,
+            'provider.txt': 'sk-' + 'A' * 24,
+            'jwt.txt': 'eyJ' + 'A' * 16 + '.' + 'A' * 16 + '.' + 'A' * 16,
+            '.env': 'token="fixture-password"',
+            'internal.md': 'token: "fixture-password"\nbytedcli',
+        }
+        for name, value in fixtures.items():
+            self.write(root / name, value)
+        (root / 'outside').symlink_to('../outside')
+        hashes = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in fixtures}
+        gate = scanner.run_safety_gate(root, scope='personal', waived_hashes=hashes)
+        self.assertEqual({item['path'] for item in gate['blocked']}, {*fixtures, 'outside'})
+        self.assertEqual(gate['waivable_files'], {})
+        self.assertTrue(gate['has_non_waivable'])
+
+    def test_waiver_loader_checks_scope_layout_hash_and_symlinks(self):
+        root = self.root / 'waivers'
+        record = {'kind': 'heuristic_credential_waiver', 'scope': 'company',
+                  'asset': 'skills/demo', 'files': {'test.js': 'a' * 64}}
+        path = self.write(root / 'skills--demo.json', json.dumps(record))
+        self.assertEqual(scanner.load_waived_hashes(root, scope='company'),
+                         {'skills/demo/test.js': 'a' * 64})
+        self.assertEqual(scanner.load_waived_hashes(root, scope='company', asset='skills/demo'),
+                         record['files'])
+        self.assertEqual(scanner.load_waived_hashes(root, scope='personal'), {})
+        for updates in ({'asset': 'skills/../demo'}, {'files': {'../test.js': 'a' * 64}},
+                        {'files': {'/test.js': 'a' * 64}}, {'files': {'test.js': 'A' * 64}}):
+            self.write(path, json.dumps({**record, **updates}))
+            self.assertEqual(scanner.load_waived_hashes(root, scope='company'), {})
+        path.unlink()
+        path.symlink_to(self.write(self.root / 'outside.json', json.dumps(record)))
+        self.assertEqual(scanner.load_waived_hashes(root, scope='company'), {})
+
     def test_gate_distinguishes_private_keys_from_public_pem_documents(self):
         root = self.skill('codex', 'demo')
         for label in ('CERTIFICATE', 'PUBLIC KEY', 'CERTIFICATE REQUEST', 'PRIVATE KEY', 'RSA PRIVATE KEY',
