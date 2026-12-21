@@ -511,16 +511,7 @@ def sync_codex_app_unread(board, state=None):
     if unread_ids is None:
         return False
     changed = False
-    from tatai.core import schedule_store, teams
     from tatai.web.handlers import worktree
-    try:
-        active_watch_armed = schedule_store.active_watch_armed_times()
-    except Exception:
-        active_watch_armed = {}
-    try:
-        team_summaries = teams.all_team_summaries() if active_watch_armed else {}
-    except Exception:
-        team_summaries = {}
     try:
         deploy_records = worktree.deployment_records(board)
         deploy_waiting_sids = {
@@ -539,25 +530,17 @@ def sync_codex_app_unread(board, state=None):
             if not task or not codex_task(task):
                 continue
             seen_marker = read_markers.get(session_id, 0) if isinstance(read_markers, dict) else 0
-            watch_armed_at = active_watch_armed.get(session_id)
             last_activity = task.get('last_activity_at') or task.get('updated_at') or 0
             still_unread = bool(task.get('app_unread')) and last_activity > seen_marker
             app_says_unread = session_id in unread_ids and last_activity > seen_marker
             next_unread = still_unread or app_says_unread
-            team_pub = (team_summaries.get(session_id) or {}).get('public')
-            attention_team = team_pub if team_pub is not None else task.get('team') or {}
+            attention_team = task.get('team') or {}
             needs_human = (task.get('last_error') or task.get('needs_input') or task.get('needs_approval')
                            or int(task.get('pending_approvals') or 0) > 0 or task.get('awaiting')
                            or attention_team.get('checkpoint')
                            or (attention_team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
                            or task.get('_conflict_alert_unread') or task.get('_deploy_terminal_notice_unread'))
-            if not needs_human and (
-                session_id in deploy_waiting_sids
-                or (watch_armed_at is not None and (
-                    (seen_marker and last_activity <= seen_marker)
-                    or worktree.watch_handoff_suppressed(task, watch_armed_at=watch_armed_at, team=team_pub)
-                ))
-            ):
+            if not needs_human and session_id in deploy_waiting_sids:
                 next_unread = False
             if bool(task.get('app_unread')) != bool(next_unread):
                 task['app_unread'] = next_unread

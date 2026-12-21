@@ -84,8 +84,8 @@
 #list.is-unread-filter .mark-read,.recent-finished-group .mark-read{min-height:24px;white-space:nowrap}
 #list.is-unread-filter .task:not(:hover):not(:focus-within) .row-actions:has(.mark-read)>:not(.mark-read){display:none}
 @media(min-width:761px){
-  #list.is-unread-filter .task:is(:hover,:focus-within) .row-actions:has(.mark-read){position:absolute;right:0;top:50%;transform:translateY(-50%);padding:1px 0 1px 16px;background:linear-gradient(90deg,transparent 0%,var(--bg-hover) 24%,var(--bg-hover) 100%)}
-  #list.is-unread-filter .task.selected:is(:hover,:focus-within) .row-actions:has(.mark-read){background:linear-gradient(90deg,transparent 0%,var(--bg-selected) 24%,var(--bg-selected) 100%)}
+  #list.is-unread-filter .task:is(:hover,:focus-within) .task-bottom>.row-actions:has(.mark-read){position:absolute;right:0;top:50%;transform:translateY(-50%);padding:1px 0 1px 16px;background:linear-gradient(90deg,transparent 0%,var(--bg-hover) 24%,var(--bg-hover) 100%)}
+  #list.is-unread-filter .task.selected:is(:hover,:focus-within) .task-bottom>.row-actions:has(.mark-read){background:linear-gradient(90deg,transparent 0%,var(--bg-selected) 24%,var(--bg-selected) 100%)}
 }
 @media(max-width:760px){
   #list.is-unread-filter .task .row-actions:has(.mark-read),#list.is-unread-filter .mark-read,

@@ -14470,7 +14470,7 @@ def start_team_turn(
                     _settle_team_board_session(
                         board, root_session_id, now=done_at, event='team_turn_done',
                         error=err_msg if outcome in {'failed', 'stopped'} else gate_warning,
-                        unread=not waiting_for_deploy and not waiting_for_watch and outcome in {'completed', 'paused_checkpoint'},
+                        unread=not waiting_for_deploy and outcome in {'completed', 'paused_checkpoint', 'awaiting_async'},
                         preserve_business_activity=is_worktree_conflict,
                     )
                     fstate = board.followups.get(root_session_id)

@@ -23,6 +23,8 @@ function makeClassList(initial = []) {
 }
 
 function makeEl(id = '', classes = []) {
+  const listeners = new Map();
+  const attributes = new Map();
   return {
     id,
     hidden: false,
@@ -30,12 +32,30 @@ function makeEl(id = '', classes = []) {
     value: '',
     textContent: '',
     title: '',
-    className: '',
     scrollTop: 0,
     dataset: {},
     classList: makeClassList(classes),
-    replaceChildren() {},
-    setAttribute() {},
+    className: classes.join(' '),
+    children: [],
+    append(...children) { this.children.push(...children); },
+    insertBefore(child, reference) {
+      if (!reference) this.append(child);
+      else this.children.splice(this.children.indexOf(reference), 0, child);
+    },
+    replaceChildren(...children) { this.children = children; },
+    querySelector(selector) {
+      const className = selector.split('.')[1];
+      for (const child of this.children) {
+        if (className && child.className.split(/\s+/).includes(className)) return child;
+        const match = child.querySelector(selector);
+        if (match) return match;
+      }
+      return null;
+    },
+    setAttribute(name, value) { attributes.set(name, value); },
+    getAttribute(name) { return attributes.get(name); },
+    addEventListener(name, callback) { listeners.set(name, callback); },
+    click() { listeners.get('click')?.({preventDefault() {}, stopPropagation() {}}); },
     focus() {},
   };
 }
@@ -583,50 +603,91 @@ test('refreshing a remote board restores the filter after switching to its cold 
   assert.deepEqual(h.readPosts, []);
 });
 
+function mountDetailReadButton(h) {
+  h.scope.$ = (id) => [
+    'mark-read-task', 'detail-head', 'composer-area', 'detail-title',
+    'detail-id', 'detail-status', 'open-app',
+  ].includes(id) ? h.getEl(id) : null;
+  Object.assign(h.scope, {
+    renderDetailUsage() {},
+    renderComposer() {},
+  });
+  vm.runInContext(legacy('task-view.js', 'ui-polish-bindings.js'), h.scope);
+  h.scope.syncTitleEditorUI = () => {};
+  h.scope.showTask();
+  return h.getEl('mark-read-task');
+}
+
+test('守望中的普通回复保留未读标识和手动已读入口，已读后继续守望', async () => {
+  const task = {
+    session_id: SID_A, provider: 'codex', status: 'completed', unread: true, last_activity_at: 1700000000,
+    async_watches: [{status: 'active'}],
+    worktree: {status: 'active', branch_name: 'watch-branch', managed_by_tower: true},
+  };
+  const h = createBoardHarness({initialTasks: [task]});
+  const ctx = h.scope;
+  vm.runInContext(legacy('task-row.js', 'task-list.js', 'worktree.js'), ctx);
+  ctx.renderList = () => {};
+  ctx.document.createElement = () => makeEl();
+  ctx.hostIcon = () => makeEl();
+  ctx.dateTime = new Intl.DateTimeFormat('zh-CN');
+  ctx.STALE_RUNNING_SECONDS = 180;
+  const renderFilter = (filter) => {
+    ctx.setStatusFilter(filter);
+    return ctx.visibleTasks().map(session => ctx.listRow(session));
+  };
+
+  const [unreadRow] = renderFilter('unread');
+  assert.ok(unreadRow.querySelector('.unread-dot'));
+  assert.equal(unreadRow.querySelector('.async-watch-tag').textContent, '守望中');
+  const worktreeRow = unreadRow.querySelector('.task-worktree-row');
+  assert.equal(worktreeRow.querySelector('.worktree-badge-text').textContent, 'wt watch-branch');
+  assert.equal(worktreeRow.querySelector('.mark-read').textContent, '已读');
+  assert.equal(renderFilter('running').length, 1);
+
+  ctx.selected = SID_A;
+  const button = mountDetailReadButton(h);
+  assert.equal(button.hidden, false);
+  assert.deepEqual(h.readPosts, []);
+  button.click();
+  await tick();
+  assert.deepEqual(h.readPosts, [`/api/sessions/${SID_A}/read`]);
+  assert.equal(button.hidden, true);
+  assert.equal(renderFilter('unread').length, 0);
+  const [runningRow] = renderFilter('running');
+  assert.equal(runningRow.querySelector('.async-watch-tag').textContent, '守望中');
+  assert.equal(runningRow.querySelector('.unread-dot'), null);
+});
+
 test('the detail button follows unread, request progress and rollback, and only its click sends a read', async () => {
   let resolveRead;
   const h = createBoardHarness({
     initialTasks: [{session_id: SID_A, provider: 'codex', status: 'completed', unread: true}],
     fetchHandler: async () => new Promise((resolve) => { resolveRead = resolve; }),
   });
-  const listeners = {};
-  const attributes = {};
-  const button = h.getEl('mark-read-task');
-  button.addEventListener = (name, callback) => { listeners[name] = callback; };
-  button.setAttribute = (name, value) => { attributes[name] = value; };
-  h.scope.$ = (id) => id === 'mark-read-task' || [
-    'detail-head', 'composer-area', 'detail-title', 'detail-id', 'detail-status', 'open-app',
-  ].includes(id) ? h.getEl(id) : null;
   Object.assign(h.scope, {
     selected: SID_A,
-    uiText: (_key, fallback) => fallback,
-    renderDetailUsage() {},
     taskStatusLabel: () => '已完成',
-    renderComposer() {},
     runningRecentFinished: new Map(),
   });
-  vm.runInContext(legacy('task-view.js', 'ui-polish-bindings.js'), h.scope);
-  h.scope.syncTitleEditorUI = () => {};
-  h.scope.renderDetailArchiveBinding = () => {};
-  h.scope.renderDetailTopicBar = () => {};
-  h.scope.showTask();
+  const button = mountDetailReadButton(h);
   assert.equal(button.hidden, false);
   assert.equal(button.disabled, false);
   assert.deepEqual(h.readPosts, []);
 
-  listeners.click();
+  button.click();
   assert.equal(button.hidden, true);
   assert.equal(button.disabled, true);
-  assert.equal(attributes['aria-busy'], 'true');
+  assert.equal(button.getAttribute('aria-busy'), 'true');
   assert.deepEqual(h.readPosts, [`/api/sessions/${SID_A}/read`]);
 
   resolveRead({ok: false, status: 500});
   await tick();
   assert.equal(button.hidden, false);
   assert.equal(button.disabled, false);
-  assert.equal(attributes['aria-busy'], 'false');
+  assert.equal(button.getAttribute('aria-busy'), 'false');
 
-  listeners.click();
+  button.click();
   resolveRead({ok: true});
   await tick();
   assert.equal(button.hidden, true);
@@ -637,7 +698,7 @@ test('the detail button follows unread, request progress and rollback, and only 
   h.scope.isShareGuest = () => true;
   h.scope.showTask();
   assert.equal(button.hidden, true);
-  listeners.click();
+  button.click();
   assert.equal(h.readPosts.length, 2);
 });
 

@@ -39,29 +39,28 @@ PNG_BYTES = (
 
 
 class AntigravityHttpTests(unittest.TestCase):
-    def test_stop_active_watch_is_silent_but_error_is_unread(self):
+    def test_stop_active_watch_keeps_success_and_error_unread(self):
         from tatai.core import schedule_store
         sid = self.hook('PreInvocation', invocationNum=1)['session_id']
         task = self.board.sessions[sid]
-        armed_at = task['prompt_at']
-
-        def watch_armed_at(session_id):
-            self.assertEqual(session_id, sid)
-            self.assertFalse(self.board.lock._is_owned())
-            return armed_at
-
-        with patch.object(schedule_store, 'session_watch_armed_at', side_effect=watch_armed_at) as lookup:
-            self.hook('Stop', executionNum=1, terminationReason='SUCCESS', fullyIdle=True)
-            self.assertFalse(task['app_unread'])
-            self.hook('PreInvocation', invocationNum=2)
-            self.assertGreater(task['prompt_at'], armed_at)
-            self.hook('Stop', executionNum=2, terminationReason='SUCCESS', fullyIdle=True)
-            self.assertTrue(task['app_unread'])
-            self.hook('PreInvocation', invocationNum=3)
-            armed_at = task['prompt_at']
-            self.hook('Stop', executionNum=3, terminationReason='ERROR', error='真实错误')
-            self.assertTrue(task['app_unread'])
-        self.assertEqual(lookup.call_count, 2)
+        watch = schedule_store.create_job({
+            'name': '查询守望', 'job_kind': 'async_watch', 'target_kind': 'session_followup',
+            'delay_seconds': 120, 'target_config': {'session_id': sid, 'prompt': '读取结果'},
+        })
+        armed_at = watch['watch_meta']['handoff_at']
+        self.hook('Stop', executionNum=1, terminationReason='SUCCESS', fullyIdle=True)
+        self.assertTrue(task['app_unread'])
+        self.assertEqual(schedule_store.session_watch_armed_at(sid), armed_at)
+        self.board.mark_read(sid)
+        self.assertFalse(task['app_unread'])
+        self.assertEqual(schedule_store.session_watch_armed_at(sid), armed_at)
+        self.hook('PreInvocation', invocationNum=2)
+        self.hook('Stop', executionNum=2, terminationReason='SUCCESS', fullyIdle=True)
+        self.assertTrue(task['app_unread'])
+        self.hook('PreInvocation', invocationNum=3)
+        self.hook('Stop', executionNum=3, terminationReason='ERROR', error='真实错误')
+        self.assertTrue(task['app_unread'])
+        self.assertEqual(schedule_store.session_watch_armed_at(sid), armed_at)
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

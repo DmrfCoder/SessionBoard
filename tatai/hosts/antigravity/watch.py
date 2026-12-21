@@ -557,12 +557,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     if tail_path else False
                 )
 
-        from tatai.core import schedule_store
         from tatai.web.handlers import worktree
-        try:
-            active_watch_armed = schedule_store.active_watch_armed_times()
-        except Exception:
-            active_watch_armed = {}
         try:
             deploy_records = worktree.deployment_records(board)
             deploy_waiting_sids = {
@@ -911,9 +906,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                                 if sidecar_running:
                                     sidecar_idle_completions.append((sid, native_id, item.get('transcript_path'), fstate.get('confirmation_stage')))
                             else:
-                                waiting_non_terminal = sid in deploy_waiting_sids or worktree.watch_handoff_suppressed(
-                                    current, watch_armed_at=active_watch_armed.get(sid),
-                                )
+                                waiting_non_terminal = sid in deploy_waiting_sids
                                 started = current.pop('turn_started_at', None)
                                 if isinstance(started, (int, float)) and started > (current.get('prompt_at') or 0):
                                     current['prompt_at'] = started

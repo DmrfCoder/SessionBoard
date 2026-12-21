@@ -611,7 +611,7 @@ class ScheduleEngine:
         if not current or current['status'] != 'paused_error':
             return
         sid = current['created_by_session_id']
-        if not sid or schedule_store.session_has_active_watch(sid):
+        if not sid:
             return
         when = run['finished_at']
         with self.board.lock:

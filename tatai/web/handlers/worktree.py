@@ -419,8 +419,7 @@ def business_session_unread(task, seen_at, *, status=None, active_watch=False, w
     if task.get('_conflict_alert_unread') or task.get('_deploy_terminal_notice_unread'):
         return True
     waiting_non_terminal = (
-        watch_handoff_suppressed(task, watch_armed_at=watch_armed_at, active_watch=active_watch, team=team)
-        or task.get('handoff_report_pending') or task.get('worktree_deploy_running')
+        task.get('handoff_report_pending') or task.get('worktree_deploy_running')
     )
     if waiting_non_terminal:
         if needs_human is None:
