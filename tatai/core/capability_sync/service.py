@@ -310,7 +310,36 @@ class CapabilitySyncService:
                     groups.setdefault(path.name, []).append(path)
         return groups
 
-    def _install_asset(self, scope, key, source=None, *, content=None, files=None, replace=False):
+    def _waiver_path(self, scope, key):
+        folder, name = key.split('/')
+        if folder not in _KINDS.values():
+            raise ValueError('Invalid waiver asset')
+        directory = self._repo(scope) / 'waivers'
+        if directory.resolve() != directory.absolute():
+            raise ValueError('Unsafe waiver directory')
+        return directory / f'{folder}--{_asset_name(name)}.json'
+
+    def _waived_hashes(self, scope, asset=None):
+        directory = self._repo(scope) / 'waivers'
+        if directory.resolve() != directory.absolute():
+            return {}
+        return scanner.load_waived_hashes(directory, scope=scope, asset=asset)
+
+    def _write_waiver(self, scope, key, waivable_files):
+        path = self._waiver_path(scope, key)
+        path.parent.mkdir(exist_ok=True)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise ValueError('Unsafe waiver file')
+            record = {'kind': 'heuristic_credential_waiver', 'scope': scope, 'asset': key,
+                      'files': waivable_files}
+            models._write(directory, path.name, json.dumps(record, sort_keys=True) + '\n')
+        finally:
+            os.close(directory)
+
+    def _install_asset(self, scope, key, source=None, *, content=None, files=None, replace=False,
+                       allow_heuristic_waiver=False):
         folder, name = key.split('/')
         target = self._repo(scope) / folder / name
         if target.parent.resolve() != target.parent.absolute():
@@ -346,23 +375,34 @@ class CapabilitySyncService:
                     destination.write_bytes(value if isinstance(value, bytes) else value.encode('utf-8'))
             else:
                 staged.write_text(content, encoding='utf-8')
-            gate = scanner.run_safety_gate(staged, scope=scope)
+            waived = self._waived_hashes(scope, key)
+            gate = scanner.run_safety_gate(staged, scope=scope, waived_hashes=waived)
+            new_waiver = None
+            if not gate['ok'] and allow_heuristic_waiver and not gate['has_non_waivable'] and gate['waivable_files']:
+                new_waiver = {**waived, **gate['waivable_files']}
+                gate = scanner.run_safety_gate(staged, scope=scope, waived_hashes=new_waiver)
             if not gate['ok']:
                 return _error('safety_gate', blocked=gate['blocked'])
             if target.exists() or target.is_symlink():
                 if not replace:
                     if self._hashes({key: target}) == self._hashes({key: staged}):
+                        if new_waiver:
+                            self._write_waiver(scope, key, new_waiver)
                         return {'ok': True, 'asset': key, 'unchanged': True}
                     return _error('asset_exists', asset=key)
                 backup = self._preserve_for_replacement(target, scope)
                 try:
+                    if new_waiver:
+                        self._write_waiver(scope, key, new_waiver)
                     staged.rename(target)
-                except OSError:
+                except (OSError, ValueError):
                     if not target.exists() and not target.is_symlink():
                         backup.rename(target)
                     raise
                 return {'ok': True, 'asset': key}
             target.parent.mkdir(parents=True, exist_ok=True)
+            if new_waiver:
+                self._write_waiver(scope, key, new_waiver)
             staged.rename(target)
         return {'ok': True, 'asset': key}
 
@@ -421,7 +461,8 @@ class CapabilitySyncService:
                 blocked.append({'reason': 'mass_delete', 'count': deleted})
         for key, path in assets.items():
             blocked.extend({'asset': key, **row}
-                           for row in scanner.run_safety_gate(path, scope=scope)['blocked'])
+                           for row in scanner.run_safety_gate(
+                               path, scope=scope, waived_hashes=self._waived_hashes(scope, key))['blocked'])
         return blocked
 
     def _capture_new_assets(self, checkout, branch, assets, scope):
@@ -449,7 +490,9 @@ class CapabilitySyncService:
                                         ignore=lambda _path, names: [name for name in names if _skip(name)])
                     else:
                         shutil.copy2(source, snapshot)
-                    if not scanner.run_safety_gate(snapshot, scope=scope)['ok']:
+                    if not scanner.run_safety_gate(
+                        snapshot, scope=scope, waived_hashes=self._waived_hashes(scope, key)
+                    )['ok']:
                         raise ValueError('New capability changed during capture')
                     entries = []
                     paths = (snapshot, ) if snapshot.is_file() else sorted(snapshot.rglob('*'))
@@ -696,7 +739,8 @@ class CapabilitySyncService:
             except git_engine.GitError as exc:
                 return exc.as_result()
             if (refs.split(b'\t', 1)[0].decode('ascii') == baseline['commit']
-                    and not git_engine._output(checkout, 'status', '--porcelain', '-z', '--', *_KINDS.values())):
+                    and not git_engine._output(
+                        checkout, 'status', '--porcelain', '-z', '--', *_KINDS.values(), 'waivers')):
                 return {'ok': True, 'files_synced': True, 'local_commit': baseline['commit'],
                         'baseline': {'commit': baseline['commit']}, 'pending_publish': False, 'conflicts': []}
         blocked = self._gate(scope, assets, old)
@@ -713,8 +757,9 @@ class CapabilitySyncService:
 
     @staticmethod
     def _pre_push_check(scope, staged_root, deleted_count, total_managed):
+        waived = scanner.load_waived_hashes(staged_root / 'waivers', scope=scope)
         return scanner.run_safety_gate(staged_root, scope=scope, deleted_count=deleted_count,
-                                       total_managed=total_managed)
+                                       total_managed=total_managed, waived_hashes=waived)
 
     @staticmethod
     def _cli_entries(state, scope):
@@ -1289,7 +1334,8 @@ class CapabilitySyncService:
                     return _error('asset_missing')
                 if len(set(self._hashes({str(path): path for path in paths}).values())) != 1:
                     return _error('choose_source', sources=[str(path) for path in paths])
-                result = self._install_asset(scope, key, paths[0])
+                result = self._install_asset(scope, key, paths[0],
+                                             allow_heuristic_waiver=action.get('allow_heuristic_waiver') is True)
                 if not result['ok']:
                     return result
                 del quarantine[name]
