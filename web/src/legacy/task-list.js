@@ -631,8 +631,26 @@ function listRow(task,{inRecentFinished=false}={}){
 }
 
 const RECENT_FINISHED_ICON_SVG='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M5.5 8.2 7.2 9.9 10.7 6.3"/></svg>';
-const seenRunningInView=new Set();
-const runningRecentFinished=new Map();
+const runningTrackersByComputer=new Map();
+function runningTrackerKey(compId){
+  return (typeof computerCacheScope==='function'?computerCacheScope(compId):(!compId||compId==='local'?'':'pc:'+compId+':'))||'local';
+}
+function getRunningTracker(compId){
+  const key=runningTrackerKey(compId);
+  if(!runningTrackersByComputer.has(key))runningTrackersByComputer.set(key,{seen:new Set(),recent:new Map()});
+  return runningTrackersByComputer.get(key);
+}
+let seenRunningInView=getRunningTracker('local').seen;
+let runningRecentFinished=getRunningTracker('local').recent;
+function activateRunningTracker(compId){
+  const tracker=getRunningTracker(compId);
+  seenRunningInView=tracker.seen;
+  runningRecentFinished=tracker.recent;
+  return tracker;
+}
+function activeRunningTracker(){
+  return activateRunningTracker(typeof currentActiveComputerId==='function'?currentActiveComputerId():'local');
+}
 
 function hasActiveAsyncWatch(task){
   return Array.isArray(task?.async_watches)&&task.async_watches.some(watch=>watch&&watch.status==='active')
@@ -648,7 +666,17 @@ function isNonTerminalAutoProgress(task){
 }
 
 function syncRunningRecentFinished(){
+  const activeId=typeof currentActiveComputerId==='function'?currentActiveComputerId():'local';
+  activateRunningTracker(activeId);
   const listTasks=ordinaryListTasks();
+  if(typeof tasksOwnerComputerId!=='undefined'&&tasksOwnerComputerId&&activeId&&tasksOwnerComputerId!==activeId)return;
+  if(typeof initialTasksLoaded==='boolean'&&!initialTasksLoaded&&!listTasks.length)return;
+  syncRunningRecentFinishedFor(activeId,listTasks);
+}
+
+function syncRunningRecentFinishedFor(compId,rawTasks){
+  const {seen,recent}=getRunningTracker(compId);
+  const listTasks=(rawTasks||[]).filter(task=>task&&task.is_repo_integrator!==true&&!task.is_draft_creating);
   const byId=new Map();
   const now=Date.now();
   for(const task of listTasks){
@@ -658,26 +686,27 @@ function syncRunningRecentFinished(){
     if(task.is_draft_creating)continue;
     const isActivelyRunning=!task.board_archived&&(task.status==='running'||task.status==='launching')&&!isTaskPending(task);
     if(isActivelyRunning){
-      seenRunningInView.add(sid);
-      runningRecentFinished.delete(sid);
+      seen.add(sid);
+      recent.delete(sid);
     }else if(!task.board_archived&&(hasActiveAsyncWatch(task)||isNonTerminalAutoProgress(task))){
-      seenRunningInView.delete(sid);
-      runningRecentFinished.delete(sid);
-    }else if(seenRunningInView.has(sid)){
-      seenRunningInView.delete(sid);
-      if(!task.board_archived)runningRecentFinished.set(sid,now);
+      seen.delete(sid);
+      recent.delete(sid);
+    }else if(seen.has(sid)){
+      seen.delete(sid);
+      if(!task.board_archived)recent.set(sid,now);
     }
   }
-  for(const sid of [...seenRunningInView]){
-    if(!byId.has(sid))seenRunningInView.delete(sid);
+  for(const sid of [...seen]){
+    if(!byId.has(sid))seen.delete(sid);
   }
-  for(const sid of runningRecentFinished.keys()){
+  for(const sid of recent.keys()){
     const task=byId.get(sid);
-    if(!task||task.board_archived||hasActiveAsyncWatch(task)||isNonTerminalAutoProgress(task))runningRecentFinished.delete(sid);
+    if(!task||task.board_archived||hasActiveAsyncWatch(task)||isNonTerminalAutoProgress(task))recent.delete(sid);
   }
 }
 
 function dismissRunningRecentFinished(sid){
+  activeRunningTracker();
   runningRecentFinished.delete(sid);
   if(tasks.find(task=>task.session_id===sid)?.unread)markRead(sid);
   listSignature='';
@@ -685,12 +714,14 @@ function dismissRunningRecentFinished(sid){
 }
 
 function clearRunningRecentFinished(){
+  activeRunningTracker();
   runningRecentFinished.clear();
   listSignature='';
   renderList();
 }
 
 function visibleRunningRecentFinished(alreadyShown){
+  activeRunningTracker();
   if(statusFilter!=='running'||!runningRecentFinished.size)return [];
   const shownIds=new Set((alreadyShown||[]).map(t=>t.session_id));
   let pool=unarchivedPool().filter(task=>runningRecentFinished.has(task.session_id)&&!shownIds.has(task.session_id));
