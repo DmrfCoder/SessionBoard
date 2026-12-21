@@ -1,6 +1,6 @@
 import {el, tr} from './dom.js';
 import {requestCapabilitySync} from '../capability-sync/index.js';
-import {READ_ONLY, SCOPES, SCOPE_LABELS, UNAVAILABLE, visibleRepo} from '../capability-sync/render.js';
+import {REMOTE_NOTICE, SCOPES, SCOPE_LABELS, UNAVAILABLE, visibleRepo} from '../capability-sync/render.js';
 
 export function createCapabilitySyncTab({
   net, i18n, doc = globalThis.document, capabilitySync, isGuest = () => false,
@@ -17,10 +17,10 @@ export function createCapabilitySyncTab({
     if (root.hidden) return;
     root.append(node('section', {className: 'cap-sync-card'},
       node('h3', {text: t('title', '能力同步')}),
-      remote() ? node('p', {className: 'cap-sync-readonly', text: READ_ONLY}) : null,
+      remote() ? node('p', {className: 'cap-sync-readonly', text: REMOTE_NOTICE}) : null,
       node('label', {className: 'cap-sync-check'},
         node('input', {type: 'checkbox', checked: status?.config?.enabled,
-          disabled: remote() || Boolean(pending) || !status, on: {change: event => toggle(event.target.checked)}}),
+          disabled: Boolean(pending) || !status, on: {change: event => toggle(event.target.checked)}}),
         node('span', {text: '启用能力同步'})),
       ...SCOPES.map(scope => {
         const repo = status?.repos?.[scope];
@@ -30,7 +30,9 @@ export function createCapabilitySyncTab({
           node('span', {text: !status ? '待加载' : visibleRepo(repo)
             ? (typeof version === 'string' ? version.slice(0, 12) : '已接入') : UNAVAILABLE}));
       }),
-      node('p', {attrs: {role: 'status'}, text: message || (pending ? '正在读取同步状态…' : '')}),
+      node('p', {attrs: {role: 'status'}, text: message || (pending && !status ? '正在读取同步状态…' : '')}),
+      !status && !pending && message ? node('button', {type: 'button',
+        className: 'cn-btn cn-btn-secondary', text: '重新加载', on: {click: () => refresh()}}) : null,
       node('button', {type: 'button', className: 'cn-btn cn-btn-secondary',
         text: '打开多机同步看板', on: {click: () => {
           if (!isGuest()) return capabilitySync.open('overview');
@@ -38,7 +40,8 @@ export function createCapabilitySyncTab({
     ));
   }
 
-  async function refresh() {
+  async function refresh({background = false} = {}) {
+    if (background && transport === net.transport && pending) return;
     pending?.abort();
     pending = null;
     if (!root || isGuest()) {
@@ -82,9 +85,9 @@ export function createCapabilitySyncTab({
   }
 
   async function toggle(enabled) {
-    if (!root || isGuest() || remote() || pending || !status || transport !== net.transport) return;
+    if (!root || isGuest() || pending || !status || transport !== net.transport) return;
     const saved = await run('config', {enabled});
-    if (saved && root && transport === net.transport && !isGuest() && !remote()) {
+    if (saved && root && transport === net.transport && !isGuest()) {
       await capabilitySync.refresh();
     }
   }

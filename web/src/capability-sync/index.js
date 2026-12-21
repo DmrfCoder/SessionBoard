@@ -1,5 +1,5 @@
 import {el, tr} from '../settings/dom.js';
-import {READ_ONLY, SCOPES, TABS, records, renderCapabilitySync, visibleRepo} from './render.js';
+import {REMOTE_NOTICE, SCOPES, TABS, records, renderCapabilitySync, visibleRepo} from './render.js';
 
 const API = '/api/capability-sync';
 
@@ -7,23 +7,54 @@ const API = '/api/capability-sync';
 // quarantine, conflicts, dedup, history}. Repo snapshots explicitly expose
 // available, and version on disk comes from files_synced, separate from
 // host_reload_boundary. All writes are local, including probes and scans.
-export async function requestCapabilitySync(net, route, {data, signal} = {}) {
+const LONG_OPERATIONS = new Set([
+  'repos/probe', 'inventory/scan', 'initialize', 'sync', 'dedup', 'cli/align', 'rollback', 'uninstall',
+]);
+
+export async function requestCapabilitySync(net, route, {data, signal, timeoutMs} = {}) {
   const method = data === undefined ? 'GET' : route === 'config' ? 'PUT' : 'POST';
-  const options = {method, cache: 'no-store', signal};
-  if (data !== undefined) {
-    options.headers = {'Content-Type': 'application/json'};
-    options.body = JSON.stringify(data);
+  const reading = method === 'GET';
+  timeoutMs ??= reading ? (net.transport?.name === 'relay' ? 25000 : 15000)
+    : LONG_OPERATIONS.has(route) ? 90000 : 30000;
+  const controller = new AbortController();
+  const signals = new Set([signal, reading ? net.settingsSignal : null].filter(Boolean));
+  const abort = () => controller.abort(new DOMException('请求已取消', 'AbortError'));
+  for (const source of signals) {
+    if (source.aborted) abort();
+    else source.addEventListener('abort', abort, {once: true});
   }
-  const response = await net.request(`${API}/${route}`, options);
-  const result = await response.json().catch(() => null);
-  const diagnostic = result?.probe || result;
-  if (route === 'repos/probe' && response.status < 500 && typeof diagnostic?.pull_ok === 'boolean') {
-    return diagnostic;
+  const timer = setTimeout(() => controller.abort(new Error(reading
+    ? '能力同步状态读取超时，请点击重试' : '能力同步操作超时，请刷新查看最新状态')), timeoutMs);
+  let rejectAbort;
+  const aborted = new Promise((_, reject) => {
+    rejectAbort = () => reject(controller.signal.reason);
+  });
+  controller.signal.addEventListener('abort', rejectAbort, {once: true});
+  const request = async () => {
+    const options = {method, cache: 'no-store', signal: controller.signal};
+    if (data !== undefined) {
+      options.headers = {'Content-Type': 'application/json'};
+      options.body = JSON.stringify(data);
+    }
+    const response = await net.request(`${API}/${route}`, options);
+    const result = await response.json().catch(() => null);
+    const diagnostic = result?.probe || result;
+    if (route === 'repos/probe' && response.status < 500 && typeof diagnostic?.pull_ok === 'boolean') {
+      return diagnostic;
+    }
+    if (!response.ok || !result || result.ok === false) {
+      throw new Error(result?.message || result?.error || `能力同步请求失败（${response.status}）`);
+    }
+    return result;
+  };
+  try {
+    if (controller.signal.aborted) throw controller.signal.reason;
+    return await Promise.race([aborted, request()]);
+  } finally {
+    clearTimeout(timer);
+    controller.signal.removeEventListener('abort', rejectAbort);
+    for (const source of signals) source.removeEventListener('abort', abort);
   }
-  if (!response.ok || !result || result.ok === false) {
-    throw new Error(result?.message || result?.error || `能力同步请求失败（${response.status}）`);
-  }
-  return result;
 }
 
 function editableConfig(config) {
@@ -149,7 +180,7 @@ export function createCapabilitySync({
         node('button', {type: 'button', className: 'cn-btn cn-btn-secondary', text: '取消',
           on: {click: () => { confirmation = null; render(); }}}),
         node('button', {type: 'button', className: 'cn-btn cn-btn-danger', text: '确认执行',
-          disabled: origin.remote || Boolean(mutation), on: {click: () => {
+          disabled: Boolean(mutation), on: {click: () => {
             if (confirmation !== pending) return;
             confirmation = null;
             return act(origin, pending.route, pending.data);
@@ -157,7 +188,7 @@ export function createCapabilitySync({
       confirmSlot.firstElementChild?.children[1]?.focus();
     }
     const view = status ? renderCapabilitySync(tab, status, {
-      document: doc, i18n, readonly: origin.remote, busy: Boolean(mutation || load),
+      document: doc, i18n, readonly: false, busy: Boolean(mutation || load),
       configDraft: configDraft || editableConfig(status.config), skill, preview, probes, selectedDevice,
       updateConfig(redraw = false) {
         configDirty = true;
@@ -172,19 +203,20 @@ export function createCapabilitySync({
       feedback(text) { feedback = {tone: 'error', text}; render(); },
       action: (route, data) => act(origin, route, data),
       confirm(message, route, data) {
-        if (!belongs(origin) || origin.remote || mutation || load) return;
+        if (!belongs(origin) || mutation || load) return;
         confirmation = {message, route, data};
         render();
       },
     }) : node('p', {className: 'cap-sync-muted', text: load ? '正在加载同步状态…' : '暂无同步状态'});
     if (origin.remote) {
-      body.replaceChildren(node('p', {className: 'cap-sync-readonly', text: t('readOnly', READ_ONLY)}), view);
+      body.replaceChildren(node('p', {className: 'cap-sync-readonly', text: t('remoteNotice', REMOTE_NOTICE)}), view);
     } else {
       body.replaceChildren(view);
     }
   }
 
-  async function refresh() {
+  async function refresh({background = false} = {}) {
+    if (background && (load || mutation)) return;
     const origin = currentContext();
     if (!origin || mutation) return;
     load?.abort();
@@ -211,7 +243,7 @@ export function createCapabilitySync({
   }
 
   async function act(origin, route, data) {
-    if (!belongs(origin) || origin.remote || mutation || load) return;
+    if (!belongs(origin) || mutation || load) return;
     if (route === 'config') {
       const invalid = SCOPES.some(scope => {
         const repo = data.repos[scope];

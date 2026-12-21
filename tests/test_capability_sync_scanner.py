@@ -220,16 +220,15 @@ class CapabilitySyncTests(unittest.TestCase):
         self.skill('agents', 'inf-demo')
         self.skill('agents', 'lark-example')
         self.skill('codex', 'company-demo', 'Publish with bits-cli.')
+        self.skill('codex', 'intranet-demo', 'Publish at https://code.byted.org.')
         self.skill('claude', 'plain-demo')
         self.write(self.home / '.gemini/config/plugins/sample/plugin.json', '{}')
-        self.write(self.home / '.gemini/config/plugins/session-board-antigravity/plugin.json', '{}')
-        self.write(self.home / '.codex/plugins/cache/market/example/1.0/plugin.json', '{}')
         self.write(self.home / '.claude/CLAUDE.md', '# Rule')
         binary = self.write(self.home / 'bin' / 'bits-cli', '#!/bin/sh\n')
         binary.chmod(0o755)
         with patch.dict(os.environ, {'PATH': str(binary.parent)}):
             inventory = scanner.scan_local_inventory(self.home, data_dir=self.data_dir)
-        self.assertEqual({row['name'] for row in inventory['plugins']}, {'sample', 'example'})
+        self.assertEqual({row['name'] for row in inventory['plugins']}, {'sample'})
         self.assertEqual([row['name'] for row in inventory['rules']], ['CLAUDE.md'])
         self.assertEqual([row['name'] for row in inventory['clis']], ['bits-cli'])
         self.assertEqual({
@@ -237,8 +236,67 @@ class CapabilitySyncTests(unittest.TestCase):
         }, {'inf-demo', 'lark-example'})
         self.assertEqual({
             entry['name'] for entry in inventory['suggestions']['company']
-        }, {'bits-cli', 'company-demo'})
+        }, {'bits-cli', 'company-demo', 'intranet-demo'})
         self.assertIn('plain-demo', {entry['name'] for entry in inventory['suggestions']['personal']})
+
+    def test_inventory_only_scans_syncable_native_plugins(self):
+        for relative in (
+            '.codex/plugins/local/codex-native/.codex-plugin/plugin.json',
+            '.claude/plugins/local/claude-native/.claude-plugin/plugin.json',
+            '.gemini/config/plugins/agy-native/plugin.json',
+            '.codex/plugins/local/no-manifest/README.md',
+            '.claude/plugins/local/wrong-manifest/plugin.json',
+            '.codex/plugins/local/session-board/.codex-plugin/plugin.json',
+            '.claude/plugins/local/session-board-claude/.claude-plugin/plugin.json',
+            '.gemini/config/plugins/session-board-antigravity/plugin.json',
+            '.gemini/config/plugins/tower-antigravity/plugin.json',
+            '.trae/extensions/trae-extension/plugin.json',
+            '.cursor/extensions/cursor-extension/plugin.json',
+            '.antigravity/extensions/agy-extension/plugin.json',
+            '.codex/plugins/cache/market/cached/.codex-plugin/plugin.json',
+            '.claude/plugins/cache/market/cached/.claude-plugin/plugin.json',
+        ):
+            self.write(self.home / relative, '{}')
+        with patch.object(scanner, '_children', wraps=scanner._children) as children:
+            inventory = scanner.scan_local_inventory(self.home, data_dir=self.data_dir)
+        self.assertEqual({(row['host'], row['name']) for row in inventory['plugins']}, {
+            ('codex', 'codex-native'), ('claude', 'claude-native'), ('antigravity', 'agy-native'),
+        })
+        self.assertFalse(any(
+            {'extensions', 'cache'} & set(call.args[0].relative_to(self.home).parts)
+            for call in children.call_args_list
+        ))
+
+    def test_binary_contents_skip_text_checks_but_keep_filename_checks(self):
+        skill = self.skill('codex', 'demo')
+        plugin = self.write(self.home / '.gemini/config/plugins/sample/plugin.json', '{}').parent
+        content = b'\x00\xff\npassword=fixture-secret\nbytedcli\n/Users/example/bin\n'
+        for root in (skill, plugin):
+            (root / 'data.bin').write_bytes(content)
+            self.assertTrue(scanner.run_safety_gate(root, scope='personal')['ok'])
+            self.assertEqual(scanner.run_safety_gate(root, scope='personal')['warnings'], [])
+            (root / '.env').write_bytes(content)
+            self.assertEqual(scanner.run_safety_gate(root, scope='personal')['blocked'], [
+                {'path': '.env', 'reason': 'credential_file'},
+            ])
+        with patch.object(scanner, 'run_safety_gate', side_effect=AssertionError('unexpected full gate')):
+            inventory = scanner.scan_local_inventory(self.home, data_dir=self.data_dir)
+        self.assertTrue({'demo', 'sample'} <= {
+            row['name'] for row in inventory['suggestions']['personal']
+        })
+
+    def test_utf16_content_keeps_text_checks_and_preview_short_circuits(self):
+        skill = self.skill('codex', 'demo')
+        document = skill / 'SKILL.md'
+        document.write_bytes('Use bytedcli.\npassword=fixture-secret\n'.encode('utf-16'))
+        self.assertEqual(scanner.run_safety_gate(skill, scope='personal')['blocked'], [
+            {'path': 'SKILL.md', 'reason': 'credential_content'},
+            {'path': 'SKILL.md', 'reason': 'company_reference'},
+        ])
+        self.write(skill / 'z-not-needed', 'Text')
+        with patch.object(scanner, '_open_regular', wraps=scanner._open_regular) as open_regular:
+            self.assertTrue(scanner._has_company_reference(skill))
+        self.assertEqual([call.args[0] for call in open_regular.call_args_list], [document])
 
     def test_inventory_rules_only_accept_files_and_aliases_to_files(self):
         cursor = self.home / '.cursor'
@@ -251,6 +309,36 @@ class CapabilitySyncTests(unittest.TestCase):
         inventory = scanner.scan_local_inventory(self.home, data_dir=self.data_dir)
         self.assertEqual({row['path'] for row in inventory['rules']}, {str(rule), str(gemini)})
         self.assertTrue(next(row['is_symlink'] for row in inventory['rules'] if row['path'] == str(gemini)))
+
+    def test_duplicate_scan_hashes_only_distinct_copies_in_duplicate_groups(self):
+        original = self.skill('agents', 'duplicate')
+        second = self.skill('codex', 'duplicate')
+        single = self.skill('agents', 'single')
+        for name, source in (('duplicate', original), ('single', single)):
+            alias = self.home / '.claude/skills' / name
+            alias.parent.mkdir(parents=True, exist_ok=True)
+            alias.symlink_to(source)
+        with patch.object(scanner, 'normalize_tree_hash', wraps=scanner.normalize_tree_hash) as digest:
+            fast = scanner.scan_duplicate_skills(self.home, data_dir=self.data_dir, include_hashes=False)
+            digest.assert_not_called()
+            full = scanner.scan_duplicate_skills(self.home, data_dir=self.data_dir)
+            self.assertEqual([call.args[0] for call in digest.call_args_list], [original, second])
+        self.assertEqual([(row['name'], row['physical_count']) for row in fast],
+                         [(row['name'], row['physical_count']) for row in full])
+        self.assertEqual([row['identical'] for row in fast], [None])
+        self.assertEqual([row['identical'] for row in full], [True])
+
+    def test_inventory_reuses_skill_hash_across_host_aliases(self):
+        original = self.skill('agents', 'shared')
+        for host in ('codex', 'claude'):
+            alias = self.home / models.HOST_SKILL_DIRS[host] / 'shared'
+            alias.parent.mkdir(parents=True)
+            alias.symlink_to(original)
+        with patch.object(scanner, 'normalize_tree_hash', wraps=scanner.normalize_tree_hash) as digest:
+            inventory = scanner.scan_local_inventory(self.home, data_dir=self.data_dir)
+        digest.assert_called_once_with(original)
+        self.assertEqual(len(inventory['skills']), 3)
+        self.assertEqual(len({row['tree_hash'] for row in inventory['skills']}), 1)
 
     def test_inventory_recognizes_managed_links_to_a_canonical_checkout(self):
         canonical = self.write(self.repos / 'company/skills/synced/SKILL.md', '# Managed').parent

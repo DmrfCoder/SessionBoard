@@ -812,6 +812,20 @@ def decide(method, target, content_type=None, body_length=0, **capabilities):
 
 
 S = '/api/sessions/' + SID
+CAPABILITY_SYNC_WRITES = (
+    ('PUT', '/api/capability-sync/config', 64 * 1024),
+    ('POST', '/api/capability-sync/repos/probe', 64 * 1024),
+    ('POST', '/api/capability-sync/inventory/scan', 64 * 1024),
+    ('POST', '/api/capability-sync/initialize', 512 * 1024),
+    ('POST', '/api/capability-sync/sync', 64 * 1024),
+    ('POST', '/api/capability-sync/dedup', 64 * 1024),
+    ('POST', '/api/capability-sync/skills/create', 512 * 1024),
+    ('POST', '/api/capability-sync/quarantine/resolve', 64 * 1024),
+    ('POST', '/api/capability-sync/conflicts/resolve', 64 * 1024),
+    ('POST', '/api/capability-sync/cli/align', 64 * 1024),
+    ('POST', '/api/capability-sync/rollback', 64 * 1024),
+    ('POST', '/api/capability-sync/uninstall', 64 * 1024),
+)
 
 
 @requires_deps
@@ -840,14 +854,17 @@ class WhitelistTest(unittest.TestCase):
             with self.subTest(target=target):
                 self.assertEqual(decide('GET', f'{base}/{target}'), 400)
 
-    def test_capability_sync_writes_not_forwarded(self):
-        base = '/api/capability-sync'
-        self.assertEqual(decide('PUT', f'{base}/config', 'application/json', 2), 403)
-        for endpoint in ('repos/probe', 'inventory/scan', 'initialize', 'sync', 'dedup',
-                         'skills/create', 'quarantine/resolve', 'conflicts/resolve',
-                         'cli/align', 'rollback', 'uninstall'):
-            with self.subTest(endpoint=endpoint):
-                self.assertEqual(decide('POST', f'{base}/{endpoint}', 'application/json', 2), 403)
+    def test_capability_sync_writes_only_forwarded_for_owner(self):
+        guest_routes = {mode: routes.share_routes_for(SID, mode) for mode in ('view', 'chat')}
+        for method, target, max_body in CAPABILITY_SYNC_WRITES:
+            with self.subTest(target=target):
+                self.assertOnly(method, target, 'application/json', max_body)
+                self.assertEqual(decide(method, target, 'text/plain', 2), 415)
+                self.assertEqual(decide(method, target, body_length=2), 415)
+                self.assertEqual(decide(method, target, 'application/json', max_body + 1), 413)
+                self.assertNoQuery(method, target, 'application/json', 2)
+                for mode, table in guest_routes.items():
+                    self.assertIsNone(routes.find_route(method, target, table), mode)
 
     def test_row_get_summary(self):
         self.assertOnly('GET', '/api/summary')
@@ -1266,6 +1283,8 @@ class WhitelistTest(unittest.TestCase):
             ('GET', '/api/capability-sync/devices', (), None, 0, None),
             ('GET', '/api/capability-sync/assets', (), None, 0, None),
             ('GET', '/api/capability-sync/history', ('limit', 'scope'), None, 0, None),
+            *((method, target, (), j, max_body, None)
+              for method, target, max_body in CAPABILITY_SYNC_WRITES),
             ('GET', '/api/schedules', ('job_kind', 'root_run_id', 'session_id', 'status'), None, 0, None),
             ('GET', '/api/schedules/runs', ('limit',), None, 0, None),
             ('GET', sched, ('include_script', 'limit'), None, 0, None),

@@ -15242,7 +15242,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     global_rules_enabled: "全局规则同步"
   };
   var UNAVAILABLE = "未接入 / 不可见";
-  var READ_ONLY = "远程只读。请在对应电脑本机执行操作。";
+  var REMOTE_NOTICE = "当前正在远程管理该电脑的能力同步，以下配置、扫描与去重均作用于目标电脑。";
   var KINDS = { skill: "Skill", plugin: "宿主插件", cli: "CLI 配方", rule: "全局规则" };
   var GROUPS = { skills: "skill", plugins: "plugin", clis: "cli", rules: "rule" };
   var QUARANTINE_REASONS = {
@@ -15529,7 +15529,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       node("div", { className: "cap-sync-packs" }, ...packs),
       card("多电脑同步矩阵", matrix, drawer),
       ...!ui.readonly && state.host_reload_boundary ? [card(
-        "本机宿主生效边界",
+        "当前电脑宿主生效边界",
         ...boundaryLines(state.host_reload_boundary).map((line) => p(line))
       )] : []
     );
@@ -15740,7 +15740,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       }), "sr-only"));
     };
     const wizard = card(
-      "扫描本机能力并初始化分仓",
+      "扫描当前电脑能力并初始化分仓",
       command("扫描并预览分仓", "inventory/scan", {}),
       preview ? node(
         "div",
@@ -15803,23 +15803,58 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
 
   // web/src/capability-sync/index.js
   var API = "/api/capability-sync";
-  async function requestCapabilitySync(net2, route, { data, signal } = {}) {
+  var LONG_OPERATIONS = /* @__PURE__ */ new Set([
+    "repos/probe",
+    "inventory/scan",
+    "initialize",
+    "sync",
+    "dedup",
+    "cli/align",
+    "rollback",
+    "uninstall"
+  ]);
+  async function requestCapabilitySync(net2, route, { data, signal, timeoutMs } = {}) {
     const method = data === void 0 ? "GET" : route === "config" ? "PUT" : "POST";
-    const options = { method, cache: "no-store", signal };
-    if (data !== void 0) {
-      options.headers = { "Content-Type": "application/json" };
-      options.body = JSON.stringify(data);
+    const reading = method === "GET";
+    timeoutMs ?? (timeoutMs = reading ? net2.transport?.name === "relay" ? 25e3 : 15e3 : LONG_OPERATIONS.has(route) ? 9e4 : 3e4);
+    const controller = new AbortController();
+    const signals = new Set([signal, reading ? net2.settingsSignal : null].filter(Boolean));
+    const abort = () => controller.abort(new DOMException("请求已取消", "AbortError"));
+    for (const source of signals) {
+      if (source.aborted) abort();
+      else source.addEventListener("abort", abort, { once: true });
     }
-    const response = await net2.request(`${API}/${route}`, options);
-    const result = await response.json().catch(() => null);
-    const diagnostic = result?.probe || result;
-    if (route === "repos/probe" && response.status < 500 && typeof diagnostic?.pull_ok === "boolean") {
-      return diagnostic;
+    const timer = setTimeout(() => controller.abort(new Error(reading ? "能力同步状态读取超时，请点击重试" : "能力同步操作超时，请刷新查看最新状态")), timeoutMs);
+    let rejectAbort;
+    const aborted = new Promise((_, reject) => {
+      rejectAbort = () => reject(controller.signal.reason);
+    });
+    controller.signal.addEventListener("abort", rejectAbort, { once: true });
+    const request = async () => {
+      const options = { method, cache: "no-store", signal: controller.signal };
+      if (data !== void 0) {
+        options.headers = { "Content-Type": "application/json" };
+        options.body = JSON.stringify(data);
+      }
+      const response = await net2.request(`${API}/${route}`, options);
+      const result = await response.json().catch(() => null);
+      const diagnostic = result?.probe || result;
+      if (route === "repos/probe" && response.status < 500 && typeof diagnostic?.pull_ok === "boolean") {
+        return diagnostic;
+      }
+      if (!response.ok || !result || result.ok === false) {
+        throw new Error(result?.message || result?.error || `能力同步请求失败（${response.status}）`);
+      }
+      return result;
+    };
+    try {
+      if (controller.signal.aborted) throw controller.signal.reason;
+      return await Promise.race([aborted, request()]);
+    } finally {
+      clearTimeout(timer);
+      controller.signal.removeEventListener("abort", rejectAbort);
+      for (const source of signals) source.removeEventListener("abort", abort);
     }
-    if (!response.ok || !result || result.ok === false) {
-      throw new Error(result?.message || result?.error || `能力同步请求失败（${response.status}）`);
-    }
-    return result;
   }
   function editableConfig(config) {
     return {
@@ -15950,7 +15985,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
             type: "button",
             className: "cn-btn cn-btn-danger",
             text: "确认执行",
-            disabled: origin.remote || Boolean(mutation),
+            disabled: Boolean(mutation),
             on: { click: () => {
               if (confirmation !== pending) return;
               confirmation = null;
@@ -15963,7 +15998,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const view = status ? renderCapabilitySync(tab, status, {
         document: doc2,
         i18n: i18n2,
-        readonly: origin.remote,
+        readonly: false,
         busy: Boolean(mutation || load),
         configDraft: configDraft || editableConfig(status.config),
         skill,
@@ -15986,18 +16021,19 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         },
         action: (route, data) => act(origin, route, data),
         confirm(message, route, data) {
-          if (!belongs(origin) || origin.remote || mutation || load) return;
+          if (!belongs(origin) || mutation || load) return;
           confirmation = { message, route, data };
           render();
         }
       }) : node("p", { className: "cap-sync-muted", text: load ? "正在加载同步状态…" : "暂无同步状态" });
       if (origin.remote) {
-        body.replaceChildren(node("p", { className: "cap-sync-readonly", text: t("readOnly", READ_ONLY) }), view);
+        body.replaceChildren(node("p", { className: "cap-sync-readonly", text: t("remoteNotice", REMOTE_NOTICE) }), view);
       } else {
         body.replaceChildren(view);
       }
     }
-    async function refresh() {
+    async function refresh({ background = false } = {}) {
+      if (background && (load || mutation)) return;
       const origin = currentContext();
       if (!origin || mutation) return;
       load?.abort();
@@ -16023,7 +16059,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       }
     }
     async function act(origin, route, data) {
-      if (!belongs(origin) || origin.remote || mutation || load) return;
+      if (!belongs(origin) || mutation || load) return;
       if (route === "config") {
         const invalid = SCOPES.some((scope) => {
           const repo = data.repos[scope];
@@ -16183,14 +16219,14 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         "section",
         { className: "cap-sync-card" },
         node("h3", { text: t("title", "能力同步") }),
-        remote() ? node("p", { className: "cap-sync-readonly", text: READ_ONLY }) : null,
+        remote() ? node("p", { className: "cap-sync-readonly", text: REMOTE_NOTICE }) : null,
         node(
           "label",
           { className: "cap-sync-check" },
           node("input", {
             type: "checkbox",
             checked: status?.config?.enabled,
-            disabled: remote() || Boolean(pending) || !status,
+            disabled: Boolean(pending) || !status,
             on: { change: (event) => toggle(event.target.checked) }
           }),
           node("span", { text: "启用能力同步" })
@@ -16205,7 +16241,13 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
             node("span", { text: !status ? "待加载" : visibleRepo(repo) ? typeof version === "string" ? version.slice(0, 12) : "已接入" : UNAVAILABLE })
           );
         }),
-        node("p", { attrs: { role: "status" }, text: message || (pending ? "正在读取同步状态…" : "") }),
+        node("p", { attrs: { role: "status" }, text: message || (pending && !status ? "正在读取同步状态…" : "") }),
+        !status && !pending && message ? node("button", {
+          type: "button",
+          className: "cn-btn cn-btn-secondary",
+          text: "重新加载",
+          on: { click: () => refresh() }
+        }) : null,
         node("button", {
           type: "button",
           className: "cn-btn cn-btn-secondary",
@@ -16216,7 +16258,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         })
       ));
     }
-    async function refresh() {
+    async function refresh({ background = false } = {}) {
+      if (background && transport === net2.transport && pending) return;
       pending?.abort();
       pending = null;
       if (!root || isGuest2()) {
@@ -16257,9 +16300,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       }
     }
     async function toggle(enabled) {
-      if (!root || isGuest2() || remote() || pending || !status || transport !== net2.transport) return;
+      if (!root || isGuest2() || pending || !status || transport !== net2.transport) return;
       const saved = await run("config", { enabled });
-      if (saved && root && transport === net2.transport && !isGuest2() && !remote()) {
+      if (saved && root && transport === net2.transport && !isGuest2()) {
         await capabilitySync2.refresh();
       }
     }
@@ -21631,7 +21674,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       );
       const remoteBanner = isRemoteMode ? noticeBox(
         doc2,
-        "当前为远程连接，宿主插件与数据清理请在电脑端设置；多 Agent 编队、飞书通知与会话权限可直接在此配置。",
+        "当前为远程连接，宿主插件与数据清理请在电脑端设置；多 Agent 编队、飞书通知、能力同步与会话权限可直接在此配置。",
         "info"
       ) : null;
       const dialog = el(
