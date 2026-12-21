@@ -372,6 +372,7 @@ async function syncBackgroundComputer(compId){
   try{
     const data=await fetchBackgroundJson(transport,'/api/sessions',controller?.signal,current);
     if(!Array.isArray(data?.sessions)||!current())return;
+    if(typeof syncRunningRecentFinishedFor==='function')syncRunningRecentFinishedFor(compId,data.sessions);
     const previous=computerSnapshots.get(compId)||persistedComputerSnapshot(compId);
     const metrics=summarizeTaskMetrics(data.sessions);
     entry.dirty=entry.again||entry.eventTimer!==null;
@@ -513,6 +514,7 @@ function handleComputerSwitched(detail){
     if(!tasksOwnerComputerId||tasksOwnerComputerId===prevId)saveComputerNodeCaches(prevId);
     captureComputerSnapshot(prevId);
   }
+  if(typeof activateRunningTracker==='function')activateRunningTracker(nextId);
   computerSwitchGen++;
   const epoch=currentComputerEpoch();
 

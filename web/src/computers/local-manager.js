@@ -487,16 +487,22 @@ export function createLocalComputerManager({
         peerUpdatesDuringRefresh.set(payload.id, {...peerUpdatesDuringRefresh.get(payload.id), ...patch});
       }
       const peer = findById(payload.id);
+      const wasConnected = peer?.state === 'connected';
+      const prevRev = peer?.mirrorRev;
+      const prevEventToken = peer?.eventToken;
       const wasLive = peer?.state === 'connected' && peer.mirrorLive === true;
       if (peer) {
         Object.assign(peer, patch);
         notify();
       }
       const connected = payload.state === 'connected';
+      const revChanged = prevRev != null && payload.mirrorRev != null && payload.mirrorRev !== prevRev;
+      const tokenChanged = prevEventToken != null && payload.eventToken != null && payload.eventToken !== prevEventToken;
+      const becameConnected = Boolean(peer) && !wasConnected && connected;
       const live = connected && payload.mirrorLive === true;
       if ((!peer && connected || peer && payload.state === 'removed') && !peersInFlight) refreshPeers();
       if (live !== wasLive) dispatchEvent({id: payload.id, source: 'status', live, connected});
-      const initial = !seenPeers.has(payload.id);
+      const initial = !seenPeers.has(payload.id) && !revChanged && !tokenChanged && !becameConnected;
       if (payload.state === 'removed') seenPeers.delete(payload.id);
       else seenPeers.add(payload.id);
       dispatchEvent({
