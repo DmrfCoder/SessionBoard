@@ -372,6 +372,42 @@ def record_followup_request(
 
 # ------------------------------------------------------------------ runtime_kv
 
+VIEWED_MARKER_KV_PREFIX = 'viewed_marker:'
+
+
+def load_viewed_markers(data_dir=None, *, extra_sources=None):
+    base = resolve_data_dir(data_dir)
+    if not _prepare_read(base, extra_sources=extra_sources):
+        return {}
+    with open_db(base, readonly=True) as conn:
+        rows = conn.execute('SELECT key, value_json FROM runtime_kv WHERE key GLOB ?',
+                            (VIEWED_MARKER_KV_PREFIX + '*',)).fetchall()
+    markers = {}
+    for row in rows:
+        sid = row['key'][len(VIEWED_MARKER_KV_PREFIX):]
+        try:
+            value = json.loads(row['value_json'])
+        except ValueError:
+            continue
+        if sid and _is_finite_number(value) and value > 0:
+            markers[sid] = float(value)
+    return markers
+
+
+def save_viewed_marker(data_dir, session_id, viewed_at, *, extra_sources=None):
+    value = float(viewed_at)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError('invalid viewed timestamp')
+    base = resolve_data_dir(data_dir)
+    ensure_migrated(base, extra_sources=extra_sources)
+    key = VIEWED_MARKER_KV_PREFIX + session_id
+    with open_db(base, readonly=False) as conn, write_transaction(conn):
+        previous = _read_kv(conn, key, 0)
+        if _is_finite_number(previous) and previous >= value:
+            return float(previous)
+        _upsert_kv(conn, key, value)
+    return value
+
 
 def get_kv(data_dir, key, default=None, *, extra_sources=None):
     base = resolve_data_dir(data_dir)

@@ -1179,6 +1179,8 @@ class AdminHandlers:
                                 cleared_tables[tbl] = int(cur.rowcount or 0)
                         if 'runtime_kv' in existing_tables:
                             conn.execute("DELETE FROM runtime_kv WHERE key = 'observation_boundary'")
+                            conn.execute('DELETE FROM runtime_kv WHERE key GLOB ?',
+                                         (storage.VIEWED_MARKER_KV_PREFIX + '*',))
         except Exception as exc:
             self.send_json(503, {'ok': False, 'error': 'clear_failed', 'message': _scrub_error(exc, 240)})
             return
@@ -1210,6 +1212,7 @@ class AdminHandlers:
                     'transcripts',
                     'followups',
                     'read_markers',
+                    'viewed_markers',
                     'archived_sessions',
                     'followup_requests',
                     'excluded_sessions',

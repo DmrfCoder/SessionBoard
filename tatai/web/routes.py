@@ -109,6 +109,7 @@ SCHEDULE_ACTION_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})/(dele
 SCHEDULE_CANCEL_PATH_RE = re.compile(r'/api/schedules/runs/(srun_[0-9a-f]{16})/cancel')
 QUESTIONS_PATH_RE = re.compile('^/api/sessions/([0-9a-f-]{36})/questions$')
 READ_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/read$')
+VIEWED_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/viewed$')
 ARCHIVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive$')
 PIN_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/pin$')
 TITLE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/title$')
@@ -670,6 +671,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         custom_titles = dict(_board_dict(board_state, 'custom_titles'))
         session_topics = dict(_board_dict(board_state, 'session_topics'))
         read_markers = dict(_board_dict(board_state, 'read_markers'))
+        viewed_markers = dict(_board_dict(board_state, 'viewed_markers'))
         followups = {sid: dict(row) for sid, row in _board_dict(board_state, 'followups').items()
                      if isinstance(row, dict)}
         rollout_paths = dict(_board_dict(board_state, 'rollout_paths'))
@@ -787,6 +789,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                 worker_key = (worker_stamp, tuple((row_revs.get(wsid), worker) for wsid, worker in workers))
             return (
                 revision, custom_titles.get(sid), session_topics.get(sid), pinned_map.get(sid), read_markers.get(sid, 0),
+                viewed_markers.get(sid, 0),
                 archived_sessions.get(sid), (readonly.get(sid) or {}).get('main_readonly') is True,
                 continuations_map.get(sid),
                 (antigravity_transcripts.get(sid) if provider == 'antigravity' else
@@ -1031,7 +1034,11 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         task['unread'] = worktree.business_session_unread(
             task, read_markers.get(sid, 0), watch_armed_at=active_watch_armed.get(sid),
         )
-        for key in ('app_unread', '_conflict_business_activity', '_conflict_alert_unread', '_deploy_terminal_notice_unread'):
+        task['unread_viewed'] = worktree.business_session_unread_viewed(
+            task, viewed_markers.get(sid, 0), unread=task['unread'],
+        )
+        for key in ('app_unread', '_conflict_business_activity', '_conflict_alert_unread',
+                    '_conflict_alert_at', '_deploy_terminal_notice_unread'):
             task.pop(key, None)
         task['board_archived'] = board_archived(task, archived_sessions.get(sid))
     if row_cache is not None:
@@ -1160,7 +1167,7 @@ def _session_list_memory(server, child_ids=()):
         extra_state = {name: dict(_board_dict(state, name)) for name in (
             'pinned_sessions', 'claude_stop_requests', 'antigravity_stop_requests',
             'pending_cli_followups', 'rollout_paths', 'claude_transcripts', 'antigravity_transcripts',
-            'custom_titles', 'session_topics', 'read_markers', 'archived_sessions',
+            'custom_titles', 'session_topics', 'read_markers', 'viewed_markers', 'archived_sessions',
         )}
         _, deploy_results, _ = worktree._main_deploy_state(server)
         deploy_results = dict(deploy_results)
@@ -2457,6 +2464,21 @@ def post_read(self, path, match):
     self.send_json(200 if known else 404, {'ok': True} if known else {'error': 'task not observed'})
 
 
+def post_viewed(self, path, match):
+    sid = match.group(1)
+    try:
+        if not isinstance(self.read_browser_json(1024), dict):
+            raise ValueError('expected object')
+        known = self.server.mark_viewed(sid) or worktree_integrator.mark_viewed(self.server, sid)
+    except PermissionError:
+        self.send_json(403, {'error': 'origin'})
+        return
+    except (OSError, ValueError, TypeError):
+        self.send_json(400, {'error': 'invalid request'})
+        return
+    self.send_json(200 if known else 404, {'ok': True} if known else {'error': 'task not observed'})
+
+
 def post_archive(self, path, match):
     self.handle_archive(match.group(1))
 
@@ -2933,6 +2955,7 @@ POST_ROUTES = [
     (lambda path: APPROVAL_PATH_RE.fullmatch(path), post_approval),
     (lambda path: QUESTIONS_PATH_RE.fullmatch(path), post_questions),
     (lambda path: READ_PATH_RE.fullmatch(path), post_read),
+    (lambda path: VIEWED_PATH_RE.fullmatch(path), post_viewed),
     (lambda path: ARCHIVE_PATH_RE.fullmatch(path), post_archive),
     (lambda path: PIN_PATH_RE.fullmatch(path), post_pin),
     (lambda path: TITLE_PATH_RE.fullmatch(path), post_title),

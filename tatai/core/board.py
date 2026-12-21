@@ -741,7 +741,7 @@ class _EventSessionMap(dict):
 
 
 _EVENT_SESSION_MAPS = (
-    'rollout_paths', 'claude_transcripts', 'antigravity_transcripts', 'read_markers',
+    'rollout_paths', 'claude_transcripts', 'antigravity_transcripts', 'read_markers', 'viewed_markers',
     'archived_sessions', 'custom_titles', 'session_topics', 'followups', 'claude_stop_requests', 'antigravity_stop_requests',
 )
 
@@ -925,6 +925,10 @@ class Board(ThreadingHTTPServer):
             self.read_markers = markers if isinstance(markers, dict) else {}
         except (OSError, ValueError):
             self.read_markers = {}
+        try:
+            self.viewed_markers = storage.load_viewed_markers(paths.DATA_DIR)
+        except (OSError, ValueError):
+            self.viewed_markers = {}
         try:
             ar_dir, ar_extra = _state_target('archived_sessions', paths.ARCHIVED_FILE, _INITIAL_ARCHIVED_FILE)
             archived = storage.load_archived_sessions(ar_dir, extra_sources=ar_extra)
@@ -1569,6 +1573,25 @@ class Board(ThreadingHTTPServer):
                 task['app_unread'] = False
         if cleared:
             persist_observed(self)
+        self.bump_event_seq()
+        return True
+
+    def mark_viewed(self, session_id):
+        from tatai.web.handlers.worktree import viewed_target_activity_at
+
+        return self._save_viewed_activity(session_id, viewed_target_activity_at(self, session_id))
+
+    def _save_viewed_activity(self, session_id, activity_at):
+        if activity_at is None:
+            return False
+        with self.lock:
+            if activity_at <= self.viewed_markers.get(session_id, 0):
+                return True
+        persisted = storage.save_viewed_marker(paths.DATA_DIR, session_id, activity_at)
+        with self.lock:
+            if persisted <= self.viewed_markers.get(session_id, 0):
+                return True
+            self.viewed_markers[session_id] = persisted
         self.bump_event_seq()
         return True
 

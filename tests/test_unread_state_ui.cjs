@@ -80,6 +80,7 @@ function createBoardHarness({
   const docListeners = {};
   const winListeners = {};
   const readPosts = [];
+  const viewedPosts = [];
   const messageGets = [];
   const renderListCalls = [];
 
@@ -206,6 +207,9 @@ function createBoardHarness({
       if (method === 'POST' && /\/api\/sessions\/[^/]+\/read$/.test(url)) {
         readPosts.push(url);
       }
+      if (method === 'POST' && /\/api\/sessions\/[^/]+\/viewed$/.test(url)) {
+        viewedPosts.push({url, body: options.body});
+      }
       if (method === 'GET' && /\/api\/sessions\/[^/]+\/messages/.test(url)) {
         messageGets.push(url);
       }
@@ -229,7 +233,7 @@ function createBoardHarness({
   scope.renderConversation = () => { scope.conversationRenders++; };
   scope.messageCache = scope.createMessageCache(null, 30);
 
-  return {scope, getEl, docListeners, winListeners, readPosts, messageGets, renderListCalls};
+  return {scope, getEl, docListeners, winListeners, readPosts, viewedPosts, messageGets, renderListCalls};
 }
 
 const SID_A = '11111111-1111-4111-8111-111111111111';
@@ -374,7 +378,7 @@ test('opening a prefetched session preserves unread through an unchanged message
           : {messages: sampleMsgs, revision: 5, stamp: '100:completed'};
         return {ok: true, status: 200, text: async () => JSON.stringify(body)};
       }
-      if (options.method === 'POST' && url === `/api/sessions/${SID_A}/read`) {
+      if (options.method === 'POST' && url === `/api/sessions/${SID_A}/viewed`) {
         return {ok: true, status: 200, text: async () => '{"ok":true}'};
       }
       throw new Error(`Unexpected fetch: ${url}`);
@@ -392,6 +396,8 @@ test('opening a prefetched session preserves unread through an unchanged message
   await tick();
 
   assert.deepEqual(h.readPosts, []);
+  assert.deepEqual(h.viewedPosts, [{url: `/api/sessions/${SID_A}/viewed`, body: '{}'}]);
+  assert.equal(h.scope.tasks[0].unread_viewed, true);
   assert.equal(h.scope.tasks[0].unread, true);
   assert.equal(h.scope.pendingRead, false);
 });
@@ -528,6 +534,8 @@ test('opening a deep link preserves unread when messages arrive before the list'
   assert.deepEqual(h.readPosts, []);
   assert.equal(h.scope.pendingRead, false);
   assert.equal(h.scope.tasks[0].unread, true);
+  assert.equal(Boolean(h.scope.tasks[0].unread_viewed), false);
+  assert.deepEqual(h.viewedPosts, []);
 });
 
 test('desktop auto-selection on refresh preserves unread', async () => {
@@ -557,6 +565,8 @@ test('desktop auto-selection on refresh preserves unread', async () => {
   assert.equal(h.scope.selected, SID_A);
   assert.deepEqual(h.readPosts, []);
   assert.equal(h.scope.tasks[0].unread, true);
+  assert.equal(Boolean(h.scope.tasks[0].unread_viewed), false);
+  assert.deepEqual(h.viewedPosts, []);
 });
 
 test('the status filter survives reload and valid choices take precedence over the legacy archive flag', () => {
@@ -651,6 +661,17 @@ test('守望中的普通回复保留未读标识和手动已读入口，已读�
   assert.equal(ctx.visibleTasks().length, 1);
 
   ctx.selected = SID_A;
+  ctx.shownRevision = 5;
+  task.content_stamp = ctx.shownStamp = 'watch-reply';
+  ctx.navigateToTask(SID_A);
+  await tick();
+  assert.equal(ctx.visibleRunningRecentFinished().length, 1);
+  const viewedRow = ctx.listRow(task,{inRecentFinished:true});
+  assert.equal(viewedRow.querySelector('.unread-dot'), null);
+  assert.equal(viewedRow.querySelector('.task').className, 'task selected');
+  assert.ok(viewedRow.querySelector('.mark-read'));
+  assert.equal(task.unread, true);
+  assert.equal(h.viewedPosts.length, 1);
   const button = mountDetailReadButton(h);
   assert.equal(button.hidden, false);
   assert.deepEqual(h.readPosts, []);
@@ -662,6 +683,84 @@ test('守望中的普通回复保留未读标识和手动已读入口，已读�
   const [runningRow] = ctx.visibleTasks().map(session => ctx.listRow(session));
   assert.equal(runningRow.querySelector('.async-watch-tag').textContent, '守望中');
   assert.equal(runningRow.querySelector('.unread-dot'), null);
+});
+
+test('refresh and cached list retain the viewed dot state, then a new reply restores the dot', async () => {
+  let server = {session_id: SID_A, status: 'completed', unread: true, unread_viewed: false, content_stamp: 's1'};
+  let completeView;
+  const h = createBoardHarness({
+    initialTasks: [{...server}],
+    fetchHandler: async (url) => {
+      if (url.endsWith('/viewed')) return new Promise(resolve => { completeView = resolve; });
+      if (url === '/api/sessions') return {ok: true, text: async () => JSON.stringify({sessions: [server]})};
+      return {ok: true, text: async () => JSON.stringify({messages: [], revision: 1, stamp: server.content_stamp})};
+    },
+  });
+  const ctx = h.scope;
+  const storage = new Map();
+  ctx.boardSnapshotCache = ctx.createBoardSnapshotCache({
+    getItem: key => storage.get(key),
+    setItem: (key,value) => storage.set(key,value),
+  });
+  ctx.select(SID_A);
+  await ctx.messagesBusy;
+  assert.equal(ctx.tasks[0].unread_viewed, false);
+  assert.deepEqual(h.viewedPosts, []);
+  ctx.navigateToTask(SID_A);
+  assert.equal(ctx.tasks[0].unread_viewed, true);
+  assert.equal(ctx.boardSnapshotCache.load('').tasks[0].unread_viewed, true);
+
+  await ctx.refreshOnce();
+  assert.equal(ctx.tasks[0].unread_viewed, true, 'stale list did not bring the dot back');
+  server = {...server, unread_viewed: true};
+  completeView({ok: true, status: 200});
+  await ctx.refreshOnce();
+  assert.equal(ctx.tasks[0].unread, true);
+  assert.equal(ctx.tasks[0].unread_viewed, true);
+
+  server = {...server, content_stamp: 's2', unread_viewed: false};
+  await ctx.refreshOnce();
+  assert.equal(ctx.tasks[0].unread, true);
+  assert.equal(ctx.tasks[0].unread_viewed, false);
+  assert.deepEqual(h.readPosts, []);
+});
+
+test('a legacy peer can reject viewed without restoring the dot or marking the session read', async () => {
+  const task = {session_id: SID_A, status: 'completed', unread: true, content_stamp: 'legacy'};
+  const h = createBoardHarness({initialTasks: [{...task}], fetchHandler: async (url) => {
+    if (url.endsWith('/viewed')) return {ok: false, status: 404};
+    return {ok: true, text: async () => JSON.stringify({messages: [], revision: 1, stamp: 'legacy'})};
+  }});
+  const ctx = h.scope;
+  const notices = [];
+  ctx.reportSessionMutationError = (message) => notices.push(message);
+  ctx.navigateToTask(SID_A);
+  await tick();
+  ctx.tasks = ctx.applyMarkedReadStamps([{...task}], undefined, true, Date.now()+10000);
+  assert.equal(ctx.tasks[0].unread, true);
+  assert.equal(ctx.tasks[0].unread_viewed, true);
+  assert.equal(ctx.applyMarkedReadStamps([{...task,content_stamp:'new'}])[0].unread_viewed, undefined);
+  assert.equal(h.viewedPosts.length, 1);
+  assert.deepEqual(h.readPosts, []);
+  assert.deepEqual(notices, []);
+});
+
+test('全部已读同时清除已看过和未看过的刚完成会话', async () => {
+  const h = createBoardHarness({
+    initialTasks: [
+      {session_id: SID_A, status:'completed', unread:true, unread_viewed:true},
+      {session_id: SID_B, status:'completed', unread:true, unread_viewed:false},
+    ],
+  });
+  const ctx = h.scope;
+  vm.runInContext(legacy('task-row.js', 'task-list.js'), ctx);
+  ctx.renderList = () => {};
+  ctx.setStatusFilter('running');
+  assert.equal(ctx.visibleRunningRecentFinished().length, 2);
+  await ctx.clearRunningRecentFinished(makeEl());
+  assert.deepEqual(h.readPosts, [`/api/sessions/${SID_A}/read`, `/api/sessions/${SID_B}/read`]);
+  assert.equal(ctx.visibleRunningRecentFinished().length, 0);
+  assert.equal(ctx.tasks[0].unread_viewed, false);
 });
 
 test('the detail button follows unread, request progress and rollback, and only its click sends a read', async () => {
@@ -920,9 +1019,15 @@ test('cross-tab reads update the hidden list and badge locally while visible tab
   tabB.syncScopedSessionReads();
 
   tabB.syncActiveComputerMetrics();
+  await tabA.markViewed(SID_A);
+  assert.equal(tabBTasks[0].unread_viewed, true);
+  assert.equal(tabBTasks[0].unread, true);
+  assert.deepEqual(tabBBadges, [1]);
+  assert.equal(tabBRendered, 1);
+  assert.deepEqual(tabBTimers, []);
   assert.equal(await tabA.markRead(SID_A), true);
   assert.equal(tabBTasks[0].unread, false);
-  assert.equal(tabBRendered, 1);
+  assert.equal(tabBRendered, 2);
   assert.deepEqual(tabBBadges, [1, 0]);
   assert.equal(tabBRefreshed, 0);
   assert.deepEqual(tabBTimers, []);
@@ -930,14 +1035,14 @@ test('cross-tab reads update the hidden list and badge locally while visible tab
   tabBTasks.push({session_id: SID_B, unread: true, content_stamp: 's2'});
   tabA.broadcastSessionRead(SID_B, 's2');
   assert.equal(tabBTasks[1].unread, false);
-  assert.equal(tabBRendered, 2);
+  assert.equal(tabBRendered, 3);
   assert.equal(tabBRefreshed, 0);
 
   tabBTasks[1].unread = true;
   tabB.document.visibilityState = 'visible';
   tabA.broadcastSessionRead(SID_B, 's2');
   assert.equal(tabBTasks[1].unread, false);
-  assert.equal(tabBRendered, 3);
+  assert.equal(tabBRendered, 4);
   assert.deepEqual(tabBTimers.map(({ms}) => ms), [120]);
   await tabBTimers[0].fn();
   assert.equal(tabBRefreshed, 1);

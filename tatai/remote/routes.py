@@ -284,6 +284,7 @@ ROUTES = (
     Route('POST', S + '/interrupt', body=JSON, max_body=1 * KIB),
     Route('POST', S + '/confirmation/resolve', body=JSON, max_body=1 * KIB),
     Route('POST', S + '/read', body=JSON, max_body=1 * KIB),
+    Route('POST', S + '/viewed', body=JSON, max_body=1 * KIB, note='标记未读会话已点开以消除圆点'),
     Route('POST', S + '/archive', body=JSON, max_body=1 * KIB),
     Route('POST', S + '/pin', body=JSON, max_body=1 * KIB, note='置顶或取消置顶会话'),
     Route('POST', S + '/title', body=JSON, max_body=1 * KIB, note='自定义或恢复会话标题'),

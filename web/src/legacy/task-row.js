@@ -216,10 +216,14 @@ function taskRowError(task){
   return task.last_error;
 }
 
+function hasUnreadDot(task){
+  return Boolean(task?.unread&&!task.unread_viewed)
+}
+
 function statusIcon(task){
   const icon=document.createElement('i');
   const needsAction=!!(teamGateNeedsRuling(task)||task.needs_approval||Number(task.pending_approvals)>0||task.awaiting||Boolean(task.pending_questions?.length)||(task.status==='running'&&task.needs_input));
-  const state=needsAction?'approval':task.status_pending?'pending':task.status==='running'||task.status==='launching'||task.is_draft_creating?'running':task.unread?'done-unread':'done';
+  const state=needsAction?'approval':task.status_pending?'pending':task.status==='running'||task.status==='launching'||task.is_draft_creating?'running':hasUnreadDot(task)?'done-unread':'done';
   icon.className='status-icon '+state;
   icon.setAttribute('aria-hidden','true');
   if(state.startsWith('done'))icon.innerHTML='<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M4.6 8.3l2.2 2.2 4.6-4.8" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -287,7 +291,7 @@ function taskRow(task,searchHit,searchQuery){
   const pendingApprovals=Number(task.pending_approvals||0);
   const needsAction=!!(teamGateNeedsRuling(task)||task.needs_approval||pendingApprovals>0||task.awaiting||Boolean(task.pending_questions?.length)||(task.status==='running'&&task.needs_input));
   const a=document.createElement('a');
-  a.className='task'+(active?' selected':'')+(task.unread?' unread':'')+(task.board_archived?' archived':'');
+  a.className='task'+(active?' selected':'')+(hasUnreadDot(task)?' unread':'')+(task.board_archived?' archived':'');
   a.href=creating
     ?(typeof boardListUrl==='function'?boardListUrl():boardPath('/'))
     :(typeof boardTaskUrl==='function'?boardTaskUrl(task.session_id):boardPath('/?task='+encodeURIComponent(task.session_id)));
@@ -304,7 +308,7 @@ function taskRow(task,searchHit,searchQuery){
     ind.className='spin-dot'+(isStalled?' stalled':'');
     ind.setAttribute('aria-hidden','true');
     top.append(ind)
-  }else if(task.unread){
+  }else if(hasUnreadDot(task)){
     const ind=document.createElement('span');
     ind.className='unread-dot';
     ind.setAttribute('aria-hidden','true');

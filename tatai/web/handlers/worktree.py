@@ -319,7 +319,7 @@ def _has_conflict_activity(meta):
 def conflict_activity_signature(record):
     meta = (record or {}).get('meta') or {}
     guard = meta.get('conflict_activity_guard') or {}
-    return (guard.get('active'), guard.get('alert_unread'), guard.get('settled_at'))
+    return (guard.get('active'), guard.get('alert_unread'), guard.get('settled_at') or guard.get('started_at'))
 
 
 def _session_conflict_guard(task, record):
@@ -353,6 +353,9 @@ def apply_conflict_activity_guard(board, task, record=None):
         view.update(guard['baseline'])
         view['_conflict_business_activity'] = True
         view['_conflict_alert_unread'] = bool(guard.get('alert_unread'))
+        view['_conflict_alert_at'] = (
+            guard.get('settled_at') or guard.get('started_at') or 0
+        ) if guard.get('alert_unread') else 0
     return view
 
 
@@ -438,6 +441,51 @@ def business_session_unread(task, seen_at, *, status=None, active_watch=False, w
         and task.get('app_unread')
         and (task.get('last_activity_at') or task.get('updated_at') or 0) > seen_at
     )
+
+
+def business_session_unread_activity_at(task):
+    return max(task.get('last_activity_at') or task.get('updated_at') or 0,
+               task.get('_conflict_alert_at') or 0)
+
+
+def business_session_unread_viewed(task, viewed_at, *, unread=None):
+    if unread is None:
+        unread = task.get('unread')
+    activity_at = business_session_unread_activity_at(task)
+    return bool(unread and activity_at > 0 and viewed_at >= activity_at)
+
+
+def viewed_target_activity_at(board, sid, *, task=None):
+    """Return the current unread activity on a projection without clearing it."""
+    if task is None:
+        from tatai.core.followup_state import single_model_task_view
+
+        target = teams.resolve_single_model_target(sid)
+        with board.lock:
+            current = board.sessions.get(sid)
+            if current is None:
+                return None
+            _, view = single_model_task_view(board, current, single_targets={sid: target})
+    else:
+        view = dict(task)
+    tpub = None
+    if not view.get('is_repo_integrator'):
+        team_info = teams.get_team_session(sid, copy_result=False)
+        tpub = teams.serialize_team_session(team_info, slim=True)
+        if tpub:
+            view['team'] = tpub
+            if tpub.get('status') != 'running' and view.get('status') == 'running':
+                view['status'] = 'completed'
+            if tpub.get('checkpoint'):
+                view['needs_input'] = True
+        record = bound_worktree(board, sid, include_inactive=True)
+        if record and record['managed_by_tower'] and _record_sid(record) == sid:
+            view = apply_conflict_activity_guard(board, view, record)
+            if _has_deployment_activity(record):
+                project_deploy_activity(board, view, record)
+    with board.lock:
+        seen_at = board.read_markers.get(sid, 0)
+    return business_session_unread_activity_at(view) if business_session_unread(view, seen_at, team=tpub) else 0
 
 
 def mark_conflict_guard_read(board, sid, *, task=None):

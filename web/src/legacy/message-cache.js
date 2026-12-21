@@ -344,6 +344,7 @@ function slimTaskForCache(t){
     cwd:t.cwd||'',
     status:t.status||'completed',
     unread:!!t.unread,
+    unread_viewed:!!t.unread_viewed,
     board_archived:!!t.board_archived,
     last_activity_at:t.last_activity_at||0,
     updated_at:t.updated_at||0,

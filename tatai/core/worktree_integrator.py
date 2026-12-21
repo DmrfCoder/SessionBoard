@@ -3067,6 +3067,15 @@ def mark_read(board, sid):
     return True
 
 
+def mark_viewed(board, sid):
+    from tatai.web.handlers.worktree import viewed_target_activity_at
+
+    task = next(iter(integrator_session_views(board, session_id=sid)), None)
+    if task is None:
+        return False
+    return board._save_viewed_activity(sid, viewed_target_activity_at(board, sid, task=task))
+
+
 def _checked_integrator(store, conn, sid, *, allow_queued=False):
     from tatai.web.handlers.worktree import WorktreeRequestError
 

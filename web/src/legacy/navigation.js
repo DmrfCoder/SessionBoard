@@ -463,6 +463,7 @@ function initNavigation(){
 function navigateToTask(id){
   if(!id){navigateBackToList();return}
   if(typeof id==='string'&&id.startsWith('draft:')){navigateToPendingDraft(id.slice(6));return}
+  if(typeof markViewed==='function'&&!(typeof isShareGuest==='function'&&isShareGuest()))void markViewed(id);
   backPending=false;
   clearTimeout(backFallbackTimer);
   const url=boardTaskUrl(id);
