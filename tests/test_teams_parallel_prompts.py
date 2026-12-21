@@ -511,7 +511,8 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
                 sid, cfg_obj, role_obj, '完成验收', allow_delegation=True, is_coordinator=True, data_dir=self.data,
             )
             self.assertIn('禁止主控代跑终验取证', p_coord)
-            self.assertIn('严禁主控亲自代跑浏览器或回测脚本后直接写进结单总结', p_coord)
+            self.assertIn('安装/部署/浏览器/真机须派专职', p_coord)
+            self.assertIn('原始回执', p_coord)
             self.assertNotIn('浏览器实测兜底纪律', p_coord)
 
         # @operator (and parallel slot id) receives isolated headless fallback; other workers do not
@@ -835,18 +836,18 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         sid = 'p-v8-rework-review-001'
         teams.enable_team_session(sid, tiered, data_dir=self.data)
 
-        # 1) Universal coordinator delegation rule & @3-1 architect policy enforce upfront evidence & merged rework
+        # 1) Both coordinator variants require upfront evidence and targeted verification.
         for cfg_obj, coord_role in ((daily, daily_by_id['lead']), (tiered, tiered_by_id['3-1'])):
             p_coord, _ = teams.build_worker_prompt_with_delta(
                 sid, cfg_obj, coord_role, '实现并部署', allow_delegation=True, is_coordinator=True, data_dir=self.data,
             )
             self.assertIn('前置验收命令', p_coord)
-            self.assertIn('集中返修', p_coord)
+            self.assertIn('targeted', p_coord)
 
         p_arch, _ = teams.build_worker_prompt_with_delta(
             sid, tiered, tiered_by_id['3-1'], '统筹返修', allow_delegation=True, is_coordinator=True, data_dir=self.data,
         )
-        for rule in ('任务与必交验收命令', 'verify="targeted"（改码/集中返修默认）'):
+        for rule in ('任务与验收命令', 'targeted(默认)/full(全量)/none(纯文档)'):
             self.assertEqual(p_arch.count(rule), 1)
 
         # 2) Compact git diff / scoped review discipline & PASS/REVISE verdict budget
@@ -942,8 +943,7 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         ):
             self.assertIn(rule, arch_proto)
 
-        delegate_proto = p_arch.split('主控拆解与委派协议', 1)[1].split('\n\n', 1)[0]
-        self.assertIn('多文件编码先出 <tower-spec> 按里程碑推进', delegate_proto)
+        self.assertEqual(p_arch.count('多文件编码先写 <tower-spec>'), 1)
 
     def test_status_query_detection_and_research_vs_ops_boundary_prompt(self):
         positive_queries = (
@@ -977,7 +977,7 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
             sid, tiered, by_id['3-1'], '核查线上接口状态', allow_delegation=True, is_coordinator=True, data_dir=self.data,
         )
         self.assertIn(
-            'mode="research" 仅静态只读（待证问题/停止条件/锚点），跑脚本/探接口/无头复现派 mode="ops"（禁改源码）',
+            'mode="research" 仅静态只读（待证问题/停止条件/锚点），脚本/探接口/复现派 mode="ops"（禁改码）',
             p_arch,
         )
 
@@ -1009,17 +1009,17 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
         self.assertNotIn('四象限', p_first)
 
         # All coordinators enforce Option B + async review, pure-test re-review skip, and anti-blind-rerun (once without bloat)
-        pure_test_rule = '后续仅微调纯测试/文档且全绿直接收口'
+        pure_test_rule = '显式过审后，仅微调纯测试/文档且全绿即收口'
         no_blind_rerun_rule = '已定位缺陷/竞态一次修复，禁零改动重跑只读测试。'
         for prompt in (p_first, p_arch):
             self.assertEqual(prompt.count(pure_test_rule), 1)
             self.assertEqual(prompt.count(no_blind_rerun_rule), 1)
             self.assertIn('单片禁塞 >2–3 大核源码', prompt)
-            self.assertIn('effort="medium"', prompt)
+            self.assertIn('默认 medium', prompt)
         for prompt in (p_first, p_arch, p_lead):
-            self.assertIn(pure_test_rule, prompt)
             self.assertIn(no_blind_rerun_rule, prompt)
             self.assertIn('后台异构 diff 审查', prompt)
+        self.assertIn('后续仅微调纯测试/文档且全绿直接收口', p_lead)
 
 
 if __name__ == '__main__':

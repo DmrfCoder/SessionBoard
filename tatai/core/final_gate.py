@@ -418,6 +418,8 @@ def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
         return 'skip', 'async_handoff_verified'
     if not teams.normalize_final_gate((team_cfg or {}).get('final_gate'))['enabled']:
         return 'skip', 'disabled'
+    if ctx.get('post_deploy_closeout') and not ctx.get('turn_read_only'):
+        return 'light', 'post_deploy_closeout'
     has_delivery_activity = bool(
         ctx.get('has_delivery_activity')
         or any(ctx.get(key) for key in ('executed_roles', 'changed_files', 'workspace_changed', 'turn_committed'))
@@ -747,7 +749,9 @@ def _build_prompt(
         '你是输入输出对齐核对门禁：只对比用户原始输入（`current_turn_user_request`、`user_goal`、`user_confirmations`）与 `model_final_reply`。\n'
         '严禁核查或质疑 `model_final_reply` 中的完成声明是否真在工具日志或工作区发生。\n'
         '若回复覆盖用户诉求，或诚实披露客观外部阻塞/人工前置（可标 `disclosed_blocker` 或 `needs_user_waiver`），返回 PASS。\n'
-        '仅当 `model_final_reply` 自身暴露漏做/未完成部分，或明显偷换目标（如要求纯 HUAWEI 却回复 HONOR）时，返回 REJECT（`needs_execution`）。'
+        '若 `model_final_reply` 暴露漏做、未完成或明显偷换目标（如要求纯 HUAWEI 却回复 HONOR），返回 REJECT（`needs_execution`）。\n'
+        '用户直接提问或质疑时（如是否复核验收过、原因或结论是什么），`model_final_reply` 必须独立正面回应原问题。'
+        '假设用户看过折叠的过程回复，或只汇报“已修完/已复测”而漏答原问题时，返回 REJECT（`needs_execution`）。'
     )
     prompt = guidance + '\n\n' + json.dumps(evidence, ensure_ascii=False, separators=(',', ':'))
     if len(prompt) > PROMPT_LIMIT:

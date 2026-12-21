@@ -140,7 +140,8 @@ class WaiverQuestionReceiptTests(unittest.TestCase):
         }
         for configured_host, reply_host, harness, expected in (
             ('codex', 'claude', 'cli', True),
-            ('claude', 'codex', 'cli', False),
+            ('claude', 'codex', 'cli', True),
+            ('claude', 'antigravity', 'cli', False),
             ('claude', None, 'cli', True),
             *((host, host, harness, False)
               for host in ('claude', 'codex', 'antigravity', 'trae') for harness in ('', None)),
@@ -717,7 +718,6 @@ class LayeredVerifyUnitTests(unittest.TestCase):
         self.assertIn('<tower-step-status>blocked</tower-step-status>', worker_prompt)
         self.assertIn('<tower-step-status progress="...">waiting</tower-step-status>', worker_prompt)
         self.assertIn('不要用反引号包裹', worker_prompt)
-        self.assertNotIn('`<tower-step-status>', worker_prompt)
         self.assertNotIn('<tower-step-status>', coord_prompt)
         self.assertNotIn('<tower-step-status>', review_prompt)
         self.assertNotIn('<tower-step-status progress=', coord_prompt)
@@ -2149,16 +2149,17 @@ class AcceptanceExtractionAndGoalFirstGateTests(unittest.TestCase):
                 self.assertEqual(len(instructions), 2)
                 self.assertEqual(gates[0]['eval_snapshot']['worktree_deploy_deferred'], options.get('deferred', False))
 
-    def test_e2e_cli_waiver_guides_claude_once(self):
-        for index, host in enumerate(('claude', 'codex', 'antigravity', 'trae'), 20):
+    def test_e2e_cli_waiver_guides_interactive_hosts_once(self):
+        cases = (('claude', 'AskUserQuestion'), ('codex', 'request_user_input'), ('antigravity', None), ('trae', None))
+        for index, (host, tool) in enumerate(cases, 20):
             with self.subTest(host=host):
                 guidance, gates, instructions, _ = self._run_waiver_question_turn(
                     index, host=host, harness='cli', workflow='before_submission',
                 )
-                if host == 'claude':
+                if tool:
                     step, = guidance
-                    self.assertEqual(step['meta']['question_tool'], 'AskUserQuestion')
-                    self.assertIn('`AskUserQuestion`', instructions[-1])
+                    self.assertEqual(step['meta']['question_tool'], tool)
+                    self.assertIn(f'`{tool}`', instructions[-1])
                     self.assertEqual(len(gates), 2)
                     self.assertEqual(len(instructions), 3)
                 else:

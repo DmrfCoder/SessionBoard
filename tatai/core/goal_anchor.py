@@ -39,6 +39,10 @@ _TEAM_GOAL = re.compile(
 _CONTINUE_GOAL_PREFIX = '本轮用户指令为继续执行，请延续此前的核心目标与验收要求：'
 _CHOICE_GOAL_PREFIX = '本轮用户拍板选择：'
 _CHOICE_GOAL_SEP = '。请按此决策延续并落地核心目标：'
+CONTINUATION_CLOSEOUT_INSTRUCTION = (
+    '此前的派单及部署前发言会折进「自主推进过程」，用户主视图只直接看到本轮最终回复。'
+    '最终回复必须独立、完整地正面回应用户原始问题与诉求，不能假设用户已展开折叠内容。'
+)
 _CHOICE_CUE_RE = re.compile(
     r'(?:选项|方案|拍板|采用|采纳|认可|同意|(?<![\u4e00-\u9fffA-Za-z])选择?\s*[A-Za-z1-9一二三四]|'
     r'(?:就|我|都|直接)选\s*[A-Za-z1-9一二三四]|(?:option|plan)\s*[A-Za-z1-9])',
@@ -141,7 +145,9 @@ def _records(path, before_step=None, after_step=None):
 
 def _is_automatic_goal(text):
     return turn_triggers.is_legacy_system_trigger_text(text) or bool(
-        isinstance(text, str) and '<tower-post-deploy-report' in text
+        isinstance(text, str) and (
+            '<tower-post-deploy-report' in text or text.strip() == 'Tower 发布终态回执'
+        )
     )
 
 
@@ -285,6 +291,9 @@ def _recovered_substantive_goal(user_goal, raw_turn=''):
 def resolve_effective_turn_goal(turn_user_text, user_goal=''):
     """Resolve the effective turn goal, recovering ``user_goal`` for short confirmations or choices."""
     raw_turn = turn_user_text.strip() if isinstance(turn_user_text, str) else ''
+    if _is_automatic_goal(raw_turn):
+        recovered = strip_continue_goal_prefix(user_goal)
+        return '' if _is_automatic_goal(recovered) else recovered
     if is_short_choice_approval(raw_turn):
         recovered = _recovered_substantive_goal(user_goal, raw_turn)
         return f'{raw_turn}（延续目标：{recovered}）' if recovered else raw_turn
@@ -304,6 +313,8 @@ def format_gate_turn_request(turn_user_text, user_goal='', *, executed_delivery=
     when execution/verification receipts exist) without leaking internal prefixes.
     """
     raw_turn = turn_user_text.strip() if isinstance(turn_user_text, str) else ''
+    if _is_automatic_goal(raw_turn):
+        return resolve_effective_turn_goal(raw_turn, user_goal)
     if is_short_choice_approval(raw_turn):
         recovered = _recovered_substantive_goal(user_goal, raw_turn)
         if executed_delivery:

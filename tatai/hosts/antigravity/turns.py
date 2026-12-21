@@ -32,6 +32,20 @@ def _use_legacy_agy_cli():
     )
 
 
+def _render_cli_handoff_messages(items):
+    return antigravity_sessions.with_phases([
+        {
+            'role': item['role'],
+            'text': item['text'],
+            'tool_only': bool(item.get('tool_only')),
+            'asks_question': bool(item.get('asks_question')),
+            'turn_end': bool(item.get('turn_end')),
+            'stream_continued': bool(item.get('stream_continued')),
+        }
+        for item in items
+    ])
+
+
 def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt,
                                 read_only, request_id, stage, task, guest_tool_policy=None, workflow_read_only=False,
                                 read_only_tool_denial=None, lane=concurrency.LANE_PRIORITY, internal_worktree_task=None,
@@ -65,10 +79,7 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             with _transcript_lock(board):
                 root_items = _read_antigravity_file_items(board, f'agy:{session_id}:root', root_path) if root_path else []
             app_anchor = len(root_items)
-            root_rendered = antigravity_sessions.with_phases(
-                [{'role': x['role'], 'text': x['text'], 'tool_only': x.get('tool_only', False)} for x in root_items],
-                False,
-            )
+            root_rendered = _render_cli_handoff_messages(root_items)
             handoff_text, handoff_file = cli_continuations.build_antigravity_handoff(
                 session_id,
                 cwd=cwd,
@@ -84,10 +95,7 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             root_items = _read_antigravity_file_items(board, f'agy:{session_id}:root', root_path) if root_path else []
         current_app_count = len(root_items)
         app_anchor = current_app_count
-        root_rendered = antigravity_sessions.with_phases(
-            [{'role': x['role'], 'text': x['text'], 'tool_only': x.get('tool_only', False)} for x in root_items],
-            False,
-        )
+        root_rendered = _render_cli_handoff_messages(root_items)
         if cont and cont.get('active_cli_id'):
             mode = 'resume'
             target_native_id = cont['active_cli_id']

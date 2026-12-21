@@ -64,6 +64,33 @@ class DesignConfirmClassifierTests(unittest.TestCase):
             with self.subTest(negative=text):
                 self.assertFalse(teams.has_execution_mandate(text), text)
 
+    def test_colloquial_design_confirm_reply_requires_an_execution_mandate(self):
+        for text in (
+            '直接开始改', '直接开始改嘛', '直接开始改吧', '直接开始改吧！', '帮我修一下嘛',
+            '那就按这个方案改嘛', '把这个报错修掉嘛', '直接部署上线嘛',
+            '按这套方案来做嘛', '开始执行嘛',
+        ):
+            with self.subTest(authorized=text):
+                self.assertEqual(teams.classify_turn_commitment(
+                    text, pending_design_confirm=True,
+                ), teams.TURN_COMMITMENT_AUTHORIZED)
+                self.assertIn(teams.classify_design_confirm_reply(text, has_pending_wave=True),
+                              ('approve', 'approve_with_revision'))
+
+        for text in (
+            '我们需要支持 X', '可以开始改嘛', '可以 开始改嘛', '1. 可以 开始改嘛？',
+            '开始改了嘛', '要直接部署嘛',
+            '你是打算直接改嘛', '帮我修一下嘛？', '能不能修一下登录页按钮？',
+            '把第2点改一下再给我看下', '把第2点改一下再给我看下嘛',
+            '改一下方案', '改一下方案嘛', '直接改一下这套设计嘛', '先别改代码嘛',
+        ):
+            with self.subTest(unauthorized=text):
+                self.assertFalse(teams.has_execution_mandate(text))
+                self.assertNotEqual(teams.classify_turn_commitment(
+                    text, pending_design_confirm=True,
+                ), teams.TURN_COMMITMENT_AUTHORIZED)
+                self.assertEqual(teams.classify_design_confirm_reply(text, has_pending_wave=True), 'revise')
+
     def test_has_diagnostic_look_clause(self):
         for text in (
             '你看下 tatai/core/teams.py',
@@ -1665,8 +1692,7 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
         self.assertEqual(pub_m['checkpoint']['kind'], 'design_confirm')
         self.assertEqual(m_calls, [('2-2', 'write'), ('3-1', 'write')])
 
-        # 3) Waiting-state supplementary constraint reply (de3e22bb) routes directly back to @3-1
-        #    without regex re-locking so @3-1 can execute Wave 1 immediately!
+        # 3) A supplementary constraint updates the pending plan. Explicit approval releases its wave.
         sid_rev = 'dc-de3e22bb-4000-8000-000000000001'
         self._init_session(sid_rev)
         rev_calls = []
@@ -1680,7 +1706,9 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
                 if '已完成执行' in instruction:
                     return ('已按 A 表约束完成交付。', 'w-31')
                 if 'A 表' in instruction:
-                    return ('已采用 A 表约束。\n<tower-delegate to="2-1" mode="code">按 A 表实现 launch</tower-delegate>', 'w-31')
+                    return ('方案更新为从 A 表读取。\n'
+                            '<tower-delegate to="2-1" mode="code">按 A 表实现 launch</tower-delegate>\n'
+                            '<tower-design-confirm/>', 'w-31')
                 return ('初版方案。\n<tower-delegate to="2-1" mode="code">初版 launch 实现</tower-delegate>', 'w-31')
             if rid == '2-1':
                 return ('已完成 A 表 launch 实现与测试。', 'w-21')
@@ -1698,11 +1726,20 @@ class DesignConfirmOrchestratorE2ETests(unittest.TestCase):
             self.board, sid_rev, prompt='我希望 launch 从 A 表跑，坚决不跑 B 表', worker_executor=worker_rev,
         )
         pub_rev2 = self._wait_settled(sid_rev)
-        self.assertEqual(pub_rev2['status'], 'idle')
-        self.assertIsNone(pub_rev2['checkpoint'])
-        self.assertEqual([(c[0], c[1]) for c in rev_calls], [('3-1', 'write'), ('2-1', 'write'), ('3-1', 'write')])
-        self.assertIn('直接判断用户意图', rev_calls[0][2])
-        self.assertEqual(rev_calls[1][2], '按 A 表实现 launch')
+        self.assertEqual(pub_rev2['status'], 'paused_checkpoint')
+        self.assertEqual(pub_rev2['checkpoint']['kind'], 'design_confirm')
+        self.assertEqual([call[0] for call in rev_calls], ['3-1'])
+        self.assertIn('严禁擅自派发写入或部署工单', rev_calls[0][2])
+
+        rev_calls.clear()
+        team_orchestrator.start_team_turn(
+            self.board, sid_rev, prompt='确认，按这个方案改', worker_executor=worker_rev,
+        )
+        pub_rev3 = self._wait_settled(sid_rev)
+        self.assertEqual(pub_rev3['status'], 'idle')
+        self.assertIsNone(pub_rev3['checkpoint'])
+        self.assertEqual([call[0] for call in rev_calls], ['2-1', '3-1'])
+        self.assertIn('按 A 表实现 launch', rev_calls[0][2])
 
     def test_numbered_approval_reply_to_execution_ready_offer_authorizes_without_extra_pause(self):
         prior_offer_reply = (

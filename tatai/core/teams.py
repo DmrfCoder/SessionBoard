@@ -3272,7 +3272,7 @@ _QUERY_START_RE = re.compile(
     r'what\b|why\b|how\b|did\b|was\b|were\b|has\b|have\b)', re.IGNORECASE
 )
 _QUERY_END_RE = re.compile(
-    r'(?:吗|么|呢|是什么|怎么样|如何|怎样|多少|几次|几条|过没|了没|(?:了|过|好|完|到|成)没有|对不对|好不好|'
+    r'(?:吗|么|嘛|呢|是什么|怎么样|如何|怎样|多少|几次|几条|过没|了没|(?:了|过|好|完|到|成)没有|对不对|好不好|'
     r'在哪(?:里|儿)?|是吧|(?:生效|下载|同步|完成|更新|好|完)没|'
     r'有遗漏吗|没漏吧|是这(?:些|几个|三|两|俩)?吧|对吧|理解对吗|对吗|行吗|可以吗|合理吗|怎么看|有啥建议)$'
 )
@@ -3334,10 +3334,10 @@ _DEFER_CODING_RE = re.compile(
     r'|(?:暂不|暂时不|先不要)(?:改代码|动代码|修改代码|改|动|写|做|实施|落地|编码)'
 )
 _MID_QUESTION_END_RE = re.compile(
-    r'(?:吗|(?<![什怎这那多要])么|呢|对不对|好不好|对吗|行吗|可以吗|合理吗|怎么看|有啥建议)$'
+    r'(?:吗|(?<![什怎这那多要])么|嘛|呢|对不对|好不好|对吗|行吗|可以吗|合理吗|怎么看|有啥建议)$'
 )
 _RHETORICAL_CHALLENGE_RE = re.compile(
-    r'(?:你们?|咱们|我们|这(?:个|里)?)(?:是)?(?:打算|准备|想要?)[^\n。；;，,]{1,28}(?:吗|(?<![什怎这那多要])么|呢)'
+    r'(?:你们?|咱们|我们|这(?:个|里)?)(?:是)?(?:打算|准备|想要?)[^\n。；;，,]{1,28}(?:吗|(?<![什怎这那多要])么|嘛|呢)'
 )
 _DISCUSSION_CLAUSE_SPLIT_RE = re.compile(r'[，,；;：:。\n]|(?<=？)\s*|(?<=\?)(?:\s+|$)')
 _IMPERATIVE_ACTION_CLAUSE_RE = re.compile(r'^(?:请|帮我|麻烦)')
@@ -3356,10 +3356,12 @@ def is_discussion_noise_acceptance_item(text):
         return True
     raw_clauses = [c.strip() for c in _DISCUSSION_CLAUSE_SPLIT_RE.split(cleaned) if c.strip()]
     for idx, raw_clause in enumerate(raw_clauses):
-        clause = raw_clause.rstrip('。？? ')
+        clause = raw_clause.rstrip('。！？!? ')
         if _RHETORICAL_CHALLENGE_RE.search(clause):
             return True
         if raw_clause.endswith(('？', '?')) or _MID_QUESTION_END_RE.search(clause):
+            if _oral_imperative_stem(raw_clause) and _is_imperative_execution_clause(raw_clause):
+                continue
             # Preserve trailing polite action requests such as `耗时必须在30秒以内，请修复并确认能跑通吗？`.
             if (
                 idx > 0
@@ -3417,7 +3419,9 @@ _HYPOTHETICAL_EXEC_OVERRIDE_RE = re.compile(
 )
 _BARE_IMPERATIVE_EXEC_RE = re.compile(
     r'(?:^|并(?:且)?|然后|再)\s*(?:开始|继续)?(?:实施|推进|执行|做吧|干活)$'
-    r'|(?:^|并(?:且)?|然后|再)\s*(?:按(?:这个|这套|此|上述)(?:来|做|办|推进|执行|落地)|就这么(?:办|做|来)|照这个(?:做|来))'
+    r'|^(?:(?:那就|就|请|直接|立刻|马上|现在)\s*)*(?:开始|继续)\s*(?:改|修|做|实施|执行|推进|落地)(?:吧)?[。！! ]*$'
+    r'|(?:^|并(?:且)?|然后|再)\s*(?:(?:那就|就)?按(?:这个|这套|此|上述)(?:方案)?'
+    r'(?:来)?(?:做|办|改|推进|执行|落地)|按(?:这个|这套|此|上述)来|就这么(?:办|做|来)|照这个(?:做|来))'
     r'|(?:给我)(?:再|先|直接)?(?:实现|修改|修复|修掉|修好|改|部署|打包|发布|上线|安装|重构|实施|落地'
     r'|出(?:一版|个)?(?:预览|html|demo)|写(?:代码|脚本|文档|单测))'
     rf'|(?:^|{_EXEC_CONNECTOR})\s*(?:(?:请|先|直接|帮我)\s*)*{_WATCH_EXEC_ACTION}'
@@ -3445,7 +3449,7 @@ def _split_query_clauses(sentence):
 
 
 def _is_question_clause(line):
-    stripped = line.rstrip('。？? ')
+    stripped = line.rstrip('。！？!? ')
     clause = re.split(r'[，,]', stripped)[-1].strip()[-24:]
     return bool(
         _QUERY_START_RE.match(line)
@@ -3456,6 +3460,33 @@ def _is_question_clause(line):
         or _INVENTORY_QUERY_RE.search(stripped)
         or _DIAGNOSTIC_ASK_RE.search(stripped)
     )
+
+
+_ORAL_PARTICLE_END_RE = re.compile(r'嘛[。！？!? ]*$')
+_ORAL_QUESTION_START_RE = re.compile(
+    r'^(?:(?:你们?|咱们|我们|这(?:个|里|版)?)\s*)?'
+    r'(?:可以|能|会|要|想|打算|准备|该|应该|是|不是|有|没有|没|算|还|真|难道|岂不是)'
+)
+
+
+def _oral_imperative_stem(clause):
+    """Remove an ambiguous sentence particle only when its stem has no question cues."""
+    trimmed = clause.rstrip('。！! ')
+    if '?' in trimmed or '？' in trimmed or not trimmed.endswith('嘛'):
+        return None
+    stem = trimmed[:-1].rstrip()
+    if (
+        not stem
+        or stem.endswith(('了', '过', '的', '没', '不', '吗', '么', '呢', '吧'))
+        or _is_question_clause(stem)
+        or _RHETORICAL_CHALLENGE_RE.search(trimmed)
+        or _STATUS_QUERY_RE.search(stem)
+        or _OBSERVED_CONTEXT_CLAUSE_RE.search(stem)
+        or _WATCH_OBSERVATION_RE.search(stem)
+        or _ORAL_QUESTION_START_RE.match(stem)
+    ):
+        return None
+    return stem
 
 
 def _is_polite_imperative_question(clause):
@@ -3483,19 +3514,24 @@ def _is_imperative_execution_clause(clause, *, sentence_is_feasibility=False, se
         _is_question_clause(clause) or re.search(r'之?后.*才', sentence or clause)
     ):
         return False
-    if (sentence_is_feasibility or _is_question_clause(clause)) and not _is_polite_imperative_question(clause):
+    stem = _oral_imperative_stem(clause)
+    if _ORAL_PARTICLE_END_RE.search(clause) and (not stem or _PLAN_RECHECK_RE.search(stem)):
+        return False
+    action_clause = stem or clause
+    query_action = _QUERY_ACTION_RE.search(action_clause)
+    planning_action = _PLANNING_EXECUTION_BLOCK_RE.search(action_clause)
+    is_question = sentence_is_feasibility or (_is_question_clause(clause) and stem is None)
+    if is_question and not _is_polite_imperative_question(clause):
         if not (
             _IMPERATIVE_ACTION_CLAUSE_RE.match(clause)
-            and (_QUERY_ACTION_RE.search(clause) or _PLANNING_EXECUTION_BLOCK_RE.search(clause))
+            and (query_action or planning_action)
         ):
             return False
-    if (
-        (_QUERY_ACTION_RE.search(clause) and not (_FEASIBILITY_ASK_START_RE.match(clause) and not re.search(r'帮我|麻烦|请', clause)))
-        or _PLANNING_EXECUTION_BLOCK_RE.search(clause)
-        or _BARE_IMPERATIVE_EXEC_RE.search(clause)
-    ):
-        return True
-    return False
+    return bool(
+        (query_action and not (_FEASIBILITY_ASK_START_RE.match(clause) and not re.search(r'帮我|麻烦|请', clause)))
+        or planning_action
+        or _BARE_IMPERATIVE_EXEC_RE.search(action_clause)
+    )
 
 
 def _has_imperative_execution_clause(text):
@@ -3576,7 +3612,7 @@ _PLANNING_DEFER_CLAUSE_RE = re.compile(
 _PLANNING_EXECUTION_BLOCK_RE = re.compile(
     rf'(?:^|[，,；;。.\n]\s*|{_EXEC_CONNECTOR})\s*'
     r'(?:(?:请|帮我|麻烦|能不能|需要|必须|务必|现在开始|立刻|马上|直接|给我)\s*)*'
-    r'(?:修复|修掉|修好|改代码|改掉|改好|补齐|补测|回测|重跑|重启|覆盖安装|安装|部署|打包|发布|上线|新建|写入|删除|重构|实施|执行|运行|落实'
+    r'(?:修(?:复|掉|好|一下|下)|改(?:代码|掉|好|一下|下)|补齐|补测|回测|重跑|重启|覆盖安装|安装|部署|打包|发布|上线|新建|写入|删除|重构|实施|执行|运行|落实'
     r'|落地(?!了?(?:哪些|多少|什么|几个|情况)|的?(?:节奏|方案|路径|计划|规划|可行性|复杂度|评估|对比|讨论|探讨))'
     rf'|优化(?:下|一下|掉|代码)|{_WATCH_EXEC_ACTION})'
     r'(?!节奏|方案|路径|计划|规划|可行性|复杂度|评估|对比|讨论|探讨|文档说明|[^\n，,。；;]{0,16}的(?:方案|思路|风险|成本|复杂度|影响|可行性))'
@@ -3690,7 +3726,9 @@ _PLAN_RECHECK_RE = re.compile(
     r'(?:再|然后)?(?:给|发|让)我(?:再)?(?:看看|看下|看一眼|过一下|review|确认(?:一下)?)(?:修改后的)?(?:方案|设计|计划)?\s*[。！!]*$'
     r'|(?:给|发|让)我(?:看下|看看|过一下|确认(?:一下)?)(?:修改后的)?(?:方案|设计|计划)'
     r'|(?:等)?我(?:确认|看完|review)(?:方案|设计|计划)?(?:之?后|后)?再(?:改(?:代码)?|动(?:代码)?|写(?:代码)?|做|实施|落地|编码|执行|开工|推进)?'
-    r'|修改后的方案',
+    r'|修改后的方案'
+    r'|^(?:(?:请|帮我|麻烦|先|直接|那就|就)\s*)*(?:修改|调整|修订|改|修)(?:一?下)?'
+    r'(?:这套|这版|这个|原|现有)?(?:方案|设计|计划|思路)[嘛吧。！!\s]*$',
     re.IGNORECASE,
 )
 _ANALYSIS_OR_PLANNING_LEAD_RE = re.compile(
@@ -3797,6 +3835,12 @@ def has_execution_mandate(text):
         )
         for clause in _split_query_clauses(sentence):
             if _PLAN_RECHECK_RE.search(clause):
+                continue
+            if _ORAL_PARTICLE_END_RE.search(clause):
+                if _oral_imperative_stem(clause) and _is_imperative_execution_clause(
+                    clause, sentence_is_feasibility=sentence_is_feasibility, sentence=sentence,
+                ):
+                    return True
                 continue
             if _PLANNING_DEFER_CLAUSE_RE.match(clause) or _DEFER_CODING_RE.search(clause):
                 if not (re.match(r'^(?:如果|假设|假如)', clause) and _HYPOTHETICAL_EXEC_OVERRIDE_RE.search(clause)):
@@ -3906,6 +3950,9 @@ def classify_turn_commitment(
         or (prior_turn_was_proposal and prior_assistant_offer != 'plan_first')
     )
     if allow_offer_confirm:
+        # Confirmation words can start a modal question instead of approving a proposal.
+        if _ORAL_PARTICLE_END_RE.search(cleaned) and is_acceptance_query(cleaned):
+            return TURN_COMMITMENT_PLAN_ONLY
         if (
             not goal_anchor.is_substantive_goal(cleaned)
             or goal_anchor.is_short_choice_approval(cleaned)
@@ -7146,9 +7193,16 @@ def build_worker_prompt_with_delta(
             ('守望注册成功后末尾附 ' if is_tiered_coord else '确认守望注册成功后，在回复末尾输出 ')
             + '`<tower-async-handoff watch_id="sched_..." summary="外部任务与ID摘要" />`，立即让出本回合。'
         )
-    parts.append(_worker_visual_guidance(role_spec))
+    parts.append(
+        '机制用图，线性要点用列表/表格，禁卡片配字符箭头。静态图用原生 SVG（二维布局、图例、真箭头、整数 viewBox、浅底、text/tspan，禁 foreignObject）。'
+        '动效用 html-visual 内嵌 SVG。仅按用户要求用 Mermaid。单文件自包含，禁 CDN、远程字体、外链图和 100vh。'
+        if is_tiered_coord else _worker_visual_guidance(role_spec)
+    )
     if is_coordinator:
-        parts.append(_COORDINATOR_USER_REPLY_RULE)
+        parts.append(
+            '对外先用大白话给结论和要点。内部回执坐标仅作核验，除非用户索要或需提供交付路径。'
+            if is_tiered_coord else _COORDINATOR_USER_REPLY_RULE
+        )
     else:
         parts.append(
             "回执纪律（铁证即止 + 精简回传）：回执面向主控决策而非长篇报告；"
@@ -7270,7 +7324,7 @@ def build_worker_prompt_with_delta(
     interactive_binding = (
         archive_mode == 'coordinator_write' and supports_interactive_archive_binding(role_spec.get('host'), effective_harness)
     )
-    if interactive_binding and is_architect:
+    if interactive_binding and is_tiered_coord:
         parts.append(
             '协同执行约束：默认 direct，不进外部多阶段工作流，禁无关问卷及 sleep 等待。'
             '用户要求研发工作流或策略要求建档/命名时，允许按策略选型、确认命名与建档。'
@@ -7445,7 +7499,7 @@ def build_worker_prompt_with_delta(
         else:
             coder_role = next((r for r in downward_roles if r.get('permission_mode') == 'write'), None)
             coder_mention = coder_role['mention'] if coder_role else downward_roles[0]['mention']
-        spec_hint = '' if is_first_line else '多文件编码先出 <tower-spec> 按里程碑推进。'
+        spec_hint = '' if is_tiered_coord else '多文件编码先出 <tower-spec> 按里程碑推进。'
         delegation_notes = (
             'effort(low≈1-2m/medium≈3-4m/high≈9m)省略默认 medium，返工/高危/大改或附 effort_reason 升 high；非桌面加 fallback="cli"，同角色复用。'
             'slice/scope 零重叠并发，同批轻重一致防木桶，依赖标 parallel="false"。禁宿主子 Agent/Task。'
@@ -7456,7 +7510,7 @@ def build_worker_prompt_with_delta(
             '（它们不走编队职级、调研路由与额度降级，也不进台账）。'
         )
         delegation_heading = (
-            f'主控拆解与委派协议（{valid_mentions}）：拆工单前置验收命令；达标直交勿附标签。\n'
+            '主控拆解与委派协议：按名册拆单，前置验收命令，达标直交勿附标签。\n'
             if is_tiered_coord else
             f'主控拆解与委派协议（意图翻译官，可选：{valid_mentions}）：将目标译为可执行工单并前置验收命令；达标直接交付，勿附控制标签。\n'
         )
@@ -7476,12 +7530,12 @@ def build_worker_prompt_with_delta(
             + delegation_notes
             + extra_hints
         )
-        if is_coordinator and not design_confirm_mode and not is_first_line:
-            parts.append(
-                '方案确认：咨询直答，常规直派；重大取舍或不可逆高危确需拍板才附 `<tower-design-confirm/>`。'
-                if is_tiered_coord else
-                '方案确认：咨询或先看方案直接回复勿派编码；正常推进直派执行；仅重大架构取舍或不可逆高危确需用户拍板时附 `<tower-design-confirm/>`。'
-            )
+    if is_coordinator and not design_confirm_mode:
+        parts.append(
+            '方案确认：仅提问、质疑、指出痛点或聊观点且无改动指令，先答复或给方案，禁派单改码部署。'
+            '明确下令且路径清晰，或方案已确认，禁形式确认，授权内直推验收。'
+            '待授权、扩范围、新增未授权操作、多方向取舍、推翻方案、不可逆高危或无法解阻时，附 `<tower-design-confirm/>` 等确认。'
+        )
     if expect_verdict:
         parts.append(
             "评审门禁协议：请在完成核查后，必须在回复最末尾附上结构化结论标签（二选一，不可省略）：\n"
@@ -7533,9 +7587,8 @@ def build_worker_prompt_with_delta(
     )
     if async_wait_enabled:
         parts.append(
-            "后台等待协议：仅等本角色刚启动且 3 分钟内返回的宿主后台命令/子代理；"
-            "严禁用于等待主干合回/部署自动回调或 Tower 定时/守望唤醒（须直接结束本轮释放会话才能收到回调）。"
-            "末尾仅附 `<tower-wait>等待事项</tower-wait>`，禁同发委派/裁决。收到即续办，交付无标签。"
+            "后台等待协议：本角色已启动且 3 分钟内返回的宿主后台命令/子代理可用 `<tower-wait>事项</tower-wait>`，"
+            "禁同发委派/裁决。合回、部署、定时及守望回调须结束本轮接收。收到即续办，交付无标签。"
             if is_tiered_coord else
             "后台等待协议仅用于预计 3 分钟内完成的已启动后台命令或子代理回执，"
             "严禁用于等待主干合回/部署自动回调或 Tower 定时/守望唤醒（此类回调须直接结束本轮释放会话才能送达）。"
