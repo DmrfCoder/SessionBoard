@@ -145,12 +145,24 @@ class Route:
 S = '/api/sessions/' + UUID
 
 ROUTES = (
-    # Capability Sync writes remain local, including probes and scans.
+    # Capability Sync reads and writes are for paired owner devices only, never share guests.
     Route('GET', '/api/capability-sync/status'),
     Route('GET', '/api/capability-sync/devices'),
     Route('GET', '/api/capability-sync/assets'),
     Route('GET', '/api/capability-sync/history', params=[
         Param('scope', 'company|personal'), Param('limit', '[1-9][0-9]?|100')]),
+    Route('PUT', '/api/capability-sync/config', body=JSON, max_body=64 * KIB),
+    Route('POST', '/api/capability-sync/repos/probe', body=JSON, max_body=64 * KIB),
+    Route('POST', '/api/capability-sync/inventory/scan', body=JSON, max_body=64 * KIB),
+    Route('POST', '/api/capability-sync/initialize', body=JSON, max_body=512 * KIB),
+    Route('POST', '/api/capability-sync/sync', body=JSON, max_body=64 * KIB),
+    Route('POST', '/api/capability-sync/dedup', body=JSON, max_body=64 * KIB),
+    Route('POST', '/api/capability-sync/skills/create', body=JSON, max_body=512 * KIB),
+    Route('POST', '/api/capability-sync/quarantine/resolve', body=JSON, max_body=64 * KIB),
+    Route('POST', '/api/capability-sync/conflicts/resolve', body=JSON, max_body=64 * KIB),
+    Route('POST', '/api/capability-sync/cli/align', body=JSON, max_body=64 * KIB),
+    Route('POST', '/api/capability-sync/rollback', body=JSON, max_body=64 * KIB),
+    Route('POST', '/api/capability-sync/uninstall', body=JSON, max_body=64 * KIB),
     # Native schedules: owner devices only; deliberately absent from share_routes_for.
     Route('GET', '/api/schedules', params=[Param('session_id', UUID),
           Param('status', 'active|paused|paused_error|completed'),

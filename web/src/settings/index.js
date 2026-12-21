@@ -209,7 +209,7 @@ export function createSettings({
     const remoteBanner = isRemoteMode
       ? noticeBox(
           doc,
-          '当前为远程连接，宿主插件与数据清理请在电脑端设置；多 Agent 编队、飞书通知与会话权限可直接在此配置。',
+          '当前为远程连接，宿主插件与数据清理请在电脑端设置；多 Agent 编队、飞书通知、能力同步与会话权限可直接在此配置。',
           'info',
         )
       : null;

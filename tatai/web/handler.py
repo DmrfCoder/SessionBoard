@@ -268,10 +268,6 @@ class BaseHandler(BaseHTTPRequestHandler):
             self.send_auth_error(err)
             return False
         self._principal = principal
-        if (path.startswith('/api/capability-sync/') and method in ('POST', 'PUT')
-                and principal.kind == 'remote_device'):
-            self.send_json(403, {'error': 'forbidden', 'message': '能力同步写入仅允许本机机主'})
-            return False
         strict_api = (
             path == '/api/schedules' or path.startswith('/api/schedules/')
             or path == '/api/capability-sync' or path.startswith('/api/capability-sync/')

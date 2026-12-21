@@ -219,8 +219,9 @@ class CapabilitySyncHandlers:
         if not principal.authenticated:
             self.send_json(401, {'error': 'authentication_required', 'message': '请先登录 Tower'})
         elif principal.kind not in ('browser', 'local_tool', 'remote_device') or (
-            write and (principal.kind == 'remote_device' or
-                       not (self.from_local_browser() or self.valid_local_tool()))
+            write and not (
+                principal.kind == 'remote_device' or self.from_local_browser() or self.valid_local_tool()
+            )
         ):
             self.send_json(403, {'error': 'forbidden', 'message': '此操作仅限有权限的机主设备'})
         elif write and not self.valid_write_origin():
