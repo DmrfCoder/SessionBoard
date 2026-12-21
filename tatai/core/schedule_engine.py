@@ -795,6 +795,7 @@ class ScheduleEngine:
         reservation = {
             'provider': provider, 'client_request_id': request_id, 'status': 'starting',
             'submitted_at': self.clock(), 'original_prompt': clean_display, '_schedule_admission': True,
+            'system_trigger_kind': system_trigger.get('kind'), 'input_kind': 'scheduled', 'intent_source': 'schedule',
             'suppress_outbox': True,
         }
         with board.lock:
@@ -812,6 +813,7 @@ class ScheduleEngine:
         spec = {
             'provider': provider, 'request_id': request_id, 'clean_prompt': clean_display,
             'raw_prompt': prompt, 'prompt': delivered_prompt, 'system_trigger': system_trigger,
+            'system_trigger_kind': system_trigger.get('kind'),
             'model': config.get('model'), 'effort': config.get('effort'),
             'input_kind': 'scheduled', 'intent_source': 'schedule',
         }
@@ -952,7 +954,8 @@ class ScheduleEngine:
                 if live_request_id in launch_ids:
                     request_id = live_request_id
                 if not live_request_id or live_request_id == request_id:
-                    followup.update(client_request_id=request_id, suppress_outbox=True)
+                    followup.update(client_request_id=request_id, suppress_outbox=True, system_trigger_kind='schedule_new',
+                                    input_kind='scheduled', intent_source='schedule')
         data_dir = getattr(self.board, 'data_dir', None)
         for rid in launch_ids:
             turn_triggers.bind_turn_trigger_session(rid, sid, data_dir=data_dir)
