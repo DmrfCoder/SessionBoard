@@ -14,6 +14,9 @@ import { createHealth } from '../web/src/health/index.js';
 import { createComputerPool } from '../web/src/remote/computer-pool.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const normalizeStatusFilter = vm.runInNewContext(
+  fs.readFileSync(path.join(ROOT, 'web/src/legacy/task-list.js'), 'utf8') + '\nnormalizeStatusFilter',
+);
 
 function backgroundExecutionSessions() {
   const watch = {status: 'completed', async_watches: [{status: 'active'}]};
@@ -759,6 +762,7 @@ test('legacy computer-switch.js isolates per-computer snapshots and cache scopes
   };
 
   vm.createContext(scope);
+  scope.normalizeStatusFilter = normalizeStatusFilter;
   vm.runInContext(cacheSrc + '\n' + src, scope);
 
   assert.equal(scope.activeComputerScope(), '');
@@ -997,6 +1001,7 @@ test('five connected computers maintain isolated lists, counters, and incrementa
     refresh() { assert.fail('hot switch issued a foreground list request'); },
     loadModels() {}, loadUsageLimits() {}, loadClaudeUsage() {}, loadAntigravityUsage() {},
   });
+  scope.normalizeStatusFilter = normalizeStatusFilter;
   vm.runInContext(src + '\nvar messageCache=createMessageCache(null,120), boardSnapshotCache=createBoardSnapshotCache(storage);', scope);
   scope.reconcileBackgroundSync();
   const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -1603,16 +1608,18 @@ test('sidebar refresh counts active watches in running filters and project heade
   ctx.listRow = () => doc.createElement('div');
   ctx.taskRowError = (row) => row.last_error;
   const render = () => ctx.renderList(true);
-  const filterCount = (status) => queryAll(ctx.list, '.status-filter')
-    .find((node) => node.dataset.status === status)?.querySelector('.filter-count')?.textContent;
+  const filterCount = (status, badge = '.filter-count') => queryAll(ctx.list, '.status-filter')
+    .find((node) => node.dataset.status === status)?.querySelector(badge)?.textContent;
   const projectCount = () => queryAll(ctx.list, '.project-count')[0]?.textContent;
   render();
   assert.equal(filterCount('running'), '1');
-  assert.equal(filterCount('unread'), '1');
+  assert.equal(filterCount('unread'), undefined);
+  assert.equal(filterCount('running', '.filter-unread-count'), '1');
   assert.equal(projectCount(), '1 · 1 运行');
   task.async_watches[0].status = 'paused_error';
   render();
   assert.equal(filterCount('running'), undefined);
+  assert.equal(filterCount('running', '.filter-unread-count'), '1');
   assert.equal(projectCount(), '1');
 });
 
