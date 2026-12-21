@@ -798,6 +798,100 @@ def create_worktree(repo_root, *, session_id, title='', host='codex', channel=No
             project_groups.invalidate_git_root_cache()
 
 
+def recreate_cleaned_worktree(session_id, *, store=None, data_dir=None, title='', base_ref=None):
+    """Recreate a fresh active worktree for a session whose previous Tower worktree was cleaned.
+
+    Preserves the session's auto-merge/auto-deploy/target-branch preferences while checking out
+    a brand-new branch and directory from the latest target commit, so resuming an older
+    worktree session never silently falls back to editing the main repository.
+    """
+    store = store if store is not None else get_worktree_store(data_dir)
+    if not isinstance(session_id, str) or not session_id:
+        raise ValueError('session_id is required')
+    existing = store.get_worktree(session_id)
+    if not existing:
+        return {'ok': False, 'error': '该会话没有 Worktree 记录'}
+    root = resolve_repo_root(existing['repo_root'])
+    if root is None:
+        return {'ok': False, 'error': '原 Git 仓库目录已不可用', 'record': existing}
+    worktrees_root = _worktrees_root(data_dir, store)
+    with _repo_lock(root, worktrees_root):
+        existing = store.get_worktree(session_id)
+        if not existing:
+            return {'ok': False, 'error': '该会话没有 Worktree 记录'}
+        if (existing['repo_root'] == root and existing['status'] in ('active', 'ready_to_merge')
+                and _valid_managed_checkout(existing, worktrees_root)):
+            return {**existing, 'ok': True}
+        if not existing['managed_by_tower'] or existing['status'] != 'cleaned':
+            return {'ok': False, 'error': '该会话的 Worktree 当前状态不支持自动重建', 'record': existing}
+
+        old_meta = dict(existing.get('meta') or {})
+        preferred_ref = base_ref or old_meta.get('default_target_branch') or existing.get('base_ref') or 'HEAD'
+        ref = preferred_ref
+        try:
+            commit = _commit(root, ref, check=False)
+            if not commit:
+                ref = 'HEAD'
+                commit = _commit(root, ref, check=False)
+            if not commit:
+                return {'ok': False, 'error': '所选 Git 仓库尚无任何提交，无法重建 Worktree', 'record': existing}
+            file_count, size_bytes = _estimate_checkout(root, commit)
+            eff_title = title or old_meta.get('title') or ''
+            branch = _unique_branch(root, session_id, eff_title)
+        except WorktreeError as exc:
+            return {'ok': False, 'error': str(exc), 'record': existing}
+
+        bucket = worktrees_root / _repo_key(root)
+        _mkdir_owned(bucket)
+        path = bucket / uuid.uuid4().hex
+        preserved_meta = {}
+        for key in ('default_target_branch', 'auto_merge_on_complete', 'auto_deploy_after_merge', 'claude_trusted', 'title'):
+            if key in old_meta:
+                preserved_meta[key] = old_meta[key]
+        preserved_meta['default_target_branch'] = _local_branch(root, ref) or old_meta.get('default_target_branch') or _branch(root)
+        if eff_title and 'title' not in preserved_meta:
+            preserved_meta['title'] = eff_title
+
+        result = None
+        try:
+            result = _git(root, 'worktree', 'add', '-b', branch, '--', str(path), commit,
+                          check=False, timeout=600)
+            if result.returncode:
+                raise WorktreeError(result.stderr.decode('utf-8', 'replace').strip() or 'Git Worktree 重建失败')
+            row = store.update_worktree(
+                session_id,
+                expected_status='cleaned',
+                worktree_path=str(path),
+                branch_name=branch,
+                base_ref=ref,
+                base_commit=commit,
+                status='active',
+                size_bytes=size_bytes,
+                file_count=file_count,
+                cleaned_at=None,
+                meta=preserved_meta,
+            )
+            if row is None:
+                raise WorktreeError('无法保存重建的 Worktree 记录')
+            return {**row, 'ok': True}
+        except Exception as exc:
+            try:
+                registered = any(checkout == str(path) for checkout, _ in _checkouts(root))
+                if registered:
+                    _git(root, 'worktree', 'remove', '--force', '--', str(path))
+                elif path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                if registered or (result is not None and
+                                  b'Preparing worktree (new branch ' in result.stderr and
+                                  b'already exists' not in result.stderr):
+                    _git(root, 'update-ref', '-d', '--', _local_ref(branch), commit)
+            except (WorktreeError, OSError):
+                pass
+            return {'ok': False, 'error': str(exc), 'record': existing}
+        finally:
+            project_groups.invalidate_git_root_cache()
+
+
 def inspect_external_worktree(cwd, *, data_dir=None):
     """Describe a user-owned linked worktree without registering or modifying it."""
     repo_root, checkout = _checkout_roots(cwd)
