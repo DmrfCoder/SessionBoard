@@ -1236,11 +1236,11 @@ class TeamParallelCodingAndMetricsTests(unittest.TestCase):
 
         # Pre-planned metrics applied to the active coder session AFTER each coder step completes
         post_step_metrics = [
-            {'context_tokens': 200_000, 'context_window': 475_000, 'compaction_count': 0},   # 42.1% -> reuse
-            {'context_tokens': 371_000, 'context_window': 475_000, 'compaction_count': 0},   # 78.1% -> rotate
-            {'context_tokens': 250_000, 'context_window': 0, 'compaction_count': 0},         # fallback <260K -> reuse
-            {'context_tokens': 260_000, 'context_window': 0, 'compaction_count': 0},         # fallback >=260K -> rotate
-            {'context_tokens': 40_000, 'context_window': 475_000, 'compaction_count': 2},    # compaction>=2 -> rotate
+            {'context_tokens': 200_000, 'context_limit': 475_000, 'compaction_count': 0},    # 42.1% -> reuse
+            {'context_tokens': 371_000, 'context_limit': 475_000, 'compaction_count': 0},    # 78.1% -> rotate
+            {'context_tokens': 260_000, 'context_window': 0, 'compaction_count': 0},         # model-inferred 475K (54.7% <78%) -> reuse
+            {'context_tokens': 371_000, 'context_window': 0, 'compaction_count': 0},         # model-inferred 475K (78.1% >=78%) -> rotate
+            {'context_tokens': 40_000, 'context_limit': 475_000, 'compaction_count': 2},     # compaction>=2 -> rotate
             None,
         ]
         lead_script = [

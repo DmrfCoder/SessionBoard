@@ -83,6 +83,7 @@ from tatai.core.transcripts import (
     read_raw_host_transcript, with_system_trigger_messages,
 )
 from tatai.core.turn_metrics import parse_timestamp_seconds
+from tatai.hosts.codex.transcript import codex_context_limit
 from tatai.core.write_attribution import (
     ActiveWorkspaceClaims,
     _DELETION_SUFFIX,
@@ -210,20 +211,20 @@ AUTO_REVIEW_SHARD_MAX_FILES = 12
 AUTO_REVIEW_SHARD_MAX_LINES = 800
 AUTO_REVIEW_SHARD_CAP = 2  # Never exceed MAX_PARALLEL_NONWRITE_BATCH
 INTRA_TURN_ROTATE_CONTEXT_RATIO = 0.78
-INTRA_TURN_ROTATE_FALLBACK_TOKENS = 260_000
+COORDINATOR_NEW_TURN_ROTATE_CONTEXT_RATIO = 0.78
+COORDINATOR_INTRA_TURN_ROTATE_CONTEXT_RATIO = 0.78
+DEFAULT_FALLBACK_CONTEXT_WINDOW = 200_000
 WORKER_COLD_CACHE_TTL_SECS = 600.0  # 10m KV cache expiry threshold for non-coordinator workers
 WORKER_COLD_ROTATE_MIN_TOKENS = 180_000
 WORKER_MAX_COMPACTIONS = 2
 COORDINATOR_COLD_ROTATE_MIN_TOKENS = 200_000
 COORDINATOR_COLD_CACHE_TTL_SECS = 600.0  # 10m KV cache expiry threshold
 COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS = 200_000
-COORDINATOR_INTRA_TURN_HARD_TOKENS = 280_000
-COORDINATOR_COLD_MISS_MIN_UNCACHED = 180_000
+COORDINATOR_COLD_MISS_MIN_RATIO = 0.45
 COORDINATOR_COLD_MISS_MAX_CACHE_RATIO = 0.25
 REVIEW_WARM_CACHE_TTL_SECS = 600.0
 REVIEW_WARM_HEAVY_CONTEXT_TOKENS = 100_000
 REVIEW_WARM_HEAVY_TTL_SECS = 420.0
-COORDINATOR_HARD_ROTATE_TOKENS = 300_000
 COORDINATOR_MAX_COMPACTIONS = 2
 PASSIVE_HUMAN_WAIT_PROBE_INTERVAL = 30.0
 RECENT_REVIEW_HISTORY_TTL_SECS = 6 * 3600.0
@@ -5691,7 +5692,43 @@ def _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, *
         raise
 
 
-def _coordinator_last_step_cold_miss(wsession, root_sid, role_id, turn_start_seq) -> tuple[int, bool]:
+def _resolve_worker_context_window(wsession, role=None, *, context_tokens: int = 0) -> int:
+    """Resolve the active context window for any host/model from live metadata or model defaults."""
+    ws = wsession if isinstance(wsession, dict) else {}
+    for key in ('context_limit', 'context_window'):
+        win = _safe_nonneg_int(ws.get(key))
+        if win > 0:
+            return win
+    role_dict = role if isinstance(role, dict) else {}
+    provider = str(ws.get('provider') or role_dict.get('host') or '').strip().lower()
+    model = str(ws.get('model') or role_dict.get('model') or '').strip().lower()
+    if provider == 'codex':
+        return codex_context_limit(None, model)
+    if provider == 'claude':
+        if (
+            '[1m]' in model
+            or '1m' in model
+            or 'opus-5' in model
+            or 'fable-5' in model
+            or 'sonnet-5' in model
+            or context_tokens > 200_000
+        ):
+            return 1_000_000
+        return 200_000
+    if provider == 'antigravity':
+        if '[1m]' in model or '1m' in model:
+            return 1_000_000
+        return 512_000
+    if '[1m]' in model or '1m' in model:
+        return 1_000_000
+    if 'gemini' in model:
+        return 512_000
+    return DEFAULT_FALLBACK_CONTEXT_WINDOW
+
+
+def _coordinator_last_step_cold_miss(
+    wsession, root_sid, role_id, turn_start_seq, *, context_window: int = 0,
+) -> tuple[int, bool]:
     """Inspect coordinator's last usage/turn_metrics for cold-start size fallback and empirical KV cold miss."""
     ws = wsession if isinstance(wsession, dict) else {}
     ctx_tokens = _safe_nonneg_int(ws.get('context_tokens'))
@@ -5731,8 +5768,10 @@ def _coordinator_last_step_cold_miss(wsession, root_sid, role_id, turn_start_seq
     # on cold-recomputed prompt context without inflating from summed multi-tool cache_read_tokens.
     fallback_ctx_tokens = uncached if ctx_tokens == 0 else 0
     total_prompt = uncached + cache_read
+    eff_window = context_window if context_window > 0 else DEFAULT_FALLBACK_CONTEXT_WINDOW
+    cold_miss_min = int(eff_window * COORDINATOR_COLD_MISS_MIN_RATIO)
     suffered_cold_miss = (
-        uncached >= COORDINATOR_COLD_MISS_MIN_UNCACHED
+        uncached >= cold_miss_min
         and (cache_read / max(total_prompt, 1)) < COORDINATOR_COLD_MISS_MAX_CACHE_RATIO
     )
     return (fallback_ctx_tokens, suffered_cold_miss)
@@ -6118,11 +6157,10 @@ def _execute_role_attempt(
             with board.lock:
                 wsession = dict(board.sessions.get(existing_worker['worker_session_id']) or {})
             ctx_tokens = _safe_nonneg_int(wsession.get('context_tokens'))
-            ctx_window = _safe_nonneg_int(wsession.get('context_window'))
+            ctx_window = _resolve_worker_context_window(wsession, role, context_tokens=ctx_tokens)
             compaction_cnt = _safe_nonneg_int(wsession.get('compaction_count'))
             if (
                 (ctx_window > 0 and ctx_tokens >= int(ctx_window * INTRA_TURN_ROTATE_CONTEXT_RATIO))
-                or (ctx_window == 0 and ctx_tokens >= INTRA_TURN_ROTATE_FALLBACK_TOKENS)
                 or compaction_cnt >= WORKER_MAX_COMPACTIONS
             ):
                 existing_worker = None
@@ -6144,12 +6182,13 @@ def _execute_role_attempt(
             wsession = dict(board.sessions.get(existing_worker['worker_session_id']) or {})
         ctx_tokens = _safe_nonneg_int(wsession.get('context_tokens'))
         compaction_cnt = _safe_nonneg_int(wsession.get('compaction_count'))
+        ctx_window = _resolve_worker_context_window(wsession, role, context_tokens=ctx_tokens)
         fallback_ctx_tokens, suffered_cold_miss = _coordinator_last_step_cold_miss(
-            wsession, root_sid, role['id'], turn_start_seq,
+            wsession, root_sid, role['id'], turn_start_seq, context_window=ctx_window,
         )
         eff_ctx_tokens = max(ctx_tokens, fallback_ctx_tokens)
         if is_new_turn:
-            if eff_ctx_tokens >= COORDINATOR_HARD_ROTATE_TOKENS:
+            if ctx_window > 0 and eff_ctx_tokens >= int(ctx_window * COORDINATOR_NEW_TURN_ROTATE_CONTEXT_RATIO):
                 existing_worker = None
                 session_rotated = True
                 rotation_reason = 'coordinator_new_turn_high_context'
@@ -6158,7 +6197,7 @@ def _execute_role_attempt(
                 session_rotated = True
                 rotation_reason = 'coordinator_compaction_limit'
         else:
-            if eff_ctx_tokens >= COORDINATOR_INTRA_TURN_HARD_TOKENS:
+            if ctx_window > 0 and eff_ctx_tokens >= int(ctx_window * COORDINATOR_INTRA_TURN_ROTATE_CONTEXT_RATIO):
                 existing_worker = None
                 session_rotated = True
                 rotation_reason = 'coordinator_intra_turn_high_context'

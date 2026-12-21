@@ -105,10 +105,25 @@ class CoordinatorColdCacheRotationTests(_IsolatedTeamTestCase):
         self.assertFalse(res['reply_meta'].get('session_rotated'))
         self.assertIsNone(res['reply_meta'].get('rotation_reason'))
 
-        # Crossing the hard new-turn context ceiling (>= 300k) MUST rotate cleanly.
+        # 310k on Antigravity's 512k window (60.5% < 78%) MUST still reuse rather than hitting a hardcoded 300k ceiling.
         self.board.sessions['coord-worker-old']['context_tokens'] = 310_000
+        self.board.sessions['coord-worker-old']['context_limit'] = 512_000
+        res_mid_ratio = team_orchestrator._execute_role_attempt(
+            self.board, root_sid, cfg, coord_role, '60%窗口继续复用',
+            allow_delegation=True,
+            dynamic_controller=True,
+            turn_start_seq=50,
+            worker_executor=lambda _r, _p, _i: ('60%水位继续复用原主控会话。', 'coord-worker-old'),
+            stop_event=Event(),
+        )
+        self.assertEqual(res_mid_ratio['worker_sid'], 'coord-worker-old')
+        self.assertFalse(res_mid_ratio['reply_meta'].get('session_rotated'))
+        self.assertIsNone(res_mid_ratio['reply_meta'].get('rotation_reason'))
+
+        # Crossing the proportional new-turn context ceiling (>= 78% of 512k = 399,360) MUST rotate cleanly.
+        self.board.sessions['coord-worker-old']['context_tokens'] = 400_000
         res_hard = team_orchestrator._execute_role_attempt(
-            self.board, root_sid, cfg, coord_role, '超硬上限新回合',
+            self.board, root_sid, cfg, coord_role, '超比例上限新回合',
             allow_delegation=True,
             dynamic_controller=True,
             turn_start_seq=99,
@@ -118,6 +133,60 @@ class CoordinatorColdCacheRotationTests(_IsolatedTeamTestCase):
         self.assertEqual(res_hard['worker_sid'], 'coord-worker-fresh')
         self.assertTrue(res_hard['reply_meta'].get('session_rotated'))
         self.assertEqual(res_hard['reply_meta'].get('rotation_reason'), 'coordinator_new_turn_high_context')
+
+    def test_proportional_context_rotation_scales_across_all_models_and_live_limits(self):
+        cases = [
+            # (provider, model, explicit_limit, below_tokens, above_tokens)
+            ('antigravity', 'gemini-4-neon-xhigh', 512_000, 310_000, 400_000),
+            ('codex', 'gpt-6.2-sol', None, 310_000, 371_000),
+            ('codex', 'gpt-5', None, 200_000, 213_000),
+            ('claude', 'claude-opus-4-6', None, 150_000, 156_000),
+            ('claude', 'claude-opus-4-6[1m]', None, 500_000, 780_000),
+            ('codex', 'custom-future-model', 1_000_000, 700_000, 780_000),
+        ]
+        for idx, (provider, model, explicit_limit, below_toks, above_toks) in enumerate(cases):
+            root_sid = f'prop-rot-root-{idx}'
+            worker_sid = f'prop-rot-worker-{idx}'
+            cfg = teams.validate_team_config(teams.tiered_dev_preset())
+            for r in cfg['roles']:
+                if r['id'] == '3-1':
+                    r['host'] = provider
+                    r['model'] = model
+            teams.enable_team_session(root_sid, cfg, virtual_root=True)
+            coord_role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+            now = time.time()
+            self.board.sessions[root_sid] = {
+                'session_id': root_sid, 'provider': provider, 'cwd': str(self.workspace), 'status': 'running',
+            }
+            wrec = {
+                'session_id': worker_sid, 'provider': provider, 'model': model,
+                'cwd': str(self.workspace), 'status': 'completed',
+                'context_tokens': below_toks, 'compaction_count': 0,
+                'last_activity_at': now - 30.0, 'updated_at': now - 30.0,
+            }
+            if explicit_limit is not None:
+                wrec['context_limit'] = explicit_limit
+            self.board.sessions[worker_sid] = wrec
+            teams.bind_worker_session(root_sid, '3-1', worker_sid, provider, worker_sid)
+            teams.advance_worker_cursor(root_sid, '3-1', 5)
+
+            res_below = team_orchestrator._execute_role_attempt(
+                self.board, root_sid, cfg, coord_role, '低于比例阈值',
+                allow_delegation=True, dynamic_controller=True, turn_start_seq=10,
+                worker_executor=lambda _r, _p, _i, ws=worker_sid: ('复用', ws),
+                stop_event=Event(),
+            )
+            self.assertFalse(res_below['reply_meta'].get('session_rotated'), f'case={cases[idx]}')
+
+            self.board.sessions[worker_sid]['context_tokens'] = above_toks
+            res_above = team_orchestrator._execute_role_attempt(
+                self.board, root_sid, cfg, coord_role, '达到比例阈值',
+                allow_delegation=True, dynamic_controller=True, turn_start_seq=99,
+                worker_executor=lambda _r, _p, _i, j=idx: ('轮换', f'prop-rot-fresh-{j}'),
+                stop_event=Event(),
+            )
+            self.assertTrue(res_above['reply_meta'].get('session_rotated'), f'case={cases[idx]}')
+            self.assertEqual(res_above['reply_meta'].get('rotation_reason'), 'coordinator_new_turn_high_context')
 
     def test_does_not_rotate_warm_mid_turn_or_root_worker_or_low_context(self):
         # 1. A warm continuation below the hard context limit stays in the existing worker.

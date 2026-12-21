@@ -106,13 +106,14 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
     def test_ttl_constant_calibrated_to_540_seconds(self):
         self.assertEqual(team_orchestrator.COORDINATOR_COLD_CACHE_TTL_SECS, 600.0)
         self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS, 200_000)
-        self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_HARD_TOKENS, 280_000)
-        self.assertEqual(team_orchestrator.COORDINATOR_COLD_MISS_MIN_UNCACHED, 180_000)
+        self.assertEqual(team_orchestrator.COORDINATOR_NEW_TURN_ROTATE_CONTEXT_RATIO, 0.78)
+        self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_ROTATE_CONTEXT_RATIO, 0.78)
+        self.assertEqual(team_orchestrator.COORDINATOR_COLD_MISS_MIN_RATIO, 0.45)
         self.assertEqual(team_orchestrator.COORDINATOR_COLD_MISS_MAX_CACHE_RATIO, 0.25)
 
     def test_intra_turn_rotates_on_cold_cache_and_preserves_turn_spec(self):
-        # P3: Waiting >10m at 210k (< 280k hard ceiling) MUST NOT rotate on idle time alone;
-        # crossing hard ceiling (>= 280k) rotates and preserves turn_spec.
+        # P3: Waiting >10m at 210k (< 78% of 512k) MUST NOT rotate on idle time alone;
+        # crossing proportional hard ceiling (>= 78% of 512k = 399,360) rotates and preserves turn_spec.
         root_sid = 'intra-cold-cache'
         cfg, coord_role = self._setup_coord(
             root_sid,
@@ -138,7 +139,7 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         self.assertFalse(res_idle['reply_meta'].get('session_rotated'))
         self.assertIsNone(res_idle['reply_meta'].get('rotation_reason'))
 
-        self.board.sessions['coord-w-intra-cold-cache']['context_tokens'] = 290_000
+        self.board.sessions['coord-w-intra-cold-cache']['context_tokens'] = 400_000
         captured_turn_specs = []
         orig_builder = teams.build_worker_prompt_with_delta
 
@@ -165,12 +166,12 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         self.assertEqual(latest_coord['meta'].get('rotation_reason'), 'coordinator_intra_turn_high_context')
 
     def test_intra_turn_rotates_on_hard_context_and_empirical_cold_miss(self):
-        # 1. Hard context (>= 280K) even when warm (idle_age = 30s)
+        # 1. Hard context (>= 78% of 512k = 399,360) even when warm (idle_age = 30s)
         root_hard = 'intra-hard-ctx'
         cfg, coord_role = self._setup_coord(
             root_hard,
             cursor_seq=10,
-            ctx_tokens=290_000,
+            ctx_tokens=400_000,
             idle_age=30.0,
         )
         res_hard = team_orchestrator._execute_role_attempt(
@@ -196,9 +197,9 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
             meta={
                 'is_coordinator': True,
                 'turn_metrics': {
-                    'input_tokens': 190_000,
+                    'input_tokens': 230_000,
                     'cache_write_tokens': 10_000,
-                    'cache_read_tokens': 20_000,  # 20k / 220k = 9.1% < 25%
+                    'cache_read_tokens': 20_000,  # 240k >= 45% of 512k; 20k / 260k = 7.7% < 25%
                 },
             },
         )
