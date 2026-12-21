@@ -341,6 +341,39 @@ class CapabilitySyncServiceTests(unittest.TestCase):
         self.assertEqual(self.a.get_devices()['repos']['company']['devices'], [])
         self.assertEqual(self.a.get_devices()['devices'], [])
 
+    def test_status_publish_failure_keeps_local_snapshot_until_recovery(self):
+        scope = 'company'
+        repos = {scope: {'url': str(self.remotes[scope])}}
+        payload = {'scope': scope, 'timestamp': 20, 'files_synced': 'current',
+                   'version': 'current', 'skills_count': 16, 'clis_count': 4}
+        stale = {'device_id': 'local', 'scope': scope, 'timestamp': 10,
+                 'files_synced': None, 'skills_count': 0, 'clis_count': 0}
+        other = {**stale, 'device_id': 'other'}
+        state = {}
+        with patch.object(git_engine, 'fetch_device_statuses', return_value=[stale, other]), \
+                patch.object(git_engine, 'publish_device_status') as publish:
+            publish.return_value = {'ok': False, 'error': 'branch_protected'}
+            self.a._refresh_devices(state, scope, repos[scope], payload, 'local', {})
+            expected = {**payload, 'device_id': 'local', 'status_publish_error': 'branch_protected'}
+            view = self.a._get_devices(state, repos)
+            self.assertEqual(view['repos'][scope]['status_publish_error'], 'branch_protected')
+            self.assertEqual(view['repos'][scope]['devices'], [other, expected])
+            local = next(row for row in view['devices'] if row['device_id'] == 'local')['repos'][scope]
+            self.assertEqual(local, {**expected, 'status': 'available',
+                                     'visibility': 'available', 'available': True})
+
+            publish.return_value = {'ok': True}
+            self.a._refresh_devices(state, scope, repos[scope], payload, 'local', {})
+            view = self.a._get_devices(state, repos)
+            self.assertNotIn('status_publish_error', view['repos'][scope])
+            self.assertEqual(view['repos'][scope]['devices'], [other, {**payload, 'device_id': 'local'}])
+
+            publish.return_value = {'ok': False, 'error': 'auth_error', 'auth_error': True}
+            self.a._refresh_devices(state, scope, repos[scope], payload, 'local', {})
+            view = self.a._get_devices(state, repos)
+            self.assertFalse(view['repos'][scope]['available'])
+            self.assertEqual(view['devices'], [])
+
     def test_concurrent_edit_after_initial_scan_is_blocked_and_reported(self):
         self.initialize(self.a)
         self.assertTrue(self.a.create_skill('checked-skill', 'personal', '# Original\n')['sync']['ok'])

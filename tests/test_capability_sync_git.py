@@ -11,6 +11,18 @@ from tatai.core.capability_sync import git_engine, scanner
 
 
 class CapabilitySyncGitTests(unittest.TestCase):
+    def test_protected_branch_server_messages(self):
+        for message in (
+            b"Application: You are not allow to operate the branch as it is protected.",
+            b"remote: This branch is protected.",
+            b"remote: refs/heads/tower-status/device is protected.",
+            b"remote: You are not allow to operate the branch.",
+            b"remote: You are not allowed to operate the branch.",
+        ):
+            with self.subTest(message=message):
+                result = subprocess.CompletedProcess(["git", "push"], 1, b"", message)
+                self.assertEqual(git_engine._git_error(result, "push").code, "branch_protected")
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="capability-sync-test-")
         self.addCleanup(temp.cleanup)

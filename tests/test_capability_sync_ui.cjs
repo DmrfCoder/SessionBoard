@@ -281,11 +281,11 @@ test('setup probes unsaved settings, previews initialization, confirms rollback 
   await f.control('确认执行').click();
   assert.deepEqual(f.lastWrite(), {method: 'POST', path: `${API}/rollback`,
     data: {scope: 'company', commit_sha: f.status.history.company[0].commit}});
-  f.control('停用并清理全部托管软链').click();
+  f.control('停用并清理由 Tower 管理的快捷入口').click();
   assert.equal(f.lastWrite().path, `${API}/rollback`);
   f.control('取消').click();
   assert.equal(f.dialog().query(node => node.textContent === '确认执行'), undefined);
-  f.control('停用并清理全部托管软链').click();
+  f.control('停用并清理由 Tower 管理的快捷入口').click();
   await f.control('确认执行').click();
   assert.equal(f.lastWrite().path, `${API}/uninstall`);
 });
@@ -379,6 +379,7 @@ test('late status response from a previous computer is discarded', async () => {
   }]}}));
   await pending;
   assert.doesNotMatch(f.dialog().textContent, /旧电脑/);
+  f.control(UNSAFE).click();
   assert.match(f.dialog().textContent, /arm64/);
 });
 
@@ -632,7 +633,7 @@ test('remote owner can initialize, dedup, resolve conflicts, align CLI, create s
   await form.fire('submit');
   assert.equal(f.lastWrite().path, `${API}/skills/create`);
   f.tab('setup');
-  f.control('停用并清理全部托管软链').click();
+  f.control('停用并清理由 Tower 管理的快捷入口').click();
   await f.control('确认执行').click();
   assert.equal(f.lastWrite().path, `${API}/uninstall`);
   const stale = f.control('扫描并预览分仓');
@@ -703,7 +704,7 @@ test('overview keeps versions and loading boundaries in collapsed technical deta
   assert.doesNotMatch(f.dialog().textContent, /私人能力/);
   f.net.transport = {};
   await f.board.refresh();
-  assert.equal(f.dialog().query(n => n.tag === 'button' && n.textContent === '全部 (2)').getAttribute('aria-pressed'), 'true');
+  assert.equal(f.dialog().query(n => n.tag === 'button' && n.textContent === '全部来源 (2)').getAttribute('aria-pressed'), 'true');
 });
 
 
@@ -765,4 +766,65 @@ test('creation offers cancel and collapses form after success; item metadata sta
   await form.fire('submit');
   assert.equal(f.dialog().query(n => n.tag === 'form'), undefined);
   f.board.destroy();
+});
+
+
+test('local sync stays visible while status publication errors are explained without codes', async () => {
+  const f = await fixture();
+  f.status.device_id = f.status.devices[0].device_id;
+  f.status.repos.company = {...available, status_publish_error: 'branch_protected'};
+  f.status.devices[0].repos.company = {...available, status_publish_error: 'push_failed'};
+  await f.board.open();
+  const table = f.dialog().query(n => n.tag === 'table');
+  assert.match(table.textContent, /本机/);
+  assert.doesNotMatch(table.textContent, /arm64|branch_protected|push_failed/);
+  assert.match(table.textContent, /已同步/);
+  assert.match(table.textContent, /状态暂未上报至远端，本机同步不受影响/);
+  assert.match(f.dialog().textContent, /远端状态分支受保护，本机已同步/);
+  f.control(UNSAFE).click();
+  assert.match(f.dialog().textContent, /架构：arm64/);
+  f.board.destroy();
+});
+
+test('catalogue hides empty types and only expands substantive descriptions', async () => {
+  const f = await fixture();
+  f.status.inventory = {skills: [
+    {name: 'same', scope: 'company', summary: 'Generate tests', description: 'Generate tests.'},
+    {name: 'prefix', scope: 'company', summary: 'Generate tests', description: 'Use this skill when the user wants to Generate tests.'},
+    {name: 'long', scope: 'company', summary: 'Generate tests', description: 'Generate tests and verify edge cases in the project.'},
+  ]};
+  await f.board.open('assets');
+  assert.equal(f.dialog().query(n => n.tag === 'button' && n.textContent === '全局规则 (0)'), undefined);
+  assert.equal(f.dialog().query(n => n.tag === 'button' && n.textContent === '插件 (0)'), undefined);
+  assert.ok(f.control('全部来源 (3)'));
+  assert.ok(f.control('全部类型 (3)'));
+  assert.equal(f.dialog().all(n => n.tag === 'button' && n.textContent === '展开完整说明').length, 1);
+  const heading = f.dialog().query(n => n.className === 'cap-sync-catalogue-heading');
+  assert.match(heading.textContent, /我的能力（3）.*新建 Skill/);
+  f.board.destroy();
+});
+
+test('configured repositories and rescan collapse; empty configuration and probe preview open', async () => {
+  const f = await fixture();
+  f.status.config.repos.personal.url = '';
+  await f.board.open('setup');
+  const details = () => f.dialog().all(n => n.tag === 'details' && n.children[0]?.textContent === '修改仓库地址或检测权限');
+  assert.equal(details()[0].getAttribute('open'), undefined);
+  assert.equal(details()[1].getAttribute('open'), '');
+  const rescan = () => f.dialog().query(n => n.tag === 'details' && n.children[0]?.textContent === '重新扫描本机能力与分仓');
+  assert.equal(rescan().getAttribute('open'), undefined);
+  const save = f.control('保存设置');
+  assert.equal(save.className, 'cn-btn cn-btn-primary');
+  assert.equal(save.parent.className, 'cap-sync-actions');
+  await f.control('检测仓库权限').click();
+  assert.equal(details()[0].getAttribute('open'), '');
+  await f.control('扫描并预览分仓').click();
+  assert.equal(rescan().getAttribute('open'), '');
+  assert.doesNotMatch(f.dialog().textContent, /托管软链/);
+  f.board.destroy();
+  const fresh = await fixture();
+  fresh.status.repos.company = {...available, files_synced: null};
+  await fresh.board.open('setup');
+  assert.equal(fresh.dialog().query(n => n.tag === 'details' && n.children[0]?.textContent === '重新扫描本机能力与分仓').getAttribute('open'), '');
+  fresh.board.destroy();
 });

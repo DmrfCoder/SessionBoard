@@ -53,6 +53,8 @@ def _git_error(result: subprocess.CompletedProcess, operation: str) -> GitError:
     if any(marker in output for marker in (
         b"protected branch", b"protected ref", b"gh006", b"gh013",
         b"branch policy", b"branch permission",
+        b"is protected", b"not allow to operate the branch",
+        b"not allowed to operate the branch",
     )):
         return GitError("branch_protected", "The server protects this branch.")
     if re.search(rb"permission to [^\r\n]+ denied", output) or any(marker in output for marker in (

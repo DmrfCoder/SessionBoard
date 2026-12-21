@@ -10,6 +10,7 @@ import re
 import shutil
 import stat
 from threading import Lock
+from unicodedata import east_asian_width
 
 from .models import HOST_SKILL_DIRS, SCOPES, capability_sync_root
 from .plugins_cli_rules import _NATIVE_MANIFESTS, _PLUGIN_DIRS, _PROTECTED, _directory, _plugin_hosts
@@ -711,17 +712,19 @@ def _description_manifest(path: Path) -> dict:
     return result if isinstance(result, dict) else {}
 
 
-def _skill_description(text: str) -> str:
+def _skill_display_fields(text: str) -> dict:
     lines = text.splitlines()
+    fields = {}
     if lines and lines[0].strip() == '---':
         end = next((i for i, line in enumerate(lines[1:], 1) if line.rstrip() in ('---', '...')), None)
         if end is None:
-            return ''
+            return fields
         for index, line in enumerate(lines[1:end], 1):
-            match = re.fullmatch(r'description:\s*(.*)', line)
+            match = re.fullmatch(r'(description|summary|title):\s*(.*)', line)
             if not match:
                 continue
-            value = match[1].strip()
+            key, value = match.groups()
+            value = value.strip()
             continuation = []
             for tail in lines[index + 1:end]:
                 if tail and not tail[0].isspace():
@@ -732,14 +735,16 @@ def _skill_description(text: str) -> str:
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 if value.startswith('"'):
                     try:
-                        return json.loads(value)
+                        value = json.loads(value)
                     except ValueError:
-                        pass
-                return value[1:-1].replace("''", "'")
+                        value = value[1:-1]
+                else:
+                    value = value[1:-1].replace("''", "'")
             if value:
-                return value
-            break
+                fields.setdefault(key, value)
         lines = lines[end + 1:]
+    if 'description' in fields:
+        return fields
     fenced = False
     paragraph = []
     for line in lines:
@@ -751,7 +756,8 @@ def _skill_description(text: str) -> str:
                 break
             continue
         paragraph.append(line)
-    return ' '.join(paragraph)
+    fields['description'] = ' '.join(paragraph)
+    return fields
 
 
 def _plain_description(value) -> str:
@@ -764,20 +770,48 @@ def _plain_description(value) -> str:
 
 
 def _description_limit(value: str, maximum: int) -> str:
-    if len(value) <= maximum:
-        return value
-    end = max(value.rfind(char, 0, maximum - 1) for char in (' ', '，', '、', '；', ',', ';'))
-    return value[:end if end >= maximum // 2 else maximum - 1].rstrip() + '…'
+    width = 0
+    ellipsis_end = 0
+    word_end = 0
+    for index, char in enumerate(value):
+        if char in ' ，、；,;' and maximum // 2 <= width < maximum:
+            word_end = index
+        width += 2 if east_asian_width(char) in ('W', 'F') else 1
+        if width < maximum:
+            ellipsis_end = index + 1
+        if width > maximum:
+            return value[:word_end or ellipsis_end].rstrip() + '…'
+    return value
+
+
+def _functional_summary(description: str) -> str:
+    description = re.sub(r'^\[Official\]\s*(?:（[^）]*）|\([^)]*\))?[\s。.!！？:：-]*',
+                         '', description, flags=re.IGNORECASE)
+    sentences = re.split(r'(?<=[。！？!?])\s*|(?<=\.)\s+|\s*(?:适用场景|触发词)[：:]'
+                         r'|\s+(?:Use when|Triggers?:)\s*', description, flags=re.IGNORECASE)
+    for sentence in sentences:
+        sentence = sentence.strip()
+        if sentence and not re.match(
+            r'^(?:强制工作流|非可选指导|Mandatory workflow\b|Non-optional guidance\b)'
+            r'|^(?:请注意|注意|Note|Important|Read this first)[。.!！？:：]*$',
+            sentence, flags=re.IGNORECASE,
+        ):
+            return sentence
+    return description
 
 
 def describe_capability(kind: str, path: Path | None, *, name=None) -> dict:
     """Read display text from bounded local manifests without following symlinks."""
     name = name or (path.stem if path is not None else '')
     title = ''
+    summary = ''
     description = ''
     if kind == 'skill' and path is not None:
         try:
-            description = _skill_description(_description_bytes(path / 'SKILL.md').decode('utf-8-sig', 'replace'))
+            fields = _skill_display_fields(_description_bytes(path / 'SKILL.md').decode('utf-8-sig', 'replace'))
+            title = _plain_description(fields.get('title'))
+            summary = _plain_description(fields.get('summary'))
+            description = fields.get('description', '')
         except (OSError, ValueError):
             pass
     elif kind == 'plugin' and path is not None:
@@ -797,10 +831,13 @@ def describe_capability(kind: str, path: Path | None, *, name=None) -> dict:
     elif kind == 'rule':
         description = '同步写入各 AI 宿主的通用全局协作规则。'
     description = _plain_description(description)
-    summary = re.split(r'(?<=[。！？!?])\s*|(?<=\.)\s+|\s*(?:适用场景|触发词)[：:]|\s+(?:Use when|Triggers?:)\s*',
-                       description, maxsplit=1, flags=re.IGNORECASE)[0].strip()
-    metadata = {'summary': _description_limit(summary or description, 110),
-                'description': _description_limit(description, 600)}
+    summary = summary or _functional_summary(description)
+    cleaned = re.sub(r'^Use this (?:skill )?when (?:a|the) user (?:asks|wants) to\s+',
+                     '', summary, flags=re.IGNORECASE)
+    if cleaned != summary:
+        summary = cleaned[:1].upper() + cleaned[1:]
+    metadata = {'summary': _description_limit(summary, 200),
+                'description': _description_limit(description, 1200)}
     if title and title != name:
         metadata['title'] = _description_limit(title, 110)
     return metadata

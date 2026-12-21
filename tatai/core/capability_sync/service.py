@@ -901,14 +901,17 @@ class CapabilitySyncService:
         repo_state.update(status='available', visibility='available', available=True)
         published = git_engine.publish_device_status(
             checkout, repo_url=repo['url'], device_id=device_id, payload=payload)
+        local = {**payload, 'device_id': device_id}
         if published['ok']:
             repo_state.pop('status_publish_error', None)
-            repo_state['devices'] = [row for row in repo_state['devices'] if row.get('device_id') != device_id]
-            repo_state['devices'].append({**payload, 'device_id': device_id})
         else:
             repo_state['status_publish_error'] = published.get('error')
             if published.get('auth_error'):
                 repo_state.update(status='unavailable', visibility='unavailable', available=False, devices=[])
+                return
+            local['status_publish_error'] = published.get('error')
+        repo_state['devices'] = [row for row in repo_state['devices'] if row.get('device_id') != device_id]
+        repo_state['devices'].append(local)
 
     def sync_now(self, trigger='manual', run_cli_reconcile=True):
         with self._write_view():

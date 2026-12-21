@@ -21,6 +21,8 @@ const QUARANTINE_REASONS = {
   safety_gate: '未通过同步安全门禁',
 };
 const FRIENDLY_REASONS = {
+  branch_protected: '远端状态分支受保护，本机已同步但暂未向其他电脑同步状态',
+  push_failed: '状态暂未上报至远端，本机同步不受影响',
   unmanaged_plugin: '目标电脑已有同名插件且内容不同，为防覆盖暂未自动接管',
   simultaneous_edits: '本机与远端同时修改，需确认保留版本',
   local_edit: '本机有未同步修改', cli_missing: '尚未安装', cli_outdated: '版本偏旧待升级',
@@ -48,6 +50,11 @@ export const records = value => Array.isArray(value) ? value
 const display = value => typeof value === 'string' || typeof value === 'number' ? value : '—';
 const count = value => Math.max(0, Number(Array.isArray(value) ? value.length : value) || 0);
 const time = value => formatTimestamp(typeof value === 'string' && /T/.test(value) ? Date.parse(value) : value);
+const meaningfulDescription = asset => {
+  const normalize = value => (value || '').trim().replace(/^Use (?:this (?:skill )?)?when (?:a|the) user (?:asks|wants) to\s+/i, '').replace(/[。.!！?？…]+$/, '').toLowerCase();
+  const summary = normalize(asset.summary), description = normalize(asset.description);
+  return Boolean(description && (asset.summary?.endsWith('…') || (description.length > summary.length + 8 && !description.endsWith(summary))));
+};
 const shortVersion = value => typeof value === 'string' ? value.slice(0, 12) : '—';
 export const visibleRepo = repo => repo?.available === true || (repo?.available == null && repo?.status === 'available');
 
@@ -137,6 +144,7 @@ function renderOverview(state, ui, v) {
       p(numbers, 'cap-sync-pack-count'), p(`${state.config?.auto_sync ? '全自动同步' : '手动同步'} · 上次同步 ${time(repo.synced_at)}`),
       count(repo.pending_publish) ? pill(`待发布 ${count(repo.pending_publish)}`, 'warn') : null,
       count(repo.blocked) ? pill(`门禁拦截 ${count(repo.blocked)}`, 'error') : null,
+      repo.status_publish_error ? p(friendlyReason(repo.status_publish_error), 'cap-sync-status-notice') : null,
       v.actions(command('立即同步', 'sync', {scope}, {disabled: state.config?.enabled === false}),
         button('查看能力', () => ui.viewScope(scope), {write: false})));
 
@@ -189,20 +197,21 @@ function renderOverview(state, ui, v) {
     const pills = Object.entries(statuses).map(([key, total]) => pill(`${HEALTH[key][0]} ${total}`, HEALTH[key][1]));
     return pills.length ? pills : p('待体检');
   };
-  const matrix = devices.length ? node('div', {className: 'cap-sync-table-wrap', attrs: {tabindex: '0', 'aria-label': '多电脑同步矩阵'}},
-    node('table', {className: 'cap-sync-table', attrs: {'aria-label': '多电脑同步矩阵'}},
+  const matrix = devices.length ? node('div', {className: 'cap-sync-table-wrap', attrs: {tabindex: '0', 'aria-label': '各电脑同步状态'}},
+    node('table', {className: 'cap-sync-table', attrs: {'aria-label': '各电脑同步状态'}},
       node('thead', {}, node('tr', {}, ...headers.map(text => node('th', {text, attrs: {scope: 'col'}})))),
       node('tbody', {}, ...devices.map(device => node('tr', {dataset: {selected: selected === device}},
         node('th', {attrs: {scope: 'row'}},
           button(display(device.device_name || device.name || device.device_id), () => ui.selectDevice(device.device_id),
             {write: false, className: 'cap-sync-device', attrs: {'aria-expanded': selected === device}}),
-          p(display(device.arch || device.architecture))),
+          device.device_id && device.device_id === state.device_id ? p('本机') : null),
         ...SCOPES.map(scope => {
           const repo = device.repos?.[scope];
           const visible = scopeVisible(state, scope) && visibleRepo(repo);
-          return cell(pill(visible ? repo.files_synced ? '已同步' : '待同步' : UNAVAILABLE,
+          return cell(node('div', {className: 'cap-sync-status-cell'}, pill(visible ? repo.files_synced ? '已同步' : '待同步' : UNAVAILABLE,
             visible ? repo.files_synced ? 'ok' : 'warn' : 'neutral',
-            visible && repo.files_synced ? {attrs: {title: shortVersion(repo.files_synced)}} : {}));
+            visible && repo.files_synced ? {attrs: {title: shortVersion(repo.files_synced)}} : {}),
+            visible && repo.status_publish_error ? p(friendlyReason(repo.status_publish_error), 'cap-sync-status-notice') : null));
         }),
         cell(hubSummary(device)),
         cell(cliSummary(device)),
@@ -212,6 +221,7 @@ function renderOverview(state, ui, v) {
     node('div', {className: 'cap-sync-actions'},
       node('h3', {text: `${display(selected.device_name || selected.name || selected.device_id)} · 单机详情`}),
       button('关闭详情', () => ui.selectDevice(null), {write: false})),
+    p(`架构：${display(selected.arch || selected.architecture || reports(selected)[0]?.arch)}`),
     node('details', {className: 'cap-sync-tech-details'}, node('summary', {text: '各 AI 工具生效时机'}),
       ...deviceBoundaries(selected).map(line => p(line))),
     reports(selected).some(repo => repo.details_truncated) ? p('该电脑仅上报了部分资产明细。') : null,
@@ -221,7 +231,7 @@ function renderOverview(state, ui, v) {
           friendlyReason(asset.reason || asset.error)].filter(Boolean).map(text => p(text))), v.health(asset.status))),
   ) : null;
   return node('div', {className: 'cap-sync-view'}, node('div', {className: 'cap-sync-packs'}, ...packs),
-    card('多电脑同步矩阵', matrix, drawer),
+    card('各电脑同步状态', matrix, drawer),
     node('details', {className: 'cap-sync-tech-details'}, node('summary', {text: '技术详情（同步版本号与各 AI 工具生效时机）'}),
       ...visibleScopes.map(scope => p(`${SCOPE_LABELS[scope]} · ${shortVersion(state.repos[scope].version)}`)),
       ...boundaryLines(state.host_reload_boundary).map(line => p(line))));
@@ -294,20 +304,20 @@ function renderAssets(state, ui, v) {
   const f = ui.filters || {};
   const filtered = visible.filter(asset => (!f.scope || asset.scope === f.scope) && (!f.kind || asset.kind === f.kind)
     && [asset.name, asset.title, asset.summary, asset.description].join(' ').toLowerCase().includes((f.query || '').toLowerCase()));
-  const filterButtons = (key, options) => actions(...options.map(([value, label]) => button(`${label} (${visible.filter(asset => !value || asset[key] === value).length})`,
+  const filterButtons = (key, options) => actions(...options.filter(([value]) => key !== 'kind' || !value || f.kind === value || visible.some(asset => asset.kind === value)).map(([value, label]) => button(`${label} (${visible.filter(asset => !value || asset[key] === value).length})`,
     () => ui.filter(key, value), {write: false, className: 'cap-sync-filter', attrs: {'aria-pressed': (f[key] || '') === value}})));
   const visibleConflicts = records(conflicts).filter(asset => scopeVisible(state, asset.scope));
   const dedupIssues = ['scope_collisions', 'divergent_conflicts', 'errors'].some(key => rows(dedup[key]).length);
   const healthy = duplicateCount === 0 && !records(quarantine).length && !visibleConflicts.length && !dedupIssues;
-  const catalogue = card(`已纳管能力（${visible.length}）`,
-    actions(button('＋ 新建 Skill', () => ui.toggleCreate(), {attrs: {'aria-expanded': Boolean(ui.showCreate)}}),
-      visible.some(asset => asset.kind === 'cli') ? command('体检并对齐 CLI', 'cli/align', {apply_changes: true}) : null),
+  const catalogue = node('section', {className: 'cap-sync-card'},
+    node('div', {className: 'cap-sync-catalogue-heading'}, node('h3', {text: `我的能力（${visible.length}）`}), actions(button('＋ 新建 Skill', () => ui.toggleCreate(), {attrs: {'aria-expanded': Boolean(ui.showCreate)}}),
+      visible.some(asset => asset.kind === 'cli') ? command('体检并对齐 CLI', 'cli/align', {apply_changes: true}) : null)),
     ui.showCreate ? newSkill : null,
-    node('input', {type: 'search', className: 'cn-input cap-sync-search', value: f.query || '',
+    node('div', {className: 'cap-sync-filters'}, node('input', {type: 'search', className: 'cn-input cap-sync-search', value: f.query || '',
       attrs: {'aria-label': '搜索能力'}, placeholder: '搜索名称或功能', on: {input: event => ui.filter('query', event.target.value)}}),
-    filterButtons('scope', [['', '全部'], ...SCOPES.filter(scope => scopeVisible(state, scope)).map(scope => [scope, SCOPE_LABELS[scope]]),
-      ...(visible.some(asset => asset.scope === 'upstream_cli') ? [['upstream_cli', '上游托管']] : [])]),
-    filterButtons('kind', [['', '全部'], ['skill', 'Skill'], ['plugin', '插件'], ['cli', 'CLI'], ['rule', '全局规则']]),
+    filterButtons('scope', [['', '全部来源'], ...SCOPES.filter(scope => scopeVisible(state, scope)).map(scope => [scope, SCOPE_LABELS[scope]]),
+      ...(visible.some(asset => asset.scope === 'upstream_cli') ? [['upstream_cli', '上游托管']] : [])])),
+    filterButtons('kind', [['', '全部类型'], ['skill', 'Skill'], ['plugin', '插件'], ['cli', 'CLI'], ['rule', '全局规则']]),
     filtered.length ? list(filtered, '', asset => {
       const key = `${asset.scope}/${asset.kind}/${asset.name}`;
       const expanded = ui.expanded?.has(key);
@@ -318,7 +328,7 @@ function renderAssets(state, ui, v) {
           v.pill(KINDS[asset.kind]), v.pill({company: '公司', personal: '个人', upstream_cli: '上游托管'}[asset.scope]),
           asset.installed_version ? node('span', {className: 'cap-sync-muted', text: asset.installed_version}) : null), health(asset.status)),
         p(expanded ? asset.description : asset.summary || asset.description?.slice(0, 110) || '暂无功能说明'),
-        asset.description && asset.description.length > (asset.summary || '').length
+        meaningfulDescription(asset)
           ? button(expanded ? '收起' : '展开完整说明', () => ui.toggleDescription(key), {write: false, className: 'cap-sync-inline'}) : null,
         friendlyReason(asset.reason) ? p(friendlyReason(asset.reason), 'cap-sync-reason') : null);
     }) : node('div', {}, p('没有匹配的能力'), button('清除筛选', () => ui.clearFilters(), {write: false})));
@@ -354,11 +364,14 @@ function renderSetup(state, ui, v) {
     const textField = (label, key) => field(label, node('input', {...fieldOpts, type: 'text',
       value: repo[key], on: {input: event => { repo[key] = event.target.value; ui.updateConfig(); }}}));
     return card(SCOPE_LABELS[scope], check('订阅此仓库', repo.enabled, value => { repo.enabled = value; ui.updateConfig(true); }),
+      repo.url.trim() ? p(`已接入 · 同步分支 ${repo.branch}`) : p('尚未配置仓库'),
+      node('details', {className: 'cap-sync-tech-details', attrs: {open: !repo.url.trim() || ui.probes[scope] ? '' : undefined}},
+        node('summary', {text: '修改仓库地址或检测权限'}),
       textField('Git 仓库 URL', 'url'), textField('同步分支', 'branch'),
       button('检测仓库权限', () => repo.url.trim() && repo.branch.trim()
         ? ui.action('repos/probe', {scope, url: repo.url.trim(), branch: repo.branch.trim()})
         : ui.feedback('请填写 Git 仓库 URL 和同步分支。')),
-      probeResult(ui.probes[scope]));
+      probeResult(ui.probes[scope])));
   });
   const preview = ui.preview;
   const canAssignTo = (asset, scope) => asset.canAssign && config.repos[scope]?.enabled;
@@ -407,8 +420,9 @@ function renderSetup(state, ui, v) {
           {scope, commit_sha: version.commit}))))));
   return node('div', {className: 'cap-sync-view'}, card('同步设置', ...switches),
     node('div', {className: 'cap-sync-packs'}, ...repos),
-    button('保存设置', () => ui.action('config', config)),
-    wizard, node('details', {className: 'cap-sync-tech-details'}, node('summary', {text: '版本历史'}), ...history),
-    node('details', {className: 'cap-sync-tech-details'}, node('summary', {text: '安全卸载'}), button('停用并清理全部托管软链', () => ui.confirm(
-      '停用能力同步并移除 Tower 创建的托管软链？', 'uninstall', {confirmed: true}))));
+    actions(button('保存设置', () => ui.action('config', config), {className: 'cn-btn cn-btn-primary'})),
+    node('details', {className: 'cap-sync-tech-details', attrs: {open: preview || !SCOPES.some(scope => scopeVisible(state, scope) && state.repos?.[scope]?.files_synced) ? '' : undefined}},
+      node('summary', {text: '重新扫描本机能力与分仓'}), wizard), node('details', {className: 'cap-sync-tech-details'}, node('summary', {text: '版本历史'}), ...history),
+    node('details', {className: 'cap-sync-tech-details'}, node('summary', {text: '安全卸载'}), button('停用并清理由 Tower 管理的快捷入口', () => ui.confirm(
+      '停用能力同步并移除由 Tower 管理的快捷入口？', 'uninstall', {confirmed: true}))));
 }

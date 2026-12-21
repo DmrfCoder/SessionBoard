@@ -31,12 +31,43 @@ class CapabilitySyncTests(unittest.TestCase):
                 self.assertTrue(meta['description'].startswith(expected))
         asset = self.skill('codex', 'bounded', '# Name\n\n' + 'Detail ' * 1600)
         meta = scanner.describe_capability('skill', asset)
-        self.assertLessEqual(len(meta['description']), 600)
-        self.assertLessEqual(len(meta['summary']), 110)
+        self.assertLessEqual(len(meta['description']), 1200)
+        self.assertLessEqual(len(meta['summary']), 200)
         marker = asset / 'SKILL.md'
         marker.unlink()
         marker.symlink_to(self.write(self.root / 'external.md', 'External content.'))
         self.assertEqual(scanner.describe_capability('skill', asset)['description'], '')
+
+    def test_skill_explicit_summary_and_title(self):
+        asset = self.skill('codex', 'display-demo', '---\ntitle: "Patch Review"\n'
+                           'summary: >-\n  Review patches.\n  Highlight risky changes.\n'
+                           'description: Inspect a diff and report findings.\n---\n')
+        self.assertEqual(scanner.describe_capability('skill', asset), {
+            'title': 'Patch Review', 'summary': 'Review patches. Highlight risky changes.',
+            'description': 'Inspect a diff and report findings.',
+        })
+
+    def test_summary_skips_metadata_and_removes_routing_prefix(self):
+        for prefix in ('强制工作流 — 非可选指导。', 'Mandatory workflow. ',
+                       '[Official]（团队维护）', 'Note. '):
+            with self.subTest(prefix=prefix):
+                description = prefix + 'Use this skill when the user wants to review patches. Include findings.'
+                asset = self.skill('codex', 'summary-demo', f'---\ndescription: "{description}"\n---\n')
+                self.assertEqual(scanner.describe_capability('skill', asset), {
+                    'summary': 'Review patches.', 'description': description,
+                })
+
+    def test_summary_preserves_long_english_sentence_and_bounds_wide_text(self):
+        sentence = ('Use browser tools to inspect application requests, diagnose page rendering errors, '
+                    'and measure performance before and after a change.')
+        asset = self.skill('codex', 'english-description', f'---\ndescription: {sentence}\n---\n')
+        self.assertEqual(scanner.describe_capability('skill', asset)['summary'], sentence)
+        exact = 'A' * 198 + '宽'
+        self.assertEqual(scanner._description_limit(exact, 200), exact)
+        asset = self.skill('codex', 'wide-description', '# Title\n\n' + '宽' * 700)
+        meta = scanner.describe_capability('skill', asset)
+        self.assertEqual(meta['summary'], '宽' * 99 + '…')
+        self.assertEqual(meta['description'], '宽' * 599 + '…')
 
     def test_plugin_and_cli_descriptions_use_native_manifests_and_fallbacks(self):
         manifest = self.write(self.root / 'sample/.claude-plugin/plugin.json',

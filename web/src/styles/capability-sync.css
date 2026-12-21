@@ -153,12 +153,12 @@
 /* Keep the capability catalogue the visual focus; diagnostics are opt-in. */
 .cap-sync-health-bar {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 12px;border:1px solid var(--border-default);border-radius:8px}
 .cap-sync-health-bar p {margin:0}
-.cap-sync-search {width:100%;box-sizing:border-box;margin:12px 0}
+.cap-sync-search {width:100%;box-sizing:border-box;margin:0}
 .cap-sync-filter {border:1px solid var(--border-default);border-radius:999px;padding:4px 12px;background:var(--bg-canvas);color:var(--text-secondary);cursor:pointer}
 .cap-sync-filter[aria-pressed="true"] {color:var(--text-primary);border-color:var(--status-run);background:var(--bg-muted)}
-.cap-sync-capability {list-style:none;padding:14px 4px;border-bottom:1px solid var(--border-default)}
+.cap-sync-capability {list-style:none;padding:10px 6px;border-bottom:1px solid var(--border-default)}
 .cap-sync-capability:hover {background:var(--bg-muted)}
-.cap-sync-capability p {margin:6px 0;font-size:13px;line-height:1.55}
+.cap-sync-capability p {margin:4px 0;font-size:13px;line-height:1.55}
 .cap-sync-capability code {font-size:11px;color:var(--text-secondary)}
 .cap-sync-inline {border:0;background:none;color:var(--status-run);padding:2px 0;cursor:pointer}
 .cap-sync-reason {color:var(--status-err)}
@@ -168,10 +168,19 @@
 .cap-sync-table th:first-child {min-width:130px}
 .cap-sync-table td:last-child {min-width:150px;white-space:nowrap}
 .cap-sync-readonly {padding:5px 10px;font-size:12px;margin:0}
-@media(max-width:600px) {.cap-sync-health-bar{align-items:flex-start;flex-direction:column}.cap-sync-capability{padding:12px 0}.cap-sync-filter{padding:5px 9px}}
+@media(max-width:600px) {.cap-sync-health-bar{align-items:flex-start;flex-direction:column}.cap-sync-capability{padding:10px 0}.cap-sync-filter{padding:5px 9px}}
 
 .cap-sync-pack-heading, .cap-sync-capability-heading {display:flex;align-items:center;justify-content:space-between;gap:12px}
 .cap-sync-capability-labels {display:flex;align-items:center;flex-wrap:wrap;gap:7px}
 .cap-sync-pack-count {font-size:16px;font-weight:700;color:var(--text-primary)}
 .cap-sync-item-meta {display:grid;gap:4px;margin-top:4px}
 .cap-sync-capability-heading > .cap-sync-pill {flex-shrink:0}
+
+.cap-sync-catalogue-heading {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.cap-sync-filters {display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.cap-sync-filters .cap-sync-search {flex:1 1 180px;width:auto;min-width:0}
+.cap-sync-inline, .cap-sync-dialog .cap-sync-inline {font-size:12px;line-height:1.4;padding:0;margin-top:2px;font-weight:500;min-height:0}
+.cap-sync-status-notice {font-size:11px;line-height:1.5;color:var(--text-secondary);margin:4px 0 0}
+.cap-sync-status-cell {display:grid;justify-items:start;gap:4px}
+.cap-sync-tech-details[open] > :not(summary) {margin-top:10px}
+.cap-sync-actions > .cn-btn {flex:none}

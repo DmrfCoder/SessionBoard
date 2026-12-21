@@ -4219,12 +4219,12 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 /* Keep the capability catalogue the visual focus; diagnostics are opt-in. */
 .cap-sync-health-bar {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 12px;border:1px solid var(--border-default);border-radius:8px}
 .cap-sync-health-bar p {margin:0}
-.cap-sync-search {width:100%;box-sizing:border-box;margin:12px 0}
+.cap-sync-search {width:100%;box-sizing:border-box;margin:0}
 .cap-sync-filter {border:1px solid var(--border-default);border-radius:999px;padding:4px 12px;background:var(--bg-canvas);color:var(--text-secondary);cursor:pointer}
 .cap-sync-filter[aria-pressed="true"] {color:var(--text-primary);border-color:var(--status-run);background:var(--bg-muted)}
-.cap-sync-capability {list-style:none;padding:14px 4px;border-bottom:1px solid var(--border-default)}
+.cap-sync-capability {list-style:none;padding:10px 6px;border-bottom:1px solid var(--border-default)}
 .cap-sync-capability:hover {background:var(--bg-muted)}
-.cap-sync-capability p {margin:6px 0;font-size:13px;line-height:1.55}
+.cap-sync-capability p {margin:4px 0;font-size:13px;line-height:1.55}
 .cap-sync-capability code {font-size:11px;color:var(--text-secondary)}
 .cap-sync-inline {border:0;background:none;color:var(--status-run);padding:2px 0;cursor:pointer}
 .cap-sync-reason {color:var(--status-err)}
@@ -4234,13 +4234,22 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 .cap-sync-table th:first-child {min-width:130px}
 .cap-sync-table td:last-child {min-width:150px;white-space:nowrap}
 .cap-sync-readonly {padding:5px 10px;font-size:12px;margin:0}
-@media(max-width:600px) {.cap-sync-health-bar{align-items:flex-start;flex-direction:column}.cap-sync-capability{padding:12px 0}.cap-sync-filter{padding:5px 9px}}
+@media(max-width:600px) {.cap-sync-health-bar{align-items:flex-start;flex-direction:column}.cap-sync-capability{padding:10px 0}.cap-sync-filter{padding:5px 9px}}
 
 .cap-sync-pack-heading, .cap-sync-capability-heading {display:flex;align-items:center;justify-content:space-between;gap:12px}
 .cap-sync-capability-labels {display:flex;align-items:center;flex-wrap:wrap;gap:7px}
 .cap-sync-pack-count {font-size:16px;font-weight:700;color:var(--text-primary)}
 .cap-sync-item-meta {display:grid;gap:4px;margin-top:4px}
 .cap-sync-capability-heading > .cap-sync-pill {flex-shrink:0}
+
+.cap-sync-catalogue-heading {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.cap-sync-filters {display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.cap-sync-filters .cap-sync-search {flex:1 1 180px;width:auto;min-width:0}
+.cap-sync-inline, .cap-sync-dialog .cap-sync-inline {font-size:12px;line-height:1.4;padding:0;margin-top:2px;font-weight:500;min-height:0}
+.cap-sync-status-notice {font-size:11px;line-height:1.5;color:var(--text-secondary);margin:4px 0 0}
+.cap-sync-status-cell {display:grid;justify-items:start;gap:4px}
+.cap-sync-tech-details[open] > :not(summary) {margin-top:10px}
+.cap-sync-actions > .cn-btn {flex:none}
 html[data-theme="peach-cat"] {
   --peach-ink: #3B2338;
   --peach-ink-soft: #6D4E67;
@@ -15415,6 +15424,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     safety_gate: "未通过同步安全门禁"
   };
   var FRIENDLY_REASONS = {
+    branch_protected: "远端状态分支受保护，本机已同步但暂未向其他电脑同步状态",
+    push_failed: "状态暂未上报至远端，本机同步不受影响",
     unmanaged_plugin: "目标电脑已有同名插件且内容不同，为防覆盖暂未自动接管",
     simultaneous_edits: "本机与远端同时修改，需确认保留版本",
     local_edit: "本机有未同步修改",
@@ -15459,6 +15470,11 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
   var display = (value) => typeof value === "string" || typeof value === "number" ? value : "—";
   var count = (value) => Math.max(0, Number(Array.isArray(value) ? value.length : value) || 0);
   var time = (value) => formatTimestamp(typeof value === "string" && /T/.test(value) ? Date.parse(value) : value);
+  var meaningfulDescription = (asset) => {
+    const normalize = (value) => (value || "").trim().replace(/^Use (?:this (?:skill )?)?when (?:a|the) user (?:asks|wants) to\s+/i, "").replace(/[。.!！?？…]+$/, "").toLowerCase();
+    const summary = normalize(asset.summary), description = normalize(asset.description);
+    return Boolean(description && (asset.summary?.endsWith("…") || description.length > summary.length + 8 && !description.endsWith(summary)));
+  };
   var shortVersion = (value) => typeof value === "string" ? value.slice(0, 12) : "—";
   var visibleRepo = (repo) => repo?.available === true || repo?.available == null && repo?.status === "available";
   function scopeVisible(state, scope) {
@@ -15580,6 +15596,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         p(`${state.config?.auto_sync ? "全自动同步" : "手动同步"} · 上次同步 ${time(repo.synced_at)}`),
         count(repo.pending_publish) ? pill(`待发布 ${count(repo.pending_publish)}`, "warn") : null,
         count(repo.blocked) ? pill(`门禁拦截 ${count(repo.blocked)}`, "error") : null,
+        repo.status_publish_error ? p(friendlyReason(repo.status_publish_error), "cap-sync-status-notice") : null,
         v.actions(
           command("立即同步", "sync", { scope }, { disabled: state.config?.enabled === false }),
           button("查看能力", () => ui.viewScope(scope), { write: false })
@@ -15634,10 +15651,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     };
     const matrix = devices.length ? node(
       "div",
-      { className: "cap-sync-table-wrap", attrs: { tabindex: "0", "aria-label": "多电脑同步矩阵" } },
+      { className: "cap-sync-table-wrap", attrs: { tabindex: "0", "aria-label": "各电脑同步状态" } },
       node(
         "table",
-        { className: "cap-sync-table", attrs: { "aria-label": "多电脑同步矩阵" } },
+        { className: "cap-sync-table", attrs: { "aria-label": "各电脑同步状态" } },
         node("thead", {}, node("tr", {}, ...headers.map((text) => node("th", { text, attrs: { scope: "col" } })))),
         node("tbody", {}, ...devices.map((device) => node(
           "tr",
@@ -15650,15 +15667,20 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
               () => ui.selectDevice(device.device_id),
               { write: false, className: "cap-sync-device", attrs: { "aria-expanded": selected === device } }
             ),
-            p(display(device.arch || device.architecture))
+            device.device_id && device.device_id === state.device_id ? p("本机") : null
           ),
           ...SCOPES.map((scope) => {
             const repo = device.repos?.[scope];
             const visible = scopeVisible(state, scope) && visibleRepo(repo);
-            return cell(pill(
-              visible ? repo.files_synced ? "已同步" : "待同步" : UNAVAILABLE,
-              visible ? repo.files_synced ? "ok" : "warn" : "neutral",
-              visible && repo.files_synced ? { attrs: { title: shortVersion(repo.files_synced) } } : {}
+            return cell(node(
+              "div",
+              { className: "cap-sync-status-cell" },
+              pill(
+                visible ? repo.files_synced ? "已同步" : "待同步" : UNAVAILABLE,
+                visible ? repo.files_synced ? "ok" : "warn" : "neutral",
+                visible && repo.files_synced ? { attrs: { title: shortVersion(repo.files_synced) } } : {}
+              ),
+              visible && repo.status_publish_error ? p(friendlyReason(repo.status_publish_error), "cap-sync-status-notice") : null
             ));
           }),
           cell(hubSummary(device)),
@@ -15676,6 +15698,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         node("h3", { text: `${display(selected.device_name || selected.name || selected.device_id)} · 单机详情` }),
         button("关闭详情", () => ui.selectDevice(null), { write: false })
       ),
+      p(`架构：${display(selected.arch || selected.architecture || reports(selected)[0]?.arch)}`),
       node(
         "details",
         { className: "cap-sync-tech-details" },
@@ -15700,7 +15723,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       "div",
       { className: "cap-sync-view" },
       node("div", { className: "cap-sync-packs" }, ...packs),
-      card("多电脑同步矩阵", matrix, drawer),
+      card("各电脑同步状态", matrix, drawer),
       node(
         "details",
         { className: "cap-sync-tech-details" },
@@ -15821,7 +15844,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     const visible = assets.filter((asset) => scopeVisible(state, asset.scope));
     const f = ui.filters || {};
     const filtered = visible.filter((asset) => (!f.scope || asset.scope === f.scope) && (!f.kind || asset.kind === f.kind) && [asset.name, asset.title, asset.summary, asset.description].join(" ").toLowerCase().includes((f.query || "").toLowerCase()));
-    const filterButtons = (key, options) => actions(...options.map(([value, label]) => button(
+    const filterButtons = (key, options) => actions(...options.filter(([value]) => key !== "kind" || !value || f.kind === value || visible.some((asset) => asset.kind === value)).map(([value, label]) => button(
       `${label} (${visible.filter((asset) => !value || asset[key] === value).length})`,
       () => ui.filter(key, value),
       { write: false, className: "cap-sync-filter", attrs: { "aria-pressed": (f[key] || "") === value } }
@@ -15829,27 +15852,32 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     const visibleConflicts = records(conflicts).filter((asset) => scopeVisible(state, asset.scope));
     const dedupIssues = ["scope_collisions", "divergent_conflicts", "errors"].some((key) => rows(dedup[key]).length);
     const healthy = duplicateCount === 0 && !records(quarantine).length && !visibleConflicts.length && !dedupIssues;
-    const catalogue = card(
-      `已纳管能力（${visible.length}）`,
-      actions(
+    const catalogue = node(
+      "section",
+      { className: "cap-sync-card" },
+      node("div", { className: "cap-sync-catalogue-heading" }, node("h3", { text: `我的能力（${visible.length}）` }), actions(
         button("＋ 新建 Skill", () => ui.toggleCreate(), { attrs: { "aria-expanded": Boolean(ui.showCreate) } }),
         visible.some((asset) => asset.kind === "cli") ? command("体检并对齐 CLI", "cli/align", { apply_changes: true }) : null
-      ),
+      )),
       ui.showCreate ? newSkill : null,
-      node("input", {
-        type: "search",
-        className: "cn-input cap-sync-search",
-        value: f.query || "",
-        attrs: { "aria-label": "搜索能力" },
-        placeholder: "搜索名称或功能",
-        on: { input: (event) => ui.filter("query", event.target.value) }
-      }),
-      filterButtons("scope", [
-        ["", "全部"],
-        ...SCOPES.filter((scope) => scopeVisible(state, scope)).map((scope) => [scope, SCOPE_LABELS[scope]]),
-        ...visible.some((asset) => asset.scope === "upstream_cli") ? [["upstream_cli", "上游托管"]] : []
-      ]),
-      filterButtons("kind", [["", "全部"], ["skill", "Skill"], ["plugin", "插件"], ["cli", "CLI"], ["rule", "全局规则"]]),
+      node(
+        "div",
+        { className: "cap-sync-filters" },
+        node("input", {
+          type: "search",
+          className: "cn-input cap-sync-search",
+          value: f.query || "",
+          attrs: { "aria-label": "搜索能力" },
+          placeholder: "搜索名称或功能",
+          on: { input: (event) => ui.filter("query", event.target.value) }
+        }),
+        filterButtons("scope", [
+          ["", "全部来源"],
+          ...SCOPES.filter((scope) => scopeVisible(state, scope)).map((scope) => [scope, SCOPE_LABELS[scope]]),
+          ...visible.some((asset) => asset.scope === "upstream_cli") ? [["upstream_cli", "上游托管"]] : []
+        ])
+      ),
+      filterButtons("kind", [["", "全部类型"], ["skill", "Skill"], ["plugin", "插件"], ["cli", "CLI"], ["rule", "全局规则"]]),
       filtered.length ? list(filtered, "", (asset) => {
         const key = `${asset.scope}/${asset.kind}/${asset.name}`;
         const expanded = ui.expanded?.has(key);
@@ -15871,7 +15899,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
             health2(asset.status)
           ),
           p(expanded ? asset.description : asset.summary || asset.description?.slice(0, 110) || "暂无功能说明"),
-          asset.description && asset.description.length > (asset.summary || "").length ? button(expanded ? "收起" : "展开完整说明", () => ui.toggleDescription(key), { write: false, className: "cap-sync-inline" }) : null,
+          meaningfulDescription(asset) ? button(expanded ? "收起" : "展开完整说明", () => ui.toggleDescription(key), { write: false, className: "cap-sync-inline" }) : null,
           friendlyReason(asset.reason) ? p(friendlyReason(asset.reason), "cap-sync-reason") : null
         );
       }) : node("div", {}, p("没有匹配的能力"), button("清除筛选", () => ui.clearFilters(), { write: false }))
@@ -15941,10 +15969,16 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           repo.enabled = value;
           ui.updateConfig(true);
         }),
-        textField("Git 仓库 URL", "url"),
-        textField("同步分支", "branch"),
-        button("检测仓库权限", () => repo.url.trim() && repo.branch.trim() ? ui.action("repos/probe", { scope, url: repo.url.trim(), branch: repo.branch.trim() }) : ui.feedback("请填写 Git 仓库 URL 和同步分支。")),
-        probeResult(ui.probes[scope])
+        repo.url.trim() ? p(`已接入 · 同步分支 ${repo.branch}`) : p("尚未配置仓库"),
+        node(
+          "details",
+          { className: "cap-sync-tech-details", attrs: { open: !repo.url.trim() || ui.probes[scope] ? "" : void 0 } },
+          node("summary", { text: "修改仓库地址或检测权限" }),
+          textField("Git 仓库 URL", "url"),
+          textField("同步分支", "branch"),
+          button("检测仓库权限", () => repo.url.trim() && repo.branch.trim() ? ui.action("repos/probe", { scope, url: repo.url.trim(), branch: repo.branch.trim() }) : ui.feedback("请填写 Git 仓库 URL 和同步分支。")),
+          probeResult(ui.probes[scope])
+        )
       );
     });
     const preview = ui.preview;
@@ -16029,11 +16063,16 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       { className: "cap-sync-view" },
       card("同步设置", ...switches),
       node("div", { className: "cap-sync-packs" }, ...repos),
-      button("保存设置", () => ui.action("config", config)),
-      wizard,
+      actions(button("保存设置", () => ui.action("config", config), { className: "cn-btn cn-btn-primary" })),
+      node(
+        "details",
+        { className: "cap-sync-tech-details", attrs: { open: preview || !SCOPES.some((scope) => scopeVisible(state, scope) && state.repos?.[scope]?.files_synced) ? "" : void 0 } },
+        node("summary", { text: "重新扫描本机能力与分仓" }),
+        wizard
+      ),
       node("details", { className: "cap-sync-tech-details" }, node("summary", { text: "版本历史" }), ...history),
-      node("details", { className: "cap-sync-tech-details" }, node("summary", { text: "安全卸载" }), button("停用并清理全部托管软链", () => ui.confirm(
-        "停用能力同步并移除 Tower 创建的托管软链？",
+      node("details", { className: "cap-sync-tech-details" }, node("summary", { text: "安全卸载" }), button("停用并清理由 Tower 管理的快捷入口", () => ui.confirm(
+        "停用能力同步并移除由 Tower 管理的快捷入口？",
         "uninstall",
         { confirmed: true }
       )))
