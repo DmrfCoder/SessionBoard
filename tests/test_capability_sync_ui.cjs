@@ -81,7 +81,7 @@ const state = () => ({
   history: {company: [{commit: 'abcd123400000000012345678901234567890123', subject: '同步改动'}]},
 });
 
-async function fixture({guest = false, remote = false} = {}) {
+async function fixture({guest = false, remote = false, relay = false} = {}) {
   const {createCapabilitySync} = await import('../web/src/capability-sync/index.js');
   const {createCapabilitySyncTab} = await import('../web/src/settings/capability-sync-tab.js');
   const doc = fixtureDocument();
@@ -129,7 +129,7 @@ async function fixture({guest = false, remote = false} = {}) {
   await board.bindBoard({button, badge});
   return {doc, net, status, dialog, board, button, badge, control, tab, lastWrite, calls, respond,
     setGuest(value) { guest = value; }, setRemote(value) { remote = value; },
-    createSettings: () => createCapabilitySyncTab({net, doc, capabilitySync: board, isGuest, isRemote})};
+    createSettings: () => createCapabilitySyncTab({net, doc, capabilitySync: board, isGuest, isRemote, isRelay: relay})};
 }
 
 test('board opens and closes, updates badge, and guests get no requests or dialog', async () => {
@@ -339,7 +339,7 @@ test('setup submits only selected assignments and resets choices on a fresh scan
   assert.deepEqual(f.lastWrite().data.assignments, [{scope: 'personal', name: UNSAFE, kind: 'skill'}]);
 });
 
-test('remote view disables writes and old controls cannot write after switching transport', async () => {
+test('remote owner can write but old controls cannot write after switching transport', async () => {
   const f = await fixture();
   await f.board.open('assets');
   const oldButton = f.control('归公司仓');
@@ -347,15 +347,19 @@ test('remote view disables writes and old controls cannot write after switching 
   f.net.transport = {};
   await oldButton.fire('click');
   await f.board.refresh();
-  assert.match(f.dialog().textContent, /远程只读/);
-  assert.equal(f.control('归公司仓').disabled, true);
-  assert.equal(f.control('一键收敛清理（仅留 Tower 唯一源）').disabled, true);
-  assert.doesNotMatch(f.dialog().textContent, /\/tmp\/backup/);
-  await f.control('归公司仓').fire('click');
-  f.tab('setup');
-  assert.equal(f.control('保存设置').disabled, true);
-  assert.equal(f.dialog().query(node => node.value === f.status.config.repos.personal.url), undefined);
+  assert.match(f.dialog().textContent, /远程管理.*目标电脑/);
+  assert.doesNotMatch(f.dialog().textContent, /远程只读/);
+  assert.equal(f.control('归公司仓').disabled, false);
+  assert.equal(f.control('一键收敛清理（仅留 Tower 唯一源）').disabled, false);
+  assert.match(f.dialog().textContent, /\/tmp\/backup/);
   assert.equal(f.lastWrite(), undefined);
+  await f.control('归公司仓').click();
+  assert.equal(f.lastWrite().path, `${API}/quarantine/resolve`);
+  f.tab('setup');
+  assert.equal(f.control('保存设置').disabled, false);
+  assert.ok(f.dialog().query(node => node.value === f.status.config.repos.personal.url));
+  await f.control('保存设置').click();
+  assert.equal(f.lastWrite().path, `${API}/config`);
 });
 
 test('late status response from a previous computer is discarded', async () => {
@@ -405,7 +409,9 @@ test('settings tab reflects switches and launches the board, and hides from gues
   assert.equal(f.badge.textContent, '1');
   f.setRemote(true);
   await settings.refresh();
-  assert.equal(toggle().disabled, true);
+  assert.equal(toggle().disabled, false);
+  await toggle().change(true);
+  assert.equal(f.lastWrite().path, `${API}/config`);
   f.setGuest(true);
   await settings.refresh();
   assert.equal(root.hidden, true);
@@ -522,4 +528,76 @@ test('capability request times out even if transport ignores abort and links rea
   await assert.rejects(requestCapabilitySync(net, 'status'), {name: 'AbortError'});
   assert.equal(requests, before);
   await assert.rejects(requestCapabilitySync(net, 'sync', {data: {}, timeoutMs: 5}), /能力同步操作超时，请刷新查看最新状态/);
+});
+
+for (const mode of ['remote', 'relay']) test(`${mode} owner settings enable writes and guests remain blocked`, async () => {
+  const f = await fixture({remote: mode === 'remote', relay: mode === 'relay'});
+  const settings = f.createSettings();
+  const root = f.doc.createElement('div');
+  await settings.mount(root);
+  assert.match(root.textContent, /远程管理.*目标电脑/);
+  assert.doesNotMatch(root.textContent, /远程只读/);
+  const toggle = root.query(node => node.tag === 'input');
+  assert.equal(toggle.disabled, false);
+  await toggle.change(false);
+  assert.deepEqual(f.lastWrite(), {method: 'PUT', path: `${API}/config`, data: {enabled: false}});
+  f.setGuest(true);
+  const calls = f.calls.length;
+  await toggle.change(true);
+  await settings.refresh();
+  await f.board.open();
+  await f.board.refresh();
+  assert.equal(root.hidden, true);
+  assert.equal(f.button.hidden, true);
+  assert.equal(f.calls.length, calls);
+  settings.destroy();
+});
+
+test('remote owner can initialize, dedup, resolve conflicts, align CLI, create skills and confirm destructive operations', async () => {
+  const f = await fixture({remote: true});
+  f.status.config.repos.personal.enabled = true;
+  await f.board.open('overview');
+  await f.control('立即同步').click();
+  assert.equal(f.lastWrite().path, `${API}/sync`);
+  f.tab('setup');
+  assert.match(f.dialog().textContent, /远程管理.*目标电脑/);
+  const input = f.dialog().query(node => node.value === f.status.config.repos.company.url);
+  assert.equal(input.disabled, false);
+  input.change('ssh://company.example/remote');
+  await f.control('检测仓库权限').click();
+  assert.equal(f.lastWrite().path, `${API}/repos/probe`);
+  await f.control('保存设置').click();
+  await f.control('扫描并预览分仓').click();
+  assert.equal(f.lastWrite().path, `${API}/inventory/scan`);
+  await f.control('初始化并自动去重清理').click();
+  assert.equal(f.lastWrite().path, `${API}/initialize`);
+  f.control('安全回滚到此版本').click();
+  await f.control('确认执行').click();
+  assert.equal(f.lastWrite().path, `${API}/rollback`);
+  f.tab('assets');
+  assert.match(f.dialog().textContent, /\/tmp\/backup/);
+  await f.control('一键收敛清理（仅留 Tower 唯一源）').click();
+  assert.equal(f.lastWrite().path, `${API}/dedup`);
+  f.control('保留本机覆盖远端').click();
+  await f.control('确认执行').click();
+  assert.equal(f.lastWrite().path, `${API}/conflicts/resolve`);
+  await f.control('体检并对齐已订阅仓库的 CLI').click();
+  assert.equal(f.lastWrite().path, `${API}/cli/align`);
+  const form = f.dialog().query(node => node.tag === 'form');
+  form.query(node => node.tag === 'select').change('company');
+  form.query(node => node.tag === 'input').change('remote-skill');
+  form.query(node => node.tag === 'textarea').change('# Skill');
+  await form.fire('submit');
+  assert.equal(f.lastWrite().path, `${API}/skills/create`);
+  f.tab('setup');
+  f.control('停用并清理全部托管软链').click();
+  await f.control('确认执行').click();
+  assert.equal(f.lastWrite().path, `${API}/uninstall`);
+  const stale = f.control('扫描并预览分仓');
+  f.setGuest(true);
+  const count = f.calls.length;
+  await stale.fire('click');
+  await f.board.refresh();
+  assert.equal(f.calls.length, count);
+  assert.equal(f.dialog(), undefined);
 });

@@ -1,5 +1,5 @@
 import {el, tr} from '../settings/dom.js';
-import {READ_ONLY, SCOPES, TABS, records, renderCapabilitySync, visibleRepo} from './render.js';
+import {REMOTE_NOTICE, SCOPES, TABS, records, renderCapabilitySync, visibleRepo} from './render.js';
 
 const API = '/api/capability-sync';
 
@@ -180,7 +180,7 @@ export function createCapabilitySync({
         node('button', {type: 'button', className: 'cn-btn cn-btn-secondary', text: '取消',
           on: {click: () => { confirmation = null; render(); }}}),
         node('button', {type: 'button', className: 'cn-btn cn-btn-danger', text: '确认执行',
-          disabled: origin.remote || Boolean(mutation), on: {click: () => {
+          disabled: Boolean(mutation), on: {click: () => {
             if (confirmation !== pending) return;
             confirmation = null;
             return act(origin, pending.route, pending.data);
@@ -188,7 +188,7 @@ export function createCapabilitySync({
       confirmSlot.firstElementChild?.children[1]?.focus();
     }
     const view = status ? renderCapabilitySync(tab, status, {
-      document: doc, i18n, readonly: origin.remote, busy: Boolean(mutation || load),
+      document: doc, i18n, readonly: false, busy: Boolean(mutation || load),
       configDraft: configDraft || editableConfig(status.config), skill, preview, probes, selectedDevice,
       updateConfig(redraw = false) {
         configDirty = true;
@@ -203,13 +203,13 @@ export function createCapabilitySync({
       feedback(text) { feedback = {tone: 'error', text}; render(); },
       action: (route, data) => act(origin, route, data),
       confirm(message, route, data) {
-        if (!belongs(origin) || origin.remote || mutation || load) return;
+        if (!belongs(origin) || mutation || load) return;
         confirmation = {message, route, data};
         render();
       },
     }) : node('p', {className: 'cap-sync-muted', text: load ? '正在加载同步状态…' : '暂无同步状态'});
     if (origin.remote) {
-      body.replaceChildren(node('p', {className: 'cap-sync-readonly', text: t('readOnly', READ_ONLY)}), view);
+      body.replaceChildren(node('p', {className: 'cap-sync-readonly', text: t('remoteNotice', REMOTE_NOTICE)}), view);
     } else {
       body.replaceChildren(view);
     }
@@ -243,7 +243,7 @@ export function createCapabilitySync({
   }
 
   async function act(origin, route, data) {
-    if (!belongs(origin) || origin.remote || mutation || load) return;
+    if (!belongs(origin) || mutation || load) return;
     if (route === 'config') {
       const invalid = SCOPES.some(scope => {
         const repo = data.repos[scope];

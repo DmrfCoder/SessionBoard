@@ -1,6 +1,6 @@
 """Read-only inventory and publication checks for Capability Sync."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
@@ -9,12 +9,13 @@ import re
 import shutil
 import stat
 
-from tatai import identity
 from .models import HOST_SKILL_DIRS, SCOPES, capability_sync_root
+from .plugins_cli_rules import _NATIVE_MANIFESTS, _PLUGIN_DIRS, _PROTECTED
 
 
 _IGNORED_NAMES = frozenset({'.git', '__pycache__', '.DS_Store', 'node_modules'})
 _MAX_FILE_BYTES = 10 * 1024 * 1024
+_TEXT_PROBE_BYTES = 8192
 _MAX_FRONTMATTER_BYTES = 64 * 1024
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
@@ -66,14 +67,6 @@ _COMMON_CLIS = (
     *_COMPANY_CLIS, 'lark-cli', 'git', 'gh', 'brew', 'node', 'npm', 'pnpm',
     'uv', 'python3', 'codex', 'claude', 'agy', 'trae',
 )
-_PLUGIN_ROOTS = {
-    'agents': ('.agents/plugins',),
-    'codex': ('.codex/plugins/local', '.codex/plugins/cache'),
-    'claude': ('.claude/plugins/local', '.claude/plugins/cache'),
-    'antigravity': ('.gemini/config/plugins', '.antigravity/extensions'),
-    'trae': ('.trae/plugins', '.trae/extensions'),
-    'cursor': ('.cursor/plugins', '.cursor/extensions'),
-}
 _RULE_PATHS = {
     'agents': ('.agents/AGENTS.md',),
     'codex': ('.codex/AGENTS.md', '.codex/AGENTS.override.md'),
@@ -82,7 +75,6 @@ _RULE_PATHS = {
     'trae': ('.trae/rules/user_rules.md', '.trae/rules.md'),
     'cursor': ('.cursor/rules', '.cursor/.cursorrules'),
 }
-_TOWER_PLUGINS = {identity.CODEX_PLUGIN, identity.CLAUDE_PLUGIN, identity.ANTIGRAVITY_PLUGIN}
 
 
 @contextmanager
@@ -260,14 +252,25 @@ def _company_marker(text: str) -> bool:
     return bool(_INTERNAL_DOMAIN.search(text) or _INTERNAL_NAME.search(text))
 
 
+def _text_encoding(header: bytes) -> str | None:
+    if header.startswith((b'\xff\xfe', b'\xfe\xff')):
+        return 'utf-16'
+    return None if b'\x00' in header else 'utf-8'
+
+
 def _file_findings(path: Path, directory: int, size: int, scope: str) -> tuple[list[str], list[str]]:
     if size > _MAX_FILE_BYTES:
         return ['file_too_large'], []
-    with _open_regular(path, directory) as (stream, _):
-        content = stream.read(_MAX_FILE_BYTES + 1)
+    with _open_regular(path, directory) as (stream, opened):
+        if opened.st_size > _MAX_FILE_BYTES:
+            return ['file_too_large'], []
+        header = stream.read(_TEXT_PROBE_BYTES)
+        encoding = _text_encoding(header)
+        if encoding is None:
+            return [], []
+        content = header + stream.read(_MAX_FILE_BYTES + 1 - len(header))
     if len(content) > _MAX_FILE_BYTES:
         return ['file_too_large'], []
-    encoding = 'utf-16' if content.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8'
     text = content.decode(encoding, errors='replace')
     blocked = []
     if _PEM.search(text) or _CREDENTIAL.search(text):
@@ -376,19 +379,16 @@ def _inventory_entry(path: Path, host: str, kind: str, home: Path, repos: Path, 
     return entry
 
 
-def _plugin_paths(home: Path, roots: tuple[str, ...]):
-    for relative in roots:
-        location = home / relative
-        children = _children(location, home)
-        if location.name == 'cache':
-            children = [
-                plugin for market in children if not market.is_symlink()
-                for plugin in _children(market, home)
-            ]
-        for path in children:
-            if not path.name.startswith('.') and path.name not in _TOWER_PLUGINS:
-                if path.is_dir() or path.is_symlink():
-                    yield path
+def _plugin_paths(home: Path, host: str):
+    for path in _children(home / _PLUGIN_DIRS[host], home):
+        if path.name.startswith('.') or path.name.casefold() in _PROTECTED:
+            continue
+        try:
+            manifest = (path / _NATIVE_MANIFESTS[host]).resolve(strict=True)
+            if manifest.is_relative_to(home) and manifest.is_file():
+                yield path
+        except (OSError, RuntimeError):
+            continue
 
 
 def _skill_groups(skills_by_name: dict[str, list[dict]], *, include_hashes=True) -> list[dict]:
@@ -405,6 +405,29 @@ def _skill_groups(skills_by_name: dict[str, list[dict]], *, include_hashes=True)
     return duplicates
 
 
+def _has_company_reference(asset_root: Path) -> bool:
+    try:
+        with closing(_asset_entries(asset_root)) as entries:
+            for path, directory, info in entries:
+                if _company_marker(path.name):
+                    return True
+                if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_FILE_BYTES:
+                    continue
+                with _open_regular(path, directory) as (stream, opened):
+                    if opened.st_size > _MAX_FILE_BYTES:
+                        continue
+                    header = stream.read(_TEXT_PROBE_BYTES)
+                    encoding = _text_encoding(header)
+                    if encoding is None:
+                        continue
+                    content = header + stream.read(_MAX_FILE_BYTES + 1 - len(header))
+                if len(content) <= _MAX_FILE_BYTES and _company_marker(content.decode(encoding, errors='replace')):
+                    return True
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return False
+
+
 def _suggestion(entries: list[dict]) -> tuple[str, str]:
     first = entries[0]
     if first.get('upstream_cli'):
@@ -417,8 +440,7 @@ def _suggestion(entries: list[dict]) -> tuple[str, str]:
     for path in sorted(physical_paths):
         if first['kind'] == 'skill' and _frontmatter_scope(Path(path)) == 'company':
             return 'company', 'frontmatter'
-        gate = run_safety_gate(Path(path), scope='personal')
-        if any(item['reason'] == 'company_reference' for item in gate['blocked']):
+        if _has_company_reference(Path(path)):
             return 'company', 'company_reference'
     return 'personal', 'initial_review'
 
@@ -463,8 +485,8 @@ def scan_local_inventory(home: Path, *, data_dir: Path | None = None) -> dict:
     skills, skills_by_name = _scan_skills(home, repos, hash_cache=hash_cache)
     plugins = [
         _inventory_entry(path, host, 'plugin', home, repos, hash_cache=hash_cache)
-        for host, roots in _PLUGIN_ROOTS.items()
-        for path in _plugin_paths(home, roots)
+        for host in _PLUGIN_DIRS
+        for path in _plugin_paths(home, host)
     ]
     rules = [
         _inventory_entry(home / relative, host, 'rule', home, repos, hash_cache=hash_cache)

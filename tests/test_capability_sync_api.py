@@ -73,15 +73,16 @@ class CapabilitySyncHTTPTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_complete_read_routes(self):
+    def test_remote_device_complete_read_routes(self):
         for route in _READS[:-1]:
             status, body = self.request('GET', route, principal='remote_device', origin=None)
             self.assertEqual((status, body['called']), (200, 'get_' + route))
-        status, body = self.request('GET', 'history?scope=personal&limit=100')
+        status, body = self.request('GET', 'history?scope=personal&limit=100',
+                                    principal='remote_device', origin=None)
         self.assertEqual(status, 200)
         self.assertEqual(body['scope'], 'personal')
         self.service.list_history.assert_called_once_with('personal', limit=100)
-        status, body = self.request('GET', 'history')
+        status, body = self.request('GET', 'history', principal='remote_device', origin=None)
         self.assertEqual(status, 200)
         self.assertEqual(set(body['history']), {'company', 'personal'})
 
@@ -108,28 +109,34 @@ class CapabilitySyncHTTPTests(unittest.TestCase):
             ('POST', 'uninstall', {'confirmed': True, 'restore_backup_dir': '/tmp/example'},
              'uninstall', (), {'restore_backup_dir': '/tmp/example'}),
         ]
-        for method, endpoint, data, called, args, kwargs in cases:
-            with self.subTest(endpoint=endpoint):
-                status, result = self.request(method, endpoint, data)
-                self.assertEqual((status, result.get('called')), (200, called))
-                getattr(self.service, called).assert_called_once_with(*(args if args is not None else (data,)), **kwargs)
-        self.assertEqual(self.server.start_capability_sync.call_count, 3)
+        for principal, origin in (('browser', 'local'), ('remote_device', None)):
+            self.service.reset_mock()
+            self.server.start_capability_sync.reset_mock()
+            for method, endpoint, data, called, args, kwargs in cases:
+                with self.subTest(endpoint=endpoint, principal=principal):
+                    status, result = self.request(method, endpoint, data, principal=principal, origin=origin)
+                    self.assertEqual((status, result.get('called')), (200, called))
+                    getattr(self.service, called).assert_called_once_with(
+                        *(args if args is not None else (data,)), **kwargs)
+            self.assertEqual(self.server.start_capability_sync.call_count, 3)
 
-    def test_rejects_visitors_unverified_browser_and_paired_writes(self):
+    def test_rejects_visitors_and_unauthenticated_requests(self):
         for endpoint in _READS:
             self.assertEqual(self.request('GET', endpoint, principal='share_guest')[0], 403)
             self.assertEqual(self.request('GET', endpoint, principal='legacy')[0], 401)
         for method, endpoint in [('PUT', 'config'), *(('POST', item) for item in _POSTS)]:
-            for principal, expected in [('share_guest', 403), ('legacy', 401), ('remote_device', 403)]:
+            for principal, expected in [('share_guest', 403), ('legacy', 401)]:
                 with self.subTest(endpoint=endpoint, principal=principal):
                     self.assertEqual(self.request(method, endpoint, {}, principal=principal)[0], expected)
         self.assertEqual(self.service.mock_calls, [])
 
     def test_requires_browser_origin_and_allows_authenticated_local_tool(self):
-        for origin in (None, 'https://other.example.test'):
-            status, result = self.request('POST', 'inventory/scan', {}, origin=origin)
-            self.assertEqual((status, result['error']), (403, 'invalid_origin'))
-        self.service.init_preview.assert_not_called()
+        for method, endpoint in [('PUT', 'config'), *(('POST', item) for item in _POSTS)]:
+            for origin in (None, 'https://other.example.test'):
+                with self.subTest(endpoint=endpoint, origin=origin):
+                    status, result = self.request(method, endpoint, {}, origin=origin)
+                    self.assertEqual((status, result['error']), (403, 'invalid_origin'))
+        self.assertEqual(self.service.mock_calls, [])
         status, _ = self.request('POST', 'inventory/scan', {}, principal='local_tool', origin=None)
         self.assertEqual(status, 200)
 
@@ -155,7 +162,7 @@ class CapabilitySyncHTTPTests(unittest.TestCase):
 
 
 class CapabilitySyncBoundaryTests(unittest.TestCase):
-    def test_relay_allowlist_only_allows_owner_reads(self):
+    def test_relay_allowlist_allows_owner_reads_and_writes(self):
         for endpoint in _READS:
             path = _PREFIX + endpoint
             self.assertTrue(routes.check_request('GET', path, [], 0, {}).allowed)
@@ -166,7 +173,12 @@ class CapabilitySyncBoundaryTests(unittest.TestCase):
         self.assertEqual(routes.check_request('GET', _PREFIX + 'history?limit=101', [], 0, {}).status, 400)
         for method, endpoint in [('PUT', 'config'), *(('POST', item) for item in _POSTS)]:
             with self.subTest(endpoint=endpoint):
-                self.assertEqual(routes.check_request(method, _PREFIX + endpoint, [], 0, {}).status, 403)
+                path = _PREFIX + endpoint
+                headers = [('content-type', 'application/json')]
+                self.assertTrue(routes.check_request(method, path, headers, 2, {}).allowed)
+                for mode in ('view', 'chat'):
+                    guest = SimpleNamespace(mode=mode, session_id=_SID)
+                    self.assertEqual(routes.check_share_request(method, path, headers, 2, guest).status, 403)
 
     def test_board_starts_only_when_enabled_and_stops_attached_service(self):
         board = Board.__new__(Board)

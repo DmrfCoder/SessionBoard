@@ -8,7 +8,8 @@ export const SWITCHES = {
   cli_auto_align: 'CLI 自动对齐', global_rules_enabled: '全局规则同步',
 };
 export const UNAVAILABLE = '未接入 / 不可见';
-export const READ_ONLY = '远程只读。请在对应电脑本机执行操作。';
+export const REMOTE_NOTICE = '当前正在远程管理该电脑的能力同步，以下配置、扫描与去重均作用于目标电脑。';
+export const READ_ONLY = '当前视图为只读，不能执行能力同步操作。';
 
 const KINDS = {skill: 'Skill', plugin: '宿主插件', cli: 'CLI 配方', rule: '全局规则'};
 const GROUPS = {skills: 'skill', plugins: 'plugin', clis: 'cli', rules: 'rule'};
@@ -216,7 +217,7 @@ function renderOverview(state, ui, v) {
   ) : null;
   return node('div', {className: 'cap-sync-view'}, node('div', {className: 'cap-sync-packs'}, ...packs),
     card('多电脑同步矩阵', matrix, drawer),
-    ...(!ui.readonly && state.host_reload_boundary ? [card('本机宿主生效边界',
+    ...(!ui.readonly && state.host_reload_boundary ? [card('当前电脑宿主生效边界',
       ...boundaryLines(state.host_reload_boundary).map(line => p(line)))] : []));
 }
 
@@ -344,7 +345,7 @@ function renderSetup(state, ui, v) {
       if (!value || canAssignTo(asset, value)) asset.targetScope = value;
     }), 'sr-only'));
   };
-  const wizard = card('扫描本机能力并初始化分仓',
+  const wizard = card('扫描当前电脑能力并初始化分仓',
     command('扫描并预览分仓', 'inventory/scan', {}),
     preview ? node('div', {className: 'cap-sync-view'},
       node('details', {},
