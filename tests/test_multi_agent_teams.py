@@ -42,6 +42,48 @@ def _wait_until(predicate, timeout=5.0):
     return bool(predicate())
 
 
+class OralAcceptanceQueryTests(unittest.TestCase):
+    def test_oral_questions_do_not_create_acceptance_items(self):
+        for query in (
+            '这个是你复核验收过的嘛', '你验收过嘛', '这版已经上线了嘛',
+            '这是按新方案改的嘛', '你打算直接部署嘛，验收必须通过',
+            '那就按这个改嘛？', '能不能按这套方案执行嘛', '如何按上述方案推进嘛',
+            '改好了嘛', '修好了嘛', '部署完了嘛', '上线了嘛', '跑通了嘛',
+            '验收过的嘛', '开始改了嘛', '可以这样改嘛', '可以开始改嘛',
+            '能直接改嘛', '要直接部署嘛', '你是打算直接改嘛',
+            '帮我修一下嘛？', '直接开始改嘛?', '部署完了嘛！',
+        ):
+            with self.subTest(query=query):
+                self.assertTrue(teams.is_acceptance_query(query))
+                self.assertTrue(teams.is_discussion_noise_acceptance_item(query))
+                self.assertFalse(teams.has_execution_mandate(query))
+                self.assertEqual(teams.extract_user_acceptance_items(query), [])
+
+    def test_imperative_requests_remain_execution_instructions(self):
+        for request in (
+            '帮我修掉嘛', '那就按这个改嘛', '按这套方案来做嘛', '就按此执行嘛',
+            '按上述方案推进嘛', '就按这套方案落地嘛', '开始执行嘛',
+            'ok，开始落地，落地完之后进行回测和验收',
+            '把这个报错修掉并上线', '你给我端到端验收下', '那就改呗',
+        ):
+            with self.subTest(request=request):
+                self.assertFalse(teams.is_acceptance_query(request))
+        request = '耗时必须在30秒以内，就按这套方案落地嘛'
+        self.assertEqual(teams.extract_user_acceptance_items(request), [request])
+
+    def test_oral_and_bare_commands_use_the_same_execution_boundary(self):
+        for request in (
+            '直接开始改', '直接开始改嘛', '直接开始改吧', '直接开始改嘛！',
+            '帮我修一下嘛', '那就按这个方案改嘛', '把这个报错修掉嘛',
+            '直接部署上线嘛', '按这套方案来做嘛', '开始执行嘛', '修一下登录页嘛',
+        ):
+            with self.subTest(request=request):
+                self.assertFalse(teams.is_acceptance_query(request))
+                self.assertFalse(teams.is_discussion_noise_acceptance_item(request))
+                self.assertTrue(teams.has_execution_mandate(request))
+                self.assertEqual(teams.classify_turn_commitment(request), teams.TURN_COMMITMENT_AUTHORIZED)
+
+
 class WorkerReplyExtractionTests(unittest.TestCase):
     def setUp(self):
         self.worker_sid = 'worker'
@@ -323,26 +365,26 @@ class WorkerReplyExtractionTests(unittest.TestCase):
                     sid, cfg, by_id['lead'], '推进任务', harness='app', is_coordinator=True, data_dir=data,
                 )
                 self.assertIn('后台等待协议', p_lead_app)
-                self.assertNotIn('长耗时任务纪律', p_lead_app)
+                self.assertNotIn('严禁输出 `<tower-wait>`', p_lead_app)
 
                 p_lead_cli, _ = teams.build_worker_prompt_with_delta(
                     sid, cfg, by_id['lead'], '推进任务', harness='cli', is_coordinator=True, data_dir=data,
                 )
                 self.assertNotIn('后台等待协议', p_lead_cli)
-                self.assertIn('长耗时任务纪律', p_lead_cli)
+                self.assertIn('严禁输出 `<tower-wait>`', p_lead_cli)
 
                 p_ops_codex, _ = teams.build_worker_prompt_with_delta(
                     sid, cfg, by_id['ops'], '构建镜像', harness='cli', is_coordinator=False, data_dir=data,
                 )
                 self.assertNotIn('后台等待协议', p_ops_codex)
-                self.assertIn('长耗时任务纪律', p_ops_codex)
+                self.assertIn('严禁输出 `<tower-wait>`', p_ops_codex)
 
                 claude_role = dict(by_id['coder'], host='claude', harness='cli')
                 p_claude, _ = teams.build_worker_prompt_with_delta(
                     sid, cfg, claude_role, '写代码', harness='cli', is_coordinator=False, data_dir=data,
                 )
                 self.assertNotIn('后台等待协议', p_claude)
-                self.assertIn('长耗时任务纪律', p_claude)
+                self.assertIn('严禁输出 `<tower-wait>`', p_claude)
 
                 # End-to-end `_execute_role_step` for a Codex worker returning `<tower-wait>` must settle immediately.
                 worker_sid = 'codex-ops-worker'
@@ -372,7 +414,7 @@ class WorkerReplyExtractionTests(unittest.TestCase):
 
             self.assertEqual(len(captured_prompts), 1)
             self.assertNotIn('后台等待协议', captured_prompts[0])
-            self.assertIn('长耗时任务纪律', captured_prompts[0])
+            self.assertIn('严禁输出 `<tower-wait>`', captured_prompts[0])
             self.assertIn('ipsw 编译完成', result['clean_reply'])
             self.assertIn('等待远端构建完成', result['clean_reply'])
             self.assertIn('不支持回合结束后自动异步唤醒', result['clean_reply'])
@@ -426,7 +468,7 @@ class WorkerReplyExtractionTests(unittest.TestCase):
                 self.assertEqual(launch.call_args.args[1], worker_sid)
                 prompt = launch.call_args.kwargs['prompt']
                 self.assertNotIn('后台等待协议', prompt)
-                self.assertIn('长耗时任务纪律', prompt)
+                self.assertIn('严禁输出 `<tower-wait>`', prompt)
                 self.assertEqual(result['actual_harness'], 'cli')
                 self.assertIn('构建仍在下载依赖。', result['raw_reply'])
                 self.assertIn('等待构建完成', result['raw_reply'])
@@ -551,7 +593,8 @@ class MultiAgentTeamsTests(unittest.TestCase):
             assert_question(agy_sid, agy_ticket['id'], deadline=agy_ticket['deadline'])
             desktop.assert_not_called()
             agy_waits.close(agy_ticket['id'])
-            group = assert_question(agy_sid, 'desktop-3', desktop=True)
+            group = assert_question(agy_sid, f'desktop-3:{agy_sid}', desktop=True)
+            self.assertEqual(group['turn_id'], group['id'])
             self.assertTrue(group['desktop_only'])
             self.assertFalse(group['can_continue_from_board'])
 
@@ -666,8 +709,9 @@ class MultiAgentTeamsTests(unittest.TestCase):
             ('coder', None, planned_model, 'high'),
         )
         dispatch = '\n'.join(
-            f'<tower-delegate to="{target}"' + (f' effort="{effort}"' if effort else '') + '>执行任务</tower-delegate>'
-            for target, effort, *_ in instructions
+            f'<tower-delegate to="{target}" slice="task-{index}"' + (f' effort="{effort}"' if effort else '')
+            + f'>执行独立任务 {index}</tower-delegate>'
+            for index, (target, effort, *_) in enumerate(instructions, 1)
         )
         actual = []
 
@@ -686,18 +730,20 @@ class MultiAgentTeamsTests(unittest.TestCase):
         # Steps 3 (`ops`) and 4 (`reviewer`) are adjacent non-write distinct roles and run concurrently.
         self.assertEqual(actual[:3], expected_actual[:3])
         self.assertCountEqual(actual[3:5], expected_actual[3:5])
-        self.assertEqual(actual[5:], expected_actual[5:])
+        self.assertEqual(actual[5:], expected_actual[5:],
+                         [(entry['entry_kind'], entry['text']) for entry in teams.list_ledger_entries(sid)])
         self.assertEqual(read_config(), original)
         entries = teams.list_ledger_entries(sid)
         handoffs = [e['meta'] for e in entries if e['entry_kind'] == 'handoff' and e['meta'].get('to_mention') != 'lead']
-        replies = [e['meta'] for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] != 'lead']
-        self.assertEqual(len(handoffs), len(instructions))
-        self.assertEqual(len(replies), len(instructions))
-        for handoff, reply, (_, requested, model, effort) in zip(handoffs, replies, instructions):
-            self.assertEqual((handoff['effort_override'], handoff['effective_effort'], handoff['effective_model']),
-                             (requested, effort, model))
-            self.assertEqual((reply.get('effort_override'), reply['effective_effort'], reply['model']),
-                             (requested, effort, model))
+        replies = [e for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] != 'lead']
+        self.assertCountEqual([
+            (meta['to_mention'], meta['effort_override'], meta['effective_model'], meta['effective_effort'])
+            for meta in handoffs
+        ], instructions)
+        self.assertCountEqual([
+            (e['role_id'], e['meta'].get('effort_override'), e['meta']['model'], e['meta']['effective_effort'])
+            for e in replies
+        ], instructions)
 
     def test_antigravity_native_model_restored_after_interrupted_reply_or_cli_turn(self):
         import antigravity_app_sidecar as sidecar_worker
@@ -1878,6 +1924,25 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.assertEqual(live['team_meta']['kind'], 'role_live')
         self.assertEqual(live['text'], '最终可见内容')
 
+    def test_coordinator_prompt_has_symmetric_authorization_boundary(self):
+        for factory in (teams.daily_dev_preset, teams.tiered_dev_preset):
+            cfg = teams.validate_team_config(factory())
+            role = next(r for r in cfg['roles'] if r['id'] == teams.coordinator_role_id(cfg))
+            with self.subTest(preset=cfg['id']):
+                prompt, _ = teams.build_worker_prompt_with_delta(
+                    'auth-boundary', cfg, role, '继续', is_coordinator=True,
+                    allow_delegation=True, data_dir=self.data,
+                )
+                for rule in (
+                    '仅提问、质疑、指出痛点或聊观点且无改动指令', '先答复或给方案', '禁派单改码部署',
+                    '明确下令且路径清晰，或方案已确认', '禁形式确认', '授权内直推验收',
+                    '扩范围、新增未授权操作、多方向取舍、推翻方案、不可逆高危或无法解阻',
+                    '<tower-design-confirm/>',
+                ):
+                    self.assertIn(rule, prompt)
+                self.assertNotIn('咨询直答，常规直派', prompt)
+                self.assertNotIn('正常推进直派执行', prompt)
+
     def test_acceptance_extraction_and_untrusted_coordinator_updates(self):
         sid = 'acceptance'
         cfg = teams.daily_dev_preset()
@@ -1925,7 +1990,8 @@ class MultiAgentTeamsTests(unittest.TestCase):
             (0, ['REJECT'], ['FUSE_WARNING'], True),
             (1, ['REJECT', 'REJECT'], ['REJECT', 'FUSE_WARNING'], True),
             (2, ['REJECT', 'REJECT', 'REJECT'], ['REJECT', 'REJECT', 'FUSE_WARNING'], True),
-            (1, ['REJECT', 'PASS'], ['REJECT', 'FUSE_WARNING'], False),
+            # A second rejection with no new receipt triggers the stagnation guard.
+            (2, ['REJECT', 'REJECT'], ['REJECT', 'FUSE_WARNING'], False),
             (2, ['ERROR'], ['ERROR'], True),
         )):
             with self.subTest(expected=expected):
@@ -1955,7 +2021,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
                     pub = teams.public_session_info(sid)
                     self.assertEqual(pub['active_role_id'], '__final_gate__')
                     self.assertEqual(pub['active_role_host'], 'codex')
-                    self.assertEqual(pub['phase_label'], '终验门禁核对中')
+                    self.assertEqual(pub['phase_label'], '任务交付核对中')
                     self.assertEqual(self.board.followups[sid]['status'], 'running')
                     transcript = team_orchestrator.read_team_transcript(self.board, sid)
                     self.assertFalse(any('结单草稿' in msg['text'] for msg in transcript['messages']))

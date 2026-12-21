@@ -8250,7 +8250,18 @@ def _audit_closing_reply(
     board, root_sid, team_cfg, role, result, gate_cfg, cwd, *, user_goal, turn_user_text,
     turn_start_seq, initial_workspace, round_number, stop_event, turn_start_head=None,
 ):
-    entries = teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)
+    valid_start_seq = (
+        turn_start_seq
+        if isinstance(turn_start_seq, int) and not isinstance(turn_start_seq, bool) and turn_start_seq > 0
+        else 0
+    )
+    turn_entries = teams.list_ledger_entries(root_sid, after_seq=max(0, valid_start_seq - 1))
+    post_deploy_closeout = any(
+        entry['seq'] == valid_start_seq and entry['entry_kind'] == 'system_trigger'
+        and ((entry.get('meta') or {}).get('trigger') or {}).get('kind') == 'post_deploy_continue'
+        for entry in turn_entries
+    )
+    entries = [entry for entry in turn_entries if entry['seq'] > valid_start_seq]
     roles = {member['id']: member for member in teams.active_roles(team_cfg)}
     receipts, receipt_entries, executed_roles = [], [], []
     user_confirmations = []
@@ -8375,11 +8386,6 @@ def _audit_closing_reply(
         stripped_turn_text, user_goal, executed_delivery=executed_delivery,
     )
     turn_started_at = _resolve_turn_started_at(root_sid, turn_start_seq, entries)
-    valid_start_seq = (
-        turn_start_seq
-        if isinstance(turn_start_seq, int) and not isinstance(turn_start_seq, bool) and turn_start_seq > 0
-        else 0
-    )
     last_closed_seq, last_closed_at = teams.last_closed_gate_boundary(
         root_sid, before_seq=valid_start_seq or None,
     )
@@ -8478,6 +8484,7 @@ def _audit_closing_reply(
     explicit_full_verification = turn_full_verify or inherit_goal_full_verify
     turn_ctx = {
         'turn_read_only': turn_read_only,
+        'post_deploy_closeout': post_deploy_closeout,
         'turn_user_prompt': stripped_turn_text,
         'user_goal': user_goal,
         'has_task_imperative': has_turn_imperative,
@@ -8730,9 +8737,7 @@ def _audit_closing_reply(
         audit_meta['stagnation_stop_loss'] = True
     if verdict == 'REJECT' and round_number > gate_cfg['max_rejections']:
         verdict = 'FUSE_WARNING'
-    compact_goal = ' '.join(
-        (effective_turn_goal or goal_anchor.strip_continue_goal_prefix(user_goal) or turn_user_text or '').strip().split()
-    )
+    compact_goal = ' '.join(effective_turn_goal.split())
     if len(compact_goal) > 120:
         compact_goal = compact_goal[:119] + '…'
     audit_meta['target_goal_snippet'] = compact_goal
@@ -13769,6 +13774,10 @@ def start_team_turn(
             and not turn_read_only
             and not is_worktree_conflict
         )
+        is_automatic_continuation = is_system_trigger or is_post_deploy_continue
+        original_prompt = state.get('last_user_prompt') or ''
+        if is_automatic_continuation and goal_anchor._is_automatic_goal(original_prompt):
+            original_prompt = ''
         is_internal = bool(
             is_worktree_conflict
             or not record_user_entry
@@ -13864,7 +13873,7 @@ def start_team_turn(
                 'dynamic_resume_role_id': entry_rid if initial_cfg.get('mode') != 'pipeline' else None,
                 'next_stage_index': 0,
                 'pending_instruction': clean_text or state.get('last_user_prompt') or '',
-                'user_goal': clean_text or state.get('last_user_prompt') or '',
+                'user_goal': (original_prompt if is_automatic_continuation else '') or clean_text or original_prompt,
                 'worker_attaches': {},
                 'updated_at': now,
                 **fresh_design_state,
@@ -13896,7 +13905,10 @@ def start_team_turn(
         if not (resume_checkpoint or is_worktree_conflict or is_design_cp_reply or is_post_deploy_report):
             goal_text = (system_trigger.get('prompt') or clean_text) if is_system_trigger else clean_text
             if goal_text:
-                if not is_system_trigger or not state.get('last_user_prompt'):
+                if not is_system_trigger or (
+                    not state.get('last_user_prompt') and not is_post_deploy_continue
+                    and not goal_anchor._is_automatic_goal(goal_text)
+                ):
                     state_updates['last_user_prompt'] = goal_text
                 state_updates['revision_count'] = 0
         if record_user_entry and not resume_checkpoint and not is_worktree_conflict:
@@ -14058,6 +14070,10 @@ def start_team_turn(
             def turn_goal(prompt):
                 return goal_anchor.continue_team_goal(prompt, prior_goals)
 
+            def continuation_instruction(instruction):
+                closeout = goal_anchor.CONTINUATION_CLOSEOUT_INSTRUCTION
+                return instruction if closeout in instruction else f'{instruction}\n\n{closeout}'
+
             retry_upgrade = None
             if is_human_retry:
                 retry_upgrade = next((
@@ -14085,11 +14101,12 @@ def start_team_turn(
                 else:
                     entry_id = teams.resolve_default_role_id(cfg, st)
                 target_role = preferred_role or by_role.get(entry_id) or cur_roles[0]
+                original_goal = goal_anchor.resolve_effective_turn_goal(st.get('last_user_prompt'), turn_goal(clean_text))
                 _execute_role_step(
-                    board, root_session_id, cfg, target_role, clean_text,
+                    board, root_session_id, cfg, target_role, continuation_instruction(clean_text),
                     allow_delegation=False, allow_probe=False, allow_escalation=False,
                     dynamic_controller=dynamic, step_index=1, total_steps=1,
-                    user_goal=state.get('last_user_prompt') or clean_text,
+                    user_goal=original_goal,
                     root_req_id=req_id, stop_event=stop_event, worker_executor=worker_executor,
                     turn_start_seq=turn_start_seq,
                 )
@@ -14134,9 +14151,11 @@ def start_team_turn(
                     )
                 elif design_reply_intent == 'revise':
                     design_instruction = (
-                        f"用户针对上述待确认方案给出了以下回复，请结合完整上下文直接判断用户意图并推进"
-                        f"（若用户已同意执行或附带微调要求，请调整方案并直接派发执行；"
-                        f"若用户仅咨询澄清、要求暂缓或明确要先看更新方案，请直接回复且不要派发写入工单，仅在确需再次由用户拍板时附 <tower-design-confirm/>）：\n\n{clean_text}"
+                        "请结合上下文判断用户对待确认方案的回复。仅当用户明确同意开工（如确认、按此执行、开始落地）"
+                        "或明确下达改动指令时，才根据回复调整方案，并在已授权范围内直接派发执行。"
+                        "若用户只是补充痛点或观点、提出质疑、咨询澄清、要求修订方案或尚未明确同意开工，"
+                        "请先回应并更新方案，继续附 <tower-design-confirm/> 等待确认。严禁擅自派发写入或部署工单。"
+                        f"\n\n用户回复：{clean_text}"
                     )
                 else:
                     design_instruction = (
@@ -14352,7 +14371,18 @@ def start_team_turn(
                 parsed = (teams.parse_prompt_role_assignments(clean_text, cur_roles)
                           if allow_user_mention or is_scheduled_launch else {'role_mandates': {}, 'custom_plan': False})
                 role_mandates = parsed.get('role_mandates') or {}
-                user_goal = turn_goal(parsed.get('user_goal') or clean_text)
+                goal_text = parsed.get('user_goal') or clean_text
+                user_goal = turn_goal(goal_text)
+                turn_user_text = user_text
+                instruction = clean_text or (
+                    '请查看上传的图片并按你的职责处理。' if cfg.get('mode') == 'pipeline'
+                    else '请查看上传的图片并统筹处理。'
+                )
+                if is_automatic_continuation:
+                    if original_prompt:
+                        user_goal = turn_goal(original_prompt)
+                    turn_user_text = original_prompt or goal_anchor.strip_continue_goal_prefix(user_goal)
+                    instruction = continuation_instruction(instruction)
                 if cfg.get('mode') == 'pipeline' and parsed.get('custom_plan') and parsed.get('stage_plan'):
                     role_by_id = {r['id']: r for r in cur_roles}
                     plan_stages = []
@@ -14387,12 +14417,12 @@ def start_team_turn(
                         board,
                         root_session_id,
                         cfg,
-                        clean_text or '请查看上传的图片并按你的职责处理。',
+                        instruction,
                         start_idx=0,
                         stage_plan=parsed['stage_plan'],
                         user_goal=user_goal,
                         turn_start_seq=turn_start_seq,
-                        turn_user_text=user_text,
+                        turn_user_text=turn_user_text,
                         role_mandates=role_mandates,
                         harness_override=harness_override,
                         root_req_id=req_id,
@@ -14405,12 +14435,12 @@ def start_team_turn(
                         board,
                         root_session_id,
                         cfg,
-                        clean_text or '请查看上传的图片并按你的职责处理。',
+                        instruction,
                         start_idx=0,
                         stage_plan=parsed.get('stage_plan') or None,
                         user_goal=user_goal,
                         turn_start_seq=turn_start_seq,
-                        turn_user_text=user_text,
+                        turn_user_text=turn_user_text,
                         role_mandates=role_mandates,
                         harness_override=harness_override,
                         root_req_id=req_id,
@@ -14437,11 +14467,11 @@ def start_team_turn(
                         root_session_id,
                         cfg,
                         entry,
-                        clean_text or '请查看上传的图片并统筹处理。',
+                        instruction,
                         user_goal=user_goal,
                         turn_start_seq=turn_start_seq,
                         turn_started_at=turn_started_at,
-                        turn_user_text=user_text,
+                        turn_user_text=turn_user_text,
                         role_mandates=role_mandates,
                         harness_override=harness_override,
                         root_req_id=req_id,

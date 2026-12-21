@@ -369,6 +369,7 @@ def read_antigravity_transcript(board, session_id):
                 'tool_only': item.get('tool_only', False),
                 'asks_question': bool(item.get('asks_question')),
                 'turn_end': bool(item.get('turn_end')),
+                'stream_continued': bool(item.get('stream_continued')),
             }
             if item.get('tool_steps'):
                 msg['tool_steps'] = [dict(step) for step in item['tool_steps']]

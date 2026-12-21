@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from tatai.core import final_gate, teams
+from tatai.core import final_gate, goal_anchor, teams, turn_triggers, worktree_integrator
 
 
 def passing_verdict():
@@ -19,6 +19,127 @@ def passing_verdict():
 class FinalGateTests(unittest.TestCase):
     def setUp(self):
         self.cfg = teams.daily_dev_preset()
+
+    def test_deployment_receipt_title_recovers_original_gate_request(self):
+        question = '这个是你复核验收过的嘛'
+        for summary in ('Tower 发布终态回执 · 第 227 批 · settled', 'Tower 发布终态回执'):
+            with self.subTest(summary=summary):
+                self.assertEqual(goal_anchor.resolve_effective_turn_goal(summary, question), question)
+                self.assertEqual(goal_anchor.format_gate_turn_request(summary, question, executed_delivery=True), question)
+                self.assertEqual(goal_anchor.format_gate_turn_request(summary), '')
+
+    def test_deployment_prompts_and_gate_require_standalone_answer(self):
+        pending = {'batch_seq': 227, 'batch_state': 'settled', 'receipt': []}
+        for make_prompt in (worktree_integrator._post_deploy_prompt, worktree_integrator._post_deploy_report_prompt):
+            with self.subTest(make_prompt=make_prompt.__name__):
+                prompt = make_prompt(pending)
+                self.assertIn('自主推进过程', prompt)
+                self.assertIn('独立、完整地正面回应用户原始问题', prompt)
+        question = '这个是你复核验收过的嘛'
+        prompt = final_gate._build_prompt(question, [], [], [], '已修完，也已复测。', turn_user_prompt=question)
+        guidance, evidence = prompt.split('\n\n', 1)
+        self.assertIn('必须独立正面回应原问题', guidance)
+        self.assertIn('只汇报“已修完/已复测”而漏答原问题时，返回 REJECT', guidance)
+        self.assertEqual(json.loads(evidence)['current_turn_user_request'], question)
+
+    def _start_team_turn_fixture(self, cfg, **state):
+        from tatai import paths
+        from tatai.core import team_orchestrator
+        from tatai.web.handlers import worktree
+
+        data = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(paths, 'DATA_DIR', data))
+        self.enterContext(patch.multiple(
+            worktree, arm_worktree_auto_merge=Mock(), dispatch_ready_worktree_auto_merges=Mock(),
+            prepare_post_deploy_report_wait=Mock(return_value=False),
+        ))
+        self.enterContext(patch.object(worktree_integrator, 'flush_pending_post_deploy_continuations'))
+        self.enterContext(patch.object(team_orchestrator, '_dispatch_next_team_followup'))
+        self.enterContext(patch.object(team_orchestrator, 'persist_observed'))
+        thread = self.enterContext(patch.object(team_orchestrator.threading, 'Thread'))
+        thread.side_effect = lambda *, target, **_: Mock(start=target)
+        sid = 'team-closeout'
+        board = Mock(lock=threading.RLock(), sessions={}, followups={}, _feishu_service=None)
+        teams.enable_team_session(sid, cfg)
+        teams.update_team_state(sid, **state)
+        return board, sid
+
+    def test_post_deploy_continue_flows_use_original_question(self):
+        from tatai.core import team_orchestrator
+        from tatai.web.handlers import worktree
+
+        question = '这个是你复核验收过的嘛'
+        board, sid = self._start_team_turn_fixture(self.cfg, last_user_prompt=question)
+        pending = {'batch_seq': 227, 'batch_state': 'settled', 'receipt': []}
+        prompt = worktree_integrator._post_deploy_prompt(pending)
+        trigger = turn_triggers.build_post_deploy_continue_trigger(pending, prompt=prompt)
+        with patch.object(team_orchestrator, '_run_dynamic_flow', return_value='completed') as run:
+            team_orchestrator.start_team_turn(
+                board, sid, prompt=prompt, display_text=trigger['summary'], system_trigger=trigger,
+                user_meta={'internal_worktree_task': 'post_deploy_continue'},
+            )
+        run.assert_called_once()
+        args, kwargs = run.call_args
+        self.assertEqual(kwargs['turn_user_text'], question)
+        self.assertEqual(kwargs['user_goal'], question)
+        self.assertIn('自主推进过程', args[4])
+        self.assertEqual(args[4].count('独立、完整地正面回应用户原始问题'), 1)
+        entry = teams.list_ledger_entries(sid)[0]
+        self.assertEqual(entry['text'], trigger['summary'])
+
+        target = dict(model='test', effort='low', host='codex', same_family_fallback=False)
+        verdict = dict(
+            verdict='REJECT', summary='遗漏原问题', item_updates=[],
+            hard_issues=[dict(category='unmet_criterion', item_key='', reason='未回答是否复核过',
+                              action_required='needs_execution')],
+        )
+        with patch.object(worktree, 'bound_worktree', return_value=None), \
+             patch.object(final_gate, 'resolve_gate_target', return_value=target), \
+             patch.object(final_gate, 'evaluate', return_value=verdict) as evaluate:
+            audit = team_orchestrator._audit_closing_reply(
+                board, sid, self.cfg, args[3], {'clean_reply': '已修完并复测', 'reply_meta': {}},
+                teams.normalize_final_gate(self.cfg.get('final_gate')), '',
+                user_goal=kwargs['user_goal'], turn_user_text=kwargs['turn_user_text'], turn_start_seq=entry['seq'],
+                initial_workspace={}, round_number=1, stop_event=None,
+            )
+        self.assertEqual(evaluate.call_args.kwargs['turn_user_prompt'], question)
+        self.assertEqual(audit['target_goal_snippet'], question)
+        self.assertEqual(audit['gate_verdict'], 'REJECT')
+
+    def test_pipeline_system_turn_recovers_question_from_user_ledger(self):
+        from tatai.core import team_orchestrator
+
+        question = '这个是你复核验收过的嘛'
+        board, sid = self._start_team_turn_fixture({**self.cfg, 'mode': 'pipeline'})
+        teams.append_ledger_entry(sid, 'user', question)
+        prompt = 'Tower 发布终态回执已送达。请继续原定验收。'
+        trigger = turn_triggers.build_post_deploy_continue_trigger({'batch_seq': 227}, prompt=prompt)
+        with patch.object(team_orchestrator, '_run_pipeline_flow', return_value='completed') as run:
+            team_orchestrator.start_team_turn(board, sid, prompt=prompt, system_trigger=trigger)
+        run.assert_called_once()
+        args, kwargs = run.call_args
+        self.assertEqual(kwargs['turn_user_text'], question)
+        self.assertEqual(kwargs['user_goal'], question)
+        self.assertIn('独立、完整地正面回应用户原始问题', args[3])
+
+    def test_design_revision_requires_explicit_authorization_to_execute(self):
+        from tatai.core import team_orchestrator
+
+        board, sid = self._start_team_turn_fixture(
+            self.cfg, status='paused_checkpoint',
+            checkpoint={'kind': 'design_confirm', 'user_goal': '调整报告展示'},
+        )
+        reply = '我觉得核心是这套截图对用户没有用'
+        with patch.object(team_orchestrator, '_run_dynamic_flow', return_value='completed') as run:
+            team_orchestrator.start_team_turn(board, sid, prompt=reply)
+        run.assert_called_once()
+        instruction = run.call_args.args[4]
+        self.assertIn('仅当用户明确同意开工', instruction)
+        self.assertIn('或明确下达改动指令时', instruction)
+        self.assertIn('只是补充痛点或观点', instruction)
+        self.assertIn('先回应并更新方案，继续附 <tower-design-confirm/> 等待确认', instruction)
+        self.assertIn('严禁擅自派发写入或部署工单', instruction)
+        self.assertIn(reply, instruction)
 
     def test_managed_worktree_defers_deployment_but_still_requires_evidence(self):
         context = {'branch': 'tower/feature', 'worktree_path': '/tmp/feature', 'target_branch': 'main',

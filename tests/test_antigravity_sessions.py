@@ -3,14 +3,19 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from threading import RLock
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import antigravity_followups as agy_queue
 import antigravity_hook_dispatch as agy_dispatch
 import antigravity_sessions as agy_sessions
-from tatai.hosts.antigravity.transcript import _sync_antigravity_file_entry
+import cli_continuations
+from tatai.core import team_orchestrator
+from tatai.hosts.antigravity.transcript import _sync_antigravity_file_entry, read_antigravity_transcript
+from tatai.hosts.antigravity.turns import _render_cli_handoff_messages
 
 PNG_BYTES = (
     b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01'
@@ -160,6 +165,96 @@ class AntigravitySessionTests(unittest.TestCase):
         self.assertIn('调用 `invoke_subagent`：browser · UI Verifier', settled[1]['text'])
         self.assertIn('调用 `ask_question`：采用哪种路由方案？（共 2 题）', settled[1]['text'])
         self.assertIn('系统重试/异常：API error (attempt 1)', settled[2]['text'])
+
+    def test_stream_interruption_reassembles_cold_and_incremental_replies(self):
+        path = self.logs / 'transcript_full.jsonl'
+        reply = {'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE'}
+        retry = {'type': 'ERROR_MESSAGE', 'source': 'SYSTEM'}
+        notice = 'The stream was interrupted. Please continue the task you were working on.'
+        rows = [
+            dict(reply, step_index=1, content='第一段'),
+            dict(retry, step_index=2, error=notice),
+            dict(reply, step_index=3, content='第二段', tool_calls=[]),
+            dict(retry, step_index=4, content='Error: ' + notice.upper()),
+            dict(reply, step_index=5, content='第三段'),
+        ]
+        sid = self.native
+        board = SimpleNamespace(lock=RLock(), sessions={sid: {'native_session_id': sid}}, transcripts={})
+        with (
+            patch.object(agy_sessions, 'find_transcript', return_value=path),
+            patch('tatai.hosts.antigravity.transcript.cli_continuations.get', return_value=None),
+            patch.object(team_orchestrator, 'read_raw_host_transcript', read_antigravity_transcript),
+        ):
+            self.write_jsonl(path, rows[:1])
+            read_antigravity_transcript(board, sid)
+            for end in (2, 3, 4, 5):
+                with self.subTest(end=end):
+                    with path.open('a', encoding='utf-8') as stream:
+                        stream.write(json.dumps(rows[end - 1], ensure_ascii=False) + '\n')
+                    incremental = read_antigravity_transcript(board, sid)['messages']
+                    raw, _ = agy_sessions.read_messages(path)
+                    cold = agy_sessions.with_phases(raw)
+                    expected_phases = ['final_answer', 'commentary'] * (end // 2)
+                    if end % 2:
+                        expected_phases.append('final_answer')
+                    self.assertEqual([m['phase'] for m in cold], expected_phases)
+                    self.assertEqual([m['phase'] for m in incremental], expected_phases)
+
+                    complete = bool(end % 2)
+                    expected = '\n\n'.join(row['content'] for row in rows[:end:2]) if complete else ''
+                    self.assertEqual(team_orchestrator._extract_latest_assistant_reply(
+                        board, sid, 0, flush_wait=0, final_only=True,
+                    ), expected)
+                    self.assertEqual(agy_sessions._transcript_tail_is_final_answer(path), complete)
+                    self.assertEqual(agy_sessions.latest_final_answer_step(path),
+                                     (end, expected) if complete else None)
+
+    def test_cli_handoff_preserves_formal_reply_segments(self):
+        path = self.logs / 'transcript_full.jsonl'
+        reply = {'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE'}
+        self.write_jsonl(path, [
+            dict(reply, content='断流前的正文'),
+            {'type': 'ERROR_MESSAGE', 'source': 'SYSTEM',
+             'error': 'The stream was interrupted. Please continue.'},
+            dict(reply, content='续写的正文'),
+        ])
+        raw, _ = agy_sessions.read_messages(path)
+        rendered = _render_cli_handoff_messages(raw)
+        self.assertEqual([m['phase'] for m in rendered], ['final_answer', 'commentary', 'final_answer'])
+        full, _ = cli_continuations.build_antigravity_handoff(
+            self.native, cwd=str(self.root), root_transcript_path=path,
+            root_messages=rendered, data_dir=self.root,
+        )
+        delta = cli_continuations.build_app_delta_handoff(rendered)
+        for text, label in ((full, '助手回复'), (delta, '桌面端助手')):
+            self.assertIn(f'【{label}】\n断流前的正文', text)
+            self.assertIn(f'【{label}】\n续写的正文', text)
+        self.assertNotIn('The stream was interrupted', delta)
+
+    def test_stream_interruption_does_not_merge_across_meaningful_steps(self):
+        path = self.logs / 'transcript_full.jsonl'
+        reply = {'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE'}
+        retry = {'type': 'ERROR_MESSAGE', 'source': 'SYSTEM',
+                 'error': 'The stream was interrupted. Please continue.'}
+        boundaries = (
+            {'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'content': '新的问题'},
+            {'type': 'GENERIC', 'source': 'MODEL', 'content': '工具结果'},
+            dict(reply, content='工具旁白', tool_calls=[{'name': 'run_command'}]),
+            {'type': 'ERROR_MESSAGE', 'source': 'SYSTEM', 'content': 'Network timeout. Please continue.'},
+        )
+        for boundary in boundaries:
+            with self.subTest(boundary=boundary):
+                self.write_jsonl(path, [
+                    dict(reply, content='前文'), boundary, retry,
+                    dict(reply, step_index=4, content='最终答复'),
+                ])
+                raw, _ = agy_sessions.read_messages(path)
+                self.assertFalse(any(item.get('stream_continued') for item in raw))
+                phased = agy_sessions.with_phases(raw)
+                self.assertEqual(phased[-2]['phase'], 'commentary')
+                if boundary.get('tool_calls'):
+                    self.assertEqual(phased[-3]['phase'], 'commentary')
+                self.assertEqual(agy_sessions.latest_final_answer_step(path), (4, '最终答复'))
 
     def test_subagent_detection_and_transcript_path_validation(self):
         sub_id = '11111111-2222-3333-4444-555555555555'

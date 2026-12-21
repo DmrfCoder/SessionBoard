@@ -1026,7 +1026,8 @@ class TeamLevelTests(unittest.TestCase):
         self.cfg['final_gate']['enabled'] = False
         teams.enable_team_session(self.sid, self.cfg, virtual_root=True)
         board = Mock(lock=threading.RLock(), sessions={self.sid: {'cwd': str(repo), 'provider': 'antigravity'}},
-                     followups={}, _feishu_service=None, worktree_dispatch_lock=None)
+                     followups={}, data_dir=self.data, _feishu_service=None, worktree_dispatch_lock=None,
+                     worktree_store=None, _hook_policy_diagnostics=())
         return board, repo
 
     def _start_turn(self, board, worker, *, expected_error=None, **options):
