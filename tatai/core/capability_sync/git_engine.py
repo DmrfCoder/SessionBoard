@@ -116,7 +116,9 @@ def _output(repo: Path, operation: str, *args: str, **kwargs) -> bytes:
 
 
 def _oid(repo: Path, revision: str) -> str | None:
-    result = _git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", revision, check=False)
+    if not isinstance(revision, str) or not revision or revision.startswith("-") or "\0" in revision:
+        return None
+    result = _git(repo, "rev-parse", "--verify", "--quiet", revision, check=False)
     if result.returncode == 1:
         return None
     if result.returncode:
@@ -153,7 +155,8 @@ def _locked_repo(repo: Path, sync_branch: str = "main"):
         repo.mkdir(exist_ok=True)
         ref = _asset_ref(repo, sync_branch)
         if not (repo / ".git").exists():
-            _git(repo, "init", "--quiet", f"--initial-branch={ref.removeprefix('refs/heads/')}")
+            _git(repo, "init", "--quiet")
+            _git(repo, "symbolic-ref", "HEAD", ref)
         yield
 
 
@@ -528,7 +531,7 @@ def _pull_checkout(repo: Path, repo_url: str, ref: str, tracking_ref: str, pendi
     if (not isinstance(expected, str) or not _OID.fullmatch(expected)
             or not _oid(repo, f"{expected}^{{commit}}")):
         expected = previous_remote
-    _git(repo, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+    _git(repo, "fetch", "--no-tags", "--no-recurse-submodules",
          "--", repo_url, f"+{ref}:{tracking_ref}")
     try:
         remote = _oid(repo, f"{tracking_ref}^{{commit}}")
@@ -597,7 +600,7 @@ def sync_repo(repo_dir: Path, *, repo_url: str, scope: str, sync_branch: str, ba
                     result.update(pending_publish=bool(head or local),
                                   pending_local={"commit": snapshot} if head or local else {})
                     _git(repo_dir, "update-ref", pending_ref, snapshot)
-                _git(repo_dir, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+                _git(repo_dir, "fetch", "--no-tags", "--no-recurse-submodules",
                      "--", repo_url, f"+{ref}:{tracking_ref}")
                 remote = _oid(repo_dir, f"{tracking_ref}^{{commit}}")
                 assert remote is not None
@@ -677,7 +680,7 @@ def publish_device_status(repo_dir: Path, *, repo_url: str, device_id: str, payl
                     raise
                 if _output(repo_dir, "ls-remote", "--refs", "--", repo_url, ref).strip():
                     tracking = _STATUS_TRACKING + device_id
-                    _git(repo_dir, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+                    _git(repo_dir, "fetch", "--no-tags", "--no-recurse-submodules",
                          "--", repo_url, f"+{ref}:{tracking}")
                     parent = _oid(repo_dir, f"{tracking}^{{commit}}")
                     if parent is None:
@@ -698,7 +701,7 @@ def publish_device_status(repo_dir: Path, *, repo_url: str, device_id: str, payl
 def fetch_device_statuses(repo_dir: Path, *, repo_url: str) -> list[dict]:
     """Return current snapshots. Failed access raises GitError instead of returning stale data."""
     with _locked_repo(repo_dir):
-        _git(repo_dir, "fetch", "--no-tags", "--no-recurse-submodules", "--prune", "--no-write-fetch-head", "--",
+        _git(repo_dir, "fetch", "--no-tags", "--no-recurse-submodules", "--prune", "--",
              repo_url, f"+{_STATUS_PREFIX}*:{_STATUS_TRACKING}*")
         refs = _output(repo_dir, "for-each-ref", "--format=%(refname)", _STATUS_TRACKING).splitlines()
         statuses = []

@@ -68,6 +68,31 @@ class CapabilitySyncGitTests(unittest.TestCase):
             device_id=peer.name, retry_delays=(0, 0, 0), pre_push_check=pre_push_check, pull_only=pull_only,
         )
 
+    def test_git_220_compatible_sync_and_status_commands(self):
+        writer = self.root / "writer"
+        consumer = self.root / "consumer"
+        options = {"repo_url": str(self.remote), "device_id": writer.name}
+        with patch.object(git_engine, "_git", wraps=git_engine._git) as git:
+            for peer, pull_only in ((writer, False), (consumer, True)):
+                result = self.sync(peer, baseline={}, pull_only=pull_only)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["local_commit"], self.initial)
+            published = git_engine.publish_device_status(writer, payload={"version": 1}, **options)
+            self.assertTrue(published["ok"], published)
+            statuses = git_engine.fetch_device_statuses(consumer, repo_url=options["repo_url"])
+            self.assertEqual(statuses, [{"device_id": writer.name, "version": 1}])
+        unsupported = ("--initial-branch", "--end-of-options", "--no-write-fetch-head")
+        for call in git.call_args_list:
+            for arg in call.args[2:]:
+                self.assertNotIn(arg.split("=", 1)[0], unsupported, call)
+
+    def test_oid_rejects_options_without_invoking_git(self):
+        with patch.object(git_engine, "_git") as git:
+            for revision in ("--all", "-v", "", "HEAD\0", None):
+                with self.subTest(revision=revision):
+                    self.assertIsNone(git_engine._oid(self.a, revision))
+            git.assert_not_called()
+
     def test_probe_does_not_change_either_branch(self):
         published = git_engine.publish_device_status(
             self.a, repo_url=str(self.remote), device_id="peer-a", payload={"version": 1})
