@@ -578,7 +578,7 @@ class CapabilitySyncService:
                 'divergent_conflicts': first['divergent_conflicts'] + second['divergent_conflicts'],
                 'errors': first['errors'] + second['errors'],
                 'scope_collisions': collisions,
-                'duplicate_count': len(scanner.scan_duplicate_skills(self.home, data_dir=self.data_dir)),
+                'duplicate_count': self._duplicate_count(),
             }
         finally:
             self._writing = False
@@ -927,11 +927,12 @@ class CapabilitySyncService:
             return {'repos': visible, 'devices': list(devices.values())}
 
     def get_status(self):
+        duplicate_count = self._duplicate_count()
         with self._lock:
             state = models.load_state(self.data_dir)
             config = models.load_config(self.data_dir)
             shown = self.get_devices()
-            assets = self.get_assets()
+            assets = self._get_assets(duplicate_count)
             visible = [scope for scope, row in shown['repos'].items() if row['available']]
             return {'ok': True, 'config': config, **shown,
                     'inventory': assets['inventory'],
@@ -942,44 +943,50 @@ class CapabilitySyncService:
                     'device_id': state.get('device_id'), 'last_trigger': state.get('last_trigger'),
                     'last_sync_at': state.get('last_sync_at'), 'host_reload_boundary': _reload_boundaries(config)}
 
+    def _duplicate_count(self):
+        return len(scanner.scan_duplicate_skills(self.home, data_dir=self.data_dir, include_hashes=False))
+
     def get_assets(self):
+        duplicate_count = self._duplicate_count()
         with self._lock:
-            state = models.load_state(self.data_dir)
-            repos = _subscribed(models.load_config(self.data_dir))
-            baseline = models.load_baseline(self.data_dir)
-            conflicts = models.load_conflicts(self.data_dir)
-            pending = models.load_pending_publish(self.data_dir)
-            quarantine = models.load_quarantine(self.data_dir)
-            report = {folder: [] for folder in _KINDS.values()}
-            status = self.get_devices()['repos']
-            for scope, repo in status.items():
-                if scope not in repos or not repo.get('available'):
-                    continue
-                cli = self._cli_entries(state, scope)
-                for key in self._assets(scope):
-                    folder, name = key.split('/')
-                    row = {'scope': scope, 'name': name, 'asset': key,
-                           'version': baseline.get(scope, {}).get('commit')}
-                    if folder == 'clis':
-                        row['name'] = name.removesuffix('.json')
-                        health = cli.get(row['name'], {})
-                        row.update({field: health.get(field) for field in _CLI_FIELDS})
-                    report[folder].append(row)
-            visible_scopes = {scope for scope, repo in status.items() if repo['available']}
-            dedup = (state.get('dedup', {})
-                     if set(state.get('dedup_scopes', models.SCOPES)) <= visible_scopes else {})
-            duplicate_groups = scanner.scan_duplicate_skills(self.home, data_dir=self.data_dir)
-            report.update(
-                ok=True, inventory={folder: report[folder] for folder in _KINDS.values()},
-                dedup={**dedup, 'duplicate_count': len(duplicate_groups)},
-                quarantine=[row for row in quarantine.values() if not row.get('ignored')
-                            and (row.get('scope') is None or row.get('scope') in visible_scopes)],
-                conflicts=[row for scope in visible_scopes for row in conflicts.get(scope, {}).values()],
-                pending_publish={scope: pending[scope] for scope in visible_scopes if scope in pending},
-                cli_health={scope: state.get('clis', {}).get('scopes', {}).get(scope, {})
-                            for scope in visible_scopes},
-            )
-            return report
+            return self._get_assets(duplicate_count)
+
+    def _get_assets(self, duplicate_count):
+        state = models.load_state(self.data_dir)
+        repos = _subscribed(models.load_config(self.data_dir))
+        baseline = models.load_baseline(self.data_dir)
+        conflicts = models.load_conflicts(self.data_dir)
+        pending = models.load_pending_publish(self.data_dir)
+        quarantine = models.load_quarantine(self.data_dir)
+        report = {folder: [] for folder in _KINDS.values()}
+        status = self.get_devices()['repos']
+        for scope, repo in status.items():
+            if scope not in repos or not repo.get('available'):
+                continue
+            cli = self._cli_entries(state, scope)
+            for key in self._assets(scope):
+                folder, name = key.split('/')
+                row = {'scope': scope, 'name': name, 'asset': key,
+                       'version': baseline.get(scope, {}).get('commit')}
+                if folder == 'clis':
+                    row['name'] = name.removesuffix('.json')
+                    health = cli.get(row['name'], {})
+                    row.update({field: health.get(field) for field in _CLI_FIELDS})
+                report[folder].append(row)
+        visible_scopes = {scope for scope, repo in status.items() if repo['available']}
+        dedup = (state.get('dedup', {})
+                 if set(state.get('dedup_scopes', models.SCOPES)) <= visible_scopes else {})
+        report.update(
+            ok=True, inventory={folder: report[folder] for folder in _KINDS.values()},
+            dedup={**dedup, 'duplicate_count': duplicate_count},
+            quarantine=[row for row in quarantine.values() if not row.get('ignored')
+                        and (row.get('scope') is None or row.get('scope') in visible_scopes)],
+            conflicts=[row for scope in visible_scopes for row in conflicts.get(scope, {}).values()],
+            pending_publish={scope: pending[scope] for scope in visible_scopes if scope in pending},
+            cli_health={scope: state.get('clis', {}).get('scopes', {}).get(scope, {})
+                        for scope in visible_scopes},
+        )
+        return report
 
     def update_config(self, patch):
         with self._lock:

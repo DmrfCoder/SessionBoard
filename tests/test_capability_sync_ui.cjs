@@ -432,3 +432,94 @@ test('settings modal includes capability sync for owners and closes when opening
   assert.equal(f.doc.body.query(node => node.dataset.settingsTab === 'capability-sync'), undefined);
   modal.close();
 });
+
+test('settings background refresh preserves a slow initial read and silently refreshes loaded state', async () => {
+  const f = await fixture();
+  const settings = f.createSettings();
+  const root = f.doc.createElement('div');
+  let complete, signal, requests = 0;
+  f.net.request = (_path, options) => {
+    requests++;
+    signal = options.signal;
+    return new Promise(resolve => { complete = resolve; });
+  };
+  const initial = settings.mount(root);
+  for (let i = 0; i < 5; i++) await settings.refresh({background: true});
+  assert.equal(requests, 1);
+  assert.equal(signal.aborted, false);
+  assert.match(root.textContent, /正在读取同步状态/);
+  complete(f.respond({status: f.status}));
+  await initial;
+  assert.doesNotMatch(root.textContent, /待加载|正在读取同步状态/);
+  assert.equal(root.query(node => node.tag === 'input').disabled, false);
+  const background = settings.refresh({background: true});
+  assert.doesNotMatch(root.textContent, /待加载|正在读取同步状态/);
+  complete(f.respond({status: f.status}));
+  await background;
+  settings.destroy();
+});
+
+test('settings timeout ends loading and retry recovers', async () => {
+  const f = await fixture();
+  const settings = f.createSettings();
+  const root = f.doc.createElement('div');
+  const normal = f.net.request;
+  const timer = globalThis.setTimeout;
+  globalThis.setTimeout = (callback, ms, ...args) => timer(callback, ms === 15000 ? 5 : ms, ...args);
+  try {
+    f.net.request = () => new Promise(() => {});
+    await settings.mount(root);
+    assert.match(root.textContent, /能力同步状态读取超时，请点击重试/);
+    assert.doesNotMatch(root.textContent, /正在读取同步状态/);
+    f.net.request = normal;
+    await f.control('重新加载', root).click();
+    assert.doesNotMatch(root.textContent, /待加载|超时|重新加载/);
+    assert.equal(root.query(node => node.tag === 'input').disabled, false);
+  } finally {
+    globalThis.setTimeout = timer;
+    settings.destroy();
+  }
+});
+
+test('board background refresh does not cancel an in-flight read; explicit refresh does', async () => {
+  const f = await fixture();
+  const normal = f.net.request;
+  let complete, signal, requests = 0;
+  f.net.request = (_path, options) => {
+    requests++;
+    signal = options.signal;
+    return new Promise(resolve => { complete = resolve; });
+  };
+  const initial = f.board.open();
+  for (let i = 0; i < 5; i++) await f.board.refresh({background: true});
+  assert.equal(requests, 1);
+  assert.equal(signal.aborted, false);
+  complete(f.respond({status: f.status}));
+  await initial;
+  const pending = f.board.refresh();
+  f.net.request = normal;
+  await f.board.refresh();
+  assert.equal(signal.aborted, true);
+  await pending;
+  f.board.destroy();
+});
+
+test('capability request times out even if transport ignores abort and links read-only tab cancellation', async () => {
+  const {requestCapabilitySync} = await import('../web/src/capability-sync/index.js');
+  const tab = new AbortController();
+  let signal, requests = 0;
+  const net = {transport: {}, settingsSignal: tab.signal, request(_path, options) {
+    requests++;
+    signal = options.signal;
+    return new Promise(() => {});
+  }};
+  await assert.rejects(requestCapabilitySync(net, 'status', {timeoutMs: 5}), /能力同步状态读取超时，请点击重试/);
+  assert.equal(signal.aborted, true);
+  const read = requestCapabilitySync(net, 'status');
+  tab.abort();
+  await assert.rejects(read, {name: 'AbortError'});
+  const before = requests;
+  await assert.rejects(requestCapabilitySync(net, 'status'), {name: 'AbortError'});
+  assert.equal(requests, before);
+  await assert.rejects(requestCapabilitySync(net, 'sync', {data: {}, timeoutMs: 5}), /能力同步操作超时，请刷新查看最新状态/);
+});

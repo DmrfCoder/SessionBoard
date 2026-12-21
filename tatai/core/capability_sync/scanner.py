@@ -334,7 +334,26 @@ def _children(directory: Path, home: Path) -> list[Path]:
         return []
 
 
-def _inventory_entry(path: Path, host: str, kind: str, home: Path, repos: Path) -> dict:
+def _hash_inventory_entry(entry: dict, hash_cache: dict | None) -> None:
+    physical_id = entry.get('physical_id')
+    if physical_id is None:
+        return
+    result = hash_cache.get(physical_id) if hash_cache is not None else None
+    if result is None:
+        try:
+            tree_hash, _ = normalize_tree_hash(Path(entry['physical_path']))
+            result = {'tree_hash': tree_hash}
+        except ValueError as exc:
+            result = {'error': str(exc)}
+        except (OSError, RuntimeError):
+            result = {'error': 'unreadable_asset'}
+        if hash_cache is not None:
+            hash_cache[physical_id] = result
+    entry.update(result)
+
+
+def _inventory_entry(path: Path, host: str, kind: str, home: Path, repos: Path, *,
+                     include_hash=True, hash_cache=None) -> dict:
     entry = {'name': path.name, 'host': host, 'path': str(path), 'kind': kind}
     try:
         entry['is_symlink'] = path.is_symlink()
@@ -348,11 +367,12 @@ def _inventory_entry(path: Path, host: str, kind: str, home: Path, repos: Path) 
             return entry
         info = real.stat()
         entry['physical_id'] = (info.st_dev, info.st_ino)
-        entry['tree_hash'], _ = normalize_tree_hash(real)
     except ValueError as exc:
         entry['error'] = str(exc)
     except (OSError, RuntimeError):
         entry['error'] = 'unreadable_asset'
+    if include_hash:
+        _hash_inventory_entry(entry, hash_cache)
     return entry
 
 
@@ -371,7 +391,7 @@ def _plugin_paths(home: Path, roots: tuple[str, ...]):
                     yield path
 
 
-def _skill_groups(skills_by_name: dict[str, list[dict]]) -> list[dict]:
+def _skill_groups(skills_by_name: dict[str, list[dict]], *, include_hashes=True) -> list[dict]:
     duplicates = []
     for name, entries in skills_by_name.items():
         copies = {item['physical_id']: item for item in entries if 'physical_id' in item}
@@ -380,7 +400,7 @@ def _skill_groups(skills_by_name: dict[str, list[dict]]) -> list[dict]:
         hashes = [item.get('tree_hash') for item in copies.values()]
         duplicates.append({
             'name': name, 'entries': entries, 'physical_count': len(copies),
-            'identical': None not in hashes and len(set(hashes)) == 1,
+            'identical': (None not in hashes and len(set(hashes)) == 1) if include_hashes else None,
         })
     return duplicates
 
@@ -403,38 +423,51 @@ def _suggestion(entries: list[dict]) -> tuple[str, str]:
     return 'personal', 'initial_review'
 
 
-def _scan_skills(home: Path, repos: Path) -> tuple[list[dict], dict[str, list[dict]]]:
+def _scan_skills(home: Path, repos: Path, *, include_hashes=True,
+                 hash_cache=None) -> tuple[list[dict], dict[str, list[dict]]]:
     skills = []
     skills_by_name = {}
     for host, relative in HOST_SKILL_DIRS.items():
         for path in _children(home / relative, home):
             if path.name.startswith('.') or not (path.is_dir() or path.is_symlink()):
                 continue
-            entry = _inventory_entry(path, host, 'skill', home, repos)
+            entry = _inventory_entry(path, host, 'skill', home, repos,
+                                     include_hash=include_hashes, hash_cache=hash_cache)
             entry['upstream_cli'] = _upstream_cli(path.name)
             skills.append(entry)
             skills_by_name.setdefault(path.name, []).append(entry)
     return skills, skills_by_name
 
 
-def scan_duplicate_skills(home: Path, *, data_dir: Path | None = None) -> list[dict]:
-    """Find cross-host physical duplicates without scanning other assets."""
-    _, skills_by_name = _scan_skills(home.resolve(), capability_sync_root(data_dir) / 'repos')
-    return _skill_groups(skills_by_name)
+def scan_duplicate_skills(home: Path, *, data_dir: Path | None = None,
+                          include_hashes=True) -> list[dict]:
+    """Find cross-host physical duplicates and optionally compare their contents."""
+    _, skills_by_name = _scan_skills(home.resolve(), capability_sync_root(data_dir) / 'repos',
+                                     include_hashes=False)
+    groups = _skill_groups(skills_by_name, include_hashes=False)
+    if include_hashes:
+        hash_cache = {}
+        for group in groups:
+            for entry in group['entries']:
+                _hash_inventory_entry(entry, hash_cache)
+            hashes = {entry.get('tree_hash') for entry in group['entries'] if 'physical_id' in entry}
+            group['identical'] = None not in hashes and len(hashes) == 1
+    return groups
 
 
 def scan_local_inventory(home: Path, *, data_dir: Path | None = None) -> dict:
     """Read local capabilities and group first-run suggestions for manual review."""
     home = home.resolve()
     repos = capability_sync_root(data_dir) / 'repos'
-    skills, skills_by_name = _scan_skills(home, repos)
+    hash_cache = {}
+    skills, skills_by_name = _scan_skills(home, repos, hash_cache=hash_cache)
     plugins = [
-        _inventory_entry(path, host, 'plugin', home, repos)
+        _inventory_entry(path, host, 'plugin', home, repos, hash_cache=hash_cache)
         for host, roots in _PLUGIN_ROOTS.items()
         for path in _plugin_paths(home, roots)
     ]
     rules = [
-        _inventory_entry(home / relative, host, 'rule', home, repos)
+        _inventory_entry(home / relative, host, 'rule', home, repos, hash_cache=hash_cache)
         for host, names in _RULE_PATHS.items()
         for relative in names
         if (home / relative).is_file()

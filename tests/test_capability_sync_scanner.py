@@ -252,6 +252,36 @@ class CapabilitySyncTests(unittest.TestCase):
         self.assertEqual({row['path'] for row in inventory['rules']}, {str(rule), str(gemini)})
         self.assertTrue(next(row['is_symlink'] for row in inventory['rules'] if row['path'] == str(gemini)))
 
+    def test_duplicate_scan_hashes_only_distinct_copies_in_duplicate_groups(self):
+        original = self.skill('agents', 'duplicate')
+        second = self.skill('codex', 'duplicate')
+        single = self.skill('agents', 'single')
+        for name, source in (('duplicate', original), ('single', single)):
+            alias = self.home / '.claude/skills' / name
+            alias.parent.mkdir(parents=True, exist_ok=True)
+            alias.symlink_to(source)
+        with patch.object(scanner, 'normalize_tree_hash', wraps=scanner.normalize_tree_hash) as digest:
+            fast = scanner.scan_duplicate_skills(self.home, data_dir=self.data_dir, include_hashes=False)
+            digest.assert_not_called()
+            full = scanner.scan_duplicate_skills(self.home, data_dir=self.data_dir)
+            self.assertEqual([call.args[0] for call in digest.call_args_list], [original, second])
+        self.assertEqual([(row['name'], row['physical_count']) for row in fast],
+                         [(row['name'], row['physical_count']) for row in full])
+        self.assertEqual([row['identical'] for row in fast], [None])
+        self.assertEqual([row['identical'] for row in full], [True])
+
+    def test_inventory_reuses_skill_hash_across_host_aliases(self):
+        original = self.skill('agents', 'shared')
+        for host in ('codex', 'claude'):
+            alias = self.home / models.HOST_SKILL_DIRS[host] / 'shared'
+            alias.parent.mkdir(parents=True)
+            alias.symlink_to(original)
+        with patch.object(scanner, 'normalize_tree_hash', wraps=scanner.normalize_tree_hash) as digest:
+            inventory = scanner.scan_local_inventory(self.home, data_dir=self.data_dir)
+        digest.assert_called_once_with(original)
+        self.assertEqual(len(inventory['skills']), 3)
+        self.assertEqual(len({row['tree_hash'] for row in inventory['skills']}), 1)
+
     def test_inventory_recognizes_managed_links_to_a_canonical_checkout(self):
         canonical = self.write(self.repos / 'company/skills/synced/SKILL.md', '# Managed').parent
         link = self.home / '.agents/skills/synced'
