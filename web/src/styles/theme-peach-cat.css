@@ -111,7 +111,7 @@ html[data-theme="peach-cat"] :is(.host-filter[data-host="codex"], .quota-pill[da
   background: var(--peach-mac-sky);
 }
 
-html[data-theme="peach-cat"] :is(.host-filter[data-host="claude"], .quota-pill[data-quota-host="claude"], .status-filter[data-status="unread"]) {
+html[data-theme="peach-cat"] :is(.host-filter[data-host="claude"], .quota-pill[data-quota-host="claude"]) {
   background: var(--peach-mac-mint);
 }
 

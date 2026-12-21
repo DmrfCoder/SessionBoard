@@ -489,10 +489,10 @@ def watch_rollouts(board):
 
 
 def sync_codex_app_unread(board, state=None):
-    """Sync Codex Desktop App's persisted unread IDs on the rollout watcher cadence."""
+    """Import desktop unread IDs without treating desktop views as Tower reads."""
     cache = getattr(board, '_codex_read_cache', None)
     if not isinstance(cache, dict):
-        cache = {'stamp': None, 'prev_unread': None}
+        cache = {'stamp': None}
         setattr(board, '_codex_read_cache', cache)
     if state is None:
         try:
@@ -510,21 +510,8 @@ def sync_codex_app_unread(board, state=None):
     unread_ids = app_unread_ids(state)
     if unread_ids is None:
         return False
-    prev_unread = cache.get('prev_unread')
-    newly_cleared = (prev_unread - unread_ids) if isinstance(prev_unread, set) else set()
-    cache['prev_unread'] = set(unread_ids)
     changed = False
-    markers_to_advance = []
-    from tatai.core import schedule_store, teams
     from tatai.web.handlers import worktree
-    try:
-        active_watch_armed = schedule_store.active_watch_armed_times()
-    except Exception:
-        active_watch_armed = {}
-    try:
-        team_summaries = teams.all_team_summaries() if active_watch_armed else {}
-    except Exception:
-        team_summaries = {}
     try:
         deploy_records = worktree.deployment_records(board)
         deploy_waiting_sids = {
@@ -536,59 +523,28 @@ def sync_codex_app_unread(board, state=None):
     with board.lock:
         read_markers = getattr(board, 'read_markers', None)
         board_unread = getattr(board.sessions, 'unread_session_ids', None)
-        session_ids = (board_unread('codex') | unread_ids | newly_cleared
+        session_ids = (board_unread('codex') | unread_ids
                        if callable(board_unread) else board.sessions)
         for session_id in session_ids:
             task = board.sessions.get(session_id)
             if not task or not codex_task(task):
                 continue
-            cleared_in_app = session_id in newly_cleared
             seen_marker = read_markers.get(session_id, 0) if isinstance(read_markers, dict) else 0
-            watch_armed_at = active_watch_armed.get(session_id)
-            last_event = task.get('last_event')
             last_activity = task.get('last_activity_at') or task.get('updated_at') or 0
-            keep_fork_unread = (
-                not cleared_in_app
-                and task.get('app_unread')
-                and (last_event in {'browser_followup', 'team_turn_done'}
-                     or (watch_armed_at is not None and last_event == 'task_complete'))
-                and last_activity > seen_marker
-            )
-            next_unread = True if keep_fork_unread else (session_id in unread_ids)
-            team_pub = (team_summaries.get(session_id) or {}).get('public')
-            attention_team = team_pub if team_pub is not None else task.get('team') or {}
+            still_unread = bool(task.get('app_unread')) and last_activity > seen_marker
+            app_says_unread = session_id in unread_ids and last_activity > seen_marker
+            next_unread = still_unread or app_says_unread
+            attention_team = task.get('team') or {}
             needs_human = (task.get('last_error') or task.get('needs_input') or task.get('needs_approval')
                            or int(task.get('pending_approvals') or 0) > 0 or task.get('awaiting')
                            or attention_team.get('checkpoint')
                            or (attention_team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
                            or task.get('_conflict_alert_unread') or task.get('_deploy_terminal_notice_unread'))
-            if not needs_human and (
-                session_id in deploy_waiting_sids
-                or (watch_armed_at is not None and (
-                    (seen_marker and last_activity <= seen_marker)
-                    or worktree.watch_handoff_suppressed(task, watch_armed_at=watch_armed_at, team=team_pub)
-                ))
-            ):
+            if not needs_human and session_id in deploy_waiting_sids:
                 next_unread = False
             if bool(task.get('app_unread')) != bool(next_unread):
                 task['app_unread'] = next_unread
                 changed = True
-            if cleared_in_app:
-                seen_at = task.get('last_activity_at', task.get('updated_at', 0))
-                if isinstance(seen_at, (int, float)) and seen_at > seen_marker:
-                    markers_to_advance.append((session_id, seen_at))
-    advance = getattr(board, 'advance_read_marker', None)
-    if callable(advance):
-        for (sid, seen_at) in markers_to_advance:
-            if advance(sid, seen_at):
-                changed = True
-    elif markers_to_advance:
-        with board.lock:
-            rm = getattr(board, 'read_markers', None)
-            if isinstance(rm, dict):
-                for (sid, seen_at) in markers_to_advance:
-                    rm[sid] = max(rm.get(sid, 0), float(seen_at))
-                    changed = True
     if changed:
         persist_observed(board)
         bump = getattr(board, 'bump_event_seq', None)

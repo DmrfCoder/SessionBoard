@@ -814,7 +814,7 @@ class ScheduleEngineTests(unittest.TestCase):
         self.assertTrue(Board.mark_read(self.board, 's-1'))
         self.assertFalse(business_session_unread(task, self.board.read_markers['s-1']))
 
-    def test_probe_wakeup_dispatch_failure_only_marks_an_idle_session_without_another_watch(self):
+    def test_probe_wakeup_dispatch_failure_marks_unread_even_with_another_watch(self):
         for another_watch in (False, True):
             with self.subTest(another_watch=another_watch):
                 self.session(app_unread=False)
@@ -824,7 +824,7 @@ class ScheduleEngineTests(unittest.TestCase):
                     result = self.settled(self.engine.trigger_now(job['job_id']))
                 self.assertEqual(result['status'], 'failed')
                 self.assertEqual(store.get_job(job['job_id'])['status'], 'paused_error')
-                self.assertEqual(self.board.sessions['s-1']['app_unread'], not another_watch)
+                self.assertTrue(self.board.sessions['s-1']['app_unread'])
                 store.delete_job(job['job_id'])
                 if other:
                     store.delete_job(other['job_id'])

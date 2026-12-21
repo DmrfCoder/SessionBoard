@@ -87,6 +87,13 @@
     })
   }
 
+  $('mark-read-task')?.addEventListener('click',()=>{
+    const task=tasks.find(x=>x.session_id===selected);
+    if(!task?.unread||(typeof isShareGuest==='function'&&isShareGuest()))return;
+    if(runningRecentFinished.has(task.session_id))dismissRunningRecentFinished(task.session_id);
+    else markRead(task.session_id)
+  });
+
   const pinTaskBtn=$('pin-task');
   if(pinTaskBtn){
     pinTaskBtn.addEventListener('click',()=>{

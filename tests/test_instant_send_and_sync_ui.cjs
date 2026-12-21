@@ -717,7 +717,7 @@ test('share guests do not prefetch sessions on row intent or list refresh', asyn
   assert.equal(h.requests.length, 0);
 });
 
-test('a cold local detail waits for matching IndexedDB data and marks an unread conversation read', async () => {
+test('a cold local detail retains unread until explicitly marked read after matching IndexedDB data', async () => {
   let loadFromDisk;
   const disk = new Promise((resolve) => { loadFromDisk = resolve; });
   const task = {session_id: SID_A, status: 'completed', unread: true, content_stamp: 'done'};
@@ -737,7 +737,11 @@ test('a cold local detail waits for matching IndexedDB data and marks an unread 
   assert.equal(grace.timers.size, 0, 'the fast disk hit clears the 100ms timer');
   assert.equal(grace.inserted.length, 0, 'the loading shell never appears');
   assert.equal(messageRequests(h).length, 0);
+  assert.equal(h.requests.filter(({url, method}) => url === `/api/sessions/${SID_A}/read` && method === 'POST').length, 0);
+  assert.equal(task.unread, true);
+  await h.scope.markRead(SID_A);
   assert.equal(h.requests.filter(({url, method}) => url === `/api/sessions/${SID_A}/read` && method === 'POST').length, 1);
+  assert.equal(task.unread, false);
   assert.equal(h.getEl('sync-state').hidden, true);
 });
 

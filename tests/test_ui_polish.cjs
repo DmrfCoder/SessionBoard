@@ -579,7 +579,7 @@ test('sidebar search matches title/project/cwd/id case-insensitively and keyboar
   assert.equal(input.focused, true);
 });
 
-test('status filters (running, pending, unread) and explicit archived view with one-click restore', async () => {
+test('status filters merge unread into running and preserve the archived view with one-click restore', async () => {
   const tasks = [
     {session_id: 'aaaa0001-0000-4000-8000-000000000001', provider: 'codex', project_name: 'P', title: '运行任务', status: 'running', updated_at: 300, last_activity_at: 300},
     {session_id: 'aaaa0002-0000-4000-8000-000000000002', provider: 'claude', project_name: 'P', title: '待回答任务', status: 'running', awaiting: 'question', updated_at: 290, last_activity_at: 290},
@@ -603,10 +603,12 @@ test('status filters (running, pending, unread) and explicit archived view with 
   assert.ok(titles.some(t => t.includes('待回答任务')));
   assert.ok(titles.some(t => t.includes('待审批任务')));
 
-  // Unread filter
+  const statusButtons = () => h.getEl('list').querySelectorAll('.status-filter');
+  assert.deepEqual(statusButtons().map(button => button.dataset.status), ['all','running','pending','archived']);
   h.scope.setStatusFilter('unread');
   titles = h.getEl('list').querySelectorAll('.task-title').map(e => e.textContent);
-  assert.deepEqual(titles, ['未读已完成']);
+  assert.deepEqual(titles, ['未读已完成','运行任务']);
+  assert.equal(statusButtons().find(button => button.dataset.status === 'running').getAttribute('aria-pressed'), 'true');
 
   // Enter explicit Archived view & restore with one click
   h.scope.setStatusFilter('archived');
@@ -621,6 +623,74 @@ test('status filters (running, pending, unread) and explicit archived view with 
   assert.deepEqual(JSON.parse(h.requests.at(-1).init.body), {archived: false});
   assert.equal(h.getEl('list').querySelectorAll('a.task').length, 0);
   assert.match(h.getEl('list').textContent, /还没有已归档的会话/);
+});
+
+test('running shows a separate unread count with zero running tasks and a single read-all action', () => {
+  const h = createHarness({tasks: [
+    {session_id: 'cold', title: '刚完成的回复', status: 'completed', unread: true, updated_at: 5},
+  ]});
+  const list = h.getEl('list');
+  const runningButton = () => list.querySelectorAll('.status-filter').find(button => button.dataset.status === 'running');
+  h.scope.renderList();
+  assert.equal(runningButton().querySelector('.filter-count'), null);
+  assert.equal(runningButton().querySelector('.filter-unread-count').textContent, '1');
+  assert.equal(runningButton().title, '运行中 0 · 刚完成未读 1');
+  assert.ok(h.getEl('list-quick-utils').querySelector('.read-all'));
+  h.scope.setStatusFilter('running');
+  assert.equal(runningButton().querySelector('.filter-unread-count').textContent, '1');
+  assert.equal(h.getEl('list-quick-utils').querySelector('.read-all'), null);
+  assert.equal(list.querySelectorAll('.recent-finished-clear').length, 1);
+});
+
+test('read-all restores the failed unread after an optimistic clear', async () => {
+  const tasks = [
+    {session_id: 'ok', status: 'completed', unread: true, updated_at: 5},
+    {session_id: 'failed', status: 'completed', unread: true, updated_at: 6},
+  ];
+  const {scope, getEl} = createHarness({tasks});
+  const requests = [];
+  scope.Tatai.net.request = async url => {
+    requests.push(url);
+    return {ok: url.endsWith('/ok/read'), status: 500};
+  };
+  scope.setStatusFilter('running');
+  const list = getEl('list');
+  list.querySelector('.recent-finished-clear').dispatch('click');
+  assert.equal(list.querySelector('.recent-finished-clear').disabled, true);
+  await new Promise(setImmediate);
+  assert.deepEqual(requests, ['/api/sessions/failed/read','/api/sessions/ok/read']);
+  assert.equal(list.querySelector('.recent-finished-clear').disabled, false);
+  assert.deepEqual(list.querySelectorAll('.recent-finished-group .task-swipe').map(row=>row.dataset.sessionId), ['failed']);
+});
+
+test('message hits merge into one recent group and watched unread rows are not duplicated', async () => {
+  const h = createHarness({tasks: [
+    {session_id: 'meta', title: '寻找目标', status: 'completed', unread: true, last_activity_at: 5},
+    {session_id: 'watch', title: '后台查询', status: 'completed', unread: true, pinned: true,
+      last_activity_at: 6, async_watches: [{status: 'active'}]},
+  ]});
+  h.scope.setStatusFilter('running');
+  h.scope.setTaskSearch('寻找');
+  vm.runInContext("contentSearchHits.set('watch',{snippet:'寻找命中',match_count:1})", h.scope);
+  h.scope.renderList();
+  const list = h.getEl('list');
+  assert.equal(list.querySelectorAll('.recent-finished-group').length, 1);
+  assert.deepEqual(list.querySelectorAll('.recent-finished-group .task-swipe').map(row=>row.dataset.sessionId), ['watch','meta']);
+  assert.equal(list.querySelectorAll('.task-swipe').length, 2);
+
+  list.querySelector('.recent-finished-group .mark-read').dispatch('click');
+  await new Promise(setImmediate);
+  assert.deepEqual(h.requests.filter(({url})=>url.endsWith('/read')).map(({url})=>url), ['/api/sessions/watch/read']);
+  assert.deepEqual(list.querySelectorAll('.recent-finished-group .task-swipe').map(row=>row.dataset.sessionId), ['meta']);
+  assert.equal(list.querySelector('.pinned-group .async-watch-tag').textContent, '守望中');
+});
+
+test('recently finished row actions stay visible and leave secondary actions to hover', () => {
+  const css = fs.readFileSync(path.join(ROOT,'web/src/styles/sidebar.css'),'utf8');
+  assert.doesNotMatch(css,/is-unread-filter/);
+  assert.match(css,/\.recent-finished-group \.task:not\(:hover\):not\(:focus-within\).*:not\(\.mark-read\)\{display:none\}/);
+  assert.match(css,/\.recent-finished-group \.task:is\(:hover,:focus-within\) \.task-bottom>\.row-actions/);
+  assert.match(css,/\.recent-finished-group \.mark-read\{min-width:44px;min-height:36px/);
 });
 
 test('pinned sessions sort into top pinned-group in recent and project modes and sync via /pin API', async () => {
@@ -1526,8 +1596,8 @@ test('running view keeps 刚完成 after opening a session and switching away un
   assert.equal(h.scope.selected, taskB.session_id);
 });
 
-test('recently finished sessions can be dismissed using the swipe tray or the unread tab', () => {
-  for (const [filter, selector] of [['running', '.swipe-read'], ['unread', '.mark-read']]) {
+test('recently finished sessions can be dismissed using the swipe tray or row action', () => {
+  for (const selector of ['.swipe-read', '.mark-read']) {
     const h = createHarness({tasks: [
       {session_id: 'cccc0003-0000-4000-8000-000000000003', title: '新完成会话', status: 'running', updated_at: 300},
     ]});
@@ -1538,7 +1608,6 @@ test('recently finished sessions can be dismissed using the swipe tray or the un
     h.scope.renderList();
     assert.ok(listEl.querySelector('.recent-finished-group'));
 
-    h.scope.setStatusFilter(filter);
     const read = listEl.querySelector(selector);
     assert.equal(read?.textContent, '已读');
     const event = read.dispatch('click');
@@ -1564,9 +1633,15 @@ test('recently finished sessions leave 刚完成 on clear, restart, archive, or 
   taskB.status = 'completed';
   h.scope.renderList();
   assert.equal(recentGroup()?.querySelectorAll('.mark-read').length, 2);
-  listEl.querySelector('.recent-finished-clear').dispatch('click');
+  const readAll = listEl.querySelector('.recent-finished-clear');
+  assert.equal(readAll.textContent, '全部已读');
+  readAll.dispatch('click');
+  assert.equal(readAll.disabled, true);
+  assert.equal(listEl.querySelector('.recent-finished-clear').getAttribute('aria-busy'), 'true');
+  await new Promise(setImmediate);
   assert.equal(recentGroup(), null);
-  assert.equal(taskA.unread, true, '清空 must leave unread state intact');
+  assert.equal(taskA.unread, false);
+  assert.deepEqual(h.requests.map(({url})=>url), ['/api/sessions/'+taskA.session_id+'/read']);
 
   taskB.status = 'running';
   h.scope.renderList();

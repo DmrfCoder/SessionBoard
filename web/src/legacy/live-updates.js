@@ -247,7 +247,6 @@ function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=fa
     if(boardUpdatesHidden())return;
     if(job.reconnectEvents||!eventSource||eventSource.readyState===2||(Date.now()-lastEventAt>20000))connectEvents();
     schedulePoll();
-    if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
     Tatai.approvals?.markEventDirty?.();
     if(Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
     if(typeof refresh==='function')refresh();

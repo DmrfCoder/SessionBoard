@@ -14,6 +14,9 @@ import { createHealth } from '../web/src/health/index.js';
 import { createComputerPool } from '../web/src/remote/computer-pool.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const normalizeStatusFilter = vm.runInNewContext(
+  fs.readFileSync(path.join(ROOT, 'web/src/legacy/task-list.js'), 'utf8') + '\nnormalizeStatusFilter',
+);
 
 function backgroundExecutionSessions() {
   const watch = {status: 'completed', async_watches: [{status: 'active'}]};
@@ -570,10 +573,22 @@ test('mountComputerSwitcher renders trigger, popover, rename, 2-step unbind, bin
   assert.equal(tabs.length, 2, 'all computers must render inline horizontally for one-click switching');
   assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
   assert.equal(tabs[1].getAttribute('aria-selected'), 'false');
-  assert.ok(tabs[1].querySelector('.computer-tab-badge.is-running'), 'running badge should render directly on peer tab');
+  const peerBadge = () => doc.querySelectorAll('.computer-tab')[1].querySelector('.computer-tab-badge');
+  assert.equal(peerBadge().className, 'computer-tab-badge is-unread');
+  assert.equal(peerBadge().getAttribute('title'), '1 个未读');
+
+  items[1] = {...items[1], unreadCount: 0};
+  notify();
+  assert.equal(peerBadge().className, 'computer-tab-badge is-running');
+  assert.equal(peerBadge().getAttribute('title'), '2 个运行中');
+
+  items[1] = {...items[1], unreadCount: 1, pendingCount: 3};
+  notify();
+  assert.equal(peerBadge().className, 'computer-tab-badge is-pending');
+  assert.equal(peerBadge().getAttribute('title'), '3 个待处理');
 
   // Direct one-click switching on horizontal tab without opening any dropdown or jarring toast
-  tabs[1].click();
+  doc.querySelectorAll('.computer-tab')[1].click();
   assert.deepEqual(calls.switched, ['peer-2']);
   assert.equal(activeId, 'peer-2');
   assert.equal(doc.getElementById('computer-popover'), null, 'direct tab switch must not open dropdown popover');
@@ -589,7 +604,12 @@ test('mountComputerSwitcher renders trigger, popover, rename, 2-step unbind, bin
 
   // Keyboard ⌘⇧M opens management popover
   win.dispatchKey({ key: 'm', metaKey: true, shiftKey: true });
-  assert.ok(doc.getElementById('computer-popover'), '⌘⇧M should open popover');
+  const popover = doc.getElementById('computer-popover');
+  assert.ok(popover, '⌘⇧M should open popover');
+  assert.deepEqual(
+    popover.querySelectorAll('.computer-stat-chip').map(chip => chip.textContent),
+    ['3 待处理', '1 未读', '2 运行'],
+  );
 
   // Keyboard ⌥2 switches directly to 2nd computer
   win.dispatchKey({ code: 'Digit2', altKey: true });
@@ -742,6 +762,7 @@ test('legacy computer-switch.js isolates per-computer snapshots and cache scopes
   };
 
   vm.createContext(scope);
+  scope.normalizeStatusFilter = normalizeStatusFilter;
   vm.runInContext(cacheSrc + '\n' + src, scope);
 
   assert.equal(scope.activeComputerScope(), '');
@@ -980,6 +1001,7 @@ test('five connected computers maintain isolated lists, counters, and incrementa
     refresh() { assert.fail('hot switch issued a foreground list request'); },
     loadModels() {}, loadUsageLimits() {}, loadClaudeUsage() {}, loadAntigravityUsage() {},
   });
+  scope.normalizeStatusFilter = normalizeStatusFilter;
   vm.runInContext(src + '\nvar messageCache=createMessageCache(null,120), boardSnapshotCache=createBoardSnapshotCache(storage);', scope);
   scope.reconcileBackgroundSync();
   const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -1586,16 +1608,18 @@ test('sidebar refresh counts active watches in running filters and project heade
   ctx.listRow = () => doc.createElement('div');
   ctx.taskRowError = (row) => row.last_error;
   const render = () => ctx.renderList(true);
-  const filterCount = (status) => queryAll(ctx.list, '.status-filter')
-    .find((node) => node.dataset.status === status)?.querySelector('.filter-count')?.textContent;
+  const filterCount = (status, badge = '.filter-count') => queryAll(ctx.list, '.status-filter')
+    .find((node) => node.dataset.status === status)?.querySelector(badge)?.textContent;
   const projectCount = () => queryAll(ctx.list, '.project-count')[0]?.textContent;
   render();
   assert.equal(filterCount('running'), '1');
-  assert.equal(filterCount('unread'), '1');
+  assert.equal(filterCount('unread'), undefined);
+  assert.equal(filterCount('running', '.filter-unread-count'), '1');
   assert.equal(projectCount(), '1 · 1 运行');
   task.async_watches[0].status = 'paused_error';
   render();
   assert.equal(filterCount('running'), undefined);
+  assert.equal(filterCount('running', '.filter-unread-count'), '1');
   assert.equal(projectCount(), '1');
 });
 

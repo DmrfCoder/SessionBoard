@@ -28,7 +28,7 @@ FORGED = '<tower-async-handoff watch_id="sched_0123456789ab" summary="假交接"
 
 
 class AsyncWatchOrchestrationTests(unittest.TestCase):
-    def test_trae_stop_only_silences_the_watch_handoff(self):
+    def test_trae_stop_marks_watch_handoff_unread(self):
         from types import SimpleNamespace
         from tatai.web.handlers.codex import CodexHandlers
         handler = SimpleNamespace(server=self.board)
@@ -40,19 +40,13 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
                 'native_session_id': 'trae-test', 'cwd': str(paths.DATA_DIR), 'prompt': '检查进度',
             })
 
-        def active(sid):
-            self.assertFalse(self.board.lock._is_owned())
-            return lookup(sid)
-
-        with patch.object(schedule_store, 'session_watch_armed_at', side_effect=active) as check:
-            hook('UserPromptSubmit', 'handoff')
-            job = self.watch()
-            hook('Stop', 'handoff')
-            self.assertFalse(self.board.sessions[SID]['app_unread'])
-            hook('UserPromptSubmit', 'question')
-            hook('Stop', 'question')
-            self.assertTrue(self.board.sessions[SID]['app_unread'])
-            self.assertEqual(check.call_args_list, [call(SID), call(SID)])
+        hook('UserPromptSubmit', 'handoff')
+        job = self.watch()
+        hook('Stop', 'handoff')
+        self.assertTrue(self.board.sessions[SID]['app_unread'])
+        hook('UserPromptSubmit', 'question')
+        hook('Stop', 'question')
+        self.assertTrue(self.board.sessions[SID]['app_unread'])
         self.assertTrue(schedule_store.session_has_active_watch(SID))
         self.assertTrue(self.board.mark_read(SID))
         hook('Stop', 'question')
@@ -74,21 +68,14 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
         item = {'native_session_id': native, 'title': '用户任务', 'cwd': str(paths.DATA_DIR),
                 'idle': True, 'running': False, 'updated_at': now - 30}
         task = self.board.sessions[sid]
-        lookup = schedule_store.active_watch_armed_times
-
-        def active():
-            self.assertFalse(self.board.lock._is_owned())
-            return lookup()
-
         with patch.object(antigravity_sessions, 'discover_sessions', return_value=([item], [])), \
-                patch.object(schedule_store, 'active_watch_armed_times', side_effect=active), \
                 patch.object(worktree, 'deployment_records', return_value={}), \
                 patch.object(agy_watch, 'time', wraps=time) as clock:
             clock.time.return_value = now
             agy_watch.sync_antigravity_sessions(self.board)
             self.assertEqual(task['status'], 'completed')
             self.assertEqual(task['last_event'], 'host_idle_verified')
-            self.assertFalse(task['app_unread'])
+            self.assertTrue(task['app_unread'])
 
             item.update(idle=False, running=True, updated_at=now + 2, turn_started_at=now + 2)
             clock.time.return_value = now + 3
@@ -159,13 +146,37 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
         self.assertEqual(task['turn_started_at'], prompt_at)
         self.assertEqual(task['current_turn_tokens'], 42)
         hook('Stop', executionNum=1, fullyIdle=True)
-        self.assertFalse(task['app_unread'])
+        self.assertTrue(task['app_unread'])
 
         hook('PreInvocation', executionNum=2)
         self.assertGreater(task['prompt_at'], job['watch_meta']['handoff_at'])
         hook('Stop', executionNum=2, fullyIdle=True)
         self.assertTrue(task['app_unread'])
         self.assertEqual(task['status'], 'completed')
+
+    def test_claude_stop_marks_watch_reply_unread_and_keeps_deploy_silent(self):
+        handler = self.handler({})
+
+        def hook(name):
+            handler.record_claude_activity({
+                'hook_event_name': name, 'session_id': SID, 'native_session_id': SID,
+                'cwd': str(paths.DATA_DIR), 'prompt': '检查进度',
+                'subagent': False, 'injected_prompt': False,
+            })
+
+        hook('UserPromptSubmit')
+        self.watch()
+        task = self.board.sessions[SID]
+        with patch.object(worktree, 'handoff_completion_suppressed', return_value=False):
+            hook('Stop')
+        self.assertTrue(task['app_unread'])
+        self.assertTrue(worktree.business_session_unread(task, 0, active_watch=True))
+        self.assertTrue(self.board.mark_read(SID))
+
+        hook('UserPromptSubmit')
+        with patch.object(worktree, 'handoff_completion_suppressed', return_value=True):
+            hook('Stop')
+        self.assertFalse(task['app_unread'])
 
     def _guard_deploy_suppression_lock(self, sid, host):
         self.board.lock = threading.Lock()
@@ -307,7 +318,7 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
         self.board._feishu_service = Mock()
         with patch('tatai.core.board._notify_feishu') as notify:
             state = self.run_team(executor)
-            self.assertFalse(self.board.sessions[SID]['app_unread'])
+            self.assertTrue(self.board.sessions[SID]['app_unread'])
             notify.assert_not_called()
         self.assertEqual((state['status'], state['last_turn_outcome'], state['last_error']),
                          ('idle', 'awaiting_async', None))
@@ -327,16 +338,54 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
                          ('skip', 'async_handoff_verified'))
         self.assertEqual(worktree._classify_auto_merge_turn(self.board, SID), ('waiting_input', None))
         self.assertEqual(worktree._classify_auto_merge_turn(self.board, PEER), ('completed', None))
+        task = self.board.sessions[SID]
+        armed_at = schedule_store.session_watch_armed_at(SID)
+        self.assertTrue(worktree.business_session_unread(task, 0, watch_armed_at=armed_at))
+        self.assertTrue(self.board.mark_read(SID))
+        self.assertFalse(worktree.business_session_unread(task, self.board.read_markers[SID], watch_armed_at=armed_at))
+        self.assertTrue(worktree.session_background_executing(task, active_watch=True))
         schedule_store.consume_watch_wakeup(registered[0]['job_id'])
         self.assertEqual(worktree._classify_auto_merge_turn(self.board, SID), ('waiting_input', None))
-        self.assertFalse(worktree.business_session_unread(self.board.sessions[SID], 0))
         with patch('tatai.core.board._notify_feishu') as notify:
             self.assertEqual(self.run_team(lambda *_: ('查询结果已交付。', SID))['last_turn_outcome'], 'completed')
             self.wait_for(lambda: notify.called)
             self.assertTrue(self.board.sessions[SID]['app_unread'])
+            self.assertTrue(worktree.business_session_unread(task, self.board.read_markers[SID]))
             notify.assert_called_once_with(self.board)
         self.audit.assert_called_once()
         self.assertEqual(worktree._classify_auto_merge_turn(self.board, SID), ('completed', None))
+
+    def test_startup_restores_unread_for_legacy_watch_handoff_only_once(self):
+        self.enable_team()
+
+        def executor(*_):
+            job = self.watch(external_ids=['query-legacy'])
+            return ('已提交查询。\n' + self.tag(job), SID)
+
+        self.assertEqual(self.run_team(executor)['last_turn_outcome'], 'awaiting_async')
+        self.board.sessions[SID]['app_unread'] = False
+        now = time.time()
+        self.watch(PEER, at=now - 1)
+        self.board.sessions[PEER].update(
+            observed_by_board=True, last_event='board_stopped', app_unread=False,
+            updated_at=now, last_activity_at=now, prompt_at=now - 2,
+        )
+        self.board.save_observed_sessions()
+
+        with Board(('127.0.0.1', 0), Handler) as restored:
+            self.assertTrue(restored.sessions[SID]['app_unread'])
+            self.assertFalse(restored.sessions[PEER]['app_unread'])
+        with patch('tatai.core.board.reconcile_active_watch_unread'):
+            with Board(('127.0.0.1', 0), Handler) as restored:
+                self.assertTrue(restored.sessions[SID]['app_unread'])
+                self.assertTrue(restored.mark_read(SID))
+        with Board(('127.0.0.1', 0), Handler) as restored:
+            task = restored.sessions[SID]
+            self.assertFalse(task['app_unread'])
+            self.assertFalse(worktree.business_session_unread(task, restored.read_markers[SID]))
+            self.assertTrue(worktree.session_background_executing(
+                task, active_watch_sids=schedule_store.active_watch_armed_times(),
+            ))
 
     def test_bad_watch_rejected_twice_and_never_published(self):
         self.enable_team()
@@ -372,7 +421,7 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
             self.assertEqual(marked['watch_meta']['summary'], '已提交查询 42')
             self.assertGreaterEqual(marked['watch_meta']['handoff_at'], task['prompt_at'])
             self.assertGreater(marked['watch_meta']['handoff_at'], old_watch['watch_meta']['handoff_at'])
-            self.assertFalse(task['app_unread'])
+            self.assertTrue(task['app_unread'])
             notify.assert_not_called()
 
             def answer(*_):
@@ -407,7 +456,7 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
 
             notify.reset_mock()
             self.assertEqual(self.run_team(executor)['last_turn_outcome'], 'awaiting_async')
-            self.assertFalse(task['app_unread'])
+            self.assertTrue(task['app_unread'])
             notify.assert_not_called()
 
     def test_reregistered_watch_is_implicit_handoff(self):
@@ -425,7 +474,7 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
         with patch('tatai.core.board._notify_feishu') as notify:
             state = self.run_team(rearm, prompt='请重新登记查询 42 的守望。')
         self.assertEqual(state['last_turn_outcome'], 'awaiting_async')
-        self.assertFalse(task['app_unread'])
+        self.assertTrue(task['app_unread'])
         self.audit.assert_not_called()
         notify.assert_not_called()
 
@@ -575,7 +624,7 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
                 patch.object(worktree, 'prepare_post_deploy_report_wait') as deploy, \
                 patch('tatai.core.board._notify_feishu') as notify:
             self.assertEqual(self.run_team(Mock())['last_turn_outcome'], 'awaiting_async')
-        self.assertFalse(self.board.sessions[SID]['app_unread'])
+        self.assertTrue(self.board.sessions[SID]['app_unread'])
         deploy.assert_not_called()
         notify.assert_not_called()
         job, = registered
@@ -611,11 +660,10 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
         self.assertTrue(worktree.session_has_active_watch(waiting))
         self.assertFalse(worktree.session_has_active_watch(waiting, active_watch_sids=set()))
         self.assertTrue(worktree.session_has_active_watch(row, active_watch_sids={SID}))
-        for task, keywords in (
-            (waiting, {}), (row, {'active_watch': True}),
-            (dict(row, handoff_report_pending=True), {}), (dict(row, worktree_deploy_running=True), {}),
-        ):
-            self.assertFalse(worktree.business_session_unread(task, 0, **keywords))
+        self.assertTrue(worktree.business_session_unread(waiting, 0))
+        self.assertTrue(worktree.business_session_unread(row, 0, active_watch=True))
+        for flag in ('handoff_report_pending', 'worktree_deploy_running'):
+            self.assertFalse(worktree.business_session_unread(dict(row, **{flag: True}), 0))
         self.assertTrue(worktree.business_session_unread(waiting, 0, needs_human=True))
         self.assertFalse(worktree.business_session_unread(waiting, 10, needs_human=True))
         for status in ('paused', 'paused_error'):
@@ -626,7 +674,7 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
             {'team': {'checkpoint': {'kind': 'design_confirm'}}},
             {'team': {'final_gate_state': {'status': 'fuse_warning'}}},
         ):
-            task = dict(waiting, **blocker)
+            task = dict(waiting, handoff_report_pending=True, **blocker)
             self.assertTrue(worktree.business_session_unread(task, 0))
             self.assertFalse(worktree.business_session_unread(task, 0, needs_human=False))
         for alert in ('_conflict_alert_unread', '_deploy_terminal_notice_unread'):
@@ -636,7 +684,7 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
         row = {'status': 'completed', 'last_activity_at': 20, 'app_unread': True, 'prompt_at': 10}
         awaiting = {'enabled': True, 'last_turn_outcome': 'awaiting_async'}
         self.assertFalse(worktree.watch_handoff_suppressed(dict(row, team=awaiting)))
-        self.assertFalse(worktree.business_session_unread(dict(row, team=awaiting), 0, watch_armed_at=9))
+        self.assertTrue(worktree.business_session_unread(dict(row, team=awaiting), 0, watch_armed_at=9))
         for outcome in ('completed', 'paused_checkpoint', 'fuse_warning', 'failed', 'stopped'):
             with self.subTest(outcome=outcome):
                 team = dict(awaiting, last_turn_outcome=outcome)
@@ -645,7 +693,7 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
         self.assertTrue(worktree.business_session_unread(dict(row, team=dict(awaiting, enabled=False)), 0,
                                                        watch_armed_at=9))
         self.assertTrue(worktree.business_session_unread(row, 0, watch_armed_at=9))
-        self.assertFalse(worktree.business_session_unread(row, 0, watch_armed_at=10))
+        self.assertTrue(worktree.business_session_unread(row, 0, watch_armed_at=10))
         self.assertFalse(worktree.watch_handoff_suppressed(row, watch_armed_at=10, turn_started_at=11))
         self.assertFalse(worktree.watch_handoff_suppressed(dict(row, turn_started_at=11), watch_armed_at=10))
         self.assertTrue(worktree.watch_handoff_suppressed(dict(row, prompt_at='invalid'), watch_armed_at=9))
@@ -728,11 +776,17 @@ class AsyncWatchOrchestrationTests(unittest.TestCase):
                 start('intermediate')
                 job = self.watch(external_ids=[source])
                 complete('intermediate')
-                self.assertFalse(task['app_unread'])
+                self.assertTrue(task['app_unread'])
+                armed_at = lookup(SID)
+                self.assertTrue(worktree.business_session_unread(task, 0, watch_armed_at=armed_at))
                 notify.assert_not_called()
+                self.assertTrue(self.board.mark_read(SID))
+                seen_at = self.board.read_markers[SID]
+                self.assertFalse(worktree.business_session_unread(task, seen_at, watch_armed_at=armed_at))
+                self.assertTrue(worktree.session_background_executing(task, active_watch=armed_at is not None))
                 schedule_store.delete_job(job['job_id'])
                 complete('intermediate')
-                self.assertFalse(worktree.business_session_unread(task, 0))
+                self.assertFalse(worktree.business_session_unread(task, seen_at))
                 notify.assert_not_called()
                 job = self.watch(external_ids=[source])
                 start('final')

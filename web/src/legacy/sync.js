@@ -34,19 +34,8 @@ function hasCurrentMessageRequest(task){
     &&messagesInflightTarget.generation===selectionGeneration)
 }
 
-function isDetailVisibleForRead(){
-  if(typeof document!=='undefined'&&document.visibilityState==='hidden')return false;
-  if(typeof isMobileLayout==='function'&&isMobileLayout())return !!$('shell')?.classList?.contains?.('mobile-detail');
-  return true
-}
-
-function maybeMarkSelectedRead(freshMessages=false){
-  if(!selected||draft||shownRevision<0||!isDetailVisibleForRead())return;
-  const task=Array.isArray(tasks)?tasks.find(x=>x.session_id===selected):null;
-  if(!task||task.status!=='completed')return;
-  if(!freshMessages&&task.content_stamp&&task.content_stamp!==shownStamp)return;
+function maybeMarkSelectedRead(){
   pendingRead=false;
-  if(task.unread)markRead(selected)
 }
 
 function refreshMessages(){if(messagesBusy){messagesAgain=true;return messagesBusy} // kept on one line: tests/test_conversation_scroll.cjs matches this text
@@ -106,8 +95,7 @@ function finishCachedMessageSync(){
   if(typeof messagesLoading!=='undefined')messagesLoading=false;
   if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
   lastMessagesAt=Date.now();
-  showSync();
-  maybeMarkSelectedRead(true)
+  showSync()
 }
 
 function conversationMessagesPath(id,have,revision,stamp){
@@ -241,7 +229,6 @@ async function loadMessages(){
         showSync();
         if(outboxChanged||pruned||metricsChanged||followupRunChanged||queuedChanged)renderConversation();
         if(('followup' in data||metricsChanged||queuedChanged)&&typeof showTask==='function')showTask();
-        maybeMarkSelectedRead(!refreshAfterPrefetch);
         return
       }
       shownRevision=data.revision;
@@ -252,8 +239,7 @@ async function loadMessages(){
       pruneOptimisticForSelected(id);
       showSync();
       renderConversation();
-      if(typeof showTask==='function')showTask();
-      maybeMarkSelectedRead(!refreshAfterPrefetch)
+      if(typeof showTask==='function')showTask()
     }catch(renderErr){
       if(typeof console!=='undefined'&&typeof console.error==='function')console.error('render after message sync failed:',renderErr);
       showSync();

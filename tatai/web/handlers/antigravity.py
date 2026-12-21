@@ -73,7 +73,7 @@ from tatai.web.handlers.worktree import (
     WorktreeRequestError, antigravity_worktree_prompt, bound_worktree, check_worktree_deploy_guard,
     deploy_parent_for_session,
     finish_antigravity_launch, main_readonly_prompt, main_readonly_root, observe_main_deploy_hook, worktree_deploy_prompt,
-    recover_antigravity_launch, watch_handoff_suppressed,
+    recover_antigravity_launch,
 )
 from tatai.web.limits import MAX_PROMPT_CHARS
 
@@ -1826,7 +1826,7 @@ class AntigravityHandlers:
                     pretool_block = policy_block and event['hook_event_name'] == 'PreToolUse'
                     soft_question = pretool_block and not policy.get('enforced') and questions
                     event['_defer_decide_io'] = True
-                    watch_armed_at, deploy_suppressed = self._antigravity_waiting_non_terminal(event)
+                    deploy_suppressed = self._antigravity_waiting_non_terminal(event)
                     with self.server.lock:
                         if pretool_block and not soft_question:
                             output, wait, continuing, standby_until = None, None, False, None
@@ -1840,7 +1840,7 @@ class AntigravityHandlers:
                         post_io = self._record_antigravity_activity_locked(
                             event, continuing=continuing, standby_until=standby_until,
                             prefetched_title=prefetched_title,
-                            watch_armed_at=watch_armed_at, deploy_suppressed=deploy_suppressed,
+                            deploy_suppressed=deploy_suppressed,
                         )
                         dispatch_pending = (
                             not continuing
@@ -2270,30 +2270,28 @@ class AntigravityHandlers:
     def record_antigravity_activity(self, event, continuing=False, standby_until=None):
         """Drive Antigravity session observation from official Hook events while keeping child CLI runs merged."""
         prefetched_title = self._prefetch_antigravity_title(event)
-        watch_armed_at, deploy_suppressed = self._antigravity_waiting_non_terminal(event, continuing)
+        deploy_suppressed = self._antigravity_waiting_non_terminal(event, continuing)
         with self.server.lock:
             post_io = self._record_antigravity_activity_locked(
                 event, continuing=continuing, standby_until=standby_until,
                 prefetched_title=prefetched_title,
-                watch_armed_at=watch_armed_at, deploy_suppressed=deploy_suppressed,
+                deploy_suppressed=deploy_suppressed,
             )
         self._finish_antigravity_activity_io(post_io)
 
     def _antigravity_waiting_non_terminal(self, event, continuing=False):
         if event.get('hook_event_name') != 'Stop' or continuing or event.get('error') or event.get('user_canceled'):
-            return None, False
-        from tatai.core import schedule_store
+            return False
         from tatai.web.handlers import worktree
         sid = event['session_id']
-        watch_armed_at = schedule_store.session_watch_armed_at(sid)
         try:
             deploy_suppressed = worktree.handoff_completion_suppressed(self.server, sid)
         except Exception:
             deploy_suppressed = False
-        return watch_armed_at, deploy_suppressed
+        return deploy_suppressed
 
     def _record_antigravity_activity_locked(self, event, continuing=False, standby_until=None, prefetched_title=None,
-                                            *, watch_armed_at=None, deploy_suppressed=False):
+                                            *, deploy_suppressed=False):
         """Update in-memory Antigravity session state under `self.server.lock` and return deferred I/O work."""
         if event.get('subagent'):
             return None
@@ -2493,9 +2491,7 @@ class AntigravityHandlers:
                                 last_event=name,
                             )
                         else:
-                            waiting_non_terminal = deploy_suppressed or watch_handoff_suppressed(
-                                current, watch_armed_at=watch_armed_at,
-                            )
+                            waiting_non_terminal = deploy_suppressed
                             started = current.pop('turn_started_at', None)
                             current.pop('current_turn_tokens', None)
                             current.pop('current_turn_usage', None)
