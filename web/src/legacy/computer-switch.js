@@ -603,7 +603,7 @@ function handleComputerSwitched(detail){
     modelCatalog=Array.isArray(snap?.modelCatalog)?[...snap.modelCatalog]:[];
     globalThis.modelCatalog=modelCatalog;
     hostFilter=snap?.hostFilter||'all';
-    statusFilter=snap?.statusFilter||'all';
+    statusFilter=normalizeStatusFilter(snap?.statusFilter);
     showArchived=statusFilter==='archived';
     taskSearchQuery=snap?.taskSearchQuery||'';
     const searchInput=$('task-search');

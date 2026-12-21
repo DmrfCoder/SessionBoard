@@ -339,6 +339,7 @@ test('computer switch renders the historical list before immediately requesting 
   const getNode = f.scope.$;
   Object.assign(f.scope, {
     $: (id) => id === 'shell' ? {classList: {add: (name) => dimmed.add(name), remove: (name) => dimmed.delete(name)}} : getNode(id),
+    normalizeStatusFilter: vm.runInNewContext(legacy('task-list.js') + '\nnormalizeStatusFilter'),
     boardSnapshotCache: {load: () => ({tasks: [{session_id: 'history'}], selected: 'history'})},
     computerCacheScope: (id) => 'pc:' + id + ':',
     selectionGeneration: 0, messagesAbort: null, messagesBusy: null,

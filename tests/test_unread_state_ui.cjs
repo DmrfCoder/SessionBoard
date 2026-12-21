@@ -262,6 +262,23 @@ test('自动推进不进入刚完成，唤醒后的真正终答正常进入',()=
   }
 });
 
+test('刚完成合并时间排序并遵守宿主、群组和搜索筛选', () => {
+  const ctx=recentFinishedHarness();
+  ctx.tasks=[
+    {session_id:'transient', provider:'claude', group_id:'team', title:'查询 A', status:'completed'},
+    {session_id:'persisted', provider:'claude', group_id:'team', title:'查询 B', status:'completed', unread:true, last_activity_at:20},
+    {session_id:'hidden-host', group_id:'team', title:'查询 C', status:'completed', unread:true},
+    {session_id:'hidden-group', provider:'claude', group_id:'other', title:'查询 D', status:'completed', unread:true},
+    {session_id:'hidden-search', provider:'claude', group_id:'team', title:'无关任务', status:'completed', unread:true},
+    {session_id:'running', provider:'claude', group_id:'team', title:'查询 E', status:'running', unread:true},
+  ];
+  ctx.recent.set('transient',19000);
+  vm.runInContext("statusFilter='running';hostFilter='claude';listMode='group';selectedGroupId='team';taskSearchQuery='查询'",ctx);
+  assert.deepEqual(Array.from(ctx.visibleRunningRecentFinished(),task=>task.session_id),['persisted','transient']);
+  ctx.recent.set('transient',21000);
+  assert.deepEqual(Array.from(ctx.visibleRunningRecentFinished(),task=>task.session_id),['transient','persisted']);
+});
+
 test('下一拍发现活跃守望会清掉暂时误入的刚完成',()=>{
   const ctx=recentFinishedHarness();
   const task={session_id:'race',status:'running'};
@@ -285,25 +302,23 @@ test('报错、审批与提问覆盖静默，暂停守望仍可显示未读',()=
   assert.equal(ctx.matchesStatusFilter(paused),true);
 });
 
-test('守望中的回复同时出现在运行中和未读，已读后仍在运行中',()=>{
+test('守望中的未读回复进入刚完成，已读后仍在运行中',()=>{
   const ctx=recentFinishedHarness();
   const watch={status:'active'};
   const task={session_id:'watch',status:'completed',async_watches:[watch],unread:true,last_error:'本轮报错'};
   ctx.tasks=[task];
   assert.equal(ctx.isNonTerminalAutoProgress(task),false);
   assert.equal(ctx.isRunningListTask(task),true);
-  vm.runInContext("statusFilter='unread'",ctx);
-  assert.equal(ctx.visibleTasks().length,1);
   vm.runInContext("statusFilter='running'",ctx);
-  ctx.recent.set('watch',Date.now());
   assert.equal(ctx.visibleTasks().length,1);
-  assert.equal(ctx.visibleRunningRecentFinished(ctx.visibleTasks()).length,0);
+  assert.equal(ctx.visibleRunningRecentFinished()[0],task);
+  assert.equal(ctx.recent.size,0);
   assert.equal(ctx.runningStaleSeconds(task,Date.now()+3600000),0);
   assert.equal(task.status,'completed');
 
   task.unread=false;
-  vm.runInContext("statusFilter='unread'",ctx);
-  assert.equal(ctx.visibleTasks().length,0);
+  assert.equal(ctx.visibleRunningRecentFinished().length,0);
+  assert.equal(ctx.visibleTasks()[0],task);
   assert.equal(ctx.isRunningListTask(task),true);
   for(const status of ['paused','paused_error','completed']){
     watch.status=status;
@@ -319,7 +334,7 @@ test('守望中的回复同时出现在运行中和未读，已读后仍在运�
   }
 });
 
-test('活跃守望期间追问报错仍在运行中和未读，且不留在刚完成',()=>{
+test('活跃守望期间追问报错后，由持久化未读归入刚完成',()=>{
   const ctx=recentFinishedHarness();
   const task={session_id:'watch-error',status:'running',async_watches:[{status:'active'}]};
   ctx.tasks=[task];
@@ -328,11 +343,8 @@ test('活跃守望期间追问报错仍在运行中和未读，且不留在刚�
   ctx.syncRunningRecentFinished();
   assert.equal(ctx.recent.has(task.session_id),false);
   assert.equal(ctx.seen.has(task.session_id),false);
-  vm.runInContext("statusFilter='unread'",ctx);
-  assert.equal(ctx.visibleTasks()[0],task);
   vm.runInContext("statusFilter='running'",ctx);
-  assert.equal(ctx.visibleTasks()[0],task);
-  assert.equal(ctx.visibleRunningRecentFinished([]).length,0);
+  assert.equal(ctx.visibleRunningRecentFinished()[0],task);
 });
 
 test('state.js declares readingIds as a Set', () => {
@@ -554,20 +566,21 @@ test('the status filter survives reload and valid choices take precedence over t
   assert.equal(vm.runInContext('statusFilter', h), 'archived');
   h.setStatusFilter('unread');
   assert.equal(storage.get('codex-session-board-show-archived'), 'false');
+  assert.equal(storage.get('codex-session-board-status-filter'), 'running');
 
+  storage.set('codex-session-board-status-filter', 'unread');
   const reloaded = recentFinishedHarness(storage);
   reloaded.tasks = [{session_id: SID_A, unread: true}, {session_id: SID_B, unread: false}];
-  assert.equal(vm.runInContext('statusFilter', reloaded), 'unread');
-  assert.equal(reloaded.matchesStatusFilter(reloaded.tasks[0]), true);
-  assert.equal(reloaded.matchesStatusFilter(reloaded.tasks[1]), false);
+  assert.equal(vm.runInContext('statusFilter', reloaded), 'running');
+  assert.deepEqual(Array.from(reloaded.visibleRunningRecentFinished(), item => item.session_id), [SID_A]);
 
   storage.set('codex-session-board-status-filter', 'unknown');
   storage.set('codex-session-board-show-archived', 'true');
-  assert.equal(vm.runInContext('statusFilter', recentFinishedHarness(storage)), 'archived');
+  assert.equal(vm.runInContext('statusFilter', recentFinishedHarness(storage)), 'all');
 });
 
-test('rendering a restored device filter updates the unread row style and the reload preference', () => {
-  const storage = new Map();
+test('rendering a migrated filter updates the reload preference', () => {
+  const storage = new Map([['codex-session-board-status-filter', 'unread']]);
   const h = recentFinishedHarness(storage);
   Object.assign(h, {
     list: makeEl('list'),
@@ -579,19 +592,15 @@ test('rendering a restored device filter updates the unread row style and the re
     syncContentSearch() {},
     syncRunningRecentFinished() {},
   });
-  vm.runInContext("statusFilter='unread';renderList()", h);
-  assert.equal(h.list.classList.contains('is-unread-filter'), true);
-  assert.equal(storage.get('codex-session-board-status-filter'), 'unread');
-
-  vm.runInContext("statusFilter='running';renderList()", h);
-  assert.equal(h.list.classList.contains('is-unread-filter'), false);
+  vm.runInContext('renderList()', h);
+  assert.equal(storage.get('codex-session-board-status-filter'), 'running');
   assert.equal(vm.runInContext('statusFilter', recentFinishedHarness(storage)), 'running');
 });
 
 test('refreshing a remote board restores the filter after switching to its cold snapshot', async () => {
   const h = createBoardHarness({search: '?peer=office'});
   Object.assign(h.scope, {
-    statusFilter: 'unread',
+    statusFilter: 'running',
     applyUrlPeer: async () => {
       h.scope.statusFilter = 'all';
       return {switched: true};
@@ -599,7 +608,7 @@ test('refreshing a remote board restores the filter after switching to its cold 
     setStatusFilter(filter) { h.scope.statusFilter = filter; },
   });
   await h.scope.initNavigation();
-  assert.equal(h.scope.statusFilter, 'unread');
+  assert.equal(h.scope.statusFilter, 'running');
   assert.deepEqual(h.readPosts, []);
 });
 
@@ -632,18 +641,14 @@ test('守望中的普通回复保留未读标识和手动已读入口，已读�
   ctx.hostIcon = () => makeEl();
   ctx.dateTime = new Intl.DateTimeFormat('zh-CN');
   ctx.STALE_RUNNING_SECONDS = 180;
-  const renderFilter = (filter) => {
-    ctx.setStatusFilter(filter);
-    return ctx.visibleTasks().map(session => ctx.listRow(session));
-  };
-
-  const [unreadRow] = renderFilter('unread');
+  ctx.setStatusFilter('running');
+  const [unreadRow] = ctx.visibleRunningRecentFinished().map(session => ctx.listRow(session,{inRecentFinished:true}));
   assert.ok(unreadRow.querySelector('.unread-dot'));
   assert.equal(unreadRow.querySelector('.async-watch-tag').textContent, '守望中');
   const worktreeRow = unreadRow.querySelector('.task-worktree-row');
   assert.equal(worktreeRow.querySelector('.worktree-badge-text').textContent, 'wt watch-branch');
   assert.equal(worktreeRow.querySelector('.mark-read').textContent, '已读');
-  assert.equal(renderFilter('running').length, 1);
+  assert.equal(ctx.visibleTasks().length, 1);
 
   ctx.selected = SID_A;
   const button = mountDetailReadButton(h);
@@ -653,8 +658,8 @@ test('守望中的普通回复保留未读标识和手动已读入口，已读�
   await tick();
   assert.deepEqual(h.readPosts, [`/api/sessions/${SID_A}/read`]);
   assert.equal(button.hidden, true);
-  assert.equal(renderFilter('unread').length, 0);
-  const [runningRow] = renderFilter('running');
+  assert.equal(ctx.visibleRunningRecentFinished().length, 0);
+  const [runningRow] = ctx.visibleTasks().map(session => ctx.listRow(session));
   assert.equal(runningRow.querySelector('.async-watch-tag').textContent, '守望中');
   assert.equal(runningRow.querySelector('.unread-dot'), null);
 });

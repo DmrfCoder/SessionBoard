@@ -317,7 +317,9 @@ test('foreground uses the raw peer event while clean round trips retain the list
     refresh() { requests.push([active, 'foreground']); },
     loadModels() {}, loadUsageLimits() {}, loadClaudeUsage() {}, loadAntigravityUsage() {},
   });
-  vm.runInContext(frontend.legacy('message-cache.js', 'live-updates.js', 'computer-switch.js'), context);
+  const renderList = context.renderList;
+  vm.runInContext(frontend.legacy('message-cache.js', 'live-updates.js', 'task-list.js', 'computer-switch.js'), context);
+  context.renderList = renderList;
   await new Promise(setImmediate);
   requests.length = 0;
   context.connectEvents();
@@ -372,7 +374,7 @@ test('recently finished trackers retain each computer through switches, backgrou
     localStorage: {getItem: () => null},
     isTaskPending: () => false, statusFilter: 'running', hostFilter: 'all',
     taskSearchQuery: '', listSignature: '', markRead() {},
-    promptTime: () => 0,
+    promptTime: () => 0, activityTime: task => task.last_activity_at || 0,
   });
   vm.runInContext(frontend.legacy('task-list.js', 'message-cache.js'), context);
   vm.runInContext("statusFilter='running';renderList=()=>{};renderListPreservingTitleInput=()=>{}", context);
@@ -402,7 +404,7 @@ test('recently finished trackers retain each computer through switches, backgrou
   assert.deepEqual(recent('local'), ['a-later', 'shared'], 'background completion preserves prior rows');
   assert.deepEqual(recent('B'), ['shared'], 'background update does not activate A');
   switchTo('local', [row('shared', 'completed'), row('a-later', 'completed')]);
-  assert.equal(context.visibleRunningRecentFinished([]).length, 2);
+  assert.equal(context.visibleRunningRecentFinished().length, 2);
   context.syncRunningRecentFinishedFor('C', [row('c-old', 'running')]);
   context.syncRunningRecentFinishedFor('C', [row('c-old', 'completed')]);
   switchTo('C', [], false);
@@ -494,6 +496,8 @@ test('peer events drive foreground and background completed sections across thre
   ]);
   const request = async (id, path) => {
     requests.push([id, path]);
+    const sessionId = path.match(/^\/api\/sessions\/([^/]+)\/read$/)?.[1];
+    if (sessionId) data.get(id).find(task => task.session_id === sessionId).unread = false;
     return {ok: true, status: 200, json: async () => path === '/api/sessions'
       ? {sessions: data.get(id).map(t => ({...t}))} : {messages: [], revision: 0}};
   };
@@ -521,7 +525,7 @@ test('peer events drive foreground and background completed sections across thre
     serverMessages: [], shownStamp: '', lastMessagesAt: 0, lastSelectedRunning: null,
     staleSince: 0, listSignature: '', restoringListScroll: false, savedListScrollTop: 0,
     listScrollFrame: 0, matchMedia: () => ({matches: false}),
-    isTaskPending: () => false, promptTime: () => 0, isListVisible: () => false,
+    isTaskPending: () => false, promptTime: () => 0, activityTime: task => task.last_activity_at || 0, isListVisible: () => false,
     showTask() {}, showSync() {}, prefetchConversations() {},
     loadModels() {}, loadUsageLimits() {}, loadClaudeUsage() {}, loadAntigravityUsage() {},
     select(id) { context.selected = id; },
@@ -541,6 +545,11 @@ test('peer events drive foreground and background completed sections across thre
     vm.runInContext(frontend.legacy('message-cache.js', 'task-list.js', 'live-updates.js', 'refresh.js', 'computer-switch.js'), context);
     // Keep the real list renderer/section/filter logic; replace only individual row decoration.
     context.listRow = task => Object.assign(new Node('article'), {textContent: task.session_id});
+    context.markRead = id => {
+      context.tasks.find(task => task.session_id === id).unread = false;
+      return request(manager.activeId(), '/api/sessions/' + id + '/read').then(response => response.ok);
+    };
+    context.redrawMarkedReads = () => context.renderList();
     context.syncContentSearch = () => {};
     context.connectEvents();
     await flushEvents();
@@ -554,18 +563,23 @@ test('peer events drive foreground and background completed sections across thre
       mirrorLive: true, mirrorRev: rev, eventToken: token}));
     await manager.switchTo('workmac'); await flushEvents();
     vm.runInContext("statusFilter='running';renderList()", context);
-    data.get('workmac')[0].status = 'completed'; emit('workmac', 2, 'wm.2'); await flushEvents();
+    Object.assign(data.get('workmac')[0],{status: 'completed', unread: true}); emit('workmac', 2, 'wm.2'); await flushEvents();
     assert.deepEqual(recentIds(), ['wm-1']);
     assert.ok(list.textContent.includes('wm-2'));
     await manager.switchTo('devbox'); await flushEvents();
     assert.equal(list.textContent.includes('wm-1'), false);
     vm.runInContext("statusFilter='running';renderList()", context);
-    data.get('devbox')[0].status = 'completed'; emit('devbox', 2, 'db.2'); await flushEvents();
+    Object.assign(data.get('devbox')[0],{status: 'completed', unread: true}); emit('devbox', 2, 'db.2'); await flushEvents();
     assert.deepEqual(recentIds(), ['db-1']);
-    context.clearRunningRecentFinished(); assert.deepEqual(recentIds(), []);
+    await context.clearRunningRecentFinished();
+    assert.deepEqual(recentIds(), []);
+    assert.deepEqual(requests.filter(([, path]) => path.endsWith('/read')), [['devbox','/api/sessions/db-1/read']]);
+    assert.equal(data.get('devbox')[0].unread, false);
+    assert.equal(data.get('workmac')[0].unread, true);
     data.get('workmac')[1].status = 'completed'; emit('workmac', 3, 'wm.3'); await flushEvents();
     assert.equal(context.getRunningTracker('workmac').recent.size, 2);
     assert.equal(vm.runInContext("computerSnapshots.get('workmac').tasks.find(t=>t.session_id==='wm-2').status", context), 'completed');
+    vm.runInContext("computerSnapshots.get('workmac').statusFilter='unread'", context);
     await manager.switchTo('workmac'); await flushEvents();
     assert.equal(vm.runInContext('statusFilter', context), 'running');
     assert.deepEqual(recentIds().sort(), ['wm-1', 'wm-2']);
