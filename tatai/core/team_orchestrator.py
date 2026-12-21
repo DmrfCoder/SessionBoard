@@ -2918,6 +2918,9 @@ def _team_dispatch_spec(root_sid, role, clean_prompt, image_paths, intent):
     }
 
 
+_NATIVE_UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
+
+
 def _find_native_worker_artifact(provider: str, native_id: str) -> tuple[bool, str | None]:
     """Check whether a team worker's underlying native conversation still exists on disk."""
     if not native_id:
@@ -2925,10 +2928,15 @@ def _find_native_worker_artifact(provider: str, native_id: str) -> tuple[bool, s
     home = Path.home()
     if provider == 'antigravity':
         brain_dir = home / '.gemini' / 'antigravity' / 'brain' / native_id
-        if not brain_dir.is_dir():
-            return False, None
-        tpath = brain_dir / '.system_generated' / 'logs' / 'transcript.jsonl'
-        return True, (str(tpath) if tpath.is_file() else None)
+        logs_dir = brain_dir / '.system_generated' / 'logs'
+        for name in ('transcript.jsonl', 'transcript_full.jsonl'):
+            tpath = logs_dir / name
+            if tpath.is_file():
+                return True, str(tpath)
+        pb_path = home / '.gemini' / 'antigravity' / 'conversations' / f'{native_id}.pb'
+        if pb_path.is_file():
+            return True, None
+        return False, None
     if provider == 'codex':
         sessions_root = home / '.codex' / 'sessions'
         if sessions_root.is_dir():
@@ -2960,12 +2968,27 @@ def _ensure_existing_worker_registered(board, root_sid, role, cwd, existing_work
     worker_sid = existing_worker.get('worker_session_id')
     if not worker_sid:
         return None
-    with board.lock:
-        if worker_sid in (getattr(board, 'sessions', None) or {}):
-            return existing_worker
-
     provider = str(existing_worker.get('provider') or role.get('host') or '').strip().lower()
     native_id = str(existing_worker.get('native_session_id') or worker_sid).strip()
+    with board.lock:
+        in_board = worker_sid in (getattr(board, 'sessions', None) or {})
+        existing_task = dict((getattr(board, 'sessions', None) or {}).get(worker_sid) or {}) if in_board else None
+    if in_board:
+        if (
+            provider == 'antigravity'
+            and _NATIVE_UUID_RE.fullmatch(native_id)
+            and (Path.home() / '.gemini' / 'antigravity' / 'brain').is_dir()
+            and (existing_worker.get('cursor_seq') or existing_task.get('observed_by_board'))
+        ):
+            exists, _ = _find_native_worker_artifact('antigravity', native_id)
+            if not exists:
+                _LOG.info(
+                    'Persisted Antigravity worker %s (%s/%s) for %s has no native transcript on disk; rotating to fresh session',
+                    worker_sid, native_id, role.get('id'), root_sid,
+                )
+                return None
+        return existing_worker
+
     if provider not in {'antigravity', 'codex', 'claude'}:
         return existing_worker
 
@@ -5285,17 +5308,34 @@ def _read_codex_rollout_last_error(board, worker_sid):
     return ''
 
 
+_STALE_ANTIGRAVITY_UNDELIVERED_MARKER = 'Antigravity 原会话底层转录已过期或消息未投递'
+
+
 def _resolve_worker_empty_reply_error(board, worker_sid, host):
     """Recover the underlying host error when a worker finishes with an empty reply."""
     if not worker_sid:
         return ''
     with board.lock:
         f_err = str((board.followups.get(worker_sid) or {}).get('error') or '').strip()
+        wtask = dict((board.sessions.get(worker_sid) or {}))
         if not f_err:
-            f_err = str((board.sessions.get(worker_sid) or {}).get('last_error') or '').strip()
+            f_err = str(wtask.get('last_error') or '').strip()
     if not f_err and host == 'codex':
         f_err = _read_codex_rollout_last_error(board, worker_sid)
         if f_err:
+            with board.lock:
+                task = (getattr(board, 'sessions', None) or {}).get(worker_sid)
+                if isinstance(task, dict) and not task.get('last_error'):
+                    task['last_error'] = f_err[:300]
+    elif not f_err and host == 'antigravity':
+        native_id = str(wtask.get('native_session_id') or '').strip()
+        if (
+            wtask.get('last_event') == 'host_idle_verified'
+            and _NATIVE_UUID_RE.fullmatch(native_id)
+            and (Path.home() / '.gemini' / 'antigravity' / 'brain').is_dir()
+            and not _find_native_worker_artifact('antigravity', native_id)[0]
+        ):
+            f_err = f'{_STALE_ANTIGRAVITY_UNDELIVERED_MARKER}（host_idle_verified）'
             with board.lock:
                 task = (getattr(board, 'sessions', None) or {}).get(worker_sid)
                 if isinstance(task, dict) and not task.get('last_error'):
@@ -5343,6 +5383,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
     aiden_fallback_hops = 0
     safety_fresh_retried = False
     safety_host_fallback_hops = 0
+    stale_worker_retried = False
     while True:
         _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
         try:
@@ -5429,6 +5470,35 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                 continue
             if not isinstance(exc, RuntimeError):
                 raise
+            if (
+                not workflow_actor
+                and not stale_worker_retried
+                and not (stop_event is not None and stop_event.is_set())
+                and _STALE_ANTIGRAVITY_UNDELIVERED_MARKER in str(exc)
+            ):
+                stale_worker_retried = True
+                note = (
+                    f"@{role['mention']} 原会话底层记录已过期或消息未投递，"
+                    "本步自动新建干净线程重试。"
+                )
+                _LOG.warning(
+                    'Stale Antigravity worker detected for role %s; rotating to fresh worker thread',
+                    role.get('id'),
+                )
+                try:
+                    teams.append_ledger_entry(
+                        root_sid, 'system', note, role_id=role.get('id'),
+                        meta={
+                            'kind': 'stale_worker_fresh_retry',
+                            'host': role.get('host'),
+                            'model': role.get('model') or '',
+                        },
+                    )
+                    board.bump_event_seq()
+                except Exception:
+                    _LOG.exception('Unable to record the stale worker retry note')
+                kwargs.update(force_rotate_reason='stale_worker_reset', resume_attach=None)
+                continue
             if (
                 not workflow_actor
                 and not (stop_event is not None and stop_event.is_set())
