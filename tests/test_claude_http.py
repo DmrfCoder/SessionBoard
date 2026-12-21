@@ -303,6 +303,27 @@ class ClaudeHTTPTests(unittest.TestCase):
         self.assertEqual((task['status'], task['last_event']), ('completed', 'orphaned_cli_turn'))
         self.assertNotIn(self.sid, claude_state.claude_stops(self.board))
 
+    def test_interrupt_cancels_pending_restart_on_disk(self):
+        from tatai import storage
+        from tatai.core import cli_restart_resume
+
+        self.hook('UserPromptSubmit', prompt='x')
+        self.board.sessions[self.sid].update(status='running', turn_id='claude-cli-interrupted')
+        cli_restart_resume.record_inflight_cli_turn(self.board, self.sid, {
+            'provider': 'claude', 'request_id': 'interrupted_request', 'raw_prompt': 'x', 'clean_prompt': 'x',
+        })
+        self.board._boot_token = 'after-restart'
+        self.assertEqual(cli_restart_resume.reconcile_interrupted_cli_turns(self.board), 1)
+        url = f'/api/sessions/{self.sid}/interrupt'
+        origin = f'http://127.0.0.1:{paths.PORT}'
+        self.assertEqual(self.call('POST', url, {'turn_id': 'older-turn'}, origin=origin)[0], 409)
+        self.assertTrue(cli_restart_resume.has_pending_cli_restart_resume(self.board, self.sid))
+        status, body = self.call('POST', url, {'turn_id': 'claude-cli-interrupted'}, origin=origin)
+        self.assertEqual((status, body['status']), (200, 'stopped'))
+        self.assertEqual(self.board.sessions[self.sid]['last_event'], 'board_stopped')
+        self.assertFalse(cli_restart_resume.has_pending_cli_restart_resume(self.board, self.sid))
+        self.assertIsNone(storage.get_kv(self.root, cli_restart_resume.INFLIGHT_CLI_TURNS_KV_KEY))
+
     def test_restart_orphans_are_ended_but_live_or_new_turns_are_not(self):
         from tatai.hosts.claude import turns as claude_turns
         self.hook('UserPromptSubmit', prompt='x')

@@ -39,6 +39,7 @@ from tatai.core.followup_state import (
     update_queued_cli_followup,
 )
 from tatai.core.mid_turn import session_followup_wait_reason, session_supports_mid_turn_followup
+from tatai.core.observed import persist_observed
 from tatai.core.outbox import build_session_outbox
 from tatai.core.permissions import board_approvals
 from tatai.core.prompts import (
@@ -487,7 +488,7 @@ class FollowupHandlers:
             self.send_json(409, {'error': str(exc)[:400]})
 
     def handle_interrupt(self, session_id):
-        from tatai.core import team_orchestrator
+        from tatai.core import cli_restart_resume, team_orchestrator
         from tatai.web.handlers.worktree import active_deploy_child, deploy_callback_stop_notice, deployment_turn_active
 
         original_sid = session_id
@@ -603,11 +604,24 @@ class FollowupHandlers:
         if payload.get('cancel') is True:
             self.send_json(409, {'error': '当前没有可取消的停止请求'})
             return
+        with self.server.lock:
+            pending = cli_restart_resume.has_pending_cli_restart_resume(self.server, session_id)
+            if pending and isinstance(expected, str) and expected and turn_id and expected != turn_id:
+                self.send_json(409, {'error': '任务轮次已变化，请刷新看板后重试'})
+                return
+            stopped_resume = pending and cli_restart_resume.stop_pending_cli_restart_resume(self.server, session_id)
+        if stopped_resume:
+            persist_observed(self.server)
+            self.server.bump_event_seq()
+            pause_watches()
+            self.send_json(200, stop_response({'ok': True, 'status': 'stopped', 'notice': '已取消本轮重启续跑。'}))
+            return
         if _is_app_bridge(bridge):
             if isinstance(expected, str) and expected and turn_id and expected not in {turn_id, bridge.active_turn_id}:
                 self.send_json(409, {'error': '任务轮次已变化，请刷新看板后重试'})
                 return
             if bridge.interrupt():
+                cli_restart_resume.clear_inflight_cli_turn(self.server, session_id, request_id=stop_req_id)
                 pause_watches()
                 if stop_req_id:
                     followup_outbox.sync_from_followup(session_id, stop_req_id, status='failed', stopped=True)

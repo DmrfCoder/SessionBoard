@@ -370,6 +370,8 @@ class ClaudeHandlers:
 
     def handle_claude_stop(self, session_id):
         """Stop an active board CLI runner immediately, or signal a native Desktop App turn via hook."""
+        from tatai.core import cli_restart_resume
+
         try:
             payload = self.read_browser_json(1024)
             if not isinstance(payload, dict):
@@ -399,10 +401,16 @@ class ClaudeHandlers:
             if isinstance(expected, str) and expected and task.get('turn_id') and expected != task['turn_id']:
                 self.send_json(409, {'error': '任务轮次已变化，请刷新看板后重试'})
                 return
+            if cli_restart_resume.stop_pending_cli_restart_resume(self.server, session_id):
+                persist_observed(self.server)
+                _notify_claude_events(self.server)
+                self.send_json(200, {'ok': True, 'status': 'stopped', 'notice': '已取消本轮重启续跑。'})
+                return
             followup = self.server.followups.get(session_id)
             runner = followup.get('bridge') if followup and followup.get('status') in {'starting', 'running'} else None
             stop_req_id = followup.get('client_request_id') if followup else None
             if _is_cli_runner(runner):
+                cli_restart_resume.clear_inflight_cli_turn(self.server, session_id, request_id=stop_req_id)
                 claude_waits(self.server).drop_session(session_id, {'question'})
                 runner.interrupt()
                 if stop_req_id:
@@ -411,6 +419,7 @@ class ClaudeHandlers:
                 return
             orphaned = str(task.get('turn_id') or '').startswith('claude-cli-')
             if force:
+                cli_restart_resume.clear_inflight_cli_turn(self.server, session_id)
                 now = time.time()
                 claude_stops(self.server).pop(session_id, None)
                 claude_waits(self.server).drop_session(session_id, {'permission', 'question', 'standby'})

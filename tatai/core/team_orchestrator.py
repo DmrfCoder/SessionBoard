@@ -145,7 +145,7 @@ NATIVE_AUTO_RESUME_INTERVAL = 3.0
 NATIVE_HARNESS_HOSTS = frozenset({'codex', 'antigravity'})
 RESTART_AUTO_RESUME_DELAY = 4.0
 RESTART_AUTO_RESUME_MAX_AGE = 1800.0
-RESTART_AUTO_RESUME_MAX_RETRIES = 2
+RESTART_AUTO_RESUME_MAX_RETRIES = 5
 RESTART_RECOVERY_WINDOW = 600.0
 CLI_FALLBACK_NOTICE = '桌面原生未连接，已按主控授权改用命令行'
 READONLY_CODEX_FAILOVER_NOTICE = 'Antigravity 不可用，已切换至 Codex CLI'
@@ -837,6 +837,13 @@ def _poll_native_resume(board, candidates, previously_ready):
             resume_at = cp.get('auto_resume_at')
             if isinstance(resume_at, (int, float)) and math.isfinite(resume_at) and now < resume_at:
                 continue
+            from tatai.core import worktree_integrator
+
+            root, batch = worktree_integrator.active_deploy_batch_for_session(board, sid)
+            if batch is not None:
+                receipt = worktree_integrator._local_install_receipt_for_batch(board, root, batch) or {}
+                if worktree_integrator._install_receipt_pid_alive(receipt):
+                    continue
             req_hosts = [h for h in (cp.get('required_hosts') or []) if h in NATIVE_HARNESS_HOSTS]
             hosts_ready = True
             for host in req_hosts:
@@ -1008,13 +1015,12 @@ def reconcile_interrupted_team_sessions(board):
         info = teams.get_team_session(root_sid)
         cfg = (info or {}).get('config') or {}
         st = (info or {}).get('state') or {}
-        if st.get('manual_stop_active') and st.get('last_turn_outcome') == 'stopped' and st.get('status') != 'stopped':
+        if st.get('manual_stop_active') and st.get('status') != 'stopped' and (
+            st.get('last_turn_outcome') == 'stopped' or st.get('status') in {'running', 'paused_checkpoint'}
+        ):
             # A late worker update can change the live status after the user has stopped the turn.
             st = teams.update_team_state(root_sid, status='stopped') or st
         internal_conflict = st.get('active_internal_worktree_task') == 'resolve_conflict'
-        if st.get('status') == 'running' and internal_conflict:
-            reconciled += _fail_interrupted_team_session(board, root_sid, err_msg)
-            continue
         if st.get('status') == 'paused_checkpoint' and isinstance(st.get('checkpoint'), dict):
             cp = st['checkpoint']
             if cp.get('kind') == 'service_restart' and not _is_auto_resumable(st, now):
@@ -1034,7 +1040,7 @@ def reconcile_interrupted_team_sessions(board):
                 watch_pauses.append(root_sid)
             if st.get('turn_read_only') != read_only:
                 teams.update_team_state(root_sid, turn_read_only=read_only)
-            if internal_conflict:
+            if internal_conflict and cp.get('kind') != 'service_restart':
                 teams.update_team_state(root_sid, active_internal_worktree_task=None)
             board_changed |= _settle_team_board_session(
                 board, root_sid, now=now, event='team_turn_paused', stale_only=True,
@@ -1128,6 +1134,9 @@ def reconcile_interrupted_team_sessions(board):
             if turn_id and turn_id.startswith('workflow_'):
                 cp['workflow_turn_id'] = turn_id
                 cp['workflow_actor_sid'] = st.get('workflow_actor_sid')
+            if internal_conflict:
+                cp['active_internal_worktree_task'] = 'resolve_conflict'
+                cp['worktree_conflict_request_id'] = turn_id
             existing_entries = teams.list_ledger_entries(root_sid) or []
             last_entry = existing_entries[-1] if existing_entries else None
             last_meta = (last_entry or {}).get('meta') or {}
@@ -1165,7 +1174,8 @@ def reconcile_interrupted_team_sessions(board):
                 final_gate_state=None if (st.get('final_gate_state') or {}).get('status') == 'running' else st.get('final_gate_state'),
                 last_error=None,
             )
-            _settle_team_board_session(board, root_sid, now=now, event='team_turn_paused')
+            _settle_team_board_session(board, root_sid, now=now, event='team_turn_paused',
+                                       preserve_business_activity=internal_conflict)
             watch_pauses.append(root_sid)
             reconciled += 1
             continue
@@ -6886,6 +6896,7 @@ def _execute_role_attempt(
         **({'scope_paths': norm_scope_paths} if norm_scope_paths else {}),
         **({'parallel_batch_id': parallel_batch_id, 'parallel_size': parallel_size} if parallel_batch_id is not None else {}),
         'is_intermediate': is_intermediate_reply and not (preserve_active_roles and is_coordinator),
+        **({'deploy_report_request_id': root_req_id} if post_deploy_report else {}),
         'is_coordinator': bool(is_coordinator),
         **({'is_mid_turn_reply': True} if preserve_active_roles and is_coordinator else {}),
         **({'delegated_to': delegated_to} if '<tower-delegate' in delegation_reply.lower() else {}),
@@ -13545,19 +13556,24 @@ def start_team_turn(
             _active_stop_events[root_session_id] = stop_event
             _active_runs[root_session_id] = _TeamRunContext(stop_event, team_cfg.get('mode') or 'dynamic')
 
-    worktree_task = (user_meta or {}).get('internal_worktree_task')
+    checkpoint = checkpoint or {}
+    service_restart = resume_checkpoint and checkpoint.get('kind') == 'service_restart'
+    worktree_task = ((user_meta or {}).get('internal_worktree_task')
+                     or (checkpoint.get('active_internal_worktree_task') if service_restart else None))
     is_post_deploy_report = worktree_task == 'post_deploy_report'
     if is_post_deploy_report:
         record_user_entry = False
         turn_read_only = True
-    checkpoint = checkpoint or {}
     if not is_post_deploy_report:
         _cancel_async_code_review(root_session_id, reason='superseded_by_followup')
     workflow_resume_id = checkpoint.get('workflow_turn_id') if resume_checkpoint else None
-    req_id = workflow_resume_id or request_id or f"team_req_{uuid.uuid4().hex[:16]}"
+    conflict_resume_id = checkpoint.get('worktree_conflict_request_id') if service_restart else None
+    req_id = workflow_resume_id or conflict_resume_id or request_id or f"team_req_{uuid.uuid4().hex[:16]}"
     is_system_trigger = isinstance(system_trigger, dict) and bool(system_trigger.get('kind'))
     is_scheduled_launch = is_system_trigger and system_trigger['kind'] == 'schedule_new'
-    is_worktree_conflict = is_worktree_conflict_request({**(user_meta or {}), 'request_id': req_id})
+    is_worktree_conflict = is_worktree_conflict_request(
+        {'internal_worktree_task': worktree_task, 'request_id': req_id},
+    )
     internal_repair = bool(
         is_worktree_conflict or (user_meta or {}).get('gate_rework') or (user_meta or {}).get('async_review_fix')
     )
@@ -14097,6 +14113,17 @@ def start_team_turn(
             elif resume_checkpoint or design_reply_intent == 'approve':
                 cp = checkpoint
                 extra = '' if design_reply_intent == 'approve' else (f"\n\n用户补充说明：{clean_text}" if clean_text else '')
+                if service_restart:
+                    from tatai.core import worktree_integrator
+
+                    root, batch = worktree_integrator.active_deploy_batch_for_session(board, root_session_id)
+                    context = (
+                        worktree_integrator.build_deploy_restart_resume_context(board, root, batch)
+                        if batch else '【Tower 重启自动续跑】本轮此前因 Tower 服务重启中断，请先核对当前工作区已有进展，'
+                        '避免重复已完成改动，直接继续完成未竟步骤。'
+                    )
+                    # The worker attach path consumes the existing result without sending this prompt.
+                    extra += f'\n\n{context}'
                 saved_goal = cp.get('user_goal') or st.get('last_user_prompt') or ''
                 saved_mandates = cp.get('role_mandates') or {}
                 if cp.get('dynamic_resume_role_id'):
