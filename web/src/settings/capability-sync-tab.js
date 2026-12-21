@@ -30,7 +30,9 @@ export function createCapabilitySyncTab({
           node('span', {text: !status ? '待加载' : visibleRepo(repo)
             ? (typeof version === 'string' ? version.slice(0, 12) : '已接入') : UNAVAILABLE}));
       }),
-      node('p', {attrs: {role: 'status'}, text: message || (pending ? '正在读取同步状态…' : '')}),
+      node('p', {attrs: {role: 'status'}, text: message || (pending && !status ? '正在读取同步状态…' : '')}),
+      !status && !pending && message ? node('button', {type: 'button',
+        className: 'cn-btn cn-btn-secondary', text: '重新加载', on: {click: () => refresh()}}) : null,
       node('button', {type: 'button', className: 'cn-btn cn-btn-secondary',
         text: '打开多机同步看板', on: {click: () => {
           if (!isGuest()) return capabilitySync.open('overview');
@@ -38,7 +40,8 @@ export function createCapabilitySyncTab({
     ));
   }
 
-  async function refresh() {
+  async function refresh({background = false} = {}) {
+    if (background && transport === net.transport && pending) return;
     pending?.abort();
     pending = null;
     if (!root || isGuest()) {

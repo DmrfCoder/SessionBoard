@@ -7,23 +7,54 @@ const API = '/api/capability-sync';
 // quarantine, conflicts, dedup, history}. Repo snapshots explicitly expose
 // available, and version on disk comes from files_synced, separate from
 // host_reload_boundary. All writes are local, including probes and scans.
-export async function requestCapabilitySync(net, route, {data, signal} = {}) {
+const LONG_OPERATIONS = new Set([
+  'repos/probe', 'inventory/scan', 'initialize', 'sync', 'dedup', 'cli/align', 'rollback', 'uninstall',
+]);
+
+export async function requestCapabilitySync(net, route, {data, signal, timeoutMs} = {}) {
   const method = data === undefined ? 'GET' : route === 'config' ? 'PUT' : 'POST';
-  const options = {method, cache: 'no-store', signal};
-  if (data !== undefined) {
-    options.headers = {'Content-Type': 'application/json'};
-    options.body = JSON.stringify(data);
+  const reading = method === 'GET';
+  timeoutMs ??= reading ? (net.transport?.name === 'relay' ? 25000 : 15000)
+    : LONG_OPERATIONS.has(route) ? 90000 : 30000;
+  const controller = new AbortController();
+  const signals = new Set([signal, reading ? net.settingsSignal : null].filter(Boolean));
+  const abort = () => controller.abort(new DOMException('请求已取消', 'AbortError'));
+  for (const source of signals) {
+    if (source.aborted) abort();
+    else source.addEventListener('abort', abort, {once: true});
   }
-  const response = await net.request(`${API}/${route}`, options);
-  const result = await response.json().catch(() => null);
-  const diagnostic = result?.probe || result;
-  if (route === 'repos/probe' && response.status < 500 && typeof diagnostic?.pull_ok === 'boolean') {
-    return diagnostic;
+  const timer = setTimeout(() => controller.abort(new Error(reading
+    ? '能力同步状态读取超时，请点击重试' : '能力同步操作超时，请刷新查看最新状态')), timeoutMs);
+  let rejectAbort;
+  const aborted = new Promise((_, reject) => {
+    rejectAbort = () => reject(controller.signal.reason);
+  });
+  controller.signal.addEventListener('abort', rejectAbort, {once: true});
+  const request = async () => {
+    const options = {method, cache: 'no-store', signal: controller.signal};
+    if (data !== undefined) {
+      options.headers = {'Content-Type': 'application/json'};
+      options.body = JSON.stringify(data);
+    }
+    const response = await net.request(`${API}/${route}`, options);
+    const result = await response.json().catch(() => null);
+    const diagnostic = result?.probe || result;
+    if (route === 'repos/probe' && response.status < 500 && typeof diagnostic?.pull_ok === 'boolean') {
+      return diagnostic;
+    }
+    if (!response.ok || !result || result.ok === false) {
+      throw new Error(result?.message || result?.error || `能力同步请求失败（${response.status}）`);
+    }
+    return result;
+  };
+  try {
+    if (controller.signal.aborted) throw controller.signal.reason;
+    return await Promise.race([aborted, request()]);
+  } finally {
+    clearTimeout(timer);
+    controller.signal.removeEventListener('abort', rejectAbort);
+    for (const source of signals) source.removeEventListener('abort', abort);
   }
-  if (!response.ok || !result || result.ok === false) {
-    throw new Error(result?.message || result?.error || `能力同步请求失败（${response.status}）`);
-  }
-  return result;
 }
 
 function editableConfig(config) {
@@ -184,7 +215,8 @@ export function createCapabilitySync({
     }
   }
 
-  async function refresh() {
+  async function refresh({background = false} = {}) {
+    if (background && (load || mutation)) return;
     const origin = currentContext();
     if (!origin || mutation) return;
     load?.abort();

@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from tatai.core.capability_sync import CapabilitySyncService, board_capability_sync, git_engine, models, plugins_cli_rules
+from tatai.core.capability_sync import CapabilitySyncService, board_capability_sync, git_engine, models, plugins_cli_rules, scanner
 
 
 class CapabilitySyncServiceTests(unittest.TestCase):
@@ -449,6 +449,23 @@ class CapabilitySyncServiceTests(unittest.TestCase):
         self.assertGreaterEqual(after['cleaned_count'], 1)
         self.assertTrue(codex.is_symlink() or antigravity.is_symlink())
         self.assertEqual(codex.resolve(), antigravity.resolve())
+
+    def test_status_and_assets_count_duplicates_without_hashing_or_holding_lock(self):
+        self.skill(self.a, 'codex', 'duplicate', '# Same\n')
+        self.skill(self.a, 'antigravity', 'duplicate', '# Same\n')
+        scan = scanner.scan_duplicate_skills
+
+        def count(*args, **kwargs):
+            self.assertFalse(self.a._lock._is_owned())
+            self.assertFalse(kwargs['include_hashes'])
+            return scan(*args, **kwargs)
+
+        with patch.object(scanner, 'scan_duplicate_skills', side_effect=count) as scanned, \
+                patch.object(scanner, 'normalize_tree_hash', side_effect=AssertionError('unexpected hashing')) as digest:
+            self.assertEqual(self.a.get_status()['dedup']['duplicate_count'], 1)
+            self.assertEqual(self.a.get_assets()['dedup']['duplicate_count'], 1)
+            self.assertEqual(scanned.call_count, 2)
+            digest.assert_not_called()
 
     def test_divergent_upstream_sources_converge_on_newest_physical_copy(self):
         self.initialize(self.a)
