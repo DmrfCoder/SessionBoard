@@ -23,6 +23,8 @@ function makeClassList(initial = []) {
 }
 
 function makeEl(id = '', classes = []) {
+  const listeners = new Map();
+  const attributes = new Map();
   return {
     id,
     hidden: false,
@@ -30,12 +32,30 @@ function makeEl(id = '', classes = []) {
     value: '',
     textContent: '',
     title: '',
-    className: '',
     scrollTop: 0,
     dataset: {},
     classList: makeClassList(classes),
-    replaceChildren() {},
-    setAttribute() {},
+    className: classes.join(' '),
+    children: [],
+    append(...children) { this.children.push(...children); },
+    insertBefore(child, reference) {
+      if (!reference) this.append(child);
+      else this.children.splice(this.children.indexOf(reference), 0, child);
+    },
+    replaceChildren(...children) { this.children = children; },
+    querySelector(selector) {
+      const className = selector.split('.')[1];
+      for (const child of this.children) {
+        if (className && child.className.split(/\s+/).includes(className)) return child;
+        const match = child.querySelector(selector);
+        if (match) return match;
+      }
+      return null;
+    },
+    setAttribute(name, value) { attributes.set(name, value); },
+    getAttribute(name) { return attributes.get(name); },
+    addEventListener(name, callback) { listeners.set(name, callback); },
+    click() { listeners.get('click')?.({preventDefault() {}, stopPropagation() {}}); },
     focus() {},
   };
 }
@@ -216,8 +236,8 @@ const SID_A = '11111111-1111-4111-8111-111111111111';
 const SID_B = '22222222-2222-4222-8222-222222222222';
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
-function recentFinishedHarness(){
-  const scope={tasks:[],statusFilter:'unread',localStorage:{getItem:()=>null},Intl};
+function recentFinishedHarness(storage=new Map()){
+  const scope={tasks:[],listSignature:'',localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)},Intl};
   vm.createContext(scope);
   vm.runInContext(legacy('task-row.js','task-list.js')+'\nthis.recent=runningRecentFinished;this.seen=seenRunningInView;',scope);
   return scope;
@@ -331,7 +351,7 @@ test('state.js declares readingIds as a Set', () => {
   assert.ok(ctx.__readingIds instanceof Set);
 });
 
-test('Bug 1: clicking a prefetched unread session marks it read even when loadMessages hits unchanged-revision early return', async () => {
+test('opening a prefetched session preserves unread through an unchanged message response', async () => {
   const sampleMsgs = [{role: 'user', text: 'hello'}, {role: 'assistant', text: 'done', phase: 'final_answer'}];
   const h = createBoardHarness({
     initialTasks: [{session_id: SID_A, provider: 'codex', status: 'completed', unread: true, content_stamp: '100:completed'}],
@@ -359,12 +379,12 @@ test('Bug 1: clicking a prefetched unread session marks it read even when loadMe
   await h.scope.messagesBusy;
   await tick();
 
-  assert.deepEqual(h.readPosts, [`/api/sessions/${SID_A}/read`]);
-  assert.equal(h.scope.tasks[0].unread, false);
+  assert.deepEqual(h.readPosts, []);
+  assert.equal(h.scope.tasks[0].unread, true);
   assert.equal(h.scope.pendingRead, false);
 });
 
-test('Bug 2a: visible open session completing a turn marks itself read automatically', async () => {
+test('a turn completing in the open conversation stays unread', async () => {
   const turnMsgs = [{role: 'user', text: 'run task'}, {role: 'assistant', text: 'finished', phase: 'final_answer'}];
   const h = createBoardHarness({
     initialTasks: [{session_id: SID_A, provider: 'antigravity', status: 'running', unread: false, content_stamp: '50:running'}],
@@ -391,11 +411,11 @@ test('Bug 2a: visible open session completing a turn marks itself read automatic
   await h.scope.refreshOnce();
   await tick();
 
-  assert.deepEqual(h.readPosts, [`/api/sessions/${SID_A}/read`]);
-  assert.equal(h.scope.tasks[0].unread, false);
+  assert.deepEqual(h.readPosts, []);
+  assert.equal(h.scope.tasks[0].unread, true);
 });
 
-test('Bug 2b: hidden tab defers the list and marks the completed session read on resume()', async (t) => {
+test('resuming a hidden tab preserves the newly completed unread session', async (t) => {
   const turnMsgs = [{role: 'user', text: 'q'}, {role: 'assistant', text: 'a', phase: 'final_answer'}];
   const h = createBoardHarness({
     visibilityState: 'hidden',
@@ -430,18 +450,18 @@ test('Bug 2b: hidden tab defers the list and marks the completed session read on
   await h.scope.refreshBusy;
   await tick();
 
-  assert.deepEqual(h.readPosts, [`/api/sessions/${SID_A}/read`]);
-  assert.equal(h.scope.tasks[0].unread, false);
+  assert.deepEqual(h.readPosts, []);
+  assert.equal(h.scope.tasks[0].unread, true);
 });
 
-test('Bug 2c: mobile layout on list view does not mark read until mobile-detail is active', async () => {
+test('opening an unread mobile detail preserves unread', async () => {
   const h = createBoardHarness({
     mobile: true,
     mobileDetail: false,
     initialTasks: [{session_id: SID_A, provider: 'codex', status: 'completed', unread: true, content_stamp: '100:completed'}],
-    fetchHandler: async (url, options = {}) => {
-      if (options.method === 'POST' && url === `/api/sessions/${SID_A}/read`) {
-        return {ok: true, status: 200, text: async () => '{"ok":true}'};
+    fetchHandler: async (url) => {
+      if (url.includes(`/api/sessions/${SID_A}/messages`)) {
+        return {ok: true, status: 200, text: async () => JSON.stringify({messages: [], revision: 5, stamp: '100:completed'})};
       }
       throw new Error(`Unexpected fetch: ${url}`);
     },
@@ -451,20 +471,19 @@ test('Bug 2c: mobile layout on list view does not mark read until mobile-detail 
   h.scope.shownRevision = 5;
   h.scope.shownStamp = '100:completed';
 
-  assert.equal(h.scope.isDetailVisibleForRead(), false);
-  h.scope.maybeMarkSelectedRead(true);
-  await tick();
+  h.scope.pendingRead = true;
+  h.scope.maybeMarkSelectedRead();
+  assert.equal(h.scope.pendingRead, false);
   assert.deepEqual(h.readPosts, []);
 
-  h.getEl('shell').classList.add('mobile-detail');
-  assert.equal(h.scope.isDetailVisibleForRead(), true);
-  h.scope.maybeMarkSelectedRead(false);
-  await tick();
-  assert.deepEqual(h.readPosts, [`/api/sessions/${SID_A}/read`]);
-  assert.equal(h.scope.tasks[0].unread, false);
+  h.scope.navigateToTask(SID_A);
+  await h.scope.messagesBusy;
+  assert.equal(h.getEl('shell').classList.contains('mobile-detail'), true);
+  assert.deepEqual(h.readPosts, []);
+  assert.equal(h.scope.tasks[0].unread, true);
 });
 
-test('Bug 2d: /?task=<id> race where /messages resolves before /api/sessions still marks read once tasks arrive', async () => {
+test('opening a deep link preserves unread when messages arrive before the list', async () => {
   const msgs = [{role: 'user', text: 'hi'}, {role: 'assistant', text: 'ok', phase: 'final_answer'}];
   const h = createBoardHarness({
     initialTasks: [],
@@ -489,17 +508,17 @@ test('Bug 2d: /?task=<id> race where /messages resolves before /api/sessions sti
   await h.scope.messagesBusy;
   await tick();
   assert.equal(h.scope.shownRevision, 5);
-  assert.equal(h.scope.pendingRead, true);
+  assert.equal(h.scope.pendingRead, false);
   assert.deepEqual(h.readPosts, []);
 
   await h.scope.refreshOnce();
   await tick();
-  assert.deepEqual(h.readPosts, [`/api/sessions/${SID_A}/read`]);
+  assert.deepEqual(h.readPosts, []);
   assert.equal(h.scope.pendingRead, false);
-  assert.equal(h.scope.tasks[0].unread, false);
+  assert.equal(h.scope.tasks[0].unread, true);
 });
 
-test('Bug 2e: desktop initial load auto-selects first unread session and marks it read', async () => {
+test('desktop auto-selection on refresh preserves unread', async () => {
   const msgs = [{role: 'user', text: 'hi'}, {role: 'assistant', text: 'reply', phase: 'final_answer'}];
   const h = createBoardHarness({
     mobile: false,
@@ -524,11 +543,166 @@ test('Bug 2e: desktop initial load auto-selects first unread session and marks i
   await tick();
 
   assert.equal(h.scope.selected, SID_A);
-  assert.deepEqual(h.readPosts, [`/api/sessions/${SID_A}/read`]);
-  assert.equal(h.scope.tasks[0].unread, false);
+  assert.deepEqual(h.readPosts, []);
+  assert.equal(h.scope.tasks[0].unread, true);
 });
 
-test('Bug 2f: markRead is optimistic, deduplicates in-flight calls, prevents refreshOnce flicker, and restores unread on failure', async () => {
+test('the status filter survives reload and valid choices take precedence over the legacy archive flag', () => {
+  const storage = new Map([['codex-session-board-show-archived', 'true']]);
+  const h = recentFinishedHarness(storage);
+  h.renderList = () => {};
+  assert.equal(vm.runInContext('statusFilter', h), 'archived');
+  h.setStatusFilter('unread');
+  assert.equal(storage.get('codex-session-board-show-archived'), 'false');
+
+  const reloaded = recentFinishedHarness(storage);
+  reloaded.tasks = [{session_id: SID_A, unread: true}, {session_id: SID_B, unread: false}];
+  assert.equal(vm.runInContext('statusFilter', reloaded), 'unread');
+  assert.equal(reloaded.matchesStatusFilter(reloaded.tasks[0]), true);
+  assert.equal(reloaded.matchesStatusFilter(reloaded.tasks[1]), false);
+
+  storage.set('codex-session-board-status-filter', 'unknown');
+  storage.set('codex-session-board-show-archived', 'true');
+  assert.equal(vm.runInContext('statusFilter', recentFinishedHarness(storage)), 'archived');
+});
+
+test('rendering a restored device filter updates the unread row style and the reload preference', () => {
+  const storage = new Map();
+  const h = recentFinishedHarness(storage);
+  Object.assign(h, {
+    list: makeEl('list'),
+    initialTasksLoaded: false,
+    selected: null,
+    isListVisible: () => false,
+    loadingListNode: () => ({}),
+    renderIntegratorDock() {},
+    syncContentSearch() {},
+    syncRunningRecentFinished() {},
+  });
+  vm.runInContext("statusFilter='unread';renderList()", h);
+  assert.equal(h.list.classList.contains('is-unread-filter'), true);
+  assert.equal(storage.get('codex-session-board-status-filter'), 'unread');
+
+  vm.runInContext("statusFilter='running';renderList()", h);
+  assert.equal(h.list.classList.contains('is-unread-filter'), false);
+  assert.equal(vm.runInContext('statusFilter', recentFinishedHarness(storage)), 'running');
+});
+
+test('refreshing a remote board restores the filter after switching to its cold snapshot', async () => {
+  const h = createBoardHarness({search: '?peer=office'});
+  Object.assign(h.scope, {
+    statusFilter: 'unread',
+    applyUrlPeer: async () => {
+      h.scope.statusFilter = 'all';
+      return {switched: true};
+    },
+    setStatusFilter(filter) { h.scope.statusFilter = filter; },
+  });
+  await h.scope.initNavigation();
+  assert.equal(h.scope.statusFilter, 'unread');
+  assert.deepEqual(h.readPosts, []);
+});
+
+function mountDetailReadButton(h) {
+  h.scope.$ = (id) => [
+    'mark-read-task', 'detail-head', 'composer-area', 'detail-title',
+    'detail-id', 'detail-status', 'open-app',
+  ].includes(id) ? h.getEl(id) : null;
+  Object.assign(h.scope, {
+    renderDetailUsage() {},
+    renderComposer() {},
+  });
+  vm.runInContext(legacy('task-view.js', 'ui-polish-bindings.js'), h.scope);
+  h.scope.syncTitleEditorUI = () => {};
+  h.scope.showTask();
+  return h.getEl('mark-read-task');
+}
+
+test('守望中的普通回复保留未读标识和手动已读入口，已读后继续守望', async () => {
+  const task = {
+    session_id: SID_A, provider: 'codex', status: 'completed', unread: true, last_activity_at: 1700000000,
+    async_watches: [{status: 'active'}],
+    worktree: {status: 'active', branch_name: 'watch-branch', managed_by_tower: true},
+  };
+  const h = createBoardHarness({initialTasks: [task]});
+  const ctx = h.scope;
+  vm.runInContext(legacy('task-row.js', 'task-list.js', 'worktree.js'), ctx);
+  ctx.renderList = () => {};
+  ctx.document.createElement = () => makeEl();
+  ctx.hostIcon = () => makeEl();
+  ctx.dateTime = new Intl.DateTimeFormat('zh-CN');
+  ctx.STALE_RUNNING_SECONDS = 180;
+  const renderFilter = (filter) => {
+    ctx.setStatusFilter(filter);
+    return ctx.visibleTasks().map(session => ctx.listRow(session));
+  };
+
+  const [unreadRow] = renderFilter('unread');
+  assert.ok(unreadRow.querySelector('.unread-dot'));
+  assert.equal(unreadRow.querySelector('.async-watch-tag').textContent, '守望中');
+  const worktreeRow = unreadRow.querySelector('.task-worktree-row');
+  assert.equal(worktreeRow.querySelector('.worktree-badge-text').textContent, 'wt watch-branch');
+  assert.equal(worktreeRow.querySelector('.mark-read').textContent, '已读');
+  assert.equal(renderFilter('running').length, 1);
+
+  ctx.selected = SID_A;
+  const button = mountDetailReadButton(h);
+  assert.equal(button.hidden, false);
+  assert.deepEqual(h.readPosts, []);
+  button.click();
+  await tick();
+  assert.deepEqual(h.readPosts, [`/api/sessions/${SID_A}/read`]);
+  assert.equal(button.hidden, true);
+  assert.equal(renderFilter('unread').length, 0);
+  const [runningRow] = renderFilter('running');
+  assert.equal(runningRow.querySelector('.async-watch-tag').textContent, '守望中');
+  assert.equal(runningRow.querySelector('.unread-dot'), null);
+});
+
+test('the detail button follows unread, request progress and rollback, and only its click sends a read', async () => {
+  let resolveRead;
+  const h = createBoardHarness({
+    initialTasks: [{session_id: SID_A, provider: 'codex', status: 'completed', unread: true}],
+    fetchHandler: async () => new Promise((resolve) => { resolveRead = resolve; }),
+  });
+  Object.assign(h.scope, {
+    selected: SID_A,
+    taskStatusLabel: () => '已完成',
+    runningRecentFinished: new Map(),
+  });
+  const button = mountDetailReadButton(h);
+  assert.equal(button.hidden, false);
+  assert.equal(button.disabled, false);
+  assert.deepEqual(h.readPosts, []);
+
+  button.click();
+  assert.equal(button.hidden, true);
+  assert.equal(button.disabled, true);
+  assert.equal(button.getAttribute('aria-busy'), 'true');
+  assert.deepEqual(h.readPosts, [`/api/sessions/${SID_A}/read`]);
+
+  resolveRead({ok: false, status: 500});
+  await tick();
+  assert.equal(button.hidden, false);
+  assert.equal(button.disabled, false);
+  assert.equal(button.getAttribute('aria-busy'), 'false');
+
+  button.click();
+  resolveRead({ok: true});
+  await tick();
+  assert.equal(button.hidden, true);
+  assert.equal(button.disabled, false);
+  assert.equal(h.scope.tasks[0].unread, false);
+
+  h.scope.tasks[0].unread = true;
+  h.scope.isShareGuest = () => true;
+  h.scope.showTask();
+  assert.equal(button.hidden, true);
+  button.click();
+  assert.equal(h.readPosts.length, 2);
+});
+
+test('manual markRead is optimistic, deduplicates in-flight calls, prevents refreshOnce flicker, and restores unread on failure', async () => {
   let resolveReadA;
   const h = createBoardHarness({
     initialTasks: [

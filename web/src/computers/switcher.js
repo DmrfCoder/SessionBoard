@@ -629,17 +629,17 @@ export function mountComputerSwitcher({
           text: String(comp.pendingCount),
           title: `${comp.pendingCount} 个待处理`,
         });
-      } else if ((comp.runningCount || 0) > 0) {
-        badgeNode = makeEl(doc, 'span', {
-          class: 'computer-tab-badge is-running',
-          text: String(comp.runningCount),
-          title: `${comp.runningCount} 个运行中`,
-        });
       } else if ((comp.unreadCount || 0) > 0) {
         badgeNode = makeEl(doc, 'span', {
           class: 'computer-tab-badge is-unread',
           text: String(comp.unreadCount),
           title: `${comp.unreadCount} 个未读`,
+        });
+      } else if ((comp.runningCount || 0) > 0) {
+        badgeNode = makeEl(doc, 'span', {
+          class: 'computer-tab-badge is-running',
+          text: String(comp.runningCount),
+          title: `${comp.runningCount} 个运行中`,
         });
       }
 
@@ -815,14 +815,14 @@ export function mountComputerSwitcher({
       }
 
       const badges = [];
-      if (comp.runningCount > 0) {
-        badges.push(makeEl(doc, 'span', {class: 'computer-stat-chip is-running', text: `${comp.runningCount} 运行`}));
-      }
       if (comp.pendingCount > 0) {
         badges.push(makeEl(doc, 'span', {class: 'computer-stat-chip is-pending', text: `${comp.pendingCount} 待处理`}));
       }
       if (comp.unreadCount > 0) {
         badges.push(makeEl(doc, 'span', {class: 'computer-stat-chip is-unread', text: `${comp.unreadCount} 未读`}));
+      }
+      if (comp.runningCount > 0) {
+        badges.push(makeEl(doc, 'span', {class: 'computer-stat-chip is-running', text: `${comp.runningCount} 运行`}));
       }
 
       const sublineParts = [];

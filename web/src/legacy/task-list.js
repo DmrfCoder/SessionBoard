@@ -437,11 +437,10 @@ function setTaskSearch(query){
 
 function setStatusFilter(next){
   cancelRowTitleEdit(false);
-  const valid=['all','running','pending','unread','archived'];
-  const chosen=valid.includes(next)?next:'all';
+  const chosen=statusFilters.includes(next)?next:'all';
   statusFilter=chosen;
   showArchived=chosen==='archived';
-  try{localStorage.setItem(showArchivedKey,String(showArchived))}catch(e){}
+  persistStatusFilter();
   listSignature='';
   renderList()
 }
@@ -489,7 +488,7 @@ function listRow(task,{inRecentFinished=false}={}){
   const canMarkRead=task.unread||inRecentFinished;
   const readTitle=canMarkRead?(inRecentFinished
     ?uiText('sidebar.markRecentFinishedReadTitle','标为已读并从「刚完成」移除')
-    :uiText('sidebar.markReadTitle','不打开会话，直接标为已读')):'';
+    :uiText('sidebar.markReadTitle','标为已读并从未读区域移出')):'';
   const onRead=event=>{
     event.preventDefault();
     event.stopPropagation();
@@ -995,12 +994,24 @@ function groupedListRows(shown,recentFinished){
 }
 
 const showArchivedKey='codex-session-board-show-archived';
+const statusFilterKey='codex-session-board-status-filter';
+const statusFilters=['all','running','pending','unread','archived'];
 let showArchived=false,hostFilter='all',statusFilter='all',taskSearchQuery='';
 
 try{
-  showArchived=localStorage.getItem(showArchivedKey)==='true';
-  if(showArchived)statusFilter='archived'
+  const saved=localStorage.getItem(statusFilterKey);
+  statusFilter=statusFilters.includes(saved)?saved:localStorage.getItem(showArchivedKey)==='true'?'archived':'all';
+  showArchived=statusFilter==='archived'
 }catch(e){}
+let persistedStatusFilter=statusFilter;
+
+function persistStatusFilter(){
+  persistedStatusFilter=statusFilter;
+  try{
+    localStorage.setItem(statusFilterKey,statusFilter);
+    localStorage.setItem(showArchivedKey,String(showArchived))
+  }catch(e){}
+}
 
 function ordinaryListTasks(){
   return tasks.filter(task=>task&&task.is_repo_integrator!==true)
@@ -1751,6 +1762,9 @@ function emptyListNode(hasOrdinaryTasks){
 }
 
 function renderList(restoring=false,force=false){
+  list.classList?.toggle?.('is-unread-filter',statusFilter==='unread');
+  // A device switch can restore the filter directly from that device's snapshot.
+  if(statusFilter!==persistedStatusFilter)persistStatusFilter();
   if(typeof renderDraftDock==='function')renderDraftDock();
   renderIntegratorDock();
   syncContentSearch();

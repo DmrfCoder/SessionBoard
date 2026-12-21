@@ -985,6 +985,10 @@ class Board(ThreadingHTTPServer):
         except Exception as exc:
             print('Worktree queue recovery failed: ' + str(exc)[:200], file=__import__('sys').stderr)
         try:
+            reconcile_active_watch_unread(self)
+        except Exception as exc:
+            print('Watch unread recovery failed: ' + str(exc)[:200], file=__import__('sys').stderr)
+        try:
             dispatch_idle_worktree_gc(self, force=True)
         except Exception as exc:
             print('Worktree idle cleanup failed: ' + str(exc)[:200], file=__import__('sys').stderr)
@@ -1559,7 +1563,7 @@ class Board(ThreadingHTTPServer):
             self.read_markers[session_id] = max(self.read_markers.get(session_id, 0), seen_at)
             current = self.sessions.get(session_id)
             # A newly arrived reply must survive a read of the previous turn.
-            cleared = bool(current is task and task.get('app_unread') and task.get('provider') != 'codex'
+            cleared = bool(current is task and task.get('app_unread')
                            and _read_activity(task) == activity)
             if cleared:
                 task['app_unread'] = False
@@ -1731,9 +1735,7 @@ class Board(ThreadingHTTPServer):
                             and watch_handoff_suppressed(current, watch_armed_at=watch_armed_at)
                         )
                         current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=when, completed_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
-                        if waiting_for_watch:
-                            current['app_unread'] = False
-                        elif waiting_for_deploy or is_deploy_report:
+                        if waiting_for_deploy or is_deploy_report:
                             current['app_unread'] = is_deploy_report and event == 'task_complete'
                         elif event == 'task_complete' and was_running:
                             current['app_unread'] = True
@@ -1849,8 +1851,8 @@ class Board(ThreadingHTTPServer):
                             and (state.get('submitted_at') or 0) <= task['completed_at']):
                         task.update(updated_at=now, completed_at=now, last_activity_at=now, last_event='browser_followup')
                     task.update(observed_by_board=True, status_pending=False, status='completed')
-                    if not repeated_completion or waiting_for_deploy or waiting_for_watch:
-                        task['app_unread'] = completed and not waiting_for_deploy and not waiting_for_watch
+                    if not repeated_completion or waiting_for_deploy:
+                        task['app_unread'] = completed and not waiting_for_deploy
                     expired_archive = _clear_expired_archive_locked(self, session_id, task)
                     if isinstance(started, (int, float)):
                         task['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
@@ -2658,6 +2660,40 @@ class Board(ThreadingHTTPServer):
         except Exception:
             pass
         super().server_close()
+
+
+def reconcile_active_watch_unread(board):
+    """Restore completed replies hidden by the former watch unread suppression."""
+    from tatai.core import teams
+    from tatai.web.handlers import worktree
+
+    active_watch_armed = schedule_store.active_watch_armed_times()
+    if not active_watch_armed:
+        return
+    team_summaries = teams.all_team_summaries()
+    deploy_records = worktree.deployment_records(board)
+    deploy_waiting_sids = {
+        sid for sid in active_watch_armed if sid in deploy_records
+        and worktree.handoff_completion_suppressed(board, sid, record=deploy_records[sid])
+    }
+
+    changed = False
+    with board.lock:
+        for sid, armed_at in active_watch_armed.items():
+            task = board.sessions.get(sid)
+            if (not task or task.get('status') != 'completed' or task.get('app_unread')
+                    or task.get('last_event') in {'turn_aborted', 'board_stopped', 'stopped_by_board'}
+                    or sid in deploy_waiting_sids
+                    or task.get('handoff_report_pending') or task.get('worktree_deploy_running')):
+                continue
+            last_activity = task.get('last_activity_at') or task.get('updated_at') or 0
+            team_pub = (team_summaries.get(sid) or {}).get('public')
+            if (last_activity > board.read_markers.get(sid, 0)
+                    and worktree.watch_handoff_suppressed(task, watch_armed_at=armed_at, team=team_pub)):
+                task['app_unread'] = True
+                changed = True
+    if changed:
+        persist_observed(board)
 
 
 def _settle_worktree_deploy_report(board, sid, followup, *, completed):

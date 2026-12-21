@@ -77,15 +77,22 @@
 .mark-read:hover{background:var(--blue-50);border-color:#BFDBFE;color:var(--status-run)}
 .row-rename:hover,.row-archive:hover{background:var(--bg-muted);color:var(--text-primary);border-color:var(--border-strong)}
 
+#list.is-unread-filter .task .row-actions:has(.mark-read),
 .recent-finished-group .task .row-actions{
   position:static;transform:none;display:inline-flex;order:6;flex:none;margin-left:auto;padding:0;background:none
 }
-.recent-finished-group .mark-read{min-height:24px;white-space:nowrap}
+#list.is-unread-filter .mark-read,.recent-finished-group .mark-read{min-height:24px;white-space:nowrap}
+#list.is-unread-filter .task:not(:hover):not(:focus-within) .row-actions:has(.mark-read)>:not(.mark-read){display:none}
+@media(min-width:761px){
+  #list.is-unread-filter .task:is(:hover,:focus-within) .task-bottom>.row-actions:has(.mark-read){position:absolute;right:0;top:50%;transform:translateY(-50%);padding:1px 0 1px 16px;background:linear-gradient(90deg,transparent 0%,var(--bg-hover) 24%,var(--bg-hover) 100%)}
+  #list.is-unread-filter .task.selected:is(:hover,:focus-within) .task-bottom>.row-actions:has(.mark-read){background:linear-gradient(90deg,transparent 0%,var(--bg-selected) 24%,var(--bg-selected) 100%)}
+}
 @media(max-width:760px){
+  #list.is-unread-filter .task .row-actions:has(.mark-read),#list.is-unread-filter .mark-read,
   .recent-finished-group .task .row-actions,.recent-finished-group .mark-read{display:inline-flex!important;align-items:center}
 }
 @media(max-width:760px),(pointer:coarse){
-  .recent-finished-group .mark-read{min-width:44px;min-height:36px;justify-content:center;font-size:12px}
+  #list.is-unread-filter .mark-read,.recent-finished-group .mark-read{min-width:44px;min-height:36px;justify-content:center;font-size:12px}
 }
 
 .task.is-row-editing{cursor:default;background:var(--bg-surface);border-color:var(--border-strong);box-shadow:0 2px 8px rgba(15,23,42,.08);gap:6px;padding:8px 10px}

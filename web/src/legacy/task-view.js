@@ -284,6 +284,13 @@ function supportsAutoDeployToggle(task){
 
 function showTask(){
   const task=tasks.find(x=>x.session_id===selected);
+  const guest=typeof isShareGuest==='function'&&isShareGuest();
+  const markReadBtn=$('mark-read-task');
+  if(markReadBtn){
+    markReadBtn.hidden=guest||!task?.unread;
+    markReadBtn.disabled=!!task&&typeof readingIds!=='undefined'&&readingIds.has(readScope()+task.session_id);
+    markReadBtn.setAttribute('aria-busy',String(markReadBtn.disabled))
+  }
   if(typeof Tatai!=='undefined'){
     Tatai.schedules?.syncSessionButton(draft?null:task);
     Tatai.schedules?.syncSessionWatches?.(draft?null:task,typeof refresh==='function'?refresh:undefined)
@@ -309,7 +316,6 @@ function showTask(){
   if(typeof renderTeamFlowBar==='function')renderTeamFlowBar(task);
   const cleanTitle=typeof cleanTaskTitle==='function'?cleanTaskTitle(task):(task?.title||'正在读取任务…');
   const fullTitle=(task?.project_name?task.project_name+' · ':'')+(task?cleanTitle:'正在读取任务…');
-  const guest=typeof isShareGuest==='function'&&isShareGuest();
   $('detail-title').textContent=fullTitle;
   $('detail-title').title=(task&&!guest)?fullTitle+'（'+uiText('detail.renameDblClickTitle','双击重命名会话')+'）':'';
   if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setPageTitle==='function'){

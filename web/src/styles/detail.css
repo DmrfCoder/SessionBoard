@@ -51,6 +51,11 @@
 .status.running.stalled{display:inline-flex;align-items:center;padding:0.5px 6px;border-radius:5px;background:#FFFBEB;border:1px solid #FDE68A;color:#B45309;font-size:11px;font-weight:650;line-height:1.35}
 .detail-actions{display:flex;align-items:center;gap:5px;flex:none}
 .pill-toggle{height:28px;padding:0 9.5px;border-radius:7.5px;border:1px solid var(--border-subtle);background:var(--bg-surface);color:var(--text-secondary);font-size:12px;font-weight:560;display:inline-flex;align-items:center;justify-content:center;gap:4px;cursor:pointer;white-space:nowrap;box-shadow:0 1px 1px rgba(15,23,42,.02);transition:background .12s ease,border-color .12s ease,color .12s ease,transform .1s ease}
+.pill-toggle.detail-mark-read{flex:none;white-space:nowrap;display:inline-flex;align-items:center;gap:4px;border-radius:999px;border-color:#BBF7D0;background:#F0FDF4;color:#166534}
+.pill-toggle.detail-mark-read svg{width:15px;height:15px;flex:none}
+.pill-toggle.detail-mark-read:hover:not(:disabled){border-color:#86EFAC;background:#DCFCE7}
+.pill-toggle.detail-mark-read:disabled{opacity:.6;cursor:default;transform:none}
+.detail-mark-read[hidden]{display:none!important}
 .pill-toggle.icon-action{position:relative;width:28px;height:28px;padding:0;gap:0}
 .pill-toggle.icon-action svg,.icon-more svg{width:15px;height:15px;display:block;flex:none;pointer-events:none}
 .pill-toggle.icon-action .action-badge{position:absolute;top:-4px;right:-4px;min-width:14px;height:14px;padding:0 3.5px;border-radius:999px;background:var(--accent-ink);color:#fff;font-size:9.5px;font-weight:750;line-height:14px;text-align:center;box-shadow:0 0 0 1.5px var(--bg-surface)}

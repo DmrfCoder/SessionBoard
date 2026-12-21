@@ -209,7 +209,6 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false}={}){
       ]);
       if(staleComputer())return;
       showSync();
-      if(typeof maybeMarkSelectedRead==='function')maybeMarkSelectedRead(false);
     }
     if(!staleComputer()&&!paused())void prefetchConversations(completedChanges);
   }catch(e){

@@ -446,7 +446,6 @@ def sync_antigravity_sessions(board, gemini_home=None):
 
     sidecar_idle_completions = []
     dispatch_queued = []
-    view_markers = []
 
     if sessions:
         from tatai.core import teams, worktree_integrator
@@ -558,12 +557,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     if tail_path else False
                 )
 
-        from tatai.core import schedule_store
         from tatai.web.handlers import worktree
-        try:
-            active_watch_armed = schedule_store.active_watch_armed_times()
-        except Exception:
-            active_watch_armed = {}
         try:
             deploy_records = worktree.deployment_records(board)
             deploy_waiting_sids = {
@@ -576,7 +570,6 @@ def sync_antigravity_sessions(board, gemini_home=None):
             tracked_phantoms = getattr(board, '_agy_phantom_launch_sids', None)
             for item, native_id, sid in registered:
                 cwd = item.get('cwd')
-                view_at = item.get('last_view_at')
                 root_sid, is_team_worker = precomputed_meta[sid]
                 if sid in board.excluded_sessions:
                     continue
@@ -604,7 +597,6 @@ def sync_antigravity_sessions(board, gemini_home=None):
                         changed = True
                     archive_candidates.append((native_id, False))
                     continue
-                read_markers = getattr(board, 'read_markers', None)
                 activity_at = item.get('activity_at', item.get('updated_at'))
                 if item.get('transcript_path'):
                     board.antigravity_transcripts[sid] = Path(item['transcript_path'])
@@ -646,8 +638,6 @@ def sync_antigravity_sessions(board, gemini_home=None):
                             changed = True
                         if root_task.get('status') == 'running' and _sync_subagent_fields(root_task, item):
                             changed = True
-                        if isinstance(view_at, (int, float)) and view_at > (read_markers.get(root_sid, 0) if isinstance(read_markers, dict) else 0):
-                            view_markers.append((root_sid, view_at))
                     continue
                 waits = antigravity_waits(board)
                 question_in_flight = inflight.get(sid) is not None
@@ -705,12 +695,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     board.sessions[sid] = row
                     if isinstance(tracked_phantoms, set) and row.get('launch_id') and not row.get('last_event') and not row.get('is_team_root'):
                         tracked_phantoms.add(sid)
-                    if isinstance(view_at, (int, float)) and view_at > (read_markers.get(sid, 0) if isinstance(read_markers, dict) else 0):
-                        view_markers.append((sid, view_at))
                     changed = True
                     continue
-                if isinstance(view_at, (int, float)) and view_at > (read_markers.get(sid, 0) if isinstance(read_markers, dict) else 0):
-                    view_markers.append((sid, view_at))
                 if apply_session_origin(current, transcript_path=item.get('transcript_path'), app_dir=item.get('app_dir')):
                     changed = True
                 summary_title = item.get('annotation_title') or item.get('summary_title')
@@ -920,9 +906,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                                 if sidecar_running:
                                     sidecar_idle_completions.append((sid, native_id, item.get('transcript_path'), fstate.get('confirmation_stage')))
                             else:
-                                waiting_non_terminal = sid in deploy_waiting_sids or worktree.watch_handoff_suppressed(
-                                    current, watch_armed_at=active_watch_armed.get(sid),
-                                )
+                                waiting_non_terminal = sid in deploy_waiting_sids
                                 started = current.pop('turn_started_at', None)
                                 if isinstance(started, (int, float)) and started > (current.get('prompt_at') or 0):
                                     current['prompt_at'] = started
@@ -1088,20 +1072,6 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 elif row.get('last_event') and str(row.get('launch_id') or '').lower() not in unsettled_lids:
                     phantom_candidates.discard(psid)
 
-    if view_markers:
-        advance = getattr(board, 'advance_read_marker', None)
-        if callable(advance):
-            for target_sid, view_at in view_markers:
-                if advance(target_sid, view_at):
-                    changed = True
-        else:
-            with board.lock:
-                rm = getattr(board, 'read_markers', None)
-                if isinstance(rm, dict):
-                    for target_sid, view_at in view_markers:
-                        if view_at > rm.get(target_sid, 0):
-                            rm[target_sid] = float(view_at)
-                            changed = True
     for sid, native_id, tpath, stage in sidecar_idle_completions:
         if stage == 'restating' and (pending_board_request(sid) or {}).get('phase') == 'restating':
             restatement = _latest_antigravity_assistant_text(board, sid, native_id=native_id, transcript_hint=tpath)
