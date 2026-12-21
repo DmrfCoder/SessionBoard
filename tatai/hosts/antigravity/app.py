@@ -815,6 +815,11 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id, *, authoritative=Fal
         board.sessions[sid] = session_row
         antigravity_stops(board).pop(sid, None)
         if sid not in board.followups:
+            recovered = bool(info.get('worktree_recovered'))
+            submitted_at = (
+                existing.get('created_at') or info.get('created_at') or now
+                if recovered else now
+            )
             board.followups[sid] = {
                 'provider': 'antigravity',
                 'transport': 'app_sidecar',
@@ -822,10 +827,11 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id, *, authoritative=Fal
                 'error': None,
                 'approval': None,
                 'updated_at': now,
-                'submitted_at': now,
+                'submitted_at': submitted_at,
                 'client_request_id': launch_req_id,
                 'original_prompt': prompt,
                 **({'internal_team_step': True} if info.get('is_team_worker') else {}),
+                **({'restart_resumed': True} if recovered else {}),
             }
         if stale_tentative_sid:
             mark_deleted = getattr(board, 'mark_observed_deleted', None)

@@ -1392,6 +1392,26 @@ def _with_deploy_script_fallback_context(request, failure):
     return {**(request or {}), 'prompt': base_prompt + block}
 
 
+def _mark_script_deploy_started(store, root, batch_id, *, pid, rel_script):
+    """Persist script deploy execution metadata so a self-restarted Tower can reattach."""
+    if not hasattr(store, '_write'):
+        return
+    with store._write() as conn:
+        row = _read_integrator(store, conn, root)
+        current = _active_batch(row) if row else None
+        if not current or current['batch_id'] != batch_id or current.get('run_session_id'):
+            return
+        updated = {
+            **current,
+            'state': 'started',
+            'started_at': current.get('started_at') or time.time(),
+            'deploy_mode': 'script',
+            'deploy_script_pid': pid,
+            'message': f'正在执行项目部署脚本（{rel_script}）',
+        }
+        _save_batch(store, conn, row, updated)
+
+
 def _run_project_deploy_script(board, root, batch, script_path, *, allow_fallback=True):
     """Execute a project's deterministic deploy script directly without invoking an LLM."""
     store = _store(board)
@@ -1424,6 +1444,7 @@ def _run_project_deploy_script(board, root, batch, script_path, *, allow_fallbac
             errors='replace',
             start_new_session=True,
         )
+        _mark_script_deploy_started(store, root, batch_id, pid=proc.pid, rel_script=rel_script)
         chunks = []
 
         def _drain():
@@ -1805,6 +1826,22 @@ def _team_restart_resuming(sid):
     return state.get('status') == 'running' or _active_service_restart_checkpoint(state)
 
 
+def _is_script_restart_reattachable(board, root, batch):
+    if batch.get('run_session_id') or _is_troubleshoot(batch):
+        return False
+    if batch.get('state') not in {'queued', 'started'}:
+        return False
+    if not _is_tower_self_repo(root) or _resolve_project_deploy_script(root) is None:
+        return False
+    receipt = _local_install_receipt_for_batch(board, root, batch) or {}
+    script_pid = batch.get('deploy_script_pid')
+    return (
+        receipt.get('status') == 'ok'
+        or _install_receipt_pid_alive(receipt)
+        or (batch.get('deploy_mode') == 'script' and _pid_alive(script_pid))
+    )
+
+
 def _can_reattach_on_restart(board, root, batch, task):
     from tatai.web.handlers import worktree as handlers
 
@@ -1826,7 +1863,10 @@ def _renew_or_reacquire_deploy_lease(store, root, batch):
     with store._write() as conn:
         row = _read_integrator(store, conn, root)
         current = _active_batch(row) if row else None
-        if (not current or current['batch_id'] != batch['batch_id'] or current['state'] != 'started'
+        script_active = bool(current and not current.get('run_session_id') and not _is_troubleshoot(current))
+        allowed_states = {'queued', 'started'} if script_active else {'started'}
+        if (not current or current['batch_id'] != batch['batch_id']
+                or current['state'] not in allowed_states
                 or current['lease_acquired_at'] != batch['lease_acquired_at']):
             return False
         now = time.time()
@@ -1943,10 +1983,19 @@ def _settle_batch(board, row, batch):
             followup = board.followups.get(sid) or {}
             submitted = followup.get('submitted_at')
             restart_resumed = followup.get('restart_resumed')
+            client_req_id = followup.get('client_request_id')
             restart_recovered = (_runtime(board).get(batch_id) or {}).get('restart_recovered')
             last_event = (board.sessions.get(sid) or {}).get('last_event')
         initial_submit = batch.get('deploy_submitted_at')
-        changed_turn = not restart_resumed and initial_submit and submitted and initial_submit != submitted
+        launch_id = batch.get('launch_id')
+        launch_req_id = f"launch_{launch_id.replace('-', '')}" if isinstance(launch_id, str) and launch_id else None
+        same_recovered_launch = bool(
+            restart_recovered and launch_req_id and client_req_id == launch_req_id
+        )
+        changed_turn = (
+            not restart_resumed and not same_recovered_launch
+            and initial_submit and submitted and initial_submit != submitted
+        )
         if (handlers._deploy_turn_state(board, sid) != 'completed' or changed_turn
                 or not store.renew_repo_lease(root, **_lease_keys(batch), lease_ttl=_LEASE_TTL)):
             raise worktree.WorktreeError('部署会话或租约已变化，请核对验收状态')
@@ -2352,6 +2401,28 @@ def flush_pending_post_deploy_continuations(board, *, batch_id=None):
         _publish_callback_change(board, notice_written=notice_written)
 
 
+def _settle_script_restart_batch(board, row, batch, receipt):
+    store = _store(board)
+    root, batch_id = row['repo_root'], batch['batch_id']
+    try:
+        if not store.renew_repo_lease(root, **_lease_keys(batch), lease_ttl=_LEASE_TTL):
+            raise worktree.WorktreeError('部署会话或租约已变化，请核对验收状态')
+        version = receipt.get('version') or 'unknown'
+        summary = (
+            f'已通过项目部署脚本完成第 {batch.get("batch_seq")} 批主干部署并重启生效'
+            f'（version={version}，0 模型调用）。'
+        )
+        _finalize_verified_deploy(board, store, root, batch, sid=None, final_answer=summary)
+    except Exception as exc:
+        _LOG.warning('Cannot settle restarted script Worktree batch %s: %s',
+                     batch_id, worktree.sanitize_error_detail(exc, max_chars=300))
+        _finish(board, root, batch_id, error=str(exc) or '主干部署未通过验收')
+    finally:
+        with board.lock:
+            if runtime := _runtime(board).get(batch_id):
+                runtime['committing'] = False
+
+
 def reconcile_deployments(board, *, restarting=False):
     """Renew running leases and close completed, stopped or lost batches."""
     from tatai.core import teams
@@ -2359,6 +2430,7 @@ def reconcile_deployments(board, *, restarting=False):
 
     store = _store(board)
     pending = []
+    script_pending = []
     with _deployment_dispatch_lock(board):
         for row in store.list_repo_integrators(status='deploying'):
             batch = _active_batch(row)
@@ -2371,6 +2443,15 @@ def reconcile_deployments(board, *, restarting=False):
                 task = dict(board.sessions.get(sid) or {})
                 followup = dict((getattr(board, 'followups', {}) or {}).get(sid) or {})
             if not runtime:
+                if (restarting and _is_script_restart_reattachable(board, root, batch)
+                        and _renew_or_reacquire_deploy_lease(store, root, batch)):
+                    with board.lock:
+                        _runtime(board)[batch_id] = {
+                            'committing': False, 'launching': False, 'syncing': False,
+                            'restart_recovered': True, 'script_restart_recovered': True,
+                            'reattached_at': time.monotonic(),
+                        }
+                    continue
                 if (restarting and _can_reattach_on_restart(board, root, batch, task)
                         and _renew_or_reacquire_deploy_lease(store, root, batch)):
                     with board.lock:
@@ -2388,6 +2469,29 @@ def reconcile_deployments(board, *, restarting=False):
                 continue
             if (runtime['committing'] or runtime.get('syncing') or runtime.get('stopping')
                     or runtime.get('check_after', 0) > time.monotonic()):
+                continue
+            if runtime.get('script_restart_recovered'):
+                receipt = _local_install_receipt_for_batch(board, root, batch) or {}
+                script_pid = batch.get('deploy_script_pid')
+                script_alive = bool(script_pid and _pid_alive(script_pid))
+                install_alive = _install_receipt_pid_alive(receipt)
+                installer_alive = bool(receipt.get('pid') and _pid_alive(receipt.get('pid')))
+                if (receipt.get('status') == 'ok' and not script_alive
+                        and (not installer_alive or time.monotonic() - runtime['reattached_at'] > 15.0)):
+                    with board.lock:
+                        current = _runtime(board).get(batch_id)
+                        if not current or current.get('stopping') or current['committing']:
+                            continue
+                        current['committing'] = True
+                    script_pending.append((row, batch, receipt))
+                    continue
+                if receipt.get('status') in {'blocked', 'failed'} and not script_alive and not install_alive:
+                    _finish(board, root, batch_id,
+                            error=receipt.get('error') or '项目部署脚本在重启后未完成安装，请核对后重试')
+                    continue
+                if (time.monotonic() - runtime['reattached_at'] > _RESTART_REATTACH_TIMEOUT
+                        and not script_alive and not install_alive):
+                    _finish(board, root, batch_id, error=_RESTART_LOST_MESSAGE, restart_lost=True)
                 continue
             if runtime.get('restart_recovered') and (not task or task.get('status_pending')):
                 if time.monotonic() - runtime['reattached_at'] > _RESTART_REATTACH_TIMEOUT:
@@ -2438,6 +2542,15 @@ def reconcile_deployments(board, *, restarting=False):
     for row, batch in pending:
         worker = threading.Thread(
             target=_settle_batch, args=(board, row, batch),
+            name=f'worktree-post-deploy-{batch["batch_id"][:8]}', daemon=True,
+        )
+        try:
+            worker.start()
+        except RuntimeError:
+            _finish(board, row['repo_root'], batch['batch_id'], error='无法启动部署后验收')
+    for row, batch, receipt in script_pending:
+        worker = threading.Thread(
+            target=_settle_script_restart_batch, args=(board, row, batch, receipt),
             name=f'worktree-post-deploy-{batch["batch_id"][:8]}', daemon=True,
         )
         try:
