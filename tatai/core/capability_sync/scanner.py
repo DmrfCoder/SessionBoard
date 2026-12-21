@@ -1,5 +1,6 @@
 """Read-only inventory and publication checks for Capability Sync."""
 
+from collections import OrderedDict
 from contextlib import closing, contextmanager
 import hashlib
 import json
@@ -8,9 +9,10 @@ from pathlib import Path
 import re
 import shutil
 import stat
+from threading import Lock
 
 from .models import HOST_SKILL_DIRS, SCOPES, capability_sync_root
-from .plugins_cli_rules import _NATIVE_MANIFESTS, _PLUGIN_DIRS, _PROTECTED
+from .plugins_cli_rules import _NATIVE_MANIFESTS, _PLUGIN_DIRS, _PROTECTED, _directory, _plugin_hosts
 
 
 _IGNORED_NAMES = frozenset({'.git', '__pycache__', '.DS_Store', 'node_modules'})
@@ -18,6 +20,31 @@ _MAX_FILE_BYTES = 10 * 1024 * 1024
 _TEXT_PROBE_BYTES = 8192
 _MAX_FRONTMATTER_BYTES = 64 * 1024
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_DESCRIPTION_CACHE = OrderedDict()
+_DESCRIPTION_LOCK = Lock()
+_CLI_DESCRIPTIONS = {
+    'git': '管理代码版本和分支，记录与同步变更。',
+    'gh': '在命令行管理 GitHub 仓库、议题和拉取请求。',
+    'brew': '在 macOS 上安装和更新开发工具。',
+    'node': '运行 JavaScript 程序和构建脚本。',
+    'npm': '安装 JavaScript 依赖并运行项目脚本。',
+    'python3': '运行 Python 程序和自动化脚本。',
+    'codex': '在命令行使用 Codex 阅读代码、修改项目和运行测试。',
+    'claude': '在命令行使用 Claude Code 协助开发。',
+    'agy': '从命令行启动 Antigravity 编程任务。',
+    'bytedcli': '在命令行访问字节内部研发工具和服务。',
+    'bits-cli': '在命令行管理 Bits 研发任务与流水线。',
+    'lark-cli': '在命令行操作飞书文档、消息和日历等服务。',
+    'uggt': '访问增长团队的移动端分析与验证平台。',
+    'inf-cli': '在命令行访问内部基础设施服务。',
+    'slardar-app-cli': '查询应用监控指标和异常信息。',
+}
+_CLI_MANAGER_DESCRIPTIONS = {
+    'brew': '通过 Homebrew 管理的命令行工具。',
+    'npm_global': '通过 npm 全局安装的命令行工具。',
+    'bytedcli_dep': '由 bytedcli 管理的内部命令行工具。',
+    'bundled_script': '随能力包同步的命令行脚本。',
+}
 
 _PEM = re.compile(r'-----BEGIN (?:[A-Z0-9][A-Z0-9 -]* )?PRIVATE KEY(?: BLOCK)?-----', re.IGNORECASE)
 _STRONG_CREDENTIAL = re.compile(
@@ -660,6 +687,132 @@ def scan_duplicate_skills(home: Path, *, data_dir: Path | None = None,
     return groups
 
 
+def _description_bytes(path: Path) -> bytes:
+    with _directory(path.parent) as directory, _open_regular(path, directory) as (stream, info):
+        key = (path, info.st_mtime_ns, info.st_size)
+        with _DESCRIPTION_LOCK:
+            cached = _DESCRIPTION_CACHE.get(key)
+            if cached is not None:
+                _DESCRIPTION_CACHE.move_to_end(key)
+                return cached
+        content = stream.read(_TEXT_PROBE_BYTES)
+    with _DESCRIPTION_LOCK:
+        _DESCRIPTION_CACHE[key] = content
+        if len(_DESCRIPTION_CACHE) > 512:
+            _DESCRIPTION_CACHE.popitem(last=False)
+    return content
+
+
+def _description_manifest(path: Path) -> dict:
+    try:
+        result = json.loads(_description_bytes(path))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return result if isinstance(result, dict) else {}
+
+
+def _skill_description(text: str) -> str:
+    lines = text.splitlines()
+    if lines and lines[0].strip() == '---':
+        end = next((i for i, line in enumerate(lines[1:], 1) if line.rstrip() in ('---', '...')), None)
+        if end is None:
+            return ''
+        for index, line in enumerate(lines[1:end], 1):
+            match = re.fullmatch(r'description:\s*(.*)', line)
+            if not match:
+                continue
+            value = match[1].strip()
+            continuation = []
+            for tail in lines[index + 1:end]:
+                if tail and not tail[0].isspace():
+                    break
+                continuation.append(tail.strip())
+            parts = continuation if re.fullmatch(r'[|>][+-]?', value) else [value, *continuation]
+            value = ' '.join(parts).strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                if value.startswith('"'):
+                    try:
+                        return json.loads(value)
+                    except ValueError:
+                        pass
+                return value[1:-1].replace("''", "'")
+            if value:
+                return value
+            break
+        lines = lines[end + 1:]
+    fenced = False
+    paragraph = []
+    for line in lines:
+        line = line.strip()
+        if line.startswith(('\x60\x60\x60', '~~~')):
+            fenced = not fenced
+        if fenced or not line or re.match(r'^(?:[#>]|[*+-]\s|[0-9]+[.)]\s|\x60\x60\x60|~~~)', line):
+            if paragraph:
+                break
+            continue
+        paragraph.append(line)
+    return ' '.join(paragraph)
+
+
+def _plain_description(value) -> str:
+    if not isinstance(value, str):
+        return ''
+    value = re.sub(r'!?\[([^\]]*)\]\([^)]+\)', r'\1', value)
+    value = re.sub(r'</?[A-Za-z][^>]*>', '', value)
+    value = re.sub(r'(?<!\w)(?:\*\*?|__?)|\x60+|(?:\*\*?|__?)(?!\w)', '', value)
+    return ' '.join(value.split())
+
+
+def _description_limit(value: str, maximum: int) -> str:
+    if len(value) <= maximum:
+        return value
+    end = max(value.rfind(char, 0, maximum - 1) for char in (' ', '，', '、', '；', ',', ';'))
+    return value[:end if end >= maximum // 2 else maximum - 1].rstrip() + '…'
+
+
+def describe_capability(kind: str, path: Path | None, *, name=None) -> dict:
+    """Read display text from bounded local manifests without following symlinks."""
+    name = name or (path.stem if path is not None else '')
+    title = ''
+    description = ''
+    if kind == 'skill' and path is not None:
+        try:
+            description = _skill_description(_description_bytes(path / 'SKILL.md').decode('utf-8-sig', 'replace'))
+        except (OSError, ValueError):
+            pass
+    elif kind == 'plugin' and path is not None:
+        for relative in ('plugin.json', '.claude-plugin/plugin.json', '.codex-plugin/plugin.json'):
+            manifest = _description_manifest(path / relative)
+            title = title or _plain_description(manifest.get('displayName') or manifest.get('title'))
+            description = description or _plain_description(manifest.get('description'))
+            if title and description:
+                break
+    elif kind == 'cli':
+        recipe = _description_manifest(path) if path is not None else {}
+        description = _plain_description(recipe.get('description')) or _CLI_DESCRIPTIONS.get(name, '')
+        manager = recipe.get('manager')
+        if not description:
+            description = _CLI_MANAGER_DESCRIPTIONS.get(manager if isinstance(manager, str) else '',
+                                                        '由能力包管理的自定义命令行工具。')
+    elif kind == 'rule':
+        description = '同步写入各 AI 宿主的通用全局协作规则。'
+    description = _plain_description(description)
+    summary = re.split(r'(?<=[。！？!?])\s*|(?<=\.)\s+|\s*(?:适用场景|触发词)[：:]|\s+(?:Use when|Triggers?:)\s*',
+                       description, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+    metadata = {'summary': _description_limit(summary or description, 110),
+                'description': _description_limit(description, 600)}
+    if title and title != name:
+        metadata['title'] = _description_limit(title, 110)
+    return metadata
+
+
+def describe_plugin_hosts(path: Path) -> list[str]:
+    try:
+        return list(_plugin_hosts(path, read_manifest=_description_bytes))
+    except (OSError, ValueError, RecursionError):
+        return []
+
+
 def scan_local_inventory(home: Path, *, data_dir: Path | None = None) -> dict:
     """Read local capabilities and group first-run suggestions for manual review."""
     home = home.resolve()
@@ -688,8 +841,13 @@ def scan_local_inventory(home: Path, *, data_dir: Path | None = None) -> dict:
     suggestions = {column: [] for column in ('upstream_cli', *SCOPES)}
     for group in (*skills_by_name.values(), *([item] for item in plugins + rules + clis)):
         column, reason = _suggestion(group)
+        first = group[0]
+        kind, name = first['kind'], first['name']
+        physical = next((Path(item['physical_path']) for item in group
+                         if not item.get('error') and item.get('physical_path')), None)
         suggestions[column].append({
-            'name': group[0]['name'], 'kind': group[0]['kind'], 'entries': group, 'reason': reason,
+            'name': name, 'kind': kind, 'entries': group, 'reason': reason,
+            **describe_capability(kind, physical, name=name),
         })
     return {
         'skills': skills, 'plugins': plugins, 'rules': rules, 'clis': clis,

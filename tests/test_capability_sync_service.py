@@ -441,6 +441,34 @@ class CapabilitySyncServiceTests(unittest.TestCase):
         self.assertFalse(peer['repos']['company']['available'])
         self.assertNotIn('company-example', repr(peer))
 
+    def test_assets_and_preview_describe_capabilities_without_describing_status(self):
+        self.skill(self.a, 'agents', 'demo', '---\ndescription: Review changes.\n---\n')
+        self.initialize(self.a, personal=['demo'])
+        self.skill(self.a, 'agents', 'local-demo', '# Local\n\nRead service logs.')
+        plugin = self.a._repo('personal') / 'plugins/sample/plugin.json'
+        plugin.parent.mkdir(parents=True)
+        plugin.write_text('{"name":"sample","displayName":"Sample","description":"Inspect logs."}')
+        local = self.a.home / '.gemini/config/plugins/sample'
+        local.mkdir(parents=True)
+        (local / 'plugin.json').write_text('{"name":"sample","description":"Local edits."}')
+        self.assertTrue(self.a.sync_now()['ok'])
+        with patch.object(scanner, 'describe_capability', side_effect=AssertionError('status read descriptions')):
+            status = self.a.get_status()
+        self.assertNotIn('description', status['inventory']['skills'][0])
+        assets = self.a.get_assets()
+        self.assertEqual(assets['inventory']['skills'][0]['summary'], 'Review changes.')
+        self.assertEqual(assets['quarantine'][0]['description'], 'Read service logs.')
+        row = assets['inventory']['plugins'][0]
+        self.assertEqual((row['status'], row['reason'], row['hosts'], row['title'], row['summary']),
+                         ('error', 'unmanaged_plugin', ['antigravity'], 'Sample', 'Inspect logs.'))
+        published = git_engine.fetch_device_statuses(self.a._repo('personal'), repo_url=str(self.remotes['personal']))
+        self.assertEqual(published[0]['plugins'], [{
+            'name': 'sample', 'scope': 'personal', 'status': 'error', 'reason': 'unmanaged_plugin',
+        }])
+        preview = self.a.init_preview()['suggestions']['personal']
+        self.assertEqual(next(row for row in preview if row['name'] == 'local-demo')['summary'],
+                         'Read service logs.')
+
     def test_snapshot_truncates_details_without_losing_counts(self):
         entries = {f'skills/测试-{index}-{"a" * 80}/SKILL.md': ('100644', '0' * 40)
                    for index in range(1500)}

@@ -205,13 +205,13 @@ def _replace_tree(source, target, *, source_hash, expected_hash):
             shutil.rmtree(staging)
 
 
-def _plugin_hosts(source):
+def _plugin_hosts(source, *, read_manifest=_read_file):
     documents = {'plugin.json': 'antigravity'}
     documents.update({path: host for host, path in _NATIVE_MANIFESTS.items() if path != 'plugin.json'})
     hosts = set()
     for relative, default in documents.items():
         try:
-            raw = _read_file(source / relative)
+            raw = read_manifest(source / relative)
         except FileNotFoundError:
             continue
         if raw is None:
@@ -333,9 +333,9 @@ def sync_host_plugins(repos_root, *, home=None, enabled_scopes=SCOPES, managed_l
         try:
             local_hash = None if _lstat(target) is None else _tree_hash(target)
             if owned is None:
-                if local_hash is not None:
+                if local_hash is not None and local_hash != remote_hash:
                     raise ValueError('unmanaged_plugin')
-                if direction == 'collect':
+                if local_hash is None and direction == 'collect':
                     continue
             elif (not _owned_plugin(owned, target, roots) or owned.get('scope') != scope
                   or owned.get('source') != str(source)):
@@ -363,9 +363,10 @@ def sync_host_plugins(repos_root, *, home=None, enabled_scopes=SCOPES, managed_l
                 'source': str(source), 'tree_hash': remote_hash,
             }
         except ValueError as exc:
-            report['conflicts'].append({'path': key, 'reason': exc.args[0] if type(exc) is ValueError else 'invalid_plugin'})
+            report['conflicts'].append({'scope': scope, 'name': source.name, 'path': key,
+                                        'reason': exc.args[0] if type(exc) is ValueError else 'invalid_plugin'})
         except (OSError, RuntimeError):
-            report['errors'].append({'path': key, 'reason': 'plugin_sync_failed'})
+            report['errors'].append({'scope': scope, 'name': source.name, 'path': key, 'reason': 'plugin_sync_failed'})
     if direction != 'collect':
         for key, entry in managed_links.items():
             target = Path(key)

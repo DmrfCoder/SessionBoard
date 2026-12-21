@@ -79,6 +79,20 @@ class CapabilityExtrasTests(unittest.TestCase):
         self.assertEqual((self.path() / 'README.md').read_text(), 'installed directly')
         self.assertEqual((self.path(name='system') / 'README.md').read_text(), 'built in')
 
+    def test_identical_unmanaged_installation_is_registered_without_replacement(self):
+        source = self.plugin()
+        for file in source.iterdir():
+            self.write(self.path() / file.name, file.read_bytes())
+        before = {file.name: (file.stat().st_ino, file.stat().st_mtime_ns, file.read_bytes())
+                  for file in self.path().iterdir()}
+        report = self.project(direction='collect')
+        self.assertEqual(report['managed_links'][str(self.path())]['source'], str(source))
+        self.assertEqual(report['conflicts'], [])
+        self.assertEqual(report['projected'], [])
+        self.assertEqual(report['collected'], [])
+        self.assertEqual({file.name: (file.stat().st_ino, file.stat().st_mtime_ns, file.read_bytes())
+                          for file in self.path().iterdir()}, before)
+
     def test_plugin_symlinks_are_validated_both_ways(self):
         source = self.plugin()
         link = source / 'relative'

@@ -70,7 +70,7 @@ def _git_error(result: subprocess.CompletedProcess, operation: str) -> GitError:
         return GitError("non_fast_forward", "The remote branch moved during publication.")
     if b"couldn't find remote ref" in output:
         return GitError("missing_branch", "The selected remote branch does not exist.")
-    return GitError("git_error", f"Git {operation} failed.")
+    return GitError("push_failed" if operation == "push" else "git_error", f"Git {operation} failed.")
 
 
 def _git(repo: Path, operation: str, *args: str, data: bytes | None = None,
@@ -618,7 +618,7 @@ def sync_repo(repo_dir: Path, *, repo_url: str, scope: str, sync_branch: str, ba
 
 
 def publish_device_status(repo_dir: Path, *, repo_url: str, device_id: str, payload: dict) -> dict:
-    """Replace the calling device's isolated status ref with a single root commit."""
+    """Publish the device snapshot, using a fast-forward when force-push is rejected."""
     try:
         ref = _status_ref(device_id)
         status = {**payload, "device_id": device_id}
@@ -628,8 +628,24 @@ def publish_device_status(repo_dir: Path, *, repo_url: str, device_id: str, payl
         with _locked_repo(repo_dir):
             oid = _output(repo_dir, "hash-object", "-w", "--stdin", data=content).strip()
             tree = _output(repo_dir, "mktree", data=b"100644 blob " + oid + b"\tstatus.json\n")
-            commit = _commit(repo_dir, tree.strip().decode("ascii"), None, "Tower device status")
-            _push(repo_dir, repo_url, commit, ref, status=True)
+            tree = tree.strip().decode("ascii")
+            commit = _commit(repo_dir, tree, None, "Tower device status")
+            try:
+                _push(repo_dir, repo_url, commit, ref, status=True)
+            except GitError as exc:
+                if exc.code not in {"branch_protected", "non_fast_forward", "push_failed"}:
+                    raise
+                if _output(repo_dir, "ls-remote", "--refs", "--", repo_url, ref).strip():
+                    tracking = _STATUS_TRACKING + device_id
+                    _git(repo_dir, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+                         "--", repo_url, f"+{ref}:{tracking}")
+                    parent = _oid(repo_dir, f"{tracking}^{{commit}}")
+                    if parent is None:
+                        raise GitError("invalid_status", "The device status ref does not point to a commit.")
+                    if _oid(repo_dir, f"{parent}^{{tree}}") == tree:
+                        return {"ok": True, "auth_error": False, "commit": parent}
+                    commit = _commit(repo_dir, tree, parent, "Tower device status")
+                _push(repo_dir, repo_url, commit, ref, status=False)
         return {"ok": True, "auth_error": False, "commit": commit}
     except (TypeError, ValueError):
         return GitError("invalid_status", "The device status must be a JSON object.").as_result()

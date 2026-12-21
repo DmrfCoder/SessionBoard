@@ -24,11 +24,10 @@ export function createCapabilitySyncTab({
         node('span', {text: '启用能力同步'})),
       ...SCOPES.map(scope => {
         const repo = status?.repos?.[scope];
-        const version = repo?.latest_version || repo?.version;
         return node('div', {className: 'cap-sync-item'},
           node('strong', {text: SCOPE_LABELS[scope]}),
           node('span', {text: !status ? '待加载' : visibleRepo(repo)
-            ? (typeof version === 'string' ? version.slice(0, 12) : '已接入') : UNAVAILABLE}));
+            ? `${repo.files_synced ? '已同步' : '已接入'}${[['skills_count', 'Skill'], ['plugins_count', '插件'], ['clis_count', 'CLI']].filter(([key]) => repo[key]).map(([key, label]) => ` · ${repo[key]} ${label}`).join('')}` : UNAVAILABLE}));
       }),
       node('p', {attrs: {role: 'status'}, text: message || (pending && !status ? '正在读取同步状态…' : '')}),
       !status && !pending && message ? node('button', {type: 'button',

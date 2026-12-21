@@ -804,12 +804,13 @@ class CapabilitySyncService:
             payload.update(host_reload_boundary={}, details_truncated=True)
             remaining = budget - len(json.dumps(payload, ensure_ascii=True))
         details = {folder: [] for folder in ('skills', 'plugins', 'clis')}
-        skill_issues = {row['name'] for row in stats.get('divergent_conflicts', [])}
-        skill_issues.update(row['asset'].removeprefix('skills/') for row in stats.get('scope_collisions', []))
-        plugin = state.get('plugins', {})
-        plugin_issues = {row.get('name') or Path(row.get('path', '')).name
-                         for row in (*plugin.get('conflicts', []), *plugin.get('errors', []))
-                         if row.get('scope', scope) == scope}
+        skill_issues = {
+            row['name']: row.get('reason', 'projection_conflict')
+            for row in stats.get('divergent_conflicts', [])
+            if (row.get('active_source') and Path(row['active_source']).is_relative_to(repo))
+            or (not row.get('active_source') and state.get('dedup_scopes') == [scope])
+        }
+        plugin_issues = self._plugin_issues(state, scope)
         for key in assets:
             folder, name = key.split('/', 1)
             if folder not in details:
@@ -823,7 +824,15 @@ class CapabilitySyncService:
                 issues = skill_issues if folder == 'skills' else plugin_issues
                 status = 'error' if key in conflicts or name in issues else (
                     'synced' if result.get('files_synced') else 'pending')
-            details[folder].append({'name': name, 'scope': scope, 'status': status})
+            row = {'name': name, 'scope': scope, 'status': status}
+            if status == 'error':
+                reason = self._issue_code(conflicts.get(key, {}), 'sync_conflict') if key in conflicts else None
+                if folder in ('skills', 'plugins'):
+                    reason = reason or self._issue_code({'reason': issues.get(name)}, 'projection_conflict')
+                elif folder == 'clis':
+                    reason = self._issue_code(health.get(name, {}), 'cli_error')
+                row['reason'] = reason
+            details[folder].append(row)
         for group in zip_longest(*details.values()):
             for folder, row in zip(details, group):
                 if row is None:
@@ -835,6 +844,22 @@ class CapabilitySyncService:
                 payload[folder].append(row)
                 remaining -= size
         return payload
+
+    @staticmethod
+    def _issue_code(row, fallback):
+        for key in ('reason', 'kind', 'error'):
+            value = row.get(key)
+            if isinstance(value, str) and re.fullmatch(r'[a-z][a-z0-9_]{0,47}', value):
+                return value
+        return fallback
+
+    def _plugin_issues(self, state, scope, *, include_unscoped=False):
+        plugin = state.get('plugins', {})
+        return {
+            row.get('name') or Path(row.get('path') or '').name: self._issue_code(row, 'plugin_sync_failed')
+            for row in (*plugin.get('conflicts', []), *plugin.get('errors', []))
+            if row.get('scope') == scope or (include_unscoped and not row.get('scope'))
+        }
 
     @staticmethod
     def _cli_summary(report):
@@ -877,6 +902,7 @@ class CapabilitySyncService:
         published = git_engine.publish_device_status(
             checkout, repo_url=repo['url'], device_id=device_id, payload=payload)
         if published['ok']:
+            repo_state.pop('status_publish_error', None)
             repo_state['devices'] = [row for row in repo_state['devices'] if row.get('device_id') != device_id]
             repo_state['devices'].append({**payload, 'device_id': device_id})
         else:
@@ -1060,7 +1086,27 @@ class CapabilitySyncService:
         return len(scanner.scan_duplicate_skills(self.home, data_dir=self.data_dir, include_hashes=False))
 
     def get_assets(self):
-        return deepcopy(self._read_snapshot()['assets'])
+        assets = deepcopy(self._read_snapshot()['assets'])
+        # Descriptions are only needed by the inventory view. Keep filesystem
+        # reads outside the shared snapshot lock and off the status endpoint.
+        for kind, folder in _KINDS.items():
+            for row in assets['inventory'][folder]:
+                path = self._repo(row['scope']) / row['asset']
+                row.update(scanner.describe_capability(kind, path, name=row['name']))
+                if kind == 'plugin':
+                    row['hosts'] = scanner.describe_plugin_hosts(path)
+        for row in assets['quarantine']:
+            name = row['name']
+            allowed = {root / name for root in self._host_roots().values()
+                       if isinstance(name, str) and Path(name).name == name}
+            for source in row.get('sources', []):
+                path = Path(source)
+                if path in allowed:
+                    metadata = scanner.describe_capability('skill', path, name=name)
+                    row.update(metadata)
+                    if metadata.get('description'):
+                        break
+        return assets
 
     def _get_assets(self, state, status, duplicate_count, *, disk_only):
         baseline = models.load_baseline(self.data_dir)
@@ -1072,6 +1118,8 @@ class CapabilitySyncService:
             if disk_only or not repo.get('available'):
                 continue
             cli = self._cli_entries(state, scope)
+            plugin_issues = self._plugin_issues(state, scope, include_unscoped=all(
+                other.get('available') for other in status.values()))
             for key in self._assets(scope):
                 folder, name = key.split('/')
                 row = {'scope': scope, 'name': name, 'asset': key,
@@ -1080,6 +1128,13 @@ class CapabilitySyncService:
                     row['name'] = name.removesuffix('.json')
                     health = cli.get(row['name'], {})
                     row.update({field: health.get(field) for field in _CLI_FIELDS})
+                elif folder == 'plugins':
+                    issue = plugin_issues.get(name)
+                    if key in conflicts.get(scope, {}):
+                        issue = self._issue_code(conflicts[scope][key], 'sync_conflict')
+                    row['status'] = 'error' if issue else 'synced'
+                    if issue:
+                        row['reason'] = issue
                 report[folder].append(row)
         visible_scopes = {scope for scope, repo in status.items() if repo['available']}
         dedup = (state.get('dedup', {})

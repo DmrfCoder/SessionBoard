@@ -4158,7 +4158,7 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 .cap-sync-pill[data-tone="warn"] { color: var(--status-ask) }
 .cap-sync-pill[data-tone="error"], .cap-sync-feedback[data-tone="error"] { color: var(--status-err) }
 .cap-sync-table-wrap { overflow: auto; min-width: 0 }
-.cap-sync-table { width: 100%; min-width: 790px; border-collapse: collapse; font-size: 12px }
+.cap-sync-table { width: 100%; min-width: 640px; border-collapse: collapse; font-size: 12px }
 .cap-sync-table :is(td, th) {
   padding: 10px 8px;
   text-align: start;
@@ -4216,6 +4216,31 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   .cap-sync-packs, .cap-sync-suggestions { grid-template-columns: minmax(0, 1fr) }
   .cap-sync-card { padding: 12px }
 }
+/* Keep the capability catalogue the visual focus; diagnostics are opt-in. */
+.cap-sync-health-bar {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 12px;border:1px solid var(--border-default);border-radius:8px}
+.cap-sync-health-bar p {margin:0}
+.cap-sync-search {width:100%;box-sizing:border-box;margin:12px 0}
+.cap-sync-filter {border:1px solid var(--border-default);border-radius:999px;padding:4px 12px;background:var(--bg-canvas);color:var(--text-secondary);cursor:pointer}
+.cap-sync-filter[aria-pressed="true"] {color:var(--text-primary);border-color:var(--status-run);background:var(--bg-muted)}
+.cap-sync-capability {list-style:none;padding:14px 4px;border-bottom:1px solid var(--border-default)}
+.cap-sync-capability:hover {background:var(--bg-muted)}
+.cap-sync-capability p {margin:6px 0;font-size:13px;line-height:1.55}
+.cap-sync-capability code {font-size:11px;color:var(--text-secondary)}
+.cap-sync-inline {border:0;background:none;color:var(--status-run);padding:2px 0;cursor:pointer}
+.cap-sync-reason {color:var(--status-err)}
+.cap-sync-tech-details {padding:10px 12px;border:1px solid var(--border-default);border-radius:8px;color:var(--text-secondary)}
+.cap-sync-tech-details>summary {cursor:pointer;font-size:12px}
+.cap-sync-table {min-width:640px}
+.cap-sync-table th:first-child {min-width:130px}
+.cap-sync-table td:last-child {min-width:150px;white-space:nowrap}
+.cap-sync-readonly {padding:5px 10px;font-size:12px;margin:0}
+@media(max-width:600px) {.cap-sync-health-bar{align-items:flex-start;flex-direction:column}.cap-sync-capability{padding:12px 0}.cap-sync-filter{padding:5px 9px}}
+
+.cap-sync-pack-heading, .cap-sync-capability-heading {display:flex;align-items:center;justify-content:space-between;gap:12px}
+.cap-sync-capability-labels {display:flex;align-items:center;flex-wrap:wrap;gap:7px}
+.cap-sync-pack-count {font-size:16px;font-weight:700;color:var(--text-primary)}
+.cap-sync-item-meta {display:grid;gap:4px;margin-top:4px}
+.cap-sync-capability-heading > .cap-sync-pill {flex-shrink:0}
 html[data-theme="peach-cat"] {
   --peach-ink: #3B2338;
   --peach-ink-soft: #6D4E67;
@@ -15370,7 +15395,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
 
   // web/src/capability-sync/render.js
   var SCOPES = ["company", "personal"];
-  var TABS = { overview: "多机总览", assets: "资产与去重", setup: "仓库与设置" };
+  var TABS = { overview: "同步总览", assets: "我的能力", setup: "仓库与设置" };
   var SCOPE_LABELS = { company: "公司工作包", personal: "个人通用包", upstream_cli: "上游托管" };
   var SWITCHES = {
     enabled: "启用能力同步",
@@ -15379,8 +15404,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     global_rules_enabled: "全局规则同步"
   };
   var UNAVAILABLE = "未接入 / 不可见";
-  var REMOTE_NOTICE = "当前正在远程管理该电脑的能力同步，以下配置、扫描与去重均作用于目标电脑。";
-  var KINDS = { skill: "Skill", plugin: "宿主插件", cli: "CLI 配方", rule: "全局规则" };
+  var REMOTE_NOTICE = "远程管理目标电脑 · 以下操作将直接作用于目标电脑";
+  var KINDS = { skill: "Skill", plugin: "插件", cli: "CLI", rule: "全局规则" };
   var GROUPS = { skills: "skill", plugins: "plugin", clis: "cli", rules: "rule" };
   var QUARANTINE_REASONS = {
     unattributed: "未标注归属仓库，请选择归公司仓或个人仓",
@@ -15389,6 +15414,16 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     canonical_removed: "远端已删除该项，请确认重新纳管或忽略",
     safety_gate: "未通过同步安全门禁"
   };
+  var FRIENDLY_REASONS = {
+    unmanaged_plugin: "目标电脑已有同名插件且内容不同，为防覆盖暂未自动接管",
+    simultaneous_edits: "本机与远端同时修改，需确认保留版本",
+    local_edit: "本机有未同步修改",
+    cli_missing: "尚未安装",
+    cli_outdated: "版本偏旧待升级",
+    login_required: "需要在本机登录",
+    cli_ready: ""
+  };
+  var friendlyReason = (value) => FRIENDLY_REASONS[value] ?? QUARANTINE_REASONS[value] ?? (typeof value === "string" && /[\u3400-\u9fff]/.test(value) ? value : value ? "需要检查该能力的配置或同步状态" : "");
   var BOUNDARIES = {
     session_start: "启动会话时加载",
     current_session: "当前会话加载",
@@ -15449,13 +15484,14 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       ...opts
     });
     const command = (text, path, data, options) => button(text, () => action(path, data), options);
-    const pill = (text, tone = "neutral") => node("span", {
+    const pill = (text, tone = "neutral", opts = {}) => node("span", {
+      ...opts,
       className: "cap-sync-pill",
       dataset: { tone },
       text
     });
     const health2 = (value) => {
-      const [label, tone] = Object.hasOwn(HEALTH, value) ? HEALTH[value] : [display(value || "待体检"), "neutral"];
+      const [label, tone] = Object.hasOwn(HEALTH, value) ? HEALTH[value] : [value ? "待检查" : "待体检", "neutral"];
       return pill(label, tone);
     };
     const list = (items, empty, renderItem) => items.length ? node("ul", { className: "cap-sync-list" }, ...items.map(renderItem)) : p(empty);
@@ -15500,13 +15536,6 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     if (tab === "setup") return renderSetup(state, ui, view);
     return renderOverview(state, ui, view);
   }
-  function syncedVersion(record) {
-    if (!visibleRepo(record)) return UNAVAILABLE;
-    const files = record.files_synced;
-    if (typeof files === "string") return shortVersion(files);
-    if (files && typeof files === "object" && files.version) return shortVersion(files.version);
-    return files === true ? shortVersion(record.version || record.commit) : "待同步";
-  }
   function boundaryLines(matrix) {
     return Object.entries(matrix || {}).flatMap(([host, info]) => {
       const boundaries = typeof info === "string" || info?.boundary ? [["skill", info]] : Object.entries(info || {});
@@ -15516,9 +15545,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         const label = Object.hasOwn(BOUNDARIES, boundary) ? BOUNDARIES[boundary] : boundary;
         const hostName = Object.hasOwn(HOST_DISPLAY_NAMES, host) ? HOST_DISPLAY_NAMES[host] : host;
         const kindName = kind === "global_rules" ? KINDS.rule : Object.hasOwn(KINDS, kind) ? KINDS[kind] : kind;
-        const evidence = { measured: "实测", official_docs: "官方文档" }[value.evidence];
-        const caveat = value.current_conversation === "unverified" ? " · 当前对话待验证" : "";
-        return `${hostName} ${kindName} · ${label}${evidence ? `（${evidence}）` : ""}${caveat}`;
+        return `${hostName} ${kindName} · ${label}`;
       }).filter(Boolean);
     });
   }
@@ -15528,53 +15555,48 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const repo = state.repos?.[scope];
       if (!visibleRepo(repo)) {
         const canSync = state.config?.enabled && state.config.repos?.[scope]?.enabled;
-        return card(
-          SCOPE_LABELS[scope],
-          pill(UNAVAILABLE),
+        return node(
+          "section",
+          { className: "cap-sync-card" },
+          node("div", { className: "cap-sync-pack-heading" }, node("h3", { text: SCOPE_LABELS[scope] }), pill(UNAVAILABLE)),
           canSync ? command("立即同步", "sync", { scope }) : null
         );
       }
-      const synced = syncedVersion(repo);
-      return card(
-        SCOPE_LABELS[scope],
+      const numbers = [["skills", "Skill"], ["plugins", "插件"], ["clis", "CLI"]].map(([kind, label]) => {
+        const total = repo[`${kind}_count`] ?? rows(state.inventory?.[kind]).filter((asset) => asset.scope === scope).length;
+        return total ? `${total} 个 ${label}` : "";
+      }).filter(Boolean).join(" · ") || "暂无能力";
+      const problem = count(repo.blocked) || repo.last_error;
+      return node(
+        "section",
+        { className: "cap-sync-card" },
         node(
           "div",
-          { className: "cap-sync-pack-version" },
-          node("code", { text: shortVersion(repo.latest_version || repo.version || repo.commit) }),
-          pill(
-            !state.config?.enabled ? "插件已停用" : state.config.auto_sync ? "全自动同步" : "手动同步",
-            state.config?.enabled && state.config.auto_sync ? "ok" : "neutral"
-          )
+          { className: "cap-sync-pack-heading" },
+          node("h3", { text: SCOPE_LABELS[scope] }),
+          pill(problem ? "有异常" : repo.files_synced ? "已同步" : "待同步", problem ? "error" : repo.files_synced ? "ok" : "warn")
         ),
-        p(`文件已同步 ${synced} · ${time(repo.synced_at)}`),
-        node(
-          "div",
-          { className: "cap-sync-actions" },
-          count(repo.pending_publish) ? pill(`待发布 ${count(repo.pending_publish)}`, "warn") : null,
-          count(repo.blocked) ? pill(`门禁拦截 ${count(repo.blocked)}`, "error") : null
-        ),
-        command("立即同步", "sync", { scope }, { disabled: state.config?.enabled === false })
+        p(numbers, "cap-sync-pack-count"),
+        p(`${state.config?.auto_sync ? "全自动同步" : "手动同步"} · 上次同步 ${time(repo.synced_at)}`),
+        count(repo.pending_publish) ? pill(`待发布 ${count(repo.pending_publish)}`, "warn") : null,
+        count(repo.blocked) ? pill(`门禁拦截 ${count(repo.blocked)}`, "error") : null,
+        v.actions(
+          command("立即同步", "sync", { scope }, { disabled: state.config?.enabled === false }),
+          button("查看能力", () => ui.viewScope(scope), { write: false })
+        )
       );
     });
     const visibleScopes = SCOPES.filter((scope) => scopeVisible(state, scope));
     const devices = visibleScopes.length ? rows(state.devices).filter((device) => visibleScopes.some((scope) => visibleRepo(device.repos?.[scope]))) : [];
     const selected = devices.find((device) => device.device_id === ui.selectedDevice);
-    const headers = [
-      "电脑 / 架构",
-      "公司包 · 文件已同步",
-      "个人包 · 文件已同步",
-      "Skill 与插件对齐",
-      "CLI 自动体检",
-      "宿主生效边界",
-      "最近心跳"
-    ];
+    const headers = ["电脑", "公司工作包", "个人通用包", "Skill 与插件", "CLI 工具", "最近同步"];
     const assetRows = (data, fields = Object.keys(GROUPS)) => fields.flatMap((field) => rows(data?.[field]).filter((asset) => scopeVisible(state, asset.scope)).map((asset) => ({ ...asset, kind: GROUPS[field] })));
     const healthSummary = (assets, empty) => {
       if (!assets.length) return p(empty);
       const healthy = assets.filter((asset) => Object.hasOwn(HEALTH, asset.status) && HEALTH[asset.status][1] === "ok").length;
       const errors = assets.filter((asset) => Object.hasOwn(HEALTH, asset.status) && HEALTH[asset.status][1] === "error").length;
       return pill(
-        `${healthy}/${assets.length}${errors ? ` · ${errors} 项异常` : ""}`,
+        healthy === assets.length ? `全部正常（${assets.length} 项）` : `${healthy}/${assets.length}${errors ? ` · ${errors} 项异常` : ""}`,
         errors ? "error" : healthy === assets.length ? "ok" : "warn"
       );
     };
@@ -15610,10 +15632,6 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const pills = Object.entries(statuses).map(([key, total]) => pill(`${HEALTH[key][0]} ${total}`, HEALTH[key][1]));
       return pills.length ? pills : p("待体检");
     };
-    const compactBoundary = (device) => {
-      const lines = deviceBoundaries(device);
-      return lines.length ? lines.slice(0, 4).map((line) => p(line)) : p("待验证");
-    };
     const matrix = devices.length ? node(
       "div",
       { className: "cap-sync-table-wrap", attrs: { tabindex: "0", "aria-label": "多电脑同步矩阵" } },
@@ -15634,10 +15652,17 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
             ),
             p(display(device.arch || device.architecture))
           ),
-          ...SCOPES.map((scope) => cell(scopeVisible(state, scope) ? syncedVersion(device.repos?.[scope]) : UNAVAILABLE)),
+          ...SCOPES.map((scope) => {
+            const repo = device.repos?.[scope];
+            const visible = scopeVisible(state, scope) && visibleRepo(repo);
+            return cell(pill(
+              visible ? repo.files_synced ? "已同步" : "待同步" : UNAVAILABLE,
+              visible ? repo.files_synced ? "ok" : "warn" : "neutral",
+              visible && repo.files_synced ? { attrs: { title: shortVersion(repo.files_synced) } } : {}
+            ));
+          }),
           cell(hubSummary(device)),
           cell(cliSummary(device)),
-          cell(compactBoundary(device)),
           cell(time(device.heartbeat_at || device.last_seen_at || device.timestamp))
         )))
       )
@@ -15651,12 +15676,23 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         node("h3", { text: `${display(selected.device_name || selected.name || selected.device_id)} · 单机详情` }),
         button("关闭详情", () => ui.selectDevice(null), { write: false })
       ),
-      node("h4", { text: "宿主生效边界" }),
-      ...deviceBoundaries(selected).length ? deviceBoundaries(selected).map((line) => p(line)) : [p("待验证")],
+      node(
+        "details",
+        { className: "cap-sync-tech-details" },
+        node("summary", { text: "各 AI 工具生效时机" }),
+        ...deviceBoundaries(selected).map((line) => p(line))
+      ),
       reports(selected).some((repo) => repo.details_truncated) ? p("该电脑仅上报了部分资产明细。") : null,
-      list(deviceAssets(selected), "该电脑尚未上报逐项状态", (asset) => item(
+      list(deviceAssets(selected).sort((a, b) => Number(b.status === "error") - Number(a.status === "error")), "该电脑尚未上报逐项状态", (asset) => item(
         `${KINDS[asset.kind]} · ${display(asset.name)}`,
-        asset.reason || asset.error ? p(asset.reason || asset.error) : null,
+        node(
+          "div",
+          { className: "cap-sync-item-meta" },
+          ...[
+            Object.values(state.inventory || {}).flatMap(records).find((row) => row.name === asset.name && row.scope === asset.scope)?.summary,
+            friendlyReason(asset.reason || asset.error)
+          ].filter(Boolean).map((text) => p(text))
+        ),
         v.health(asset.status)
       ))
     ) : null;
@@ -15665,15 +15701,19 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       { className: "cap-sync-view" },
       node("div", { className: "cap-sync-packs" }, ...packs),
       card("多电脑同步矩阵", matrix, drawer),
-      ...!ui.readonly && state.host_reload_boundary ? [card(
-        "当前电脑宿主生效边界",
+      node(
+        "details",
+        { className: "cap-sync-tech-details" },
+        node("summary", { text: "技术详情（同步版本号与各 AI 工具生效时机）" }),
+        ...visibleScopes.map((scope) => p(`${SCOPE_LABELS[scope]} · ${shortVersion(state.repos[scope].version)}`)),
         ...boundaryLines(state.host_reload_boundary).map((line) => p(line))
-      )] : []
+      )
     );
   }
   function renderAssets(state, ui, v) {
     const { node, p, card, actions, button, command, list, item, health: health2, field, fieldOpts, select } = v;
-    const { dedup = {}, inventory = state, quarantine, conflicts } = state;
+    const { dedup = {}, inventory = state, conflicts } = state;
+    const quarantine = records(state.quarantine).filter((asset) => scopeVisible(state, asset.scope));
     const duplicateCount = dedup.duplicate_count ?? inventory.duplicate_groups?.length;
     const create = ui.skill;
     const eligible = SCOPES.filter((scope) => state.config?.repos?.[scope]?.enabled || scopeVisible(state, scope));
@@ -15704,17 +15744,22 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       field("归属仓", chooseScope),
       input("Skill 名称", "name", "input", { type: "text" }),
       input("初始内容", "content", "textarea", { rows: 4 }),
-      node("button", {
+      actions(node("button", {
         type: "submit",
         className: "cn-btn cn-btn-primary",
         text: "创建并同步",
         disabled: ui.readonly || ui.busy || !eligible.length
-      })
+      }), button("取消", () => ui.toggleCreate(), { write: false }))
     );
     const localDedup = card(
       "本地存量重复 Skill",
       p(`存量重复项 ${duplicateCount == null ? "待扫描" : count(duplicateCount)} · 已清理 ${count(dedup.cleaned_count)} 项 · 生效目录释放 ${formatBytes(dedup.released_bytes)}`),
-      ...!ui.readonly ? (dedup.backup_paths?.length ? dedup.backup_paths : [dedup.backup_path].filter(Boolean)).map((path) => node("code", { text: path })) : [],
+      !ui.readonly && (dedup.backup_paths?.length || dedup.backup_path) ? node(
+        "details",
+        { className: "cap-sync-tech-details" },
+        node("summary", { text: "查看备份位置" }),
+        ...(dedup.backup_paths?.length ? dedup.backup_paths : [dedup.backup_path]).map((path) => p(path))
+      ) : null,
       ...rows(dedup.scope_collisions).map((conflict) => p(`双仓同名冲突 · ${display(conflict.asset)}`)),
       rows(dedup.errors).length ? p(`清理异常 ${dedup.errors.length} 项`) : null,
       ...rows(dedup.divergent_conflicts).map((conflict) => {
@@ -15726,8 +15771,12 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     const classification = card(
       "待归类隔离区",
       list(records(quarantine), "暂无待归类 Skill", (asset) => item(
-        display(asset.name),
-        asset.reason ? p(Object.hasOwn(QUARANTINE_REASONS, asset.reason) ? QUARANTINE_REASONS[asset.reason] : asset.reason) : null,
+        display(asset.title || asset.name),
+        node(
+          "div",
+          { className: "cap-sync-item-meta" },
+          ...[asset.summary, friendlyReason(asset.reason)].filter(Boolean).map((text) => p(text))
+        ),
         actions(
           ...SCOPES.map((scope, index) => command(
             ["归公司仓", "归个人仓"][index],
@@ -15748,8 +15797,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         const replace = displaced ? "用移出备份覆盖 Tower" : "保留本机覆盖远端";
         const confirm = displaced ? "用已移出宿主目录的备份覆盖 Tower 唯一源并同步到远端？" : "保留本机修改并同步到远端？";
         return item(
-          display(asset.name || asset.asset),
-          p(displaced ? "差异副本已移出宿主目录并备份" : asset.reason || "本机与远端存在不同修改"),
+          display(asset.title || asset.name || asset.asset),
+          p(displaced ? "差异副本已移出宿主目录并备份" : friendlyReason(asset.reason) || "本机与远端存在不同修改"),
           actions(
             command(keep, "conflicts/resolve", { ...data, strategy: "remote" }),
             button(replace, () => ui.confirm(confirm, "conflicts/resolve", { ...data, strategy: "local" }))
@@ -15764,48 +15813,96 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         ...asset,
         kind,
         scope: asset.upstream || asset.upstream_cli ? "upstream_cli" : asset.scope,
+        installed_version: cli?.installed_version || asset.installed_version,
         status: cli?.status || asset.status || (asset.version ? "synced" : void 0),
         reason: cli?.message || asset.reason
       };
     }));
+    const visible = assets.filter((asset) => scopeVisible(state, asset.scope));
+    const f = ui.filters || {};
+    const filtered = visible.filter((asset) => (!f.scope || asset.scope === f.scope) && (!f.kind || asset.kind === f.kind) && [asset.name, asset.title, asset.summary, asset.description].join(" ").toLowerCase().includes((f.query || "").toLowerCase()));
+    const filterButtons = (key, options) => actions(...options.map(([value, label]) => button(
+      `${label} (${visible.filter((asset) => !value || asset[key] === value).length})`,
+      () => ui.filter(key, value),
+      { write: false, className: "cap-sync-filter", attrs: { "aria-pressed": (f[key] || "") === value } }
+    )));
+    const visibleConflicts = records(conflicts).filter((asset) => scopeVisible(state, asset.scope));
+    const dedupIssues = ["scope_collisions", "divergent_conflicts", "errors"].some((key) => rows(dedup[key]).length);
+    const healthy = duplicateCount === 0 && !records(quarantine).length && !visibleConflicts.length && !dedupIssues;
+    const catalogue = card(
+      `已纳管能力（${visible.length}）`,
+      actions(
+        button("＋ 新建 Skill", () => ui.toggleCreate(), { attrs: { "aria-expanded": Boolean(ui.showCreate) } }),
+        visible.some((asset) => asset.kind === "cli") ? command("体检并对齐 CLI", "cli/align", { apply_changes: true }) : null
+      ),
+      ui.showCreate ? newSkill : null,
+      node("input", {
+        type: "search",
+        className: "cn-input cap-sync-search",
+        value: f.query || "",
+        attrs: { "aria-label": "搜索能力" },
+        placeholder: "搜索名称或功能",
+        on: { input: (event) => ui.filter("query", event.target.value) }
+      }),
+      filterButtons("scope", [
+        ["", "全部"],
+        ...SCOPES.filter((scope) => scopeVisible(state, scope)).map((scope) => [scope, SCOPE_LABELS[scope]]),
+        ...visible.some((asset) => asset.scope === "upstream_cli") ? [["upstream_cli", "上游托管"]] : []
+      ]),
+      filterButtons("kind", [["", "全部"], ["skill", "Skill"], ["plugin", "插件"], ["cli", "CLI"], ["rule", "全局规则"]]),
+      filtered.length ? list(filtered, "", (asset) => {
+        const key = `${asset.scope}/${asset.kind}/${asset.name}`;
+        const expanded = ui.expanded?.has(key);
+        return node(
+          "li",
+          { className: "cap-sync-capability" },
+          node(
+            "div",
+            { className: "cap-sync-capability-heading" },
+            node(
+              "div",
+              { className: "cap-sync-capability-labels" },
+              node("strong", { text: asset.title || asset.name }),
+              asset.title && asset.title !== asset.name ? node("code", { text: asset.name }) : null,
+              v.pill(KINDS[asset.kind]),
+              v.pill({ company: "公司", personal: "个人", upstream_cli: "上游托管" }[asset.scope]),
+              asset.installed_version ? node("span", { className: "cap-sync-muted", text: asset.installed_version }) : null
+            ),
+            health2(asset.status)
+          ),
+          p(expanded ? asset.description : asset.summary || asset.description?.slice(0, 110) || "暂无功能说明"),
+          asset.description && asset.description.length > (asset.summary || "").length ? button(expanded ? "收起" : "展开完整说明", () => ui.toggleDescription(key), { write: false, className: "cap-sync-inline" }) : null,
+          friendlyReason(asset.reason) ? p(friendlyReason(asset.reason), "cap-sync-reason") : null
+        );
+      }) : node("div", {}, p("没有匹配的能力"), button("清除筛选", () => ui.clearFilters(), { write: false }))
+    );
     return node(
       "div",
       { className: "cap-sync-view" },
-      localDedup,
-      classification,
-      conflictList,
-      card("新建 Skill", newSkill),
-      card(
-        "资产清单",
-        assets.some((asset) => asset.kind === "cli") ? command("体检并对齐已订阅仓库的 CLI", "cli/align", { apply_changes: true }) : null,
-        ...[...SCOPES, "upstream_cli"].map((scope) => node(
-          "section",
-          { className: "cap-sync-group" },
-          node("h4", { text: SCOPE_LABELS[scope] }),
-          !scopeVisible(state, scope) ? p(UNAVAILABLE) : list(
-            assets.filter((asset) => asset.scope === scope),
-            "暂无资产",
-            (asset) => item(
-              `${KINDS[asset.kind]} · ${display(asset.name)}`,
-              asset.reason ? p(asset.reason) : null,
-              health2(asset.status)
-            )
-          )
-        ))
-      )
+      healthy ? node(
+        "div",
+        { className: "cap-sync-health-bar" },
+        p("✓ 已收敛至唯一源（0 重复 · 0 待归类 · 0 冲突）"),
+        command("重新检查重复", "dedup", {})
+      ) : null,
+      duplicateCount !== 0 || dedupIssues ? localDedup : null,
+      records(quarantine).length ? classification : null,
+      visibleConflicts.length ? conflictList : null,
+      catalogue
     );
   }
   function renderSetup(state, ui, v) {
     const { node, p, card, actions, list, item, button, command, pill, field, fieldOpts, check, select } = v;
     const { configDraft: config } = ui;
-    const switches = Object.entries(SWITCHES).map(([key, label]) => check(
+    const explanations = { enabled: "让这台电脑管理与同步能力包", auto_sync: "修改后自动同步到其他已接入电脑", cli_auto_align: "检查并对齐所需命令行工具", global_rules_enabled: "同步 AI 工具的全局规则；关闭时保留本地规则" };
+    const switches = Object.entries(SWITCHES).map(([key, label]) => node("div", {}, check(
       label,
       config[key],
       (value) => {
         config[key] = value;
         ui.updateConfig();
       }
-    ));
+    ), p(explanations[key])));
     const probeResult = (result) => result ? node(
       "div",
       { className: "cap-sync-probe", attrs: { role: "status" } },
@@ -15864,7 +15961,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     });
     const previewItem = (asset, scope) => {
       const name = display(asset.name);
-      if (scope === "upstream_cli") return item(name, p("由上游工具对齐"));
+      if (scope === "upstream_cli") return item(name, node("div", { className: "cap-sync-item-meta" }, p(asset.summary || "由上游工具对齐")));
       const options = [
         ...SCOPES.map((target) => [target, SCOPE_LABELS[target], !canAssignTo(asset, target)]),
         ["", "暂不纳入"]
@@ -15872,7 +15969,12 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const selected = canAssignTo(asset, asset.targetScope) ? asset.targetScope : "";
       const managed = asset.reason === "canonical_repo" || rows(asset.entries).some((entry) => entry.scope);
       const detail = managed ? p("已纳入该仓库") : asset.canAssign ? null : p(asset.kind === "cli" ? "等待 CLI 配方" : "需先确认本地版本");
-      return item(name, detail, field(`${name} 的目标仓库`, select(options, selected, (value) => {
+      return item(name, node(
+        "div",
+        { className: "cap-sync-item-meta" },
+        asset.summary ? p(asset.summary) : null,
+        detail
+      ), field(`${name} 的目标仓库`, select(options, selected, (value) => {
         if (!value || canAssignTo(asset, value)) asset.targetScope = value;
       }), "sr-only"));
     };
@@ -15904,7 +16006,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         )
       ) : null
     );
-    const history = card("版本历史", ...SCOPES.map((scope) => node(
+    const history = SCOPES.map((scope) => node(
       "section",
       { className: "cap-sync-group" },
       node("h4", { text: SCOPE_LABELS[scope] }),
@@ -15921,7 +16023,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           ))
         )
       )
-    )));
+    ));
     return node(
       "div",
       { className: "cap-sync-view" },
@@ -15929,8 +16031,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       node("div", { className: "cap-sync-packs" }, ...repos),
       button("保存设置", () => ui.action("config", config)),
       wizard,
-      history,
-      card("安全卸载", button("停用并清理全部托管软链", () => ui.confirm(
+      node("details", { className: "cap-sync-tech-details" }, node("summary", { text: "版本历史" }), ...history),
+      node("details", { className: "cap-sync-tech-details" }, node("summary", { text: "安全卸载" }), button("停用并清理全部托管软链", () => ui.confirm(
         "停用能力同步并移除 Tower 创建的托管软链？",
         "uninstall",
         { confirmed: true }
@@ -16034,6 +16136,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     let tab = "overview", selectedDevice = null, destroyed = false, dialogOpen = false;
     let status, configDraft, configDirty = false, skill = emptySkill(), preview, probes = {}, feedback, confirmation;
     let context, load, mutation, unsubscribeSwitch;
+    let filters = { query: "", scope: "", kind: "" }, showCreate = false;
+    let expanded = /* @__PURE__ */ new Set();
     const allowed = () => !destroyed && !isGuest2();
     const belongs = (origin) => allowed() && origin === context && origin?.transport === net2.transport && origin?.remote === Boolean(isRemote());
     function updateBoard() {
@@ -16062,6 +16166,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       probes = {};
       skill = emptySkill();
       selectedDevice = null;
+      filters = { query: "", scope: "", kind: "" };
+      showCreate = false;
+      expanded = /* @__PURE__ */ new Set();
       context = null;
     }
     function currentContext() {
@@ -16142,6 +16249,46 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         preview,
         probes,
         selectedDevice,
+        filters,
+        showCreate,
+        expanded,
+        filter(key, value) {
+          if (!belongs(origin)) return;
+          filters = { ...filters, [key]: value };
+          const input = doc2.activeElement;
+          const position = input?.selectionStart;
+          render();
+          if (key === "query") {
+            const search = body.querySelector?.(".cap-sync-search");
+            search?.focus();
+            if (typeof position === "number") search?.setSelectionRange?.(position, position);
+          }
+        },
+        clearFilters() {
+          if (belongs(origin)) {
+            filters = { query: "", scope: "", kind: "" };
+            render();
+          }
+        },
+        toggleCreate() {
+          if (belongs(origin)) {
+            showCreate = !showCreate;
+            render();
+          }
+        },
+        toggleDescription(key) {
+          if (!belongs(origin)) return;
+          if (expanded.has(key)) expanded.delete(key);
+          else expanded.add(key);
+          render();
+        },
+        viewScope(scope) {
+          if (belongs(origin)) {
+            tab = "assets";
+            filters.scope = scope;
+            render();
+          }
+        },
         updateConfig(redraw = false) {
           configDirty = true;
           if (redraw && preview) render();
@@ -16178,9 +16325,15 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       if (feedback?.readError) feedback = null;
       render();
       try {
-        const result = await requestCapabilitySync(net2, "status", { signal: controller.signal });
+        const [result, details] = await Promise.all([
+          requestCapabilitySync(net2, "status", { signal: controller.signal }),
+          dialogOpen ? requestCapabilitySync(net2, "assets", { signal: controller.signal }).catch(() => null) : null
+        ]);
         if (!belongs(origin) || load !== controller) return;
         status = result.status || result;
+        const assets = details?.assets || details;
+        if (assets?.inventory) status = { ...status, inventory: assets.inventory };
+        if (assets?.quarantine) status = { ...status, quarantine: assets.quarantine };
         if (!configDirty) configDraft = editableConfig(status.config);
         return status;
       } catch (error) {
@@ -16231,7 +16384,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
             if (result.config) configDraft = editableConfig(result.config);
           }
           if (route === "initialize") preview = null;
-          if (route === "skills/create") skill = emptySkill();
+          if (route === "skills/create") {
+            skill = emptySkill();
+            showCreate = false;
+          }
           const message = result.deferred === "device_busy" ? "设备正在忙，已完成体检，安装或升级留待空闲时执行。" : route === "sync" ? "已触发同步" : "操作成功";
           feedback = { tone: "ok", text: result.message || message };
           onNotify?.(feedback.text, "ok");
@@ -16377,12 +16533,11 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         ),
         ...SCOPES.map((scope) => {
           const repo = status?.repos?.[scope];
-          const version = repo?.latest_version || repo?.version;
           return node(
             "div",
             { className: "cap-sync-item" },
             node("strong", { text: SCOPE_LABELS[scope] }),
-            node("span", { text: !status ? "待加载" : visibleRepo(repo) ? typeof version === "string" ? version.slice(0, 12) : "已接入" : UNAVAILABLE })
+            node("span", { text: !status ? "待加载" : visibleRepo(repo) ? `${repo.files_synced ? "已同步" : "已接入"}${[["skills_count", "Skill"], ["plugins_count", "插件"], ["clis_count", "CLI"]].filter(([key]) => repo[key]).map(([key, label]) => ` · ${repo[key]} ${label}`).join("")}` : UNAVAILABLE })
           );
         }),
         node("p", { attrs: { role: "status" }, text: message || (pending && !status ? "正在读取同步状态…" : "") }),

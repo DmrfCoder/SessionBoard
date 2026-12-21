@@ -100,6 +100,8 @@ export function createCapabilitySync({
   let tab = 'overview', selectedDevice = null, destroyed = false, dialogOpen = false;
   let status, configDraft, configDirty = false, skill = emptySkill(), preview, probes = {}, feedback, confirmation;
   let context, load, mutation, unsubscribeSwitch;
+  let filters = {query: '', scope: '', kind: ''}, showCreate = false;
+  let expanded = new Set();
   const allowed = () => !destroyed && !isGuest();
   const belongs = origin => allowed() && origin === context &&
     origin?.transport === net.transport && origin?.remote === Boolean(isRemote());
@@ -133,6 +135,9 @@ export function createCapabilitySync({
     probes = {};
     skill = emptySkill();
     selectedDevice = null;
+    filters = {query: '', scope: '', kind: ''};
+    showCreate = false;
+    expanded = new Set();
     context = null;
   }
 
@@ -190,6 +195,27 @@ export function createCapabilitySync({
     const view = status ? renderCapabilitySync(tab, status, {
       document: doc, i18n, readonly: false, busy: Boolean(mutation || load),
       configDraft: configDraft || editableConfig(status.config), skill, preview, probes, selectedDevice,
+      filters, showCreate, expanded,
+      filter(key, value) {
+        if (!belongs(origin)) return;
+        filters = {...filters, [key]: value};
+        const input = doc.activeElement;
+        const position = input?.selectionStart;
+        render();
+        if (key === 'query') {
+          const search = body.querySelector?.('.cap-sync-search');
+          search?.focus();
+          if (typeof position === 'number') search?.setSelectionRange?.(position, position);
+        }
+      },
+      clearFilters() { if (belongs(origin)) { filters = {query: '', scope: '', kind: ''}; render(); } },
+      toggleCreate() { if (belongs(origin)) { showCreate = !showCreate; render(); } },
+      toggleDescription(key) {
+        if (!belongs(origin)) return;
+        if (expanded.has(key)) expanded.delete(key); else expanded.add(key);
+        render();
+      },
+      viewScope(scope) { if (belongs(origin)) { tab = 'assets'; filters.scope = scope; render(); } },
       updateConfig(redraw = false) {
         configDirty = true;
         if (redraw && preview) render();
@@ -224,9 +250,15 @@ export function createCapabilitySync({
     if (feedback?.readError) feedback = null;
     render();
     try {
-      const result = await requestCapabilitySync(net, 'status', {signal: controller.signal});
+      const [result, details] = await Promise.all([
+        requestCapabilitySync(net, 'status', {signal: controller.signal}),
+        dialogOpen ? requestCapabilitySync(net, 'assets', {signal: controller.signal}).catch(() => null) : null,
+      ]);
       if (!belongs(origin) || load !== controller) return;
       status = result.status || result;
+      const assets = details?.assets || details;
+      if (assets?.inventory) status = {...status, inventory: assets.inventory};
+      if (assets?.quarantine) status = {...status, quarantine: assets.quarantine};
       if (!configDirty) configDraft = editableConfig(status.config);
       return status;
     } catch (error) {
@@ -275,7 +307,7 @@ export function createCapabilitySync({
           if (result.config) configDraft = editableConfig(result.config);
         }
         if (route === 'initialize') preview = null;
-        if (route === 'skills/create') skill = emptySkill();
+        if (route === 'skills/create') { skill = emptySkill(); showCreate = false; }
         const message = result.deferred === 'device_busy' ? '设备正在忙，已完成体检，安装或升级留待空闲时执行。'
           : route === 'sync' ? '已触发同步' : '操作成功';
         feedback = {tone: 'ok', text: result.message || message};

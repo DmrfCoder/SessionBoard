@@ -70,6 +70,32 @@ class CapabilitySyncGitTests(unittest.TestCase):
         self.assertEqual(missing["error"], "missing_branch")
         self.assertFalse(missing["branch_exists"])
 
+    def test_status_falls_back_to_fast_forward_when_receive_hook_declines_force_push(self):
+        hook = self.remote / "hooks/pre-receive"
+        hook.write_text("""#!/bin/sh
+while read -r old new ref; do
+    case "$ref" in
+        refs/heads/tower-status/*)
+            case "$old" in
+                *[!0]*) git merge-base --is-ancestor "$old" "$new" || exit 1 ;;
+            esac
+            ;;
+    esac
+done
+""")
+        hook.chmod(0o755)
+        def publish(version):
+            return git_engine.publish_device_status(
+                self.a, repo_url=str(self.remote), device_id=self.a.name, payload={"version": version})
+
+        first = publish(1)
+        second = publish(2)
+        self.assertTrue(first["ok"] and second["ok"], (first, second))
+        self.assertEqual(self.git(self.remote, "rev-parse", second["commit"] + "^"), first["commit"])
+        self.assertEqual(publish(2), second)
+        self.assertEqual(git_engine.fetch_device_statuses(self.b, repo_url=str(self.remote)),
+                         [{"device_id": self.a.name, "version": 2}])
+
     def test_authentication_failures_are_structured_and_redacted(self):
         real_run = subprocess.run
 

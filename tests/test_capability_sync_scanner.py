@@ -13,6 +13,44 @@ from tatai.core.capability_sync import models, scanner
 
 
 class CapabilitySyncTests(unittest.TestCase):
+    def test_skill_description_formats_and_safe_body_fallback(self):
+        cases = (
+            ('---\ndescription: Review patches. Use when asked to inspect a diff.\n---\n', 'Review patches.'),
+            ('---\ndescription: "Compare branches."\n---\n', 'Compare branches.'),
+            ("---\ndescription: 'Review a team''s patches.'\n---\n", "Review a team's patches."),
+            ('---\ndescription: |-\n  Inspect project logs.\n  Find failures.\n---\n', 'Inspect project logs.'),
+            ('---\ndescription: >-\n  Inspect project\n  logs.\n---\n', 'Inspect project logs.'),
+            ('---\ndescription: Review\n  code safely.\n---\n', 'Review code safely.'),
+            ('# My Skill\n\n**Compare** [branches](https://example.test).\n\nAnother paragraph.', 'Compare branches.'),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                asset = self.skill('codex', 'display-demo', text)
+                meta = scanner.describe_capability('skill', asset)
+                self.assertEqual(meta['summary'], expected)
+                self.assertTrue(meta['description'].startswith(expected))
+        asset = self.skill('codex', 'bounded', '# Name\n\n' + 'Detail ' * 1600)
+        meta = scanner.describe_capability('skill', asset)
+        self.assertLessEqual(len(meta['description']), 600)
+        self.assertLessEqual(len(meta['summary']), 110)
+        marker = asset / 'SKILL.md'
+        marker.unlink()
+        marker.symlink_to(self.write(self.root / 'external.md', 'External content.'))
+        self.assertEqual(scanner.describe_capability('skill', asset)['description'], '')
+
+    def test_plugin_and_cli_descriptions_use_native_manifests_and_fallbacks(self):
+        manifest = self.write(self.root / 'sample/.claude-plugin/plugin.json',
+                              '{"displayName":"Sample Plugin","description":"Inspect application logs."}')
+        self.assertEqual(scanner.describe_capability('plugin', manifest.parent.parent), {
+            'title': 'Sample Plugin', 'summary': 'Inspect application logs.',
+            'description': 'Inspect application logs.',
+        })
+        recipe = self.write(self.root / 'custom.json', '{"description":"Inspect deployment logs."}')
+        self.assertEqual(scanner.describe_capability('cli', recipe)['summary'], 'Inspect deployment logs.')
+        self.write(recipe, '{"manager":"brew"}')
+        self.assertIn('Homebrew', scanner.describe_capability('cli', recipe)['description'])
+        self.assertIn('版本', scanner.describe_capability('cli', None, name='git')['description'])
+
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

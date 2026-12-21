@@ -100,6 +100,7 @@ async function fixture({guest = false, remote = false, relay = false} = {}) {
       const data = opts.body && JSON.parse(opts.body);
       calls.push({path, method: opts.method, data});
       if (path === `${API}/status`) return respond({status});
+      if (path === `${API}/assets`) return respond({inventory: status.inventory, quarantine: status.quarantine});
       if (path === `${API}/config`) Object.assign(status.config, data);
       if (path === `${API}/repos/probe`) return respond({ok: false, pull_ok: true,
         push_ok: false, status_read_ok: true, status_write_ok: true, write_verified: false,
@@ -158,10 +159,10 @@ test('one-repo matrix keeps file versions separate from host reload and redacts 
   const f = await fixture();
   await f.board.open('overview');
   const table = f.dialog().query(node => node.tag === 'table');
-  assert.match(table.textContent, /公司包 · 文件已同步/);
-  assert.match(table.textContent, /宿主生效边界/);
-  assert.match(table.textContent, /1234567890ab/);
-  assert.match(table.textContent, /Codex Skill · 新会话生效/);
+  assert.match(table.textContent, /公司工作包/);
+  assert.doesNotMatch(table.textContent, /宿主生效边界/);
+  assert.doesNotMatch(table.textContent, /1234567890ab/);
+  assert.doesNotMatch(table.textContent, /Codex Skill · 新会话生效/);
   assert.match(table.textContent, /未接入 \/ 不可见/);
   assert.doesNotMatch(f.dialog().textContent, /private-version|private-device|private-plugin/);
   f.control(UNSAFE).click();
@@ -183,8 +184,9 @@ test('renders the per-repository device payload and hides unavailable details', 
   assert.match(f.dialog().textContent, /研发 Mac/);
   assert.match(f.dialog().textContent, /2 Skill · 1 插件/);
   assert.match(f.dialog().textContent, /待升级 1/);
-  assert.match(f.dialog().textContent, /Claude Skill · 刷新后生效/);
+  assert.doesNotMatch(f.dialog().query(node => node.tag === 'table').textContent, /Claude Skill/);
   f.control('研发 Mac').click();
+  assert.match(f.dialog().textContent, /Claude Skill · 刷新后生效/);
   assert.match(f.dialog().textContent, /该电脑尚未上报逐项状态/);
 });
 
@@ -209,8 +211,9 @@ test('assets resolve quarantine and conflicts, run dedup and align CLI', async (
   await f.control('确认执行').click();
   assert.deepEqual(f.lastWrite(), {method: 'POST', path: `${API}/conflicts/resolve`,
     data: {asset: 'two', scope: 'company', strategy: 'local'}});
-  await f.control('体检并对齐已订阅仓库的 CLI').click();
+  await f.control('体检并对齐 CLI').click();
   assert.deepEqual(f.lastWrite(), {method: 'POST', path: `${API}/cli/align`, data: {apply_changes: true}});
+  f.control('＋ 新建 Skill').click();
   const form = f.dialog().query(node => node.tag === 'form');
   form.query(node => node.tag === 'select').change('company');
   form.query(node => node.tag === 'input').change('new-skill');
@@ -528,7 +531,8 @@ test('board background refresh does not cancel an in-flight read; explicit refre
   const f = await fixture();
   const normal = f.net.request;
   let complete, signal, requests = 0;
-  f.net.request = (_path, options) => {
+  f.net.request = (path, options) => {
+    if (path === `${API}/assets`) return normal(path, options);
     requests++;
     signal = options.signal;
     return new Promise(resolve => { complete = resolve; });
@@ -618,8 +622,9 @@ test('remote owner can initialize, dedup, resolve conflicts, align CLI, create s
   f.control('保留本机覆盖远端').click();
   await f.control('确认执行').click();
   assert.equal(f.lastWrite().path, `${API}/conflicts/resolve`);
-  await f.control('体检并对齐已订阅仓库的 CLI').click();
+  await f.control('体检并对齐 CLI').click();
   assert.equal(f.lastWrite().path, `${API}/cli/align`);
+  f.control('＋ 新建 Skill').click();
   const form = f.dialog().query(node => node.tag === 'form');
   form.query(node => node.tag === 'select').change('company');
   form.query(node => node.tag === 'input').change('remote-skill');
@@ -637,4 +642,127 @@ test('remote owner can initialize, dedup, resolve conflicts, align CLI, create s
   await f.board.refresh();
   assert.equal(f.calls.length, count);
   assert.equal(f.dialog(), undefined);
+});
+
+test('catalogue shows readable descriptions, filters locally, and hides empty chores and creation form', async () => {
+  const f = await fixture();
+  f.status.quarantine = []; f.status.conflicts = []; f.status.dedup = {duplicate_count: 0};
+  f.status.repos.personal = available;
+  f.status.inventory = {
+    skills: [{name: 'alpha', title: '实验助手', scope: 'company', version: 'abcdef', summary: '创建实验', description: '创建实验并检查参数，然后提交审批'},
+      {name: 'beta', scope: 'personal', summary: '制作图片', version: 'abcdef'}],
+    plugins: [{name: 'plugin', scope: 'personal', summary: '浏览器调试', status: 'error', reason: 'unmanaged_plugin'}],
+    clis: [{name: 'git', scope: 'personal', summary: '管理版本', status: 'ready'}],
+  };
+  await f.board.open('assets');
+  assert.match(f.dialog().textContent, /已收敛至唯一源/);
+  for (const label of ['本地存量重复 Skill', '待归类隔离区', '同步冲突'])
+    assert.equal(f.dialog().query(n => n.tag === 'h3' && n.textContent === label), undefined);
+  assert.equal(f.dialog().query(n => n.tag === 'form'), undefined);
+  assert.match(f.dialog().textContent, /实验助手.*alpha/);
+  assert.match(f.dialog().textContent, /目标电脑已有同名插件且内容不同/);
+  assert.doesNotMatch(f.dialog().textContent, /unmanaged_plugin/);
+  f.control('展开完整说明').click();
+  assert.match(f.dialog().textContent, /然后提交审批/);
+  f.control('收起').click();
+  assert.doesNotMatch(f.dialog().textContent, /然后提交审批/);
+  const search = () => f.dialog().query(n => n.tag === 'input' && n.type === 'search');
+  search().value = '图片'; search().fire('input');
+  assert.match(f.dialog().textContent, /制作图片/);
+  assert.doesNotMatch(f.dialog().textContent, /实验助手/);
+  search().value = ''; search().fire('input');
+  f.control('公司工作包 (1)').click();
+  assert.match(f.dialog().textContent, /实验助手/);
+  assert.doesNotMatch(f.dialog().textContent, /制作图片/);
+  f.control('插件 (1)').click();
+  assert.match(f.dialog().textContent, /没有匹配的能力/);
+  f.control('清除筛选').click();
+  assert.match(f.dialog().textContent, /浏览器调试/);
+  f.control('＋ 新建 Skill').click();
+  assert.ok(f.dialog().query(n => n.tag === 'form'));
+  f.control('＋ 新建 Skill').click();
+  assert.equal(f.dialog().query(n => n.tag === 'form'), undefined);
+});
+
+test('overview keeps versions and loading boundaries in collapsed technical details and jumps to scoped catalogue', async () => {
+  const f = await fixture();
+  f.status.host_reload_boundary = {codex: {skill: {boundary: 'new_session'}}};
+  f.status.inventory.skills = [{name: 'work', scope: 'company', summary: '工作能力'}, {name: 'hidden', scope: 'personal', summary: '私人能力'}];
+  await f.board.open('overview');
+  const table = f.dialog().query(n => n.tag === 'table');
+  assert.equal(table.query(n => n.tag === 'thead').all(n => n.tag === 'th').length, 6);
+  assert.doesNotMatch(table.textContent, /abcdef|123456|生效边界/);
+  const tech = f.dialog().query(n => n.tag === 'details' && n.textContent.includes('技术详情'));
+  assert.ok(tech);
+  assert.ok(!tech.open);
+  assert.match(tech.textContent, /abcdef012345/);
+  tech.open = true;
+  assert.match(tech.textContent, /新会话生效/);
+  f.control('查看能力').click();
+  assert.match(f.dialog().textContent, /工作能力/);
+  assert.doesNotMatch(f.dialog().textContent, /私人能力/);
+  f.net.transport = {};
+  await f.board.refresh();
+  assert.equal(f.dialog().query(n => n.tag === 'button' && n.textContent === '全部 (2)').getAttribute('aria-pressed'), 'true');
+});
+
+
+test('closed board polls only status; open board loads real asset metadata and falls back safely', async () => {
+  const f = await fixture();
+  assert.ok(f.calls.length);
+  assert.ok(f.calls.every(call => call.path === `${API}/status`));
+  await f.board.refresh();
+  assert.equal(f.calls.some(call => call.path === `${API}/assets`), false);
+  const normal = f.net.request;
+  f.net.request = (path, opts) => path === `${API}/assets` ? f.respond({inventory: {
+    skills: [{name: 'asset-only', scope: 'company', title: '真正的功能名', summary: '功能摘要',
+      description: '功能摘要，以及从真实资产提取的完整说明', hosts: ['codex'], status: 'synced'}],
+  }, quarantine: []}) : normal(path, opts);
+  await f.board.open('assets');
+  assert.match(f.dialog().textContent, /真正的功能名.*asset-only/);
+  assert.match(f.dialog().textContent, /功能摘要/);
+  assert.doesNotMatch(f.dialog().textContent, /真实资产提取/);
+  f.control('展开完整说明').click();
+  assert.match(f.dialog().textContent, /真实资产提取/);
+  f.control('收起').click();
+  assert.doesNotMatch(f.dialog().textContent, /真实资产提取/);
+  f.net.request = (path, opts) => path === `${API}/assets` ? f.respond({ok: false}, 404) : normal(path, opts);
+  await f.board.refresh();
+  assert.match(f.dialog().textContent, /Company CLI/);
+  assert.doesNotMatch(f.dialog().textContent, /请求失败/);
+  f.board.destroy();
+});
+
+test('overview sync pills show tones and hover version without leaking hidden repo', async () => {
+  const f = await fixture();
+  f.status.devices.push({device_id: 'pending', name: '待同步电脑', repos: {company: {...available, files_synced: ''}}});
+  await f.board.open();
+  const table = f.dialog().query(n => n.tag === 'table');
+  const synced = table.query(n => n.tag === 'span' && n.textContent === '已同步');
+  assert.equal(synced.dataset.tone, 'ok');
+  assert.equal(synced.getAttribute('title'), '1234567890ab');
+  assert.equal(table.query(n => n.tag === 'span' && n.textContent === '待同步').dataset.tone, 'warn');
+  const unavailable = table.query(n => n.tag === 'span' && n.textContent === '未接入 / 不可见');
+  assert.equal(unavailable.dataset.tone, 'neutral');
+  assert.equal(unavailable.getAttribute('title'), undefined);
+  f.board.destroy();
+});
+
+test('creation offers cancel and collapses form after success; item metadata stays on left', async () => {
+  const f = await fixture();
+  await f.board.open('assets');
+  const entry = f.dialog().query(n => n.className === 'cap-sync-item' && n.textContent.includes('未标注归属'));
+  assert.ok(entry.children[0].query(n => n.className === 'cap-sync-item-meta'));
+  assert.ok(!entry.children.slice(1).some(n => n.tag === 'p'));
+  f.control('＋ 新建 Skill').click();
+  f.control('取消').click();
+  assert.equal(f.dialog().query(n => n.tag === 'form'), undefined);
+  f.control('＋ 新建 Skill').click();
+  const form = f.dialog().query(n => n.tag === 'form');
+  form.query(n => n.tag === 'select').change('company');
+  form.query(n => n.tag === 'input').change('new-skill');
+  form.query(n => n.tag === 'textarea').change('skill content');
+  await form.fire('submit');
+  assert.equal(f.dialog().query(n => n.tag === 'form'), undefined);
+  f.board.destroy();
 });
