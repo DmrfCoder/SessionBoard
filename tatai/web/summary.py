@@ -21,6 +21,7 @@ from tatai.hosts.antigravity.state import _antigravity_sidecar_configured, get_a
 from tatai.hosts.codex import app as codex_app
 from tatai.web.handlers.admin import read_app_prefs_readonly
 from tatai.web.handlers.codex import _is_app_bridge
+from tatai.web.handlers.sessions import can_sync_private_ui_preferences, load_ui_preferences
 
 ACTIVE_FOLLOWUP_STATUSES = frozenset({'starting', 'running', 'sending', 'dispatching', 'needs_approval'})
 PENDING_FOLLOWUP_STATUSES = frozenset({'waiting_session', 'waiting_relay'})
@@ -592,4 +593,8 @@ def post_internal_update_check(self, path, match):
 
 
 def get_summary(self, path, match):
-    self.send_json(200, build_summary(self.server))
+    payload = build_summary(self.server)
+    if can_sync_private_ui_preferences(self):
+        payload['ui_preferences'] = load_ui_preferences(
+            self.server, include_known_computers=False, include_quick_links=True)
+    self.send_json(200, payload)

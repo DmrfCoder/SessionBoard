@@ -557,6 +557,72 @@ test('Settings and Health degrade gracefully in relay shell mode without calling
   assert.equal(net.calls.some((c) => c.path.startsWith('/api/feishu/')), true);
 });
 
+test('Quick links edit, reorder and save through settings on both transports', async () => {
+  const {createSettings} = await importWebModule('settings/index.js');
+  const {createQuickLinks} = await importWebModule('quick-links.js');
+  for (const isRelay of [false, true]) {
+    const {doc} = createMockDocument();
+    const bar = doc.createElement('div');
+    bar.id = 'quick-links-bar';
+    doc.body.append(bar);
+    let guest = false;
+    const quickLinks = createQuickLinks({document: doc, isGuest: () => guest});
+    const first = {id: 'first', label: 'First', url: 'https://example.com/first'};
+    const second = {id: 'second', label: 'Second', url: 'https://example.com/second'};
+    const third = {label: '<b>Plain text</b>', url: 'http://example.com/new'};
+    const prefs = {quick_links: [first, second], quick_links_updated_at: 1};
+    const net = makeFakeNet({
+      'GET /api/ui-preferences': prefs,
+      'POST /api/ui-preferences': ({body}) => ({
+        quick_links: body.quick_links.map(link => ({id: 'new', ...link})),
+        quick_links_updated_at: 2,
+      }),
+    });
+    const settings = createSettings({net, document: doc, isRelay, isGuest: () => guest});
+    settings.bindHooks({onQuickLinksSaved: quickLinks.update});
+    await settings.open('quick-links');
+    const click = text => doc.querySelectorAll('button').find(node => node.textContent === text).click();
+    const input = (index, key, value) => {
+      const field = doc.querySelectorAll('.quick-links-edit-row')[index].querySelectorAll('input')[key];
+      field.value = value;
+      field.dispatchEvent('input');
+    };
+    click('添加入口');
+    input(2, 0, third.label);
+    input(2, 1, 'javascript:alert(1)');
+    click('保存');
+    assert.equal(net.calls.length, 1);
+    input(2, 1, third.url);
+    doc.querySelector('[aria-label="上移第 3 条入口"]').click();
+    doc.querySelector('[aria-label="删除第 1 条入口"]').click();
+    click('保存');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(net.calls.at(-1).body, {quick_links: [third, second]});
+    assert.equal(bar.hidden, false);
+    const [anchor] = bar.querySelectorAll('a');
+    assert.equal(anchor.textContent, third.label);
+    assert.equal(anchor.href, third.url);
+    assert.equal(anchor.target, '_blank');
+    assert.equal(anchor.rel, 'noopener noreferrer');
+    assert.equal(anchor.querySelector('svg').namespaceURI, 'http://www.w3.org/2000/svg');
+    quickLinks.update(prefs);
+    assert.equal(bar.querySelector('a').href, third.url);
+    quickLinks.update({
+      quick_links: [{id: 'bad', label: 'Bad', url: 'data:text/plain,example'}],
+      quick_links_updated_at: 3,
+    });
+    assert.equal(bar.hidden, true);
+
+    settings.close();
+    guest = true;
+    quickLinks.update(prefs);
+    assert.equal(bar.hidden, true);
+    await settings.open('quick-links');
+    assert.equal(doc.querySelector('[data-settings-tab="quick-links"]'), null);
+    settings.close();
+  }
+});
+
 test('Appearance switches and persists themes in both local and remote settings', async (t) => {
   const {createSettings} = await importWebModule('settings/index.js');
   const {createThemeManager} = await importWebModule('themes/index.js');

@@ -1106,7 +1106,8 @@ class WhitelistTest(unittest.TestCase):
         self.assertNoQuery('GET', '/api/ui-preferences')
         self.assertEqual(decide('POST', '/api/ui-preferences', 'application/json', 256), 200)
         self.assertEqual(decide('POST', '/api/ui-preferences', 'application/json', 16 * 1024), 200)
-        self.assertEqual(decide('POST', '/api/ui-preferences', 'application/json', 16 * 1024 + 1), 413)
+        self.assertEqual(decide('POST', '/api/ui-preferences', 'application/json', 384 * 1024 + 1), 413)
+        self.assertEqual(decide('POST', '/api/ui-preferences', 'application/json', 384 * 1024), 200)
         self.assertEqual(decide('PUT', '/api/ui-preferences', 'application/json', 64), 403)
 
     def test_worktree_routes(self):
@@ -1335,7 +1336,7 @@ class WhitelistTest(unittest.TestCase):
             ('GET', s + '/followup', (), None, 0, None), ('GET', s + '/questions', (), None, 0, None),
             ('GET', s + '/confirmation', (), None, 0, None),
             ('POST', '/api/threads', (), j, 256 * k, None),
-            ('POST', '/api/ui-preferences', (), j, 16 * k, None),
+            ('POST', '/api/ui-preferences', (), j, 384 * k, None),
             ('POST', '/api/worktrees/preflight', (), j, 16 * k, None),
             ('POST', '/api/worktrees/preference', (), j, 16 * k, None),
             ('POST', '/api/worktrees/settings', (), j, k, routes.GLOBAL_SETTINGS),
@@ -1367,6 +1368,7 @@ class WhitelistTest(unittest.TestCase):
             ('POST', s + '/followup', (), j, 256 * k, None), ('POST', s + '/questions', (), j, 32 * k, None),
             ('POST', s + '/approval', (), j, k, None), ('POST', s + '/interrupt', (), j, k, None),
             ('POST', s + '/confirmation/resolve', (), j, k, None), ('POST', s + '/read', (), j, k, None),
+            ('POST', s + '/viewed', (), j, k, None),
             ('POST', s + '/archive', (), j, k, None), ('POST', s + '/pin', (), j, k, None),
             ('POST', s + '/title', (), j, k, None),
             ('POST', s + '/topic', (), j, 4 * k, None),

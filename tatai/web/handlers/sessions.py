@@ -1,6 +1,7 @@
 """HTTP handlers for the session list: projects, image uploads, read and archive marks, outbox dismissal,
 and in-web file previews."""
 import errno
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -98,6 +99,58 @@ def normalize_known_computers(raw):
     return list(computers.values())
 
 
+def can_sync_private_ui_preferences(handler):
+    principal = handler.current_principal()
+    return (principal.authenticated and principal.kind != 'share_guest'
+            and (principal.is_local or principal.kind == 'remote_device'))
+
+
+def normalize_quick_links(raw):
+    if not isinstance(raw, list) or len(raw) > 12:
+        raise ValueError('quick_links')
+    links = []
+    ids = set()
+    for item in raw:
+        if not isinstance(item, dict) or item.keys() - {'id', 'label', 'url'}:
+            raise ValueError('quick_links')
+        label, url = item.get('label'), item.get('url')
+        label = ' '.join(label.split()) if isinstance(label, str) else ''
+        if not 1 <= len(label) <= 32 or re.search(r'[\ud800-\udfff]', label):
+            raise ValueError('quick_links.label')
+        if (not isinstance(url, str) or len(url) > 2048
+                or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF
+                       for ch in url)):
+            raise ValueError('quick_links.url')
+        try:
+            parts = urlsplit(url)
+            valid_url = parts.scheme.lower() in ('http', 'https') and parts.netloc
+        except ValueError:
+            valid_url = False
+        if not valid_url:
+            raise ValueError('quick_links.url')
+        link = {'label': label, 'url': url}
+        if 'id' in item:
+            link_id = item['id']
+            if not isinstance(link_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', link_id) or link_id in ids:
+                raise ValueError('quick_links.id')
+            ids.add(link_id)
+            link['id'] = link_id
+        links.append(link)
+    for index, link in enumerate(links):
+        if 'id' in link:
+            continue
+        seed = json.dumps([link['label'], link['url'], index]).encode('ascii')
+        stem = 'ql_' + sha256(seed).hexdigest()[:12]
+        link_id = stem
+        suffix = 0
+        while link_id in ids:
+            suffix += 1
+            link_id = f'{stem}_{suffix}'
+        ids.add(link_id)
+        link['id'] = link_id
+    return links
+
+
 def _merge_known_computers(preferred, previous):
     combined = {item['agent_id']: dict(item) for item in preferred}
     for item in previous:
@@ -172,7 +225,8 @@ def _load_stored_ui_preferences(board):
         loaded_path = getattr(board, '_ui_preferences_path', None)
         if prefs is not None and loaded_path == prefs_path:
             return prefs
-    prefs = {'computer_order': [], 'computer_order_updated_at': 0, 'known_computers': []}
+    prefs = {'computer_order': [], 'computer_order_updated_at': 0, 'known_computers': [],
+             'quick_links': [], 'quick_links_updated_at': 0}
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
     fd = -1
     try:
@@ -187,11 +241,19 @@ def _load_stored_ui_preferences(board):
                 raw_ts = raw.get('computer_order_updated_at', 0)
                 ts = int(raw_ts) if type(raw_ts) in (int, float) and 0 < raw_ts <= 1e15 else 0
                 known = raw.get('known_computers')
-                prefs = {
+                prefs.update({
                     'computer_order': order,
                     'computer_order_updated_at': ts,
                     'known_computers': normalize_known_computers(known) if isinstance(known, list) else [],
-                }
+                })
+                try:
+                    prefs['quick_links'] = normalize_quick_links(raw.get('quick_links', []))
+                except ValueError:
+                    pass
+                else:
+                    ts = raw.get('quick_links_updated_at', 0)
+                    if type(ts) is int and 0 <= ts <= 10**15:
+                        prefs['quick_links_updated_at'] = ts
     except (OSError, ValueError):
         pass
     finally:
@@ -205,7 +267,7 @@ def _load_stored_ui_preferences(board):
         return prefs
 
 
-def load_ui_preferences(board, *, include_known_computers=True):
+def load_ui_preferences(board, *, include_known_computers=True, include_quick_links=None):
     prefs = _load_stored_ui_preferences(board)
     result = {
         'computer_order': list(prefs['computer_order']),
@@ -214,13 +276,19 @@ def load_ui_preferences(board, *, include_known_computers=True):
     if include_known_computers:
         local_peers = _load_local_peers(board)
         result['known_computers'] = _merge_known_computers(local_peers, prefs.get('known_computers', []))
+    if include_quick_links is None:
+        include_quick_links = include_known_computers
+    if include_quick_links:
+        result['quick_links'] = [dict(link) for link in prefs.get('quick_links', [])]
+        result['quick_links_updated_at'] = prefs.get('quick_links_updated_at', 0)
     return result
 
 
 def save_ui_preferences(
     board, computer_order=_UI_PREF_UNSET, computer_order_updated_at=None, known_computers=_UI_PREF_UNSET,
+    quick_links=_UI_PREF_UNSET,
 ):
-    """Persist tab order and synced computer metadata, then notify watching streams."""
+    """Persist interface preferences and notify watching streams."""
     if computer_order is not _UI_PREF_UNSET:
         order = normalize_computer_order(computer_order)
         if computer_order_updated_at is None:
@@ -230,6 +298,7 @@ def save_ui_preferences(
         else:
             raise ValueError('computer_order_updated_at')
     known = normalize_known_computers(known_computers) if known_computers is not _UI_PREF_UNSET else []
+    links = normalize_quick_links(quick_links) if quick_links is not _UI_PREF_UNSET else None
     prefs_path = paths.DATA_DIR / UI_PREFERENCES_FILENAME
     with _file_persist_lock(board):
         current = _load_stored_ui_preferences(board)
@@ -238,6 +307,9 @@ def save_ui_preferences(
             next_prefs.update(computer_order=order, computer_order_updated_at=incoming_ts)
         if known:
             next_prefs['known_computers'] = _merge_known_computers(known, current.get('known_computers', []))
+        if links is not None and links != current.get('quick_links', []):
+            next_prefs.update(quick_links=links, quick_links_updated_at=max(
+                int(time.time() * 1000), current.get('quick_links_updated_at', 0) + 1))
         if next_prefs == current:
             return False
         _persist_session_json(prefs_path, next_prefs)

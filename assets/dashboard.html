@@ -2081,6 +2081,15 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
 }
 @media (max-width:540px){.cn-theme-grid{grid-template-columns:minmax(0,1fr)}}
 @media(prefers-reduced-motion:reduce){.cn-modal{animation:none}}
+
+.quick-links-edit-list{display:grid;gap:8px}
+.quick-links-edit-list:empty{display:none}
+.quick-links-edit-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:8px;padding:10px;border:1px solid var(--border-subtle);border-radius:9px}
+.quick-links-edit-row .cn-input{width:100%;min-width:0;box-sizing:border-box}
+.quick-links-row-actions{grid-column:1/-1;justify-content:flex-end}
+.quick-links-feedback{margin:0;color:var(--text-secondary);font-size:12px}
+.quick-links-feedback:empty{display:none}
+@media(max-width:520px){.quick-links-edit-row{grid-template-columns:minmax(0,1fr)}}
 .quota-usage-backdrop{--quota-track:var(--bg-muted);--quota-fill:#2563eb}
 .quota-usage-modal.cn-modal{width:min(880px,100%);background:var(--bg-canvas);color:var(--text-primary);font-variant-numeric:tabular-nums}
 .quota-usage-header{flex-wrap:wrap;gap:10px}
@@ -3085,6 +3094,15 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   .computer-popover,.computer-bind-modal,.computer-dot.is-connecting,.shell.is-computer-switching::before,.computer-skeleton-line,.board-loading-spinner{animation:none}
   .computer-tabs.is-reordering .computer-tab:not(.is-dragging),.computer-tab.is-settling{transition:none}
 }
+
+.quick-links-bar:not([hidden]){display:flex;gap:5px;overflow-x:auto;padding:2px;margin:5px -2px -2px}
+.tatai-share-guest .quick-links-bar{display:none!important}
+.quick-link-pill{display:inline-flex;align-items:center;gap:5px;flex:0 0 auto;max-width:100%;padding:3px 8px;border:1px solid var(--border-default);border-radius:999px;background:var(--bg-surface);color:var(--text-primary);font-size:11.5px;text-decoration:none}
+.quick-link-pill span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.quick-link-pill svg{width:12px;height:12px;flex:none;color:var(--text-secondary)}
+.quick-link-pill:hover{background:var(--bg-canvas);border-color:var(--border-strong)}
+.quick-link-pill:focus-visible{outline:2px solid var(--accent-ink);outline-offset:1px}
+@media(max-width:760px){.quick-links-bar{order:7;flex:1 0 100%;min-width:0}}
 /* Git checkout controls use the board's existing surface and status tokens. */
 .worktree-create {
   min-width: 0;
@@ -5139,7 +5157,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
 </style>
 </head>
 <body><main class="shell" id="shell">
-  <aside class="sidebar" id="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="5.5,6.6 18.5,6.6 16.3,11 7.7,11" fill="#38bdf8" fill-opacity="0.3"/><path d="M10 6.6L10.5 11M14 6.6L13.5 11" stroke-width="1.25"/><path d="M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8"/><circle cx="12" cy="2.4" r="1.2" fill="#56dcff" stroke="none"/></svg></span><div class="brand-title-wrap"><h1>Tower</h1><span id="connection" class="connection loading" title="看板服务连接中…">看板服务连接中…</span></div><button type="button" class="sidebar-icon-btn sidebar-collapse-btn" id="sidebar-collapse-btn" aria-label="收起会话列表" title="收起左侧会话列表（⌘\）" aria-expanded="true" aria-controls="sidebar"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11"/></svg></button><button type="button" class="sidebar-search-toggle" id="task-search-toggle" aria-label="搜索会话" aria-expanded="false" aria-controls="sidebar-search" title="搜索会话（⌘K 或 /）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg></button><button type="button" class="sidebar-icon-btn" id="open-schedules" aria-label="定时任务" title="定时任务" aria-haspopup="dialog" aria-controls="schedules-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="6.25"/><path d="M9 5.5V9l2.5 1.5"/></svg><span id="schedules-badge" hidden aria-hidden="true"></span></button><button type="button" class="sidebar-icon-btn" id="open-capability-sync" aria-label="能力同步" title="能力同步" aria-haspopup="dialog" aria-controls="capability-sync-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h11m-3-3 3 3-3 3M15 12H4m3-3-3 3 3 3"/></svg><span class="console-count-pill settings-icon-badge" id="capability-sync-badge" hidden aria-hidden="true"></span></button><button type="button" class="sidebar-icon-btn sidebar-settings-btn" id="open-settings" aria-label="打开设置" title="打开 Tower 设置" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="2.5"/><path d="M14.7 11a1.2 1.2 0 0 0 .24 1.32l.04.04a1.45 1.45 0 1 1-2.05 2.05l-.04-.04a1.2 1.2 0 0 0-1.32-.24 1.2 1.2 0 0 0-.73 1.1v.12a1.45 1.45 0 1 1-2.9 0v-.06a1.2 1.2 0 0 0-.78-1.1 1.2 1.2 0 0 0-1.32.24l-.04.04a1.45 1.45 0 1 1-2.05-2.05l.04-.04a1.2 1.2 0 0 0 .24-1.32 1.2 1.2 0 0 0-1.1-.73h-.12a1.45 1.45 0 1 1 0-2.9h.06a1.2 1.2 0 0 0 1.1-.78 1.2 1.2 0 0 0-.24-1.32l-.04-.04a1.45 1.45 0 1 1 2.05-2.05l.04.04a1.2 1.2 0 0 0 1.32.24h.06a1.2 1.2 0 0 0 .73-1.1v-.12a1.45 1.45 0 1 1 2.9 0v.06a1.2 1.2 0 0 0 .73 1.1 1.2 1.2 0 0 0 1.32-.24l.04-.04a1.45 1.45 0 1 1 2.05 2.05l-.04.04a1.2 1.2 0 0 0-.24 1.32v.06a1.2 1.2 0 0 0 1.1.73h.12a1.45 1.45 0 1 1 0 2.9h-.06a1.2 1.2 0 0 0-1.1.73z"/></svg><span class="console-count-pill settings-icon-badge" id="settings-pairing-badge" hidden>0</span></button><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="computer-switcher-slot" id="computer-switcher-slot" hidden></div><div class="counts" hidden><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span></div></div><div class="sidebar-search" id="sidebar-search" hidden><div class="sidebar-search-field"><svg class="sidebar-search-icon" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg><input type="search" id="task-search" autocomplete="off" spellcheck="false" placeholder="搜索标题、消息内容、项目或 ID（/）" aria-label="搜索会话"><kbd class="sidebar-search-kbd" aria-hidden="true">⌘K</kbd><button type="button" id="task-search-clear" class="sidebar-search-clear" aria-label="清空搜索" hidden>×</button></div><button type="button" id="task-search-cancel" class="sidebar-search-cancel">取消</button></div><div class="listlabel"><span id="list-label" class="sr-only">最近任务</span><div class="view-bar"><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">按项目</button><button type="button" data-mode="group" id="list-mode-group" title="按群组和话题排列，快速切换群内话题会话">按群</button></div><div class="host-filters-slot" id="host-filters-slot" hidden></div></div><div class="quick-utils" id="list-quick-utils"></div></div>
+  <aside class="sidebar" id="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="5.5,6.6 18.5,6.6 16.3,11 7.7,11" fill="#38bdf8" fill-opacity="0.3"/><path d="M10 6.6L10.5 11M14 6.6L13.5 11" stroke-width="1.25"/><path d="M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8"/><circle cx="12" cy="2.4" r="1.2" fill="#56dcff" stroke="none"/></svg></span><div class="brand-title-wrap"><h1>Tower</h1><span id="connection" class="connection loading" title="看板服务连接中…">看板服务连接中…</span></div><button type="button" class="sidebar-icon-btn sidebar-collapse-btn" id="sidebar-collapse-btn" aria-label="收起会话列表" title="收起左侧会话列表（⌘\）" aria-expanded="true" aria-controls="sidebar"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11"/></svg></button><button type="button" class="sidebar-search-toggle" id="task-search-toggle" aria-label="搜索会话" aria-expanded="false" aria-controls="sidebar-search" title="搜索会话（⌘K 或 /）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg></button><button type="button" class="sidebar-icon-btn" id="open-schedules" aria-label="定时任务" title="定时任务" aria-haspopup="dialog" aria-controls="schedules-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="6.25"/><path d="M9 5.5V9l2.5 1.5"/></svg><span id="schedules-badge" hidden aria-hidden="true"></span></button><button type="button" class="sidebar-icon-btn" id="open-capability-sync" aria-label="能力同步" title="能力同步" aria-haspopup="dialog" aria-controls="capability-sync-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h11m-3-3 3 3-3 3M15 12H4m3-3-3 3 3 3"/></svg><span class="console-count-pill settings-icon-badge" id="capability-sync-badge" hidden aria-hidden="true"></span></button><button type="button" class="sidebar-icon-btn sidebar-settings-btn" id="open-settings" aria-label="打开设置" title="打开 Tower 设置" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="2.5"/><path d="M14.7 11a1.2 1.2 0 0 0 .24 1.32l.04.04a1.45 1.45 0 1 1-2.05 2.05l-.04-.04a1.2 1.2 0 0 0-1.32-.24 1.2 1.2 0 0 0-.73 1.1v.12a1.45 1.45 0 1 1-2.9 0v-.06a1.2 1.2 0 0 0-.78-1.1 1.2 1.2 0 0 0-1.32.24l-.04.04a1.45 1.45 0 1 1-2.05-2.05l.04-.04a1.2 1.2 0 0 0 .24-1.32 1.2 1.2 0 0 0-1.1-.73h-.12a1.45 1.45 0 1 1 0-2.9h.06a1.2 1.2 0 0 0 1.1-.78 1.2 1.2 0 0 0-.24-1.32l-.04-.04a1.45 1.45 0 1 1 2.05-2.05l.04.04a1.2 1.2 0 0 0 1.32.24h.06a1.2 1.2 0 0 0 .73-1.1v-.12a1.45 1.45 0 1 1 2.9 0v.06a1.2 1.2 0 0 0 .73 1.1 1.2 1.2 0 0 0 1.32-.24l.04-.04a1.45 1.45 0 1 1 2.05 2.05l-.04.04a1.2 1.2 0 0 0-.24 1.32v.06a1.2 1.2 0 0 0 1.1.73h.12a1.45 1.45 0 1 1 0 2.9h-.06a1.2 1.2 0 0 0-1.1.73z"/></svg><span class="console-count-pill settings-icon-badge" id="settings-pairing-badge" hidden>0</span></button><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="computer-switcher-slot" id="computer-switcher-slot" hidden></div><div class="quick-links-bar" id="quick-links-bar" role="navigation" aria-label="快捷入口" hidden></div><div class="counts" hidden><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span></div></div><div class="sidebar-search" id="sidebar-search" hidden><div class="sidebar-search-field"><svg class="sidebar-search-icon" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg><input type="search" id="task-search" autocomplete="off" spellcheck="false" placeholder="搜索标题、消息内容、项目或 ID（/）" aria-label="搜索会话"><kbd class="sidebar-search-kbd" aria-hidden="true">⌘K</kbd><button type="button" id="task-search-clear" class="sidebar-search-clear" aria-label="清空搜索" hidden>×</button></div><button type="button" id="task-search-cancel" class="sidebar-search-cancel">取消</button></div><div class="listlabel"><span id="list-label" class="sr-only">最近任务</span><div class="view-bar"><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">按项目</button><button type="button" data-mode="group" id="list-mode-group" title="按群组和话题排列，快速切换群内话题会话">按群</button></div><div class="host-filters-slot" id="host-filters-slot" hidden></div></div><div class="quick-utils" id="list-quick-utils"></div></div>
     <section id="draft-dock" class="draft-dock" aria-label="新建会话草稿" hidden></section>
     <nav id="list" class="task-list"><div class="sidebar-empty">正在读取任务…</div></nav>
     <section id="integrator-dock" class="integrator-dock" aria-labelledby="integrator-dock-title" hidden>
@@ -19071,6 +19089,222 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     };
   }
 
+  // web/src/quick-links.js
+  var MAX_QUICK_LINKS = 12;
+  var SPACE2 = /[\p{White_Space}\x1c-\x1f]+/gu;
+  var INVALID_URL_CHAR = /[\p{White_Space}\p{Surrogate}\x00-\x1f\x7f]/u;
+  function quickLinkLabel(raw) {
+    if (typeof raw !== "string") return "";
+    const label = raw.replace(SPACE2, " ").replace(/^ | $/g, "");
+    return [...label].length <= 32 && !/\p{Surrogate}/u.test(label) ? label : "";
+  }
+  function quickLinkUrl(raw) {
+    if (typeof raw !== "string" || [...raw].length > 2048 || INVALID_URL_CHAR.test(raw) || !/^https?:\/\/[^/?#]+/i.test(raw)) return "";
+    try {
+      const url = new URL(raw);
+      return url.host && (url.protocol === "https:" || url.protocol === "http:") ? raw : "";
+    } catch {
+      return "";
+    }
+  }
+  function externalIcon(doc2) {
+    const ns = "http://www.w3.org/2000/svg";
+    const icon = doc2.createElementNS(ns, "svg");
+    for (const [key, value] of Object.entries({
+      viewBox: "0 0 16 16",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.4",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": "true"
+    })) icon.setAttribute(key, value);
+    const path = doc2.createElementNS(ns, "path");
+    path.setAttribute("d", "M9 3h4v4m0-4L7 9m0-5H4a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V9");
+    icon.append(path);
+    return icon;
+  }
+  function createQuickLinks({ document: doc2, isGuest: isGuest2 }) {
+    let version = -1;
+    function update(prefs) {
+      const bar = doc2.getElementById("quick-links-bar");
+      if (!bar) return;
+      if (isGuest2() || doc2.documentElement?.classList?.contains("tatai-share-guest") || !Array.isArray(prefs?.quick_links)) {
+        version = -1;
+        bar.hidden = true;
+        bar.replaceChildren();
+        return;
+      }
+      const nextVersion = Number(prefs.quick_links_updated_at) || 0;
+      if (nextVersion <= version) return;
+      version = nextVersion;
+      const anchors = [];
+      for (const link of prefs.quick_links.slice(0, MAX_QUICK_LINKS)) {
+        const label = quickLinkLabel(link?.label);
+        const href = quickLinkUrl(link?.url);
+        if (!label || !href) continue;
+        anchors.push(el(doc2, "a", {
+          className: "quick-link-pill",
+          href,
+          target: "_blank",
+          rel: "noopener noreferrer",
+          title: label
+        }, el(doc2, "span", { text: label }), externalIcon(doc2)));
+      }
+      bar.replaceChildren(...anchors);
+      bar.hidden = !anchors.length;
+    }
+    return { update };
+  }
+
+  // web/src/settings/quick-links-tab.js
+  function createQuickLinksTab({ net: net2, doc: doc2, onSaved }) {
+    let root;
+    let draft = [];
+    let ready = false;
+    let busy = false;
+    let status = "正在加载…";
+    const alive = () => root && !net2.settingsSignal?.aborted;
+    const button = (text, click, { disabled = busy, primary = false, label } = {}) => el(doc2, "button", {
+      type: "button",
+      text,
+      disabled,
+      className: `cn-btn cn-btn-${primary ? "primary" : "secondary"}`,
+      attrs: { "aria-label": label },
+      on: { click }
+    });
+    async function load() {
+      ready = false;
+      status = "正在加载…";
+      render();
+      try {
+        const res = await requestJson2(net2, "/api/ui-preferences");
+        if (!alive()) return;
+        if (!res.ok || !Array.isArray(res.data?.quick_links)) {
+          status = "无法读取快捷入口。";
+        } else {
+          draft = res.data.quick_links.map((link) => ({ ...link }));
+          ready = true;
+          status = "";
+        }
+      } catch {
+        status = "无法读取快捷入口。";
+      }
+      if (alive()) render();
+    }
+    async function save() {
+      if (draft.length > MAX_QUICK_LINKS) {
+        status = `最多保存 ${MAX_QUICK_LINKS} 条快捷入口。`;
+        render();
+        return;
+      }
+      const links = draft.map((link) => ({
+        ...link.id ? { id: link.id } : {},
+        label: quickLinkLabel(link.label),
+        url: quickLinkUrl(link.url)
+      }));
+      const invalid = links.findIndex((link) => !link.label || !link.url);
+      if (invalid !== -1) {
+        status = `请检查第 ${invalid + 1} 条入口。名称须为 1–32 个字符，网址须为有效的 HTTP 或 HTTPS 地址，且不含空白。`;
+        render();
+        root.querySelectorAll(".quick-links-edit-row")[invalid]?.querySelector(links[invalid].label ? "input[type=url]" : "input[type=text]")?.focus();
+        return;
+      }
+      busy = true;
+      status = "正在保存…";
+      render();
+      try {
+        const res = await requestJson2(net2, "/api/ui-preferences", { method: "POST", body: { quick_links: links } });
+        if (!alive()) return;
+        if (res.ok && Array.isArray(res.data?.quick_links)) {
+          draft = res.data.quick_links.map((link) => ({ ...link }));
+          onSaved?.(res.data);
+          status = "已保存";
+        } else {
+          status = res.status === 403 ? "当前身份无权修改快捷入口。" : "保存失败，请重试。";
+        }
+      } catch {
+        status = "保存失败，请重试。";
+      } finally {
+        busy = false;
+        if (alive()) render();
+      }
+    }
+    function move(index, offset) {
+      const next = index + offset;
+      [draft[index], draft[next]] = [draft[next], draft[index]];
+      render();
+      root.querySelectorAll(".quick-links-edit-row")[next]?.querySelector("input")?.focus();
+    }
+    function field(row, key, title, index) {
+      const type = key === "url" ? "url" : "text";
+      return el(
+        doc2,
+        "label",
+        { className: "cn-field" },
+        el(doc2, "span", { className: "cn-field-label", text: title }),
+        el(doc2, "input", {
+          className: "cn-input",
+          type,
+          value: row[key],
+          disabled: busy,
+          attrs: { spellcheck: "false", "aria-label": `第 ${index + 1} 条入口${title}` },
+          on: { input: (event) => {
+            row[key] = event.target.value;
+            status = "";
+            root.querySelector('[role="status"]').textContent = "";
+          } }
+        })
+      );
+    }
+    function render() {
+      clear(root);
+      const feedback = el(doc2, "p", { className: "quick-links-feedback", text: status, attrs: { role: "status" } });
+      if (!ready) {
+        root.append(feedback);
+        if (status !== "正在加载…") root.append(button("重试", load));
+        return;
+      }
+      const rows2 = draft.map((row, index) => el(
+        doc2,
+        "div",
+        { className: "quick-links-edit-row" },
+        field(row, "label", "名称", index),
+        field(row, "url", "网址", index),
+        el(
+          doc2,
+          "div",
+          { className: "cn-btn-row quick-links-row-actions" },
+          button("↑", () => move(index, -1), { disabled: busy || index === 0, label: `上移第 ${index + 1} 条入口` }),
+          button("↓", () => move(index, 1), { disabled: busy || index === draft.length - 1, label: `下移第 ${index + 1} 条入口` }),
+          button("删除", () => {
+            draft.splice(index, 1);
+            render();
+          }, { label: `删除第 ${index + 1} 条入口` })
+        )
+      ));
+      const add = button("添加入口", () => {
+        draft.push({ label: "", url: "" });
+        render();
+        root.querySelector(".quick-links-edit-row:last-child input")?.focus();
+      }, { disabled: busy || draft.length >= MAX_QUICK_LINKS });
+      root.append(
+        el(doc2, "div", { className: "quick-links-edit-list" }, ...rows2),
+        el(doc2, "div", { className: "cn-btn-row" }, add, button("保存", save, { primary: true })),
+        feedback
+      );
+    }
+    return {
+      mount(panel) {
+        root = panel;
+        return load();
+      },
+      destroy() {
+        root = null;
+      }
+    };
+  }
+
   // web/src/settings/remote-tab.js
   var DEFAULT_OFFICIAL_RELAY_URL2 = "https://jofun.net/tower";
   var SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/;
@@ -21879,6 +22113,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     { id: "teams", label: "多 Agent 编队", localOnly: false },
     { id: "permissions", label: "权限默认值", localOnly: false },
     { id: "appearance", label: "外观与皮肤", localOnly: false },
+    { id: "quick-links", label: "快捷入口", localOnly: false },
     { id: "remote", label: "远程访问与设备", localOnly: false },
     { id: "feishu", label: "通知与集成", localOnly: false },
     { id: "capability-sync", label: "能力同步", localOnly: false },
@@ -21927,7 +22162,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       if (!doc2) return null;
       return typeof doc2.getElementById === "function" && doc2.getElementById("console-modal-root") || doc2.body || doc2.documentElement;
     }
-    const availableTabs = () => SETTINGS_TABS.filter((tab) => tab.id !== "capability-sync" || capabilitySync2 && !isGuest2());
+    const availableTabs = () => SETTINGS_TABS.filter((tab) => (tab.id !== "capability-sync" || capabilitySync2 && !isGuest2()) && (tab.id !== "quick-links" || !isGuest2()));
     function makeTabController(tabId, signal) {
       const transport = net2?.transport;
       const sameComputer = () => net2?.transport === transport;
@@ -21961,6 +22196,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           } });
         case "appearance":
           return createAppearanceTab({ doc: doc2, themes: themes2, onNotify: common.onNotify });
+        case "quick-links":
+          return createQuickLinksTab({ ...common, onSaved: (prefs) => {
+            if (sameComputer() && !isGuest2()) hooks.onQuickLinksSaved?.(prefs);
+          } });
         case "remote":
           return createRemoteTab({
             ...common,
@@ -23756,6 +23995,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
   var approvals = createApprovals({ net, i18n, capabilities });
   var toast = createToast({ document: doc });
   var isGuest = () => Boolean(globalThis.Tatai?.shareGuest?.active);
+  var quickLinks = createQuickLinks({ document: doc, isGuest });
   var capabilitySync = createCapabilitySync({
     net,
     i18n,
@@ -23837,6 +24077,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     health,
     schedules,
     capabilitySync,
+    quickLinks,
     quotaUsage: createQuotaUsage({ net, document: doc }),
     onboarding,
     tabBadge
@@ -41640,6 +41881,7 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false}={}){
   };
   if(paused())return;
   if(typeof isShareGuest==='function'&&isShareGuest()){
+    if(typeof Tatai!=='undefined')Tatai.quickLinks?.update();
     try{
       const data=await fetchBoardJson('/api/share/session');
       if(staleComputer()||paused())return;
@@ -41716,6 +41958,7 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false}={}){
     antigravityStatus=data.antigravity||null;
     if(data.installed_hosts&&typeof setInstalledHosts==='function')setInstalledHosts(data.installed_hosts);
     else if(typeof syncQuotaVisibility==='function')syncQuotaVisibility();
+    if(typeof Tatai!=='undefined')Tatai.quickLinks?.update(data.ui_preferences);
     if(data.ui_preferences&&typeof Tatai!=='undefined'&&typeof Tatai.computers?.syncPreferences==='function'){
       Tatai.computers.syncPreferences(data.ui_preferences,(typeof currentActiveComputerId==='function'?currentActiveComputerId():'')||'local');
     }
@@ -48931,6 +49174,9 @@ $('create-new-task').addEventListener('click',()=>{
   });
 
   Tatai.settings?.bindHooks?.({
+    onQuickLinksSaved(prefs){
+      Tatai.quickLinks?.update(prefs);
+    },
     onPermissionsSaved(){
       Tatai.approvals?.loadPermissions?.({force:true});
       if(typeof showTask==='function')showTask();
@@ -49505,6 +49751,7 @@ function handleComputerSwitched(detail){
   if(!detail)return;
   if(typeof closeTeamMentionPopover==='function')closeTeamMentionPopover();
   const prevId=detail.prevId,nextId=detail.id;
+  if(typeof Tatai!=='undefined')Tatai.quickLinks?.update();
   const urlTarget=typeof consumePendingUrlTarget==='function'?consumePendingUrlTarget(nextId):null;
   const targetSessionId=urlTarget?.sessionId||null;
   if(!urlTarget&&typeof cancelPendingUrlPeer==='function')cancelPendingUrlPeer();

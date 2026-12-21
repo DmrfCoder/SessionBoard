@@ -455,6 +455,106 @@ class BoardHTTPTest(unittest.TestCase):
         self.assertEqual(status, 200, body)
         self.assertEqual(json.loads(body)['known_computers'], known)
 
+    def test_quick_links_crud_persistence_and_visibility(self):
+        api = '/api/ui-preferences'
+        owner = {'Cookie': self.board.auth.session_cookie_header().split(';', 1)[0]}
+        remote = {
+            web_auth.HEADER_CONNECTOR_TOKEN: self.board.connector_token,
+            web_auth.HEADER_REMOTE_PRINCIPAL: web_auth.REMOTE_PRINCIPAL_VALUE,
+            web_auth.HEADER_REMOTE_DEVICE_ID: 'A' * 43,
+        }
+        path = self.folder / 'ui-preferences.json'
+        old = {
+            'computer_order': ['peer'], 'computer_order_updated_at': 123,
+            'known_computers': [{'agent_id': 'peer', 'slug': 'test-peer'}],
+        }
+        path.write_text(json.dumps(old), encoding='utf-8')
+        initial = json.loads(self.call(api, extra_headers=owner)[1])
+        self.assertEqual(initial, {**old, 'quick_links': [], 'quick_links_updated_at': 0})
+
+        event_seq = self.board.event_seq
+        links = [{'label': '  Example  docs ', 'url': 'https://example.com/docs'},
+                 {'id': 'home', 'label': 'Home', 'url': 'http://example.com/'}]
+        status, raw = self.call(api, 'POST', {'quick_links': links}, extra_headers=remote)
+        self.assertEqual(status, 200, raw)
+        saved = json.loads(raw)
+        docs, home = saved['quick_links']
+        self.assertRegex(docs['id'], r'^ql_[a-f0-9]{12}$')
+        self.assertEqual(docs['label'], 'Example docs')
+        self.assertEqual(home, links[1])
+        self.assertTrue(saved['updated'])
+        self.assertGreater(saved['quick_links_updated_at'], 0)
+        self.assertEqual(self.board.event_seq, event_seq + 1)
+        again = json.loads(self.call(api, 'POST', {'quick_links': links}, extra_headers=remote)[1])
+        self.assertFalse(again['updated'])
+        self.assertEqual(self.board.event_seq, event_seq + 1)
+
+        self.board.ui_preferences = None
+        for endpoint in (api, '/api/sessions', '/api/summary'):
+            with self.subTest(endpoint=endpoint):
+                status, raw = self.call(endpoint, extra_headers=owner)
+                self.assertEqual(status, 200, raw)
+                payload = json.loads(raw)
+                prefs = payload.get('ui_preferences', payload)
+                self.assertEqual(prefs['quick_links'], saved['quick_links'])
+                self.assertEqual(prefs['quick_links_updated_at'], saved['quick_links_updated_at'])
+                anonymous = json.loads(self.call(endpoint)[1])
+                self.assertNotIn('quick_links', anonymous.get('ui_preferences', anonymous))
+
+        guest = {web_auth.HEADER_CONNECTOR_TOKEN: self.board.connector_token,
+                 web_auth.HEADER_REMOTE_PRINCIPAL: web_auth.SHARE_GUEST_PRINCIPAL_VALUE,
+                 web_auth.HEADER_SHARE_ID: self.board.share_store().create(
+                     SID, mode='chat', tool_policy='readonly').share_id_str}
+        for endpoint in (api, '/api/sessions', '/api/summary'):
+            status, raw = self.call(endpoint, extra_headers=guest)
+            self.assertEqual(status, 403, raw)
+            self.assertNotIn(b'example.com', raw)
+        self.assertEqual(self.call(api, 'POST', {'quick_links': []}, extra_headers=guest)[0], 403)
+        self.assertEqual(self.call(api, 'POST', {'quick_links': []})[0], 403)
+        self.assertEqual(self.board.event_seq, event_seq + 1)
+
+        reordered = [home, {**docs, 'label': 'Updated'}]
+        edited = json.loads(self.call(api, 'POST', {'quick_links': reordered}, extra_headers=owner)[1])
+        self.assertEqual(edited['quick_links'], reordered)
+        self.assertGreater(edited['quick_links_updated_at'], saved['quick_links_updated_at'])
+        status, raw = self.call(api, 'POST', {'quick_links': []}, extra_headers=owner)
+        self.assertEqual(status, 200, raw)
+        deleted = json.loads(raw)
+        self.assertEqual(deleted['quick_links'], [])
+        self.assertGreater(deleted['quick_links_updated_at'], edited['quick_links_updated_at'])
+        self.assertEqual(self.board.event_seq, event_seq + 3)
+        self.assertEqual(json.loads(path.read_text()), {
+            **old, 'quick_links': [], 'quick_links_updated_at': deleted['quick_links_updated_at'],
+        })
+
+    def test_quick_links_validation_and_full_list_at_url_limit(self):
+        headers = {'Cookie': self.board.auth.session_cookie_header().split(';', 1)[0]}
+        api = '/api/ui-preferences'
+        good = {'label': 'Example', 'url': 'https://example.com/'}
+        invalid_urls = ['javascript:alert(1)', 'data:text/plain,test', 'file:///tmp/example',
+                        '/relative', '//example.com', 'https:///missing-host', 'http://',
+                        'https://[invalid', 'https://example.com/\nfoo', 'https://example.com/\x7f',
+                        'https://example.com/\xa0', 'https://example.com/a b', good['url'] + 'x' * 2048]
+        invalid = [None, {}, [None], [good] * 13, [{'url': good['url']}],
+                   [{**good, 'label': ' ' * 3}], [{**good, 'label': 'a' * 33}],
+                   [{**good, 'label': 2}], [{**good, 'url': 2}], [{**good, 'extra': 'x'}],
+                   [{**good, 'id': None}], [{**good, 'id': 'with.dot'}],
+                   [{**good, 'id': 'same'}] * 2]
+        invalid.extend([{**good, 'url': url}] for url in invalid_urls)
+        event_seq = self.board.event_seq
+        for links in invalid:
+            with self.subTest(links=str(links)[:90]):
+                status, body = self.call(api, 'POST', {'quick_links': links}, extra_headers=headers)
+                self.assertEqual(status, 400, body)
+        self.assertEqual(self.board.event_seq, event_seq)
+        long_url = good['url'] + '😀' * (2048 - len(good['url']))
+        full = [{'label': f'Example {i}', 'url': long_url} for i in range(12)]
+        status, raw = self.call(api, 'POST', {'quick_links': full}, extra_headers=headers)
+        self.assertEqual(status, 200, raw[:200])
+        self.assertEqual(len(json.loads(raw)['quick_links']), 12)
+        self.board.ui_preferences = None
+        self.assertEqual(len(json.loads(self.call(api, extra_headers=headers)[1])['quick_links']), 12)
+
     def test_read_surfaces_and_removed_business_routes(self):
         for path in ['/','/assets/vendor/marked.umd.js','/health','/api/sessions','/api/models',
                      '/api/usage-limits',f'/api/sessions/{SID}/questions']:

@@ -674,15 +674,20 @@ async function runFullShellMatrix(t, { realRelay }) {
   assert.equal('resume_command' in sessionsJson.sessions[0], false, 'remote session omits local resume_command');
 
   const knownComputer = {agent_id: 'test-mini', slug: 'jingang', alias: 'mac_mini'};
+  const quickLinks = [{id: 'docs', label: 'Docs', url: 'https://example.com/docs'}];
   const preferencesRes = await net.request('/api/ui-preferences', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({known_computers: [{...knownComputer, device_private_pkcs8: 'test-private-marker'.repeat(300)}]}),
+    body: JSON.stringify({
+      known_computers: [{...knownComputer, device_private_pkcs8: 'test-private-marker'.repeat(300)}],
+      quick_links: quickLinks,
+    }),
   });
   assert.equal(preferencesRes.status, 200);
   assert.deepEqual(JSON.parse(await preferencesRes.text()).known_computers, [knownComputer]);
   const nextSessions = JSON.parse(await (await net.request('/api/sessions')).text());
   assert.deepEqual(nextSessions.ui_preferences.known_computers, [knownComputer]);
+  assert.deepEqual(nextSessions.ui_preferences.quick_links, quickLinks);
   const pool = page.context.Tatai.computers;
   pool.syncPreferences(nextSessions.ui_preferences, savedRecord.agentId);
   const lockedTab = [...page.doc.body.walk()].find((el) => el.dataset?.computerId === knownComputer.agent_id);

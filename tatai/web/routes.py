@@ -76,7 +76,7 @@ from tatai.web.handlers.capability_sync import CAPABILITY_GET_ROUTES, CAPABILITY
 from tatai.web.handlers.schedules import ScheduleHandlers
 from tatai.web.handlers.sessions import (
     apply_topic_fields, build_recent_topics, load_custom_titles, load_session_topics,
-    load_ui_preferences, normalize_topic_field, save_ui_preferences, set_custom_session_title,
+    can_sync_private_ui_preferences, load_ui_preferences, normalize_topic_field, save_ui_preferences, set_custom_session_title,
 )
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 from tatai.web.limits import MAX_PROMPT_BODY
@@ -1305,7 +1305,7 @@ def get_sessions(self, path, match):
     principal = self.current_principal()
     is_local = self.from_local_browser()
     include_questions = principal.authenticated and principal.kind != 'share_guest'
-    include_known_computers = _can_sync_known_computers(self)
+    include_known_computers = can_sync_private_ui_preferences(self)
     query = parse_qs(urlsplit(getattr(self, 'path', path)).query)
     slim = 'full' not in query.get('detail', ())
     raw_group_id = (query.get('group_id') or [None])[0]
@@ -1451,13 +1451,8 @@ def get_session_search(self, path, match):
     self.handle_session_search()
 
 
-def _can_sync_known_computers(handler):
-    principal = handler.current_principal()
-    return principal.authenticated and (principal.is_local or principal.kind == 'remote_device')
-
-
 def get_ui_preferences(self, path, match):
-    self.send_json(200, load_ui_preferences(self.server, include_known_computers=_can_sync_known_computers(self)))
+    self.send_json(200, load_ui_preferences(self.server, include_known_computers=can_sync_private_ui_preferences(self)))
 
 
 def post_ui_preferences(self, path, match):
@@ -1469,15 +1464,15 @@ def post_ui_preferences(self, path, match):
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         self.send_json(400, {'error': 'invalid json'})
         return
-    if not isinstance(payload, dict) or not {'computer_order', 'known_computers'}.intersection(payload):
-        self.send_json(400, {'error': 'computer_order or known_computers required'})
+    if not isinstance(payload, dict) or not {'computer_order', 'known_computers', 'quick_links'}.intersection(payload):
+        self.send_json(400, {'error': 'computer_order, known_computers or quick_links required'})
         return
-    include_known = _can_sync_known_computers(self)
-    if 'known_computers' in payload and not include_known:
+    include_known = can_sync_private_ui_preferences(self)
+    if {'known_computers', 'quick_links'}.intersection(payload) and not include_known:
         self.send_json(403, {'error': 'forbidden'})
         return
     try:
-        fields = ('computer_order', 'computer_order_updated_at', 'known_computers')
+        fields = ('computer_order', 'computer_order_updated_at', 'known_computers', 'quick_links')
         updated = save_ui_preferences(self.server, **{key: payload[key] for key in fields if key in payload})
     except ValueError as exc:
         self.send_json(400, {'error': str(exc)})

@@ -46,7 +46,8 @@ CAPABILITY_DEFAULTS = {FOLDER_BROWSE: True, GLOBAL_SETTINGS: False}
 
 KIB = 1024
 MIB = 1024 * KIB
-UI_PREFERENCES_MAX_BODY = 16 * KIB
+# Allow a full quick-links list even with non-ASCII URLs encoded as JSON surrogate pairs.
+UI_PREFERENCES_MAX_BODY = 384 * KIB
 
 
 def _absolute_path(value):

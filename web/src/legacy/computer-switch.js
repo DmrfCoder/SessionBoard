@@ -506,6 +506,7 @@ function handleComputerSwitched(detail){
   if(!detail)return;
   if(typeof closeTeamMentionPopover==='function')closeTeamMentionPopover();
   const prevId=detail.prevId,nextId=detail.id;
+  if(typeof Tatai!=='undefined')Tatai.quickLinks?.update();
   const urlTarget=typeof consumePendingUrlTarget==='function'?consumePendingUrlTarget(nextId):null;
   const targetSessionId=urlTarget?.sessionId||null;
   if(!urlTarget&&typeof cancelPendingUrlPeer==='function')cancelPendingUrlPeer();

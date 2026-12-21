@@ -9,6 +9,7 @@ import {clear, el, noticeBox} from './dom.js';
 import {createFeishuTab} from './feishu-tab.js';
 import {createHostsTab} from './hosts-tab.js';
 import {createPermissionsTab} from './permissions-tab.js';
+import {createQuickLinksTab} from './quick-links-tab.js';
 import {createRemoteTab} from './remote-tab.js';
 import {createStorageTab} from './storage-tab.js';
 import {createTeamsTab} from './teams-tab.js';
@@ -18,6 +19,7 @@ export const SETTINGS_TABS = [
   {id: 'teams', label: '多 Agent 编队', localOnly: false},
   {id: 'permissions', label: '权限默认值', localOnly: false},
   {id: 'appearance', label: '外观与皮肤', localOnly: false},
+  {id: 'quick-links', label: '快捷入口', localOnly: false},
   {id: 'remote', label: '远程访问与设备', localOnly: false},
   {id: 'feishu', label: '通知与集成', localOnly: false},
   {id: 'capability-sync', label: '能力同步', localOnly: false},
@@ -73,7 +75,8 @@ export function createSettings({
   }
 
   const availableTabs = () => SETTINGS_TABS.filter(tab =>
-    tab.id !== 'capability-sync' || (capabilitySync && !isGuest()));
+    (tab.id !== 'capability-sync' || (capabilitySync && !isGuest()))
+    && (tab.id !== 'quick-links' || !isGuest()));
 
   function makeTabController(tabId, signal) {
     const transport = net?.transport;
@@ -104,6 +107,10 @@ export function createSettings({
         return createPermissionsTab({...common, onPermissionsSaved: (s) => { if (sameComputer()) hooks.onPermissionsSaved?.(s); }});
       case 'appearance':
         return createAppearanceTab({doc, themes, onNotify: common.onNotify});
+      case 'quick-links':
+        return createQuickLinksTab({...common, onSaved: prefs => {
+          if (sameComputer() && !isGuest()) hooks.onQuickLinksSaved?.(prefs);
+        }});
       case 'remote':
         return createRemoteTab({
           ...common,

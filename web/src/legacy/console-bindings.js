@@ -117,6 +117,9 @@
   });
 
   Tatai.settings?.bindHooks?.({
+    onQuickLinksSaved(prefs){
+      Tatai.quickLinks?.update(prefs);
+    },
     onPermissionsSaved(){
       Tatai.approvals?.loadPermissions?.({force:true});
       if(typeof showTask==='function')showTask();

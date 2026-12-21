@@ -84,6 +84,7 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false}={}){
   };
   if(paused())return;
   if(typeof isShareGuest==='function'&&isShareGuest()){
+    if(typeof Tatai!=='undefined')Tatai.quickLinks?.update();
     try{
       const data=await fetchBoardJson('/api/share/session');
       if(staleComputer()||paused())return;
@@ -160,6 +161,7 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false}={}){
     antigravityStatus=data.antigravity||null;
     if(data.installed_hosts&&typeof setInstalledHosts==='function')setInstalledHosts(data.installed_hosts);
     else if(typeof syncQuotaVisibility==='function')syncQuotaVisibility();
+    if(typeof Tatai!=='undefined')Tatai.quickLinks?.update(data.ui_preferences);
     if(data.ui_preferences&&typeof Tatai!=='undefined'&&typeof Tatai.computers?.syncPreferences==='function'){
       Tatai.computers.syncPreferences(data.ui_preferences,(typeof currentActiveComputerId==='function'?currentActiveComputerId():'')||'local');
     }

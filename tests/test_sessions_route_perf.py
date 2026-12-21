@@ -474,7 +474,10 @@ class SessionsRoutePerfTest(unittest.TestCase):
     def test_summary_with_310_teams_never_loads_details(self):
         self.seed_teams()
         with patch.object(teams, 'get_team_session') as detail:
-            handler = SimpleNamespace(server=self.server, send_json=Mock())
+            handler = SimpleNamespace(
+                server=self.server, send_json=Mock(),
+                current_principal=lambda: Principal('legacy', True, 'local', authenticated=False),
+            )
             summary.get_summary(handler, '/api/summary', None)
         status, result = handler.send_json.call_args.args
         self.assertEqual(status, 200)
