@@ -1019,11 +1019,63 @@ def worktree_gc_admission(board, sid):
                 admissions.pop(sid)
 
 
-def restore_cleaned_worktree_cwd(board, sid, *, record=None):
+def _has_other_active_repo_work(board, store, repo_root, *, exclude_sid=None):
+    """Return True if another active worktree or main-repo session exists for `repo_root`."""
+    for rec in store.list_worktrees(repo_root=repo_root):
+        if not rec.get('managed_by_tower'):
+            continue
+        if exclude_sid and rec.get('session_id') == exclude_sid:
+            continue
+        if rec.get('status') in {'creating', 'active', 'ready_to_merge'}:
+            return True
+    try:
+        return bool(active_main_sessions(board, repo_root, exclude_session_id=exclude_sid))
+    except Exception:
+        return False
+
+
+def restore_cleaned_worktree_cwd(board, sid, *, record=None, read_only=False):
     record = record or bound_worktree(board, sid, include_inactive=True)
     if (not record or not record['managed_by_tower'] or record['status'] != 'cleaned'
             or Path(record['worktree_path']).exists() or not Path(record['repo_root']).is_dir()):
         return False
+    with board.lock:
+        task = board.sessions.get(sid)
+        if not task:
+            return False
+        task_title = str(task.get('title') or '').strip()
+    store = worktree_store(board)
+    allow_main_fallback = bool(read_only)
+    if not allow_main_fallback:
+        pref = store.get_repo_preference(record['repo_root'])
+        if pref == 'direct_main' and not _has_other_active_repo_work(board, store, record['repo_root'], exclude_sid=sid):
+            allow_main_fallback = True
+    if not allow_main_fallback:
+        recreated = worktree.recreate_cleaned_worktree(
+            record['session_id'], store=store, title=task_title,
+        )
+        if not recreated.get('ok'):
+            _LOG.warning(
+                'Failed to recreate cleaned worktree for %s (%s): %s',
+                sid, record['repo_root'], recreated.get('error'),
+            )
+            return False
+        new_path = recreated['worktree_path']
+        if recreated.get('host') == 'claude' or (recreated.get('meta') or {}).get('claude_trusted'):
+            try:
+                claude_launch.ensure_trusted_folder(new_path)
+            except Exception:
+                _LOG.warning('Unable to trust recreated Claude worktree %s', new_path, exc_info=True)
+        with board.lock:
+            task = board.sessions.get(sid)
+            if not task:
+                return False
+            task['cwd'] = new_path
+        board.save_created_threads()
+        bump = getattr(board, 'bump_event_seq', None)
+        if callable(bump):
+            bump()
+        return True
     updated = False
     with board.lock:
         task = board.sessions.get(sid)
@@ -1099,8 +1151,8 @@ def _main_sessions(active, store, *, by_id=None, by_path=None, external_cache=No
         cwd = task.get('cwd')
         record = _checkout_for(task, by_id, by_path, str(store.data_dir),
                                external_cache=external_cache, folder_cache=folder_cache)
-        if not cwd or (record and (record.get('managed_by_tower')
-                                   or not (record.get('status') == 'cleaned' and cwd == record['repo_root']))):
+        if not cwd or (record and record.get('managed_by_tower')
+                       and not (record.get('status') == 'cleaned' and cwd == record['repo_root'])):
             continue
         root = project_groups._git_root(os.path.realpath(cwd))
         if root:

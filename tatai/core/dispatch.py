@@ -346,7 +346,10 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
     from tatai.web.handlers.worktree import restore_cleaned_worktree_cwd, worktree_gc_admission
 
     with worktree_gc_admission(board, session_id), _preserve_outbox_suppression(board, session_id, spec):
-        restore_cleaned_worktree_cwd(board, session_id)
+        restore_cleaned_worktree_cwd(
+            board, session_id,
+            read_only=bool(spec.get('read_only') or spec.get('internal_worktree_task') == 'post_deploy_report'),
+        )
         return _dispatch_antigravity_sidecar_followup(board, session_id, spec)
 
 
@@ -533,7 +536,7 @@ def launch_cli_followup_spec(board, session_id, spec):
 
     with worktree_gc_admission(board, session_id), _preserve_outbox_suppression(board, session_id, spec):
         if spec.get('internal_worktree_task') != 'post_deploy_report':
-            restore_cleaned_worktree_cwd(board, session_id)
+            restore_cleaned_worktree_cwd(board, session_id, read_only=bool(spec.get('read_only')))
         return _launch_cli_followup_spec(board, session_id, spec)
 
 

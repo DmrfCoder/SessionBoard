@@ -6001,9 +6001,22 @@ def _execute_role_attempt(
         if checkout['status'] in {'creating', 'active', 'ready_to_merge', 'merged', 'abandoned'}:
             cwd = checkout['worktree_path']
         else:
-            if restore_cleaned_worktree_cwd(board, root_sid, record=checkout):
-                cwd = checkout['repo_root']
-            checkout = None
+            if restore_cleaned_worktree_cwd(board, root_sid, record=checkout, read_only=turn_read_only):
+                refreshed = bound_worktree(board, root_sid, include_inactive=True)
+                if (
+                    refreshed and refreshed['managed_by_tower']
+                    and refreshed['status'] in {'creating', 'active', 'ready_to_merge', 'merged', 'abandoned'}
+                    and Path(refreshed['worktree_path']).is_dir()
+                ):
+                    checkout = refreshed
+                    cwd = refreshed['worktree_path']
+                else:
+                    cwd = checkout['repo_root']
+                    checkout = None
+            elif not turn_read_only and checkout['status'] == 'cleaned':
+                raise RuntimeError('此会话的隔离 Worktree 目录已清理且重建失败，已阻止回退至主仓执行')
+            else:
+                checkout = None
     excluded_worktrees = ()
     if checkout and checkout['managed_by_tower']:
         main_root = os.path.realpath(checkout['repo_root'])
