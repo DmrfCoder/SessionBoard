@@ -421,6 +421,76 @@ class CapabilitySyncTests(unittest.TestCase):
             self.assertNotIn('fixture-password', repr(gate))
             self.assertNotIn('synthetic-token', repr(gate))
 
+    def test_gate_distinguishes_private_keys_from_public_pem_documents(self):
+        root = self.skill('codex', 'demo')
+        for label in ('CERTIFICATE', 'PUBLIC KEY', 'CERTIFICATE REQUEST', 'PRIVATE KEY', 'RSA PRIVATE KEY',
+                      'EC PRIVATE KEY', 'OPENSSH PRIVATE KEY', 'ENCRYPTED PRIVATE KEY', 'PGP PRIVATE KEY BLOCK'):
+            with self.subTest(label=label):
+                self.write(root / 'SKILL.md', f'-----BEGIN {label}-----\n')
+                self.assertEqual(scanner.run_safety_gate(root, scope='personal')['ok'], 'PRIVATE KEY' not in label)
+
+    def test_gate_allows_code_placeholders_and_non_authentication_tokens(self):
+        root = self.skill('codex', 'demo')
+        fixtures = {
+            'sample.js': (
+                "const token = typeof raw.token;\n"
+                "const token = await fetchToken();\n"
+                "const token = args.token;\n"
+                "const headers = { Authorization: 'Bearer ' + token };\n"
+            ),
+            'sample.py': (
+                "resolved_authorization = authorization or _first_env(...)\n"
+                "{'app_secret': feishu['appSecret']}\n"
+                "token = r.json()['tenant_access_token']\n"
+                'token = f"Bearer {token}"\n'
+                'DEFAULT_APK_CACHE_SPREADSHEET_TOKEN = "NxKd123456789"\n'
+                'page_token = "abc123456789"\n'
+            ),
+            'sample.md': (
+                "Product Token: aweme_lite\nPage Token: cursor-value\n"
+                "Spreadsheet Token: table-resource-id\nDesign Token: palette-id\n"
+                '"token": "example_token"\n'
+                "token: 'sample_token'\ntoken: 'x'\n"
+                "token: string\nAuthorization: Bearer <token>\nAuthorization: Bearer ${TOKEN}\n"
+                "Cookie: sid=${SID}\ntoken: 通过本地服务获取\ntoken: 'changed'\n"
+                "headers = {'Authorization': f'Bearer {token}'}\n"
+            ),
+            'default.sh': '[ -n "${SESSION_ID:-}" ]\n',
+        }
+        for filename, content in fixtures.items():
+            self.write(root / filename, content)
+        self.assertTrue(scanner.run_safety_gate(root, scope='personal')['ok'])
+
+    def test_gate_still_blocks_credentials_in_source_headers_and_resource_assignments(self):
+        root = self.skill('codex', 'demo')
+        jwt = 'eyJ' + 'a' * 12 + '.' + 'b' * 16 + '.' + 'c' * 16
+        fixtures = {
+            'source.py': 'token = "real-secret-value" + suffix',
+            'prefixed.py': 'token = f"real-secret-value"',
+            'export.sh': 'export API_TOKEN=real-secret-value',
+            'auth.txt': 'Authorization: Bearer real-bearer-secret',
+            'cookies.txt.example': 'Cookie: first=; session_id=real-cookie-val',
+            'settings.ini': 'password=secret.value',
+            'access.md': 'Access Token: real-access-secret',
+            'service.md': 'Service Token: fixture-service-token',
+            'session.md': 'Session Token: synthetic-session-token',
+            'resource-with-secret.md': 'Product Token: ghp_' + 'a' * 24,
+            'commented.conf': 'password=real-secret-value # 中文备注',
+            'set-cookie.txt': 'Set-Cookie: session="real-cookie-val"; SameSite=Lax',
+            'resource.txt': 'page_token = "ghp_' + 'a' * 24 + '"',
+            'known.txt': 'sk-' + 'a' * 24,
+            'signed.md': jwt,
+            'url.md': 'https://user:sample-password@public.example.org/',
+        }
+        for filename, content in fixtures.items():
+            self.write(root / filename, content)
+        for scope in models.SCOPES:
+            gate = scanner.run_safety_gate(root, scope=scope)
+            self.assertEqual({item['path'] for item in gate['blocked']}, fixtures.keys())
+            self.assertEqual({item['reason'] for item in gate['blocked']}, {'credential_content'})
+            for content in fixtures.values():
+                self.assertNotIn(content, repr(gate))
+
     def test_personal_gate_blocks_company_dependencies_and_internal_domains(self):
         root = self.skill('codex', 'demo')
         for marker in (

@@ -1,4 +1,5 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import shutil
@@ -100,6 +101,67 @@ class CapabilitySyncServiceTests(unittest.TestCase):
         self.assertEqual(codex['skill']['value'], 'explicit_catalog_refresh')
         self.assertEqual(codex['skill']['current_conversation'], 'unverified')
         self.assertEqual(codex['skill_symlink_dedup']['evidence'], 'measured')
+
+    def test_preview_and_probe_do_not_wait_for_sync_lock(self):
+        self.skill(self.a, 'codex', 'local-skill', '# Local\n')
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            with self.a._lock:
+                preview = executor.submit(self.a.init_preview)
+                probe = executor.submit(self.a.probe_repo, str(self.remotes['company']))
+                self.assertEqual([entry['name'] for entry in preview.result(timeout=3)['skills']], ['local-skill'])
+                self.assertEqual(probe.result(timeout=3)['error'], 'missing_branch')
+
+    def test_initialize_imports_skill_with_only_a_valid_local_symlink(self):
+        target = self.a.home / 'independent' / 'clever-ai'
+        target.mkdir(parents=True)
+        (target / 'SKILL.md').write_text('# Local only\n', encoding='utf-8')
+        link = self.a.home / '.codex/skills/clever-ai'
+        link.parent.mkdir(parents=True)
+        link.symlink_to(target, target_is_directory=True)
+        result = self.initialize(self.a, personal=['clever-ai'])
+        self.assertTrue(result['imports'][0]['ok'])
+        self.assertEqual(link.resolve(), self.canonical(self.a, 'personal', 'clever-ai'))
+        self.assertTrue((target / 'SKILL.md').is_file())
+
+    def test_initialize_rejects_external_symlink_and_symlinked_skill_document(self):
+        outside = self.skill(self.b, 'agents', 'outside', '# Outside\n')
+        link = self.a.home / '.codex/skills/outside'
+        link.parent.mkdir(parents=True)
+        link.symlink_to(outside, target_is_directory=True)
+        invalid = self.a.home / 'extra/invalid'
+        invalid.mkdir(parents=True)
+        (invalid / 'description.md').write_text('# File\n', encoding='utf-8')
+        (invalid / 'SKILL.md').symlink_to('description.md')
+        (link.parent / 'invalid').symlink_to(invalid, target_is_directory=True)
+        result = self.a.init_apply({
+            'repos': self.repos(('personal',)), 'personal': ['outside', 'invalid'],
+        })
+        self.assertFalse(result['ok'])
+        self.assertEqual({row['name']: row['error'] for row in result['imports']}, {
+            'outside': 'asset_missing', 'invalid': 'unsafe_asset_path',
+        })
+        self.assertEqual(link.resolve(), outside)
+        self.assertEqual(self.a._assets('personal'), {})
+
+    def test_poll_waits_for_initial_branch_then_projects_on_first_pull(self):
+        self.configure(self.a, ('personal',))
+        duplicates = [self.skill(self.a, host, 'shared-skill', '# Same\n') for host in ('agents', 'codex')]
+        result = self.a.sync_now(trigger='poll')
+        self.assertEqual(result['repos']['personal']['error'], 'missing_branch')
+        self.assertFalse(models.load_quarantine(self.a.data_dir))
+        self.assertFalse((self.a.root / 'dedup-backups').exists())
+        self.assertTrue(all(path.is_dir() and not path.is_symlink() for path in duplicates))
+        self.assertEqual(git_engine._output(self.remotes['personal'], 'for-each-ref', 'refs/heads'), b'')
+        self.assertFalse(models.load_state(self.a.data_dir)['repos']['personal']['available'])
+
+        self.skill(self.b, 'agents', 'shared-skill', '# Same\n')
+        self.initialize(self.b, personal=['shared-skill'])
+        result = self.a.sync_now(trigger='poll')
+        self.assertTrue(result['repos']['personal']['files_synced'], result)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['dedup']['duplicate_count'], 0)
+        self.assertTrue(all(path.resolve() == self.canonical(self.a, 'personal', 'shared-skill')
+                            for path in duplicates))
 
     def test_peers_automatically_discover_each_others_edits(self):
         self.initialize(self.a)

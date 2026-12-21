@@ -815,7 +815,7 @@ class CapabilitySyncService:
             repo_state.pop('gate_report', None)
         repo_state['devices'] = []
         repo_state.update(status='unavailable', visibility='unavailable', available=False)
-        if result.get('auth_error'):
+        if result.get('auth_error') or result.get('error') == 'missing_branch':
             return
         checkout = self._repo(scope)
         try:
@@ -846,10 +846,17 @@ class CapabilitySyncService:
             conflicts = models.load_conflicts(self.data_dir)
             state = models.load_state(self.data_dir)
             module = _optional_extras()
-            quarantine = self._collect_skills(repos, baseline)
+            initialized_repos = {
+                scope: repo for scope, repo in repos.items()
+                if baseline.get(scope, {}).get('commit') or self._assets(scope)
+            }
             self._writing = True
             try:
-                self._collect_extras(module, state, config, repos)
+                if initialized_repos:
+                    quarantine = self._collect_skills(initialized_repos, baseline)
+                    self._collect_extras(module, state, config, initialized_repos)
+                else:
+                    quarantine = models.load_quarantine(self.data_dir)
                 results = {}
                 for scope, repo in repos.items():
                     prior = baseline.get(scope, {})
@@ -873,14 +880,21 @@ class CapabilitySyncService:
                     models.save_baseline(baseline, self.data_dir)
                     models.save_pending_publish(pending, self.data_dir)
                     models.save_conflicts(conflicts, self.data_dir)
-                state['dedup'] = self._project(repos)
-                conflicts = models.load_conflicts(self.data_dir)
-                state['dedup_scopes'] = list(repos)
-                quarantine = {name: row for name, row in quarantine.items()
-                              if any(Path(source).is_dir() and not Path(source).is_symlink()
-                                     for source in row.get('sources', []))}
-                models.save_quarantine(quarantine, self.data_dir)
-                self._project_extras(module, state, config, repos, run_cli_reconcile)
+                active_repos = {
+                    scope: repo for scope, repo in repos.items()
+                    if results[scope].get('files_synced') or baseline.get(scope, {}).get('commit')
+                }
+                if active_repos:
+                    state['dedup'] = self._project(active_repos)
+                    conflicts = models.load_conflicts(self.data_dir)
+                    state['dedup_scopes'] = list(active_repos)
+                    quarantine = {name: row for name, row in quarantine.items()
+                                  if any(Path(source).is_dir() and not Path(source).is_symlink()
+                                         for source in row.get('sources', []))}
+                    models.save_quarantine(quarantine, self.data_dir)
+                    self._project_extras(module, state, config, active_repos, run_cli_reconcile)
+                else:
+                    state.setdefault('dedup', {'ok': True, 'duplicate_count': self._duplicate_count()})
                 for scope, repo in repos.items():
                     result = results[scope]
                     payload = self._device_payload(scope, result, config, state, conflicts[scope], quarantine)
@@ -1013,15 +1027,13 @@ class CapabilitySyncService:
             _repo_address(repo_url)
         except ValueError:
             return _error('invalid_repo_url')
-        with self._lock:
-            identity = models.ensure_device_identity(self.data_dir)
-            return git_engine.probe_repo(repo_url, sync_branch=sync_branch, device_id=identity)
+        identity = models.ensure_device_identity(self.data_dir)
+        return git_engine.probe_repo(repo_url, sync_branch=sync_branch, device_id=identity)
 
     def init_preview(self):
-        with self._lock:
-            inventory = scanner.scan_local_inventory(self.home, data_dir=self.data_dir)
-            preview_id = hashlib.sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
-            return {**inventory, 'preview_id': preview_id}
+        inventory = scanner.scan_local_inventory(self.home, data_dir=self.data_dir)
+        preview_id = hashlib.sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
+        return {**inventory, 'preview_id': preview_id}
 
     def _init_branch(self, scope, repo):
         identity = models.ensure_device_identity(self.data_dir)
@@ -1078,9 +1090,30 @@ class CapabilitySyncService:
     @staticmethod
     def _initialization_sources(inventory, kind, row):
         explicit = row.get('source_path', row.get('path'))
-        return [entry for entry in inventory[_KINDS[kind]] if entry['name'] == row['name']
-                and not entry.get('is_symlink') and not entry.get('error')
-                and (not explicit or entry['path'] == explicit)]
+        candidates = [entry for entry in inventory[_KINDS[kind]] if entry['name'] == row['name']
+                      and not entry.get('error') and (not explicit or entry['path'] == explicit)]
+        physical = [entry for entry in candidates if not entry.get('is_symlink')]
+        if physical or kind not in ('skill', 'plugin'):
+            return physical
+        return [entry for entry in candidates if entry.get('physical_path') and entry.get('tree_hash')
+                and not entry.get('scope')]
+
+    def _import_directory(self, scope, key, kind, entry):
+        linked = entry.get('is_symlink')
+        source = Path(entry['physical_path'] if linked else entry['path'])
+        try:
+            safe = (
+                source.is_relative_to(self.home) and source.resolve(strict=True) == source
+                and source.is_dir() and not source.is_symlink()
+                and not source.is_relative_to((self.root / 'repos').resolve())
+                and (not linked or Path(entry['path']).resolve(strict=True) == source)
+            )
+            marker = source / 'SKILL.md'
+            if not safe or (kind == 'skill' and (marker.is_symlink() or not marker.is_file())):
+                return _error('unsafe_asset_path')
+        except (OSError, RuntimeError):
+            return _error('unsafe_asset_path')
+        return self._install_asset(scope, key, source)
 
     def init_apply(self, plan):
         try:
@@ -1143,7 +1176,7 @@ class CapabilitySyncService:
                     paths = self._initialization_sources(inventory, kind, row)
                     unique = {entry.get('tree_hash') for entry in paths}
                     if len(unique) == 1 and paths:
-                        result = self._install_asset(scope, key, Path(paths[0]['path']))
+                        result = self._import_directory(scope, key, kind, paths[0])
                     else:
                         result = _error('asset_missing' if not paths else 'choose_source')
                 if result['ok'] and kind == 'skill':

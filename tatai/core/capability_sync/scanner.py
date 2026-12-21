@@ -19,22 +19,54 @@ _TEXT_PROBE_BYTES = 8192
 _MAX_FRONTMATTER_BYTES = 64 * 1024
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
-_PEM = re.compile(r'-----BEGIN [A-Z0-9][A-Z0-9 -]*-----', re.IGNORECASE)
-_CREDENTIAL = re.compile(
+_PEM = re.compile(r'-----BEGIN (?:[A-Z0-9][A-Z0-9 -]* )?PRIVATE KEY(?: BLOCK)?-----', re.IGNORECASE)
+_STRONG_CREDENTIAL = re.compile(
     r'''(?ix)
     (?:\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@)
     |(?:\b(?:gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}
           |xox[baprs]-[a-z0-9-]{10,}|(?:AKIA|ASIA)[A-Z0-9]{16}|sk-[a-z0-9_-]{20,})
           (?![a-z0-9_-]))
     |(?:\beyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,})
-    |(?<![\w.-])(?:[a-z0-9_-]*[_-])?
-      (?:token|password|passwd|secret|api[_-]?key|access[_-]?key|private[_-]?key
-        |cookie|set-cookie|authorization|client[_-]?secret|session[_-]?(?:id|key)
-        |accessToken|refreshToken|authToken|apiToken|clientSecret|privateKey)
-      ["']?[ \t]*[:=][ \t]*["']?
-      (?![\s"'$\x60#<>[\]{},]|$)[^\s"',$\x60#<>[\]{}]+
     '''
 )
+_KV_CREDENTIAL = re.compile(
+    r'''(?ix)
+    (?<![\w.-])(?P<key>(?:[a-z0-9_-]*[_-])?
+      (?:token|password|passwd|secret|api[_-]?key|access[_-]?key|private[_-]?key
+        |cookie|set-cookie|authorization|client[_-]?secret|session[_-]?(?:id|key)
+        |accessToken|refreshToken|authToken|apiToken|clientSecret|privateKey))
+      ["']?[ \t]*(?::|=(?!=|>))[ \t]*
+    '''
+)
+_RESOURCE_TOKEN = re.compile(
+    r'(?:^|[_-])(?:spreadsheet|sheet|docx?|wiki|minute|file|folder|node|obj|bitable|base|page|'
+    r'cursor|continuation|cancel|cancellation|design|color|font|spacing|style|product)[_-]?token$'
+)
+_TOKEN_MODIFIER = re.compile(r'(?<![\w-])([a-z]+)[ \t]+$', re.IGNORECASE)
+_PLACEHOLDER_PREFIX = re.compile(r'^(?:example|sample|placeholder|dummy|mock|fake|demo|test)[_-]')
+_PLACEHOLDER_WORDS = frozenset('''
+    none null nil true false undefined string str int integer number float bool boolean object array
+    dict list any unknown optional required empty default auto enabled disabled ok yes no on off
+    changed unchanged missing invalid expired pending ready error redacted masked hidden omitted unset
+    bearer basic token jwt credentials secret password passwd cookie authorization api_key apikey
+    app_secret client_secret access_token refresh_token auth_token tenant_access_token user_access_token
+    session_id example sample placeholder dummy mock fake test demo
+'''.split())
+_CODE_WORDS = _PLACEHOLDER_WORDS | frozenset('''
+    await typeof new function async yield return not lambda void this self cls super import from
+    try if else or and in is as case match switch const let var never bytes text json header query
+'''.split())
+_CODE_SUFFIXES = frozenset('''
+    .py .js .ts .jsx .tsx .mjs .cjs .go .rs .java .kt .swift .rb .php .c .cpp .cs
+'''.split())
+_QUOTED_VALUE = re.compile(r"""(["'])(?P<value>(?:\\.|(?!\1)[^\\])*)\1""")
+_BARE_VALUE = re.compile(r"""[^\s"'#$,;()\[\]{}]+""")
+_IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+_CODE_SUFFIX = re.compile(r'^\s*(?:[()\[\]]|=>|->|::|\.|\+|\||&&|\?\?|[?]|===?|!=|\b(?:or|and)\b)')
+_AUTH_SCHEME = re.compile(r'(?:Bearer|Basic)(?:\s+|$)', re.IGNORECASE)
+_STRING_PREFIX = re.compile(r"""(?:fr|rf|br|rb|[fbru])(?=["'])""", re.IGNORECASE)
+_COOKIE_PAIR = re.compile(r'(?:^|;)\s*([A-Za-z0-9_.-]+)\s*=\s*([^;]*)')
+_COOKIE_ATTRIBUTES = frozenset({'domain', 'path', 'expires', 'max-age', 'samesite', 'priority'})
 _LOCAL_PATH = re.compile(r'/Users/[^/\s"\'<>]+/')
 _INTERNAL_DOMAIN = re.compile(
     r'(?<![\w-])(?:byted\.org|bytedance\.(?:net|com|cloud)|byteintl\.(?:net|com)'
@@ -252,6 +284,90 @@ def _company_marker(text: str) -> bool:
     return bool(_INTERNAL_DOMAIN.search(text) or _INTERNAL_NAME.search(text))
 
 
+def _is_placeholder(value: str, key: str) -> bool:
+    lower = value.casefold()
+    return (
+        len(value) <= 1 or not value.isascii() or lower == key or lower in _PLACEHOLDER_WORDS
+        or _PLACEHOLDER_PREFIX.match(lower) is not None
+        or lower.startswith(('your_', 'replace_', 'http://', 'https://', 'ws://', 'wss://',
+                             '/', './', '../', '~/'))
+        or value.startswith(('$', '<', '{', '[', '%', '*'))
+        or value == '...' or re.fullmatch(r'x{3,}', lower) is not None
+    )
+
+
+def _bare_credential(rhs: str, key: str, suffix: str, *, header=False) -> bool:
+    rhs = rhs.strip()
+    if not rhs or rhs.startswith(('$', '<', '{', '[', '%', '*', '(', '\x60', '#')):
+        return False
+    match = _BARE_VALUE.match(rhs)
+    if match is None:
+        return False
+    value = match[0]
+    if _is_placeholder(value, key):
+        return False
+    if header:
+        return True
+    if (value.isdecimal() or re.match(r'-[A-Za-z-]', value)
+            or value.casefold() in _CODE_WORDS or _CODE_SUFFIX.match(rhs[match.end():])):
+        return False
+    if suffix in _CODE_SUFFIXES:
+        if _IDENTIFIER.fullmatch(value) or re.fullmatch(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+', value):
+            return False
+    return True
+
+
+def _assignment_has_credential(key: str, rhs: str, suffix: str) -> bool:
+    header_key = key.replace('_', '-')
+    prefix = _STRING_PREFIX.match(rhs)
+    if prefix:
+        rhs = rhs[prefix.end():]
+    literal = _QUOTED_VALUE.match(rhs)
+    value = literal['value'] if literal else rhs
+    value = value.strip()
+    if header_key.endswith('authorization') or (prefix and 'f' in prefix[0].lower()):
+        scheme = _AUTH_SCHEME.match(value)
+        if scheme:
+            return _bare_credential(value[scheme.end():], key, suffix, header=True)
+    if header_key in ('cookie', 'set-cookie'):
+        pairs = _COOKIE_PAIR.findall(value)
+        if pairs:
+            for name, cookie in pairs:
+                name = name.casefold()
+                if header_key == 'set-cookie' and name in _COOKIE_ATTRIBUTES:
+                    continue
+                quoted = _QUOTED_VALUE.match(cookie)
+                if quoted and not _is_placeholder(quoted['value'].strip(), name):
+                    return True
+                if not quoted and _bare_credential(cookie, name, suffix, header=True):
+                    return True
+            return False
+    if literal:
+        return not _is_placeholder(value, key)
+    if rhs.startswith(('"', "'")):
+        return _bare_credential(rhs[1:], key, suffix)
+    return _bare_credential(rhs, key, suffix)
+
+
+def _has_credential_assignment(text: str, *, suffix: str) -> bool:
+    for match in _KV_CREDENTIAL.finditer(text):
+        key = match['key'].casefold()
+        if _RESOURCE_TOKEN.search(key):
+            continue
+        if key == 'token':
+            line_start = text.rfind('\n', 0, match.start()) + 1
+            modifier = _TOKEN_MODIFIER.search(text[line_start:match.start()])
+            if modifier and _RESOURCE_TOKEN.fullmatch(modifier[1].casefold() + '_token'):
+                continue
+        line_end = text.find('\n', match.end())
+        rhs = text[match.end():line_end if line_end >= 0 else len(text)]
+        if rhs.startswith('-}') and text[max(0, match.start() - 2):match.start()] == '\x24{':
+            continue
+        if _assignment_has_credential(key, rhs, suffix):
+            return True
+    return False
+
+
 def _text_encoding(header: bytes) -> str | None:
     if header.startswith((b'\xff\xfe', b'\xfe\xff')):
         return 'utf-16'
@@ -273,7 +389,9 @@ def _file_findings(path: Path, directory: int, size: int, scope: str) -> tuple[l
         return ['file_too_large'], []
     text = content.decode(encoding, errors='replace')
     blocked = []
-    if _PEM.search(text) or _CREDENTIAL.search(text):
+    if _PEM.search(text) or _STRONG_CREDENTIAL.search(text) or _has_credential_assignment(
+        text, suffix=path.suffix.lower()
+    ):
         blocked.append('credential_content')
     if scope == 'personal' and _company_marker(text):
         blocked.append('company_reference')
