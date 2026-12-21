@@ -235,6 +235,26 @@ class CapabilitySyncProjectorTests(unittest.TestCase):
         self.assertEqual(len(report["errors"]), 1)
         self.assertEqual(report["projected"], [])
 
+    def test_shared_host_root_is_projected_once_and_external_root_is_rejected(self):
+        shared = self.hosts["agents"]
+        shared.mkdir(parents=True)
+        alias = self.hosts["codex"]
+        alias.parent.mkdir()
+        alias.symlink_to(os.path.relpath(shared, alias.parent))
+        report = self.project()
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(len(report["projected"]), 2)
+        self.assertTrue((alias / "example").is_symlink())
+        self.assertEqual(self.dedup()["errors"], [])
+
+        outside = self.base / "outside"
+        outside.mkdir()
+        alias.unlink()
+        alias.symlink_to(outside)
+        report = self.project()
+        self.assertEqual(len(report["errors"]), 1)
+        self.assertEqual(list(outside.iterdir()), [])
+
     def test_symlinked_host_ancestor_is_rejected_on_projection_and_uninstall(self):
         self.project()
         parent = self.hosts["codex"].parent

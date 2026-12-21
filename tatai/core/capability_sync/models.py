@@ -27,7 +27,8 @@ _DEVICE_ID = re.compile(r'[0-9a-f]{32}')
 
 
 def capability_sync_root(data_dir: Path | None = None) -> Path:
-    return Path(paths.DATA_DIR if data_dir is None else data_dir) / 'capability-sync'
+    base = Path(paths.DATA_DIR if data_dir is None else data_dir).resolve()
+    return base / 'capability-sync'
 
 
 def _reload_rule(value, evidence='unverified', **details):

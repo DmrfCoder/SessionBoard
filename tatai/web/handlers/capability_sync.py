@@ -7,7 +7,7 @@ import re
 from urllib.parse import parse_qs, urlsplit
 
 from tatai.core.capability_sync import board_capability_sync
-from tatai.core.capability_sync.models import SCOPES
+from tatai.core.capability_sync.models import SCOPES, SYNC_MODES
 
 
 _CAP_PATH = '/api/capability-sync/'
@@ -26,6 +26,7 @@ _ERRORS = {
     'skill_owned_by_other_scope': (409, '同名 Skill 已归属另一仓库'),
     'choose_source': (409, '本机存在不同版本，请先选择来源'),
     'repository_binding_in_use': (409, '当前仓库已有本地副本，无法直接更改地址或分支'),
+    'repo_pull_only': (409, '该仓库当前为只拉取模式，禁止从本机回写'),
     'scope_unavailable': (409, '当前电脑未启用该仓库'),
     'no_enabled_repositories': (409, '请先启用至少一个仓库'),
     'safety_gate': (409, '本次改动被同步门禁拦截'),
@@ -75,7 +76,9 @@ def _bool(data, key, default):
 
 def _repo_settings(repos):
     for patch in _object(repos, SCOPES).values():
-        _object(patch, ('enabled', 'url', 'branch'))
+        _object(patch, ('enabled', 'url', 'branch', 'sync_mode'))
+        if 'sync_mode' in patch and patch['sync_mode'] not in SYNC_MODES:
+            raise ValueError('invalid capability sync mode')
         _bool(patch, 'enabled', False)
         for key in ('url', 'branch'):
             if key in patch and (not isinstance(patch[key], str) or '\0' in patch[key]):

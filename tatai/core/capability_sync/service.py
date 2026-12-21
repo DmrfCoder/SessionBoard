@@ -32,7 +32,7 @@ _ATTACH_LOCK = threading.RLock()
 _CLI_FIELDS = ('status', 'installed_version', 'min_version', 'auth_ok', 'message')
 _STATUS_HISTORY_LIMIT = 20
 _SNAPSHOT_HISTORY_LIMIT = 100  # Maximum history limit accepted by the HTTP API.
-_CLI_STATUSES = {'ready', 'auth_required', 'approval_required', 'outdated', 'missing', 'error'}
+_CLI_STATUSES = {'ready', 'auth_required', 'approval_required', 'outdated', 'missing', 'error', 'not_applicable'}
 
 
 def _merge_config(target, patch):
@@ -86,6 +86,10 @@ def _repo_address(url):
     raise ValueError('Use an absolute path, HTTPS URL or SSH Git address')
 
 
+def _is_pull_only(repo) -> bool:
+    return repo.get('sync_mode', 'bidirectional') == 'pull_only'
+
+
 def _validate_config(config):
     repos = config.get('repos')
     if not isinstance(repos, dict) or set(repos) != set(models.SCOPES):
@@ -94,6 +98,8 @@ def _validate_config(config):
     for repo in repos.values():
         if not isinstance(repo, dict) or not isinstance(repo.get('enabled'), bool):
             raise ValueError('Invalid capability repository settings')
+        if repo.get('sync_mode', 'bidirectional') not in models.SYNC_MODES:
+            raise ValueError('Invalid capability sync mode')
         url = repo.get('url')
         if not isinstance(url, str) or (repo['enabled'] and not url):
             raise ValueError('An enabled repository needs a Git URL')
@@ -232,6 +238,7 @@ class CapabilitySyncService:
                     config = models.load_config(self.data_dir)
                     repos = _subscribed(config)
                     now, wall = time.monotonic(), time.time()
+                    any_writable = any(not _is_pull_only(repo) for repo in repos.values())
                     enabled = bool(repos and config['auto_sync'])
                     interval = config['poll_interval_sec']
                     resumed = abs((wall - last_wall) - (now - last_mono)) > 60 or now - last_mono > 62
@@ -241,11 +248,14 @@ class CapabilitySyncService:
                         next_remote, due = now, None
                     trigger = None
                     if enabled and not self._writing:
-                        signature = self._fingerprint(repos)
-                        previous = self._observed
-                        self._observed = signature
-                        if previous is not None and signature != previous:
-                            due = now + config['debounce_sec']
+                        if any_writable:
+                            signature = self._fingerprint(repos)
+                            previous = self._observed
+                            self._observed = signature
+                            if previous is not None and signature != previous:
+                                due = now + config['debounce_sec']
+                        else:
+                            due = None
                         if resumed:
                             trigger = 'resume'
                         elif due is not None and due <= now:
@@ -413,7 +423,7 @@ class CapabilitySyncService:
         target.rename(destination)
         return destination
 
-    def _collect_skills(self, repos, baseline):
+    def _collect_skills(self, repos, baseline, *, pull_only_scopes=()):
         quarantine = models.load_quarantine(self.data_dir)
         host_skills = self._host_skills()
         known = {key for scope in models.SCOPES for key in self._assets(scope)}
@@ -431,6 +441,8 @@ class CapabilitySyncService:
             }
             attributed = {scope for scope, _ in decisions}
             scope = next(iter(attributed)) if len(attributed) == 1 else None
+            if scope in pull_only_scopes:
+                continue
             if scope and key in baseline.get(scope, {}).get('assets', {}):
                 reason = 'canonical_removed'
             elif scope in repos:
@@ -691,6 +703,9 @@ class CapabilitySyncService:
         active, waiting = [], []
         deferred = []
         for recipe in recipes:
+            if not module._recipe_matches_platform(recipe):
+                active.append(recipe)
+                continue
             key = f"{recipe['scope']}/{recipe['name']}"
             entry = backoff.get(key, {})
             deadline = max(entry.get('next_retry_at') or 0, entry.get('retry_after') or 0)
@@ -717,18 +732,33 @@ class CapabilitySyncService:
             health = module.check_cli_recipes(recipes, **options)
         else:
             health = (module.check_cli_recipes(active, **options) if active else []) + deferred
-        if force_probe:
-            for row in health:
-                if row.get('status') in ('ready', 'auth_required'):
-                    key = f"{row['scope']}/{row['name']}"
-                    entry = backoff.pop(key, {})
-                    if 'script_digest' in entry:
-                        backoff[key] = {'script_digest': entry['script_digest']}
+        for row in health:
+            if row['status'] == 'not_applicable' or (force_probe and row['status'] in ('ready', 'auth_required')):
+                key = f"{row['scope']}/{row['name']}"
+                entry = backoff.pop(key, {})
+                if 'script_digest' in entry:
+                    backoff[key] = {'script_digest': entry['script_digest']}
         return {'ok': not any(row.get('status') == 'error' for row in health), 'scopes': {
             scope: {'recipes': [row for row in health if row.get('scope') == scope]} for scope in repos}}
 
     def _sync_scope(self, scope, repo, baseline, pending, device_id):
         checkout = self._repo(scope)
+        if _is_pull_only(repo):
+            commit = baseline.get('commit')
+            if (commit and not pending and (checkout / '.git').is_dir()
+                    and git_engine._oid(checkout, 'HEAD^{commit}') == commit
+                    and not git_engine._oid(checkout, f"refs/tower-sync/pending/{repo['branch']}")
+                    and not git_engine._output(checkout, 'status', '--porcelain', '-z', '--untracked-files=all')):
+                refs = git_engine._output(
+                    checkout, 'ls-remote', '--refs', '--', repo['url'], f"refs/heads/{repo['branch']}")
+                if refs.split(b'\t', 1)[0].decode('ascii') == commit:
+                    return {'ok': True, 'files_synced': True, 'local_commit': commit,
+                            'baseline': {'commit': commit}, 'pending_publish': False,
+                            'pending_local': {}, 'conflicts': [], 'push_attempts': 0}
+            return git_engine.sync_repo(
+                checkout, repo_url=repo['url'], scope=scope, sync_branch=repo['branch'], baseline=baseline,
+                pending_local=pending, conflicts_store=self.root / 'conflicts', device_id=device_id,
+                pull_only=True)
         assets = self._assets(scope)
         old = baseline.get('assets', {})
         if baseline.get('commit') and not pending and self._hashes(assets) == old:
@@ -783,7 +813,8 @@ class CapabilitySyncService:
         cli = state.get('clis', {}).get('scopes', {}).get(scope, {})
         payload = {
             'device_name': socket.gethostname(), 'arch': platform.machine(),
-            'scope': scope, 'timestamp': int(time.time() * 1000),
+            'scope': scope, 'sync_mode': config['repos'][scope].get('sync_mode', 'bidirectional'),
+            'timestamp': int(time.time() * 1000),
             'files_synced': result.get('local_commit') if result.get('files_synced') else None,
             'version': result.get('local_commit'), 'host_reload_boundary': _reload_boundaries(config),
             'skills_count': counts['skills'], 'plugins_count': counts['plugins'], 'clis_count': counts['clis'],
@@ -906,7 +937,7 @@ class CapabilitySyncService:
             repo_state.pop('status_publish_error', None)
         else:
             repo_state['status_publish_error'] = published.get('error')
-            if published.get('auth_error'):
+            if published.get('auth_error') and not _is_pull_only(repo):
                 repo_state.update(status='unavailable', visibility='unavailable', available=False, devices=[])
                 return
             local['status_publish_error'] = published.get('error')
@@ -925,15 +956,18 @@ class CapabilitySyncService:
             conflicts = models.load_conflicts(self.data_dir)
             state = models.load_state(self.data_dir)
             module = _optional_extras()
-            initialized_repos = {
+            pull_only_scopes = {scope for scope, repo in repos.items() if _is_pull_only(repo)}
+            writable_initialized = {
                 scope: repo for scope, repo in repos.items()
-                if baseline.get(scope, {}).get('commit') or self._assets(scope)
+                if scope not in pull_only_scopes and (baseline.get(scope, {}).get('commit') or self._assets(scope))
             }
             self._writing = True
             try:
-                if initialized_repos:
-                    quarantine = self._collect_skills(initialized_repos, baseline)
-                    self._collect_extras(module, state, config, initialized_repos)
+                state.pop('rule_collection', None)
+                if writable_initialized:
+                    quarantine = self._collect_skills(
+                        writable_initialized, baseline, pull_only_scopes=pull_only_scopes)
+                    self._collect_extras(module, state, config, writable_initialized)
                 else:
                     quarantine = models.load_quarantine(self.data_dir)
                 results = {}
@@ -941,6 +975,8 @@ class CapabilitySyncService:
                     prior = baseline.get(scope, {})
                     try:
                         result = self._sync_scope(scope, repo, prior, pending.get(scope, {}), device_id)
+                    except git_engine.GitError as exc:
+                        result = exc.as_result()
                     except (OSError, RuntimeError, ValueError):
                         result = _error('local_asset_error')
                     results[scope] = result
@@ -970,7 +1006,8 @@ class CapabilitySyncService:
                     quarantine = {name: row for name, row in quarantine.items()
                                   if any(Path(source).is_dir() and not Path(source).is_symlink()
                                          for source in row.get('sources', []))}
-                    models.save_quarantine(quarantine, self.data_dir)
+                    if writable_initialized:
+                        models.save_quarantine(quarantine, self.data_dir)
                     self._project_extras(module, state, config, active_repos, run_cli_reconcile)
                 else:
                     state.setdefault('dedup', {'ok': True, 'duplicate_count': self._duplicate_count()})
@@ -980,7 +1017,7 @@ class CapabilitySyncService:
                     self._refresh_devices(state, scope, repo, payload, device_id, result)
                 state.update(device_id=device_id, last_trigger=trigger, last_sync_at=int(time.time() * 1000))
                 models.save_state(state, self.data_dir)
-                self._observed = self._fingerprint(repos)
+                self._observed = self._fingerprint(repos) if len(pull_only_scopes) < len(repos) else None
             finally:
                 self._writing = False
                 self._wake.set()
@@ -1289,26 +1326,33 @@ class CapabilitySyncService:
                 selections.append((scope, row, key))
         except (AttributeError, KeyError, TypeError, ValueError):
             return _error('invalid_initialization_plan')
-        inventory = self.init_preview()
-        rule_sources = {}
-        for scope, row, key in selections:
-            if (scope, key) not in rule_keys:
-                continue
-            paths = self._initialization_sources(inventory, 'rule', row)
-            if (not paths or len({entry.get('tree_hash') for entry in paths}) != 1
-                    or any(not Path(entry['path']).is_file() for entry in paths)):
-                return _error('invalid_initialization_plan')
-            rule_sources[scope, key] = Path(paths[0]['path'])
-        if 'repos' in plan:
-            updated = self.update_config({'enabled': True, 'repos': plan['repos']})
-            if not updated['ok']:
-                return updated
         with self._write_view():
+            config = models.load_config(self.data_dir)
+            if 'repos' in plan:
+                _merge_config(config, {'enabled': True, 'repos': plan['repos']})
+                _validate_config(config)
+            for scope, _, _ in selections:
+                if _is_pull_only(config['repos'][scope]):
+                    return _error('repo_pull_only', scope=scope)
+            inventory = self.init_preview() if selections else {}
+            rule_sources = {}
+            for scope, row, key in selections:
+                if (scope, key) not in rule_keys:
+                    continue
+                paths = self._initialization_sources(inventory, 'rule', row)
+                if (not paths or len({entry.get('tree_hash') for entry in paths}) != 1
+                        or any(not Path(entry['path']).is_file() for entry in paths)):
+                    return _error('invalid_initialization_plan')
+                rule_sources[scope, key] = Path(paths[0]['path'])
+            if 'repos' in plan:
+                updated = self.update_config({'enabled': True, 'repos': plan['repos']})
+                if not updated['ok']:
+                    return updated
             repos = _subscribed(models.load_config(self.data_dir))
             if not repos:
                 return _error('no_enabled_repositories')
             failures = {scope: result for scope, repo in repos.items()
-                        if not (result := self._init_branch(scope, repo))['ok']}
+                        if not _is_pull_only(repo) and not (result := self._init_branch(scope, repo))['ok']}
             if failures:
                 return _error('repository_setup_failed', repos=failures)
             imports = []
@@ -1334,7 +1378,8 @@ class CapabilitySyncService:
                 if result['ok'] and kind == 'skill':
                     quarantine.pop(name, None)
                 imports.append({'name': name, 'scope': scope, **result})
-            models.save_quarantine(quarantine, self.data_dir)
+            if imports:
+                models.save_quarantine(quarantine, self.data_dir)
         synced = self.sync_now(trigger='initialize')
         preview = {'preview_id': plan['preview_id']} if isinstance(plan.get('preview_id'), str) else {}
         return {**synced, 'ok': synced['ok'] and all(row['ok'] for row in imports), 'imports': imports, **preview}
@@ -1359,8 +1404,11 @@ class CapabilitySyncService:
         if not isinstance(content, str):
             raise ValueError('Skill content must be text')
         with self._write_view():
-            if scope not in _subscribed(models.load_config(self.data_dir)):
+            repos = _subscribed(models.load_config(self.data_dir))
+            if scope not in repos:
                 return _error('scope_unavailable', scope=scope)
+            if _is_pull_only(repos[scope]):
+                return _error('repo_pull_only', scope=scope)
             if any(key in self._assets(other) for other in models.SCOPES if other != scope):
                 return _error('skill_owned_by_other_scope')
             result = self._install_asset(scope, key, content=content, files=files)
@@ -1382,8 +1430,11 @@ class CapabilitySyncService:
                 models.save_quarantine(quarantine, self.data_dir)
                 result = {'ok': True, 'ignored': True}
             else:
-                if scope not in _subscribed(models.load_config(self.data_dir)):
+                repos = _subscribed(models.load_config(self.data_dir))
+                if scope not in repos:
                     return _error('scope_unavailable', scope=scope)
+                if _is_pull_only(repos[scope]):
+                    return _error('repo_pull_only', scope=scope)
                 paths = self._host_skills().get(name, [])
                 source = action.get('source_path')
                 if source:
@@ -1409,8 +1460,11 @@ class CapabilitySyncService:
             raise ValueError('Invalid capability asset')
         _asset_name(name)
         with self._write_view():
-            if scope not in _subscribed(models.load_config(self.data_dir)):
+            repos = _subscribed(models.load_config(self.data_dir))
+            if scope not in repos:
                 return _error('scope_unavailable', scope=scope)
+            if strategy in ('keep_local', 'local') and _is_pull_only(repos[scope]):
+                return _error('repo_pull_only', scope=scope)
             conflicts = models.load_conflicts(self.data_dir)
             items = conflicts.get(scope, {})
             record = items.get(asset)
@@ -1489,6 +1543,8 @@ class CapabilitySyncService:
             repos = _subscribed(models.load_config(self.data_dir))
             if scope not in repos:
                 return _error('scope_unavailable', scope=scope)
+            if _is_pull_only(repos[scope]):
+                return _error('repo_pull_only', scope=scope)
             result = git_engine.rollback_to_commit(
                 self._repo(scope), commit_sha=commit_sha, sync_branch=repos[scope]['branch'])
         if result['ok'] and result.get('changed'):

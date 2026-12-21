@@ -119,7 +119,8 @@ class CapabilitySyncTests(unittest.TestCase):
             self.assertEqual(models.HOST_SKILL_DIRS['antigravity'], '.gemini/config/skills')
             self.assertEqual(models.STATUS_BRANCH_PREFIX, 'tower-status/')
             self.assertEqual(config['repos'], {
-                scope: {'enabled': False, 'url': '', 'branch': 'main'} for scope in models.SCOPES
+                scope: {'enabled': False, 'url': '', 'branch': 'main', 'sync_mode': 'bidirectional'}
+                for scope in models.SCOPES
             })
             self.assertEqual(set(config['host_reload_matrix']), {'codex', 'claude', 'antigravity', 'trae'})
             self.assertEqual(config['host_reload_matrix']['codex']['skill']['boundary'], 'unknown')
@@ -130,7 +131,7 @@ class CapabilitySyncTests(unittest.TestCase):
             })
             loaded = models.load_config()
             self.assertTrue(loaded['enabled'])
-            self.assertEqual(loaded['repos']['personal'], {'enabled': False, 'url': '', 'branch': 'sync'})
+            self.assertEqual(loaded['repos']['personal'], {**config['repos']['personal'], 'branch': 'sync'})
             self.assertEqual(loaded['repos']['company'], config['repos']['company'])
             self.assertEqual(loaded['host_reload_matrix']['codex']['skill']['evidence'], 'measured')
 

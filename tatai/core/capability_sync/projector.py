@@ -236,12 +236,18 @@ def _record_error(report, path, error):
 
 def _host_directories(host_roots, report, *, create):
     roots = {}
+    aliases = []
     for host in _HOSTS:
         if host not in host_roots:
             continue
         root = _absolute(host_roots[host])
         try:
-            if not create and _stat(root) is None:
+            info = _stat(root)
+            if info is None and not create:
+                continue
+            if info is not None and stat.S_ISLNK(info.st_mode):
+                _physical_directory(root.parent, create=False)
+                aliases.append(root)
                 continue
             _physical_directory(root, create=create)
             if any(root.is_relative_to(other) or other.is_relative_to(root)
@@ -249,6 +255,13 @@ def _host_directories(host_roots, report, *, create):
                 raise ValueError("Host Skill roots overlap")
             roots[host] = root
         except (OSError, ValueError) as error:
+            _record_error(report, root, error)
+    # Resolve aliases only after all physical roots have been checked.
+    for root in aliases:
+        try:
+            if root.resolve(strict=True) not in roots.values():
+                raise ValueError("Host Skill root is not a shared directory")
+        except (OSError, RuntimeError, ValueError) as error:
             _record_error(report, root, error)
     return roots
 

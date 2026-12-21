@@ -77,6 +77,113 @@ class CapabilitySyncServiceTests(unittest.TestCase):
         self.assertTrue(backups)
         self.assertEqual(backups[0].read_text(encoding='utf-8'), text)
 
+    def test_pull_only_polls_and_projects_remote_add_edit_and_delete(self):
+        scope = 'personal'
+        self.initialize(self.a)
+        local = self.skill(self.b, 'agents', 'local-only', '# Local')
+        repos = {scope: {**self.repos((scope,))[scope], 'sync_mode': 'pull_only'}}
+        expected = {'ok': False, 'error': 'repo_pull_only', 'scope': scope}
+        plan = {'assignments': [{'scope': scope, 'name': local.name}]}
+        self.assertEqual(self.b.init_apply({'repos': repos, **plan}), expected)
+        self.assertFalse(models.load_config(self.b.data_dir)['enabled'])
+
+        def remote_head():
+            return git_engine._oid(self.remotes[scope], 'refs/heads/main')
+
+        def consume():
+            head = remote_head()
+            with patch.object(git_engine, '_push', wraps=git_engine._push) as push:
+                result = self.b.sync_now(trigger='poll')
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(result['repos'][scope]['push_attempts'], 0)
+            self.assertEqual(result['repos'][scope]['local_commit'], head)
+            self.assertEqual(remote_head(), head)
+            self.assertTrue(all(call.kwargs.get('status') is True for call in push.call_args_list))
+
+        with patch.object(self.b, '_init_branch', side_effect=AssertionError('unexpected branch setup')):
+            result = self.b.init_apply({'repos': repos})
+        self.assertTrue(result['ok'], result)
+        with patch.object(self.b, '_fingerprint', side_effect=AssertionError('unexpected local watch')):
+            self.await_sync(self.b, lambda: self.b.get_status().get('last_trigger') == 'poll')
+            self.b.stop()
+
+        self.assertTrue(self.a.create_skill('shared', scope, '# First')['ok'])
+        consume()
+        projected = self.b._host_roots()['codex'] / 'shared' / 'SKILL.md'
+        self.assertEqual(projected.read_text(), '# First')
+        self.skill(self.b, 'claude', 'new-local', '# New local')
+        canonical = self.canonical(self.a, scope, 'shared')
+        (canonical / 'SKILL.md').write_text('# Edited')
+        self.assertTrue(self.a.sync_now()['ok'])
+        consume()
+        self.assertEqual(projected.read_text(), '# Edited')
+        shutil.rmtree(canonical)
+        self.assertTrue(self.a.sync_now()['ok'])
+        consume()
+        self.assertFalse(projected.parent.is_symlink())
+        self.assertTrue(local.is_dir())
+        self.assertFalse(self.canonical(self.b, scope, 'local-only').exists())
+        self.assertFalse(self.canonical(self.b, scope, 'new-local').exists())
+        self.assertFalse((self.b.root / 'quarantine.json').exists())
+
+        self.assertEqual(self.b.create_skill('new', scope, '# New'), expected)
+        self.assertEqual(self.b.rollback(scope, remote_head()), expected)
+        self.assertEqual(self.b.resolve_conflict(scope, 'skills/shared', 'keep_local'), expected)
+        self.assertEqual(self.b.init_apply(plan), expected)
+        models.save_quarantine({local.name: {'name': local.name}}, self.b.data_dir)
+        self.assertEqual(self.b.resolve_quarantine(local.name, scope), expected)
+        self.assertTrue(self.b.resolve_quarantine(local.name, 'dismiss')['ok'])
+
+    def test_pull_only_publish_denial_preserves_remote_devices(self):
+        self.initialize(self.a)
+        scope = 'personal'
+        self.configure(self.b, (scope,))
+        self.assertTrue(self.b.update_config({'repos': {scope: {'sync_mode': 'pull_only'}}})['ok'])
+        with patch.object(git_engine, 'publish_device_status', return_value={
+            'ok': False, 'auth_error': True, 'error': 'auth_error',
+        }):
+            self.assertTrue(self.b.sync_now()['ok'])
+        repo = self.b.get_devices()['repos'][scope]
+        self.assertTrue(repo['available'])
+        self.assertEqual(repo['status_publish_error'], 'auth_error')
+        devices = {row['device_id']: row for row in repo['devices']}
+        self.assertIn(models.ensure_device_identity(self.a.data_dir), devices)
+        self.assertEqual(devices[models.ensure_device_identity(self.b.data_dir)]['sync_mode'], 'pull_only')
+
+    def test_default_data_dir_resolves_symlinked_home_and_projects_to_shared_root(self):
+        self.initialize(self.a)
+        self.assertTrue(self.a.create_skill('shared', 'company', '# Shared')['ok'])
+        home_alias = self.root / 'home-link'
+        home_alias.symlink_to(self.b.home)
+        shared = self.b._host_roots()['agents']
+        shared.mkdir(parents=True)
+        alias = self.b._host_roots()['codex']
+        alias.parent.mkdir()
+        alias.symlink_to(shared)
+        with patch.object(models.paths, 'DATA_DIR', home_alias / 'data'):
+            peer = CapabilitySyncService(home=home_alias)
+            self.assertEqual(peer.root, self.b.home / 'data/capability-sync')
+            self.configure(peer, ('company',))
+            result = peer.sync_now()
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['dedup']['errors'], [])
+        self.assertEqual((alias / 'shared/SKILL.md').read_text(), '# Shared')
+
+    def test_unsupported_cli_is_healthy_even_with_previous_backoff(self):
+        self.write_cli_recipe(self.a)
+        state = {'cli_backoff': {'personal/mock-tool': {'retry_after': time.time() + 3600}}}
+        repos = self.repos(('personal',))
+        with patch.object(plugins_cli_rules.sys, 'platform', 'linux'), \
+                patch.object(plugins_cli_rules, '_run') as runner:
+            for apply_changes in (False, True):
+                result = self.a._reconcile_clis(plugins_cli_rules, repos, state, apply_changes=apply_changes)
+                self.assertTrue(result['ok'])
+                recipe, = result['scopes']['personal']['recipes']
+                self.assertEqual((recipe['status'], recipe['message']), ('not_applicable', 'unsupported_platform'))
+                self.assertEqual(self.a._cli_summary(result['scopes']['personal']), {'not_applicable': 1})
+            runner.assert_not_called()
+        self.assertEqual(state['cli_backoff'], {})
+
     def test_initialize_separate_empty_remotes_and_consolidate_existing_skills(self):
         internal = self.skill(self.a, 'codex', 'team-skill', '# Team workflow\n')
         self.skill(self.a, 'claude', 'team-skill', '# Team workflow\n')
@@ -419,7 +526,8 @@ class CapabilitySyncServiceTests(unittest.TestCase):
         def run(argv, *, timeout):
             return subprocess.CompletedProcess(argv, 0, 'mock-tool 1.3.0', '')
 
-        with patch.object(plugins_cli_rules, '_run', side_effect=run) as runner:
+        with patch.object(plugins_cli_rules.sys, 'platform', 'darwin'), \
+                patch.object(plugins_cli_rules, '_run', side_effect=run) as runner:
             self.assertTrue(self.a.sync_now(trigger='poll')['ok'])
             runner.assert_not_called()
             asset = self.a.get_assets()['clis'][0]

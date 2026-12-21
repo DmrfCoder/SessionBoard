@@ -159,6 +159,22 @@ class CapabilitySyncHTTPTests(unittest.TestCase):
         status, _ = self.request('POST', 'inventory/scan', {}, principal='local_tool', origin=None)
         self.assertEqual(status, 200)
 
+    def test_sync_mode_settings_and_pull_only_conflict(self):
+        patch = {'repos': {'company': {'sync_mode': 'pull_only'},
+                           'personal': {'sync_mode': 'bidirectional'}}}
+        self.assertEqual(self.request('PUT', 'config', patch)[0], 200)
+        self.service.update_config.assert_called_once_with(patch)
+        for invalid in (None, [], 'push_only'):
+            with self.subTest(invalid=invalid):
+                status, response = self.request('PUT', 'config', {
+                    'repos': {'company': {'sync_mode': invalid}}})
+                self.assertEqual((status, response['error']), (400, 'invalid_parameters'))
+        self.service.update_config.assert_called_once_with(patch)
+        self.service.create_skill.return_value = {'ok': False, 'error': 'repo_pull_only', 'scope': 'company'}
+        status, response = self.request('POST', 'skills/create', {
+            'name': 'fixture', 'scope': 'company', 'content': '# Skill'})
+        self.assertEqual((status, response['error'], response['scope']), (409, 'repo_pull_only', 'company'))
+
     def test_validation_limits_and_business_errors(self):
         for endpoint in ('history?scope=other', 'history?limit=0', 'history?limit=101',
                          'history?scope=personal&scope=company', 'status?scope=company'):
