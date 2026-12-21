@@ -145,7 +145,7 @@ NATIVE_AUTO_RESUME_INTERVAL = 3.0
 NATIVE_HARNESS_HOSTS = frozenset({'codex', 'antigravity'})
 RESTART_AUTO_RESUME_DELAY = 4.0
 RESTART_AUTO_RESUME_MAX_AGE = 1800.0
-RESTART_AUTO_RESUME_MAX_RETRIES = 2
+RESTART_AUTO_RESUME_MAX_RETRIES = 5
 RESTART_RECOVERY_WINDOW = 600.0
 CLI_FALLBACK_NOTICE = '桌面原生未连接，已按主控授权改用命令行'
 READONLY_CODEX_FAILOVER_NOTICE = 'Antigravity 不可用，已切换至 Codex CLI'
@@ -837,6 +837,13 @@ def _poll_native_resume(board, candidates, previously_ready):
             resume_at = cp.get('auto_resume_at')
             if isinstance(resume_at, (int, float)) and math.isfinite(resume_at) and now < resume_at:
                 continue
+            from tatai.core import worktree_integrator
+
+            root, batch = worktree_integrator.active_deploy_batch_for_session(board, sid)
+            if batch is not None:
+                receipt = worktree_integrator._local_install_receipt_for_batch(board, root, batch) or {}
+                if worktree_integrator._install_receipt_pid_alive(receipt):
+                    continue
             req_hosts = [h for h in (cp.get('required_hosts') or []) if h in NATIVE_HARNESS_HOSTS]
             hosts_ready = True
             for host in req_hosts:
@@ -1008,13 +1015,12 @@ def reconcile_interrupted_team_sessions(board):
         info = teams.get_team_session(root_sid)
         cfg = (info or {}).get('config') or {}
         st = (info or {}).get('state') or {}
-        if st.get('manual_stop_active') and st.get('last_turn_outcome') == 'stopped' and st.get('status') != 'stopped':
+        if st.get('manual_stop_active') and st.get('status') != 'stopped' and (
+            st.get('last_turn_outcome') == 'stopped' or st.get('status') in {'running', 'paused_checkpoint'}
+        ):
             # A late worker update can change the live status after the user has stopped the turn.
             st = teams.update_team_state(root_sid, status='stopped') or st
         internal_conflict = st.get('active_internal_worktree_task') == 'resolve_conflict'
-        if st.get('status') == 'running' and internal_conflict:
-            reconciled += _fail_interrupted_team_session(board, root_sid, err_msg)
-            continue
         if st.get('status') == 'paused_checkpoint' and isinstance(st.get('checkpoint'), dict):
             cp = st['checkpoint']
             if cp.get('kind') == 'service_restart' and not _is_auto_resumable(st, now):
@@ -1034,7 +1040,7 @@ def reconcile_interrupted_team_sessions(board):
                 watch_pauses.append(root_sid)
             if st.get('turn_read_only') != read_only:
                 teams.update_team_state(root_sid, turn_read_only=read_only)
-            if internal_conflict:
+            if internal_conflict and cp.get('kind') != 'service_restart':
                 teams.update_team_state(root_sid, active_internal_worktree_task=None)
             board_changed |= _settle_team_board_session(
                 board, root_sid, now=now, event='team_turn_paused', stale_only=True,
@@ -1128,6 +1134,9 @@ def reconcile_interrupted_team_sessions(board):
             if turn_id and turn_id.startswith('workflow_'):
                 cp['workflow_turn_id'] = turn_id
                 cp['workflow_actor_sid'] = st.get('workflow_actor_sid')
+            if internal_conflict:
+                cp['active_internal_worktree_task'] = 'resolve_conflict'
+                cp['worktree_conflict_request_id'] = turn_id
             existing_entries = teams.list_ledger_entries(root_sid) or []
             last_entry = existing_entries[-1] if existing_entries else None
             last_meta = (last_entry or {}).get('meta') or {}
@@ -1165,7 +1174,8 @@ def reconcile_interrupted_team_sessions(board):
                 final_gate_state=None if (st.get('final_gate_state') or {}).get('status') == 'running' else st.get('final_gate_state'),
                 last_error=None,
             )
-            _settle_team_board_session(board, root_sid, now=now, event='team_turn_paused')
+            _settle_team_board_session(board, root_sid, now=now, event='team_turn_paused',
+                                       preserve_business_activity=internal_conflict)
             watch_pauses.append(root_sid)
             reconciled += 1
             continue
@@ -2918,6 +2928,9 @@ def _team_dispatch_spec(root_sid, role, clean_prompt, image_paths, intent):
     }
 
 
+_NATIVE_UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
+
+
 def _find_native_worker_artifact(provider: str, native_id: str) -> tuple[bool, str | None]:
     """Check whether a team worker's underlying native conversation still exists on disk."""
     if not native_id:
@@ -2925,10 +2938,15 @@ def _find_native_worker_artifact(provider: str, native_id: str) -> tuple[bool, s
     home = Path.home()
     if provider == 'antigravity':
         brain_dir = home / '.gemini' / 'antigravity' / 'brain' / native_id
-        if not brain_dir.is_dir():
-            return False, None
-        tpath = brain_dir / '.system_generated' / 'logs' / 'transcript.jsonl'
-        return True, (str(tpath) if tpath.is_file() else None)
+        logs_dir = brain_dir / '.system_generated' / 'logs'
+        for name in ('transcript.jsonl', 'transcript_full.jsonl'):
+            tpath = logs_dir / name
+            if tpath.is_file():
+                return True, str(tpath)
+        pb_path = home / '.gemini' / 'antigravity' / 'conversations' / f'{native_id}.pb'
+        if pb_path.is_file():
+            return True, None
+        return False, None
     if provider == 'codex':
         sessions_root = home / '.codex' / 'sessions'
         if sessions_root.is_dir():
@@ -2960,12 +2978,27 @@ def _ensure_existing_worker_registered(board, root_sid, role, cwd, existing_work
     worker_sid = existing_worker.get('worker_session_id')
     if not worker_sid:
         return None
-    with board.lock:
-        if worker_sid in (getattr(board, 'sessions', None) or {}):
-            return existing_worker
-
     provider = str(existing_worker.get('provider') or role.get('host') or '').strip().lower()
     native_id = str(existing_worker.get('native_session_id') or worker_sid).strip()
+    with board.lock:
+        in_board = worker_sid in (getattr(board, 'sessions', None) or {})
+        existing_task = dict((getattr(board, 'sessions', None) or {}).get(worker_sid) or {}) if in_board else None
+    if in_board:
+        if (
+            provider == 'antigravity'
+            and _NATIVE_UUID_RE.fullmatch(native_id)
+            and (Path.home() / '.gemini' / 'antigravity' / 'brain').is_dir()
+            and (existing_worker.get('cursor_seq') or existing_task.get('observed_by_board'))
+        ):
+            exists, _ = _find_native_worker_artifact('antigravity', native_id)
+            if not exists:
+                _LOG.info(
+                    'Persisted Antigravity worker %s (%s/%s) for %s has no native transcript on disk; rotating to fresh session',
+                    worker_sid, native_id, role.get('id'), root_sid,
+                )
+                return None
+        return existing_worker
+
     if provider not in {'antigravity', 'codex', 'claude'}:
         return existing_worker
 
@@ -5213,6 +5246,113 @@ def _fallback_aiden_gemini_role(board, root_sid, role, reason):
     return local_role
 
 
+_THREAD_SAFETY_POLICY_ERROR_RE = re.compile(
+    r'misalignment_policy_violation|'
+    r'blocked by our safety systems|'
+    r'potentially unintended activity',
+    re.IGNORECASE,
+)
+
+
+def _is_thread_safety_policy_error(exc_or_text):
+    text = str(exc_or_text or '').strip()
+    return bool(text and _THREAD_SAFETY_POLICY_ERROR_RE.search(text))
+
+
+def _read_codex_rollout_last_error(board, worker_sid):
+    """Inspect the tail of a Codex rollout file for an error on the latest completed/aborted turn."""
+    if not worker_sid:
+        return ''
+    try:
+        from tatai.hosts.codex.transcript import _find_codex_rollout
+        rpath = _find_codex_rollout(board, worker_sid)
+    except Exception:
+        return ''
+    if not rpath:
+        return ''
+    try:
+        size = os.path.getsize(rpath)
+        read_len = min(size, 65536)
+        with open(rpath, 'rb') as fh:
+            if size > read_len:
+                fh.seek(size - read_len)
+            chunk = fh.read().decode('utf-8', errors='replace')
+    except OSError:
+        return ''
+    for line in reversed(chunk.splitlines()):
+        line = line.strip()
+        if not line.startswith('{'):
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if obj.get('type') != 'event_msg':
+            continue
+        payload = obj.get('payload')
+        if not isinstance(payload, dict):
+            continue
+        ev_type = payload.get('type')
+        if ev_type not in {'task_complete', 'turn_aborted'}:
+            continue
+        raw_err = payload.get('error')
+        if not raw_err:
+            return ''
+        if isinstance(raw_err, str):
+            return raw_err.strip()[:300]
+        if isinstance(raw_err, dict):
+            msg = ''
+            for ek in ('message', 'detail', 'reason', 'codex_error_info', 'codexErrorInfo'):
+                ev = raw_err.get(ek)
+                if isinstance(ev, str) and ev.strip():
+                    msg = ev.strip()
+                    break
+            code = raw_err.get('codex_error_info') or raw_err.get('codexErrorInfo') or ''
+            if isinstance(code, dict):
+                code = next((str(k) for k in code.keys()), '')
+            code_str = str(code).strip() if code else ''
+            if msg and code_str and code_str.lower() != 'other' and code_str not in msg:
+                return f'{msg} ({code_str})'[:300]
+            return (msg or code_str)[:300]
+        return ''
+    return ''
+
+
+_STALE_ANTIGRAVITY_UNDELIVERED_MARKER = 'Antigravity 原会话底层转录已过期或消息未投递'
+
+
+def _resolve_worker_empty_reply_error(board, worker_sid, host):
+    """Recover the underlying host error when a worker finishes with an empty reply."""
+    if not worker_sid:
+        return ''
+    with board.lock:
+        f_err = str((board.followups.get(worker_sid) or {}).get('error') or '').strip()
+        wtask = dict((board.sessions.get(worker_sid) or {}))
+        if not f_err:
+            f_err = str(wtask.get('last_error') or '').strip()
+    if not f_err and host == 'codex':
+        f_err = _read_codex_rollout_last_error(board, worker_sid)
+        if f_err:
+            with board.lock:
+                task = (getattr(board, 'sessions', None) or {}).get(worker_sid)
+                if isinstance(task, dict) and not task.get('last_error'):
+                    task['last_error'] = f_err[:300]
+    elif not f_err and host == 'antigravity':
+        native_id = str(wtask.get('native_session_id') or '').strip()
+        if (
+            wtask.get('last_event') == 'host_idle_verified'
+            and _NATIVE_UUID_RE.fullmatch(native_id)
+            and (Path.home() / '.gemini' / 'antigravity' / 'brain').is_dir()
+            and not _find_native_worker_artifact('antigravity', native_id)[0]
+        ):
+            f_err = f'{_STALE_ANTIGRAVITY_UNDELIVERED_MARKER}（host_idle_verified）'
+            with board.lock:
+                task = (getattr(board, 'sessions', None) or {}).get(worker_sid)
+                if isinstance(task, dict) and not task.get('last_error'):
+                    task['last_error'] = f_err[:300]
+    return f_err
+
+
 def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwargs):
     """Run one role step, moving it to another host when its host's subscription quota is used up."""
     workflow_actor = bool(
@@ -5251,6 +5391,9 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
     _, session_degraded_models = _get_session_aiden_degradation(root_sid)
     excluded_aiden_models = set(session_degraded_models)
     aiden_fallback_hops = 0
+    safety_fresh_retried = False
+    safety_host_fallback_hops = 0
+    stale_worker_retried = False
     while True:
         _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
         try:
@@ -5337,6 +5480,105 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                 continue
             if not isinstance(exc, RuntimeError):
                 raise
+            if (
+                not workflow_actor
+                and not stale_worker_retried
+                and not (stop_event is not None and stop_event.is_set())
+                and _STALE_ANTIGRAVITY_UNDELIVERED_MARKER in str(exc)
+            ):
+                stale_worker_retried = True
+                note = (
+                    f"@{role['mention']} 原会话底层记录已过期或消息未投递，"
+                    "本步自动新建干净线程重试。"
+                )
+                _LOG.warning(
+                    'Stale Antigravity worker detected for role %s; rotating to fresh worker thread',
+                    role.get('id'),
+                )
+                try:
+                    teams.append_ledger_entry(
+                        root_sid, 'system', note, role_id=role.get('id'),
+                        meta={
+                            'kind': 'stale_worker_fresh_retry',
+                            'host': role.get('host'),
+                            'model': role.get('model') or '',
+                        },
+                    )
+                    board.bump_event_seq()
+                except Exception:
+                    _LOG.exception('Unable to record the stale worker retry note')
+                kwargs.update(force_rotate_reason='stale_worker_reset', resume_attach=None)
+                continue
+            if (
+                not workflow_actor
+                and not (stop_event is not None and stop_event.is_set())
+                and _is_thread_safety_policy_error(exc)
+            ):
+                short_err = ' '.join(str(exc).split())[:180]
+                if not safety_fresh_retried:
+                    safety_fresh_retried = True
+                    note = (
+                        f"@{role['mention']} 原线程触发安全策略拦截（{short_err}），"
+                        "本步自动新建干净线程重试。"
+                    )
+                    _LOG.warning(
+                        'Safety policy violation for role %s on %s; rotating to fresh worker thread',
+                        role.get('id'), role.get('host'),
+                    )
+                    try:
+                        teams.append_ledger_entry(
+                            root_sid, 'system', note, role_id=role.get('id'),
+                            meta={
+                                'kind': 'safety_policy_fresh_retry',
+                                'host': role.get('host'),
+                                'model': role.get('model') or '',
+                                'reason': short_err,
+                            },
+                        )
+                        board.bump_event_seq()
+                    except Exception:
+                        _LOG.exception('Unable to record the safety policy retry note')
+                    kwargs.update(force_rotate_reason='safety_policy_reset', resume_attach=None)
+                    continue
+                if safety_host_fallback_hops < 1:
+                    failed_host = role['host']
+                    fallback = _quota_fallback_role(
+                        team_cfg, role, excluded_hosts=unavailable_hosts | {failed_host},
+                    )
+                    if fallback:
+                        safety_host_fallback_hops += 1
+                        unavailable_hosts.add(failed_host)
+                        note = (
+                            f"@{role['mention']} 新建线程后仍触发 {failed_host} 安全策略拦截，"
+                            f"本步自动改用 {fallback['host']}"
+                            f"{('（' + fallback['model'] + '）') if fallback.get('model') else ''} 继续执行。"
+                        )
+                        _LOG.warning(
+                            'Safety policy violation persisted for role %s on %s; falling back to %s',
+                            role.get('id'), failed_host, fallback['host'],
+                        )
+                        try:
+                            teams.append_ledger_entry(
+                                root_sid, 'system', note, role_id=role.get('id'),
+                                meta={
+                                    'kind': 'safety_policy_host_fallback',
+                                    'from_host': failed_host,
+                                    'to_host': fallback['host'],
+                                    'to_model': fallback.get('model') or '',
+                                    'reason': short_err,
+                                },
+                            )
+                            board.bump_event_seq()
+                        except Exception:
+                            _LOG.exception('Unable to record the safety policy host fallback note')
+                        role = fallback
+                        kwargs.update(
+                            harness_override=None,
+                            codex_options=None,
+                            resume_attach=None,
+                            force_rotate_reason='safety_policy_fallback',
+                        )
+                        continue
             if workflow_actor or not is_quota_exhausted_error(exc) or (
                 stop_event is not None and stop_event.is_set()
             ):
@@ -5651,6 +5893,7 @@ def _execute_role_attempt(
     allow_terminal_mermaid=True,
     turn_start_seq=0,
     force_fresh=False,
+    force_rotate_reason=None,
     direct_user_target=False,
     parallel_group=False,
     defer_commit=False,
@@ -5818,6 +6061,24 @@ def _execute_role_attempt(
             is_root_worker=is_root_worker,
         )
     can_rotate = not (is_coordinator or is_root_worker)
+    if (
+        existing_worker is not None and not is_workflow_actor and not is_root_worker
+        and force_rotate_reason
+    ):
+        existing_worker = None
+        session_rotated = True
+        rotation_reason = force_rotate_reason
+    elif (
+        existing_worker is not None and not is_workflow_actor and not is_root_worker
+    ):
+        with board.lock:
+            prev_last_error = str(
+                (board.sessions.get(existing_worker['worker_session_id']) or {}).get('last_error') or ''
+            ).strip()
+        if _is_thread_safety_policy_error(prev_last_error):
+            existing_worker = None
+            session_rotated = True
+            rotation_reason = 'safety_policy_reset'
     if (
         existing_worker is not None and not is_workflow_actor
         and (not effective_force_fresh or not can_rotate)
@@ -6459,10 +6720,7 @@ def _execute_role_attempt(
     if truncated:
         _LOG.warning("Discarded a replayed host envelope in team %s role %s", root_sid, role['id'])
     if not canceled and not raw_reply.strip():
-        f_err = ''
-        if worker_sid:
-            with board.lock:
-                f_err = str((board.followups.get(worker_sid) or {}).get('error') or '').strip()
+        f_err = _resolve_worker_empty_reply_error(board, worker_sid, host)
         detail = f'（底层错误：{f_err}）' if f_err else ''
         raise RuntimeError(
             f"角色「{role['name']}」（@{role['mention']}）执行结束但未返回任何有效内容{detail}，协同流程已终止，请重试或检查该宿主日志。"
@@ -6708,6 +6966,7 @@ def _execute_role_attempt(
         **({'scope_paths': norm_scope_paths} if norm_scope_paths else {}),
         **({'parallel_batch_id': parallel_batch_id, 'parallel_size': parallel_size} if parallel_batch_id is not None else {}),
         'is_intermediate': is_intermediate_reply and not (preserve_active_roles and is_coordinator),
+        **({'deploy_report_request_id': root_req_id} if post_deploy_report else {}),
         'is_coordinator': bool(is_coordinator),
         **({'is_mid_turn_reply': True} if preserve_active_roles and is_coordinator else {}),
         **({'delegated_to': delegated_to} if '<tower-delegate' in delegation_reply.lower() else {}),
@@ -13367,19 +13626,24 @@ def start_team_turn(
             _active_stop_events[root_session_id] = stop_event
             _active_runs[root_session_id] = _TeamRunContext(stop_event, team_cfg.get('mode') or 'dynamic')
 
-    worktree_task = (user_meta or {}).get('internal_worktree_task')
+    checkpoint = checkpoint or {}
+    service_restart = resume_checkpoint and checkpoint.get('kind') == 'service_restart'
+    worktree_task = ((user_meta or {}).get('internal_worktree_task')
+                     or (checkpoint.get('active_internal_worktree_task') if service_restart else None))
     is_post_deploy_report = worktree_task == 'post_deploy_report'
     if is_post_deploy_report:
         record_user_entry = False
         turn_read_only = True
-    checkpoint = checkpoint or {}
     if not is_post_deploy_report:
         _cancel_async_code_review(root_session_id, reason='superseded_by_followup')
     workflow_resume_id = checkpoint.get('workflow_turn_id') if resume_checkpoint else None
-    req_id = workflow_resume_id or request_id or f"team_req_{uuid.uuid4().hex[:16]}"
+    conflict_resume_id = checkpoint.get('worktree_conflict_request_id') if service_restart else None
+    req_id = workflow_resume_id or conflict_resume_id or request_id or f"team_req_{uuid.uuid4().hex[:16]}"
     is_system_trigger = isinstance(system_trigger, dict) and bool(system_trigger.get('kind'))
     is_scheduled_launch = is_system_trigger and system_trigger['kind'] == 'schedule_new'
-    is_worktree_conflict = is_worktree_conflict_request({**(user_meta or {}), 'request_id': req_id})
+    is_worktree_conflict = is_worktree_conflict_request(
+        {'internal_worktree_task': worktree_task, 'request_id': req_id},
+    )
     internal_repair = bool(
         is_worktree_conflict or (user_meta or {}).get('gate_rework') or (user_meta or {}).get('async_review_fix')
     )
@@ -13919,6 +14183,17 @@ def start_team_turn(
             elif resume_checkpoint or design_reply_intent == 'approve':
                 cp = checkpoint
                 extra = '' if design_reply_intent == 'approve' else (f"\n\n用户补充说明：{clean_text}" if clean_text else '')
+                if service_restart:
+                    from tatai.core import worktree_integrator
+
+                    root, batch = worktree_integrator.active_deploy_batch_for_session(board, root_session_id)
+                    context = (
+                        worktree_integrator.build_deploy_restart_resume_context(board, root, batch)
+                        if batch else '【Tower 重启自动续跑】本轮此前因 Tower 服务重启中断，请先核对当前工作区已有进展，'
+                        '避免重复已完成改动，直接继续完成未竟步骤。'
+                    )
+                    # The worker attach path consumes the existing result without sending this prompt.
+                    extra += f'\n\n{context}'
                 saved_goal = cp.get('user_goal') or st.get('last_user_prompt') or ''
                 saved_mandates = cp.get('role_mandates') or {}
                 if cp.get('dynamic_resume_role_id'):

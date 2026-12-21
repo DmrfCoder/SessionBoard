@@ -599,6 +599,8 @@ def deploy_parent_for_session(board, deploy_sid, *, records=None):
 def deployment_turn_active(board, sid):
     if _inactive_main_team(sid):
         return False
+    if _has_pending_cli_restart_resume(board, sid):
+        return True
     with board.lock:
         followups = vars(board).get('followups', {})
         if (followups.get(sid) or {}).get('status') in _FOLLOWUP_RUNNING | {'needs_approval'}:
@@ -1651,8 +1653,19 @@ def _auto_merge_turn_inputs(board, sid):
     return task, followup, queued, dispatching
 
 
+def _has_pending_cli_restart_resume(board, sid):
+    try:
+        from tatai.core.cli_restart_resume import has_pending_cli_restart_resume
+
+        return bool(sid and has_pending_cli_restart_resume(board, sid))
+    except Exception:
+        return False
+
+
 def _classify_auto_merge_turn(board, sid, *, inputs=None):
     """Return the current turn phase and its integration blocker."""
+    if _has_pending_cli_restart_resume(board, sid):
+        return 'running', None
     task, followup, queued, dispatching = inputs if inputs is not None else _auto_merge_turn_inputs(board, sid)
     if (not task or task.get('is_team_worker') or task.get('_worktree_wait_placeholder')
             or teams.root_for_worker_session(sid)):
@@ -3233,19 +3246,34 @@ def worktree_main_dispatch_peers(board, repo_root):
 def reconcile_worktree_dispatch(board, merging):
     import followup_outbox
 
+    # Restore CLI checkpoints before treating a persisted conflict turn as lost.
+    try:
+        from tatai.core.cli_restart_resume import reconcile_interrupted_cli_turns
+    except ImportError:
+        pass
+    else:
+        try:
+            reconcile_interrupted_cli_turns(board)
+        except (OSError, sqlite3.Error):
+            _LOG.warning('Unable to restore CLI checkpoints before Worktree recovery', exc_info=True)
     store = worktree_store(board)
     now = time.time()
     for row in store.list_worktrees():
         pending = row['meta'].get('pending_post_deploy_continuation') or {}
         if pending.get('mode') == 'report' and pending.get('claimed'):
-            finish_post_deploy_report(board, _record_sid(row), pending['request_id'], completed=False)
+            worktree_integrator.requeue_interrupted_deploy_report(board, row)
     worktree_integrator.reconcile_deployments(board, restarting=True)
     _reconcile_integration_jobs(board, store)
     for row in store.list_worktrees():
         if not row['managed_by_tower']:
             continue
         record_id = row['session_id']
+        sid = _record_sid(row)
         auto = row['meta'].get('auto_merge') or {}
+        restart_resuming = _has_pending_cli_restart_resume(board, sid)
+        if not restart_resuming and teams.is_team_session(sid):
+            state = (teams.get_team_session(sid, allow_migration=False) or {}).get('state') or {}
+            restart_resuming = worktree_integrator._active_service_restart_checkpoint(state)
         if (record_id in merging and row['status'] in worktree.AUTO_MERGE_STATUSES
                 and not store.get_integration_job_by_turn(record_id, _integration_turn_key(row))):
             queued = dict(merging[record_id])
@@ -3258,7 +3286,7 @@ def reconcile_worktree_dispatch(board, merging):
                 'retry_count': queued.get('retry_count', 0),
                 'at': now, 'message': '自动合回因服务重启中断，已重新排队',
             }})
-        elif row['meta'].get('auto_merge_armed'):
+        elif row['meta'].get('auto_merge_armed') and not restart_resuming:
             task = board.sessions.get(_record_sid(row)) or {}
             completed_at = task.get('completed_at') or task.get('updated_at')
             armed_at = row['meta'].get('auto_merge_armed_at')
@@ -3277,19 +3305,23 @@ def reconcile_worktree_dispatch(board, merging):
                 auto = row['meta'].get('auto_merge') or {}
         if repair_id := row['meta'].get('integration_conflict_job'):
             job = store.get_integration_job(repair_id)
-            task = board.sessions.get(_record_sid(row)) or {}
+            task = board.sessions.get(sid) or {}
             completed_at = task.get('completed_at') or task.get('updated_at') or 0
             armed_at = row['meta'].get('auto_merge_armed_at') or 0
-            if (job and job['state'] == 'conflict_returning'
-                    and not session_busy(board, _record_sid(row))
-                    and (not job['meta'].get('repair_dispatched') or completed_at < armed_at)):
-                _transition_integration_job(
-                    store, row, job, 'blocked', blocker='restart_interrupted', armed=False,
-                    message='服务重启中断了解冲突复测，请检查隔离区 Git 状态',
-                )
-        if auto.get('state') == 'resolving_conflict':
-            task = board.sessions.get(_record_sid(row))
-            if task and not task.get('status_pending') and not session_busy(board, _record_sid(row)):
+            if job and job['state'] == 'conflict_returning':
+                if restart_resuming and not job['meta'].get('repair_dispatched'):
+                    # A restart checkpoint proves the repair was admitted before its dispatch receipt was saved.
+                    store.update_integration_job(job['job_id'], expected_state='conflict_returning',
+                                                 meta={**job['meta'], 'repair_dispatched': True})
+                elif (not restart_resuming and not session_busy(board, sid)
+                      and (not job['meta'].get('repair_dispatched') or completed_at < armed_at)):
+                    _transition_integration_job(
+                        store, row, job, 'blocked', blocker='restart_interrupted', armed=False,
+                        message='服务重启中断了解冲突复测，请检查隔离区 Git 状态',
+                    )
+        if auto.get('state') == 'resolving_conflict' and not restart_resuming:
+            task = board.sessions.get(sid)
+            if task and not task.get('status_pending') and not session_busy(board, sid):
                 store.update_worktree_meta(record_id, {'auto_merge': _auto_merge_blocked(
                     auto, 'merge_conflict', '服务重启中断了自动解冲突复测，请手动处理',
                 ), 'auto_merge_armed': False})

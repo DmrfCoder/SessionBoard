@@ -1200,6 +1200,8 @@ class AntigravityHandlers:
 
     def handle_antigravity_stop(self, session_id):
         """Stop an active board `agy -p` runner immediately, or signal a native Desktop App turn via hook."""
+        from tatai.core import cli_restart_resume
+
         try:
             payload = self.read_browser_json(1024)
             if not isinstance(payload, dict):
@@ -1226,12 +1228,23 @@ class AntigravityHandlers:
             if not task:
                 self.send_json(404, {'error': '任务未被看板收录'})
                 return
+            if cli_restart_resume.has_pending_cli_restart_resume(self.server, session_id):
+                expected = payload.get('turn_id')
+                if isinstance(expected, str) and expected and task.get('turn_id') and expected != task['turn_id']:
+                    self.send_json(409, {'error': '任务轮次已变化，请刷新看板后重试'})
+                    return
+                if cli_restart_resume.stop_pending_cli_restart_resume(self.server, session_id):
+                    persist_observed(self.server)
+                    self.server.bump_event_seq()
+                    self.send_json(200, {'ok': True, 'status': 'stopped', 'notice': '已取消本轮重启续跑。'})
+                    return
             antigravity_desktop_takeovers(self.server).pop(session_id, None)
             native_id = task.get('native_session_id') or session_id
             followup = self.server.followups.get(session_id)
             runner = followup.get('bridge') if followup and followup.get('status') in {'starting', 'running'} else None
             stop_req_id = followup.get('client_request_id') if followup else None
             if _is_cli_runner(runner):
+                cli_restart_resume.clear_inflight_cli_turn(self.server, session_id, request_id=stop_req_id)
                 antigravity_waits(self.server).drop_session(session_id, {'question'})
                 runner.interrupt()
                 if stop_req_id:
@@ -1245,6 +1258,7 @@ class AntigravityHandlers:
                 self.send_json(202, {'ok': True, 'status': 'stopping', 'notice': '已停止尚未投递的 Antigravity 追问。'})
                 return
             if force:
+                cli_restart_resume.clear_inflight_cli_turn(self.server, session_id)
                 now = time.time()
                 antigravity_stops(self.server).pop(session_id, None)
                 waits = antigravity_waits(self.server)

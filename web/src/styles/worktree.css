@@ -247,6 +247,7 @@
 }
 .integrator-dock [data-tone="blocked"] { --dock-dot: var(--status-err); }
 .integrator-dock [data-tone="deploying"] { --dock-dot: var(--status-run); }
+.integrator-dock [data-tone="pending"],
 .integrator-dock [data-tone="queued"] { --dock-dot: var(--status-ask); }
 .integrator-dock-toggle {
   min-height: 34px;
@@ -256,6 +257,7 @@
 }
 .integrator-dock-toggle[data-tone="blocked"] { background: var(--red-50); color: #991B1B; }
 .integrator-dock-toggle[data-tone="deploying"] { background: var(--blue-50); color: #1E40AF; }
+.integrator-dock-toggle[data-tone="pending"] { border-color: #FDE68A; background: var(--amber-50); color: #92400E; }
 .integrator-dock-toggle[data-tone="queued"] { background: var(--amber-50); color: #92400E; }
 .integrator-dock-toggle:hover { border-color: currentColor; }
 .integrator-dock-dot {
@@ -335,6 +337,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.task-integrator-subtitle.is-pending { color: var(--status-ask); font-weight: 650; }
 .task-integrator-project { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .worktree-integrator-overview {
   display: grid;

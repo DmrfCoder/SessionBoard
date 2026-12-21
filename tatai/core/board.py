@@ -30,7 +30,7 @@ import session_hosts
 
 from tatai import identity, paths
 from tatai import storage
-from tatai.core import schedule_store
+from tatai.core import cli_restart_resume, schedule_store
 from tatai.core.dispatch import dispatch_ready_cli_followups, wake_worktree_waiters
 from tatai.core.followup_state import _clear_settled_followup, has_queued_followups, pending_cli_followups, restore_queued_cli_followups, single_model_task_view
 from tatai.core.ids import SESSION_ID_RE
@@ -75,6 +75,7 @@ _EVENT_ROW_KEYS = _OBSERVER_NOTIFY_KEYS | frozenset({
     'native_session_id', 'turn_started_at', 'prompt_at', 'total_tokens', 'current_turn_tokens',
     'current_turn_usage', 'last_turn_duration_ms', 'last_turn_tokens', 'last_turn_usage', 'is_team_root',
     'origin', 'sub_origin', 'prompt', 'last_user_input', 'completed_at',
+    'desktop_awaiting_question', 'needs_input', 'awaiting_question', 'awaiting', 'needs_approval', 'pending_approvals',
 })
 
 
@@ -769,6 +770,8 @@ class Board(ThreadingHTTPServer):
         self.booted_at = time.time()
         self.events = _BoardEventStreams()
         self.event_seq = 0
+        self.peer_event_seq = 0
+        self.peer_event_snapshots = {}
         self.lock = _BoardLock()
         self._capability_sync_lock = threading.RLock()
         self._scheduler_lock = threading.RLock()
@@ -985,6 +988,10 @@ class Board(ThreadingHTTPServer):
             dispatch_idle_worktree_gc(self, force=True)
         except Exception as exc:
             print('Worktree idle cleanup failed: ' + str(exc)[:200], file=__import__('sys').stderr)
+        try:
+            cli_restart_resume.reconcile_interrupted_cli_turns(self)
+        except (OSError, sqlite3.Error):
+            _LOG.exception('CLI restart recovery initialization failed')
 
     def mark_observed_deleted(self, *sids):
         """Queue observed-session IDs for removal on the next `save_observed_sessions()` without blacklisting them."""
@@ -1754,6 +1761,11 @@ class Board(ThreadingHTTPServer):
     def update_followup(self, session_id, **values):
         from tatai.web.handlers.worktree import watch_handoff_suppressed
 
+        cli_request_id = values.pop('_cli_request_id', None)
+        if cli_request_id:
+            with self.lock:
+                if (self.followups.get(session_id) or {}).get('client_request_id') != cli_request_id:
+                    return
         stats_provider = None
         stats_native_hint = None
         stats_path = None
@@ -1784,7 +1796,7 @@ class Board(ThreadingHTTPServer):
                 )
         with self.lock:
             state = self.followups.get(session_id)
-            if state is None:
+            if state is None or (cli_request_id and state.get('client_request_id') != cli_request_id):
                 return
             repeated_completion = completed and state.get('status') == 'completed'
             state.update(values)
@@ -1853,6 +1865,13 @@ class Board(ThreadingHTTPServer):
                         dispatch_queued_next = True
             confirmation_stage = state.get('confirmation_stage')
             outbox_req_id = state.get('client_request_id')
+            try:
+                if values.get('status') in {'completed', 'failed'} or values.get('stopped'):
+                    cli_restart_resume.clear_inflight_cli_turn(self, session_id, request_id=outbox_req_id)
+                elif cli_request_id and values.get('turn_id'):
+                    cli_restart_resume.update_inflight_cli_turn_id(self, session_id, cli_request_id, values['turn_id'])
+            except (OSError, sqlite3.Error):
+                _LOG.exception('Unable to update CLI restart checkpoint')
             outbox_status = state.get('status')
             outbox_stopped = bool(state.get('stopped'))
             outbox_error = state.get('error')
@@ -2528,6 +2547,21 @@ class Board(ThreadingHTTPServer):
             if 'ssl_context' in options:
                 hub.ssl_context = options['ssl_context']
 
+    def notify_peer_change(self, snapshot):
+        with self.events:
+            self.peer_event_seq += 1
+            peer_id = snapshot['id']
+            self.peer_event_snapshots.pop(peer_id, None)
+            self.peer_event_snapshots[peer_id] = (self.peer_event_seq, snapshot)
+            # Retain recent removals for open streams while bounding churn.
+            if len(self.peer_event_snapshots) > 64:
+                oldest_removed = next(
+                    (key for key, (_, peer) in self.peer_event_snapshots.items() if peer.get('state') == 'removed'),
+                    next(iter(self.peer_event_snapshots)),
+                )
+                del self.peer_event_snapshots[oldest_removed]
+            self.events.notify_all()
+
     def peer_hub(self):
         with self._peer_hub_lock:
             data_dir = paths.DATA_DIR
@@ -2538,11 +2572,14 @@ class Board(ThreadingHTTPServer):
                         old.stop()
                     except Exception:
                         pass
+                with self.events:
+                    self.peer_event_snapshots.clear()
                 from tatai.remote.peer_hub import PeerHub
                 self._peer_hub = PeerHub(
                     data_dir,
                     allow_insecure_loopback=bool(self._peer_hub_options.get('allow_insecure_loopback', False)),
                     ssl_context=self._peer_hub_options.get('ssl_context'),
+                    on_peer_change=self.notify_peer_change,
                 )
                 self._peer_hub_dir = data_dir
             return self._peer_hub

@@ -2,6 +2,7 @@
 
 scripts/server.py is the thin entry point that captures RUNTIME before importing tatai and calls
 serve()."""
+from contextlib import ExitStack
 import faulthandler
 import json
 import logging
@@ -59,7 +60,7 @@ def serve():
         paths.DATA_DIR,
         current_root=(web_routes.RUNTIME or {}).get('root') if isinstance(web_routes.RUNTIME, dict) else None,
     )
-    with Board((paths.HOST, paths.PORT), Handler) as board:
+    with ExitStack() as signal_cleanup, Board((paths.HOST, paths.PORT), Handler) as board:
         board.start_async_persistence()
         board.start_hook_post_executor()
         write_private_text(paths.DATA_DIR / 'token', board.token)
@@ -158,6 +159,18 @@ def serve():
         updater.start_background_loop()
         log_maintenance = LogMaintenance(paths.DATA_DIR)
         log_maintenance.start()
+        shutdown_requested = threading.Event()
+
+        def request_shutdown(signum, frame):
+            if not shutdown_requested.is_set():
+                shutdown_requested.set()
+                # HTTPServer.shutdown must not run on the serve_forever thread.
+                threading.Thread(target=board.shutdown, daemon=True, name='board-sigterm-shutdown').start()
+
+        if threading.current_thread() is threading.main_thread():
+            previous_sigterm = signal.signal(signal.SIGTERM, request_shutdown)
+            # Restore only after Board.__exit__ has flushed persistence and closed WAL.
+            signal_cleanup.callback(signal.signal, signal.SIGTERM, previous_sigterm)
         try:
             board.start_scheduler()
             board.start_capability_sync()

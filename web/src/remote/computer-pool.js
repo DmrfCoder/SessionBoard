@@ -13,9 +13,10 @@ import {pinErrorMessage, unlockDeviceWithPin} from './pin-unlock.js';
 import {forgetActive, listRecords, recordProblem, rememberActive, rememberSlugMap} from './records.js';
 
 const ALIAS_STORAGE_KEY = 'tatai.computer.aliases';
-const MAX_WARM_CONNECTIONS = 4;
+const MAX_WARM_CONNECTIONS = 8;
 const BG_PROBE_INTERVAL_MS = 60000;
 const BG_METRICS_FRESH_MS = 55000;
+const EVENT_ERROR_GRACE_MS = 5000;
 const MAX_KNOWN_COMPUTERS = 24;
 
 function relayOrigin(url) {
@@ -92,13 +93,17 @@ export function createComputerPool({
   const order = [];
   const listeners = new Set();
   const switchListeners = new Set();
+  const eventListeners = new Set();
+  const mirrorListeners = new Set();
+  const setEventTimer = (fn) => (win.setTimeout || globalThis.setTimeout).call(win, fn, EVENT_ERROR_GRACE_MS);
+  const clearEventTimer = (timer) => (win.clearTimeout || globalThis.clearTimeout).call(win, timer);
 
   let activeId = null;
   let scopeHint = typeof initialScopeId === 'string' ? initialScopeId : '';
   let primaryUsed = false;
   let probeTimer = 0;
   let backgroundProbesPaused = false;
-  let switchSeq = 0;
+  let disposed = false;
   let resolveReady = null;
   const readyPromise = new Promise((resolve) => { resolveReady = resolve; });
   function markReady(id = '') {
@@ -281,6 +286,68 @@ export function createComputerPool({
     }
   }
 
+  function dispatchEvent(detail) {
+    for (const fn of [...eventListeners]) {
+      try { fn(detail)?.catch?.(() => {}); } catch {}
+    }
+  }
+
+  function clearEventError(entry) {
+    if (entry.eventErrorTimer == null) return;
+    clearEventTimer(entry.eventErrorTimer);
+    entry.eventErrorTimer = null;
+  }
+
+  function setEventsLive(entry, live) {
+    if (Boolean(entry.eventsLive) === live) return;
+    entry.eventsLive = live;
+    dispatchEvent({id: entry.id, source: 'status', live,
+      connected: entry.connection?.status?.state === 'connected'});
+  }
+
+  function closeEvents(entry) {
+    clearEventError(entry);
+    const source = entry.eventSource;
+    entry.eventSource = null;
+    setEventsLive(entry, false);
+    source?.close?.();
+  }
+
+  function ensureEvents(entry) {
+    if (!entry.started || entry.connection?.status?.state !== 'connected' || entry.eventSource) return;
+    const transport = entry.transport;
+    if (typeof transport?.events !== 'function' || (transport.canStream && !transport.canStream())) return;
+    let source;
+    try { source = transport.events('/api/events'); } catch { return; }
+    if (!source) return;
+    entry.eventSource = source;
+    const markLive = () => {
+      if (entry.eventSource !== source) return;
+      clearEventError(entry);
+      setEventsLive(entry, true);
+      abortBackgroundProbe(entry);
+    };
+    source.onopen = markLive;
+    source.addEventListener?.('ping', markLive);
+    source.onmessage = (event) => {
+      if (entry.eventSource !== source) return;
+      markLive();
+      if (event.data === entry.eventToken) return;
+      const initial = entry.eventToken === undefined;
+      entry.eventToken = event.data;
+      dispatchEvent({id: entry.id, token: event.data, source: 'sse', connected: true, initial});
+    };
+    source.onerror = () => {
+      if (entry.eventSource !== source || entry.eventErrorTimer != null) return;
+      entry.eventErrorTimer = setEventTimer(() => {
+        entry.eventErrorTimer = null;
+        setEventsLive(entry, false);
+        if (source.readyState === 2) closeEvents(entry);
+      });
+    };
+    if (source.readyState === 1) markLive();
+  }
+
   function ensureEntry(record, {usePrimary = false} = {}) {
     if (!record?.agentId) return null;
     const id = record.agentId;
@@ -289,49 +356,72 @@ export function createComputerPool({
       entry.record = {...entry.record, ...record};
       return entry;
     }
-    let conn;
-    let tr;
-    if (usePrimary && !primaryUsed && primaryConnection && primaryTransport) {
-      primaryUsed = true;
-      conn = primaryConnection;
-      tr = primaryTransport;
-    } else if (tabRelay) {
-      ({connection: conn, transport: tr} = tabRelay.createManagedRelay());
-    } else {
-      conn = new RelayConnection({url: endpoint, store: keys});
-      tr = createRelayTransport({connection: conn, document: doc});
-    }
     entry = {
       id,
       record: {...record},
-      connection: conn,
-      transport: tr,
       started: false,
       lastUsedAt: Date.now(),
       metricsAt: -Infinity,
       metricsProbe: null,
       metrics: {total: 0, running: 0, unread: 0, pending: 0, attention: 0},
     };
-    conn.subscribe((status) => {
-      if (status.state !== 'connected') abortBackgroundProbe(entry);
+    entries.set(id, entry);
+    if (!order.includes(id)) order.push(id);
+    if (usePrimary) attachConnection(entry, true);
+    return entry;
+  }
+
+  function attachConnection(entry, usePrimary = false) {
+    if (entry.connection) return;
+    if (usePrimary && !primaryUsed && primaryConnection && primaryTransport) {
+      primaryUsed = true;
+      entry.connection = primaryConnection;
+      entry.transport = primaryTransport;
+    } else if (tabRelay) {
+      const {connection, transport} = tabRelay.createManagedRelay();
+      entry.connection = connection;
+      entry.transport = transport;
+    } else {
+      entry.connection = new RelayConnection({url: endpoint, store: keys});
+      entry.transport = createRelayTransport({connection: entry.connection, document: doc});
+    }
+    entry.unsubscribe = entry.connection.subscribe((status) => {
+      if (status.state === 'connected') {
+        ensureEvents(entry);
+      } else {
+        closeEvents(entry);
+        abortBackgroundProbe(entry);
+      }
       if (status.agentName && entry.record.agentName !== status.agentName) {
         entry.record.agentName = status.agentName;
       }
       notify();
       if (status.state === 'connected' && !status.recovering) {
         pushKnownComputers(entry);
-        if (entry.id !== activeId) probeBackgroundEntry(entry);
+        if (!entry.eventSource) probeBackgroundEntry(entry);
       }
     });
-    entries.set(id, entry);
-    if (!order.includes(id)) order.push(id);
-    return entry;
+  }
+
+  function releaseConnection(entry, reason) {
+    closeEvents(entry);
+    abortBackgroundProbe(entry);
+    entry.unsubscribe?.();
+    try { entry.connection?.stop(reason, entry.id); } catch {}
+    try { entry.transport?.dispose(); } catch {}
+    entry.connection = null;
+    entry.transport = null;
+    entry.unsubscribe = null;
+    entry.started = false;
+    entry.eventToken = undefined;
+    entry.knownComputersBody = '';
   }
 
   function probeBackgroundEntry(entry, {force = false} = {}) {
     const eligible = () => entry && entries.get(entry.id) === entry && entry.id !== activeId
       && entry.connection?.status?.state === 'connected'
-      && !backgroundProbesPaused && doc?.visibilityState !== 'hidden';
+      && entry.eventsLive !== true
+      && mirrorListeners.size === 0 && !backgroundProbesPaused && doc?.visibilityState !== 'hidden';
     if (!eligible()) return;
     if (entry.metricsProbe) return entry.metricsProbe.promise;
     if (!force && Date.now() - entry.metricsAt < BG_METRICS_FRESH_MS) return;
@@ -422,11 +512,28 @@ export function createComputerPool({
     return probeBackgroundEntry(entry, {force});
   }
 
+  function emitResumeEvents() {
+    for (const entry of entries.values()) {
+      if (entry.started && entry.connection?.status?.state === 'connected') {
+        ensureEvents(entry);
+        dispatchEvent({id: entry.id, source: 'resume', connected: true});
+      }
+    }
+  }
+
   function resumeBackgroundProbes() {
     backgroundProbesPaused = false;
+    if (doc?.visibilityState !== 'hidden') emitResumeEvents();
+    scheduleBackgroundProbes();
+  }
+
+  function scheduleBackgroundProbes() {
     if (!entries.size || !activeId || probeTimer || doc?.visibilityState === 'hidden' || typeof win.setInterval !== 'function') return;
     probeTimer = win.setInterval(() => {
-      for (const entry of entries.values()) probeBackgroundEntry(entry);
+      for (const entry of entries.values()) {
+        ensureEvents(entry);
+        probeBackgroundEntry(entry);
+      }
     }, BG_PROBE_INTERVAL_MS);
   }
 
@@ -437,14 +544,17 @@ export function createComputerPool({
       if (b.id === activeId) return 1;
       return (b.lastUsedAt || 0) - (a.lastUsedAt || 0);
     });
-    sorted.forEach((entry, idx) => {
-      if (idx < MAX_WARM_CONNECTIONS) {
-        if (!entry.started) {
-          entry.started = true;
-          entry.connection.start(entry.id);
-        }
+    for (const entry of sorted.slice(MAX_WARM_CONNECTIONS)) {
+      if (entry.started) releaseConnection(entry, 'cold');
+    }
+    for (const entry of sorted.slice(0, MAX_WARM_CONNECTIONS)) {
+      if (!entry.started) {
+        attachConnection(entry);
+        entry.started = true;
+        entry.connection.start(entry.id);
       }
-    });
+      ensureEvents(entry);
+    }
   }
 
   function updateBrowserUrl(record) {
@@ -477,7 +587,7 @@ export function createComputerPool({
     onActiveConnectionChange?.(activeEntry.connection, activeEntry.record);
     startWarmConnections();
     for (const entry of entries.values()) pushKnownComputers(entry);
-    resumeBackgroundProbes();
+    scheduleBackgroundProbes();
     notify();
     return toPublicItem(activeEntry);
   }
@@ -498,13 +608,8 @@ export function createComputerPool({
     nextEntry.lastUsedAt = Date.now();
     rememberActive(activeId);
 
-    // Restart connection cleanly if it was previously stopped/revoked after re-bind.
-    if (!nextEntry.started) {
-      nextEntry.started = true;
-      nextEntry.connection.start(nextEntry.id);
-    } else if (nextEntry.connection.status.state === 'waiting') {
-      nextEntry.connection.nudge();
-    }
+    startWarmConnections();
+    if (nextEntry.connection.status.state === 'waiting') nextEntry.connection.nudge?.();
 
     net.use(nextEntry.transport);
     onActiveConnectionChange?.(nextEntry.connection, nextEntry.record);
@@ -512,11 +617,9 @@ export function createComputerPool({
     const nextPub = toPublicItem(nextEntry);
     notify();
 
-    const mySeq = ++switchSeq;
     const detail = {id: activeId, prevId, next: nextPub, prev: prevPub};
-    for (const fn of switchListeners) {
-      if (mySeq !== switchSeq) break;
-      try { await fn(detail); } catch {}
+    for (const fn of [...switchListeners]) {
+      try { fn(detail)?.catch?.(() => {}); } catch {}
     }
     return nextPub;
   }
@@ -558,15 +661,13 @@ export function createComputerPool({
     // If re-authenticating an existing agent whose old connection stopped, rebuild its connection.
     const existing = entries.get(record.agentId);
     if (existing) {
-      abortBackgroundProbe(existing);
-      try { existing.connection.stop('replaced', existing.id); } catch {}
-      try { existing.transport.dispose(); } catch {}
+      releaseConnection(existing, 'replaced');
       entries.delete(record.agentId);
     }
     const entry = ensureEntry(record);
     rememberSlugMap([...entries.values()].map((e) => e.record), storage);
     await switchTo(entry.id);
-    if (!backgroundProbesPaused) resumeBackgroundProbes();
+    if (!backgroundProbesPaused) scheduleBackgroundProbes();
     for (const peer of entries.values()) pushKnownComputers(peer);
     return toPublicItem(entry);
   }
@@ -586,9 +687,7 @@ export function createComputerPool({
   async function remove(id) {
     const entry = entries.get(id);
     if (!entry) return false;
-    abortBackgroundProbe(entry);
-    try { entry.connection.stop('removed', id); } catch {}
-    try { entry.transport.dispose(); } catch {}
+    releaseConnection(entry, 'removed');
     entries.delete(id);
     if (!entries.size) stopProbeTimer();
     discoveriesBySource.delete(id);
@@ -610,6 +709,7 @@ export function createComputerPool({
         onEmpty?.();
       }
     } else {
+      startWarmConnections();
       notify();
     }
     return true;
@@ -628,6 +728,7 @@ export function createComputerPool({
   }
 
   function resumeAll(options) {
+    emitResumeEvents();
     const active = entries.get(activeId);
     for (const entry of entries.values()) {
       if (entry.started && entry !== active) entry.connection.resume(options);
@@ -660,23 +761,27 @@ export function createComputerPool({
 
   async function syncRecordsFromStore() {
     const fresh = await listRecords(keys).catch(() => []);
+    if (disposed) return;
     for (const rec of fresh) {
       if (!recordProblem(rec) && !entries.has(rec.agentId)) {
         ensureEntry(rec);
       }
     }
+    if (activeId) startWarmConnections();
     for (const entry of entries.values()) pushKnownComputers(entry);
     notify();
   }
 
   function dispose() {
+    disposed = true;
     pauseBackgroundProbes();
     for (const entry of entries.values()) {
-      try { entry.connection.stop('disposed'); } catch {}
-      try { entry.transport.dispose(); } catch {}
+      releaseConnection(entry, 'disposed');
     }
     entries.clear();
     discoveriesBySource.clear();
+    eventListeners.clear();
+    mirrorListeners.clear();
   }
 
   return {
@@ -726,6 +831,19 @@ export function createComputerPool({
       switchListeners.add(fn);
       return () => switchListeners.delete(fn);
     },
+    subscribeEvents(fn, {mirrorsSessions = false} = {}) {
+      if (typeof fn !== 'function') return () => {};
+      eventListeners.add(fn);
+      if (mirrorsSessions) {
+        mirrorListeners.add(fn);
+        for (const entry of entries.values()) abortBackgroundProbe(entry);
+      }
+      return () => {
+        eventListeners.delete(fn);
+        mirrorListeners.delete(fn);
+      };
+    },
+    isEventsLive: (id) => entries.get(id)?.eventsLive === true,
     dispose,
   };
 }

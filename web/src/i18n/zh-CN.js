@@ -160,6 +160,7 @@ export const ZH_CN = {
   },
   integratorDock: {
     title: '集成与发布',
+    pending: '{count} 个待处理',
     expand: '展开集成与发布',
     collapse: '收起集成与发布',
     blocked: '{count} 个受阻',

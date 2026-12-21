@@ -829,15 +829,29 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             task['supports_mid_turn_followup'] = False
             if not slim_list:
                 task['content_stamp'] = integrator_stamp(task)
-            active_run_sid = (task.get('integrator') or {}).get('active_run_session_id')
+            active_run_sid = worktree_integrator.active_run_session_id(task.get('integrator'))
+            task.update(pending_approvals=0, needs_approval=False)
             if active_run_sid:
-                question_views.append((
-                    task,
-                    _question_sids_for_session(
-                        active_run_sid, team_ids=team_ids, single_targets=single_targets,
-                        team_summaries=team_summaries,
-                    ),
-                ))
+                run_sids = _question_sids_for_session(
+                    active_run_sid, team_ids=team_ids, single_targets=single_targets,
+                    team_summaries=team_summaries,
+                )
+                lookup_sids = list(dict.fromkeys([active_run_sid, *run_sids]))
+                task['pending_approvals'] = sum(pending_counts.get(sid, 0) for sid in lookup_sids)
+                task['needs_approval'] = bool(task['pending_approvals']) or any(
+                    followups.get(sid, {}).get('status') == 'needs_approval' for sid in lookup_sids
+                )
+                for sid in lookup_sids:
+                    child = source_rows.get(sid) or {}
+                    for key in ('desktop_awaiting_question', 'needs_input'):
+                        if child.get(key):
+                            task[key] = True
+                    if child.get('awaiting_question'):
+                        task['needs_input'] = True
+                        task['awaiting'] = 'question'
+                    elif child.get('awaiting') == 'question':
+                        task['awaiting'] = 'question'
+                question_views.append((task, lookup_sids))
             continue
         task.setdefault('provider', 'codex')
         task.setdefault('native_session_id', task['session_id'])
@@ -1891,6 +1905,8 @@ def get_messages(self, path, match):
             landed = [m for m in landed if (m.get('team_meta') or {}).get('kind') != 'user_confirmation']
         followup, outbox, _ = self._session_followup_payload(session_id, messages=landed)
         queued = self._public_queued_messages(session_id)
+    elif task is not None and not is_guest:
+        followup, outbox, _ = self._session_followup_payload(session_id)
 
     info = teams.get_team_session(session_id, allow_migration=False) if has_history and (final_only or include_meta) else None
     state = dict((info or {}).get('state') or {})
@@ -2153,13 +2169,12 @@ def _apply_session_questions(task, data, deadline, *, include_questions):
             task.pop('desktop_awaiting_question', None)
         if include_questions:
             task.update(pending_questions=groups, questions_connected=bool(data.get('connected')))
-    elif task.get('provider') == 'antigravity':
-        if task.get('status') == 'running' and task.get('desktop_awaiting_question'):
-            task.update(awaiting='question', needs_input=True)
-        else:
-            if not (task.get('team') or {}).get('checkpoint'):
-                task['needs_input'] = False
-            task.pop('desktop_awaiting_question', None)
+    elif task.get('status') == 'running' and task.get('desktop_awaiting_question'):
+        task.update(awaiting='question', needs_input=True)
+    elif task.get('provider') == 'antigravity' and not task.get('is_repo_integrator'):
+        if not (task.get('team') or {}).get('checkpoint'):
+            task['needs_input'] = False
+        task.pop('desktop_awaiting_question', None)
 
 
 def _question_sids_for_session(session_id, *, team_ids=None, single_targets=None, team_summaries=None):
@@ -2191,10 +2206,10 @@ def _session_question_sources(self, session_id):
     is_guest = self.current_principal().kind == 'share_guest'
     integrator = _integrator_row_for_questions(self, session_id)
     if integrator is not None:
-        active_sid = integrator.get('active_run_session_id')
+        active_sid = worktree_integrator.active_run_session_id(integrator)
         if not active_sid:
             return [], {}
-        sids = _question_sids_for_session(active_sid)
+        sids = list(dict.fromkeys([active_sid, *_question_sids_for_session(active_sid)]))
     elif not is_guest:
         sids = _question_sids_for_session(session_id)
     else:

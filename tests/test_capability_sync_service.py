@@ -1,5 +1,5 @@
-import json
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import shutil
@@ -528,6 +528,64 @@ class CapabilitySyncServiceTests(unittest.TestCase):
             self.assertEqual(self.a.get_assets()['dedup']['duplicate_count'], 1)
             self.assertEqual(scanned.call_count, 2)
             digest.assert_not_called()
+
+    def test_reads_use_published_snapshot_while_sync_holds_write_lock(self):
+        self.initialize(self.a)
+        before = self.a.get_status()
+        history = self.a.list_history('personal', limit=100)
+        peer = CapabilitySyncService(data_dir=self.a.data_dir, home=self.a.home)
+        entered = threading.Event()
+        release = threading.Event()
+        sync_scope = peer._sync_scope
+        results = []
+
+        def slow_sync(*args):
+            entered.set()
+            release.wait(3)
+            return sync_scope(*args)
+
+        with patch.object(peer, '_sync_scope', side_effect=slow_sync):
+            worker = threading.Thread(target=lambda: results.append(
+                peer.sync_now(trigger='test_refresh', run_cli_reconcile=False)))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                started = time.monotonic()
+                status = peer.get_status()
+                devices = peer.get_devices()
+                assets = peer.get_assets()
+                running_history = peer.list_history('personal', limit=100)
+                self.assertLess(time.monotonic() - started, 0.5)
+                self.assertTrue(all(view['ok'] for view in (status, devices, assets)))
+                self.assertEqual(status, before)
+                self.assertEqual(running_history, history)
+                self.assertEqual(assets['inventory'], before['inventory'])
+                devices['repos'].clear()
+                self.assertEqual(peer.get_status()['repos'], before['repos'])
+            finally:
+                release.set()
+                worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(results[0]['ok'], results)
+
+        # Contend again so the assertion checks publication at write completion.
+        with ThreadPoolExecutor(max_workers=1) as reader, peer._lock:
+            self.assertEqual(reader.submit(peer.get_status).result(timeout=0.5)['last_trigger'],
+                             'test_refresh')
+
+    def test_cold_contended_reads_only_use_persisted_json(self):
+        models.save_config({'enabled': True, 'repos': self.repos(('personal',))}, self.a.data_dir)
+        models.save_state({'last_trigger': 'persisted', 'repos': {'personal': {
+            'visibility': 'available', 'available': True, 'devices': [],
+        }}}, self.a.data_dir)
+        with patch.object(self.a, '_duplicate_count', side_effect=AssertionError('unexpected scan')), \
+                patch.object(self.a, '_repo', side_effect=AssertionError('unexpected repo read')), \
+                ThreadPoolExecutor(max_workers=1) as reader, self.a._lock:
+            self.assertEqual(reader.submit(self.a.get_status).result(timeout=0.5)['last_trigger'],
+                             'persisted')
+            self.assertTrue(reader.submit(self.a.get_devices).result(timeout=0.5)['ok'])
+            self.assertTrue(reader.submit(self.a.get_assets).result(timeout=0.5)['ok'])
+            self.assertEqual(reader.submit(self.a.list_history, 'personal').result(timeout=0.5), [])
 
     def test_divergent_upstream_sources_converge_on_newest_physical_copy(self):
         self.initialize(self.a)

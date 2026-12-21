@@ -444,8 +444,9 @@ def _worktree_signature_inputs(board, cache, worktree, *, tracked):
                     dependents.setdefault(child, set()).add(sid)
         for sid, task in integrators.items():
             for batch in task['integrator']['batches']:
-                if child := batch['run_session_id']:
-                    dependents.setdefault(child, set()).add(sid)
+                for child in (batch['run_session_id'], batch.get('launch_id')):
+                    if child:
+                        dependents.setdefault(child, set()).add(sid)
         active.update(sid for sid, record in deployments.items()
                       if (record['meta'].get('deploy_handoff') or {}).get('state') in {'queued', 'started'})
         active.update(sid for sid, record in conflicts.items()
@@ -679,11 +680,15 @@ def _board_signature_rows(board, cache, *, tracked):
                 activity.get('last_activity_at'),
                 task.get('subagent_activity_at'), task.get('active_subagents'), bool(activity.get('app_unread')),
                 seen_at, archived_at, title, topic, followup.get('status'), followup.get('stopped'), followup.get('error'),
+                bool(followup.get('awaiting_question')),
                 followup.get('client_request_id'), followup.get('dismissed'), task.get('turn_id'),
                 task.get('stop_requested'), claude_stop, antigravity_stop,
                 transcript_metrics_version(task) if sid in hidden_deploys else None,
                 task.get('total_tokens') if sid in hidden_deploys else None,
                 worktree.conflict_activity_signature(conflict), visible, bool(task.get('status_pending')),
+                bool(task.get('desktop_awaiting_question')), bool(task.get('needs_input')),
+                bool(task.get('awaiting_question')), task.get('awaiting'), bool(task.get('needs_approval')),
+                task.get('pending_approvals'),
                 task.get('updated_at'), stamp,
             )
             cache.replace_row(sid, int.from_bytes(hashlib.sha1(_signature_bytes(row)).digest(), 'big'))

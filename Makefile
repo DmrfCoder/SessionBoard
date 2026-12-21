@@ -24,7 +24,7 @@
 # Menu bar app (docs/design/macos-app.md), Swift Package Manager in macos/. Not part of make test.
 #
 #   make macos-build                    release build and unsigned .app in macos/.build/app
-#   make macos-install                  guarded install and restart of dist/Tower.app
+#   make macos-install                  forced install and restart (guard/wait only when explicit)
 #   make macos-test                     swift test (fakes only: no real service, port or login item)
 #
 # Every suite runs through tests/harness/isolate.py: a throw-away HOME, an
@@ -114,6 +114,7 @@ verify-split:
 macos-build:
 	@macos/scripts/build-app.sh
 
+# Default: force replace and restart; Tower resumes interrupted tasks after restart.
 macos-install:
 	@macos/scripts/install-app.sh $(INSTALL_ARGS)
 

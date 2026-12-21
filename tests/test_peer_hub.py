@@ -1,6 +1,8 @@
 """Tests for multi-computer E2EE PeerHub and local-only /api/peers* HTTP handlers."""
 
 import asyncio
+from contextlib import closing
+import hashlib
 import http.client
 import http.server
 import json
@@ -30,7 +32,7 @@ from tatai.remote.peer_hub import PeerError, PeerHub, PeerStore, _PeerWorker, pa
 from tatai.remote.relay_server import RelayServer
 from tatai.remote.service import RelayConfig, RelayService
 from tatai.storage import wal_keeper
-from tatai.web import handler as web_handler
+from tatai.web import auth as web_auth, handler as web_handler
 from tatai.web.handlers import peers as peer_handlers
 
 DEPS = crypto_available() and websockets_available()
@@ -43,6 +45,32 @@ SAMPLE_SID = '0f8fad5b-d9cb-469f-a165-70867728950e'
 
 
 class PeerLocalAttentionTest(unittest.TestCase):
+    def test_peer_event_history_evicts_oldest_without_a_removal(self):
+        board = SimpleNamespace(events=threading.Condition(), peer_event_seq=0, peer_event_snapshots={})
+        for i in range(65):
+            core_board.Board.notify_peer_change(board, {'id': str(i), 'state': 'connected'})
+        self.assertEqual(list(board.peer_event_snapshots), [str(i) for i in range(1, 65)])
+        core_board.Board.notify_peer_change(board, {'id': '64', 'state': 'removed'})
+        core_board.Board.notify_peer_change(board, {'id': '65', 'state': 'connected'})
+        self.assertIn('1', board.peer_event_snapshots)
+        self.assertNotIn('64', board.peer_event_snapshots)
+
+    def test_every_new_remote_token_notifies_once_even_when_already_live(self):
+        worker = SimpleNamespace(_lock=threading.Lock(), _mirror_token=None, _mirror_sse_live=False,
+                                 _mirror_event_buffer=b'', _mirror_generation=0,
+                                 _sessions_mirror={'dirty': False}, _mirror_wake=threading.Event())
+        events = []
+
+        def notify():
+            with worker._lock:
+                events.append((worker._mirror_token, worker._mirror_sse_live, worker._sessions_mirror['dirty']))
+
+        worker._notify_change = notify
+        worker._invalidate_mirror = lambda: _PeerWorker._invalidate_mirror(worker)
+        _PeerWorker._consume_mirror_events(worker, b'data: boot.1\n\ndata: boot.1\n\nevent: ping\ndata: {}\n\n')
+        _PeerWorker._consume_mirror_events(worker, b'data: boot.2\n\n')
+        self.assertEqual(events, [(b'boot.1', True, True), (b'boot.2', True, True)])
+
     def test_active_watch_and_deploy_callback_mute_counts_but_human_attention_survives(self):
         watch = {'session_id': SAMPLE_SID, 'status': 'completed', 'app_unread': True, 'last_activity_at': 8}
         deploy = dict(watch, session_id='deploy-parent')
@@ -107,33 +135,60 @@ class _PeerMockBoard:
 
     def __init__(self, sessions_payload):
         self.sessions_payload = sessions_payload
+        self.events = threading.Condition()
+        self.event_seq = 1
+        self.sessions_gets = 0
+        self.not_modified = 0
+        self.stopped = False
         owner = self
 
         class _H(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
 
-            def _send_json(self, status, data):
+            def _send_json(self, status, data, etag=None):
                 raw = json.dumps(data).encode('utf-8')
                 self.send_response(status)
                 self.send_header('Content-Type', 'application/json; charset=utf-8')
                 self.send_header('Content-Length', str(len(raw)))
+                if etag is not None:
+                    self.send_header('ETag', etag)
                 self.send_header('Cache-Control', 'no-store')
                 self.end_headers()
                 self.wfile.write(raw)
 
             def do_GET(self):
                 if self.path == '/api/sessions':
-                    return self._send_json(200, {'sessions': owner.sessions_payload})
+                    with owner.events:
+                        owner.sessions_gets += 1
+                        data = {'sessions': owner.sessions_payload}
+                        tag = '"' + hashlib.sha256(json.dumps(data).encode()).hexdigest()[:24] + '"'
+                        if self.headers.get('If-None-Match') == tag:
+                            owner.not_modified += 1
+                            self.send_response(304)
+                            self.send_header('ETag', tag)
+                            self.end_headers()
+                            return
+                    return self._send_json(200, data, tag)
                 if self.path == '/api/events':
                     self.send_response(200)
                     self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
                     self.send_header('Cache-Control', 'no-store')
                     self.end_headers()
                     try:
-                        self.wfile.write(b'data: 1.1\n\n')
-                        self.wfile.flush()
-                        time.sleep(0.2)
+                        seen = None
+                        while True:
+                            with owner.events:
+                                owner.events.wait_for(lambda: owner.event_seq != seen or owner.stopped, 1)
+                                if owner.stopped:
+                                    break
+                                current = owner.event_seq
+                            if current != seen:
+                                self.wfile.write(f'data: 1.{current}\n\n'.encode())
+                                seen = current
+                            else:
+                                self.wfile.write(b': ping\n\nevent: ping\ndata: {}\n\n')
+                            self.wfile.flush()
                     except OSError:
                         pass
                     return
@@ -143,6 +198,8 @@ class _PeerMockBoard:
                 length = int(self.headers.get('Content-Length', '0') or '0')
                 raw = self.rfile.read(length) if length > 0 else b'{}'
                 if self.path == f'/api/sessions/{SAMPLE_SID}/pin':
+                    with owner.events:
+                        owner.sessions_payload = [{**s, 'pinned': True} for s in owner.sessions_payload]
                     return self._send_json(200, {'ok': True, 'pinned': True, 'echo': json.loads(raw.decode('utf-8') or '{}')})
                 self._send_json(404, {'error': 'not found'})
 
@@ -152,7 +209,16 @@ class _PeerMockBoard:
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
 
+    def publish(self, sessions):
+        with self.events:
+            self.sessions_payload = sessions
+            self.event_seq += 1
+            self.events.notify_all()
+
     def stop(self):
+        with self.events:
+            self.stopped = True
+            self.events.notify_all()
         self.httpd.shutdown()
         self.httpd.server_close()
         self.thread.join(5)
@@ -453,8 +519,8 @@ class PeerHandlersHttpSecurityTest(unittest.TestCase):
         self.peer_local.stop()
         self.relay.stop()
 
-    def _req(self, method, path, body=None, headers=None):
-        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
+    def _open_request(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
         hdrs = {'Host': f'127.0.0.1:{self.port}'}
         if headers:
             hdrs.update(headers)
@@ -463,10 +529,13 @@ class PeerHandlersHttpSecurityTest(unittest.TestCase):
             data = json.dumps(body).encode('utf-8')
             hdrs.setdefault('Content-Type', 'application/json')
         conn.request(method, path, body=data, headers=hdrs)
-        resp = conn.getresponse()
-        raw = resp.read()
-        status = resp.status
-        conn.close()
+        return conn, conn.getresponse()
+
+    def _req(self, method, path, body=None, headers=None):
+        conn, resp = self._open_request(method, path, body, headers)
+        with closing(conn):
+            raw = resp.read()
+            status = resp.status
         try:
             parsed = json.loads(raw.decode('utf-8'))
         except Exception:
@@ -478,8 +547,9 @@ class PeerHandlersHttpSecurityTest(unittest.TestCase):
 
         # 1. Remote device principal is strictly rejected on /api/peers
         remote_headers = {
-            'X-Tatai-Connector': self.board.connector_token,
-            'X-Tatai-Remote-Device': 'A' * 43,
+            web_auth.HEADER_CONNECTOR_TOKEN: self.board.connector_token,
+            web_auth.HEADER_REMOTE_PRINCIPAL: web_auth.REMOTE_PRINCIPAL_VALUE,
+            web_auth.HEADER_REMOTE_DEVICE_ID: 'A' * 43,
         }
         st_rem, _ = self._req('GET', '/api/peers', headers=remote_headers)
         self.assertEqual(st_rem, 403)
@@ -509,10 +579,93 @@ class PeerHandlersHttpSecurityTest(unittest.TestCase):
             message='peer B did not reach connected state via /api/peers',
         )
 
-        # 4. Transparent proxy /api/peers/<id>/api/sessions works
-        st_sess, sess_data = self._req('GET', f'/api/peers/{peer_id}/api/sessions', headers=local_headers)
-        self.assertEqual(st_sess, 200)
-        self.assertEqual(sess_data['sessions'][0]['title'], 'Peer B Session')
+        # The mirror warms without a browser request and serves both 200 and 304 locally.
+        hub = self.board.peer_hub()
+        worker = hub._workers[peer_id]
+        wait_for(
+            lambda: worker.snapshot()['mirrorLive'] and worker._sessions_mirror
+            and not worker._sessions_mirror['dirty'],
+            timeout=5, message='peer mirror did not warm',
+        )
+        sessions_path = f'/api/peers/{peer_id}/api/sessions'
+        before = self.peer_local.sessions_gets
+        conn, resp = self._open_request('GET', sessions_path, headers=local_headers)
+        with closing(conn):
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.getheader('X-Tower-Mirror'), 'hit')
+            tag = resp.getheader('ETag')
+            self.assertIsNotNone(tag)
+            self.assertEqual(json.loads(resp.read())['sessions'][0]['title'], 'Peer B Session')
+        conn, resp = self._open_request('GET', sessions_path, headers={**local_headers, 'If-None-Match': tag})
+        with closing(conn):
+            self.assertEqual((resp.status, resp.read()), (304, b''))
+        self.assertEqual(self.peer_local.sessions_gets, before)
+
+        # An already open local stream receives the update without a separate peer connection.
+        conn, resp = self._open_request('GET', '/api/events', headers=local_headers)
+        with closing(conn):
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(resp.readline().startswith(b'retry:'))
+            self.assertTrue(resp.readline().startswith(b'data:'))
+            rev = worker.snapshot()['mirrorRev']
+            sessions = [{'session_id': SAMPLE_SID, 'title': 'Live', 'status': 'running', 'unread': True}]
+            self.peer_local.publish(sessions)
+            while True:
+                line = resp.readline()
+                self.assertTrue(line)
+                if line == b'event: peer\n':
+                    event = json.loads(resp.readline().removeprefix(b'data: '))
+                    if event['mirrorRev'] > rev:
+                        break
+            self.assertEqual(event['id'], peer_id)
+            self.assertTrue(event['mirrorLive'])
+            self.assertEqual((event['totalCount'], event['runningCount'], event['unreadCount']), (1, 1, 1))
+
+        # A new event with an unchanged representation validates the existing ETag.
+        previous = worker.snapshot()
+        not_modified = self.peer_local.not_modified
+        conn, resp = self._open_request('GET', '/api/events', headers=local_headers)
+        with closing(conn):
+            self.assertEqual(resp.status, 200)
+            self.peer_local.publish(sessions)
+            while True:
+                line = resp.readline()
+                self.assertTrue(line)
+                if line == b'event: peer\n':
+                    event = json.loads(resp.readline().removeprefix(b'data: '))
+                    if event['eventToken'] != previous['eventToken']:
+                        self.assertEqual(event['eventToken'], f'1.{self.peer_local.event_seq}')
+                        self.assertEqual(event['mirrorRev'], previous['mirrorRev'])
+                        break
+        wait_for(
+            lambda: worker.snapshot()['mirrorSyncedAt'] > previous['mirrorSyncedAt'],
+            timeout=5, message='mirror did not revalidate its ETag',
+        )
+        self.assertEqual(self.peer_local.not_modified, not_modified + 1)
+        self.assertEqual(worker.snapshot()['mirrorRev'], previous['mirrorRev'])
+
+        # The peer deliberately emits no event for the write. Reading immediately must still see it.
+        status, _ = self._req('POST', f'{sessions_path}/{SAMPLE_SID}/pin', {'pinned': True}, local_headers)
+        self.assertEqual(status, 200)
+        status, payload = self._req('GET', sessions_path, headers=local_headers)
+        self.assertEqual(status, 200)
+        self.assertTrue(payload['sessions'][0]['pinned'])
+
+        share = self.board.share_store().create(SAMPLE_SID)
+        guest_headers = {
+            web_auth.HEADER_CONNECTOR_TOKEN: self.board.connector_token,
+            web_auth.HEADER_REMOTE_PRINCIPAL: web_auth.SHARE_GUEST_PRINCIPAL_VALUE,
+            web_auth.HEADER_SHARE_ID: share.share_id_str,
+        }
+        with patch.object(web_handler, 'EVENT_STREAM_SECONDS', 0.15):
+            for headers in (remote_headers, guest_headers):
+                with self.subTest(principal=headers[web_auth.HEADER_REMOTE_PRINCIPAL]):
+                    conn, resp = self._open_request('GET', '/api/events', headers=headers)
+                    with closing(conn):
+                        self.assertEqual(resp.status, 200)
+                        data = resp.read()
+                        self.assertIn(b'data:', data)
+                        self.assertNotIn(b'event: peer', data)
 
         # 5. Recursive chaining /api/peers/<id>/api/peers is blocked with 403
         st_rec, _ = self._req('GET', f'/api/peers/{peer_id}/api/peers', headers=local_headers)

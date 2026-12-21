@@ -464,7 +464,8 @@ function slimTaskForCache(t){
 
 function createBoardSnapshotCache(storage){
   const keyFor=scope=>BOARD_SNAPSHOT_PREFIX+(scope||'local');
-  const blockedUnscoped=scope=>!scope&&typeof Tatai!=='undefined'&&Tatai.net?.isRelay&&Tatai.computers;
+  const blockedUnscoped=scope=>!scope&&typeof Tatai!=='undefined'&&Tatai.net?.isRelay
+    &&Tatai.computers&&Tatai.computers.mode!=='local';
   function load(scope){
     if(!storage||blockedUnscoped(scope))return null;
     try{

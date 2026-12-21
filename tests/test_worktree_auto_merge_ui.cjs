@@ -70,6 +70,10 @@ class Element {
   showModal() { this.open = true; }
   close() { this.open = false; this.fire('close'); }
   querySelector(selector) { return this.findAll(matchesClass(selector.slice(1)))[0] || null; }
+  querySelectorAll(selector) {
+    if (selector === '[data-svg-preview-pending]') return this.findAll(node => Object.hasOwn(node.dataset, 'svgPreviewPending'));
+    return this.findAll(matchesClass(selector.slice(1)));
+  }
 
   findAll(predicate) {
     return this.children.flatMap(node => [
@@ -1944,7 +1948,7 @@ test('integrator composer handles input, queue, stop and guest read-only states'
     document: {...document, createTextNode: content => Object.assign(new Element('#text'), {textContent: content})},
     hostIcon: () => new Element('svg'), providerName: () => 'Codex', showTask: () => context.renderComposer(task),
   });
-  vm.runInContext(legacy('composer.js'), context);
+  vm.runInContext(['approval.js', 'composer.js'].map(legacy).join('\n'), context);
   context.renderComposer(task);
   assert.match($('prompt').placeholder, /主仓排查、清理或维护/);
   assert.equal($('prompt').disabled, false);
@@ -2002,6 +2006,18 @@ test('integrator composer handles input, queue, stop and guest read-only states'
   assert.match($('followup-state').textContent, /重新展开作答/);
   assert.equal($('reopen-question-btn').hidden, false);
   assert.equal($('reopen-question-btn').dataset.mode, 'reopen');
+
+  context.questionGroups = [];
+  context.followup = {status: 'needs_approval', approval: {detail: '审批这次操作'}};
+  context.renderComposer(task);
+  assert.equal($('approval').hidden, false);
+  assert.equal($('approval-detail').textContent, '审批这次操作');
+  assert.match($('followup-state').textContent, /上方审批卡/);
+  context.Tatai = {approvals: {hasPendingTickets: () => true}};
+  context.renderComposer(task);
+  assert.equal($('approval').hidden, true);
+  assert.match($('followup-state').textContent, /上方审批卡/);
+
 });
 
 test('accepted integrator follow-up removes only its optimistic item and refreshes overview and timeline', async () => {

@@ -18,7 +18,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from urllib.request import urlopen
 
 from tatai.install import guards
@@ -389,7 +389,7 @@ class InstallAppScriptTests(unittest.TestCase):
     def test_launch_timeout_reports_last_unmet_readiness_condition(self):
         source = SCRIPT.read_text().split("<<'PY'\n", 1)[1].split('\ntry:\n    main()\n', 1)[0]
         namespace = {'__name__': __name__}
-        argv = ['-', *self.args(offline=False)]
+        argv = ['-', *self.args('--launch-cmd', 'true', offline=False)]
         with patch.object(sys, 'argv', argv), patch.object(sys, 'path', list(sys.path)), \
              patch.dict(os.environ, self.env, clear=True):
             exec(compile(source, str(SCRIPT), 'exec'), namespace)
@@ -434,9 +434,9 @@ class InstallAppScriptTests(unittest.TestCase):
                 self.assertIn('等待新 App 与健康后端超时（75 秒）', str(error.exception))
                 self.assertIn(diagnostic, str(error.exception))
 
-    def test_legacy_guard_blocks_and_force_explicitly_allows(self):
+    def test_legacy_guard_blocks_and_default_force_allows(self):
         self.set_status(self.legacy, 'running')
-        result = self.run_install('--skip-relaunch')
+        result = self.run_install('--guard', '--skip-relaunch')
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn('guard-session', result.stdout)
         self.assertEqual((self.target / 'marker').read_text(), 'old')
@@ -447,9 +447,137 @@ class InstallAppScriptTests(unittest.TestCase):
         self.assertIsNotNone(receipt['completed_at'])
         self.assertTrue(receipt['error'])
         self.assertFalse((self.data / 'pending-local-install.json').exists())
-        result = self.run_install('--force', '--skip-relaunch')
+        result = self.run_install('--skip-relaunch')
         self.assertIn('TEAM_GUARD=FORCED', result.stdout)
         self.assert_installed(result)
+
+    def load_installer(self, *args):
+        source = SCRIPT.read_text().split("<<'PY'\n", 1)[1].split('\ntry:\n    main()\n', 1)[0]
+        namespace = {'__name__': __name__}
+        with patch.object(sys, 'argv', ['-', *self.args(*args)]), \
+             patch.object(sys, 'path', list(sys.path)), patch.dict(os.environ, self.env, clear=True), \
+             patch.object(signal, 'signal'):
+            exec(compile(source, str(SCRIPT), 'exec'), namespace)
+            installer = namespace['Installer'](namespace['parse_args']())
+        return namespace, installer
+
+    def test_default_force_skips_unreadable_team_database(self):
+        result, reads, sleeps = self.run_with_guard_reads(RuntimeError('cannot read team database'))
+        self.assert_installed(result)
+        self.assertEqual(reads, 2)
+        self.assertEqual(sleeps, [])
+        self.assertIn('TEAM_GUARD=FORCED_READ_SKIPPED', result.stdout)
+        self.assertTrue(json.loads((self.data / 'local-install-receipt.json').read_text())['forced'])
+
+    def test_guard_parameters_are_mutually_exclusive(self):
+        for args in [('--force', '--guard'), ('--force', '--wait-idle'), ('--guard', '--wait-idle')]:
+            with self.subTest(args=args):
+                result = self.run_install(*args)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('互斥', result.stderr)
+                self.assertFalse((self.data / 'local-install-receipt.json').exists())
+                self.assertEqual((self.target / 'marker').read_text(), 'old')
+
+    def test_force_remains_a_compatible_parameter(self):
+        self.set_status(self.data, 'running')
+        result = self.run_install('--force', '--skip-relaunch')
+        self.assert_installed(result)
+        self.assertIn('TEAM_GUARD=FORCED', result.stdout)
+
+    def test_critical_signals_and_broken_stdout_do_not_interrupt_replace_and_launch(self):
+        self.set_status(self.data, 'running')
+        namespace, installer = self.load_installer('--launch-cmd', self.launch_cmd)
+        namespace['_ACTIVE_INSTALLER'] = installer
+        stop = installer.stop
+
+        def interrupted_stop(*args, **kwargs):
+            namespace['interrupted'](signal.SIGHUP, None)
+            namespace['interrupted'](signal.SIGTERM, None)
+            return stop(*args, **kwargs)
+
+        broken = Mock()
+        broken.write.side_effect = BrokenPipeError('caller exited')
+        with patch.object(installer, 'stop', side_effect=interrupted_stop), \
+             patch.dict(os.environ, self.env, clear=True), patch.object(sys, 'stdout', broken):
+            installer.run()
+        self.assertEqual(installer.deferred_signals, ['SIGHUP', 'SIGTERM'])
+        self.assertEqual((self.target / 'marker').read_text(), 'new')
+        self.assertEqual((self.data / 'launches').read_text(), 'new 8\n')
+        receipt = json.loads((self.data / 'local-install-receipt.json').read_text())
+        self.assertEqual(receipt['status'], 'ok')
+        self.assertEqual(receipt['app_pid'], int(self.lock.read_text()))
+        self.assertIsNone(receipt['backend_pid'])
+        self.assertFalse(self.backup.exists())
+
+    def test_noncritical_signal_still_aborts(self):
+        namespace, installer = self.load_installer('--skip-relaunch')
+        namespace['_ACTIVE_INSTALLER'] = installer
+        with self.assertRaises(namespace['InstallError']):
+            namespace['interrupted'](signal.SIGTERM, None)
+
+    def test_paused_service_owner_is_atomically_unpaused_before_launch(self):
+        owner = self.data / 'service-owner.json'
+        owner.write_text(json.dumps({'paused': True, 'owner': 'tower'}))
+        result = self.run_install('--launch-cmd', self.launch_cmd)
+        self.assert_installed(result)
+        self.assertIn('SERVICE_OWNER_UNPAUSED=1', result.stdout)
+        self.assertEqual(json.loads(owner.read_text()), {'paused': False, 'owner': 'tower'})
+        self.assertFalse(list(self.data.glob('.service-owner.json.*.tmp')))
+
+    def test_invalid_or_missing_owner_is_ignored_and_skip_launch_does_not_unpause(self):
+        namespace, installer = self.load_installer('--skip-relaunch')
+        owner = self.data / 'service-owner.json'
+        for text in ['bad json', '[]', '{"paused": false}']:
+            owner.write_text(text)
+            installer.unpause_service_owner()
+            self.assertEqual(owner.read_text(), text)
+        owner.write_text('{"paused": true}')
+        installer.launch(self.executable, (set(), set()), expected_payload=self.target / PAYLOAD)
+        self.assertTrue(json.loads(owner.read_text())['paused'])
+        owner.unlink()
+        installer.unpause_service_owner()
+
+    def test_launchservices_failures_and_absent_process_fall_back_to_executable(self):
+        for error in [None, subprocess.CalledProcessError(1, 'open'), subprocess.TimeoutExpired('open', 12)]:
+            with self.subTest(error=error):
+                namespace, installer = self.load_installer()
+                clock = [0.0]
+
+                def sleep(seconds):
+                    clock[0] += seconds
+
+                def launch(command, **kwargs):
+                    if error and command[0] == 'open':
+                        raise error
+
+                runs, popen = Mock(side_effect=launch), Mock()
+                namespace['time'] = SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep)
+                namespace['subprocess'] = SimpleNamespace(
+                    run=runs, Popen=popen, DEVNULL=subprocess.DEVNULL,
+                    TimeoutExpired=subprocess.TimeoutExpired, SubprocessError=subprocess.SubprocessError,
+                )
+                namespace['processes'] = lambda: {}
+                with patch.object(installer, 'launch_readiness', return_value=(None, None)), \
+                     redirect_stdout(io.StringIO()):
+                    installer.launch(self.executable, (set(), set()), expected_payload=self.target / PAYLOAD)
+                self.assertEqual(sum(c.args[0][0] == 'open' for c in runs.call_args_list), 2)
+                self.assertEqual(sum(c.args[0][0].endswith('lsregister') for c in runs.call_args_list), 1)
+                popen.assert_called_once()
+                self.assertEqual(popen.call_args.args[0], [str(self.executable), '--data-dir', str(self.data), '--port', str(self.port)])
+                self.assertTrue(popen.call_args.kwargs['start_new_session'])
+                self.assertEqual(popen.call_args.kwargs['env']['TOWER_LOCK_WAIT_SECONDS'], '8')
+
+    def test_running_new_app_does_not_get_a_duplicate_fallback_launch(self):
+        namespace, installer = self.load_installer()
+        run, popen = Mock(), Mock()
+        namespace['subprocess'] = SimpleNamespace(run=run, Popen=popen, DEVNULL=subprocess.DEVNULL,
+                                                SubprocessError=subprocess.SubprocessError)
+        namespace['processes'] = lambda: {}
+        with patch.object(installer, 'app_processes', return_value=[SimpleNamespace(pid=123)]), \
+             patch.object(installer, 'launch_readiness', return_value=(None, None)):
+            installer.launch(self.executable, (set(), set()), expected_payload=self.target / PAYLOAD)
+        run.assert_called_once()
+        popen.assert_not_called()
 
     def test_wait_idle_times_out_without_stopping_app(self):
         process = self.start_old()
@@ -519,7 +647,7 @@ class InstallAppScriptTests(unittest.TestCase):
         self.assertEqual((self.target / 'marker').read_text(), 'old')
 
     def test_team_database_error_exits_without_retry_when_waiting_is_unavailable(self):
-        for args in ((), ('--wait-idle', '0'), ('--wait-idle', '30', '--dry-run')):
+        for args in (('--guard',), ('--wait-idle', '0'), ('--wait-idle', '30', '--dry-run')):
             with self.subTest(args=args):
                 failure = RuntimeError('cannot read team database')
                 result, reads, sleeps = self.run_with_guard_reads(failure, *args)
@@ -542,7 +670,7 @@ class InstallAppScriptTests(unittest.TestCase):
 
     def test_blocked_dry_run_does_not_write_local_receipt(self):
         self.set_status(self.data, 'running')
-        result = self.run_install('--dry-run')
+        result = self.run_install('--guard', '--dry-run')
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertFalse((self.data / 'local-install-receipt.json').exists())
 
@@ -731,6 +859,10 @@ class InstallAppScriptTests(unittest.TestCase):
         result = self.run_install('--launch-cmd', self.launch_cmd, offline=False)
         self.assert_installed(result)
         self.assertIn('VERIFIED_PYC count=1', result.stdout)
+        receipt = json.loads((self.data / 'local-install-receipt.json').read_text())
+        self.assertTrue(receipt['forced'])
+        self.assertEqual(receipt['app_pid'], int(self.lock.read_text()))
+        self.assertEqual(receipt['backend_pid'], int((self.data / 'backend-pid').read_text()))
         for relative in VERIFY_FILES:
             self.assertIn(relative, result.stdout)
         self.assertEqual((self.root / 'signatures').read_text().splitlines(), [
@@ -803,6 +935,53 @@ class InstallAppScriptTests(unittest.TestCase):
         final = json.loads(receipt_path.read_text(encoding='utf-8'))
         self.assertIsNotNone(final['completed_at'])
         self.assertIn('超时', final['error'])
+
+
+class ServeTerminationTests(unittest.TestCase):
+    def test_sigterm_requests_shutdown_once_restores_handler_and_closes_board(self):
+        from tatai.web import app
+
+        board = MagicMock()
+        board.token = 'token'
+        board.connector_token = 'connector'
+        context = MagicMock()
+        context.__enter__.return_value = board
+        context.__exit__.side_effect = lambda *args: board.server_close()
+        handlers = {}
+        previous = object()
+
+        def register(signum, handler):
+            handlers[signum] = handler
+            return previous
+
+        def serve_forever(**kwargs):
+            self.assertEqual(kwargs, {'poll_interval': 0.5})
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+
+        def thread(**kwargs):
+            stub = Mock()
+            if kwargs.get('name') == 'board-sigterm-shutdown':
+                stub.start.side_effect = kwargs['target']
+            return stub
+
+        board.serve_forever.side_effect = serve_forever
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(app.paths, 'DATA_DIR', Path(tmp)), \
+             patch.object(app, 'Board', return_value=context), \
+             patch.object(app.signal, 'signal', side_effect=register) as signals, \
+             patch.object(app.faulthandler, 'register'), \
+             patch.object(app.threading, 'Thread', side_effect=thread), \
+             patch.object(app.threading, 'Timer'), \
+             patch.object(app, 'LogMaintenance'), \
+             patch.object(app.runtime_updater, 'board_runtime_updater'), \
+             patch.object(app.runtime_updater, 'clear_pending_switch_if_active'), \
+             patch.dict(sys.modules, {'trae_native_transport': Mock()}):
+            app.serve()
+        board.shutdown.assert_called_once()
+        board.server_close.assert_called_once()
+        board.stop_scheduler.assert_called_once()
+        self.assertEqual(signals.call_args_list[-1].args, (signal.SIGTERM, previous))
 
 
 if __name__ == '__main__':

@@ -543,20 +543,63 @@ class TeamRestartAutoResumeTests(unittest.TestCase):
         self.assertEqual(st_old['status'], 'failed')
         self.assertIn('时效窗口', st_old['last_error'])
 
-        # 3. Crash-loop circuit breaker (already 2 recent attempts) -> trips on 3rd
+        # 3. Five recent recoveries are allowed before the circuit breaker trips.
         sid_loop = 'restart-guard-loop'
         self._seed_session(sid_loop, self._make_dynamic_cfg(auto_resume=True))
-        teams.update_team_state(
-            sid_loop, status='running',
-            restart_recovery_attempts=[now - 60, now - 20],
-            inflight_checkpoint={'dynamic_resume_role_id': 'lead', 'pending_instruction': 'x', 'updated_at': now - 3},
-        )
+        inflight = {'dynamic_resume_role_id': 'lead', 'pending_instruction': 'x', 'updated_at': now - 3}
+        for attempt in range(1, 6):
+            teams.update_team_state(sid_loop, status='running', checkpoint=None, inflight_checkpoint=inflight)
+            with patch.object(team_orchestrator, '_ensure_native_resume_watcher') as watch_mock:
+                self.assertEqual(team_orchestrator.reconcile_interrupted_team_sessions(self.board), 1)
+            st_loop = teams.get_team_session(sid_loop)['state']
+            self.assertEqual(st_loop['status'], 'paused_checkpoint')
+            self.assertEqual(st_loop['checkpoint']['restart_attempt'], attempt)
+            watch_mock.assert_called_once_with(self.board, [sid_loop])
+        teams.update_team_state(sid_loop, status='running', checkpoint=None, inflight_checkpoint=inflight)
         with patch.object(team_orchestrator, '_ensure_native_resume_watcher') as watch_mock:
             team_orchestrator.reconcile_interrupted_team_sessions(self.board)
         watch_mock.assert_not_called()
         st_loop = teams.get_team_session(sid_loop)['state']
         self.assertEqual(st_loop['status'], 'failed')
         self.assertIn('防循环保护', st_loop['last_error'])
+
+    def test_conflict_repair_resumes_as_the_same_internal_team_turn(self):
+        sid = self._seed_created_session()
+        request_id = 'worktree_conflict_restart_test'
+        teams.update_team_state(
+            sid, status='running', turn_id=request_id, active_internal_worktree_task='resolve_conflict',
+            inflight_checkpoint={
+                'dynamic_resume_role_id': 'coder', 'pending_instruction': '解冲突并复测',
+                'updated_at': time.time(),
+            },
+        )
+        with patch.object(team_orchestrator, '_ensure_native_resume_watcher') as watch:
+            self.assertEqual(team_orchestrator.reconcile_interrupted_team_sessions(self.board), 1)
+            # A second startup before the watcher dispatches must preserve the repair marker.
+            self.assertEqual(team_orchestrator.reconcile_interrupted_team_sessions(self.board), 0)
+        watch.assert_called_with(self.board, [sid])
+        st = teams.get_team_session(sid)['state']
+        cp = st['checkpoint']
+        self.assertEqual(cp['kind'], 'service_restart')
+        self.assertEqual(cp['active_internal_worktree_task'], 'resolve_conflict')
+        self.assertEqual(st['active_internal_worktree_task'], 'resolve_conflict')
+
+        def resume(board, root_sid, cfg, role, instruction, **kwargs):
+            self.assertEqual(root_sid, sid)
+            self.assertEqual(kwargs['root_req_id'], request_id)
+            self.assertEqual(teams.get_team_session(sid)['state']['active_internal_worktree_task'], 'resolve_conflict')
+            self.assertIn('请先核对当前工作区已有进展', instruction)
+            self.assertFalse(cfg['final_gate']['enabled'])
+            return 'completed'
+
+        with patch.object(team_orchestrator, '_run_dynamic_flow', side_effect=resume) as flow:
+            team_orchestrator.start_team_turn(
+                self.board, sid, resume_checkpoint=True, record_user_entry=False,
+                expected_checkpoint_id=cp['checkpoint_id'], auto_resume_until=cp['auto_resume_until'],
+            )
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        flow.assert_called_once()
+        self.assertEqual(teams.get_team_session(sid)['state']['last_turn_outcome'], 'completed')
 
     def test_manual_stop_cancels_pending_service_restart_recovery(self):
         sid = self._seed_created_session()

@@ -7,7 +7,7 @@ const {legacy} = require('./harness/frontend.cjs');
 
 const turn = () => new Promise(setImmediate);
 
-function fixture({guest = false, computerList = [], transport, summaryStatus = 200, abortController = true} = {}) {
+function fixture({guest = false, computerList = [], transport, listStatus = 200, abortController = true, sharedEvents = false} = {}) {
   let now = 100000;
   const timers = new Set();
   const streams = [];
@@ -20,8 +20,8 @@ function fixture({guest = false, computerList = [], transport, summaryStatus = 2
   const task = {session_id: 's1', status: 'completed', content_stamp: 'same'};
   let nextTask = task;
   const summary = {total_count: 9, active_running_count: 2, running_count: 3, unread_count: 1, pending_count: 2, attention_count: 2};
-  const response = (path) => ({status: path === '/api/summary' ? summaryStatus : 200,
-    ok: path !== '/api/summary' || summaryStatus === 200,
+  const response = (path) => ({status: path === '/api/sessions' ? listStatus : 200,
+    ok: path !== '/api/sessions' || listStatus === 200,
     json: async () => path === '/api/summary' ? summary : {sessions: [nextTask]}});
   const events = (path) => {
     assert.equal(path, '/api/events');
@@ -33,6 +33,8 @@ function fixture({guest = false, computerList = [], transport, summaryStatus = 2
     streams.push(stream);
     return stream;
   };
+  const eventListeners = new Set();
+  const live = new Set();
   const computers = {
     activeId: () => 'active',
     list: () => computerList,
@@ -42,6 +44,14 @@ function fixture({guest = false, computerList = [], transport, summaryStatus = 2
     }, canStream: () => true, events},
     reportActiveMetrics(metrics) { reports.push(['active', {...metrics}]); },
     reportMetrics(id, metrics) { reports.push([id, {...metrics}]); },
+  };
+  if (sharedEvents) {
+    computers.subscribeEvents = (fn) => { eventListeners.add(fn); return () => eventListeners.delete(fn); };
+    computers.isEventsLive = (id) => live.has(id);
+  }
+  const emit = (id, fields) => {
+    if (fields.source === 'status') fields.live ? live.add(id) : live.delete(id);
+    for (const fn of eventListeners) fn({id, source: 'sse', connected: true, ...fields});
   };
   // The background reader checks that each response still belongs to its original transport.
   const peerTransport = computers.transportFor();
@@ -92,7 +102,7 @@ function fixture({guest = false, computerList = [], transport, summaryStatus = 2
     document.dispatchEvent(new Event('visibilitychange'));
   }
 
-  return {scope, streams, requests, reports, badges, approvals, advance, visibility,
+  return {scope, streams, requests, reports, badges, approvals, advance, visibility, emit, peerTransport,
     hasTimer: (ms) => [...timers].some((handle) => handle.ms === ms),
     setTask: (fields) => { nextTask = {...task, ...fields}; }};
 }
@@ -132,7 +142,7 @@ test('hidden tab clears pending full refresh and only revalidates the badge afte
 });
 
 test('hidden share guests keep their event stream without requesting the private summary', async () => {
-  const f = fixture({guest: true});
+  const f = fixture({guest: true, sharedEvents: true});
   f.scope.connectEvents();
   const [stream] = f.streams;
   stream.message('1');
@@ -207,49 +217,99 @@ test('idle sessions skip expired detail sync while questions, approvals and mess
   assert.deepEqual(f.requests.slice(7), ['/api/sessions', '/questions', '/messages']);
 });
 
-test('background computers poll summaries every 60 seconds without opening event streams', async () => {
-  const f = fixture({computerList: [{id: 'peer', state: 'connected'}], transport: true});
+test('active updates use the manager stream, ignore the initial token, and recover after a disconnect', async () => {
+  const f = fixture({sharedEvents: true});
+  f.scope.connectEvents();
+  f.scope.connectEvents();
+  assert.equal(f.streams.length, 0);
+  assert.equal(f.hasTimer(3000), true);
+  f.emit('active', {source: 'status', live: true});
+  f.emit('active', {token: 'boot.1', initial: true});
+  f.emit('other', {token: 'boot.5', initial: false});
+  assert.equal(f.hasTimer(60000), true);
+  assert.equal(f.hasTimer(120), false);
+  f.emit('active', {token: 'boot.2', initial: false});
+  await f.advance(120);
+  assert.equal(f.requests.filter(path => path === '/api/sessions').length, 1);
+  f.visibility('hidden');
+  f.emit('active', {token: 'boot.3', initial: false});
+  await turn();
+  assert.equal(f.requests.at(-1), '/api/summary');
+  f.visibility('visible');
+  f.emit('active', {source: 'status', live: false});
+  assert.equal(f.hasTimer(3000), true);
+  assert.equal(f.hasTimer(60000), false);
+  f.emit('active', {source: 'resume'});
+  await f.advance(120);
+  assert.equal(f.requests.filter(path => path === '/api/sessions').length, 2);
+});
+
+test('background mirrors use a 60s list fallback, pause when hidden, and catch up on visibility', async () => {
+  const f = fixture({computerList: [{id: 'peer', state: 'connected'}], transport: true, sharedEvents: true});
   f.scope.reconcileBackgroundSync();
   await turn();
-  assert.deepEqual(f.requests, ['/api/summary']);
+  assert.deepEqual(f.requests, ['/api/sessions']);
   assert.equal(f.streams.length, 0);
   assert.equal(f.hasTimer(60000), true);
   await f.advance(59999);
-  assert.deepEqual(f.requests, ['/api/summary']);
+  assert.equal(f.requests.length, 1);
   await f.advance(1);
-  assert.deepEqual(f.requests, ['/api/summary', '/api/summary']);
-  assert.deepEqual(f.reports.at(-1), ['peer', {total: 9, running: 2, unread: 1, pending: 2, attention: 2}]);
+  assert.deepEqual(f.requests, ['/api/sessions', '/api/sessions']);
+  assert.deepEqual(f.reports.at(-1), ['peer', {total: 1, running: 0, unread: 0, pending: 0, attention: 0}]);
 
+  f.emit('peer', {source: 'status', live: true});
   f.visibility('hidden');
-  assert.equal(f.hasTimer(60000), false);
-  f.scope.reconcileBackgroundSync();
+  f.setTask({unread: true, content_stamp: 'hidden-change'});
+  f.emit('peer', {token: 'boot.2', initial: false});
   await f.advance(60000);
   assert.equal(f.requests.length, 2);
 
   f.visibility('visible');
   await turn();
   assert.equal(f.streams.length, 0);
-  assert.deepEqual(f.requests, ['/api/summary', '/api/summary', '/api/summary']);
+  assert.deepEqual(f.requests, Array(3).fill('/api/sessions'));
+  assert.equal(f.reports.at(-1)[1].unread, 1);
+  assert.equal(f.hasTimer(60000), false);
 });
 
-test('background sync remains retryable without AbortController', async () => {
+test('background mirrors retry failed reads without AbortController', async () => {
   const f = fixture({computerList: [{id: 'peer', state: 'connected'}], transport: true,
-    abortController: false, summaryStatus: 502});
+    abortController: false, listStatus: 502});
   f.scope.reconcileBackgroundSync();
   await turn();
-  assert.deepEqual(f.requests, ['/api/summary']);
+  assert.deepEqual(f.requests, ['/api/sessions']);
   await f.advance(60000);
-  assert.deepEqual(f.requests, ['/api/summary', '/api/summary']);
+  assert.deepEqual(f.requests, ['/api/sessions', '/api/sessions']);
+  assert.equal(f.reports.length, 0);
 });
 
-test('background summary falls back to the list on 403 and 404 only, with no other requests', async () => {
-  for (const summaryStatus of [403, 404, 502]) {
-    const f = fixture({computerList: [{id: 'peer', state: 'connected'}], transport: true, summaryStatus});
-    f.scope.reconcileBackgroundSync();
-    await turn();
-    assert.deepEqual(f.requests, summaryStatus === 502 ? ['/api/summary'] : ['/api/summary', '/api/sessions']);
-    assert.equal(f.reports.length, summaryStatus === 502 ? 0 : 1);
-  }
+test('a new event during a background list fetch schedules one follow-up, even across a hide', async () => {
+  const f = fixture({computerList: [{id: 'peer', state: 'connected'}], transport: true,
+    sharedEvents: true, abortController: false});
+  const replies = [];
+  f.peerTransport.request = (path) => {
+    assert.equal(path, '/api/sessions');
+    return new Promise(resolve => replies.push(resolve));
+  };
+  f.emit('peer', {source: 'status', live: true});
+  f.scope.reconcileBackgroundSync();
+  f.emit('peer', {token: 'boot.2'});
+  f.emit('peer', {token: 'boot.3'});
+  await f.advance(150);
+  assert.equal(replies.length, 1);
+  f.visibility('hidden');
+  f.emit('peer', {token: 'boot.4'});
+  f.visibility('visible');
+  replies[0]({ok: true, json: async () => ({sessions: [{session_id: 'old'}]})});
+  await turn();
+  assert.equal(f.reports.length, 0);
+  await f.advance(150);
+  assert.equal(replies.length, 2);
+  replies[1]({ok: true, json: async () => ({sessions: [{session_id: 'latest', unread: true}]})});
+  await turn();
+  assert.equal(f.reports.at(-1)[1].unread, 1);
+  assert.equal(vm.runInContext("computerSnapshots.get('peer').mirrorToken", f.scope), 'boot.4');
+  assert.equal(f.hasTimer(60000), false);
 });
 
 test('list refresh and active computer metrics agree on background execution', async () => {

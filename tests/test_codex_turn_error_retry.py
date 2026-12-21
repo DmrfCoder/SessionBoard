@@ -269,6 +269,43 @@ class CodexTurnErrorRetryTests(unittest.TestCase):
             codex_watch.poll_rollouts_once(board, offsets=offsets, active_turns=active_turns, stats_by_session=stats_by_session)
         self.assertNotIn('last_error', board.sessions[sid])
 
+    def test_error_notification_before_clean_turn_completed_propagates_failure(self):
+        calls_log = self.root / 'turns_safety.jsonl'
+        fake = _make_fake_codex(self.root, f'''
+            import json, sys
+            for raw in sys.stdin:
+                msg = json.loads(raw)
+                method = msg.get("method")
+                rid = msg.get("id")
+                if method == "initialize":
+                    print(json.dumps({{"id": rid, "result": {{}}}}), flush=True)
+                elif method == "thread/resume":
+                    print(json.dumps({{"id": rid, "result": {{"thread": {{"id": msg["params"]["threadId"]}}}}}}), flush=True)
+                elif method == "turn/start":
+                    with open({str(calls_log)!r}, "a") as f:
+                        f.write("1\\n")
+                    tid = msg["params"]["threadId"]
+                    print(json.dumps({{"id": rid, "result": {{"turn": {{"id": "t1"}}}}}}), flush=True)
+                    print(json.dumps({{"method": "error", "params": {{
+                        "willRetry": False,
+                        "error": {{
+                            "message": "This request was blocked by our safety systems. Reason: Potentially unintended activity.",
+                            "codexErrorInfo": "misalignment_policy_violation",
+                        }},
+                    }}}}), flush=True)
+                    print(json.dumps({{"method": "turn/completed", "params": {{
+                        "threadId": tid,
+                        "turn": {{"id": "t1", "status": "completed"}},
+                    }}}}), flush=True)
+        ''')
+
+        bridge, events, completed_calls = self._run_bridge(fake)
+        self.assertEqual(len(calls_log.read_text().splitlines()), 1)
+        self.assertEqual(bridge._turn_retry_count, 0)
+        self.assertEqual(completed_calls, [])
+        self.assertEqual(events[-1][1]['status'], 'failed')
+        self.assertIn('blocked by our safety systems', events[-1][1]['error'])
+
 
 if __name__ == '__main__':
     unittest.main()

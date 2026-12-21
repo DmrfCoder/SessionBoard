@@ -193,8 +193,9 @@ def _has_hook_question(sid, waits, question_ids):
 
 
 def _summary_counts(board):
-    from tatai.core import teams
+    from tatai.core import teams, worktree_integrator
     from tatai.core.events import worktree_view_snapshot
+    from tatai.web.routes import _question_sids_for_session
     from tatai.web.handlers import worktree
 
     child_ids = cli_continuations.all_child_ids()
@@ -210,6 +211,19 @@ def _summary_counts(board):
     team_summaries = teams.all_team_summaries()
     active_watch_armed = schedule_store.active_watch_armed_times()
     _, deployments, children, integrators, conflicts, _ = worktree_view_snapshot(board)
+    integrator_runs = {
+        item['session_id']: run_sid for item in integrators
+        if (run_sid := worktree_integrator.active_run_session_id(item.get('integrator')))
+    }
+    if integrator_runs:
+        team_ids, _, single_targets = teams.runtime_flags()
+        integrator_runs = {
+            sid: tuple(dict.fromkeys([run_sid, *_question_sids_for_session(
+                run_sid, team_ids=team_ids, single_targets=single_targets, team_summaries=team_summaries,
+            )]))
+            for sid, run_sid in integrator_runs.items()
+        }
+    run_sids = {sid for sids in integrator_runs.values() for sid in sids}
     wt_cache = getattr(board, '_worktree_snapshot_cache', None)
     wt_gen = (wt_cache[0], wt_cache[2]) if wt_cache is not None else None
 
@@ -227,6 +241,13 @@ def _summary_counts(board):
         a_waits = getattr(board, 'antigravity_waits', None)
         booted_at = getattr(board, 'booted_at', 0)
         deploy_views = {sid: dict(item) for sid in deployments if isinstance(item := session_map.get(sid), dict)}
+        integrator_child_rows = {
+            sid: {key: item.get(key) for key in (
+                'desktop_awaiting_question', 'needs_input', 'awaiting_question', 'awaiting',
+                'needs_approval', 'pending_approvals',
+            )}
+            for sid in run_sids if isinstance(item := session_map.get(sid), dict)
+        }
     c_questions = _question_session_ids(c_waits)
     a_questions = _question_session_ids(a_waits)
     followups = {sid: (status, bool(bridge.pending_questions()) if _is_app_bridge(bridge) else False)
@@ -243,7 +264,7 @@ def _summary_counts(board):
 
     fingerprint = (
         memory_rev, team_rev, team_summaries if team_rev is None else id(team_summaries),
-        (wt_gen, conflicts, integrators, hidden_deploys, deploy_views),
+        (wt_gen, conflicts, integrators, hidden_deploys, deploy_views, integrator_runs, integrator_child_rows),
         pending_approval_sids, (c_questions, a_questions), child_ids, hidden_team_workers, followups, booted_at,
         tuple(sorted(active_watch_armed.items())),
     )
@@ -293,7 +314,8 @@ def _summary_counts(board):
             dirty = revisions.keys() if previous is None else _summary_dirty_rows(previous, revisions, dependencies)
             changed_rows = {sid: dict(item) for sid in dirty if isinstance(item := current_sessions.get(sid), dict)}
 
-    inputs = dict(dependencies, c_waits=c_waits, a_waits=a_waits)
+    inputs = dict(dependencies, c_waits=c_waits, a_waits=a_waits,
+                  integrator_runs=integrator_runs, integrator_child_rows=integrator_child_rows)
     if revisions is None:
         return _count_summary_rows(board, [*items, *integrators], **inputs)
 
@@ -374,7 +396,8 @@ def _count_summary_rows(board, items, **dependencies):
 
 def _summary_row_contribution(board, item, *, child_ids, hidden_team_workers, hidden_deploys, rollout_paths,
                               conflicts, deploy_views, archived_map, c_waits, a_waits, c_questions, a_questions,
-                              followups, pending_approval_sids, team_summaries, read_markers, active_watch_armed):
+                              followups, pending_approval_sids, team_summaries, read_markers, active_watch_armed,
+                              integrator_runs, integrator_child_rows):
     import observed_sessions
     from tatai.web.handlers import worktree
 
@@ -415,6 +438,15 @@ def _summary_row_contribution(board, item, *, child_ids, hidden_team_workers, hi
     elif provider == 'codex':
         followup_status, has_q = followups.get(sid, (None, False))
         needs_approval = needs_approval or followup_status == 'needs_approval'
+    for child_sid in integrator_runs.get(sid, ()):
+        child = integrator_child_rows.get(child_sid) or {}
+        child_status, bridge_question = followups.get(child_sid, (None, False))
+        has_q = (has_q or bridge_question or _has_hook_question(child_sid, c_waits, c_questions)
+                 or _has_hook_question(child_sid, a_waits, a_questions))
+        needs_approval = (needs_approval or child_sid in pending_approval_sids or child_status == 'needs_approval'
+                          or child.get('needs_approval') or bool(child.get('pending_approvals')))
+        needs_input = (needs_input or child.get('needs_input') or child.get('desktop_awaiting_question')
+                       or child.get('awaiting_question') or child.get('awaiting') == 'question')
     needs_input = needs_input or has_q
     needs_approval = needs_approval or sid in pending_approval_sids
     needs_action = needs_input or needs_approval

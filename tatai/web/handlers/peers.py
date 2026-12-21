@@ -29,6 +29,7 @@ _SAFE_RESPONSE_HEADERS = frozenset({
     'etag',
     'content-disposition',
     'vary',
+    'x-tower-mirror',
 })
 
 
