@@ -238,7 +238,7 @@ function defaultLocalInitialSelection(){
   )
 }
 
-function select(id,markAsRead=false,opts=null){
+function select(id,_markAsRead=false,opts=null){
   const task=id&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id)||null:null;
   if(typeof cancelOtherMessagePrefetches==='function')cancelOtherMessagePrefetches(id,{keepStamp:task?.content_stamp});
   if(id&&typeof removeCompletedPrefetch==='function')removeCompletedPrefetch(id);
@@ -317,7 +317,7 @@ function select(id,markAsRead=false,opts=null){
     foBtn.classList?.toggle?.('active',finalOnly)
   }
   messages.classList?.toggle?.('final-only-mode',finalOnly);
-  pendingRead=markAsRead;
+  pendingRead=false;
   interruptNotice='';
   $('settings-panel').hidden=true;
   if($('settings-backdrop'))$('settings-backdrop').hidden=true;
@@ -450,12 +450,17 @@ function initNavigation(){
     history.replaceState(initialId?{sbNav:'detail',fromList:preservedFromList,taskId:initialId}:{sbNav:'list'},'',detailUrl)
   }
   if(remotePeerRequested){
-    return applyUrlPeer({rawPeer,sessionId:initialId,fromPopState:false})
+    const initialFilter=typeof statusFilter==='string'?statusFilter:null;
+    return applyUrlPeer({rawPeer,sessionId:initialId,fromPopState:false}).then(result=>{
+      // Restoring the peer can replace the initial filter with its cold snapshot.
+      if(result?.switched&&initialFilter&&statusFilter!==initialFilter)setStatusFilter(initialFilter);
+      return result
+    })
   }
   select(initialId,!!initialId)
 }
 
-function navigateToTask(id,markAsRead=true){
+function navigateToTask(id){
   if(!id){navigateBackToList();return}
   if(typeof id==='string'&&id.startsWith('draft:')){navigateToPendingDraft(id.slice(6));return}
   backPending=false;
@@ -482,13 +487,11 @@ function navigateToTask(id,markAsRead=true){
     if(task&&Array.isArray(task.pending_outbox)&&task.pending_outbox.length&&typeof reconcileOutbox==='function'){
       if(reconcileOutbox(id,task.pending_outbox)&&typeof renderConversation==='function')renderConversation()
     }
-    if(markAsRead)pendingRead=true;
     if(task?.status==='completed'&&typeof selectedMessagesAreFresh==='function'&&selectedMessagesAreFresh(task)){
       finishCachedMessageSync();
     }else{
       if(task?.unread&&typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=true;
       if(task?.unread&&typeof showSync==='function')showSync();
-      if(markAsRead&&task?.unread&&task.status==='completed')markRead(id);
       if(typeof refreshMessages==='function')refreshMessages();
     }
     if(typeof refreshFollowup==='function')refreshFollowup();
@@ -497,7 +500,7 @@ function navigateToTask(id,markAsRead=true){
   if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(false);
   const mobile=isMobileLayout(),inDetail=!!selected||!!draft||history.state?.sbNav==='detail';
   if(mobile&&!inDetail)history.pushState({sbNav:'detail',fromList:true,taskId:id},'',url);else history.replaceState({sbNav:'detail',fromList:mobile&&!!history.state?.fromList,taskId:id},'',url);
-  select(id,markAsRead,{skipNetworkIfFresh:true})
+  select(id,false,{skipNetworkIfFresh:true})
 }
 
 function navigateToPendingDraft(draftId){

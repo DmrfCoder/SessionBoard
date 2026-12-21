@@ -1555,7 +1555,7 @@ class Board(ThreadingHTTPServer):
             self.read_markers[session_id] = max(self.read_markers.get(session_id, 0), seen_at)
             current = self.sessions.get(session_id)
             # A newly arrived reply must survive a read of the previous turn.
-            cleared = bool(current is task and task.get('app_unread') and task.get('provider') != 'codex'
+            cleared = bool(current is task and task.get('app_unread')
                            and _read_activity(task) == activity)
             if cleared:
                 task['app_unread'] = False

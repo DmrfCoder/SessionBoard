@@ -949,7 +949,8 @@ function confirmedReadSnapshot(task,scope=readScope()){
 function redrawMarkedReads(){
   if(typeof syncActiveComputerMetrics==='function')syncActiveComputerMetrics();
   if(typeof renderListPreservingTitleInput==='function')renderListPreservingTitleInput();
-  else if(typeof renderList==='function')renderList()
+  else if(typeof renderList==='function')renderList();
+  if(typeof showTask==='function')showTask()
 }
 
 function syncScopedSessionReads(){
@@ -1000,8 +1001,7 @@ function markRead(id,{quiet=false,redraw=true}={}){
       markedReadStamps.delete(key);
       if(scope===readScope()){
         const current=tasks.find(item=>item.session_id===id);
-        if(readMatches(current,entry))current.unread=entry.wasUnread;
-        if(redraw)redrawMarkedReads()
+        if(readMatches(current,entry))current.unread=entry.wasUnread
       }
       if(!quiet){
         const message='标为已读失败，请重试';
@@ -1009,7 +1009,10 @@ function markRead(id,{quiet=false,redraw=true}={}){
         else globalThis.Tatai?.toast?.show?.(message,'error')
       }
       return false
-    }finally{readingIds.delete(key)}
+    }finally{
+      readingIds.delete(key);
+      if(redraw&&scope===readScope())redrawMarkedReads()
+    }
   })();
   if(redraw)redrawMarkedReads();
   return entry.request

@@ -105,6 +105,32 @@ class CodexWatchPerfTests(unittest.TestCase):
             watch.sync_codex_app_unread(self.board, state)
             self.assertTrue(self.board.sessions['browser']['app_unread'])
 
+    def test_restored_unread_is_reconciled_without_scanning_history_or_advancing_watermark(self):
+        sid = 'desktop'
+        self.board.sessions.update({
+            **{str(i): self.row(self.now - 300) for i in range(525)},
+            sid: self.row(self.now, app_unread=True),
+        })
+        self.board.read_markers = {sid: self.now - 1}
+        self.board.advance_read_marker = Mock()
+        self.board.sessions.allow_scan = False
+        desktop = {'local': []}
+        state = {'electron-thread-read-state-v1': {'unreadByIdentity': {'user': desktop}}}
+
+        self.assertFalse(watch.sync_codex_app_unread(self.board, state))
+        self.assertTrue(self.board.sessions[sid]['app_unread'])
+        self.assertEqual(self.board.read_markers[sid], self.now - 1)
+
+        self.board.read_markers[sid] = self.now
+        self.board.sessions[sid]['app_unread'] = False
+        desktop['local'] = [sid]
+        self.assertFalse(watch.sync_codex_app_unread(self.board, state))
+        self.assertFalse(self.board.sessions[sid]['app_unread'])
+        self.board.sessions[sid]['last_activity_at'] = self.now + 1
+        self.assertTrue(watch.sync_codex_app_unread(self.board, state))
+        self.assertTrue(self.board.sessions[sid]['app_unread'])
+        self.board.advance_read_marker.assert_not_called()
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

@@ -125,7 +125,7 @@ for (const [relay, grace] of [[false, 1200], [true, 2500]]) {
     await f.scope.messagesBusy;
     assert.equal(f.scope.serverMessages, final);
     assert.deepEqual(f.rendered, ['编排过程', '最终回复']);
-    assert.deepEqual(f.read, ['a']);
+    assert.deepEqual(f.read, []);
     assert.equal(f.pill.hidden, true);
   });
 }
@@ -142,7 +142,7 @@ for (const reason of ['null', 'abort']) {
     assert.equal(f.pill.hidden, false);
     f.requests[1].resolve(reply());
     await f.scope.messagesBusy;
-    assert.deepEqual(f.read, ['a']);
+    assert.deepEqual(f.read, []);
   });
 }
 
@@ -289,7 +289,7 @@ test('a promoted prefetch retries a drifting prefix and applies its reply before
   f.requests[2].resolve({unchanged: true, start: 1, messages: [], revision: 2, stamp: 'later'});
   await f.scope.messagesBusy;
   assert.equal(f.scope.shownStamp, 'later');
-  assert.deepEqual(f.read, ['a']);
+  assert.deepEqual(f.read, []);
 });
 
 test('a replacement at the same revision, stamp and length repaints the conversation', async () => {

@@ -232,7 +232,7 @@ export const ZH_CN = {
     archiving: '归档中…',
     restoring: '恢复中…',
     markRead: '标为已读',
-    markReadTitle: '不打开会话，直接标为已读',
+    markReadTitle: '标为已读并从未读区域移出',
     markRecentFinishedReadTitle: '标为已读并从「刚完成」移除',
     markAllRead: '全部标为已读（{count}）',
     collapseAll: '全部折叠',
