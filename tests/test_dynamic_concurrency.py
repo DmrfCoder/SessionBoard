@@ -17,21 +17,30 @@ class DynamicConcurrencyTests(unittest.TestCase):
             data_dir = Path(tmp)
             cfg = concurrency.get_concurrency_settings(data_dir)
             self.assertEqual(cfg['max_codex_bridges'], 12)
+            self.assertEqual(cfg['max_antigravity_turns'], 12)
             self.assertTrue(cfg['dynamic_enabled'])
 
-            updated = concurrency.set_concurrency_settings(data_dir, max_codex_bridges=16, dynamic_enabled=False)
-            self.assertEqual(updated, {'max_codex_bridges': 16, 'dynamic_enabled': False})
+            updated = concurrency.set_concurrency_settings(
+                data_dir, max_codex_bridges=16, max_antigravity_turns=10, dynamic_enabled=False,
+            )
+            self.assertEqual(
+                updated,
+                {'max_codex_bridges': 16, 'max_antigravity_turns': 10, 'dynamic_enabled': False},
+            )
 
             # Force cache reload from SQLite
             with concurrency._SETTINGS_LOCK:
                 concurrency._SETTINGS_CACHE['loaded_dir'] = None
             reloaded = concurrency.get_concurrency_settings(data_dir)
-            self.assertEqual(reloaded, {'max_codex_bridges': 16, 'dynamic_enabled': False})
+            self.assertEqual(
+                reloaded,
+                {'max_codex_bridges': 16, 'max_antigravity_turns': 10, 'dynamic_enabled': False},
+            )
 
             with self.assertRaises(ValueError):
                 concurrency.set_concurrency_settings(data_dir, max_codex_bridges=1)
             with self.assertRaises(ValueError):
-                concurrency.set_concurrency_settings(data_dir, max_codex_bridges=30)
+                concurrency.set_concurrency_settings(data_dir, max_antigravity_turns=30)
 
     def test_resource_controller_fast_drop_and_slow_rise(self):
         samples = [

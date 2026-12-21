@@ -3059,6 +3059,7 @@ def post_concurrency_settings_route(self, path, match):
         concurrency.set_concurrency_settings(
             data_dir,
             max_codex_bridges=payload.get('max_codex_bridges') if 'max_codex_bridges' in payload else None,
+            max_antigravity_turns=payload.get('max_antigravity_turns') if 'max_antigravity_turns' in payload else None,
             dynamic_enabled=payload.get('dynamic_enabled') if 'dynamic_enabled' in payload else None,
         )
     except ValueError as exc:

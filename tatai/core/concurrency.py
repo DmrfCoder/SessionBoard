@@ -29,8 +29,10 @@ MAX_CODEX_BRIDGES_SETTING = 24
 DEFAULT_CODEX_BRIDGE_PRIORITY_RESERVE = 2
 DEFAULT_MAX_CODEX_EXEC = 2
 DEFAULT_CODEX_EXEC_PRIORITY_RESERVE = 1
-DEFAULT_MAX_ANTIGRAVITY_TURNS = 3
-DEFAULT_ANTIGRAVITY_PRIORITY_RESERVE = 1
+DEFAULT_MAX_ANTIGRAVITY_TURNS = 12
+MIN_ANTIGRAVITY_TURNS_SETTING = 2
+MAX_ANTIGRAVITY_TURNS_SETTING = 24
+DEFAULT_ANTIGRAVITY_PRIORITY_RESERVE = 2
 DEFAULT_MAX_CONCURRENT_WORKERS = 10
 
 CONCURRENCY_SETTINGS_KV_KEY = 'concurrency_settings'
@@ -368,12 +370,18 @@ class ConcurrencyLaneLimiter:
         cancel_event: threading.Event | None = None,
         stop_event: threading.Event | None = None,
         timeout: float | None = None,
+        progress_aware: bool = False,
+        activity_probe: Callable[[], float | None] | None = None,
+        max_total_wait: float | None = 3600.0,
     ) -> Iterator[SlotLease]:
         lease = self.acquire(
             lane=lane,
             cancel_event=cancel_event,
             stop_event=stop_event,
             timeout=timeout,
+            progress_aware=progress_aware,
+            activity_probe=activity_probe,
+            max_total_wait=max_total_wait,
         )
         try:
             yield lease
@@ -416,6 +424,7 @@ _SETTINGS_LOCK = threading.Lock()
 _SETTINGS_CACHE: dict[str, Any] = {
     'loaded_dir': None,
     'max_codex_bridges': DEFAULT_MAX_CODEX_BRIDGES,
+    'max_antigravity_turns': DEFAULT_MAX_ANTIGRAVITY_TURNS,
     'dynamic_enabled': True,
 }
 
@@ -439,13 +448,14 @@ def _clamp_codex_limit(value: Any, default: int = DEFAULT_MAX_CODEX_BRIDGES) -> 
 
 
 def get_concurrency_settings(data_dir=None) -> dict[str, Any]:
-    """Read persisted concurrency settings (`max_codex_bridges`, `dynamic_enabled`)."""
+    """Read persisted concurrency settings (`max_codex_bridges`, `max_antigravity_turns`, `dynamic_enabled`)."""
     resolved = _resolve_settings_data_dir(data_dir)
     resolved_key = str(resolved) if resolved is not None else None
     with _SETTINGS_LOCK:
         if _SETTINGS_CACHE['loaded_dir'] == resolved_key and resolved_key is not None:
             return {
                 'max_codex_bridges': _SETTINGS_CACHE['max_codex_bridges'],
+                'max_antigravity_turns': _SETTINGS_CACHE['max_antigravity_turns'],
                 'dynamic_enabled': _SETTINGS_CACHE['dynamic_enabled'],
             }
     stored = None
@@ -456,18 +466,23 @@ def get_concurrency_settings(data_dir=None) -> dict[str, Any]:
         except Exception:
             stored = None
     max_bridges = DEFAULT_MAX_CODEX_BRIDGES
+    max_antigravity = DEFAULT_MAX_ANTIGRAVITY_TURNS
     dynamic_enabled = True
     if isinstance(stored, dict):
         if 'max_codex_bridges' in stored:
             max_bridges = _clamp_codex_limit(stored.get('max_codex_bridges'), DEFAULT_MAX_CODEX_BRIDGES)
+        if 'max_antigravity_turns' in stored:
+            max_antigravity = _clamp_codex_limit(stored.get('max_antigravity_turns'), DEFAULT_MAX_ANTIGRAVITY_TURNS)
         if isinstance(stored.get('dynamic_enabled'), bool):
             dynamic_enabled = stored['dynamic_enabled']
     with _SETTINGS_LOCK:
         _SETTINGS_CACHE['loaded_dir'] = resolved_key
         _SETTINGS_CACHE['max_codex_bridges'] = max_bridges
+        _SETTINGS_CACHE['max_antigravity_turns'] = max_antigravity
         _SETTINGS_CACHE['dynamic_enabled'] = dynamic_enabled
         return {
             'max_codex_bridges': max_bridges,
+            'max_antigravity_turns': max_antigravity,
             'dynamic_enabled': dynamic_enabled,
         }
 
@@ -476,11 +491,13 @@ def set_concurrency_settings(
     data_dir=None,
     *,
     max_codex_bridges: int | None = None,
+    max_antigravity_turns: int | None = None,
     dynamic_enabled: bool | None = None,
 ) -> dict[str, Any]:
     """Validate, persist, and immediately apply concurrency settings."""
     current = get_concurrency_settings(data_dir)
     next_max = current['max_codex_bridges']
+    next_agy = current['max_antigravity_turns']
     next_dyn = current['dynamic_enabled']
     if max_codex_bridges is not None:
         if isinstance(max_codex_bridges, bool):
@@ -491,12 +508,25 @@ def set_concurrency_settings(
                 f'max_codex_bridges must be between {MIN_CODEX_BRIDGES_SETTING} and {MAX_CODEX_BRIDGES_SETTING}'
             )
         next_max = parsed
+    if max_antigravity_turns is not None:
+        if isinstance(max_antigravity_turns, bool):
+            raise ValueError('max_antigravity_turns must be an integer')
+        parsed_agy = int(max_antigravity_turns)
+        if parsed_agy < MIN_ANTIGRAVITY_TURNS_SETTING or parsed_agy > MAX_ANTIGRAVITY_TURNS_SETTING:
+            raise ValueError(
+                f'max_antigravity_turns must be between {MIN_ANTIGRAVITY_TURNS_SETTING} and {MAX_ANTIGRAVITY_TURNS_SETTING}'
+            )
+        next_agy = parsed_agy
     if dynamic_enabled is not None:
         if not isinstance(dynamic_enabled, bool):
             raise ValueError('dynamic_enabled must be a boolean')
         next_dyn = dynamic_enabled
 
-    payload = {'max_codex_bridges': next_max, 'dynamic_enabled': next_dyn}
+    payload = {
+        'max_codex_bridges': next_max,
+        'max_antigravity_turns': next_agy,
+        'dynamic_enabled': next_dyn,
+    }
     resolved = _resolve_settings_data_dir(data_dir)
     resolved_key = str(resolved) if resolved is not None else None
     if resolved is not None:
@@ -508,8 +538,10 @@ def set_concurrency_settings(
     with _SETTINGS_LOCK:
         _SETTINGS_CACHE['loaded_dir'] = resolved_key
         _SETTINGS_CACHE['max_codex_bridges'] = next_max
+        _SETTINGS_CACHE['max_antigravity_turns'] = next_agy
         _SETTINGS_CACHE['dynamic_enabled'] = next_dyn
     _RESOURCE_CONTROLLER.on_settings_changed(next_max)
+    _AGY_RESOURCE_CONTROLLER.on_settings_changed(next_agy)
     notify_all()
     return dict(payload)
 
@@ -691,12 +723,15 @@ class _SystemResourceController:
 
 
 _RESOURCE_CONTROLLER = _SystemResourceController()
+_AGY_RESOURCE_CONTROLLER = _SystemResourceController()
 
 
 def record_upstream_rate_limit(pool: str = 'codex_bridge', cooldown_secs: float = _RATE_LIMIT_COOLDOWN_SECS) -> None:
     """Apply temporary dynamic backoff when upstream API returns 429 / rate limit."""
     if pool in {'codex_bridge', 'codex_exec', 'global_worker'}:
         _RESOURCE_CONTROLLER.record_rate_limit(cooldown_secs=cooldown_secs)
+    elif pool == 'antigravity':
+        _AGY_RESOURCE_CONTROLLER.record_rate_limit(cooldown_secs=cooldown_secs)
 
 
 def _codex_bridge_total_limit() -> int:
@@ -722,9 +757,13 @@ def _global_worker_limit() -> int:
     env_val = _optional_positive_env_int('TOWER_MAX_CONCURRENT_WORKERS')
     if env_val is not None:
         return env_val
-    # Scale the global worker cap with the dynamic Codex worker ceiling so Codex is never
-    # artificially choked by a lower static global cap when the user raises the ceiling.
-    return max(DEFAULT_MAX_CONCURRENT_WORKERS, _codex_bridge_worker_limit() + 2)
+    # Scale the global worker cap with both Codex and Antigravity worker ceilings so neither pool
+    # is artificially choked by a lower static global cap when the user raises the ceiling.
+    return max(
+        DEFAULT_MAX_CONCURRENT_WORKERS,
+        _codex_bridge_worker_limit() + 2,
+        _antigravity_worker_limit() + 2,
+    )
 
 
 def _codex_exec_total_limit() -> int:
@@ -744,7 +783,13 @@ def _codex_exec_worker_limit() -> int:
 
 
 def _antigravity_total_limit() -> int:
-    return _positive_env_int('TOWER_MAX_ANTIGRAVITY_TURNS', DEFAULT_MAX_ANTIGRAVITY_TURNS)
+    env_val = _optional_positive_env_int('TOWER_MAX_ANTIGRAVITY_TURNS')
+    if env_val is not None:
+        return env_val
+    cfg = get_concurrency_settings()
+    return _AGY_RESOURCE_CONTROLLER.effective_codex_limit(
+        cfg['max_antigravity_turns'], dynamic_enabled=cfg['dynamic_enabled'],
+    )
 
 
 def _antigravity_worker_limit() -> int:
@@ -760,26 +805,40 @@ def concurrency_settings_payload(data_dir=None, *, force_sample: bool = False) -
     """Full settings + live dynamic resource snapshot for `/api/concurrency/settings`."""
     cfg = get_concurrency_settings(data_dir)
     env_override = _optional_positive_env_int('TOWER_MAX_CODEX_BRIDGES')
+    env_override_agy = _optional_positive_env_int('TOWER_MAX_ANTIGRAVITY_TURNS')
     resource = _RESOURCE_CONTROLLER.snapshot(
         cfg['max_codex_bridges'],
         dynamic_enabled=cfg['dynamic_enabled'],
         force_sample=force_sample,
     )
+    resource_agy = _AGY_RESOURCE_CONTROLLER.snapshot(
+        cfg['max_antigravity_turns'],
+        dynamic_enabled=cfg['dynamic_enabled'],
+        force_sample=force_sample,
+    )
     bridge_stats = _CODEX_BRIDGE_LIMITER.stats()
+    agy_stats = _ANTIGRAVITY_LIMITER.stats()
     global_stats = _GLOBAL_WORKER_LIMITER.stats()
     return {
         'ok': True,
         'max_codex_bridges': cfg['max_codex_bridges'],
+        'max_antigravity_turns': cfg['max_antigravity_turns'],
         'min_limit': MIN_CODEX_BRIDGES_SETTING,
         'max_limit': MAX_CODEX_BRIDGES_SETTING,
         'dynamic_enabled': cfg['dynamic_enabled'],
         'env_override': env_override,
+        'env_override_antigravity': env_override_agy,
         'effective_codex_total': bridge_stats['limit_total'],
         'effective_codex_worker': bridge_stats['limit_worker'],
+        'effective_antigravity_total': agy_stats['limit_total'],
+        'effective_antigravity_worker': agy_stats['limit_worker'],
         'effective_global_worker': global_stats['limit_worker'],
         'active_codex': bridge_stats['active_total'],
         'queued_codex': bridge_stats['queued'],
+        'active_antigravity': agy_stats['active_total'],
+        'queued_antigravity': agy_stats['queued'],
         'resource': resource,
+        'resource_antigravity': resource_agy,
     }
 
 
@@ -856,12 +915,18 @@ def acquire_slot(
     cancel_event: threading.Event | None = None,
     stop_event: threading.Event | None = None,
     timeout: float | None = None,
+    progress_aware: bool = False,
+    activity_probe: Callable[[], float | None] | None = None,
+    max_total_wait: float | None = 3600.0,
 ) -> SlotLease:
     return get_limiter(pool).acquire(
         lane=lane,
         cancel_event=cancel_event,
         stop_event=stop_event,
         timeout=timeout,
+        progress_aware=progress_aware,
+        activity_probe=activity_probe,
+        max_total_wait=max_total_wait,
     )
 
 
@@ -872,12 +937,18 @@ def slot(
     cancel_event: threading.Event | None = None,
     stop_event: threading.Event | None = None,
     timeout: float | None = None,
+    progress_aware: bool = False,
+    activity_probe: Callable[[], float | None] | None = None,
+    max_total_wait: float | None = 3600.0,
 ):
     return get_limiter(pool).slot(
         lane=lane,
         cancel_event=cancel_event,
         stop_event=stop_event,
         timeout=timeout,
+        progress_aware=progress_aware,
+        activity_probe=activity_probe,
+        max_total_wait=max_total_wait,
     )
 
 

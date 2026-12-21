@@ -563,12 +563,16 @@ def run_direct_agentapi_job(
     effective_lane = concurrency.normalize_lane(raw_lane, default=concurrency.LANE_PRIORITY)
     lease = None
     if not concurrency.antigravity_limiter().held_by_current_thread():
+        # Align with Codex: use progress-aware queueing with at least 120s stall window (instead of
+        # failing after 30s while earlier Antigravity turns are actively progressing).
+        slot_timeout = max(120.0, float(timeout)) if (timeout is None or float(timeout) >= 10.0) else float(timeout)
         try:
             lease = concurrency.acquire_slot(
                 'antigravity',
                 lane=effective_lane,
                 cancel_event=cancel_event,
-                timeout=timeout,
+                timeout=slot_timeout,
+                progress_aware=True,
             )
         except concurrency.SlotCancelledError as exc:
             return {

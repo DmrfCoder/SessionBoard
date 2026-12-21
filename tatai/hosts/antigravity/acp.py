@@ -830,6 +830,7 @@ class AcpTurnRunner:
                 lane=self.lane,
                 cancel_event=self.stop_requested,
                 timeout=self.slot_wait_timeout,
+                progress_aware=True,
             )
             self.process = self._popen(
                 self.command, cwd=self.real_cwd, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
