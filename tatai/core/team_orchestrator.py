@@ -5897,6 +5897,11 @@ def _retire_replaced_codex_worker(
             native_id = str((board.sessions.get(old_wsid) or {}).get('native_session_id') or '').strip()
     native_id = native_id or old_wsid
     try:
+        if schedule_store.has_active_job_for_session((old_wsid, native_id)):
+            return False
+    except Exception:
+        _LOG.debug('Failed to check active watches before archiving Codex worker %s', native_id, exc_info=True)
+    try:
         return bool(schedule_archive_codex_background_thread(native_id))
     except Exception:
         _LOG.debug('Failed to schedule archive for retired Codex worker %s', native_id, exc_info=True)

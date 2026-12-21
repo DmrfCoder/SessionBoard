@@ -1294,6 +1294,41 @@ def _pause_watch(conn, job, now, *, reason, paused_by, is_error=False, last_erro
     _update_watch_metadata(conn, job, meta, **fields)
 
 
+def has_active_job_for_session(session_ids):
+    """Return True if any non-terminal schedule or async watch still targets one of `session_ids`."""
+    candidates = {str(sid).strip() for sid in (session_ids or ()) if isinstance(sid, str) and sid.strip()}
+    if not candidates:
+        return False
+    try:
+        with _connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT created_by_session_id, target_kind, target_config_json
+                FROM schedule_jobs
+                WHERE enabled = 1 OR status IN ('active', 'paused', 'paused_error')
+                """
+            ).fetchall()
+    except sqlite3.Error:
+        return False
+    for row in rows:
+        creator = (row['created_by_session_id'] or '').strip()
+        if creator in candidates:
+            return True
+        try:
+            cfg = json.loads(row['target_config_json'] or '{}')
+        except ValueError:
+            cfg = {}
+        if not isinstance(cfg, dict):
+            continue
+        if row['target_kind'] == 'script_check':
+            esc = cfg.get('escalate_target')
+            cfg = esc.get('target_config') if isinstance(esc, dict) else {}
+        target_sid = str((cfg or {}).get('session_id') or '').strip()
+        if target_sid in candidates:
+            return True
+    return False
+
+
 def pause_session_watches(session_id, *, reason, paused_by='user_followup', now=None):
     now = _now(now)
     with _connection(write=True) as conn:

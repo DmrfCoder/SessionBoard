@@ -77,6 +77,37 @@ def _preview(payload):
     return {'next_runs': schedule_cron.preview_next_runs(spec, now_ts=now, count=count), 'timezone': spec['timezone']}
 
 
+def _resolve_owning_team_root(sid):
+    if not isinstance(sid, str) or not sid.strip():
+        return sid
+    clean = sid.strip()
+    if teams.is_team_session(clean):
+        return clean
+    owner = teams.root_for_worker_session(clean)
+    if owner and teams.is_team_session(owner):
+        return owner
+    return clean
+
+
+def _normalize_team_worker_target(payload):
+    """Re-home team sub-worker session IDs to their owning team root session."""
+    if not isinstance(payload, dict):
+        return
+    creator = payload.get('created_by_session_id')
+    if isinstance(creator, str) and creator.strip():
+        payload['created_by_session_id'] = _resolve_owning_team_root(creator)
+    config = payload.get('target_config')
+    if not isinstance(config, dict):
+        return
+    if payload.get('target_kind') == 'script_check':
+        escalation = config.get('escalate_target')
+        esc_cfg = escalation.get('target_config') if isinstance(escalation, dict) else None
+        if isinstance(esc_cfg, dict) and isinstance(esc_cfg.get('session_id'), str) and esc_cfg['session_id'].strip():
+            esc_cfg['session_id'] = _resolve_owning_team_root(esc_cfg['session_id'])
+    elif isinstance(config.get('session_id'), str) and config['session_id'].strip():
+        config['session_id'] = _resolve_owning_team_root(config['session_id'])
+
+
 def _watch_target_session_id(payload):
     if payload.get('job_kind') != 'async_watch':
         return None
@@ -208,6 +239,7 @@ class ScheduleHandlers:
     def post_schedule_job(self, path, match):
         with self._schedule_errors():
             payload = self._read_schedule_json(_MAX_JOB_BODY)
+            _normalize_team_worker_target(payload)
             preflight = _pop_preflight(payload)
             lineage = _inherit_spawn_depth(payload, self.server)
             accepted, result, excerpt, meta = self._schedule_preflight(payload) if preflight else (True, {}, '', None)

@@ -706,6 +706,11 @@ class ScheduleEngine:
         while True:
             self._check_deadline(entry, deadline)
             team = teams.is_team_session(root)
+            if not team:
+                owner_root = teams.root_for_worker_session(root)
+                if owner_root and teams.is_team_session(owner_root):
+                    root = owner_root
+                    team = True
             sid = root if team else teams.resolve_single_model_target(root) or root
             with board.lock:
                 task = dict(board.sessions.get(sid) or {})

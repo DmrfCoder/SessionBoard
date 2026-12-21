@@ -1133,6 +1133,11 @@ def _active_writer_conflict(message):
     return "already has an active writer" in text or "active writer" in text
 
 
+def _archived_thread_error(message):
+    text = (message or "").lower()
+    return "is archived" in text and ("unarchive" in text or "session " in text or "thread " in text)
+
+
 def _is_untrusted_rejected(message):
     text = (message or "").lower()
     if "untrusted" in text:
@@ -2383,6 +2388,27 @@ class AppServerBridge:
         if self.on_fork is not None:
             self.on_fork(forked_id)
 
+    def _unarchive_thread(self, thread_id):
+        """Restore an archived Codex thread so `thread/resume` can proceed."""
+        try:
+            self._request("thread/unarchive", {"threadId": thread_id})
+            return
+        except BridgeError:
+            pass
+        codex_bin = resolve_codex_cli()
+        if not codex_bin:
+            raise BridgeError(f"session {thread_id} is archived and codex CLI was not found to unarchive it")
+        proc = subprocess.run(
+            [codex_bin, "unarchive", thread_id],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
+            raise BridgeError(f"codex unarchive {thread_id} failed: {detail}")
+
     def run(self):
         try:
             _acquire_bridge_slot(self)
@@ -2473,9 +2499,18 @@ class AppServerBridge:
                     try:
                         self._request_with_policy_fallback("thread/resume", _build_resume)
                     except BridgeError as exc:
-                        if not _active_writer_conflict(str(exc)):
+                        if _archived_thread_error(str(exc)):
+                            self._unarchive_thread(self.task_id)
+                            try:
+                                self._request_with_policy_fallback("thread/resume", _build_resume)
+                            except BridgeError as exc2:
+                                if not _active_writer_conflict(str(exc2)):
+                                    raise
+                                self._fork_thread(self.task_id)
+                        elif _active_writer_conflict(str(exc)):
+                            self._fork_thread(self.task_id)
+                        else:
                             raise
-                        self._fork_thread(self.task_id)
 
                 def _build_turn_params():
                     params = {
