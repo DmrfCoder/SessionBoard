@@ -331,7 +331,14 @@ export function createCapabilitySync({
   function bindBoard(binding = {}) {
     button?.removeEventListener('click', openBoard);
     unsubscribeSwitch?.();
-    unsubscribeSwitch = binding.computers?.subscribeSwitch?.(refresh);
+    unsubscribeSwitch = binding.computers?.subscribeSwitch?.(() => {
+      clearContext();
+      updateBoard();
+      const origin = currentContext();
+      queueMicrotask(() => {
+        if (belongs(origin)) void refresh();
+      });
+    });
     ({button, badge} = binding);
     if (button) {
       button.setAttribute('aria-haspopup', 'dialog');

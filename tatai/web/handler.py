@@ -160,21 +160,55 @@ class BaseHandler(BaseHTTPRequestHandler):
         self.close_connection = True
         if getattr(self, 'command', 'GET') == 'HEAD':
             return
-        ends = time.time() + seconds
+        include_peers = self.current_principal().is_local and hasattr(board, 'peer_event_seq')
+        peer_seen = 0
+
+        def peer_changed():
+            return include_peers and board.peer_event_seq != peer_seen
+
+        def pending_peers():
+            if not peer_changed():
+                return ()
+            return tuple(snapshot for seq, snapshot in board.peer_event_snapshots.values() if seq > peer_seen)
+
+        def write_peers(snapshots):
+            fields = (
+                'id', 'state', 'reason', 'mirrorRev', 'mirrorLive', 'eventToken', 'totalCount',
+                'runningCount', 'unreadCount', 'pendingCount', 'attentionCount',
+            )
+            for snapshot in snapshots:
+                payload = json.dumps({key: snapshot[key] for key in fields}, ensure_ascii=False)
+                self.wfile.write(f'event: peer\ndata: {payload}\n\n'.encode())
+
+        ends = time.monotonic() + seconds
         with board.events:
             seen = board.event_seq
+            peers = pending_peers()
+            if include_peers:
+                peer_seen = board.peer_event_seq
         try:
             self.wfile.write(('retry: 3000\ndata: %s.%s\n\n' % (board.booted_at, seen)).encode())
+            write_peers(peers)
             self.wfile.flush()
-            while time.time() < ends:
+            next_ping = time.monotonic() + ping
+            while time.monotonic() < ends:
                 with board.events:
-                    board.events.wait_for(lambda: board.event_seq != seen, timeout=min(ping, max(0.0, ends - time.time())))
+                    board.events.wait_for(
+                        lambda: board.event_seq != seen or peer_changed(),
+                        timeout=max(0.0, min(next_ping, ends) - time.monotonic()),
+                    )
                     current = board.event_seq
+                    peers = pending_peers()
+                    if include_peers:
+                        peer_seen = board.peer_event_seq
                 if current != seen:
                     seen = current
                     self.wfile.write(('data: %s.%s\n\n' % (board.booted_at, seen)).encode())
-                else:
+                    next_ping = time.monotonic() + ping
+                write_peers(peers)
+                if time.monotonic() >= min(next_ping, ends):
                     self.wfile.write(b': ping\n\nevent: ping\ndata: {}\n\n')
+                    next_ping = time.monotonic() + ping
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
