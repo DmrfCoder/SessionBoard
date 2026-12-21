@@ -60,12 +60,12 @@ class CapabilitySyncGitTests(unittest.TestCase):
     def read(self, repo, path):
         return (repo / path).read_text(encoding="utf-8")
 
-    def sync(self, peer, *, baseline=None, pending=None, pre_push_check=None):
+    def sync(self, peer, *, baseline=None, pending=None, pre_push_check=None, pull_only=False):
         return git_engine.sync_repo(
             peer, repo_url=str(self.remote), scope="personal", sync_branch="main",
             baseline=baseline if baseline is not None else {"commit": self.initial},
             pending_local=pending or {}, conflicts_store=self.conflict_store,
-            device_id=peer.name, retry_delays=(0, 0, 0), pre_push_check=pre_push_check,
+            device_id=peer.name, retry_delays=(0, 0, 0), pre_push_check=pre_push_check, pull_only=pull_only,
         )
 
     def test_probe_does_not_change_either_branch(self):
@@ -294,6 +294,81 @@ done
         result = self.sync(fresh)
         self.assertEqual(result["error"], "invalid_asset", result)
         self.assertFalse((fresh / "skills/x/unsafe").is_symlink())
+
+    def test_pull_only_applies_remote_and_discards_local_work_without_publishing(self):
+        consumer = self.root / "consumer"
+        pending_ref = "refs/tower-sync/pending/main"
+
+        def reject_publication(*args, **kwargs):
+            self.fail("pull-only must not snapshot, gate, or publish local content")
+
+        with patch.object(git_engine, "_snapshot", side_effect=reject_publication), \
+             patch.object(git_engine, "_push", side_effect=reject_publication):
+            first = self.sync(consumer, baseline={}, pull_only=True, pre_push_check=reject_publication)
+            self.assertEqual(first["local_commit"], self.initial, first)
+            self.assertTrue(first["files_synced"])
+            self.assertEqual(self.read(consumer, "skills/x/SKILL.md"), "original x\n")
+
+            self.write(consumer, "skills/x/SKILL.md", "consumer-only commit\n")
+            self.git(consumer, "add", "skills/x/SKILL.md")
+            self.git(consumer, "commit", "-m", "Consumer-only commit")
+            self.git(consumer, "update-ref", pending_ref, "HEAD")
+            self.write(consumer, "skills/y/SKILL.md", "staged consumer-only edit\n")
+            self.git(consumer, "add", "skills/y/SKILL.md")
+            self.write(consumer, "skills/legacy/SKILL.md", "untracked consumer-only file\n")
+            self.write(self.b, "skills/x/SKILL.md", "new upstream version\n")
+            self.git(self.b, "commit", "-am", "Update upstream skill")
+            self.git(self.b, "push", "origin", "main")
+            upstream = self.git(self.remote, "rev-parse", "main")
+
+            result = self.sync(consumer, baseline=first["baseline"], pending={"commit": self.initial},
+                               pull_only=True, pre_push_check=reject_publication)
+        self.assertEqual(result, {
+            "ok": True, "auth_error": False, "files_synced": True, "local_commit": upstream,
+            "baseline": {"commit": upstream}, "pending_publish": False, "pending_local": {},
+            "conflicts": [], "push_attempts": 0,
+        })
+        self.assertEqual(self.git(self.remote, "rev-parse", "main"), upstream)
+        self.assertEqual(self.git(consumer, "rev-parse", "HEAD"), upstream)
+        self.assertEqual(self.git(consumer, "status", "--porcelain"), "")
+        self.assertEqual(self.git(consumer, "for-each-ref", pending_ref), "")
+        self.assertFalse(self.conflict_store.exists())
+        self.assertFalse((consumer / "skills/legacy").exists())
+        self.assertEqual(self.read(consumer, "skills/x/SKILL.md"), "new upstream version\n")
+
+    def test_pull_only_rejects_rewritten_history_even_when_retry_has_no_baseline(self):
+        consumer = self.root / "consumer"
+        self.write(self.b, "skills/x/SKILL.md", "upstream fast-forward\n")
+        self.git(self.b, "commit", "-am", "Advance upstream")
+        self.git(self.b, "push", "origin", "main")
+        accepted = self.sync(consumer, baseline={}, pull_only=True)
+        self.assertTrue(accepted["ok"], accepted)
+
+        self.git(self.b, "reset", "--hard", self.initial)
+        self.write(self.b, "skills/x/SKILL.md", "replacement history\n")
+        self.git(self.b, "commit", "-am", "Replace upstream history")
+        self.git(self.b, "push", "--force", "origin", "main")
+        for baseline in (accepted["baseline"], {}, {"commit": "f" * 40}):
+            result = self.sync(consumer, baseline=baseline, pull_only=True)
+            self.assertEqual(result["error"], "remote_history_changed", result)
+            self.assertEqual(result["push_attempts"], 0)
+            self.assertEqual(self.git(consumer, "rev-parse", "HEAD"), accepted["local_commit"])
+            self.assertEqual(self.git(consumer, "rev-parse", "refs/tower-sync/upstream/main"),
+                             accepted["local_commit"])
+        self.assertEqual(self.read(consumer, "skills/x/SKILL.md"), "upstream fast-forward\n")
+
+    def test_pull_only_rejects_unsafe_remote_before_overwriting_checkout(self):
+        consumer = self.root / "consumer"
+        self.assertTrue(self.sync(consumer, baseline={}, pull_only=True)["ok"])
+        self.write(consumer, "skills/x/SKILL.md", "local pending edit\n")
+        (self.b / "skills/x/unsafe").symlink_to("../../outside")
+        self.git(self.b, "add", "skills/x/unsafe")
+        self.git(self.b, "commit", "-m", "Unsafe upstream asset")
+        self.git(self.b, "push", "origin", "main")
+        result = self.sync(consumer, pull_only=True)
+        self.assertEqual(result["error"], "invalid_asset", result)
+        self.assertEqual(self.read(consumer, "skills/x/SKILL.md"), "local pending edit\n")
+        self.assertFalse((consumer / "skills/x/unsafe").is_symlink())
 
     def test_remote_deletions_propagate_and_other_layouts_publish(self):
         (self.a / "skills/x/SKILL.md").unlink()

@@ -12,6 +12,7 @@ from tatai import paths
 
 
 SCOPES = ('company', 'personal')
+SYNC_MODES = ('bidirectional', 'pull_only')
 HOST_SKILL_DIRS = {
     'agents': '.agents/skills',
     'codex': '.codex/skills',
@@ -75,7 +76,7 @@ def _default_config() -> dict:
         'poll_interval_sec': 120,
         'debounce_sec': 20,
         'repos': {
-            scope: {'enabled': False, 'url': '', 'branch': 'main'}
+            scope: {'enabled': False, 'url': '', 'branch': 'main', 'sync_mode': 'bidirectional'}
             for scope in SCOPES
         },
         'host_reload_matrix': _host_reload_matrix(),

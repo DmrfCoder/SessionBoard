@@ -3,6 +3,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 from tatai.core.capability_sync import plugins_cli_rules as sync
 
@@ -289,15 +290,62 @@ class CapabilityExtrasTests(unittest.TestCase):
 
         state = {}
         for gate in ({'allow_auto_install': False}, {'is_idle': False}):
-            status = sync.reconcile_cli_recipes(recipes, backoff_state=state, run_cmd=runner, **gate)
+            status = sync.reconcile_cli_recipes(recipes, backoff_state=state, run_cmd=runner, platform_name='darwin', **gate)
             self.assertTrue(all(item['status'] == 'missing' for item in status))
         self.assertFalse(installed)
-        status = sync.reconcile_cli_recipes(recipes, backoff_state=state, run_cmd=runner)
+        status = sync.reconcile_cli_recipes(recipes, backoff_state=state, run_cmd=runner, platform_name='darwin')
         self.assertTrue(all(item['status'] == 'ready' for item in status))
         self.assertIn(['npm', 'install', '--global', '--ignore-scripts', '--no-audit', '--', 'one'], calls)
         self.assertIn(['brew', 'install', '--formula', '--', 'two'], calls)
         self.assertIn(['bytedcli', 'self', 'plugin', 'install', '--name', 'three', '--version', '1.2.0'], calls)
         self.assertEqual(state, {})
+
+    def test_brew_is_not_applicable_on_linux_and_clears_stale_backoff(self):
+        recipe = self.recipe(manager='brew', auth_check_cmd=['demo', 'auth', 'status'])
+        runner = Mock(side_effect=AssertionError('non-applicable recipe ran a command'))
+        with patch.object(sync.sys, 'platform', 'linux2'):
+            health, = sync.check_cli_recipes([recipe], run_cmd=runner)
+        self.assertEqual(health['status'], 'not_applicable')
+        self.assertEqual(health['message'], 'unsupported_platform')
+        self.assertIsNone(health['installed_version'])
+        self.assertIsNone(health['auth_ok'])
+
+        for preserved in ({}, {'script_digest': 'fixture'}):
+            with self.subTest(preserved=preserved):
+                state = {'personal/demo': {'retry_after': 100, 'failures': 2, **preserved}}
+                aligned, = sync.reconcile_cli_recipes(
+                    [recipe], backoff_state=state, allow_auto_install=True, now_ts=1,
+                    run_cmd=runner, platform_name='linux',
+                )
+                self.assertEqual(aligned, health)
+                self.assertEqual(state, {'personal/demo': preserved} if preserved else {})
+        runner.assert_not_called()
+
+    def test_explicit_platforms_use_aliases_and_override_brew_default(self):
+        cases = [
+            (['linux'], 'linux-gnu', True), (['linux'], 'darwin', False),
+            (['macos', 'linux'], 'darwin23', True), (['macos', 'linux'], 'linux', True),
+            (['macos', 'linux'], 'win32', False), (['osx'], 'macos', True),
+            (['windows'], 'cygwin', True), (['win32'], 'msys', True),
+        ]
+        for platforms, host, applicable in cases:
+            with self.subTest(platforms=platforms, host=host):
+                recipe = self.recipe(manager='brew', platforms=platforms)
+                runner = Mock(return_value=self.process(['demo'], out='1.2.3'))
+                result, = sync.check_cli_recipes([recipe], run_cmd=runner, platform_name=host)
+                self.assertEqual(result['status'], 'ready' if applicable else 'not_applicable')
+                self.assertEqual(runner.call_count, int(applicable))
+
+    def test_invalid_platforms_are_rejected_before_probe(self):
+        runner = Mock(side_effect=AssertionError('invalid recipe ran a command'))
+        for platforms in ([], 'linux', ('linux',), None, ['freebsd'], ['linux', {}], [False]):
+            with self.subTest(platforms=platforms):
+                recipe = self.recipe(platforms=platforms)
+                with self.assertRaisesRegex(ValueError, '^invalid_platforms$'):
+                    sync._validate_recipe(recipe)
+                result, = sync.check_cli_recipes([recipe], run_cmd=runner, platform_name='linux')
+                self.assertEqual(result['status'], 'error')
+        runner.assert_not_called()
 
     def test_failure_backoff_skips_all_work_and_other_cli_continues(self):
         calls = []

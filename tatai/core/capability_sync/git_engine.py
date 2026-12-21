@@ -521,14 +521,48 @@ def _check_candidate(repo, remote, candidate, scope, pre_push_check):
                 directory.chmod(0o700)
 
 
+def _pull_checkout(repo: Path, repo_url: str, ref: str, tracking_ref: str, pending_ref: str,
+                   baseline: dict) -> str:
+    previous_remote = _oid(repo, f"{tracking_ref}^{{commit}}")
+    expected = baseline.get("commit")
+    if (not isinstance(expected, str) or not _OID.fullmatch(expected)
+            or not _oid(repo, f"{expected}^{{commit}}")):
+        expected = previous_remote
+    _git(repo, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+         "--", repo_url, f"+{ref}:{tracking_ref}")
+    try:
+        remote = _oid(repo, f"{tracking_ref}^{{commit}}")
+        if remote is None:
+            raise GitError("invalid_remote", "The asset branch does not point to a commit.")
+        if expected and _git(repo, "merge-base", "--is-ancestor", expected, remote, check=False).returncode:
+            raise GitError("remote_history_changed", "The asset branch history was replaced.")
+        link_cache = {}
+        for asset, entries in _assets(_entries(repo, remote)).items():
+            _validate_asset(repo, asset, entries, link_cache)
+    except (GitError, OSError):
+        # Keep the last accepted upstream ref as an ancestry anchor, including
+        # for callers that have no persisted baseline on the next retry.
+        if previous_remote:
+            _git(repo, "update-ref", tracking_ref, previous_remote)
+        else:
+            _git(repo, "update-ref", "-d", tracking_ref)
+        raise
+    _git(repo, "reset", "--hard", "--quiet", remote)
+    _git(repo, "clean", "-fdq")
+    _git(repo, "update-ref", "-d", pending_ref)
+    return remote
+
+
 def sync_repo(repo_dir: Path, *, repo_url: str, scope: str, sync_branch: str, baseline: dict,
               pending_local: dict, conflicts_store: Path, device_id: str,
-              retry_delays: tuple[float, ...] = (2.0, 5.0, 10.0), pre_push_check=None) -> dict:
+              retry_delays: tuple[float, ...] = (2.0, 5.0, 10.0), pre_push_check=None,
+              pull_only: bool = False) -> dict:
     """Synchronize one checkout and return publication, checkout and conflict state.
 
     baseline maps commit to the last applied remote revision. pending_local is
     an optional status record from the previous invocation; the checkout and
-    private Git ref carry the durable content across invocations.
+    private Git ref carry the durable content across invocations. Pull-only
+    checkouts instead discard local changes after validating the fetched commit.
     """
     result = {"ok": False, "auth_error": False, "pending_publish": False, "pending_local": {},
               "baseline": dict(baseline), "conflicts": [], "files_synced": False,
@@ -547,6 +581,10 @@ def sync_repo(repo_dir: Path, *, repo_url: str, scope: str, sync_branch: str, ba
                 _git(repo_dir, "symbolic-ref", "HEAD", ref)
             pending_ref = f"refs/tower-sync/pending/{sync_branch}"
             tracking_ref = f"refs/tower-sync/upstream/{sync_branch}"
+            if pull_only:
+                remote = _pull_checkout(repo_dir, repo_url, ref, tracking_ref, pending_ref, baseline)
+                result.update(ok=True, files_synced=True, local_commit=remote, baseline={"commit": remote})
+                return result
             previous_pending = _oid(repo_dir, pending_ref)
             previous_remote = _oid(repo_dir, tracking_ref)
             link_cache = {}

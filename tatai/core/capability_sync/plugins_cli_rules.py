@@ -14,6 +14,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from uuid import uuid4
@@ -441,11 +442,47 @@ def _version_pattern(recipe):
     return re.compile(pattern)
 
 
+_PLATFORMS = {
+    'darwin': 'darwin', 'macos': 'darwin', 'osx': 'darwin',
+    'linux': 'linux', 'win32': 'win32', 'windows': 'win32',
+}
+_MANAGER_PLATFORMS = {'brew': ('darwin',)}
+
+
+def _normalize_platform(value, *, host=False):
+    if not isinstance(value, str):
+        return None
+    name = value.strip().casefold()
+    if host:
+        if name.startswith(('linux', 'darwin')):
+            return 'linux' if name.startswith('linux') else 'darwin'
+        if name in ('cygwin', 'msys'):
+            return 'win32'
+    return _PLATFORMS.get(name)
+
+
+def _recipe_matches_platform(recipe, platform_name=None) -> bool:
+    declared = recipe.get('platforms')
+    if isinstance(declared, list) and declared:
+        supported = {_normalize_platform(value) for value in declared}
+    else:
+        manager = recipe.get('manager')
+        supported = _MANAGER_PLATFORMS.get(manager) if isinstance(manager, str) else None
+    platform = _normalize_platform(sys.platform if platform_name is None else platform_name, host=True)
+    return not supported or (platform is not None and platform in supported)
+
+
 def _validate_recipe(recipe):
     if (not isinstance(recipe, dict) or not isinstance(recipe.get('name'), str)
             or not _NAME.fullmatch(recipe['name']) or recipe.get('scope') not in SCOPES
             or not isinstance(recipe.get('manager'), str) or recipe['manager'] not in _MANAGERS):
         raise ValueError('invalid_recipe')
+    if 'platforms' in recipe:
+        platforms = recipe['platforms']
+        if not isinstance(platforms, list) or not platforms or any(
+            _normalize_platform(value) is None for value in platforms
+        ):
+            raise ValueError('invalid_platforms')
     _probe_argv(recipe)
     if recipe.get('auth_check_cmd'):
         _probe_argv(recipe, auth=True)
@@ -503,7 +540,7 @@ def _run(argv, *, timeout):
                           capture_output=True, text=True, errors='replace', check=False)
 
 
-def _status(recipe, runner, bin_dir=None):
+def _status(recipe, runner, bin_dir=None, *, platform_name=None):
     result = {key: recipe.get(key) for key in ('name', 'scope', 'manager', 'min_version')}
     result.update(status='error', installed_version=None, auth_ok=None, message='invalid_recipe')
     minimum = result['min_version']
@@ -513,6 +550,9 @@ def _status(recipe, runner, bin_dir=None):
         return result
     try:
         _validate_recipe(recipe)
+        if not _recipe_matches_platform(recipe, platform_name):
+            result.update(status='not_applicable', message='unsupported_platform')
+            return result
         probe = _probe_argv(recipe)
         if recipe['manager'] == 'bundled_script':
             local = Path(bin_dir or Path.home() / '.local' / 'bin') / recipe['name']
@@ -560,9 +600,9 @@ def _status(recipe, runner, bin_dir=None):
     return result
 
 
-def check_cli_recipes(recipes, *, run_cmd=None, bundled_bin_dir=None):
+def check_cli_recipes(recipes, *, run_cmd=None, bundled_bin_dir=None, platform_name=None):
     """Return health only. Never return subprocess output or run install commands."""
-    return [_status(recipe, run_cmd or _run, bundled_bin_dir) for recipe in recipes]
+    return [_status(recipe, run_cmd or _run, bundled_bin_dir, platform_name=platform_name) for recipe in recipes]
 
 
 def _install_script(recipe, state, bin_dir):
@@ -599,7 +639,7 @@ def _install_argv(recipe, status, custom_allowlist):
 
 def reconcile_cli_recipes(recipes, *, backoff_state, allow_auto_install=True, is_idle=True,
                           timeout_sec=120, now_ts=None, run_cmd=None, custom_allowlist=None,
-                          bundled_bin_dir=None):
+                          bundled_bin_dir=None, platform_name=None):
     """Align missing or outdated tools, persisting per-scope retry state in place.
 
     custom_allowlist is local configuration keyed by 'scope/name'. A remote
@@ -612,19 +652,20 @@ def reconcile_cli_recipes(recipes, *, backoff_state, allow_auto_install=True, is
     recipes = list(recipes)
     counts = {}
     for recipe in recipes:
-        name = str(recipe.get('name', '')).casefold()
-        counts[name] = counts.get(name, 0) + 1
+        if _recipe_matches_platform(recipe, platform_name):
+            name = str(recipe.get('name', '')).casefold()
+            counts[name] = counts.get(name, 0) + 1
     for recipe in recipes:
         key = _recipe_key(recipe)
         state = backoff_state.get(key, {})
-        if state.get('retry_after', 0) > now:
+        if state.get('retry_after', 0) > now and _recipe_matches_platform(recipe, platform_name):
             results.append({**state.get('status', {}), 'name': recipe['name'], 'scope': recipe['scope'],
                             'manager': recipe['manager'], 'status': 'error', 'message': 'retry_deferred',
                             'retry_after': state['retry_after']})
             continue
-        result = _status(recipe, runner, bundled_bin_dir)
+        result = _status(recipe, runner, bundled_bin_dir, platform_name=platform_name)
         results.append(result)
-        if result['status'] in ('ready', 'auth_required'):
+        if result['status'] in ('ready', 'auth_required', 'not_applicable'):
             backoff_state.pop(key, None)
             if 'script_digest' in state:
                 backoff_state[key] = {'script_digest': state['script_digest']}
@@ -648,7 +689,7 @@ def reconcile_cli_recipes(recipes, *, backoff_state, allow_auto_install=True, is
                 command = _install_argv(recipe, result['status'], custom_allowlist)
                 if runner(command, timeout=timeout_sec).returncode != 0:
                     raise ValueError('installation_failed')
-            updated = _status(recipe, runner, bundled_bin_dir)
+            updated = _status(recipe, runner, bundled_bin_dir, platform_name=platform_name)
             if updated['status'] not in ('ready', 'auth_required'):
                 raise ValueError('cli_not_ready_after_install')
             result.update(updated)
