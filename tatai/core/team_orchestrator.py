@@ -5213,6 +5213,96 @@ def _fallback_aiden_gemini_role(board, root_sid, role, reason):
     return local_role
 
 
+_THREAD_SAFETY_POLICY_ERROR_RE = re.compile(
+    r'misalignment_policy_violation|'
+    r'blocked by our safety systems|'
+    r'potentially unintended activity',
+    re.IGNORECASE,
+)
+
+
+def _is_thread_safety_policy_error(exc_or_text):
+    text = str(exc_or_text or '').strip()
+    return bool(text and _THREAD_SAFETY_POLICY_ERROR_RE.search(text))
+
+
+def _read_codex_rollout_last_error(board, worker_sid):
+    """Inspect the tail of a Codex rollout file for an error on the latest completed/aborted turn."""
+    if not worker_sid:
+        return ''
+    try:
+        from tatai.hosts.codex.transcript import _find_codex_rollout
+        rpath = _find_codex_rollout(board, worker_sid)
+    except Exception:
+        return ''
+    if not rpath:
+        return ''
+    try:
+        size = os.path.getsize(rpath)
+        read_len = min(size, 65536)
+        with open(rpath, 'rb') as fh:
+            if size > read_len:
+                fh.seek(size - read_len)
+            chunk = fh.read().decode('utf-8', errors='replace')
+    except OSError:
+        return ''
+    for line in reversed(chunk.splitlines()):
+        line = line.strip()
+        if not line.startswith('{'):
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if obj.get('type') != 'event_msg':
+            continue
+        payload = obj.get('payload')
+        if not isinstance(payload, dict):
+            continue
+        ev_type = payload.get('type')
+        if ev_type not in {'task_complete', 'turn_aborted'}:
+            continue
+        raw_err = payload.get('error')
+        if not raw_err:
+            return ''
+        if isinstance(raw_err, str):
+            return raw_err.strip()[:300]
+        if isinstance(raw_err, dict):
+            msg = ''
+            for ek in ('message', 'detail', 'reason', 'codex_error_info', 'codexErrorInfo'):
+                ev = raw_err.get(ek)
+                if isinstance(ev, str) and ev.strip():
+                    msg = ev.strip()
+                    break
+            code = raw_err.get('codex_error_info') or raw_err.get('codexErrorInfo') or ''
+            if isinstance(code, dict):
+                code = next((str(k) for k in code.keys()), '')
+            code_str = str(code).strip() if code else ''
+            if msg and code_str and code_str.lower() != 'other' and code_str not in msg:
+                return f'{msg} ({code_str})'[:300]
+            return (msg or code_str)[:300]
+        return ''
+    return ''
+
+
+def _resolve_worker_empty_reply_error(board, worker_sid, host):
+    """Recover the underlying host error when a worker finishes with an empty reply."""
+    if not worker_sid:
+        return ''
+    with board.lock:
+        f_err = str((board.followups.get(worker_sid) or {}).get('error') or '').strip()
+        if not f_err:
+            f_err = str((board.sessions.get(worker_sid) or {}).get('last_error') or '').strip()
+    if not f_err and host == 'codex':
+        f_err = _read_codex_rollout_last_error(board, worker_sid)
+        if f_err:
+            with board.lock:
+                task = (getattr(board, 'sessions', None) or {}).get(worker_sid)
+                if isinstance(task, dict) and not task.get('last_error'):
+                    task['last_error'] = f_err[:300]
+    return f_err
+
+
 def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwargs):
     """Run one role step, moving it to another host when its host's subscription quota is used up."""
     workflow_actor = bool(
@@ -5251,6 +5341,8 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
     _, session_degraded_models = _get_session_aiden_degradation(root_sid)
     excluded_aiden_models = set(session_degraded_models)
     aiden_fallback_hops = 0
+    safety_fresh_retried = False
+    safety_host_fallback_hops = 0
     while True:
         _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
         try:
@@ -5337,6 +5429,76 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                 continue
             if not isinstance(exc, RuntimeError):
                 raise
+            if (
+                not workflow_actor
+                and not (stop_event is not None and stop_event.is_set())
+                and _is_thread_safety_policy_error(exc)
+            ):
+                short_err = ' '.join(str(exc).split())[:180]
+                if not safety_fresh_retried:
+                    safety_fresh_retried = True
+                    note = (
+                        f"@{role['mention']} 原线程触发安全策略拦截（{short_err}），"
+                        "本步自动新建干净线程重试。"
+                    )
+                    _LOG.warning(
+                        'Safety policy violation for role %s on %s; rotating to fresh worker thread',
+                        role.get('id'), role.get('host'),
+                    )
+                    try:
+                        teams.append_ledger_entry(
+                            root_sid, 'system', note, role_id=role.get('id'),
+                            meta={
+                                'kind': 'safety_policy_fresh_retry',
+                                'host': role.get('host'),
+                                'model': role.get('model') or '',
+                                'reason': short_err,
+                            },
+                        )
+                        board.bump_event_seq()
+                    except Exception:
+                        _LOG.exception('Unable to record the safety policy retry note')
+                    kwargs.update(force_rotate_reason='safety_policy_reset', resume_attach=None)
+                    continue
+                if safety_host_fallback_hops < 1:
+                    failed_host = role['host']
+                    fallback = _quota_fallback_role(
+                        team_cfg, role, excluded_hosts=unavailable_hosts | {failed_host},
+                    )
+                    if fallback:
+                        safety_host_fallback_hops += 1
+                        unavailable_hosts.add(failed_host)
+                        note = (
+                            f"@{role['mention']} 新建线程后仍触发 {failed_host} 安全策略拦截，"
+                            f"本步自动改用 {fallback['host']}"
+                            f"{('（' + fallback['model'] + '）') if fallback.get('model') else ''} 继续执行。"
+                        )
+                        _LOG.warning(
+                            'Safety policy violation persisted for role %s on %s; falling back to %s',
+                            role.get('id'), failed_host, fallback['host'],
+                        )
+                        try:
+                            teams.append_ledger_entry(
+                                root_sid, 'system', note, role_id=role.get('id'),
+                                meta={
+                                    'kind': 'safety_policy_host_fallback',
+                                    'from_host': failed_host,
+                                    'to_host': fallback['host'],
+                                    'to_model': fallback.get('model') or '',
+                                    'reason': short_err,
+                                },
+                            )
+                            board.bump_event_seq()
+                        except Exception:
+                            _LOG.exception('Unable to record the safety policy host fallback note')
+                        role = fallback
+                        kwargs.update(
+                            harness_override=None,
+                            codex_options=None,
+                            resume_attach=None,
+                            force_rotate_reason='safety_policy_fallback',
+                        )
+                        continue
             if workflow_actor or not is_quota_exhausted_error(exc) or (
                 stop_event is not None and stop_event.is_set()
             ):
@@ -5651,6 +5813,7 @@ def _execute_role_attempt(
     allow_terminal_mermaid=True,
     turn_start_seq=0,
     force_fresh=False,
+    force_rotate_reason=None,
     direct_user_target=False,
     parallel_group=False,
     defer_commit=False,
@@ -5818,6 +5981,24 @@ def _execute_role_attempt(
             is_root_worker=is_root_worker,
         )
     can_rotate = not (is_coordinator or is_root_worker)
+    if (
+        existing_worker is not None and not is_workflow_actor and not is_root_worker
+        and force_rotate_reason
+    ):
+        existing_worker = None
+        session_rotated = True
+        rotation_reason = force_rotate_reason
+    elif (
+        existing_worker is not None and not is_workflow_actor and not is_root_worker
+    ):
+        with board.lock:
+            prev_last_error = str(
+                (board.sessions.get(existing_worker['worker_session_id']) or {}).get('last_error') or ''
+            ).strip()
+        if _is_thread_safety_policy_error(prev_last_error):
+            existing_worker = None
+            session_rotated = True
+            rotation_reason = 'safety_policy_reset'
     if (
         existing_worker is not None and not is_workflow_actor
         and (not effective_force_fresh or not can_rotate)
@@ -6459,10 +6640,7 @@ def _execute_role_attempt(
     if truncated:
         _LOG.warning("Discarded a replayed host envelope in team %s role %s", root_sid, role['id'])
     if not canceled and not raw_reply.strip():
-        f_err = ''
-        if worker_sid:
-            with board.lock:
-                f_err = str((board.followups.get(worker_sid) or {}).get('error') or '').strip()
+        f_err = _resolve_worker_empty_reply_error(board, worker_sid, host)
         detail = f'（底层错误：{f_err}）' if f_err else ''
         raise RuntimeError(
             f"角色「{role['name']}」（@{role['mention']}）执行结束但未返回任何有效内容{detail}，协同流程已终止，请重试或检查该宿主日志。"

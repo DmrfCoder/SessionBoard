@@ -2332,6 +2332,10 @@ class AppServerBridge:
                 )
             else:
                 is_failed, err_msg, err_code = _extract_turn_completed_error(params)
+                if not is_failed and self._last_turn_error and not (self.latest_agent_text or "").strip():
+                    is_failed = True
+                    err_msg = self._last_turn_error
+                    err_code = self._last_turn_error_code
                 if is_failed:
                     self.turn_error = err_msg or self._last_turn_error or "Codex 执行失败"
                     self._turn_error_code = err_code or self._last_turn_error_code
