@@ -375,6 +375,43 @@ test('late status response from a previous computer is discarded', async () => {
   assert.match(f.dialog().textContent, /arm64/);
 });
 
+test('device switch clears the badge and cancels the old read without waiting for the new read', async () => {
+  const f = await fixture();
+  const listeners = [];
+  await f.board.bindBoard({
+    button: f.button, badge: f.badge,
+    computers: {subscribeSwitch(listener) { listeners.push(listener); }},
+  });
+  assert.equal(f.badge.textContent, '2');
+
+  const requests = [];
+  f.net.request = (_path, {signal}) => new Promise(resolve => requests.push({signal, resolve}));
+  const previous = f.board.refresh();
+  f.net.transport = {};
+  f.setRemote(true);
+  let switched = false;
+  listeners.push(() => { switched = true; });
+
+  try {
+    for (const listener of listeners) {
+      assert.equal(listener(), undefined);
+    }
+    assert.equal(switched, true);
+    assert.equal(requests[0].signal.aborted, true);
+    assert.equal(requests.length, 1);
+    assert.equal(f.button.hidden, true);
+    assert.equal(f.badge.hidden, true);
+    assert.equal(f.badge.textContent, '0');
+    await Promise.resolve();
+    assert.equal(requests[1].signal.aborted, false);
+    requests[0].resolve(f.respond({status: f.status}));
+    await previous;
+    assert.equal(f.badge.hidden, true);
+  } finally {
+    f.board.destroy();
+  }
+});
+
 test('settings tab reflects switches and launches the board, and hides from guests', async () => {
   const f = await fixture();
   f.status.config.enabled = false;

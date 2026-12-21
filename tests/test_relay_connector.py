@@ -1668,10 +1668,15 @@ class ConnectorFlowTest(unittest.TestCase):
         }])
         hub = peer_hub.PeerHub(self.h.data_dir, allow_insecure_loopback=True)
         self.addCleanup(hub.stop)
-        wait_for(lambda: hub.list_peers()[0]['attentionCount'] == 2)
-        self.assertEqual([entry['path'] for entry in self.h.local.requests], ['/api/summary'])
+        wait_for(lambda: hub.list_peers()[0]['state'] == 'connected'
+                 and hub._workers[agent_id]._sessions_mirror is not None)
 
         accept = (('accept', 'application/json'),)
+        # Startup now prewarms the sessions mirror rather than the summary.
+        # Seed its independent ETag cache before checking revalidation.
+        st, _, body = hub.proxy_http(agent_id, 'GET', '/api/summary', accept)
+        self.assertEqual((st, self.h.local.last()['status']), (200, 200))
+        self.assertEqual(json.loads(body), self.h.local.summary)
         st, headers, body = hub.proxy_http(agent_id, 'GET', '/api/summary', accept)
         self.assertEqual((st, self.h.local.last()['status']), (200, 304))
         self.assertEqual(json.loads(body), self.h.local.summary)

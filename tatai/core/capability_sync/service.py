@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 from importlib import import_module
@@ -29,6 +30,8 @@ _SUFFIXES = {'clis': '.json', 'rules': '.md'}
 _IGNORED = {'.git', '__pycache__', '.DS_Store', 'node_modules'}
 _ATTACH_LOCK = threading.RLock()
 _CLI_FIELDS = ('status', 'installed_version', 'min_version', 'auth_ok', 'message')
+_STATUS_HISTORY_LIMIT = 20
+_SNAPSHOT_HISTORY_LIMIT = 100  # Maximum history limit accepted by the HTTP API.
 _CLI_STATUSES = {'ready', 'auth_required', 'approval_required', 'outdated', 'missing', 'error'}
 
 
@@ -149,6 +152,8 @@ class CapabilitySyncService:
         self.is_idle_fn = is_idle_fn or (lambda: False)
         self.on_change = on_change
         self._lock = threading.RLock()
+        self._snapshot_lock = threading.Lock()
+        self._snapshot = None
         self._lifecycle = threading.RLock()
         self._wake = threading.Event()
         self._stopping = threading.Event()
@@ -835,7 +840,7 @@ class CapabilitySyncService:
                 repo_state.update(status='unavailable', visibility='unavailable', available=False, devices=[])
 
     def sync_now(self, trigger='manual', run_cli_reconcile=True):
-        with self._lock:
+        with self._write_view():
             config = models.load_config(self.data_dir)
             repos = _subscribed(config)
             if not repos:
@@ -899,69 +904,113 @@ class CapabilitySyncService:
     def _unavailable():
         return {'status': 'unavailable', 'visibility': 'unavailable', 'available': False, 'devices': []}
 
-    def get_devices(self):
+    @contextmanager
+    def _write_view(self):
         with self._lock:
-            config = models.load_config(self.data_dir)
-            state = models.load_state(self.data_dir)
-            repos = _subscribed(config)
-            visible = {}
-            devices = {}
-            for scope in models.SCOPES:
-                info = state.get('repos', {}).get(scope, {}) if scope in repos else {}
-                if info.get('visibility') != 'available':
-                    visible[scope] = self._unavailable()
-                    continue
-                visible[scope] = info
-                for row in info.get('devices', []):
-                    if row.get('scope') != scope or not row.get('device_id'):
-                        continue
-                    identity = row['device_id']
-                    device = devices.setdefault(identity, {
-                        'device_id': identity, 'repos': {item: self._unavailable() for item in models.SCOPES},
-                    })
-                    timestamp = row.get('timestamp')
-                    if isinstance(timestamp, (int, float)) and timestamp >= device.get('timestamp', 0):
-                        device.update(device_name=row.get('device_name'), arch=row.get('arch'), timestamp=timestamp)
-                    device['repos'][scope] = {**row, 'status': 'available',
-                                             'visibility': 'available', 'available': True}
-            return {'repos': visible, 'devices': list(devices.values())}
+            if self._published_snapshot() is None:
+                self._refresh_published_snapshot()
+            try:
+                yield
+            finally:
+                self._refresh_published_snapshot()
+
+    def _published_snapshot(self):
+        with self._snapshot_lock:
+            return self._snapshot
+
+    def _publish_snapshot(self, snapshot):
+        with self._snapshot_lock:
+            self._snapshot = snapshot
+
+    def _refresh_published_snapshot(self):
+        try:
+            snapshot = self._read_views(self._duplicate_count())
+        except (OSError, RuntimeError, ValueError):
+            _LOG.warning('Could not refresh the Capability Sync read snapshot', exc_info=True)
+            snapshot = None
+        self._publish_snapshot(snapshot)
+
+    def _read_snapshot(self, history_limit=_SNAPSHOT_HISTORY_LIMIT):
+        # Keep the duplicate scan outside the lock, but skip it if a writer is
+        # already active. Check again before reading the checkout.
+        if self._lock.acquire(blocking=False):
+            self._lock.release()
+            duplicate_count = self._duplicate_count()
+            if self._lock.acquire(blocking=False):
+                try:
+                    snapshot = self._read_views(duplicate_count, history_limit=history_limit)
+                    self._publish_snapshot(snapshot)
+                    return snapshot
+                finally:
+                    self._lock.release()
+        snapshot = self._published_snapshot()
+        if snapshot is not None:
+            return snapshot
+        return self._read_views(0, disk_only=True)
+
+    def _read_views(self, duplicate_count, *, history_limit=_SNAPSHOT_HISTORY_LIMIT, disk_only=False):
+        config = models.load_config(self.data_dir)
+        state = models.load_state(self.data_dir)
+        repos = _subscribed(config)
+        shown = self._get_devices(state, repos)
+        assets = self._get_assets(state, shown['repos'], duplicate_count, disk_only=disk_only)
+        history = {} if disk_only else {
+            scope: git_engine.list_history(self._repo(scope), limit=history_limit) for scope in repos
+        }
+        visible = [scope for scope, row in shown['repos'].items() if row['available']]
+        status = {'config': config, **shown,
+                  'inventory': assets['inventory'],
+                  'cli_health': assets['cli_health'],
+                  'quarantine': assets['quarantine'], 'conflicts': assets['conflicts'],
+                  'dedup': assets['dedup'],
+                  'history': {scope: history.get(scope, [])[:_STATUS_HISTORY_LIMIT] for scope in visible},
+                  'device_id': state.get('device_id'), 'last_trigger': state.get('last_trigger'),
+                  'last_sync_at': state.get('last_sync_at'), 'host_reload_boundary': _reload_boundaries(config)}
+        return {'status': status, 'devices': shown, 'assets': assets, 'history': history}
+
+    def get_devices(self):
+        return deepcopy(self._read_snapshot()['devices'])
 
     def get_status(self):
-        duplicate_count = self._duplicate_count()
-        with self._lock:
-            state = models.load_state(self.data_dir)
-            config = models.load_config(self.data_dir)
-            shown = self.get_devices()
-            assets = self._get_assets(duplicate_count)
-            visible = [scope for scope, row in shown['repos'].items() if row['available']]
-            return {'ok': True, 'config': config, **shown,
-                    'inventory': assets['inventory'],
-                    'cli_health': assets['cli_health'],
-                    'quarantine': assets['quarantine'], 'conflicts': assets['conflicts'],
-                    'dedup': assets['dedup'],
-                    'history': {scope: self.list_history(scope) for scope in visible},
-                    'device_id': state.get('device_id'), 'last_trigger': state.get('last_trigger'),
-                    'last_sync_at': state.get('last_sync_at'), 'host_reload_boundary': _reload_boundaries(config)}
+        return deepcopy(self._read_snapshot()['status'])
+
+    def _get_devices(self, state, repos):
+        visible = {}
+        devices = {}
+        for scope in models.SCOPES:
+            info = state.get('repos', {}).get(scope, {}) if scope in repos else {}
+            if info.get('visibility') != 'available':
+                visible[scope] = self._unavailable()
+                continue
+            visible[scope] = info
+            for row in info.get('devices', []):
+                if row.get('scope') != scope or not row.get('device_id'):
+                    continue
+                identity = row['device_id']
+                device = devices.setdefault(identity, {
+                    'device_id': identity, 'repos': {item: self._unavailable() for item in models.SCOPES},
+                })
+                timestamp = row.get('timestamp')
+                if isinstance(timestamp, (int, float)) and timestamp >= device.get('timestamp', 0):
+                    device.update(device_name=row.get('device_name'), arch=row.get('arch'), timestamp=timestamp)
+                device['repos'][scope] = {**row, 'status': 'available',
+                                         'visibility': 'available', 'available': True}
+        return {'ok': True, 'repos': visible, 'devices': list(devices.values())}
 
     def _duplicate_count(self):
         return len(scanner.scan_duplicate_skills(self.home, data_dir=self.data_dir, include_hashes=False))
 
     def get_assets(self):
-        duplicate_count = self._duplicate_count()
-        with self._lock:
-            return self._get_assets(duplicate_count)
+        return deepcopy(self._read_snapshot()['assets'])
 
-    def _get_assets(self, duplicate_count):
-        state = models.load_state(self.data_dir)
-        repos = _subscribed(models.load_config(self.data_dir))
+    def _get_assets(self, state, status, duplicate_count, *, disk_only):
         baseline = models.load_baseline(self.data_dir)
         conflicts = models.load_conflicts(self.data_dir)
         pending = models.load_pending_publish(self.data_dir)
         quarantine = models.load_quarantine(self.data_dir)
         report = {folder: [] for folder in _KINDS.values()}
-        status = self.get_devices()['repos']
         for scope, repo in status.items():
-            if scope not in repos or not repo.get('available'):
+            if disk_only or not repo.get('available'):
                 continue
             cli = self._cli_entries(state, scope)
             for key in self._assets(scope):
@@ -989,7 +1038,7 @@ class CapabilitySyncService:
         return report
 
     def update_config(self, patch):
-        with self._lock:
+        with self._write_view():
             prior = models.load_config(self.data_dir)
             config = _merge_config(deepcopy(prior), patch)
             _validate_config(config)
@@ -1013,7 +1062,7 @@ class CapabilitySyncService:
             _repo_address(repo_url)
         except ValueError:
             return _error('invalid_repo_url')
-        with self._lock:
+        with self._write_view():
             identity = models.ensure_device_identity(self.data_dir)
             return git_engine.probe_repo(repo_url, sync_branch=sync_branch, device_id=identity)
 
@@ -1118,7 +1167,7 @@ class CapabilitySyncService:
             updated = self.update_config({'enabled': True, 'repos': plan['repos']})
             if not updated['ok']:
                 return updated
-        with self._lock:
+        with self._write_view():
             repos = _subscribed(models.load_config(self.data_dir))
             if not repos:
                 return _error('no_enabled_repositories')
@@ -1156,7 +1205,7 @@ class CapabilitySyncService:
 
     def dedup_now(self, adopt_divergent=True):
         """Converge all host slots. Older board clients may still send the legacy flag."""
-        with self._lock:
+        with self._write_view():
             repos = _subscribed(models.load_config(self.data_dir))
             if not repos:
                 return _error('no_enabled_repositories')
@@ -1173,7 +1222,7 @@ class CapabilitySyncService:
         key = _asset_key('skill', name)
         if not isinstance(content, str):
             raise ValueError('Skill content must be text')
-        with self._lock:
+        with self._write_view():
             if scope not in _subscribed(models.load_config(self.data_dir)):
                 return _error('scope_unavailable', scope=scope)
             if any(key in self._assets(other) for other in models.SCOPES if other != scope):
@@ -1187,7 +1236,7 @@ class CapabilitySyncService:
         key = _asset_key('skill', name)
         action = {'scope': action} if isinstance(action, str) else action
         scope = action.get('scope', action.get('action'))
-        with self._lock:
+        with self._write_view():
             quarantine = models.load_quarantine(self.data_dir)
             record = quarantine.get(name)
             if record is None:
@@ -1222,7 +1271,7 @@ class CapabilitySyncService:
         if not separator or folder not in _KINDS.values():
             raise ValueError('Invalid capability asset')
         _asset_name(name)
-        with self._lock:
+        with self._write_view():
             if scope not in _subscribed(models.load_config(self.data_dir)):
                 return _error('scope_unavailable', scope=scope)
             conflicts = models.load_conflicts(self.data_dir)
@@ -1292,14 +1341,14 @@ class CapabilitySyncService:
         except (OSError, RuntimeError, ValueError):
             return _error('invalid_displaced_skill')
 
-    def list_history(self, scope, limit=20):
-        with self._lock:
-            if scope not in _subscribed(models.load_config(self.data_dir)):
-                return []
-            return git_engine.list_history(self._repo(scope), limit=limit)
+    def list_history(self, scope, limit=_STATUS_HISTORY_LIMIT):
+        if limit <= 0:
+            return []
+        snapshot = self._read_snapshot(max(_SNAPSHOT_HISTORY_LIMIT, limit))
+        return deepcopy(snapshot['history'].get(scope, [])[:limit])
 
     def rollback(self, scope, commit_sha):
-        with self._lock:
+        with self._write_view():
             repos = _subscribed(models.load_config(self.data_dir))
             if scope not in repos:
                 return _error('scope_unavailable', scope=scope)
@@ -1310,7 +1359,7 @@ class CapabilitySyncService:
         return result
 
     def reconcile_clis(self, apply_changes=True):
-        with self._lock:
+        with self._write_view():
             config = models.load_config(self.data_dir)
             repos = _subscribed(config)
             module = _optional_extras()
@@ -1327,7 +1376,7 @@ class CapabilitySyncService:
         return result
 
     def uninstall(self, restore_backup_dir=None):
-        with self._lock:
+        with self._write_view():
             if restore_backup_dir is not None:
                 restore_backup_dir = Path(restore_backup_dir).resolve()
                 if restore_backup_dir.parent != (self.root / 'dedup-backups').resolve():

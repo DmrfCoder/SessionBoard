@@ -903,101 +903,137 @@ test('remote mode clears local health warnings and hides the local-only health b
   assert.equal(openHealthBtn.hidden, false);
 });
 
-test('background computers poll summary badges and fall back to sessions only for 403 or 404', async () => {
-  const src = fs.readFileSync(path.join(ROOT, 'web/src/legacy/computer-switch.js'), 'utf8');
-  const cacheSrc = fs.readFileSync(path.join(ROOT, 'web/src/legacy/message-cache.js'), 'utf8');
-
-  const reportedMetrics = [];
-  const eventPaths = [];
-  const requestPaths = [];
+test('five connected computers maintain isolated lists, counters, and incremental focus caches', async () => {
+  const files = ['message-cache.js', 'sync.js', 'computer-switch.js'];
+  const src = files.map(file => fs.readFileSync(path.join(ROOT, 'web/src/legacy', file), 'utf8')).join('\n');
+  const ids = ['peer-active', 'local', 'peer-b', 'peer-c', 'peer-d'];
   const timers = new Map();
-  let nextTimer = 0;
-  let summaryStatus = 200;
-
-  const peerTransport = {
-    canStream: () => true,
-    events(url) {
-      eventPaths.push(url);
-      return { readyState: 1, close() {} };
-    },
-    async request(url) {
-      requestPaths.push(url);
-      if (url === '/api/summary') {
-        return {
-          ok: summaryStatus === 200,
-          status: summaryStatus,
-          json: async () => ({
-            total_count: 4, active_running_count: 1, unread_count: 2, pending_count: 1, attention_count: 2,
-          }),
-        };
-      }
-      if (url === '/api/sessions') {
-        return {
-          ok: true,
-          json: async () => ({ sessions: backgroundExecutionSessions() }),
-        };
-      }
-      return { ok: false, status: 404 };
-    },
-  };
-
-  const computersList = [
-    { id: 'local', kind: 'local', name: '工作mac', state: 'connected' },
-    { id: 'peer-mini', kind: 'remote', name: 'mac_mini', state: 'connected' },
-  ];
-
-  const scope = {
-    Map, Set, Array, Date, Promise, Number, Boolean, String, Object, AbortController,
-    setTimeout(fn, ms) {
-      const id = ++nextTimer;
-      timers.set(id, { fn, ms });
-      return id;
-    },
-    clearTimeout: (id) => timers.delete(id),
-    matchMedia: () => ({ matches: true }),
-    document: { visibilityState: 'visible', createElement: () => ({ className: '', append() {} }), addEventListener() {} },
+  const requests = [];
+  const stored = new Map();
+  const listeners = new Set();
+  const badgeTotals = [];
+  const revisions = new Map(ids.map(id => [id, 1]));
+  const computers = ids.map(id => ({id, state: 'connected'}));
+  let active = ids[0];
+  let onSwitch;
+  let primaryRendered;
+  let released;
+  const visibleMessages = [{text: 'foreground'}];
+  const foregroundTasks = [{session_id: 'visible', status: 'completed'}];
+  const shell = {classList: {add() { assert.fail('warm switch displayed a skeleton'); }, remove() {}}};
+  const transports = new Map(ids.map(id => [id, {async request(url, opts) {
+    requests.push({id, url});
+    assert.equal(opts.priority, 'low');
+    const revision = revisions.get(id);
+    if (url === '/api/sessions') {
+      const focus = [
+        {session_id: 'same', title: id + ':' + revision, content_stamp: 'v' + revision, status: 'completed'},
+        {session_id: 'unread', unread: true, content_stamp: 'v' + revision, status: 'completed', updated_at: 2},
+        {session_id: 'inactive', content_stamp: 'v' + revision, status: 'completed'},
+      ];
+      return {ok: true, json: async () => ({sessions: [...focus, ...backgroundExecutionSessions()], installed_hosts: {codex: true}})};
+    }
+    const isDelta = url.includes('since=1');
+    assert.equal(isDelta, revision === 2);
+    if (isDelta) assert.match(url, /rev=1&stamp=v1&pv=2/);
+    return {ok: true, json: async () => ({
+      start: isDelta ? 1 : undefined, messages: [{text: id + ':' + revision}], revision, stamp: 'v' + revision,
+    })};
+  }}]));
+  const scope = vm.createContext({
+    AbortController, document: {visibilityState: 'visible', addEventListener() {}},
+    setTimeout(fn, ms) { const key = Symbol(); timers.set(key, {fn, ms}); return key; },
+    clearTimeout(key) { timers.delete(key); },
     Tatai: {
+      net: {isRelay: true},
       computers: {
-        activeId: () => 'local',
-        list: () => computersList,
-        transportFor: (id) => (id === 'peer-mini' ? peerTransport : null),
-        reportActiveMetrics() {},
-        reportMetrics: (id, m) => reportedMetrics.push({ id, ...m }),
+        mode: 'local',
+        activeId: () => active,
+        list: () => computers,
+        transportFor: id => transports.get(id),
+        isEventsLive: () => true,
         subscribe() {},
+        subscribeSwitch(fn) { onSwitch = fn; },
+        subscribeEvents(fn) { listeners.add(fn); },
+        reportMetrics(id, metrics) { Object.assign(computers.find(item => item.id === id), metrics); },
       },
+      tabBadge: {syncFromComputers(items) { badgeTotals.push(items.reduce((sum, item) => sum + (item.attention || 0), 0)); }},
     },
-    tasks: [],
-  };
-
-  vm.createContext(scope);
-  vm.runInContext(cacheSrc + '\nvar messageCache = createMessageCache(null, 60);\n' + src, scope);
-  const settle = () => new Promise((resolve) => setImmediate(resolve));
+    storage: {getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value)},
+    tasks: foregroundTasks, serverMessages: visibleMessages, selected: 'visible',
+    messagesBusy: new Promise(resolve => { released = resolve; }),
+    messagesAgain: false, refreshBusy: null, refreshAgain: false, syncFailed: false,
+    staleSince: 0, shownStamp: null, lastSelectedSyncSig: '', lastSelectedRunning: null,
+    modelCatalog: [], antigravityStatus: null, messageNodes: new Map(),
+    confirmationBySession: new Map(), optimisticBySession: new Map(), selectionGeneration: 0,
+    eventSource: null, liveEvents: true, messagesAbort: null, pollTimer: null, kickTimer: null,
+    tasksHydratedFromCache: false, hostFilter: 'all', statusFilter: 'all', showArchived: false,
+    taskSearchQuery: '', listSignature: '', list: {scrollTop: 0}, promptDrafts: {save() {}},
+    $: id => id === 'shell' ? shell : null,
+    matchMedia: () => ({matches: true}),
+    connectEvents() {}, schedulePoll() {}, renderList() {},
+    select(id, markRead, options) {
+      scope.selected = id;
+      primaryRendered = vm.runInContext('messageCache.peek(selected)?.messages.at(-1)?.text', scope);
+      assert.equal(options.skipNetworkIfFresh, true);
+    },
+    refresh() { assert.fail('hot switch issued a foreground list request'); },
+    loadModels() {}, loadUsageLimits() {}, loadClaudeUsage() {}, loadAntigravityUsage() {},
+  });
+  vm.runInContext(src + '\nvar messageCache=createMessageCache(null,120), boardSnapshotCache=createBoardSnapshotCache(storage);', scope);
+  scope.reconcileBackgroundSync();
+  const settle = () => new Promise(resolve => setImmediate(resolve));
   await settle();
-
-  assert.deepEqual(requestPaths.splice(0), ['/api/summary']);
-  assert.deepEqual(reportedMetrics.splice(0), [
-    { id: 'peer-mini', total: 4, running: 1, unread: 2, pending: 1, attention: 2 },
-  ]);
-  assert.equal(scope.messageCache.peekFor('peer-mini', 'background-0'), null);
-
-  for (const status of [403, 404, 503]) {
-    summaryStatus = status;
-    const poll = [...timers].find(([, timer]) => timer.ms >= 15000);
-    assert.ok(poll, 'a background metrics poll is scheduled');
-    const [id, { fn }] = poll;
-    timers.delete(id);
-    fn();
-    await settle();
-
-    const legacy = status === 403 || status === 404;
-    assert.deepEqual(requestPaths.splice(0), legacy ? ['/api/summary', '/api/sessions'] : ['/api/summary']);
-    assert.deepEqual(reportedMetrics.splice(0), legacy ? [
-      { id: 'peer-mini', total: 9, running: 6, unread: 1, pending: 2, attention: 3 },
-    ] : []);
-    assert.equal(scope.messageCache.peekFor('peer-mini', 'background-0'), null);
+  assert.deepEqual(requests.map(({url}) => url), Array(4).fill('/api/sessions'));
+  assert.equal(scope.tasks, foregroundTasks);
+  assert.equal(scope.serverMessages, visibleMessages);
+  assert.equal(scope.selected, 'visible');
+  assert.equal(badgeTotals.at(-1), 16);
+  for (const id of ids.slice(1)) {
+    assert.deepEqual(Object.fromEntries(['total','running','unread','pending','attention'].map(key =>
+      [key, computers.find(item => item.id === id)[key]])), {total: 12, running: 6, unread: 2, pending: 2, attention: 4});
   }
 
-  assert.deepEqual(eventPaths, [], 'background peers must not open SSE');
+  scope.messagesBusy = null;
+  released();
+  await settle();
+  assert.equal(requests.filter(({url}) => url.includes('/messages')).length, 8);
+  assert.equal(timers.size, 0);
+  requests.length = 0;
+  for (const id of ids.slice(1)) {
+    revisions.set(id, 2);
+    for (const fn of listeners) {
+      fn({id, token: '2', source: id === 'local' ? 'sse' : 'peer-sse', connected: true});
+      fn({id, token: '2', source: id === 'local' ? 'sse' : 'peer-sse', connected: true});
+    }
+  }
+  assert.equal(timers.size, 4);
+  for (const [key, {fn, ms}] of timers) {
+    assert.equal(ms, 150);
+    timers.delete(key);
+    fn();
+  }
+  await settle();
+  for (const id of ids.slice(1)) {
+    const key = id === 'local' ? 'local' : 'pc:' + id + ':';
+    assert.equal(JSON.parse(stored.get('tatai.board.tasksCache.v1:' + key)).tasks[0].title, id + ':2');
+    assert.equal(scope.messageCache.peekFor(id, 'same').messages.at(-1).text, id + ':2');
+    assert.equal(scope.messageCache.peekFor(id, 'same').messages.length, 2);
+    assert.equal(scope.messageCache.peekFor(id, 'unread').messages.length, 2);
+    assert.equal(scope.messageCache.peekFor(id, 'inactive'), null);
+  }
+  assert.equal(requests.filter(({url}) => url === '/api/sessions').length, 4);
+  assert.equal(requests.filter(({url}) => url.includes('since=1')).length, 8);
+  assert.equal(scope.tasks, foregroundTasks);
+  assert.equal(scope.serverMessages, visibleMessages);
+
+  const prevId = active;
+  active = 'local';
+  onSwitch({id: active, prevId});
+  assert.equal(scope.tasks[0].title, 'local:2');
+  assert.equal(scope.selected, 'same');
+  assert.equal(primaryRendered, 'local:2');
+  assert.ok(!requests.some(({id, url}) => id === 'local' && url === '/api/summary'));
 });
 
 test('in-flight refresh() from Computer A never overwrites Computer B tasks, metrics, or connection after switching', async () => {

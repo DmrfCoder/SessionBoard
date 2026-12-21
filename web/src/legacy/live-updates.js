@@ -106,17 +106,68 @@ function kick(){
   if(typeof Tatai!=='undefined'&&Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
   clearTimeout(kickTimer);
   const remote=typeof Tatai!=='undefined'&&(Tatai.net?.isRelay||Tatai.computers?.isActiveRemote?.());
-  kickTimer=setTimeout(()=>{if(!boardUpdatesHidden())refresh()},remote?350:120)
+  kickTimer=setTimeout(()=>{
+    kickTimer=null;
+    if(!boardUpdatesHidden())refresh();
+  },remote?350:120)
 }
 
 let lastEventAt=0,resumeQueued=null;
+let sharedEventsManager=null,unsubscribeSharedEvents=null;
+const activeEventTokens=new Map();
 const RELAY_RESUME_LIMIT_MS=3500;
+
+function onActiveComputerEvent(evt){
+  const activeId=sharedEventsManager?.activeId?.();
+  const active=evt.id===activeId;
+  if(evt.source==='status'){
+    if(!active)return;
+    liveEvents=Boolean(sharedEventsManager.isEventsLive?.(activeId));
+    schedulePoll();
+    return;
+  }
+  if(evt.source==='resume'){
+    if(active&&!boardUpdatesHidden())kick();
+    return;
+  }
+  if((evt.source!=='sse'&&evt.source!=='peer-sse')||evt.connected===false)return;
+  const token=evt.source==='peer-sse'?`${evt.eventToken??''}|${evt.mirrorRev??''}`:evt.token;
+  const previous=activeEventTokens.get(evt.id);
+  if(token!==undefined)activeEventTokens.set(evt.id,token);
+  if(!active)return;
+  lastEventAt=Date.now();
+  const live=evt.mirrorLive!==false;
+  if(liveEvents!==live){
+    liveEvents=live;
+    schedulePoll();
+  }
+  if(previous!==undefined ? previous===token : evt.initial)return;
+  if(boardUpdatesHidden())queueHiddenSummary();
+  else kick();
+}
 
 function connectEvents(){
   ensureReadSyncChannel();
   clearTimeout(streamErrorTimer);
   streamErrorTimer=null;
   cancelHiddenSummary();
+  const computers=Tatai.computers;
+  const guest=Tatai.shareGuest?.active||(typeof isShareGuest==='function'&&isShareGuest());
+  if(!guest&&typeof computers?.subscribeEvents==='function'){
+    eventSource?.close?.();
+    eventSource=null;
+    if(sharedEventsManager!==computers){
+      unsubscribeSharedEvents?.();
+      activeEventTokens.clear();
+      sharedEventsManager=computers;
+      unsubscribeSharedEvents=computers.subscribeEvents(onActiveComputerEvent);
+    }
+    liveEvents=Boolean(computers.isEventsLive?.(computers.activeId?.()));
+    schedulePoll();
+    return;
+  }
+  unsubscribeSharedEvents?.();
+  unsubscribeSharedEvents=sharedEventsManager=null;
   if(!Tatai.net.canStream())return;
   const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   const stale=src=>src!==eventSource||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch));
