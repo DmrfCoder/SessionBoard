@@ -1656,38 +1656,17 @@ class TeamLevelTests(unittest.TestCase):
         for prompt in action_requests:
             self.assertFalse(teams.is_acceptance_query(prompt), prompt)
 
-    def test_turn_scoped_acceptance_items_boundary_and_filter(self):
-        # 1) Legacy DB missing origin_turn_seq receives idempotent ALTER TABLE migration on write open
-        conn = teams._open_db(write=True)
-        try:
-            with conn:
-                conn.execute('DROP TABLE team_acceptance_items')
-                conn.execute(
-                    'CREATE TABLE team_acceptance_items ('
-                    'id INTEGER PRIMARY KEY AUTOINCREMENT, root_session_id TEXT NOT NULL, '
-                    'item_key TEXT NOT NULL, text TEXT NOT NULL, source TEXT NOT NULL DEFAULT "user", '
-                    'required INTEGER NOT NULL DEFAULT 1, requires_human INTEGER NOT NULL DEFAULT 0, '
-                    'status TEXT NOT NULL DEFAULT "pending", evidence TEXT NOT NULL DEFAULT "", '
-                    'updated_by TEXT NOT NULL DEFAULT "system", created_at REAL NOT NULL, updated_at REAL NOT NULL, '
-                    'UNIQUE(root_session_id, item_key))'
-                )
-        finally:
-            conn.close()
-
+    def test_goal_items_survive_closed_gate_boundaries(self):
         teams.upsert_acceptance_items(self.sid, ['必须覆盖基础回归'], turn_start_seq=3)
-        items = teams.list_acceptance_items(self.sid)
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]['origin_turn_seq'], 3)
-
-        # Mark passed & verify re-stating in a later turn advances origin_turn_seq without resetting status/evidence
+        item, = teams.list_acceptance_items(self.sid)
         teams.apply_gate_acceptance_updates(self.sid, [{
-            'item_key': items[0]['item_key'], 'status': 'passed', 'evidence': 'test_ok',
-        }])
-        teams.upsert_acceptance_items(self.sid, ['必须覆盖基础回归'], turn_start_seq=None)
-        self.assertEqual(teams.list_acceptance_items(self.sid)[0]['origin_turn_seq'], 3)
-        teams.upsert_acceptance_items(self.sid, ['必须覆盖基础回归'], turn_start_seq=12)
-        updated = teams.list_acceptance_items(self.sid)[0]
-        self.assertEqual((updated['origin_turn_seq'], updated['status'], updated['evidence']), (12, 'passed', 'test_ok'))
+            'item_key': item['item_key'], 'status': 'passed', 'evidence': 'test_ok',
+        }], verified_tree_sha='tree', verified_seq=4)
+        teams.upsert_acceptance_items(self.sid, [item['text']], turn_start_seq=12)
+        updated, = teams.list_acceptance_items(self.sid)
+        self.assertEqual((updated['item_key'], updated['status'], updated['evidence']),
+                         (item['item_key'], 'passed', 'test_ok'))
+        self.assertEqual((updated['verified_tree_sha'], updated['verified_seq']), ('tree', 4))
 
         # 2) last_closed_gate_boundary detects both PASS and ACCEPTED, and honors before_seq
         self.assertEqual(teams.last_closed_gate_boundary(self.sid), (0, 0.0))
@@ -1712,21 +1691,21 @@ class TeamLevelTests(unittest.TestCase):
             {'id': 4, 'item_key': 'k4', 'text': '本轮新增项', 'source': 'user', 'required': True,
              'status': 'pending', 'origin_turn_seq': 15, 'created_at': 300.0},
         ]
-        # Pure query keeps only current-turn items
+        # Gate bypass does not change the active goals
         self.assertEqual(
             [it['item_key'] for it in teams.filter_active_turn_acceptance_items(
                 sample_items, turn_start_seq=15, turn_started_at=250.0, pure_query=True,
                 last_closed_seq=10, last_closed_at=200.0,
             )],
-            ['k4'],
+            ['k1', 'k2', 'k3', 'k4'],
         )
-        # Substantive new goal after closure drops pre-closure items (seq <= 10 or ts <= 200)
+        # New user turns preserve earlier unverified goals
         self.assertEqual(
             [it['item_key'] for it in teams.filter_active_turn_acceptance_items(
                 sample_items, turn_start_seq=15, turn_started_at=250.0, substantive_new_goal=True,
                 last_closed_seq=10, last_closed_at=200.0,
             )],
-            ['k2', 'k4'],
+            ['k1', 'k2', 'k3', 'k4'],
         )
         # Unclosed / continuation keeps all items
         self.assertEqual(
@@ -1737,8 +1716,8 @@ class TeamLevelTests(unittest.TestCase):
             ['k1', 'k2', 'k3', 'k4'],
         )
         self.assertEqual(teams.format_acceptance_block(self.sid, active_items=[]), '')
-        block = teams.format_acceptance_block(self.sid, active_items=[sample_items[3]])
-        self.assertIn('本轮新增项', block)
+        block = teams.format_acceptance_block(self.sid, active_items=[updated])
+        self.assertIn(updated['text'], block)
         self.assertNotIn('历史已关闭项', block)
 
     def test_tiered_v8_migrates_both_factory_roles_and_legacy_sessions_selectively(self):

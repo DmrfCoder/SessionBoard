@@ -319,9 +319,10 @@ def resolve_gate_target(
 ):
     raw_config = (team_cfg or {}).get('final_gate')
     config = teams.normalize_final_gate(raw_config)
+    tier = gate_mode if gate_mode in {'skip', 'full'} else 'light'
     if teams.is_company_only_team(team_cfg):
         gate_fields = {
-            'gate_tier': 'skip' if gate_mode == 'skip' else 'light',
+            'gate_tier': tier,
             'same_family_fallback': False,
         }
         if _codex_cli_available():
@@ -361,7 +362,6 @@ def resolve_gate_target(
             host = 'claude'
         else:
             host = 'codex'
-    tier = 'skip' if gate_mode == 'skip' else 'light'
     effort = config['effort']
     model = config['model']
     if tier == 'light':
@@ -506,14 +506,13 @@ def classify_gate_mode(team_cfg, turn_ctx):
 
 
 def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
-    """Return the binary final gate mode (`'skip'` or `'light'`) and selection reason."""
+    """Choose consultation bypass, stage review, or goal closeout."""
     ctx = turn_ctx or {}
     if ctx.get('async_handoff_verified') is True:
         return 'skip', 'async_handoff_verified'
     if not teams.normalize_final_gate((team_cfg or {}).get('final_gate'))['enabled']:
         return 'skip', 'disabled'
-    if ctx.get('post_deploy_closeout') and not ctx.get('turn_read_only'):
-        return 'light', 'post_deploy_closeout'
+    post_deploy = ctx.get('post_deploy_closeout') and not ctx.get('turn_read_only')
     has_delivery_activity = bool(
         ctx.get('has_delivery_activity')
         or any(ctx.get(key) for key in ('executed_roles', 'changed_files', 'workspace_changed', 'turn_committed'))
@@ -534,8 +533,19 @@ def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
         has_task_imperative=has_task_imperative,
         has_pending_plan=bool(ctx.get('has_pending_plan')),
     )
-    if not is_delivery:
+    if not is_delivery and not post_deploy:
         return 'skip', reason
+    has_goals = ctx.get('pending_goal_messages_count', 0) > 0 or any(
+        item.get('kind', 'north_star') == 'north_star' and item.get('status') != 'waived'
+        for item in ctx.get('acceptance_items') or ()
+    )
+    if has_goals and any(ctx.get(key) for key in (
+        'explicit_closing_request', 'claims_completion', 'post_deploy_closeout',
+        'heavy_delivery', 'has_unbacked_heavy_claim', 'explicit_full_verification',
+    )):
+        return 'full', 'north_star_closeout'
+    if post_deploy:
+        return 'light', 'post_deploy_closeout'
     return 'light', 'task_delivery'
 
 
@@ -823,8 +833,8 @@ def _build_prompt(
     user_goal, items, receipts, workspace_status, draft, turn_user_prompt='', user_confirmations=(),
     *, prior_gate_anchors=(), worktree_deploy_deferred=False, worktree_context=None,
     prior_verified_tree_snapshot=None, gate_tier='light', compact_fallback=False, prompt_meta=None,
+    goal_constraints=(), pending_goal_messages=(), current_tree_sha='',
 ):
-    del items, receipts, workspace_status, prior_gate_anchors, worktree_context, prior_verified_tree_snapshot, compact_fallback
     req_text = str(turn_user_prompt or '').strip()
     goal_text = str(user_goal or '').strip()
     evidence = {
@@ -844,17 +854,67 @@ def _build_prompt(
         '你是输入输出对齐核对门禁：只对比用户原始输入（`current_turn_user_request`、`user_goal`、`user_confirmations`）与 `model_final_reply`。\n'
         '严禁核查或质疑 `model_final_reply` 中的完成声明是否真在工具日志或工作区发生。\n'
         '若回复覆盖用户诉求，或诚实披露客观外部阻塞/人工前置（可标 `disclosed_blocker` 或 `needs_user_waiver`），返回 PASS。\n'
-        '若 `model_final_reply` 暴露漏做、未完成或明显偷换目标（如要求纯 HUAWEI 却回复 HONOR），返回 REJECT（`needs_execution`）。\n'
-        '用户直接提问或质疑时（如是否复核验收过、原因或结论是什么），`model_final_reply` 必须独立正面回应原问题。'
-        '假设用户看过折叠的过程回复，或只汇报“已修完/已复测”而漏答原问题时，返回 REJECT（`needs_execution`）。'
+        '若回复漏做或偷换目标（如要求纯 HUAWEI 却回复 HONOR），返回 REJECT（`needs_execution`）。\n'
+        '直接提问或质疑必须独立正面回应原问题。只汇报“已修完/已复测”而漏答原问题时，返回 REJECT。'
     )
+    ledger_fields = ('item_key', 'text', 'status', 'requires_human')
+    stars = [
+        item for item in items or ()
+        if item.get('kind', 'north_star') == 'north_star' and item.get('status') != 'waived'
+    ]
+    constraints = [
+        {key: item[key] for key in ('item_key', 'text') if key in item}
+        for item in goal_constraints or () if item.get('status', 'active') == 'active'
+    ]
+    ledger_payload = None
+    if gate_tier == 'full':
+        ledger_fields += ('verified_tree_sha', 'evidence')
+        ledger_payload = {
+            'north_stars': [{key: item.get(key) for key in ledger_fields} for item in stars],
+            'constraints': constraints,
+            'current_tree_sha': current_tree_sha,
+        }
+        if pending_goal_messages:
+            ledger_payload['pending_goal_messages'] = list(pending_goal_messages)
+        bounded = _bounded_receipts(receipts or ())
+        included = {row['seq'] for row in bounded}
+        evidence.update(
+            goal_ledger=ledger_payload,
+            receipts=bounded,
+            early_receipt_milestones=_distill_early_receipt_milestones(
+                [receipt for receipt in receipts or () if receipt['seq'] not in included],
+            ),
+            workspace_status=[_clip_head_tail(line, 250) for line in (workspace_status or ())[:WORKSPACE_LINES]],
+            prior_gate_anchors=_bounded_prior_anchors(prior_gate_anchors, stars),
+            prior_verified_tree_snapshot=prior_verified_tree_snapshot,
+            user_confirmations=bounded_confirmations,
+        )
+        guidance = (
+            '你是总目标结案终验门禁。逐条核对所有未豁免总目标、生效约束和完整待入账原话。'
+            '以当前版本的客观执行回执为准，历史裁决和工作区变更只能补充核对。'
+            '不得仅凭主控口头自述或写入文件就标记通过。新增通过项的 evidence 必须引用支持它的回执编号'
+            '（格式「回执 #123」），并写出该回执中的具体实测结果。需人工确认的条目核对用户确认。\n'
+            '宣称全部完成但任一目标缺实证、未达标或违反生效约束时，返回 REJECT，'
+            '问题标记 unmet_criterion 和 needs_execution。仅在回复明确说明阶段完工并列出全部剩余缺口时，'
+            '可返回 PASS，在 hard_issues 中用 needs_report_fix 附上透明提醒，未实证目标不得标为 passed。'
+        )
+    elif stars or constraints:
+        ledger_payload = {
+            'north_stars': [{key: item.get(key) for key in ledger_fields} for item in stars],
+            'constraints': constraints,
+        }
+        evidence['active_goal_ledger'] = ledger_payload
+        guidance += (
+            '\n本轮只允许阶段收口，可以放行局部交付。不得清除、忽略或核销未达标总目标。'
+            '如仍有 pending、stale 或 failed 总目标，回复必须明示剩余缺口，严禁宣称整体完成或完全闭环。'
+        )
     prompt = guidance + '\n\n' + json.dumps(evidence, ensure_ascii=False, separators=(',', ':'))
     if len(prompt) > PROMPT_LIMIT:
         raise ValueError('终验输入超过体积上限，请缩小单次验收范围')
     if prompt_meta is not None:
         prompt_meta.update(
             guidance_chars=len(guidance),
-            ledger_chars=0,
+            ledger_chars=_json_size(ledger_payload) if ledger_payload is not None else 0,
             prompt_chars=len(prompt),
             active_rule_packs=[],
             gate_tier=gate_tier,
@@ -1483,6 +1543,9 @@ def evaluate(
     worktree_deploy_deferred=False,
     worktree_context=None,
     prior_verified_tree_snapshot=None,
+    goal_constraints=(),
+    pending_goal_messages=(),
+    current_tree_sha='',
     gate_tier=None,
     timeout=None,
     coordinator_host=None,
@@ -1558,7 +1621,9 @@ def evaluate(
             turn_user_prompt=turn_user_prompt, user_confirmations=user_confirmations,
             prior_gate_anchors=prior_gate_anchors, worktree_deploy_deferred=worktree_deploy_deferred,
             worktree_context=worktree_context, prior_verified_tree_snapshot=prior_verified_tree_snapshot,
-            gate_tier=attempt_target['gate_tier'], compact_fallback=attempt_target.get('compact_fallback', False),
+            gate_tier=effective_tier, compact_fallback=attempt_target.get('compact_fallback', False),
+            goal_constraints=goal_constraints, pending_goal_messages=pending_goal_messages,
+            current_tree_sha=current_tree_sha,
             prompt_meta=prompt_meta,
         )
         value = run_readonly_structured_call(

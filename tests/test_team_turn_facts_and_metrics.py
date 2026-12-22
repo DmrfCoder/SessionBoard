@@ -260,7 +260,7 @@ class TeamTurnFactsAndMetricsTests(unittest.TestCase):
         turn1_head = team_orchestrator._git_head_sha(cwd)
         t1_seq = teams.append_ledger_entry(sid, 'user', '修复 a.py 并跑单测')
         (self.workspace / 'tatai' / 'core' / 'a.py').write_text('val = 42\n', encoding='utf-8')
-        teams.append_ledger_entry(
+        receipt_seq = teams.append_ledger_entry(
             sid, 'role_reply', '已完成修复并实测通过：10 passed', role_id='coder',
             meta={'permission_mode': 'write', 'changed_files': ['tatai/core/a.py']},
         )
@@ -268,6 +268,7 @@ class TeamTurnFactsAndMetricsTests(unittest.TestCase):
             sid, [{'item_key': 'unit_test', 'text': '单测通过', 'required': True}],
             turn_start_seq=t1_seq,
         )
+        item, = teams.list_acceptance_items(sid)
         lead_res1 = {
             'clean_reply': '已修复并验证通过。',
             'changed_files': [],
@@ -277,7 +278,7 @@ class TeamTurnFactsAndMetricsTests(unittest.TestCase):
             'verdict': 'PASS',
             'summary': '已核对 coder 修复与单测通过回执',
             'hard_issues': [],
-            'item_updates': [{'item_key': 'unit_test', 'status': 'passed', 'evidence': '10 passed'}],
+            'item_updates': [{'item_key': item['item_key'], 'status': 'passed', 'evidence': f'回执 #{receipt_seq} 10 passed'}],
         }
         with patch.object(final_gate, 'evaluate', return_value=pass_payload) as eval1:
             meta1 = team_orchestrator._audit_closing_reply(
@@ -324,6 +325,9 @@ class TeamTurnFactsAndMetricsTests(unittest.TestCase):
         prior_snap = eval2.call_args.kwargs.get('prior_verified_tree_snapshot')
         self.assertIsInstance(prior_snap, dict)
         self.assertTrue(prior_snap['commit_only_closeout'])
+        verified, = teams.list_acceptance_items(sid)
+        self.assertEqual((verified['status'], verified['verified_seq']), ('passed', receipt_seq))
+        self.assertEqual(verified['verified_tree_sha'], team_orchestrator._git_tree_sha(cwd))
         self.assertEqual(prior_snap['head_sha'], turn1_head)
         self.assertEqual(prior_snap['passed_gate_seq'], snap['passed_gate_seq'])
 

@@ -220,6 +220,7 @@ _SERVER_ROUTE_SAMPLES = {
         (f'/api/sessions/{SID}/worktree/status', True),
         (f'/api/sessions/{SID}/worktree/diff?file=src%2FREADME.md', True),
         (f'/api/sessions/{SID}/team', True),
+        (f'/api/sessions/{SID}/goals', True),
         ('/api/shares', True),
         ('/api/share/session', False),
         ('/api/feishu/status', True),
@@ -280,6 +281,7 @@ _SERVER_ROUTE_SAMPLES = {
         (f'/api/sessions/{SID}/pin', True),
         (f'/api/sessions/{SID}/title', True),
         (f'/api/sessions/{SID}/team', True),
+        (f'/api/sessions/{SID}/goals', True),
         ('/api/ui-preferences', True),
         ('/api/remote/pairing', False),
         ('/api/remote/pairing/cancel', False),
@@ -580,6 +582,28 @@ class RemoteWhitelistAuditTest(unittest.TestCase):
                 any(pred(sample) for pred, _ in server_table),
                 f'Whitelist route {r} sample {sample!r} matches no route in tatai/web/routes.py',
             )
+
+    def test_goal_card_routes_allow_owner_with_json_limit(self):
+        target = f'/api/sessions/{SID}/goals'
+        caps = remote_routes.CAPABILITY_DEFAULTS
+        headers = [('content-type', 'application/json')]
+        limit = 256 * 1024
+        for table in (web_routes.GET_ROUTES, web_routes.POST_ROUTES):
+            self.assertTrue(any(predicate(target) for predicate, _ in table))
+        self.assertTrue(remote_routes.check_request('GET', target, [], 0, caps).allowed)
+        self.assertTrue(remote_routes.check_request('POST', target, headers, limit, caps).allowed)
+        for method, path, hdrs, size, status in (
+            ('POST', target, headers, limit + 1, 413),
+            ('POST', target, [('content-type', 'text/plain')], 1, 415),
+            ('PUT', target, headers, 1, 403),
+            ('GET', target + '/archive', [], 0, 403),
+        ):
+            with self.subTest(method=method, path=path, status=status):
+                decision = remote_routes.check_request(method, path, hdrs, size, caps)
+                self.assertEqual((decision.allowed, decision.status), (False, status))
+        for mode in ('view', 'chat'):
+            routes = remote_routes.share_routes_for(SID, mode)
+            self.assertFalse(remote_routes.check_request('POST', target, headers, 1, caps, routes=routes).allowed)
 
     def test_worktree_write_routes_enforce_method_path_and_json_limits(self):
         json_headers = [('content-type', 'application/json')]

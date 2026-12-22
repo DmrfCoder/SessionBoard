@@ -308,7 +308,7 @@ class CodexHandlers:
             event = self.read_plugin_json()
             if event.get('provider') != 'trae':
                 validate_hook_runner_claims(self.server, 'codex', event)
-            output = board_hook_dispatch.dispatch(event)
+            output = board_hook_dispatch.dispatch(event, board=self.server)
             if event['hook_event_name'] == 'PreToolUse' and event.get('provider') != 'trae':
                 import cli_continuations
                 sid = event['session_id']

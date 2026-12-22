@@ -1,6 +1,5 @@
 """HTTP handlers for Antigravity: new sessions, transport mode, the desktop Sidecar's job queue,
 answers, stop, settings, approvals, follow-ups and the Antigravity plugin's hooks and waits."""
-from contextlib import nullcontext
 import json
 import logging
 import os
@@ -23,7 +22,7 @@ import followup_outbox
 import observed_sessions
 import session_hosts
 
-from tatai.core import archive_bridge, goal_anchor, hook_bridge, hook_protocol, review_guard, schedule_store, teams as _teams
+from tatai.core import archive_bridge, goal_anchor, goal_ledger, hook_bridge, hook_protocol, review_guard, schedule_store, teams as _teams
 from tatai import identity, paths, storage
 from tatai.core.approvals.policy import ASK as TIER_ASK
 from tatai.core.dispatch import (
@@ -80,7 +79,6 @@ from tatai.web.limits import MAX_PROMPT_CHARS
 
 
 SIDECAR_NEW_TIMEOUT = 12.0
-_GOAL_RECOVERY_LOCKS = tuple(threading.Lock() for _ in range(64))
 _HEARTBEAT_HOOK_EVENTS = frozenset({'PreToolUse', 'PostToolUse'})
 _OBSERVED_PERSIST_THROTTLE_SECONDS = 5.0
 _DESKTOP_CANCEL_STOP_WAIT_SECONDS = 1.0
@@ -1789,21 +1787,7 @@ class AntigravityHandlers:
                         if launch_info.get('delegation_notified_sid') is None:
                             launch_info['delegation_response'] = response
                             launch_info['delegation_notified_sid'] = root_sid
-            if event['hook_event_name'] in {'PreInvocation', 'PostInvocation', 'Stop'}:
-                path = antigravity_sessions.find_transcript(event['native_session_id'], event.get('transcript_path'))
-                if path is not None:
-                    event['goal_transcript'] = path
-                    if event['hook_event_name'] == 'PreInvocation':
-                        event['goal_recovery'] = goal_anchor.prepare_compaction(
-                            path, data_dir=paths.DATA_DIR, session_id=sid,
-                        )
-                    else:
-                        goal_anchor.observe_goal_snapshot(paths.DATA_DIR, sid, path)
-            # Serialize the archive receipt and local claim for a native session. A
-            # simultaneous hook must not claim the raw fallback while the archive wins.
             prefetched_title = self._prefetch_antigravity_title(event)
-            recovery_lock = (_GOAL_RECOVERY_LOCKS[hash(sid) % len(_GOAL_RECOVERY_LOCKS)]
-                             if event.get('goal_recovery') else nullcontext())
             reservation = None
             questions = []
             tool_input = event.get('tool_input')
@@ -1828,53 +1812,51 @@ class AntigravityHandlers:
                                 'canonical_key': hook_protocol.canonical_question_key(questions),
                             })
             try:
-                with recovery_lock:
-                    policy = {} if event.get('isolated_background') else hook_bridge.request_policy(self.server, event)
-                    event['goal_archive_step'] = policy.get('goal_archive_step')
-                    policy_block = bool(policy.get('block') or (
-                        event['hook_event_name'] == 'PreToolUse' and policy.get('stop_reason')
-                    ))
-                    pretool_block = policy_block and event['hook_event_name'] == 'PreToolUse'
-                    soft_question = pretool_block and not policy.get('enforced') and questions
-                    event['_defer_decide_io'] = True
-                    deploy_suppressed, watch_armed_at = self._antigravity_completion_context(event)
-                    with self.server.lock:
-                        if pretool_block and not soft_question:
-                            output, wait, continuing, standby_until = None, None, False, None
-                        else:
-                            (output, wait, continuing, standby_until) = self.antigravity_decide(event)
-                        if event.get('board_stopped'):
-                            policy = {}
-                            policy_block = False
-                        if policy_block and event['hook_event_name'] == 'Stop':
-                            continuing = True
-                        post_io = self._record_antigravity_activity_locked(
-                            event, continuing=continuing, standby_until=standby_until,
-                            prefetched_title=prefetched_title,
-                            deploy_suppressed=deploy_suppressed, watch_armed_at=watch_armed_at,
-                        )
-                        dispatch_pending = (
-                            not continuing
-                            and not is_child
-                            and not event.get('cli_runner')
-                            and event['hook_event_name'] == 'Stop'
-                            and event.get('fully_idle', True)
-                            and root_sid in pending_cli_followups(self.server)
-                        )
-                    pending_wh = event.pop('_pending_worker_history', None)
-                    if pending_wh is not None:
-                        _teams.record_worker_history(
-                            pending_wh[0],
-                            pending_wh[1],
-                            role_id=pending_wh[2],
-                            provider=pending_wh[3],
-                            native_session_id=pending_wh[4],
-                        )
-                    pending_pre = event.pop('_pending_preinvocation_inject', None)
-                    if pending_pre is not None:
-                        output = self._resolve_preinvocation_injection(event, *pending_pre)
-                    if wait is None:
-                        output = hook_bridge.merge_output(event, output, policy)
+                policy = {} if event.get('isolated_background') else hook_bridge.request_policy(self.server, event)
+                policy_block = bool(policy.get('block') or (
+                    event['hook_event_name'] == 'PreToolUse' and policy.get('stop_reason')
+                ))
+                pretool_block = policy_block and event['hook_event_name'] == 'PreToolUse'
+                soft_question = pretool_block and not policy.get('enforced') and questions
+                event['_defer_decide_io'] = True
+                deploy_suppressed, watch_armed_at = self._antigravity_completion_context(event)
+                with self.server.lock:
+                    if pretool_block and not soft_question:
+                        output, wait, continuing, standby_until = None, None, False, None
+                    else:
+                        (output, wait, continuing, standby_until) = self.antigravity_decide(event)
+                    if event.get('board_stopped'):
+                        policy = {}
+                        policy_block = False
+                    if policy_block and event['hook_event_name'] == 'Stop':
+                        continuing = True
+                    post_io = self._record_antigravity_activity_locked(
+                        event, continuing=continuing, standby_until=standby_until,
+                        prefetched_title=prefetched_title,
+                        deploy_suppressed=deploy_suppressed, watch_armed_at=watch_armed_at,
+                    )
+                    dispatch_pending = (
+                        not continuing
+                        and not is_child
+                        and not event.get('cli_runner')
+                        and event['hook_event_name'] == 'Stop'
+                        and event.get('fully_idle', True)
+                        and root_sid in pending_cli_followups(self.server)
+                    )
+                pending_wh = event.pop('_pending_worker_history', None)
+                if pending_wh is not None:
+                    _teams.record_worker_history(
+                        pending_wh[0],
+                        pending_wh[1],
+                        role_id=pending_wh[2],
+                        provider=pending_wh[3],
+                        native_session_id=pending_wh[4],
+                    )
+                pending_pre = event.pop('_pending_preinvocation_inject', None)
+                if pending_pre is not None:
+                    output = self._resolve_preinvocation_injection(event, *pending_pre)
+                if wait is None:
+                    output = hook_bridge.merge_output(event, output, policy)
             finally:
                 if reservation is not None:
                     inflight.release(root_sid, reservation)
@@ -1928,31 +1910,69 @@ class AntigravityHandlers:
         event['subagent'] = True
 
     def _resolve_preinvocation_injection(self, event, sid, root_sid, cli_runner):
-        """Consume pending CLI/team deltas and goal-anchor injections outside board.lock."""
-        delta = None
-        if not cli_runner:
-            delta = cli_continuations.consume_unsynced_for_app(root_sid)
-            if not delta:
-                from tatai.core import teams
-                delta = teams.consume_worker_delta_for_desktop_hook(root_sid)
+        """Append the ledger and any CLI/team delta outside board.lock."""
+        if cli_runner:
+            return {}
+        goal_context = self._antigravity_goal_context(event, sid, root_sid)
+        delta = cli_continuations.consume_unsynced_for_app(root_sid)
+        if not delta:
+            delta = _teams.consume_worker_delta_for_desktop_hook(root_sid)
+        contexts = [value for value in (goal_context, (delta or {}).get('system_message')) if value]
+        if not contexts:
+            return {}
+        # Antigravity's protobuf scrubber panics on systemMessage.metadata.
+        return {'injectSteps': [{'systemMessage': {'systemMessage': '\n\n'.join(contexts)}}]}
+
+    def _antigravity_goal_context(self, event, sid, root_sid):
+        if any(event.get(key) for key in (
+            'cli_runner', 'is_child_continuation', 'subagent', 'isolated_background',
+            'isolated_foreign_root', 'async_rewake', 'ephemeral', 'team_root_session_id',
+            'system_trigger', 'internal_worktree_task',
+        )):
+            return None
+        with self.server.lock:
+            task = self.server.sessions.get(root_sid) or {}
+            if task.get('is_team_worker') or task.get('team_root_session_id'):
+                return None
+        bound_team = event.get('_prefetched_bound_team')
+        if ((bound_team and bound_team[1]) or event.get('_prefetched_team_root')
+                or (bound_team is None and any(_teams.root_for_worker_session(x)
+                                               for x in dict.fromkeys((sid, root_sid))))
+                or any(_teams.is_team_session(x) for x in dict.fromkeys((sid, root_sid)))):
+            return None
         native_id = event.get('native_session_id')
-        path = event.get('goal_transcript') or antigravity_sessions.find_transcript(
-            native_id, event.get('transcript_path'),
-        )
-        anchor = None
-        if path:
-            anchor = goal_anchor.consume_compaction_reinjection(
-                paths.DATA_DIR, sid, path, recovery=event.get('goal_recovery'),
-                archive_step=event.get('goal_archive_step'), checklist_session_id=root_sid,
+        if hook_bridge._is_worktree_deploy_session(self.server, (sid, root_sid, native_id, event.get('launch_id'))):
+            return None
+
+        raw = event.get('protocol_prompt')
+        if not isinstance(raw, str):
+            raw = event.get('prompt')
+        for candidate in (raw, event.get('raw_last_user_input')):
+            if (goal_anchor._is_automatic_goal(candidate) or antigravity_sessions._is_auto_nudge_content(candidate)
+                    or antigravity_sessions.extract_workflow_trigger(candidate)[0] is not None):
+                return None
+        user_input, _ = hook_protocol.resolve_user_input(self.server, event, host_root=root_sid, raw_prompt_text=raw)
+        request_id = user_input['request_id']
+        if not user_input['is_human'] or worktree.is_background_turn_trigger(request_id=request_id, session_id=root_sid):
+            return None
+        if user_input['text'].strip():
+            if not request_id:
+                identity = hook_protocol.host_turn_identity(event)
+                if identity is None:
+                    # The policy bridge already tracks native prompt turns, including hosts without a turn ID.
+                    turn, _, _ = hook_bridge._turn_payload(self.server, event, 'antigravity', root_sid)
+                    identity = ('tracked', turn['turn_id'])
+                fingerprint = hook_protocol.prompt_fingerprint(user_input['text'])
+                request_id = f'ag-native:{native_id or sid}:{identity[0]}:{identity[1]}:{fingerprint}'
+            goal_ledger.record_user_message(
+                root_sid, user_input['text'], request_id=request_id, source='hook',
+                trigger_distill=True, cwd=event.get('cwd'),
             )
-            if anchor is None:
-                anchor = goal_anchor.consume_high_watermark_prompt(paths.DATA_DIR, sid, path)
-        contexts = [value for value in (anchor, delta) if value and value['system_message']]
-        if contexts:
-            # Antigravity's protobuf scrubber panics on systemMessage.metadata.
-            message = '\n\n'.join(value['system_message'] for value in contexts)
-            return {'injectSteps': [{'systemMessage': {'systemMessage': message}}]}
-        return {}
+        path = antigravity_sessions.find_transcript(native_id, event.get('transcript_path'))
+        info = antigravity_sessions.context_and_compaction_info(path) if path else {}
+        count = info.get('compaction_count')
+        marker = f"ag:{count}:{info.get('last_compaction_step')}" if count else ''
+        return goal_ledger.consume_single_agent_injection(root_sid, compaction_marker=marker)
 
     def antigravity_decide(self, event):
         """Hook decision for Antigravity Desktop observation, CLI delta injection, and CLI question cards."""

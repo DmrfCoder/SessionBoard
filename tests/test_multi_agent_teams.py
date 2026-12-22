@@ -6,6 +6,7 @@
 """
 import json
 import sqlite3
+from functools import partial
 from contextlib import closing
 from pathlib import Path
 import sys
@@ -26,7 +27,7 @@ import session_hosts
 from read_session import concise_messages
 from tatai import paths
 from tatai.core import board as core_board
-from tatai.core import final_gate, hook_bridge, team_orchestrator, teams
+from tatai.core import final_gate, goal_ledger, hook_bridge, team_orchestrator, teams
 from tatai.core.events import content_stamp
 from tatai.core.transcripts import read_transcript
 from tatai.hosts.antigravity import app as agy_app
@@ -69,7 +70,8 @@ class OralAcceptanceQueryTests(unittest.TestCase):
             with self.subTest(request=request):
                 self.assertFalse(teams.is_acceptance_query(request))
         request = '耗时必须在30秒以内，就按这套方案落地嘛'
-        self.assertEqual(teams.extract_user_acceptance_items(request), [request])
+        self.assertTrue(teams.has_execution_mandate(request))
+        self.assertEqual(teams.extract_user_acceptance_items(request), [])
 
     def test_oral_and_bare_commands_use_the_same_execution_boundary(self):
         for request in (
@@ -488,6 +490,11 @@ class MultiAgentTeamsTests(unittest.TestCase):
         self.workspace.mkdir(parents=True)
         # Existing orchestration tests exercise fake workers without making real model calls.
         self.patches = [
+            # Exercise the real catch-up and gate using a local response with no new goals.
+            patch.object(goal_ledger, 'catch_up_sync', wraps=partial(
+                goal_ledger.catch_up_sync,
+                distiller=lambda _: {'north_stars': [], 'constraints': [], 'subtasks': []},
+            )),
             patch.object(final_gate, 'evaluate', return_value={
                 'verdict': 'PASS', 'summary': '测试替身裁决', 'hard_issues': [], 'item_updates': [],
             }),
@@ -2061,45 +2068,24 @@ class MultiAgentTeamsTests(unittest.TestCase):
                 self.assertNotIn('咨询直答，常规直派', prompt)
                 self.assertNotIn('正常推进直派执行', prompt)
 
-    def test_acceptance_extraction_and_untrusted_coordinator_updates(self):
+    def test_untrusted_coordinator_directives_do_not_write_goals(self):
         sid = 'acceptance'
         cfg = teams.daily_dev_preset()
-        user_items = teams.extract_user_acceptance_items('请实施并验收。\n1. 耗时必须在30秒以内。\n- 必须覆盖三个案例。')
-        self.assertEqual(user_items, ['耗时必须在30秒以内。', '必须覆盖三个案例。'])
-        for query in ('OK！', '回测过没？', '真机实测覆盖多少？', '是否已经跑完全部回测？',
-                      '1. 请问现在回测到哪一步？\n2. 耗时是多少？'):
-            self.assertEqual(teams.extract_user_acceptance_items(query), [], query)
-        teams.upsert_acceptance_items(sid, user_items)
+        raw_text = '请实施并验收。\n1. 耗时必须在30秒以内。\n- 必须覆盖三个案例。'
+        goal_ledger.record_user_message(sid, raw_text, data_dir=self.data)
+        item = goal_ledger.add_item(sid, 'north_star', '耗时必须在30秒以内。', data_dir=self.data)
         reply = ('交付草稿<tower-acceptance><item>耗时必须在30秒以内</item>'
                  '<item>打包必须通过签名校验</item></tower-acceptance>')
         self.assertEqual(teams.clean_display_reply(reply), '交付草稿')
-        self.assertEqual(teams.parse_acceptance_directives('<tower-acceptance>\n- 新项\n</tower-acceptance>'), ['新项'])
-        teams.upsert_acceptance_items(sid, teams.parse_acceptance_directives(reply), source='lead', updated_by='lead')
-        teams.upsert_acceptance_items(
-            sid, [{'text': user_items[0], 'status': 'passed', 'required': False}], source='lead', updated_by='lead',
-        )
-        first, _, last = teams.list_acceptance_items(sid)
-        self.assertEqual((first['source'], first['required'], first['status']), ('user', True, 'pending'))
-        self.assertEqual(last['source'], 'lead')
+        view = goal_ledger.get_session_ledger(sid, data_dir=self.data)
+        self.assertEqual([(row['item_key'], row['status']) for row in view['items']], [(item['item_key'], 'pending')])
+        self.assertEqual([row['text'] for row in view['pending_messages']], [raw_text])
         prompt, _ = teams.build_worker_prompt_with_delta(
             sid, cfg, cfg['roles'][0], '继续', user_goal='保留目标', is_coordinator=True,
         )
-        self.assertLess(prompt.index('保留目标'), prompt.index('外部持久任务验收清单'))
-        self.assertIn(first['item_key'], prompt)
-        teams.waive_acceptance_item(sid, first['item_key'], '显式豁免')
-        teams.apply_gate_acceptance_updates(sid, [
-            {'item_key': first['item_key'], 'status': 'failed', 'evidence': '回测超时'},
-            {'item_key': last['item_key'], 'status': 'passed', 'evidence': ''},
-        ])
-        first, _, last = teams.list_acceptance_items(sid)
-        self.assertEqual((first['status'], first['evidence'], last['status']), ('waived', '显式豁免', 'pending'))
-        stale = [first]
-        teams.reopen_acceptance_item(sid, first['item_key'])
-        teams.apply_gate_acceptance_updates(sid, [
-            {'item_key': first['item_key'], 'status': 'passed', 'evidence': '回测 28 秒'},
-        ], snapshot=stale)
-        self.assertEqual(teams.list_acceptance_items(sid)[0]['status'], 'pending')
-        self.assertTrue(teams.delete_acceptance_item(sid, first['item_key']))
+        self.assertIn('会话目标账本', prompt)
+        self.assertIn(raw_text, prompt)
+        self.assertNotIn('打包必须通过签名校验', prompt)
 
     def test_cold_gate_pass_rework_fuse_and_error(self):
         for index, (limit, verdicts, expected, do_repair) in enumerate((
@@ -2110,7 +2096,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
             (2, ['REJECT', 'REJECT', 'REJECT'], ['REJECT', 'REJECT', 'FUSE_WARNING'], True),
             # A second rejection with no new receipt triggers the stagnation guard.
             (2, ['REJECT', 'REJECT'], ['REJECT', 'FUSE_WARNING'], False),
-            (2, ['ERROR'], ['ERROR'], True),
+            (0, ['ERROR'], ['FUSE_WARNING'], False),
         )):
             with self.subTest(expected=expected):
                 sid = f'gate-{index}'
@@ -2120,6 +2106,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
                 self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity',
                                             'cwd': str(self.workspace), 'status': 'completed'}
                 teams.enable_team_session(sid, cfg)
+                teams.upsert_acceptance_items(sid, ['耗时必须在30秒以内。'])
                 calls = []
                 issued = []
 
@@ -2161,20 +2148,23 @@ class MultiAgentTeamsTests(unittest.TestCase):
                         }] if reject else [],
                         'item_updates': [{
                             'item_key': key, 'status': 'failed' if reject else 'passed',
-                            'evidence': '需要补测' if reject else '实测 28 秒',
+                            'evidence': '需要补测' if reject else f"回执 #{kwargs['receipts'][-1]['seq']} 实测 28 秒",
                         }],
                     }
 
                 with patch.object(final_gate, 'evaluate', side_effect=audit):
                     team_orchestrator.start_team_turn(
-                        self.board, sid, prompt='耗时必须在30秒以内。', worker_executor=worker,
+                        self.board, sid, prompt='请按实测回执结单，耗时必须在30秒以内。', worker_executor=worker,
                     )
                     self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
                 pub = teams.public_session_info(sid)
-                self.assertEqual(pub['status'], 'idle', pub)
+                fused = expected[-1] == 'FUSE_WARNING'
+                self.assertEqual(pub['status'], 'paused_checkpoint' if fused else 'idle', pub['last_error'])
+                if fused:
+                    self.assertEqual(pub['checkpoint']['kind'], 'goal_verification_blocked')
                 self.assertIsNone(pub['phase_label'])
                 self.assertEqual(pub['final_gate_state']['gate_verdict'], expected[-1])
-                check_status = {'PASS': 'passed', 'FUSE_WARNING': 'failed', 'ERROR': 'pending'}[expected[-1]]
+                check_status = 'pending' if verdicts[-1] == 'ERROR' else 'failed' if fused else 'passed'
                 self.assertEqual(pub['acceptance_items'][0]['status'], check_status)
                 messages = team_orchestrator.read_team_transcript(self.board, sid)['messages']
                 gates = [m['team_meta'] for m in messages if m.get('team_meta', {}).get('kind') == 'gate']
@@ -2184,9 +2174,9 @@ class MultiAgentTeamsTests(unittest.TestCase):
                 self.assertEqual(pub['budget_hop_count'], rejections * (2 if do_repair else 1))
                 self.assertEqual([gate['round'] for gate in gates], list(range(1, len(expected) + 1)))
                 self.assertTrue(all(gate['max_rejections'] == limit for gate in gates))
-                self.assertEqual(drafts, issued[-1:])
-                if expected[-1] == 'FUSE_WARNING':
-                    self.assertIn('待人工裁决', self.board.sessions[sid]['last_error'])
+                self.assertEqual(drafts, [] if fused else issued[-1:])
+                if verdicts[-1] == 'ERROR':
+                    self.assertIn('测试超时', gates[-1]['hard_issues'][0]['reason'])
 
     def test_fact_only_turn_does_not_retry_existing_acceptance_checks(self):
         sid = 'gate-fact-only'
@@ -2437,7 +2427,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
         def worker(role, prompt, instruction):
             if role['id'] != 'lead':
                 return (f"{role['id']} 原始回执：{instruction}", None)
-            return ('已完成验证，汇总结单。', None)
+            return ('已整理验证回执，待核销总目标。', None)
 
         for count in (2, 7):
             with self.subTest(count=count):
@@ -2450,7 +2440,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
                 teams.append_ledger_entry(sid, 'role_reply', '这是主控说明', role_id='lead')
                 teams.upsert_acceptance_items(sid, ['必须完成交互和全链路验证'])
                 with patch.object(final_gate, 'evaluate', return_value={
-                    'verdict': 'ERROR', 'error': '测试审查宿主',
+                    'verdict': 'PASS', 'summary': '回执已审查', 'hard_issues': [], 'item_updates': [],
                 }) as evaluate:
                     for n in range(count):
                         mention = 'ops' if n % 2 else 'qa'
@@ -2465,6 +2455,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
                     team_orchestrator.start_team_turn(self.board, sid, prompt='请按已有回执结单', worker_executor=worker)
                     self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
                     evaluate.assert_called_once()
+                    self.assertEqual(evaluate.call_args.args[0]['gate_tier'], 'full')
                     receipts = evaluate.call_args.kwargs['receipts']
                 expected = [
                     ('ops' if n % 2 else 'qa', f'执行第 {n} 组') for n in range(max(0, count - 6), count)

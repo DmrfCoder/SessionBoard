@@ -13,7 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import session_hosts
 from tatai import paths
-from tatai.core import board, teams
+from tatai.core import board, goal_ledger, teams
 from tatai.remote import routes as remote_routes
 from tatai.remote.share_store import ShareScope
 from tatai.web import auth, routes
@@ -187,12 +187,23 @@ class SessionSlimAPITest(unittest.TestCase):
             'questions': [{'id': 'q1', 'question': '继续验证么？', 'options': [{'label': '继续'}]}],
         })
 
-        with patch.object(teams, 'list_acceptance_items', wraps=teams.list_acceptance_items) as acceptance:
+        with patch.object(goal_ledger, 'list_public_ledger_summaries',
+                          wraps=goal_ledger.list_public_ledger_summaries) as summaries, \
+             patch.object(goal_ledger, 'serialize_public_ledger',
+                          wraps=goal_ledger.serialize_public_ledger) as serialize:
             slim, slim_size = self.list_rows()
+            self.assertEqual(summaries.call_count, 1)
+            self.assertIn(ROOT_SID, summaries.call_args.args[0])
             explicit_slim, _ = self.list_rows('?detail=slim')
-            acceptance.assert_not_called()
+            serialize.assert_not_called()
             full, full_size = self.list_rows('?detail=full')
-            acceptance.assert_called_once_with(ROOT_SID, data_dir=None)
+            self.assertIn(ROOT_SID, [call.args[0] for call in serialize.call_args_list])
+
+        self.assertIs(slim[ROOT_SID]['goal_ledger']['slim'], True)
+        self.assertNotIn('items', slim[ROOT_SID]['goal_ledger'])
+        self.assertEqual(slim[ROOT_SID]['goal_ledger']['counts']['north_star_open'], 1)
+        self.assertEqual(full[ROOT_SID]['goal_ledger']['items'][0]['text'], '验收条件' * 80)
+        self.assertNotIn('goal_ledger', slim[LEDGER_SID])
 
         slim_team = slim[ROOT_SID]['team']
         full_team = full[ROOT_SID]['team']
@@ -210,17 +221,17 @@ class SessionSlimAPITest(unittest.TestCase):
         self.assertNotIn('slim', full_team)
         self.assertEqual(slim_team['final_gate_state'], gate_state)
         self.assertIn('summary', full_team['final_gate_state'])
-        for key in ('final_gate', 'research_route', 'acceptance_items'):
+        for key in ('final_gate', 'research_route', 'acceptance_items', 'goal_ledger'):
             self.assertNotIn(key, slim_team)
             self.assertIn(key, full_team)
-        for key in full_team.keys() - {'roles', 'final_gate_state', 'final_gate', 'research_route', 'acceptance_items'}:
+        for key in full_team.keys() - {'roles', 'final_gate_state', 'final_gate', 'research_route', 'acceptance_items', 'goal_ledger'}:
             self.assertEqual(slim_team[key], full_team[key], key)
         self.assertEqual({key: slim[ROOT_SID][key] for key in metrics}, metrics)
         self.assertEqual(slim[ROOT_SID]['context_source_role'], 'coordinator')
         self.assertEqual(slim[ROOT_SID]['awaiting_ticket'], ticket['id'])
         self.assertTrue(slim[ROOT_SID]['pending_questions'])
-        self.assertEqual({k: v for k, v in slim[ROOT_SID].items() if k != 'team'},
-                         {k: v for k, v in full[ROOT_SID].items() if k != 'team'})
+        self.assertEqual({k: v for k, v in slim[ROOT_SID].items() if k not in {'team', 'goal_ledger'}},
+                         {k: v for k, v in full[ROOT_SID].items() if k not in {'team', 'goal_ledger'}})
         self.assertIs(slim[HISTORY_SID]['has_team_resume_config'], True)
         self.assertNotIn('team_resume_config', slim[HISTORY_SID])
         self.assertIs(full[HISTORY_SID]['has_team_resume_config'], True)

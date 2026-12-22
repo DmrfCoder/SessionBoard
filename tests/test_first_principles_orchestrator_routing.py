@@ -489,7 +489,7 @@ class GateReceiptAndGoalBoundaryTests(_IsolatedRoutingTestCase):
             'changed_files': [],
         })
 
-    def test_audit_closing_reply_passes_goal_origin_prior_closed_seq_and_gate_flags(self):
+    def test_audit_closing_reply_uses_current_goal_ledger_and_gate_flags(self):
         self._init_git_repo()
         root_sid = 'superseded-boundary-root'
         cfg = teams.validate_team_config(teams.tiered_dev_preset())
@@ -501,11 +501,11 @@ class GateReceiptAndGoalBoundaryTests(_IsolatedRoutingTestCase):
 
         # Goal 1 closed with PASS gate
         teams.append_ledger_entry(root_sid, 'user', '实现旧目标 A')
-        closed_gate_seq = teams.append_ledger_entry(
+        teams.append_ledger_entry(
             root_sid, 'gate', '终验门禁通过', meta={'gate_verdict': 'PASS', 'summary': 'A 完成'},
         )
         # Goal 2 (substantive) followed by short-approval turn ("没问题")
-        goal2_seq = teams.append_ledger_entry(root_sid, 'user', '请在本机部署新目标 B')
+        teams.append_ledger_entry(root_sid, 'user', '请在本机部署新目标 B')
         teams.append_ledger_entry(
             root_sid, 'role_reply', '等待确认。', role_id='3-1', meta={'is_coordinator': True},
         )
@@ -564,8 +564,8 @@ class GateReceiptAndGoalBoundaryTests(_IsolatedRoutingTestCase):
         self.assertEqual(len(filter_calls), 2)
         for call_info in filter_calls:
             self.assertFalse(call_info['substantive_new_goal'])
-            self.assertEqual(call_info['goal_origin_seq'], goal2_seq)
-            self.assertEqual(call_info['prior_goal_closed_seq'], closed_gate_seq)
+            self.assertEqual(call_info['goal_origin_seq'], 0)
+            self.assertEqual(call_info['prior_goal_closed_seq'], 0)
         mock_plan.assert_any_call('没问题')
         mock_heavy.assert_any_call(
             turn_user_prompt='没问题',
@@ -611,8 +611,8 @@ class GateReceiptAndGoalBoundaryTests(_IsolatedRoutingTestCase):
             pure_query=True,
         )
 
-    def test_short_approval_after_planning_turn_isolates_old_closed_deployment_items_end_to_end(self):
-        """Real cross-slice e2e check (61a08913 pattern): old deploy item -> PASS -> planning turn -> '没问题'."""
+    def test_short_approval_preserves_earlier_unverified_deployment_goal_end_to_end(self):
+        """A stage PASS and subsequent plan cannot retire a pending deployment goal."""
         self._init_git_repo()
         root_sid = 'e2e-61a08913-pattern'
         cfg = teams.validate_team_config(teams.tiered_dev_preset())
@@ -631,9 +631,9 @@ class GateReceiptAndGoalBoundaryTests(_IsolatedRoutingTestCase):
         t2_seq = teams.append_ledger_entry(root_sid, 'user', '自动合回机制卡点太多，帮我复盘原因并制定简化方案')
         teams.append_ledger_entry(root_sid, 'role_reply', '建议改为单写者集成队列方案。', role_id='2-2', meta={'is_coordinator': True})
 
-        # Turn 3: short approval '没问题' -> must isolate Turn 1's old deploy item!
+        # Turn 3: approve implementation while retaining the earlier deployment goal.
         t3_seq = teams.append_ledger_entry(root_sid, 'user', '没问题')
-        teams.upsert_acceptance_items(root_sid, ['实现单写者集成队列并通过回归'], source='lead', turn_start_seq=t3_seq)
+        teams.upsert_acceptance_items(root_sid, ['实现单写者集成队列并通过回归'], source='user', turn_start_seq=t3_seq)
         teams.append_ledger_entry(
             root_sid, 'role_reply', '已完成实现，Ran 5 tests OK。', role_id='2-1',
             meta={'action_mode': 'code', 'permission_mode': 'write', 'changed_files': ['queue.py'],
@@ -655,7 +655,7 @@ class GateReceiptAndGoalBoundaryTests(_IsolatedRoutingTestCase):
         with patch.object(final_gate, 'evaluate', side_effect=fake_eval):
             audit = team_orchestrator._audit_closing_reply(
                 self.board, root_sid, cfg, roles['3-1'],
-                {'clean_reply': '单写者集成队列已完成并通过审查与测试。', 'changed_files': [], 'reply_meta': {'host': 'antigravity'}},
+                {'clean_reply': '本阶段单写者集成队列通过审查和测试。部署仍待验收。', 'changed_files': [], 'reply_meta': {'host': 'antigravity'}},
                 teams.normalize_final_gate(cfg['final_gate']), str(self.workspace),
                 user_goal='自动合回机制卡点太多，帮我复盘原因并制定简化方案', turn_user_text='没问题',
                 turn_start_seq=t3_seq, initial_workspace={}, round_number=1, stop_event=Event(),
@@ -664,7 +664,7 @@ class GateReceiptAndGoalBoundaryTests(_IsolatedRoutingTestCase):
         self.assertEqual(audit['gate_verdict'], 'PASS')
         item_texts = [it['text'] for it in seen_items]
         self.assertIn('实现单写者集成队列并通过回归', item_texts)
-        self.assertNotIn('拉取线上分支合并并部署', item_texts)
+        self.assertIn('拉取线上分支合并并部署', item_texts)
         # Also verify end-to-end receipt metadata reached final_gate.evaluate!
         self.assertEqual(seen_receipts[0].get('model'), 'gpt-6.2-sol')
         self.assertEqual(seen_receipts[0].get('effort'), 'high')

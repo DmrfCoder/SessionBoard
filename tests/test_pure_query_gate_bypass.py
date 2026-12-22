@@ -240,7 +240,7 @@ class PureQueryGateBypassTests(unittest.TestCase):
         self.assertEqual(final_gate.explain_gate_mode(self.cfg, ctx), ('skip', 'consultation_or_no_task'))
         self.assertEqual(
             final_gate.explain_gate_mode(self.cfg, {**ctx, 'explicit_closing_request': True}),
-            ('light', 'task_delivery'),
+            ('full', 'north_star_closeout'),
         )
         self.assertEqual(
             final_gate.explain_gate_mode(self.cfg, {**ctx, 'executed_roles': ['ops']}),

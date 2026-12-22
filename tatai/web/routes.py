@@ -42,7 +42,8 @@ from read_session import concise_messages, session_metadata
 import session_hosts
 
 from tatai import identity, paths, storage
-from tatai.core import archive_bridge, hook_protocol, runtime_updater, schedule_store, worktree_integrator
+from tatai.storage.wal_keeper import db_and_wal_signature
+from tatai.core import archive_bridge, goal_ledger, hook_protocol, runtime_updater, schedule_store, worktree_integrator
 from tatai.core.approvals.policy import HOST as TIER_HOST, TURBO as TIER_TURBO
 from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
@@ -70,7 +71,7 @@ from tatai.web.auth import (
     DEFAULT_BOOTSTRAP_TTL, bootstrap_error_html, is_mermaid_frame_path, is_preview_frame_path,
     is_visual_sandbox_path, validate_next_path,
 )
-from tatai.web.handlers import workflow, worktree
+from tatai.web.handlers import goals, workflow, worktree
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.handlers.capability_sync import CAPABILITY_GET_ROUTES, CAPABILITY_POST_ROUTES, CAPABILITY_PUT_ROUTES
 from tatai.web.handlers.schedules import ScheduleHandlers
@@ -115,6 +116,7 @@ PIN_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 TITLE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/title$')
 TOPIC_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/topic$')
 TEAM_SESSION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/team$')
+GOALS_SESSION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/goals$')
 INTERRUPT_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/interrupt$')
 CONFIRMATION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation$')
 CONFIRMATION_RESOLVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation/resolve$')
@@ -701,6 +703,8 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             source_rows = dict(server.sessions.items())
             pending_cli = set(_board_dict(board_state, 'pending_cli_followups'))
             post_deploy = set(worktree._main_deploy_state(server)[1])
+    summary_fn = getattr(goal_ledger, "list_public_ledger_summaries", None)
+    goal_summaries = summary_fn(list(source_rows)) if callable(summary_fn) else {}
     session_view = SimpleNamespace(followups=followups, sessions=source_rows)
     hidden_deploys = worktree.hidden_deploy_session_ids(
         server, records=deployments, integrator_children=children, launches=launches,
@@ -808,7 +812,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                  claude_transcripts.get(sid) if provider == 'claude' else None),
                 rollout_paths.get(sid) if provider == 'codex' else None,
                 host_stamp, entry, team_ledger_stamps.get(sid) if team_ledger_stamps is not None else None,
-                meta, is_team, has_history, worker_key,
+                meta, is_team, has_history, worker_key, goal_summaries.get(sid),
             )
 
     dirty = []
@@ -1041,6 +1045,10 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                                    slim=slim_list)
     for task in summaries:
         sid = task['session_id']
+        if sid in goal_summaries:
+            task['goal_ledger'] = goal_summaries[sid] if slim else goal_ledger.serialize_public_ledger(sid)
+        else:
+            task.pop('goal_ledger', None)
         if task.get('worktree_conflict_running'):
             task['supports_mid_turn_followup'] = False
         task['unread'] = worktree.business_session_unread(
@@ -1281,7 +1289,8 @@ def _session_list_inputs(server, include_known_computers):
     # metadata and runtime controls that may change without changing a transcript.
     fingerprint = sha256(repr((
         signature, memory_stamp, cli_continuations.all_continuations(), questions, readonly,
-        generation[0], generation[-2:], project_roots, agy_bridge_ready, payload,
+        generation[0], generation[-2:], db_and_wal_signature(paths.DATA_DIR / "goal-ledger.sqlite3"),
+        project_roots, agy_bridge_ready, payload,
     )).encode('utf-8', errors='backslashreplace')).digest()
     return (fingerprint, readonly, project_roots, payload, not expired_questions, agy_bridge_ready,
             memory_stamp, generation, questions[-1])
@@ -2146,7 +2155,8 @@ def get_messages(self, path, match):
         questions = _session_questions(self, session_id) or {}
         if questions.get('pending'):
             data = dict(data, pending_questions=questions['pending'])
-    self.send_json(200, dict(data, stamp=stamp, followup=followup, queued_messages=queued, outbox=outbox))
+    self.send_json(200, dict(data, stamp=stamp, followup=followup, queued_messages=queued, outbox=outbox,
+                                  goal_ledger=goal_ledger.serialize_public_ledger(session_id)))
 
 
 def get_transcript_image(self, path, match):
@@ -3048,6 +3058,7 @@ GET_ROUTES = [
     (lambda path: APPROVAL_TICKET_PATH_RE.fullmatch(path), get_approval_detail),
     (lambda path: path == '/api/sessions', get_sessions),
     (lambda path: path == '/api/sessions/search', get_session_search),
+    (lambda path: GOALS_SESSION_PATH_RE.fullmatch(path), goals.get_session_goals),
     (lambda path: TEAM_SESSION_PATH_RE.fullmatch(path), get_session_team),
     (lambda path: path == '/api/events', get_events),
     (lambda path: path == '/api/models', get_models),
@@ -3133,6 +3144,7 @@ POST_ROUTES = [
     (lambda path: PIN_PATH_RE.fullmatch(path), post_pin),
     (lambda path: TITLE_PATH_RE.fullmatch(path), post_title),
     (lambda path: TOPIC_PATH_RE.fullmatch(path), post_session_topic),
+    (lambda path: GOALS_SESSION_PATH_RE.fullmatch(path), goals.post_session_goals),
     (lambda path: TEAM_SESSION_PATH_RE.fullmatch(path), post_session_team),
     (lambda path: path == '/api/remote/pairing', post_remote_pairing),
     (lambda path: path == '/api/remote/pairing/cancel', post_remote_pairing_cancel),

@@ -569,7 +569,13 @@ class ClaudeHandlers:
     def handle_claude_hook(self):
         try:
             import claude_hook_dispatch
-            event = claude_hook_dispatch.normalize(self.read_plugin_json())
+            raw = self.read_plugin_json()
+            event = claude_hook_dispatch.normalize(raw)
+            if event['hook_event_name'] == 'UserPromptSubmit':
+                for key in ('request_id', 'client_request_id', 'dispatch_request_id', 'input_kind', 'source',
+                            'ephemeral', 'temporary', 'board_async_rewake', 'isolated_background'):
+                    if key in raw:
+                        event[key] = raw[key]
             validate_hook_runner_claims(self.server, 'claude', event)
             if event.get('subagent'):
                 root_sid, is_child = event['session_id'], False
@@ -690,24 +696,21 @@ class ClaudeHandlers:
             stops.pop(root_sid, None)
         if name == 'UserPromptSubmit':
             waits.drop_session(root_sid, {'standby', 'rewake', 'question', 'permission'})
+            output = None
             if not cli_runner and not event['injected_prompt']:
+                from board_hook_dispatch import append_goal_ledger_context
+
                 delta = cli_continuations.consume_unsynced_for_app(root_sid)
                 if not delta:
                     from tatai.core import teams
                     delta = teams.consume_worker_delta_for_desktop_hook(root_sid)
                 if delta:
-                    return (
-                        {
-                            'hookSpecificOutput': {
-                                'hookEventName': 'UserPromptSubmit',
-                                'additionalContext': delta['system_message'],
-                            }
-                        },
-                        None,
-                        False,
-                        None,
-                    )
-            return none
+                    output = {'hookSpecificOutput': {
+                        'hookEventName': 'UserPromptSubmit',
+                        'additionalContext': delta['system_message'],
+                    }}
+                output = append_goal_ledger_context(self.server, event, root_sid, output)
+            return output, None, False, None
         if name in {'SessionStart', 'Stop', 'StopFailure', 'SessionEnd'}:
             waits.drop_session(root_sid, {'standby', 'rewake', 'question', 'permission'})
             return none

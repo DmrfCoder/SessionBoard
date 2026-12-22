@@ -247,9 +247,12 @@ class TeamStickyMentionTests(TeamTurnSandbox, unittest.TestCase):
 
             with (self.subTest(kind=kind),
                   patch.object(teams, 'parse_user_mention', wraps=teams.parse_user_mention) as parse,
+                  patch.object(orchestrator, '_record_team_goal_message') as record_goal,
                   patch.object(teams, 'parse_prompt_role_assignments', wraps=teams.parse_prompt_role_assignments) as assignments,
                   patch.object(orchestrator, '_run_dynamic_flow', side_effect=check_routing) as flow):
                 replies = self.run_turn(f'处理回执后让 @{mention} 继续核查。', ['2-2'], initial_role='2-2', **options)
+                parse.assert_not_called()
+                record_goal.assert_not_called()
                 self.assertEqual(assignments.call_count, int(kind == 'schedule_new'))
                 self.assertFalse(flow.call_args.kwargs['direct_mention'])
                 self.assertFalse(replies[-1]['meta']['is_intermediate'])

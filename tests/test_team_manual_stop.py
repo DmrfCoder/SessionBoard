@@ -186,6 +186,7 @@ class TeamManualStopTests(unittest.TestCase):
         lead.update(host='codex', harness='app', model='gpt-5')
         teams.update_team_session_config(SID, self.cfg)
         teams.bind_worker_session(SID, 'lead', WORKER_SID, 'codex', WORKER_SID, app_model='gpt-5')
+        self.board.sessions[WORKER_SID] = {'provider': 'codex', 'native_session_id': WORKER_SID, 'status': 'completed'}
         with (
             patch.object(orchestrator, 'check_native_harness_ready', return_value=(True, '', {})),
             patch.object(orchestrator, '_launch_or_resume_codex_worker', return_value=(WORKER_SID, 0, 'app')) as launch,

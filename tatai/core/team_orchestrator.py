@@ -42,7 +42,7 @@ import project_groups
 import session_hosts
 
 from tatai import identity, paths
-from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anchor, hook_bridge, probe_wait, proposal_review, review_guard, schedule_store, step_state_sensor, team_policy, teams
+from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anchor, goal_ledger, hook_bridge, probe_wait, proposal_review, review_guard, schedule_store, step_state_sensor, team_policy, teams
 from tatai.core.convergence_guard import (
     ConvergenceTracker as _ConvergenceTracker,
     _BENIGN_FAILURE_PHRASE_RE,
@@ -429,7 +429,32 @@ def team_mid_turn_capability(
         ))
 
 
-def _record_mid_turn_followup(board, root_sid, spec):
+def _team_goal_cwd(board, root_sid):
+    cwd = (board.sessions.get(root_sid) or {}).get('cwd') or ''
+    from tatai.web.handlers.worktree import bound_worktree
+
+    checkout = bound_worktree(board, root_sid)
+    if checkout and checkout['managed_by_tower']:
+        cwd = checkout['worktree_path']
+    return cwd
+
+
+def _record_team_goal_message(board, root_sid, text, request_id, cfg, *, turn_entry_seq=None, cwd=None):
+    if not text:
+        return
+    _, stripped_prompt = teams.parse_user_mention(editable_prompt(text), teams.active_roles(cfg))
+    if cwd is None:
+        cwd = _team_goal_cwd(board, root_sid)
+    last_coord_excerpt = teams.latest_visible_role_reply_text(
+        root_sid, before_seq=turn_entry_seq,
+    )[-2400:]
+    goal_ledger.record_user_message(
+        root_sid, stripped_prompt, request_id=request_id, source='team',
+        assistant_context=last_coord_excerpt, trigger_distill=True, team_cfg=cfg, cwd=cwd,
+    )
+
+
+def _record_mid_turn_followup(board, root_sid, spec, cfg, *, cwd):
     request_id = spec['request_id']
     text = spec.get('clean_prompt', spec.get('prompt')) or '（查看图片）'
     image_ids = list(spec.get('image_ids') or [])
@@ -439,7 +464,11 @@ def _record_mid_turn_followup(board, root_sid, spec):
         meta['image_ids'] = image_ids
     if quote:
         meta['quote'] = quote
-    teams.append_ledger_entry(root_sid, 'user', text, meta=meta)
+    turn_entry_seq = teams.append_ledger_entry(root_sid, 'user', text, meta=meta)
+    _record_team_goal_message(
+        board, root_sid, spec.get('intent_text') or spec.get('clean_prompt') or spec.get('prompt'),
+        request_id, cfg, turn_entry_seq=turn_entry_seq, cwd=cwd,
+    )
     followup_outbox.upsert(request_id, root_sid, 'team', text, image_ids=image_ids, quote=quote, state='delivered')
     followup_outbox.reconcile(root_sid, [{'role': 'user', 'request_id': request_id}])
     board.record_followup_request(root_sid, request_id)
@@ -480,16 +509,20 @@ def send_team_mid_turn_followup(board, root_session_id, spec, *, inject=None):
         from tatai.hosts.antigravity.app import antigravity_mid_turn_bridge_ready
         agy_mode = get_antigravity_transport_mode()
         bridge_ready = antigravity_mid_turn_bridge_ready(board)
+    goal_cwd = _team_goal_cwd(board, root_session_id)
     with board.lock, ctx.lock:
         if request_id in ctx.delivered:
             return dict(ctx.delivered[request_id])
-        state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
+        info = teams.get_team_session(root_session_id)
+        if not info:
+            raise MidTurnUnsupportedError(_MID_TURN_UNSUPPORTED)
+        state = info['state']
         mode = _mid_turn_mode(board, ctx, state, antigravity_mode=agy_mode, antigravity_bridge_ready=bridge_ready)
         if not mode:
             raise MidTurnUnsupportedError(_MID_TURN_UNSUPPORTED)
         result = {'ok': True, 'mid_turn': True, 'mode': mode, 'request_id': request_id}
         if mode == 'wake_coordinator':
-            _record_mid_turn_followup(board, root_session_id, spec)
+            _record_mid_turn_followup(board, root_session_id, spec, info['config'], cwd=goal_cwd)
             ctx.delivered[request_id] = result
             ctx.mid_turn_inbox.append(dict(spec))
             ctx.wakeup_event.set()
@@ -509,7 +542,7 @@ def send_team_mid_turn_followup(board, root_session_id, spec, *, inject=None):
                 raise RuntimeError('主控宿主未确认收到追问')
             baseline = len(messages)
             with board.lock, ctx.lock:
-                _record_mid_turn_followup(board, root_session_id, spec)
+                _record_mid_turn_followup(board, root_session_id, spec, info['config'], cwd=goal_cwd)
                 ctx.delivered[request_id] = result
         finally:
             with guard.lock:
@@ -1791,6 +1824,43 @@ def _capture_verified_repo_snapshot(cwd) -> dict | None:
         'tree_sha': tree_sha,
         'dirty_hashes': dirty_hashes,
     }
+
+
+def _goal_tree_fingerprint(cwd, current_head):
+    snapshot = _capture_verified_repo_snapshot(cwd) if current_head else None
+    if snapshot is None:
+        # A dirty checkout whose files cannot be hashed must not inherit the
+        # committed tree's proof.
+        if current_head:
+            status = _run_readonly_git(cwd, ['status', '--porcelain', '--untracked-files=all'])
+            if status is None or status.returncode or status.stdout:
+                return ''
+        return _git_tree_sha(cwd) or current_head or ''
+    return _verified_snapshot_fingerprint(snapshot)
+
+
+def _verified_snapshot_fingerprint(snapshot):
+    tree_sha = snapshot['tree_sha']
+    if snapshot['dirty_hashes']:
+        dirty = json.dumps(snapshot['dirty_hashes'], sort_keys=True, separators=(',', ':'))
+        return f'{tree_sha}:{hashlib.sha256(dirty.encode()).hexdigest()}'
+    return tree_sha
+
+
+_UNMET_GOAL_STATUSES = {'pending', 'stale', 'failed'}
+_GOAL_CATCHUP_CHECKPOINT = 'goal_ledger_catchup_failed'
+_GOAL_DRIFT_REMINDER = (
+    '【目标自检】先核对目标账本里的未达标总目标，优先补齐缺口。\n'
+    '长耗时批跑前，先用小样本做一次冒烟验证。'
+)
+
+
+def _observe_goal_progress(root_sid, ledger, before_passed):
+    stars = teams.filter_active_turn_acceptance_items(ledger['items'])
+    after_passed = sum(item['status'] == 'passed' for item in stars)
+    if any(item['status'] in _UNMET_GOAL_STATUSES for item in stars):
+        return goal_ledger.bump_north_star_progress(root_sid, progressed=after_passed > before_passed)
+    return ledger['north_star_progress_turns']
 
 
 def _repo_matches_verified_snapshot(cwd, snapshot) -> bool:
@@ -6485,7 +6555,9 @@ def _execute_role_attempt(
             pre_wtask.get('last_turn_tokens'),
         )
     original = state.get('last_user_prompt') or ''
-    _, mentioned_prompt = teams.parse_user_mention(original, teams.active_roles(team_cfg))
+    mentioned_prompt = original
+    if not state.get('turn_internal_input'):
+        _, mentioned_prompt = teams.parse_user_mention(original, teams.active_roles(team_cfg))
 
     # A reused Antigravity CLI session stays on CLI even when the role selects App.
     reusing_antigravity_cli = (
@@ -6529,6 +6601,12 @@ def _execute_role_attempt(
         review_prompt_kw['allow_escalation'] = effective_allow_escalation
     if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'design_confirm_mode'):
         review_prompt_kw['design_confirm_mode'] = bool(design_confirm_mode)
+    if is_coordinator and _accepts_kwarg(teams.build_worker_prompt_with_delta, 'latest_user_instruction'):
+        if human_dispatch is not None:
+            latest_user_instruction = human_dispatch.get('intent_text') or human_dispatch.get('clean_prompt')
+        else:
+            latest_user_instruction = mentioned_prompt
+        review_prompt_kw['latest_user_instruction'] = latest_user_instruction
     if state.get('post_stop_turn') and (is_coordinator or direct_user_target or step_index == 1):
         review_prompt_kw['manual_stop_notice'] = _MANUAL_STOP_NOTICE
     is_entry = bool(initial_user_step or (step_index == 1 and original and instruction_text in {original, mentioned_prompt}))
@@ -6539,6 +6617,12 @@ def _execute_role_attempt(
             input_kind='human', intent_source='team', quote=human_dispatch.get('quote'),
         )
         dispatch_intent['team_meta']['user_input'] = True
+    passed_before_rotation = None
+    if is_coordinator and session_rotated:
+        rotation_baseline = goal_ledger.get_session_ledger(root_sid)
+        passed_before_rotation = sum(
+            item['kind'] == 'north_star' and item['status'] == 'passed' for item in rotation_baseline['items']
+        )
     full_prompt, _ = teams.build_worker_prompt_with_delta(
         root_sid,
         team_cfg,
@@ -6572,6 +6656,15 @@ def _execute_role_attempt(
     full_prompt = worktree_deploy_prompt(
         full_prompt, checkout, board=board, allow_auto_merge=allow_auto_deploy, allow_auto_deploy=allow_auto_deploy,
     )
+    if is_coordinator:
+        ledger = goal_ledger.get_session_ledger(root_sid)
+        progress = ledger['north_star_progress_turns']
+        if passed_before_rotation is not None:
+            progress = _observe_goal_progress(root_sid, ledger, passed_before_rotation)
+        if progress >= 2 and any(
+            item['kind'] == 'north_star' and item['status'] in _UNMET_GOAL_STATUSES for item in ledger['items']
+        ):
+            full_prompt += '\n\n' + _GOAL_DRIFT_REMINDER
 
     _wait_workspace_accessible(
         board, root_sid, cwd, stop_event, **({'cancel_event': cancel_event} if cancel_event is not None else {}),
@@ -7111,13 +7204,6 @@ def _execute_role_attempt(
                 teams.append_ledger_entry(
                     root_sid, 'spec', spec_text, role_id=role['id'], meta={'turn_start_seq': spec_turn_seq},
                 )
-        teams.upsert_acceptance_items(
-            root_sid,
-            teams.parse_acceptance_directives(reply_without_spec, include_meta=True),
-            source='lead',
-            updated_by='lead',
-            turn_start_seq=state.get('turn_start_seq'),
-        )
     if not is_coordinator:
         delegations = [
             (target, brief, False, *options)
@@ -8527,6 +8613,7 @@ def capture_accepted_tree_snapshot(board, root_sid, cwd, *, note=''):
 def _audit_closing_reply(
     board, root_sid, team_cfg, role, result, gate_cfg, cwd, *, user_goal, turn_user_text,
     turn_start_seq, initial_workspace, round_number, stop_event, turn_start_head=None,
+    confirmed_goal_raw_seq=0, checkpoint_context=None,
 ):
     valid_start_seq = (
         turn_start_seq
@@ -8547,7 +8634,6 @@ def _audit_closing_reply(
     changed_files = list(closing_files)
     prior_gate_anchors = []
     last_executed_seq = 0
-    last_receipt_seq = 0
     last_user_confirmation_seq = 0
 
     def is_coordinator_planning_reply(role_id, meta):
@@ -8599,7 +8685,6 @@ def _audit_closing_reply(
             last_executed_seq = entry['seq']
         receipt_entries.append(entry)
         receipts.append(_gate_receipt(entry, roles.get(entry['role_id'])))
-        last_receipt_seq = max(last_receipt_seq, entry['seq'])
 
     attributed_changed_files = list(dict.fromkeys(changed_files))
     external_files = [
@@ -8607,13 +8692,30 @@ def _audit_closing_reply(
     ]
     local_files = [entry for entry in attributed_changed_files if entry not in external_files]
     workspace = _snapshot_workspace_files(cwd) if local_files else {}
-    teams.auto_waive_discussion_acceptance_items(root_sid)
-    items = teams.list_acceptance_items(root_sid)
     draft = result['clean_reply']
     team_state = (teams.get_team_session(root_sid) or {}).get('state') or {}
     turn_read_only = team_state.get('turn_read_only')
     current_head = _git_head_sha(cwd)
     turn_committed = bool(turn_start_head and current_head and current_head != turn_start_head)
+    current_tree_sha = _goal_tree_fingerprint(cwd, current_head)
+    last_snap = team_state.get('last_verified_snapshot')
+    prior_snap_matches = isinstance(last_snap, dict) and _repo_matches_verified_snapshot(cwd, last_snap)
+    commit_only_closeout = bool(turn_committed and not attributed_changed_files and prior_snap_matches)
+    if commit_only_closeout and current_tree_sha:
+        prior_fingerprint = _verified_snapshot_fingerprint(last_snap)
+        prior_items = goal_ledger.get_session_ledger(root_sid)['items']
+        for item in prior_items:
+            if (item['kind'] == 'north_star' and item['status'] == 'passed'
+                    and item['verified_tree_sha'] == prior_fingerprint
+                    and prior_fingerprint != current_tree_sha):
+                teams.apply_gate_acceptance_updates(
+                    root_sid, [item], snapshot=[item],
+                    verified_tree_sha=current_tree_sha, verified_seq=item['verified_seq'],
+                )
+    if attributed_changed_files or turn_committed or current_tree_sha or current_head:
+        goal_ledger.mark_passed_items_stale(root_sid, current_tree_sha)
+    ledger = goal_ledger.get_session_ledger(root_sid)
+    items = ledger['items']
     changed_file_count, changed_lines = _measure_turn_change_scope(
         cwd, initial_workspace, workspace, attributed_changed_files, include_snapshot_diff=False,
     )
@@ -8642,13 +8744,17 @@ def _audit_closing_reply(
         changed_file_count=changed_file_count,
         after_seq=latest_write_seq,
     )
-    _, stripped_turn_text = teams.parse_user_mention(turn_user_text or '', list(roles.values()))
+    stripped_turn_text = turn_user_text or ''
+    if not team_state.get('turn_internal_input'):
+        _, stripped_turn_text = teams.parse_user_mention(stripped_turn_text, list(roles.values()))
     pure_query = teams.is_acceptance_query(stripped_turn_text)
     is_planning_fn = getattr(teams, 'is_planning_or_discussion_prompt', None)
     discussion_or_planning = bool(
         pure_query or (callable(is_planning_fn) and is_planning_fn(stripped_turn_text))
     )
-    explicit_closing_request = (not pure_query) and bool(_CLOSING_REQUEST_RE.search(stripped_turn_text or ''))
+    explicit_closing_request = (not pure_query) and bool(
+        confirmed_goal_raw_seq or _CLOSING_REQUEST_RE.search(stripped_turn_text or '')
+    )
     workspace_changed = bool(attributed_changed_files)
     executed_delivery = bool(executed_roles or workspace_changed or receipts)
     effective_turn_goal = goal_anchor.resolve_effective_turn_goal(stripped_turn_text, user_goal)
@@ -8663,56 +8769,8 @@ def _audit_closing_reply(
     gate_turn_prompt = goal_anchor.format_gate_turn_request(
         stripped_turn_text, user_goal, executed_delivery=executed_delivery,
     )
-    turn_started_at = _resolve_turn_started_at(root_sid, turn_start_seq, entries)
-    last_closed_seq, last_closed_at = teams.last_closed_gate_boundary(
-        root_sid, before_seq=valid_start_seq or None,
-    )
-    substantive_new_goal = (
-        (not pure_query)
-        and goal_anchor.is_substantive_goal(stripped_turn_text)
-        and not goal_anchor.is_short_choice_approval(stripped_turn_text)
-        and not explicit_closing_request
-    )
-    goal_origin_seq = valid_start_seq if substantive_new_goal else 0
-    prior_goal_closed_seq = 0
-    prior_goal_closed_at = 0.0
-    if not substantive_new_goal and valid_start_seq > 0:
-        role_list = list(roles.values())
-        for prior_entry in reversed(teams.list_ledger_entries(root_sid, after_seq=0) or ()):
-            p_seq = prior_entry.get('seq') or 0
-            if not (isinstance(p_seq, int) and not isinstance(p_seq, bool) and 0 < p_seq < valid_start_seq):
-                continue
-            if prior_entry.get('entry_kind') != 'user':
-                continue
-            raw_prior = (prior_entry.get('text') or '').strip()
-            if not raw_prior or raw_prior == '（查看图片）':
-                continue
-            _, stripped_prior = teams.parse_user_mention(raw_prior, role_list)
-            if (
-                goal_anchor.is_substantive_goal(stripped_prior)
-                and not goal_anchor.is_short_choice_approval(stripped_prior)
-                and not _CLOSING_REQUEST_RE.search(stripped_prior or '')
-            ):
-                goal_origin_seq = p_seq
-                prior_goal_closed_seq, prior_goal_closed_at = teams.last_closed_gate_boundary(
-                    root_sid, before_seq=goal_origin_seq,
-                )
-                break
-    filter_kwargs = {
-        'turn_start_seq': valid_start_seq,
-        'turn_started_at': turn_started_at,
-        'pure_query': pure_query,
-        'substantive_new_goal': substantive_new_goal,
-        'last_closed_seq': last_closed_seq,
-        'last_closed_at': last_closed_at,
-    }
-    if _accepts_kwarg(teams.filter_active_turn_acceptance_items, 'prior_goal_closed_seq'):
-        filter_kwargs['prior_goal_closed_seq'] = prior_goal_closed_seq
-        if _accepts_kwarg(teams.filter_active_turn_acceptance_items, 'prior_goal_closed_at'):
-            filter_kwargs['prior_goal_closed_at'] = prior_goal_closed_at
-        if _accepts_kwarg(teams.filter_active_turn_acceptance_items, 'goal_origin_seq'):
-            filter_kwargs['goal_origin_seq'] = goal_origin_seq
-    active_items = teams.filter_active_turn_acceptance_items(items, **filter_kwargs)
+    active_items = teams.filter_active_turn_acceptance_items(items)
+
     def _is_readonly_investigation_entry(entry):
         meta = entry.get('meta') or {}
         action_mode = teams.normalize_action_mode(meta.get('action_mode'))
@@ -8729,8 +8787,6 @@ def _audit_closing_reply(
         and not turn_committed
         and all(_is_readonly_investigation_entry(entry) for entry in receipt_entries)
     )
-    last_snap = team_state.get('last_verified_snapshot')
-    prior_snap_matches = isinstance(last_snap, dict) and _repo_matches_verified_snapshot(cwd, last_snap)
     zero_side_effect = (
         not executed_roles
         and not attributed_changed_files
@@ -8738,7 +8794,7 @@ def _audit_closing_reply(
         and not signals['heavy_ops_evidenced']
     )
     has_unmet_required = any(
-        item.get('required') and item.get('status') in ('pending', 'failed')
+        item['status'] in _UNMET_GOAL_STATUSES
         for item in active_items
     )
     is_short_or_continuation = (
@@ -8747,13 +8803,11 @@ def _audit_closing_reply(
         or len((stripped_turn_text or '').strip()) <= 8
     )
     has_turn_imperative = teams._has_imperative_execution_clause(stripped_turn_text or '')
-    has_turn_acceptance_mandate = bool(teams.extract_user_acceptance_items(stripped_turn_text or ''))
     has_turn_delivery_obligation = bool(
         heavy_delivery_request
         or explicit_closing_request
-        or has_unmet_required
+        or (has_unmet_required and not discussion_or_planning)
         or has_turn_imperative
-        or has_turn_acceptance_mandate
         or (is_short_or_continuation and not pure_query and not discussion_or_planning)
     )
     is_zero_obligation_turn = bool(zero_side_effect and not has_turn_delivery_obligation)
@@ -8773,6 +8827,7 @@ def _audit_closing_reply(
         'workspace_changed': workspace_changed,
         'previous_rejection': round_number > 1,
         'acceptance_items': active_items,
+        'pending_goal_messages_count': len(ledger['pending_messages']),
         'pure_query': pure_query,
         'discussion_or_planning': discussion_or_planning,
         'heavy_delivery_request': heavy_delivery_request,
@@ -8809,9 +8864,51 @@ def _audit_closing_reply(
             result['reply_meta']['final_gate_skip_reason'] = tier_reason
         return None
 
-    # A direct @role turn may have produced the evidence before the closing turn.
-    # Recover it only after the current-turn trigger decision.
-    if not receipts and any(item['required'] and item['status'] in ('pending', 'failed') for item in active_items):
+    if gate_mode == 'full' and ledger['pending_messages']:
+        ledger = goal_ledger.catch_up_sync(root_sid, team_cfg=team_cfg, cwd=cwd, timeout=45.0)
+        _check_step_cancellation(stop_event)
+        pending = ledger['pending_messages']
+        suppressed_by_guard = (
+            os.environ.get('TATAI_TEST_GUARD_LOG') and ledger.get('distill_status') == 'idle'
+            and not ledger.get('distill_error')
+            and getattr(goal_ledger, 'is_distill_suppressed_by_test_guard', lambda: False)()
+        )
+        if pending and ledger['last_raw_seq'] > confirmed_goal_raw_seq and not suppressed_by_guard:
+            title = '目标账本尚未同步完成，请确认是否继续结案'
+            distill_error = ledger.get('distill_error') or ''
+            reason = f'还有 {len(pending)} 条待入账原话。{distill_error or "等待目标账本同步超时。"}'
+            checkpoint = {
+                **(checkpoint_context or {}),
+                'checkpoint_id': uuid.uuid4().hex[:12], 'kind': _GOAL_CATCHUP_CHECKPOINT,
+                'title': title, 'reason': reason, 'distill_error': distill_error,
+                'pending_messages': [
+                    {'seq': row['seq'], 'text': final_gate._clip_head_tail(row['text'], 300)}
+                    for row in pending[:6]
+                ],
+                'last_raw_seq': ledger['last_raw_seq'],
+                'user_goal': user_goal, 'turn_user_text': turn_user_text,
+                'pending_coordinator_summary': True,
+                'dynamic_resume_role_id': role['id'],
+                'pending_instruction': '用户已确认继续结案。请基于账本、全部待入账原话及已有回执重新汇报。',
+            }
+            lines = '\n'.join(f"\n[{row['seq']}] {row['text']}" for row in pending)
+            teams.append_ledger_entry(
+                root_sid, 'system', f'{title}\n{reason}\n{lines}', role_id=role['id'],
+                meta={'kind': _GOAL_CATCHUP_CHECKPOINT, 'checkpoint_id': checkpoint['checkpoint_id']},
+            )
+            teams.update_team_state(
+                root_sid, status='paused_checkpoint', checkpoint=checkpoint,
+                final_gate_state=None, phase_label=None, active_task_brief=None,
+            )
+            board.bump_event_seq()
+            return {'gate_verdict': 'PAUSED'}
+        items = ledger['items']
+        active_items = teams.filter_active_turn_acceptance_items(items)
+    goal_constraints = [item for item in items if item['kind'] == 'constraint' and item['status'] == 'active']
+
+    # A direct @role turn may have produced evidence before the closing turn.
+    # Consult history after routing so it cannot turn an unrelated answer into a gate.
+    if not receipts and any(item['status'] in _UNMET_GOAL_STATUSES for item in active_items):
         for entry in reversed(teams.list_ledger_entries(root_sid)):
             meta = entry['meta']
             if entry['entry_kind'] == 'gate' and meta.get('gate_verdict') == 'PASS':
@@ -8819,14 +8916,30 @@ def _audit_closing_reply(
             if (entry['entry_kind'] == 'role_reply' and entry['role_id'] is not None
                     and not is_coordinator_planning_reply(entry['role_id'], meta)
                     and not meta.get('imported_baseline')):
-                receipts.append(_gate_receipt(entry, roles.get(entry['role_id'])))
-                if len(receipts) == 6:
+                receipt_entries.append(entry)
+                if len(receipt_entries) == 6:
                     break
-        receipts.reverse()
-        if receipts and not executed_delivery:
-            gate_turn_prompt = goal_anchor.format_gate_turn_request(
-                stripped_turn_text, user_goal, executed_delivery=True,
-            )
+        receipt_entries.reverse()
+        receipts = [_gate_receipt(entry, roles.get(entry['role_id'])) for entry in receipt_entries]
+        # Legacy role metadata can describe its default write permission even
+        # when the historical step was a read-only review.
+        latest_write_seq = max((
+            entry['seq'] for entry in receipt_entries
+            if _step_changed_files(entry['meta']) or entry['meta'].get('commit_deltas')
+        ), default=0)
+        superseded_reviews = _superseded_review_seqs(receipt_entries, roles, latest_write_seq)
+        signal_receipts = [receipt for receipt in receipts if receipt['seq'] not in superseded_reviews]
+
+    if gate_mode == 'full':
+        receipts = (
+            [] if closing_files or result.get('commit_deltas')
+            else [receipt for receipt in signal_receipts if receipt['seq'] >= latest_write_seq]
+        )
+    last_receipt_seq = max((receipt['seq'] for receipt in receipts), default=0)
+    if receipts and not executed_delivery:
+        gate_turn_prompt = goal_anchor.format_gate_turn_request(
+            stripped_turn_text, user_goal, executed_delivery=True,
+        )
 
     reply_meta = result['reply_meta']
     coordinator_host = reply_meta.get('aiden_gemini_origin_host') or reply_meta.get('host')
@@ -8868,7 +8981,10 @@ def _audit_closing_reply(
     teams.update_team_state(
         root_sid, active_role_id='__final_gate__', active_role_name='终验门禁', active_role_host=target['host'],
         active_harness=target.get('harness') or 'cli', active_worker_sid=None, active_roles=[], active_role_can_delegate=False,
-        phase_label='任务交付核对中', active_task_brief='正在对照任务目标与最终回复做轻量核对…',
+        phase_label='任务交付核对中', active_task_brief=(
+            '正在逐条核对总目标与当前版本回执…' if gate_mode == 'full'
+            else '正在对照任务目标与最终回复做轻量核对…'
+        ),
         final_gate_state={'status': 'running', **audit_meta},
     )
     board.bump_event_seq()
@@ -8880,6 +8996,9 @@ def _audit_closing_reply(
             'coordinator_host': coordinator_host,
             'diagnostics': gate_diagnostics,
             'prior_gate_anchors': prior_gate_anchors,
+            'goal_constraints': goal_constraints,
+            'pending_goal_messages': ledger['pending_messages'] if gate_mode == 'full' else (),
+            'current_tree_sha': current_tree_sha,
         }.items()
         if _accepts_kwarg(evaluate, key)
     }
@@ -8911,7 +9030,7 @@ def _audit_closing_reply(
             'passed_gate_seq': last_snap.get('passed_gate_seq'),
             'passed_summary': last_snap.get('passed_summary') or '',
             'passed_receipts': list(last_snap.get('passed_receipts') or ()),
-            'commit_only_closeout': turn_committed,
+            'commit_only_closeout': commit_only_closeout,
             'accepted_by_user': bool(last_snap.get('accepted_by_user')),
             'accept_note': last_snap.get('accept_note') or '',
         }
@@ -8971,20 +9090,48 @@ def _audit_closing_reply(
         and max(last_executed_seq, last_receipt_seq, last_user_confirmation_seq) < last_rejection['seq']
         and not closing_files
     )
-    audit = final_gate.apply_non_blocking_separation(audit)
+    full_claim = gate_mode == 'full' and turn_ctx['claims_completion']
+    audit = final_gate.apply_non_blocking_separation(audit, forbid_disclosed_blocker=full_claim)
+    if gate_mode == 'full' and audit['verdict'] == 'ERROR' and not teams.is_company_only_team(team_cfg):
+        audit = {
+            **audit, 'verdict': 'REJECT', 'summary': '总目标终验未完成。',
+            'hard_issues': [{
+                'category': 'unmet_criterion', 'item_key': '',
+                'reason': audit.get('error') or '未取得终验裁决，请重新核对。',
+                'action_required': 'needs_execution',
+            }],
+        }
+    available_receipt_seqs = {str(receipt['seq']) for receipt in receipts}
+    evidenced_passes = set()
+    evidence_updates = audit.get('item_updates') if gate_mode == 'full' else ()
+    for update in evidence_updates or ():
+        if update.get('status') != 'passed':
+            continue
+        evidence = update.get('evidence') or ''
+        cited_seqs = set(re.findall(r'回执\s*#\s*(\d+)', evidence))
+        if (cited_seqs and cited_seqs <= available_receipt_seqs
+                and re.sub(r'回执\s*#\s*\d+', '', evidence).strip(' 、，。；:：')):
+            evidenced_passes.add(update['item_key'])
+    uncovered_keys = set()
     if audit['verdict'] == 'PASS':
+        current_ledger = goal_ledger.get_session_ledger(root_sid)
         reviewed = {item['item_key']: (item['id'], item['updated_at']) for item in active_items}
-        current_active = teams.filter_active_turn_acceptance_items(
-            teams.list_acceptance_items(root_sid),
-            **filter_kwargs,
-        )
+        current_active = teams.filter_active_turn_acceptance_items(current_ledger['items'])
         current_items = {item['item_key']: item for item in current_active}
         changed_items = [
             item for item in current_items.values()
-            if item['required'] and item['status'] in ('pending', 'failed')
+            if not item.get('requires_human') and item['status'] in _UNMET_GOAL_STATUSES
             and reviewed.get(item['item_key']) != (item['id'], item['updated_at'])
         ]
-        if changed_items:
+        invalidated = []
+        if gate_mode == 'full':
+            latest_tree_sha = _goal_tree_fingerprint(cwd, _git_head_sha(cwd))
+            if latest_tree_sha != current_tree_sha:
+                goal_ledger.mark_passed_items_stale(root_sid, latest_tree_sha)
+                invalidated.append('审查期间工作区版本已变更，请重新验证当前版本。')
+            if any(current_ledger[key] != ledger[key] for key in ('epoch', 'ledger_version', 'last_raw_seq')):
+                invalidated.append('审查期间目标账本已更新，请重新核对最新要求。')
+        if invalidated or changed_items:
             audit = {
                 'verdict': 'REJECT',
                 'summary': '审查期间验收清单已更新，请按最新要求核对。',
@@ -8992,28 +9139,50 @@ def _audit_closing_reply(
                     'category': 'unmet_criterion', 'item_key': item['item_key'],
                     'reason': f"验收项已新增或重开，需核对新证据：{item['text']}",
                     'action_required': 'needs_execution',
-                } for item in changed_items],
+                } for item in changed_items] + [{
+                    'category': 'unmet_criterion', 'item_key': '', 'reason': reason,
+                    'action_required': 'needs_execution',
+                } for reason in invalidated],
             }
+        elif full_claim and not audit.get('advisory_only'):
+            missing = [
+                item for item in current_active
+                if not item.get('requires_human') and item['status'] in _UNMET_GOAL_STATUSES
+                and item['item_key'] not in evidenced_passes
+            ]
+            if missing:
+                uncovered_keys = {item['item_key'] for item in missing}
+                audit = {
+                    **audit, 'verdict': 'REJECT', 'summary': '总目标仍缺少当前版本的实测回执。',
+                    'hard_issues': [{
+                        'category': 'unmet_criterion', 'item_key': item['item_key'],
+                        'reason': f"缺少当前版本实证：{item['text']}",
+                        'action_required': 'needs_execution',
+                    } for item in missing],
+                }
     verdict = audit['verdict']
     if verdict in {'PASS', 'REJECT'}:
-        if verdict == 'PASS' and audit.get('advisory_only'):
-            updates = [
-                update for update in audit.get('item_updates', ())
-                if update.get('status') == 'passed'
-            ]
+        if gate_mode == 'light':
+            updates = []
         else:
             updates = [
                 update for update in audit.get('item_updates', ())
-                if verdict == 'PASS' or update.get('status') == 'failed'
+                if (update.get('status') == 'passed' and update['item_key'] in evidenced_passes)
+                or (verdict == 'REJECT' and update.get('status') == 'failed')
             ]
-        if verdict == 'REJECT':
+        if verdict == 'REJECT' and gate_mode == 'full':
             updated_keys = {update['item_key'] for update in updates}
             updates.extend({
                 'item_key': issue['item_key'], 'status': 'failed', 'evidence': issue['reason'],
             } for issue in audit.get('hard_issues', ()) if (
-                issue['category'] == 'unmet_criterion' and issue['item_key'] not in updated_keys
+                issue['category'] == 'unmet_criterion'
+                and issue['item_key'] not in updated_keys | uncovered_keys
             ))
-        teams.apply_gate_acceptance_updates(root_sid, updates, snapshot=active_items)
+        if updates:
+            teams.apply_gate_acceptance_updates(
+                root_sid, updates, snapshot=active_items,
+                verified_tree_sha=current_tree_sha, verified_seq=last_receipt_seq,
+            )
     stagnation_stop_loss = False
     if verdict == 'REJECT' and 2 <= round_number <= gate_cfg['max_rejections'] and no_rework_progress:
         verdict = 'FUSE_WARNING'
@@ -9041,7 +9210,7 @@ def _audit_closing_reply(
             'item_text': update.get('item_text') or items_by_key.get(update.get('item_key'), {}).get('text') or '',
             'evidence': update.get('evidence') or '',
         }
-        for update in audit.get('item_updates') or ()
+        for update in (updates if verdict in {'PASS', 'REJECT', 'FUSE_WARNING'} else ())
         if isinstance(update, dict) and update.get('status') == 'passed'
     ]
     for field in ('hard_issues', 'advisory_notes'):
@@ -9093,7 +9262,8 @@ def _audit_closing_reply(
     }
     if verdict == 'PASS':
         state_updates['recent_review_history'] = {}
-    if verdict == 'PASS' and not has_disclosed_blocker and (receipts or audit_meta.get('passed_items')):
+    if (verdict == 'PASS' and gate_mode == 'full' and not audit.get('advisory_only')
+            and (receipts or audit_meta.get('passed_items'))):
         snap = _capture_verified_repo_snapshot(cwd)
         if snap is not None:
             current_receipts = [
@@ -10944,19 +11114,20 @@ def _turn_receipt_entries(root_sid, turn_start_seq, coordinator_role_id):
     ))
 
 
-def _proposal_review_context(root_sid, turn_start_seq, coordinator_role_id, *, current_user_text=''):
+def _proposal_review_context(root_sid, turn_start_seq, coordinator_role_id, *, current_user_text='', parse_mentions=True):
     """Keep current receipts separate from historical evidence used only by the reviewer."""
     current_receipts = _turn_receipt_entries(root_sid, turn_start_seq, coordinator_role_id)
     if not turn_start_seq:
         return [], current_receipts, current_receipts
     history = [entry for entry in teams.list_ledger_entries(root_sid) if entry['seq'] < turn_start_seq]
     coordinator = [{'id': coordinator_role_id}]
-    _, current = teams.parse_user_mention(current_user_text, coordinator)
+    current = teams.parse_user_mention(current_user_text, coordinator)[1] if parse_mentions else current_user_text
     recent_user_turns = []
     for entry in reversed(history):
         if entry['entry_kind'] != 'user' or not (text := (entry['text'] or '').strip()):
             continue
-        if teams.parse_user_mention(text, coordinator)[1] != current:
+        comparison = teams.parse_user_mention(text, coordinator)[1] if parse_mentions else text
+        if comparison != current:
             recent_user_turns.append(text)
             if len(recent_user_turns) == 3:
                 break
@@ -11271,6 +11442,9 @@ def _run_dynamic_flow(
             )
         else:
             pending_escalation_takeover = saved_takeover is True
+    restart_context = (frame or {}).get('restart_context') or ''
+    if restart_context:
+        instruction_text = instruction_text.removesuffix(restart_context)
     current_prompt = instruction_text
     first_step = not total_hops and (frame or {}).get('blocked_role') is None
     step_harness_override = harness_override
@@ -11424,6 +11598,11 @@ def _run_dynamic_flow(
 
     def observe_completed_wave(steps):
         nonlocal budget_hops, wave_budget_charged, pre_gate_budget_baseline
+        if steps:
+            if any(_step_changed_files(result) or result.get('commit_deltas') for _, _, _, result, _ in steps):
+                head = _git_head_sha(gate_cwd)
+                goal_ledger.mark_passed_items_stale(root_sid, _goal_tree_fingerprint(gate_cwd, head))
+            _observe_goal_progress(root_sid, goal_ledger.get_session_ledger(root_sid), wave_start_passed)
         if architect_active:
             researched = False
             for step_role, _, _, result, _ in steps:
@@ -11470,7 +11649,9 @@ def _run_dynamic_flow(
     if checkout and checkout['managed_by_tower']:
         gate_cwd = checkout['worktree_path']
     turn_start_head = (frame or {}).get('turn_start_head') or _git_head_sha(gate_cwd)
-    _, proposal_user_text = teams.parse_user_mention(turn_user_text or instruction_text, roles_by_id.values())
+    proposal_user_text = turn_user_text or instruction_text
+    if not initial_state.get('turn_internal_input'):
+        _, proposal_user_text = teams.parse_user_mention(proposal_user_text, roles_by_id.values())
     raw_dg = frame if (isinstance(frame, dict) and any(
         k in frame for k in (
             'turn_commitment', 'design_confirmation_required',
@@ -11615,6 +11796,7 @@ def _run_dynamic_flow(
             return None, ''
         recent_user_turns, receipts, evidence_receipts = _proposal_review_context(
             root_sid, turn_start_seq, current_role['id'], current_user_text=proposal_user_text,
+            parse_mentions=not initial_state.get('turn_internal_input'),
         )
         if any((entry.get('meta') or {}).get('commit_deltas') for entry in receipts):
             return None, ''
@@ -12065,7 +12247,8 @@ def _run_dynamic_flow(
             consumed_probe_mid_turn_prompts, probe_mid_turn_prompts = probe_mid_turn_prompts, []
             coord_t0 = time.monotonic()
             allow_probe = not unresolved_delegation_diagnostics and probe_rejections < _PROBE_REJECTION_LIMIT
-            step_prompt = current_prompt
+            step_prompt = current_prompt + restart_context
+            restart_context = ''
             if (architect_active and first_step and not closing_step and not pending_escalation_takeover
                     and proposal_review.has_proposal_request_signal(proposal_user_text)):
                 step_prompt += '\n\n' + teams.architect_first_principles_nudge('proposal_entry')
@@ -12514,7 +12697,34 @@ def _run_dynamic_flow(
                     user_goal=user_goal, turn_user_text=turn_user_text, turn_start_seq=turn_start_seq,
                     initial_workspace=initial_workspace, round_number=gate_rejects + 1,
                     stop_event=stop_event, turn_start_head=turn_start_head,
+                    confirmed_goal_raw_seq=(frame or {}).get('confirmed_goal_raw_seq', 0),
+                    checkpoint_context={
+                        **checkpoint_progress(),
+                        'role_mandates': role_mandates or {},
+                        'escalated_to_coordinator': escalated_to_coordinator,
+                        'next_role_id': current_role['id'], 'next_role_name': current_role['name'],
+                        'next_role_mention': current_role['mention'],
+                    },
                 ) if gate_enabled else None
+                if audit and audit['gate_verdict'] == 'PAUSED':
+                    return 'paused_checkpoint'
+                if audit and audit['gate_verdict'] == 'FUSE_WARNING' and audit['gate_tier'] == 'full':
+                    checkpoint = {
+                        **checkpoint_progress(),
+                        'checkpoint_id': uuid.uuid4().hex[:12],
+                        'kind': 'goal_verification_blocked',
+                        'reason': audit['summary'],
+                        'dynamic_resume_role_id': current_role['id'],
+                        'next_role_id': current_role['id'], 'next_role_name': current_role['name'],
+                        'next_role_mention': current_role['mention'],
+                        'pending_coordinator_summary': True,
+                        'pending_instruction': _gate_rework_instruction(audit, current_role),
+                        'user_goal': user_goal, 'turn_user_text': turn_user_text,
+                        'role_mandates': role_mandates or {},
+                    }
+                    return _record_dynamic_pause_checkpoint(
+                        board, root_sid, checkpoint, role_id=current_role['id'], ledger_text=audit['summary'],
+                    )
                 if audit and audit['gate_verdict'] == 'ERROR' and teams.is_company_only_team(team_cfg):
                     return pause_closing_review('终验门禁')
                 if audit and audit['gate_verdict'] == 'PASS' and audit.get('advisory_only'):
@@ -13241,6 +13451,9 @@ def _run_dynamic_flow(
 
             if not skip_handoff_log:
                 wave_budget_charged = False
+            wave_start_passed = passed_acceptance_count()
+            # Keep the checkpoint, handoff and convergence brief independent of the delivery notice.
+            batch_restart_context, restart_context = restart_context, ''
             if len(batch) == 1:
                 step_role, codex_options = _prepare_dynamic_step_role(board, routed_role, effort_override, worker_executor)
                 single_slice = parallel_meta.get('slice')
@@ -13315,7 +13528,7 @@ def _run_dynamic_flow(
                         root_sid,
                         team_cfg,
                         step_role,
-                        brief,
+                        brief + batch_restart_context,
                         allow_delegation=False,
                         expect_verdict=bool(step_role.get('review_gate')),
                         step_index=total_hops + 1,
@@ -13625,7 +13838,7 @@ def _run_dynamic_flow(
                         root_sid,
                         team_cfg,
                         s_role,
-                        b_brief,
+                        b_brief + (batch_restart_context if b_idx == 0 else ''),
                         allow_delegation=False,
                         expect_verdict=bool(s_role.get('review_gate')),
                         step_index=base_hop + 1,
@@ -14058,7 +14271,9 @@ def start_team_turn(
     from tatai.web.handlers import worktree as worktree_handlers
 
     trigger_kind = system_trigger.get('kind') if is_system_trigger else 'human'
-    is_background_turn = worktree_handlers.is_background_turn_trigger(trigger_kind, request_id=req_id)
+    is_background_turn = worktree_handlers.is_background_turn_trigger(
+        trigger_kind, request_id=req_id, session_id=root_session_id,
+    )
     allow_prompt_deploy_intent = not (
         is_system_trigger and trigger_kind in {'async_watch', 'gate_rework', 'async_review_fix'}
     )
@@ -14079,11 +14294,16 @@ def start_team_turn(
     is_human_retry = bool(not record_user_entry and not (
         resume_checkpoint or is_system_trigger or internal_repair or worktree_task or req_id.startswith('workflow_')
     ))
-    allow_user_mention = bool(not is_internal_turn or is_human_retry)
-    require_controller = bool(internal_repair or is_system_trigger or worktree_task)
     now = turn_started_at = time.time()
     clean_text = (prompt or '').strip()
     user_text = teams.strip_async_watch_context(clean_text if display_text is None else display_text).strip()
+    resolved_input, dispatch_intent = hook_protocol.resolve_user_input(
+        board, {'dispatch_request_id': request_id}, host_root=root_session_id, raw_prompt_text=clean_text,
+    )
+    scheduled = resolved_input['kind'] == 'scheduled'
+    automated = is_background_turn or not resolved_input['is_human'] or goal_anchor._is_automatic_goal(clean_text)
+    allow_user_mention = not automated and (not is_internal_turn or is_human_retry)
+    require_controller = bool(internal_repair or is_system_trigger or worktree_task or automated)
     active_cfg_roles = teams.active_roles(team_cfg) or roles
     pre_mentioned_role = intent_role = None
     if allow_user_mention:
@@ -14159,17 +14379,6 @@ def start_team_turn(
                 turn_start_seq = boundary['seq'] if boundary is not None else (entries[-1]['seq'] if entries else 0)
             else:
                 turn_start_seq = entries[-1]['seq'] if entries else 0
-        if not turn_read_only and not is_worktree_conflict:
-            teams.auto_waive_discussion_acceptance_items(root_session_id)
-            criteria_text = (system_trigger.get('prompt') or user_text) if is_scheduled_launch else user_text
-            if (record_user_entry and criteria_text and design_reply_intent != 'approve'
-                    and (not is_system_trigger or is_scheduled_launch)):
-                criteria_prompt = teams.parse_user_mention(criteria_text, roles)[1] if allow_user_mention else criteria_text
-                teams.upsert_acceptance_items(
-                    root_session_id,
-                    teams.extract_user_acceptance_items(criteria_prompt),
-                    turn_start_seq=turn_start_seq,
-                )
         prev_gate_state = state.get('final_gate_state')
         preserved_gate_state = (
             prev_gate_state
@@ -14288,7 +14497,7 @@ def start_team_turn(
             if entry_escalated:
                 initial_inflight.update(escalated_to_coordinator=True, pending_escalation_takeover=False)
         state_updates = {'status': 'running', 'last_error': None, 'last_turn_outcome': None, 'turn_read_only': turn_read_only,
-                         'last_turn_trigger_kind': trigger_kind,
+                         'last_turn_trigger_kind': trigger_kind, 'turn_internal_input': not allow_user_mention,
                          'turn_id': req_id, 'turn_start_seq': turn_start_seq,
                          'phase_label': None, 'active_probe': None,
                          'stage_duration_notice': None,
@@ -14332,7 +14541,9 @@ def start_team_turn(
         with board.lock:
             if stop_event.is_set():
                 raise InterruptedError('这条协同任务已在看板上停止')
-            if checkpoint.get('kind') in {'service_restart', 'design_confirm', 'desktop_question_resume'} and (resume_checkpoint or is_design_cp_reply):
+            if checkpoint.get('kind') in {
+                'service_restart', 'design_confirm', 'desktop_question_resume', _GOAL_CATCHUP_CHECKPOINT,
+            } and (resume_checkpoint or is_design_cp_reply):
                 state_updates['checkpoint'] = None
             teams.update_team_state(root_session_id, **state_updates)
             if resume_checkpoint and checkpoint.get('kind') == 'design_confirm':
@@ -14442,14 +14653,17 @@ def start_team_turn(
             )
             # A committed team entry acknowledges delivery, including system-triggered workflows.
             followup_outbox.reconcile(root_session_id, [{'role': 'user', 'request_id': req_id}], now=now)
-        _, scheduled_intent = hook_protocol.resolve_user_input(
-            board, {'dispatch_request_id': request_id}, host_root=root_session_id, raw_prompt_text=clean_text,
-        )
-        scheduled = bool(scheduled_intent and scheduled_intent['input_kind'] == 'scheduled')
-        human = not (scheduled or is_internal_turn)
+        human = not (automated or is_internal_turn)
+        if human:
+            cfg = current['config']
+            if teams.is_company_only_team(team_cfg) and not teams.is_company_only_team(cfg):
+                cfg = team_cfg
+            _record_team_goal_message(
+                board, root_session_id, user_text, req_id, cfg, turn_entry_seq=turn_entry_seq,
+            )
         hook_protocol.register_dispatch_intent(
             board, request_id=req_id, session_id=root_session_id,
-            raw_text=scheduled_intent['raw_text'] if scheduled else user_text if human else clean_text,
+            raw_text=(dispatch_intent or {}).get('raw_text', clean_text) if scheduled else user_text if human else clean_text,
             delivered_prompt=clean_text, input_kind='scheduled' if scheduled else 'human' if human else 'team_internal',
             source='schedule' if scheduled else 'team', has_images=bool(image_paths), quote_present=quote is not None,
         )
@@ -14494,10 +14708,16 @@ def start_team_turn(
                                                       'team_meta': entry.get('meta') or {}})
             ]
             if original_prompt:
-                _, prior_prompt = teams.parse_user_mention(original_prompt, cur_roles)
-                prior_goals.insert(0, {'entry_kind': 'user', 'text': prior_prompt})
+                prior_prompt = teams.parse_user_mention(original_prompt, cur_roles)[1] if allow_user_mention else original_prompt
+                if not any(entry['text'] == prior_prompt for entry in prior_goals):
+                    prior_goals.insert(0, {'entry_kind': 'user', 'text': prior_prompt})
+
+            def is_manual_resume_command(prompt):
+                return post_stop_human_turn and prompt.strip(' 。！!') in {'恢复执行', '恢复任务'}
 
             def turn_goal(prompt):
+                if is_manual_resume_command(prompt):
+                    prompt = '继续执行'
                 return goal_anchor.continue_team_goal(prompt, prior_goals)
 
             def continuation_instruction(instruction):
@@ -14613,6 +14833,9 @@ def start_team_turn(
                   and (mentioned_role is not None or retry_architect)):
                 retry_frame = None
                 instruction = stripped_prompt
+                user_goal = turn_goal(stripped_prompt)
+                if goal_anchor.strip_continue_goal_prefix(user_goal) != user_goal:
+                    instruction = f'{instruction}\n\n{user_goal}'
                 if retry_architect:
                     instruction += f"\n\n本轮已由一线升级给你，请继续统筹至交付。升级交接：{retry_upgrade['text']}"
                     retry_hops = max(1, int(st.get('hop_count') or 0))
@@ -14628,7 +14851,7 @@ def start_team_turn(
                     cfg,
                     retry_architect or mentioned_role,
                     instruction,
-                    user_goal=turn_goal(stripped_prompt),
+                    user_goal=user_goal,
                     turn_start_seq=turn_start_seq,
                     turn_started_at=turn_started_at,
                     turn_user_text=user_text,
@@ -14645,6 +14868,7 @@ def start_team_turn(
             elif resume_checkpoint or design_reply_intent == 'approve':
                 cp = checkpoint
                 extra = '' if design_reply_intent == 'approve' else (f"\n\n用户补充说明：{clean_text}" if clean_text else '')
+                restart_context = ''
                 if service_restart:
                     from tatai.core import worktree_integrator
 
@@ -14655,7 +14879,7 @@ def start_team_turn(
                         '避免重复已完成改动，直接继续完成未竟步骤。'
                     )
                     # The worker attach path consumes the existing result without sending this prompt.
-                    extra += f'\n\n{context}'
+                    restart_context = f'\n\n{context}' if context else ''
                 saved_goal = cp.get('user_goal') or st.get('last_user_prompt') or ''
                 saved_mandates = cp.get('role_mandates') or {}
                 if cp.get('dynamic_resume_role_id'):
@@ -14675,7 +14899,7 @@ def start_team_turn(
                         cp.get('dynamic_convergence_state')
                         if checkpoint_kind in {
                             'hop_limit_guard', 'harness_unavailable', 'company_channel',
-                            'service_restart', 'design_confirm', 'delegation_parse_error',
+                            'service_restart', 'design_confirm', 'delegation_parse_error', _GOAL_CATCHUP_CHECKPOINT,
                         } else None
                     )
                     if resume_guard_kind == 'convergence_guard':
@@ -14697,6 +14921,7 @@ def start_team_turn(
                     legacy_wave_charged = 'dynamic_budget_hops' not in cp and saved_hops > 0 and handoff_logged
                     resume_frame = {
                         'hops': saved_hops,
+                        **({'restart_context': restart_context} if restart_context else {}),
                         'budget_hops': saved_budget_hops,
                         'hop_budget': resume_budget,
                         'escalated_to_coordinator': cp.get('escalated_to_coordinator') is True,
@@ -14717,6 +14942,8 @@ def start_team_turn(
                         'stage_budget_bypassed': cp.get('stage_budget_bypassed') is True,
                         'review_history': dict(cp.get('dynamic_review_history') or {}),
                         'turn_start_head': cp.get('turn_start_head') or '',
+                        **({'confirmed_goal_raw_seq': _safe_nonneg_int(cp.get('last_raw_seq'))}
+                           if checkpoint_kind == _GOAL_CATCHUP_CHECKPOINT else {}),
                         **fresh_design_state,
                     }
                     if coord_id:
@@ -14762,11 +14989,11 @@ def start_team_turn(
                         root_session_id,
                         cfg,
                         start_for_resume,
-                        resume_prompt,
+                        resume_prompt + restart_context,
                         user_goal=saved_goal,
                         turn_start_seq=turn_start_seq,
                         turn_started_at=turn_started_at,
-                        turn_user_text=st.get("last_user_prompt") or user_text,
+                        turn_user_text=cp.get('turn_user_text') or st.get('last_user_prompt') or user_text,
                         role_mandates=saved_mandates,
                         harness_override=harness_override,
                         resume_frame=resume_frame,
@@ -14780,7 +15007,7 @@ def start_team_turn(
                     resume_prompt = (
                         cp.get('pending_instruction')
                         or '用户已确认上一阶段产物，请继续执行本阶段职责任务。'
-                    ) + extra
+                    ) + extra + restart_context
                     outcome = _run_pipeline_flow(
                         board,
                         root_session_id,
@@ -14810,14 +15037,18 @@ def start_team_turn(
                 role_mandates = parsed.get('role_mandates') or {}
                 goal_text = parsed.get('user_goal') or clean_text
                 turn_user_text = user_text
-                _, followup_text = teams.parse_user_mention(user_text, cur_roles)
-                execution_continuation = goal_anchor.is_execution_continuation(followup_text)
+                followup_text = teams.parse_user_mention(user_text, cur_roles)[1] if allow_user_mention else user_text
+                execution_continuation = (
+                    is_manual_resume_command(followup_text) or goal_anchor.is_execution_continuation(followup_text)
+                )
                 user_goal = turn_goal(followup_text if execution_continuation else goal_text)
                 instruction = clean_text or (
                     '请查看上传的图片并按你的职责处理。' if cfg.get('mode') == 'pipeline'
                     else '请查看上传的图片并统筹处理。'
                 )
-                if not is_internal_turn and not turn_read_only and execution_continuation:
+                if allow_user_mention and not is_internal_turn and not turn_read_only and execution_continuation:
+                    if user_goal != followup_text and goal_anchor.strip_continue_goal_prefix(user_goal) != user_goal:
+                        instruction = f'{instruction}\n\n{user_goal}'
                     pending_spec = ''
                     for entry in reversed(prior_entries):
                         if entry['seq'] >= turn_start_seq:

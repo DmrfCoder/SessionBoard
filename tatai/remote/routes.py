@@ -226,6 +226,7 @@ ROUTES = (
     Route('GET', S + '/worktree/status'),
     Route('GET', S + '/worktree/diff', params=[Param('file', _worktree_file)]),
     Route('GET', S + '/team', note='单会话完整编队配置与验收详情'),
+    Route('GET', S + '/goals', note='单会话统一目标账本详情'),
     Route('GET', S + '/messages', params=[
         Param('since', NUMBER),
         Param('rev', NUMBER),
@@ -293,6 +294,7 @@ ROUTES = (
     Route('POST', S + '/title', body=JSON, max_body=1 * KIB, note='自定义或恢复会话标题'),
     Route('POST', S + '/topic', body=JSON, max_body=4 * KIB, note='更新会话群组与话题元数据'),
     Route('POST', S + '/team', body=JSON, max_body=256 * KIB, note='会话开启或调整多 Agent 协同编队'),
+    Route('POST', S + '/goals', body=JSON, max_body=256 * KIB, note='单会话统一目标账本编辑与归档'),
     Route('POST', S + '/uploads', body=IMAGE, max_body=8 * MIB),
     Route('POST', '/api/drafts/' + UUID + '/uploads', body=IMAGE, max_body=8 * MIB),
     # ---- PUT ----

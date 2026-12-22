@@ -33,12 +33,13 @@ class FinalGateAiden61FallbackTests(unittest.TestCase):
              patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids',
                           return_value=frozenset({'gpt-6.1-sol', 'team-gpt-6.1'})), \
              patch.object(app_server_bridge, '_aiden_model_quota_available_percent', return_value=80.0):
-            # All active gate tiers now normalize to lightweight fast routing on Aiden 6.1
             full_target = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='full')
-            self.assertEqual(full_target['gate_tier'], 'light')
-            self.assertEqual(full_target['model'], 'aiden_gw/gpt-6.1-sol')
-            self.assertEqual(full_target['model_provider'], 'aiden_gw')
-            self.assertEqual(full_target['aiden_route_tier'], 'aiden_primary')
+            self.assertEqual((full_target['gate_tier'], full_target['effort']), ('full', 'medium'))
+            self.assertEqual(full_target['model'], 'gpt-6.2-sol')
+            self.assertNotIn('model_provider', full_target)
+            enabled_full = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='full', allow_aiden_full=True)
+            self.assertEqual(enabled_full['gate_tier'], 'full')
+            self.assertEqual(enabled_full['model'], 'aiden_gw/gpt-6.1-sol')
 
             # light tier with healthy Aiden routes to primary aiden_gw/gpt-6.1-sol
             light_primary = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='light')

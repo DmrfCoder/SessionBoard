@@ -11,6 +11,7 @@ Permission boundary:
 """
 
 import json
+from tatai.core import goal_ledger
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -303,10 +304,12 @@ class ShareHandlers:
                     task['team'] = tpub
             for secret_key in _STRIPPED_GUEST_FIELDS:
                 task.pop(secret_key, None)
+        public_goals = goal_ledger.serialize_public_ledger(sid)
         _, _, _, _, agent_name = self._share_link_context()
         self.send_json(200, {
             'booted_at': self.server.booted_at,
-            'session': task,
+            'session': dict(task, goal_ledger=public_goals),
+            'goal_ledger': public_goals,
             'share': {
                 'share_id': record.share_id_str,
                 'mode': record.mode,

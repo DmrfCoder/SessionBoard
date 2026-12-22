@@ -7,6 +7,7 @@
 4. Human-precondition acceptance tiering (`requires_human`), SQLite migration, `final_gate`
    prompt inclusion, and non-destructive `lead` prompt v4 migration.
 """
+from functools import partial
 from contextlib import closing
 import json
 from pathlib import Path
@@ -26,7 +27,7 @@ import followup_outbox
 import session_hosts
 from tatai import paths
 from tatai.core import board as core_board
-from tatai.core import final_gate, team_orchestrator, teams
+from tatai.core import final_gate, goal_ledger, team_orchestrator, teams
 from tatai.web import handler as web_handler
 
 
@@ -676,6 +677,11 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         self.data.mkdir(parents=True)
         self.workspace.mkdir(parents=True)
         self.patches = [
+            # Exercise the real catch-up and gate using a local response with no new goals.
+            patch.object(goal_ledger, 'catch_up_sync', wraps=partial(
+                goal_ledger.catch_up_sync,
+                distiller=lambda _: {'north_stars': [], 'constraints': [], 'subtasks': []},
+            )),
             patch.object(final_gate, 'evaluate', return_value={
                 'verdict': 'PASS', 'summary': '默认门禁通过', 'hard_issues': [], 'item_updates': [],
             }),
@@ -1283,11 +1289,12 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             self.assertIn('coder 回复 #1', seen_prompts['reviewer'][1])
 
             # P3 & P4: Idle cold cache below hard ceiling AND routine fresh="true" on healthy worker both reuse;
-            # hitting hard context ceiling (>= 260k fallback) rotates coder!
+            # Exceeding the measured context threshold rotates the coder.
             coder_wsid_1 = worker_sessions_used['coder'][0]
             stale_ts = time.time() - 660.0
             self.board.sessions[coder_wsid_1].update(
                 context_tokens=270_000,
+                context_limit=300_000,
                 last_activity_at=stale_ts,
                 updated_at=stale_ts,
             )
@@ -1349,12 +1356,14 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
 
     # ----- 4. Human-precondition acceptance tiering & Lead prompt v4 migration -----
 
-    def test_requires_human_migration_parsing_detection_api_and_final_gate(self):
+    def test_requires_human_migrates_and_survives_goal_api_and_gate(self):
         sid = '1b000008-0000-4000-8000-000000000008'
-        # 1) Legacy DB without `requires_human` column: read-only returns False, write migrates via ALTER TABLE
+        # Legacy goals without human prerequisite metadata migrate with a false default.
         with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as conn, conn:
-            old_schema = teams._SCHEMA.replace('    requires_human INTEGER NOT NULL DEFAULT 0,\n', '')
-            conn.executescript(old_schema)
+            conn.execute('''CREATE TABLE team_acceptance_items(
+                id INTEGER PRIMARY KEY, root_session_id TEXT, item_key TEXT, text TEXT,
+                source TEXT, required INTEGER, status TEXT, evidence TEXT, updated_by TEXT,
+                created_at REAL, updated_at REAL)''')
             conn.execute(
                 'INSERT INTO team_acceptance_items '
                 '(root_session_id, item_key, text, source, required, status, evidence, updated_by, created_at, updated_at) '
@@ -1365,44 +1374,30 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         self.assertEqual(len(legacy_items), 1)
         self.assertFalse(legacy_items[0]['requires_human'])
 
-        # 2) Directive parsing & conservative detection
-        self.assertFalse(teams._detect_requires_human('真机回测必须小于30秒'))
-        self.assertFalse(teams._detect_requires_human('必须覆盖全部三个全链路场景'))
-        self.assertTrue(teams._detect_requires_human('需先解锁物理手机屏幕后再实机验证'))
-        self.assertTrue(teams._detect_requires_human('需要人工扫码登录账号'))
+        from tatai.web.handlers import goals
 
-        raw = '<tower-acceptance kind="human"><item>请用户解锁实体手机</item></tower-acceptance>'
-        # Backward compatible str equality + meta propagation
-        self.assertEqual(teams.parse_acceptance_directives(raw), ['请用户解锁实体手机'])
-        self.assertEqual(
-            teams.parse_acceptance_directives(raw, include_meta=True),
-            [{'text': '请用户解锁实体手机', 'requires_human': True}],
-        )
-        teams.upsert_acceptance_items(sid, teams.parse_acceptance_directives(raw), source='lead', updated_by='lead', data_dir=self.data)
-
-        # 3) HTTP acceptance_add supports explicit requires_human and exposes it via public_session_info
         self._init_session(sid)
-        handler = SimpleNamespace(server=self.board, read_browser_json=Mock(), send_json=Mock())
-        handler.read_browser_json.return_value = {
-            'action': 'acceptance_add', 'text': '自定义人工前置步骤', 'requires_human': True,
-        }
-        web_handler.Handler.handle_session_team_action(handler, sid)
+        handler = SimpleNamespace(
+            server=self.board, current_principal=lambda: SimpleNamespace(kind='owner'),
+            read_browser_json=Mock(return_value={
+                'action': 'add', 'kind': 'north_star', 'text': '自定义人工前置步骤', 'requires_human': True,
+            }), send_json=Mock(),
+        )
+        goals.post_session_goals(handler, '', Mock(group=Mock(return_value=sid)))
         code, resp = handler.send_json.call_args.args
         self.assertEqual(code, 200, resp)
-        items_by_text = {it['text']: it for it in resp['team']['acceptance_items']}
+        items_by_text = {it['text']: it for it in resp['goal_ledger']['items']}
         self.assertFalse(items_by_text['必须通过自动化单测']['requires_human'])
-        self.assertTrue(items_by_text['请用户解锁实体手机']['requires_human'])
         self.assertTrue(items_by_text['自定义人工前置步骤']['requires_human'])
 
-        # 4) format_acceptance_block tags [需人工前置] and includes early reminder
+        # The shared goal context includes the human prerequisite.
         block = teams.format_acceptance_block(sid, data_dir=self.data)
-        self.assertIn('[需人工前置]', block)
-        self.assertIn('切勿拖到最终结单', block)
+        self.assertIn('[pending · 需人工验收] 自定义人工前置步骤', block)
 
         # 5) final_gate._build_prompt carries input-vs-output evidence & instructs needs_user_waiver
         prompt = final_gate._build_prompt(
             '测试目标',
-            [{'item_key': 'k1', 'required': True, 'status': 'pending', 'text': '人工确认'}],
+            [items_by_text['自定义人工前置步骤']],
             [],
             [],
             '草稿',
@@ -1413,7 +1408,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         self.assertEqual(payload['current_turn_user_request'], '本轮测试请求')
         self.assertEqual(payload['user_goal'], '测试目标')
         self.assertEqual(payload['model_final_reply'], '草稿')
-        self.assertNotIn('acceptance_items', payload)
+        self.assertTrue(payload['active_goal_ledger']['north_stars'][0]['requires_human'])
 
     def test_daily_dev_v4_upgrades_only_factory_v3_prompt_and_docs_fresh(self):
         # The legacy factory preset contains the v4 lead prompt and documents fresh="true"
@@ -1464,6 +1459,8 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         cfg['max_role_cycles'] = 2
         self._init_session(sid, cfg)
         budget_at_audit = []
+
+        teams.upsert_acceptance_items(sid, ['耗时必须在30秒以内。'])
 
         def worker(role, full_prompt, instruction):
             if role['id'] == 'ops':
@@ -1530,6 +1527,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         cfg['max_hops'] = 1
         cfg['final_gate']['max_rejections'] = 2
         self._init_session(sid, cfg)
+        teams.upsert_acceptance_items(sid, ['耗时必须在30秒以内。'])
 
         calls = []
         gate_calls = []
@@ -1541,7 +1539,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             if rid == 'ops':
                 return ('已运行部分检查，耗时数据待补齐', f'w-ops-{len(calls)}')
             if rid == 'coder':
-                return ('已补全性能埋点与修复逻辑', f'w-coder-{len(calls)}')
+                return ('已补全性能埋点与修复逻辑，修复后实测24秒', f'w-coder-{len(calls)}')
             # lead
             if '执行反馈' in instruction:
                 lead_feedbacks.append(instruction)
@@ -1573,7 +1571,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
                 'verdict': 'PASS',
                 'summary': '复核通过',
                 'hard_issues': [],
-                'item_updates': [{'item_key': key, 'status': 'passed', 'evidence': '实测24秒'}],
+                'item_updates': [{'item_key': key, 'status': 'passed', 'evidence': f"回执 #{kwargs['receipts'][-1]['seq']} 实测24秒"}],
             }
 
         with patch.object(final_gate, 'evaluate', side_effect=fake_eval):
@@ -1598,7 +1596,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             self.assertEqual([d['role_id'] for d in cp['dynamic_remaining_delegations']], ['coder'])
 
             # The first clean verification in the new phase is productive. The remaining
-            # budget covers the serial coding wave, and both receipts reach the next gate.
+            # budget covers the serial coding wave. Full verification uses the evidence after the last write.
             team_orchestrator.start_team_turn(
                 self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
                 worker_executor=worker,
@@ -1613,7 +1611,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         self.assertEqual(calls.count('coder'), 1)
         self.assertIn('@ops', lead_feedbacks[-1])
         self.assertIn('@coder', lead_feedbacks[-1])
-        self.assertEqual({r['role'] for r in gate_calls[1]['receipts']}, {'ops', 'coder'})
+        self.assertEqual({r['role'] for r in gate_calls[1]['receipts']}, {'coder'})
         pub_done = teams.public_session_info(sid, data_dir=self.data)
         self.assertEqual(pub_done['status'], 'idle')
         self.assertEqual((pub_done['hop_count'], pub_done['budget_hop_count']), (3, 2))
@@ -1623,6 +1621,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         # 2) Parallelizable post-REJECT delegations (ops + qa) execute BOTH in a single resume wave
         sid2 = '1b000011-0000-4000-8000-000000000011'
         self._init_session(sid2, cfg)
+        teams.upsert_acceptance_items(sid2, ['耗时必须在30秒以内。'])
         gate_calls2 = []
         calls2 = []
 
@@ -1652,7 +1651,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
                 }
             return {
                 'verdict': 'PASS', 'summary': '全部通过', 'hard_issues': [],
-                'item_updates': [{'item_key': key, 'status': 'passed', 'evidence': '22秒通过'}],
+                'item_updates': [{'item_key': key, 'status': 'passed', 'evidence': f"回执 #{kwargs['receipts'][-1]['seq']} 22秒通过"}],
             }
 
         with patch.object(final_gate, 'evaluate', side_effect=fake_eval2):

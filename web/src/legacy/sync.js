@@ -132,6 +132,7 @@ async function loadMessages(){
   const id=selected,generation=selectionGeneration;
   if(!id)return;
   const reloading=fullReload;
+  const epoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   const currentTask=()=>Array.isArray(tasks)?tasks.find(t=>t.session_id===id):null;
   const controller=new AbortController();
   const target={id,stamp:currentTask()?.content_stamp,generation};
@@ -182,7 +183,7 @@ async function loadMessages(){
       const timeoutMs=(typeof boardBase!=='undefined'&&boardBase)||isRemoteBoardTransport()?25000:15000;
       data=await fetchBoardJson(conversationMessagesPath(id,have,shownRevision,shownStamp),{signal:controller.signal,priority:'high'},timeoutMs);
     }
-    if(controller.signal.aborted)return;
+    if(controller.signal.aborted||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(epoch)))return;
     if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages(serverMessages,data); // kept on one line: tests/test_conversation_scroll.cjs matches this text
     syncFailed=false;
     clearSyncRetry();
@@ -221,6 +222,12 @@ async function loadMessages(){
     const stampChanged=data.stamp!==undefined&&data.stamp!==shownStamp;
     if(data.stamp!==undefined)shownStamp=data.stamp;
     try{
+      if(data?.goal_ledger&&typeof updateSessionGoalLedger==='function'){
+        const task=currentTask();
+        if(task&&updateSessionGoalLedger(task,data.goal_ledger)&&typeof renderTeamAcceptanceBar==='function'){
+          renderTeamAcceptanceBar(task)
+        }
+      }
       if(data.unchanged===true||(merged===serverMessages&&data.revision===shownRevision&&!stampChanged)){
         const revisionChanged=data.revision!==shownRevision;
         shownRevision=data.revision;

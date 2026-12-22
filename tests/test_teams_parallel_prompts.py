@@ -591,7 +591,7 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
     def test_final_gate_medium_v1_migration_preserves_customizations(self):
         # 1) The new default and legacy daily-dev both use low effort & max_rejections=1
         fresh = teams.load_catalog(self.data)
-        self.assertEqual([p['id'] for p in fresh['presets']], ['tiered-dev'])
+        self.assertEqual([p['id'] for p in fresh['presets']], ['tiered-dev', 'tiered-dev-company'])
         self.assertEqual(len(fresh['roles']), 9)
         self.assertEqual(fresh['presets'][0]['final_gate']['effort'], 'low')
         self.assertEqual(fresh['presets'][0]['final_gate']['max_rejections'], 1)
@@ -700,7 +700,7 @@ class TeamsParallelAndPromptsTests(unittest.TestCase):
 
     def test_convergence_stall_migration_preserves_custom_presets_and_limits(self):
         restored = teams.reset_seed_catalog(self.data)
-        self.assertEqual([p['id'] for p in restored['presets']], ['tiered-dev'])
+        self.assertEqual([p['id'] for p in restored['presets']], ['tiered-dev', 'tiered-dev-company'])
         self.assertEqual(len(restored['roles']), 9)
         self.assertEqual(restored['presets'][0]['max_role_cycles'], 3)
         daily = teams.validate_team_config(teams.daily_dev_preset())

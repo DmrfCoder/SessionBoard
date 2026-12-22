@@ -136,14 +136,8 @@ class FirstPrinciplesGateAndAcceptanceTests(unittest.TestCase):
                 self.assertFalse(teams.is_planning_or_discussion_prompt(prompt), prompt)
                 self.assertFalse(teams.is_acceptance_query(prompt), prompt)
 
-        self.assertEqual(
-            teams.extract_user_acceptance_items('必须补齐单测并运行'),
-            ['必须补齐单测并运行'],
-        )
-        self.assertEqual(
-            teams.extract_user_acceptance_items('必须完成全链路开发并验证'),
-            ['必须完成全链路开发并验证'],
-        )
+        for prompt in execution_prompts:
+            self.assertEqual(teams.extract_user_acceptance_items(prompt), [])
 
         # Heavy delivery request helper & binary light gate routing for actionable delivery requests
         self.assertTrue(final_gate.has_heavy_delivery_request(turn_user_prompt='请修复并部署'))
@@ -247,18 +241,22 @@ class FirstPrinciplesGateAndAcceptanceTests(unittest.TestCase):
             'current_turn_user_request': '请按指定模型完成实现',
             'user_goal': '使用 Claude Opus 执行重构',
             'model_final_reply': '重构完成并已自检。',
+            'active_goal_ledger': {
+                'north_stars': [{'item_key': 'k1', 'text': '必须重构', 'status': None, 'requires_human': None}],
+                'constraints': [],
+            },
         })
         self.assertEqual(prompt_meta['active_rule_packs'], [])
-        self.assertEqual(prompt_meta['ledger_chars'], 0)
+        self.assertGreater(prompt_meta['ledger_chars'], 0)
 
-    def test_superseded_goal_acceptance_isolation(self):
+    def test_pending_goals_survive_turn_boundaries(self):
         items = [
             {'item_key': 'old_pre_1', 'origin_turn_seq': 100, 'created_at': 100.0, 'required': True, 'status': 'pending'},
             {'item_key': 'old_boundary', 'origin_turn_seq': 150, 'created_at': 150.0, 'required': True, 'status': 'failed'},
             {'item_key': 'active_goal_item', 'origin_turn_seq': 200, 'created_at': 200.0, 'required': True, 'status': 'pending'},
             {'item_key': 'current_turn_item', 'origin_turn_seq': 220, 'created_at': 220.0, 'required': True, 'status': 'pending'},
         ]
-        # Continuation ("没问题") of newer goal at seq=200 after an earlier closed PASS gate at seq=150
+        # A later turn and an earlier stage pass leave the same topic's goals intact.
         filtered = teams.filter_active_turn_acceptance_items(
             items,
             turn_start_seq=220,
@@ -269,9 +267,9 @@ class FirstPrinciplesGateAndAcceptanceTests(unittest.TestCase):
             goal_origin_seq=200,
             prior_goal_closed_seq=150,
         )
-        self.assertEqual([it['item_key'] for it in filtered], ['active_goal_item', 'current_turn_item'])
+        self.assertEqual([it['item_key'] for it in filtered], ['old_pre_1', 'old_boundary', 'active_goal_item', 'current_turn_item'])
 
-        # Backwards-compatible default (prior_goal_closed_seq=0) preserves existing continuation behavior
+        # Legacy turn-boundary arguments do not remove active goals.
         unfiltered = teams.filter_active_turn_acceptance_items(
             items,
             turn_start_seq=220,

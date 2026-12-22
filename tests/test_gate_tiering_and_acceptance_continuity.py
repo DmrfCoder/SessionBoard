@@ -149,10 +149,11 @@ class GateTieringAndAcceptanceContinuityTests(unittest.TestCase):
         evidence = json.loads(prompt.split('\n\n')[-1])
         self.assertEqual(
             set(evidence),
-            {'current_turn_user_request', 'user_goal', 'model_final_reply'},
+            {'current_turn_user_request', 'user_goal', 'model_final_reply', 'active_goal_ledger'},
         )
         self.assertEqual(evidence['current_turn_user_request'], '把刚采纳的结果合回主分支')
         self.assertEqual(evidence['user_goal'], '合并到主分支并提交收口')
+        self.assertEqual(evidence['active_goal_ledger']['north_stars'][0]['text'], '合回主分支')
         self.assertEqual(evidence['model_final_reply'], '已在相同代码快照上完成合并与收口。')
 
     def test_accept_final_gate_fuse_persists_snapshot_and_clears_review_history(self):
@@ -307,7 +308,7 @@ class GateTieringAndAcceptanceContinuityTests(unittest.TestCase):
                 allow_delegation=True,
             )
             self.assertIn('@1-2（mode="code"）', coord_prompt)
-            self.assertIn('@2-2（mode="review"', coord_prompt)
+            self.assertIn('显式审查派 @2-2 mode="review"', coord_prompt)
 
 
 if __name__ == '__main__':

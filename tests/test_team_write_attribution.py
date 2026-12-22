@@ -809,12 +809,19 @@ class OrchestratorWriteAttributionTests(unittest.TestCase):
         self.assertEqual(audit['gate_tier'], 'light')
 
     def test_gate_filters_workspace_and_preserves_prior_passed_items(self):
+        self._git(self.repo, 'init', '-q')
+        self._git(self.repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+                  'commit', '--allow-empty', '-qm', 'baseline')
         initial = team_orchestrator._snapshot_workspace_files(str(self.repo))
         (self.repo / 'own.py').write_text('own session\n', encoding='utf-8')
         (self.repo / 'concurrent.py').write_text('other session\n', encoding='utf-8')
         teams.upsert_acceptance_items(self.sid, ['必须完成本机验签', '必须完成线上校验'])
         items = {item['text']: item['item_key'] for item in teams.list_acceptance_items(self.sid)}
-        passed = {'item_key': items['必须完成本机验签'], 'evidence': '严格验签退出码 0'}
+        first_seq = teams.append_ledger_entry(
+            self.sid, 'role_reply', '严格验签退出码 0', role_id='ops',
+            meta={'permission_mode': 'standard', 'changed_files': ['own.py']},
+        )
+        passed = {'item_key': items['必须完成本机验签'], 'evidence': f'回执 #{first_seq} 严格验签退出码 0'}
         issue = {
             'category': 'unmet_criterion', 'item_key': items['必须完成线上校验'],
             'reason': '缺线上截图', 'action_required': 'needs_execution',
@@ -828,15 +835,15 @@ class OrchestratorWriteAttributionTests(unittest.TestCase):
 
         def evaluate(target, cwd, *, prior_gate_anchors, **kwargs):
             observed.append(prior_gate_anchors)
-            self.assertEqual(kwargs['workspace_status'], ['A own.py'])
+            self.assertEqual(kwargs['workspace_status'], ['?? own.py'])
             return next(audits)
 
-        result = {'clean_reply': '安装完成。', 'changed_files': ['own.py'], 'reply_meta': {'host': 'antigravity'}}
+        result = {'clean_reply': '安装完成。', 'changed_files': [], 'reply_meta': {'host': 'antigravity'}}
         with patch.object(final_gate, 'evaluate', new=evaluate):
             first = self._audit(result, initial=initial, prompt='请部署并验收。')
             teams.append_ledger_entry(
                 self.sid, 'role_reply', '已补充线上截图，页面和资源返回 HTTP 200。',
-                role_id='ops', meta={'permission_mode': 'write', 'changed_files': ['own.py']},
+                role_id='ops', meta={'permission_mode': 'standard', 'changed_files': []},
             )
             second = self._audit(result, initial=initial, round_number=2, prompt='请部署并验收。')
         persisted = dict(passed, item_text='必须完成本机验签')

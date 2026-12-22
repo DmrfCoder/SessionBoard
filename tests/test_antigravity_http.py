@@ -393,6 +393,21 @@ class AntigravityHttpTests(unittest.TestCase):
         next_app = self.hook('PreInvocation', invocationNum=3)
         self.assertEqual(next_app['output'], {})
 
+    def test_goal_tail_waits_for_card_change(self):
+        from tatai.core import goal_ledger
+
+        first = self.hook('PreInvocation', turnId='original', lastUserInput='<USER_REQUEST>验证原始目标</USER_REQUEST>')
+        sid = first['session_id']
+        self.assertNotIn('injectSteps', first['output'])
+        goal_ledger.add_item(sid, 'north_star', '人工确认的总目标')
+        second = self.hook('PreInvocation', turnId='update', lastUserInput='<USER_REQUEST>继续</USER_REQUEST>')
+        context = second['output']['injectSteps'][0]['systemMessage']['systemMessage']
+        self.assertIn('人工确认的总目标', context)
+        third = self.hook('PreInvocation', turnId='followup', lastUserInput='<USER_REQUEST>补充验证条件</USER_REQUEST>')
+        self.assertNotIn('injectSteps', third['output'])
+        self.assertEqual([row['text'] for row in goal_ledger.get_session_ledger(sid)['pending_messages']],
+                         ['验证原始目标', '补充验证条件'])
+
     def test_late_hooks_keep_completed_reply_visible_until_new_invocation(self):
         gemini_home = self.root / 'gemini'
         gemini_patch = patch.object(antigravity_sessions, 'GEMINI_HOME', gemini_home)

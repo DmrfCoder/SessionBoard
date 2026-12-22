@@ -486,7 +486,7 @@ class FinalGateTests(unittest.TestCase):
             with self.subTest(mixed=mixed):
                 self.assertFalse(final_gate._is_pure_low_risk_asset_changes(mixed))
 
-    def test_resolve_gate_target_always_uses_light_and_abundant_codex(self):
+    def test_resolve_gate_target_uses_abundant_codex_for_light_and_configured_effort_for_full(self):
         import app_server_bridge
         cfg = {**self.cfg, 'final_gate': {'enabled': True, 'host': 'codex', 'model': '', 'effort': 'high'}}
         healthy_route = {
@@ -495,14 +495,15 @@ class FinalGateTests(unittest.TestCase):
             'reason': 'aiden_primary_available',
         }
         with patch.object(app_server_bridge, 'resolve_aiden_61_route', return_value=healthy_route) as mock_route:
-            for requested_mode in ('light', 'full'):
-                target = final_gate.resolve_gate_target(cfg, '/unused', gate_mode=requested_mode)
-                self.assertEqual(target['gate_tier'], 'light')
-                self.assertEqual(target['effort'], 'low')
-                self.assertEqual(target['model'], 'aiden_gw/gpt-6.1-sol')
-                self.assertEqual(target['model_provider'], 'aiden_gw')
-                self.assertEqual(target['aiden_route_tier'], 'aiden_primary')
-            self.assertEqual(mock_route.call_count, 2)
+            target = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='light')
+            self.assertEqual(target['gate_tier'], 'light')
+            self.assertEqual(target['effort'], 'low')
+            self.assertEqual(target['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertEqual(target['model_provider'], 'aiden_gw')
+            self.assertEqual(target['aiden_route_tier'], 'aiden_primary')
+            full = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='full')
+            self.assertEqual((full['gate_tier'], full['effort'], full['model']), ('full', 'high', 'gpt-6.2-sol'))
+            mock_route.assert_called_once()
 
         unavailable_route = {
             'model': 'gpt-6.2-sol', 'wire_model': 'gpt-6.2-sol',
@@ -894,8 +895,9 @@ class FinalGateTests(unittest.TestCase):
         payload = json.loads(encoded)
         self.assertEqual(
             set(payload),
-            {'current_turn_user_request', 'user_goal', 'model_final_reply'},
+            {'current_turn_user_request', 'user_goal', 'model_final_reply', 'active_goal_ledger'},
         )
+        self.assertEqual(payload['active_goal_ledger']['north_stars'][0]['item_key'], 'k1')
         self.assertLessEqual(len(payload['current_turn_user_request']), 2500)
         self.assertLessEqual(len(payload['user_goal']), 2500)
         self.assertLessEqual(len(payload['model_final_reply']), 6000)
@@ -903,7 +905,7 @@ class FinalGateTests(unittest.TestCase):
         self.assertTrue(payload['model_final_reply'].endswith('草稿尾'))
         self.assertEqual(meta['prompt_chars'], len(prompt))
         self.assertEqual(meta['guidance_chars'], len(guidance))
-        self.assertEqual(meta['ledger_chars'], 0)
+        self.assertGreater(meta['ledger_chars'], 0)
         self.assertEqual(meta['active_rule_packs'], [])
 
         # Identical user_goal and turn_user_prompt omits user_goal
@@ -1067,8 +1069,9 @@ class FinalGateTests(unittest.TestCase):
         evidence = json.loads(payload)
         self.assertEqual(
             set(evidence),
-            {'current_turn_user_request', 'user_goal', 'model_final_reply'},
+            {'current_turn_user_request', 'user_goal', 'model_final_reply', 'active_goal_ledger'},
         )
+        self.assertEqual(evidence['active_goal_ledger']['north_stars'][0]['item_key'], 'k1')
         self.assertEqual(evidence['model_final_reply'], '已完成导出并通过单测')
 
     def test_build_prompt_includes_user_confirmations_only_when_non_empty(self):
@@ -1432,8 +1435,9 @@ class FinalGateTests(unittest.TestCase):
         self.assertNotIn('original_role_receipts', evidence)
         self.assertEqual(
             set(evidence),
-            {'current_turn_user_request', 'user_goal', 'model_final_reply'},
+            {'current_turn_user_request', 'user_goal', 'model_final_reply', 'active_goal_ledger'},
         )
+        self.assertEqual(evidence['active_goal_ledger']['north_stars'][0]['item_key'], 'verify')
 
         with patch.object(final_gate.app_server_bridge, 'resolve_codex_cli', return_value='/bin/codex'), \
              patch.object(final_gate.app_server_bridge, 'resolve_aiden_61_route', return_value=None, create=True):

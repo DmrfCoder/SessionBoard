@@ -23,9 +23,10 @@ import followup_outbox
 import session_hosts
 
 from tatai import paths
-from tatai.core import hook_bridge, teams, worktree_integrator
+from tatai.core import goal_ledger, hook_bridge, teams, worktree_integrator
 from tatai.core.dispatch import (
-    dispatch_antigravity_sidecar_followup, dispatch_ready_cli_followups, launch_cli_followup_spec,
+    _automatic_followup, dispatch_antigravity_sidecar_followup, dispatch_ready_cli_followups,
+    launch_cli_followup_spec,
     register_followup_intent, resolve_session_confirmation,
 )
 from tatai.core.followup_state import (
@@ -66,7 +67,7 @@ from tatai.hosts.origins import resolve_session_origin
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.handlers.worktree import (
     antigravity_worktree_prompt, apply_conflict_activity_guard, arm_worktree_auto_merge, bound_worktree, conflict_records,
-    restore_cleaned_worktree_cwd, worktree_gc_admission, worktree_store,
+    is_background_turn_trigger, restore_cleaned_worktree_cwd, worktree_gc_admission, worktree_store,
 )
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS, MAX_QUESTION_CHARS, MAX_WORKFLOW_PROMPT_CHARS
 
@@ -134,6 +135,37 @@ def _is_manual_queued_followup(spec):
     return not (
         spec.get('guest_name') or spec.get('guest_tool_policy') or spec.get('workflow') or spec.get('workflow_read_only')
         or spec.get('stage') or str(spec.get('request_id') or '').startswith('workflow_')
+    )
+
+
+def _should_record_board_goal(board, sid, request_id, workflow, payload, *, request_sid=None):
+    candidates = tuple(dict.fromkeys(value for value in (sid, request_sid) if value))
+    if workflow is not None or payload.get('internal_team_step'):
+        return False
+    if not isinstance(payload.get('input_kind'), str):
+        payload = dict(payload, input_kind=None)
+    if _automatic_followup(payload):
+        return False
+    with board.lock:
+        task = board.sessions.get(sid) or {}
+        if task.get('is_team_worker') or task.get('team_root_session_id'):
+            return False
+    return not (
+        any(teams.is_team_session(value) or teams.root_for_worker_session(value) for value in candidates)
+        or hook_bridge._is_worktree_deploy_session(board, candidates)
+        or is_background_turn_trigger(request_id=request_id, session_id=sid)
+    )
+
+
+def _record_board_goal(sid, text, request_id, messages, cwd):
+    if not text:
+        return
+    excerpt = next((msg['text'][-2000:] for msg in reversed(messages)
+                    if msg.get('role') == 'assistant' and isinstance(msg.get('text'), str)
+                    and msg['text'].strip()), '')
+    goal_ledger.record_user_message(
+        sid, text, request_id=request_id, source='board', assistant_context=excerpt,
+        trigger_distill=True, cwd=cwd,
     )
 
 
@@ -1170,6 +1202,9 @@ class FollowupHandlers:
             return
         if messages is None:
             messages = read_transcript(self.server, session_id)['messages']
+        record_goal = _should_record_board_goal(
+            self.server, session_id, request_id, workflow, payload, request_sid=request_session_id,
+        )
         baseline_count = len(messages)
         baseline_matches = followup_outbox.count_matches(messages, prompt, image_ids, request_id)
         workflow_policy = {'workflow_read_only': True} if workflow and workflow['read_only'] else {}
@@ -1244,6 +1279,8 @@ class FollowupHandlers:
                                 live_task['answered_desktop_question_step'] = step_index
                                 live_task.pop('desktop_awaiting_question', None)
                     if resolved_q:
+                        if record_goal:
+                            _record_board_goal(session_id, intent_text, request_id, messages, task_snap.get('cwd'))
                         if live_task is not None:
                             now_q = time.time()
                             live_task.update(needs_input=False, last_activity_at=now_q, updated_at=now_q)
@@ -1322,6 +1359,8 @@ class FollowupHandlers:
                     or (previous and previous.get('status') == 'waiting_session')
                 )
             )
+            if record_goal:
+                _record_board_goal(session_id, intent_text, request_id, messages, task.get('cwd'))
             if use_app_sidecar:
                 record = bound_worktree(self.server, session_id)
                 internal = bool(stage == 'restating' or guest_extra.get('workflow_read_only')
@@ -1919,6 +1958,9 @@ class FollowupHandlers:
             messages = read_transcript(self.server, session_id)['messages']
             if provider == 'trae':
                 messages = [present_trae_reference_message(msg) for msg in messages]
+        record_goal = _should_record_board_goal(
+            self.server, session_id, request_id, workflow, payload, request_sid=request_session_id,
+        )
         baseline_count = len(messages)
         baseline_matches = followup_outbox.count_matches(messages, prompt, image_ids, request_id)
         workflow_policy = {'workflow_read_only': True} if workflow and workflow['read_only'] else {}
@@ -1961,6 +2003,8 @@ class FollowupHandlers:
                     begin_board_request(session_id, request_question)
                 else:
                     request_prompt = request_question
+                if record_goal:
+                    _record_board_goal(session_id, intent_text, request_id, messages, task.get('cwd'))
                 from trae_native_bridge import TraeNativeBridge
                 now = time.time()
                 bridge = TraeNativeBridge(session_id, request_prompt, self.server.update_followup, self.server.rollout_paths.get(session_id), paths.DATA_DIR / 'companion.log', model=model, effort=effort, request_id=request_id)
@@ -2071,6 +2115,8 @@ class FollowupHandlers:
                     except Exception:
                         pass
                     with self.server.lock:
+                        if record_goal:
+                            _record_board_goal(session_id, intent_text, request_id, messages, task.get('cwd'))
                         self.server.record_followup_request(session_id, request_id)
                         _clear_settled_followup(self.server, session_id)
                     svc = getattr(self.server, '_feishu_service', None)
@@ -2143,6 +2189,8 @@ class FollowupHandlers:
                 **guest_extra,
                 **_workflow_dispatch_fields(workflow),
             }
+            if record_goal:
+                _record_board_goal(session_id, intent_text, request_id, messages, task.get('cwd'))
             saved_image_paths = [str(p) for p in image_paths]
             active_in_flight = bool(previous and previous.get('status') in {'starting', 'running', 'waiting_relay'})
             should_queue = bool(

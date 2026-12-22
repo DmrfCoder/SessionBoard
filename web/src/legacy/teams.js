@@ -31,7 +31,7 @@ function activeTeamCatalogComputerId() {
 const sessionTeamDetailCache = new Map();
 const SESSION_TEAM_DETAIL_LIMIT = 32;
 const SESSION_TEAM_DETAIL_FIELDS = [
-  'acceptance_items', 'final_gate', 'research_route', 'max_hops', 'max_revisions',
+  'acceptance_items', 'goal_ledger', 'final_gate', 'research_route', 'max_hops', 'max_revisions',
   'max_role_cycles', 'stage_budget_minutes', 'stage_budget_uncached_tokens', 'auto_resume_on_restart',
 ];
 const SESSION_TEAM_ROLE_FIELDS = ['id', 'mention', 'name', 'color', 'host', 'model', 'level', 'enabled', 'optional'];
@@ -4378,12 +4378,16 @@ function renderTeamFlowMetricGroup(stats, metric, tones, modelStats = []) {
 }
 
 const teamAcceptanceBySession = new Map();
-const TEAM_ACCEPTANCE_STATUS = {pending: '待验证', passed: '已通过', failed: '未通过', waived: '已豁免'};
+const TEAM_ACCEPTANCE_STATUS = {
+  pending: '待实测', passed: '已达标', stale: '过期需复验', failed: '未达标', waived: '已豁免',
+  active: '生效', retired: '已退役', open: '进行中', folded: '已折叠',
+};
+const TEAM_GOAL_KINDS = {north_star: '总目标', constraint: '红线约束', subtask: '子任务'};
 
 function teamAcceptanceCanEdit(task) {
   const guest = (typeof isShareGuest === 'function' && isShareGuest())
-    || (typeof Tatai !== 'undefined' && !!Tatai.shareGuest);
-  return !!task?.team?.enabled && !guest;
+    || (typeof Tatai !== 'undefined' && !!Tatai.shareGuest?.active);
+  return !!task?.session_id && !guest;
 }
 
 function teamAcceptanceElement(tag, className, value = '') {
@@ -4393,76 +4397,158 @@ function teamAcceptanceElement(tag, className, value = '') {
   return el;
 }
 
+function teamGoalLedger(task) {
+  return task?.goal_ledger || task?.team?.goal_ledger;
+}
+
+function teamGoalView(sid) {
+  const epoch = typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '';
+  const computer = activeTeamCatalogComputerId();
+  const generation = typeof selectionGeneration === 'number' ? selectionGeneration : null;
+  const sameComputer = () => computer === activeTeamCatalogComputerId()
+    && (typeof isCurrentComputerEpoch !== 'function' || isCurrentComputerEpoch(epoch));
+  const currentTask = () => sameComputer() ? tasks.find((entry) => entry.session_id === sid) : null;
+  return {
+    key: JSON.stringify([computer, epoch, sid]),
+    requestKey: JSON.stringify([computer, epoch, sid, generation]),
+    currentTask,
+    isSelected: () => sameComputer() && selected === sid
+      && (generation === null || selectionGeneration === generation),
+  };
+}
+
+function compareTeamGoalLedger(a, b) {
+  return (Number(a?.epoch || 1) - Number(b?.epoch || 1))
+    || (Number(a?.ledger_version || 0) - Number(b?.ledger_version || 0));
+}
+
+function updateSessionGoalLedger(task, ledger) {
+  const current = teamGoalLedger(task);
+  if (current && compareTeamGoalLedger(ledger, current) < 0) return false;
+  if (current === ledger) return false;
+  task.goal_ledger = ledger;
+  return true;
+}
+
+function reloadTeamGoalCard(task, state, ledger) {
+  const sid = task.session_id;
+  const view = teamGoalView(sid);
+  if (!view.isSelected()) return;
+  const attempt = JSON.stringify([view.requestKey, ledger.epoch, ledger.ledger_version]);
+  if (state.load?.key === attempt) return;
+  const load = {key: attempt, pending: true, error: ''};
+  state.load = load;
+  void (async () => {
+    try {
+      const response = await fetch('/api/sessions/' + encodeURIComponent(sid) + '/goals', {cache: 'no-store'});
+      const data = await readJson(response);
+      if (!response.ok || !data?.goal_ledger) throw new Error(data?.error || '读取目标卡失败');
+      if (!view.isSelected() || state.load !== load) return;
+      const current = view.currentTask();
+      const latest = teamGoalLedger(current);
+      if (current && (!latest || latest.slim || compareTeamGoalLedger(data.goal_ledger, latest) > 0)
+          && updateSessionGoalLedger(current, data.goal_ledger)) {
+        state.fullLedger = data.goal_ledger;
+        if (typeof saveSessionListSnapshot === 'function') saveSessionListSnapshot();
+      }
+    } catch (error) {
+      load.error = error.message || '读取目标卡失败';
+    } finally {
+      load.pending = false;
+      if (view.isSelected() && state.load === load) renderTeamAcceptanceBar(view.currentTask());
+    }
+  })();
+}
+
 async function submitTeamAcceptance(task, state, payload) {
   if (state.busy || !teamAcceptanceCanEdit(task)) return;
   const sid = task.session_id;
-  const epoch = typeof currentComputerEpoch === 'function' ? currentComputerEpoch() : '';
-  const sameComputer = () => typeof isCurrentComputerEpoch !== 'function' || isCurrentComputerEpoch(epoch);
-  const currentTask = () => sameComputer() && tasks.find((entry) => entry.session_id === sid);
+  const view = teamGoalView(sid);
+  if (!view.isSelected()) return;
   const renderCurrent = () => {
-    const current = currentTask();
+    const current = view.currentTask();
     if (current && selected === sid) renderTeamFlowBar(current);
   };
   state.busy = true;
   state.error = '';
+  state.resumeFocus = document.activeElement?.dataset?.acceptanceFocus || '';
   renderCurrent();
-  let acknowledged = false;
   try {
-    const response = await fetch('/api/sessions/' + encodeURIComponent(sid) + '/team', {
+    const response = await fetch('/api/sessions/' + encodeURIComponent(sid) + '/goals', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(payload),
     });
     const data = await readJson(response);
-    if (!response.ok || !data?.ok || !data.team) throw new Error(data?.error || '更新验收清单失败');
-    if (sameComputer()) cacheSessionTeamMutation(sid, data);
-    const current = currentTask();
+    if (!response.ok || !data?.ok || !data.goal_ledger) throw new Error(data?.error || '更新目标卡失败');
+    const current = view.currentTask();
     if (current) {
-      current.team = data.team;
-      state.acknowledgedItems = data.team.acceptance_items || [];
-      acknowledged = true;
+      if (updateSessionGoalLedger(current, data.goal_ledger)) state.fullLedger = data.goal_ledger;
+      if (Object.hasOwn(data, 'team')) {
+        cacheSessionTeamMutation(sid, data);
+        current.team = data.team;
+      }
+      if (typeof saveSessionListSnapshot === 'function') saveSessionListSnapshot();
     }
-    if (payload.action === 'acceptance_add') {
+    if (payload.action === 'add' || payload.action === 'archive_epoch') {
       state.addText = '';
       state.addRequiresHuman = false;
-      const bar = $('team-acceptance-bar');
-      if (bar?._acceptanceHumanCheckbox) bar._acceptanceHumanCheckbox.checked = false;
     }
-    if (payload.action === 'acceptance_waive' || payload.item_key === state.waiveKey) {
-      state.waiveKey = '';
-      state.reason = '';
-    }
+    if (payload.item_key === state.itemForm?.key || payload.action === 'archive_epoch') state.itemForm = null;
+    if (payload.action === 'archive_epoch') state.openSections.clear();
   } catch (error) {
-    state.error = error.message || '更新验收清单失败';
+    state.error = error.message || '更新目标卡失败';
   } finally {
     state.busy = false;
     renderCurrent();
   }
-  if (acknowledged && typeof refresh === 'function') {
-    const items = state.acknowledgedItems;
-    try {
-      await refresh({silent: true});
-    } catch (error) {
-      // The successful mutation response already updated the local view.
-    } finally {
-      if (state.acknowledgedItems === items) state.acknowledgedItems = null;
-      renderCurrent();
-    }
+}
+
+function teamGoalCounts(items, pending) {
+  const counts = {north_star_open: 0, north_star_passed: 0, north_star_stale: 0,
+    north_star_failed: 0, north_star_waived: 0, constraints_active: 0, pending_raw: pending.length};
+  for (const item of items) {
+    if (item.kind === 'north_star') {
+      const key = 'north_star_' + (item.status === 'pending' ? 'open' : item.status);
+      if (Object.hasOwn(counts, key)) counts[key]++;
+    } else if (item.kind === 'constraint' && item.status === 'active') counts.constraints_active++;
   }
+  return counts;
 }
 
 function renderTeamAcceptanceBar(task) {
   const sid = task?.session_id;
-  const key = JSON.stringify([activeTeamCatalogComputerId(), sid]);
+  const view = teamGoalView(sid);
+  const key = view.key;
   const cached = teamAcceptanceBySession.get(key);
-  const source = task?.team?.acceptance_items || task?.acceptance_items;
-  const syncing = source === undefined && !cached?.acknowledgedItems
-    && (task?.team?.slim || (typeof tasksHydratedFromCache === 'boolean' && tasksHydratedFromCache));
-  const items = cached?.acknowledgedItems || (Array.isArray(source) ? source : []);
+  const live = teamGoalLedger(task);
+  const legacy = !live && Array.isArray(task?.team?.acceptance_items);
+  const ledger = live || (legacy ? {
+    items: task.team.acceptance_items.map(item => ({...item, kind: 'north_star'})),
+  } : null);
+  let current = ledger;
+  const saved = cached?.fullLedger;
+  if (live && saved) {
+    const order = compareTeamGoalLedger(live, saved);
+    if (order < 0) current = saved;
+    else if (order === 0 && live.slim) current = {...saved, ...live, items: saved.items, pending_messages: saved.pending_messages, slim: false};
+    if (current !== ledger) task.goal_ledger = current;
+  }
+  const items = Array.isArray(current?.items) ? current.items : [];
+  const pending = Array.isArray(current?.pending_messages) ? current.pending_messages : [];
+  const counts = current?.counts || teamGoalCounts(items, pending);
+  const distilling = current?.distill_status === 'running';
+  const distillFailed = current?.distill_status === 'failed';
+  const northStars = items.filter(item => item.kind === 'north_star');
+  const total = ['open', 'passed', 'stale', 'failed', 'waived']
+    .reduce((sum, status) => sum + (Number(counts['north_star_' + status]) || 0), 0);
+  const itemCount = total + Number(counts.constraints_active || 0) + Number(counts.subtasks_open || 0)
+    + Number(counts.subtasks_folded || 0);
   let bar = $('team-acceptance-bar');
   const previousHidden = bar?.hidden ?? true;
   const previousHeight = bar?.offsetHeight ?? 0;
-  if (!sid || (!task?.team?.enabled && !items.length)) {
+  if (!sid || (!task?.team?.enabled && !items.length && !itemCount && !counts.pending_raw && !distilling && !distillFailed
+      && !current?.slim && !(current?.epoch > 1) && !cached?.expanded)) {
     if (bar) {
       bar.hidden = true;
       bar._acceptanceKey = '';
@@ -4471,197 +4557,280 @@ function renderTeamAcceptanceBar(task) {
     }
     return;
   }
-  const conv = $('conversation');
   if (!bar) {
+    const conv = $('conversation');
     if (!conv?.parentElement) return;
     bar = teamAcceptanceElement('section', 'team-acceptance-bar');
     bar.id = 'team-acceptance-bar';
-    bar.setAttribute('aria-label', '任务验收清单');
+    bar.setAttribute('aria-label', '会话目标卡');
     conv.parentElement.insertBefore(bar, conv);
   }
-  const state = cached || {expanded: false, busy: false, error: '', addText: '', addRequiresHuman: false, waiveKey: '', reason: ''};
+  const state = cached || {expanded: false, busy: false, error: '', addText: '', addKind: 'north_star',
+    addRequiresHuman: false, itemForm: null, openSections: new Set()};
+  if (live && !current.slim && Array.isArray(current.items)) state.fullLedger = current;
   teamAcceptanceBySession.delete(key);
   teamAcceptanceBySession.set(key, state);
   if (teamAcceptanceBySession.size > 60) teamAcceptanceBySession.delete(teamAcceptanceBySession.keys().next().value);
-  const editable = teamAcceptanceCanEdit(task);
-  if (state.waiveKey && !items.some((item) => item.item_key === state.waiveKey && ['pending', 'failed'].includes(item.status))) {
-    state.waiveKey = '';
-    state.reason = '';
-  }
-  const renderKey = JSON.stringify([key, editable, syncing, state.expanded, state.busy, state.error, state.waiveKey, items]);
+
+  if (current?.slim && (state.expanded || !Array.isArray(current.items))) reloadTeamGoalCard(task, state, current);
+  const syncing = !!current?.slim && !!state.load?.pending;
+  const loadError = current?.slim && state.load?.error;
+  const ownerEditable = !legacy && teamAcceptanceCanEdit(task);
+  const editable = ownerEditable && !current?.slim;
+  if (state.itemForm && (!items.some(item => item.item_key === state.itemForm.key)
+      || state.itemForm.epoch !== (current?.epoch || 1))) state.itemForm = null;
+  const renderKey = JSON.stringify([key, editable, syncing, loadError, current?.epoch, current?.distill_status,
+    current?.distill_error, counts, state.expanded, state.busy, state.error, state.itemForm?.action,
+    state.itemForm?.key, state.expanded ? [items, pending] : null]);
   if (!bar.hidden && bar._acceptanceKey === renderKey) return;
   const ownerChanged = bar._acceptanceOwner !== key;
   const previousScroll = ownerChanged ? 0 : bar._acceptancePanel?.scrollTop || 0;
   const oldFocus = !ownerChanged && bar.contains?.(document.activeElement) ? document.activeElement : null;
-  const focusKey = oldFocus?.dataset?.acceptanceFocus || '';
+  const focusKey = oldFocus?.dataset?.acceptanceFocus || (!state.busy ? state.resumeFocus : '') || '';
   bar._acceptanceOwner = key;
   bar._acceptanceKey = renderKey;
-  bar._acceptanceWaiverInput = null;
   bar.hidden = false;
 
-  const counts = {pending: 0, passed: 0, failed: 0, waived: 0};
-  const buttons = new Map();
-  for (const item of items) counts[Object.hasOwn(TEAM_ACCEPTANCE_STATUS, item.status) ? item.status : 'pending']++;
+  const fields = new Map();
+  const rerender = (focus) => {
+    const latest = view.currentTask();
+    if (!view.isSelected() || !latest) return;
+    state.resumeFocus = focus;
+    renderTeamAcceptanceBar(latest);
+  };
   const summary = teamAcceptanceElement('button', 'team-acceptance-toggle');
   summary.type = 'button';
   summary.dataset.acceptanceFocus = 'summary';
   summary.setAttribute('aria-expanded', String(state.expanded));
   summary.setAttribute('aria-controls', 'team-acceptance-panel');
-  summary.append(teamAcceptanceElement('span', 'team-acceptance-title', '验收清单'));
-  const badges = items.length
-    ? [
-        [`${counts.passed}/${items.length} 通过`, 'pass'],
-        ...(counts.failed ? [[`${counts.failed} 未过`, 'fail']] : []),
-        ...(counts.pending ? [[`${counts.pending} 待验`, 'pending']] : []),
-        ...(counts.waived ? [[`${counts.waived} 豁免`, 'waived']] : []),
-      ]
-    : [[syncing ? '同步中…' : '暂无必检项', 'pending']];
-  for (const [label, tone] of badges) summary.append(teamAcceptanceElement('span', 'team-acceptance-count is-' + tone, label));
+  summary.append(teamAcceptanceElement('span', 'team-acceptance-title', '目标卡'));
+  if (current?.epoch > 1) summary.append(teamAcceptanceElement('span', 'team-acceptance-count', '主题 #' + current.epoch));
+  const badge = (text, tone) => summary.append(teamAcceptanceElement('span', 'team-acceptance-count is-' + tone, text));
+  if (total) badge((counts.north_star_passed || 0) + '/' + total + ' 总目标达标', 'pass');
+  for (const [name, label, tone] of [
+    ['north_star_stale', '过期需复验', 'stale'], ['north_star_failed', '未达标', 'fail'],
+    ['north_star_open', '待实测', 'pending'], ['constraints_active', '生效红线', 'pending'],
+    ['pending_raw', '待入账', 'pending'],
+  ]) {
+    if (counts[name]) badge(counts[name] + ' ' + label, tone);
+  }
+  if (distilling) badge('蒸馏中…', 'pending');
+  if (distillFailed) badge('蒸馏失败', 'fail');
+  if (syncing || (!current && task?.team?.slim)) badge('同步中…', 'pending');
   const caret = teamAcceptanceElement('span', 'team-acceptance-caret', state.expanded ? '⌃' : '⌄');
   caret.setAttribute('aria-hidden', 'true');
   summary.append(caret);
   summary.addEventListener('click', () => {
     state.expanded = !state.expanded;
-    renderTeamAcceptanceBar(task);
-    $('team-acceptance-bar')?._acceptanceToggle?.focus?.();
+    rerender('summary');
   });
-  buttons.set('summary', summary);
+  fields.set('summary', summary);
   bar._acceptanceToggle = summary;
   bar.replaceChildren(summary);
+  bar._acceptancePanel = null;
   if (!state.expanded) {
-    bar._acceptancePanel = null;
+    if (focusKey || state.resumeFocus) summary.focus?.({preventScroll: true});
+    state.resumeFocus = '';
     keepBottomAfterTeamBarChange(bar, previousHidden, previousHeight);
     return;
   }
+
   const panel = teamAcceptanceElement('div', 'team-acceptance-panel');
   panel.id = 'team-acceptance-panel';
   panel.setAttribute('aria-busy', String(state.busy || syncing));
-  const addButton = (row, label, focus, listener, type = 'button') => {
-    const button = teamAcceptanceElement('button', 'team-acceptance-action', label);
-    button.type = type;
-    button.disabled = state.busy;
-    button.dataset.acceptanceFocus = focus;
-    if (listener) button.addEventListener('click', listener);
-    buttons.set(focus, button);
-    row.append(button);
+  const rememberField = (el, focus) => {
+    el.dataset.acceptanceFocus = focus;
+    el.disabled = state.busy;
+    fields.set(focus, el);
+    return el;
   };
-  const inputField = (value, label, focus, maxLength, onInput) => {
-    const input = teamAcceptanceElement('input', 'team-acceptance-input');
-    input.type = 'text';
+  const addButton = (row, label, focus, listener, type = 'button') => {
+    const button = rememberField(teamAcceptanceElement('button', 'team-acceptance-action', label), focus);
+    button.type = type;
+    if (listener) button.addEventListener('click', listener);
+    row.append(button);
+    return button;
+  };
+  const inputField = (value, label, focus, onInput, {multiline = false} = {}) => {
+    const input = rememberField(teamAcceptanceElement(multiline ? 'textarea' : 'input', 'team-acceptance-input'), focus);
+    if (multiline) input.rows = 2;
+    else input.type = 'text';
     input.value = value;
-    input.maxLength = maxLength;
-    input.disabled = state.busy;
-    input.dataset.acceptanceFocus = focus;
     input.setAttribute('aria-label', label);
     input.placeholder = label;
     input.addEventListener('input', () => onInput(input.value));
-    buttons.set(focus, input);
     return input;
   };
-  if (state.error) {
-    const error = teamAcceptanceElement('div', 'team-acceptance-error', state.error);
-    error.setAttribute('role', 'alert');
-    panel.append(error);
+  const send = (payload) => submitTeamAcceptance(task, state, payload);
+  const notice = (text, role, className = 'team-acceptance-source') => {
+    const el = teamAcceptanceElement('div', className, text);
+    el.setAttribute('role', role);
+    panel.append(el);
+    return el;
+  };
+  if (state.error) notice(state.error, 'alert', 'team-acceptance-error');
+  if (loadError) {
+    const error = notice(loadError, 'alert', 'team-acceptance-error');
+    addButton(error, '重新加载', 'reload', () => {
+      state.load = null;
+      rerender('summary');
+    });
   }
-  if (state.busy) {
-    const notice = teamAcceptanceElement('div', 'team-acceptance-source', '正在更新验收清单…');
-    notice.setAttribute('role', 'status');
-    panel.append(notice);
+  if (state.busy || syncing) notice(state.busy ? '正在更新目标卡…' : '正在读取完整目标卡…', 'status');
+  if (distillFailed) {
+    const errorText = String(current.distill_error || '待入账原话已保留');
+    const error = notice(errorText.length > 180 ? errorText.slice(0, 179) + '…' : errorText, 'alert', 'team-acceptance-error');
+    if (ownerEditable) addButton(error, '重试蒸馏', 'retry', () => send({action: 'retry_distill'}));
   }
+
   if (editable) {
+    const toolbar = teamAcceptanceElement('div', 'team-acceptance-toolbar');
     const form = teamAcceptanceElement('form', 'team-acceptance-form');
-    const input = inputField(state.addText, '＋ 追加必检项', 'add-input', 1200, (value) => { state.addText = value; });
+    const kind = rememberField(teamAcceptanceElement('select', 'team-acceptance-select'), 'add-kind');
+    kind.setAttribute('aria-label', '目标条目类型');
+    for (const [value, label] of Object.entries(TEAM_GOAL_KINDS)) {
+      const option = teamAcceptanceElement('option', '', label);
+      option.value = value;
+      kind.append(option);
+    }
+    kind.value = state.addKind;
+    const input = inputField(state.addText, '输入目标条目', 'add-input', (value) => { state.addText = value; });
     input.required = true;
     const humanToggle = teamAcceptanceElement('label', 'team-acceptance-human-toggle');
-    humanToggle.title = '勾选表示该项需要人工前置条件（如解锁物理设备、扫码登录等）';
-    const humanCb = teamAcceptanceElement('input', 'team-acceptance-human-check');
-    humanCb.type = 'checkbox';
-    humanCb.checked = !!state.addRequiresHuman;
-    humanCb.disabled = state.busy;
-    humanCb.dataset.acceptanceFocus = 'add-human';
-    humanCb.setAttribute('aria-label', '需人工前置');
-    humanCb.addEventListener('change', () => { state.addRequiresHuman = !!humanCb.checked; });
-    buttons.set('add-human', humanCb);
-    bar._acceptanceHumanCheckbox = humanCb;
-    humanToggle.append(humanCb, teamAcceptanceElement('span', 'team-acceptance-human-text', '需人工前置'));
-    form.append(input, humanToggle);
+    const human = rememberField(teamAcceptanceElement('input', 'team-acceptance-human-check'), 'add-human');
+    human.type = 'checkbox';
+    human.checked = state.addRequiresHuman;
+    human.addEventListener('change', () => { state.addRequiresHuman = human.checked; });
+    humanToggle.append(human, teamAcceptanceElement('span', '', '需人工前置'));
+    const syncKind = () => {
+      humanToggle.hidden = state.addKind !== 'north_star';
+      human.disabled = state.busy || humanToggle.hidden;
+    };
+    kind.addEventListener('change', () => {
+      state.addKind = kind.value;
+      syncKind();
+    });
+    syncKind();
+    form.append(kind, input, humanToggle);
     addButton(form, '添加', 'add', null, 'submit');
     form.addEventListener('submit', (event) => {
       event.preventDefault();
       const text = input.value.trim();
-      const requiresHuman = !!humanCb.checked;
-      state.addRequiresHuman = requiresHuman;
-      if (text) return submitTeamAcceptance(task, state, {action: 'acceptance_add', text, required: true, requires_human: requiresHuman});
+      if (text) return send({action: 'add', kind: kind.value, text, requires_human: kind.value === 'north_star' && human.checked});
     });
-    panel.append(form);
-  }
-  const list = teamAcceptanceElement('ul', 'team-acceptance-list');
-  for (const item of items) {
-    const status = Object.hasOwn(TEAM_ACCEPTANCE_STATUS, item.status) ? item.status : 'pending';
-    const row = teamAcceptanceElement('li', 'team-acceptance-item');
-    const title = teamAcceptanceElement('div', 'team-acceptance-item-head');
-    const text = teamAcceptanceElement('div', 'team-acceptance-text');
-    const itemBadges = [
-      teamAcceptanceElement('span', 'team-acceptance-badge is-' + status, TEAM_ACCEPTANCE_STATUS[status]),
-    ];
-    if (item.requires_human === true) {
-      const humanBadge = teamAcceptanceElement('span', 'team-acceptance-badge is-human', '需人工前置');
-      humanBadge.title = '该验收项涉及物理设备解锁或人工操作，需人工前置确认';
-      itemBadges.push(humanBadge);
-    }
-    text.append(
-      ...itemBadges,
-      teamAcceptanceElement('span', 'team-acceptance-source', item.source === 'lead' ? '主控' : '用户'),
-      teamAcceptanceElement('span', 'team-acceptance-rule', item.text),
-    );
-    title.append(text);
-    const itemKey = item.item_key;
-    if (editable && itemKey) {
-      const actions = teamAcceptanceElement('div', 'team-acceptance-actions');
-      if (status === 'pending' || status === 'failed') {
-        addButton(actions, '豁免', 'waive-' + itemKey, () => {
-          state.waiveKey = itemKey;
-          state.reason = '';
-          renderTeamAcceptanceBar(task);
-          $('team-acceptance-bar')?._acceptanceWaiverInput?.focus?.();
-        });
-      } else {
-        addButton(actions, '重开', 'reopen-' + itemKey, () => submitTeamAcceptance(task, state, {
-          action: 'acceptance_reopen', item_key: itemKey,
-        }));
+    toolbar.append(form);
+    addButton(toolbar, '新主题归档', 'archive', () => {
+      if (window.confirm('归档当前目标卡并开启新主题？当前条目与待入账原话将留在旧主题。')) {
+        return send({action: 'archive_epoch'});
       }
-      addButton(actions, '删除', 'delete-' + itemKey, () => submitTeamAcceptance(task, state, {
-        action: 'acceptance_delete', item_key: itemKey,
-      }));
-      title.append(actions);
-    }
-    row.append(title);
-    if (item.evidence) row.append(teamAcceptanceElement('div', 'team-acceptance-evidence', '依据 · ' + item.evidence));
-    if (editable && state.waiveKey && state.waiveKey === itemKey) {
-      const form = teamAcceptanceElement('form', 'team-acceptance-form team-acceptance-waiver');
-      const input = inputField(state.reason, '豁免理由（可选）', 'reason-' + itemKey, 2400, (value) => { state.reason = value; });
-      bar._acceptanceWaiverInput = input;
-      form.append(input);
-      addButton(form, '确认豁免', 'confirm-' + itemKey, null, 'submit');
-      addButton(form, '取消', 'cancel-' + itemKey, () => {
-        state.waiveKey = '';
-        state.reason = '';
-        renderTeamAcceptanceBar(task);
-      });
-      form.addEventListener('submit', (event) => {
-        event.preventDefault();
-        return submitTeamAcceptance(task, state, {action: 'acceptance_waive', item_key: itemKey, reason: input.value.trim()});
-      });
-      row.append(form);
-    }
-    list.append(row);
+    });
+    panel.append(toolbar);
   }
-  if (items.length) panel.append(list);
+
+  const itemList = (rows) => {
+    const list = teamAcceptanceElement('ul', 'team-acceptance-list');
+    for (const item of rows) {
+      const itemKey = item.item_key;
+      const status = Object.hasOwn(TEAM_ACCEPTANCE_STATUS, item.status) ? item.status : 'pending';
+      const row = teamAcceptanceElement('li', 'team-acceptance-item');
+      const head = teamAcceptanceElement('div', 'team-acceptance-item-head');
+      const text = teamAcceptanceElement('div', 'team-acceptance-text');
+      text.append(teamAcceptanceElement('span', 'team-acceptance-badge is-' + status, TEAM_ACCEPTANCE_STATUS[status]));
+      if (item.requires_human) text.append(teamAcceptanceElement('span', 'team-acceptance-badge is-human', '需人工前置'));
+      text.append(teamAcceptanceElement('span', 'team-acceptance-source', item.source === 'user' ? '人工' : '自动'),
+        teamAcceptanceElement('span', 'team-acceptance-rule', item.text));
+      head.append(text);
+      if (editable && itemKey) {
+        const actions = teamAcceptanceElement('div', 'team-acceptance-actions');
+        const openForm = (action, value) => {
+          state.itemForm = {key: itemKey, action, value, epoch: current?.epoch || 1};
+          rerender(action + '-input-' + itemKey);
+        };
+        addButton(actions, '编辑', 'edit-' + itemKey, () => openForm('edit', item.text));
+        if (status !== 'waived') addButton(actions, '豁免', 'waive-' + itemKey, () => openForm('waive', ''));
+        if (!['active', 'open', 'pending'].includes(status)) {
+          addButton(actions, '重开', 'reopen-' + itemKey, () => send({action: 'reopen', item_key: itemKey}));
+        }
+        addButton(actions, '删除', 'delete-' + itemKey, () => send({action: 'delete', item_key: itemKey}));
+        head.append(actions);
+      }
+      row.append(head);
+      if (item.evidence || item.verified_tree_sha) {
+        const evidence = [item.evidence, item.verified_tree_sha && '验证版本 ' + item.verified_tree_sha.slice(0, 7)]
+          .filter(Boolean).join(' · ');
+        row.append(teamAcceptanceElement('div', 'team-acceptance-evidence', evidence));
+      }
+      const edit = state.itemForm;
+      if (editable && edit?.key === itemKey) {
+        const field = edit.action === 'edit' ? 'text' : 'reason';
+        const form = teamAcceptanceElement('form', 'team-acceptance-form team-acceptance-waiver');
+        const input = inputField(edit.value, field === 'text' ? '编辑目标正文' : '豁免理由（可选）',
+          edit.action + '-input-' + itemKey, (value) => { edit.value = value; }, {multiline: field === 'text'});
+        input.required = field === 'text';
+        form.append(input);
+        addButton(form, field === 'text' ? '保存' : '确认豁免', 'confirm-' + itemKey, null, 'submit');
+        addButton(form, '取消', 'cancel-' + itemKey, () => {
+          state.itemForm = null;
+          rerender(edit.action + '-' + itemKey);
+        });
+        form.addEventListener('submit', (event) => {
+          event.preventDefault();
+          const value = input.value.trim();
+          if (field !== 'text' || value) return send({action: edit.action, item_key: itemKey, [field]: value});
+        });
+        row.append(form);
+      }
+      list.append(row);
+    }
+    return list;
+  };
+  const addDetails = (parent, name, label, content) => {
+    const details = teamAcceptanceElement('details', 'team-acceptance-details');
+    const toggle = teamAcceptanceElement('summary', '', label);
+    toggle.dataset.acceptanceFocus = name;
+    fields.set(name, toggle);
+    details.open = state.openSections.has(name);
+    details.addEventListener('toggle', () => {
+      if (details.open) state.openSections.add(name);
+      else state.openSections.delete(name);
+    });
+    details.append(toggle, content);
+    parent.append(details);
+  };
+  const addGroup = (rows, activeStatus, title, name, archivedTitle) => {
+    if (!rows.length) return;
+    const section = teamAcceptanceElement('section', 'team-acceptance-group');
+    section.append(teamAcceptanceElement('h3', 'team-acceptance-group-title', title));
+    const active = activeStatus ? rows.filter(item => item.status === activeStatus) : rows;
+    if (active.length) section.append(itemList(active));
+    const archived = activeStatus ? rows.filter(item => item.status !== activeStatus) : [];
+    if (archived.length) addDetails(section, name, archivedTitle + '（' + archived.length + '）', itemList(archived));
+    panel.append(section);
+  };
+  addGroup(northStars, null, '北极星总目标');
+  addGroup(items.filter(item => item.kind === 'constraint'), 'active', '生效红线与纠偏', 'constraints', '已退役或豁免');
+  addGroup(items.filter(item => item.kind === 'subtask'), 'open', '子任务记录', 'subtasks', '已折叠或豁免');
+  if (pending.length) {
+    const list = teamAcceptanceElement('ul', 'team-acceptance-pending');
+    for (const message of pending) {
+      const row = teamAcceptanceElement('li', 'team-acceptance-pending-row');
+      row.append(teamAcceptanceElement('span', 'team-acceptance-source', '#' + message.seq),
+        teamAcceptanceElement('span', 'team-acceptance-rule', message.text));
+      list.append(row);
+    }
+    addDetails(panel, 'pending-messages', '待入账原话（' + (counts.pending_raw || pending.length) + '）', list);
+  }
+  if (!items.length && !pending.length && !syncing && !distillFailed && !current?.slim) {
+    notice('暂无目标条目', 'status');
+  }
   bar.append(panel);
   bar._acceptancePanel = panel;
   panel.scrollTop = previousScroll;
-  const nextFocus = buttons.get(focusKey);
-  if (nextFocus && !nextFocus.disabled) nextFocus.focus?.({preventScroll: true});
+  if (!state.busy && (focusKey || state.resumeFocus)) {
+    const field = fields.get(state.resumeFocus || focusKey);
+    (field && !field.disabled ? field : summary).focus?.({preventScroll: true});
+    state.resumeFocus = '';
+  }
   keepBottomAfterTeamBarChange(bar, previousHidden, previousHeight);
 }
 

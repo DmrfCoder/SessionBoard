@@ -27,7 +27,7 @@ import unicodedata
 import uuid
 
 from tatai import paths
-from tatai.core import prompts
+from tatai.core import goal_ledger, prompts
 from tatai.core.probe_wait import probe_limits
 from tatai.storage.conn_pool import acquire_connection, close_pooled_connections
 from tatai.storage.wal_keeper import (
@@ -307,6 +307,15 @@ _DAILY_DEV_LEGACY_LEAD_PROMPTS = (
 _DAILY_DEV_LEGACY_LEAD_PROMPTS_NORMALIZED = frozenset(
     ' '.join(prompt.split()) for prompt in _DAILY_DEV_LEGACY_LEAD_PROMPTS
 )
+_LEGACY_ACCEPTANCE_PROMPT_RE = re.compile(
+    r'验收清单纪律：可在回复末尾用 <tower-acceptance>.*?补充用户硬指标与边界约束[^。]*。'
+)
+
+
+def _strip_legacy_acceptance_prompt(prompt):
+    return _LEGACY_ACCEPTANCE_PROMPT_RE.sub('', prompt)
+
+
 _DAILY_DEV_V3_FACTORY_LEAD_PROMPT = (
     '你是本编队的总控架构师、大白话需求翻译官、验收清单维护者与最终拍板汇报官。'
     '将用户原始目标拆成带范围、输入、产物路径和验收条件的明确工单。\n'
@@ -314,7 +323,6 @@ _DAILY_DEV_V3_FACTORY_LEAD_PROMPT = (
     '大仓摸底派 @researcher，编码和返修派 @coder，服务端或开发机部署、全链路脚本回测和日志根因排障派 @ops，'
     'Android 手机或云真机交互测试派 @qa，macOS 桌面与 Web 浏览器操作派 @operator，代码 Review 派 @reviewer。'
     '按原始证据甄别审查意见并组织补测，核对客观指标和终态截图。\n'
-    '验收清单纪律：可在回复末尾用 <tower-acceptance><item>...</item></tower-acceptance> 补充用户硬指标与边界约束。'
     '严禁自行删除或降格用户条目、自标通过或豁免。\n'
     '事实追问必须依据已有客观事实先如实直答，例如是否回测、结果是什么。严禁未经用户同意先启动新一轮耗时测试。\n'
     '凡涉及代码、部署或交付，结单报告须呈现「已验证达标」「实测未达标」「未覆盖场景」三栏。'
@@ -330,7 +338,6 @@ _DAILY_DEV_V4_FACTORY_LEAD_PROMPT = (
     '按原始证据甄别审查意见并组织补测，核对客观指标和终态截图。\n'
     '分层验证与生命周期：返修循环期间优先跑精准单测/局部自检（轻验证），待问题集中修完后再触发打包、签名、全量部署等重验证；'
     '同角色默认持续复用原会话共享上下文与热缓存。\n'
-    '验收清单纪律：可在回复末尾用 <tower-acceptance><item>...</item></tower-acceptance> 补充用户硬指标与边界约束（依赖人工/真机前置动作可加 kind="human"）。'
     '遇到 [需人工前置] 条目（如物理手机解锁、人工扫码确认）应尽早告知并请用户前置配合，切勿拖到最终结单。严禁自行删除或降格用户条目、自标通过或豁免。\n'
     '事实追问必须依据已有客观事实先如实直答，例如是否回测、结果是什么。严禁未经用户同意先启动新一轮耗时测试。\n'
     '凡涉及代码、部署或交付，结单报告须呈现「已验证达标」「实测未达标」「未覆盖场景」三栏。'
@@ -364,7 +371,6 @@ _DAILY_DEV_V6_FACTORY_LEAD_PROMPT = (
     '涉及重启共享服务时，先完成一次部署再并发跑线上实机验收（纯静态 @reviewer 可与部署并行）。\n'
     '分层验证与生命周期：返修循环期间优先跑精准单测/局部自检（轻验证），待问题集中修完后再触发打包、签名、全量部署等重验证；'
     '同角色默认持续复用原会话共享上下文与热缓存。\n'
-    '验收清单纪律：可在回复末尾用 <tower-acceptance><item>...</item></tower-acceptance> 补充用户硬指标与边界约束（依赖人工/真机前置动作可加 kind="human"）。'
     '遇到 [需人工前置] 条目（如物理手机解锁、人工扫码确认）应尽早告知并请用户前置配合，切勿拖到最终结单。严禁自行删除或降格用户条目、自标通过或豁免。\n'
     '事实追问必须依据已有客观事实先如实直答，例如是否回测、结果是什么。严禁未经用户同意先启动新一轮耗时测试。\n'
     '凡涉及代码、部署或交付，结单报告须呈现「已验证达标」「实测未达标」「未覆盖场景」三栏。'
@@ -400,7 +406,6 @@ _DAILY_DEV_V7_FACTORY_LEAD_PROMPT = (
     '涉及重启共享服务时，先完成一次部署再并发跑线上实机验收（纯静态 @reviewer 可与部署并行）。\n'
     '分层验证与生命周期：返修循环期间优先跑精准单测/局部自检（轻验证），待问题集中修完后再触发打包、签名、全量部署等重验证；'
     '同角色默认持续复用原会话共享上下文与热缓存。\n'
-    '验收清单纪律：可在回复末尾用 <tower-acceptance><item>...</item></tower-acceptance> 补充用户硬指标与边界约束（依赖人工/真机前置动作可加 kind="human"）。'
     '遇到 [需人工前置] 条目（如物理手机解锁、人工扫码确认）应尽早告知并请用户前置配合，切勿拖到最终结单。严禁自行删除或降格用户条目、自标通过或豁免。\n'
     '事实追问必须依据已有客观事实先如实直答，例如是否回测、结果是什么。严禁未经用户同意先启动新一轮耗时测试。\n'
     '凡涉及代码、部署或交付，结单报告须呈现「已验证达标」「实测未达标」「未覆盖场景」三栏。'
@@ -926,23 +931,6 @@ CREATE TABLE IF NOT EXISTS team_ledger (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_team_ledger_root_seq ON team_ledger(root_session_id, seq);
-CREATE TABLE IF NOT EXISTS team_acceptance_items (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    root_session_id TEXT NOT NULL,
-    item_key TEXT NOT NULL,
-    text TEXT NOT NULL,
-    source TEXT NOT NULL DEFAULT 'user',
-    required INTEGER NOT NULL DEFAULT 1,
-    requires_human INTEGER NOT NULL DEFAULT 0,
-    origin_turn_seq INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'pending',
-    evidence TEXT NOT NULL DEFAULT '',
-    updated_by TEXT NOT NULL DEFAULT 'system',
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL,
-    UNIQUE(root_session_id, item_key)
-);
-CREATE INDEX IF NOT EXISTS idx_team_acceptance_root ON team_acceptance_items(root_session_id);
 '''
 
 _lock = threading.RLock()
@@ -1045,16 +1033,6 @@ def _prepare_teams_schema(conn, db_path):
             if not any(row['name'] == 'app_model' for row in conn.execute('PRAGMA table_info(team_workers)')):
                 conn.execute('ALTER TABLE team_workers ADD COLUMN app_model TEXT')
                 conn.execute('ALTER TABLE team_workers ADD COLUMN app_model_sent_at REAL NOT NULL DEFAULT 0')
-    if not any(row['name'] == 'requires_human' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
-        conn.execute('BEGIN IMMEDIATE')
-        with conn:
-            if not any(row['name'] == 'requires_human' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
-                conn.execute('ALTER TABLE team_acceptance_items ADD COLUMN requires_human INTEGER NOT NULL DEFAULT 0')
-    if not any(row['name'] == 'origin_turn_seq' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
-        conn.execute('BEGIN IMMEDIATE')
-        with conn:
-            if not any(row['name'] == 'origin_turn_seq' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
-                conn.execute('ALTER TABLE team_acceptance_items ADD COLUMN origin_turn_seq INTEGER NOT NULL DEFAULT 0')
     for table in ('team_sessions', 'team_workers', 'team_presets', 'team_worker_history'):
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
             for action in ('INSERT', 'UPDATE', 'DELETE'):
@@ -1849,7 +1827,7 @@ def _upgrade_preset_role_prompts(conn, preset_id, replacements, now, *, missing_
         if not spec or not isinstance(prompt, str):
             continue
         expected_norms, updated_prompt = spec
-        if ' '.join(prompt.split()) in expected_norms:
+        if ' '.join(_strip_legacy_acceptance_prompt(prompt).split()) in expected_norms:
             role['prompt'] = updated_prompt
             changed = True
     if changed:
@@ -2021,7 +1999,7 @@ def _migrate_daily_dev_v5(conn, now):
         prompt = role.get('prompt')
         if not isinstance(prompt, str):
             continue
-        norm = ' '.join(prompt.split())
+        norm = ' '.join(_strip_legacy_acceptance_prompt(prompt).split())
         if rid == 'lead' and norm in lead_factory_norms:
             role['prompt'] = latest_roles['lead']
             changed = True
@@ -2053,7 +2031,7 @@ def _migrate_daily_dev_v4(conn, now):
         if not isinstance(role, dict) or role.get('id') != 'lead':
             continue
         prompt = role.get('prompt')
-        if isinstance(prompt, str) and ' '.join(prompt.split()) == _DAILY_DEV_V3_FACTORY_LEAD_PROMPT_NORMALIZED:
+        if isinstance(prompt, str) and ' '.join(_strip_legacy_acceptance_prompt(prompt).split()) == _DAILY_DEV_V3_FACTORY_LEAD_PROMPT_NORMALIZED:
             role['prompt'] = latest_lead_prompt
             changed = True
     if changed:
@@ -2337,7 +2315,7 @@ def validate_role_spec(raw):
     color = str(raw.get('color') or '#2563eb').strip()
     if not HEX_COLOR_RE.fullmatch(color):
         color = '#2563eb'
-    prompt = str(raw.get('prompt') or '').strip()[:6000]
+    prompt = _strip_legacy_acceptance_prompt(str(raw.get('prompt') or '')).strip()[:6000]
     return {
         'id': role_id,
         'mention': mention,
@@ -4162,38 +4140,8 @@ def design_revision_requires_reconfirm(text):
 
 
 def extract_user_acceptance_items(text):
-    """Pick explicit acceptance criteria from a user turn without making model calls."""
-    text = strip_team_envelopes(text)
-    if is_acceptance_query(text):
-        return []
-    items = []
-    in_code = False
-    for line in text.splitlines():
-        line = line.strip()
-        if line.startswith('```'):
-            in_code = not in_code
-            continue
-        if in_code or is_acceptance_query(line) or line.startswith(('#', '>')):
-            continue
-        cleaned_line = _ACCEPTANCE_LIST_RE.sub('', line, count=1).strip()
-        if not cleaned_line or _HYPOTHETICAL_LINE_RE.search(cleaned_line):
-            continue
-        parts = re.split(r'(?<=[。；;])\s*', cleaned_line)
-        for part in parts:
-            part = part.strip()
-            if not part or _HYPOTHETICAL_LINE_RE.search(part):
-                continue
-            if re.fullmatch(r'(?:请)?(?:实施|落实|推进|继续)(?:并|后)验收[。；;]?', part):
-                continue
-            if (
-                len(part) >= 6
-                and not part.endswith(('：', ':'))
-                and not is_acceptance_query(part)
-                and not is_discussion_noise_acceptance_item(part)
-                and _ACCEPTANCE_REQUEST_RE.search(part)
-            ):
-                items.append(part)
-    return items[-20:]
+    """Compatibility entry point. User requirements are distilled by the goal ledger."""
+    return []
 
 
 _REQUIRES_HUMAN_RE = re.compile(
@@ -4277,51 +4225,30 @@ def parse_acceptance_directives(text, *, include_meta=False):
     return [_AcceptanceDirectiveText(item_text, requires_human=rh) for item_text, rh in recent]
 
 
+def _acceptance_projection(root_sid, items):
+    return [
+        dict(item, root_session_id=root_sid, required=True,
+             requires_human=bool(item['requires_human']), origin_turn_seq=0)
+        for item in items if item['kind'] == 'north_star'
+    ]
+
+
 def list_acceptance_items(root_sid, data_dir=None):
-    conn = _open_db(data_dir)
-    if conn is None:
-        return []
-    with closing(conn):
-        # Older stores receive the table on their next write.
-        if not conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_acceptance_items'"
-        ).fetchone():
-            return []
-        rows = conn.execute(
-            'SELECT * FROM team_acceptance_items WHERE root_session_id=? ORDER BY id',
-            (root_sid,),
-        )
-        return [
-            dict(
-                row,
-                required=bool(row['required']),
-                requires_human=bool(row['requires_human']) if 'requires_human' in row.keys() else False,
-                origin_turn_seq=(
-                    int(row['origin_turn_seq'])
-                    if 'origin_turn_seq' in row.keys() and row['origin_turn_seq'] is not None
-                    else 0
-                ),
-            )
-            for row in rows
-        ]
+    ledger = goal_ledger.get_session_ledger(root_sid, data_dir=data_dir)
+    return _acceptance_projection(root_sid, ledger['items'])
 
 
 def upsert_acceptance_items(root_sid, items, *, source='user', updated_by='system', turn_start_seq=None, data_dir=None):
+    """Bridge explicit board additions to the session ledger."""
     if source not in {'user', 'lead'}:
         raise ValueError('无效的验收项来源')
-    origin_turn_seq = (
-        turn_start_seq
-        if isinstance(turn_start_seq, int) and not isinstance(turn_start_seq, bool) and turn_start_seq > 0
-        else 0
-    )
-    now = time.time()
-    rows = {}
+    if source != 'user':
+        return 0
+    existing = {item['item_key']: item for item in list_acceptance_items(root_sid, data_dir)}
+    changed = 0
     for item in items:
         if isinstance(item, str):
-            explicit_rh = getattr(item, 'requires_human', None)
-            item = {'text': item}
-            if explicit_rh is not None:
-                item['requires_human'] = explicit_rh
+            item = {'text': item, 'requires_human': getattr(item, 'requires_human', None)}
         value = item.get('text') if isinstance(item, dict) else None
         if not isinstance(value, str):
             continue
@@ -4330,50 +4257,17 @@ def upsert_acceptance_items(root_sid, items, *, source='user', updated_by='syste
         if not canonical:
             continue
         key = hashlib.sha256(canonical.encode()).hexdigest()[:24]
-        required = source == 'lead' or item.get('required') is not False
-        raw_rh = item.get('requires_human')
-        if raw_rh is None:
-            requires_human = _detect_requires_human(value)
-        elif isinstance(raw_rh, bool):
-            requires_human = raw_rh
-        elif isinstance(raw_rh, str):
-            rh_low = raw_rh.strip().lower()
-            if rh_low in {'1', 'true', 'yes'}:
-                requires_human = True
-            elif rh_low in {'0', 'false', 'no'}:
-                requires_human = False
-            else:
-                requires_human = _detect_requires_human(value)
-        else:
-            requires_human = bool(raw_rh)
-        rows[key] = (
-            root_sid, key, value, source, int(required), int(requires_human), origin_turn_seq, updated_by, now, now,
+        prior = existing.get(key)
+        explicit = item.get('requires_human')
+        requires_human = (explicit is True or (isinstance(explicit, str) and
+                                               explicit.strip().lower() in {'1', 'true', 'yes'}))
+        if prior is not None and (explicit is None or prior['requires_human'] == requires_human):
+            continue
+        existing[key] = goal_ledger.upsert_item(
+            root_sid, key, 'north_star', value, requires_human=requires_human, data_dir=data_dir,
         )
-    if not rows:
-        return 0
-    with _lock:
-        with closing(_open_db(data_dir, write=True)) as conn, _session_commit(conn, data_dir, None):
-            before = conn.total_changes
-            conn.executemany(
-                'INSERT INTO team_acceptance_items '
-                '(root_session_id, item_key, text, source, required, requires_human, origin_turn_seq, updated_by, created_at, updated_at) '
-                'VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(root_session_id, item_key) DO UPDATE SET '
-                "source=CASE WHEN excluded.source='user' THEN 'user' ELSE team_acceptance_items.source END, "
-                'required=MAX(team_acceptance_items.required, excluded.required), '
-                'requires_human=CASE '
-                "WHEN excluded.source='user' THEN excluded.requires_human "
-                'ELSE MAX(team_acceptance_items.requires_human, excluded.requires_human) END, '
-                'origin_turn_seq=MAX(team_acceptance_items.origin_turn_seq, excluded.origin_turn_seq), '
-                'updated_by=excluded.updated_by, updated_at=excluded.updated_at '
-                "WHERE (excluded.source='user' AND (team_acceptance_items.source<>'user' "
-                'OR team_acceptance_items.required < excluded.required '
-                'OR team_acceptance_items.requires_human <> excluded.requires_human)) '
-                'OR (team_acceptance_items.requires_human < excluded.requires_human) '
-                'OR excluded.origin_turn_seq > team_acceptance_items.origin_turn_seq',
-                list(rows.values())[-20:],
-            )
-            changed = conn.total_changes - before
-        return changed
+        changed += 1
+    return changed
 
 
 def last_closed_gate_boundary(root_sid, *, before_seq=None, data_dir=None):
@@ -4417,195 +4311,57 @@ def filter_active_turn_acceptance_items(
     prior_goal_closed_seq=0,
     prior_goal_closed_at=0.0,
 ):
-    """Filter acceptance items according to current-turn scope and closed-gate boundary."""
-    item_list = list(items or ())
-    turn_seq = (
-        turn_start_seq
-        if isinstance(turn_start_seq, int) and not isinstance(turn_start_seq, bool) and turn_start_seq > 0
-        else 0
+    """Keep north-star criteria until explicitly waived, independent of prior gate turns."""
+    return [
+        item for item in (items or ())
+        if item.get('kind', 'north_star') == 'north_star' and item['status'] != 'waived'
+    ]
+
+
+def apply_gate_acceptance_updates(
+    root_sid, updates, *, verified_tree_sha='', verified_seq=0, snapshot=None, data_dir=None,
+):
+    evidenced = [
+        dict(update, evidence=update['evidence'].strip()[:2400])
+        for update in updates
+        if isinstance(update.get('evidence'), str) and update['evidence'].strip()
+    ]
+    if not evidenced:
+        return 0
+    return goal_ledger.apply_verification_updates(
+        root_sid, evidenced, verified_tree_sha=verified_tree_sha, verified_seq=verified_seq,
+        snapshot=snapshot, data_dir=data_dir,
     )
-    closed_seq = (
-        last_closed_seq
-        if isinstance(last_closed_seq, int) and not isinstance(last_closed_seq, bool) and last_closed_seq > 0
-        else 0
-    )
-    turn_ts = float(turn_started_at or 0.0)
-    closed_ts = float(last_closed_at or 0.0)
-
-    def _in_current_turn(item):
-        origin = item.get('origin_turn_seq')
-        if turn_seq > 0 and isinstance(origin, int) and not isinstance(origin, bool) and origin > 0:
-            return origin >= turn_seq
-        if turn_ts and item.get('created_at'):
-            return float(item['created_at']) >= turn_ts
-        return False
-
-    def _is_pre_closure(item):
-        origin = item.get('origin_turn_seq')
-        if closed_seq > 0 and isinstance(origin, int) and not isinstance(origin, bool) and origin > 0:
-            return origin <= closed_seq
-        if closed_ts and item.get('created_at'):
-            return float(item['created_at']) <= closed_ts
-        return False
-
-    if pure_query:
-        return [item for item in item_list if _in_current_turn(item)]
-    if substantive_new_goal and (closed_seq > 0 or closed_ts > 0):
-        return [item for item in item_list if _in_current_turn(item) or not _is_pre_closure(item)]
-    prior_closed = (
-        prior_goal_closed_seq
-        if isinstance(prior_goal_closed_seq, int) and not isinstance(prior_goal_closed_seq, bool) and prior_goal_closed_seq > 0
-        else 0
-    )
-    prior_closed_ts = float(prior_goal_closed_at or 0.0)
-    goal_seq = (
-        goal_origin_seq
-        if isinstance(goal_origin_seq, int) and not isinstance(goal_origin_seq, bool) and goal_origin_seq > 0
-        else 0
-    )
-    if (prior_closed > 0 or prior_closed_ts > 0) and (goal_seq == 0 or goal_seq > prior_closed):
-        def _is_before_prior_goal_closure(item):
-            origin = item.get('origin_turn_seq')
-            if prior_closed > 0 and isinstance(origin, int) and not isinstance(origin, bool) and origin > 0:
-                return origin <= prior_closed
-            if prior_closed_ts and item.get('created_at'):
-                return float(item['created_at']) <= prior_closed_ts
-            return False
-        return [
-            item for item in item_list
-            if _in_current_turn(item) or not _is_before_prior_goal_closure(item)
-        ]
-    return item_list
-
-
-def apply_gate_acceptance_updates(root_sid, updates, *, snapshot=None, data_dir=None):
-    expected = {item['item_key']: item for item in snapshot} if snapshot is not None else None
-    with _lock:
-        with closing(_open_db(data_dir, write=True)) as conn, _session_commit(conn, data_dir, None):
-            for update in updates:
-                key, status, evidence = update.get('item_key'), update.get('status'), update.get('evidence')
-                if not isinstance(key, str) or status not in ('passed', 'failed'):
-                    continue
-                if not isinstance(evidence, str) or not evidence.strip():
-                    continue
-                sql = (
-                    "UPDATE team_acceptance_items SET status=?, evidence=?, updated_by='final_gate', updated_at=? "
-                    "WHERE root_session_id=? AND item_key=? AND status<>'waived'"
-                )
-                params = (status, evidence.strip()[:2400], time.time(), root_sid, key)
-                if expected is not None:
-                    prior = expected.get(key)
-                    if prior is None:
-                        continue
-                    sql += ' AND id=? AND updated_at=?'
-                    params += (prior['id'], prior['updated_at'])
-                conn.execute(sql, params)
 
 
 def waive_acceptance_item(root_sid, item_key, reason='', data_dir=None):
-    with _lock:
-        with closing(_open_db(data_dir, write=True)) as conn, _session_commit(conn, data_dir, None):
-            changed = bool(conn.execute(
-                "UPDATE team_acceptance_items SET status='waived', evidence=?, updated_by='user', "
-                'updated_at=? WHERE root_session_id=? AND item_key=?',
-                (reason.strip()[:2400], time.time(), root_sid, item_key),
-            ).rowcount)
-        return changed
+    return goal_ledger.waive_item(root_sid, item_key, reason, data_dir=data_dir)
 
 
 def reopen_acceptance_item(root_sid, item_key, data_dir=None):
-    with _lock:
-        with closing(_open_db(data_dir, write=True)) as conn, _session_commit(conn, data_dir, None):
-            changed = bool(conn.execute(
-                "UPDATE team_acceptance_items SET status='pending', evidence='', updated_by='user', "
-                'updated_at=? WHERE root_session_id=? AND item_key=?',
-                (time.time(), root_sid, item_key),
-            ).rowcount)
-        return changed
+    return goal_ledger.reopen_item(root_sid, item_key, data_dir=data_dir)
 
 
 def delete_acceptance_item(root_sid, item_key, data_dir=None):
-    with _lock:
-        with closing(_open_db(data_dir, write=True)) as conn, _session_commit(conn, data_dir, None):
-            changed = bool(conn.execute(
-                'DELETE FROM team_acceptance_items WHERE root_session_id=? AND item_key=?',
-                (root_sid, item_key),
-            ).rowcount)
-        return changed
-
-
-_AUTO_WAIVE_REASON = '系统自动识别为历史方案讨论/提问句，无需作为硬性验收项'
+    return goal_ledger.delete_item(root_sid, item_key, data_dir=data_dir)
 
 
 def auto_waive_discussion_acceptance_items(root_sid, *, data_dir=None):
-    """Auto-waive historical auto-extracted discussion noise items without touching user/lead items."""
-    if not isinstance(root_sid, str) or not root_sid:
-        return []
-    conn = _open_db(data_dir)
-    if conn is None:
-        return []
-    with closing(conn):
-        # Older stores receive the table on their next write.
-        if not conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_acceptance_items'"
-        ).fetchone():
-            return []
-        rows = conn.execute(
-            "SELECT item_key, text FROM team_acceptance_items "
-            "WHERE root_session_id=? AND source='user' "
-            "AND updated_by IN ('system', 'final_gate') "
-            "AND status IN ('pending', 'failed') "
-            "ORDER BY id",
-            (root_sid,),
-        ).fetchall()
-    candidates = [
-        row['item_key']
-        for row in rows
-        if is_discussion_noise_acceptance_item(row['text'])
-    ]
-    if not candidates:
-        return []
-    now = time.time()
-    waived = []
-    with _lock:
-        with closing(_open_db(data_dir, write=True)) as conn, _session_commit(conn, data_dir, None):
-            for key in candidates:
-                cur = conn.execute(
-                    "UPDATE team_acceptance_items "
-                    "SET status='waived', evidence=?, updated_by='system_filter', updated_at=? "
-                    "WHERE root_session_id=? AND item_key=? AND source='user' "
-                    "AND updated_by IN ('system', 'final_gate') "
-                    "AND status IN ('pending', 'failed')",
-                    (_AUTO_WAIVE_REASON, now, root_sid, key),
-                )
-                if cur.rowcount:
-                    waived.append(key)
-    return waived
+    """Compatibility entry point. Only explicit ledger status controls waiver."""
+    return []
 
 
 def format_acceptance_block(root_sid, *, required_only=False, active_items=None, data_dir=None):
-    source_items = active_items if active_items is not None else list_acceptance_items(root_sid, data_dir=data_dir)
-    items = [
-        item for item in source_items
-        if item['status'] in ('pending', 'failed') and (not required_only or item['required'])
-    ]
-    if not items:
+    ledger = goal_ledger.get_session_ledger(root_sid, data_dir=data_dir)
+    if required_only or active_items is not None:
+        keys = None if active_items is None else {item['item_key'] for item in active_items}
+        ledger['items'] = [
+            item for item in filter_active_turn_acceptance_items(ledger['items'])
+            if keys is None or item['item_key'] in keys
+        ]
+    if not (ledger['items'] or ledger['pending_messages']):
         return ''
-    lines = ['外部持久任务验收清单（不可自行删改或降格）：']
-    recent = sorted(items, key=lambda item: (item.get('source') == 'user', item.get('id', 0)))[-20:]
-    has_human = False
-    for item in sorted(recent, key=lambda item: item.get('id', 0)):
-        status = '未达标' if item['status'] == 'failed' else '待核验'
-        text = item['text'].replace('<', '＜').replace('>', '＞')
-        human_tag = '[需人工前置] ' if item.get('requires_human') else ''
-        if human_tag:
-            has_human = True
-        lines.append(f"- [{item['item_key']}] {human_tag}{status} · {text}")
-    if has_human:
-        lines.append('提示：带 [需人工前置] 的条目依赖人工或实体设备前置条件，请尽早主动告知/询问用户完成前置操作，切勿拖到最终结单。')
-    if len(items) > 20:
-        lines.append(f'另有 {len(items) - 20} 项保存在会话验收清单中，结单时仍须核对。')
-    return '\n'.join(lines)
+    return goal_ledger.format_prompt_block(ledger)
 
 
 def public_session_info(root_session_id, data_dir=None, *, slim=False, copy_result=True):
@@ -4725,10 +4481,13 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
     if slim:
         payload.update(slim=True, role_count=len(public_roles))
     else:
+        root_sid = info['root_session_id']
+        ledger = goal_ledger.serialize_public_ledger(root_sid, data_dir=data_dir)
         payload.update(
             final_gate=cfg['final_gate'],
             research_route=cfg['research_route'],
-            acceptance_items=list_acceptance_items(info['root_session_id'], data_dir=data_dir),
+            acceptance_items=_acceptance_projection(root_sid, ledger['items']),
+            goal_ledger=ledger,
         )
     return payload
 
@@ -7295,6 +7054,7 @@ def build_worker_prompt_with_delta(
     review_snapshot_incremental=False,
     design_confirm_mode=False,
     manual_stop_notice='',
+    latest_user_instruction='',
     data_dir=None,
 ):
     """Assemble the hidden `<tower-team-context>` delta block + current task instruction."""
@@ -7361,18 +7121,27 @@ def build_worker_prompt_with_delta(
         f"协同编队：{team_config.get('name', '多 Agent 协同')}（模式：{'固定顺序流水线' if team_config.get('mode') == 'pipeline' else '智能主控动态协同'}）",
         f"你的当前身份：{role_spec['name']} (@{role_spec['mention']})" + (f" · 当前阶段：{phase_label}" if phase_label else ''),
     ]
-    clean_goal = (user_goal or '').strip()
-    if clean_goal:
-        parts.append(f"本轮用户原始总目标（最高优先级）：\n{clean_goal[:2400]}")
+    ledger = goal_ledger.get_session_ledger(root_session_id, data_dir=data_dir) if is_coordinator else None
+    has_ledger = bool(ledger and (ledger['items'] or ledger['pending_messages']))
+    if has_ledger:
+        parts.insert(1, goal_ledger.format_prompt_block(ledger))
+    else:
+        clean_goal = (user_goal or '').strip()
+        if clean_goal:
+            parts.append(f"本轮用户原始总目标（最高优先级）：\n{clean_goal[:2400]}")
     if manual_stop_notice:
         parts.append(f'上下文提示：{manual_stop_notice}')
-    if is_coordinator:
-        checklist = format_acceptance_block(root_session_id, data_dir=data_dir)
-        if checklist:
-            parts.append(checklist)
     clean_spec = turn_spec.strip() if isinstance(turn_spec, str) else ''
-    if clean_spec and not is_coordinator:
-        parts.append("本轮架构施工契约（编码须严格遵循，审查须逐条对照核验）：\n" + clean_spec[:_SPEC_LIMIT])
+    if clean_spec:
+        if is_coordinator:
+            parts.append("换脑交接 · 当前有效架构施工契约：\n" + clean_spec)
+            if ledger and any(
+                item['kind'] == 'north_star' and item['status'] in {'pending', 'stale', 'failed'}
+                for item in ledger['items']
+            ):
+                parts.append('换脑交接提示：目标账本中仍有待核验、过期或未达标的总目标，请按上栏缺口继续推进。')
+        else:
+            parts.append("本轮架构施工契约（编码须严格遵循，审查须逐条对照核验）：\n" + clean_spec[:_SPEC_LIMIT])
     mandates = role_mandates if isinstance(role_mandates, dict) else {}
     my_mandate = (mandates.get(role_spec['id']) or '').strip()
     if my_mandate:
@@ -7826,7 +7595,13 @@ def build_worker_prompt_with_delta(
         )
 
     header = TEAM_CONTEXT_OPEN + '\n\n'.join(parts) + TEAM_CONTEXT_CLOSE
-    return header + instruction_text.strip(), (unseen[-1]['seq'] if unseen else cursor_seq)
+    instruction = instruction_text.strip()
+    if has_ledger:
+        latest_user_instruction = (latest_user_instruction or '').strip()
+        if latest_user_instruction and latest_user_instruction != instruction:
+            instruction = f'{latest_user_instruction}\n\n当前编排步骤：\n{instruction}'
+        instruction = '【当轮最新用户指令（当轮子任务）】\n' + instruction
+    return header + instruction, (unseen[-1]['seq'] if unseen else cursor_seq)
 
 
 def consume_worker_delta_for_desktop_hook(worker_session_id, data_dir=None):

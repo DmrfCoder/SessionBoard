@@ -12,7 +12,7 @@ import claude_launch
 import folder_picker
 
 from tatai import identity, paths
-from tatai.core import team_orchestrator, teams, turn_triggers
+from tatai.core import goal_ledger, team_orchestrator, teams, turn_triggers
 from tatai.core.observed import persist_observed
 from tatai.core.followup_state import session_busy, single_model_task_view
 from tatai.core.prompts import append_referenced_sessions_prompt
@@ -409,7 +409,8 @@ class TeamHandlers:
                         self.send_json(404, {'error': '验收项不存在'})
                         return
                 self.server.bump_event_seq()
-                self.send_json(200, {'ok': True, 'team': teams.public_session_info(session_id)})
+                self.send_json(200, {'ok': True, 'team': teams.public_session_info(session_id),
+                                     'goal_ledger': goal_ledger.serialize_public_ledger(session_id)})
                 return
 
             if action == 'continue_checkpoint':
