@@ -38,7 +38,7 @@ def _operations(job_id, run_id):
         ('GET', BASE), ('GET', f'{BASE}/runs'), ('GET', root), ('GET', f'{root}/runs'),
         ('POST', BASE), ('POST', f'{BASE}/preview'), ('PUT', root),
         ('POST', f'{root}/delete'), ('POST', f'{root}/pause'), ('POST', f'{root}/resume'),
-        ('POST', f'{root}/run-now'), ('POST', f'{BASE}/runs/{run_id}/cancel'),
+        ('POST', f'{root}/run-now'), ('POST', f'{root}/extend'), ('POST', f'{BASE}/runs/{run_id}/cancel'),
     )
 
 
@@ -64,6 +64,10 @@ class ScheduleHTTPTests(unittest.TestCase):
         self.use_patch(core_board, 'observation_boundary', Mock(return_value=1))
         auth.set_auth_enforce(True, data_dir=self.data)
         self.board = core_board.Board(('127.0.0.1', 0), Handler)
+        # macOS can assign one of the real Tower ports even when requesting an ephemeral port.
+        while self.board.server_address[1] in {50542, 50543, 50544}:
+            self.board.server_close()
+            self.board = core_board.Board(('127.0.0.1', 0), Handler)
         self.port = self.board.server_address[1]
         self.use_patch(self.board, 'feishu_service', Mock(return_value=None))
         self.board.sessions[SID] = {
@@ -494,7 +498,7 @@ class ScheduleHTTPTests(unittest.TestCase):
 
     def test_watch_inherits_parent_lineage_and_resumes_only_before_deadline(self):
         parent = self.create(job_kind='async_watch', schedule_kind='once', delay_seconds=300,
-                             spawn_depth=3, max_wakeups=2, ttl_seconds=120)
+                             spawn_depth=3, max_wakeups=2, ttl_seconds=120, chain_ttl_seconds=120)
         run = schedule_store.create_manual_run(parent['job_id'])
         schedule_store.consume_watch_wakeup(parent['job_id'], run_id=run['run_id'], trigger='relay')
         schedule_store.update_run(run['run_id'], target_session_id=SID, request_id='active-turn')
@@ -521,6 +525,97 @@ class ScheduleHTTPTests(unittest.TestCase):
         with patch.object(schedule_store, '_now', return_value=job['expires_at']):
             self.assertEqual(self.request('POST', endpoint, {})[0], 409)
         self.assertEqual(schedule_store.get_job(job['job_id'])['status'], 'paused')
+
+    def test_extend_endpoint_keeps_active_watch_and_rearms_parked_watch(self):
+        job = self.create(job_kind='async_watch', schedule_kind='once', delay_seconds=120)
+        endpoint = f'{BASE}/{job["job_id"]}/extend'
+        status, payload = self.request('POST', endpoint, headers=self.remote)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload['extended'], {
+            'job_id': job['job_id'], 'status': 'active', 'expires_at': job['expires_at'] + 14400,
+            'chain_expires_at': job['created_at'] + 43200, 'max_wakeups': 14,
+            'remaining_wakeups': 14, 'stalled_wakeups': 0,
+        })
+        self.assertEqual(payload['job']['next_run_at'], job['next_run_at'])
+
+        expiring = self.create(job_kind='async_watch', schedule_kind='once', delay_seconds=60,
+                               ttl_seconds=60, chain_ttl_seconds=60)
+        expired_at = expiring['expires_at']
+        parked = schedule_store.consume_watch_wakeup(expiring['job_id'], now=expired_at)
+        self.assertEqual((parked['status'], parked['watch_meta']['paused_by']), ('paused', 'limit_expired'))
+        now = expired_at + 20
+        endpoint = f'{BASE}/{expiring["job_id"]}/extend'
+        with patch.object(schedule_store, '_now', return_value=now):
+            status, payload = self.request('POST', endpoint, {'extend_seconds': 600, 'extend_wakeups': 0},
+                                           headers=self.browser)
+        self.assertEqual(status, 200, payload)
+        active = payload['job']
+        self.assertTrue(active['enabled'])
+        self.assertNotIn('paused_by', active['watch_meta'])
+        self.assertIsNone(active['last_error'])
+        self.assertEqual((active['status'], active['run_at'], active['next_run_at']), ('active', now + 600, now + 600))
+        self.assertEqual(payload['extended']['remaining_wakeups'], 7)
+
+    def test_list_and_detail_share_live_cross_stage_chain_fields_after_extension(self):
+        first = self.create(job_kind='async_watch', schedule_kind='once', delay_seconds=120,
+                            watch_meta={'stage': '查询'})
+        schedule_store.consume_watch_wakeup(first['job_id'], now=first['created_at'] + 1)
+        second = self.create(job_kind='async_watch', schedule_kind='once', delay_seconds=120,
+                             root_run_id=first['root_run_id'], watch_meta={'stage': '回测'})
+        with schedule_store._connection(write=True) as conn:
+            conn.execute('UPDATE schedule_watch_chains SET stalled_wakeups = 2 WHERE root_run_id = ?',
+                         (first['root_run_id'],))
+
+        def check_reads(deadline, max_wakeups, stalled):
+            status, payload = self.request('GET', f'{BASE}?job_kind=async_watch&root_run_id={first["root_run_id"]}')
+            self.assertEqual(status, 200, payload)
+            jobs = payload['jobs']
+            self.assertEqual({job['job_id'] for job in jobs}, {first['job_id'], second['job_id']})
+            for source in (first, second):
+                status, payload = self.request('GET', f'{BASE}/{source["job_id"]}')
+                self.assertEqual(status, 200, payload)
+                jobs.append(payload['job'])
+            for job in jobs:
+                self.assertEqual((job['chain_expires_at'], job['chain_wakeups'], job['stalled_wakeups'],
+                                  job['max_wakeups'], job['remaining_wakeups']),
+                                 (deadline, 1, stalled, max_wakeups, max_wakeups - 1))
+        check_reads(first['created_at'] + 28800, 8, 2)
+        status, payload = self.request('POST', f'{BASE}/{second["job_id"]}/extend', {})
+        self.assertEqual(status, 200, payload)
+        check_reads(first['created_at'] + 43200, 14, 0)
+        self.assertEqual(payload['job']['chain_expires_at'], first['created_at'] + 43200)
+
+    def test_extend_endpoint_rejects_invalid_requests_without_changing_state(self):
+        job = self.create(job_kind='async_watch', schedule_kind='once', delay_seconds=120)
+        endpoint = f'{BASE}/{job["job_id"]}/extend'
+        before = schedule_store.get_job(job['job_id'])
+        for payload in ({'extend_seconds': 299}, {'extend_seconds': 86401}, {'extend_wakeups': 21},
+                        {'extend_wakeups': -1}, {'extend_wakeups': True}, {'extra': 1}, []):
+            with self.subTest(payload=payload):
+                self.assertEqual(self.request('POST', endpoint, payload)[0], 400)
+        self.assertEqual(schedule_store.get_job(job['job_id']), before)
+        schedule_store.consume_watch_wakeup(job['job_id'])
+        self.assertEqual(self.request('POST', endpoint, {})[0], 409)
+        ordinary = self.create()
+        self.assertEqual(self.request('POST', f'{BASE}/{ordinary["job_id"]}/extend', {})[0], 400)
+        self.assertEqual(self.request('POST', f'{BASE}/{MISSING_JOB}/extend', {})[0], 404)
+
+    def test_stalled_registration_commits_pause_and_notifies_board_before_returning_conflict(self):
+        watch = self.payload(job_kind='async_watch', schedule_kind='once', delay_seconds=120)
+        job = self.create(job_kind='async_watch', schedule_kind='once', delay_seconds=120)
+        watch['root_run_id'] = job['root_run_id']
+        for _ in range(2):
+            schedule_store.consume_watch_wakeup(job['job_id'])
+            status, payload = self.request('POST', BASE, watch)
+            self.assertEqual(status, 201, payload)
+            job = payload['job']
+        schedule_store.consume_watch_wakeup(job['job_id'])
+        before = self.board.event_seq
+        status, payload = self.request('POST', BASE, watch)
+        self.assertEqual(status, 409, payload)
+        self.assertIn('原地续等', payload['error'])
+        self.assertGreater(self.board.event_seq, before)
+        self.assertEqual(schedule_store.get_job(job['job_id'])['watch_meta']['paused_by'], 'limit_stalled')
 
     def test_watch_controller_metadata_rejects_external_values(self):
         watch = {'job_kind': 'async_watch', 'schedule_kind': 'once', 'delay_seconds': 300}
@@ -673,8 +768,8 @@ class ScheduleHTTPTests(unittest.TestCase):
             prompt, _ = teams.build_worker_prompt_with_delta(
                 SID, team, role, '设置巡检', is_coordinator=role_id == '3-1', data_dir=self.data,
             )
-            self.assertIn('tower-schedule 并回传 job_id', prompt)
-            self.assertIn('禁手搓 launchd/crontab', prompt)
+            self.assertRegex(prompt, r'tower-schedule[^\n]*回传 job_id')
+            self.assertRegex(prompt, r'禁(?:手搓|自建) launchd/crontab')
 
 
 class ScheduleServeLifecycleTests(unittest.TestCase):
@@ -690,9 +785,11 @@ class ScheduleServeLifecycleTests(unittest.TestCase):
         for name in ('start_scheduler', 'serve_forever', 'stop_scheduler', 'stop_feishu', 'stop_relay'):
             served.attach_mock(getattr(fake_board, name), name)
         fake_board.serve_forever.side_effect = RuntimeError('测试退出')
-        fake_threads = SimpleNamespace(Thread=Mock(), Timer=Mock(), Lock=threading.Lock)
+        fake_threads = SimpleNamespace(Thread=Mock(), Timer=Mock(), Lock=threading.Lock, Event=threading.Event,
+                                       current_thread=threading.current_thread, main_thread=threading.main_thread)
         with patch.object(paths, 'DATA_DIR', Path(temp.name)), patch.object(app, 'Board', return_value=fake_board), \
                 patch.object(app, 'threading', fake_threads), patch.object(app, 'write_private_text'), \
+                patch.object(app, 'LogMaintenance'), patch.object(app.signal, 'signal'), \
                 patch.object(app.faulthandler, 'register'), patch.object(app.runtime_updater, 'board_runtime_updater'), \
                 patch.object(app.runtime_updater, 'clear_pending_switch_if_active'), \
                 patch('trae_native_transport.start_worker'):

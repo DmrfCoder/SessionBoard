@@ -3,7 +3,24 @@
 // (e.g. en-US) can drop in without touching rendering code.
 
 export const ZH_CN = {
+  teams: {
+    delegationParseError: '已拦截：主控派单指令解析异常，未能启动执行角色',
+    redelegate: '重新派发',
+  },
   schedules: {
+    limit_expired: '已达上限·待续期',
+    limit_wakeups: '唤醒用尽·待续期',
+    limit_stalled: '连续无进展·已熔断',
+    extendContinue: '续期继续 (+4h)',
+    extend: '加时 +4h',
+    endWatch: '结束守望',
+    watchRunNow: '立即复查',
+    watchResume: '恢复守望',
+    stageRemaining: '本段距上限 {time}',
+    chainRemaining: '整链上限 {time}',
+    stageExpired: '本段已达上限',
+    chainExpired: '整链已达上限',
+
     title: '定时任务',
     sessionEntry: '为此会话设定时提醒',
     badgeErrors: '定时任务 · {count} 个异常熔断',

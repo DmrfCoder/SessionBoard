@@ -5,6 +5,12 @@
 // 4) Unified Timeline rendering (role header badges, handoff cards, checkpoint cards, changed-file chips)
 // 5) Composer `@role` quick mention bar & autocomplete
 
+function delegationParseUiText(key) {
+  const fallback = key === 'redelegate' ? '重新派发' : '已拦截：主控派单指令解析异常，未能启动执行角色';
+  return typeof Tatai !== 'undefined' && Tatai.i18n?.t
+    ? Tatai.i18n.t(`teams.${key}`, {}, fallback) : fallback;
+}
+
 const teamCatalogByComputer = new Map();
 let teamCatalogComputerId = '';
 let teamCatalog = {presets: [], roles: [], host_hints: {}};
@@ -2199,6 +2205,7 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
     const cpKind = tm.kind === 'design_confirm'
       ? 'design_confirm'
       : (tm.checkpoint_kind || (tm.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm'));
+    const isParseError = cpKind === 'delegation_parse_error';
     const isDesignConfirm = cpKind === 'design_confirm';
     const isHarnessPause = cpKind === 'harness_unavailable';
     const isServiceRestart = cpKind === 'service_restart';
@@ -2218,10 +2225,17 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
       return card;
     }
     card.className = 'team-checkpoint-card'
-      + ((isHarnessPause || isServiceRestart || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
+      + ((isParseError || isHarnessPause || isServiceRestart || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
     const textWrap = document.createElement('div');
     textWrap.className = 'team-checkpoint-body';
-    if (isServiceRestart) {
+    if (isParseError) {
+      const title = document.createElement('div');
+      title.className = 'team-checkpoint-title';
+      title.textContent = delegationParseUiText('delegationParseError');
+      const detail = document.createElement('div');
+      detail.textContent = tm.reason || activeCp?.reason || item.text || '';
+      textWrap.append(title, detail);
+    } else if (isServiceRestart) {
       const title = document.createElement('div');
       title.className = 'team-checkpoint-title';
       title.textContent = `服务重启自动恢复中${tm.next_role_mention ? ` · @${tm.next_role_mention}` : ''}`;
@@ -2325,7 +2339,14 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
     const act = document.createElement('div');
     act.className = 'team-checkpoint-actions';
     if (isCurrentPause) {
-      if (isServiceRestart) {
+      if (isParseError) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'send';
+        btn.textContent = delegationParseUiText('redelegate');
+        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn, card}));
+        act.append(btn);
+      } else if (isServiceRestart) {
         const remaining = Number(activeCp?.auto_resume_until) * 1000 - Date.now();
         if (remaining > 0) {
           const hint = document.createElement('div');
@@ -3064,6 +3085,10 @@ function teamStateSummaryText(task) {
   const effectiveStatus = (tm.status === 'running' && term) ? term : tm.status;
   if (effectiveStatus === 'paused_checkpoint' && tm.checkpoint) {
     const cp = tm.checkpoint;
+    if (cp.kind === 'delegation_parse_error') {
+      return [delegationParseUiText('delegationParseError'), cp.reason,
+        `点击「${delegationParseUiText('redelegate')}」继续。`].filter(Boolean).join(' · ');
+    }
     if (cp.kind === 'design_confirm') {
       const mention = normalizeTeamMention(cp.design_coordinator_mention || cp.next_role_mention || '3-1');
       return `方案待确认：请确认上方方案后开始编码，或输入修改意见直达 @${mention} 调整。`;
@@ -3938,11 +3963,12 @@ function buildTeamFlowModel(task, msgs) {
     }
   } else if (tm.status === 'paused_checkpoint' && tm.checkpoint) {
     const cp = tm.checkpoint;
+    const isParseError = cp.kind === 'delegation_parse_error';
     const isDesignConfirm = cp.kind === 'design_confirm';
     const isHopLimitPause = cp.kind === 'hop_limit_guard';
     const isConvergencePause = cp.kind === 'convergence_guard';
     const isServiceRestart = cp.kind === 'service_restart';
-    const isHarnessPause = cp.kind === 'harness_unavailable' || (!isDesignConfirm && !isHopLimitPause && !isConvergencePause && !isServiceRestart && !!cp.blocked_role_mention);
+    const isHarnessPause = cp.kind === 'harness_unavailable' || (!isParseError && !isDesignConfirm && !isHopLimitPause && !isConvergencePause && !isServiceRestart && !!cp.blocked_role_mention);
     const convergenceSubtext = cp.stall_kind === 'external_wait_stall'
       ? '外部无变化 · 已止损'
       : cp.stall_kind === 'rework_loop' ? '返修未收敛 · 已止损' : '连续无进展 · 已止损';
@@ -3968,7 +3994,7 @@ function buildTeamFlowModel(task, msgs) {
       level: pausedLevel,
       phase_label: pendingHandoff?.escalate || isTeamEscalation(cp) ? TEAM_ESCALATE_LABEL
         : (teamActionLabel(cp.routing_meta, pausedLevel) || teamActionLabel(cp, pausedLevel)),
-      subtext: isDesignConfirm ? '方案待确认' : isServiceRestart ? '重启恢复中 · 自动续跑' : isHarnessPause ? '等待桌面端/切换 CLI' : isHopLimitPause ? hopLimitSubtext : isConvergencePause ? convergenceSubtext : '等待确认继续',
+      subtext: isParseError ? delegationParseUiText('redelegate') : isDesignConfirm ? '方案待确认' : isServiceRestart ? '重启恢复中 · 自动续跑' : isHarnessPause ? '等待桌面端/切换 CLI' : isHopLimitPause ? hopLimitSubtext : isConvergencePause ? convergenceSubtext : '等待确认继续',
       title: cp.reason || (isDesignConfirm ? '方案待确认，等待确认后开始编码' : '当前阶段已暂停等待确认'),
     });
   }
@@ -4087,7 +4113,9 @@ function buildTeamFlowModel(task, msgs) {
     tone = 'paused';
     const who = tm.checkpoint?.blocked_role_name || tm.checkpoint?.next_role_name || '成员';
     const cpKind = tm.checkpoint?.kind || (tm.checkpoint?.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm');
-    if (cpKind === 'design_confirm') {
+    if (cpKind === 'delegation_parse_error') {
+      headline = [delegationParseUiText('delegationParseError'), tm.checkpoint.reason].filter(Boolean).join(' · ');
+    } else if (cpKind === 'design_confirm') {
       const reasonLabel = tm.checkpoint?.design_gate_reason ? designConfirmReasonLabel(tm.checkpoint.design_gate_reason) : '';
       headline = reasonLabel ? `方案待确认 · ${reasonLabel}` : '方案待确认：等待确认方案后开始编码';
     } else if (cpKind === 'service_restart') {
@@ -4815,6 +4843,14 @@ function renderTeamFlowBar(task) {
 
   const right = document.createElement('div');
   right.className = 'team-flow-meta';
+  if (task.team?.status === 'paused_checkpoint' && task.team.checkpoint?.kind === 'delegation_parse_error') {
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'team-flow-chip';
+    retry.textContent = delegationParseUiText('redelegate');
+    retry.addEventListener('click', () => continueTeamCheckpoint(sid, '', '', {btn: retry}));
+    right.append(retry);
+  }
   const prog = document.createElement('span');
   prog.className = 'team-flow-chip';
   prog.textContent = model.progressText;

@@ -354,6 +354,7 @@ def is_task_delivery_turn(
     has_delivery_activity=False,
     read_only_investigation_only=False,
     has_task_imperative=False,
+    has_pending_plan=False,
 ) -> tuple[bool, str]:
     """Return `(should_gate, reason)` distinguishing real task-delivery turns from consultations/Q&A."""
     if turn_read_only:
@@ -372,6 +373,8 @@ def is_task_delivery_turn(
         return False, 'pure_query'
     if discussion_or_planning and not has_task_imperative:
         return False, 'discussion_or_planning'
+    if has_pending_plan and goal_anchor.is_execution_continuation(stripped_turn):
+        return True, 'task_delivery'
     if read_only_investigation_only and not has_task_imperative:
         return False, 'consultation_read_only'
     if has_task_imperative or has_delivery_activity:
@@ -438,6 +441,7 @@ def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
         has_delivery_activity=has_delivery_activity,
         read_only_investigation_only=bool(ctx.get('read_only_investigation_only')),
         has_task_imperative=has_task_imperative,
+        has_pending_plan=bool(ctx.get('has_pending_plan')),
     )
     if not is_delivery:
         return 'skip', reason

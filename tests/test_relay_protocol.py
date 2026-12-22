@@ -10,6 +10,7 @@ import shutil
 import struct
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -18,6 +19,7 @@ sys.path.insert(0, str(ROOT))
 
 from tatai.remote import crypto_available  # noqa: E402
 from tatai.remote.constants import SUPPORTED_VERSIONS  # noqa: E402
+from tatai.remote.routes import check_request, check_share_request  # noqa: E402
 
 CRYPTO = crypto_available()
 requires_crypto = unittest.skipUnless(CRYPTO, 'cryptography 未安装：跳过中继协议测试（用 .venv/bin/python 运行）')
@@ -1110,6 +1112,26 @@ class RelayLinkTest(unittest.TestCase):
         events = pump(relay, conn_id, session)
         self.assertEqual(type(events[0]), RemoteStreamCancelled)
         self.assertFalse(relay.connector.respond(99, 1, 200))
+
+    def test_connector_forwards_watch_extension_only_as_owner_json(self):
+        relay = FakeRelay(make_connector())
+        device, agent_public, _ = pair(relay)
+        conn_id, session = connect(relay, device, agent_public)
+        path = '/api/schedules/sched_0123456789ab/extend'
+        headers = [('content-type', 'application/json')]
+        body = b'{"extend_seconds":14400}'
+        stream = session.open_request('POST', path, headers, len(body))
+        session.send_data(stream, body)
+        request, data = pump(relay, conn_id, session)
+        self.assertIsInstance(request, RemoteRequest)
+        self.assertEqual((request.method, request.path, request.device_id),
+                         ('POST', path, relay.connector.device_of(conn_id)))
+        self.assertEqual((data.data, data.end_stream), (body, True))
+        self.assertEqual(check_request('POST', path, [], len(body), {}).status, 415)
+        self.assertEqual(check_request('POST', path, headers, 4097, {}).status, 413)
+        for mode in ('read', 'chat'):
+            scope = SimpleNamespace(session_id=SID, mode=mode)
+            self.assertFalse(check_share_request('POST', path, headers, len(body), scope).allowed)
 
 
 @requires_crypto

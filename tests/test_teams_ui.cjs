@@ -4027,3 +4027,38 @@ test('service restart recovery appears only for the current paused checkpoint', 
   console.error(err);
   process.exit(1);
 });
+
+test('delegation parse checkpoint explains failure and reuses checkpoint dispatch', async () => {
+  const ctx = vm.createContext({document: sandbox.document});
+  vm.runInContext(teamsSrc, ctx);
+  const reason = '3 条派单失败：首条目标角色无效 <img src=x>';
+  const cp = {kind: 'delegation_parse_error', checkpoint_id: 'cp-parse', reason, next_role_id: 'lead'};
+  const task = {session_id: 'team-parse', status: 'completed', team: {
+    enabled: true, status: 'paused_checkpoint', mode: 'dynamic', checkpoint: cp,
+    roles: [{id: 'lead', mention: 'lead', name: '主控', host: 'codex'}],
+  }};
+  ctx.tasks = [task];
+  const item = {text: '不要覆盖详细原因', team_meta: {kind: 'checkpoint', checkpoint_kind: cp.kind, checkpoint_id: cp.checkpoint_id}};
+  const card = ctx.renderTeamEventCard(item, task.session_id);
+  assert.match(card.className, /is-warning/);
+  assert.match(collectText(card), /已拦截：主控派单指令解析异常，未能启动执行角色/);
+  assert.ok(collectText(card).includes(reason));
+  const buttons = collectButtons(card);
+  assert.equal(buttons.length, 1);
+  assert.equal(buttons[0].textContent, '重新派发');
+  // Spy at the existing shared checkpoint action; no separate recovery protocol.
+  ctx.continueTeamCheckpoint = (...args) => { ctx.dispatched = args; };
+  buttons[0].click();
+  assert.equal(ctx.dispatched[0], task.session_id);
+  assert.equal(ctx.dispatched[1], '');
+  assert.equal(ctx.dispatched[3].btn, buttons[0]);
+  const summary = ctx.teamStateSummaryText(task);
+  assert.ok(summary.includes(reason));
+  assert.match(summary, /重新派发/);
+  const flow = ctx.buildTeamFlowModel(task, [item]);
+  assert.match(flow.headline, /已拦截.*未能启动执行角色/);
+  assert.ok(flow.headline.includes(reason));
+  assert.ok(flow.nodes.some(n => n.subtext === '重新派发' && n.state === 'paused'));
+  task.team.checkpoint = {...cp, checkpoint_id: 'cp-new'};
+  assert.equal(collectButtons(ctx.renderTeamEventCard(item, task.session_id)).length, 0);
+});

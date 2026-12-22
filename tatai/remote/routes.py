@@ -178,6 +178,7 @@ ROUTES = (
     Route('POST', '/api/schedules/' + SCHED_ID + '/delete', body=JSON, max_body=4 * KIB),
     Route('POST', '/api/schedules/' + SCHED_ID + '/pause', body=JSON, max_body=4 * KIB),
     Route('POST', '/api/schedules/' + SCHED_ID + '/resume', body=JSON, max_body=4 * KIB),
+    Route('POST', '/api/schedules/' + SCHED_ID + '/extend', body=JSON, max_body=4 * KIB),
     Route('POST', '/api/schedules/' + SCHED_ID + '/run-now', body=JSON, max_body=4 * KIB),
     Route('POST', '/api/schedules/runs/' + SRUN_ID + '/cancel', body=JSON, max_body=4 * KIB),
     # ---- GET ----

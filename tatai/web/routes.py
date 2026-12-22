@@ -105,7 +105,7 @@ WORKTREE_GET_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/worktree/(sta
 WORKTREE_POST_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/worktree/(merge-preview|merge|resolve-conflict|skip-integration|integrator-deploy|integrator-troubleshoot|integrator-dismiss-blocker|integrator-cancel-queue|deploy-callback|remove|wait-promote|wait-cancel|settings)$')
 SCHEDULE_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})')
 SCHEDULE_RUNS_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})/runs')
-SCHEDULE_ACTION_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})/(delete|pause|resume|run-now)')
+SCHEDULE_ACTION_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})/(delete|pause|resume|extend|run-now)')
 SCHEDULE_CANCEL_PATH_RE = re.compile(r'/api/schedules/runs/(srun_[0-9a-f]{16})/cancel')
 QUESTIONS_PATH_RE = re.compile('^/api/sessions/([0-9a-f-]{36})/questions$')
 READ_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/read$')
@@ -491,12 +491,16 @@ def _serialize_session_watch(job):
     meta = job.get('watch_meta') or {}
     view = {key: job.get(key) for key in (
         'job_id', 'name', 'status', 'root_run_id', 'interval_seconds', 'next_run_at', 'expires_at',
+        'chain_expires_at',
     )}
     view.update(mode=job.get('mode') or ('observe' if job.get('target_kind') == 'script_check'
                     and (job.get('target_config') or {}).get('condition') == 'observe'
                     else 'predicate' if job.get('target_kind') == 'script_check' else 'relay'),
                 wakeup_count=job.get('wakeup_count', 0), chain_wakeups=job.get('chain_wakeups', 0),
-                max_wakeups=job.get('max_wakeups', 6),
+                max_wakeups=job.get('max_wakeups', schedule_store.DEFAULT_WATCH_MAX_WAKEUPS),
+                stalled_wakeups=job.get('stalled_wakeups', 0),
+                can_extend=job.get('status') in ('active', 'paused', 'paused_error'),
+                default_extend_seconds=schedule_store.DEFAULT_EXTEND_SECONDS,
                 last_error=str(job.get('last_error') or '')[:240] or None,
                 consecutive_failures=int(job.get('consecutive_failures') or 0))
     view.update({key: meta.get(key, '') for key in ('summary', 'stage')})
