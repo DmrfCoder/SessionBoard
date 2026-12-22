@@ -157,7 +157,7 @@ def has_active_deploy_callback(board, sid, *, record=None):
         record = bound_worktree(board, sid, include_inactive=True)
     if not record or _record_sid(record) != sid:
         return False
-    callback = worktree_integrator.resolve_deploy_callback(record)
+    callback = _projected_deploy_callback(record)
     return bool(callback and callback['state'] in _ACTIVE_DEPLOY_CALLBACK_STATES)
 
 
@@ -165,7 +165,7 @@ def deploy_callback_stop_notice(board, sid):
     try:
         record = bound_worktree(board, sid, include_inactive=True)
         if record and has_active_deploy_callback(board, sid, record=record):
-            seq = worktree_integrator.resolve_deploy_callback(record)['batch_seq']
+            seq = _projected_deploy_callback(record)['batch_seq']
             batch = f'第 {seq} 批主干部署' if seq is not None else '本次主干部署'
             return (f'{batch}的自动回调仍有效，回执将在部署结束后送达。'
                     '如需取消，请使用部署状态条上的「取消自动回调」。')
@@ -177,6 +177,7 @@ def deploy_callback_stop_notice(board, sid):
 def _deferred_handoff_waiting(board, record, deferred):
     meta = record['meta']
     if (record.get('status') not in worktree.AUTO_MERGE_STATUSES or not deferred.get('requested')
+            or _declined_deploy_request(deferred)
             or worktree_integrator._is_implicit_source({'request': deferred})
             or meta.get('auto_merge_internal') or not _auto_merge_enabled(board, record)):
         return False
@@ -193,6 +194,27 @@ def _deferred_handoff_waiting(board, record, deferred):
     ) or (state in {'merged', 'no_changes'} and bool(deferred.get('merged_commit')))
 
 
+def _declined_deploy_request(request):
+    return (request.get('source') == 'user_prompt'
+            and worktree_guard.worktree_deploy_declined(request.get('deploy_summary') or ''))
+
+
+def _effective_deferred_deploy(meta):
+    request = meta.get('deferred_deploy') or {}
+    if request.get('requested') and _declined_deploy_request(request):
+        return {**request, 'requested': False}
+    return request
+
+
+def _projected_deploy_callback(record):
+    meta = record['meta']
+    request = meta.get('deferred_deploy') or {}
+    effective = _effective_deferred_deploy(meta)
+    if effective != request:
+        record = {**record, 'meta': {**meta, 'deferred_deploy': effective}}
+    return worktree_integrator.resolve_deploy_callback(record)
+
+
 def handoff_completion_suppressed(board, session_id, *, record=None, records=None):
     """Delay completion of the handoff turn while its deployment callback is active."""
     if record is None:
@@ -207,9 +229,9 @@ def handoff_completion_suppressed(board, session_id, *, record=None, records=Non
         return False
     meta = record['meta']
     handoff = meta.get('deploy_handoff') or {}
-    deferred = meta.get('deferred_deploy') or {}
+    deferred = _effective_deferred_deploy(meta)
     last_human = meta.get('last_human_turn_at') or 0
-    callback = worktree_integrator.resolve_deploy_callback(record)
+    callback = _projected_deploy_callback(record)
     if callback:
         if (callback['state'] not in _ACTIVE_DEPLOY_CALLBACK_STATES or callback['batch_state'] == 'deferred_waiting'
                 or last_human > (callback['handoff_turn_at'] or 0)):
@@ -298,7 +320,7 @@ def deployment_records(board, *, records=None):
 def _has_deployment_activity(record):
     meta = record['meta']
     return bool(meta.get('deploy_session_ids') or meta.get('deploy_handoff') or meta.get('deploy_terminal_notice')
-                or worktree_integrator.resolve_deploy_callback(record))
+                or _projected_deploy_callback(record))
 
 
 def conflict_records(board, *, records=None):
@@ -394,6 +416,34 @@ def _latest_positive_timestamp(timestamps):
                default=None)
 
 
+BACKGROUND_SILENT_HANDOFF_TRIGGERS = frozenset({
+    'async_watch', 'schedule', 'schedule_new', 'post_deploy_continue', 'gate_rework', 'async_review_fix',
+})
+
+
+def is_background_turn_trigger(trigger=None, *, request_id=None, followup=None, task=None,
+                               session_id=None, data_dir=None) -> bool:
+    followup = followup or {}
+    task = task or {}
+    kind = trigger.get('kind') if isinstance(trigger, dict) else trigger
+    kinds = (kind, followup.get('system_trigger_kind'), task.get('_active_background_turn_kind'))
+    if (any(isinstance(value, str) and value in BACKGROUND_SILENT_HANDOFF_TRIGGERS for value in kinds)
+            or followup.get('input_kind') == 'scheduled'
+            or followup.get('intent_source') == 'schedule' or followup.get('_schedule_admission')):
+        return True
+    request_id = request_id or followup.get('client_request_id')
+    if not isinstance(request_id, str) or not request_id:
+        return False  # Older triggers for the session cannot identify this turn.
+    if request_id.startswith(('schedule_', 'worktree_post_deploy_')):
+        return True
+    if session_id:
+        from tatai.core import turn_triggers
+
+        recorded = turn_triggers.load_session_triggers(session_id, [request_id], data_dir=data_dir)
+        return is_background_turn_trigger(recorded.get(request_id))
+    return False
+
+
 def watch_handoff_suppressed(task, *, watch_armed_at=None, active_watch=False, team=None,
                              turn_started_at=None) -> bool:
     """Suppress delivery when an active watch belongs to the completed turn."""
@@ -417,6 +467,29 @@ def watch_handoff_suppressed(task, *, watch_armed_at=None, active_watch=False, t
     return watch_armed_at is None or turn_start is None or watch_armed_at >= turn_start
 
 
+def _business_session_needs_human(task, team):
+    if team is None:
+        team = task.get('team')
+    team = team if isinstance(team, dict) else {}
+    return bool(
+        task.get('needs_input') or task.get('desktop_awaiting_question') or task.get('needs_approval')
+        or int(task.get('pending_approvals') or 0) > 0 or task.get('awaiting') or task.get('last_error')
+        or team.get('checkpoint') or (team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
+    )
+
+
+def silent_background_watch_handoff(task, *, is_background_turn=False, watch_armed_at=None, active_watch=False,
+                                    team=None, turn_started_at=None, has_error=False, needs_human=None) -> bool:
+    return bool(
+        is_background_turn and not has_error and not task.get('stop_requested')
+        and task.get('status') not in {'failed', 'stopped'}
+        and not (task.get('_conflict_alert_unread') or task.get('_deploy_terminal_notice_unread'))
+        and not (needs_human or _business_session_needs_human(task, team))
+        and watch_handoff_suppressed(task, watch_armed_at=watch_armed_at, active_watch=active_watch,
+                                    team=team, turn_started_at=turn_started_at)
+    )
+
+
 def business_session_unread(task, seen_at, *, status=None, active_watch=False, watch_armed_at=None,
                             team=None, needs_human=None) -> bool:
     if task.get('_conflict_alert_unread') or task.get('_deploy_terminal_notice_unread'):
@@ -426,14 +499,7 @@ def business_session_unread(task, seen_at, *, status=None, active_watch=False, w
     )
     if waiting_non_terminal:
         if needs_human is None:
-            if team is None:
-                team = task.get('team')
-            team = team if isinstance(team, dict) else {}
-            needs_human = (
-                task.get('needs_input') or task.get('needs_approval')
-                or int(task.get('pending_approvals') or 0) > 0 or task.get('awaiting') or task.get('last_error')
-                or team.get('checkpoint') or (team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
-            )
+            needs_human = _business_session_needs_human(task, team)
         if not needs_human:
             return False
     return bool(
@@ -739,6 +805,9 @@ def public_worktree(record, *, default_auto_merge=_DEFAULT_AUTO_MERGE, default_a
         public_meta = {key: value for key, value in meta.items()
                        if key not in {'deferred_deploy_context', 'pending_post_deploy_continuation',
                                       'pending_post_deploy_continuations'}}
+    deferred = _effective_deferred_deploy(meta) if meta.get('deferred_deploy') else meta.get('deferred_deploy')
+    if 'deferred_deploy' in public_meta:
+        public_meta['deferred_deploy'] = deferred
     if not slim and auto and handoff and handoff.get('merged_commit') == meta.get('merged_commit'):
         auto = {**auto, 'deploy_handoff': handoff}
     if snapshot is not None or integration_index is not None:
@@ -749,9 +818,9 @@ def public_worktree(record, *, default_auto_merge=_DEFAULT_AUTO_MERGE, default_a
             'auto_merge_on_complete': _auto_merge_enabled(board, record, default=default_auto_merge),
             'auto_deploy_after_merge': _auto_deploy_enabled(board, record, default=default_auto_deploy),
             'auto_merge': auto,
-            'deferred_deploy': meta.get('deferred_deploy'), 'deploy_handoff': handoff,
+            'deferred_deploy': deferred, 'deploy_handoff': handoff,
             'deploy_handoff_warning': meta.get('deploy_handoff_warning'),
-            'deploy_callback': worktree_integrator.resolve_deploy_callback(record),
+            'deploy_callback': _projected_deploy_callback(record),
             'deploy_terminal_notice': meta.get('deploy_terminal_notice'),
             'deploy_running': deploy_state in {'queued', 'running'}, 'deploy_completed': deploy_state == 'completed',
             'gc': meta.get('gc')}
@@ -896,7 +965,7 @@ def check_worktree_deploy_guard(board, sid, tool_name, tool_input, *, launch_id=
             original = (board.followups.get(source_sid) or {}).get('original_prompt')
         current = store.get_worktree(record['session_id']) or record
         meta = current['meta']
-        deferred = meta.get('deferred_deploy') or {}
+        deferred = _effective_deferred_deploy(meta)
         command = verdict['blocked_command'][:300]
         if meta.get('deploy_declined') or meta.get('auto_merge_internal') or worktree_guard.worktree_deploy_declined(original):
             return verdict
@@ -1031,7 +1100,7 @@ def _insert_worktree_deploy_prompt(prompt, record, use_auto_merge, use_auto_depl
     meta = record.get('meta') or {}
     handoff = meta.get('deploy_handoff') or {}
     warning = meta.get('deploy_handoff_warning') or {}
-    callback = worktree_integrator.resolve_deploy_callback(record)
+    callback = _projected_deploy_callback(record)
     lines = worktree_integrator.deployment_status_lines(handoff, callback=callback)
     lines.extend(worktree_guard.build_deploy_callback_guidance(callback))
     if warning.get('message'):
@@ -1271,7 +1340,7 @@ def project_deploy_activity(board, task, record, *, children=None, child_tasks=N
     meta = record['meta']
     handoff = meta.get('deploy_handoff') or {}
     waiting = handoff_completion_suppressed(board, task['session_id'], record=record)
-    callback = worktree_integrator.resolve_deploy_callback(record)
+    callback = _projected_deploy_callback(record)
     notice = meta.get('deploy_terminal_notice') or {}
     if handoff.get('integrator_session_id') or not handoff and (callback or notice):
         task.update(handoff_report_pending=waiting, deploy_callback=callback)
@@ -1614,21 +1683,23 @@ def _auto_merge_metadata_lock(board):
 
 
 def arm_worktree_auto_merge(board, sid, *, record=None, prompt=None, internal=False, request_id=None,
-                            continuation=False, preserve_turn_policy=False):
+                            continuation=False, preserve_turn_policy=False, allow_prompt_deploy_intent=True):
     queue = vars(board).get('_deferred_auto_merge_arms')
     owns_lock = getattr(board.lock, '_is_owned', None)
     after_release = getattr(board.lock, 'after_release', None)
     if queue is not None and callable(after_release) and owns_lock and owns_lock():
         # Persist as soon as admission releases board.lock, before launching the host.
         queue[sid] = {'record': record, 'prompt': prompt, 'internal': internal, 'request_id': request_id,
-                      'continuation': continuation, 'preserve_turn_policy': preserve_turn_policy}
+                      'continuation': continuation, 'preserve_turn_policy': preserve_turn_policy,
+                      'allow_prompt_deploy_intent': allow_prompt_deploy_intent}
         after_release(_flush_deferred_auto_merge_arms, board, sid)
         return record
     with _auto_merge_metadata_lock(board):
         _flush_deferred_auto_merge_arms(board, sid)
         return _apply_auto_merge_arm(board, sid, record=record, prompt=prompt, internal=internal,
                                      request_id=request_id, continuation=continuation,
-                                     preserve_turn_policy=preserve_turn_policy)
+                                     preserve_turn_policy=preserve_turn_policy,
+                                     allow_prompt_deploy_intent=allow_prompt_deploy_intent)
 
 
 def _flush_deferred_auto_merge_arms(board, sid=None):
@@ -1648,24 +1719,27 @@ def _flush_deferred_auto_merge_arms(board, sid=None):
 
 
 def _apply_auto_merge_arm(board, sid, *, record, prompt, internal, request_id, continuation=False,
-                          preserve_turn_policy=False):
+                          preserve_turn_policy=False, allow_prompt_deploy_intent=True):
     record = record or bound_worktree(board, sid)
     if not record and not internal:
         record = conflict_records(board).get(sid)
     if not record or not record['managed_by_tower']:
         return
-    intent = worktree_guard.detect_worktree_deploy_intent(prompt) if not (internal or continuation) else {}
+    intent = (worktree_guard.detect_worktree_deploy_intent(prompt)
+              if allow_prompt_deploy_intent and not (internal or continuation) else {})
     with board.lock:
         is_worker = (board.sessions.get(sid) or {}).get('is_team_worker')
     if is_worker or teams.root_for_worker_session(sid):
         return
     store = worktree_store(board)
-    return _arm_worktree_auto_merge(store, record, intent, prompt, internal, request_id,
-                                    continuation=continuation, preserve_turn_policy=preserve_turn_policy)
+    return _arm_worktree_auto_merge(store, record, intent, prompt if allow_prompt_deploy_intent else None,
+                                    internal, request_id,
+                                    continuation=continuation, preserve_turn_policy=preserve_turn_policy,
+                                    allow_prompt_deploy_intent=allow_prompt_deploy_intent)
 
 
 def _arm_worktree_auto_merge(store, record, intent, prompt, internal, request_id, *, continuation=False,
-                             preserve_turn_policy=False):
+                             preserve_turn_policy=False, allow_prompt_deploy_intent=True):
     current = store.get_worktree(record['session_id'])
     if not current:
         return
@@ -1686,7 +1760,7 @@ def _arm_worktree_auto_merge(store, record, intent, prompt, internal, request_id
         return current
     if request_id and request_id == meta.get('auto_merge_request_id'):
         return current
-    new_human_turn = not (internal or continuation or preserve_turn_policy)
+    new_human_turn = allow_prompt_deploy_intent and not (internal or continuation or preserve_turn_policy)
     updates = {}
     if new_human_turn:
         updates.update(last_human_turn_at=now, post_deploy_continue_count=0, deploy_handoff_warning=None)
@@ -1709,7 +1783,7 @@ def _arm_worktree_auto_merge(store, record, intent, prompt, internal, request_id
     if not latest and not internal and auto.get('state') in {'queued', 'resolving_conflict', 'merging'}:
         updates['auto_merge'] = {'state': 'skipped', 'reason': 'session_not_ready',
                                  'target_branch': auto.get('target_branch'), 'at': now}
-    deferred = meta.get('deferred_deploy') or {}
+    deferred = _effective_deferred_deploy(meta)
     if not internal and intent.get('requested'):
         updates['deferred_deploy'] = _deploy_intent(
             record, 'user_prompt', turn_at=now, handoff_request_id=request_id, deploy_summary=intent['deploy_summary'],
@@ -1979,7 +2053,7 @@ def _create_turn_integration(store, record, *, blocker=None, delivery=None):
     meta = record['meta']
     auto = meta.get('auto_merge') or {}
     previous = auto if auto.get('state') == 'queued' and not auto.get('job_id') else {}
-    deferred = meta.get('deferred_deploy') or {}
+    deferred = _effective_deferred_deploy(meta)
     deploy_request = (deferred if deferred.get('requested') and deferred.get('turn_at') == meta.get('auto_merge_armed_at')
                       else None)
     queued_at = previous.get('queued_at') or time.time()
@@ -2016,7 +2090,7 @@ def _block_integration_turn(store, record, blocker, *, job=None, preserve_deploy
     else:
         _create_turn_integration(store, record, blocker=blocker)
     meta = record['meta']
-    deferred = meta.get('deferred_deploy') or {}
+    deferred = _effective_deferred_deploy(meta)
     if (not preserve_deploy_request and deferred.get('requested') and not deferred.get('merged_commit')
             and (deferred.get('handoff_turn_at') or deferred.get('turn_at')) == meta.get('auto_merge_armed_at')):
         store.update_worktree_meta(record['session_id'], {'deferred_deploy': {**deferred, 'requested': False}})
@@ -2153,7 +2227,7 @@ def _queue_deploy_handoff(board, store, record, branch=None, commit=None, *, req
     current = store.get_worktree(record['session_id'])
     if not current:
         return None
-    deferred = current['meta'].get('deferred_deploy') or {}
+    deferred = _effective_deferred_deploy(current['meta'])
     handoff = current['meta'].get('deploy_handoff') or {}
     if not deferred.get('requested') or (request_at is not None and request_at != deferred.get('at')):
         return None
@@ -2310,7 +2384,7 @@ def apply_agent_deploy_callback_cancel(board, sid, text=None):
         if teams.is_team_session(sid) or (meta.get('auto_merge_internal')
                 and (meta.get('last_human_turn_at') or 0) <= (meta.get('auto_merge_armed_at') or 0)):
             return False
-        if not (meta.get('deploy_callbacks') or worktree_integrator.resolve_deploy_callback(record)):
+        if not (meta.get('deploy_callbacks') or _projected_deploy_callback(record)):
             return False
         text, _ = _latest_worktree_reply(board, sid, turn_at)
     command = worktree_guard.parse_worktree_deploy_callback_cancel(text)
@@ -2417,7 +2491,7 @@ def _record_agent_deploy_handoff(board, sid, store, record, result, *, parsed=No
         if not current or current['meta'].get('auto_merge_armed_at') != meta['auto_merge_armed_at']:
             return
         current_meta = current['meta']
-        deferred = current_meta.get('deferred_deploy') or {}
+        deferred = _effective_deferred_deploy(current_meta)
         turn_at = meta['auto_merge_armed_at']
         enabled = _auto_deploy_enabled(board, current, store=store)
         explicit = (deferred.get('requested') and deferred.get('source') in {'user_prompt', 'manual_merge_deploy'}
@@ -2504,7 +2578,7 @@ def _integration_deploy_fields(board, store, record, job, result, meta):
     current = store.get_worktree(record_id)
     current_meta = current['meta']
     arm_at = record['meta'].get('auto_merge_armed_at')
-    deferred = current_meta.get('deferred_deploy') or {}
+    deferred = _effective_deferred_deploy(current_meta)
     deploy_context = current_meta.get('deferred_deploy_context')
     job_meta = job.get('meta') or {}
     job_request = job_meta.get('deploy_request') or deferred
@@ -2521,6 +2595,7 @@ def _integration_deploy_fields(board, store, record, job, result, meta):
     job_request_revoked = (job_request.get('at') and job_request['at'] == deferred.get('at')
                            and deferred.get('requested') is False)
     job_deploy_requested = (bool(job.get('deploy_requested')) and not job_request_revoked
+                            and not _declined_deploy_request(job_request)
                             and not (_deploy_authorized_only_by_setting(job_request) and (not enabled or no_changes)))
     deploy_summary = job.get('deploy_summary') if job_deploy_requested else None
     if current_deploy_request:
@@ -3072,7 +3147,7 @@ def _observe_integration_turn(board, store, row, default_enabled, sidecar_jobs):
                 and (armed or legacy_queue)):
             # The service may have stopped after saving the receipt but before syncing it to the turn.
             _sync_integration_job(store, row, job, armed=False)
-            deferred = meta.get('deferred_deploy') or {}
+            deferred = _effective_deferred_deploy(meta)
             if (job['deploy_requested'] and deferred.get('requested') and deferred.get('turn_at') == meta.get('auto_merge_armed_at')
                     and not _deploy_authorized_only_by_setting(deferred)):
                 _queue_deploy_handoff(board, store, row, job['target_branch'], job['merged_commit'],
@@ -3112,12 +3187,14 @@ def _observe_integration_turn(board, store, row, default_enabled, sidecar_jobs):
         if current_job != job or _native_codex_questions_pending(board, sid):
             return False
         action = decision['action']
-        deferred = current_meta.get('deferred_deploy') or {}
+        deferred = _effective_deferred_deploy(current_meta)
         source = deferred.get('source')
         explicit_deferred = (deferred.get('requested') and deferred.get('turn_at') == arm_at
                              and source in {'user_prompt', 'guard_blocked', 'manual_merge_deploy'})
+        job_request = (current_job or {}).get('meta', {}).get('deploy_request') or deferred
         job_authorized = current_job and (current_job['meta'].get('merge_authorized')
-                                          or current_job['deploy_requested'] or current_job['conflict_attempts'])
+                                          or (current_job['deploy_requested'] and not _declined_deploy_request(job_request))
+                                          or current_job['conflict_attempts'])
         authorized_to_merge = action in {'merge', 'deploy'} or explicit_deferred or job_authorized
 
         if decision['warning']:
@@ -3455,7 +3532,7 @@ def reconcile_worktree_dispatch(board, merging):
                 handoff = {**handoff, 'post_deploy_commit': _interrupted_deploy_commit(handoff)}
             store.update_worktree_meta(record_id, {'deploy_handoff': {**handoff, 'state': 'settled', 'at': now}})
             _armed_deploy_handoffs(board).pop(record_id, None)
-        deferred = row['meta'].get('deferred_deploy') or {}
+        deferred = _effective_deferred_deploy(row['meta'])
         # A merge receipt is durable before the handoff is created. Recover
         # only a deployment request that preceded that specific merge.
         verified = auto.get('state') == 'merged' or (
@@ -4152,7 +4229,7 @@ def post_session_worktree(handler, path, match):
                 if not current or current['status'] not in _LIVE_CHECKOUT:
                     raise WorktreeRequestError('该托管 Worktree 已不可用')
                 if updates.get('auto_deploy_after_merge') is False:
-                    deferred = current['meta'].get('deferred_deploy') or {}
+                    deferred = _effective_deferred_deploy(current['meta'])
                     if (deferred.get('requested') and not deferred.get('merged_commit')
                             and _deploy_authorized_only_by_setting(deferred)):
                         updates['deferred_deploy'] = {**deferred, 'requested': False}
@@ -4278,7 +4355,7 @@ def post_session_worktree(handler, path, match):
                                                                          'merge_changes') if key in result}},
                                 )
                             if not result.get('already_merged'):
-                                deferred = (store.get_worktree(record_id)['meta'].get('deferred_deploy') or {})
+                                deferred = _effective_deferred_deploy(store.get_worktree(record_id)['meta'])
                                 deploy_summary = None
                                 if deferred.get('requested'):
                                     deploy_summary = (deferred.get('deploy_summary') or deferred.get('deploy_prompt')

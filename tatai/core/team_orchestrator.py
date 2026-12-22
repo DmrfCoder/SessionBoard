@@ -721,7 +721,7 @@ def checkpoint_sidecar_missing(root_sid, cp, detail):
 
 
 def _settle_team_board_session(board, sid, *, now, event, error=None, unread=None, stale_only=False,
-                               preserve_business_activity=False):
+                               preserve_business_activity=False, business_snapshot=None):
     """Release the board's activity flags after the team state has been persisted."""
     fields = {
         'status': 'completed',
@@ -737,16 +737,19 @@ def _settle_team_board_session(board, sid, *, now, event, error=None, unread=Non
         fields['last_activity_at'] = now
     if unread is not None and not preserve_business_activity:
         fields['app_unread'] = unread
+    if business_snapshot is not None:
+        fields.update(business_snapshot)
     with board.lock:
         task = board.sessions.get(sid)
         changed = bool(task and (not stale_only or task.get('status') == 'running' or task.get('status_pending')))
         if changed:
             started = task.pop('turn_started_at', None)
-            if not preserve_business_activity and isinstance(started, (int, float)):
+            if (not preserve_business_activity or business_snapshot is not None) and isinstance(started, (int, float)):
                 task['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
             task.pop('current_turn_tokens', None)
             task.pop('current_turn_usage', None)
             task.pop('worker_status', None)
+            task.pop('_active_background_turn_kind', None)
             task.update(fields)
         reconcile = getattr(board, 'reconcile_created_team_thread', None)
         if reconcile is not None:
@@ -3272,7 +3275,9 @@ def _launch_or_resume_codex_worker(
             wtask = board.sessions.get(worker_sid)
             if wtask:
                 wtask.pop('completed_at', None)
-                wtask.update(status='running', worker_status='running', status_pending=False, updated_at=now, last_activity_at=now)
+                wtask.update(status='running', worker_status='running', status_pending=False, updated_at=now)
+                if worker_sid != root_sid or not wtask.get('_active_background_turn_kind'):
+                    wtask['last_activity_at'] = now
             board.followups[worker_sid] = {
                 'provider': 'codex',
                 'internal_team_step': True,
@@ -7117,7 +7122,9 @@ def _execute_role_attempt(
             if rt:
                 rt.pop('worker_status', None)
                 rt.pop('completed_at', None)
-                rt.update(status='running', updated_at=now_reset, last_activity_at=now_reset)
+                rt.update(status='running', updated_at=now_reset)
+                if not rt.get('_active_background_turn_kind'):
+                    rt['last_activity_at'] = now_reset
             board.followups[root_sid] = {
                 'provider': root_provider,
                 'team_turn': True,
@@ -13709,6 +13716,16 @@ def start_team_turn(
     conflict_resume_id = checkpoint.get('worktree_conflict_request_id') if service_restart else None
     req_id = workflow_resume_id or conflict_resume_id or request_id or f"team_req_{uuid.uuid4().hex[:16]}"
     is_system_trigger = isinstance(system_trigger, dict) and bool(system_trigger.get('kind'))
+    from tatai.web.handlers import worktree as worktree_handlers
+
+    trigger_kind = system_trigger.get('kind') if is_system_trigger else 'human'
+    is_background_turn = worktree_handlers.is_background_turn_trigger(trigger_kind, request_id=req_id)
+    allow_prompt_deploy_intent = not (
+        is_system_trigger and trigger_kind in {'async_watch', 'gate_rework', 'async_review_fix'}
+    )
+    pre_business_activity_at = None
+    pre_app_unread = False
+    pre_seen_at = 0
     is_scheduled_launch = is_system_trigger and system_trigger['kind'] == 'schedule_new'
     is_worktree_conflict = is_worktree_conflict_request(
         {'internal_worktree_task': worktree_task, 'request_id': req_id},
@@ -13932,6 +13949,7 @@ def start_team_turn(
             if entry_escalated:
                 initial_inflight.update(escalated_to_coordinator=True, pending_escalation_takeover=False)
         state_updates = {'status': 'running', 'last_error': None, 'last_turn_outcome': None, 'turn_read_only': turn_read_only,
+                         'last_turn_trigger_kind': trigger_kind,
                          'turn_id': req_id, 'turn_start_seq': turn_start_seq,
                          'phase_label': None, 'active_probe': None,
                          'stage_duration_notice': None,
@@ -13992,6 +14010,10 @@ def start_team_turn(
             claude_stops(board).pop(root_session_id, None)
             task = board.sessions.get(root_session_id)
             if task:
+                pre_business_activity_at = task.get('last_activity_at') or task.get('updated_at')
+                pre_app_unread = bool(task.get('app_unread'))
+                pre_seen_at = getattr(board, 'read_markers', {}).get(root_session_id, 0)
+                task.pop('_active_background_turn_kind', None)
                 task.update(
                     status='running',
                     status_pending=False,
@@ -13999,7 +14021,15 @@ def start_team_turn(
                     turn_started_at=turn_started_at,
                     updated_at=now,
                 )
-                if not is_worktree_conflict:
+                if is_background_turn:
+                    # Pin the legacy activity fallback before updated_at begins tracking this turn.
+                    if not task.get('last_activity_at') and pre_business_activity_at:
+                        task['last_activity_at'] = pre_business_activity_at
+                    task['_active_background_turn_kind'] = (
+                        trigger_kind if trigger_kind in worktree_handlers.BACKGROUND_SILENT_HANDOFF_TRIGGERS
+                        else 'post_deploy_continue' if req_id.startswith('worktree_post_deploy_') else 'schedule'
+                    )
+                elif not is_worktree_conflict:
                     task['last_activity_at'] = now
                     if not is_system_trigger:
                         task['app_unread'] = False
@@ -14014,6 +14044,7 @@ def start_team_turn(
                 'updated_at': now,
                 'submitted_at': now,
                 'client_request_id': req_id,
+                'system_trigger_kind': trigger_kind if is_system_trigger else None,
                 'original_prompt': (
                     state.get('last_user_prompt') or state_updates.get('last_user_prompt') or ''
                 ) if is_system_trigger else clean_text,
@@ -14047,6 +14078,7 @@ def start_team_turn(
                     request_id=req_id,
                     continuation=is_post_deploy_continue,
                     preserve_turn_policy=preserve_turn_policy,
+                    allow_prompt_deploy_intent=allow_prompt_deploy_intent,
                 )
         except Exception:
             logging.getLogger(__name__).exception('Unable to arm automatic Worktree merge for %s', root_session_id)
@@ -14581,8 +14613,6 @@ def start_team_turn(
                     _LOG.warning('Unable to check newly armed async watches for %s', root_session_id, exc_info=True)
             waiting_for_deploy = False
             try:
-                from tatai.web.handlers import worktree as worktree_handlers
-
                 if is_post_deploy_report:
                     stopped_by_user = outcome == 'stopped' or stop_event.is_set()
                     worktree_handlers.finish_post_deploy_report(
@@ -14598,6 +14628,7 @@ def start_team_turn(
                 _LOG.exception('Unable to update deployment report state for %s', root_session_id)
             done_at = time.time()
             claim_workspaces = set()
+            settled_state = {}
             # Settle durable team state before updating board.sessions/board.followups so UI polls
             # never observe followup.status == 'failed' while team.status is still 'running'.
             with board.lock:
@@ -14651,18 +14682,40 @@ def start_team_turn(
                             current_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
                             if (current_state.get('final_gate_state') or {}).get('status') == 'running':
                                 updates['final_gate_state'] = None
-                    teams.update_team_state(root_session_id, record_manual_stop=outcome == 'stopped', **updates)
+                    settled_state = teams.update_team_state(
+                        root_session_id, record_manual_stop=outcome == 'stopped', **updates,
+                    ) or {}
                 except Exception:
                     _LOG.exception('Failed to settle team state for %s', root_session_id)
                 try:
                     task = board.sessions.get(root_session_id)
                     actor_task = board.sessions.get(state_updates['workflow_actor_sid']) or {}
                     claim_workspaces = {(task or {}).get('cwd'), actor_task.get('cwd')}
+                    silent_watch_handoff = worktree_handlers.silent_background_watch_handoff(
+                        task or {}, is_background_turn=is_background_turn, active_watch=waiting_for_watch,
+                        team={'enabled': True, 'last_turn_outcome': outcome,
+                              'checkpoint': settled_state.get('checkpoint'),
+                              'final_gate_state': settled_state.get('final_gate_state')},
+                        has_error=bool(err_msg or gate_warning or outcome in {'failed', 'stopped'}),
+                    )
+                    business_snapshot = None
+                    if silent_watch_handoff:
+                        seen_at = getattr(board, 'read_markers', {}).get(root_session_id, 0)
+                        read_during_turn = (
+                            seen_at > pre_seen_at and seen_at >= (pre_business_activity_at or 0)
+                        )
+                        business_snapshot = {
+                            'last_activity_at': pre_business_activity_at,
+                            'app_unread': pre_app_unread and not read_during_turn,
+                        }
                     _settle_team_board_session(
                         board, root_session_id, now=done_at, event='team_turn_done',
                         error=err_msg if outcome in {'failed', 'stopped'} else gate_warning,
-                        unread=not waiting_for_deploy and outcome in {'completed', 'paused_checkpoint', 'awaiting_async'},
-                        preserve_business_activity=is_worktree_conflict,
+                        unread=not waiting_for_deploy and outcome in {
+                            'completed', 'paused_checkpoint', 'awaiting_async', 'failed',
+                        },
+                        preserve_business_activity=is_worktree_conflict or silent_watch_handoff,
+                        business_snapshot=business_snapshot,
                     )
                     fstate = board.followups.get(root_session_id)
                     if fstate:

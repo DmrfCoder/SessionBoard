@@ -18,6 +18,7 @@ import followup_outbox
 import project_groups
 
 from tatai import paths
+from tatai.core import schedule_store
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.prompts import clean_automatic_title
@@ -67,6 +68,16 @@ class _SessionChanges:
 def _activity_at(row):
     return max((value for key in ('last_activity_at', 'updated_at')
                 if isinstance(value := row.get(key), (int, float))), default=0.0)
+
+
+def _background_activity_replay(task, when):
+    if task.get('_active_background_turn_kind'):
+        return True
+    from tatai.web.handlers import worktree
+
+    return (task.get('status') == 'completed'
+            and when <= (task.get('completed_at') or task.get('updated_at') or 0)
+            and worktree.is_background_turn_trigger(task.get('last_turn_trigger_kind')))
 
 
 def _session_active(row):
@@ -461,8 +472,8 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
                     task.pop('current_turn_usage', None)
                 if not root_for_codex and ('originator' in stats or 'source' in stats):
                     apply_session_origin(task, originator=stats.get('originator'), source=stats.get('source'))
-                if latest_activity is not None:
-                    task['last_activity_at'] = max(task.get('last_activity_at', 0), latest_activity)
+                if latest_activity is not None and not _background_activity_replay(task, latest_activity):
+                    task['last_activity_at'] = max(task.get('last_activity_at') or 0, latest_activity)
     sync_codex_app_unread(board)
     if changed:
         persist_observed(board)
@@ -512,6 +523,13 @@ def sync_codex_app_unread(board, state=None):
         return False
     changed = False
     from tatai.web.handlers import worktree
+
+    def is_background(session_id, task):
+        return worktree.is_background_turn_trigger(
+            task.get('last_turn_trigger_kind'), task=task,
+            followup=getattr(board, 'followups', {}).get(session_id),
+        )
+
     try:
         deploy_records = worktree.deployment_records(board)
         deploy_waiting_sids = {
@@ -521,10 +539,16 @@ def sync_codex_app_unread(board, state=None):
     except Exception:
         deploy_waiting_sids = set()
     with board.lock:
-        read_markers = getattr(board, 'read_markers', None)
         board_unread = getattr(board.sessions, 'unread_session_ids', None)
         session_ids = (board_unread('codex') | unread_ids
-                       if callable(board_unread) else board.sessions)
+                       if callable(board_unread) else tuple(board.sessions))
+        has_background = any(
+            codex_task(task) and is_background(sid, task)
+            for sid in session_ids if (task := board.sessions.get(sid))
+        )
+    active_watch_armed = schedule_store.active_watch_armed_times() if has_background else {}
+    with board.lock:
+        read_markers = getattr(board, 'read_markers', None)
         for session_id in session_ids:
             task = board.sessions.get(session_id)
             if not task or not codex_task(task):
@@ -540,6 +564,15 @@ def sync_codex_app_unread(board, state=None):
                            or attention_team.get('checkpoint')
                            or (attention_team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
                            or task.get('_conflict_alert_unread') or task.get('_deploy_terminal_notice_unread'))
+            if not needs_human and (
+                (task.get('status') == 'running' and task.get('_active_background_turn_kind'))
+                or worktree.silent_background_watch_handoff(
+                    task,
+                    is_background_turn=is_background(session_id, task),
+                    watch_armed_at=active_watch_armed.get(session_id),
+                )
+            ):
+                continue
             if not needs_human and session_id in deploy_waiting_sids:
                 next_unread = False
             if bool(task.get('app_unread')) != bool(next_unread):
@@ -772,7 +805,8 @@ def refresh_display_metadata_once(board, *, now=None):
                 updated = thread.get('updatedAt')
                 if isinstance(updated, (int, float)):
                     current_activity = task.get('last_activity_at')
-                    if not isinstance(current_activity, (int, float)) or updated > current_activity:
+                    if ((not isinstance(current_activity, (int, float)) or updated > current_activity)
+                            and not _background_activity_replay(task, updated)):
                         task['last_activity_at'] = updated
                         changed = True
                     last_activity = max(last_activity, updated)

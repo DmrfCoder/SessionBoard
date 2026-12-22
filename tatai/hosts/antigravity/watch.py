@@ -17,7 +17,7 @@ from confirmation_gate import finish_board_restatement, pending_board_request
 import observed_sessions
 import session_hosts
 
-from tatai.core import hook_protocol
+from tatai.core import hook_protocol, schedule_store
 from tatai.core.followup_state import pending_cli_followups
 from tatai.core.observed import persist_observed
 from tatai.hosts.antigravity.app import (
@@ -239,7 +239,8 @@ def _sync_subagent_fields(target, item):
         changed = True
     if target.get('status') == 'running':
         effective_sub = target.get('subagent_activity_at') or 0.0
-        if effective_sub > (target.get('last_activity_at') or 0.0):
+        if (not target.get('_active_background_turn_kind')
+                and effective_sub > (target.get('last_activity_at') or 0.0)):
             target['last_activity_at'] = effective_sub
             changed = True
         incoming = [dict(s) for s in (item.get('active_subagents') or []) if isinstance(s, dict)]
@@ -355,6 +356,20 @@ def _collect_active_and_unread_natives_locked(board, active_native_ids, unread_n
             add_sid(lsid, active_native_ids)
     for sid in antigravity_stops(board):
         add_sid(sid, active_native_ids)
+
+
+def finish_background_activity(task, *, silent, seen_at=0):
+    for field, snapshot in (('last_activity_at', '_bg_prev_activity_at'), ('app_unread', '_bg_prev_app_unread')):
+        if snapshot in task:
+            previous = task.pop(snapshot)
+            if silent:
+                if previous is None:
+                    task.pop(field, None)
+                elif field == 'app_unread' and seen_at and seen_at >= (task.get('last_activity_at') or 0):
+                    task[field] = False
+                else:
+                    task[field] = previous
+    task.pop('_active_background_turn_kind', None)
 
 
 def sync_antigravity_sessions(board, gemini_home=None):
@@ -558,6 +573,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 )
 
         from tatai.web.handlers import worktree
+        active_watch_armed = schedule_store.active_watch_armed_times()
         try:
             deploy_records = worktree.deployment_records(board)
             deploy_waiting_sids = {
@@ -632,7 +648,9 @@ def sync_antigravity_sessions(board, gemini_home=None):
                         else:
                             root_task.pop('current_turn_tokens', None)
                             root_task.pop('current_turn_usage', None)
-                        if activity_at and activity_at > root_task.get('last_activity_at', 0):
+                        if (activity_at and activity_at > (root_task.get('last_activity_at') or 0)
+                                and not worktree.is_background_turn_trigger(
+                                    followup=board.followups.get(root_sid), task=root_task)):
                             root_task['last_activity_at'] = activity_at
                             root_task['updated_at'] = max(root_task.get('updated_at', 0), item['updated_at'])
                             changed = True
@@ -751,7 +769,12 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 if item.get('prompt_at') and item['prompt_at'] > current.get('prompt_at', 0):
                     current['prompt_at'] = item['prompt_at']
                     changed = True
-                if activity_at and activity_at > current.get('last_activity_at', 0):
+                is_bg = worktree.is_background_turn_trigger(
+                    current.get('last_turn_trigger_kind') if current.get('status') == 'completed' and not can_resume else None,
+                    followup=fstate, task=current,
+                )
+                if (activity_at and activity_at > (current.get('last_activity_at') or 0)
+                        and not is_bg):
                     current['last_activity_at'] = activity_at
                     current['updated_at'] = max(current.get('updated_at', 0), item['updated_at'])
                     changed = True
@@ -779,6 +802,10 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 if mid_turn_grace:
                     idle_verified = False
                 if current.get('status_pending') and idle_verified and not active_hook and not active_bridge and not sidecar_running:
+                    silent = worktree.silent_background_watch_handoff(
+                        current, is_background_turn=is_bg, watch_armed_at=active_watch_armed.get(sid),
+                        has_error=sid in antigravity_stops(board),
+                    )
                     started = current.pop('turn_started_at', None)
                     if isinstance(item.get('last_turn_duration_ms'), int):
                         current['last_turn_duration_ms'] = item['last_turn_duration_ms']
@@ -788,6 +815,11 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     current.pop('current_turn_usage', None)
                     current.update(status='completed', status_pending=False, last_event='host_idle_verified',
                                    updated_at=now, completed_at=now)
+                    if is_bg and not silent:
+                        current.update(last_activity_at=now,
+                                       app_unread=bool(current.get('last_error')) or sid not in deploy_waiting_sids)
+                    finish_background_activity(current, silent=silent,
+                                               seen_at=getattr(board, 'read_markers', {}).get(sid, 0))
                     antigravity_stops(board).pop(sid, None)
                     streaks.pop(sid, None)
                     changed = True
@@ -801,6 +833,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     current['turn_started_at'] = started
                     if started > (current.get('prompt_at') or 0):
                         current['prompt_at'] = started
+                    if not is_bg and (has_newer_turn or active_cli_bridge):
+                        current['last_turn_trigger_kind'] = 'human'
                     streaks.pop(sid, None)
                     changed = True
                 elif current.get('status') == 'running':
@@ -907,6 +941,10 @@ def sync_antigravity_sessions(board, gemini_home=None):
                                     sidecar_idle_completions.append((sid, native_id, item.get('transcript_path'), fstate.get('confirmation_stage')))
                             else:
                                 waiting_non_terminal = sid in deploy_waiting_sids
+                                silent = worktree.silent_background_watch_handoff(
+                                    current, is_background_turn=is_bg, watch_armed_at=active_watch_armed.get(sid),
+                                    has_error=sid in antigravity_stops(board),
+                                )
                                 started = current.pop('turn_started_at', None)
                                 if isinstance(started, (int, float)) and started > (current.get('prompt_at') or 0):
                                     current['prompt_at'] = started
@@ -917,8 +955,14 @@ def sync_antigravity_sessions(board, gemini_home=None):
                                 current.pop('current_turn_tokens', None)
                                 current.pop('current_turn_usage', None)
                                 current.pop('desktop_awaiting_question', None)
-                                current.update(status='completed', status_pending=False, app_unread=bool(current.get('last_error')) or not waiting_non_terminal, last_event='host_idle_verified',
+                                current.update(status='completed', status_pending=False, last_event='host_idle_verified',
                                                updated_at=now, completed_at=now)
+                                if not silent:
+                                    current['app_unread'] = bool(current.get('last_error')) or not waiting_non_terminal
+                                    if is_bg:
+                                        current['last_activity_at'] = now
+                                finish_background_activity(current, silent=silent,
+                                                           seen_at=getattr(board, 'read_markers', {}).get(sid, 0))
                                 antigravity_stops(board).pop(sid, None)
                                 changed = True
                                 if sidecar_running:

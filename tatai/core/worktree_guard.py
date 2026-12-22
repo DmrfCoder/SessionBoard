@@ -172,8 +172,11 @@ _MANUAL_DEPLOY_GATE = re.compile(
     re.IGNORECASE,
 )
 _DEPLOY_NEGATION = re.compile(
-    rf'(?:不要|暂不|先不|不必|无需|不需要|不允许|拒绝|取消|禁止|别|仅讨论|只讨论)\s*'
-    rf'(?:(?:实际|直接|自动|立即|先|再|执行|帮我|做|进行|本轮|这次)\s*)*(?:在(?:生产|线上|本机)\s*)?{_DEPLOY_ACTION}'
+    rf'(?:不要|暂不|先不|不必|无需|不需要|不允许|拒绝|取消|禁止|严禁|不得|切勿|勿|别|仅讨论|只讨论)[ \t]*'
+    # A Chinese list delimiter extends the negation to the next item within the same clause.
+    rf'(?:[^、,，;；.。！？!?\r\n]+、)*[ \t]*'
+    rf'(?:(?:实际|直接|自动|立即|先|再|执行|帮我|做|进行|本轮|这次|提交|合并|推送|或|及|和)[ \t]*)*'
+    rf'(?:在(?:生产|线上|本机)[ \t]*)?{_DEPLOY_ACTION}'
     rf'|\b(?:do not|don[’\']t|never|no need to|hold off on|avoid|without|skip|no|not)\s+'
     rf'(?:actually\s+|automatically\s+|yet\s+)?(?:{_DEPLOY_ACTION}|deploying|deployments?|publishing|installation)\b'
     rf'|{_DEPLOY_ACTION}[\s，,]*(?:先不|先别|暂缓|暂停|暂不|等我确认|需要我确认)'
@@ -238,7 +241,8 @@ _GENERIC_PUBLICATION_ACTIONS = {'发布', '上线', 'publish', 'release', 'go li
 _ZH_DEPLOY_REQUEST = re.compile(
     r'^(?:(?:请|麻烦|帮我|给我|希望你|我希望你|直接|立即|现在|正式|顺便|继续|再次|再|也|先|执行|可以|开始|'
     r'(?:把|将)(?:它|(?:这个|当前|最新)(?:版本|应用|客户端|改动|代码))|'
-    r'(?:改完|修好|验证通过|测试通过|合并|合回(?:主干|主分支)?|完成)(?:以后|之后|后)|'
+    r'(?:(?:改完|修好)\s*)?(?:验证通过|测试通过)(?:以后|之后|后)|'
+    r'(?:改完|修好|合并|合回(?:主干|主分支)?|完成)(?:以后|之后|后)|'
     r'(?:在|基于)主(?:干|分支)|(?:在)?本机)\s*)*'
     r'(?P<action>重新部署|部署|发布|发包|上线|覆盖安装|重新安装|安装)(?P<tail>.*)$',
 )
