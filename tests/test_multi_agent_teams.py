@@ -994,7 +994,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
 
     def test_catalog_seeds_and_supports_arbitrary_custom_roles_and_reset(self):
         cat = teams.load_catalog(self.data)
-        self.assertEqual([preset['id'] for preset in cat['presets']], ['tiered-dev'])
+        self.assertEqual([preset['id'] for preset in cat['presets']], ['tiered-dev', 'tiered-dev-company'])
         self.assertEqual(cat['presets'][0]['name'], '研发职级梯队')
         self.assertEqual(len(cat['roles']), 9)
         self.assertEqual(cat['presets'], teams.default_seed_presets())
@@ -1327,7 +1327,9 @@ class MultiAgentTeamsTests(unittest.TestCase):
             routes.post_interrupt(handler, '', match)
             handler.handle_claude_answer.assert_called_once_with(worker_sid)
             handler.handle_claude_stop.assert_called_once_with(worker_sid)
-            with patch.object(routes, '_installed_hosts_map', return_value={}), patch.object(routes, '_can_sync_known_computers', return_value=False):
+            with patch.object(routes, '_installed_hosts_map', return_value={}), patch.object(
+                routes, 'can_sync_private_ui_preferences', return_value=False,
+            ):
                 routes.get_sessions(handler, '', None)
             rows = handler.send_json.call_args.args[1]['sessions']
             self.assertEqual([task['session_id'] for task in rows], [root_sid])

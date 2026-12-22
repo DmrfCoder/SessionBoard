@@ -440,7 +440,7 @@ class TeamLevelTests(unittest.TestCase):
 
     def test_tiered_migration_preserves_existing_and_custom_presets(self):
         catalog = teams.load_catalog()
-        self.assertEqual([preset['id'] for preset in catalog['presets']], ['tiered-dev'])
+        self.assertEqual([preset['id'] for preset in catalog['presets']], ['tiered-dev', 'tiered-dev-company'])
         self.assertEqual(len(catalog['roles']), 9)
         daily = dict(teams.daily_dev_preset(), name='用户自定义日常开发')
         custom = dict(daily, id='custom')

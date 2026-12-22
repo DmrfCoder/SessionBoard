@@ -54,6 +54,7 @@ _FRESH_ROLE_IDS = frozenset({'reviewer', 'researcher'})
 
 MENTION_RE = re.compile(r'^[a-zA-Z0-9_\u4e00-\u9fff-]{1,32}$')
 HEX_COLOR_RE = re.compile(r'^#[0-9a-fA-F]{6}$')
+_CODEX_CHANNEL_NAME_RE = re.compile(r'[A-Za-z0-9._-]{1,64}')
 
 TEAM_CONTEXT_OPEN = '<tower-team-context>\n'
 TEAM_CONTEXT_CLOSE = '\n</tower-team-context>\n\n'
@@ -1565,10 +1566,26 @@ _REQUIRED_SEED_MARKERS = frozenset({
     'seed_daily_dev_reviewer_gate_v1',
 })
 _SEED_CATALOG_MARKERS = _REQUIRED_SEED_MARKERS | {'seed_daily_dev_v1'}
+_COMPANY_PRESET_MARKER = 'seed_tiered_dev_company_v1'
+_CURRENT_SEED_MARKERS = _REQUIRED_SEED_MARKERS | {_COMPANY_PRESET_MARKER}
 
 
 def _applied_seed_markers(conn):
     return {row['key'] for row in conn.execute('SELECT key FROM team_meta')}
+
+
+def _seed_company_preset(conn, now, catalog=None):
+    append = catalog is None
+    catalog = load_default_team_catalog() if append else catalog
+    for order, preset in enumerate(catalog['presets']):
+        if preset['id'] == 'tiered-dev-company':
+            conn.execute(
+                'INSERT OR IGNORE INTO team_presets(preset_id, spec_json, sort_order, updated_at) '
+                'SELECT ?, ?, COALESCE(?, MAX(sort_order) + 1, 0), ? FROM team_presets',
+                (preset['id'], json.dumps(preset, ensure_ascii=False), None if append else order, now),
+            )
+            break
+    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES(?, '1')", (_COMPANY_PRESET_MARKER,))
 
 
 def _write_seed_catalog(conn, now):
@@ -1581,24 +1598,36 @@ def _write_seed_catalog(conn, now):
     conn.executemany(
         'INSERT OR REPLACE INTO team_presets(preset_id, spec_json, sort_order, updated_at) VALUES(?,?,?,?)',
         [(preset['id'], json.dumps(preset, ensure_ascii=False), idx, now)
-         for idx, preset in enumerate(catalog['presets'])],
+         for idx, preset in enumerate(catalog['presets']) if preset['id'] != 'tiered-dev-company'],
     )
     conn.executemany(
         "INSERT OR REPLACE INTO team_meta(key, value) VALUES(?, '1')",
         [(version,) for version in sorted(_SEED_CATALOG_MARKERS)],
     )
+    _seed_company_preset(conn, now, catalog)
 
 
 def ensure_seeded(data_dir=None):
     with _lock:
         conn = _open_db(data_dir, write=True)
         try:
-            if _REQUIRED_SEED_MARKERS <= _applied_seed_markers(conn):
+            initial_markers = _applied_seed_markers(conn)
+            if _CURRENT_SEED_MARKERS <= initial_markers:
                 return
             now = time.time()
             conn.execute('BEGIN IMMEDIATE')
             with conn:
                 applied = _applied_seed_markers(conn)
+                if _COMPANY_PRESET_MARKER not in initial_markers and (
+                    'seed_v1' in applied
+                    or conn.execute('SELECT 1 FROM team_presets LIMIT 1').fetchone()
+                    or conn.execute('SELECT 1 FROM team_roles LIMIT 1').fetchone()
+                ):
+                    # Apply this additive migration in isolation from legacy rewrites.
+                    if _COMPANY_PRESET_MARKER not in applied:
+                        _seed_company_preset(conn, now)
+                        _invalidate_cache(clear_detail_cache=False)
+                    return
                 if 'seed_v1' not in applied:
                     _write_seed_catalog(conn, now)
                     # The catalog already contains the intended defaults. Legacy
@@ -2269,6 +2298,14 @@ def normalize_role_level(value):
     return level if level in VALID_ROLE_LEVELS else ''
 
 
+def _codex_channel_name(value, label):
+    if value is None or value == '':
+        return ''
+    if not isinstance(value, str) or not _CODEX_CHANNEL_NAME_RE.fullmatch(value):
+        raise ValueError(f'{label}需为 1–64 位字母、数字、点、下划线或连字符')
+    return value
+
+
 def validate_role_spec(raw):
     if not isinstance(raw, dict):
         raise ValueError('角色配置格式不正确')
@@ -2310,6 +2347,8 @@ def validate_role_spec(raw):
         'host': host,
         'harness': harness,
         'model': model,
+        'codex_profile': _codex_channel_name(raw.get('codex_profile'), 'Codex 档案') if host == 'codex' else '',
+        'model_provider': _codex_channel_name(raw.get('model_provider'), 'Codex 服务商') if host == 'codex' else '',
         'effort': effort,
         'level': normalize_role_level(raw.get('level')),
         'permission_mode': permission_mode,
@@ -2393,7 +2432,7 @@ def normalize_final_gate(raw):
     model = raw.get('model')
     effort = raw.get('effort')
     limit = raw.get('max_rejections')
-    return {
+    gate = {
         'enabled': enabled if isinstance(enabled, bool) else DEFAULT_FINAL_GATE['enabled'],
         'host': host if host in ('auto', *VALID_HOSTS) else DEFAULT_FINAL_GATE['host'],
         'harness': 'cli',
@@ -2401,6 +2440,9 @@ def normalize_final_gate(raw):
         'effort': effort if effort in ('low', 'medium', 'high', 'xhigh') else DEFAULT_FINAL_GATE['effort'],
         'max_rejections': max(0, min(3, limit)) if type(limit) is int else DEFAULT_FINAL_GATE['max_rejections'],
     }
+    if gate['host'] in ('auto', 'codex'):
+        gate.update(_optional_codex_channels(raw))
+    return gate
 
 
 def normalize_research_route(raw):
@@ -2411,13 +2453,25 @@ def normalize_research_route(raw):
     harness = raw.get('harness')
     model = raw.get('model')
     effort = raw.get('effort')
-    return {
+    route = {
         'mode': mode if mode in ('role', 'custom') else DEFAULT_RESEARCH_ROUTE['mode'],
         'host': host if host in VALID_HOSTS else DEFAULT_RESEARCH_ROUTE['host'],
         'harness': harness if harness in VALID_HARNESS else DEFAULT_RESEARCH_ROUTE['harness'],
         'model': model[:120].strip() if isinstance(model, str) else DEFAULT_RESEARCH_ROUTE['model'],
         'effort': effort if effort in ('', 'low', 'medium', 'high', 'xhigh', 'max') else DEFAULT_RESEARCH_ROUTE['effort'],
     }
+    if route['host'] == 'codex':
+        route.update(_optional_codex_channels(raw))
+    return route
+
+
+def _optional_codex_channels(raw):
+    channels = {}
+    for field, label in (('codex_profile', 'Codex 档案'), ('model_provider', 'Codex 服务商')):
+        name = _codex_channel_name(raw.get(field), label)
+        if name:
+            channels[field] = name
+    return channels
 
 
 def _normalize_stage_budget(value, default, maximum):
@@ -2427,6 +2481,73 @@ def _normalize_stage_budget(value, default, maximum):
         return max(0, min(maximum, int(value)))
     except ValueError:
         return default
+
+
+def normalize_channel_policy(raw):
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, Mapping):
+        raise ValueError('编队渠道策略格式不正确')
+    mode = raw.get('mode', 'default')
+    if mode not in ('default', 'company_only'):
+        raise ValueError('不支持的编队渠道模式')
+    on_unavailable = raw.get('on_unavailable', 'pause' if mode == 'company_only' else 'fallback')
+    if on_unavailable not in ('pause', 'fallback'):
+        raise ValueError('不支持的渠道不可用处理方式')
+    policy = {'mode': mode, 'on_unavailable': on_unavailable}
+    for key, label in (('allowed_providers', '允许的服务商'), ('allowed_profiles', '允许的档案')):
+        values = raw.get(key, [])
+        if not isinstance(values, list):
+            raise ValueError(f'{label}需为列表')
+        names = [_codex_channel_name(value, label) for value in values]
+        if '' in names:
+            raise ValueError(f'{label}不可为空')
+        policy[key] = list(dict.fromkeys(names))
+    return policy
+
+
+def team_channel_policy(team_cfg):
+    return normalize_channel_policy((team_cfg or {}).get('channel_policy'))
+
+
+def is_company_only_team(team_cfg):
+    return team_channel_policy(team_cfg)['mode'] == 'company_only'
+
+
+def company_channel_on_unavailable(team_cfg):
+    return team_channel_policy(team_cfg)['on_unavailable']
+
+
+def is_allowed_company_target(team_cfg, *, host, model='', model_provider='', codex_profile='', profile_provider=''):
+    policy = team_channel_policy(team_cfg)
+    if policy['mode'] != 'company_only':
+        return True, ''
+    if host != 'codex':
+        return False, '公司渠道仅允许使用 Codex 命令行'
+    if any(part.startswith('team-gpt-') for part in str(model or '').strip().lower().split('/')):
+        return False, '公司渠道禁止使用共享订阅模型'
+
+    providers = policy['allowed_providers']
+    prefix, separator, suffix = str(model or '').partition('/')
+    encoded_provider = prefix if separator and prefix in (*providers, 'aiden_gw', 'openai') else ''
+    if encoded_provider and not suffix:
+        return False, '服务商后缺少模型名称'
+    if model_provider and encoded_provider and model_provider != encoded_provider:
+        return False, '模型前缀与指定服务商不一致'
+    provider = model_provider or encoded_provider
+    if 'openai' in (provider, profile_provider):
+        return False, '公司渠道禁止使用官方 Codex 服务商'
+    if provider and provider not in providers:
+        return False, '指定的服务商不在公司渠道允许列表内'
+    if codex_profile:
+        if codex_profile not in policy['allowed_profiles']:
+            return False, '指定的档案不在公司渠道允许列表内'
+        if profile_provider and providers and profile_provider not in providers:
+            return False, '档案使用的服务商不在公司渠道允许列表内'
+        return True, ''
+    if provider in providers:
+        return True, ''
+    return False, '请指定允许的公司档案或服务商'
 
 
 def validate_team_config(raw):
@@ -2509,6 +2630,8 @@ def validate_team_config(raw):
             if key in {'enabled', 'timeout', 'max_rejections'} and isinstance(value, (bool, str, int, float))
         }} if isinstance(raw.get('proposal_review'), dict) else {}),
         'research_route': normalize_research_route(raw.get('research_route')),
+        **({'channel_policy': normalize_channel_policy(raw['channel_policy'])}
+           if raw.get('channel_policy') is not None else {}),
         'roles': roles,
     }
 
@@ -2609,7 +2732,7 @@ def _legacy_session_overrides(config, baseline, snapshot):
     for key in tuple(overrides.keys() - {'roles', 'role_order', 'final_gate', 'research_route',
                                         'stage_budget_minutes', 'stage_budget_uncached_tokens',
                                         'entry_role', 'coordinator_role'}):
-        if config[key] == factory[key] or (early_tiered and config[key] == early_tiered[key]):
+        if config[key] == factory.get(key) or (early_tiered and config[key] == early_tiered.get(key)):
             overrides.pop(key)
     if config['max_role_cycles'] == 6:
         overrides.pop('max_role_cycles', None)
@@ -3085,7 +3208,7 @@ def all_team_summaries(data_dir=None) -> MappingProxyType[str, dict]:
                     )
                     first = rows.fetchone()
                     seeded = cache['seeded_fp'] == fp or (
-                        first is not None and _REQUIRED_SEED_MARKERS <= _applied_seed_markers(conn)
+                        first is not None and _CURRENT_SEED_MARKERS <= _applied_seed_markers(conn)
                     )
                     if first is None or seeded or not allow_migration:
                         result = _EMPTY_TEAM_SUMMARIES if first is None else _read_team_summary_entries(
@@ -3213,7 +3336,7 @@ def get_team_session(root_session_id, data_dir=None, *, allow_migration=True, co
                 return None
             seeded = False
             if allow_migration:
-                seeded = _REQUIRED_SEED_MARKERS <= _applied_seed_markers(conn)
+                seeded = _CURRENT_SEED_MARKERS <= _applied_seed_markers(conn)
                 if not seeded:
                     # Release the old read snapshot before migrating and re-read the session and preset together.
                     conn.rollback()
@@ -3227,7 +3350,7 @@ def get_team_session(root_session_id, data_dir=None, *, allow_migration=True, co
                                 _reset_team_session_cache(db_path_str, fp)
                             _cache_team_session(root_session_id, None)
                         return None
-                    seeded = _REQUIRED_SEED_MARKERS <= _applied_seed_markers(conn)
+                    seeded = _CURRENT_SEED_MARKERS <= _applied_seed_markers(conn)
             workers = {}
             for w in conn.execute(
                 'SELECT * FROM team_workers WHERE root_session_id=?',

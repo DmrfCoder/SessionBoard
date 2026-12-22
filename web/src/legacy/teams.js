@@ -10,6 +10,7 @@ let teamCatalogComputerId = '';
 let teamCatalog = {presets: [], roles: [], host_hints: {}};
 let teamCatalogLoaded = false;
 let teamCatalogRequest = null;
+const COMPANY_CHANNEL_PAUSE_TITLE = '公司渠道暂不可用 · 已暂停等待恢复';
 
 const TEAM_ICON_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#2563eb"/><circle cx="5.3" cy="6" r="1.7" fill="#fff"/><circle cx="10.7" cy="6" r="1.7" fill="#93c5fd"/><path d="M2.7 12.2c0-1.6 1.2-2.6 2.7-2.6s2.7 1 2.7 2.6" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/><path d="M8.3 12.2c.1-1.4 1.1-2.3 2.4-2.3 1.3 0 2.3.9 2.4 2.3" fill="none" stroke="#93c5fd" stroke-width="1.4" stroke-linecap="round"/></svg>';
 
@@ -2201,6 +2202,7 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
       : (tm.checkpoint_kind || (tm.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm'));
     const isDesignConfirm = cpKind === 'design_confirm';
     const isHarnessPause = cpKind === 'harness_unavailable';
+    const isCompanyPause = cpKind === 'company_channel';
     const isServiceRestart = cpKind === 'service_restart';
     const isConvergencePause = cpKind === 'convergence_guard';
     const isHopLimitPause = cpKind === 'hop_limit_guard';
@@ -2218,7 +2220,7 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
       return card;
     }
     card.className = 'team-checkpoint-card'
-      + ((isHarnessPause || isServiceRestart || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
+      + ((isHarnessPause || isCompanyPause || isServiceRestart || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
     const textWrap = document.createElement('div');
     textWrap.className = 'team-checkpoint-body';
     if (isServiceRestart) {
@@ -2228,12 +2230,14 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
       const detail = document.createElement('div');
       detail.textContent = item.text || tm.reason || 'Tower 服务已重启，正在等待宿主通道就绪并自动从断点续跑…';
       textWrap.append(title, detail);
-    } else if (isHarnessPause) {
+    } else if (isHarnessPause || isCompanyPause) {
       const title = document.createElement('div');
       title.className = 'team-checkpoint-title';
-      title.textContent = `桌面原生通道未连接 · @${tm.blocked_role_mention || '成员'}`;
+      title.textContent = isCompanyPause ? COMPANY_CHANNEL_PAUSE_TITLE
+        : `桌面原生通道未连接 · @${tm.blocked_role_mention || '成员'}`;
       const detail = document.createElement('div');
-      detail.textContent = item.text || tm.reason || '当前角色要求的桌面原生通道暂不可用，请连接桌面端后重试。';
+      detail.textContent = isCompanyPause ? (tm.reason || '渠道恢复后可重试继续。')
+        : (item.text || tm.reason || '当前角色要求的桌面原生通道暂不可用，请连接桌面端后重试。');
       textWrap.append(title, detail);
     } else if (isConvergencePause) {
       const title = document.createElement('div');
@@ -2340,9 +2344,9 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
         resumeBtn.textContent = '立即恢复继续';
         resumeBtn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn: resumeBtn, card}));
         act.append(resumeBtn);
-      } else if (isHarnessPause) {
+      } else if (isHarnessPause || isCompanyPause) {
         const remaining = Number(activeCp?.auto_resume_until) * 1000 - Date.now();
-        if (remaining > 0) {
+        if (isHarnessPause && remaining > 0) {
           const hint = document.createElement('div');
           hint.className = 'team-checkpoint-auto-resume';
           hint.textContent = '正在检测桌面端连接。暂停后 30 分钟内恢复连接会自动继续，也可手动重试。';
@@ -2352,10 +2356,10 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
         const retryAppBtn = document.createElement('button');
         retryAppBtn.type = 'button';
         retryAppBtn.className = 'send';
-        retryAppBtn.textContent = '已打开桌面端，重试继续';
+        retryAppBtn.textContent = isCompanyPause ? '重试继续' : '已打开桌面端，重试继续';
         retryAppBtn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn: retryAppBtn, card}));
         act.append(retryAppBtn);
-        if (tm.can_fallback_cli) {
+        if (isHarnessPause && tm.can_fallback_cli) {
           const cliBtn = document.createElement('button');
           cliBtn.type = 'button';
           cliBtn.className = 'subtle-button';
@@ -3101,6 +3105,9 @@ function teamStateSummaryText(task) {
     if (cp.kind === 'service_restart') {
       const who = cp.next_role_name || (cp.next_role_mention ? `@${cp.next_role_mention}` : '断点环节');
       return `Tower 服务已重启，正在等待宿主通道就绪并自动从「${who}」续跑，也可点击上方「立即恢复继续」。`;
+    }
+    if (cp.kind === 'company_channel') {
+      return `${COMPANY_CHANNEL_PAUSE_TITLE}。渠道恢复后可点击上方「重试继续」。`;
     }
     if (cp.kind === 'harness_unavailable' || cp.blocked_role_mention) {
       const who = cp.blocked_role_name || cp.blocked_role_mention || '当前角色';
@@ -3942,7 +3949,8 @@ function buildTeamFlowModel(task, msgs) {
     const isHopLimitPause = cp.kind === 'hop_limit_guard';
     const isConvergencePause = cp.kind === 'convergence_guard';
     const isServiceRestart = cp.kind === 'service_restart';
-    const isHarnessPause = cp.kind === 'harness_unavailable' || (!isDesignConfirm && !isHopLimitPause && !isConvergencePause && !isServiceRestart && !!cp.blocked_role_mention);
+    const isCompanyPause = cp.kind === 'company_channel';
+    const isHarnessPause = cp.kind === 'harness_unavailable' || (!isDesignConfirm && !isHopLimitPause && !isConvergencePause && !isServiceRestart && !isCompanyPause && !!cp.blocked_role_mention);
     const convergenceSubtext = cp.stall_kind === 'external_wait_stall'
       ? '外部无变化 · 已止损'
       : cp.stall_kind === 'rework_loop' ? '返修未收敛 · 已止损' : '连续无进展 · 已止损';
@@ -3968,8 +3976,8 @@ function buildTeamFlowModel(task, msgs) {
       level: pausedLevel,
       phase_label: pendingHandoff?.escalate || isTeamEscalation(cp) ? TEAM_ESCALATE_LABEL
         : (teamActionLabel(cp.routing_meta, pausedLevel) || teamActionLabel(cp, pausedLevel)),
-      subtext: isDesignConfirm ? '方案待确认' : isServiceRestart ? '重启恢复中 · 自动续跑' : isHarnessPause ? '等待桌面端/切换 CLI' : isHopLimitPause ? hopLimitSubtext : isConvergencePause ? convergenceSubtext : '等待确认继续',
-      title: cp.reason || (isDesignConfirm ? '方案待确认，等待确认后开始编码' : '当前阶段已暂停等待确认'),
+      subtext: isCompanyPause ? COMPANY_CHANNEL_PAUSE_TITLE : isDesignConfirm ? '方案待确认' : isServiceRestart ? '重启恢复中 · 自动续跑' : isHarnessPause ? '等待桌面端/切换 CLI' : isHopLimitPause ? hopLimitSubtext : isConvergencePause ? convergenceSubtext : '等待确认继续',
+      title: cp.reason || (isCompanyPause ? COMPANY_CHANNEL_PAUSE_TITLE : isDesignConfirm ? '方案待确认，等待确认后开始编码' : '当前阶段已暂停等待确认'),
     });
   }
 
@@ -4092,6 +4100,8 @@ function buildTeamFlowModel(task, msgs) {
       headline = reasonLabel ? `方案待确认 · ${reasonLabel}` : '方案待确认：等待确认方案后开始编码';
     } else if (cpKind === 'service_restart') {
       headline = `重启恢复中：等待宿主就绪后自动从「${who}」续跑`;
+    } else if (cpKind === 'company_channel') {
+      headline = COMPANY_CHANNEL_PAUSE_TITLE;
     } else if (cpKind === 'hop_limit_guard') {
       headline = tm.checkpoint.hop_limit_kind === 'safety_cap'
         ? `已暂停：本轮累计执行已达安全上限，待确认追加放行「${who}」`

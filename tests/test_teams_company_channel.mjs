@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import vm from 'node:vm';
+import {createTeamsTab} from '../web/src/settings/teams-tab.js';
+import frontend from './harness/frontend.cjs';
+class Element {
+  constructor(tag) { this.tagName = tag.toUpperCase(); this.children = []; this.dataset = {}; this.listeners = {}; this.attributes = {}; this.text = ''; }
+  get textContent() { return this.text + this.children.map(c => c.textContent).join(''); }
+  set textContent(v) { this.text = v; this.replaceChildren(); }
+  set innerHTML(v) { assert.fail('inline HTML'); }
+  setAttribute(k, v) { assert.notEqual(k, 'style'); this.attributes[k] = v; }
+  addEventListener(k, f) { (this.listeners[k] ||= []).push(f); }
+  fire(k) { for (const f of this.listeners[k] || []) f({target: this}); }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = nodes; }
+  find(f) { return f(this) ? this : this.children.map(c => c.find(f)).find(Boolean); }
+}
+async function mount(t, channels, company = false) {
+  // Discovery must run even if the main application has already cached models.
+  globalThis.modelCatalog = [{id: 'cached-model'}];
+  const role = {id: 'lead', mention: 'lead', name: '主控', host: 'codex', model: '', codex_profile: 'custom-old', model_provider: 'custom-provider'};
+  const original = {id: 'dev', name: '研发', mode: 'pipeline', roles: [role]};
+  if (company) original.channel_policy = {mode: 'company_only', on_unavailable: 'pause', allowed_profiles: ['ark-coding-plan'], allowed_providers: ['aiden_gw']};
+  const saved = [], calls = [];
+  const reply = data => ({ok: true, json: async () => data, text: async () => JSON.stringify(data)});
+  const net = {request: async (url, opts) => {
+    calls.push(url);
+    if (url === '/api/models') return reply({models: [], codex_channels: channels});
+    if (url === '/api/teams/catalog') {
+      if (opts.method === 'PUT') { const body = JSON.parse(opts.body); saved.push(body); return reply(body); }
+      return reply({presets: [original], roles: []});
+    }
+    return reply({});
+  }};
+  const doc = {createElement: tag => new Element(tag), createTextNode: text => Object.assign(new Element('text'), {text})};
+  const root = new Element('div');
+  const tab = createTeamsTab({net, doc});
+  t.after(() => { tab.destroy(); delete globalThis.modelCatalog; });
+  await tab.mount(root);
+  const field = (key) => root.find(n => n.dataset.teamField === key);
+  const roleField = key => root.find(n => n.dataset.roleField === key);
+  const save = async () => { await root.find(n => n.dataset.action === 'save-teams-catalog').listeners.click[0](); return saved.at(-1); };
+  return {root, field, roleField, save, calls, original};
+}
+test('discovered channels, custom names, empty models and clone retain independent policy', async t => {
+  const {root, field, roleField, save, calls, original} = await mount(t, {profiles: [{id: 'ark-coding-plan'}], providers: [{id: 'aiden_gw'}]}, true);
+  assert.ok(calls.includes('/api/models'));
+  assert.ok(root.find(n => n.tagName === 'OPTION' && n.value === 'ark-coding-plan'));
+  root.find(n => n.dataset.action === 'clone-team-preset').fire('click');
+  field('allowed_profiles').value = 'future, future，ark-coding-plan'; field('allowed_profiles').fire('input');
+  roleField('codex_profile').value = 'future'; roleField('codex_profile').fire('input');
+  roleField('model_provider').value = 'custom-new'; roleField('model_provider').fire('input');
+  const data = await save();
+  assert.deepEqual(data.presets[0].channel_policy.allowed_profiles, ['ark-coding-plan']);
+  assert.deepEqual(data.presets[1].channel_policy.allowed_profiles, ['future', 'ark-coding-plan']);
+  assert.equal(data.presets[1].roles[0].codex_profile, 'future');
+  assert.equal(data.presets[1].roles[0].model_provider, 'custom-new');
+  assert.equal(data.presets[1].roles[0].model, '');
+  assert.equal(original.roles[0].codex_profile, 'custom-old');
+});
+test('old backend stays unlocked; enable, candidate selection, disable and host change work', async t => {
+  const {root, field, roleField, save} = await mount(t, undefined);
+  assert.equal(field('company_only').checked, false);
+  assert.equal((await save()).presets[0].channel_policy, undefined);
+  field('company_only').checked = true; field('company_only').fire('change');
+  assert.ok(field('allowed_providers'));
+  field('allowed_providers').value = 'aiden_gw'; field('allowed_providers').fire('input');
+  assert.equal((await save()).presets[0].channel_policy.on_unavailable, 'pause');
+  field('company_only').checked = false; field('company_only').fire('change');
+  const host = root.find(n => n.tagName === 'SELECT' && n.children.some(c => c.value === 'claude'));
+  host.value = 'claude'; host.fire('change');
+  assert.equal(roleField('codex_profile'), undefined);
+  const data = await save();
+  assert.equal(data.presets[0].channel_policy, undefined);
+  assert.equal(data.presets[0].roles[0].codex_profile, undefined);
+  assert.equal(data.presets[0].roles[0].model_provider, undefined);
+});
+test('discovered allowlist candidate adds once without losing typed values', async t => {
+  const {root, field, save} = await mount(t, {profiles: [{id: 'future'}], providers: []}, true);
+  const candidate = root.find(n => n.dataset.channelCandidate === 'allowed_profiles');
+  candidate.fire('click'); candidate.fire('click');
+  assert.equal(field('allowed_profiles').value, 'ark-coding-plan, future');
+  assert.deepEqual((await save()).presets[0].channel_policy.allowed_profiles, ['ark-coding-plan', 'future']);
+});
+
+test('company pause shows recovery status and only retries the same channel', () => {
+  const checkpoint = {
+    kind: 'company_channel',
+    checkpoint_id: 'company-pause',
+    blocked_role_mention: '3-1',
+    can_fallback_cli: true,
+    auto_resume_until: Date.now() / 1000 + 60,
+  };
+  const task = {
+    session_id: 'team-1',
+    team: {enabled: true, status: 'paused_checkpoint', checkpoint},
+  };
+  const scope = vm.createContext({
+    document: {createElement: tag => new Element(tag)},
+    tasks: [task],
+  });
+  vm.runInContext(frontend.legacy('teams.js'), scope);
+  const calls = [];
+  scope.runTeamAction = (sessionId, body, ui) => calls.push({sessionId, body, label: ui.label});
+  const event = {
+    text: '请连接桌面端后重试',
+    team_meta: {...checkpoint, kind: 'checkpoint', checkpoint_kind: checkpoint.kind},
+  };
+  const card = scope.renderTeamEventCard(event, task.session_id);
+  const title = '公司渠道暂不可用 · 已暂停等待恢复';
+  assert.equal(card.find(n => n.className === 'team-checkpoint-title').textContent, title);
+  assert.doesNotMatch(card.textContent, /桌面端|命令行/);
+  assert.equal(scope.teamStateSummaryText(task), `${title}。渠道恢复后可点击上方「重试继续」。`);
+  const flow = scope.buildTeamFlowModel(task, [event]);
+  assert.equal(flow.headline, title);
+  assert.equal(flow.nodes.find(node => node.state === 'paused').subtext, title);
+
+  const actions = card.find(n => n.className === 'team-checkpoint-actions');
+  assert.deepEqual(actions.children.map(n => n.textContent), ['重试继续']);
+  actions.children[0].fire('click');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].sessionId, task.session_id);
+  assert.equal(calls[0].body.action, 'continue_checkpoint');
+  assert.equal(calls[0].body.checkpoint_id, checkpoint.checkpoint_id);
+  assert.equal(calls[0].body.harness_override, undefined);
+  assert.equal(calls[0].label, '继续执行中…');
+
+  const historical = scope.renderTeamEventCard({
+    ...event, team_meta: {...event.team_meta, checkpoint_id: 'older-pause'},
+  }, task.session_id);
+  assert.equal(historical.find(n => n.className === 'team-checkpoint-actions').children.length, 0);
+});

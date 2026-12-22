@@ -24,9 +24,14 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlparse, urlsplit, urlunsplit
 import urllib.error
 import urllib.request
+
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
@@ -45,6 +50,16 @@ BRIDGE_SLOT_WAIT_TIMEOUT = 120.0
 MAX_CONCURRENT_SHORT_RPCS = 4
 SHORT_RPC_SLOT_WAIT_TIMEOUT = 30.0
 IDLE_RECEIVE_TIMEOUT_SECONDS = 900.0
+CHANNEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_CHANNEL_SECTIONS = ("model_providers", "profiles")
+_PROFILE_KEYS = ("model_provider", "model", "model_reasoning_effort", "reasoning_effort")
+_PROVIDER_KEYS = ("base_url", "wire_api", "env_key")
+_CHANNEL_HEADER_RE = re.compile(
+    r"""^\[\s*(model_providers|profiles)\s*\.\s*(?:"([^"]+)"|'([^']+)'|([\w-]+))\s*\]\s*(?:#.*)?$"""
+)
+_CHANNEL_VALUE_RE = re.compile(
+    r"""^([a-z_]+)\s*=\s*(?:"([^"\\]*)"|'([^']*)')\s*(?:#.*)?$"""
+)
 
 # The bridge limiter and process registry share one condition so slot waiters
 # wake on either process exit or cancellation. Short metadata / housekeeping
@@ -199,9 +214,159 @@ AIDEN_LOCAL_PLACEHOLDER_VALUE = "aiden-local-placeholder"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
-def _read_aiden_gw_provider_settings():
+def _codex_home(codex_home=None):
+    return Path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
+def _read_codex_channel_toml(path):
+    try:
+        source = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    if tomllib is not None:
+        try:
+            return tomllib.loads(source)
+        except ValueError:
+            pass
+    # Limit fallback to simple quoted scalar assignments. Never interpret
+    # text inside a multiline string as a configuration section.
+    data = {section: {} for section in _CHANNEL_SECTIONS}
+    target = data
+    keys = _PROFILE_KEYS
+    for line in source.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if '"""' in line or "'''" in line:
+            return None
+        if line.startswith("["):
+            header = _CHANNEL_HEADER_RE.fullmatch(line)
+            target = None
+            if header:
+                section, *names = header.groups()
+                name = next(name for name in names if name is not None)
+                if CHANNEL_NAME_RE.fullmatch(name):
+                    target = data[section].setdefault(name, {})
+                    keys = _PROVIDER_KEYS if section == "model_providers" else _PROFILE_KEYS
+        elif target is not None:
+            assignment = _CHANNEL_VALUE_RE.fullmatch(line)
+            if assignment and assignment[1] in keys:
+                target[assignment[1]] = assignment[2] if assignment[2] is not None else assignment[3]
+    return data
+
+
+def _channel_name(value):
+    return isinstance(value, str) and CHANNEL_NAME_RE.fullmatch(value) is not None
+
+
+def _safe_channel_url(value):
+    if not isinstance(value, str):
+        return ""
+    try:
+        url = urlsplit(value.strip())
+        if url.scheme in ("http", "https") and url.hostname:
+            host = url.netloc.rsplit("@", 1)[-1]
+            return urlunsplit((url.scheme, host, url.path, "", "")).rstrip("/")
+    except ValueError:
+        pass
+    return ""
+
+
+def _provider_metadata(data, source):
+    section = data.get("model_providers")
+    if not isinstance(section, dict):
+        return {}
+    providers = {}
+    for name, settings in section.items():
+        if not _channel_name(name) or not isinstance(settings, dict):
+            continue
+        entry = {"id": name, "source": source}
+        for key in ("wire_api", "env_key"):
+            value = settings.get(key)
+            if _channel_name(value):
+                entry[key] = value
+        url = _safe_channel_url(settings.get("base_url"))
+        if url:
+            entry["base_url"] = url
+        providers[name] = entry
+    return providers
+
+
+def _profile_metadata(name, settings, source, providers):
+    entry = {"id": name, "source": source}
+    provider = settings.get("model_provider")
+    if _channel_name(provider):
+        entry["model_provider"] = provider
+        info = providers.get(provider, {})
+        entry.update({key: info[key] for key in _PROVIDER_KEYS if key in info})
+    model = settings.get("model")
+    if isinstance(model, str):
+        entry["model"] = model.strip()
+    effort = settings.get("model_reasoning_effort", settings.get("reasoning_effort"))
+    if _channel_name(effort):
+        entry["reasoning_effort"] = effort
+    return entry
+
+
+def _profile_providers(data, global_providers):
+    local_providers = _provider_metadata(data, "file")
+    return {
+        name: {**global_providers.get(name, {}), **info}
+        for name, info in local_providers.items()
+    }
+
+
+def _read_codex_channels(codex_home):
+    home = _codex_home(codex_home)
+    main = _read_codex_channel_toml(home / "config.toml") or {}
+    providers = _provider_metadata(main, "config")
+    embedded = main.get("profiles")
+    profiles = {
+        name: _profile_metadata(name, settings, "config", providers)
+        for name, settings in embedded.items()
+        if _channel_name(name) and isinstance(settings, dict)
+    } if isinstance(embedded, dict) else {}
+    scoped_providers = {}
+    for path in sorted(home.glob("*.config.toml")):
+        name = path.name[:-len(".config.toml")]
+        if not _channel_name(name) or not path.is_file():
+            continue
+        data = _read_codex_channel_toml(path)
+        if data is None:
+            continue
+        scoped = _profile_providers(data, providers)
+        scoped_providers[name] = scoped
+        profiles[name] = _profile_metadata(name, data, "file", {**providers, **scoped})
+    return profiles, providers, scoped_providers
+
+
+def codex_configured_channels(codex_home=None) -> dict:
+    profiles, providers, scoped_providers = _read_codex_channels(codex_home)
+    for scoped in scoped_providers.values():
+        for name, info in scoped.items():
+            providers.setdefault(name, info)
+    return {
+        "profiles": [profiles[name] for name in sorted(profiles)],
+        "providers": [providers[name] for name in sorted(providers)],
+    }
+
+
+def resolve_codex_profile(profile_name, codex_home=None):
+    if _channel_name(profile_name):
+        return _read_codex_channels(codex_home)[0].get(profile_name)
+    return None
+
+
+def resolve_codex_provider(provider_name, codex_home=None):
+    if _channel_name(provider_name):
+        return next((info for info in codex_configured_channels(codex_home)["providers"]
+                     if info["id"] == provider_name), None)
+    return None
+
+
+def _read_aiden_gw_provider_settings(codex_home=None):
     """Read `[model_providers.aiden_gw]` base_url and optional env_key from ~/.codex/config.toml."""
-    cfg = Path.home() / ".codex" / "config.toml"
+    cfg = _codex_home(codex_home) / "config.toml"
     try:
         text = cfg.read_text(encoding="utf-8", errors="ignore")
     except OSError:
@@ -613,25 +778,30 @@ def aiden_gateway_models(existing_ids=()):
     return out
 
 
-def parse_model_spec(model_spec):
-    """Split optional `'aiden_gw/<wire_model>'` prefix into `(provider, wire_model)`."""
+def parse_model_spec(model_spec, *, known_providers=None):
+    """Split a recognized provider prefix while preserving slash-bearing model IDs."""
     mid = (model_spec or "").strip() if isinstance(model_spec, str) else str(model_spec or "").strip()
-    if not mid:
-        return (None, "")
-    if mid.lower().startswith(f"{AIDEN_GW_PROVIDER}/"):
-        wire = mid.split("/", 1)[1].strip()
-        if wire:
-            return (AIDEN_GW_PROVIDER, wire)
-        return (None, "")
+    prefix, slash, wire = mid.partition("/")
+    if slash and _channel_name(prefix):
+        if prefix.lower() == AIDEN_GW_PROVIDER:
+            return (AIDEN_GW_PROVIDER, wire.strip()) if wire.strip() else (None, "")
+        if known_providers is None:
+            known_providers = {item["id"] for item in codex_configured_channels()["providers"]}
+        if prefix in known_providers and wire.strip():
+            return (prefix, wire.strip())
     return (None, mid)
 
 
-def resolve_model_provider(model_id):
+def resolve_model_provider(model_id, *, codex_home=None):
     """Return `'aiden_gw'` when `model_id` should route through the optional Aiden Gateway."""
-    explicit_provider, wire_model = parse_model_spec(model_id)
+    explicit_provider, wire_model = parse_model_spec(model_id, known_providers=())
     if not wire_model:
         return None
-    if not _read_aiden_gw_config():
+    base_url = (
+        _read_aiden_gw_config() if codex_home is None
+        else _read_aiden_gw_provider_settings(codex_home).get("base_url")
+    )
+    if not base_url:
         return None
     if explicit_provider == AIDEN_GW_PROVIDER:
         return AIDEN_GW_PROVIDER
@@ -647,7 +817,31 @@ def resolve_model_provider(model_id):
 
 def resolve_model_provider_and_wire_model(model_id):
     """Return `(provider, wire_model)` for `model_id`."""
-    return (resolve_model_provider(model_id), parse_model_spec(model_id)[1])
+    return (resolve_model_provider(model_id), parse_model_spec(model_id, known_providers=())[1])
+
+
+def resolve_codex_launch_channel(*, model=None, model_provider=None, codex_profile=None, codex_home=None) -> dict:
+    profile = codex_profile or ""
+    provider = model_provider or ""
+    for value, label in ((profile, "配置档案"), (provider, "模型服务商")):
+        if value and not _channel_name(value):
+            raise BridgeError(f"Codex {label}名称无效")
+
+    profiles, providers, scoped_providers = _read_codex_channels(codex_home)
+    profile_info = profiles.get(profile)
+    known_providers = set(providers)
+    for scoped in scoped_providers.values():
+        known_providers.update(scoped)
+    prefix, wire_model = parse_model_spec(model, known_providers=known_providers)
+    provider = provider or prefix or (profile_info or {}).get("model_provider") or ""
+    if not profile and not provider:
+        provider = resolve_model_provider(model, codex_home=codex_home) or ""
+    provider_info = scoped_providers.get(profile, {}).get(provider) or providers.get(provider)
+    return {
+        "codex_profile": profile, "model_provider": provider, "wire_model": wire_model,
+        "profile_info": profile_info, "provider_info": provider_info,
+        "is_official": not (profile or provider),
+    }
 
 
 def aiden_gateway_raw_model_ids(force=False):
@@ -1328,6 +1522,8 @@ class AppServerBridge:
         workspace_roots=(),
         thread_name=None,
         lane=concurrency.LANE_WORKER,
+        model_provider=None,
+        codex_profile=None,
     ):
         self.task_id = task_id
         self.root_session_id = root_session_id or task_id
@@ -1359,6 +1555,9 @@ class AppServerBridge:
         self.start_error = None
         self.prompt = prompt
         self.model = model
+        self.model_provider = model_provider
+        self.codex_profile = codex_profile
+        self._wire_model = ""
         self.effort = effort
         self.on_change = on_change
         self.log_path = log_path
@@ -2353,7 +2552,7 @@ class AppServerBridge:
                             error=f"Codex 执行失败：{self.turn_error}"[:1000],
                         )
                 else:
-                    if parse_model_spec(self.model)[0] == AIDEN_GW_PROVIDER:
+                    if parse_model_spec(self.model, known_providers=())[0] == AIDEN_GW_PROVIDER:
                         record_aiden_recovery(model=self.model, reason="success")
                     self.changed(
                         status="completed",
@@ -2373,9 +2572,8 @@ class AppServerBridge:
             }
             if self.cwd:
                 fork_params["cwd"] = self.cwd
-            _, fork_wire_model = parse_model_spec(self.model)
-            if fork_wire_model:
-                fork_params["model"] = fork_wire_model
+            if self._wire_model:
+                fork_params["model"] = self._wire_model
             return fork_params
 
         forked = self._request_with_policy_fallback("thread/fork", _build_fork).get("thread") or {}
@@ -2398,8 +2596,11 @@ class AppServerBridge:
         codex_bin = resolve_codex_cli()
         if not codex_bin:
             raise BridgeError(f"session {thread_id} is archived and codex CLI was not found to unarchive it")
+        cmd = [codex_bin]
+        if self.codex_profile:
+            cmd.extend(["-p", self.codex_profile])
         proc = subprocess.run(
-            [codex_bin, "unarchive", thread_id],
+            [*cmd, "unarchive", thread_id],
             capture_output=True,
             text=True,
             timeout=15,
@@ -2408,6 +2609,37 @@ class AppServerBridge:
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
             raise BridgeError(f"codex unarchive {thread_id} failed: {detail}")
+
+    def _launch_command(self, codex, channel, env):
+        profile = channel["codex_profile"]
+        profile_info = channel["profile_info"]
+        if profile and profile_info is None:
+            raise BridgeError(f"未找到 Codex 配置档案：{profile}")
+
+        cmd = [codex, "-c", "features.default_mode_request_user_input=true"]
+        if profile:
+            cmd.extend(["-p", profile])
+        provider = channel["model_provider"]
+        provider_info = channel["provider_info"]
+        if provider == AIDEN_GW_PROVIDER:
+            local_provider = provider_info and provider_info["source"] == "file"
+            gw_url = provider_info.get("base_url") if local_provider else _read_aiden_gw_config()
+            if not gw_url:
+                raise BridgeError("Aiden 网关未配置或不可用")
+            if not _ensure_aiden_gateway_running(gw_url):
+                raise BridgeError("Aiden 网关不可用")
+            cmd.extend(["-c", 'model_provider="aiden_gw"'])
+            if local_provider:
+                _apply_aiden_placeholder_env(env, aiden_cfg=provider_info)
+            else:
+                _apply_aiden_placeholder_env(env)
+        elif provider and provider != (profile_info or {}).get("model_provider"):
+            if provider_info is None:
+                raise BridgeError(f"未找到 Codex 模型服务商：{provider}")
+            cmd.extend(["-c", f'model_provider="{provider}"'])
+        elif channel["is_official"]:
+            _apply_aiden_placeholder_env(env)
+        return [*cmd, "app-server", "--listen", "stdio://"]
 
     def run(self):
         try:
@@ -2426,18 +2658,11 @@ class AppServerBridge:
             env[identity.ENV_CLI_PROVIDER] = 'codex'
             if self.board_session_id:
                 env[identity.ENV_ROOT_SESSION] = str(self.board_session_id)
-            model_provider, wire_model = resolve_model_provider_and_wire_model(self.model)
-            explicit_provider, _ = parse_model_spec(self.model)
-            if explicit_provider == AIDEN_GW_PROVIDER and model_provider != AIDEN_GW_PROVIDER:
-                raise BridgeError("Aiden 网关未配置或不可用")
-            cmd = [codex, "-c", "features.default_mode_request_user_input=true"]
-            if model_provider == "aiden_gw":
-                gw_url = _read_aiden_gw_config()
-                if not gw_url or not _ensure_aiden_gateway_running(gw_url):
-                    raise BridgeError("Aiden 网关不可用")
-                cmd.extend(["-c", 'model_provider="aiden_gw"'])
-            _apply_aiden_placeholder_env(env)
-            cmd.extend(["app-server", "--listen", "stdio://"])
+            channel = resolve_codex_launch_channel(
+                model=self.model, model_provider=self.model_provider, codex_profile=self.codex_profile,
+            )
+            self._wire_model = wire_model = channel["wire_model"]
+            cmd = self._launch_command(codex, channel, env)
             with self.log_path.open("ab") as errors:
                 self._start_process(
                     cmd,
@@ -2459,11 +2684,13 @@ class AppServerBridge:
                         }
                         if wire_model:
                             start_req["model"] = wire_model
+                        elif channel["codex_profile"] or not start_req.get("model"):
+                            start_req.pop("model", None)
                         elif (
                             isinstance(start_req.get("model"), str)
-                            and parse_model_spec(start_req["model"])[0] == AIDEN_GW_PROVIDER
+                            and parse_model_spec(start_req["model"], known_providers=())[0] == AIDEN_GW_PROVIDER
                         ):
-                            start_req["model"] = parse_model_spec(start_req["model"])[1]
+                            start_req["model"] = parse_model_spec(start_req["model"], known_providers=())[1]
                         return start_req
 
                     thread = self._request_with_policy_fallback("thread/start", _build_start).get("thread") or {}

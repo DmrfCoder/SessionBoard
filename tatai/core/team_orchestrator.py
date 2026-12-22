@@ -236,15 +236,18 @@ DISJOINT_CODE_SLICE_MIN_CONTEXT_TOKENS = 80_000
 
 
 class _HarnessUnavailablePause(Exception):
-    """Raised when a role explicitly requires desktop native harness (`app`) that is currently offline (Plan A)."""
+    """Pause a role until its configured execution channel is available."""
 
-    def __init__(self, *, role, host, reason, can_fallback_cli=True, requires_sidecar=False):
+    def __init__(self, *, role, host, reason, can_fallback_cli=True, requires_sidecar=False,
+                 pause_kind='harness_unavailable', recovery_mode='preflight'):
         super().__init__(reason)
         self.role = role
         self.host = host
         self.reason = reason
         self.can_fallback_cli = bool(can_fallback_cli)
         self.requires_sidecar = requires_sidecar
+        self.pause_kind = pause_kind
+        self.recovery_mode = recovery_mode
 
 
 class _ReadonlyCodexFailover(Exception):
@@ -591,6 +594,8 @@ def _is_auto_resumable(state, now):
     kind = cp.get('kind')
     if kind == 'harness_unavailable':
         return cp.get('blocked_host') in NATIVE_HARNESS_HOSTS
+    if kind == 'company_channel':
+        return cp.get('company_recovery_mode') in {'preflight', 'aiden', 'same_channel'}
     if kind == 'service_restart':
         return True
     return False
@@ -599,6 +604,8 @@ def _is_auto_resumable(state, now):
 def _required_native_hosts_for_checkpoint(cfg, cp, *, root_req_id=None, root_sid=None):
     """Return native desktop hosts that must be connected before auto-resuming `cp`."""
     if not isinstance(cfg, dict) or not isinstance(cp, dict):
+        return []
+    if teams.is_company_only_team(cfg) or cp.get('kind') == 'company_channel':
         return []
     roles_by_id = {r['id']: r for r in teams.active_roles(cfg)}
     role_ids = []
@@ -893,12 +900,21 @@ def _poll_native_resume(board, candidates, previously_ready):
             continue
         if now > cp['auto_resume_until']:
             continue
-        host = cp['blocked_host']
-        if host not in health:
-            health[host] = check_native_harness_ready(board, host)
-        ready, _, detail = health[host]
-        if not ready or checkpoint_sidecar_missing(sid, cp, detail):
-            continue
+        company_pause = kind == 'company_channel'
+        if company_pause:
+            try:
+                company_ready = _company_pause_ready(sid, cp, now)
+            except (BridgeError, OSError, ValueError):
+                company_ready = False
+            if not company_ready:
+                continue
+        else:
+            host = cp['blocked_host']
+            if host not in health:
+                health[host] = check_native_harness_ready(board, host)
+            ready, _, detail = health[host]
+            if not ready or checkpoint_sidecar_missing(sid, cp, detail):
+                continue
         key = sid, cp['checkpoint_id'], cp['auto_resume_until']
         if key not in previously_ready:
             ready_this_poll.add(key)
@@ -906,7 +922,7 @@ def _poll_native_resume(board, candidates, previously_ready):
         try:
             start_team_turn(
                 board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
-                auto_resume_until=cp['auto_resume_until'], harness_override='app',
+                auto_resume_until=cp['auto_resume_until'], harness_override='cli' if company_pause else 'app',
             )
         except TeamBusyError:
             # A manual action, expiry or a newer checkpoint won the race.
@@ -1116,6 +1132,7 @@ def reconcile_interrupted_team_sessions(board):
             cp.update({
                 'checkpoint_id': uuid.uuid4().hex[:12],
                 'kind': 'service_restart',
+                **({'company_only': True} if teams.is_company_only_team(cfg) else {}),
                 'paused_at': now,
                 'auto_resume_at': now + RESTART_AUTO_RESUME_DELAY,
                 'auto_resume_until': now + NATIVE_AUTO_RESUME_WINDOW,
@@ -2814,7 +2831,10 @@ def _apply_aiden_gemini_override(
     workflow_actor=False,
     ensure_running=True,
     root_sid=None,
+    team_cfg=None,
 ):
+    if team_cfg is not None and teams.is_company_only_team(team_cfg):
+        return role
     if (
         workflow_actor or not _is_antigravity_gemini_role(role)
         or role.get('aiden_gemini_fallback_from') or role.get('failover_from_host')
@@ -2877,7 +2897,116 @@ def apply_step_effort_override(role, effort_override):
     return effective
 
 
-def _normalize_codex_model_effort(board, model, effort):
+def _codex_channel_options(role):
+    return {key: role[key] for key in ('model_provider', 'codex_profile') if role.get(key)}
+
+
+def _custom_codex_channel(role, model=None):
+    provider = role.get('model_provider') or app_server_bridge.parse_model_spec(model)[0] or ''
+    profile = role.get('codex_profile') or ''
+    if profile and not provider:
+        provider = (app_server_bridge.resolve_codex_profile(profile) or {}).get('model_provider') or ''
+    return (provider, profile) if profile or role.get('model_provider') or provider not in ('', 'aiden_gw') else ()
+
+
+_AIDEN_COMPANY_UNAVAILABLE = {
+    'no_aiden_gw': 'Aiden 网关未配置',
+    'aiden_gw_unavailable': 'Aiden 网关离线或启动失败',
+    'model_missing': 'Aiden 网关未提供 Gemini 4 Neon',
+    'cooldown': 'Aiden Gemini 正在冷却',
+    'low_quota': 'Aiden Gemini 的 24 小时剩余额度不足',
+}
+_company_channel_success_at = {}
+
+
+def _company_channel_target(team_cfg, role, *, ensure_running=False):
+    model = role.get('model') or ''
+    options = _codex_channel_options(role)
+    try:
+        channel = app_server_bridge.resolve_codex_launch_channel(model=model, **options)
+    except (BridgeError, OSError, ValueError):
+        return {}, '无法读取公司 Codex 档案或服务商配置'
+    profile = channel['profile_info'] or {}
+    provider = channel['model_provider']
+    provider_info = channel['provider_info'] or {}
+    profile_provider = profile.get('model_provider') or ''
+    allowed, reason = teams.is_allowed_company_target(
+        team_cfg, host=role.get('host'), model=model, profile_provider=profile_provider, **options,
+    )
+    if not allowed:
+        return channel, reason
+    if channel['codex_profile'] and channel['profile_info'] is None:
+        return channel, '找不到指定的公司 Codex 档案'
+    if not provider or (not provider_info and provider != 'aiden_gw'):
+        return channel, '找不到档案使用的公司 Codex 服务商'
+    wire_model = channel['wire_model'] or profile.get('model') or ''
+    allowed, reason = teams.is_allowed_company_target(
+        team_cfg, host=role.get('host'), model=wire_model, model_provider=provider,
+        codex_profile=channel['codex_profile'], profile_provider=profile_provider,
+    )
+    if not allowed:
+        return channel, reason
+    if not _is_codex_cli_available():
+        return channel, '本机 Codex 命令行暂不可用'
+    if provider == 'aiden_gw':
+        if not wire_model:
+            return channel, 'Aiden 公司渠道缺少模型名称'
+        if wire_model == app_server_bridge.AIDEN_NEON_MODEL:
+            try:
+                route = app_server_bridge.resolve_aiden_gemini_route(ensure_running=ensure_running)
+            except (BridgeError, OSError, ValueError):
+                return channel, _AIDEN_COMPANY_UNAVAILABLE['aiden_gw_unavailable']
+            if not route.get('available'):
+                return channel, _AIDEN_COMPANY_UNAVAILABLE.get(route.get('reason'), 'Aiden Gemini 暂不可用')
+        elif app_server_bridge.is_aiden_model_in_cooldown(f'aiden_gw/{wire_model}'):
+            return channel, 'Aiden 模型正在冷却'
+    return channel, ''
+
+
+def _company_pause(team_cfg, role, reason, *, recovery_mode='preflight'):
+    message = f"@{role.get('mention') or role['id']} 的公司渠道已暂停。{reason}。"
+    if teams.company_channel_on_unavailable(team_cfg) != 'pause':
+        raise RuntimeError(message)
+    return _HarnessUnavailablePause(
+        role=role, host='codex', reason=message, can_fallback_cli=False,
+        pause_kind='company_channel', recovery_mode=recovery_mode,
+    )
+
+
+def _company_channel_key(channel):
+    return channel['model_provider'], channel['codex_profile'], channel['wire_model']
+
+
+def _company_pause_ready(sid, checkpoint, now):
+    cfg = (teams.get_team_session(sid) or {}).get('config') or {}
+    if not teams.is_company_only_team(cfg):
+        return False
+    role = next((r for r in teams.active_roles(cfg) if r['id'] == checkpoint.get('blocked_role_id')), None)
+    if role is None or now < (checkpoint.get('company_retry_after') or 0):
+        return False
+    channel, error = _company_channel_target(cfg, role)
+    if error:
+        return False
+    if checkpoint.get('company_recovery_mode') == 'same_channel':
+        return _company_channel_success_at.get(_company_channel_key(channel), 0) > checkpoint['company_failure_at']
+    return True
+
+
+def _company_step_route_options(team_cfg, role):
+    if not teams.is_company_only_team(team_cfg):
+        return {}
+    profile = app_server_bridge.resolve_codex_profile(role.get('codex_profile')) or {}
+    return dict(team_cfg=team_cfg, company_only=True, profile_provider=profile.get('model_provider') or '')
+
+
+def _normalize_codex_model_effort(board, model, effort, *, role=None, model_provider=None, codex_profile=None):
+    role = dict(role or {})
+    if model_provider:
+        role['model_provider'] = model_provider
+    if codex_profile:
+        role['codex_profile'] = codex_profile
+    if _custom_codex_channel(role, model):
+        return model or '', effort or None
     if not model and not effort:
         return None, None
     explicit_provider, wire_model = app_server_bridge.parse_model_spec(model)
@@ -3066,14 +3195,18 @@ def _launch_or_resume_codex_worker(
     codex_options=None,
     binding_role_id=None,
     dispatch_intent=None,
+    team_cfg=None,
 ):
     bind_role_id = binding_role_id or role['id']
     read_only = role.get('permission_mode') == 'read_only' or bool(role.get('coordinator_delegate_only'))
     model, effort = codex_options if codex_options is not None else _normalize_codex_model_effort(
-        board, role.get('model') or None, role.get('effort') or None,
+        board, role.get('model') or None, role.get('effort') or None, role=role,
     )
+    channel_options = _codex_channel_options(role)
     effective_harness = harness_override or role.get('harness') or 'auto'
-    want_app = effective_harness == 'app'
+    want_app = effective_harness == 'app' and not (
+        teams.is_company_only_team(team_cfg) or _custom_codex_channel(role, model)
+    )
     if want_app and (
         app_server_bridge.parse_model_spec(model)[0] == app_server_bridge.AIDEN_GW_PROVIDER
         or app_server_bridge.resolve_model_provider(model) == app_server_bridge.AIDEN_GW_PROVIDER
@@ -3214,6 +3347,7 @@ def _launch_or_resume_codex_worker(
             ticket_ttl=perms.ttl_for('codex_cli'),
             workspace_roots=[cwd] if cwd else (),
             thread_name=codex_worker_title,
+            **channel_options,
         )
         bridge.start()
         if not app_server_bridge.wait_for_bridge_thread_ready(bridge, startup_timeout=40) or bridge.start_error:
@@ -3306,6 +3440,7 @@ def _launch_or_resume_codex_worker(
         read_only=read_only,
         request_id=req_id,
         stage=None,
+        **channel_options,
     )
     return worker_sid, baseline_count, 'cli'
 
@@ -4970,10 +5105,16 @@ def _try_attach_inflight_worker(
     dispatched_at = _timestamp_epoch(attach_info.get('dispatched_at'))
     if attach_host and role.get('host') and attach_host != role.get('host'):
         return None, None, 0, None, False
-    if attach_host == 'codex' and 'app_model' in attach_info and _codex_model_provider_switched(
-        attach_info['app_model'], effective_model or role.get('model'),
-    ):
-        return None, None, 0, None, False
+    if attach_host == 'codex':
+        model = effective_model or role.get('model')
+        channel = _custom_codex_channel(role, model)
+        previous_channel = tuple(attach_info.get('codex_channel') or ())
+        if channel != previous_channel or (channel and attach_harness != 'cli'):
+            return None, None, 0, None, False
+        if 'app_model' in attach_info and _codex_model_provider_switched(
+            attach_info['app_model'], model, prev_channel=previous_channel, next_channel=channel,
+        ):
+            return None, None, 0, None, False
     if dispatched_at > 0 and (time.time() - dispatched_at) > WORKER_STEP_TIMEOUT:
         return None, None, 0, None, False
     with board.lock:
@@ -5188,6 +5329,8 @@ def _quota_fallback_role(team_cfg, role, now=None, *, excluded_hosts=()):
     A same-level role on another host in the team (e.g. a disabled "Gemini 备援" twin) supplies the
     host, model, effort and harness; otherwise the host default model at the role's effort is used.
     """
+    if teams.is_company_only_team(team_cfg):
+        return None
     origin = role.get('quota_fallback_from') or role.get('host')
     twins = [
         r for r in (team_cfg.get('roles') or [])
@@ -5212,7 +5355,10 @@ def _quota_fallback_role(team_cfg, role, now=None, *, excluded_hosts=()):
     return None
 
 
-def _fallback_aiden_gemini_role(board, root_sid, role, reason):
+def _fallback_aiden_gemini_role(board, root_sid, role, reason, *, team_cfg=None):
+    if teams.is_company_only_team(team_cfg):
+        raise _company_pause(team_cfg, role, _AIDEN_COMPANY_UNAVAILABLE.get(reason, 'Aiden Gemini 暂不可用'),
+                             recovery_mode='aiden')
     model = app_server_bridge.AIDEN_GEMINI_MODEL
     detail = {
         'aiden_gw_unavailable': 'Aiden 网关离线或启动失败',
@@ -5356,6 +5502,31 @@ def _resolve_worker_empty_reply_error(board, worker_sid, host):
 
 def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwargs):
     """Run one role step, moving it to another host when its host's subscription quota is used up."""
+    _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
+    if teams.is_company_only_team(team_cfg):
+        channel, error = _company_channel_target(team_cfg, role, ensure_running=True)
+        if error or role.get('company_channel_unavailable'):
+            raise _company_pause(team_cfg, role, error or role['company_channel_unavailable'])
+        role = dict(role, harness='cli', model_provider=channel['model_provider'])
+        kwargs.update(harness_override='cli', allow_cli_fallback=False, codex_options=None)
+        try:
+            result = _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, **kwargs)
+        except (RuntimeError, BridgeError, OSError, _ReadonlyCodexFailover) as exc:
+            _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
+            if isinstance(exc, InterruptedError):
+                raise
+            recovery = 'same_channel'
+            reason = '公司 Codex 执行失败，请检查档案和服务状态后重试'
+            if _is_thread_safety_policy_error(exc):
+                reason, recovery = '公司 Codex 触发安全策略，请核对任务后手动重试', 'manual'
+            elif is_quota_exhausted_error(exc) or app_server_bridge.is_aiden_queue_or_quota_error(str(exc)):
+                reason = '公司模型服务繁忙、限流或额度不足'
+            if (recovery != 'manual' and channel['model_provider'] == 'aiden_gw'
+                    and channel['wire_model'] == app_server_bridge.AIDEN_NEON_MODEL):
+                recovery = 'aiden'
+            raise _company_pause(team_cfg, role, reason, recovery_mode=recovery) from exc
+        _company_channel_success_at[_company_channel_key(channel)] = time.time()
+        return result
     workflow_actor = bool(
         str(kwargs.get('root_req_id') or '').startswith('workflow_')
         and role.get('id') in {teams.coordinator_role_id(team_cfg), teams.entry_role_id(team_cfg)}
@@ -5647,6 +5818,8 @@ def _build_readonly_codex_failover_role(role, *, reason):
 def _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, **options):
     """Run one role step, retrying eligible Antigravity failures once on Codex CLI."""
     _check_step_cancellation(options.get('stop_event'), options.get('cancel_event'))
+    if teams.is_company_only_team(team_cfg):
+        return _execute_role_attempt(board, root_sid, team_cfg, role, instruction_text, **options)
     attach = options.get('resume_attach')
     attach = attach if isinstance(attach, dict) else {}
     prior_failover = attach.get('failover') or {}
@@ -5835,6 +6008,11 @@ def _is_aiden_codex_model(app_model):
 
 def _resolve_codex_bucket_binding(base_binding, role, effective_model, workers, *, is_coordinator, is_workflow_actor):
     """Keep up to 2 warm slots (official vs Aiden) for multi-model Codex workers like `@1-2`."""
+    if (role or {}).get('host') == 'codex':
+        channel = _custom_codex_channel(role, effective_model)
+        if channel:
+            provider, profile = channel
+            return f'{base_binding}#codex:{provider}:{profile}'
     if (
         is_coordinator
         or is_workflow_actor
@@ -5860,10 +6038,12 @@ def _resolve_codex_bucket_binding(base_binding, role, effective_model, workers, 
     return aiden_key
 
 
-def _codex_model_provider_switched(prev_app_model, next_app_model):
+def _codex_model_provider_switched(prev_app_model, next_app_model, *, prev_channel=(), next_channel=()):
     """Return True when Codex worker thread reuse must rotate due to provider/Aiden-model change."""
     prev_model = (prev_app_model or '').strip()
     next_model = (next_app_model or '').strip()
+    if prev_channel or next_channel:
+        return prev_channel != next_channel or (next_channel[0] == 'aiden_gw' and prev_model != next_model)
     prev_prov = app_server_bridge.parse_model_spec(prev_model)[0] or app_server_bridge.resolve_model_provider(prev_model)
     next_prov = app_server_bridge.parse_model_spec(next_model)[0] or app_server_bridge.resolve_model_provider(next_model)
     return prev_prov != next_prov or (next_prov == app_server_bridge.AIDEN_GW_PROVIDER and prev_model != next_model)
@@ -5985,7 +6165,8 @@ def _execute_role_attempt(
         team_cfg.get('mode') != 'pipeline' and (dynamic_controller or allow_delegation)
         and (role['id'] in {coord_id, entry_id} or (dynamic_controller and role.get('can_delegate')))
     )
-    is_workflow_actor = coordinated_workflow and is_coordinator
+    company_only = teams.is_company_only_team(team_cfg)
+    is_workflow_actor = coordinated_workflow and is_coordinator and not company_only
     defer_terminal_commit = bool(
         defer_terminal_commit and is_coordinator and (not turn_read_only or not allow_terminal_mermaid)
     )
@@ -6002,7 +6183,7 @@ def _execute_role_attempt(
         # Keep the coordinator's persistent conversation when its role is delegated a fresh research step.
         worker_binding_role_id = f"{role['id']}#research"
     if not is_workflow_actor and role['host'] == 'codex' and codex_options is None and not callable(worker_executor):
-        codex_options = _normalize_codex_model_effort(board, role.get('model'), role.get('effort'))
+        codex_options = _normalize_codex_model_effort(board, role.get('model'), role.get('effort'), role=role)
     planned_model = (codex_options[0] if codex_options else None) or role.get('model')
     workers_map = (info['workers'] if info else {}) or {}
     binding_role_id = _resolve_codex_bucket_binding(
@@ -6081,8 +6262,10 @@ def _execute_role_attempt(
             role, None, brief=instruction_text, user_goal=user_goal,
         )
     if role['host'] == 'codex' and codex_options is None and not callable(worker_executor):
-        codex_options = _normalize_codex_model_effort(board, role.get('model'), role.get('effort'))
+        codex_options = _normalize_codex_model_effort(board, role.get('model'), role.get('effort'), role=role)
     effective_model, effective_effort = codex_options or (role['model'], role['effort'])
+    codex_channel = _custom_codex_channel(role, effective_model) if role['host'] == 'codex' else ()
+    attach_channel = {'codex_channel': list(codex_channel)} if codex_channel else {}
     session_rotated = False
     rotation_reason = None
     if existing_worker and not is_workflow_actor:
@@ -6141,6 +6324,7 @@ def _execute_role_attempt(
         and (not effective_force_fresh or not can_rotate)
         and role.get('host') == 'codex' and _codex_model_provider_switched(
             existing_worker.get('app_model'), effective_model or role.get('model'),
+            prev_channel=codex_channel, next_channel=codex_channel,
         )
     ):
         existing_worker = None
@@ -6226,7 +6410,7 @@ def _execute_role_attempt(
             session_rotated = True
             rotation_reason = 'worker_missing_from_board'
     cursor_seq = (existing_worker or {}).get('cursor_seq', 0)
-    planned_harness = harness_override or role.get('harness') or 'auto'
+    planned_harness = 'cli' if company_only or codex_channel else (harness_override or role.get('harness') or 'auto')
     harness_notice = READONLY_CODEX_FAILOVER_NOTICE if role.get('failover_from_host') else ''
     host = role['host']
     app_model = (existing_worker or {}).get('app_model')
@@ -6565,6 +6749,7 @@ def _execute_role_attempt(
                         'harness': actual_harness,
                         'dispatched_at': step_started_at,
                         **({'app_model': effective_model} if role['host'] == 'codex' else {}),
+                        **attach_channel,
                         **attach_failover,
                     },
                     state_lock=state_lock,
@@ -6595,6 +6780,7 @@ def _execute_role_attempt(
                 worker_sid, baseline_count, actual_harness = _launch_or_resume_codex_worker(
                     board, root_sid, role, cwd, full_prompt, instruction_text, image_paths, existing_worker,
                     harness_override=harness_override, codex_options=codex_options,
+                    **({'team_cfg': team_cfg} if company_only else {}),
                     binding_role_id=binding_role_id, dispatch_intent=dispatch_intent,
                 )
             elif host == 'claude':
@@ -6632,6 +6818,7 @@ def _execute_role_attempt(
                         'harness': actual_harness,
                         'dispatched_at': step_started_at,
                         **({'app_model': effective_model} if host == 'codex' else {}),
+                        **attach_channel,
                         **attach_failover,
                     },
                     state_lock=state_lock,
@@ -6752,7 +6939,8 @@ def _execute_role_attempt(
             # subscription limits go to the shared cooldown and same-level host selection.
             subscription_limit = is_quota_exhausted_error(exc) and not _ANTIGRAVITY_TRANSIENT_QUOTA_RE.fullmatch(str(exc))
             if (
-                retryable and not subscription_limit and host == 'antigravity' and not is_coordinator and not is_root_worker
+                not company_only and retryable and not subscription_limit and host == 'antigravity'
+                and not is_coordinator and not is_root_worker
                 and not direct_user_target and team_cfg.get('mode') != 'pipeline' and not failover
                 and (role.get('permission_mode') == 'read_only' or role.get('action_mode') in {'research', 'review', 'plan'})
                 and (stop_event is None or not stop_event.is_set())
@@ -7297,21 +7485,29 @@ def _record_harness_pause_checkpoint(
     design_confirmed_by_checkpoint=False,
     design_gate_reason='',
 ):
-    """Record a Plan A `harness_unavailable` checkpoint and transition team state to `paused_checkpoint`."""
+    """Record an unavailable channel and transition the team to a resumable checkpoint."""
     paused_at = time.time()
+    company_pause = pause.pause_kind == 'company_channel'
     p_meta = _normalize_parallel_meta(parallel_meta)
     checkpoint = {
         'checkpoint_id': uuid.uuid4().hex[:12],
-        'kind': 'harness_unavailable',
+        'kind': pause.pause_kind,
         'paused_at': paused_at,
         'auto_resume_until': paused_at + NATIVE_AUTO_RESUME_WINDOW,
         'next_stage_index': next_stage_index,
         'blocked_role_id': pause.role['id'],
         'blocked_role_name': pause.role['name'],
-        'blocked_role_mention': pause.role['mention'],
+        **({'next_role_mention': pause.role['mention'], 'next_role_name': pause.role['name']}
+           if company_pause else {'blocked_role_mention': pause.role['mention']}),
         'blocked_host': pause.host,
         'reason': pause.reason,
-        'can_fallback_cli': bool(pause.can_fallback_cli),
+        'can_fallback_cli': bool(pause.can_fallback_cli) and not company_pause,
+        **({
+            'company_recovery_mode': pause.recovery_mode,
+            'company_failure_at': paused_at,
+            'company_retry_after': paused_at + 60 if pause.recovery_mode == 'aiden' else paused_at,
+            'resume_hint': '公司渠道恢复后可点击「重试」继续。',
+        } if company_pause else {}),
         **({'requires_sidecar': True} if pause.requires_sidecar else {}),
         'pending_instruction': pending_instruction,
         'pending_stage_plan': pending_stage_plan or [],
@@ -7334,7 +7530,7 @@ def _record_harness_pause_checkpoint(
             'pending_escalation_takeover': bool(pending_escalation_takeover),
         } if escalated_to_coordinator else {}),
         **(_role_routing_metadata(pause.role) if pause.role.get('action_mode') == 'escalate' else {}),
-        'allow_cli_fallback': bool(allow_cli_fallback),
+        'allow_cli_fallback': bool(allow_cli_fallback) and not company_pause,
         'effort_override': effort_override,
         **({'force_fresh': True} if force_fresh else {}),
         **({'verify_mode': verify_mode} if verify_mode else {}),
@@ -7360,7 +7556,8 @@ def _record_harness_pause_checkpoint(
         **({'design_gate_reason': design_gate_reason} if design_gate_reason else {}),
     }
     hint = (
-        '请打开对应桌面端后点击「重试桌面原生继续」，或点击「本轮改用命令行通道继续」降级执行。'
+        checkpoint['resume_hint'] if company_pause
+        else '请打开对应桌面端后点击「重试桌面原生继续」，或点击「本轮改用命令行通道继续」降级执行。'
         if pause.can_fallback_cli
         else '请先打开并连接对应桌面端后，点击「重试继续」。'
     )
@@ -7370,7 +7567,8 @@ def _record_harness_pause_checkpoint(
     duplicate_pause = (
         isinstance(last_entry, dict)
         and last_entry.get('entry_kind') == 'checkpoint'
-        and last_meta.get('kind') == 'harness_unavailable'
+        and last_meta.get('kind') == pause.pause_kind
+        and (not company_pause or last_meta.get('reason') == pause.reason)
         and last_meta.get('blocked_role_id') == pause.role['id']
     )
     if duplicate_pause and last_meta.get('checkpoint_id'):
@@ -8648,6 +8846,11 @@ def _audit_closing_reply(
         }.items()
         if _accepts_kwarg(evaluate, key)
     }
+    if teams.is_company_only_team(team_cfg):
+        if _accepts_kwarg(evaluate, 'team_cfg'):
+            gate_options['team_cfg'] = team_cfg
+        if _accepts_kwarg(evaluate, 'allow_fallback'):
+            gate_options['allow_fallback'] = False
     from tatai.web.handlers.worktree import bound_worktree
 
     checkout = bound_worktree(board, root_sid)
@@ -9507,7 +9710,9 @@ def _serialize_delegation_item(item, *, handoff_logged=False):
     return data
 
 
-def _normalize_research_route(raw):
+def _normalize_research_route(raw, *, team_cfg=None):
+    if teams.is_company_only_team(team_cfg):
+        return {'mode': 'role'}
     normalize = getattr(teams, 'normalize_research_route', None)
     if callable(normalize):
         return normalize(raw)
@@ -9542,7 +9747,7 @@ def _apply_level_and_mode_routing(
         # host or model. Coordinator self-research is still isolated to `<id>#research` in `_run_team_role_step`.
         role.update(permission_mode='read_only', archive_mode='read_only',
                     session_policy='reuse_within_turn', phase_label='只读调研')
-        route = _normalize_research_route((team_cfg or {}).get('research_route'))
+        route = _normalize_research_route((team_cfg or {}).get('research_route'), team_cfg=team_cfg)
         if route['mode'] == 'custom':
             if route['host'] != role['host'] or route['model'] != (role.get('model') or ''):
                 role['worker_binding_role_id'] = f"{role['id']}#research"
@@ -9865,9 +10070,10 @@ def _record_preflight_aiden_codex_degradation(root_sid, routed):
         _mark_session_aiden_degraded(root_sid, model=routed.get('aiden_fallback_from'))
 
 
-def _apply_aiden_61_dynamic_route(routed, *, action, is_rework=False, root_sid=None):
+def _apply_aiden_61_dynamic_route(routed, *, action, is_rework=False, root_sid=None, team_cfg=None):
     """Route Codex @1-2 (ops / first-round code / research) and @qa through Aiden 6.1 when configured."""
-    degraded_channels, degraded_models = _get_session_aiden_degradation(root_sid)
+    company_options = _company_step_route_options(team_cfg, routed)
+    degraded_channels, degraded_models = ((), ()) if company_options else _get_session_aiden_degradation(root_sid)
     resolved = team_policy.resolve_step_route(
         routed,
         action_mode=action,
@@ -9875,8 +10081,12 @@ def _apply_aiden_61_dynamic_route(routed, *, action, is_rework=False, root_sid=N
         codex_cli_available=_is_codex_cli_available(),
         session_degraded='aiden_codex' in degraded_channels,
         exclude_models=degraded_models,
+        **company_options,
     )
-    _record_preflight_aiden_codex_degradation(root_sid, resolved)
+    if resolved.get('company_channel_unavailable'):
+        return dict(routed, company_channel_unavailable=resolved['company_channel_unavailable'])
+    if not company_options:
+        _record_preflight_aiden_codex_degradation(root_sid, resolved)
     if isinstance(routed, dict):
         routed.clear()
         routed.update(resolved)
@@ -10055,7 +10265,9 @@ def _route_dynamic_delegation(
         routed['rework_effort_escalated'] = True
         routed['effective_effort_override'] = 'high'
 
-    routed = _apply_aiden_61_dynamic_route(routed, action=action, is_rework=effective_rework, root_sid=root_sid)
+    routed = _apply_aiden_61_dynamic_route(
+        routed, action=action, is_rework=effective_rework, root_sid=root_sid, team_cfg=team_cfg,
+    )
     return routed
 
 
@@ -10064,13 +10276,17 @@ def _prepare_dynamic_step_role(board, target_role, effort_override, worker_execu
         # Both research modes derive execution options from the visible team configuration.
         codex_options = None
         if target_role['host'] == 'codex':
-            codex_options = (target_role.get('model') or None, target_role.get('effort') or None)
+            model = target_role.get('model') or ''
+            codex_options = (model if _custom_codex_channel(target_role, model) else model or None,
+                             target_role.get('effort') or None)
         return dict(target_role), codex_options
     resolved_effort_override = target_role.get('effective_effort_override') or effort_override
     step_role = apply_step_effort_override(target_role, resolved_effort_override)
     codex_options = None
     if step_role['host'] == 'codex' and (resolved_effort_override or not callable(worker_executor)):
-        codex_options = _normalize_codex_model_effort(board, step_role.get('model'), step_role.get('effort'))
+        codex_options = _normalize_codex_model_effort(
+            board, step_role.get('model'), step_role.get('effort'), role=step_role,
+        )
         step_role.update(model=codex_options[0] or '', effort=codex_options[1] or '')
     return step_role, codex_options
 
@@ -10199,6 +10415,7 @@ def _prepare_review_step_context(
     worker_executor=None,
     used_warm_bindings=None,
     turn_start_head=None,
+    team_cfg=None,
 ):
     """Prepare cold vs. warm re-review context, cache freshness guard, tiered diff packet, and effort routing."""
     if not (step_role.get('action_mode') == 'review' or step_role.get('review_gate')):
@@ -10400,8 +10617,11 @@ def _prepare_review_step_context(
         effective_role = dict(step_role)
     effective_codex = codex_options
 
-    rev_degraded_channels, rev_degraded_models = _get_session_aiden_degradation(root_sid)
-    effective_role = team_policy.resolve_step_route(
+    company_options = _company_step_route_options(team_cfg, effective_role)
+    rev_degraded_channels, rev_degraded_models = (
+        ((), ()) if company_options else _get_session_aiden_degradation(root_sid)
+    )
+    resolved_role = team_policy.resolve_step_route(
         effective_role,
         action_mode='review',
         review_tier=review_tier,
@@ -10412,13 +10632,19 @@ def _prepare_review_step_context(
         codex_cli_available=_is_codex_cli_available(),
         session_degraded='aiden_codex' in rev_degraded_channels,
         exclude_models=rev_degraded_models,
+        **company_options,
     )
-    _record_preflight_aiden_codex_degradation(root_sid, effective_role)
+    if resolved_role.get('company_channel_unavailable'):
+        effective_role['company_channel_unavailable'] = resolved_role['company_channel_unavailable']
+    else:
+        effective_role = resolved_role
+    if not company_options:
+        _record_preflight_aiden_codex_degradation(root_sid, effective_role)
     aiden_light_offloaded = bool(effective_role.get('review_aiden_offloaded'))
     if aiden_light_offloaded:
         resolved_model = effective_role.get('model')
         effective_codex = _normalize_codex_model_effort(
-            board, resolved_model, effective_role.get('effort'),
+            board, resolved_model, effective_role.get('effort'), role=effective_role,
         )
         effective_role.update(
             model=effective_codex[0] or resolved_model,
@@ -10440,7 +10666,7 @@ def _prepare_review_step_context(
                 effective_role['level_model_override'] = True
             if effective_role.get('host') == 'codex' and (not callable(worker_executor) or effective_codex is not None):
                 effective_codex = _normalize_codex_model_effort(
-                    board, effective_role.get('model'), effective_role.get('effort'),
+                    board, effective_role.get('model'), effective_role.get('effort'), role=effective_role,
                 )
                 effective_role.update(model=effective_codex[0] or '', effort=effective_codex[1] or '')
 
@@ -11370,6 +11596,7 @@ def _run_dynamic_flow(
                     for entry in reversed(evidence_receipts) if entry.get('text')
                 ),
                 draft=draft, timeout=proposal_review_cfg['timeout'], stop_event=stop_event,
+                **({'team_cfg': team_cfg} if _accepts_kwarg(proposal_review.evaluate_proposal, 'team_cfg') else {}),
             )
         except InterruptedError:
             raise
@@ -11384,6 +11611,22 @@ def _run_dynamic_flow(
             board.bump_event_seq()
         _check_step_cancellation(stop_event)
         return review, trigger
+
+    def pause_closing_review(review_name):
+        return _record_harness_pause_checkpoint(
+            board, root_sid,
+            _company_pause(
+                team_cfg, current_role, f'{review_name}暂未取得公司渠道的结果，请检查审查渠道后重试',
+                recovery_mode='manual',
+            ),
+            dynamic_resume_role_id=current_role['id'],
+            **checkpoint_progress(),
+            escalated_to_coordinator=escalated_to_coordinator,
+            pending_coordinator_summary=True,
+            pending_instruction=current_prompt,
+            user_goal=user_goal,
+            role_mandates=role_mandates,
+        )
 
     def execute_coordinator(role, prompt, *, during_workers=False, **options):
         guard = _MidTurnInjectionGuard()
@@ -12083,6 +12326,8 @@ def _run_dynamic_flow(
                     continue
                 review, trigger = review_proposal_draft(res)
                 if review is not None:
+                    if teams.is_company_only_team(team_cfg) and review['status'] == 'error':
+                        return pause_closing_review('方案质检')
                     rework = (
                         proposal_review.build_proposal_rework_instruction(review)
                         if review['verdict'] == 'REJECT' and proposal_review_rejects < proposal_review_cfg['max_rejections']
@@ -12171,6 +12416,8 @@ def _run_dynamic_flow(
                     initial_workspace=initial_workspace, round_number=gate_rejects + 1,
                     stop_event=stop_event, turn_start_head=turn_start_head,
                 ) if gate_enabled else None
+                if audit and audit['gate_verdict'] == 'ERROR' and teams.is_company_only_team(team_cfg):
+                    return pause_closing_review('终验门禁')
                 if audit and audit['gate_verdict'] == 'PASS' and audit.get('advisory_only'):
                     waiver_entries = teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)
                     if _should_bounce_for_user_waiver_question(
@@ -12907,6 +13154,7 @@ def _run_dynamic_flow(
                     review_history=review_history,
                     worker_executor=worker_executor,
                     turn_start_head=turn_start_head,
+                    team_cfg=team_cfg,
                 )
                 step_role = rev_ctx['step_role']
                 codex_options = rev_ctx['codex_options']
@@ -13103,6 +13351,7 @@ def _run_dynamic_flow(
                     worker_executor=worker_executor,
                     used_warm_bindings=used_warm_bindings,
                     turn_start_head=turn_start_head,
+                    team_cfg=team_cfg,
                 )
                 prepared[b_idx] = (rev_ctx['step_role'], rev_ctx['codex_options'])
                 batch_review_ctx.append(rev_ctx)
@@ -13676,6 +13925,9 @@ def start_team_turn(
             raise TeamBusyError('该暂停检查点已取消或超过自动续跑窗口')
         if resume_checkpoint and not checkpoint:
             raise RuntimeError('当前会话没有可继续的检查点')
+        if (resume_checkpoint and (checkpoint.get('kind') == 'company_channel' or checkpoint.get('company_only'))
+                and not teams.is_company_only_team(current['config'])):
+            raise TeamBusyError('该检查点需要原公司渠道，恢复公司渠道配置后可继续')
         if require_idle:
             from tatai.core.followup_state import session_busy
             if (paused or state.get('status') == 'running' or session_busy(board, root_session_id)
@@ -14088,6 +14340,8 @@ def start_team_turn(
             prior_entries = teams.list_ledger_entries(root_session_id)
             fresh_info = teams.get_team_session(root_session_id) or info
             cfg = fresh_info['config']
+            if teams.is_company_only_team(team_cfg) and not teams.is_company_only_team(cfg):
+                cfg = team_cfg
             if is_worktree_conflict:
                 cfg = deepcopy(cfg)
                 fg = cfg.get('final_gate')
@@ -14287,7 +14541,8 @@ def start_team_turn(
                             resume_budget = max(resume_budget, saved_budget_hops) + max(1, min(10, base_max_hops))
                     convergence_state = (
                         cp.get('dynamic_convergence_state')
-                        if checkpoint_kind in {'hop_limit_guard', 'harness_unavailable', 'service_restart', 'design_confirm'} else None
+                        if checkpoint_kind in {'hop_limit_guard', 'harness_unavailable', 'company_channel',
+                                               'service_restart', 'design_confirm'} else None
                     )
                     if resume_guard_kind == 'convergence_guard':
                         convergence_state = None

@@ -1535,7 +1535,10 @@ def get_events(self, path, match):
 
 def get_models(self, path, match):
     try:
-        self.send_json(200, {'models': self.server.available_models()})
+        self.send_json(200, {
+            'models': self.server.available_models(),
+            'codex_channels': self.server.available_codex_channels(),
+        })
     except Exception as exc:
         self.send_json(503, {'error': str(exc)[:400]})
 

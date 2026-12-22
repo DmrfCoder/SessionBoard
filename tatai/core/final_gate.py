@@ -243,6 +243,70 @@ def _codex_cli_available():
         return False
 
 
+def _company_review_config(target, team_cfg=None):
+    if teams.is_company_only_team(team_cfg):
+        return {'channel_policy': teams.team_channel_policy(team_cfg)}
+    return target.get('_company_review_config')
+
+
+def _codex_gate_channel(target):
+    channel = app_server_bridge.resolve_codex_launch_channel(
+        model=target.get('model'), model_provider=target.get('model_provider'),
+        codex_profile=target.get('codex_profile'),
+    )
+    profile = channel['codex_profile']
+    provider = channel['model_provider']
+    if profile and channel['profile_info'] is None:
+        raise RuntimeError(f'Codex 配置档案不存在：{profile}')
+    if provider and provider != 'aiden_gw' and channel['provider_info'] is None:
+        raise RuntimeError(f'Codex 模型服务商不存在：{provider}')
+    return channel
+
+
+def _validate_company_review_target(target, team_cfg):
+    fields = {
+        key: target.get(key) or '' for key in ('host', 'model', 'model_provider', 'codex_profile')
+    }
+    allowed, reason = teams.is_allowed_company_target(team_cfg, **fields)
+    if not allowed:
+        raise RuntimeError(reason)
+    channel = _codex_gate_channel(target)
+    profile_info = channel['profile_info'] or {}
+    profile_provider = profile_info.get('model_provider') or ''
+    provider = channel['model_provider']
+    if not provider:
+        raise RuntimeError('公司审查渠道未配置模型服务商')
+    fields['model'] = channel['wire_model'] or profile_info.get('model') or ''
+    if not fields['model']:
+        raise RuntimeError('无法确认公司审查渠道使用的模型')
+    if provider != profile_provider:
+        fields['model_provider'] = provider
+    allowed, reason = teams.is_allowed_company_target(team_cfg, profile_provider=profile_provider, **fields)
+    if not allowed:
+        raise RuntimeError(reason)
+    return channel
+
+
+def _company_review_candidate(role, team_cfg, *, effort, session_aiden_degraded=False, exclude_aiden_models=()):
+    target = {
+        'host': role.get('host'), 'harness': 'cli', 'effort': effort,
+        **{key: role.get(key) or '' for key in ('model', 'codex_profile', 'model_provider')},
+        '_company_review_config': _company_review_config({}, team_cfg),
+    }
+    try:
+        channel = _validate_company_review_target(target, team_cfg)
+    except (RuntimeError, app_server_bridge.BridgeError, OSError, ValueError):
+        return None
+    if channel['model_provider'] == 'aiden_gw' and (
+        session_aiden_degraded
+        or target['model'] in (exclude_aiden_models or ())
+        or channel['wire_model'] in (exclude_aiden_models or ())
+        or app_server_bridge.is_aiden_model_in_cooldown(target['model'])
+    ):
+        return None
+    return target
+
+
 def resolve_gate_target(
     team_cfg,
     cwd,
@@ -253,7 +317,34 @@ def resolve_gate_target(
     session_aiden_degraded=False,
     exclude_aiden_models=(),
 ):
-    config = teams.normalize_final_gate((team_cfg or {}).get('final_gate'))
+    raw_config = (team_cfg or {}).get('final_gate')
+    config = teams.normalize_final_gate(raw_config)
+    if teams.is_company_only_team(team_cfg):
+        gate_fields = {
+            'gate_tier': 'skip' if gate_mode == 'skip' else 'light',
+            'same_family_fallback': False,
+        }
+        if _codex_cli_available():
+            roles = [role for role in teams.active_roles(team_cfg) if role.get('enabled', True)]
+            roles.sort(key=lambda role: (
+                not role.get('codex_profile'),
+                role.get('model_provider') != 'aiden_gw' and not (role.get('model') or '').startswith('aiden_gw/'),
+            ))
+            explicit_target = {**raw_config, **config} if isinstance(raw_config, dict) else config
+            if explicit_target['host'] == 'auto':
+                explicit_target = dict(explicit_target, host='codex')
+            for candidate in (explicit_target, *roles):
+                target = _company_review_candidate(
+                    candidate, team_cfg, effort=config['effort'],
+                    session_aiden_degraded=session_aiden_degraded, exclude_aiden_models=exclude_aiden_models,
+                )
+                if target is not None:
+                    return {**target, **gate_fields}
+        return {
+            **gate_fields, 'host': 'codex', 'harness': 'cli', 'model': '', 'effort': config['effort'],
+            '_company_review_config': _company_review_config({}, team_cfg),
+            'company_channel_unavailable': '终验门禁暂无可用的公司渠道',
+        }
     coordinator = (team_cfg or {}).get('coordinator_role')
     lead = next(
         (role for role in teams.active_roles(team_cfg) if coordinator in (role['id'], role['mention'])),
@@ -1067,6 +1158,8 @@ def _supported_codex_features(codex_bin, *, cwd=None):
 def _gate_command(target, cwd, temp, prompt, *, output_schema=None):
     schema_obj = OUTPUT_SCHEMA if output_schema is None else output_schema
     host, model, effort = (target[key] for key in ('host', 'model', 'effort'))
+    company_cfg = _company_review_config(target)
+    channel = _validate_company_review_target(target, company_cfg) if company_cfg is not None else None
     if host == 'codex':
         schema = temp / 'verdict-schema.json'
         codex = app_server_bridge.resolve_codex_cli()
@@ -1082,19 +1175,22 @@ def _gate_command(target, cwd, temp, prompt, *, output_schema=None):
         if supported:
             config.append('--ignore-rules')
         schema.write_text(json.dumps(schema_obj), encoding='utf-8')
-        parse_spec = getattr(app_server_bridge, 'parse_model_spec', None)
-        explicit_provider, wire_model = parse_spec(model) if callable(parse_spec) else (None, model)
-        provider = explicit_provider or app_server_bridge.resolve_model_provider(model)
+        channel = channel or _codex_gate_channel(target)
+        profile, provider, wire_model = (channel[key] for key in ('codex_profile', 'model_provider', 'wire_model'))
+        profile_provider = (channel['profile_info'] or {}).get('model_provider')
         if provider == 'aiden_gw':
             gateway = app_server_bridge._read_aiden_gw_config()
             if not gateway or not app_server_bridge._ensure_aiden_gateway_running(gateway):
                 raise RuntimeError('Aiden 网关不可用')
             config += ['-c', 'model_provider="aiden_gw"']
-        else:
+        elif provider and (target.get('model_provider') or provider != profile_provider):
+            config += ['-c', f'model_provider="{provider}"']
+        elif not profile:
             config += ['--ignore-user-config']
         out = temp / 'verdict.json'
         return [
-            codex, 'exec', '--ephemeral', '-s', 'read-only', '-C', str(temp), '-m', wire_model or model,
+            codex, *(['-p', profile] if profile else []), 'exec', '--ephemeral', '-s', 'read-only', '-C', str(temp),
+            *(['-m', wire_model] if wire_model else []),
             '-c', f'model_reasoning_effort="{effort}"', *config,
             '--skip-git-repo-check', '--output-schema', str(schema), '-o', str(out), '-',
         ], prompt, out
@@ -1239,10 +1335,17 @@ def run_readonly_structured_call(
     timeout=LIGHT_GATE_TIMEOUT,
     stop_event=None,
     lane=concurrency.LANE_PRIORITY,
+    team_cfg=None,
 ) -> dict:
     """Invoke a headless read-only structured JSON call on codex, claude, or antigravity app."""
     if stop_event is not None and stop_event.is_set():
         raise InterruptedError('协同任务已停止')
+    company_cfg = _company_review_config(target, team_cfg)
+    if company_cfg is not None:
+        if target.get('company_channel_unavailable'):
+            raise RuntimeError(target['company_channel_unavailable'])
+        _validate_company_review_target(target, company_cfg)
+        target = dict(target, _company_review_config=company_cfg)
     effective_lane = concurrency.normalize_lane(lane, default=concurrency.LANE_PRIORITY)
     with tempfile.TemporaryDirectory(prefix='tower-final-gate-') as tmp:
         temp = Path(tmp)
@@ -1306,7 +1409,9 @@ def run_readonly_structured_call(
         return json.loads(output.read_text(encoding='utf-8')) if output else _claude_result(stdout)
 
 
-def _resolve_timeout_fallback(target, *, cwd='', coordinator_host=None):
+def _resolve_timeout_fallback(target, *, cwd='', coordinator_host=None, team_cfg=None):
+    if _company_review_config(target, team_cfg) is not None:
+        return None
     host = target['host']
     allow_coordinator = target.get('same_family_fallback')
 
@@ -1380,6 +1485,7 @@ def evaluate(
     allow_fallback=True,
     diagnostics=None,
     stop_event=None,
+    team_cfg=None,
 ):
     """Return a strict verdict and optionally collect diagnostics outside its schema."""
     started = time.monotonic()
@@ -1388,6 +1494,9 @@ def evaluate(
         LIGHT_GATE_TIMEOUT if effective_tier == 'light' else FULL_GATE_TIMEOUT
     )
     target = {**target, 'gate_tier': effective_tier}
+    company_cfg = _company_review_config(target, team_cfg)
+    if company_cfg is not None:
+        allow_fallback = False
     telemetry = diagnostics if diagnostics is not None else {}
     telemetry.update(
         duration_ms=0, prompt_chars=0, guidance_chars=0, ledger_chars=0, gate_tier=effective_tier,
@@ -1456,6 +1565,7 @@ def evaluate(
             app_title=APP_GATE_TITLE,
             timeout=attempt_timeout,
             stop_event=stop_event,
+            **({'team_cfg': company_cfg} if company_cfg is not None else {}),
         )
         return _normalize_result(value, items)
 

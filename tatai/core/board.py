@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import antigravity_sessions
 from app_questions import QuestionService
+import app_server_bridge
 from app_server_bridge import aiden_gateway_models, aiden_model_usage_limits, query_app_server
 import claude_sessions
 import cli_continuations
@@ -2007,6 +2008,12 @@ class Board(ThreadingHTTPServer):
                 self.models = models
                 self.models_updated_at = time.time()
             return self.models.copy()
+
+    def available_codex_channels(self):
+        try:
+            return app_server_bridge.codex_configured_channels()
+        except Exception:
+            return {'profiles': [], 'providers': []}
 
     def available_usage_limits(self):
         """Read the Codex account's quota windows, cached to avoid frequent CLI calls."""

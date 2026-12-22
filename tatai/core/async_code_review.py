@@ -206,17 +206,59 @@ def _claude_target_available(cwd: str) -> bool:
     return bool(claude_launch.is_trusted(cwd) or claude_launch.auto_trust_folder(cwd))
 
 
-def resolve_async_review_target(
-    team_cfg: dict[str, Any] | None,
-    cwd: str,
+def select_reviewer_target(
+    cwd: str = '',
     *,
+    team_cfg: dict[str, Any] | None = None,
     writer_models: Any = (),
     exclude_families: Any = (),
     session_aiden_degraded: bool = False,
     exclude_aiden_models: Any = (),
 ) -> dict[str, Any] | None:
-    """Select a strictly heterogeneous reviewer target with ordered heterogeneous fallbacks."""
-    del team_cfg
+    """Prefer heterogeneous reviewers and keep company teams on their configured channels."""
+    if teams.is_company_only_team(team_cfg):
+        if not _codex_cli_available():
+            return None
+        writer_families = set()
+        for entry in writer_models or ():
+            model, host = _parse_writer_entry(entry)
+            bindings = entry if isinstance(entry, dict) else {}
+            writer_families.add(team_policy.model_family(
+                model, host, codex_profile=bindings.get('codex_profile') or '',
+                model_provider=bindings.get('model_provider') or '',
+            ) if model else 'other')
+        company_candidates = []
+        seen_routes = set()
+        for role in teams.active_roles(team_cfg):
+            if not role.get('enabled', True):
+                continue
+            target = final_gate._company_review_candidate(
+                role, team_cfg, effort='medium',
+                session_aiden_degraded=session_aiden_degraded, exclude_aiden_models=exclude_aiden_models,
+            )
+            if target is None:
+                continue
+            binding = (target['model'], target['model_provider'], target['codex_profile'])
+            if binding in seen_routes:
+                continue
+            seen_routes.add(binding)
+            family = team_policy.model_family(
+                target['model'], target['host'], codex_profile=target['codex_profile'],
+                model_provider=target['model_provider'],
+            )
+            if family in (exclude_families or ()):
+                continue
+            target.update(
+                reviewer_family=family, writer_families=sorted(writer_families),
+                heterogeneous=bool(writer_families) and 'other' not in writer_families
+                and family != 'other' and family not in writer_families,
+            )
+            company_candidates.append(target)
+        company_candidates.sort(key=lambda target: (not target['heterogeneous'], not target['codex_profile']))
+        if not company_candidates:
+            return None
+        return dict(company_candidates[0], fallback_targets=company_candidates[1:])
+
     family_counts: Counter[str] = Counter()
     for entry in writer_models or ():
         model, host = _parse_writer_entry(entry)
@@ -286,6 +328,21 @@ def resolve_async_review_target(
         for alt in candidates[1:]
     ]
     return primary
+
+
+def resolve_async_review_target(
+    team_cfg: dict[str, Any] | None,
+    cwd: str,
+    *,
+    writer_models: Any = (),
+    exclude_families: Any = (),
+    session_aiden_degraded: bool = False,
+    exclude_aiden_models: Any = (),
+) -> dict[str, Any] | None:
+    return select_reviewer_target(
+        cwd, team_cfg=team_cfg, writer_models=writer_models, exclude_families=exclude_families,
+        session_aiden_degraded=session_aiden_degraded, exclude_aiden_models=exclude_aiden_models,
+    )
 
 
 def build_async_review_prompt(
@@ -441,7 +498,7 @@ def schedule_async_code_review(
     board: Any,
     root_session_id: str,
     *,
-    team_cfg: dict[str, Any] | None,
+    team_cfg: dict[str, Any] | None = None,
     cwd: str,
     snapshot: dict[str, Any],
     user_goal: str,
@@ -457,6 +514,7 @@ def schedule_async_code_review(
     """Schedule a non-blocking heterogeneous background code review for `root_session_id`."""
     cancel_async_review(root_session_id, reason='superseded')
 
+    company_only = teams.is_company_only_team(team_cfg)
     target = resolve_async_review_target(
         team_cfg,
         cwd,
@@ -469,7 +527,7 @@ def schedule_async_code_review(
             teams.update_team_state(
                 root_session_id,
                 async_review_state={
-                    'status': 'skipped_no_heterogeneous_host',
+                    'status': 'skipped_no_company_channel' if company_only else 'skipped_no_heterogeneous_host',
                     'trigger_reason': trigger_reason,
                     'turn_seq': turn_seq,
                     'updated_at': time.time(),
@@ -497,6 +555,7 @@ def schedule_async_code_review(
                 'reviewer_host': target.get('host'),
                 'reviewer_model': target.get('model'),
                 'reviewer_family': target.get('reviewer_family'),
+                **({'heterogeneous': target.get('heterogeneous', False)} if company_only else {}),
                 'writer_families': list(target.get('writer_families') or ()),
                 'checked_files': checked_files,
                 'changed_lines': changed_lines,
@@ -524,6 +583,8 @@ def schedule_async_code_review(
                     return
                 try:
                     if callable(runner):
+                        if company_only:
+                            final_gate._validate_company_review_target(candidate, team_cfg)
                         raw = runner(
                             candidate,
                             cwd,
@@ -543,6 +604,7 @@ def schedule_async_code_review(
                             timeout=ASYNC_REVIEW_TIMEOUT,
                             stop_event=stop_event,
                             lane=concurrency.LANE_WORKER,
+                            **({'team_cfg': team_cfg} if company_only else {}),
                         )
                     normalized = normalize_async_review_result(raw)
                     used_target = candidate
@@ -562,6 +624,8 @@ def schedule_async_code_review(
                     )
                     if is_aiden_cand and app_server_bridge.is_aiden_queue_or_quota_error(last_error):
                         app_server_bridge.mark_aiden_model_cooldown(cand_model, reason=last_error[:160])
+                    if company_only and teams.company_channel_on_unavailable(team_cfg) == 'pause':
+                        break
 
             duration_ms = round((time.monotonic() - started_mono) * 1000)
             with emit_lock:
@@ -585,6 +649,7 @@ def schedule_async_code_review(
                             'reviewer_host': used_target.get('host'),
                             'reviewer_model': used_target.get('model'),
                             'reviewer_family': used_target.get('reviewer_family'),
+                            **({'heterogeneous': used_target.get('heterogeneous', False)} if company_only else {}),
                             'writer_families': list(used_target.get('writer_families') or ()),
                             'checked_files': checked_files,
                             'changed_lines': changed_lines,
@@ -608,6 +673,7 @@ def schedule_async_code_review(
                             'reviewer_host': used_target.get('host'),
                             'reviewer_model': used_target.get('model'),
                             'reviewer_family': used_target.get('reviewer_family'),
+                            **({'heterogeneous': used_target.get('heterogeneous', False)} if company_only else {}),
                             'writer_families': list(used_target.get('writer_families') or ()),
                             'checked_files': checked_files,
                             'changed_lines': changed_lines,
@@ -630,6 +696,7 @@ def schedule_async_code_review(
                     'reviewer_model': used_target.get('model'),
                     'reviewer_host': used_target.get('host'),
                     'reviewer_family': used_target.get('reviewer_family'),
+                    **({'heterogeneous': used_target.get('heterogeneous', False)} if company_only else {}),
                     'writer_families': list(used_target.get('writer_families') or ()),
                     'trigger_reason': trigger_reason,
                     'checked_files': checked_files,

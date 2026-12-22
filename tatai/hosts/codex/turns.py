@@ -19,14 +19,19 @@ from tatai.hosts.codex.transcript import _find_codex_rollout, _sync_codex_file_e
 
 def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, prompt,
                           read_only, request_id, stage, guest_tool_policy=None, workflow_read_only=False,
-                          internal_worktree_task=None, restart_recovery_attempts=None, restart_parent_request_id=None):
-    """Start a board follow-up turn on a Codex session through the official app-server (Turbo)."""
+                          internal_worktree_task=None, restart_recovery_attempts=None, restart_parent_request_id=None,
+                          model_provider=None, codex_profile=None):
+    """Start a board follow-up turn through Codex App Server."""
+    channel_options = {key: value for key, value in (
+        ('model_provider', model_provider), ('codex_profile', codex_profile),
+    ) if value}
     checkpoint = cli_restart_resume.prepare_inflight_cli_turn(
         board, session_id, provider='codex', request_id=request_id,
         raw_prompt=prompt, clean_prompt=clean_prompt, cwd=cwd, model=model, effort=effort,
         image_paths=image_paths, read_only=read_only, workflow_read_only=workflow_read_only,
         stage=stage, guest_tool_policy=guest_tool_policy, internal_worktree_task=internal_worktree_task,
         _restart_recovery_attempts=restart_recovery_attempts, _restart_parent_request_id=restart_parent_request_id,
+        **channel_options,
     )
     root_path = _find_codex_rollout(board, session_id)
     with _transcript_lock(board):
@@ -120,6 +125,7 @@ def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image
         endpoint=endpoint,
         ticket_ttl=perms.ttl_for(endpoint),
         workspace_roots=[cwd] if cwd else (),
+        **channel_options,
     )
     now = time.time()
     with board.lock:
@@ -147,6 +153,7 @@ def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image
             'effort': effort,
             'image_paths': [str(p) for p in image_paths],
             'bridge': bridge,
+            **channel_options,
             **({'restart_resumed': True, 'suppress_outbox': True}
                if internal_worktree_task == 'deploy_restart_resume' else {}),
         })

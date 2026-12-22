@@ -202,6 +202,7 @@ export function createTeamsTab({net, doc, onNotify}) {
   let presets = [];
   let roleLibrary = [];
   let hostHints = {};
+  let codexChannels = {profiles: [], providers: []};
   let activePresetIdx = 0;
 
   function notifyUpdated() {
@@ -229,11 +230,16 @@ export function createTeamsTab({net, doc, onNotify}) {
       render();
     }
     const res = await fetchTeamsCatalog(net);
-    if ((!Array.isArray(globalThis.modelCatalog) || !globalThis.modelCatalog.length) && net && typeof net.request === 'function') {
+    if (net && typeof net.request === 'function') {
+      codexChannels = {profiles: [], providers: []};
       try {
         const mres = await net.request('/api/models', {method: 'GET', cache: 'no-store'});
         if (mres && mres.ok) {
           const mdata = await mres.json();
+          codexChannels = {
+            profiles: Array.isArray(mdata?.codex_channels?.profiles) ? mdata.codex_channels.profiles : [],
+            providers: Array.isArray(mdata?.codex_channels?.providers) ? mdata.codex_channels.providers : [],
+          };
           if (Array.isArray(mdata?.models) && mdata.models.length) {
             globalThis.modelCatalog = mdata.models;
           }
@@ -252,6 +258,7 @@ export function createTeamsTab({net, doc, onNotify}) {
     const nextSig = JSON.stringify({
       presets: res.data?.presets || [],
       roles: res.data?.roles || [],
+      codex_channels: codexChannels,
     });
     if (silent && initialized && nextSig === lastServerSig) {
       return;
@@ -275,7 +282,7 @@ export function createTeamsTab({net, doc, onNotify}) {
     render();
     const res = await saveTeamsCatalog(net, {
       presets: normalizeTeamDefaults(deepClone(presets), {isPresetList: true}),
-      roles: roleLibrary,
+      roles: deepClone(roleLibrary),
     });
     saving = false;
     if (!res.ok) {
@@ -285,7 +292,7 @@ export function createTeamsTab({net, doc, onNotify}) {
     }
     presets = normalizeTeamDefaults(Array.isArray(res.data?.presets) ? deepClone(res.data.presets) : presets, {isPresetList: true});
     roleLibrary = normalizeTeamDefaults(Array.isArray(res.data?.roles) ? deepClone(res.data.roles) : roleLibrary);
-    lastServerSig = JSON.stringify({presets, roles: roleLibrary});
+    lastServerSig = JSON.stringify({presets, roles: roleLibrary, codex_channels: codexChannels});
     dirty = false;
     if (activePresetIdx >= presets.length) activePresetIdx = Math.max(0, presets.length - 1);
     banner = {tone: 'ok', text: successMsg};
@@ -308,7 +315,7 @@ export function createTeamsTab({net, doc, onNotify}) {
     }
     presets = normalizeTeamDefaults(Array.isArray(res.data?.presets) ? deepClone(res.data.presets) : [], {isPresetList: true});
     roleLibrary = normalizeTeamDefaults(Array.isArray(res.data?.roles) ? deepClone(res.data.roles) : []);
-    lastServerSig = JSON.stringify({presets, roles: roleLibrary});
+    lastServerSig = JSON.stringify({presets, roles: roleLibrary, codex_channels: codexChannels});
     dirty = false;
     activePresetIdx = 0;
     banner = {tone: 'ok', text: '已恢复出厂推荐编队与角色库'};
@@ -326,6 +333,85 @@ export function createTeamsTab({net, doc, onNotify}) {
       el(doc, 'div', {className: 'tm-host-hint-line'}, el(doc, 'strong', {}, `${h.label} 大脑长板：`), h.brain_strengths || ''),
       el(doc, 'div', {className: 'tm-host-hint-line'}, el(doc, 'strong', {}, 'Harness 手脚表现：'), h.harness_strengths || ''),
     );
+  }
+
+  function channelOptions(items) {
+    return items.map((item) => {
+      const id = typeof item === 'string' ? item : item?.id || item?.name;
+      return id ? [id, typeof item === 'string' ? id : item.label || item.name || id] : null;
+    }).filter(Boolean);
+  }
+
+  function renderChannelField(label, key, role, items, defaultLabel) {
+    const input = el(doc, 'input', {
+      type: 'text', className: 'cn-input', value: role[key] || '',
+      placeholder: '可手填自定义名称', dataset: {roleField: key},
+      on: {input: (e) => { role[key] = e.target.value.trim(); dirty = true; }},
+    });
+    const select = makeSelect(doc, [['', defaultLabel], ...channelOptions(items)], role[key] || '', (value) => {
+      role[key] = value;
+      input.value = value;
+      dirty = true;
+    }, 'cn-select', {dataset: {roleChannel: key}});
+    input.addEventListener('input', () => {
+      // Preserve a hand-entered choice in the dropdown as well.
+      const value = role[key];
+      if (value && !Array.from(select.children).some((option) => option.value === value)) {
+        select.append(el(doc, 'option', {value}, value));
+      }
+      select.value = value;
+    });
+    return el(doc, 'label', {className: 'tm-field'},
+      el(doc, 'span', {className: 'tm-field-label'}, label), select, input);
+  }
+
+  function renderChannelPolicy(team) {
+    const locked = team.channel_policy?.mode === 'company_only';
+    const section = el(doc, 'div', {className: 'tm-field tm-field-full', dataset: {section: 'company-channel-policy'}},
+      el(doc, 'label', {}, el(doc, 'input', {
+        type: 'checkbox', checked: locked, dataset: {teamField: 'company_only'},
+        on: {change: (e) => {
+          if (e.target.checked) {
+            team.channel_policy = {...team.channel_policy, mode: 'company_only', on_unavailable: 'pause',
+              allowed_profiles: [...(team.channel_policy?.allowed_profiles || [])],
+              allowed_providers: [...(team.channel_policy?.allowed_providers || [])]};
+          } else {
+            delete team.channel_policy;
+          }
+          dirty = true;
+          render();
+        }},
+      }), '公司渠道锁定'));
+    if (!locked) return section;
+    section.append(el(doc, 'label', {className: 'tm-field'},
+      el(doc, 'span', {className: 'tm-field-label'}, '不可用时处理'),
+      makeSelect(doc, [['pause', '暂停等待恢复']], 'pause', () => {
+        team.channel_policy.on_unavailable = 'pause'; dirty = true;
+      }, 'cn-select', {dataset: {teamField: 'on_unavailable'}})));
+    for (const [key, label, items] of [
+      ['allowed_profiles', '允许的 Codex 档案', codexChannels.profiles],
+      ['allowed_providers', '允许的 Codex 服务商', codexChannels.providers],
+    ]) {
+      const input = el(doc, 'input', {type: 'text', className: 'cn-input',
+        value: (team.channel_policy[key] || []).join(', '), placeholder: '逗号分隔，可手填新名称',
+        dataset: {teamField: key}, on: {input: (e) => {
+          team.channel_policy[key] = [...new Set(e.target.value.split(/[,，]/).map((v) => v.trim()).filter(Boolean))];
+          dirty = true;
+        }}});
+      const field = el(doc, 'label', {className: 'tm-field'},
+        el(doc, 'span', {className: 'tm-field-label'}, label), input,
+        el(doc, 'span', {className: 'tm-field-label'}, '已发现候选（点击添加）：'));
+      for (const [id] of channelOptions(items)) {
+        field.append(el(doc, 'button', {type: 'button', className: 'cn-btn cn-btn-sm',
+          dataset: {channelCandidate: key, channelName: id}, on: {click: () => {
+            team.channel_policy[key] = [...new Set([...(team.channel_policy[key] || []), id])];
+            input.value = team.channel_policy[key].join(', ');
+            dirty = true;
+          }}}, id));
+      }
+      section.append(field);
+    }
+    return section;
   }
 
   function renderRoleEditorCard(preset, role, rIdx) {
@@ -493,6 +579,10 @@ export function createTeamsTab({net, doc, onNotify}) {
         makeSelect(doc, HOST_OPTIONS, role.host || 'codex', (v) => {
           role.host = v;
           role.model = '';
+          if (v !== 'codex') {
+            delete role.codex_profile;
+            delete role.model_provider;
+          }
           dirty = true;
           render();
         }),
@@ -519,6 +609,12 @@ export function createTeamsTab({net, doc, onNotify}) {
       ),
     );
     card.append(row2);
+    if (role.host === 'codex') {
+      card.append(el(doc, 'div', {className: 'tm-grid-2'},
+        renderChannelField('Codex 档案 (Profile)', 'codex_profile', role, codexChannels.profiles, '默认（无档案）'),
+        renderChannelField('服务商 (Provider)', 'model_provider', role, codexChannels.providers, '默认'),
+      ));
+    }
 
     const hintNode = renderHostHintBox(role.host || 'codex');
     if (hintNode) card.append(hintNode);
@@ -546,7 +642,7 @@ export function createTeamsTab({net, doc, onNotify}) {
       type: 'text',
       className: 'cn-input',
       value: role.model || '',
-      placeholder: '留空使用宿主默认模型',
+      placeholder: role.host === 'codex' ? '留空则跟随所选档案默认模型' : '留空使用宿主默认模型',
       on: {
         input: (e) => {
           role.model = e.target.value.trim();
@@ -1090,6 +1186,7 @@ export function createTeamsTab({net, doc, onNotify}) {
       metaCard.append(renderFinalGateEditor(doc, active, () => { dirty = true; }));
       metaCard.append(renderResearchRouteEditor(doc, active, () => { dirty = true; }));
     }
+    metaCard.append(renderChannelPolicy(active));
     rootEl.append(metaCard);
 
     // Role list section

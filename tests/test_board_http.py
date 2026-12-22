@@ -173,11 +173,11 @@ class BoardHTTPTest(unittest.TestCase):
             self.assertEqual(self.call(f'/api/sessions/{SID}/read', 'POST', {})[0], 200)
             assert_counts(0)
 
-    def test_teams_catalog_returns_only_the_current_default_preset_and_role_templates(self):
+    def test_teams_catalog_returns_only_the_current_default_presets_and_role_templates(self):
         status, body = self.call('/api/teams/catalog')
         self.assertEqual(status, 200, body)
         catalog = json.loads(body)
-        self.assertEqual([preset['id'] for preset in catalog['presets']], ['tiered-dev'])
+        self.assertEqual([preset['id'] for preset in catalog['presets']], ['tiered-dev', 'tiered-dev-company'])
         self.assertCountEqual([role['id'] for role in catalog['roles']], [
             'planner', 'plan-reviewer', 'coder', 'code-reviewer', 'verifier',
             'designer', 'qa', 'researcher', 'ops',

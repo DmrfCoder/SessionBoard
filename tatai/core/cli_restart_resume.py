@@ -21,6 +21,7 @@ CLI_RESTART_RECOVERY_WINDOW = 600.0
 _PROVIDERS = {'claude', 'codex', 'antigravity'}
 _ACTIVE = {'starting', 'running', 'launching', 'waiting_relay', 'waiting_session', 'needs_approval'}
 _LOG = logging.getLogger(__name__)
+_CODEX_CHANNEL_FIELDS = ('model_provider', 'codex_profile')
 
 
 class CliRestartCancelled(RuntimeError):
@@ -112,6 +113,8 @@ def record_inflight_cli_turn(board, session_id, entry):
             'provider', 'request_id', 'turn_id', 'clean_prompt', 'raw_prompt', 'model', 'effort',
             'guest_tool_policy', 'internal_worktree_task', 'stage',
         )}
+        if entry['provider'] == 'codex':
+            checkpoint.update({key: entry[key] for key in _CODEX_CHANNEL_FIELDS if entry.get(key)})
         checkpoint.update(
             session_id=session_id,
             cwd=str(entry['cwd']) if entry.get('cwd') else None,
@@ -330,6 +333,7 @@ def _resume_spec(entry, request_id, attempts, landed):
             'provider', 'cwd', 'model', 'effort', 'read_only', 'workflow_read_only',
             'guest_tool_policy', 'internal_worktree_task', 'stage',
         )},
+        **{key: entry[key] for key in _CODEX_CHANNEL_FIELDS if entry.get(key)},
         'request_id': request_id, 'clean_prompt': clean, 'prompt': prompt,
         'image_paths': [Path(path) for path in entry.get('image_paths') or ()],
         '_restart_recovery_attempts': attempts, '_restart_parent_request_id': entry['request_id'],
@@ -351,6 +355,70 @@ def _still_due(board, sid, entry):
         _discard(board, sid, entry)
         return False
     return True
+
+
+def _launch_channel_bound_codex_restart(board, sid, spec):
+    """Replay an interrupted Codex follow-up using its reserved channel and Worktree."""
+    from tatai.core import dispatch, hook_protocol
+    from tatai.hosts.codex.turns import launch_codex_followup
+    from tatai.web.handlers.worktree import (
+        arm_worktree_auto_merge, bound_worktree, main_readonly_prompt, main_readonly_root,
+        restore_cleaned_worktree_cwd, worktree_deploy_prompt, worktree_gc_admission,
+    )
+
+    with worktree_gc_admission(board, sid), dispatch._preserve_outbox_suppression(board, sid, spec):
+        restore_cleaned_worktree_cwd(board, sid, read_only=bool(spec.get('read_only')))
+        with board.lock:
+            task = dict(board.sessions.get(sid) or {})
+        if not task:
+            raise CliRestartCancelled()
+        request_id = spec['request_id']
+        prompt = spec['prompt']
+        replay = spec['_restart_replay']
+        task_kind = spec.get('internal_worktree_task')
+        continuation = task_kind == 'post_deploy_continue'
+        readonly_root = main_readonly_root(board, sid, task.get('native_session_id'))
+        read_only = bool(readonly_root or spec.get('read_only') or spec.get('workflow_read_only')
+                         or spec.get('guest_tool_policy') == 'readonly')
+        internal = read_only or bool(task_kind and not continuation)
+        record = bound_worktree(board, sid)
+        if continuation and (not record or not record['managed_by_tower'] or readonly_root
+                             or record['worktree_path'] == record['repo_root']):
+            raise RuntimeError('原会话已无可用的隔离 Worktree')
+        cwd = readonly_root or (record['worktree_path'] if record else spec.get('cwd') or task.get('cwd'))
+        if replay:
+            if old_tag := hook_protocol.extract_leading_request_id(prompt):
+                prompt = prompt.replace(f'<session-board-request>{old_tag}</session-board-request>\n', '', 1)
+        else:
+            if readonly_root:
+                prompt = main_readonly_prompt(prompt)
+            allow_auto_deploy = not (internal or task.get('is_team_worker') or teams.root_for_worker_session(sid))
+            prompt = worktree_deploy_prompt(prompt, record, board=board, allow_auto_deploy=allow_auto_deploy)
+        with board.lock:
+            parent = _checkpoints(board).get(sid) or {}
+            state = board.followups.get(sid) or {}
+            pending = _pending(board).get(sid) or {}
+            if (parent.get('request_id') != spec['_restart_parent_request_id']
+                    or pending.get('resume_request_id') != request_id
+                    or state.get('client_request_id') != request_id
+                    or _manually_stopped(board.sessions.get(sid) or {})):
+                raise CliRestartCancelled()
+            if record:
+                arm_worktree_auto_merge(
+                    board, sid, record=record, prompt=spec['clean_prompt'], internal=internal,
+                    request_id=request_id, **({'continuation': True} if continuation else {}),
+                )
+        prompt = dispatch.cli_dispatch_prompt(board, 'codex', sid, prompt, request_id, force_request_tag=True)
+        dispatch.register_followup_intent(board, sid, spec, prompt)
+        return launch_codex_followup(
+            board, sid, clean_prompt=spec['clean_prompt'], cwd=cwd, effort=spec.get('effort'),
+            image_paths=spec['image_paths'], model=spec.get('model'), prompt=prompt, read_only=read_only,
+            request_id=request_id, stage=spec.get('stage'), guest_tool_policy=spec.get('guest_tool_policy'),
+            workflow_read_only=spec.get('workflow_read_only'), internal_worktree_task=task_kind,
+            restart_recovery_attempts=spec['_restart_recovery_attempts'],
+            restart_parent_request_id=spec['_restart_parent_request_id'],
+            **{key: spec[key] for key in _CODEX_CHANNEL_FIELDS if spec.get(key)},
+        )
 
 
 def dispatch_due_cli_restart_resumes(board) -> int:
@@ -408,7 +476,10 @@ def dispatch_due_cli_restart_resumes(board) -> int:
         try:
             # The restored request uses a new ID. Retire the old placeholder if it had not landed.
             _retire_outbox(sid, entry['request_id'])
-            dispatch.launch_cli_followup_spec(board, sid, spec)
+            if spec['provider'] == 'codex' and any(spec.get(key) for key in _CODEX_CHANNEL_FIELDS):
+                _launch_channel_bound_codex_restart(board, sid, spec)
+            else:
+                dispatch.launch_cli_followup_spec(board, sid, spec)
         except CliRestartCancelled:
             with board.lock:
                 _discard(board, sid, entry)
