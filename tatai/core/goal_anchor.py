@@ -109,6 +109,17 @@ def is_short_choice_approval(text):
 
 _SNAPSHOT = re.compile(r'<tower-goal-snapshot>(.*?)</tower-goal-snapshot>', re.DOTALL)
 _SNAPSHOT_OPEN = '<tower-goal-snapshot>'
+_GOAL_ATTACHMENT_OPEN = r'<(tower-async-watch-(?:status|paused)|tower-schedule-run)(?=[\s>]|\Z)'
+_GOAL_ATTACHMENT_BLOCK = re.compile(_GOAL_ATTACHMENT_OPEN + r'[^>]*>.*?</\1>', re.DOTALL)
+_GOAL_ATTACHMENT_TAIL = re.compile(_GOAL_ATTACHMENT_OPEN)
+
+
+def clean_goal_text(text):
+    """Keep the user's goal text without transport and scheduling attachments."""
+    if not isinstance(text, str):
+        return ''
+    text = _GOAL_ATTACHMENT_BLOCK.sub('', presented_prompt(text)[0])
+    return _GOAL_ATTACHMENT_TAIL.split(text, maxsplit=1)[0].strip()
 
 
 def strip_goal_snapshots(text):
@@ -124,7 +135,10 @@ def _is_automatic_goal(text):
 
 
 def _latest_substantive_user_goal(ledger, *, allow_choice_fallback=False):
-    fallback = ''
+    from tatai.core import teams
+
+    choice_fallback = ''
+    query_fallback = ''
     for entry in reversed(ledger or ()):
         if entry.get('entry_kind') != 'user' or entry.get('kind') == 'system_trigger':
             continue
@@ -135,25 +149,29 @@ def _latest_substantive_user_goal(ledger, *, allow_choice_fallback=False):
                 or meta.get('gate_rework') or meta.get('async_review_fix')
                 or meta.get('source') == 'larkai_workflow'):
             continue
-        text = presented_prompt(raw)[0].strip()
+        text = clean_goal_text(raw)
         if _is_automatic_goal(text) or text == '（查看图片）' or not is_substantive_goal(text):
             continue
         if is_short_choice_approval(text):
-            if allow_choice_fallback and not fallback:
-                fallback = text
+            if allow_choice_fallback and not choice_fallback:
+                choice_fallback = text
+            continue
+        if teams.is_acceptance_query(text):
+            if not query_fallback:
+                query_fallback = text
             continue
         return text
-    return fallback
+    return choice_fallback or query_fallback
 
 
 def continue_team_goal(goal, ledger):
     """Recover the latest meaningful user instruction for a short team follow-up."""
     if not goal:
         return goal
-    clean = presented_prompt(goal)[0]
-    if _is_automatic_goal(goal) or _is_automatic_goal(clean):
+    clean = clean_goal_text(goal)
+    if not clean or _is_automatic_goal(goal) or _is_automatic_goal(clean):
         return _latest_substantive_user_goal(ledger)
-    goal = clean.strip() if isinstance(clean, str) else clean
+    goal = clean
     if is_short_choice_approval(goal):
         prior = _latest_substantive_user_goal(ledger, allow_choice_fallback=False)
         return f'{_CHOICE_GOAL_PREFIX}{goal.strip()}{_CHOICE_GOAL_SEP}{prior}' if prior else goal
@@ -192,8 +210,13 @@ def _recovered_substantive_goal(user_goal, raw_turn=''):
 
 def resolve_effective_turn_goal(turn_user_text, user_goal=''):
     """Resolve the effective turn goal, recovering ``user_goal`` for short confirmations or choices."""
-    raw_turn = turn_user_text.strip() if isinstance(turn_user_text, str) else ''
-    if _is_automatic_goal(raw_turn):
+    raw_turn = clean_goal_text(turn_user_text)
+    automatic_turn = _is_automatic_goal(turn_user_text) or _is_automatic_goal(raw_turn)
+    automatic_goal = _is_automatic_goal(user_goal)
+    user_goal = clean_goal_text(user_goal)
+    if automatic_goal or _is_automatic_goal(user_goal):
+        user_goal = ''
+    if automatic_turn:
         recovered = strip_continue_goal_prefix(user_goal)
         return '' if _is_automatic_goal(recovered) else recovered
     if is_short_choice_approval(raw_turn):
@@ -214,7 +237,10 @@ def format_gate_turn_request(turn_user_text, user_goal='', *, executed_delivery=
     replies and short confirmations with recovered core goals (and delivery cues
     when execution/verification receipts exist) without leaking internal prefixes.
     """
-    raw_turn = turn_user_text.strip() if isinstance(turn_user_text, str) else ''
+    raw_turn = clean_goal_text(turn_user_text)
+    if _is_automatic_goal(turn_user_text):
+        return resolve_effective_turn_goal(turn_user_text, user_goal)
+    user_goal = clean_goal_text(user_goal) if not _is_automatic_goal(user_goal) else ''
     if _is_automatic_goal(raw_turn):
         return resolve_effective_turn_goal(raw_turn, user_goal)
     if is_short_choice_approval(raw_turn):

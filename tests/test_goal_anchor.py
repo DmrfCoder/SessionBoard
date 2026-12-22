@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import antigravity_sessions
 import cli_continuations
 import tests.test_antigravity_http as agy_http
-from tatai.core import goal_anchor, goal_ledger
+from tatai.core import goal_anchor, goal_ledger, teams
 from tatai.core.watchers import sync_antigravity_sessions
 
 
@@ -26,10 +26,47 @@ def step(kind, index, source='SYSTEM', **fields):
 
 
 class GoalAnchorTests(unittest.TestCase):
+    def test_direct_watch_cleanup_inline_and_truncated(self):
+        for suffix in (
+            '<tower-async-watch-status>机器快照</tower-async-watch-status>',
+            '<tower-async-watch-status>截断快照',
+            '<tower-async-watch-status',
+            '<tower-async-watch-paused>暂停快照',
+        ):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(teams.strip_async_watch_context('继续推进 ' + suffix), '继续推进')
+                self.assertEqual(teams.strip_async_watch_context(suffix), '')
+        paused = '<tower-async-watch-paused>暂停快照</tower-async-watch-paused>'
+        self.assertEqual(teams.strip_async_watch_context(paused, keep_paused=True), paused)
+        self.assertEqual(teams.strip_async_watch_context('<tower-async-watch-paused>截断', keep_paused=True),
+                         '<tower-async-watch-paused>截断')
+
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.transcript = Path(temp.name) / 'transcript.jsonl'
+
+    def test_goal_attachment_cleanup_and_query_fallback(self):
+        original = '按第一性原理分 3 步根治'
+        queries = ('总结下任务进展', '最新进展如何了')
+        entries = [{'entry_kind': 'user', 'text': text} for text in (original, *queries)]
+        for attachment in (
+            '<tower-async-watch-status>机器快照</tower-async-watch-status>',
+            '<tower-async-watch-status>截断快照',
+            '<tower-async-watch-paused>暂停快照',
+            '<tower-schedule-run run_id="schedule_srun_1">截断任务',
+        ):
+            with self.subTest(attachment=attachment):
+                self.assertEqual(goal_anchor.clean_goal_text(f'{original}\n{attachment}'), original)
+                self.assertEqual(goal_anchor.clean_goal_text(attachment), '')
+                self.assertEqual(goal_anchor.resolve_effective_turn_goal(attachment, original), original)
+                self.assertEqual(goal_anchor.format_gate_turn_request(attachment, original), original)
+                self.assertEqual(goal_anchor.continue_team_goal(attachment, []), '')
+        self.assertEqual(goal_anchor.resolve_effective_turn_goal(
+            '推进', original + '\n<tower-async-watch-status>截断快照'), original)
+        self.assertTrue(goal_anchor.continue_team_goal('推进', entries).endswith(original))
+        self.assertTrue(goal_anchor.continue_team_goal('推进', entries[1:]).endswith(queries[-1]))
 
     def test_filter_preserves_short_concrete_instructions(self):
         for text in ('继续任务！', '好的，', 'OK.', '确认', '请继续。', '……'):

@@ -3,6 +3,8 @@ import json
 import re
 from collections.abc import Mapping
 
+from tatai.core import worktree_guard
+
 
 RECEIPT_EXECUTION_META_KEYS = ('host', 'model', 'effort', 'effective_level', 'action_mode', 'harness')
 
@@ -12,6 +14,11 @@ _CLAUSE_BREAK = re.compile(
     r'|(?:并且?|以及|和|且)\s*(?=(?:仍|尚|暂)?(?:未|没|不|待)|计划|准备)',
     re.I,
 )
+_DEPLOY_CONTINUATION = re.compile(
+    r'^(?:(?:主干|线上|本机|云端)?(?:部署|上线)(?:(?:完成|生效|成功)?(?:之后|后)|完成(?=(?:会|将)?自动))'
+    r'|交接主干合回|现(?:在)?交接[^，,。；;]*部署|待[^，,。；;]*部署(?:完成|生效))',
+)
+_EXPLICIT_EXECUTION = re.compile(r'已(?:经)?(?:完成|通过|成功|执行|部署|发布|实测|验收|生效)')
 _PLAN = re.compile(
     r'^(?:请|拟|将(?:要)?|准备|计划|预计|建议|考虑|随后|如何|怎么|是否|假设|例如|如果|若|'
     r'此前|先前|之前|上次|上轮|上一轮|历史上|仅检查|只读|核对既有|事后复检|运行态复检|'
@@ -33,6 +40,11 @@ _SOURCE_TARGET = (
     r'(?:脚本|流程|逻辑|源码|代码|配置|文档|说明|方案|指南|功能|问题|用例|步骤|提示|保护|守卫|机制|策略|命令)'
     r'|\s+(?:(?:a|an|the)\s+)?(?:scripts?|steps?|plans?|docs?|config(?:uration)?|fixtures?)\b)'
 )
+_BUILD_VARIANT_PAIR = re.compile(r'\bDebug\s*(?:与|和|/|、)\s*Release\b', re.I)
+_RELEASE_VARIANT_TARGET = (
+    r'(?!\s*(?:[:：]\s*)?(?:各?\s*\d+\s*(?:项|个|条)?\s*)?'
+    r'(?:单测|单元测试|测试|构建|打包|编译|版本|APK\b|包|变体))'
+)
 _DEVICE = r'(?:云)?真机'
 _BROWSER = r'(?:无头)?浏览器'
 _END_TO_END = r'[^，,。；;\n]{0,16}?(?:端到端|实测|验证|测试|回归)'
@@ -42,7 +54,7 @@ _OPERATIONS = {
     'upgrade': r'(?:(?:覆盖)?升级|\bupgrad(?:e|ed)\b)',
     'restart': r'(?:重启|重新启动|\brestart(?:ed)?\b)',
     'deploy': r'(?:上线部署|部署|上线|\bdeploy(?:ed|ment)?\b)',
-    'release': r'(?:发布|\breleas(?:e|ed)\b)',
+    'release': rf'(?:发布|\brelease\b{_RELEASE_VARIANT_TARGET}|\breleased\b)',
     'build_package': (
         r'(?:打包(?:构建)?|构建(?!\s*(?:测试|结构|请求|上下文))|'
         r'build-release-dmg\.sh|\b(?:packag(?:e|ed)|build|built)\b)'
@@ -73,7 +85,7 @@ _NOT_DONE = re.compile(
     r'|失败|报错|超时|未达标|未落地|进行中|正在(?:进行|执行|部署|安装|升级|重启|发布|打包|构建|实测)'
     r'|\b(?:failed|failure|timed out|skipped|incomplete|in progress)\b)', re.I,
 )
-_CONDITIONAL = re.compile(r'^\s*(?:以后|之后|之前|后|前|时|即可|才|再|会|将|后续)')
+_CONDITIONAL = re.compile(r'^\s*(?:以后|之后|之前|后|前|时|即可|才|再|会|将|自动(?:唤醒|续跑|触发|开展|执行|进行|真机|浏览器))')
 _OPERATION_LIST_LINK = re.compile(
     r'^(?:\s|、|和|或|及|以及|并且?|与|跟|/|\b(?:and|or)\b)+'
     r'(?:(?:本机|桌面端|本地|线上|云端|服务|应用|生产环境|原子)\s*)*$', re.I,
@@ -130,6 +142,7 @@ def _clauses(text):
 
 
 def _heavy_evidence(text, *, completion=True):
+    text = _BUILD_VARIANT_PAIR.sub(_masked, text.replace('**', '').replace('__', '').replace('`', ''))
     if not _HEAVY_RE.search(text):
         return {}
     if not completion:
@@ -141,13 +154,21 @@ def _heavy_evidence(text, *, completion=True):
         }
     found = {}
     for clause in _clauses(_HEAVY_BENIGN.sub(_masked, text)):
-        cleaned = clause.replace('**', '').replace('__', '').replace('`', '')
         # Keep a shared success marker across enumerated targets, but isolate
         # a new sentence fragment such as “部署成功，浏览器实测尚未通过”.
         pending = []
         last_segment_completed = False
-        for segment in _INTENT_SPLIT.split(cleaned):
+        deploy_continuation = False
+        for segment in _INTENT_SPLIT.split(clause):
             segment = segment.strip()
+            if _DEPLOY_CONTINUATION.match(segment):
+                deploy_continuation = True
+                pending.clear()
+                last_segment_completed = False
+                continue
+            if deploy_continuation and not _EXPLICIT_EXECUTION.search(segment):
+                continue
+            deploy_continuation = False
             if _PLAN.search(segment) or _DISCUSSION_TARGET.search(segment) or _NOT_DONE.search(segment):
                 pending.clear()
                 last_segment_completed = False
@@ -193,7 +214,8 @@ def _heavy_evidence(text, *, completion=True):
 
 def detect_heavy_ops(text):
     """Return heavy operations explicitly reported as executed in this turn."""
-    return list(_heavy_evidence(text or ''))
+    body = worktree_guard.strip_worktree_deploy_handoff_tag(text or '')
+    return list(_heavy_evidence(worktree_guard.strip_worktree_merge_handoff_tag(body)))
 
 
 _SKIP_TERM = r'skip(?:ped|s)?|warnings?|告警|警告|跳过|跳测'
@@ -234,6 +256,10 @@ _BENIGN_NEGATIVE = re.compile(
     rf'|(?:{_BLOCKING_TERM})\s*(?:均|已|全部)+\s*(?:彻底)?(?:闭合|解决|清零|消除)'
     rf'|\b(?:{_SKIP_TERM})\s+0(?!\d)'
     r'|(?:无|没有)未完成(?=$|[/、，,。\s])'
+    r'|(?:(?:执行|运行|构建|编译|测试|单测|回归|检查|校验|验证|验收|请求|连接|调用|部署|安装|重启)\s*'
+    r'(?:失败|报错|异常|超时)|未完成|未通过)'
+    r'(?:\s*(?:或者|或|并且|且|以及|和)\s*[\u3400-\u9fff]{1,16}?)?\s*时'
+    r'(?=\s*(?:[，,]|会|将|则|就|应|需|可|自动|保留|清理|暂停|标记|提示|返回|重试|回滚))'
     r'|\bgate[_ ]?(?:mode|tier)\s*[:=]\s*[`"\x27]?skip[\x27"`]?|[`"\x27]?skip[\x27"`]?\s*(?:档位|档|模式)'
     r'|\b(?:skip\s+(?:tier|mode)|mode\s+[\x27"`]?skip)\b'
     r'|(?:遗留问题|阻塞项|阻断项|失败项|跳过项|告警)\s*(?:均|已|全部)*\s*(?:解决|清零|消除)'
@@ -248,12 +274,13 @@ _FAILURE = re.compile(
     rf'|\b(?:failed|failures?|errors?|timeouts){_COUNT_KEY}[1-9]\d*'
     r'|\btimeout[`"\x27]?\s*[:：]\s*[1-9]\d*'
     rf'|(?:失败|报错)(?:的)?{_CASE}\s*(?:[:：=]|[1-9]\d*)'
-    r'|(?:exit\s*(?:code|status)|returncode|退出码)\s*[:：=]?\s*-?[1-9]\d*'
+    r'|(?:exit\s*(?:code|status)|returncode|退出码)\s*[:：=]?\s*`*\s*-?[1-9]\d*'
     r'|\b(?:tests?|execution|build|report|command|verification|deploy(?:ment)?|install(?:ation)?)\s+'
     r'(?:(?:has|was|still)\s+)*(?:failed|blocked|errored|not pass(?:ed)?)\b'
     r'|\b(?:verdict|review)\s*[:：=]\s*(?:REVISE|FAIL|REJECT|REQUEST_CHANGES)\b'
-    r'|(?:[1-9]\d*\s*(?:项|个|条)?\s*)?(?:失败|报错)(?:\s*[:：]|$)'
-    r'|(?:测试|单测|回归|执行|构建|编译|运行|用例|检查|校验|验证|命令|脚本|部署|安装|升级|'
+    r'|(?<!\d)[1-9]\d*\s*(?:项|个|条)?\s*(?:失败|报错)'
+    r'|(?:失败|报错)\s*[:：]|^\s*(?:失败|报错)\s*$'
+    r'|(?:测试|单测|回归|执行|构建|编译|运行|用例|检查|校验|验证|验收|命令|脚本|部署|安装|升级|'
     r'发布|重启|请求|连接|调用|等待|步骤|流程|会话|已|仍|出现|发生|触发)\s*(?:仍|已)?\s*'
     r'(?:失败|报错|异常|超时|被阻塞|被阻断)'
     r'|超时(?:\s*[:：=]\s*[1-9]\d*|失败|中断|退出|阻塞|无响应|未返回)'
@@ -339,7 +366,8 @@ _VERIFY_PASS = re.compile(
     r'|(?<!\d)[1-9]\d*(?:,\d{3})*\s*(?:项|个|条|例)\s*通过(?=[，,、。；;\s]|$)'
     r'|(?:单测|单元测试|回归(?:用例|测试)?|定向测试|局部测试|编译|自检|用例|测试|语法检查|'
     r'类型检查|静态检查|校验|验证|lint|pytest|unittest|vitest|jest|go\s+test|cargo\s+test)'
-    r'[^，,\n。；;]{0,36}?(?<![未没不])(?<!没有)(?<!未能)(?:全部通过|均通过|已通过|通过|成功|\bOK\b|\bPASS(?:ED)?\b)'
+    r'[^，,\n。；;]{0,36}?(?<![未没不])(?<!没有)(?<!未能)'
+    r'(?:全过(?!\s*(?:后|时|才|就))|全部通过|均通过|已通过|通过|成功|\bOK\b|\bPASS(?:ED)?\b)'
     r'|(?<![未没不])(?:全部通过|均通过|已通过|通过)\s*(?:全部|所有|\d+\s*(?:个|条|项))?\s*'
     r'(?:单测|单元测试|回归(?:用例|测试)?|定向测试|测试|用例|检查|校验)'
     r'|^\s*(?:ok\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\))|test result:\s*ok)\b',
@@ -421,11 +449,12 @@ _RECOVERY = re.compile(
 _EXPLICIT_RETRY = re.compile(
     r'(?:修复|解决)(?:后|并)[^。；;\n]{0,16}?(?:重跑|复跑|重试|重新(?:运行|执行|验证))|'
     r'(?:重跑|复跑|重试|重新(?:运行|执行|验证))(?:同一|相同|原验证|原命令|原用例)|'
+    r'(?:完整|全量|定向)\s*[\u3400-\u9fff]{0,8}?\s*(?:重跑|复跑)|'
     r'\b(?:reran|retried)\s+(?:the\s+)?same\b', re.I,
 )
 _STATUS_TAG = re.compile(
-    r'''<tower-step-status\b(?:"[^"]*"|'[^']*'|[^'"<>])*>\s*(failed|blocked)\s*</tower-step-status\s*>''',
-    re.I,
+    r'''<tower-step-status\b(?:"[^"]*"|'[^']*'|[^'"<>])*>(.*?)</tower-step-status\s*>''',
+    re.I | re.S,
 )
 _VERDICT_TAG = re.compile(r'<tower-verdict\b[^>]*\bstatus\s*=\s*["\x27]?(REVISE|FAIL|REJECT)\b', re.I)
 _ADVERSE_STATUS = {'failed', 'fail', 'error', 'revise', 'reject', 'blocked', 'request_changes'}
@@ -542,7 +571,11 @@ def _scan_receipt(row):
     reply = row['reply']
     failures = [_excerpt(text) for text in row['metadata_failures']]
     # Scan complete tags before splitting prose on punctuation inside attributes.
-    failures.extend(_excerpt(match.group(), limit=160) for match in _STATUS_TAG.finditer(reply))
+    adverse_tags = [
+        _excerpt(match.group(), limit=160) for match in _STATUS_TAG.finditer(reply)
+        if match[1].strip().lower() in {'failed', 'blocked'}
+    ]
+    failures.extend(adverse_tags)
     reply = _STATUS_TAG.sub('\n', reply)
     clause_warnings, commands, scope, passing = [], [], [], []
     ran_tests_count = None
@@ -610,8 +643,9 @@ def _scan_receipt(row):
         exit_zero = _EXIT_ZERO.search(reply)
         if exit_zero and any(_VERIFICATION_COMMAND.search(command) for command in commands):
             passing.append(exit_zero.group())
-    zero_failure = _ZERO_FAILURE.search(reply)
-    if zero_failure and _RECOVERY.search(reply[:zero_failure.start()]):
+    normalized_reply = _MARKDOWN_BOLD.sub('', reply)
+    zero_failure = _ZERO_FAILURE.search(normalized_reply)
+    if zero_failure and _RECOVERY.search(normalized_reply[:zero_failure.start()]):
         passing.append(zero_failure.group())
     passing = _dedupe(passing) if row['kind'] not in {'review', 'research', 'plan'} else []
     has_blocking_or_no_pass = bool(
@@ -629,15 +663,21 @@ def _scan_receipt(row):
     review = (_REVIEW_PASS.search(reply) or _REVIEW_PASS_END.search(reply)) if row['independent'] else None
     review_pass = row['independent'] and (row['review_pass'] or bool(review)) and not failures and not warnings
     heavy = {} if row['kind'] in {'review', 'research', 'plan'} or row['metadata_failures'] else _heavy_evidence(reply)
-    retry = _EXPLICIT_RETRY.search(reply)
-    retry_tail = reply[retry.end():] if retry else ''
+    retry = _EXPLICIT_RETRY.search(normalized_reply)
+    retry_tail = normalized_reply[retry.end():] if retry else ''
+    retry_results = '\n'.join(
+        clause for clause in _clauses(retry_tail.lstrip(' ，,：:'))
+        if not _PLAN.search(clause)
+    )
     recovered_in_receipt = (
-        bool(failures) and bool(retry_tail) and passing and not warnings
-        and not row['metadata_failures'] and not row['independent']
-        and not any(_FAILURE.search(_BENIGN_NEGATIVE.sub(' ', clause)) for clause in _clauses(retry_tail))
-        and bool(_VERIFY_PASS.search(retry_tail) or _VERIFY_RESULT.search(retry_tail) or _ZERO_FAILURE.search(retry_tail))
+        bool(failures) and bool(retry_tail) and passing and not narrow_warnings
+        and not adverse_tags and not row['metadata_failures'] and not row['independent']
+        and not _VERDICT_TAG.search(retry_tail)
+        and not any(_FAILURE.search(_BENIGN_NEGATIVE.sub(_masked, clause)) for clause in _clauses(retry_tail))
+        and bool(_VERIFY_PASS.search(retry_results) or _VERIFY_RESULT.search(retry_results) or _ZERO_FAILURE.search(retry_results))
     )
     row.update(
+        reply=reply,
         failures=_dedupe(failures),
         unresolved_failures=[] if recovered_in_receipt else _dedupe(failures),
         warnings=_dedupe(warnings),

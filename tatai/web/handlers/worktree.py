@@ -2474,6 +2474,67 @@ def _read_agent_deploy_handoff(board, sid, record):
     return {key: decision[key] for key in ('rejected_reason', 'warning')}
 
 
+def _has_explicit_deploy_intent(deferred, turn_at):
+    return bool(deferred.get('requested') and deferred.get('source') in {'user_prompt', 'manual_merge_deploy'}
+                and deferred.get('turn_at') == turn_at)
+
+
+def is_authorized_deploy_continue_handoff(board, sid, draft_text, *, checkout=None, cwd=None) -> bool:
+    """Check whether the draft can hand off to deployment and resume afterward."""
+    try:
+        if checkout is None:
+            checkout = bound_worktree(board, sid)
+        if not checkout or not checkout['managed_by_tower'] or checkout.get('host') == 'trae':
+            return False
+        path = Path(checkout['worktree_path']).resolve()
+        if path == Path(checkout['repo_root']).resolve() or (cwd is not None and not Path(cwd).resolve().is_relative_to(path)):
+            return False
+        meta = checkout.get('meta') or {}
+        turn_at = meta.get('auto_merge_armed_at')
+        if (meta.get('auto_merge_armed') is not True or not turn_at
+                or meta.get('auto_merge_internal') or meta.get('deploy_declined')):
+            return False
+        decision = worktree_guard.parse_worktree_delivery_decision(draft_text)
+        if (decision['action'] != 'deploy' or decision['continue_after_deploy'] is not True
+                or decision['rejected_reason']):
+            return False
+        store = worktree_store(board)
+        if not _auto_merge_enabled(board, checkout, store=store):
+            return False
+        enabled = _auto_deploy_enabled(board, checkout, store=store)
+        explicit = _has_explicit_deploy_intent(_effective_deferred_deploy(meta), turn_at)
+        if not enabled and not explicit:
+            return False
+        if not explicit:
+            job = store.get_integration_job_by_turn(checkout['session_id'], _integration_turn_key(checkout))
+            auto = meta.get('auto_merge') or {}
+            previous_target = auto.get('target_branch') if auto.get('state') == 'queued' and not auto.get('job_id') else None
+            target = job['target_branch'] if job else previous_target or meta.get('default_target_branch') or checkout.get('base_ref')
+            inspection = worktree.inspect_no_changes(checkout, target_branch=target, store=store)
+            if (inspection or {}).get('no_changes'):
+                return False
+            if inspection is None:
+                # The fast path also returns None for unreadable Git state.
+                # Confirm the checkout and refs without a merge preview.
+                if (checkout.get('status') not in worktree.AUTO_MERGE_STATUSES
+                        or not worktree._valid_managed_checkout(checkout, worktree._worktrees_root(None, store))
+                        or worktree._operation_in_progress(str(path))):
+                    return False
+                root = checkout['repo_root']
+                branch = worktree._local_branch(root, target or worktree._branch(root))
+                if not branch or branch == checkout['branch_name']:
+                    return False
+                head = worktree._commit(str(path), 'HEAD')
+                target_commit = worktree._commit(root, worktree._local_ref(branch))
+                return bool(worktree.dirty_files(str(path))) or not worktree._already_merged(
+                    root, branch, head, target_commit, meta,
+                )
+        return True
+    except Exception:
+        _LOG.warning('Unable to verify deployment continuation for %s', sid, exc_info=True)
+        return False
+
+
 def _record_agent_deploy_handoff(board, sid, store, record, result, *, parsed=None):
     meta = record['meta']
     if not meta.get('auto_merge_armed_at'):
@@ -2494,8 +2555,7 @@ def _record_agent_deploy_handoff(board, sid, store, record, result, *, parsed=No
         deferred = _effective_deferred_deploy(current_meta)
         turn_at = meta['auto_merge_armed_at']
         enabled = _auto_deploy_enabled(board, current, store=store)
-        explicit = (deferred.get('requested') and deferred.get('source') in {'user_prompt', 'manual_merge_deploy'}
-                    and deferred.get('turn_at') == turn_at)
+        explicit = _has_explicit_deploy_intent(deferred, turn_at)
         if summary and not enabled and not explicit:
             parsed = {'rejected_reason': 'auto_deploy_disabled'}
             summary, warning = None, _SKIPPED_DEPLOY_HANDOFF_WARNINGS['auto_deploy_disabled']

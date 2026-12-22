@@ -3481,6 +3481,26 @@ _QUERY_CLAUSE_SPLIT_RE = re.compile(r'[，,]+|(?<=：)\s*|(?<=:)(?=\s|$)')
 _FEASIBILITY_ASK_START_RE = re.compile(
     r'^(?:能否|能不能|可不可以|是否可以|是否能|行不行|好不好|值不值得|有没有必要|有没有办法|有没有可能|咋)'
 )
+_CONSULTATION_CLAUSE_RE = re.compile(
+    r'能不能|能否|可否|可不可以|是否(?:能|可以|有可能)|有没有可能'
+    r'|聊(?:一下|下一个话题|下|聊)'
+)
+_FEASIBILITY_RESEARCH_RE = re.compile(
+    r'^(?:(?:你们?|请|帮我|麻烦|先|做(?:一下|下|个)?)\s*)*'
+    r'(?:可行性调研|调研[^\n，,。；;]*?可行性)'
+)
+_FEASIBILITY_RESEARCH_EXEC_RE = re.compile(
+    rf'{_EXEC_CONNECTOR}\s*(?:(?:请|直接|马上|立刻)\s*)*'
+    r'(?:实现|修改|改代码|修复|部署|上线|发布|安装|落地|执行|重构)'
+)
+_CONSULTATION_EXEC_SWITCH_RE = re.compile(
+    rf'{_EXEC_CONNECTOR}\s*(?:直接|马上|立刻|请|帮我|给我)\s*'
+    r'(?:实现|修改|改(?:成|代码)|修复|部署|上线|发布|安装|落地|执行|重构)'
+)
+_PROGRESS_QUERY_RE = re.compile(
+    r'^(?:最新|目前|当前|现在的?|任务的?)*\s*(?:进展|进度|状态)'
+    r'\s*(?:如何|怎么样|咋样)(?:了|呢)?[？?！! ]*$'
+)
 _INVENTORY_QUERY_RE = re.compile(
     r'(?:都|还|究竟|到底)?(?:有|落地了|完成了|做了|改了|修好了|覆盖了|实现了)?\s*'
     r'(?:哪些|几个|多少|啥|什么)(?:工作|问题|功能|地方|模块|文件|改动|任务|项|内容|部分)?'
@@ -3554,6 +3574,7 @@ def _is_question_clause(line):
     return bool(
         _QUERY_START_RE.match(line)
         or _FEASIBILITY_ASK_START_RE.match(line)
+        or _PROGRESS_QUERY_RE.fullmatch(line)
         or line.endswith(('？', '?'))
         or _QUERY_END_RE.search(clause)
         or _CHOICE_OR_HOWTO_END_RE.search(clause)
@@ -3597,8 +3618,21 @@ def _is_polite_imperative_question(clause):
     )
 
 
+def _is_consultation_clause(clause):
+    return bool(
+        (_CONSULTATION_CLAUSE_RE.search(clause) and not _CONSULTATION_EXEC_SWITCH_RE.search(clause))
+        or (_FEASIBILITY_RESEARCH_RE.match(clause) and not _FEASIBILITY_RESEARCH_EXEC_RE.search(clause))
+    )
+
+
+_DIRECT_TASK_CLAUSE_RE = re.compile(
+    r'^(?:(?:请|帮我|麻烦|你们?|直接)\s*)*'
+    r'(?:实现(?:一个)?(?:本地)?原型|排查(?:并)?(?:解决|修复)|闭环完成|按第一性原理(?:分\s*[0-9一二三四五六七八九十]+\s*步)?根治)'
+)
+
+
 def _is_imperative_execution_clause(clause, *, sentence_is_feasibility=False, sentence=''):
-    if not clause:
+    if not clause or _is_consultation_clause(clause):
         return False
     if _PLANNING_DEFER_CLAUSE_RE.match(clause) or _DEFER_CODING_RE.search(clause):
         if re.match(r'^(?:如果|假设|假如)', clause) and _HYPOTHETICAL_EXEC_OVERRIDE_RE.search(clause):
@@ -3623,14 +3657,18 @@ def _is_imperative_execution_clause(clause, *, sentence_is_feasibility=False, se
     is_question = sentence_is_feasibility or (_is_question_clause(clause) and stem is None)
     if is_question and not _is_polite_imperative_question(clause):
         if not (
-            _IMPERATIVE_ACTION_CLAUSE_RE.match(clause)
-            and (query_action or planning_action)
+            (_IMPERATIVE_ACTION_CLAUSE_RE.match(clause) and (query_action or planning_action))
+            or _CONSULTATION_EXEC_SWITCH_RE.search(clause)
         ):
             return False
     return bool(
         (query_action and not (_FEASIBILITY_ASK_START_RE.match(clause) and not re.search(r'帮我|麻烦|请', clause)))
         or planning_action
         or _BARE_IMPERATIVE_EXEC_RE.search(action_clause)
+        or _DIRECT_TASK_CLAUSE_RE.match(action_clause)
+        or _EVERYDAY_EXEC_MANDATE_RE.search(action_clause)
+        or _CONSULTATION_EXEC_SWITCH_RE.search(action_clause)
+        or (_FEASIBILITY_RESEARCH_RE.match(action_clause) and _FEASIBILITY_RESEARCH_EXEC_RE.search(action_clause))
     )
 
 
@@ -3754,7 +3792,8 @@ def is_planning_or_discussion_prompt(text):
         return True
     for sentence in _split_query_sentences(text):
         for clause in _split_query_clauses(sentence):
-            if _DESIGN_REVIEW_CLAUSE_RE.search(clause) or _ARCHITECTURE_DISCUSSION_RE.search(clause):
+            if (_DESIGN_REVIEW_CLAUSE_RE.search(clause) or _ARCHITECTURE_DISCUSSION_RE.search(clause)
+                    or _is_consultation_clause(clause)):
                 return True
     return bool(_PLANNING_VERB_RE.search(text) and _PLANNING_NOUN_RE.search(text))
 
@@ -3934,7 +3973,7 @@ def has_execution_mandate(text):
             _FEASIBILITY_ASK_START_RE.match(sentence) and not re.search(r'帮我|麻烦|请', sentence)
         )
         for clause in _split_query_clauses(sentence):
-            if _PLAN_RECHECK_RE.search(clause):
+            if _PLAN_RECHECK_RE.search(clause) or _is_consultation_clause(clause):
                 continue
             if _ORAL_PARTICLE_END_RE.search(clause):
                 if _oral_imperative_stem(clause) and _is_imperative_execution_clause(
@@ -3953,7 +3992,9 @@ def has_execution_mandate(text):
                 _is_question_clause(clause) or re.search(r'之?后.*才', sentence or clause)
             ):
                 continue
-            if (sentence_is_feasibility or _is_question_clause(clause)) and not _is_polite_imperative_question(clause):
+            if ((sentence_is_feasibility or _is_question_clause(clause))
+                    and not _is_polite_imperative_question(clause)
+                    and not _CONSULTATION_EXEC_SWITCH_RE.search(clause)):
                 continue
             if _DIAGNOSTIC_LOOK_CLAUSE_RE.match(clause) and not _DIAGNOSTIC_LOOK_INLINE_EXEC_RE.search(clause):
                 continue
@@ -5685,17 +5726,20 @@ def recover_worker_from_transcript_file(
 
 
 _ASYNC_WATCH_CONTEXT_RE = re.compile(
-    r'^[ \t]*<tower-async-watch-(status|paused)>\s*.*?^</tower-async-watch-\1>[ \t]*',
-    re.MULTILINE | re.DOTALL,
+    r'<tower-async-watch-(status|paused)\b[^>]*>.*?</tower-async-watch-\1\s*>',
+    re.DOTALL,
 )
 
 
 def strip_async_watch_context(text, *, keep_paused=False):
     if not isinstance(text, str):
         return text
-    return _ASYNC_WATCH_CONTEXT_RE.sub(
+    cleaned = _ASYNC_WATCH_CONTEXT_RE.sub(
         lambda match: match[0] if keep_paused and match[1] == 'paused' else '', text,
-    ).rstrip()
+    )
+    tail_kind = 'status' if keep_paused else '(?:status|paused)'
+    return re.sub(r'<tower-async-watch-' + tail_kind + r'\b.*$', '', cleaned,
+                  flags=re.DOTALL).rstrip()
 
 
 def strip_team_envelopes(text):

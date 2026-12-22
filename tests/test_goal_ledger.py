@@ -497,6 +497,94 @@ class GoalLedgerTests(unittest.TestCase):
         ledger.archive_epoch(self.sid)
         self.assertFalse(self.view()['items'])
 
+    def test_records_clean_user_words_in_sqlite_and_raw_index(self):
+        original = '修复登录超时'
+        for attachment in (
+            '<tower-async-watch-status>机器快照</tower-async-watch-status>',
+            '<tower-async-watch-status>截断快照',
+            '<tower-async-watch-paused>暂停快照',
+        ):
+            self.assertTrue(self.record(f'{original}\n{attachment}')['substantive'])
+            self.assertFalse(self.record(attachment)['substantive'])
+        state = self.view()
+        self.assertEqual([row['text'] for row in state['pending_messages']], [original] * 3)
+        self.assertNotIn('tower-async-watch', Path(state['raw_index_path']).read_text())
+        with closing(sqlite3.connect(self.root / 'goal-ledger.sqlite3')) as conn:
+            self.assertEqual(conn.execute('SELECT text FROM goal_raw_messages ORDER BY seq').fetchall(),
+                             [(original,), ('',)] * 3)
+
+    def _seed_legacy_goals(self):
+        payload = '{"external_ids":["job"],"artifact_paths":["result"]}'
+        items = [
+            ('trigger', '查询外部作业', 'system', 1),
+            ('meta', '归档测试结果', 'system', 2),
+            ('json', payload, 'system', 0),
+            ('business', '验收登录流程', 'system', 0),
+            ('manual', payload, 'user', 1),
+            ('manual-legacy', payload, 'user', 1),
+        ]
+        database = self.root / 'teams.sqlite3'
+        with closing(sqlite3.connect(database)) as conn, conn:
+            conn.execute('''CREATE TABLE team_acceptance_items(
+                id INTEGER PRIMARY KEY, root_session_id TEXT, item_key TEXT, text TEXT,
+                status TEXT, source TEXT, updated_by TEXT, origin_turn_seq INTEGER)''')
+            conn.execute('''CREATE TABLE team_ledger(
+                seq INTEGER PRIMARY KEY, root_session_id TEXT, entry_kind TEXT, text TEXT, meta_json TEXT)''')
+            conn.executemany('INSERT INTO team_ledger VALUES (?, ?, ?, ?, ?)', [
+                (1, self.sid, 'system_trigger', '旧系统回合', '{}'),
+                (2, self.sid, 'user', '旧守望回合', '{"request_id":"schedule_srun_1"}'),
+            ])
+            conn.executemany(
+                """INSERT INTO team_acceptance_items VALUES (NULL, ?, ?, ?, 'passed', 'user', ?, ?)""",
+                [(self.sid, *item) for item in items],
+            )
+        return database, items
+
+    def test_fresh_migration_filters_system_goals_and_only_locks_manual_goals(self):
+        legacy, _ = self._seed_legacy_goals()
+        before = legacy.read_bytes()
+        self.assertEqual(
+            [(item['item_key'], item['source'], item['status']) for item in self.view()['items']],
+            [('business', 'legacy', 'passed'), ('manual', 'user', 'passed'), ('manual-legacy', 'user', 'passed')],
+        )
+        self.assertEqual(legacy.read_bytes(), before)
+
+    def test_repairs_legacy_items_once_and_preserves_human_rows(self):
+        legacy, items = self._seed_legacy_goals()
+        before = legacy.read_bytes()
+        db = self.root / 'goal-ledger.sqlite3'
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.executescript(ledger._SCHEMA)
+            conn.execute('INSERT INTO goal_sessions(session_id, ledger_version, card_version) VALUES (?, 5, 8)',
+                         (self.sid,))
+            conn.executemany(
+                """INSERT INTO goal_items(session_id, item_key, text, updated_by, source, origin_raw_seq,
+                                           kind, status, evidence, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 'north_star', 'passed', '旧验收证据', 1, 2)""",
+                [(self.sid, key, text, 'system' if key == 'manual-legacy' else editor, 'user', 0)
+                 for key, text, editor, _ in items]
+                + [(self.sid, 'orphan-payload', '<tower-async-watch-status>快照', 'system', 'legacy', 0),
+                   (self.sid, 'manual-local', '<tower-schedule-run>人工记录', 'user', 'user', 0),
+                   (self.sid, 'newer', '<tower-schedule-run>新来源', 'system', 'user', 9),
+                   (self.sid, 'unknown', '无法溯源的业务目标', 'system', 'user', 0)],
+            )
+            conn.row_factory = sqlite3.Row
+            old_items = {row['item_key']: dict(row) for row in conn.execute('SELECT * FROM goal_items')}
+        state = self.view()
+        self.assertEqual(state['ledger_version'], 6)
+        kept = {row['item_key']: row for row in state['items']}
+        self.assertEqual(set(kept), {'business', 'manual', 'manual-legacy', 'manual-local', 'newer', 'unknown'})
+        for key in kept:
+            expected = old_items[key]
+            if key == 'business':
+                expected = dict(expected, source='legacy')
+            self.assertEqual(kept[key], expected)
+        self.assertEqual(self.view(), state)
+        with closing(sqlite3.connect(db)) as conn:
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 1)
+            self.assertEqual(conn.execute('SELECT card_version FROM goal_sessions').fetchone()[0], 9)
+        self.assertEqual(legacy.read_bytes(), before)
+
     def test_company_channel_failure_never_executes_personal_model(self):
         self.record('公司会话中的用户原话')
         cfg = {'channel_policy': {'mode': 'company_only'}}

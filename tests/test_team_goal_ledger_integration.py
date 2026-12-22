@@ -99,6 +99,7 @@ class TeamGoalLedgerIntegrationTests(unittest.TestCase):
 
     def test_human_turn_records_original_without_extracting_keywords_or_assistant_tags(self):
         original = '我们以前要求必须做全链路真机验收，这次请先解释原因'
+        watch = '<tower-async-watch-status>\n守望内部状态\n</tower-async-watch-status>'
         self.assertEqual(teams.extract_user_acceptance_items(original), [])
         previous_reply = '上一轮解释了两个不同的入口。'
         teams.append_ledger_entry(self.sid, 'role_reply', previous_reply, role_id=self.coord['id'])
@@ -110,13 +111,14 @@ class TeamGoalLedgerIntegrationTests(unittest.TestCase):
              patch.object(team_orchestrator, 'persist_observed'), \
              patch.object(goal_ledger, 'schedule_distill') as schedule:
             team_orchestrator.start_team_turn(
-                self.board, self.sid, prompt=original, request_id='human-1',
+                self.board, self.sid, prompt=f'{original}\n\n{watch}', request_id='human-1',
                 worker_executor=lambda *_: (
                     '旧规则的原因如下。<tower-acceptance><item>这个标签不能立项</item></tower-acceptance>',
                     None,
                 ),
             )
         self.assertIsNone(self.board.followups[self.sid]['error'])
+        self.assertEqual(teams.get_team_session(self.sid)['state']['last_user_prompt'], original)
         schedule.assert_called_once()
         self.assertEqual(schedule.call_args.kwargs['cwd'], str(self.repo))
         view = goal_ledger.get_session_ledger(self.sid)
@@ -141,13 +143,13 @@ class TeamGoalLedgerIntegrationTests(unittest.TestCase):
         message, = goal_ledger.get_session_ledger(self.sid)['pending_messages']
         self.assertEqual((message['request_id'], message['text']), ('during-1', prompt))
 
-    def audit(self, draft, *, turn_seq=None, prompt='请核对并完成统一目标卡的全部验收', **options):
+    def audit(self, draft, *, turn_seq=None, prompt='请核对并完成统一目标卡的全部验收', result_meta=None, **options):
         self.cfg['final_gate']['enabled'] = True
         if turn_seq is None:
             turn_seq = teams.append_ledger_entry(self.sid, 'user', prompt)
         return team_orchestrator._audit_closing_reply(
             self.board, self.sid, self.cfg, self.coord,
-            {'clean_reply': draft, 'changed_files': [], 'reply_meta': {'host': self.coord['host']}},
+            {'clean_reply': draft, 'changed_files': [], 'reply_meta': {'host': self.coord['host']}, **(result_meta or {})},
             self.cfg['final_gate'], str(self.repo), user_goal=prompt, turn_user_text=prompt,
             turn_start_seq=turn_seq, initial_workspace={}, round_number=1, stop_event=None,
             **options,
@@ -189,6 +191,14 @@ class TeamGoalLedgerIntegrationTests(unittest.TestCase):
         )
         target.write_text('mode = 2\n')
         turn = teams.append_ledger_entry(self.sid, 'user', '请完整验收并结案')
+        diagnosis = teams.append_ledger_entry(
+            self.sid, 'role_reply', '只读诊断：旧版把设备号截断，导致缓存键冲突。',
+            role_id='2-1', meta={'action_mode': 'research', 'permission_mode': 'read_only'},
+        )
+        old_test = teams.append_ledger_entry(
+            self.sid, 'role_reply', '运行测试，1/1 通过，退出码 0。',
+            role_id='2-1', meta={'action_mode': 'ops'},
+        )
         seq = teams.append_ledger_entry(
             self.sid, 'role_reply', '运行双设备一致性用例，2/2 通过，退出码 0。',
             role_id='2-1', meta={'permission_mode': 'write', 'changed_files': ['engine.py']},
@@ -201,10 +211,121 @@ class TeamGoalLedgerIntegrationTests(unittest.TestCase):
         payload = json.loads(model.call_args.args[2].split('\n\n')[-1])
         self.assertEqual(payload['goal_ledger']['north_stars'][0]['status'], 'stale')
         self.assertEqual(payload['receipts'][0]['seq'], seq)
+        self.assertEqual([row['seq'] for row in payload['earlier_turn_readonly_receipts']], [diagnosis])
+        self.assertNotIn(old_test, [row['seq'] for row in payload['receipts']])
         updated, = teams.list_acceptance_items(self.sid)
         self.assertEqual((updated['status'], updated['verified_seq']), ('passed', seq))
         self.assertNotEqual(updated['verified_tree_sha'], clean_tree)
         self.assertEqual(updated['verified_tree_sha'], payload['goal_ledger']['current_tree_sha'])
+
+    def test_deploy_continue_guards_cross_turn_qa_failure_despite_clean_reviews(self):
+        from tatai.web.handlers import worktree
+
+        self.enable_gate()
+        goal_ledger.add_item(self.sid, 'north_star', '上线并验证全部设备', item_key='release')
+        checkout = {
+            'managed_by_tower': True, 'host': 'antigravity', 'worktree_path': str(self.repo),
+            'repo_root': str(self.repo.parent / 'main'), 'branch_name': 'topic', 'meta': {
+                'auto_merge_armed': True, 'auto_merge_armed_at': 123, 'auto_merge_on_complete': True,
+                'auto_deploy_after_merge': False, 'deferred_deploy': {
+                    'requested': True, 'turn_at': 123, 'source': 'user_prompt',
+                },
+            },
+        }
+        self.enterContext(patch.object(worktree, 'bound_worktree', return_value=checkout))
+        failure = teams.append_ledger_entry(
+            self.sid, 'role_reply', '专项验证退出码 1。\n<tower-step-status>failed</tower-step-status>',
+            role_id='qa', meta={'action_mode': 'ops', 'step_status': 'failed'},
+        )
+        for reviewer in ('2-2', '1-2'):
+            teams.append_ledger_entry(
+                self.sid, 'role_reply', '代码审查 PASS。', role_id=reviewer,
+                meta={'action_mode': 'review', 'permission_mode': 'read_only', 'verdict': 'PASS'},
+            )
+        model = self.gate_model(self.passing(), self.passing())
+        prompt = '推进上线。 <tower-async-watch-status>内部状态'
+        draft = '隔离区交接，部署后继续验证。\n<tower-deploy-after-merge continue="true">部署并续验</tower-deploy-after-merge>'
+        audit = self.audit(draft, prompt=prompt)
+        self.assertEqual(
+            (audit['gate_tier'], audit['tier_reason'], audit['gate_verdict']),
+            ('light', 'worktree_deploy_continue_guard', 'REJECT'),
+        )
+        guidance, encoded = model.call_args.args[2].split('\n\n', 1)
+        payload = json.loads(encoded)
+        self.assertIn(failure, [row['seq'] for row in payload['receipts']])
+        self.assertNotIn('active_goal_ledger', payload)
+        self.assertIn('严禁因尚未部署', guidance)
+        self.assertEqual(audit['target_goal_snippet'], '推进上线。')
+
+        turn = teams.append_ledger_entry(self.sid, 'user', '修复并继续上线')
+        teams.append_ledger_entry(
+            self.sid, 'role_reply', '代码已修复。', role_id='2-1',
+            meta={'action_mode': 'code', 'changed_files': ['engine.py']},
+        )
+        teams.append_ledger_entry(
+            self.sid, 'role_reply', 'git 状态采集结束，退出码 0。', role_id='2-2',
+            meta={'action_mode': 'research', 'permission_mode': 'read_only'},
+        )
+        audit = self.audit(draft, turn_seq=turn)
+        self.assertEqual((audit['tier_reason'], audit['gate_verdict']), ('worktree_deploy_continue_guard', 'REJECT'))
+        self.assertIn('最新代码缺少通过的隔离验证', audit['hard_issues'][0]['reason'])
+
+        turn = teams.append_ledger_entry(self.sid, 'user', '修复后继续上线')
+        teams.append_ledger_entry(
+            self.sid, 'role_reply', '134 项，32.010 秒，OK', role_id='qa',
+            meta={'action_mode': 'ops', 'changed_files': ['engine.py']},
+        )
+        reply_meta = {'host': self.coord['host']}
+        planned_draft = draft.replace('部署后继续验证。', '部署完成自动唤醒后继续真机验收。')
+        self.assertIsNone(self.audit(planned_draft, turn_seq=turn, result_meta={'reply_meta': reply_meta}))
+        self.assertEqual(reply_meta['final_gate_skip_reason'], 'worktree_deploy_continue_verified')
+        self.assertEqual(model.call_count, 2)
+
+    def test_passing_verification_recognizes_chinese_receipt_formats(self):
+        for receipt in (
+            '134 项，32.010 秒，OK', '308 项，17.404 秒，OK', '两条定向命令均退出 0',
+            '脚本退出码 **0**', '脚本退出码 `0`', '__差异检查通过__', '专项验收通过', '门禁全绿',
+        ):
+            with self.subTest(receipt=receipt):
+                self.assertTrue(team_orchestrator._receipts_have_passing_verification([{'text': receipt}]))
+        for receipt in (
+            '补了验收项，稍后执行', '预计脚本退出码 **0**', '专项验收未通过',
+            '134 项，32.010 秒，FAILED', '134 项，32.010 秒，OK；专项验收失败',
+        ):
+            with self.subTest(receipt=receipt):
+                self.assertFalse(team_orchestrator._receipts_have_passing_verification([{'text': receipt}]))
+
+    def test_commit_only_closeout_keeps_receipts_for_verified_tree(self):
+        self.enable_gate()
+        cwd = str(self.repo)
+        self.git('init')
+        target = self.repo / 'sync.py'
+        target.write_text('version = 1\n')
+        self.git('add', 'sync.py')
+        self.git('-c', 'user.name=Tower Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'baseline')
+        head = team_orchestrator._git_head_sha(cwd)
+        target.write_text('version = 2\n')
+        teams.update_team_state(
+            self.sid, last_verified_snapshot=team_orchestrator._capture_verified_repo_snapshot(cwd),
+        )
+        goal_ledger.add_item(self.sid, 'north_star', '两台设备状态一致', item_key='sync')
+        turn = teams.append_ledger_entry(self.sid, 'user', '提交验证过的版本并结案')
+        verified = teams.append_ledger_entry(
+            self.sid, 'role_reply', '隔离验证 2/2 通过，退出码 0。',
+            role_id='qa', meta={'action_mode': 'ops'},
+        )
+        self.git('add', 'sync.py')
+        self.git('-c', 'user.name=Tower Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'verified')
+        model = self.gate_model(self.passing({
+            'item_key': 'sync', 'status': 'passed', 'evidence': f'回执 #{verified} 隔离验证 2/2 通过',
+        }))
+        audit = self.audit('总目标已全部完成。', turn_seq=turn, turn_start_head=head, result_meta={
+            'commit_deltas': [{'sha': team_orchestrator._git_head_sha(cwd), 'files': []}],
+        })
+        self.assertEqual((audit['gate_tier'], audit['gate_verdict']), ('full', 'PASS'))
+        payload = json.loads(model.call_args.args[2].split('\n\n')[-1])
+        self.assertTrue(payload['prior_verified_tree_snapshot']['commit_only_closeout'])
+        self.assertEqual([row['seq'] for row in payload['receipts']], [verified])
 
     def test_full_closeout_recovers_direct_role_receipt_after_the_latest_write(self):
         self.enable_gate()

@@ -5,6 +5,75 @@ from tatai.core import final_gate_evidence as evidence
 
 
 class ReceiptSignalsTests(unittest.TestCase):
+    def test_error_handling_descriptions_preserve_verification(self):
+        for description in (
+            '保留重复键冲突等原有报错', '超限明确报错', '异常报告明确标为失败',
+            '编译失败或草案驳回时会清理', '公司渠道执行失败时，暂停提示会保留原因',
+            '评论仅分页未完成且已有覆盖时标记部分成功',
+            '验证未通过时会回滚',
+        ):
+            with self.subTest(description=description):
+                signals = evidence.extract_receipt_signals([{
+                    'role': 'qa', 'reply': f'{description}。39 项定向回归全过',
+                }])
+                self.assertFalse(signals['has_failure_signal'])
+                self.assertTrue(signals['has_passing_verification'])
+
+    def test_status_tag_body_and_progress_have_separate_meaning(self):
+        for status in ('waiting', 'ok', 'unknown'):
+            with self.subTest(status=status):
+                signals = evidence.extract_receipt_signals([{
+                    'role': 'qa', 'reply': f'<tower-step-status progress="阶段 > 2 项失败。退出码 1">'
+                    f'{status}</tower-step-status>',
+                }])
+                self.assertFalse(signals['has_failure_signal'])
+                self.assertFalse(signals['has_passing_verification'])
+        for status in ('failed', 'blocked'):
+            with self.subTest(status=status):
+                signals = evidence.extract_receipt_signals([{
+                    'role': 'qa', 'reply': f'<tower-step-status progress="阶段进展">{status}</tower-step-status>'
+                    '\n全量复跑，39 项定向回归全过',
+                }])
+                self.assertTrue(signals['has_failure_signal'])
+
+    def test_real_failure_statements_preserve_blocking_signal(self):
+        for reply in (
+            '失败', '报错', '1 项失败，准备重试', '运行单测时请求失败', '单测失败：读取异常',
+            '回归超时，终态未返回', 'Shell 语法检查被宿主护栏拦截，尚未完成',
+            '双引擎完整复验尚未完成', '在合成自检中未通过根因判断',
+            '退出码 2。编译失败时会清理', '编译失败时，退出码 3',
+        ):
+            with self.subTest(reply=reply):
+                self.assertTrue(evidence.extract_receipt_signals([{'role': 'qa', 'reply': reply}])['has_failure_signal'])
+
+    def test_complete_retry_clears_failures_but_retains_warning(self):
+        for retry in ('完整复跑', '全量用例重跑', '定向回归复跑'):
+            with self.subTest(retry=retry):
+                signals = evidence.extract_receipt_signals([{
+                    'role': 'qa', 'reply': f'首轮运行单测时请求失败。**{retry}**，**0** 项失败，2 项跳过。',
+                }])
+                self.assertFalse(signals['has_failure_signal'])
+                self.assertTrue(signals['has_passing_verification'])
+                self.assertTrue(signals['has_skip_or_warning_signal'])
+                self.assertEqual({row['kind'] for row in signals['negative_excerpts']}, {'failure', 'skip_or_warning'})
+
+        for tail in (
+            '完整复跑时仅跑了单测，**0** 项失败。',
+            '完整复跑，38 项单测全过，退出码 **1**。',
+            '完整复跑，38 项单测全过，退出码 `1`。',
+            '完整复跑，预计 **0** 项失败。',
+            '完整复跑，38 项单测全过。<tower-verdict status="REVISE"/>',
+        ):
+            with self.subTest(tail=tail):
+                reply = f'首轮运行单测时请求失败。{tail}'
+                self.assertTrue(evidence.extract_receipt_signals([{'role': 'qa', 'reply': reply}])['has_failure_signal'])
+        for meta in ({'worker_error': '命令中断'}, {'step_status': 'failed'}, {'action_mode': 'review'}):
+            with self.subTest(meta=meta):
+                signals = evidence.extract_receipt_signals([{
+                    'role': 'qa', 'reply': '首轮单测失败。完整复跑，39 项定向回归全过。', 'meta': meta,
+                }])
+                self.assertTrue(signals['has_failure_signal'])
+
     def test_negative_skip_warning_and_scope_signals(self):
         for reply in (
             '42 passed, skipped=3', '2 warnings', 'warnings: 2', '告警 2 条，需跟进',
@@ -321,6 +390,27 @@ class ReceiptSignalsTests(unittest.TestCase):
 
 
 class HeavyOperationsTests(unittest.TestCase):
+    def test_build_variants_and_deploy_handoffs_are_not_completion_claims(self):
+        for text in (
+            'Debug 与 Release 各 96 项单测通过',
+            'Debug / `Release` 各 96 项单测通过',
+            'iOS **Release 单元测试**全部通过',
+            '部署完成自动唤醒后继续真机验收',
+            '部署完成后将自动真机验收',
+            '部署生效后完成浏览器实测',
+            '部署生效后，自动完成真机验收和浏览器实测',
+            '交接主干合回并完成线上部署',
+            '现在交接给主干完成线上部署',
+            '待主干部署完成后再做真机实测',
+            '隔离验证已完成。\n<tower-deploy-after-merge continue="true">完成线上部署并发布，服务重启成功</tower-deploy-after-merge>',
+            '隔离验证已完成。\n<tower-merge-to-main>合回并完成部署</tower-merge-to-main>',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(evidence.detect_heavy_ops(text), [])
+        self.assertEqual(evidence.detect_heavy_ops('部署生效后再实测。已发布新版。'), ['release'])
+        self.assertEqual(evidence.detect_heavy_ops('部署成功后再复验，当前已发布测试版。'), ['release'])
+        self.assertEqual(evidence.detect_heavy_ops('已部署生产，浏览器实测通过。'), ['deploy', 'browser_e2e'])
+
     def test_each_category_and_shared_results(self):
         text = (
             '已完成本机覆盖安装、覆盖升级和服务重启。云端部署成功，并发布新版。'

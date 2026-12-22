@@ -20,6 +20,65 @@ class FinalGateTests(unittest.TestCase):
     def setUp(self):
         self.cfg = teams.daily_dev_preset()
 
+    def test_deploy_continue_receipt_signals_preserve_completed_verification(self):
+        from tatai.core import team_orchestrator
+
+        for text in (
+            '公司渠道执行失败时，暂停提示会保留原因。39 项定向回归全过',
+            '首轮回归超时，终态未返回。完整复跑，39 项定向回归全过，**0** 项失败，2 项跳过。',
+        ):
+            with self.subTest(text=text):
+                entry = {'role_id': 'qa', 'text': text, 'meta': {'action_mode': 'ops'}}
+                self.assertFalse(team_orchestrator._receipts_have_unresolved_failure_signal(
+                    [entry], precise_receipts=True,
+                ))
+                self.assertTrue(team_orchestrator._receipts_have_passing_verification([entry]))
+        for text in (
+            '如果 39 项定向回归全过就继续',
+            '预计 39 项定向回归全过',
+            '39 项定向回归全过后再上线',
+            '39 项定向回归全过，最后一条命令退出码 1',
+            '<tower-step-status progress="39 项定向回归全过">waiting</tower-step-status>',
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(team_orchestrator._receipts_have_passing_verification([{'text': text}]))
+
+    def test_deploy_continue_routes_only_to_skip_or_pre_deploy_guard(self):
+        ctx = dict(
+            worktree_deploy_continue_verified=True, changed_files=['engine.py'],
+            has_passing_verification=True, claims_completion=True,
+            acceptance_items=[{'kind': 'north_star', 'status': 'pending'}],
+        )
+        self.assertEqual(final_gate.explain_gate_mode(self.cfg, ctx), ('skip', 'worktree_deploy_continue_verified'))
+        self.assertEqual(
+            final_gate.explain_gate_mode(self.cfg, dict(ctx, has_unbacked_heavy_claim=True)),
+            ('skip', 'worktree_deploy_continue_verified'),
+        )
+        for flags in (
+            {'has_failure_signal': True}, {'has_passing_verification': False},
+        ):
+            with self.subTest(flags=flags):
+                self.assertEqual(
+                    final_gate.explain_gate_mode(self.cfg, dict(ctx, **flags)),
+                    ('light', 'worktree_deploy_continue_guard'),
+                )
+        self.assertEqual(
+            final_gate.explain_gate_mode(self.cfg, dict(
+                ctx, worktree_deploy_continue_verified=False, has_unbacked_heavy_claim=True,
+            )),
+            ('full', 'north_star_closeout'),
+        )
+
+    def test_passed_goals_stay_light_unless_explicitly_reverified(self):
+        ctx = dict(changed_files=['engine.py'], claims_completion=True, heavy_delivery=True,
+                   acceptance_items=[{'kind': 'north_star', 'status': 'passed'}])
+        self.assertEqual(final_gate.explain_gate_mode(self.cfg, ctx), ('light', 'task_delivery'))
+        for extra in ({'explicit_full_verification': True}, {'pending_goal_messages_count': 1}):
+            self.assertEqual(final_gate.explain_gate_mode(self.cfg, dict(ctx, **extra)), ('full', 'north_star_closeout'))
+        self.assertEqual(final_gate.classify_gate_mode(self.cfg, {
+            'pure_query': True, 'post_deploy_closeout': True, 'turn_user_prompt': '总结下任务进展',
+        }), 'skip')
+
     def test_deployment_receipt_title_recovers_original_gate_request(self):
         question = '这个是你复核验收过的嘛'
         for summary in ('Tower 发布终态回执 · 第 227 批 · settled', 'Tower 发布终态回执'):
@@ -96,6 +155,10 @@ class FinalGateTests(unittest.TestCase):
         with patch.object(worktree, 'bound_worktree', return_value=None), \
              patch.object(final_gate, 'resolve_gate_target', return_value=target), \
              patch.object(final_gate, 'evaluate', return_value=verdict) as evaluate:
+            teams.append_ledger_entry(
+                sid, 'role_reply', '回归已执行，2/2 通过。', role_id='2-1',
+                meta={'permission_mode': 'standard', 'action_mode': 'ops'},
+            )
             audit = team_orchestrator._audit_closing_reply(
                 board, sid, self.cfg, args[3], {'clean_reply': '已修完并复测', 'reply_meta': {}},
                 teams.normalize_final_gate(self.cfg.get('final_gate')), '',

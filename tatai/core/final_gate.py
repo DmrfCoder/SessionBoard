@@ -512,10 +512,19 @@ def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
         return 'skip', 'async_handoff_verified'
     if not teams.normalize_final_gate((team_cfg or {}).get('final_gate'))['enabled']:
         return 'skip', 'disabled'
-    post_deploy = ctx.get('post_deploy_closeout') and not ctx.get('turn_read_only')
+    if ctx.get('worktree_deploy_continue_verified') is True:
+        code_mutation = any(ctx.get(key) for key in ('changed_files', 'workspace_changed', 'turn_committed'))
+        unverified_code = code_mutation and not (ctx.get('has_passing_verification') or ctx.get('prior_tree_verified'))
+        if ctx.get('has_failure_signal') or unverified_code:
+            return 'light', 'worktree_deploy_continue_guard'
+        return 'skip', 'worktree_deploy_continue_verified'
     has_delivery_activity = bool(
         ctx.get('has_delivery_activity')
         or any(ctx.get(key) for key in ('executed_roles', 'changed_files', 'workspace_changed', 'turn_committed'))
+    )
+    post_deploy = bool(
+        ctx.get('post_deploy_closeout') and not ctx.get('turn_read_only')
+        and not (ctx.get('pure_query') and not has_delivery_activity)
     )
     has_task_imperative = bool(
         ctx.get('has_task_imperative')
@@ -535,14 +544,17 @@ def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
     )
     if not is_delivery and not post_deploy:
         return 'skip', reason
-    has_goals = ctx.get('pending_goal_messages_count', 0) > 0 or any(
-        item.get('kind', 'north_star') == 'north_star' and item.get('status') != 'waived'
-        for item in ctx.get('acceptance_items') or ()
+    active_stars = [
+        item for item in ctx.get('acceptance_items') or ()
+        if item.get('kind', 'north_star') == 'north_star' and item.get('status') != 'waived'
+    ]
+    has_unmet_goals = ctx.get('pending_goal_messages_count', 0) > 0 or any(
+        item.get('status') in ('pending', 'stale', 'failed') for item in active_stars
     )
-    if has_goals and any(ctx.get(key) for key in (
+    if (has_unmet_goals and any(ctx.get(key) for key in (
         'explicit_closing_request', 'claims_completion', 'post_deploy_closeout',
         'heavy_delivery', 'has_unbacked_heavy_claim', 'explicit_full_verification',
-    )):
+    ))) or (active_stars and (ctx.get('explicit_full_verification') or ctx.get('has_unbacked_heavy_claim'))):
         return 'full', 'north_star_closeout'
     if post_deploy:
         return 'light', 'post_deploy_closeout'
@@ -592,6 +604,10 @@ def _bounded_receipts(receipts, *, budget=RECEIPTS_BUDGET, item_limit=RECEIPT_LI
                 cleaned_val = raw_val.strip()
                 if cleaned_val:
                     row[meta_key] = _clip_head_tail(cleaned_val, 64)
+        for key in ('step_status', 'verdict'):
+            value = (receipt.get('meta') or {}).get(key)
+            if isinstance(value, str) and value:
+                row[key] = _clip_head_tail(value, 32)
         overhead = len(json.dumps(row, ensure_ascii=False)) + (2 if bounded else 0)
         if remaining - overhead <= len(_OMISSION) + 1:
             break
@@ -834,6 +850,7 @@ def _build_prompt(
     *, prior_gate_anchors=(), worktree_deploy_deferred=False, worktree_context=None,
     prior_verified_tree_snapshot=None, gate_tier='light', compact_fallback=False, prompt_meta=None,
     goal_constraints=(), pending_goal_messages=(), current_tree_sha='',
+    pre_deploy_guard=False, earlier_turn_readonly_receipts=(),
 ):
     req_text = str(turn_user_prompt or '').strip()
     goal_text = str(user_goal or '').strip()
@@ -867,7 +884,18 @@ def _build_prompt(
         for item in goal_constraints or () if item.get('status', 'active') == 'active'
     ]
     ledger_payload = None
-    if gate_tier == 'full':
+    if pre_deploy_guard:
+        evidence.update(
+            receipts=_bounded_receipts(receipts or ()),
+            workspace_status=[_clip_head_tail(line, 250) for line in (workspace_status or ())[:WORKSPACE_LINES]],
+            prior_verified_tree_snapshot=prior_verified_tree_snapshot,
+        )
+        guidance = (
+            '你是部署前复核门禁。仅检查是否存在未解决的测试、QA 或审查失败，最新改码后是否缺少通过的隔离验证，'
+            '以及回复是否隐瞒失败或无证宣称重操作成功。存在上述问题时返回 REJECT，标记 needs_execution，否则返回 PASS。'
+            '严禁因尚未部署、部署后真机或线上验收未完成、或后续续跑尚未执行而驳回。勿审查会话总目标。'
+        )
+    elif gate_tier == 'full':
         ledger_fields += ('verified_tree_sha', 'evidence')
         ledger_payload = {
             'north_stars': [{key: item.get(key) for key in ledger_fields} for item in stars],
@@ -898,6 +926,14 @@ def _build_prompt(
             '问题标记 unmet_criterion 和 needs_execution。仅在回复明确说明阶段完工并列出全部剩余缺口时，'
             '可返回 PASS，在 hard_issues 中用 needs_report_fix 附上透明提醒，未实证目标不得标为 passed。'
         )
+        if earlier_turn_readonly_receipts:
+            evidence['earlier_turn_readonly_receipts'] = _bounded_receipts(
+                earlier_turn_readonly_receipts, budget=6000, item_limit=2000,
+            )
+            guidance += (
+                '\n改码前同轮的只读诊断和现状审计回执可核实问题归因、基线数据与外部现状，'
+                '不能替代最新改码后的测试、构建或端到端验证回执。'
+            )
     elif stars or constraints:
         ledger_payload = {
             'north_stars': [{key: item.get(key) for key in ledger_fields} for item in stars],
@@ -1553,6 +1589,8 @@ def evaluate(
     diagnostics=None,
     stop_event=None,
     team_cfg=None,
+    pre_deploy_guard=False,
+    earlier_turn_readonly_receipts=(),
 ):
     """Return a strict verdict and optionally collect diagnostics outside its schema."""
     started = time.monotonic()
@@ -1624,6 +1662,8 @@ def evaluate(
             gate_tier=effective_tier, compact_fallback=attempt_target.get('compact_fallback', False),
             goal_constraints=goal_constraints, pending_goal_messages=pending_goal_messages,
             current_tree_sha=current_tree_sha,
+            pre_deploy_guard=pre_deploy_guard,
+            earlier_turn_readonly_receipts=earlier_turn_readonly_receipts,
             prompt_meta=prompt_meta,
         )
         value = run_readonly_structured_call(

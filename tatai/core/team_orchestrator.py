@@ -2392,12 +2392,17 @@ def _latest_prod_write_receipt_seq(receipt_entries, roles=None):
     return latest_prod_seq
 
 
-def _receipts_have_unresolved_failure_signal(receipt_entries, roles=None):
+def _receipts_have_unresolved_failure_signal(receipt_entries, roles=None, *, precise_receipts=False):
     """Ignore failures resolved by a later write, covering review, or passing verification."""
     role_map = roles or {}
     entries_list = list(receipt_entries or ())
     latest_write_seq = _latest_write_receipt_seq(entries_list, role_map)
     superseded_reviews = _superseded_review_seqs(entries_list, role_map, latest_write_seq)
+
+    def has_failure(entry):
+        if precise_receipts:
+            return final_gate_evidence.extract_receipt_signals([entry], roles=role_map)['has_failure_signal']
+        return _receipts_have_failure_signal([entry])
 
     indexed = []
     for idx, entry in enumerate(entries_list, start=1):
@@ -2418,11 +2423,11 @@ def _receipts_have_unresolved_failure_signal(receipt_entries, roles=None):
                 verdict, _ = teams.parse_verdict(entry.get('text'), default=None)
             if verdict in {'REVISE', 'FAIL', 'REJECT', 'REQUEST_CHANGES'} or (
                 (latest_write_seq <= 0 or not _review_entry_is_clean(entry))
-                and _receipts_have_failure_signal([entry])
+                and has_failure(entry)
             ):
                 return True
             continue
-        if _receipts_have_failure_signal([entry]):
+        if has_failure(entry):
             if latest_write_seq <= 0:
                 return True
             def _same_actor(other_role, other_mode):
@@ -2436,7 +2441,7 @@ def _receipts_have_unresolved_failure_signal(receipt_entries, roles=None):
                 seq2 > seq
                 and not is_rev2
                 and _same_actor(role2, mode2)
-                and not _receipts_have_failure_signal([entry2])
+                and not has_failure(entry2)
                 and _PASSING_VERIFICATION_RE.search(
                     _BENIGN_FAILURE_PHRASE_RE.sub(' ', str(entry2.get('text') or ''))
                 )
@@ -2445,6 +2450,18 @@ def _receipts_have_unresolved_failure_signal(receipt_entries, roles=None):
             if not recovered:
                 return True
     return False
+
+
+_VERIFICATION_SUMMARY_RE = re.compile(
+    r'均退出(?:码)?\s*[:：=]?\s*0\b'
+    r'|\b[1-9]\d*\s*项\s*[，,]\s*\d+(?:\.\d+)?\s*秒\s*[，,]\s*OK\b'
+    r'|(?:差异检查|(?:专项|隔离|定向|回归)?验收)(?:已|均|全部)?通过|门禁全绿'
+    r'|(?:回归(?:用例|测试)?|单测|单元测试|测试)\s*(?:已)?全过(?!\s*(?:后|时|才|就))',
+    re.IGNORECASE,
+)
+_PLANNED_VERIFICATION_RE = re.compile(
+    r'(?:^|[。；;！!？?，,\n])\s*(?:若|如果|预计|预期|假设|目标是)[^。；;！!？?\n]*',
+)
 
 
 def _receipts_have_passing_verification(
@@ -2463,10 +2480,15 @@ def _receipts_have_passing_verification(
         seq = _receipt_seq(entry, idx)
         if min_seq > 0 and seq < min_seq:
             continue
-        text = str(entry.get('text') or '')
-        cleaned = _BENIGN_FAILURE_PHRASE_RE.sub(' ', text)
-        if _PASSING_VERIFICATION_RE.search(cleaned):
-            return True
+        meta = entry.get('meta') or {}
+        if teams.normalize_action_mode(meta.get('action_mode')) in {'research', 'plan', 'review'}:
+            continue
+        _, body = teams.extract_and_strip_step_status(str(entry.get('text') or ''))
+        text = body.replace('**', '').replace('__', '').replace('`', '')
+        cleaned = _BENIGN_FAILURE_PHRASE_RE.sub(' ', _PLANNED_VERIFICATION_RE.sub(' ', text))
+        if _PASSING_VERIFICATION_RE.search(cleaned) or _VERIFICATION_SUMMARY_RE.search(cleaned):
+            if not final_gate_evidence.extract_receipt_signals([entry])['has_failure_signal']:
+                return True
     return False
 
 
@@ -8615,6 +8637,10 @@ def _audit_closing_reply(
     turn_start_seq, initial_workspace, round_number, stop_event, turn_start_head=None,
     confirmed_goal_raw_seq=0, checkpoint_context=None,
 ):
+    from tatai.web.handlers.worktree import bound_worktree, is_authorized_deploy_continue_handoff
+
+    user_goal = goal_anchor.clean_goal_text(user_goal)
+    turn_user_text = goal_anchor.clean_goal_text(turn_user_text)
     valid_start_seq = (
         turn_start_seq
         if isinstance(turn_start_seq, int) and not isinstance(turn_start_seq, bool) and turn_start_seq > 0
@@ -8644,6 +8670,20 @@ def _audit_closing_reply(
             return bool(is_coordinator)
         is_delegated_subworker = bool(meta.get('slot_id') or teams.normalize_action_mode(meta.get('action_mode')))
         return role_id == role['id'] and not is_delegated_subworker
+
+    def recent_receipt_entries():
+        recent = []
+        for entry in reversed(teams.list_ledger_entries(root_sid)):
+            meta = entry['meta']
+            if entry['entry_kind'] == 'gate' and meta.get('gate_verdict') == 'PASS':
+                break
+            if (entry['entry_kind'] == 'role_reply' and entry['role_id'] is not None
+                    and not is_coordinator_planning_reply(entry['role_id'], meta)
+                    and not meta.get('imported_baseline')):
+                recent.append(entry)
+                if len(recent) == 6:
+                    break
+        return list(reversed(recent))
 
     for entry in entries:
         if entry['entry_kind'] == 'gate':
@@ -8693,6 +8733,15 @@ def _audit_closing_reply(
     local_files = [entry for entry in attributed_changed_files if entry not in external_files]
     workspace = _snapshot_workspace_files(cwd) if local_files else {}
     draft = result['clean_reply']
+    checkout = bound_worktree(board, root_sid)
+    worktree_deferred = bool(
+        checkout and checkout['managed_by_tower'] and cwd
+        and Path(cwd).resolve().is_relative_to(Path(checkout['worktree_path']).resolve())
+        and checkout['worktree_path'] != checkout['repo_root']
+    )
+    worktree_deploy_continue_verified = worktree_deferred and is_authorized_deploy_continue_handoff(
+        board, root_sid, draft, checkout=checkout, cwd=cwd,
+    )
     team_state = (teams.get_team_session(root_sid) or {}).get('state') or {}
     turn_read_only = team_state.get('turn_read_only')
     current_head = _git_head_sha(cwd)
@@ -8722,12 +8771,17 @@ def _audit_closing_reply(
     if turn_committed and changed_file_count == 0:
         # A checkout can be clean immediately after writing and committing code.
         changed_file_count, changed_lines = None, None
+    if worktree_deploy_continue_verified and not receipt_entries:
+        receipt_entries = recent_receipt_entries()
+        receipts = [_gate_receipt(entry, roles.get(entry['role_id'])) for entry in receipt_entries]
     latest_write_seq = _latest_write_receipt_seq(receipt_entries, roles)
     superseded_reviews = _superseded_review_seqs(receipt_entries, roles, latest_write_seq)
     signal_receipts = [receipt for receipt in receipts if receipt['seq'] not in superseded_reviews]
     signals = final_gate_evidence.extract_receipt_signals(signal_receipts, latest_write_seq=latest_write_seq, roles=roles)
     unbacked_heavy_claims = set(final_gate_evidence.detect_heavy_ops(draft)).difference(signals['heavy_ops_evidenced'])
-    has_failure_signal = _receipts_have_unresolved_failure_signal(receipt_entries, roles)
+    has_failure_signal = _receipts_have_unresolved_failure_signal(
+        receipt_entries, roles, precise_receipts=worktree_deploy_continue_verified,
+    )
     if not has_failure_signal and signals['has_failure_signal']:
         # Preserve the latest-write boundary for tiering. The prompt still
         # carries earlier adverse evidence for checking the scope of the retest.
@@ -8744,6 +8798,11 @@ def _audit_closing_reply(
         changed_file_count=changed_file_count,
         after_seq=latest_write_seq,
     )
+    if worktree_deploy_continue_verified:
+        has_passing_verification = bool(
+            not has_failure_signal and (has_passing_verification or signals['has_passing_verification'])
+            and not closing_files and not (result.get('commit_deltas') and not commit_only_closeout)
+        )
     stripped_turn_text = turn_user_text or ''
     if not team_state.get('turn_internal_input'):
         _, stripped_turn_text = teams.parse_user_mention(stripped_turn_text, list(roles.values()))
@@ -8816,6 +8875,7 @@ def _audit_closing_reply(
     explicit_full_verification = turn_full_verify or inherit_goal_full_verify
     turn_ctx = {
         'turn_read_only': turn_read_only,
+        'worktree_deploy_continue_verified': worktree_deploy_continue_verified,
         'post_deploy_closeout': post_deploy_closeout,
         'turn_user_prompt': stripped_turn_text,
         'user_goal': user_goal,
@@ -8836,7 +8896,9 @@ def _audit_closing_reply(
             turn_user_prompt=stripped_turn_text, user_goal=user_goal, draft=draft, pure_query=pure_query,
         ),
         'has_skip_or_warning_signal': signals['has_skip_or_warning_signal'],
-        'has_unbacked_heavy_claim': bool(unbacked_heavy_claims) and not is_zero_obligation_turn,
+        'has_unbacked_heavy_claim': bool(unbacked_heavy_claims) and (
+            worktree_deploy_continue_verified or not is_zero_obligation_turn
+        ),
         'explicit_closing_request': explicit_closing_request,
         'claims_completion': bool(_COMPLETION_CLAIM_RE.search(_UNFINISHED_CLAIM_RE.sub('', draft))),
         'changed_file_count': changed_file_count,
@@ -8909,17 +8971,7 @@ def _audit_closing_reply(
     # A direct @role turn may have produced evidence before the closing turn.
     # Consult history after routing so it cannot turn an unrelated answer into a gate.
     if not receipts and any(item['status'] in _UNMET_GOAL_STATUSES for item in active_items):
-        for entry in reversed(teams.list_ledger_entries(root_sid)):
-            meta = entry['meta']
-            if entry['entry_kind'] == 'gate' and meta.get('gate_verdict') == 'PASS':
-                break
-            if (entry['entry_kind'] == 'role_reply' and entry['role_id'] is not None
-                    and not is_coordinator_planning_reply(entry['role_id'], meta)
-                    and not meta.get('imported_baseline')):
-                receipt_entries.append(entry)
-                if len(receipt_entries) == 6:
-                    break
-        receipt_entries.reverse()
+        receipt_entries = recent_receipt_entries()
         receipts = [_gate_receipt(entry, roles.get(entry['role_id'])) for entry in receipt_entries]
         # Legacy role metadata can describe its default write permission even
         # when the historical step was a read-only review.
@@ -8930,11 +8982,36 @@ def _audit_closing_reply(
         superseded_reviews = _superseded_review_seqs(receipt_entries, roles, latest_write_seq)
         signal_receipts = [receipt for receipt in receipts if receipt['seq'] not in superseded_reviews]
 
+    earlier_readonly = []
+    pre_deploy_guard = tier_reason == 'worktree_deploy_continue_guard'
     if gate_mode == 'full':
-        receipts = (
-            [] if closing_files or result.get('commit_deltas')
-            else [receipt for receipt in signal_receipts if receipt['seq'] >= latest_write_seq]
-        )
+        write_boundary = latest_write_seq
+        if closing_files or (result.get('commit_deltas') and not commit_only_closeout):
+            receipts = []
+            write_boundary = max((receipt['seq'] for receipt in signal_receipts), default=0) + 1
+        elif commit_only_closeout:
+            receipts = signal_receipts
+            write_boundary = 0
+        else:
+            receipts = [receipt for receipt in signal_receipts if receipt['seq'] >= latest_write_seq]
+        readonly_seqs = {
+            entry['seq'] for entry in receipt_entries
+            if valid_start_seq < entry['seq'] < write_boundary
+            and not _step_changed_files(entry['meta']) and not entry['meta'].get('commit_deltas')
+            and (_is_readonly_investigation_entry(entry) or entry['meta'].get('action_mode') == 'ops')
+            and not (
+                entry['meta'].get('action_mode') == 'ops'
+                and _PASSING_VERIFICATION_RE.search(entry.get('text') or '')
+            )
+        }
+        earlier_readonly = [
+            receipt for receipt in signal_receipts if receipt['seq'] in readonly_seqs
+            and not final_gate_evidence.extract_receipt_signals(
+                [receipt], roles=roles,
+            )['has_passing_verification']
+        ]
+    elif pre_deploy_guard:
+        receipts = signal_receipts
     last_receipt_seq = max((receipt['seq'] for receipt in receipts), default=0)
     if receipts and not executed_delivery:
         gate_turn_prompt = goal_anchor.format_gate_turn_request(
@@ -8999,6 +9076,8 @@ def _audit_closing_reply(
             'goal_constraints': goal_constraints,
             'pending_goal_messages': ledger['pending_messages'] if gate_mode == 'full' else (),
             'current_tree_sha': current_tree_sha,
+            'pre_deploy_guard': pre_deploy_guard,
+            'earlier_turn_readonly_receipts': earlier_readonly,
         }.items()
         if _accepts_kwarg(evaluate, key)
     }
@@ -9007,14 +9086,6 @@ def _audit_closing_reply(
             gate_options['team_cfg'] = team_cfg
         if _accepts_kwarg(evaluate, 'allow_fallback'):
             gate_options['allow_fallback'] = False
-    from tatai.web.handlers.worktree import bound_worktree
-
-    checkout = bound_worktree(board, root_sid)
-    worktree_deferred = bool(
-        checkout and checkout['managed_by_tower'] and cwd
-        and Path(cwd).resolve().is_relative_to(Path(checkout['worktree_path']).resolve())
-        and checkout['worktree_path'] != checkout['repo_root']
-    )
     if worktree_deferred:
         if _accepts_kwarg(evaluate, 'worktree_deploy_deferred'):
             gate_options['worktree_deploy_deferred'] = True
@@ -9091,7 +9162,22 @@ def _audit_closing_reply(
         and not closing_files
     )
     full_claim = gate_mode == 'full' and turn_ctx['claims_completion']
-    audit = final_gate.apply_non_blocking_separation(audit, forbid_disclosed_blocker=full_claim)
+    if pre_deploy_guard and audit['verdict'] == 'PASS':
+        blocking_reasons = []
+        if has_failure_signal:
+            blocking_reasons.append('仍有未解决的执行或验证失败。')
+        if (attributed_changed_files or turn_committed) and not (has_passing_verification or prior_snap_matches):
+            blocking_reasons.append('最新代码缺少通过的隔离验证。')
+        if blocking_reasons:
+            audit = {
+                **audit, 'verdict': 'REJECT', 'summary': '部署前复核发现未解决的问题。',
+                'hard_issues': [{
+                    'category': 'unmet_criterion', 'item_key': '', 'reason': reason,
+                    'action_required': 'needs_execution',
+                } for reason in blocking_reasons],
+            }
+    elif not pre_deploy_guard:
+        audit = final_gate.apply_non_blocking_separation(audit, forbid_disclosed_blocker=full_claim)
     if gate_mode == 'full' and audit['verdict'] == 'ERROR' and not teams.is_company_only_team(team_cfg):
         audit = {
             **audit, 'verdict': 'REJECT', 'summary': '总目标终验未完成。',
@@ -9190,7 +9276,7 @@ def _audit_closing_reply(
         audit_meta['stagnation_stop_loss'] = True
     if verdict == 'REJECT' and round_number > gate_cfg['max_rejections']:
         verdict = 'FUSE_WARNING'
-    compact_goal = ' '.join(effective_turn_goal.split())
+    compact_goal = ' '.join(goal_anchor.clean_goal_text(effective_turn_goal).split())
     if len(compact_goal) > 120:
         compact_goal = compact_goal[:119] + '…'
     audit_meta['target_goal_snippet'] = compact_goal
@@ -12708,12 +12794,16 @@ def _run_dynamic_flow(
                 ) if gate_enabled else None
                 if audit and audit['gate_verdict'] == 'PAUSED':
                     return 'paused_checkpoint'
-                if audit and audit['gate_verdict'] == 'FUSE_WARNING' and audit['gate_tier'] == 'full':
+                if audit and (
+                    (audit['gate_verdict'] == 'FUSE_WARNING' and audit['gate_tier'] == 'full')
+                    or (audit.get('tier_reason') == 'worktree_deploy_continue_guard'
+                        and audit['gate_verdict'] in {'FUSE_WARNING', 'ERROR'})
+                ):
                     checkpoint = {
                         **checkpoint_progress(),
                         'checkpoint_id': uuid.uuid4().hex[:12],
                         'kind': 'goal_verification_blocked',
-                        'reason': audit['summary'],
+                        'reason': audit.get('summary') or audit.get('error') or '部署前复核未取得裁决。',
                         'dynamic_resume_role_id': current_role['id'],
                         'next_role_id': current_role['id'], 'next_role_name': current_role['name'],
                         'next_role_mention': current_role['mention'],
@@ -12723,7 +12813,7 @@ def _run_dynamic_flow(
                         'role_mandates': role_mandates or {},
                     }
                     return _record_dynamic_pause_checkpoint(
-                        board, root_sid, checkpoint, role_id=current_role['id'], ledger_text=audit['summary'],
+                        board, root_sid, checkpoint, role_id=current_role['id'], ledger_text=checkpoint['reason'],
                     )
                 if audit and audit['gate_verdict'] == 'ERROR' and teams.is_company_only_team(team_cfg):
                     return pause_closing_review('终验门禁')
@@ -14296,6 +14386,7 @@ def start_team_turn(
     ))
     now = turn_started_at = time.time()
     clean_text = (prompt or '').strip()
+    clean_goal_input = teams.strip_async_watch_context(clean_text)
     user_text = teams.strip_async_watch_context(clean_text if display_text is None else display_text).strip()
     resolved_input, dispatch_intent = hook_protocol.resolve_user_input(
         board, {'dispatch_request_id': request_id}, host_root=root_session_id, raw_prompt_text=clean_text,
@@ -14391,7 +14482,7 @@ def start_team_turn(
             and not is_worktree_conflict
         )
         is_automatic_continuation = is_system_trigger or is_post_deploy_continue
-        original_prompt = state.get('last_user_prompt') or ''
+        original_prompt = teams.strip_async_watch_context(state.get('last_user_prompt') or '')
         if is_automatic_continuation and goal_anchor._is_automatic_goal(original_prompt):
             original_prompt = ''
         is_internal = bool(
@@ -14478,7 +14569,7 @@ def start_team_turn(
                 'dynamic_resume_role_id': cp_coord_id or teams.coordinator_role_id(current['config']),
                 'next_stage_index': 0,
                 'pending_instruction': clean_text,
-                'user_goal': checkpoint.get('user_goal') or state.get('last_user_prompt') or clean_text,
+                'user_goal': teams.strip_async_watch_context(checkpoint.get('user_goal') or original_prompt or clean_goal_input),
                 'worker_attaches': {},
                 'updated_at': now,
                 **fresh_design_state,
@@ -14489,7 +14580,7 @@ def start_team_turn(
                 'dynamic_resume_role_id': entry_rid if initial_cfg.get('mode') != 'pipeline' else None,
                 'next_stage_index': 0,
                 'pending_instruction': clean_text or state.get('last_user_prompt') or '',
-                'user_goal': (original_prompt if is_automatic_continuation else '') or clean_text or original_prompt,
+                'user_goal': (original_prompt if is_automatic_continuation else '') or clean_goal_input or original_prompt,
                 'worker_attaches': {},
                 'updated_at': now,
                 **fresh_design_state,
@@ -14522,7 +14613,9 @@ def start_team_turn(
             state_updates['budget_hop_count'] = 0
             state_updates['restart_recovery_attempts'] = []
         if not (resume_checkpoint or is_worktree_conflict or is_design_cp_reply or is_post_deploy_report):
-            goal_text = (system_trigger.get('prompt') or clean_text) if is_system_trigger else clean_text
+            goal_text = teams.strip_async_watch_context(
+                (system_trigger.get('prompt') if is_system_trigger else None) or clean_goal_input,
+            )
             if goal_text:
                 if not is_system_trigger or (
                     not state.get('last_user_prompt') and not is_post_deploy_continue
@@ -14716,6 +14809,7 @@ def start_team_turn(
                 return post_stop_human_turn and prompt.strip(' 。！!') in {'恢复执行', '恢复任务'}
 
             def turn_goal(prompt):
+                prompt = teams.strip_async_watch_context(prompt)
                 if is_manual_resume_command(prompt):
                     prompt = '继续执行'
                 return goal_anchor.continue_team_goal(prompt, prior_goals)
@@ -14751,7 +14845,9 @@ def start_team_turn(
                 else:
                     entry_id = teams.resolve_default_role_id(cfg, st)
                 target_role = preferred_role or by_role.get(entry_id) or cur_roles[0]
-                original_goal = goal_anchor.resolve_effective_turn_goal(st.get('last_user_prompt'), turn_goal(clean_text))
+                original_goal = goal_anchor.resolve_effective_turn_goal(
+                    teams.strip_async_watch_context(st.get('last_user_prompt') or ''), turn_goal(clean_goal_input),
+                )
                 _execute_role_step(
                     board, root_session_id, cfg, target_role, continuation_instruction(clean_text),
                     allow_delegation=False, allow_probe=False, allow_escalation=False,
@@ -14762,7 +14858,7 @@ def start_team_turn(
                 )
             elif design_reply_intent in {'approve_with_revision', 'revise', 'cancel'}:
                 cp = checkpoint
-                saved_goal = cp.get('user_goal') or st.get('last_user_prompt') or clean_text
+                saved_goal = teams.strip_async_watch_context(cp.get('user_goal') or st.get('last_user_prompt') or clean_goal_input)
                 saved_mandates = cp.get('role_mandates') or {}
                 coord_rid = (
                     cp.get('design_coordinator_role_id')
@@ -14820,7 +14916,7 @@ def start_team_turn(
                     user_goal=saved_goal,
                     turn_start_seq=turn_start_seq,
                     turn_started_at=turn_started_at,
-                    turn_user_text=st.get('last_user_prompt') or user_text,
+                    turn_user_text=teams.strip_async_watch_context(st.get('last_user_prompt') or user_text),
                     role_mandates=saved_mandates,
                     harness_override=harness_override,
                     resume_frame=design_frame,
@@ -14880,7 +14976,7 @@ def start_team_turn(
                     )
                     # The worker attach path consumes the existing result without sending this prompt.
                     restart_context = f'\n\n{context}' if context else ''
-                saved_goal = cp.get('user_goal') or st.get('last_user_prompt') or ''
+                saved_goal = teams.strip_async_watch_context(cp.get('user_goal') or st.get('last_user_prompt') or '')
                 saved_mandates = cp.get('role_mandates') or {}
                 if cp.get('dynamic_resume_role_id'):
                     base_max_hops = max(1, int(cfg.get('max_hops', 12) or 12))
@@ -14993,7 +15089,9 @@ def start_team_turn(
                         user_goal=saved_goal,
                         turn_start_seq=turn_start_seq,
                         turn_started_at=turn_started_at,
-                        turn_user_text=cp.get('turn_user_text') or st.get('last_user_prompt') or user_text,
+                        turn_user_text=teams.strip_async_watch_context(
+                            cp.get('turn_user_text') or st.get('last_user_prompt') or user_text,
+                        ),
                         role_mandates=saved_mandates,
                         harness_override=harness_override,
                         resume_frame=resume_frame,
@@ -15017,7 +15115,7 @@ def start_team_turn(
                         stage_plan=cp.get('pending_stage_plan') or None,
                         user_goal=saved_goal,
                         turn_start_seq=turn_start_seq,
-                        turn_user_text=st.get('last_user_prompt') or user_text,
+                        turn_user_text=teams.strip_async_watch_context(st.get('last_user_prompt') or user_text),
                         role_mandates=saved_mandates,
                         harness_override=harness_override,
                         role_harness_overrides=cp.get('role_harness_overrides') or None,
@@ -15035,7 +15133,7 @@ def start_team_turn(
                 parsed = (teams.parse_prompt_role_assignments(clean_text, cur_roles)
                           if allow_user_mention or is_scheduled_launch else {'role_mandates': {}, 'custom_plan': False})
                 role_mandates = parsed.get('role_mandates') or {}
-                goal_text = parsed.get('user_goal') or clean_text
+                goal_text = teams.strip_async_watch_context(parsed.get('user_goal') or clean_goal_input)
                 turn_user_text = user_text
                 followup_text = teams.parse_user_mention(user_text, cur_roles)[1] if allow_user_mention else user_text
                 execution_continuation = (

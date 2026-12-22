@@ -2374,6 +2374,26 @@ test('service restart recovery appears only for the current paused checkpoint', 
   }, 'team-1');
   assert.doesNotMatch(collectByClass(fullGateCard, 'team-gate-meta')[0].textContent, /轻量复核/);
 
+  assert.match(collectByClass(fullGateCard, 'team-gate-meta')[0].textContent, /总目标终验/);
+  const guardCard = sandbox.renderTeamEventCard({team_meta: {kind: 'gate', gate_verdict: 'PASS',
+    gate_tier: 'light', tier_reason: 'worktree_deploy_continue_guard'}}, 'team-1');
+  assert.equal(collectByClass(guardCard, 'team-gate-meta')[0].textContent, '部署前复核');
+  const legacyGate = sandbox.renderTeamEventCard({team_meta: {kind: 'gate', gate_verdict: 'PASS'}}, 'team-1');
+  assert.equal(collectByClass(legacyGate, 'team-gate-meta').length, 0);
+  for (const snippet of [
+    ' 修复  登录\n<tower-async-watch-status>内部状态</tower-async-watch-status>  超时 ',
+    '修复 登录 超时 <tower-async-watch-status>未闭合状态',
+    '修复 登录 超时 <tower-async-watch-paused',
+    '<tower-async-watch-paused>内部暂停</tower-async-watch-paused>修复 登录 超时',
+  ]) {
+    const card = sandbox.renderTeamEventCard({team_meta: {kind: 'gate', gate_verdict: 'REJECT',
+      target_goal_snippet: snippet}}, 'team-1');
+    assert.equal(collectByClass(card, 'team-gate-goal')[0].textContent, '对照本轮目标：修复 登录 超时');
+  }
+  const emptyGoalCard = sandbox.renderTeamEventCard({team_meta: {kind: 'gate', gate_verdict: 'FUSE_WARNING',
+    target_goal_snippet: '<tower-async-watch-status>内部状态</tower-async-watch-status>'}}, 'team-1');
+  assert.equal(collectByClass(emptyGoalCard, 'team-gate-goal').length, 0);
+
   // Plain-language Final Gate reject / fuse cards, legacy summary sanitizer, and XSS safety
   assert.equal(
     sandbox.formatGateSummaryForUser('执行与验证角色的原始回执共 0 条，省略 0 条。必检项仍为 failed，草稿未给出测试输出。'),
@@ -2946,6 +2966,29 @@ test('service restart recovery appears only for the current paused checkpoint', 
     const final = {...event('role_reply'), text: '交付完成'};
     const render = (items) => { foldScope.serverMessages = items; foldScope.renderConversation(); };
     const at = (index) => messages.querySelector(`[data-scroll-key="server-${index}"]`);
+
+    render([user, gate('PASS'), final]);
+    const silentPass = at(1);
+    assert.equal(collectByClass(messages, 'team-orchestration-group').length, 0);
+    assert.equal(silentPass.hidden, true);
+    render([user, gate('PASS'), handoff, final]);
+    assert.equal(at(1), silentPass, 'cached gate node must be reused');
+    assert.equal(at(1).hidden, false, 'cached silent PASS must become visible inside a real orchestration');
+    assert.equal(collectByClass(messages, 'team-orchestration-group').length, 1);
+    render([user, gate('PASS'), final]);
+    assert.equal(at(1).hidden, true);
+    const advisoryPass = event('gate', {gate_verdict: 'PASS', advisory_notes: [{reason: '待部署后验证'}]});
+    render([user, advisoryPass, final]);
+    assert.equal(at(1).hidden, false);
+    assert.equal(collectByClass(messages, 'team-orchestration-group').length, 1);
+    render([user, event('gate', {gate_verdict: 'PASS', disclosed_blocker_pass: true}), final]);
+    assert.equal(at(1).hidden, false);
+    assert.equal(collectByClass(messages, 'team-orchestration-group').length, 1);
+    render([user, handoff, gate('PASS'), final]);
+    assert.equal(at(2).hidden, false);
+    assert.equal(collectByClass(messages, 'team-orchestration-group').length, 1);
+    assert.equal(foldScope.isPlainPassGateItem({kind: 'gate', gate_verdict: 'PASS'}), true);
+    assert.equal(foldScope.isPlainPassGateItem({kind: 'gate', gate_verdict: 'PASS', advisory_notes: ['注意']}), false);
 
     render([user, handoff, step, plan, gate('PASS'), gate('REJECT'), final]);
     let [group] = collectByClass(messages, 'team-orchestration-group');

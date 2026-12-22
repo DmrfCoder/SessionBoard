@@ -1603,6 +1603,13 @@ function renderGateIssueRow(issue, {advisory = false} = {}) {
   return row;
 }
 
+function stripGateGoalEnvelopes(text) {
+  return String(text ?? '')
+    .replace(/<tower-async-watch-(status|paused)\b[^>]*>[\s\S]*?<\/tower-async-watch-\1\s*>/gi, ' ')
+    .replace(/<tower-async-watch-(?:status|paused)\b[\s\S]*$/gi, ' ')
+    .replace(/\s+/g, ' ').trim();
+}
+
 function renderGateCard(tm) {
   const [status, label] = GATE_VERDICT_VARIANTS[tm.gate_verdict] || GATE_VERDICT_VARIANTS.ERROR;
   const advisoryNotes = Array.isArray(tm.advisory_notes) ? tm.advisory_notes : [];
@@ -1617,12 +1624,14 @@ function renderGateCard(tm) {
 
   const round = status === 'reject' ? `第 ${tm.round || 1}/${tm.max_rejections ?? 2} 次`
     : status === 'accepted' && tm.round ? `第 ${tm.round} 轮` : '';
-  const isLightGate = String(tm.gate_tier || '').trim().toLowerCase() === 'light';
+  const gateTier = String(tm.gate_tier || '').trim().toLowerCase();
+  const tierLabel = String(tm.tier_reason || '').trim() === 'worktree_deploy_continue_guard'
+    ? '部署前复核' : gateTier === 'light' ? '轻量复核' : gateTier === 'full' ? '总目标终验' : '';
   const info = [
     round,
     tm.model,
     TEAM_EFFORT_LABELS[tm.effort],
-    isLightGate ? '轻量复核' : '',
+    tierLabel,
     tm.same_family_fallback ? '同宿主复核' : '',
   ].filter(Boolean);
   if (info.length) {
@@ -1633,10 +1642,11 @@ function renderGateCard(tm) {
   }
 
   const isUnmetGate = status === 'reject' || status === 'fuse';
-  if (isUnmetGate && typeof tm.target_goal_snippet === 'string' && tm.target_goal_snippet.trim()) {
+  const goalText = typeof tm.target_goal_snippet === 'string' ? stripGateGoalEnvelopes(tm.target_goal_snippet) : '';
+  if (isUnmetGate && goalText) {
     const goal = document.createElement('div');
     goal.className = 'team-gate-goal';
-    goal.textContent = '对照本轮目标：' + tm.target_goal_snippet.trim();
+    goal.textContent = '对照本轮目标：' + goalText;
     card.append(goal);
   }
 

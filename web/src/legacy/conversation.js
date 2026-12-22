@@ -250,6 +250,13 @@ function hasTeamFinalReplyAfter(groups,end){
   return false
 }
 
+function isPlainPassGateItem(item){
+  const meta=item?.team_meta;
+  return (meta?.kind||item?.kind)==='gate'&&(meta?.gate_verdict??item?.gate_verdict)==='PASS'&&
+    !(Array.isArray(meta?.advisory_notes??item?.advisory_notes)&&(meta?.advisory_notes??item?.advisory_notes).length)&&
+    !(meta?.disclosed_blocker_pass||item?.disclosed_blocker_pass);
+}
+
 function groupConversationFolds(groups,nodes,liveGroup,keep,currentTask){
   const result=[];
   const batchSegments=new Map();
@@ -295,9 +302,12 @@ function groupConversationFolds(groups,nodes,liveGroup,keep,currentTask){
     }else if(team){
       const steps=groups.slice(start,end);
       const live=steps.at(-1)===liveGroup;
-      if(steps.some(step=>!step.hiddenRestartCheckpoint)){
+      if(steps.some(step=>!step.hiddenRestartCheckpoint&&!step.items?.every(isPlainPassGateItem))){
         result.push({node:renderTeamOrchestrationGroup(steps,nodes.slice(start,end),live&&!hasTeamFinalReplyAfter(groups,end),keep),groups:steps});
-      }else for(let i=start;i<end;i++)result.push({node:nodes[i],groups:[groups[i]]});
+      }else for(let i=start;i<end;i++){
+        nodes[i].hidden=true;
+        result.push({node:nodes[i],groups:[groups[i]]});
+      }
     }else for(let i=start;i<end;i++)result.push({node:nodes[i],groups:[groups[i]]});
     start=end;
   }
@@ -772,6 +782,7 @@ function renderConversation(){
         for(const bar of cached.node.querySelectorAll('[data-svg-preview-pending]'))showSvgVisualFailure(bar);
       }
       if(group.process)updateProcessSummary(cached.node,group.items,group.replySource,isLive,staleSec,groupSubs,isLive?liveMetricsText:'',isLive?liveMetricsTitle:'');
+      cached.node.hidden=!!group.hiddenRestartCheckpoint;
       nodes.push(cached.node);
       continue
     }
@@ -813,6 +824,7 @@ function renderConversation(){
         if(!foldedEvents)details.parentNode.insertBefore(holder,details.nextSibling);
       }
     }
+    cached.node.hidden=!!group.hiddenRestartCheckpoint;
     nodes.push(cached.node);
   }
   let entries;
