@@ -189,6 +189,7 @@ ROUTES = (
         Param('source_kind', 'manual|feishu_group|feishu_dm'),
         Param('topic_limit', NUMBER),
         Param('include_archived', '0|1|true|false'),
+        Param('since_rev', r'[A-Za-z0-9._-]{1,64}'),
     ], note='会话列表'),
     Route('GET', '/api/sessions/search', params=[
         Param('q', _search_query), Param('limit', NUMBER), Param('include_archived', '0|1|true|false'),

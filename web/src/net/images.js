@@ -153,12 +153,12 @@ export function createIdbImageStore({
 
 export class ImageCache {
   #fetchImage; #URL; #now; #limits; #document; #store; #entries = new Map(); #broken = null; #observer = null;
-  #sweepTimer = null; #timers;
+  #sweepTimer = null; #timers; #maxConcurrentFetches; #activeFetches = 0; #fetchWaiters = [];
 
   constructor({
     fetchImage, URL: urlApi = globalThis.URL, now = () => Date.now(), document = globalThis.document,
     maxEntries = 240, maxBytes = 96 * 1024 * 1024, idleMs = 1800000, timers = globalThis, observe = true,
-    store = null,
+    store = null, maxConcurrentFetches = Infinity,
   }) {
     this.#fetchImage = fetchImage;
     this.#URL = urlApi;
@@ -167,6 +167,7 @@ export class ImageCache {
     this.#store = store;
     this.#timers = timers;
     this.#limits = {maxEntries, maxBytes, idleMs};
+    this.#maxConcurrentFetches = Number.isFinite(maxConcurrentFetches) ? Math.max(1, maxConcurrentFetches) : Infinity;
     if (observe && document && typeof globalThis.MutationObserver === 'function') {
       this.#observer = new globalThis.MutationObserver((records) => {
         if (records.some((r) => r.removedNodes.length)) this.scheduleSweep();
@@ -228,6 +229,12 @@ export class ImageCache {
     return typeof path === 'string' && Boolean(this.#entries.get(path)?.seeded);
   }
 
+  peek(path) {
+    if (typeof path !== 'string') return null;
+    if (/^(?:data|blob):/i.test(path)) return path;
+    return this.#entries.get(path)?.url ?? null;
+  }
+
   evict(path) {
     if (typeof path !== 'string') return false;
     const entry = this.#entries.get(path);
@@ -257,6 +264,20 @@ export class ImageCache {
     return fresh.pending;
   }
 
+  async #acquireFetchSlot() {
+    if (this.#activeFetches < this.#maxConcurrentFetches) {
+      this.#activeFetches++;
+      return;
+    }
+    await new Promise((resolve) => this.#fetchWaiters.push(resolve));
+  }
+
+  #releaseFetchSlot() {
+    const next = this.#fetchWaiters.shift();
+    if (next) next();
+    else this.#activeFetches = Math.max(0, this.#activeFetches - 1);
+  }
+
   async #load(path, entry) {
     try {
       const persistable = Boolean(this.#store) && isPersistableImagePath(path);
@@ -276,9 +297,16 @@ export class ImageCache {
           return entry.url;
         }
       }
-      const response = await this.#fetchImage(path);
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const blob = await response.blob();
+      let blob;
+      await this.#acquireFetchSlot();
+      try {
+        if (this.#entries.get(path) !== entry) return this.broken();
+        const response = await this.#fetchImage(path);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        blob = await response.blob();
+      } finally {
+        this.#releaseFetchSlot();
+      }
       if (this.#entries.get(path) !== entry) return this.broken();
       entry.url = this.#URL.createObjectURL(blob);
       entry.size = blob.size;

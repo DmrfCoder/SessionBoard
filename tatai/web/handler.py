@@ -123,13 +123,21 @@ class BaseHandler(BaseHTTPRequestHandler):
         except CLIENT_DISCONNECT_ERRORS:
             self._close_after_disconnect()
 
-    def send_cached_bytes(self, data, content_type, *, cache, etag=None, extra_headers=None):
+    def send_cached_bytes(self, data, content_type, *, cache, etag=None, extra_headers=None, compress=False):
         tag = etag or f'"{hashlib.sha256(data).hexdigest()[:32]}"'
+        headers = dict(extra_headers or {})
+        if compress:
+            headers.setdefault('Vary', 'Accept-Encoding')
         inm = self.headers.get('If-None-Match') if getattr(self, 'headers', None) is not None else None
         if getattr(self, 'command', 'GET') in {'GET', 'HEAD'} and _etag_matches(inm, tag):
-            self._send_not_modified(tag, cache, extra_headers)
+            self._send_not_modified(tag, cache, headers)
             return
-        self.send_bytes(200, data, content_type, cache=cache, extra_headers={**(extra_headers or {}), 'ETag': tag})
+        body = data
+        if compress and len(body) >= GZIP_MIN_BYTES and _accepts_gzip(getattr(self, 'headers', None)):
+            body = gzip.compress(body, compresslevel=1 if len(body) >= 65536 else 5, mtime=0)
+            headers['Content-Encoding'] = 'gzip'
+        headers['ETag'] = tag
+        self.send_bytes(200, body, content_type, cache=cache, extra_headers=headers)
 
     def _send_not_modified(self, tag, cache, extra_headers):
         try:

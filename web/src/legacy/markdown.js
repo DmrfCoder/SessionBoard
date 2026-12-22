@@ -510,6 +510,16 @@ function renderVisualizeStatic(card,rawHtml,spec,sid){
     DOMPurify.removeHook('beforeSanitizeAttributes');
   }
   const baseDir=visualizeDirname(spec.path);
+  const bindVisualizeImg=(img,target)=>{
+    if(!target)return;
+    const cached=typeof Tatai!=='undefined'&&typeof Tatai.net?.peekImage==='function'?Tatai.net.peekImage(target):null;
+    if(cached){img.setAttribute('src',cached);return}
+    if(typeof observeRemoteLazyImage==='function'&&typeof isRemoteImageTransport==='function'&&isRemoteImageTransport()){
+      observeRemoteLazyImage(img,()=>{Tatai.net.image(target,url=>img.setAttribute('src',url))});
+      return
+    }
+    Tatai.net.image(target,url=>img.setAttribute('src',url))
+  };
   for(const img of content.querySelectorAll('img')){
     const localSrc=img.getAttribute('data-vis-local-src')||'';
     let target='';
@@ -518,12 +528,12 @@ function renderVisualizeStatic(card,rawHtml,spec,sid){
       target=sid
         ?('/api/sessions/'+encodeURIComponent(sid)+'/file-raw?path='+encodeURIComponent(localSrc)+(baseDir?'&base='+encodeURIComponent(baseDir):''))
         :localSrc;
-      if(target)Tatai.net.image(target,url=>img.setAttribute('src',url));
+      bindVisualizeImg(img,target);
     }else{
       const curSrc=(img.getAttribute('src')||'').trim();
       if(curSrc&&!/^(?:https?:|data:|blob:)/i.test(curSrc)&&sid){
         target='/api/sessions/'+encodeURIComponent(sid)+'/file-raw?path='+encodeURIComponent(curSrc)+(baseDir?'&base='+encodeURIComponent(baseDir):'');
-        Tatai.net.image(target,url=>img.setAttribute('src',url));
+        bindVisualizeImg(img,target);
       }
     }
     img.addEventListener('click',event=>{
@@ -588,7 +598,7 @@ function fetchVisualizeHtml(sid,path){
   if(visualizeInFlight.has(cacheKey))return visualizeInFlight.get(cacheKey);
   const rawUrl='/api/sessions/'+encodeURIComponent(sid)+'/file-raw?path='+encodeURIComponent(path);
   const promise=(async()=>{
-    const response=await Tatai.net.request(rawUrl,{cache:'no-store'});
+    const response=await Tatai.net.request(rawUrl,{cache:'no-store',priority:'low'});
     if(!response||!response.ok)throw Error('HTTP '+(response?.status||'error'));
     const text=await response.text();
     writeVisualizeCache(cacheKey,text);

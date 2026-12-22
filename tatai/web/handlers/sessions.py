@@ -1044,7 +1044,32 @@ class SessionHandlers:
         except OSError as exc:
             self.send_json(500, {'error': f'读取文件失败：{str(exc)[:200]}'})
             return
-        if not download and content_type.startswith('image/'):
-            self.send_cached_bytes(data, content_type, cache='private, max-age=0, must-revalidate', extra_headers=extra_headers)
+        base_type = (content_type or '').split(';', 1)[0].strip().lower()
+        ext = resolved.suffix.lower()
+        is_remote = self.current_principal().kind in {'remote_device', 'share_guest'}
+        compressible = (
+            base_type.startswith('text/')
+            or base_type in {
+                'application/json', 'application/javascript', 'application/xml',
+                'application/xhtml+xml', 'image/svg+xml',
+            }
+            or ext in {
+                '.html', '.htm', '.svg', '.json', '.jsonl', '.md', '.markdown', '.txt', '.log',
+                '.csv', '.tsv', '.xml', '.yaml', '.yml', '.toml', '.ini', '.conf', '.cfg',
+                '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.css', '.scss', '.py', '.go',
+                '.java', '.kt', '.swift', '.rs', '.c', '.h', '.cpp', '.sh', '.sql', '.diff', '.patch',
+            }
+        )
+        if not download and compressible:
+            self.send_cached_bytes(
+                data, content_type, cache='private, max-age=0, must-revalidate',
+                extra_headers=extra_headers, compress=True,
+            )
+        elif not download and base_type.startswith('image/'):
+            from tatai.core.image_preview import maybe_optimize_remote_image
+            out_data, out_type = maybe_optimize_remote_image(data, content_type, remote=is_remote)
+            self.send_cached_bytes(
+                out_data, out_type, cache='private, max-age=0, must-revalidate', extra_headers=extra_headers,
+            )
         else:
             self.send_bytes(200, data, content_type, extra_headers=extra_headers)
