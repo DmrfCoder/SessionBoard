@@ -608,6 +608,120 @@ class MultiAgentTeamsTests(unittest.TestCase):
                 assert_question(codex_sid, 'native')
                 self.assertEqual([call.args for call in native.call_args_list], [(codex_sid,)] * 3)
 
+    def test_delegation_specs_respect_markdown_and_scope(self):
+        roles = teams.active_roles(teams.daily_dev_preset())
+        example = '<tower-delegate to="example"><tower-spec>样例</tower-spec></tower-delegate>'
+        code = f'`{example}`\n\n> ~~~xml\n> {example}\n> ~~~'
+        brief = '修复解析器\n```xml\n</tower-spec></tower-delegate>\n```\n保留示例中的标签'
+        delegation = f'<tower-delegate to="coder"><tower-spec>{brief}</tower-spec></tower-delegate>'
+        for outer, expected in (('', brief), ('<tower-spec>独立方案</tower-spec>\n', '独立方案')):
+            with self.subTest(outer=outer):
+                raw = f'{outer}{code}\n\n{delegation}'
+                spec, stripped = teams.extract_and_strip_spec(raw)
+                self.assertEqual(spec, expected)
+                self.assertEqual(stripped, f'{code}\n\n<tower-delegate to="coder">{brief}</tower-delegate>')
+                for reply in (raw, stripped):
+                    orders, failures = teams.parse_delegations_with_diagnostics(reply, roles)
+                    self.assertEqual([(target['id'], text) for target, text, *_ in orders], [('coder', brief)])
+                    self.assertEqual(failures, [])
+        self.assertEqual(teams.extract_and_strip_spec(code), ('', code))
+        self.assertEqual(teams.parse_delegations_with_diagnostics(code, roles), ([], []))
+
+    def test_delegation_diagnostics_list_every_failed_opening(self):
+        roles = teams.active_roles(teams.daily_dev_preset())
+        raw = '\n'.join((
+            '<tower-delegate to="coder">缺少闭合标签',
+            '<tower-delegate to="missing">指派给未知角色</tower-delegate>',
+            '<tower-delegate to="coder">  </tower-delegate>',
+            '<tower-delegate to="coder" to="ops">重复角色</tower-delegate>',
+            '<tower-delegate to="coder" fallback>属性缺值</tower-delegate>',
+            '<tower-delegate="coder">属性缺少键名</tower-delegate>',
+            '<tower-delegate to="coder">正常工单</tower-delegate>',
+            '<tower-delegate to="coder"',
+        ))
+        orders, failures = teams.parse_delegations_with_diagnostics(raw, roles)
+        self.assertEqual([(target['id'], brief) for target, brief, *_ in orders], [('coder', '正常工单')])
+        self.assertEqual([(item['line'], item['code']) for item in failures], [
+            (1, 'unclosed_tag'), (2, 'invalid_role'), (3, 'empty_brief'),
+            (4, 'duplicate_attribute'), (5, 'malformed_attributes'), (6, 'malformed_attributes'), (8, 'unclosed_tag'),
+        ])
+
+    def test_invalid_delegations_correct_twice_then_pause_and_resume(self):
+        sid = 'delegation-parse-error'
+        self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity', 'cwd': str(self.workspace)}
+        teams.enable_team_session(sid, teams.daily_dev_preset())
+        malformed = (
+            '已开工。\n<tower-spec>修复派单</tower-spec>\n'
+            '<tower-delegate to="coder">缺少闭合标签\n'
+            '<tower-delegate to="missing">未知角色</tower-delegate>\n'
+            '<tower-delegate to="coder">  </tower-delegate>'
+        )
+        worker = Mock(side_effect=[(malformed, None), (malformed, None), ('已经开始处理。', None)])
+        with patch.object(team_orchestrator.proposal_review, 'should_review_proposal') as proposal, \
+             patch.object(team_orchestrator, '_audit_closing_reply') as gate:
+            team_orchestrator.start_team_turn(self.board, sid, prompt='修复派单解析', worker_executor=worker)
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+            proposal.assert_not_called()
+            gate.assert_not_called()
+        self.assertEqual(worker.call_count, 3)
+        for call in worker.call_args_list[1:]:
+            self.assertIn('3 条派单解析失败', call.args[2])
+            self.assertIn('@missing', call.args[2])
+        state = teams.get_team_session(sid)['state']
+        cp = state['checkpoint']
+        self.assertEqual(state['status'], 'paused_checkpoint')
+        self.assertEqual(cp['kind'], 'delegation_parse_error')
+        self.assertEqual(cp['delegation_parse_rejects'], 2)
+        self.assertEqual([d['code'] for d in cp['parse_diagnostics']], ['unclosed_tag', 'invalid_role', 'empty_brief'])
+        entries = teams.list_ledger_entries(sid)
+        self.assertEqual(sum(e['meta'].get('kind') == 'delegation_parse_rejected' for e in entries), 3)
+        self.assertFalse(any(e['entry_kind'] in {'handoff', 'role_reply'} for e in entries))
+
+        repaired = Mock(side_effect=[
+            ('<tower-delegate to="coder"><tower-spec>修复派单</tower-spec></tower-delegate>', None),
+            ('修复并验证完成。', None), ('已完成修复。', None),
+        ])
+        team_orchestrator.start_team_turn(self.board, sid, prompt='', resume_checkpoint=True, worker_executor=repaired)
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        self.assertEqual([call.args[0]['id'] for call in repaired.call_args_list], ['lead', 'coder', 'lead'])
+        self.assertIn('重新下发', repaired.call_args_list[0].args[2])
+        self.assertIn('修复派单', repaired.call_args_list[1].args[2])
+        state = teams.get_team_session(sid)['state']
+        self.assertEqual(state['status'], 'idle')
+        self.assertIsNone(state['checkpoint'])
+
+    def test_partial_delegation_failure_is_reported_with_batch_feedback(self):
+        sid = 'delegation-parse-partial'
+        self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity', 'cwd': str(self.workspace)}
+        teams.enable_team_session(sid, teams.daily_dev_preset())
+        worker = Mock(side_effect=[
+            ('<tower-delegate to="coder">执行修改</tower-delegate>\n'
+             '<tower-delegate to="missing">复核修改</tower-delegate>', None),
+            ('修改完成。', None), ('修改完成，复核尚未执行。', None),
+        ])
+        team_orchestrator.start_team_turn(self.board, sid, prompt='修复派单解析', worker_executor=worker)
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        self.assertEqual([call.args[0]['id'] for call in worker.call_args_list], ['lead', 'coder', 'lead'])
+        self.assertIn('1 条派单解析失败', worker.call_args_list[-1].args[2])
+        self.assertIn('修改完成', worker.call_args_list[-1].args[2])
+        warnings = [e for e in teams.list_ledger_entries(sid) if e['meta'].get('kind') == 'delegation_parse_warning']
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('@missing', warnings[0]['text'])
+
+    def test_delegation_parse_error_pauses_at_the_turn_budget(self):
+        sid = 'delegation-parse-budget'
+        self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity', 'cwd': str(self.workspace)}
+        teams.enable_team_session(sid, dict(teams.daily_dev_preset(), max_hops=1))
+        worker = Mock(return_value=('<tower-delegate to="coder">工单缺少闭合标签', None))
+        team_orchestrator.start_team_turn(self.board, sid, prompt='修复派单解析', worker_executor=worker)
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        self.assertEqual(worker.call_count, 2)
+        state = teams.get_team_session(sid)['state']
+        self.assertEqual(state['status'], 'paused_checkpoint')
+        self.assertEqual(state['checkpoint']['kind'], 'delegation_parse_error')
+        self.assertEqual(state['checkpoint']['delegation_parse_rejects'], 1)
+        self.assertIn('预算已用尽', state['checkpoint']['reason'])
+
     def test_per_delegation_cli_authorization_and_notice(self):
         sid = '54d5a92f-a07d-48b0-8c61-73c79f4519ec'
         cfg = teams.daily_dev_preset()
@@ -1187,6 +1301,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
             self.board, sid, prompt='请验证刚才写的登录弹窗交互', worker_executor=fake_executor
         )
         self.assertTrue(_wait_until(lambda: teams.public_session_info(sid, data_dir=self.data)['status'] == 'idle'))
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
 
         # Verifier saw imported baseline history ("LoginModal.jsx 初版代码"), while Coder did NOT re-receive its own baseline!
         self.assertIn('LoginModal.jsx 初版代码', seen_prompts['verifier'][0])
@@ -1327,7 +1442,8 @@ class MultiAgentTeamsTests(unittest.TestCase):
             routes.post_interrupt(handler, '', match)
             handler.handle_claude_answer.assert_called_once_with(worker_sid)
             handler.handle_claude_stop.assert_called_once_with(worker_sid)
-            with patch.object(routes, '_installed_hosts_map', return_value={}), patch.object(routes, '_can_sync_known_computers', return_value=False):
+            with patch.object(routes, '_installed_hosts_map', return_value={}), \
+                 patch.object(routes, 'can_sync_private_ui_preferences', return_value=False):
                 routes.get_sessions(handler, '', None)
             rows = handler.send_json.call_args.args[1]['sessions']
             self.assertEqual([task['session_id'] for task in rows], [root_sid])
@@ -1740,6 +1856,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
             self.board, sid, prompt='执行测试', worker_executor=lambda role, fp, ins: ('   ', 'bbbbbbbb-1111-4222-8333-444444444444')
         )
         self.assertTrue(_wait_until(lambda: (teams.public_session_info(sid, data_dir=self.data) or {}).get('status') == 'failed'))
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
         pub = teams.public_session_info(sid, data_dir=self.data)
         self.assertIn('未返回任何有效内容', pub['last_error'])
 

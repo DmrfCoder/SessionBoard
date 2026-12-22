@@ -122,6 +122,37 @@ class FinalGateTests(unittest.TestCase):
         self.assertEqual(kwargs['user_goal'], question)
         self.assertIn('独立、完整地正面回应用户原始问题', args[3])
 
+    def test_short_followup_with_pending_plan_reaches_gate_without_execution_receipts(self):
+        from tatai.core import team_orchestrator
+        from tatai.web.handlers import worktree
+
+        for followup, proposal_flag, spec in (
+            ('继续完成', False, '先修复派单解析，再运行定向回归。'),
+            ('做呀', True, ''),
+        ):
+            with self.subTest(followup=followup):
+                board, sid = self._start_team_turn_fixture(self.cfg, last_turn_was_proposal=proposal_flag)
+                if spec:
+                    teams.append_ledger_entry(sid, 'spec', spec, role_id='lead')
+                with patch.object(team_orchestrator, '_run_dynamic_flow', return_value='completed') as run:
+                    team_orchestrator.start_team_turn(board, sid, prompt=followup)
+                args, kwargs = run.call_args
+                if spec:
+                    self.assertIn(spec, args[4])
+                    self.assertIn(spec, kwargs['user_goal'])
+                target = dict(model='test', effort='low', host='codex', same_family_fallback=False)
+                with patch.object(worktree, 'bound_worktree', return_value=None), \
+                     patch.object(final_gate, 'resolve_gate_target', return_value=target), \
+                     patch.object(final_gate, 'evaluate', return_value=passing_verdict()) as evaluate:
+                    audit = team_orchestrator._audit_closing_reply(
+                        board, sid, self.cfg, args[3], {'clean_reply': '已经开工。', 'reply_meta': {}},
+                        teams.normalize_final_gate(self.cfg.get('final_gate')), '',
+                        user_goal=kwargs['user_goal'], turn_user_text=kwargs['turn_user_text'],
+                        turn_start_seq=kwargs['turn_start_seq'], initial_workspace={}, round_number=1, stop_event=None,
+                    )
+                evaluate.assert_called_once()
+                self.assertIsNotNone(audit)
+
     def test_design_revision_requires_explicit_authorization_to_execute(self):
         from tatai.core import team_orchestrator
 

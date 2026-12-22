@@ -795,18 +795,21 @@ class ScheduleEngineTests(unittest.TestCase):
         self.assertEqual(self.settled(third)['status'], 'failed')
         self.assertFalse(self.board.sessions['s-1'].get('app_unread'))
 
-    def test_probe_paused_without_wakeup_marks_unread_and_can_be_read(self):
+    def test_exhausted_chain_parks_other_watch_without_extra_wakeup_and_marks_unread(self):
         self.session(status='completed', app_unread=False, updated_at=self.wall - 15)
         self.board.read_markers = {'s-1': self.wall - 15}
         self.use_patch(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json')
-        job = self.predicate('raise RuntimeError("探针失效")', max_consecutive_failures=1, max_wakeups=1)
+        first = self.job(job_kind='async_watch', max_wakeups=1)
+        job = self.predicate('raise RuntimeError("用尽唤醒额度后不执行探针")', root_run_id=first['root_run_id'])
         jid = job['job_id']
-        self.assertIsNotNone(store.consume_watch_wakeup(jid, complete=False, now=self.wall))
-        with patch.object(engine_mod, 'persist_observed') as persist:
+        self.assertIsNotNone(store.consume_watch_wakeup(first['job_id'], now=self.wall))
+        with (patch.object(engine_mod, 'persist_observed') as persist,
+              patch.object(self.engine, '_run_script') as script):
             result = self.settled(self.engine.trigger_now(jid))
             persist.assert_called_once_with(self.board)
-        self.assertEqual((result['status'], result['request_id']), ('failed', None))
-        self.assertEqual(store.get_job(jid)['status'], 'paused_error')
+            script.assert_not_called()
+        self.assertEqual((result['status'], result['request_id']), ('skipped', None))
+        self.assertEqual(store.get_job(jid)['watch_meta']['paused_by'], 'limit_wakeups')
         self.assertEqual(self.dispatched, [])
         task = self.board.sessions['s-1']
         self.assertEqual((task['updated_at'], task['last_activity_at']), (self.wall, self.wall))
@@ -996,18 +999,38 @@ class ScheduleEngineTests(unittest.TestCase):
 
     def test_expired_watch_wakes_once_even_when_misfire_policy_would_skip(self):
         self.session()
-        job = self.predicate('raise AssertionError("过期不执行脚本")\n', ttl_seconds=60)
+        job = self.predicate('raise AssertionError("过期不执行脚本")\n', ttl_seconds=60, chain_ttl_seconds=60)
         self.wall += 2000
         self.mono += 2000
         with patch.object(self.engine, '_run_script') as script:
             run, = self.engine.tick_once()
             self.assertTrue(self.dispatch_event.wait(2))
             script.assert_not_called()
-        self.assertIn('已达截止时间，禁止继续续挂', self.dispatched[0][1]['prompt'])
-        self.assertEqual(store.get_job(job['job_id'])['status'], 'completed')
+        instructions, context = self.observe_context()
+        self.assertIn('禁止自行续挂', instructions)
+        self.assertIn('兜底报告', instructions)
+        self.assertEqual(context['paused_by'], 'limit_expired')
+        self.assertEqual(store.get_job(job['job_id'])['status'], 'paused')
         self.complete()
         self.assertEqual(self.settled(run)['watch_trigger'], 'expired')
         self.assertEqual(self.engine.tick_once(), [])
+
+    def test_stage_expiry_dispatch_prompts_for_progress_without_parking(self):
+        self.session()
+        job = self.predicate('raise AssertionError("过期不执行脚本")', ttl_seconds=60)
+        initial = self.wall
+        self.wall += 60
+        self.mono += 60
+        run, = self.engine.tick_once()
+        instructions, context = self.observe_context()
+        self.assertIn('新的单段等待窗口', instructions)
+        self.assertIn('空转熔断', instructions)
+        self.assertEqual((context['watch_trigger'], context['stage_expired']), ('stage_expired', True))
+        self.assertEqual((context['chain_expires_at'], context['stalled_wakeups'], context['remaining_wakeups']),
+                         (initial + 28800, 0, 7))
+        self.assertEqual(store.get_job(job['job_id'])['status'], 'completed')
+        self.complete()
+        self.assertEqual(self.settled(run)['watch_trigger'], 'stage_expired')
 
     def test_busy_watch_wakeup_is_canceled_by_job_or_session(self):
         for action in ('pause', 'delete', 'session', 'store_only'):
@@ -1114,7 +1137,7 @@ class ScheduleEngineTests(unittest.TestCase):
         self.assertTrue(self.dispatch_event.wait(2))
         self.assertIsNotNone(store.get_run(run['run_id'])['request_id'])
         with patch.object(self.engine, '_interrupt') as interrupt:
-            self.assertEqual(store.pause_job(jid)['status'], 'completed')
+            self.assertEqual(store.pause_job(jid)['status'], 'paused')
             self.engine.cancel_pending_job_runs(jid)
             self.engine.cancel_pending_session_watch_runs('s-1')
             self.complete()
@@ -1147,8 +1170,10 @@ class ScheduleEngineTests(unittest.TestCase):
         run = store.create_manual_run(job['job_id'], now=self.wall)
         store.consume_watch_wakeup(job['job_id'], now=self.wall, run_id=run['run_id'], trigger='relay')
         self.engine.start()
-        self.assertTrue(self.dispatch_event.wait(2))
-        self.assertIn('最后一次唤醒，禁止继续续挂', self.dispatched[0][1]['prompt'])
+        instructions, context = self.observe_context()
+        self.assertIn('已停靠', instructions)
+        self.assertIn('禁止自行续挂', instructions)
+        self.assertEqual((context['paused_by'], context['remaining_wakeups']), ('limit_wakeups', 0))
         with self.assertRaisesRegex(store.ScheduleValidationError, '预算'):
             self.job(job_kind='async_watch', root_run_id=job['root_run_id'])
         self.complete()

@@ -51,16 +51,41 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
         by_sid = {row['session_id']: row for row in rows}
         self.assertNotIn('async_watches', by_sid[other_sid])
         watch = by_sid[SID]['async_watches'][0]
-        self.assertEqual(set(watch), set('job_id name status mode summary external_ids stage root_run_id check_count wakeup_count chain_wakeups max_wakeups interval_seconds next_run_at expires_at last_check_at last_check_excerpt paused_reason paused_by last_error consecutive_failures'.split()))
+        self.assertEqual(set(watch), set((
+            'job_id name status mode summary external_ids stage root_run_id check_count wakeup_count '
+            'chain_wakeups max_wakeups interval_seconds next_run_at expires_at chain_expires_at stalled_wakeups '
+            'can_extend default_extend_seconds last_check_at last_check_excerpt paused_reason paused_by last_error '
+            'consecutive_failures'
+        ).split()))
         self.assertEqual((watch['job_id'], watch['status'], watch['mode'], watch['check_count']),
                          (job['job_id'], 'active', 'relay', 1))
         self.assertEqual(watch['external_ids'], ['query-1'])
+        self.assertEqual((watch['chain_expires_at'], watch['max_wakeups'], watch['stalled_wakeups']),
+                         (job['created_at'] + 28800, 8, 0))
+        self.assertTrue(watch['can_extend'])
+        self.assertEqual(watch['default_extend_seconds'], 14400)
         self.assertEqual(len(watch['last_check_excerpt']), 240)
         schedule_store.pause_session_watches(SID, reason='用户追问', paused_by='user_followup')
         _, _, rows = self.sessions()
         paused = next(row for row in rows if row['session_id'] == SID)['async_watches'][0]
         self.assertEqual((paused['status'], paused['paused_reason'], paused['paused_by']),
                          ('paused', '用户追问', 'user_followup'))
+
+    def test_parked_watch_stays_visible_and_can_extend(self):
+        job = self.watch(ttl_seconds=60, chain_ttl_seconds=60)
+        schedule_store.consume_watch_wakeup(job['job_id'], now=job['expires_at'])
+        _, headers, rows = self.sessions()
+        parked, = rows[0]['async_watches']
+        self.assertEqual((parked['status'], parked['paused_by'], parked['next_run_at']),
+                         ('paused', 'limit_expired', None))
+        self.assertTrue(parked['can_extend'])
+        self.assertIsNone(parked['last_error'])
+        schedule_store.extend_watch(job['job_id'], now=job['expires_at'])
+        status, _, rows = self.sessions(tag=headers['ETag'])
+        self.assertEqual(status, 200)
+        active, = rows[0]['async_watches']
+        self.assertEqual((active['status'], active['paused_by'], active['max_wakeups']), ('active', None, 14))
+        self.assertEqual(active['chain_expires_at'], job['expires_at'] + 14400)
 
     def test_probe_error_fields_exposed_and_bounded(self):
         job = self.watch()
@@ -115,7 +140,7 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
         rows = routes._session_summary_rows(self.server, is_local=True, include_watches=True)
         self.assertEqual(rows[0]['async_watches'][0]['summary'], '等待查询')
 
-    def test_active_watch_mutes_rows_without_exposing_watch_details(self):
+    def test_active_watch_preserves_unread_without_exposing_watch_details(self):
         self.session['app_unread'] = True
         self.assertTrue(routes.serialize_session_by_id(self.server, SID)['unread'])
         self.watch()
@@ -125,7 +150,7 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
             routes.serialize_session_by_id(self.server, SID),
             guest[0],
         ):
-            self.assertFalse(row['unread'])
+            self.assertTrue(row['unread'])
             self.assertNotIn('async_watches', row)
         self.session['last_error'] = '查询需要处理'
         self.assertTrue(routes.serialize_session_by_id(self.server, SID)['unread'])
@@ -161,11 +186,11 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
                 count.reset_mock()
 
             job = self.watch(now=now, dedupe_key='query-1')
-            check_change((0, 0, 1, 0))
+            check_change((1, 1, 1, 0))
             schedule_store.pause_job(job['job_id'])
             check_change((1, 1, 0, 0))
             schedule_store.resume_job(job['job_id'])
-            check_change((0, 0, 1, 0))
+            check_change((1, 1, 1, 0))
 
             self.session.update(prompt_at=now + 10, last_activity_at=now + 15)
             check_change((1, 1, 1, 0))
@@ -182,10 +207,10 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
             check_change((1, 1, 1, 0), changed=False)
             rearmed = self.watch(now=now + 20, dedupe_key='query-1')
             self.assertEqual(rearmed['job_id'], job['job_id'])
-            check_change((0, 0, 1, 0))
+            check_change((1, 1, 1, 0))
             status, _, rows = self.sessions(tag=headers['ETag'])
             self.assertEqual(status, 200)
-            self.assertFalse(next(row for row in rows if row['session_id'] == SID)['unread'])
+            self.assertTrue(next(row for row in rows if row['session_id'] == SID)['unread'])
 
             self.session.update(prompt_at=now + 30, last_activity_at=now + 35)
             check_change((1, 1, 1, 0))

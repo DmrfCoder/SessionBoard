@@ -132,6 +132,7 @@ _active_runs = {}  # root_session_id -> _TeamRunContext
 _parallel_state_lock = threading.RLock()
 _LOG = logging.getLogger(__name__)
 _PROBE_REJECTION_LIMIT = 2
+_DELEGATION_PARSE_REJECTION_LIMIT = 2
 _ASYNC_HANDOFF_REJECTION_LIMIT = 2
 _WATCH_STOP_REASON = '用户手动停止会话，已自动暂停关联守望'
 _CODEX_TOP_LEVEL_KEY_RE = re.compile(r'''(approval_policy|sandbox_mode)\s*=\s*["']([^"']*)["']\s*(?:#.*)?$''')
@@ -6872,9 +6873,12 @@ def _execute_role_attempt(
         verdict, verdict_reason = teams.parse_verdict(
             delegation_reply, default='PASS' if team_cfg.get('mode') == 'pipeline' else None,
         )
-    delegations = (
-        teams.parse_delegations_v4(delegation_reply, teams.active_roles(team_cfg))
-        if allow_delegation or (dynamic_controller and is_coordinator) else []
+    delegations, delegation_diagnostics = (
+        teams.parse_delegations_with_diagnostics(
+            delegation_reply, teams.active_roles(team_cfg),
+            include_fresh=True, include_verify=True, include_parallel=True, include_routing=True,
+        )
+        if allow_delegation or (dynamic_controller and is_coordinator) else ([], [])
     )
     blocked_escalations = []
     if delegations and team_cfg.get('mode') != 'pipeline':
@@ -6900,7 +6904,9 @@ def _execute_role_attempt(
         delegations = [item for item in delegations if not item[7].get('escalate')]
     frontline = entry_id != coord_id and role['id'] == entry_id and effective_allow_escalation
     deferred_spec_seq = None
-    if is_coordinator and not turn_read_only and state.get('active_internal_worktree_task') != 'resolve_conflict':
+    invalid_dispatch_draft = dynamic_controller and defer_terminal_commit and delegation_diagnostics and not delegations
+    if (is_coordinator and not turn_read_only and not invalid_dispatch_draft
+            and state.get('active_internal_worktree_task') != 'resolve_conflict'):
         if spec_text and not frontline:
             spec_turn_seq = turn_start_seq or state.get('turn_start_seq') or 0
             if defer_terminal_commit and not delegations and teams.is_architect_coordinator(
@@ -6929,7 +6935,7 @@ def _execute_role_attempt(
     ):
         probe_error = '本步禁用探针后，主控仍未提供有效正文、进度或委派'
     elif (allow_probe and dynamic_controller and is_coordinator and team_cfg.get('mode') == 'dynamic'
-            and not preserve_active_roles and not delegations and not expect_verdict
+            and not preserve_active_roles and not delegations and not delegation_diagnostics and not expect_verdict
             and teams.normalize_action_mode(role.get('action_mode')) != 'review' and not role.get('review_gate')):
         probe_directive = teams.parse_probe_directive(control_reply)
         if not probe_directive:
@@ -7064,6 +7070,7 @@ def _execute_role_attempt(
         'verdict': verdict,
         'verdict_reason': verdict_reason,
         'delegations': delegations,
+        'delegation_diagnostics': delegation_diagnostics,
         'blocked_escalations': blocked_escalations,
         'probe_directive': probe_directive,
         'probe_error': probe_error,
@@ -7102,7 +7109,7 @@ def _execute_role_attempt(
         raise _SubtaskCanceledByCoordinator(reply_meta)
     defer_handoff = (async_handoff is not None and dynamic_controller and is_coordinator
                      and not turn_read_only and not delegations)
-    if not defer_commit and not blocked_escalation_draft and not defer_handoff and not (
+    if not defer_commit and not blocked_escalation_draft and not defer_handoff and not invalid_dispatch_draft and not (
         defer_terminal_commit and terminal_reply
     ):
         if (frontline and dynamic_controller and defer_terminal_commit and not turn_read_only
@@ -7285,6 +7292,8 @@ def _record_harness_pause_checkpoint(
     dynamic_wave_budget_charged=False,
     dynamic_probe_rejections=0,
     proposal_review_rejects=0,
+    delegation_parse_rejects=0,
+    parse_diagnostics=None,
     dynamic_handoff_logged=False,
     escalated_to_coordinator=False,
     pending_escalation_takeover=False,
@@ -7341,6 +7350,8 @@ def _record_harness_pause_checkpoint(
         **({'dynamic_wave_budget_charged': True} if dynamic_wave_budget_charged else {}),
         **({'dynamic_probe_rejections': dynamic_probe_rejections} if dynamic_probe_rejections else {}),
         **({'proposal_review_rejects': proposal_review_rejects} if proposal_review_rejects else {}),
+        **({'delegation_parse_rejects': delegation_parse_rejects} if delegation_parse_rejects else {}),
+        **({'parse_diagnostics': parse_diagnostics} if parse_diagnostics else {}),
         'dynamic_handoff_logged': bool(dynamic_handoff_logged),
         **({'pending_coordinator_summary': True} if pending_coordinator_summary else {}),
         **({
@@ -7553,6 +7564,11 @@ def _record_dynamic_pause_checkpoint(board, root_sid, checkpoint, *, role_id, le
             )
     board.bump_event_seq()
     return 'paused_checkpoint'
+
+
+def _delegation_failure_summary(diagnostics):
+    details = '；'.join(f'第 {item["line"]} 行：{item["reason"]}' for item in diagnostics[:8])
+    return f'{len(diagnostics)} 条派单解析失败（{details}{"；其余见账本" if len(diagnostics) > 8 else ""}）'
 
 
 def dismiss_design_checkpoint(board, root_sid, checkpoint_id=None):
@@ -8546,6 +8562,7 @@ def _audit_closing_reply(
         'turn_user_prompt': stripped_turn_text,
         'user_goal': user_goal,
         'has_task_imperative': has_turn_imperative,
+        'has_pending_plan': bool(team_state.get('continuing_pending_plan')),
         'has_delivery_activity': bool(executed_roles or attributed_changed_files or turn_committed),
         'executed_roles': executed_roles,
         'changed_files': attributed_changed_files,
@@ -11029,6 +11046,8 @@ def _run_dynamic_flow(
     wave_budget_charged = bool((frame or {}).get('wave_budget_charged'))
     architect_feedback = dict((frame or {}).get('architect_feedback') or {})
     proposal_review_rejects = _safe_nonneg_int((frame or {}).get('proposal_review_rejects'))
+    delegation_parse_rejects = _safe_nonneg_int((frame or {}).get('delegation_parse_rejects'))
+    unresolved_delegation_diagnostics = list((frame or {}).get('parse_diagnostics') or [])
     proposal_review_cfg = proposal_review.normalize_proposal_review_config(team_cfg)
     stage_exec_secs = float((frame or {}).get('stage_exec_secs', 0.0))
     stage_uncached_tokens = int((frame or {}).get('stage_uncached_tokens', 0))
@@ -11255,6 +11274,8 @@ def _run_dynamic_flow(
             **({'dynamic_architect_feedback': dict(architect_feedback)} if architect_feedback else {}),
             'dynamic_probe_rejections': probe_rejections,
             **({'proposal_review_rejects': proposal_review_rejects} if proposal_review_rejects else {}),
+            **({'delegation_parse_rejects': delegation_parse_rejects} if delegation_parse_rejects else {}),
+            **({'parse_diagnostics': unresolved_delegation_diagnostics} if unresolved_delegation_diagnostics else {}),
             'stage_exec_secs': round(stage_exec_secs, 1),
             'stage_uncached_tokens': stage_uncached_tokens,
             'stage_duration_notified_windows': stage_duration_notified_windows,
@@ -11794,7 +11815,7 @@ def _run_dynamic_flow(
             probe_followup_images = []
             consumed_probe_mid_turn_prompts, probe_mid_turn_prompts = probe_mid_turn_prompts, []
             coord_t0 = time.monotonic()
-            allow_probe = probe_rejections < _PROBE_REJECTION_LIMIT
+            allow_probe = not unresolved_delegation_diagnostics and probe_rejections < _PROBE_REJECTION_LIMIT
             step_prompt = current_prompt
             if (architect_active and first_step and not closing_step and not pending_escalation_takeover
                     and proposal_review.has_proposal_request_signal(proposal_user_text)):
@@ -11847,8 +11868,10 @@ def _run_dynamic_flow(
             pending_escalation_takeover = False
             first_step = False
             track_step_writer(current_role, res)
+            parse_diagnostics = res.get('delegation_diagnostics') or []
             if res.get('blocked_escalations') and not (
-                res['delegations'] or res.get('probe_directive') or res.get('probe_error')
+                res['delegations'] or parse_diagnostics or unresolved_delegation_diagnostics
+                or res.get('probe_directive') or res.get('probe_error')
             ):
                 consecutive_bounces = 0
                 for entry in reversed(teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)):
@@ -11905,6 +11928,62 @@ def _run_dynamic_flow(
                 )
                 if escalate:
                     auto_escalation_reason = esc_code
+            dispatch_warning = ''
+            if not delegations and not auto_escalation_reason and (parse_diagnostics or unresolved_delegation_diagnostics):
+                unresolved_delegation_diagnostics = parse_diagnostics or unresolved_delegation_diagnostics
+                summary = _delegation_failure_summary(unresolved_delegation_diagnostics)
+                retry_prompt = (
+                    f'上一条派单未生效。{summary}。'
+                    '请按当前角色名册和原任务要求重新下发待执行工单。每条使用成对的 '
+                    '<tower-delegate to="角色名册中的标识">具体任务</tower-delegate>，'
+                    '正文不能为空，派单标签不要放在 Markdown 代码中。请直接重派，严禁口头宣称已开干或提前结单。'
+                )
+                stage_exhausted = _stage_budget_reached()
+                budget_exhausted = stage_exhausted or budget_hops >= hop_budget
+                paused = budget_exhausted or delegation_parse_rejects >= _DELEGATION_PARSE_REJECTION_LIMIT
+                teams.append_ledger_entry(
+                    root_sid, 'system', f'{summary}。' + ('派单已暂停。' if paused else '已退回主控纠偏。'),
+                    role_id=current_role['id'], meta={
+                        'kind': 'delegation_parse_rejected',
+                        'parse_diagnostics': unresolved_delegation_diagnostics,
+                        'delegation_parse_rejects': delegation_parse_rejects + int(not paused),
+                    },
+                )
+                if paused:
+                    budget_reason = '本轮执行预算已用尽。' if budget_exhausted else '自动纠偏已达上限。'
+                    reason = f'派单指令异常，本次未启动执行角色。{budget_reason}{summary}。'
+                    checkpoint = _build_dynamic_guard_checkpoint(
+                        kind='delegation_parse_error', target_role=current_role, reason=reason,
+                        pending_instruction=retry_prompt, coordinator_role_id=None,
+                        total_hops=total_hops, budget_hops=budget_hops, hop_budget=hop_budget,
+                        escalated_to_coordinator=escalated_to_coordinator,
+                        user_goal=user_goal, role_mandates=role_mandates,
+                        extra_fields={
+                            **checkpoint_progress(), 'pending_coordinator_summary': True,
+                            **({'hop_limit_kind': 'stage_budget'} if stage_exhausted else {}),
+                        },
+                    )
+                    return _record_dynamic_pause_checkpoint(
+                        board, root_sid, checkpoint, role_id=current_role['id'], ledger_text=reason,
+                    )
+                delegation_parse_rejects += 1
+                budget_hops += 1
+                current_prompt = retry_prompt
+                pending_coordinator_summary = True
+                step_harness_override = active_override
+                save_coordinator_checkpoint(current_prompt, closing=True)
+                teams.update_team_state(root_sid, budget_hop_count=budget_hops)
+                board.bump_event_seq()
+                continue
+            unresolved_delegation_diagnostics = []
+            if parse_diagnostics:
+                summary = _delegation_failure_summary(parse_diagnostics)
+                dispatch_warning = f'{summary}，这部分工单未执行。请检查并补派，避免将其计入已完成工作。'
+                teams.append_ledger_entry(
+                    root_sid, 'system', dispatch_warning, role_id=current_role['id'],
+                    meta={'kind': 'delegation_parse_warning', 'parse_diagnostics': parse_diagnostics},
+                )
+                board.bump_event_seq()
             if res.get('frontline_reply_deferred') and not auto_escalation_reason:
                 _commit_role_reply(board, root_sid, current_role, res, clear_active_worker=True)
             if not delegations and not auto_escalation_reason:
@@ -12279,6 +12358,8 @@ def _run_dynamic_flow(
                     f"升级原因与摸底交接：\n{brief}\n"
                     f"一线执行反馈：\n{_format_delegation_feedback(current_role, res)}"
                 )
+                if dispatch_warning:
+                    escalation_prompt += f'\n\n{dispatch_warning}'
                 if auto_escalation_reason:
                     orders = '\n'.join(f"- @{item[0]['mention']}：{item[1][:280]}" for item in delegations[:8])
                     draft = res.get('spec_text') or res.get('design_confirm_summary') or ''
@@ -12354,10 +12435,10 @@ def _run_dynamic_flow(
                 res, deferred_orders=deferred_orders, closing=False,
             )
             if archive_retry_prompt:
-                current_prompt = archive_retry_prompt
+                current_prompt = f'{archive_retry_prompt}\n\n{dispatch_warning}' if dispatch_warning else archive_retry_prompt
                 step_harness_override = active_override
                 continue
-            feedback_blocks = []
+            feedback_blocks = [dispatch_warning] if dispatch_warning else []
             resumed_first_handoff_logged = False
             prelogged_indices = set()
             resumed_first_override = None
@@ -13963,6 +14044,8 @@ def start_team_turn(
             role_id = explicit_mentioned_role['id']
             state_updates['sticky_role_id'] = None if role_id == teams.entry_role_id(team_cfg) else role_id
         state_updates['post_stop_turn'] = 'followup' if post_stop_human_turn else None
+        if not resume_checkpoint:
+            state_updates['continuing_pending_plan'] = False
         if post_stop_human_turn:
             state_updates['manual_stop_active'] = False
         elif _manual_stop_is_active(state):
@@ -14150,6 +14233,10 @@ def start_team_turn(
                 and not is_worktree_conflict_trigger({'role': 'user', 'text': entry['text'],
                                                       'team_meta': entry.get('meta') or {}})
             ]
+            if original_prompt:
+                _, prior_prompt = teams.parse_user_mention(original_prompt, cur_roles)
+                prior_goals.insert(0, {'entry_kind': 'user', 'text': prior_prompt})
+
             def turn_goal(prompt):
                 return goal_anchor.continue_team_goal(prompt, prior_goals)
 
@@ -14321,12 +14408,14 @@ def start_team_turn(
                     # Historical cumulative checkpoints stored their old cap in hop_limit.
                     legacy_budget = cp.get('hop_limit') if hop_limit_kind == 'budget' else None
                     resume_budget = max(base_max_hops, int(cp.get('dynamic_hop_budget') or legacy_budget or base_max_hops))
-                    if resume_guard_kind in {'hop_limit_guard', 'convergence_guard'}:
+                    if resume_guard_kind in {'hop_limit_guard', 'convergence_guard', 'delegation_parse_error'}:
                         if hop_limit_kind == 'budget' or saved_budget_hops >= resume_budget:
                             resume_budget = max(resume_budget, saved_budget_hops) + max(1, min(10, base_max_hops))
                     convergence_state = (
                         cp.get('dynamic_convergence_state')
-                        if checkpoint_kind in {'hop_limit_guard', 'harness_unavailable', 'service_restart', 'design_confirm'} else None
+                        if checkpoint_kind in {
+                            'hop_limit_guard', 'harness_unavailable', 'service_restart', 'design_confirm', 'delegation_parse_error',
+                        } else None
                     )
                     if resume_guard_kind == 'convergence_guard':
                         convergence_state = None
@@ -14357,6 +14446,10 @@ def start_team_turn(
                         'probe_rejections': _safe_nonneg_int(cp.get('dynamic_probe_rejections')),
                         'architect_feedback': dict(cp.get('dynamic_architect_feedback') or {}),
                         'proposal_review_rejects': _safe_nonneg_int(cp.get('proposal_review_rejects')),
+                        'delegation_parse_rejects': (
+                            0 if checkpoint_kind == 'delegation_parse_error' else _safe_nonneg_int(cp.get('delegation_parse_rejects'))
+                        ),
+                        'parse_diagnostics': list(cp.get('parse_diagnostics') or []),
                         'stage_exec_secs': float(cp.get('stage_exec_secs') or 0.0),
                         'stage_uncached_tokens': int(cp.get('stage_uncached_tokens') or 0),
                         'stage_duration_notified_windows': _safe_nonneg_int(cp.get('stage_duration_notified_windows')),
@@ -14455,12 +14548,40 @@ def start_team_turn(
                           if allow_user_mention or is_scheduled_launch else {'role_mandates': {}, 'custom_plan': False})
                 role_mandates = parsed.get('role_mandates') or {}
                 goal_text = parsed.get('user_goal') or clean_text
-                user_goal = turn_goal(goal_text)
                 turn_user_text = user_text
+                _, followup_text = teams.parse_user_mention(user_text, cur_roles)
+                execution_continuation = goal_anchor.is_execution_continuation(followup_text)
+                user_goal = turn_goal(followup_text if execution_continuation else goal_text)
                 instruction = clean_text or (
                     '请查看上传的图片并按你的职责处理。' if cfg.get('mode') == 'pipeline'
                     else '请查看上传的图片并统筹处理。'
                 )
+                if not is_internal_turn and not turn_read_only and execution_continuation:
+                    pending_spec = ''
+                    for entry in reversed(prior_entries):
+                        if entry['seq'] >= turn_start_seq:
+                            continue
+                        meta = entry.get('meta') or {}
+                        if (entry['entry_kind'] == 'gate' and meta.get('gate_verdict') == 'PASS') or (
+                            entry['entry_kind'] == 'role_reply'
+                            and (_step_changed_files(meta) or meta.get('commit_deltas'))
+                        ):
+                            pending_spec = ''
+                            break
+                        if entry['entry_kind'] == 'spec' and not pending_spec:
+                            pending_spec = entry['text'].strip()
+                        if entry['entry_kind'] == 'user':
+                            _, previous_text = teams.parse_user_mention(entry['text'], cur_roles)
+                            if goal_anchor.is_substantive_goal(previous_text):
+                                break
+                    if pending_spec or state.get('last_turn_was_proposal'):
+                        teams.update_team_state(root_session_id, continuing_pending_plan=True)
+                        if pending_spec:
+                            instruction += f'\n\n请执行此前待落地的方案：\n{pending_spec}'
+                            if not goal_anchor.is_substantive_goal(goal_anchor.strip_continue_goal_prefix(user_goal)):
+                                user_goal = f'请执行此前待落地的方案：\n{pending_spec}'
+                        else:
+                            instruction += '\n\n请执行上一轮拟定的方案，并在完成后提交实际验收结果。'
                 if is_automatic_continuation:
                     if original_prompt:
                         user_goal = turn_goal(original_prompt)

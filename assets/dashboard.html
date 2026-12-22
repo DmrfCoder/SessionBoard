@@ -4095,6 +4095,15 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   border-inline-start-color: var(--status-err);
   background: color-mix(in srgb, var(--status-err) 5%, var(--bg-surface));
 }
+
+.async-watch-tag[data-tone="warning"] {
+  color: color-mix(in srgb, var(--text-primary) 65%, #ac6205);
+  background: color-mix(in srgb, #f59e0b 22%, var(--bg-surface));
+}
+.detail-watch-card[data-tone="warning"], .schedules-card[data-tone="warning"] {
+  border-inline-start: 3px solid #f59e0b;
+  background: color-mix(in srgb, #f59e0b 6%, var(--bg-surface));
+}
 .cap-sync-dialog.cn-modal {
   position: fixed;
   inset: 0;
@@ -11186,7 +11195,23 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
 
   // web/src/i18n/zh-CN.js
   var ZH_CN = {
+    teams: {
+      delegationParseError: "已拦截：主控派单指令解析异常，未能启动执行角色",
+      redelegate: "重新派发"
+    },
     schedules: {
+      limit_expired: "已达上限·待续期",
+      limit_wakeups: "唤醒用尽·待续期",
+      limit_stalled: "连续无进展·已熔断",
+      extendContinue: "续期继续 (+4h)",
+      extend: "加时 +4h",
+      endWatch: "结束守望",
+      watchRunNow: "立即复查",
+      watchResume: "恢复守望",
+      stageRemaining: "本段距上限 {time}",
+      chainRemaining: "整链上限 {time}",
+      stageExpired: "本段已达上限",
+      chainExpired: "整链已达上限",
       title: "定时任务",
       sessionEntry: "为此会话设定时提醒",
       badgeErrors: "定时任务 · {count} 个异常熔断",
@@ -11786,7 +11811,23 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       copied: "Copied",
       copyFailed: "Copy failed"
     },
+    teams: {
+      delegationParseError: "Blocked: coordinator delegation could not be parsed; no execution roles started",
+      redelegate: "Dispatch again"
+    },
     schedules: {
+      limit_expired: "Limit reached · extend to continue",
+      limit_wakeups: "Wakeups exhausted · extend to continue",
+      limit_stalled: "No progress · stopped",
+      extendContinue: "Extend & continue (+4h)",
+      extend: "Add +4h",
+      endWatch: "End watch",
+      watchRunNow: "Check now",
+      watchResume: "Resume watch",
+      stageRemaining: "Stage limit in {time}",
+      chainRemaining: "Chain limit in {time}",
+      stageExpired: "Stage limit reached",
+      chainExpired: "Chain limit reached",
       title: "Schedules",
       sessionEntry: "Schedule a reminder for this session",
       badgeErrors: "Schedules · {count} paused after errors",
@@ -22544,12 +22585,21 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       title: title2,
       dataset: { tone }
     });
-    function remainingWatchTime(expiresAt, now) {
+    const limitPauseReason = (watch) => watch.status === "paused" && ["limit_expired", "limit_wakeups", "limit_stalled"].includes(watch.paused_by || watch.watch_meta?.paused_by) ? watch.paused_by || watch.watch_meta?.paused_by : "";
+    const watchStatusTag = (watch) => {
+      const reason = limitPauseReason(watch);
+      return reason ? watchTag(t(reason), "warning") : watchTag(
+        watch.status === "paused_error" ? "探针异常" : watch.status === "active" ? "守望中" : "已暂停",
+        watch.status === "paused_error" ? "error" : watch.status === "active" ? "watching" : "paused"
+      );
+    };
+    function remainingWatchTime(expiresAt, now, kind) {
       const minutes = Math.ceil((expiresAt - now) / 60);
-      if (minutes <= 0) return "已到超时上限";
+      if (minutes <= 0) return kind ? t(kind + "Expired") : "已到超时上限";
       const hours = Math.floor(minutes / 60);
       const mins = minutes % 60;
-      return `距超时 ${hours ? hours + "h" + (mins ? " " + mins + "m" : "") : mins + "m"}`;
+      const time2 = hours ? hours + "h" + (mins ? " " + mins + "m" : "") : mins + "m";
+      return kind ? t(kind + "Remaining", { time: time2 }) : `距超时 ${time2}`;
     }
     function nextWatchCheckTime(nextRunAt, now) {
       const remaining = Math.ceil(nextRunAt - now);
@@ -22562,7 +22612,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const meta = watch.watch_meta ?? watch;
       const ids = meta.external_ids || [];
       const expiry = node("span");
-      if (Number.isFinite(watch.expires_at)) deadlines.push([expiry, watch.expires_at]);
+      const dual = Number.isFinite(watch.chain_expires_at) && watch.chain_expires_at > (watch.expires_at || 0) + 60;
+      const chainExpiry = dual ? node("span") : null;
+      if (Number.isFinite(watch.expires_at)) deadlines.push([expiry, watch.expires_at, dual ? "stage" : void 0]);
+      if (dual) deadlines.push([chainExpiry, watch.chain_expires_at, "chain"]);
       let cadence = null;
       if (showCadence) {
         if (watch.interval_seconds > 0) cadence = `${compactInterval(watch.interval_seconds)}检查`;
@@ -22575,7 +22628,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         cadence,
         `已查 ${meta.check_count ?? 0} 次`,
         watch.max_wakeups ? `唤醒 ${budget}/${watch.max_wakeups}` : null,
-        Number.isFinite(watch.expires_at) ? expiry : null
+        Number.isFinite(watch.expires_at) ? expiry : null,
+        chainExpiry
       ].filter(Boolean);
       const progress = segments.flatMap((segment, index) => index ? [" · ", segment] : [segment]);
       const extraIds = ids.length > 4 ? node(
@@ -22595,7 +22649,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     }
     function tickWatchDeadlines(deadlines, now = Date.now() / 1e3) {
       for (const [label, expiresAt, kind] of deadlines) {
-        const text = kind === "check" ? nextWatchCheckTime(expiresAt, now) : remainingWatchTime(expiresAt, now);
+        const text = kind === "check" ? nextWatchCheckTime(expiresAt, now) : remainingWatchTime(expiresAt, now, kind);
         if (label.textContent !== text) label.textContent = text;
       }
     }
@@ -22613,6 +22667,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       container.replaceChildren(...watches.map((watch) => {
         const active = watch.status === "active";
         const errored = watch.status === "paused_error";
+        const limitPaused = Boolean(limitPauseReason(watch));
         const message = node("p", { className: "async-watch-error", attrs: { role: "alert" } });
         const actions = group();
         const mutationButtons = [];
@@ -22636,10 +22691,11 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
             if (pendingWatches.get(watch.job_id) === pending) pendingWatches.delete(watch.job_id);
             for (const button of mutationButtons) button.disabled = false;
           }
-        }, "secondary", { text });
+        }, limitPaused && key === "extend" ? "primary" : "secondary", { text });
         mutationButtons.push(
-          active ? action("run-now", "立即复查") : action("resume", "恢复守望"),
-          action("delete", "取消守望")
+          limitPaused ? action("extend", t("extendContinue")) : active ? action("run-now", "立即复查") : action("resume", "恢复守望"),
+          ...active || errored && watch.can_extend !== false ? [action("extend", t("extend"))] : [],
+          action("delete", limitPaused ? t("endWatch") : "取消守望")
         );
         actions.append(
           ...mutationButtons,
@@ -22651,11 +22707,11 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         );
         return node(
           "article",
-          { className: "detail-watch-card", dataset: errored ? { tone: "error" } : {} },
+          { className: "detail-watch-card", dataset: { tone: limitPaused ? "warning" : errored ? "error" : "" } },
           group(
             node("strong", { text: watch.name }),
             watchTag(watch.mode === "observe" ? "状态观测" : watch.mode === "predicate" ? "条件守望" : "定时复查"),
-            watchTag(errored ? "探针异常" : active ? "守望中" : "已暂停", errored ? "error" : active ? "watching" : "paused"),
+            watchStatusTag(watch),
             watch.stage ? watchTag(watch.stage) : null
           ),
           watchDetails(watch, deadlines, watch.chain_wakeups ?? watch.wakeup_count ?? 0, { showCadence: true }),
@@ -22895,6 +22951,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     }
     function jobCard(v, job, countdowns, deadlines, budget) {
       const watch = job.job_kind === "async_watch";
+      const limitPaused = watch && Boolean(limitPauseReason(job));
       const path = `${API2}/${encodeURIComponent(job.job_id)}`;
       const action = (key, after = showList, tone = "secondary", label = key) => btn(label, (event) => mutate(v, event.currentTarget, `${path}/${key}`, "POST", {}, () => {
         void refreshSummary();
@@ -22909,7 +22966,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         })
       );
       confirm.hidden = true;
-      const remove = btn("delete", () => {
+      const remove = btn(limitPaused ? "endWatch" : "delete", () => {
         confirm.hidden = false;
         remove.hidden = true;
         confirm.firstElementChild.focus();
@@ -22919,11 +22976,11 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const schedule = job.schedule_kind === "cron" ? `${job.cron_expr} · ${job.timezone}` : job.schedule_kind === "interval" ? compactInterval(job.interval_seconds) : titledTime(job.run_at, job.timezone);
       return node(
         "article",
-        { className: "schedules-card", dataset: { jobId: job.job_id } },
+        { className: "schedules-card", dataset: { jobId: job.job_id, tone: limitPaused ? "warning" : "" } },
         node("h3", { text: job.name }),
         group(
           watchTag(watch ? "异步守望" : "定时任务", watch ? "watching" : void 0),
-          tag(job.status),
+          limitPaused ? watchStatusTag(job) : tag(job.status),
           tag(job.target_kind),
           job.watch_meta?.stage ? watchTag(job.watch_meta.stage) : null,
           watch && job.root_run_id ? watchTag(
@@ -22951,10 +23008,11 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         }) : null,
         job.last_error ? node("p", { className: "schedules-error", text: job.last_error }) : null,
         group(
-          !watch || job.status === "active" ? action("run-now", () => showRuns(job), "secondary", "runNow") : null,
-          job.status !== "completed" ? job.status === "active" ? action("pause") : action("resume") : null,
+          !watch || job.status === "active" ? action("run-now", () => showRuns(job), "secondary", watch ? "watchRunNow" : "runNow") : null,
+          limitPaused ? action("extend", showList, "primary", "extendContinue") : job.status !== "completed" ? job.status === "active" ? action("pause") : action("resume", showList, "secondary", watch ? "watchResume" : "resume") : null,
+          watch && (job.status === "active" || job.status === "paused_error" && job.can_extend !== false) ? action("extend") : null,
           !watch ? btn("edit", () => showEditor({ jobId: job.job_id })) : null,
-          watch && job.root_run_id && job.root_run_id !== rootRunId ? btn("chain", () => open({ rootRunId: job.root_run_id, jobKind: "async_watch" }), "secondary", { text: "查看链路" }) : null,
+          watch && job.root_run_id && (limitPaused || job.root_run_id !== rootRunId) ? btn("chain", () => open({ rootRunId: job.root_run_id, jobKind: "async_watch" }), "secondary", { text: "查看链路" }) : null,
           btn("runs", () => showRuns(job)),
           remove,
           confirm
@@ -26654,6 +26712,12 @@ function sessionRefChipsNode(refs){
 // 4) Unified Timeline rendering (role header badges, handoff cards, checkpoint cards, changed-file chips)
 // 5) Composer `@role` quick mention bar & autocomplete
 
+function delegationParseUiText(key) {
+  const fallback = key === 'redelegate' ? '重新派发' : '已拦截：主控派单指令解析异常，未能启动执行角色';
+  return typeof Tatai !== 'undefined' && Tatai.i18n?.t
+    ? Tatai.i18n.t(`teams.${key}`, {}, fallback) : fallback;
+}
+
 const teamCatalogByComputer = new Map();
 let teamCatalogComputerId = '';
 let teamCatalog = {presets: [], roles: [], host_hints: {}};
@@ -28848,6 +28912,7 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
     const cpKind = tm.kind === 'design_confirm'
       ? 'design_confirm'
       : (tm.checkpoint_kind || (tm.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm'));
+    const isParseError = cpKind === 'delegation_parse_error';
     const isDesignConfirm = cpKind === 'design_confirm';
     const isHarnessPause = cpKind === 'harness_unavailable';
     const isServiceRestart = cpKind === 'service_restart';
@@ -28867,10 +28932,17 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
       return card;
     }
     card.className = 'team-checkpoint-card'
-      + ((isHarnessPause || isServiceRestart || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
+      + ((isParseError || isHarnessPause || isServiceRestart || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
     const textWrap = document.createElement('div');
     textWrap.className = 'team-checkpoint-body';
-    if (isServiceRestart) {
+    if (isParseError) {
+      const title = document.createElement('div');
+      title.className = 'team-checkpoint-title';
+      title.textContent = delegationParseUiText('delegationParseError');
+      const detail = document.createElement('div');
+      detail.textContent = tm.reason || activeCp?.reason || item.text || '';
+      textWrap.append(title, detail);
+    } else if (isServiceRestart) {
       const title = document.createElement('div');
       title.className = 'team-checkpoint-title';
       title.textContent = `服务重启自动恢复中${tm.next_role_mention ? ` · @${tm.next_role_mention}` : ''}`;
@@ -28974,7 +29046,14 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
     const act = document.createElement('div');
     act.className = 'team-checkpoint-actions';
     if (isCurrentPause) {
-      if (isServiceRestart) {
+      if (isParseError) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'send';
+        btn.textContent = delegationParseUiText('redelegate');
+        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn, card}));
+        act.append(btn);
+      } else if (isServiceRestart) {
         const remaining = Number(activeCp?.auto_resume_until) * 1000 - Date.now();
         if (remaining > 0) {
           const hint = document.createElement('div');
@@ -29713,6 +29792,10 @@ function teamStateSummaryText(task) {
   const effectiveStatus = (tm.status === 'running' && term) ? term : tm.status;
   if (effectiveStatus === 'paused_checkpoint' && tm.checkpoint) {
     const cp = tm.checkpoint;
+    if (cp.kind === 'delegation_parse_error') {
+      return [delegationParseUiText('delegationParseError'), cp.reason,
+        `点击「${delegationParseUiText('redelegate')}」继续。`].filter(Boolean).join(' · ');
+    }
     if (cp.kind === 'design_confirm') {
       const mention = normalizeTeamMention(cp.design_coordinator_mention || cp.next_role_mention || '3-1');
       return `方案待确认：请确认上方方案后开始编码，或输入修改意见直达 @${mention} 调整。`;
@@ -30587,11 +30670,12 @@ function buildTeamFlowModel(task, msgs) {
     }
   } else if (tm.status === 'paused_checkpoint' && tm.checkpoint) {
     const cp = tm.checkpoint;
+    const isParseError = cp.kind === 'delegation_parse_error';
     const isDesignConfirm = cp.kind === 'design_confirm';
     const isHopLimitPause = cp.kind === 'hop_limit_guard';
     const isConvergencePause = cp.kind === 'convergence_guard';
     const isServiceRestart = cp.kind === 'service_restart';
-    const isHarnessPause = cp.kind === 'harness_unavailable' || (!isDesignConfirm && !isHopLimitPause && !isConvergencePause && !isServiceRestart && !!cp.blocked_role_mention);
+    const isHarnessPause = cp.kind === 'harness_unavailable' || (!isParseError && !isDesignConfirm && !isHopLimitPause && !isConvergencePause && !isServiceRestart && !!cp.blocked_role_mention);
     const convergenceSubtext = cp.stall_kind === 'external_wait_stall'
       ? '外部无变化 · 已止损'
       : cp.stall_kind === 'rework_loop' ? '返修未收敛 · 已止损' : '连续无进展 · 已止损';
@@ -30617,7 +30701,7 @@ function buildTeamFlowModel(task, msgs) {
       level: pausedLevel,
       phase_label: pendingHandoff?.escalate || isTeamEscalation(cp) ? TEAM_ESCALATE_LABEL
         : (teamActionLabel(cp.routing_meta, pausedLevel) || teamActionLabel(cp, pausedLevel)),
-      subtext: isDesignConfirm ? '方案待确认' : isServiceRestart ? '重启恢复中 · 自动续跑' : isHarnessPause ? '等待桌面端/切换 CLI' : isHopLimitPause ? hopLimitSubtext : isConvergencePause ? convergenceSubtext : '等待确认继续',
+      subtext: isParseError ? delegationParseUiText('redelegate') : isDesignConfirm ? '方案待确认' : isServiceRestart ? '重启恢复中 · 自动续跑' : isHarnessPause ? '等待桌面端/切换 CLI' : isHopLimitPause ? hopLimitSubtext : isConvergencePause ? convergenceSubtext : '等待确认继续',
       title: cp.reason || (isDesignConfirm ? '方案待确认，等待确认后开始编码' : '当前阶段已暂停等待确认'),
     });
   }
@@ -30736,7 +30820,9 @@ function buildTeamFlowModel(task, msgs) {
     tone = 'paused';
     const who = tm.checkpoint?.blocked_role_name || tm.checkpoint?.next_role_name || '成员';
     const cpKind = tm.checkpoint?.kind || (tm.checkpoint?.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm');
-    if (cpKind === 'design_confirm') {
+    if (cpKind === 'delegation_parse_error') {
+      headline = [delegationParseUiText('delegationParseError'), tm.checkpoint.reason].filter(Boolean).join(' · ');
+    } else if (cpKind === 'design_confirm') {
       const reasonLabel = tm.checkpoint?.design_gate_reason ? designConfirmReasonLabel(tm.checkpoint.design_gate_reason) : '';
       headline = reasonLabel ? `方案待确认 · ${reasonLabel}` : '方案待确认：等待确认方案后开始编码';
     } else if (cpKind === 'service_restart') {
@@ -31464,6 +31550,14 @@ function renderTeamFlowBar(task) {
 
   const right = document.createElement('div');
   right.className = 'team-flow-meta';
+  if (task.team?.status === 'paused_checkpoint' && task.team.checkpoint?.kind === 'delegation_parse_error') {
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'team-flow-chip';
+    retry.textContent = delegationParseUiText('redelegate');
+    retry.addEventListener('click', () => continueTeamCheckpoint(sid, '', '', {btn: retry}));
+    right.append(retry);
+  }
   const prog = document.createElement('span');
   prog.className = 'team-flow-chip';
   prog.textContent = model.progressText;

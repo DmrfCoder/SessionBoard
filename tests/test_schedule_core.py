@@ -244,7 +244,7 @@ class ScheduleStoreTests(unittest.TestCase):
             self.assertEqual(store.get_job(legacy_id)['job_kind'], 'schedule')
             self.assertEqual(store.get_run(run['run_id'])['status'], 'succeeded')
             with store._connection() as conn:
-                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 3)
                 self.assertTrue(set(store._WATCH_COLUMNS) <= {
                     row['name'] for row in conn.execute('PRAGMA table_info(schedule_jobs)')
                 })
@@ -264,6 +264,167 @@ class ScheduleStoreTests(unittest.TestCase):
                 },
             },
         )
+
+    def test_v2_migration_preserves_existing_chain_and_accepts_partial_migration(self):
+        self.data.mkdir()
+        database = self.data / 'schedules.sqlite3'
+        root = 'legacy-chain'
+        with sqlite3.connect(database) as conn:
+            conn.executescript(store._SCHEMA + store._WATCH_SCHEMA)
+            job_schema = conn.execute("SELECT sql FROM sqlite_schema WHERE name = 'schedule_jobs'").fetchone()[0]
+            conn.execute('INSERT INTO schedule_watch_chains VALUES (?, ?, ?, ?)', (root, self.now + 600, 6, 2))
+            conn.execute('ALTER TABLE schedule_watch_chains ADD COLUMN last_stage_sig TEXT')
+            conn.execute('PRAGMA user_version=2')
+        for _ in range(2):
+            chain = store.watch_chain_state(root)
+            self.assertEqual((chain['expires_at'], chain['max_wakeups'], chain['remaining_wakeups']),
+                             (self.now + 600, 6, 4))
+            self.assertEqual((chain['last_stage_sig'], chain['stalled_wakeups']), (None, 0))
+            with store._connection() as conn:
+                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 3)
+                self.assertEqual(conn.execute(
+                    "SELECT sql FROM sqlite_schema WHERE name = 'schedule_jobs'"
+                ).fetchone()[0], job_schema)
+
+    def test_stage_window_can_roll_over_until_chain_deadline(self):
+        first = store.create_job(self.watch(watch_meta={'stage': '查询'}), now=self.now)
+        root = first['root_run_id']
+        chain = store.watch_chain_state(root)
+        self.assertEqual((first['expires_at'], chain['expires_at'], chain['max_wakeups']),
+                         (self.now + 14400, self.now + 28800, 8))
+        woke = store.consume_watch_wakeup(first['job_id'], now=self.now + 14400, trigger='expired')
+        self.assertEqual((woke['status'], woke['watch_trigger']), ('completed', 'stage_expired'))
+        second = store.create_job(self.watch(root_run_id=root, watch_meta={'stage': '回测'}),
+                                  now=self.now + 14401)
+        self.assertEqual(second['expires_at'], self.now + 28800)
+        parked = store.consume_watch_wakeup(second['job_id'], now=self.now + 28800, trigger='expired')
+        self.assertEqual((parked['status'], parked['watch_meta']['paused_by']), ('paused', 'limit_expired'))
+        self.assertFalse(parked['enabled'])
+        self.assertIsNone(parked['next_run_at'])
+        self.assertIsNone(parked['last_error'])
+        [listed] = store.list_active_watches('abc-123', include_paused=True)
+        self.assertEqual((listed['chain_expires_at'], listed['stalled_wakeups']), (self.now + 28800, 0))
+
+    def test_public_job_reads_use_live_chain_budget_without_changing_mutation_rows(self):
+        first = store.create_job(self.watch(watch_meta={'stage': '查询'}), now=self.now)
+        store.consume_watch_wakeup(first['job_id'], now=self.now + 1)
+        second = store.create_job(self.watch(root_run_id=first['root_run_id'],
+                                             watch_meta={'stage': '回测'}), now=self.now + 2)
+        ordinary = store.create_job(self.payload(), now=self.now + 3)
+        with store._connection(write=True) as conn:
+            conn.execute('UPDATE schedule_watch_chains SET stalled_wakeups = 2 WHERE root_run_id = ?',
+                         (first['root_run_id'],))
+            raw = store._find_job(conn, first['job_id'])
+            self.assertNotIn('chain_expires_at', raw)
+            self.assertNotIn('remaining_wakeups', raw)
+            raw_ordinary = store._find_job(conn, ordinary['job_id'])
+        self.assertEqual(store.get_job(ordinary['job_id']), raw_ordinary)
+        self.assertEqual(store.list_jobs(job_kind='schedule'), [raw_ordinary])
+
+        def check_reads(deadline, max_wakeups, stalled):
+            listed = store.list_jobs(root_run_id=first['root_run_id'], job_kind='async_watch')
+            self.assertEqual({job['job_id'] for job in listed}, {first['job_id'], second['job_id']})
+            for job in listed + [store.get_job(first['job_id']), store.get_job(second['job_id'])]:
+                self.assertEqual((job['chain_expires_at'], job['chain_wakeups'], job['stalled_wakeups'],
+                                  job['max_wakeups'], job['remaining_wakeups']),
+                                 (deadline, 1, stalled, max_wakeups, max_wakeups - 1))
+        check_reads(self.now + 28800, 8, 2)
+        extended = store.extend_watch(second['job_id'], now=self.now + 4)
+        check_reads(self.now + 43200, 14, 0)
+        self.assertEqual(store.get_job(first['job_id'])['expires_at'], first['expires_at'])
+        self.assertEqual(store.get_job(second['job_id'])['expires_at'], extended['expires_at'])
+        renamed = store.update_job(second['job_id'], {'name': '继续回测'}, now=self.now + 5)
+        self.assertEqual(renamed['name'], '继续回测')
+
+    def test_public_job_reads_preserve_watch_without_chain_record(self):
+        job = store.create_job(self.watch(), now=self.now)
+        with store._connection(write=True) as conn:
+            conn.execute('DELETE FROM schedule_watch_chains WHERE root_run_id = ?', (job['root_run_id'],))
+        self.assertEqual(store.get_job(job['job_id']), job)
+        self.assertEqual(store.list_jobs(root_run_id=job['root_run_id']), [job])
+
+    def test_first_watch_can_request_a_long_chain_or_a_shorter_explicit_cap(self):
+        for fields, stage_ttl, chain_ttl in (
+            ({'ttl_seconds': 43200}, 43200, 43200),
+            ({'ttl_seconds': 43200, 'chain_ttl_seconds': 1200}, 1200, 1200),
+            ({'chain_ttl_seconds': 86400}, 14400, 86400),
+        ):
+            with self.subTest(fields=fields):
+                job = store.create_job(self.watch(**fields), now=self.now)
+                chain = store.watch_chain_state(job['root_run_id'])
+                self.assertEqual((job['expires_at'], chain['expires_at']),
+                                 (self.now + stage_ttl, self.now + chain_ttl))
+                store.delete_job(job['job_id'])
+
+    def test_stalled_watch_parks_parent_and_extension_resets_stalls(self):
+        for payload, threshold in ((self.observe_watch(), 2), (self.watch(), 3)):
+            with self.subTest(threshold=threshold):
+                payload = dict(payload, dedupe_key=f'stall-{threshold}')
+                job = store.create_job(dict(payload, watch_meta={'stage': 'prepare', 'external_ids': ['a']}),
+                                       now=self.now)
+                root = job['root_run_id']
+                same_stage = {'stage': ' prepare ', 'external_ids': ['a', 'a']}
+                for turn in range(1, threshold):
+                    store.consume_watch_wakeup(job['job_id'], now=self.now + turn)
+                    job = store.create_job(dict(payload, root_run_id=root, watch_meta=same_stage),
+                                           now=self.now + turn)
+                    self.assertEqual(store.watch_chain_state(root)['stalled_wakeups'], turn)
+                store.consume_watch_wakeup(job['job_id'], now=self.now + threshold)
+                with self.assertRaisesRegex(store.ScheduleValidationError, '原地续等') as err:
+                    store.create_job(dict(payload, root_run_id=root, watch_meta=same_stage),
+                                     parent_job_id=job['job_id'], now=self.now + threshold)
+                self.assertEqual(err.exception.status, 409)
+                parked = store.get_job(job['job_id'])
+                self.assertEqual((parked['status'], parked['watch_meta']['paused_by']), ('paused', 'limit_stalled'))
+                self.assertIsNone(parked['last_error'])
+                self.assertEqual(store.watch_chain_state(root)['stalled_wakeups'], threshold)
+                with self.assertRaisesRegex(store.ScheduleValidationError, '已停靠'):
+                    store.create_job(dict(payload, root_run_id=root, watch_meta=same_stage),
+                                     now=self.now + threshold)
+                self.assertIsNone(store.get_job(job['job_id'])['next_run_at'])
+                with self.assertRaisesRegex(store.ScheduleValidationError, '续期'):
+                    store.resume_job(job['job_id'], now=self.now + threshold)
+                extended = store.extend_watch(job['job_id'], now=self.now + threshold)
+                self.assertEqual((extended['status'], extended['stalled_wakeups'], extended['max_wakeups']),
+                                 ('active', 0, 14))
+                self.assertNotIn('paused_by', extended['watch_meta'])
+                self.assertEqual(extended['watch_meta']['observe_judge_calls'], 0)
+
+    def test_stage_change_by_task_id_resets_stalls_and_id_order_does_not(self):
+        job = store.create_job(self.watch(watch_meta={'stage': 'compare', 'external_ids': ['b', 'a', 'b']}),
+                               now=self.now)
+        root = job['root_run_id']
+        store.consume_watch_wakeup(job['job_id'], now=self.now + 1)
+        job = store.create_job(self.watch(root_run_id=root, watch_meta={'stage': 'compare', 'external_ids': ['a', 'b']}),
+                               now=self.now + 1)
+        self.assertEqual(store.watch_chain_state(root)['stalled_wakeups'], 1)
+        store.consume_watch_wakeup(job['job_id'], now=self.now + 2)
+        store.create_job(self.watch(root_run_id=root, watch_meta={'stage': 'compare', 'external_ids': ['c']}),
+                         now=self.now + 2)
+        self.assertEqual(store.watch_chain_state(root)['stalled_wakeups'], 0)
+
+    def test_extend_active_watch_caps_time_and_allows_more_than_twenty_total_wakeups(self):
+        job = store.create_job(self.watch(ttl_seconds=80000, max_wakeups=20), now=self.now)
+        extended = store.extend_watch(job['job_id'], extend_seconds=86400, extend_wakeups=20, now=self.now + 10)
+        self.assertEqual((extended['status'], extended['expires_at'], extended['chain_expires_at']),
+                         ('active', self.now + 86410, self.now + 86410))
+        self.assertEqual((extended['next_run_at'], extended['max_wakeups']), (job['next_run_at'], 40))
+        renamed = store.update_job(job['job_id'], {'name': '续期后的守望'}, now=self.now + 11)
+        self.assertEqual(renamed['max_wakeups'], 40)
+
+    def test_extend_probe_error_watch_resets_probe_failure_and_judge_budget(self):
+        job = store.create_job(self.observe_watch(), now=self.now,
+                               preflight_meta={'observe_judge_calls': 3})
+        paused = store.consume_watch_wakeup(job['job_id'], trigger='probe_error', terminal_status='paused_error',
+                                            final_error='外部查询脚本异常', now=self.now + 30)
+        self.assertEqual((paused['status'], paused['consecutive_failures']), ('paused_error', 1))
+        self.assertEqual(paused['watch_meta']['observe_judge_calls'], 3)
+        resumed = store.extend_watch(job['job_id'], now=self.now + 31)
+        self.assertEqual((resumed['status'], resumed['consecutive_failures'], resumed['last_error']),
+                         ('active', 0, None))
+        self.assertEqual(resumed['watch_meta']['observe_judge_calls'], 0)
+        self.assertNotIn('paused_by', resumed['watch_meta'])
+        self.assertGreater(resumed['next_run_at'], self.now + 31)
 
     def test_observe_requires_async_watch_and_rejects_pattern_and_external_metadata(self):
         payload = self.observe_watch(pattern='RUNNING')
@@ -372,7 +533,7 @@ class ScheduleStoreTests(unittest.TestCase):
     def test_pause_watch_cancels_pending_run_and_restores_budget(self):
         for terminal in ('completed', 'active', 'paused_error'):
             with self.subTest(terminal=terminal):
-                job = store.create_job(self.watch(max_wakeups=1), now=self.now)
+                job = store.create_job(self.watch(max_wakeups=2), now=self.now)
                 rid = self.queue_watch_wakeup(job, complete=terminal != 'active',
                     trigger='probe_error' if terminal == 'paused_error' else 'relay',
                     terminal_status='paused_error' if terminal == 'paused_error' else 'completed')
@@ -405,10 +566,11 @@ class ScheduleStoreTests(unittest.TestCase):
                                  (old['job_id'], 'completed', 0))
                 self.assertEqual(store.get_run(rid)['notify_status'], 'suppressed_canceled')
                 self.assertEqual(store.watch_chain_state(old['root_run_id'])['wakeup_count'], 0)
-                self.assertEqual(store.get_job(replacement['job_id']), replacement)
+                self.assertEqual({key: value for key, value in store.get_job(replacement['job_id']).items()
+                                  if key in replacement}, replacement)
 
     def test_watch_chain_limits_survive_delete_and_reject_exhausted_or_expired_registration(self):
-        first = store.create_job(self.watch(ttl_seconds=60, max_wakeups=2), now=self.now)
+        first = store.create_job(self.watch(ttl_seconds=60, chain_ttl_seconds=60, max_wakeups=2), now=self.now)
         root = first['root_run_id']
         self.assertEqual(root, 'watch_' + first['job_id'])
         self.assertEqual(store.consume_watch_wakeup(first['job_id'], now=self.now + 30)['remaining_wakeups'], 1)
@@ -449,7 +611,8 @@ class ScheduleStoreTests(unittest.TestCase):
         resumed = store.resume_job(jid, now=self.now + 20)
         self.assertIsNone(resumed['watch_meta']['paused_reason'])
         self.assertIsNone(resumed['watch_meta']['paused_by_user_at'])
-        self.assertEqual(store.list_jobs(job_kind='async_watch', root_run_id=first['root_run_id']), [resumed])
+        [listed] = store.list_jobs(job_kind='async_watch', root_run_id=first['root_run_id'])
+        self.assertEqual({key: value for key, value in listed.items() if key in resumed}, resumed)
 
     def test_watch_armed_times_track_registration_and_explicit_handoff(self):
         self.assertEqual(store.active_watch_armed_times(), {})
@@ -485,7 +648,7 @@ class ScheduleStoreTests(unittest.TestCase):
         self.assertEqual((marked['created_at'], marked['next_run_at']), (self.now, rearmed['next_run_at']))
         self.assertEqual((marked['watch_meta']['handoff_at'], marked['watch_meta']['summary']),
                          (self.now + 5, '查询 42'))
-        self.assertEqual(store.get_job(job_id), marked)
+        self.assertEqual({key: value for key, value in store.get_job(job_id).items() if key in marked}, marked)
         marked = store.mark_watch_handoff(job_id, at=self.now + 6, summary='保留原摘要')
         self.assertEqual(marked['watch_meta']['summary'], '查询 42')
         self.assertEqual(store.pause_job(job_id)['watch_meta']['handoff_at'], self.now + 6)
@@ -511,7 +674,8 @@ class ScheduleStoreTests(unittest.TestCase):
                             target_config={'script_type': 'sh', 'condition': 'exit_zero',
                                            'escalate_target': escalation})
         for invalid in (
-            {'ttl_seconds': 59}, {'ttl_seconds': 86401}, {'interval_seconds': 29}, {'interval_seconds': 3601},
+            {'ttl_seconds': 59}, {'ttl_seconds': 86401}, {'chain_ttl_seconds': 59}, {'chain_ttl_seconds': 86401},
+            {'interval_seconds': 29}, {'interval_seconds': 3601},
             {'max_wakeups': 21}, {'target_kind': 'new_session'}, {'target_config': {'script_type': 'sh'}},
             {'created_by_session_id': 'wrong-session'},
         ):
@@ -524,7 +688,9 @@ class ScheduleStoreTests(unittest.TestCase):
             results = list(pool.map(lambda jid: store.consume_watch_wakeup(jid, now=self.now + 30), ids))
         self.assertEqual(sum(result is not None for result in results), 1)
         self.assertEqual(store.watch_chain_state(first['root_run_id'])['remaining_wakeups'], 0)
-        self.assertTrue(all(store.get_job(job['job_id'])['status'] == 'completed' for job in (first, second)))
+        for job in (first, second):
+            parked = store.get_job(job['job_id'])
+            self.assertEqual((parked['status'], parked['watch_meta']['paused_by']), ('paused', 'limit_wakeups'))
 
     def test_crud_and_manual_runs(self):
         job = store.create_job(self.payload(created_by_session_id='creator'), now=self.now)

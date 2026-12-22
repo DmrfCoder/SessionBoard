@@ -151,6 +151,9 @@ class ScheduleHandlers:
     def _schedule_errors(self):
         try:
             yield
+        except schedule_store.WatchStalledError as exc:
+            self._schedule_changed()
+            self.send_json(exc.status, {'error': str(exc)})
         except schedule_store.ScheduleValidationError as exc:
             self.send_json(exc.status, {'error': str(exc)})
         except (OSError, sqlite3.DatabaseError, UnicodeError) as exc:
@@ -307,6 +310,13 @@ class ScheduleHandlers:
                     raise schedule_store.ScheduleValidationError('暂停请求仅接受文本 reason')
                 job = schedule_store.pause_job(job_id, reason=reason)
                 body = {'job': job}
+            elif action == 'extend':
+                if payload.keys() - {'extend_seconds', 'extend_wakeups'}:
+                    raise schedule_store.ScheduleValidationError('续期请求仅接受 extend_seconds 和 extend_wakeups')
+                job = schedule_store.extend_watch(job_id, **payload)
+                keys = ('job_id', 'status', 'expires_at', 'chain_expires_at',
+                        'max_wakeups', 'remaining_wakeups', 'stalled_wakeups')
+                body = {'job': job, 'next_runs': _job_preview(job), 'extended': {key: job[key] for key in keys}}
             elif payload:
                 raise schedule_store.ScheduleValidationError('此操作仅接受空请求体或 {}')
             elif action == 'delete':

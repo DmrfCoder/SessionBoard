@@ -135,7 +135,8 @@ class ScheduleCliTests(unittest.TestCase):
             '--artifact-paths', ' /tmp/a, ,/tmp/b ', '--stage', 'query', '--next-action', 'fetch', '--dedupe-key', 'query')
         self.assertEqual((method, path), ('POST', '/api/schedules'))
         self.assertEqual((data['job_kind'], data['target_kind'], data['schedule_kind']), ('async_watch', 'script_check', 'interval'))
-        self.assertEqual((data['interval_seconds'], data['ttl_seconds'], data['max_wakeups']), (120, 14400, 6))
+        self.assertEqual((data['interval_seconds'], data['ttl_seconds'], data['max_wakeups']), (120, 14400, 8))
+        self.assertEqual(data['chain_ttl_seconds'], 28800)
         self.assertIs(data['preflight'], True)
         config = data['target_config']
         self.assertEqual((config['script_type'], config['condition']), ('py', 'exit_zero'))
@@ -154,6 +155,49 @@ class ScheduleCliTests(unittest.TestCase):
                 'target_config': {'session_id': 's', 'prompt': 'p'}}}}))
         self.assertEqual(data['interval_seconds'], 120)
         self.assertEqual(data['target_config']['condition'], 'exit_zero')
+
+    def test_watch_chain_ttl_defaults_overrides_and_validation(self):
+        options = ('--in', '1m', '--session-id', 's', '--prompt', 'p')
+        for extra, expected in (([], 28800), (['--ttl', '12h'], 43200),
+                                (['--chain-ttl', '24h'], 86400),
+                                (['--ttl', '12h', '--chain-ttl', '8h'], 28800),
+                                (['--json', '{"chain_ttl_seconds":36000}'], 36000),
+                                (['--json', '{"ttl_seconds":43200}'], 43200),
+                                (['--json', '{"chain_ttl_seconds":36000}', '--chain-ttl', '10h'], 36000)):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.watch_request(*options, *extra)[2]['chain_ttl_seconds'], expected)
+        for extra in (['--chain-ttl', '30s'], ['--chain-ttl', '2d'],
+                      ['--json', '{"chain_ttl_seconds":true}'],
+                      ['--json', '{"chain_ttl_seconds":"28800"}']):
+            with self.subTest(extra=extra), self.assertRaises(cli.ScheduleError):
+                self.watch_request(*options, *extra)
+
+    def test_extend_defaults_overrides_receipts_and_invalid_budgets(self):
+        for extra, expected in (([], (14400, 6)), (['--by', '8h', '--add-wakeups', '0'], (28800, 0)),
+                                (['--by', '5m', '--add-wakeups', '20'], (300, 20)),
+                                (['--by', '24h'], (86400, 6))):
+            with self.subTest(extra=extra):
+                code, out, _ = self.run_cli('extend', JOB, *extra)
+                self.assertEqual(code, 0)
+                self.assertIn('job_id=' + JOB, out)
+                method, path, _, data = self.calls[-1]
+                self.assertEqual((method, path), ('POST', '/api/schedules/' + JOB + '/extend'))
+                self.assertEqual(data, {'extend_seconds': expected[0], 'extend_wakeups': expected[1]})
+        code, out, _ = self.run_cli('extend', JOB, '--format', 'json')
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)['job']['job_id'], JOB)
+        self.calls.clear()
+        for extra in (['--by', '299s'], ['--by', '2d'], ['--add-wakeups', '-1'], ['--add-wakeups', '21']):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.run_cli('extend', JOB, *extra)[0], 1)
+        self.assertEqual(self.run_cli('extend', '../../bad')[0], 1)
+        self.assertEqual(self.calls, [])
+        self.response_status = 409
+        self.response = {'error': '整链不可续期'}
+        code, _, err = self.run_cli('extend', JOB)
+        self.assertEqual(code, 1)
+        self.assertIn('409', err)
+        self.assertIn('整链不可续期', err)
 
     def test_watch_relay_json_and_causal_inheritance(self):
         raw = {'spawn_depth': 8, 'root_run_id': 'json-root', 'ttl_seconds': 3600,

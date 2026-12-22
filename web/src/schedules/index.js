@@ -142,12 +142,23 @@ export function createSchedules({
     className: 'async-watch-tag', text, title, dataset: {tone},
   });
 
-  function remainingWatchTime(expiresAt, now) {
+  const limitPauseReason = watch => watch.status === 'paused' &&
+    ['limit_expired', 'limit_wakeups', 'limit_stalled'].includes(watch.paused_by || watch.watch_meta?.paused_by)
+    ? watch.paused_by || watch.watch_meta?.paused_by : '';
+  const watchStatusTag = watch => {
+    const reason = limitPauseReason(watch);
+    return reason ? watchTag(t(reason), 'warning') : watchTag(
+      watch.status === 'paused_error' ? '探针异常' : watch.status === 'active' ? '守望中' : '已暂停',
+      watch.status === 'paused_error' ? 'error' : watch.status === 'active' ? 'watching' : 'paused');
+  };
+
+  function remainingWatchTime(expiresAt, now, kind) {
     const minutes = Math.ceil((expiresAt - now) / 60);
-    if (minutes <= 0) return '已到超时上限';
+    if (minutes <= 0) return kind ? t(kind + 'Expired') : '已到超时上限';
     const hours = Math.floor(minutes / 60);
     const mins = minutes % 60;
-    return `距超时 ${hours ? hours + 'h' + (mins ? ' ' + mins + 'm' : '') : mins + 'm'}`;
+    const time = hours ? hours + 'h' + (mins ? ' ' + mins + 'm' : '') : mins + 'm';
+    return kind ? t(kind + 'Remaining', {time}) : `距超时 ${time}`;
   }
 
   function nextWatchCheckTime(nextRunAt, now) {
@@ -162,7 +173,10 @@ export function createSchedules({
     const meta = watch.watch_meta ?? watch;
     const ids = meta.external_ids || [];
     const expiry = node('span');
-    if (Number.isFinite(watch.expires_at)) deadlines.push([expiry, watch.expires_at]);
+    const dual = Number.isFinite(watch.chain_expires_at) && watch.chain_expires_at > (watch.expires_at || 0) + 60;
+    const chainExpiry = dual ? node('span') : null;
+    if (Number.isFinite(watch.expires_at)) deadlines.push([expiry, watch.expires_at, dual ? 'stage' : undefined]);
+    if (dual) deadlines.push([chainExpiry, watch.chain_expires_at, 'chain']);
     let cadence = null;
     if (showCadence) {
       if (watch.interval_seconds > 0) cadence = `${compactInterval(watch.interval_seconds)}检查`;
@@ -173,7 +187,7 @@ export function createSchedules({
     }
     const segments = [cadence, `已查 ${meta.check_count ?? 0} 次`,
       watch.max_wakeups ? `唤醒 ${budget}/${watch.max_wakeups}` : null,
-      Number.isFinite(watch.expires_at) ? expiry : null].filter(Boolean);
+      Number.isFinite(watch.expires_at) ? expiry : null, chainExpiry].filter(Boolean);
     const progress = segments.flatMap((segment, index) => index ? [' · ', segment] : [segment]);
     const extraIds = ids.length > 4 ? node('details', {className: 'async-watch-extra-ids'},
       node('summary', {text: `另有 ${ids.length - 4} 个`}),
@@ -195,7 +209,7 @@ export function createSchedules({
 
   function tickWatchDeadlines(deadlines, now = Date.now() / 1000) {
     for (const [label, expiresAt, kind] of deadlines) {
-      const text = kind === 'check' ? nextWatchCheckTime(expiresAt, now) : remainingWatchTime(expiresAt, now);
+      const text = kind === 'check' ? nextWatchCheckTime(expiresAt, now) : remainingWatchTime(expiresAt, now, kind);
       if (label.textContent !== text) label.textContent = text;
     }
   }
@@ -214,6 +228,7 @@ export function createSchedules({
     container.replaceChildren(...watches.map(watch => {
       const active = watch.status === 'active';
       const errored = watch.status === 'paused_error';
+      const limitPaused = Boolean(limitPauseReason(watch));
       const message = node('p', {className: 'async-watch-error', attrs: {role: 'alert'}});
       const actions = group();
       const mutationButtons = [];
@@ -238,10 +253,11 @@ export function createSchedules({
           if (pendingWatches.get(watch.job_id) === pending) pendingWatches.delete(watch.job_id);
           for (const button of mutationButtons) button.disabled = false;
         }
-      }, 'secondary', {text});
+      }, limitPaused && key === 'extend' ? 'primary' : 'secondary', {text});
       mutationButtons.push(
-        active ? action('run-now', '立即复查') : action('resume', '恢复守望'),
-        action('delete', '取消守望'),
+        limitPaused ? action('extend', t('extendContinue')) : active ? action('run-now', '立即复查') : action('resume', '恢复守望'),
+        ...(active || (errored && watch.can_extend !== false) ? [action('extend', t('extend'))] : []),
+        action('delete', limitPaused ? t('endWatch') : '取消守望'),
       );
       actions.append(...mutationButtons,
         btn('chain', () => open({
@@ -249,10 +265,10 @@ export function createSchedules({
           sessionId: watch.root_run_id ? undefined : task.session_id,
         }), 'secondary', {text: '查看链路'}),
       );
-      return node('article', {className: 'detail-watch-card', dataset: errored ? {tone: 'error'} : {}},
+      return node('article', {className: 'detail-watch-card', dataset: {tone: limitPaused ? 'warning' : errored ? 'error' : ''}},
         group(node('strong', {text: watch.name}),
           watchTag(watch.mode === 'observe' ? '状态观测' : watch.mode === 'predicate' ? '条件守望' : '定时复查'),
-          watchTag(errored ? '探针异常' : active ? '守望中' : '已暂停', errored ? 'error' : active ? 'watching' : 'paused'),
+          watchStatusTag(watch),
           watch.stage ? watchTag(watch.stage) : null),
         watchDetails(watch, deadlines, watch.chain_wakeups ?? watch.wakeup_count ?? 0, {showCadence: true}),
         actions, message,
@@ -492,6 +508,7 @@ export function createSchedules({
 
   function jobCard(v, job, countdowns, deadlines, budget) {
     const watch = job.job_kind === 'async_watch';
+    const limitPaused = watch && Boolean(limitPauseReason(job));
     const path = `${API}/${encodeURIComponent(job.job_id)}`;
     const action = (key, after = showList, tone = 'secondary', label = key) =>
       btn(label, event => mutate(v, event.currentTarget, `${path}/${key}`, 'POST', {}, () => {
@@ -503,7 +520,7 @@ export function createSchedules({
       btn('cancel', () => { confirm.hidden = true; remove.hidden = false; remove.focus(); }),
     );
     confirm.hidden = true;
-    const remove = btn('delete', () => {
+    const remove = btn(limitPaused ? 'endWatch' : 'delete', () => {
       confirm.hidden = false;
       remove.hidden = true;
       confirm.firstElementChild.focus();
@@ -512,10 +529,10 @@ export function createSchedules({
     if (job.status === 'active' && job.next_run_at != null) countdowns.push([countdown, job.next_run_at]);
     const schedule = job.schedule_kind === 'cron' ? `${job.cron_expr} · ${job.timezone}`
       : job.schedule_kind === 'interval' ? compactInterval(job.interval_seconds) : titledTime(job.run_at, job.timezone);
-    return node('article', {className: 'schedules-card', dataset: {jobId: job.job_id}},
+    return node('article', {className: 'schedules-card', dataset: {jobId: job.job_id, tone: limitPaused ? 'warning' : ''}},
       node('h3', {text: job.name}),
       group(watchTag(watch ? '异步守望' : '定时任务', watch ? 'watching' : undefined),
-        tag(job.status), tag(job.target_kind),
+        limitPaused ? watchStatusTag(job) : tag(job.status), tag(job.target_kind),
         job.watch_meta?.stage ? watchTag(job.watch_meta.stage) : null,
         watch && job.root_run_id ? watchTag(
           job.root_run_id.length > 16 ? job.root_run_id.slice(0, 15) + '…' : job.root_run_id,
@@ -536,10 +553,13 @@ export function createSchedules({
       }) : null,
       job.last_error ? node('p', {className: 'schedules-error', text: job.last_error}) : null,
       group(
-        !watch || job.status === 'active' ? action('run-now', () => showRuns(job), 'secondary', 'runNow') : null,
-        job.status !== 'completed' ? (job.status === 'active' ? action('pause') : action('resume')) : null,
+        !watch || job.status === 'active' ? action('run-now', () => showRuns(job), 'secondary', watch ? 'watchRunNow' : 'runNow') : null,
+        limitPaused ? action('extend', showList, 'primary', 'extendContinue')
+          : job.status !== 'completed' ? (job.status === 'active' ? action('pause') : action('resume', showList, 'secondary', watch ? 'watchResume' : 'resume')) : null,
+        watch && (job.status === 'active' || (job.status === 'paused_error' && job.can_extend !== false))
+          ? action('extend') : null,
         !watch ? btn('edit', () => showEditor({jobId: job.job_id})) : null,
-        watch && job.root_run_id && job.root_run_id !== rootRunId
+        watch && job.root_run_id && (limitPaused || job.root_run_id !== rootRunId)
           ? btn('chain', () => open({rootRunId: job.root_run_id, jobKind: 'async_watch'}), 'secondary', {text: '查看链路'})
           : null,
         btn('runs', () => showRuns(job)), remove, confirm,
