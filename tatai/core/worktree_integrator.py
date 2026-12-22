@@ -1426,6 +1426,26 @@ def _mark_script_deploy_started(store, root, batch_id, *, pid, rel_script):
         _save_batch(store, conn, row, updated)
 
 
+def _mark_script_deploy_fallback(store, root, batch_id, *, rel_script, now=None):
+    """Record transition from failed deploy script to LLM fallback and reset session wait anchor."""
+    if not hasattr(store, '_write'):
+        return
+    fallback_at = time.time() if now is None else now
+    with store._write() as conn:
+        row = _read_integrator(store, conn, root)
+        current = _active_batch(row) if row else None
+        if not current or current['batch_id'] != batch_id or current.get('run_session_id'):
+            return
+        updated = {
+            **current,
+            'deploy_mode': 'llm',
+            'deploy_script_pid': None,
+            'fallback_started_at': fallback_at,
+            'message': f'项目部署脚本（{rel_script}）未成功，正在切回部署会话接力',
+        }
+        _save_batch(store, conn, row, updated)
+
+
 def _run_project_deploy_script(board, root, batch, script_path, *, allow_fallback=True):
     """Execute a project's deterministic deploy script directly without invoking an LLM."""
     store = _store(board)
@@ -1449,6 +1469,9 @@ def _run_project_deploy_script(board, root, batch, script_path, *, allow_fallbac
     output = None
     fallback_enabled = bool(allow_fallback and os.environ.get('TOWER_DEPLOY_SCRIPT_NO_FALLBACK') != '1')
     try:
+        with board.lock:
+            if runtime := _runtime(board).get(batch_id):
+                runtime['script_running'] = True
         # This descriptor stays writable in the detached child when Tower restarts.
         output = tempfile.TemporaryFile()
         output_size = -1
@@ -1556,6 +1579,10 @@ def _run_project_deploy_script(board, root, batch, script_path, *, allow_fallbac
         _finish(board, root, batch_id, error=f'项目部署脚本（{rel_script}）执行异常：{exc}')
         return {'handled': True}
     finally:
+        with board.lock:
+            if runtime := _runtime(board).get(batch_id):
+                runtime['script_running'] = False
+                runtime['session_wait_since'] = time.time()
         if output is not None:
             output.close()
 
@@ -1586,6 +1613,11 @@ def _run_batch(board, root, batch, request):
                     runtime = _runtime(board).get(batch_id)
                     if not runtime or runtime.get('stopping'):
                         return
+                    runtime['session_wait_since'] = time.time()
+                _mark_script_deploy_fallback(
+                    _store(board), root, batch_id,
+                    rel_script=script_outcome.get('script') or '.tower/deploy.sh',
+                )
                 _LOG.info(
                     'Deploy script %s failed for batch %s; falling back automatically to LLM deploy',
                     script_outcome.get('script'), batch_id,
@@ -2678,7 +2710,8 @@ def reconcile_deployments(board, *, restarting=False):
             if not store.renew_repo_lease(root, **_lease_keys(batch), lease_ttl=_LEASE_TTL):
                 _finish(board, root, batch_id, error='发布租约已失效，请核对后重试')
                 continue
-            if (runtime['committing'] or runtime.get('syncing') or runtime.get('stopping') or runtime.get('resuming')
+            if (runtime['committing'] or runtime.get('syncing') or runtime.get('script_running')
+                    or runtime.get('stopping') or runtime.get('resuming')
                     or runtime.get('check_after', 0) > time.monotonic()):
                 continue
             if runtime.get('script_restart_recovered'):
@@ -2720,7 +2753,15 @@ def reconcile_deployments(board, *, restarting=False):
                         _finish(board, root, batch_id, error=reason, restart_lost=not installed)
                 continue
             if not task:
-                if time.time() - (batch.get('synced_at') or batch['queued_at']) >= _LEASE_TTL:
+                if batch.get('deploy_mode') == 'script' and _pid_alive(batch.get('deploy_script_pid')):
+                    continue
+                wait_since = (
+                    runtime.get('session_wait_since')
+                    or batch.get('fallback_started_at')
+                    or batch.get('synced_at')
+                    or batch['queued_at']
+                )
+                if time.time() - wait_since >= _LEASE_TTL:
                     _finish(board, root, batch_id, error='部署宿主未返回可观测会话，请核对后重试')
                 continue
             if runtime['launching']:

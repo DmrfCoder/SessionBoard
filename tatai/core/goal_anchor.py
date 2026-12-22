@@ -29,6 +29,11 @@ _ACKNOWLEDGEMENTS = frozenset({
     'lgtm', 'approve', 'approved', 'confirm', 'confirmed', 'proceed', 'go',
     'soundsgood', 'letsgo', 'doit', 'shipit',
 })
+_EXECUTION_CONTINUATION_RE = re.compile(
+    r'(?:请|麻烦)?(?:(?:现在|马上|赶紧|尽快|快|直接|继续|接着|开始)(?:直接|继续)?)?'
+    r'(?:继续|做完|完成|做|干|落地|开工|开始|执行|推进|处理|修|改|跑|测)'
+    r'(?:吧|呀|啊|呗|啦|一下)?'
+)
 _TEAM_CONTEXT = re.compile(r'^\s*<tower-team-context>\s*(.*?)\s*</tower-team-context>', re.DOTALL)
 _TEAM_GOAL = re.compile(
     r'^本轮用户原始总目标（最高优先级）：\s*\n(.*?)'
@@ -78,11 +83,19 @@ _CHOICE_TOKEN_RE = re.compile(
 )
 
 
+def is_execution_continuation(text):
+    """Identify a short request to act that supplies no new task details."""
+    if not isinstance(text, str) or '?' in text or '？' in text:
+        return False
+    normalized = re.sub(r'[\s。！!，,~～]+', '', text)
+    return bool(_EXECUTION_CONTINUATION_RE.fullmatch(normalized))
+
+
 def is_substantive_goal(text):
     if not isinstance(text, str):
         return False
     normalized = re.sub(r'[\W_]+', '', text).casefold()
-    return bool(normalized and normalized not in _ACKNOWLEDGEMENTS)
+    return bool(normalized and normalized not in _ACKNOWLEDGEMENTS and not is_execution_continuation(text))
 
 
 def is_short_choice_approval(text):

@@ -91,6 +91,18 @@ class GoalAnchorTests(unittest.TestCase):
         self.assertTrue(goal_anchor.continue_team_goal('继续', ledger).endswith('验证刘佳会话'))
         self.assertEqual(goal_anchor.continue_team_goal('测 B', ledger), '测 B')
 
+    def test_short_execution_prompts_inherit_the_last_substantive_goal(self):
+        original = '修复登录超时并跑定向回归'
+        ledger = [{'entry_kind': 'user', 'text': text} for text in (original, '继续完成', '做呀')]
+        for followup in ('继续完成', '做呀！', '做吧', '干呀', '干吧', '快做', '继续做', '继续落地',
+                         '开工', '开工吧', '直接做', '直接干', '赶紧修啊'):
+            with self.subTest(followup=followup):
+                self.assertFalse(goal_anchor.is_substantive_goal(followup))
+                inherited = goal_anchor.continue_team_goal(followup, ledger)
+                self.assertEqual(goal_anchor.strip_continue_goal_prefix(inherited), original)
+        for new_goal in ('继续完成登录修复', '直接做登录回归', '做？'):
+            self.assertEqual(goal_anchor.continue_team_goal(new_goal, ledger), new_goal)
+
     def test_expanded_acknowledgements_exclude_choice_and_task_replies(self):
         acks = (
             '开始', '开始吧！', '开始做', '开始做吧', '开始执行', '执行', '执行吧。',

@@ -41,8 +41,23 @@ _AUTOMATIC_INPUT_KINDS = frozenset({'scheduled', 'system', 'workflow_internal'})
 
 
 def _automatic_followup(spec):
-    return bool(spec.get('system_trigger') or spec.get('internal_worktree_task')
+    return bool(spec.get('system_trigger') or spec.get('system_trigger_kind') or spec.get('internal_worktree_task')
                 or spec.get('input_kind') in _AUTOMATIC_INPUT_KINDS)
+
+
+def _followup_trigger_fields(spec):
+    kind = spec.get('system_trigger_kind') or (spec.get('system_trigger') or {}).get('kind')
+    if not kind and spec.get('internal_worktree_task') == 'post_deploy_continue':
+        kind = 'post_deploy_continue'
+    fields = {'system_trigger_kind': kind} if kind else {}
+    fields.update({key: spec[key] for key in ('input_kind', 'intent_source') if spec.get(key)})
+    return fields
+
+
+def _prompt_deploy_options(spec):
+    if _followup_trigger_fields(spec).get('system_trigger_kind') in {'async_watch', 'gate_rework', 'async_review_fix'}:
+        return {'allow_prompt_deploy_intent': False}
+    return {}
 
 
 def suppress_followup_outbox(board, session_id, request_id):
@@ -56,16 +71,46 @@ def suppress_followup_outbox(board, session_id, request_id):
 
 @contextmanager
 def _preserve_outbox_suppression(board, session_id, spec):
+    from tatai.core.board import _clear_background_activity, _single_model_turn_kind, _start_single_model_activity
+
     hide_outbox = _automatic_followup(spec)
     request_id = spec.get('request_id')
+    trigger_fields = _followup_trigger_fields(spec)
+    kind = _single_model_turn_kind(board, session_id, {**trigger_fields, 'client_request_id': request_id}) if hide_outbox else 'human'
+    reserved_task = None
+    if kind != 'human':
+        with board.lock:
+            task = board.sessions.get(session_id)
+            if task is not None and not task.get('_active_background_turn_kind'):
+                reserved_task = task
+                previous_kind = task.get('last_turn_trigger_kind')
+                _start_single_model_activity(task, kind)
     if hide_outbox:
         suppress_followup_outbox(board, session_id, request_id)
     try:
         yield
+    except BaseException:
+        if reserved_task is not None:
+            with board.lock:
+                if board.sessions.get(session_id) is reserved_task and reserved_task.get('_active_background_turn_kind') == kind:
+                    _clear_background_activity(reserved_task)
+                    if previous_kind is None:
+                        reserved_task.pop('last_turn_trigger_kind', None)
+                    else:
+                        reserved_task['last_turn_trigger_kind'] = previous_kind
+        raise
     finally:
-        if hide_outbox:
-            # Host launchers replace the reservation with their live transport state.
-            suppress_followup_outbox(board, session_id, request_id)
+        if request_id and (hide_outbox or trigger_fields):
+            with board.lock:
+                state = board.followups.get(session_id)
+                if state and state.get('client_request_id') == request_id:
+                    # Host launchers replace the reservation with their live transport state.
+                    state.update(trigger_fields)
+                    if hide_outbox:
+                        state['suppress_outbox'] = True
+                    task = board.sessions.get(session_id)
+                    if kind != 'human' and task and task.get('_active_background_turn_kind') == kind:
+                        _start_single_model_activity(task, kind)
 
 
 def _record_system_trigger(board, session_id, spec):
@@ -391,7 +436,8 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
         result = dispatch_app_followup(board, session_id, dict(spec, prompt=prompt))
         if not reporting and not deploy_restart:
             arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal or team_step,
-                                    request_id=request_id, **({'continuation': True} if continuation else {}))
+                                    request_id=request_id, **_prompt_deploy_options(spec),
+                                    **({'continuation': True} if continuation else {}))
         return result
 
     # The App sender resolves the project ID from cwd. Keep the real session
@@ -411,6 +457,7 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
             'updated_at': now, 'submitted_at': now, 'client_request_id': request_id,
             'confirmation_stage': spec.get('stage'), 'confirmation_pending': False,
             'original_prompt': clean_prompt,
+            **_followup_trigger_fields(spec),
             **({'suppress_outbox': True} if _automatic_followup(spec) else {}),
             **({'restart_resumed': True} if deploy_restart else {}),
             'image_paths': [str(p) for p in spec.get('image_paths') or ()],
@@ -420,7 +467,8 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
         })
         if not reporting and not deploy_restart:
             arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal or team_step,
-                                    request_id=request_id, **({'continuation': True} if continuation else {}))
+                                    request_id=request_id, **_prompt_deploy_options(spec),
+                                    **({'continuation': True} if continuation else {}))
     followup_outbox.sync_from_followup(session_id, request_id, status='starting')
     return start_direct_antigravity_send(
         board, job_id=job_id, session_id=session_id, native_session_id=native,
@@ -600,7 +648,8 @@ def _launch_cli_followup_spec(board, session_id, spec):
             followup = board.followups.get(session_id) or {}
             if internal or (followup.get('client_request_id') == request_id and followup.get('status') == 'starting'):
                 arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
-                                        request_id=request_id, **({'continuation': True} if continuation else {}))
+                                        request_id=request_id, **_prompt_deploy_options(spec),
+                                        **({'continuation': True} if continuation else {}))
                 armed_at_admission = True
 
     if provider in {'codex', 'claude', 'antigravity'}:
@@ -643,7 +692,8 @@ def _launch_cli_followup_spec(board, session_id, spec):
         raise ValueError(f'unsupported CLI continuation provider: {provider}')
     if record and not reporting and not deploy_restart and not armed_at_admission:
         arm_worktree_auto_merge(board, session_id, record=record, prompt=clean_prompt, internal=internal,
-                                request_id=request_id, **({'continuation': True} if continuation else {}))
+                                request_id=request_id, **_prompt_deploy_options(spec),
+                                **({'continuation': True} if continuation else {}))
     return runner
 
 

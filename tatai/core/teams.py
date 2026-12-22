@@ -67,7 +67,7 @@ ARCHIVE_POLICY_TAG_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 DELEGATE_TAG_RE = re.compile(
-    r'<tower-delegate(\s+[^<>]*?)>(.*?)</tower-delegate>',
+    r'<tower-delegate(?![\w-])([^<>]*?)>(.*?)</tower-delegate\s*>',
     re.DOTALL | re.IGNORECASE,
 )
 DELEGATE_ATTR_RE = re.compile(r"""\s+([a-z_]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+))""", re.IGNORECASE)
@@ -76,7 +76,6 @@ VERDICT_TAG_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 ACCEPTANCE_TAG_RE = re.compile(r'<tower-acceptance\b([^>]*)>(.*?)</tower-acceptance\s*>', re.DOTALL | re.IGNORECASE)
-SPEC_TAG_RE = re.compile(r'<tower-spec\b[^>]*>(.*?)</tower-spec\s*>', re.DOTALL | re.IGNORECASE)
 _SPEC_LIMIT = 4000
 VALID_STEP_STATUSES = ('ok', 'waiting', 'failed', 'blocked')
 _INLINE_CODE_PATTERN = r'(?<!`)(?P<ticks>`+)(?!`)(?:(?!\r?\n[ \t]*\r?\n).)*?(?<!`)(?P=ticks)(?!`)'
@@ -4685,6 +4684,7 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
         'async_review_state': st.get('async_review_state'),
         'status': st.get('status', 'idle'),
         'last_turn_outcome': st.get('last_turn_outcome'),
+        'last_turn_trigger_kind': st.get('last_turn_trigger_kind'),
         'active_role_id': active_role_id,
         'active_role_name': active_role['name'] if active_role else (
             st.get('active_role_name') if active_role_id == '__final_gate__' else None
@@ -5947,23 +5947,39 @@ def strip_team_envelopes(text):
 
 
 def extract_and_strip_spec(text):
-    """Extract the last non-empty `<tower-spec>` block and strip all spec tags cleanly."""
+    """Extract the latest top-level spec, falling back to a spec inside a dispatch."""
     raw = strip_hallucinated_turn_tail(text)
-    if not raw:
-        return ('', '')
-    spec_text = ''
-    matched = False
-    for match in SPEC_TAG_RE.finditer(raw):
-        matched = True
-        candidate = match.group(1).strip()
-        if candidate:
-            spec_text = candidate
-    if not matched:
+    if '<tower-spec' not in raw.lower():
         return ('', raw)
+    _, specs = _scan_delegation_controls(raw)
+    if not specs:
+        return ('', raw)
+    top_level = nested = ''
+    spans = []
+    for opening, closing, delegate, contains_delegate in specs:
+        body = raw[opening.end():closing.start()].strip()
+        if delegate is not None:
+            nested = body or nested
+        else:
+            top_level = body or top_level
+        if delegate is not None or contains_delegate:
+            spans.extend((opening.span(), closing.span()))
+        else:
+            spans.append((opening.start(), closing.end()))
+    parts, pos = [], 0
+    for start, end in sorted(spans):
+        parts.append(raw[pos:start])
+        pos = end
+    parts.append(raw[pos:])
+    spec_text = top_level or nested
     if len(spec_text) > _SPEC_LIMIT:
         spec_text = spec_text[:_SPEC_LIMIT - 1].rstrip() + '…'
-    cleaned = re.sub(r'(?:\r?\n[ \t]*){3,}', '\n\n', SPEC_TAG_RE.sub('', raw)).strip()
-    return (spec_text, cleaned)
+    cleaned = ''.join(parts)
+    if top_level:
+        cleaned = _replace_control_matches(
+            cleaned, _iter_control_matches(cleaned, _SPEC_GAP_SCAN_RE, 'control'), lambda _: '\n\n',
+        )
+    return (spec_text, cleaned.strip())
 
 
 def _iter_control_matches(text, pattern, group):
@@ -5994,9 +6010,13 @@ def _control_scan_re(pattern, flags=0):
     return re.compile(r'(?P<control>' + pattern + r')|' + _INLINE_CODE_PATTERN, flags | re.DOTALL)
 
 
-_DELEGATE_SCAN_RE = _control_scan_re(
-    r'<tower-delegate\s+[^<>]*?>|(?P<close></tower-delegate>)', re.IGNORECASE,
+_DELEGATION_CONTROL_SCAN_RE = _control_scan_re(
+    r'<tower-delegate(?![\w-])(?:(?P<attrs>[^<>]*)>)?'
+    r'|(?P<delegate_close></tower-delegate\s*>)'
+    r'|(?P<spec_open><tower-spec(?=[\s>])[^<>]*>)'
+    r'|(?P<spec_close></tower-spec\s*>)', re.IGNORECASE,
 )
+_SPEC_GAP_SCAN_RE = _control_scan_re(r'(?:\r?\n[ \t]*){3,}')
 _VERDICT_SCAN_RE = _control_scan_re(
     r'<tower-verdict\s+status=["\']?(?:PASS|REVISE)["\']?\s*>|(?P<close></tower-verdict>)',
     re.IGNORECASE,
@@ -6093,8 +6113,41 @@ def _iter_paired_control_matches(text, boundary_pattern, block_pattern):
             opening = token.start()
 
 
+def _scan_delegation_controls(text):
+    delegations, specs = [], []
+    delegate = None
+    open_specs = {}
+    delegate_count = 0
+    for token in _iter_control_matches(text, _DELEGATION_CONTROL_SCAN_RE, 'control'):
+        if token['spec_open']:
+            open_specs.setdefault(delegate, (token, delegate_count))
+        elif token['spec_close']:
+            spec = open_specs.pop(delegate, None)
+            if spec:
+                opening, prior_count = spec
+                specs.append((opening, token, delegate, delegate_count != prior_count))
+        elif token['delegate_close']:
+            if delegate is not None:
+                delegations.append((delegate, token))
+                open_specs.pop(delegate, None)
+                delegate = None
+        else:
+            if delegate is not None:
+                delegations.append((delegate, None))
+                open_specs.pop(delegate, None)
+            delegate = token
+            delegate_count += 1
+    if delegate is not None:
+        delegations.append((delegate, None))
+    return delegations, specs
+
+
 def _iter_delegation_matches(text):
-    return _iter_paired_control_matches(text, _DELEGATE_SCAN_RE, DELEGATE_TAG_RE)
+    for opening, closing in _scan_delegation_controls(text)[0]:
+        if closing is not None:
+            match = DELEGATE_TAG_RE.fullmatch(text, opening.start(), closing.end())
+            if match is not None:
+                yield match
 
 
 def _iter_verdict_matches(text):
@@ -6168,7 +6221,11 @@ def extract_and_strip_design_confirm(text) -> tuple[bool, str, str]:
 
 
 def strip_acceptance_tags(text):
-    text = SPEC_TAG_RE.sub('', text)
+    _, text = extract_and_strip_spec(text)
+    return _strip_acceptance_blocks(text)
+
+
+def _strip_acceptance_blocks(text):
     text = ACCEPTANCE_TAG_RE.sub('', text)
     text = _ACCEPTANCE_OPEN_TAIL_RE.sub('', text)
     text = _ACCEPTANCE_CLOSE_RE.sub('', text)
@@ -6337,7 +6394,7 @@ def parse_wait_directive(text):
     if not isinstance(text, str) or '<tower-wait>' not in text.lower():
         return None
     text = strip_acceptance_tags(strip_runbook_notes(strip_hallucinated_turn_tail(text)))
-    if (next(_iter_delegation_matches(text), None)
+    if (_scan_delegation_controls(text)[0]
             or next(_iter_verdict_matches(text), None)):
         return None
     matches = list(_iter_wait_matches(text))
@@ -6453,76 +6510,115 @@ def normalize_action_mode(value):
 
 def parse_delegations(text, roles, *, include_fresh=False, include_verify=False, include_parallel=False):
     """Extract target, brief, CLI authorization, and optional execution metadata."""
-    return _parse_delegations(text, roles, include_fresh, include_verify, include_parallel, False)
+    return parse_delegations_with_diagnostics(
+        text, roles, include_fresh=include_fresh, include_verify=include_verify, include_parallel=include_parallel,
+    )[0]
 
 
-def _parse_delegations(text, roles, include_fresh, include_verify, include_parallel, include_routing):
+def parse_delegations_with_diagnostics(
+    text, roles, *, include_fresh=False, include_verify=False, include_parallel=False, include_routing=False,
+):
+    """Return valid delegation tuples and a diagnostic for each rejected opening."""
     if not isinstance(text, str) or '<tower-delegate' not in text.lower():
-        return []
+        return [], []
     by_key = {}
     for r in roles or []:
         by_key[r['mention'].lower()] = r
         by_key[r['id'].lower()] = r
         by_key[r['name'].lower()] = r
     delegations = []
-    control = strip_acceptance_tags(strip_hallucinated_turn_tail(text))
-    for match in _iter_delegation_matches(control):
+    diagnostics = []
+    control = _strip_acceptance_blocks(strip_hallucinated_turn_tail(text))
+    blocks, specs = _scan_delegation_controls(control)
+    nested_spec_tags = {}
+    for spec_open, spec_close, owner, _ in specs:
+        if owner is not None:
+            nested_spec_tags.setdefault(owner, []).extend((spec_open, spec_close))
+    line, last_opening_pos = 1, 0
+    for opening, closing in blocks:
+        line += control.count('\n', last_opening_pos, opening.start())
+        last_opening_pos = opening.start()
+        rest = opening['attrs']
+        if rest is None:
+            diagnostics.append({'code': 'unclosed_tag', 'line': line, 'reason': '派单起始标签缺少 >'})
+            continue
         attrs = {}
-        rest = match[1]
+        error = None
         while rest.strip():
             attr = DELEGATE_ATTR_RE.match(rest)
-            if not attr or attr[1].lower() in attrs:
+            if not attr:
+                error = ('malformed_attributes', '派单属性格式错误')
                 break
-            attrs[attr[1].lower()] = next(part for part in attr.groups()[1:] if part is not None)
+            key = attr[1].lower()
+            if key in attrs:
+                error = ('duplicate_attribute', f'派单属性 {key} 重复')
+                break
+            attrs[key] = next(part for part in attr.groups()[1:] if part is not None)
             rest = rest[attr.end():]
-        if rest.strip():
+        if error:
+            diagnostics.append({'code': error[0], 'line': line, 'reason': error[1]})
             continue
-        raw_target = attrs.get('to', '').strip().lstrip('@').lower()
-        brief = match[2].strip()
-        target = by_key.get(raw_target)
-        if target and brief:
-            fallback_cli = attrs.get('fallback') == 'cli'
-            effort = normalize_delegate_effort(attrs.get('effort'))
-            force_fresh = attrs.get('fresh', '').strip().lower() in {'1', 'true', 'yes'}
-            verify_mode = normalize_verify_mode(attrs.get('verify'))
-            slice_label = normalize_delegate_slice(attrs.get('slice'))
-            scope_paths = normalize_delegate_scope(attrs.get('scope'))
-            raw_parallel = attrs.get('parallel')
-            parallel_disabled = isinstance(raw_parallel, str) and raw_parallel.strip().lower() in {'false', '0', 'no'}
-            parallel_meta = {}
-            if slice_label:
-                parallel_meta['slice'] = slice_label
-            if scope_paths:
-                parallel_meta['scope'] = scope_paths
-            if parallel_disabled:
-                parallel_meta['parallel'] = False
-            row = [target, brief, fallback_cli, effort]
-            if include_fresh:
-                row.append(force_fresh)
-            if include_verify:
-                row.append(verify_mode)
-            if include_parallel:
-                row.append(parallel_meta)
-            if include_routing:
-                routing_info = {
-                    'level': normalize_role_level(attrs.get('level')),
-                    'action_mode': normalize_action_mode(attrs.get('mode')) or normalize_action_mode(attrs.get('action')),
-                    **({'escalate': True} if attrs.get('escalate', '').strip().lower() in {'1', 'true', 'yes'} else {}),
-                }
-                raw_confirm = attrs.get('confirm_design', '').strip().lower()
-                if raw_confirm in {'1', 'true', 'yes'}:
-                    routing_info['confirm_design'] = True
-                elif raw_confirm in {'0', 'false', 'no'}:
-                    routing_info['confirm_design'] = False
-                esc_reason = ' '.join((attrs.get('escalation_reason') or '').split())[:64].strip()
-                if esc_reason:
-                    routing_info['escalation_reason'] = esc_reason
-                effort_reason = ' '.join((attrs.get('effort_reason') or '').split())[:80].strip()
-                if effort_reason:
-                    routing_info['effort_reason'] = effort_reason
-                row.append(routing_info)
-            delegations.append(tuple(row))
-    return delegations
+        if closing is None:
+            diagnostics.append({'code': 'unclosed_tag', 'line': line, 'reason': '派单缺少 </tower-delegate>'})
+            continue
+        raw_target = attrs.get('to', '').strip().lstrip('@')
+        target = by_key.get(raw_target.lower())
+        if not target:
+            name = ' '.join(raw_target.split())[:64]
+            reason = f'目标角色 @{name} 不在当前名册' if name else '派单缺少目标角色 to'
+            diagnostics.append({'code': 'invalid_role', 'line': line, 'reason': reason})
+            continue
+        parts, pos = [], opening.end()
+        for marker in nested_spec_tags.get(opening, ()):
+            parts.append(control[pos:marker.start()])
+            pos = marker.end()
+        parts.append(control[pos:closing.start()])
+        brief = ''.join(parts).strip()
+        if not brief:
+            diagnostics.append({'code': 'empty_brief', 'line': line, 'reason': '派单正文为空'})
+            continue
+        fallback_cli = attrs.get('fallback') == 'cli'
+        effort = normalize_delegate_effort(attrs.get('effort'))
+        force_fresh = attrs.get('fresh', '').strip().lower() in {'1', 'true', 'yes'}
+        verify_mode = normalize_verify_mode(attrs.get('verify'))
+        slice_label = normalize_delegate_slice(attrs.get('slice'))
+        scope_paths = normalize_delegate_scope(attrs.get('scope'))
+        raw_parallel = attrs.get('parallel')
+        parallel_disabled = isinstance(raw_parallel, str) and raw_parallel.strip().lower() in {'false', '0', 'no'}
+        parallel_meta = {}
+        if slice_label:
+            parallel_meta['slice'] = slice_label
+        if scope_paths:
+            parallel_meta['scope'] = scope_paths
+        if parallel_disabled:
+            parallel_meta['parallel'] = False
+        row = [target, brief, fallback_cli, effort]
+        if include_fresh:
+            row.append(force_fresh)
+        if include_verify:
+            row.append(verify_mode)
+        if include_parallel:
+            row.append(parallel_meta)
+        if include_routing:
+            routing_info = {
+                'level': normalize_role_level(attrs.get('level')),
+                'action_mode': normalize_action_mode(attrs.get('mode')) or normalize_action_mode(attrs.get('action')),
+                **({'escalate': True} if attrs.get('escalate', '').strip().lower() in {'1', 'true', 'yes'} else {}),
+            }
+            raw_confirm = attrs.get('confirm_design', '').strip().lower()
+            if raw_confirm in {'1', 'true', 'yes'}:
+                routing_info['confirm_design'] = True
+            elif raw_confirm in {'0', 'false', 'no'}:
+                routing_info['confirm_design'] = False
+            esc_reason = ' '.join((attrs.get('escalation_reason') or '').split())[:64].strip()
+            if esc_reason:
+                routing_info['escalation_reason'] = esc_reason
+            effort_reason = ' '.join((attrs.get('effort_reason') or '').split())[:80].strip()
+            if effort_reason:
+                routing_info['effort_reason'] = effort_reason
+            row.append(routing_info)
+        delegations.append(tuple(row))
+    return delegations, diagnostics
 
 
 def parse_delegations_extended(text, roles):
@@ -6545,7 +6641,9 @@ def parse_delegations_v3(text, roles):
 
 def parse_delegations_v4(text, roles):
     """Extract v3 delegate tuples with an eighth element for per-order role routing."""
-    return _parse_delegations(text, roles, True, True, True, True)
+    return parse_delegations_with_diagnostics(
+        text, roles, include_fresh=True, include_verify=True, include_parallel=True, include_routing=True,
+    )[0]
 
 
 def parse_verdict(text, *, default='PASS'):
@@ -7302,15 +7400,16 @@ def build_worker_prompt_with_delta(
         if is_tiered_coord else
         '定时提醒或巡检一律用 tower-schedule 并回传 job_id，禁手搓 launchd/crontab 或在业务仓写调度脚本。'
     )
-    parts.append(
+    watch_instruction = (
         '回合内最多等 3 分钟。长作业保存外部任务 ID，用 tower-schedule watch 守望原会话，禁宿主定时器。'
-        '可无人值守，默认 4 小时、最多唤醒 6 次，触发即止。'
+        '可无人值守。'
         if is_tiered_coord else
         '预计 3 分钟内完成的工作可以在当前回合等待。预计超过 3 分钟或耗时不可控的外部作业'
         '（数仓查询、CI、云真机、长构建）禁止在回合内挂起等待或使用宿主自带定时器。'
         '先保存外部任务 ID，用 tower-schedule watch 为原会话注册异步守望。'
-        '任务推进中或无人值守时可直接注册，默认 4 小时、因果链最多唤醒 6 次，守望触发即结束。'
+        '任务推进中或无人值守时可直接注册。'
     )
+    parts.append(watch_instruction + '单阶段默认 4 小时、整链默认 8 小时（长任务最高 24 小时）、默认最多唤醒 8 次，达上限自动停靠待人工一键续期。')
     if is_coordinator and team_config.get('mode') == 'dynamic':
         parts.append(
             ('守望注册成功后末尾附 ' if is_tiered_coord else '确认守望注册成功后，在回复末尾输出 ')

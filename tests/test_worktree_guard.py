@@ -28,6 +28,7 @@ from tatai.core.worktree_guard import (
     strip_worktree_deploy_callback_cancel,
     strip_worktree_deploy_handoff_tag,
     strip_worktree_merge_handoff_tag,
+    worktree_deploy_declined,
 )
 
 
@@ -264,6 +265,29 @@ class WorktreeGuardTests(unittest.TestCase):
         ):
             with self.subTest(prompt=prompt):
                 self.assertEqual(detect_worktree_deploy_intent(prompt), {'requested': False})
+
+    def test_deployment_negation_covers_actions_in_chinese_lists(self):
+        for prompt in (
+            '严禁重跑V26、启动GrowthGT、修改源码测试冻结输入、触碰主仓现网、提交合并部署',
+            '禁止修改主仓、提交推送或部署上线',
+            '不得修改源码、发包', '切勿发布到线上', '勿覆盖安装 Tower',
+            '请先测试。严禁部署到生产。部署完成后继续验收',
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertTrue(worktree_deploy_declined(prompt))
+                self.assertEqual(detect_worktree_deploy_intent(prompt), {'requested': False})
+
+    def test_non_deployment_negation_does_not_cross_clause_boundaries(self):
+        for prompt in (
+            '严禁修改主仓，改完测试通过后帮我部署上线',
+            '严禁修改主仓、触碰现网，改完测试通过后帮我部署上线',
+            '不得修改主仓、改动配置。请发布到线上',
+            '切勿修改主仓、修改部署脚本；请部署到预发',
+            '勿修改主仓、触碰现网. Please deploy to staging',
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertFalse(worktree_deploy_declined(prompt))
+                self.assertTrue(detect_worktree_deploy_intent(prompt)['requested'])
 
     def test_handoff_requires_a_standalone_declaration_and_ignores_templates(self):
         summary = '合回后将当前版本部署到生产'

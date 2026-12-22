@@ -29,12 +29,12 @@ description: 创建和管理 Tower 原生定时任务与有界异步守望，释
 
 统一以 **3 分钟**为时间尺度分界线：≤ 3 分钟可在回合内短等；> 3 分钟或耗时不可控的 Hive/Spark/TQS、CI、云真机、长构建等外部异步任务，禁止回合内干等、持续探针轮询或调用宿主定时器。提交后持久化已有外部作业 ID 与续跑动作，必须使用 `watch` 注册异步守望，确认真实回执后立即释放当前回合；不要重复提交外部作业。
 
-已授权任务推进中及无人值守触发回合的异步守望免弹窗，无需再次请求人工授权。守望默认 4 小时 TTL、6 次模型唤醒预算，链路共享预算不得绕过；TTL 硬上限 24 小时，命中或到期触发一次收口唤醒即自毁。轻量条件检查未命中不唤醒模型。普通定时任务的派生限制仍保留。
+已授权任务推进中及无人值守触发回合的异步守望免弹窗，无需再次请求人工授权。守望单阶段默认 4 小时、整链默认 8 小时、默认最多 8 次模型唤醒（硬顶 20 次），链路共享预算不得绕过；长任务过夜档可按需用 `--chain-ttl` 申请最高 24 小时，单段 `--ttl` 硬顶也为 24 小时。未指定整链窗口且单段超过 8 小时时，整链默认自动拉齐到单段窗口。进入新阶段可在整链剩余额度内自动获得新单段等待窗口；原地无进展连续续等，条件/观测守望达 2 次、定时接力达 3 次时自动停靠熔断。达到整链上限或唤醒预算耗尽时，最后一次唤醒要求汇报并进入停靠态，等待人工续期，不得换根绕过预算。轻量条件检查未命中不唤醒模型。普通定时任务的派生限制仍保留。
 
 外部平台异步作业（Hive/Spark/TQS/Aeolus/CI/云真机等）首选 `--condition observe` 状态观测模式。探针只查询状态并输出 `{"state": "...", "detail": "..."}`：离散状态放 `state`，进度、耗时放 `detail`，勿硬编码 `SUCCESS|FAILED` 终态列表。`exit 0` 表示成功取得当前状态；查询、鉴权或解析失败直接非 0 退出并透传 stderr。Tower 本地缓存已确认运行态，仅出现未缓存新态时调用极轻语义裁判；裁判不可用且状态离开基线时采用失败安全兜底唤醒，受唤醒预算限制。
 
 ```sh
-watch --name "外部查询状态观测" --session-id <UUID> --external-ids "已有任务ID" --script-type py --script-file /absolute/observe.py --condition observe --every 2m --prompt "复用已有任务取结果，禁止重提" --ttl 4h --max-wakeups 6
+watch --name "外部查询状态观测" --session-id <UUID> --external-ids "已有任务ID" --script-type py --script-file /absolute/observe.py --condition observe --every 2m --prompt "复用已有任务取结果，禁止重提" --ttl 4h --chain-ttl 8h --max-wakeups 8
 ```
 
 Shell 探针也会静态拦截 `2>/dev/null`、`&>/dev/null`、`2>&-` 等吞错写法；Python 拦截 `stderr=DEVNULL` 与捕获但未读取的 `PIPE`。不得将查询错误伪装成健康等待。
@@ -46,7 +46,7 @@ Shell 探针也会静态拦截 `2>/dev/null`、`&>/dev/null`、`2>&-` 等吞错�
 条件模式默认做语法校验与单次试跑预检，失败或已就绪会拒绝注册；确需跳过试跑可传 `--no-preflight`（静态语法校验仍保留）。严禁吞掉子进程 `stderr`：使用 `capture_output=True` 时须读取并透传至 `sys.stderr`，避免将执行故障误报为等待。
 
 ```sh
-watch --name "查询结果守望" --session-id <UUID> --summary "等待已提交查询" --external-ids "3047674,3047679" --script-type py --script-file /absolute/check.py --every 2m --condition exit_zero --prompt "复用已有查询 ID 拉取结果并汇总，禁止重提 SQL" --dedupe-key query-result --ttl 4h --max-wakeups 6
+watch --name "查询结果守望" --session-id <UUID> --summary "等待已提交查询" --external-ids "3047674,3047679" --script-type py --script-file /absolute/check.py --every 2m --condition exit_zero --prompt "复用已有查询 ID 拉取结果并汇总，禁止重提 SQL" --dedupe-key query-result --ttl 4h --chain-ttl 8h --max-wakeups 8
 ```
 
 兜底有界接力（仅当状态必须借助浏览器、MCP 或模型判断时使用）：
@@ -54,6 +54,8 @@ watch --name "查询结果守望" --session-id <UUID> --summary "等待已提交
 ```sh
 watch --name "查询结果复查" --session-id <UUID> --summary "复查已有查询" --external-ids "3047674" --in 10m --prompt "检查已有作业，未就绪在同一因果链续挂 watch，已就绪拉取结果" --dedupe-key query-result
 ```
+
+运行中或停靠中的守望支持前端一键续期，或 `extend <job_id>`：默认加 4 小时、6 次唤醒。可用 `extend <job_id> --by 4h --add-wakeups 6` 显式指定，`--by` 范围 300–86400 秒，`--add-wakeups` 范围 0–20；续期后核对真实回执。自动续挂不等于人工续期，不得自行续期绕过停靠护栏。
 
 上述示例接在统一 Python 脚本入口之后。支持 `--json` / `--json-file` 原生 API 配置；条件模式自动构造原会话 `escalate_target`，也可提供 `--stage`、`--artifact-paths`、`--next-action` 等交接信息。成功必须回传 `job_id`、`root_run_id`、`next_run_at`、`expires_at`，缺少合法回执不得宣称已注册。
 
