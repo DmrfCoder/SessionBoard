@@ -110,7 +110,7 @@ cloud_root='/srv/tower/root/tower'
 shell_dir='build/shell-tower'
 nginx_local='deploy/jofun-tower.conf'
 ssh_options=(-o BatchMode=yes -o ConnectTimeout=15 -o ConnectionAttempts=1 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
-verify_args=(--base-url "$cloud_url")
+verify_args=(--base-url "$cloud_url" --timeout 60)
 
 if [ "${TOWER_DEPLOY_SKIP_CLOUD:-0}" != 1 ]; then
     echo "deploy: 构建 /tower 云端网页"
