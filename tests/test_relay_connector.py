@@ -875,6 +875,8 @@ class WhitelistTest(unittest.TestCase):
         self.assertNoQuery('GET', '/api/sessions')
         self.assertEqual(decide('GET', '/api/sessions?detail=slim&group_id=group-1'
                                 '&source_kind=feishu_group&topic_limit=20&include_archived=false'), 200)
+        self.assertEqual(decide('GET', '/api/sessions?include_archived=0&since_rev=r0123456789abcdef0123'), 200)
+        self.assertEqual(decide('GET', '/api/sessions?since_rev=bad%20rev'), 400)
         self.assertEqual(decide('GET', '/api/sessions', body_length=1), 400)
 
     def test_row_get_session_search(self):
@@ -1296,10 +1298,11 @@ class WhitelistTest(unittest.TestCase):
             ('POST', sched + '/delete', (), j, 4 * k, None),
             ('POST', sched + '/pause', (), j, 4 * k, None),
             ('POST', sched + '/resume', (), j, 4 * k, None),
+            ('POST', sched + '/extend', (), j, 4 * k, None),
             ('POST', sched + '/run-now', (), j, 4 * k, None),
             ('POST', run + '/cancel', (), j, 4 * k, None),
             ('GET', '/api/summary', (), None, 0, None),
-            ('GET', '/api/sessions', ('detail', 'group_id', 'include_archived', 'source_kind', 'topic_limit'),
+            ('GET', '/api/sessions', ('detail', 'group_id', 'include_archived', 'since_rev', 'source_kind', 'topic_limit'),
              None, 0, None),
             ('GET', '/api/sessions/search', ('include_archived', 'limit', 'q'), None, 0, None),
             ('GET', '/api/events', (), None, 0, None),

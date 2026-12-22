@@ -735,6 +735,12 @@ class AgentConnector:
         session.send_data(stream_id, data, end_stream)
         return True
 
+    def set_stream_priority(self, conn_id, stream_id, priority):
+        session = self._session(conn_id)
+        if session is None:
+            return False
+        return session.set_stream_priority(stream_id, priority)
+
     def cancel_stream(self, conn_id, stream_id, code=ErrorCode.CANCELLED):
         session = self._session(conn_id)
         if session is not None:

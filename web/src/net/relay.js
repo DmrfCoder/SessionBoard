@@ -19,7 +19,26 @@ import { openStream } from './streams.js';
 
 const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT']);
 const MAX_ETAG_BODY = 4 * 1024 * 1024;
+const RELAY_IMAGE_CONCURRENCY = 2;
+const HIGH_PRIORITY_PATHS = new Set(['/api/sessions', '/api/sessions/search', '/api/summary', '/api/share/session', '/api/events']);
+const HIGH_PRIORITY_SESSION_LEAVES = new Set(['messages', 'followup', 'questions', 'confirmation', 'team']);
+const LOW_PRIORITY_SESSION_LEAVES = new Set(['images', 'uploads', 'file-raw', 'file']);
 const textEncoder = new TextEncoder();
+
+export function inferRelayPriority(method, path) {
+  if (method === 'POST' || method === 'PUT') return 'high';
+  const clean = String(path || '').split('?', 1)[0];
+  if (HIGH_PRIORITY_PATHS.has(clean) || clean === '/api/approvals' || clean.startsWith('/api/approvals/')) {
+    return 'high';
+  }
+  const parts = clean.split('/');
+  if (parts[1] === 'api' && parts[2] === 'sessions' && parts[3] && parts[4]) {
+    if (LOW_PRIORITY_SESSION_LEAVES.has(parts[4])) return 'low';
+    if (HIGH_PRIORITY_SESSION_LEAVES.has(parts[4])) return 'high';
+    if (parts[4] === 'worktree' && parts[5] === 'status') return 'high';
+  }
+  return 'normal';
+}
 
 function headerEntries(headers) {
   if (!headers) return [];
@@ -217,9 +236,10 @@ export async function relayFetch(connection, path, init = {}, etagCache = null) 
     }
     return [...requestHeaders];
   };
+  const priority = init?.priority ?? inferRelayPriority(parts.method, path);
   let opened;
   try {
-    opened = await openStream(streamConnection, {...parts, path, signal, prepareHeaders, priority: init?.priority});
+    opened = await openStream(streamConnection, {...parts, path, signal, prepareHeaders, priority});
   } catch (err) {
     if (signal?.aborted) throw abortError(signal);
     throw networkError(err);
@@ -265,9 +285,10 @@ export function createRelayTransport({connection, images = null, document = glob
   const unsubscribe = connection.subscribe?.(etagCache.sync);
   const request = (path, init) => relayFetch(connection, path, init, etagCache);
   const cache = images ?? new ImageCache({
-    fetchImage: (path) => request(path, {headers: {accept: 'image/*'}}),
+    fetchImage: (path) => request(path, {headers: {accept: 'image/*'}, priority: 'low'}),
     document,
     store: createIdbImageStore(),
+    maxConcurrentFetches: RELAY_IMAGE_CONCURRENCY,
   });
   return {
     name: 'relay',

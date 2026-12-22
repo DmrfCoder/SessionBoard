@@ -85,10 +85,21 @@ class BufferFull(ValueError):
     """The bounded outbound buffer is full; wait for window updates before queueing more data."""
 
 
+PRIORITY_HIGH = 0
+PRIORITY_NORMAL = 1
+PRIORITY_LOW = 2
+_PRIORITY_LEVELS = (PRIORITY_HIGH, PRIORITY_NORMAL, PRIORITY_LOW)
+# Keep one stream window (256 KiB of the 1 MiB connection window) free for high/normal streams so
+# concurrent bulk downloads (images / file-raw) can never starve control, SSE, or list refreshes.
+# Because CONNECTION_WINDOW - BULK_WINDOW_RESERVE (768 KiB) exceeds the peer's CONNECTION_WINDOW // 2
+# (512 KiB) ack threshold, bulk streams alone still trigger timely connection WINDOW updates.
+BULK_WINDOW_RESERVE = min(STREAM_WINDOW, max(0, CONNECTION_WINDOW - (CONNECTION_WINDOW // 2) - MAX_DATA_CHUNK))
+
+
 class _Stream:
     __slots__ = ('id', 'send_window', 'recv_window', 'pending', 'pending_end', 'local_end', 'remote_end',
                  'queued_bytes', 'end_queued', 'responded', 'body_length', 'body_sent', 'body_seen', 'event_stream',
-                 'unacked', 'consumed')
+                 'unacked', 'consumed', 'priority')
 
     def __init__(self, stream_id):
         self.id = stream_id
@@ -107,6 +118,7 @@ class _Stream:
         self.event_stream = False
         self.unacked = 0
         self.consumed = 0
+        self.priority = PRIORITY_NORMAL
 
 
 def _error(code, detail):
@@ -168,7 +180,7 @@ class SecureSession:
         self.version = version
         self._records = RecordLayer(role, keys, version, max_records)
         self._control_queue = deque()
-        self._data_queue = deque()
+        self._data_queues = (deque(), deque(), deque())
         self.state = 'new' if role == 'agent' else 'awaiting_accept'
         self.close_code = None
         self.max_streams = max_streams
@@ -189,14 +201,49 @@ class SecureSession:
         self._sent_since_tick = False
         self._ping_counter = 0
 
+    def _has_queued_data(self):
+        return any(self._data_queues)
+
+    def _pop_data_frame(self):
+        for queue in self._data_queues:
+            if queue:
+                return queue.popleft()
+        return None
+
     def has_pending_frames(self):
-        return bool(self._control_queue or self._data_queue)
+        return bool(self._control_queue or self._has_queued_data())
+
+    def set_stream_priority(self, stream_id, priority):
+        stream = self._streams.get(stream_id)
+        if stream is None:
+            return False
+        level = PRIORITY_HIGH if priority <= PRIORITY_HIGH else (
+            PRIORITY_LOW if priority >= PRIORITY_LOW else PRIORITY_NORMAL
+        )
+        if stream.priority == level:
+            return True
+        old_level = stream.priority
+        stream.priority = level
+        if stream.queued_bytes or stream.end_queued:
+            moved = []
+            kept = deque()
+            for entry in self._data_queues[old_level]:
+                if entry[0] == stream.id:
+                    moved.append(entry)
+                else:
+                    kept.append(entry)
+            self._data_queues[old_level].clear()
+            self._data_queues[old_level].extend(kept)
+            self._data_queues[level].extend(moved)
+        if level < old_level and (stream.pending or stream.pending_end):
+            self._pump()
+        return True
 
     def data_to_send(self, max_data_frames=None):
-        """Seal control frames first, then up to the given number of DATA frames."""
+        """Seal control frames first, then up to the given number of DATA frames in priority order."""
         records = []
         layer = self._records
-        while self._control_queue or (self._data_queue and (max_data_frames is None or max_data_frames > 0)):
+        while self._control_queue or (self._has_queued_data() and (max_data_frames is None or max_data_frames > 0)):
             if layer.send_seq >= layer.max_records:
                 self._mark_closed(ErrorCode.REKEY)
                 break
@@ -205,7 +252,7 @@ class SecureSession:
                 frame = mux.encode_close(ErrorCode.REKEY)
                 self._mark_closed(ErrorCode.REKEY)
             elif frame is None:
-                stream_id, chunk, end = self._data_queue.popleft()
+                stream_id, chunk, end = self._pop_data_frame()
                 frame = mux.encode_data(stream_id, chunk, end)
                 stream = self._streams[stream_id]
                 stream.queued_bytes -= len(chunk)
@@ -233,7 +280,8 @@ class SecureSession:
         if self.close_code is None:
             self.close_code = code
         self._control_queue.clear()
-        self._data_queue.clear()
+        for queue in self._data_queues:
+            queue.clear()
         self._streams.clear()
         self._pending_total = 0
         self._conn_queued_bytes = 0
@@ -389,7 +437,10 @@ class SecureSession:
         self._pending_total -= len(stream.pending)
         stream.pending = bytearray()
         if stream.queued_bytes or stream.end_queued:
-            self._data_queue = deque(entry for entry in self._data_queue if entry[0] != stream.id)
+            queue = self._data_queues[stream.priority]
+            kept = deque(entry for entry in queue if entry[0] != stream.id)
+            queue.clear()
+            queue.extend(kept)
             self._conn_queued_bytes -= stream.queued_bytes
             self._conn_send_window += stream.queued_bytes
             self._pump()
@@ -403,30 +454,34 @@ class SecureSession:
             self._streams.pop(stream.id, None)
 
     def _pump(self):
-        """Move pending bytes into DATA frames within the stream and connection windows, one chunk per stream per pass."""
-        progress = True
-        while progress:
-            progress = False
-            for stream in list(self._streams.values()):
-                if stream.local_end or (not stream.pending and not stream.pending_end):
-                    continue
-                size = min(len(stream.pending), stream.send_window, self._conn_send_window, MAX_DATA_CHUNK)
-                if size == 0 and stream.pending:
-                    continue
-                chunk = bytes(stream.pending[:size])
-                del stream.pending[:size]
-                stream.send_window -= size
-                self._conn_send_window -= size
-                stream.queued_bytes += size
-                self._conn_queued_bytes += size
-                self._pending_total -= size
-                end = stream.pending_end and not stream.pending
-                self._data_queue.append((stream.id, chunk, end))
-                progress = True
-                if end:
-                    stream.local_end = True
-                    stream.pending_end = False
-                    stream.end_queued = True
+        """Move pending bytes into prioritized DATA queues within stream and connection windows."""
+        for level in _PRIORITY_LEVELS:
+            queue = self._data_queues[level]
+            reserve = BULK_WINDOW_RESERVE if level == PRIORITY_LOW else 0
+            progress = True
+            while progress:
+                progress = False
+                for stream in list(self._streams.values()):
+                    if stream.priority != level or stream.local_end or (not stream.pending and not stream.pending_end):
+                        continue
+                    available_conn = max(0, self._conn_send_window - reserve)
+                    size = min(len(stream.pending), stream.send_window, available_conn, MAX_DATA_CHUNK)
+                    if size == 0 and stream.pending:
+                        continue
+                    chunk = bytes(stream.pending[:size])
+                    del stream.pending[:size]
+                    stream.send_window -= size
+                    self._conn_send_window -= size
+                    stream.queued_bytes += size
+                    self._conn_queued_bytes += size
+                    self._pending_total -= size
+                    end = stream.pending_end and not stream.pending
+                    queue.append((stream.id, chunk, end))
+                    progress = True
+                    if end:
+                        stream.local_end = True
+                        stream.pending_end = False
+                        stream.end_queued = True
 
     # ----- inbound ------------------------------------------------------------------------------------------------
 

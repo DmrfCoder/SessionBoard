@@ -82,7 +82,7 @@ async function syncHiddenSummary(){
   lastHiddenSummaryAt=Date.now();
   hiddenSummaryDirty=false;
   try{
-    const data=await fetchBoardJson('/api/summary',{signal:controller.signal});
+    const data=await fetchBoardJson('/api/summary',{signal:controller.signal,priority:'high'});
     if(controller.signal.aborted||!boardUpdatesHidden()||
       (typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
     const metrics=summarizeComputerCounts(data);

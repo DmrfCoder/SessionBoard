@@ -40,7 +40,7 @@ from .constants import (
     ErrorCode, EVENT_STREAM_TYPE, MAX_DATA_CHUNK, MAX_HEADER_VALUE, MAX_RESPONSE_BODY, METHODS, METHOD_NAMES,
     request_headers_for, response_headers_for,
 )
-from .session import BufferFull
+from .session import BufferFull, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL
 from .wire import b64url_encode
 
 LOG = logging.getLogger('tatai.remote.forward')
@@ -83,13 +83,20 @@ class ForwardTimeouts:
 
 
 _ROUTE_KINDS = {
-    '/api/sessions': 'sessions', '/api/events': 'events', '/api/summary': 'summary',
-    '/api/folders': 'folders', '/api/projects': 'projects', '/api/share/session': 'share_session',
-    '/api/threads': 'threads', '/api/ui-preferences': 'ui_preferences',
+    '/api/sessions': 'sessions', '/api/sessions/search': 'session_search', '/api/events': 'events',
+    '/api/summary': 'summary', '/api/folders': 'folders', '/api/projects': 'projects',
+    '/api/share/session': 'share_session', '/api/threads': 'threads', '/api/ui-preferences': 'ui_preferences',
 }
 _SESSION_ROUTE_KINDS = {
     'messages': 'session_messages', 'followup': 'session_followup', 'questions': 'session_questions',
+    'team': 'session_team', 'confirmation': 'session_confirmation', 'images': 'session_image',
+    'uploads': 'session_upload', 'file-raw': 'session_file_raw', 'file': 'session_file',
 }
+_HIGH_PRIORITY_PATHS = frozenset({
+    '/api/events', '/api/summary', '/api/sessions', '/api/sessions/search', '/api/share/session',
+})
+_HIGH_PRIORITY_SESSION_LEAVES = frozenset({'messages', 'followup', 'questions', 'confirmation', 'team'})
+_LOW_PRIORITY_SESSION_LEAVES = frozenset({'images', 'uploads', 'file-raw', 'file'})
 
 
 def _route_kind(target):
@@ -100,9 +107,28 @@ def _route_kind(target):
     if parts[:3] == ['', 'api', 'sessions'] and len(parts) >= 4 and parts[3]:
         if len(parts) == 4:
             return 'session_detail'
-        if len(parts) == 5:
+        if len(parts) >= 5:
             return _SESSION_ROUTE_KINDS.get(parts[4], 'other')
     return 'other'
+
+
+def _stream_priority(method, target):
+    """Prioritize interactive/control/list traffic over bulk image and raw-file transfers."""
+    if method in WRITE_METHODS:
+        return PRIORITY_HIGH
+    path = str(target or '').partition('?')[0]
+    if path in _HIGH_PRIORITY_PATHS or path == '/api/approvals' or path.startswith('/api/approvals/'):
+        return PRIORITY_HIGH
+    parts = path.split('/')
+    if parts[:3] == ['', 'api', 'sessions'] and len(parts) >= 5 and parts[3]:
+        leaf = parts[4]
+        if leaf in _LOW_PRIORITY_SESSION_LEAVES:
+            return PRIORITY_LOW
+        if leaf in _HIGH_PRIORITY_SESSION_LEAVES:
+            return PRIORITY_HIGH
+        if leaf == 'worktree' and len(parts) >= 6 and parts[5] == 'status':
+            return PRIORITY_HIGH
+    return PRIORITY_NORMAL
 
 
 def device_tag(device_id, share_scope=None):
@@ -255,6 +281,9 @@ class LocalForwarder:
             return
         exchange = _Exchange(event)
         self._exchanges[exchange.key] = exchange
+        set_priority = getattr(self._connector(), 'set_stream_priority', None)
+        if callable(set_priority):
+            set_priority(event.conn_id, event.stream_id, _stream_priority(method, event.path))
         thread = threading.Thread(target=self._work, args=(exchange,), name='tatai-relay-forward', daemon=True)
         thread.start()
 
