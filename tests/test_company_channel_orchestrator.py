@@ -133,6 +133,25 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
                     self.execute(role)
                 attempt.assert_not_called()
 
+    def test_company_pause_exposes_only_redacted_execution_error(self):
+        error = RuntimeError(
+            '代理连接提前关闭 Bearer fake-short-credential api_key="fake-key" '
+            'eyJfakeLongToken123456789012345678901'
+        )
+        with (
+            patch.object(orchestrator, '_execute_role_attempt', side_effect=error),
+            self.assertLogs(orchestrator._LOG, level='WARNING') as logs,
+            self.assertRaises(orchestrator._HarnessUnavailablePause) as caught,
+        ):
+            self.execute(self.roles['2-1'])
+        for text in (caught.exception.reason, ' '.join(logs.output)):
+            self.assertIn('代理连接提前关闭', text)
+            self.assertNotIn('fake-short-credential', text)
+            self.assertNotIn('fake-key', text)
+            self.assertNotIn('eyJfakeLongToken', text)
+        self.assertTrue(caught.exception.__suppress_context__)
+        self.assertFalse(caught.exception.can_fallback_cli)
+
     def test_company_pause_checkpoint_waits_for_company_channel(self):
         self.gateway.return_value = {'available': False, 'reason': 'low_quota'}
         with self.assertRaises(orchestrator._HarnessUnavailablePause) as caught:

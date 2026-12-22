@@ -5522,15 +5522,21 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
             if isinstance(exc, InterruptedError):
                 raise
             recovery = 'same_channel'
-            reason = '公司 Codex 执行失败，请检查档案和服务状态后重试'
+            safe_error = app_server_bridge.redact_codex_error(str(exc))
+            detail = ' '.join(safe_error.split())[:120]
+            _LOG.warning('公司 Codex 角色 %s 执行失败：%s', role.get('id'), detail)
+            reason = (
+                f'公司 Codex 执行失败（{detail}），请检查档案和服务状态后重试'
+                if detail else '公司 Codex 执行失败，请检查档案和服务状态后重试'
+            )
             if _is_thread_safety_policy_error(exc):
                 reason, recovery = '公司 Codex 触发安全策略，请核对任务后手动重试', 'manual'
-            elif is_quota_exhausted_error(exc) or app_server_bridge.is_aiden_queue_or_quota_error(str(exc)):
+            elif is_quota_exhausted_error(safe_error) or app_server_bridge.is_model_queue_or_quota_error(safe_error):
                 reason = '公司模型服务繁忙、限流或额度不足'
             if (recovery != 'manual' and channel['model_provider'] == 'aiden_gw'
                     and channel['wire_model'] == app_server_bridge.AIDEN_NEON_MODEL):
                 recovery = 'aiden'
-            raise _company_pause(team_cfg, role, reason, recovery_mode=recovery) from exc
+            raise _company_pause(team_cfg, role, reason, recovery_mode=recovery) from None
         _company_channel_success_at[_company_channel_key(channel)] = time.time()
         return result
     workflow_actor = bool(

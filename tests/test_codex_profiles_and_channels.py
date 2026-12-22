@@ -35,6 +35,11 @@ env_key = "AIDEN_CODEX_APP_PLACEHOLDER"
 model_provider = "volcengine-coding-plan"
 model = "doubao-seed"
 model_reasoning_effort = "high"
+model_catalog_json = "catalog.json"
+model_supports_reasoning_summaries = true
+model_context_window = 128000
+model_auto_compact_token_limit = 97000
+model_verbosity = "low"
 """,
             encoding="utf-8",
         )
@@ -42,9 +47,15 @@ model_reasoning_effort = "high"
             """
 model_provider = "volcengine-coding-plan"
 model = "ark-code-latest"
+reasoning_effort = "medium"
+model_catalog_json = "profile-models.json"
 
 [model_providers."volcengine-coding-plan"]
 base_url = "https://profile.example/v3?key=fake-local-query"
+supports_websockets = false
+experimental_bearer_token = "fake-local-bearer"
+query_params = { version = "2026-01-01", token = "fake-query-param" }
+http_headers = { Authorization = "Bearer fake-auth-header", "X-Trace" = "tower" }
 """,
             encoding="utf-8",
         )
@@ -66,7 +77,7 @@ base_url = "https://profile.example/v3?key=fake-local-query"
                 profile = bridge_module.resolve_codex_profile("ark-coding-plan")
                 self.assertEqual(profile, {
                     "id": "ark-coding-plan", "source": "file", "model_provider": "volcengine-coding-plan",
-                    "model": "ark-code-latest", "wire_api": "responses",
+                    "model": "ark-code-latest", "wire_api": "responses", "reasoning_effort": "medium",
                     "env_key": "ARK_TOKEN", "base_url": "https://profile.example/v3",
                 })
                 self.assertNotIn("fake-", json.dumps(channels))
@@ -87,17 +98,20 @@ base_url = "https://profile.example/v3?key=fake-local-query"
 
     def test_profile_local_provider_stays_in_profile(self):
         (self.home / "company.config.toml").write_text(
-            'model_provider = "profile-only"\n[model_providers.profile-only]\nwire_api = "responses"\n',
+            'model_provider = "profile.only"\n[model_providers."profile.only"]\nwire_api = "responses"\n',
             encoding="utf-8",
         )
-        self.assertEqual(bridge_module.resolve_codex_provider("profile-only")["source"], "file")
-        bridge, requests, start, _ = self.run_bridge("profile-only/custom/model", codex_profile="company")
+        self.assertEqual(bridge_module.resolve_codex_provider("profile.only")["source"], "file")
+        bridge, requests, start, _ = self.run_bridge("profile.only/custom/model", codex_profile="company")
         self.assertIsNone(bridge.start_error)
         self.assertEqual(requests["turn/start"]["model"], "custom/model")
-        self.assertNotIn('model_provider="profile-only"', start.call_args.args[0])
+        self.assertIn('model_provider="profile.only"', start.call_args.args[0])
+        self.assertIn('model_providers={"profile.only" = {"wire_api" = "responses", "name" = "profile.only"}}',
+                      start.call_args.args[0])
+        self.assertFalse(any(arg.startswith("model=") for arg in start.call_args.args[0]))
 
-        bridge, _, start, _ = self.run_bridge("profile-only/custom/model")
-        self.assertEqual(bridge.start_error, "未找到 Codex 模型服务商：profile-only")
+        bridge, _, start, _ = self.run_bridge("profile.only/custom/model")
+        self.assertEqual(bridge.start_error, "未找到 Codex 模型服务商：profile.only")
         start.assert_not_called()
 
     def run_bridge(self, model="", **options):
@@ -131,12 +145,67 @@ base_url = "https://profile.example/v3?key=fake-local-query"
         bridge, requests, start, gateway = self.run_bridge(codex_profile="ark-coding-plan")
         self.assertIsNone(bridge.start_error)
         command = start.call_args.args[0]
-        self.assertEqual(command[command.index("-p") + 1], "ark-coding-plan")
-        self.assertLess(command.index("-p"), command.index("app-server"))
-        self.assertFalse(any(arg.startswith("model_provider=") for arg in command))
+        prefix = 'model_providers.volcengine-coding-plan'
+        for arg in (
+            'model_provider="volcengine-coding-plan"', 'model="ark-code-latest"',
+            'model_reasoning_effort="medium"', f'model_catalog_json={json.dumps(str(self.home / "profile-models.json"))}',
+            f'{prefix}.wire_api="responses"', f'{prefix}.supports_websockets=false',
+            f'{prefix}.base_url="https://profile.example/v3"',
+            f'{prefix}.env_key="TOWER_CODEX_PROFILE_BEARER_TOKEN"',
+            f'{prefix}.query_params={{"version" = "2026-01-01"}}',
+        ):
+            self.assertLess(command.index(arg), command.index("app-server"))
+        self.assertNotIn("-p", command)
+        self.assertNotIn("--profile", command)
+        self.assertNotIn("fake-", repr(command))
+        self.assertIn('"Authorization" = "TOWER_CODEX_PROFILE_HDR_0"', next(
+            arg for arg in command if arg.startswith(f"{prefix}.env_http_headers=")
+        ))
+        child_env = start.call_args.kwargs["env"]
+        self.assertEqual(child_env["TOWER_CODEX_PROFILE_BEARER_TOKEN"], "fake-local-bearer")
+        self.assertEqual(child_env["TOWER_CODEX_PROFILE_HDR_0"], "Bearer fake-auth-header")
+        self.assertNotIn("TOWER_CODEX_PROFILE_BEARER_TOKEN", os.environ)
         self.assertNotIn("model", requests["thread/start"])
         self.assertNotIn("model", requests["turn/start"])
         gateway.assert_not_called()
+
+    def test_embedded_profile_uses_the_global_provider_and_valid_toml_scalars(self):
+        bridge, _, start, _ = self.run_bridge(codex_profile="embedded.profile")
+        self.assertIsNone(bridge.start_error)
+        cmd = start.call_args.args[0]
+        self.assertNotIn("-p", cmd)
+        self.assertNotIn("--profile", cmd)
+        self.assertNotIn("fake-", repr(cmd))
+        for arg in (
+            'model_provider="volcengine-coding-plan"', 'model="doubao-seed"',
+            'model_reasoning_effort="high"', 'model_supports_reasoning_summaries=true',
+            'model_context_window=128000', 'model_auto_compact_token_limit=97000',
+            'model_verbosity="low"', f'model_catalog_json={json.dumps(str(self.home / "catalog.json"))}',
+            'model_providers.volcengine-coding-plan.base_url="https://ark.example/v3"',
+            'model_providers.volcengine-coding-plan.wire_api="responses"',
+        ):
+            self.assertIn(arg, cmd)
+        self.assertEqual(start.call_args.kwargs["env"]["TOWER_CODEX_PROFILE_BEARER_TOKEN"], "fake-config-token")
+
+    def test_invalid_profile_toml_fails_closed_without_echoing_its_contents(self):
+        (self.home / "ark-coding-plan.config.toml").write_text(
+            'model_provider = "volcengine-coding-plan"\nexperimental_bearer_token = ["fake-private"', encoding="utf-8",
+        )
+        bridge, _, start, _ = self.run_bridge(codex_profile="ark-coding-plan")
+        self.assertIn("无法读取或解析 Codex 配置", bridge.start_error)
+        self.assertNotIn("fake-private", bridge.start_error)
+        start.assert_not_called()
+
+    def test_rpc_error_masks_the_configured_secret_without_a_bearer_prefix(self):
+        bridge, _, _, _ = self.run_bridge(codex_profile="ark-coding-plan")
+        response = {"id": 1, "error": {"message": "proxy rejected fake-local-bearer"}}
+        with (
+            patch.object(bridge, "_next_request_id", return_value=1),
+            patch.object(bridge, "send"),
+            patch.object(bridge, "receive", return_value=response),
+            self.assertRaisesRegex(bridge_module.BridgeError, r"^proxy rejected \[已脱敏\]$"),
+        ):
+            bridge.request("turn/start", {})
 
     def test_launch_rejects_missing_profile_or_provider(self):
         for options, message in [
@@ -181,6 +250,7 @@ base_url = "https://profile.example/v3?key=fake-local-query"
             ):
                 status, body = http_test.call("/api/models")
                 self.assertEqual(status, 200)
+                self.assertNotIn(b"fake-", body)
                 response = json.loads(body)
                 self.assertEqual(response["models"], models)
                 if discovery_fails:

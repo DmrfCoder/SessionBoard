@@ -218,6 +218,152 @@ def _codex_home(codex_home=None):
     return Path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 
 
+_PROFILE_LAUNCH_FIELDS = (
+    "model_reasoning_effort", "model_supports_reasoning_summaries", "model_catalog_json",
+    "model_context_window", "model_auto_compact_token_limit", "model_verbosity",
+)
+_PROVIDER_LAUNCH_FIELDS = (
+    "name", "base_url", "wire_api", "supports_websockets", "requires_openai_auth",
+    "env_key", "env_key_instructions", "request_max_retries", "stream_max_retries",
+    "stream_idle_timeout_ms",
+)
+_CREDENTIAL_FIELD_RE = re.compile(r"authorization|token|key|secret|password|credential", re.I)
+_BEARER_VALUE_RE = re.compile(r"\bBearer\s+[^ \t\r\n\"',;}\]]+", re.I)
+_CREDENTIAL_VALUE_RE = re.compile(
+    r"""(?i)(\b[\w.-]*(?:api[-_]?key|token|secret|password|authorization|credential)[\w.-]*["']?\s*[:=]\s*)"""
+    r"""(?:"[^"]*"|'[^']*'|[^\s,;&}\]]+)"""
+)
+_TOKEN_VALUE_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]+|(?:eyJ|ghp_|gho_|xox[baprs]-)[A-Za-z0-9_.-]+|[A-Za-z0-9_+/=-]{28,})")
+
+
+def redact_codex_error(message, *, secrets=()):
+    for secret in sorted(set(secrets), key=len, reverse=True):
+        if secret:
+            message = message.replace(secret, "[已脱敏]")
+    message = _BEARER_VALUE_RE.sub("Bearer [已脱敏]", message)
+    message = _CREDENTIAL_VALUE_RE.sub(r"\1[已脱敏]", message)
+    message = _TOKEN_VALUE_RE.sub("[已脱敏]", message)
+    return re.sub(r"(https?://)[^/\s@]+@", r"\1[已脱敏]@", message, flags=re.I)
+
+
+def _read_launch_toml(path, *, optional=False):
+    try:
+        with path.open("rb") as source:
+            return tomllib.load(source)
+    except FileNotFoundError:
+        if optional:
+            return None
+    except (OSError, ValueError):
+        pass
+    raise BridgeError(f"无法读取或解析 Codex 配置：{path.name}") from None
+
+
+def _toml_literal(value):
+    if type(value) is bool:
+        return "true" if value else "false"
+    if type(value) is int:
+        return str(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{_toml_literal(key)} = {_toml_literal(item)}" for key, item in value.items()) + "}"
+    raise BridgeError("Codex 档案包含不支持的启动参数类型")
+
+
+def _profile_launch_overrides(profile, provider, wire_model, env):
+    if tomllib is None:
+        raise BridgeError("加载 Codex 配置档案需要支持 TOML 的 Python 运行时")
+    if not _channel_name(profile):
+        raise BridgeError("Codex 配置档案名称无效")
+    home = _codex_home(env.get("CODEX_HOME")).absolute()
+    main = _read_launch_toml(home / "config.toml", optional=True) or {}
+    settings = _read_launch_toml(home / f"{profile}.config.toml", optional=True)
+    if settings is None:
+        profiles = main.get("profiles")
+        settings = profiles.get(profile) if isinstance(profiles, dict) else None
+        if not isinstance(settings, dict):
+            raise BridgeError(f"未找到 Codex 配置档案：{profile}")
+    if not _channel_name(provider):
+        raise BridgeError("Codex 档案未配置有效的模型服务商")
+
+    global_providers = main.get("model_providers", {})
+    local_providers = settings.get("model_providers", {})
+    if not isinstance(global_providers, dict) or not isinstance(local_providers, dict):
+        raise BridgeError("Codex 档案的服务商配置无效")
+    global_settings = global_providers.get(provider, {})
+    local_settings = local_providers.get(provider, {})
+    if not isinstance(global_settings, dict) or not isinstance(local_settings, dict):
+        raise BridgeError("Codex 档案的服务商配置无效")
+    if provider != "openai" and provider not in global_providers and provider not in local_providers:
+        raise BridgeError(f"未找到 Codex 模型服务商：{provider}")
+
+    overrides = {"model_provider": provider}
+    if not wire_model and "model" in settings:
+        overrides["model"] = settings["model"]
+    for key in _PROFILE_LAUNCH_FIELDS:
+        if key in settings:
+            overrides[key] = settings[key]
+    if "model_reasoning_effort" not in overrides and "reasoning_effort" in settings:
+        overrides["model_reasoning_effort"] = settings["reasoning_effort"]
+    if catalog := overrides.get("model_catalog_json"):
+        if not isinstance(catalog, str):
+            raise BridgeError("Codex 档案的模型目录路径无效")
+        overrides["model_catalog_json"] = str(home / catalog)
+
+    merged = {**global_settings, **local_settings}
+    if provider == "openai" and not merged:
+        return overrides, (), {}
+    fields = {key: merged[key] for key in _PROVIDER_LAUNCH_FIELDS if key in merged}
+    fields["name"] = fields.get("name") or provider
+    if "base_url" in fields:
+        fields["base_url"] = _safe_channel_url(fields["base_url"])
+        if not fields["base_url"]:
+            raise BridgeError("Codex 档案的服务商地址无效")
+    query = merged.get("query_params")
+    if isinstance(query, dict):
+        fields["query_params"] = {
+            key: value for key, value in query.items()
+            if isinstance(value, str) and not _CREDENTIAL_FIELD_RE.search(key) and redact_codex_error(value) == value
+        }
+
+    secrets = []
+    for config in (global_settings, local_settings):
+        if isinstance(config.get("experimental_bearer_token"), str):
+            secrets.append(config["experimental_bearer_token"])
+    token = merged.get("experimental_bearer_token")
+    if token:
+        if not isinstance(token, str):
+            raise BridgeError("Codex 档案的 Bearer 凭据格式无效")
+        env["TOWER_CODEX_PROFILE_BEARER_TOKEN"] = token
+        fields["env_key"] = "TOWER_CODEX_PROFILE_BEARER_TOKEN"
+    env_headers = merged.get("env_http_headers", {})
+    headers = merged.get("http_headers", {})
+    if not isinstance(env_headers, dict) or not isinstance(headers, dict):
+        raise BridgeError("Codex 档案的请求头配置无效")
+    env_headers = dict(env_headers)
+    for index, (key, value) in enumerate(headers.items()):
+        if not isinstance(value, str):
+            raise BridgeError("Codex 档案的请求头配置无效")
+        name = f"TOWER_CODEX_PROFILE_HDR_{index}"
+        env[name] = value
+        env_headers[key] = name
+    if env_headers:
+        fields["env_http_headers"] = env_headers
+    for key in (fields.get("env_key"), *env_headers.values()):
+        if isinstance(key, str) and env.get(key):
+            secrets.append(env[key])
+    # Clear any inherited static credentials before loading the allowlisted provider fields.
+    if "." in provider:
+        # Codex splits override paths at dots, even inside quotes. A TOML
+        # inline table preserves a literal dotted provider name.
+        overrides["model_providers"] = {provider: fields}
+    else:
+        prefix = f"model_providers.{provider}"
+        overrides[prefix] = {}
+        overrides.update({f"{prefix}.{key}": value for key, value in fields.items()})
+    return overrides, tuple(filter(None, secrets)), fields
+
+
 def _read_codex_channel_toml(path):
     try:
         source = path.read_text(encoding="utf-8")
@@ -1080,6 +1226,11 @@ def is_aiden_queue_or_quota_error(error_text):
     return is_aiden_unavailable_error(error_text)
 
 
+def is_model_queue_or_quota_error(error_text):
+    """Classify explicit capacity and quota signals without treating every failure as a quota error."""
+    return bool(_AIDEN_QUEUE_OR_QUOTA_ERROR_RE.search(error_text))
+
+
 def _ensure_aiden_gateway_singleflight(base_url, *, cooldown_secs=AIDEN_GATEWAY_ENSURE_COOLDOWN_SECS):
     """Single-flight auto-start for local Aiden gateway with failure cooldown."""
     if not _is_loopback_base_url(base_url):
@@ -1561,6 +1712,7 @@ class AppServerBridge:
         self.effort = effort
         self.on_change = on_change
         self.log_path = log_path
+        self._profile_secrets = ()
         self.approval_reply = queue.Queue(maxsize=1)
         self.question_reply = queue.Queue(maxsize=1)
         self._question_lock = threading.Lock()
@@ -1633,6 +1785,9 @@ class AppServerBridge:
 
     def changed(self, **values):
         self.on_change(self.board_session_id, **values)
+
+    def _safe_error(self, message):
+        return redact_codex_error(message, secrets=self._profile_secrets) if self.codex_profile else message
 
     def pending_questions(self):
         with self._question_lock:
@@ -1843,7 +1998,8 @@ class AppServerBridge:
             if message.get("id") == request_id and "method" not in message:
                 if "error" in message:
                     error = message["error"]
-                    raise BridgeError(error.get("message", str(error)) if isinstance(error, dict) else str(error))
+                    detail = error.get("message", error) if isinstance(error, dict) else error
+                    raise BridgeError(self._safe_error(str(detail)))
                 return message.get("result", {})
             self.handle_message(message)
             self.last_activity_at = time.monotonic()
@@ -2044,7 +2200,7 @@ class AppServerBridge:
             return self.request(method, build_params(), timeout=timeout)
         except BridgeError as exc:
             if self._approval_policy == "untrusted" and _is_untrusted_rejected(str(exc)):
-                self._degrade_untrusted(str(exc))
+                self._degrade_untrusted(self._safe_error(str(exc)))
                 return self.request(method, build_params(), timeout=timeout)
             raise
 
@@ -2465,7 +2621,7 @@ class AppServerBridge:
                         if "error" in message:
                             error = message["error"]
                             detail = error.get("message") if isinstance(error, dict) else None
-                            pending["error"] = str(detail or error)
+                            pending["error"] = self._safe_error(str(detail or error))
                         elif "result" in message:
                             self.steered_prompts.append(pending["text"])
                             self._turn_had_items = True
@@ -2493,7 +2649,7 @@ class AppServerBridge:
             if params.get("willRetry") is not True:
                 em, ec = _extract_codex_error_message(params.get("error") or params)
                 if em:
-                    self._last_turn_error = em
+                    self._last_turn_error = self._safe_error(em)
                     self._last_turn_error_code = ec
         elif method == "item/agentMessage/delta":
             delta = params.get("delta")
@@ -2541,7 +2697,7 @@ class AppServerBridge:
                     err_msg = self._last_turn_error
                     err_code = self._last_turn_error_code
                 if is_failed:
-                    self.turn_error = err_msg or self._last_turn_error or "Codex 执行失败"
+                    self.turn_error = self._safe_error(err_msg or self._last_turn_error or "Codex 执行失败")
                     self._turn_error_code = err_code or self._last_turn_error_code
                     if not self._defer_terminal_error:
                         self.changed(
@@ -2596,11 +2752,8 @@ class AppServerBridge:
         codex_bin = resolve_codex_cli()
         if not codex_bin:
             raise BridgeError(f"session {thread_id} is archived and codex CLI was not found to unarchive it")
-        cmd = [codex_bin]
-        if self.codex_profile:
-            cmd.extend(["-p", self.codex_profile])
         proc = subprocess.run(
-            [*cmd, "unarchive", thread_id],
+            [codex_bin, "unarchive", thread_id],
             capture_output=True,
             text=True,
             timeout=15,
@@ -2608,32 +2761,37 @@ class AppServerBridge:
         )
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
-            raise BridgeError(f"codex unarchive {thread_id} failed: {detail}")
+            raise BridgeError(f"codex unarchive {thread_id} failed: {self._safe_error(detail)}")
 
     def _launch_command(self, codex, channel, env):
         profile = channel["codex_profile"]
-        profile_info = channel["profile_info"]
-        if profile and profile_info is None:
-            raise BridgeError(f"未找到 Codex 配置档案：{profile}")
-
         cmd = [codex, "-c", "features.default_mode_request_user_input=true"]
-        if profile:
-            cmd.extend(["-p", profile])
         provider = channel["model_provider"]
         provider_info = channel["provider_info"]
+        profile_fields = None
+        if profile:
+            overrides, self._profile_secrets, profile_fields = _profile_launch_overrides(
+                profile, provider, channel["wire_model"], env,
+            )
+            for key, value in overrides.items():
+                literal = _toml_literal(value)
+                if any(secret in literal for secret in self._profile_secrets):
+                    raise BridgeError("Codex 档案的启动参数包含凭据，无法安全启动")
+                cmd.extend(["-c", f"{key}={literal}"])
         if provider == AIDEN_GW_PROVIDER:
-            local_provider = provider_info and provider_info["source"] == "file"
-            gw_url = provider_info.get("base_url") if local_provider else _read_aiden_gw_config()
+            gw_url = (profile_fields.get("base_url") if profile_fields is not None
+                      else _read_aiden_gw_config())
             if not gw_url:
                 raise BridgeError("Aiden 网关未配置或不可用")
             if not _ensure_aiden_gateway_running(gw_url):
                 raise BridgeError("Aiden 网关不可用")
-            cmd.extend(["-c", 'model_provider="aiden_gw"'])
-            if local_provider:
-                _apply_aiden_placeholder_env(env, aiden_cfg=provider_info)
+            if not profile:
+                cmd.extend(["-c", 'model_provider="aiden_gw"'])
+            if profile_fields is not None:
+                _apply_aiden_placeholder_env(env, aiden_cfg=profile_fields)
             else:
                 _apply_aiden_placeholder_env(env)
-        elif provider and provider != (profile_info or {}).get("model_provider"):
+        elif provider and not profile:
             if provider_info is None:
                 raise BridgeError(f"未找到 Codex 模型服务商：{provider}")
             cmd.extend(["-c", f'model_provider="{provider}"'])
@@ -2666,7 +2824,7 @@ class AppServerBridge:
             with self.log_path.open("ab") as errors:
                 self._start_process(
                     cmd,
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL if self.codex_profile else errors,
                     bufsize=0, close_fds=True, env=env,
                 )
                 capabilities = {"experimentalApi": True}
@@ -2889,7 +3047,7 @@ class AppServerBridge:
                         pass
         except Exception as exc:
             self._close_steers()
-            message = str(exc)
+            message = self._safe_error(str(exc))
             if self.start_params and not self.thread_ready.is_set():
                 self.start_error = message[:300]
                 self.thread_ready.set()
