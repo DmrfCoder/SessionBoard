@@ -2266,12 +2266,20 @@ def _latest_worktree_reply(board, sid, armed_at):
         return None, None
     if teams.is_team_session(sid):
         team = teams.get_team_session(sid, allow_migration=False) or {}
-        coordinator = teams.coordinator_role_id(team.get('config') or {})
+        team_cfg = team.get('config') or {}
+        coordinator = teams.coordinator_role_id(team_cfg)
+        entry_role = teams.entry_role_id(team_cfg)
         for entry in reversed(teams.list_ledger_entries(sid)):
             if entry['created_at'] <= armed_at or entry['entry_kind'] in {'user', 'system_trigger'}:
                 break
             meta = entry['meta']
-            if entry['entry_kind'] == 'role_reply' and entry['role_id'] == coordinator and not any(
+            is_coord = meta.get('is_coordinator')
+            authorized_role = (
+                is_coord is True
+                or (team_cfg.get('mode') == 'pipeline' and entry['role_id'] == coordinator)
+                or (is_coord is None and entry['role_id'] in {coordinator, entry_role})
+            )
+            if entry['entry_kind'] == 'role_reply' and authorized_role and not any(
                 meta.get(key) for key in ('imported_baseline', 'worker_error', 'delegated_to', 'slot_id',
                                           'parallel_batch_id', 'is_intermediate', 'is_mid_turn_reply')
             ):

@@ -461,6 +461,255 @@ class DeployFastPathAndFalseBlockTests(unittest.TestCase):
             self.assertEqual(settled['deployed_commit'], head)
             self.assertIn('0 模型调用', settled['final_answer_summary'])
 
+    def test_reconcile_does_not_false_block_long_running_script_deploy_past_lease_ttl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / 'repo'
+            repo.mkdir()
+            head = _init_git_repo(repo)
+            data_dir = Path(tmp) / 'data'
+            data_dir.mkdir()
+            store = WorktreeStore(data_dir)
+            repo_root = os.path.realpath(str(repo))
+            row = worktree_integrator.ensure_repo_integrator(store, repo_root, host='team')
+            batch_id = str(uuid.uuid4())
+            old_ts = time.time() - (worktree_integrator._LEASE_TTL + 60)
+            lease = store.acquire_repo_lease(repo_root, holder_kind='deploy', holder_id=batch_id,
+                                           owner_session_id=row['session_id'], lease_ttl=120)
+            batch = {
+                'batch_id': batch_id,
+                'batch_seq': 230,
+                'kind': 'deploy',
+                'target_branch': 'main',
+                'target_commit': head,
+                'state': 'started',
+                'deploy_mode': 'script',
+                'deploy_script_pid': os.getpid(),
+                'run_session_id': None,
+                'launch_id': str(uuid.uuid4()),
+                'batch_size': 1,
+                'job_ids': [],
+                'sources': [],
+                'source_sessions': [],
+                'started_at': old_ts,
+                'synced_at': old_ts,
+                'queued_at': old_ts - 5,
+                'lease_acquired_at': lease['acquired_at'],
+                'post_deploy_commit': None,
+                'host': 'team',
+                'sync_remote_before_deploy': True,
+            }
+            with store._write() as conn:
+                fresh = worktree_integrator._read_integrator(store, conn, os.path.realpath(str(repo)))
+                worktree_integrator._save_batch(store, conn, fresh, batch, new=True)
+
+            board = SimpleNamespace(
+                lock=threading.RLock(),
+                worktree_store=store,
+                sessions={},
+                followups={},
+                bump_event_seq=Mock(),
+            )
+            worktree_integrator._runtime(board)[batch_id] = {
+                'committing': False,
+                'launching': True,
+                'syncing': False,
+                'script_running': True,
+            }
+            worktree_integrator.reconcile_deployments(board)
+            after = worktree_integrator._batches(store.get_repo_integrator(os.path.realpath(str(repo))))[-1]
+            self.assertEqual(after['state'], 'started')
+
+            # Even if script_running flag is cleared while the script PID is still alive, do not false-block.
+            worktree_integrator._runtime(board)[batch_id]['script_running'] = False
+            worktree_integrator.reconcile_deployments(board)
+            after_pid_guard = worktree_integrator._batches(store.get_repo_integrator(os.path.realpath(str(repo))))[-1]
+            self.assertEqual(after_pid_guard['state'], 'started')
+
+    def test_reconcile_resets_session_wait_window_after_script_fallback_to_llm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / 'repo'
+            repo.mkdir()
+            head = _init_git_repo(repo)
+            data_dir = Path(tmp) / 'data'
+            data_dir.mkdir()
+            store = WorktreeStore(data_dir)
+            repo_root = os.path.realpath(str(repo))
+            row = worktree_integrator.ensure_repo_integrator(store, repo_root, host='team')
+            batch_id = str(uuid.uuid4())
+            old_ts = time.time() - (worktree_integrator._LEASE_TTL + 90)
+            lease = store.acquire_repo_lease(repo_root, holder_kind='deploy', holder_id=batch_id,
+                                           owner_session_id=row['session_id'], lease_ttl=120)
+            batch = {
+                'batch_id': batch_id,
+                'batch_seq': 231,
+                'kind': 'deploy',
+                'target_branch': 'main',
+                'target_commit': head,
+                'state': 'started',
+                'deploy_mode': 'script',
+                'deploy_script_pid': 99999999,
+                'run_session_id': None,
+                'launch_id': str(uuid.uuid4()),
+                'batch_size': 1,
+                'job_ids': [],
+                'sources': [],
+                'source_sessions': [],
+                'started_at': old_ts,
+                'synced_at': old_ts,
+                'queued_at': old_ts - 5,
+                'lease_acquired_at': lease['acquired_at'],
+                'post_deploy_commit': None,
+                'host': 'team',
+                'sync_remote_before_deploy': True,
+            }
+            with store._write() as conn:
+                fresh = worktree_integrator._read_integrator(store, conn, os.path.realpath(str(repo)))
+                worktree_integrator._save_batch(store, conn, fresh, batch, new=True)
+
+            board = SimpleNamespace(
+                lock=threading.RLock(),
+                worktree_store=store,
+                sessions={},
+                followups={},
+                bump_event_seq=Mock(),
+            )
+            now = time.time()
+            worktree_integrator._mark_script_deploy_fallback(
+                store, os.path.realpath(str(repo)), batch_id, rel_script='.tower/deploy.sh', now=now,
+            )
+            worktree_integrator._runtime(board)[batch_id] = {
+                'committing': False,
+                'launching': True,
+                'syncing': False,
+                'script_running': False,
+                'session_wait_since': now,
+            }
+            # Fresh fallback must not immediately time out based on the old synced_at.
+            worktree_integrator.reconcile_deployments(board)
+            after_fallback = worktree_integrator._batches(store.get_repo_integrator(os.path.realpath(str(repo))))[-1]
+            self.assertEqual(after_fallback['state'], 'started')
+            self.assertEqual(after_fallback['deploy_mode'], 'llm')
+            self.assertIsNone(after_fallback['deploy_script_pid'])
+
+            # Once the fallback wait window itself expires without an observable session, it should block.
+            expired = time.time() - (worktree_integrator._LEASE_TTL + 5)
+            worktree_integrator._runtime(board)[batch_id]['session_wait_since'] = expired
+            worktree_integrator._mark_script_deploy_fallback(
+                store, os.path.realpath(str(repo)), batch_id, rel_script='.tower/deploy.sh', now=expired,
+            )
+            worktree_integrator.reconcile_deployments(board)
+            blocked = worktree_integrator._batches(store.get_repo_integrator(os.path.realpath(str(repo))))[-1]
+            self.assertEqual(blocked['state'], 'blocked')
+            self.assertIn('部署宿主未返回可观测会话', blocked['message'])
+
+    def test_team_turn_coordinator_non_top_role_triggers_deploy_handoff(self):
+        from tatai.core import team_orchestrator, teams
+
+        sid = 'team-root-22-handoff'
+        armed_at = 1000.0
+        team_cfg = {
+            'mode': 'hub',
+            'coordinator_role': '3-1',
+            'entry_role': '2-2',
+            'roles': [
+                {'id': '3-1', 'name': '高级架构师'},
+                {'id': '2-2', 'name': '方向技术骨干'},
+                {'id': '1-2', 'name': '执行研发'},
+            ],
+        }
+        handoff_text = (
+            '已完成隔离区验证。\n\n'
+            '<tower-deploy-after-merge continue="true">合回主干并部署生产环境</tower-deploy-after-merge>'
+        )
+        entries = [
+            {'seq': 1, 'entry_kind': 'user', 'role_id': None, 'text': '@2-2 要', 'meta': {}, 'created_at': 999.0},
+            {
+                'seq': 2,
+                'entry_kind': 'role_reply',
+                'role_id': '2-2',
+                'text': handoff_text,
+                'meta': {'is_coordinator': True, 'is_intermediate': False},
+                'created_at': 1005.0,
+            },
+        ]
+        record = {'session_id': sid, 'meta': {'auto_merge_armed_at': armed_at}}
+        board = SimpleNamespace(lock=threading.RLock())
+        with patch.object(teams, 'is_team_session', return_value=True), \
+             patch.object(teams, 'get_team_session', return_value={'config': team_cfg}), \
+             patch.object(teams, 'list_ledger_entries', return_value=entries):
+            text, role_id = worktree_handlers._latest_worktree_reply(board, sid, armed_at)
+            self.assertEqual(role_id, '2-2')
+            self.assertIn('<tower-deploy-after-merge', text)
+            decision = worktree_handlers._read_agent_delivery_decision(board, sid, record)
+            self.assertEqual(decision['action'], 'deploy')
+            self.assertTrue(decision['continue_after_deploy'])
+            self.assertEqual(decision['deploy_parsed'].get('role_id'), '2-2')
+
+        cancel_entries = [
+            {
+                'seq': 3,
+                'entry_kind': 'role_reply',
+                'role_id': '2-2',
+                'text': '取消旧回调',
+                'meta': {
+                    'is_coordinator': True,
+                    'is_intermediate': False,
+                    '_deploy_callback_cancel_control': '<tower-cancel-deploy-callback batch="230" />',
+                },
+                'created_at': 1010.0,
+            },
+        ]
+        with patch.object(teams, 'list_ledger_entries', return_value=cancel_entries), \
+             patch.object(worktree_handlers, 'apply_agent_deploy_callback_cancel', return_value=True) as cancel_mock:
+            ok = team_orchestrator._apply_coordinator_deploy_callback_cancel(board, sid, team_cfg, 1)
+            self.assertTrue(ok)
+            cancel_mock.assert_called_once_with(board, sid, text='<tower-cancel-deploy-callback batch="230" />')
+
+    def test_team_subworker_reply_with_handoff_tag_is_ignored(self):
+        from tatai.core import teams
+
+        sid = 'team-root-subworker-ignored'
+        armed_at = 1000.0
+        team_cfg = {
+            'mode': 'hub',
+            'coordinator_role': '3-1',
+            'entry_role': '2-2',
+            'roles': [
+                {'id': '3-1', 'name': '高级架构师'},
+                {'id': '2-2', 'name': '方向技术骨干'},
+                {'id': '1-2', 'name': '执行研发'},
+            ],
+        }
+        entries = [
+            {'seq': 1, 'entry_kind': 'user', 'role_id': None, 'text': '执行任务', 'meta': {}, 'created_at': 999.0},
+            {
+                'seq': 2,
+                'entry_kind': 'role_reply',
+                'role_id': '2-2',
+                'text': '<tower-deploy-after-merge>子角色越权发版</tower-deploy-after-merge>',
+                'meta': {'is_coordinator': False, 'is_intermediate': False},
+                'created_at': 1005.0,
+            },
+            {
+                'seq': 3,
+                'entry_kind': 'role_reply',
+                'role_id': '1-2',
+                'text': '<tower-deploy-after-merge>执行研发越权发版</tower-deploy-after-merge>',
+                'meta': {'is_coordinator': False, 'is_intermediate': False},
+                'created_at': 1006.0,
+            },
+        ]
+        record = {'session_id': sid, 'meta': {'auto_merge_armed_at': armed_at}}
+        board = SimpleNamespace(lock=threading.RLock())
+        with patch.object(teams, 'is_team_session', return_value=True), \
+             patch.object(teams, 'get_team_session', return_value={'config': team_cfg}), \
+             patch.object(teams, 'list_ledger_entries', return_value=entries):
+            text, role_id = worktree_handlers._latest_worktree_reply(board, sid, armed_at)
+            self.assertIsNone(text)
+            self.assertIsNone(role_id)
+            decision = worktree_handlers._read_agent_delivery_decision(board, sid, record)
+            self.assertEqual(decision['action'], 'hold')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -7179,6 +7179,8 @@ def _commit_role_reply(board, root_sid, role, result, gate_meta=None, *, clear_a
 def _apply_coordinator_deploy_callback_cancel(board, root_sid, cfg, turn_start_seq):
     from tatai.web.handlers import worktree
 
+    coord_id = teams.coordinator_role_id(cfg)
+    entry_id = teams.entry_role_id(cfg)
     for entry in reversed(teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)):
         if entry['entry_kind'] in {'user', 'system_trigger'}:
             break
@@ -7186,8 +7188,13 @@ def _apply_coordinator_deploy_callback_cancel(board, root_sid, cfg, turn_start_s
             continue
         meta = entry['meta']
         tag = meta.get('_deploy_callback_cancel_control')
-        if (tag and entry['role_id'] == teams.coordinator_role_id(cfg)
-                and (meta.get('is_coordinator') or cfg.get('mode') == 'pipeline')
+        is_coord = meta.get('is_coordinator')
+        authorized_role = (
+            is_coord is True
+            or (cfg.get('mode') == 'pipeline' and entry['role_id'] == coord_id)
+            or (is_coord is None and entry['role_id'] in {coord_id, entry_id})
+        )
+        if (tag and authorized_role
                 and not any(meta.get(key) for key in (
                     'is_intermediate', 'is_mid_turn_reply', 'delegated_to', 'slot_id', 'parallel_batch_id',
                     'imported_baseline', 'worker_error',
