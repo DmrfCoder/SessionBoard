@@ -2265,11 +2265,11 @@ class WorktreeAPITests(GitWorktreeFixture):
                 self.assertEqual(result['gate_verdict'], 'PASS')
                 kwargs = evaluate.call_args.kwargs
                 if cwd == checkout:
-                    self.assertTrue(kwargs['worktree_deploy_deferred'])
-                    self.assertEqual(kwargs['worktree_context']['branch'], row['branch_name'])
-                    self.assertEqual(kwargs['worktree_context']['worktree_path'], str(checkout))
+                    self.assertIs(kwargs['worktree_deploy_deferred'], True)
+                    self.assertEqual(kwargs['worktree_context'], {'branch': row['branch_name']})
                 else:
-                    self.assertNotIn('worktree_deploy_deferred', kwargs)
+                    self.assertIs(kwargs['worktree_deploy_deferred'], False)
+                    self.assertIsNone(kwargs['worktree_context'])
 
     def test_auto_merge_observes_short_sidecar_followup_without_rearming_stale_running_row(self):
         sid = self.session(status='running', provider='antigravity')
