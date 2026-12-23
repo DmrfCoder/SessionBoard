@@ -28,6 +28,7 @@ from tatai.web.handlers.schedules import ScheduleHandlers
 from tatai.web.handlers.sessions import SessionHandlers
 from tatai.web.handlers.shares import ShareHandlers
 from tatai.web.handlers.teams import TeamHandlers
+from tatai.web.handlers.todo_sink import TodoSinkHandlers
 from tatai.web.handlers.trae import TraeHandlers
 from tatai.web.routes import GET_ROUTES, PEER_PROXY_RE, POST_ROUTES, PUT_ROUTES, route
 
@@ -314,6 +315,7 @@ class BaseHandler(BaseHTTPRequestHandler):
             path == '/api/schedules' or path.startswith('/api/schedules/')
             or path == '/api/capability-sync' or path.startswith('/api/capability-sync/')
             or path == '/api/nodes' or path.startswith('/api/nodes/')
+            or path.startswith('/api/todo-sink/')
             or (path.startswith('/api/sessions/') and ':' in path)
         )
         denied = authorize_request(method, path, principal, strict_api or self._auth_enforce())
@@ -353,7 +355,7 @@ class BaseHandler(BaseHTTPRequestHandler):
         return payload
 
 
-class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, PeerHandlers, ShareHandlers, FeishuHandlers, TeamHandlers, AdminHandlers, ScheduleHandlers, CapabilitySyncHandlers, BaseHandler):
+class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, PeerHandlers, ShareHandlers, FeishuHandlers, TeamHandlers, AdminHandlers, ScheduleHandlers, CapabilitySyncHandlers, TodoSinkHandlers, BaseHandler):
     server: Board
 
     def do_GET(self):

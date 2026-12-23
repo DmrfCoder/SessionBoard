@@ -1,6 +1,6 @@
 """Schema version registry and DDL for `<DATA_DIR>/board-state.sqlite3`."""
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 DB_FILENAME = 'board-state.sqlite3'
 BACKUP_DIRNAME = 'json-backups'
 
@@ -267,6 +267,52 @@ CREATE INDEX IF NOT EXISTS idx_turn_triggers_request ON turn_triggers(request_id
 CREATE INDEX IF NOT EXISTS idx_turn_triggers_created ON turn_triggers(created_at DESC);
 '''
 
+SCHEMA_V5_NAME = 'todo_sink_tables'
+
+SCHEMA_V5_DDL = '''
+CREATE TABLE IF NOT EXISTS todo_sink_meta (
+    key        TEXT PRIMARY KEY,
+    value_int  INTEGER NOT NULL DEFAULT 0,
+    value_text TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS todo_sink_outbox (
+    canonical_key TEXT PRIMARY KEY,
+    event_id      TEXT NOT NULL,
+    event_seq     INTEGER NOT NULL,
+    event_type    TEXT NOT NULL,
+    trigger_reason TEXT NOT NULL,
+    node          TEXT NOT NULL,
+    session_id    TEXT NOT NULL,
+    payload_json  TEXT NOT NULL,
+    fingerprint   TEXT NOT NULL DEFAULT '',
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    next_retry_at REAL NOT NULL DEFAULT 0,
+    last_error    TEXT NOT NULL DEFAULT '',
+    created_at    REAL NOT NULL,
+    updated_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_todo_sink_outbox_due
+    ON todo_sink_outbox(next_retry_at ASC, event_seq ASC);
+
+CREATE TABLE IF NOT EXISTS todo_sink_sessions (
+    canonical_key       TEXT PRIMARY KEY,
+    session_id          TEXT NOT NULL,
+    node                TEXT NOT NULL,
+    pushed_active       INTEGER NOT NULL DEFAULT 0,
+    last_event_seq      INTEGER NOT NULL DEFAULT 0,
+    last_event_type     TEXT NOT NULL DEFAULT '',
+    last_tier           TEXT NOT NULL DEFAULT '',
+    last_trigger_reason TEXT NOT NULL DEFAULT '',
+    last_fingerprint    TEXT NOT NULL DEFAULT '',
+    last_pushed_at      REAL NOT NULL DEFAULT 0,
+    updated_at          REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_todo_sink_sessions_active
+    ON todo_sink_sessions(pushed_active, updated_at DESC);
+'''
+
 DATA_TABLES = (
     'observed_sessions',
     'created_threads',
@@ -286,6 +332,9 @@ DATA_TABLES = (
     'worktree_repo_leases',
     'worktree_repo_integrators',
     'turn_triggers',
+    'todo_sink_meta',
+    'todo_sink_outbox',
+    'todo_sink_sessions',
 )
 
 MIGRATIONS = (
@@ -293,6 +342,7 @@ MIGRATIONS = (
     (2, SCHEMA_V2_NAME, SCHEMA_V2_DDL),
     (3, SCHEMA_V3_NAME, SCHEMA_V3_DDL),
     (4, SCHEMA_V4_NAME, SCHEMA_V4_DDL),
+    (5, SCHEMA_V5_NAME, SCHEMA_V5_DDL),
 )
 
 

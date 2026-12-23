@@ -19,6 +19,15 @@ _PREVIEW_FIELDS = frozenset({
 })
 
 
+def _notify_todo_sink(board, method_name, *args, **kwargs):
+    try:
+        fn = getattr(board, 'notify_todo_sink', None)
+        if callable(fn):
+            fn(method_name, *args, **kwargs)
+    except Exception:
+        pass
+
+
 def _query(path, *allowed):
     try:
         params = parse_qs(urlsplit(path).query, keep_blank_values=True, max_num_fields=16)
@@ -116,6 +125,14 @@ def _watch_target_session_id(payload):
         escalation = config.get('escalate_target')
         config = escalation.get('target_config') if isinstance(escalation, dict) else None
     return config.get('session_id') if isinstance(config, dict) else None
+
+
+def _notify_watch_job(board, job, event_kind, *, status=None):
+    if job and job.get('job_kind') == 'async_watch':
+        sid = _watch_target_session_id(job) or job.get('created_by_session_id')
+        if sid:
+            _notify_todo_sink(board, 'notify_watch_changed', sid, job_id=job['job_id'],
+                              status=status or job.get('status'), event_kind=event_kind)
 
 
 def _inherit_spawn_depth(payload, board):
@@ -257,6 +274,7 @@ class ScheduleHandlers:
                 payload, preflight_excerpt=excerpt, preflight_meta=meta, **lineage,
                 team_controller_role_id=controller, team_escalated_to_coordinator=escalated,
             )
+            _notify_watch_job(self.server, job, 'created')
             self._schedule_changed()
             self.send_json(201, {'job': job, 'next_runs': _job_preview(job), **result})
 
@@ -320,6 +338,7 @@ class ScheduleHandlers:
             elif payload:
                 raise schedule_store.ScheduleValidationError('此操作仅接受空请求体或 {}')
             elif action == 'delete':
+                job = _job_or_404(job_id)
                 if not schedule_store.delete_job(job_id):
                     raise schedule_store.ScheduleValidationError('定时任务不存在', status=404)
                 body = {'ok': True, 'deleted': True, 'job_id': job_id}
@@ -333,6 +352,11 @@ class ScheduleHandlers:
                 return
             if action in {'pause', 'delete'}:
                 self.server.scheduler_engine().cancel_pending_job_runs(job_id)
+            if action == 'delete':
+                _notify_watch_job(self.server, job, 'deleted', status='deleted')
+            elif action in {'pause', 'resume', 'extend'}:
+                _notify_watch_job(self.server, job, {'pause': 'paused', 'resume': 'resumed',
+                                                    'extend': 'extended'}[action])
             self._schedule_changed()
             self.send_json(200, body)
 
@@ -341,5 +365,8 @@ class ScheduleHandlers:
             if self._read_schedule_json(_MAX_ACTION_BODY, allow_empty=True):
                 raise schedule_store.ScheduleValidationError('取消运行仅接受空请求体或 {}')
             run = self.server.scheduler_engine().cancel_run(match.group(1))
+            if run.get('status') in {'running', 'canceled'} and run.get('job_id'):
+                # Canceling a run leaves the watch's schedule intact.
+                _notify_watch_job(self.server, schedule_store.get_job(run['job_id']), 'run_canceled')
             self.server.bump_event_seq()
             self.send_json(200, {'run': run})

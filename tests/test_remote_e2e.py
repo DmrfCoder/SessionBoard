@@ -233,6 +233,7 @@ _SERVER_ROUTE_SAMPLES = {
         ('/auth/bootstrap', False),
     ],
     'POST': [
+        ('/api/todo-sink/reconcile', False),
         ('/api/schedules', True),
         ('/api/schedules/preview', True),
         (f'/api/schedules/{SCHED_ID_SAMPLE}/delete', True),

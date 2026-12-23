@@ -778,6 +778,8 @@ class Board(ThreadingHTTPServer):
         self.peer_event_snapshots = {}
         self.lock = _BoardLock()
         self._capability_sync_lock = threading.RLock()
+        self._todo_sink_lock = threading.Lock()
+        self._todo_sink = None
         self._scheduler_lock = threading.RLock()
         self._scheduler = None
         self._deferred_auto_merge_arms = {}
@@ -1018,6 +1020,34 @@ class Board(ThreadingHTTPServer):
             for sid in sids:
                 if isinstance(sid, str) and sid:
                     pending.add(sid)
+                    self.notify_todo_sink('notify_session_deleted', sid)
+
+    def todo_sink_service(self):
+        from tatai.core.todo_sink.service import TodoSinkService
+
+        with self._todo_sink_lock:
+            if self._todo_sink is None:
+                self._todo_sink = TodoSinkService(self)
+            return self._todo_sink
+
+    def start_todo_sink(self):
+        self.todo_sink_service().start()
+
+    def stop_todo_sink(self):
+        try:
+            service = getattr(self, '_todo_sink', None)
+            if service is not None:
+                service.stop()
+        except Exception:
+            pass
+
+    def notify_todo_sink(self, method_name, *args, **kwargs):
+        try:
+            service = getattr(self, '_todo_sink', None)
+            if service is not None:
+                getattr(service, method_name)(*args, **kwargs)
+        except Exception:
+            pass
 
     def add_session_observer(self, cb):
         """Register an in-process observer callback `(sid, event_kind)` on `self.sessions`."""
@@ -1659,6 +1689,7 @@ class Board(ThreadingHTTPServer):
 
     def set_archived(self, session_id, archived):
         """Hide a session in the board until newer activity brings it back."""
+        notify = getattr(self, 'notify_todo_sink', None)
         owns_lock = getattr(self.lock, '_is_owned', None)
         if not archived and owns_lock and owns_lock():
             # Follow-up handlers clear the archive during admission under board.lock.
@@ -1669,6 +1700,8 @@ class Board(ThreadingHTTPServer):
             pending = vars(self).setdefault('_deferred_unarchives', {})
             pending[session_id] = max(marks.pop(session_id, 0), pending.get(session_id, 0), time.time())
             self.bump_event_seq()
+            if callable(notify):
+                notify('notify_session_archived', session_id, archived=False)
             return True
         with self.lock:
             if session_id not in self.sessions:
@@ -1691,6 +1724,8 @@ class Board(ThreadingHTTPServer):
                     marks[session_id] = archived_at
                 else:
                     marks.pop(session_id, None)
+                if callable(notify):
+                    notify('notify_session_archived', session_id, archived=archived and not expired)
             if expired:
                 _delete_expired_archive(session_id, archived_at)
         bump = getattr(self, 'bump_event_seq', None)
@@ -2783,6 +2818,7 @@ class Board(ThreadingHTTPServer):
                 dispatch_lock.release()
             else:
                 _LOG.warning('Timed out waiting for the Worktree queue to stop')
+        self.stop_todo_sink()
         try:
             self.stop_async_persistence()
         except Exception:

@@ -1,5 +1,6 @@
 """HTTP handlers for board follow-ups across hosts: send, queue, cancel, interrupt, questions,
 approvals and the confirmation gate."""
+from contextlib import contextmanager
 import json
 import logging
 from pathlib import Path
@@ -432,7 +433,34 @@ class FollowupHandlers:
         )
         return public, outbox, True
 
+    def _notify_todo_user(self, session_id, *, abandoned=False):
+        notify = getattr(self.server, 'notify_todo_sink', None)
+        if callable(notify):
+            reason = 'user_abandoned' if abandoned else 'user_replied'
+            notify(f'notify_{reason}', session_id, reason=reason)
+
+    @contextmanager
+    def _notify_todo_on_reply(self, session_id, *, followup=False):
+        """Observe the acceptance response shared by the different host handlers."""
+        send = self.send_json
+
+        def send_reply(status, body):
+            if (200 <= status < 300 and isinstance(body, dict) and body.get('ok') is True
+                    and not body.get('duplicate') and (not followup or body.get('client_request_id'))):
+                self._notify_todo_user(session_id)
+            return send(status, body)
+
+        self.send_json = send_reply
+        try:
+            yield
+        finally:
+            self.send_json = send
+
     def handle_question_answer(self, session_id):
+        with self._notify_todo_on_reply(session_id):
+            return self._handle_question_answer(session_id)
+
+    def _handle_question_answer(self, session_id):
         session_id = teams.question_session_id(session_id)
         provider = session_hosts.owner(session_id)['provider']
         if provider == 'claude':
@@ -530,6 +558,7 @@ class FollowupHandlers:
         def stop_response(body):
             if not body.get('ok') or body.get('canceled'):
                 return body
+            self._notify_todo_user(original_sid, abandoned=True)
             for sid in dict.fromkeys((original_sid, session_id)):
                 if notice := deploy_callback_stop_notice(self.server, sid):
                     return {**body, 'notice': ' '.join(filter(None, (body.get('notice'), notice)))}
@@ -559,6 +588,8 @@ class FollowupHandlers:
                 self.server, session_id, force=payload.get('force') is True,
                 manual=valid_payload and self._guest_followup_context(session_id) is None,
             )
+            if res.get('ok') and not res.get('canceled'):
+                self._notify_todo_user(original_sid, abandoned=True)
             self.send_json(200, res)
             return
         request_sid = session_id
@@ -609,6 +640,7 @@ class FollowupHandlers:
                                 updated_at=now, completed_at=now)
             self.server.save_observed_sessions()
             self.server.bump_event_seq()
+            self._notify_todo_user(original_sid, abandoned=True)
             self.send_json(200, {'ok': True, 'status': 'completed', 'notice': '已将看板上的 TRAE 会话状态重置为已结束（如 TRAE 客户端内仍在运行，请在 TRAE 中同步停止）'})
             return
         try:
@@ -1583,7 +1615,10 @@ class FollowupHandlers:
 
     def handle_followup(self, session_id, *, workflow=None):
         with worktree_gc_admission(self.server, session_id):
-            return self._handle_followup(session_id, workflow=workflow)
+            if workflow is not None:
+                return self._handle_followup(session_id, workflow=workflow)
+            with self._notify_todo_on_reply(session_id, followup=True):
+                return self._handle_followup(session_id)
 
     def _handle_followup(self, session_id, *, workflow=None):
         from tatai.core import team_orchestrator
@@ -2280,6 +2315,7 @@ class FollowupHandlers:
         })
 
     def handle_confirmation_resolve(self, session_id):
+        original_sid = session_id
         session_id = teams.resolve_single_model_target(session_id) or session_id
         try:
             payload = self.read_browser_json(1024)
@@ -2299,6 +2335,8 @@ class FollowupHandlers:
             launch_cli_followup=launch_cli_followup_spec,
             dispatch_sidecar=dispatch_antigravity_sidecar_followup,
         )
+        if status_code in (200, 202) and body.get('ok') is True:
+            self._notify_todo_user(original_sid, abandoned=decision == 'cancel')
         svc = getattr(self.server, '_feishu_service', None)
         if svc is not None and status_code in (200, 202):
             svc.trigger_scan()

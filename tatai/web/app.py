@@ -174,8 +174,10 @@ def serve():
         try:
             board.start_scheduler()
             board.start_capability_sync()
+            board.start_todo_sink()
             board.serve_forever(poll_interval=0.5)
         finally:
+            board.stop_todo_sink()
             log_maintenance.stop()
             try:
                 try:
