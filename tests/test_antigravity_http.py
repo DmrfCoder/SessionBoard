@@ -2,8 +2,10 @@
 from contextlib import closing
 import http.client
 import json
+import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -65,6 +67,7 @@ class AntigravityHttpTests(unittest.TestCase):
 
         patches = [
             patch.object(paths, 'DATA_DIR', self.data),
+            patch.object(antigravity_app, '_overwrite_hub_cache', None),
             patch.object(antigravity_app, 'ANTIGRAVITY_WAKE_ENABLED', False),
             patch.object(paths, 'CLAUDE_USAGE_PATH', self.data / 'claude-plan-usage.json'),
             patch.object(paths, 'ANTIGRAVITY_USAGE_PATH', self.data / 'antigravity-plan-usage.json'),
@@ -149,6 +152,208 @@ class AntigravityHttpTests(unittest.TestCase):
             }
         antigravity_state.antigravity_sidecar(self.board).register_launch_request(request_id, launch_id)
         return launch_id, prompt
+
+    def test_worktree_pretool_overwrite_preserves_extension_input_and_block(self):
+        archive, _ = self.start_archive_policy()
+        sid = self.hook('PreInvocation')['session_id']
+        worktree = (self.root / 'Application Support' / 'Isolation').resolve()
+        worktree.mkdir(parents=True)
+        record = {'repo_root': str(self.workspace), 'worktree_path': str(worktree), 'status': 'active'}
+        command = '/opt/python/bin/python3.12 /opt/archive/service/onboarding_route.py session antigravity-test archive'
+        args = {'CommandLine': command, 'WaitMsBeforeAsync': 5000, 'toolSummary': 'Register session archive route'}
+        call = {'name': 'run_command', 'args': args}
+        expected = {'CommandLine': f'cd "{worktree}" && {command}'}
+        self.assertIn(sid, self.board.sessions)
+        with patch.object(antigravity_handler, 'bound_worktree', return_value=record), \
+                patch.object(antigravity_app, 'discover_local_hubs',
+                             return_value=[{'pid': 41234, 'http_port': 51234, 'ls_version': '2.42.0'}]):
+            output = self.hook('PreToolUse', hookParentPid=41234, toolCall=call)['output']
+            self.assertEqual(output, {'decision': 'allow', 'overwrite': expected})
+            self.assertEqual(archive.requests[-1]['body']['tool_input'], args)
+
+            archive.handler_fn = lambda *_: (200, {'decision': 'block', 'reason': '扩展拒绝'})
+            output = self.hook('PreToolUse', hookParentPid=41234, toolCall=call)['output']
+            self.assertEqual(output, {'decision': 'deny', 'reason': '扩展拒绝'})
+            self.assertEqual(archive.requests[-1]['body']['tool_input'], args)
+
+    def test_worktree_pretool_overwrite_on_subagent_and_auto_approval_paths(self):
+        worktree = (self.root / 'Isolation').resolve()
+        worktree.mkdir()
+        record = {'repo_root': str(self.workspace), 'worktree_path': str(worktree), 'status': 'active'}
+        call = {'name': 'run_command', 'args': {'CommandLine': 'make test'}}
+        expected = {'CommandLine': f'cd "{worktree}" && make test'}
+        self.hook('PreInvocation')
+        with patch.object(antigravity_handler, 'bound_worktree', return_value=record), \
+                patch.object(antigravity_app, 'discover_local_hubs',
+                             return_value=[{'pid': 41234, 'http_port': 51234, 'ls_version': '2.42.0'}]):
+            with patch.object(antigravity_handler, 'antigravity_can_read_upload', return_value=True):
+                output = self.hook('PreToolUse', hookParentPid=41234, toolCall=call)['output']
+                self.assertEqual(output, {'decision': 'allow', 'overwrite': expected})
+            parent = 'b1b2c3d4-e5f6-4789-89ab-cdef01234567'
+            with patch.object(antigravity_sessions, 'subagent_parent_info', return_value=(parent, 'worker')):
+                output = self.hook('PreToolUse', hookParentPid=41234, toolCall=call)['output']
+                self.assertEqual(output, {'decision': 'allow', 'overwrite': expected})
+
+    def test_worktree_pretool_overwrite_survives_approval_wait(self):
+        sid = self.hook('PreInvocation')['session_id']
+        worktree = (self.root / 'Isolation').resolve()
+        worktree.mkdir()
+        record = {'repo_root': str(self.workspace), 'worktree_path': str(worktree), 'status': 'active'}
+        call = {'name': 'run_command', 'args': {'CommandLine': 'make test'}}
+        with self.board.lock:
+            self.board.followups[sid] = {'status': 'running', 'guest_tool_policy': 'owner_approval'}
+        with patch.object(antigravity_handler, 'bound_worktree', return_value=record), \
+                patch.object(antigravity_app, 'discover_local_hubs',
+                             return_value=[{'pid': 41234, 'http_port': 51234, 'ls_version': '2.42.0'}]), \
+                patch.object(antigravity_handler, '_antigravity_board_driven_turn', return_value=True), \
+                patch.object(web_handler.Handler, '_open_guest_antigravity_approval'):
+            for decision in ('allow', 'deny'):
+                with self.subTest(decision=decision):
+                    response = self.hook('PreToolUse', hookParentPid=41234, toolCall=call)
+                    self.assertIsNone(response['output'])
+                    wait = response['wait']
+                    self.assertEqual(wait['kind'], 'permission')
+                    antigravity_state.antigravity_waits(self.board).resolve(sid, 'permission', wait['ticket'], decision)
+                    output = self.poll_wait(wait['ticket'])['output']
+                    if decision == 'allow':
+                        self.assertEqual(output, {'decision': 'allow',
+                                                  'overwrite': {'CommandLine': f'cd "{worktree}" && make test'}})
+                    else:
+                        self.assertEqual(output['decision'], 'deny')
+                        self.assertNotIn('overwrite', output)
+
+    def test_worktree_pretool_unknown_or_unsupported_host_fails_closed(self):
+        self.hook('PreInvocation')
+        worktree = (self.root / 'Isolation').resolve()
+        worktree.mkdir()
+        record = {'repo_root': str(self.workspace), 'worktree_path': str(worktree), 'status': 'active'}
+        call = {'name': 'run_command', 'args': {'CommandLine': 'make test'}}
+        with patch.object(antigravity_handler, 'bound_worktree', return_value=record):
+            for hubs, parent in (
+                ([], 41234),
+                ([{'pid': 41234, 'http_port': 51234, 'ls_version': ''}], 41234),
+                ([{'pid': 41234, 'http_port': 51234, 'ls_version': 'ls 2.31.0!!'}], 41234),
+                ([{'pid': 41234, 'http_port': 51234, 'ls_version': '2.31.0-rc.1'}], 41234),
+                ([{'pid': 41234, 'http_port': 51234, 'ls_version': '2.30.9'}], 41234),
+                ([{'pid': 51234, 'http_port': 51234, 'ls_version': '2.42.0'}], 41234),
+                ([{'pid': 41234, 'http_port': 51234, 'ls_version': '2.42.0'}], None),
+                ([{'pid': 41234, 'http_port': 51234, 'ls_version': '2.42.0'}], True),
+                ([{'pid': 41234, 'http_port': 51234, 'ls_version': '2.42.0'}], '41234'),
+            ):
+                with self.subTest(hubs=hubs, parent=parent), patch.object(
+                    antigravity_app, 'discover_local_hubs', return_value=hubs,
+                ), patch.object(antigravity_app, '_overwrite_hub_cache', None):
+                    pid_field = {'hookParentPid': parent} if parent is not None else {}
+                    output = self.hook('PreToolUse', lsHttpPort=51234, toolCall=call, **pid_field)['output']
+                    self.assertEqual(output['decision'], 'deny')
+                    self.assertNotIn('overwrite', output)
+
+    def test_worktree_pretool_checks_semantic_version_of_matching_hub_outside_lock(self):
+        self.hook('PreInvocation')
+        worktree = (self.root / 'Isolation').resolve()
+        worktree.mkdir()
+        record = {'repo_root': str(self.workspace), 'worktree_path': str(worktree), 'status': 'active'}
+        call = {'name': 'run_command', 'args': {'CommandLine': 'make test'}}
+        hubs = [
+            {'pid': 41230, 'http_port': 51230, 'ls_version': '2.30.9'},
+            {'pid': 41231, 'http_port': 51231, 'ls_version': '2.31.0'},
+            {'pid': 41242, 'http_port': 51242, 'ls_version': '2.42.0'},
+            {'pid': 41243, 'http_port': 51243, 'ls_version': '2.31.0+desktop.7'},
+        ]
+        lock_state = []
+
+        def discover():
+            lock_state.append(self.board.lock._is_owned())
+            return hubs
+
+        with patch.object(antigravity_handler, 'bound_worktree', return_value=record), \
+                patch.object(antigravity_app, 'discover_local_hubs', side_effect=discover):
+            for hub in hubs:
+                parent = hub['pid']
+                with self.subTest(parent=parent):
+                    output = self.hook('PreToolUse', hookParentPid=parent, toolCall=call)['output']
+                    if parent == 41230:
+                        self.assertEqual(output['decision'], 'deny')
+                        self.assertNotIn('overwrite', output)
+                    else:
+                        self.assertEqual(output, {'decision': 'allow',
+                                                  'overwrite': {'CommandLine': f'cd "{worktree}" && make test'}})
+            self.assertEqual(lock_state, [False])
+
+    def test_worktree_pretool_real_hook_children_overwrite_without_ls_address(self):
+        sid = self.hook('PreInvocation')['session_id']
+        worktree = (self.root / 'Application Support' / 'Isolation').resolve()
+        worktree.mkdir(parents=True)
+        record = {'repo_root': str(self.workspace), 'worktree_path': str(worktree), 'status': 'active'}
+        gemini_home = self.root / 'gemini'
+        daemon = gemini_home / 'antigravity' / 'daemon'
+        daemon.mkdir(parents=True)
+        hub_file = daemon / 'hub_test.json'
+        repo = Path(__file__).resolve().parents[1]
+        plugin = repo / 'plugins/session-board-antigravity/scripts/antigravity_hook_client.py'
+        runtime = repo / 'scripts/antigravity_hook.py'
+        (self.data / 'token').write_text(self.board.token, encoding='utf-8')
+        env = {'BOARD_PORT': str(self.port), 'BOARD_DATA_DIR': str(self.data)}
+        raw = json.dumps({
+            'hookEventName': 'PreToolUse', 'conversationId': self.native, 'cwd': str(self.workspace),
+            'toolCall': {'name': 'run_command', 'args': {'CommandLine': 'pwd', 'WaitMsBeforeAsync': 5000,
+                                                        'toolSummary': 'Print working directory'}},
+        })
+        with patch.object(antigravity_handler, 'bound_worktree', return_value=record), \
+                patch.object(antigravity_sessions, 'GEMINI_HOME', gemini_home):
+            for client, version, shell in (
+                (plugin, '2.31.0', False), (plugin, '2.30.9', False),
+                (runtime, '2.31.0', False), (runtime, '2.30.9', False),
+                (plugin, '2.31.0', True),
+            ):
+                with self.subTest(client=client.name, version=version, shell=shell), \
+                        patch.object(antigravity_app, '_overwrite_hub_cache', None):
+                    hub_file.write_text(json.dumps({
+                        'pid': os.getpid(), 'httpPort': 41234, 'lsVersion': version, 'csrfToken': 'test-hub',
+                    }), encoding='utf-8')
+                    command = [sys.executable, '-B', str(client)]
+                    if shell:
+                        command = ['/bin/sh', '-c', '"$@"; status=$?; exit "$status"', 'hook', *command]
+                    with self.assertLogs(antigravity_handler.__name__, level='WARNING') as logs:
+                        output = json.loads(subprocess.run(
+                            command, input=raw, env=env, text=True, capture_output=True, check=True, timeout=10,
+                        ).stdout)
+                    audit = [json.loads(entry.getMessage().split(' ', 1)[1]) for entry in logs.records
+                             if entry.getMessage().startswith('antigravity_worktree_guard ')]
+                    self.assertEqual(len(audit), 1)
+                    parent = audit[0]['hook_parent_pid']
+                    if shell:
+                        self.assertNotEqual(parent, os.getpid())
+                    else:
+                        self.assertEqual(parent, os.getpid())
+                    self.assertEqual(audit[0], {
+                        'session_id': sid, 'native_session_id': self.native, 'hook_parent_pid': parent,
+                        'hub': {'pid': os.getpid(), 'port': 41234, 'lsVersion': version},
+                        'reason': 'supported' if version == '2.31.0' else 'version_below_minimum',
+                        'result': 'overwrite' if version == '2.31.0' else 'deny',
+                    })
+                    if version == '2.31.0':
+                        self.assertEqual(output, {'decision': 'allow',
+                                                  'overwrite': {'CommandLine': f'cd "{worktree}" && pwd'}})
+                    else:
+                        self.assertEqual(output['decision'], 'deny')
+                        self.assertNotIn('overwrite', output)
+        self.assertIn(sid, self.board.sessions)
+
+    def test_worktree_pretool_rejects_ambiguous_hub_ancestry(self):
+        self.hook('PreInvocation')
+        worktree = (self.root / 'Isolation').resolve()
+        worktree.mkdir()
+        record = {'repo_root': str(self.workspace), 'worktree_path': str(worktree), 'status': 'active'}
+        call = {'name': 'run_command', 'args': {'CommandLine': 'pwd'}}
+        hubs = [{'pid': 41234, 'http_port': 51234, 'ls_version': '2.31.0'},
+                {'pid': 41235, 'http_port': 51235, 'ls_version': '2.42.0'}]
+        with patch.object(antigravity_handler, 'bound_worktree', return_value=record), \
+                patch.object(antigravity_app, 'discover_local_hubs', return_value=hubs), \
+                patch.object(antigravity_app, 'is_pid_descendant', return_value=True):
+            output = self.hook('PreToolUse', hookParentPid=41236, toolCall=call)['output']
+        self.assertEqual(output['decision'], 'deny')
+        self.assertNotIn('overwrite', output)
 
     def test_desktop_empty_transcript_launch_reaches_archive_on_first_invocation(self):
         archive, injected = self.start_archive_policy()
@@ -927,7 +1132,8 @@ class AntigravityHttpTests(unittest.TestCase):
                 listing.get('installed_hosts'),
                 {'codex': True, 'claude': False, 'antigravity': True},
             )
-            c_status, c_usage = self.browser('GET', '/api/claude-usage-limits')
+            with patch.object(claude_statusline, 'probe_snapshot', return_value={'windows': []}):
+                c_status, c_usage = self.browser('GET', '/api/claude-usage-limits')
             self.assertEqual(c_status, 200)
             self.assertIs(c_usage.get('installed'), False)
             self.assertIs(c_usage.get('cliMissing'), True)

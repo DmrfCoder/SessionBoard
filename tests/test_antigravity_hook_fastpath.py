@@ -184,6 +184,7 @@ class AntigravityHookFastPathTests(unittest.TestCase):
         self.assertTrue(body['cliRunner'])
         self.assertTrue(body['cliRunnerEnv'])
         self.assertEqual(body['hookPpid'], os.getppid())
+        self.assertEqual(body['hookParentPid'], os.getppid())
         self.assertEqual(body['rootSessionId'], '33333333-3333-4333-8333-333333333333')
         self.assertEqual(body['lsHttpPort'], 41234)
         thread.join(timeout=1)
@@ -581,7 +582,10 @@ class AntigravityHookClientFastPathTests(unittest.TestCase):
                     json.dumps(payload).encode(), None, event, os.getppid(), self.data,
                 )
                 self.assertTrue(handled)
-                post.assert_called_once_with('/internal/antigravity-hooks', payload, 'client-token', timeout=timeout)
+                post.assert_called_once_with(
+                    '/internal/antigravity-hooks', {**payload, 'hookParentPid': os.getppid()},
+                    'client-token', timeout=timeout,
+                )
 
     def test_in_process_timeout_is_handled_without_subprocess_or_spool(self):
         for event in ('PreInvocation', 'PostInvocation', 'PreToolUse', 'Stop'):

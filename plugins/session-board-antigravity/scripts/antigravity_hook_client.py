@@ -312,6 +312,7 @@ def _try_fast_path(raw, explicit, event_name, parent, data_dir):
     payload = _enrich_payload(raw, explicit)
     if payload is None:
         return False, None, None
+    payload['hookParentPid'] = parent
     effective_event = payload.get('hookEventName') or event_name
     if isinstance(effective_event, str) and effective_event in ENTRY_TIMEOUT_EVENTS:
         timeout = ENTRY_POST_TIMEOUT

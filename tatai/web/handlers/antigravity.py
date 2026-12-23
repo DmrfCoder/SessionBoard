@@ -52,6 +52,7 @@ from tatai.hosts.antigravity.app import (
     excluded_launch_conv_ids,
     resolve_project_id_for_cwd,
     run_direct_agentapi_job,
+    supports_pre_tool_use_overwrite,
     wake_antigravity_app,
 )
 from tatai.hosts.antigravity.sidecar import SIDECAR_POLL_WAIT
@@ -75,6 +76,33 @@ from tatai.web.handlers.worktree import (
     recover_antigravity_launch,
 )
 from tatai.web.limits import MAX_PROMPT_CHARS
+
+
+def _with_tool_overwrite(output, overwrite):
+    if overwrite and output and output.get('decision') in {'allow', 'auto_approve'}:
+        # The Desktop protocol documents "allow" for an approved rewrite.
+        return {**output, 'decision': 'allow', 'overwrite': overwrite}
+    return output
+
+
+def _prefetch_worktree_overwrite_support(event):
+    if (event['hook_event_name'] == 'PreToolUse' and event.get('tool_name') == 'run_command'
+            and not event.get('cli_runner')):
+        diagnostic = {}
+        event['_worktree_supports_overwrite'] = supports_pre_tool_use_overwrite(
+            event.get('hook_parent_pid'), diagnostic=diagnostic,
+        )
+        event['_worktree_overwrite_diagnostic'] = diagnostic
+
+
+def _log_worktree_overwrite_outcome(audit, output):
+    if audit is None or output is None:
+        return
+    if hook_bridge._blocked(output, 'PreToolUse') or output.get('continue') is False:
+        result = 'deny'
+    else:
+        result = 'overwrite' if output.get('overwrite') else 'allow'
+    logging.getLogger(__name__).warning('antigravity_worktree_guard %s', json.dumps({**audit, 'result': result}))
 
 
 SIDECAR_NEW_TIMEOUT = 12.0
@@ -1501,6 +1529,14 @@ class AntigravityHandlers:
         if event['hook_event_name'] != 'PreToolUse':
             return None
         root = event.get('root_session_id') or next((sid for sid in session_ids if sid), None) or event['session_id']
+        diagnostic = event.get('_worktree_overwrite_diagnostic')
+        if diagnostic is not None:
+            event['_worktree_overwrite_audit'] = {
+                'session_id': root,
+                'native_session_id': event.get('native_session_id'),
+                'hook_parent_pid': event.get('hook_parent_pid'),
+                **diagnostic,
+            }
         verdict = check_worktree_deploy_guard(
             self.server, root, event.get('tool_name'), event.get('tool_input'),
             launch_id=event.get('launch_id'), native_id=event.get('native_session_id'),
@@ -1519,9 +1555,12 @@ class AntigravityHandlers:
             verdict = evaluate_antigravity_tool_call(
                 event.get('tool_name'), event.get('tool_input'),
                 repo_root=record['repo_root'], worktree_path=record['worktree_path'],
+                supports_overwrite=event.get('_worktree_supports_overwrite', False),
             )
             if not verdict['allow']:
                 return antigravity_queue.deny_tool_output(verdict['reason'])
+            if overwrite := verdict.get('overwrite'):
+                event['_worktree_overwrite'] = overwrite
         return None
 
     def _antigravity_worktree_released(self, record, sid):
@@ -1541,8 +1580,10 @@ class AntigravityHandlers:
             )
             sid = event['session_id']
             if event.get('isolated_foreign_root'):
+                _prefetch_worktree_overwrite_support(event)
                 with self.server.lock:
                     output, wait, _, _ = self.antigravity_decide(event)
+                _log_worktree_overwrite_outcome(event.get('_worktree_overwrite_audit'), output)
                 if event.get('_persist_excluded'):
                     persist_observed(self.server)
                 self.send_json(200, {'output': output, 'wait': wait, 'session_id': sid})
@@ -1552,6 +1593,7 @@ class AntigravityHandlers:
                     dict(raw, launchId=event.get('launch_id'), cliRunner=event.get('cli_runner')),
                     event['native_session_id'], gemini_home=antigravity_sessions.GEMINI_HOME,
                 )
+            _prefetch_worktree_overwrite_support(event)
             if event.get('last_assistant_message'):
                 event['last_assistant_message'] = goal_anchor.strip_goal_snapshots(event['last_assistant_message'])
             native_id = event.get('native_session_id')
@@ -1603,8 +1645,10 @@ class AntigravityHandlers:
                     or self._review_tool_denial(event, mapped_root)
                     or default_out
                 )
+                default_out = _with_tool_overwrite(default_out, event.get('_worktree_overwrite'))
                 policy = hook_bridge.request_policy(self.server, event)
                 output = hook_bridge.merge_output(event, default_out, policy)
+                _log_worktree_overwrite_outcome(event.get('_worktree_overwrite_audit'), output)
                 observe_main_deploy_hook(self.server, mapped_root or sid, event, output)
                 self.send_json(200, {'output': output, 'wait': None, 'session_id': sid})
                 return
@@ -1833,6 +1877,7 @@ class AntigravityHandlers:
             finally:
                 if reservation is not None:
                     inflight.release(root_sid, reservation)
+            _log_worktree_overwrite_outcome(event.get('_worktree_overwrite_audit'), output)
             guest_approval_req = event.get('_guest_approval_ticket')
             if guest_approval_req is not None:
                 self._open_guest_antigravity_approval(guest_approval_req)
@@ -1918,6 +1963,8 @@ class AntigravityHandlers:
         default_out = antigravity_queue.allow_tool_output() if name == 'PreToolUse' else (
             antigravity_queue.allow_stop_output() if name == 'Stop' else {})
         denial = self._worktree_tool_denial(event, root_sid)
+        overwrite = event.get('_worktree_overwrite')
+        default_out = _with_tool_overwrite(default_out, overwrite)
         if event.get('isolated_foreign_root'):
             self._exclude_antigravity_session_locked(event)
             return (denial or self._review_tool_denial(event, root_sid) or default_out, None, False, None)
@@ -2064,7 +2111,7 @@ class AntigravityHandlers:
             if board_driven and fstate.get('confirmation_stage') == 'restating' and (pending_board_request(root_sid) or {}).get('phase') == 'restating':
                 return (antigravity_queue.deny_tool_output('这是看板发起的需求复述轮次；本轮只复述并等待网页确认，不调用工具。'), None, False, None)
             if antigravity_can_read_upload(root_sid, event.get('tool_name'), event.get('tool_input'), launch_id=effective_launch):
-                return (antigravity_queue.auto_approve_tool_output(), None, False, None)
+                return (_with_tool_overwrite(antigravity_queue.auto_approve_tool_output(), overwrite), None, False, None)
             review_denial = self._review_tool_denial(event, sid, root_sid)
             if review_denial is not None:
                 return (review_denial, None, False, None)
@@ -2087,6 +2134,8 @@ class AntigravityHandlers:
                         'tool_name': tool_name,
                         'tool_input': event.get('tool_input'),
                         'guest_name': guest_name,
+                        'overwrite': overwrite,
+                        'worktree_overwrite_audit': event.get('_worktree_overwrite_audit'),
                     },
                 )
                 event['_guest_approval_ticket'] = {
@@ -2108,7 +2157,7 @@ class AntigravityHandlers:
                         'canonical_key': hook_protocol.canonical_question_key(questions),
                     })
                     return (None, {'ticket': ticket['id'], 'kind': 'question'}, False, None)
-            return (antigravity_queue.allow_tool_output(), None, False, None)
+            return (default_out, None, False, None)
         if name == 'Stop':
             if not event.get('fully_idle', True):
                 return (antigravity_queue.allow_stop_output(), None, True, None)
@@ -2176,6 +2225,7 @@ class AntigravityHandlers:
         except (ValueError, TypeError, KeyError) as exc:
             self.send_json(400, {'error': str(exc)[:200]})
             return
+        audit = None
         with self.server.lock:
             waits = antigravity_waits(self.server)
             ticket = waits.poll(ticket_id)
@@ -2204,6 +2254,9 @@ class AntigravityHandlers:
                     output = antigravity_queue.answer_question_output(ticket['detail'].get('questions'), result)
                 done = True
             if done:
+                if kind == 'permission':
+                    output = _with_tool_overwrite(output, ticket['detail'].get('overwrite'))
+                    audit = ticket['detail'].get('worktree_overwrite_audit')
                 approval_tid = ticket.get('detail', {}).get('approval_ticket_id')
                 if approval_tid and ticket['result'] is None:
                     try:
@@ -2213,6 +2266,7 @@ class AntigravityHandlers:
                 waits.close(ticket_id)
                 if task and kind in {'permission', 'question'}:
                     task['needs_input'] = False
+        _log_worktree_overwrite_outcome(audit, output)
         self.send_json(200, {'done': done, 'output': output})
 
     def _prefetch_antigravity_title(self, event):

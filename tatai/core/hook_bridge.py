@@ -1486,7 +1486,11 @@ def merge_output(event, output, policy):
             return _render_block(provider, name, policy['block'])
         if output is None:
             return None
-        return {key: value for key, value in output.items() if key not in {'injectSteps', 'terminationBehavior'}}
+        excluded = {'injectSteps', 'terminationBehavior'}
+        if (name != 'PreToolUse' or output.get('decision') not in {'allow', 'auto_approve'}
+                or _blocked(output, name) or output.get('continue') is False):
+            excluded.add('overwrite')
+        return {key: value for key, value in output.items() if key not in excluded}
     if not policy:
         return output
     merged = dict(output or {})

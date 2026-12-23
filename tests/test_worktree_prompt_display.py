@@ -20,6 +20,7 @@ RECORD = {
     'worktree_path': '/example/isolated checkout',
     'repo_root': '/example/main',
     'branch_name': 'tower/task',
+    'meta': {},
 }
 WORKSPACE = f"请在工作目录 {RECORD['worktree_path']} 下处理以下任务：\n\n"
 USER_TEXT = '修改筛选交互\n\n保留历史选择'
