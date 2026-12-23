@@ -532,6 +532,7 @@ class EvaluatorTests(IsolatedCase):
         ctx = dict(session_id='s', is_l4=False, is_self_meta=False, exclusion_reasons=(),
                    exists=True, archived=False, team={}, worktree={}, waiting_confirmation=False,
                    batch_history=[], related_ids={'s'}, integration_job={}, active_watches=[],
+                   confirmation_at=120, completed_at=120, integrator_status='deploying', integrator_active_batch_id='b',
                    status='completed', goal_ledger={'items': []}, title='Release', project_name='tower')
         ctx.update(changes)
         return ctx
@@ -543,12 +544,12 @@ class EvaluatorTests(IsolatedCase):
              patch.object(evaluator, '_hidden_deploys', return_value=set()), \
              patch.object(evaluator.teams, 'all_hidden_worker_session_ids', return_value=set()), \
              patch.object(evaluator.cli_continuations, 'all_child_ids', return_value=set()), \
-             patch.object(evaluator, '_read_last_messages', return_value=('请合并 Codebase MR 42', '完成改动')):
+             patch.object(evaluator, '_read_last_messages', return_value=('请合并 Codebase MR 42', '完成改动', 120, 120)):
             return evaluator.evaluate_session_todo(board, 's', config=config.TodoSinkConfig(),
                                                    allow_natural_followup=natural)
 
     def batch(self, state, **changes):
-        result = dict(batch_id='b', state=state, target_branch='main', sources=[{'session_id': 's'}])
+        result = dict(batch_id='b', state=state, target_branch='main', sources=[{'session_id': 's'}], queued_at=110, started_at=115, blocked_at=120)
         result.update(changes)
         return result
 
@@ -580,7 +581,7 @@ class EvaluatorTests(IsolatedCase):
             result = self.evaluate(self.context(batch_history=[batch], active_watches=[{}]))
             self.assertEqual(result['event_fields']['trigger_reason'], 'deploy_in_progress')
             self.assertEqual(result['event_fields']['tier'], 'watching')
-        result = self.evaluate(self.context(active_watches=[{}]))
+        result = self.evaluate(self.context(active_watches=[{'created_at': 120}]))
         self.assertEqual(result['event_fields']['trigger_reason'], 'async_watch')
         self.assertEqual(result['event_fields']['tier'], 'watching')
         self.assertEqual(self.evaluate(self.context())['event_fields']['trigger_reason'], 'session_followup')
@@ -604,11 +605,11 @@ class EvaluatorTests(IsolatedCase):
             dict(repo_root='/repo', target_branch='dev', blocked_at=50, bound_session_id='other-job-branch'),
             dict(repo_root='/repo', target_branch='main', blocked_at=150, bound_session_id='new-job')]
         result = evaluator.find_superseded_blocked_sessions(store, '/repo', 'main', settled_batch_id='settled')
-        self.assertEqual(result, ['old', 'old-job'])
+        self.assertEqual(result, ['old'])
         store.get_repo_integrator.assert_called_with('/repo')
-        store.list_integration_jobs.assert_called_with(repo_root='/repo', state='blocked')
+        store.list_integration_jobs.assert_not_called()
         self.assertEqual(evaluator.find_superseded_blocked_sessions(store, '/repo', 'main',
-                         settled_batch_id='settled', exclude_session_ids=['old']), ['old-job'])
+                         settled_batch_id='settled', exclude_session_ids=['old']), [])
         self.assertEqual(evaluator.find_superseded_blocked_sessions(store, '/repo', 'absent'), [])
         self.assertEqual(evaluator.find_superseded_blocked_sessions(store, '/repo', 'main', settled_batch_id='missing'), [])
 

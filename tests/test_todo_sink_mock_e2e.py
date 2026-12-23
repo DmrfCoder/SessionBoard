@@ -236,10 +236,10 @@ class TodoSinkMockE2E(unittest.TestCase):
         self.assertEqual(event['event_type'], 'upsert' if tier else 'close')
         return event
 
-    def watch(self, sid, *, via_http=False):
+    def watch(self, sid, *, via_http=False, created_at=None, enabled=True):
         payload = {
             'name': 'mock integration watch', 'job_kind': 'async_watch', 'target_kind': 'script_check',
-            'created_by_session_id': sid,
+            'created_by_session_id': sid, 'enabled': enabled,
             'target_config': {'script_type': 'sh', 'script_content': 'exit 0', 'condition': 'exit_zero',
                               'escalate_target': {'target_kind': 'session_followup',
                                                   'target_config': {'session_id': sid, 'prompt': 'fixture'}}},
@@ -248,17 +248,25 @@ class TodoSinkMockE2E(unittest.TestCase):
             status, reply = self.tower('/api/schedules', payload, {'X-Board-Token': self.board.token})
             self.assertEqual(status, 201)
             return reply['job']['job_id']
-        return schedule_store.create_job(payload)['job_id']
+        return schedule_store.create_job(payload, now=created_at)['job_id']
 
     def batch(self, sid, state, branch='main', **fields):
-        return dict(batch_id=uuid4().hex, state=state, target_branch=branch, kind='deploy',
-                    queued_at=self.now, sources=[{'session_id': sid}],
-                    run_session_id=None, launch_id=uuid4().hex, **fields)
+        return {
+            'batch_id': uuid4().hex, 'state': state, 'target_branch': branch, 'kind': 'deploy',
+            'queued_at': int(self.now) - 900,
+            'sources': [{'session_id': sid, 'request': {'source': 'agent_handoff'}}],
+            'run_session_id': None, 'launch_id': uuid4().hex, **fields,
+        }
 
     def history(self, *batches):
         root = str(self.folder / 'demo')
+        current = batches[-1]
+        state = current['state']
+        active = state in ('queued', 'started')
         self.board.worktree_store.upsert_repo_integrator(
-            root, 'fixture-integrator', title='fixture deploy', meta={'batches': list(batches)},
+            root, 'fixture-integrator', title='fixture deploy',
+            status='deploying' if active else 'blocked' if state == 'blocked' else 'idle',
+            active_batch_id=current['batch_id'] if active else None, meta={'batches': list(batches)},
         )
         return root
 
@@ -358,7 +366,7 @@ class TodoSinkMockE2E(unittest.TestCase):
         mr = 'https://code.byted.org/team/repo/merge_requests/42'
         action = '请你在主仓授权合回 MR 42。'
         self.model.return_value = {'title': '凭空替换', 'summary': '', 'next_action': '提交另一工单'}
-        waiting = self.row(status='completed', needs_input=True)
+        waiting = self.row(status='completed', pending_questions=[{'created_at': int(self.now) - 30}])
         sid = self.row(status='completed')
         self.board.session_topics[sid] = {'topic_key': 'tower-fixture'}
         with patch('tatai.core.todo_sink.evaluator.read_transcript') as transcript:
@@ -370,11 +378,12 @@ class TodoSinkMockE2E(unittest.TestCase):
                 transcript.return_value = {'messages': [{'role': 'assistant', 'text': text + '。' + action}]}
                 self.emit(sid, 'completed')
                 self.assertEqual(self.drain()['batches'], 0)
-            transcript.return_value = {'messages': [{'role': 'assistant',
+            transcript.return_value = {'messages': [{'role': 'assistant', 'timestamp': int(self.now) - 60,
                                                        'text': f'正文标记。{action} libra:7 mr:42 {mr}'}]}
             self.emit(sid, 'completed')
             self.drain()
         event = self.latest(sid, 'session_followup', 'action_now')
+        self.assertEqual(event['occurred_at'], int(self.now) - 60)
         self.assertEqual(event['next_action'], '在主仓授权合回 MR 42')
         self.assertCountEqual(event['entity_anchors'], ['libra:7', 'mr:42', 'topic:tower-fixture'])
         self.assertEqual(event['mr_urls'], [mr])
@@ -580,10 +589,22 @@ class TodoSinkMockE2E(unittest.TestCase):
         self.write_config(excluded_session_ids=[excluded])
         schedule_store.delete_job(old_job)
 
-        waiting = self.row(needs_input=True)
+        waiting = self.row()
         blocked, deploying, watched = (self.row() for _ in range(3))
-        self.history(self.batch(blocked, 'blocked'), self.batch(deploying, 'started'))
-        self.watch(watched)
+        clock = int(self.now)
+        blocked_at, started_at, approval_created, watch_created = (
+            clock - 660, clock - 500, clock - 420, clock - 300,
+        )
+        self.history(self.batch(blocked, 'blocked', blocked_at=blocked_at),
+                     self.batch(deploying, 'started', started_at=started_at))
+        with patch.object(self.board.approvals, 'clock', return_value=approval_created):
+            ticket = self.board.approvals.open(
+                session_id=waiting, endpoint='codex_cli', channel='codex_app_server',
+                kind='command', options=['allow_once', 'deny'], ttl=3600,
+            )
+        self.assertEqual(ticket['state'], 'pending')
+        watch = schedule_store.get_job(self.watch(watched, created_at=watch_created))
+        self.assertEqual((watch['status'], watch['created_at']), ('active', watch_created))
         old = self.row(needs_approval=True, updated_at=older)
         chat = self.row(status='completed')
         with patch('tatai.core.todo_sink.evaluator.read_transcript') as transcript:
@@ -603,4 +624,156 @@ class TodoSinkMockE2E(unittest.TestCase):
         self.assertEqual({e['session_id'] for e in self.receiver.latest.values() if e['event_type'] == 'upsert'},
                          {waiting, blocked, deploying, watched})
         self.assertFalse({old, chat} & {e['session_id'] for e in self.receiver.received})
+        self.assertEqual(
+            {e['session_id']: e['occurred_at'] for e in self.receiver.latest.values() if e['event_type'] == 'upsert'},
+            {waiting: approval_created, blocked: blocked_at, deploying: started_at, watched: watch_created},
+        )
         self.assertEqual(self.reconcile()['delivery']['batches'], 0)
+
+    def test_http_reconcile_rejects_queue_noise_system_pauses_and_expired_questions(self):
+        root = str(self.folder / 'demo')
+        for state in ('queued', 'blocked'):
+            sid = self.row()
+            job = self.board.worktree_store.create_integration_job(
+                uuid4().hex, repo_root=root, worktree_session_id=sid, bound_session_id=sid,
+                turn_key='fixture-turn', branch_name='fixture-worktree', target_branch='main', state=state,
+                blocked_at=int(self.now) - 120 if state == 'blocked' else None,
+            )
+            self.assertEqual(job['state'], state)
+            self.assertFalse(job['deploy_requested'])
+
+        zombie, implicit, missing_time = (self.row() for _ in range(3))
+        self.history(
+            self.batch(zombie, 'queued'),
+            self.batch(missing_time, 'blocked', queued_at=None),
+            self.batch(implicit, 'started', sources=[{'session_id': implicit, 'request': {'source': 'implicit'}}]),
+        )
+        for checkpoint in (
+            {'kind': 'service_restart'}, {'kind': 'company_channel'},
+            {'kind': 'design_confirm', 'company_only': True},
+        ):
+            self.row(team={'status': 'paused_checkpoint',
+                           'checkpoint': {**checkpoint, 'paused_at': int(self.now) - 60}})
+        expired = self.row()
+        self.board.questions.cache = {
+            expired: (time.monotonic() - 3, {'pending': [{'created_at': int(self.now) - 60}]}),
+        }
+        expired_watch = schedule_store.get_job(self.watch(self.row(), created_at=int(self.now) - 86400))
+        self.assertEqual(expired_watch['status'], 'active')
+        self.assertLess(expired_watch['expires_at'], self.now)
+        disabled_watch = schedule_store.get_job(self.watch(self.row(), enabled=False))
+        self.assertFalse(disabled_watch['enabled'])
+
+        result = self.reconcile(flush=True)
+        self.assertEqual(result['scanned'], 11)
+        self.assertEqual(result['upsert'], 0)
+        self.assertEqual(result['delivery']['accepted'], 0)
+        self.assertEqual(result['delivery']['pending'], 0)
+        self.assertEqual(self.receiver.received, [])
+        self.model.assert_not_called()
+
+    def test_http_reconcile_closes_pushed_and_pending_legacy_noise_in_one_pass(self):
+        clock = int(self.now)
+        completed_blocker = self.row()
+        self.history(self.batch(completed_blocker, 'blocked'),
+                     self.batch(self.row(), 'settled', completed_at=clock - 480))
+
+        def enqueue_legacy(sid, trigger, tier):
+            detail = {'next_action': 'fixture legacy action'} if tier == 'action_now' else {
+                'watch_condition': 'fixture legacy watch',
+            }
+            event = schema.build_upsert_event(
+                node='mac', session_id=sid, event_seq=self.service.store.next_event_seq(clock - 600),
+                ui_base_url=self.ui, occurred_at=clock - 3600, trigger_reason=trigger, tier=tier, **detail,
+            )
+            self.service.store.enqueue_event(event, fingerprint=schema.compute_event_fingerprint(event),
+                                             now=clock - 600)
+            return event
+
+        pushed = (
+            (self.row(), 'deploy_blocked', 'action_now', 'deploy_settled'),
+            (completed_blocker, 'deploy_blocked', 'action_now', 'superseded'),
+            (self.row(), 'deploy_in_progress', 'watching', 'deploy_settled'),
+            (self.row(), 'async_watch', 'watching', 'watch_completed'),
+            (self.row(), 'waiting_confirmation', 'action_now', 'user_replied'),
+            (self.row(status='completed'), 'session_followup', 'action_now', 'user_replied'),
+        )
+        originals = {sid: enqueue_legacy(sid, trigger, tier) for sid, trigger, tier, _ in pushed}
+        self.assertEqual(self.drain()['upserted'], len(pushed))
+        self.assertEqual({row['session_id'] for row in self.service.store.list_pushed_active(node='mac')},
+                         set(originals))
+        pending = (
+            (self.row(), 'deploy_blocked', 'action_now', 'deploy_settled'),
+            (self.row(), 'waiting_confirmation', 'action_now', 'user_replied'),
+        )
+        originals.update({sid: enqueue_legacy(sid, trigger, tier) for sid, trigger, tier, _ in pending})
+        self.assertEqual({row['session_id'] for row in self.service.store.list_pending_outbox()},
+                         {sid for sid, *_ in pending})
+
+        earliest = int(time.time())
+        with patch('tatai.core.todo_sink.evaluator.read_transcript', return_value={'messages': [
+            {'role': 'assistant', 'text': '纯问答，本轮已经结束。'},
+        ]}):
+            result = self.reconcile(flush=True)
+        latest = int(time.time())
+        expected = len(originals)
+        self.assertEqual((result['upsert'], result['close']), (0, expected))
+        self.assertEqual((result['delivery']['accepted'], result['delivery']['closed'],
+                          result['delivery']['pending'], result['delivery']['pushed_active']),
+                         (expected, expected, 0, 0))
+        self.assertEqual(self.service.store.list_pending_outbox(), [])
+        events = self.receiver.received[len(pushed):]
+        self.assertEqual({e['session_id'] for e in events}, set(originals))
+        self.assertEqual(len(events), expected)
+        for sid, _, _, reason in (*pushed, *pending):
+            event = self.latest(sid, reason)
+            self.assertGreater(event['event_seq'], originals[sid]['event_seq'])
+            self.assertGreaterEqual(event['occurred_at'], earliest)
+            self.assertLessEqual(event['occurred_at'], latest)
+        self.assertTrue(all(e['event_type'] == 'close' for e in self.receiver.latest.values()))
+        self.assertEqual(self.reconcile(flush=True)['delivery']['batches'], 0)
+
+    def test_http_out_of_window_active_pushed_and_pending_not_closed(self):
+        clock=int(self.now)
+        sids=[]
+        expected={}
+        for pending in (False,True):
+            approval=self.row(updated_at=clock-15*86400,needs_approval=True)
+            watch=self.row(updated_at=clock-15*86400)
+            blocked=self.row(updated_at=clock-15*86400)
+            sids.extend([approval,watch,blocked])
+            self.board.sessions[approval]['pending_approvals']=[{'state':'pending','created_at':clock-120}]
+            self.watch(watch,created_at=clock-100)
+            # One branch per blocked source keeps both explicit histories live.
+            batch=self.batch(blocked,'blocked',branch='branch-'+str(pending),blocked_at=clock-80)
+            if pending:
+                batches.append(batch)
+            else:
+                batches=[batch]
+            self.history(*batches)
+            for sid,trigger,tier,stamp in [(approval,'waiting_confirmation','action_now',clock-120),
+                                          (watch,'async_watch','watching',clock-100),
+                                          (blocked,'deploy_blocked','action_now',clock-80)]:
+                expected[sid]=stamp
+                self.emit(sid)
+            self.drain(flush=not pending)
+        original_pending={i['session_id']:i['event'] for i in self.service.store.list_pending_outbox()}
+        self.assertEqual(len(original_pending),3)
+        result=self.reconcile(days=1,flush=False)
+        self.assertEqual(result['close'],0)
+        self.assertEqual({i['session_id']:i['event'] for i in self.service.store.list_pending_outbox()},original_pending)
+        self.assertEqual(len(self.service.store.list_pushed_active()),3)
+        result=self.reconcile(days=14,flush=True)
+        self.assertEqual(result['close'],0)
+        self.assertEqual({e['session_id']:e['occurred_at'] for e in self.receiver.latest.values()},expected)
+        self.assertTrue(all(e['event_type']=='upsert' for e in self.receiver.latest.values()))
+        resolved=sids[0]
+        self.board.sessions[resolved]['needs_approval']=False
+        self.board.sessions[resolved]['pending_approvals']=[]
+        result=self.reconcile(days=1,flush=True)
+        self.assertEqual(result['close'],1)
+        self.assertEqual(result['delivery']['closed'],1)
+        self.latest(resolved,'user_replied')
+        self.assertTrue(all(e['event_type']=='upsert' for e in self.receiver.latest.values() if e['session_id']!=resolved))
+        self.assertEqual({e['session_id']:e['occurred_at'] for e in self.receiver.latest.values() if e['event_type']=='upsert'},
+                         {sid:stamp for sid,stamp in expected.items() if sid!=resolved})
