@@ -1,6 +1,7 @@
 """Accept lifecycle notifications and deliver the resulting durable Todo events."""
 
 from collections import Counter, defaultdict, deque
+from math import isfinite
 import queue
 import sqlite3
 import threading
@@ -12,8 +13,8 @@ from tatai.storage.db import db_exists
 from .client import COUNTERS, OUTCOMES, post_tower_events
 from .config import MAX_HTTP_TIMEOUT_SECONDS, load_ingest_token, load_sink_config
 from .evaluator import (
-    _hidden_deploys, close_fields, evaluate_session_todo, extract_session_context, find_superseded_blocked_sessions,
-    list_recent_unarchived_sessions, resolve_session_root,
+    _explicit_sources, _hidden_deploys, _record_batches, close_fields, evaluate_session_todo, extract_session_context,
+    find_superseded_blocked_sessions, list_recent_unarchived_sessions, resolve_session_root,
 )
 from .schema import (
     build_close_event, build_sanitized_excluded_close_event, build_upsert_event,
@@ -171,6 +172,12 @@ class TodoSinkService:
         kind = decision['kind']
         if kind == 'noop':
             return 'noop'
+        if kind == 'upsert':
+            source_occurred_at = decision.get('event_occurred_at')
+            if (type(source_occurred_at) not in (int, float) or source_occurred_at < 1
+                    or (type(source_occurred_at) is float and not isfinite(source_occurred_at))):
+                return 'noop'
+            occurred_at = source_occurred_at
         sid = decision['session_id']
         key = canonical_key_for(config.node, sid)
         queued = pending.get(key)
@@ -190,7 +197,7 @@ class TodoSinkService:
         if kind == 'close':
             if not queued and not pushed:
                 return 'noop'
-            if fields['trigger_reason'] == 'user_replied':
+            if fields['trigger_reason'] == 'user_replied' and not decision.get('reconciled'):
                 active_tier = queued['event'].get('tier') if queued else state.get('last_tier')
                 if active_tier != 'action_now':
                     return 'noop'
@@ -248,15 +255,14 @@ class TodoSinkService:
             root = sid
             raw_sources = detail['source_session_ids'] or ()
             store = getattr(self.board, 'worktree_store', None)
-            if not raw_sources and store is not None and detail['batch_id']:
-                record = store.get_repo_integrator(root) or {}
-                raw_sources = next((
-                    [source.get('session_id') for source in batch.get('sources', ())]
-                    for batch in (record.get('meta') or {}).get('batches', ())
-                    if batch.get('batch_id') == detail['batch_id'] and batch.get('kind') != 'troubleshoot'
-                ), ())
+            batch = None
+            if store is not None and detail['batch_id']:
+                batch = next((candidate for candidate in _record_batches(store.get_repo_integrator(root))
+                              if candidate.get('batch_id') == detail['batch_id']), None)
+                if batch is not None:
+                    raw_sources = _explicit_sources(batch)
             sources = list(dict.fromkeys(s for s in raw_sources if isinstance(s, str) and s))
-            if detail['state'] in ('settled', 'dismissed'):
+            if batch is not None and detail['state'] in ('settled', 'dismissed'):
                 for source in sources:
                     yield self._settled(source, config, 'deploy_settled', now)
                 if detail['state'] == 'settled':
@@ -430,24 +436,29 @@ class TodoSinkService:
             stored = self.store.get_stats()
             return dict(stats, enabled=True, pending=stored['pending'], pushed_active=stored['pushed_active'])
 
-    def _reconcile_decision(self, decision, config, pending, *, recent):
+    def _reconcile_decision(self, decision, config, pending, *, recent, now=None):
         if decision['kind'] in ('excluded', 'close'):
             return decision
-        if recent and decision['kind'] == 'upsert':
-            return decision
+        if decision['kind'] == 'upsert':
+            return decision if recent else None
+        if decision['kind'] != 'noop':
+            return None
         sid = decision['session_id']
         trigger, event_type, seq = self._current(sid, config, pending)
         if event_type != 'upsert':
             return None
-        reason = None
-        if trigger == 'async_watch' and not decision.get('has_active_watch'):
+        if trigger == 'async_watch':
             reason = 'watch_completed'
-        elif trigger in ('deploy_blocked', 'deploy_in_progress') and decision.get('deploy_terminal'):
-            reason = decision['deploy_terminal']
-        elif ((trigger == 'waiting_confirmation' and decision['kind'] == 'noop' and not decision.get('hidden'))
-              or (trigger == 'session_followup' and decision['activity_at'] * 1000 > seq)):
+        elif trigger in ('deploy_blocked', 'deploy_in_progress'):
+            reason = decision.get('deploy_terminal') or 'deploy_settled'
+        else:
+            if (trigger == 'session_followup' and recent and not decision.get('hidden')
+                    and decision.get('activity_at', 0) * 1000 <= seq):
+                current = self._decision(sid, config, natural=True, now=now)
+                if current['kind'] == 'upsert':
+                    return None
             reason = 'user_replied'
-        return self._explicit_close(sid, config, reason) if reason else None
+        return dict(self._explicit_close(sid, config, reason), reconciled=True)
 
     def reconcile_recent_sessions(self, *, days=14, flush=True, dry_run=False, now=None):
         now = time.time() if now is None else now
@@ -468,7 +479,7 @@ class TodoSinkService:
                                      *(item['event']['session_id'] for item in pending.values())])
             for sid in targets:
                 decision = self._decision(sid, config, now=now)
-                decision = self._reconcile_decision(decision, config, pending, recent=sid in recent)
+                decision = self._reconcile_decision(decision, config, pending, recent=sid in recent, now=now)
                 if decision is not None:
                     totals[self._apply(decision, config, pending, now, now, dry_run=dry_run)] += 1
             report.update(scanned=len(targets), **{key: totals[key] for key in

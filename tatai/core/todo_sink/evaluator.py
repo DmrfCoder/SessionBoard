@@ -1,6 +1,8 @@
 """Project Tower's authoritative session state into a single personal Todo."""
 
 from contextlib import nullcontext
+from datetime import datetime, timezone
+from math import isfinite
 import os
 import sqlite3
 from types import SimpleNamespace
@@ -14,6 +16,15 @@ from tatai.core.transcripts import read_transcript
 
 from .filters import classify_natural_followup, evaluate_exclusion
 from .schema import extract_entity_anchors, extract_mr_urls
+
+_HUMAN_CHECKPOINT_KINDS = frozenset({
+    'design_confirm', 'stage_confirm', 'human_confirm', 'manual_confirm', 'user_confirm',
+})
+_QUESTION_CACHE_TTL = 2.0
+_WAIT_FIELDS = ('pending_questions', 'desktop_awaiting_question', 'needs_input', 'awaiting_question',
+                'needs_approval', 'pending_approvals')
+_SESSION_TIME_FIELDS = ('completed_at', 'last_activity_at', 'updated_at', 'turn_started_at',
+                        'prompt_at', 'created_at')
 
 _CLOSE_TEXT = {
     'user_replied': '用户已回复或处理确认',
@@ -33,8 +44,19 @@ def _text(value):
     return value if isinstance(value, str) else ''
 
 
-def _timestamp(value):
-    return value if type(value) in (int, float) else 0
+def _positive_timestamp(*values):
+    for value in values:
+        if isinstance(value, str):
+            try:
+                stamp = datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
+                value = (stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)).timestamp()
+            except (ValueError, OverflowError, OSError):
+                continue
+        if type(value) is int and value > 0:
+            return value
+        if type(value) is float and isfinite(value) and value > 0:
+            return value
+    return None
 
 
 def resolve_session_root(board, session_id):
@@ -98,29 +120,26 @@ def list_recent_unarchived_sessions(board, *, days=14, now=None):
         if not _visible(snapshot, row, continuations, workers, deploys):
             continue
         _, view = single_model_task_view(snapshot, row)
-        if max(_timestamp(view.get(key)) for key in ('last_activity_at', 'updated_at')) < since:
+        if max((_positive_timestamp(view.get(key)) or 0) for key in ('last_activity_at', 'updated_at')) < since:
             continue
         if not board_archived(view, archives.get(sid)):
             visible.append(view)
     return visible
 
 
-def _batches(store, repo_root):
-    if store is None or not repo_root:
-        return []
-    return _record_batches(store.get_repo_integrator(repo_root))
-
-
 def _record_batches(record):
     return [
-        batch for batch in _mapping(_mapping(record).get('meta')).get('batches', ())
+        batch for batch in (_mapping(_mapping(record).get('meta')).get('batches') or ())
         if isinstance(batch, dict) and batch.get('kind') != 'troubleshoot'
     ]
 
 
-def _sources(batch):
-    return [source['session_id'] for source in batch.get('sources', ())
-            if isinstance(source, dict) and _text(source.get('session_id'))]
+def _explicit_sources(batch):
+    return [
+        source['session_id'] for source in (batch.get('sources') or ())
+        if isinstance(source, dict) and _text(source.get('session_id'))
+        and not source.get('implicit') and _mapping(source.get('request')).get('source') != 'implicit'
+    ]
 
 
 def _install_waiting(batch):
@@ -131,20 +150,11 @@ def _dismissed(batch):
     return batch.get('state') == 'dismissed' or bool(batch.get('dismissed'))
 
 
-def _batch_time(batch):
-    return max(_timestamp(batch.get(key)) for key in ('completed_at', 'settled_at', 'started_at', 'queued_at'))
-
-
-def _job_time(job):
-    return next((_timestamp(job[key]) for key in ('blocked_at', 'updated_at', 'created_at')
-                 if _timestamp(job.get(key)) > 0), 0)
-
-
 def find_superseded_blocked_sessions(worktree_store, repo_root, target_branch, *,
                                       settled_batch_id=None, exclude_session_ids=()):
     if worktree_store is None or not repo_root or not target_branch:
         return []
-    history = [batch for batch in _batches(worktree_store, repo_root)
+    history = [batch for batch in _record_batches(worktree_store.get_repo_integrator(repo_root))
                if batch.get('target_branch') == target_branch]
     settled_index = next((
         i for i in reversed(range(len(history))) if history[i].get('state') == 'settled'
@@ -152,18 +162,12 @@ def find_superseded_blocked_sessions(worktree_store, repo_root, target_branch, *
     ), None)
     if settled_index is None:
         return []
-    settled_at = _batch_time(history[settled_index])
     candidates = []
     # A later batch for the same source can represent a fresh pending episode.
-    newer_sources = {sid for batch in history[settled_index + 1:] for sid in _sources(batch)}
+    newer_sources = {sid for batch in history[settled_index + 1:] for sid in _explicit_sources(batch)}
     for batch in history[:settled_index]:
         if batch.get('state') == 'blocked' and not _dismissed(batch) and not _install_waiting(batch):
-            candidates.extend(_sources(batch))
-    for job in worktree_store.list_integration_jobs(repo_root=repo_root, state='blocked'):
-        blocked_at = _job_time(job)
-        if (job.get('repo_root', repo_root) == repo_root and job.get('target_branch') == target_branch
-                and 0 < blocked_at < settled_at):
-            candidates.append(job.get('bound_session_id') or job.get('worktree_session_id'))
+            candidates.extend(_explicit_sources(batch))
     excluded = set(exclude_session_ids) | newer_sources
     return list(dict.fromkeys(sid for sid in candidates if sid and sid not in excluded))
 
@@ -231,91 +235,166 @@ def _exclusion(ctx, blacklist):
     }
 
 
-def _enrich_context(board, ctx, snapshot=None):
+def _pending_signals(value):
+    if type(value) is bool or type(value) is int:
+        return (True,) if value > 0 else ()
+    if isinstance(value, dict):
+        if 'pending' in value:
+            if value['pending'] is True:
+                return (value,)
+            return _pending_signals(value['pending'])
+        value = (value,)
+    if not isinstance(value, (list, tuple)):
+        return ()
+    terminal_states = ('answered', 'resolved', 'approved', 'denied', 'expired', 'closed', 'canceled',
+                       'cancelled', 'completed', 'superseded')
+    return tuple(signal for signal in value if isinstance(signal, dict) and signal
+                 and not signal.get('answered') and not signal.get('resolved')
+                 and signal.get('state', signal.get('status')) not in terminal_states)
+
+
+def _signal_timestamp(signal, fields):
+    row = _mapping(signal)
+    return _positive_timestamp(*(row.get(field) for field in fields))
+
+
+def _waiting_confirmation_info(board, ctx, *, monotonic_now=None):
+    monotonic_now = time.monotonic() if monotonic_now is None else monotonic_now
+    ids = ctx['related_ids']
+    rows = (ctx, *ctx['source_rows'].values())
+    question_fields = ('created_at', 'timestamp', 'submitted_at', 'updated_at')
+    stamps = []
+
+    def observe(signals, fields):
+        for signal in _pending_signals(signals):
+            row = _mapping(signal)
+            stamp = _signal_timestamp(row, fields)
+            if stamp is None:
+                stamp = max((_signal_timestamp(question, fields) or 0
+                             for question in _pending_signals(row.get('questions'))), default=0)
+            stamps.append(stamp or 0)
+
+    for row in rows:
+        for field in _WAIT_FIELDS:
+            observe(row.get(field), question_fields)
+        if row.get('awaiting') in ('question', 'approval'):
+            stamps.append(0)
+
+    followups = ctx['source_followups']
+    for item in followups.values():
+        if item.get('status') not in ('failed', 'canceled', 'cancelled', 'stopped'):
+            confirmation = item.get('confirmation_pending')
+            if confirmation is True:
+                stamps.append(_signal_timestamp(item, ('created_at', 'submitted_at', 'updated_at')) or 0)
+            elif isinstance(confirmation, dict):
+                observe(confirmation, ('created_at', 'submitted_at', 'updated_at'))
+        pending = getattr(item.get('bridge'), 'pending_questions', None)
+        if callable(pending):
+            observe(pending(), question_fields)
+
+    team = ctx['team']
+    checkpoint = _mapping(team.get('checkpoint'))
+    if (team.get('status') in (None, '', 'paused_checkpoint') and not team.get('company_only')
+            and checkpoint.get('kind') in _HUMAN_CHECKPOINT_KINDS and not checkpoint.get('company_only')):
+        observe(checkpoint, ('created_at', 'paused_at', 'updated_at'))
+
+    approvals = getattr(getattr(board, 'approvals', None), 'pending', None)
+    if callable(approvals):
+        for sid in ids:
+            observe([ticket for ticket in _pending_signals(approvals(sid))
+                     if _mapping(ticket).get('state') == 'pending'], ('created_at', 'updated_at'))
+
+    for name in ('claude_waits', 'antigravity_waits'):
+        pending = getattr(getattr(board, name, None), 'pending', None)
+        if callable(pending):
+            for sid in ids:
+                observe(pending(sid, 'question'), ('created_at', 'submitted_at', 'updated_at'))
+
+    cache = _mapping(getattr(getattr(board, 'questions', None), 'cache', None))
+    for sid in ids:
+        entry = cache.get(sid)
+        if (isinstance(entry, tuple) and len(entry) >= 2 and type(entry[0]) in (int, float)
+                and 0 <= monotonic_now - entry[0] < _QUESTION_CACHE_TTL):
+            observe(_mapping(entry[1]).get('pending'), question_fields)
+
+    return bool(stamps), max(stamps, default=0) or None
+
+
+def _enrich_context(board, ctx, snapshot=None, *, now=None):
+    now = time.time() if now is None else now
     sid = ctx['session_id']
     store = getattr(board, 'worktree_store', None)
-    team = ctx['team']
-    rows = (ctx, *ctx['source_rows'].values())
-    ctx['waiting_confirmation'] = (
-        any(row.get(key) for row in rows for key in ('pending_questions', 'desktop_awaiting_question',
-                                                   'needs_input', 'awaiting_question', 'needs_approval',
-                                                   'pending_approvals'))
-        or any(row.get('awaiting') in ('question', 'approval') for row in rows)
-        or any(item.get('confirmation_pending') for item in ctx['source_followups'].values())
-        or team.get('status') == 'paused_checkpoint'
-        or _mapping(team.get('checkpoint')).get('kind') == 'design_confirm'
-    )
-    pending = getattr(getattr(board, 'approvals', None), 'pending', None)
     ids = set(ctx['source_rows'])
-    ids.update(i for row in rows if isinstance(i := row.get('native_session_id'), str) and i)
-    if callable(pending) and not ctx['waiting_confirmation']:
-        ctx['waiting_confirmation'] = any(pending(candidate) for candidate in ids)
-    if not ctx['waiting_confirmation']:
-        ctx['waiting_confirmation'] = _has_pending_question(board, ids, ctx['source_followups'])
+    ids.update(i for row in (ctx, *ctx['source_rows'].values())
+               if isinstance(i := row.get('native_session_id'), str) and i)
+    ctx['related_ids'] = ids
+    ctx['waiting_confirmation'], ctx['confirmation_at'] = _waiting_confirmation_info(board, ctx)
 
     ctx['active_watches'] = []
     for watch in schedule_store.list_active_watches():
+        if not isinstance(watch, dict):
+            continue
+        expires_at = _positive_timestamp(watch.get('expires_at'))
+        if (watch.get('status') != 'active' or watch.get('enabled', 1) == 0
+                or (expires_at is not None and expires_at <= now)):
+            continue
         target = _mapping(watch.get('target_config'))
         escalation = _mapping(_mapping(target.get('escalate_target')).get('target_config'))
         origin_ids = (watch.get('created_by_session_id'), target.get('session_id'), escalation.get('session_id'))
         if any(cid and (cid in ids or resolve_session_root(board, cid) == sid) for cid in origin_ids):
             ctx['active_watches'].append(watch)
 
-    ctx['integration_job'] = {}
-    ctx['batch_history'] = []
+    integrator = {}
     if store is not None:
-        record_id = ctx['worktree'].get('session_id') or sid
-        job = _mapping(store.get_latest_integration_job(record_id))
-        ctx['integration_job'] = job
-        repo_root = ctx['repo_root'] or job.get('repo_root') or ctx.get('project_root')
         integrators = None if snapshot is None else snapshot['repo_integrators']
-        if integrators is None:
-            ctx['batch_history'] = _batches(store, repo_root)
+        repo_root = ctx['repo_root']
+        if repo_root:
+            if integrators is None:
+                integrator = _mapping(store.get_repo_integrator(repo_root))
+            else:
+                integrator = next((row for row in integrators if row['repo_root'] == str(repo_root)), {})
         else:
-            integrator = next((row for row in integrators if row['repo_root'] == str(repo_root)), None)
-            ctx['batch_history'] = _record_batches(integrator)
-        if not ctx['batch_history'] and not ctx['repo_root'] and not job:
-            # Implicit deployments may name an ordinary board session without a worktree.
-            for record in store.list_repo_integrators() if integrators is None else integrators:
-                batches = _record_batches(record)
-                if any(ids.intersection(_sources(batch)) for batch in batches):
-                    ctx['batch_history'] = batches
+            rows = store.list_repo_integrators() if integrators is None else integrators
+            for record in rows:
+                if any(ids.intersection(_explicit_sources(batch)) for batch in _record_batches(record)):
+                    integrator = record
                     break
-    ctx['related_ids'] = ids
-
-
-def _has_pending_question(board, ids, followups):
-    for name in ('claude_waits', 'antigravity_waits'):
-        pending = getattr(getattr(board, name, None), 'pending', None)
-        if callable(pending) and any(pending(sid, 'question') for sid in ids):
-            return True
-    for item in followups.values():
-        pending = getattr(item.get('bridge'), 'pending_questions', None)
-        if callable(pending) and pending():
-            return True
-    cache = _mapping(getattr(getattr(board, 'questions', None), 'cache', None))
-    return any(isinstance(entry, tuple) and len(entry) > 1 and _mapping(entry[1]).get('pending')
-               for sid in ids if (entry := cache.get(sid)))
+    ctx.update(integrator_status=integrator.get('status'),
+               integrator_active_batch_id=integrator.get('active_batch_id'),
+               integrator_last_deployed_commit=integrator.get('last_deployed_commit'),
+               batch_history=_record_batches(integrator))
 
 
 def _read_last_messages(board, ctx):
     try:
         transcript = read_transcript(board, ctx['session_id'], copy_result=False)
         texts = {}
+        first_message = True
+        last_msg_ts = None
+        assistant_msg_ts = None
         for message in reversed(transcript.get('messages', ())):
             if not isinstance(message, dict) or message.get('synthetic'):
                 continue
             role = message.get('role')
-            if role in ('assistant', 'user') and role not in texts and isinstance(message.get('text'), str):
+            if role not in ('assistant', 'user'):
+                continue
+            stamp = _positive_timestamp(message.get('timestamp'))
+            if first_message:
+                last_msg_ts = stamp
+                first_message = False
+            if role not in texts and isinstance(message.get('text'), str):
                 texts[role] = message['text']
-                if len(texts) == 2:
-                    break
-        return texts.get('assistant', ''), texts.get('user', '')
+                if role == 'assistant':
+                    assistant_msg_ts = stamp
+            if len(texts) == 2:
+                break
+        return texts.get('assistant', ''), texts.get('user', ''), last_msg_ts, assistant_msg_ts
     except Exception:
-        return '', ''
+        return '', '', None, None
 
 
-def extract_session_context(board, session_id, *, include_transcript=False, blacklist=None, metadata_only=False):
+def extract_session_context(board, session_id, *, include_transcript=False, blacklist=None,
+                            metadata_only=False, now=None):
     from tatai.core import events
 
     store = getattr(board, 'worktree_store', None)
@@ -326,46 +405,62 @@ def extract_session_context(board, session_id, *, include_transcript=False, blac
         return {key: ctx[key] for key in ('session_id', 'is_l4', 'is_self_meta', 'exclusion_reasons')}
     if metadata_only or not ctx['exists'] or ctx['archived']:
         return ctx
-    _enrich_context(board, ctx, snapshot)
-    if include_transcript and not ctx['archived'] and _visible(board, ctx, set(), set(), _hidden_deploys(board)):
-        ctx['assistant_text'], ctx['user_text'] = _read_last_messages(board, ctx)
+    _enrich_context(board, ctx, snapshot, now=now)
+    if include_transcript and _visible(board, ctx, set(), set(), _hidden_deploys(board)):
+        ctx['assistant_text'], ctx['user_text'], ctx['last_msg_ts'], ctx['assistant_msg_ts'] = _read_last_messages(board, ctx)
     return ctx
 
 
 def _deployment(ctx):
-    """Return the live deployment and the terminal reason proved by its history."""
+    """Project the latest explicit source batch, including terminal history for reconciliation."""
     history = ctx['batch_history']
     ids = ctx['related_ids']
-    linked = [(i, b) for i, b in enumerate(history) if ids.intersection(_sources(b))]
-    job = ctx['integration_job']
-    terminal = None
-    if linked:
-        index, batch = linked[-1]
-        state, branch = batch.get('state'), batch.get('target_branch')
-        later = [
-            b for b in history[index + 1:] if branch and b.get('target_branch') == branch
-            and (b.get('state') == 'settled' or _dismissed(b))
-        ]
-        if _dismissed(batch) or state == 'settled':
-            terminal = 'deploy_settled'
-        elif state == 'blocked' and later:
-            terminal = 'superseded' if later[-1].get('state') == 'settled' else 'deploy_settled'
-        elif state == 'blocked' and not _install_waiting(batch):
-            return 'deploy_blocked', None
-        elif state in ('queued', 'started') or (state == 'blocked' and _install_waiting(batch)):
-            return 'deploy_in_progress', None
+    linked = [(i, batch) for i, batch in enumerate(history) if ids.intersection(_explicit_sources(batch))]
+    if not linked:
+        return None, None, None
 
-    if job.get('state') == 'blocked':
-        branch = job.get('target_branch')
-        blocked_at = _job_time(job)
-        if any(branch and b.get('target_branch') == branch and b.get('state') == 'settled'
-               and 0 < blocked_at < _batch_time(b) for b in history):
-            terminal = terminal or 'superseded'
-        else:
-            return 'deploy_blocked', None
-    elif job.get('state') in ('queued', 'merging'):
-        return 'deploy_in_progress', None
-    return None, terminal
+    index, batch = linked[-1]
+    state, branch = batch.get('state'), batch.get('target_branch')
+    status = ctx.get('integrator_status')
+    settled = (None, 'deploy_settled', None)
+    if _dismissed(batch) or state == 'settled':
+        return settled
+    newer = [item for item in history[index + 1:] if not branch or item.get('target_branch') == branch]
+    for item in reversed(newer):
+        if item.get('state') == 'settled':
+            return None, 'superseded', None
+        if _dismissed(item):
+            return settled
+
+    batch_id = batch.get('batch_id')
+    if state in ('queued', 'started'):
+        if not batch_id or batch_id != ctx.get('integrator_active_batch_id') or status not in (None, '', 'deploying'):
+            return settled
+        return 'deploy_in_progress', None, batch
+    if state == 'blocked' and _install_waiting(batch):
+        return settled if status == 'idle' or newer else ('deploy_in_progress', None, batch)
+    if state == 'blocked' and batch_id:
+        deployed = ctx.get('integrator_last_deployed_commit')
+        if status == 'idle' and (not branch or deployed and deployed == batch.get('target_commit')):
+            return settled
+        return 'deploy_blocked', None, batch
+    return None, None, None
+
+
+def _watch_timestamp(watches):
+    latest = max(
+        (_positive_timestamp(value) or 0)
+        for watch in watches
+        for value in (watch.get('last_run_at'), _mapping(watch.get('watch_meta')).get('handoff_at'),
+                      watch.get('created_at'))
+    )
+    return latest or max(_positive_timestamp(watch.get('updated_at')) or 0 for watch in watches) or None
+
+
+def _upsert_decision(decision, occurred_at, fields):
+    if occurred_at is None or int(occurred_at) < 1:
+        return dict(decision, kind='noop', missing_occurred_at=True)
+    return dict(decision, kind='upsert', event_occurred_at=int(occurred_at), event_fields=fields)
 
 
 def _event_metadata(ctx, *texts):
@@ -387,11 +482,12 @@ def close_fields(reason):
 
 def evaluate_session_todo(board, session_id, *, config, allow_natural_followup=False,
                           model_classifier=None, now=None, hidden_deploys=None):
-    ctx = extract_session_context(board, session_id, blacklist=config.privacy_blacklist)
+    ctx = extract_session_context(board, session_id, blacklist=config.privacy_blacklist, now=now)
     decision = {key: ctx[key] for key in ('session_id', 'is_l4', 'is_self_meta', 'exclusion_reasons')}
     if ctx['exclusion_reasons']:
         return dict(decision, kind='excluded')
-    decision['activity_at'] = max(_timestamp(ctx.get(key)) for key in ('prompt_at', 'turn_started_at'))
+    decision['activity_at'] = max((_positive_timestamp(ctx.get(key)) or 0)
+                                  for key in ('prompt_at', 'turn_started_at'))
     if not ctx['exists'] or ctx['archived']:
         return dict(decision, kind='close', event_fields=close_fields('session_archived'))
     sid = ctx['session_id']
@@ -413,22 +509,34 @@ def evaluate_session_todo(board, session_id, *, config, allow_natural_followup=F
                               or team.get('status') == 'stopped'))):
         return dict(decision, kind='close', event_fields=close_fields('user_abandoned'))
 
-    deployment, deploy_terminal = _deployment(ctx)
+    deployment, deploy_terminal, batch = _deployment(ctx)
     decision['deploy_terminal'] = deploy_terminal
     decision['has_active_watch'] = bool(ctx['active_watches'])
     event = None
+    occurred_at = None
     if waiting:
+        occurred_at = ctx['confirmation_at']
+        if occurred_at is None:
+            _, _, last_msg_ts, _ = _read_last_messages(board, ctx)
+            occurred_at = _positive_timestamp(last_msg_ts, *(ctx.get(field) for field in _SESSION_TIME_FIELDS))
         event = dict(tier='action_now', trigger_reason='waiting_confirmation',
                      next_action='在 Tower 打开会话，回答提问或处理待确认事项')
     elif deployment == 'deploy_blocked':
+        occurred_at = _positive_timestamp(*(batch.get(field) for field in
+                                            ('blocked_at', 'completed_at', 'started_at', 'queued_at')))
         event = dict(tier='action_now', trigger_reason=deployment,
                      next_action='在 Tower 查看合回或发布阻塞，并处理提示的操作')
     elif deployment == 'deploy_in_progress':
+        deferred = _mapping(batch.get('deferred_install')) if _install_waiting(batch) else {}
+        occurred_at = _positive_timestamp(deferred.get('started_at'), deferred.get('queued_at'),
+                                          batch.get('started_at'), batch.get('queued_at'),
+                                          batch.get('completed_at') if deferred else None)
         event = dict(tier='watching', trigger_reason=deployment, watch_condition='等待合回或发布结果')
     elif ctx['active_watches']:
+        occurred_at = _watch_timestamp(ctx['active_watches'])
         event = dict(tier='watching', trigger_reason='async_watch', watch_condition='等待异步守望结果')
     if event is not None:
-        return dict(decision, kind='upsert', event_fields={**_event_metadata(ctx), **event})
+        return _upsert_decision(decision, occurred_at, {**_event_metadata(ctx), **event})
     if (allow_natural_followup and ctx.get('status') == 'completed' and not ctx.get('status_pending')
             and team.get('status') != 'running'):
         if not ctx.get('goal_ledger'):
@@ -439,10 +547,11 @@ def evaluate_session_todo(board, session_id, *, config, allow_natural_followup=F
                                                                        migrate_legacy=False)
             except (OSError, ValueError, sqlite3.Error):
                 pass
-        assistant, user = _read_last_messages(board, ctx)
+        assistant, user, _, assistant_msg_ts = _read_last_messages(board, ctx)
         result = classify_natural_followup(ctx, assistant_text=assistant, user_text=user,
                                            model_classifier=model_classifier)
         if result:
             event = dict(tier='action_now', trigger_reason='session_followup', **result)
-            return dict(decision, kind='upsert', event_fields={**_event_metadata(ctx, assistant, user), **event})
+            occurred_at = _positive_timestamp(assistant_msg_ts, *(ctx.get(field) for field in _SESSION_TIME_FIELDS))
+            return _upsert_decision(decision, occurred_at, {**_event_metadata(ctx, assistant, user), **event})
     return dict(decision, kind='noop')

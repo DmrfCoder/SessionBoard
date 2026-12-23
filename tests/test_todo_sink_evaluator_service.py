@@ -1,5 +1,7 @@
 import io
+from copy import deepcopy
 import json
+import os
 from email.message import Message
 from pathlib import Path
 import sys
@@ -50,6 +52,11 @@ class TodoSinkTest(unittest.TestCase):
         self.sent = []
         self.service = TodoSinkService(self.board, data_dir=temp, config_path=self.config, env={}, post_fn=self.post)
 
+    def tearDown(self):
+        log = os.environ.get("TATAI_TEST_GUARD_LOG")
+        if log:
+            self.assertEqual(Path(log).read_text(), "")
+
     def post(self, endpoint, token, node, events, *, timeout):
         self.assertEqual(token, self.token)
         self.assertEqual(node, 'mac')
@@ -98,7 +105,7 @@ class TodoSinkTest(unittest.TestCase):
 
     def test_watch_start_and_completion(self):
         self.row('s')
-        self.watches.return_value = [{'created_by_session_id': 'unrelated', 'target_config': {'session_id': 's'}}]
+        self.watches.return_value = [{'created_by_session_id': 'unrelated', 'target_config': {'session_id': 's'}, 'status': 'active', 'created_at': self.now}]
         self.service.notify_watch_changed('s', status='active')
         self.step()
         self.assertEqual((self.sent[-1]['tier'], self.sent[-1]['trigger_reason']), ('watching', 'async_watch'))
@@ -110,7 +117,7 @@ class TodoSinkTest(unittest.TestCase):
     def test_question_wait_is_projected_to_root_without_reading_transcript(self):
         self.row('root')
         self.row('child', is_team_worker=True)
-        self.board.claude_waits = SimpleNamespace(pending=lambda sid, kind: sid == 'child' and kind == 'question')
+        self.board.claude_waits = SimpleNamespace(pending=lambda sid, kind: [{'created_at': self.now}] if sid == 'child' and kind == 'question' else [])
         with (
             patch('tatai.core.todo_sink.evaluator.cli_continuations.root_for_child',
                   side_effect=lambda sid: 'root' if sid == 'child' else None),
@@ -183,7 +190,7 @@ class TodoSinkTest(unittest.TestCase):
         self.row('recent', needs_approval=True, updated_at=self.now - 13 * 86400)
         self.row('old', needs_approval=True, updated_at=self.now - 15 * 86400)
         self.row('watch')
-        self.watches.return_value = [{'created_by_session_id': 'watch'}]
+        self.watches.return_value = [{'created_by_session_id': 'watch', 'status': 'active', 'created_at': self.now}]
         self.service.notify_watch_changed('watch')
         self.step()
         self.watches.return_value = []
@@ -217,7 +224,7 @@ class TodoSinkTest(unittest.TestCase):
             data_dir=self.directory,
             get_worktree=lambda sid: {'session_id': sid, 'repo_root': repo},
             list_worktrees=lambda: [],
-            get_repo_integrator=lambda root: {'meta': {'batches': history}},
+            get_repo_integrator=lambda root: {'status': 'deploying', 'active_batch_id': 'c', 'meta': {'batches': history}},
             get_latest_integration_job=lambda sid: next((job for job in jobs if job['bound_session_id'] == sid), None),
             list_integration_jobs=lambda **kw: jobs,
         )
@@ -226,16 +233,291 @@ class TodoSinkTest(unittest.TestCase):
             self.row(sid)
             self.service.notify_session_changed(sid)
         self.step()
-        self.assertEqual({event['session_id'] for event in self.sent}, {'old', 'foreign', 'waiting', 'job'})
+        self.assertEqual({event['session_id'] for event in self.sent}, {'old', 'foreign', 'waiting'})
         history.append(settled)
-        self.assertEqual(find_superseded_blocked_sessions(store, repo, 'main', settled_batch_id='d'), ['old', 'job'])
+        self.assertEqual(find_superseded_blocked_sessions(store, repo, 'main', settled_batch_id='d'), ['old'])
         self.assertEqual(find_superseded_blocked_sessions(store, repo, 'other', settled_batch_id='d'), [])
         self.service.notify_deploy_batch_changed(repo, 'd', state='settled', target_branch='main',
                                                  source_session_ids=['current'])
         self.step(1)
         self.assertEqual({event['session_id'] for event in self.sent if event['trigger_reason'] == 'superseded'},
-                         {'old', 'job'})
+                         {'old'})
         self.assertTrue(self.service.store.get_session_state('tower:mac:foreign')['pushed_active'])
+
+    def decision(self, sid='s', natural=False):
+        return evaluate_session_todo(self.board, sid, config=TodoSinkConfig(),
+                                     allow_natural_followup=natural, now=self.now)
+
+    def deployment_fixture(self, batches, *, active='b', status='deploying', jobs=None):
+        repo = '/project/demo'
+        store = Mock()
+        store.data_dir = self.directory
+        store.get_worktree.side_effect = lambda sid: {'session_id': sid, 'repo_root': repo}
+        store.list_worktrees.return_value = []
+        store.get_repo_integrator.return_value = dict(status=status, active_batch_id=active,
+                                                      meta={'batches': batches})
+        self._fixture_revision = getattr(self, '_fixture_revision', 0) + 1
+        store.write_revision.side_effect = lambda: self._fixture_revision
+
+        def read_snapshot():
+            row = deepcopy(store.get_repo_integrator.return_value)
+            row.update(repo_root=repo, session_id='integrator')
+            for batch in row['meta']['batches']:
+                batch.setdefault('run_session_id', None)
+                batch.setdefault('launch_id', None)
+            records = [{'session_id': sid, 'repo_root': repo, 'managed_by_tower': False, 'meta': {}}
+                       for sid in self.board.sessions]
+            return {'worktrees': records, 'repo_integrators': [row], 'repo_leases': []}
+
+        store.read_snapshot.side_effect = read_snapshot
+        store.get_latest_integration_job.return_value = jobs
+        store.list_integration_jobs.return_value = [jobs] if jobs else []
+        self.board.worktree_store = store
+        return store
+
+    def batch(self, state, **changes):
+        result = dict(batch_id='b', state=state, target_branch='main', queued_at=self.now-100,
+                      started_at=self.now-80, blocked_at=self.now-60, sources=[{'session_id': 's'}])
+        result.update(changes)
+        return result
+
+    def test_bottom_layer_jobs_never_create_deployment_or_superseded(self):
+        self.row('s')
+        for state in ('queued', 'merging', 'blocked'):
+            with self.subTest(state=state):
+                store = self.deployment_fixture([], jobs=dict(state=state, blocked_at=self.now-50))
+                self.assertEqual(self.decision()['kind'], 'noop')
+                self.assertEqual(find_superseded_blocked_sessions(store, '/project/demo', 'main'), [])
+                store.get_latest_integration_job.assert_not_called()
+                store.list_integration_jobs.assert_not_called()
+
+    def test_explicit_active_batches_and_actual_source_times(self):
+        self.row('s')
+        for state, trigger, stamp in [('queued', 'deploy_in_progress', self.now-80),
+                                      ('started', 'deploy_in_progress', self.now-80),
+                                      ('blocked', 'deploy_blocked', self.now-60)]:
+            with self.subTest(state=state):
+                self.deployment_fixture([self.batch(state)])
+                result = self.decision()
+                self.assertEqual(result['event_fields']['trigger_reason'], trigger)
+                self.assertEqual(result['event_occurred_at'], stamp)
+
+    def test_stale_implicit_terminal_and_troubleshoot_batches_do_not_create(self):
+        self.row('s')
+        cases = [(self.batch('queued'), 'other'), (self.batch('started'), 'other'),
+                 (self.batch('started', kind='troubleshoot'), 'b'),
+                 (self.batch('settled'), 'b'), (self.batch('dismissed'), 'b')]
+        implicit = self.batch('started'); implicit['sources'][0]['implicit'] = True
+        cases.append((implicit, 'b'))
+        implicit_request = self.batch('blocked'); implicit_request['sources'][0]['request'] = {'source': 'implicit'}
+        cases.append((implicit_request, 'b'))
+        for batch, active in cases:
+            with self.subTest(batch=batch):
+                self.deployment_fixture([batch], active=active)
+                self.assertEqual(self.decision()['kind'], 'noop')
+        self.deployment_fixture([self.batch('blocked'), dict(batch_id='new', state='settled',
+            target_branch='main', sources=[{'session_id': 'new'}], completed_at=self.now)])
+        result = self.decision()
+        self.assertEqual(result['kind'], 'noop')
+        self.assertEqual(result['deploy_terminal'], 'superseded')
+        self.deployment_fixture([self.batch('blocked', target_commit='abc')], status='idle')
+        store = self.board.worktree_store
+        self.assertEqual(self.decision()['event_fields']['trigger_reason'], 'deploy_blocked')
+        self.assertEqual(self.decision()['event_fields']['trigger_reason'], 'deploy_blocked')
+        store.read_snapshot.assert_called_once()
+        store.get_repo_integrator.assert_not_called()
+        store.list_repo_integrators.assert_not_called()
+        store.get_repo_integrator.return_value['last_deployed_commit'] = 'abc'
+        self._fixture_revision += 1
+        self.assertEqual(self.decision()['kind'], 'noop')
+        self.assertEqual(store.read_snapshot.call_count, 2)
+
+    def test_human_checkpoints_only_and_pending_approval_timestamps(self):
+        for kind in ('service_restart', 'company_channel', 'hop_limit_guard', None):
+            self.row('s', team={'status': 'paused_checkpoint', 'checkpoint': {'kind': kind, 'created_at': self.now-30}})
+            self.assertEqual(self.decision()['kind'], 'noop')
+        for kind in ('design_confirm', 'stage_confirm', 'human_confirm', 'manual_confirm', 'user_confirm'):
+            self.row('s', team={'status': 'paused_checkpoint', 'checkpoint': {'kind': kind, 'created_at': self.now-30}})
+            self.assertEqual(self.decision()['event_occurred_at'], self.now-30)
+            self.board.sessions['s']['team']['company_only'] = True
+            self.assertEqual(self.decision()['kind'], 'noop')
+        self.row('s')
+        self.board.approvals = SimpleNamespace(pending=lambda sid: [dict(state='pending', created_at=self.now-20)])
+        self.assertEqual(self.decision()['event_occurred_at'], self.now-20)
+        self.board.approvals.pending = lambda sid: [dict(state='approved', created_at=self.now-20)]
+        self.assertEqual(self.decision()['kind'], 'noop')
+
+    def test_question_cache_two_second_ttl_and_real_timestamp(self):
+        self.row('s')
+        for age, expected in [(0, 'upsert'), (1.999, 'upsert'), (2, 'noop'), (10, 'noop'), (-1, 'noop')]:
+            self.board.questions = SimpleNamespace(cache={'s': (100-age,
+                {'pending': [{'created_at': self.now-40}]})})
+            with patch('tatai.core.todo_sink.evaluator.time.monotonic', return_value=100):
+                result = self.decision()
+            self.assertEqual(result['kind'], expected)
+            if expected == 'upsert':
+                self.assertEqual(result['event_occurred_at'], self.now-40)
+
+    def test_watch_activity_expiry_enabled_and_source_time(self):
+        self.row('s')
+        valid = dict(created_by_session_id='s', status='active', enabled=1,
+                     created_at=self.now-50, last_run_at=self.now-10, expires_at=self.now+1)
+        self.watches.return_value = [valid]
+        self.assertEqual(self.decision()['event_occurred_at'], self.now-10)
+        for changes in ({'status': 'completed'}, {'enabled': 0}, {'expires_at': self.now},
+                        {'expires_at': self.now-1}):
+            self.watches.return_value = [dict(valid, **changes)]
+            self.assertEqual(self.decision()['kind'], 'noop')
+
+    def test_missing_source_time_is_noop_not_reconcile_now(self):
+        self.row('s', needs_input=True, updated_at=0)
+        with patch('tatai.core.todo_sink.evaluator.read_transcript', return_value={'messages': []}):
+            result = self.decision()
+        self.assertEqual(result['kind'], 'noop')
+        self.assertTrue(result['missing_occurred_at'])
+        self.row('s', updated_at=0)
+        self.watches.return_value = [dict(status='active', created_by_session_id='s')]
+        self.assertEqual(self.decision()['kind'], 'noop')
+        self.watches.return_value = []
+        batch = self.batch('blocked')
+        for field in ('blocked_at', 'queued_at', 'started_at'):
+            batch.pop(field)
+        self.deployment_fixture([batch])
+        self.assertEqual(self.decision()['kind'], 'noop')
+
+    def test_realtime_and_reconcile_preserve_each_upsert_source_time(self):
+        self.row('s')
+        cfg = self.service._load_config()
+        cases = [('waiting_confirmation', 'action_now'), ('deploy_blocked', 'action_now'),
+                 ('deploy_in_progress', 'watching'), ('async_watch', 'watching'), ('session_followup', 'action_now')]
+        for index, (trigger, tier) in enumerate(cases):
+            self.service = TodoSinkService(self.board, data_dir=self.directory / f'time-store-{index}',
+                                           config_path=self.config, env={}, post_fn=self.post)
+            self.board.sessions.clear()
+            sid = 'time-'+str(index); self.row(sid)
+            source_time = self.now-100-index
+            fields = dict(tier=tier, trigger_reason=trigger, title='Real event', summary='', project_name='demo')
+            fields['next_action' if tier == 'action_now' else 'watch_condition'] = 'Handle real event'
+            result = dict(session_id=sid, kind='upsert', is_l4=False, is_self_meta=False,
+                          exclusion_reasons=(), event_occurred_at=source_time, event_fields=fields)
+            with patch.object(self.service, '_decision', return_value=result):
+                self.service.notify_session_changed(sid)
+                self.step(index, flush=False)
+                item = next(i for i in self.service.store.list_pending_outbox() if i['session_id']==sid)
+                self.assertEqual(item['event']['occurred_at'], source_time)
+                with patch('tatai.core.todo_sink.service.list_recent_unarchived_sessions', return_value=[{'session_id': sid}]):
+                    self.service.reconcile_recent_sessions(now=self.now+500, flush=False)
+            item = next(i for i in self.service.store.list_pending_outbox() if i['session_id']==sid)
+            self.assertEqual(item['event']['occurred_at'], source_time)
+            if tier == 'action_now':
+                self.service.notify_user_replied(sid, occurred_at=self.now+600)
+                self.step(600, flush=False)
+                closed = next(i for i in self.service.store.list_pending_outbox() if i['session_id']==sid)
+                self.assertEqual(closed['event']['occurred_at'], self.now+600)
+
+    def test_single_reconcile_closes_noop_pushed_and_pending_old_todos(self):
+        cfg = self.service._load_config()
+        cases = [('deploy_blocked', 'deploy_settled'), ('deploy_in_progress', 'deploy_settled'),
+                 ('async_watch', 'watch_completed'), ('waiting_confirmation', 'user_replied'),
+                 ('session_followup', 'user_replied')]
+        for pushed in (False, True):
+            for index, (trigger, close_reason) in enumerate(cases):
+                sid = f'old-{pushed}-{index}'; self.row(sid)
+                tier = 'watching' if trigger in ('deploy_in_progress', 'async_watch') else 'action_now'
+                fields = dict(tier=tier, trigger_reason=trigger, title='Old', summary='', project_name='demo')
+                fields['next_action' if tier == 'action_now' else 'watch_condition'] = 'Old action'
+                decision = dict(kind='upsert',session_id=sid,is_l4=False,is_self_meta=False,
+                    exclusion_reasons=(),event_occurred_at=self.now-100,event_fields=fields)
+                self.service._apply(decision,cfg,{},self.now,self.now)
+                if pushed:
+                    batch=self.service.store.claim_due_batch(now=self.now)
+                    self.service.store.ack_batch_results(batch,{i['event_id']:'upserted' for i in batch})
+        report=self.service.reconcile_recent_sessions(now=self.now+1,flush=False)
+        self.assertEqual(report['close'],10)
+        pending=self.service.store.list_pending_outbox()
+        self.assertEqual(len(pending),10)
+        for item in pending:
+            self.assertEqual(item['event_type'],'close')
+            self.assertEqual(item['event']['occurred_at'],self.now+1)
+            self.assertEqual(item['trigger_reason'],cases[int(item['session_id'].split('-')[-1])][1])
+        self.assertEqual(self.service.reconcile_recent_sessions(now=self.now+2,flush=False)['close'],0)
+
+    def test_recent_valid_natural_todo_retained_but_new_activity_and_expiry_close(self):
+        self.row('s',status='completed')
+        transcript={'messages':[{'role':'assistant','text':'请合并 Codebase MR 42','timestamp':self.now-50}]}
+        with patch('tatai.core.todo_sink.evaluator.read_transcript',return_value=transcript):
+            self.service.notify_session_changed('s',reason='completed');self.step()
+            self.assertEqual(self.sent[-1]['occurred_at'],self.now-50)
+            self.assertEqual(self.service.reconcile_recent_sessions(now=self.now+1,flush=False)['close'],0)
+            self.board.sessions['s']['prompt_at']=self.now+2
+            self.assertEqual(self.service.reconcile_recent_sessions(now=self.now+3,flush=False)['close'],1)
+        self.assertEqual(self.service.store.list_pending_outbox()[0]['trigger_reason'],'user_replied')
+
+    def test_natural_source_timestamp_and_missing_all_sources(self):
+        self.row('s', status='completed', updated_at=0)
+        messages={'messages':[{'role':'assistant','text':'请合并 Codebase MR 42','timestamp':self.now-70}]}
+        with patch('tatai.core.todo_sink.evaluator.read_transcript',return_value=messages):
+            result=self.decision(natural=True)
+            self.assertEqual(result['event_occurred_at'],self.now-70)
+        messages['messages'][0].pop('timestamp')
+        with patch('tatai.core.todo_sink.evaluator.read_transcript',return_value=messages):
+            self.assertEqual(self.decision(natural=True)['kind'],'noop')
+
+    def test_explicit_confirm_card_time_and_noop_terminal_override(self):
+        self.row('s')
+        self.board.followups['s']={'status':'running','confirmation_pending':{'created_at':self.now-25}}
+        self.assertEqual(self.decision()['event_occurred_at'],self.now-25)
+        self.board.followups.clear()
+        cfg=self.service._load_config()
+        source=dict(session_id='s',kind='upsert',is_l4=False,is_self_meta=False,exclusion_reasons=(),
+                    event_occurred_at=self.now-30,event_fields=dict(tier='action_now',trigger_reason='deploy_blocked',
+                    next_action='Handle release',title='Old',summary='',project_name='demo'))
+        self.service._apply(source,cfg,{},self.now,self.now)
+        noop=dict(session_id='s',kind='noop',is_l4=False,is_self_meta=False,exclusion_reasons=(),
+                  deploy_terminal='superseded')
+        with patch.object(self.service,'_decision',return_value=noop):
+            report=self.service.reconcile_recent_sessions(now=self.now+1,flush=False)
+        self.assertEqual(report['close'],1)
+        self.assertEqual(self.service.store.list_pending_outbox()[0]['trigger_reason'],'superseded')
+
+    def test_out_of_window_pending_natural_action_closes_even_if_still_concrete(self):
+        self.row('s',status='completed',updated_at=self.now-15*86400)
+        messages={'messages':[{'role':'assistant','text':'请合并 Codebase MR 42','timestamp':self.now-15*86400}]}
+        with patch('tatai.core.todo_sink.evaluator.read_transcript',return_value=messages):
+            self.service.notify_session_changed('s',reason='completed');self.step(flush=False)
+            self.assertEqual(self.service.reconcile_recent_sessions(now=self.now+1,flush=False)['close'],1)
+        self.assertEqual(self.service.store.list_pending_outbox()[0]['trigger_reason'],'user_replied')
+
+    def test_out_of_window_active_pushed_and_pending_todos_preserved(self):
+        triggers = [('waiting_confirmation', 'action_now'), ('async_watch', 'watching'),
+                    ('deploy_blocked', 'action_now'), ('deploy_in_progress', 'watching')]
+        decisions = {}
+        cfg = self.service._load_config()
+        for pushed in (False, True):
+            for index, (trigger, tier) in enumerate(triggers):
+                sid = f'active-{pushed}-{index}'
+                self.row(sid, updated_at=self.now-15*86400)
+                fields = dict(tier=tier, trigger_reason=trigger, title='Active', summary='', project_name='demo')
+                fields['next_action' if tier == 'action_now' else 'watch_condition'] = 'Real activity'
+                decisions[sid] = dict(kind='upsert', session_id=sid, is_l4=False, is_self_meta=False,
+                    exclusion_reasons=(), event_occurred_at=self.now-100-index, event_fields=fields)
+                self.service._apply(decisions[sid], cfg, {}, self.now, self.now)
+                if pushed:
+                    batch = [i for i in self.service.store.claim_due_batch(now=self.now) if i['session_id']==sid]
+                    self.service.store.ack_batch_results(batch,{i['event_id']:'upserted' for i in batch})
+        before = {i['session_id']:i['event'] for i in self.service.store.list_pending_outbox()}
+        with patch.object(self.service, '_decision', side_effect=lambda sid,*a,**kw: decisions[sid]):
+            for days in (14,1):
+                self.assertEqual(self.service.reconcile_recent_sessions(days=days, now=self.now+1,flush=False)['close'],0)
+            pending = {i['session_id']:i['event'] for i in self.service.store.list_pending_outbox()}
+            self.assertEqual(pending,before)
+            self.assertEqual(len(self.service.store.list_pushed_active()),4)
+            sid='active-True-0'
+            decisions[sid]=dict(kind='noop',session_id=sid,is_l4=False,is_self_meta=False,exclusion_reasons=())
+            self.assertEqual(self.service.reconcile_recent_sessions(days=1,now=self.now+2,flush=True)['close'],1)
+        self.assertEqual(self.service.store.get_session_state('tower:mac:'+sid)['pushed_active'],0)
+        for other in decisions.keys()-{sid}:
+            self.assertEqual(self.service.store.get_session_state('tower:mac:'+other)['pushed_active'],1)
 
     def test_transport_error_never_persists_exception_with_token(self):
         self.row('s', needs_input=True)
