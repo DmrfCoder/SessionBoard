@@ -51,6 +51,15 @@ _PROBE_ERROR_STDERR = re.compile(
 )
 
 
+def _notify_todo_sink(board, method_name, *args, **kwargs):
+    try:
+        fn = getattr(board, 'notify_todo_sink', None)
+        if callable(fn):
+            fn(method_name, *args, **kwargs)
+    except Exception:
+        pass
+
+
 class _Stopped(Exception):
     pass
 
@@ -1249,6 +1258,10 @@ class ScheduleEngine:
                 self._finish(entry.job, entry.run, 'skipped', summary='异步守望已暂停、注销、续期或用尽唤醒预算')
             return
         entry.job = spent
+        sid = schedule_store._followup_config(spent).get('session_id') or spent.get('created_by_session_id')
+        if sid:
+            _notify_todo_sink(self.board, 'notify_watch_changed', sid, job_id=spent['job_id'],
+                              status=spent['status'], event_kind='wakeup')
         trigger = spent['watch_trigger']
         entry.run.update(watch_trigger=trigger, triggered_condition=trigger != 'probe_error')
         self._bump()

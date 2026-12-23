@@ -171,6 +171,31 @@ def _is_troubleshoot(batch):
     return (batch or {}).get('kind') == 'troubleshoot'
 
 
+def _notify_todo_sink(board, method_name, *args, **kwargs):
+    try:
+        fn = getattr(board, 'notify_todo_sink', None)
+        if callable(fn):
+            fn(method_name, *args, **kwargs)
+    except Exception:
+        pass
+
+
+def _batch_source_session_ids(batch):
+    return list(dict.fromkeys(
+        sid for source in (batch.get('sources') or ())
+        if isinstance(source, dict) and isinstance(sid := source.get('session_id'), str) and sid.strip()
+    ))
+
+
+def _notify_deploy_batch(board, root, batch, *, state=None):
+    if not _is_troubleshoot(batch):
+        _notify_todo_sink(
+            board, 'notify_deploy_batch_changed', root, batch['batch_id'],
+            state=state or batch['state'], target_branch=batch.get('target_branch'),
+            source_session_ids=_batch_source_session_ids(batch),
+        )
+
+
 def _blocked_deploy_batches(row):
     # A completed deployment or an explicit dismissal closes the earlier
     # recovery episode. Earlier failures remain available in the timeline.
@@ -762,6 +787,7 @@ def _finish(board, root, batch_id, *, error=None, error_detail=None, receipt=Non
         notice_written = _save_batch(store, conn, row, settled, deployed_commit=deployed_commit)
         if settled['state'] == 'settled':
             settled_batch = settled
+    _notify_deploy_batch(board, root, settled)
     with board.lock:
         _runtime(board).pop(batch_id, None)
     if settled_batch is not None:
@@ -1253,6 +1279,7 @@ def _claim_batch(board, store, root, records):
             row['meta']['team_config'] = request['team']
         notice_written = _save_batch(store, conn, row, batch, new=True)
         _save_integrator(store, conn, row, host=request['host'])
+    _notify_deploy_batch(board, root, batch)
     with board.lock:
         _runtime(board)[batch_id] = {'committing': False, 'launching': True, 'syncing': sync_enabled}
     if notice_written:
@@ -1406,7 +1433,7 @@ def _with_deploy_script_fallback_context(request, failure):
     return {**(request or {}), 'prompt': base_prompt + block}
 
 
-def _mark_script_deploy_started(store, root, batch_id, *, pid, rel_script):
+def _mark_script_deploy_started(store, root, batch_id, *, pid, rel_script, board=None):
     """Persist script deploy execution metadata so a self-restarted Tower can reattach."""
     if not hasattr(store, '_write'):
         return
@@ -1424,6 +1451,8 @@ def _mark_script_deploy_started(store, root, batch_id, *, pid, rel_script):
             'message': f'正在执行项目部署脚本（{rel_script}）',
         }
         _save_batch(store, conn, row, updated)
+    if current['state'] != 'started':
+        _notify_deploy_batch(board, root, updated)
 
 
 def _mark_script_deploy_fallback(store, root, batch_id, *, rel_script, now=None):
@@ -1496,7 +1525,7 @@ def _run_project_deploy_script(board, root, batch, script_path, *, allow_fallbac
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-        _mark_script_deploy_started(store, root, batch_id, pid=proc.pid, rel_script=rel_script)
+        _mark_script_deploy_started(store, root, batch_id, pid=proc.pid, rel_script=rel_script, board=board)
 
         while proc.poll() is None:
             read_output_tail()
@@ -1725,6 +1754,8 @@ def bind_launch(board, launch_id, *, sid=None, error=None, authoritative=False):
             _save_integrator(store, conn, row, meta={**meta, 'batches': [
                 bound if item['batch_id'] == batch_id else item for item in _batches(row)
             ]})
+    if bound['state'] == 'started' and batch['state'] != 'started':
+        _notify_deploy_batch(board, root, bound)
     with board.lock:
         if task := (getattr(board, 'sessions', None) or {}).get(sid):
             task.pop('is_team_worker', None)
@@ -2915,6 +2946,7 @@ def _apply_deferred_install_outcome(board, store, root, batch_id, pending, *, ex
     if settled_batch is not None:
         _archive_settled_antigravity_deploy(board, settled_batch)
     if bumped:
+        _notify_deploy_batch(board, root, updated_batch)
         _publish_callback_change(board, notice_written=notice_written)
         schedule_post_deploy_continuations(board, updated_batch)
 
@@ -3260,6 +3292,7 @@ def dismiss_blocker(board, sid, payload):
             """DELETE FROM worktree_repo_leases WHERE repo_root=? AND holder_kind='deploy' AND owner_session_id=?""",
             (row['repo_root'], sid),
         )
+    _notify_deploy_batch(board, row['repo_root'], dismissed, state='dismissed')
     board.bump_event_seq()
     return 200, {'ok': True, 'session_id': sid, 'integrator_session_id': sid, 'state': 'dismissed',
                  'batch_id': batch['batch_id']}

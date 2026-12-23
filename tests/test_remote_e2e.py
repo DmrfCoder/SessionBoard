@@ -245,6 +245,7 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/admin/update/check', False),
         ('/api/admin/update/apply', False),
         ('/api/concurrency/settings', False),
+        ('/api/todo-sink/reconcile', False),
         ('/api/schedules', True),
         ('/api/schedules/preview', True),
         (f'/api/schedules/{SCHED_ID_SAMPLE}/delete', True),

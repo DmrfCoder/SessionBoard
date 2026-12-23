@@ -7885,6 +7885,15 @@ def _delegation_failure_summary(diagnostics):
     return f'{len(diagnostics)} 条派单解析失败（{details}{"；其余见账本" if len(diagnostics) > 8 else ""}）'
 
 
+def _notify_todo_sink(board, method_name, *args, **kwargs):
+    try:
+        fn = getattr(board, 'notify_todo_sink', None)
+        if callable(fn):
+            fn(method_name, *args, **kwargs)
+    except Exception:
+        pass
+
+
 def dismiss_design_checkpoint(board, root_sid, checkpoint_id=None):
     """Dismiss a `design_confirm` pause checkpoint without running coding waves."""
     if not root_sid or not teams.is_team_session(root_sid):
@@ -7936,6 +7945,7 @@ def dismiss_design_checkpoint(board, root_sid, checkpoint_id=None):
         fstate = board.followups.get(root_sid)
         if fstate and fstate.get('team_turn'):
             fstate.update(status='completed', stopped=False, error=None, updated_at=now)
+    _notify_todo_sink(board, 'notify_user_abandoned', root_sid, reason='user_abandoned')
     board.bump_event_seq()
     notify = getattr(board, '_feishu_service', None)
     if notify is not None:
@@ -11013,7 +11023,7 @@ def _record_watch_controller(watches, role_id, escalated):
 
 
 def _verified_async_handoff(root_sid, directive, turn_started_at, *,
-                            controller_role_id=None, escalated_to_coordinator=None):
+                            controller_role_id=None, escalated_to_coordinator=None, board=None):
     if directive is not None:
         watch_id = directive.get('watch_id', '')
         if not re.fullmatch(r'sched_[0-9a-f]{12}', watch_id):
@@ -11045,6 +11055,8 @@ def _verified_async_handoff(root_sid, directive, turn_started_at, *,
                     _record_watch_controller(related, controller_role_id, escalated_to_coordinator)
                 except (OSError, sqlite3.Error, schedule_store.ScheduleValidationError):
                     _LOG.warning('Unable to save async watch controller for %s', root_sid, exc_info=True)
+            _notify_todo_sink(board, 'notify_watch_changed', root_sid, job_id=job['job_id'],
+                              status='active', event_kind='handoff')
             return {'watch_id': job['job_id'], 'summary': summary or stored_summary}
     except (OSError, sqlite3.Error, schedule_store.ScheduleValidationError):
         _LOG.warning('Unable to verify an async watch for %s', root_sid, exc_info=True)
@@ -12113,6 +12125,7 @@ def _run_dynamic_flow(
                         and (handoff_directive is not None or not (directive or probe_error))):
                     handoff = _verified_async_handoff(
                         root_sid, handoff_directive, turn_started_at, controller_role_id=current_role['id'],
+                        board=board,
                         escalated_to_coordinator=bool(
                             escalated_to_coordinator or (current_role['id'] == coord_id and coord_id != entry_id)
                         ),
@@ -14232,6 +14245,12 @@ def start_team_turn(
             if resume_checkpoint and checkpoint.get('kind') == 'service_restart':
                 board.followups[root_session_id]['restart_resumed'] = True
             board.record_followup_request(root_session_id, req_id)
+        if design_reply_intent == 'cancel':
+            _notify_todo_sink(board, 'notify_user_abandoned', root_session_id, reason='user_abandoned')
+        elif is_design_cp_reply or (
+            resume_checkpoint and checkpoint.get('kind') == 'design_confirm' and not is_system_trigger
+        ):
+            _notify_todo_sink(board, 'notify_user_replied', root_session_id, reason='user_replied')
         try:
             from tatai.web.handlers.worktree import arm_worktree_auto_merge
             preserve_turn_policy = bool(
@@ -14968,6 +14987,9 @@ def start_team_turn(
                 finally:
                     antigravity_stops(board).pop(root_session_id, None)
                     claude_stops(board).pop(root_session_id, None)
+            if (outcome == 'paused_checkpoint' and not stop_event.is_set()
+                    and (settled_state.get('checkpoint') or {}).get('kind') == 'design_confirm'):
+                _notify_todo_sink(board, 'notify_session_changed', root_session_id, reason='waiting_confirmation')
             for claim_cwd in claim_workspaces:
                 ActiveWorkspaceClaims.release_session(claim_cwd, root_session_id)
             try:
@@ -15344,6 +15366,8 @@ def interrupt_team_session(board, root_session_id, *, force=False, manual=False)
                 board, root_session_id, now=now, event='board_stopped', error=reason,
                 preserve_business_activity=state.get('active_internal_worktree_task') == 'resolve_conflict',
             )
+    if manual:
+        _notify_todo_sink(board, 'notify_user_abandoned', root_session_id, reason='user_abandoned')
     if request_id and str(request_id).startswith('workflow_'):
         followup_outbox.sync_from_followup(root_session_id, request_id, status='canceled')
     canceled_agy_remote = False

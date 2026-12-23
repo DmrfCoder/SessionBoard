@@ -398,6 +398,8 @@ def remote_path_allowed(path):
         return False
     if path == '/api/nodes' or path.startswith('/api/nodes/'):
         return False
+    if path == '/api/todo-sink' or path.startswith('/api/todo-sink/'):
+        return False
     if path.startswith('/api/sessions/') and ':' in path:
         return False
     if path == '/api/feishu' or path.startswith('/api/feishu/'):

@@ -3111,8 +3111,13 @@ GET_ROUTES = [
 ]
 
 
+def post_todo_sink_reconcile(self, path, match):
+    self.handle_todo_sink_reconcile()
+
+
 POST_ROUTES = [
     *CAPABILITY_POST_ROUTES,
+    (lambda path: path == '/api/todo-sink/reconcile', post_todo_sink_reconcile),
     (lambda path: path == '/api/schedules/preview', ScheduleHandlers.post_schedule_preview),
     (lambda path: path == '/api/schedules', ScheduleHandlers.post_schedule_job),
     (SCHEDULE_CANCEL_PATH_RE.fullmatch, ScheduleHandlers.post_schedule_cancel_run),
