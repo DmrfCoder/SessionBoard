@@ -1,0 +1,21 @@
+#open-extension-panels:not([hidden]){display:inline-flex;align-items:center;justify-content:center;flex:none}
+.extension-panels-dialog{box-sizing:border-box;width:min(1240px,96vw);height:min(90dvh,920px);max-width:none;max-height:none;margin:auto;padding:0;border:1px solid var(--border-default);border-radius:18px;background:var(--bg-surface);color:var(--text-primary);overflow:hidden}
+.extension-panels-dialog[open]{display:flex;flex-direction:column}
+.extension-panels-dialog::backdrop{background:rgba(15,23,42,.42)}
+.extension-panels-header{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px;padding:10px 16px;border-bottom:1px solid var(--border-subtle)}
+.extension-panels-title{display:flex;align-items:center;gap:8px;margin:0;min-width:0;font-size:16px;overflow-wrap:anywhere}
+.extension-panels-title svg{flex:none;width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.extension-panels-tabs,.extension-panels-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.extension-panels-actions{margin-inline-start:auto}
+.extension-panels-dialog button{padding:6px 10px;border:1px solid var(--border-default);border-radius:8px;background:var(--bg-surface);color:var(--text-primary);font:inherit;cursor:pointer}
+.extension-panels-dialog button:hover,.extension-panels-tabs button[aria-current="true"]{background:var(--bg-muted)}
+.extension-panels-content{position:relative;flex:1;min-height:0;overflow:hidden}
+.extension-panels-frame{display:block;width:100%;height:100%;border:0}
+.extension-panels-frame[hidden],.extension-panels-tabs[hidden]{display:none}
+.extension-panels-status{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:16px;text-align:center;overflow-wrap:anywhere}
+.extension-panels-status span{color:var(--text-secondary)}
+button.detail-archive-binding-link{font:inherit;cursor:pointer}
+@media(max-width:760px){
+  .extension-panels-dialog{width:100vw;height:100dvh;max-height:100dvh;margin:0;border:0;border-radius:0;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+  .extension-panels-header{padding:8px 12px;gap:6px 10px}
+}

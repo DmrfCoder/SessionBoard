@@ -26,6 +26,7 @@ import {createQuotaUsage} from './quota-usage/index.js';
 import {createOnboarding} from './onboarding/index.js';
 import {createSettings} from './settings/index.js';
 import {createQuickLinks} from './quick-links.js';
+import {createExtensionPanels} from './extension-panels/index.js';
 import {createCapabilitySync} from './capability-sync/index.js';
 import {createSchedules} from './schedules/index.js';
 import {defaultFinalGate, renderFinalGateEditor} from './settings/final-gate.js';
@@ -68,6 +69,8 @@ const isGuest = () => Boolean(globalThis.Tatai?.shareGuest?.active);
 const quickLinks = createQuickLinks({document: doc, isGuest});
 const capabilitySync = createCapabilitySync({net, i18n, document: doc, isGuest,
   isRemote: () => computers.isActiveRemote(), onNotify: toast.show});
+const extensionPanels = createExtensionPanels({net, i18n, themes, document: doc, window: globalThis,
+  isGuest, basePath: base, onNotify: toast.show, copyText: text => globalThis.copyText?.(text)});
 const settings = createSettings({
   capabilitySync,
   isGuest,
@@ -120,6 +123,7 @@ if (typeof globalThis.addEventListener === 'function') {
       themes.dispose();
       health.destroy();
       schedules.destroy();
+      extensionPanels.destroy();
       capabilitySync.destroy();
       onboarding.close();
       toast.dispose();
@@ -142,6 +146,7 @@ globalThis.Tatai = {
   teamGate: {defaults: defaultFinalGate, renderEditor: renderFinalGateEditor},
   teamResearchRoute: {defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor},
   health,
+  extensionPanels,
   schedules,
   capabilitySync,
   quickLinks,

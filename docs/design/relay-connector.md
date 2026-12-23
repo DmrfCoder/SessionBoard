@@ -146,6 +146,16 @@
 | `integrator-dismiss-blocker` | 解除受阻并保留审计记录 |
 | `integrator-cancel-queue` | 撤回尚未执行的排队请求 |
 
+扩展面板使用以下 owner-only 白名单。配对设备和电脑间代理可使用这些路由，分享访客在连接器与本机服务均会被拒绝。三条路由均无 URL 查询参数，RPC 的查询参数放在 JSON 请求体内。扩展凭据仅由本机服务用于回环请求。
+
+| 方法 | 路径 | 请求体 |
+| --- | --- | --- |
+| GET | `/api/extensions/panels` | 无 |
+| GET | `/api/extensions/panels/<ext_id>/page` | 无 |
+| POST | `/api/extensions/panels/<ext_id>/rpc` | JSON，最多 512 KiB |
+
+`ext_id` 匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`。面板回环响应上限为 8 MiB。
+
 ### 5.2 请求头
 
 转给本机服务的请求头只有：
@@ -180,6 +190,7 @@
 | 非事件流的响应体超过 32 MiB | CANCEL(`message_too_large`) |
 
 超时取值在 `RelayConfig.forward_timeouts`（`ForwardTimeouts`）。
+扩展面板 RPC 的连接器响应头默认等待至少 120 秒，电脑间代理超时为 120 秒。
 
 ### 5.5 日志
 

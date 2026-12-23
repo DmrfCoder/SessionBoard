@@ -127,7 +127,8 @@ export function prepareVisualHtmlDocument(rawHtml, channelId, {
   referrer.content = 'no-referrer';
   const bridge = parsed.createElement('script');
   const id = JSON.stringify(String(channelId)).replace(/</g, '\\u003c');
-  bridge.textContent = `(${visualFrameBridge})(${id},${JSON.stringify(mode === 'lightbox' ? 'lightbox' : 'chat')},${MIN_HEIGHT},${MAX_HEIGHT},${Boolean(reportInitialHeight)});`;
+  bridge.textContent = mode === 'extension' ? `window.__TOWER_PANEL_CHANNEL__ = ${id};`
+    : `(${visualFrameBridge})(${id},${JSON.stringify(mode === 'lightbox' ? 'lightbox' : 'chat')},${MIN_HEIGHT},${MAX_HEIGHT},${Boolean(reportInitialHeight)});`;
   parsed.head.prepend(policy, referrer, bridge);
   return '<!doctype html>\n' + parsed.documentElement.outerHTML;
 }
@@ -305,12 +306,12 @@ function isCanonicalSandboxPath(path) {
   return url.origin === origin && url.pathname === path;
 }
 
-function sandboxFallbackPath(path) {
+export function sandboxFallbackPath(path) {
   if (!isCanonicalSandboxPath(path) || !HASHED_SANDBOX_SUFFIX.test(path)) return null;
   return path.replace(HASHED_SANDBOX_SUFFIX, 'visual-sandbox.html');
 }
 
-function resolveSandboxPath(doc, basePath) {
+export function resolveSandboxPath(doc, basePath) {
   const path = doc?.querySelector?.('meta[name="board-visual-sandbox"]')?.content;
   if (isCanonicalSandboxPath(path)) return path;
   const base = String(basePath).trim().replace(/^\/+|\/+$/g, '');

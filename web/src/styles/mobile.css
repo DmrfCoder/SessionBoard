@@ -15,6 +15,7 @@
   /* Sidebar List View: native bar already shows online status (🟢 Tower), so hide redundant "connected" pill on mobile and keep Search / Settings / + New crisp on row 1 */
   .brand{display:flex;flex-wrap:wrap;align-items:center;gap:0 6px;padding:8px 14px 6px;background:var(--bg-surface)}
   .brand-row{display:contents}
+  #open-extension-panels{order:4;flex:0 0 auto;width:32px}
   .mark.brand-icon,.brand-row h1{display:none}
   .brand-title-wrap{order:1;flex:1;min-width:0;display:flex;align-items:center}
   .brand-title-wrap:has(.connection:not(.loading):not(.error)){display:none}

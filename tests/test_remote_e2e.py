@@ -169,6 +169,8 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/nodes/devbox/health', False),
         (f'/api/nodes/devbox/sessions/{SID}/messages', False),
         ('/api/concurrency/settings', False),
+        ('/api/extensions/panels', True),
+        ('/api/extensions/panels/example-panel/page', True),
         ('/api/schedules', True),
         ('/api/schedules/runs', True),
         (f'/api/schedules/{SCHED_ID_SAMPLE}', True),
@@ -246,6 +248,7 @@ _SERVER_ROUTE_SAMPLES = {
         ('/api/admin/update/apply', False),
         ('/api/concurrency/settings', False),
         ('/api/todo-sink/reconcile', False),
+        ('/api/extensions/panels/example-panel/rpc', True),
         ('/api/schedules', True),
         ('/api/schedules/preview', True),
         (f'/api/schedules/{SCHED_ID_SAMPLE}/delete', True),
@@ -356,6 +359,7 @@ def _sample_for_remote_route(route):
     # Replace prefixed schedule IDs before the shared 16-hex attempt pattern.
     sample = sample.replace(remote_routes.SCHED_ID, SCHED_ID_SAMPLE)
     sample = sample.replace(remote_routes.SRUN_ID, SRUN_ID_SAMPLE)
+    sample = sample.replace(remote_routes.EXT_ID, 'example-panel')
     sample = sample.replace(remote_routes.UUID, SID)
     sample = sample.replace(remote_routes.ATTEMPT_ID, ATTEMPT_HEX)
     sample = sample.replace(remote_routes.SHARE_ID, SHARE_ID_SAMPLE)

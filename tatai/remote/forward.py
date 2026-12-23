@@ -76,6 +76,8 @@ class ForwardTimeouts:
 
     def header_for(self, method, target):
         path = str(target or '').split('?', 1)[0]
+        if method == 'POST' and routes_module.PANEL_RPC_RE.fullmatch(path):
+            return max(self.header, self.slow_header, 120.0) if self.header >= 30.0 else self.slow_header
         if method == 'POST' and path == '/api/threads':
             return self.slow_header
         return self.header
