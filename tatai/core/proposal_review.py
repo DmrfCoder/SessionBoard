@@ -49,7 +49,7 @@ _SYSTEM_PROPOSAL_REQUEST = re.compile(
     r'第一性原理|闭环|(?:系统性?|架构|机制|流程)(?:级)?(?:改造|优化|重构|方案)|\bsystemic\b', re.I,
 )
 _MIN_UNTAGGED_DRAFT = 300
-_APP_TITLE = 'Tower 方案前提质检'
+_APP_TITLE = 'tower-proposal-review-probe'
 _APP_PREAMBLE = '仅审阅提供的提问、证据及草稿，按指定结构返回裁决。'
 
 

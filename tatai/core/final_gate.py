@@ -761,11 +761,22 @@ def _extract_json_object(text):
     return json.loads(cleaned[start:end + 1])
 
 
+def _normalize_app_probe_title(app_title):
+    """Ensure every hidden Antigravity probe carries a title matched by background-session filtering."""
+    import observed_sessions
+
+    candidate = str(app_title or '').strip()
+    if candidate and observed_sessions.is_ignored_background_session(title=candidate):
+        return candidate
+    return APP_GATE_TITLE
+
+
 def _app_gate_prompt(prompt, *, output_schema=None, app_title=APP_GATE_TITLE, app_preamble=''):
     schema_obj = OUTPUT_SCHEMA if output_schema is None else output_schema
     preamble = app_preamble or _DEFAULT_APP_PREAMBLE
+    safe_title = _normalize_app_probe_title(app_title)
     return (
-        f'<{app_title}>\n'
+        f'<{safe_title}>\n'
         f'{preamble}\n\n'
         f'{prompt}\n\n'
         '最终只输出一个符合以下 JSON Schema 的 JSON 对象，不要输出任何其他文字或代码块标记：\n'
@@ -795,17 +806,18 @@ def _evaluate_via_antigravity_app(
     import antigravity_sessions
 
     deadline = time.monotonic() + timeout
+    safe_title = _normalize_app_probe_title(app_title)
     result = run_direct_agentapi_job({
         'job_id': 'final_gate_' + uuid.uuid4().hex[:8],
         'kind': 'new_conversation',
         'prompt': _app_gate_prompt(
             prompt,
             output_schema=output_schema,
-            app_title=app_title,
+            app_title=safe_title,
             app_preamble=app_preamble,
         ),
         'model': target.get('model') or None,
-        'title': app_title,
+        'title': safe_title,
         'cwd': workspace,
     })
     conv = str(result.get('conversation_id') or '').strip().lower()
