@@ -100,16 +100,43 @@ async function syncHiddenSummary(){
   }
 }
 
-function kick(){
-  if(resumeQueued||boardUpdatesHidden())return;
-  if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.markEventDirty==='function')Tatai.approvals.markEventDirty();
-  if(typeof Tatai!=='undefined'&&Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
+const REMOTE_BACKGROUND_REFRESH_MS=1200;
+let kickFast=false;
+
+function remoteBackgroundDelay(epoch){
+  return typeof lastListRefreshEpoch!=='undefined'&&lastListRefreshEpoch===epoch
+    ?Math.max(0,lastListRefreshAt+REMOTE_BACKGROUND_REFRESH_MS-Date.now()):0
+}
+
+function scheduleBoardKick(backgroundOnly,{debounce=true}={}){
+  if(boardUpdatesHidden())return;
+  const remote=!!(Tatai.net?.isRelay||Tatai.computers?.isActiveRemote?.());
+  if(backgroundOnly&&kickTimer!==null)return;
   clearTimeout(kickTimer);
-  const remote=typeof Tatai!=='undefined'&&(Tatai.net?.isRelay||Tatai.computers?.isActiveRemote?.());
+  kickFast=!backgroundOnly;
+  const epoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const remaining=backgroundOnly&&remote?remoteBackgroundDelay(epoch):0;
+  const delay=remaining||(!debounce?0:remote?350:120);
   kickTimer=setTimeout(()=>{
     kickTimer=null;
-    if(!boardUpdatesHidden())refresh();
-  },remote?350:120)
+    const fast=kickFast;
+    kickFast=false;
+    if(!boardUpdatesHidden()&&(typeof isCurrentComputerEpoch!=='function'||isCurrentComputerEpoch(epoch))){
+      refresh({backgroundOnly:!fast})
+    }
+  },delay)
+}
+
+function kick({changedSids=null}={}){
+  if(resumeQueued||boardUpdatesHidden())return;
+  const remote=!!(Tatai.net?.isRelay||Tatai.computers?.isActiveRemote?.());
+  const backgroundOnly=remote&&Array.isArray(changedSids)&&typeof selected!=='undefined'&&!!selected
+    &&!changedSids.includes(selected);
+  if(!backgroundOnly){
+    Tatai.approvals?.markEventDirty?.();
+    if(Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.()
+  }
+  scheduleBoardKick(backgroundOnly)
 }
 
 let lastEventAt=0,resumeQueued=null;
@@ -143,7 +170,7 @@ function onActiveComputerEvent(evt){
   }
   if(previous!==undefined ? previous===token : evt.initial)return;
   if(boardUpdatesHidden())queueHiddenSummary();
-  else kick();
+  else kick({changedSids:evt.source==='sse'?evt.changedSids??null:null});
 }
 
 function connectEvents(){
@@ -173,7 +200,7 @@ function connectEvents(){
   const stale=src=>src!==eventSource||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch));
   try{
     eventSource?.close();
-    let last=null;
+    let last=null,pendingDelta=null,recovering=false;
     lastEventAt=Date.now();
     const source=eventSource=Tatai.net.events('/api/events');
     const markLive=()=>{
@@ -186,18 +213,34 @@ function connectEvents(){
     };
     source.onopen=()=>{if(!stale(source))markLive()};
     source.addEventListener?.('ping',()=>{if(!stale(source))markLive()});
+    if(!guest)source.addEventListener?.('delta',e=>{
+      if(stale(source))return;
+      pendingDelta=null;
+      try{pendingDelta=JSON.parse(e.data)}catch(e){}
+    });
     source.onmessage=e=>{
       if(stale(source))return;
       markLive();
-      const changed=last!==null&&e.data!==last;
+      const changed=last!==null&&(e.data!==last||recovering);
+      const dot=e.data.lastIndexOf('.');
+      const suffix=e.data.slice(dot+1);
+      const seq=dot>=0&&/^\d+$/.test(suffix)?Number(suffix):NaN;
+      const changedSids=!recovering&&Number.isSafeInteger(seq)&&pendingDelta?.seq===seq
+        &&Array.isArray(pendingDelta.sids)&&pendingDelta.sids.every(sid=>typeof sid==='string'&&sid)
+        ?pendingDelta.sids:null;
+      pendingDelta=null;
+      recovering=false;
       last=e.data;
       if(changed){
         if(boardUpdatesHidden())queueHiddenSummary();
-        else kick()
+        else kick({changedSids})
       }
     };
     source.onerror=()=>{
-      if(stale(source)||!liveEvents||streamErrorTimer!==null)return;
+      if(stale(source))return;
+      pendingDelta=null;
+      recovering=!guest&&last!==null;
+      if(!liveEvents||streamErrorTimer!==null)return;
       streamErrorTimer=setTimeout(()=>{
         streamErrorTimer=null;
         if(stale(source))return;

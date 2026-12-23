@@ -190,6 +190,8 @@ class BaseHandler(BaseHTTPRequestHandler):
         share_session = (principal.share_session_id if principal.kind == 'share_guest' else None)
         share_sig = (_share_guest_event_signature(board, principal.share_id, share_session)
                      if share_session else None)
+        changes_since = (getattr(board, 'event_changes_since', None)
+                         if principal.kind != 'share_guest' else None)
         include_peers = local and hasattr(board, 'peer_event_seq')
         viewer_id = None
         viewer_visible = True
@@ -250,13 +252,18 @@ class BaseHandler(BaseHTTPRequestHandler):
                 if viewer_id is not None and _viewer_socket_closed(getattr(self, 'connection', None)):
                     break
                 if current != seen:
-                    seen = current
+                    prev_seen, seen = seen, current
                     changed = True
                     if share_session:
                         next_sig = _share_guest_event_signature(board, principal.share_id, share_session)
                         changed = next_sig != share_sig
                         share_sig = next_sig
                     if changed:
+                        if changes_since is not None:
+                            scope, sids = changes_since(prev_seen, seen)
+                            if scope == 'sids' and sids:
+                                delta = json.dumps({'seq': seen, 'sids': sids}, separators=(',', ':'))
+                                self.wfile.write(f'event: delta\ndata: {delta}\n\n'.encode())
                         self.wfile.write(('data: %s.%s\n\n' % (board.booted_at, seen)).encode())
                         next_ping = time.monotonic() + ping
                 write_peers(peers)

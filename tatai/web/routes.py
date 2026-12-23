@@ -77,7 +77,8 @@ from tatai.web.handlers.capability_sync import CAPABILITY_GET_ROUTES, CAPABILITY
 from tatai.web.handlers.schedules import ScheduleHandlers
 from tatai.web.handlers.sessions import (
     apply_topic_fields, build_recent_topics, load_custom_titles, load_session_topics,
-    can_sync_private_ui_preferences, load_ui_preferences, normalize_topic_field, save_ui_preferences, set_custom_session_title,
+    UI_PREFERENCES_FILENAME, _file_persist_lock, _peer_file_stamp, can_sync_private_ui_preferences,
+    load_ui_preferences as _load_ui_preferences, normalize_topic_field, save_ui_preferences, set_custom_session_title,
 )
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 from tatai.web.limits import MAX_PROMPT_BODY
@@ -1421,7 +1422,6 @@ def get_sessions(self, path, match):
     server = self.server
     use_fast_send = (getattr(self, 'headers', None) is not None and 'send_json' not in vars(self)
                      and getattr(type(self), 'send_json', None) is BaseHandler.send_json)
-    backfill_claude_effort(server)
     principal = self.current_principal()
     is_local = self.from_local_browser()
     include_questions = principal.authenticated and principal.kind != 'share_guest'
@@ -1649,6 +1649,23 @@ def get_session_search(self, path, match):
     self.handle_session_search()
 
 
+def load_ui_preferences(board, *, include_known_computers=True):
+    prefs_path = paths.DATA_DIR / UI_PREFERENCES_FILENAME
+    with _file_persist_lock(board):
+        try:
+            signature = _peer_file_stamp(prefs_path)
+        except OSError:
+            signature = None
+        with board.lock:
+            previous = getattr(board, '_ui_preferences_file_signature', None)
+            if previous != (prefs_path, signature) and getattr(board, '_ui_preferences_path', None) == prefs_path:
+                board.ui_preferences = None
+        result = _load_ui_preferences(board, include_known_computers=include_known_computers)
+        with board.lock:
+            board._ui_preferences_file_signature = (prefs_path, signature)
+        return result
+
+
 def get_ui_preferences(self, path, match):
     self.send_json(200, load_ui_preferences(self.server, include_known_computers=can_sync_private_ui_preferences(self)))
 
@@ -1670,6 +1687,7 @@ def post_ui_preferences(self, path, match):
         self.send_json(403, {'error': 'forbidden'})
         return
     try:
+        load_ui_preferences(self.server, include_known_computers=False)
         fields = ('computer_order', 'computer_order_updated_at', 'known_computers', 'quick_links')
         updated = save_ui_preferences(self.server, **{key: payload[key] for key in fields if key in payload})
     except ValueError as exc:
@@ -2233,9 +2251,10 @@ def get_followup(self, path, match):
     if not known:
         self.send_json(404, {'error': 'task not observed'})
         return
+    queued = public.get('queued_messages') if isinstance(public, dict) else None
     self.send_json(200, {
         'followup': public,
-        'queued_messages': self._public_queued_messages(sid),
+        'queued_messages': queued if queued is not None else self._public_queued_messages(sid),
         'outbox': outbox,
     })
 
@@ -2432,8 +2451,38 @@ def _session_question_sources(self, session_id):
     return sids, sources
 
 
-def _session_questions(self, session_id):
-    sids, sources = _session_question_sources(self, session_id)
+def _send_cached_claude_questions(handler, session_id, source):
+    from tatai.web.handler import BaseHandler
+
+    if (getattr(type(handler), 'send_json', None) is not BaseHandler.send_json
+            or 'send_json' in vars(handler) or not hasattr(handler, 'headers')):
+        return False
+    task, _, _ = source
+    if task.get('provider') != 'claude':
+        return False
+    tickets = _pending_wait_questions(_board_state(handler.server).get('claude_waits'), session_id)
+    # last_poll changes on every wait request and is not exposed in a question card.
+    stamp = tuple((ticket['id'], deepcopy(ticket['detail'])) for ticket in tickets)
+    cache = vars(handler.server).setdefault('_claude_question_responses', OrderedDict())
+    lock = vars(handler.server).setdefault('_claude_question_response_lock', threading.Lock())
+    with lock:
+        cached = cache.get(session_id)
+        if cached is not None and cached[0] == stamp:
+            encoded, etag = cached[1:]
+        else:
+            payload = {'connected': True, 'pending': [claude_queue.question_group(ticket) for ticket in tickets]}
+            encoded = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            etag = f'"{sha256(encoded).hexdigest()[:24]}"'
+            cache[session_id] = (stamp, encoded, etag)
+            cache.move_to_end(session_id)
+            if len(cache) > 128:
+                cache.popitem(last=False)
+    _send_encoded_json_bytes(handler, encoded, etag)
+    return True
+
+
+def _session_questions(self, session_id, *, snapshot=None):
+    sids, sources = snapshot if snapshot is not None else _session_question_sources(self, session_id)
     if not sids:
         if _integrator_row_for_questions(self, session_id) is not None:
             return {'connected': True, 'pending': []}
@@ -2447,7 +2496,12 @@ def _session_questions(self, session_id):
 
 
 def get_questions(self, path, match):
-    data = _session_questions(self, match.group(1))
+    session_id = match.group(1)
+    snapshot = _session_question_sources(self, session_id)
+    sids, sources = snapshot
+    if len(sids) == 1 and sids[0] in sources and _send_cached_claude_questions(self, sids[0], sources[sids[0]]):
+        return
+    data = _session_questions(self, session_id, snapshot=snapshot)
     if data is None:
         self.send_json(404, {'error': 'task not observed'})
         return
@@ -3253,6 +3307,8 @@ def get_runtime_metrics(self, path, match):
             return fn(*args)
         except Exception:
             return {}
+    relay_service = getattr(self.server, 'relay_service', None)
+    relay = relay_service() if callable(relay_service) else None
     usage = resource.getrusage(resource.RUSAGE_SELF)
     self.send_json(200, dict(
         pid=os.getpid(), uptime_seconds=max(0, time.monotonic() - _RUNTIME_METRICS_STARTED),
@@ -3262,6 +3318,7 @@ def get_runtime_metrics(self, path, match):
         caches=dict(transcripts=transcript_cache_stats(self.server), teams=stats(teams, 'cache_stats'),
                     quota=stats(getattr(self.server, 'quota_usage', None), 'memory_stats'),
                     antigravity=stats(antigravity_sessions, 'cache_stats')),
+        relay_forward=stats(relay, 'forward_metrics'),
         sqlite_pool=pool_stats(), codex_bridges=stats(app_server_bridge, 'bridge_runtime_stats'),
         aiden_gateway=stats(app_server_bridge, 'aiden_gateway_runtime_status'),
         concurrency_lanes=stats(concurrency, 'concurrency_runtime_stats'),

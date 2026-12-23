@@ -330,6 +330,8 @@ export function createComputerPool({
     try { source = transport.events('/api/events'); } catch { return; }
     if (!source) return;
     entry.eventSource = source;
+    let pendingDelta = null;
+    let recovering = entry.eventToken !== undefined;
     const markLive = () => {
       if (entry.eventSource !== source) return;
       clearEventError(entry);
@@ -338,16 +340,35 @@ export function createComputerPool({
     };
     source.onopen = markLive;
     source.addEventListener?.('ping', markLive);
+    source.addEventListener?.('delta', (event) => {
+      if (entry.eventSource !== source) return;
+      pendingDelta = null;
+      try { pendingDelta = JSON.parse(event.data); } catch {}
+    });
     source.onmessage = (event) => {
       if (entry.eventSource !== source) return;
       markLive();
-      if (event.data === entry.eventToken) return;
+      const dot = event.data.lastIndexOf('.');
+      const suffix = event.data.slice(dot + 1);
+      const seq = dot >= 0 && /^\d+$/.test(suffix) ? Number(suffix) : NaN;
+      const changedSids = !recovering && Number.isSafeInteger(seq) && pendingDelta?.seq === seq
+        && Array.isArray(pendingDelta.sids) && pendingDelta.sids.every(sid => typeof sid === 'string' && sid)
+        ? pendingDelta.sids : null;
+      pendingDelta = null;
+      const unchanged = event.data === entry.eventToken;
+      const resumed = recovering;
+      recovering = false;
+      if (unchanged && !resumed) return;
       const initial = entry.eventToken === undefined;
       entry.eventToken = event.data;
-      dispatchEvent({id: entry.id, token: event.data, source: 'sse', connected: true, initial});
+      dispatchEvent({id: entry.id, token: event.data, source: unchanged ? 'resume' : 'sse',
+        connected: true, initial, changedSids});
     };
     source.onerror = () => {
-      if (entry.eventSource !== source || entry.eventErrorTimer != null) return;
+      if (entry.eventSource !== source) return;
+      pendingDelta = null;
+      recovering = entry.eventToken !== undefined;
+      if (entry.eventErrorTimer != null) return;
       entry.eventErrorTimer = setEventTimer(() => {
         entry.eventErrorTimer = null;
         setEventsLive(entry, false);

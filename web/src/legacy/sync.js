@@ -309,6 +309,8 @@ const RECENT_HISTORY_PREFETCH_LIMIT=24;
 const REMOTE_PREFETCH_LIMIT=4;
 const REMOTE_OTHER_PREFETCH_LIMIT=2;
 const REMOTE_PREFETCH_CONCURRENCY=1;
+const REMOTE_RUNNING_PREFETCH_COOLDOWN_MS=9000;
+const remoteRunningPrefetchedAt=new Map();
 const LOCAL_PREFETCH_CONCURRENCY=3;
 let prefetchEpoch=null,prefetchAgain=false;
 
@@ -466,7 +468,7 @@ function hasFreshPrefetch(task,cached){
 }
 
 function prefetchPriority(task,completed=pendingCompletedPrefetches(),scope=activeConversationCacheScope()){
-  if(isPriorityCompletedPrefetch(task,completed))return 0;
+  if(task.unread||isPriorityCompletedPrefetch(task,completed))return 0;
   if(messageCache.openedAt?.(task.session_id,scope)||isActiveConversation(task))return 1;
   return 2
 }
@@ -489,6 +491,9 @@ async function prefetchConversations(completedIds=[]){
     const canContinue=()=>epoch===prefetchComputerEpoch()&&document.visibilityState!=='hidden';
     const canRequest=()=>canContinue()&&!foregroundMessagesBusy();
     const remote=isRemoteBoardTransport();
+    const cutoff=Date.now()-REMOTE_RUNNING_PREFETCH_COOLDOWN_MS;
+    for(const [key,at] of remoteRunningPrefetchedAt)if(at<=cutoff)remoteRunningPrefetchedAt.delete(key);
+    const running=task=>task.status==='running'||task.status==='launching'||task.team?.status==='running';
     const concurrency=remote?REMOTE_PREFETCH_CONCURRENCY:LOCAL_PREFETCH_CONCURRENCY;
     let remaining=remote?REMOTE_PREFETCH_LIMIT:CONVERSATION_PREFETCH_LIMIT;
     let remoteOther=REMOTE_OTHER_PREFETCH_LIMIT;
@@ -509,6 +514,8 @@ async function prefetchConversations(completedIds=[]){
         if(hasFreshPrefetch(task,cached))completed.delete(task.session_id);
         const priority=prefetchPriority(task,completed);
         if(remote&&priority!==0&&!canPrefetchRemoteDelta(task,cached))continue;
+        if(remote&&priority===1&&running(task)&&cached&&
+          remoteRunningPrefetchedAt.has(prefetchSessionKey(task.session_id)))continue;
         if(priority!==2||task.status==='completed')byPriority[priority].push(task);
       }
       for(const id of completed)if(!available.has(id))completed.delete(id);
@@ -540,9 +547,13 @@ async function prefetchConversations(completedIds=[]){
             const task=tasks.find(t=>t.session_id===candidate.session_id);
             if(task?.content_stamp===candidate.content_stamp&&task.session_id!==selected&&!task.board_archived
               &&!hasFreshPrefetch(task,messageCache.peek?.(task.session_id))){
-              await prefetchSession(task,{
+              const key=prefetchSessionKey(task.session_id);
+              const result=await prefetchSession(task,{
                 scheduled:true,incrementalOnly:remote&&(priority!==0||!task.unread),canRequest,claimRequest,
               });
+              if(result&&remote&&running(task)&&canContinue()&&task.session_id!==selected){
+                remoteRunningPrefetchedAt.set(key,Date.now())
+              }
             }
           }
         }

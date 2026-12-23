@@ -10,7 +10,7 @@ import hashlib
 import heapq
 import os
 import sqlite3
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 import time
 from types import SimpleNamespace
 
@@ -25,7 +25,7 @@ from tatai.core.permissions import PermissionSettings
 from tatai.core.transcript_cache import transcript_file_stamp, transcript_metrics_version
 from tatai.hosts.antigravity.state import antigravity_sidecar, antigravity_waits, get_antigravity_transport_mode
 from tatai.hosts.antigravity.state import get_team_aiden_gemini_enabled
-from tatai.hosts.claude.state import claude_waits
+from tatai.hosts.claude.state import backfill_claude_effort, claude_waits
 from tatai.storage import db, db_path, wal_keeper
 
 
@@ -352,6 +352,8 @@ _ACTIVE_FOLLOWUPS = frozenset({'starting', 'running', 'waiting_relay', 'waiting_
 class _SignatureCache:
     def __init__(self):
         self.signature = ''
+        self.global_signature = None
+        self.pending_delta = frozenset()
         self.rows = {}
         self.transcripts = {}
         self.host_stamps = {}
@@ -374,16 +376,25 @@ class _SignatureCache:
         self.dependencies = {}
 
     def replace_row(self, sid, row_digest=None):
-        previous = self.rows.pop(sid, None)
+        previous = self.rows.get(sid)
+        if previous == row_digest:
+            return False
+        self.rows.pop(sid, None)
         if previous is not None:
             self.rows_digest ^= previous
         if row_digest is not None:
             self.rows[sid] = row_digest
             self.rows_digest ^= row_digest
+        return True
 
 
 class _PrewarmSnapshot(dict):
-    """Ask the watcher for just the eligible hot rows, without copying cached history."""
+    """Collect hot transcript rows and the pending scope for the event watcher."""
+
+    def __init__(self, *, collect_transcripts=True):
+        super().__init__()
+        self.collect_transcripts = collect_transcripts
+        self.delta_sids = None
 
 
 def _changed_keys(previous, current):
@@ -535,13 +546,17 @@ def _cold_signature_sweep(board, cache):
 
 
 def _copy_signature_transcripts(cache, snapshot, *, tracked):
-    if isinstance(snapshot, _PrewarmSnapshot) and tracked:
-        snapshot.update((sid, cache.transcripts[sid]) for sid in cache.hot if sid in cache.transcripts)
+    if isinstance(snapshot, _PrewarmSnapshot):
+        if snapshot.collect_transcripts:
+            if tracked:
+                snapshot.update((sid, cache.transcripts[sid]) for sid in cache.hot if sid in cache.transcripts)
+            else:
+                snapshot.update(cache.transcripts)
     elif snapshot is not None:
         snapshot.update(cache.transcripts)
 
 
-def _board_signature_rows(board, cache, *, tracked):
+def _board_signature_rows(board, cache, *, tracked, changed_rows):
     from tatai.core import teams
     from tatai.core.board import _EVENT_SESSION_MAPS, _EventSessionMap, board_archived
     from tatai.core.followup_state import single_model_task_view
@@ -704,7 +719,8 @@ def _board_signature_rows(board, cache, *, tracked):
             cache.active.discard(sid)
             task = tasks.get(sid)
             if task is None:
-                cache.replace_row(sid)
+                if cache.replace_row(sid) and len(changed_rows) <= 32:
+                    changed_rows.add(sid)
                 cache.transcripts.pop(sid, None)
                 cache.hot_until.pop(sid, None)
                 cache.host_stamps.pop(sid, None)
@@ -744,9 +760,11 @@ def _board_signature_rows(board, cache, *, tracked):
                 bool(task.get('desktop_awaiting_question')), bool(task.get('needs_input')),
                 bool(task.get('awaiting_question')), task.get('awaiting'), bool(task.get('needs_approval')),
                 task.get('pending_approvals'),
-                task.get('updated_at'), stamp,
+                task.get('updated_at'), task.get('model'), task.get('effort'), stamp,
             )
-            cache.replace_row(sid, int.from_bytes(hashlib.sha1(_signature_bytes(row)).digest(), 'big'))
+            row_digest = int.from_bytes(hashlib.sha1(_signature_bytes(row)).digest(), 'big')
+            if cache.replace_row(sid, row_digest) and len(changed_rows) <= 32:
+                changed_rows.add(sid)
             if visible:
                 _, view = single_model_task_view(session_view, task, single_targets=single_targets)
                 if conflict:
@@ -764,7 +782,13 @@ def _board_signature_rows(board, cache, *, tracked):
         cache.session_map = session_map
         cache.inputs = inputs
 
-    return cache, outbox_stamps, (dirty, touched) if off_lock else None
+    precise = not clear_host_stamps
+    if tracked and precise:
+        if len(dirty) > 32:
+            precise = False
+        else:
+            changed_rows.update(dirty)
+    return cache, outbox_stamps, (dirty, touched) if off_lock else None, precise
 
 
 def board_signature(board, *, transcript_snapshot=None):
@@ -781,8 +805,19 @@ def board_signature(board, *, transcript_snapshot=None):
             _copy_signature_transcripts(cache, transcript_snapshot, tracked=tracked)
             return cache.signature
         try:
+            waits = [claude_waits(board).signature(), antigravity_waits(board).signature()]
+            agy_sig = (get_antigravity_transport_mode(), antigravity_sidecar(board).is_connected(), get_team_aiden_gemini_enabled())
+            approvals = getattr(board, 'approvals', None)
+            approvals_sig = getattr(approvals, '_seq', 0) if isinstance(approvals, ApprovalStore) else 0
+            perms = getattr(board, 'permissions', None)
+            perms_sig = getattr(perms, 'revision', 0) if isinstance(perms, PermissionSettings) else 0
+            ui_prefs = getattr(board, 'ui_preferences', None)
+            ui_prefs_sig = int(ui_prefs.get('computer_order_updated_at') or 0) if isinstance(ui_prefs, dict) else 0
             previous = cache
-            cache, outbox_stamps, consumed = _board_signature_rows(board, cache, tracked=tracked)
+            changed_rows = set()
+            cache, outbox_stamps, consumed, precise = _board_signature_rows(
+                board, cache, tracked=tracked, changed_rows=changed_rows,
+            )
             if consumed is not None:
                 # Hooks keep recording changes during the scan. Apply pending hot
                 # rows before publishing the sweep if the snapshot is still valid.
@@ -799,28 +834,38 @@ def board_signature(board, *, transcript_snapshot=None):
                     _copy_signature_transcripts(previous, transcript_snapshot, tracked=tracked)
                     return previous.signature
                 if refresh:
-                    cache, outbox_stamps, _ = _board_signature_rows(board, cache, tracked=tracked)
+                    cache, outbox_stamps, _, refresh_precise = _board_signature_rows(
+                        board, cache, tracked=tracked, changed_rows=changed_rows,
+                    )
+                    precise &= refresh_precise
         except Exception:
             if tracked:
                 board.mark_event_dirty()
             raise
-        waits = [claude_waits(board).signature(), antigravity_waits(board).signature()]
         outbox_sig = tuple(sorted(outbox_stamps.items()))
-        agy_sig = (get_antigravity_transport_mode(), antigravity_sidecar(board).is_connected(), get_team_aiden_gemini_enabled())
-        approvals = getattr(board, 'approvals', None)
-        approvals_sig = getattr(approvals, '_seq', 0) if isinstance(approvals, ApprovalStore) else 0
-        perms = getattr(board, 'permissions', None)
-        perms_sig = getattr(perms, 'revision', 0) if isinstance(perms, PermissionSettings) else 0
-        ui_prefs = getattr(board, 'ui_preferences', None)
-        ui_prefs_sig = int(ui_prefs.get('computer_order_updated_at') or 0) if isinstance(ui_prefs, dict) else 0
         # Each digest includes its session ID. XOR permits replacing one row in constant
         # time while keeping the aggregate independent of insertion and discovery order.
-        trailer = (len(cache.rows), waits, outbox_sig, agy_sig, approvals_sig, perms_sig, ui_prefs_sig)
-        cache.signature = hashlib.sha1(
+        global_signature = (waits, outbox_sig, agy_sig, approvals_sig, perms_sig, ui_prefs_sig)
+        trailer = (len(cache.rows), *global_signature)
+        signature = hashlib.sha1(
             cache.rows_digest.to_bytes(20, 'big') + _signature_bytes(trailer),
         ).hexdigest()[:16]
         if tracked:
+            # HTTP callers can advance the signature cache between watcher passes.
+            # Keep their changes until the watcher consumes the accumulated scope.
+            if signature != cache.signature:
+                if (precise and changed_rows and cache.pending_delta is not None
+                        and global_signature == cache.global_signature):
+                    delta = cache.pending_delta | changed_rows
+                    cache.pending_delta = delta if len(delta) <= 32 else None
+                else:
+                    cache.pending_delta = None
+            cache.global_signature = global_signature
             board._signature_cache = cache
+            if isinstance(transcript_snapshot, _PrewarmSnapshot):
+                transcript_snapshot.delta_sids = cache.pending_delta
+                cache.pending_delta = frozenset()
+        cache.signature = signature
         _copy_signature_transcripts(cache, transcript_snapshot, tracked=tracked)
         return cache.signature
 
@@ -873,11 +918,49 @@ def detect_prewarm_candidates(previous, current, initial_limit=6, *, max_per_tic
             heapq.nlargest(limit, candidates, key=lambda sid: current[sid][2]))
 
 
+class _ClaudeEffortBackfill:
+    """Run one bounded batch off the watcher thread, and skip stable empty scans."""
+
+    def __init__(self):
+        self.in_flight = Event()
+        self.checked_sessions = None
+        self.checked_revision = None
+
+    def start(self, board):
+        if self.in_flight.is_set():
+            return
+        sessions = board.sessions
+        revision_fn = getattr(sessions, 'mutation_revision', None)
+        revision = revision_fn() if callable(revision_fn) else None
+        if revision is not None and sessions is self.checked_sessions and revision == self.checked_revision:
+            return
+
+        def run():
+            try:
+                before = len(getattr(board, 'effort_probed', ()))
+                backfill_claude_effort(board, limit=4)
+                if len(getattr(board, 'effort_probed', ())) - before < 4:
+                    self.checked_sessions = sessions
+                    self.checked_revision = revision
+            except Exception:
+                pass
+            finally:
+                self.in_flight.clear()
+
+        self.in_flight.set()
+        try:
+            Thread(target=run, name='tatai-claude-effort-backfill', daemon=True).start()
+        except RuntimeError:
+            self.in_flight.clear()
+
+
 def watch_board_events(board, interval=EVENT_INTERVAL, rounds=None):
     """One event-driven watcher for browser streams, with a timeout for native file changes."""
     last = None
     last_spool = None
     last_wal_check = None
+    backfill = _ClaudeEffortBackfill() if rounds is None else None
+    last_backfill = time.monotonic() if backfill is not None else None
     previous = None
     wake = vars(board).get('event_wake')
     tracked = wake is not None
@@ -915,10 +998,28 @@ def watch_board_events(board, interval=EVENT_INTERVAL, rounds=None):
                     wal_keeper.maybe_truncate_wal(db_path(store.data_dir))
                 except Exception:
                     pass
+        if backfill is not None and now_mono - last_backfill >= 30.0:
+            last_backfill = now_mono
+            try:
+                backfill.start(board)
+            except Exception:
+                pass
+        snapshot = _PrewarmSnapshot(collect_transcripts=prewarm)
         try:
-            snapshot = _PrewarmSnapshot() if prewarm else None
             signature = board_signature(board, transcript_snapshot=snapshot)
-            if prewarm:
+        except Exception:
+            signature = last
+        if signature != last:
+            bump = getattr(board, 'bump_event_seq', None)
+            if callable(bump):
+                bump(sids=snapshot.delta_sids if last is not None else None, wake_watcher=False)
+            else:
+                with board.events:
+                    board.event_seq += 1
+                    board.events.notify_all()
+            last = signature
+        if prewarm:
+            try:
                 # Keep deferred/failed candidates dirty; only successful queueing
                 # acknowledges their stamp. Bound the initial cold-start cohort.
                 candidates = detect_prewarm_candidates(
@@ -935,13 +1036,8 @@ def watch_board_events(board, interval=EVENT_INTERVAL, rounds=None):
                     else:
                         updated.pop(sid, None)
                 previous = updated
-        except Exception:
-            signature = last
-        if signature != last:
-            with board.events:
-                board.event_seq += 1
-                board.events.notify_all()
-            last = signature
+            except Exception:
+                pass
         if rounds is not None:
             rounds -= 1
             if rounds == 0:

@@ -182,11 +182,11 @@ test('same-sequence SSE recovery inside the grace window never starts fallback p
   assert.equal(f.scope.liveEvents, true);
   assert.equal(f.hasTimer(5000), false);
   assert.equal(f.hasTimer(60000), true);
-  assert.deepEqual(f.requests, []);
+  assert.deepEqual(f.requests, ['/api/sessions?include_archived=0']);
 
   stream.message('2');
   await f.advance(120);
-  assert.deepEqual(f.requests, ['/api/sessions?include_archived=0']);
+  assert.deepEqual(f.requests, ['/api/sessions?include_archived=0', '/api/sessions']);
 
   stream.onerror();
   await f.advance(4999);
@@ -195,7 +195,7 @@ test('same-sequence SSE recovery inside the grace window never starts fallback p
   assert.equal(f.scope.liveEvents, false);
   assert.equal(f.hasTimer(3000), true);
   await f.advance(3000);
-  assert.deepEqual(f.requests, ['/api/sessions?include_archived=0', '/api/sessions']);
+  assert.deepEqual(f.requests, ['/api/sessions?include_archived=0', '/api/sessions', '/api/sessions']);
 });
 
 test('idle sessions skip expired detail sync while questions, approvals and messages still react to changes', async () => {

@@ -1,12 +1,11 @@
 """Forwarding remote requests to the local service over HTTP (specification 11).
 
 Threading: the ``on_*`` methods and everything they touch on the AgentConnector run on the connector thread (the
-relay link's event loop). Each accepted request gets its own worker thread that does the blocking HTTP exchange
-with the local service using ``http.client``; the worker never touches the connector directly, it hands small
-closures to ``post()``, which runs them on the connector thread in order. So per stream: RESPONSE before DATA,
+relay link's event loop). A request uses a dedicated thread for a blocking HTTP exchange with the local service using ``http.client``, or a shared pool worker for finite in-process requests. Workers
+hand small closures to ``post()``, which runs them on the connector thread in order: RESPONSE before DATA,
 DATA in order, END_STREAM last.
 
-Flow control, both directions, without buffering whole bodies:
+Flow control on the streaming transport:
 
 - request body (upload): DATA chunks from the device go into the exchange's queue; the worker writes each to the
   local socket and only then posts ``ack()``, which returns window credit to the device. At most one stream window
@@ -26,6 +25,7 @@ Logs omit paths, queries and content. Request summaries use method, status, byte
 response encoding, completion state and a device tag.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import logging
@@ -46,6 +46,8 @@ from .wire import b64url_encode
 LOG = logging.getLogger('tatai.remote.forward')
 
 LOW_WATER = 64 * 1024
+_MAX_INPROCESS_REQUEST = 2 * 1024 * 1024
+_PENDING_PER_WORKER = 8
 _SLOW_REQUEST_MS = 1000
 _LARGE_RESPONSE_BYTES = 256 * 1024
 _ENCODING_TOKEN = r'(?:gzip|identity)(?: *; *q=(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?))?'
@@ -54,7 +56,7 @@ WRITE_METHODS = ('POST', 'PUT')
 
 _ERROR_TEXT = {
     400: '请求参数不允许远程使用', 403: '该操作不允许远程使用', 413: '请求体过大', 415: '请求体类型不支持',
-    502: '本机服务不可用', 504: '本机服务响应超时',
+    502: '本机服务不可用', 503: '远程请求繁忙', 504: '本机服务响应超时',
 }
 
 
@@ -163,7 +165,8 @@ def response_headers(message, event_stream, version=1):
 class _Exchange:
     __slots__ = ('key', 'conn_id', 'stream_id', 'device_id', 'share_scope', 'method', 'target', 'headers', 'body_length',
                  'body', 'queued', 'max_queued', 'writable', 'aborted', 'sock', 'lock', 'status', 'bytes_in',
-                 'bytes_out', 'event_stream', 'started', 'version', 'content_encoding', 'response_ended', 'abort_reason')
+                 'bytes_out', 'event_stream', 'started', 'version', 'content_encoding', 'response_ended', 'abort_reason',
+                 'header_deadline', 'body_posted')
 
     def __init__(self, event):
         self.key = (event.conn_id, event.stream_id)
@@ -193,6 +196,8 @@ class _Exchange:
         self.content_encoding = 'identity'
         self.response_ended = False  # END_STREAM accepted by the connector, on the connector thread
         self.started = time.monotonic()
+        self.header_deadline = None
+        self.body_posted = False
 
     def mark_abort(self, reason):
         with self.lock:
@@ -230,7 +235,8 @@ class LocalForwarder:
     """
 
     def __init__(self, connector, post, capabilities, local_host, local_port, token, legacy_headers=True,
-                 timeouts=None, routes=routes_module.ROUTES, on_activity=None, on_share_activity=None):
+                 timeouts=None, routes=routes_module.ROUTES, on_activity=None, on_share_activity=None,
+                 local_server=None, worker_pool_size=12):
         if not token:
             raise ValueError('connector token required')
         self._connector = connector
@@ -245,6 +251,16 @@ class LocalForwarder:
         self._on_activity = on_activity
         self._on_share_activity = on_share_activity
         self._exchanges = {}
+        self._local_server = local_server
+        self._pool_workers = worker_pool_size if local_server is not None else 0
+        self._executor = None
+        self._pool_slots = None
+        if local_server is not None:
+            self._executor = ThreadPoolExecutor(max_workers=worker_pool_size, thread_name_prefix='tatai-relay-pool')
+            self._pool_slots = threading.BoundedSemaphore(worker_pool_size * _PENDING_PER_WORKER)
+        self._closed = False
+        self._metrics_lock = threading.Lock()
+        self._metrics = {'in_process': 0, 'loopback': 0, 'routes': {}}
         self.completed = 0
         self.refused = 0
         self.max_queued = 0        # largest request-body backlog seen on any exchange (tests: proves streaming)
@@ -256,9 +272,27 @@ class LocalForwarder:
     def active(self):
         return len(self._exchanges)
 
+    def route_metrics(self):
+        with self._metrics_lock:
+            return {
+                'in_process': self._metrics['in_process'],
+                'loopback': self._metrics['loopback'],
+                'pool_workers': self._pool_workers,
+                'routes': {route: dict(counters) for route, counters in self._metrics['routes'].items()},
+            }
+
+    def _can_dispatch_inprocess(self, exchange):
+        path = exchange.target.partition('?')[0]
+        return (self._local_server is not None
+                and not path.endswith(('/api/events', '/uploads', '/file-raw'))
+                and _route_kind(path) not in {'session_upload', 'session_file_raw'}
+                and exchange.body_length <= _MAX_INPROCESS_REQUEST)
+
     # ----- connector thread -----------------------------------------------------------------------------------
 
     def on_request(self, event):
+        if self._closed:
+            return
         method = method_name(event.method)
         share_scope = getattr(event, 'share_scope', None)
         if share_scope is not None:
@@ -284,8 +318,23 @@ class LocalForwarder:
         set_priority = getattr(self._connector(), 'set_stream_priority', None)
         if callable(set_priority):
             set_priority(event.conn_id, event.stream_id, _stream_priority(method, event.path))
-        thread = threading.Thread(target=self._work, args=(exchange,), name='tatai-relay-forward', daemon=True)
-        thread.start()
+        if self._can_dispatch_inprocess(exchange):
+            if not self._pool_slots.acquire(blocking=False):
+                exchange.status = 503
+                exchange.mark_abort('pool_full')
+                exchange.response_ended = self._reply_error(exchange.conn_id, exchange.stream_id, 503)
+                self._posted_finish(exchange)
+                return
+            if not exchange.body_length:
+                exchange.header_deadline = exchange.started + self.timeouts.header_for(method, exchange.target)
+            with self._metrics_lock:
+                self._metrics['in_process'] += 1
+            self._executor.submit(self._work_inprocess, exchange)
+        else:
+            with self._metrics_lock:
+                self._metrics['loopback'] += 1
+            thread = threading.Thread(target=self._work, args=(exchange,), name='tatai-relay-forward', daemon=True)
+            thread.start()
 
     def on_data(self, event):
         exchange = self._exchanges.get((event.conn_id, event.stream_id))
@@ -314,11 +363,27 @@ class LocalForwarder:
             exchange.abort('shutdown')
         self._exchanges = {}
 
+    def shutdown(self):
+        """Stop admission and abort exchanges. Identity resets only use abort_all()."""
+        if self._closed:
+            return
+        self._closed = True
+        self.abort_all()
+        if self._executor is not None:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+
     def update_backpressure(self):
         connector = self._connector()
+        now = time.monotonic()
         for exchange in self._exchanges.values():
-            if not exchange.writable.is_set() and connector.pending_bytes(exchange.conn_id, exchange.stream_id) \
-                    < LOW_WATER:
+            if (exchange.header_deadline is not None and now >= exchange.header_deadline
+                    and not exchange.aborted.is_set()):
+                exchange.header_deadline = None
+                exchange.status = 504
+                exchange.response_ended = self._reply_error(exchange.conn_id, exchange.stream_id, 504)
+                exchange.abort('header_timeout')
+            if (not exchange.body_posted and not exchange.writable.is_set()
+                    and connector.pending_bytes(exchange.conn_id, exchange.stream_id) < LOW_WATER):
                 exchange.writable.set()
 
     def _ack(self, conn_id, stream_id, size):
@@ -352,6 +417,8 @@ class LocalForwarder:
         def run():
             if not self._live(exchange):
                 return
+            exchange.header_deadline = None
+            exchange.status = status
             try:
                 sent = self._connector().respond(exchange.conn_id, exchange.stream_id, status, headers, end_stream)
                 if sent is False:
@@ -365,13 +432,17 @@ class LocalForwarder:
     def _posted_error(self, exchange, status):
         def run():
             if self._live(exchange):
+                exchange.header_deadline = None
+                exchange.status = status
                 exchange.response_ended = self._reply_error(exchange.conn_id, exchange.stream_id, status)
         self._post(run)
 
     def _posted_body(self, exchange, data, end_stream):
+        exchange.body_posted = True
         exchange.writable.clear()
 
         def run():
+            exchange.body_posted = False
             if not self._live(exchange):
                 return
             connector = self._connector()
@@ -394,6 +465,7 @@ class LocalForwarder:
         exchange.mark_abort(reason)
         def run():
             if self._live(exchange):
+                exchange.header_deadline = None
                 self._connector().cancel_stream(exchange.conn_id, exchange.stream_id, code)
         self._post(run)
 
@@ -412,6 +484,14 @@ class LocalForwarder:
             device = device_tag(exchange.device_id, exchange.share_scope)
             aborted = not exchange.response_ended
             route = _route_kind(exchange.target)
+            with self._metrics_lock:
+                counters = self._metrics['routes'].setdefault(
+                    route, {'count': 0, 'total_ms': 0, 'max_ms': 0, 'errors': 0},
+                )
+                counters['count'] += 1
+                counters['total_ms'] += elapsed_ms
+                counters['max_ms'] = max(counters['max_ms'], elapsed_ms)
+                counters['errors'] += int(aborted or (exchange.status or 0) >= 400)
             context = (route, exchange.conn_id, exchange.stream_id, exchange.abort_reason)
             LOG.info('remote request: method=%s status=%s in=%d out=%d ms=%d device=%s '
                      'route=%s conn=%d stream=%d abort_reason=%s',
@@ -459,6 +539,85 @@ class LocalForwarder:
                         ('X-Tatai-Device-Id', b64url_encode(exchange.device_id)),
                         ('X-Tatai-Connector-Token', self._token)]
         return headers
+
+    def _work_inprocess(self, exchange):
+        from tatai.web.inprocess import DispatchCancelled, ResponseTooLarge, dispatch_inprocess
+
+        responded = False
+        try:
+            body = self._read_inprocess_body(exchange)
+            if exchange.aborted.is_set():
+                return
+            headers = self._request_headers(exchange)
+            deadline = exchange.header_deadline
+            if exchange.body_length:
+                deadline = time.monotonic() + self.timeouts.header_for(exchange.method, exchange.target)
+                exchange.header_deadline = deadline
+            if deadline is None or time.monotonic() >= deadline:
+                if not exchange.aborted.is_set():
+                    exchange.mark_abort('header_timeout')
+                    self._posted_error(exchange, 504)
+                return
+            response = dispatch_inprocess(
+                self._local_server, exchange.method, exchange.target, headers, body,
+                max_response_bytes=MAX_RESPONSE_BODY, cancelled=exchange.aborted.is_set,
+            )
+            if exchange.aborted.is_set():
+                return
+            if time.monotonic() >= deadline:
+                exchange.mark_abort('header_timeout')
+                self._posted_error(exchange, 504)
+                return
+            headers = response_headers(response.headers, False, exchange.version)
+            exchange.content_encoding = next((value for name, value in headers if name == 'content-encoding'), 'identity')
+            self._posted_respond(exchange, response.status, headers, not response.body)
+            responded = True
+            length = len(response.body)
+            for offset in range(0, length, MAX_DATA_CHUNK):
+                exchange.writable.wait()
+                if exchange.aborted.is_set():
+                    return
+                stop = min(offset + MAX_DATA_CHUNK, length)
+                exchange.bytes_out = stop
+                self._posted_body(exchange, response.body[offset:stop], stop == length)
+        except DispatchCancelled:
+            pass
+        except ResponseTooLarge:
+            if not exchange.aborted.is_set():
+                self._posted_cancel(exchange, ErrorCode.MESSAGE_TOO_LARGE, 'too_large')
+        except Exception:
+            if not exchange.aborted.is_set():
+                LOG.error('remote request failed: method=%s route=%s conn=%d stream=%d abort_reason=local_error',
+                          exchange.method, _route_kind(exchange.target), exchange.conn_id, exchange.stream_id)
+                if responded:
+                    self._posted_cancel(exchange, ErrorCode.INTERNAL_ERROR, 'local_error')
+                else:
+                    exchange.mark_abort('local_error')
+                    self._posted_error(exchange, 502)
+        finally:
+            self._pool_slots.release()
+            self._posted_finish(exchange)
+
+    def _read_inprocess_body(self, exchange):
+        from tatai.web.inprocess import DispatchCancelled
+
+        body = bytearray()
+        while len(body) < exchange.body_length and not exchange.aborted.is_set():
+            try:
+                chunk = exchange.body.get(timeout=self.timeouts.upload_idle)
+            except queue.Empty:
+                if not exchange.aborted.is_set():
+                    self._posted_cancel(exchange, ErrorCode.TIMEOUT, 'upload_timeout')
+                raise DispatchCancelled() from None
+            if chunk is None or exchange.aborted.is_set():
+                raise DispatchCancelled()
+            if len(body) + len(chunk) > exchange.body_length:
+                self._posted_cancel(exchange, ErrorCode.PROTOCOL_ERROR, 'invalid_body_length')
+                raise DispatchCancelled()
+            body.extend(chunk)
+            exchange.bytes_in += len(chunk)
+            self._posted_ack(exchange, len(chunk))
+        return bytes(body)
 
     def _work(self, exchange):
         connection = http.client.HTTPConnection(self.local_host, self.local_port, timeout=self.timeouts.connect)

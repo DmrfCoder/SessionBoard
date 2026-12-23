@@ -70,22 +70,31 @@ def claude_status(board):
 
 def backfill_claude_effort(board, limit=4):
     """Claude sessions missing a valid model or effort learn them from their transcript,
-    a few per request, once each, so the picker can show real values instead of "默认" or synthetic."""
-    probed = getattr(board, 'effort_probed', None)
-    if probed is None:
-        probed = board.effort_probed = set()
+    a few per background pass, once each, so the picker can show real values instead of "默认" or synthetic."""
+    if limit <= 0:
+        return
     with board.lock:
-        hints = dict(getattr(board, 'claude_transcripts', {}))
-        todo = [
-            (sid, task.get('native_session_id'))
-            for sid, task in board.sessions.items()
-            if task.get('provider') == 'claude'
-            and (not observed_sessions.clean_model_name(task.get('model')) or not task.get('effort'))
-            and sid not in probed
-        ][:limit]
+        probed = vars(board).setdefault('effort_probed', set())
+        sessions = board.sessions
+        revision_fn = getattr(sessions, 'mutation_revision', None)
+        revision = (id(sessions), revision_fn(), len(probed)) if callable(revision_fn) else None
+        if revision is not None and revision == getattr(board, '_effort_scan_revision', None):
+            return
+        todo = []
+        for sid, task in sessions.items():
+            if (sid not in probed and task.get('provider') == 'claude'
+                    and (not task.get('effort') or not observed_sessions.clean_model_name(task.get('model')))):
+                todo.append((sid, task.get('native_session_id')))
+                if len(todo) == limit:
+                    break
+        if not todo:
+            board._effort_scan_revision = revision
+            return
+        transcripts = getattr(board, 'claude_transcripts', {})
+        hints = {sid: transcripts.get(sid) for sid, _ in todo}
+        probed.update(sid for sid, _ in todo)
     changed = False
     for sid, orig_native in todo:
-        probed.add(sid)
         active_native = cli_continuations.active_native_id(sid, orig_native)
         path = claude_sessions.find_transcript(active_native, hints.get(sid)) if active_native else None
         stats = claude_sessions.turn_stats(path) if path else {}

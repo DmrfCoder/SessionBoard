@@ -242,7 +242,7 @@ test('polling respects both TTLs and refreshes only changed binding content', as
   await flush();
   assert.equal(chip.hidden, true);
   assert.equal(redraws(), 1); // The list refresh renders once; the unbound response adds no render.
-  tick(4999);
+  tick(29999);
   await scope.refreshArchiveBinding();
   assert.equal(calls.length, 1);
   tick(1);
@@ -252,7 +252,7 @@ test('polling respects both TTLs and refreshes only changed binding content', as
   calls[1].respond(bound());
   await firstBinding;
   const [link] = chip.children;
-  tick(14999);
+  tick(59999);
   await scope.refreshArchiveBinding();
   assert.equal(calls.length, 2);
   tick(1);

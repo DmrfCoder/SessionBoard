@@ -170,7 +170,7 @@ async function refreshArchiveBinding({force=false}={}){
   if(controller.signal.aborted||selected!==id||key!==archiveBindingKey(id,findTask())
     ||(typeof selectionGeneration==='number'&&generation!==selectionGeneration)
     ||(typeof currentComputerEpoch==='function'&&epoch!==currentComputerEpoch()))return;
-  archiveBindingBySession.set(key,{binding,expiresAt:Date.now()+(binding?15000:5000)});
+  archiveBindingBySession.set(key,{binding,expiresAt:Date.now()+(binding?60000:30000)});
   if(typeof showTask==='function'&&(cached?.binding?.title!==binding?.title||cached?.binding?.url!==binding?.url))showTask()
 }
 

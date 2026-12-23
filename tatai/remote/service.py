@@ -135,7 +135,7 @@ def _device_id(value):
 
 class RelayService:
     def __init__(self, config, listener=None, clock=time.time, monotonic=time.monotonic, rand=None,
-                 call_timeout=10.0, share_store=None):
+                 call_timeout=10.0, share_store=None, *, local_server=None):
         self.config = config
         self._listener = listener
         self._clock = clock
@@ -149,6 +149,7 @@ class RelayService:
         self._connector = None
         self._registry = None
         self._share_store = share_store
+        self._local_server = local_server
         self._identity_store = None
         self._forwarder = None
         self._endpoint = None
@@ -212,7 +213,7 @@ class RelayService:
                                              config.local_host, config.local_port, config.connector_token,
                                              config.legacy_forwarding_headers, config.forward_timeouts,
                                              on_activity=self._registry.touch,
-                                             on_share_activity=shares.touch)
+                                             on_share_activity=shares.touch, local_server=self._local_server)
             extra = {} if self._rand is None else {'rand': self._rand}
             self._link = RelayLink(endpoint, lambda: self._connector, self._on_events, policy=config.reconnect,
                                    status=self.status_object, ssl_context=config.ssl_context,
@@ -241,7 +242,12 @@ class RelayService:
                 link.call(self._shutdown, self._call_timeout)
             except Exception:
                 pass
-            link.stop()
+            try:
+                link.stop()
+            finally:
+                # Also release the pool if the connector loop was already unavailable.
+                if self._forwarder is not None:
+                    self._forwarder.shutdown()
             if self._registry is not None:
                 self._registry.flush()
             if self._share_store is not None:
@@ -254,7 +260,7 @@ class RelayService:
 
     def _shutdown(self):
         if self._forwarder is not None:
-            self._forwarder.abort_all()
+            self._forwarder.shutdown()
         if self._connector is not None:
             self._connector.cancel_pairing()
         self._offer = None
@@ -367,6 +373,12 @@ class RelayService:
         self._link._dispatch(self._connector.tick(self._monotonic()))
 
     # ----- status ---------------------------------------------------------------------------------------------
+
+    def forward_metrics(self):
+        forwarder = self._forwarder
+        if forwarder is None:
+            return {'in_process': 0, 'loopback': 0, 'pool_workers': 0, 'routes': {}}
+        return forwarder.route_metrics()
 
     def status(self):
         """Health-panel snapshot: state, reason, message, last_error, since, retry_in, relay_limits, ... plus the
