@@ -344,6 +344,8 @@ class GoalLedgerTests(unittest.TestCase):
             conn.set_trace_callback(lambda sql: selects.append(sql) if sql.startswith('SELECT') else None)
             return conn
 
+        # Force the next lease to open a traced connection.
+        ledger.close_pool(self.root)
         with patch.object(ledger.sqlite3, 'connect', side_effect=connect):
             summary = ledger.list_public_ledger_summaries(iter(ids))
         self.assertEqual(len(selects), 2)
@@ -455,6 +457,8 @@ class GoalLedgerTests(unittest.TestCase):
             conn.execute('ALTER TABLE goal_sessions DROP COLUMN last_injected_card_version')
             conn.execute('ALTER TABLE goal_sessions ADD COLUMN last_injected_version INTEGER NOT NULL DEFAULT 0')
             conn.execute('ALTER TABLE goal_sessions ADD COLUMN last_injected_raw_seq INTEGER NOT NULL DEFAULT 0')
+        # Reopen the simulated legacy database with a cold schema cache.
+        ledger.close_pool(self.root)
         self.assertIsNone(ledger.consume_single_agent_injection('raw-only'))
         self.assertIn('旧库已有目标', ledger.consume_single_agent_injection(self.sid))
         self.assertIsNone(ledger.consume_single_agent_injection(self.sid))
@@ -613,6 +617,98 @@ class GoalLedgerTests(unittest.TestCase):
         self.assertEqual(result['distill_status'], 'failed')
         self.assertTrue(result['pending_messages'])
 
+    def test_lazy_distill_thresholds_by_messages_or_characters(self):
+        for policy, source, min_messages, min_chars in (
+            ('team', 'team', 3, 1000),
+            ('single_agent', 'board', 6, 2400),
+        ):
+            with self.subTest(policy=policy), patch.object(ledger, 'schedule_distill') as schedule:
+                self.sid = policy + '-messages'
+                for index in range(1, min_messages):
+                    self.record(f'请完整核对本轮要求 {index}', source=source, trigger_distill='lazy')
+                    schedule.assert_not_called()
+                self.record('请完整核对最后一轮要求', source=source, trigger_distill='lazy')
+                self.assertEqual(schedule.call_count, 1)
+                self.assertEqual(schedule.call_args.kwargs['debounce'], 12.0)
+
+                schedule.reset_mock()
+                self.sid = policy + '-chars'
+                self.record('目标' + '甲' * (min_chars - 3), trigger_distill='lazy', distill_policy=policy)
+                schedule.assert_not_called()
+                self.sid = policy + '-chars-exact'
+                self.record('目标' + '甲' * (min_chars - 2), trigger_distill='lazy', distill_policy=policy)
+                self.assertEqual(schedule.call_count, 1)
+
+    def test_lazy_distill_merges_and_urgent_request_wakes_job(self):
+        distill = Mock(return_value=distilled())
+        for index in range(3):
+            self.record(f'请核对完整约束 {index}', source='team', trigger_distill='lazy', distiller=distill)
+        key = (self.root.resolve(), self.sid)
+        with ledger._lock:
+            job = ledger._jobs[key]
+            first_deadline = job['ready_at']
+            self.record('必须保留追加原话', source='team', trigger_distill='lazy', distiller=distill)
+            self.assertIs(ledger._jobs[key], job)
+            self.assertGreater(job['ready_at'], first_deadline)
+            self.assertEqual(self.view()['distill_status'], 'idle')
+            distill.assert_not_called()
+            self.assertFalse(ledger.schedule_distill(self.sid, distiller=distill, debounce=0.0))
+            self.assertEqual(job['ready_at'], 0.0)
+        self.assertTrue(job['done'].wait(2))
+        distill.assert_called_once()
+        self.assertFalse(self.view()['pending_messages'])
+
+    def test_archive_and_catch_up_wake_debounced_jobs(self):
+        distill = Mock(return_value=distilled())
+        self.record('准备归档的用户原话')
+        self.assertTrue(ledger.schedule_distill(self.sid, distiller=distill, debounce=12))
+        job = ledger._jobs[(self.root.resolve(), self.sid)]
+        archived = ledger.archive_epoch(self.sid)
+        self.assertTrue(job['done'].wait(2))
+        distill.assert_not_called()
+        self.assertFalse(archived['pending_messages'])
+        self.record('新目标中仍待整理的原话')
+        self.assertTrue(ledger.schedule_distill(self.sid, distiller=distill, debounce=12))
+        self.assertFalse(self.catch_up()['pending_messages'])
+        distill.assert_called_once()
+
+    def test_compaction_triggers_only_for_new_marker_with_pending_messages(self):
+        with patch.object(ledger, 'schedule_distill') as schedule:
+            ledger.consume_single_agent_injection(self.sid, compaction_marker='empty',
+                                                  trigger_on_compaction=True)
+            schedule.assert_not_called()
+            self.record('压缩前保留的完整要求')
+            options = dict(compaction_marker='next', trigger_on_compaction=True, cwd=self.root)
+            self.assertIn('压缩前保留的完整要求', ledger.consume_single_agent_injection(self.sid, **options))
+            ledger.consume_single_agent_injection(self.sid, **options)
+            schedule.assert_called_once_with(self.sid, data_dir=self.root.resolve(),
+                                             cwd=self.root, debounce=0.0)
+
+    def test_distill_target_decouples_personal_routes_and_preserves_company_policy(self):
+        antigravity = {'final_gate': {'host': 'antigravity'}}
+        codex = {'final_gate': {'host': 'codex'}}
+        claude = {'final_gate': {'host': 'claude'}}
+        company = dict(antigravity, channel_policy={'mode': 'company_only'})
+        from tatai.hosts.antigravity import app
+        with (patch.object(final_gate, 'resolve_gate_target', side_effect=lambda cfg, _: cfg['final_gate']) as resolve,
+              patch.object(final_gate, '_codex_cli_available', return_value=True) as has_codex,
+              patch.object(final_gate.claude_launch, 'resolve_claude', return_value='/bin/claude'),
+              patch.object(final_gate.claude_launch, 'is_trusted', return_value=True) as trusted,
+              patch.object(final_gate.claude_launch, 'auto_trust_folder', return_value=False),
+              patch.object(app, 'direct_bridge_available', return_value=True) as has_app):
+            ledger.resolve_distill_target(company, self.root)
+            resolve.assert_called_once_with(company, self.root)
+            has_codex.assert_not_called()
+            self.assertEqual(ledger.resolve_distill_target(antigravity, self.root), codex['final_gate'])
+            explicit = {'final_gate': {'host': 'codex', 'model': 'configured'}}
+            self.assertEqual(ledger.resolve_distill_target(explicit, self.root), explicit['final_gate'])
+            has_codex.return_value = False
+            self.assertEqual(ledger.resolve_distill_target(antigravity, self.root), claude['final_gate'])
+            trusted.return_value = False
+            self.assertEqual(ledger.resolve_distill_target(codex, self.root), antigravity['final_gate'])
+            has_app.return_value = False
+            self.assertEqual(ledger.resolve_distill_target(codex, self.root), codex['final_gate'])
+
     def test_default_distiller_uses_background_call(self):
         self.record('进入后台蒸馏', assistant_context='用于解析当前指代')
         target = {'host': 'antigravity'}
@@ -629,6 +725,7 @@ class GoalLedgerTests(unittest.TestCase):
         self.assertIs(kwargs['output_schema'], ledger.DISTILL_SCHEMA)
         self.assertEqual(kwargs['lane'], getattr(concurrency, 'LANE_BACKGROUND', concurrency.LANE_WORKER))
         self.assertEqual(kwargs['timeout'], 45)
+        self.assertEqual(kwargs['app_reuse_key'], (self.sid, 1, '', ''))
         self.assertIn('只读', kwargs['app_preamble'])
 
     def test_index_recovers_after_interrupted_append_and_sanitizes_session_ids(self):

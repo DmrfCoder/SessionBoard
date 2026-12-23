@@ -734,6 +734,78 @@ class FinalGateTests(unittest.TestCase):
         self.assertTrue(jobs[1]['prompt'].startswith('<tower-goal-distill-probe>'))
         self.assertTrue(observed_sessions.is_ignored_background_session(title=jobs[1]['title']))
 
+    def test_antigravity_probe_reuse_rotation_and_isolation(self):
+        import antigravity_sessions
+        from tatai.hosts.antigravity import app as agy_app
+
+        jobs = []
+        steps = {}
+        stale = set()
+        failed = set()
+        missing = set()
+
+        def run_job(spec):
+            jobs.append(spec)
+            if spec['kind'] == 'new_conversation':
+                conv = f'probe-{len(jobs)}'
+                steps[conv] = 1
+                return {'ok': True, 'conversation_id': conv}
+            conv = spec['native_session_id']
+            self.assertTrue(final_gate.is_app_gate_conversation(conv))
+            self.assertNotIn('model', spec)
+            if conv in failed:
+                return {'ok': False}
+            stale.add(conv)
+            return {'ok': True}
+
+        def latest(conv):
+            if conv in missing:
+                return None
+            step = steps[conv]
+            if conv in stale:
+                stale.remove(conv)
+                steps[conv] += 1
+            return step, json.dumps({'conv': conv, 'turn': step})
+
+        def call(sid='session', epoch=1):
+            return final_gate.run_readonly_structured_call(
+                {'host': 'antigravity', 'model': 'gemini'}, '/tmp', '测试',
+                output_schema=final_gate.OUTPUT_SCHEMA, app_reuse_key=(sid, epoch, '/tmp', 'gemini'),
+            )
+
+        with (patch.object(final_gate, '_app_probe_pool', final_gate.OrderedDict()),
+              patch.object(agy_app, 'run_direct_agentapi_job', side_effect=run_job),
+              patch.object(agy_app, 'schedule_hide_background_conversation') as hide,
+              patch.object(antigravity_sessions, 'desktop_summaries',
+                           side_effect=lambda: ({conv: {'idle': True} for conv in steps}, set())),
+              patch.object(antigravity_sessions, 'find_transcript', side_effect=lambda conv: conv),
+              patch.object(antigravity_sessions, 'latest_final_answer_step', side_effect=latest),
+              patch.object(final_gate, 'APP_GATE_POLL_INTERVAL', 0)):
+            for turn in range(1, 7):
+                self.assertEqual(call(), {'conv': 'probe-1', 'turn': turn})
+            self.assertEqual(hide.call_count, 6)
+            for hidden in hide.call_args_list:
+                self.assertEqual(hidden.args, ('probe-1',))
+                self.assertEqual(hidden.kwargs, {'force': True})
+            self.assertFalse(final_gate.is_app_gate_conversation('probe-1'))
+            self.assertEqual(call()['conv'], 'probe-7')
+            self.assertEqual(call(sid='other')['conv'], 'probe-8')
+            self.assertEqual(call(epoch=2)['conv'], 'probe-9')
+
+            failed.add('probe-7')
+            self.assertEqual(call()['conv'], 'probe-11')
+            self.assertEqual(jobs[-2]['kind'], 'send_message')
+            self.assertEqual(jobs[-1]['kind'], 'new_conversation')
+            missing.add('probe-11')
+            self.assertEqual(call()['conv'], 'probe-12')
+
+            with patch.object(final_gate, '_APP_PROBE_POOL_LIMIT', 2):
+                self.assertEqual(call(sid='other')['conv'], 'probe-8')
+                self.assertEqual(call(sid='new')['conv'], 'probe-14')
+                self.assertEqual(call(sid='other')['conv'], 'probe-8')
+                self.assertEqual(call()['conv'], 'probe-16')
+                self.assertEqual(len(final_gate._app_probe_pool), 2)
+
     def test_antigravity_app_gate_failures_are_controlled_errors(self):
         import antigravity_sessions
         from tatai.hosts.antigravity import app as agy_app

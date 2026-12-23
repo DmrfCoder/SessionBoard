@@ -1,5 +1,6 @@
 """One-shot, read-only audit of a dynamic team's proposed closing report."""
 import codecs
+from collections import OrderedDict
 import json
 import os
 from pathlib import Path
@@ -737,6 +738,8 @@ APP_GATE_TITLE = 'tower-final-gate-probe'
 APP_GATE_POLL_INTERVAL = 2.0
 _active_app_gates = set()
 _active_app_gates_lock = threading.Lock()
+_app_probe_pool = OrderedDict()
+_APP_PROBE_POOL_LIMIT = 64
 _DEFAULT_APP_PREAMBLE = (
     '你是独立终验门禁，只读核对，严禁修改、创建或删除任何文件，严禁执行任何会改变工作区或外部状态的命令；'
     '如需取证只可读取文件或运行只读命令（如 git diff / git status / ls / cat / rg）。'
@@ -794,12 +797,10 @@ def _evaluate_via_antigravity_app(
     output_schema=None,
     app_title=APP_GATE_TITLE,
     app_preamble='',
+    reuse_key=None,
+    max_reuse_turns=6,
 ):
-    """Run a read-only check as a hidden Gemini App conversation and return its parsed JSON object.
-
-    The conversation is titled and tagged as a Tower background probe so the board never lists it, hidden
-    in the desktop App, and registered so the PreToolUse hook keeps it read-only.
-    """
+    """Run a read-only check in a hidden Gemini App conversation."""
     from tatai.hosts.antigravity.app import (
         cancel_antigravity_invocation, run_direct_agentapi_job, schedule_hide_background_conversation,
     )
@@ -807,57 +808,105 @@ def _evaluate_via_antigravity_app(
 
     deadline = time.monotonic() + timeout
     safe_title = _normalize_app_probe_title(app_title)
-    result = run_direct_agentapi_job({
-        'job_id': 'final_gate_' + uuid.uuid4().hex[:8],
-        'kind': 'new_conversation',
+    job = {
         'prompt': _app_gate_prompt(
-            prompt,
-            output_schema=output_schema,
-            app_title=safe_title,
-            app_preamble=app_preamble,
+            prompt, output_schema=output_schema, app_title=safe_title, app_preamble=app_preamble,
         ),
-        'model': target.get('model') or None,
-        'title': safe_title,
         'cwd': workspace,
+    }
+
+    def final_answer(conv):
+        path = antigravity_sessions.find_transcript(conv)
+        return antigravity_sessions.latest_final_answer_step(path) if path else None
+
+    def hide(conv):
+        try:
+            schedule_hide_background_conversation(conv, force=True)
+        except Exception:
+            pass
+
+    def await_answer(conv, baseline=None):
+        with _active_app_gates_lock:
+            _active_app_gates.add(conv)
+        try:
+            if baseline is None:
+                hide(conv)
+            else:
+                if stop_event is not None and stop_event.is_set():
+                    raise InterruptedError('协同任务已停止')
+                # Register the read-only guard before the send can start executing tools.
+                try:
+                    sent = run_direct_agentapi_job({
+                        **job, 'job_id': 'final_gate_' + uuid.uuid4().hex[:8],
+                        'kind': 'send_message', 'native_session_id': conv,
+                    })
+                finally:
+                    hide(conv)
+                if not sent.get('ok'):
+                    raise RuntimeError('Gemini 桌面端未能续写后台对话')
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    raise InterruptedError('协同任务已停止')
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired('gemini-app-final-gate', timeout)
+                summaries, _ = antigravity_sessions.desktop_summaries()
+                if (summaries.get(conv) or {}).get('idle'):
+                    final = final_answer(conv)
+                    if final and (baseline is None or final[0] > baseline):
+                        return _extract_json_object(final[1]), final[0]
+                poll_interval = min(APP_GATE_POLL_INTERVAL, max(0, deadline - time.monotonic()))
+                if stop_event is not None:
+                    stop_event.wait(poll_interval)
+                else:
+                    time.sleep(poll_interval)
+        except (InterruptedError, subprocess.TimeoutExpired):
+            try:
+                cancel_antigravity_invocation(conv)
+            except Exception:
+                pass
+            raise
+        finally:
+            with _active_app_gates_lock:
+                _active_app_gates.discard(conv)
+
+    def remember(conv, uses, step):
+        if reuse_key is not None and uses < max_reuse_turns:
+            with _active_app_gates_lock:
+                _app_probe_pool[reuse_key] = (conv, uses, step)
+                _app_probe_pool.move_to_end(reuse_key)
+                while len(_app_probe_pool) > _APP_PROBE_POOL_LIMIT:
+                    _app_probe_pool.popitem(last=False)
+
+    if reuse_key is not None:
+        # Checkout removes the entry until this invocation completes successfully.
+        with _active_app_gates_lock:
+            entry = _app_probe_pool.pop(reuse_key, None)
+        if entry is not None:
+            conv, uses, last_step = entry
+            if uses < max_reuse_turns:
+                try:
+                    baseline = final_answer(conv)
+                    if baseline and baseline[0] >= last_step:
+                        answer, step = await_answer(conv, baseline[0])
+                        remember(conv, uses + 1, step)
+                        return answer
+                except InterruptedError:
+                    raise
+                except Exception:
+                    # A failed reuse gets one fresh probe with its own polling budget.
+                    deadline = time.monotonic() + timeout
+
+    result = run_direct_agentapi_job({
+        **job, 'job_id': 'final_gate_' + uuid.uuid4().hex[:8],
+        'kind': 'new_conversation', 'model': target.get('model') or None, 'title': safe_title,
     })
     conv = str(result.get('conversation_id') or '').strip().lower()
     if not result.get('ok') or not conv:
         detail = (result.get('stderr') or result.get('stdout') or '').strip()
         raise RuntimeError(('Gemini 桌面端未能创建终验对话：' + detail)[:300] if detail else 'Gemini 桌面端未能创建终验对话')
-    with _active_app_gates_lock:
-        _active_app_gates.add(conv)
-    try:
-        try:
-            schedule_hide_background_conversation(conv, force=True)
-        except Exception:
-            pass
-        while True:
-            if stop_event is not None and stop_event.is_set():
-                raise InterruptedError('协同任务已停止')
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired('gemini-app-final-gate', timeout)
-            summaries, _ = antigravity_sessions.desktop_summaries()
-            summary = summaries.get(conv) or {}
-            path = antigravity_sessions.find_transcript(conv)
-            if summary.get('idle') and path:
-                final = antigravity_sessions.latest_final_answer_step(path)
-                if final:
-                    return _extract_json_object(final[1])
-            poll_interval = min(APP_GATE_POLL_INTERVAL, max(0, deadline - time.monotonic()))
-            if stop_event is not None:
-                stop_event.wait(poll_interval)
-            else:
-                time.sleep(poll_interval)
-    except (InterruptedError, subprocess.TimeoutExpired):
-        try:
-            cancel_antigravity_invocation(conv)
-        except Exception:
-            pass
-        raise
-    finally:
-        with _active_app_gates_lock:
-            _active_app_gates.discard(conv)
+    answer, step = await_answer(conv)
+    remember(conv, 1, step)
+    return answer
 
 
 def run_readonly_structured_call(
@@ -872,6 +921,7 @@ def run_readonly_structured_call(
     stop_event=None,
     lane=concurrency.LANE_PRIORITY,
     team_cfg=None,
+    app_reuse_key=None,
 ) -> dict:
     """Invoke a headless read-only structured JSON call on codex, claude, or antigravity app."""
     if stop_event is not None and stop_event.is_set():
@@ -895,6 +945,7 @@ def run_readonly_structured_call(
                         (output_schema is None or output_schema is OUTPUT_SCHEMA)
                         and app_title == APP_GATE_TITLE
                         and not app_preamble
+                        and app_reuse_key is None
                     ):
                         return _evaluate_via_antigravity_app(
                             target, workspace, prompt, timeout=timeout, stop_event=stop_event,
@@ -908,6 +959,7 @@ def run_readonly_structured_call(
                         output_schema=output_schema,
                         app_title=app_title,
                         app_preamble=app_preamble,
+                        **({'reuse_key': app_reuse_key} if app_reuse_key is not None else {}),
                     )
             except concurrency.SlotTimeoutError as exc:
                 raise GateTimeoutError('gemini-app-final-gate', timeout, stderr_tail=str(exc)) from exc
