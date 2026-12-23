@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import shlex
+import subprocess
 import tempfile
 import unittest
 
@@ -134,9 +135,11 @@ class WorktreeGuardTests(unittest.TestCase):
         self.repo_file = str(self.repo / 'src' / 'file.py')
         self.worktree_file = str(self.worktree / 'src' / 'file.py')
 
-    def evaluate(self, tool, inputs):
-        result = evaluate_antigravity_tool_call(tool, inputs, repo_root=self.repo, worktree_path=self.worktree)
-        self.assertEqual(set(result), {'allow', 'reason', 'mapped_path', 'category'})
+    def evaluate(self, tool, inputs, *, supports_overwrite=False):
+        result = evaluate_antigravity_tool_call(
+            tool, inputs, repo_root=self.repo, worktree_path=self.worktree, supports_overwrite=supports_overwrite,
+        )
+        self.assertEqual(set(result) - {'overwrite'}, {'allow', 'reason', 'mapped_path', 'category'})
         return result
 
     def assert_denied(self, tool, inputs, mapped):
@@ -667,13 +670,130 @@ class WorktreeGuardTests(unittest.TestCase):
             'read_file', {'Path': str(nested / 'file.py')}, repo_root=self.repo, worktree_path=nested,
         )['allow'])
 
-    def test_unanchored_writes_reads_and_builds_are_denied(self):
+    def test_unanchored_writes_reads_and_builds_are_automatically_anchored(self):
         for command in ('rm file.py', 'git status', 'pytest -q', 'make test', 'cat file.py', 'cp a b',
                         'sed -i "" s/foo/bar/ a', 'touch a', 'echo x >> out', 'python -c "print(1)"'):
             with self.subTest(command=command):
-                result = self.assert_denied('run_command', {'CommandLine': command}, self.worktree)
+                result = self.evaluate('run_command', {'CommandLine': command}, supports_overwrite=True)
                 self.assertEqual(result['category'], 'command')
-                self.assertIn(f'cd "{self.worktree}" && {command}', result['reason'])
+                self.assertTrue(result['allow'], result)
+                self.assertEqual(result['overwrite'], {'CommandLine': f'cd "{self.worktree}" && {command}'})
+
+    def test_desktop_archive_registration_is_anchored_once(self):
+        command = ('/opt/python/bin/python3.12 /opt/archive/service/onboarding_route.py '
+                   '55e9c97a-70b7-4234-9235-fd8d9707a564 antigravity-test archive')
+        args = {'CommandLine': command, 'WaitMsBeforeAsync': 5000, 'toolSummary': 'Register session archive route'}
+        result = self.evaluate('run_command', args, supports_overwrite=True)
+        self.assertTrue(result['allow'], result)
+        self.assertEqual(result['overwrite'], {'CommandLine': f'cd "{self.worktree}" && {command}'})
+        again = self.evaluate('run_command', {**args, **result['overwrite']}, supports_overwrite=True)
+        self.assertTrue(again['allow'], again)
+        self.assertNotIn('overwrite', again)
+
+    def test_worktree_with_shell_metacharacters_is_a_literal_directory(self):
+        self.worktree = self.root / 'Application Support "quoted" $TOWER_TEST'
+        self.worktree.mkdir()
+        result = self.evaluate('run_command', {'cOmMaNdLiNe': 'printf "%s" "$PWD"'}, supports_overwrite=True)
+        self.assertTrue(result['allow'], result)
+        rewritten = result['overwrite']['cOmMaNdLiNe']
+        self.assertIn(r'Application Support \"quoted\" \$TOWER_TEST', rewritten)
+        self.assertEqual(
+            subprocess.check_output(['/bin/sh', '-c', rewritten], cwd=self.repo, text=True),
+            str(self.worktree),
+        )
+        again = self.evaluate('run_command', result['overwrite'], supports_overwrite=True)
+        self.assertTrue(again['allow'], again)
+        self.assertNotIn('overwrite', again)
+
+    def test_overwrite_requires_supported_host_and_plain_top_level_command(self):
+        for args, supported in (
+            ({'CommandLine': 'make test'}, False),
+            ({'CommandLine': json.dumps('make test')}, True),
+            (json.dumps({'CommandLine': 'make test'}), True),
+            ({'CommandLine': ['make test']}, True),
+            ({'outer': {'CommandLine': 'make test'}}, True),
+            ({'CommandLine': 'make test', 'Cwd': str(self.repo)}, True),
+        ):
+            with self.subTest(args=args, supported=supported):
+                result = self.evaluate('run_command', args, supports_overwrite=supported)
+                self.assertFalse(result['allow'], result)
+                self.assertNotIn('overwrite', result)
+
+    def test_unsupported_host_suggests_a_retry_the_guard_can_allow(self):
+        result = self.evaluate('run_command', {'CommandLine': 'make test'})
+        retry = f'cd "{self.worktree}" && make test'
+        self.assertFalse(result['allow'], result)
+        self.assertIn(retry, result['reason'])
+        self.assertNotIn('overwrite', result)
+        self.assertTrue(self.evaluate('run_command', {'CommandLine': retry})['allow'])
+
+    def test_unsupported_host_omits_retry_if_any_guard_would_deny_it(self):
+        for command in ('env pwd', f'cd {self.worktree_q}; make test', 'echo $(pwd)', 'make deploy'):
+            with self.subTest(command=command):
+                result = self.evaluate('run_command', {'CommandLine': command})
+                self.assertFalse(result['allow'], result)
+                self.assertIn('简单命令', result['reason'])
+                self.assertNotIn('重试', result['reason'])
+                self.assertNotIn('overwrite', result)
+
+    def test_rewritten_deploy_command_is_denied_without_overwrite(self):
+        result = evaluate_antigravity_tool_call(
+            'run_command', {'CommandLine': 'make deploy'}, repo_root=self.repo, worktree_path=self.worktree,
+            supports_overwrite=True,
+        )
+        self.assertEqual(result['category'], 'deploy')
+        self.assertFalse(result['allow'], result)
+        self.assertNotIn('overwrite', result)
+
+    def test_overwrite_preserves_structural_and_path_denials(self):
+        for command in (
+            f'cat {shlex.quote(self.repo_file)}', f'cd {self.worktree_q}; make test',
+            f'cat {shlex.quote("../" + self.repo.name + "/src/file.py")}',
+            'echo $(pwd)', 'if true; then pwd; fi', 'env pwd', 'exec pwd', 'BASH_ENV=init.sh bash -c pwd',
+            'bash -c ""', 'sh -s ./script.sh', 'sh -', 'sh < ./script.sh', 'sh 0< ./script.sh', 'sh /dev/stdin',
+        ):
+            with self.subTest(command=command):
+                result = self.evaluate('run_command', {'CommandLine': command}, supports_overwrite=True)
+                self.assertFalse(result['allow'], result)
+                self.assertNotIn('overwrite', result)
+                self.assertNotIn('重试', result['reason'])
+        result = self.evaluate('send_command_input', {'Input': 'make test'}, supports_overwrite=True)
+        self.assertFalse(result['allow'], result)
+        self.assertNotIn('overwrite', result)
+
+    def test_control_plane_scripts_can_run_with_worktree_anchor(self):
+        for script, command in {
+            'onboarding_route.py': (
+                '/opt/python/bin/python3.12 /opt/archive/service/onboarding_route.py session antigravity-test archive'
+            ),
+            'topic_context.py': 'python3 /opt/archive/skills/topic-context/scripts/topic_context.py status',
+            'workflow_transfer.py': (
+                'python3 -I -B /opt/archive/service/workflow_transfer.py --session-id session '
+                '--review-doc https://example.test/docx/report plan'
+            ),
+            'tower_schedule.py': (
+                '/bin/sh "/opt/Tower Plugin/scripts/run-python.sh" -B '
+                '"/opt/Tower Plugin/scripts/tower_schedule.py" list --format json'
+            ),
+            'read_session.py': (
+                '/bin/sh "/opt/Tower Plugin/scripts/run-python.sh" -B "/opt/Tower Plugin/scripts/read_session.py" session'
+            ),
+        }.items():
+            with self.subTest(script=script):
+                result = self.evaluate('run_command', {'CommandLine': command}, supports_overwrite=True)
+                self.assertTrue(result['allow'], result)
+                self.assertEqual(result['overwrite'], {'CommandLine': f'cd "{self.worktree}" && {command}'})
+                self.assertTrue(self.evaluate('run_command', result['overwrite'])['allow'])
+
+    def test_anchored_shell_script_with_redirect_keeps_path_and_deploy_checks(self):
+        allowed = f'cd {self.worktree_q} && bash ./check.sh > check.log'
+        self.assertTrue(self.evaluate('run_command', {'CommandLine': allowed})['allow'])
+        denied = f'cd {self.worktree_q} && bash ./macos/scripts/install-app.sh > check.log'
+        result = evaluate_antigravity_tool_call(
+            'run_command', {'CommandLine': denied}, repo_root=self.repo, worktree_path=self.worktree,
+        )
+        self.assertFalse(result['allow'], result)
+        self.assertEqual(result['category'], 'deploy')
 
     def test_explicit_cwd_cd_and_git_c_are_valid_anchors(self):
         for tool, inputs in (
@@ -692,7 +812,9 @@ class WorktreeGuardTests(unittest.TestCase):
     def test_only_explicit_environment_probes_may_run_unanchored(self):
         for probe in ('which python3', 'uname -a', 'git --version', 'python3 --version'):
             with self.subTest(probe=probe):
-                self.assertTrue(self.evaluate('Bash', {'command': probe})['allow'])
+                result = self.evaluate('run_command', {'CommandLine': probe}, supports_overwrite=True)
+                self.assertTrue(result['allow'], result)
+                self.assertNotIn('overwrite', result)
         for command in ('which python3 > out', './test --version', 'uname -a && make'):
             self.assert_denied('Bash', {'command': command}, self.worktree)
 

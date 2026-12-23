@@ -325,6 +325,7 @@ def main():
         if explicit:
             payload['hookEventName'] = explicit
         event_name = payload.get('hookEventName') or explicit
+        payload['hookParentPid'] = parent
         _enrich_runner_identity(payload)
         ls_addr = os.environ.get('ANTIGRAVITY_LS_ADDRESS') or ''
         if ':' in ls_addr and 'lsHttpPort' not in payload:

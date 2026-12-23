@@ -24,6 +24,8 @@ from tatai.core import concurrency
 from tatai.core.followup_state import _set_followup_state
 from tatai.core.ids import UUID_TEXT
 from tatai.core.observed import persist_observed
+from tatai.core.runner_identity import is_pid_descendant
+from tatai.hosts.adapter import SemVer, parse_version
 from tatai.core.prompts import editable_prompt
 from tatai.core.workspace import chat_folder
 from tatai.hosts.antigravity.state import (
@@ -48,6 +50,16 @@ _direct_bridge_cache = {}
 _running_direct_bridge_cache = {}
 _DIRECT_BRIDGE_CACHE_TTL = 2.0
 _DIRECT_BRIDGE_CACHE_LIMIT = 16
+
+# Gemini's 2.31.0 language server binary includes the PreToolUse overwrite protocol field.
+_MIN_PRE_TOOL_USE_OVERWRITE_VERSION = SemVer(2, 31, 0)
+_OVERWRITE_HUB_CACHE_TTL = 2.0
+_overwrite_hub_cache = None
+_LS_VERSION = re.compile(
+    r'v?(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}'
+    r'(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?'
+    r'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
+)
 
 
 def _resolve_gemini_home(*, gemini_home=None, home=None):
@@ -226,6 +238,65 @@ def discover_local_hubs(*, gemini_home=None, home=None):
         seen_ports.add(hub['http_port'])
         deduped.append(hub)
     return deduped
+
+
+def _overwrite_hub_for_parent(hook_parent_pid):
+    if type(hook_parent_pid) is not int or hook_parent_pid <= 1:
+        return None, 'missing_parent_pid'
+    global _overwrite_hub_cache
+    snapshot = _overwrite_hub_cache
+    if snapshot is None or time.monotonic() - snapshot[0] >= _OVERWRITE_HUB_CACHE_TTL:
+        hubs_by_pid = {}
+        for hub in discover_local_hubs():
+            hubs_by_pid.setdefault(hub['pid'], []).append({
+                'pid': hub['pid'], 'port': hub['http_port'], 'lsVersion': hub.get('ls_version'),
+            })
+        snapshot = _overwrite_hub_cache = (time.monotonic(), hubs_by_pid)
+    hubs_by_pid = snapshot[1]
+    matches = hubs_by_pid.get(hook_parent_pid)
+    if matches is None:
+        matches = []
+        ancestry_unknown = False
+        for pid, hubs in hubs_by_pid.items():
+            descent = is_pid_descendant(hook_parent_pid, pid)
+            if descent is True:
+                matches.extend(hubs)
+            elif descent is None:
+                ancestry_unknown = True
+        if ancestry_unknown and len(matches) == 1:
+            return None, 'ancestry_unknown'
+    if not matches:
+        return None, 'no_matching_hub'
+    if len(matches) != 1:
+        return None, 'multiple_matching_hubs'
+    return matches[0], None
+
+
+def _overwrite_version_status(raw_version):
+    match = _LS_VERSION.fullmatch(raw_version) if isinstance(raw_version, str) else None
+    if not match:
+        return 'invalid_version'
+    prerelease = match[1]
+    if prerelease and any(part.isdigit() and len(part) > 1 and part.startswith('0')
+                          for part in prerelease.split('.')):
+        return 'invalid_version'
+    try:
+        version = parse_version(raw_version)
+    except ValueError:
+        return 'invalid_version'
+    if version is None:
+        return 'invalid_version'
+    return 'supported' if version >= _MIN_PRE_TOOL_USE_OVERWRITE_VERSION else 'version_below_minimum'
+
+
+def supports_pre_tool_use_overwrite(hook_parent_pid, *, diagnostic=None):
+    """Check the hub that launched the hook. Call outside the board lock."""
+    hub, reason = _overwrite_hub_for_parent(hook_parent_pid)
+    if hub is not None:
+        reason = _overwrite_version_status(hub['lsVersion'])
+    if diagnostic is not None:
+        diagnostic.update(hub=hub, reason=reason)
+    return reason == 'supported'
 
 
 def resolve_direct_agentapi(*, gemini_home=None, home=None):

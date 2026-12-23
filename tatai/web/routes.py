@@ -558,6 +558,11 @@ class _EncodedSessionRow:
     encoded: bytes
     archived: bool = False
     integrator: bool = False
+    digest: bytes = b''
+
+    def __post_init__(self):
+        if not self.digest:
+            object.__setattr__(self, 'digest', sha256(self.encoded).digest()[:16])
 
 
 @dataclass(frozen=True, slots=True)
@@ -572,7 +577,7 @@ class _EncodedSessionRows:
     fragments: list
     providers: set
     cache: _SessionRowCache
-    items: tuple = ()  # tuple of (sid, provider, archived, integrator, encoded)
+    items: tuple = ()  # tuple of (sid, provider, archived, integrator, encoded, digest)
 
 
 def _materialize_session_rows(projected, reused, cache_keys, previous, context, project_roots):
@@ -602,6 +607,7 @@ def _materialize_session_rows(projected, reused, cache_keys, previous, context, 
                                          archived=row.archived, integrator=row.integrator)
             cached[sid] = row
             provider, encoded, archived, integrator = row.provider, row.encoded, row.archived, row.integrator
+            digest = row.digest
         else:
             root, name = groups[group] if group is not None else ('', task.get('project_name') or project_groups.FALLBACK_NAME)
             task.update(project_root=root, project_name=name)
@@ -609,15 +615,16 @@ def _materialize_session_rows(projected, reused, cache_keys, previous, context, 
             archived = bool(task.get('board_archived'))
             integrator = bool(task.get('is_repo_integrator'))
             encoded = json.dumps(task, ensure_ascii=False).encode('utf-8')
+            digest = sha256(encoded).digest()[:16]
             if sid in cache_keys:
                 source, key = cache_keys[sid]
                 permissions = task['permission_tier'], task['permission_override']
                 cached[sid] = _EncodedSessionRow(source, (*key, permissions), task['endpoint'],
                                                  _session_sort_key(task), provider, group, encoded,
-                                                 archived=archived, integrator=integrator)
+                                                 archived=archived, integrator=integrator, digest=digest)
         fragments.append(encoded)
         providers.add(provider)
-        items.append((sid, provider, archived, integrator, encoded))
+        items.append((sid, provider, archived, integrator, encoded, digest))
     return _EncodedSessionRows(fragments, providers, _SessionRowCache(context, cached, groups), tuple(items))
 
 
@@ -1125,8 +1132,8 @@ class _DeltaSnapshot:
 @dataclass
 class _SessionsResponse:
     fingerprint: bytes
-    encoded: bytes
-    etag: str
+    encoded: bytes | None = None
+    etag: str = ''
     compressed: bytes | None = None
     compression_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     rev: str = ''
@@ -1136,6 +1143,24 @@ class _SessionsResponse:
     envelope_tail: bytes = b''
     booted_at: object = None
     include_archived: bool = True
+
+    fragments: tuple = ()
+
+    def ensure_full_encoded(self):
+        with self.compression_lock:
+            if self.encoded is None:
+                boot = json.dumps(self.booted_at, ensure_ascii=False).encode('utf-8')
+                prefix = b'{"booted_at": ' + boot + b', "sessions": ['
+                suffix = b'], ' + self.envelope_tail[1:]
+                fragments = self.fragments
+                if len(fragments) < 2:
+                    encoded = b''.join((prefix, *fragments, suffix))
+                else:
+                    encoded = b', '.join((prefix + fragments[0], *fragments[1:-1], fragments[-1] + suffix))
+                self.etag = f'"{sha256(encoded).hexdigest()[:24]}"'
+                self.encoded = encoded
+                self.fragments = ()
+            return self.encoded, self.etag
 
 
 @dataclass
@@ -1301,21 +1326,12 @@ def _encode_sessions(fingerprint, payload, *, fragments=None, rev='', order=(), 
     booted_at = payload['booted_at']
     tail = json.dumps({key: value for key, value in payload.items() if key not in {'booted_at', 'sessions'}},
                       ensure_ascii=False).encode('utf-8')
-    if fragments is None:
-        encoded = json.dumps(payload, ensure_ascii=False).encode('utf-8')
-    else:
-        # Encode the small envelope with the same field order and JSON defaults as send_json.
-        boot = json.dumps(booted_at, ensure_ascii=False).encode('utf-8')
-        prefix = b'{"booted_at": ' + boot + b', "sessions": ['
-        suffix = b'], ' + tail[1:]
-        if len(fragments) < 2:
-            encoded = b''.join((prefix, *fragments, suffix))
-        else:
-            encoded = b', '.join((prefix + fragments[0], *fragments[1:-1], fragments[-1] + suffix))
+    encoded = json.dumps(payload, ensure_ascii=False).encode('utf-8') if fragments is None else None
     return _SessionsResponse(
-        fingerprint, encoded, f'"{sha256(encoded).hexdigest()[:24]}"',
+        fingerprint, encoded, f'"{sha256(encoded).hexdigest()[:24]}"' if encoded is not None else '',
         rev=rev, order=order, hashes=hashes or {}, fragments_by_id=fragments_by_id or {},
         envelope_tail=tail, booted_at=booted_at, include_archived=include_archived,
+        fragments=tuple(fragments) if fragments is not None else (),
     )
 
 
@@ -1360,12 +1376,12 @@ def _send_sessions_response(handler, entry, *, base_snap=None):
     # Import lazily because Handler imports the route table.
     from tatai.web.handler import GZIP_MIN_BYTES, _accepts_gzip, _etag_matches
 
+    encoded, etag = entry.ensure_full_encoded()
     headers = {'Vary': 'Accept-Encoding'}
-    if _etag_matches(handler.headers.get('If-None-Match'), entry.etag):
-        handler._send_not_modified(entry.etag, 'no-store', headers)
+    if _etag_matches(handler.headers.get('If-None-Match'), etag):
+        handler._send_not_modified(etag, 'no-store', headers)
         return
-    headers['ETag'] = entry.etag
-    encoded = entry.encoded
+    headers['ETag'] = etag
     if len(encoded) >= GZIP_MIN_BYTES and _accepts_gzip(handler.headers):
         with entry.compression_lock:
             if entry.compressed is None:
@@ -1499,7 +1515,9 @@ def get_sessions(self, path, match):
         if use_fast_send:
             _send_sessions_response(self, previous, base_snap=base_snap)
         else:
-            self.send_json(200, json.loads(previous.encoded))
+            response = json.loads(previous.ensure_full_encoded()[0])
+            response.pop('sessions_rev', None)
+            self.send_json(200, response)
         return
 
     if flight is not None and not leader:
@@ -1525,7 +1543,7 @@ def get_sessions(self, path, match):
             order_list = []
             hashes = {}
             fragments_by_id = {}
-            for sid, provider, archived, integrator, fragment in encoded_rows.items:
+            for sid, provider, archived, integrator, fragment, digest in encoded_rows.items:
                 if archived and not integrator:
                     archived_count += 1
                     archived_by_host[provider] = archived_by_host.get(provider, 0) + 1
@@ -1533,7 +1551,7 @@ def get_sessions(self, path, match):
                     visible_fragments.append(fragment)
                     order_list.append(sid)
                     fragments_by_id[sid] = fragment
-                    hashes[sid] = sha256(fragment).digest()[:16]
+                    hashes[sid] = digest
             order = tuple(order_list)
         else:
             observed_hosts = {task.get('provider') or 'codex' for task in sessions}
@@ -1590,29 +1608,33 @@ def get_sessions(self, path, match):
             fingerprint, payload, fragments=visible_fragments, rev=rev, order=order,
             hashes=hashes, fragments_by_id=fragments_by_id, include_archived=include_archived_flag,
         )
-        if cacheable:
+        if cacheable or encoded_rows is not None:
             latest_memory, *_ = _session_list_memory_snapshot(server)
             if (latest_memory == memory_stamp and _session_list_generation(server) == generation
                     and hook_protocol.in_flight_question_registry(server).signature() == reservations):
                 with cache_lock:
-                    if cache.get(partition) is previous:
+                    publish_response = cacheable and cache.get(partition) is previous
+                    if publish_response:
                         cache[partition] = entry
                         cache.move_to_end(partition)
                         if len(cache) > _SESSIONS_CACHE_LIMIT:
                             cache.popitem(last=False)
-                        if encoded_rows:
-                            row_caches[row_partition] = encoded_rows.cache
-                            row_caches.move_to_end(row_partition)
-                            if len(row_caches) > _SESSION_ROW_CACHE_LIMIT:
-                                row_caches.popitem(last=False)
-                            current_rows = encoded_rows.cache.rows
-                            for key, row_cache in row_caches.items():
-                                if key != row_partition and row_cache.rows.keys() - current_rows.keys():
-                                    row_caches[key] = replace(row_cache, rows={
-                                        sid: row for sid, row in row_cache.rows.items() if sid in current_rows
-                                    })
-                        elif slim and use_fast_send:
-                            row_caches.pop(row_partition, None)
+                    # Question-bearing rows never enter this cache, even when
+                    # an expired question makes the full response uncacheable.
+                    if (encoded_rows is not None and (publish_response or not cacheable)
+                            and row_caches.get(row_partition) is previous_rows):
+                        row_caches[row_partition] = encoded_rows.cache
+                        row_caches.move_to_end(row_partition)
+                        if len(row_caches) > _SESSION_ROW_CACHE_LIMIT:
+                            row_caches.popitem(last=False)
+                        current_rows = encoded_rows.cache.rows
+                        for key, row_cache in row_caches.items():
+                            if key != row_partition and row_cache.rows.keys() - current_rows.keys():
+                                row_caches[key] = replace(row_cache, rows={
+                                    sid: row for sid, row in row_cache.rows.items() if sid in current_rows
+                                })
+                    elif publish_response and encoded_rows is None and slim and use_fast_send:
+                        row_caches.pop(row_partition, None)
         if leader:
             flight.response = entry
     finally:

@@ -828,28 +828,53 @@ def _evaluate_file(tool, tool_input, repo, worktree):
     return _decision('file' if paths else 'other')
 
 
-def _shell_segments(command):
+def _quoted_worktree(worktree):
+    return '"' + re.sub(r'([\\$"\x60])', r'\\\1', worktree) + '"'
+
+
+def _shell_segments(command, worktree):
     """Split a simple shell command list, preserving quoted operators as words."""
-    words, redirects = [], False
+    words, invocation_words = [], []
+    redirects = redirect_operand = False
+    fd_end = -1
+    literal_worktree = False
+    quoted_worktree = _quoted_worktree(worktree)
     for token in _SHELL_TOKEN.finditer(command):
         raw = token.group()
         if token.lastgroup == 'space':
             continue
         if token.lastgroup == 'separator':
             if words:
-                yield words, redirects, raw
-                words, redirects = [], False
+                yield words, redirects, raw, literal_worktree, invocation_words
+                words, invocation_words = [], []
+                redirects = redirect_operand = False
+                fd_end = -1
+                literal_worktree = False
             elif raw != '\n':
                 raise ValueError('empty shell segment')
             continue
         if token.lastgroup == 'redirect':
             redirects = True
+            if fd_end == token.start():
+                invocation_words.pop()
+            redirect_operand = '&' not in raw
             continue
-        if token.lastgroup != 'word' or raw.startswith('#') or '\x60' in raw or '$(' in raw:
+        # Recognize the exact escaped worktree operand without mistaking its
+        # literal dollars and backticks for shell expansions.
+        if words == ['cd'] and raw == quoted_worktree:
+            literal_worktree = True
+            parts = [worktree]
+        elif token.lastgroup != 'word' or raw.startswith('#') or '\x60' in raw or '$(' in raw:
             raise ValueError('unsupported shell syntax')
-        words.extend(shlex.split(raw))
+        else:
+            parts = shlex.split(raw)
+        words.extend(parts)
+        if not redirect_operand:
+            invocation_words.extend(parts)
+        fd_end = token.end() if not redirect_operand and raw.isascii() and raw.isdecimal() else -1
+        redirect_operand = False
     if words:
-        yield words, redirects, ''
+        yield words, redirects, '', literal_worktree, invocation_words
 
 
 def _resolve_directory(value, cwd, worktree):
@@ -954,12 +979,12 @@ def _command_anchored(segments, cwd, repo, worktree, *, depth=0):
         return False, ''
     initial_cwd = cwd
     # Corrections for explicit main-repo paths take precedence over missing anchors.
-    for words, _, _ in segments:
+    for words, _, _, _, _ in segments:
         mapped = _command_path_violation(words, '', repo, worktree)
         if mapped:
             return False, mapped
     previous = ''
-    for words, redirects, following in segments:
+    for words, redirects, following, literal_worktree, invocation_words in segments:
         invocation = _shell_invocation(words)
         if invocation is None:
             return False, ''
@@ -986,7 +1011,9 @@ def _command_anchored(segments, cwd, repo, worktree, *, depth=0):
             value = args[0] if len(args) == 1 else ''
             # Only absolute and dot-relative destinations bypass an inherited CDPATH.
             explicit = os.path.isabs(value) or value in {'.', '..'} or value.startswith(('./', '../'))
-            destination = _resolve_directory(value, cwd, worktree) if explicit else ''
+            destination = worktree if literal_worktree and value == worktree else (
+                _resolve_directory(value, cwd, worktree) if explicit else ''
+            )
             if not destination or redirects:
                 return False, ''
             # Only the successful side of && can rely on a newly executed cd.
@@ -998,17 +1025,32 @@ def _command_anchored(segments, cwd, repo, worktree, *, depth=0):
             if redirects or not _environment_probe(program, args):
                 return False, ''
         if executable in _SHELLS:
-            nested = list(_shell_segments(_shell_script(args)))
-            anchored, mapped = _command_anchored(nested, cwd, repo, worktree, depth=depth + 1)
-            if not anchored:
-                return False, mapped
+            script, operands = _shell_payload(args)
+            if operands and redirects:
+                # Redirection operands still count as paths, but do not turn
+                # a shell reading its standard input into a script invocation.
+                shell = _shell_invocation(invocation_words)
+                _, operands = _shell_payload(shell[1:]) if shell and shell[0] == program else ('', [])
+            if not operands:
+                nested = list(_shell_segments(script, worktree))
+                anchored, mapped = _command_anchored(nested, cwd, repo, worktree, depth=depth + 1)
+                if not anchored:
+                    return False, mapped
+            elif not operands[0] or operands[0] == '-' or any(char in operands[0] for char in '$*?[') or (
+                os.path.realpath(os.path.join(cwd, operands[0])) in {'/dev/stdin', '/dev/fd/0'}
+            ):
+                return False, ''
         if following in {';', '\n', '||'} and cwd != initial_cwd:
             cwd = ''
         previous = following
     return True, ''
 
 
-def _evaluate_command(tool_input, repo, worktree):
+def _simple_worktree_command_denial(worktree):
+    return _decision('command', f'请将命令拆成可单独校验的简单命令，在隔离目录 {worktree} 内执行。', worktree)
+
+
+def _evaluate_command(tool_input, repo, worktree, *, supports_overwrite=False, check_retry=True):
     commands = list(_arguments(tool_input, _COMMAND_KEYS))
     if len(commands) != 1:
         return _decision('command', f'请提供一条可校验的终端命令，并将工作目录设为 {worktree}', worktree)
@@ -1016,18 +1058,26 @@ def _evaluate_command(tool_input, repo, worktree):
     directories = list(_arguments(tool_input, _DIRECTORY_KEYS))
     cwd = _resolve_directory(directories[0], '', worktree) if len(directories) == 1 else ''
     try:
-        segments = list(_shell_segments(command))
+        segments = list(_shell_segments(command, worktree))
         anchored, mapped = _command_anchored(segments, cwd, repo, worktree)
     except ValueError:
         anchored, mapped = False, ''
         segments = []
     if segments and anchored:
         return _decision('command')
+    if segments and not mapped and not directories and check_retry and isinstance(tool_input, dict):
+        keys = [key for key in tool_input if _normalize_key(key) in _COMMAND_KEYS]
+        if len(keys) == 1 and tool_input[keys[0]] == command:
+            overwrite = {keys[0]: f'cd {_quoted_worktree(worktree)} && {command}'}
+            verdict = _evaluate_command({**tool_input, **overwrite}, repo, worktree, check_retry=False)
+            if verdict['allow']:
+                verdict['overwrite'] = overwrite
+                return verdict
+            if supports_overwrite:
+                return verdict
     if mapped:
         return _decision('command', f'命令引用了隔离区外的工作路径，请改用 Worktree 路径：{mapped}', mapped)
-    quoted = '"' + re.sub(r'([\\$"\x60])', r'\\\1', worktree) + '"'
-    retry = f'cd {quoted} && {command}'
-    return _decision('command', f'请将命令拆为可校验的步骤，在隔离目录内执行。可用以下写法重试：\n{retry}', worktree)
+    return _simple_worktree_command_denial(worktree)
 
 
 def _command_substitution_end(command, start, *, backtick, depth):
@@ -1381,7 +1431,7 @@ def evaluate_worktree_deploy_command(tool_name, tool_input, *, repo_root, worktr
 
 
 def evaluate_antigravity_tool_call(tool_name, tool_input, *, repo_root, worktree_path,
-                                   branch_name='', target_branch=''):
+                                   branch_name='', target_branch='', supports_overwrite=False):
     tool = _normalize_key(tool_name)
     category = 'command' if tool in (_SHELL_TOOLS | _TERMINAL_INPUT_TOOLS) else 'file'
     try:
@@ -1393,12 +1443,21 @@ def evaluate_antigravity_tool_call(tool_name, tool_input, *, repo_root, worktree
         if tool in _TERMINAL_INPUT_TOOLS:
             return _decision('command', f'无法核验已有终端的当前目录，请在 {worktree} 中发起新命令。', worktree)
         if category == 'command':
-            verdict = _evaluate_command(tool_input, repo, worktree)
+            verdict = _evaluate_command(tool_input, repo, worktree, supports_overwrite=supports_overwrite)
             if verdict['allow']:
+                overwrite = verdict.get('overwrite')
+                effective_input = {**tool_input, **overwrite} if overwrite else tool_input
                 deploy = evaluate_worktree_deploy_command(
-                    tool_name, tool_input, repo_root=repo, worktree_path=worktree,
+                    tool_name, effective_input, repo_root=repo, worktree_path=worktree,
                     branch_name=branch_name, target_branch=target_branch,
                 )
+                if overwrite and not supports_overwrite:
+                    if not deploy['allow']:
+                        return _simple_worktree_command_denial(worktree)
+                    retry = next(iter(overwrite.values()))
+                    return _decision(
+                        'command', f'请在隔离目录内执行命令。可用以下写法重试：\n{retry}', worktree,
+                    )
                 if not deploy['allow']:
                     return deploy
             return verdict

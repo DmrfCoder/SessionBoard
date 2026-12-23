@@ -253,6 +253,8 @@ def normalize(raw, *, gemini_home=None):
         if isinstance(raw_ls_port, int) and not isinstance(raw_ls_port, bool) and 1 <= raw_ls_port <= 65535
         else None
     )
+    raw_parent_pid = raw.get('hookParentPid')
+    hook_parent_pid = raw_parent_pid if type(raw_parent_pid) is int and raw_parent_pid > 1 else None
     ann_title, ann_archived = annotation_info(native, gemini_home)
     prompt = clean_user_input(raw.get('lastUserInput'))
     transcript, isolated_foreign_root, isolated_background = _transcript_state(raw, native, gemini_home)
@@ -276,6 +278,7 @@ def normalize(raw, *, gemini_home=None):
         'annotation_title': ann_title,
         'annotation_archived': ann_archived,
         'ls_http_port': ls_http_port,
+        'hook_parent_pid': hook_parent_pid,
         'raw_last_user_input': _text(raw.get('lastUserInput'), 32000),
         'tool_name': tool_name,
         'tool_input': tool_args,

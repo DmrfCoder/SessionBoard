@@ -6,7 +6,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from tatai.core import final_gate, goal_anchor, teams, turn_triggers, worktree_integrator
@@ -658,21 +658,22 @@ class FinalGateTests(unittest.TestCase):
         self.assertEqual((target['host'], target['harness'], target['model']),
                          ('antigravity', 'app', 'gemini-4-neon-medium'))
         verdict = {'verdict': 'PASS', 'summary': '核对通过', 'hard_issues': [], 'advisory_notes': []}
-        jobs, polls, seen_registered = [], {'n': 0}, []
+        jobs, seen_registered = [], []
 
         def run_job(job, **kwargs):
             jobs.append(job)
             return {'ok': True, 'conversation_id': 'ABC-123', 'stdout': '', 'stderr': ''}
 
-        def summaries():
-            polls['n'] += 1
-            seen_registered.append(final_gate.is_app_gate_conversation('abc-123'))
-            return ({'abc-123': {'idle': polls['n'] >= 2}}, set())
+        def probe(conv, *, transcript_path):
+            self.assertEqual((conv, transcript_path), ('abc-123', '/tmp/t.jsonl'))
+            seen_registered.append(final_gate.is_app_gate_conversation(conv))
+            return {'known': True, 'idle': len(seen_registered) >= 2}
 
         with patch.object(agy_app, 'run_direct_agentapi_job', side_effect=run_job), \
                 patch.object(agy_app, 'schedule_hide_background_conversation') as hide, \
-                patch.object(antigravity_sessions, 'desktop_summaries', side_effect=summaries), \
-                patch.object(antigravity_sessions, 'find_transcript', return_value='/tmp/t.jsonl'), \
+                patch.object(antigravity_sessions, 'desktop_summaries', side_effect=AssertionError('full scan')) as scan, \
+                patch.object(antigravity_sessions, 'probe_conversation_status', side_effect=probe), \
+                patch.object(antigravity_sessions, 'find_transcript', return_value='/tmp/t.jsonl') as find, \
                 patch.object(antigravity_sessions, 'latest_final_answer_step',
                              return_value=(7, '```json\n' + json.dumps(verdict, ensure_ascii=False) + '\n```')), \
                 patch.object(final_gate, 'APP_GATE_POLL_INTERVAL', 0.01), \
@@ -687,7 +688,9 @@ class FinalGateTests(unittest.TestCase):
         self.assertTrue(job['prompt'].startswith('<tower-final-gate-probe>'))
         self.assertIn('严禁修改', job['prompt'])
         hide.assert_called_once_with('abc-123', force=True)
-        self.assertEqual(polls['n'], 2)
+        scan.assert_not_called()
+        find.assert_called_once_with('abc-123')
+        self.assertEqual(len(seen_registered), 2)
         self.assertTrue(all(seen_registered))
         self.assertFalse(final_gate.is_app_gate_conversation('abc-123'))
         # The board treats the probe as a hidden background job.
@@ -712,8 +715,9 @@ class FinalGateTests(unittest.TestCase):
 
         with patch.object(agy_app, 'run_direct_agentapi_job', side_effect=run_job), \
                 patch.object(agy_app, 'schedule_hide_background_conversation'), \
-                patch.object(antigravity_sessions, 'desktop_summaries',
-                             return_value=({'norm-123': {'idle': True}}, set())), \
+                patch.object(antigravity_sessions, 'desktop_summaries', side_effect=AssertionError('full scan')), \
+                patch.object(antigravity_sessions, 'probe_conversation_status',
+                             return_value={'known': True, 'idle': True}), \
                 patch.object(antigravity_sessions, 'find_transcript', return_value='/tmp/t.jsonl'), \
                 patch.object(antigravity_sessions, 'latest_final_answer_step',
                              return_value=(1, '{"ok": true}')), \
@@ -776,8 +780,9 @@ class FinalGateTests(unittest.TestCase):
         with (patch.object(final_gate, '_app_probe_pool', final_gate.OrderedDict()),
               patch.object(agy_app, 'run_direct_agentapi_job', side_effect=run_job),
               patch.object(agy_app, 'schedule_hide_background_conversation') as hide,
-              patch.object(antigravity_sessions, 'desktop_summaries',
-                           side_effect=lambda: ({conv: {'idle': True} for conv in steps}, set())),
+              patch.object(antigravity_sessions, 'desktop_summaries', side_effect=AssertionError('full scan')) as scan,
+              patch.object(antigravity_sessions, 'probe_conversation_status',
+                           return_value={'known': True, 'idle': True}),
               patch.object(antigravity_sessions, 'find_transcript', side_effect=lambda conv: conv),
               patch.object(antigravity_sessions, 'latest_final_answer_step', side_effect=latest),
               patch.object(final_gate, 'APP_GATE_POLL_INTERVAL', 0)):
@@ -805,6 +810,7 @@ class FinalGateTests(unittest.TestCase):
                 self.assertEqual(call(sid='other')['conv'], 'probe-8')
                 self.assertEqual(call()['conv'], 'probe-16')
                 self.assertEqual(len(final_gate._app_probe_pool), 2)
+        scan.assert_not_called()
 
     def test_antigravity_probe_reuse_timeout_does_not_create_another_conversation(self):
         import antigravity_sessions
@@ -821,8 +827,9 @@ class FinalGateTests(unittest.TestCase):
                            return_value={'ok': True, 'conversation_id': 'probe'}) as run,
               patch.object(agy_app, 'schedule_hide_background_conversation'),
               patch.object(agy_app, 'cancel_antigravity_invocation') as cancel,
-              patch.object(antigravity_sessions, 'desktop_summaries',
-                           return_value=({'probe': {'idle': True}}, set())),
+              patch.object(antigravity_sessions, 'desktop_summaries', side_effect=AssertionError('full scan')) as scan,
+              patch.object(antigravity_sessions, 'probe_conversation_status',
+                           return_value={'known': True, 'idle': True}),
               patch.object(antigravity_sessions, 'find_transcript', return_value='/tmp/probe.jsonl'),
               patch.object(antigravity_sessions, 'latest_final_answer_step', return_value=(1, '{"ok": true}'))):
             self.assertEqual(final_gate._evaluate_via_antigravity_app(
@@ -837,6 +844,33 @@ class FinalGateTests(unittest.TestCase):
                          ['new_conversation', 'send_message'])
         clock.sleep.assert_called_once_with(1.0)
         cancel.assert_called_once_with('probe')
+        scan.assert_not_called()
+
+    def test_antigravity_app_gate_waits_for_summary_and_late_transcript(self):
+        import antigravity_sessions
+        from tatai.hosts.antigravity import app as agy_app
+
+        path = '/tmp/t.jsonl'
+        verdict = passing_verdict()
+        idle = {'known': True, 'idle': True}
+        with (
+            patch.object(agy_app, 'run_direct_agentapi_job', return_value={'ok': True, 'conversation_id': 'c1'}),
+            patch.object(agy_app, 'schedule_hide_background_conversation'),
+            patch.object(antigravity_sessions, 'desktop_summaries', side_effect=AssertionError('full scan')),
+            patch.object(antigravity_sessions, 'find_transcript', side_effect=[None, None, path]) as find,
+            patch.object(antigravity_sessions, 'probe_conversation_status',
+                         side_effect=[{'known': False, 'idle': True}, idle, idle]) as probe,
+            patch.object(antigravity_sessions, 'latest_final_answer_step',
+                         side_effect=[None, (3, json.dumps(verdict))]) as answer,
+            patch.object(final_gate, 'APP_GATE_POLL_INTERVAL', 0),
+        ):
+            result = final_gate._evaluate_via_antigravity_app({}, '/tmp', 'p', timeout=5, stop_event=None)
+        self.assertEqual(result, verdict)
+        self.assertEqual(probe.call_args_list, [
+            call('c1', transcript_path=None), call('c1', transcript_path=None), call('c1', transcript_path=path),
+        ])
+        self.assertEqual(find.call_args_list, [call('c1')] * 3)
+        self.assertEqual(answer.call_args_list, [call(path)] * 2)
 
     def test_antigravity_app_gate_failures_are_controlled_errors(self):
         import antigravity_sessions
@@ -854,26 +888,36 @@ class FinalGateTests(unittest.TestCase):
         common = [
             patch.object(agy_app, 'run_direct_agentapi_job', return_value={'ok': True, 'conversation_id': 'c1'}),
             patch.object(agy_app, 'schedule_hide_background_conversation'),
+            patch.object(antigravity_sessions, 'desktop_summaries', side_effect=AssertionError('full scan')),
             patch.object(antigravity_sessions, 'find_transcript', return_value='/tmp/t.jsonl'),
             patch.object(final_gate, 'APP_GATE_POLL_INTERVAL', 0.01),
         ]
         for p in common:
             p.start()
         self.addCleanup(lambda: [p.stop() for p in common])
-        with patch.object(antigravity_sessions, 'desktop_summaries', return_value=({'c1': {'idle': True}}, set())), \
+        with patch.object(antigravity_sessions, 'probe_conversation_status', return_value={'known': True, 'idle': True}), \
                 patch.object(antigravity_sessions, 'latest_final_answer_step', return_value=(3, '我认为通过')):
             result = final_gate.evaluate(target, '', **call)
         self.assertEqual(result['verdict'], 'ERROR')
-        with patch.object(antigravity_sessions, 'desktop_summaries', return_value=({'c1': {'idle': False}}, set())), \
-                patch.object(antigravity_sessions, 'latest_final_answer_step', return_value=None):
+        with (
+            patch.object(agy_app, 'cancel_antigravity_invocation') as cancel,
+            patch.object(antigravity_sessions, 'probe_conversation_status',
+                         return_value={'known': True, 'idle': False}) as probe,
+        ):
             result = final_gate.evaluate(target, '', timeout=0, **call)
-        self.assertEqual(result['verdict'], 'ERROR')
-        self.assertIn('超过', result['error'])
-        stop = threading.Event()
-        stop.set()
-        with patch.object(antigravity_sessions, 'desktop_summaries', return_value=({}, set())):
+            self.assertEqual(result['verdict'], 'ERROR')
+            self.assertIn('超过', result['error'])
+            probe.assert_not_called()
+            cancel.assert_called_once_with('c1')
+            cancel.reset_mock()
+
+            stop = Mock()
+            stop.is_set.side_effect = [False, True]
             with self.assertRaises(InterruptedError):
                 final_gate._evaluate_via_antigravity_app(target, '/tmp', 'p', timeout=5, stop_event=stop)
+            stop.wait.assert_called_once()
+            probe.assert_called_once_with('c1', transcript_path='/tmp/t.jsonl')
+            cancel.assert_called_once_with('c1')
         self.assertFalse(final_gate.is_app_gate_conversation('c1'))
 
     def test_process_cleanup_preserves_interrupt_when_descendant_keeps_pipe(self):

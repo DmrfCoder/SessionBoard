@@ -196,9 +196,8 @@ class SecureSession:
         self._conn_consumed = 0
         self._pending_total = 0
         self._created = now
-        self._last_sent = now
+        self._last_ping_sent = now
         self._last_received = now
-        self._sent_since_tick = False
         self._ping_counter = 0
 
     def _has_queued_data(self):
@@ -265,8 +264,6 @@ class SecureSession:
             records.append(layer.seal(frame))
             if frame[0] == MuxType.CLOSE:
                 break
-        if records:
-            self._sent_since_tick = True
         return records
 
     # ----- lifecycle ----------------------------------------------------------------------------------------------
@@ -307,16 +304,15 @@ class SecureSession:
     def tick(self, now):
         if self.state == 'closed':
             return []
-        if self._sent_since_tick:
-            self._last_sent = now
-            self._sent_since_tick = False
         if now - self._last_received >= self._idle_timeout:
             return self._fail(ErrorCode.TIMEOUT)
         if self.role == 'agent' and now - self._created >= self._max_session_seconds:
             return self._fail(ErrorCode.REKEY)
-        if self.state == 'open' and now - self._last_sent >= self.heartbeat:
+        # Outbound application data does not confirm the peer is alive.
+        if (self.state == 'open' and now - self._last_received >= self.heartbeat
+                and now - self._last_ping_sent >= self.heartbeat):
             self.ping()
-            self._last_sent = now
+            self._last_ping_sent = now
         return []
 
     def ping(self):
