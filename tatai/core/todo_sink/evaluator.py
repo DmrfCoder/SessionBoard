@@ -60,8 +60,23 @@ def _visible(board, row, continuations, workers, deploys):
 
 
 def _hidden_deploys(board):
-    from tatai.web.handlers.worktree import hidden_deploy_session_ids
-    return hidden_deploy_session_ids(board) if getattr(board, 'worktree_store', None) is not None else set()
+    from tatai.core import events, worktree_integrator
+    from tatai.web.handlers import worktree
+
+    store = getattr(board, 'worktree_store', None)
+    if store is None:
+        return set()
+    snapshot = events._worktree_snapshot(board, store)
+    if snapshot is None:
+        list_integrators = getattr(store, 'list_repo_integrators', None)
+        rows = list_integrators() if callable(list_integrators) else worktree.worktree_store(board).list_repo_integrators()
+        deployments = worktree.deployment_records(board)
+    else:
+        rows = snapshot['repo_integrators']
+        deployments, _ = events._worktree_record_maps(board, snapshot)
+    return worktree.hidden_deploy_session_ids(
+        board, records=deployments, integrator_children=worktree_integrator.hidden_session_ids(board, rows=rows),
+    )
 
 
 def list_recent_unarchived_sessions(board, *, days=14, now=None):
@@ -153,7 +168,7 @@ def find_superseded_blocked_sessions(worktree_store, repo_root, target_branch, *
     return list(dict.fromkeys(sid for sid in candidates if sid and sid not in excluded))
 
 
-def _metadata_context(board, session_id):
+def _metadata_context(board, session_id, snapshot=None):
     from tatai.core.board import board_archived
 
     sid = resolve_session_root(board, session_id)
@@ -185,9 +200,11 @@ def _metadata_context(board, session_id):
     row['title'] = title or row.get('custom_title') or row.get('title') or row.get('auto_title')
     worktree = dict(_mapping(row.get('worktree')))
     if store is not None:
-        record = store.get_worktree(sid)
+        records = None if snapshot is None else snapshot['worktrees']
+        record = (store.get_worktree(sid) if records is None else
+                  next((record for record in records if record['session_id'] == sid), None))
         if not record:
-            record = next((record for record in store.list_worktrees()
+            record = next((record for record in (store.list_worktrees() if records is None else records)
                            if _mapping(record.get('meta')).get('bound_session_id') == sid
                            or (row.get('cwd') and record.get('worktree_path') == row['cwd'])), None)
         worktree.update(_mapping(record))
@@ -214,7 +231,7 @@ def _exclusion(ctx, blacklist):
     }
 
 
-def _enrich_context(board, ctx):
+def _enrich_context(board, ctx, snapshot=None):
     sid = ctx['session_id']
     store = getattr(board, 'worktree_store', None)
     team = ctx['team']
@@ -251,10 +268,15 @@ def _enrich_context(board, ctx):
         job = _mapping(store.get_latest_integration_job(record_id))
         ctx['integration_job'] = job
         repo_root = ctx['repo_root'] or job.get('repo_root') or ctx.get('project_root')
-        ctx['batch_history'] = _batches(store, repo_root)
+        integrators = None if snapshot is None else snapshot['repo_integrators']
+        if integrators is None:
+            ctx['batch_history'] = _batches(store, repo_root)
+        else:
+            integrator = next((row for row in integrators if row['repo_root'] == str(repo_root)), None)
+            ctx['batch_history'] = _record_batches(integrator)
         if not ctx['batch_history'] and not ctx['repo_root'] and not job:
             # Implicit deployments may name an ordinary board session without a worktree.
-            for record in store.list_repo_integrators():
+            for record in store.list_repo_integrators() if integrators is None else integrators:
                 batches = _record_batches(record)
                 if any(ids.intersection(_sources(batch)) for batch in batches):
                     ctx['batch_history'] = batches
@@ -294,13 +316,17 @@ def _read_last_messages(board, ctx):
 
 
 def extract_session_context(board, session_id, *, include_transcript=False, blacklist=None, metadata_only=False):
-    ctx = _metadata_context(board, session_id)
+    from tatai.core import events
+
+    store = getattr(board, 'worktree_store', None)
+    snapshot = events._worktree_snapshot(board, store) if store is not None else None
+    ctx = _metadata_context(board, session_id, snapshot)
     ctx.update(_exclusion(ctx, blacklist))
     if ctx['exclusion_reasons']:
         return {key: ctx[key] for key in ('session_id', 'is_l4', 'is_self_meta', 'exclusion_reasons')}
     if metadata_only or not ctx['exists'] or ctx['archived']:
         return ctx
-    _enrich_context(board, ctx)
+    _enrich_context(board, ctx, snapshot)
     if include_transcript and not ctx['archived'] and _visible(board, ctx, set(), set(), _hidden_deploys(board)):
         ctx['assistant_text'], ctx['user_text'] = _read_last_messages(board, ctx)
     return ctx
@@ -360,7 +386,7 @@ def close_fields(reason):
 
 
 def evaluate_session_todo(board, session_id, *, config, allow_natural_followup=False,
-                          model_classifier=None, now=None):
+                          model_classifier=None, now=None, hidden_deploys=None):
     ctx = extract_session_context(board, session_id, blacklist=config.privacy_blacklist)
     decision = {key: ctx[key] for key in ('session_id', 'is_l4', 'is_self_meta', 'exclusion_reasons')}
     if ctx['exclusion_reasons']:
@@ -369,7 +395,9 @@ def evaluate_session_todo(board, session_id, *, config, allow_natural_followup=F
     if not ctx['exists'] or ctx['archived']:
         return dict(decision, kind='close', event_fields=close_fields('session_archived'))
     sid = ctx['session_id']
-    if not _visible(board, ctx, set(), set(), _hidden_deploys(board)):
+    if hidden_deploys is None:
+        hidden_deploys = _hidden_deploys(board)
+    if not _visible(board, ctx, set(), set(), hidden_deploys):
         return dict(decision, kind='noop', hidden=True)
     if sid in teams.all_hidden_worker_session_ids(
         data_dir=getattr(getattr(board, 'worktree_store', None), 'data_dir', None)

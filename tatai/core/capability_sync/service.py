@@ -298,6 +298,7 @@ class CapabilitySyncService:
                 if trigger is not None and not self._stopping.is_set():
                     self.sync_now(trigger=trigger)
                     due = None
+                    timeout = min(LOCAL_WATCH_INTERVAL, interval)
                     next_remote = time.monotonic() + interval
                     last_mono, last_wall = time.monotonic(), time.time()
             except (OSError, ValueError, RuntimeError):
@@ -1047,7 +1048,8 @@ class CapabilitySyncService:
                 self._observed = self._fingerprint(repos) if len(pull_only_scopes) < len(repos) else None
             finally:
                 self._writing = False
-                self._wake.set()
+                if threading.current_thread() is not self._thread:
+                    self._wake.set()
         self._notify()
         return {'ok': state['dedup']['ok'] and all(result['ok'] for result in results.values()),
                 'repos': results, 'dedup': state['dedup'], 'trigger': trigger}

@@ -150,6 +150,30 @@ class CapabilitySyncServiceTests(unittest.TestCase):
         self.assertEqual(sync.call_count, 2)
         self.assertEqual(clears, [0, 1])
 
+    def test_due_local_sync_restores_normal_timeout(self):
+        from tatai.core.capability_sync import service as module
+        config = models.load_config(self.a.data_dir)
+        config.update(enabled=True, auto_sync=True, poll_interval_sec=300, debounce_sec=2)
+        config['repos'] = self.repos()
+        clock = [0.]
+        waits = []
+
+        def wait(timeout):
+            waits.append(timeout)
+            clock[0] += timeout
+            if len(waits) == 3:
+                self.a._stopping.set()
+
+        with patch.object(module.models, 'load_config', return_value=config), \
+             patch.object(module.time, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(module.time, 'time', side_effect=lambda: clock[0]), \
+             patch.object(self.a._wake, 'wait', side_effect=wait), \
+             patch.object(self.a, '_fingerprint', side_effect=[{}, {'edit': 1}, {'edit': 1}]), \
+             patch.object(self.a, 'sync_now') as sync:
+            self.a._watch()
+        self.assertEqual([call.kwargs['trigger'] for call in sync.call_args_list], ['poll', 'local_change'])
+        self.assertEqual(waits, [module.LOCAL_WATCH_INTERVAL, 2, module.LOCAL_WATCH_INTERVAL])
+
     def test_watch_scans_outside_lock_and_respects_local_interval(self):
         from tatai.core.capability_sync import service as module
         for interval, expected in ((300, 15.0), (0.15, 0.15)):

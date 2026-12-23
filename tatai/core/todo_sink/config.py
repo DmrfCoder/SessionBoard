@@ -1,6 +1,7 @@
 """Read the optional, private Todo sink settings without exposing credentials."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 import ipaddress
 import json
 import os
@@ -22,6 +23,7 @@ MAX_HTTP_TIMEOUT_SECONDS = 5.0
 _BLACKLIST_KEYS = ('excluded_paths', 'excluded_projects', 'excluded_topics', 'excluded_session_ids')
 _HOST_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', re.I | re.ASCII)
 _ENCODED_UNSAFE = re.compile(r'%(?:0[0-9a-f]|1[0-9a-f]|7f|5c)', re.I)
+_STAT_ERROR = object()
 _TOKEN_HEADER = re.compile(r'(?i)x-focus-ingest-token\s*[:=]\s*[^\r\n]*')
 
 
@@ -121,51 +123,104 @@ def load_privacy_blacklist(config_data=None, *, env=None):
     return rules
 
 
-def load_sink_config(config_path=None, *, env=None, default_port=50544):
-    env = os.environ if env is None else env
-    raw_path = config_path if config_path is not None else (env.get(CONFIG_ENV_VAR) or DEFAULT_CONFIG_PATH)
-    config = TodoSinkConfig()
+def _config_file_key(path):
     try:
-        path = Path(raw_path).expanduser()
-        config.config_path = str(path)
-        data = json.loads(_read_private_file(path))
+        info = path.lstat()
     except FileNotFoundError:
+        return None
+    except OSError:
+        return _STAT_ERROR
+    # Permission changes must invalidate a cached decision even without a write.
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size,
+            info.st_ctime_ns, info.st_mode, info.st_uid)
+
+
+@lru_cache(maxsize=32)
+def _sink_config_settings(path, file_key, uid, home, default_port):
+    config = TodoSinkConfig(config_path=str(path))
+    if file_key is None:
         config.disabled_reason = 'config_missing'
-        return config
-    except (OSError, ValueError, TypeError, RuntimeError):
+        return config, {}
+    try:
+        data = json.loads(_read_private_file(path))
+    except PermissionError:
         config.disabled_reason = 'config_unavailable'
-        return config
+        return config, {}
+    except (ValueError, TypeError, RuntimeError):
+        config.disabled_reason = 'config_unavailable'
+        return config, {}
     if not isinstance(data, dict):
         config.disabled_reason = 'config_invalid'
-        return config
+        return config, {}
     if data.get('enabled') is not True:
         config.disabled_reason = 'config_disabled'
-        return config
+        return config, {}
     node = data.get('node')
     if not isinstance(node, str) or node not in DEFAULT_ENDPOINTS:
         config.disabled_reason = 'invalid_node'
-        return config
+        return config, {}
     endpoint = data.get('endpoint', DEFAULT_ENDPOINTS[node])
     ui_base_url = data.get('ui_base_url', f'http://127.0.0.1:{default_port}')
     if not validate_http_url(endpoint) or '#' in endpoint:
         config.disabled_reason = 'invalid_endpoint'
-        return config
+        return config, {}
     if not validate_http_url(ui_base_url) or '?' in ui_base_url or '#' in ui_base_url:
         config.disabled_reason = 'invalid_ui_base_url'
-        return config
+        return config, {}
 
     token_path = data.get('token_path')
     if not isinstance(token_path, str) or not token_path.strip():
         config.disabled_reason = 'token_missing'
-        return config
-    _, reason = load_ingest_token(token_path)
-    if reason:
-        config.disabled_reason = reason
-        return config
-    config.enabled = True
+        return config, {}
     config.node = node
     config.endpoint = endpoint
     config.token_path = str(Path(token_path).expanduser())
     config.ui_base_url = ui_base_url.rstrip('/')
-    config.privacy_blacklist = load_privacy_blacklist(data, env=env)
-    return config
+    blacklist = {key: data[key] for key in (*_BLACKLIST_KEYS, 'privacy_blacklist_path') if key in data}
+    return config, blacklist
+
+
+@lru_cache(maxsize=32)
+def _sink_config_with_dependencies(path, file_key, uid, home, default_port, env_signature,
+                                   token_key, blacklist_key):
+    config, data = _sink_config_settings(path, file_key, uid, home, default_port)
+    _, reason = load_ingest_token(config.token_path)
+    if reason:
+        return TodoSinkConfig(disabled_reason=reason)
+    return replace(config, enabled=True, privacy_blacklist=load_privacy_blacklist(
+        data, env=dict(env_signature),
+    ))
+
+
+def load_sink_config(config_path=None, *, env=None, default_port=50544):
+    env = os.environ if env is None else env
+    raw_path = config_path if config_path is not None else (env.get(CONFIG_ENV_VAR) or DEFAULT_CONFIG_PATH)
+    display_path = ''
+    try:
+        display_path = Path(raw_path).expanduser()
+        # Keep the final path component intact so O_NOFOLLOW still rejects symlinks.
+        path = display_path.absolute()
+        key = _config_file_key(path)
+        uid, home = os.getuid(), os.environ.get('HOME')
+        if key is _STAT_ERROR:
+            return TodoSinkConfig(config_path=str(display_path), disabled_reason='config_unavailable')
+        config, data = _sink_config_settings(path, key, uid, home, default_port)
+        if not config.token_path:
+            return replace(config, config_path=str(display_path))
+        env_signature = tuple((name, env.get(name)) for name in (CONFIG_ENV_VAR, PRIVACY_BLACKLIST_ENV_VAR))
+        token_key = _config_file_key(Path(config.token_path))
+        blacklist_path = data.get('privacy_blacklist_path') or env.get(PRIVACY_BLACKLIST_ENV_VAR)
+        try:
+            blacklist_key = _config_file_key(Path(blacklist_path or DEFAULT_PRIVACY_BLACKLIST_PATH).expanduser())
+        except (ValueError, TypeError, RuntimeError):
+            blacklist_key = _STAT_ERROR
+        load = _sink_config_with_dependencies
+        if token_key is _STAT_ERROR or blacklist_key is _STAT_ERROR:
+            load = load.__wrapped__
+        config = load(path, key, uid, home, default_port, env_signature, token_key, blacklist_key)
+        return replace(config, config_path=str(display_path),
+                       privacy_blacklist={name: list(values) for name, values in config.privacy_blacklist.items()})
+    except FileNotFoundError:
+        return TodoSinkConfig(config_path=str(display_path), disabled_reason='config_missing')
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return TodoSinkConfig(config_path=str(display_path), disabled_reason='config_unavailable')

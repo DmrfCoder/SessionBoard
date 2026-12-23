@@ -1,6 +1,6 @@
 """Accept lifecycle notifications and deliver the resulting durable Todo events."""
 
-from collections import Counter
+from collections import Counter, defaultdict, deque
 import queue
 import sqlite3
 import threading
@@ -12,7 +12,7 @@ from tatai.storage.db import db_exists
 from .client import COUNTERS, OUTCOMES, post_tower_events
 from .config import MAX_HTTP_TIMEOUT_SECONDS, load_ingest_token, load_sink_config
 from .evaluator import (
-    close_fields, evaluate_session_todo, extract_session_context, find_superseded_blocked_sessions,
+    _hidden_deploys, close_fields, evaluate_session_todo, extract_session_context, find_superseded_blocked_sessions,
     list_recent_unarchived_sessions, resolve_session_root,
 )
 from .schema import (
@@ -39,6 +39,7 @@ class TodoSinkService:
         self._http_timeout = min(MAX_HTTP_TIMEOUT_SECONDS, max(0.1, http_timeout))
         self._queue = queue.SimpleQueue()
         self._retry_command = None
+        self._deferred_commands = deque()
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._worker = None
@@ -141,7 +142,7 @@ class TodoSinkService:
                         continue
                     break
                 delivery = self.flush_once()
-                delay = self.store.next_due_delay() if delivery.get('enabled') else None
+                delay = self.store.next_due_delay() if delivery.get('pending') else None
                 if delivery.get('backoff') or processed.get('errors') or delay == 0:
                     delay = min(self._backoff_base, delay) if delay else self._backoff_base
                 wait = _CONFIG_CHECK_SECONDS if delay is None else min(delay, _CONFIG_CHECK_SECONDS)
@@ -155,9 +156,9 @@ class TodoSinkService:
         return {item['canonical_key']: item for item in self.store.list_pending_outbox()
                 if item['node'] == config.node}
 
-    def _decision(self, sid, config, *, natural=False, now=None):
+    def _decision(self, sid, config, *, natural=False, now=None, hidden_deploys=None):
         return evaluate_session_todo(self.board, sid, config=config, allow_natural_followup=natural,
-                                     model_classifier=self._model_classifier, now=now)
+                                     model_classifier=self._model_classifier, now=now, hidden_deploys=hidden_deploys)
 
     def _explicit_close(self, sid, config, reason):
         ctx = extract_session_context(self.board, sid, blacklist=config.privacy_blacklist, metadata_only=True)
@@ -235,7 +236,7 @@ class TodoSinkService:
             return decision
         return self._explicit_close(sid, config, preferred)
 
-    def _command_decisions(self, command, config, pending, now):
+    def _command_decisions(self, command, config, pending, now, *, hidden_deploys=None):
         command_kind, sid, _, detail = command
         if command_kind == 'close':
             # Deleting a hidden worker does not archive its still-visible root.
@@ -274,7 +275,8 @@ class TodoSinkService:
             return
 
         reason = detail.get('reason')
-        decision = self._decision(sid, config, natural=command_kind == 'evaluate' and reason in _NATURAL_REASONS, now=now)
+        decision = self._decision(sid, config, natural=command_kind == 'evaluate' and reason in _NATURAL_REASONS,
+                                  now=now, hidden_deploys=hidden_deploys)
         trigger, event_type, seq = self._current(decision['session_id'], config, pending)
         if command_kind == 'watch':
             if (decision['kind'] == 'noop' and trigger == 'async_watch' and event_type == 'upsert'
@@ -286,6 +288,43 @@ class TodoSinkService:
             return
         yield decision
 
+    def _drain_commands(self):
+        commands = list(self._deferred_commands)
+        self._deferred_commands.clear()
+        # Bound the drain to what is queued on entry; producers may keep adding.
+        for _ in range(self._queue.qsize()):
+            try:
+                commands.append(self._queue.get_nowait())
+            except queue.Empty:
+                break
+
+        roots = {}
+        if any(command[0] in ('close', 'watch') for command in commands):
+            # A worker/continuation can deliver a barrier for its root.
+            try:
+                roots = {sid: resolve_session_root(self.board, sid)
+                         for sid in {command[1] for command in commands if command[0] != 'deploy'}}
+            except Exception:
+                # Only optimize ordering when alias membership is known.
+                roots = None
+        latest = defaultdict(dict)
+        for index, (kind, sid, _, _) in enumerate(commands):
+            root = roots.get(sid, sid) if roots is not None else sid
+            if kind == 'evaluate':
+                previous = latest[root].get(sid)
+                if previous is not None:
+                    commands[previous] = None
+                latest[root][sid] = index
+            elif kind == 'deploy' or roots is None:
+                # Deployments can affect implicit sources and superseded batches.
+                latest.clear()
+            else:
+                latest.pop(root, None)
+        batch = deque(command for command in commands if command is not None)
+        if self._retry_command is not None:
+            batch.appendleft(self._retry_command)
+        return batch
+
     def process_pending_events(self, *, now=None):
         result = Counter()
         with self._operations:
@@ -293,25 +332,27 @@ class TodoSinkService:
             self._enabled = config.enabled
             if not config.enabled:
                 return {'enabled': False, 'processed': 0}
-            if self._retry_command is None and self._queue.empty():
+            if self._retry_command is None and not self._deferred_commands and self._queue.empty():
                 return {'enabled': True, 'processed': 0}
             pending = self._pending(config)
-            budget = self._queue.qsize() + int(self._retry_command is not None)
-            for _ in range(budget):
-                command = self._retry_command
-                if command is None:
-                    try:
-                        command = self._queue.get_nowait()
-                    except queue.Empty:
-                        break
+            batch = self._drain_commands()
+            hidden_deploys = None
+            while batch:
+                command = batch.popleft()
                 current_time = time.time() if now is None else now
                 self._retry_command = None
                 try:
-                    for decision in self._command_decisions(command, config, pending, current_time):
+                    if command[0] == 'evaluate' and hidden_deploys is None:
+                        hidden_deploys = _hidden_deploys(self.board)
+                    if command[0] == 'deploy':
+                        hidden_deploys = None
+                    for decision in self._command_decisions(command, config, pending, current_time,
+                                                            hidden_deploys=hidden_deploys):
                         result[self._apply(decision, config, pending, current_time, command[2])] += 1
                     result['processed'] += 1
                 except (sqlite3.Error, OSError):
                     self._retry_command = command
+                    self._deferred_commands = batch
                     result['errors'] += 1
                     break
                 except Exception:
@@ -345,16 +386,18 @@ class TodoSinkService:
             self._enabled = config.enabled
             if not config.enabled:
                 return dict(stats, enabled=False)
-            token, _ = load_ingest_token(config.token_path)
-            if not token:
-                self._enabled = False
-                return dict(stats, enabled=False)
+            token = None
             pending = None
             for _ in range(max_batches):
                 current_time = time.time() if now is None else now
                 batch = self.store.claim_due_batch(current_time, source_node=config.node)
                 if not batch:
                     break
+                if token is None:
+                    token, _ = load_ingest_token(config.token_path)
+                    if not token:
+                        self._enabled = False
+                        return dict(stats, enabled=False)
                 safe = []
                 for item in batch:
                     # Recheck older durable entries before a retry can expose newly excluded data.
