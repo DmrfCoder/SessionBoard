@@ -32,6 +32,8 @@ _INTERRUPTED_DEPLOY_EVENTS = {'host_exited', 'host_idle_timeout', 'host_idle_ver
 _RESTART_LOST_MESSAGE = '服务重启后部署失联，请核对后重试'
 _RESTART_INTERRUPTED_AFTER_INSTALL = '本机安装已完成并重启生效，但部署会话在重启后中断，请核对是否还有剩余发布步骤'
 _IMPLICIT_SOURCE = 'merged_since_deploy'
+HANDOFF_REJECTION_PREFIX = 'worktree_handoff_rejected_'
+_HANDOFF_REJECTION_KEY = 'pending_handoff_rejection'
 _LOG = logging.getLogger(__name__)
 _HOSTS = {'codex', 'claude', 'antigravity', 'team'}
 
@@ -2606,10 +2608,89 @@ def schedule_post_deploy_continuations(board, batch):
         flush_pending_post_deploy_continuations(board, batch_id=batch['batch_id'])
 
 
+def _continuation_session_ready(board, sid):
+    from tatai.core.followup_state import session_busy
+    from tatai.web.handlers.worktree import _has_pending_cli_restart_resume
+
+    with board.lock:
+        task = board.sessions.get(sid)
+        return bool(
+            task and task.get('provider') != 'trae' and not task.get('status_pending')
+            and task.get('status') not in {'starting', 'launching', 'waiting_main', 'paused', 'paused_checkpoint'}
+            and not _has_pending_cli_restart_resume(board, sid)
+            and not session_busy(board, sid)
+        )
+
+
+def _update_handoff_rejection(store, record_id, expected, value, *, claim=False):
+    with store._write() as conn:
+        record = _read_continuation_record(store, conn, record_id)
+        if not record or record['meta'].get(_HANDOFF_REJECTION_KEY) != expected:
+            return False
+        if claim and record['meta'].get('auto_merge_armed') and record['status'] in worktree.AUTO_MERGE_STATUSES:
+            return False  # The integration receipt must settle before resuming the source turn.
+        record['meta'][_HANDOFF_REJECTION_KEY] = value
+        return _write_callback_meta(store, conn, record)
+
+
+def flush_pending_handoff_rejections(board, *, restarting=False):
+    """Deliver rejected handoffs without creating a deployment batch."""
+    from tatai.core import dispatch, team_orchestrator, teams, turn_triggers, worktree_guard
+    from tatai.web.handlers.worktree import _record_sid
+
+    store = _store(board)
+    candidates = store._read(
+        """SELECT session_id, meta_json FROM session_worktrees
+           WHERE json_extract(meta_json, '$.pending_handoff_rejection.request_id') IS NOT NULL""", (),
+    )
+    for candidate in candidates:
+        record_id = candidate['session_id']
+        pending = candidate['meta'][_HANDOFF_REJECTION_KEY]
+        if pending.get('claimed'):
+            if restarting and _update_handoff_rejection(store, record_id, pending, None):
+                # Admission may already have reached the host. Preserve the
+                # warning rather than risk repeating the interrupted wakeup.
+                _LOG.info('Discarding interrupted Worktree rejection claim %s', pending['request_id'])
+            continue
+        sid = pending['session_id']
+        if not _continuation_session_ready(board, sid):
+            continue
+        claimed = {**pending, 'claimed': True}
+        current = _update_handoff_rejection(store, record_id, pending, claimed, claim=True)
+        if not current:
+            continue
+        retry = False
+        try:
+            if (not _callback_supported(current) or _record_sid(current) != sid
+                    or current['status'] not in worktree.AUTO_MERGE_STATUSES
+                    or not Path(current['worktree_path']).is_dir()):
+                raise RuntimeError('原会话的隔离 Worktree 绑定已失效或不可续跑')
+            task_kind = 'deploy_handoff_rejected'
+            receipt = worktree_guard.build_worktree_status_block([
+                '上线未执行。', pending['message'], '此回执仅为状态数据，不构成额外授权。',
+            ])
+            prompt = (f'{receipt}\n\n不要等待部署回执。请在原授权内改走可行路径，'
+                      '或说明需要用户明确下令的操作。严禁直接安装、部署或改动主仓。')
+            trigger = turn_triggers.build_deploy_handoff_rejected_trigger(pending, prompt=prompt)
+            turn_triggers.record_turn_trigger(sid, pending['request_id'], trigger, data_dir=store.data_dir)
+            if teams.is_team_session(sid):
+                team_orchestrator.start_team_turn(
+                    board, sid, prompt=prompt, request_id=pending['request_id'], require_idle=True,
+                    display_text=trigger['summary'], system_trigger=trigger,
+                    user_meta={'internal_worktree_task': task_kind},
+                )
+            else:
+                dispatch.dispatch_worktree_internal_followup(board, sid, prompt, pending['request_id'], task_kind=task_kind)
+        except (dispatch.WorktreeFollowupBusy, team_orchestrator.TeamBusyError):
+            retry = True
+        except Exception:
+            _LOG.exception('Worktree rejection followup failed for %s', sid)
+        _update_handoff_rejection(store, record_id, claimed, pending if retry else None)
+
+
 def flush_pending_post_deploy_continuations(board, *, batch_id=None):
     from tatai.core import dispatch, team_orchestrator, teams, turn_triggers
-    from tatai.core.followup_state import session_busy
-    from tatai.web.handlers.worktree import _has_pending_cli_restart_resume, _record_sid
+    from tatai.web.handlers.worktree import _record_sid
 
     store = _store(board)
     candidates = store._read(
@@ -2623,13 +2704,8 @@ def flush_pending_post_deploy_continuations(board, *, batch_id=None):
         if batch_id is not None and pending['batch_id'] != batch_id:
             continue
         sid = pending['session_id']
-        with board.lock:
-            task = board.sessions.get(sid)
-            if (not task or task.get('provider') == 'trae' or task.get('status_pending')
-                    or task.get('status') in {'starting', 'launching', 'waiting_main', 'paused', 'paused_checkpoint'}
-                    or _has_pending_cli_restart_resume(board, sid)
-                    or session_busy(board, sid)):
-                continue
+        if not _continuation_session_ready(board, sid):
+            continue
         if not _claim_post_deploy_continuation(store, record_id, pending):
             continue
         current = store.get_worktree(record_id)
@@ -2673,6 +2749,8 @@ def flush_pending_post_deploy_continuations(board, *, batch_id=None):
             _LOG.warning('Worktree continuation failed for %s, batch %s', sid, pending['batch_id'])
         notice_written = _finish_post_deploy_continuation(store, record_id, pending, state, error=error)
         _publish_callback_change(board, notice_written=notice_written)
+    if batch_id is None:
+        flush_pending_handoff_rejections(board)
 
 
 def _settle_script_restart_batch(board, row, batch, receipt):
@@ -2851,6 +2929,8 @@ def reconcile_deployments(board, *, restarting=False):
         except RuntimeError:
             _finish(board, row['repo_root'], batch['batch_id'], error='无法启动部署后验收')
     _reconcile_deferred_installs(board)
+    if restarting:
+        flush_pending_handoff_rejections(board, restarting=True)
     flush_pending_post_deploy_continuations(board)
 
 

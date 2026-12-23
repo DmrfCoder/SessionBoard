@@ -2362,6 +2362,41 @@ test('integrator callback controls remain available during deployment and use ba
   await act('补发回执给会话', 'replay', {state: 'pending'});
 });
 
+test('the worktree shows the deployment rejection even when a no-changes job has the same message', () => {
+  const message = '主干最新提交已成功部署';
+  const task = {session_id: 'origin', status: 'completed', worktree: {
+    managed_by_tower: true, status: 'active',
+    deploy_handoff_warning: {reason: 'already_deployed', message, at: 2, turn_at: 1, continue_requested: true},
+    latest_integration_job: {job_id: 'job', state: 'skipped', merged_commit: 'abc123', message,
+      meta: {reason: 'no_changes'}},
+  }};
+  const {context, detail} = setup(() => reply({ok: true}), task);
+  context.renderWorktreeDetail(task);
+  const notices = detail.findAll(withText('div', message));
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].attributes.role, 'alert');
+  task.worktree.deploy_handoff_warning.message = '本轮未开启自动部署';
+  context.renderWorktreeDetail(task);
+  assert.doesNotMatch(detail.textContent, /主干最新提交已成功部署/);
+  assert.match(detail.textContent, /本轮未开启自动部署/);
+  task.worktree.deploy_handoff_warning = {};
+  context.renderWorktreeDetail(task);
+  assert.doesNotMatch(detail.textContent, /本轮未开启自动部署/);
+  assert.equal(detail.findAll(matchesClass('worktree-alert')).length, 0);
+});
+
+test('the worktree displays a rejection only once when the skipped task already shows the message', () => {
+  const message = '用户已要求暂不部署';
+  const task = {session_id: 'origin', status: 'completed', worktree: {
+    managed_by_tower: true, status: 'active',
+    deploy_handoff_warning: {reason: 'deploy_declined', message, at: 2, turn_at: 1, continue_requested: true},
+    latest_integration_job: {job_id: 'job', state: 'skipped', message, meta: {blocker: 'user_skipped'}},
+  }};
+  const {context, detail} = setup(() => reply({ok: true}), task);
+  context.renderWorktreeDetail(task);
+  assert.equal(detail.findAll(withText('div', message)).length, 1);
+});
+
 test('pre-merge callback omits batch identifiers and an older blocked batch still surfaces its notice', async () => {
   const callback = {batch_id: null, batch_seq: null, batch_state: 'merging', state: 'armed', can_cancel: true};
   const task = {session_id: 'deferred', status: 'completed', worktree: {

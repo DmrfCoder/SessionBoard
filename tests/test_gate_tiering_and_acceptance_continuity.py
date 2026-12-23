@@ -48,6 +48,7 @@ class GateTieringAndAcceptanceContinuityTests(unittest.TestCase):
         }
         store = Mock()
         store.get_integration_job_by_turn.return_value = None
+        store.get_repo_integrator.return_value = {'last_deployed_commit': 'deployed-commit'}
         with (
             patch.object(handler, 'worktree_store', return_value=store),
             patch.object(handler, '_auto_merge_enabled', return_value=True) as auto_merge,
@@ -69,7 +70,9 @@ class GateTieringAndAcceptanceContinuityTests(unittest.TestCase):
             checkout['meta']['deploy_declined'] = True
             self.assertFalse(authorized())
             del checkout['meta']['deploy_declined']
-            inspect.return_value = {'no_changes': True}
+            inspect.return_value = {'no_changes': True, 'merged_commit': 'new-main-commit'}
+            self.assertTrue(authorized())
+            inspect.return_value = {'no_changes': True, 'merged_commit': 'deployed-commit'}
             self.assertFalse(authorized())
             auto_deploy.return_value = False
             checkout['meta']['deferred_deploy'] = {'requested': True, 'turn_at': 122, 'source': 'user_prompt'}

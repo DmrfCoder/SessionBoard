@@ -88,7 +88,7 @@ class DeployFastPathAndFalseBlockTests(unittest.TestCase):
             self.assertEqual(kwargs['receipt']['state'], 'skipped')
             self.assertEqual(kwargs['receipt']['blocker'], 'main_checkout_busy')
 
-    def test_cleaned_managed_worktree_session_is_excluded_from_main_sessions(self):
+    def test_cleaned_managed_worktree_session_counts_as_main_only_in_the_main_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / 'repo'
             repo.mkdir()
@@ -102,11 +102,13 @@ class DeployFastPathAndFalseBlockTests(unittest.TestCase):
                 'managed_by_tower': 1,
             }
             store = SimpleNamespace(data_dir=Path(tmp) / 'data')
-            active = [{'session_id': 'wt-cleaned-1', 'cwd': real_repo}]
-            peers = worktree_handlers._main_sessions(
-                active, store, by_id={'wt-cleaned-1': managed_cleaned}, by_path={},
-            )
-            self.assertEqual(peers, {})
+            for cwd, is_main in ((managed_cleaned['worktree_path'], False), (real_repo, True)):
+                with self.subTest(cwd=cwd):
+                    active = [{'session_id': 'wt-cleaned-1', 'cwd': cwd}]
+                    peers = worktree_handlers._main_sessions(
+                        active, store, by_id={'wt-cleaned-1': managed_cleaned}, by_path={},
+                    )
+                    self.assertEqual(peers, {real_repo: active} if is_main else {})
 
     def test_project_deploy_script_runs_directly_and_settles_with_zero_llm(self):
         with tempfile.TemporaryDirectory() as tmp:
