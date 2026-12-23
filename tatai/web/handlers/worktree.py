@@ -207,7 +207,9 @@ def _effective_deferred_deploy(meta):
 
 
 def _projected_deploy_callback(record):
-    meta = record['meta']
+    meta = record.get('meta')
+    if not meta:
+        return None
     request = meta.get('deferred_deploy') or {}
     effective = _effective_deferred_deploy(meta)
     if effective != request:

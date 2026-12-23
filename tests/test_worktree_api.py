@@ -3082,9 +3082,12 @@ class WorktreeAPITests(GitWorktreeFixture):
         external = self.root / 'manual-checkout'
         self.git(self.repo, 'worktree', 'add', '-b', 'manual', str(external))
         sid = self.session(cwd=external, provider='trae')
-        item = self.sessions()[sid]
-        self.assertEqual(item['project_root'], str(self.repo))
-        self.assertFalse(item['worktree']['managed_by_tower'])
+        for detail in (None, 'slim'):
+            with self.subTest(detail=detail):
+                item = self.sessions(detail=detail)[sid]
+                self.assertEqual(item['project_root'], str(self.repo))
+                self.assertFalse(item['worktree']['managed_by_tower'])
+                self.assertIsNone(item['worktree']['deploy_callback'])
         _, state = self.call(self.worktree_url(sid, 'status'))
         self.assertEqual(state['status_detail']['branch_name'], 'manual')
         self.assertFalse(state['worktree']['auto_merge_on_complete'])
