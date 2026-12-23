@@ -299,7 +299,8 @@ def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
         return 'skip', 'read_only'
     prompt = ctx.get('turn_user_prompt') or ''
     task_imperative = ctx.get('has_task_imperative')
-    if 'has_task_imperative' not in ctx and prompt:
+    consultation = ctx.get('pure_query') or ctx.get('discussion_or_planning')
+    if 'has_task_imperative' not in ctx and prompt and not consultation:
         task_imperative = not teams.is_acceptance_query(prompt) and (
             teams.has_execution_mandate(prompt) or teams._has_imperative_execution_clause(prompt)
         )
@@ -308,7 +309,7 @@ def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
         or ctx.get('explicit_closing_request')
         or (ctx.get('has_pending_plan') and goal_anchor.is_execution_continuation(ctx.get('turn_user_prompt') or ''))
     )
-    if (ctx.get('pure_query') or ctx.get('discussion_or_planning')) and not changed and not imperative:
+    if consultation and not changed and not imperative:
         return 'skip', 'pure_query' if ctx.get('pure_query') else 'discussion_or_planning'
     activity = changed or bool(ctx.get('has_delivery_activity') or ctx.get('executed_roles'))
     if ctx.get('post_deploy_closeout') and (activity or not ctx.get('pure_query')):

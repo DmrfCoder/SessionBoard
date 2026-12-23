@@ -79,7 +79,6 @@ class FirstPrinciplesGateAndAcceptanceTests(unittest.TestCase):
             {'changed_files': ['app.py']},
             {'has_task_imperative': True},
             {'explicit_closing_request': True},
-            {'turn_user_prompt': '请修复并部署'},
         ):
             with self.subTest(update=update):
                 self.assertEqual(

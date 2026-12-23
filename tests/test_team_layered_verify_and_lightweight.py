@@ -415,6 +415,21 @@ class LayeredVerifyUnitTests(unittest.TestCase):
                 self.assertEqual(target['effort'], 'medium' if host == 'antigravity' else 'low')
                 self.assertEqual(target['harness'], 'app' if host == 'antigravity' else 'cli')
 
+    def test_waiting_for_user_decision_is_discussion(self):
+        prompt = '先讨论职级路由实现方案和实测范围，等我拍板再改代码'
+        discussion = teams.is_planning_or_discussion_prompt(prompt)
+        self.assertTrue(discussion)
+        self.assertTrue(teams.is_acceptance_query(prompt))
+        self.assertEqual(final_gate.explain_gate_mode(teams.daily_dev_preset(), {
+            'turn_user_prompt': prompt,
+            'discussion_or_planning': discussion,
+            'executed_roles': ['ops'],
+        }), ('skip', 'discussion_or_planning'))
+        for prompt in ('部署上线', '先聊一下可行性然后直接实现原型'):
+            with self.subTest(prompt=prompt):
+                self.assertFalse(teams.is_planning_or_discussion_prompt(prompt))
+                self.assertFalse(teams.is_acceptance_query(prompt))
+
     def test_measure_turn_change_scope_and_signal_helpers(self):
         # Non-git directory returns (None, None)
         non_git = self.root / 'plain'
