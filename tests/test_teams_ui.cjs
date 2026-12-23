@@ -4087,6 +4087,86 @@ test('service restart recovery appears only for the current paused checkpoint', 
   process.exit(1);
 });
 
+test('goal card distills pending messages on demand without rescheduling on refresh', async () => {
+  const card = makeEl('section');
+  const task = {
+    session_id: 'goals-on-demand',
+    goal_ledger: {
+      epoch: 1, ledger_version: 1, last_raw_seq: 0,
+      items: [{kind: 'north_star', item_key: 'goal', status: 'pending', text: '完成验收'}],
+      pending_messages: [{seq: 1, text: '补充验收要求'}],
+    },
+  };
+  const actions = [];
+  const ctx = vm.createContext({
+    $: id => id === 'team-acceptance-bar' ? card : null,
+    document: {createElement: makeEl},
+    Tatai: {},
+    tasks: [task],
+    selected: task.session_id,
+    readJson: async response => response.data,
+    fetch: async (url, options) => {
+      assert.equal(url, '/api/sessions/goals-on-demand/goals');
+      assert.equal(options.method, 'POST');
+      actions.push(JSON.parse(options.body));
+      return {ok: true, data: {ok: true, goal_ledger: {...task.goal_ledger}}};
+    },
+  });
+  vm.runInContext(teamsSrc, ctx);
+  const render = () => ctx.renderTeamAcceptanceBar(task);
+  const toggle = () => card._acceptanceToggle.click();
+  const button = label => collectButtons(card).find(el => el.textContent === label);
+  const retry = {action: 'retry_distill'};
+
+  render();
+  assert.equal(actions.length, 0);
+  const summary = card._acceptanceToggle;
+  render();
+  assert.equal(card._acceptanceToggle, summary, '同一快照复用现有 DOM');
+  await toggle();
+  assert.deepEqual(actions, [retry]);
+  toggle();
+  await toggle();
+  assert.deepEqual(actions, [retry], '同一批待入账原话只自动整理一次');
+  assert.ok(button('立即整理')?.disabled === false);
+  await button('立即整理').click();
+  assert.deepEqual(actions, [retry, retry]);
+
+  task.goal_ledger = {...task.goal_ledger, ledger_version: 2, last_raw_seq: 2,
+    pending_messages: [{seq: 2, text: '最新验收要求'}]};
+  render();
+  assert.equal(actions.length, 2, '展开态收到新原话只更新展示');
+  toggle();
+  task.goal_ledger = {...task.goal_ledger, ledger_version: 3, last_raw_seq: 3,
+    pending_messages: [{seq: 3, text: '继续补充验收要求'}]};
+  render();
+  assert.equal(actions.length, 2, '收起态等待用户展开');
+  await toggle();
+  assert.deepEqual(actions, [retry, retry, retry]);
+  toggle();
+
+  for (const {guest, status, hasPending} of [
+    {guest: true, status: 'idle', hasPending: true},
+    {guest: false, status: 'running', hasPending: true},
+    {guest: false, status: 'idle', hasPending: false},
+    {guest: false, status: 'failed', hasPending: true},
+  ]) {
+    ctx.Tatai.shareGuest = guest ? {active: true, share: {mode: 'view'}} : null;
+    const seq = task.goal_ledger.last_raw_seq + 1;
+    task.goal_ledger = {...task.goal_ledger, ledger_version: seq, last_raw_seq: seq, distill_status: status,
+      pending_messages: hasPending ? [{seq, text: '待入账原话'}] : []};
+    render();
+    await toggle();
+    assert.equal(card._acceptanceToggle['aria-expanded'], 'true');
+    assert.equal(actions.length, 3);
+    assert.equal(button('立即整理'), undefined);
+    assert.equal(!!button('重试蒸馏'), status === 'failed');
+    if (status === 'failed') await button('重试蒸馏').click();
+    toggle();
+  }
+  assert.deepEqual(actions, [retry, retry, retry, retry]);
+});
+
 test('delegation parse checkpoint explains failure and reuses checkpoint dispatch', async () => {
   const ctx = vm.createContext({document: sandbox.document});
   vm.runInContext(teamsSrc, ctx);

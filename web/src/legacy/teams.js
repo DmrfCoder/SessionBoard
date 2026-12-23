@@ -4543,6 +4543,8 @@ function renderTeamAcceptanceBar(task) {
   const items = Array.isArray(current?.items) ? current.items : [];
   const pending = Array.isArray(current?.pending_messages) ? current.pending_messages : [];
   const counts = current?.counts || teamGoalCounts(items, pending);
+  const pendingCount = Number(counts.pending_raw || pending.length);
+  const pendingSeq = Number(current?.last_raw_seq || 0) || Number(pending.at(-1)?.seq || pendingCount);
   const distilling = current?.distill_status === 'running';
   const distillFailed = current?.distill_status === 'failed';
   const northStars = items.filter(item => item.kind === 'north_star');
@@ -4585,9 +4587,9 @@ function renderTeamAcceptanceBar(task) {
   const editable = ownerEditable && !current?.slim;
   if (state.itemForm && (!items.some(item => item.item_key === state.itemForm.key)
       || state.itemForm.epoch !== (current?.epoch || 1))) state.itemForm = null;
-  const renderKey = JSON.stringify([key, editable, syncing, loadError, current?.epoch, current?.distill_status,
+  const renderKey = JSON.stringify([key, ownerEditable, editable, syncing, loadError, current?.epoch, current?.distill_status,
     current?.distill_error, counts, state.expanded, state.busy, state.error, state.itemForm?.action,
-    state.itemForm?.key, state.expanded ? [items, pending] : null]);
+    state.itemForm?.key, pendingCount, pendingSeq, state.expanded ? [items, pending] : null]);
   if (!bar.hidden && bar._acceptanceKey === renderKey) return;
   const ownerChanged = bar._acceptanceOwner !== key;
   const previousScroll = ownerChanged ? 0 : bar._acceptancePanel?.scrollTop || 0;
@@ -4598,6 +4600,7 @@ function renderTeamAcceptanceBar(task) {
   bar.hidden = false;
 
   const fields = new Map();
+  const send = (payload) => submitTeamAcceptance(task, state, payload);
   const rerender = (focus) => {
     const latest = view.currentTask();
     if (!view.isSelected() || !latest) return;
@@ -4629,6 +4632,11 @@ function renderTeamAcceptanceBar(task) {
   summary.addEventListener('click', () => {
     state.expanded = !state.expanded;
     rerender('summary');
+    if (state.expanded && ownerEditable && pendingCount > 0 && !distilling && !distillFailed
+        && !state.busy && state.autoDistilledSeq !== pendingSeq) {
+      state.autoDistilledSeq = pendingSeq;
+      return send({action: 'retry_distill'});
+    }
   });
   fields.set('summary', summary);
   bar._acceptanceToggle = summary;
@@ -4667,7 +4675,6 @@ function renderTeamAcceptanceBar(task) {
     input.addEventListener('input', () => onInput(input.value));
     return input;
   };
-  const send = (payload) => submitTeamAcceptance(task, state, payload);
   const notice = (text, role, className = 'team-acceptance-source') => {
     const el = teamAcceptanceElement('div', className, text);
     el.setAttribute('role', role);
@@ -4824,7 +4831,12 @@ function renderTeamAcceptanceBar(task) {
         teamAcceptanceElement('span', 'team-acceptance-rule', message.text));
       list.append(row);
     }
-    addDetails(panel, 'pending-messages', '待入账原话（' + (counts.pending_raw || pending.length) + '）', list);
+    const section = teamAcceptanceElement('section', 'team-acceptance-group');
+    addDetails(section, 'pending-messages', '待入账原话（' + pendingCount + '）', list);
+    if (ownerEditable && !distilling && !distillFailed) {
+      addButton(section, '立即整理', 'distill-pending', () => send({action: 'retry_distill'}));
+    }
+    panel.append(section);
   }
   if (!items.length && !pending.length && !syncing && !distillFailed && !current?.slim) {
     notice('暂无目标条目', 'status');
