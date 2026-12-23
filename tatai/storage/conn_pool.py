@@ -1,4 +1,4 @@
-"""Thread-local SQLite leases with bounded idle connections and explicit shutdown."""
+"""Process-wide SQLite leases with bounded idle connections and explicit shutdown."""
 import atexit
 from collections import OrderedDict
 from functools import lru_cache
@@ -8,21 +8,31 @@ import sqlite3
 import stat
 import threading
 import time
-from weakref import WeakSet
+from weakref import ref, WeakSet
 
-MAX_CONNECTIONS_PER_THREAD = 6
+MAX_IDLE_PER_KEY = 12
 IDLE_TTL_SECONDS = 90.0
-MAX_TOTAL_IDLE_CONNECTIONS = 24
+MAX_TOTAL_IDLE_CONNECTIONS = 48
 READONLY_CACHE_SIZE_KIB = -512
 READWRITE_CACHE_SIZE_KIB = -2000
 SHRINK_INTERVAL_S = 30.0
 _EVICTED_TTL = 0
 _EVICTED_CAP = 0
-_LOCAL = threading.local()
 _LOCK = threading.RLock()
-_POOLS = WeakSet()
+# Both indexes are ordered by return time. Only idle entries appear in them.
+_IDLE = OrderedDict()
+_IDLE_BY_KEY = {}
+_LEASED = set()
+_OPENING = set()
+_CLOSING = set()
 _FATAL_ERRORS = {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_IOERR,
                  sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_INTERNAL, sqlite3.SQLITE_PROTOCOL}
+_SCHEMA_ACTIONS = {
+    sqlite3.SQLITE_ALTER_TABLE, sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_DROP_TABLE,
+    sqlite3.SQLITE_CREATE_INDEX, sqlite3.SQLITE_DROP_INDEX, sqlite3.SQLITE_CREATE_TRIGGER,
+    sqlite3.SQLITE_DROP_TRIGGER, sqlite3.SQLITE_CREATE_VIEW, sqlite3.SQLITE_DROP_VIEW,
+    sqlite3.SQLITE_CREATE_VTABLE, sqlite3.SQLITE_DROP_VTABLE, sqlite3.SQLITE_REINDEX,
+}
 _CONNECTION_PRAGMAS = {
     'cache_size', 'defer_foreign_keys', 'foreign_keys', 'ignore_check_constraints',
     'journal_mode', 'journal_size_limit', 'legacy_alter_table', 'locking_mode',
@@ -56,38 +66,33 @@ def _canonical_path(path, directory_generation):
 
 
 def _pool_path(target):
+    target = target.absolute()
     try:
         parent = target.parent.stat()
     except FileNotFoundError:
         return str(target.resolve())
-    return _canonical_path(str(target), (parent.st_dev, parent.st_ino, parent.st_ctime_ns))
-
-
-class _ThreadPool:
-    def __init__(self):
-        self.idle = OrderedDict()
-        self.leased = set()
-        self.opening = set()
-        self.closing = set()
-
-    def __del__(self, _lock=_LOCK, _close_fn=_close):
-        # The thread-local reference goes away when its owner thread exits.
-        # Detach under _LOCK so concurrent eviction in other threads cannot
-        # mutate self.idle while we iterate.
-        if _lock is not None:
-            with _lock:
-                entries = list(self.idle.values())
-                self.idle.clear()
-        else:
-            entries = list(self.idle.values())
-            self.idle.clear()
-        for entry in entries:
-            _close_fn(entry.conn)
+    generation = (parent.st_dev, parent.st_ino, parent.st_ctime_ns)
+    canonical = _canonical_path(str(target), generation)
+    if canonical != str(target):
+        # A leaf symlink may resolve through another link outside this parent.
+        if target.is_symlink():
+            return str(target.resolve())
+        # Renaming an ancestor does not necessarily update the parent's stat.
+        try:
+            same_parent = os.path.samestat(parent, Path(canonical).parent.stat())
+        except FileNotFoundError:
+            same_parent = False
+        if not same_parent:
+            _canonical_path.cache_clear()
+            return _canonical_path(str(target), generation)
+    return canonical
 
 
 class _Entry:
-    def __init__(self, key):
+    def __init__(self, key, identity):
         self.key = key
+        self.identity = identity
+        self.owner = threading.get_ident()
         self.retired = False
         self.last_used_at = 0.0
         self.readonly = bool(key[1])
@@ -113,7 +118,7 @@ class _Entry:
                 self.retired = True
         elif (action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH)
               or database == 'temp'
-              or action in (sqlite3.SQLITE_ALTER_TABLE, sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_DROP_TABLE)
+              or action in _SCHEMA_ACTIONS
               or (arg1 == 'schema_migrations' and action in (
                   sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,
               ))):
@@ -121,20 +126,74 @@ class _Entry:
         return sqlite3.SQLITE_OK
 
 
+class _LeasedCursor:
+    """Keep a cursor and its connection tied to the lease that created it."""
+
+    def __init__(self, lease, cursor):
+        self._lease = ref(lease)
+        self._cursor = cursor
+
+    def _current_lease(self):
+        lease = self._lease()
+        if lease is None:
+            raise sqlite3.ProgrammingError('Cannot operate on a closed database.')
+        lease._current()
+        return lease
+
+    @property
+    def connection(self):
+        return self._current_lease()
+
+    def __getattr__(self, name):
+        self._current_lease()
+        value = getattr(self._cursor, name)
+        if not callable(value) or name == 'row_factory':
+            return value
+
+        def invoke(*args, **kwargs):
+            lease = self._current_lease()
+            try:
+                result = getattr(self._cursor, name)(*args, **kwargs)
+            except sqlite3.DatabaseError as exc:
+                lease._note_error(exc)
+                raise
+            return self if result is self._cursor else result
+
+        return invoke
+
+    def __setattr__(self, name, value):
+        if name.startswith('_'):
+            object.__setattr__(self, name, value)
+        else:
+            self._current_lease()
+            setattr(self._cursor, name, value)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        lease = self._current_lease()
+        try:
+            return next(self._cursor)
+        except sqlite3.DatabaseError as exc:
+            lease._note_error(exc)
+            raise
+
+
 class _PooledConnectionProxy:
     """One lease. Closing it invalidates its cursors before returning the handle."""
 
-    def __init__(self, pool, entry, limit):
-        self._pool = pool
+    def __init__(self, entry, limit):
         self._entry = entry
         self._limit = limit
         self._owner = threading.get_ident()
+        self._owner_thread = threading.current_thread()
         self._cursors = WeakSet()
 
     def _current(self):
         if self._entry is None:
             raise sqlite3.ProgrammingError('Cannot operate on a closed database.')
-        if threading.get_ident() != self._owner:
+        if threading.get_ident() != self._owner or threading.current_thread() is not self._owner_thread:
             raise sqlite3.ProgrammingError('SQLite lease belongs to another thread.')
         return self._entry
 
@@ -152,6 +211,7 @@ class _PooledConnectionProxy:
             raise
         if isinstance(result, sqlite3.Cursor):
             self._cursors.add(result)
+            return _LeasedCursor(self, result)
         return self if result is entry.conn else result
 
     def __getattr__(self, name):
@@ -199,6 +259,7 @@ class _PooledConnectionProxy:
         return self._call('__enter__')
 
     def __exit__(self, exc_type, exc, traceback):
+        self._current()
         if isinstance(exc, sqlite3.DatabaseError):
             self._note_error(exc)
         return self._call('__exit__', exc_type, exc, traceback)
@@ -220,12 +281,13 @@ class _PooledConnectionProxy:
             conn.text_factory = entry.text_factory
             if entry.reset_timeout and not entry.retired:
                 if conn.execute('PRAGMA busy_timeout').fetchone()[0] != entry.busy_timeout:
-                    conn.execute(f'PRAGMA busy_timeout={entry.busy_timeout}')
+                    conn.execute(f'PRAGMA busy_timeout={entry.busy_timeout}').close()
             if not entry.retired and time.monotonic() - entry.last_shrink_at >= SHRINK_INTERVAL_S:
                 try:
                     conn.execute('PRAGMA shrink_memory').close()
-                except sqlite3.Error:
-                    pass
+                except sqlite3.Error as exc:
+                    if (getattr(exc, 'sqlite_errorcode', 0) & 0xff) in _FATAL_ERRORS:
+                        entry.retired = True
                 entry.last_shrink_at = time.monotonic()
         except sqlite3.Error:
             entry.retired = True
@@ -236,19 +298,18 @@ class _PooledConnectionProxy:
     def _return(self, entry):
         to_close = []
         with _LOCK:
-            pool = self._pool
-            pool.leased.discard(entry)
-            if entry.retired or not self._limit or entry.key in pool.idle:
-                pool.closing.add(entry)
-                to_close.append((pool, entry))
+            _LEASED.discard(entry)
+            if entry.retired or not self._limit:
+                _CLOSING.add(entry)
+                to_close.append(entry)
             else:
-                entry.last_used_at = time.monotonic()
-                pool.idle[entry.key] = entry
-                while len(pool.idle) > self._limit:
-                    evicted = pool.idle.popitem(last=False)[1]
-                    pool.closing.add(evicted)
-                    to_close.append((pool, evicted))
-            to_close.extend(_evict_idle_locked(time.monotonic()))
+                now = entry.last_used_at = time.monotonic()
+                bucket = _IDLE_BY_KEY.setdefault(entry.key, OrderedDict())
+                bucket[entry] = None
+                _IDLE[entry] = None
+                while len(bucket) > self._limit:
+                    to_close.append(_detach_idle_locked(next(iter(bucket))))
+                to_close.extend(_evict_idle_locked(now))
         _close_entries(to_close)
 
     def __del__(self):
@@ -260,126 +321,129 @@ class _PooledConnectionProxy:
             self._return(entry)
 
 
+def _pop_idle_locked(entry):
+    del _IDLE[entry]
+    bucket = _IDLE_BY_KEY[entry.key]
+    del bucket[entry]
+    if not bucket:
+        del _IDLE_BY_KEY[entry.key]
+
+
+def _detach_idle_locked(entry):
+    _pop_idle_locked(entry)
+    entry.retired = True
+    _CLOSING.add(entry)
+    return entry
+
+
 def _close_entries(entries):
-    for owner, entry in entries:
+    for entry in entries:
         try:
             _close(entry.conn)
         finally:
             with _LOCK:
-                owner.closing.discard(entry)
+                _CLOSING.discard(entry)
 
 
 def _evict_idle_locked(now):
     """Detach expired/oldest idle entries; caller closes them outside _LOCK."""
     global _EVICTED_TTL, _EVICTED_CAP
     to_close = []
-    idle = []
-    for pool in list(_POOLS):
-        for key, entry in list(pool.idle.items()):
-            if now - entry.last_used_at >= IDLE_TTL_SECONDS:
-                popped = pool.idle.pop(key, None)
-                if popped is not None:
-                    pool.closing.add(popped)
-                    to_close.append((pool, popped))
-                    _EVICTED_TTL += 1
-            else:
-                idle.append((entry.last_used_at, pool, entry))
-    idle.sort(key=lambda item: item[0])
-    for _, pool, entry in idle[:max(0, len(idle) - MAX_TOTAL_IDLE_CONNECTIONS)]:
-        popped = pool.idle.pop(entry.key, None)
-        if popped is not None:
-            pool.closing.add(popped)
-            to_close.append((pool, popped))
-            _EVICTED_CAP += 1
+    while _IDLE:
+        entry = next(iter(_IDLE))
+        if now - entry.last_used_at < IDLE_TTL_SECONDS:
+            break
+        to_close.append(_detach_idle_locked(entry))
+        _EVICTED_TTL += 1
+    while len(_IDLE) > MAX_TOTAL_IDLE_CONNECTIONS:
+        to_close.append(_detach_idle_locked(next(iter(_IDLE))))
+        _EVICTED_CAP += 1
     return to_close
 
 
 def acquire_connection(path, *, readonly=False, mode_tag='default', open_fn,
-                       max_per_thread=MAX_CONNECTIONS_PER_THREAD, validate=None):
+                       max_per_thread=MAX_IDLE_PER_KEY, validate=None):
     """Borrow a handle. open_fn must use autocommit and check_same_thread=False.
 
-    validate, when supplied, checks an idle handle outside the registry lock.
-    It may return False to force a fresh open or raise to reject the database.
+    The legacy max_per_thread keyword now caps idle handles in the bucket.
+    validate may reject a borrowed idle handle or raise, outside the registry lock.
     """
     target = Path(path).absolute()
-    try:
-        observed = _identity(target)
-    except PermissionError:
-        close_pooled_connections(target)
-        raise
-    key = (_pool_path(target), readonly, mode_tag)
-    limit = max(0, min(MAX_CONNECTIONS_PER_THREAD, max_per_thread))
-    pool = getattr(_LOCAL, 'pool', None)
-    with _LOCK:
-        to_close = _evict_idle_locked(time.monotonic())
-        if pool is None:
-            pool = _LOCAL.pool = _ThreadPool()
-            _POOLS.add(pool)
-        entry = pool.idle.pop(key, None)
-        if entry is not None:
-            pool.leased.add(entry)
-    _close_entries(to_close)
-    if entry is not None:
-        proxy = _PooledConnectionProxy(pool, entry, limit)
-        if entry.identity == observed and limit:
-            try:
-                if validate is None or validate(entry.conn):
-                    return proxy
-            except BaseException:
-                entry.retired = True
-                proxy.close()
-                raise
+    key = (_pool_path(target), bool(readonly), mode_tag)
+    limit = max(0, min(MAX_IDLE_PER_KEY, max_per_thread))
+    while True:
+        opening = False
+        try:
+            with _LOCK:
+                observed = _identity(target)
+                # Closing an old handle can still affect the WAL at this path.
+                replaced = [entry for entry in _LEASED | _OPENING | _CLOSING
+                            if entry.key[0] == key[0] and entry.identity != observed
+                            and (entry not in _OPENING or entry.identity is not None)]
+                for entry in replaced:
+                    entry.retired = True
+                stale = [entry for entry in _IDLE if entry.key[0] == key[0]
+                         and entry.identity != observed]
+                to_close = [_detach_idle_locked(entry) for entry in stale]
+                to_close.extend(_evict_idle_locked(time.monotonic()))
+                bucket = _IDLE_BY_KEY.get(key)
+                entry = None
+                if not replaced:
+                    if limit and bucket:
+                        entry = next(reversed(bucket))
+                        _pop_idle_locked(entry)
+                        entry.owner = threading.get_ident()
+                        _LEASED.add(entry)
+                    else:
+                        entry = _Entry(key, observed)
+                        _OPENING.add(entry)
+                        opening = True
+        except PermissionError:
+            close_pooled_connections(target)
+            raise
+        _close_entries(to_close)
+        if replaced:
+            raise sqlite3.OperationalError(f'Replaced SQLite file still has an active lease: {path}')
+        if opening:
+            break
+
+        proxy = _PooledConnectionProxy(entry, limit)
+        try:
+            if validate is None or (validate(entry.conn) and _identity(target) == entry.identity):
+                return proxy
+        except BaseException:
+            entry.retired = True
+            proxy.close()
+            raise
         entry.retired = True
         proxy.close()
 
-    entry = _Entry(key)
-    evicted = []
-    stale_in_use = False
-    with _LOCK:
-        other_pools = list(_POOLS)
-        for owner in other_pools:
-            for stale in owner.leased | owner.closing:
-                if stale.key[0] == key[0] and stale.identity != observed:
-                    stale.retired = True
-                    stale_in_use = True
-            # A different mode or thread may still hold the old inode at this path.
-            for cache_key, stale in list(owner.idle.items()):
-                if cache_key[0] == key[0] and stale.identity != observed:
-                    owner.idle.pop(cache_key)
-                    owner.closing.add(stale)
-                    evicted.append((owner, stale))
-        reserved = sum(not item.retired for item in pool.leased | pool.opening)
-        while limit and pool.idle and len(pool.idle) + reserved >= limit:
-            previous = pool.idle.popitem(last=False)[1]
-            pool.closing.add(previous)
-            evicted.append((pool, previous))
-        entry.retired = reserved >= limit
-        pool.opening.add(entry)
-    _close_entries(evicted)
-
     conn = None
     try:
-        if stale_in_use:
-            raise sqlite3.OperationalError(f'Replaced SQLite file still has an active lease: {path}')
         conn = open_fn()
         identity = _identity(target)
         if identity is None or observed is not None and observed != identity:
             raise sqlite3.OperationalError(f'SQLite file was replaced while opening: {path}')
         entry.attach(identity, conn)
+        with _LOCK:
+            if _identity(target) != identity:
+                raise sqlite3.OperationalError(f'SQLite file was replaced while opening: {path}')
+            _OPENING.remove(entry)
+            _LEASED.add(entry)
     except BaseException:
         with _LOCK:
-            pool.opening.discard(entry)
+            _OPENING.discard(entry)
+            if conn is not None:
+                entry.conn = conn
+                _CLOSING.add(entry)
         if conn is not None:
-            _close(conn)
+            _close_entries((entry,))
         raise
-    with _LOCK:
-        pool.opening.discard(entry)
-        pool.leased.add(entry)
-    return _PooledConnectionProxy(pool, entry, limit)
+    return _PooledConnectionProxy(entry, limit)
 
 
 def close_pooled_connections(path=None):
-    """Close idle handles across threads and retire matching outstanding leases."""
+    """Close matching idle handles and retire matching outstanding leases."""
     if path is not None:
         requested = Path(path)
         targets = {str(requested.resolve()), str(requested.parent.resolve() / requested.name)}
@@ -388,31 +452,21 @@ def close_pooled_connections(path=None):
     def matches(entry):
         return path is None or entry.key[0] in targets or entry.key[0].startswith(prefixes)
 
-    to_close = []
     with _LOCK:
-        pools = list(_POOLS)
-        for pool in pools:
-            for key, entry in list(pool.idle.items()):
-                if matches(entry):
-                    pool.idle.pop(key)
-                    pool.closing.add(entry)
-                    to_close.append((pool, entry))
-            for entry in pool.leased | pool.opening:
-                if matches(entry):
-                    entry.retired = True
+        to_close = [_detach_idle_locked(entry) for entry in list(_IDLE) if matches(entry)]
+        for entry in _LEASED | _OPENING:
+            if matches(entry):
+                entry.retired = True
     _close_entries(to_close)
 
 
 def pool_stats():
     """Return a snapshot of pool occupancy for diagnostics."""
     with _LOCK:
-        pools = list(_POOLS)
-        result = {'threads': len(pools), 'idle': sum(len(p.idle) for p in pools),
-                  'leased': sum(len(p.leased) for p in pools),
-                  'opening': sum(len(p.opening) for p in pools),
-                  'max_total_idle': MAX_TOTAL_IDLE_CONNECTIONS, 'idle_ttl_seconds': IDLE_TTL_SECONDS,
-                  'evicted_ttl': _EVICTED_TTL, 'evicted_cap': _EVICTED_CAP}
-    return result
+        return {'threads': len({entry.owner for entry in _LEASED | _OPENING}),
+                'idle': len(_IDLE), 'leased': len(_LEASED), 'opening': len(_OPENING),
+                'max_total_idle': MAX_TOTAL_IDLE_CONNECTIONS, 'idle_ttl_seconds': IDLE_TTL_SECONDS,
+                'evicted_ttl': _EVICTED_TTL, 'evicted_cap': _EVICTED_CAP}
 
 
 atexit.register(close_pooled_connections)

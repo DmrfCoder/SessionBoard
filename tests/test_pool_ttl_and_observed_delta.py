@@ -27,37 +27,24 @@ class PoolTTLAndObservedDeltaTests(unittest.TestCase):
             path.as_uri() + ('?mode=ro' if readonly else ''), uri=True,
             isolation_level=None, check_same_thread=False))
 
-    def test_global_cap_keeps_leases_and_closes_outside_lock(self):
-        files = [self.root / f'{i}.sqlite3' for i in range(4)]
+    def test_global_cap_evicts_oldest_across_buckets(self):
+        cap = pool.MAX_TOTAL_IDLE_CONNECTIONS
+        self.assertEqual(cap, 48)
+        files = [self.root / f'{i}.sqlite3' for i in range(cap + 1)]
+        before = pool.pool_stats()['evicted_cap']
+        handles = []
         for path in files:
-            with closing(sqlite3.connect(path)) as conn:
-                conn.execute('CREATE TABLE t(x)')
-        ready = threading.Barrier(9)
-        done = threading.Event()
-        errors = []
-        def worker():
-            try:
-                for path in files:
-                    with closing(self.borrow(path)) as conn:
-                        conn.execute('SELECT 1').fetchone()
-                ready.wait(5)
-                done.wait(5)
-            except BaseException as exc:
-                errors.append(exc)
-        threads = [threading.Thread(target=worker) for _ in range(8)]
-        try:
-            for thread in threads:
-                thread.start()
-            ready.wait(5)
-            stats = pool.pool_stats()
-            self.assertLessEqual(stats['idle'], 24)
-            self.assertGreater(stats['evicted_cap'], 0)
-            self.assertEqual(stats['leased'], 0)
-        finally:
-            done.set()
-            for thread in threads:
-                thread.join(5)
-        self.assertEqual(errors, [])
+            with closing(self.borrow(path)) as conn:
+                handles.append(conn._entry.conn)
+
+        stats = pool.pool_stats()
+        self.assertEqual(stats['idle'], cap)
+        self.assertEqual(stats['evicted_cap'] - before, 1)
+        self.assertEqual(stats['leased'], 0)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            handles[0].execute('SELECT 1')
+        with closing(self.borrow(files[1])) as conn:
+            self.assertIs(conn._entry.conn, handles[1])
 
     def test_idle_eviction_never_closes_under_registry_lock_or_leased(self):
         files = [self.root / f'lease-{i}.sqlite3' for i in range(3)]
@@ -67,7 +54,7 @@ class PoolTTLAndObservedDeltaTests(unittest.TestCase):
         leased = self.borrow(files[0])
         real_close = pool._close
         def checked_close(conn):
-            self.assertFalse(pool._LOCK.locked())
+            self.assertFalse(pool._LOCK._is_owned())
             return real_close(conn)
         try:
             with patch.object(pool, 'MAX_TOTAL_IDLE_CONNECTIONS', 1), patch.object(pool, '_close', side_effect=checked_close):
@@ -123,6 +110,23 @@ class PoolTTLAndObservedDeltaTests(unittest.TestCase):
             finally:
                 physical.set_trace_callback(None)
                 conn.close()
+
+    def test_domain_signature_reuses_path_resolution_and_tracks_symlink_retargets(self):
+        first, second = self.root / 'first', self.root / 'second'
+        for directory in (first, second):
+            with db.open_db(directory):
+                pass
+        alias = self.root / 'alias'
+        alias.symlink_to(first, target_is_directory=True)
+
+        initial = db.effective_worktree_db_signature(alias)
+        self.assertEqual(initial, db.effective_worktree_db_signature(first))
+        with patch.object(Path, 'resolve', side_effect=AssertionError('resolved a cached path')):
+            self.assertEqual(db.effective_worktree_db_signature(alias), initial)
+        alias.unlink()
+        alias.symlink_to(second, target_is_directory=True)
+        self.assertNotEqual(db.effective_worktree_db_signature(alias), initial)
+        self.assertEqual(db.effective_worktree_db_signature(alias), db.effective_worktree_db_signature(second))
 
     def test_domain_fingerprints_external_and_worktree(self):
         with db.open_db(self.root):

@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import followup_outbox
 import session_hosts
 from tatai import paths
-from tatai.core import events, team_orchestrator, teams, transcripts, worktree_integrator
+from tatai.core import events, team_orchestrator, teams, transcript_cache, transcripts, worktree_integrator
 from tatai.hosts.codex import transcript as codex
 from tatai.storage.stores import WorktreeStore
 from tatai.web import routes
@@ -261,6 +261,57 @@ class TranscriptInstantCacheTests(unittest.TestCase):
             borrowed = transcripts.read_transcript(self.board, ROOT, include_question_cards=True, copy_result=False)
         self.assertIs(borrowed, cached)
         self.assertEqual(borrowed['messages'], team_snapshot['messages'])
+
+    def test_pure_team_timeline_uses_one_formatted_cache_entry(self):
+        self.add_task(ROOT, is_team_root=True)
+        teams.enable_team_session(ROOT, teams.daily_dev_preset(), virtual_root=True)
+        teams.update_team_state(ROOT, status='completed')
+        teams.append_ledger_entry(ROOT, 'user', 'prompt')
+        teams.append_ledger_entry(ROOT, 'role_reply', 'answer', role_id='lead')
+        result = transcripts.read_transcript(self.board, ROOT, copy_result=False)
+
+        self.assertEqual(transcript_cache.transcript_cache_stats(self.board)['formatted']['entries'], 1)
+        with (
+            patch.object(WorktreeStore, 'list_worktrees', side_effect=AssertionError('scanned worktrees')),
+            patch.object(WorktreeStore, 'get_repo_integrator_by_session', side_effect=AssertionError('queried integrator')),
+            patch.object(teams, 'list_ledger_entries', side_effect=AssertionError('replayed ledger')),
+        ):
+            with patch.object(transcripts, '_has_worktree_control_tag',
+                              wraps=transcripts._has_worktree_control_tag) as scan:
+                snapshot = transcripts.cached_transcript_snapshot(self.board, ROOT, has_history=True)
+                self.assertIs(snapshot['result'], result)
+                calls = scan.call_count
+                self.assertGreater(calls, 0)
+                self.assertIs(transcripts.cached_transcript_snapshot(self.board, ROOT, has_history=True)['result'], result)
+                self.assertEqual(scan.call_count, calls)
+                rev = transcripts.turn_triggers.trigger_write_rev()
+                with patch.object(transcripts.turn_triggers, 'trigger_write_rev', return_value=rev + 1):
+                    self.assertIsNotNone(transcripts.cached_transcript_snapshot(self.board, ROOT, has_history=True))
+                self.assertEqual(scan.call_count, calls * 2)
+        with patch.object(followup_outbox, 'has_unlanded', side_effect=lambda sid: sid == ROOT):
+            self.assertIsNone(transcripts.cached_transcript_snapshot(self.board, ROOT, has_history=True))
+
+    def test_team_timeline_with_settled_deployment_keeps_full_snapshot(self):
+        self.add_task(ROOT, is_team_root=True)
+        teams.enable_team_session(ROOT, teams.daily_dev_preset(), virtual_root=True)
+        teams.update_team_state(ROOT, status='completed')
+        teams.append_ledger_entry(ROOT, 'user', 'prompt')
+        teams.append_ledger_entry(ROOT, 'role_reply', 'answer', role_id='lead')
+        store = self.board.worktree_store = WorktreeStore(self.data)
+        store.create_worktree(
+            ROOT, repo_root=str(self.data), worktree_path=str(self.data / 'worktree'), branch_name='feature',
+            base_ref='main', base_commit='base', host='codex', managed_by_tower=True, status='merged', meta={
+                'deploy_handoff': {'state': 'settled', 'target_branch': 'main', 'at': 10},
+            },
+        )
+
+        result = transcripts.read_transcript(self.board, ROOT, copy_result=False)
+        self.assertEqual(transcript_cache.transcript_cache_stats(self.board)['formatted']['entries'], 2)
+        self.assertIn('worktree_deploy_event', {message.get('kind') for message in result['messages']})
+        with patch.object(transcripts, '_read_projected_transcript', side_effect=AssertionError('rebuilt deployment')):
+            snapshot = transcripts.cached_transcript_snapshot(self.board, ROOT, has_history=True)
+            self.assertIs(snapshot['result'], result)
+            self.assertIs(transcripts.read_transcript(self.board, ROOT, copy_result=False), result)
 
     def test_completed_team_cache_preserves_native_images_and_invalidates_sources(self):
         team_task = self.add_task(ROOT, provider='antigravity')

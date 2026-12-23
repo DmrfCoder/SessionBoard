@@ -104,12 +104,14 @@ def _conflict_job_attempts(board, session_id):
     from tatai.web.handlers import worktree
 
     store = worktree.worktree_store(board)
-    by_id, _ = worktree._bound_records(store)
+    snapshot = _worktree_snapshot(board, store)
+    records = None if snapshot is None else snapshot['worktrees']
+    by_id, _ = worktree._bound_records(store, records=records)
     record = by_id.get(session_id) or {}
     if not record.get('managed_by_tower') or worktree._record_sid(record) != session_id:
         return []
     attempts = []
-    for job in store.list_integration_jobs(worktree_session_id=record['session_id']):
+    for job in _conflict_jobs(store, snapshot, record['session_id']):
         meta = job['meta']
         state = 'running' if job['state'] == 'conflict_returning' else (
             'blocked' if job['state'] == 'blocked' else 'completed'
@@ -611,8 +613,36 @@ def _integrator_transcript(board, row, visited, include_question_cards, image_so
     return result
 
 
-def _full_snapshot_context(board, session_id, *, ledger_only, include_question_cards, integrator=None,
-                           ancestors=frozenset()):
+def _transcript_worktree_inputs(board):
+    from tatai.web.handlers import worktree
+
+    store = worktree.worktree_store(board)
+    snapshot = _worktree_snapshot(board, store)
+    records = None if snapshot is None else snapshot['worktrees']
+    return store, snapshot, worktree.deployment_records(board, records=records)
+
+
+def _snapshot_integrator_row(board, session_id, snapshot):
+    if snapshot is None:
+        from tatai.core.worktree_integrator import integrator_row
+        return integrator_row(board, session_id)
+    return next((row for row in snapshot['repo_integrators'] if row['session_id'] == session_id), None)
+
+
+def _conflict_jobs(store, snapshot, record_id):
+    if snapshot is None:
+        return store.list_integration_jobs(worktree_session_id=record_id)
+    return (job for job in snapshot['integration_jobs'] if job['worktree_session_id'] == record_id)
+
+
+def _trigger_snapshot_stamp(board):
+    data_dir = db.db_path(vars(board).get('data_dir')).parent
+    return (turn_triggers.trigger_write_rev(), db.effective_worktree_db_signature(data_dir),
+            wal_keeper.db_and_wal_signature(data_dir / 'schedules.sqlite3'))
+
+
+def _full_snapshot_context(board, session_id, *, ledger_only, include_question_cards, integrator,
+                           worktree_inputs, ancestors=frozenset()):
     """Describe every input to a settled timeline without loading any messages."""
     from tatai.core import team_orchestrator, teams
     from tatai.web.handlers import worktree
@@ -626,16 +656,9 @@ def _full_snapshot_context(board, session_id, *, ledger_only, include_question_c
         if not ledger_only and view.get('status') not in {'completed', 'idle', 'paused', 'failed', 'stopped'}:
             return None
 
-    # The trigger table lives in the board DB, and older triggers can resolve
-    # through the schedule DB. Include both, even after the prompt disappears
-    # from the projected timeline. Known local trigger writes have their own revision.
-    data_dir = db.db_path(vars(board).get('data_dir')).parent
-    trigger_stamp = (turn_triggers.trigger_write_rev(), db.effective_worktree_db_signature(data_dir),
-                     wal_keeper.db_and_wal_signature(data_dir / 'schedules.sqlite3'))
-    store = worktree.worktree_store(board)
-    snapshot = _worktree_snapshot(board, store)
+    trigger_stamp = _trigger_snapshot_stamp(board)
+    store, snapshot, deployments = worktree_inputs
     records = store.list_worktrees() if snapshot is None else snapshot['worktrees']
-    deployments = worktree.deployment_records(board, records=records)
     conflicts = worktree.conflict_records(board, records=records)
     bound, _ = worktree._bound_records(store, records=records)
     integrator_rows = store.list_repo_integrators() if snapshot is None else snapshot['repo_integrators']
@@ -673,8 +696,7 @@ def _full_snapshot_context(board, session_id, *, ledger_only, include_question_c
             if worktree.conflict_activity_signature(conflict)[0]:
                 return None
             record_id = conflict['session_id']
-            jobs = (store.list_integration_jobs(worktree_session_id=record_id) if snapshot is None else
-                    [job for job in snapshot['integration_jobs'] if job['worktree_session_id'] == record_id])
+            jobs = tuple(_conflict_jobs(store, snapshot, record_id))
             if any(job['state'] in {'resolving_conflict', 'conflict_returning'} or any(
                 attempt.get('state') == 'running' for attempt in (job['meta'].get('conflict_requests') or {}).values()
             ) for job in jobs):
@@ -731,51 +753,73 @@ def _full_snapshot_context(board, session_id, *, ledger_only, include_question_c
 def read_transcript(board, session_id, *, ledger_only=False, include_question_cards=False,
                     copy_result=True, _visited=None, _image_sources=None, _cache_nested=False):
     """Read the complete timeline. Borrowed results must be treated as read-only."""
-    from tatai.core import worktree_integrator
+    from tatai.core import teams
 
     visited = set() if _visited is None else _visited
     if session_id in visited:
         return {'messages': [], 'revision': 0}
-    integrator = worktree_integrator.integrator_row(board, session_id)
+    worktree_inputs = _transcript_worktree_inputs(board)
+    _, snapshot, deployments = worktree_inputs
+    integrator = _snapshot_integrator_row(board, session_id, snapshot)
     context = None
+    team_fallback = False
     cache_id = (session_id, ledger_only, include_question_cards)
     if (_visited is None or _cache_nested) and _image_sources is None:
         ancestors = frozenset(visited)
         context = _full_snapshot_context(
             board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
-            integrator=integrator, ancestors=ancestors,
+            integrator=integrator, worktree_inputs=worktree_inputs, ancestors=ancestors,
         )
         if context is not None:
             key, outbox_sessions, dependencies = context
             cached = get_transcript_snapshot(board, 'full', cache_id, key)
-            if cached is not None and not any(followup_outbox.has_unlanded(sid) for sid in outbox_sessions):
-                visited.update(dependencies)
-                return deepcopy(cached['result']) if copy_result else cached['result']
+            team_fallback = (integrator is None and session_id not in deployments
+                             and (ledger_only or teams.has_team_history(session_id)))
+            if not any(followup_outbox.has_unlanded(sid) for sid in outbox_sessions):
+                if cached is None and team_fallback:
+                    cached = _cached_team_transcript(board, session_id, ledger_only, include_question_cards)
+                    if cached and not _can_borrow_unprojected(board, session_id, cached['result'], trigger_stamp=key[-1]):
+                        cached = None
+                if cached is not None:
+                    visited.update(dependencies)
+                    return deepcopy(cached['result']) if copy_result else cached['result']
 
     visited.add(session_id)
     if integrator is not None:
         result = _integrator_transcript(board, integrator, visited, include_question_cards, _image_sources)
     else:
         result = _read_projected_transcript(
-            board, session_id, visited, _image_sources, ledger_only=ledger_only,
+            board, session_id, visited, _image_sources, ledger_only=ledger_only, deployments=deployments,
             include_question_cards=include_question_cards, copy_result=copy_result and context is None,
         )
+
+    # A settled pure team timeline is already charged to the ledger prefix.
+    # Object identity proves that the projection returned that very snapshot.
+    if team_fallback:
+        cached = _cached_team_transcript(board, session_id, ledger_only, include_question_cards)
+        if cached and cached['result'] is result and _can_borrow_unprojected(
+            board, session_id, result, triggers_projected=True,
+        ):
+            return deepcopy(result) if copy_result else result
+
     if context is not None:
         # A final append, trigger write, or state change may race the cold read.
-        current_integrator = worktree_integrator.integrator_row(board, session_id) if integrator is not None else None
-        current = (_full_snapshot_context(
-            board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
-            integrator=current_integrator, ancestors=ancestors,
-        ) if integrator is None or current_integrator is not None else None)
-        if current == context:
-            put_transcript_snapshot(board, 'full', cache_id, key, result, content_stamp=key[0])
+        current_inputs = _transcript_worktree_inputs(board)
+        current_integrator = _snapshot_integrator_row(board, session_id, current_inputs[1])
+        if (integrator is None) == (current_integrator is None):
+            current = _full_snapshot_context(
+                board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
+                integrator=current_integrator, worktree_inputs=current_inputs, ancestors=ancestors,
+            )
+            if current == context:
+                put_transcript_snapshot(board, 'full', cache_id, key, result, content_stamp=key[0])
     if copy_result and (context is not None or integrator is not None):
         return deepcopy(result)
     return result
 
 
 def _read_projected_transcript(board, session_id, visited, image_sources, *, ledger_only,
-                               include_question_cards, copy_result):
+                               include_question_cards, copy_result, deployments=None):
     from tatai.core import teams
     from tatai.web.handlers import worktree
 
@@ -810,7 +854,9 @@ def _read_projected_transcript(board, session_id, visited, image_sources, *, led
     if changed:
         result = dict(result, messages=visible)
     result = with_system_trigger_messages(board, session_id, result)
-    record = worktree.deployment_records(board).get(session_id)
+    if deployments is None:
+        _, _, deployments = _transcript_worktree_inputs(board)
+    record = deployments.get(session_id)
     if not record:
         return result
     handoff = record['meta'].get('deploy_handoff') or {}
@@ -880,45 +926,69 @@ def _read_projected_transcript(board, session_id, visited, image_sources, *, led
 
 def cached_transcript_snapshot(board, session_id, *, has_history, ledger_only=False, include_question_cards=False):
     """Borrow a read-only snapshot without reading native logs or the team ledger."""
-    from tatai.core.worktree_integrator import integrator_row
-    from tatai.web.handlers.worktree import deployment_records
-
-    integrator = integrator_row(board, session_id)
+    worktree_inputs = _transcript_worktree_inputs(board)
+    _, snapshot, deployments = worktree_inputs
+    integrator = _snapshot_integrator_row(board, session_id, snapshot)
     context = _full_snapshot_context(
         board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
-        integrator=integrator,
+        integrator=integrator, worktree_inputs=worktree_inputs,
     )
     if context is not None:
         key, outbox_sessions, _ = context
+        if any(followup_outbox.has_unlanded(sid) for sid in outbox_sessions):
+            return None
         snapshot = get_transcript_snapshot(board, 'full', (session_id, ledger_only, include_question_cards), key)
         if snapshot is not None:
-            return snapshot if not any(followup_outbox.has_unlanded(sid) for sid in outbox_sessions) else None
-    if integrator is not None:
-        return None
-    # Host and team snapshots do not include deployment timelines.
-    if session_id in deployment_records(board):
+            return snapshot
+    if integrator is not None or session_id in deployments:
         return None
     if has_history or ledger_only:
-        from tatai.core.team_orchestrator import cached_team_transcript
-        snapshot = cached_team_transcript(
-            board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
-        )
+        snapshot = _cached_team_transcript(board, session_id, ledger_only, include_question_cards)
     else:
         snapshot = get_transcript_snapshot(board, 'host', session_id, _host_snapshot_stamp(board, session_id))
-    if snapshot:
-        result = snapshot['result']
-        messages = result['messages']
-        if any(
-            is_worktree_conflict_trigger(message) or _is_post_deploy_report_trigger(message)
-            or _has_worktree_control_tag(message) or _has_hallucinated_turn_tail(message) for message in messages
-        ):
-            return None
-        # Human follow-ups also have request IDs. Validate candidates against
-        # the trigger stores before bypassing an otherwise reusable snapshot.
-        if (turn_triggers.has_potential_system_trigger(messages)
-                and with_system_trigger_messages(board, session_id, result) is not result):
-            return None
-    return snapshot
+    return snapshot if snapshot and _can_borrow_unprojected(
+        board, session_id, snapshot['result'], trigger_stamp=context[0][-1] if context is not None else None,
+    ) else None
+
+
+def _cached_team_transcript(board, session_id, ledger_only, include_question_cards):
+    from tatai.core.team_orchestrator import cached_team_transcript
+
+    return cached_team_transcript(
+        board, session_id, ledger_only=ledger_only, include_question_cards=include_question_cards,
+    )
+
+
+def _can_borrow_unprojected(board, session_id, result, *, triggers_projected=False, trigger_stamp=None):
+    messages = result['messages']
+    if triggers_projected:
+        return _scan_unprojected(board, session_id, result, triggers_projected=True)
+    if trigger_stamp is None:
+        trigger_stamp = _trigger_snapshot_stamp(board)
+    key = (session_id, id(messages), len(messages), result.get('revision'), trigger_stamp)
+    with _transcript_lock(board):
+        cache = vars(board).setdefault('_unprojected_transcript_checks', {})
+        if key in cache:
+            return cache[key]
+    allowed = _scan_unprojected(board, session_id, result)
+    with _transcript_lock(board):
+        cache[key] = allowed
+        if len(cache) > 256:
+            del cache[next(iter(cache))]
+    return allowed
+
+
+def _scan_unprojected(board, session_id, result, *, triggers_projected=False):
+    messages = result['messages']
+    if any(
+        is_worktree_conflict_trigger(message) or _is_post_deploy_report_trigger(message)
+        or _has_worktree_control_tag(message) or _has_hallucinated_turn_tail(message) for message in messages
+    ):
+        return False
+    # Human follow-ups also have request IDs. Validate candidates against the
+    # trigger stores unless projection has already returned this same object.
+    return (triggers_projected or not turn_triggers.has_potential_system_trigger(messages)
+            or with_system_trigger_messages(board, session_id, result) is result)
 
 
 def warm_transcript_cache(board, session_id):
@@ -971,12 +1041,10 @@ def _run_transcript_prewarm(board, jobs, pending):
 
 def read_transcript_image(board, session_id, message_index, image_index, *, include_question_cards=False,
                           _visited=frozenset()):
-    from tatai.core.worktree_integrator import integrator_row
-    from tatai.web.handlers.worktree import deployment_records
-
     if session_id in _visited:
         return None
-    if integrator_row(board, session_id) or session_id in deployment_records(board):
+    _, snapshot, deployments = _transcript_worktree_inputs(board)
+    if _snapshot_integrator_row(board, session_id, snapshot) or session_id in deployments:
         sources = {}
         read_transcript(board, session_id, include_question_cards=include_question_cards, _image_sources=sources)
         source = sources.get((message_index, image_index))

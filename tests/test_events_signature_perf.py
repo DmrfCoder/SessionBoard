@@ -66,6 +66,59 @@ class EventsSignaturePerfTests(unittest.TestCase):
             self.assertNotEqual(events.board_signature(self.board), first)
             dumps.assert_not_called()
 
+    def test_integrator_polling_reuses_history_but_detects_edits_and_live_fields(self):
+        from tatai.web.handlers import worktree
+        snapshots = events._SignatureCache()
+        historical = [{'run_session_id': None, 'detail': {'message': str(i)}} for i in range(100)]
+        snapshot = {'worktrees': [], 'repo_integrators': [object()]}
+        state = {'batches': historical, 'events': [{'text': 'original'}], 'pending': True,
+                 'pending_deploy_count': 0, 'queue_blocker': 'busy'}
+
+        def views(*args, **kwargs):
+            return [dict(session_id='integrator', is_repo_integrator=True, status='completed',
+                         integrator=copy.deepcopy(state))]
+
+        def stamp():
+            deployments, conflicts, integrators, *_ = events._worktree_signature_inputs(
+                self.board, snapshots, worktree, tracked=False,
+            )
+            return events.content_stamp(self.board, integrators['integrator'],
+                                        deploy_records=deployments, conflict_records=conflicts)
+
+        with patch.object(events, '_worktree_snapshot', side_effect=lambda *_: snapshot), \
+             patch('tatai.core.worktree_integrator.integrator_session_views', side_effect=views), \
+             patch('tatai.core.worktree_integrator.hidden_session_ids', return_value=set()), \
+             patch.object(events, '_integrator_history', wraps=events._integrator_history) as digest:
+            first = stamp()
+            self.assertEqual(stamp(), first)
+            digest.assert_called_once()
+            state['queue_blocker'] = 'available'
+            live = stamp()
+            self.assertNotEqual(live, first)
+            digest.assert_called_once()
+            historical[0]['detail']['message'] = 'history edited'
+            snapshot = dict(snapshot)
+            edited = stamp()
+            self.assertNotEqual(edited, live)
+            self.assertEqual(digest.call_count, 2)
+            state['events'][0]['text'] = 'event edited'
+            snapshot = dict(snapshot)
+            self.assertNotEqual(stamp(), edited)
+            self.assertEqual(digest.call_count, 3)
+
+    def test_default_content_stamp_reuses_worktree_record_maps(self):
+        from tatai.web.handlers import worktree
+        self.add_session('root')
+        store = self.board.worktree_store
+        task = self.board.sessions['root']
+        with patch.object(store, 'list_worktrees', side_effect=AssertionError('bypassed snapshot')), \
+             patch.object(store, 'read_snapshot', wraps=store.read_snapshot) as load, \
+             patch.object(worktree, 'deployment_records', wraps=worktree.deployment_records) as deploy:
+            first = events.content_stamp(self.board, task)
+            self.assertEqual(events.content_stamp(self.board, task), first)
+            load.assert_called_once()
+            deploy.assert_called_once()
+
     def test_team_stamp_cache_is_immutable_and_tracks_external_wal_updates(self):
         cfg = teams.validate_team_config(dict(teams.daily_dev_preset(), id='test-template'))
         teams.save_catalog({'presets': [cfg]})

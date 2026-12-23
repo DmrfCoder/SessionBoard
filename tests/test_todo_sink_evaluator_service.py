@@ -1,4 +1,5 @@
 import io
+from copy import deepcopy
 import json
 import os
 from email.message import Message
@@ -255,6 +256,20 @@ class TodoSinkTest(unittest.TestCase):
         store.list_worktrees.return_value = []
         store.get_repo_integrator.return_value = dict(status=status, active_batch_id=active,
                                                       meta={'batches': batches})
+        self._fixture_revision = getattr(self, '_fixture_revision', 0) + 1
+        store.write_revision.side_effect = lambda: self._fixture_revision
+
+        def read_snapshot():
+            row = deepcopy(store.get_repo_integrator.return_value)
+            row.update(repo_root=repo, session_id='integrator')
+            for batch in row['meta']['batches']:
+                batch.setdefault('run_session_id', None)
+                batch.setdefault('launch_id', None)
+            records = [{'session_id': sid, 'repo_root': repo, 'managed_by_tower': False, 'meta': {}}
+                       for sid in self.board.sessions]
+            return {'worktrees': records, 'repo_integrators': [row], 'repo_leases': []}
+
+        store.read_snapshot.side_effect = read_snapshot
         store.get_latest_integration_job.return_value = jobs
         store.list_integration_jobs.return_value = [jobs] if jobs else []
         self.board.worktree_store = store
@@ -306,8 +321,16 @@ class TodoSinkTest(unittest.TestCase):
         self.assertEqual(result['kind'], 'noop')
         self.assertEqual(result['deploy_terminal'], 'superseded')
         self.deployment_fixture([self.batch('blocked', target_commit='abc')], status='idle')
-        self.board.worktree_store.get_repo_integrator.return_value['last_deployed_commit'] = 'abc'
+        store = self.board.worktree_store
+        self.assertEqual(self.decision()['event_fields']['trigger_reason'], 'deploy_blocked')
+        self.assertEqual(self.decision()['event_fields']['trigger_reason'], 'deploy_blocked')
+        store.read_snapshot.assert_called_once()
+        store.get_repo_integrator.assert_not_called()
+        store.list_repo_integrators.assert_not_called()
+        store.get_repo_integrator.return_value['last_deployed_commit'] = 'abc'
+        self._fixture_revision += 1
         self.assertEqual(self.decision()['kind'], 'noop')
+        self.assertEqual(store.read_snapshot.call_count, 2)
 
     def test_human_checkpoints_only_and_pending_approval_timestamps(self):
         for kind in ('service_restart', 'company_channel', 'hop_limit_guard', None):

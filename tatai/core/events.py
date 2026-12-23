@@ -178,6 +178,11 @@ def _session_content_stamp(board, task, *, include_outbox, continuations, outbox
     return f'{base}:o{outbox_part}' if outbox_part else base
 
 
+def _integrator_history(info):
+    return (_stamp_digest((info['batches'], info['events'])),
+            tuple(batch['run_session_id'] for batch in info['batches'] if batch['run_session_id']))
+
+
 def content_stamp(board, task, *, include_outbox=True, continuations=None, outbox_stamps=None, team_flags=None,
                   team_stamp_meta=None, deploy_records=None, conflict_records=None, _visited=frozenset(),
                   team_ledger_stamps=None, _probe=None):
@@ -186,9 +191,11 @@ def content_stamp(board, task, *, include_outbox=True, continuations=None, outbo
 
     if task.get('is_repo_integrator'):
         info = task['integrator']
+        # Only the watcher supplies history tied to an immutable DB snapshot.
+        # Ad-hoc callers may pass mutable views and must see in-place edits.
+        history, child_ids = task.get('_integrator_history') or _integrator_history(info)
         with board.lock:
-            children = [dict(board.sessions.get(sid) or {}, session_id=sid) for batch in info['batches']
-                        if (sid := batch['run_session_id'])]
+            children = [dict(board.sessions.get(sid) or {}, session_id=sid) for sid in child_ids]
         child_stamps = [
             (_session_content_stamp(board, child, include_outbox=include_outbox, continuations=continuations,
                                     outbox_stamps=outbox_stamps, team_flags=team_flags,
@@ -199,8 +206,8 @@ def content_stamp(board, task, *, include_outbox=True, continuations=None, outbo
         ]
         lease = info.get('repo_lease') or {}
         holder = lease['holder_id'] if lease and lease['expires_at'] > time.time() else None
-        state = {key: value for key, value in info.items() if key != 'repo_lease'}
-        return 'i' + _stamp_digest((state, holder, child_stamps))
+        state = {key: value for key, value in info.items() if key not in ('repo_lease', 'batches', 'events')}
+        return 'i' + _stamp_digest((history, state, holder, child_stamps))
 
     stamp = _session_content_stamp(
         board, task, include_outbox=include_outbox, continuations=continuations,
@@ -211,11 +218,20 @@ def content_stamp(board, task, *, include_outbox=True, continuations=None, outbo
     if not sid or sid in _visited:
         return stamp
     if deploy_records is None or conflict_records is None:
-        records = worktree.worktree_store(board).list_worktrees()
-        if deploy_records is None:
-            deploy_records = worktree.deployment_records(board, records=records)
-        if conflict_records is None:
-            conflict_records = worktree.conflict_records(board, records=records)
+        store = worktree.worktree_store(board)
+        snapshot = _worktree_snapshot(board, store)
+        if snapshot is None:
+            records = store.list_worktrees()
+            if deploy_records is None:
+                deploy_records = worktree.deployment_records(board, records=records)
+            if conflict_records is None:
+                conflict_records = worktree.conflict_records(board, records=records)
+        else:
+            deployments, conflicts = _worktree_record_maps(board, snapshot)
+            if deploy_records is None:
+                deploy_records = deployments
+            if conflict_records is None:
+                conflict_records = conflicts
     if conflict := conflict_records.get(sid):
         meta = conflict['meta']
         auto = meta.get('auto_merge') or {}
@@ -284,6 +300,24 @@ def _worktree_snapshot(board, store):
         if fingerprint() == key:
             board._worktree_snapshot_cache = (key, snapshot, expires_at)
         return snapshot
+
+
+def _worktree_record_maps(board, snapshot):
+    """Project persisted records once per snapshot. Callers borrow read-only maps."""
+    from tatai.web.handlers import worktree
+
+    cached = vars(board).get('_worktree_record_maps')
+    if cached is not None and cached[0] is snapshot:
+        return cached[1:]
+    lock = vars(board).setdefault('_worktree_record_maps_lock', Lock())
+    with lock:
+        cached = vars(board).get('_worktree_record_maps')
+        if cached is None or cached[0] is not snapshot:
+            records = snapshot['worktrees']
+            cached = (snapshot, worktree.deployment_records(board, records=records),
+                      worktree.conflict_records(board, records=records))
+            board._worktree_record_maps = cached
+        return cached[1:]
 
 
 def worktree_view_snapshot(board, *, session_id=None):
@@ -400,8 +434,11 @@ def _worktree_signature_inputs(board, cache, worktree, *, tracked):
     if snapshot is not None and cache.worktree_inputs is not None and cache.worktree_inputs[0] is snapshot:
         deployments, conflicts, children = cache.worktree_inputs[1:]
     else:
-        deployments = worktree.deployment_records(board, records=records)
-        conflicts = worktree.conflict_records(board, records=records)
+        if snapshot is None:
+            deployments = worktree.deployment_records(board, records=records)
+            conflicts = worktree.conflict_records(board, records=records)
+        else:
+            deployments, conflicts = _worktree_record_maps(board, snapshot)
         children = worktree_integrator.hidden_session_ids(
             board, rows=None if snapshot is None else snapshot['repo_integrators'],
         )
@@ -415,6 +452,23 @@ def _worktree_signature_inputs(board, cache, worktree, *, tracked):
             if snapshot is None or snapshot['repo_integrators'] else ()
         )
         integrators = {task['session_id']: task for task in views}
+        if snapshot is not None:
+            old_views = cached_views[1] if cached_views is not None else {}
+            for sid, task in integrators.items():
+                info = task['integrator']
+                old = old_views.get(sid, {})
+                old_info = old.get('integrator', {})
+                history = old.get('_integrator_history')
+                # A pending integrator is reprojected for live queue state.
+                # Its public history is derived solely from the same DB snapshot.
+                if history is not None and (
+                    cached_views[0] is snapshot
+                    or (info['batches'] == old_info['batches'] and info['events'] == old_info['events'])
+                ):
+                    info.update(batches=old_info['batches'], events=old_info['events'])
+                    task['_integrator_history'] = history
+                else:
+                    task['_integrator_history'] = _integrator_history(info)
         # Pending requests can be unblocked by Git or live activity without a DB write.
         polling = {sid for sid, task in integrators.items()
                    if task['integrator']['pending'] or task['integrator']['pending_deploy_count']}

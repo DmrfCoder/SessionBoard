@@ -13,6 +13,7 @@ import time
 from weakref import WeakValueDictionary
 
 from tatai import paths
+from tatai.storage import conn_pool
 from tatai.storage.conn_pool import acquire_connection, close_pooled_connections
 from tatai.storage.errors import UnsafeStoragePathError, UnsupportedSchemaVersionError
 from tatai.storage.schema import DB_FILENAME, MIGRATIONS, SCHEMA_VERSION, OBSERVED_DOMAIN_TRIGGERS, WORKTREE_SORT_INDEXES
@@ -367,7 +368,7 @@ def _transaction_db_path(conn):
 
 
 def _effective_domain_db_signature(data_dir, domain):
-    target = db_path(data_dir).resolve()
+    target = Path(conn_pool._pool_path(db_path(data_dir)))
     raw = db_and_wal_signature(target)
     with _WORKTREE_SIGNATURE_LOCK:
         terminal, anchor = _NON_DOMAIN_COMMITS[domain].get(target, (None, None))

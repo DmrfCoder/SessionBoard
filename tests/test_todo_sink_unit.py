@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from tatai import paths
 from tatai.core.todo_sink import client, config, evaluator, filters, schema
+from tatai.core.todo_sink.service import TodoSinkService
 from tatai.core.todo_sink.store import TodoSinkStore
 from tatai.storage import schema as db_schema
 from tatai.storage.db import open_db
@@ -82,6 +83,30 @@ class ConfigTests(IsolatedCase):
         path = self.settings()
         with patch.dict(os.environ, {config.CONFIG_ENV_VAR: str(path)}):
             self.assertTrue(config.load_sink_config().enabled)
+
+    def test_config_cache_refreshes_file_dependencies_and_does_not_share_mutable_rules(self):
+        path = self.settings(excluded_topics=['private'])
+        with patch.object(config, '_read_private_file', wraps=config._read_private_file) as read:
+            first = config.load_sink_config(path)
+            first.privacy_blacklist['excluded_topics'].append('local change')
+            count = read.call_count
+            self.assertEqual(config.load_sink_config(path).privacy_blacklist, {'excluded_topics': ['private']})
+            self.assertEqual(read.call_count, count)
+            path = self.settings(node='mac')
+            self.assertEqual(config.load_sink_config(path).node, 'mac')
+            blacklist = self.private('override.json', '{"excluded_topics":["new"]}')
+            env = {config.PRIVACY_BLACKLIST_ENV_VAR: str(blacklist)}
+            self.assertEqual(config.load_sink_config(path, env=env).privacy_blacklist, {'excluded_topics': ['new']})
+            blacklist.chmod(0o644)
+            self.assertEqual(config.load_sink_config(path, env=env).privacy_blacklist, {})
+            (self.root / 'token').chmod(0o644)
+            self.assertFalse(config.load_sink_config(path, env=env).enabled)
+
+    def test_missing_config_only_stats_without_opening(self):
+        with patch.object(config, '_read_private_file') as read:
+            self.assertEqual(config.load_sink_config().disabled_reason, 'config_missing')
+            self.assertEqual(config.load_sink_config().disabled_reason, 'config_missing')
+        read.assert_not_called()
 
     def test_default_endpoints(self):
         for node, expected in [('mac', 'http://10.37.62.124:8787/api/focus/tower/events'),
@@ -525,6 +550,76 @@ class ClientTests(IsolatedCase):
                 self.assertFalse(result.ok)
                 self.assertNotIn('unit-only-ingest-secret', repr(result))
                 self.assertEqual(result.results, [])
+
+
+class TodoSinkBatchTests(IsolatedCase):
+    def setUp(self):
+        super().setUp()
+        self.service = TodoSinkService(SimpleNamespace(), data_dir=self.data)
+        self.service._enabled = True
+        for override in (
+            patch.object(self.service, '_load_config', return_value=config.TodoSinkConfig(enabled=True)),
+            patch.object(self.service, '_pending', return_value={}),
+            patch.object(self.service, '_current', return_value=(None, None, 0)),
+        ):
+            override.start()
+            self.addCleanup(override.stop)
+
+    def test_batch_evaluates_last_command_only_and_reuses_hidden_sessions(self):
+        for stamp in range(10):
+            self.service._submit('evaluate', 'same', stamp)
+        self.service._submit('evaluate', 'other', 10)
+        hidden = {'deploy'}
+        def evaluate_session(board, sid, **kwargs):
+            return {'session_id': sid, 'kind': 'noop'}
+
+        with patch('tatai.core.todo_sink.service._hidden_deploys', return_value=hidden) as lookup, \
+             patch('tatai.core.todo_sink.service.evaluate_session_todo', side_effect=evaluate_session) as evaluate, \
+             patch.object(self.service, '_apply', return_value='noop') as apply:
+            self.assertEqual(self.service.process_pending_events(now=100)['processed'], 2)
+        lookup.assert_called_once_with(self.service.board)
+        self.assertEqual([call.args[1] for call in evaluate.call_args_list], ['same', 'other'])
+        self.assertTrue(all(call.kwargs['hidden_deploys'] is hidden for call in evaluate.call_args_list))
+        self.assertEqual([call.args[-1] for call in apply.call_args_list], [9, 10])
+
+    def test_close_barrier_and_failed_command_precede_the_unprocessed_tail(self):
+        for kind, sid, stamp in (
+            ('evaluate', 's', 1), ('evaluate', 's', 2), ('close', 's', 3),
+            ('evaluate', 's', 4), ('evaluate', 's', 5), ('watch', 's', 6),
+        ):
+            self.service._submit(kind, sid, stamp)
+        seen = []
+
+        def decisions(command, *args, **kwargs):
+            seen.append(command[2])
+            if seen == [2, 3]:
+                raise sqlite3.OperationalError('retry')
+            return ()
+
+        with patch.object(self.service, '_command_decisions', side_effect=decisions):
+            self.assertEqual(self.service.process_pending_events(now=100)['errors'], 1)
+            self.service._submit('evaluate', 's', 7)
+            self.assertEqual(self.service.process_pending_events(now=100)['processed'], 4)
+        self.assertEqual(seen, [2, 3, 3, 5, 6, 7])
+
+    def test_alias_and_deploy_barriers_preserve_order(self):
+        for kind, sid, stamp in (
+            ('evaluate', 'root', 1), ('watch', 'worker', 2), ('evaluate', 'root', 3),
+            ('deploy', '/repo', 4), ('evaluate', 'root', 5),
+        ):
+            self.service._submit(kind, sid, stamp)
+        with patch('tatai.core.todo_sink.service.resolve_session_root',
+                   side_effect=lambda _, sid: 'root' if sid == 'worker' else sid), \
+             patch.object(self.service, '_command_decisions', return_value=()) as commands:
+            self.assertEqual(self.service.process_pending_events(now=100)['processed'], 5)
+        self.assertEqual([call.args[0][2] for call in commands.call_args_list], [1, 2, 3, 4, 5])
+
+    def test_idle_flush_does_not_read_token(self):
+        with patch('tatai.core.todo_sink.service.load_ingest_token') as token:
+            result = self.service.flush_once(now=100)
+        self.assertTrue(result['enabled'])
+        self.assertEqual(result['pending'], 0)
+        token.assert_not_called()
 
 
 class EvaluatorTests(IsolatedCase):

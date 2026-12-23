@@ -51,6 +51,19 @@ _COMPLETION_EVENTS = frozenset({
 })
 
 
+def _worktree_deploy_inputs(board, snapshot, worktree_integrator):
+    from tatai.core import events
+
+    cached = vars(board).get('_agy_worktree_deploy_inputs')
+    if cached is None or cached[0] is not snapshot:
+        rows = snapshot['repo_integrators']
+        deployments, _ = events._worktree_record_maps(board, snapshot)
+        cached = (snapshot, worktree_integrator.settled_deploy_children(board, rows=rows),
+                  worktree_integrator.hidden_session_ids(board, rows=rows), deployments)
+        board._agy_worktree_deploy_inputs = cached
+    return cached[1:]
+
+
 def _archive_backfill_state(board):
     state = getattr(board, '_agy_archive_backfill', None)
     if not isinstance(state, dict):
@@ -463,13 +476,21 @@ def sync_antigravity_sessions(board, gemini_home=None):
     dispatch_queued = []
 
     if sessions:
-        from tatai.core import teams, worktree_integrator
+        from tatai.core import events, teams, worktree_integrator
         settled_deploy_sids = set()
         all_integrator_children = set()
+        deploy_records = None
         try:
-            integrator_rows = worktree_integrator._store(board).list_repo_integrators()
-            settled_deploy_sids = worktree_integrator.settled_deploy_children(board, rows=integrator_rows)
-            all_integrator_children = worktree_integrator.hidden_session_ids(board, rows=integrator_rows)
+            store = worktree_integrator._store(board)
+            snapshot = events._worktree_snapshot(board, store)
+            if snapshot is None:
+                integrator_rows = store.list_repo_integrators()
+                settled_deploy_sids = worktree_integrator.settled_deploy_children(board, rows=integrator_rows)
+                all_integrator_children = worktree_integrator.hidden_session_ids(board, rows=integrator_rows)
+            else:
+                settled_deploy_sids, all_integrator_children, deploy_records = _worktree_deploy_inputs(
+                    board, snapshot, worktree_integrator,
+                )
         except Exception:
             pass
         child_ids = cli_continuations.all_child_ids()
@@ -575,7 +596,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
         from tatai.web.handlers import worktree
         active_watch_armed = schedule_store.active_watch_armed_times()
         try:
-            deploy_records = worktree.deployment_records(board)
+            if deploy_records is None:
+                deploy_records = worktree.deployment_records(board)
             deploy_waiting_sids = {
                 dsid for dsid, record in deploy_records.items()
                 if worktree.handoff_completion_suppressed(board, dsid, record=record)
