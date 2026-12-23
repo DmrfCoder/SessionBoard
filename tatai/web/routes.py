@@ -105,6 +105,7 @@ DRAFT_UPLOAD_PATH_RE = re.compile('^/api/drafts/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f
 FOLLOWUP_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/followup$')
 APPROVAL_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/approval$')
 WORKTREE_GET_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/worktree/(status|diff)$')
+SESSION_SETTLEMENT_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/settlement$')
 WORKTREE_POST_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/worktree/(merge-preview|merge|resolve-conflict|skip-integration|integrator-deploy|integrator-troubleshoot|integrator-dismiss-blocker|integrator-cancel-queue|deploy-callback|remove|wait-promote|wait-cancel|settings)$')
 SCHEDULE_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})')
 SCHEDULE_RUNS_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})/runs')
@@ -497,9 +498,15 @@ def _serialize_session_watch(job):
         'job_id', 'name', 'status', 'root_run_id', 'interval_seconds', 'next_run_at', 'expires_at',
         'chain_expires_at',
     )}
-    view.update(mode=job.get('mode') or ('observe' if job.get('target_kind') == 'script_check'
-                    and (job.get('target_config') or {}).get('condition') == 'observe'
-                    else 'predicate' if job.get('target_kind') == 'script_check' else 'relay'),
+    target_kind = job.get('target_kind')
+    target_cfg = job.get('target_config') or {}
+    mode = job.get('mode') or (
+        'session' if target_kind == 'session_watch'
+        else 'observe' if target_kind == 'script_check' and target_cfg.get('condition') == 'observe'
+        else 'predicate' if target_kind == 'script_check'
+        else 'relay'
+    )
+    view.update(mode=mode,
                 wakeup_count=job.get('wakeup_count', 0), chain_wakeups=job.get('chain_wakeups', 0),
                 max_wakeups=job.get('max_wakeups', schedule_store.DEFAULT_WATCH_MAX_WAKEUPS),
                 stalled_wakeups=job.get('stalled_wakeups', 0),
@@ -507,12 +514,18 @@ def _serialize_session_watch(job):
                 default_extend_seconds=schedule_store.DEFAULT_EXTEND_SECONDS,
                 last_error=str(job.get('last_error') or '')[:240] or None,
                 consecutive_failures=int(job.get('consecutive_failures') or 0))
+    if target_kind == 'session_watch' and target_cfg.get('watch_session_id'):
+        view['watch_session_id'] = target_cfg['watch_session_id']
     view.update({key: meta.get(key, '') for key in ('summary', 'stage')})
     view.update(external_ids=list(meta.get('external_ids') or []), check_count=meta.get('check_count', 0),
                 last_check_at=meta.get('last_check_at'),
                 last_check_excerpt=str(meta.get('last_check_excerpt') or '')[:240],
                 paused_reason=meta.get('paused_reason'), paused_by=meta.get('paused_by'))
-    for key in ('observe_last_state', 'observe_last_verdict'):
+    if target_kind == 'script_check' and int(meta.get('unchanged_checks') or 0) >= 2:
+        view['unchanged_checks'] = int(meta.get('unchanged_checks') or 0)
+        if 'last_change_at' in meta:
+            view['last_change_at'] = meta.get('last_change_at')
+    for key in ('observe_last_state', 'observe_last_verdict', 'stagnant_last_verdict'):
         if key in meta:
             view[key] = str(meta[key] or '')[:120] if key == 'observe_last_state' else meta[key]
     return view
@@ -3112,6 +3125,33 @@ def route(handler, routes, path):
     handler.send_error(404)
 
 
+def get_session_settlement(self, path, match):
+    from tatai.core import session_settlement
+    sid = match.group(1)
+    qs = parse_qs(urlsplit(self.path).query, keep_blank_values=False)
+    delivery_job_id = (qs.get('delivery_job_id') or [None])[0]
+    if delivery_job_id is not None and not re.fullmatch(r'sched_[0-9a-f]{12}', delivery_job_id):
+        return self.send_json(400, {'error': '无效的 delivery_job_id'})
+    wait_for_deploy = (qs.get('wait_for_deploy') or ['1'])[0].lower() not in ('0', 'false', 'no')
+    wait_for_watches = (qs.get('wait_for_watches') or ['1'])[0].lower() not in ('0', 'false', 'no')
+    raw_settle = (qs.get('settle_seconds') or ['0'])[0]
+    try:
+        settle_seconds = int(raw_settle)
+        if not 0 <= settle_seconds <= 300:
+            raise ValueError
+    except ValueError:
+        return self.send_json(400, {'error': 'settle_seconds 必须是 0–300 的整数'})
+    snapshot = session_settlement.evaluate_session_settlement(
+        self.server,
+        sid,
+        delivery_job_id=delivery_job_id,
+        wait_for_deploy=wait_for_deploy,
+        wait_for_watches=wait_for_watches,
+        settle_seconds=settle_seconds,
+    )
+    self.send_json(200, {'ok': True, 'settlement': snapshot})
+
+
 GET_ROUTES = [
     *CAPABILITY_GET_ROUTES,
     *EXTENSION_PANEL_GET_ROUTES,
@@ -3121,6 +3161,7 @@ GET_ROUTES = [
     (SCHEDULE_PATH_RE.fullmatch, ScheduleHandlers.get_schedule_job),
     (lambda path: path == '/api/worktrees', worktree.get_worktrees),
     (lambda path: WORKTREE_GET_PATH_RE.fullmatch(path), worktree.get_session_worktree),
+    (lambda path: SESSION_SETTLEMENT_PATH_RE.fullmatch(path), get_session_settlement),
     (lambda path: path == '/' or re.fullmatch('/tasks/[0-9a-f-]{36}', path), get_page),
     (lambda path: path == '/favicon.ico', get_favicon_ico),
     (lambda path: path == '/apple-touch-icon.png', get_apple_touch_icon),

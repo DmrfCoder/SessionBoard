@@ -366,7 +366,7 @@ def _project_schedule_run(message, row):
     prompt = _text(presented_prompt(message.get('text'))[0])
     prompt, _ = _schedule_parts(prompt)
     config = row['target_config']
-    if row['target_kind'] == 'script_check':
+    if row['target_kind'] in ('script_check', 'session_watch'):
         config = (config.get('escalate_target') or {}).get('target_config') or {}
     if row['job_kind'] == 'async_watch':
         prompt, snapshot = _watch_parts(prompt)

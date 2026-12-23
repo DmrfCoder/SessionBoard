@@ -267,7 +267,7 @@ export function createSchedules({
       );
       return node('article', {className: 'detail-watch-card', dataset: {tone: limitPaused ? 'warning' : errored ? 'error' : ''}},
         group(node('strong', {text: watch.name}),
-          watchTag(watch.mode === 'observe' ? '状态观测' : watch.mode === 'predicate' ? '条件守望' : '定时复查'),
+          watchTag(watch.mode === 'observe' ? '状态观测' : watch.mode === 'session' ? '会话守望' : watch.mode === 'predicate' ? '条件守望' : '定时复查'),
           watchStatusTag(watch),
           watch.stage ? watchTag(watch.stage) : null),
         watchDetails(watch, deadlines, watch.chain_wakeups ?? watch.wakeup_count ?? 0, {showCadence: true}),

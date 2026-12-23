@@ -244,7 +244,7 @@ class ScheduleStoreTests(unittest.TestCase):
             self.assertEqual(store.get_job(legacy_id)['job_kind'], 'schedule')
             self.assertEqual(store.get_run(run['run_id'])['status'], 'succeeded')
             with store._connection() as conn:
-                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 3)
+                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 4)
                 self.assertTrue(set(store._WATCH_COLUMNS) <= {
                     row['name'] for row in conn.execute('PRAGMA table_info(schedule_jobs)')
                 })
@@ -281,7 +281,7 @@ class ScheduleStoreTests(unittest.TestCase):
                              (self.now + 600, 6, 4))
             self.assertEqual((chain['last_stage_sig'], chain['stalled_wakeups']), (None, 0))
             with store._connection() as conn:
-                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 3)
+                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 4)
                 self.assertEqual(conn.execute(
                     "SELECT sql FROM sqlite_schema WHERE name = 'schedule_jobs'"
                 ).fetchone()[0], job_schema)

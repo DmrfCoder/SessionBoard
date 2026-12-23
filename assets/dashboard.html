@@ -11347,6 +11347,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       session_followup: "唤醒会话",
       new_session: "新建会话",
       script_check: "托管脚本",
+      session_watch: "会话守望",
       once: "一次性",
       cron: "Cron",
       interval: "固定间隔",
@@ -11964,6 +11965,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       session_followup: "Resume a session",
       new_session: "Start a session",
       script_check: "Run a managed script",
+      session_watch: "Watch a session",
       once: "Once",
       cron: "Cron",
       interval: "Fixed interval",
@@ -23328,7 +23330,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           { className: "detail-watch-card", dataset: { tone: limitPaused ? "warning" : errored ? "error" : "" } },
           group(
             node("strong", { text: watch.name }),
-            watchTag(watch.mode === "observe" ? "状态观测" : watch.mode === "predicate" ? "条件守望" : "定时复查"),
+            watchTag(watch.mode === "observe" ? "状态观测" : watch.mode === "session" ? "会话守望" : watch.mode === "predicate" ? "条件守望" : "定时复查"),
             watchStatusTag(watch),
             watch.stage ? watchTag(watch.stage) : null
           ),

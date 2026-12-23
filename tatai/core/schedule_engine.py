@@ -22,8 +22,8 @@ import followup_outbox
 
 from tatai import paths
 from tatai.core import (
-    dispatch, hook_protocol, schedule_cron, schedule_store, team_orchestrator, teams, transcripts, turn_triggers,
-    watch_observer,
+    dispatch, hook_protocol, schedule_cron, schedule_store, session_settlement, team_orchestrator, teams,
+    transcripts, turn_triggers, watch_observer,
 )
 from tatai.core.followup_state import session_busy
 from tatai.core.observed import persist_observed
@@ -304,6 +304,38 @@ def preflight_script_check(fields, script_content, *, timeout_cap=20, observatio
     return result
 
 
+def preflight_session_watch(board, fields, *, now=None):
+    """Evaluate a native session_watch target once before registration."""
+    config = fields['target_config']
+    snapshot = session_settlement.evaluate_session_settlement(
+        board,
+        config['watch_session_id'],
+        delivery_job_id=config.get('delivery_job_id'),
+        wait_for_deploy=config.get('wait_for_deploy', True),
+        wait_for_watches=config.get('wait_for_watches', True),
+        settle_seconds=config.get('settle_seconds', 10),
+        now=now,
+    )
+    excerpt = session_settlement.format_settlement_excerpt(snapshot)
+    if snapshot['state'] == 'missing':
+        return {
+            'status': 'failed', 'triggered_condition': False, 'exit_code': None,
+            'stdout_tail': excerpt, 'stderr_tail': '',
+            'error': snapshot['reason'], 'settlement': snapshot,
+        }
+    if snapshot['settled']:
+        return {
+            'status': 'triggered', 'triggered_condition': True, 'exit_code': 0,
+            'stdout_tail': excerpt, 'stderr_tail': '',
+            'error': None, 'settlement': snapshot,
+        }
+    return {
+        'status': 'succeeded', 'triggered_condition': False, 'exit_code': 1,
+        'stdout_tail': excerpt, 'stderr_tail': '',
+        'error': None, 'settlement': snapshot,
+    }
+
+
 class ScheduleEngine:
     """Own the poller, bounded script and session pools, and lifecycle of schedule runs.
 
@@ -488,7 +520,7 @@ class ScheduleEngine:
             entry = _Execution(job, run, predecessors=tuple(predecessors))
             self._executions[run_id] = entry
             watch = job['job_kind'] == 'async_watch'
-            script = (job['target_kind'] == 'script_check' and not terminal
+            script = (job['target_kind'] in ('script_check', 'session_watch') and not terminal
                       and (not recover or (watch and not run.get('watch_trigger')))
                       and (not watch or self._watch_now(entry) < job['expires_at']))
             self._enqueue(entry, self._execute, recover, terminal, script=script)
@@ -581,6 +613,8 @@ class ScheduleEngine:
                     self._wake_watch(entry, 'expired')
                 elif job['target_kind'] == 'script_check':
                     self._script(entry)
+                elif job['target_kind'] == 'session_watch':
+                    self._session_watch(entry)
                 else:
                     self._wake_watch(entry, 'relay')
                 return
@@ -624,8 +658,12 @@ class ScheduleEngine:
         if not sid:
             return
         when = run['finished_at']
-        with self.board.lock:
-            task = self.board.sessions.get(sid)
+        lock = getattr(self.board, 'lock', None)
+        sessions = getattr(self.board, 'sessions', None)
+        if lock is None or not isinstance(sessions, dict):
+            return
+        with lock:
+            task = sessions.get(sid)
             if not task or task.get('status') == 'running':
                 return
             task.update(
@@ -1188,7 +1226,36 @@ class ScheduleEngine:
             excerpt = observation['excerpt'] if observation and not failed else '\n'.join(filter(None, output))
             self._check(entry)
             current = self._record_check(entry, excerpt, meta_updates=meta_updates)
-            expired = current and self._watch_now(entry) >= current['expires_at']
+            now = self._watch_now(entry)
+            expired = current and now >= current['expires_at']
+            if (result['status'] == 'succeeded' and not expired and current
+                    and watch_observer.should_check_stagnant(current, now=now)):
+                cwd = config.get('cwd') or _watch_session_cwd(self.board, job['created_by_session_id'])
+                try:
+                    stagnant = watch_observer.evaluate_stagnant_predicate(
+                        current, excerpt, now=now, judge_fn=self.observation_judge, cwd=cwd, stop_event=entry.cancel,
+                    )
+                except InterruptedError:
+                    self._check(entry)
+                    raise
+                self._check(entry)
+                if stagnant['judge_called']:
+                    latest = schedule_store.get_job(job['job_id'])
+                    if not latest or latest['status'] != 'active' or latest['updated_at'] != current['updated_at']:
+                        self._check(entry)
+                        self._finish(job, run, 'skipped', summary='空转复核期间守望已变更',
+                                     notify_status='suppressed_canceled')
+                        self._bump()
+                        return
+                    updated_current = schedule_store.update_watch_stagnant_meta(
+                        job['job_id'], stagnant['meta_updates'], updated_at=now,
+                    )
+                    if updated_current is not None:
+                        current = updated_current
+                    self._bump()
+                if stagnant['action'] == 'wake':
+                    result.update(status='triggered', triggered_condition=True)
+                    observation_summary = _summary('空转复核唤醒：' + stagnant['reason'])
             if result['status'] != 'canceled' and (expired or result['status'] == 'triggered'):
                 fields = {key: result[key] for key in ('exit_code', 'stdout_tail', 'stderr_tail')}
                 if observation_summary is not None:
@@ -1209,6 +1276,32 @@ class ScheduleEngine:
             self._queue_callback(entry, self._script_escalation)
             return
         self._finish(job, run, result.pop('status'), **result)
+
+    def _session_watch(self, entry):
+        job, run = entry.job, entry.run
+        config = job['target_config']
+        self._check(entry)
+        now = self._watch_now(entry)
+        snapshot = session_settlement.evaluate_session_settlement(
+            self.board,
+            config['watch_session_id'],
+            delivery_job_id=config.get('delivery_job_id'),
+            wait_for_deploy=config.get('wait_for_deploy', True),
+            wait_for_watches=config.get('wait_for_watches', True),
+            settle_seconds=config.get('settle_seconds', 10),
+            now=now,
+            exclude_job_id=job['job_id'],
+        )
+        excerpt = session_settlement.format_settlement_excerpt(snapshot)
+        self._check(entry)
+        current = self._record_check(entry, excerpt)
+        expired = current and now >= current['expires_at']
+        if expired or snapshot['settled']:
+            summary = _summary(f'会话守望状态：{snapshot["state"]} · {snapshot["reason"]}')
+            self._metadata(entry, summary=summary, stdout_tail=excerpt)
+            self._wake_watch(entry, 'expired' if expired else 'ready', from_script=True)
+            return
+        self._finish(job, run, 'succeeded', summary=_summary(snapshot['reason']), stdout_tail=excerpt)
 
     def _queue_callback(self, entry, callback):
         with self._lock:
@@ -1287,6 +1380,13 @@ class ScheduleEngine:
                        stdout_tail=run['stdout_tail'], stderr_tail=run['stderr_tail'],
                        last_check_excerpt=meta['last_check_excerpt'])
         instructions = '请沿用已提交的外部作业及产物，严禁重复提交已有外部作业。'
+        if job['target_kind'] == 'session_watch':
+            cfg = job['target_config']
+            context.update(
+                watch_session_id=cfg.get('watch_session_id'),
+                delivery_job_id=cfg.get('delivery_job_id'),
+            )
+            instructions = '目标 Tower 会话已达到收口或阻塞态，请直接读取目标会话最新回执核对结果并推进下一步，严禁重复派发同一工单。'
         if job['target_config'].get('condition') == watch_observer.OBSERVE_CONDITION:
             verdict = meta.get('observe_last_verdict')
             context.update(observe_state=meta.get('observe_last_state'), observe_verdict=verdict,
@@ -1295,6 +1395,13 @@ class ScheduleEngine:
                 instructions += '外部作业状态已变化，裁判暂不可用。请先核对实际状态，再决定下一步。'
             elif verdict == 'budget_wake':
                 instructions += '本守望已用尽裁判次数。请核对原作业，并将离散 state 与易变 detail 分开。'
+        elif meta.get('stagnant_last_verdict') in ('stagnant_terminal', 'stagnant_probe_error'):
+            context.update(
+                stagnant_verdict=meta.get('stagnant_last_verdict'),
+                stagnant_reason=meta.get('stagnant_last_reason', ''),
+                unchanged_checks=meta.get('unchanged_checks', 0),
+            )
+            instructions += '守望探针输出长时间未变化，语义复核怀疑目标已结束/阻塞或探针条件误判，请立即核对目标实际状态与探针逻辑。'
         if run['watch_trigger'] == 'probe_error':
             context.update(exit_code=run['exit_code'], error=run['error'])
             instructions += '守望探针连续故障。请根据退出码和标准错误排查脚本、运行环境或传输，再核对原外部作业状态。'
@@ -1311,7 +1418,7 @@ class ScheduleEngine:
             '\n\n<tower-async-watch>\n' + instructions + '\n'
             + json.dumps(context, ensure_ascii=False).replace('<', '\\u003c') + '\n</tower-async-watch>'
         )
-        depth = job['spawn_depth'] + (job['target_kind'] == 'script_check')
+        depth = job['spawn_depth'] + (job['target_kind'] in ('script_check', 'session_watch'))
         trigger = turn_triggers.build_async_watch_trigger(
             job, run, prompt=base_prompt, context=context, remaining_wakeups=remaining,
         )

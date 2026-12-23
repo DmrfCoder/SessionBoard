@@ -36,6 +36,7 @@ export const ZH_CN = {
     session_followup: '唤醒会话',
     new_session: '新建会话',
     script_check: '托管脚本',
+    session_watch: '会话守望',
     once: '一次性',
     cron: 'Cron',
     interval: '固定间隔',

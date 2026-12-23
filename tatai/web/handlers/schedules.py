@@ -108,11 +108,13 @@ def _normalize_team_worker_target(payload):
     config = payload.get('target_config')
     if not isinstance(config, dict):
         return
-    if payload.get('target_kind') == 'script_check':
+    if payload.get('target_kind') in ('script_check', 'session_watch'):
         escalation = config.get('escalate_target')
         esc_cfg = escalation.get('target_config') if isinstance(escalation, dict) else None
         if isinstance(esc_cfg, dict) and isinstance(esc_cfg.get('session_id'), str) and esc_cfg['session_id'].strip():
             esc_cfg['session_id'] = _resolve_owning_team_root(esc_cfg['session_id'])
+        if payload.get('target_kind') == 'session_watch' and isinstance(config.get('watch_session_id'), str) and config['watch_session_id'].strip():
+            config['watch_session_id'] = _resolve_owning_team_root(config['watch_session_id'])
     elif isinstance(config.get('session_id'), str) and config['session_id'].strip():
         config['session_id'] = _resolve_owning_team_root(config['session_id'])
 
@@ -121,7 +123,7 @@ def _watch_target_session_id(payload):
     if payload.get('job_kind') != 'async_watch':
         return None
     config = payload.get('target_config')
-    if isinstance(config, dict) and payload.get('target_kind') == 'script_check':
+    if isinstance(config, dict) and payload.get('target_kind') in ('script_check', 'session_watch'):
         escalation = config.get('escalate_target')
         config = escalation.get('target_config') if isinstance(escalation, dict) else None
     return config.get('session_id') if isinstance(config, dict) else None
@@ -144,12 +146,25 @@ def _inherit_spawn_depth(payload, board):
         return {}
     with board.lock:
         request_id = (board.followups.get(sid) or {}).get('client_request_id')
+    config = payload.get('target_config') if isinstance(payload.get('target_config'), dict) else {}
+    target_sid = config.get('session_id').strip() if isinstance(config.get('session_id'), str) else ''
+    is_peer_once_followup = (
+        payload.get('job_kind', 'schedule') == 'schedule'
+        and payload.get('schedule_kind') == 'once'
+        and payload.get('target_kind') == 'session_followup'
+        and bool(target_sid) and target_sid != sid
+    )
     lineage = {}
     for run in schedule_store.list_running_runs():
         if run['target_session_id'] == sid and (not request_id or run['request_id'] == request_id):
             parent = schedule_store.get_job(run['job_id'])
             if parent is not None:
-                depth = max(depth, parent['spawn_depth'] + 1)
+                if parent['job_kind'] == 'async_watch' and is_peer_once_followup:
+                    # A bounded async_watch chain already caps wakeups and lifetime; allow one-shot
+                    # peer dispatches at depth 1 without letting the peer bounce back recursively.
+                    depth = max(depth, 1)
+                else:
+                    depth = max(depth, parent['spawn_depth'] + 1)
                 payload['root_run_id'] = parent['root_run_id'] or run['run_id']
                 lineage = {'parent_job_id': parent['job_id'], 'parent_run_id': run['run_id']}
     payload['spawn_depth'] = depth
@@ -197,9 +212,29 @@ class ScheduleHandlers:
         self.server.bump_event_seq()
 
     def _schedule_preflight(self, payload, *, existing=None):
-        from tatai.core.schedule_engine import _watch_session_cwd, preflight_script_check
+        from tatai.core.schedule_engine import _watch_session_cwd, preflight_script_check, preflight_session_watch
 
         fields = schedule_store.validate_job_payload(payload, is_update=existing is not None, existing=existing)
+        if fields['target_kind'] == 'session_watch':
+            result = preflight_session_watch(self.server, fields)
+            status = result['status']
+            settlement = result['settlement']
+            detail = {
+                'exit_code': result['exit_code'], 'stdout_tail': result['stdout_tail'],
+                'stderr_tail': '', 'outcome': {'succeeded': 'pending', 'failed': 'probe_error'}.get(status, status),
+                'settlement': settlement,
+            }
+            body = {'preflight': detail}
+            if status == 'failed':
+                detail['error'] = result['error']
+                self.send_json(422, dict(body, error=result['error']))
+                return False, body, '', None
+            if status == 'triggered':
+                error = f'目标会话已处于收口/阻塞状态（{settlement["state"]}：{settlement["reason"]}），可直接读取结果。'
+                error += '确需跳过预检可传 --no-preflight。'
+                self.send_json(409, dict(body, error=error))
+                return False, body, '', None
+            return True, body, detail['stdout_tail'], None
         if fields['target_kind'] != 'script_check':
             return True, {}, '', None
         source = fields.get('script_content')

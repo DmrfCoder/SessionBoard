@@ -415,10 +415,12 @@ def _callback_view(callback):
         return None
     state, batch_state = callback['state'], callback['batch_state']
     active_batch = batch_state in {'merging', 'queued', 'started', 'deferred_waiting'}
+    active = state in {'armed', 'pending', 'dispatching'}
     return {
         'batch_id': callback['batch_id'], 'batch_seq': callback['batch_seq'], 'batch_state': batch_state,
         'mode': callback['mode'], 'state': state, 'reason': callback['reason'],
         'handoff_turn_at': callback['handoff_turn_at'],
+        'active': active, 'terminal': not active,
         'can_cancel': state == 'pending' or state == 'armed' and active_batch,
         'can_restore': state == 'canceled' and active_batch,
         'can_replay': bool(callback['batch_id'] and batch_state in _TERMINAL_DEPLOY_STATES

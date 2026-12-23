@@ -36,6 +36,7 @@ export const EN_US = {
     session_followup: 'Resume a session',
     new_session: 'Start a session',
     script_check: 'Run a managed script',
+    session_watch: 'Watch a session',
     once: 'Once',
     cron: 'Cron',
     interval: 'Fixed interval',

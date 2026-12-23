@@ -25,6 +25,16 @@ description: 创建和管理 Tower 原生定时任务与有界异步守望，释
 
 仅用本机 127.0.0.1 与安全 token 鉴权；`--data-dir` / `--port` 可指定实例，支持 TOWER/TATAI/BOARD 数据目录和端口环境变量。未连接或鉴权失败停止并报告，不转用系统定时器、不持续盲重试。远程分享访客不允许管理。
 
+## 跨会话协同：原生等待另一个 Tower 会话收口（首选 `--watch-session`）
+
+等待另一个 Tower 会话执行完成（含其自动合回、主干部署、部署后自动回调与自有子守望）或遇到阻塞时，**必须使用原生 `--watch-session` 会话守望**，禁止手写 Python/Shell 脚本轮询或解析 `/api/sessions/.../worktree/status`、`/messages` 内部原始字段（防止误把回调终态 `dispatched` 等内部字段当成忙碌而长期空转）。若刚通过一次性 `session_followup` 向目标会话派单，传入 `--delivery-job-id <派单job_id>` 让 Tower 一并跟踪派单投递与消费；目标会话遇到审批/提问/检查点阻塞、失败或合回部署收口时会立刻唤醒原会话。
+
+```sh
+watch --name "等待目标会话收口" --session-id <原会话UUID> --watch-session <目标会话UUID> --delivery-job-id <派单job_id> --every 30s --settle-seconds 10 --prompt "读取目标会话最新回执并继续验收，禁止重复派单" --ttl 4h --chain-ttl 8h --max-wakeups 8
+```
+
+如需忽略部署阶段或目标会话的子守望，可追加 `--no-wait-deploy` 或 `--no-wait-watches`。
+
 ## 外部长异步任务：提交 → 守望 → 释放回合
 
 统一以 **3 分钟**为时间尺度分界线：≤ 3 分钟可在回合内短等；> 3 分钟或耗时不可控的 Hive/Spark/TQS、CI、云真机、长构建等外部异步任务，禁止回合内干等、持续探针轮询或调用宿主定时器。提交后持久化已有外部作业 ID 与续跑动作，必须使用 `watch` 注册异步守望，确认真实回执后立即释放当前回合；不要重复提交外部作业。

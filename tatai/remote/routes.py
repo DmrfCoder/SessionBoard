@@ -233,6 +233,12 @@ ROUTES = (
     Route('GET', '/api/ui-preferences', note='看板界面偏好（多设备排序等）'),
     Route('GET', '/api/worktrees'),
     Route('GET', S + '/worktree/status'),
+    Route('GET', S + '/settlement', params=[
+        Param('delivery_job_id', r'sched_[0-9a-f]{12}'),
+        Param('wait_for_deploy', '0|1|true|false'),
+        Param('wait_for_watches', '0|1|true|false'),
+        Param('settle_seconds', NUMBER),
+    ], note='会话权威收口状态（含回合、合回、部署、回调与子守望）'),
     Route('GET', S + '/worktree/diff', params=[Param('file', _worktree_file)]),
     Route('GET', S + '/team', note='单会话完整编队配置与验收详情'),
     Route('GET', S + '/goals', note='单会话统一目标账本详情'),
