@@ -931,6 +931,17 @@ CREATE TABLE IF NOT EXISTS team_ledger (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_team_ledger_root_seq ON team_ledger(root_session_id, seq);
+INSERT OR IGNORE INTO team_meta(key, value) VALUES('__ledger_rewrite_rev__', '0');
+CREATE TRIGGER IF NOT EXISTS team_ledger_rewrite_update AFTER UPDATE ON team_ledger BEGIN
+    UPDATE team_meta SET value=CAST(value AS INTEGER)+1 WHERE key='__ledger_rewrite_rev__';
+END;
+CREATE TRIGGER IF NOT EXISTS team_ledger_rewrite_delete AFTER DELETE ON team_ledger BEGIN
+    UPDATE team_meta SET value=CAST(value AS INTEGER)+1 WHERE key='__ledger_rewrite_rev__';
+END;
+CREATE TRIGGER IF NOT EXISTS team_ledger_rewrite_insert BEFORE INSERT ON team_ledger
+    WHEN NEW.seq > 0 AND NEW.seq <= (SELECT MAX(seq) FROM team_ledger) BEGIN
+    UPDATE team_meta SET value=CAST(value AS INTEGER)+1 WHERE key='__ledger_rewrite_rev__';
+END;
 '''
 
 _lock = threading.RLock()
@@ -964,6 +975,10 @@ _team_summary_cache = {
     'fingerprint': None,
     'seeded_fp': None,
     'entries': _EMPTY_TEAM_SUMMARIES,
+    'db_identity': None,
+    'row_signatures': {},
+    'presets_sig': None,
+    'presets': {},
 }
 _EMPTY_STAMP_META = MappingProxyType({})
 _session_stamp_cache = (None, _EMPTY_STAMP_META)
@@ -1047,7 +1062,7 @@ def _prepare_teams_schema(conn, db_path):
 
 
 def _invalidate_cache(*, clear_detail_cache=True):
-    global _write_rev, _session_stamp_cache, _team_summary_rev
+    global _write_rev, _session_stamp_cache
     with _lock:
         _write_rev += 1
         _runtime_cache['fingerprint'] = None
@@ -1062,10 +1077,7 @@ def _invalidate_cache(*, clear_detail_cache=True):
                 seeded_fp=None,
                 entries=OrderedDict(),
             )
-        if _team_summary_cache['entries']:
-            _team_summary_rev += 1
-        _team_summary_cache.update(db_path=None, fingerprint=None, seeded_fp=None,
-                                   entries=_EMPTY_TEAM_SUMMARIES)
+        _team_summary_cache.update(fingerprint=None, seeded_fp=None)
         _worker_history_known['db_id'] = None
         _worker_history_known['entries'] = OrderedDict()
 
@@ -1261,7 +1273,7 @@ def _advance_session_caches(conn, before, after, sid, *, session, workers, ledge
     global _session_stamp_cache, _session_stamp_rev, _team_summary_rev
     runtime_current = _runtime_cache['fingerprint'] == before
     meta_current = _session_stamp_cache[0] == before
-    ledger_current = _ledger_stamp_cache['fingerprint'] == before
+    ledger_current = ledger != 'rewrite' and _ledger_stamp_cache['fingerprint'] == before
     entry_current = _team_session_cache['fingerprint'] == before
     summary_current = _team_summary_cache['fingerprint'] == before
     if not (runtime_current or meta_current or ledger_current or entry_current or summary_current):
@@ -1301,7 +1313,9 @@ def _advance_session_caches(conn, before, after, sid, *, session, workers, ledge
             ).fetchone()
         if session:
             state_hash = f"{hash(row['state_json'] if row else '') & 0xffff:04x}"
-        stamps = stamps.with_stamp(sid, f'team:{max_seq}:{count}:{state_hash}')
+        stamps = stamps.with_stamp(sid, _make_ledger_stamp(
+            max_seq, count, state_hash, _ledger_stamp_cache.get('rewrite_rev'),
+        ))
 
     if runtime_current and sid:
         history = _runtime_cache['history_ids']
@@ -1334,16 +1348,23 @@ def _advance_session_caches(conn, before, after, sid, *, session, workers, ledge
         cache = _team_summary_cache
         if sid and (session or workers):
             entries = dict(cache['entries'])
+            signatures = cache['row_signatures']
             if row:
-                snapshot = json.loads(row['config_json'])
-                config = config or _resolve_session_config(conn, snapshot)
-                worker_ids = dict(conn.execute(
+                worker_ids = tuple(conn.execute(
                     'SELECT role_id, worker_session_id FROM team_workers WHERE root_session_id=? ORDER BY role_id',
                     (sid,),
                 ))
-                entries[sid] = _team_summary_entry(config, snapshot, state, worker_ids)
+                signature = row['config_json'], row['state_json'], tuple(map(tuple, worker_ids))
+                if signatures.get(sid) != signature:
+                    snapshot = json.loads(row['config_json'])
+                    config = config or _resolve_session_config(conn, snapshot, presets=cache['presets'])
+                    updated = _team_summary_entry(config, snapshot, state, dict(worker_ids))
+                    if entries.get(sid) != updated:
+                        entries[sid] = updated
+                    signatures[sid] = signature
             else:
                 entries.pop(sid, None)
+                signatures.pop(sid, None)
             if entries != cache['entries']:
                 _team_summary_rev += 1
                 cache['entries'] = MappingProxyType(entries)
@@ -3088,11 +3109,13 @@ def _reset_team_session_cache(db_path_str, fp):
     )
 
 
-def _load_session_presets(conn):
+def _load_session_presets(conn, rows=None):
     presets = {}
-    for row in conn.execute('SELECT preset_id, spec_json FROM team_presets'):
+    if rows is None:
+        rows = conn.execute('SELECT preset_id, spec_json FROM team_presets')
+    for preset_id, spec_json in rows:
         try:
-            presets[row['preset_id']] = validate_team_config(json.loads(row['spec_json']))
+            presets[preset_id] = validate_team_config(json.loads(spec_json))
         except ValueError:
             continue
     return presets
@@ -3128,26 +3151,32 @@ def _team_summary_entry(config, snapshot, state, worker_ids):
     }
 
 
-def _read_team_summary_entries(conn, rows):
-    # Effective roles are embedded in each preset and session snapshot.
-    presets = _load_session_presets(conn)
+def _read_team_summary_entries(conn, rows, previous, previous_signatures, presets):
     workers = {}
     for sid, role_id, worker_id in conn.execute(
         'SELECT root_session_id, role_id, worker_session_id FROM team_workers ORDER BY root_session_id, role_id',
     ):
-        workers.setdefault(sid, {})[role_id] = worker_id
-    entries = {}
+        workers.setdefault(sid, []).append((role_id, worker_id))
+    entries, signatures = {}, {}
     for sid, config_json, state_json in rows:
+        worker_ids = tuple(workers.get(sid, ()))
+        signature = config_json, state_json, worker_ids
+        signatures[sid] = signature
+        if previous_signatures.get(sid) == signature:
+            if sid in previous:
+                entries[sid] = previous[sid]
+            continue
         try:
             state = json.loads(state_json)
             if not isinstance(state, dict):
                 continue
             snapshot = json.loads(config_json)
             config = _resolve_session_config(conn, snapshot, presets=presets)
-            entries[sid] = _team_summary_entry(config, snapshot, state, workers.get(sid, {}))
+            updated = _team_summary_entry(config, snapshot, state, dict(worker_ids))
+            entries[sid] = previous[sid] if previous.get(sid) == updated else updated
         except (TypeError, ValueError):
             continue
-    return MappingProxyType(entries)
+    return MappingProxyType(entries), signatures
 
 
 def all_team_summaries(data_dir=None) -> MappingProxyType[str, dict]:
@@ -3162,7 +3191,8 @@ def all_team_summaries(data_dir=None) -> MappingProxyType[str, dict]:
             if cache['db_path'] == db_path_str:
                 if cache['entries']:
                     _team_summary_rev += 1
-                cache.update(db_path=None, fingerprint=None, seeded_fp=None, entries=_EMPTY_TEAM_SUMMARIES)
+                cache.update(db_path=None, fingerprint=None, seeded_fp=None, entries=_EMPTY_TEAM_SUMMARIES,
+                             db_identity=None, row_signatures={}, presets_sig=None, presets={})
             return _EMPTY_TEAM_SUMMARIES
         if cache['fingerprint'] == fp:
             return cache['entries']
@@ -3188,8 +3218,14 @@ def all_team_summaries(data_dir=None) -> MappingProxyType[str, dict]:
                         first is not None and _CURRENT_SEED_MARKERS <= _applied_seed_markers(conn)
                     )
                     if first is None or seeded or not allow_migration:
-                        result = _EMPTY_TEAM_SUMMARIES if first is None else _read_team_summary_entries(
-                            conn, chain((first,), rows),
+                        presets_sig = tuple(map(tuple, conn.execute(
+                            'SELECT preset_id, spec_json FROM team_presets ORDER BY preset_id',
+                        ))) if first is not None else ()
+                        reuse = cache['db_identity'] == fp[:3] and cache['presets_sig'] == presets_sig
+                        presets = cache['presets'] if reuse else _load_session_presets(conn, presets_sig)
+                        result, signatures = (_EMPTY_TEAM_SUMMARIES, {}) if first is None else _read_team_summary_entries(
+                            conn, chain((first,), rows), cache['entries'] if reuse else _EMPTY_TEAM_SUMMARIES,
+                            cache['row_signatures'] if reuse else {}, presets,
                         )
                         if _db_fingerprint(db_path) == fp:
                             if result == cache['entries']:
@@ -3197,7 +3233,8 @@ def all_team_summaries(data_dir=None) -> MappingProxyType[str, dict]:
                             else:
                                 _team_summary_rev += 1
                             cache.update(db_path=db_path_str, fingerprint=fp, seeded_fp=fp if seeded else None,
-                                         entries=result, sessions_rev=sessions_rev)
+                                         entries=result, sessions_rev=sessions_rev, db_identity=fp[:3],
+                                         row_signatures=signatures, presets_sig=presets_sig, presets=presets)
                         return result
                     rows.close()
                 except sqlite3.Error:
@@ -4898,7 +4935,7 @@ def resolve_async_review_alert(root_session_id, alert_id, *, status, resolved_by
         conn = _open_db(data_dir, write=True)
         try:
             conn.execute('BEGIN IMMEDIATE')
-            with _session_commit(conn, data_dir, root_session_id, session=True):
+            with _session_commit(conn, data_dir, root_session_id, session=True, ledger='rewrite'):
                 rows = conn.execute(
                     "SELECT seq, meta_json FROM team_ledger "
                     "WHERE root_session_id=? AND entry_kind='system' ORDER BY seq DESC",
@@ -5555,6 +5592,16 @@ def latest_turn_spec(root_session_id, *, after_seq=0, data_dir=None) -> str:
             return (row['text'] or '').strip() if row else ''
 
 
+def _ledger_rewrite_revision(conn):
+    row = conn.execute("SELECT value FROM team_meta WHERE key='__ledger_rewrite_rev__'").fetchone()
+    return int(row[0]) if row is not None else None
+
+
+def _make_ledger_stamp(seq, count, state_hash, rewrite_rev):
+    stamp = f"team:{seq}:{count}:{state_hash.split('.', 1)[0]}"
+    return f'{stamp}.{rewrite_rev}' if rewrite_rev else stamp
+
+
 def all_ledger_stamps(data_dir=None):
     """Return one immutable ledger snapshot; external pure appends update only touched roots."""
     db_path = _db_file(data_dir)
@@ -5571,11 +5618,13 @@ def all_ledger_stamps(data_dir=None):
         with closing(conn):
             conn.execute('BEGIN')
             sessions_rev = _sessions_revision(conn)
+            rewrite_rev = _ledger_rewrite_revision(conn)
             total, max_id = conn.execute('SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM team_ledger').fetchone()
             added = None
             if (sessions_rev is not None and cache['fingerprint'] is not None
                     and cache['fingerprint'][:3] == fp[:3]
                     and cache.get('max_id') is not None
+                    and rewrite_rev is not None and cache.get('rewrite_rev') == rewrite_rev
                     and cache.get('sessions_rev') == sessions_rev and max_id >= cache['max_id']):
                 added = list(conn.execute('SELECT root_session_id, seq FROM team_ledger WHERE seq > ? ORDER BY seq',
                                           (cache['max_id'],)))
@@ -5585,16 +5634,21 @@ def all_ledger_stamps(data_dir=None):
                 stamps = cache['stamps']
                 for sid, seq in added:
                     _, old_seq, count, state_hash = stamps.get(sid, _EMPTY_LEDGER_STAMP).split(':')
-                    stamps = stamps.with_stamp(sid, f'team:{max(int(old_seq), seq)}:{int(count)+1}:{state_hash}')
+                    stamps = stamps.with_stamp(sid, _make_ledger_stamp(
+                        max(int(old_seq), seq), int(count) + 1, state_hash, rewrite_rev,
+                    ))
             else:
                 ledger = {r[0]: (r[1], r[2]) for r in conn.execute(
                     'SELECT root_session_id, COALESCE(MAX(seq), 0), COUNT(*) FROM team_ledger GROUP BY root_session_id')}
                 states = dict(conn.execute('SELECT root_session_id, state_json FROM team_sessions'))
-                stamps = _LedgerStamps({sid: f"team:{ledger.get(sid, (0,0))[0]}:{ledger.get(sid, (0,0))[1]}:{hash(states.get(sid, '')) & 0xffff:04x}"
-                                        for sid in ledger.keys() | states.keys()})
+                stamps = _LedgerStamps({
+                    sid: _make_ledger_stamp(*ledger.get(sid, (0, 0)), f"{hash(states.get(sid, '')) & 0xffff:04x}",
+                                            rewrite_rev)
+                    for sid in ledger.keys() | states.keys()
+                })
             if _db_fingerprint(db_path) == fp:
                 cache.update(fingerprint=fp, db_path=str(db_path), stamps=stamps, sessions_rev=sessions_rev,
-                             max_id=max_id, total_count=total)
+                             max_id=max_id, total_count=total, rewrite_rev=rewrite_rev)
             return MappingProxyType(stamps)
 
 
@@ -5603,6 +5657,20 @@ def ledger_stamp(root_session_id, data_dir=None):
     if not stamps and not _db_file(data_dir).exists():
         return 'team:0'
     return stamps.get(root_session_id, _EMPTY_LEDGER_STAMP)
+
+
+
+def ledger_replay_basis(root_session_id):
+    """Identify the database and append-only epoch for an incremental replay."""
+    with _lock:
+        stamp = ledger_stamp(root_session_id)
+        fp = _db_fingerprint(_db_file())
+        if fp is None or fp != _ledger_stamp_cache['fingerprint']:
+            return stamp, None
+        rewrite = _ledger_stamp_cache.get('rewrite_rev')
+        # Older read-only copies do not have rewrite triggers. Reuse an exact
+        # snapshot while their file version is stable, and discard it on writes.
+        return stamp, (fp[:3], rewrite) if rewrite is not None else (fp, None)
 
 
 # ----- Context Sync Builder & Protocol Parsers ---------------------------------------------------------------
@@ -5789,6 +5857,21 @@ def extract_and_strip_spec(text):
 
 def _iter_control_matches(text, pattern, group):
     """Yield control blocks outside Markdown fences and inline code spans."""
+    if pattern in _TOWER_TAG_CONTROL_SCANS:
+        if '<' not in text:
+            return
+        lower = text.lower()
+        if '<tower-' not in lower and '</tower-' not in lower:
+            return
+    elif pattern is _TURN_ENVELOPE_RE and '<' not in text:
+        return
+    elif pattern is _SPEC_GAP_SCAN_RE and text.count('\n') < 3:
+        return
+    if '`' not in text and '~' not in text:
+        for token in pattern.finditer(text):
+            if token.group(group) is not None:
+                yield token
+        return
     fence = None
     start = 0
     for match in _CONTROL_FENCE_RE.finditer(text):
@@ -5833,6 +5916,10 @@ _TURN_ENVELOPE_START = (
     r'<(?P<envelope>SYSTEM_MESSAGE|session-board-request|tower-team-context|tower-worktree-context)>'
 )
 _TURN_ENVELOPE_RE = _control_scan_re(_TURN_ENVELOPE_START, re.MULTILINE | re.IGNORECASE)
+_TOWER_TAG_CONTROL_SCANS = frozenset({
+    _STEP_STATUS_SCAN_RE, _DESIGN_CONFIRM_SCAN_RE, _ASYNC_HANDOFF_SCAN_RE, _PROBE_SCAN_RE,
+    _DELEGATION_CONTROL_SCAN_RE, _VERDICT_SCAN_RE, _WAIT_SCAN_RE, _ARCHIVE_POLICY_SCAN_RE,
+})
 _TURN_ENVELOPE_FEATURES = {
     'system_message': r'\[Message\] timestamp=|<session-board-request>|<tower-team-context>|<tower-worktree-context>|【看板追问】',
     'session-board-request': r'(?!)',  # Requires a complete request block.

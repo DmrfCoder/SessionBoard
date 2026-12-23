@@ -75,8 +75,8 @@ from tatai.core.prompts import (
     strip_prompt_prefixes, with_reply_language,
 )
 from tatai.core.transcript_cache import (
-    _session_transcript_lock, get_formatted_transcript, get_transcript_snapshot,
-    put_formatted_transcript, put_transcript_snapshot,
+    FORMATTED_CACHE_MAX_BYTES, _session_transcript_lock, estimate_item_bytes,
+    get_formatted_transcript, put_formatted_transcript,
 )
 from tatai.core.transcripts import (
     human_outbox_messages, is_worktree_conflict_request, is_worktree_conflict_trigger,
@@ -15546,7 +15546,7 @@ def _resolve_reply_intermediate(entries, idx, entry, team_cfg):
     return True, delegated_to
 
 
-def read_single_model_delta(board, root_session_id, *, info=None, entries=None):
+def read_single_model_delta(board, root_session_id, *, info=None, entries=None, max_entry_created_at=None):
     """Read the native tail that has yet to be incorporated into the team ledger."""
     info = info if info is not None else teams.get_team_session(root_session_id)
     state = (info or {}).get('state') or {}
@@ -15566,18 +15566,33 @@ def read_single_model_delta(board, root_session_id, *, info=None, entries=None):
     else:
         # Old releases deleted the team row. The surviving ledger timestamp
         # lets us recover later native messages without replaying the baseline.
-        if entries is None:
-            entries = teams.list_ledger_entries(root_session_id)
-        cutoff = state.get('disabled_at') or max((e['created_at'] for e in entries), default=0)
+        cutoff = state.get('disabled_at')
+        if not cutoff:
+            if max_entry_created_at is None:
+                if entries is None:
+                    entries = teams.list_ledger_entries(root_session_id)
+                max_entry_created_at = max((e['created_at'] for e in entries), default=0)
+            cutoff = max_entry_created_at
         delta = [m for m in native_messages if _timestamp_epoch(m.get('timestamp')) > cutoff]
     return dict(raw, messages=_sanitize_delta_messages(delta), native_session_id=target)
 
 
-def _format_team_ledger(root_session_id, entries, team_cfg, include_question_cards):
+def _ledger_turn_boundary(entry):
+    kind = entry['entry_kind']
+    return (kind == 'system_trigger'
+            or (kind == 'system' and (entry.get('meta') or {}).get('kind') == 'mode_divider')
+            or (kind == 'user' and teams.sanitize_team_user_message(entry['text']) is not None))
+
+
+def _format_team_ledger(root_session_id, entries, team_cfg, include_question_cards, *, last_boundary=None):
     messages = []
     image_sources = {}
+    boundary = next((idx for idx in range(len(entries) - 1, -1, -1)
+                     if _ledger_turn_boundary(entries[idx])), None) if last_boundary is not None else None
     for entry_idx, e in enumerate(entries):
         kind = e['entry_kind']
+        if entry_idx == boundary:
+            last_boundary[:] = (entry_idx, len(messages))
         meta = e.get('meta') or {}
         timestamp = _iso_utc_timestamp(e['created_at'])
         if isinstance(meta.get('single_model_message'), dict):
@@ -15727,9 +15742,132 @@ def _team_ledger_content_stamp(stamp):
     return stamp.rsplit(':', 1)[0] if stamp.count(':') == 3 else stamp
 
 
+def _measure_ledger_messages(messages, image_sources, immutable_digest, immutable_bytes, boundary):
+    digest, weight = immutable_digest, immutable_bytes
+    checkpoint = digest, weight
+    for index, msg in enumerate(messages):
+        if index == boundary:
+            checkpoint = digest, weight
+        item = msg, image_sources.get(index)
+        encoded = json.dumps(item, sort_keys=True, separators=(',', ':')).encode('ascii')
+        digest = hashlib.sha256(digest + encoded).digest()
+        # Charge each row independently so the same totals are valid across
+        # incremental merges, even when neighboring rows share containers.
+        weight += estimate_item_bytes(item, FORMATTED_CACHE_MAX_BYTES)
+        if index in image_sources:
+            weight += 64 + sys.getsizeof(sys.maxsize)
+    if boundary == len(messages):
+        checkpoint = digest, weight
+    return (*checkpoint, digest.hex(), weight)
+
+
+def _team_ledger_prefix(root_session_id, config, include_question_cards, prefix_key, previous):
+    stamp, _, formatting, async_review_rev, basis = prefix_key
+    parts = stamp.split(':')
+    last_seq, count = map(int, parts[1:]) if len(parts) == 3 else (0, 0)
+    added = None
+    if (previous is not None and basis is not None and basis[1] is not None
+            and previous['basis'] == basis and previous['formatting'] == formatting
+            and previous['async_review_rev'] == async_review_rev
+            and last_seq > previous['last_seq'] and count > previous['entry_count']):
+        added = teams.list_ledger_entries(root_session_id, after_seq=previous['last_seq'])
+        if (len(added) != count - previous['entry_count'] or added[-1]['seq'] != last_seq
+                or any(a['seq'] >= b['seq'] for a, b in zip(added, added[1:]))
+                or teams.ledger_replay_basis(root_session_id)[1] != basis):
+            added = None
+    entry_offset = message_offset = immutable_bytes = 0
+    immutable_digest = b''
+    baseline_at = 0
+    max_created_at = None
+    if added is None:
+        tail_entries = new_entries = teams.list_ledger_entries(root_session_id)
+        count = len(tail_entries)
+        last_seq = tail_entries[-1]['seq'] if tail_entries else 0
+    else:
+        tail_entries = previous['tail_entries'] + added
+        entry_offset, message_offset = previous['last_user_entry_idx'], previous['last_user_msg_idx']
+        immutable_digest = previous['immutable_digest']
+        immutable_bytes = previous['immutable_bytes']
+        baseline_at = previous['baseline_at']
+        max_created_at = previous['max_created_at'] if previous['entry_count'] else None
+        new_entries = added
+    boundary = [0, 0]
+    formatted, image_sources = _format_team_ledger(
+        root_session_id, tail_entries, config, include_question_cards, last_boundary=boundary,
+    )
+    immutable_digest, immutable_bytes, digest, messages_bytes = _measure_ledger_messages(
+        formatted, image_sources, immutable_digest, immutable_bytes, boundary[1],
+    )
+    if message_offset:
+        formatted = previous['messages'][:message_offset] + formatted
+        image_sources = {**{idx: sid for idx, sid in previous['image_sources'].items() if idx < message_offset},
+                         **{idx + message_offset: sid for idx, sid in image_sources.items()}}
+    baseline_at = max(baseline_at, max(
+        (_timestamp_epoch(entry['created_at']) for entry in new_entries if (entry.get('meta') or {}).get('imported_baseline')),
+        default=0,
+    ))
+    if new_entries:
+        newest = float(max(entry['created_at'] for entry in new_entries))
+        max_created_at = newest if max_created_at is None else max(max_created_at, newest)
+    prefix = {
+        'snapshots': {}, 'tail_entries': tail_entries[boundary[0]:], 'baseline_at': baseline_at,
+        'max_created_at': max_created_at if max_created_at is not None else 0.0,
+        'last_seq': last_seq, 'entry_count': count,
+        'formatting': formatting, 'async_review_rev': async_review_rev, 'basis': basis,
+        'last_user_entry_idx': entry_offset + boundary[0], 'last_user_msg_idx': message_offset + boundary[1],
+        'immutable_digest': immutable_digest, 'immutable_bytes': immutable_bytes,
+        'prefix_digest': f"{last_seq}:{count}:{digest}", 'messages_bytes': messages_bytes,
+    }
+    overhead = estimate_item_bytes(
+        (('team_ledger', root_session_id, include_question_cards),
+         dict(prefix, key=prefix_key, messages=None, image_sources=None, prefix_bytes=0)),
+        FORMATTED_CACHE_MAX_BYTES,
+    )
+    return dict(prefix, messages=formatted, image_sources=image_sources,
+                prefix_bytes=256 + overhead + messages_bytes + sys.getsizeof(formatted) + sys.getsizeof(image_sources))
+
+
+def _team_raw_cache_stamp(board, task):
+    stamp = raw_transcript_cache_stamp(board, task)
+    if stamp is None and task.get('status') in {'running', 'launching'}:
+        # The host snapshot API excludes active tasks. A team needs the same
+        # observable source identities, and keys their actual runtime status separately.
+        stamp = raw_transcript_cache_stamp(board, dict(task, status='idle'))
+    return (task.get('status'), stamp) if stamp is not None else None
+
+
+def _running_team_workers(state):
+    slots = [slot for slot in (state.get('active_roles') or [])
+             if isinstance(slot, dict) and slot.get('role_id') and slot['role_id'] != '__final_gate__']
+    active_sid = state.get('active_worker_sid')
+    workers = {slot['worker_sid'] for slot in slots if slot.get('worker_sid')}
+    if active_sid and (state.get('status') == 'running' or (not slots and state.get('active_role_id')
+                                                          and state['active_role_id'] != '__final_gate__')):
+        workers.add(active_sid)
+    return workers
+
+
+def _refresh_team_durations(result):
+    metrics = result.get('current_turn_metrics')
+    if not metrics:
+        return result
+    now = time.time()
+
+    def refreshed(fields):
+        started = fields.get('started_at')
+        if isinstance(started, (int, float)) and started > 0:
+            return dict(fields, duration_ms=max(0, int(round((now - started) * 1000))))
+        return dict(fields)
+
+    updated = refreshed(metrics)
+    if 'active_roles' in updated:
+        updated['active_roles'] = [refreshed(slot) for slot in updated['active_roles']]
+    return dict(result, current_turn_metrics=updated)
+
+
 def _team_transcript_context(board, root_session_id, ledger_only, include_question_cards, *,
-                             allow_migration=False):
-    ledger_stamp = teams.ledger_stamp(root_session_id)
+                             allow_migration=False, include_live=False):
+    ledger_stamp, basis = teams.ledger_replay_basis(root_session_id)
     info = teams.get_team_session(root_session_id, allow_migration=allow_migration, copy_result=False)
     config = (info or {}).get('config') or {}
     state = (info or {}).get('state') or {}
@@ -15739,30 +15877,59 @@ def _team_transcript_context(board, root_session_id, ledger_only, include_questi
         sessions = vars(board).get('sessions', {})
         root_task = dict(sessions.get(root_session_id) or {})
         target_task = root_task if target == root_session_id else dict(sessions.get(target) or {})
+        running = not ledger_only and (state.get('status') == 'running' or root_task.get('status') == 'running')
+        workers = _running_team_workers(state) if running and enabled else set()
+        worker_tasks = {sid: dict(sessions.get(sid) or {}) for sid in sorted(workers)}
     virtual = root_task.get('is_team_root') or state.get('virtual_root')
     project_root = not ledger_only and root_task.get('provider') == 'antigravity' and not virtual
     has_delta = not (ledger_only or enabled or (target == root_session_id and virtual))
-    formatting = (config.get('mode'), config.get('coordinator_role'), teams.coordinator_role_id(config))
     prefix_key = (
-        _team_ledger_content_stamp(ledger_stamp),
-        include_question_cards,
-        formatting,
-        int(state.get('async_review_rev') or 0),
+        _team_ledger_content_stamp(ledger_stamp), include_question_cards, config,
+        int(state.get('async_review_rev') or 0), basis,
     )
+    projection_stamp = _team_raw_cache_stamp(board, root_task) if project_root else None
+    delta_stamp = _team_raw_cache_stamp(board, target_task) if has_delta else None
+    worker_stamps = tuple((sid, _team_raw_cache_stamp(board, task)) for sid, task in worker_tasks.items())
+    worker_sid = state.get('active_worker_sid')
+    pending_question = (running and enabled and state.get('status') == 'running'
+                        and _worker_has_pending_question(board, worker_sid))
     key = None
-    if ledger_only or (state.get('status') != 'running' and root_task.get('status') != 'running'):
-        projection_stamp = raw_transcript_cache_stamp(board, root_task) if project_root else None
-        delta_stamp = raw_transcript_cache_stamp(board, target_task) if has_delta else None
-        if (not project_root or projection_stamp is not None) and (not has_delta or delta_stamp is not None):
-            key = (root_session_id, ledger_stamp, enabled, state.get('status'), state.get('active_worker_sid'),
-                   projection_stamp, target, delta_stamp, state.get('disabled_at'),
-                   state.get('single_model_baseline_count'), ledger_only, prefix_key)
-    return info, root_task, enabled, project_root, target, prefix_key, key
+    if (basis is not None and (not project_root or projection_stamp is not None)
+            and (not has_delta or delta_stamp is not None) and all(stamp is not None for _, stamp in worker_stamps)):
+        live_key = (
+            worker_stamps, state.get('active_worker_baseline'), state.get('hold_coordinator_draft'),
+            pending_question, state.get('active_roles'), state.get('active_role_id'),
+            state.get('active_harness'), state.get('active_role_is_coordinator'),
+            root_task.get('turn_started_at'), root_task.get('prompt_at'),
+        ) if running else None
+        key = (root_session_id, ledger_stamp, enabled, state.get('status'), worker_sid,
+               projection_stamp, target, delta_stamp, state.get('disabled_at'),
+               state.get('single_model_baseline_count'), ledger_only, prefix_key, root_task.get('status'), live_key)
+    context = info, root_task, enabled, project_root, target, prefix_key
+    if include_live:
+        context += running, workers, pending_question
+    return (*context, key)
+
+
+def _cached_team_variant(prefix, ledger_only, key, root_session_id, enabled, target, workers):
+    if prefix is None or key is None:
+        return None
+    snapshot = prefix.get('snapshots', {}).get(ledger_only)
+    if snapshot is None or snapshot['key'] != key:
+        return None
+    if (not (ledger_only or enabled) and target != root_session_id and followup_outbox.has_unlanded(target)
+            or any(followup_outbox.has_unlanded(sid) for sid in workers)):
+        return None
+    return snapshot
 
 
 def cached_team_transcript(board, root_session_id, *, ledger_only=False, include_question_cards=False):
-    *_, key = _team_transcript_context(board, root_session_id, ledger_only, include_question_cards)
-    return get_transcript_snapshot(board, 'team', (root_session_id, ledger_only, include_question_cards), key)
+    _, _, enabled, _, target, _, running, workers, _, key = _team_transcript_context(
+        board, root_session_id, ledger_only, include_question_cards, include_live=True,
+    )
+    prefix = get_formatted_transcript(board, ('team_ledger', root_session_id, include_question_cards))
+    snapshot = _cached_team_variant(prefix, ledger_only, key, root_session_id, enabled, target, workers)
+    return dict(snapshot, result=_refresh_team_durations(snapshot['result'])) if snapshot and running else snapshot
 
 
 def _reconcile_team_transcript(board, root_session_id, messages, enabled):
@@ -15799,39 +15966,29 @@ def _copy_team_transcript(value):
 
 def _read_team_transcript(board, root_session_id, native_images, ledger_only, include_question_cards, *,
                           copy_result=True):
-    info, root_task, enabled, project_root, target, prefix_key, key = _team_transcript_context(
-        board, root_session_id, ledger_only, include_question_cards, allow_migration=not ledger_only,
+    info, root_task, enabled, project_root, target, prefix_key, running, workers, pending_question, key = _team_transcript_context(
+        board, root_session_id, ledger_only, include_question_cards,
+        allow_migration=not ledger_only, include_live=True,
     )
     st = (info or {}).get('state') or {}
     team_cfg = (info or {}).get('config') or {}
-    cache_id = (root_session_id, ledger_only, include_question_cards)
-    cached = get_transcript_snapshot(board, 'team', cache_id, key)
-    if cached is not None and not (
-        not (ledger_only or enabled) and target != root_session_id and followup_outbox.has_unlanded(target)
-    ):
+    prefix_id = ('team_ledger', root_session_id, include_question_cards)
+    prefix = get_formatted_transcript(board, prefix_id)
+    cached = _cached_team_variant(prefix, ledger_only, key, root_session_id, enabled, target, workers)
+    if cached is not None:
         if native_images is not None:
             native_images.update(cached['native_images'])
         if not ledger_only:
             _reconcile_team_transcript(board, root_session_id, cached['result']['messages'], enabled)
-        result = cached['result']
+        result = _refresh_team_durations(cached['result']) if running else cached['result']
         return _copy_team_transcript(result) if copy_result else result
 
-    prefix_id = ('team_ledger', root_session_id, include_question_cards)
-    prefix = get_formatted_transcript(board, prefix_id, prefix_key)
-    if prefix is None:
-        entries = teams.list_ledger_entries(root_session_id)
-        formatted, indexed_sources = _format_team_ledger(root_session_id, entries, team_cfg, include_question_cards)
-        baseline_at = max(
-            (_timestamp_epoch(e['created_at']) for e in entries if (e.get('meta') or {}).get('imported_baseline')),
-            default=0,
-        )
-        prefix = {'entries': entries, 'messages': formatted, 'image_sources': indexed_sources,
-                  'baseline_at': baseline_at}
-        if prefix_key[0] == _team_ledger_content_stamp(teams.ledger_stamp(root_session_id)):
-            put_formatted_transcript(board, prefix_id, prefix_key, prefix)
-    entries = prefix['entries']
+    prefix_changed = prefix is None or prefix['key'] != prefix_key
+    if prefix_changed:
+        prefix = _team_ledger_prefix(root_session_id, team_cfg, include_question_cards, prefix_key, prefix)
     messages = list(prefix['messages'])
     image_sources = {id(messages[index]): sid for index, sid in prefix['image_sources'].items()}
+    extra_tail = []
 
     # External system messages bypass orchestration. Project these turns from
     # the native log into the same timeline, after the imported baseline.
@@ -15862,8 +16019,10 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
             if external_turn:
                 projected.append(msg)
         if projected:
+            projected = [_copy_team_transcript(msg) for msg in projected]
             image_sources.update((id(msg), root_session_id) for msg in projected)
             messages.extend(projected)
+            extra_tail.extend(projected)
             messages.sort(key=lambda msg: _timestamp_epoch(msg.get('timestamp')))
 
     # Append live streaming process/tool steps from the currently active worker (including upgraded root workers!).
@@ -15902,7 +16061,7 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
             live_tail = scoped[last_user_idx + 1:] if last_user_idx >= 0 else scoped
             assistant_msgs = [msg for msg in live_tail if msg.get('role') == 'assistant']
             last_assistant = assistant_msgs[-1] if assistant_msgs else None
-            pending_question = last_assistant is not None and _worker_has_pending_question(board, active_worker_sid)
+            pending_question = last_assistant is not None and pending_question
             split_explanations = _split_question_explanation_indices(assistant_msgs, pending_question=pending_question)
             for index, lm in enumerate(assistant_msgs):
                 raw_live_text = lm.get('text') or ''
@@ -15911,7 +16070,7 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
                 asks_question = split_explanation or _message_asks_question(lm) or (
                     lm is last_assistant and not live_has_delegate and pending_question
                 )
-                copied = dict(lm)
+                copied = _copy_team_transcript(lm)
                 if split_explanation:
                     copied['phase'] = 'commentary'
                 elif st.get('hold_coordinator_draft') and (lm is last_assistant or lm.get('phase') == 'final_answer'):
@@ -15951,29 +16110,41 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
                         'is_intermediate': bool(live_is_subrole or live_has_delegate),
                     }
                 messages.append(copied)
+                extra_tail.append(copied)
                 image_sources[id(copied)] = active_worker_sid
         except Exception:
             pass
 
-    delta = read_single_model_delta(board, root_session_id, info=info, entries=entries) if not (ledger_only or enabled) else {}
+    delta = {} if ledger_only or enabled else read_single_model_delta(
+        board, root_session_id, info=info, max_entry_created_at=prefix['max_created_at'],
+    )
     for msg in delta.get('messages') or []:
+        msg = _copy_team_transcript(msg)
         messages.append(msg)
+        extra_tail.append(msg)
         image_sources[id(msg)] = delta['native_session_id']
     # Keep image requests scoped to the visible session, including after the
     # native tail is persisted in the ledger on re-entry.
     resolved_images = {}
+    image_copy_bytes = 0
     for index, message in enumerate(messages):
         if not message.get('images'):
             continue
-        images = []
+        images = None
         for image_index, image in enumerate(message['images']):
             url = image.get('url', '')
             match = re.fullmatch(r'/api/sessions/([0-9a-f-]{36})/images/(\d+)/(\d+)', url)
             if match and match[1] == image_sources.get(id(message)):
                 resolved_images[index, image_index] = (match[1], int(match[2]), int(match[3]))
                 image = dict(image, url=f'/api/sessions/{root_session_id}/images/{index}/{image_index}')
-            images.append(image)
-        messages[index] = dict(message, images=images)
+                if images is None:
+                    images = list(message['images'])
+                images[image_index] = image
+                image_copy_bytes += sys.getsizeof(image) + sys.getsizeof(image['url'])
+        if images is not None:
+            mapped = dict(message, images=images)
+            image_copy_bytes += sys.getsizeof(images) + sys.getsizeof(mapped)
+            messages[index] = mapped
     if native_images is not None:
         native_images.update(resolved_images)
     if not ledger_only:
@@ -15981,16 +16152,16 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
     # The live tail can change without moving the ledger cursor or the message count.
     # Keep the digest within JavaScript's safe integer range for browser round trips.
     revision_input = (
-        entries[-1]['seq'] if entries else 0, len(entries), len(messages),
+        prefix['prefix_digest'], [(msg, image_sources.get(id(msg))) for msg in extra_tail], len(messages),
         live_question_count, int(delta.get('revision') or 0),
-        enabled, st.get('status'), root_task.get('status'), messages,
+        enabled, st.get('status'), root_task.get('status'),
     )
     revision_bytes = json.dumps(revision_input, sort_keys=True, separators=(',', ':')).encode('ascii')
     revision = int(hashlib.sha1(revision_bytes).hexdigest()[:13], 16) or 1
     res = {'messages': messages, 'revision': revision}
     if not enabled:
         if delta.get('current_turn_metrics'):
-            res['current_turn_metrics'] = delta['current_turn_metrics']
+            res['current_turn_metrics'] = _copy_team_transcript(delta['current_turn_metrics'])
     elif not ledger_only and (st.get('status') == 'running' or root_task.get('status') == 'running'):
         now_ts = time.time()
         cur_m = dict(active_worker_metrics or {})
@@ -16039,13 +16210,31 @@ def _read_team_transcript(board, root_session_id, native_images, ledger_only, in
         cur_m['active'] = True
         if cur_m:
             res['current_turn_metrics'] = cur_m
+    updated_prefix = None
+    total_weight = prefix['prefix_bytes']
     if key is not None:
         wire_stamp = key[1] if ledger_only else content_stamp(board, root_task, include_outbox=False)
         if key == _team_transcript_context(board, root_session_id, ledger_only, include_question_cards)[-1]:
-            # Only projected host messages and the single-model tail can alias
-            # a host cache. The formatted ledger is already private.
-            snapshot = _copy_team_transcript(res) if project_root or delta else res
-            put_transcript_snapshot(board, 'team', cache_id, key, snapshot,
-                                    native_images=resolved_images, content_stamp=wire_stamp)
-            res = snapshot
+            snapshot = {
+                'key': key, 'stamp': key, 'revision': revision, 'message_count': len(messages),
+                'result': res, 'native_images': resolved_images, 'content_stamp': wire_stamp,
+            }
+            overhead = estimate_item_bytes(
+                (dict(snapshot, result=dict(res, messages=None), extra_bytes=0), extra_tail),
+                FORMATTED_CACHE_MAX_BYTES,
+            )
+            # The timeline shares the prefix's message objects. Only its
+            # pointer array, projected rows and remapped image containers are new.
+            extra_bytes = sys.getsizeof(messages) + image_copy_bytes + overhead + 256
+            snapshots = {**prefix.get('snapshots', {}), ledger_only: dict(snapshot, extra_bytes=extra_bytes)}
+            total = total_weight + sum(item['extra_bytes'] for item in snapshots.values())
+            if total <= FORMATTED_CACHE_MAX_BYTES:
+                updated_prefix, total_weight = dict(prefix, snapshots=snapshots), total
+    if updated_prefix is None and prefix_changed:
+        stamp_now, basis_now = teams.ledger_replay_basis(root_session_id)
+        if (basis_now is not None and (prefix_key[0], prefix_key[4]) == (
+                _team_ledger_content_stamp(stamp_now), basis_now)):
+            updated_prefix = dict(prefix)
+    if updated_prefix is not None:
+        put_formatted_transcript(board, prefix_id, prefix_key, updated_prefix, weight=total_weight)
     return _copy_team_transcript(res) if copy_result else res

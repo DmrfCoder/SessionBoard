@@ -19,6 +19,34 @@ class GoalLedgerAPITest(fixture.SessionSlimAPITest):
     test_team_update_preserves_omitted_values_and_honors_explicit_changes = None
     test_paired_device_allowed_and_share_guests_use_existing_full_route = None
 
+    def test_ledger_pool_reuse_and_recreated_database(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from tatai.storage.conn_pool import _PooledConnectionProxy
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.addCleanup(goal_ledger.close_pool, root)
+            goal_ledger.add_item(PLAIN_SID, 'north_star', 'original', data_dir=root)
+            with patch.object(goal_ledger.sqlite3, 'connect', side_effect=AssertionError('cold connect')), \
+                 patch.object(_PooledConnectionProxy, 'executescript', side_effect=AssertionError('schema rerun')):
+                for _ in range(5):
+                    self.assertEqual(goal_ledger.serialize_public_ledger(PLAIN_SID, data_dir=root)['items'][0]['text'], 'original')
+                    self.assertTrue(goal_ledger.list_public_ledger_summaries([PLAIN_SID], data_dir=root))
+            # Move the inode and its WAL files together, leaving the old pooled handle stale.
+            db = root / 'goal-ledger.sqlite3'
+            for suffix in ('', '-wal', '-shm'):
+                path = Path(str(db) + suffix)
+                if path.exists():
+                    path.rename(Path(str(path) + '.old'))
+            goal_ledger.add_item(PLAIN_SID, 'north_star', 'replacement', data_dir=root)
+            self.assertEqual(goal_ledger.serialize_public_ledger(PLAIN_SID, data_dir=root)['items'][0]['text'], 'replacement')
+            self.assertEqual((db.stat().st_mode & 0o777), 0o600)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.addCleanup(goal_ledger.close_pool, root)
+            self.assertEqual(goal_ledger.serialize_public_ledger(PLAIN_SID, data_dir=root)['items'], [])
+            goal_ledger.close_pool(root)
+
     def request_goals(self, payload=None, sid=PLAIN_SID):
         status, _, raw = self.call('/api/sessions/' + sid + '/goals',
                                    method='POST' if payload is not None else 'GET', payload=payload)

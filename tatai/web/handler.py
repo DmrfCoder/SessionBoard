@@ -28,7 +28,7 @@ from tatai.web.handlers.permissions import PermissionHandlers
 from tatai.web.handlers.remote import RemoteHandlers
 from tatai.web.handlers.schedules import ScheduleHandlers
 from tatai.web.handlers.sessions import SessionHandlers
-from tatai.web.handlers.shares import ShareHandlers
+from tatai.web.handlers.shares import ShareHandlers, _share_guest_event_signature
 from tatai.web.handlers.teams import TeamHandlers
 from tatai.web.handlers.todo_sink import TodoSinkHandlers
 from tatai.web.handlers.trae import TraeHandlers
@@ -185,7 +185,11 @@ class BaseHandler(BaseHTTPRequestHandler):
         self.close_connection = True
         if getattr(self, 'command', 'GET') == 'HEAD':
             return
-        local = self.current_principal().is_local
+        principal = self.current_principal()
+        local = principal.is_local
+        share_session = (principal.share_session_id if principal.kind == 'share_guest' else None)
+        share_sig = (_share_guest_event_signature(board, principal.share_id, share_session)
+                     if share_session else None)
         include_peers = local and hasattr(board, 'peer_event_seq')
         viewer_id = None
         viewer_visible = True
@@ -247,8 +251,14 @@ class BaseHandler(BaseHTTPRequestHandler):
                     break
                 if current != seen:
                     seen = current
-                    self.wfile.write(('data: %s.%s\n\n' % (board.booted_at, seen)).encode())
-                    next_ping = time.monotonic() + ping
+                    changed = True
+                    if share_session:
+                        next_sig = _share_guest_event_signature(board, principal.share_id, share_session)
+                        changed = next_sig != share_sig
+                        share_sig = next_sig
+                    if changed:
+                        self.wfile.write(('data: %s.%s\n\n' % (board.booted_at, seen)).encode())
+                        next_ping = time.monotonic() + ping
                 write_peers(peers)
                 if time.monotonic() >= min(next_ping, ends):
                     self.wfile.write(b': ping\n\nevent: ping\ndata: {}\n\n')

@@ -602,3 +602,53 @@ class ShareEndToEndBoardTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ShareEventFilteringTest(unittest.TestCase):
+    def test_unrelated_changes_do_not_push_and_target_or_revocation_does(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from tatai.web.handlers import shares
+        from tatai.core import teams
+        from contextlib import ExitStack
+        clock = [0.0]
+        record = [SimpleNamespace(session_id=SID_1, mode='view', tool_policy='readonly',
+                                  label='', expires_at=None)]
+        board = SimpleNamespace(lock=threading.RLock(), events=threading.Condition(), event_seq=0,
+                                booted_at=1, sessions={SID_1: {'session_id': SID_1, 'status': 'completed',
+                                                              'title': 'shared'}}, followups={})
+        board.share_store = lambda: SimpleNamespace(get_active_by_id_str=lambda _: record[0])
+        principal = SimpleNamespace(kind='share_guest', is_local=False, share_session_id=SID_1, share_id='share')
+        output = BytesIO()
+        handler = SimpleNamespace(server=board, command='GET', current_principal=lambda: principal,
+                                  send_response=Mock(), send_header=Mock(), end_headers=Mock(), wfile=output)
+        count = [0]
+        def wake(*args, **kwargs):
+            count[0] += 1
+            if count[0] <= 13:
+                clock[0] += 1
+                core_board.Board.bump_event_seq(board)
+                if count[0] == 11:
+                    self.assertEqual(output.getvalue().count(b'data: 1.'), 1)
+                    board.sessions[SID_1]['title'] = 'changed'
+                elif count[0] == 12:
+                    record[0].mode = 'chat'
+                elif count[0] == 13:
+                    record[0] = None
+            else:
+                clock[0] = 20
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(board.events, 'wait_for', side_effect=wake))
+            stack.enter_context(patch.object(web_handler.time, 'monotonic', side_effect=lambda: clock[0]))
+            stack.enter_context(patch.object(web_handler, 'EVENT_STREAM_SECONDS', 20))
+            stack.enter_context(patch.object(shares, 'content_stamp', return_value='stamp'))
+            stack.enter_context(patch.object(shares, 'board_approvals', return_value=SimpleNamespace(pending_count=lambda _: 0)))
+            stack.enter_context(patch.object(shares.followup_outbox, 'session_stamp', return_value=''))
+            stack.enter_context(patch.object(shares.goal_ledger, 'list_public_ledger_summaries', return_value={}))
+            for name, value in (('resolve_single_model_target', None), ('get_team_session', None),
+                                ('session_stamp_meta', None), ('ledger_stamp', 'team:0')):
+                stack.enter_context(patch.object(teams, name, return_value=value))
+            web_handler.BaseHandler.stream_events(handler)
+        self.assertEqual(output.getvalue().count(b'data: 1.'), 4)
+        self.assertIn(b': ping', output.getvalue())

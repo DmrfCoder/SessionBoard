@@ -72,6 +72,118 @@ class CapabilitySyncServiceTests(unittest.TestCase):
             state = models.load_state(peer.data_dir)
             self.fail(f"Expected automatic update after {state.get('last_trigger')}")
 
+    def test_fingerprint_deduplicates_roots_and_skips_virtual_environments(self):
+        from tatai.core.capability_sync import service as module
+        root = self.a.home / 'skills'
+        root.mkdir()
+        (root / 'keep.md').write_text('capability')
+        for name in ('.venv', 'venv', '.pytest_cache', '.mypy_cache', '.ruff_cache'):
+            folder = root / name
+            folder.mkdir()
+            (folder / 'ignored').write_text('noise')
+        (root / 'linked').symlink_to(self.b.home, target_is_directory=True)
+        with patch.object(self.a, '_host_roots', return_value={'a': root, 'b': root}), \
+             patch.object(module.scanner, '_RULE_PATHS', {}), \
+             patch.object(module.os, 'scandir', wraps=os.scandir) as scan:
+            signature = self.a._fingerprint({})
+        self.assertEqual(scan.call_count, 1)
+        self.assertIn(str(root / 'keep.md'), signature)
+        self.assertIn(str(root / 'linked'), signature)
+        self.assertFalse(any('/.venv/' in key or key.endswith('/.venv') for key in signature))
+        self.a._stopping.set()
+        self.assertEqual(self.a._fingerprint({}), {})
+
+    def test_fingerprint_continues_after_unreadable_or_disappearing_paths(self):
+        from tatai.core.capability_sync import service as module
+        root = self.a.home / 'skills'
+        root.mkdir()
+        (root / 'good.md').write_text('keep')
+        bad = root / 'unreadable'
+        bad.mkdir()
+        missing = self.a.home / 'missing-root'
+        scandir, lstat = os.scandir, os.lstat
+        def scan(path):
+            if str(path) == str(bad):
+                raise PermissionError('unreadable directory')
+            return scandir(path)
+        def read_stat(path):
+            if str(path) == str(missing):
+                raise OSError('root changed during scan')
+            return lstat(path)
+        with patch.object(self.a, '_host_roots', return_value={'root': root, 'missing': missing}), \
+             patch.object(module.scanner, '_RULE_PATHS', {}), \
+             patch.object(module.os, 'scandir', side_effect=scan), \
+             patch.object(module.os, 'lstat', side_effect=read_stat):
+            signature = self.a._fingerprint({})
+        self.assertIn(str(root / 'good.md'), signature)
+        self.assertIn(str(bad), signature)
+        self.assertNotIn(str(missing), signature)
+
+    def test_watch_does_not_clear_wake_after_wait_returns(self):
+        from tatai.core.capability_sync import service as module
+        config = models.load_config(self.a.data_dir)
+        config.update(enabled=True, auto_sync=True, poll_interval_sec=300)
+        config['repos'] = self.repos()
+        waits = []
+        clear = self.a._wake.clear
+        clears = []
+        def reset():
+            clears.append(len(waits))
+            clear()
+        def wait(timeout):
+            waits.append(timeout)
+            if len(waits) == 1:
+                # An external update arrives at the end of this wait, before the next iteration.
+                self.a._revision += 1
+                self.a._wake.set()
+            else:
+                self.a._stopping.set()
+        def load(_):
+            self.assertEqual(clears, list(range(len(waits) + 1)))
+            return config
+        with patch.object(module.models, 'load_config', side_effect=load), \
+             patch.object(self.a, '_fingerprint', return_value={}), \
+             patch.object(self.a, 'sync_now') as sync, \
+             patch.object(self.a._wake, 'clear', side_effect=reset), \
+             patch.object(self.a._wake, 'wait', side_effect=wait):
+            self.a._watch()
+        self.assertEqual(sync.call_count, 2)
+        self.assertEqual(clears, [0, 1])
+
+    def test_watch_scans_outside_lock_and_respects_local_interval(self):
+        from tatai.core.capability_sync import service as module
+        for interval, expected in ((300, 15.0), (0.15, 0.15)):
+            with self.subTest(interval=interval):
+                peer = self.peer('watch-' + str(interval))
+                config = models.default_config() if hasattr(models, 'default_config') else models.load_config(peer.data_dir)
+                config.update(enabled=True, auto_sync=True, poll_interval_sec=interval, debounce_sec=0.08)
+                config['repos'] = self.repos()
+                scanning, release, read_done = threading.Event(), threading.Event(), threading.Event()
+                def fingerprint(_):
+                    scanning.set()
+                    self.assertTrue(release.wait(3))
+                    return {}
+                def wait(timeout):
+                    self.assertEqual(timeout, expected)
+                    peer._stopping.set()
+                reader = None
+                with patch.object(module.models, 'load_config', return_value=config), \
+                     patch.object(peer, '_fingerprint', side_effect=fingerprint), \
+                     patch.object(peer, 'sync_now'), patch.object(peer._wake, 'wait', side_effect=wait):
+                    thread = threading.Thread(target=peer._watch)
+                    thread.start()
+                    try:
+                        self.assertTrue(scanning.wait(3))
+                        reader = threading.Thread(target=lambda: (peer.get_status(), read_done.set()))
+                        reader.start()
+                        self.assertTrue(read_done.wait(1), 'status blocked by fingerprint')
+                    finally:
+                        release.set()
+                        thread.join(3)
+                        if reader is not None:
+                            reader.join(3)
+                    self.assertFalse(thread.is_alive())
+
     def assert_backup(self, peer, host, name, text):
         backups = list((peer.root / 'dedup-backups').glob(f'run-*/{host}/{name}/SKILL.md'))
         self.assertTrue(backups)

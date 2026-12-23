@@ -40,6 +40,28 @@ DEPLOY_REPLY = '改动已验收。\n<tower-deploy-after-merge>执行主干部署
 
 
 class WorktreeAPITests(GitWorktreeFixture):
+    def test_worktree_created_order_uses_indexes_on_new_and_existing_schema(self):
+        from tatai.storage import db
+        from tatai.storage.conn_pool import close_pooled_connections
+        tables = {'session_worktrees': 'idx_session_worktrees_created',
+                  'worktree_integration_jobs': 'idx_wt_int_jobs_created',
+                  'worktree_repo_integrators': 'idx_wt_repo_integrators_created'}
+        def check(conn):
+            for table, index in tables.items():
+                plan = ' '.join(str(tuple(row)) for row in conn.execute(
+                    f'EXPLAIN QUERY PLAN SELECT * FROM {table} ORDER BY created_at, rowid'))
+                self.assertIn(index, plan)
+                self.assertNotIn('USE TEMP B-TREE', plan)
+        with db.open_db(data_dir=self.data) as conn:
+            check(conn)
+            for index in tables.values():
+                conn.execute(f'DROP INDEX {index}')
+        close_pooled_connections(self.data / 'board-state.sqlite3')
+        with patch.object(db, 'is_schema_initialized', return_value=False):
+            with db.open_db(data_dir=self.data) as conn:
+                check(conn)
+                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 5)
+
     def setUp(self):
         super().setUp()
         self.fixture = fixture = ExitStack()

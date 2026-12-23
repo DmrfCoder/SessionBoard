@@ -162,6 +162,7 @@ CREATE TABLE IF NOT EXISTS session_worktrees (
     updated_at       REAL NOT NULL,
     cleaned_at       REAL
 );
+CREATE INDEX IF NOT EXISTS idx_session_worktrees_created ON session_worktrees(created_at);
 CREATE INDEX IF NOT EXISTS idx_session_worktrees_repo ON session_worktrees(repo_root);
 CREATE INDEX IF NOT EXISTS idx_session_worktrees_status ON session_worktrees(status);
 
@@ -220,6 +221,7 @@ CREATE TABLE IF NOT EXISTS worktree_integration_jobs (
     blocked_at          REAL,
     completed_at        REAL
 );
+CREATE INDEX IF NOT EXISTS idx_wt_int_jobs_created ON worktree_integration_jobs(created_at);
 CREATE INDEX IF NOT EXISTS idx_wt_int_jobs_repo_state
     ON worktree_integration_jobs(repo_root, state, created_at);
 CREATE INDEX IF NOT EXISTS idx_wt_int_jobs_session
@@ -250,6 +252,7 @@ CREATE TABLE IF NOT EXISTS worktree_repo_integrators (
     created_at            REAL NOT NULL,
     updated_at            REAL NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_wt_repo_integrators_created ON worktree_repo_integrators(created_at);
 '''
 
 SCHEMA_V4_NAME = 'turn_triggers_table'
@@ -354,4 +357,10 @@ OBSERVED_DOMAIN_TRIGGERS = tuple(
         ON CONFLICT(key) DO UPDATE SET
             value_json = CAST(CAST(value_json AS INTEGER) + 1 AS TEXT), updated_at = 0;
     END""" for action in ('INSERT', 'UPDATE', 'DELETE')
+)
+
+WORKTREE_SORT_INDEXES = (
+    'CREATE INDEX IF NOT EXISTS idx_session_worktrees_created ON session_worktrees(created_at)',
+    'CREATE INDEX IF NOT EXISTS idx_wt_int_jobs_created ON worktree_integration_jobs(created_at)',
+    'CREATE INDEX IF NOT EXISTS idx_wt_repo_integrators_created ON worktree_repo_integrators(created_at)',
 )

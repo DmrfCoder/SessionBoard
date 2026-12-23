@@ -1,5 +1,6 @@
 """Session-scoped goals and a lossless queue of user messages awaiting distillation."""
 
+from collections import OrderedDict
 from contextlib import closing, contextmanager
 from copy import deepcopy
 import fcntl
@@ -16,6 +17,7 @@ import time
 from tatai import paths
 from tatai.core import concurrency, final_gate, goal_anchor, teams, turn_triggers
 from tatai.storage.wal_keeper import harden_db_permissions
+from tatai.storage.conn_pool import acquire_connection, close_pooled_connections
 
 
 _SCHEMA = """
@@ -119,6 +121,7 @@ _PUBLIC_COUNT_COLUMNS = ', '.join(
 
 _lock = threading.RLock()
 _jobs = {}
+_schema_ready = OrderedDict()
 _DISTILL_TIMEOUT = 45
 _DISTILL_BATCH_SIZE = 12
 
@@ -171,21 +174,38 @@ def _private_file(path):
         raise
 
 
-@contextmanager
-def _transaction(root):
-    with _lock:
+def _goal_connection(root):
+    database = root / 'goal-ledger.sqlite3'
+    # Check the path on every borrow; a cached schema never grants trust to a replacement.
+    for suffix in ('', '-wal', '-shm', '-journal'):
+        _check_regular(Path(str(database) + suffix))
+    try:
+        info = database.lstat()
+        identity = (str(database), info.st_dev, info.st_ino)
+        if info.st_nlink != 1:
+            raise PermissionError(f'不安全的账本文件：{database.name}')
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            with _private_file(database):
+                pass
+    except FileNotFoundError:
+        identity = None
+    if identity not in _schema_ready:
         _private_dir(root)
-        database = root / 'goal-ledger.sqlite3'
-        for suffix in ('-wal', '-shm', '-journal'):
-            _check_regular(Path(str(database) + suffix))
-        with _private_file(database), closing(sqlite3.connect(database, timeout=5)) as conn:
-            conn.row_factory = sqlite3.Row
-            if conn.execute('PRAGMA journal_mode').fetchone()[0] != 'wal':
-                conn.execute('PRAGMA journal_mode=WAL')
-            if not conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='goal_raw_index_order'"
-            ).fetchone():
-                conn.executescript(_SCHEMA)
+        with _private_file(database):
+            pass
+
+    def open_connection():
+        conn = sqlite3.connect(database, timeout=5, isolation_level=None, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    conn = acquire_connection(database, mode_tag='goal_ledger', open_fn=open_connection)
+    try:
+        info = database.lstat()
+        identity = (str(database), info.st_dev, info.st_ino)
+        if identity not in _schema_ready:
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.executescript(_SCHEMA)
             harden_db_permissions(database)
             with conn:
                 conn.execute('BEGIN IMMEDIATE')
@@ -194,7 +214,6 @@ def _transaction(root):
                     if column not in columns:
                         conn.execute(f'ALTER TABLE goal_sessions ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0')
                 if 'card_version' not in columns:
-                    # An existing card needs one initial delivery under the new version counter.
                     conn.execute(
                         '''UPDATE goal_sessions SET card_version=1 WHERE epoch>1 OR EXISTS (
                            SELECT 1 FROM goal_items WHERE goal_items.session_id=goal_sessions.session_id
@@ -203,6 +222,39 @@ def _transaction(root):
                 if conn.execute('PRAGMA user_version').fetchone()[0] < 1:
                     _repair_migrated_legacy_items(conn, root)
                     conn.execute('PRAGMA user_version=1')
+            _schema_ready[identity] = True
+            if len(_schema_ready) > 64:
+                _schema_ready.popitem(last=False)
+            # Schema PRAGMAs retire a pool lease by design; warm a clean handle once.
+            conn.close()
+            conn = acquire_connection(database, mode_tag='goal_ledger', open_fn=open_connection)
+        else:
+            _schema_ready.move_to_end(identity)
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def close_pool(data_dir=None):
+    """Release pooled ledger handles (including test directories about to be removed)."""
+    with _lock:
+        database = _root(data_dir) / 'goal-ledger.sqlite3' if data_dir is not None else None
+        close_pooled_connections(database)
+        if database is None:
+            _schema_ready.clear()
+        else:
+            for key in list(_schema_ready):
+                if key[0] == str(database):
+                    del _schema_ready[key]
+
+
+@contextmanager
+def _transaction(root):
+    with _lock:
+        with closing(_goal_connection(root)) as conn:
+            with conn:
+                conn.execute('BEGIN IMMEDIATE')
                 yield conn
 
 
@@ -671,7 +723,7 @@ def list_public_ledger_summaries(session_ids, *, data_dir=None):
         _check_regular(Path(str(database) + suffix))
     result = {}
     try:
-        with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=5)) as conn:
+        with _lock, closing(_goal_connection(database.parent)) as conn, conn:
             conn.row_factory = sqlite3.Row
             # Reuse one read snapshot even when the session list needs multiple IN clauses.
             conn.execute('BEGIN')

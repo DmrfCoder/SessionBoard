@@ -16,6 +16,7 @@ import platform
 import re
 import shutil
 import socket
+import stat
 import tempfile
 import threading
 import time
@@ -27,7 +28,9 @@ from . import git_engine, models, projector, scanner
 _LOG = logging.getLogger(__name__)
 _KINDS = {'skill': 'skills', 'plugin': 'plugins', 'cli': 'clis', 'rule': 'rules'}
 _SUFFIXES = {'clis': '.json', 'rules': '.md'}
-_IGNORED = {'.git', '__pycache__', '.DS_Store', 'node_modules'}
+LOCAL_WATCH_INTERVAL = 15.0
+_IGNORED = {'.git', '__pycache__', '.DS_Store', 'node_modules',
+            '.venv', 'venv', '.pytest_cache', '.mypy_cache', '.ruff_cache'}
 _ATTACH_LOCK = threading.RLock()
 _CLI_FIELDS = ('status', 'installed_version', 'min_version', 'auth_ok', 'message')
 _STATUS_HISTORY_LIMIT = 20
@@ -210,20 +213,40 @@ class CapabilitySyncService:
         roots.extend(self.home / relative for names in scanner._RULE_PATHS.values() for relative in names)
         result = {}
 
-        def record(path):
+        seen = set()
+        stack = [(root, None) for root in dict.fromkeys(os.path.abspath(str(root)) for root in roots)]
+        while stack:
+            if self._stopping.is_set():
+                return result
+            current, info = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
             try:
-                info = path.lstat()
-                result[str(path)] = (info.st_mode, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-            except FileNotFoundError:
-                pass
-
-        for root in roots:
-            record(root)
-            for directory, folders, files in os.walk(root, followlinks=False):
-                folders[:] = [name for name in folders if not _skip(name)]
-                for name in (*folders, *files):
-                    if not _skip(name):
-                        record(Path(directory) / name)
+                info = info if info is not None else os.lstat(current)
+            except OSError:
+                continue
+            result[current] = (info.st_mode, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if self._stopping.is_set():
+                            return result
+                        if _skip(entry.name):
+                            continue
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        result[entry.path] = (info.st_mode, info.st_ino, info.st_size,
+                                              info.st_mtime_ns, info.st_ctime_ns)
+                        if stat.S_ISDIR(info.st_mode):
+                            # Carry directory metadata to avoid a second stat.
+                            stack.append((entry.path, info))
+            except OSError:
+                continue
         return result
 
     def _watch(self):
@@ -232,24 +255,30 @@ class CapabilitySyncService:
         seen_revision = -1
         due = None
         while not self._stopping.is_set():
-            timeout = 2.0
+            self._wake.clear()
+            timeout = LOCAL_WATCH_INTERVAL
             try:
                 with self._lock:
                     config = models.load_config(self.data_dir)
                     repos = _subscribed(config)
-                    now, wall = time.monotonic(), time.time()
                     any_writable = any(not _is_pull_only(repo) for repo in repos.values())
                     enabled = bool(repos and config['auto_sync'])
                     interval = config['poll_interval_sec']
+                    revision = self._revision
+                    writing = self._writing
+                timeout = min(LOCAL_WATCH_INTERVAL, interval)
+                signature = self._fingerprint(repos) if enabled and any_writable and not writing else None
+                with self._lock:
+                    now, wall = time.monotonic(), time.time()
                     resumed = abs((wall - last_wall) - (now - last_mono)) > 60 or now - last_mono > 62
                     last_mono, last_wall = now, wall
-                    if seen_revision != self._revision:
-                        seen_revision = self._revision
-                        next_remote, due = now, None
                     trigger = None
-                    if enabled and not self._writing:
+                    valid = revision == self._revision and not writing and not self._writing
+                    if valid and seen_revision != revision:
+                        seen_revision = revision
+                        next_remote, due = now, None
+                    if valid and enabled:
                         if any_writable:
-                            signature = self._fingerprint(repos)
                             previous = self._observed
                             self._observed = signature
                             if previous is not None and signature != previous:
@@ -262,7 +291,6 @@ class CapabilitySyncService:
                             trigger = 'local_change'
                         elif now >= next_remote and due is None:
                             trigger = 'poll'
-                        timeout = min(timeout, interval)
                         if due is not None:
                             timeout = min(timeout, max(0.05, due - now))
                     else:
@@ -275,7 +303,6 @@ class CapabilitySyncService:
             except (OSError, ValueError, RuntimeError):
                 _LOG.warning('Capability Sync background check failed', exc_info=True)
             self._wake.wait(timeout=timeout)
-            self._wake.clear()
 
     def _assets(self, scope):
         repo = self._repo(scope)
