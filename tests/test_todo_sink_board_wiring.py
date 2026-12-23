@@ -54,7 +54,7 @@ class TodoSinkBoardWiringTest(unittest.TestCase):
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         fixture.row('s')
-        fixture.watches.return_value = [{'created_by_session_id': 's'}]
+        fixture.watches.return_value = [{'created_by_session_id': 's', 'status': 'active', 'created_at': fixture.now}]
         service = fixture.service
         service.notify_watch_changed('s', status='active')
         fixture.step(flush=False)

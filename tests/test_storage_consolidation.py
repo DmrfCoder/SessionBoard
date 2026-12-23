@@ -253,8 +253,8 @@ class StorageConsolidationTests(unittest.TestCase):
             schema_before = storage.read_schema_version(conn)
 
         store = get_worktree_store(self.data)
-        self.assertEqual(store.get_settings(), {merge: False, commit: True, isolated: True, sync: True})
-        expected = {merge: False, commit: False, isolated: True, sync: True}
+        self.assertEqual(store.get_settings(), {merge: False, commit: True, isolated: True, sync: True, 'auto_deploy_after_merge': True})
+        expected = {merge: False, commit: False, isolated: True, sync: True, 'auto_deploy_after_merge': True}
         self.assertEqual(store.set_settings({commit: False}), expected)
         with self.assertRaises(ValueError):
             store.set_settings({sync: 'false'})
