@@ -32,6 +32,13 @@ _LOOPBACK_AUTHORITY = re.compile(r'(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)
 _RUNBOOK_NOTE_LIMIT = 768
 _RUNBOOK_TOTAL_LIMIT = 4096
 _MAX_RESPONSE_BYTES = 1024 * 1024
+_MAX_PANEL_RESPONSE_BYTES = 8 * 1024 * 1024
+_MAX_PANEL_ERROR_BYTES = 64 * 1024
+_PANEL_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
+_PANEL_ICON = re.compile(r'[a-z0-9_-]{1,32}')
+_PANEL_PATH = re.compile(r'[A-Za-z0-9._/-]{1,256}')
+_PANEL_QUERY_KEY = re.compile(r'[A-Za-z0-9_.-]{1,64}')
+_PANEL_ITEM_ID = re.compile(r'[A-Za-z0-9._-]{1,128}')
 _POLICY_PATH = '/api/hooks/policy'
 _DEFAULT_POLICY_EVENTS = frozenset({'SessionStart', 'UserPromptSubmit', 'PreInvocation', 'PreToolUse', 'Stop', 'Interrupt'})
 _ARCHIVE_PATHS = {
@@ -51,12 +58,20 @@ _BINDING_BACKOFF = {}
 
 @dataclass(frozen=True)
 class TransportResult:
-    data: dict | None = None
+    data: dict | list | str | int | float | bool | None = None
     error_kind: str | None = None
     http_status: int | None = None
     detail: str = ''
     elapsed_ms: int = 0
     retryable: bool = False
+
+
+@dataclass(frozen=True)
+class UIPanelSpec:
+    title: str
+    icon: str
+    page_path: str
+    api_prefix: str
 
 
 @dataclass(frozen=True)
@@ -72,6 +87,7 @@ class HookExtension:
     archive_bridge_paths: dict[str, str] = field(default_factory=dict)
     events: frozenset[str] | None = None
     protocol_version: int = 1
+    ui_panel: UIPanelSpec | None = None
 
     def handles(self, event):
         if event == EVENT_QUESTION_ANSWERED:
@@ -156,6 +172,24 @@ def _valid_route(path):
             and not any(char.isspace() or ord(char) < 32 or char in '\\#' for char in path))
 
 
+def _parse_ui_panel(extension_id, raw):
+    if not _PANEL_ID.fullmatch(extension_id) or not isinstance(raw, dict):
+        return None
+    title = raw.get('title')
+    if not isinstance(title, str):
+        return None
+    title = ''.join(char for char in title if category(char) not in {'Cc', 'Cf', 'Cs'}).strip()
+    icon = raw.get('icon', 'panel')
+    page, prefix = raw.get('page_path'), raw.get('api_prefix')
+    if not (0 < len(title) <= 40 and isinstance(icon, str) and _PANEL_ICON.fullmatch(icon)
+            and _valid_route(page) and not any(char in page for char in '?%') and '..' not in page.split('/')
+            and _valid_route(prefix) and prefix.startswith('/api/') and prefix.endswith('/')
+            and not any(char in prefix for char in '?%') and '//' not in prefix
+            and not {'.', '..'}.intersection(prefix.split('/'))):
+        return None
+    return UIPanelSpec(title, icon, page, prefix)
+
+
 def _read_extension(path):
     try:
         if not path.is_file():
@@ -167,7 +201,8 @@ def _read_extension(path):
         if (not isinstance(extension_id, str) or not extension_id.strip()
                 or any(ord(char) < 32 or ord(char) == 127 for char in extension_id)):
             return None
-        extension_id = extension_id.strip()
+        raw_id = extension_id
+        extension_id = raw_id.strip()
         name = data.get('name', extension_id)
         enabled = data.get('enabled', True)
         priority = data.get('priority', 100)
@@ -191,12 +226,17 @@ def _read_extension(path):
         token_file = path.parent / Path(token).expanduser()
         if not token_file.is_file():
             return None
+        panel = None
+        if 'ui_panel' in capabilities:
+            panel = _parse_ui_panel(raw_id, data.get('ui_panel'))
+            if panel is None:
+                capabilities = [item for item in capabilities if item != 'ui_panel']
         return HookExtension(
             id=extension_id, name=name, enabled=enabled, priority=priority,
             backend_url=backend.rstrip('/'), token_file=token_file, policy_path=policy_path,
             capabilities=frozenset(capabilities), archive_bridge_paths=archive_paths,
             events=frozenset(events) if 'events' in data else None,
-            protocol_version=version,
+            protocol_version=version, ui_panel=panel,
         )
     except (OSError, ValueError, RuntimeError):
         return None
@@ -435,6 +475,130 @@ def _http_failure(status):
                            retryable=status in {408, 429} or 500 <= status < 600)
 
 
+def _panel_extensions():
+    for extension in hook_extensions():
+        if extension.enabled and extension.ui_panel is not None and 'ui_panel' in extension.capabilities:
+            if token := extension.read_token():
+                yield extension, token
+
+
+def _panel_metadata(extension):
+    return {'id': extension.id, 'title': extension.ui_panel.title, 'icon': extension.ui_panel.icon}
+
+
+def list_ui_panels():
+    return [_panel_metadata(extension) for extension, _ in _panel_extensions()]
+
+
+def _panel_target(extension_id):
+    if isinstance(extension_id, str) and _PANEL_ID.fullmatch(extension_id):
+        return next(((ext, token) for ext, token in _panel_extensions() if ext.id == extension_id), None)
+    return None
+
+
+def _panel_json(raw, token):
+    data = json.loads(raw.decode('utf-8'))
+    # Fail closed if an extension accidentally echoes its credential in a JSON key or value.
+    encoded = json.dumps(data, ensure_ascii=False, allow_nan=False).encode('utf-8')
+    if json.dumps(token, ensure_ascii=False)[1:-1].encode('utf-8') in encoded:
+        raise ValueError('Response contains a credential')
+    return data
+
+
+def _request_panel(extension, token, route, *, body=None, timeout, pass_http_errors=False):
+    parsed = _validate_backend_url(extension.backend_url)
+    if parsed is None:
+        return TransportResult(error_kind='upstream_error', detail='Invalid extension backend')
+    deadline = monotonic() + timeout
+    try:
+        try:
+            with _open_response(extension, parsed, route, token, _remaining(deadline),
+                                body=body, deadline=deadline) as response:
+                status = response.status
+                if not 200 <= status < 300:
+                    return TransportResult(error_kind='upstream_error', detail=f'HTTP {status}')
+                raw = response.read(_MAX_PANEL_RESPONSE_BYTES + 1)
+                if len(raw) > _MAX_PANEL_RESPONSE_BYTES or response.length:
+                    return TransportResult(error_kind='upstream_error', detail='Invalid extension response length')
+        except urllib_error.HTTPError as exc:
+            with exc:
+                status = exc.code
+                if not pass_http_errors or not 400 <= status < 600:
+                    return TransportResult(error_kind='upstream_error', detail=f'HTTP {status}')
+                raw = exc.read(_MAX_PANEL_ERROR_BYTES)
+                try:
+                    data = _panel_json(raw, token)
+                except (ValueError, RecursionError):
+                    data = None
+            detail = data.get('error') if isinstance(data, dict) else None
+            return TransportResult(data=data if isinstance(data, dict) else {}, http_status=status,
+                                   detail=detail if isinstance(detail, str) and detail else f'HTTP {status}')
+        return TransportResult(data=_panel_json(raw, token), http_status=status)
+    except (OSError, HTTPException) as exc:
+        failure = _connection_failure(exc, None)
+        return replace(failure, error_kind='timeout' if failure.error_kind == 'timeout' else 'upstream_error')
+    except (ValueError, RecursionError):
+        return TransportResult(error_kind='upstream_error', detail='Invalid extension JSON response')
+
+
+def fetch_extension_panel_page(extension_id, *, timeout=10.0):
+    target = _panel_target(extension_id)
+    if target is None:
+        return TransportResult(error_kind='not_found', detail='Extension panel not found')
+    extension, token = target
+    result = _request_panel(extension, token, extension.ui_panel.page_path, timeout=timeout)
+    if result.error_kind:
+        return result
+    data = result.data
+    html = data.get('html') if isinstance(data, dict) else None
+    if not isinstance(html, str) or not html.strip():
+        return TransportResult(error_kind='upstream_error', detail='Invalid extension panel HTML')
+    version = data.get('version')
+    return replace(result, data={'ok': True, **_panel_metadata(extension), 'html': html,
+                                 'version': version if isinstance(version, str) else ''})
+
+
+def proxy_extension_panel_rpc(extension_id, *, method, rel_path, query=None, body=None, timeout=30.0):
+    if not isinstance(method, str) or method not in {'GET', 'POST'}:
+        return 400, {'error': 'Invalid extension request method'}
+    if not (isinstance(rel_path, str) and _PANEL_PATH.fullmatch(rel_path)
+            and not rel_path.startswith('/') and '//' not in rel_path
+            and not {'.', '..'}.intersection(rel_path.split('/'))):
+        return 400, {'error': 'Invalid extension request path'}
+    if query is not None and not (
+        isinstance(query, dict) and len(query) <= 16 and all(
+            isinstance(key, str) and _PANEL_QUERY_KEY.fullmatch(key)
+            and isinstance(value, str) and len(value) <= 1024 and not any(c in value for c in '\x00\r\n')
+            for key, value in query.items()
+        )
+    ):
+        return 400, {'error': 'Invalid extension request query'}
+    if body is not None and (not isinstance(body, dict) or (method == 'GET' and body)):
+        return 400, {'error': 'Invalid extension request body'}
+    try:
+        timeout = float(timeout)
+        if not isfinite(timeout):
+            raise ValueError('Invalid timeout')
+        timeout = max(1.0, min(120.0, timeout))
+        suffix = '?' + urlencode(query) if query else ''
+        payload = json.dumps(body or {}, allow_nan=False).encode('utf-8') if method == 'POST' else None
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return 400, {'error': 'Invalid extension request arguments'}
+    target = _panel_target(extension_id)
+    if target is None:
+        return 404, {'error': 'Extension panel not found'}
+    extension, token = target
+    result = _request_panel(extension, token, extension.ui_panel.api_prefix + rel_path + suffix,
+                            body=payload, timeout=timeout, pass_http_errors=True)
+    if result.error_kind:
+        return (504 if result.error_kind == 'timeout' else 502), {'error': result.detail}
+    ok = 200 <= result.http_status < 300
+    response = {'ok': ok, 'status': result.http_status, 'data': result.data}
+    if not ok:
+        response['error'] = result.detail
+    return 200, response
+
+
 def post_json_result(path, payload, timeout=DEFAULT_TIMEOUT, *, disabled=None, extension=None):
     if _post_json is _ORIGINAL_POST_JSON:
         return _post_json_result(path, payload, timeout=timeout, disabled=disabled, extension=extension)
@@ -495,7 +659,7 @@ def _binding_url(raw):
     return None
 
 
-def _normalize_binding(response):
+def _normalize_binding(response, extension=None):
     if not response or response.get('ok') is False or response.get('bound') is False:
         return None
     binding = response.get('binding')
@@ -506,7 +670,13 @@ def _normalize_binding(response):
     title = ' '.join(clean.split())[:200].rstrip()
     if not title:
         return None
-    return {'title': title, 'url': _binding_url(binding.get('doc_url') or binding.get('url'))}
+    normalized = {'title': title, 'url': _binding_url(binding.get('doc_url') or binding.get('url'))}
+    if extension is not None and extension.ui_panel is not None:
+        for item_id in (binding.get('item_id'), binding.get('topic_id')):
+            if isinstance(item_id, str) and _PANEL_ITEM_ID.fullmatch(item_id):
+                normalized.update(panel_id=extension.id, item_id=item_id)
+                break
+    return normalized
 
 
 def clear_binding_cache():
@@ -537,7 +707,8 @@ def fetch_session_binding(session_id, *, candidate_ids=(), timeout=DEFAULT_BINDI
     if not endpoints:
         return None
 
-    key = (tuple((ext.id, ext.backend_url, ext.token_file, route) for ext, route, _ in endpoints), tuple(ids))
+    key = (tuple((ext.id, ext.backend_url, ext.token_file, ext.ui_panel, route)
+                 for ext, route, _ in endpoints), tuple(ids))
     if use_cache:
         with _BINDING_CACHE_LOCK:
             cached = _BINDING_CACHE.pop(key, None)
@@ -567,7 +738,7 @@ def fetch_session_binding(session_id, *, candidate_ids=(), timeout=DEFAULT_BINDI
                     _BINDING_BACKOFF[backend] = retry_at
                 next_retry = min(next_retry, retry_at)
                 break
-            binding = _normalize_binding(data)
+            binding = _normalize_binding(data, extension)
             if binding is not None:
                 break
         if binding is not None:

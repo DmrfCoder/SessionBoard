@@ -43,6 +43,7 @@ import { mountStatusBar } from './remote/status-bar.js';
 import { ShellKeyStore } from './remote/store.js';
 import { createSettings } from './settings/index.js';
 import {createQuickLinks} from './quick-links.js';
+import {createExtensionPanels} from './extension-panels/index.js';
 import {createCapabilitySync} from './capability-sync/index.js';
 import {createSchedules} from './schedules/index.js';
 import {defaultFinalGate, renderFinalGateEditor} from './settings/final-gate.js';
@@ -147,6 +148,8 @@ const isGuest = () => Boolean(isShareRoute || win.Tatai?.shareGuest?.active);
 const quickLinks = createQuickLinks({document: doc, isGuest});
 const capabilitySync = createCapabilitySync({net, i18n, document: doc, isGuest,
   isRemote: () => true, onNotify: toast.show});
+const extensionPanels = createExtensionPanels({net, i18n, themes, document: doc, window: win,
+  isGuest, basePath: shellBase, onNotify: toast.show, copyText: text => win.copyText?.(text)});
 const settings = createSettings({
   capabilitySync,
   isGuest,
@@ -214,6 +217,7 @@ win.Tatai = {
   teamGate: {defaults: defaultFinalGate, renderEditor: renderFinalGateEditor},
   teamResearchRoute: {defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor},
   health,
+  extensionPanels,
   schedules,
   capabilitySync,
   quickLinks,
@@ -250,6 +254,7 @@ win.addEventListener('pagehide', (event) => {
     themes.dispose();
     health.destroy();
     schedules.destroy();
+    extensionPanels.destroy();
     capabilitySync.destroy();
     onboarding.close();
     toast.dispose();
