@@ -51,7 +51,7 @@ function fixture({relay = false, remoteComputer = false, desktop = false, count 
     currentComputerEpoch: () => epoch,
     isCurrentComputerEpoch: expected => expected === epoch,
     fetchBoardJson: async url => {
-      if (url === '/api/sessions') return {sessions: tasks};
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) return {sessions: tasks};
       requests.push(url);
       peak = Math.max(peak, ++active);
       try {

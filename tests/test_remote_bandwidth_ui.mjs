@@ -217,7 +217,7 @@ test('relay refresh defaults to include_archived=0, merges since_rev deltas, and
     sessions: [active1, archived1],
   });
   await sandbox.refreshOnce();
-  assert.equal(requests[2].path, '/api/sessions?include_archived=1&since_rev=r2');
+  assert.equal(requests[2].path, '/api/sessions?include_archived=1');
   assert.deepEqual(Array.from(sandbox.tasks, (t) => t.session_id), ['s1', 's3']);
   assert.equal(sandbox.serverExcludedArchivedCount('all'), 0);
 });

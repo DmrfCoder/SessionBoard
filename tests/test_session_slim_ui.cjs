@@ -114,7 +114,7 @@ function fixture({abort = true} = {}) {
     isCurrentComputerEpoch: epoch => epoch === ctx.epoch, isShareGuest: () => ctx.guest,
     Tatai: {toast: {show: (...args) => errors.push(args)}},
     fetchBoardJson: async path => {
-      assert.equal(path, '/api/sessions');
+      assert.match(path, /^\/api\/sessions(?:\?|$)/);
       latestList = lists.shift() || latestList;
       return {sessions: structuredClone(latestList)};
     },

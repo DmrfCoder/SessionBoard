@@ -241,6 +241,7 @@ function createHarness({nowMs = 1780000000 * 1000, tasks = [], selected = null, 
     clearInterval() {},
   };
 
+  scope.showSvgVisualFailure = () => {};
   vm.createContext(scope);
   vm.runInContext(legacy(
     'task-row.js',

@@ -85,7 +85,7 @@ function fixture(tasks, {guest = false} = {}) {
   scope.initialTasks = tasks;
   run('tasks=initialTasks');
   const latest = (path, method = 'GET') => {
-    const request = requests.findLast(r => r.path === path && (r.options.method || 'GET') === method);
+    const request = requests.findLast(r => (r.path === path || path === '/api/sessions' && r.path.startsWith('/api/sessions?')) && (r.options.method || 'GET') === method);
     assert.ok(request, `expected ${method} ${path}`);
     return request;
   };
@@ -158,7 +158,7 @@ test('list refresh hydrates before messages, reuses the rendered form and preser
   assert.equal(f.panel.hidden, false);
   assert.deepEqual(f.questionText(), ['收到新问题？']);
   assert.equal(f.elements('input')[0].disabled, true);
-  assert.deepEqual(f.requests.map(r => r.path), ['/api/sessions', questionsPath(A), messagesPath(A)]);
+  assert.deepEqual(f.requests.map(r => r.path), ['/api/sessions?include_archived=0', questionsPath(A), messagesPath(A)]);
   f.latest(questionsPath(A)).reply({connected: true, pending: [group]});
   f.latest(messagesPath(A)).reply({revision: 1, stamp: '1:running', messages: []});
   await refresh;

@@ -48,7 +48,7 @@ function createBoard(archived = [false, false, false], {relay = false} = {}) {
       return elements.get(id);
     },
     fetchBoardJson: async url => {
-      assert.equal(url, '/api/sessions');
+      assert.match(url, /^\/api\/sessions(?:\?|$)/);
       return {sessions: snapshot.map(row => ({...row}))};
     },
     fetch: relay ? () => assert.fail('Expected the relay transport') : request,

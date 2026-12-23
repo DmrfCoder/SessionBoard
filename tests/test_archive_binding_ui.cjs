@@ -53,7 +53,7 @@ function fixture() {
     status,
     text: async () => JSON.stringify(data),
   });
-  const scope = vm.createContext({
+  const scope = vm.createContext({readScope: () => '',
     $, URL, AbortController, setTimeout, clearTimeout, boardBase: '', draft: null,
     Date: {now: () => clock},
     isShareGuest: () => guest,
@@ -78,7 +78,7 @@ function fixture() {
     connectEvents: noop, schedulePoll: noop, loadModels: noop,
     loadUsageLimits: noop, loadClaudeUsage: noop, loadAntigravityUsage: noop,
     fetch(path, {signal}) {
-      if (path === '/api/sessions') return Promise.resolve(response({sessions: sessionRows}));
+      if ((path === '/api/sessions' || path.startsWith('/api/sessions?'))) return Promise.resolve(response({sessions: sessionRows}));
       return new Promise((resolve, reject) => {
         calls.push({path, signal, reject, respond: (data, status) => resolve(response(data, status))});
       });

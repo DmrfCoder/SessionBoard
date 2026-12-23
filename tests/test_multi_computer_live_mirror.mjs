@@ -75,11 +75,11 @@ test('local computer switching and peer events share one manager stream', async 
   let pendingFetch;
   let fetchCount = 0;
   const manager = createLocalComputerManager({
-    directFetch: async () => { fetchCount++; return pendingFetch?.promise ?? response; },
+    directFetch: async (path) => { if(path.endsWith('/viewer'))return {ok:true}; fetchCount++; return pendingFetch?.promise ?? response; },
     net: {use() {}},
     localTransport: {
       events(path) {
-        assert.equal(path, '/api/events');
+        assert.match(path, /^\/api\/events\?viewer=1&vid=[A-Za-z0-9_-]{8,64}&visible=1$/);
         const source = fakeSource();
         sources.push(source);
         return source;
@@ -201,6 +201,8 @@ test('cloud pool keeps eight warm streams, falls back per device and reconciles 
     endpoint: 'wss://example.test/v1/client',
     keys: {delete: async () => {}},
     win: timers,
+    doc: (t.viewerDoc = {visibilityState:'visible'}),
+    hiddenSseGraceMs: 42,
     net: {use() {}},
     tabRelay: {createManagedRelay: managedRelay},
   });
@@ -251,17 +253,26 @@ test('cloud pool keeps eight warm streams, falls back per device and reconciles 
   failed.emit('message', 'boot.2');
   assert.deepEqual(events.at(-1), {id: failed.id, token: 'boot.2', source: 'sse', connected: true, initial: false});
 
+  t.viewerDoc.visibilityState = 'hidden';
   pool.pauseBackgroundProbes();
+  assert.equal(sources.filter(source=>source.readyState!==2).length,8);
+  const [hiddenHandle,hiddenTimer]=[...timers.timeouts].find(([,timer])=>timer.ms===42);
+  timers.timeouts.delete(hiddenHandle);hiddenTimer.fn();
+  assert.equal(sources.filter(source=>source.readyState!==2).length,1);
+  assert.equal(sources.find(source=>source.id===pool.activeId()).readyState,1);
+  t.viewerDoc.visibilityState = 'visible';
+  const oldSourceCount=sources.length;
   events.length = 0;
   pool.resumeBackgroundProbes();
-  assert.deepEqual(events, sources.map(({id}) => ({id, source: 'resume', connected: true})));
+  assert.equal(sources.length,oldSourceCount+7);
+  assert.equal(events.filter(event=>event.source==='resume').length,8);
   events.length = 0;
   pool.resumeAll();
   assert.equal(events.length, 8);
 
   const cold = records.find(({agentId}) => !connections.has(agentId)).agentId;
   await checkSwitch(pool, cold);
-  assert.equal(sources.length, 9);
+  assert.equal(sources.length, oldSourceCount+8);
   assert.equal(sources.filter(({readyState}) => readyState !== 2).length, 8);
   assert.equal([...connections.values()].filter(({status}) => status.state === 'connected').length, 8);
 
@@ -269,9 +280,9 @@ test('cloud pool keeps eight warm streams, falls back per device and reconciles 
   connections.get(cold).setStatus('waiting');
   assert.equal(activeSource.readyState, 2);
   connections.get(cold).setStatus('connected');
-  assert.equal(sources.length, 10);
+  assert.equal(sources.length, oldSourceCount+9);
   await pool.remove(cold);
-  assert.equal(sources[9].readyState, 2);
+  assert.ok(sources.filter(source=>source.id===cold).every(source=>source.readyState===2));
 
   unsubscribe();
   const dispatched = events.length;
@@ -355,7 +366,7 @@ test('foreground uses the raw peer event while clean round trips retain the list
   emit('first', 'boot.2', 3);
   assert.ok([...timers.timeouts.values()].some(timer => timer.ms === 120));
   emit('second', 'boot.3', 3);
-  const [[backgroundHandle, background]] = [...timers.timeouts].filter(([, timer]) => timer.ms === 150);
+  const [[backgroundHandle, background]] = [...timers.timeouts].filter(([, timer]) => timer.ms === 20);
   timers.timeouts.delete(backgroundHandle);
   background.fn();
   await new Promise(setImmediate);
@@ -498,7 +509,7 @@ test('peer events drive foreground and background completed sections across thre
     requests.push([id, path]);
     const sessionId = path.match(/^\/api\/sessions\/([^/]+)\/read$/)?.[1];
     if (sessionId) data.get(id).find(task => task.session_id === sessionId).unread = false;
-    return {ok: true, status: 200, json: async () => path === '/api/sessions'
+    return {ok: true, status: 200, json: async () => path.startsWith('/api/sessions?')||path === '/api/sessions'
       ? {sessions: data.get(id).map(t => ({...t}))} : {messages: [], revision: 0}};
   };
   const manager = createLocalComputerManager({
@@ -553,8 +564,8 @@ test('peer events drive foreground and background completed sections across thre
     context.syncContentSearch = () => {};
     context.connectEvents();
     await flushEvents();
-    assert.ok(requests.some(([id, path]) => id === 'workmac' && path === '/api/sessions'));
-    assert.ok(requests.some(([id, path]) => id === 'devbox' && path === '/api/sessions'));
+    assert.ok(requests.some(([id, path]) => id === 'workmac' && path.startsWith('/api/sessions')));
+    assert.ok(requests.some(([id, path]) => id === 'devbox' && path.startsWith('/api/sessions')));
     source.emit('peer', JSON.stringify({id: 'workmac', state: 'connected', mirrorLive: true, mirrorRev: 1, eventToken: 'workmac.1'}));
     source.emit('peer', JSON.stringify({id: 'devbox', state: 'connected', mirrorLive: true, mirrorRev: 1, eventToken: 'devbox.1'}));
     const recentIds = () => list.children.filter(n => n.className === 'recent-finished-group')
@@ -590,4 +601,127 @@ test('peer events drive foreground and background completed sections across thre
     timers.timeouts.clear(); timers.intervals.clear();
     assert.equal(source.readyState, 2);
   }
+});
+
+
+test('local viewer visibility, close and listener lifetime are explicit', async () => {
+  const docListeners=new Map(),winListeners=new Map(),calls=[],sources=[];
+  const doc={visibilityState:'visible',addEventListener:(type,fn)=>docListeners.set(type,fn),removeEventListener:type=>docListeners.delete(type)};
+  const win={addEventListener:(type,fn)=>winListeners.set(type,fn),removeEventListener:type=>winListeners.delete(type)};
+  const timers=fakeTimers();
+  const manager=createLocalComputerManager({doc,win,net:{use(){}},
+    directFetch:async(path,opts)=>{calls.push({path,opts});return {ok:true,json:async()=>({peers:[]})}},
+    localTransport:{events:path=>{sources.push(path);return fakeSource()}},
+    setIntervalFn:timers.setInterval,clearIntervalFn:timers.clearInterval});
+  manager.start();await manager.whenReady();
+  const vid=new URL('http://test'+sources[0]).searchParams.get('vid');
+  assert.match(vid,/^[A-Za-z0-9_-]{8,64}$/);
+  doc.visibilityState='hidden';docListeners.get('visibilitychange')();
+  let report=calls.filter(c=>c.path.endsWith('/viewer')).at(-1);
+  assert.deepEqual(JSON.parse(report.opts.body),{viewer_id:vid,visible:false});assert.equal(report.opts.keepalive,true);
+  doc.visibilityState='visible';docListeners.get('visibilitychange')();await new Promise(setImmediate);
+  report=calls.filter(c=>c.path.endsWith('/viewer')).at(-1);
+  assert.equal(JSON.parse(report.opts.body).visible,true);
+  winListeners.get('pagehide')({persisted:false});
+  assert.equal(JSON.parse(calls.filter(c=>c.path.endsWith('/viewer')).at(-1).opts.body).closing,true);
+  manager.dispose();assert.equal(docListeners.size,0);assert.equal(winListeners.size,0);
+});
+
+function backgroundHarness(request) {
+  const timers=fakeTimers();let active='front';
+  const transport={request};
+  const context=vm.createContext({AbortController,
+    document:{visibilityState:'visible',addEventListener(){}},
+    setTimeout:timers.setTimeout.bind(timers),clearTimeout:timers.clearTimeout.bind(timers),
+    Tatai:{computers:{mode:'local',activeId:()=>active,transportFor:()=>transport,isEventsLive:()=>true}},
+    tasks:[],selected:null,serverMessages:[],conversationMessagesPath:(id,n=0,rev,stamp)=>'/api/sessions/'+id+'/messages?since='+n+'&rev='+rev+'&stamp='+stamp+'&pv=2',mergeMessages:(old,data)=>data.unchanged?old:[...old,...data.messages]});
+  vm.runInContext(frontend.legacy('message-cache.js','refresh.js','computer-switch.js'),context);
+  vm.runInContext("var messageCache=createMessageCache(null,120); bgSyncEntries.set('peer',{id:'peer',generation:0,busy:false,again:false,eventTimer:null,pollTimer:null,focus:null});",context);
+  return {context,timers,setActive:id=>active=id};
+}
+
+test('background and foreground share active-list revisions; old peers and missing bases recover',async()=>{
+  const requests=[];let n=0;
+  const {context}=backgroundHarness(async(path)=>{
+    requests.push(path);n++;
+    const data=n===1?{sessions_rev:'r1',include_archived:false,sessions:[{session_id:'a',status:'completed',content_stamp:'c1'}]}
+      :n===2?{delta:true,base_rev:'r1',sessions_rev:'r2',include_archived:false,upserted:[{session_id:'a',status:'completed',content_stamp:'c2'}]}
+      :n===3?{delta:true,base_rev:'invalid',sessions_rev:'r3',upserted:[]}
+      :{sessions_rev:'r3',include_archived:false,sessions:[{session_id:'a',status:'completed',content_stamp:'c3'}]};
+    if(path.includes('/messages'))return {ok:true,json:async()=>({messages:[],revision:1,stamp:'c1'})};
+    return {ok:true,json:async()=>data};
+  });
+  // Disable message work in this list-protocol test.
+  vm.runInContext('messageCache=undefined',context);
+  for(let i=0;i<3;i++)await context.syncBackgroundComputer('peer');
+  assert.deepEqual(requests,['/api/sessions?include_archived=0','/api/sessions?include_archived=0&since_rev=r1',
+    '/api/sessions?include_archived=0&since_rev=r2','/api/sessions?include_archived=0']);
+  assert.equal(vm.runInContext("buildSessionsRequestPath(sessionsSyncState(computerCacheScope('peer')),{wantArchived:false})",context),'/api/sessions?include_archived=0&since_rev=r3');
+  assert.equal(vm.runInContext("computerSnapshots.get('peer').tasks[0].content_stamp",context),'c3');
+  const legacyRequests=[];
+  const legacy=backgroundHarness(async path=>{legacyRequests.push(path);return path.includes('?')
+    ?{ok:false,status:400}:{ok:true,json:async()=>({sessions:[]})}}).context;
+  vm.runInContext('messageCache=undefined',legacy);
+  await legacy.syncBackgroundComputer('peer');await legacy.syncBackgroundComputer('peer');
+  assert.deepEqual(legacyRequests,['/api/sessions?include_archived=0','/api/sessions','/api/sessions']);
+});
+
+test('focus priorities are bounded and in-flight messages survive unrelated changes and switching',async()=>{
+  const pending=deferred(),requests=[];
+  const {context,setActive}=backgroundHarness(async(path,opts)=>{
+    requests.push({path,opts});return pending.promise;
+  });
+  vm.runInContext(`computerSnapshots.set('peer',{selected:'primary',tasks:[
+    {session_id:'primary',status:'completed',content_stamp:'p'},
+    {session_id:'run',status:'running',content_stamp:'r'},
+    {session_id:'unread',status:'completed',unread:true,content_stamp:'u'},
+    {session_id:'needs',status:'completed',needs_input:true,content_stamp:'n'},
+    ...Array.from({length:12},(_,i)=>({session_id:'cold'+i,status:'completed',content_stamp:'c',updated_at:i}))]});
+    var entry=bgSyncEntries.get('peer');warmBackgroundFocus(entry,computerSnapshots.get('peer'));`,context);
+  await new Promise(setImmediate);
+  assert.match(requests[0].path,/primary\/messages/);
+  const ranked=vm.runInContext("backgroundFocusTasks(computerSnapshots.get('peer')).map(t=>t.session_id)",context);
+  assert.equal(ranked.length,10);assert.deepEqual(Array.from(ranked).slice(0,4),['primary','run','unread','needs']);
+  // Unrelated row dirtiness must not discard this primary's response.
+  vm.runInContext("computerSnapshots.get('peer').mirrorDirty=true;computerSnapshots.get('peer').tasks[1].content_stamp='r2';warmBackgroundFocus(entry,computerSnapshots.get('peer'));",context);
+  assert.equal(requests[0].opts.signal.aborted,false);
+  setActive('peer');vm.runInContext("var inflightPrefetches=new Map();function prefetchSessionKey(id){return computerCacheScope('peer')+id};tasksOwnerComputerId='peer';tasks=computerSnapshots.get('peer').tasks;stopBackgroundSync('peer',{preserveSessionId:'primary'});",context);
+  assert.equal(requests[0].opts.signal.aborted,false);
+  const adopted=vm.runInContext("inflightPrefetches.get(prefetchSessionKey('primary'))",context);
+  assert.equal(adopted.stamp,'p');
+  pending.resolve({ok:true,json:async()=>({messages:[{text:'ready'}],revision:1,stamp:'p'})});
+  assert.equal((await adopted.promise).messages[0].text,'ready');
+  await new Promise(setImmediate);
+  assert.equal(vm.runInContext("messageCache.peekFor('peer','primary').messages[0].text",context),'ready');
+  assert.equal(requests.length,1);
+});
+
+
+test('focus skips matching message stamps and fetches only changed rows incrementally',async()=>{
+  const requests=[];
+  const {context}=backgroundHarness(async path=>{requests.push(path);return {ok:true,json:async()=>({start:1,messages:[{text:'new'}],revision:2,stamp:'c2'})}});
+  vm.runInContext(`computerSnapshots.set('peer',{selected:'same',tasks:[
+    {session_id:'same',status:'completed',content_stamp:'c1'},
+    {session_id:'changed',status:'running',content_stamp:'c2'}]});
+    messageCache.saveFor('peer','same',[{text:'old'}],1,'c1');
+    messageCache.saveFor('peer','changed',[{text:'old'}],1,'c1');
+    warmBackgroundFocus(bgSyncEntries.get('peer'),computerSnapshots.get('peer'));`,context);
+  await new Promise(setImmediate);
+  assert.equal(requests.length,1);assert.match(requests[0],/changed\/messages\?since=1&rev=1&stamp=c1&pv=2/);
+  assert.equal(vm.runInContext("messageCache.peekFor('peer','changed').messages.length",context),2);
+});
+
+
+test('own message stamp changes cancel obsolete focus and continue with the newest target',async()=>{
+  const pending=deferred(),requests=[];
+  const {context}=backgroundHarness(async(path,opts)=>{requests.push({path,opts});return requests.length===1?pending.promise:
+    {ok:true,json:async()=>({messages:[{text:'latest'}],revision:2,stamp:'new'})}});
+  vm.runInContext("computerSnapshots.set('peer',{tasks:[{session_id:'a',status:'running',content_stamp:'old'}]});warmBackgroundFocus(bgSyncEntries.get('peer'),computerSnapshots.get('peer'));",context);
+  await new Promise(setImmediate);
+  vm.runInContext("computerSnapshots.set('peer',{tasks:[{session_id:'a',status:'running',content_stamp:'new'}]});warmBackgroundFocus(bgSyncEntries.get('peer'),computerSnapshots.get('peer'));",context);
+  assert.equal(requests[0].opts.signal.aborted,true);
+  pending.resolve({ok:true,json:async()=>({messages:[{text:'obsolete'}],stamp:'old'})});
+  await new Promise(setImmediate);
+  assert.equal(requests.length,2);
+  assert.equal(vm.runInContext("messageCache.peekFor('peer','a').stamp",context),'new');
 });

@@ -763,6 +763,10 @@ class _BoardEventStreams(threading.Condition):
             self.waiting -= 1
 
 
+VIEWER_ID_RE = re.compile(r'[A-Za-z0-9_-]{8,64}')
+VIEWER_HEARTBEAT_TTL = 90.0
+
+
 class Board(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
@@ -911,6 +915,10 @@ class Board(ThreadingHTTPServer):
         self._peer_hub = None
         self._peer_hub_dir = None
         self._peer_hub_options = {}
+        self._local_viewers = {}
+        self._local_viewer_active = False
+        self._viewer_timer = None
+        self._viewer_timer_at = None
         self._feishu_lock = threading.RLock()
         self._feishu_service = None
         self._feishu_runtime_options = {}
@@ -2667,9 +2675,82 @@ class Board(ThreadingHTTPServer):
         if service is not None:
             service.notify_question_answered(session_id)
 
+    def has_configured_peers(self):
+        from tatai.remote.peer_hub import PeerStore
+
+        with self._peer_hub_lock:
+            if self._peer_hub is not None and self._peer_hub_dir == paths.DATA_DIR:
+                return bool(self._peer_hub.list_peers())
+            try:
+                return bool(PeerStore(paths.DATA_DIR).load())
+            except RemoteStorageError:
+                return False
+
+    def _refresh_local_viewers_locked(self):
+        now = time.monotonic()
+        for viewer_id, (_, _, expires) in tuple(self._local_viewers.items()):
+            if expires is not None and expires <= now:
+                self._local_viewers.pop(viewer_id)
+        expires = min((end for _, _, end in self._local_viewers.values() if end is not None), default=None)
+        if expires != self._viewer_timer_at:
+            if self._viewer_timer is not None:
+                self._viewer_timer.cancel()
+                self._viewer_timer = None
+            self._viewer_timer_at = expires
+            if expires is not None:
+                timer = threading.Timer(max(0.0, expires - now), self._expire_local_viewers)
+                timer.daemon = True
+                self._viewer_timer = timer
+                timer.start()
+        count = sum(visible for visible, _, _ in self._local_viewers.values())
+        active = bool(count)
+        if active != self._local_viewer_active:
+            self._local_viewer_active = active
+            if active and (self._peer_hub is not None or self.has_configured_peers()):
+                self.peer_hub().set_viewer_active(True)
+            elif not active and self._peer_hub is not None:
+                self._peer_hub.set_viewer_active(False)
+        return count
+
+    def _expire_local_viewers(self):
+        with self._peer_hub_lock:
+            if self._viewer_timer is threading.current_thread():
+                self._viewer_timer = None
+                self._viewer_timer_at = None
+                self._refresh_local_viewers_locked()
+
+    def register_local_viewer_stream(self, viewer_id, visible=True):
+        stream = object()
+        with self._peer_hub_lock:
+            self._local_viewers[viewer_id] = (visible, stream, None)
+            self._refresh_local_viewers_locked()
+        return stream
+
+    def unregister_local_viewer_stream(self, viewer_id, stream=None):
+        with self._peer_hub_lock:
+            current = self._local_viewers.get(viewer_id)
+            if current is not None and (stream is None or current[1] is stream):
+                del self._local_viewers[viewer_id]
+            self._refresh_local_viewers_locked()
+
+    def update_local_viewer(self, viewer_id, visible, closing=False):
+        with self._peer_hub_lock:
+            _, stream, _ = self._local_viewers.get(viewer_id, (False, None, None))
+            if closing or (not visible and stream is None):
+                self._local_viewers.pop(viewer_id, None)
+            else:
+                expires = time.monotonic() + VIEWER_HEARTBEAT_TTL if stream is None else None
+                self._local_viewers[viewer_id] = (visible, stream, expires)
+            return self._refresh_local_viewers_locked()
+
+    def local_viewer_count(self):
+        with self._peer_hub_lock:
+            return self._refresh_local_viewers_locked()
+
     def set_peer_hub_options(self, **options):
         """Non-persisted runtime overrides for PeerHub (used by tests for loopback relay / TLS CA)."""
-        allowed = {'allow_insecure_loopback', 'ssl_context'}
+        allowed = {'allow_insecure_loopback', 'ssl_context', 'viewer_mirror_grace',
+                   'viewer_disconnect_grace', 'on_demand_idle', 'mirror_baseline_ttl'}
         unknown = set(options) - allowed
         if unknown:
             raise ValueError('unknown peer_hub options: %s' % ', '.join(sorted(unknown)))
@@ -2712,9 +2793,9 @@ class Board(ThreadingHTTPServer):
                 from tatai.remote.peer_hub import PeerHub
                 self._peer_hub = PeerHub(
                     data_dir,
-                    allow_insecure_loopback=bool(self._peer_hub_options.get('allow_insecure_loopback', False)),
-                    ssl_context=self._peer_hub_options.get('ssl_context'),
                     on_peer_change=self.notify_peer_change,
+                    auto_activate=self._local_viewer_active,
+                    **self._peer_hub_options,
                 )
                 self._peer_hub_dir = data_dir
             return self._peer_hub
@@ -2723,6 +2804,12 @@ class Board(ThreadingHTTPServer):
         with self._peer_hub_lock:
             hub = self._peer_hub
             self._peer_hub = None
+            self._local_viewers.clear()
+            self._local_viewer_active = False
+            if self._viewer_timer is not None:
+                self._viewer_timer.cancel()
+                self._viewer_timer = None
+                self._viewer_timer_at = None
         if hub is not None:
             hub.stop()
 

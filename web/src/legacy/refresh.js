@@ -68,16 +68,18 @@ function wantsArchivedSessions(){
 }
 
 function buildSessionsRequestPath(syncState,{wantArchived=false}={}){
-  const isRelayTransport=typeof Tatai!=='undefined'&&Tatai.net?.transport?.name==='relay';
-  if(!syncState.supported&&!isRelayTransport)return '/api/sessions';
+  if(syncState.legacyFullOnly===true)return '/api/sessions';
   const params=['include_archived='+(wantArchived?'1':'0')];
-  if(syncState.supported&&syncState.rev&&syncState.rowsById.size){
+  if(syncState.rev&&syncState.rowsById.size&&(syncState.includeArchived===wantArchived||!wantArchived&&syncState.includeArchived===null)){
     params.push('since_rev='+encodeURIComponent(syncState.rev))
   }
   return '/api/sessions?'+params.join('&')
 }
 
 function applySessionsResponsePayload(syncState,data){
+  if(typeof data?.sessions_rev!=='string'&&typeof data?.include_archived!=='boolean'&&Array.isArray(data?.sessions)){
+    syncState.legacyFullOnly=true
+  }
   if(typeof data?.sessions_rev==='string'&&data.sessions_rev){
     syncState.supported=true
   }else if(typeof data?.include_archived==='boolean'){
@@ -243,7 +245,13 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false,forceIncludeArchived
     const syncState=sessionsSyncState(scopeKey);
     const wantArchived=forceIncludeArchived||wantsArchivedSessions();
     let sessionsPath=buildSessionsRequestPath(syncState,{wantArchived});
-    let data=await fetchBoardJson(sessionsPath,{priority:'high'});
+    let data;
+    try{data=await fetchBoardJson(sessionsPath,{priority:'high'})}
+    catch(error){
+      if((error?.status!==400&&error?.message!=='HTTP 400')||syncState.legacyFullOnly)throw error;
+      syncState.legacyFullOnly=true;
+      data=await fetchBoardJson('/api/sessions',{priority:'high'})
+    }
     if(staleComputer()||paused())return;
     let rawSessions=applySessionsResponsePayload(syncState,data);
     if(rawSessions===null){

@@ -73,6 +73,7 @@ export function createComputerPool({
   win = globalThis,
   relayBase = '',
   initialScopeId = '',
+  hiddenSseGraceMs = 15000,
   primaryConnection,
   primaryTransport,
   tabRelay = null,
@@ -104,6 +105,13 @@ export function createComputerPool({
   let probeTimer = 0;
   let backgroundProbesPaused = false;
   let disposed = false;
+  let hiddenSseTimer = null;
+  let hiddenSsePaused = false;
+  const cancelHiddenSse = () => {
+    if (hiddenSseTimer !== null) (win.clearTimeout || globalThis.clearTimeout).call(win, hiddenSseTimer);
+    hiddenSseTimer = null;
+    if (doc?.visibilityState !== 'hidden') hiddenSsePaused = false;
+  };
   let resolveReady = null;
   const readyPromise = new Promise((resolve) => { resolveReady = resolve; });
   function markReady(id = '') {
@@ -314,6 +322,7 @@ export function createComputerPool({
   }
 
   function ensureEvents(entry) {
+    if (hiddenSsePaused && doc?.visibilityState === 'hidden' && entry.id !== activeId) return;
     if (!entry.started || entry.connection?.status?.state !== 'connected' || entry.eventSource) return;
     const transport = entry.transport;
     if (typeof transport?.events !== 'function' || (transport.canStream && !transport.canStream())) return;
@@ -492,6 +501,14 @@ export function createComputerPool({
 
   function pauseBackgroundProbes() {
     backgroundProbesPaused = true;
+    if (!disposed && doc?.visibilityState === 'hidden' && hiddenSseTimer === null) {
+      hiddenSseTimer = (win.setTimeout || globalThis.setTimeout).call(win, () => {
+        hiddenSseTimer = null;
+        if (disposed || doc?.visibilityState !== 'hidden') return;
+        hiddenSsePaused = true;
+        for (const entry of entries.values()) if (entry.id !== activeId) closeEvents(entry);
+      }, hiddenSseGraceMs);
+    }
     stopProbeTimer();
     for (const entry of entries.values()) abortBackgroundProbe(entry);
   }
@@ -522,6 +539,7 @@ export function createComputerPool({
   }
 
   function resumeBackgroundProbes() {
+    cancelHiddenSse();
     backgroundProbesPaused = false;
     if (doc?.visibilityState !== 'hidden') emitResumeEvents();
     scheduleBackgroundProbes();
@@ -728,7 +746,8 @@ export function createComputerPool({
   }
 
   function resumeAll(options) {
-    emitResumeEvents();
+    cancelHiddenSse();
+    if (doc?.visibilityState !== 'hidden') emitResumeEvents();
     const active = entries.get(activeId);
     for (const entry of entries.values()) {
       if (entry.started && entry !== active) entry.connection.resume(options);
@@ -774,6 +793,7 @@ export function createComputerPool({
 
   function dispose() {
     disposed = true;
+    cancelHiddenSse();
     pauseBackgroundProbes();
     for (const entry of entries.values()) {
       releaseConnection(entry, 'disposed');

@@ -16,6 +16,7 @@ from urllib.parse import parse_qs
 from tatai.core import nodes as cross_nodes, schedule_store, teams
 from tatai.core.board import board_archived
 from tatai.remote.constants import MAX_REQUEST_BODY, REQUEST_HEADERS
+from tatai.core.board import VIEWER_ID_RE
 from tatai.remote.peer_hub import PeerError
 from tatai.remote.routes import safe_path
 from tatai.remote.settings import DEFAULT_RELAY_URL
@@ -165,6 +166,26 @@ class PeerHandlers:
             'default_relay_url': local_info['relayUrl'],
             'ui_preferences': load_ui_preferences(self.server),
         })
+
+    def handle_peers_viewer(self):
+        if not self._require_local_peer_admin():
+            return
+        try:
+            payload = self.read_browser_json(2048)
+        except PermissionError:
+            self.send_json(403, {'error': '来源无效'})
+            return
+        except (OSError, ValueError, TypeError):
+            self.send_json(400, {'error': '请求格式无效'})
+            return
+        data = payload if isinstance(payload, dict) else {}
+        viewer_id, visible, closing = data.get('viewer_id'), data.get('visible'), data.get('closing', False)
+        if (not isinstance(viewer_id, str) or not VIEWER_ID_RE.fullmatch(viewer_id)
+                or not isinstance(visible, bool) or not isinstance(closing, bool)):
+            self.send_json(400, {'error': '查看者参数无效'})
+            return
+        count = self.server.update_local_viewer(viewer_id, visible, closing)
+        self.send_json(200, {'ok': True, 'active_viewers': count})
 
     def handle_peers_bind(self):
         if not self._require_local_peer_admin():

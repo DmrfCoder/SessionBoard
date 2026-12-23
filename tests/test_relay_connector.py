@@ -470,6 +470,8 @@ class LocalService:
 
             def do_GET(self):
                 entry = self._record()
+                if self.path.startswith('/api/sessions?'):
+                    return self._json(200, {'sessions': [], 'sessions_rev': 'fixture1', 'include_archived': False, 'archived_count': 0})
                 if self.path == '/api/summary' and owner.summary is not None:
                     return self._summary(entry)
                 if self.path == '/api/events':
@@ -1330,6 +1332,7 @@ class WhitelistTest(unittest.TestCase):
             ('GET', s + '/worktree/status', (), None, 0, None),
             ('GET', s + '/worktree/diff', ('file',), None, 0, None),
             ('GET', s + '/team', (), None, 0, None),
+            ('GET', s + '/goals', (), None, 0, None),
             ('GET', s + '/messages', ('final_only', 'include_meta', 'pv', 'resolve_alias', 'rev', 'since', 'stamp', 'tail'), None, 0, None),
             ('GET', s + '/archive-binding', (), None, 0, None),
             ('GET', s + '/images/[0-9]+/[0-9]+', (), None, 0, None),
@@ -1376,6 +1379,7 @@ class WhitelistTest(unittest.TestCase):
             ('POST', s + '/title', (), j, k, None),
             ('POST', s + '/topic', (), j, 4 * k, None),
             ('POST', s + '/team', (), j, 256 * k, None),
+            ('POST', s + '/goals', (), j, 256 * k, None),
             ('POST', s + '/uploads', (), 'image', 8 * m, None),
             ('POST', '/api/drafts/' + u + '/uploads', (), 'image', 8 * m, None),
             ('PUT', '/api/permissions', (), j, 16 * k, routes.GLOBAL_SETTINGS),
@@ -1691,7 +1695,11 @@ class ConnectorFlowTest(unittest.TestCase):
             'relay_url': self.h.relay.url,
         }])
         hub = peer_hub.PeerHub(self.h.data_dir, allow_insecure_loopback=True)
+        self.assertTrue(all(worker._sessions_mirror is None for worker in hub._workers.values()))
         self.addCleanup(hub.stop)
+        self.assertEqual(hub.list_peers()[0]['state'], 'idle')
+        self.assertIsNone(hub._workers[agent_id]._sessions_mirror)
+        hub.set_viewer_active(True)
         wait_for(lambda: hub.list_peers()[0]['state'] == 'connected'
                  and hub._workers[agent_id]._sessions_mirror is not None)
 
@@ -1726,7 +1734,8 @@ class ConnectorFlowTest(unittest.TestCase):
         for status in (403, 404):
             self.h.local.summary_status = status
             hub._call_coro(worker._probe_summary_quiet())
-            self.assertEqual([entry['path'] for entry in self.h.local.requests[-2:]], ['/api/summary', '/api/sessions'])
+            self.assertEqual(self.h.local.requests[-2]['path'], '/api/summary')
+            self.assertTrue(self.h.local.requests[-1]['path'].startswith('/api/sessions?include_archived=0'))
 
         self.h.local.summary_status = 200
         hub.proxy_http(agent_id, 'GET', '/api/summary', accept)

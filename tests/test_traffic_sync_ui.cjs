@@ -20,8 +20,8 @@ function fixture({guest = false, computerList = [], transport, listStatus = 200,
   const task = {session_id: 's1', status: 'completed', content_stamp: 'same'};
   let nextTask = task;
   const summary = {total_count: 9, active_running_count: 2, running_count: 3, unread_count: 1, pending_count: 2, attention_count: 2};
-  const response = (path) => ({status: path === '/api/sessions' ? listStatus : 200,
-    ok: path !== '/api/sessions' || listStatus === 200,
+  const response = (path) => ({status: (path === '/api/sessions' || path.startsWith('/api/sessions?')) ? listStatus : 200,
+    ok: !(path === '/api/sessions' || path.startsWith('/api/sessions?')) || listStatus === 200,
     json: async () => path === '/api/summary' ? summary : {sessions: [nextTask]}});
   const events = (path) => {
     assert.equal(path, '/api/events');
@@ -137,7 +137,7 @@ test('hidden tab clears pending full refresh and only revalidates the badge afte
   f.visibility('visible');
   await f.scope.resume();
   await turn();
-  assert.deepEqual(f.requests.slice(2), ['/api/sessions', '/messages', '/followup']);
+  assert.deepEqual(f.requests.slice(2), ['/api/sessions?include_archived=0', '/messages', '/followup']);
   assert.equal(f.hasTimer(60000), true);
 });
 
@@ -164,7 +164,7 @@ test('a list response received after hiding cannot start follow-on detail reques
   f.visibility('hidden');
   resolveList({sessions: [{session_id: 's1', status: 'running', content_stamp: 'new'}]});
   await refresh;
-  assert.deepEqual(f.requests, ['/api/sessions']);
+  assert.deepEqual(f.requests, ['/api/sessions?include_archived=0']);
 });
 
 test('same-sequence SSE recovery inside the grace window never starts fallback polling', async () => {
@@ -186,7 +186,7 @@ test('same-sequence SSE recovery inside the grace window never starts fallback p
 
   stream.message('2');
   await f.advance(120);
-  assert.deepEqual(f.requests, ['/api/sessions']);
+  assert.deepEqual(f.requests, ['/api/sessions?include_archived=0']);
 
   stream.onerror();
   await f.advance(4999);
@@ -195,13 +195,13 @@ test('same-sequence SSE recovery inside the grace window never starts fallback p
   assert.equal(f.scope.liveEvents, false);
   assert.equal(f.hasTimer(3000), true);
   await f.advance(3000);
-  assert.deepEqual(f.requests, ['/api/sessions', '/api/sessions']);
+  assert.deepEqual(f.requests, ['/api/sessions?include_archived=0', '/api/sessions']);
 });
 
 test('idle sessions skip expired detail sync while questions, approvals and messages still react to changes', async () => {
   const f = fixture();
   await f.scope.refreshOnce();
-  assert.deepEqual(f.requests, ['/api/sessions']);
+  assert.deepEqual(f.requests, ['/api/sessions?include_archived=0']);
 
   f.setTask({status: 'running', awaiting: 'question'});
   await f.scope.refreshOnce();
@@ -230,7 +230,7 @@ test('active updates use the manager stream, ignore the initial token, and recov
   assert.equal(f.hasTimer(120), false);
   f.emit('active', {token: 'boot.2', initial: false});
   await f.advance(120);
-  assert.equal(f.requests.filter(path => path === '/api/sessions').length, 1);
+  assert.equal(f.requests.filter(path => (path === '/api/sessions' || path.startsWith('/api/sessions?'))).length, 1);
   f.visibility('hidden');
   f.emit('active', {token: 'boot.3', initial: false});
   await turn();
@@ -241,7 +241,7 @@ test('active updates use the manager stream, ignore the initial token, and recov
   assert.equal(f.hasTimer(60000), false);
   f.emit('active', {source: 'resume'});
   await f.advance(120);
-  assert.equal(f.requests.filter(path => path === '/api/sessions').length, 2);
+  assert.equal(f.requests.filter(path => (path === '/api/sessions' || path.startsWith('/api/sessions?'))).length, 2);
 });
 
 test('background mirrors use a 60s list fallback, pause when hidden, and catch up on visibility', async () => {
@@ -288,14 +288,14 @@ test('a new event during a background list fetch schedules one follow-up, even a
     sharedEvents: true, abortController: false});
   const replies = [];
   f.peerTransport.request = (path) => {
-    assert.equal(path, '/api/sessions');
+    assert.match(path, /^\/api\/sessions(?:\?|$)/);
     return new Promise(resolve => replies.push(resolve));
   };
   f.emit('peer', {source: 'status', live: true});
   f.scope.reconcileBackgroundSync();
   f.emit('peer', {token: 'boot.2'});
   f.emit('peer', {token: 'boot.3'});
-  await f.advance(150);
+  await f.advance(350);
   assert.equal(replies.length, 1);
   f.visibility('hidden');
   f.emit('peer', {token: 'boot.4'});
@@ -303,7 +303,7 @@ test('a new event during a background list fetch schedules one follow-up, even a
   replies[0]({ok: true, json: async () => ({sessions: [{session_id: 'old'}]})});
   await turn();
   assert.equal(f.reports.length, 0);
-  await f.advance(150);
+  await f.advance(350);
   assert.equal(replies.length, 2);
   replies[1]({ok: true, json: async () => ({sessions: [{session_id: 'latest', unread: true}]})});
   await turn();
@@ -356,7 +356,7 @@ test('computer switch renders the historical list before immediately requesting 
     loadModels() {}, loadUsageLimits() {}, loadClaudeUsage() {}, loadAntigravityUsage() {},
   });
   f.scope.handleComputerSwitched({id: 'active'});
-  assert.deepEqual(renderOrder, ['history', '/api/sessions']);
+  assert.deepEqual(renderOrder, ['history', '/api/sessions?include_archived=0']);
   assert.equal(f.scope.selected, 'history');
   assert.equal(dimmed.size, 0);
   await f.scope.refreshBusy;

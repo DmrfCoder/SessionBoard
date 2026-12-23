@@ -407,7 +407,7 @@ test('a turn completing in the open conversation stays unread', async () => {
   const h = createBoardHarness({
     initialTasks: [{session_id: SID_A, provider: 'antigravity', status: 'running', unread: false, content_stamp: '50:running'}],
     fetchHandler: async (url, options = {}) => {
-      if (url === '/api/sessions') {
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) {
         return {ok: true, status: 200, text: async () => JSON.stringify({sessions: [{session_id: SID_A, provider: 'antigravity', status: 'completed', unread: true, content_stamp: '100:completed'}]})};
       }
       if (url.includes(`/api/sessions/${SID_A}/messages`)) {
@@ -439,7 +439,7 @@ test('resuming a hidden tab preserves the newly completed unread session', async
     visibilityState: 'hidden',
     initialTasks: [{session_id: SID_A, provider: 'claude', status: 'running', unread: false, content_stamp: '50:running'}],
     fetchHandler: async (url, options = {}) => {
-      if (url === '/api/sessions') {
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) {
         return {ok: true, status: 200, text: async () => JSON.stringify({sessions: [{session_id: SID_A, provider: 'claude', status: 'completed', unread: true, content_stamp: '100:completed'}]})};
       }
       if (url.includes(`/api/sessions/${SID_A}/messages`)) {
@@ -511,7 +511,7 @@ test('opening a deep link preserves unread when messages arrive before the list'
       if (url.includes(`/api/sessions/${SID_A}/messages`)) {
         return {ok: true, status: 200, text: async () => JSON.stringify({messages: msgs, revision: 5, stamp: '100:completed'})};
       }
-      if (url === '/api/sessions') {
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) {
         return {ok: true, status: 200, text: async () => JSON.stringify({sessions: [{session_id: SID_A, provider: 'codex', status: 'completed', unread: true, content_stamp: '100:completed'}]})};
       }
       if (options.method === 'POST' && url === `/api/sessions/${SID_A}/read`) {
@@ -544,7 +544,7 @@ test('desktop auto-selection on refresh preserves unread', async () => {
     mobile: false,
     initialTasks: [],
     fetchHandler: async (url, options = {}) => {
-      if (url === '/api/sessions') {
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) {
         return {ok: true, status: 200, text: async () => JSON.stringify({sessions: [{session_id: SID_A, provider: 'codex', status: 'completed', unread: true, content_stamp: '100:completed'}]})};
       }
       if (url.includes(`/api/sessions/${SID_A}/messages`)) {
@@ -692,7 +692,7 @@ test('refresh and cached list retain the viewed dot state, then a new reply rest
     initialTasks: [{...server}],
     fetchHandler: async (url) => {
       if (url.endsWith('/viewed')) return new Promise(resolve => { completeView = resolve; });
-      if (url === '/api/sessions') return {ok: true, text: async () => JSON.stringify({sessions: [server]})};
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) return {ok: true, text: async () => JSON.stringify({sessions: [server]})};
       return {ok: true, text: async () => JSON.stringify({messages: [], revision: 1, stamp: server.content_stamp})};
     },
   });
@@ -820,7 +820,7 @@ test('manual markRead is optimistic, deduplicates in-flight calls, prevents refr
       if (options.method === 'POST' && url === `/api/sessions/${SID_B}/read`) {
         return {ok: false, status: 500, text: async () => '{"error":"boom"}'};
       }
-      if (url === '/api/sessions') {
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) {
         return {ok: true, status: 200, text: async () => JSON.stringify({sessions: [{session_id: SID_A, provider: 'codex', status: 'completed', unread: true, content_stamp: '100:completed'}, {session_id: SID_B, provider: 'claude', status: 'completed', unread: true, content_stamp: '200:completed'}]})};
       }
       if (url.includes('/messages')) {

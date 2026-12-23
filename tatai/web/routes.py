@@ -2870,6 +2870,10 @@ def get_peers(self, path, match):
     self.handle_peers_list()
 
 
+def post_peers_viewer(self, path, match):
+    self.handle_peers_viewer()
+
+
 def post_peers_bind(self, path, match):
     self.handle_peers_bind()
 
@@ -3155,6 +3159,7 @@ POST_ROUTES = [
     (lambda path: path == '/api/remote/identity/reset', post_remote_identity_reset),
     (lambda path: path == '/api/remote/reconnect', post_remote_reconnect),
     (lambda path: path == '/api/peers/bind', post_peers_bind),
+    (lambda path: path == '/api/peers/viewer', post_peers_viewer),
     (lambda path: path == '/api/ui-preferences', post_ui_preferences),
     (lambda path: PEER_RENAME_RE.fullmatch(path), post_peer_rename),
     (lambda path: PEER_REMOVE_RE.fullmatch(path), post_peer_remove),

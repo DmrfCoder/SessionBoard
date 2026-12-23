@@ -610,10 +610,8 @@ class FeishuService:
             multi = hub_count > 1
         else:
             try:
-                peer_hub_fn = getattr(self.board, 'peer_hub', None)
-                hub = peer_hub_fn() if callable(peer_hub_fn) else None
-                if hub is not None and len(hub.list_peers()) >= 1:
-                    multi = True
+                has_peers = getattr(self.board, 'has_configured_peers', None)
+                multi = bool(callable(has_peers) and has_peers())
             except Exception:
                 pass
         if not multi:

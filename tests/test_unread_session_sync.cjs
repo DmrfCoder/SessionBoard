@@ -252,7 +252,7 @@ test('an unrelated list event does not requeue an in-flight detail, but a newer 
   f.scope.prefetchConversations = () => {};
   const fetch = f.scope.fetchBoardJson;
   let list;
-  f.scope.fetchBoardJson = (path, opts) => path === '/api/sessions' ? Promise.resolve({sessions: list}) : fetch(path, opts);
+  f.scope.fetchBoardJson = (path, opts) => (path === '/api/sessions' || path.startsWith('/api/sessions?')) ? Promise.resolve({sessions: list}) : fetch(path, opts);
   f.scope.select('a');
   list = f.scope.tasks.map(task => task.session_id === 'b' ? {...task, status: 'running', content_stamp: 'background'} : task);
   await f.scope.refreshOnce();

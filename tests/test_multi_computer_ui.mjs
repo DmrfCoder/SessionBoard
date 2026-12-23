@@ -1019,7 +1019,7 @@ test('five connected computers maintain isolated lists, counters, and incrementa
   scope.messagesBusy = null;
   released();
   await settle();
-  assert.equal(requests.filter(({url}) => url.includes('/messages')).length, 8);
+  assert.equal(requests.filter(({url}) => url.includes('/messages')).length, 40);
   assert.equal(timers.size, 0);
   requests.length = 0;
   for (const id of ids.slice(1)) {
@@ -1031,7 +1031,7 @@ test('five connected computers maintain isolated lists, counters, and incrementa
   }
   assert.equal(timers.size, 4);
   for (const [key, {fn, ms}] of timers) {
-    assert.equal(ms, 150);
+    assert.equal(ms, 20);
     timers.delete(key);
     fn();
   }
@@ -1042,10 +1042,10 @@ test('five connected computers maintain isolated lists, counters, and incrementa
     assert.equal(scope.messageCache.peekFor(id, 'same').messages.at(-1).text, id + ':2');
     assert.equal(scope.messageCache.peekFor(id, 'same').messages.length, 2);
     assert.equal(scope.messageCache.peekFor(id, 'unread').messages.length, 2);
-    assert.equal(scope.messageCache.peekFor(id, 'inactive'), null);
+    assert.equal(scope.messageCache.peekFor(id, 'inactive').stamp, 'v2');
   }
   assert.equal(requests.filter(({url}) => url === '/api/sessions').length, 4);
-  assert.equal(requests.filter(({url}) => url.includes('since=1')).length, 8);
+  assert.equal(requests.filter(({url}) => url.includes('since=1')).length, 40);
   assert.equal(scope.tasks, foregroundTasks);
   assert.equal(scope.serverMessages, visibleMessages);
 
@@ -1109,7 +1109,7 @@ test('in-flight refresh() from Computer A never overwrites Computer B tasks, met
       settings: { isOpen: () => false },
     },
     fetchBoardJson: (url) => {
-      if (url === '/api/sessions') {
+      if (url.startsWith('/api/sessions')) {
         const snapId = activeCompId;
         return new Promise((resolve) => {
           if (snapId === 'comp-a') resolveCompA = resolve;
@@ -1191,7 +1191,7 @@ test('in-flight refresh() from Computer A never overwrites Computer B tasks, met
     ],
   });
   await new Promise((r) => setTimeout(r, 10));
-  assert.deepEqual(scope.tasks.map((t) => t.session_id), ['work-1', 'work-2']);
+  assert.deepEqual(Array.from(scope.tasks, (t) => t.session_id), ['work-1', 'work-2']);
 
   // 4) NOW stale Computer A response arrives late with 3 foreign Claude/eat sessions!
   resolveCompA({
@@ -1205,7 +1205,7 @@ test('in-flight refresh() from Computer A never overwrites Computer B tasks, met
   await new Promise((r) => setTimeout(r, 10));
 
   // Computer B's tasks & metrics MUST remain completely intact!
-  assert.deepEqual(scope.tasks.map((t) => t.session_id), ['work-1', 'work-2'], 'stale Computer A response must NEVER overwrite Computer B tasks');
+  assert.deepEqual(Array.from(scope.tasks, (t) => t.session_id), ['work-1', 'work-2'], 'stale Computer A response must NEVER overwrite Computer B tasks');
   assert.ok(!reported.some((m) => m.id === 'comp-b' && m.total === 3), 'stale Computer A metrics must NEVER overwrite Computer B tab badge');
   scope.stopAllBackgroundSync();
 });

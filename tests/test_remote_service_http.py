@@ -45,6 +45,10 @@ from tatai.web import handler as web_handler
 DEPS = crypto_available() and websockets_available()
 requires_deps = unittest.skipUnless(DEPS, 'cryptography 或 websockets 未安装：跳过中继端到端 HTTP 测试')
 
+def _relay_skip():
+    return 'cryptography 或 websockets 未安装'
+
+
 if DEPS:
     from tatai.remote.constants import ErrorCode
     from tatai.remote.pairing import parse_pairing_link

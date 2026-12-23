@@ -518,7 +518,7 @@ test('sendFollowup uploads up to 4 photos concurrently preserving index order an
         await new Promise((r) => setTimeout(r, 1000));
         return {ok: true, status: 200, text: async () => JSON.stringify({followup: null, outbox: []})};
       }
-      if (url === '/api/sessions') {
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) {
         refreshStarted = true;
         // Slow refresh must NOT block sendFollowup clearing busy=false
         await new Promise((r) => setTimeout(r, 200));
@@ -576,7 +576,7 @@ test('sendDraft uploads photos with bounded concurrency 4 preserving index order
         createdBody = JSON.parse(options.body);
         return {ok: true, status: 200, text: async () => JSON.stringify({threadId: SID_A, pending: false})};
       }
-      if (url === '/api/sessions') {
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) {
         return {ok: true, status: 200, text: async () => JSON.stringify({sessions: [{session_id: SID_A, provider: 'codex', status: 'running', content_stamp: '1:running'}]})};
       }
       return {ok: true, status: 200, text: async () => JSON.stringify({messages: [], revision: 0, stamp: '1:running'})};
@@ -830,7 +830,7 @@ test('refresh starts three concurrent reads for changed and unread completed tas
   const h = createFullBoardFixture({
     initialTasks: [running, unread, {...transitioned, status: 'running', content_stamp: 'a1'}, {...updated, content_stamp: 'd1'}],
     fetchHandler: async (url) => {
-      if (url === '/api/sessions') return boardReply({sessions});
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) return boardReply({sessions});
       const id = url.split('/')[3];
       const requested = sessions.find((entry) => entry.session_id === id);
       if (id !== SID_B) {
@@ -907,7 +907,7 @@ test('Mobile cross-device flow renders pending outbox immediately and bounds the
     mobile: true,
     store: fastStore,
     fetchHandler: async (url) => {
-      if (url === '/api/sessions') {
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) {
         return {ok: true, status: 200, text: async () => JSON.stringify({sessions: tasksPayload})};
       }
       if (url.startsWith(`/api/sessions/${SID_A}/messages`)) {
@@ -1013,7 +1013,7 @@ test('resume() refreshes sessions and open conversation immediately (no 120ms de
     initialTasks: [{session_id: SID_A, provider: 'codex', status: 'completed', content_stamp: '50:completed'}],
     EventSourceCtor: FakeEventSource,
     fetchHandler: async (url) => {
-      if (url === '/api/sessions') return {ok: true, status: 200, text: async () => JSON.stringify({sessions: h.scope.tasks})};
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) return {ok: true, status: 200, text: async () => JSON.stringify({sessions: h.scope.tasks})};
       if (url.includes('/messages')) return {ok: true, status: 200, text: async () => JSON.stringify({messages: [{role: 'user', text: 'hi'}], revision: 1, stamp: '50:completed'})};
       return {ok: true, status: 200, text: async () => JSON.stringify({followup: null, outbox: []})};
     },
@@ -1037,7 +1037,7 @@ test('resume() refreshes sessions and open conversation immediately (no 120ms de
   h.winListeners.pageshow();
   await new Promise((r) => setTimeout(r, 20)); // well under 120ms!
   assert.equal(createdSources.length, 1, 'healthy SSE receiving ping within 20s must not reconnect');
-  assert.equal(h.requests.filter((r) => r.url === '/api/sessions').length, 1, 'resume burst must refresh /api/sessions once immediately');
+  assert.equal(h.requests.filter((r) => (r.url === '/api/sessions' || r.url.startsWith('/api/sessions?'))).length, 1, 'resume burst must refresh /api/sessions once immediately');
   assert.ok(h.requests.some((r) => r.url.startsWith(`/api/sessions/${SID_A}/messages`)), 'resume must immediately refresh open session messages');
   assert.ok(h.requests.some((r) => r.url === `/api/sessions/${SID_A}/followup`), 'resume must immediately refresh open session followup');
 

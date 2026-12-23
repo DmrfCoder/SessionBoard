@@ -10,6 +10,7 @@ const MAX_BG_SYNC_COMPUTERS=8;
 const MAX_COMPUTER_SNAPSHOTS=MAX_BG_SYNC_COMPUTERS+1;
 const BG_POLL_INTERVAL_MS=60000;
 const LOCAL_BG_REQUEST_LIMIT=3;
+const MAX_BG_FOCUS_TASKS=10;
 const MAX_NODE_CACHE_COMPUTERS=8;
 let computerSwitchTimer=0;
 let computerSwitchGen=0;
@@ -223,7 +224,7 @@ function markBackgroundDirty(id){
   if(entry)entry.dirty=true;
 }
 
-function pauseBackgroundSync(entry,{keepList=false}={}){
+function pauseBackgroundSync(entry,{keepList=false,preserveFocus=false}={}){
   clearTimeout(entry.pollTimer);
   clearTimeout(entry.eventTimer);
   entry.pollTimer=entry.eventTimer=null;
@@ -232,13 +233,25 @@ function pauseBackgroundSync(entry,{keepList=false}={}){
   entry.generation++;
   entry.abort?.abort();
   entry.focusTarget=null;
-  entry.focus?.abort?.abort();
+  if(!preserveFocus)entry.focus?.abort?.abort();
 }
 
-function stopBackgroundSync(compId){
+function stopBackgroundSync(compId,{preserveSessionId=null}={}){
   const entry=bgSyncEntries.get(compId);
   if(!entry)return;
-  pauseBackgroundSync(entry,{keepList:compId===currentActiveComputerId()});
+  const focus=entry.focus;
+  const task=computerSnapshots.get(compId)?.tasks?.find(task=>task.session_id===preserveSessionId);
+  const preserveFocus=Boolean(focus?.sessionId===preserveSessionId&&task?.content_stamp===focus.stamp&&focus.promise);
+  if(preserveFocus){
+    focus.handoffEpoch=currentComputerEpoch();
+    if(typeof inflightPrefetches!=='undefined'&&typeof prefetchSessionKey==='function'){
+      const key=prefetchSessionKey(preserveSessionId);
+      const adopted={key,epoch:focus.handoffEpoch,stamp:focus.stamp,controller:focus.abort,foreground:true,promise:focus.promise};
+      inflightPrefetches.set(key,adopted);
+      focus.promise.finally(()=>{if(inflightPrefetches.get(key)===adopted)inflightPrefetches.delete(key)}).catch(()=>{});
+    }
+  }
+  pauseBackgroundSync(entry,{keepList:compId===currentActiveComputerId(),preserveFocus});
   bgSyncEntries.delete(compId);
 }
 
@@ -261,6 +274,7 @@ async function fetchBackgroundJson(transport,path,signal,current,ready=()=>true)
   const request=(async()=>{
     try{
       const response=await transport.request(path,{method:'GET',cache:'no-store',priority:'low',signal});
+      if(response?.status===400&&current())return {backgroundHttpStatus:400};
       if(response?.ok&&current())return await response.json();
       await response?.body?.cancel?.();
       return null;
@@ -275,7 +289,7 @@ async function fetchBackgroundJson(transport,path,signal,current,ready=()=>true)
 }
 
 function focusableBackgroundTasks(snapshot){
-  return snapshot.tasks.filter(task=>task?.session_id&&!task.board_archived&&!task.is_draft_creating&&task.is_repo_integrator!==true);
+  return snapshot.tasks.filter(task=>task?.session_id&&!task.board_archived&&task.is_repo_integrator!==true);
 }
 
 function primaryBackgroundTask(snapshot,ordinary=focusableBackgroundTasks(snapshot)){
@@ -288,20 +302,25 @@ function backgroundFocusTasks(snapshot,previous){
   const primary=primaryBackgroundTask(snapshot,ordinary);
   const previousTasks=new Map((previous?.tasks||[]).map(task=>[task.session_id,task]));
   const activity=task=>Number(task.last_activity_at||task.updated_at||0);
-  const secondary=ordinary.filter(task=>{
-    if(task===primary)return false;
-    if(task.unread)return true;
-    if(task.status!=='completed')return false;
+  const important=task=>{
     const old=previousTasks.get(task.session_id);
-    return (old&&(old.status!=='completed'||old.content_stamp!==task.content_stamp))
-      ||activity(task)>Date.now()/1000-120;
-  }).sort((a,b)=>activity(b)-activity(a))[0];
-  return [primary,secondary].filter(Boolean);
+    return Boolean(['running','launching','starting'].includes(task.status)||task.is_draft_creating||task.team?.status==='running'
+      ||task.needs_approval||task.pending_approvals>0||task.awaiting||task.needs_input||task.status_pending
+      ||task.desktop_awaiting_question||task.team?.status==='paused_checkpoint'||task.team?.status==='failed'
+      ||task.team?.final_gate_state?.status==='fuse_warning'
+      ||task.unread||old&&(old.content_stamp!==task.content_stamp||old.status!==task.status));
+  };
+  const ranked=ordinary.filter(task=>task!==primary).sort((a,b)=>Number(important(b))-Number(important(a))||activity(b)-activity(a));
+  return [primary,...ranked].filter(Boolean).slice(0,MAX_BG_FOCUS_TASKS);
 }
 
 function warmBackgroundFocus(entry,snapshot,previous){
   if(typeof messageCache==='undefined'||typeof conversationMessagesPath!=='function')return;
   entry.focusTarget={snapshot,tasks:backgroundFocusTasks(snapshot,previous)};
+  if(entry.focus?.sessionId){
+    const latest=snapshot.tasks.find(task=>task.session_id===entry.focus.sessionId);
+    if(!latest||latest.content_stamp!==entry.focus.stamp)entry.focus.abort?.abort();
+  }
   drainBackgroundFocus(entry);
 }
 
@@ -311,49 +330,62 @@ function drainBackgroundFocus(entry){
   const transport=Tatai.computers.transportFor(entry.id);
   if(!transport)return;
   const {generation}=entry;
-  const job=entry.focus={abort:typeof AbortController==='function'?new AbortController():null};
-  const current=()=>backgroundRequestCurrent(entry,transport,generation);
-  const foreground=()=>typeof foregroundMessagesBusy==='function'&&foregroundMessagesBusy();
-  void (async()=>{
+  const job=entry.focus={abort:typeof AbortController==='function'?new AbortController():null,sessionId:null,stamp:null,promise:null};
+  const current=()=>!job.abort?.signal.aborted&&(job.handoffEpoch
+    ? !backgroundMirrorsHidden()&&currentActiveComputerId()===entry.id&&currentComputerEpoch()===job.handoffEpoch
+    : backgroundRequestCurrent(entry,transport,generation));
+  const foreground=()=>!job.handoffEpoch&&typeof foregroundMessagesBusy==='function'&&foregroundMessagesBusy();
+  job.promise=(async()=>{
     try{
-      while(current()&&entry.focusTarget){
+      while(current()&&entry.focusTarget&&!job.handoffEpoch){
         const {snapshot:target,tasks:focusTasks}=entry.focusTarget;
         entry.focusTarget=null;
-        const upToDate=()=>current()&&!target.mirrorDirty&&!entry.focusTarget;
         for(const [index,task] of focusTasks.entries()){
+          if(!current()||job.handoffEpoch)break;
           const id=task.session_id;
+          job.sessionId=id;job.stamp=task.content_stamp;
+          const upToDate=()=>{
+            const latest=job.handoffEpoch&&tasksOwnerComputerId===entry.id
+              ?tasks.find(row=>row.session_id===id)
+              :(computerSnapshots.get(entry.id)||target).tasks.find(row=>row.session_id===id);
+            return current()&&latest?.content_stamp===job.stamp;
+          };
           const cached=messageCache.peekFor(entry.id,id)||await messageCache.loadFor(entry.id,id);
-          if(!upToDate())break;
+          if(!upToDate())continue;
           if(task.content_stamp&&cached?.stamp===task.content_stamp)continue;
-          if(index>0&&entry.id!=='local'&&!cached&&!task.unread)continue;
           const old=cached?.messages||[];
           const path=conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp);
           let data;
           while(upToDate()){
             const pending=foreground();
-            if(pending?.then){
-              await waitForMessageSource(pending,job.abort?.signal);
-              continue;
-            }
+            if(pending?.then){await waitForMessageSource(pending,job.abort?.signal);continue}
             if(pending)break;
             let yielded=false;
             data=await fetchBackgroundJson(transport,path,job.abort?.signal,upToDate,()=>{
-              yielded=Boolean(foreground());
-              return !yielded;
+              yielded=Boolean(foreground());return !yielded;
             });
             if(!yielded)break;
           }
           if(!data||(!Array.isArray(data.messages)&&!data.unchanged)||!upToDate())continue;
-          const merged=mergeMessages(old,data);
-          if(merged!==null)messageCache.saveFor(entry.id,id,merged,data.revision,data.stamp??task.content_stamp,
-            {source:index===0?'active':'prefetch'});
+          let merged=mergeMessages(old,data);
+          if(merged===null&&old.length){
+            data=await fetchBackgroundJson(transport,conversationMessagesPath(id,0),job.abort?.signal,upToDate);
+            if(!data||!upToDate())continue;
+            merged=mergeMessages([],data);
+          }
+          if(merged!==null){
+            messageCache.saveFor(entry.id,id,merged,data.revision,data.stamp??task.content_stamp,{source:index===0?'active':'prefetch'});
+            if(job.handoffEpoch)return {...data,unchanged:false,start:undefined,messages:merged};
+          }
         }
       }
-    }finally{
+      return null;
+    }catch{return null}
+    finally{
       if(entry.focus===job)entry.focus=null;
       drainBackgroundFocus(entry);
     }
-  })().catch(()=>{});
+  })();
 }
 
 async function syncBackgroundComputer(compId){
@@ -370,17 +402,32 @@ async function syncBackgroundComputer(compId){
   entry.again=false;
   const controller=entry.abort=typeof AbortController==='function'?new AbortController():null;
   try{
-    const data=await fetchBackgroundJson(transport,'/api/sessions',controller?.signal,current);
-    if(!Array.isArray(data?.sessions)||!current())return;
-    if(typeof syncRunningRecentFinishedFor==='function')syncRunningRecentFinishedFor(compId,data.sessions);
+    const shared=typeof sessionsSyncState==='function'&&typeof buildSessionsRequestPath==='function'
+      &&typeof applySessionsResponsePayload==='function'&&typeof computerCacheScope==='function';
+    const syncState=shared?sessionsSyncState(computerCacheScope(compId)):null;
+    let data=await fetchBackgroundJson(transport,shared?buildSessionsRequestPath(syncState,{wantArchived:false}):'/api/sessions',controller?.signal,current);
+    if(data?.backgroundHttpStatus===400&&shared){
+      syncState.legacyFullOnly=true;
+      data=await fetchBackgroundJson(transport,'/api/sessions',controller?.signal,current);
+    }
+    if(!current())return;
+    let sessions=shared?applySessionsResponsePayload(syncState,data):data?.sessions;
+    if(sessions===null&&shared){
+      syncState.rev='';
+      data=await fetchBackgroundJson(transport,buildSessionsRequestPath(syncState,{wantArchived:false}),controller?.signal,current);
+      if(!current())return;
+      sessions=applySessionsResponsePayload(syncState,data);
+    }
+    if(!Array.isArray(sessions)||!current())return;
+    if(typeof syncRunningRecentFinishedFor==='function')syncRunningRecentFinishedFor(compId,sessions);
     const previous=computerSnapshots.get(compId)||persistedComputerSnapshot(compId);
-    const metrics=summarizeTaskMetrics(data.sessions);
+    const metrics=summarizeTaskMetrics(sessions);
     entry.dirty=entry.again||entry.eventTimer!==null;
     const snapshot={
       ...previous,
-      tasks:data.sessions,
-      installedHosts:data.installed_hosts||null,
-      antigravityStatus:data.antigravity||null,
+      tasks:sessions,
+      installedHosts:data.installed_hosts||previous?.installedHosts||null,
+      antigravityStatus:data.antigravity||previous?.antigravityStatus||null,
       hydratedFromCache:false,
       mirrorSyncedAt:Date.now(),
       mirrorDirty:entry.dirty,
@@ -396,7 +443,7 @@ async function syncBackgroundComputer(compId){
     }
     computers.reportMetrics?.(compId,metrics);
     syncTabBadgeTotal();
-    if(!snapshot.mirrorDirty&&current())warmBackgroundFocus(entry,snapshot,previous);
+    if(current())warmBackgroundFocus(entry,snapshot,previous);
   }catch(e){
     // Keep the known list until the next change or fallback poll.
   }finally{
@@ -436,7 +483,7 @@ function scheduleBackgroundChange(entry,{immediate=false}={}){
   entry.eventTimer=setTimeout(()=>{
     entry.eventTimer=null;
     void syncBackgroundComputer(entry.id);
-  },Tatai.computers.mode==='relay'?350:150);
+  },Tatai.computers.mode==='local'?20:350);
 }
 
 function reconcileBackgroundSync(computers,currentActiveId){
@@ -520,7 +567,9 @@ function handleComputerSwitched(detail){
   const epoch=currentComputerEpoch();
 
   // Foreground requests now own this computer's list and conversation.
-  stopBackgroundSync(nextId);
+  const nextSnapshot=computerSnapshots.get(nextId);
+  const wantedFocus=targetSessionId||primaryBackgroundTask(nextSnapshot||{tasks:[]})?.session_id;
+  stopBackgroundSync(nextId,{preserveSessionId:wantedFocus});
 
   // Cancel all in-flight streams, timers, and transient overlays from the previous computer.
   clearTimeout(pollTimer);pollTimer=null;

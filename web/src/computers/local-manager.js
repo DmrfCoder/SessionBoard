@@ -13,6 +13,8 @@ const PEER_EVENT_FIELDS = [
 
 export function createLocalComputerManager({
   base = '',
+  doc = globalThis.document,
+  win = globalThis,
   directFetch,
   localTransport,
   net,
@@ -22,6 +24,28 @@ export function createLocalComputerManager({
   setIntervalFn = globalThis.setInterval,
   clearIntervalFn = globalThis.clearInterval,
 } = {}) {
+  const viewerId = `v_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 14)}`;
+  const isVisible = () => doc?.visibilityState !== 'hidden';
+  function reportViewer(visible, closing = false) {
+    try {
+      return Promise.resolve(directFetch(boardPath(base, '/api/peers/viewer'), {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({viewer_id: viewerId, visible, ...(closing ? {closing: true} : {})}),
+        keepalive: !visible || closing,
+      })).catch(() => {});
+    } catch { return Promise.resolve(); }
+  }
+  function visibilityChanged() {
+    if (disposed) return;
+    const visible = isVisible();
+    const reported = reportViewer(visible);
+    if (visible && (!eventsLive || remotePeers.some(peer => peer.state !== 'connected' || peer.mirrorLive !== true))) {
+      reported.then(() => { if (!disposed && !peersInFlight) refreshPeers(); });
+    }
+  }
+  function pageHidden(event) {
+    reportViewer(false, !event?.persisted);
+  }
   const peerTransports = new Map();
   const listeners = new Set();
   const switchListeners = new Set();
@@ -435,13 +459,14 @@ export function createLocalComputerManager({
   function schedulePeerPoll() {
     if (pollTimer) clearIntervalFn?.(pollTimer);
     pollTimer = setIntervalFn?.(() => {
+      if (!eventsLive && isVisible()) reportViewer(true);
       if (!peersInFlight) refreshPeers();
     }, eventsLive ? 60000 : 15000);
   }
 
   function startEvents() {
     if (typeof localTransport?.events !== 'function' || (localTransport.canStream && !localTransport.canStream())) return;
-    const source = eventSource = localTransport.events('/api/events');
+    const source = eventSource = localTransport.events(`/api/events?viewer=1&vid=${encodeURIComponent(viewerId)}&visible=${isVisible() ? '1' : '0'}`);
     if (!source) return;
     let lastToken;
     let opened = false;
@@ -523,6 +548,9 @@ export function createLocalComputerManager({
   function start() {
     if (started || disposed) return;
     started = true;
+    doc?.addEventListener?.('visibilitychange', visibilityChanged);
+    win?.addEventListener?.('pagehide', pageHidden);
+    reportViewer(isVisible());
     refreshPeers({restoreSaved: true});
     schedulePeerPoll();
     try { startEvents(); } catch {
@@ -531,6 +559,9 @@ export function createLocalComputerManager({
   }
 
   function dispose() {
+    reportViewer(false, true);
+    doc?.removeEventListener?.('visibilitychange', visibilityChanged);
+    win?.removeEventListener?.('pagehide', pageHidden);
     disposed = true;
     const source = eventSource;
     eventSource = null;
