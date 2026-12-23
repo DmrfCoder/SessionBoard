@@ -692,7 +692,47 @@ class FinalGateTests(unittest.TestCase):
         self.assertFalse(final_gate.is_app_gate_conversation('abc-123'))
         # The board treats the probe as a hidden background job.
         import observed_sessions
+        from tatai.core import goal_ledger, proposal_review
         self.assertTrue(observed_sessions.is_ignored_background_session(title=final_gate.APP_GATE_TITLE))
+        self.assertTrue(observed_sessions.is_ignored_background_session(title=goal_ledger.DISTILL_APP_TITLE))
+        self.assertTrue(observed_sessions.is_ignored_background_session(title=proposal_review._APP_TITLE))
+
+    def test_antigravity_app_probe_normalizes_unfiltered_custom_title(self):
+        import antigravity_sessions
+        import observed_sessions
+        from tatai.hosts.antigravity import app as agy_app
+
+        jobs = []
+        target = dict(final_gate.resolve_gate_target(self.cfg, '/unused'),
+                      host='antigravity', harness='app', model='gemini-4-neon-medium')
+
+        def run_job(spec):
+            jobs.append(dict(spec))
+            return {'ok': True, 'conversation_id': 'norm-123'}
+
+        with patch.object(agy_app, 'run_direct_agentapi_job', side_effect=run_job), \
+                patch.object(agy_app, 'schedule_hide_background_conversation'), \
+                patch.object(antigravity_sessions, 'desktop_summaries',
+                             return_value=({'norm-123': {'idle': True}}, set())), \
+                patch.object(antigravity_sessions, 'find_transcript', return_value='/tmp/t.jsonl'), \
+                patch.object(antigravity_sessions, 'latest_final_answer_step',
+                             return_value=(1, '{"ok": true}')), \
+                patch.object(final_gate, 'APP_GATE_POLL_INTERVAL', 0.01):
+            final_gate.run_readonly_structured_call(
+                target, '', '测试', output_schema={'type': 'object'},
+                app_title='未登记的中文后台任务',
+            )
+            final_gate.run_readonly_structured_call(
+                target, '', '测试', output_schema={'type': 'object'},
+                app_title='tower-goal-distill-probe',
+            )
+
+        self.assertEqual(jobs[0]['title'], final_gate.APP_GATE_TITLE)
+        self.assertTrue(jobs[0]['prompt'].startswith(f'<{final_gate.APP_GATE_TITLE}>'))
+        self.assertTrue(observed_sessions.is_ignored_background_session(title=jobs[0]['title']))
+        self.assertEqual(jobs[1]['title'], 'tower-goal-distill-probe')
+        self.assertTrue(jobs[1]['prompt'].startswith('<tower-goal-distill-probe>'))
+        self.assertTrue(observed_sessions.is_ignored_background_session(title=jobs[1]['title']))
 
     def test_antigravity_app_gate_failures_are_controlled_errors(self):
         import antigravity_sessions
