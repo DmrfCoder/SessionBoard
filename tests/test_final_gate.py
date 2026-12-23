@@ -806,6 +806,38 @@ class FinalGateTests(unittest.TestCase):
                 self.assertEqual(call()['conv'], 'probe-16')
                 self.assertEqual(len(final_gate._app_probe_pool), 2)
 
+    def test_antigravity_probe_reuse_timeout_does_not_create_another_conversation(self):
+        import antigravity_sessions
+        from tatai.hosts.antigravity import app as agy_app
+
+        target = {'host': 'antigravity', 'model': 'gemini'}
+        key = ('session', 1, '/tmp', 'gemini')
+        clock = Mock(monotonic=Mock(return_value=0.0))
+        clock.sleep.side_effect = lambda seconds: setattr(clock.monotonic, 'return_value', seconds)
+
+        with (patch.object(final_gate, 'time', clock),
+              patch.object(final_gate, '_app_probe_pool', final_gate.OrderedDict()),
+              patch.object(agy_app, 'run_direct_agentapi_job',
+                           return_value={'ok': True, 'conversation_id': 'probe'}) as run,
+              patch.object(agy_app, 'schedule_hide_background_conversation'),
+              patch.object(agy_app, 'cancel_antigravity_invocation') as cancel,
+              patch.object(antigravity_sessions, 'desktop_summaries',
+                           return_value=({'probe': {'idle': True}}, set())),
+              patch.object(antigravity_sessions, 'find_transcript', return_value='/tmp/probe.jsonl'),
+              patch.object(antigravity_sessions, 'latest_final_answer_step', return_value=(1, '{"ok": true}'))):
+            self.assertEqual(final_gate._evaluate_via_antigravity_app(
+                target, '/tmp', 'initial', timeout=1, stop_event=None, reuse_key=key,
+            ), {'ok': True})
+            with self.assertRaises(subprocess.TimeoutExpired):
+                final_gate._evaluate_via_antigravity_app(
+                    target, '/tmp', 'follow-up', timeout=1, stop_event=None, reuse_key=key,
+                )
+            self.assertNotIn(key, final_gate._app_probe_pool)
+        self.assertEqual([call.args[0]['kind'] for call in run.call_args_list],
+                         ['new_conversation', 'send_message'])
+        clock.sleep.assert_called_once_with(1.0)
+        cancel.assert_called_once_with('probe')
+
     def test_antigravity_app_gate_failures_are_controlled_errors(self):
         import antigravity_sessions
         from tatai.hosts.antigravity import app as agy_app

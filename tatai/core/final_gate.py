@@ -890,11 +890,11 @@ def _evaluate_via_antigravity_app(
                         answer, step = await_answer(conv, baseline[0])
                         remember(conv, uses + 1, step)
                         return answer
-                except InterruptedError:
+                except (InterruptedError, subprocess.TimeoutExpired):
                     raise
                 except Exception:
-                    # A failed reuse gets one fresh probe with its own polling budget.
-                    deadline = time.monotonic() + timeout
+                    # A failed reuse falls back to a fresh conversation within the same deadline.
+                    pass
 
     result = run_direct_agentapi_job({
         **job, 'job_id': 'final_gate_' + uuid.uuid4().hex[:8],

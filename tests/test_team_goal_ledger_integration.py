@@ -59,11 +59,14 @@ class TeamGoalLedgerIntegrationTests(unittest.TestCase):
         teams.append_ledger_entry(self.sid, 'spec', spec, role_id=self.coord['id'])
         teams.bind_worker_session(self.sid, self.coord['id'], 'old-coordinator', self.coord['host'])
         captured = Mock(return_value=('收到，继续执行。', None))
-        result = team_orchestrator._execute_role_attempt(
-            self.board, self.sid, self.cfg, self.coord, '接续上一位主控',
-            allow_delegation=True, dynamic_controller=True, turn_start_seq=seq,
-            force_rotate_reason='test_rotation', worker_executor=captured, stop_event=threading.Event(),
-        )
+        with patch.object(goal_ledger, 'schedule_distill') as schedule:
+            result = team_orchestrator._execute_role_attempt(
+                self.board, self.sid, self.cfg, self.coord, '接续上一位主控',
+                allow_delegation=True, dynamic_controller=True, turn_start_seq=seq,
+                force_rotate_reason='test_rotation', worker_executor=captured, stop_event=threading.Event(),
+            )
+        schedule.assert_called_once_with(self.sid, team_cfg=self.cfg, cwd=str(self.repo), debounce=0.0)
+        self.assertEqual([row['text'] for row in goal_ledger.get_session_ledger(self.sid)['pending_messages']], pending)
         self.assertTrue(result['reply_meta']['session_rotated'])
         prompt = captured.call_args.args[1]
         order = [prompt.index(fragment) for fragment in [
@@ -119,8 +122,7 @@ class TeamGoalLedgerIntegrationTests(unittest.TestCase):
             )
         self.assertIsNone(self.board.followups[self.sid]['error'])
         self.assertEqual(teams.get_team_session(self.sid)['state']['last_user_prompt'], original)
-        schedule.assert_called_once()
-        self.assertEqual(schedule.call_args.kwargs['cwd'], str(self.repo))
+        schedule.assert_not_called()
         view = goal_ledger.get_session_ledger(self.sid)
         self.assertEqual(view['items'], [])
         message, = view['pending_messages']
@@ -139,9 +141,29 @@ class TeamGoalLedgerIntegrationTests(unittest.TestCase):
             result = team_orchestrator.send_team_mid_turn_followup(self.board, self.sid, spec)
             duplicate = team_orchestrator.send_team_mid_turn_followup(self.board, self.sid, spec)
         self.assertEqual(result, duplicate)
-        schedule.assert_called_once()
+        schedule.assert_not_called()
         message, = goal_ledger.get_session_ledger(self.sid)['pending_messages']
         self.assertEqual((message['request_id'], message['text']), ('during-1', prompt))
+
+    def test_team_messages_schedule_only_at_lazy_thresholds(self):
+        few_messages = ('请保留第一项验证', '请保留第二项验证', '请保留第三项验证')
+        long_message = '请保留完整约束' + '甲' * (1000 - len('请保留完整约束'))
+        for sid, messages in ((self.sid, few_messages), ('long-team-message', (long_message,))):
+            with self.subTest(session=sid), patch.object(goal_ledger, 'schedule_distill') as schedule:
+                for index, message in enumerate(messages):
+                    team_orchestrator._record_team_goal_message(
+                        self.board, sid, message, f'request-{index}', self.cfg, cwd=str(self.repo),
+                    )
+                    if index < len(messages) - 1:
+                        schedule.assert_not_called()
+                schedule.assert_called_once()
+                self.assertEqual(schedule.call_args.args, (sid,))
+                self.assertEqual(schedule.call_args.kwargs['debounce'], 12.0)
+                self.assertEqual(schedule.call_args.kwargs['cwd'], str(self.repo))
+                self.assertEqual(
+                    [row['text'] for row in goal_ledger.get_session_ledger(sid)['pending_messages']],
+                    list(messages),
+                )
 
     def audit(self, draft, *, turn_seq=None, prompt='请核对并完成统一目标卡的全部验收', result_meta=None, **options):
         self.cfg['final_gate']['enabled'] = True
@@ -381,14 +403,24 @@ class TeamGoalLedgerIntegrationTests(unittest.TestCase):
         original = ['请验证所有设备同步', '第二条原话不得截掉' + '甲' * 360, '还要保留已读判断']
         for text in original:
             goal_ledger.record_user_message(self.sid, text)
-        model = self.gate_model(self.passing())
-        with patch.object(goal_ledger, 'catch_up_sync', side_effect=AssertionError('must not hard block')) as catch:
+        with (patch.object(goal_ledger, 'catch_up_sync', side_effect=AssertionError('must not hard block')) as catch,
+              patch.object(goal_ledger, 'schedule_distill') as schedule):
+            model = self.gate_model(self.passing())
+            call_order = Mock()
+            call_order.attach_mock(model, 'review')
+            call_order.attach_mock(schedule, 'schedule')
             audit = self.audit('已完成布局调整，设备同步仍待验证。')
         self.assertEqual(audit['gate_verdict'], 'PASS')
         catch.assert_not_called()
         model.assert_called_once()
-        self.assertEqual([row['text'] for row in goal_ledger.get_session_ledger(self.sid)['pending_messages']], original)
-
+        schedule.assert_called_once_with(self.sid, team_cfg=self.cfg, cwd=str(self.repo), debounce=0.0)
+        self.assertEqual([entry[0] for entry in call_order.mock_calls], ['review', 'schedule'])
+        ledger = goal_ledger.get_session_ledger(self.sid)
+        self.assertEqual([row['text'] for row in ledger['pending_messages']], original)
+        self.assertEqual(ledger['distilled_seq'], 0)
+        index = Path(ledger['raw_index_path']).read_text()
+        for text in original:
+            self.assertIn(text, index)
 
     def test_second_rotation_appends_drift_reminder_and_progress_resets_it(self):
         first = goal_ledger.add_item(self.sid, 'north_star', '所有设备的未读状态一致')

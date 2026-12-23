@@ -450,7 +450,8 @@ def _record_team_goal_message(board, root_sid, text, request_id, cfg, *, turn_en
     )[-2400:]
     goal_ledger.record_user_message(
         root_sid, stripped_prompt, request_id=request_id, source='team',
-        assistant_context=last_coord_excerpt, trigger_distill=True, team_cfg=cfg, cwd=cwd,
+        assistant_context=last_coord_excerpt, trigger_distill='lazy', distill_policy='team',
+        team_cfg=cfg, cwd=cwd,
     )
 
 
@@ -6642,6 +6643,8 @@ def _execute_role_attempt(
     passed_before_rotation = None
     if is_coordinator and session_rotated:
         rotation_baseline = goal_ledger.get_session_ledger(root_sid)
+        if rotation_baseline['pending_messages']:
+            goal_ledger.schedule_distill(root_sid, team_cfg=team_cfg, cwd=cwd, debounce=0.0)
         passed_before_rotation = sum(
             item['kind'] == 'north_star' and item['status'] == 'passed' for item in rotation_baseline['items']
         )
@@ -8879,8 +8882,9 @@ def _audit_closing_reply(
     )
     board.bump_event_seq()
 
+    audit_ledger = goal_ledger.get_session_ledger(root_sid)
     constraints = [
-        item for item in goal_ledger.get_session_ledger(root_sid)['items']
+        item for item in audit_ledger['items']
         if item['kind'] == 'constraint' and item['status'] == 'active'
     ]
     prior_tree = {key: prior_snapshot.get(key) for key in (
@@ -8934,6 +8938,8 @@ def _audit_closing_reply(
     )
     if stop_event is not None and stop_event.is_set():
         raise InterruptedError('协同任务已停止')
+    if audit_ledger['pending_messages']:
+        goal_ledger.schedule_distill(root_sid, team_cfg=team_cfg, cwd=cwd, debounce=0.0)
     audit_meta.update({
         key: gate_diagnostics[key] for key in (
             'duration_ms', 'prompt_chars', 'guidance_chars', 'ledger_chars', 'active_rule_packs',
