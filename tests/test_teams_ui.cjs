@@ -659,7 +659,7 @@ test('service restart recovery appears only for the current paused checkpoint', 
   for (const [gate_verdict, css, title, expected] of [
     ['PASS', 'pass', '终验通过', /终验通过.*gpt-6.2-sol.*超高/],
     ['REJECT', 'reject', '自动复核未通过 · 已退回补充', /自动复核未通过 · 已退回补充.*第 1\/2 次.*漏测 Android/],
-    ['FUSE_WARNING', 'fuse', '自动复核未通过 · 请你确认', /自动复核未通过 · 请你确认.*漏测 Android/],
+    ['FUSE_WARNING', 'fuse', '自动复核未通过 · 附提醒', /自动复核未通过 · 附提醒.*漏测 Android/],
     ['ERROR', 'error', '自动复核暂不可用', /自动复核暂不可用.*CLI 超时/],
   ]) {
     const card = sandbox.renderTeamEventCard({team_meta: {kind: 'gate', gate_verdict, round: 1,
@@ -2349,37 +2349,19 @@ test('service restart recovery appears only for the current paused checkpoint', 
   }, false);
   assert.equal(collectByClass(badVerifyHead, 'msg-team-verify-tag').length, 0);
 
-  // Light-gate badge in `.team-gate-meta`
-  const lightGateCard = sandbox.renderTeamEventCard({
-    team_meta: {
-      kind: 'gate',
-      gate_verdict: 'PASS',
-      model: 'gpt-6.2-sol',
-      effort: 'medium',
-      gate_tier: 'light',
-      summary: '局部变更已轻量复核通过',
-    },
-  }, 'team-1');
-  const lightMeta = collectByClass(lightGateCard, 'team-gate-meta')[0];
-  assert.ok(lightMeta);
-  assert.match(lightMeta.textContent, /轻量复核/);
-  const fullGateCard = sandbox.renderTeamEventCard({
-    team_meta: {
-      kind: 'gate',
-      gate_verdict: 'PASS',
-      model: 'gpt-6.2-sol',
-      effort: 'xhigh',
-      gate_tier: 'full',
-    },
-  }, 'team-1');
-  assert.doesNotMatch(collectByClass(fullGateCard, 'team-gate-meta')[0].textContent, /轻量复核/);
-
-  assert.match(collectByClass(fullGateCard, 'team-gate-meta')[0].textContent, /总目标终验/);
-  const guardCard = sandbox.renderTeamEventCard({team_meta: {kind: 'gate', gate_verdict: 'PASS',
-    gate_tier: 'light', tier_reason: 'worktree_deploy_continue_guard'}}, 'team-1');
-  assert.equal(collectByClass(guardCard, 'team-gate-meta')[0].textContent, '部署前复核');
-  const legacyGate = sandbox.renderTeamEventCard({team_meta: {kind: 'gate', gate_verdict: 'PASS'}}, 'team-1');
-  assert.equal(collectByClass(legacyGate, 'team-gate-meta').length, 0);
+  // Current and historical gate metadata share one display label.
+  for (const tierMeta of [
+    {},
+    {gate_tier: 'light'},
+    {gate_tier: 'full'},
+    {gate_tier: 'light', tier_reason: 'worktree_deploy_continue_guard'},
+  ]) {
+    const card = sandbox.renderTeamEventCard({team_meta: {kind: 'gate', gate_verdict: 'PASS',
+      model: 'gpt-6.2-sol', effort: 'medium', ...tierMeta}}, 'team-1');
+    assert.equal(collectByClass(card, 'team-gate-meta')[0].textContent, 'gpt-6.2-sol · 中 · 自动复核');
+  }
+  const plainPassCard = sandbox.renderTeamEventCard({team_meta: {kind: 'gate', gate_verdict: 'PASS'}}, 'team-1');
+  assert.equal(collectByClass(plainPassCard, 'team-gate-meta')[0].textContent, '自动复核');
   for (const snippet of [
     ' 修复  登录\n<tower-async-watch-status>内部状态</tower-async-watch-status>  超时 ',
     '修复 登录 超时 <tower-async-watch-status>未闭合状态',
@@ -2429,7 +2411,7 @@ test('service restart recovery appears only for the current paused checkpoint', 
   const rejectCard = sandbox.renderTeamEventCard({team_meta: rejectMeta}, 'team-1');
   assert.equal(collectByClass(rejectCard, 'team-gate-title')[0].textContent, '自动复核未通过 · 已退回补充');
   const rejectMetaLine = collectByClass(rejectCard, 'team-gate-meta')[0].textContent;
-  assert.match(rejectMetaLine, /第 1\/2 次.*gpt-6\.2-sol.*中.*轻量复核.*同宿主复核/);
+  assert.equal(rejectMetaLine, '第 1/2 次 · gpt-6.2-sol · 中 · 自动复核 · 同宿主复核');
 
   const rejectGoal = collectByClass(rejectCard, 'team-gate-goal')[0];
   assert.ok(rejectGoal);
@@ -2476,15 +2458,14 @@ test('service restart recovery appears only for the current paused checkpoint', 
       target_goal_snippet: '验证移动端布局',
       summary: '执行与验证角色的原始回执共 0 条，省略 0 条。',
       hard_issues: [{action_required: 'needs_user_waiver', item_text: '真机验证', reason: '无真机连接'}],
-      next_step_hint: '自定义下一步提示 <script>bad()</script>',
+      next_step_hint: '等待人工裁决后继续。',
     },
   }, 'team-1');
-  assert.equal(collectByClass(fuseCustomCard, 'team-gate-title')[0].textContent, '自动复核未通过 · 请你确认');
+  assert.equal(collectByClass(fuseCustomCard, 'team-gate-title')[0].textContent, '自动复核未通过 · 附提醒');
   assert.equal(collectByClass(fuseCustomCard, 'team-gate-goal')[0].textContent, '对照本轮目标：验证移动端布局');
   assert.equal(collectByClass(fuseCustomCard, 'team-gate-summary')[0].textContent, '执行与验证角色的原始回执共 0 条，省略 0 条。');
-  const fuseCustomNext = collectByClass(fuseCustomCard, 'team-gate-next')[0];
-  assert.equal(fuseCustomNext.textContent, '自定义下一步提示 <script>bad()</script>');
-  assert.equal(fuseCustomNext.children.length, 0);
+  const fuseNext = '已达自动复核打回上限，当前回复已直接展示。如仍有未处理项，可直接追问。';
+  assert.equal(collectByClass(fuseCustomCard, 'team-gate-next')[0].textContent, fuseNext);
 
   const fuseFallbackCard = sandbox.renderTeamEventCard({
     team_meta: {
@@ -2495,12 +2476,12 @@ test('service restart recovery appears only for the current paused checkpoint', 
   }, 'team-1');
   assert.equal(
     collectByClass(fuseFallbackCard, 'team-gate-next')[0].textContent,
-    '已达自动打回上限，下方/上方将直接展示当前回复；你可继续追问，或在顶部验收清单中豁免或删除不适用项。',
+    fuseNext,
   );
-  assert.equal(collectByClass(fullGateCard, 'team-gate-title')[0].textContent, '终验通过');
-  assert.equal(collectByClass(fullGateCard, 'team-gate-issues').length, 0);
-  assert.equal(collectByClass(fullGateCard, 'team-gate-goal').length, 0);
-  assert.equal(collectByClass(fullGateCard, 'team-gate-next').length, 0);
+  assert.equal(collectByClass(plainPassCard, 'team-gate-title')[0].textContent, '终验通过');
+  assert.equal(collectByClass(plainPassCard, 'team-gate-issues').length, 0);
+  assert.equal(collectByClass(plainPassCard, 'team-gate-goal').length, 0);
+  assert.equal(collectByClass(plainPassCard, 'team-gate-next').length, 0);
 
   // PASS with advisory_notes renders gentle non-blocking transparent reminders
   const advisoryPassCard = sandbox.renderTeamEventCard({

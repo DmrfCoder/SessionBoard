@@ -496,7 +496,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
                 distiller=lambda _: {'north_stars': [], 'constraints': [], 'subtasks': []},
             )),
             patch.object(final_gate, 'evaluate', return_value={
-                'verdict': 'PASS', 'summary': '测试替身裁决', 'hard_issues': [], 'item_updates': [],
+                'verdict': 'PASS', 'summary': '测试替身裁决', 'hard_issues': [], 'advisory_notes': [],
             }),
             patch.object(paths, 'DATA_DIR', self.data),
             patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
@@ -2093,10 +2093,11 @@ class MultiAgentTeamsTests(unittest.TestCase):
             (1, ['REJECT', 'PASS'], ['REJECT', 'PASS'], True),
             (0, ['REJECT'], ['FUSE_WARNING'], True),
             (1, ['REJECT', 'REJECT'], ['REJECT', 'FUSE_WARNING'], True),
-            (2, ['REJECT', 'REJECT', 'REJECT'], ['REJECT', 'REJECT', 'FUSE_WARNING'], True),
-            # A second rejection with no new receipt triggers the stagnation guard.
+            (2, ['REJECT', 'REJECT'], ['REJECT', 'FUSE_WARNING'], True),
+            # A second rejection still surfaces the draft when no new receipt was produced.
             (2, ['REJECT', 'REJECT'], ['REJECT', 'FUSE_WARNING'], False),
-            (0, ['ERROR'], ['FUSE_WARNING'], False),
+            (0, ['ERROR'], ['ERROR'], False),
+            (2, ['PASS_WITH_ADVISORY'], ['PASS'], False),
         )):
             with self.subTest(expected=expected):
                 sid = f'gate-{index}'
@@ -2120,7 +2121,8 @@ class MultiAgentTeamsTests(unittest.TestCase):
                         self.assertIn('证据不足', instruction)
                         self.assertIn('fallback="cli"', prompt)
                         return ('主控安排补测<tower-delegate to="ops">补跑全链路</tower-delegate>', None)
-                    return (f'结单草稿 {len(calls)}：端到端 28 秒', None)
+                    disclosure = '。移动端验收需要正式签名包，仍待验证' if verdicts == ['PASS_WITH_ADVISORY'] else ''
+                    return (f'结单草稿 {len(calls)}：端到端 28 秒{disclosure}', None)
 
                 def audit(target, cwd, **kwargs):
                     pub = teams.public_session_info(sid)
@@ -2131,26 +2133,26 @@ class MultiAgentTeamsTests(unittest.TestCase):
                     transcript = team_orchestrator.read_team_transcript(self.board, sid)
                     self.assertFalse(any('结单草稿' in msg['text'] for msg in transcript['messages']))
                     self.assertIn('端到端耗时 28 秒', kwargs['receipts'][-1]['reply'])
-                    if issued:
-                        self.assertEqual(kwargs['items'][0]['status'], 'failed')
-                        self.assertEqual(len(kwargs['receipts']), len(issued) + 1 if do_repair else 1)
+                    self.assertEqual(kwargs['items'], [])
+                    self.assertEqual(len(kwargs['receipts']), len(issued) + 1 if do_repair else 1)
                     issued.append(kwargs['draft'])
                     verdict = verdicts[len(issued) - 1]
                     if verdict == 'ERROR':
                         return {'verdict': 'ERROR', 'error': '测试超时'}
-                    key = kwargs['items'][0]['item_key']
+                    notes = [{
+                        'category': 'unmet_criterion', 'item_key': '', 'reason': '移动端验收需要正式签名包',
+                        'action_required': 'needs_user_waiver',
+                    }] if verdict == 'PASS_WITH_ADVISORY' else []
                     reject = verdict == 'REJECT'
-                    return {
-                        'verdict': verdict, 'summary': '证据不足' if reject else '回执已核对',
+                    return final_gate._normalize_result({
+                        'verdict': 'REJECT' if reject else 'PASS',
+                        'summary': '证据不足' if reject else '回执已核对',
                         'hard_issues': [{
-                            'category': 'unmet_criterion', 'item_key': key, 'reason': '证据不足',
+                            'category': 'unmet_criterion', 'item_key': '', 'reason': '证据不足',
                             'action_required': 'needs_execution',
                         }] if reject else [],
-                        'item_updates': [{
-                            'item_key': key, 'status': 'failed' if reject else 'passed',
-                            'evidence': '需要补测' if reject else f"回执 #{kwargs['receipts'][-1]['seq']} 实测 28 秒",
-                        }],
-                    }
+                        'advisory_notes': notes,
+                    })
 
                 with patch.object(final_gate, 'evaluate', side_effect=audit):
                     team_orchestrator.start_team_turn(
@@ -2159,13 +2161,14 @@ class MultiAgentTeamsTests(unittest.TestCase):
                     self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
                 pub = teams.public_session_info(sid)
                 fused = expected[-1] == 'FUSE_WARNING'
-                self.assertEqual(pub['status'], 'paused_checkpoint' if fused else 'idle', pub['last_error'])
+                self.assertEqual(pub['status'], 'idle', pub['last_error'])
+                self.assertIsNone(pub['last_error'])
+                self.assertFalse(pub['checkpoint'])
                 if fused:
-                    self.assertEqual(pub['checkpoint']['kind'], 'goal_verification_blocked')
+                    self.assertEqual(pub['last_turn_outcome'], 'fuse_warning')
                 self.assertIsNone(pub['phase_label'])
                 self.assertEqual(pub['final_gate_state']['gate_verdict'], expected[-1])
-                check_status = 'pending' if verdicts[-1] == 'ERROR' else 'failed' if fused else 'passed'
-                self.assertEqual(pub['acceptance_items'][0]['status'], check_status)
+                self.assertEqual(pub['acceptance_items'][0]['status'], 'pending')
                 messages = team_orchestrator.read_team_transcript(self.board, sid)['messages']
                 gates = [m['team_meta'] for m in messages if m.get('team_meta', {}).get('kind') == 'gate']
                 drafts = [m['text'] for m in messages if '结单草稿' in m['text']]
@@ -2173,10 +2176,13 @@ class MultiAgentTeamsTests(unittest.TestCase):
                 rejections = expected.count('REJECT')
                 self.assertEqual(pub['budget_hop_count'], rejections * (2 if do_repair else 1))
                 self.assertEqual([gate['round'] for gate in gates], list(range(1, len(expected) + 1)))
-                self.assertTrue(all(gate['max_rejections'] == limit for gate in gates))
-                self.assertEqual(drafts, [] if fused else issued[-1:])
+                self.assertTrue(all(gate['max_rejections'] == min(1, limit) for gate in gates))
+                self.assertEqual(drafts, issued[-1:])
                 if verdicts[-1] == 'ERROR':
-                    self.assertIn('测试超时', gates[-1]['hard_issues'][0]['reason'])
+                    self.assertEqual(gates[-1]['error'], '测试超时')
+                if verdicts[-1] == 'PASS_WITH_ADVISORY':
+                    self.assertTrue(gates[-1]['advisory_only'])
+                    self.assertIn('仍待验证', drafts[0])
 
     def test_fact_only_turn_does_not_retry_existing_acceptance_checks(self):
         sid = 'gate-fact-only'
@@ -2254,7 +2260,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
 
                 def audit(*args, **kwargs):
                     samples.append(visible_replies())
-                    return {'verdict': 'PASS', 'summary': '已核对', 'hard_issues': [], 'item_updates': []}
+                    return {'verdict': 'PASS', 'summary': '已核对', 'hard_issues': [], 'advisory_notes': []}
 
                 with patch.object(team_orchestrator, 'read_raw_host_transcript', side_effect=read_raw), \
                      patch.object(team_orchestrator, '_launch_or_resume_antigravity_worker', return_value=(sid, 0, 'app')), \
@@ -2423,28 +2429,32 @@ class MultiAgentTeamsTests(unittest.TestCase):
             self.assertGreaterEqual(duration, 0)
             self.assertEqual(reply['team_meta']['turn_metrics']['duration_ms'], duration)
 
-    def test_closing_turn_recovers_recent_receipts_from_direct_roles_since_pass(self):
-        def worker(role, prompt, instruction):
-            if role['id'] != 'lead':
-                return (f"{role['id']} 原始回执：{instruction}", None)
-            return ('已整理验证回执，待核销总目标。', None)
-
-        for count in (2, 7):
-            with self.subTest(count=count):
+    def test_closing_turn_recovers_direct_role_receipts_since_pass_or_acceptance(self):
+        for count, cutoff in ((2, 'PASS'), (7, 'ACCEPTED')):
+            with self.subTest(count=count, cutoff=cutoff):
                 sid = f'gate-earlier-receipts-{count}'
                 self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity',
                                             'cwd': str(self.workspace), 'status': 'completed'}
                 teams.enable_team_session(sid, teams.daily_dev_preset())
-                teams.append_ledger_entry(sid, 'role_reply', '以前项目的回执', role_id='ops')
-                teams.append_ledger_entry(sid, 'gate', '此前通过', meta={'gate_verdict': 'PASS'})
+                teams.append_ledger_entry(sid, 'user', '执行并验收全部回测')
+                teams.append_ledger_entry(sid, 'role_reply', '以前的回执', role_id='ops')
+                teams.append_ledger_entry(sid, 'gate', '此前核对结束', meta={'gate_verdict': cutoff})
                 teams.append_ledger_entry(sid, 'role_reply', '这是主控说明', role_id='lead')
-                teams.upsert_acceptance_items(sid, ['必须完成交互和全链路验证'])
+                produced = []
+
+                def worker(role, prompt, instruction):
+                    if role['id'] == 'lead':
+                        return ('已整理验证回执，待核销总目标。', None)
+                    reply = f"{role['id']} 原始回执：第 {len(produced)} 组"
+                    produced.append((role['id'], reply))
+                    return (reply, None)
+
                 with patch.object(final_gate, 'evaluate', return_value={
-                    'verdict': 'PASS', 'summary': '回执已审查', 'hard_issues': [], 'item_updates': [],
+                    'verdict': 'PASS', 'summary': '回执已审查', 'hard_issues': [], 'advisory_notes': [],
                 }) as evaluate:
                     for n in range(count):
                         mention = 'ops' if n % 2 else 'qa'
-                        team_orchestrator.start_team_turn(self.board, sid, prompt=f'@{mention} 执行第 {n} 组', worker_executor=worker)
+                        team_orchestrator.start_team_turn(self.board, sid, prompt=f'@{mention} 继续', worker_executor=worker)
                         self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
                     team_orchestrator.start_team_turn(
                         self.board, sid, prompt='@lead 回测过没？',
@@ -2455,13 +2465,11 @@ class MultiAgentTeamsTests(unittest.TestCase):
                     team_orchestrator.start_team_turn(self.board, sid, prompt='请按已有回执结单', worker_executor=worker)
                     self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
                     evaluate.assert_called_once()
-                    self.assertEqual(evaluate.call_args.args[0]['gate_tier'], 'full')
+                    self.assertEqual(evaluate.call_args.args[0]['gate_tier'], 'light')
                     receipts = evaluate.call_args.kwargs['receipts']
-                expected = [
-                    ('ops' if n % 2 else 'qa', f'执行第 {n} 组') for n in range(max(0, count - 6), count)
-                ]
-                self.assertEqual([(row['role'], row['reply']) for row in receipts],
-                                 [(role, f'{role} 原始回执：{work}') for role, work in expected])
+                self.assertEqual([role for role, _ in produced], ['ops' if n % 2 else 'qa' for n in range(count)])
+                self.assertEqual([(row['role'], row['reply']) for row in receipts], produced)
+                self.assertEqual({row['phase'] for row in receipts}, {'prior_turn'})
 
     def test_interrupt_clears_stale_gate_without_an_active_run(self):
         sid = 'gate-stale-interrupt'

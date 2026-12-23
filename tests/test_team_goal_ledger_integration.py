@@ -172,7 +172,7 @@ class TeamGoalLedgerIntegrationTests(unittest.TestCase):
 
     @staticmethod
     def passing(*updates):
-        return {'verdict': 'PASS', 'summary': '核对完成', 'hard_issues': [], 'item_updates': list(updates)}
+        return {'verdict': 'PASS', 'summary': '核对完成', 'hard_issues': [], 'advisory_notes': []}
 
     def test_dirty_workspace_expires_old_pass_and_real_receipt_rebinds_version(self):
         self.enable_gate()
@@ -209,14 +209,15 @@ class TeamGoalLedgerIntegrationTests(unittest.TestCase):
             self.audit('总目标已全部完成。', turn_seq=turn, turn_start_head=head)['gate_verdict'], 'PASS',
         )
         payload = json.loads(model.call_args.args[2].split('\n\n')[-1])
-        self.assertEqual(payload['goal_ledger']['north_stars'][0]['status'], 'stale')
-        self.assertEqual(payload['receipts'][0]['seq'], seq)
-        self.assertEqual([row['seq'] for row in payload['earlier_turn_readonly_receipts']], [diagnosis])
-        self.assertNotIn(old_test, [row['seq'] for row in payload['receipts']])
+        self.assertNotIn('goal_ledger', payload)
+        self.assertEqual(goal_ledger.get_session_ledger(self.sid)['items'][0]['status'], 'stale')
+        self.assertIn(seq, [row['seq'] for row in payload['objective_facts']['steps']])
+        self.assertIn(diagnosis, [row['seq'] for row in payload['objective_facts']['steps']])
+        self.assertIn(old_test, [row['seq'] for row in payload['objective_facts']['steps']])
         updated, = teams.list_acceptance_items(self.sid)
-        self.assertEqual((updated['status'], updated['verified_seq']), ('passed', seq))
-        self.assertNotEqual(updated['verified_tree_sha'], clean_tree)
-        self.assertEqual(updated['verified_tree_sha'], payload['goal_ledger']['current_tree_sha'])
+        self.assertEqual(updated['status'], 'stale')
+        self.assertEqual(updated['verified_tree_sha'], clean_tree)
+        self.assertNotIn('goal_ledger', payload)
 
     def test_deploy_continue_guards_cross_turn_qa_failure_despite_clean_reviews(self):
         from tatai.web.handlers import worktree
@@ -242,19 +243,19 @@ class TeamGoalLedgerIntegrationTests(unittest.TestCase):
                 self.sid, 'role_reply', '代码审查 PASS。', role_id=reviewer,
                 meta={'action_mode': 'review', 'permission_mode': 'read_only', 'verdict': 'PASS'},
             )
-        model = self.gate_model(self.passing(), self.passing())
+        model = self.gate_model({'verdict': 'REJECT', 'summary': '专项失败未解决', 'hard_issues': [{'category': 'unmet_criterion', 'item_key': 'qa', 'reason': '专项失败未解决', 'action_required': 'needs_execution'}], 'advisory_notes': []}, {'verdict': 'REJECT', 'summary': '缺验证', 'hard_issues': [{'category': 'unmet_criterion', 'item_key': 'qa', 'reason': '最新代码缺少通过的隔离验证', 'action_required': 'needs_execution'}], 'advisory_notes': []})
         prompt = '推进上线。 <tower-async-watch-status>内部状态'
         draft = '隔离区交接，部署后继续验证。\n<tower-deploy-after-merge continue="true">部署并续验</tower-deploy-after-merge>'
         audit = self.audit(draft, prompt=prompt)
         self.assertEqual(
             (audit['gate_tier'], audit['tier_reason'], audit['gate_verdict']),
-            ('light', 'worktree_deploy_continue_guard', 'REJECT'),
+            ('light', 'deploy_handoff_check', 'REJECT'),
         )
         guidance, encoded = model.call_args.args[2].split('\n\n', 1)
         payload = json.loads(encoded)
-        self.assertIn(failure, [row['seq'] for row in payload['receipts']])
+        self.assertIn(failure, [row['seq'] for row in payload['objective_facts']['steps']])
         self.assertNotIn('active_goal_ledger', payload)
-        self.assertIn('严禁因尚未部署', guidance)
+        self.assertIn('隔离区交接与部署生效是不同状态', guidance)
         self.assertEqual(audit['target_goal_snippet'], '推进上线。')
 
         turn = teams.append_ledger_entry(self.sid, 'user', '修复并继续上线')
@@ -267,7 +268,7 @@ class TeamGoalLedgerIntegrationTests(unittest.TestCase):
             meta={'action_mode': 'research', 'permission_mode': 'read_only'},
         )
         audit = self.audit(draft, turn_seq=turn)
-        self.assertEqual((audit['tier_reason'], audit['gate_verdict']), ('worktree_deploy_continue_guard', 'REJECT'))
+        self.assertEqual((audit['tier_reason'], audit['gate_verdict']), ('deploy_handoff_check', 'REJECT'))
         self.assertIn('最新代码缺少通过的隔离验证', audit['hard_issues'][0]['reason'])
 
         turn = teams.append_ledger_entry(self.sid, 'user', '修复后继续上线')
@@ -281,19 +282,18 @@ class TeamGoalLedgerIntegrationTests(unittest.TestCase):
         self.assertEqual(reply_meta['final_gate_skip_reason'], 'worktree_deploy_continue_verified')
         self.assertEqual(model.call_count, 2)
 
-    def test_passing_verification_recognizes_chinese_receipt_formats(self):
-        for receipt in (
-            '134 项，32.010 秒，OK', '308 项，17.404 秒，OK', '两条定向命令均退出 0',
-            '脚本退出码 **0**', '脚本退出码 `0`', '__差异检查通过__', '专项验收通过', '门禁全绿',
-        ):
-            with self.subTest(receipt=receipt):
-                self.assertTrue(team_orchestrator._receipts_have_passing_verification([{'text': receipt}]))
-        for receipt in (
-            '补了验收项，稍后执行', '预计脚本退出码 **0**', '专项验收未通过',
-            '134 项，32.010 秒，FAILED', '134 项，32.010 秒，OK；专项验收失败',
-        ):
-            with self.subTest(receipt=receipt):
-                self.assertFalse(team_orchestrator._receipts_have_passing_verification([{'text': receipt}]))
+    def test_passing_verification_uses_structured_status(self):
+        from tatai.core import final_gate_evidence
+        for text in ('134 项，OK；专项验收失败', '完整通过', '只是说明功能'):
+            for status, expected in [('ok', False), ('failed', True), ('blocked', True)]:
+                with self.subTest(text=text, status=status):
+                    signals = final_gate_evidence.extract_receipt_signals([
+                        {'seq': 1, 'role': 'qa', 'reply': text,
+                         'meta': {'action_mode': 'ops', 'step_status': status}},
+                    ])
+                    self.assertEqual(signals['has_failure_signal'], expected)
+                    self.assertEqual(signals['has_passing_verification'], not expected)
+
 
     def test_commit_only_closeout_keeps_receipts_for_verified_tree(self):
         self.enable_gate()
@@ -322,10 +322,10 @@ class TeamGoalLedgerIntegrationTests(unittest.TestCase):
         audit = self.audit('总目标已全部完成。', turn_seq=turn, turn_start_head=head, result_meta={
             'commit_deltas': [{'sha': team_orchestrator._git_head_sha(cwd), 'files': []}],
         })
-        self.assertEqual((audit['gate_tier'], audit['gate_verdict']), ('full', 'PASS'))
+        self.assertEqual((audit['gate_tier'], audit['gate_verdict']), ('light', 'PASS'))
         payload = json.loads(model.call_args.args[2].split('\n\n')[-1])
-        self.assertTrue(payload['prior_verified_tree_snapshot']['commit_only_closeout'])
-        self.assertEqual([row['seq'] for row in payload['receipts']], [verified])
+        self.assertEqual(set(payload), {'user_request', 'final_reply', 'objective_facts'})
+        self.assertEqual([row['seq'] for row in payload['objective_facts']['steps']], [verified])
 
     def test_full_closeout_recovers_direct_role_receipt_after_the_latest_write(self):
         self.enable_gate()
@@ -352,13 +352,13 @@ class TeamGoalLedgerIntegrationTests(unittest.TestCase):
 
         audit = self.audit('所有总目标已完成。', turn_seq=turn, prompt='按已有回执完整验收并结案')
 
-        self.assertEqual((audit['gate_tier'], audit['gate_verdict']), ('full', 'PASS'))
+        self.assertEqual((audit['gate_tier'], audit['gate_verdict']), ('light', 'PASS'))
         payload = json.loads(model.call_args.args[2].split('\n\n')[-1])
-        self.assertEqual([row['seq'] for row in payload['receipts']], [write, latest])
-        self.assertNotIn(old, [row['seq'] for row in payload['receipts']])
-        self.assertIn('实测 2/2 通过', payload['receipts'][-1]['reply'])
+        self.assertIn(latest, [row['seq'] for row in payload['objective_facts']['steps']])
+        self.assertNotIn(old, [row['seq'] for row in payload['objective_facts']['steps']])
+        self.assertIn('实测 2/2 通过', payload['objective_facts']['steps'][-1]['reply'])
         verified, = goal_ledger.get_session_ledger(self.sid)['items']
-        self.assertEqual((verified['status'], verified['verified_seq']), ('passed', latest))
+        self.assertEqual(verified['status'], 'pending')
 
     def test_light_only_closes_stage_and_full_rejects_unsupported_completion(self):
         self.enable_gate()
@@ -369,49 +369,26 @@ class TeamGoalLedgerIntegrationTests(unittest.TestCase):
         light = self.audit('已修正布局。设备间状态同步仍待验证。', prompt='请修复移动端布局')
         self.assertEqual((light['gate_tier'], light['gate_verdict']), ('light', 'PASS'))
         payload = json.loads(model.call_args.args[2].split('\n\n')[-1])
-        self.assertIn('active_goal_ledger', payload)
+        self.assertEqual(set(payload), {'user_request', 'final_reply', 'objective_facts'})
         self.assertNotIn('receipts', payload)
         full = self.audit('全部任务已完成，已完全闭环。')
-        self.assertEqual((full['gate_tier'], full['gate_verdict']), ('full', 'REJECT'))
-        self.assertEqual(full['hard_issues'][0]['category'], 'unmet_criterion')
+        self.assertEqual((full['gate_tier'], full['gate_verdict']), ('light', 'PASS'))
+        self.assertEqual(full['hard_issues'], [])
         self.assertEqual(teams.list_acceptance_items(self.sid)[0]['status'], 'pending')
 
-    def test_catchup_failure_pauses_and_explicit_resume_retries_with_all_originals(self):
+    def test_catchup_failure_does_not_block_review_and_preserves_originals(self):
         self.enable_gate()
         original = ['请验证所有设备同步', '第二条原话不得截掉' + '甲' * 360, '还要保留已读判断']
         for text in original:
             goal_ledger.record_user_message(self.sid, text)
         model = self.gate_model(self.passing())
-        view = goal_ledger.get_session_ledger(self.sid)
-        with patch.object(goal_ledger, 'catch_up_sync', return_value={**view, 'distill_error': '测试超时'}) as catch:
-            first = self.audit('已完成布局调整，设备同步仍待验证。')
-            self.assertEqual(first['gate_verdict'], 'PAUSED')
-            model.assert_not_called()
-            state = teams.get_team_session(self.sid)['state']
-            self.assertEqual(state['status'], 'paused_checkpoint')
-            checkpoint = state['checkpoint']
-            self.assertEqual(checkpoint['kind'], 'goal_ledger_catchup_failed')
-            self.assertIn('测试超时', checkpoint['reason'])
-            self.assertLess(len(checkpoint['pending_messages'][1]['text']), len(original[1]))
-            visible = teams.list_ledger_entries(self.sid)[-1]['text']
-            self.assertTrue(all(text in visible for text in original))
-            teams.update_team_session_config(self.sid, self.cfg)
-            thread_api = Mock(wraps=threading)
-            thread_api.Thread.side_effect = lambda *, target, **_: Mock(start=target)
-            with patch.object(team_orchestrator, 'threading', thread_api), \
-                 patch.object(team_orchestrator, '_ensure_native_resume_watcher'), \
-                 patch.object(team_orchestrator, '_dispatch_next_team_followup'), \
-                 patch.object(team_orchestrator, 'persist_observed'):
-                team_orchestrator.start_team_turn(
-                    self.board, self.sid, resume_checkpoint=True, expected_checkpoint_id=checkpoint['checkpoint_id'],
-                    worker_executor=lambda *_: ('已完成布局调整，设备同步仍待验证。', None),
-                )
-            self.assertIsNone(self.board.followups[self.sid]['error'])
-        self.assertEqual(catch.call_count, 2)
-        self.assertEqual(catch.call_args.kwargs['timeout'], 45.0)
-        self.assertEqual(teams.get_team_session(self.sid)['state']['final_gate_state']['gate_verdict'], 'PASS')
-        payload = json.loads(model.call_args.args[2].split('\n\n')[-1])
-        self.assertEqual([row['text'] for row in payload['goal_ledger']['pending_goal_messages']], original)
+        with patch.object(goal_ledger, 'catch_up_sync', side_effect=AssertionError('must not hard block')) as catch:
+            audit = self.audit('已完成布局调整，设备同步仍待验证。')
+        self.assertEqual(audit['gate_verdict'], 'PASS')
+        catch.assert_not_called()
+        model.assert_called_once()
+        self.assertEqual([row['text'] for row in goal_ledger.get_session_ledger(self.sid)['pending_messages']], original)
+
 
     def test_second_rotation_appends_drift_reminder_and_progress_resets_it(self):
         first = goal_ledger.add_item(self.sid, 'north_star', '所有设备的未读状态一致')

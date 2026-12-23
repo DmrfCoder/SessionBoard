@@ -4816,7 +4816,7 @@ def accept_final_gate_fuse(root_session_id, *, note='', expected_round=None, ver
                     now = time.time()
                     accepted = {
                         key: gate[key] for key in (
-                            'round', 'max_rejections', 'model', 'effort', 'host', 'gate_tier',
+                            'round', 'max_rejections', 'model', 'effort', 'host', 'gate_tier', 'tier_reason',
                             'summary', 'hard_issues', 'target_goal_snippet', 'stagnation_stop_loss',
                         ) if key in gate
                     }
@@ -4835,6 +4835,7 @@ def accept_final_gate_fuse(root_session_id, *, note='', expected_round=None, ver
                         'gate_verdict': 'ACCEPTED',
                         'round': gate.get('round'),
                         'max_rejections': gate.get('max_rejections'),
+                        **({'tier_reason': gate['tier_reason']} if 'tier_reason' in gate else {}),
                         'summary': clean_note or '你已确认采纳当前结果，已解除终验门禁待裁决状态。',
                         'accepted_at': now,
                         'previous_verdict': 'FUSE_WARNING',

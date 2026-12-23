@@ -28448,7 +28448,7 @@ function appendTeamSliceBadge(head, meta) {
 const GATE_VERDICT_VARIANTS = {
   PASS: ['pass', '终验通过'],
   REJECT: ['reject', '自动复核未通过 · 已退回补充'],
-  FUSE_WARNING: ['fuse', '自动复核未通过 · 请你确认'],
+  FUSE_WARNING: ['fuse', '自动复核未通过 · 附提醒'],
   ACCEPTED: ['accepted', '已人工采纳当前结果'],
   ERROR: ['error', '自动复核暂不可用'],
 };
@@ -28470,7 +28470,7 @@ const GATE_ADVISORY_TAGS = {
 
 const GATE_NEXT_DEFAULTS = {
   reject: '系统已自动退回主控按上述缺口补充，无需你手动操作。',
-  fuse: '已达自动打回上限，下方/上方将直接展示当前回复；你可继续追问，或在顶部验收清单中豁免或删除不适用项。',
+  fuse: '已达自动复核打回上限，当前回复已直接展示。如仍有未处理项，可直接追问。',
   advisory: '本次回复已直接放行交付，以上为非阻塞透明提醒，供你参考或按需确认。',
 };
 
@@ -28545,22 +28545,17 @@ function renderGateCard(tm) {
 
   const round = status === 'reject' ? `第 ${tm.round || 1}/${tm.max_rejections ?? 2} 次`
     : status === 'accepted' && tm.round ? `第 ${tm.round} 轮` : '';
-  const gateTier = String(tm.gate_tier || '').trim().toLowerCase();
-  const tierLabel = String(tm.tier_reason || '').trim() === 'worktree_deploy_continue_guard'
-    ? '部署前复核' : gateTier === 'light' ? '轻量复核' : gateTier === 'full' ? '总目标终验' : '';
   const info = [
     round,
     tm.model,
     TEAM_EFFORT_LABELS[tm.effort],
-    tierLabel,
+    '自动复核',
     tm.same_family_fallback ? '同宿主复核' : '',
   ].filter(Boolean);
-  if (info.length) {
-    const details = document.createElement('span');
-    details.className = 'team-gate-meta';
-    details.textContent = info.join(' · ');
-    card.append(details);
-  }
+  const details = document.createElement('span');
+  details.className = 'team-gate-meta';
+  details.textContent = info.join(' · ');
+  card.append(details);
 
   const isUnmetGate = status === 'reject' || status === 'fuse';
   const goalText = typeof tm.target_goal_snippet === 'string' ? stripGateGoalEnvelopes(tm.target_goal_snippet) : '';
@@ -28592,7 +28587,8 @@ function renderGateCard(tm) {
   }
 
   if (isUnmetGate) {
-    const nextHint = String(tm.next_step_hint || '').trim() || GATE_NEXT_DEFAULTS[status];
+    const nextHint = status === 'fuse' ? GATE_NEXT_DEFAULTS.fuse
+      : String(tm.next_step_hint || '').trim() || GATE_NEXT_DEFAULTS.reject;
     const nextEl = document.createElement('div');
     nextEl.className = 'team-gate-next';
     nextEl.textContent = nextHint;

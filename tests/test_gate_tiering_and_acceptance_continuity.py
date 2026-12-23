@@ -185,16 +185,12 @@ class GateTieringAndAcceptanceContinuityTests(unittest.TestCase):
             turn_user_prompt='把刚采纳的结果合回主分支',
             prior_verified_tree_snapshot=snapshot,
         )
-        self.assertIn('输入输出对齐核对门禁', prompt)
         evidence = json.loads(prompt.split('\n\n')[-1])
-        self.assertEqual(
-            set(evidence),
-            {'current_turn_user_request', 'user_goal', 'model_final_reply', 'active_goal_ledger'},
-        )
-        self.assertEqual(evidence['current_turn_user_request'], '把刚采纳的结果合回主分支')
-        self.assertEqual(evidence['user_goal'], '合并到主分支并提交收口')
-        self.assertEqual(evidence['active_goal_ledger']['north_stars'][0]['text'], '合回主分支')
-        self.assertEqual(evidence['model_final_reply'], '已在相同代码快照上完成合并与收口。')
+        self.assertEqual(set(evidence), {'user_request', 'final_reply', 'objective_facts'})
+        self.assertEqual(evidence['user_request']['turn_message'], '把刚采纳的结果合回主分支')
+        self.assertEqual(evidence['user_request']['original_goal'], '合并到主分支并提交收口')
+        self.assertEqual(evidence['final_reply'], '已在相同代码快照上完成合并与收口。')
+        self.assertTrue(evidence['objective_facts']['prior_verified_tree_snapshot']['accepted_by_user'])
 
     def test_accept_final_gate_fuse_persists_snapshot_and_clears_review_history(self):
         with TemporaryDirectory() as tmp, patch.object(paths, 'DATA_DIR', Path(tmp)):
