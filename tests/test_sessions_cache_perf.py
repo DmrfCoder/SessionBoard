@@ -1,6 +1,7 @@
 """Regression coverage for session list caching and permission partitioning."""
 from contextlib import ExitStack
 import gzip
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
@@ -106,6 +107,63 @@ class SessionListCacheTest(unittest.TestCase):
             compress.assert_called_once_with(raw, compresslevel=1, mtime=0)
         self.rows.assert_called_once()
         self.encode.assert_called_once()
+
+    def test_delta_miss_defers_full_encoding_until_full_request(self):
+        _, _, initial = self.request()
+        rev = json.loads(initial)['sessions_rev']
+        self.session['title'] = 'Changed 会话'
+        self.session['updated_at'] += 1
+        status, _, delta = self.request(detail='?since_rev=' + rev)
+        self.assertEqual(status, 200)
+        delta = json.loads(delta)
+        self.assertTrue(delta['delta'])
+        self.assertEqual(delta['base_rev'], rev)
+        self.assertEqual([row['title'] for row in delta['upserted']], ['Changed 会话'])
+        self.assertEqual(self.encode.call_count, 2)
+        entry = next(iter(self.server._sessions_cache.values()))
+        self.assertIsNone(entry.encoded)
+        self.assertEqual(entry.etag, '')
+        status, headers, full = self.request()
+        self.assertEqual(status, 200)
+        self.assertIs(full, entry.encoded)
+        self.assertEqual(full, json.dumps(json.loads(full), ensure_ascii=False).encode('utf-8'))
+        tag = '"' + sha256(full).hexdigest()[:24] + '"'
+        self.assertEqual(headers['ETag'], tag)
+        self.assertEqual(self.request(tag=tag)[0], 304)
+        self.assertEqual(self.encode.call_count, 2)
+
+    def enable_cold_rows(self):
+        self.server.session_row_revisions = lambda: {sid: 1 for sid in self.server.sessions}
+        self.stack.enter_context(patch.object(routes, 'cached_host_stamp_probe', return_value=lambda *a, **kw: 'stable'))
+
+    def test_rebuilt_response_reuses_cold_row_digest(self):
+        self.enable_cold_rows()
+        self.request()
+        row = next(iter(self.server._session_row_caches.values())).rows[SID]
+        self.assertEqual(row.digest, sha256(row.encoded).digest()[:16])
+        self.order = ['changed']
+        with patch.object(routes, 'sha256', wraps=sha256) as digest:
+            self.assertEqual(self.request()[0], 200)
+        self.assertEqual(self.rows.call_count, 2)
+        self.assertIs(next(iter(self.server._session_row_caches.values())).rows[SID], row)
+        self.assertFalse(any(call.args == (row.encoded,) for call in digest.call_args_list))
+
+    def test_expired_question_preserves_cold_rows_without_caching_response(self):
+        self.enable_cold_rows()
+        question_sid = '01a13323-1f19-7ec2-af68-1fe2ce0cd6a2'
+        self.server.sessions[question_sid] = dict(self.session, session_id=question_sid)
+        question = {'id': 'old', 'kind': 'blocking', 'turn_id': 'turn', 'questions': []}
+        self.server.questions.cache[question_sid] = (time.monotonic() - 3, {'pending': [question]})
+        with patch.object(self.server.questions, 'get', return_value={'connected': True, 'pending': []}) as get:
+            self.request()
+            row_cache = next(iter(self.server._session_row_caches.values()))
+            self.assertEqual(set(row_cache.rows), {SID})
+            self.assertFalse(self.server._sessions_cache)
+            self.request()
+        self.assertEqual(self.rows.call_count, 2)
+        self.assertEqual(sum(call.args == (question_sid,) for call in get.call_args_list), 2)
+        self.assertFalse(self.server._sessions_cache)
+        self.assertIs(next(iter(self.server._session_row_caches.values())).rows[SID], row_cache.rows[SID])
 
     def test_single_direct_probe_and_signature_per_request(self):
         with patch.object(routes, 'board_signature', wraps=routes.board_signature) as signature:

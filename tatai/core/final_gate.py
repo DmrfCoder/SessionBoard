@@ -819,17 +819,20 @@ def _evaluate_via_antigravity_app(
             schedule_hide_background_conversation(conv, force=True)
         except Exception:
             pass
+        path = None
         while True:
             if stop_event is not None and stop_event.is_set():
                 raise InterruptedError('协同任务已停止')
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired('gemini-app-final-gate', timeout)
-            summaries, _ = antigravity_sessions.desktop_summaries()
-            summary = summaries.get(conv) or {}
-            path = antigravity_sessions.find_transcript(conv)
-            if summary.get('idle') and path:
-                final = antigravity_sessions.latest_final_answer_step(path)
+            if path is None:
+                path = antigravity_sessions.find_transcript(conv)
+            status = antigravity_sessions.probe_conversation_status(conv, transcript_path=path)
+            if status.get('known') and status.get('idle'):
+                if path is None:
+                    path = antigravity_sessions.find_transcript(conv)
+                final = antigravity_sessions.latest_final_answer_step(path) if path is not None else None
                 if final:
                     return _extract_json_object(final[1])
             poll_interval = min(APP_GATE_POLL_INTERVAL, max(0, deadline - time.monotonic()))

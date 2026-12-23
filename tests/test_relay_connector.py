@@ -1488,6 +1488,50 @@ class ConfigTest(unittest.TestCase):
 # ----- full flow through the fake relay ---------------------------------------------------------------------------
 
 @requires_deps
+class SessionHeartbeatTest(unittest.TestCase):
+    def test_downstream_sse_still_probes_and_times_out_only_without_inbound_frames(self):
+        from tests.test_relay_protocol import T0, session_pair, transfer
+
+        chunk = b': ping\n\n'
+        for reply in (True, False):
+            with self.subTest(reply=reply):
+                agent, device = session_pair()
+                stream = device.open_request('GET', '/api/share/events')
+                transfer(device, agent, T0)
+                agent.send_response(stream, 200, [('content-type', 'text/event-stream')])
+                transfer(agent, device, T0)
+
+                probes, downstream = [], []
+                for seconds in range(1, 91 if reply else 61):
+                    now = T0 + seconds
+                    if seconds % 15 == 0:
+                        agent.send_data(stream, chunk)
+                        downstream.extend(event.data for event in transfer(agent, device, now))
+                    events = agent.tick(now)
+                    if not reply and seconds == 60:
+                        self.assertEqual(len(events), 1)
+                        self.assertIsInstance(events[0], SessionClosed)
+                        self.assertEqual(events[0].code, ErrorCode.TIMEOUT)
+                        self.assertEqual(transfer(agent, device, now)[0].code, ErrorCode.TIMEOUT)
+                        self.assertFalse(agent.is_open)
+                        continue
+
+                    self.assertEqual(events, [])
+                    self.assertTrue(agent.is_open)
+                    transfer(agent, device, now)
+                    pongs = device.data_to_send()
+                    if pongs:
+                        self.assertEqual(len(pongs), 1)
+                        probes.append(seconds)
+                        if reply:
+                            events = agent.receive(pongs[0], now)
+                            self.assertIsInstance(events[0], PongReceived)
+
+                self.assertEqual(probes, [20, 40, 60, 80] if reply else [20, 40])
+                self.assertEqual(downstream, [chunk] * (6 if reply else 4))
+
+
+@requires_deps
 class RelayPacingTest(unittest.IsolatedAsyncioTestCase):
     async def test_writer_paces_multiple_connections_and_sends_late_controls_first(self):
         from tests.test_relay_protocol import FakeRelay as ProtocolRelay, T0, connect, make_connector, pair, pump
