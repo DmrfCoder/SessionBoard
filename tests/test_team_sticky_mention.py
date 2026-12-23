@@ -41,7 +41,7 @@ class TeamTurnSandbox:
                    for rid in ('2-2', '3-1', '2-1')],
             final_gate=dict(preset['final_gate'], enabled=False),
         )
-        self.board = Mock(lock=threading.RLock(), followups={}, _feishu_service=None, worktree_dispatch_lock=None,
+        self.board = Mock(data_dir=paths.DATA_DIR, lock=threading.RLock(), followups={}, _feishu_service=None, worktree_dispatch_lock=None,
                           _hook_policy_diagnostics=[],
                           sessions={self.sid: {'cwd': str(self.workspace), 'provider': 'antigravity'}})
         teams.enable_team_session(self.sid, self.cfg, virtual_root=True)
@@ -83,7 +83,8 @@ class TeamTurnSandbox:
                 ):
                     self.assertTrue(engine._start_team(
                         SimpleNamespace(cancel=threading.Event(), job={'job_kind': 'reminder'}),
-                        self.sid, {'prompt': prompt}, prompt, 'schedule_watch_test',
+                        self.sid, prompt, 'schedule_watch_test',
+                        {'kind': 'async_watch', 'prompt': prompt}, prompt,
                     ))
             else:
                 orchestrator.start_team_turn(self.board, self.sid, prompt=prompt, worker_executor=worker, **options)
@@ -166,16 +167,38 @@ class TeamStickyMentionTests(TeamTurnSandbox, unittest.TestCase):
         self.check_public_default('3-1', '3-1')
         self.run_turn('这个字段有哪些取值？', ['3-1'])
 
-    def test_readonly_query_after_stop_follows_and_can_change_sticky_role(self):
+    def test_manual_followup_after_stop_follows_and_can_change_sticky_role(self):
         self.run_turn('@3-1 请解释接口。', ['3-1'])
         teams.update_team_state(self.sid, record_manual_stop=True, status='idle', last_turn_outcome='stopped')
-        for prompt, target in (('任务进展如何了？', '3-1'), ('@2-1 停在哪里了？', '2-1'), ('为什么停了？', '2-1')):
+        for index, (prompt, target) in enumerate((('任务进展如何了？', '3-1'), ('@2-1 停在哪里了？', '2-1'), ('为什么停了？', '2-1'))):
             with self.subTest(prompt=prompt):
-                replies = self.run_turn(prompt, [target], initial_role=target)
-                self.assertEqual(replies[0]['meta']['permission_mode'], 'read_only')
+                def executor(role, full_prompt, instruction):
+                    self.assertNotEqual(role['permission_mode'], 'read_only')
+                    self.assertFalse(self.state()['manual_stop_active'])
+                    notice = '上下文提示：上一轮曾被用户手动停止'
+                    self.assertEqual(notice in full_prompt, index == 0)
+                    return '已说明当前状态。', None
+
+                replies = self.run_turn(prompt, [target], initial_role=target, executor=executor)
+                self.assertNotEqual(replies[0]['meta']['permission_mode'], 'read_only')
                 self.assertFalse(replies[0]['meta']['is_intermediate'])
-                self.assertTrue(self.state()['manual_stop_active'])
+                self.assertFalse(self.state()['manual_stop_active'])
                 self.check_public_default(target, target)
+
+    def test_first_manual_followup_can_directly_target_a_non_controller(self):
+        teams.update_team_state(self.sid, record_manual_stop=True, status='stopped', last_turn_outcome='stopped')
+
+        def executor(role, full_prompt, instruction):
+            self.assertEqual(role['id'], '2-1')
+            self.assertNotEqual(role['permission_mode'], 'read_only')
+            self.assertFalse(self.state()['manual_stop_active'])
+            self.assertEqual(self.state()['post_stop_turn'], 'followup')
+            self.assertIn('上下文提示：上一轮曾被用户手动停止', full_prompt)
+            return '已说明停止原因。', None
+
+        self.run_turn('@2-1 为什么停了？', ['2-1'], initial_role='2-1', executor=executor)
+        self.assertIsNone(self.state()['post_stop_turn'])
+        self.check_public_default('2-1', '2-1')
 
     def test_internal_repair_keeps_sticky_role_and_uses_a_controller(self):
         for sticky, target in (('2-1', '2-2'), ('3-1', '3-1')):
@@ -203,6 +226,45 @@ class TeamStickyMentionTests(TeamTurnSandbox, unittest.TestCase):
             override_checkpoint={'dynamic_resume_role_id': '3-1', 'pending_instruction': '恢复内部任务。'},
         )
         self.check_public_default('2-1', '2-1')
+
+    def test_system_and_internal_turns_do_not_parse_manual_mentions(self):
+        preset = teams.tiered_dev_preset()
+        junior = next(dict(r, enabled=True) for r in preset['roles'] if r['id'] == '1-2')
+        teams.update_team_session_config(self.sid, dict(self.cfg, roles=[*self.cfg['roles'], junior]))
+        teams.update_team_state(self.sid, sticky_role_id='2-1')
+        cases = [
+            *[(kind, {'system_trigger': {'kind': kind}}) for kind in ('async_watch', 'schedule', 'schedule_new')],
+            *[(kind, {'user_meta': {'internal_worktree_task': kind}}) for kind in ('post_deploy_continue', 'resolve_conflict')],
+            *[(kind, {'user_meta': {kind: True}}) for kind in ('gate_rework', 'async_review_fix')],
+        ]
+        run_flow = orchestrator._run_dynamic_flow
+        for index, (kind, options) in enumerate(cases):
+            mention = '1-2' if index % 2 == 0 else '2-1'
+
+            def check_routing(*args, **kwargs):
+                parse.assert_not_called()
+                return run_flow(*args, **kwargs)
+
+            with (self.subTest(kind=kind),
+                  patch.object(teams, 'parse_user_mention', wraps=teams.parse_user_mention) as parse,
+                  patch.object(orchestrator, '_record_team_goal_message') as record_goal,
+                  patch.object(teams, 'parse_prompt_role_assignments', wraps=teams.parse_prompt_role_assignments) as assignments,
+                  patch.object(orchestrator, '_run_dynamic_flow', side_effect=check_routing) as flow):
+                replies = self.run_turn(f'处理回执后让 @{mention} 继续核查。', ['2-2'], initial_role='2-2', **options)
+                parse.assert_not_called()
+                record_goal.assert_not_called()
+                self.assertEqual(assignments.call_count, int(kind == 'schedule_new'))
+                self.assertFalse(flow.call_args.kwargs['direct_mention'])
+                self.assertFalse(replies[-1]['meta']['is_intermediate'])
+                self.check_public_default('2-1', '2-1')
+
+    def test_manual_retry_routes_the_mention_without_changing_the_sticky_role(self):
+        self.run_turn('@3-1 请解释接口。', ['3-1'])
+        with patch.object(orchestrator, '_run_dynamic_flow', wraps=orchestrator._run_dynamic_flow) as flow:
+            replies = self.run_turn('@2-1 重试答复。', ['2-1'], initial_role='2-1', record_user_entry=False)
+        self.assertTrue(flow.call_args.kwargs['direct_mention'])
+        self.assertFalse(replies[-1]['meta']['is_intermediate'])
+        self.check_public_default('3-1', '3-1')
 
     def test_config_edits_clear_only_invalid_or_superseded_sticky_roles(self):
         self.run_turn('@2-1 请解释接口。', ['2-1'])

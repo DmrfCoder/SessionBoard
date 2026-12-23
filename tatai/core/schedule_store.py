@@ -29,7 +29,17 @@ _MAX_SCRIPT_SIZE = 128 * 1024
 _SCHEDULE_KINDS = ('once', 'cron', 'interval')
 _TARGET_KINDS = ('session_followup', 'new_session', 'script_check')
 _JOB_KINDS = ('schedule', 'async_watch')
-_WATCH_FIELDS = {'watch_meta', 'ttl_seconds', 'max_wakeups', 'dedupe_key'}
+_WATCH_FIELDS = {'watch_meta', 'ttl_seconds', 'chain_ttl_seconds', 'max_wakeups', 'dedupe_key'}
+DEFAULT_WATCH_TTL_SECONDS = 14400
+DEFAULT_CHAIN_TTL_SECONDS = 28800
+DEFAULT_WATCH_MAX_WAKEUPS = 8
+DEFAULT_EXTEND_SECONDS = 14400
+_MAX_WATCH_TTL_SECONDS = 86400
+_WATCH_LIMIT_REASONS = {
+    'limit_expired': '异步守望因果链已达截止时间，已停靠，等待手动续期',
+    'limit_wakeups': '异步守望因果链的唤醒预算已耗尽，已停靠，等待手动续期',
+    'limit_stalled': '异步守望连续原地续等，已停靠，等待手动续期',
+}
 _JOB_STATUSES = ('active', 'paused', 'paused_error', 'completed')
 _TERMINAL_RUNS = ('succeeded', 'failed', 'skipped', 'missed', 'triggered', 'canceled')
 _RUN_FIELDS = frozenset({
@@ -52,6 +62,10 @@ _WATCH_COLUMNS = {
     'max_wakeups': 'INTEGER',
     'wakeup_count': 'INTEGER NOT NULL DEFAULT 0',
     'dedupe_key': 'TEXT',
+}
+_WATCH_CHAIN_COLUMNS = {
+    'last_stage_sig': 'TEXT',
+    'stalled_wakeups': 'INTEGER NOT NULL DEFAULT 0',
 }
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS schedule_jobs (
@@ -130,6 +144,13 @@ class ScheduleValidationError(ValueError):
     def __init__(self, message, status=400):
         super().__init__(message)
         self.status = status
+
+
+class WatchStalledError(ScheduleValidationError):
+    """Registration was rejected after persisting the watch circuit breaker."""
+
+    def __init__(self, reason):
+        super().__init__(reason, status=409)
 
 
 def _choose(value, choices, field):
@@ -360,9 +381,14 @@ def _root_id(value):
 def _watch_metadata(value, previous):
     text_fields = ('summary', 'stage', 'next_action', 'parent_job_id', 'parent_run_id')
     list_fields = ('external_ids', 'artifact_paths')
-    if not isinstance(value, dict) or value.keys() - set(text_fields + list_fields):
+    if not isinstance(value, dict) or value.keys() - set(text_fields + list_fields + ('handoff_at',)):
         raise ScheduleValidationError('watch_meta 包含无效字段')
     meta = dict(previous or {})
+    if 'handoff_at' in value:
+        handoff_at = value['handoff_at']
+        if type(handoff_at) not in (int, float) or not 0 <= handoff_at < math.inf:
+            raise ScheduleValidationError('watch_meta.handoff_at 必须为非负时间戳')
+        meta['handoff_at'] = handoff_at
     for key in text_fields:
         if key in value:
             meta[key] = _required_text(value[key], f'watch_meta.{key}').strip()
@@ -455,9 +481,17 @@ def _validate_payload(payload, *, is_update, existing, now):
         _choose(data['schedule_kind'], (watch_kind,), 'async_watch.schedule_kind')
         if watch_kind == 'interval' and data.get('interval_seconds') is None:
             data['interval_seconds'] = 120
-        data['max_wakeups'] = _integer(payload.get('max_wakeups', (existing or {}).get('max_wakeups', 6)),
-                                       'max_wakeups', 1, 20)
-        ttl = _integer(payload.get('ttl_seconds', 14400), 'ttl_seconds', 60, 86400)
+        if not existing or 'max_wakeups' in payload:
+            data['max_wakeups'] = _integer(payload.get('max_wakeups', DEFAULT_WATCH_MAX_WAKEUPS),
+                                           'max_wakeups', 1, 20)
+        else:
+            data['max_wakeups'] = existing['max_wakeups']
+        ttl = _integer(payload.get('ttl_seconds', DEFAULT_WATCH_TTL_SECONDS),
+                       'ttl_seconds', 60, _MAX_WATCH_TTL_SECONDS)
+        chain_ttl = _integer(payload.get('chain_ttl_seconds', max(DEFAULT_CHAIN_TTL_SECONDS, ttl)),
+                             'chain_ttl_seconds', 60, _MAX_WATCH_TTL_SECONDS)
+        if not existing:
+            data['chain_ttl_seconds'] = chain_ttl
         data['expires_at'] = now + ttl if not existing or 'ttl_seconds' in payload else existing['expires_at']
         data['watch_meta'] = _watch_metadata(payload.get('watch_meta', {}), (existing or {}).get('watch_meta'))
         dedupe = payload.get('dedupe_key', (existing or {}).get('dedupe_key'))
@@ -693,7 +727,7 @@ def _connection(*, write=False, data_dir=None, query_only=False, immutable=False
             conn.execute('PRAGMA foreign_keys=ON')
             with _DB_INIT_LOCK:
                 if not is_schema_initialized('schedule_store', database, conn=conn):
-                    if conn.execute('PRAGMA user_version').fetchone()[0] < 2:
+                    if conn.execute('PRAGMA user_version').fetchone()[0] < 3:
                         conn.execute('PRAGMA journal_mode=WAL')
                         _migrate(conn)
                     mark_schema_initialized('schedule_store', database, conn=conn)
@@ -715,20 +749,25 @@ def _migrate(conn):
     conn.execute('BEGIN IMMEDIATE')
     with conn:
         version = conn.execute('PRAGMA user_version').fetchone()[0]
-        if version >= 2:
+        if version >= 3:
             return
         if version == 0:
             for statement in _SCHEMA.strip().rstrip(';').split(';'):
                 conn.execute(statement)
-        columns = {row['name'] for row in conn.execute('PRAGMA table_info(schedule_jobs)')}
-        for name, definition in _WATCH_COLUMNS.items():
+        if version < 2:
+            columns = {row['name'] for row in conn.execute('PRAGMA table_info(schedule_jobs)')}
+            for name, definition in _WATCH_COLUMNS.items():
+                if name not in columns:
+                    conn.execute(f'ALTER TABLE schedule_jobs ADD COLUMN {name} {definition}')
+            if not any(row['name'] == 'watch_trigger' for row in conn.execute('PRAGMA table_info(schedule_runs)')):
+                conn.execute('ALTER TABLE schedule_runs ADD COLUMN watch_trigger TEXT')
+            for statement in _WATCH_SCHEMA.strip().rstrip(';').split(';'):
+                conn.execute(statement)
+        columns = {row['name'] for row in conn.execute('PRAGMA table_info(schedule_watch_chains)')}
+        for name, definition in _WATCH_CHAIN_COLUMNS.items():
             if name not in columns:
-                conn.execute(f'ALTER TABLE schedule_jobs ADD COLUMN {name} {definition}')
-        if not any(row['name'] == 'watch_trigger' for row in conn.execute('PRAGMA table_info(schedule_runs)')):
-            conn.execute('ALTER TABLE schedule_runs ADD COLUMN watch_trigger TEXT')
-        for statement in _WATCH_SCHEMA.strip().rstrip(';').split(';'):
-            conn.execute(statement)
-        conn.execute('PRAGMA user_version=2')
+                conn.execute(f'ALTER TABLE schedule_watch_chains ADD COLUMN {name} {definition}')
+        conn.execute('PRAGMA user_version=3')
 
 
 def _now(now):
@@ -776,6 +815,31 @@ def _update(conn, table, key, value, fields):
     if fields:
         assignments = ', '.join(f'{field} = ?' for field in fields)
         conn.execute(f'UPDATE {table} SET {assignments} WHERE {key} = ?', (*fields.values(), value))
+
+
+# Public reads use the live chain budget; mutation reads retain only persisted job columns.
+_JOB_WITH_CHAIN_SQL = """
+    SELECT j.*, c.expires_at AS chain_expires_at, c.wakeup_count AS chain_wakeups,
+           c.stalled_wakeups, c.max_wakeups AS chain_max_wakeups
+    FROM schedule_jobs j
+    LEFT JOIN schedule_watch_chains c
+      ON j.job_kind = 'async_watch' AND c.root_run_id = j.root_run_id
+"""
+
+
+def _job_with_chain(row):
+    job = _job(row)
+    if job is None:
+        return None
+    chain_max = job.pop('chain_max_wakeups')
+    if chain_max is None:
+        # Ordinary schedules and legacy watches without a chain keep their original shape.
+        for field in ('chain_expires_at', 'chain_wakeups', 'stalled_wakeups'):
+            job.pop(field)
+    else:
+        job['max_wakeups'] = chain_max
+        job['remaining_wakeups'] = max(0, chain_max - job['chain_wakeups'])
+    return job
 
 
 def _find_job(conn, job_id, *, required=True):
@@ -839,23 +903,75 @@ def _check_watch_capacity(conn, fields, job_id):
         raise ScheduleValidationError('同一会话最多同时启用 3 个异步守望', status=409)
 
 
-def _prepare_watch(conn, fields, job_id, now):
+def _watch_stage_signature(meta):
+    stage = meta.get('stage') or ''
+    external_ids = sorted(set(meta.get('external_ids') or ()))
+    return json.dumps([stage, external_ids], ensure_ascii=False) if stage or external_ids else None
+
+
+def _park_stalled_watch(conn, fields, now):
+    parent = _job(conn.execute("""
+        SELECT j.* FROM schedule_jobs j
+        WHERE j.root_run_id = ? AND j.created_by_session_id = ?
+          AND j.job_kind = 'async_watch' AND (
+              j.status IN ('active', 'completed')
+              OR (j.status = 'paused' AND json_extract(j.watch_meta_json, '$.paused_by') = 'limit_stalled')
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM schedule_jobs replacement
+              WHERE replacement.created_by_session_id = j.created_by_session_id
+                AND replacement.dedupe_key = j.dedupe_key AND replacement.job_id != j.job_id
+                AND replacement.status IN ('active', 'paused', 'paused_error')
+          )
+        ORDER BY (j.job_id = ?) DESC, j.created_at DESC, j.rowid DESC LIMIT 1
+    """, (fields['root_run_id'], fields['created_by_session_id'],
+          fields['watch_meta'].get('parent_job_id') or '')).fetchone())
+    if parent is not None and parent['status'] != 'paused':
+        _update(conn, 'schedule_jobs', 'job_id', parent['job_id'],
+                dict(_watch_limit_fields(parent, 'limit_stalled'), updated_at=now))
+
+
+def _prepare_watch(conn, fields, job_id, now, *, new=False):
     root_id = fields.setdefault('root_run_id', 'watch_' + job_id)
+    chain_ttl = fields.pop('chain_ttl_seconds', None)
     chain = _chain(conn, root_id)
     if chain:
         _check_chain(chain, now)
         fields['expires_at'] = min(fields['expires_at'], chain['expires_at'])
         fields['max_wakeups'] = chain['max_wakeups']
     else:
+        chain_expires_at = now + chain_ttl
+        fields['expires_at'] = min(fields['expires_at'], chain_expires_at)
         _insert(conn, 'schedule_watch_chains', {
-            key: fields[key] for key in ('root_run_id', 'expires_at', 'max_wakeups')
+            'root_run_id': root_id, 'expires_at': chain_expires_at,
+            'max_wakeups': fields['max_wakeups'],
+            'last_stage_sig': _watch_stage_signature(fields['watch_meta']),
         })
     if now >= fields['expires_at']:
         raise ScheduleValidationError('异步守望已达截止时间', status=409)
+    if chain and new:
+        signature = _watch_stage_signature(fields['watch_meta'])
+        advanced = bool(signature and signature != chain['last_stage_sig'])
+        stalled = 0 if advanced else chain['stalled_wakeups'] + 1
+        changes = {'stalled_wakeups': stalled}
+        if advanced:
+            changes['last_stage_sig'] = signature
+        _update(conn, 'schedule_watch_chains', 'root_run_id', root_id, changes)
+        threshold = 2 if fields['target_kind'] == 'script_check' else 3
+        if stalled >= threshold:
+            _park_stalled_watch(conn, fields, now)
+            return f'异步守望已连续原地续等 {stalled} 次，已达熔断阈值，请等待用户手动续期'
     _check_watch_capacity(conn, fields, job_id)
+    return None
 
 
-def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None, preflight_excerpt='', preflight_meta=None):
+def _apply_watch_controller(meta, role_id, escalated):
+    if isinstance(role_id, str) and role_id.strip():
+        meta.update(team_controller_role_id=role_id.strip(), team_escalated_to_coordinator=escalated is True)
+
+
+def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None, preflight_excerpt='', preflight_meta=None,
+               team_controller_role_id=None, team_escalated_to_coordinator=None):
     now = _now(now)
     fields = _validate_payload(payload, is_update=False, existing=None, now=now)
     content = fields.pop('script_content', None)
@@ -868,12 +984,15 @@ def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None, pre
     try:
         with _connection(write=True) as conn:
             if fields['job_kind'] == 'async_watch':
+                fields['watch_meta']['handoff_at'] = now
                 existing = _job(conn.execute("""
                     SELECT * FROM schedule_jobs WHERE job_kind = 'async_watch'
                       AND created_by_session_id = ? AND dedupe_key = ?
                       AND status IN ('active', 'paused', 'paused_error')
                 """, (fields['created_by_session_id'], fields['dedupe_key'])).fetchone())
                 if existing:
+                    if is_watch_parked(existing):
+                        raise ScheduleValidationError(existing['watch_meta']['paused_reason'], status=409)
                     if fields.get('root_run_id') not in (None, existing['root_run_id']):
                         incoming = _chain(conn, fields['root_run_id'])
                         if incoming:
@@ -884,10 +1003,12 @@ def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None, pre
                         enabled=existing['enabled'], status=existing['status'],
                         spawn_depth=max(fields['spawn_depth'], existing['spawn_depth']),
                     )
-                    meta = dict(payload.get('watch_meta', {}))
+                    meta = dict(payload.get('watch_meta', {}), handoff_at=now)
                     if parent_job_id or parent_run_id:
                         meta.update(parent_job_id=parent_job_id, parent_run_id=parent_run_id)
                     fields['watch_meta'] = _watch_metadata(meta, existing['watch_meta'])
+                    _apply_watch_controller(fields['watch_meta'], team_controller_role_id,
+                                            team_escalated_to_coordinator)
                     _prepare_observe_metadata(fields, existing, content)
                     if _is_observe(fields):
                         _apply_observe_metadata(fields['watch_meta'], preflight_meta)
@@ -901,22 +1022,28 @@ def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None, pre
                                       ('schedule_kind', 'run_at', 'interval_seconds', 'quiet_hours', 'timezone'))
                     if same_timing and existing['next_run_at'] is not None:
                         slot = _cap_slot(existing['next_run_at'], fields['expires_at'])
-                    fields['next_run_at'] = slot
+                    fields['next_run_at'] = slot if fields['enabled'] else existing['next_run_at']
                     _update(conn, 'schedule_jobs', 'job_id', existing_id, _stored_job_fields(fields))
                     if content is not None:
                         write_managed_script(existing_id, fields['target_config']['script_type'], content)
                     return _find_job(conn, existing_id)
+                _apply_watch_controller(fields['watch_meta'], team_controller_role_id, team_escalated_to_coordinator)
                 if preflight_excerpt:
                     fields['watch_meta']['last_check_excerpt'] = preflight_excerpt[:2400]
                 if _is_observe(fields):
                     _apply_observe_metadata(fields['watch_meta'], preflight_meta)
-                _prepare_watch(conn, fields, job_id, now)
-            fields['next_run_at'] = _initial_slot(fields, now)
-            _insert(conn, 'schedule_jobs', _stored_job_fields(fields))
-            if content is not None:
-                write_managed_script(job_id, fields['target_config']['script_type'], content)
-                script_written = True
-            return _find_job(conn, job_id)
+                parked_reason = _prepare_watch(conn, fields, job_id, now, new=True)
+            else:
+                parked_reason = None
+            if parked_reason is None:
+                fields['next_run_at'] = _initial_slot(fields, now)
+                _insert(conn, 'schedule_jobs', _stored_job_fields(fields))
+                if content is not None:
+                    write_managed_script(job_id, fields['target_config']['script_type'], content)
+                    script_written = True
+                return _find_job(conn, job_id)
+        # Commit the circuit breaker before returning a conflict for the rejected registration.
+        raise WatchStalledError(parked_reason)
     except Exception:
         if script_written:
             delete_managed_scripts(job_id)
@@ -928,32 +1055,34 @@ def get_job(job_id, *, include_script=False):
     with _connection() as conn:
         if conn is None:
             return None
-        job = _find_job(conn, job_id, required=False)
+        job = _job_with_chain(conn.execute(
+            _JOB_WITH_CHAIN_SQL + ' WHERE j.job_id = ?', (job_id,),
+        ).fetchone())
         if include_script and job and job['target_kind'] == 'script_check':
             job['script_content'] = read_managed_script(job_id, job['target_config']['script_type'])
         return job
 
 
 def list_jobs(*, session_id=None, status=None, job_kind=None, root_run_id=None):
-    sql = 'SELECT * FROM schedule_jobs WHERE 1'
+    sql = _JOB_WITH_CHAIN_SQL + ' WHERE 1'
     args = []
     if session_id is not None:
         _session_id(session_id, 'session_id')
-        sql += " AND (created_by_session_id = ? OR target_kind = 'session_followup')"
+        sql += " AND (j.created_by_session_id = ? OR j.target_kind = 'session_followup')"
         args.append(session_id)
     if status is not None:
-        sql += ' AND status = ?'
+        sql += ' AND j.status = ?'
         args.append(_choose(status, _JOB_STATUSES, 'status'))
     if job_kind is not None:
-        sql += ' AND job_kind = ?'
+        sql += ' AND j.job_kind = ?'
         args.append(_choose(job_kind, _JOB_KINDS, 'job_kind'))
     if root_run_id is not None:
-        sql += ' AND root_run_id = ?'
+        sql += ' AND j.root_run_id = ?'
         args.append(_root_id(root_run_id))
     with _connection() as conn:
         if conn is None:
             return []
-        jobs = [_job(row) for row in conn.execute(sql + ' ORDER BY created_at DESC, job_id', args)]
+        jobs = [_job_with_chain(row) for row in conn.execute(sql + ' ORDER BY j.created_at DESC, j.job_id', args)]
     if session_id is None:
         return jobs
     return [job for job in jobs if job['created_by_session_id'] == session_id or (
@@ -974,6 +1103,8 @@ def update_job(job_id, payload, *, now=None, preflight_excerpt='', preflight_met
         if is_watch:
             if job['status'] == 'completed':
                 raise ScheduleValidationError('异步守望已结束', status=409)
+            if fields['watch_meta'].get('handoff_at') != (job['watch_meta'] or {}).get('handoff_at'):
+                raise ScheduleValidationError('watch_meta.handoff_at 仅在守望登记或交棒时更新')
             if fields['enabled'] and job['status'] != 'active':
                 raise ScheduleValidationError('请通过 resume 恢复异步守望', status=409)
             if fields['dedupe_key'] != job['dedupe_key']:
@@ -981,7 +1112,8 @@ def update_job(job_id, payload, *, now=None, preflight_excerpt='', preflight_met
             fields['expires_at'] = min(fields['expires_at'], job['expires_at'])
             if fields['enabled']:
                 _prepare_watch(conn, fields, job_id, now)
-            fields['max_wakeups'] = job['max_wakeups']
+            else:
+                fields['max_wakeups'] = job['max_wakeups']
             if preflight_excerpt:
                 fields['watch_meta']['last_check_excerpt'] = preflight_excerpt[:2400]
             if _is_observe(fields):
@@ -1037,6 +1169,8 @@ def resume_job(job_id, *, now=None):
             raise ScheduleValidationError('已完成的一次性任务需要设置新的触发时间')
         changes = {}
         if job['job_kind'] == 'async_watch':
+            if is_watch_parked(job):
+                raise ScheduleValidationError('异步守望已停靠，请通过续期恢复', status=409)
             _prepare_watch(conn, dict(job, enabled=True), job_id, now)
             meta = dict(job['watch_meta'], paused_by_user_at=None, paused_reason=None)
             meta.pop('paused_by', None)
@@ -1070,6 +1204,51 @@ def resume_job(job_id, *, now=None):
         return _find_job(conn, job_id)
 
 
+def extend_watch(job_id, *, extend_seconds=DEFAULT_EXTEND_SECONDS, extend_wakeups=6, now=None):
+    _check_job_id(job_id)
+    _integer(extend_seconds, 'extend_seconds', 300, _MAX_WATCH_TTL_SECONDS)
+    _integer(extend_wakeups, 'extend_wakeups', 0, 20)
+    now = _now(now)
+    with _connection(write=True) as conn:
+        job = _find_job(conn, job_id)
+        if job['job_kind'] != 'async_watch':
+            raise ScheduleValidationError('仅异步守望可以续期')
+        if job['status'] == 'completed':
+            raise ScheduleValidationError('异步守望已结束，无法续期', status=409)
+        chain = _chain(conn, job['root_run_id'])
+        chain_expires_at = min(now + _MAX_WATCH_TTL_SECONDS, max(now, chain['expires_at']) + extend_seconds)
+        max_wakeups = chain['max_wakeups'] + extend_wakeups
+        expires_at = min(max(now, job['expires_at']) + extend_seconds, chain_expires_at)
+        changes = {'expires_at': expires_at, 'max_wakeups': max_wakeups, 'updated_at': now}
+        if job['status'] in ('paused', 'paused_error'):
+            _check_watch_capacity(conn, dict(job, enabled=True), job_id)
+            meta = dict(job['watch_meta'], paused_by_user_at=None, paused_reason=None, observe_judge_calls=0)
+            meta.pop('paused_by', None)
+            if _is_observe(job):
+                _apply_observe_metadata(meta, {'observe_last_verdict': None, 'observe_last_reason': ''})
+            changes.update(enabled=True, status='active', last_error=None, consecutive_failures=0,
+                           watch_meta_json=json.dumps(meta, ensure_ascii=False))
+            if job['schedule_kind'] == 'once':
+                changes['run_at'] = min(now + min(1800, extend_seconds), expires_at)
+            changes['next_run_at'] = _initial_slot(dict(job, **changes), now)
+        else:
+            slot = job['next_run_at']
+            if slot is None or slot == job['expires_at']:
+                if job['schedule_kind'] == 'interval':
+                    slot = _initial_slot(dict(job, **changes), now)
+                elif job['run_at'] > now:
+                    slot = job['run_at']
+                else:
+                    slot = expires_at
+            changes['next_run_at'] = _cap_slot(slot, expires_at)
+        _update(conn, 'schedule_watch_chains', 'root_run_id', job['root_run_id'], {
+            'expires_at': chain_expires_at, 'max_wakeups': max_wakeups, 'stalled_wakeups': 0,
+        })
+        _update(conn, 'schedule_jobs', 'job_id', job_id, changes)
+        return dict(_find_job(conn, job_id), chain_expires_at=chain_expires_at, stalled_wakeups=0,
+                    chain_wakeups=chain['wakeup_count'], remaining_wakeups=max_wakeups - chain['wakeup_count'])
+
+
 def delete_job(job_id):
     _check_job_id(job_id)
     with _connection(write=True) as conn:
@@ -1099,15 +1278,16 @@ def summary_counts():
 def _watch_rows(conn, session_id, include_paused, *, for_pause=False):
     args = ()
     sql = """
-        SELECT j.*, c.wakeup_count AS chain_wakeups FROM schedule_jobs j
+        SELECT j.*, c.wakeup_count AS chain_wakeups, c.expires_at AS chain_expires_at,
+               c.stalled_wakeups, c.max_wakeups AS chain_max_wakeups FROM schedule_jobs j
         JOIN schedule_watch_chains c ON c.root_run_id = j.root_run_id
         WHERE j.job_kind = 'async_watch'
     """
     if for_pause:
         sql += f"""
-            AND (j.status = 'active' OR (j.status IN ('completed', 'paused_error') AND EXISTS (
+            AND (j.status = 'active' OR EXISTS (
                 SELECT 1 FROM schedule_runs WHERE job_id = j.job_id AND {_PENDING_WATCH_WAKEUP}
-            )))
+            ))
         """
     elif include_paused:
         sql += " AND j.status IN ('active', 'paused', 'paused_error')"
@@ -1118,6 +1298,7 @@ def _watch_rows(conn, session_id, include_paused, *, for_pause=False):
         args = (_session_id(session_id, 'session_id'),)
     jobs = [_job(row) for row in conn.execute(sql + ' ORDER BY j.created_at DESC, j.job_id', args)]
     for job in jobs:
+        job['max_wakeups'] = job.pop('chain_max_wakeups')
         if _is_observe(job):
             job['mode'] = watch_observer.OBSERVE_CONDITION
         else:
@@ -1141,10 +1322,15 @@ def list_watches_by_session(*, include_paused=True):
     return grouped
 
 
-def has_active_watch(session_id, *, created_after=None, job_id=None):
+def _watch_armed_at(job) -> float:
+    return float(max(job['created_at'], (job.get('watch_meta') or {}).get('handoff_at') or 0))
+
+
+def has_active_watch(session_id, *, created_after=None, armed_after=None, job_id=None):
     return [
         job for job in list_active_watches(session_id)
         if (created_after is None or job['created_at'] >= created_after)
+        and (armed_after is None or _watch_armed_at(job) >= armed_after)
         and (job_id is None or job['job_id'] == job_id)
     ]
 
@@ -1172,9 +1358,64 @@ def session_has_active_watch(session_id) -> bool:
         return False
 
 
+def _active_watch_armed_times(session_id=None) -> dict[str, float]:
+    sql = """
+        SELECT created_by_session_id, created_at, watch_meta_json FROM schedule_jobs
+        WHERE job_kind = 'async_watch' AND status = 'active'
+          AND created_by_session_id IS NOT NULL
+    """
+    args = ()
+    try:
+        if session_id is not None:
+            sql += ' AND created_by_session_id = ?'
+            args = (_session_id(session_id, 'session_id'),)
+        with _connection(query_only=True) as conn:
+            if conn is None:
+                return {}
+            armed_times = {}
+            for sid, created_at, meta_json in conn.execute(sql, args):
+                armed_at = _watch_armed_at({
+                    'created_at': created_at,
+                    'watch_meta': json.loads(meta_json) if meta_json is not None else None,
+                })
+                armed_times[sid] = max(armed_times.get(sid, armed_at), armed_at)
+            return armed_times
+    except (OSError, sqlite3.Error, ScheduleValidationError, json.JSONDecodeError):
+        return {}
+
+
+def active_watch_armed_times() -> dict[str, float]:
+    return _active_watch_armed_times()
+
+
+def session_watch_armed_at(session_id) -> float | None:
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    return _active_watch_armed_times(session_id).get(session_id)
+
+
 def _update_watch_metadata(conn, job, meta, **fields):
     _update(conn, 'schedule_jobs', 'job_id', job['job_id'],
             dict(fields, watch_meta_json=json.dumps(meta, ensure_ascii=False)))
+
+
+def mark_watch_handoff(job_id, *, at=None, summary=None, team_controller_role_id=None,
+                       team_escalated_to_coordinator=None, update_handoff_at=True):
+    _check_job_id(job_id)
+    now = _now(at)
+    with _connection(write=True) as conn:
+        job = _find_job(conn, job_id, required=False)
+        if job is None or job['job_kind'] != 'async_watch' or job['status'] != 'active':
+            return None
+        meta = dict(job['watch_meta'] or {})
+        if update_handoff_at:
+            meta['handoff_at'] = now
+        _apply_watch_controller(meta, team_controller_role_id, team_escalated_to_coordinator)
+        summary = (summary or '').strip()
+        if summary and not (meta.get('summary') or '').strip():
+            meta['summary'] = summary
+        _update_watch_metadata(conn, job, meta, updated_at=now)
+        return dict(job, watch_meta=meta, updated_at=now)
 
 
 def _cancel_pending_watch_wakeups(conn, job, now, reason):
@@ -1217,6 +1458,41 @@ def _pause_watch(conn, job, now, *, reason, paused_by, is_error=False, last_erro
     _update_watch_metadata(conn, job, meta, **fields)
 
 
+def has_active_job_for_session(session_ids):
+    """Return True if any non-terminal schedule or async watch still targets one of `session_ids`."""
+    candidates = {str(sid).strip() for sid in (session_ids or ()) if isinstance(sid, str) and sid.strip()}
+    if not candidates:
+        return False
+    try:
+        with _connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT created_by_session_id, target_kind, target_config_json
+                FROM schedule_jobs
+                WHERE enabled = 1 OR status IN ('active', 'paused', 'paused_error')
+                """
+            ).fetchall()
+    except sqlite3.Error:
+        return False
+    for row in rows:
+        creator = (row['created_by_session_id'] or '').strip()
+        if creator in candidates:
+            return True
+        try:
+            cfg = json.loads(row['target_config_json'] or '{}')
+        except ValueError:
+            cfg = {}
+        if not isinstance(cfg, dict):
+            continue
+        if row['target_kind'] == 'script_check':
+            esc = cfg.get('escalate_target')
+            cfg = esc.get('target_config') if isinstance(esc, dict) else {}
+        target_sid = str((cfg or {}).get('session_id') or '').strip()
+        if target_sid in candidates:
+            return True
+    return False
+
+
 def pause_session_watches(session_id, *, reason, paused_by='user_followup', now=None):
     now = _now(now)
     with _connection(write=True) as conn:
@@ -1249,6 +1525,17 @@ def _probe_pause_fields(job, error, paused_by='probe_error'):
             'watch_meta_json': json.dumps(meta, ensure_ascii=False)}
 
 
+def _watch_limit_fields(job, paused_by):
+    meta = dict(job['watch_meta'], paused_by=paused_by, paused_reason=_WATCH_LIMIT_REASONS[paused_by],
+                paused_by_user_at=None)
+    return {'status': 'paused', 'enabled': False, 'next_run_at': None, 'last_error': None,
+            'watch_meta_json': json.dumps(meta, ensure_ascii=False)}
+
+
+def is_watch_parked(job):
+    return job['status'] == 'paused' and (job['watch_meta'] or {}).get('paused_by') in _WATCH_LIMIT_REASONS
+
+
 def consume_watch_wakeup(job_id, *, complete=True, final_error=None, now=None, run_id=None, trigger=None,
                          terminal_status='completed', paused_by=None):
     """Atomically spend chain budget and persist the callback intent, when running under the engine."""
@@ -1264,17 +1551,23 @@ def consume_watch_wakeup(job_id, *, complete=True, final_error=None, now=None, r
             if not run or run['job_id'] != job_id or run['status'] != 'running' or run['watch_trigger']:
                 return None
         chain = _chain(conn, job['root_run_id'])
-        exhausted = chain['remaining_wakeups'] <= 0
+        remaining = chain['remaining_wakeups']
+        chain_expired = now >= chain['expires_at']
+        if chain_expired or now >= job['expires_at']:
+            trigger = 'expired' if chain_expired or remaining <= 1 else 'stage_expired'
+            terminal_status, final_error = 'completed', None
+        elif trigger == 'expired' and remaining > 0:
+            # A concurrent extension can move the deadline before the expiry run consumes it.
+            return None
         changes = {'updated_at': now, 'last_error': final_error}
-        if terminal_status == 'paused_error':
+        if chain_expired or remaining <= 1:
+            changes.update(_watch_limit_fields(job, 'limit_expired' if chain_expired else 'limit_wakeups'))
+        elif terminal_status == 'paused_error':
             changes.update(_probe_pause_fields(job, final_error, paused_by or 'probe_error'))
-            if not exhausted:
-                changes['consecutive_failures'] = job['consecutive_failures'] + 1
-        elif complete or exhausted:
+            changes['consecutive_failures'] = job['consecutive_failures'] + 1
+        elif complete or trigger == 'stage_expired':
             changes.update(status='completed', enabled=False, next_run_at=None)
-        if exhausted:
-            if terminal_status != 'paused_error':
-                changes['last_error'] = '异步守望因果链的唤醒预算已耗尽'
+        if remaining <= 0:
             _update(conn, 'schedule_jobs', 'job_id', job_id, changes)
             return None
         changes['wakeup_count'] = job['wakeup_count'] + 1
@@ -1285,7 +1578,9 @@ def consume_watch_wakeup(job_id, *, complete=True, final_error=None, now=None, r
             _update(conn, 'schedule_runs', 'run_id', run_id, {
                 'watch_trigger': trigger, 'triggered_condition': trigger != 'probe_error',
             })
-        return dict(_find_job(conn, job_id), chain_wakeups=count, remaining_wakeups=chain['max_wakeups'] - count)
+        return dict(_find_job(conn, job_id), chain_wakeups=count, remaining_wakeups=remaining - 1,
+                    chain_expires_at=chain['expires_at'], stalled_wakeups=chain['stalled_wakeups'],
+                    watch_trigger=trigger)
 
 
 def _scheduled_key(job_id, scheduled_for):
@@ -1312,7 +1607,10 @@ def _record_terminal(conn, job, run, now):
     status = run['status']
     is_watch = job['job_kind'] == 'async_watch'
     auto_paused = False
-    if is_watch and run['watch_trigger'] == 'probe_error':
+    if is_watch and is_watch_parked(job):
+        # Callback failures belong to the run and do not overwrite a budget parking reason.
+        pass
+    elif is_watch and run['watch_trigger'] == 'probe_error':
         # The callback intent already persisted the probe's failure and circuit breaker.
         auto_paused = job['status'] == 'paused_error'
     elif status == 'failed':
@@ -1435,7 +1733,10 @@ def claim_watch_wakeup(run_id, *, target_session_id, request_id):
             UPDATE schedule_runs SET target_session_id = ?, request_id = ?
             WHERE run_id = ? AND {_PENDING_WATCH_WAKEUP} AND EXISTS (
                 SELECT 1 FROM schedule_jobs WHERE job_id = schedule_runs.job_id
-                    AND job_kind = 'async_watch' AND status != 'paused'
+                    AND job_kind = 'async_watch' AND (
+                        status != 'paused' OR json_extract(watch_meta_json, '$.paused_by')
+                            IN ('limit_expired', 'limit_wakeups', 'limit_stalled')
+                    )
             )
         """, (target_session_id, request_id, run_id)).rowcount
         return _find_run(conn, run_id) if claimed else None

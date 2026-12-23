@@ -11,8 +11,8 @@ from weakref import WeakValueDictionary, ref
 RAW_FILE_CACHE_MAX_ENTRIES = 48
 RAW_FILE_CACHE_MAX_BYTES = 64 * 1024 * 1024
 RAW_FILE_CACHE_IDLE_TTL = 600.0
-FORMATTED_CACHE_MAX = 64
-FORMATTED_CACHE_MAX_BYTES = 48 * 1024 * 1024
+FORMATTED_CACHE_MAX = 160
+FORMATTED_CACHE_MAX_BYTES = 128 * 1024 * 1024
 IMAGE_CACHE_MAX_ENTRIES = 48
 IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024
 TRANSCRIPT_READ_BLOCK_BYTES = 1024 * 1024
@@ -22,16 +22,62 @@ _image_reads = threading.local()
 _MISSING = object()
 
 
+_CONTAINER_TYPES = frozenset((dict, list, tuple, set, frozenset))
+_ROW_LIST_NAMES = ('messages', 'entries', 'result', 'items')
+
+
 def _estimated_bytes(key, value, limit):
-    """Account scalar payloads inline and visit each retained container once."""
-    total = 256
+    return 256 + estimate_item_bytes(value, limit - 256, key=key)
+
+
+def estimate_item_bytes(value, limit, *, key=_MISSING):
+    """Weigh transcript rows shallowly and retain accounting for nested payloads."""
+    size = sys.getsizeof
+    total = 0
     seen = set()
-    pending = [key, value]
-    containers = (dict, list, tuple, set, frozenset)
+    pending = [value] if key is _MISSING else [key, value]
+    # The common caches wrap record lists in a small envelope. Visit each
+    # record in that list directly, without a stack entry per message.
+    rows = []
+    if type(value) is dict:
+        rows = [value[name] for name in _ROW_LIST_NAMES if type(value.get(name)) is list]
+        result = value.get('result')
+        if type(result) is dict and type(result.get('messages')) is list:
+            rows.append(result['messages'])
+    for records in rows:
+        if id(records) in seen:
+            continue
+        seen.add(id(records))
+        total += size(records)
+        if total > limit:
+            return total
+        for record in records:
+            if type(record) is not dict:
+                pending.append(record)
+                continue
+            identity = id(record)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            total += size(record) + len(record) * 64
+            for name, child in record.items():
+                if type(name) is not str:
+                    pending.append(name)
+                elif len(name) > 14 or not name.isascii():
+                    total += max(0, size(name) - 64)
+                child_type = type(child)
+                if child_type in (str, int, float, bool, bytes, bytearray, type(None)):
+                    total += size(child)
+                else:
+                    pending.append(child)
+            if total > limit:
+                return total
+
     while pending:
         item = pending.pop()
-        if not isinstance(item, containers):
-            total += sys.getsizeof(item)
+        kind = type(item)
+        if kind not in _CONTAINER_TYPES and not isinstance(item, (dict, list, tuple, set, frozenset)):
+            total += size(item)
             if total > limit:
                 return total
             continue
@@ -39,33 +85,27 @@ def _estimated_bytes(key, value, limit):
         if identity in seen:
             continue
         seen.add(identity)
-        total += sys.getsizeof(item)
+        total += size(item)
         if isinstance(item, dict):
-            total += len(item) * 64  # usual short keys, separately retained
+            total += len(item) * 64
             for name in item:
-                if isinstance(name, str):
-                    if len(name) > 64:
-                        total += sys.getsizeof(name)
-                elif isinstance(name, containers):
-                    pending.append(name)
+                if type(name) is str:
+                    if len(name) > 14 or not name.isascii():
+                        total += max(0, size(name) - 64)
                 else:
-                    total += sys.getsizeof(name)
+                    pending.append(name)
             values = item.values()
         else:
             values = item
         for child in values:
-            if isinstance(child, (str, bytes, bytearray)):
-                total += sys.getsizeof(child)
-            elif child is None or isinstance(child, (int, float, bool)):
-                total += 32
-            elif isinstance(child, containers):
+            child_type = type(child)
+            if child_type in _CONTAINER_TYPES or (child_type not in (str, int, float, bool, bytes, bytearray, type(None))
+                                                  and isinstance(child, (dict, list, tuple, set, frozenset))):
                 pending.append(child)
             else:
-                total += sys.getsizeof(child)
+                total += size(child)
             if total > limit:
                 return total
-        if total > limit:
-            return total
     return total
 
 
@@ -112,7 +152,7 @@ class BoundedTranscriptCache(MutableMapping):
     def __setitem__(self, key, value):
         self.touch(key, value)
 
-    def touch(self, key, value=_MISSING, *, max_entries=None):
+    def touch(self, key, value=_MISSING, *, max_entries=None, weight=None):
         """Reweigh a mutated value. A parser can also return an entry it took out of the cache."""
         if value is _MISSING:
             try:
@@ -123,7 +163,8 @@ class BoundedTranscriptCache(MutableMapping):
         else:
             replace = True
         budget = self._budget
-        weight = _estimated_bytes(key, value, budget.max_bytes)
+        if type(weight) is not int or weight <= 0:
+            weight = _estimated_bytes(key, value, budget.max_bytes)
         address = (self._namespace, key)
         with budget.lock:
             now = time.monotonic()
@@ -343,11 +384,11 @@ def _image_cache(board):
     return cache
 
 
-def get_formatted_transcript(board, session_id, cache_key):
+def get_formatted_transcript(board, session_id, cache_key=_MISSING):
     with _transcript_lock(board):
         cache = _formatted_cache(board)
         entry = cache.get(session_id)
-        if entry is None or entry.get('key') != cache_key:
+        if entry is None or (cache_key is not _MISSING and entry.get('key') != cache_key):
             return None
         dependency = entry.get('_image_dependency')
         if dependency is not None:
@@ -359,7 +400,7 @@ def get_formatted_transcript(board, session_id, cache_key):
         return entry
 
 
-def put_formatted_transcript(board, session_id, cache_key, entry, max_entries=FORMATTED_CACHE_MAX):
+def put_formatted_transcript(board, session_id, cache_key, entry, max_entries=FORMATTED_CACHE_MAX, *, weight=None):
     stored = dict(entry, key=cache_key)
     with _transcript_lock(board):
         if stored.pop('images_map', None):
@@ -368,7 +409,7 @@ def put_formatted_transcript(board, session_id, cache_key, entry, max_entries=FO
                 return stored
             stored['_image_dependency'] = session_id, ref(locations)
         cache = _formatted_cache(board)
-    cache.touch(session_id, stored, max_entries=max_entries)
+    cache.touch(session_id, stored, max_entries=max_entries, weight=weight)
     return stored
 
 
@@ -378,7 +419,7 @@ def get_transcript_snapshot(board, namespace, session_id, stamp):
     return get_formatted_transcript(board, (namespace, session_id), stamp)
 
 
-def put_transcript_snapshot(board, namespace, session_id, stamp, result, **extra):
+def put_transcript_snapshot(board, namespace, session_id, stamp, result, *, weight=None, **extra):
     if namespace == 'host':
         image_entry = extra.get('image_entry')
         # The index lives in the image cache. Core readers still expect this key.
@@ -391,7 +432,7 @@ def put_transcript_snapshot(board, namespace, session_id, stamp, result, **extra
         'message_count': len(result['messages']),
         'result': result,
         **extra,
-    })
+    }, weight=weight)
 
 
 def publish_transcript_images(board, session_id, path, messages, images):

@@ -268,26 +268,66 @@ class WorktreeCoreTests(GitWorktreeFixture):
         commit = 'auto_commit_main_after_deploy'
         isolated = 'enforce_isolated_writes'
         sync = 'sync_remote_before_deploy'
-        self.assertEqual(self.store.get_settings(), {merge: True, commit: True, isolated: True, sync: True})
+        deploy = 'auto_deploy_after_merge'
+        defaults = {merge: True, commit: True, isolated: True, sync: True, deploy: True}
+        self.assertEqual(self.store.get_settings(), defaults)
         self.assertEqual(
-            self.store.set_settings({merge: False}), {merge: False, commit: True, isolated: True, sync: True},
+            self.store.set_settings({merge: False}), {**defaults, merge: False},
         )
         self.assertEqual(
-            self.store.set_settings({commit: False}), {merge: False, commit: False, isolated: True, sync: True},
+            self.store.set_settings({commit: False}), {**defaults, merge: False, commit: False},
         )
+        saved = {**defaults, commit: False, sync: False, deploy: False}
         self.assertEqual(
-            self.store.set_settings({merge: True, commit: False, sync: False}),
-            {merge: True, commit: False, isolated: True, sync: False},
+            self.store.set_settings({merge: True, commit: False, sync: False, deploy: False}), saved,
         )
-        for key in (merge, commit, sync):
+        for key in (merge, commit, sync, deploy):
             for invalid in (None, 0, 1, 'false', [], {}):
                 with self.subTest(key=key, invalid=invalid), self.assertRaises(ValueError):
                     self.store.set_settings({key: invalid})
         with self.assertRaises(ValueError):
             self.store.set_settings({merge: False, 'unknown': True})
-        self.assertEqual(
-            get_worktree_store(self.data).get_settings(), {merge: True, commit: False, isolated: True, sync: False},
-        )
+        self.assertEqual(get_worktree_store(self.data).get_settings(), saved)
+
+    def test_inspect_no_changes_leaves_both_checkouts_untouched(self):
+        row, path = self.create()
+        (self.repo / 'example.txt').write_text('uncommitted main changes\n')
+        main_before = self.snapshot()
+        index = Path(self.git(path, 'rev-parse', '--absolute-git-dir').stdout.strip()) / 'index'
+        index_before = index.read_bytes(), index.stat().st_mtime_ns
+
+        with patch.object(worktree, '_repo_lock') as lock, \
+                patch.object(worktree, 'dirty_files', wraps=worktree.dirty_files) as probe:
+            result = worktree.inspect_no_changes(row, target_branch='refs/heads/main', store=self.store)
+        lock.assert_not_called()
+        probe.assert_called_once_with(str(path))
+        self.assertEqual(result, {
+            'no_changes': True, 'target_branch': 'main', 'head_commit': row['base_commit'],
+            'merged_commit': row['base_commit'], 'merge_changes': worktree._collect_merge_changes(
+                self.repo, row['base_commit'], row['base_commit'], row['base_commit'], already_merged=True,
+            ),
+        })
+        self.assertEqual(self.snapshot(), main_before)
+        self.assertEqual((index.read_bytes(), index.stat().st_mtime_ns), index_before)
+        self.assertNotIn('merged_commit', self.store.get_worktree(row['session_id'])['meta'])
+
+    def test_inspect_no_changes_defers_changes_operations_and_errors(self):
+        row, path = self.create()
+        for branch in ('missing', row['branch_name']):
+            self.assertIsNone(worktree.inspect_no_changes(row, target_branch=branch, store=self.store))
+        git_dir = Path(self.git(path, 'rev-parse', '--absolute-git-dir').stdout.strip())
+        operation = git_dir / 'CHERRY_PICK_HEAD'
+        operation.write_text(row['base_commit'] + '\n')
+        self.assertIsNone(worktree.inspect_no_changes(row, store=self.store))
+        operation.unlink()
+        for exc in (worktree.WorktreeError('Git status failed'), OSError('unavailable')):
+            with patch.object(worktree, 'dirty_files', side_effect=exc):
+                self.assertIsNone(worktree.inspect_no_changes(row, store=self.store))
+        self.assertIsNone(worktree.inspect_no_changes({**row, 'worktree_path': str(path / 'missing')}, store=self.store))
+        (path / 'example.txt').write_text('isolated changes\n')
+        self.assertIsNone(worktree.inspect_no_changes(row, store=self.store))
+        self.commit(path, 'Unmerged isolated changes')
+        self.assertIsNone(worktree.inspect_no_changes(row, store=self.store))
 
     def test_auto_merge_no_changes_and_disabled_recheck_do_not_commit(self):
         row, path = self.create()
@@ -354,6 +394,8 @@ class WorktreeCoreTests(GitWorktreeFixture):
         self.assertEqual(merged['state'], 'merged')
         original = merged['merge_changes']
         self.assertEqual((original['summary'], original['summary_source']), ('保留首轮改动', 'commit'))
+        inspected = worktree.inspect_no_changes(merged['record'], store=self.store)
+        self.assertEqual(inspected['merge_changes'], original)
 
         result = worktree.auto_merge_worktree(merged['record'], store=self.store)
 

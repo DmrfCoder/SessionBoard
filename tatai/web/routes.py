@@ -42,11 +42,12 @@ from read_session import concise_messages, session_metadata
 import session_hosts
 
 from tatai import identity, paths, storage
-from tatai.core import archive_bridge, hook_protocol, runtime_updater, schedule_store, worktree_integrator
+from tatai.storage.wal_keeper import db_and_wal_signature
+from tatai.core import archive_bridge, goal_ledger, hook_protocol, runtime_updater, schedule_store, worktree_integrator
 from tatai.core.approvals.policy import HOST as TIER_HOST, TURBO as TIER_TURBO
 from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
-from tatai.core.events import board_signature, cached_host_stamp_probe, content_stamp, worktree_view_snapshot
+from tatai.core.events import _worktree_snapshot, board_signature, cached_host_stamp_probe, content_stamp
 from tatai.core.followup_state import _is_cli_runner, single_model_task_view
 from tatai.core.mid_turn import session_followup_wait_reason, session_supports_mid_turn_followup
 from tatai.core.outbox import build_session_outbox, list_unlanded_by_session
@@ -70,10 +71,14 @@ from tatai.web.auth import (
     DEFAULT_BOOTSTRAP_TTL, bootstrap_error_html, is_mermaid_frame_path, is_preview_frame_path,
     is_visual_sandbox_path, validate_next_path,
 )
-from tatai.web.handlers import workflow, worktree
+from tatai.web.handlers import goals, workflow, worktree
 from tatai.web.handlers.codex import _is_app_bridge
+from tatai.web.handlers.capability_sync import CAPABILITY_GET_ROUTES, CAPABILITY_POST_ROUTES, CAPABILITY_PUT_ROUTES
 from tatai.web.handlers.schedules import ScheduleHandlers
-from tatai.web.handlers.sessions import load_custom_titles, load_ui_preferences, save_ui_preferences, set_custom_session_title
+from tatai.web.handlers.sessions import (
+    apply_topic_fields, build_recent_topics, load_custom_titles, load_session_topics,
+    can_sync_private_ui_preferences, load_ui_preferences, normalize_topic_field, save_ui_preferences, set_custom_session_title,
+)
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 from tatai.web.limits import MAX_PROMPT_BODY
 from tatai.web.static import (
@@ -87,6 +92,10 @@ _LOG = logging.getLogger(__name__)
 CLAUDE_LAUNCH_PATH_RE = re.compile('^/api/claude-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
 ANTIGRAVITY_LAUNCH_PATH_RE = re.compile('^/api/antigravity-launch/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$')
 MESSAGE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/messages$')
+NAMESPACED_MESSAGE_PATH_RE = re.compile('^/api/sessions/([a-z0-9][a-z0-9_-]{0,63}):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/messages$')
+NODE_HEALTH_RE = re.compile('^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/health$')
+NODE_MESSAGES_RE = re.compile('^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/messages$')
+NODE_FOLLOWUP_RE = re.compile('^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/followup$')
 ARCHIVE_BINDING_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive-binding$')
 IMAGE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/images/(\\d+)/(\\d+)$')
 UPLOAD_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/uploads$')
@@ -97,14 +106,17 @@ WORKTREE_GET_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/worktree/(sta
 WORKTREE_POST_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/worktree/(merge-preview|merge|resolve-conflict|skip-integration|integrator-deploy|integrator-troubleshoot|integrator-dismiss-blocker|integrator-cancel-queue|deploy-callback|remove|wait-promote|wait-cancel|settings)$')
 SCHEDULE_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})')
 SCHEDULE_RUNS_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})/runs')
-SCHEDULE_ACTION_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})/(delete|pause|resume|run-now)')
+SCHEDULE_ACTION_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})/(delete|pause|resume|extend|run-now)')
 SCHEDULE_CANCEL_PATH_RE = re.compile(r'/api/schedules/runs/(srun_[0-9a-f]{16})/cancel')
 QUESTIONS_PATH_RE = re.compile('^/api/sessions/([0-9a-f-]{36})/questions$')
 READ_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/read$')
+VIEWED_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/viewed$')
 ARCHIVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive$')
 PIN_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/pin$')
 TITLE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/title$')
+TOPIC_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/topic$')
 TEAM_SESSION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/team$')
+GOALS_SESSION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/goals$')
 INTERRUPT_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/interrupt$')
 CONFIRMATION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation$')
 CONFIRMATION_RESOLVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation/resolve$')
@@ -481,12 +493,16 @@ def _serialize_session_watch(job):
     meta = job.get('watch_meta') or {}
     view = {key: job.get(key) for key in (
         'job_id', 'name', 'status', 'root_run_id', 'interval_seconds', 'next_run_at', 'expires_at',
+        'chain_expires_at',
     )}
     view.update(mode=job.get('mode') or ('observe' if job.get('target_kind') == 'script_check'
                     and (job.get('target_config') or {}).get('condition') == 'observe'
                     else 'predicate' if job.get('target_kind') == 'script_check' else 'relay'),
                 wakeup_count=job.get('wakeup_count', 0), chain_wakeups=job.get('chain_wakeups', 0),
-                max_wakeups=job.get('max_wakeups', 6),
+                max_wakeups=job.get('max_wakeups', schedule_store.DEFAULT_WATCH_MAX_WAKEUPS),
+                stalled_wakeups=job.get('stalled_wakeups', 0),
+                can_extend=job.get('status') in ('active', 'paused', 'paused_error'),
+                default_extend_seconds=schedule_store.DEFAULT_EXTEND_SECONDS,
                 last_error=str(job.get('last_error') or '')[:240] or None,
                 consecutive_failures=int(job.get('consecutive_failures') or 0))
     view.update({key: meta.get(key, '') for key in ('summary', 'stage')})
@@ -540,6 +556,8 @@ class _EncodedSessionRow:
     provider: str
     group_input: tuple | None
     encoded: bytes
+    archived: bool = False
+    integrator: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -554,6 +572,7 @@ class _EncodedSessionRows:
     fragments: list
     providers: set
     cache: _SessionRowCache
+    items: tuple = ()  # tuple of (sid, provider, archived, integrator, encoded)
 
 
 def _materialize_session_rows(projected, reused, cache_keys, previous, context, project_roots):
@@ -572,29 +591,34 @@ def _materialize_session_rows(projected, reused, cache_keys, previous, context, 
         project_groups.apply(inputs, project_roots)
         groups = {key: (row['project_root'], row['project_name']) for key, row in zip(group_inputs, inputs)}
 
-    fragments, providers, cached = [], set(), {}
+    fragments, providers, cached, items = [], set(), {}, []
     for (_, sid), group, task, row in ordered:
         if row is not None:
             if group is not None and groups is not previous.groups and groups[group] != previous.groups[group]:
                 task = json.loads(row.encoded)
                 task['project_root'], task['project_name'] = groups[group]
                 row = _EncodedSessionRow(row.source, row.key, row.endpoint, row.sort_key, row.provider, group,
-                                         json.dumps(task, ensure_ascii=False).encode('utf-8'))
+                                         json.dumps(task, ensure_ascii=False).encode('utf-8'),
+                                         archived=row.archived, integrator=row.integrator)
             cached[sid] = row
-            provider, encoded = row.provider, row.encoded
+            provider, encoded, archived, integrator = row.provider, row.encoded, row.archived, row.integrator
         else:
             root, name = groups[group] if group is not None else ('', task.get('project_name') or project_groups.FALLBACK_NAME)
             task.update(project_root=root, project_name=name)
             provider = task.get('provider') or 'codex'
+            archived = bool(task.get('board_archived'))
+            integrator = bool(task.get('is_repo_integrator'))
             encoded = json.dumps(task, ensure_ascii=False).encode('utf-8')
             if sid in cache_keys:
                 source, key = cache_keys[sid]
                 permissions = task['permission_tier'], task['permission_override']
                 cached[sid] = _EncodedSessionRow(source, (*key, permissions), task['endpoint'],
-                                                 _session_sort_key(task), provider, group, encoded)
+                                                 _session_sort_key(task), provider, group, encoded,
+                                                 archived=archived, integrator=integrator)
         fragments.append(encoded)
         providers.add(provider)
-    return _EncodedSessionRows(fragments, providers, _SessionRowCache(context, cached, groups))
+        items.append((sid, provider, archived, integrator, encoded))
+    return _EncodedSessionRows(fragments, providers, _SessionRowCache(context, cached, groups), tuple(items))
 
 
 def _session_summary_rows(server, *, is_local, session_id=None, prune_children=False,
@@ -626,8 +650,26 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         agy_bridge_ready = antigravity_mid_turn_bridge_ready(server, probe_direct=True)
     if readonly is None:
         readonly = storage.get_all_session_prefs(worktree.worktree_store(server).data_dir, 'worktree')
-    records, deployments, children, integrators, conflicts, wt_snapshot = worktree_view_snapshot(
-        server, session_id=session_id,
+    wt_store = worktree.worktree_store(server)
+    wt_snapshot = _worktree_snapshot(server, wt_store)
+    records = wt_store.list_worktrees() if wt_snapshot is None else wt_snapshot['worktrees']
+    deployments = worktree.deployment_records(server, records=records)
+    conflicts = worktree.conflict_records(server, records=records)
+    children = worktree_integrator.hidden_session_ids(
+        server, rows=None if wt_snapshot is None else wt_snapshot['repo_integrators'],
+    )
+    slim_list = slim and session_id is None
+
+    def integrator_stamp(task):
+        return content_stamp(
+            server, task, continuations=continuations_map, outbox_stamps=outbox_stamps,
+            team_flags=team_flags, deploy_records=deployments, team_stamp_meta=team_stamp_meta,
+            team_ledger_stamps=team_ledger_stamps, _probe=host_probe,
+        )
+
+    integrators = worktree_integrator.integrator_session_views(
+        server, session_id=session_id, snapshot=wt_snapshot, slim=slim_list,
+        content_stamp_for=integrator_stamp if slim_list else None,
     )
     list_snapshot = getattr(perms, 'list_snapshot', None)
     permission_snapshot = list_snapshot() if callable(list_snapshot) else None
@@ -641,7 +683,9 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         board_state = _board_state(server)
         pinned_map = dict(_board_dict(board_state, 'pinned_sessions'))
         custom_titles = dict(_board_dict(board_state, 'custom_titles'))
+        session_topics = dict(_board_dict(board_state, 'session_topics'))
         read_markers = dict(_board_dict(board_state, 'read_markers'))
+        viewed_markers = dict(_board_dict(board_state, 'viewed_markers'))
         followups = {sid: dict(row) for sid, row in _board_dict(board_state, 'followups').items()
                      if isinstance(row, dict)}
         rollout_paths = dict(_board_dict(board_state, 'rollout_paths'))
@@ -659,6 +703,8 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             source_rows = dict(server.sessions.items())
             pending_cli = set(_board_dict(board_state, 'pending_cli_followups'))
             post_deploy = set(worktree._main_deploy_state(server)[1])
+    summary_fn = getattr(goal_ledger, "list_public_ledger_summaries", None)
+    goal_summaries = summary_fn(list(source_rows)) if callable(summary_fn) else {}
     session_view = SimpleNamespace(followups=followups, sessions=source_rows)
     hidden_deploys = worktree.hidden_deploy_session_ids(
         server, records=deployments, integrator_children=children, launches=launches,
@@ -671,10 +717,16 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             watches = schedule_store.list_watches_by_session(include_paused=True)
         except Exception as exc:
             _LOG.warning('Unable to load session watches (%s)', type(exc).__name__)
-    active_watch_sids = (
-        {sid for sid, jobs in watches.items() if any(job['status'] == 'active' for job in jobs)}
-        if watches is not None else schedule_store.active_watch_session_ids()
-    )
+    if watches is None:
+        active_watch_armed = schedule_store.active_watch_armed_times()
+    else:
+        active_watch_armed = {}
+        for sid, jobs in watches.items():
+            armed_at = max((schedule_store._watch_armed_at(job) for job in jobs if job['status'] == 'active'),
+                           default=None)
+            if armed_at is not None:
+                active_watch_armed[sid] = armed_at
+    active_watch_sids = set(active_watch_armed)
     watches = watches or {}
     from tatai.core import team_orchestrator
     active_team_runs = team_orchestrator.active_team_run_ids()
@@ -685,6 +737,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         store = worktree.worktree_store(server)
         settings = store.get_settings() if wt_snapshot is None else wt_snapshot['settings']
         context = (is_local, include_questions, agy_mode, agy_bridge_ready, settings['auto_merge_on_complete'],
+                   settings['auto_deploy_after_merge'],
                    tuple((project_roots or {}).items()))
         eligible_rows = row_cache.rows if row_cache.context[:-1] == context else {}
         by_id, by_path = worktree._bound_records(store, records=records)
@@ -751,14 +804,15 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                     return None
                 worker_key = (worker_stamp, tuple((row_revs.get(wsid), worker) for wsid, worker in workers))
             return (
-                revision, custom_titles.get(sid), pinned_map.get(sid), read_markers.get(sid, 0),
+                revision, custom_titles.get(sid), session_topics.get(sid), pinned_map.get(sid), read_markers.get(sid, 0),
+                viewed_markers.get(sid, 0),
                 archived_sessions.get(sid), (readonly.get(sid) or {}).get('main_readonly') is True,
                 continuations_map.get(sid),
                 (antigravity_transcripts.get(sid) if provider == 'antigravity' else
                  claude_transcripts.get(sid) if provider == 'claude' else None),
                 rollout_paths.get(sid) if provider == 'codex' else None,
                 host_stamp, entry, team_ledger_stamps.get(sid) if team_ledger_stamps is not None else None,
-                meta, is_team, has_history, worker_key,
+                meta, is_team, has_history, worker_key, goal_summaries.get(sid),
             )
 
     dirty = []
@@ -792,20 +846,31 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             task['async_watches'] = [_serialize_session_watch(job) for job in watches[task['session_id']]]
         if task.get('is_repo_integrator'):
             task['supports_mid_turn_followup'] = False
-            task['content_stamp'] = content_stamp(
-                server, task, continuations=continuations_map, outbox_stamps=outbox_stamps,
-                team_flags=team_flags, deploy_records=deployments, team_stamp_meta=team_stamp_meta,
-                team_ledger_stamps=team_ledger_stamps, _probe=host_probe,
-            )
-            active_run_sid = (task.get('integrator') or {}).get('active_run_session_id')
+            if not slim_list:
+                task['content_stamp'] = integrator_stamp(task)
+            active_run_sid = worktree_integrator.active_run_session_id(task.get('integrator'))
+            task.update(pending_approvals=0, needs_approval=False)
             if active_run_sid:
-                question_views.append((
-                    task,
-                    _question_sids_for_session(
-                        active_run_sid, team_ids=team_ids, single_targets=single_targets,
-                        team_summaries=team_summaries,
-                    ),
-                ))
+                run_sids = _question_sids_for_session(
+                    active_run_sid, team_ids=team_ids, single_targets=single_targets,
+                    team_summaries=team_summaries,
+                )
+                lookup_sids = list(dict.fromkeys([active_run_sid, *run_sids]))
+                task['pending_approvals'] = sum(pending_counts.get(sid, 0) for sid in lookup_sids)
+                task['needs_approval'] = bool(task['pending_approvals']) or any(
+                    followups.get(sid, {}).get('status') == 'needs_approval' for sid in lookup_sids
+                )
+                for sid in lookup_sids:
+                    child = source_rows.get(sid) or {}
+                    for key in ('desktop_awaiting_question', 'needs_input'):
+                        if child.get(key):
+                            task[key] = True
+                    if child.get('awaiting_question'):
+                        task['needs_input'] = True
+                        task['awaiting'] = 'question'
+                    elif child.get('awaiting') == 'question':
+                        task['awaiting'] = 'question'
+                question_views.append((task, lookup_sids))
             continue
         task.setdefault('provider', 'codex')
         task.setdefault('native_session_id', task['session_id'])
@@ -820,6 +885,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         task['custom_title'] = custom_title
         if custom_title:
             task['title'] = custom_title
+        apply_topic_fields(task, session_topics.get(sid))
         tpath_hint = (
             antigravity_transcripts.get(native_sid) if task['provider'] == 'antigravity'
             else claude_transcripts.get(native_sid) if task['provider'] == 'claude'
@@ -975,15 +1041,24 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         if (data or {}).get('pending') or task.get('needs_input') or task.get('needs_approval'):
             task['supports_mid_turn_followup'] = False
     if sessions:
-        worktree.annotate_sessions(server, sessions, records=records, readonly=readonly, snapshot=wt_snapshot)
+        worktree.annotate_sessions(server, sessions, records=records, readonly=readonly, snapshot=wt_snapshot,
+                                   slim=slim_list)
     for task in summaries:
         sid = task['session_id']
+        if sid in goal_summaries:
+            task['goal_ledger'] = goal_summaries[sid] if slim else goal_ledger.serialize_public_ledger(sid)
+        else:
+            task.pop('goal_ledger', None)
         if task.get('worktree_conflict_running'):
             task['supports_mid_turn_followup'] = False
         task['unread'] = worktree.business_session_unread(
-            task, read_markers.get(sid, 0), active_watch=sid in active_watch_sids,
+            task, read_markers.get(sid, 0), watch_armed_at=active_watch_armed.get(sid),
         )
-        for key in ('app_unread', '_conflict_business_activity', '_conflict_alert_unread', '_deploy_terminal_notice_unread'):
+        task['unread_viewed'] = worktree.business_session_unread_viewed(
+            task, viewed_markers.get(sid, 0), unread=task['unread'],
+        )
+        for key in ('app_unread', '_conflict_business_activity', '_conflict_alert_unread',
+                    '_conflict_alert_at', '_deploy_terminal_notice_unread'):
             task.pop(key, None)
         task['board_archived'] = board_archived(task, archived_sessions.get(sid))
     if row_cache is not None:
@@ -1034,8 +1109,17 @@ def _with_session_summary(handler, body, *, server=None):
     return body
 
 
-_SESSIONS_CACHE_LIMIT = 4
-_SESSION_ROW_CACHE_LIMIT = 2
+_SESSIONS_CACHE_LIMIT = 8
+_SESSION_ROW_CACHE_LIMIT = 4
+_SESSIONS_DELTA_HISTORY_LIMIT = 64
+_SINCE_REV_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
+
+
+@dataclass(frozen=True, slots=True)
+class _DeltaSnapshot:
+    rev: str
+    order: tuple
+    hashes: dict
 
 
 @dataclass
@@ -1045,6 +1129,13 @@ class _SessionsResponse:
     etag: str
     compressed: bytes | None = None
     compression_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    rev: str = ''
+    order: tuple = ()
+    hashes: dict = field(default_factory=dict)
+    fragments_by_id: dict = field(default_factory=dict)
+    envelope_tail: bytes = b''
+    booted_at: object = None
+    include_archived: bool = True
 
 
 @dataclass
@@ -1112,7 +1203,7 @@ def _session_list_memory(server, child_ids=()):
         extra_state = {name: dict(_board_dict(state, name)) for name in (
             'pinned_sessions', 'claude_stop_requests', 'antigravity_stop_requests',
             'pending_cli_followups', 'rollout_paths', 'claude_transcripts', 'antigravity_transcripts',
-            'custom_titles', 'read_markers', 'archived_sessions',
+            'custom_titles', 'session_topics', 'read_markers', 'viewed_markers', 'archived_sessions',
         )}
         _, deploy_results, _ = worktree._main_deploy_state(server)
         deploy_results = dict(deploy_results)
@@ -1191,37 +1282,81 @@ def _session_list_inputs(server, include_known_computers):
     payload = {
         'booted_at': server.booted_at, 'relay_connected': relay_connected(), 'trae': session_hosts.status(),
         'claude': claude_status(server), 'antigravity': antigravity_status(server),
-        'installed_hosts': _installed_hosts_map(server, sessions=[]),
+        'installed_hosts': _installed_hosts_map(server, sessions=None),
         'ui_preferences': load_ui_preferences(server, include_known_computers=include_known_computers),
     }
     # The SSE signature covers transcript/ledger changes. The list also exposes
     # metadata and runtime controls that may change without changing a transcript.
     fingerprint = sha256(repr((
         signature, memory_stamp, cli_continuations.all_continuations(), questions, readonly,
-        generation[0], generation[-2:], project_roots, agy_bridge_ready, payload,
+        generation[0], generation[-2:], db_and_wal_signature(paths.DATA_DIR / "goal-ledger.sqlite3"),
+        project_roots, agy_bridge_ready, payload,
     )).encode('utf-8', errors='backslashreplace')).digest()
     return (fingerprint, readonly, project_roots, payload, not expired_questions, agy_bridge_ready,
             memory_stamp, generation, questions[-1])
 
 
-def _encode_sessions(fingerprint, payload, *, fragments=None):
+def _encode_sessions(fingerprint, payload, *, fragments=None, rev='', order=(), hashes=None,
+                     fragments_by_id=None, include_archived=True):
+    booted_at = payload['booted_at']
+    tail = json.dumps({key: value for key, value in payload.items() if key not in {'booted_at', 'sessions'}},
+                      ensure_ascii=False).encode('utf-8')
     if fragments is None:
         encoded = json.dumps(payload, ensure_ascii=False).encode('utf-8')
     else:
         # Encode the small envelope with the same field order and JSON defaults as send_json.
-        boot = json.dumps(payload['booted_at'], ensure_ascii=False).encode('utf-8')
-        tail = json.dumps({key: value for key, value in payload.items() if key not in {'booted_at', 'sessions'}},
-                          ensure_ascii=False).encode('utf-8')
+        boot = json.dumps(booted_at, ensure_ascii=False).encode('utf-8')
         prefix = b'{"booted_at": ' + boot + b', "sessions": ['
         suffix = b'], ' + tail[1:]
         if len(fragments) < 2:
             encoded = b''.join((prefix, *fragments, suffix))
         else:
             encoded = b', '.join((prefix + fragments[0], *fragments[1:-1], fragments[-1] + suffix))
-    return _SessionsResponse(fingerprint, encoded, f'"{sha256(encoded).hexdigest()[:24]}"')
+    return _SessionsResponse(
+        fingerprint, encoded, f'"{sha256(encoded).hexdigest()[:24]}"',
+        rev=rev, order=order, hashes=hashes or {}, fragments_by_id=fragments_by_id or {},
+        envelope_tail=tail, booted_at=booted_at, include_archived=include_archived,
+    )
 
 
-def _send_sessions_response(handler, entry):
+def _send_encoded_json_bytes(handler, encoded, etag):
+    from tatai.web.handler import GZIP_MIN_BYTES, _accepts_gzip, _etag_matches
+
+    headers = {'Vary': 'Accept-Encoding'}
+    if _etag_matches(handler.headers.get('If-None-Match'), etag):
+        handler._send_not_modified(etag, 'no-store', headers)
+        return
+    headers['ETag'] = etag
+    if len(encoded) >= GZIP_MIN_BYTES and _accepts_gzip(handler.headers):
+        encoded = gzip.compress(encoded, compresslevel=1 if len(encoded) >= 65536 else 5, mtime=0)
+        headers['Content-Encoding'] = 'gzip'
+    handler.send_bytes(200, encoded, 'application/json; charset=utf-8', extra_headers=headers)
+
+
+def _send_sessions_response(handler, entry, *, base_snap=None):
+    if base_snap is not None and entry.rev and entry.envelope_tail:
+        upserted_fragments = [
+            entry.fragments_by_id[sid]
+            for sid in entry.order
+            if base_snap.hashes.get(sid) != entry.hashes[sid]
+        ]
+        # Fall back to the cached full snapshot when more than half of rows changed.
+        if len(upserted_fragments) <= max(4, len(entry.order) // 2):
+            removed = [sid for sid in base_snap.order if sid not in entry.hashes]
+            order_changed = entry.order != base_snap.order
+            parts = [
+                b'{"booted_at": ', json.dumps(entry.booted_at, ensure_ascii=False).encode('utf-8'),
+                b', "delta": true, "base_rev": ', json.dumps(base_snap.rev, ensure_ascii=False).encode('utf-8'),
+                b', "upserted": [', b', '.join(upserted_fragments),
+                b'], "removed": ', json.dumps(removed, ensure_ascii=False).encode('utf-8'),
+            ]
+            if order_changed:
+                parts.extend([b', "order": ', json.dumps(list(entry.order), ensure_ascii=False).encode('utf-8')])
+            parts.extend([b', ', entry.envelope_tail[1:]])
+            delta_encoded = b''.join(parts)
+            delta_etag = f'"{sha256(delta_encoded).hexdigest()[:24]}"'
+            _send_encoded_json_bytes(handler, delta_encoded, delta_etag)
+            return
     # Import lazily because Handler imports the route table.
     from tatai.web.handler import GZIP_MIN_BYTES, _accepts_gzip, _etag_matches
 
@@ -1240,6 +1375,30 @@ def _send_sessions_response(handler, entry):
     handler.send_bytes(200, encoded, 'application/json; charset=utf-8', extra_headers=headers)
 
 
+def _record_sessions_rev_locked(server, partition, order, hashes):
+    """Derive a deterministic content revision token for this partition and record its hash snapshot."""
+    histories = vars(server).setdefault('_sessions_delta_histories', OrderedDict())
+    history = histories.get(partition)
+    if history is None:
+        history = histories[partition] = OrderedDict()
+    histories.move_to_end(partition)
+    if len(histories) > _SESSIONS_CACHE_LIMIT:
+        histories.popitem(last=False)
+    digest = sha256()
+    for sid in order:
+        digest.update(sid.encode('utf-8'))
+        digest.update(b':')
+        digest.update(hashes[sid])
+    rev = 'r' + digest.hexdigest()[:20]
+    if rev in history:
+        history.move_to_end(rev)
+    else:
+        history[rev] = _DeltaSnapshot(rev, order, hashes)
+        if len(history) > _SESSIONS_DELTA_HISTORY_LIMIT:
+            history.popitem(last=False)
+    return rev, history
+
+
 def get_sessions(self, path, match):
     from tatai.web.handler import BaseHandler
 
@@ -1250,10 +1409,67 @@ def get_sessions(self, path, match):
     principal = self.current_principal()
     is_local = self.from_local_browser()
     include_questions = principal.authenticated and principal.kind != 'share_guest'
-    include_known_computers = _can_sync_known_computers(self)
+    include_known_computers = can_sync_private_ui_preferences(self)
     query = parse_qs(urlsplit(getattr(self, 'path', path)).query)
     slim = 'full' not in query.get('detail', ())
-    partition = (is_local, include_questions, include_known_computers, slim, principal.kind, principal.authenticated)
+    raw_group_id = (query.get('group_id') or [None])[0]
+    raw_source_kind = (query.get('source_kind') or [None])[0]
+    raw_topic_limit = (query.get('topic_limit') or [None])[0]
+    raw_include_archived = (query.get('include_archived') or [None])[0]
+    raw_since_rev = (query.get('since_rev') or [None])[0]
+    since_rev = raw_since_rev if (isinstance(raw_since_rev, str) and _SINCE_REV_RE.fullmatch(raw_since_rev)) else None
+    filter_active = raw_group_id is not None or raw_source_kind is not None
+    if filter_active:
+        try:
+            group_id = normalize_topic_field('group_id', raw_group_id) if raw_group_id is not None else None
+            source_kind = normalize_topic_field('source_kind', raw_source_kind) if raw_source_kind is not None else None
+            topic_limit = int(raw_topic_limit) if raw_topic_limit not in (None, '') else 20
+            if topic_limit < 1 or topic_limit > 100:
+                raise ValueError('invalid topic_limit')
+        except ValueError as exc:
+            self.send_json(400, {'error': str(exc)})
+            return
+        include_archived = str(raw_include_archived or '').lower() in {'1', 'true', 'yes'}
+        (_fp, readonly, roots, payload, _cacheable, bridge_ready, *_rest) = _session_list_inputs(
+            server, include_known_computers,
+        )
+        all_sessions = _session_summary_rows(
+            server, is_local=is_local, include_questions=include_questions, slim=slim,
+            readonly=readonly, project_roots=roots, antigravity_bridge_ready=bridge_ready,
+            row_cache=None,
+        )
+        filtered = [
+            task for task in all_sessions
+            if not task.get('is_repo_integrator')
+            and (group_id is None or task.get('group_id') == group_id)
+            and (source_kind is None or task.get('source_kind') == source_kind)
+            and (include_archived or not task.get('board_archived'))
+        ]
+        recent_topics = build_recent_topics(
+            filtered, group_id=group_id, source_kind=source_kind,
+            limit=topic_limit, include_archived=include_archived,
+        )
+        observed_hosts = {task.get('provider') or 'codex' for task in filtered}
+        installed_hosts = {host: available or host in observed_hosts for host, available in payload['installed_hosts'].items()}
+        body = {
+            'booted_at': payload.pop('booted_at'),
+            'sessions': filtered,
+            **payload,
+            'installed_hosts': installed_hosts,
+            'recent_topics': recent_topics,
+        }
+        if group_id is not None:
+            body['group_id'] = group_id
+            body['group_name'] = next((task.get('group_name') for task in filtered if task.get('group_name')), None)
+        if source_kind is not None:
+            body['source_kind'] = source_kind
+        self.send_json(200, body)
+        return
+    include_archived_flag = True if raw_include_archived is None else (
+        str(raw_include_archived).lower() not in {'0', 'false', 'no'}
+    )
+    row_partition = (is_local, include_questions, include_known_computers, slim, principal.kind, principal.authenticated)
+    partition = (*row_partition, include_archived_flag)
     cache_lock = vars(server).setdefault('_sessions_cache_lock', threading.Lock())
     cache = vars(server).setdefault('_sessions_cache', OrderedDict())
     row_caches = vars(server).setdefault('_session_row_caches', OrderedDict())
@@ -1263,28 +1479,35 @@ def get_sessions(self, path, match):
     flight_key = (partition, fingerprint)
     flight = None
     leader = False
+    base_snap = None
     with cache_lock:
         previous = cache.get(partition)
-        previous_rows = row_caches.get(partition) if use_fast_send and slim else None
+        previous_rows = row_caches.get(row_partition) if use_fast_send and slim else None
         hit = cacheable and previous is not None and previous.fingerprint == fingerprint
         if hit:
             cache.move_to_end(partition)
-        elif use_fast_send and cacheable:
+            if since_rev:
+                history = vars(server).get('_sessions_delta_histories', {}).get(row_partition)
+                base_snap = history.get(since_rev) if history is not None else None
+        elif use_fast_send:
+            # Expired questions need a fresh poll. Concurrent callers can still share that poll.
             flight = in_flight.get(flight_key)
             if flight is None:
                 flight = in_flight[flight_key] = _SessionsFlight()
                 leader = True
     if hit:
         if use_fast_send:
-            _send_sessions_response(self, previous)
+            _send_sessions_response(self, previous, base_snap=base_snap)
         else:
             self.send_json(200, json.loads(previous.encoded))
         return
 
     if flight is not None and not leader:
-        flight.done.wait()
-        if flight.response is not None:
-            _send_sessions_response(self, flight.response)
+        if flight.done.wait(timeout=15.0) and flight.response is not None:
+            with cache_lock:
+                history = vars(server).get('_sessions_delta_histories', {}).get(row_partition)
+                base_snap = history.get(since_rev) if (since_rev and history is not None) else None
+            _send_sessions_response(self, flight.response, base_snap=base_snap)
             return
 
     try:
@@ -1294,11 +1517,68 @@ def get_sessions(self, path, match):
             row_cache=(previous_rows or _SessionRowCache()) if use_fast_send and slim else None,
         )
         encoded_rows = sessions if isinstance(sessions, _EncodedSessionRows) else None
-        observed_hosts = encoded_rows.providers if encoded_rows else {task.get('provider') or 'codex' for task in sessions}
+        archived_count = 0
+        archived_by_host = {}
+        if encoded_rows is not None:
+            observed_hosts = encoded_rows.providers
+            visible_fragments = []
+            order_list = []
+            hashes = {}
+            fragments_by_id = {}
+            for sid, provider, archived, integrator, fragment in encoded_rows.items:
+                if archived and not integrator:
+                    archived_count += 1
+                    archived_by_host[provider] = archived_by_host.get(provider, 0) + 1
+                if include_archived_flag or not archived or integrator:
+                    visible_fragments.append(fragment)
+                    order_list.append(sid)
+                    fragments_by_id[sid] = fragment
+                    hashes[sid] = sha256(fragment).digest()[:16]
+            order = tuple(order_list)
+        else:
+            observed_hosts = {task.get('provider') or 'codex' for task in sessions}
+            visible_sessions = []
+            for task in sessions:
+                archived = bool(task.get('board_archived'))
+                integrator = bool(task.get('is_repo_integrator'))
+                provider = task.get('provider') or 'codex'
+                if archived and not integrator:
+                    archived_count += 1
+                    archived_by_host[provider] = archived_by_host.get(provider, 0) + 1
+                if include_archived_flag or not archived or integrator:
+                    visible_sessions.append(task)
+            visible_fragments = None
+            order = tuple(task['session_id'] for task in visible_sessions)
+            fragments_by_id = {}
+            hashes = {}
+            if use_fast_send:
+                visible_fragments = []
+                for task in visible_sessions:
+                    sid = task['session_id']
+                    fragment = json.dumps(task, ensure_ascii=False).encode('utf-8')
+                    visible_fragments.append(fragment)
+                    fragments_by_id[sid] = fragment
+                    hashes[sid] = sha256(fragment).digest()[:16]
+            sessions = visible_sessions
         installed_hosts = {host: available or host in observed_hosts for host, available in payload['installed_hosts'].items()}
+        with cache_lock:
+            if use_fast_send:
+                rev, history = _record_sessions_rev_locked(server, row_partition, order, hashes)
+                base_snap = history.get(since_rev) if since_rev else None
+            else:
+                rev, base_snap = '', None
         # Retain the send_json field order so existing ETags correspond to the same bytes.
-        payload = {'booted_at': payload.pop('booted_at'), 'sessions': None if encoded_rows else sessions,
-                   **payload, 'installed_hosts': installed_hosts}
+        payload = {
+            'booted_at': payload.pop('booted_at'),
+            'sessions': None if visible_fragments is not None else sessions,
+            **payload,
+            'installed_hosts': installed_hosts,
+            'include_archived': include_archived_flag,
+            'archived_count': archived_count,
+            'archived_by_host': archived_by_host,
+        }
+        if rev:
+            payload['sessions_rev'] = rev
         if not use_fast_send:
             if slim:
                 for task in sessions:
@@ -1306,8 +1586,10 @@ def get_sessions(self, path, match):
                         task['team'] = deepcopy(task['team'])
             self.send_json(200, payload)
             return
-        entry = (_encode_sessions(fingerprint, payload, fragments=encoded_rows.fragments)
-                 if encoded_rows else _encode_sessions(fingerprint, payload))
+        entry = _encode_sessions(
+            fingerprint, payload, fragments=visible_fragments, rev=rev, order=order,
+            hashes=hashes, fragments_by_id=fragments_by_id, include_archived=include_archived_flag,
+        )
         if cacheable:
             latest_memory, *_ = _session_list_memory_snapshot(server)
             if (latest_memory == memory_stamp and _session_list_generation(server) == generation
@@ -1319,18 +1601,18 @@ def get_sessions(self, path, match):
                         if len(cache) > _SESSIONS_CACHE_LIMIT:
                             cache.popitem(last=False)
                         if encoded_rows:
-                            row_caches[partition] = encoded_rows.cache
-                            row_caches.move_to_end(partition)
+                            row_caches[row_partition] = encoded_rows.cache
+                            row_caches.move_to_end(row_partition)
                             if len(row_caches) > _SESSION_ROW_CACHE_LIMIT:
                                 row_caches.popitem(last=False)
                             current_rows = encoded_rows.cache.rows
                             for key, row_cache in row_caches.items():
-                                if key != partition and row_cache.rows.keys() - current_rows.keys():
+                                if key != row_partition and row_cache.rows.keys() - current_rows.keys():
                                     row_caches[key] = replace(row_cache, rows={
                                         sid: row for sid, row in row_cache.rows.items() if sid in current_rows
                                     })
                         elif slim and use_fast_send:
-                            row_caches.pop(partition, None)
+                            row_caches.pop(row_partition, None)
         if leader:
             flight.response = entry
     finally:
@@ -1338,20 +1620,15 @@ def get_sessions(self, path, match):
             with cache_lock:
                 in_flight.pop(flight_key)
                 flight.done.set()
-    _send_sessions_response(self, entry)
+    _send_sessions_response(self, entry, base_snap=base_snap)
 
 
 def get_session_search(self, path, match):
     self.handle_session_search()
 
 
-def _can_sync_known_computers(handler):
-    principal = handler.current_principal()
-    return principal.authenticated and (principal.is_local or principal.kind == 'remote_device')
-
-
 def get_ui_preferences(self, path, match):
-    self.send_json(200, load_ui_preferences(self.server, include_known_computers=_can_sync_known_computers(self)))
+    self.send_json(200, load_ui_preferences(self.server, include_known_computers=can_sync_private_ui_preferences(self)))
 
 
 def post_ui_preferences(self, path, match):
@@ -1363,15 +1640,15 @@ def post_ui_preferences(self, path, match):
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         self.send_json(400, {'error': 'invalid json'})
         return
-    if not isinstance(payload, dict) or not {'computer_order', 'known_computers'}.intersection(payload):
-        self.send_json(400, {'error': 'computer_order or known_computers required'})
+    if not isinstance(payload, dict) or not {'computer_order', 'known_computers', 'quick_links'}.intersection(payload):
+        self.send_json(400, {'error': 'computer_order, known_computers or quick_links required'})
         return
-    include_known = _can_sync_known_computers(self)
-    if 'known_computers' in payload and not include_known:
+    include_known = can_sync_private_ui_preferences(self)
+    if {'known_computers', 'quick_links'}.intersection(payload) and not include_known:
         self.send_json(403, {'error': 'forbidden'})
         return
     try:
-        fields = ('computer_order', 'computer_order_updated_at', 'known_computers')
+        fields = ('computer_order', 'computer_order_updated_at', 'known_computers', 'quick_links')
         updated = save_ui_preferences(self.server, **{key: payload[key] for key in fields if key in payload})
     except ValueError as exc:
         self.send_json(400, {'error': str(exc)})
@@ -1434,7 +1711,10 @@ def get_events(self, path, match):
 
 def get_models(self, path, match):
     try:
-        self.send_json(200, {'models': self.server.available_models()})
+        self.send_json(200, {
+            'models': self.server.available_models(),
+            'codex_channels': self.server.available_codex_channels(),
+        })
     except Exception as exc:
         self.send_json(503, {'error': str(exc)[:400]})
 
@@ -1730,7 +2010,10 @@ def get_messages(self, path, match):
         if task is not None:
             task = dict(task)
     if task is None:
-        task = next(iter(worktree_integrator.integrator_session_views(self.server, session_id=session_id)), None)
+        snapshot = _worktree_snapshot(self.server, worktree.worktree_store(self.server))
+        task = next(iter(worktree_integrator.integrator_session_views(
+            self.server, session_id=session_id, snapshot=snapshot,
+        )), None)
     has_history = teams.has_team_history(session_id)
     # The authorization check is scoped to the requested path for share guests.
     if task is None and not has_history and not is_guest and query.get('resolve_alias') == ['1']:
@@ -1774,12 +2057,16 @@ def get_messages(self, path, match):
         )
         if (cached is not None and since_int == cached['message_count']
                 and rev_param == str(cached['revision'])):
-            target = teams.resolve_single_model_target(session_id)
-            if not (followup_outbox.has_unlanded(session_id) or (target and followup_outbox.has_unlanded(target))):
-                # Outbox state is reconciled separately from the stored transcript.
-                snapshot_stamp = stamp if task is None else content_stamp(self.server, task, include_outbox=False)
-                if snapshot_stamp == cached['content_stamp']:
-                    raw = cached['result']
+            if task and task.get('is_repo_integrator'):
+                # This snapshot validates each child version, source title and pending outbox entry.
+                raw = cached['result']
+            else:
+                target = teams.resolve_single_model_target(session_id)
+                if not (followup_outbox.has_unlanded(session_id) or (target and followup_outbox.has_unlanded(target))):
+                    # Outbox state is reconciled separately from the stored transcript.
+                    snapshot_stamp = stamp if task is None else content_stamp(self.server, task, include_outbox=False)
+                    if snapshot_stamp == cached['content_stamp']:
+                        raw = cached['result']
     if raw is None:
         raw = read_transcript(
             self.server, session_id, ledger_only=task is None, include_question_cards=include_question_cards,
@@ -1799,6 +2086,8 @@ def get_messages(self, path, match):
             landed = [m for m in landed if (m.get('team_meta') or {}).get('kind') != 'user_confirmation']
         followup, outbox, _ = self._session_followup_payload(session_id, messages=landed)
         queued = self._public_queued_messages(session_id)
+    elif task is not None and not is_guest:
+        followup, outbox, _ = self._session_followup_payload(session_id)
 
     info = teams.get_team_session(session_id, allow_migration=False) if has_history and (final_only or include_meta) else None
     state = dict((info or {}).get('state') or {})
@@ -1853,6 +2142,7 @@ def get_messages(self, path, match):
                              if worker['worker_session_id'] == session_id), {})
             meta_task = dict(original)
         meta_task['title'] = load_custom_titles(self.server).get(session_id) or meta_task.get('title')
+        apply_topic_fields(meta_task, load_session_topics(self.server).get(session_id))
         converted = bool(info and not (state.get('virtual_root') or meta_task.get('is_team_root'))) or any(
             (m.get('team_meta') or {}).get('imported_baseline') is True for m in raw_messages
         )
@@ -1865,12 +2155,14 @@ def get_messages(self, path, match):
         questions = _session_questions(self, session_id) or {}
         if questions.get('pending'):
             data = dict(data, pending_questions=questions['pending'])
-    self.send_json(200, dict(data, stamp=stamp, followup=followup, queued_messages=queued, outbox=outbox))
+    self.send_json(200, dict(data, stamp=stamp, followup=followup, queued_messages=queued, outbox=outbox,
+                                  goal_ledger=goal_ledger.serialize_public_ledger(session_id)))
 
 
 def get_transcript_image(self, path, match):
     (session_id, message_index, image_index) = match.groups()
-    is_guest = self.current_principal().kind == 'share_guest'
+    principal = self.current_principal()
+    is_guest = principal.kind == 'share_guest'
     with self.server.lock:
         known = session_id in self.server.sessions
     if not known:
@@ -1882,7 +2174,11 @@ def get_transcript_image(self, path, match):
     if image is None:
         self.send_error(404)
         return
-    self.send_cached_bytes(image[1], image[0], cache='private, max-age=604800')
+    from tatai.core.image_preview import maybe_optimize_remote_image
+    out_data, out_type = maybe_optimize_remote_image(
+        image[1], image[0], remote=principal.kind in {'remote_device', 'share_guest'},
+    )
+    self.send_cached_bytes(out_data, out_type, cache='private, max-age=604800')
 
 
 def get_uploaded_image(self, path, match):
@@ -1903,7 +2199,10 @@ def get_uploaded_image(self, path, match):
         self.send_error(404)
         return
     content_type = {'jpg': 'image/jpeg', 'png': 'image/png', 'webp': 'image/webp', 'gif': 'image/gif'}[image_id.rsplit('.', 1)[1]]
-    self.send_cached_bytes(image, content_type, cache='private, max-age=31536000, immutable')
+    from tatai.core.image_preview import maybe_optimize_remote_image
+    is_remote = self.current_principal().kind in {'remote_device', 'share_guest'}
+    out_data, out_type = maybe_optimize_remote_image(image, content_type, remote=is_remote)
+    self.send_cached_bytes(out_data, out_type, cache='private, max-age=31536000, immutable')
 
 
 def get_followup(self, path, match):
@@ -2060,13 +2359,12 @@ def _apply_session_questions(task, data, deadline, *, include_questions):
             task.pop('desktop_awaiting_question', None)
         if include_questions:
             task.update(pending_questions=groups, questions_connected=bool(data.get('connected')))
-    elif task.get('provider') == 'antigravity':
-        if task.get('status') == 'running' and task.get('desktop_awaiting_question'):
-            task.update(awaiting='question', needs_input=True)
-        else:
-            if not (task.get('team') or {}).get('checkpoint'):
-                task['needs_input'] = False
-            task.pop('desktop_awaiting_question', None)
+    elif task.get('status') == 'running' and task.get('desktop_awaiting_question'):
+        task.update(awaiting='question', needs_input=True)
+    elif task.get('provider') == 'antigravity' and not task.get('is_repo_integrator'):
+        if not (task.get('team') or {}).get('checkpoint'):
+            task['needs_input'] = False
+        task.pop('desktop_awaiting_question', None)
 
 
 def _question_sids_for_session(session_id, *, team_ids=None, single_targets=None, team_summaries=None):
@@ -2098,10 +2396,10 @@ def _session_question_sources(self, session_id):
     is_guest = self.current_principal().kind == 'share_guest'
     integrator = _integrator_row_for_questions(self, session_id)
     if integrator is not None:
-        active_sid = integrator.get('active_run_session_id')
+        active_sid = worktree_integrator.active_run_session_id(integrator)
         if not active_sid:
             return [], {}
-        sids = _question_sids_for_session(active_sid)
+        sids = list(dict.fromkeys([active_sid, *_question_sids_for_session(active_sid)]))
     elif not is_guest:
         sids = _question_sids_for_session(session_id)
     else:
@@ -2349,6 +2647,21 @@ def post_read(self, path, match):
     self.send_json(200 if known else 404, {'ok': True} if known else {'error': 'task not observed'})
 
 
+def post_viewed(self, path, match):
+    sid = match.group(1)
+    try:
+        if not isinstance(self.read_browser_json(1024), dict):
+            raise ValueError('expected object')
+        known = self.server.mark_viewed(sid) or worktree_integrator.mark_viewed(self.server, sid)
+    except PermissionError:
+        self.send_json(403, {'error': 'origin'})
+        return
+    except (OSError, ValueError, TypeError):
+        self.send_json(400, {'error': 'invalid request'})
+        return
+    self.send_json(200 if known else 404, {'ok': True} if known else {'error': 'task not observed'})
+
+
 def post_archive(self, path, match):
     self.handle_archive(match.group(1))
 
@@ -2359,6 +2672,14 @@ def post_pin(self, path, match):
 
 def post_title(self, path, match):
     self.handle_title(match.group(1))
+
+
+def post_session_topic(self, path, match):
+    self.handle_session_topic(match.group(1))
+
+
+def put_session_topic(self, path, match):
+    self.handle_session_topic(match.group(1))
 
 
 def get_session_team(self, path, match):
@@ -2549,6 +2870,10 @@ def get_peers(self, path, match):
     self.handle_peers_list()
 
 
+def post_peers_viewer(self, path, match):
+    self.handle_peers_viewer()
+
+
 def post_peers_bind(self, path, match):
     self.handle_peers_bind()
 
@@ -2567,6 +2892,22 @@ def post_peer_reconnect(self, path, match):
 
 def get_peer_proxy(self, path, match):
     self.handle_peer_proxy('GET', match.group(1), match.group(2))
+
+
+def get_namespaced_messages(self, path, match):
+    self.handle_node_messages(match.group(1), match.group(2))
+
+
+def get_node_health(self, path, match):
+    self.handle_node_health(match.group(1))
+
+
+def get_node_messages(self, path, match):
+    self.handle_node_messages(match.group(1), match.group(2))
+
+
+def post_node_followup(self, path, match):
+    self.handle_node_followup(match.group(1), match.group(2))
 
 
 def post_peer_proxy(self, path, match):
@@ -2695,6 +3036,7 @@ def route(handler, routes, path):
 
 
 GET_ROUTES = [
+    *CAPABILITY_GET_ROUTES,
     (lambda path: path == '/api/schedules', ScheduleHandlers.get_schedule_jobs),
     (lambda path: path == '/api/schedules/runs', ScheduleHandlers.get_schedule_runs),
     (SCHEDULE_RUNS_PATH_RE.fullmatch, ScheduleHandlers.get_schedule_runs),
@@ -2720,6 +3062,7 @@ GET_ROUTES = [
     (lambda path: APPROVAL_TICKET_PATH_RE.fullmatch(path), get_approval_detail),
     (lambda path: path == '/api/sessions', get_sessions),
     (lambda path: path == '/api/sessions/search', get_session_search),
+    (lambda path: GOALS_SESSION_PATH_RE.fullmatch(path), goals.get_session_goals),
     (lambda path: TEAM_SESSION_PATH_RE.fullmatch(path), get_session_team),
     (lambda path: path == '/api/events', get_events),
     (lambda path: path == '/api/models', get_models),
@@ -2736,6 +3079,9 @@ GET_ROUTES = [
     (lambda path: path == '/api/aiden-usage-limits', get_aiden_usage_limits),
     (lambda path: path == '/api/quota-usage', get_quota_usage),
     (lambda path: MESSAGE_PATH_RE.fullmatch(path), get_messages),
+    (lambda path: NAMESPACED_MESSAGE_PATH_RE.fullmatch(path), get_namespaced_messages),
+    (lambda path: NODE_HEALTH_RE.fullmatch(path), get_node_health),
+    (lambda path: NODE_MESSAGES_RE.fullmatch(path), get_node_messages),
     (lambda path: ARCHIVE_BINDING_PATH_RE.fullmatch(path), get_archive_binding),
     (lambda path: IMAGE_PATH_RE.fullmatch(path), get_transcript_image),
     (lambda path: UPLOADED_IMAGE_PATH_RE.fullmatch(path), get_uploaded_image),
@@ -2765,7 +3111,13 @@ GET_ROUTES = [
 ]
 
 
+def post_todo_sink_reconcile(self, path, match):
+    self.handle_todo_sink_reconcile()
+
+
 POST_ROUTES = [
+    *CAPABILITY_POST_ROUTES,
+    (lambda path: path == '/api/todo-sink/reconcile', post_todo_sink_reconcile),
     (lambda path: path == '/api/schedules/preview', ScheduleHandlers.post_schedule_preview),
     (lambda path: path == '/api/schedules', ScheduleHandlers.post_schedule_job),
     (SCHEDULE_CANCEL_PATH_RE.fullmatch, ScheduleHandlers.post_schedule_cancel_run),
@@ -2796,9 +3148,12 @@ POST_ROUTES = [
     (lambda path: APPROVAL_PATH_RE.fullmatch(path), post_approval),
     (lambda path: QUESTIONS_PATH_RE.fullmatch(path), post_questions),
     (lambda path: READ_PATH_RE.fullmatch(path), post_read),
+    (lambda path: VIEWED_PATH_RE.fullmatch(path), post_viewed),
     (lambda path: ARCHIVE_PATH_RE.fullmatch(path), post_archive),
     (lambda path: PIN_PATH_RE.fullmatch(path), post_pin),
     (lambda path: TITLE_PATH_RE.fullmatch(path), post_title),
+    (lambda path: TOPIC_PATH_RE.fullmatch(path), post_session_topic),
+    (lambda path: GOALS_SESSION_PATH_RE.fullmatch(path), goals.post_session_goals),
     (lambda path: TEAM_SESSION_PATH_RE.fullmatch(path), post_session_team),
     (lambda path: path == '/api/remote/pairing', post_remote_pairing),
     (lambda path: path == '/api/remote/pairing/cancel', post_remote_pairing_cancel),
@@ -2809,11 +3164,13 @@ POST_ROUTES = [
     (lambda path: path == '/api/remote/identity/reset', post_remote_identity_reset),
     (lambda path: path == '/api/remote/reconnect', post_remote_reconnect),
     (lambda path: path == '/api/peers/bind', post_peers_bind),
+    (lambda path: path == '/api/peers/viewer', post_peers_viewer),
     (lambda path: path == '/api/ui-preferences', post_ui_preferences),
     (lambda path: PEER_RENAME_RE.fullmatch(path), post_peer_rename),
     (lambda path: PEER_REMOVE_RE.fullmatch(path), post_peer_remove),
     (lambda path: PEER_RECONNECT_RE.fullmatch(path), post_peer_reconnect),
     (lambda path: PEER_PROXY_RE.fullmatch(path), post_peer_proxy),
+    (lambda path: NODE_FOLLOWUP_RE.fullmatch(path), post_node_followup),
     (lambda path: SESSION_SHARES_PATH_RE.fullmatch(path), post_session_shares),
     (lambda path: SHARE_REVOKE_PATH_RE.fullmatch(path), post_share_revoke),
     (lambda path: path == '/api/feishu/test-token', post_feishu_test_token),
@@ -2835,9 +3192,11 @@ POST_ROUTES = [
 
 
 PUT_ROUTES = [
+    *CAPABILITY_PUT_ROUTES,
     (SCHEDULE_PATH_RE.fullmatch, ScheduleHandlers.put_schedule_job),
     (lambda path: path == '/api/permissions', put_permissions),
     (lambda path: SESSION_PERMISSION_PATH_RE.fullmatch(path), put_session_permission),
+    (lambda path: TOPIC_PATH_RE.fullmatch(path), put_session_topic),
     (lambda path: CONFIRMATION_PATH_RE.fullmatch(path), put_confirmation),
     (lambda path: path == '/api/remote/settings', put_remote_settings),
     (lambda path: path == '/api/feishu/settings', put_feishu_settings),
@@ -2859,14 +3218,19 @@ def get_runtime_metrics(self, path, match):
     import resource
     import sys
     import threading
-    from tatai.core import teams
+    from tatai.core import concurrency, teams
     from tatai.core.transcript_cache import transcript_cache_stats
     from tatai.storage.conn_pool import pool_stats
     import antigravity_sessions
     import app_server_bridge
     def stats(target, method, *args):
         fn = getattr(target, method, None)
-        return fn(*args) if callable(fn) else {}
+        if not callable(fn):
+            return {}
+        try:
+            return fn(*args)
+        except Exception:
+            return {}
     usage = resource.getrusage(resource.RUSAGE_SELF)
     self.send_json(200, dict(
         pid=os.getpid(), uptime_seconds=max(0, time.monotonic() - _RUNTIME_METRICS_STARTED),
@@ -2876,6 +3240,52 @@ def get_runtime_metrics(self, path, match):
         caches=dict(transcripts=transcript_cache_stats(self.server), teams=stats(teams, 'cache_stats'),
                     quota=stats(getattr(self.server, 'quota_usage', None), 'memory_stats'),
                     antigravity=stats(antigravity_sessions, 'cache_stats')),
-        sqlite_pool=pool_stats(), codex_bridges=stats(app_server_bridge, 'bridge_runtime_stats')))
+        sqlite_pool=pool_stats(), codex_bridges=stats(app_server_bridge, 'bridge_runtime_stats'),
+        aiden_gateway=stats(app_server_bridge, 'aiden_gateway_runtime_status'),
+        concurrency_lanes=stats(concurrency, 'concurrency_runtime_stats'),
+        concurrency_settings=stats(concurrency, 'concurrency_settings_payload', getattr(self.server, 'data_dir', None))))
+
+
+def get_concurrency_settings_route(self, path, match):
+    from tatai.core import concurrency
+    data_dir = getattr(self.server, 'data_dir', None)
+    self.send_json(200, concurrency.concurrency_settings_payload(data_dir, force_sample=True))
+
+
+def post_concurrency_settings_route(self, path, match):
+    from tatai.core import concurrency
+    try:
+        payload = self.read_browser_json(2048)
+    except PermissionError:
+        self.send_json(403, {'error': 'origin'})
+        return
+    except ValueError as exc:
+        self.send_json(400, {'error': str(exc)[:200]})
+        return
+    if not isinstance(payload, dict):
+        self.send_json(400, {'error': '请求体必须是 JSON 对象'})
+        return
+    perms = getattr(self.server, 'board_permissions', None)
+    allow_remote = bool(getattr(perms, 'allow_remote_settings', False)) or bool(
+        getattr(self.server, 'allow_remote_settings', False)
+    )
+    if not self.from_local_browser() and not allow_remote:
+        self.send_json(403, {'error': 'forbidden', 'message': '远程设备默认不能修改全局并发设置'})
+        return
+    data_dir = getattr(self.server, 'data_dir', None)
+    try:
+        concurrency.set_concurrency_settings(
+            data_dir,
+            max_codex_bridges=payload.get('max_codex_bridges') if 'max_codex_bridges' in payload else None,
+            max_antigravity_turns=payload.get('max_antigravity_turns') if 'max_antigravity_turns' in payload else None,
+            dynamic_enabled=payload.get('dynamic_enabled') if 'dynamic_enabled' in payload else None,
+        )
+    except ValueError as exc:
+        self.send_json(400, {'error': str(exc)[:200]})
+        return
+    self.send_json(200, concurrency.concurrency_settings_payload(data_dir, force_sample=True))
+
 
 GET_ROUTES.insert(0, (lambda path: path == '/api/runtime-metrics', get_runtime_metrics))
+GET_ROUTES.insert(0, (lambda path: path == '/api/concurrency/settings', get_concurrency_settings_route))
+POST_ROUTES.insert(0, (lambda path: path == '/api/concurrency/settings', post_concurrency_settings_route))

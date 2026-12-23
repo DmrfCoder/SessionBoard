@@ -508,8 +508,11 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 .team-acceptance-count.is-pass,.team-acceptance-badge.is-passed,.team-flow-gate-chip.gate-pass{background:#dcfce7;color:#166534}
 .team-acceptance-count.is-fail,.team-acceptance-badge.is-failed,.team-flow-gate-chip.gate-fuse_warning{background:#fee2e2;color:#991b1b}
 .team-acceptance-count.is-waived,.team-acceptance-badge.is-waived,.team-flow-gate-chip.gate-reject{background:#fef3c7;color:#92400e}
+.team-acceptance-count.is-stale,.team-acceptance-badge.is-stale{background:#ffedd5;color:#9a3412}
+.team-acceptance-badge.is-active{background:#dbeafe;color:#1e40af}
 .team-acceptance-badge.is-human{background:#fef3c7;color:#92400e;border:1px solid #fcd34d;font-weight:650}
 .team-acceptance-human-toggle{display:inline-flex;align-items:center;gap:5px;min-height:32px;padding:0 8px;border:1px solid var(--border-default,#e4e4e7);border-radius:6px;background:var(--bg-canvas,#f7f8fa);color:var(--text-secondary,#52525b);font-size:12px;cursor:pointer;white-space:nowrap;user-select:none}
+.team-acceptance-human-toggle[hidden]{display:none}
 .team-acceptance-human-toggle:has(input:checked){background:#fef3c7;border-color:#f59e0b;color:#92400e;font-weight:600}
 .team-acceptance-human-check{accent-color:#d97706;margin:0}
 .team-acceptance-caret{margin-inline-start:auto;color:var(--text-secondary,#52525b)}
@@ -522,11 +525,25 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
 .team-acceptance-rule{min-width:0;max-width:100%;overflow-wrap:anywhere;font-size:13px}
 .team-acceptance-source,.team-acceptance-evidence{color:var(--text-secondary,#52525b);font-size:12px}
 .team-acceptance-evidence{margin-top:4px;overflow-wrap:anywhere;white-space:pre-wrap}
+.team-acceptance-toolbar{display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:6px 12px;margin-bottom:8px}
+.team-acceptance-toolbar>.team-acceptance-form{flex:1 1 24rem;margin:0}
+.team-acceptance-toolbar>.team-acceptance-action{margin-inline-start:auto;min-height:32px}
+.team-acceptance-group+.team-acceptance-group,.team-acceptance-panel>.team-acceptance-details{margin-top:9px}
+.team-acceptance-group-title{margin:4px 0 5px;font-size:13px;font-weight:650}
+.team-acceptance-details{margin-top:4px;min-width:0}
+.team-acceptance-details>summary{padding:4px 0;color:var(--text-secondary,#52525b);font-size:12px;cursor:pointer}
+.team-acceptance-pending{list-style:none;margin:0;padding:0}
+.team-acceptance-pending-row{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px;padding:5px 0;border-bottom:1px solid var(--border-subtle,#eceef2)}
+.team-acceptance-pending-row:last-child{border-bottom:0}
+.team-acceptance-pending .team-acceptance-rule{white-space:pre-wrap}
 .team-acceptance-form{margin-bottom:6px}
 .team-acceptance-waiver{margin:7px 0 0}
-.team-acceptance-input{flex:1 1 11rem;min-width:0;min-height:32px;border:1px solid var(--border-default,#e4e4e7);border-radius:6px;padding:5px 8px;background:var(--bg-surface,#fff);color:inherit;font:inherit}
+.team-acceptance-input{flex:1 1 11rem;min-width:0}
+textarea.team-acceptance-input{resize:vertical}
+.team-acceptance-input,.team-acceptance-select{min-height:32px;border:1px solid var(--border-default,#e4e4e7);border-radius:6px;padding:5px 8px;background:var(--bg-surface,#fff);color:inherit;font:inherit}
 .team-acceptance-action{min-height:28px;border:1px solid var(--border-default,#e4e4e7);border-radius:6px;padding:3px 8px;background:var(--bg-muted,#f4f4f5);color:inherit;font:inherit;font-size:12px;cursor:pointer}
-.team-acceptance-action:disabled,.team-acceptance-input:disabled{opacity:.65;cursor:default}
+.team-acceptance-action:disabled,.team-acceptance-input:disabled,.team-acceptance-select:disabled{opacity:.65;cursor:default}
+.team-acceptance-error .team-acceptance-action{margin-inline-start:8px}
 .team-acceptance-error{margin:0 0 6px;padding:5px 8px;border-radius:6px;background:#fee2e2;color:#991b1b;overflow-wrap:anywhere;font-size:13px}
 .team-flow-gate-chip{white-space:normal;overflow-wrap:anywhere}
 .team-flow-gate-chip.gate-running,.msg-team-effort-tag{background:#dbeafe;color:#1e40af}
@@ -618,7 +635,8 @@ button.team-flow-node:hover{border-color:var(--accent-ink,#18181B);box-shadow:0 
   .team-gate-issue-tag{font-size:10.5px;padding:1px 5px}
   .team-acceptance-bar{padding-inline:12px}
   .team-acceptance-toggle,.team-acceptance-action,.team-acceptance-input,.team-acceptance-human-toggle{min-height:44px}
-  .team-acceptance-input{font-size:16px}
+  .team-acceptance-toolbar>.team-acceptance-action,.team-acceptance-select{min-height:44px}
+  .team-acceptance-input,.team-acceptance-select{font-size:16px}
   .team-acceptance-human-toggle{padding:0 10px;font-size:13px}
   .draft-team-box .draft-role-select,.draft-team-box .draft-role-input{font-size:16px;min-height:44px}
   .draft-role-del{min-width:44px;min-height:44px}

@@ -137,6 +137,7 @@ class WorktreeDeployContinuationTests(GitWorktreeFixture):
         self.assertEqual(source['request']['deploy_summary'], '部署预发，L2>=80%')
 
     def test_malformed_handoff_warning_is_visible_and_the_next_user_turn_clears_it(self):
+        self.store.update_worktree_meta(SID, {'auto_deploy_after_merge': False})
         self.arm('修复预发问题')
         (self.checkout / 'release.txt').write_text('new fix')
         with self.assertLogs(handlers.__name__, 'WARNING') as logs:
@@ -275,7 +276,7 @@ class WorktreeDeployContinuationTests(GitWorktreeFixture):
         self.arm(request_id='original-deploy')
         original = self.meta()['deferred_deploy']
         self.assertTrue(handlers.handoff_completion_suppressed(self.board, SID))
-        self.arm('这轮先不部署，解释一下原部署的进度', request_id='progress-question')
+        self.arm('解释一下原部署的进度', request_id='progress-question')
         carried = self.meta()['deferred_deploy']
         self.assertTrue(carried['requested'])
         self.assertEqual(carried['handoff_request_id'], 'original-deploy')

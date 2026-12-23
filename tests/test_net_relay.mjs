@@ -516,19 +516,22 @@ test('large JSON ETags cache decompressed bodies through 4 MiB and reject larger
 function etagSessionTransport(t) {
   const requests = [];
   const listeners = new Set();
-  const makeClient = (etag) => ({
-    version: 2,
+  const makeClient = (etag, version = 2) => ({
+    version,
     async request({headers}) {
-      requests.push(new Map(headers).get('if-none-match'));
+      const validator = new Map(headers).get('if-none-match');
+      requests.push(validator);
+      if (validator === etag) return {status: 304, headers: [['etag', etag]], body: []};
       return {
         status: 200,
         headers: [['etag', etag], ['content-type', 'application/json']],
-        body: [new TextEncoder().encode('{}')],
+        body: [new TextEncoder().encode(JSON.stringify({etag}))],
       };
     },
   });
   const connection = {
-    status: {state: 'connected', session: 1, maxStreams: 1},
+    agentId: 'same-computer',
+    status: {state: 'connected', session: 1, maxStreams: 1, canChat: false, terminal: false},
     client: makeClient('"old"'),
     whenConnected: async () => connection.client,
     subscribe(listener) {
@@ -548,30 +551,75 @@ function etagSessionTransport(t) {
   };
 }
 
-test('ETag validators reset on disconnect, session changes and client replacement', async (t) => {
+test('ETag revalidation survives same-computer disconnect, rekey and a v2 client replacement', async (t) => {
   const f = etagSessionTransport(t);
   await f.fetchSummary();
   f.changeStatus({agentOnline: true});
-  await f.fetchSummary();
-  assert.equal(f.requests.at(-1), '"old"', 'a status update in the same session retains the validator');
+  const assertRevalidated = async () => {
+    const response = await f.transport.request('/api/summary');
+    assert.equal(f.requests.at(-1), '"old"');
+    assert.equal(response.status, 200, 'the stub returned 304 and the transport served its cached JSON');
+    assert.deepEqual(await response.json(), {etag: '"old"'});
+  };
+  await assertRevalidated();
 
-  f.changeStatus({state: 'waiting'});
-  f.changeStatus({state: 'connected'});
-  await f.fetchSummary();
-  assert.equal(f.requests.at(-1), undefined, 'disconnect invalidates the cache even before the session advances');
+  f.connection.client = null;
+  f.changeStatus({state: 'waiting', reason: 'interrupted', protocolVersion: 1});
+  f.changeStatus({state: 'connecting'});
+  f.connection.client = f.makeClient('"old"');
+  f.changeStatus({state: 'connected', session: 2, protocolVersion: 2});
+  await assertRevalidated();
 
-  f.changeStatus({session: 2});
-  await f.fetchSummary();
-  assert.equal(f.requests.at(-1), undefined, 'rekey or authentication changes invalidate the session cache');
+  f.connection.client = null;
+  f.changeStatus({state: 'waiting', reason: 'rekey', protocolVersion: 1});
+  f.changeStatus({state: 'connecting'});
+  f.connection.client = f.makeClient('"old"');
+  f.changeStatus({state: 'connected', session: 3, protocolVersion: 2});
+  await assertRevalidated();
 
-  f.connection.client = f.makeClient('"new"');
-  await f.fetchSummary();
-  assert.equal(f.requests.at(-1), undefined, 'a new client starts without the previous validator');
-  await f.fetchSummary();
-  assert.equal(f.requests.at(-1), '"new"');
+  f.connection.client = f.makeClient('"old"');
+  await assertRevalidated();
+});
 
-  f.transport.dispose();
-  assert.equal(f.listeners.size, 0);
+test('ETag validators clear on a v1 downgrade, terminal status, computer or permission change, and disposal', async (t) => {
+  const changes = {
+    'v1 downgrade': (f) => {
+      f.connection.client = f.makeClient('"old"', 1);
+      f.changeStatus({session: 2});
+      f.connection.client = f.makeClient('"old"');
+      f.changeStatus({session: 3});
+    },
+    'terminal status': (f) => {
+      f.changeStatus({state: 'stopped', terminal: true});
+      f.changeStatus({state: 'connected', terminal: false});
+    },
+    'computer change': (f) => {
+      f.connection.agentId = 'different-computer';
+      f.changeStatus({state: 'connecting'});
+      f.changeStatus({state: 'connected'});
+    },
+    'permission change': (f) => {
+      f.changeStatus({canChat: true});
+      f.changeStatus({canChat: false});
+    },
+    'disposal': (f) => {
+      f.transport.dispose();
+      assert.equal(f.listeners.size, 0);
+    },
+  };
+  for (const [name, invalidate] of Object.entries(changes)) {
+    await t.test(name, async (subtest) => {
+      const f = etagSessionTransport(subtest);
+      await f.fetchSummary();
+      await f.fetchSummary();
+      assert.equal(f.requests.at(-1), '"old"');
+      invalidate(f);
+      await f.fetchSummary();
+      assert.equal(f.requests.at(-1), undefined);
+      await f.fetchSummary();
+      assert.equal(f.requests.at(-1), name === 'disposal' ? undefined : '"old"');
+    });
+  }
 });
 
 test('late responses and queued streams from the old relay session cannot overwrite the new ETag', async (t) => {
@@ -579,30 +627,61 @@ test('late responses and queued streams from the old relay session cannot overwr
   let finishBody;
   const pendingBody = new Promise((resolve) => { finishBody = resolve; });
   const oldClient = f.connection.client;
-  const request = oldClient.request;
-  oldClient.request = async (parts) => ({
-    ...await request(parts),
-    body: (async function* () {
-      await pendingBody;
-      yield new TextEncoder().encode('{"old":true}');
-    })(),
-  });
+  await f.fetchSummary();
+  oldClient.request = async ({headers}) => {
+    f.requests.push(new Map(headers).get('if-none-match'));
+    return {
+      status: 200,
+      headers: [['etag', '"late"'], ['content-type', 'application/json']],
+      body: (async function* () {
+        await pendingBody;
+        yield new TextEncoder().encode('{"old":true}');
+      })(),
+    };
+  };
   const oldResponse = await f.transport.request('/api/summary');
   const queued = f.fetchSummary();
   await new Promise(setImmediate);
-  assert.deepEqual(f.requests, [undefined], 'the second old request is waiting for a stream slot');
+  assert.deepEqual(f.requests, [undefined, '"old"'], 'the second old request is waiting for a stream slot');
 
+  f.connection.client = null;
+  f.changeStatus({state: 'waiting'});
   f.connection.client = f.makeClient('"new"');
-  f.changeStatus({session: 2});
-  await f.fetchSummary();
-  assert.equal(f.requests.at(-1), undefined);
+  f.changeStatus({state: 'connected', session: 2});
+  assert.deepEqual(await f.fetchSummary(), {etag: '"new"'});
+  assert.equal(f.requests.at(-1), '"old"', 'the replacement may revalidate the retained entry');
 
   finishBody();
   assert.deepEqual(await oldResponse.json(), {old: true});
   await queued;
   assert.equal(f.requests.at(-1), undefined, 'the retired client cannot read the new validator');
-  await f.fetchSummary();
+  assert.deepEqual(await f.fetchSummary(), {etag: '"new"'});
   assert.equal(f.requests.at(-1), '"new"', 'the current cache survives both old responses');
+});
+
+test('a late 304 from the old relay session cannot replay the retained body', async (t) => {
+  const f = etagSessionTransport(t);
+  await f.fetchSummary();
+  const oldClient = f.connection.client;
+  const request = oldClient.request;
+  let finishHead;
+  const pendingHead = new Promise((resolve) => { finishHead = resolve; });
+  oldClient.request = async (parts) => {
+    const response = await request(parts);
+    await pendingHead;
+    return response;
+  };
+  const pending = f.transport.request('/api/summary');
+  await new Promise(setImmediate);
+  assert.equal(f.requests.at(-1), '"old"');
+
+  f.connection.client = f.makeClient('"old"');
+  f.changeStatus({session: 2});
+  assert.deepEqual(await f.fetchSummary(), {etag: '"old"'});
+  finishHead();
+  const response = await pending;
+  assert.equal(response.status, 304);
+  assert.equal(await response.text(), '');
 });
 
 // ----- interop --------------------------------------------------------------------------------------------
@@ -832,7 +911,7 @@ test('relay transport end to end: responses, abort, uploads, event streams, imag
     assert.equal(after.some((r) => r.path.includes('example.com')), false, 'third-party images are never requested');
   });
 
-  await t.test('rekey: the session is rebuilt at once and the event stream reopens on the new one', async () => {
+  await t.test('rekey rebuilds the session, reopens the event stream and revalidates cached JSON', async () => {
     const session = connection.status.session;
     const errorsBefore = errors.length, opensBefore = opens;
     agent.cmd('rekey');
@@ -841,6 +920,11 @@ test('relay transport end to end: responses, abort, uploads, event streams, imag
     await until(() => opens === opensBefore + 1 && events.readyState === OPEN, 'the event stream on the new session');
     assert.equal(errors.length, errorsBefore + 1, 'one error event for the lost stream');
     assert.equal((await net.request('/api/sessions')).status, 200);
+    const summary = await net.request('/api/summary');
+    const request = await agent.event('request', (event) => event.path === '/api/summary');
+    assert.equal(new Map(request.headers).get('if-none-match'), '"summary-2"');
+    assert.equal(summary.status, 200);
+    assert.deepEqual(await summary.json(), {revision: 2});
   });
 
   await t.test('computer offline: fast failures, CONNECTING event stream, recovery', async () => {

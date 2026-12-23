@@ -303,13 +303,13 @@ class ClaudeFollowupTests(unittest.TestCase):
         groups = self.call('GET', f'/api/sessions/{self.sid}/questions', local=False)[1]['pending']
         self.assertEqual(len(groups), 1)
         group = groups[0]
-        self.assertEqual([q['id'] for q in group['questions']], ['q1', 'q2'])
+        self.assertEqual([q['id'] for q in group['questions']], ['q0', 'q1'])
         self.assertIn('可多选', group['questions'][0]['question'])
 
         status, value = self.call('POST', f'/api/sessions/{self.sid}/questions', {
             'question_id': group['id'],
             'turn_id': group['turn_id'],
-            'answers': {'q1': '红色, 蓝色', 'q2': '熊猫'},
+            'answers': {'q0': '红色, 蓝色', 'q1': '熊猫'},
             'client_request_id': 'ans-00000001',
         }, local=False)
         self.assertEqual((status, value['ok']), (200, True))

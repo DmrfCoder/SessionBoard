@@ -612,6 +612,62 @@ class ScheduleEngineTests(unittest.TestCase):
         self.assertEqual((final['status'], final['exit_code']), ('failed', -signal.SIGKILL))
         self.assertEqual(final['stdout_tail'], 'script ready\n')
 
+    def test_script_timeout_preserves_result_when_group_cleanup_gets_eperm(self):
+        proc = Mock(pid=89765, returncode=-signal.SIGTERM)
+        proc.poll.side_effect = [None, -signal.SIGTERM]
+        proc.wait.return_value = -signal.SIGTERM
+
+        def start(_command, *, stdout, stderr, **_kwargs):
+            stdout.write(b'query started\n')
+            stderr.write(b'waiting for remote job\n')
+            return proc
+
+        clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 60]))
+        denied = PermissionError(1, 'Operation not permitted')
+        with patch.object(engine_mod, 'time', clock), \
+                patch.object(engine_mod.subprocess, 'Popen', side_effect=start), \
+                patch.object(engine_mod.os, 'killpg', side_effect=[None, denied]) as kill_group, \
+                patch.object(engine_mod.os, 'kill') as kill_pid:
+            result = engine_mod._execute_script(
+                'async_watch', {'script_type': 'py'}, '', cwd=None, env=None,
+                timeout=60, cancel=threading.Event(),
+            )
+        self.assertEqual(result, {
+            'status': 'failed', 'triggered_condition': False, 'exit_code': -signal.SIGTERM,
+            'stdout_tail': 'query started\n', 'stderr_tail': 'waiting for remote job\n',
+            'error': '托管脚本执行超时（60 秒），已终止进程组',
+        })
+        self.assertEqual([item.args for item in kill_group.call_args_list],
+                         [(proc.pid, signal.SIGTERM), (proc.pid, signal.SIGKILL)])
+        kill_pid.assert_not_called()
+
+    def test_group_signal_falls_back_to_live_leader_on_eperm(self):
+        proc = Mock(pid=89765)
+        proc.poll.return_value = None
+        denied = PermissionError(1, 'Operation not permitted')
+        for pid_error in (None, PermissionError, ProcessLookupError):
+            with self.subTest(pid_error=pid_error), \
+                    patch.object(engine_mod.os, 'killpg', side_effect=denied), \
+                    patch.object(engine_mod.os, 'kill', side_effect=pid_error) as kill_pid:
+                engine_mod._signal_process_group(proc, signal.SIGTERM)
+                kill_pid.assert_called_once_with(proc.pid, signal.SIGTERM)
+
+    def test_stop_process_group_reaps_an_already_exited_leader(self):
+        with subprocess.Popen([sys.executable, '-B', '-c', 'pass'], start_new_session=True) as proc:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                status = subprocess.run(
+                    ['ps', '-o', 'stat=', '-p', str(proc.pid)], capture_output=True, text=True, check=True,
+                ).stdout.strip()
+                if status.startswith('Z'):
+                    break
+                time.sleep(0.01)
+            else:
+                self.fail('子进程未进入待回收状态')
+            self.assertIsNone(proc.returncode)
+            engine_mod._stop_process_group(proc)
+            self.assertEqual(proc.returncode, 0)
+
     def test_cancel_prev_waits_for_old_script_to_stop_before_launching_new(self):
         entered, stopped = threading.Event(), threading.Event()
         job = self.script_job(overlap_policy='cancel_prev')
@@ -739,18 +795,21 @@ class ScheduleEngineTests(unittest.TestCase):
         self.assertEqual(self.settled(third)['status'], 'failed')
         self.assertFalse(self.board.sessions['s-1'].get('app_unread'))
 
-    def test_probe_paused_without_wakeup_marks_unread_and_can_be_read(self):
+    def test_exhausted_chain_parks_other_watch_without_extra_wakeup_and_marks_unread(self):
         self.session(status='completed', app_unread=False, updated_at=self.wall - 15)
         self.board.read_markers = {'s-1': self.wall - 15}
         self.use_patch(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json')
-        job = self.predicate('raise RuntimeError("探针失效")', max_consecutive_failures=1, max_wakeups=1)
+        first = self.job(job_kind='async_watch', max_wakeups=1)
+        job = self.predicate('raise RuntimeError("用尽唤醒额度后不执行探针")', root_run_id=first['root_run_id'])
         jid = job['job_id']
-        self.assertIsNotNone(store.consume_watch_wakeup(jid, complete=False, now=self.wall))
-        with patch.object(engine_mod, 'persist_observed') as persist:
+        self.assertIsNotNone(store.consume_watch_wakeup(first['job_id'], now=self.wall))
+        with (patch.object(engine_mod, 'persist_observed') as persist,
+              patch.object(self.engine, '_run_script') as script):
             result = self.settled(self.engine.trigger_now(jid))
             persist.assert_called_once_with(self.board)
-        self.assertEqual((result['status'], result['request_id']), ('failed', None))
-        self.assertEqual(store.get_job(jid)['status'], 'paused_error')
+            script.assert_not_called()
+        self.assertEqual((result['status'], result['request_id']), ('skipped', None))
+        self.assertEqual(store.get_job(jid)['watch_meta']['paused_by'], 'limit_wakeups')
         self.assertEqual(self.dispatched, [])
         task = self.board.sessions['s-1']
         self.assertEqual((task['updated_at'], task['last_activity_at']), (self.wall, self.wall))
@@ -758,7 +817,7 @@ class ScheduleEngineTests(unittest.TestCase):
         self.assertTrue(Board.mark_read(self.board, 's-1'))
         self.assertFalse(business_session_unread(task, self.board.read_markers['s-1']))
 
-    def test_probe_wakeup_dispatch_failure_only_marks_an_idle_session_without_another_watch(self):
+    def test_probe_wakeup_dispatch_failure_marks_unread_even_with_another_watch(self):
         for another_watch in (False, True):
             with self.subTest(another_watch=another_watch):
                 self.session(app_unread=False)
@@ -768,7 +827,7 @@ class ScheduleEngineTests(unittest.TestCase):
                     result = self.settled(self.engine.trigger_now(job['job_id']))
                 self.assertEqual(result['status'], 'failed')
                 self.assertEqual(store.get_job(job['job_id'])['status'], 'paused_error')
-                self.assertEqual(self.board.sessions['s-1']['app_unread'], not another_watch)
+                self.assertTrue(self.board.sessions['s-1']['app_unread'])
                 store.delete_job(job['job_id'])
                 if other:
                     store.delete_job(other['job_id'])
@@ -893,11 +952,14 @@ class ScheduleEngineTests(unittest.TestCase):
         sid = 's-1'
         self.session(sid, is_team_root=True)
         engine_mod.teams.is_team_session.return_value = True
-        engine_mod.teams.enable_team_session(sid, {
-            'id': 'watch-team', 'mode': 'dynamic',
-            'roles': [{'id': 'lead', 'mention': 'lead', 'host': 'codex'}],
-        }, virtual_root=True)
-        job = self.job(job_kind='async_watch', watch_meta={'external_ids': ['external-31']})
+        cfg = engine_mod.teams.tiered_dev_preset()
+        cfg['roles'] = [dict(role, enabled=True) for role in cfg['roles'] if role['id'] in {'2-2', '3-1', '1-2'}]
+        engine_mod.teams.enable_team_session(sid, cfg, virtual_root=True)
+        engine_mod.teams.update_team_state(sid, sticky_role_id='1-2')
+        prompt = '分析本轮数据，再让 @1-2 核对。'
+        job = self.job(job_kind='async_watch', watch_meta={'external_ids': ['external-31']},
+                       target_config={'session_id': sid, 'prompt': prompt})
+        store.mark_watch_handoff(job['job_id'], team_controller_role_id='3-1', team_escalated_to_coordinator=True)
         run = store.create_manual_run(job['job_id'], now=self.wall)
         job = store.consume_watch_wakeup(job['job_id'], now=self.wall, run_id=run['run_id'], trigger='relay')
         entry = engine_mod._Execution(job, store.get_run(run['run_id']))
@@ -906,16 +968,30 @@ class ScheduleEngineTests(unittest.TestCase):
         self.addCleanup(orch._active_stop_events.pop, sid, None)
         with (
             patch.object(orch, 'start_team_turn', wraps=orch.start_team_turn) as start,
-            patch.object(orch.threading, 'Thread'),
+            patch.object(orch.threading, 'Thread') as thread,
             patch.object(self.engine, '_await_turn', return_value={'status': 'succeeded'}),
+            patch.object(orch, '_run_dynamic_flow', return_value='awaiting_async') as flow,
+            patch.object(orch, '_dispatch_next_team_followup'),
         ):
             self.engine._watch_callback(entry)
+            initial = engine_mod.teams.get_team_session(sid)['state']['inflight_checkpoint']
+            self.assertEqual(initial['dynamic_resume_role_id'], '3-1')
+            thread.call_args.kwargs['target']()
         options = start.call_args.kwargs
         self.assertIn('<tower-async-watch>', options['prompt'])
         self.assertIn('"external_ids": ["external-31"]', options['prompt'])
         self.assertIn('严禁重复提交已有外部作业', options['prompt'])
         self.assertIn('<tower-schedule-run ', options['prompt'])
-        self.assertEqual(options['display_text'], '分析本轮数据')
+        self.assertEqual(options['display_text'], prompt)
+        trigger = options['system_trigger']
+        self.assertEqual((trigger['team_controller_role_id'], trigger['team_escalated_to_coordinator']), ('3-1', True))
+        self.assertEqual(flow.call_args.args[3]['id'], '3-1')
+        self.assertFalse(flow.call_args.kwargs['direct_mention'])
+        frame = flow.call_args.kwargs['resume_frame']
+        for snapshot in (initial, frame):
+            self.assertIs(snapshot['escalated_to_coordinator'], True)
+            self.assertIs(snapshot['pending_escalation_takeover'], False)
+        self.assertEqual(engine_mod.teams.get_team_session(sid)['state']['sticky_role_id'], '1-2')
         ledger, = engine_mod.teams.list_ledger_entries(sid)
         self.assertEqual(ledger['entry_kind'], 'system_trigger')
         self.assertEqual(ledger['meta']['trigger'], options['system_trigger'])
@@ -923,18 +999,38 @@ class ScheduleEngineTests(unittest.TestCase):
 
     def test_expired_watch_wakes_once_even_when_misfire_policy_would_skip(self):
         self.session()
-        job = self.predicate('raise AssertionError("过期不执行脚本")\n', ttl_seconds=60)
+        job = self.predicate('raise AssertionError("过期不执行脚本")\n', ttl_seconds=60, chain_ttl_seconds=60)
         self.wall += 2000
         self.mono += 2000
         with patch.object(self.engine, '_run_script') as script:
             run, = self.engine.tick_once()
             self.assertTrue(self.dispatch_event.wait(2))
             script.assert_not_called()
-        self.assertIn('已达截止时间，禁止继续续挂', self.dispatched[0][1]['prompt'])
-        self.assertEqual(store.get_job(job['job_id'])['status'], 'completed')
+        instructions, context = self.observe_context()
+        self.assertIn('禁止自行续挂', instructions)
+        self.assertIn('兜底报告', instructions)
+        self.assertEqual(context['paused_by'], 'limit_expired')
+        self.assertEqual(store.get_job(job['job_id'])['status'], 'paused')
         self.complete()
         self.assertEqual(self.settled(run)['watch_trigger'], 'expired')
         self.assertEqual(self.engine.tick_once(), [])
+
+    def test_stage_expiry_dispatch_prompts_for_progress_without_parking(self):
+        self.session()
+        job = self.predicate('raise AssertionError("过期不执行脚本")', ttl_seconds=60)
+        initial = self.wall
+        self.wall += 60
+        self.mono += 60
+        run, = self.engine.tick_once()
+        instructions, context = self.observe_context()
+        self.assertIn('新的单段等待窗口', instructions)
+        self.assertIn('空转熔断', instructions)
+        self.assertEqual((context['watch_trigger'], context['stage_expired']), ('stage_expired', True))
+        self.assertEqual((context['chain_expires_at'], context['stalled_wakeups'], context['remaining_wakeups']),
+                         (initial + 28800, 0, 7))
+        self.assertEqual(store.get_job(job['job_id'])['status'], 'completed')
+        self.complete()
+        self.assertEqual(self.settled(run)['watch_trigger'], 'stage_expired')
 
     def test_busy_watch_wakeup_is_canceled_by_job_or_session(self):
         for action in ('pause', 'delete', 'session', 'store_only'):
@@ -1041,7 +1137,7 @@ class ScheduleEngineTests(unittest.TestCase):
         self.assertTrue(self.dispatch_event.wait(2))
         self.assertIsNotNone(store.get_run(run['run_id'])['request_id'])
         with patch.object(self.engine, '_interrupt') as interrupt:
-            self.assertEqual(store.pause_job(jid)['status'], 'completed')
+            self.assertEqual(store.pause_job(jid)['status'], 'paused')
             self.engine.cancel_pending_job_runs(jid)
             self.engine.cancel_pending_session_watch_runs('s-1')
             self.complete()
@@ -1074,8 +1170,10 @@ class ScheduleEngineTests(unittest.TestCase):
         run = store.create_manual_run(job['job_id'], now=self.wall)
         store.consume_watch_wakeup(job['job_id'], now=self.wall, run_id=run['run_id'], trigger='relay')
         self.engine.start()
-        self.assertTrue(self.dispatch_event.wait(2))
-        self.assertIn('最后一次唤醒，禁止继续续挂', self.dispatched[0][1]['prompt'])
+        instructions, context = self.observe_context()
+        self.assertIn('已停靠', instructions)
+        self.assertIn('禁止自行续挂', instructions)
+        self.assertEqual((context['paused_by'], context['remaining_wakeups']), ('limit_wakeups', 0))
         with self.assertRaisesRegex(store.ScheduleValidationError, '预算'):
             self.job(job_kind='async_watch', root_run_id=job['root_run_id'])
         self.complete()

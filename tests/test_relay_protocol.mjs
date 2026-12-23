@@ -536,6 +536,104 @@ test('session: limits on sizes, streams, windows and record counts', async () =>
   assert.deepEqual(events.map((e) => [e.type, e.code]), [['closed', ErrorCode.REKEY]]);
 });
 
+test('session: controls precede paced DATA and records keep contiguous sequences', async () => {
+  const agent = await R.SecureSession.create('agent', vectorTrafficKeys(), 1, T0);
+  const device = await R.SecureSession.create('device', vectorTrafficKeys(), 1, T0);
+  const inspect = await R.RecordLayer.create('device', vectorTrafficKeys(), 1);
+  agent.accept('MacBook Pro', T0 * 1000);
+  const [accept] = await agent.drain();
+  await inspect.open(accept);
+  await device.receive(accept, T0);
+
+  const [bulk, fast, cancelled] = Array.from({ length: 3 }, () => device.openRequest('GET', '/api/sessions'));
+  const upload = device.openRequest('POST', '/api/threads', [], R.STREAM_WINDOW);
+  device.sendData(upload, new Uint8Array(R.STREAM_WINDOW / 2));
+  await transfer(device, agent);
+
+  const content = Uint8Array.from({ length: 6 * R.MAX_DATA_CHUNK }, (_, i) => i % 251);
+  agent.sendResponse(bulk, 200);
+  agent.sendData(bulk, content, true);
+  agent.ping();
+  device.ping();
+  await transfer(device, agent);
+  agent.ack(upload, R.STREAM_WINDOW / 2);
+  agent.cancel(cancelled);
+  agent.sendResponse(fast, 204, [], true);
+
+  const controls = await agent.drain(0);
+  const kinds = [];
+  for (const record of controls) {
+    kinds.push((await inspect.open(record))[0]);
+    await device.receive(record, T0);
+  }
+  assert.deepEqual(kinds, [MuxType.RESPONSE, MuxType.PING, MuxType.PONG, MuxType.WINDOW, MuxType.CANCEL, MuxType.RESPONSE]);
+  assert.equal(agent.hasPendingFrames, true);
+  const sequence = (record) => new DataView(record.buffer, record.byteOffset + 2, 8).getBigUint64(0);
+  const sequences = controls.map(sequence);
+  const events = [];
+  while (agent.hasPendingFrames) {
+    const records = await agent.drain(2);
+    assert.equal(records.length, 2);
+    for (const record of records) {
+      sequences.push(sequence(record));
+      events.push(...await device.receive(record, T0));
+    }
+  }
+  assert.deepEqual(sequences, sequences.map((_, i) => BigInt(i + 1)));
+  assert.deepEqual(R.concat(...events.map((event) => event.data)), content);
+  assert.equal(events.at(-1).endStream, true);
+  assert.equal(agent.pendingBytes(), 0);
+});
+
+test('session: either peer can cancel unsealed DATA and return its exact credit', async () => {
+  for (const byPeer of [false, true]) {
+    const { agent, device } = await jsSessions();
+    const streams = Array.from({ length: R.CONNECTION_WINDOW / R.STREAM_WINDOW + 1 },
+      () => device.openRequest('GET', '/api/sessions'));
+    await transfer(device, agent);
+    for (const stream of streams) {
+      agent.sendResponse(stream, 200);
+      const excess = byPeer && stream === streams[0] ? R.MAX_DATA_CHUNK : 0;
+      agent.sendData(stream, new Uint8Array(R.STREAM_WINDOW + excess), true);
+    }
+    for (const record of await agent.drain(1)) await device.receive(record, T0);
+    assert.equal(agent.pendingBytes(streams[0]), byPeer ? R.STREAM_WINDOW : R.STREAM_WINDOW - R.MAX_DATA_CHUNK);
+
+    if (byPeer) {
+      device.cancel(streams[0]);
+      assert.deepEqual((await transfer(device, agent)).map((event) => event.type), ['cancelled']);
+    } else {
+      agent.cancel(streams[0]);
+    }
+    assert.equal(agent.pendingBytes(streams[0]), 0);
+    const events = await transfer(agent, device);
+    if (!byPeer) assert.equal(events[0].type, 'cancelled');
+    const data = events.filter((event) => event.type === 'data');
+    const bytes = (items) => items.reduce((sum, event) => sum + event.data.length, 0);
+    assert.ok(data.every((event) => event.streamId !== streams[0]));
+    assert.equal(bytes(data), R.CONNECTION_WINDOW - R.MAX_DATA_CHUNK);
+    assert.equal(bytes(data.filter((event) => event.streamId === streams.at(-1))), R.STREAM_WINDOW - R.MAX_DATA_CHUNK);
+    assert.equal(agent.pendingBytes(streams.at(-1)), R.MAX_DATA_CHUNK);
+    assert.equal(agent.hasPendingFrames, false);
+  }
+});
+
+test('session: explicit CLOSE and REKEY clear both send queues', async () => {
+  for (const explicitClose of [false, true]) {
+    const { agent, device } = await jsSessions({ maxRecords: 4 });
+    const stream = device.openRequest('POST', '/api/threads', [], 100);
+    device.sendData(stream, new Uint8Array(100));
+    for (let i = 0; i < 4; i++) device.ping();
+    if (explicitClose) device.close();
+    const events = [];
+    for (const record of await device.drain(1)) events.push(...await agent.receive(record, T0));
+    assert.equal(events.at(-1).code, explicitClose ? ErrorCode.SHUTDOWN : ErrorCode.REKEY);
+    assert.ok(events.every((event) => event.type !== 'data'));
+    assert.equal(device.hasPendingFrames, false);
+    assert.equal(device.pendingBytes(), 0);
+  }
+});
+
 test('session: heartbeat and idle timeout', async () => {
   const { agent, device } = await jsSessions();
   assert.deepEqual(device.tick(T0 + 5), []);

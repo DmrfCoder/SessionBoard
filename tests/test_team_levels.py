@@ -375,7 +375,7 @@ class TeamLevelTests(unittest.TestCase):
         expected = {
             '3-1': ('antigravity', 'auto', 'gemini-4-neon-xhigh', 'xhigh', 'write', '#1e3a8a'),
             '2-2': ('antigravity', 'auto', 'gemini-4-neon-high', 'high', 'write', '#7c3aed'),
-            '2-1': ('codex', 'cli', 'gpt-6.2-sol', 'high', 'write', '#0f766e'),
+            '2-1': ('codex', 'cli', 'gpt-6.2-sol', 'medium', 'write', '#0f766e'),
             '1-2': ('codex', 'cli', 'gpt-6.2-sol', 'medium', 'write', '#0284c7'),
             'operator': ('codex', 'app', 'gpt-6.1-terra', 'medium', 'standard', '#059669'),
             'qa': ('codex', 'cli', 'gpt-6.2-sol', 'medium', 'standard', '#16a34a'),
@@ -440,7 +440,7 @@ class TeamLevelTests(unittest.TestCase):
 
     def test_tiered_migration_preserves_existing_and_custom_presets(self):
         catalog = teams.load_catalog()
-        self.assertEqual([preset['id'] for preset in catalog['presets']], ['tiered-dev'])
+        self.assertEqual([preset['id'] for preset in catalog['presets']], ['tiered-dev', 'tiered-dev-company'])
         self.assertEqual(len(catalog['roles']), 9)
         daily = dict(teams.daily_dev_preset(), name='用户自定义日常开发')
         custom = dict(daily, id='custom')
@@ -828,7 +828,7 @@ class TeamLevelTests(unittest.TestCase):
         protocol = prompt.split('一线首接协议：', 1)[1].split('\n\n', 1)[0]
         for rule in (
             '零派单', '纯文档/样式/文案/纯单测',
-            '根因唯一、单模块 ≤2–3 源码文件的局部小修', '单片禁塞 >2–3 大核源码', '可设 effort="medium"',
+            '根因唯一、单模块 ≤2–3 源码文件的局部小修', '单片禁塞 >2–3 大核源码', '省略 effort 默认 medium', 'effort_reason',
             '新方案、机制/状态机/策略/协议/高敏核心变更', '跨模块或需 ≥2 路并行编码',
             '复盘定治理路线、终验暴露系统性缺陷', '最多 1 步只读摸底',
             '禁止自行出 <tower-spec>、抛改造方案选项或启动超限编码',
@@ -860,7 +860,7 @@ class TeamLevelTests(unittest.TestCase):
             '并发派 @1-2 mode="research" 分片调研',
             '测试适配/UI微调/单模块小改与常规 ops 交 @1-2（mode="code"/"ops"，medium）',
             '禁将常规 ops 派 @2-1',
-            '改点明确且非并发/安全可设 effort="medium"',
+            '默认 medium、同批轻重一致防木桶',
         ):
             self.assertIn(rule, protocol)
         self.assertNotIn('@2-2（mode="plan"）', prompt)
@@ -952,11 +952,11 @@ class TeamLevelTests(unittest.TestCase):
         self.assertNotIn('worker_binding_role_id', route(read_only_role, action_mode='research'))
         down = route(dev, level_override='1-2', action_mode='code')
         self.assertEqual((down['effort'], down['effective_level'], down['phase_label']), ('medium', '1-2', '轻量修改'))
-        self.assertEqual(route(light, level_override='2-1')['effort'], 'high')
+        self.assertEqual(route(light, level_override='2-1')['effort'], 'medium')
         self.assertEqual(route(reviewer, level_override='1-2')['model'], 'gemini-4-neon-medium')
         effort = route(dev, level_override='1-2', effort_override='xhigh')
         self.assertEqual(orchestrator.apply_step_effort_override(effort, 'xhigh')['effort'], 'xhigh')
-        self.assertEqual(effort['effort'], 'high')
+        self.assertEqual(effort['effort'], 'medium')
         self.assertEqual(route(dev, action_mode='plan')['permission_mode'], 'read_only')
         self.assertEqual(route(dev, action_mode='ops')['permission_mode'], 'standard')
         self.assertEqual(route(dict(reviewer, permission_mode='read_only'), action_mode='code')['permission_mode'], 'read_only')
@@ -968,10 +968,10 @@ class TeamLevelTests(unittest.TestCase):
         route = orchestrator._apply_level_and_mode_routing
         dev = self.roles['2-1']
         self.assertEqual(route(dev, level_override='3-1')['effort'], 'xhigh')
-        for level in ('2-1', '2-2'):
+        for level, expected_effort in (('2-1', 'medium'), ('2-2', 'high')):
             for effort in ('minimal', 'low', 'medium', 'xhigh', 'max'):
                 with self.subTest(level=level, effort=effort):
-                    self.assertEqual(route(dict(dev, effort=effort), level_override=level)['effort'], 'high')
+                    self.assertEqual(route(dict(dev, effort=effort), level_override=level)['effort'], expected_effort)
         for effort in ('high', 'xhigh', 'max'):
             with self.subTest(effort=effort):
                 self.assertEqual(route(dict(dev, effort=effort), level_override='1-2')['effort'], 'medium')
@@ -1026,7 +1026,8 @@ class TeamLevelTests(unittest.TestCase):
         self.cfg['final_gate']['enabled'] = False
         teams.enable_team_session(self.sid, self.cfg, virtual_root=True)
         board = Mock(lock=threading.RLock(), sessions={self.sid: {'cwd': str(repo), 'provider': 'antigravity'}},
-                     followups={}, _feishu_service=None, worktree_dispatch_lock=None)
+                     followups={}, data_dir=self.data, _feishu_service=None, worktree_dispatch_lock=None,
+                     worktree_store=None, _hook_policy_diagnostics=())
         return board, repo
 
     def _start_turn(self, board, worker, *, expected_error=None, **options):
@@ -1655,38 +1656,17 @@ class TeamLevelTests(unittest.TestCase):
         for prompt in action_requests:
             self.assertFalse(teams.is_acceptance_query(prompt), prompt)
 
-    def test_turn_scoped_acceptance_items_boundary_and_filter(self):
-        # 1) Legacy DB missing origin_turn_seq receives idempotent ALTER TABLE migration on write open
-        conn = teams._open_db(write=True)
-        try:
-            with conn:
-                conn.execute('DROP TABLE team_acceptance_items')
-                conn.execute(
-                    'CREATE TABLE team_acceptance_items ('
-                    'id INTEGER PRIMARY KEY AUTOINCREMENT, root_session_id TEXT NOT NULL, '
-                    'item_key TEXT NOT NULL, text TEXT NOT NULL, source TEXT NOT NULL DEFAULT "user", '
-                    'required INTEGER NOT NULL DEFAULT 1, requires_human INTEGER NOT NULL DEFAULT 0, '
-                    'status TEXT NOT NULL DEFAULT "pending", evidence TEXT NOT NULL DEFAULT "", '
-                    'updated_by TEXT NOT NULL DEFAULT "system", created_at REAL NOT NULL, updated_at REAL NOT NULL, '
-                    'UNIQUE(root_session_id, item_key))'
-                )
-        finally:
-            conn.close()
-
+    def test_goal_items_survive_closed_gate_boundaries(self):
         teams.upsert_acceptance_items(self.sid, ['必须覆盖基础回归'], turn_start_seq=3)
-        items = teams.list_acceptance_items(self.sid)
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]['origin_turn_seq'], 3)
-
-        # Mark passed & verify re-stating in a later turn advances origin_turn_seq without resetting status/evidence
+        item, = teams.list_acceptance_items(self.sid)
         teams.apply_gate_acceptance_updates(self.sid, [{
-            'item_key': items[0]['item_key'], 'status': 'passed', 'evidence': 'test_ok',
-        }])
-        teams.upsert_acceptance_items(self.sid, ['必须覆盖基础回归'], turn_start_seq=None)
-        self.assertEqual(teams.list_acceptance_items(self.sid)[0]['origin_turn_seq'], 3)
-        teams.upsert_acceptance_items(self.sid, ['必须覆盖基础回归'], turn_start_seq=12)
-        updated = teams.list_acceptance_items(self.sid)[0]
-        self.assertEqual((updated['origin_turn_seq'], updated['status'], updated['evidence']), (12, 'passed', 'test_ok'))
+            'item_key': item['item_key'], 'status': 'passed', 'evidence': 'test_ok',
+        }], verified_tree_sha='tree', verified_seq=4)
+        teams.upsert_acceptance_items(self.sid, [item['text']], turn_start_seq=12)
+        updated, = teams.list_acceptance_items(self.sid)
+        self.assertEqual((updated['item_key'], updated['status'], updated['evidence']),
+                         (item['item_key'], 'passed', 'test_ok'))
+        self.assertEqual((updated['verified_tree_sha'], updated['verified_seq']), ('tree', 4))
 
         # 2) last_closed_gate_boundary detects both PASS and ACCEPTED, and honors before_seq
         self.assertEqual(teams.last_closed_gate_boundary(self.sid), (0, 0.0))
@@ -1711,21 +1691,21 @@ class TeamLevelTests(unittest.TestCase):
             {'id': 4, 'item_key': 'k4', 'text': '本轮新增项', 'source': 'user', 'required': True,
              'status': 'pending', 'origin_turn_seq': 15, 'created_at': 300.0},
         ]
-        # Pure query keeps only current-turn items
+        # Gate bypass does not change the active goals
         self.assertEqual(
             [it['item_key'] for it in teams.filter_active_turn_acceptance_items(
                 sample_items, turn_start_seq=15, turn_started_at=250.0, pure_query=True,
                 last_closed_seq=10, last_closed_at=200.0,
             )],
-            ['k4'],
+            ['k1', 'k2', 'k3', 'k4'],
         )
-        # Substantive new goal after closure drops pre-closure items (seq <= 10 or ts <= 200)
+        # New user turns preserve earlier unverified goals
         self.assertEqual(
             [it['item_key'] for it in teams.filter_active_turn_acceptance_items(
                 sample_items, turn_start_seq=15, turn_started_at=250.0, substantive_new_goal=True,
                 last_closed_seq=10, last_closed_at=200.0,
             )],
-            ['k2', 'k4'],
+            ['k1', 'k2', 'k3', 'k4'],
         )
         # Unclosed / continuation keeps all items
         self.assertEqual(
@@ -1736,8 +1716,8 @@ class TeamLevelTests(unittest.TestCase):
             ['k1', 'k2', 'k3', 'k4'],
         )
         self.assertEqual(teams.format_acceptance_block(self.sid, active_items=[]), '')
-        block = teams.format_acceptance_block(self.sid, active_items=[sample_items[3]])
-        self.assertIn('本轮新增项', block)
+        block = teams.format_acceptance_block(self.sid, active_items=[updated])
+        self.assertIn(updated['text'], block)
         self.assertNotIn('历史已关闭项', block)
 
     def test_tiered_v8_migrates_both_factory_roles_and_legacy_sessions_selectively(self):

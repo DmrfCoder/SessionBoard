@@ -75,5 +75,8 @@ export function createNet(initial) {
     isSeededImage(path) {
       return Boolean(transport.images?.isSeeded?.(path));
     },
+    peekImage(path) {
+      return transport.images?.peek?.(path) ?? null;
+    },
   };
 }

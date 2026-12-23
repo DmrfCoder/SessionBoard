@@ -278,7 +278,7 @@ class AutoShardedReviewTests(_IsolatedRoutingTestCase):
             return '本片审查通过 <tower-verdict status="PASS">PASS</tower-verdict>', f"rev-{role.get('worker_binding_role_id', 'x')}"
 
         with patch.object(final_gate, 'evaluate', return_value={
-            'verdict': 'PASS', 'summary': '通过', 'hard_issues': [], 'item_updates': [],
+            'verdict': 'PASS', 'summary': '通过', 'hard_issues': [], 'advisory_notes': [],
         }):
             outcome = team_orchestrator._run_dynamic_flow(
                 self.board, root_sid, cfg, roles['3-1'], '实现并审查 bulk 模块',
@@ -464,6 +464,7 @@ class GateReceiptAndGoalBoundaryTests(_IsolatedRoutingTestCase):
         self.assertEqual(receipt, {
             'role': '2-1',
             'seq': 12,
+            'phase': 'current_turn',
             'reply': '已修复',
             'changed_files': ['app.py'],
             'meta': {'action_mode': 'code'},
@@ -485,11 +486,13 @@ class GateReceiptAndGoalBoundaryTests(_IsolatedRoutingTestCase):
         self.assertEqual(minimal_receipt, {
             'role': '1-2',
             'seq': 15,
+            'phase': 'current_turn',
             'reply': '完成',
             'changed_files': [],
+            'meta': {},
         })
 
-    def test_audit_closing_reply_passes_goal_origin_prior_closed_seq_and_gate_flags(self):
+    def test_audit_closing_reply_uses_current_approved_goal_and_receipts(self):
         self._init_git_repo()
         root_sid = 'superseded-boundary-root'
         cfg = teams.validate_team_config(teams.tiered_dev_preset())
@@ -501,11 +504,11 @@ class GateReceiptAndGoalBoundaryTests(_IsolatedRoutingTestCase):
 
         # Goal 1 closed with PASS gate
         teams.append_ledger_entry(root_sid, 'user', '实现旧目标 A')
-        closed_gate_seq = teams.append_ledger_entry(
+        teams.append_ledger_entry(
             root_sid, 'gate', '终验门禁通过', meta={'gate_verdict': 'PASS', 'summary': 'A 完成'},
         )
         # Goal 2 (substantive) followed by short-approval turn ("没问题")
-        goal2_seq = teams.append_ledger_entry(root_sid, 'user', '请在本机部署新目标 B')
+        teams.append_ledger_entry(root_sid, 'user', '请在本机部署新目标 B')
         teams.append_ledger_entry(
             root_sid, 'role_reply', '等待确认。', role_id='3-1', meta={'is_coordinator': True},
         )
@@ -515,42 +518,9 @@ class GateReceiptAndGoalBoundaryTests(_IsolatedRoutingTestCase):
             meta={'is_coordinator': False, 'action_mode': 'ops', 'permission_mode': 'standard', 'changed_files': []},
         )
 
-        filter_calls = []
-        seen_turn_ctx = {}
-
-        def spy_filter(
-            items,
-            *,
-            turn_start_seq=0,
-            turn_started_at=0.0,
-            pure_query=False,
-            substantive_new_goal=False,
-            last_closed_seq=0,
-            last_closed_at=0.0,
-            goal_origin_seq=0,
-            prior_goal_closed_seq=0,
-        ):
-            filter_calls.append({
-                'turn_start_seq': turn_start_seq,
-                'substantive_new_goal': substantive_new_goal,
-                'last_closed_seq': last_closed_seq,
-                'goal_origin_seq': goal_origin_seq,
-                'prior_goal_closed_seq': prior_goal_closed_seq,
-            })
-            return list(items)
-
-        def spy_classify(team_cfg, turn_ctx):
-            seen_turn_ctx.update(turn_ctx)
-            return 'full'
-
-        with patch.object(teams, 'filter_active_turn_acceptance_items', side_effect=spy_filter), \
-             patch.object(teams, 'is_planning_or_discussion_prompt', return_value=False, create=True) as mock_plan, \
-             patch.object(final_gate, 'has_heavy_delivery_request', return_value=True, create=True) as mock_heavy, \
-             patch.object(final_gate, 'classify_gate_mode', side_effect=spy_classify), \
-             patch.object(final_gate, 'should_run_final_gate', return_value=True), \
-             patch.object(final_gate, 'evaluate', return_value={
-                 'verdict': 'PASS', 'summary': 'ok', 'hard_issues': [], 'item_updates': [],
-             }):
+        with patch.object(final_gate, 'evaluate', return_value={
+            'verdict': 'PASS', 'summary': 'ok', 'hard_issues': [], 'advisory_notes': [],
+        }) as evaluate:
             audit = team_orchestrator._audit_closing_reply(
                 self.board, root_sid, cfg, roles['3-1'],
                 {'clean_reply': '新目标 B 已部署完成。', 'changed_files': [], 'reply_meta': {'host': 'antigravity'}},
@@ -559,23 +529,18 @@ class GateReceiptAndGoalBoundaryTests(_IsolatedRoutingTestCase):
                 turn_start_seq=approval_turn_seq, initial_workspace={}, round_number=1, stop_event=Event(),
             )
 
+        evaluate.assert_called_once()
+        options = evaluate.call_args.kwargs
         self.assertEqual(audit['gate_verdict'], 'PASS')
-        # Called twice: initial filter + post-PASS refresh filter
-        self.assertEqual(len(filter_calls), 2)
-        for call_info in filter_calls:
-            self.assertFalse(call_info['substantive_new_goal'])
-            self.assertEqual(call_info['goal_origin_seq'], goal2_seq)
-            self.assertEqual(call_info['prior_goal_closed_seq'], closed_gate_seq)
-        mock_plan.assert_any_call('没问题')
-        mock_heavy.assert_any_call(
-            turn_user_prompt='没问题',
-            user_goal='请在本机部署新目标 B',
-            pure_query=False,
-        )
-        self.assertTrue(seen_turn_ctx.get('heavy_delivery_request'))
-        self.assertFalse(seen_turn_ctx.get('discussion_or_planning'))
+        self.assertEqual((audit['gate_tier'], audit['tier_reason']), ('light', 'delivery_review'))
+        self.assertEqual(options['user_goal'], '请在本机部署新目标 B')
+        self.assertIn('没问题', options['turn_user_prompt'])
+        self.assertIn('请在本机部署新目标 B', options['turn_user_prompt'])
+        self.assertEqual(options['items'], [])
+        self.assertEqual([(r['reply'], r['phase']) for r in options['receipts']],
+                         [('已执行部署。', 'current_turn')])
 
-    def test_audit_closing_reply_forwards_discussion_or_planning_flag(self):
+    def test_audit_closing_reply_skips_discussion_with_read_only_probe(self):
         self._init_git_repo()
         root_sid = 'discussion-flag-root'
         cfg = teams.validate_team_config(teams.tiered_dev_preset())
@@ -585,34 +550,26 @@ class GateReceiptAndGoalBoundaryTests(_IsolatedRoutingTestCase):
         }
         roles = {r['id']: r for r in teams.active_roles(cfg)}
         turn_seq = teams.append_ledger_entry(root_sid, 'user', '我们讨论一下如何重构')
-        seen_turn_ctx = {}
-
-        def spy_classify(team_cfg, turn_ctx):
-            seen_turn_ctx.update(turn_ctx)
-            return 'skip'
-
-        with patch.object(teams, 'is_planning_or_discussion_prompt', return_value=True, create=True), \
-             patch.object(final_gate, 'has_heavy_delivery_request', return_value=False, create=True) as mock_heavy, \
-             patch.object(final_gate, 'classify_gate_mode', side_effect=spy_classify):
-            res = team_orchestrator._audit_closing_reply(
-                self.board, root_sid, cfg, roles['3-1'],
-                {'clean_reply': '建议先拆模块再渐进迁移。', 'changed_files': [], 'reply_meta': {'host': 'antigravity'}},
+        teams.append_ledger_entry(
+            root_sid, 'role_reply', '已核对依赖关系。', role_id='2-2',
+            meta={'action_mode': 'research', 'permission_mode': 'read_only', 'step_status': 'ok'},
+        )
+        result = {'clean_reply': '建议先拆模块再渐进迁移。', 'changed_files': [],
+                  'reply_meta': {'host': 'antigravity'}}
+        with patch.object(final_gate, 'evaluate') as evaluate:
+            audit = team_orchestrator._audit_closing_reply(
+                self.board, root_sid, cfg, roles['3-1'], result,
                 teams.normalize_final_gate(cfg['final_gate']), str(self.workspace),
                 user_goal='讨论架构方案', turn_user_text='我们讨论一下如何重构',
                 turn_start_seq=turn_seq, initial_workspace={}, round_number=1, stop_event=Event(),
             )
 
-        self.assertIsNone(res)
-        self.assertTrue(seen_turn_ctx.get('discussion_or_planning'))
-        self.assertFalse(seen_turn_ctx.get('heavy_delivery_request'))
-        mock_heavy.assert_any_call(
-            turn_user_prompt='我们讨论一下如何重构',
-            user_goal='我们讨论一下如何重构',
-            pure_query=True,
-        )
+        self.assertIsNone(audit)
+        self.assertIn(result['reply_meta']['final_gate_skip_reason'], {'pure_query', 'discussion_or_planning'})
+        evaluate.assert_not_called()
 
-    def test_short_approval_after_planning_turn_isolates_old_closed_deployment_items_end_to_end(self):
-        """Real cross-slice e2e check (61a08913 pattern): old deploy item -> PASS -> planning turn -> '没问题'."""
+    def test_short_approval_preserves_earlier_unverified_deployment_goal_end_to_end(self):
+        """A stage PASS and subsequent plan cannot retire a pending deployment goal."""
         self._init_git_repo()
         root_sid = 'e2e-61a08913-pattern'
         cfg = teams.validate_team_config(teams.tiered_dev_preset())
@@ -628,12 +585,12 @@ class GateReceiptAndGoalBoundaryTests(_IsolatedRoutingTestCase):
         teams.append_ledger_entry(root_sid, 'gate', '终验通过', meta={'gate_verdict': 'PASS', 'round': 1})
 
         # Turn 2: new planning discussion (is_acceptance_query == True!)
-        t2_seq = teams.append_ledger_entry(root_sid, 'user', '自动合回机制卡点太多，帮我复盘原因并制定简化方案')
+        teams.append_ledger_entry(root_sid, 'user', '自动合回机制卡点太多，帮我复盘原因并制定简化方案')
         teams.append_ledger_entry(root_sid, 'role_reply', '建议改为单写者集成队列方案。', role_id='2-2', meta={'is_coordinator': True})
 
-        # Turn 3: short approval '没问题' -> must isolate Turn 1's old deploy item!
+        # Turn 3: approve implementation while retaining the earlier deployment goal.
         t3_seq = teams.append_ledger_entry(root_sid, 'user', '没问题')
-        teams.upsert_acceptance_items(root_sid, ['实现单写者集成队列并通过回归'], source='lead', turn_start_seq=t3_seq)
+        teams.upsert_acceptance_items(root_sid, ['实现单写者集成队列并通过回归'], source='user', turn_start_seq=t3_seq)
         teams.append_ledger_entry(
             root_sid, 'role_reply', '已完成实现，Ran 5 tests OK。', role_id='2-1',
             meta={'action_mode': 'code', 'permission_mode': 'write', 'changed_files': ['queue.py'],
@@ -644,28 +601,30 @@ class GateReceiptAndGoalBoundaryTests(_IsolatedRoutingTestCase):
             meta={'action_mode': 'review', 'permission_mode': 'read_only', 'verdict': 'PASS',
                   'host': 'antigravity', 'effective_model': 'gemini-4-neon-high', 'effective_effort': 'high'},
         )
-        seen_items = []
-        seen_receipts = []
-
-        def fake_eval(target, cwd, **kwargs):
-            seen_items.extend(kwargs.get('items') or [])
-            seen_receipts.extend(kwargs.get('receipts') or [])
-            return {'verdict': 'PASS', 'summary': 'ok', 'hard_issues': [], 'item_updates': []}
-
-        with patch.object(final_gate, 'evaluate', side_effect=fake_eval):
+        advisory = {'category': 'unmet_criterion', 'item_key': '', 'reason': '部署仍待验收',
+                    'action_required': 'needs_user_waiver'}
+        with patch.object(final_gate, 'evaluate', return_value=final_gate._normalize_result({
+            'verdict': 'PASS', 'summary': '已说明部署待验收', 'hard_issues': [], 'advisory_notes': [advisory],
+        })) as evaluate:
             audit = team_orchestrator._audit_closing_reply(
                 self.board, root_sid, cfg, roles['3-1'],
-                {'clean_reply': '单写者集成队列已完成并通过审查与测试。', 'changed_files': [], 'reply_meta': {'host': 'antigravity'}},
+                {'clean_reply': '本阶段单写者集成队列通过审查和测试。部署仍待验收。', 'changed_files': [], 'reply_meta': {'host': 'antigravity'}},
                 teams.normalize_final_gate(cfg['final_gate']), str(self.workspace),
                 user_goal='自动合回机制卡点太多，帮我复盘原因并制定简化方案', turn_user_text='没问题',
                 turn_start_seq=t3_seq, initial_workspace={}, round_number=1, stop_event=Event(),
             )
 
         self.assertEqual(audit['gate_verdict'], 'PASS')
-        item_texts = [it['text'] for it in seen_items]
-        self.assertIn('实现单写者集成队列并通过回归', item_texts)
-        self.assertNotIn('拉取线上分支合并并部署', item_texts)
-        # Also verify end-to-end receipt metadata reached final_gate.evaluate!
+        self.assertTrue(audit['advisory_only'])
+        self.assertEqual(audit['advisory_notes'], [advisory])
+        evaluate.assert_called_once()
+        self.assertEqual(evaluate.call_args.kwargs['items'], [])
+        self.assertEqual(
+            {item['text']: item['status'] for item in teams.list_acceptance_items(root_sid)},
+            {'实现单写者集成队列并通过回归': 'pending', '拉取线上分支合并并部署': 'pending'},
+        )
+        seen_receipts = evaluate.call_args.kwargs['receipts']
+        self.assertEqual(len(seen_receipts), 2)
         self.assertEqual(seen_receipts[0].get('model'), 'gpt-6.2-sol')
         self.assertEqual(seen_receipts[0].get('effort'), 'high')
         self.assertEqual(seen_receipts[1].get('model'), 'gemini-4-neon-high')

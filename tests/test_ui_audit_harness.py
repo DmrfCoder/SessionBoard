@@ -115,7 +115,10 @@ class BoardAuditTest(unittest.TestCase):
             'projectId': project['projectId'], 'prompt': prompt,
         }, expected_status=201)
         sid = result['threadId']
-        self.assertEqual(self.board.captured_prompts(), [{'session_id': sid, 'prompt': prompt}])
+        captured, = self.board.captured_prompts()
+        self.assertEqual(captured['session_id'], sid)
+        self.assertTrue(captured['prompt'].startswith(prompt + '\n\n<tower-visual-guidance>'))
+        self.assertIn('</tower-visual-guidance>\n\n<tower-reply-style>', captured['prompt'])
         self.assertEqual([row['text'] for row in self.messages(sid)['messages']],
                          [prompt, '隔离桩已收到消息。'])
         self.assertEqual(self.sessions()[sid]['status'], 'completed')

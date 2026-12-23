@@ -11,15 +11,18 @@ Security boundary:
 import json
 import socket
 from urllib.parse import urlsplit
+from urllib.parse import parse_qs
 
-from tatai.core import schedule_store, teams
+from tatai.core import nodes as cross_nodes, schedule_store, teams
 from tatai.core.board import board_archived
 from tatai.remote.constants import MAX_REQUEST_BODY, REQUEST_HEADERS
+from tatai.core.board import VIEWER_ID_RE
 from tatai.remote.peer_hub import PeerError
 from tatai.remote.routes import safe_path
 from tatai.remote.settings import DEFAULT_RELAY_URL
 from tatai.web.handlers import worktree
 from tatai.web.handlers.sessions import load_ui_preferences
+from tatai.web.limits import MAX_PROMPT_BODY
 
 _SAFE_RESPONSE_HEADERS = frozenset({
     'content-type',
@@ -27,6 +30,7 @@ _SAFE_RESPONSE_HEADERS = frozenset({
     'etag',
     'content-disposition',
     'vary',
+    'x-tower-mirror',
 })
 
 
@@ -70,9 +74,9 @@ class PeerHandlers:
 
         total = running = unread = pending = attention = 0
         try:
-            active_watch_sids = schedule_store.active_watch_session_ids()
+            active_watch_armed = schedule_store.active_watch_armed_times()
         except Exception:
-            active_watch_sids = set()
+            active_watch_armed = {}
         try:
             deploy_records = worktree.deployment_records(self.server)
         except Exception:
@@ -119,11 +123,13 @@ class PeerHandlers:
             needs_human = needs_ruling or needs_approval or needs_input or awaiting or task.get('last_error')
             is_unread = worktree.business_session_unread(
                 task, read_markers.get(sid, 0), status=status,
-                active_watch=sid in active_watch_sids, needs_human=bool(needs_human),
+                watch_armed_at=active_watch_armed.get(sid), team=team, needs_human=bool(needs_human),
             )
             if is_pend:
                 pending += 1
-            elif status == 'running':
+            elif status in ('running', 'launching') or worktree.session_background_executing(
+                dict(task, status=status, team=team), active_watch=sid in active_watch_armed,
+            ):
                 running += 1
             if is_unread:
                 unread += 1
@@ -160,6 +166,26 @@ class PeerHandlers:
             'default_relay_url': local_info['relayUrl'],
             'ui_preferences': load_ui_preferences(self.server),
         })
+
+    def handle_peers_viewer(self):
+        if not self._require_local_peer_admin():
+            return
+        try:
+            payload = self.read_browser_json(2048)
+        except PermissionError:
+            self.send_json(403, {'error': '来源无效'})
+            return
+        except (OSError, ValueError, TypeError):
+            self.send_json(400, {'error': '请求格式无效'})
+            return
+        data = payload if isinstance(payload, dict) else {}
+        viewer_id, visible, closing = data.get('viewer_id'), data.get('visible'), data.get('closing', False)
+        if (not isinstance(viewer_id, str) or not VIEWER_ID_RE.fullmatch(viewer_id)
+                or not isinstance(visible, bool) or not isinstance(closing, bool)):
+            self.send_json(400, {'error': '查看者参数无效'})
+            return
+        count = self.server.update_local_viewer(viewer_id, visible, closing)
+        self.send_json(200, {'ok': True, 'active_viewers': count})
 
     def handle_peers_bind(self):
         if not self._require_local_peer_admin():
@@ -329,3 +355,80 @@ class PeerHandlers:
             self._send_not_modified(extra.pop('etag'), cache_ctrl, extra)
             return
         self.send_bytes(status, resp_body, content_type, cache=cache_ctrl, extra_headers=extra)
+
+    def handle_node_health(self, node_alias):
+        if not self._require_local_peer_admin():
+            return
+        query = parse_qs(urlsplit(self.path).query)
+        raw_timeout = (query.get('timeout_ms') or [None])[0]
+        timeout = cross_nodes.DEFAULT_HEALTH_TIMEOUT
+        if raw_timeout not in (None, ''):
+            try:
+                timeout_ms = float(raw_timeout)
+                if not (100 <= timeout_ms <= 5000):
+                    raise ValueError('timeout_ms out of range')
+                timeout = timeout_ms / 1000.0
+            except ValueError:
+                self.send_json(400, {'ok': False, 'error': 'invalid timeout_ms'})
+                return
+        try:
+            result = cross_nodes.probe_node_health(self.server, node_alias, timeout=timeout)
+        except ValueError as exc:
+            self.send_json(400, {'ok': False, 'error': str(exc)})
+            return
+        except cross_nodes.NodeOfflineError as exc:
+            self.send_json(exc.status, exc.to_payload(include_online=True))
+            return
+        self.send_json(200, result)
+
+    def handle_node_messages(self, node_alias, session_id):
+        if not self._require_local_peer_admin():
+            return
+        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        try:
+            status, data = cross_nodes.proxy_node_messages(
+                self.server, node_alias, session_id, query_params=query,
+            )
+        except ValueError as exc:
+            self.send_json(400, {'ok': False, 'error': str(exc)})
+            return
+        except cross_nodes.NodeOfflineError as exc:
+            self.send_json(exc.status, exc.to_payload())
+            return
+        if status is None:
+            from tatai.web.routes import MESSAGE_PATH_RE, get_messages
+            local_match = MESSAGE_PATH_RE.fullmatch(f'/api/sessions/{session_id}/messages')
+            get_messages(self, f'/api/sessions/{session_id}/messages', local_match)
+            return
+        self.send_json(status, data)
+
+    def handle_node_followup(self, node_alias, session_id):
+        if not self._require_local_peer_admin():
+            return
+        if not self.valid_write_origin():
+            self.send_json(403, {'ok': False, 'error': 'origin'})
+            return
+        try:
+            kind, _target = cross_nodes.resolve_node_target(self.server, node_alias)
+        except ValueError as exc:
+            self.send_json(400, {'ok': False, 'error': str(exc)})
+            return
+        except cross_nodes.NodeOfflineError as exc:
+            self.send_json(exc.status, exc.to_payload())
+            return
+        if kind == 'local':
+            self.handle_followup(session_id)
+            return
+        try:
+            payload = self.read_browser_json(MAX_PROMPT_BODY)
+            status, data = cross_nodes.proxy_node_followup(self.server, node_alias, session_id, payload)
+        except PermissionError:
+            self.send_json(403, {'ok': False, 'error': 'origin'})
+            return
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {'ok': False, 'error': str(exc)[:200] or 'invalid followup payload'})
+            return
+        except cross_nodes.NodeOfflineError as exc:
+            self.send_json(exc.status, exc.to_payload())
+            return
+        self.send_json(status, data)

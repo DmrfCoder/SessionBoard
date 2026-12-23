@@ -11,10 +11,12 @@ Permission boundary:
 """
 
 import json
+from tatai.core import goal_ledger
 import time
 from urllib.parse import parse_qs, urlsplit
 
 import session_hosts
+import followup_outbox
 
 from tatai import paths
 from tatai.core.events import content_stamp
@@ -37,6 +39,52 @@ _STRIPPED_GUEST_FIELDS = frozenset({
     'board_archived', 'pinned', 'pinned_at', 'unread', 'has_cli_continuation',
     'permission_override', 'permission_tier', 'origin', 'endpoint', 'sub_origin',
 })
+
+
+def _share_guest_event_signature(server, share_id, session_id):
+    """Single-session change marker; never encode a transcript or project the board list."""
+    from tatai.core import teams
+
+    def freeze(value):
+        if isinstance(value, dict):
+            return tuple((key, freeze(item)) for key, item in sorted(value.items()))
+        if isinstance(value, (list, tuple)):
+            return tuple(map(freeze, value))
+        return value
+
+    record = server.share_store().get_active_by_id_str(share_id)
+    share = None if record is None else tuple(getattr(record, field, None) for field in (
+        'session_id', 'mode', 'tool_policy', 'label', 'expires_at',
+    ))
+    with server.lock:
+        raw = server.sessions.get(session_id)
+        task = dict(raw) if raw is not None else None
+        followup = server.followups.get(session_id) or {}
+        followup_sig = tuple(followup.get(field) for field in (
+            'status', 'updated_at', 'confirmation_pending', 'needs_input',
+        ))
+    if task is None:
+        return share, None
+    native_sid = teams.resolve_single_model_target(session_id) or session_id
+    pending = board_approvals(server).pending_count(native_sid)
+    outbox = followup_outbox.session_stamp(native_sid)
+    task_sig = tuple(task.get(field) for field in (
+        'status', 'updated_at', 'last_activity_at', 'title', 'awaiting', 'awaiting_ticket',
+        'awaiting_deadline', 'needs_input', 'needs_approval', 'pending_approvals',
+    ))
+    # Passing empty deployment snapshots avoids scanning unrelated Worktree sessions.
+    stamp = content_stamp(server, task, deploy_records={}, conflict_records={})
+    team_sig = teams.session_stamp_meta(session_id)
+    info = teams.get_team_session(session_id, allow_migration=False, copy_result=False)
+    state = (info or {}).get('state') or {}
+    public_state = tuple(freeze(state.get(field)) for field in (
+        'enabled', 'status', 'active_worker_sid', 'active_role_id', 'round', 'step',
+        'checkpoint', 'async_review_rev', 'needs_input', 'updated_at', 'active_roles',
+    ))
+    ledger = teams.ledger_stamp(session_id)
+    goals = goal_ledger.list_public_ledger_summaries([session_id]).get(session_id) or {}
+    goals_sig = tuple(goals.get(field) for field in ('epoch', 'ledger_version', 'distill_status'))
+    return share, task_sig, followup_sig, pending, outbox, stamp, ledger, team_sig, public_state, goals_sig
 
 
 class ShareHandlers:
@@ -303,10 +351,12 @@ class ShareHandlers:
                     task['team'] = tpub
             for secret_key in _STRIPPED_GUEST_FIELDS:
                 task.pop(secret_key, None)
+        public_goals = goal_ledger.serialize_public_ledger(sid)
         _, _, _, _, agent_name = self._share_link_context()
         self.send_json(200, {
             'booted_at': self.server.booted_at,
-            'session': task,
+            'session': dict(task, goal_ledger=public_goals),
+            'goal_ledger': public_goals,
             'share': {
                 'share_id': record.share_id_str,
                 'mode': record.mode,

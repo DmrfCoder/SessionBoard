@@ -54,6 +54,13 @@ VERIFY_FILES = (
 )
 
 
+def safe_print(*args, file=None, **kwargs):
+    try:
+        print(*args, file=sys.stdout if file is None else file, **kwargs)
+    except BrokenPipeError:
+        pass
+
+
 def served_home_page_hashes(payload):
     """SHA256 values the running board may serve for `/`, mirroring tatai/web/static.py.
 
@@ -98,7 +105,8 @@ def parse_args():
     parser.add_argument('--extra-data-dir', type=Path, action='append', default=[], help='额外守卫目录，可重复')
     parser.add_argument('--data-dir-only', action='store_true', help='隔离测试仅检查显式指定的数据目录')
     parser.add_argument('--port', type=int, help='本地端口，默认读取运行配置或使用 50544')
-    parser.add_argument('--force', action='store_true', help='显式允许中断活跃协同会话')
+    parser.add_argument('--force', action='store_true', help='兼容参数：默认即强制覆盖安装')
+    parser.add_argument('--guard', action='store_true', help='显式开启活跃协同会话阻塞守卫')
     parser.add_argument('--wait-idle', nargs='?', const=180, type=int, metavar='SECONDS', help='每 2 秒检查空闲，默认等 180 秒')
     parser.add_argument('--detach', action='store_true', help='在独立后台会话执行，需指定 --log')
     parser.add_argument('--log', type=Path, help='追加保存后台执行日志')
@@ -112,8 +120,10 @@ def parse_args():
         parser.error('--detach 需要 --log，且不能与 --dry-run 同用')
     if args.wait_idle is not None and args.wait_idle < 0:
         parser.error('--wait-idle 等待秒数须为非负整数')
-    if args.force and args.wait_idle is not None:
-        parser.error('--force 和 --wait-idle 只能选择其一')
+    if args.force and (args.guard or args.wait_idle is not None):
+        parser.error('--force 与 --guard / --wait-idle 互斥')
+    if args.guard and args.wait_idle is not None:
+        parser.error('--guard 与 --wait-idle 互斥')
     if args.data_dir_only and args.data_dir is None:
         parser.error('--data-dir-only 需要 --data-dir')
     return args
@@ -313,7 +323,7 @@ def send_signal(process, signum, executable):
         return
     try:
         os.kill(process.pid, signum)
-        print(f'PROCESS_SIGNAL={signum.name} pid={process.pid}')
+        safe_print(f'PROCESS_SIGNAL={signum.name} pid={process.pid}')
     except ProcessLookupError:
         pass
 
@@ -355,6 +365,10 @@ class Installer:
         self.url = f'http://127.0.0.1:{port}'
         self.port = str(port)
         self.started_at = _wall_time()
+        self.forced = not args.guard and args.wait_idle is None
+        self.critical = False
+        self.deferred_signals = []
+        self.launch_pids = {'app_pid': None, 'backend_pid': None}
 
     def update_local_install_receipt(self, status, *, error=None):
         if self.args.dry_run or self.args.detach:
@@ -371,6 +385,8 @@ class Installer:
             'source': str(self.source),
             'version': version,
             'deferred': bool(self.args.wait_idle is not None),
+            'forced': self.forced,
+            **(self.launch_pids if status == 'ok' else {}),
             'started_at': self.started_at,
             'updated_at': now,
             'completed_at': None if status == 'installing' else now,
@@ -425,28 +441,31 @@ class Installer:
             try:
                 runs = guards.list_active_team_runs_multi(self.guard_dirs, max_age_seconds=None)
             except (RuntimeError, sqlite3.Error) as exc:
+                if self.forced:
+                    safe_print(f'TEAM_GUARD=FORCED_READ_SKIPPED error={exc}')
+                    return
                 if deadline is None or self.args.dry_run:
                     raise
                 read_failures += 1
                 remaining = deadline - time.monotonic()
                 if read_failures > max_read_retries or remaining <= 0:
                     raise
-                print(f'TEAM_GUARD=READ_RETRY attempt={read_failures}/{max_read_retries} error={exc}')
+                safe_print(f'TEAM_GUARD=READ_RETRY attempt={read_failures}/{max_read_retries} error={exc}')
                 time.sleep(min(2, remaining))
                 if time.monotonic() >= deadline:
                     raise
                 continue
             read_failures = 0
             if not runs:
-                print('TEAM_GUARD=IDLE')
+                safe_print('TEAM_GUARD=IDLE')
                 return
             if first or deadline is None or time.monotonic() >= deadline:
-                print(guards.format_active_team_warning(runs))
+                safe_print(guards.format_active_team_warning(runs))
                 for run in runs:
-                    print('TEAM_RUNNING ' + json.dumps(run, ensure_ascii=False, sort_keys=True))
+                    safe_print('TEAM_RUNNING ' + json.dumps(run, ensure_ascii=False, sort_keys=True))
                 first = False
-            if self.args.force:
-                print('TEAM_GUARD=FORCED')
+            if self.forced:
+                safe_print('TEAM_GUARD=FORCED')
                 return
             if deadline is None or self.args.dry_run:
                 raise GuardBlocked(2, '活跃协同会话阻止安装')
@@ -539,7 +558,7 @@ class Installer:
             return table
 
         discover(check_listener=reject_other_service)
-        print(f'OLD_PROCESSES app={sorted(known_apps)} backend={sorted(known_backends)}')
+        safe_print(f'OLD_PROCESSES app={sorted(known_apps)} backend={sorted(known_backends)}')
         start = time.monotonic()
         for signum, seconds in ((signal.SIGTERM, 12), (signal.SIGKILL, 3)):
             deadline = (start if signum == signal.SIGTERM else time.monotonic()) + seconds
@@ -582,7 +601,8 @@ class Installer:
             if released or lock_pid(self.instance_lock) != app.pid:
                 return None, f'等待新 App PID {app.pid} 持有 menubar.lock'
         if self.args.skip_http_verify:
-            print(f'APP_READY pid={app.pid}')
+            self.launch_pids = {'app_pid': app.pid, 'backend_pid': None}
+            safe_print(f'APP_READY pid={app.pid}')
             return None, None
 
         health = self.health()
@@ -603,19 +623,32 @@ class Installer:
         runtime_version = health['runtime'].get('version')
         if not expected_version or runtime_version != expected_version:
             return None, f'运行时版本不匹配（期望 {expected_version}，实际 {runtime_version}）'
-        print(f'APP_READY pid={app.pid} backend={backend.pid}')
+        self.launch_pids = {'app_pid': app.pid, 'backend_pid': backend.pid}
+        safe_print(f'APP_READY pid={app.pid} backend={backend.pid}')
         return runtime, None
+
+    def unpause_service_owner(self):
+        path = self.data / 'service-owner.json'
+        try:
+            value = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return
+        if not isinstance(value, dict) or value.get('paused') is not True:
+            return
+        value['paused'] = False
+        tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+        try:
+            tmp.write_text(json.dumps(value, ensure_ascii=False), encoding='utf-8')
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        safe_print('SERVICE_OWNER_UNPAUSED=1')
 
     def launch(self, app_executable, prior_pids, *, expected_payload):
         if self.args.skip_relaunch:
             return None
-        if self.args.launch_cmd:
-            command = ['/bin/bash', '-c', self.args.launch_cmd]
-        else:
-            command = [
-                'open', '-n', '-a', str(self.target), '--env', 'TOWER_LOCK_WAIT_SECONDS=8',
-                '--args', '--data-dir', str(self.data), '--port', self.port,
-            ]
+        self.unpause_service_owner()
+        self.launch_pids = {'app_pid': None, 'backend_pid': None}
         env = {
             **os.environ, 'TOWER_LOCK_WAIT_SECONDS': '8',
             'TOWER_INSTALL_TARGET': str(self.target), 'TOWER_INSTALL_DATA_DIR': str(self.data),
@@ -623,10 +656,52 @@ class Installer:
         }
         timeout = LAUNCH_READY_TIMEOUT_SECONDS
         deadline = time.monotonic() + timeout
-        try:
-            subprocess.run(command, check=True, timeout=timeout, env=env)
-        except subprocess.TimeoutExpired as exc:
-            raise InstallError(f'等待新 App 与健康后端超时（{timeout} 秒）：等待启动命令完成') from exc
+        if self.args.launch_cmd:
+            try:
+                subprocess.run(['/bin/bash', '-c', self.args.launch_cmd], check=True, timeout=timeout, env=env)
+            except subprocess.TimeoutExpired as exc:
+                raise InstallError(f'等待新 App 与健康后端超时（{timeout} 秒）：等待启动命令完成') from exc
+        else:
+            command = [
+                'open', '-n', '-a', str(self.target), '--env', 'TOWER_LOCK_WAIT_SECONDS=8',
+                '--args', '--data-dir', str(self.data), '--port', self.port,
+            ]
+
+            def app_started():
+                return any(app.pid not in prior_pids[0]
+                           for app in self.app_processes(processes(), app_executable))
+
+            started = False
+            for attempt in range(2):
+                if attempt:
+                    try:
+                        subprocess.run([
+                            '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister',
+                            '-f', str(self.target),
+                        ], timeout=5, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                try:
+                    subprocess.run(command, check=True,
+                                   timeout=min(12, max(0.1, deadline - time.monotonic())), env=env)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    safe_print(f'APP_LAUNCH_RETRY attempt={attempt + 1} error={exc}')
+                grace = min(deadline, time.monotonic() + 12)
+                while time.monotonic() < grace:
+                    if app_started():
+                        started = True
+                        break
+                    time.sleep(min(0.2, max(0, grace - time.monotonic())))
+                if started or app_started():
+                    started = True
+                    break
+            if not started:
+                safe_print('APP_LAUNCH_FALLBACK=EXECUTABLE')
+                subprocess.Popen(
+                    [str(app_executable), '--data-dir', str(self.data), '--port', self.port],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    start_new_session=True, env=env,
+                )
         expected_manifest = read_json(expected_payload / 'manifest.json') if not self.args.skip_http_verify else {}
         pending = '等待启动命令返回后首次检查就绪状态'
         while time.monotonic() < deadline:
@@ -657,12 +732,12 @@ class Installer:
             except HTTPError as exc:
                 if exc.code != 401:
                     raise
-                print('VERIFIED_HTTP_AUTH_GATED status=401')
+                safe_print('VERIFIED_HTTP_AUTH_GATED status=401')
         for relative, digest in expected.items():
-            print(f'VERIFIED_SHA256 {digest} {relative}')
+            safe_print(f'VERIFIED_SHA256 {digest} {relative}')
         if pyc_inventory(self.target) != baseline:
             raise InstallError('目标 App 的 .pyc 清单与源包不一致')
-        print(f'VERIFIED_PYC count={len(baseline)}')
+        safe_print(f'VERIFIED_PYC count={len(baseline)}')
 
     def external_volume_projects(self):
         """One recorded project folder per external volume, found without touching the volumes.
@@ -720,12 +795,12 @@ class Installer:
             try:
                 with LOOPBACK.open(request, timeout=10) as response:
                     response.read()
-                print(f'VOLUME_ACCESS_OK volume={volume} path={folder}')
+                safe_print(f'VOLUME_ACCESS_OK volume={volume} path={folder}')
             except HTTPError as exc:
-                print(f'VOLUME_ACCESS_SKIPPED volume={volume} status={exc.code}')
+                safe_print(f'VOLUME_ACCESS_SKIPPED volume={volume} status={exc.code}')
             except (URLError, TimeoutError, OSError):
-                print(f'VOLUME_ACCESS_PENDING volume={volume} path={folder}')
-                print(f'请在系统弹窗中允许 Tower 访问可移除宗卷「{volume}」，或到「系统设置 → 隐私与安全性 → '
+                safe_print(f'VOLUME_ACCESS_PENDING volume={volume} path={folder}')
+                safe_print(f'请在系统弹窗中允许 Tower 访问可移除宗卷「{volume}」，或到「系统设置 → 隐私与安全性 → '
                       '文件和文件夹 → Tower」打开「可移除宗卷」；否则使用该盘上项目的任务会一直等待。')
 
     def rollback(self, old_executable, new_executable, *, swapped, stopped_pids):
@@ -742,15 +817,17 @@ class Installer:
         if old_executable:
             self.codesign(self.target)
             self.launch(old_executable, stopped_pids, expected_payload=self.target / PAYLOAD)
-        print('INSTALL_STATUS=ROLLED_BACK', file=sys.stderr)
+        safe_print('INSTALL_STATUS=ROLLED_BACK', file=sys.stderr)
 
     def replace(self, old_executable, new_executable, staged_pyc, expected):
-        print('INSTALL_PHASE=stop')
+        # Protection lasts through rollback, cleanup and the final durable receipt.
+        self.critical = True
+        safe_print('INSTALL_PHASE=stop')
         stopped_pids = self.stop(old_executable or new_executable, reject_other_service=True)
         self.data.mkdir(mode=0o700, parents=True, exist_ok=True)
         confirmed_stopped = False
         try:
-            print('INSTALL_PHASE=replace')
+            safe_print('INSTALL_PHASE=replace')
             with file_lock(self.instance_lock, create=True) as released:
                 if not released or self.app_processes(processes(), old_executable or new_executable):
                     raise InstallError('实例在替换前重新启动，停止安装')
@@ -759,12 +836,12 @@ class Installer:
                     self.target.rename(self.backup)
                 self.staging.rename(self.target)
                 self.codesign(self.target)
-            print('INSTALL_PHASE=launch')
+            safe_print('INSTALL_PHASE=launch')
             runtime = self.launch(new_executable, stopped_pids, expected_payload=self.target / PAYLOAD)
-            print('INSTALL_PHASE=verify')
+            safe_print('INSTALL_PHASE=verify')
             self.verify(runtime, expected, staged_pyc)
         except (InstallError, OSError, ValueError, subprocess.SubprocessError) as exc:
-            print(f'INSTALL_FAILURE {exc}', file=sys.stderr)
+            safe_print(f'INSTALL_FAILURE {exc}', file=sys.stderr)
             swapped = not self.staging.exists() and self.target.exists()
             if swapped or self.backup.exists() or (old_executable and confirmed_stopped):
                 try:
@@ -776,7 +853,7 @@ class Installer:
         clear_tree(self.backup)
 
     def run(self):
-        print('INSTALL_PHASE=source')
+        safe_print('INSTALL_PHASE=source')
         if self.args.build:
             generated = self.source.parent / (self.identity['BUNDLE_NAME'] + '.app')
             if Path('/Applications') in self.source.parents:
@@ -789,17 +866,17 @@ class Installer:
                     '--profile', self.args.profile, '--keep-app',
                 ], check=True)
             else:
-                print(f'INSTALL_PLAN_BUILD profile={self.args.profile} output={self.source.parent}')
+                safe_print(f'INSTALL_PLAN_BUILD profile={self.args.profile} output={self.source.parent}')
         executable = bundle_executable(self.source, self.identity)
         new_executable = self.target / executable.relative_to(self.source)
         self.codesign(self.source)
         old_executable = bundle_executable(self.target, self.identity) if self.target.exists() else None
 
-        print('INSTALL_PHASE=guard')
+        safe_print('INSTALL_PHASE=guard')
         deadline = None if self.args.wait_idle is None else time.monotonic() + self.args.wait_idle
         self.guard(deadline)
         if self.args.dry_run:
-            print(f'INSTALL_STATUS=DRY_RUN source={self.source} target={self.target} port={self.port}')
+            safe_print(f'INSTALL_STATUS=DRY_RUN source={self.source} target={self.target} port={self.port}')
             return
 
         self.target.parent.mkdir(parents=True, exist_ok=True)
@@ -809,7 +886,7 @@ class Installer:
             if self.backup.exists() or self.backup.is_symlink():
                 raise InstallError(f'存在上次安装的备份，请先检查：{self.backup}')
             old_executable = bundle_executable(self.target, self.identity) if self.target.exists() else None
-            print('INSTALL_PHASE=staging')
+            safe_print('INSTALL_PHASE=staging')
             clear_tree(self.staging)
             try:
                 expected = {
@@ -828,7 +905,7 @@ class Installer:
                 self.replace(old_executable, new_executable, baseline, expected)
             finally:
                 clear_tree(self.staging)
-        print('INSTALL_STATUS=OK')
+        safe_print('INSTALL_STATUS=OK')
         self.update_local_install_receipt('ok')
         self.update_install_state('ok')
         if not (self.args.skip_relaunch or self.args.skip_http_verify):
@@ -836,6 +913,9 @@ class Installer:
 
 
 def interrupted(signum, frame):
+    if _ACTIVE_INSTALLER is not None and _ACTIVE_INSTALLER.critical:
+        _ACTIVE_INSTALLER.deferred_signals.append(signal.Signals(signum).name)
+        return
     raise InstallError(f'安装收到 {signal.Signals(signum).name}')
 
 
@@ -879,13 +959,18 @@ def main():
                 'completed_at': None,
                 'error': None,
             })
-        print(f'INSTALL_STATUS=DETACHED pid={child.pid} log={log}')
+        safe_print(f'INSTALL_STATUS=DETACHED pid={child.pid} log={log}')
         return
     _ACTIVE_INSTALLER = installer
     signal.signal(signal.SIGINT, interrupted)
     signal.signal(signal.SIGTERM, interrupted)
+    if hasattr(signal, 'SIGHUP'):
+        signal.signal(signal.SIGHUP, interrupted)
     installer.run()
 
+
+if hasattr(signal, 'SIGPIPE'):
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
 
 try:
     main()
@@ -893,12 +978,12 @@ except GuardBlocked as exc:
     if _ACTIVE_INSTALLER is not None:
         _ACTIVE_INSTALLER.update_local_install_receipt('blocked', error=str(exc))
         _ACTIVE_INSTALLER.update_install_state('blocked', error=str(exc))
-    print(f'INSTALL_STATUS=BLOCKED {exc}', file=sys.stderr)
+    safe_print(f'INSTALL_STATUS=BLOCKED {exc}', file=sys.stderr)
     sys.exit(exc.status)
 except (RuntimeError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
     if _ACTIVE_INSTALLER is not None:
         _ACTIVE_INSTALLER.update_local_install_receipt('failed', error=str(exc))
         _ACTIVE_INSTALLER.update_install_state('failed', error=str(exc))
-    print(f'INSTALL_STATUS=FAILED {exc}', file=sys.stderr)
+    safe_print(f'INSTALL_STATUS=FAILED {exc}', file=sys.stderr)
     sys.exit(1)
 PY

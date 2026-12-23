@@ -8,14 +8,17 @@ import hashlib
 from http.server import BaseHTTPRequestHandler
 import json
 import math
+import select
+import socket
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from tatai import paths
-from tatai.core.board import Board, CLIENT_DISCONNECT_ERRORS
+from tatai.core.board import Board, CLIENT_DISCONNECT_ERRORS, VIEWER_ID_RE
 from tatai.web.auth import Principal, authorize_request, header_values, is_page_path, read_auth_enforce, resolve_principal
 from tatai.web.handlers.admin import AdminHandlers
 from tatai.web.handlers.antigravity import AntigravityHandlers
+from tatai.web.handlers.capability_sync import CapabilitySyncHandlers
 from tatai.web.handlers.claude import ClaudeHandlers
 from tatai.web.handlers.codex import CodexHandlers
 from tatai.web.handlers.feishu import FeishuHandlers
@@ -25,8 +28,9 @@ from tatai.web.handlers.permissions import PermissionHandlers
 from tatai.web.handlers.remote import RemoteHandlers
 from tatai.web.handlers.schedules import ScheduleHandlers
 from tatai.web.handlers.sessions import SessionHandlers
-from tatai.web.handlers.shares import ShareHandlers
+from tatai.web.handlers.shares import ShareHandlers, _share_guest_event_signature
 from tatai.web.handlers.teams import TeamHandlers
+from tatai.web.handlers.todo_sink import TodoSinkHandlers
 from tatai.web.handlers.trae import TraeHandlers
 from tatai.web.routes import GET_ROUTES, PEER_PROXY_RE, POST_ROUTES, PUT_ROUTES, route
 
@@ -34,6 +38,20 @@ from tatai.web.routes import GET_ROUTES, PEER_PROXY_RE, POST_ROUTES, PUT_ROUTES,
 EVENT_PING = 15
 EVENT_STREAM_SECONDS = 1800
 GZIP_MIN_BYTES = 1024
+
+
+def _viewer_socket_closed(conn):
+    """Peek at an idle viewer socket without consuming data or changing its mode."""
+    try:
+        if not select.select([conn], [], [], 0)[0]:
+            return False
+        return conn.recv(1, socket.MSG_PEEK | getattr(socket, 'MSG_DONTWAIT', 0)) == b''
+    except BlockingIOError:
+        return False
+    except (AttributeError, TypeError, ValueError):
+        return False
+    except (ConnectionResetError, BrokenPipeError, OSError):
+        return True
 
 
 def _accepts_gzip(headers):
@@ -122,13 +140,21 @@ class BaseHandler(BaseHTTPRequestHandler):
         except CLIENT_DISCONNECT_ERRORS:
             self._close_after_disconnect()
 
-    def send_cached_bytes(self, data, content_type, *, cache, etag=None, extra_headers=None):
+    def send_cached_bytes(self, data, content_type, *, cache, etag=None, extra_headers=None, compress=False):
         tag = etag or f'"{hashlib.sha256(data).hexdigest()[:32]}"'
+        headers = dict(extra_headers or {})
+        if compress:
+            headers.setdefault('Vary', 'Accept-Encoding')
         inm = self.headers.get('If-None-Match') if getattr(self, 'headers', None) is not None else None
         if getattr(self, 'command', 'GET') in {'GET', 'HEAD'} and _etag_matches(inm, tag):
-            self._send_not_modified(tag, cache, extra_headers)
+            self._send_not_modified(tag, cache, headers)
             return
-        self.send_bytes(200, data, content_type, cache=cache, extra_headers={**(extra_headers or {}), 'ETag': tag})
+        body = data
+        if compress and len(body) >= GZIP_MIN_BYTES and _accepts_gzip(getattr(self, 'headers', None)):
+            body = gzip.compress(body, compresslevel=1 if len(body) >= 65536 else 5, mtime=0)
+            headers['Content-Encoding'] = 'gzip'
+        headers['ETag'] = tag
+        self.send_bytes(200, body, content_type, cache=cache, extra_headers=headers)
 
     def _send_not_modified(self, tag, cache, extra_headers):
         try:
@@ -159,24 +185,92 @@ class BaseHandler(BaseHTTPRequestHandler):
         self.close_connection = True
         if getattr(self, 'command', 'GET') == 'HEAD':
             return
-        ends = time.time() + seconds
+        principal = self.current_principal()
+        local = principal.is_local
+        share_session = (principal.share_session_id if principal.kind == 'share_guest' else None)
+        share_sig = (_share_guest_event_signature(board, principal.share_id, share_session)
+                     if share_session else None)
+        include_peers = local and hasattr(board, 'peer_event_seq')
+        viewer_id = None
+        viewer_visible = True
+        if local:
+            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            vid = query.get('vid', [''])
+            if query.get('viewer') == ['1'] and len(vid) == 1 and VIEWER_ID_RE.fullmatch(vid[0]):
+                viewer_id = vid[0]
+                viewer_visible = query.get('visible', ['1']) == ['1']
+        peer_seen = 0
+
+        def peer_changed():
+            return include_peers and board.peer_event_seq != peer_seen
+
+        def pending_peers():
+            if not peer_changed():
+                return ()
+            return tuple(snapshot for seq, snapshot in board.peer_event_snapshots.values() if seq > peer_seen)
+
+        def write_peers(snapshots):
+            fields = (
+                'id', 'state', 'reason', 'mirrorRev', 'mirrorLive', 'eventToken', 'totalCount',
+                'runningCount', 'unreadCount', 'pendingCount', 'attentionCount',
+            )
+            for snapshot in snapshots:
+                payload = json.dumps({key: snapshot[key] for key in fields}, ensure_ascii=False)
+                self.wfile.write(f'event: peer\ndata: {payload}\n\n'.encode())
+
+        ends = time.monotonic() + seconds
         with board.events:
             seen = board.event_seq
+            peers = pending_peers()
+            if include_peers:
+                peer_seen = board.peer_event_seq
+        stream = None
         try:
+            if viewer_id is not None:
+                stream = board.register_local_viewer_stream(viewer_id, viewer_visible)
+                if _viewer_socket_closed(getattr(self, 'connection', None)):
+                    return
             self.wfile.write(('retry: 3000\ndata: %s.%s\n\n' % (board.booted_at, seen)).encode())
+            write_peers(peers)
             self.wfile.flush()
-            while time.time() < ends:
+            next_ping = time.monotonic() + ping
+            while time.monotonic() < ends:
                 with board.events:
-                    board.events.wait_for(lambda: board.event_seq != seen, timeout=min(ping, max(0.0, ends - time.time())))
+                    timeout = max(0.0, min(next_ping, ends) - time.monotonic())
+                    if viewer_id is not None:
+                        timeout = min(1.0, timeout)
+                    board.events.wait_for(
+                        lambda: board.event_seq != seen or peer_changed(),
+                        timeout=timeout,
+                    )
                     current = board.event_seq
+                    peers = pending_peers()
+                    if include_peers:
+                        peer_seen = board.peer_event_seq
+                if viewer_id is not None and _viewer_socket_closed(getattr(self, 'connection', None)):
+                    break
                 if current != seen:
                     seen = current
-                    self.wfile.write(('data: %s.%s\n\n' % (board.booted_at, seen)).encode())
-                else:
+                    changed = True
+                    if share_session:
+                        next_sig = _share_guest_event_signature(board, principal.share_id, share_session)
+                        changed = next_sig != share_sig
+                        share_sig = next_sig
+                    if changed:
+                        self.wfile.write(('data: %s.%s\n\n' % (board.booted_at, seen)).encode())
+                        next_ping = time.monotonic() + ping
+                write_peers(peers)
+                if time.monotonic() >= min(next_ping, ends):
                     self.wfile.write(b': ping\n\nevent: ping\ndata: {}\n\n')
+                    next_ping = time.monotonic() + ping
                 self.wfile.flush()
+                if viewer_id is not None and _viewer_socket_closed(getattr(self, 'connection', None)):
+                    break
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
+        finally:
+            if viewer_id is not None:
+                board.unregister_local_viewer_stream(viewer_id, stream)
 
     def send_json(self, status, value):
         encoded = json.dumps(value, ensure_ascii=False).encode('utf-8')
@@ -267,8 +361,14 @@ class BaseHandler(BaseHTTPRequestHandler):
             self.send_auth_error(err)
             return False
         self._principal = principal
-        schedule_api = path == '/api/schedules' or path.startswith('/api/schedules/')
-        denied = authorize_request(method, path, principal, schedule_api or self._auth_enforce())
+        strict_api = (
+            path == '/api/schedules' or path.startswith('/api/schedules/')
+            or path == '/api/capability-sync' or path.startswith('/api/capability-sync/')
+            or path == '/api/nodes' or path.startswith('/api/nodes/')
+            or path.startswith('/api/todo-sink/')
+            or (path.startswith('/api/sessions/') and ':' in path)
+        )
+        denied = authorize_request(method, path, principal, strict_api or self._auth_enforce())
         if denied is not None:
             self.send_auth_error(denied)
             return False
@@ -305,7 +405,7 @@ class BaseHandler(BaseHTTPRequestHandler):
         return payload
 
 
-class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, PeerHandlers, ShareHandlers, FeishuHandlers, TeamHandlers, AdminHandlers, ScheduleHandlers, BaseHandler):
+class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, PeerHandlers, ShareHandlers, FeishuHandlers, TeamHandlers, AdminHandlers, ScheduleHandlers, CapabilitySyncHandlers, TodoSinkHandlers, BaseHandler):
     server: Board
 
     def do_GET(self):

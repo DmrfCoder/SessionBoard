@@ -94,7 +94,7 @@ function isTeamOrchestrationDiagnostic(item){
   if(protectedDiagnosticKinds.has(kind)||protectedDiagnosticKinds.has(item?.kind)||protectedDiagnosticKinds.has(meta?.event))return false;
   return item?.role!=='user'&&(
     ['hook_policy_diagnostic','readonly_host_failover'].includes(meta?.event)||
-    ['aiden_model_fallback','aiden_gemini_fallback','quota_fallback'].includes(kind));
+    ['aiden_model_fallback','aiden_gemini_fallback','aiden_codex_preflight_fallback','quota_fallback'].includes(kind));
 }
 
 function acceptedOutboxWasSuperseded(id,item,messages){

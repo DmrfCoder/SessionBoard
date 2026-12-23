@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler
 import io
 from pathlib import Path
 import queue
+import socket
 import sys
 import unittest
 from types import SimpleNamespace
@@ -14,7 +15,8 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from tatai.core.board import Board
-from tatai.remote import forward
+from tatai.remote import agent, forward
+from tatai.remote.service import RelayService
 from tatai.remote.constants import ErrorCode
 from tatai.web.handler import BaseHandler
 from tatai.web.handlers import workflow
@@ -143,7 +145,8 @@ class WorkflowStatusLockTests(unittest.TestCase):
 
 class RelayDiagnosticsTests(unittest.TestCase):
     def exchange(self, *, body=b'', status=200, encoding=None, request_body=b'', elapsed=0,
-                 cancel=False, event_stream=False, declared_length=None):
+                 cancel=False, event_stream=False, declared_length=None, connect_error=None,
+                 header_error=None, body_error=None, upload_missing=False):
         connector = Mock()
         connector.respond.return_value = True
         connector.send_body.return_value = True
@@ -160,7 +163,12 @@ class RelayDiagnosticsTests(unittest.TestCase):
                                 body_length=len(request_body))
         if cancel:
             def cancel_on_response(*args):
-                relay.on_cancel(event.conn_id, event.stream_id)
+                if cancel == 'conn_ended':
+                    relay.on_connection_ended(event.conn_id)
+                elif cancel == 'shutdown':
+                    relay.abort_all()
+                else:
+                    relay.on_cancel(event.conn_id, event.stream_id)
                 return True
             connector.respond.side_effect = cancel_on_response
 
@@ -175,11 +183,16 @@ class RelayDiagnosticsTests(unittest.TestCase):
         response.begin()
         connection = Mock(sock=sock)
         connection.getresponse.return_value = response
+        connection.connect.side_effect = connect_error
+        connection.getresponse.side_effect = header_error
+        if body_error:
+            response.read1 = Mock(side_effect=body_error)
+        relay.timeouts.upload_idle = 0.01
         with patch.object(forward.http.client, 'HTTPConnection', return_value=connection), \
                 self.assertLogs(forward.LOG, 'INFO') as logs:
             relay.on_request(event)
             relay._exchanges[(event.conn_id, event.stream_id)].started -= elapsed
-            if request_body:
+            if request_body and not upload_missing:
                 relay.on_data(SimpleNamespace(conn_id=event.conn_id, stream_id=event.stream_id, data=request_body))
             while not relay.completed:
                 posted.get(timeout=3)()
@@ -193,7 +206,7 @@ class RelayDiagnosticsTests(unittest.TestCase):
     def test_slow_large_and_5xx_responses_emit_sanitized_warnings(self):
         for options, expected in (
             ({'body': gzip.compress(b'private-response'), 'encoding': 'GZip', 'elapsed': 1,
-              'request_body': b'{"prompt":"private-prompt"}'}, ('method=POST', 'status=200', 'encoding=gzip')),
+              'request_body': b'{"prompt":"private-prompt"}'}, ('method=POST', 'status=200', 'encoding=gzip', 'route=session_followup', 'conn=1 stream=1')),
             ({'body': b'x' * (256 * 1024), 'encoding': 'private-encoding'}, ('status=200', 'out=262144', 'encoding=identity')),
             ({'status': 500}, ('status=500', 'out=0', 'encoding=identity')),
         ):
@@ -207,9 +220,53 @@ class RelayDiagnosticsTests(unittest.TestCase):
         _, warnings = self.exchange(body=b'private-response', cancel=True)
         self.assertEqual(len(warnings), 1)
         self.assertIn('aborted=true', warnings[0])
+        self.assertIn('route=folders conn=1 stream=1 abort_reason=client_cancel', warnings[0])
         connector, warnings = self.exchange(body=b'private-response', declared_length=100)
         connector.cancel_stream.assert_called_once_with(1, 1, ErrorCode.INTERNAL_ERROR)
+        self.assertIn('abort_reason=local_error', warnings[0])
         self.assertEqual(len(warnings), 1)
         self.assertIn('aborted=true', warnings[0])
         self.assertEqual(self.exchange(body=b'{}')[1], [])
         self.assertEqual(self.exchange(body=b'event: ping\n\n', elapsed=10, event_stream=True, cancel=True)[1], [])
+
+
+    def test_timeout_transport_shutdown_and_size_have_distinct_reasons(self):
+        cases = (
+            ({'connect_error': OSError('private-query')}, 'local_connect_error'),
+            ({'header_error': socket.timeout('private-query')}, 'header_timeout'),
+            ({'body': b'x', 'body_error': socket.timeout('private-query')}, 'body_timeout'),
+            ({'request_body': b'{}', 'upload_missing': True}, 'upload_timeout'),
+            ({'body': b'x', 'cancel': 'conn_ended'}, 'conn_ended'),
+            ({'body': b'x', 'cancel': 'shutdown'}, 'shutdown'),
+            ({'body': b'xx'}, 'too_large'),
+        )
+        for options, reason in cases:
+            with self.subTest(reason=reason), patch.object(forward, 'MAX_RESPONSE_BODY', 1):
+                _, warnings = self.exchange(**options)
+                self.assertEqual(len(warnings), 1)
+                self.assertIn('abort_reason=' + reason, warnings[0])
+
+    def test_connector_logs_lifecycle_without_full_device_or_share_identity(self):
+        svc = RelayService.__new__(RelayService)
+        svc._forwarder = Mock()
+        svc._registry = Mock()
+        svc._notify = Mock()
+        svc._sessions = {}
+        svc._share_sessions = {}
+        device = b'device-identity-private'
+        share = SimpleNamespace(share_id_str='public00private-share-details')
+        with self.assertLogs('tatai.remote.service', 'INFO') as logged:
+            svc._on_events([
+                agent.SessionOpened(12, device),
+                agent.ShareSessionOpened(13, share),
+                agent.ConnectionEnded(12, device, ErrorCode.TIMEOUT, True),
+                agent.ConnectionEnded(13, None, ErrorCode.SHUTDOWN, False),
+                agent.LinkFailed(ErrorCode.SHUTDOWN),
+            ])
+        lines = '\n'.join(logged.output)
+        self.assertIn('conn=12 device=', lines)
+        self.assertIn('conn=13 device=share:public00', lines)
+        self.assertIn('reason=timeout by_peer=True', lines)
+        self.assertIn('relay link failed: code=', lines)
+        self.assertNotIn('private-share-details', lines)
+        self.assertNotIn(forward.b64url_encode(device), lines)

@@ -217,8 +217,10 @@ def publish_to_remote(out_dir: Path, remote_target: str, *, archive_name: str, d
     remote = remote_target.rstrip('/')
     host, remote_dir = remote.split(':', 1)
     q_dir = shlex.quote(remote_dir)
-    subprocess.run(['ssh', host, f'mkdir -p {q_dir} && chmod 0755 {q_dir}'], check=True)
-    rsync_base = ['rsync', '-az', '--chmod=F0644,D0755']
+    ssh = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ConnectionAttempts=1',
+           '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3']
+    subprocess.run([*ssh, host, f'mkdir -p {q_dir} && chmod 0755 {q_dir}'], check=True)
+    rsync_base = ['rsync', '-az', '--chmod=F0644,D0755', '--timeout=60', '-e', shlex.join(ssh)]
     subprocess.run([*rsync_base, str(out_dir / archive_name), f'{remote}/{archive_name}'], check=True)
     if dmg_path is not None:
         dmg_file = Path(dmg_path).resolve()
@@ -226,9 +228,9 @@ def publish_to_remote(out_dir: Path, remote_target: str, *, archive_name: str, d
             raise FileNotFoundError(f'DMG file not found: {dmg_file}')
         q_name = shlex.quote(dmg_file.name)
         subprocess.run([*rsync_base, str(dmg_file), f'{remote}/{dmg_file.name}'], check=True)
-        subprocess.run(['ssh', host, f'ln -sfn {q_name} {q_dir}/Tower-latest.dmg'], check=True)
+        subprocess.run([*ssh, host, f'ln -sfn {q_name} {q_dir}/Tower-latest.dmg'], check=True)
     subprocess.run([*rsync_base, str(out_dir / 'latest.json'), f'{remote}/.latest.json.tmp'], check=True)
-    subprocess.run(['ssh', host, f'mv -f {q_dir}/.latest.json.tmp {q_dir}/latest.json'], check=True)
+    subprocess.run([*ssh, host, f'mv -f {q_dir}/.latest.json.tmp {q_dir}/latest.json'], check=True)
 
 
 def main(argv=None) -> int:
@@ -258,6 +260,10 @@ def main(argv=None) -> int:
         if not args.version.strip():
             raise SystemExit('--build requires --version')
         seed = _read_seed(args.key_path)
+        if args.publish_remote:
+            pinned_key = ed25519_sig.parse_public_key_hex(runtime_updater.PINNED_UPDATE_PUBLIC_KEY_HEX)
+            if ed25519_sig.public_key_from_seed(seed) != pinned_key:
+                raise SystemExit('OTA 签名密钥与客户端固定公钥不一致，已中止发布')
         res = build_signed_runtime_release(
             _REPO_ROOT,
             args.out,

@@ -333,6 +333,103 @@ class EventsSignaturePerfTests(unittest.TestCase):
         self.assertNotEqual(after, before)
         self.assertEqual(events.board_signature(self.board), after)
 
+    def test_periodic_sweep_probes_off_lock_and_keeps_a_concurrent_hot_update(self):
+        cold_path = self.add_session('cold', updated_at=time.time() - 1200)
+        self.add_session('hot', updated_at=time.time())
+        self.use_tracked_board()
+        before = events.board_signature(self.board)
+        previous_stamp = self.board._signature_cache.host_stamps['cold']
+        cold_path.write_text('new transcript data', encoding='utf-8')
+        self.board._signature_cache.last_sweep -= events.COLD_SWEEP_INTERVAL
+        entered, release = Event(), Event()
+        raw_host_stamp = events._raw_host_stamp
+
+        def blocked_probe(board, task, **kwargs):
+            if task['session_id'] == 'cold' and not entered.is_set():
+                self.assertFalse(board._event_signature_lock.locked())
+                entered.set()
+                self.assertTrue(release.wait(5))
+            return raw_host_stamp(board, task, **kwargs)
+
+        with patch.object(events, '_raw_host_stamp', side_effect=blocked_probe), ThreadPoolExecutor(2) as pool:
+            sweep = pool.submit(events.board_signature, self.board)
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertEqual(pool.submit(events.board_signature, self.board).result(timeout=1), before)
+                with self.board.lock:
+                    self.board.sessions['hot']['title'] = 'changed during sweep'
+            finally:
+                release.set()
+            after = sweep.result(timeout=5)
+        self.assertNotEqual(after, before)
+        self.assertNotEqual(self.board._signature_cache.host_stamps['cold'], previous_stamp)
+        self.assertEqual(events.board_signature(self.board), after)
+        self.board.sessions['hot']['title'] = 'another title'
+        self.assertNotEqual(events.board_signature(self.board), after)
+
+    def test_first_signature_waits_for_a_complete_snapshot(self):
+        self.add_session('cold', updated_at=time.time() - 1200)
+        self.use_tracked_board()
+        entered, release = Event(), Event()
+        raw_host_stamp = events._raw_host_stamp
+
+        def blocked_probe(board, task, **kwargs):
+            if not entered.is_set():
+                self.assertTrue(board._event_signature_lock.locked())
+                entered.set()
+                self.assertTrue(release.wait(5))
+            return raw_host_stamp(board, task, **kwargs)
+
+        with patch.object(events, '_raw_host_stamp', side_effect=blocked_probe), ThreadPoolExecutor(2) as pool:
+            first = pool.submit(events.board_signature, self.board)
+            try:
+                self.assertTrue(entered.wait(3))
+                second_entered = Event()
+
+                def read():
+                    second_entered.set()
+                    return events.board_signature(self.board)
+
+                second = pool.submit(read)
+                self.assertTrue(second_entered.wait(3))
+                self.assertFalse(second.done())
+            finally:
+                release.set()
+            result = first.result(timeout=3)
+            self.assertTrue(result)
+            self.assertEqual(second.result(timeout=3), result)
+
+    def test_discarded_sweep_restores_consumed_touches_after_invalidation(self):
+        self.add_session('cold', updated_at=time.time() - 1200)
+        self.add_session('hot', updated_at=time.time() - 1200)
+        self.use_tracked_board()
+        before = events.board_signature(self.board)
+        previous = self.board._signature_cache
+        previous.last_sweep -= events.COLD_SWEEP_INTERVAL
+        before_revision = previous.board_revision
+        self.board.mark_session_hot('cold')
+        raw_host_stamp = events._raw_host_stamp
+        probed = False
+
+        def invalidate(board, task, **kwargs):
+            nonlocal probed
+            if not probed:
+                probed = True
+                self.assertEqual(previous.board_revision, before_revision)
+                self.assertNotIn('cold', previous.hot_until)
+                with board.lock:
+                    board.sessions['hot']['title'] = 'new title'
+                    board.mark_session_hot('hot')
+                    board.mark_event_dirty()
+            return raw_host_stamp(board, task, **kwargs)
+
+        with patch.object(events, '_raw_host_stamp', side_effect=invalidate):
+            self.assertEqual(events.board_signature(self.board), before)
+        self.assertTrue(self.board._event_full_dirty)
+        self.assertEqual(self.board._event_hot_sids, {'cold', 'hot'})
+        self.assertNotEqual(events.board_signature(self.board), before)
+        self.assertTrue({'cold', 'hot'} <= self.board._signature_cache.hot_until.keys())
+
     def test_watcher_waits_for_changes_and_adapts_to_activity_and_streams(self):
         self.use_tracked_board()
         waits = []

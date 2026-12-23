@@ -870,6 +870,8 @@ class BrowserAuditor:
                 f'--user-data-dir={profile}', '--no-first-run', '--no-default-browser-check',
                 '--disable-background-networking', '--disable-extensions', '--disable-sync', '--no-proxy-server',
             ]
+            if sys.platform == 'darwin':
+                flags.append('--use-mock-keychain')
             with log.open('wb') as output:
                 self.process = subprocess.Popen([str(executable), *flags, 'about:blank'], cwd=self.root,
                                                 env=env, stdout=output, stderr=output, start_new_session=True)

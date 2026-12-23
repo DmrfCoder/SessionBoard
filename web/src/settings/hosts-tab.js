@@ -3,6 +3,7 @@
 // App Translocation warning, and Antigravity App vs Turbo CLI transport switcher.
 
 import {createTeamAidenGeminiSection} from './aiden-gemini-card.js';
+import {createConcurrencySection} from './concurrency-card.js';
 import {
   createLatestSettingsLoad,
   fetchAdminHealth,
@@ -34,7 +35,14 @@ const WORKTREE_SETTINGS = [
     title: 'Git Worktree 自动合回原分支',
     label: 'Worktree 自动合回默认设置',
     groupLabel: 'Git Worktree 自动合回默认设置',
-    description: '新建托管 Worktree 会话的默认设置。任务干净完成、主仓干净且无冲突时自动提交并合回原分支，同时保留隔离目录支持继续追问；遇冲突或主仓脏则跳过并提示人工处理。',
+    description: '新建托管 Worktree 会话的默认设置。开启后授权模型在代码改动就绪时自主决定合回时机；纯问答、Demo 预览或要求暂缓时留在隔离分支，不触发合回或部署。关闭时一律手动合回。',
+  },
+  {
+    key: 'auto_deploy_after_merge',
+    section: 'worktree-auto-deploy',
+    title: '合回后默认自动部署',
+    label: '合回后默认自动部署',
+    description: '新建托管 Worktree 会话的默认设置。开启后授权模型在改动就绪时自主决定合回并部署；纯问答、Demo 预览或要求暂缓时留在隔离分支，不触发合回或部署。关闭时一律手动部署。可在单个会话顶栏随时切换。',
   },
   {
     key: 'auto_commit_main_after_deploy',
@@ -62,6 +70,7 @@ const WORKTREE_SETTINGS = [
 
 export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
   const aidenGemini = createTeamAidenGeminiSection({net, doc, onNotify});
+  const concurrencySection = createConcurrencySection({net, doc, onNotify});
   let root = null;
   let health = null;
   let agyTransport = null;
@@ -484,19 +493,20 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
     for (const hostId of HOST_ORDER) {
       root.append(renderHostCard(hostId));
     }
-    root.append(renderAntigravityCard(), aidenGemini.element, ...worktreeCards);
+    root.append(renderAntigravityCard(), aidenGemini.element, concurrencySection.element, ...worktreeCards);
   }
 
   return {
     mount(container) {
       root = container;
-      return Promise.all([loadWorktreeSettings(), load({probe: true, refresh: false}), aidenGemini.mount()]);
+      return Promise.all([loadWorktreeSettings(), load({probe: true, refresh: false}), aidenGemini.mount(), concurrencySection.mount()]);
     },
     refresh({background = false} = {}) {
-      return Promise.all([loadWorktreeSettings(), load({probe: !background, refresh: !background, background}), aidenGemini.refresh()]);
+      return Promise.all([loadWorktreeSettings(), load({probe: !background, refresh: !background, background}), aidenGemini.refresh(), concurrencySection.refresh()]);
     },
     destroy() {
       aidenGemini.destroy();
+      concurrencySection.destroy();
       latestLoad.cancel();
       latestWorktrees.cancel();
       root = null;

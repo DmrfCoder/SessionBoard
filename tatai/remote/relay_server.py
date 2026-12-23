@@ -44,7 +44,7 @@ MAX_UNREADY_PER_AGENT = 4
 MAX_UNREADY_PER_IP = 8
 MAX_REPLACEMENTS_PER_MIN = 6
 REPLACEMENT_COOLDOWN_SECONDS = 60.0
-CLIENT_SEND_QUEUE_MAX = 256
+CLIENT_SEND_QUEUE_MAX = 512
 
 
 def _load_websockets():
@@ -79,8 +79,10 @@ class _SlidingCounter:
 
 
 class _ClientConn:
-    def __init__(self, conn_id, ws, ip, release_ip_unready):
+    def __init__(self, conn_id, ws, ip, release_ip_unready, *, started, agent_short_id):
         self.conn_id = conn_id
+        self.started = started
+        self.agent_short_id = agent_short_id
         self.ws = ws
         self.ip = ip
         self.ready = False
@@ -93,6 +95,11 @@ class _ClientConn:
         self.flushing = False
         self.unready_task = None
         self.writer_task = None
+
+    def log(self, event, source, code, ws_code, *, level=logging.INFO):
+        LOG.log(level, 'relay client %s: agent_short_id=%s conn_id=%d source=%s code=%d ws_code=%d '
+                'duration_ms=%d queue_len=%d', event, self.agent_short_id, self.conn_id, source, code,
+                ws_code, int((time.monotonic() - self.started) * 1000), self.queue.qsize())
 
     def mark_ready_or_closed(self):
         if not self._unready_released:
@@ -508,6 +515,8 @@ class RelayServer:
                     try:
                         conn.queue.put_nowait(('DATA', envelope.encode_client_data(msg.payload)))
                     except asyncio.QueueFull:
+                        conn.log('queue_full', 'relay', ErrorCode.FLOW_CONTROL_ERROR,
+                                 4000 + ErrorCode.FLOW_CONTROL_ERROR, level=logging.WARNING)
                         await self._fail_client_from_relay(slot, conn, ErrorCode.FLOW_CONTROL_ERROR)
                 elif msg.type == EnvelopeType.CONN_CLOSE:
                     conn = slot.conns.pop(msg.conn_id, None)
@@ -528,6 +537,7 @@ class RelayServer:
                 self.agents.pop(agent_id, None)
                 LOG.info('agent %s offline', short_id)
                 for conn in list(slot.conns.values()):
+                    conn.log('closed', 'agent', ErrorCode.AGENT_OFFLINE, 4000 + ErrorCode.AGENT_OFFLINE)
                     conn.closed = True
                     conn.mark_ready_or_closed()
                     asyncio.create_task(self._send_error_and_close(conn.ws, ErrorCode.AGENT_OFFLINE))
@@ -538,6 +548,7 @@ class RelayServer:
         old.conns.clear()
         tasks = [self._send_error_and_close(old.ws, ErrorCode.REPLACED)]
         for conn in conns:
+            conn.log('closed', 'agent', ErrorCode.REPLACED, 4000 + ErrorCode.REPLACED)
             conn.closed = True
             conn.mark_ready_or_closed()
             tasks.append(self._send_error_and_close(conn.ws, ErrorCode.REPLACED))
@@ -555,12 +566,15 @@ class RelayServer:
                 await conn.ws.close(ws_close_code)
             except Exception:
                 pass
+        finally:
+            conn.log('closed', 'agent', ws_close_code - 4000, ws_close_code)
 
     async def _fail_client_from_relay(self, slot, conn, error_code):
         if slot.conns.pop(conn.conn_id, None) is not conn and conn.closed:
             return
         conn.closed = True
         conn.mark_ready_or_closed()
+        conn.log('closed', 'relay', error_code, 4000 + error_code, level=logging.WARNING)
         asyncio.create_task(self._send_error_and_close(conn.ws, error_code))
         try:
             await slot.send(envelope.encode_conn(EnvelopeType.CONN_CLOSED, conn.conn_id, error_code))
@@ -586,9 +600,18 @@ class RelayServer:
             return
 
     async def _handle_client(self, ws):
+        started = time.monotonic()
+        agent_short_id = '-'
+
+        async def reject(code):
+            LOG.warning('relay client rejected: agent_short_id=%s conn_id=0 source=relay code=%d ws_code=%d '
+                        'duration_ms=%d queue_len=0', agent_short_id, code, 4000 + code,
+                        int((time.monotonic() - started) * 1000))
+            await self._send_error_and_close(ws, code)
+
         ip = self._peer_ip(ws)
         if not self._client_ip_rate.allow(ip, MAX_CLIENT_OPENS_PER_IP_MIN):
-            await self._send_error_and_close(ws, ErrorCode.RATE_LIMITED)
+            await reject(ErrorCode.RATE_LIMITED)
             return
 
         try:
@@ -596,15 +619,18 @@ class RelayServer:
             if opened.type not in (EnvelopeType.CLIENT_OPEN, EnvelopeType.CLIENT_OPEN_SLUG):
                 raise RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'expected CLIENT_OPEN')
         except self._ConnectionClosed:
+            LOG.info('relay client closed: agent_short_id=- conn_id=0 source=client code=%d ws_code=%d '
+                     'duration_ms=%d queue_len=0', ErrorCode.SHUTDOWN, ws.close_code or 1006,
+                     int((time.monotonic() - started) * 1000))
             return
         except RelayProtocolError as exc:
-            await self._send_error_and_close(ws, exc.code)
+            await reject(exc.code)
             return
 
         if opened.type == EnvelopeType.CLIENT_OPEN_SLUG:
             entry = self._slug_owners.get(opened.slug)
             if entry is None:
-                await self._send_error_and_close(ws, ErrorCode.SLUG_NOT_FOUND)
+                await reject(ErrorCode.SLUG_NOT_FOUND)
                 return
             target_agent_id = entry['agent_id']
             opened_by_slug = True
@@ -612,24 +638,25 @@ class RelayServer:
             target_agent_id = opened.agent_id
             opened_by_slug = False
 
+        agent_short_id = target_agent_id.hex()[:8]
         slot = self.agents.get(target_agent_id)
         if slot is None:
-            await self._send_error_and_close(ws, ErrorCode.AGENT_OFFLINE)
+            await reject(ErrorCode.AGENT_OFFLINE)
             return
         if self._ip_unready.get(ip, 0) >= MAX_UNREADY_PER_IP:
-            await self._send_error_and_close(ws, ErrorCode.RATE_LIMITED)
+            await reject(ErrorCode.RATE_LIMITED)
             return
         if len(slot.conns) >= self.max_clients or slot.unready_count() >= MAX_UNREADY_PER_AGENT:
-            await self._send_error_and_close(ws, ErrorCode.TOO_MANY_CLIENTS)
+            await reject(ErrorCode.TOO_MANY_CLIENTS)
             return
         if slot.next_conn > 0xFFFFFFFF:
-            await self._send_error_and_close(ws, ErrorCode.TOO_MANY_CLIENTS)
+            await reject(ErrorCode.TOO_MANY_CLIENTS)
             return
 
         conn_id = slot.next_conn
         slot.next_conn += 1
         self._inc_ip_unready(ip)
-        conn = _ClientConn(conn_id, ws, ip, self._dec_ip_unready)
+        conn = _ClientConn(conn_id, ws, ip, self._dec_ip_unready, started=started, agent_short_id=agent_short_id)
         slot.conns[conn_id] = conn
 
         try:
@@ -639,14 +666,17 @@ class RelayServer:
             else:
                 await ws.send(envelope.encode_client_opened())
         except Exception:
-            slot.conns.pop(conn_id, None)
+            if slot.conns.pop(conn_id, None) is conn and not conn.closed:
+                conn.log('closed', 'relay', ErrorCode.SHUTDOWN, ws.close_code or 1006)
             conn.closed = True
             conn.mark_ready_or_closed()
             return
 
+        conn.log('opened', 'client', ErrorCode.OK, 0)
         conn.writer_task = asyncio.create_task(self._client_writer(conn))
         conn.unready_task = asyncio.create_task(self._client_unready_timer(slot, conn))
         watchdog = asyncio.create_task(self._client_watchdog(slot, conn))
+        close_source = 'client'
 
         try:
             while True:
@@ -656,6 +686,8 @@ class RelayServer:
                     try:
                         conn.queue.put_nowait(('DATA', envelope.encode_ping(EnvelopeType.PONG, msg.payload)))
                     except asyncio.QueueFull:
+                        conn.log('queue_full', 'relay', ErrorCode.FLOW_CONTROL_ERROR,
+                                 4000 + ErrorCode.FLOW_CONTROL_ERROR, level=logging.WARNING)
                         await self._fail_client_from_relay(slot, conn, ErrorCode.FLOW_CONTROL_ERROR)
                         return
                 elif msg.type == EnvelopeType.PONG:
@@ -668,6 +700,7 @@ class RelayServer:
                         try:
                             await slot.send(envelope.encode_data(conn_id, msg.payload))
                         except self._ConnectionClosed:
+                            close_source = 'agent'
                             return
                 else:
                     raise RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'unexpected client envelope')
@@ -682,17 +715,21 @@ class RelayServer:
             conn.mark_ready_or_closed()
             if conn.writer_task is not None and not conn.flushing:
                 conn.writer_task.cancel()
-            if was_active and self.agents.get(slot.agent_id) is slot:
+            if was_active:
                 raw_code = ws.close_code or 1006
                 code = (
                     ErrorCode.OK
                     if raw_code == 1000
                     else (raw_code - 4000 if 4000 <= raw_code <= 4999 else ErrorCode.SHUTDOWN)
                 )
-                try:
-                    await slot.send(envelope.encode_conn(EnvelopeType.CONN_CLOSED, conn_id, code))
-                except Exception:
-                    pass
+                if close_source == 'agent':
+                    code = ErrorCode.AGENT_OFFLINE
+                conn.log('closed', close_source, code, raw_code)
+                if self.agents.get(slot.agent_id) is slot:
+                    try:
+                        await slot.send(envelope.encode_conn(EnvelopeType.CONN_CLOSED, conn_id, code))
+                    except Exception:
+                        pass
 
     async def _client_writer(self, conn):
         try:
@@ -730,6 +767,8 @@ class RelayServer:
                     try:
                         conn.queue.put_nowait(('DATA', envelope.encode_ping(EnvelopeType.PING, os.urandom(PING_SIZE))))
                     except asyncio.QueueFull:
+                        conn.log('queue_full', 'relay', ErrorCode.FLOW_CONTROL_ERROR,
+                                 4000 + ErrorCode.FLOW_CONTROL_ERROR, level=logging.WARNING)
                         await self._fail_client_from_relay(slot, conn, ErrorCode.FLOW_CONTROL_ERROR)
                         return
         except asyncio.CancelledError:

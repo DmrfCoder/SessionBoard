@@ -5,7 +5,7 @@ import frontend from './harness/frontend.cjs';
 import { ErrorCode } from '../web/src/relay/constants.js';
 import { generateIdentity } from '../web/src/relay/crypto.js';
 import { RelayConnection } from '../web/src/remote/connection.js';
-import { listenForWake, RECOVERY_GRACE_MS } from '../web/src/remote/recovery.js';
+import { CLOCK_JUMP_WAKE_MS, listenForWake, RECOVERY_GRACE_MS } from '../web/src/remote/recovery.js';
 import { ShareRelayConnection } from '../web/src/remote/share-connection.js';
 import { connectionIndicator, describeStatus, isRecoveryBuffered } from '../web/src/remote/status.js';
 import { formatTabTitle } from '../web/src/tab-badge.js';
@@ -41,7 +41,7 @@ function fakeTimers() {
   };
 }
 
-async function fixture(Connection) {
+async function fixture(Connection, options = {}) {
   const identity = await generateIdentity();
   const store = {
     get: async () => ({agentId: 'agent', agentPublic: identity.publicRaw, devicePublic: identity.publicRaw, devicePrivateKey: identity.privateKey}),
@@ -73,7 +73,11 @@ async function fixture(Connection) {
     clients.push(client);
     return client;
   };
-  const connection = new Connection({url: 'wss://test.invalid/v1/client', store, WebSocket: Socket, timers, makeClient, random: () => 0.5});
+  const connection = new Connection({
+    url: 'wss://test.invalid/v1/client?token=diagnostic-secret', link: 'share-secret',
+    passcode: 'passcode-secret', nickname: 'nickname-secret',
+    store, WebSocket: Socket, timers, makeClient, random: () => 0.5, ...options,
+  });
   const accept = async () => {
     sockets.at(-1).open();
     await turn();
@@ -86,6 +90,47 @@ async function fixture(Connection) {
 }
 
 for (const Connection of [RelayConnection, ShareRelayConnection]) {
+  test(`${Connection.name}: a hidden tab ticks through 60 seconds of timer throttling`, async (t) => {
+    let now = 100000;
+    t.mock.method(Date, 'now', () => now);
+    const {connection, timers, sockets, clients, accept} = await fixture(Connection, {isHidden: () => true});
+    t.after(() => connection.stop());
+    await accept();
+    now += 60000;
+    timers.tick();
+    await turn();
+    assert.equal(clients[0].ticks, 1);
+    assert.equal(clients[0].probes, 0);
+    assert.equal(connection.status.recovering, false);
+    assert.equal(sockets.length, 1);
+    assert.equal(sockets[0].closed, undefined);
+  });
+
+  test(`${Connection.name}: a short foreground stall ticks while a 15-second clock jump probes`, async (t) => {
+    let now = 100000;
+    t.mock.method(Date, 'now', () => now);
+    const {connection, timers, sockets, clients, accept} = await fixture(Connection, {isHidden: () => false});
+    t.after(() => connection.stop());
+    await accept();
+    now += 5000;
+    timers.tick();
+    await turn();
+    assert.equal(clients[0].ticks, 1);
+    assert.equal(clients[0].probes, 0);
+    assert.equal(connection.status.recovering, false);
+    assert.equal(sockets[0].closed, undefined);
+
+    now += CLOCK_JUMP_WAKE_MS;
+    timers.tick();
+    await turn();
+    assert.equal(clients[0].ticks, 1);
+    assert.equal(clients[0].probes, 1);
+    clients[0].probeResult.resolve(true);
+    await turn();
+    assert.equal(connection.status.recovering, false);
+    assert.equal(sockets.length, 1);
+  });
+
   test(`${Connection.name}: a thawed heartbeat probes before ticking and replaces a silent socket immediately`, async (t) => {
     let now = 100000;
     t.mock.method(Date, 'now', () => now);
@@ -112,6 +157,38 @@ for (const Connection of [RelayConnection, ShareRelayConnection]) {
     assert.equal(await request, clients[1]);
     assert.equal(connection.status.session, 2);
     assert.equal(connection.status.recovering, false);
+    assert.deepEqual(connection.diagnostics.map(({event, session}) => [event, session]), [
+      ['connected', 1], ['probe-failed', 1], ['closed', 1], ['connected', 2],
+    ]);
+  });
+
+  test(`${Connection.name}: diagnostics retain 20 frozen records with verified close metadata`, async (t) => {
+    const {connection, timers, clients, accept} = await fixture(Connection);
+    t.after(() => connection.stop());
+    await accept();
+    for (let i = 0; i < 11; i++) {
+      clients.at(-1).onclose(ErrorCode.REKEY, {authenticated: true, path: '/private', token: 'private-token'});
+      timers.runTimeout(0);
+      await turn();
+      await accept();
+    }
+    const records = connection.diagnostics;
+    assert.equal(records.length, 20);
+    assert.deepEqual([records[0].event, records[0].session], ['closed', 2]);
+    assert.ok(Object.isFrozen(records));
+    assert.deepEqual(records.slice(-2), [
+      {at: records.at(-2).at, event: 'closed', state: 'connected', session: 11,
+        code: ErrorCode.REKEY, reason: 'rekey', authenticated: true, opened: true},
+      {at: records.at(-1).at, event: 'connected', state: 'connected', session: 12,
+        code: null, reason: null, authenticated: true, opened: true},
+    ]);
+    for (const record of records) {
+      assert.ok(Object.isFrozen(record));
+      assert.deepEqual(Object.keys(record).sort(),
+        ['at', 'authenticated', 'code', 'event', 'opened', 'reason', 'session', 'state']);
+    }
+    const serialized = JSON.stringify(records);
+    assert.doesNotMatch(serialized, /secret|private|test\.invalid|\/v1\/client/);
   });
 
   test(`${Connection.name}: wake replaces hung handshakes and ignores completion of the old generation`, async (t) => {

@@ -97,16 +97,137 @@ class Aiden61RoutingTests(unittest.TestCase):
     def test_gateway_offline_returns_official_without_http(self):
         with patch.object(bridge_module, "_read_aiden_gw_config", return_value="http://127.0.0.1:4100/v1"), \
                 patch.object(bridge_module, "_loopback_listening", return_value=False) as listen_mock, \
+                patch.object(bridge_module, "_ensure_aiden_gateway_running") as ensure_mock, \
                 patch.object(bridge_module, "_fetch_aiden_json") as fetch_mock:
-            route = bridge_module.resolve_aiden_61_route()
+            route = bridge_module.resolve_aiden_61_route(ensure_running=False)
             # Second call within 15s negative cache avoids even probing socket again
-            route2 = bridge_module.resolve_aiden_61_route()
+            route2 = bridge_module.resolve_aiden_61_route(ensure_running=False)
         self.assertEqual(route["tier"], "official")
         self.assertEqual(route["model"], "gpt-6.2-sol")
         self.assertEqual(route["reason"], "aiden_gw_unavailable")
         self.assertEqual(route2, route)
         listen_mock.assert_called_once()
+        ensure_mock.assert_not_called()
         fetch_mock.assert_not_called()
+
+    def test_resolve_aiden_61_route_autostarts_singleflight_and_cools_down_on_failure(self):
+        # 1. Offline loopback gateway auto-starts once under concurrent calls and refreshes model discovery
+        listening = {"up": False}
+        ensure_calls = []
+
+        def fake_ensure(url):
+            ensure_calls.append(url)
+            time.sleep(0.05)
+            listening["up"] = True
+            return True
+
+        def fake_fetch(url, timeout=1.5):
+            if url.endswith("/models"):
+                return {"data": [{"id": "gpt-6.1-sol"}, {"id": "team-gpt-6.1"}]}
+            if "/v2/quota" in url:
+                return {"data": [{"model": "gpt-6.1-sol", "quota_available_percent": 90.0}]}
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch.object(bridge_module, "_read_aiden_gw_config", return_value="http://127.0.0.1:4100/v1"), \
+                patch.object(bridge_module, "_loopback_listening", side_effect=lambda _u, timeout=0.35: listening["up"]), \
+                patch.object(bridge_module, "_ensure_aiden_gateway_running", side_effect=fake_ensure), \
+                patch.object(bridge_module, "_fetch_aiden_json", side_effect=fake_fetch):
+            results = []
+            barrier = threading.Barrier(4)
+
+            def call_route():
+                barrier.wait()
+                results.append(bridge_module.resolve_aiden_61_route())
+
+            threads = [threading.Thread(target=call_route) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=2.0)
+
+        self.assertEqual(len(ensure_calls), 1)
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all(r["model"] == "aiden_gw/gpt-6.1-sol" for r in results))
+
+        # 2. Startup failure triggers 60s cooldown so repeated calls do not launch-storm
+        bridge_module.clear_aiden_model_cooldowns()
+        with patch.object(bridge_module, "_read_aiden_gw_config", return_value="http://127.0.0.1:4100/v1"), \
+                patch.object(bridge_module, "_loopback_listening", return_value=False), \
+                patch.object(bridge_module, "_ensure_aiden_gateway_running", return_value=False) as fail_ensure, \
+                patch.object(bridge_module, "_fetch_aiden_json") as fetch_mock:
+            r1 = bridge_module.resolve_aiden_61_route()
+            r2 = bridge_module.resolve_aiden_61_route()
+            r3 = bridge_module.resolve_aiden_61_route()
+        self.assertEqual(r1["tier"], "official")
+        self.assertEqual(r2["tier"], "official")
+        self.assertEqual(r3["tier"], "official")
+        fail_ensure.assert_called_once()
+        fetch_mock.assert_not_called()
+
+    def test_monkeypatched_raw_model_ids_does_not_invoke_real_gateway_autostart(self):
+        with patch.object(bridge_module, "_read_aiden_gw_config", return_value="http://127.0.0.1:4100/v1"), \
+                patch.object(bridge_module, "aiden_gateway_raw_model_ids", return_value=frozenset()), \
+                patch.object(bridge_module.subprocess, "Popen") as popen_mock:
+            route = bridge_module.resolve_aiden_61_route()
+        self.assertEqual(route["tier"], "official")
+        self.assertEqual(route["reason"], "aiden_gw_unavailable")
+        popen_mock.assert_not_called()
+
+    def test_aiden_gateway_runtime_status_is_readonly_and_accurate(self):
+        # Unconfigured
+        with patch.object(bridge_module, "_read_aiden_gw_config", return_value=None), \
+                patch.object(bridge_module, "_ensure_aiden_gateway_running") as ensure_mock:
+            st = bridge_module.aiden_gateway_runtime_status()
+        self.assertEqual(
+            st,
+            {
+                "configured": False,
+                "online": False,
+                "base_url": "",
+                "available_models": [],
+                "cooldowns": {},
+                "aiden_61_ready": False,
+                "last_ensure_error": None,
+            },
+        )
+        ensure_mock.assert_not_called()
+
+        # Offline after a failed ensure attempt -> records last_ensure_error without re-triggering ensure
+        with patch.object(bridge_module, "_read_aiden_gw_config", return_value="http://127.0.0.1:4100/v1"), \
+                patch.object(bridge_module, "_loopback_listening", return_value=False), \
+                patch.object(bridge_module, "_ensure_aiden_gateway_running", return_value=False):
+            bridge_module.resolve_aiden_61_route()
+
+        with patch.object(bridge_module, "_read_aiden_gw_config", return_value="http://127.0.0.1:4100/v1"), \
+                patch.object(bridge_module, "_loopback_listening", return_value=False), \
+                patch.object(bridge_module, "_ensure_aiden_gateway_running") as ensure_mock:
+            st_off = bridge_module.aiden_gateway_runtime_status()
+        ensure_mock.assert_not_called()
+        self.assertTrue(st_off["configured"])
+        self.assertFalse(st_off["online"])
+        self.assertFalse(st_off["aiden_61_ready"])
+        self.assertEqual(st_off["base_url"], "http://127.0.0.1:4100/v1")
+        self.assertIsInstance(st_off["last_ensure_error"], str)
+
+        # Online with models + cooldowns
+        bridge_module.clear_aiden_model_cooldowns()
+        bridge_module.mark_aiden_model_cooldown("aiden_gw/gpt-6.1-sol", reason="429", ttl_secs=120)
+        with patch.object(bridge_module, "_read_aiden_gw_config", return_value="http://127.0.0.1:4100/v1"), \
+                patch.object(bridge_module, "_loopback_listening", return_value=True), \
+                patch.object(bridge_module, "aiden_gateway_raw_model_ids", return_value=frozenset({"gpt-6.1-sol", "team-gpt-6.1"})), \
+                patch.object(bridge_module, "_ensure_aiden_gateway_running") as ensure_mock:
+            st_on = bridge_module.aiden_gateway_runtime_status()
+            self.assertTrue(st_on["online"])
+            self.assertTrue(st_on["aiden_61_ready"])  # fallback team-gpt-6.1 is still ready
+            self.assertEqual(st_on["available_models"], ["gpt-6.1-sol", "team-gpt-6.1"])
+            self.assertIn("aiden_gw/gpt-6.1-sol", st_on["cooldowns"])
+
+            # Once fallback is also in cooldown, aiden_61_ready becomes False
+            bridge_module.mark_aiden_model_cooldown("aiden_gw/team-gpt-6.1", reason="503", ttl_secs=120)
+            st_cd = bridge_module.aiden_gateway_runtime_status()
+            self.assertTrue(st_cd["online"])
+            self.assertFalse(st_cd["aiden_61_ready"])
+        ensure_mock.assert_not_called()
 
     def test_primary_healthy_selects_aiden_primary(self):
         def fake_fetch(url, timeout=1.5):

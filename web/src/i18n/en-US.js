@@ -3,7 +3,24 @@ export const EN_US = {
     copied: 'Copied',
     copyFailed: 'Copy failed',
   },
+  teams: {
+    delegationParseError: 'Blocked: coordinator delegation could not be parsed; no execution roles started',
+    redelegate: 'Dispatch again',
+  },
   schedules: {
+    limit_expired: 'Limit reached · extend to continue',
+    limit_wakeups: 'Wakeups exhausted · extend to continue',
+    limit_stalled: 'No progress · stopped',
+    extendContinue: 'Extend & continue (+4h)',
+    extend: 'Add +4h',
+    endWatch: 'End watch',
+    watchRunNow: 'Check now',
+    watchResume: 'Resume watch',
+    stageRemaining: 'Stage limit in {time}',
+    chainRemaining: 'Chain limit in {time}',
+    stageExpired: 'Stage limit reached',
+    chainExpired: 'Chain limit reached',
+
     title: 'Schedules',
     sessionEntry: 'Schedule a reminder for this session',
     badgeErrors: 'Schedules · {count} paused after errors',
@@ -160,6 +177,7 @@ export const EN_US = {
   },
   integratorDock: {
     title: 'Integration & release',
+    pending: '{count} pending',
     expand: 'Expand integration and release',
     collapse: 'Collapse integration and release',
     blocked: 'Blocked · {count}',
@@ -211,6 +229,7 @@ export const EN_US = {
   codeBlock: {
     htmlVisualTitle: 'Interactive HTML diagram',
     htmlVisualFailed: 'Could not load interactive diagram',
+    svgVisualFailed: 'Could not render SVG diagram; showing source',
     svgLang: 'SVG · Vector diagram',
     svgAlt: 'SVG diagram preview',
     mermaidPreview: 'Preview',
@@ -223,5 +242,6 @@ export const EN_US = {
     mermaidSyntax: 'Diagram syntax error',
     mermaidFailed: 'Could not render diagram',
     mermaidRetry: 'Retry',
+    mermaidScrollHint: 'Swipe to scroll · Tap to enlarge',
   },
 };

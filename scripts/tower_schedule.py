@@ -33,10 +33,22 @@ def duration(value):
 
 
 def data_directories(explicit=None):
+    home = Path.home()
     candidates = [explicit, *(os.environ.get(key) for key in DATA_DIR_ENV)]
-    candidates.extend(Path.home() / rel for rel in (DEFAULT_DATA_DIR,
-                      'Library/Application Support/Tower', 'Library/Application Support/Tatai',
-                      '.codex/session-board-ui'))
+    if sys.platform.startswith('linux'):
+        xdg_data = os.environ.get('XDG_DATA_HOME')
+        candidates.append(home / '.tower-devbox')
+        if xdg_data:
+            candidates.append(Path(xdg_data) / 'tower')
+        candidates.extend(home / rel for rel in (
+            '.local/share/tower', DEFAULT_DATA_DIR, '.codex/session-board-ui',
+            'Library/Application Support/Tower', 'Library/Application Support/Tatai',
+        ))
+    else:
+        candidates.extend(home / rel for rel in (
+            DEFAULT_DATA_DIR, 'Library/Application Support/Tower', 'Library/Application Support/Tatai',
+            '.codex/session-board-ui',
+        ))
     return list(dict.fromkeys(Path(p).expanduser().resolve() for p in candidates if p))
 
 
@@ -113,7 +125,7 @@ def parser():
     common.add_argument('--format', choices=('text', 'json'), default='text')
     p = argparse.ArgumentParser(description=__doc__, parents=[common])
     subs = p.add_subparsers(dest='command', required=True)
-    for name in ('create', 'watch', 'list', 'get', 'update', 'pause', 'resume', 'delete', 'run-now', 'runs', 'preview'):
+    for name in ('create', 'watch', 'list', 'get', 'update', 'pause', 'resume', 'delete', 'run-now', 'runs', 'preview', 'extend'):
         sub = subs.add_parser(name)
         for action in common._actions:
             if action.dest != 'help':
@@ -121,8 +133,11 @@ def parser():
                 if action.type: kwargs['type'] = action.type
                 if action.choices: kwargs['choices'] = action.choices
                 sub.add_argument(*action.option_strings, **kwargs)
-        if name in ('get', 'update', 'pause', 'resume', 'delete', 'run-now'):
+        if name in ('get', 'update', 'pause', 'resume', 'delete', 'run-now', 'extend'):
             sub.add_argument('job_id')
+        if name == 'extend':
+            sub.add_argument('--by', type=duration, default=14400)
+            sub.add_argument('--add-wakeups', type=int, default=6)
         if name == 'runs': sub.add_argument('job_id', nargs='?')
         if name in ('list',):
             sub.add_argument('--session-id')
@@ -161,6 +176,7 @@ def parser():
                     for option in ('summary', 'external-ids', 'stage', 'artifact-paths', 'next-action', 'dedupe-key', 'root-run-id'):
                         sub.add_argument('--' + option)
                     sub.add_argument('--ttl', type=duration)
+                    sub.add_argument('--chain-ttl', type=duration)
                     sub.add_argument('--max-wakeups', type=int)
     return p
 
@@ -201,7 +217,7 @@ def payload_for(args):
 def watch_payload(args, data):
     """Normalize a bounded watch while preserving explicit JSON settings."""
     data['job_kind'] = 'async_watch'
-    for attr, field, default in (('ttl', 'ttl_seconds', 14400), ('max_wakeups', 'max_wakeups', 6)):
+    for attr, field, default in (('ttl', 'ttl_seconds', 14400), ('max_wakeups', 'max_wakeups', 8)):
         value = getattr(args, attr)
         if value is not None:
             data[field] = value
@@ -209,6 +225,12 @@ def watch_payload(args, data):
             data.setdefault(field, default)
     if type(data['ttl_seconds']) is not int or not 60 <= data['ttl_seconds'] <= 86400:
         raise ScheduleError('ttl_seconds 必须为 60–86400 秒')
+    if args.chain_ttl is not None:
+        data['chain_ttl_seconds'] = args.chain_ttl
+    else:
+        data.setdefault('chain_ttl_seconds', max(28800, data['ttl_seconds']))
+    if type(data['chain_ttl_seconds']) is not int or not 60 <= data['chain_ttl_seconds'] <= 86400:
+        raise ScheduleError('chain_ttl_seconds 必须为 60–86400 秒')
     if type(data['max_wakeups']) is not int or not 1 <= data['max_wakeups'] <= 20:
         raise ScheduleError('max_wakeups 必须为 1–20')
     meta = data.get('watch_meta', {})
@@ -267,6 +289,13 @@ def command_request(args):
     base = '/api/schedules'
     if cmd in ('create', 'watch', 'update', 'preview'):
         return ('PUT' if cmd == 'update' else 'POST', base + ('/' + job if cmd == 'update' else '/preview' if cmd == 'preview' else ''), payload_for(args))
+    if cmd == 'extend':
+        if not 300 <= args.by <= 86400:
+            raise ScheduleError('extend_seconds 必须为 300–86400 秒')
+        if not 0 <= args.add_wakeups <= 20:
+            raise ScheduleError('extend_wakeups 必须为 0–20')
+        return 'POST', base + '/' + job + '/extend', {
+            'extend_seconds': args.by, 'extend_wakeups': args.add_wakeups}
     if cmd in ('pause', 'resume', 'delete', 'run-now'):
         return 'POST', base + '/' + job + '/' + cmd, {'reason': args.reason} if cmd == 'pause' and args.reason else {}
     query = {}
@@ -288,7 +317,7 @@ def text_result(data):
         return '\n'.join(text_result({'job': x}) for x in rows) or '暂无记录'
     item = data.get('job') or data.get('run')
     if isinstance(item, dict):
-        return ' · '.join('%s=%s' % (key, item[key]) for key in ('job_id', 'run_id', 'name', 'status', 'root_run_id', 'next_run_at', 'expires_at', 'scheduled_for', 'local_iso') if key in item)
+        return ' · '.join('%s=%s' % (key, item[key]) for key in ('job_id', 'run_id', 'name', 'status', 'root_run_id', 'next_run_at', 'expires_at', 'chain_expires_at', 'scheduled_for', 'local_iso') if key in item)
     return json.dumps(data, ensure_ascii=False)
 
 

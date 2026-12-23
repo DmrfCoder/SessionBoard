@@ -6,7 +6,239 @@ function pathSelection(){
   return idPattern.test(id||'')?id:null
 }
 
-function select(id,markAsRead=false,opts=null){
+function peerSelection(search=location.search){
+  const raw=new URLSearchParams(search||'').get('peer');
+  const val=typeof raw==='string'?raw.trim():'';
+  return val||null
+}
+
+function isRemotePeerQuery(val){
+  const clean=typeof val==='string'?val.trim():'';
+  return Boolean(clean&&clean.toLowerCase()!=='local')
+}
+
+function hasRemoteUrlPeer(){
+  return isRemotePeerQuery(peerSelection())
+}
+
+function matchPeerComputer(computers,rawPeer){
+  const query=typeof rawPeer==='string'?rawPeer.trim():'';
+  if(!query||query.toLowerCase()==='local')return null;
+  const candidates=(Array.isArray(computers)?computers:[]).filter(c=>c&&c.id&&c.id!=='local'&&c.kind!=='local');
+  const exact=candidates.find(c=>String(c.id)===query);
+  if(exact)return exact;
+  const lower=query.toLowerCase();
+  for(const field of ['alias','slug','name']){
+    const matched=candidates.find(c=>{
+      const v=typeof c[field]==='string'?c[field].trim():'';
+      return v&&v.toLowerCase()===lower
+    });
+    if(matched)return matched
+  }
+  return null
+}
+
+function peerParamForComputer(comp){
+  if(!comp||comp==='local')return null;
+  if(typeof comp==='string')return comp.toLowerCase()==='local'?null:comp;
+  if(!comp.id||comp.id==='local'||comp.kind==='local')return null;
+  return String(comp.id)
+}
+
+function activePeerParam(){
+  if(typeof Tatai==='undefined'||!Tatai.computers)return null;
+  if(Tatai.computers.mode==='relay')return null;
+  const id=typeof Tatai.computers.activeId==='function'?Tatai.computers.activeId():'';
+  if(!id||id==='local')return null;
+  const comp=typeof Tatai.computers.active==='function'?Tatai.computers.active():null;
+  if(comp&&(comp.id==='local'||comp.kind==='local'))return null;
+  return String(comp?.id||id)
+}
+
+function boardListUrl(peer=activePeerParam()){
+  const p=peerParamForComputer(peer);
+  return p?boardPath('/?peer='+encodeURIComponent(p)):boardPath('/')
+}
+
+function boardTaskUrl(id,peer=activePeerParam()){
+  const p=peerParamForComputer(peer);
+  return p
+    ?boardPath('/?task='+encodeURIComponent(id)+'&peer='+encodeURIComponent(p))
+    :boardPath('/?task='+encodeURIComponent(id))
+}
+
+function syncUrlForActiveComputer({taskId=selected,preserveTaskPath=false,peerOverride=undefined}={}){
+  if(typeof isShareGuest==='function'&&isShareGuest())return;
+  if(typeof Tatai!=='undefined'&&Tatai.computers?.mode==='relay')return;
+  const peer=peerOverride!==undefined?peerParamForComputer(peerOverride):activePeerParam();
+  let nextUrl;
+  const relPath=location.pathname.startsWith(boardBase)?location.pathname.slice(boardBase.length):location.pathname;
+  if(preserveTaskPath&&taskId&&relPath==='/tasks/'+encodeURIComponent(taskId)){
+    const params=new URLSearchParams(location.search||'');
+    if(peer)params.set('peer',peer);
+    else params.delete('peer');
+    const qs=params.toString();
+    nextUrl=location.pathname+(qs?'?'+qs:'');
+  }else{
+    nextUrl=taskId?boardTaskUrl(taskId,peer):boardListUrl(peer);
+  }
+  const curUrl=location.pathname+location.search;
+  const baseState=history.state&&typeof history.state==='object'?history.state:{};
+  const nextState=taskId?{...baseState,sbNav:'detail',taskId}:{...baseState,sbNav:'list'};
+  if(!taskId)delete nextState.taskId;
+  if(curUrl!==nextUrl){
+    history.replaceState(nextState,'',nextUrl);
+  }
+}
+
+let peerNavSeq=0;
+let pendingUrlTarget=null;
+
+function cancelPendingUrlPeer(){
+  peerNavSeq++;
+  pendingUrlTarget=null
+}
+
+function consumePendingUrlTarget(peerId){
+  if(!pendingUrlTarget||pendingUrlTarget.peerId!==peerId)return null;
+  const hit=pendingUrlTarget;
+  pendingUrlTarget=null;
+  return hit
+}
+
+async function waitForComputerList(computers){
+  if(!computers)return [];
+  try{
+    if(typeof computers.whenReady==='function')await computers.whenReady();
+    else if(typeof computers.refreshPeers==='function'){
+      const existing=typeof computers.list==='function'?computers.list():[];
+      if(!existing.some(c=>c&&c.id!=='local'&&c.kind!=='local'))await computers.refreshPeers();
+    }
+  }catch(e){}
+  return typeof computers.list==='function'?computers.list():[]
+}
+
+async function invokeSelectComputer(id){
+  const comp=typeof Tatai!=='undefined'?Tatai.computers:null;
+  const sw=typeof Tatai!=='undefined'?Tatai.switcher:null;
+  if(typeof comp?.selectComputer==='function')return await comp.selectComputer(id);
+  if(typeof sw?.selectComputer==='function')return await sw.selectComputer(id);
+  if(typeof comp?.switchTo==='function')return await comp.switchTo(id);
+  return null
+}
+
+function isOfflinePeerState(comp){
+  if(!comp)return false;
+  return ['offline','waiting','revoked','keyLost','disconnected'].includes(comp.state)
+}
+
+function notifyPeerNotice(kind,target){
+  const show=typeof Tatai!=='undefined'&&typeof Tatai.toast?.show==='function'?Tatai.toast.show:null;
+  if(!show)return;
+  if(kind==='unknown'){
+    show('未找到设备「'+String(target||'')+'」，已保持在当前电脑','info');
+    return
+  }
+  const label=String(target?.name||target?.alias||target?.slug||target?.id||'远程电脑');
+  if(kind==='unpaired'){
+    show('设备「'+label+'」尚未解锁，请先输入访问密码','info');
+  }else if(kind==='revoked'){
+    show('设备「'+label+'」的授权已失效，请重新验证密码','info');
+  }else if(kind==='offline'){
+    show('设备「'+label+'」当前离线，正在等待重连','info');
+  }
+}
+
+async function applyUrlPeer({rawPeer,sessionId=null,fromPopState=false}={}){
+  const seq=++peerNavSeq;
+  const computers=typeof Tatai!=='undefined'?Tatai.computers:null;
+  const wantedRemote=isRemotePeerQuery(rawPeer);
+  if(!computers){
+    if(wantedRemote)notifyPeerNotice('unknown',rawPeer);
+    return {status:wantedRemote?'unknown':'local',switched:false}
+  }
+  const list=await waitForComputerList(computers);
+  if(seq!==peerNavSeq)return {status:'stale',switched:false};
+
+  if(!wantedRemote){
+    const curId=typeof computers.activeId==='function'?computers.activeId():'local';
+    if(computers.mode!=='relay'&&curId&&curId!=='local'){
+      pendingUrlTarget={peerId:'local',sessionId,rawPeer:''};
+      try{
+        await invokeSelectComputer('local');
+      }catch(e){
+        pendingUrlTarget=null;
+        return {status:'error',switched:false}
+      }
+      if(seq!==peerNavSeq)return {status:'stale',switched:false};
+      const unconsumed=consumePendingUrlTarget('local');
+      if(unconsumed){
+        if(sessionId&&selected!==sessionId)select(sessionId,true);
+        else if(!sessionId&&fromPopState&&(selected||draft))select(null,false);
+        syncUrlForActiveComputer({taskId:sessionId||selected,preserveTaskPath:!!sessionId,peerOverride:null});
+      }
+      return {status:'local',switched:true}
+    }
+    if(fromPopState){
+      if(sessionId!==selected||!!draft)select(sessionId,!!sessionId);
+      if(typeof refresh==='function')refresh();
+    }
+    return {status:'local',switched:false}
+  }
+
+  const matched=matchPeerComputer(list,rawPeer);
+  if(!matched){
+    notifyPeerNotice('unknown',rawPeer);
+    return {status:'unknown',switched:false,rawPeer}
+  }
+
+  if(matched.state==='unpaired'||matched.needsUnlock){
+    try{
+      await invokeSelectComputer(matched.id);
+    }catch(e){}
+    if(typeof Tatai==='undefined'||!Tatai.switcher)notifyPeerNotice('unpaired',matched);
+    return {status:'unpaired',switched:false,peer:matched}
+  }
+
+  if(isOfflinePeerState(matched)){
+    notifyPeerNotice(matched.state==='revoked'||matched.state==='keyLost'?'revoked':'offline',matched);
+  }
+
+  const prevActiveId=typeof computers.activeId==='function'?computers.activeId():'';
+  const alreadyActive=prevActiveId===matched.id;
+  pendingUrlTarget={peerId:matched.id,sessionId,rawPeer};
+  try{
+    await invokeSelectComputer(matched.id);
+  }catch(e){
+    pendingUrlTarget=null;
+    notifyPeerNotice('offline',matched);
+    return {status:'error',switched:false,peer:matched}
+  }
+  if(seq!==peerNavSeq)return {status:'stale',switched:false};
+  const unconsumed=consumePendingUrlTarget(matched.id);
+  if(alreadyActive||unconsumed){
+    if(sessionId){
+      if(selected!==sessionId||!!draft)select(sessionId,true);
+    }else if(fromPopState&&(selected||draft)){
+      select(null,false);
+    }
+    syncUrlForActiveComputer({taskId:sessionId||selected,preserveTaskPath:!!sessionId,peerOverride:matched});
+    if(alreadyActive&&typeof refresh==='function')refresh();
+  }
+  return {status:isOfflinePeerState(matched)?'offline':'matched',switched:!alreadyActive,peer:matched}
+}
+
+function defaultLocalInitialSelection(){
+  const mobile=typeof isMobileLayout==='function'&&isMobileLayout();
+  if(mobile||!Array.isArray(tasks)||!tasks.length)return null;
+  const pref=typeof hydratedSelectedId==='string'?hydratedSelectedId:null;
+  return pref&&tasks.some(x=>x&&x.session_id===pref)?pref:(
+    tasks.find(x=>x&&!x.board_archived&&x.is_repo_integrator!==true)?.session_id||
+    tasks.find(x=>x&&!x.board_archived)?.session_id||tasks[0]?.session_id||null
+  )
+}
+
+function select(id,_markAsRead=false,opts=null){
   const task=id&&Array.isArray(tasks)?tasks.find(x=>x.session_id===id)||null:null;
   if(typeof cancelOtherMessagePrefetches==='function')cancelOtherMessagePrefetches(id,{keepStamp:task?.content_stamp});
   if(id&&typeof removeCompletedPrefetch==='function')removeCompletedPrefetch(id);
@@ -85,7 +317,7 @@ function select(id,markAsRead=false,opts=null){
     foBtn.classList?.toggle?.('active',finalOnly)
   }
   messages.classList?.toggle?.('final-only-mode',finalOnly);
-  pendingRead=markAsRead;
+  pendingRead=false;
   interruptNotice='';
   $('settings-panel').hidden=true;
   if($('settings-backdrop'))$('settings-backdrop').hidden=true;
@@ -203,31 +435,38 @@ let backPending=false,backFallbackTimer=0;
 
 function initNavigation(){
   let initialId=pathSelection();
+  const rawPeer=peerSelection();
+  const remotePeerRequested=isRemotePeerQuery(rawPeer);
   const preservedFromList=history.state?.sbNav==='detail'&&history.state?.fromList===true&&history.length>1;
   const mobile=typeof isMobileLayout==='function'&&isMobileLayout();
-  if(!initialId&&!mobile&&Array.isArray(tasks)&&tasks.length){
-    const pref=typeof hydratedSelectedId==='string'?hydratedSelectedId:null;
-    initialId=pref&&tasks.some(x=>x&&x.session_id===pref)?pref:(
-      tasks.find(x=>x&&!x.board_archived&&x.is_repo_integrator!==true)?.session_id||
-      tasks.find(x=>x&&!x.board_archived)?.session_id||tasks[0]?.session_id||null
-    );
+  if(!remotePeerRequested&&!initialId){
+    initialId=defaultLocalInitialSelection();
   }
   const detailUrl=location.pathname+location.search;
   if(initialId&&mobile&&!preservedFromList){
-    history.replaceState({sbNav:'list',syntheticBase:true},'',boardPath('/'));
+    history.replaceState({sbNav:'list',syntheticBase:true},'',boardListUrl(remotePeerRequested?rawPeer:null));
     history.pushState({sbNav:'detail',fromList:true,taskId:initialId},'',detailUrl)
   }else{
     history.replaceState(initialId?{sbNav:'detail',fromList:preservedFromList,taskId:initialId}:{sbNav:'list'},'',detailUrl)
   }
+  if(remotePeerRequested){
+    const initialFilter=typeof statusFilter==='string'?statusFilter:null;
+    return applyUrlPeer({rawPeer,sessionId:initialId,fromPopState:false}).then(result=>{
+      // Restoring the peer can replace the initial filter with its cold snapshot.
+      if(result?.switched&&initialFilter&&statusFilter!==initialFilter)setStatusFilter(initialFilter);
+      return result
+    })
+  }
   select(initialId,!!initialId)
 }
 
-function navigateToTask(id,markAsRead=true){
+function navigateToTask(id){
   if(!id){navigateBackToList();return}
   if(typeof id==='string'&&id.startsWith('draft:')){navigateToPendingDraft(id.slice(6));return}
+  if(typeof markViewed==='function'&&!(typeof isShareGuest==='function'&&isShareGuest()))void markViewed(id);
   backPending=false;
   clearTimeout(backFallbackTimer);
-  const url=boardPath('/?task='+encodeURIComponent(id));
+  const url=boardTaskUrl(id);
   if(selected===id&&!draft){
     if(typeof messageCache!=='undefined')messageCache?.touch?.(id,{opened:true});
     if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(true);
@@ -249,13 +488,11 @@ function navigateToTask(id,markAsRead=true){
     if(task&&Array.isArray(task.pending_outbox)&&task.pending_outbox.length&&typeof reconcileOutbox==='function'){
       if(reconcileOutbox(id,task.pending_outbox)&&typeof renderConversation==='function')renderConversation()
     }
-    if(markAsRead)pendingRead=true;
     if(task?.status==='completed'&&typeof selectedMessagesAreFresh==='function'&&selectedMessagesAreFresh(task)){
       finishCachedMessageSync();
     }else{
       if(task?.unread&&typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=true;
       if(task?.unread&&typeof showSync==='function')showSync();
-      if(markAsRead&&task?.unread&&task.status==='completed')markRead(id);
       if(typeof refreshMessages==='function')refreshMessages();
     }
     if(typeof refreshFollowup==='function')refreshFollowup();
@@ -264,7 +501,7 @@ function navigateToTask(id,markAsRead=true){
   if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(false);
   const mobile=isMobileLayout(),inDetail=!!selected||!!draft||history.state?.sbNav==='detail';
   if(mobile&&!inDetail)history.pushState({sbNav:'detail',fromList:true,taskId:id},'',url);else history.replaceState({sbNav:'detail',fromList:mobile&&!!history.state?.fromList,taskId:id},'',url);
-  select(id,markAsRead,{skipNetworkIfFresh:true})
+  select(id,false,{skipNetworkIfFresh:true})
 }
 
 function navigateToPendingDraft(draftId){
@@ -289,7 +526,7 @@ function navigateToDraft(preset,pendingDraft=null){
   backPending=false;
   clearTimeout(backFallbackTimer);
   if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(false);
-  const url=boardPath('/'),mobile=isMobileLayout(),inDetail=!!selected||!!draft||history.state?.sbNav==='detail';
+  const url=boardListUrl(),mobile=isMobileLayout(),inDetail=!!selected||!!draft||history.state?.sbNav==='detail';
   if(mobile&&!inDetail)history.pushState({sbNav:'detail',fromList:true,draft:true},'',url);else history.replaceState({sbNav:'detail',fromList:mobile&&!!history.state?.fromList,draft:true},'',url);
   startDraft(preset,pendingDraft)
 }
@@ -303,12 +540,12 @@ function navigateBackToList(){
     backFallbackTimer=setTimeout(()=>{
       if(!backPending)return;
       backPending=false;
-      history.replaceState({sbNav:'list'},'',boardPath('/'));
+      history.replaceState({sbNav:'list'},'',boardListUrl());
       select(null)
     },250);
     history.back()
   }else{
-    history.replaceState({sbNav:'list'},'',boardPath('/'));
+    history.replaceState({sbNav:'list'},'',boardListUrl());
     select(null)
   }
 }
@@ -319,11 +556,17 @@ function handlePopState(){
   if(typeof filePreviewOpen!=='undefined'&&filePreviewOpen&&!$('lightbox').hidden&&history.state?.sbFilePreview&&!history.state?.sbLightbox){closeLightbox(true);return}
   closeTransientOverlays();
   const id=pathSelection();
-  if(!id&&history.state?.draft)history.replaceState({sbNav:'list'},'',boardPath('/'));else if(history.state?.sbLightbox||history.state?.sbFilePreview){
+  const rawPeer=peerSelection();
+  if(!id&&history.state?.draft)history.replaceState({sbNav:'list'},'',boardListUrl(isRemotePeerQuery(rawPeer)?rawPeer:activePeerParam()));else if(history.state?.sbLightbox||history.state?.sbFilePreview){
     const cleanState={...history.state};
     delete cleanState.sbLightbox;
     delete cleanState.sbFilePreview;
     history.replaceState(cleanState,'',location.pathname+location.search)
+  }
+  const computers=typeof Tatai!=='undefined'?Tatai.computers:null;
+  const needsPeerSync=Boolean(computers&&(isRemotePeerQuery(rawPeer)||(computers.mode!=='relay'&&computers.isActiveRemote?.())));
+  if(needsPeerSync){
+    return applyUrlPeer({rawPeer,sessionId:id,fromPopState:true})
   }
   if(id!==selected||!!draft)select(id,!!id);
   refresh()

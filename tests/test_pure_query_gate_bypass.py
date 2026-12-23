@@ -53,8 +53,56 @@ PRODUCTION_MISFIRE_CASES = (
 
 
 class PureQueryGateBypassTests(unittest.TestCase):
+    def test_direct_watch_cleanup_keeps_only_user_text(self):
+        self.assertEqual(teams.strip_async_watch_context(
+            '总结进展<tower-async-watch-status source="watch">内部</tower-async-watch-status>后续'),
+            '总结进展后续')
+        for tail in ('<tower-async-watch-status>未闭合', '<tower-async-watch-status',
+                     '<tower-async-watch-paused>未闭合'):
+            self.assertEqual(teams.strip_async_watch_context('总结进展' + tail), '总结进展')
+        paused = '<tower-async-watch-paused>待恢复</tower-async-watch-paused>'
+        self.assertEqual(teams.strip_async_watch_context(
+            '继续' + paused + '<tower-async-watch-status>截断', keep_paused=True), '继续' + paused)
+
+
     def setUp(self):
         self.cfg = teams.tiered_dev_preset()
+
+    def test_feasibility_questions_and_readonly_research_skip_gate(self):
+        for prompt in (
+            'ok，现在聊下一个话题，ios、鸿蒙能不能实现类似的远程挂载的效果',
+            '鸿蒙真机我连好了，你做下可行性调研',
+            '调研一下远程挂载的可行性',
+            '鸿蒙可否改为远程挂载',
+            '能否实现远程挂载',
+            '是否有可能实现远程挂载',
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertFalse(teams._has_imperative_execution_clause(prompt))
+                self.assertFalse(teams.has_execution_mandate(prompt))
+                self.assertTrue(teams.is_acceptance_query(prompt))
+                self.assertEqual(final_gate.explain_gate_mode(self.cfg, {
+                    'turn_user_prompt': prompt, 'pure_query': True,
+                    'discussion_or_planning': teams.is_planning_or_discussion_prompt(prompt),
+                })[0], 'skip')
+
+    def test_execution_clauses_survive_feasibility_context(self):
+        for prompt in (
+            '给我改成举手表情',
+            '能力同步这里显示开发机有一些异常，排查解决下',
+            '闭环完成吧',
+            '帮我装 vivo 并测一下',
+            '按第一性原理分 3 步根治',
+            '做下可行性调研，然后直接部署',
+            '调研一下挂载可行性并部署',
+            '能不能实现类似的效果？给我改成举手表情',
+            '聊一下挂载可行性，实现一个本地原型',
+            '先聊一下可行性然后直接实现原型',
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertTrue(teams._has_imperative_execution_clause(prompt))
+                self.assertTrue(teams.has_execution_mandate(prompt))
+                self.assertFalse(teams.is_acceptance_query(prompt))
 
     def test_production_misfire_prompts_classify_and_skip_gate(self):
         for label, prompt, draft, expect_planning in PRODUCTION_MISFIRE_CASES:
@@ -149,7 +197,9 @@ class PureQueryGateBypassTests(unittest.TestCase):
 
         for delivery_prompt in ('请帮我上线', '部署上线'):
             with self.subTest(delivery_prompt=delivery_prompt):
-                self.assertTrue(final_gate.has_heavy_delivery_request(turn_user_prompt=delivery_prompt))
+                self.assertFalse(final_gate.has_heavy_delivery_request(turn_user_prompt=delivery_prompt))
+                self.assertTrue(teams.has_execution_mandate(delivery_prompt))
+                self.assertEqual(final_gate.explain_gate_mode(self.cfg, {'turn_user_prompt': delivery_prompt})[0], 'light')
 
         # Real delivery requests run the lightweight input-vs-output gate regardless of heavy_delivery_request.
         for heavy_req in (True, False):
@@ -170,7 +220,7 @@ class PureQueryGateBypassTests(unittest.TestCase):
                 }
                 self.assertEqual(
                     final_gate.explain_gate_mode(self.cfg, ctx),
-                    ('light', 'task_delivery'),
+                    ('light', 'delivery_review'),
                 )
 
     def test_pure_query_never_gates_even_with_pending_items_while_delivery_activity_gates_light(self):
@@ -197,7 +247,7 @@ class PureQueryGateBypassTests(unittest.TestCase):
                 mode, reason = final_gate.explain_gate_mode(
                     self.cfg, {'acceptance_items': [], 'pure_query': False, **activity},
                 )
-                self.assertEqual((mode, reason), ('light', 'task_delivery'), (activity, mode, reason))
+                self.assertEqual((mode, reason), ('light', 'delivery_review'), (activity, mode, reason))
 
     def test_production_qa_recap_inventory_status_and_conditional_user_action_prompts(self):
         qa_prompts = (
@@ -240,18 +290,18 @@ class PureQueryGateBypassTests(unittest.TestCase):
         self.assertEqual(final_gate.explain_gate_mode(self.cfg, ctx), ('skip', 'consultation_or_no_task'))
         self.assertEqual(
             final_gate.explain_gate_mode(self.cfg, {**ctx, 'explicit_closing_request': True}),
-            ('light', 'task_delivery'),
+            ('light', 'delivery_review'),
         )
         self.assertEqual(
             final_gate.explain_gate_mode(self.cfg, {**ctx, 'executed_roles': ['ops']}),
-            ('light', 'task_delivery'),
+            ('light', 'delivery_review'),
         )
         self.assertFalse(
             final_gate.has_heavy_delivery_signal(
                 draft='上线后能直接在客户端监控里看到热启单独的请求量与成功率',
             )
         )
-        self.assertTrue(final_gate.has_heavy_delivery_signal(draft='新版本上线成功'))
+        self.assertFalse(final_gate.has_heavy_delivery_signal(draft='新版本上线成功'))
 
 
 class AuditClosingReplyPureQueryE2ETests(unittest.TestCase):
@@ -384,7 +434,7 @@ class AuditClosingReplyPureQueryE2ETests(unittest.TestCase):
             with self.subTest(prompt=prompt):
                 turn_seq = teams.append_ledger_entry(root_sid, 'user', prompt)
                 with patch.object(final_gate, 'evaluate', return_value={
-                    'verdict': 'REJECT', 'summary': 'missing receipts', 'hard_issues': [], 'item_updates': [],
+                    'verdict': 'REJECT', 'summary': 'missing receipts', 'hard_issues': [], 'advisory_notes': [],
                 }) as mock_eval:
                     audit = team_orchestrator._audit_closing_reply(
                         self.board, root_sid, cfg, roles['3-1'],
@@ -396,7 +446,7 @@ class AuditClosingReplyPureQueryE2ETests(unittest.TestCase):
                     )
                 self.assertIsNotNone(audit)
                 self.assertEqual(audit['gate_tier'], 'light')
-                self.assertEqual(audit['tier_reason'], 'task_delivery')
+                self.assertEqual(audit['tier_reason'], 'delivery_review')
                 self.assertEqual(mock_eval.call_args.kwargs['gate_tier'], 'light')
 
 

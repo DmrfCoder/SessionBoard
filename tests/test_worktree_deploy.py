@@ -20,7 +20,7 @@ class WorktreeDeployTriggerTests(GitWorktreeFixture):
         self.enterContext(patch.object(paths, 'DATA_DIR', self.data))
         self.create(SID)
         self.board = SimpleNamespace(
-            lock=RLock(), sessions={SID: {'provider': 'codex', 'status': 'completed'}},
+            lock=RLock(), sessions={SID: {'session_id': SID, 'provider': 'codex', 'status': 'completed'}},
             worktree_store=self.store, followups={}, pending_cli_followups={},
             bump_event_seq=Mock(), record_followup_request=Mock(),
         )

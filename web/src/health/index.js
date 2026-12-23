@@ -40,6 +40,14 @@ const OVERALL_META = {
   error: {label: '需要处理', tone: 'error'},
 };
 
+const CONCURRENCY_POOL_ORDER = ['codex_bridge', 'codex_exec', 'antigravity', 'global_worker'];
+const CONCURRENCY_POOL_LABELS = {
+  codex_bridge: 'Codex Bridge',
+  codex_exec: 'Codex Exec',
+  antigravity: 'Antigravity',
+  global_worker: '全局 Worker',
+};
+
 export function createHealth({
   net,
   i18n = null,
@@ -293,6 +301,170 @@ export function createHealth({
     );
   }
 
+  function renderAidenGatewayCard() {
+    const aiden = health?.aiden_gateway && typeof health.aiden_gateway === 'object'
+      ? health.aiden_gateway
+      : {};
+    const configured = Boolean(aiden.configured);
+    const online = Boolean(aiden.online);
+    const availableModels = Array.isArray(aiden.available_models) ? aiden.available_models : [];
+    const cooldownEntries = aiden.cooldowns && typeof aiden.cooldowns === 'object'
+      ? Object.entries(aiden.cooldowns)
+      : [];
+    const aiden61Ready = Boolean(aiden.aiden_61_ready);
+    const lastError = typeof aiden.last_ensure_error === 'string' ? aiden.last_ensure_error.trim() : '';
+    const offline = configured && (!online || (!aiden61Ready && availableModels.length === 0));
+
+    let statusLabel = '未配置';
+    let statusTone = 'muted';
+    if (configured) {
+      if (offline) {
+        statusLabel = '已离线';
+        statusTone = 'warn';
+      } else if (aiden61Ready) {
+        statusLabel = '在线';
+        statusTone = 'ok';
+      } else {
+        statusLabel = '部分受限';
+        statusTone = 'warn';
+      }
+    }
+
+    const card = el(
+      doc,
+      'div',
+      {
+        className: offline ? 'cn-card cn-card-highlight' : 'cn-card',
+        dataset: {healthChannel: 'aiden_gateway'},
+      },
+      el(
+        doc,
+        'div',
+        {className: 'cn-card-head'},
+        el(
+          doc,
+          'div',
+          {className: 'cn-card-title-group'},
+          el(doc, 'h4', {className: 'cn-card-title', text: 'Aiden 轻快网关'}),
+          badge(doc, statusLabel, statusTone),
+        ),
+      ),
+    );
+
+    if (!configured) {
+      card.append(el(doc, 'p', {className: 'cn-muted', text: '未配置 Aiden 本地网关（默认使用官方模型通道）。'}));
+      return card;
+    }
+
+    card.append(
+      el(
+        doc,
+        'div',
+        {className: 'cn-kv-line'},
+        el(doc, 'span', {className: 'cn-kv-label', text: '模型状态：'}),
+        el(doc, 'span', {
+          className: 'cn-kv-value',
+          text: `可用模型 ${availableModels.length} 个 · 冷却中 ${cooldownEntries.length} 个`,
+        }),
+        aiden.base_url ? el(doc, 'span', {className: 'cn-kv-hint', text: `（${aiden.base_url}）`}) : null,
+      ),
+    );
+
+    if (cooldownEntries.length) {
+      const pills = el(doc, 'div', {className: 'cn-pill-row'});
+      for (const [modelName, info] of cooldownEntries.slice(0, 4)) {
+        const secs = Number(info?.remaining_secs);
+        const label = Number.isFinite(secs) && secs > 0 ? `${modelName} (${Math.ceil(secs)}s)` : modelName;
+        pills.append(badge(doc, label, 'warn'));
+      }
+      card.append(pills);
+    }
+
+    if (offline) {
+      const msg = lastError
+        ? `轻快通道已离线，编排轻任务已退回官方模型（${lastError}）`
+        : '轻快通道已离线，编排轻任务已退回官方模型';
+      card.append(noticeBox(doc, msg, 'warn'));
+    } else if (lastError && !aiden61Ready) {
+      card.append(noticeBox(doc, lastError, 'warn'));
+    }
+
+    return card;
+  }
+
+  function renderConcurrencySection() {
+    const pools = health?.concurrency;
+    if (!pools || typeof pools !== 'object') return null;
+    const poolKeys = [
+      ...CONCURRENCY_POOL_ORDER.filter((k) => pools[k] && typeof pools[k] === 'object'),
+      ...Object.keys(pools).filter((k) => !CONCURRENCY_POOL_ORDER.includes(k) && pools[k] && typeof pools[k] === 'object'),
+    ];
+    if (!poolKeys.length) return null;
+
+    let totalActive = 0;
+    let totalQueued = 0;
+    let totalTimeouts = 0;
+    for (const key of poolKeys) {
+      const st = pools[key];
+      totalActive += Number(st.active_total) || 0;
+      totalQueued += Number(st.queued) || 0;
+      totalTimeouts += Number(st.total_timeouts) || 0;
+    }
+
+    const headBadges = [
+      badge(doc, `活跃 ${totalActive}`, totalActive > 0 ? 'info' : 'muted'),
+      badge(doc, `排队 ${totalQueued}`, totalQueued > 0 ? 'warn' : 'muted'),
+    ];
+    if (totalTimeouts > 0) {
+      headBadges.push(badge(doc, `超时 ${totalTimeouts}`, 'warn'));
+    }
+
+    const grid = el(doc, 'div', {className: 'cn-kv-grid'});
+    for (const key of poolKeys) {
+      const st = pools[key];
+      const activeTotal = Number(st.active_total) || 0;
+      const limitTotal = Number(st.limit_total) || 0;
+      const queued = Number(st.queued) || 0;
+      const acquired = Number(st.total_acquired) || 0;
+      const maxWaitMs = Number(st.max_wait_ms) || 0;
+      const timeouts = Number(st.total_timeouts) || 0;
+      const hintParts = [];
+      if (acquired > 0) hintParts.push(`累计 ${acquired} 次`);
+      if (maxWaitMs > 0) hintParts.push(`峰值等待 ${Math.round(maxWaitMs)}ms`);
+      if (timeouts > 0) hintParts.push(`超时 ${timeouts} 次`);
+      grid.append(
+        el(
+          doc,
+          'div',
+          {className: 'cn-kv-line', dataset: {concurrencyPool: key}},
+          el(doc, 'span', {className: 'cn-kv-label', text: `${CONCURRENCY_POOL_LABELS[key] || key}：`}),
+          badge(doc, `活跃 ${activeTotal}/${limitTotal}`, activeTotal > 0 ? 'info' : 'muted'),
+          badge(doc, `排队 ${queued}`, queued > 0 ? 'warn' : 'muted'),
+          hintParts.length ? el(doc, 'span', {className: 'cn-kv-hint', text: hintParts.join(' · ')}) : null,
+        ),
+      );
+    }
+
+    return el(
+      doc,
+      'div',
+      {className: 'cn-card', dataset: {section: 'concurrency-lanes'}},
+      el(
+        doc,
+        'div',
+        {className: 'cn-card-head'},
+        el(
+          doc,
+          'div',
+          {className: 'cn-card-title-group'},
+          el(doc, 'h4', {className: 'cn-card-title', text: '并发槽位概览'}),
+          ...headBadges,
+        ),
+      ),
+      grid,
+    );
+  }
+
   function renderChannelsSection() {
     const remote = health?.remote || {};
     const feishu = health?.feishu || {};
@@ -394,6 +566,7 @@ export function createHealth({
             ? el(doc, 'p', {className: 'cn-muted', text: feishu.reason})
             : null,
       ),
+      renderAidenGatewayCard(),
     );
   }
 
@@ -527,6 +700,8 @@ export function createHealth({
     }
 
     bodyEl.append(renderChannelsSection());
+    const concurrencyCard = renderConcurrencySection();
+    if (concurrencyCard) bodyEl.append(concurrencyCard);
     bodyEl.append(renderHookDiagnostics());
   }
 

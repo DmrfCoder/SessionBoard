@@ -59,6 +59,73 @@ function renderDetailArchiveBinding(binding){
   el.hidden=false
 }
 
+function renderDetailTopicBar(task){
+  const bar=typeof $==='function'?$('detail-topic-bar'):null;
+  if(!bar)return;
+  const hasTopic=!!(task&&(task.group_id||task.group_name||task.topic_key||task.topic_title||task.source_kind||task.summary_one_liner));
+  if(!hasTopic){
+    if(!bar.hidden||bar.dataset.sig){
+      bar.hidden=true;
+      bar.replaceChildren();
+      delete bar.dataset.sig
+    }
+    return
+  }
+  const sig=JSON.stringify([task.session_id,task.group_id||'',task.group_name||'',task.topic_key||'',task.topic_title||'',task.source_kind||'',task.summary_one_liner||'']);
+  if(bar.dataset.sig===sig)return;
+  const items=[];
+  if(task.group_id||task.group_name){
+    const gbtn=document.createElement(task.group_id?'button':'span');
+    gbtn.className='detail-topic-group';
+    if(task.group_id){
+      gbtn.type='button';
+      gbtn.title='切换到该群的话题列表（'+task.group_id+'）';
+      gbtn.addEventListener('click',()=>{if(typeof jumpToGroup==='function')jumpToGroup(task.group_id)})
+    }
+    gbtn.textContent=task.group_name||task.group_id;
+    items.push(gbtn)
+  }
+  const srcLabel=typeof taskSourceKindLabel==='function'?taskSourceKindLabel(task.source_kind):'';
+  if(srcLabel){
+    const src=document.createElement('span');
+    src.className='detail-topic-source';
+    src.textContent=srcLabel;
+    items.push(src)
+  }
+  if(task.topic_title||task.topic_key){
+    const topic=document.createElement('span');
+    topic.className='detail-topic-title';
+    topic.textContent=task.topic_title||task.topic_key;
+    if(task.topic_key)topic.title='topic_key: '+task.topic_key;
+    items.push(topic)
+  }
+  if(task.summary_one_liner){
+    const sum=document.createElement('span');
+    sum.className='detail-topic-summary';
+    sum.textContent=task.summary_one_liner;
+    sum.title=task.summary_one_liner;
+    items.push(sum)
+  }
+  if(task.session_id){
+    const copyBtn=document.createElement('button');
+    copyBtn.type='button';
+    copyBtn.id='detail-topic-copy-id';
+    copyBtn.className='detail-topic-copy-id';
+    copyBtn.textContent='复制 session_id';
+    copyBtn.title='复制完整会话 ID：'+task.session_id;
+    copyBtn.addEventListener('click',async()=>{
+      const ok=typeof copyText==='function'?await copyText(task.session_id):false;
+      copyBtn.textContent=ok?'已复制 ID':'复制失败';
+      clearTimeout(copyBtn.resetTimer);
+      copyBtn.resetTimer=setTimeout(()=>{copyBtn.textContent='复制 session_id'},900)
+    });
+    items.push(copyBtn)
+  }
+  bar.replaceChildren(...items);
+  bar.dataset.sig=sig;
+  bar.hidden=false
+}
+
 function abortArchiveBindingFetch(){
   archiveBindingRequest?.abort();
   archiveBindingRequest=null
@@ -208,14 +275,29 @@ function resetTitleEdit(){
   saveCustomTitle(titleEditSessionId,'')
 }
 
+function supportsAutoDeployToggle(task){
+  const guest=typeof isShareGuest==='function'&&isShareGuest();
+  return !guest&&!!task&&!task.is_draft_creating&&task.provider!=='trae'&&
+    task.is_repo_integrator!==true&&task.main_readonly!==true&&task.worktree?.managed_by_tower===true&&
+    !['creating','cleaned','orphaned'].includes(task.worktree.status)
+}
+
 function showTask(){
   const task=tasks.find(x=>x.session_id===selected);
+  const guest=typeof isShareGuest==='function'&&isShareGuest();
+  const markReadBtn=$('mark-read-task');
+  if(markReadBtn){
+    markReadBtn.hidden=guest||!task?.unread;
+    markReadBtn.disabled=!!task&&typeof readingIds!=='undefined'&&readingIds.has(readScope()+task.session_id);
+    markReadBtn.setAttribute('aria-busy',String(markReadBtn.disabled))
+  }
   if(typeof Tatai!=='undefined'){
     Tatai.schedules?.syncSessionButton(draft?null:task);
     Tatai.schedules?.syncSessionWatches?.(draft?null:task,typeof refresh==='function'?refresh:undefined)
   }
   if(!selected){
     renderDetailArchiveBinding(null);
+    renderDetailTopicBar(null);
     cancelTitleEdit(false);
     if(draft){renderDraft();return}
     if(typeof renderWorktreeDetail==='function')renderWorktreeDetail(null);
@@ -234,7 +316,6 @@ function showTask(){
   if(typeof renderTeamFlowBar==='function')renderTeamFlowBar(task);
   const cleanTitle=typeof cleanTaskTitle==='function'?cleanTaskTitle(task):(task?.title||'正在读取任务…');
   const fullTitle=(task?.project_name?task.project_name+' · ':'')+(task?cleanTitle:'正在读取任务…');
-  const guest=typeof isShareGuest==='function'&&isShareGuest();
   $('detail-title').textContent=fullTitle;
   $('detail-title').title=(task&&!guest)?fullTitle+'（'+uiText('detail.renameDblClickTitle','双击重命名会话')+'）':'';
   if(typeof Tatai!=='undefined'&&Tatai.tabBadge&&typeof Tatai.tabBadge.setPageTitle==='function'){
@@ -244,6 +325,7 @@ function showTask(){
   syncTitleEditorUI(guest?null:task);
   const bindingKey=archiveBindingKey(selected,task);
   renderDetailArchiveBinding(bindingKey?archiveBindingBySession.get(bindingKey)?.binding:null);
+  renderDetailTopicBar(task);
   $('detail-id').textContent=selected.slice(0,8);
   const pendingCount=Number(task?.pending_approvals||0);
   const subs=typeof activeSubagentsOf==='function'?activeSubagentsOf(task):[];
@@ -266,17 +348,17 @@ function showTask(){
     statusEl.className='status running stalled';
     const baseTip=uiText('status.stalledTooltip','已超过 3 分钟未产生新步骤，可能正在等待耗时后台命令或系统权限弹窗');
     statusEl.title=subs.length?baseTip+'\n'+formatSubLines(subs):baseTip
-  }else if(!task?.needs_approval&&!task?.awaiting&&!task?.status_pending&&!task?.needs_input&&subs.length===1){
+  }else if(!task?.needs_approval&&!task?.awaiting&&!task?.status_pending&&!task?.pending_questions?.length&&!task?.needs_input&&subs.length===1){
     statusEl.textContent=uiText('status.runningSubagentOne','正在执行 · 子代理 {name}',{name:subs[0].name});
     statusEl.className='status running';
     statusEl.title=subs[0].name+(subs[0].summary?'：'+subs[0].summary:'')
-  }else if(!task?.needs_approval&&!task?.awaiting&&!task?.status_pending&&!task?.needs_input&&subs.length>1){
+  }else if(!task?.needs_approval&&!task?.awaiting&&!task?.status_pending&&!task?.pending_questions?.length&&!task?.needs_input&&subs.length>1){
     statusEl.textContent=uiText('status.runningSubagentMany','正在执行 · 子代理 {name} 等 {count} 个',{name:subs[0].name,count:subs.length});
     statusEl.className='status running';
     statusEl.title=formatSubLines(subs)
   }else{
     statusEl.textContent=taskStatusLabel(task,true);
-    statusEl.className='status '+(task?.needs_approval||task?.awaiting?'approval':task?.status==='running'?'running':'');
+    statusEl.className='status '+(task?.needs_approval||task?.awaiting||task?.pending_questions?.length||(task?.status==='running'&&task?.needs_input)?'approval':task?.status==='running'?'running':'');
     statusEl.title=''
   }
   if(typeof renderDetailUsage==='function')renderDetailUsage(task);
@@ -299,6 +381,24 @@ function showTask(){
     if(pinLabelEl)pinLabelEl.textContent=pinLabel;
     else pinBtn.textContent=pinLabel;
     pinBtn.title=pinTip
+  }
+  const autoDeployBtn=$('auto-deploy-toggle');
+  if(autoDeployBtn){
+    const visible=supportsAutoDeployToggle(task);
+    const enabled=task?.worktree?.auto_deploy_after_merge!==false;
+    const busy=visible&&sessionMutationBusy(pendingAutoDeployOverrides,task.session_id);
+    const label=!enabled?'合回后自动部署：已关闭（点击开启；仅在明确要求或手动操作时部署）'
+      :task?.worktree?.auto_merge_on_complete===false
+        ?'合回后自动部署：已开启（当前未开启自动合回，手动合并时默认勾选部署；点击关闭）'
+        :'合回后自动部署：已开启（点击关闭；允许模型在改动就绪时自动合回并部署，预览或暂缓时不触发）';
+    autoDeployBtn.hidden=!visible;
+    autoDeployBtn.disabled=busy;
+    autoDeployBtn.classList.toggle('is-enabled',enabled);
+    autoDeployBtn.classList.toggle('is-action-busy',busy);
+    autoDeployBtn.setAttribute('aria-busy',String(busy));
+    autoDeployBtn.setAttribute('aria-pressed',String(enabled));
+    autoDeployBtn.setAttribute('aria-label',label);
+    autoDeployBtn.title=label
   }
   const shareBtn=$('share-session-btn');
   if(shareBtn){

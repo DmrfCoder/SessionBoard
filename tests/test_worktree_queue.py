@@ -15,7 +15,7 @@ from tatai.core import worktree
 from tatai.core import worktree_queue as queue
 from tatai.core.dispatch import dispatch_ready_worktree_waiters
 from tatai.storage.db import open_db
-from tatai.storage.schema import DB_FILENAME, SCHEMA_V1_DDL, SCHEMA_V1_NAME
+from tatai.storage.schema import DB_FILENAME, MIGRATIONS, SCHEMA_VERSION, SCHEMA_V1_DDL, SCHEMA_V1_NAME
 from tatai.storage.stores import get_worktree_store
 from tatai.web.handlers import worktree as orchestration
 from tests.test_worktree_core import GitWorktreeFixture
@@ -35,14 +35,14 @@ class WorktreeQueueTests(GitWorktreeFixture):
                                followups={}, pending_cli_followups={}, bump_event_seq=Mock())
 
     def session_checkout(self, board, sid):
-        row, checkout = self.create(sid)
+        row, checkout = self.create(sid, auto_deploy_after_merge=False)
         board.sessions[sid] = {'session_id': sid, 'cwd': str(checkout), 'status': 'completed'}
         (checkout / f'{sid}.txt').write_text(sid)
         orchestration.arm_worktree_auto_merge(board, sid)
         return row
 
     def dispatch(self, board):
-        with patch.object(orchestration, '_latest_deploy_handoff', return_value=None):
+        with patch.object(orchestration, '_latest_worktree_reply', return_value=('<tower-merge-to-main />', None)):
             outcomes = dispatch_ready_worktree_waiters(board)
             for worker in threading.enumerate():
                 if worker.name.startswith('worktree-auto-merge-'):
@@ -96,6 +96,46 @@ class WorktreeQueueTests(GitWorktreeFixture):
             launch.assert_called_once()
             self.assertTrue((self.repo / 'second-auto-merge.txt').exists())
         self.assertEqual(self.store.get_waiter(waiter['session_id'])['status'], 'dispatched')
+
+    def test_no_changes_probe_does_not_settle_a_rearmed_turn(self):
+        for changes in (False, True):
+            with self.subTest(changes=changes):
+                board = self.board()
+                sid = f'rearmed-{changes}'
+                row, checkout = self.create(sid)
+                board.sessions[sid] = {'session_id': sid, 'cwd': str(checkout), 'status': 'completed'}
+                armed = orchestration.arm_worktree_auto_merge(board, sid)
+                if changes:
+                    (checkout / 'edited.txt').touch()
+
+                inspect = worktree.inspect_no_changes
+
+                def rearm(*args, **kwargs):
+                    result = inspect(*args, **kwargs)
+                    orchestration.arm_worktree_auto_merge(board, sid, request_id='new-request')
+                    return result
+
+                with patch.object(worktree, 'inspect_no_changes', side_effect=rearm), \
+                        patch.object(orchestration, '_latest_worktree_reply', return_value=(None, None)):
+                    self.assertFalse(orchestration._observe_integration_turn(board, self.store, row, True, {}))
+                meta = self.store.get_worktree(sid)['meta']
+                self.assertGreater(meta['auto_merge_armed_at'], armed['meta']['auto_merge_armed_at'])
+                self.assertTrue(meta['auto_merge_armed'])
+                self.assertIsNone(self.store.get_latest_integration_job(sid))
+
+    def test_no_changes_rechecks_native_questions_before_settling(self):
+        board = self.board()
+        sid = 'pending-question'
+        row, checkout = self.create(sid)
+        board.sessions[sid] = {'session_id': sid, 'cwd': str(checkout), 'status': 'completed'}
+        orchestration.arm_worktree_auto_merge(board, sid)
+        with patch.object(orchestration, '_native_codex_questions_pending', side_effect=(False, True)), \
+                patch.object(orchestration, '_latest_worktree_reply',
+                             return_value=('<tower-merge-to-main />', None)) as read:
+            self.assertFalse(orchestration._observe_integration_turn(board, self.store, row, True, {}))
+        read.assert_called_once()
+        self.assertIsNone(self.store.get_latest_integration_job(sid))
+        self.assertTrue(self.store.get_worktree(sid)['meta']['auto_merge_armed'])
 
     def test_busy_retry_limit_only_counts_attempts_that_race_with_main(self):
         board = self.board()
@@ -160,6 +200,23 @@ class WorktreeQueueTests(GitWorktreeFixture):
         self.dispatch(board)
         self.assertEqual(self.store.get_worktree(sid)['meta']['auto_merge']['state'], 'merged')
 
+    def test_merge_only_clears_a_legacy_pending_deployment_before_claiming_the_job(self):
+        board = self.board()
+        sid = self.session_checkout(board, 'merge-only')['session_id']
+        row = self.store.get_worktree(sid)
+        arm_at = row['meta']['auto_merge_armed_at']
+        request = orchestration._deploy_intent(row, 'auto_deploy_setting', turn_at=arm_at)
+        row = self.store.update_worktree_meta(sid, {'deferred_deploy': request, 'auto_deploy_after_merge': True})
+        job = orchestration._create_turn_integration(self.store, row)
+        self.store.update_integration_job(job['job_id'], state='pending')
+        with patch.object(orchestration, '_queue_deploy_handoff', wraps=orchestration._queue_deploy_handoff) as queue:
+            self.dispatch(board)
+        saved = self.store.get_integration_job(job['job_id'])
+        self.assertEqual((saved['state'], saved['meta']['delivery_action'], saved['deploy_requested']),
+                         ('merged', 'merge', False))
+        self.assertFalse(self.store.get_worktree(sid)['meta']['deferred_deploy']['requested'])
+        self.assertFalse(any(call.kwargs.get('integration_job_id') for call in queue.call_args_list))
+
     def test_restart_recovers_deployment_recorded_before_an_already_persisted_merge(self):
         board = self.board()
         row = self.session_checkout(board, 'recover-handoff')
@@ -198,7 +255,7 @@ class WorktreeQueueTests(GitWorktreeFixture):
             self.assertTrue(release.wait(10))
 
         with patch('tatai.core.dispatch.dispatch_worktree_conflict_followup', side_effect=repair), \
-                patch.object(orchestration, '_latest_deploy_handoff', return_value=None):
+                patch.object(orchestration, '_latest_worktree_reply', return_value=('<tower-merge-to-main />', None)):
             orchestration.dispatch_ready_worktree_auto_merges(board)
             try:
                 self.assertTrue(entered.wait(10))
@@ -492,12 +549,12 @@ class SchemaMigrationTests(unittest.TestCase):
             store = get_worktree_store(data)
             self.assertEqual(store.list_worktrees(), [])
             with open_db(data, readonly=True) as conn:
-                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 3)
+                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], SCHEMA_VERSION)
                 self.assertEqual(
                     [tuple(row) for row in conn.execute('SELECT version, applied_at FROM schema_migrations ORDER BY version')][0],
                     (1, 42),
                 )
-                self.assertEqual(conn.execute('SELECT count(*) FROM schema_migrations').fetchone()[0], 3)
+                self.assertEqual(conn.execute('SELECT count(*) FROM schema_migrations').fetchone()[0], len(MIGRATIONS))
                 self.assertEqual(conn.execute('SELECT metadata_json FROM observed_sessions').fetchone()[0],
                                  '{"existing":true}')
                 self.assertEqual(conn.execute('SELECT value_json FROM runtime_kv').fetchone()[0], '123')

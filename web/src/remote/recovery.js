@@ -1,4 +1,5 @@
 export const WAKE_AFTER_MS = 3000;
+export const CLOCK_JUMP_WAKE_MS = 15000;
 export const RECOVERY_GRACE_MS = 3500;
 const STALLED_HANDSHAKE_MS = 10000;
 const WAKE_RETRY_MS = [600, 1200];
@@ -10,6 +11,22 @@ export function isTransientDisconnect(reason) {
 export function recoveryDeadline(status, reason) {
   if (!isTransientDisconnect(reason)) return null;
   return status.recoveryUntil ?? (status.state === 'connected' ? Date.now() + RECOVERY_GRACE_MS : null);
+}
+
+export class ConnectionDiagnostics {
+  #records = [];
+
+  get records() { return Object.freeze(this.#records.slice()); }
+
+  record(event, {state, session}, {reason = null, code = null, authenticated = false, opened = false} = {}) {
+    this.#records.push(Object.freeze({
+      at: Date.now(), event, state, session, reason,
+      code: Number.isInteger(code) ? code : null,
+      authenticated: authenticated === true,
+      opened: opened === true,
+    }));
+    if (this.#records.length > 20) this.#records.shift();
+  }
 }
 
 // Shared foreground recovery policy for both paired and share-guest connections.
@@ -29,7 +46,9 @@ export class WakeRecovery {
 
   reset() { this.#retry = WAKE_RETRY_MS.length; }
 
-  resume(connection, {hiddenMs = 0, forceProbe = false} = {}, {startedAt, beginProbe, finishProbe, restart, timers}) {
+  resume(connection, {hiddenMs = 0, forceProbe = false} = {}, {
+    startedAt, beginProbe, finishProbe, onProbeFailure, restart, timers,
+  }) {
     const {state} = connection.status;
     if (this.#pending && !(hiddenMs >= WAKE_AFTER_MS && (state === 'connecting' || state === 'waiting'))) {
       return this.#pending;
@@ -45,7 +64,8 @@ export class WakeRecovery {
 
     const pending = Promise.resolve().then(async () => {
       if (connection.status.terminal) return false;
-      if (state === 'connected' && connection.client === client) {
+      const probed = state === 'connected' && connection.client === client;
+      if (probed) {
         beginProbe();
         const alive = await client.probe().catch(() => false);
         if (connection.client === client && alive) {
@@ -57,6 +77,7 @@ export class WakeRecovery {
       if (status.terminal) return false;
       if (state === 'connected' && connection.client !== client
           && (status.state !== 'waiting' || !isTransientDisconnect(status.reason))) return status.state === 'connected';
+      if (probed) onProbeFailure();
       this.startRetries();
       restart((state === 'connected' ? status.recoveryUntil : null) ?? Date.now() + RECOVERY_GRACE_MS);
       return this.#waitForRetry(connection, timers);

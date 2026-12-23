@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import antigravity_sessions
 from app_questions import QuestionService
+import app_server_bridge
 from app_server_bridge import aiden_gateway_models, aiden_model_usage_limits, query_app_server
 import claude_sessions
 import cli_continuations
@@ -30,7 +31,7 @@ import session_hosts
 
 from tatai import identity, paths
 from tatai import storage
-from tatai.core import schedule_store
+from tatai.core import cli_restart_resume, schedule_store
 from tatai.core.dispatch import dispatch_ready_cli_followups, wake_worktree_waiters
 from tatai.core.followup_state import _clear_settled_followup, has_queued_followups, pending_cli_followups, restore_queued_cli_followups, single_model_task_view
 from tatai.core.ids import SESSION_ID_RE
@@ -57,12 +58,15 @@ _INITIAL_ARCHIVED_FILE = paths.ARCHIVED_FILE
 _INITIAL_FOLLOWUP_REQUESTS_FILE = paths.FOLLOWUP_REQUESTS_FILE
 _LOG = logging.getLogger(__name__)
 CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+_TURN_SOURCE_PREFS = 'observed_turn_source'
+_BACKGROUND_ACTIVITY_FIELDS = ('_active_background_turn_kind', '_bg_prev_activity_at', '_bg_prev_app_unread')
 
 _PERSISTABLE_KEYS = (
     frozenset(observed_sessions.TEXT_FIELDS)
     | frozenset(observed_sessions.NUMBER_FIELDS)
     | frozenset(observed_sessions.BOOL_FIELDS)
-    | frozenset({'provider', 'status', 'origin', 'endpoint', 'sub_origin', 'session_id'})
+    | frozenset({'provider', 'status', 'origin', 'endpoint', 'sub_origin', 'session_id', 'last_turn_trigger_kind',
+                 *_BACKGROUND_ACTIVITY_FIELDS})
 )
 _OBSERVER_NOTIFY_KEYS = frozenset({
     'status', 'turn_id', 'last_event', 'last_error', 'completed_at',
@@ -75,6 +79,7 @@ _EVENT_ROW_KEYS = _OBSERVER_NOTIFY_KEYS | frozenset({
     'native_session_id', 'turn_started_at', 'prompt_at', 'total_tokens', 'current_turn_tokens',
     'current_turn_usage', 'last_turn_duration_ms', 'last_turn_tokens', 'last_turn_usage', 'is_team_root',
     'origin', 'sub_origin', 'prompt', 'last_user_input', 'completed_at',
+    'desktop_awaiting_question', 'needs_input', 'awaiting_question', 'awaiting', 'needs_approval', 'pending_approvals',
 })
 
 
@@ -606,13 +611,28 @@ def _persist_followup_request(session_id, request_id, now):
     storage.record_followup_request(directory, session_id, request_id, now, extra_sources=extra)
 
 
+def _system_boot_id():
+    """Return host boot epoch seconds on macOS (sysctl) or Linux (/proc/stat btime), else None."""
+    if sys.platform == 'darwin':
+        try:
+            boot = subprocess.check_output(['/usr/sbin/sysctl', '-n', 'kern.boottime'], text=True, timeout=1)
+            match = re.search('sec = (\\d+)', boot)
+            return int(match.group(1)) if match else None
+        except (OSError, subprocess.SubprocessError, AttributeError, ValueError):
+            return None
+    if sys.platform.startswith('linux'):
+        try:
+            for line in Path('/proc/stat').read_text(encoding='ascii', errors='ignore').splitlines():
+                if line.startswith('btime '):
+                    return int(line.split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+    return None
+
+
 def observation_boundary(now):
-    """Keep the task window across service restarts, but reset after a Mac reboot."""
-    try:
-        boot = subprocess.check_output(['/usr/sbin/sysctl', '-n', 'kern.boottime'], text=True, timeout=1)
-        boot_id = int(re.search('sec = (\\d+)', boot).group(1))
-    except (OSError, subprocess.SubprocessError, AttributeError, ValueError):
-        boot_id = None
+    """Keep the task window across service restarts, but reset after a host reboot."""
+    boot_id = _system_boot_id()
     try:
         state = storage.get_kv(paths.DATA_DIR, 'observation_boundary')
     except (OSError, ValueError):
@@ -725,8 +745,8 @@ class _EventSessionMap(dict):
 
 
 _EVENT_SESSION_MAPS = (
-    'rollout_paths', 'claude_transcripts', 'antigravity_transcripts', 'read_markers',
-    'archived_sessions', 'custom_titles', 'followups', 'claude_stop_requests', 'antigravity_stop_requests',
+    'rollout_paths', 'claude_transcripts', 'antigravity_transcripts', 'read_markers', 'viewed_markers',
+    'archived_sessions', 'custom_titles', 'session_topics', 'followups', 'claude_stop_requests', 'antigravity_stop_requests',
 )
 
 
@@ -743,8 +763,13 @@ class _BoardEventStreams(threading.Condition):
             self.waiting -= 1
 
 
+VIEWER_ID_RE = re.compile(r'[A-Za-z0-9_-]{8,64}')
+VIEWER_HEARTBEAT_TTL = 90.0
+
+
 class Board(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 64
 
     def __init__(self, address, handler):
         super().__init__(address, handler)
@@ -753,7 +778,12 @@ class Board(ThreadingHTTPServer):
         self.booted_at = time.time()
         self.events = _BoardEventStreams()
         self.event_seq = 0
+        self.peer_event_seq = 0
+        self.peer_event_snapshots = {}
         self.lock = _BoardLock()
+        self._capability_sync_lock = threading.RLock()
+        self._todo_sink_lock = threading.Lock()
+        self._todo_sink = None
         self._scheduler_lock = threading.RLock()
         self._scheduler = None
         self._deferred_auto_merge_arms = {}
@@ -819,6 +849,10 @@ class Board(ThreadingHTTPServer):
                 self.sessions[sid] = restored_row
         except (OSError, ValueError, TypeError) as exc:
             print('SessionBoard observation metadata unavailable: ' + str(exc)[:200], file=__import__('sys').stderr)
+        try:
+            self._restore_observed_turn_sources()
+        except (OSError, ValueError, sqlite3.Error):
+            _LOG.warning('Unable to restore observed turn sources', exc_info=True)
         pruned_created = False
         try:
             from tatai.hosts.antigravity.app import prune_phantom_antigravity_launches
@@ -883,6 +917,10 @@ class Board(ThreadingHTTPServer):
         self._peer_hub = None
         self._peer_hub_dir = None
         self._peer_hub_options = {}
+        self._local_viewers = {}
+        self._local_viewer_active = False
+        self._viewer_timer = None
+        self._viewer_timer_at = None
         self._feishu_lock = threading.RLock()
         self._feishu_service = None
         self._feishu_runtime_options = {}
@@ -906,6 +944,10 @@ class Board(ThreadingHTTPServer):
         except (OSError, ValueError):
             self.read_markers = {}
         try:
+            self.viewed_markers = storage.load_viewed_markers(paths.DATA_DIR)
+        except (OSError, ValueError):
+            self.viewed_markers = {}
+        try:
             ar_dir, ar_extra = _state_target('archived_sessions', paths.ARCHIVED_FILE, _INITIAL_ARCHIVED_FILE)
             archived = storage.load_archived_sessions(ar_dir, extra_sources=ar_extra)
             self.archived_sessions = {k: v for k, v in archived.items() if isinstance(v, (int, float))} if isinstance(archived, dict) else {}
@@ -918,16 +960,18 @@ class Board(ThreadingHTTPServer):
         except (OSError, ValueError):
             self.followup_requests = {}
         try:
-            from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions
+            from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions, load_session_topics
             # Load into private state before the server begins serving requests.
             preferences = SimpleNamespace(lock=nullcontext())
             load_custom_titles(preferences)
             load_pinned_sessions(preferences)
+            load_session_topics(preferences)
             del preferences.lock
             vars(self).update(vars(preferences))
         except (OSError, ValueError):
             vars(self).setdefault('custom_titles', {})
             vars(self).setdefault('pinned_sessions', {})
+            vars(self).setdefault('session_topics', {})
         self._init_event_tracking()
         try:
             restore_queued_cli_followups(self)
@@ -963,9 +1007,17 @@ class Board(ThreadingHTTPServer):
         except Exception as exc:
             print('Worktree queue recovery failed: ' + str(exc)[:200], file=__import__('sys').stderr)
         try:
+            reconcile_active_watch_unread(self)
+        except Exception as exc:
+            print('Watch unread recovery failed: ' + str(exc)[:200], file=__import__('sys').stderr)
+        try:
             dispatch_idle_worktree_gc(self, force=True)
         except Exception as exc:
             print('Worktree idle cleanup failed: ' + str(exc)[:200], file=__import__('sys').stderr)
+        try:
+            cli_restart_resume.reconcile_interrupted_cli_turns(self)
+        except (OSError, sqlite3.Error):
+            _LOG.exception('CLI restart recovery initialization failed')
 
     def mark_observed_deleted(self, *sids):
         """Queue observed-session IDs for removal on the next `save_observed_sessions()` without blacklisting them."""
@@ -976,6 +1028,34 @@ class Board(ThreadingHTTPServer):
             for sid in sids:
                 if isinstance(sid, str) and sid:
                     pending.add(sid)
+                    self.notify_todo_sink('notify_session_deleted', sid)
+
+    def todo_sink_service(self):
+        from tatai.core.todo_sink.service import TodoSinkService
+
+        with self._todo_sink_lock:
+            if self._todo_sink is None:
+                self._todo_sink = TodoSinkService(self)
+            return self._todo_sink
+
+    def start_todo_sink(self):
+        self.todo_sink_service().start()
+
+    def stop_todo_sink(self):
+        try:
+            service = getattr(self, '_todo_sink', None)
+            if service is not None:
+                service.stop()
+        except Exception:
+            pass
+
+    def notify_todo_sink(self, method_name, *args, **kwargs):
+        try:
+            service = getattr(self, '_todo_sink', None)
+            if service is not None:
+                getattr(service, method_name)(*args, **kwargs)
+        except Exception:
+            pass
 
     def add_session_observer(self, cb):
         """Register an in-process observer callback `(sid, event_kind)` on `self.sessions`."""
@@ -1172,6 +1252,25 @@ class Board(ThreadingHTTPServer):
         dirty_sids = self.sessions.drain_dirty_observed() if isinstance(self.sessions, _TrackedSessionsMap) else set()
         return raw_rows, pending_deletions, excluded, dirty_sids
 
+    def _restore_observed_turn_sources(self):
+        from tatai.web.handlers.worktree import BACKGROUND_SILENT_HANDOFF_TRIGGERS
+
+        self._saved_turn_sources = {}
+        for sid, prefs in storage.get_all_session_prefs(paths.DATA_DIR, _TURN_SOURCE_PREFS).items():
+            source = prefs.get('turn_source')
+            task = self.sessions.get(sid)
+            if not isinstance(source, dict) or task is None or source.get('prompt_at') != task.get('prompt_at'):
+                continue
+            kind = source.get('kind')
+            if not isinstance(kind, str) or kind not in BACKGROUND_SILENT_HANDOFF_TRIGGERS | {'human'}:
+                continue
+            task['last_turn_trigger_kind'] = kind
+            if task.get('status') == 'running' and source.get('active') and kind != 'human':
+                task.update(_active_background_turn_kind=kind,
+                            _bg_prev_activity_at=source.get('activity_at'),
+                            _bg_prev_app_unread=bool(source.get('app_unread')))
+            self._saved_turn_sources[sid] = source
+
     def _restore_observed_dirty(self, dirty_sids, pending_deletions):
         if not dirty_sids and not pending_deletions:
             return
@@ -1261,6 +1360,7 @@ class Board(ThreadingHTTPServer):
                 self._last_saved_observed_map = rows_by_sid
                 self._last_saved_observed_excluded = set(excluded)
                 self._last_observed_save_sig = post_sig
+            _save_observed_turn_sources(self, obs_path.parent, raw_rows)
 
         if pending_deletions:
             with self.lock:
@@ -1318,6 +1418,7 @@ class Board(ThreadingHTTPServer):
                     observed_sessions.upsert(
                         self.observed_sessions_path, list(rows_by_sid.values()), excluded=excluded,
                     )
+                    _save_observed_turn_sources(self, obs_path.parent, raw_rows)
                     if is_sqlite:
                         post_sig = ('sqlite', str(obs_path.parent), effective_observed_db_signature(obs_path.parent))
                     else:
@@ -1388,6 +1489,7 @@ class Board(ThreadingHTTPServer):
                         if observed_rev is not None:
                             # Advance by this call's writes so a concurrent external write remains visible.
                             observed_rev += result['added'] + result['updated'] + result['deleted']
+                    _save_observed_turn_sources(self, obs_path.parent, dirty_raw_rows.values())
                     self._last_observed_save_sig = ('sqlite', str(obs_path.parent), effective_observed_db_signature(obs_path.parent))
                     self._observed_db_rev = observed_rev
                 else:
@@ -1415,6 +1517,7 @@ class Board(ThreadingHTTPServer):
                     observed_sessions.upsert(
                         self.observed_sessions_path, list(rows_by_sid.values()), excluded=excluded,
                     )
+                    _save_observed_turn_sources(self, obs_path.parent, raw_rows)
                     if is_sqlite:
                         post_sig = ('sqlite', str(obs_path.parent), effective_observed_db_signature(obs_path.parent))
                     else:
@@ -1533,12 +1636,31 @@ class Board(ThreadingHTTPServer):
             self.read_markers[session_id] = max(self.read_markers.get(session_id, 0), seen_at)
             current = self.sessions.get(session_id)
             # A newly arrived reply must survive a read of the previous turn.
-            cleared = bool(current is task and task.get('app_unread') and task.get('provider') != 'codex'
+            cleared = bool(current is task and task.get('app_unread')
                            and _read_activity(task) == activity)
             if cleared:
                 task['app_unread'] = False
         if cleared:
             persist_observed(self)
+        self.bump_event_seq()
+        return True
+
+    def mark_viewed(self, session_id):
+        from tatai.web.handlers.worktree import viewed_target_activity_at
+
+        return self._save_viewed_activity(session_id, viewed_target_activity_at(self, session_id))
+
+    def _save_viewed_activity(self, session_id, activity_at):
+        if activity_at is None:
+            return False
+        with self.lock:
+            if activity_at <= self.viewed_markers.get(session_id, 0):
+                return True
+        persisted = storage.save_viewed_marker(paths.DATA_DIR, session_id, activity_at)
+        with self.lock:
+            if persisted <= self.viewed_markers.get(session_id, 0):
+                return True
+            self.viewed_markers[session_id] = persisted
         self.bump_event_seq()
         return True
 
@@ -1575,6 +1697,7 @@ class Board(ThreadingHTTPServer):
 
     def set_archived(self, session_id, archived):
         """Hide a session in the board until newer activity brings it back."""
+        notify = getattr(self, 'notify_todo_sink', None)
         owns_lock = getattr(self.lock, '_is_owned', None)
         if not archived and owns_lock and owns_lock():
             # Follow-up handlers clear the archive during admission under board.lock.
@@ -1585,6 +1708,8 @@ class Board(ThreadingHTTPServer):
             pending = vars(self).setdefault('_deferred_unarchives', {})
             pending[session_id] = max(marks.pop(session_id, 0), pending.get(session_id, 0), time.time())
             self.bump_event_seq()
+            if callable(notify):
+                notify('notify_session_archived', session_id, archived=False)
             return True
         with self.lock:
             if session_id not in self.sessions:
@@ -1607,6 +1732,8 @@ class Board(ThreadingHTTPServer):
                     marks[session_id] = archived_at
                 else:
                     marks.pop(session_id, None)
+                if callable(notify):
+                    notify('notify_session_archived', session_id, archived=archived and not expired)
             if expired:
                 _delete_expired_archive(session_id, archived_at)
         bump = getattr(self, 'bump_event_seq', None)
@@ -1640,6 +1767,9 @@ class Board(ThreadingHTTPServer):
             archive_lock.release()
 
     def record_rollout_event(self, session_id, event, when, turn_id=None, title=None):
+        from tatai.core import team_orchestrator
+        from tatai.web.handlers import worktree
+
         completed_root = False
         ignored_removed = False
         repeated_completion = False
@@ -1647,10 +1777,21 @@ class Board(ThreadingHTTPServer):
         observe_prompt = False
         continuation_root = cli_continuations.root_for_child(session_id, 'codex')
         is_deploy_report = waiting_for_deploy = False
-        waiting_for_watch = (
-            continuation_root is None and event == 'task_complete'
-            and schedule_store.session_has_active_watch(session_id)
-        )
+        waiting_for_watch = False
+        watch_armed_at = None
+        turn_kind = 'human'
+        followup = {}
+        team_active = team_orchestrator.is_team_run_active(session_id)
+        if continuation_root is None and not team_active and event in {'task_started', 'task_complete', 'turn_aborted'}:
+            with self.lock:
+                task = dict(self.sessions.get(session_id) or {})
+                followup = dict(self.followups.get(session_id) or {})
+            if followup.get('status') in {'completed', 'failed', 'canceled'}:
+                followup = {}
+            same_turn = event != 'task_started' or bool(followup) or task.get('turn_id') == turn_id
+            turn_kind = _single_model_turn_kind(self, session_id, followup, task if same_turn else None)
+        if continuation_root is None and event == 'task_complete':
+            watch_armed_at = schedule_store.session_watch_armed_at(session_id)
         if continuation_root is None and event in {'task_complete', 'turn_aborted'}:
             with self.lock:
                 task = self.sessions.get(session_id)
@@ -1674,8 +1815,13 @@ class Board(ThreadingHTTPServer):
                     self.sessions[session_id] = {'session_id': session_id, 'title': '未命名任务', 'created_at': when}
                     current = self.sessions[session_id]
                 if when >= current.get('updated_at', 0):
+                    if not team_orchestrator.is_team_run_active(session_id):
+                        _start_single_model_activity(current, turn_kind)
                     current.pop('completed_at', None)
-                    current.update(observed_by_board=True, status_pending=False, status='running', turn_id=turn_id, updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event, prompt_at=when)
+                    if not current.get('_active_background_turn_kind'):
+                        current['last_activity_at'] = max(current.get('last_activity_at') or 0, when)
+                    current.update(observed_by_board=True, status_pending=False, status='running', turn_id=turn_id,
+                                   updated_at=when, last_event=event, prompt_at=when)
                     _clear_settled_followup(self, session_id)
                     expired_archive = _clear_expired_archive_locked(self, session_id, current)
             elif event == 'user_message' and current is not None:
@@ -1691,21 +1837,43 @@ class Board(ThreadingHTTPServer):
                         observe_prompt = True
                         _clear_settled_followup(self, session_id)
             elif event in {'task_complete', 'turn_aborted'} and current is not None:
-                from tatai.core import team_orchestrator
                 if (not current.get('turn_id') or current['turn_id'] == turn_id) and when >= current.get('updated_at', 0):
                     if team_orchestrator.is_team_run_active(session_id):
-                        current.update(observed_by_board=True, worker_status='completed', updated_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
+                        current.update(observed_by_board=True, worker_status='completed', updated_at=when, last_event=event)
+                        if not current.get('_active_background_turn_kind'):
+                            current['last_activity_at'] = max(current.get('last_activity_at') or 0, when)
                     else:
                         was_running = current.get('status') == 'running'
-                        repeated_completion = event == 'task_complete' and current.get('last_event') == event
-                        waiting_for_watch = waiting_for_watch and not current.get('last_error')
-                        current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=when, completed_at=when, last_activity_at=max(current.get('last_activity_at', 0), when), last_event=event)
-                        if waiting_for_watch:
-                            current['app_unread'] = False
-                        elif waiting_for_deploy or is_deploy_report:
+                        repeated_completion = event == 'task_complete' and (
+                            current.get('last_event') == event
+                            or (not was_running and turn_id and current.get('completed_at')
+                                and worktree.is_background_turn_trigger(current.get('last_turn_trigger_kind')))
+                        )
+                        silent_watch = not repeated_completion and worktree.silent_background_watch_handoff(
+                            current, is_background_turn=worktree.is_background_turn_trigger(turn_kind),
+                            watch_armed_at=watch_armed_at,
+                            has_error=event != 'task_complete' or bool(current.get('last_error')),
+                            needs_human=_followup_needs_attention(followup),
+                        )
+                        waiting_for_watch = (
+                            watch_armed_at is not None and not current.get('last_error')
+                            and worktree.watch_handoff_suppressed(current, watch_armed_at=watch_armed_at)
+                        )
+                        current.update(observed_by_board=True, status_pending=False, status='completed',
+                                       updated_at=when, completed_at=when, last_event=event)
+                        if not repeated_completion:
+                            current['last_turn_trigger_kind'] = turn_kind
+                        if waiting_for_deploy or is_deploy_report:
+                            current['last_activity_at'] = max(current.get('last_activity_at') or 0, when)
                             current['app_unread'] = is_deploy_report and event == 'task_complete'
-                        elif event == 'task_complete' and was_running:
-                            current['app_unread'] = True
+                        elif silent_watch:
+                            _restore_background_activity(current, self.read_markers.get(session_id, 0))
+                        elif not repeated_completion:
+                            current['last_activity_at'] = max(current.get('last_activity_at') or 0, when)
+                            if event == 'task_complete' and was_running:
+                                current['app_unread'] = True
+                        if not repeated_completion:
+                            _clear_background_activity(current)
                         expired_archive = _clear_expired_archive_locked(self, session_id, current)
                         completed_root = session_id in pending_cli_followups(self)
 
@@ -1721,13 +1889,20 @@ class Board(ThreadingHTTPServer):
         if event in {'task_complete', 'turn_aborted'}:
             if not is_deploy_report:
                 wake_worktree_waiters(self)
-            from tatai.core import team_orchestrator
             if not (waiting_for_deploy or waiting_for_watch or repeated_completion) and not team_orchestrator.is_team_run_active(session_id):
                 _notify_feishu(self)
         if completed_root:
             threading.Thread(target=dispatch_ready_cli_followups, args=(self,), daemon=True).start()
 
     def update_followup(self, session_id, **values):
+        from tatai.core import team_orchestrator
+        from tatai.web.handlers import worktree
+
+        cli_request_id = values.pop('_cli_request_id', None)
+        if cli_request_id:
+            with self.lock:
+                if (self.followups.get(session_id) or {}).get('client_request_id') != cli_request_id:
+                    return
         stats_provider = None
         stats_native_hint = None
         stats_path = None
@@ -1737,10 +1912,18 @@ class Board(ThreadingHTTPServer):
         dispatch_queued_next = False
         preserve_task_status = bool(values.pop('_preserve_task_status', False))
         completed = values.get('status') == 'completed'
-        waiting_for_watch = (
-            completed and not preserve_task_status and not (values.get('error') or values.get('stopped'))
-            and schedule_store.session_has_active_watch(session_id)
-        )
+        status = values.get('status')
+        turn_kind = 'human'
+        if not preserve_task_status and status in {'running', 'completed', 'failed'}:
+            with self.lock:
+                followup = dict(self.followups.get(session_id) or {})
+                task = dict(self.sessions.get(session_id) or {})
+            turn_kind = _single_model_turn_kind(self, session_id, {**followup, **values}, task)
+        is_background_turn = worktree.is_background_turn_trigger(turn_kind)
+        waiting_for_watch = False
+        watch_armed_at = None
+        if completed and not preserve_task_status and not (values.get('error') or values.get('stopped')):
+            watch_armed_at = schedule_store.session_watch_armed_at(session_id)
         if 'model' in values:
             cleaned_model = observed_sessions.clean_model_name(values.pop('model'))
             if cleaned_model:
@@ -1758,7 +1941,7 @@ class Board(ThreadingHTTPServer):
                 )
         with self.lock:
             state = self.followups.get(session_id)
-            if state is None:
+            if state is None or (cli_request_id and state.get('client_request_id') != cli_request_id):
                 return
             repeated_completion = completed and state.get('status') == 'completed'
             state.update(values)
@@ -1775,7 +1958,12 @@ class Board(ThreadingHTTPServer):
                 prompt_ts = submitted_at if isinstance(submitted_at, (int, float)) else now
                 prev_prompt = task.get('prompt_at')
                 next_prompt = max(prev_prompt, prompt_ts) if isinstance(prev_prompt, (int, float)) else prompt_ts
-                task.update(observed_by_board=True, status_pending=False, status='running', updated_at=now, last_activity_at=now, last_event='browser_followup', prompt_at=next_prompt)
+                if not preserve_task_status and not team_orchestrator.is_team_run_active(session_id):
+                    _start_single_model_activity(task, turn_kind)
+                if not task.get('_active_background_turn_kind'):
+                    task['last_activity_at'] = now
+                task.update(observed_by_board=True, status_pending=False, status='running',
+                            updated_at=now, last_event='browser_followup', prompt_at=next_prompt)
                 task.pop('completed_at', None)
                 task.pop('last_error', None)
                 expired_archive = _clear_expired_archive_locked(self, session_id, task)
@@ -1784,7 +1972,6 @@ class Board(ThreadingHTTPServer):
                     if state.get('confirmation_stage') == 'restating':
                         restatement_turn = values['turn_id']
             elif task and values.get('status') in {'completed', 'failed'}:
-                from tatai.core import team_orchestrator
                 team_root_busy = team_orchestrator.is_team_run_active(session_id)
                 now = time.time()
                 if preserve_task_status:
@@ -1794,18 +1981,49 @@ class Board(ThreadingHTTPServer):
                         observed_by_board=True,
                         worker_status=values.get('status'),
                         updated_at=now,
-                        last_activity_at=now,
                     )
+                    if not task.get('_active_background_turn_kind'):
+                        task['last_activity_at'] = now
                 else:
+                    submitted_at = state.get('submitted_at')
+                    if isinstance(submitted_at, (int, float)) and submitted_at > (task.get('prompt_at') or 0):
+                        task['prompt_at'] = submitted_at
+                    waiting_for_watch = (
+                        watch_armed_at is not None
+                        and worktree.watch_handoff_suppressed(task, watch_armed_at=watch_armed_at, turn_started_at=submitted_at)
+                    )
+                    repeated_completion |= bool(
+                        completed and is_background_turn and not task.get('_active_background_turn_kind')
+                        and task.get('last_turn_trigger_kind') == turn_kind and task.get('status') == 'completed'
+                        and task.get('last_event') in {'task_complete', 'Stop', 'host_idle_verified', 'browser_followup'}
+                        and (submitted_at or 0) <= (task.get('completed_at') or task.get('updated_at') or 0)
+                    )
+                    silent_watch = completed and not repeated_completion and worktree.silent_background_watch_handoff(
+                        task, is_background_turn=is_background_turn, watch_armed_at=watch_armed_at,
+                        turn_started_at=submitted_at,
+                        has_error=bool(values.get('error') or values.get('stopped') or task.get('last_error')),
+                        needs_human=_followup_needs_attention(state),
+                    ) and not waiting_for_deploy
                     started = task.pop('turn_started_at', None)
                     # A host Stop can be followed by a second completion from the same board request.
-                    if not repeated_completion and not (task.get('provider') == 'antigravity' and task.get('status') == 'completed'
+                    if not repeated_completion and not (completed and not values.get('error')
+                            and task.get('provider') == 'antigravity' and task.get('status') == 'completed'
                             and task.get('completed_at')
                             and (state.get('submitted_at') or 0) <= task['completed_at']):
-                        task.update(updated_at=now, completed_at=now, last_activity_at=now, last_event='browser_followup')
+                        task.update(updated_at=now, completed_at=now, last_event='browser_followup')
+                        if not silent_watch:
+                            task['last_activity_at'] = now
                     task.update(observed_by_board=True, status_pending=False, status='completed')
-                    if not repeated_completion or waiting_for_deploy or waiting_for_watch:
-                        task['app_unread'] = completed and not waiting_for_deploy and not waiting_for_watch
+                    if silent_watch:
+                        _restore_background_activity(task, self.read_markers.get(session_id, 0))
+                    elif not repeated_completion or waiting_for_deploy:
+                        task['app_unread'] = not waiting_for_deploy and (
+                            completed or bool(values.get('error') and not values.get('stopped'))
+                        )
+                    if not repeated_completion:
+                        task['last_turn_trigger_kind'] = turn_kind
+                    if not repeated_completion:
+                        _clear_background_activity(task)
                     expired_archive = _clear_expired_archive_locked(self, session_id, task)
                     if isinstance(started, (int, float)):
                         task['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
@@ -1820,6 +2038,13 @@ class Board(ThreadingHTTPServer):
                         dispatch_queued_next = True
             confirmation_stage = state.get('confirmation_stage')
             outbox_req_id = state.get('client_request_id')
+            try:
+                if values.get('status') in {'completed', 'failed'} or values.get('stopped'):
+                    cli_restart_resume.clear_inflight_cli_turn(self, session_id, request_id=outbox_req_id)
+                elif cli_request_id and values.get('turn_id'):
+                    cli_restart_resume.update_inflight_cli_turn_id(self, session_id, cli_request_id, values['turn_id'])
+            except (OSError, sqlite3.Error):
+                _LOG.exception('Unable to update CLI restart checkpoint')
             outbox_status = state.get('status')
             outbox_stopped = bool(state.get('stopped'))
             outbox_error = state.get('error')
@@ -1906,7 +2131,6 @@ class Board(ThreadingHTTPServer):
         if values.get('status') in {'completed', 'failed'} and not preserve_task_status:
             if not is_deploy_report:
                 wake_worktree_waiters(self)
-            from tatai.core import team_orchestrator
             if not (waiting_for_deploy or waiting_for_watch or repeated_completion) and not team_orchestrator.is_team_run_active(session_id):
                 _notify_feishu(self)
 
@@ -1930,6 +2154,12 @@ class Board(ThreadingHTTPServer):
                 self.models = models
                 self.models_updated_at = time.time()
             return self.models.copy()
+
+    def available_codex_channels(self):
+        try:
+            return app_server_bridge.codex_configured_channels()
+        except Exception:
+            return {'profiles': [], 'providers': []}
 
     def available_usage_limits(self):
         """Read the Codex account's quota windows, cached to avoid frequent CLI calls."""
@@ -2366,6 +2596,23 @@ class Board(ThreadingHTTPServer):
                 self._scheduler = ScheduleEngine(self)
             return self._scheduler
 
+    def start_capability_sync(self):
+        from tatai.core.capability_sync import board_capability_sync, models
+
+        with self._capability_sync_lock:
+            if models.load_config()['enabled']:
+                board_capability_sync(self).start()
+            else:
+                self.stop_capability_sync()
+
+    def stop_capability_sync(self):
+        lock = getattr(self, '_capability_sync_lock', None)
+        if lock is not None:
+            with lock:
+                service = getattr(self, 'capability_sync', None)
+                if service is not None:
+                    service.stop()
+
     def start_scheduler(self):
         with self._scheduler_lock:
             self.scheduler_engine().start()
@@ -2463,9 +2710,82 @@ class Board(ThreadingHTTPServer):
         if service is not None:
             service.notify_question_answered(session_id)
 
+    def has_configured_peers(self):
+        from tatai.remote.peer_hub import PeerStore
+
+        with self._peer_hub_lock:
+            if self._peer_hub is not None and self._peer_hub_dir == paths.DATA_DIR:
+                return bool(self._peer_hub.list_peers())
+            try:
+                return bool(PeerStore(paths.DATA_DIR).load())
+            except RemoteStorageError:
+                return False
+
+    def _refresh_local_viewers_locked(self):
+        now = time.monotonic()
+        for viewer_id, (_, _, expires) in tuple(self._local_viewers.items()):
+            if expires is not None and expires <= now:
+                self._local_viewers.pop(viewer_id)
+        expires = min((end for _, _, end in self._local_viewers.values() if end is not None), default=None)
+        if expires != self._viewer_timer_at:
+            if self._viewer_timer is not None:
+                self._viewer_timer.cancel()
+                self._viewer_timer = None
+            self._viewer_timer_at = expires
+            if expires is not None:
+                timer = threading.Timer(max(0.0, expires - now), self._expire_local_viewers)
+                timer.daemon = True
+                self._viewer_timer = timer
+                timer.start()
+        count = sum(visible for visible, _, _ in self._local_viewers.values())
+        active = bool(count)
+        if active != self._local_viewer_active:
+            self._local_viewer_active = active
+            if active and (self._peer_hub is not None or self.has_configured_peers()):
+                self.peer_hub().set_viewer_active(True)
+            elif not active and self._peer_hub is not None:
+                self._peer_hub.set_viewer_active(False)
+        return count
+
+    def _expire_local_viewers(self):
+        with self._peer_hub_lock:
+            if self._viewer_timer is threading.current_thread():
+                self._viewer_timer = None
+                self._viewer_timer_at = None
+                self._refresh_local_viewers_locked()
+
+    def register_local_viewer_stream(self, viewer_id, visible=True):
+        stream = object()
+        with self._peer_hub_lock:
+            self._local_viewers[viewer_id] = (visible, stream, None)
+            self._refresh_local_viewers_locked()
+        return stream
+
+    def unregister_local_viewer_stream(self, viewer_id, stream=None):
+        with self._peer_hub_lock:
+            current = self._local_viewers.get(viewer_id)
+            if current is not None and (stream is None or current[1] is stream):
+                del self._local_viewers[viewer_id]
+            self._refresh_local_viewers_locked()
+
+    def update_local_viewer(self, viewer_id, visible, closing=False):
+        with self._peer_hub_lock:
+            _, stream, _ = self._local_viewers.get(viewer_id, (False, None, None))
+            if closing or (not visible and stream is None):
+                self._local_viewers.pop(viewer_id, None)
+            else:
+                expires = time.monotonic() + VIEWER_HEARTBEAT_TTL if stream is None else None
+                self._local_viewers[viewer_id] = (visible, stream, expires)
+            return self._refresh_local_viewers_locked()
+
+    def local_viewer_count(self):
+        with self._peer_hub_lock:
+            return self._refresh_local_viewers_locked()
+
     def set_peer_hub_options(self, **options):
         """Non-persisted runtime overrides for PeerHub (used by tests for loopback relay / TLS CA)."""
-        allowed = {'allow_insecure_loopback', 'ssl_context'}
+        allowed = {'allow_insecure_loopback', 'ssl_context', 'viewer_mirror_grace',
+                   'viewer_disconnect_grace', 'on_demand_idle', 'mirror_baseline_ttl'}
         unknown = set(options) - allowed
         if unknown:
             raise ValueError('unknown peer_hub options: %s' % ', '.join(sorted(unknown)))
@@ -2478,6 +2798,21 @@ class Board(ThreadingHTTPServer):
             if 'ssl_context' in options:
                 hub.ssl_context = options['ssl_context']
 
+    def notify_peer_change(self, snapshot):
+        with self.events:
+            self.peer_event_seq += 1
+            peer_id = snapshot['id']
+            self.peer_event_snapshots.pop(peer_id, None)
+            self.peer_event_snapshots[peer_id] = (self.peer_event_seq, snapshot)
+            # Retain recent removals for open streams while bounding churn.
+            if len(self.peer_event_snapshots) > 64:
+                oldest_removed = next(
+                    (key for key, (_, peer) in self.peer_event_snapshots.items() if peer.get('state') == 'removed'),
+                    next(iter(self.peer_event_snapshots)),
+                )
+                del self.peer_event_snapshots[oldest_removed]
+            self.events.notify_all()
+
     def peer_hub(self):
         with self._peer_hub_lock:
             data_dir = paths.DATA_DIR
@@ -2488,11 +2823,14 @@ class Board(ThreadingHTTPServer):
                         old.stop()
                     except Exception:
                         pass
+                with self.events:
+                    self.peer_event_snapshots.clear()
                 from tatai.remote.peer_hub import PeerHub
                 self._peer_hub = PeerHub(
                     data_dir,
-                    allow_insecure_loopback=bool(self._peer_hub_options.get('allow_insecure_loopback', False)),
-                    ssl_context=self._peer_hub_options.get('ssl_context'),
+                    on_peer_change=self.notify_peer_change,
+                    auto_activate=self._local_viewer_active,
+                    **self._peer_hub_options,
                 )
                 self._peer_hub_dir = data_dir
             return self._peer_hub
@@ -2501,6 +2839,12 @@ class Board(ThreadingHTTPServer):
         with self._peer_hub_lock:
             hub = self._peer_hub
             self._peer_hub = None
+            self._local_viewers.clear()
+            self._local_viewer_active = False
+            if self._viewer_timer is not None:
+                self._viewer_timer.cancel()
+                self._viewer_timer = None
+                self._viewer_timer_at = None
         if hub is not None:
             hub.stop()
 
@@ -2523,6 +2867,10 @@ class Board(ThreadingHTTPServer):
             self.stop_scheduler()
         except Exception:
             _LOG.exception('Unable to stop the schedule engine')
+        try:
+            self.stop_capability_sync()
+        except Exception:
+            _LOG.exception('Unable to stop Capability Sync')
         with self.lock:
             stop_resume = getattr(self, '_team_native_resume_stop', None)
             if stop_resume is not None:
@@ -2557,6 +2905,7 @@ class Board(ThreadingHTTPServer):
                 dispatch_lock.release()
             else:
                 _LOG.warning('Timed out waiting for the Worktree queue to stop')
+        self.stop_todo_sink()
         try:
             self.stop_async_persistence()
         except Exception:
@@ -2567,6 +2916,43 @@ class Board(ThreadingHTTPServer):
         except Exception:
             pass
         super().server_close()
+
+
+def reconcile_active_watch_unread(board):
+    """Restore completed replies hidden by the former watch unread suppression."""
+    from tatai.core import teams
+    from tatai.web.handlers import worktree
+
+    active_watch_armed = schedule_store.active_watch_armed_times()
+    if not active_watch_armed:
+        return
+    team_summaries = teams.all_team_summaries()
+    deploy_records = worktree.deployment_records(board)
+    deploy_waiting_sids = {
+        sid for sid in active_watch_armed if sid in deploy_records
+        and worktree.handoff_completion_suppressed(board, sid, record=deploy_records[sid])
+    }
+
+    changed = False
+    with board.lock:
+        for sid, armed_at in active_watch_armed.items():
+            task = board.sessions.get(sid)
+            if (not task or task.get('status') != 'completed' or task.get('app_unread')
+                    or task.get('last_event') in {'turn_aborted', 'board_stopped', 'stopped_by_board'}
+                    or sid in deploy_waiting_sids
+                    or task.get('handoff_report_pending') or task.get('worktree_deploy_running')):
+                continue
+            last_activity = task.get('last_activity_at') or task.get('updated_at') or 0
+            team_pub = (team_summaries.get(sid) or {}).get('public')
+            if (worktree.is_background_turn_trigger(task.get('last_turn_trigger_kind'))
+                    or worktree.is_background_turn_trigger((team_pub or {}).get('last_turn_trigger_kind'))):
+                continue
+            if (last_activity > board.read_markers.get(sid, 0)
+                    and worktree.watch_handoff_suppressed(task, watch_armed_at=armed_at, team=team_pub)):
+                task['app_unread'] = True
+                changed = True
+    if changed:
+        persist_observed(board)
 
 
 def _settle_worktree_deploy_report(board, sid, followup, *, completed):
@@ -2594,6 +2980,79 @@ def _notify_feishu(board):
     fn = getattr(board, 'notify_feishu_activity', None)
     if callable(fn):
         fn()
+
+
+def _save_observed_turn_sources(board, directory, rows):
+    """Persist Board-owned turn metadata alongside observed rows without changing their schema."""
+    from tatai.web.handlers.worktree import BACKGROUND_SILENT_HANDOFF_TRIGGERS
+
+    saved = vars(board).setdefault('_saved_turn_sources', {})
+    for row in rows:
+        kind, sid = row.get('last_turn_trigger_kind'), row.get('session_id')
+        if (not isinstance(kind, str) or kind not in BACKGROUND_SILENT_HANDOFF_TRIGGERS | {'human'}
+                or not isinstance(sid, str) or not SESSION_ID_RE.fullmatch(f'{sid}.jsonl')):
+            continue
+        active = row.get('_active_background_turn_kind') == kind and row.get('status') == 'running'
+        source = {'kind': kind, 'prompt_at': row.get('prompt_at'), 'active': active}
+        if active:
+            source.update(activity_at=row.get('_bg_prev_activity_at'), app_unread=bool(row.get('_bg_prev_app_unread')))
+        if saved.get(sid) == source:
+            continue
+
+        def update(prefs):
+            previous = prefs.get('turn_source') or {}
+            if (previous.get('prompt_at') or 0) > (source['prompt_at'] or 0):
+                return prefs
+            return {**prefs, 'turn_source': source}
+
+        saved[sid] = storage.update_session_prefs(directory, _TURN_SOURCE_PREFS, sid, update)['turn_source']
+
+
+def _single_model_turn_kind(board, sid, followup, task=None):
+    """Resolve one dispatch, never an arbitrary earlier trigger on the same session."""
+    from tatai.core import turn_triggers
+    from tatai.web.handlers import worktree
+
+    kind = followup.get('system_trigger_kind') or (task or {}).get('_active_background_turn_kind')
+    if worktree.is_background_turn_trigger(kind):
+        return kind
+    request_id = followup.get('client_request_id')
+    if request_id:
+        triggers = turn_triggers.load_session_triggers(sid, [request_id], data_dir=getattr(board, 'data_dir', None))
+        trigger = triggers.get(request_id)
+        if worktree.is_background_turn_trigger(trigger):
+            return trigger['kind']
+    if worktree.is_background_turn_trigger(request_id=request_id, followup=followup):
+        return 'post_deploy_continue' if (request_id or '').startswith('worktree_post_deploy_') else 'schedule'
+    return 'human'
+
+
+def _clear_background_activity(task):
+    for key in _BACKGROUND_ACTIVITY_FIELDS:
+        task.pop(key, None)
+
+
+def _followup_needs_attention(state):
+    return bool(state.get('confirmation_pending') or state.get('awaiting_question')
+                or state.get('status') in {'needs_approval', 'awaiting_question'})
+
+
+def _start_single_model_activity(task, kind):
+    task['last_turn_trigger_kind'] = kind
+    if kind == 'human':
+        _clear_background_activity(task)
+        return
+    task['_active_background_turn_kind'] = kind
+    task.setdefault('_bg_prev_activity_at', task.get('last_activity_at') or task.get('updated_at') or 0)
+    task.setdefault('_bg_prev_app_unread', bool(task.get('app_unread')))
+    task['last_activity_at'] = task['_bg_prev_activity_at']
+
+
+def _restore_background_activity(task, seen_at):
+    if '_bg_prev_activity_at' in task:
+        activity_at = task['_bg_prev_activity_at']
+        task['last_activity_at'] = activity_at
+        task['app_unread'] = bool(task.get('_bg_prev_app_unread') and (activity_at or 0) > seen_at)
 
 
 def _read_activity(task):

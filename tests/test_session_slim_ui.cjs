@@ -114,7 +114,7 @@ function fixture({abort = true} = {}) {
     isCurrentComputerEpoch: epoch => epoch === ctx.epoch, isShareGuest: () => ctx.guest,
     Tatai: {toast: {show: (...args) => errors.push(args)}},
     fetchBoardJson: async path => {
-      assert.equal(path, '/api/sessions');
+      assert.match(path, /^\/api\/sessions(?:\?|$)/);
       latestList = lists.shift() || latestList;
       return {sessions: structuredClone(latestList)};
     },
@@ -402,20 +402,22 @@ test('late responses after changing selections or computers are discarded, even 
   assert.equal(ctx.tasks[0].team.roles[0].prompt, undefined);
 });
 
-test('acceptance and disable mutations replace the cached details immediately', async () => {
+test('goal changes update the selected session immediately and disabling the team refreshes its cache', async () => {
   const {ctx, requests, root, list, nextList} = fixture();
   await list(teamTask());
   ctx.select('team-1');
   requests.shift().resolve(detail());
   await turn();
 
-  const newItem = {item_key: 'b', text: '新增的验收项', status: 'pending'};
-  const action = ctx.submitTeamAcceptance(ctx.tasks[0], {}, {action: 'acceptance_add', text: newItem.text});
+  const newItem = {item_key: 'b', kind: 'north_star', text: '新增的总目标', status: 'pending'};
+  const action = ctx.submitTeamAcceptance(ctx.tasks[0], {}, {action: 'add', kind: newItem.kind, text: newItem.text});
   const acceptancePost = requests.shift();
-  assert.equal(JSON.parse(acceptancePost.options.body).action, 'acceptance_add');
-  acceptancePost.resolve(reply({ok: true, team: {...full, acceptance_items: [...full.acceptance_items, newItem]}}));
+  assert.equal(acceptancePost.path, '/api/sessions/team-1/goals');
+  assert.deepEqual(JSON.parse(acceptancePost.options.body), {action: 'add', kind: 'north_star', text: newItem.text});
+  const goalLedger = {epoch: 1, ledger_version: 2, items: [newItem]};
+  acceptancePost.resolve(reply({ok: true, team: full, goal_ledger: goalLedger}));
   await action;
-  assert.deepEqual(ctx.tasks[0].team.acceptance_items.at(-1), newItem);
+  assert.deepEqual(ctx.tasks[0].goal_ledger, goalLedger);
 
   await ctx.openSessionTeamModal('team-1');
   const disabling = find(root, item => item.textContent === '退出多 Agent 模式').click();

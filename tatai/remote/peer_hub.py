@@ -2,7 +2,7 @@
 
 Allows a local Tower dashboard (served on 127.0.0.1 with DirectTransport only) to bind
 other Tower computers via their custom slug + 6-digit access PIN (SPAKE2) and maintain
-warm end-to-end encrypted sessions (DeviceHandshake + SecureSession) in the background,
+viewer-scoped end-to-end encrypted sessions (DeviceHandshake + SecureSession) in the background,
 proxying HTTP and SSE streams transparently under ``/api/peers/<agent_id>/api/...``.
 """
 
@@ -10,16 +10,18 @@ import asyncio
 from collections import OrderedDict
 import concurrent.futures
 import errno
+import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import random
+import re
 import socket
 import stat
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 import zlib
 
 from . import envelope
@@ -61,7 +63,12 @@ PEERS_FILE_VERSION = 1
 MAX_BOUND_PEERS = 16
 HANDSHAKE_TIMEOUT = 15.0
 OPEN_TIMEOUT = 12.0
-SUMMARY_PROBE_INTERVAL = 60.0
+MIRROR_FALLBACK_INTERVAL = 60.0
+MIRROR_DEBOUNCE = 0.35
+MIRROR_MAX_AGE = 120.0
+MIRROR_REV_HISTORY = 32
+SESSION_REV_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+ACTIVE_SESSIONS_PATH = "/api/sessions?include_archived=0"
 ETAG_CACHE_ENTRIES = 32
 ETAG_CACHE_BYTES = 2 * 1024 * 1024
 IDLE_PING_SECONDS = 25.0
@@ -237,7 +244,7 @@ class PeerStore:
 
 
 class _StreamState:
-    __slots__ = ('stream_id', 'sse_queue', 'response_future', 'status', 'headers', 'body', 'inflater', 'done')
+    __slots__ = ('stream_id', 'sse_queue', 'response_future', 'status', 'headers', 'body', 'inflater', 'done', 'mirror_events')
 
     def __init__(self, stream_id, *, sse_queue=None, response_future=None):
         self.stream_id = stream_id
@@ -248,12 +255,123 @@ class _StreamState:
         self.body = bytearray()
         self.inflater = None
         self.done = False
+        self.mirror_events = False
+
+
+def _mirror_query(path):
+    parsed = urlsplit(path)
+    if parsed.path != '/api/sessions':
+        return None
+    if not parsed.query:
+        return 'bare', None
+    params = parse_qs(parsed.query, keep_blank_values=True)
+    if (params.keys() - {'include_archived', 'since_rev'}
+            or params.get('include_archived') not in (['0'], ['false'], ['no'])):
+        return None
+    revisions = params.get('since_rev', [None])
+    if len(revisions) != 1 or (revisions[0] is not None and not SESSION_REV_RE.fullmatch(revisions[0])):
+        return None
+    return 'active', revisions[0]
+
+
+def _sessions_json(doc):
+    return json.dumps(doc, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+
+
+def _encoded_mirror(doc):
+    body = _sessions_json(doc)
+    return body, '"' + hashlib.sha256(body).hexdigest()[:24] + '"'
+
+
+def _session_hash(row):
+    return hashlib.sha256(_sessions_json(row)).digest()
+
+
+def _session_metrics(row):
+    if row.get('board_archived'):
+        return (0, 0, 0, 0, 0)
+    from tatai.web.handlers import worktree
+
+    team = row.get('team') or {}
+    needs_ruling = (team.get('enabled') and team.get('status') != 'running'
+                    and (team.get('final_gate_state') or {}).get('status') == 'fuse_warning')
+    needs_input = row.get('needs_input') or team.get('checkpoint')
+    pending = bool(needs_ruling or row.get('needs_approval') or int(row.get('pending_approvals') or 0) > 0
+                   or row.get('awaiting') == 'question' or (row.get('status') == 'running' and needs_input))
+    running = not pending and bool(row.get('status') in ('running', 'launching') or row.get('is_draft_creating')
+                                   or worktree.session_background_executing(row))
+    unread = bool(row.get('unread'))
+    return (1, running, unread, pending, bool(unread or pending or row.get('awaiting') or needs_input))
+
+
+def _indexed_rows(values):
+    if not isinstance(values, list):
+        raise ValueError('invalid session rows')
+    rows = {}
+    for row in values:
+        sid = row.get('session_id') if isinstance(row, dict) else None
+        if not isinstance(sid, str) or not sid or sid in rows:
+            raise ValueError('invalid session identity')
+        rows[sid] = row
+    return rows
+
+
+def _normalize_mirror(doc, prior, *, bare):
+    if not isinstance(doc, dict):
+        raise ValueError('invalid session snapshot')
+    meta = {key: value for key, value in doc.items()
+            if key not in {'sessions', 'delta', 'base_rev', 'upserted', 'removed', 'order'}}
+    rev = meta.get('sessions_rev')
+    if not isinstance(rev, str) or not SESSION_REV_RE.fullmatch(rev):
+        rev = None
+        meta.pop('sessions_rev', None)
+    if doc.get('delta') is True:
+        if not prior or not rev or not prior['remote_rev'] or doc.get('base_rev') != prior['remote_rev']:
+            raise ValueError('invalid session delta base')
+        upserted = _indexed_rows(doc.get('upserted'))
+        removed = doc.get('removed')
+        if not isinstance(removed, list) or not all(isinstance(sid, str) for sid in removed):
+            raise ValueError('invalid session removals')
+        if any(row.get('board_archived') for row in upserted.values()):
+            raise ValueError('archived session in active delta')
+        rows, hashes = prior['rows_by_id'].copy(), prior['hashes'].copy()
+        metrics = prior['metrics']
+        for sid in set(removed) | upserted.keys():
+            old = rows.pop(sid, None)
+            hashes.pop(sid, None)
+            if old is not None:
+                metrics = tuple(total - value for total, value in zip(metrics, _session_metrics(old)))
+        for sid, row in upserted.items():
+            rows[sid] = row
+            hashes[sid] = _session_hash(row)
+            metrics = tuple(total + value for total, value in zip(metrics, _session_metrics(row)))
+        order = doc.get('order', prior['order'])
+        if (not isinstance(order, (list, tuple)) or len(order) != len(rows)
+                or not all(isinstance(sid, str) for sid in order) or set(order) != rows.keys()):
+            raise ValueError('invalid session ordering')
+        meta = {**prior['meta'], **meta}
+    else:
+        all_rows = _indexed_rows(doc.get('sessions'))
+        rows = {sid: row for sid, row in all_rows.items() if not row.get('board_archived')}
+        order = tuple(rows)
+        hashes = {sid: _session_hash(row) for sid, row in rows.items()}
+        metrics = tuple(map(sum, zip(*map(_session_metrics, rows.values())))) if rows else (0,) * 5
+        if bare or meta.get('include_archived') is True or len(rows) < len(all_rows):
+            meta.setdefault('archived_count', len(all_rows) - len(rows))
+    meta['include_archived'] = False
+    return {
+        'rows_by_id': rows, 'order': tuple(order), 'hashes': hashes, 'meta': meta,
+        'remote_rev': rev, 'metrics': metrics, 'full_response': None,
+        'bare_response': _encoded_mirror(doc) if bare or doc.get('include_archived') is True else None,
+    }
 
 
 class _PeerWorker:
     """Maintains one persistent E2EE SecureSession to a remote Tower computer."""
 
-    def __init__(self, record, *, allow_insecure_loopback=False, ssl_context=None, on_change=None):
+    def __init__(self, record, *, allow_insecure_loopback=False, ssl_context=None, on_change=None,
+                 viewer_mirror_grace=15.0, viewer_disconnect_grace=60.0, on_demand_idle=30.0,
+                 mirror_baseline_ttl=1800.0):
         self.record = dict(record)
         self.agent_id_str = str(record['agent_id'])
         self.agent_id = b64url_decode(self.agent_id_str, ID_SIZE)
@@ -279,12 +397,43 @@ class _PeerWorker:
         self._loop = None
         self._task = None
         self._stop = False
+        self._retiring = False
+        self._viewer_active = False
+        self._viewer_connection = False
+        self._mirror_enabled = False
+        self._mirror_task = None
+        self._mirror_timer = None
+        self._disconnect_timer = None
+        self._demand_timer = None
+        self._baseline_timer = None
+        self._baseline_idle_since = None
+        self._demand_count = 0
+        self.on_demand_until = 0.0
+        self._viewer_mirror_grace = viewer_mirror_grace
+        self._viewer_disconnect_grace = viewer_disconnect_grace
+        self._on_demand_idle = on_demand_idle
+        self._mirror_baseline_ttl = mirror_baseline_ttl
+        self._legacy_query = False
+        self._delta_supported = True
+        self._rev_history = OrderedDict()
+        self._writes_finished = asyncio.Event()
+        self._writes_finished.set()
         self._nudge_event = None
         self._ws = None
         self._session = None
         self._streams = {}
         self._etag_cache = OrderedDict()
         self._etag_cache_bytes = 0
+        self._sessions_mirror = None
+        self._mirror_sse_live = False
+        self._mirror_rev = 0
+        self._mirror_token = None
+        self._mirror_event_buffer = b''
+        self._mirror_generation = 0
+        self._mirror_fetch = None
+        self._mirror_wake = asyncio.Event()
+        self._mirror_writes = 0
+        self._mirror_write_epoch = 0
         self._connected_event = None
         self._window_event = None
 
@@ -304,6 +453,10 @@ class _PeerWorker:
                 'pairedAt': self.paired_at,
                 'connectedAt': self.connected_at,
                 'lastSyncAt': self.last_sync_at,
+                'mirrorRev': self._mirror_rev,
+                'mirrorSyncedAt': self._sessions_mirror['synced_at'] if self._sessions_mirror else None,
+                'mirrorLive': self._mirror_sse_live,
+                'eventToken': self._mirror_token.decode('utf-8', 'replace') if self._mirror_token else None,
                 'totalCount': self.metrics['total'],
                 'runningCount': self.metrics['running'],
                 'unreadCount': self.metrics['unread'],
@@ -333,27 +486,128 @@ class _PeerWorker:
             self.reason = reason
             if state == 'connected':
                 self.connected_at = time.time()
-        if changed and self._on_change:
+        if changed:
+            self._notify_change()
+
+    def _notify_change(self):
+        if self._on_change:
             try:
-                self._on_change(self.agent_id_str)
+                self._on_change(self)
             except Exception:
                 pass
 
-    def start(self, loop):
-        self._loop = loop
-        self._stop = False
-        self._nudge_event = asyncio.Event()
-        self._connected_event = asyncio.Event()
-        self._window_event = asyncio.Event()
-        self._task = loop.create_task(self._run_loop())
+    def _start_connection(self):
+        if self._stop or self._task is not None:
+            return
+        self._loop = asyncio.get_running_loop()
+        if self._connected_event is None:
+            self._nudge_event = asyncio.Event()
+            self._connected_event = asyncio.Event()
+            self._window_event = asyncio.Event()
+        self._task = self._loop.create_task(self._run_loop())
+        self._task.add_done_callback(self._connection_finished)
+
+    def _wants_connection(self):
+        return (self._viewer_connection or self._demand_count > 0
+                or time.monotonic() < self.on_demand_until)
+
+    def _connection_finished(self, task):
+        self._task = None
+        self._retiring = False
+        if not self._stop:
+            self._set_state('idle')
+            if self._wants_connection():
+                self._start_connection()
+
+    def _retire_if_idle(self):
+        if not self._wants_connection() and self._task is not None and not self._retiring:
+            self._retiring = True
+            self._task.cancel()
+
+    def _touch_demand(self):
+        if self._stop:
+            raise PeerError('远程电脑连接已关闭', status=503, code='peer_closed')
+        self.on_demand_until = time.monotonic() + self._on_demand_idle
+        if self._demand_timer is not None:
+            self._demand_timer.cancel()
+        self._demand_timer = asyncio.get_running_loop().call_later(self._on_demand_idle, self._expire_demand)
+        self._start_connection()
+
+    def _expire_demand(self):
+        remaining = self.on_demand_until - time.monotonic()
+        if remaining > 0:
+            self._demand_timer = self._loop.call_later(remaining, self._expire_demand)
+        else:
+            self._demand_timer = None
+            self._retire_if_idle()
+
+    def _begin_demand(self):
+        self._touch_demand()
+        self._demand_count += 1
+
+    def _end_demand(self):
+        self._demand_count -= 1
+        if not self._stop:
+            self._touch_demand()
+
+    def reconnect(self):
+        if not self._stop:
+            self._touch_demand()
+            self.nudge()
+
+    def set_viewer_active(self, active):
+        if self._stop or active == self._viewer_active:
+            return
+        self._viewer_active = active
+        for timer in (self._mirror_timer, self._disconnect_timer):
+            if timer is not None:
+                timer.cancel()
+        if active:
+            self._viewer_connection = self._mirror_enabled = True
+            self._start_connection()
+            self._sync_mirror_task()
+        else:
+            loop = asyncio.get_running_loop()
+            self._mirror_timer = loop.call_later(self._viewer_mirror_grace, self._pause_mirror)
+            self._disconnect_timer = loop.call_later(self._viewer_disconnect_grace, self._end_viewer_connection)
+
+    def _end_viewer_connection(self):
+        self._viewer_connection = False
+        self._retire_if_idle()
+
+    def _pause_mirror(self):
+        self._mirror_enabled = False
+        self._cancel_mirror_tasks()
+
+    def _cancel_mirror_tasks(self):
+        self._set_mirror_live(False)
+        self._invalidate_mirror()
+        for task in (self._mirror_task, self._mirror_fetch):
+            if task is not None and not task.done() and not getattr(task, 'cancelling', lambda: 0)():
+                task.cancel()
+        self._mirror_fetch = None
+        if not self._stop and self._sessions_mirror is not None and self._baseline_idle_since is None:
+            self._baseline_idle_since = time.monotonic()
+            self._baseline_timer = self._loop.call_later(self._mirror_baseline_ttl, self._expire_mirror_baseline)
+
+    def _sync_mirror_task(self):
+        if (not self._stop and self._mirror_enabled and self._mirror_task is None
+                and self._session is not None and self._session.is_open
+                and self._connected_event.is_set() and not self._retiring):
+            self._mirror_task = asyncio.create_task(self._mirror_loop(self._session))
+            self._mirror_task.add_done_callback(self._mirror_finished)
+
+    def _mirror_finished(self, task):
+        self._mirror_task = None
+        self._sync_mirror_task()
 
     def stop(self):
         self._stop = True
-        if self._nudge_event is not None:
-            self._nudge_event.set()
-        if self._ws is not None:
-            asyncio.create_task(self._close_ws_quiet(self._ws))
-        if self._task is not None and not self._task.done():
+        for timer in (self._mirror_timer, self._disconnect_timer, self._demand_timer, self._baseline_timer):
+            if timer is not None:
+                timer.cancel()
+        self._pause_mirror()
+        if self._task is not None and not self._retiring:
             self._task.cancel()
         self._fail_all_streams(PeerError('已断开远程电脑连接', status=503, code='peer_closed'))
 
@@ -500,8 +754,7 @@ class _PeerWorker:
             self._connected_event.set()
             await self._flush_session()
 
-            # Immediately kick a background metrics probe so switcher badges populate right away.
-            asyncio.create_task(self._probe_summary_quiet())
+            self._sync_mirror_task()
 
             tick_task = asyncio.create_task(self._tick_loop(ws, session))
             try:
@@ -529,7 +782,11 @@ class _PeerWorker:
                         if should_stop:
                             return close_reason, connected_ok
             finally:
+                self._connected_event.clear()
                 tick_task.cancel()
+                tasks = [tick_task, self._mirror_task, self._mirror_fetch]
+                self._cancel_mirror_tasks()
+                await asyncio.gather(*(task for task in tasks if task is not None), return_exceptions=True)
         except ConnectionClosed as exc:
             code = _close_code_to_error(exc.code)
             if code == ErrorCode.AGENT_OFFLINE:
@@ -569,7 +826,6 @@ class _PeerWorker:
             raise RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'unexpected envelope during handshake')
 
     async def _tick_loop(self, ws, session):
-        last_probe = time.monotonic()
         try:
             while not self._stop and session.is_open:
                 await asyncio.sleep(2.0)
@@ -580,9 +836,6 @@ class _PeerWorker:
                     if isinstance(ev, SessionClosed):
                         await self._close_ws_quiet(ws)
                         return
-                if now - last_probe >= SUMMARY_PROBE_INTERVAL:
-                    last_probe = now
-                    asyncio.create_task(self._probe_summary_quiet())
         except asyncio.CancelledError:
             return
         except Exception:
@@ -623,6 +876,8 @@ class _PeerWorker:
                     continue
                 if st.sse_queue is not None:
                     if ev.data:
+                        if st.mirror_events and st.status == 200:
+                            self._consume_mirror_events(ev.data)
                         try:
                             st.sse_queue.put_nowait(('data', ev.data))
                         except asyncio.QueueFull:
@@ -643,6 +898,8 @@ class _PeerWorker:
             elif isinstance(ev, StreamCancelled):
                 st = self._streams.pop(ev.stream_id, None)
                 if st is not None and not st.done:
+                    if st.mirror_events:
+                        self._set_mirror_live(False)
                     st.done = True
                     err = PeerError('远程请求被中断', status=502, code='stream_cancelled')
                     if st.response_future is not None and not st.response_future.done():
@@ -673,6 +930,8 @@ class _PeerWorker:
         if st.done:
             return
         st.done = True
+        if st.mirror_events:
+            self._set_mirror_live(False)
         if st.response_future is not None and not st.response_future.done():
             st.response_future.set_result((st.status or 502, st.headers, bytes(st.body)))
         if st.sse_queue is not None:
@@ -682,7 +941,7 @@ class _PeerWorker:
                 pass
 
     async def _ensure_connected(self, timeout=8.0):
-        if self._session is not None and self._session.is_open:
+        if self._connected_event.is_set() and self._session is not None and self._session.is_open:
             return self._session
         if self.state == 'revoked':
             raise PeerError('该电脑的免密授权已被移除，请重新输入 6 位密码绑定', status=401, code='peer_revoked')
@@ -697,8 +956,288 @@ class _PeerWorker:
             raise PeerError('远程电脑未连接', status=503, code='peer_offline')
         return self._session
 
+    def _invalidate_mirror(self):
+        self._mirror_generation += 1
+        if self._sessions_mirror is not None:
+            self._sessions_mirror['dirty'] = True
+
+    def _set_mirror_live(self, live):
+        with self._lock:
+            if live == self._mirror_sse_live:
+                return
+            self._mirror_sse_live = live
+        self._notify_change()
+
+    async def _mirror_loop(self, session):
+        self._invalidate_mirror()
+        self._mirror_wake.set()
+        refresh = asyncio.create_task(self._refresh_mirror_loop(session))
+        try:
+            await self._subscribe_mirror_events(session)
+        finally:
+            refresh.cancel()
+            await asyncio.gather(refresh, return_exceptions=True)
+            self._mirror_wake.clear()
+
+    async def _subscribe_mirror_events(self, session):
+        retry = 1.0
+        while session.is_open:
+            stream_id = None
+            opened_at = time.monotonic()
+            with self._lock:
+                self._mirror_token = None
+            self._mirror_event_buffer = b''
+            try:
+                stream_id, queue = await self.open_sse('/api/events', mirror_events=True)
+                kind, payload = await asyncio.wait_for(queue.get(), timeout=12.0)
+                if kind == 'head' and payload[0] == 200:
+                    while True:
+                        kind, _ = await asyncio.wait_for(queue.get(), timeout=45.0)
+                        if kind != 'data':
+                            break
+            except Exception as exc:
+                LOG.debug('peer %s mirror event stream interrupted: %s', self.agent_id_str[:8], exc)
+            finally:
+                self._set_mirror_live(False)
+                if stream_id is not None:
+                    await self.cancel_stream(stream_id)
+            with self._lock:
+                received_token = self._mirror_token is not None
+            if received_token and time.monotonic() - opened_at >= 15.0:
+                retry = 1.0
+            await asyncio.sleep(retry)
+            retry = min(60.0, retry * 2)
+
+    def _consume_mirror_events(self, chunk):
+        pending = (self._mirror_event_buffer + chunk).replace(b'\r\n', b'\n')
+        while b'\n\n' in pending:
+            frame, pending = pending.split(b'\n\n', 1)
+            lines = frame.split(b'\n')
+            if any(line.startswith(b'event:') and line[6:].strip() != b'message' for line in lines):
+                continue
+            token = next((line[5:].strip() for line in lines if line.startswith(b'data:')), None)
+            with self._lock:
+                if not token or token == self._mirror_token:
+                    continue
+                self._mirror_token = token
+                self._mirror_sse_live = True
+                self._invalidate_mirror()
+            self._mirror_wake.set()
+            self._notify_change()
+        if len(pending) > 64 * 1024:
+            # A malformed frame can hide missed changes. Wait for a fresh token.
+            with self._lock:
+                self._mirror_token = None
+                self._invalidate_mirror()
+            self._set_mirror_live(False)
+            pending = b''
+        self._mirror_event_buffer = pending
+
+    async def _refresh_mirror_loop(self, session):
+        first = True
+        while self._mirror_enabled and session.is_open:
+            try:
+                await asyncio.wait_for(self._mirror_wake.wait(), timeout=MIRROR_FALLBACK_INTERVAL)
+            except asyncio.TimeoutError:
+                if self._mirror_sse_live and self._sessions_mirror and not self._sessions_mirror['dirty']:
+                    continue
+            if not first:
+                await asyncio.sleep(MIRROR_DEBOUNCE)
+            first = False
+            self._mirror_wake.clear()
+            if self._mirror_writes:
+                continue
+            if (self._mirror_sse_live and self._sessions_mirror and not self._sessions_mirror['dirty']):
+                continue
+            try:
+                await self._get_mirror(session, 12.0, force=not self._mirror_sse_live)
+            except Exception as exc:
+                LOG.debug('peer %s mirror refresh failed: %s', self.agent_id_str[:8], exc)
+
+    async def _get_mirror(self, session, timeout, *, force=False):
+        # Readers and the background subscriber share one refresh. A write
+        # arriving during the fetch supersedes it for every waiting reader.
+        while self._mirror_enabled and self._session is session and session.is_open:
+            await self._writes_finished.wait()
+            mirror = self._sessions_mirror
+            if (not force and mirror and not mirror['dirty']
+                    and time.monotonic() - mirror['synced_monotonic'] < MIRROR_MAX_AGE):
+                return mirror
+            task = self._mirror_fetch
+            if task is None or task.done():
+                task = asyncio.create_task(self._fetch_mirror(
+                    session, timeout, self._mirror_generation, self._mirror_write_epoch,
+                ))
+                self._mirror_fetch = task
+            try:
+                fetched_epoch = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not task.cancelled() or getattr(asyncio.current_task(), 'cancelling', lambda: 0)():
+                    raise
+                if not self._mirror_enabled or not self._connected_event.is_set():
+                    return None
+                continue
+            if fetched_epoch == self._mirror_write_epoch and not self._mirror_writes:
+                return self._sessions_mirror
+        return None
+
+    def _expire_mirror_baseline(self):
+        self._baseline_timer = None
+        self._baseline_idle_since = None
+        with self._lock:
+            self._sessions_mirror = None
+            self._rev_history.clear()
+
+    async def _fetch_mirror(self, session, timeout, generation, write_epoch):
+        prior = self._sessions_mirror
+        old_rev = prior['remote_rev'] if prior else None
+        if (prior and self._baseline_idle_since is not None
+                and time.monotonic() - self._baseline_idle_since >= self._mirror_baseline_ttl):
+            prior = old_rev = None
+        path = '/api/sessions' if self._legacy_query else ACTIVE_SESSIONS_PATH
+        if old_rev and self._delta_supported and not self._legacy_query:
+            path += '&since_rev=' + old_rev
+
+        async def fetch(target, *, conditional=True):
+            headers = [('accept', 'application/json')]
+            if conditional and prior and prior['remote_path'] == target and prior['remote_etag']:
+                headers.append(('if-none-match', prior['remote_etag']))
+            return await self._request_http(session, 'GET', target, headers, b'', timeout, cache_response=False)
+
+        status, headers, body = await fetch(path)
+        if status == 400 and not self._legacy_query:
+            self._legacy_query = True
+            path = '/api/sessions'
+            status, headers, body = await fetch(path)
+        if status == 200:
+            try:
+                mirror = _normalize_mirror(json.loads(body), prior, bare=self._legacy_query)
+            except (TypeError, ValueError, OverflowError):
+                if '&since_rev=' not in path:
+                    raise PeerError('远程会话快照无效', status=502, code='invalid_sessions') from None
+                path = ACTIVE_SESSIONS_PATH
+                status, headers, body = await fetch(path, conditional=False)
+                try:
+                    mirror = _normalize_mirror(json.loads(body), None, bare=False) if status == 200 else None
+                except (TypeError, ValueError, OverflowError):
+                    raise PeerError('远程会话快照无效', status=502, code='invalid_sessions') from None
+        elif status == 304 and prior and prior['remote_path'] == path and prior['remote_etag']:
+            if dict(headers).get('etag', prior['remote_etag']) != prior['remote_etag']:
+                raise PeerError('远程缓存校验响应无效', status=502, code='invalid_etag_response')
+            mirror = dict(prior)
+        else:
+            mirror = None
+        if mirror is None:
+            raise PeerError('远程会话列表刷新失败', status=status if status >= 400 else 502, code='mirror_refresh')
+        if (self._session is not session or not self._mirror_enabled
+                or write_epoch != self._mirror_write_epoch or self._mirror_writes):
+            return
+
+        self._delta_supported = bool(mirror['remote_rev']) and not self._legacy_query
+        now = time.monotonic()
+        changed = prior is None or any(mirror[key] != prior[key] for key in ('hashes', 'order', 'meta', 'bare_response'))
+        if not changed:
+            mirror['full_response'] = prior['full_response']
+        with self._lock:
+            if prior is None or not mirror['remote_rev']:
+                self._rev_history.clear()
+            if mirror['remote_rev']:
+                rev = mirror['remote_rev']
+                self._rev_history[rev] = (mirror['order'], mirror['hashes'])
+                self._rev_history.move_to_end(rev)
+                if len(self._rev_history) > MIRROR_REV_HISTORY:
+                    self._rev_history.popitem(last=False)
+            self.last_sync_at = time.time()
+            mirror.update(dirty=generation != self._mirror_generation,
+                          synced_at=self.last_sync_at, synced_monotonic=now,
+                          remote_etag=dict(headers).get('etag') or (prior['remote_etag'] if status == 304 else None),
+                          remote_path=path)
+            self._sessions_mirror = mirror
+            if changed:
+                self.metrics = dict(zip(('total', 'running', 'unread', 'pending', 'attention'), mirror['metrics']))
+                self._mirror_rev += 1
+        if self._baseline_timer is not None:
+            self._baseline_timer.cancel()
+            self._baseline_timer = None
+        self._baseline_idle_since = None
+        if changed:
+            self._notify_change()
+        return write_epoch
+
+    def _local_mirror_response(self, mirror, kind, client_rev, request_headers):
+        from tatai.web.handler import _etag_matches
+
+        response = None
+        if kind == 'bare':
+            response = mirror['bare_response']
+            if response is None and mirror['meta'].get('archived_count') != 0:
+                return None
+        base = self._rev_history.get(client_rev) if kind == 'active' else None
+        if base is not None:
+            base_order, base_hashes = base
+            order, hashes = mirror['order'], mirror['hashes']
+            same_rev = client_rev == mirror['remote_rev']
+            delta = dict(mirror['meta'], delta=True, base_rev=client_rev,
+                         removed=[] if same_rev else [sid for sid in base_order if sid not in hashes],
+                         upserted=[] if same_rev else [
+                             mirror['rows_by_id'][sid] for sid in order if hashes[sid] != base_hashes.get(sid)
+                         ])
+            if order != base_order:
+                delta['order'] = order
+            response = _encoded_mirror(delta)
+        if response is None:
+            if mirror['full_response'] is None:
+                mirror['full_response'] = _encoded_mirror(
+                    dict(mirror['meta'], sessions=[mirror['rows_by_id'][sid] for sid in mirror['order']])
+                )
+            response = mirror['full_response']
+        response, etag = response
+        headers = (('content-type', 'application/json; charset=utf-8'), ('cache-control', 'no-store'),
+                   ('etag', etag), ('x-tower-mirror', 'hit'))
+        request_tag = next((value for key, value in request_headers if key.lower() == 'if-none-match'), None)
+        if _etag_matches(request_tag, etag):
+            return 304, headers, b''
+        return 200, headers, response
+
     async def request_http(self, method, path_with_query, headers=(), body=b'', timeout=25.0):
-        session = await self._ensure_connected(timeout=min(8.0, timeout))
+        self._begin_demand()
+        writes = method not in ('GET', 'HEAD')
+        if writes:
+            self._mirror_writes += 1
+            self._mirror_write_epoch += 1
+            self._writes_finished.clear()
+            self._invalidate_mirror()
+        try:
+            session = await self._ensure_connected(timeout=min(8.0, timeout))
+            query = _mirror_query(path_with_query) if method == 'GET' and not body and self._viewer_active else None
+            if query is not None:
+                kind, client_rev = query
+                mirror = self._sessions_mirror
+                can_serve = (kind == 'active' or mirror is None or mirror['bare_response'] is not None
+                             or mirror['meta'].get('archived_count') == 0)
+                if can_serve:
+                    mirror = await asyncio.wait_for(
+                        self._get_mirror(session, timeout, force=not self._mirror_sse_live), timeout=timeout,
+                    )
+                    if mirror is not None and self._viewer_active:
+                        response = self._local_mirror_response(mirror, kind, client_rev, headers)
+                        if response is not None:
+                            return response
+            return await self._request_http(session, method, path_with_query, headers, body, timeout)
+        except asyncio.TimeoutError:
+            raise PeerError('远程电脑响应超时', status=504, code='peer_timeout') from None
+        finally:
+            if writes:
+                self._mirror_writes -= 1
+                self._mirror_write_epoch += 1
+                self._invalidate_mirror()
+                if not self._mirror_writes:
+                    self._writes_finished.set()
+                if self._mirror_enabled:
+                    self._mirror_wake.set()
+            self._end_demand()
+
+    async def _request_http(self, session, method, path_with_query, headers, body, timeout, *, cache_response=True):
         allowed = request_headers_for(session.version)
         clean_headers = [(k.lower(), str(v)) for k, v in headers if k.lower() in allowed]
         body_bytes = bytes(body or b'')
@@ -707,7 +1246,7 @@ class _PeerWorker:
             names = {k for k, _ in clean_headers}
             if 'accept-encoding' not in names:
                 clean_headers.append(('accept-encoding', 'gzip'))
-            if method == 'GET' and not body_bytes and 'if-none-match' not in names:
+            if cache_response and method == 'GET' and not body_bytes and 'if-none-match' not in names:
                 cache_key = (path_with_query, tuple(sorted(clean_headers)))
                 cached = self._etag_cache.get(cache_key)
                 if cached is not None:
@@ -759,18 +1298,18 @@ class _PeerWorker:
                     status, resp_headers, resp_body = 200, cached[1], cached[2]
                 elif self._session is session:
                     self._remember_response(cache_key, tag if status == 200 else None, resp_headers, resp_body)
-            if path_with_query == '/api/sessions' and status == 200:
-                self._ingest_sessions_metrics(resp_body)
-            if path_with_query == '/api/summary' and status == 200:
+            if path_with_query == '/api/summary' and status == 200 and self._sessions_mirror is None:
                 self._ingest_summary_metrics(resp_body)
             return status, resp_headers, resp_body
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
             self._streams.pop(stream_id, None)
             try:
                 session.cancel(stream_id)
                 await self._flush_session()
             except Exception:
                 pass
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise PeerError('远程电脑响应超时', status=504, code='peer_timeout') from None
 
     def _remember_response(self, key, tag, headers, body):
@@ -785,13 +1324,32 @@ class _PeerWorker:
             _, (_, _, evicted) = self._etag_cache.popitem(last=False)
             self._etag_cache_bytes -= len(evicted)
 
-    async def open_sse(self, path_with_query):
+    async def open_proxy_sse(self, path_with_query):
+        self._begin_demand()
+        try:
+            return await self.open_sse(path_with_query)
+        except BaseException:
+            self._end_demand()
+            raise
+
+    async def close_proxy_sse(self, stream_id):
+        try:
+            await self.cancel_stream(stream_id)
+        finally:
+            self._end_demand()
+
+    async def open_sse(self, path_with_query, *, mirror_events=False):
         session = await self._ensure_connected(timeout=8.0)
         stream_id = session.open_request('GET', path_with_query, (('accept', 'text/event-stream'),), 0)
         q = asyncio.Queue(maxsize=128)
         st = _StreamState(stream_id, sse_queue=q)
+        st.mirror_events = mirror_events
         self._streams[stream_id] = st
-        await self._flush_session()
+        try:
+            await self._flush_session()
+        except BaseException:
+            await self.cancel_stream(stream_id)
+            raise
         return stream_id, q
 
     async def cancel_stream(self, stream_id):
@@ -810,28 +1368,12 @@ class _PeerWorker:
             sessions = doc.get('sessions') if isinstance(doc, dict) else None
             if not isinstance(sessions, list):
                 return
-            active = [s for s in sessions if isinstance(s, dict) and not s.get('board_archived')]
-            def _is_pend(s):
-                return bool(
-                    s.get('needs_approval') or int(s.get('pending_approvals') or 0) > 0
-                    or s.get('awaiting') == 'question' or (s.get('status') == 'running' and s.get('needs_input'))
-                )
-            pending = sum(1 for s in active if _is_pend(s))
-            running = sum(1 for s in active if s.get('status') == 'running' and not _is_pend(s))
-            unread = sum(1 for s in active if s.get('unread'))
-            attention = sum(
-                1 for s in active
-                if s.get('unread') or s.get('needs_approval') or int(s.get('pending_approvals') or 0) > 0
-                or s.get('awaiting') or s.get('needs_input')
-            )
+            metrics = (0,) * 5
+            for row in sessions:
+                if isinstance(row, dict):
+                    metrics = tuple(total + value for total, value in zip(metrics, _session_metrics(row)))
             with self._lock:
-                self.metrics = {
-                    'total': len(active),
-                    'running': running,
-                    'unread': unread,
-                    'pending': pending,
-                    'attention': attention,
-                }
+                self.metrics = dict(zip(('total', 'running', 'unread', 'pending', 'attention'), metrics))
                 self.last_sync_at = time.time()
         except Exception:
             pass
@@ -865,7 +1407,9 @@ class _PeerWorker:
 class PeerHub:
     """Thread-safe manager owning all bound remote peer workers on one asyncio daemon thread."""
 
-    def __init__(self, data_dir, *, allow_insecure_loopback=False, ssl_context=None):
+    def __init__(self, data_dir, *, allow_insecure_loopback=False, ssl_context=None, on_peer_change=None,
+                 viewer_mirror_grace=15.0, viewer_disconnect_grace=60.0, on_demand_idle=30.0,
+                 mirror_baseline_ttl=1800.0, auto_activate=False):
         self.data_dir = Path(data_dir)
         self.store = PeerStore(self.data_dir)
         self.allow_insecure_loopback = allow_insecure_loopback
@@ -875,9 +1419,38 @@ class PeerHub:
         self._order = []
         self._loop = None
         self._thread = None
-        self._started = False
         self._stopped = False
+        self._viewer_active = False
+        self._worker_options = {
+            'viewer_mirror_grace': max(0.0, viewer_mirror_grace),
+            'viewer_disconnect_grace': max(0.0, viewer_mirror_grace, viewer_disconnect_grace),
+            'on_demand_idle': max(0.0, on_demand_idle),
+            'mirror_baseline_ttl': max(0.0, mirror_baseline_ttl),
+        }
+        self._on_peer_change = on_peer_change
         self._load_initial()
+        if auto_activate:
+            self.set_viewer_active(True)
+
+    def set_viewer_active(self, active):
+        with self._lock:
+            if self._stopped or self._viewer_active == active:
+                return
+            self._viewer_active = active
+            if active and self._workers and crypto_available() and websockets_available():
+                self._ensure_loop()
+            if self._loop is not None:
+                for worker in self._workers.values():
+                    self._loop.call_soon_threadsafe(worker.set_viewer_active, active)
+
+    def _new_worker(self, record):
+        return _PeerWorker(
+            record,
+            allow_insecure_loopback=self.allow_insecure_loopback,
+            ssl_context=self.ssl_context,
+            on_change=self._worker_changed,
+            **self._worker_options,
+        )
 
     def _load_initial(self):
         records = self.store.load()
@@ -887,17 +1460,24 @@ class PeerHub:
                 if not aid or aid in self._workers:
                     continue
                 try:
-                    worker = _PeerWorker(
-                        rec,
-                        allow_insecure_loopback=self.allow_insecure_loopback,
-                        ssl_context=self.ssl_context,
-                    )
+                    worker = self._new_worker(rec)
                 except Exception:
                     continue
                 self._workers[aid] = worker
                 self._order.append(aid)
-        if self._workers and crypto_available() and websockets_available():
-            self._ensure_loop()
+                self._worker_changed(worker)
+
+    def _worker_changed(self, worker):
+        with self._lock:
+            if not self._stopped and self._workers.get(worker.agent_id_str) is worker:
+                self._publish_change(worker.snapshot())
+
+    def _publish_change(self, snapshot):
+        if self._on_peer_change is not None:
+            try:
+                self._on_peer_change(snapshot)
+            except Exception:
+                LOG.exception('peer change callback failed')
 
     def _ensure_loop(self):
         with self._lock:
@@ -930,12 +1510,6 @@ class PeerHub:
             self._thread.start()
             ready.wait(timeout=5.0)
             self._loop = loop_holder.get('loop')
-            self._started = True
-            if self._loop is not None:
-                for aid in list(self._order):
-                    worker = self._workers.get(aid)
-                    if worker is not None and worker._task is None:
-                        self._loop.call_soon_threadsafe(worker.start, self._loop)
             return self._loop
 
     def _call_coro(self, coro, timeout=30.0):
@@ -1001,17 +1575,14 @@ class PeerHub:
             old = self._workers.get(aid)
             if old is not None and loop is not None:
                 loop.call_soon_threadsafe(old.stop)
-            worker = _PeerWorker(
-                record,
-                allow_insecure_loopback=self.allow_insecure_loopback,
-                ssl_context=self.ssl_context,
-            )
+            worker = self._new_worker(record)
             self._workers[aid] = worker
             if aid not in self._order:
                 self._order.append(aid)
             self._persist_locked()
-            if loop is not None:
-                loop.call_soon_threadsafe(worker.start, loop)
+            self._worker_changed(worker)
+            if loop is not None and self._viewer_active:
+                loop.call_soon_threadsafe(worker.set_viewer_active, True)
         return worker.snapshot()
 
     async def _unlock_over_relay(self, endpoint, slug, pin, device_name, *, local_agent_id=None):
@@ -1112,6 +1683,7 @@ class PeerHub:
                 raise PeerError('未找到该远程电脑', status=404, code='not_found')
             worker.update_record(alias=clean)
             self._persist_locked()
+            self._worker_changed(worker)
             return worker.snapshot()
 
     def remove_peer(self, agent_id):
@@ -1121,6 +1693,7 @@ class PeerHub:
                 raise PeerError('未找到该远程电脑', status=404, code='not_found')
             self._order = [x for x in self._order if x != agent_id]
             self._persist_locked()
+            self._publish_change({**worker.snapshot(), 'state': 'removed', 'reason': None, 'mirrorLive': False})
             loop = self._loop
         if loop is not None:
             loop.call_soon_threadsafe(worker.stop)
@@ -1133,7 +1706,7 @@ class PeerHub:
                 raise PeerError('未找到该远程电脑', status=404, code='not_found')
             loop = self._ensure_loop()
         if loop is not None:
-            loop.call_soon_threadsafe(worker.nudge)
+            loop.call_soon_threadsafe(worker.reconnect)
         return worker.snapshot()
 
     def proxy_http(self, agent_id, method, path_with_query, headers=(), body=b'', timeout=25.0):
@@ -1156,7 +1729,7 @@ class PeerHub:
         if loop is None:
             raise PeerError('多设备连接服务未就绪', status=503, code='hub_unavailable')
 
-        stream_id, queue = self._call_coro(worker.open_sse(path_with_query), timeout=12.0)
+        stream_id, queue = self._call_coro(worker.open_proxy_sse(path_with_query), timeout=12.0)
         deadline = time.monotonic() + max_seconds
         sent_head = False
         try:
@@ -1188,7 +1761,7 @@ class PeerHub:
                     return
         finally:
             try:
-                asyncio.run_coroutine_threadsafe(worker.cancel_stream(stream_id), loop)
+                asyncio.run_coroutine_threadsafe(worker.close_proxy_sse(stream_id), loop)
             except Exception:
                 pass
 

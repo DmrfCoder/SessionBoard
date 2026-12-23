@@ -1004,6 +1004,21 @@ function blockIntegratorImagePaste(event){
   if(!event.clipboardData.types.includes('text/plain'))event.preventDefault()
 }
 
+function renderLegacyApproval(task){
+  const hasUnifiedApprovals=typeof Tatai!=='undefined'&&!!Tatai.approvals?.hasPendingTickets?.(selected);
+  const attempt=currentApprovalAttempt();
+  const visible=followup?.status==='needs_approval'&&!hasUnifiedApprovals&&!attempt?.resolved;
+  $('approval').hidden=!visible;
+  $('approval-detail').textContent=followup?.approval?.detail||(providerName(task?.provider)+' 请求批准下一步操作');
+  $('approve').disabled=$('decline').disabled=!!attempt?.busy;
+  $('approve').textContent=attempt?.busy==='accept'?'提交中…':'批准一次';
+  $('decline').textContent=attempt?.busy==='decline'?'提交中…':'拒绝';
+  $('approval-error').hidden=!attempt?.error;
+  $('approval-error').textContent=attempt?.error||'';
+  $('approve').title='';
+  return visible||hasUnifiedApprovals
+}
+
 function renderIntegratorComposer(task){
   const info=task.integrator||{};
   const running=info.status==='deploying';
@@ -1014,7 +1029,7 @@ function renderIntegratorComposer(task){
   const submitting=composerSubmitBusy(task.session_id);
   const stopping=!!(stop?.busy||stop?.requested);
   for(const id of ['open-app','copy-screen','photo-picker','settings-panel','settings-toggle','permission-control',
-    'permission-panel','permission-readonly-note','confirmation-review','approval','queued-panel','quote-preview',
+    'permission-panel','permission-readonly-note','confirmation-review','queued-panel','quote-preview',
     'retry-turn-btn','carry-over-btn']){
     const element=$(id);
     if(element)element.hidden=true
@@ -1030,7 +1045,8 @@ function renderIntegratorComposer(task){
   const questionDismissed=hasQuestions&&typeof isQuestionDismissed==='function'&&isQuestionDismissed();
   const runLabel=info.active_batch?.kind==='troubleshoot'?'排查回合':'主干部署';
   const queueLabel=info.pending_kind==='troubleshoot'?'排查':'部署';
-  const activeHint=questionDismissed
+  const hasApprovals=renderLegacyApproval(task)||Number(task.pending_approvals)>0||task.needs_approval;
+  const activeHint=hasApprovals?'模型正在等待审批，请在上方审批卡中处理。':questionDismissed
     ?'已收起待回答问题卡片，可点击右侧重新展开作答。'
     :hasQuestions
       ?'模型正在等待回答，请在上方问题卡片中选择或填写。'
@@ -1108,16 +1124,7 @@ function renderComposer(task){
   const stopNotice=interruptNotice;
   $('confirmation-review').hidden=!confirmationPendingForComposer();
   $('confirmation-review-text').textContent='请先查看上方 '+providerName(task?.provider)+' 对需求的复述。确认后才会执行原任务。';
-  const hasUnifiedApprovals=typeof Tatai!=='undefined'&&!!Tatai.approvals?.hasPendingTickets?.(selected);
-  const attempt=currentApprovalAttempt();
-  $('approval').hidden=followup?.status!=='needs_approval'||hasUnifiedApprovals||!!attempt?.resolved;
-  $('approval-detail').textContent=followup?.approval?.detail||(providerName(task?.provider)+' 请求批准下一步操作');
-  $('approve').disabled=$('decline').disabled=!!attempt?.busy;
-  $('approve').textContent=attempt?.busy==='accept'?'提交中…':'批准一次';
-  $('decline').textContent=attempt?.busy==='decline'?'提交中…':'拒绝';
-  $('approval-error').hidden=!attempt?.error;
-  $('approval-error').textContent=attempt?.error||'';
-  $('approve').title='';
+  renderLegacyApproval(task);
   renderSettings(task);
   renderAntigravityTransportControl(agy&&!isTeam);
   if(isTeam){

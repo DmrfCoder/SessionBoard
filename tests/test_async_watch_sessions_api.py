@@ -22,7 +22,7 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
         self.addCleanup(context.__exit__, None, None, None)
         return result
 
-    def watch(self, **overrides):
+    def watch(self, *, now=None, **overrides):
         payload = {
             'name': '查询守望', 'job_kind': 'async_watch', 'target_kind': 'session_followup',
             'schedule_kind': 'once', 'delay_seconds': 120,
@@ -30,7 +30,7 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
             'watch_meta': {'summary': '等待查询', 'external_ids': ['query-1'], 'stage': 'query'},
             **overrides,
         }
-        return schedule_store.create_job({key: value for key, value in payload.items() if value is not None})
+        return schedule_store.create_job({key: value for key, value in payload.items() if value is not None}, now=now)
 
     def sessions(self, **options):
         status, headers, body = self.request(**options)
@@ -41,22 +41,51 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
         schedule_store.record_watch_check(job['job_id'], checked_at=time.time(), excerpt='就绪' * 200)
         other_sid = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff'
         self.server.sessions[other_sid] = dict(self.session, session_id=other_sid)
-        with patch.object(schedule_store, 'list_watches_by_session', wraps=schedule_store.list_watches_by_session) as batch:
+        with (
+            patch.object(schedule_store, 'list_watches_by_session', wraps=schedule_store.list_watches_by_session) as batch,
+            patch.object(schedule_store, 'active_watch_armed_times',
+                         side_effect=AssertionError('watch timestamps must come from the batch')),
+        ):
             _, _, rows = self.sessions()
         batch.assert_called_once_with(include_paused=True)
         by_sid = {row['session_id']: row for row in rows}
         self.assertNotIn('async_watches', by_sid[other_sid])
         watch = by_sid[SID]['async_watches'][0]
-        self.assertEqual(set(watch), set('job_id name status mode summary external_ids stage root_run_id check_count wakeup_count chain_wakeups max_wakeups interval_seconds next_run_at expires_at last_check_at last_check_excerpt paused_reason paused_by last_error consecutive_failures'.split()))
+        self.assertEqual(set(watch), set((
+            'job_id name status mode summary external_ids stage root_run_id check_count wakeup_count '
+            'chain_wakeups max_wakeups interval_seconds next_run_at expires_at chain_expires_at stalled_wakeups '
+            'can_extend default_extend_seconds last_check_at last_check_excerpt paused_reason paused_by last_error '
+            'consecutive_failures'
+        ).split()))
         self.assertEqual((watch['job_id'], watch['status'], watch['mode'], watch['check_count']),
                          (job['job_id'], 'active', 'relay', 1))
         self.assertEqual(watch['external_ids'], ['query-1'])
+        self.assertEqual((watch['chain_expires_at'], watch['max_wakeups'], watch['stalled_wakeups']),
+                         (job['created_at'] + 28800, 8, 0))
+        self.assertTrue(watch['can_extend'])
+        self.assertEqual(watch['default_extend_seconds'], 14400)
         self.assertEqual(len(watch['last_check_excerpt']), 240)
         schedule_store.pause_session_watches(SID, reason='用户追问', paused_by='user_followup')
         _, _, rows = self.sessions()
         paused = next(row for row in rows if row['session_id'] == SID)['async_watches'][0]
         self.assertEqual((paused['status'], paused['paused_reason'], paused['paused_by']),
                          ('paused', '用户追问', 'user_followup'))
+
+    def test_parked_watch_stays_visible_and_can_extend(self):
+        job = self.watch(ttl_seconds=60, chain_ttl_seconds=60)
+        schedule_store.consume_watch_wakeup(job['job_id'], now=job['expires_at'])
+        _, headers, rows = self.sessions()
+        parked, = rows[0]['async_watches']
+        self.assertEqual((parked['status'], parked['paused_by'], parked['next_run_at']),
+                         ('paused', 'limit_expired', None))
+        self.assertTrue(parked['can_extend'])
+        self.assertIsNone(parked['last_error'])
+        schedule_store.extend_watch(job['job_id'], now=job['expires_at'])
+        status, _, rows = self.sessions(tag=headers['ETag'])
+        self.assertEqual(status, 200)
+        active, = rows[0]['async_watches']
+        self.assertEqual((active['status'], active['paused_by'], active['max_wakeups']), ('active', None, 14))
+        self.assertEqual(active['chain_expires_at'], job['expires_at'] + 14400)
 
     def test_probe_error_fields_exposed_and_bounded(self):
         job = self.watch()
@@ -111,7 +140,7 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
         rows = routes._session_summary_rows(self.server, is_local=True, include_watches=True)
         self.assertEqual(rows[0]['async_watches'][0]['summary'], '等待查询')
 
-    def test_active_watch_mutes_rows_without_exposing_watch_details(self):
+    def test_active_watch_preserves_unread_without_exposing_watch_details(self):
         self.session['app_unread'] = True
         self.assertTrue(routes.serialize_session_by_id(self.server, SID)['unread'])
         self.watch()
@@ -121,12 +150,12 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
             routes.serialize_session_by_id(self.server, SID),
             guest[0],
         ):
-            self.assertFalse(row['unread'])
+            self.assertTrue(row['unread'])
             self.assertNotIn('async_watches', row)
         self.session['last_error'] = '查询需要处理'
         self.assertTrue(routes.serialize_session_by_id(self.server, SID)['unread'])
 
-    def test_summary_cache_tracks_watch_set_independently_of_session_revision(self):
+    def test_summary_cache_tracks_watch_timestamps_independently_of_session_revision(self):
         self.session['app_unread'] = True
         neighbor = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff'
         self.server.sessions = _TrackedSessionsMap({
@@ -143,25 +172,57 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
         updater = self.stack.enter_context(patch.object(summary.runtime_updater, 'board_runtime_updater'))
         updater.return_value.summary_block.return_value = {}
 
-        def attention():
+        def counts():
             view = summary.build_summary(self.server)
-            return view['unread_count'], view['attention_count']
+            return view['unread_count'], view['attention_count'], view['active_running_count'], view['running_count']
 
-        self.assertEqual(attention(), (1, 1))
+        self.assertEqual(counts(), (1, 1, 0, 0))
         self.assertIsNotNone(self.server._summary_row_cache)
-        job = self.watch()
+        now = time.time()
         with patch.object(summary, '_summary_row_contribution', wraps=summary._summary_row_contribution) as count:
-            self.assertEqual(attention(), (0, 0))
-        self.assertEqual([call.args[1]['session_id'] for call in count.call_args_list], [SID])
-        schedule_store.pause_job(job['job_id'])
-        self.assertEqual(attention(), (1, 1))
-        schedule_store.resume_job(job['job_id'])
-        self.assertEqual(attention(), (0, 0))
-        self.session['last_error'] = '查询需要处理'
-        self.assertEqual(attention(), (1, 1))
-        self.session.pop('last_error')
-        schedule_store.delete_job(job['job_id'])
-        self.assertEqual(attention(), (1, 1))
+            def check_change(expected, *, changed=True):
+                self.assertEqual(counts(), expected)
+                self.assertEqual([call.args[1]['session_id'] for call in count.call_args_list], [SID] if changed else [])
+                count.reset_mock()
+
+            job = self.watch(now=now, dedupe_key='query-1')
+            check_change((1, 1, 1, 0))
+            schedule_store.pause_job(job['job_id'])
+            check_change((1, 1, 0, 0))
+            schedule_store.resume_job(job['job_id'])
+            check_change((1, 1, 1, 0))
+
+            self.session.update(prompt_at=now + 10, last_activity_at=now + 15)
+            check_change((1, 1, 1, 0))
+            _, headers, rows = self.sessions()
+            watched = next(row for row in rows if row['session_id'] == SID)
+            self.assertTrue(watched['unread'])
+            self.assertEqual(watched['async_watches'][0]['status'], 'active')
+            _, _, guest = self.sessions(kind='share_guest', local=False)
+            guest_watch = next(row for row in guest if row['session_id'] == SID)
+            self.assertTrue(guest_watch['unread'])
+            self.assertNotIn('async_watches', guest_watch)
+
+            schedule_store.record_watch_check(job['job_id'], checked_at=now + 18)
+            check_change((1, 1, 1, 0), changed=False)
+            rearmed = self.watch(now=now + 20, dedupe_key='query-1')
+            self.assertEqual(rearmed['job_id'], job['job_id'])
+            check_change((1, 1, 1, 0))
+            status, _, rows = self.sessions(tag=headers['ETag'])
+            self.assertEqual(status, 200)
+            self.assertTrue(next(row for row in rows if row['session_id'] == SID)['unread'])
+
+            self.session.update(prompt_at=now + 30, last_activity_at=now + 35)
+            check_change((1, 1, 1, 0))
+            schedule_store.delete_job(job['job_id'])
+            check_change((1, 1, 0, 0))
+            self.watch(now=now + 25)
+            check_change((1, 1, 1, 0))
+
+        self.server.read_markers = {SID: now + 35}
+        self.assertEqual(counts(), (0, 0, 1, 0))
+        _, _, rows = self.sessions()
+        self.assertFalse(next(row for row in rows if row['session_id'] == SID)['unread'])
 
     def test_predicate_serializer_and_summary_watching_count(self):
         self.watch(target_kind='script_check', schedule_kind='interval', delay_seconds=None,

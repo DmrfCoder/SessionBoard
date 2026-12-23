@@ -87,6 +87,13 @@
     })
   }
 
+  $('mark-read-task')?.addEventListener('click',()=>{
+    const task=tasks.find(x=>x.session_id===selected);
+    if(!task?.unread||(typeof isShareGuest==='function'&&isShareGuest()))return;
+    if(runningRecentFinished.has(task.session_id))dismissRunningRecentFinished(task.session_id);
+    else markRead(task.session_id)
+  });
+
   const pinTaskBtn=$('pin-task');
   if(pinTaskBtn){
     pinTaskBtn.addEventListener('click',()=>{
@@ -95,6 +102,12 @@
       setPinned(task.session_id,!task.pinned)
     })
   }
+
+  $('auto-deploy-toggle')?.addEventListener('click',()=>{
+    const task=tasks.find(x=>x.session_id===selected);
+    if(!supportsAutoDeployToggle(task))return;
+    setWorktreeAutoDeploy(task.session_id,task.worktree.auto_deploy_after_merge===false)
+  });
 
   const chatSearchToggle=$('chat-search-toggle');
   const chatSearchInput=$('chat-search-input');

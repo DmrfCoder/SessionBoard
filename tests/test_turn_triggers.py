@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import followup_outbox
 import session_hosts
 from tatai import paths
-from tatai.core import dispatch, schedule_store, team_orchestrator, teams, transcripts, turn_triggers as triggers
+from tatai.core import dispatch, goal_ledger, schedule_store, team_orchestrator, teams, transcripts, turn_triggers as triggers
 from tatai.core.prompts import clean_automatic_title, presented_prompt
 from tatai.core.turn_metrics import attach_turn_metrics
 from tatai.storage import db
@@ -44,6 +44,22 @@ class TurnTriggerTests(unittest.TestCase):
 
     def project(self, *messages):
         return triggers.project_system_trigger_messages(None, 'session-a', list(messages), data_dir=self.data)
+
+    def test_async_watch_trigger_uses_only_saved_controller_state(self):
+        context = {'team_controller_role_id': 'untrusted', 'team_escalated_to_coordinator': True}
+        args = {'prompt': '继续原任务', 'context': context}
+        legacy = triggers.build_async_watch_trigger({}, {}, **args)
+        self.assertNotIn('team_controller_role_id', legacy)
+        self.assertNotIn('team_escalated_to_coordinator', legacy)
+        self.assertEqual(
+            triggers.build_async_watch_trigger({'watch_meta': {'team_controller_role_id': ' '}}, {}, **args),
+            legacy,
+        )
+        for role, escalated in (('2-2', False), ('3-1', True)):
+            with self.subTest(role=role):
+                state = {'team_controller_role_id': role, 'team_escalated_to_coordinator': escalated}
+                trigger = triggers.build_async_watch_trigger({'watch_meta': state}, {}, **args)
+                self.assertEqual(trigger, {**legacy, **state})
 
     def test_trigger_lookup_errors_preserve_transcript_and_legacy_projection(self):
         manual = {'role': 'user', 'request_id': 'manual-existing', 'text': '真实追问'}
@@ -415,8 +431,6 @@ class TriggerTranscriptIntegrationTests(unittest.TestCase):
             patch.object(orch, '_run_dynamic_flow', return_value='completed') as run,
             patch.object(orch, '_notify_completed_turn_archive'),
             patch.object(orch, '_dispatch_next_team_followup'),
-            patch.object(orch, '_classify_post_stop_turn') as classify_post_stop,
-            patch.object(teams, 'extract_user_acceptance_items') as extract,
         ):
             orch.start_team_turn(self.board, self.sid, prompt=prompt, request_id=rid, system_trigger=trigger)
             state = teams.get_team_session(self.sid)['state']
@@ -430,27 +444,31 @@ class TriggerTranscriptIntegrationTests(unittest.TestCase):
             self.assertEqual(self.board.followups[self.sid]['original_prompt'], human_goal)
             self.assertTrue(self.task['app_unread'])
             self.assertFalse(followup_outbox.has_request(self.sid, rid))
-            extract.assert_not_called()
-            classify_post_stop.assert_not_called()
+            self.assertEqual(goal_ledger.get_session_ledger(self.sid)['last_raw_seq'], 0)
             self.assertTrue(state['manual_stop_active'])
+            self.assertIsNone(state['post_stop_turn'])
             result = transcripts.read_transcript(self.board, self.sid)
             self.assertEqual(result['messages'][-1], triggers.make_system_trigger_message(
                 trigger, timestamp=result['messages'][-1]['timestamp'], request_id=rid,
             ))
             thread.call_args.kwargs['target']()
-        self.assertEqual(run.call_args.args[4], prompt)
+        dispatch_prompt = run.call_args.args[4]
+        self.assertTrue(dispatch_prompt.startswith(prompt + '\n\n'))
+        self.assertIn('用户主视图只直接看到本轮最终回复', dispatch_prompt)
 
-    def test_scheduled_team_launch_seeds_a_clean_goal_and_only_parses_its_acceptance_items(self):
+    def test_scheduled_team_launch_seeds_a_clean_goal_without_recording_human_input(self):
         self.enable_team()
         clean = '统计观测数据并逐项核对'
         trigger = triggers.build_schedule_trigger({'name': '观测日报'}, {}, prompt=clean, is_new_session=True)
         orch = team_orchestrator
         self.addCleanup(orch._active_runs.pop, self.sid, None)
         self.addCleanup(orch._active_stop_events.pop, self.sid, None)
-        with patch.object(orch.threading, 'Thread'), patch.object(teams, 'extract_user_acceptance_items', return_value=[]) as extract:
+        with patch.object(orch.threading, 'Thread'):
             orch.start_team_turn(self.board, self.sid, prompt=clean + '\n\n' + SCHEDULE_MARKER, system_trigger=trigger)
         self.assertEqual(teams.get_team_session(self.sid)['state']['last_user_prompt'], clean)
-        extract.assert_called_once_with(clean)
+        ledger = goal_ledger.get_session_ledger(self.sid)
+        self.assertEqual(ledger['last_raw_seq'], 0)
+        self.assertEqual(ledger['items'], [])
 
     def test_structured_workflow_retains_durable_receipt_without_an_optimistic_message(self):
         self.enable_team()

@@ -27,7 +27,7 @@ from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.runner_identity import validate_hook_runner_claims
-from tatai.core.prompts import with_reply_style, append_referenced_sessions_prompt, clean_automatic_title, image_prompt
+from tatai.core.prompts import with_reply_style, with_visual_guidance, append_referenced_sessions_prompt, clean_automatic_title, image_prompt
 from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
 from tatai.core.uploads import adopt_draft_images, draft_images
 from tatai.core.workspace import chat_folder
@@ -39,6 +39,7 @@ from tatai.web.handlers.worktree import (
     WorktreeLaunch, WorktreeRequestError, check_worktree_deploy_guard, main_readonly_prompt,
     observe_main_deploy_hook, worktree_deploy_prompt,
 )
+from tatai.web.handlers.sessions import extract_launch_topic_patch, set_session_topic
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS
 
 
@@ -60,6 +61,7 @@ class CodexHandlers:
             mode = payload.get('worktree_mode', 'direct')
             if mode not in ('direct', 'worktree', 'wait_main', 'auto'):
                 raise ValueError('worktree_mode')
+            extract_launch_topic_patch(payload)
         except PermissionError:
             self.send_json(403, {'error': 'origin'})
             return
@@ -78,6 +80,7 @@ class CodexHandlers:
         readonly_request = bool(launch and payload.get('worktree_mode') == 'readonly_main')
         folder_root = None
         try:
+            topic_patch = extract_launch_topic_patch(payload)
             host = payload.get('host')
             launch_options = {'launch': launch} if launch else {}
             if host == 'claude':
@@ -237,9 +240,10 @@ class CodexHandlers:
             paths = adopt_draft_images(images, session_id)
             question = append_referenced_sessions_prompt(image_prompt(prompt, paths), context_block)
             if question:
+                question = with_visual_guidance(question, host='codex', model=model)
                 question = with_reply_style(question)
             if question and launch:
-                question = worktree_deploy_prompt(question, launch.record)
+                question = worktree_deploy_prompt(question, launch.record, board=self.server)
             if readonly and question:
                 question = main_readonly_prompt(question)
             session_row = {
@@ -266,6 +270,11 @@ class CodexHandlers:
                 session_row['effort'] = effort
             with self.server.lock:
                 self.server.sessions[session_id] = session_row
+            if topic_patch:
+                try:
+                    set_session_topic(self.server, session_id, topic_patch, require_existing=False)
+                except (OSError, ValueError):
+                    pass
             try:
                 self.server.save_created_threads()
             except OSError:
@@ -299,7 +308,7 @@ class CodexHandlers:
             event = self.read_plugin_json()
             if event.get('provider') != 'trae':
                 validate_hook_runner_claims(self.server, 'codex', event)
-            output = board_hook_dispatch.dispatch(event)
+            output = board_hook_dispatch.dispatch(event, board=self.server)
             if event['hook_event_name'] == 'PreToolUse' and event.get('provider') != 'trae':
                 import cli_continuations
                 sid = event['session_id']
@@ -373,10 +382,6 @@ class CodexHandlers:
         key = hashlib.sha256(json.dumps({k: payload.get(k) for k in ('session_id', 'turn_id', 'hook_event_name', 'prompt', 'last_assistant_message')}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         now = time.time()
         dispatch_pending = False
-        watch_active = False
-        if payload.get('provider') == 'trae' and name == 'Stop':
-            from tatai.core import schedule_store
-            watch_active = schedule_store.session_has_active_watch(sid)
         with self.server.lock:
             seen = getattr(self.server, 'plugin_hook_seen', {})
             self.server.plugin_hook_seen = {k: t for (k, t) in seen.items() if now - t < 15}
@@ -391,7 +396,10 @@ class CodexHandlers:
                     current = {'session_id': sid, 'title': title, 'created_at': now}
                     self.server.sessions[sid] = current
                 cwd = payload.get('cwd')
-                current.update(provider='trae', native_session_id=payload['native_session_id'], cwd=cwd, project_name=Path(cwd).name if cwd else '本地任务', app_unread=name == 'Stop' and not watch_active, origin='app', endpoint='trae')
+                current.update(provider='trae', native_session_id=payload['native_session_id'], cwd=cwd,
+                               project_name=Path(cwd).name if cwd else '本地任务', origin='app', endpoint='trae')
+                if name != 'Stop':
+                    current['app_unread'] = False
             if name == 'UserPromptSubmit':
                 if current is None:
                     prompt_title = clean_automatic_title(payload.get('prompt'))
@@ -415,6 +423,8 @@ class CodexHandlers:
                 if payload.get('turn_id'):
                     current.update(observed_by_board=True, status_pending=False, status='running', turn_id=payload.get('turn_id'), updated_at=now, last_activity_at=now, last_event=name)
             elif name != 'PreToolUse' and current and (not current.get('turn_id') or not payload.get('turn_id') or current['turn_id'] == payload['turn_id']):
+                if name == 'Stop' and payload.get('provider') == 'trae':
+                    current['app_unread'] = True
                 current.update(observed_by_board=True, status_pending=False, status='completed', updated_at=now, last_activity_at=now, last_event=name)
                 dispatch_pending = sid in pending_cli_followups(self.server)
         persist_observed(self.server)

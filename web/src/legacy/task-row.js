@@ -146,7 +146,7 @@ function activeSubagentsOf(task){
 
 function runningStaleSeconds(task,nowMs=Date.now(),extraLastMs=0){
   if(!task||task.status!=='running')return 0;
-  if(task.needs_approval||Number(task.pending_approvals)>0||task.awaiting||task.needs_input||task.status_pending)return 0;
+  if(task.needs_approval||Number(task.pending_approvals)>0||task.awaiting||task.pending_questions?.length||task.needs_input||task.status_pending)return 0;
   let subMaxSec=Number(task.subagent_activity_at||0)||0;
   for(const s of activeSubagentsOf(task)){
     if(s.updated_at>subMaxSec)subMaxSec=s.updated_at
@@ -167,15 +167,24 @@ function runningStaleSeconds(task,nowMs=Date.now(),extraLastMs=0){
   return elapsedSec>=STALE_RUNNING_SECONDS?elapsedSec:0
 }
 
+function integratorPendingLabel(task){
+  const labels=[];
+  if(task?.needs_approval||Number(task?.pending_approvals)>0)labels.push(uiText('status.needsApproval','待审批'));
+  if(task?.awaiting==='question'||Boolean(task?.pending_questions?.length))labels.push(uiText('status.awaitingQuestion','待回答'));
+  if(!labels.length&&task?.status==='running'&&task?.needs_input)labels.push(uiText('status.waitingInput','等待你处理'));
+  return labels.join(' · ')
+}
+
 // Running: a spinner. Done: a check, green while unread, grey once read.
 function taskStatusLabel(task,detail=false){
   if(task?.is_repo_integrator===true){
     const base=worktreeIntegratorSubtitle(worktreeIntegratorInfo(task));
-    return task.awaiting==='question'||task.pending_questions?.length?base+' · 待回答':base
+    const pending=integratorPendingLabel(task);
+    return pending?base+' · '+pending:base
   }
   if(task?.is_draft_creating||task?.status==='launching')return '创建中…';
   if(task?.needs_approval)return uiText('status.needsApproval','待审批');
-  if(task?.awaiting==='question')return uiText('status.awaitingQuestion','待回答');
+  if(task?.awaiting==='question'||task?.pending_questions?.length)return uiText('status.awaitingQuestion','待回答');
   if(task?.team?.status==='paused_checkpoint'){
     if(task.team.checkpoint?.kind==='service_restart')return '重启恢复中';
     return '待确认阶段';
@@ -207,10 +216,14 @@ function taskRowError(task){
   return task.last_error;
 }
 
+function hasUnreadDot(task){
+  return Boolean(task?.unread&&!task.unread_viewed)
+}
+
 function statusIcon(task){
   const icon=document.createElement('i');
-  const needsAction=!!(teamGateNeedsRuling(task)||task.needs_approval||Number(task.pending_approvals)>0||task.awaiting||(task.status==='running'&&task.needs_input));
-  const state=needsAction?'approval':task.status_pending?'pending':task.status==='running'||task.status==='launching'||task.is_draft_creating?'running':task.unread?'done-unread':'done';
+  const needsAction=!!(teamGateNeedsRuling(task)||task.needs_approval||Number(task.pending_approvals)>0||task.awaiting||Boolean(task.pending_questions?.length)||(task.status==='running'&&task.needs_input));
+  const state=needsAction?'approval':task.status_pending?'pending':task.status==='running'||task.status==='launching'||task.is_draft_creating?'running':hasUnreadDot(task)?'done-unread':'done';
   icon.className='status-icon '+state;
   icon.setAttribute('aria-hidden','true');
   if(state.startsWith('done'))icon.innerHTML='<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M4.6 8.3l2.2 2.2 4.6-4.8" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -276,10 +289,12 @@ function taskRow(task,searchHit,searchQuery){
   const staleSec=creating?0:runningStaleSeconds(task,Date.now(),latestServerMessageMs(task));
   const isStalled=staleSec>=STALE_RUNNING_SECONDS;
   const pendingApprovals=Number(task.pending_approvals||0);
-  const needsAction=!!(teamGateNeedsRuling(task)||task.needs_approval||pendingApprovals>0||task.awaiting||(task.status==='running'&&task.needs_input));
+  const needsAction=!!(teamGateNeedsRuling(task)||task.needs_approval||pendingApprovals>0||task.awaiting||Boolean(task.pending_questions?.length)||(task.status==='running'&&task.needs_input));
   const a=document.createElement('a');
-  a.className='task'+(active?' selected':'')+(task.unread?' unread':'')+(task.board_archived?' archived':'');
-  a.href=boardPath(creating?'/':'/?task='+encodeURIComponent(task.session_id));
+  a.className='task'+(active?' selected':'')+(hasUnreadDot(task)?' unread':'')+(task.board_archived?' archived':'');
+  a.href=creating
+    ?(typeof boardListUrl==='function'?boardListUrl():boardPath('/'))
+    :(typeof boardTaskUrl==='function'?boardTaskUrl(task.session_id):boardPath('/?task='+encodeURIComponent(task.session_id)));
   a.setAttribute('aria-current',active?'true':'false');
   const top=document.createElement('div');
   top.className='task-top';
@@ -293,7 +308,7 @@ function taskRow(task,searchHit,searchQuery){
     ind.className='spin-dot'+(isStalled?' stalled':'');
     ind.setAttribute('aria-hidden','true');
     top.append(ind)
-  }else if(task.unread){
+  }else if(hasUnreadDot(task)){
     const ind=document.createElement('span');
     ind.className='unread-dot';
     ind.setAttribute('aria-hidden','true');
@@ -322,7 +337,7 @@ function taskRow(task,searchHit,searchQuery){
   bottom.className='task-bottom';
   if(task.is_repo_integrator===true){
     const subtitle=document.createElement('span');
-    subtitle.className='task-integrator-subtitle';
+    subtitle.className='task-integrator-subtitle'+(needsAction?' is-pending':'');
     subtitle.textContent=taskStatusLabel(task);
     subtitle.title=subtitle.textContent;
     bottom.append(subtitle);

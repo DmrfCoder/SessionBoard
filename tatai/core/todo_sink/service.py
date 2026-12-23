@@ -1,0 +1,448 @@
+"""Accept lifecycle notifications and deliver the resulting durable Todo events."""
+
+from collections import Counter
+from math import isfinite
+import queue
+import sqlite3
+import threading
+import time
+
+from tatai import paths
+from tatai.storage.db import db_exists
+
+from .client import COUNTERS, OUTCOMES, post_tower_events
+from .config import MAX_HTTP_TIMEOUT_SECONDS, load_ingest_token, load_sink_config
+from .evaluator import (
+    _explicit_sources, _record_batches, close_fields, evaluate_session_todo, extract_session_context,
+    find_superseded_blocked_sessions, list_recent_unarchived_sessions, resolve_session_root,
+)
+from .schema import (
+    build_close_event, build_sanitized_excluded_close_event, build_upsert_event,
+    canonical_key_for, compute_event_fingerprint,
+)
+from .store import TodoSinkStore
+
+_CONFIG_CHECK_SECONDS = 30.0
+_NATURAL_REASONS = (None, 'updated', 'completed', 'natural_stop')
+
+
+class TodoSinkService:
+    def __init__(self, board, *, data_dir=None, config_path=None, env=None, model_classifier=None,
+                 post_fn=None, backoff_base=2.0, backoff_cap=300.0, http_timeout=4.5):
+        self.board = board
+        self.store = TodoSinkStore(paths.DATA_DIR if data_dir is None else data_dir)
+        self._config_path = config_path
+        self._env = env
+        self._model_classifier = model_classifier
+        self._post = post_tower_events if post_fn is None else post_fn
+        self._backoff_base = max(0.1, backoff_base)
+        self._backoff_cap = max(self._backoff_base, backoff_cap)
+        self._http_timeout = min(MAX_HTTP_TIMEOUT_SECONDS, max(0.1, http_timeout))
+        self._queue = queue.SimpleQueue()
+        self._retry_command = None
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._worker = None
+        self._unsubscribers = []
+        self._lifecycle = threading.Lock()
+        self._submit_lock = threading.Lock()
+        self._operations = threading.RLock()
+        self._enabled = self._load_config().enabled
+
+    def _load_config(self):
+        return load_sink_config(self._config_path, env=self._env, default_port=paths.PORT)
+
+    def start(self):
+        with self._lifecycle:
+            if self._worker is not None and self._worker.is_alive():
+                return
+            self._stop.clear()
+            for owner, method, callback in (
+                (self.board, 'add_session_observer', self._on_session),
+                (getattr(self.board, 'approvals', None), 'subscribe', self._on_approval),
+            ):
+                subscribe = getattr(owner, method, None)
+                if callable(subscribe):
+                    unsubscribe = subscribe(callback)
+                    if callable(unsubscribe):
+                        self._unsubscribers.append(unsubscribe)
+            self._worker = threading.Thread(target=self._run, name='todo-sink-worker', daemon=True)
+            self._worker.start()
+
+    def stop(self):
+        with self._lifecycle:
+            with self._submit_lock:
+                self._stop.set()
+            for unsubscribe in self._unsubscribers:
+                unsubscribe()
+            self._unsubscribers.clear()
+            worker = self._worker
+            self._wake.set()
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=2.0)
+        elif worker is None and not self._queue.empty():
+            # The synchronous driver can be used without starting a worker.
+            self.process_pending_events()
+
+    def _on_session(self, sid, kind):
+        if kind == 'removed':
+            self.notify_session_deleted(sid)
+        else:
+            self.notify_session_changed(sid, reason=kind)
+
+    def _on_approval(self, event):
+        ticket = event.get('ticket') or {}
+        sid = ticket.get('session_id')
+        if ticket.get('state') in ('approved', 'denied'):
+            self.notify_user_replied(sid)
+        else:
+            self.notify_session_changed(sid, reason='approval_changed')
+
+    def _submit(self, kind, sid, occurred_at=None, **detail):
+        if not isinstance(sid, str) or not sid:
+            return
+        with self._submit_lock:
+            if self._enabled and not self._stop.is_set():
+                self._queue.put((kind, sid, time.time() if occurred_at is None else occurred_at, detail))
+                self._wake.set()
+
+    def notify_session_changed(self, session_id, *, reason=None):
+        self._submit('evaluate', session_id, reason=reason)
+
+    def notify_user_replied(self, session_id, *, reason='user_replied', occurred_at=None):
+        self._submit('close', session_id, occurred_at, reason='user_replied')
+
+    def notify_user_abandoned(self, session_id, *, reason='user_abandoned', occurred_at=None):
+        self._submit('close', session_id, occurred_at, reason='user_abandoned')
+
+    def notify_session_archived(self, session_id, *, archived=True, occurred_at=None):
+        if archived:
+            self._submit('close', session_id, occurred_at, reason='session_archived')
+        else:
+            self._submit('evaluate', session_id, occurred_at, reason='unarchived')
+
+    def notify_session_deleted(self, session_id, *, occurred_at=None):
+        self.notify_session_archived(session_id, occurred_at=occurred_at)
+
+    def notify_deploy_batch_changed(self, repo_root, batch_id=None, *, state=None, target_branch=None,
+                                    source_session_ids=None, occurred_at=None):
+        self._submit('deploy', repo_root, occurred_at, batch_id=batch_id, state=state,
+                     target_branch=target_branch, source_session_ids=source_session_ids)
+
+    def notify_watch_changed(self, session_id, *, job_id=None, status=None, event_kind=None, occurred_at=None):
+        self._submit('watch', session_id, occurred_at)
+
+    def _run(self):
+        while True:
+            self._wake.clear()
+            try:
+                processed = self.process_pending_events()
+                if self._stop.is_set():
+                    if processed.get('enabled') and not processed.get('errors') and not self._queue.empty():
+                        continue
+                    break
+                delivery = self.flush_once()
+                delay = self.store.next_due_delay() if delivery.get('enabled') else None
+                if delivery.get('backoff') or processed.get('errors') or delay == 0:
+                    delay = min(self._backoff_base, delay) if delay else self._backoff_base
+                wait = _CONFIG_CHECK_SECONDS if delay is None else min(delay, _CONFIG_CHECK_SECONDS)
+            except Exception:
+                if self._stop.is_set():
+                    break
+                wait = self._backoff_base
+            self._wake.wait(wait)
+
+    def _pending(self, config):
+        return {item['canonical_key']: item for item in self.store.list_pending_outbox()
+                if item['node'] == config.node}
+
+    def _decision(self, sid, config, *, natural=False, now=None):
+        return evaluate_session_todo(self.board, sid, config=config, allow_natural_followup=natural,
+                                     model_classifier=self._model_classifier, now=now)
+
+    def _explicit_close(self, sid, config, reason):
+        ctx = extract_session_context(self.board, sid, blacklist=config.privacy_blacklist, metadata_only=True)
+        fields = {key: ctx[key] for key in ('session_id', 'is_l4', 'is_self_meta', 'exclusion_reasons')}
+        if fields['exclusion_reasons']:
+            return dict(fields, kind='excluded')
+        return dict(fields, kind='close', event_fields=close_fields(reason))
+
+    def _apply(self, decision, config, pending, now, occurred_at, *, dry_run=False):
+        kind = decision['kind']
+        if kind == 'noop':
+            return 'noop'
+        if kind == 'upsert':
+            source_occurred_at = decision.get('event_occurred_at')
+            if (type(source_occurred_at) not in (int, float) or source_occurred_at < 1
+                    or (type(source_occurred_at) is float and not isfinite(source_occurred_at))):
+                return 'noop'
+            occurred_at = source_occurred_at
+        sid = decision['session_id']
+        key = canonical_key_for(config.node, sid)
+        queued = pending.get(key)
+        state = self.store.get_session_state(key) if not dry_run or db_exists(self.store.data_dir) else None
+        state = state or {}
+        pushed = bool(state.get('pushed_active'))
+        fields = decision.get('event_fields', {})
+        if kind == 'excluded':
+            if dry_run:
+                if not pushed:
+                    return 'dropped' if queued else 'noop'
+            else:
+                dropped = self.store.drop_unsent_if_unpushed(key)
+                if not dropped['was_pushed']:
+                    pending.pop(key, None)
+                    return 'dropped' if dropped['dropped_unsent'] else 'noop'
+        if kind == 'close':
+            if not queued and not pushed:
+                return 'noop'
+            if fields['trigger_reason'] == 'user_replied' and not decision.get('reconciled'):
+                active_tier = queued['event'].get('tier') if queued else state.get('last_tier')
+                if active_tier != 'action_now':
+                    return 'noop'
+
+        event_args = dict(node=config.node, session_id=sid, ui_base_url=config.ui_base_url,
+                          occurred_at=max(0, int(occurred_at)),
+                          event_seq=1, is_l4=decision['is_l4'], is_self_meta=decision['is_self_meta'])
+        if kind == 'excluded':
+            event = build_sanitized_excluded_close_event(**event_args)
+        elif kind == 'upsert':
+            event = build_upsert_event(**event_args, **fields)
+        else:
+            event = build_close_event(**event_args, **fields)
+        fingerprint = compute_event_fingerprint(event)
+        if queued and queued['fingerprint'] == fingerprint:
+            return 'duplicate'
+        if not queued and kind == 'upsert' and pushed and state.get('last_fingerprint') == fingerprint:
+            return 'duplicate'
+        if not dry_run:
+            event['event_seq'] = self.store.next_event_seq(now)
+            self.store.enqueue_event(event, fingerprint=fingerprint, now=now)
+            pending[key] = {
+                'canonical_key': key, 'event': event, 'event_type': event['event_type'],
+                'event_seq': event['event_seq'], 'trigger_reason': event['trigger_reason'], 'fingerprint': fingerprint,
+            }
+        return 'upsert' if kind == 'upsert' else 'close'
+
+    def _current(self, sid, config, pending):
+        key = canonical_key_for(config.node, sid)
+        item = pending.get(key)
+        if item:
+            return item['trigger_reason'], item['event_type'], item['event_seq']
+        state = (self.store.get_session_state(key) or {}) if db_exists(self.store.data_dir) else {}
+        return state.get('last_trigger_reason'), state.get('last_event_type'), state.get('last_event_seq', 0)
+
+    def _settled(self, sid, config, preferred, now):
+        decision = self._decision(sid, config, now=now)
+        if decision['kind'] in ('excluded', 'close') or (
+            decision['kind'] == 'upsert' and decision['event_fields']['trigger_reason'] in (
+                'waiting_confirmation', 'deploy_blocked', 'deploy_in_progress',
+            )
+        ):
+            return decision
+        return self._explicit_close(sid, config, preferred)
+
+    def _command_decisions(self, command, config, pending, now):
+        command_kind, sid, _, detail = command
+        if command_kind == 'close':
+            # Deleting a hidden worker does not archive its still-visible root.
+            if detail['reason'] == 'session_archived' and resolve_session_root(self.board, sid) != sid:
+                return
+            yield self._explicit_close(sid, config, detail['reason'])
+            return
+        if command_kind == 'deploy':
+            root = sid
+            raw_sources = detail['source_session_ids'] or ()
+            store = getattr(self.board, 'worktree_store', None)
+            batch = None
+            if store is not None and detail['batch_id']:
+                batch = next((candidate for candidate in _record_batches(store.get_repo_integrator(root))
+                              if candidate.get('batch_id') == detail['batch_id']), None)
+                if batch is not None:
+                    raw_sources = _explicit_sources(batch)
+            sources = list(dict.fromkeys(s for s in raw_sources if isinstance(s, str) and s))
+            if batch is not None and detail['state'] in ('settled', 'dismissed'):
+                for source in sources:
+                    yield self._settled(source, config, 'deploy_settled', now)
+                if detail['state'] == 'settled':
+                    source_roots = {resolve_session_root(self.board, source) for source in sources}
+                    for old in find_superseded_blocked_sessions(
+                        getattr(self.board, 'worktree_store', None), root, detail['target_branch'],
+                        settled_batch_id=detail['batch_id'], exclude_session_ids=sources,
+                    ):
+                        old_root = resolve_session_root(self.board, old)
+                        trigger, event_type, _ = self._current(old_root, config, pending)
+                        if old_root not in source_roots and trigger == 'deploy_blocked' and event_type == 'upsert':
+                            yield self._settled(old, config, 'superseded', now)
+            else:
+                for source in sources:
+                    yield self._decision(source, config, now=now)
+            return
+
+        reason = detail.get('reason')
+        decision = self._decision(sid, config, natural=command_kind == 'evaluate' and reason in _NATURAL_REASONS, now=now)
+        trigger, event_type, seq = self._current(decision['session_id'], config, pending)
+        if command_kind == 'watch':
+            if (decision['kind'] == 'noop' and trigger == 'async_watch' and event_type == 'upsert'
+                    and not decision.get('has_active_watch')):
+                decision = self._explicit_close(sid, config, 'watch_completed')
+        elif (decision['kind'] == 'upsert' and trigger == 'user_replied' and event_type == 'close'
+                and decision['activity_at'] * 1000 <= seq and reason in _NATURAL_REASONS
+                and decision['event_fields']['trigger_reason'] in ('session_followup', 'waiting_confirmation')):
+            return
+        yield decision
+
+    def process_pending_events(self, *, now=None):
+        result = Counter()
+        with self._operations:
+            config = self._load_config()
+            self._enabled = config.enabled
+            if not config.enabled:
+                return {'enabled': False, 'processed': 0}
+            if self._retry_command is None and self._queue.empty():
+                return {'enabled': True, 'processed': 0}
+            pending = self._pending(config)
+            budget = self._queue.qsize() + int(self._retry_command is not None)
+            for _ in range(budget):
+                command = self._retry_command
+                if command is None:
+                    try:
+                        command = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                current_time = time.time() if now is None else now
+                self._retry_command = None
+                try:
+                    for decision in self._command_decisions(command, config, pending, current_time):
+                        result[self._apply(decision, config, pending, current_time, command[2])] += 1
+                    result['processed'] += 1
+                except (sqlite3.Error, OSError):
+                    self._retry_command = command
+                    result['errors'] += 1
+                    break
+                except Exception:
+                    # Malformed local metadata should not block subsequent commands.
+                    result['errors'] += 1
+            return {'enabled': True, 'processed': 0, **result}
+
+    def _delivery_result(self, config, token, batch):
+        try:
+            result = self._post(config.endpoint, token, config.node,
+                                [item['event'] for item in batch], timeout=self._http_timeout)
+            if result.ok:
+                results = result.results_by_id
+                if len(results) == len(batch) and all(
+                    (entry := results.get(item['event_id'], {})).get('canonical_key') == item['canonical_key']
+                    and entry.get('outcome') in OUTCOMES
+                    and (entry['outcome'] != 'upserted' or item['event_type'] == 'upsert')
+                    and (entry['outcome'] != 'closed' or item['event_type'] == 'close')
+                    for item in batch
+                ):
+                    accepted = result.accepted if type(result.accepted) is int else 0
+                    return results, min(len(batch), max(0, accepted)), None
+            return None, 0, 'delivery_retry' if result.retryable else 'delivery_protocol_error'
+        except Exception:
+            return None, 0, 'delivery_retry'
+
+    def flush_once(self, *, now=None, max_batches=20):
+        stats = {**dict.fromkeys(COUNTERS, 0), 'batches': 0, 'backoff': 0}
+        with self._operations:
+            config = self._load_config()
+            self._enabled = config.enabled
+            if not config.enabled:
+                return dict(stats, enabled=False)
+            token, _ = load_ingest_token(config.token_path)
+            if not token:
+                self._enabled = False
+                return dict(stats, enabled=False)
+            pending = None
+            for _ in range(max_batches):
+                current_time = time.time() if now is None else now
+                batch = self.store.claim_due_batch(current_time, source_node=config.node)
+                if not batch:
+                    break
+                safe = []
+                for item in batch:
+                    # Recheck older durable entries before a retry can expose newly excluded data.
+                    ctx = extract_session_context(self.board, item['event']['session_id'],
+                                                  blacklist=config.privacy_blacklist, metadata_only=True)
+                    if (not ctx['exclusion_reasons'] or
+                            item['trigger_reason'] == 'l4_or_excluded'):
+                        safe.append(item)
+                        continue
+                    if pending is None:
+                        pending = self._pending(config)
+                    self._apply(dict(ctx, kind='excluded'), config, pending, current_time, current_time)
+                if not safe:
+                    continue
+                results, accepted, error = self._delivery_result(config, token, safe)
+                finished_at = time.time() if now is None else now
+                stats['batches'] += 1
+                if error:
+                    stats['backoff'] += self.store.mark_batch_retry(safe, error, now=finished_at,
+                                                                   base_delay=self._backoff_base,
+                                                                   max_delay=self._backoff_cap)
+                    break
+                counts = self.store.ack_batch_results(safe, results, now=finished_at)
+                pending = None
+                for outcome in OUTCOMES:
+                    stats[outcome] += counts[outcome]
+                stats['accepted'] += accepted
+                if self._stop.is_set() or not self._queue.empty():
+                    break
+            stored = self.store.get_stats()
+            return dict(stats, enabled=True, pending=stored['pending'], pushed_active=stored['pushed_active'])
+
+    def _reconcile_decision(self, decision, config, pending, *, recent, now=None):
+        if decision['kind'] in ('excluded', 'close'):
+            return decision
+        if decision['kind'] == 'upsert':
+            return decision if recent else None
+        if decision['kind'] != 'noop':
+            return None
+        sid = decision['session_id']
+        trigger, event_type, seq = self._current(sid, config, pending)
+        if event_type != 'upsert':
+            return None
+        if trigger == 'async_watch':
+            reason = 'watch_completed'
+        elif trigger in ('deploy_blocked', 'deploy_in_progress'):
+            reason = decision.get('deploy_terminal') or 'deploy_settled'
+        else:
+            if (trigger == 'session_followup' and recent and not decision.get('hidden')
+                    and decision.get('activity_at', 0) * 1000 <= seq):
+                current = self._decision(sid, config, natural=True, now=now)
+                if current['kind'] == 'upsert':
+                    return None
+            reason = 'user_replied'
+        return dict(self._explicit_close(sid, config, reason), reconciled=True)
+
+    def reconcile_recent_sessions(self, *, days=14, flush=True, dry_run=False, now=None):
+        now = time.time() if now is None else now
+        with self._operations:
+            config = self._load_config()
+            self._enabled = config.enabled
+            totals = Counter()
+            report = {'enabled': config.enabled, 'days': days, 'dry_run': dry_run, 'scanned': 0}
+            if not config.enabled:
+                return dict(report, disabled_reason=config.disabled_reason)
+            if not dry_run:
+                self.process_pending_events(now=now)
+            has_db = not dry_run or db_exists(self.store.data_dir)
+            pending = self._pending(config) if has_db else {}
+            recent = {row['session_id'] for row in list_recent_unarchived_sessions(self.board, days=days, now=now)}
+            active = self.store.list_pushed_active(node=config.node) if has_db else []
+            targets = dict.fromkeys([*sorted(recent), *(row['session_id'] for row in active),
+                                     *(item['event']['session_id'] for item in pending.values())])
+            for sid in targets:
+                decision = self._decision(sid, config, now=now)
+                decision = self._reconcile_decision(decision, config, pending, recent=sid in recent, now=now)
+                if decision is not None:
+                    totals[self._apply(decision, config, pending, now, now, dry_run=dry_run)] += 1
+            report.update(scanned=len(targets), **{key: totals[key] for key in
+                                                  ('upsert', 'close', 'dropped', 'duplicate', 'noop')})
+            if flush and not dry_run:
+                report['delivery'] = self.flush_once(now=now)
+            if not dry_run:
+                self._wake.set()
+            return report

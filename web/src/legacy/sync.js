@@ -34,19 +34,8 @@ function hasCurrentMessageRequest(task){
     &&messagesInflightTarget.generation===selectionGeneration)
 }
 
-function isDetailVisibleForRead(){
-  if(typeof document!=='undefined'&&document.visibilityState==='hidden')return false;
-  if(typeof isMobileLayout==='function'&&isMobileLayout())return !!$('shell')?.classList?.contains?.('mobile-detail');
-  return true
-}
-
-function maybeMarkSelectedRead(freshMessages=false){
-  if(!selected||draft||shownRevision<0||!isDetailVisibleForRead())return;
-  const task=Array.isArray(tasks)?tasks.find(x=>x.session_id===selected):null;
-  if(!task||task.status!=='completed')return;
-  if(!freshMessages&&task.content_stamp&&task.content_stamp!==shownStamp)return;
+function maybeMarkSelectedRead(){
   pendingRead=false;
-  if(task.unread)markRead(selected)
 }
 
 function refreshMessages(){if(messagesBusy){messagesAgain=true;return messagesBusy} // kept on one line: tests/test_conversation_scroll.cjs matches this text
@@ -106,8 +95,7 @@ function finishCachedMessageSync(){
   if(typeof messagesLoading!=='undefined')messagesLoading=false;
   if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
   lastMessagesAt=Date.now();
-  showSync();
-  maybeMarkSelectedRead(true)
+  showSync()
 }
 
 function conversationMessagesPath(id,have,revision,stamp){
@@ -144,6 +132,7 @@ async function loadMessages(){
   const id=selected,generation=selectionGeneration;
   if(!id)return;
   const reloading=fullReload;
+  const epoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   const currentTask=()=>Array.isArray(tasks)?tasks.find(t=>t.session_id===id):null;
   const controller=new AbortController();
   const target={id,stamp:currentTask()?.content_stamp,generation};
@@ -194,7 +183,7 @@ async function loadMessages(){
       const timeoutMs=(typeof boardBase!=='undefined'&&boardBase)||isRemoteBoardTransport()?25000:15000;
       data=await fetchBoardJson(conversationMessagesPath(id,have,shownRevision,shownStamp),{signal:controller.signal,priority:'high'},timeoutMs);
     }
-    if(controller.signal.aborted)return;
+    if(controller.signal.aborted||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(epoch)))return;
     if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages(serverMessages,data); // kept on one line: tests/test_conversation_scroll.cjs matches this text
     syncFailed=false;
     clearSyncRetry();
@@ -233,6 +222,12 @@ async function loadMessages(){
     const stampChanged=data.stamp!==undefined&&data.stamp!==shownStamp;
     if(data.stamp!==undefined)shownStamp=data.stamp;
     try{
+      if(data?.goal_ledger&&typeof updateSessionGoalLedger==='function'){
+        const task=currentTask();
+        if(task&&updateSessionGoalLedger(task,data.goal_ledger)&&typeof renderTeamAcceptanceBar==='function'){
+          renderTeamAcceptanceBar(task)
+        }
+      }
       if(data.unchanged===true||(merged===serverMessages&&data.revision===shownRevision&&!stampChanged)){
         const revisionChanged=data.revision!==shownRevision;
         shownRevision=data.revision;
@@ -241,7 +236,6 @@ async function loadMessages(){
         showSync();
         if(outboxChanged||pruned||metricsChanged||followupRunChanged||queuedChanged)renderConversation();
         if(('followup' in data||metricsChanged||queuedChanged)&&typeof showTask==='function')showTask();
-        maybeMarkSelectedRead(!refreshAfterPrefetch);
         return
       }
       shownRevision=data.revision;
@@ -252,8 +246,7 @@ async function loadMessages(){
       pruneOptimisticForSelected(id);
       showSync();
       renderConversation();
-      if(typeof showTask==='function')showTask();
-      maybeMarkSelectedRead(!refreshAfterPrefetch)
+      if(typeof showTask==='function')showTask()
     }catch(renderErr){
       if(typeof console!=='undefined'&&typeof console.error==='function')console.error('render after message sync failed:',renderErr);
       showSync();

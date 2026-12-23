@@ -18,11 +18,14 @@ import followup_outbox
 import project_groups
 
 from tatai import paths
+from tatai.core import schedule_store
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.prompts import clean_automatic_title
 from tatai.hosts.codex.app import app_unread_ids, codex_task
-from tatai.hosts.codex.transcript import _find_codex_rollout, is_subagent_meta, rollout_time, rollout_title, update_codex_context_stats
+from tatai.hosts.codex.transcript import (
+    _find_codex_rollout, is_subagent_meta, message_text, rollout_time, rollout_title, update_codex_context_stats,
+)
 from tatai.hosts.origins import apply_session_origin
 
 
@@ -30,6 +33,8 @@ _FULL_ROLLOUT_SWEEP_INTERVAL = 120.0
 _RECENT_DATE_DAYS = 7
 _RECENT_SESSION_SECONDS = 1800.0
 MAX_METADATA_BATCH = 64
+_WORKER_RECOVERY_MAX_LINES = 40
+_WORKER_RECOVERY_MAX_BYTES = 512 * 1024
 
 
 class _SessionChanges:
@@ -63,6 +68,16 @@ class _SessionChanges:
 def _activity_at(row):
     return max((value for key in ('last_activity_at', 'updated_at')
                 if isinstance(value := row.get(key), (int, float))), default=0.0)
+
+
+def _background_activity_replay(task, when):
+    if task.get('_active_background_turn_kind'):
+        return True
+    from tatai.web.handlers import worktree
+
+    return (task.get('status') == 'completed'
+            and when <= (task.get('completed_at') or task.get('updated_at') or 0)
+            and worktree.is_background_turn_trigger(task.get('last_turn_trigger_kind')))
 
 
 def _session_active(row):
@@ -224,6 +239,24 @@ def _collect_rollout_candidates(board, offsets, active_turns, state):
     return candidates
 
 
+def _rollout_contains_user_message(lines):
+    for raw in lines:
+        try:
+            record = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        payload = record.get('payload') if isinstance(record, dict) else None
+        if not isinstance(payload, dict):
+            continue
+        if record.get('type') == 'event_msg' and payload.get('type') == 'user_message':
+            return True
+        if (record.get('type') == 'response_item' and payload.get('type') == 'message'
+                and payload.get('role') == 'user' and isinstance(payload.get('content'), list)
+                and message_text(payload)):
+            return True
+    return False
+
+
 def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=None):
     """Run one incremental rollout scan pass across `paths.SESSIONS_DIR`."""
     state = getattr(board, '_codex_watch_state', None)
@@ -242,6 +275,7 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
     # Process older rollout files before newer ones so CLI continuations override earlier files.
     candidates.sort(key=lambda item: (item[0], item[1]))
     changed = False
+    worker_visibility_changed = False
 
     for (_, _, path, stat, session_id) in candidates:
         try:
@@ -261,6 +295,7 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
         changed = True
         root_for_codex = cli_continuations.root_for_child(session_id, 'codex')
         from tatai.core import teams
+        stats = stats_by_session.setdefault(session_id, {})
         team_root = None
         if not root_for_codex:
             team_root = teams.root_for_worker_session(session_id)
@@ -270,24 +305,40 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
                     checked = set()
                     setattr(board, '_checked_team_worker_recovery', checked)
                 if session_id not in checked:
-                    checked.add(session_id)
-                    team_root = teams.recover_worker_from_transcript_file(
-                        session_id, 'codex', path, native_session_id=session_id,
+                    line_count = (stats.get('worker_recovery_lines', 0) if offset else 0) + len(lines)
+                    window_complete = (
+                        line_count >= _WORKER_RECOVERY_MAX_LINES
+                        or offsets[path] >= _WORKER_RECOVERY_MAX_BYTES
+                        or _rollout_contains_user_message(lines)
                     )
+                    # A fresh rollout can contain only startup events and injected context.
+                    if window_complete or any(b'<tower-archive-policy>' in line for line in lines):
+                        team_root = teams.recover_worker_from_transcript_file(
+                            session_id, 'codex', path, native_session_id=session_id,
+                            max_lines=_WORKER_RECOVERY_MAX_LINES, max_bytes=_WORKER_RECOVERY_MAX_BYTES,
+                        )
+                    if team_root or window_complete:
+                        checked.add(session_id)
+                        stats.pop('worker_recovery_lines', None)
+                    else:
+                        stats['worker_recovery_lines'] = line_count
         is_team_worker = bool(team_root and team_root != session_id)
-        stats = stats_by_session.setdefault(session_id, {})
         latest_activity = None
         with board.lock:
             board.rollout_paths[session_id] = path
             if root_for_codex:
                 board.sessions.pop(session_id, None)
             elif is_team_worker and session_id in board.sessions:
-                board.sessions[session_id]['is_team_worker'] = True
+                task = board.sessions[session_id]
+                if not task.get('is_team_worker'):
+                    task['is_team_worker'] = True
+                    worker_visibility_changed = True
             elif not is_team_worker and session_id in board.sessions and board.sessions[session_id].get('is_team_worker'):
                 from tatai.core import worktree_integrator
 
                 if worktree_integrator.integrator_parent(board, session_id):
                     board.sessions[session_id].pop('is_team_worker', None)
+                    worker_visibility_changed = True
         for raw in lines:
             try:
                 record = json.loads(raw)
@@ -391,6 +442,9 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
             target_sid = root_for_codex or session_id
             task = board.sessions.get(target_sid)
             if task:
+                if is_team_worker and not root_for_codex and not task.get('is_team_worker'):
+                    task['is_team_worker'] = True
+                    worker_visibility_changed = True
                 for key in (
                     'cwd', 'model', 'effort', 'total_tokens', 'last_turn_tokens',
                     'last_turn_usage', 'last_turn_duration_ms',
@@ -418,11 +472,15 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
                     task.pop('current_turn_usage', None)
                 if not root_for_codex and ('originator' in stats or 'source' in stats):
                     apply_session_origin(task, originator=stats.get('originator'), source=stats.get('source'))
-                if latest_activity is not None:
-                    task['last_activity_at'] = max(task.get('last_activity_at', 0), latest_activity)
+                if latest_activity is not None and not _background_activity_replay(task, latest_activity):
+                    task['last_activity_at'] = max(task.get('last_activity_at') or 0, latest_activity)
     sync_codex_app_unread(board)
     if changed:
         persist_observed(board)
+    if worker_visibility_changed:
+        bump = getattr(board, 'bump_event_seq', None)
+        if callable(bump):
+            bump()
     return state['active']
 
 
@@ -442,10 +500,10 @@ def watch_rollouts(board):
 
 
 def sync_codex_app_unread(board, state=None):
-    """Sync Codex Desktop App's persisted unread IDs on the rollout watcher cadence."""
+    """Import desktop unread IDs without treating desktop views as Tower reads."""
     cache = getattr(board, '_codex_read_cache', None)
     if not isinstance(cache, dict):
-        cache = {'stamp': None, 'prev_unread': None}
+        cache = {'stamp': None}
         setattr(board, '_codex_read_cache', cache)
     if state is None:
         try:
@@ -463,17 +521,15 @@ def sync_codex_app_unread(board, state=None):
     unread_ids = app_unread_ids(state)
     if unread_ids is None:
         return False
-    prev_unread = cache.get('prev_unread')
-    newly_cleared = (prev_unread - unread_ids) if isinstance(prev_unread, set) else set()
-    cache['prev_unread'] = set(unread_ids)
     changed = False
-    markers_to_advance = []
-    from tatai.core import schedule_store
     from tatai.web.handlers import worktree
-    try:
-        active_watch_sids = schedule_store.active_watch_session_ids()
-    except Exception:
-        active_watch_sids = set()
+
+    def is_background(session_id, task):
+        return worktree.is_background_turn_trigger(
+            task.get('last_turn_trigger_kind'), task=task,
+            followup=getattr(board, 'followups', {}).get(session_id),
+        )
+
     try:
         deploy_records = worktree.deployment_records(board)
         deploy_waiting_sids = {
@@ -483,50 +539,45 @@ def sync_codex_app_unread(board, state=None):
     except Exception:
         deploy_waiting_sids = set()
     with board.lock:
-        read_markers = getattr(board, 'read_markers', None)
         board_unread = getattr(board.sessions, 'unread_session_ids', None)
-        session_ids = (board_unread('codex') | unread_ids | newly_cleared
-                       if callable(board_unread) else board.sessions)
+        session_ids = (board_unread('codex') | unread_ids
+                       if callable(board_unread) else tuple(board.sessions))
+        has_background = any(
+            codex_task(task) and is_background(sid, task)
+            for sid in session_ids if (task := board.sessions.get(sid))
+        )
+    active_watch_armed = schedule_store.active_watch_armed_times() if has_background else {}
+    with board.lock:
+        read_markers = getattr(board, 'read_markers', None)
         for session_id in session_ids:
             task = board.sessions.get(session_id)
             if not task or not codex_task(task):
                 continue
-            cleared_in_app = session_id in newly_cleared
             seen_marker = read_markers.get(session_id, 0) if isinstance(read_markers, dict) else 0
-            keep_fork_unread = (
-                not cleared_in_app
-                and task.get('app_unread')
-                and task.get('last_event') == 'browser_followup'
-                and task.get('last_activity_at', 0) > seen_marker
-            )
-            next_unread = True if keep_fork_unread else (session_id in unread_ids)
+            last_activity = task.get('last_activity_at') or task.get('updated_at') or 0
+            still_unread = bool(task.get('app_unread')) and last_activity > seen_marker
+            app_says_unread = session_id in unread_ids and last_activity > seen_marker
+            next_unread = still_unread or app_says_unread
+            attention_team = task.get('team') or {}
             needs_human = (task.get('last_error') or task.get('needs_input') or task.get('needs_approval')
                            or int(task.get('pending_approvals') or 0) > 0 or task.get('awaiting')
-                           or (task.get('team') or {}).get('checkpoint')
-                           or (task.get('team') or {}).get('final_gate_state', {}).get('status') == 'fuse_warning'
+                           or attention_team.get('checkpoint')
+                           or (attention_team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
                            or task.get('_conflict_alert_unread') or task.get('_deploy_terminal_notice_unread'))
-            if not needs_human and (session_id in active_watch_sids
-                    or session_id in deploy_waiting_sids):
+            if not needs_human and (
+                (task.get('status') == 'running' and task.get('_active_background_turn_kind'))
+                or worktree.silent_background_watch_handoff(
+                    task,
+                    is_background_turn=is_background(session_id, task),
+                    watch_armed_at=active_watch_armed.get(session_id),
+                )
+            ):
+                continue
+            if not needs_human and session_id in deploy_waiting_sids:
                 next_unread = False
             if bool(task.get('app_unread')) != bool(next_unread):
                 task['app_unread'] = next_unread
                 changed = True
-            if cleared_in_app:
-                seen_at = task.get('last_activity_at', task.get('updated_at', 0))
-                if isinstance(seen_at, (int, float)) and seen_at > seen_marker:
-                    markers_to_advance.append((session_id, seen_at))
-    advance = getattr(board, 'advance_read_marker', None)
-    if callable(advance):
-        for (sid, seen_at) in markers_to_advance:
-            if advance(sid, seen_at):
-                changed = True
-    elif markers_to_advance:
-        with board.lock:
-            rm = getattr(board, 'read_markers', None)
-            if isinstance(rm, dict):
-                for (sid, seen_at) in markers_to_advance:
-                    rm[sid] = max(rm.get(sid, 0), float(seen_at))
-                    changed = True
     if changed:
         persist_observed(board)
         bump = getattr(board, 'bump_event_seq', None)
@@ -754,7 +805,8 @@ def refresh_display_metadata_once(board, *, now=None):
                 updated = thread.get('updatedAt')
                 if isinstance(updated, (int, float)):
                     current_activity = task.get('last_activity_at')
-                    if not isinstance(current_activity, (int, float)) or updated > current_activity:
+                    if ((not isinstance(current_activity, (int, float)) or updated > current_activity)
+                            and not _background_activity_replay(task, updated)):
                         task['last_activity_at'] = updated
                         changed = True
                     last_activity = max(last_activity, updated)

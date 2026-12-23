@@ -372,6 +372,42 @@ def record_followup_request(
 
 # ------------------------------------------------------------------ runtime_kv
 
+VIEWED_MARKER_KV_PREFIX = 'viewed_marker:'
+
+
+def load_viewed_markers(data_dir=None, *, extra_sources=None):
+    base = resolve_data_dir(data_dir)
+    if not _prepare_read(base, extra_sources=extra_sources):
+        return {}
+    with open_db(base, readonly=True) as conn:
+        rows = conn.execute('SELECT key, value_json FROM runtime_kv WHERE key GLOB ?',
+                            (VIEWED_MARKER_KV_PREFIX + '*',)).fetchall()
+    markers = {}
+    for row in rows:
+        sid = row['key'][len(VIEWED_MARKER_KV_PREFIX):]
+        try:
+            value = json.loads(row['value_json'])
+        except ValueError:
+            continue
+        if sid and _is_finite_number(value) and value > 0:
+            markers[sid] = float(value)
+    return markers
+
+
+def save_viewed_marker(data_dir, session_id, viewed_at, *, extra_sources=None):
+    value = float(viewed_at)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError('invalid viewed timestamp')
+    base = resolve_data_dir(data_dir)
+    ensure_migrated(base, extra_sources=extra_sources)
+    key = VIEWED_MARKER_KV_PREFIX + session_id
+    with open_db(base, readonly=False) as conn, write_transaction(conn):
+        previous = _read_kv(conn, key, 0)
+        if _is_finite_number(previous) and previous >= value:
+            return float(previous)
+        _upsert_kv(conn, key, value)
+    return value
+
 
 def get_kv(data_dir, key, default=None, *, extra_sources=None):
     base = resolve_data_dir(data_dir)
@@ -733,7 +769,7 @@ class WorktreeStore:
     _SETTINGS_KEY = 'worktree_settings'
     _SETTINGS_DEFAULTS = {
         'auto_merge_on_complete': True, 'auto_commit_main_after_deploy': True, 'enforce_isolated_writes': True,
-        'sync_remote_before_deploy': True,
+        'sync_remote_before_deploy': True, 'auto_deploy_after_merge': True,
     }
     _WORKTREE_FIELDS = frozenset({
         'repo_root', 'worktree_path', 'branch_name', 'base_ref', 'base_commit',
@@ -1037,7 +1073,7 @@ class WorktreeStore:
     def create_integration_job(
         self, job_id, *, repo_root, worktree_session_id, bound_session_id, turn_key,
         branch_name, target_branch, state='queued', deploy_requested=False, deploy_summary=None,
-        head_commit=None, blocker=None, message=None, conflict_attempts=0, meta=None,
+        head_commit=None, merged_commit=None, blocker=None, message=None, conflict_attempts=0, meta=None,
         blocked_at=None, completed_at=None,
     ):
         """Create a job once per worktree turn and return the existing row on retry."""
@@ -1047,13 +1083,13 @@ class WorktreeStore:
                 """INSERT INTO worktree_integration_jobs (
                        job_id, repo_root, worktree_session_id, bound_session_id, turn_key,
                        branch_name, target_branch, state, deploy_requested, deploy_summary,
-                       head_commit, blocker, message, conflict_attempts, meta_json,
+                       head_commit, merged_commit, blocker, message, conflict_attempts, meta_json,
                        created_at, updated_at, blocked_at, completed_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(worktree_session_id, turn_key) DO NOTHING""",
                 (job_id, str(repo_root), worktree_session_id, bound_session_id, turn_key,
                  branch_name, target_branch, state, deploy_requested, deploy_summary,
-                 head_commit, blocker, message, conflict_attempts, _json_dumps({} if meta is None else meta),
+                 head_commit, merged_commit, blocker, message, conflict_attempts, _json_dumps({} if meta is None else meta),
                  now, now, blocked_at, completed_at),
             )
             return self._decode(conn.execute(

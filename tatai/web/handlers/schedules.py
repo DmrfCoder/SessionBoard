@@ -8,7 +8,7 @@ import sqlite3
 import time
 from urllib.parse import parse_qs, urlsplit
 
-from tatai.core import schedule_cron, schedule_store, watch_observer
+from tatai.core import schedule_cron, schedule_store, teams, watch_observer
 
 _LOG = logging.getLogger(__name__)
 _MAX_JOB_BODY = 1024 * 1024
@@ -17,6 +17,15 @@ _MAX_ACTION_BODY = 8 * 1024
 _PREVIEW_FIELDS = frozenset({
     'schedule_kind', 'run_at', 'delay_seconds', 'cron_expr', 'interval_seconds', 'timezone', 'quiet_hours',
 })
+
+
+def _notify_todo_sink(board, method_name, *args, **kwargs):
+    try:
+        fn = getattr(board, 'notify_todo_sink', None)
+        if callable(fn):
+            fn(method_name, *args, **kwargs)
+    except Exception:
+        pass
 
 
 def _query(path, *allowed):
@@ -77,15 +86,59 @@ def _preview(payload):
     return {'next_runs': schedule_cron.preview_next_runs(spec, now_ts=now, count=count), 'timezone': spec['timezone']}
 
 
+def _resolve_owning_team_root(sid):
+    if not isinstance(sid, str) or not sid.strip():
+        return sid
+    clean = sid.strip()
+    if teams.is_team_session(clean):
+        return clean
+    owner = teams.root_for_worker_session(clean)
+    if owner and teams.is_team_session(owner):
+        return owner
+    return clean
+
+
+def _normalize_team_worker_target(payload):
+    """Re-home team sub-worker session IDs to their owning team root session."""
+    if not isinstance(payload, dict):
+        return
+    creator = payload.get('created_by_session_id')
+    if isinstance(creator, str) and creator.strip():
+        payload['created_by_session_id'] = _resolve_owning_team_root(creator)
+    config = payload.get('target_config')
+    if not isinstance(config, dict):
+        return
+    if payload.get('target_kind') == 'script_check':
+        escalation = config.get('escalate_target')
+        esc_cfg = escalation.get('target_config') if isinstance(escalation, dict) else None
+        if isinstance(esc_cfg, dict) and isinstance(esc_cfg.get('session_id'), str) and esc_cfg['session_id'].strip():
+            esc_cfg['session_id'] = _resolve_owning_team_root(esc_cfg['session_id'])
+    elif isinstance(config.get('session_id'), str) and config['session_id'].strip():
+        config['session_id'] = _resolve_owning_team_root(config['session_id'])
+
+
+def _watch_target_session_id(payload):
+    if payload.get('job_kind') != 'async_watch':
+        return None
+    config = payload.get('target_config')
+    if isinstance(config, dict) and payload.get('target_kind') == 'script_check':
+        escalation = config.get('escalate_target')
+        config = escalation.get('target_config') if isinstance(escalation, dict) else None
+    return config.get('session_id') if isinstance(config, dict) else None
+
+
+def _notify_watch_job(board, job, event_kind, *, status=None):
+    if job and job.get('job_kind') == 'async_watch':
+        sid = _watch_target_session_id(job) or job.get('created_by_session_id')
+        if sid:
+            _notify_todo_sink(board, 'notify_watch_changed', sid, job_id=job['job_id'],
+                              status=status or job.get('status'), event_kind=event_kind)
+
+
 def _inherit_spawn_depth(payload, board):
     sid = payload.get('created_by_session_id')
-    if sid is None and payload.get('job_kind') == 'async_watch':
-        config = payload.get('target_config')
-        if isinstance(config, dict) and payload.get('target_kind') == 'script_check':
-            escalation = config.get('escalate_target')
-            config = escalation.get('target_config') if isinstance(escalation, dict) else None
-        if isinstance(config, dict):
-            sid = config.get('session_id')
+    if sid is None:
+        sid = _watch_target_session_id(payload)
     depth = payload.get('spawn_depth', 0)
     if not isinstance(sid, str) or not sid or type(depth) is not int or depth < 0:
         return {}
@@ -115,6 +168,9 @@ class ScheduleHandlers:
     def _schedule_errors(self):
         try:
             yield
+        except schedule_store.WatchStalledError as exc:
+            self._schedule_changed()
+            self.send_json(exc.status, {'error': str(exc)})
         except schedule_store.ScheduleValidationError as exc:
             self.send_json(exc.status, {'error': str(exc)})
         except (OSError, sqlite3.DatabaseError, UnicodeError) as exc:
@@ -203,12 +259,22 @@ class ScheduleHandlers:
     def post_schedule_job(self, path, match):
         with self._schedule_errors():
             payload = self._read_schedule_json(_MAX_JOB_BODY)
+            _normalize_team_worker_target(payload)
             preflight = _pop_preflight(payload)
             lineage = _inherit_spawn_depth(payload, self.server)
             accepted, result, excerpt, meta = self._schedule_preflight(payload) if preflight else (True, {}, '', None)
             if not accepted:
                 return
-            job = schedule_store.create_job(payload, preflight_excerpt=excerpt, preflight_meta=meta, **lineage)
+            controller, escalated = None, False
+            sid = _watch_target_session_id(payload)
+            if sid and (info := teams.get_team_session(sid, allow_migration=False)):
+                if info['state'].get('enabled', True) is True:
+                    controller, escalated = teams.resolve_active_controller_state(info['config'], info['state'])
+            job = schedule_store.create_job(
+                payload, preflight_excerpt=excerpt, preflight_meta=meta, **lineage,
+                team_controller_role_id=controller, team_escalated_to_coordinator=escalated,
+            )
+            _notify_watch_job(self.server, job, 'created')
             self._schedule_changed()
             self.send_json(201, {'job': job, 'next_runs': _job_preview(job), **result})
 
@@ -262,9 +328,17 @@ class ScheduleHandlers:
                     raise schedule_store.ScheduleValidationError('暂停请求仅接受文本 reason')
                 job = schedule_store.pause_job(job_id, reason=reason)
                 body = {'job': job}
+            elif action == 'extend':
+                if payload.keys() - {'extend_seconds', 'extend_wakeups'}:
+                    raise schedule_store.ScheduleValidationError('续期请求仅接受 extend_seconds 和 extend_wakeups')
+                job = schedule_store.extend_watch(job_id, **payload)
+                keys = ('job_id', 'status', 'expires_at', 'chain_expires_at',
+                        'max_wakeups', 'remaining_wakeups', 'stalled_wakeups')
+                body = {'job': job, 'next_runs': _job_preview(job), 'extended': {key: job[key] for key in keys}}
             elif payload:
                 raise schedule_store.ScheduleValidationError('此操作仅接受空请求体或 {}')
             elif action == 'delete':
+                job = _job_or_404(job_id)
                 if not schedule_store.delete_job(job_id):
                     raise schedule_store.ScheduleValidationError('定时任务不存在', status=404)
                 body = {'ok': True, 'deleted': True, 'job_id': job_id}
@@ -278,6 +352,11 @@ class ScheduleHandlers:
                 return
             if action in {'pause', 'delete'}:
                 self.server.scheduler_engine().cancel_pending_job_runs(job_id)
+            if action == 'delete':
+                _notify_watch_job(self.server, job, 'deleted', status='deleted')
+            elif action in {'pause', 'resume', 'extend'}:
+                _notify_watch_job(self.server, job, {'pause': 'paused', 'resume': 'resumed',
+                                                    'extend': 'extended'}[action])
             self._schedule_changed()
             self.send_json(200, body)
 
@@ -286,5 +365,8 @@ class ScheduleHandlers:
             if self._read_schedule_json(_MAX_ACTION_BODY, allow_empty=True):
                 raise schedule_store.ScheduleValidationError('取消运行仅接受空请求体或 {}')
             run = self.server.scheduler_engine().cancel_run(match.group(1))
+            if run.get('status') in {'running', 'canceled'} and run.get('job_id'):
+                # Canceling a run leaves the watch's schedule intact.
+                _notify_watch_job(self.server, schedule_store.get_job(run['job_id']), 'run_canceled')
             self.server.bump_event_seq()
             self.send_json(200, {'run': run})

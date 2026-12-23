@@ -1,12 +1,14 @@
 """Board follow-up turns on Codex sessions: run through the official app-server, continuing the App
 task itself or its board fork, and recording the fork as a CLI continuation of the App task."""
 import time
+from functools import partial
 
 from app_server_bridge import AppServerBridge
 import cli_continuations
 import followup_outbox
 
 from tatai import paths
+from tatai.core import cli_restart_resume
 from tatai.core.approvals.policy import ASK as TIER_ASK
 from tatai.core.followup_state import _set_followup_state
 from tatai.core.permissions import board_approvals, board_permissions, effective_endpoint, effective_tier
@@ -15,8 +17,22 @@ from tatai.core.transcript_cache import _transcript_lock
 from tatai.hosts.codex.transcript import _find_codex_rollout, _sync_codex_file_entry
 
 
-def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, prompt, read_only, request_id, stage, guest_tool_policy=None):
-    """Start a board follow-up turn on a Codex session through the official app-server (Turbo)."""
+def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, prompt,
+                          read_only, request_id, stage, guest_tool_policy=None, workflow_read_only=False,
+                          internal_worktree_task=None, restart_recovery_attempts=None, restart_parent_request_id=None,
+                          model_provider=None, codex_profile=None):
+    """Start a board follow-up turn through Codex App Server."""
+    channel_options = {key: value for key, value in (
+        ('model_provider', model_provider), ('codex_profile', codex_profile),
+    ) if value}
+    checkpoint = cli_restart_resume.prepare_inflight_cli_turn(
+        board, session_id, provider='codex', request_id=request_id,
+        raw_prompt=prompt, clean_prompt=clean_prompt, cwd=cwd, model=model, effort=effort,
+        image_paths=image_paths, read_only=read_only, workflow_read_only=workflow_read_only,
+        stage=stage, guest_tool_policy=guest_tool_policy, internal_worktree_task=internal_worktree_task,
+        _restart_recovery_attempts=restart_recovery_attempts, _restart_parent_request_id=restart_parent_request_id,
+        **channel_options,
+    )
     root_path = _find_codex_rollout(board, session_id)
     with _transcript_lock(board):
         root_entry = _sync_codex_file_entry(board, f'codex:{session_id}:root', root_path) if root_path else None
@@ -94,7 +110,7 @@ def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image
     bridge = AppServerBridge(
         target_thread_id,
         effective_prompt,
-        board.update_followup,
+        partial(board.update_followup, _cli_request_id=request_id),
         paths.DATA_DIR / 'companion.log',
         model=model,
         effort=effort,
@@ -109,11 +125,14 @@ def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image
         endpoint=endpoint,
         ticket_ttl=perms.ttl_for(endpoint),
         workspace_roots=[cwd] if cwd else (),
+        **channel_options,
     )
     now = time.time()
     with board.lock:
+        cli_restart_resume.record_inflight_cli_turn(board, session_id, dict(checkpoint, started_at=now))
         cur_task = board.sessions.get(session_id)
         if cur_task:
+            cli_restart_resume.clear_previous_cli_turn_result(cur_task)
             cur_task.update(status='running', status_pending=False, prompt_at=now, turn_started_at=now, updated_at=now, last_activity_at=now)
             if model:
                 cur_task['model'] = model
@@ -134,6 +153,9 @@ def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image
             'effort': effort,
             'image_paths': [str(p) for p in image_paths],
             'bridge': bridge,
+            **channel_options,
+            **({'restart_resumed': True, 'suppress_outbox': True}
+               if internal_worktree_task == 'deploy_restart_resume' else {}),
         })
     followup_outbox.sync_from_followup(session_id, request_id, status='starting')
     bridge.start()

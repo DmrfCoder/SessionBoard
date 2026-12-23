@@ -20,6 +20,7 @@ import followup_outbox
 import session_hosts
 
 from tatai import identity, paths
+from tatai.core import concurrency
 from tatai.core.followup_state import _set_followup_state
 from tatai.core.ids import UUID_TEXT
 from tatai.core.observed import persist_observed
@@ -45,9 +46,11 @@ _antigravity_wake_lock = threading.Lock()
 _antigravity_last_wake = 0.0
 _LIBSYSTEM_PIDPATH = []
 _direct_bridge_cache_lock = threading.Lock()
-_direct_bridge_cache = {'ts': None, 'value': False}
-_running_direct_bridge_cache = {'ts': None, 'value': False}
+_direct_bridge_cache = {}
+_running_direct_bridge_cache = {}
 _DIRECT_BRIDGE_CACHE_TTL = 2.0
+_DIRECT_BRIDGE_CACHE_LIMIT = 16
+
 # Gemini's 2.31.0 language server binary includes the PreToolUse overwrite protocol field.
 _MIN_PRE_TOOL_USE_OVERWRITE_VERSION = SemVer(2, 31, 0)
 _OVERWRITE_HUB_CACHE_TTL = 2.0
@@ -328,13 +331,17 @@ def direct_bridge_available(*, gemini_home=None, home=None, require_running=Fals
     if not ANTIGRAVITY_DIRECT_HUB_ENABLED:
         return False
     cache = _running_direct_bridge_cache if require_running else _direct_bridge_cache
-    use_cache = gemini_home is None and home is None and not os.environ.get('TATAI_TEST_GUARD_LOG')
-    if use_cache:
-        now = time.monotonic()
+    if not os.environ.get('TATAI_TEST_GUARD_LOG'):
+        # System bundle fallback is available only when neither path was supplied.
+        key = (str(_resolve_gemini_home(gemini_home=gemini_home, home=home).absolute()),
+               str(Path(home).absolute() if home is not None else Path.home().absolute()),
+               _allow_system_bundles(gemini_home=gemini_home, home=home))
         with _direct_bridge_cache_lock:
-            cached_ts = cache['ts']
-            if cached_ts is not None and (now - cached_ts) < _DIRECT_BRIDGE_CACHE_TTL:
-                return cache['value']
+            cached = cache.get(key)
+            if cached is not None and time.monotonic() - cached[0] < _DIRECT_BRIDGE_CACHE_TTL:
+                return cached[1]
+    else:
+        key = None
     available = False
     if resolve_direct_agentapi(gemini_home=gemini_home, home=home) is not None:
         if discover_local_hubs(gemini_home=gemini_home, home=home):
@@ -342,10 +349,12 @@ def direct_bridge_available(*, gemini_home=None, home=None, require_running=Fals
         elif (not require_running and _allow_system_bundles(gemini_home=gemini_home, home=home)
               and _desktop_bundle_candidates(home=home)):
             available = True
-    if use_cache:
+    if key is not None:
         with _direct_bridge_cache_lock:
-            cache['ts'] = time.monotonic()
-            cache['value'] = available
+            cache.pop(key, None)
+            cache[key] = (time.monotonic(), available)
+            if len(cache) > _DIRECT_BRIDGE_CACHE_LIMIT:
+                del cache[next(iter(cache))]
     return available
 
 
@@ -601,6 +610,8 @@ def run_direct_agentapi_job(
     timeout=DIRECT_AGENTAPI_TIMEOUT,
     run=subprocess.run,
     lsof_runner=None,
+    lane=None,
+    cancel_event=None,
 ):
     """Execute `send_message` or `new_conversation` directly against the owning local hub daemon."""
     job_id = job.get('job_id')
@@ -614,6 +625,72 @@ def run_direct_agentapi_job(
             'stderr': 'agentapi command is not available',
             'conversation_id': None,
         }
+
+    raw_lane = lane if lane is not None else (job.get('lane') if isinstance(job, dict) else None)
+    if raw_lane is None and isinstance(job, dict) and (
+        job.get('internal_team_step') or job.get('is_team_worker')
+    ):
+        raw_lane = concurrency.LANE_WORKER
+    effective_lane = concurrency.normalize_lane(raw_lane, default=concurrency.LANE_PRIORITY)
+    lease = None
+    if not concurrency.antigravity_limiter().held_by_current_thread():
+        # Align with Codex: use progress-aware queueing with at least 120s stall window (instead of
+        # failing after 30s while earlier Antigravity turns are actively progressing).
+        slot_timeout = max(120.0, float(timeout)) if (timeout is None or float(timeout) >= 10.0) else float(timeout)
+        try:
+            lease = concurrency.acquire_slot(
+                'antigravity',
+                lane=effective_lane,
+                cancel_event=cancel_event,
+                timeout=slot_timeout,
+                progress_aware=True,
+            )
+        except concurrency.SlotCancelledError as exc:
+            return {
+                'job_id': job_id,
+                'ok': False,
+                'returncode': 130,
+                'stdout': '',
+                'stderr': str(exc),
+                'conversation_id': None,
+            }
+        except concurrency.SlotTimeoutError as exc:
+            return {
+                'job_id': job_id,
+                'ok': False,
+                'returncode': 124,
+                'stdout': '',
+                'stderr': str(exc),
+                'conversation_id': None,
+            }
+    try:
+        return _run_direct_agentapi_job_unlocked(
+            job,
+            base_cmd=base_cmd,
+            gemini_home=gemini_home,
+            home=home,
+            wake_timeout=wake_timeout,
+            timeout=timeout,
+            run=run,
+            lsof_runner=lsof_runner,
+        )
+    finally:
+        if lease is not None:
+            lease.release()
+
+
+def _run_direct_agentapi_job_unlocked(
+    job,
+    *,
+    base_cmd,
+    gemini_home=None,
+    home=None,
+    wake_timeout=DIRECT_WAKE_TIMEOUT,
+    timeout=DIRECT_AGENTAPI_TIMEOUT,
+    run=subprocess.run,
+    lsof_runner=None,
+):
+    job_id = job.get('job_id')
 
     hubs = discover_local_hubs(gemini_home=gemini_home, home=home)
     if not hubs and wake_timeout > 0:
@@ -813,6 +890,11 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id, *, authoritative=Fal
         board.sessions[sid] = session_row
         antigravity_stops(board).pop(sid, None)
         if sid not in board.followups:
+            recovered = bool(info.get('worktree_recovered'))
+            submitted_at = (
+                existing.get('created_at') or info.get('created_at') or now
+                if recovered else now
+            )
             board.followups[sid] = {
                 'provider': 'antigravity',
                 'transport': 'app_sidecar',
@@ -820,10 +902,11 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id, *, authoritative=Fal
                 'error': None,
                 'approval': None,
                 'updated_at': now,
-                'submitted_at': now,
+                'submitted_at': submitted_at,
                 'client_request_id': launch_req_id,
                 'original_prompt': prompt,
                 **({'internal_team_step': True} if info.get('is_team_worker') else {}),
+                **({'restart_resumed': True} if recovered else {}),
             }
         if stale_tentative_sid:
             mark_deleted = getattr(board, 'mark_observed_deleted', None)
@@ -977,6 +1060,7 @@ def start_direct_antigravity_send(
     cwd=None,
     request_id=None,
     now=None,
+    lane=None,
 ):
     """Run a direct local-hub `send_message` on a background thread without exposing it to Sidecar polling."""
     job = {
@@ -989,6 +1073,8 @@ def start_direct_antigravity_send(
         'request_id': request_id,
         'created_at': time.time() if now is None else float(now),
     }
+    if lane is not None:
+        job['lane'] = concurrency.normalize_lane(lane, default=concurrency.LANE_PRIORITY)
 
     def _worker():
         result = run_direct_agentapi_job(job)
@@ -1019,6 +1105,14 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
     saved_images = [str(p) for p in (spec.get('image_paths') or [])]
     status = 'starting' if connected else 'waiting_relay'
     notice = None if connected else '正在连接 Antigravity 桌面端桥接…'
+    is_team_step = bool(
+        spec.get('internal_team_step')
+        or (isinstance(request_id, str) and request_id.startswith('team_') and not request_id.startswith('team_req_'))
+    )
+    effective_lane = concurrency.normalize_lane(
+        spec.get('lane'),
+        default=concurrency.LANE_WORKER if is_team_step else concurrency.LANE_PRIORITY,
+    )
     with board.lock:
         task = board.sessions.get(session_id)
         if not task:
@@ -1045,7 +1139,7 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
             'model': model,
             'effort': spec.get('effort') if model else None,
             'image_paths': saved_images,
-            **({'internal_team_step': True} if spec.get('internal_team_step') or (isinstance(request_id, str) and request_id.startswith('team_') and not request_id.startswith('team_req_')) else {}),
+            **({'internal_team_step': True} if is_team_step else {}),
             **({'guest_tool_policy': spec['guest_tool_policy']} if spec.get('guest_tool_policy') else {}),
             **({'workflow_read_only': True} if spec.get('workflow_read_only') else {}),
             **({'guest_name': spec['guest_name']} if spec.get('guest_name') else {}),
@@ -1061,6 +1155,7 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
             cwd=task_cwd,
             request_id=request_id,
             now=now,
+            lane=effective_lane,
         )
     job = sidecar.enqueue(
         'send_message',
@@ -1105,6 +1200,7 @@ def send_antigravity_mid_turn_followup(board, session_id, spec) -> dict:
         'request_id': spec['request_id'],
         'created_at': time.time(),
         'mid_turn': True,
+        'lane': concurrency.LANE_PRIORITY,
     }
     if model is None and direct_bridge_available():
         job['cwd'] = cwd

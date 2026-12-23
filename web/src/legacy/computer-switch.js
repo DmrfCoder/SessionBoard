@@ -1,15 +1,21 @@
 // Bridge between Tatai.computers and legacy UI state:
-// lightweight background metrics and hot-swap with isolated per-computer snapshots.
+// Background list and conversation mirrors with isolated per-computer snapshots.
 
 const computerSnapshots=new Map();
 const sessionNodeCachesByComputer=new Map();
 const bgSyncEntries=new Map();
-const MAX_BG_SYNC_COMPUTERS=3;
+const latestMirrorTokens=new Map();
+const localBackgroundRequests=new Set();
+const MAX_BG_SYNC_COMPUTERS=8;
+const MAX_COMPUTER_SNAPSHOTS=MAX_BG_SYNC_COMPUTERS+1;
 const BG_POLL_INTERVAL_MS=60000;
-const MAX_NODE_CACHE_COMPUTERS=4;
+const LOCAL_BG_REQUEST_LIMIT=3;
+const MAX_BG_FOCUS_TASKS=10;
+const MAX_NODE_CACHE_COMPUTERS=8;
 let computerSwitchTimer=0;
 let computerSwitchGen=0;
 let tasksOwnerComputerId='';
+let reconciledActiveComputerId='';
 
 function currentActiveComputerId(){
   return (typeof Tatai!=='undefined'&&Tatai.computers&&typeof Tatai.computers.activeId==='function'?Tatai.computers.activeId():'')||'';
@@ -42,9 +48,25 @@ function activeComputerScope(){
 
 function summarizeTaskMetrics(listItems){
   const active=Array.isArray(listItems)?listItems.filter(t=>t&&!t.board_archived):[];
-  const isPend=t=>typeof isTaskPending==='function'?isTaskPending(t):!!(t.needs_approval||Number(t.pending_approvals||0)>0||t.awaiting==='question'||(t.status==='running'&&t.needs_input));
+  const isPend=t=>typeof isTaskPending==='function'?isTaskPending(t):!!(
+    (t.team?.enabled&&t.team.status!=='running'&&t.team.final_gate_state?.status==='fuse_warning')
+    ||t.needs_approval||Number(t.pending_approvals||0)>0||t.awaiting==='question'||(t.status==='running'&&t.needs_input)
+  );
   const pending=active.filter(isPend).length;
-  const running=active.filter(t=>(t.status==='running'||t.status==='launching'||t.is_draft_creating)&&!isPend(t)).length;
+  const running=active.filter(t=>{
+    if(typeof isRunningListTask==='function')return isRunningListTask(t);
+    if(isPend(t))return false;
+    if(t.status==='running'||t.status==='launching'||t.is_draft_creating)return true;
+    if(Array.isArray(t.async_watches)&&t.async_watches.some(watch=>watch?.status==='active'))return true;
+    const gateErrorCleared=t.team?.final_gate_state?.status==='accepted'
+      &&String(t.last_error||'').startsWith('终验门禁熔断，待人工裁决。');
+    if(t.last_error&&!gateErrorCleared)return false;
+    const callback=t.deploy_callback||t.worktree?.deploy_callback;
+    return t.handoff_report_pending===true||t.worktree_deploy_running===true||t.worktree_conflict_running===true
+      ||(t.team?.status!=='running'&&(callback?.state==='pending'||(
+        callback?.state==='armed'&&['merging','queued','started','deferred_waiting'].includes(callback.batch_state)
+      )));
+  }).length;
   const unread=active.filter(t=>t.unread).length;
   const attention=active.filter(t=>!!(t.unread||t.needs_approval||Number(t.pending_approvals||0)>0||t.awaiting||t.needs_input)).length;
   return {total:active.length,running,unread,pending,attention};
@@ -57,6 +79,22 @@ function summarizeComputerCounts(data){
     total:data.total_count??0,running:data.active_running_count??data.running_count??0,
     unread,pending,attention:data.attention_count??unread+pending
   };
+}
+
+function saveComputerSnapshot(compId,snapshot){
+  computerSnapshots.delete(compId);
+  computerSnapshots.set(compId,snapshot);
+  while(computerSnapshots.size>MAX_COMPUTER_SNAPSHOTS){
+    const activeId=currentActiveComputerId();
+    const evict=[...computerSnapshots.keys()].find(id=>id!==activeId);
+    computerSnapshots.delete(evict);
+  }
+}
+
+function persistedComputerSnapshot(compId){
+  if(typeof boardSnapshotCache==='undefined'||typeof computerCacheScope!=='function')return null;
+  const cached=boardSnapshotCache?.load?.(computerCacheScope(compId));
+  return Array.isArray(cached?.tasks)?{...cached,hydratedFromCache:true}:null;
 }
 
 function captureComputerSnapshot(compId){
@@ -74,7 +112,11 @@ function captureComputerSnapshot(compId){
   const snapshotTasks=realTasks.filter(task=>!pendingIds.has(task.session_id));
   const metrics=summarizeTaskMetrics(snapshotTasks);
   const hydratedFromCache=typeof tasksHydratedFromCache==='boolean'&&tasksHydratedFromCache;
-  computerSnapshots.set(compId,{
+  const foregroundClean=!hydratedFromCache&&(typeof initialTasksLoaded!=='boolean'||initialTasksLoaded)
+    &&!syncFailed&&(typeof refreshBusy==='undefined'||!refreshBusy)
+    &&(typeof refreshAgain==='undefined'||!refreshAgain)&&!kickTimer;
+  const savedAt=Date.now();
+  saveComputerSnapshot(compId,{
     ...(prevSnap||{}),
     tasks:typeof archiveSnapshotTasks==='function'?archiveSnapshotTasks(snapshotTasks,scope):snapshotTasks.map(t=>({...t})),
     selected:selected||null,
@@ -89,7 +131,11 @@ function captureComputerSnapshot(compId){
     unreadCount:metrics.unread,
     totalCount:metrics.total,
     hydratedFromCache,
-    savedAt:Date.now(),
+    mirrorSyncedAt:foregroundClean?savedAt:(prevSnap?.mirrorSyncedAt||0),
+    mirrorDirty:!foregroundClean,
+    mirrorLive:backgroundEventsLive(compId),
+    mirrorToken:latestMirrorTokens.get(compId)??prevSnap?.mirrorToken,
+    savedAt,
   });
 }
 
@@ -163,90 +209,343 @@ function syncActiveComputerMetrics(){
   syncTabBadgeTotal();
 }
 
-function stopBackgroundSync(compId){
+function backgroundMirrorsHidden(){
+  return globalThis.document?.visibilityState==='hidden';
+}
+
+function backgroundEventsLive(id){
+  return Boolean(Tatai.computers?.isEventsLive?.(id));
+}
+
+function markBackgroundDirty(id){
+  const snapshot=computerSnapshots.get(id);
+  if(snapshot)snapshot.mirrorDirty=true;
+  const entry=bgSyncEntries.get(id);
+  if(entry)entry.dirty=true;
+}
+
+function pauseBackgroundSync(entry,{keepList=false,preserveFocus=false}={}){
+  clearTimeout(entry.pollTimer);
+  clearTimeout(entry.eventTimer);
+  entry.pollTimer=entry.eventTimer=null;
+  if(entry.busy||(!keepList&&(entry.focus||!backgroundEventsLive(entry.id))))markBackgroundDirty(entry.id);
+  if(entry.busy)entry.again=true;
+  entry.generation++;
+  entry.abort?.abort();
+  entry.focusTarget=null;
+  if(!preserveFocus)entry.focus?.abort?.abort();
+}
+
+function stopBackgroundSync(compId,{preserveSessionId=null}={}){
   const entry=bgSyncEntries.get(compId);
   if(!entry)return;
-  entry.stopped=true;
-  if(entry.pollTimer){clearTimeout(entry.pollTimer);entry.pollTimer=0;}
-  entry.abort?.abort();
+  const focus=entry.focus;
+  const task=computerSnapshots.get(compId)?.tasks?.find(task=>task.session_id===preserveSessionId);
+  const preserveFocus=Boolean(focus?.sessionId===preserveSessionId&&task?.content_stamp===focus.stamp&&focus.promise);
+  if(preserveFocus){
+    focus.handoffEpoch=currentComputerEpoch();
+    if(typeof inflightPrefetches!=='undefined'&&typeof prefetchSessionKey==='function'){
+      const key=prefetchSessionKey(preserveSessionId);
+      const adopted={key,epoch:focus.handoffEpoch,stamp:focus.stamp,controller:focus.abort,foreground:true,promise:focus.promise};
+      inflightPrefetches.set(key,adopted);
+      focus.promise.finally(()=>{if(inflightPrefetches.get(key)===adopted)inflightPrefetches.delete(key)}).catch(()=>{});
+    }
+  }
+  pauseBackgroundSync(entry,{keepList:compId===currentActiveComputerId(),preserveFocus});
   bgSyncEntries.delete(compId);
 }
 
 function stopAllBackgroundSync(){
-  for(const id of [...bgSyncEntries.keys()])stopBackgroundSync(id);
+  for(const id of bgSyncEntries.keys())stopBackgroundSync(id);
+}
+
+function backgroundRequestCurrent(entry,transport,generation){
+  return bgSyncEntries.get(entry.id)===entry&&entry.generation===generation&&!backgroundMirrorsHidden()
+    &&currentActiveComputerId()!==entry.id&&Tatai.computers.transportFor(entry.id)===transport;
+}
+
+async function fetchBackgroundJson(transport,path,signal,current,ready=()=>true){
+  const local=Tatai.computers.mode==='local';
+  // Reserve HTTP/1.1 connections for the single event stream and foreground requests.
+  while(local&&current()&&localBackgroundRequests.size>=LOCAL_BG_REQUEST_LIMIT){
+    await Promise.race(localBackgroundRequests);
+  }
+  if(!current()||!ready())return null;
+  const request=(async()=>{
+    try{
+      const response=await transport.request(path,{method:'GET',cache:'no-store',priority:'low',signal});
+      if(response?.status===400&&current())return {backgroundHttpStatus:400};
+      if(response?.ok&&current())return await response.json();
+      await response?.body?.cancel?.();
+      return null;
+    }catch(e){
+      return null;
+    }
+  })();
+  if(!local)return request;
+  localBackgroundRequests.add(request);
+  try{return await request;}
+  finally{localBackgroundRequests.delete(request);}
+}
+
+function focusableBackgroundTasks(snapshot){
+  return snapshot.tasks.filter(task=>task?.session_id&&!task.board_archived&&task.is_repo_integrator!==true);
+}
+
+function primaryBackgroundTask(snapshot,ordinary=focusableBackgroundTasks(snapshot)){
+  return snapshot.tasks.find(task=>task?.session_id===snapshot.selected&&!task.board_archived&&!task.is_draft_creating)
+    ||ordinary[0];
+}
+
+function backgroundFocusTasks(snapshot,previous){
+  const ordinary=focusableBackgroundTasks(snapshot);
+  const primary=primaryBackgroundTask(snapshot,ordinary);
+  const previousTasks=new Map((previous?.tasks||[]).map(task=>[task.session_id,task]));
+  const activity=task=>Number(task.last_activity_at||task.updated_at||0);
+  const important=task=>{
+    const old=previousTasks.get(task.session_id);
+    return Boolean(['running','launching','starting'].includes(task.status)||task.is_draft_creating||task.team?.status==='running'
+      ||task.needs_approval||task.pending_approvals>0||task.awaiting||task.needs_input||task.status_pending
+      ||task.desktop_awaiting_question||task.team?.status==='paused_checkpoint'||task.team?.status==='failed'
+      ||task.team?.final_gate_state?.status==='fuse_warning'
+      ||task.unread||old&&(old.content_stamp!==task.content_stamp||old.status!==task.status));
+  };
+  const ranked=ordinary.filter(task=>task!==primary).sort((a,b)=>Number(important(b))-Number(important(a))||activity(b)-activity(a));
+  return [primary,...ranked].filter(Boolean).slice(0,MAX_BG_FOCUS_TASKS);
+}
+
+function warmBackgroundFocus(entry,snapshot,previous){
+  if(typeof messageCache==='undefined'||typeof conversationMessagesPath!=='function')return;
+  entry.focusTarget={snapshot,tasks:backgroundFocusTasks(snapshot,previous)};
+  if(entry.focus?.sessionId){
+    const latest=snapshot.tasks.find(task=>task.session_id===entry.focus.sessionId);
+    if(!latest||latest.content_stamp!==entry.focus.stamp)entry.focus.abort?.abort();
+  }
+  drainBackgroundFocus(entry);
+}
+
+function drainBackgroundFocus(entry){
+  if(entry.focus||!entry.focusTarget||backgroundMirrorsHidden()||currentActiveComputerId()===entry.id
+    ||bgSyncEntries.get(entry.id)!==entry)return;
+  const transport=Tatai.computers.transportFor(entry.id);
+  if(!transport)return;
+  const {generation}=entry;
+  const job=entry.focus={abort:typeof AbortController==='function'?new AbortController():null,sessionId:null,stamp:null,promise:null};
+  const current=()=>!job.abort?.signal.aborted&&(job.handoffEpoch
+    ? !backgroundMirrorsHidden()&&currentActiveComputerId()===entry.id&&currentComputerEpoch()===job.handoffEpoch
+    : backgroundRequestCurrent(entry,transport,generation));
+  const foreground=()=>!job.handoffEpoch&&typeof foregroundMessagesBusy==='function'&&foregroundMessagesBusy();
+  job.promise=(async()=>{
+    try{
+      while(current()&&entry.focusTarget&&!job.handoffEpoch){
+        const {snapshot:target,tasks:focusTasks}=entry.focusTarget;
+        entry.focusTarget=null;
+        for(const [index,task] of focusTasks.entries()){
+          if(!current()||job.handoffEpoch)break;
+          const id=task.session_id;
+          job.sessionId=id;job.stamp=task.content_stamp;
+          const upToDate=()=>{
+            const latest=job.handoffEpoch&&tasksOwnerComputerId===entry.id
+              ?tasks.find(row=>row.session_id===id)
+              :(computerSnapshots.get(entry.id)||target).tasks.find(row=>row.session_id===id);
+            return current()&&latest?.content_stamp===job.stamp;
+          };
+          const cached=messageCache.peekFor(entry.id,id)||await messageCache.loadFor(entry.id,id);
+          if(!upToDate())continue;
+          if(task.content_stamp&&cached?.stamp===task.content_stamp)continue;
+          const old=cached?.messages||[];
+          const path=conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp);
+          let data;
+          while(upToDate()){
+            const pending=foreground();
+            if(pending?.then){await waitForMessageSource(pending,job.abort?.signal);continue}
+            if(pending)break;
+            let yielded=false;
+            data=await fetchBackgroundJson(transport,path,job.abort?.signal,upToDate,()=>{
+              yielded=Boolean(foreground());return !yielded;
+            });
+            if(!yielded)break;
+          }
+          if(!data||(!Array.isArray(data.messages)&&!data.unchanged)||!upToDate())continue;
+          let merged=mergeMessages(old,data);
+          if(merged===null&&old.length){
+            data=await fetchBackgroundJson(transport,conversationMessagesPath(id,0),job.abort?.signal,upToDate);
+            if(!data||!upToDate())continue;
+            merged=mergeMessages([],data);
+          }
+          if(merged!==null){
+            messageCache.saveFor(entry.id,id,merged,data.revision,data.stamp??task.content_stamp,{source:index===0?'active':'prefetch'});
+            if(job.handoffEpoch)return {...data,unchanged:false,start:undefined,messages:merged};
+          }
+        }
+      }
+      return null;
+    }catch{return null}
+    finally{
+      if(entry.focus===job)entry.focus=null;
+      drainBackgroundFocus(entry);
+    }
+  })();
 }
 
 async function syncBackgroundComputer(compId){
   const entry=bgSyncEntries.get(compId);
-  if(!entry||entry.stopped||entry.busy||globalThis.document?.visibilityState==='hidden')return;
+  if(!entry||backgroundMirrorsHidden()||currentActiveComputerId()===compId)return;
+  if(entry.busy){entry.again=true;return;}
   const computers=Tatai.computers;
-  if(computers.activeId?.()===compId){stopBackgroundSync(compId);return;}
   const transport=computers.transportFor(compId);
-  if(!transport)return;
+  if(!transport){scheduleBgPoll(compId);return;}
 
-  const current=()=>!entry.stopped&&globalThis.document?.visibilityState!=='hidden'&&
-    computers.activeId?.()!==compId&&computers.transportFor(compId)===transport;
+  const {generation,token}=entry;
+  const current=()=>backgroundRequestCurrent(entry,transport,generation);
   entry.busy=true;
+  entry.again=false;
+  const controller=entry.abort=typeof AbortController==='function'?new AbortController():null;
   try{
-    if(typeof computers.syncBackgroundMetrics==='function'){
-      await computers.syncBackgroundMetrics(compId,{force:false});
-      return;
+    const shared=typeof sessionsSyncState==='function'&&typeof buildSessionsRequestPath==='function'
+      &&typeof applySessionsResponsePayload==='function'&&typeof computerCacheScope==='function';
+    const syncState=shared?sessionsSyncState(computerCacheScope(compId)):null;
+    let data=await fetchBackgroundJson(transport,shared?buildSessionsRequestPath(syncState,{wantArchived:false}):'/api/sessions',controller?.signal,current);
+    if(data?.backgroundHttpStatus===400&&shared){
+      syncState.legacyFullOnly=true;
+      data=await fetchBackgroundJson(transport,'/api/sessions',controller?.signal,current);
     }
-
-    const controller=typeof AbortController==='function'?new AbortController():null;
-    entry.abort=controller;
-    const options={method:'GET',cache:'no-store'};
-    if(controller)options.signal=controller.signal;
-    let res=await transport.request('/api/summary',options);
     if(!current())return;
-    const legacy=res?.status===404||res?.status===403;
-    if(legacy)res=await transport.request('/api/sessions',options);
-    if(!res?.ok||!current())return;
-    const data=await res.json();
-    if(!data||!current()||(legacy&&!Array.isArray(data.sessions)))return;
-    computers.reportMetrics?.(compId,legacy?summarizeTaskMetrics(data.sessions):summarizeComputerCounts(data));
+    let sessions=shared?applySessionsResponsePayload(syncState,data):data?.sessions;
+    if(sessions===null&&shared){
+      syncState.rev='';
+      data=await fetchBackgroundJson(transport,buildSessionsRequestPath(syncState,{wantArchived:false}),controller?.signal,current);
+      if(!current())return;
+      sessions=applySessionsResponsePayload(syncState,data);
+    }
+    if(!Array.isArray(sessions)||!current())return;
+    if(typeof syncRunningRecentFinishedFor==='function')syncRunningRecentFinishedFor(compId,sessions);
+    const previous=computerSnapshots.get(compId)||persistedComputerSnapshot(compId);
+    const metrics=summarizeTaskMetrics(sessions);
+    entry.dirty=entry.again||entry.eventTimer!==null;
+    const snapshot={
+      ...previous,
+      tasks:sessions,
+      installedHosts:data.installed_hosts||previous?.installedHosts||null,
+      antigravityStatus:data.antigravity||previous?.antigravityStatus||null,
+      hydratedFromCache:false,
+      mirrorSyncedAt:Date.now(),
+      mirrorDirty:entry.dirty,
+      mirrorToken:token,
+      mirrorLive:backgroundEventsLive(compId),
+      totalCount:metrics.total,
+      runningCount:metrics.running,
+      unreadCount:metrics.unread,
+    };
+    saveComputerSnapshot(compId,snapshot);
+    if(typeof boardSnapshotCache!=='undefined'&&typeof computerCacheScope==='function'){
+      boardSnapshotCache?.save?.(computerCacheScope(compId),snapshot);
+    }
+    computers.reportMetrics?.(compId,metrics);
+    syncTabBadgeTotal();
+    if(current())warmBackgroundFocus(entry,snapshot,previous);
   }catch(e){
-    // Background metrics are best effort.
+    // Keep the known list until the next change or fallback poll.
   }finally{
     entry.busy=false;
     entry.abort=null;
+    if(bgSyncEntries.get(compId)===entry&&!backgroundMirrorsHidden()){
+      if(entry.again&&entry.eventTimer===null)scheduleBackgroundChange(entry);
+      scheduleBgPoll(compId);
+    }
   }
 }
 
 function scheduleBgPoll(compId){
   const entry=bgSyncEntries.get(compId);
-  if(!entry||entry.stopped||globalThis.document?.visibilityState==='hidden')return;
-  entry.pollTimer=setTimeout(async()=>{
-    entry.pollTimer=0;
-    await syncBackgroundComputer(compId);
-    if(bgSyncEntries.get(compId)===entry)scheduleBgPoll(compId);
-  },BG_POLL_INTERVAL_MS);
+  if(!entry)return;
+  if(backgroundEventsLive(compId)||backgroundMirrorsHidden()){
+    clearTimeout(entry.pollTimer);
+    entry.pollTimer=null;
+  }else if(entry.pollTimer===null){
+    entry.pollTimer=setTimeout(()=>{
+      entry.pollTimer=null;
+      if(!backgroundEventsLive(compId))void syncBackgroundComputer(compId);
+    },BG_POLL_INTERVAL_MS);
+  }
 }
 
-function ensureBackgroundSync(compId){
-  if(!compId||bgSyncEntries.has(compId))return;
-  bgSyncEntries.set(compId,{busy:false,stopped:false,abort:null,pollTimer:0});
-  syncBackgroundComputer(compId);
-  // The relay pool already polls all warm peers on its own timer.
-  if(typeof Tatai.computers.syncBackgroundMetrics!=='function')scheduleBgPoll(compId);
+function scheduleBackgroundChange(entry,{immediate=false}={}){
+  if(backgroundMirrorsHidden())return;
+  if(entry.busy){entry.again=true;return;}
+  if(immediate){
+    clearTimeout(entry.eventTimer);
+    entry.eventTimer=null;
+    void syncBackgroundComputer(entry.id);
+    return;
+  }
+  if(entry.eventTimer!==null)return;
+  entry.eventTimer=setTimeout(()=>{
+    entry.eventTimer=null;
+    void syncBackgroundComputer(entry.id);
+  },Tatai.computers.mode==='local'?20:350);
 }
 
 function reconcileBackgroundSync(computers,currentActiveId){
-  if(globalThis.document?.visibilityState==='hidden'||typeof Tatai==='undefined'||!Tatai.computers||typeof Tatai.computers.transportFor!=='function')return;
-  const activeIdNow=currentActiveId||Tatai.computers.activeId?.()||'';
+  if(typeof Tatai==='undefined'||typeof Tatai.computers?.transportFor!=='function'
+    ||Tatai.shareGuest?.active||(typeof isShareGuest==='function'&&isShareGuest()))return;
+  const activeIdNow=currentActiveId||currentActiveComputerId();
+  reconciledActiveComputerId=activeIdNow;
   const items=Array.isArray(computers)?computers:(Tatai.computers.list?.()||[]);
   const desired=new Set();
   for(const item of items){
-    if(!item||!item.id||item.id===activeIdNow)continue;
-    if(item.state!=='connected')continue;
+    if(!item?.id||item.id===activeIdNow||item.state!=='connected')continue;
     if(desired.size>=MAX_BG_SYNC_COMPUTERS)break;
     desired.add(item.id);
   }
-  for(const existingId of [...bgSyncEntries.keys()]){
-    if(!desired.has(existingId))stopBackgroundSync(existingId);
+  for(const id of bgSyncEntries.keys()){
+    if(desired.has(id))continue;
+    if(id!==activeIdNow)markBackgroundDirty(id);
+    stopBackgroundSync(id);
   }
-  for(const targetId of desired){
-    ensureBackgroundSync(targetId);
+  for(const id of desired){
+    if(bgSyncEntries.has(id))continue;
+    const snapshot=computerSnapshots.get(id);
+    const dirty=!snapshot?.mirrorSyncedAt||snapshot.mirrorDirty||!backgroundEventsLive(id);
+    const knownRev=items.find(item=>item?.id===id)?.mirrorRev;
+    const token=snapshot?.mirrorToken??latestMirrorTokens.get(id)??(knownRev==null?undefined:String(knownRev));
+    const entry={id,dirty,busy:false,again:false,token,generation:0,
+      abort:null,pollTimer:null,eventTimer:null,focus:null,focusTarget:null};
+    bgSyncEntries.set(id,entry);
+    if(dirty)scheduleBackgroundChange(entry,{immediate:true});
+    scheduleBgPoll(id);
+  }
+}
+
+function onBackgroundComputerEvent(evt){
+  const {id,source,token}=evt;
+  const entry=bgSyncEntries.get(id);
+  if(source==='status'){
+    if(!backgroundEventsLive(id))markBackgroundDirty(id);
+    if(!entry)return;
+    scheduleBgPoll(id);
+    if(entry.dirty&&backgroundEventsLive(id))scheduleBackgroundChange(entry);
+    return;
+  }
+  if(source!=='sse'&&source!=='peer-sse'&&source!=='resume')return;
+  if(evt.state==='removed')latestMirrorTokens.delete(id);
+  if(evt.connected===false){markBackgroundDirty(id);return;}
+  const previous=entry?.token??latestMirrorTokens.get(id)??computerSnapshots.get(id)?.mirrorToken;
+  if(token!==undefined)latestMirrorTokens.set(id,token);
+  if(source!=='resume'&&token!==undefined&&token===previous)return;
+  if(entry&&token!==undefined)entry.token=token;
+  // The active list is refreshed by live-updates. Keep its saved mirror dirty
+  // until the next background fetch so a rapid return cannot skip validation.
+  if(id===currentActiveComputerId()&&!computerSnapshots.has(id))return;
+  markBackgroundDirty(id);
+  if(entry)scheduleBackgroundChange(entry);
+}
+
+function resumeBackgroundMirrors(){
+  reconcileBackgroundSync();
+  for(const entry of bgSyncEntries.values()){
+    if(entry.dirty&&!entry.busy)scheduleBackgroundChange(entry,{immediate:true});
+    scheduleBgPoll(entry.id);
   }
 }
 
@@ -254,16 +553,23 @@ function handleComputerSwitched(detail){
   if(!detail)return;
   if(typeof closeTeamMentionPopover==='function')closeTeamMentionPopover();
   const prevId=detail.prevId,nextId=detail.id;
+  if(typeof Tatai!=='undefined')Tatai.quickLinks?.update();
+  const urlTarget=typeof consumePendingUrlTarget==='function'?consumePendingUrlTarget(nextId):null;
+  const targetSessionId=urlTarget?.sessionId||null;
+  if(!urlTarget&&typeof cancelPendingUrlPeer==='function')cancelPendingUrlPeer();
   if(prevId&&prevId!==nextId){
     if(selected&&(!tasksOwnerComputerId||tasksOwnerComputerId===prevId))promptDrafts.save(selected,$('prompt')?.value||'');
     if(!tasksOwnerComputerId||tasksOwnerComputerId===prevId)saveComputerNodeCaches(prevId);
     captureComputerSnapshot(prevId);
   }
+  if(typeof activateRunningTracker==='function')activateRunningTracker(nextId);
   computerSwitchGen++;
   const epoch=currentComputerEpoch();
 
-  // The new active computer no longer needs background summary polling.
-  stopBackgroundSync(nextId);
+  // Foreground requests now own this computer's list and conversation.
+  const nextSnapshot=computerSnapshots.get(nextId);
+  const wantedFocus=targetSessionId||primaryBackgroundTask(nextSnapshot||{tasks:[]})?.session_id;
+  stopBackgroundSync(nextId,{preserveSessionId:wantedFocus});
 
   // Cancel all in-flight streams, timers, and transient overlays from the previous computer.
   clearTimeout(pollTimer);pollTimer=null;
@@ -317,25 +623,9 @@ function handleComputerSwitched(detail){
   if(typeof queuedEditingId!=='undefined')queuedEditingId=null;
   if(typeof queuedBusyId!=='undefined')queuedBusyId=null;
 
-  let snap=computerSnapshots.get(nextId);
-  if(!snap&&nextId&&typeof boardSnapshotCache!=='undefined'&&boardSnapshotCache&&typeof boardSnapshotCache.load==='function'&&typeof computerCacheScope==='function'){
-    const persisted=boardSnapshotCache.load(computerCacheScope(nextId));
-    if(persisted&&Array.isArray(persisted.tasks)&&persisted.tasks.length){
-      snap={
-        tasks:persisted.tasks,
-        selected:persisted.selected,
-        installedHosts:persisted.installedHosts,
-        hostFilter:'all',
-        statusFilter:'all',
-        taskSearchQuery:'',
-        listScrollTop:0,
-        antigravityStatus:null,
-        modelCatalog:[],
-        hydratedFromCache:true,
-        savedAt:persisted.savedAt||0,
-      };
-    }
-  }
+  const snap=computerSnapshots.get(nextId)||(nextId?persistedComputerSnapshot(nextId):null);
+  const liveMirror=Boolean(snap&&!snap.hydratedFromCache&&snap.mirrorSyncedAt>0&&!snap.mirrorDirty
+    &&backgroundEventsLive(nextId));
   const targetScope=activeComputerScope();
   let cachedTasks=snap?.tasks.map(t=>({...t}))||[];
   if(typeof applySessionListOverrides==='function')cachedTasks=applySessionListOverrides(cachedTasks,{scope:targetScope,authoritative:false});
@@ -355,6 +645,7 @@ function handleComputerSwitched(detail){
   globalThis.Tatai?.quotaUsage?.close();
   if(hasWarmSnap){
     tasks=cachedTasks;
+    if(typeof initialTasksLoaded==='boolean'&&liveMirror)initialTasksLoaded=true;
     if(typeof tasksHydratedFromCache==='boolean')tasksHydratedFromCache=!!snap?.hydratedFromCache;
     tasksOwnerComputerId=nextId;
     antigravityStatus=snap?.antigravityStatus||null;
@@ -362,7 +653,7 @@ function handleComputerSwitched(detail){
     modelCatalog=Array.isArray(snap?.modelCatalog)?[...snap.modelCatalog]:[];
     globalThis.modelCatalog=modelCatalog;
     hostFilter=snap?.hostFilter||'all';
-    statusFilter=snap?.statusFilter||'all';
+    statusFilter=normalizeStatusFilter(snap?.statusFilter);
     showArchived=statusFilter==='archived';
     taskSearchQuery=snap?.taskSearchQuery||'';
     const searchInput=$('task-search');
@@ -386,8 +677,12 @@ function handleComputerSwitched(detail){
     renderList();
     if(list&&snap?.listScrollTop)list.scrollTop=snap.listScrollTop;
     const realTasks=tasks.filter(task=>!task.is_draft_creating);
-    const wanted=snap?.selected&&realTasks.some(x=>x.session_id===snap.selected)?snap.selected:(realTasks.find(x=>!x.board_archived)?.session_id||realTasks[0]?.session_id||null);
-    if(wanted&&matchMedia('(min-width:761px)').matches){
+    const restoredSelection=realTasks.find(task=>task.session_id===snap?.selected);
+    const wanted=liveMirror?primaryBackgroundTask({tasks:realTasks,selected:snap.selected})?.session_id
+      :restoredSelection?.session_id||realTasks.find(task=>!task.board_archived)?.session_id||realTasks[0]?.session_id;
+    if(targetSessionId){
+      select(targetSessionId,true,{skipNetworkIfFresh:liveMirror});
+    }else if(wanted&&matchMedia('(min-width:761px)').matches){
       select(wanted,false,{skipNetworkIfFresh:true});
     }else{
       select(null,false);
@@ -415,12 +710,25 @@ function handleComputerSwitched(detail){
       searchToggle.setAttribute('aria-expanded','false');
       searchToggle.classList?.remove?.('is-open','has-query');
     }
-    select(null,false);
     const targetName=detail.next?.name||'远程电脑';
-    if(typeof loadingListNode==='function')list.replaceChildren(loadingListNode('正在连接「'+targetName+'」…'));
-    else renderComputerLoadingSkeleton();
-    const loadingView=typeof loadingConversationNode==='function'?loadingConversationNode('正在连接「'+targetName+'」并加载会话…'):empty('正在连接「'+targetName+'」并读取会话…');
-    messages.replaceChildren(loadingView);
+    if(targetSessionId){
+      select(targetSessionId,true);
+      if(typeof loadingListNode==='function')list.replaceChildren(loadingListNode('正在连接「'+targetName+'」…'));
+      else renderComputerLoadingSkeleton();
+    }else{
+      select(null,false);
+      if(typeof loadingListNode==='function')list.replaceChildren(loadingListNode('正在连接「'+targetName+'」…'));
+      else renderComputerLoadingSkeleton();
+      const loadingView=typeof loadingConversationNode==='function'?loadingConversationNode('正在连接「'+targetName+'」并加载会话…'):empty('正在连接「'+targetName+'」并读取会话…');
+      messages.replaceChildren(loadingView);
+    }
+  }
+  if(typeof syncUrlForActiveComputer==='function'&&typeof location!=='undefined'&&typeof history!=='undefined'){
+    syncUrlForActiveComputer({
+      taskId:targetSessionId||selected,
+      preserveTaskPath:Boolean(targetSessionId),
+      peerOverride:detail.next||nextId,
+    });
   }
 
   // Keep connection indicator calm when switching to a background-synced computer.
@@ -442,32 +750,42 @@ function handleComputerSwitched(detail){
   connectEvents();
   if(typeof renderSessionRefBar==='function')renderSessionRefBar();
   schedulePoll();
-  if(globalThis.document?.visibilityState!=='hidden'){
+  if(!liveMirror&&!backgroundMirrorsHidden()){
     Promise.resolve(refresh()).finally(()=>{
       if(!isCurrentComputerEpoch(epoch))return;
       clearTimeout(computerSwitchTimer);
       $('shell')?.classList?.remove?.('is-computer-switching');
-    });
+    }).catch(()=>{});
   }
-  if(!modelCatalog.length)loadModels();
   if(typeof resetTeamCatalogForActiveComputer==='function')resetTeamCatalogForActiveComputer();
-  if(typeof loadTeamCatalog==='function')loadTeamCatalog(true);
-  loadUsageLimits();
-  if(typeof loadAidenUsage==='function')loadAidenUsage();
-  loadClaudeUsage();
-  loadAntigravityUsage();
-  Tatai.approvals?.loadPermissions?.({force:true});
-  Tatai.health?.refreshSummary?.();
+  for(const load of [
+    ()=>{if(!modelCatalog.length) return loadModels();},
+    ()=>typeof loadTeamCatalog==='function'?loadTeamCatalog(true):null,
+    ()=>loadUsageLimits(),
+    ()=>typeof loadAidenUsage==='function'?loadAidenUsage():null,
+    ()=>loadClaudeUsage(),
+    ()=>loadAntigravityUsage(),
+    ()=>Tatai.approvals?.loadPermissions?.({force:true}),
+    ()=>Tatai.health?.refreshSummary?.(),
+  ]){
+    void Promise.resolve().then(()=>{if(isCurrentComputerEpoch(epoch))return load();}).catch(()=>{});
+  }
   reconcileBackgroundSync(Tatai.computers?.list?.(),nextId);
 }
 
 if(typeof Tatai!=='undefined'&&Tatai.computers){
+  if(!Tatai.shareGuest?.active&&!(typeof isShareGuest==='function'&&isShareGuest())){
+    Tatai.computers.subscribeEvents?.(onBackgroundComputerEvent,{mirrorsSessions:true});
+  }
   if(typeof Tatai.computers.subscribeSwitch==='function'){
     Tatai.computers.subscribeSwitch(handleComputerSwitched);
   }
   if(typeof Tatai.computers.subscribe==='function'){
     Tatai.computers.subscribe((computers,activeIdNow)=>{
-      reconcileBackgroundSync(computers,activeIdNow);
+      // Managers publish the new active id before the switch captures the outgoing view.
+      if(activeIdNow&&activeIdNow!==reconciledActiveComputerId){
+        void Promise.resolve().then(()=>reconcileBackgroundSync());
+      }else reconcileBackgroundSync(computers,activeIdNow);
       syncTabBadgeTotal();
     });
     reconcileBackgroundSync(Tatai.computers.list?.(),Tatai.computers.activeId?.());
@@ -478,10 +796,10 @@ if(typeof Tatai!=='undefined'&&Tatai.computers){
 if(typeof document!=='undefined'&&typeof document.addEventListener==='function'){
   document.addEventListener('visibilitychange',()=>{
     if(document.visibilityState==='visible'){
-      reconcileBackgroundSync();
+      resumeBackgroundMirrors();
       if(typeof loadTeamCatalog==='function'&&!(typeof isShareGuest==='function'&&isShareGuest()))loadTeamCatalog(true);
     }else if(document.visibilityState==='hidden'){
-      stopAllBackgroundSync();
+      for(const entry of bgSyncEntries.values())pauseBackgroundSync(entry);
     }
   });
 }
@@ -489,6 +807,6 @@ if(typeof document!=='undefined'&&typeof document.addEventListener==='function')
 if(typeof addEventListener==='function'){
   addEventListener('pagehide',stopAllBackgroundSync);
   addEventListener('pageshow',event=>{
-    if(event?.persisted)reconcileBackgroundSync();
+    if(event?.persisted)resumeBackgroundMirrors();
   });
 }

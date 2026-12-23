@@ -51,6 +51,15 @@ _PROBE_ERROR_STDERR = re.compile(
 )
 
 
+def _notify_todo_sink(board, method_name, *args, **kwargs):
+    try:
+        fn = getattr(board, 'notify_todo_sink', None)
+        if callable(fn):
+            fn(method_name, *args, **kwargs)
+    except Exception:
+        pass
+
+
 class _Stopped(Exception):
     pass
 
@@ -117,8 +126,13 @@ def _message_time(value, default):
 def _signal_process_group(proc, sig):
     try:
         os.killpg(proc.pid, sig)
-    except ProcessLookupError:
-        pass
+    except (ProcessLookupError, PermissionError):
+        # macOS can report EPERM for a group containing only zombies.
+        if proc.poll() is None:
+            try:
+                os.kill(proc.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
 
 
 def _stop_process_group(proc):
@@ -562,7 +576,8 @@ class ScheduleEngine:
                         self._finish(job, run, 'skipped', summary='异步守望已暂停或注销')
                     return
                 entry.job = job = current_job
-                if self._watch_now(entry) >= job['expires_at']:
+                chain = schedule_store.watch_chain_state(job['root_run_id'])
+                if self._watch_now(entry) >= job['expires_at'] or chain['remaining_wakeups'] <= 0:
                     self._wake_watch(entry, 'expired')
                 elif job['target_kind'] == 'script_check':
                     self._script(entry)
@@ -603,10 +618,10 @@ class ScheduleEngine:
     def _mark_watch_pause_unread(self, job, run):
         current = schedule_store.get_job(job['job_id'])
         # A pause/cancel or retry can supersede the failed run before it is published.
-        if not current or current['status'] != 'paused_error':
+        if not current or (current['status'] != 'paused_error' and not schedule_store.is_watch_parked(current)):
             return
         sid = current['created_by_session_id']
-        if not sid or schedule_store.session_has_active_watch(sid):
+        if not sid:
             return
         when = run['finished_at']
         with self.board.lock:
@@ -701,6 +716,11 @@ class ScheduleEngine:
         while True:
             self._check_deadline(entry, deadline)
             team = teams.is_team_session(root)
+            if not team:
+                owner_root = teams.root_for_worker_session(root)
+                if owner_root and teams.is_team_session(owner_root):
+                    root = owner_root
+                    team = True
             sid = root if team else teams.resolve_single_model_target(root) or root
             with board.lock:
                 task = dict(board.sessions.get(sid) or {})
@@ -733,7 +753,7 @@ class ScheduleEngine:
         if not run or run['status'] != 'running':
             return False
         job = schedule_store.get_job(entry.job['job_id'])
-        return bool(job and job['status'] != 'paused')
+        return bool(job and (job['status'] != 'paused' or schedule_store.is_watch_parked(job)))
 
     def _reserve_followup(self, entry, sid, request_id):
         with self._lock:
@@ -790,6 +810,7 @@ class ScheduleEngine:
         reservation = {
             'provider': provider, 'client_request_id': request_id, 'status': 'starting',
             'submitted_at': self.clock(), 'original_prompt': clean_display, '_schedule_admission': True,
+            'system_trigger_kind': system_trigger.get('kind'), 'input_kind': 'scheduled', 'intent_source': 'schedule',
             'suppress_outbox': True,
         }
         with board.lock:
@@ -807,6 +828,7 @@ class ScheduleEngine:
         spec = {
             'provider': provider, 'request_id': request_id, 'clean_prompt': clean_display,
             'raw_prompt': prompt, 'prompt': delivered_prompt, 'system_trigger': system_trigger,
+            'system_trigger_kind': system_trigger.get('kind'),
             'model': config.get('model'), 'effort': config.get('effort'),
             'input_kind': 'scheduled', 'intent_source': 'schedule',
         }
@@ -854,7 +876,8 @@ class ScheduleEngine:
             'folderPath': config['cwd'], 'prompt': prompt,
             'worktree_mode': mode,
         }
-        for key in ('model', 'effort', 'team', 'referenced_sessions', 'worktree_base_ref', 'worktree_auto_merge'):
+        for key in ('model', 'effort', 'team', 'referenced_sessions', 'worktree_base_ref', 'worktree_auto_merge',
+                    'worktree_auto_deploy'):
             if key in config:
                 payload[key] = config[key]
         if team_id:
@@ -946,7 +969,8 @@ class ScheduleEngine:
                 if live_request_id in launch_ids:
                     request_id = live_request_id
                 if not live_request_id or live_request_id == request_id:
-                    followup.update(client_request_id=request_id, suppress_outbox=True)
+                    followup.update(client_request_id=request_id, suppress_outbox=True, system_trigger_kind='schedule_new',
+                                    input_kind='scheduled', intent_source='schedule')
         data_dir = getattr(self.board, 'data_dir', None)
         for rid in launch_ids:
             turn_triggers.bind_turn_trigger_session(rid, sid, data_dir=data_dir)
@@ -1057,7 +1081,7 @@ class ScheduleEngine:
     def _successful_turn(self, run, summary, is_team, flags):
         handed_off = (
             flags.get('last_turn_outcome') == 'awaiting_async' if is_team else
-            bool(schedule_store.has_active_watch(run['target_session_id'], created_after=run['started_at']))
+            bool(schedule_store.has_active_watch(run['target_session_id'], armed_after=run['started_at']))
         )
         return {'status': 'succeeded', 'summary': summary or None, 'handed_off': handed_off}
 
@@ -1164,7 +1188,7 @@ class ScheduleEngine:
             excerpt = observation['excerpt'] if observation and not failed else '\n'.join(filter(None, output))
             self._check(entry)
             current = self._record_check(entry, excerpt, meta_updates=meta_updates)
-            expired = self._watch_now(entry) >= job['expires_at']
+            expired = current and self._watch_now(entry) >= current['expires_at']
             if result['status'] != 'canceled' and (expired or result['status'] == 'triggered'):
                 fields = {key: result[key] for key in ('exit_code', 'stdout_tail', 'stderr_tail')}
                 if observation_summary is not None:
@@ -1223,9 +1247,6 @@ class ScheduleEngine:
     def _wake_watch(self, entry, trigger, *, from_script=False, final_error=None, terminal_status='completed'):
         self._check(entry)
         now = self._watch_now(entry)
-        if now >= entry.job['expires_at']:
-            trigger = 'expired'
-            terminal_status, final_error = 'completed', None
         spent = schedule_store.consume_watch_wakeup(
             entry.job['job_id'], now=now, run_id=entry.run['run_id'], trigger=trigger,
             final_error=final_error, terminal_status=terminal_status,
@@ -1234,9 +1255,14 @@ class ScheduleEngine:
             if trigger == 'probe_error':
                 self._finish(entry.job, entry.run, 'failed', error=final_error)
             else:
-                self._finish(entry.job, entry.run, 'skipped', summary='异步守望已暂停、注销或用尽唤醒预算')
+                self._finish(entry.job, entry.run, 'skipped', summary='异步守望已暂停、注销、续期或用尽唤醒预算')
             return
         entry.job = spent
+        sid = schedule_store._followup_config(spent).get('session_id') or spent.get('created_by_session_id')
+        if sid:
+            _notify_todo_sink(self.board, 'notify_watch_changed', sid, job_id=spent['job_id'],
+                              status=spent['status'], event_kind='wakeup')
+        trigger = spent['watch_trigger']
         entry.run.update(watch_trigger=trigger, triggered_condition=trigger != 'probe_error')
         self._bump()
         if from_script:
@@ -1251,9 +1277,13 @@ class ScheduleEngine:
         base_prompt = target['prompt']
         chain = schedule_store.watch_chain_state(job['root_run_id'])
         remaining = chain['remaining_wakeups']
-        context = {key: meta[key] for key in ('external_ids', 'artifact_paths', 'next_action', 'summary')}
+        stage_expired = run['watch_trigger'] == 'stage_expired'
+        parked = schedule_store.is_watch_parked(job)
+        context = {key: meta[key] for key in ('external_ids', 'artifact_paths', 'next_action', 'stage', 'summary')}
         context.update(root_run_id=job['root_run_id'], remaining_wakeups=remaining,
                        expires_at=job['expires_at'], watch_trigger=run['watch_trigger'],
+                       chain_expires_at=chain['expires_at'], stalled_wakeups=chain['stalled_wakeups'],
+                       stage_expired=stage_expired,
                        stdout_tail=run['stdout_tail'], stderr_tail=run['stderr_tail'],
                        last_check_excerpt=meta['last_check_excerpt'])
         instructions = '请沿用已提交的外部作业及产物，严禁重复提交已有外部作业。'
@@ -1267,11 +1297,16 @@ class ScheduleEngine:
                 instructions += '本守望已用尽裁判次数。请核对原作业，并将离散 state 与易变 detail 分开。'
         if run['watch_trigger'] == 'probe_error':
             context.update(exit_code=run['exit_code'], error=run['error'])
-            instructions += '守望探针连续故障，已自动暂停。请根据退出码和标准错误排查脚本、运行环境或传输，再核对原外部作业状态。'
-        if run['watch_trigger'] == 'expired' or self._watch_now(entry) >= job['expires_at']:
-            instructions += '已达截止时间，禁止继续续挂，请核对当前外部任务状态并向用户汇报兜底报告。'
-        elif remaining == 0:
-            instructions += '本次是因果链的最后一次唤醒，禁止继续续挂，请核对当前外部任务状态并向用户汇报。'
+            instructions += '守望探针连续故障。请根据退出码和标准错误排查脚本、运行环境或传输，再核对原外部作业状态。'
+        if parked:
+            context.update(paused_by=meta['paused_by'], paused_reason=meta['paused_reason'])
+            instructions += ('当前守望已停靠。' + meta['paused_reason'] +
+                             '。禁止自行续挂，请核对外部作业状态并向用户提交兜底报告。')
+        elif remaining <= 0 or self._watch_now(entry) >= chain['expires_at']:
+            instructions += '整链预算已用尽，禁止自行续挂，请核对外部作业状态并向用户提交兜底报告。'
+        elif stage_expired:
+            instructions += ('本阶段等待已到期，整链仍有余量。请核查外部作业状态。若已进入新阶段，可续挂获取新的单段等待窗口。'
+                             '若仍在原地续等，将计入空转熔断。')
         target['prompt'] += (
             '\n\n<tower-async-watch>\n' + instructions + '\n'
             + json.dumps(context, ensure_ascii=False).replace('<', '\\u003c') + '\n</tower-async-watch>'

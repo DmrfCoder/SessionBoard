@@ -14,6 +14,25 @@ import { createHealth } from '../web/src/health/index.js';
 import { createComputerPool } from '../web/src/remote/computer-pool.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const normalizeStatusFilter = vm.runInNewContext(
+  fs.readFileSync(path.join(ROOT, 'web/src/legacy/task-list.js'), 'utf8') + '\nnormalizeStatusFilter',
+);
+
+function backgroundExecutionSessions() {
+  const watch = {status: 'completed', async_watches: [{status: 'active'}]};
+  return [
+    {...watch, unread: true, last_error: '本轮报错'},
+    {handoff_report_pending: true},
+    {worktree_deploy_running: true},
+    {worktree_conflict_running: true},
+    {worktree: {deploy_callback: {state: 'armed', batch_state: 'started'}}},
+    {is_draft_creating: true},
+    {async_watches: [{status: 'paused_error'}]},
+    {...watch, needs_approval: true},
+    {...watch, awaiting: 'question'},
+    {...watch, board_archived: true},
+  ].map((task, index) => ({session_id: 'background-' + index, status: 'completed', ...task}));
+}
 
 function makeMiniNode(tag, doc) {
   const attrs = new Map();
@@ -318,7 +337,15 @@ test('createComputerPool manages warm multi-computer switching, aliases, URL syn
   }
 
   const primaryConn = makeFakeConn('Home Mac');
-  const primaryTr = { name: 'primary', dispose() {} };
+  const primaryTr = {
+    name: 'primary',
+    async request(url) {
+      if (url === '/api/summary') return {ok: false, status: 404};
+      assert.equal(url, '/api/sessions');
+      return {ok: true, json: async () => ({sessions: backgroundExecutionSessions()})};
+    },
+    dispose() {},
+  };
   const usedTransports = [];
   const net = { use(tr) { usedTransports.push(tr); } };
   const deletedKeys = [];
@@ -378,6 +405,12 @@ test('createComputerPool manages warm multi-computer switching, aliases, URL syn
     assert.equal(switchEvents[0].prevId, 'agent-A');
     assert.equal(switchEvents[0].id, 'agent-B');
     assert.equal(historyUrls[historyUrls.length - 1], '/tower/work-mac/');
+
+    await pool.syncBackgroundMetrics('agent-A', {afterCurrent: true});
+    const background = pool.list().find((item) => item.id === 'agent-A');
+    assert.equal(background.runningCount, 6);
+    assert.equal(background.unreadCount, 1);
+    assert.equal(background.pendingCount, 2);
 
     // Remove active B auto-switches back to A
     await pool.remove('agent-B');
@@ -540,10 +573,22 @@ test('mountComputerSwitcher renders trigger, popover, rename, 2-step unbind, bin
   assert.equal(tabs.length, 2, 'all computers must render inline horizontally for one-click switching');
   assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
   assert.equal(tabs[1].getAttribute('aria-selected'), 'false');
-  assert.ok(tabs[1].querySelector('.computer-tab-badge.is-running'), 'running badge should render directly on peer tab');
+  const peerBadge = () => doc.querySelectorAll('.computer-tab')[1].querySelector('.computer-tab-badge');
+  assert.equal(peerBadge().className, 'computer-tab-badge is-unread');
+  assert.equal(peerBadge().getAttribute('title'), '1 个未读');
+
+  items[1] = {...items[1], unreadCount: 0};
+  notify();
+  assert.equal(peerBadge().className, 'computer-tab-badge is-running');
+  assert.equal(peerBadge().getAttribute('title'), '2 个运行中');
+
+  items[1] = {...items[1], unreadCount: 1, pendingCount: 3};
+  notify();
+  assert.equal(peerBadge().className, 'computer-tab-badge is-pending');
+  assert.equal(peerBadge().getAttribute('title'), '3 个待处理');
 
   // Direct one-click switching on horizontal tab without opening any dropdown or jarring toast
-  tabs[1].click();
+  doc.querySelectorAll('.computer-tab')[1].click();
   assert.deepEqual(calls.switched, ['peer-2']);
   assert.equal(activeId, 'peer-2');
   assert.equal(doc.getElementById('computer-popover'), null, 'direct tab switch must not open dropdown popover');
@@ -559,7 +604,12 @@ test('mountComputerSwitcher renders trigger, popover, rename, 2-step unbind, bin
 
   // Keyboard ⌘⇧M opens management popover
   win.dispatchKey({ key: 'm', metaKey: true, shiftKey: true });
-  assert.ok(doc.getElementById('computer-popover'), '⌘⇧M should open popover');
+  const popover = doc.getElementById('computer-popover');
+  assert.ok(popover, '⌘⇧M should open popover');
+  assert.deepEqual(
+    popover.querySelectorAll('.computer-stat-chip').map(chip => chip.textContent),
+    ['3 待处理', '1 未读', '2 运行'],
+  );
 
   // Keyboard ⌥2 switches directly to 2nd computer
   win.dispatchKey({ code: 'Digit2', altKey: true });
@@ -571,6 +621,30 @@ test('mountComputerSwitcher renders trigger, popover, rename, 2-step unbind, bin
   quickAdd.click();
   assert.ok(doc.getElementById('computer-bind-backdrop'), 'quick add button opens bind modal directly');
   ui.closeBindModal();
+
+  // A transient reconnect hides the banner until the grace period has expired.
+  const originalSetTimeout = win.setTimeout;
+  const originalClearTimeout = win.clearTimeout;
+  const timers = new Map();
+  let timerId = 0;
+  win.setTimeout = (fn, delay) => { timers.set(++timerId, {fn, delay}); return timerId; };
+  win.clearTimeout = (id) => timers.delete(id);
+  const recoveryUntil = Date.now() + 2500;
+  items = items.map((x) => (x.id === 'peer-2' ? { ...x, state: 'waiting', reason: 'interrupted', recoveryUntil } : x));
+  notify();
+  assert.equal(detail.querySelector('#computer-status-banner'), null);
+  const expiry = [...timers.values()].find(({delay}) => delay > 2000 && delay <= 2500);
+  assert.ok(expiry, 'grace period should schedule a redraw');
+  const realNow = Date.now;
+  try {
+    Date.now = () => recoveryUntil;
+    expiry.fn();
+    assert.ok(detail.querySelector('#computer-status-banner'));
+  } finally {
+    Date.now = realNow;
+    win.setTimeout = originalSetTimeout;
+    win.clearTimeout = originalClearTimeout;
+  }
 
   // Offline banner renders when active remote peer goes offline
   items = items.map((x) => (x.id === 'peer-2' ? { ...x, state: 'offline', reason: 'offline' } : x));
@@ -688,6 +762,7 @@ test('legacy computer-switch.js isolates per-computer snapshots and cache scopes
   };
 
   vm.createContext(scope);
+  scope.normalizeStatusFilter = normalizeStatusFilter;
   vm.runInContext(cacheSrc + '\n' + src, scope);
 
   assert.equal(scope.activeComputerScope(), '');
@@ -849,101 +924,138 @@ test('remote mode clears local health warnings and hides the local-only health b
   assert.equal(openHealthBtn.hidden, false);
 });
 
-test('background computers poll summary badges and fall back to sessions only for 403 or 404', async () => {
-  const src = fs.readFileSync(path.join(ROOT, 'web/src/legacy/computer-switch.js'), 'utf8');
-  const cacheSrc = fs.readFileSync(path.join(ROOT, 'web/src/legacy/message-cache.js'), 'utf8');
-
-  const reportedMetrics = [];
-  const eventPaths = [];
-  const requestPaths = [];
+test('five connected computers maintain isolated lists, counters, and incremental focus caches', async () => {
+  const files = ['message-cache.js', 'sync.js', 'computer-switch.js'];
+  const src = files.map(file => fs.readFileSync(path.join(ROOT, 'web/src/legacy', file), 'utf8')).join('\n');
+  const ids = ['peer-active', 'local', 'peer-b', 'peer-c', 'peer-d'];
   const timers = new Map();
-  let nextTimer = 0;
-  let summaryStatus = 200;
-
-  const peerTransport = {
-    canStream: () => true,
-    events(url) {
-      eventPaths.push(url);
-      return { readyState: 1, close() {} };
-    },
-    async request(url) {
-      requestPaths.push(url);
-      if (url === '/api/summary') {
-        return {
-          ok: summaryStatus === 200,
-          status: summaryStatus,
-          json: async () => ({
-            total_count: 4, active_running_count: 1, unread_count: 2, pending_count: 1, attention_count: 2,
-          }),
-        };
-      }
-      if (url === '/api/sessions') {
-        return {
-          ok: true,
-          json: async () => ({ sessions: [{ session_id: 'sid-peer-1', status: 'completed', unread: true }] }),
-        };
-      }
-      return { ok: false, status: 404 };
-    },
-  };
-
-  const computersList = [
-    { id: 'local', kind: 'local', name: '工作mac', state: 'connected' },
-    { id: 'peer-mini', kind: 'remote', name: 'mac_mini', state: 'connected' },
-  ];
-
-  const scope = {
-    Map, Set, Array, Date, Promise, Number, Boolean, String, Object, AbortController,
-    setTimeout(fn, ms) {
-      const id = ++nextTimer;
-      timers.set(id, { fn, ms });
-      return id;
-    },
-    clearTimeout: (id) => timers.delete(id),
-    matchMedia: () => ({ matches: true }),
-    document: { visibilityState: 'visible', createElement: () => ({ className: '', append() {} }), addEventListener() {} },
+  const requests = [];
+  const stored = new Map();
+  const listeners = new Set();
+  const badgeTotals = [];
+  const revisions = new Map(ids.map(id => [id, 1]));
+  const computers = ids.map(id => ({id, state: 'connected'}));
+  let active = ids[0];
+  let onSwitch;
+  let primaryRendered;
+  let released;
+  const visibleMessages = [{text: 'foreground'}];
+  const foregroundTasks = [{session_id: 'visible', status: 'completed'}];
+  const shell = {classList: {add() { assert.fail('warm switch displayed a skeleton'); }, remove() {}}};
+  const transports = new Map(ids.map(id => [id, {async request(url, opts) {
+    requests.push({id, url});
+    assert.equal(opts.priority, 'low');
+    const revision = revisions.get(id);
+    if (url === '/api/sessions') {
+      const focus = [
+        {session_id: 'same', title: id + ':' + revision, content_stamp: 'v' + revision, status: 'completed'},
+        {session_id: 'unread', unread: true, content_stamp: 'v' + revision, status: 'completed', updated_at: 2},
+        {session_id: 'inactive', content_stamp: 'v' + revision, status: 'completed'},
+      ];
+      return {ok: true, json: async () => ({sessions: [...focus, ...backgroundExecutionSessions()], installed_hosts: {codex: true}})};
+    }
+    const isDelta = url.includes('since=1');
+    assert.equal(isDelta, revision === 2);
+    if (isDelta) assert.match(url, /rev=1&stamp=v1&pv=2/);
+    return {ok: true, json: async () => ({
+      start: isDelta ? 1 : undefined, messages: [{text: id + ':' + revision}], revision, stamp: 'v' + revision,
+    })};
+  }}]));
+  const scope = vm.createContext({
+    AbortController, document: {visibilityState: 'visible', addEventListener() {}},
+    setTimeout(fn, ms) { const key = Symbol(); timers.set(key, {fn, ms}); return key; },
+    clearTimeout(key) { timers.delete(key); },
     Tatai: {
+      net: {isRelay: true},
       computers: {
-        activeId: () => 'local',
-        list: () => computersList,
-        transportFor: (id) => (id === 'peer-mini' ? peerTransport : null),
-        reportActiveMetrics() {},
-        reportMetrics: (id, m) => reportedMetrics.push({ id, ...m }),
+        mode: 'local',
+        activeId: () => active,
+        list: () => computers,
+        transportFor: id => transports.get(id),
+        isEventsLive: () => true,
         subscribe() {},
+        subscribeSwitch(fn) { onSwitch = fn; },
+        subscribeEvents(fn) { listeners.add(fn); },
+        reportMetrics(id, metrics) { Object.assign(computers.find(item => item.id === id), metrics); },
       },
+      tabBadge: {syncFromComputers(items) { badgeTotals.push(items.reduce((sum, item) => sum + (item.attention || 0), 0)); }},
     },
-    tasks: [],
-  };
-
-  vm.createContext(scope);
-  vm.runInContext(cacheSrc + '\nvar messageCache = createMessageCache(null, 60);\n' + src, scope);
-  const settle = () => new Promise((resolve) => setImmediate(resolve));
+    storage: {getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value)},
+    tasks: foregroundTasks, serverMessages: visibleMessages, selected: 'visible',
+    messagesBusy: new Promise(resolve => { released = resolve; }),
+    messagesAgain: false, refreshBusy: null, refreshAgain: false, syncFailed: false,
+    staleSince: 0, shownStamp: null, lastSelectedSyncSig: '', lastSelectedRunning: null,
+    modelCatalog: [], antigravityStatus: null, messageNodes: new Map(),
+    confirmationBySession: new Map(), optimisticBySession: new Map(), selectionGeneration: 0,
+    eventSource: null, liveEvents: true, messagesAbort: null, pollTimer: null, kickTimer: null,
+    tasksHydratedFromCache: false, hostFilter: 'all', statusFilter: 'all', showArchived: false,
+    taskSearchQuery: '', listSignature: '', list: {scrollTop: 0}, promptDrafts: {save() {}},
+    $: id => id === 'shell' ? shell : null,
+    matchMedia: () => ({matches: true}),
+    connectEvents() {}, schedulePoll() {}, renderList() {},
+    select(id, markRead, options) {
+      scope.selected = id;
+      primaryRendered = vm.runInContext('messageCache.peek(selected)?.messages.at(-1)?.text', scope);
+      assert.equal(options.skipNetworkIfFresh, true);
+    },
+    refresh() { assert.fail('hot switch issued a foreground list request'); },
+    loadModels() {}, loadUsageLimits() {}, loadClaudeUsage() {}, loadAntigravityUsage() {},
+  });
+  scope.normalizeStatusFilter = normalizeStatusFilter;
+  vm.runInContext(src + '\nvar messageCache=createMessageCache(null,120), boardSnapshotCache=createBoardSnapshotCache(storage);', scope);
+  scope.reconcileBackgroundSync();
+  const settle = () => new Promise(resolve => setImmediate(resolve));
   await settle();
-
-  assert.deepEqual(requestPaths.splice(0), ['/api/summary']);
-  assert.deepEqual(reportedMetrics.splice(0), [
-    { id: 'peer-mini', total: 4, running: 1, unread: 2, pending: 1, attention: 2 },
-  ]);
-  assert.equal(scope.messageCache.peekFor('peer-mini', 'sid-peer-1'), null);
-
-  for (const status of [403, 404, 503]) {
-    summaryStatus = status;
-    const poll = [...timers].find(([, timer]) => timer.ms >= 15000);
-    assert.ok(poll, 'a background metrics poll is scheduled');
-    const [id, { fn }] = poll;
-    timers.delete(id);
-    fn();
-    await settle();
-
-    const legacy = status === 403 || status === 404;
-    assert.deepEqual(requestPaths.splice(0), legacy ? ['/api/summary', '/api/sessions'] : ['/api/summary']);
-    assert.deepEqual(reportedMetrics.splice(0), legacy ? [
-      { id: 'peer-mini', total: 1, running: 0, unread: 1, pending: 0, attention: 1 },
-    ] : []);
-    assert.equal(scope.messageCache.peekFor('peer-mini', 'sid-peer-1'), null);
+  assert.deepEqual(requests.map(({url}) => url), Array(4).fill('/api/sessions'));
+  assert.equal(scope.tasks, foregroundTasks);
+  assert.equal(scope.serverMessages, visibleMessages);
+  assert.equal(scope.selected, 'visible');
+  assert.equal(badgeTotals.at(-1), 16);
+  for (const id of ids.slice(1)) {
+    assert.deepEqual(Object.fromEntries(['total','running','unread','pending','attention'].map(key =>
+      [key, computers.find(item => item.id === id)[key]])), {total: 12, running: 6, unread: 2, pending: 2, attention: 4});
   }
 
-  assert.deepEqual(eventPaths, [], 'background peers must not open SSE');
+  scope.messagesBusy = null;
+  released();
+  await settle();
+  assert.equal(requests.filter(({url}) => url.includes('/messages')).length, 40);
+  assert.equal(timers.size, 0);
+  requests.length = 0;
+  for (const id of ids.slice(1)) {
+    revisions.set(id, 2);
+    for (const fn of listeners) {
+      fn({id, token: '2', source: id === 'local' ? 'sse' : 'peer-sse', connected: true});
+      fn({id, token: '2', source: id === 'local' ? 'sse' : 'peer-sse', connected: true});
+    }
+  }
+  assert.equal(timers.size, 4);
+  for (const [key, {fn, ms}] of timers) {
+    assert.equal(ms, 20);
+    timers.delete(key);
+    fn();
+  }
+  await settle();
+  for (const id of ids.slice(1)) {
+    const key = id === 'local' ? 'local' : 'pc:' + id + ':';
+    assert.equal(JSON.parse(stored.get('tatai.board.tasksCache.v1:' + key)).tasks[0].title, id + ':2');
+    assert.equal(scope.messageCache.peekFor(id, 'same').messages.at(-1).text, id + ':2');
+    assert.equal(scope.messageCache.peekFor(id, 'same').messages.length, 2);
+    assert.equal(scope.messageCache.peekFor(id, 'unread').messages.length, 2);
+    assert.equal(scope.messageCache.peekFor(id, 'inactive').stamp, 'v2');
+  }
+  assert.equal(requests.filter(({url}) => url === '/api/sessions').length, 4);
+  assert.equal(requests.filter(({url}) => url.includes('since=1')).length, 40);
+  assert.equal(scope.tasks, foregroundTasks);
+  assert.equal(scope.serverMessages, visibleMessages);
+
+  const prevId = active;
+  active = 'local';
+  onSwitch({id: active, prevId});
+  assert.equal(scope.tasks[0].title, 'local:2');
+  assert.equal(scope.selected, 'same');
+  assert.equal(primaryRendered, 'local:2');
+  assert.ok(!requests.some(({id, url}) => id === 'local' && url === '/api/summary'));
 });
 
 test('in-flight refresh() from Computer A never overwrites Computer B tasks, metrics, or connection after switching', async () => {
@@ -997,7 +1109,7 @@ test('in-flight refresh() from Computer A never overwrites Computer B tasks, met
       settings: { isOpen: () => false },
     },
     fetchBoardJson: (url) => {
-      if (url === '/api/sessions') {
+      if (url.startsWith('/api/sessions')) {
         const snapId = activeCompId;
         return new Promise((resolve) => {
           if (snapId === 'comp-a') resolveCompA = resolve;
@@ -1079,7 +1191,7 @@ test('in-flight refresh() from Computer A never overwrites Computer B tasks, met
     ],
   });
   await new Promise((r) => setTimeout(r, 10));
-  assert.deepEqual(scope.tasks.map((t) => t.session_id), ['work-1', 'work-2']);
+  assert.deepEqual(Array.from(scope.tasks, (t) => t.session_id), ['work-1', 'work-2']);
 
   // 4) NOW stale Computer A response arrives late with 3 foreign Claude/eat sessions!
   resolveCompA({
@@ -1093,7 +1205,7 @@ test('in-flight refresh() from Computer A never overwrites Computer B tasks, met
   await new Promise((r) => setTimeout(r, 10));
 
   // Computer B's tasks & metrics MUST remain completely intact!
-  assert.deepEqual(scope.tasks.map((t) => t.session_id), ['work-1', 'work-2'], 'stale Computer A response must NEVER overwrite Computer B tasks');
+  assert.deepEqual(Array.from(scope.tasks, (t) => t.session_id), ['work-1', 'work-2'], 'stale Computer A response must NEVER overwrite Computer B tasks');
   assert.ok(!reported.some((m) => m.id === 'comp-b' && m.total === 3), 'stale Computer A metrics must NEVER overwrite Computer B tab badge');
   scope.stopAllBackgroundSync();
 });
@@ -1481,6 +1593,36 @@ test('multi-computer drag-reorder shifts sibling tabs live during drag and settl
   ui.dispose();
 });
 
+test('sidebar refresh counts active watches in running filters and project headers', () => {
+  const {doc} = makeMiniDom();
+  const task = {
+    session_id: 'watch', project_name: 'Tower', status: 'completed', last_error: '本轮报错',
+    unread: true, async_watches: [{status: 'active'}],
+  };
+  const ctx = vm.createContext({
+    document: doc, localStorage: {getItem: (key) => key === 'board-list-mode' ? 'project' : null},
+    matchMedia: () => ({matches: false}), list: doc.createElement('div'), tasks: [task],
+    selected: null, listNotice: '', listSignature: '', uiText: (_key, fallback) => fallback,
+  });
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'web/src/legacy/task-list.js'), 'utf8'), ctx);
+  ctx.listRow = () => doc.createElement('div');
+  ctx.taskRowError = (row) => row.last_error;
+  const render = () => ctx.renderList(true);
+  const filterCount = (status, badge = '.filter-count') => queryAll(ctx.list, '.status-filter')
+    .find((node) => node.dataset.status === status)?.querySelector(badge)?.textContent;
+  const projectCount = () => queryAll(ctx.list, '.project-count')[0]?.textContent;
+  render();
+  assert.equal(filterCount('running'), '1');
+  assert.equal(filterCount('unread'), undefined);
+  assert.equal(filterCount('running', '.filter-unread-count'), '1');
+  assert.equal(projectCount(), '1 · 1 运行');
+  task.async_watches[0].status = 'paused_error';
+  render();
+  assert.equal(filterCount('running'), undefined);
+  assert.equal(filterCount('running', '.filter-unread-count'), '1');
+  assert.equal(projectCount(), '1');
+});
+
 test('cold-open boardSnapshotCache hydrates instantly and uncached initial load shows loading skeleton instead of empty state', async () => {
   const cacheSrc = fs.readFileSync(new URL('../web/src/legacy/message-cache.js', import.meta.url), 'utf8');
   const taskListSrc = fs.readFileSync(new URL('../web/src/legacy/task-list.js', import.meta.url), 'utf8');
@@ -1611,4 +1753,360 @@ test('mountStatusBar respects showBanner=false so offline page never stacks dupl
   assert.equal(doc.querySelector('.tatai-relay-banner'), null, 'showBanner=false must not mount fixed .tatai-relay-banner');
   assert.ok(doc.querySelector('#tatai-relay-status'), 'sidebar status summary still mounts');
   unmount();
+});
+
+test('cross-device URL peer matching, initial load, popstate, URL sync, refresh, and unknown/offline graceful handling', async () => {
+  const boardPathSrc = fs.readFileSync(path.join(ROOT, 'web/src/legacy/board-path.js'), 'utf8');
+  const navSrc = fs.readFileSync(path.join(ROOT, 'web/src/legacy/navigation.js'), 'utf8');
+  const switchSrc = fs.readFileSync(path.join(ROOT, 'web/src/legacy/computer-switch.js'), 'utf8');
+
+  const SID_1 = ['11111111', '1111', '4111', '8111', '111111111111'].join('-');
+  const SID_2 = ['22222222', '2222', '4222', '8222', '222222222222'].join('-');
+  const SID_LOCAL = ['33333333', '3333', '4333', '8333', '333333333333'].join('-');
+
+  const peersList = [
+    { id: 'local', kind: 'local', name: '本机电脑', alias: '', slug: 'home-local', state: 'connected' },
+    { id: 'DevBox-ID', kind: 'remote', name: 'Linux Work', alias: 'AlphaAlias', slug: 'beta-slug', state: 'connected' },
+    { id: 'peer-2', kind: 'remote', name: 'SharedName', alias: 'DevBox-ID', slug: 'alphaalias', state: 'connected' },
+    { id: 'peer-3', kind: 'remote', name: 'OnlyNameBox', alias: '', slug: '', state: 'connected' },
+    { id: 'peer-offline', kind: 'remote', name: '休眠电脑', alias: 'sleepy', slug: 'sleepy-slug', state: 'offline', reason: 'offline' },
+  ];
+
+  function createHarness(initialHref, { desktop = true, delayReady = false } = {}) {
+    const parsed = new URL(initialHref, 'http://127.0.0.1:8765');
+    const loc = {
+      pathname: parsed.pathname,
+      search: parsed.search,
+    };
+    const historyEntries = [{ state: null, url: loc.pathname + loc.search }];
+    const historyObj = {
+      state: null,
+      get length() { return historyEntries.length; },
+      replaceState(state, _title, url) {
+        const u = new URL(url, 'http://127.0.0.1:8765');
+        loc.pathname = u.pathname;
+        loc.search = u.search;
+        this.state = state;
+        historyEntries[historyEntries.length - 1] = { state, url: loc.pathname + loc.search };
+      },
+      pushState(state, _title, url) {
+        const u = new URL(url, 'http://127.0.0.1:8765');
+        loc.pathname = u.pathname;
+        loc.search = u.search;
+        this.state = state;
+        historyEntries.push({ state, url: loc.pathname + loc.search });
+      },
+      back() {},
+    };
+
+    let activeId = 'local';
+    let currentList = delayReady ? [peersList[0]] : [...peersList];
+    let resolveReady;
+    const readyPromise = delayReady
+      ? new Promise((resolve) => { resolveReady = resolve; })
+      : Promise.resolve(currentList);
+    const switchListeners = new Set();
+    const selectComputerCalls = [];
+    const toasts = [];
+    const refreshedOn = [];
+    const messagesRefreshedOn = [];
+
+    const manager = {
+      mode: 'local',
+      list: () => currentList,
+      activeId: () => activeId,
+      active: () => currentList.find((c) => c.id === activeId) || currentList[0],
+      isActiveRemote: () => activeId !== 'local',
+      whenReady: () => readyPromise,
+      subscribe: () => () => {},
+      subscribeSwitch: (fn) => { switchListeners.add(fn); return () => switchListeners.delete(fn); },
+      async switchTo(id) {
+        const prevId = activeId;
+        const prev = currentList.find((c) => c.id === prevId) || currentList[0];
+        const next = currentList.find((c) => c.id === id) || currentList[0];
+        activeId = next.id;
+        if (prevId !== activeId) {
+          for (const fn of switchListeners) {
+            await fn({ id: activeId, prevId, next, prev });
+          }
+        }
+        return next;
+      },
+      async selectComputer(id) {
+        selectComputerCalls.push(id);
+        if (id === activeId) return manager.active();
+        return await manager.switchTo(id);
+      },
+    };
+
+    const els = new Map();
+    const makeDummy = (id) => ({
+      id,
+      hidden: false,
+      value: '',
+      checked: false,
+      textContent: '',
+      className: '',
+      scrollTop: 0,
+      children: [],
+      classList: {
+        _set: new Set(),
+        add(...cs) { cs.forEach((c) => this._set.add(c)); },
+        remove(...cs) { cs.forEach((c) => this._set.delete(c)); },
+        contains(c) { return this._set.has(c); },
+        toggle(c, f) { const on = f === undefined ? !this._set.has(c) : !!f; if (on) this._set.add(c); else this._set.delete(c); return on; },
+      },
+      setAttribute() {},
+      append(...items) { this.children.push(...items); },
+      replaceChildren(...items) { this.children = items; },
+    });
+    const $ = (id) => {
+      if (!els.has(id)) els.set(id, makeDummy(id));
+      return els.get(id);
+    };
+    const listEl = $('list');
+    const messagesEl = $('messages');
+
+    const scope = {
+      URLSearchParams,
+      encodeURIComponent,
+      setTimeout,
+      clearTimeout,
+      requestAnimationFrame: () => 0,
+      cancelAnimationFrame: () => {},
+      matchMedia: () => ({ matches: desktop }),
+      isMobileLayout: () => !desktop,
+      isListVisible: () => true,
+      saveListScroll: () => {},
+      schedulePromptResize: () => {},
+      boardBase: '',
+      idPattern: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      location: loc,
+      history: historyObj,
+      document: {
+        visibilityState: 'visible',
+        createElement: (tag) => makeDummy(tag),
+        addEventListener: () => {},
+      },
+      Tatai: {
+        computers: manager,
+        toast: { show: (msg, tone) => toasts.push({ msg, tone }) },
+      },
+      $,
+      list: listEl,
+      messages: messagesEl,
+      tasks: [],
+      selected: null,
+      draft: null,
+      selectionGeneration: 0,
+      messagesAbort: null,
+      messagesBusy: null,
+      messagesAgain: false,
+      refreshBusy: null,
+      refreshAgain: false,
+      pollTimer: null,
+      kickTimer: null,
+      eventSource: null,
+      liveEvents: false,
+      syncFailed: false,
+      staleSince: 0,
+      shownStamp: null,
+      shownRevision: -1,
+      renderedCount: 0,
+      lastWasProcess: false,
+      serverMessages: [],
+      fullReload: false,
+      followup: null,
+      quote: null,
+      questionGroups: [],
+      questionSignature: '',
+      questionConnected: false,
+      chosenModel: '',
+      chosenEffort: '',
+      settingsSignature: '',
+      finalOnly: false,
+      finalOnlyKey: 'fo:',
+      pendingRead: false,
+      interruptNotice: '',
+      listSignature: '',
+      listScrollFrame: 0,
+      savedListScrollTop: 0,
+      restoringListScroll: false,
+      hostFilter: 'all',
+      statusFilter: 'all',
+      showArchived: false,
+      taskSearchQuery: '',
+      antigravityStatus: null,
+      modelCatalog: [],
+      messageNodes: new Map(),
+      sessionNodeCaches: new Map(),
+      confirmationBySession: new Map(),
+      optimisticBySession: new Map(),
+      conversationScroller: { reset() {}, keepBottomIfNear() {} },
+      promptDrafts: { save() {}, load() { return ''; } },
+      clearPendingPhotos: () => {},
+      endDraft: () => { scope.draft = null; },
+      closeTransientOverlays: () => {},
+      renderQuestions: () => {},
+      renderList: () => {},
+      showCachedConversation: () => {},
+      showTask: () => {},
+      empty: (t) => ({ textContent: t }),
+      connectEvents: () => {},
+      schedulePoll: () => {},
+      loadModels: () => {},
+      loadUsageLimits: () => {},
+      loadClaudeUsage: () => {},
+      loadAntigravityUsage: () => {},
+      refreshMessages: () => { messagesRefreshedOn.push({ computer: activeId, session: scope.selected }); return Promise.resolve(); },
+      refreshQuestions: () => Promise.resolve(),
+      refreshFollowup: () => Promise.resolve(),
+      refreshConfirmation: () => Promise.resolve(),
+      refresh: () => { refreshedOn.push({ computer: activeId, session: scope.selected }); return Promise.resolve(); },
+    };
+    vm.createContext(scope);
+    vm.runInContext(boardPathSrc + '\n' + navSrc + '\n' + switchSrc, scope);
+
+    return {
+      scope,
+      loc,
+      manager,
+      selectComputerCalls,
+      toasts,
+      refreshedOn,
+      messagesRefreshedOn,
+      finishPeersLoad() {
+        currentList = [...peersList];
+        resolveReady?.(currentList);
+      },
+    };
+  }
+
+  // 1) Matching precedence: exact id > case-insensitive alias > slug > name; ignore empty / local
+  {
+    const { scope } = createHarness('/');
+    assert.equal(scope.matchPeerComputer(peersList, ''), null);
+    assert.equal(scope.matchPeerComputer(peersList, '   '), null);
+    assert.equal(scope.matchPeerComputer(peersList, 'local'), null);
+    assert.equal(scope.matchPeerComputer(peersList, 'LOCAL'), null);
+    assert.equal(scope.matchPeerComputer(peersList, 'home-local'), null, 'local computer must not match as remote peer');
+    assert.equal(scope.matchPeerComputer(peersList, 'DevBox-ID')?.id, 'DevBox-ID', 'exact id wins over alias');
+    assert.equal(scope.matchPeerComputer(peersList, 'devbox-id')?.id, 'peer-2', 'id match is exact; lowercase falls through to alias');
+    assert.equal(scope.matchPeerComputer(peersList, 'alphaalias')?.id, 'DevBox-ID', 'case-insensitive alias wins over slug');
+    assert.equal(scope.matchPeerComputer(peersList, 'BETA-SLUG')?.id, 'DevBox-ID', 'case-insensitive slug matches');
+    assert.equal(scope.matchPeerComputer(peersList, 'onlynamebox')?.id, 'peer-3', 'case-insensitive name matches');
+  }
+
+  // 2) Initial load /tasks/<sid>?peer=<alias> waits for computer list, calls selectComputer, locates session, preserves peer
+  {
+    const h = createHarness('/tasks/' + SID_1 + '?peer=alphaalias', { desktop: false, delayReady: true });
+    const job = h.scope.initNavigation();
+    assert.equal(h.selectComputerCalls.length, 0, 'must wait for computer list before calling selectComputer');
+    assert.equal(h.scope.selected, null, 'must not select remote session on local before switching');
+    h.finishPeersLoad();
+    const res = await job;
+    assert.equal(res.status, 'matched');
+    assert.equal(res.switched, true);
+    assert.deepEqual(h.selectComputerCalls, ['DevBox-ID']);
+    assert.equal(h.manager.activeId(), 'DevBox-ID');
+    assert.equal(h.scope.selected, SID_1, 'session must be located on switched remote peer even on mobile');
+    assert.equal(h.loc.pathname, '/tasks/' + SID_1);
+    assert.equal(new URLSearchParams(h.loc.search).get('peer'), 'DevBox-ID');
+    assert.equal(h.messagesRefreshedOn.at(-1)?.computer, 'DevBox-ID');
+    assert.equal(h.messagesRefreshedOn.at(-1)?.session, SID_1);
+  }
+
+  // 3) Initial load /?peer=<slug>, browse remote session, switch back to local removes peer, refresh retains selection
+  {
+    const h = createHarness('/?peer=BETA-SLUG', { desktop: true });
+    const res = await h.scope.initNavigation();
+    assert.equal(res.status, 'matched');
+    assert.equal(h.manager.activeId(), 'DevBox-ID');
+    assert.equal(new URLSearchParams(h.loc.search).get('peer'), 'DevBox-ID');
+
+    // Browsing a remote session preserves peer in URL
+    h.scope.navigateToTask(SID_2);
+    assert.equal(h.loc.pathname + h.loc.search, '/?task=' + SID_2 + '&peer=DevBox-ID');
+
+    // Simulating refresh with the synced URL restores both peer and session
+    const refreshed = createHarness(h.loc.pathname + h.loc.search, { desktop: true });
+    await refreshed.scope.initNavigation();
+    assert.equal(refreshed.manager.activeId(), 'DevBox-ID');
+    assert.equal(refreshed.scope.selected, SID_2);
+
+    // Switching back to local removes peer from URL
+    await h.manager.selectComputer('local');
+    assert.equal(h.manager.activeId(), 'local');
+    assert.equal(new URLSearchParams(h.loc.search).has('peer'), false);
+    assert.equal(h.loc.pathname + h.loc.search, '/');
+  }
+
+  // 4) popstate switches peer + positions session, and popstate back to local switches back and removes peer
+  {
+    const h = createHarness('/');
+    h.scope.initNavigation();
+    h.loc.pathname = '/tasks/' + SID_2;
+    h.loc.search = '?peer=onlynamebox';
+    await h.scope.handlePopState();
+    assert.equal(h.manager.activeId(), 'peer-3');
+    assert.equal(h.scope.selected, SID_2);
+    assert.equal(new URLSearchParams(h.loc.search).get('peer'), 'peer-3');
+
+    // Back to local URL
+    h.loc.pathname = '/tasks/' + SID_LOCAL;
+    h.loc.search = '';
+    await h.scope.handlePopState();
+    assert.equal(h.manager.activeId(), 'local');
+    assert.equal(h.scope.selected, SID_LOCAL);
+    assert.equal(new URLSearchParams(h.loc.search).has('peer'), false);
+  }
+
+  // 5) Unknown and offline peers notify gracefully without throwing
+  {
+    const unknown = createHarness('/tasks/' + SID_1 + '?peer=no-such-device');
+    const uRes = await unknown.scope.initNavigation();
+    assert.equal(uRes.status, 'unknown');
+    assert.equal(unknown.manager.activeId(), 'local');
+    assert.equal(unknown.selectComputerCalls.length, 0);
+    assert.ok(unknown.toasts.some((t) => t.msg.includes('no-such-device')));
+
+    const offline = createHarness('/tasks/' + SID_1 + '?peer=sleepy');
+    const oRes = await offline.scope.initNavigation();
+    assert.equal(oRes.status, 'offline');
+    assert.equal(offline.manager.activeId(), 'peer-offline');
+    assert.equal(offline.scope.selected, SID_1);
+    assert.ok(offline.toasts.some((t) => t.msg.includes('离线')));
+  }
+
+  // 6) local-manager whenReady() resolves after initial /api/peers and does not let stale sessionStorage override URL ?peer=
+  {
+    const stored = new Map([['tatai.local.activeComputer', 'peer-2']]);
+    const storage = {
+      getItem: (k) => (stored.has(k) ? stored.get(k) : null),
+      setItem: (k, v) => stored.set(k, String(v)),
+      removeItem: (k) => stored.delete(k),
+    };
+    const prevLoc = globalThis.location;
+    globalThis.location = { pathname: '/tasks/' + SID_1, search: '?peer=alphaalias' };
+    try {
+      const mgr = createLocalComputerManager({
+        directFetch: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({ local: peersList[0], peers: peersList.slice(1) }),
+        }),
+        localTransport: { kind: 'local' },
+        net: { isRelay: false, use() {} },
+        storage,
+      });
+      mgr.start();
+      const readyList = await mgr.whenReady();
+      assert.equal(readyList.length, peersList.length);
+      assert.equal(mgr.activeId(), 'local', 'URL ?peer= must prevent restoreSaved from switching to a different stored computer');
+      assert.equal(typeof mgr.selectComputer, 'function');
+      mgr.dispose();
+    } finally {
+      globalThis.location = prevLoc;
+    }
+  }
 });

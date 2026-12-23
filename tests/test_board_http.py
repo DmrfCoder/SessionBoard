@@ -28,6 +28,7 @@ from tatai.web.handlers import followups as followup_handlers
 import session_hosts
 from tatai.core import board as core_board
 from tatai.core import prompts as core_prompts
+from tatai.core import schedule_store
 from tatai.core import team_orchestrator
 from tatai.core import teams
 from tatai.core.transcripts import read_raw_host_transcript
@@ -145,11 +146,38 @@ class BoardHTTPTest(unittest.TestCase):
              'active_running_count': 1, 'attention_count': 3},
         )
 
-    def test_teams_catalog_returns_only_the_current_default_preset_and_role_templates(self):
+    def test_watch_reply_remains_running_after_mark_read(self):
+        schedule_store.create_job({
+            'name': '查询守望', 'job_kind': 'async_watch', 'target_kind': 'session_followup',
+            'schedule_kind': 'once', 'delay_seconds': 120,
+            'target_config': {'session_id': SID, 'prompt': '拉取查询结果'},
+        }, now=10)
+        self.board.sessions[SID].update(prompt_at=20, last_activity_at=21)
+
+        def assert_counts(unread):
+            status, raw = self.call('/api/summary')
+            self.assertEqual(status, 200)
+            counts = json.loads(raw)
+            self.assertEqual((counts['unread_count'], counts['active_running_count'], counts['running_count']),
+                             (unread, 1, 0))
+            self.assertEqual(counts['hosts']['codex']['running'], 0)
+            status, raw = self.call('/api/sessions')
+            self.assertEqual(status, 200)
+            row = json.loads(raw)['sessions'][0]
+            self.assertIs(row['unread'], bool(unread))
+            self.assertEqual((row['status'], row['async_watches'][0]['status']), ('completed', 'active'))
+
+        browser = web_auth.Principal(kind='browser', is_local=True, via='local')
+        with patch.object(web_handler.Handler, '_resolve_current_principal', return_value=(browser, None)):
+            assert_counts(1)
+            self.assertEqual(self.call(f'/api/sessions/{SID}/read', 'POST', {})[0], 200)
+            assert_counts(0)
+
+    def test_teams_catalog_returns_only_the_current_default_presets_and_role_templates(self):
         status, body = self.call('/api/teams/catalog')
         self.assertEqual(status, 200, body)
         catalog = json.loads(body)
-        self.assertEqual([preset['id'] for preset in catalog['presets']], ['tiered-dev'])
+        self.assertEqual([preset['id'] for preset in catalog['presets']], ['tiered-dev', 'tiered-dev-company'])
         self.assertCountEqual([role['id'] for role in catalog['roles']], [
             'planner', 'plan-reviewer', 'coder', 'code-reviewer', 'verifier',
             'designer', 'qa', 'researcher', 'ops',
@@ -426,6 +454,106 @@ class BoardHTTPTest(unittest.TestCase):
         status, body = self.call('/api/ui-preferences', 'POST', {'computer_order': ['other']}, extra_headers=headers)
         self.assertEqual(status, 200, body)
         self.assertEqual(json.loads(body)['known_computers'], known)
+
+    def test_quick_links_crud_persistence_and_visibility(self):
+        api = '/api/ui-preferences'
+        owner = {'Cookie': self.board.auth.session_cookie_header().split(';', 1)[0]}
+        remote = {
+            web_auth.HEADER_CONNECTOR_TOKEN: self.board.connector_token,
+            web_auth.HEADER_REMOTE_PRINCIPAL: web_auth.REMOTE_PRINCIPAL_VALUE,
+            web_auth.HEADER_REMOTE_DEVICE_ID: 'A' * 43,
+        }
+        path = self.folder / 'ui-preferences.json'
+        old = {
+            'computer_order': ['peer'], 'computer_order_updated_at': 123,
+            'known_computers': [{'agent_id': 'peer', 'slug': 'test-peer'}],
+        }
+        path.write_text(json.dumps(old), encoding='utf-8')
+        initial = json.loads(self.call(api, extra_headers=owner)[1])
+        self.assertEqual(initial, {**old, 'quick_links': [], 'quick_links_updated_at': 0})
+
+        event_seq = self.board.event_seq
+        links = [{'label': '  Example  docs ', 'url': 'https://example.com/docs'},
+                 {'id': 'home', 'label': 'Home', 'url': 'http://example.com/'}]
+        status, raw = self.call(api, 'POST', {'quick_links': links}, extra_headers=remote)
+        self.assertEqual(status, 200, raw)
+        saved = json.loads(raw)
+        docs, home = saved['quick_links']
+        self.assertRegex(docs['id'], r'^ql_[a-f0-9]{12}$')
+        self.assertEqual(docs['label'], 'Example docs')
+        self.assertEqual(home, links[1])
+        self.assertTrue(saved['updated'])
+        self.assertGreater(saved['quick_links_updated_at'], 0)
+        self.assertEqual(self.board.event_seq, event_seq + 1)
+        again = json.loads(self.call(api, 'POST', {'quick_links': links}, extra_headers=remote)[1])
+        self.assertFalse(again['updated'])
+        self.assertEqual(self.board.event_seq, event_seq + 1)
+
+        self.board.ui_preferences = None
+        for endpoint in (api, '/api/sessions', '/api/summary'):
+            with self.subTest(endpoint=endpoint):
+                status, raw = self.call(endpoint, extra_headers=owner)
+                self.assertEqual(status, 200, raw)
+                payload = json.loads(raw)
+                prefs = payload.get('ui_preferences', payload)
+                self.assertEqual(prefs['quick_links'], saved['quick_links'])
+                self.assertEqual(prefs['quick_links_updated_at'], saved['quick_links_updated_at'])
+                anonymous = json.loads(self.call(endpoint)[1])
+                self.assertNotIn('quick_links', anonymous.get('ui_preferences', anonymous))
+
+        guest = {web_auth.HEADER_CONNECTOR_TOKEN: self.board.connector_token,
+                 web_auth.HEADER_REMOTE_PRINCIPAL: web_auth.SHARE_GUEST_PRINCIPAL_VALUE,
+                 web_auth.HEADER_SHARE_ID: self.board.share_store().create(
+                     SID, mode='chat', tool_policy='readonly').share_id_str}
+        for endpoint in (api, '/api/sessions', '/api/summary'):
+            status, raw = self.call(endpoint, extra_headers=guest)
+            self.assertEqual(status, 403, raw)
+            self.assertNotIn(b'example.com', raw)
+        self.assertEqual(self.call(api, 'POST', {'quick_links': []}, extra_headers=guest)[0], 403)
+        self.assertEqual(self.call(api, 'POST', {'quick_links': []})[0], 403)
+        self.assertEqual(self.board.event_seq, event_seq + 1)
+
+        reordered = [home, {**docs, 'label': 'Updated'}]
+        edited = json.loads(self.call(api, 'POST', {'quick_links': reordered}, extra_headers=owner)[1])
+        self.assertEqual(edited['quick_links'], reordered)
+        self.assertGreater(edited['quick_links_updated_at'], saved['quick_links_updated_at'])
+        status, raw = self.call(api, 'POST', {'quick_links': []}, extra_headers=owner)
+        self.assertEqual(status, 200, raw)
+        deleted = json.loads(raw)
+        self.assertEqual(deleted['quick_links'], [])
+        self.assertGreater(deleted['quick_links_updated_at'], edited['quick_links_updated_at'])
+        self.assertEqual(self.board.event_seq, event_seq + 3)
+        self.assertEqual(json.loads(path.read_text()), {
+            **old, 'quick_links': [], 'quick_links_updated_at': deleted['quick_links_updated_at'],
+        })
+
+    def test_quick_links_validation_and_full_list_at_url_limit(self):
+        headers = {'Cookie': self.board.auth.session_cookie_header().split(';', 1)[0]}
+        api = '/api/ui-preferences'
+        good = {'label': 'Example', 'url': 'https://example.com/'}
+        invalid_urls = ['javascript:alert(1)', 'data:text/plain,test', 'file:///tmp/example',
+                        '/relative', '//example.com', 'https:///missing-host', 'http://',
+                        'https://[invalid', 'https://example.com/\nfoo', 'https://example.com/\x7f',
+                        'https://example.com/\xa0', 'https://example.com/a b', good['url'] + 'x' * 2048]
+        invalid = [None, {}, [None], [good] * 13, [{'url': good['url']}],
+                   [{**good, 'label': ' ' * 3}], [{**good, 'label': 'a' * 33}],
+                   [{**good, 'label': 2}], [{**good, 'url': 2}], [{**good, 'extra': 'x'}],
+                   [{**good, 'id': None}], [{**good, 'id': 'with.dot'}],
+                   [{**good, 'id': 'same'}] * 2]
+        invalid.extend([{**good, 'url': url}] for url in invalid_urls)
+        event_seq = self.board.event_seq
+        for links in invalid:
+            with self.subTest(links=str(links)[:90]):
+                status, body = self.call(api, 'POST', {'quick_links': links}, extra_headers=headers)
+                self.assertEqual(status, 400, body)
+        self.assertEqual(self.board.event_seq, event_seq)
+        long_url = good['url'] + '😀' * (2048 - len(good['url']))
+        full = [{'label': f'Example {i}', 'url': long_url} for i in range(12)]
+        status, raw = self.call(api, 'POST', {'quick_links': full}, extra_headers=headers)
+        self.assertEqual(status, 200, raw[:200])
+        self.assertEqual(len(json.loads(raw)['quick_links']), 12)
+        self.board.ui_preferences = None
+        self.assertEqual(len(json.loads(self.call(api, extra_headers=headers)[1])['quick_links']), 12)
 
     def test_read_surfaces_and_removed_business_routes(self):
         for path in ['/','/assets/vendor/marked.umd.js','/health','/api/sessions','/api/models',
@@ -726,7 +854,10 @@ class BoardHTTPTest(unittest.TestCase):
             self.assertEqual(status,201);bridge.return_value.start.assert_called_once()
             # the same process creates the thread and only then sends the first message
             self.assertEqual(bridge.call_args.kwargs['start_params'],{'projectId':SID,'cwd':str(self.folder)})
-            bridge.return_value.proceed.set.assert_called_once();self.assertEqual(bridge.return_value.prompt,'新任务')
+            bridge.return_value.proceed.set.assert_called_once()
+            self.assertEqual(bridge.return_value.prompt, core_prompts.with_reply_style(
+                core_prompts.with_visual_guidance('新任务', host='codex'),
+            ))
         self.assertEqual(json.loads(body)['threadId'],'01a13323-1f19-7ec2-af68-1fe2ce0cd6af')
 
     def test_eight_image_limit_for_drafts_followups_and_presented_prompt(self):
@@ -936,6 +1067,34 @@ class BoardHTTPTest(unittest.TestCase):
                     response.read()
                     self.assertIsNone(response.getheader('Cross-Origin-Resource-Policy'))
                     self.assertIsNone(response.getheader('Access-Control-Allow-Origin'))
+
+    def test_runtime_metrics_exposes_aiden_gateway_and_concurrency_lanes(self):
+        fake_aiden = {
+            'configured': True,
+            'online': True,
+            'base_url': 'http://127.0.0.1:4141/v1',
+            'available_models': ['gpt-6.1-sol'],
+            'cooldowns': {},
+            'aiden_61_ready': True,
+            'last_ensure_error': None,
+        }
+        with patch.object(app_server_bridge, 'aiden_gateway_runtime_status', return_value=fake_aiden), \
+             closing(http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)) as conn:
+            conn.request('GET', '/api/runtime-metrics', headers={'X-Board-Token': self.board.token})
+            response = conn.getresponse()
+            status = response.status
+            body = response.read()
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual(payload['aiden_gateway'], fake_aiden)
+        self.assertIn('concurrency_lanes', payload)
+        lanes = payload['concurrency_lanes']
+        self.assertTrue({'codex_bridge', 'codex_exec', 'antigravity', 'global_worker'} <= set(lanes.keys()))
+        for pool in ('codex_bridge', 'codex_exec', 'antigravity', 'global_worker'):
+            self.assertTrue({
+                'active_worker', 'active_priority', 'active_total', 'queued',
+                'limit_worker', 'limit_total', 'total_acquired', 'total_timeouts',
+            } <= set(lanes[pool].keys()))
 
 
 if __name__=='__main__':unittest.main()

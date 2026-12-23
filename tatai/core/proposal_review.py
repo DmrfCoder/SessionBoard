@@ -146,7 +146,8 @@ def resolve_proposal_review_target(
         coordinator_id = teams.coordinator_role_id(team_cfg)
         role = next((role for role in teams.active_roles(team_cfg) if role['id'] == coordinator_id), {})
         coordinator_model, coordinator_host = role.get('model', ''), role.get('host', '')
-    if team_policy.model_family(coordinator_model, coordinator_host) == 'other':
+    if (not teams.is_company_only_team(team_cfg)
+            and team_policy.model_family(coordinator_model, coordinator_host) == 'other'):
         return None
     target = async_code_review.resolve_async_review_target(
         team_cfg, cwd, writer_models=[(coordinator_model, coordinator_host)],
@@ -268,23 +269,29 @@ def _cooldown_failed_aiden_candidate(candidate, error_text):
 
 def evaluate_proposal(
     target, cwd, *, turn_user_text, user_goal='', recent_user_turns=(), evidence_excerpts=(), draft='',
-    timeout=PROPOSAL_REVIEW_TIMEOUT, stop_event=None, runner=None,
+    timeout=PROPOSAL_REVIEW_TIMEOUT, stop_event=None, runner=None, team_cfg=None,
 ) -> dict:
     """Share one deadline across reviewer attempts. Cancel promptly and fail open on errors."""
     started = time.monotonic()
     deadline = started + min(timeout, PROPOSAL_REVIEW_TIMEOUT)
     target = target or {}
     candidates = (target, *(target.get('fallback_targets') or ())) if target else ()
+    company_cfg = final_gate._company_review_config(target, team_cfg)
     prompt = build_proposal_review_prompt(
         turn_user_text=turn_user_text, user_goal=user_goal, recent_user_turns=recent_user_turns,
         evidence_excerpts=evidence_excerpts, draft=draft,
     )
     used_target = {}
-    last_error = '无可用异构裁判'
+    last_error = '无可用公司渠道裁判' if company_cfg is not None else '无可用异构裁判'
     result = None
     for candidate in candidates:
         if stop_event is not None and stop_event.is_set():
             raise InterruptedError('协同任务已停止')
+        if company_cfg is not None:
+            try:
+                final_gate._validate_company_review_target(candidate, company_cfg)
+            except (RuntimeError, final_gate.app_server_bridge.BridgeError, OSError, ValueError):
+                continue
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             last_error = '方案质检超时'
@@ -295,6 +302,7 @@ def evaluate_proposal(
             if runner is None:
                 raw = final_gate.run_readonly_structured_call(
                     candidate, cwd, prompt, app_title=_APP_TITLE, app_preamble=_APP_PREAMBLE, **options,
+                    **({'team_cfg': company_cfg} if company_cfg is not None else {}),
                 )
             else:
                 raw = runner(candidate, cwd, prompt, **options)
@@ -311,6 +319,8 @@ def evaluate_proposal(
         except Exception as exc:
             last_error = f'{type(exc).__name__}: {exc}'[:300]
             _cooldown_failed_aiden_candidate(candidate, str(exc))
+        if company_cfg is not None and teams.company_channel_on_unavailable(company_cfg) == 'pause':
+            break
 
     if stop_event is not None and stop_event.is_set():
         raise InterruptedError('协同任务已停止')

@@ -25,7 +25,7 @@ import antigravity_hook  # noqa: E402
 import antigravity_hook_dispatch  # noqa: E402
 import service_control  # noqa: E402
 from tatai import paths  # noqa: E402
-from tatai.core import goal_anchor, hook_spool  # noqa: E402
+from tatai.core import goal_ledger, hook_spool  # noqa: E402
 from tatai.web.handlers.antigravity import AntigravityHandlers  # noqa: E402
 
 CLIENT_PATH = REPO_ROOT / 'plugins' / 'session-board-antigravity' / 'scripts' / 'antigravity_hook_client.py'
@@ -939,31 +939,42 @@ class AntigravityActivityThrottleAndMetadataTests(unittest.TestCase):
                     handler.record_antigravity_activity(child_q)
                     self.assertEqual(board.save_observed_sessions.call_count, 6)
 
-    def test_preinvocation_combines_team_delta_and_goal_anchor_without_metadata(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            data_dir = Path(tmp).resolve()
-            tpath = data_dir / 'transcript.jsonl'
-            tpath.write_text('{}\n', encoding='utf-8')
-            with patch.object(paths, 'DATA_DIR', data_dir):
-                handler, _ = self._make_handler(data_dir)
-                event = {
-                    'hook_event_name': 'PreInvocation',
-                    'session_id': '11111111-1111-4111-8111-111111111111',
-                    'root_board_sid': '11111111-1111-4111-8111-111111111111',
-                    'native_session_id': '11111111-1111-4111-8111-111111111111',
-                    'goal_transcript': tpath,
-                }
-                anchor = {'system_message': '恢复目标文本', 'user_markdown': '目标提示'}
-                delta = {'system_message': '编队增量', 'user_markdown': '编队提示'}
-                with patch.object(goal_anchor, 'consume_compaction_reinjection', return_value=anchor), \
-                        patch('cli_continuations.consume_unsynced_for_app', return_value=None), \
-                        patch('tatai.core.teams.consume_worker_delta_for_desktop_hook', return_value=delta) as consume:
-                    output, wait, _, _ = handler.antigravity_decide(event)
-                consume.assert_called_once_with(event['root_board_sid'])
-                self.assertIsNone(wait)
-                self.assertEqual(output['injectSteps'], [
-                    {'systemMessage': {'systemMessage': '恢复目标文本\n\n编队增量'}},
-                ])
+    def test_preinvocation_keeps_team_delta_without_single_agent_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(paths, 'DATA_DIR', Path(tmp)):
+            handler, _ = self._make_handler(Path(tmp))
+            sid = '11111111-1111-4111-8111-111111111111'
+            event = {
+                'hook_event_name': 'PreInvocation', 'session_id': sid,
+                'root_board_sid': sid, 'native_session_id': sid,
+                'protocol_prompt': '团队工作内容',
+            }
+            delta = {'system_message': '编队增量'}
+            with (patch('tatai.core.teams.is_team_session', return_value=True),
+                  patch('cli_continuations.consume_unsynced_for_app', return_value=None),
+                  patch('tatai.core.teams.consume_worker_delta_for_desktop_hook', return_value=delta) as consume,
+                  patch.object(goal_ledger, 'record_user_message') as record,
+                  patch.object(goal_ledger, 'consume_single_agent_injection') as inject):
+                output, wait, _, _ = handler.antigravity_decide(event)
+            record.assert_not_called()
+            inject.assert_not_called()
+            consume.assert_called_once_with(sid)
+            self.assertIsNone(wait)
+            self.assertEqual(output, {'injectSteps': [{'systemMessage': {'systemMessage': '编队增量'}}]})
+
+    def test_preinvocation_ignores_cli_children_and_system_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(paths, 'DATA_DIR', Path(tmp)):
+            handler, _ = self._make_handler(Path(tmp))
+            sid = '11111111-1111-4111-8111-111111111111'
+            event = {
+                'hook_event_name': 'PreInvocation', 'session_id': sid, 'native_session_id': sid,
+                'protocol_prompt': '不会写入单 Agent 账本',
+            }
+            for flags in ({'cli_runner': True}, {'is_child_continuation': True}, {'subagent': True},
+                          {'team_root_session_id': 'team'}, {'input_kind': 'system'},
+                          {'input_kind': 'scheduled'}, {'input_kind': 'workflow_internal'}):
+                with self.subTest(flags=flags), patch.object(goal_ledger, 'record_user_message') as record:
+                    self.assertIsNone(handler._antigravity_goal_context(dict(event, **flags), sid, sid))
+                    record.assert_not_called()
 
 
 if __name__ == '__main__':

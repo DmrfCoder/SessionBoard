@@ -639,6 +639,20 @@ test('real opaque sandbox renders visual cards and prevents viewport feedback', 
     </svg>`;
   const vector = await run(`sanitize(${JSON.stringify(svg)})`);
   assert.equal(vector.ok, true);
+  assert.deepEqual([vector.width, vector.height], [200, 80]);
+  for (const [attributes, dimensions] of [
+    ['viewBox="-12 5 980 530" width="200" height="90px"', [980, 530]],
+    ['viewBox="0, 0, 1.4e3, 500.5" width="100%" height="100%"', [1400, 500.5]],
+    ['width="980" height="530px"', [980, 530]],
+    ['viewBox="0 0 0 300" width="400px" height="300"', [400, 300]],
+    ['width="100%" height="530px"', [undefined, undefined]],
+    ['width="0" height="-20px"', [undefined, undefined]],
+  ]) {
+    const source = `<svg ${attributes}><rect/></svg>`;
+    const result = await run(`sanitize(${JSON.stringify(source)})`);
+    assert.equal(result.ok, true, source);
+    assert.deepEqual([result.width, result.height], dimensions, source);
+  }
   const decoded = decodeURIComponent(vector.dataUrl.split(',')[1]);
   assert.match(decoded, /href="#node"/);
   assert.equal((decoded.match(/<use\b/g) || []).length, 1);

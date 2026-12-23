@@ -16,7 +16,7 @@ import followup_outbox
 import session_hosts
 from tatai import paths
 from tatai.core import board as core_board
-from tatai.core import final_gate, team_orchestrator, teams
+from tatai.core import final_gate, final_gate_evidence, team_orchestrator, teams
 from tatai.web import handler as web_handler
 
 
@@ -105,10 +105,25 @@ class CoordinatorColdCacheRotationTests(_IsolatedTeamTestCase):
         self.assertFalse(res['reply_meta'].get('session_rotated'))
         self.assertIsNone(res['reply_meta'].get('rotation_reason'))
 
-        # Crossing the hard new-turn context ceiling (>= 300k) MUST rotate cleanly.
+        # 310k on Antigravity's 512k window (60.5% < 78%) MUST still reuse rather than hitting a hardcoded 300k ceiling.
         self.board.sessions['coord-worker-old']['context_tokens'] = 310_000
+        self.board.sessions['coord-worker-old']['context_limit'] = 512_000
+        res_mid_ratio = team_orchestrator._execute_role_attempt(
+            self.board, root_sid, cfg, coord_role, '60%窗口继续复用',
+            allow_delegation=True,
+            dynamic_controller=True,
+            turn_start_seq=50,
+            worker_executor=lambda _r, _p, _i: ('60%水位继续复用原主控会话。', 'coord-worker-old'),
+            stop_event=Event(),
+        )
+        self.assertEqual(res_mid_ratio['worker_sid'], 'coord-worker-old')
+        self.assertFalse(res_mid_ratio['reply_meta'].get('session_rotated'))
+        self.assertIsNone(res_mid_ratio['reply_meta'].get('rotation_reason'))
+
+        # Crossing the proportional new-turn context ceiling (>= 78% of 512k = 399,360) MUST rotate cleanly.
+        self.board.sessions['coord-worker-old']['context_tokens'] = 400_000
         res_hard = team_orchestrator._execute_role_attempt(
-            self.board, root_sid, cfg, coord_role, '超硬上限新回合',
+            self.board, root_sid, cfg, coord_role, '超比例上限新回合',
             allow_delegation=True,
             dynamic_controller=True,
             turn_start_seq=99,
@@ -118,6 +133,60 @@ class CoordinatorColdCacheRotationTests(_IsolatedTeamTestCase):
         self.assertEqual(res_hard['worker_sid'], 'coord-worker-fresh')
         self.assertTrue(res_hard['reply_meta'].get('session_rotated'))
         self.assertEqual(res_hard['reply_meta'].get('rotation_reason'), 'coordinator_new_turn_high_context')
+
+    def test_proportional_context_rotation_scales_across_all_models_and_live_limits(self):
+        cases = [
+            # (provider, model, explicit_limit, below_tokens, above_tokens)
+            ('antigravity', 'gemini-4-neon-xhigh', 512_000, 310_000, 400_000),
+            ('codex', 'gpt-6.2-sol', None, 310_000, 371_000),
+            ('codex', 'gpt-5', None, 200_000, 213_000),
+            ('claude', 'claude-opus-4-6', None, 150_000, 156_000),
+            ('claude', 'claude-opus-4-6[1m]', None, 500_000, 780_000),
+            ('codex', 'custom-future-model', 1_000_000, 700_000, 780_000),
+        ]
+        for idx, (provider, model, explicit_limit, below_toks, above_toks) in enumerate(cases):
+            root_sid = f'prop-rot-root-{idx}'
+            worker_sid = f'prop-rot-worker-{idx}'
+            cfg = teams.validate_team_config(teams.tiered_dev_preset())
+            for r in cfg['roles']:
+                if r['id'] == '3-1':
+                    r['host'] = provider
+                    r['model'] = model
+            teams.enable_team_session(root_sid, cfg, virtual_root=True)
+            coord_role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+            now = time.time()
+            self.board.sessions[root_sid] = {
+                'session_id': root_sid, 'provider': provider, 'cwd': str(self.workspace), 'status': 'running',
+            }
+            wrec = {
+                'session_id': worker_sid, 'provider': provider, 'model': model,
+                'cwd': str(self.workspace), 'status': 'completed',
+                'context_tokens': below_toks, 'compaction_count': 0,
+                'last_activity_at': now - 30.0, 'updated_at': now - 30.0,
+            }
+            if explicit_limit is not None:
+                wrec['context_limit'] = explicit_limit
+            self.board.sessions[worker_sid] = wrec
+            teams.bind_worker_session(root_sid, '3-1', worker_sid, provider, worker_sid)
+            teams.advance_worker_cursor(root_sid, '3-1', 5)
+
+            res_below = team_orchestrator._execute_role_attempt(
+                self.board, root_sid, cfg, coord_role, '低于比例阈值',
+                allow_delegation=True, dynamic_controller=True, turn_start_seq=10,
+                worker_executor=lambda _r, _p, _i, ws=worker_sid: ('复用', ws),
+                stop_event=Event(),
+            )
+            self.assertFalse(res_below['reply_meta'].get('session_rotated'), f'case={cases[idx]}')
+
+            self.board.sessions[worker_sid]['context_tokens'] = above_toks
+            res_above = team_orchestrator._execute_role_attempt(
+                self.board, root_sid, cfg, coord_role, '达到比例阈值',
+                allow_delegation=True, dynamic_controller=True, turn_start_seq=99,
+                worker_executor=lambda _r, _p, _i, j=idx: ('轮换', f'prop-rot-fresh-{j}'),
+                stop_event=Event(),
+            )
+            self.assertTrue(res_above['reply_meta'].get('session_rotated'), f'case={cases[idx]}')
+            self.assertEqual(res_above['reply_meta'].get('rotation_reason'), 'coordinator_new_turn_high_context')
 
     def test_does_not_rotate_warm_mid_turn_or_root_worker_or_low_context(self):
         # 1. A warm continuation below the hard context limit stays in the existing worker.
@@ -245,10 +314,8 @@ class PersistentReviewHistoryTests(_IsolatedTeamTestCase):
             return orig_build(*args, **kwargs)
 
         with patch.object(teams, 'build_worker_prompt_with_delta', side_effect=spy_build), \
-             patch.object(final_gate, 'classify_gate_mode', return_value='light'), \
-             patch.object(final_gate, 'should_run_final_gate', return_value=True), \
              patch.object(final_gate, 'evaluate', return_value={
-                 'verdict': 'PASS', 'summary': '门禁通过', 'hard_issues': [], 'item_updates': [],
+                 'verdict': 'PASS', 'summary': '门禁通过', 'hard_issues': [], 'advisory_notes': [],
              }):
             status = team_orchestrator._run_dynamic_flow(
                 self.board, root_sid, cfg, roles['3-1'], '继续修复并复审',
@@ -385,12 +452,26 @@ class DelegationRoutingTests(unittest.TestCase):
         self.assertEqual(routed_high_risk['id'], '2-1')
         self.assertIsNone(routed_high_risk.get('code_demoted_from'))
 
-        # 4. Explicit effort="high" stays on 2-1
+        # 4. Explicit effort="high" stays on 2-1 (clamped to medium without escalation evidence, kept high with effort_reason)
         routed_high_effort = team_orchestrator._route_dynamic_delegation(
             self._item('2-1', '修改单测', scope=['tests/test_sample.py'], effort='high', mode='code'),
             '3-1', '3-1', team_cfg=self.cfg,
         )
         self.assertEqual(routed_high_effort['id'], '2-1')
+        self.assertEqual(routed_high_effort['effort'], 'medium')
+        self.assertEqual(routed_high_effort.get('effort_clamped_from'), 'high')
+
+        item_with_reason = (
+            self.roles['2-1'], '修改单测', False, 'high', False, None,
+            {'scope': ['tests/test_sample.py']},
+            {'action_mode': 'code', 'effort_reason': '复杂状态机边界核验'},
+        )
+        routed_reason = team_orchestrator._route_dynamic_delegation(
+            item_with_reason, '3-1', '3-1', team_cfg=self.cfg,
+        )
+        self.assertEqual(routed_reason['id'], '2-1')
+        self.assertEqual(routed_reason['effort'], 'high')
+        self.assertNotIn('effort_clamped_from', routed_reason)
 
 
 class AcceptedSnapshotAndGateCtxTests(_IsolatedTeamTestCase):
@@ -426,41 +507,39 @@ class AcceptedSnapshotAndGateCtxTests(_IsolatedTeamTestCase):
 
         teams.update_team_state(root_sid, last_verified_snapshot=snap)
 
-        # Turn 2: pure read-only investigation with unchanged tree
-        turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '只读核对一下当前状态')
-        teams.append_ledger_entry(
-            root_sid, 'role_reply', '只读核查确认无异常。', role_id='2-2',
-            meta={'is_coordinator': False, 'action_mode': 'research', 'permission_mode': 'read_only', 'changed_files': []},
-        )
-        seen_turn_ctx = {}
-        seen_gate_options = {}
-
-        def spy_classify(team_cfg, turn_ctx):
-            seen_turn_ctx.update(turn_ctx)
-            return 'light'
-
-        def spy_eval(target, cwd, **kwargs):
-            seen_gate_options.update(kwargs)
-            return {'verdict': 'PASS', 'summary': 'ok', 'hard_issues': [], 'item_updates': []}
-
         roles = {r['id']: r for r in teams.active_roles(cfg)}
-        with patch.object(final_gate, 'classify_gate_mode', side_effect=spy_classify), \
-             patch.object(final_gate, 'should_run_final_gate', return_value=True), \
-             patch.object(final_gate, 'evaluate', side_effect=spy_eval):
-            audit = team_orchestrator._audit_closing_reply(
+
+        def close_turn(text, start, reply):
+            return team_orchestrator._audit_closing_reply(
                 self.board, root_sid, cfg, roles['3-1'],
-                {'clean_reply': '只读核查已完成，当前代码无需改动。', 'changed_files': [], 'reply_meta': {'host': 'antigravity'}},
+                {'clean_reply': reply, 'changed_files': [], 'reply_meta': {'host': 'antigravity'}},
                 teams.normalize_final_gate(cfg['final_gate']), str(self.workspace),
-                user_goal='核对状态', turn_user_text='只读核对一下当前状态',
-                turn_start_seq=turn_start_seq, initial_workspace={}, round_number=1, stop_event=Event(),
+                user_goal=text, turn_user_text=text,
+                turn_start_seq=start, initial_workspace={}, round_number=1, stop_event=Event(),
             )
 
-        self.assertEqual(audit['gate_verdict'], 'PASS')
-        self.assertTrue(seen_turn_ctx.get('read_only_investigation_only'))
-        self.assertTrue(seen_turn_ctx.get('prior_tree_verified'))
-        prior_snap = seen_gate_options.get('prior_verified_tree_snapshot') or {}
-        self.assertTrue(prior_snap.get('accepted_by_user'))
-        self.assertEqual(prior_snap.get('accept_note'), '用户确认代码可用')
+        query = '当前代码状态怎么样？'
+        query_seq = teams.append_ledger_entry(root_sid, 'user', query)
+        teams.append_ledger_entry(
+            root_sid, 'role_reply', '只读核查确认无异常。', role_id='2-2',
+            meta={'action_mode': 'research', 'permission_mode': 'read_only', 'step_status': 'ok'},
+        )
+        with patch.object(final_gate, 'evaluate', return_value={
+            'verdict': 'PASS', 'summary': 'ok', 'hard_issues': [], 'advisory_notes': [],
+        }) as evaluate:
+            self.assertIsNone(close_turn(query, query_seq, '现在的代码无需改动。'))
+            evaluate.assert_not_called()
+
+            request = '必须补齐单测并运行'
+            start = teams.append_ledger_entry(root_sid, 'user', request)
+            audit = close_turn(request, start, '已核对用户采纳的版本，单测仍待补跑。')
+
+        evaluate.assert_called_once()
+        self.assertEqual((audit['gate_verdict'], audit['tier_reason']), ('PASS', 'delivery_review'))
+        self.assertEqual(evaluate.call_args.kwargs['prior_verified_tree_snapshot'], {
+            'head_sha': snap['head_sha'], 'tree_sha': snap['tree_sha'],
+            'passed_gate_seq': None, 'accepted_by_user': True,
+        })
 
 
 class RestartAttachLivenessGuardTests(unittest.TestCase):
@@ -609,7 +688,7 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
             raise AssertionError(f'unexpected call: {rid} {mode}')
 
         with patch.object(final_gate, 'evaluate', return_value={
-            'verdict': 'PASS', 'summary': '终验通过', 'hard_issues': [], 'item_updates': [],
+            'verdict': 'PASS', 'summary': '终验通过', 'hard_issues': [], 'advisory_notes': [],
         }) as mock_gate:
             outcome = team_orchestrator._run_dynamic_flow(
                 self.board, root_sid, cfg, roles['2-2'], '修复消息缓存保护逻辑',
@@ -649,7 +728,7 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
             return '已更新 README.md。', 'w-doc'
 
         with patch.object(final_gate, 'evaluate', return_value={
-            'verdict': 'PASS', 'summary': '通过', 'hard_issues': [], 'item_updates': [],
+            'verdict': 'PASS', 'summary': '通过', 'hard_issues': [], 'advisory_notes': [],
         }):
             self.assertEqual(team_orchestrator._run_dynamic_flow(
                 self.board, root_doc, cfg, roles['2-2'], '更新 README 文档',
@@ -674,7 +753,7 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
             return '已修改 util.py。', 'w-cap'
 
         with patch.object(final_gate, 'evaluate', return_value={
-            'verdict': 'PASS', 'summary': '门禁接管裁决', 'hard_issues': [], 'item_updates': [],
+            'verdict': 'PASS', 'summary': '门禁接管裁决', 'hard_issues': [], 'advisory_notes': [],
         }) as mock_gate:
             self.assertEqual(team_orchestrator._run_dynamic_flow(
                 self.board, root_cap, cfg2, roles2['2-2'], '修复工具函数',
@@ -782,17 +861,33 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
         self.assertEqual(latest_write_seq, result['seq'])
         self.assertFalse(team_orchestrator._receipts_have_clean_independent_review(after, roles))
         self.assertFalse(team_orchestrator._receipts_have_passing_verification(after, after_seq=latest_write_seq))
-        with patch.object(final_gate, 'classify_gate_mode', return_value='skip') as classify:
-            team_orchestrator._audit_closing_reply(
-                self.board, sid, cfg, roles['2-2'], {'clean_reply': '已完成修改。', 'reply_meta': {}},
+        self.assertTrue(final_gate_evidence.extract_receipt_signals(before, roles=roles)['has_passing_verification'])
+        self.assertTrue(final_gate_evidence.extract_receipt_signals(before, roles=roles)['has_independent_review_pass'])
+        with patch.object(final_gate, 'explain_gate_mode', wraps=final_gate.explain_gate_mode) as explain, \
+             patch.object(final_gate, 'evaluate', return_value={
+                 'verdict': 'PASS', 'summary': '已披露需复验', 'hard_issues': [], 'advisory_notes': [],
+             }) as evaluate:
+            audit = team_orchestrator._audit_closing_reply(
+                self.board, sid, cfg, roles['2-2'], {'clean_reply': '已完成修改，仍需复验。', 'reply_meta': {}},
                 cfg['final_gate'], str(self.workspace), user_goal='修复并验收', turn_user_text='修复并验收',
                 turn_start_seq=start, initial_workspace={}, round_number=1, stop_event=None, turn_start_head=base_head,
             )
-        turn_ctx = classify.call_args.args[1]
+        self.assertEqual((audit['gate_tier'], audit['tier_reason']), ('light', 'delivery_review'))
+        turn_ctx = explain.call_args.args[1]
         self.assertTrue(turn_ctx['turn_committed'])
         self.assertFalse(turn_ctx['has_passing_verification'])
         self.assertFalse(turn_ctx['has_independent_review'])
-        self.assertEqual(final_gate.explain_gate_mode(cfg, turn_ctx), ('light', 'task_delivery'))
+        options = evaluate.call_args.kwargs
+        self.assertEqual(options['latest_write_seq'], latest_write_seq)
+        steps, unresolved = final_gate_evidence.summarize_objective_steps(
+            options['receipts'], latest_write_seq=options['latest_write_seq'], roles=options['roles'],
+        )
+        self.assertEqual(unresolved, [])
+        self.assertEqual(steps[-1]['seq'], latest_write_seq)
+        self.assertTrue(steps[-1]['committed'])
+        self.assertEqual(steps[-1]['changed_files'], ['app.py'])
+        self.assertEqual([step['verdict'] for step in steps if step['independent_review']], ['PASS'])
+        self.assertTrue(any(step['action_mode'] == 'ops' and step['seq'] < latest_write_seq for step in steps))
 
     def test_doc_fetch_cache_does_not_disqualify_coordinator_from_independent_review(self):
         sid = 'doc-cache-attribution'
@@ -830,7 +925,7 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
             return '已完成修改及独立审查。', 'lead'
 
         with patch.object(final_gate, 'evaluate', return_value={
-            'verdict': 'PASS', 'summary': '通过', 'hard_issues': [], 'item_updates': [],
+            'verdict': 'PASS', 'summary': '通过', 'hard_issues': [], 'advisory_notes': [],
         }):
             status = team_orchestrator._run_dynamic_flow(
                 self.board, sid, cfg, roles['2-2'], '修复前端并独立审查',
@@ -909,27 +1004,35 @@ class EntryCoordinatorMandatoryReviewTests(_IsolatedTeamTestCase):
                     review_seqs.append(teams.append_ledger_entry(
                         sid, 'role_reply', receipt['text'], role_id=rid, meta=receipt['meta'],
                     ))
+                expected_unresolved = [] if covered else [review_seqs[1]]
                 if ops_failed:
-                    # Detected by final_gate_evidence even when the orchestrator falls back to receipt text.
-                    teams.append_ledger_entry(sid, 'role_reply', '验证命令 exit status 1',
-                                              role_id='1-2', meta={'action_mode': 'ops', 'permission_mode': 'standard'})
-                with (
-                    patch.object(final_gate, 'classify_gate_mode', wraps=final_gate.classify_gate_mode) as classify,
-                    patch.object(final_gate, 'evaluate', return_value={
-                        'verdict': 'PASS', 'summary': '终验通过', 'hard_issues': [], 'item_updates': [],
-                    }) as evaluate,
-                ):
+                    expected_unresolved.append(teams.append_ledger_entry(
+                        sid, 'role_reply', '验证命令未通过', role_id='1-2',
+                        meta={'action_mode': 'ops', 'permission_mode': 'standard', 'step_status': 'failed'},
+                    ))
+                with patch.object(final_gate, 'explain_gate_mode', wraps=final_gate.explain_gate_mode) as explain, \
+                     patch.object(final_gate, 'evaluate', return_value={
+                         'verdict': 'PASS', 'summary': '已如实披露验收状态',
+                         'hard_issues': [], 'advisory_notes': [],
+                     }) as evaluate:
                     audit = team_orchestrator._audit_closing_reply(
                         self.board, sid, cfg, roles['2-2'],
-                        {'clean_reply': '已完成修改。', 'reply_meta': {}},
+                        {'clean_reply': '已完成修改，审查与验收状态见回执。', 'reply_meta': {}},
                         cfg['final_gate'], str(self.workspace), user_goal='修复并验收', turn_user_text='修复并验收',
                         turn_start_seq=start, initial_workspace={}, round_number=1, stop_event=None,
                     )
-                self.assertIs(classify.call_args.args[1]['has_failure_signal'], not covered or ops_failed)
-                receipts = evaluate.call_args.kwargs['receipts']
-                verdicts = {r['seq']: r['meta']['verdict'] for r in receipts if 'verdict' in r.get('meta', {})}
+                self.assertEqual(audit['tier_reason'], 'delivery_review')
+                self.assertIs(explain.call_args.args[1]['has_failure_signal'], bool(expected_unresolved))
+                options = evaluate.call_args.kwargs
+                receipts = options['receipts']
+                steps, unresolved = final_gate_evidence.summarize_objective_steps(
+                    receipts, latest_write_seq=options['latest_write_seq'], roles=options['roles'],
+                )
+                self.assertEqual(unresolved, expected_unresolved)
+                verdicts = {step['seq']: step['verdict'] for step in steps if step['independent_review']}
                 self.assertEqual(verdicts, dict(zip(review_seqs, ('REVISE', 'REVISE', 'PASS'))))
-                self.assertEqual(audit['eval_snapshot']['receipt_count'], len(receipts))
+                self.assertEqual(audit['eval_snapshot']['unresolved_failure_seqs'], expected_unresolved)
+                self.assertEqual(audit['eval_snapshot']['receipt_count'], len(steps))
 
     def test_blocked_escalation_is_rewritten_without_committing_draft(self):
         sid = 'workflow-blocked-escalation'

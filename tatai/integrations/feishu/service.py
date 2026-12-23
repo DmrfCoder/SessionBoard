@@ -106,6 +106,7 @@ _DEPLOY_CALLBACK_REASON_TEXT = {
     'model_canceled': '已按用户要求取消自动回调。',
     'dispatch_error': '自动回调派发失败。',
     'newer_deploy_batch': '自动回调已由更新的部署批次接替。',
+    'human_takeover': '用户已发送新消息接管会话，旧回调已作废。',
 }
 
 
@@ -609,10 +610,8 @@ class FeishuService:
             multi = hub_count > 1
         else:
             try:
-                peer_hub_fn = getattr(self.board, 'peer_hub', None)
-                hub = peer_hub_fn() if callable(peer_hub_fn) else None
-                if hub is not None and len(hub.list_peers()) >= 1:
-                    multi = True
+                has_peers = getattr(self.board, 'has_configured_peers', None)
+                multi = bool(callable(has_peers) and has_peers())
             except Exception:
                 pass
         if not multi:
@@ -1564,6 +1563,7 @@ class FeishuService:
             data.update(job_id=job.get('job_id'), job_name=job.get('name'),
                         job_kind=job.get('job_kind'), watch_meta=job.get('watch_meta'),
                         target_kind=job.get('target_kind'), next_run_at=job.get('next_run_at'),
+                        timezone=job.get('timezone'),
                         session_id=sid, auto_paused=paused,
                         url=target_url if target_url is not None else
                         session_url(self.board, sid) if sid else board_home_url(self.board, allow_loopback=True))
@@ -2588,9 +2588,9 @@ class FeishuService:
             all_summaries = getattr(teams, 'all_team_summaries', None)
             team_summaries = all_summaries() if callable(all_summaries) else {}
             try:
-                active_watch_sids = schedule_store.active_watch_session_ids()
+                active_watch_armed = schedule_store.active_watch_armed_times()
             except Exception:
-                active_watch_sids = set()
+                active_watch_armed = {}
             team_stamp_meta = None
             team_ledger_stamps = None
             team_completion_ids = None if team_flags is None else team_flags[0] | team_flags[1]
@@ -2643,7 +2643,7 @@ class FeishuService:
                                                    team_summaries=team_summaries, deploy_records=deploy_records,
                                                    team_stamp_meta=team_stamp_meta, team_ledger_stamps=team_ledger_stamps,
                                                    save_bookkeeping=save_bookkeeping, scan_active=scan_active,
-                                                   active_watch_sids=active_watch_sids)
+                                                   active_watch_armed=active_watch_armed)
                     except Exception as exc:
                         log.warning('feishu completion scan failed for %s: %s', sid, scrub(exc, 140))
                 if sid in deploy_sids:
@@ -3317,7 +3317,9 @@ class FeishuService:
 
     def _scan_task_completion(self, task, settings, channel, *, team_flags=None, team_pub=_UNSET,
                               team_summaries=None, deploy_records=None, team_stamp_meta=None, team_ledger_stamps=None,
-                              save_bookkeeping=None, scan_active=None, active_watch_sids=None):
+                              save_bookkeeping=None, scan_active=None, active_watch_sids=None, active_watch_armed=None):
+        from tatai.web.handlers.worktree import handoff_completion_suppressed, watch_handoff_suppressed
+
         sid = task['session_id']
         save_bookkeeping = save_bookkeeping or self._save_state
         try:
@@ -3329,8 +3331,6 @@ class FeishuService:
         except Exception:
             status = task.get('status')
         if status == 'completed':
-            from tatai.web.handlers.worktree import handoff_completion_suppressed
-
             if handoff_completion_suppressed(self.board, sid, records=deploy_records):
                 status = 'running'
         if status == 'running':
@@ -3354,11 +3354,18 @@ class FeishuService:
         if team_pub is _UNSET and team_summaries is not None and sid in team_summaries:
             team_pub = team_summaries[sid]['public']
         tpub = _team_public(sid, team_pub) if team_flags is None or sid in team_flags[0] else {}
-        has_active_watch = (
-            sid in active_watch_sids if active_watch_sids is not None else schedule_store.session_has_active_watch(sid)
-        )
+        watch_armed_at = None
+        active_watch = False
+        if active_watch_armed is not None:
+            watch_armed_at = active_watch_armed.get(sid)
+        elif active_watch_sids is not None:
+            active_watch = sid in active_watch_sids
+        else:
+            watch_armed_at = schedule_store.session_watch_armed_at(sid)
         checkpoint = tpub.get('checkpoint')
-        watch_handoff = has_active_watch and not (
+        watch_handoff = watch_handoff_suppressed(
+            task, watch_armed_at=watch_armed_at, active_watch=active_watch, team=tpub,
+        ) and not (
             task.get('last_error') or task.get('needs_input') or task.get('needs_approval')
             or int(task.get('pending_approvals') or 0) > 0 or task.get('awaiting')
             or checkpoint or (tpub.get('final_gate_state') or {}).get('status') == 'fuse_warning'

@@ -351,7 +351,7 @@ class GateLighteningAndDisclosedBlockerE2ETests(unittest.TestCase):
         with patch.object(
             final_gate,
             'evaluate',
-            return_value={'verdict': 'PASS', 'summary': '轻量核对通过', 'hard_issues': [], 'item_updates': []},
+            return_value={'verdict': 'PASS', 'summary': '轻量核对通过', 'hard_issues': [], 'advisory_notes': []},
         ) as mock_eval:
             audit, res = self._run_audit(
                 'b-tier-bypass-ok', cfg, roles,
@@ -363,7 +363,7 @@ class GateLighteningAndDisclosedBlockerE2ETests(unittest.TestCase):
         # Simplified binary gate always runs ultra-light input-vs-output check on task deliveries.
         self.assertIsNotNone(audit)
         self.assertEqual(audit['gate_tier'], 'light')
-        self.assertEqual(audit['tier_reason'], 'task_delivery')
+        self.assertEqual(audit['tier_reason'], 'delivery_review')
         mock_eval.assert_called_once()
 
     def test_b_tier_bypass_guardrails_still_invoke_ai_gate(self) -> None:
@@ -439,7 +439,7 @@ class GateLighteningAndDisclosedBlockerE2ETests(unittest.TestCase):
                     with patch.object(
                         final_gate,
                         'evaluate',
-                        return_value={'verdict': 'PASS', 'summary': 'ok', 'item_updates': []},
+                        return_value={'verdict': 'PASS', 'summary': 'ok', 'advisory_notes': []},
                     ) as mock_eval:
                         audit, _ = self._run_audit(
                             sid, cfg, roles,
@@ -520,15 +520,8 @@ class GateLighteningAndDisclosedBlockerE2ETests(unittest.TestCase):
         )
 
         gate_return = {
-            'verdict': 'REJECT',
-            'summary': '真机实验指标未达标，回复中已完整如实披露原因与回退状态。',
-            'hard_issues': [{
-                'category': 'unmet_criterion',
-                'item_key': 'device-experiment',
-                'reason': '真机对比实验未能复现预期收益，回复已完整披露限制与当前状态',
-                'action_required': 'disclosed_blocker',
-            }],
-            'item_updates': [],
+            'verdict': 'PASS', 'summary': '如实披露未达标', 'hard_issues': [],
+            'advisory_notes': [{'reason': '外部限制待用户决策'}], 'advisory_only': True,
         }
         with patch.object(final_gate, 'evaluate', return_value=gate_return):
             audit, res = self._run_audit(
@@ -541,17 +534,15 @@ class GateLighteningAndDisclosedBlockerE2ETests(unittest.TestCase):
             )
         self.assertEqual(audit['gate_verdict'], 'PASS')
         self.assertTrue(audit.get('advisory_only'))
-        self.assertTrue(audit.get('disclosed_blocker_pass'))
+        self.assertEqual(audit['advisory_notes'], gate_return['advisory_notes'])
 
         entries = teams.list_ledger_entries('disclosed-blocker-pass', after_seq=turn_seq)
         gate_entries = [e for e in entries if e.get('entry_kind') == 'gate']
         self.assertEqual(len(gate_entries), 1)
-        self.assertEqual(gate_entries[0]['text'], '终验放行 · 附已披露卡点')
+        self.assertEqual(gate_entries[0]['text'], '自动复核通过')
 
-        # Must NOT bounce for user waiver question
-        self.assertFalse(team_orchestrator._should_bounce_for_user_waiver_question(
-            audit, res, entries, has_budget=True, workflow_prompt='', role=roles['3-1'],
-        ))
+        self.assertNotIn('waiver_question_guidance', audit)
+        self.assertEqual(audit['gate_verdict'], 'PASS')
 
         # Must NOT save last_verified_snapshot
         state = (teams.get_team_session('disclosed-blocker-pass') or {}).get('state') or {}
@@ -622,8 +613,8 @@ class GateLighteningAndDisclosedBlockerE2ETests(unittest.TestCase):
                 user_goal='修改并验证',
                 draft='已如实披露环境限制。',
             )
-        self.assertEqual(audit_b['gate_verdict'], 'PASS')
-        self.assertTrue(audit_b.get('advisory_only'))
+        self.assertEqual(audit_b['gate_verdict'], 'REJECT')
+        self.assertFalse(audit_b.get('advisory_only'))
 
     def test_entry_coordinator_missing_review_bounce_a_tier_exemption(self) -> None:
         # 1. Pure styles + tests WITH passing verification -> None
@@ -702,7 +693,7 @@ class GateLighteningAndDisclosedBlockerE2ETests(unittest.TestCase):
             ),
             ('s_b_tier', 'user', None, '真机实验核对', None, cur_ts + 30),
             (
-                's_b_tier', 'gate', None, '终验放行 · 附已披露卡点',
+                's_b_tier', 'gate', None, '自动复核通过',
                 json.dumps({
                     'gate_verdict': 'PASS',
                     'disclosed_blocker_pass': True,

@@ -28,7 +28,9 @@ import { ErrorCode } from '../relay/constants.js';
 import { RelayClient } from '../relay/client.js';
 import { cryptoAvailable } from '../relay/crypto.js';
 import { LinkUnreachable, openLink } from './link.js';
-import { isTransientDisconnect, RECOVERY_GRACE_MS, recoveryDeadline, WAKE_AFTER_MS, WakeRecovery } from './recovery.js';
+import {
+  CLOCK_JUMP_WAKE_MS, ConnectionDiagnostics, isTransientDisconnect, RECOVERY_GRACE_MS, recoveryDeadline, WakeRecovery,
+} from './recovery.js';
 import { recordProblem } from './records.js';
 
 const TERMINAL = new Set(['revoked', 'keyLost', 'unpaired', 'storage', 'crypto', 'stopped', 'pairing']);
@@ -70,15 +72,17 @@ const defaultTimers = {
 };
 
 export class RelayConnection {
-  #url; #store; #WebSocket; #timers; #random; #makeClient; #available;
+  #url; #store; #WebSocket; #timers; #random; #makeClient; #available; #isHidden;
   #agentId = null; #status; #listeners = new Set(); #generation = 0; #client = null; #socket = null;
   #retryTimer = null; #tickTimer = null; #attempt = 0;
 
   #wake = new WakeRecovery(); #connectingSince = 0;
+  #diagnostics = new ConnectionDiagnostics();
 
   constructor({
     url, store, WebSocket = globalThis.WebSocket, timers = defaultTimers, random = Math.random,
     makeClient = (options) => new RelayClient(options), cryptoAvailable: available = cryptoAvailable,
+    isHidden = () => globalThis.document?.visibilityState === 'hidden',
   }) {
     this.#url = url;
     this.#store = store;
@@ -87,11 +91,13 @@ export class RelayConnection {
     this.#random = random;
     this.#makeClient = makeClient;
     this.#available = available;
+    this.#isHidden = isHidden;
     this.#status = Object.freeze({state: 'idle', reason: null, code: null, agentOnline: null, agentName: null,
       attempt: 0, retryAt: null, session: 0, terminal: false, recovering: false, recoveryUntil: null, maxStreams: 0, protocolVersion: 1});
   }
 
   get status() { return this.#status; }
+  get diagnostics() { return this.#diagnostics.records; }
   get agentId() { return this.#agentId; }
   get client() { return this.#status.state === 'connected' ? this.#client : null; }
 
@@ -106,6 +112,9 @@ export class RelayConnection {
     next.terminal = next.state === 'stopped';
     next.protocolVersion = next.state === 'connected' ? this.#client?.version ?? 1 : 1;
     this.#status = Object.freeze(next);
+    if (changes.state === 'connected') {
+      this.#diagnostics.record('connected', next, {authenticated: true, opened: true});
+    }
     for (const listener of [...this.#listeners]) {
       try { listener(this.#status); } catch { /* a listener's problem is its own */ }
     }
@@ -123,7 +132,7 @@ export class RelayConnection {
 
   stop(reason = 'stopped') {
     this.#wake.reset();
-    this.#discardLink();
+    this.#discardLink('localStop');
     this.#set({state: 'stopped', reason, retryAt: null, recovering: false, recoveryUntil: null});
   }
 
@@ -148,20 +157,26 @@ export class RelayConnection {
       timers: this.#timers,
       beginProbe: () => this.#set({recovering: true, recoveryUntil: Date.now() + RECOVERY_GRACE_MS}),
       finishProbe: () => this.#set({recovering: false, recoveryUntil: null}),
+      onProbeFailure: () => this.#diagnostics.record('probe-failed', this.#status, {opened: true}),
       restart: (deadline) => this.#restart(deadline),
     });
   }
 
   #restart(recoveryUntil) {
-    this.#discardLink();
+    this.#discardLink('localRestart');
     this.#attempt = 0;
     this.#connect({recovering: recoveryUntil !== null, recoveryUntil});
   }
 
-  #discardLink() {
+  #discardLink(reason) {
     this.#generation++;
     this.#timers.clearTimeout(this.#retryTimer);
     this.#retryTimer = null;
+    if (this.#socket) {
+      this.#diagnostics.record('closed', this.#status, {
+        reason, code: ErrorCode.SHUTDOWN, opened: this.#tickTimer !== null,
+      });
+    }
     this.#stopTicks();
     const client = this.#client;
     const socket = this.#socket;
@@ -239,7 +254,8 @@ export class RelayConnection {
         },
       }));
     } catch (err) {
-      this.#ended(generation, this.#client, err instanceof LinkUnreachable ? ErrorCode.SHUTDOWN : ErrorCode.INTERNAL_ERROR, false, false);
+      const code = err instanceof LinkUnreachable ? ErrorCode.SHUTDOWN : ErrorCode.INTERNAL_ERROR;
+      this.#ended(generation, this.#client, code, false, false, err?.wsCode ?? code);
       return;
     }
     if (generation !== this.#generation) {
@@ -268,10 +284,10 @@ export class RelayConnection {
       const now = Date.now();
       const elapsed = now - lastTickAt;
       lastTickAt = now;
-      if (this.#status.state === 'connected') {
+      if (this.#status.state === 'connected' && !this.#isHidden()) {
         if (this.#status.recovering) return;
         // A queued heartbeat can run before the browser dispatches its foreground events.
-        if (elapsed >= WAKE_AFTER_MS) {
+        if (elapsed >= CLOCK_JUMP_WAKE_MS) {
           this.resume({hiddenMs: elapsed});
           return;
         }
@@ -285,7 +301,7 @@ export class RelayConnection {
     this.#tickTimer = null;
   }
 
-  async #ended(generation, client, code, authenticated, opened) {
+  async #ended(generation, client, code, authenticated, opened, diagnosticCode = code) {
     if (generation !== this.#generation) return;
     this.#generation++;
     this.#stopTicks();
@@ -293,6 +309,7 @@ export class RelayConnection {
     try { this.#socket?.close(); } catch { /* closed */ }
     this.#socket = null;
     const reason = classifyClose(code, {authenticated, opened});
+    this.#diagnostics.record('closed', this.#status, {reason, code: diagnosticCode, authenticated, opened});
     if (reason === 'revoked') {
       await this.#store.delete(this.#agentId).catch(() => {});
       this.stop('revoked');

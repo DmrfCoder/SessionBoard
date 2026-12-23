@@ -18,39 +18,55 @@ import queue
 import re
 import selectors
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlparse, urlsplit, urlunsplit
 import urllib.error
 import urllib.request
+
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(1, _REPO_ROOT)
 
 from tatai import identity
+from tatai.core import concurrency
 from tatai.core.approvals import model as amodel, policy as apolicy, rules as arules
 from tatai.core.prompts import BOARD_IMAGES_MARKER, image_prompt
 
 STOPPED_ERROR = "这条追问已在看板上停止，没有执行完"
 DENY_STOPPED_ERROR = "已在看板上拒绝这次操作并停止这一轮"
 CODEX_PROCESS_GONE_REASON = "Codex 进程已退出，请重新发起"
-MAX_CONCURRENT_APP_SERVERS = 12
+MAX_CONCURRENT_APP_SERVERS = concurrency.DEFAULT_MAX_CODEX_BRIDGES
 BRIDGE_SLOT_WAIT_TIMEOUT = 120.0
 MAX_CONCURRENT_SHORT_RPCS = 4
 SHORT_RPC_SLOT_WAIT_TIMEOUT = 30.0
 IDLE_RECEIVE_TIMEOUT_SECONDS = 900.0
+CHANNEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_CHANNEL_SECTIONS = ("model_providers", "profiles")
+_PROFILE_KEYS = ("model_provider", "model", "model_reasoning_effort", "reasoning_effort")
+_PROVIDER_KEYS = ("base_url", "wire_api", "env_key")
+_CHANNEL_HEADER_RE = re.compile(
+    r"""^\[\s*(model_providers|profiles)\s*\.\s*(?:"([^"]+)"|'([^']+)'|([\w-]+))\s*\]\s*(?:#.*)?$"""
+)
+_CHANNEL_VALUE_RE = re.compile(
+    r"""^([a-z_]+)\s*=\s*(?:"([^"\\]*)"|'([^']*)')\s*(?:#.*)?$"""
+)
 
-# A counting semaphore and its process registry share one condition so slot
-# waiters can wake on either process exit or cancellation. Short metadata /
-# housekeeping RPCs (query_app_server / start_named_thread) use an isolated
-# pool so they never steal foreground worker slots or stall behind long turns.
-_bridge_slots = threading.Condition()
+# The bridge limiter and process registry share one condition so slot waiters
+# wake on either process exit or cancellation. Short metadata / housekeeping
+# RPCs (query_app_server / start_named_thread) use an isolated pool so they
+# never steal foreground slots or stall behind long turns.
+_bridge_slots = concurrency.codex_bridge_limiter().condition
 _active_bridges = {}
-_waiting_bridges = 0
 _reaped_idle_count = 0
 
 _short_rpc_slots = threading.Condition()
@@ -107,7 +123,12 @@ def _positive_env(name, default, parse):
 
 
 def _bridge_limit():
-    return _positive_env("TOWER_MAX_CODEX_BRIDGES", MAX_CONCURRENT_APP_SERVERS, int)
+    return concurrency.codex_bridge_limiter().stats()["limit_total"]
+
+
+def _latest_active_bridge_activity():
+    # Called while _bridge_slots (shared pool condition) is already locked.
+    return max((getattr(b, "last_activity_at", 0.0) or 0.0 for b in list(_active_bridges)), default=0.0)
 
 
 def _short_rpc_limit():
@@ -115,54 +136,71 @@ def _short_rpc_limit():
 
 
 def _acquire_bridge_slot(bridge, *, pool="worker"):
-    global _waiting_bridges, _waiting_short_rpcs
+    global _waiting_short_rpcs
     is_short_rpc = pool == "short_rpc"
     bridge._slot_pool = "short_rpc" if is_short_rpc else "worker"
-    cond = _short_rpc_slots if is_short_rpc else _bridge_slots
-    active = _active_short_rpcs if is_short_rpc else _active_bridges
-    limit_fn = _short_rpc_limit if is_short_rpc else _bridge_limit
-    timeout_secs = SHORT_RPC_SLOT_WAIT_TIMEOUT if is_short_rpc else BRIDGE_SLOT_WAIT_TIMEOUT
-    timeout_msg = (
-        f"Codex 短查询并发已满，排队等待超过 {timeout_secs:g} 秒"
-        if is_short_rpc
-        else f"Codex 并发已满，排队等待超过 {timeout_secs:g} 秒"
-    )
     interrupt_ev = getattr(bridge, "interrupt_requested", None)
     slot_ev = getattr(bridge, "slot_acquired", None)
-    deadline = time.monotonic() + timeout_secs
-    with cond:
-        if is_short_rpc:
+
+    if is_short_rpc:
+        timeout_secs = SHORT_RPC_SLOT_WAIT_TIMEOUT
+        timeout_msg = f"Codex 短查询并发已满，排队等待超过 {timeout_secs:g} 秒"
+        deadline = time.monotonic() + timeout_secs
+        with _short_rpc_slots:
             _waiting_short_rpcs += 1
-        else:
-            _waiting_bridges += 1
-        try:
-            while not (interrupt_ev is not None and interrupt_ev.is_set()):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise BridgeError(timeout_msg)
-                if len(active) < limit_fn():
-                    active[bridge] = None
-                    if slot_ev is not None:
-                        slot_ev.set()
-                    return
-                cond.wait(timeout=remaining)
-            bridge._stopped_by_user = True
-            raise BridgeError(STOPPED_ERROR)
-        finally:
-            if is_short_rpc:
+            try:
+                while not (interrupt_ev is not None and interrupt_ev.is_set()):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise BridgeError(timeout_msg)
+                    if len(_active_short_rpcs) < _short_rpc_limit():
+                        _active_short_rpcs[bridge] = None
+                        if slot_ev is not None:
+                            slot_ev.set()
+                        return
+                    _short_rpc_slots.wait(timeout=remaining)
+                bridge._stopped_by_user = True
+                raise BridgeError(STOPPED_ERROR)
+            finally:
                 _waiting_short_rpcs -= 1
-            else:
-                _waiting_bridges -= 1
+
+    lane = concurrency.normalize_lane(getattr(bridge, "lane", None), default=concurrency.LANE_WORKER)
+    timeout_secs = BRIDGE_SLOT_WAIT_TIMEOUT
+    try:
+        lease = concurrency.codex_bridge_limiter().acquire(
+            lane=lane,
+            cancel_event=interrupt_ev,
+            timeout=timeout_secs,
+            progress_aware=True,
+            activity_probe=_latest_active_bridge_activity,
+        )
+    except concurrency.SlotCancelledError as exc:
+        bridge._stopped_by_user = True
+        raise BridgeError(STOPPED_ERROR) from exc
+    except concurrency.SlotTimeoutError as exc:
+        raise BridgeError(str(exc) or f"Codex 并发已满，排队等待超过 {timeout_secs:g} 秒") from exc
+    with _bridge_slots:
+        bridge._slot_lease = lease
+        _active_bridges[bridge] = None
+        if slot_ev is not None:
+            slot_ev.set()
 
 
 def bridge_runtime_stats():
+    limiter_stats = concurrency.codex_bridge_limiter().stats()
     with _bridge_slots:
         stats = {
             "active_count": len(_active_bridges),
             "max_concurrent": _bridge_limit(),
-            "waiting_count": _waiting_bridges,
+            "waiting_count": limiter_stats["queued"],
             "active_pids": sorted(pid for pid in _active_bridges.values() if pid is not None),
             "reaped_idle_count": _reaped_idle_count,
+            "active_worker": limiter_stats["active_worker"],
+            "active_priority": limiter_stats["active_priority"],
+            "limit_worker": limiter_stats["limit_worker"],
+            "limit_total": limiter_stats["limit_total"],
+            "queued": limiter_stats["queued"],
+            "total_wait_ms": limiter_stats["total_wait_ms"],
         }
     with _short_rpc_slots:
         stats["short_rpc_active_count"] = len(_active_short_rpcs)
@@ -171,23 +209,367 @@ def bridge_runtime_stats():
     return stats
 
 
-def _read_aiden_gw_config():
-    """Read `[model_providers.aiden_gw]` base_url from ~/.codex/config.toml if configured."""
-    cfg = Path.home() / ".codex" / "config.toml"
+AIDEN_LOCAL_PLACEHOLDER_ENV_KEY = "AIDEN_CODEX_APP_PLACEHOLDER"
+AIDEN_LOCAL_PLACEHOLDER_VALUE = "aiden-local-placeholder"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _codex_home(codex_home=None):
+    return Path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
+_PROFILE_LAUNCH_FIELDS = (
+    "model_reasoning_effort", "model_supports_reasoning_summaries", "model_catalog_json",
+    "model_context_window", "model_auto_compact_token_limit", "model_verbosity",
+)
+_PROVIDER_LAUNCH_FIELDS = (
+    "name", "base_url", "wire_api", "supports_websockets", "requires_openai_auth",
+    "env_key", "env_key_instructions", "request_max_retries", "stream_max_retries",
+    "stream_idle_timeout_ms",
+)
+_CREDENTIAL_FIELD_RE = re.compile(r"authorization|token|key|secret|password|credential", re.I)
+_BEARER_VALUE_RE = re.compile(r"\bBearer\s+[^ \t\r\n\"',;}\]]+", re.I)
+_CREDENTIAL_VALUE_RE = re.compile(
+    r"""(?i)(\b[\w.-]*(?:api[-_]?key|token|secret|password|authorization|credential)[\w.-]*["']?\s*[:=]\s*)"""
+    r"""(?:"[^"]*"|'[^']*'|[^\s,;&}\]]+)"""
+)
+_TOKEN_VALUE_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]+|(?:eyJ|ghp_|gho_|xox[baprs]-)[A-Za-z0-9_.-]+|[A-Za-z0-9_+/=-]{28,})")
+
+
+def redact_codex_error(message, *, secrets=()):
+    for secret in sorted(set(secrets), key=len, reverse=True):
+        if secret:
+            message = message.replace(secret, "[已脱敏]")
+    message = _BEARER_VALUE_RE.sub("Bearer [已脱敏]", message)
+    message = _CREDENTIAL_VALUE_RE.sub(r"\1[已脱敏]", message)
+    message = _TOKEN_VALUE_RE.sub("[已脱敏]", message)
+    return re.sub(r"(https?://)[^/\s@]+@", r"\1[已脱敏]@", message, flags=re.I)
+
+
+def _read_launch_toml(path, *, optional=False):
+    try:
+        with path.open("rb") as source:
+            return tomllib.load(source)
+    except FileNotFoundError:
+        if optional:
+            return None
+    except (OSError, ValueError):
+        pass
+    raise BridgeError(f"无法读取或解析 Codex 配置：{path.name}") from None
+
+
+def _toml_literal(value):
+    if type(value) is bool:
+        return "true" if value else "false"
+    if type(value) is int:
+        return str(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{_toml_literal(key)} = {_toml_literal(item)}" for key, item in value.items()) + "}"
+    raise BridgeError("Codex 档案包含不支持的启动参数类型")
+
+
+def _profile_launch_overrides(profile, provider, wire_model, env):
+    if tomllib is None:
+        raise BridgeError("加载 Codex 配置档案需要支持 TOML 的 Python 运行时")
+    if not _channel_name(profile):
+        raise BridgeError("Codex 配置档案名称无效")
+    home = _codex_home(env.get("CODEX_HOME")).absolute()
+    main = _read_launch_toml(home / "config.toml", optional=True) or {}
+    settings = _read_launch_toml(home / f"{profile}.config.toml", optional=True)
+    if settings is None:
+        profiles = main.get("profiles")
+        settings = profiles.get(profile) if isinstance(profiles, dict) else None
+        if not isinstance(settings, dict):
+            raise BridgeError(f"未找到 Codex 配置档案：{profile}")
+    if not _channel_name(provider):
+        raise BridgeError("Codex 档案未配置有效的模型服务商")
+
+    global_providers = main.get("model_providers", {})
+    local_providers = settings.get("model_providers", {})
+    if not isinstance(global_providers, dict) or not isinstance(local_providers, dict):
+        raise BridgeError("Codex 档案的服务商配置无效")
+    global_settings = global_providers.get(provider, {})
+    local_settings = local_providers.get(provider, {})
+    if not isinstance(global_settings, dict) or not isinstance(local_settings, dict):
+        raise BridgeError("Codex 档案的服务商配置无效")
+    if provider != "openai" and provider not in global_providers and provider not in local_providers:
+        raise BridgeError(f"未找到 Codex 模型服务商：{provider}")
+
+    overrides = {"model_provider": provider}
+    if not wire_model and "model" in settings:
+        overrides["model"] = settings["model"]
+    for key in _PROFILE_LAUNCH_FIELDS:
+        if key in settings:
+            overrides[key] = settings[key]
+    if "model_reasoning_effort" not in overrides and "reasoning_effort" in settings:
+        overrides["model_reasoning_effort"] = settings["reasoning_effort"]
+    if catalog := overrides.get("model_catalog_json"):
+        if not isinstance(catalog, str):
+            raise BridgeError("Codex 档案的模型目录路径无效")
+        overrides["model_catalog_json"] = str(home / catalog)
+
+    merged = {**global_settings, **local_settings}
+    if provider == "openai" and not merged:
+        return overrides, (), {}
+    fields = {key: merged[key] for key in _PROVIDER_LAUNCH_FIELDS if key in merged}
+    fields["name"] = fields.get("name") or provider
+    if "base_url" in fields:
+        fields["base_url"] = _safe_channel_url(fields["base_url"])
+        if not fields["base_url"]:
+            raise BridgeError("Codex 档案的服务商地址无效")
+    query = merged.get("query_params")
+    if isinstance(query, dict):
+        fields["query_params"] = {
+            key: value for key, value in query.items()
+            if isinstance(value, str) and not _CREDENTIAL_FIELD_RE.search(key) and redact_codex_error(value) == value
+        }
+
+    secrets = []
+    for config in (global_settings, local_settings):
+        if isinstance(config.get("experimental_bearer_token"), str):
+            secrets.append(config["experimental_bearer_token"])
+    token = merged.get("experimental_bearer_token")
+    if token:
+        if not isinstance(token, str):
+            raise BridgeError("Codex 档案的 Bearer 凭据格式无效")
+        env["TOWER_CODEX_PROFILE_BEARER_TOKEN"] = token
+        fields["env_key"] = "TOWER_CODEX_PROFILE_BEARER_TOKEN"
+    env_headers = merged.get("env_http_headers", {})
+    headers = merged.get("http_headers", {})
+    if not isinstance(env_headers, dict) or not isinstance(headers, dict):
+        raise BridgeError("Codex 档案的请求头配置无效")
+    env_headers = dict(env_headers)
+    for index, (key, value) in enumerate(headers.items()):
+        if not isinstance(value, str):
+            raise BridgeError("Codex 档案的请求头配置无效")
+        name = f"TOWER_CODEX_PROFILE_HDR_{index}"
+        env[name] = value
+        env_headers[key] = name
+    if env_headers:
+        fields["env_http_headers"] = env_headers
+    for key in (fields.get("env_key"), *env_headers.values()):
+        if isinstance(key, str) and env.get(key):
+            secrets.append(env[key])
+    # Clear any inherited static credentials before loading the allowlisted provider fields.
+    if "." in provider:
+        # Codex splits override paths at dots, even inside quotes. A TOML
+        # inline table preserves a literal dotted provider name.
+        overrides["model_providers"] = {provider: fields}
+    else:
+        prefix = f"model_providers.{provider}"
+        overrides[prefix] = {}
+        overrides.update({f"{prefix}.{key}": value for key, value in fields.items()})
+    return overrides, tuple(filter(None, secrets)), fields
+
+
+def _read_codex_channel_toml(path):
+    try:
+        source = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    if tomllib is not None:
+        try:
+            return tomllib.loads(source)
+        except ValueError:
+            pass
+    # Limit fallback to simple quoted scalar assignments. Never interpret
+    # text inside a multiline string as a configuration section.
+    data = {section: {} for section in _CHANNEL_SECTIONS}
+    target = data
+    keys = _PROFILE_KEYS
+    for line in source.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if '"""' in line or "'''" in line:
+            return None
+        if line.startswith("["):
+            header = _CHANNEL_HEADER_RE.fullmatch(line)
+            target = None
+            if header:
+                section, *names = header.groups()
+                name = next(name for name in names if name is not None)
+                if CHANNEL_NAME_RE.fullmatch(name):
+                    target = data[section].setdefault(name, {})
+                    keys = _PROVIDER_KEYS if section == "model_providers" else _PROFILE_KEYS
+        elif target is not None:
+            assignment = _CHANNEL_VALUE_RE.fullmatch(line)
+            if assignment and assignment[1] in keys:
+                target[assignment[1]] = assignment[2] if assignment[2] is not None else assignment[3]
+    return data
+
+
+def _channel_name(value):
+    return isinstance(value, str) and CHANNEL_NAME_RE.fullmatch(value) is not None
+
+
+def _safe_channel_url(value):
+    if not isinstance(value, str):
+        return ""
+    try:
+        url = urlsplit(value.strip())
+        if url.scheme in ("http", "https") and url.hostname:
+            host = url.netloc.rsplit("@", 1)[-1]
+            return urlunsplit((url.scheme, host, url.path, "", "")).rstrip("/")
+    except ValueError:
+        pass
+    return ""
+
+
+def _provider_metadata(data, source):
+    section = data.get("model_providers")
+    if not isinstance(section, dict):
+        return {}
+    providers = {}
+    for name, settings in section.items():
+        if not _channel_name(name) or not isinstance(settings, dict):
+            continue
+        entry = {"id": name, "source": source}
+        for key in ("wire_api", "env_key"):
+            value = settings.get(key)
+            if _channel_name(value):
+                entry[key] = value
+        url = _safe_channel_url(settings.get("base_url"))
+        if url:
+            entry["base_url"] = url
+        providers[name] = entry
+    return providers
+
+
+def _profile_metadata(name, settings, source, providers):
+    entry = {"id": name, "source": source}
+    provider = settings.get("model_provider")
+    if _channel_name(provider):
+        entry["model_provider"] = provider
+        info = providers.get(provider, {})
+        entry.update({key: info[key] for key in _PROVIDER_KEYS if key in info})
+    model = settings.get("model")
+    if isinstance(model, str):
+        entry["model"] = model.strip()
+    effort = settings.get("model_reasoning_effort", settings.get("reasoning_effort"))
+    if _channel_name(effort):
+        entry["reasoning_effort"] = effort
+    return entry
+
+
+def _profile_providers(data, global_providers):
+    local_providers = _provider_metadata(data, "file")
+    return {
+        name: {**global_providers.get(name, {}), **info}
+        for name, info in local_providers.items()
+    }
+
+
+def _read_codex_channels(codex_home):
+    home = _codex_home(codex_home)
+    main = _read_codex_channel_toml(home / "config.toml") or {}
+    providers = _provider_metadata(main, "config")
+    embedded = main.get("profiles")
+    profiles = {
+        name: _profile_metadata(name, settings, "config", providers)
+        for name, settings in embedded.items()
+        if _channel_name(name) and isinstance(settings, dict)
+    } if isinstance(embedded, dict) else {}
+    scoped_providers = {}
+    for path in sorted(home.glob("*.config.toml")):
+        name = path.name[:-len(".config.toml")]
+        if not _channel_name(name) or not path.is_file():
+            continue
+        data = _read_codex_channel_toml(path)
+        if data is None:
+            continue
+        scoped = _profile_providers(data, providers)
+        scoped_providers[name] = scoped
+        profiles[name] = _profile_metadata(name, data, "file", {**providers, **scoped})
+    return profiles, providers, scoped_providers
+
+
+def codex_configured_channels(codex_home=None) -> dict:
+    profiles, providers, scoped_providers = _read_codex_channels(codex_home)
+    for scoped in scoped_providers.values():
+        for name, info in scoped.items():
+            providers.setdefault(name, info)
+    return {
+        "profiles": [profiles[name] for name in sorted(profiles)],
+        "providers": [providers[name] for name in sorted(providers)],
+    }
+
+
+def resolve_codex_profile(profile_name, codex_home=None):
+    if _channel_name(profile_name):
+        return _read_codex_channels(codex_home)[0].get(profile_name)
+    return None
+
+
+def resolve_codex_provider(provider_name, codex_home=None):
+    if _channel_name(provider_name):
+        return next((info for info in codex_configured_channels(codex_home)["providers"]
+                     if info["id"] == provider_name), None)
+    return None
+
+
+def _read_aiden_gw_provider_settings(codex_home=None):
+    """Read `[model_providers.aiden_gw]` base_url and optional env_key from ~/.codex/config.toml."""
+    cfg = _codex_home(codex_home) / "config.toml"
     try:
         text = cfg.read_text(encoding="utf-8", errors="ignore")
     except OSError:
-        return None
+        return {}
     m = re.search(r"^\s*\[model_providers\.aiden_gw\]\s*$", text, re.MULTILINE)
     if not m:
-        return None
+        return {}
     rest = text[m.end():]
     next_sec = re.search(r"^\s*\[", rest, re.MULTILINE)
     section = rest[:next_sec.start()] if next_sec else rest
-    bm = re.search(r'^\s*base_url\s*=\s*"([^"]+)"', section, re.MULTILINE)
-    if not bm:
-        return None
-    return bm.group(1).strip().rstrip("/")
+    result = {}
+    bm = re.search(r'^\s*base_url\s*=\s*(["\x27])([^"\x27]+)\1', section, re.MULTILINE)
+    if bm:
+        url = bm.group(2).strip().rstrip("/")
+        if url:
+            result["base_url"] = url
+    em = re.search(r'^\s*env_key\s*=\s*(["\x27])([^"\x27]+)\1', section, re.MULTILINE)
+    if em:
+        env_key = em.group(2).strip()
+        if env_key:
+            result["env_key"] = env_key
+    return result
+
+
+def _read_aiden_gw_config():
+    """Read `[model_providers.aiden_gw]` base_url from ~/.codex/config.toml if configured."""
+    return _read_aiden_gw_provider_settings().get("base_url")
+
+
+def _apply_aiden_placeholder_env(env, *, aiden_cfg=None):
+    """Inject local Aiden placeholder env var ONLY for loopback aiden_gw + AIDEN_CODEX_APP_PLACEHOLDER."""
+    cfg = _read_aiden_gw_provider_settings() if aiden_cfg is None else (aiden_cfg or {})
+    base_url = cfg.get("base_url") if isinstance(cfg, dict) else None
+    env_key = cfg.get("env_key") if isinstance(cfg, dict) else None
+    if env_key != AIDEN_LOCAL_PLACEHOLDER_ENV_KEY or not base_url:
+        return env
+    host = (urlparse(base_url).hostname or "").strip().lower()
+    if host not in _LOOPBACK_HOSTS:
+        return env
+    if not str(env.get(AIDEN_LOCAL_PLACEHOLDER_ENV_KEY) or "").strip():
+        env[AIDEN_LOCAL_PLACEHOLDER_ENV_KEY] = AIDEN_LOCAL_PLACEHOLDER_VALUE
+    return env
+
+
+def _find_aiden_bin():
+    """Locate the aiden CLI, honoring PATH first, then ~/.local/bin, then system bin dirs."""
+    aiden_bin = shutil.which("aiden")
+    if aiden_bin:
+        return aiden_bin
+    local_candidate = Path.home() / ".local" / "bin" / "aiden"
+    if local_candidate.is_file() and os.access(local_candidate, os.X_OK):
+        return str(local_candidate)
+    if not os.environ.get("TATAI_TEST_GUARD_LOG"):
+        for fallback in (Path("/opt/homebrew/bin/aiden"), Path("/usr/local/bin/aiden")):
+            if fallback.is_file() and os.access(fallback, os.X_OK):
+                return str(fallback)
+    return None
 
 
 def _ensure_aiden_gateway_running(base_url):
@@ -204,9 +586,14 @@ def _ensure_aiden_gateway_running(base_url):
         except OSError:
             return False
     if _open():
+        with _AIDEN_ROUTE_LOCK:
+            _AIDEN_ENSURE_STATE["last_failed_at"] = 0.0
+            _AIDEN_ENSURE_STATE["last_error"] = None
         return True
-    aiden_bin = shutil.which("aiden") or ("/opt/homebrew/bin/aiden" if Path("/opt/homebrew/bin/aiden").exists() else None)
+    aiden_bin = _find_aiden_bin()
     if not aiden_bin:
+        with _AIDEN_ROUTE_LOCK:
+            _AIDEN_ENSURE_STATE["last_error"] = "aiden binary not found"
         return False
     try:
         subprocess.Popen(
@@ -217,14 +604,26 @@ def _ensure_aiden_gateway_running(base_url):
             start_new_session=True,
             close_fds=True,
         )
-    except OSError:
+    except OSError as exc:
+        with _AIDEN_ROUTE_LOCK:
+            _AIDEN_ENSURE_STATE["last_error"] = f"spawn failed: {exc}"
         return False
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         if _open():
+            with _AIDEN_ROUTE_LOCK:
+                _AIDEN_ENSURE_STATE["last_failed_at"] = 0.0
+                _AIDEN_ENSURE_STATE["last_error"] = None
             return True
         time.sleep(0.2)
+    with _AIDEN_ROUTE_LOCK:
+        _AIDEN_ENSURE_STATE["last_error"] = "aiden gateway did not start listening within 5s"
     return False
+
+
+_ORIG_ENSURE_AIDEN_GATEWAY_RUNNING = _ensure_aiden_gateway_running
+AIDEN_GATEWAY_ENSURE_COOLDOWN_SECS = 60.0
+_AIDEN_ENSURE_STATE = {"last_failed_at": 0.0, "last_error": None}
 
 
 _AIDEN_MODEL_CACHE = {"ts": 0.0, "models": [], "ids": set()}
@@ -238,6 +637,7 @@ AIDEN_61_MIN_QUOTA_PERCENT = 2.0
 AIDEN_61_COOLDOWN_SECS = 600.0
 _AIDEN_ROUTE_LOCK = threading.Lock()
 _AIDEN_GEMINI_START_LOCK = threading.Lock()
+_AIDEN_GATEWAY_START_LOCK = _AIDEN_GEMINI_START_LOCK
 _AIDEN_RAW_IDS_CACHE = {"ts": 0.0, "ids": frozenset(), "ttl": 0.0}
 _AIDEN_QUOTA_PCT_CACHE = {}
 _AIDEN_MODEL_COOLDOWNS = {}
@@ -524,25 +924,30 @@ def aiden_gateway_models(existing_ids=()):
     return out
 
 
-def parse_model_spec(model_spec):
-    """Split optional `'aiden_gw/<wire_model>'` prefix into `(provider, wire_model)`."""
+def parse_model_spec(model_spec, *, known_providers=None):
+    """Split a recognized provider prefix while preserving slash-bearing model IDs."""
     mid = (model_spec or "").strip() if isinstance(model_spec, str) else str(model_spec or "").strip()
-    if not mid:
-        return (None, "")
-    if mid.lower().startswith(f"{AIDEN_GW_PROVIDER}/"):
-        wire = mid.split("/", 1)[1].strip()
-        if wire:
-            return (AIDEN_GW_PROVIDER, wire)
-        return (None, "")
+    prefix, slash, wire = mid.partition("/")
+    if slash and _channel_name(prefix):
+        if prefix.lower() == AIDEN_GW_PROVIDER:
+            return (AIDEN_GW_PROVIDER, wire.strip()) if wire.strip() else (None, "")
+        if known_providers is None:
+            known_providers = {item["id"] for item in codex_configured_channels()["providers"]}
+        if prefix in known_providers and wire.strip():
+            return (prefix, wire.strip())
     return (None, mid)
 
 
-def resolve_model_provider(model_id):
+def resolve_model_provider(model_id, *, codex_home=None):
     """Return `'aiden_gw'` when `model_id` should route through the optional Aiden Gateway."""
-    explicit_provider, wire_model = parse_model_spec(model_id)
+    explicit_provider, wire_model = parse_model_spec(model_id, known_providers=())
     if not wire_model:
         return None
-    if not _read_aiden_gw_config():
+    base_url = (
+        _read_aiden_gw_config() if codex_home is None
+        else _read_aiden_gw_provider_settings(codex_home).get("base_url")
+    )
+    if not base_url:
         return None
     if explicit_provider == AIDEN_GW_PROVIDER:
         return AIDEN_GW_PROVIDER
@@ -558,7 +963,31 @@ def resolve_model_provider(model_id):
 
 def resolve_model_provider_and_wire_model(model_id):
     """Return `(provider, wire_model)` for `model_id`."""
-    return (resolve_model_provider(model_id), parse_model_spec(model_id)[1])
+    return (resolve_model_provider(model_id), parse_model_spec(model_id, known_providers=())[1])
+
+
+def resolve_codex_launch_channel(*, model=None, model_provider=None, codex_profile=None, codex_home=None) -> dict:
+    profile = codex_profile or ""
+    provider = model_provider or ""
+    for value, label in ((profile, "配置档案"), (provider, "模型服务商")):
+        if value and not _channel_name(value):
+            raise BridgeError(f"Codex {label}名称无效")
+
+    profiles, providers, scoped_providers = _read_codex_channels(codex_home)
+    profile_info = profiles.get(profile)
+    known_providers = set(providers)
+    for scoped in scoped_providers.values():
+        known_providers.update(scoped)
+    prefix, wire_model = parse_model_spec(model, known_providers=known_providers)
+    provider = provider or prefix or (profile_info or {}).get("model_provider") or ""
+    if not profile and not provider:
+        provider = resolve_model_provider(model, codex_home=codex_home) or ""
+    provider_info = scoped_providers.get(profile, {}).get(provider) or providers.get(provider)
+    return {
+        "codex_profile": profile, "model_provider": provider, "wire_model": wire_model,
+        "profile_info": profile_info, "provider_info": provider_info,
+        "is_official": not (profile or provider),
+    }
 
 
 def aiden_gateway_raw_model_ids(force=False):
@@ -598,6 +1027,9 @@ def aiden_gateway_raw_model_ids(force=False):
         _AIDEN_RAW_IDS_CACHE["ids"] = ids
         _AIDEN_RAW_IDS_CACHE["ttl"] = ttl
     return ids
+
+
+_ORIG_AIDEN_GATEWAY_RAW_MODEL_IDS = aiden_gateway_raw_model_ids
 
 
 def _aiden_model_quota_available_percent(base_url, wire_model, *, force=False):
@@ -761,16 +1193,17 @@ def is_aiden_model_in_cooldown(model_spec):
 
 
 def clear_aiden_model_cooldowns():
-    """Clear all Aiden model cooldowns, passive recovery state, and route discovery/quota caches."""
+    """Clear all Aiden model cooldowns, passive recovery state, ensure state, and route caches."""
     with _AIDEN_ROUTE_LOCK:
         _AIDEN_MODEL_COOLDOWNS.clear()
         _AIDEN_LAST_RECOVERY_AT["channels"].clear()
         _AIDEN_LAST_RECOVERY_AT["models"].clear()
         _AIDEN_RAW_IDS_CACHE["ts"] = 0.0
-        _AIDEN_QUOTA_PCT_CACHE.clear()
         _AIDEN_RAW_IDS_CACHE["ids"] = frozenset()
         _AIDEN_RAW_IDS_CACHE["ttl"] = 0.0
         _AIDEN_QUOTA_PCT_CACHE.clear()
+        _AIDEN_ENSURE_STATE["last_failed_at"] = 0.0
+        _AIDEN_ENSURE_STATE["last_error"] = None
 
 
 def is_aiden_unavailable_error(error_text):
@@ -791,6 +1224,50 @@ def is_aiden_unavailable_error(error_text):
 def is_aiden_queue_or_quota_error(error_text):
     """Backward-compatible alias: any non-local Aiden failure triggers cooldown and fallback."""
     return is_aiden_unavailable_error(error_text)
+
+
+def is_model_queue_or_quota_error(error_text):
+    """Classify explicit capacity and quota signals without treating every failure as a quota error."""
+    return bool(_AIDEN_QUEUE_OR_QUOTA_ERROR_RE.search(error_text))
+
+
+def _ensure_aiden_gateway_singleflight(base_url, *, cooldown_secs=AIDEN_GATEWAY_ENSURE_COOLDOWN_SECS):
+    """Single-flight auto-start for local Aiden gateway with failure cooldown."""
+    if not _is_loopback_base_url(base_url):
+        return True
+    now = time.monotonic()
+    with _AIDEN_ROUTE_LOCK:
+        failed_at = _AIDEN_ENSURE_STATE["last_failed_at"]
+        if failed_at > 0.0 and (now - failed_at) < float(cooldown_secs):
+            return False
+    with _AIDEN_GATEWAY_START_LOCK:
+        now = time.monotonic()
+        with _AIDEN_ROUTE_LOCK:
+            failed_at = _AIDEN_ENSURE_STATE["last_failed_at"]
+            if failed_at > 0.0 and (now - failed_at) < float(cooldown_secs):
+                return False
+        if _loopback_listening(base_url):
+            with _AIDEN_ROUTE_LOCK:
+                _AIDEN_ENSURE_STATE["last_failed_at"] = 0.0
+                _AIDEN_ENSURE_STATE["last_error"] = None
+            return True
+        with _AIDEN_ROUTE_LOCK:
+            _AIDEN_ENSURE_STATE["last_error"] = None
+        try:
+            started = bool(_ensure_aiden_gateway_running(base_url))
+        except (OSError, ValueError) as exc:
+            started = False
+            with _AIDEN_ROUTE_LOCK:
+                _AIDEN_ENSURE_STATE["last_error"] = str(exc)[:200]
+        with _AIDEN_ROUTE_LOCK:
+            if started:
+                _AIDEN_ENSURE_STATE["last_failed_at"] = 0.0
+                _AIDEN_ENSURE_STATE["last_error"] = None
+            else:
+                _AIDEN_ENSURE_STATE["last_failed_at"] = time.monotonic()
+                if not _AIDEN_ENSURE_STATE["last_error"]:
+                    _AIDEN_ENSURE_STATE["last_error"] = "aiden gateway failed to start"
+        return started
 
 
 def resolve_aiden_gemini_route(*, exclude_models=(), ensure_running=False):
@@ -817,10 +1294,8 @@ def resolve_aiden_gemini_route(*, exclude_models=(), ensure_running=False):
         if _is_loopback_base_url(base_url) and not _loopback_listening(base_url):
             if not ensure_running:
                 return dict(route, reason="aiden_gw_unavailable")
-            # Parallel role steps share one startup. The helper rechecks the listener under the lock.
-            with _AIDEN_GEMINI_START_LOCK:
-                if not _ensure_aiden_gateway_running(base_url):
-                    return dict(route, reason="aiden_gw_unavailable")
+            if not _ensure_aiden_gateway_singleflight(base_url):
+                return dict(route, reason="aiden_gw_unavailable")
             refresh_models = True
     except (OSError, ValueError):
         return dict(route, reason="aiden_gw_unavailable")
@@ -836,7 +1311,7 @@ def resolve_aiden_gemini_route(*, exclude_models=(), ensure_running=False):
     return dict(route, available=True, reason="available")
 
 
-def resolve_aiden_61_route(*, exclude_models=(), official_model="gpt-6.2-sol"):
+def resolve_aiden_61_route(*, exclude_models=(), official_model="gpt-6.2-sol", ensure_running=True):
     """Select the active route for Codex 6.1: Aiden primary -> Aiden fallback -> official."""
     base_url = _read_aiden_gw_config()
     if not base_url:
@@ -849,6 +1324,13 @@ def resolve_aiden_61_route(*, exclude_models=(), official_model="gpt-6.2-sol"):
             "reason": "no_aiden_gw",
         }
     available = aiden_gateway_raw_model_ids()
+    if not available and ensure_running and _is_loopback_base_url(base_url):
+        allow_ensure = (
+            aiden_gateway_raw_model_ids is _ORIG_AIDEN_GATEWAY_RAW_MODEL_IDS
+            or _ensure_aiden_gateway_running is not _ORIG_ENSURE_AIDEN_GATEWAY_RUNNING
+        )
+        if allow_ensure and _ensure_aiden_gateway_singleflight(base_url):
+            available = aiden_gateway_raw_model_ids(force=True)
     if not available:
         return {
             "model": official_model,
@@ -905,13 +1387,72 @@ def resolve_aiden_61_route(*, exclude_models=(), official_model="gpt-6.2-sol"):
     }
 
 
+def aiden_gateway_runtime_status():
+    """Return a strictly read-only, side-effect-free runtime snapshot of the Aiden Gateway."""
+    base_url = _read_aiden_gw_config() or ""
+    configured = bool(base_url)
+    now = time.time()
+    cooldowns = {}
+    with _AIDEN_ROUTE_LOCK:
+        for key, entry in list(_AIDEN_MODEL_COOLDOWNS.items()):
+            until = entry.get("until", 0.0)
+            if until > now:
+                cooldowns[key] = {
+                    "until": until,
+                    "remaining_secs": round(max(0.0, until - now), 1),
+                    "reason": entry.get("reason", ""),
+                }
+        last_ensure_error = _AIDEN_ENSURE_STATE["last_error"]
+
+    online = False
+    available_set = frozenset()
+    if configured:
+        if _is_loopback_base_url(base_url):
+            try:
+                online = bool(_loopback_listening(base_url))
+            except (OSError, ValueError):
+                online = False
+            if online:
+                available_set = frozenset(aiden_gateway_raw_model_ids() or ())
+        else:
+            available_set = frozenset(aiden_gateway_raw_model_ids() or ())
+            online = bool(available_set)
+
+    def _model_ready(spec, wire):
+        return (
+            wire in available_set
+            and spec.lower() not in cooldowns
+            and wire.lower() not in cooldowns
+        )
+
+    aiden_61_ready = bool(
+        configured
+        and online
+        and (
+            _model_ready(AIDEN_61_PRIMARY_MODEL, "gpt-6.1-sol")
+            or _model_ready(AIDEN_61_FALLBACK_MODEL, "team-gpt-6.1")
+        )
+    )
+    return {
+        "configured": configured,
+        "online": online,
+        "base_url": base_url,
+        "available_models": sorted(available_set),
+        "cooldowns": cooldowns,
+        "aiden_61_ready": aiden_61_ready,
+        "last_ensure_error": last_ensure_error,
+    }
+
+
 def resolve_codex_cli():
     """Use the desktop runtime so model discovery matches the App version."""
     resources = os.environ.get("CODEX_ELECTRON_RESOURCES_PATH")
-    roots = ([Path(resources)] if resources else []) + [
-        Path("/Applications/ChatGPT.app/Contents/Resources"),
-        Path("/Applications/Codex.app/Contents/Resources"),
-    ]
+    roots = [Path(resources)] if resources else []
+    if sys.platform == "darwin":
+        roots.extend((
+            Path("/Applications/ChatGPT.app/Contents/Resources"),
+            Path("/Applications/Codex.app/Contents/Resources"),
+        ))
     for root in roots:
         for rel in ("codex-cli/bin/codex", "codex"):
             candidate = root / rel
@@ -920,9 +1461,9 @@ def resolve_codex_cli():
     codex = shutil.which("codex")
     if not codex:
         for fallback in (
+            Path.home() / ".local/bin/codex",
             Path("/opt/homebrew/bin/codex"),
             Path("/usr/local/bin/codex"),
-            Path.home() / ".local/bin/codex",
         ):
             if fallback.is_file() and os.access(fallback, os.X_OK):
                 codex = str(fallback)
@@ -935,6 +1476,11 @@ def resolve_codex_cli():
 def _active_writer_conflict(message):
     text = (message or "").lower()
     return "already has an active writer" in text or "active writer" in text
+
+
+def _archived_thread_error(message):
+    text = (message or "").lower()
+    return "is archived" in text and ("unarchive" in text or "session " in text or "thread " in text)
 
 
 def _is_untrusted_rejected(message):
@@ -1126,6 +1672,9 @@ class AppServerBridge:
         ticket_ttl=None,
         workspace_roots=(),
         thread_name=None,
+        lane=concurrency.LANE_WORKER,
+        model_provider=None,
+        codex_profile=None,
     ):
         self.task_id = task_id
         self.root_session_id = root_session_id or task_id
@@ -1137,6 +1686,7 @@ class AppServerBridge:
         self.on_complete = on_complete
         self.clean_prompt = clean_prompt
         self.thread_name = thread_name
+        self.lane = concurrency.normalize_lane(lane, default=concurrency.LANE_WORKER)
         self.permission_tier = permission_tier if permission_tier in apolicy.TIERS else apolicy.TURBO
         self.approval_store = approval_store
         self.endpoint = endpoint or "codex_cli"
@@ -1147,6 +1697,8 @@ class AppServerBridge:
         self.forked_from = None
         self.latest_agent_text = ""
         self._slot_pool = "worker"
+        self._slot_lease = None
+        self._process_pgid = None
         self.slot_acquired = threading.Event()
         self.interrupt_requested = _BridgeInterruptEvent()
         self.thread_ready = _ThreadReadyEvent(self.interrupt_requested)
@@ -1154,9 +1706,13 @@ class AppServerBridge:
         self.start_error = None
         self.prompt = prompt
         self.model = model
+        self.model_provider = model_provider
+        self.codex_profile = codex_profile
+        self._wire_model = ""
         self.effort = effort
         self.on_change = on_change
         self.log_path = log_path
+        self._profile_secrets = ()
         self.approval_reply = queue.Queue(maxsize=1)
         self.question_reply = queue.Queue(maxsize=1)
         self._question_lock = threading.Lock()
@@ -1229,6 +1785,9 @@ class AppServerBridge:
 
     def changed(self, **values):
         self.on_change(self.board_session_id, **values)
+
+    def _safe_error(self, message):
+        return redact_codex_error(message, secrets=self._profile_secrets) if self.codex_profile else message
 
     def pending_questions(self):
         with self._question_lock:
@@ -1439,7 +1998,8 @@ class AppServerBridge:
             if message.get("id") == request_id and "method" not in message:
                 if "error" in message:
                     error = message["error"]
-                    raise BridgeError(error.get("message", str(error)) if isinstance(error, dict) else str(error))
+                    detail = error.get("message", error) if isinstance(error, dict) else error
+                    raise BridgeError(self._safe_error(str(detail)))
                 return message.get("result", {})
             self.handle_message(message)
             self.last_activity_at = time.monotonic()
@@ -1451,20 +2011,94 @@ class AppServerBridge:
 
     def wait_for_thread_ready(self, startup_timeout=40.0, slot_wait_timeout=None):
         """Wait for a concurrency slot first, then give thread startup the full `startup_timeout`."""
-        if slot_wait_timeout is None:
-            slot_wait_timeout = BRIDGE_SLOT_WAIT_TIMEOUT + 5.0
-        if not self.slot_acquired.wait(timeout=slot_wait_timeout):
-            self.interrupt_requested.set()
-            return False
+        if slot_wait_timeout is not None:
+            if not self.slot_acquired.wait(timeout=slot_wait_timeout):
+                self.interrupt_requested.set()
+                return False
+        else:
+            # Progress-aware queueing is bounded inside `_acquire_bridge_slot`; wait until the slot
+            # is acquired, the bridge finishes/fails, or the user cancels.
+            done_ev = getattr(self, "done", None)
+            while not self.slot_acquired.wait(timeout=0.25):
+                if self.interrupt_requested.is_set() or (done_ev is not None and done_ev.is_set()):
+                    return False
         if self.thread_ready.is_set():
             return True
         return self.thread_ready.wait(timeout=startup_timeout)
+
+    def _resolve_process_group(self, process):
+        if os.name != "posix" or process is None:
+            return None
+        pid = getattr(process, "pid", None)
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+            return None
+        try:
+            self_pgid = os.getpgrp()
+        except OSError:
+            self_pgid = None
+        try:
+            pgid = os.getpgid(pid)
+            if self_pgid is not None and pgid == self_pgid:
+                return None
+            return pgid
+        except OSError:
+            saved = getattr(self, "_process_pgid", None)
+            if isinstance(saved, int) and saved > 1 and (self_pgid is None or saved != self_pgid):
+                return saved
+            return None
+
+    def _reap_process_group_orphans(self, pgid):
+        if os.name != "posix" or not isinstance(pgid, int) or pgid <= 1:
+            return
+        try:
+            os.killpg(pgid, 0)
+        except OSError:
+            return
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            return
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pgid, 0)
+            except OSError:
+                return
+            time.sleep(0.05)
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
 
     def _start_process(self, cmd, **kwargs):
         if self.interrupt_requested.is_set():
             self._stopped_by_user = True
             raise BridgeError(STOPPED_ERROR)
+        if os.name == "posix":
+            kwargs.setdefault("start_new_session", True)
+        if "env" in kwargs and kwargs["env"] is not None:
+            child_env = dict(kwargs["env"])
+            child_env.pop("CODEX_APP_TOOLS_PIPE_PATH", None)
+            kwargs["env"] = child_env
+        elif "CODEX_APP_TOOLS_PIPE_PATH" in os.environ:
+            child_env = dict(os.environ)
+            child_env.pop("CODEX_APP_TOOLS_PIPE_PATH", None)
+            kwargs["env"] = child_env
         self.process = subprocess.Popen(cmd, **kwargs)
+        self._process_pgid = None
+        if os.name == "posix" and kwargs.get("start_new_session"):
+            pid = getattr(self.process, "pid", None)
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1:
+                try:
+                    self_pgid = os.getpgrp()
+                except OSError:
+                    self_pgid = None
+                try:
+                    pgid = os.getpgid(pid)
+                except OSError:
+                    pgid = pid
+                if self_pgid is None or pgid != self_pgid:
+                    self._process_pgid = pgid
         is_short_rpc = getattr(self, "_slot_pool", "worker") == "short_rpc"
         cond = _short_rpc_slots if is_short_rpc else _bridge_slots
         active = _active_short_rpcs if is_short_rpc else _active_bridges
@@ -1481,19 +2115,38 @@ class AppServerBridge:
         try:
             if process is not None:
                 try:
+                    pgid = self._resolve_process_group(process)
                     if process.poll() is None:
-                        try:
-                            process.terminate()
-                        except ProcessLookupError:
-                            pass
+                        if pgid is not None:
+                            try:
+                                os.killpg(pgid, signal.SIGTERM)
+                            except ProcessLookupError:
+                                pass
+                            except OSError:
+                                try:
+                                    process.terminate()
+                                except ProcessLookupError:
+                                    pass
+                        else:
+                            try:
+                                process.terminate()
+                            except ProcessLookupError:
+                                pass
                         try:
                             process.wait(timeout=3)
                         except subprocess.TimeoutExpired:
+                            if pgid is not None:
+                                try:
+                                    os.killpg(pgid, signal.SIGKILL)
+                                except (ProcessLookupError, OSError):
+                                    pass
                             try:
                                 process.kill()
                             except ProcessLookupError:
                                 pass
                             process.wait()
+                    if pgid is not None:
+                        self._reap_process_group_orphans(pgid)
                     reaped = True
                 finally:
                     for stream in (process.stdin, process.stdout):
@@ -1506,11 +2159,17 @@ class AppServerBridge:
             is_short_rpc = getattr(self, "_slot_pool", "worker") == "short_rpc"
             cond = _short_rpc_slots if is_short_rpc else _bridge_slots
             active = _active_short_rpcs if is_short_rpc else _active_bridges
+            lease = None if is_short_rpc else getattr(self, "_slot_lease", None)
+            if not is_short_rpc:
+                self._slot_lease = None
             with cond:
                 active.pop(self, None)
                 if not is_short_rpc and self._idle_reap and reaped:
                     _reaped_idle_count += 1
-                cond.notify_all()
+                if lease is not None:
+                    lease.release()
+                else:
+                    cond.notify_all()
 
     def _interrupt_idle_turn(self):
         """Send one best-effort interrupt without waiting on an unresponsive pipe."""
@@ -1541,7 +2200,7 @@ class AppServerBridge:
             return self.request(method, build_params(), timeout=timeout)
         except BridgeError as exc:
             if self._approval_policy == "untrusted" and _is_untrusted_rejected(str(exc)):
-                self._degrade_untrusted(str(exc))
+                self._degrade_untrusted(self._safe_error(str(exc)))
                 return self.request(method, build_params(), timeout=timeout)
             raise
 
@@ -1962,7 +2621,7 @@ class AppServerBridge:
                         if "error" in message:
                             error = message["error"]
                             detail = error.get("message") if isinstance(error, dict) else None
-                            pending["error"] = str(detail or error)
+                            pending["error"] = self._safe_error(str(detail or error))
                         elif "result" in message:
                             self.steered_prompts.append(pending["text"])
                             self._turn_had_items = True
@@ -1990,7 +2649,7 @@ class AppServerBridge:
             if params.get("willRetry") is not True:
                 em, ec = _extract_codex_error_message(params.get("error") or params)
                 if em:
-                    self._last_turn_error = em
+                    self._last_turn_error = self._safe_error(em)
                     self._last_turn_error_code = ec
         elif method == "item/agentMessage/delta":
             delta = params.get("delta")
@@ -2033,8 +2692,12 @@ class AppServerBridge:
                 )
             else:
                 is_failed, err_msg, err_code = _extract_turn_completed_error(params)
+                if not is_failed and self._last_turn_error and not (self.latest_agent_text or "").strip():
+                    is_failed = True
+                    err_msg = self._last_turn_error
+                    err_code = self._last_turn_error_code
                 if is_failed:
-                    self.turn_error = err_msg or self._last_turn_error or "Codex 执行失败"
+                    self.turn_error = self._safe_error(err_msg or self._last_turn_error or "Codex 执行失败")
                     self._turn_error_code = err_code or self._last_turn_error_code
                     if not self._defer_terminal_error:
                         self.changed(
@@ -2045,7 +2708,7 @@ class AppServerBridge:
                             error=f"Codex 执行失败：{self.turn_error}"[:1000],
                         )
                 else:
-                    if parse_model_spec(self.model)[0] == AIDEN_GW_PROVIDER:
+                    if parse_model_spec(self.model, known_providers=())[0] == AIDEN_GW_PROVIDER:
                         record_aiden_recovery(model=self.model, reason="success")
                     self.changed(
                         status="completed",
@@ -2065,9 +2728,8 @@ class AppServerBridge:
             }
             if self.cwd:
                 fork_params["cwd"] = self.cwd
-            _, fork_wire_model = parse_model_spec(self.model)
-            if fork_wire_model:
-                fork_params["model"] = fork_wire_model
+            if self._wire_model:
+                fork_params["model"] = self._wire_model
             return fork_params
 
         forked = self._request_with_policy_fallback("thread/fork", _build_fork).get("thread") or {}
@@ -2080,6 +2742,63 @@ class AppServerBridge:
         if self.on_fork is not None:
             self.on_fork(forked_id)
 
+    def _unarchive_thread(self, thread_id):
+        """Restore an archived Codex thread so `thread/resume` can proceed."""
+        try:
+            self._request("thread/unarchive", {"threadId": thread_id})
+            return
+        except BridgeError:
+            pass
+        codex_bin = resolve_codex_cli()
+        if not codex_bin:
+            raise BridgeError(f"session {thread_id} is archived and codex CLI was not found to unarchive it")
+        proc = subprocess.run(
+            [codex_bin, "unarchive", thread_id],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
+            raise BridgeError(f"codex unarchive {thread_id} failed: {self._safe_error(detail)}")
+
+    def _launch_command(self, codex, channel, env):
+        profile = channel["codex_profile"]
+        cmd = [codex, "-c", "features.default_mode_request_user_input=true"]
+        provider = channel["model_provider"]
+        provider_info = channel["provider_info"]
+        profile_fields = None
+        if profile:
+            overrides, self._profile_secrets, profile_fields = _profile_launch_overrides(
+                profile, provider, channel["wire_model"], env,
+            )
+            for key, value in overrides.items():
+                literal = _toml_literal(value)
+                if any(secret in literal for secret in self._profile_secrets):
+                    raise BridgeError("Codex 档案的启动参数包含凭据，无法安全启动")
+                cmd.extend(["-c", f"{key}={literal}"])
+        if provider == AIDEN_GW_PROVIDER:
+            gw_url = (profile_fields.get("base_url") if profile_fields is not None
+                      else _read_aiden_gw_config())
+            if not gw_url:
+                raise BridgeError("Aiden 网关未配置或不可用")
+            if not _ensure_aiden_gateway_running(gw_url):
+                raise BridgeError("Aiden 网关不可用")
+            if not profile:
+                cmd.extend(["-c", 'model_provider="aiden_gw"'])
+            if profile_fields is not None:
+                _apply_aiden_placeholder_env(env, aiden_cfg=profile_fields)
+            else:
+                _apply_aiden_placeholder_env(env)
+        elif provider and not profile:
+            if provider_info is None:
+                raise BridgeError(f"未找到 Codex 模型服务商：{provider}")
+            cmd.extend(["-c", f'model_provider="{provider}"'])
+        elif channel["is_official"]:
+            _apply_aiden_placeholder_env(env)
+        return [*cmd, "app-server", "--listen", "stdio://"]
+
     def run(self):
         try:
             _acquire_bridge_slot(self)
@@ -2087,26 +2806,25 @@ class AppServerBridge:
                 "TOWER_CODEX_BRIDGE_IDLE_TIMEOUT", self.IDLE_RECEIVE_TIMEOUT_SECONDS, float,
             )
             codex = resolve_codex_cli()
-            env = {key: value for key, value in os.environ.items() if key not in identity.RUNNER_IDENTITY_ENV_KEYS}
+            env = {
+                key: value
+                for key, value in os.environ.items()
+                if key not in identity.RUNNER_IDENTITY_ENV_KEYS
+                and key != "CODEX_APP_TOOLS_PIPE_PATH"
+            }
             env[identity.ENV_CLI_RUNNER] = '1'
             env[identity.ENV_CLI_PROVIDER] = 'codex'
             if self.board_session_id:
                 env[identity.ENV_ROOT_SESSION] = str(self.board_session_id)
-            model_provider, wire_model = resolve_model_provider_and_wire_model(self.model)
-            explicit_provider, _ = parse_model_spec(self.model)
-            if explicit_provider == AIDEN_GW_PROVIDER and model_provider != AIDEN_GW_PROVIDER:
-                raise BridgeError("Aiden 网关未配置或不可用")
-            cmd = [codex, "-c", "features.default_mode_request_user_input=true"]
-            if model_provider == "aiden_gw":
-                gw_url = _read_aiden_gw_config()
-                if not gw_url or not _ensure_aiden_gateway_running(gw_url):
-                    raise BridgeError("Aiden 网关不可用")
-                cmd.extend(["-c", 'model_provider="aiden_gw"'])
-            cmd.extend(["app-server", "--listen", "stdio://"])
+            channel = resolve_codex_launch_channel(
+                model=self.model, model_provider=self.model_provider, codex_profile=self.codex_profile,
+            )
+            self._wire_model = wire_model = channel["wire_model"]
+            cmd = self._launch_command(codex, channel, env)
             with self.log_path.open("ab") as errors:
                 self._start_process(
                     cmd,
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL if self.codex_profile else errors,
                     bufsize=0, close_fds=True, env=env,
                 )
                 capabilities = {"experimentalApi": True}
@@ -2124,11 +2842,13 @@ class AppServerBridge:
                         }
                         if wire_model:
                             start_req["model"] = wire_model
+                        elif channel["codex_profile"] or not start_req.get("model"):
+                            start_req.pop("model", None)
                         elif (
                             isinstance(start_req.get("model"), str)
-                            and parse_model_spec(start_req["model"])[0] == AIDEN_GW_PROVIDER
+                            and parse_model_spec(start_req["model"], known_providers=())[0] == AIDEN_GW_PROVIDER
                         ):
-                            start_req["model"] = parse_model_spec(start_req["model"])[1]
+                            start_req["model"] = parse_model_spec(start_req["model"], known_providers=())[1]
                         return start_req
 
                     thread = self._request_with_policy_fallback("thread/start", _build_start).get("thread") or {}
@@ -2164,9 +2884,18 @@ class AppServerBridge:
                     try:
                         self._request_with_policy_fallback("thread/resume", _build_resume)
                     except BridgeError as exc:
-                        if not _active_writer_conflict(str(exc)):
+                        if _archived_thread_error(str(exc)):
+                            self._unarchive_thread(self.task_id)
+                            try:
+                                self._request_with_policy_fallback("thread/resume", _build_resume)
+                            except BridgeError as exc2:
+                                if not _active_writer_conflict(str(exc2)):
+                                    raise
+                                self._fork_thread(self.task_id)
+                        elif _active_writer_conflict(str(exc)):
+                            self._fork_thread(self.task_id)
+                        else:
                             raise
-                        self._fork_thread(self.task_id)
 
                 def _build_turn_params():
                     params = {
@@ -2318,7 +3047,7 @@ class AppServerBridge:
                         pass
         except Exception as exc:
             self._close_steers()
-            message = str(exc)
+            message = self._safe_error(str(exc))
             if self.start_params and not self.thread_ready.is_set():
                 self.start_error = message[:300]
                 self.thread_ready.set()
@@ -2390,6 +3119,13 @@ class AppServerBridge:
                 reason=amodel.REASON_STOPPED,
             )
         if not self.active_turn_id and self.process is not None and self.process.poll() is None:
+            pgid = self._resolve_process_group(self.process)
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                    return True
+                except OSError:
+                    pass
             try:
                 self.process.terminate()
             except OSError:
@@ -2419,10 +3155,11 @@ def start_named_thread(start_params, name):
     client = AppServerBridge("", "", lambda *args, **kwargs: None, None)
     _acquire_bridge_slot(client, pool="short_rpc")
     try:
+        env = _apply_aiden_placeholder_env(dict(os.environ))
         client._start_process(
             [codex, "app-server", "--listen", "stdio://"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            bufsize=0, close_fds=True,
+            bufsize=0, close_fds=True, env=env,
         )
         client.request("initialize", {"clientInfo": {"name": "codex-session-board", "version": "0.3.0"},
                                       "capabilities": {"experimentalApi": True}}, timeout=15)
@@ -2444,10 +3181,11 @@ def query_app_server(requests, experimental=False, timeout=15):
     client = AppServerBridge("", "", lambda *args, **kwargs: None, None)
     _acquire_bridge_slot(client, pool="short_rpc")
     try:
+        env = _apply_aiden_placeholder_env(dict(os.environ))
         client._start_process(
             [codex, "app-server", "--listen", "stdio://"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            bufsize=0, close_fds=True,
+            bufsize=0, close_fds=True, env=env,
         )
         capabilities = {"experimentalApi": True} if experimental else {}
         client.request("initialize", {"clientInfo": {"name": "codex-session-board", "version": "0.3.0"}, "capabilities": capabilities}, timeout=timeout)

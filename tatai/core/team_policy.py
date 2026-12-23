@@ -65,18 +65,27 @@ _NON_CODE_ACTION_MODES = frozenset({'review', 'research', 'ops', 'plan'})
 _DEFAULT_REVIEWER_IDS = ('2-2', 'code-reviewer', 'reviewer', '3-1')
 
 
-def model_family(model: Any, host: Any = '') -> str:
-    """Classify a `(model, host)` pair into `'codex' | 'gemini' | 'claude' | 'other'`."""
+def model_family(model: Any, host: Any = '', *, codex_profile: str = '', model_provider: str = '') -> str:
+    """Classify known models and keep virtual routes or custom defaults unknown."""
     m = str(model or '').strip().lower()
     h = str(host or '').strip().lower()
     if '/' in m:
         m = m.rsplit('/', 1)[-1].strip()
+    if m == 'auto' or m.startswith('ark-'):
+        return 'other'
+    if m.startswith(('doubao', 'seed')):
+        return 'doubao'
+    for family in ('deepseek', 'glm', 'kimi'):
+        if m.startswith(family):
+            return family
     if 'gemini' in m or 'neon' in m:
         return 'gemini'
     if 'claude' in m or m.startswith(_CLAUDE_FAMILY_MODEL_PREFIXES):
         return 'claude'
     if m.startswith(_CODEX_FAMILY_MODEL_PREFIXES):
         return 'codex'
+    if m or codex_profile or model_provider not in ('', None, 'openai'):
+        return 'other'
     if h == 'antigravity':
         return 'gemini'
     if h == 'codex':
@@ -86,10 +95,14 @@ def model_family(model: Any, host: Any = '') -> str:
     return 'other'
 
 
-def is_heterogeneous_pair(writer_model: Any, writer_host: Any, reviewer_model: Any, reviewer_host: Any) -> bool:
+def is_heterogeneous_pair(
+    writer_model: Any, writer_host: Any, reviewer_model: Any, reviewer_host: Any, *,
+    writer_codex_profile: str = '', writer_model_provider: str = '',
+    reviewer_codex_profile: str = '', reviewer_model_provider: str = '',
+) -> bool:
     """Return True iff writer and reviewer resolve to distinct known model families."""
-    wf = model_family(writer_model, writer_host)
-    rf = model_family(reviewer_model, reviewer_host)
+    wf = model_family(writer_model, writer_host, codex_profile=writer_codex_profile, model_provider=writer_model_provider)
+    rf = model_family(reviewer_model, reviewer_host, codex_profile=reviewer_codex_profile, model_provider=reviewer_model_provider)
     return wf != 'other' and rf != 'other' and wf != rf
 
 
@@ -378,6 +391,35 @@ def classify_quota_pool(model: str, host: str = '') -> str:
     return 'claude_other'
 
 
+def _uses_custom_codex_channel(codex_profile, model_provider):
+    return bool(codex_profile or model_provider not in ('', None, 'aiden_gw', 'openai'))
+
+
+def _locked_team(team_cfg, company_only):
+    if teams.is_company_only_team(team_cfg):
+        return team_cfg
+    if company_only:
+        return {'channel_policy': {'mode': 'company_only'}}
+    return None
+
+
+def _company_target_error(team_cfg, *, host, model, model_provider='', codex_profile='', profile_provider='',
+                          codex_cli_available=True, session_degraded=False, exclude_models=()):
+    allowed, reason = teams.is_allowed_company_target(
+        team_cfg, host=host, model=model, model_provider=model_provider,
+        codex_profile=codex_profile, profile_provider=profile_provider,
+    )
+    if not allowed:
+        return reason
+    if not codex_cli_available:
+        return 'Codex 命令行暂不可用'
+    if session_degraded and (model_provider == 'aiden_gw' or model.startswith('aiden_gw/')):
+        return 'Aiden 公司渠道暂不可用'
+    if model and (model in exclude_models or model.removeprefix('aiden_gw/') in exclude_models):
+        return '公司渠道模型暂不可用'
+    return ''
+
+
 def resolve_abundant_route(
     *,
     official_model: str = 'gpt-6.2-sol',
@@ -385,8 +427,31 @@ def resolve_abundant_route(
     codex_cli_available: bool = True,
     session_degraded: bool = False,
     exclude_models: Any = (),
+    model: str = '',
+    model_provider: str = '',
+    codex_profile: str = '',
+    profile_provider: str = '',
+    company_only: bool = False,
+    team_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve the active abundant-pool route (`aiden_gw` / future pools) with clean fallback metadata."""
+    locked_team = _locked_team(team_cfg, company_only)
+    if locked_team is not None or _uses_custom_codex_channel(codex_profile, model_provider):
+        error = _company_target_error(
+            locked_team, host='codex', model=model, model_provider=model_provider, codex_profile=codex_profile,
+            profile_provider=profile_provider, codex_cli_available=codex_cli_available,
+            session_degraded=session_degraded, exclude_models=exclude_models or (),
+        ) if locked_team is not None else ''
+        return {
+            'use_abundant': False,
+            'model': '' if error else model,
+            'provider': None if error else (model_provider or None),
+            'codex_profile': '' if error else codex_profile,
+            'tier': 'unavailable' if error else 'configured',
+            'fallback_from': None,
+            'unavailable_reason': error or None,
+            'reason': 'company_channel_unavailable' if error else 'configured_channel',
+        }
     if session_degraded:
         return {
             'use_abundant': False,
@@ -494,9 +559,30 @@ def resolve_step_route(
     route_resolver: Callable[..., dict[str, Any] | None] | None = None,
     session_degraded: bool = False,
     exclude_models: Any = (),
+    company_only: bool = False,
+    team_cfg: dict[str, Any] | None = None,
+    profile_provider: str = '',
 ) -> dict[str, Any]:
     """Pure unified 3-pool route resolver for research, review, ops, code, and rework steps."""
     routed = dict(role or {})
+    locked_team = _locked_team(team_cfg, company_only)
+    model_provider = routed.get('model_provider') or ''
+    codex_profile = routed.get('codex_profile') or ''
+    if locked_team is not None:
+        error = _company_target_error(
+            locked_team, host=routed.get('host'), model=routed.get('model') or '',
+            model_provider=model_provider, codex_profile=codex_profile, profile_provider=profile_provider,
+            codex_cli_available=codex_cli_available, session_degraded=session_degraded,
+            exclude_models=exclude_models or (),
+        )
+        if error:
+            routed.update(model='', model_provider='', codex_profile='', company_channel_unavailable=error)
+        else:
+            routed.pop('company_channel_unavailable', None)
+            routed['harness'] = 'cli'
+        return routed
+    if _uses_custom_codex_channel(codex_profile, model_provider):
+        return routed
     base_id = teams.base_role_id(routed.get('id') or '')
 
     if action_mode == 'research':
@@ -621,8 +707,28 @@ def resolve_gate_abundant_override(
     route_resolver: Callable[..., dict[str, Any] | None] | None = None,
     session_degraded: bool = False,
     exclude_models: Any = (),
+    codex_profile: str = '',
+    model_provider: str = '',
+    profile_provider: str = '',
+    company_only: bool = False,
+    team_cfg: dict[str, Any] | None = None,
+    codex_cli_available: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     """Resolve optional abundant-pool model override and telemetry metadata for final_gate."""
+    locked_team = _locked_team(team_cfg, company_only)
+    if locked_team is not None:
+        error = _company_target_error(
+            locked_team, host=host, model=explicit_model or '', model_provider=model_provider,
+            codex_profile=codex_profile, profile_provider=profile_provider, codex_cli_available=codex_cli_available,
+            session_degraded=session_degraded, exclude_models=exclude_models or (),
+        )
+        if error:
+            return '', {'company_channel_unavailable': error}
+    if locked_team is not None or _uses_custom_codex_channel(codex_profile, model_provider):
+        return explicit_model or '', {
+            key: value for key, value in (('codex_profile', codex_profile), ('model_provider', model_provider))
+            if value
+        }
     selected_model = explicit_model or default_model
     extra: dict[str, Any] = {}
     if (tier == 'light' or (tier == 'full' and allow_aiden_full)) and host == 'codex' and not explicit_model:

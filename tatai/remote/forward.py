@@ -40,7 +40,7 @@ from .constants import (
     ErrorCode, EVENT_STREAM_TYPE, MAX_DATA_CHUNK, MAX_HEADER_VALUE, MAX_RESPONSE_BODY, METHODS, METHOD_NAMES,
     request_headers_for, response_headers_for,
 )
-from .session import BufferFull
+from .session import BufferFull, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL
 from .wire import b64url_encode
 
 LOG = logging.getLogger('tatai.remote.forward')
@@ -82,6 +82,55 @@ class ForwardTimeouts:
         return 'ForwardTimeouts(%s)' % ', '.join('%s=%r' % (n, getattr(self, n)) for n in self.__slots__)
 
 
+_ROUTE_KINDS = {
+    '/api/sessions': 'sessions', '/api/sessions/search': 'session_search', '/api/events': 'events',
+    '/api/summary': 'summary', '/api/folders': 'folders', '/api/projects': 'projects',
+    '/api/share/session': 'share_session', '/api/threads': 'threads', '/api/ui-preferences': 'ui_preferences',
+}
+_SESSION_ROUTE_KINDS = {
+    'messages': 'session_messages', 'followup': 'session_followup', 'questions': 'session_questions',
+    'team': 'session_team', 'confirmation': 'session_confirmation', 'images': 'session_image',
+    'uploads': 'session_upload', 'file-raw': 'session_file_raw', 'file': 'session_file',
+}
+_HIGH_PRIORITY_PATHS = frozenset({
+    '/api/events', '/api/summary', '/api/sessions', '/api/sessions/search', '/api/share/session',
+})
+_HIGH_PRIORITY_SESSION_LEAVES = frozenset({'messages', 'followup', 'questions', 'confirmation', 'team'})
+_LOW_PRIORITY_SESSION_LEAVES = frozenset({'images', 'uploads', 'file-raw', 'file'})
+
+
+def _route_kind(target):
+    path = target.partition('?')[0]
+    if path in _ROUTE_KINDS:
+        return _ROUTE_KINDS[path]
+    parts = path.split('/')
+    if parts[:3] == ['', 'api', 'sessions'] and len(parts) >= 4 and parts[3]:
+        if len(parts) == 4:
+            return 'session_detail'
+        if len(parts) >= 5:
+            return _SESSION_ROUTE_KINDS.get(parts[4], 'other')
+    return 'other'
+
+
+def _stream_priority(method, target):
+    """Prioritize interactive/control/list traffic over bulk image and raw-file transfers."""
+    if method in WRITE_METHODS:
+        return PRIORITY_HIGH
+    path = str(target or '').partition('?')[0]
+    if path in _HIGH_PRIORITY_PATHS or path == '/api/approvals' or path.startswith('/api/approvals/'):
+        return PRIORITY_HIGH
+    parts = path.split('/')
+    if parts[:3] == ['', 'api', 'sessions'] and len(parts) >= 5 and parts[3]:
+        leaf = parts[4]
+        if leaf in _LOW_PRIORITY_SESSION_LEAVES:
+            return PRIORITY_LOW
+        if leaf in _HIGH_PRIORITY_SESSION_LEAVES:
+            return PRIORITY_HIGH
+        if leaf == 'worktree' and len(parts) >= 6 and parts[5] == 'status':
+            return PRIORITY_HIGH
+    return PRIORITY_NORMAL
+
+
 def device_tag(device_id, share_scope=None):
     if share_scope is not None:
         return 'share:' + share_scope.share_id_str[:8]
@@ -114,7 +163,7 @@ def response_headers(message, event_stream, version=1):
 class _Exchange:
     __slots__ = ('key', 'conn_id', 'stream_id', 'device_id', 'share_scope', 'method', 'target', 'headers', 'body_length',
                  'body', 'queued', 'max_queued', 'writable', 'aborted', 'sock', 'lock', 'status', 'bytes_in',
-                 'bytes_out', 'event_stream', 'started', 'version', 'content_encoding', 'response_ended')
+                 'bytes_out', 'event_stream', 'started', 'version', 'content_encoding', 'response_ended', 'abort_reason')
 
     def __init__(self, event):
         self.key = (event.conn_id, event.stream_id)
@@ -133,6 +182,7 @@ class _Exchange:
         self.writable = threading.Event()
         self.writable.set()
         self.aborted = threading.Event()
+        self.abort_reason = 'none'
         self.sock = None
         self.lock = threading.Lock()
         self.status = None
@@ -144,8 +194,14 @@ class _Exchange:
         self.response_ended = False  # END_STREAM accepted by the connector, on the connector thread
         self.started = time.monotonic()
 
-    def abort(self):
-        """Connector thread: stop the worker now (device cancelled, connection gone, shutdown)."""
+    def mark_abort(self, reason):
+        with self.lock:
+            if self.abort_reason == 'none':
+                self.abort_reason = reason
+
+    def abort(self, reason):
+        """Connector thread: stop the worker and record the first known cause."""
+        self.mark_abort(reason)
         self.aborted.set()
         self.writable.set()
         self.body.put(None)
@@ -218,13 +274,16 @@ class LocalForwarder:
                                                    self._capabilities(), self._routes)
         if not decision.allowed:
             self.refused += 1
-            LOG.info('remote request refused: method=%s status=%d reason=%s device=%s',
+            LOG.info('remote request refused: method=%s status=%d reason=%s device=%s route=%s conn=%d stream=%d',
                      method if method in METHODS else '-', decision.status, decision.reason,
-                     device_tag(event.device_id, share_scope))
+                     device_tag(event.device_id, share_scope), _route_kind(event.path), event.conn_id, event.stream_id)
             self._reply_error(event.conn_id, event.stream_id, decision.status)
             return
         exchange = _Exchange(event)
         self._exchanges[exchange.key] = exchange
+        set_priority = getattr(self._connector(), 'set_stream_priority', None)
+        if callable(set_priority):
+            set_priority(event.conn_id, event.stream_id, _stream_priority(method, event.path))
         thread = threading.Thread(target=self._work, args=(exchange,), name='tatai-relay-forward', daemon=True)
         thread.start()
 
@@ -244,15 +303,15 @@ class LocalForwarder:
     def on_cancel(self, conn_id, stream_id):
         exchange = self._exchanges.pop((conn_id, stream_id), None)
         if exchange is not None:
-            exchange.abort()
+            exchange.abort('client_cancel')
 
     def on_connection_ended(self, conn_id):
         for key in [key for key in self._exchanges if key[0] == conn_id]:
-            self._exchanges.pop(key).abort()
+            self._exchanges.pop(key).abort('conn_ended')
 
     def abort_all(self):
         for exchange in list(self._exchanges.values()):
-            exchange.abort()
+            exchange.abort('shutdown')
         self._exchanges = {}
 
     def update_backpressure(self):
@@ -295,10 +354,12 @@ class LocalForwarder:
                 return
             try:
                 sent = self._connector().respond(exchange.conn_id, exchange.stream_id, status, headers, end_stream)
-                if end_stream and sent is not False:
+                if sent is False:
+                    exchange.abort('conn_ended')
+                elif end_stream:
                     exchange.response_ended = True
             except ValueError:
-                exchange.abort()
+                exchange.abort('local_error')
         self._post(run)
 
     def _posted_error(self, exchange, status):
@@ -316,17 +377,21 @@ class LocalForwarder:
             connector = self._connector()
             try:
                 sent = connector.send_body(exchange.conn_id, exchange.stream_id, data, end_stream)
-                if end_stream and sent is not False:
+                if sent is False:
+                    exchange.abort('conn_ended')
+                    return
+                if end_stream:
                     exchange.response_ended = True
             except (ValueError, BufferFull):
                 connector.cancel_stream(exchange.conn_id, exchange.stream_id, ErrorCode.INTERNAL_ERROR)
-                exchange.abort()
+                exchange.abort('local_error')
                 return
             if connector.pending_bytes(exchange.conn_id, exchange.stream_id) < LOW_WATER:
                 exchange.writable.set()
         self._post(run)
 
-    def _posted_cancel(self, exchange, code):
+    def _posted_cancel(self, exchange, code, reason):
+        exchange.mark_abort(reason)
         def run():
             if self._live(exchange):
                 self._connector().cancel_stream(exchange.conn_id, exchange.stream_id, code)
@@ -346,13 +411,17 @@ class LocalForwarder:
             status = exchange.status if exchange.status is not None else '-'
             device = device_tag(exchange.device_id, exchange.share_scope)
             aborted = not exchange.response_ended
-            LOG.info('remote request: method=%s status=%s in=%d out=%d ms=%d device=%s',
-                     exchange.method, status, exchange.bytes_in, exchange.bytes_out, elapsed_ms, device)
+            route = _route_kind(exchange.target)
+            context = (route, exchange.conn_id, exchange.stream_id, exchange.abort_reason)
+            LOG.info('remote request: method=%s status=%s in=%d out=%d ms=%d device=%s '
+                     'route=%s conn=%d stream=%d abort_reason=%s',
+                     exchange.method, status, exchange.bytes_in, exchange.bytes_out, elapsed_ms, device, *context)
             if not exchange.event_stream and (elapsed_ms >= _SLOW_REQUEST_MS
                     or exchange.bytes_out >= _LARGE_RESPONSE_BYTES or (exchange.status or 0) >= 500 or aborted):
                 LOG.warning('remote request slow/large/aborted: method=%s status=%s in=%d out=%d ms=%d '
-                            'encoding=%s aborted=%s device=%s', exchange.method, status, exchange.bytes_in,
-                            exchange.bytes_out, elapsed_ms, exchange.content_encoding, str(aborted).lower(), device)
+                            'encoding=%s aborted=%s device=%s route=%s conn=%d stream=%d abort_reason=%s',
+                            exchange.method, status, exchange.bytes_in, exchange.bytes_out, elapsed_ms,
+                            exchange.content_encoding, str(aborted).lower(), device, *context)
         self._post(run)
 
     # ----- worker thread --------------------------------------------------------------------------------------
@@ -399,6 +468,7 @@ class LocalForwarder:
                 connection.connect()
             except OSError:
                 if not exchange.aborted.is_set():
+                    exchange.mark_abort('local_connect_error')
                     exchange.status = 502
                     self._posted_error(exchange, 502)
                 return
@@ -417,11 +487,13 @@ class LocalForwarder:
                 response = connection.getresponse()
             except socket.timeout:
                 if not exchange.aborted.is_set():
+                    exchange.mark_abort('header_timeout')
                     exchange.status = 504
                     self._posted_error(exchange, 504)
                 return
             except (OSError, http.client.HTTPException):
                 if not exchange.aborted.is_set():
+                    exchange.mark_abort('local_error')
                     exchange.status = 502
                     self._posted_error(exchange, 502)
                 return
@@ -441,18 +513,20 @@ class LocalForwarder:
         except socket.timeout:
             if not exchange.aborted.is_set():
                 if responded:
-                    self._posted_cancel(exchange, ErrorCode.TIMEOUT)
+                    self._posted_cancel(exchange, ErrorCode.TIMEOUT, 'body_timeout')
                 else:
+                    exchange.mark_abort('header_timeout')
                     exchange.status = 504
                     self._posted_error(exchange, 504)
         except Exception as exc:
             if not isinstance(exc, (OSError, http.client.HTTPException, ValueError)):
-                LOG.error('remote request failed: method=%s aborted=unexpected_error device=%s', exchange.method,
-                          device_tag(exchange.device_id, exchange.share_scope))
+                LOG.error('remote request failed: method=%s route=%s conn=%d stream=%d abort_reason=local_error',
+                          exchange.method, _route_kind(exchange.target), exchange.conn_id, exchange.stream_id)
             if not exchange.aborted.is_set():
                 if responded:
-                    self._posted_cancel(exchange, ErrorCode.INTERNAL_ERROR)
+                    self._posted_cancel(exchange, ErrorCode.INTERNAL_ERROR, 'local_error')
                 else:
+                    exchange.mark_abort('local_error')
                     exchange.status = 502
                     self._posted_error(exchange, 502)
         finally:
@@ -470,7 +544,7 @@ class LocalForwarder:
                 chunk = exchange.body.get(timeout=self.timeouts.upload_idle)
             except queue.Empty:
                 if not exchange.aborted.is_set():
-                    self._posted_cancel(exchange, ErrorCode.TIMEOUT)
+                    self._posted_cancel(exchange, ErrorCode.TIMEOUT, 'upload_timeout')
                 return False
             if chunk is None or exchange.aborted.is_set():
                 return False
@@ -502,13 +576,13 @@ class LocalForwarder:
                 return
             if not data:
                 if response.length:
-                    self._posted_cancel(exchange, ErrorCode.INTERNAL_ERROR)
+                    self._posted_cancel(exchange, ErrorCode.INTERNAL_ERROR, 'local_error')
                 else:
                     self._posted_body(exchange, b'', True)
                 return
             total += len(data)
             exchange.bytes_out = total
             if not exchange.event_stream and total > MAX_RESPONSE_BODY:
-                self._posted_cancel(exchange, ErrorCode.MESSAGE_TOO_LARGE)
+                self._posted_cancel(exchange, ErrorCode.MESSAGE_TOO_LARGE, 'too_large')
                 return
             self._posted_body(exchange, data, False)

@@ -13,7 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import session_hosts
 from tatai import paths
-from tatai.core import board, teams
+from tatai.core import board, goal_ledger, teams
 from tatai.remote import routes as remote_routes
 from tatai.remote.share_store import ShareScope
 from tatai.web import auth, routes
@@ -97,6 +97,66 @@ class SessionSlimAPITest(unittest.TestCase):
         self.assertEqual(status, 200, raw)
         return {row['session_id']: row for row in json.loads(raw)['sessions']}, len(raw)
 
+    def test_worktree_and_integrator_keep_list_state_without_duplicate_history(self):
+        store = self.board.worktree_store
+        repo = Path(self.board.worktree_store.data_dir).resolve() / 'repo'
+        self.add_session(PLAIN_SID, cwd=str(repo / 'isolated'))
+        handoff = {
+            'state': 'settled', 'integrator_session_id': ROOT_SID, 'batch_id': 'batch-19', 'batch_seq': 19,
+            'merged_commit': 'commit', 'target_branch': 'main', 'final_answer_summary': '发布说明' * 2000,
+            'final_answer_excerpt': '发布摘要', 'error_detail_excerpt': '排查摘要',
+        }
+        meta = {
+            'merged_at': 2, 'merged_head': 'head', 'merged_target': 'main', 'merged_commit': 'commit',
+            'default_target_branch': 'main', 'title': '独立任务', 'bound_session_id': PLAIN_SID,
+            'auto_merge': {'state': 'merged', 'deploy_handoff': handoff}, 'deploy_handoff': handoff,
+            'deploy_session_ids': [{'session_id': WORKER_SID, 'message': '发布历史' * 1500}],
+            'deferred_deploy': {'requested': False}, 'gc': {'reason': 'idle'},
+        }
+        record = store.create_worktree(
+            PLAIN_SID, repo_root=str(repo), worktree_path=str(repo / 'isolated'), branch_name='isolated',
+            base_ref='main', base_commit='base', host='codex', managed_by_tower=True, status='merged', meta=meta,
+        )
+        events = [{'at': i + 1, 'kind': 'merge', 'target_branch': 'main', 'message': '历史事件' * 1000}
+                  for i in range(20)]
+        batches = [{
+            'batch_id': f'batch-{i}', 'batch_seq': i, 'batch_size': 0, 'state': 'settled', 'target_branch': 'main',
+            'target_commit': 'commit', 'run_session_id': None, 'launch_id': None, 'job_ids': [],
+            'source_sessions': [], 'queued_at': i + 21, 'started_at': None, 'completed_at': i + 22,
+            'message': '历史批次' * 1000, 'post_deploy_commit': None,
+        } for i in range(20)]
+        store.upsert_repo_integrator(str(repo), ROOT_SID, title='集成与发布', host='codex', status='idle',
+                                     meta={'batches': batches, 'events': events})
+
+        slim, slim_size = self.list_rows()
+        full, full_size = self.list_rows('?detail=full')
+        self.assertLess(slim_size, full_size // 10)
+        slim_worktree, full_worktree = slim[PLAIN_SID]['worktree'], full[PLAIN_SID]['worktree']
+        self.assertEqual(full_worktree['meta'], record['meta'])
+        self.assertEqual(slim_worktree['meta'], {key: full_worktree['meta'][key] for key in (
+            'merged_at', 'merged_head', 'merged_target', 'merged_commit', 'default_target_branch', 'title',
+            'bound_session_id',
+        )} | {'deploy_session_ids': [{'session_id': WORKER_SID}]})
+        self.assertEqual(slim_worktree['auto_merge'], {'state': 'merged'})
+        self.assertEqual(full_worktree['auto_merge']['deploy_handoff'], handoff)
+        self.assertEqual(slim_worktree['deploy_handoff'], {
+            key: value for key, value in handoff.items() if key != 'final_answer_summary'
+        })
+        for key in full_worktree.keys() - {'meta', 'auto_merge', 'deploy_handoff'}:
+            self.assertEqual(slim_worktree[key], full_worktree[key], key)
+
+        slim_integrator, full_integrator = slim[ROOT_SID]['integrator'], full[ROOT_SID]['integrator']
+        self.assertEqual(full_integrator['events'], events)
+        self.assertEqual(len(full_integrator['batches']), len(batches))
+        expected = {key: value for key, value in full_integrator.items() if key not in {'batches', 'events'}}
+        self.assertEqual(slim_integrator, dict(expected, slim=True, batch_count=len(batches), event_count=len(events)))
+        self.assertEqual(slim[ROOT_SID]['content_stamp'], full[ROOT_SID]['content_stamp'])
+        self.assertEqual(routes.serialize_session_by_id(self.board, ROOT_SID)['integrator'], full_integrator)
+        self.assertEqual(routes.serialize_session_by_id(self.board, PLAIN_SID)['worktree'], full_worktree)
+        messages_status, _, messages = self.call(f'/api/sessions/{ROOT_SID}/messages')
+        self.assertEqual(messages_status, 200, messages)
+        self.assertEqual(json.loads(messages)['stamp'], slim[ROOT_SID]['content_stamp'])
+
     def test_default_list_is_slim_and_keeps_context_questions_and_live_state(self):
         self.add_team(ROOT_SID)
         self.add_team(HISTORY_SID)
@@ -127,12 +187,23 @@ class SessionSlimAPITest(unittest.TestCase):
             'questions': [{'id': 'q1', 'question': '继续验证么？', 'options': [{'label': '继续'}]}],
         })
 
-        with patch.object(teams, 'list_acceptance_items', wraps=teams.list_acceptance_items) as acceptance:
+        with patch.object(goal_ledger, 'list_public_ledger_summaries',
+                          wraps=goal_ledger.list_public_ledger_summaries) as summaries, \
+             patch.object(goal_ledger, 'serialize_public_ledger',
+                          wraps=goal_ledger.serialize_public_ledger) as serialize:
             slim, slim_size = self.list_rows()
+            self.assertEqual(summaries.call_count, 1)
+            self.assertIn(ROOT_SID, summaries.call_args.args[0])
             explicit_slim, _ = self.list_rows('?detail=slim')
-            acceptance.assert_not_called()
+            serialize.assert_not_called()
             full, full_size = self.list_rows('?detail=full')
-            acceptance.assert_called_once_with(ROOT_SID, data_dir=None)
+            self.assertIn(ROOT_SID, [call.args[0] for call in serialize.call_args_list])
+
+        self.assertIs(slim[ROOT_SID]['goal_ledger']['slim'], True)
+        self.assertNotIn('items', slim[ROOT_SID]['goal_ledger'])
+        self.assertEqual(slim[ROOT_SID]['goal_ledger']['counts']['north_star_open'], 1)
+        self.assertEqual(full[ROOT_SID]['goal_ledger']['items'][0]['text'], '验收条件' * 80)
+        self.assertNotIn('goal_ledger', slim[LEDGER_SID])
 
         slim_team = slim[ROOT_SID]['team']
         full_team = full[ROOT_SID]['team']
@@ -150,17 +221,17 @@ class SessionSlimAPITest(unittest.TestCase):
         self.assertNotIn('slim', full_team)
         self.assertEqual(slim_team['final_gate_state'], gate_state)
         self.assertIn('summary', full_team['final_gate_state'])
-        for key in ('final_gate', 'research_route', 'acceptance_items'):
+        for key in ('final_gate', 'research_route', 'acceptance_items', 'goal_ledger'):
             self.assertNotIn(key, slim_team)
             self.assertIn(key, full_team)
-        for key in full_team.keys() - {'roles', 'final_gate_state', 'final_gate', 'research_route', 'acceptance_items'}:
+        for key in full_team.keys() - {'roles', 'final_gate_state', 'final_gate', 'research_route', 'acceptance_items', 'goal_ledger'}:
             self.assertEqual(slim_team[key], full_team[key], key)
         self.assertEqual({key: slim[ROOT_SID][key] for key in metrics}, metrics)
         self.assertEqual(slim[ROOT_SID]['context_source_role'], 'coordinator')
         self.assertEqual(slim[ROOT_SID]['awaiting_ticket'], ticket['id'])
         self.assertTrue(slim[ROOT_SID]['pending_questions'])
-        self.assertEqual({k: v for k, v in slim[ROOT_SID].items() if k != 'team'},
-                         {k: v for k, v in full[ROOT_SID].items() if k != 'team'})
+        self.assertEqual({k: v for k, v in slim[ROOT_SID].items() if k not in {'team', 'goal_ledger'}},
+                         {k: v for k, v in full[ROOT_SID].items() if k not in {'team', 'goal_ledger'}})
         self.assertIs(slim[HISTORY_SID]['has_team_resume_config'], True)
         self.assertNotIn('team_resume_config', slim[HISTORY_SID])
         self.assertIs(full[HISTORY_SID]['has_team_resume_config'], True)

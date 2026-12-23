@@ -370,11 +370,10 @@ class CrossClientAndHostReadSyncTests(unittest.TestCase):
             # The next real turn end flags it again.
             board.sessions[claude_sid].update(app_unread=True, last_activity_at=1000.0)
             self.assertTrue(unread(claude_sid))
-            # Codex keeps mirroring its desktop app's unread flag.
             self.assertTrue(board.mark_read(codex_sid))
-            self.assertTrue(board.sessions[codex_sid]['app_unread'])
+            self.assertFalse(board.sessions[codex_sid]['app_unread'])
 
-    def test_codex_app_unread_sync_handles_switched_identity_and_clears_board_unread(self):
+    def test_codex_app_unread_sync_imports_all_identities_and_only_manual_read_clears(self):
         from tatai import paths
         from tatai.core import board as core_board
         from tatai.hosts.codex.app import app_unread_ids
@@ -412,12 +411,13 @@ class CrossClientAndHostReadSyncTests(unittest.TestCase):
             self.addCleanup(board.server_close)
             board.sessions[sid_a] = {
                 'session_id': sid_a, 'provider': 'codex', 'status': 'completed',
-                'app_unread': True, 'last_event': 'browser_followup',
+                'app_unread': False, 'observed_by_board': True, 'last_event': 'browser_followup',
                 'last_activity_at': 1200.0, 'updated_at': 1200.0,
             }
             board.sessions[sid_b] = {
                 'session_id': sid_b, 'provider': 'codex', 'status': 'completed',
-                'app_unread': True, 'last_activity_at': 1300.0, 'updated_at': 1300.0,
+                'app_unread': False, 'observed_by_board': True,
+                'last_activity_at': 1300.0, 'updated_at': 1300.0,
             }
             sync_codex_app_unread(board)
             self.assertTrue(board.sessions[sid_a]['app_unread'])
@@ -427,14 +427,37 @@ class CrossClientAndHostReadSyncTests(unittest.TestCase):
             state_obj['electron-thread-read-state-v1']['unreadByIdentity']['acct-active']['local:host1'] = []
             global_state.write_text(json.dumps(state_obj) + ' ', encoding='utf-8')
             seq_before = board.event_seq
-            self.assertTrue(sync_codex_app_unread(board))
-            self.assertFalse(board.sessions[sid_a]['app_unread'])
-            self.assertFalse(board.sessions[sid_b]['app_unread'])
+            self.assertFalse(sync_codex_app_unread(board))
+            self.assertEqual(board.event_seq, seq_before)
+            for sid in (sid_a, sid_b):
+                self.assertTrue(board.sessions[sid]['app_unread'])
+                self.assertNotIn(sid, board.read_markers)
+
+            # Reload persisted observations with the desktop unread list still empty.
+            board = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
+            self.addCleanup(board.server_close)
+            self.assertFalse(sync_codex_app_unread(board))
+            for sid in (sid_a, sid_b):
+                self.assertTrue(board.sessions[sid]['app_unread'])
+                self.assertTrue(board.mark_read(sid))
+                self.assertFalse(board.sessions[sid]['app_unread'])
             self.assertEqual(board.read_markers.get(sid_a), 1200.0)
             self.assertEqual(board.read_markers.get(sid_b), 1300.0)
-            self.assertGreater(board.event_seq, seq_before)
 
-    def test_antigravity_annotation_view_time_advances_read_marker_and_wakes_clients(self):
+            with core_board.Board(('127.0.0.1', 0), web_handler.Handler) as restarted:
+                desktop_ids = state_obj['electron-thread-read-state-v1']['unreadByIdentity']['acct-active']
+                desktop_ids['local:host1'] = [sid_a, sid_b]
+                self.assertFalse(sync_codex_app_unread(restarted, state_obj))
+                self.assertEqual(restarted.read_markers[sid_a], 1200.0)
+                self.assertEqual(restarted.read_markers[sid_b], 1300.0)
+                self.assertFalse(restarted.sessions[sid_a]['app_unread'])
+                self.assertFalse(restarted.sessions[sid_b]['app_unread'])
+                restarted.sessions[sid_a].update(last_activity_at=1400.0, updated_at=1400.0)
+                self.assertTrue(sync_codex_app_unread(restarted, state_obj))
+                self.assertTrue(restarted.sessions[sid_a]['app_unread'])
+                self.assertFalse(restarted.sessions[sid_b]['app_unread'])
+
+    def test_antigravity_desktop_view_leaves_unread_until_manual_read(self):
         import sqlite3
         import antigravity_sessions
         from tatai import paths
@@ -479,6 +502,7 @@ class CrossClientAndHostReadSyncTests(unittest.TestCase):
             self.addCleanup(board.server_close)
             agy_watch.sync_antigravity_sessions(board, gemini_home=gemini)
             sid = session_hosts.canonical('antigravity', native_id)
+            self.assertFalse(board.sessions[sid]['app_unread'])
             turn_done_ts = board.sessions[sid]['last_activity_at'] + 10.0
             board.sessions[sid]['last_activity_at'] = turn_done_ts
             board.sessions[sid]['app_unread'] = True
@@ -491,13 +515,36 @@ class CrossClientAndHostReadSyncTests(unittest.TestCase):
                 f'title:"AGY 已读同步测试"  last_user_view_time:{{seconds:{view_secs}  nanos:250000000}}',
                 encoding='utf-8',
             )
-            seq_before = board.event_seq
             next_scan = time.monotonic() + antigravity_sessions._ANN_FULL_SCAN_MIN_INTERVAL
             with patch.object(antigravity_sessions.time, 'monotonic', return_value=next_scan):
-                changed, _ = agy_watch.sync_antigravity_sessions(board, gemini_home=gemini)
-            self.assertTrue(changed)
-            self.assertAlmostEqual(board.read_markers[sid], view_secs + 0.25, places=3)
+                agy_watch.sync_antigravity_sessions(board, gemini_home=gemini)
+            self.assertNotIn(sid, board.read_markers)
+            self.assertTrue(board.sessions[sid]['app_unread'])
+
+            seq_before = board.event_seq
+            self.assertTrue(board.mark_read(sid))
             self.assertGreater(board.event_seq, seq_before)
+            self.assertEqual(board.read_markers[sid], turn_done_ts)
+            self.assertFalse(board.sessions[sid]['app_unread'])
+
+            restarted = core_board.Board(('127.0.0.1', 0), web_handler.Handler)
+            self.addCleanup(restarted.server_close)
+            self.assertEqual(restarted.read_markers[sid], turn_done_ts)
+            self.assertFalse(restarted.sessions[sid]['app_unread'])
+            agy_watch.sync_antigravity_sessions(restarted, gemini_home=gemini)
+            self.assertFalse(restarted.sessions[sid]['app_unread'])
+            self.assertEqual(restarted.read_markers[sid], turn_done_ts)
+
+            restarted.sessions[sid]['status'] = 'running'
+            with sqlite3.connect(app_dir / 'conversation_summaries.db') as db:
+                db.execute('UPDATE conversation_summaries SET last_modified_time = ? WHERE conversation_id = ?',
+                           ('2026-11-24 08:01:00+00:00', native_id))
+            next_scan += antigravity_sessions._ANN_FULL_SCAN_MIN_INTERVAL + 1
+            with patch.object(antigravity_sessions.time, 'monotonic', return_value=next_scan):
+                agy_watch.sync_antigravity_sessions(restarted, gemini_home=gemini)
+            self.assertEqual(restarted.sessions[sid]['status'], 'completed')
+            self.assertTrue(restarted.sessions[sid]['app_unread'])
+            self.assertGreater(restarted.sessions[sid]['last_activity_at'], restarted.read_markers[sid])
 
 
 class BackgroundExtractorFilterTests(unittest.TestCase):

@@ -50,6 +50,28 @@ PNG_BYTES = (
 )
 
 
+class DirectBridgeAvailabilityTests(unittest.TestCase):
+    def test_explicit_homes_share_a_probe_until_ttl_expires(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            gemini_home = home / '.gemini'
+            with patch.dict(os.environ, {'TATAI_TEST_GUARD_LOG': ''}), \
+                 patch.object(antigravity_app, '_direct_bridge_cache', {}), \
+                 patch.object(antigravity_app, '_running_direct_bridge_cache', {}), \
+                 patch.object(antigravity_app, 'resolve_direct_agentapi', return_value=['agentapi']), \
+                 patch.object(antigravity_app, 'discover_local_hubs', return_value=[{}]) as hubs, \
+                 patch.object(antigravity_app.time, 'monotonic', return_value=1.0) as clock:
+                self.assertTrue(antigravity_app.direct_bridge_available(gemini_home=gemini_home, home=home))
+                self.assertTrue(antigravity_app.direct_bridge_available(gemini_home=str(gemini_home), home=str(home)))
+                self.assertEqual(hubs.call_count, 1)
+                self.assertTrue(antigravity_app.direct_bridge_available(gemini_home=gemini_home, home=home, require_running=True))
+                self.assertTrue(antigravity_app.direct_bridge_available(gemini_home=gemini_home, home=home, require_running=True))
+                self.assertEqual(hubs.call_count, 2)
+                clock.return_value += antigravity_app._DIRECT_BRIDGE_CACHE_TTL
+                self.assertTrue(antigravity_app.direct_bridge_available(gemini_home=gemini_home, home=home))
+                self.assertEqual(hubs.call_count, 3)
+
+
 class AntigravitySidecarPackagingTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

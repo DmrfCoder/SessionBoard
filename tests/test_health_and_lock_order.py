@@ -119,95 +119,51 @@ class HealthAndLockOrderTests(unittest.TestCase):
         self.assertIsNot(sent[0][1]['runtime'], runtime)
         dump_mock.assert_called_once_with(file=sys.stderr, all_threads=True)
 
-    def test_run_auto_merge_reads_deploy_handoff_outside_board_lock(self):
+    def test_observer_reads_delivery_before_acquiring_the_metadata_lock(self):
         lock = _TrackingRLock()
-        observed_lock_depths = []
-        updated_metas = []
-
         record = {
             'session_id': 'wt-1',
             'repo_root': '/tmp/repo',
             'worktree_path': '/tmp/repo-wt',
             'branch_name': 'tower/wt-1',
+            'base_ref': 'main',
             'host': 'codex',
-            'channel': 'cli',
-            'meta': {'auto_merge_armed_at': 100.0},
+            'managed_by_tower': True,
+            'status': 'active',
+            'meta': {'auto_merge_armed_at': 100.0, 'auto_merge_armed': True,
+                     'auto_merge_on_complete': True, 'auto_deploy_after_merge': True},
         }
-        job = {
-            'job_id': 'job-1',
-            'repo_root': '/tmp/repo',
-            'target_branch': 'main',
-            'turn_key': 'turn-1',
-            'deploy_requested': False,
-            'deploy_summary': None,
-            'head_commit': 'abc',
-            'conflict_attempts': 0,
-            'blocked_at': None,
-            'meta': {},
-            'state': 'merging',
-        }
-        lease = {'repo_root': '/tmp/repo', 'holder_kind': 'auto_merge', 'holder_id': 'job-1', 'acquired_at': 100.0}
-
-        class FakeStore:
-            def get_worktree(self, sid):
-                return record
-
-            def get_repo_lease(self, root):
-                return lease
-
-            def renew_repo_lease(self, *args, **kwargs):
-                return True
-
-            def release_repo_lease(self, *args, **kwargs):
-                return True
-
-            def update_worktree_meta(self, sid, patch_dict):
-                updated_metas.append((sid, patch_dict))
-                record['meta'].update(patch_dict)
-                return record
-
-            def list_worktrees(self, repo_root=None):
-                return [record]
-
         board = SimpleNamespace(
             lock=lock,
-            sessions={'sid-1': {'status': 'completed', 'cwd': '/tmp/repo-wt'}},
+            sessions={'wt-1': {'status': 'completed', 'cwd': '/tmp/repo-wt'}},
             followups={},
-            bump_event_seq=lambda: None,
         )
+        store = SimpleNamespace(
+            get_worktree=lambda _sid: record, get_integration_job_by_turn=lambda *_args: None,
+            update_worktree_meta=lambda _sid, updates: record['meta'].update(updates),
+        )
+        observed = []
 
-        def fake_latest_handoff(b, sid, armed_at):
-            observed_lock_depths.append(b.lock.depth)
+        def read_reply(b, sid, armed_at):
+            self.assertEqual((b, sid, armed_at), (board, 'wt-1', 100.0))
+            self.assertEqual(lock.depth, 0)
             self.assertFalse(worktree_handlers._auto_merge_metadata_lock(b)._is_owned())
-            return 'Deploy summary from transcript'
+            observed.append(armed_at)
+            return '<tower-deploy-after-merge>Deploy summary from transcript</tower-deploy-after-merge>', None
 
-        def transition(*args, **kwargs):
+        def enqueue(_store, current, *, delivery):
             self.assertEqual(lock.depth, 0)
             self.assertTrue(worktree_handlers._auto_merge_metadata_lock(board)._is_owned())
-            return {**job, 'state': 'merged'}
+            self.assertEqual(delivery, {'delivery_action': 'deploy', 'merge_authorized': True})
+            self.assertEqual(current['meta']['deferred_deploy']['deploy_summary'], 'Deploy summary from transcript')
+            return True
 
-        merge_result = {
-            'state': 'merged',
-            'target_branch': 'main',
-            'head_commit': 'def456',
-            'merged_commit': 'def456',
-            'message': 'merged',
-        }
-
-        with patch.object(worktree_handlers, '_latest_deploy_handoff', side_effect=fake_latest_handoff), \
-             patch.object(worktree_handlers, '_transition_integration_job', side_effect=transition), \
-             patch.object(worktree_handlers, '_queue_deploy_handoff', return_value=False), \
-             patch.object(worktree_handlers.worktree, 'auto_merge_worktree', return_value=merge_result), \
-             patch.object(worktree_handlers.worktree_integrator, 'record_merge_event'), \
-             patch.object(worktree_handlers.worktree_integrator, 'dispatch_deployments'):
-            worktree_handlers._run_auto_merge(board, 'sid-1', record, FakeStore(), job, lease)
-
-        self.assertEqual(observed_lock_depths, [0])
-        self.assertTrue(updated_metas)
-        self.assertEqual(
-            updated_metas[0][1]['deferred_deploy']['deploy_summary'],
-            'Deploy summary from transcript',
-        )
+        with patch.object(worktree_handlers, '_latest_worktree_reply', side_effect=read_reply), \
+                patch.object(worktree_handlers, '_classify_auto_merge_turn', return_value=('completed', None)), \
+                patch.object(worktree_handlers.worktree, 'inspect_no_changes', return_value=None), \
+                patch.object(worktree_handlers, '_create_turn_integration', side_effect=enqueue):
+            self.assertTrue(worktree_handlers._observe_integration_turn(board, store, record, True, {}))
+        self.assertEqual(observed, [100.0])
 
 
 class BoardStorageLockTests(unittest.TestCase):
@@ -598,12 +554,28 @@ class BoardStorageLockTests(unittest.TestCase):
             self.assertTrue(release.wait(10))
             return 'completed', None
 
-        with patch.object(worktree_handlers, '_classify_auto_merge_turn', side_effect=classify):
+        rearmed = threading.Event()
+        apply_arm = worktree_handlers._apply_auto_merge_arm
+
+        def arm(*args, **kwargs):
+            saved = apply_arm(*args, **kwargs)
+            if kwargs.get('request_id') == 'next-turn':
+                rearmed.set()
+            return saved
+
+        def inspect(*args, **kwargs):
+            self.assertTrue(rearmed.wait(5))
+            return None
+
+        with patch.object(worktree_handlers, '_classify_auto_merge_turn', side_effect=classify), \
+                patch.object(worktree_handlers, '_latest_worktree_reply', return_value=('<tower-merge-to-main />', None)), \
+                patch.object(worktree_handlers, '_apply_auto_merge_arm', side_effect=arm), \
+                patch.object(worktree_handlers.worktree, 'inspect_no_changes', side_effect=inspect):
             self.assert_arm_waits_for_metadata_update(
                 lambda: worktree_handlers._observe_integration_turn(self.board, self.store, stale, True, {}),
                 entered, release,
             )
-        self.assertEqual(self.store.get_latest_integration_job(self.sid)['turn_key'], 'request:admitted')
+        self.assertIsNone(self.store.get_latest_integration_job(self.sid))
         self.assertFalse(self.board._deferred_auto_merge_arms)
 
     def test_merge_settles_under_the_same_lock_as_a_concurrent_arm(self):

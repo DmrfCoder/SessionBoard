@@ -10,8 +10,10 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import ssl
+import stat
 import sys
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from uuid import UUID
 
 DEFAULT_DATA_DIR = '.codex/session-board-ui'
@@ -19,6 +21,8 @@ DATA_DIR_ENV = ('TOWER_DATA_DIR', 'TATAI_DATA_DIR', 'BOARD_DATA_DIR')
 PORT_ENV = ('TOWER_PORT', 'TATAI_PORT', 'BOARD_PORT')
 TEAM_CARDS = {'handoff', 'checkpoint', 'plan', 'gate', 'mode_divider', 'user_confirmation'}
 MODE_LABELS = {'single': '单 Agent', 'multi': '多 Agent', 'single_to_multi': '单转多 Agent'}
+NODE_ALIAS_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,63}$')
+DIRECT_NODES_FILENAME = 'direct-nodes.json'
 
 
 class ReadError(Exception):
@@ -28,8 +32,24 @@ class ReadError(Exception):
 def concise_messages(messages, *, running=False):
     """Keep the conversation, team cards, question calls and the last live process group."""
     groups = []
+    offline_conflict = False
     for message in messages:
+        if message.get('worktree_conflict_child'):
+            continue
         team = message.get('team_meta') or {}
+        # The offline reader and older local servers can return unannotated ledger entries.
+        if message.get('kind') == 'system_trigger':
+            offline_conflict = False
+        elif (message.get('role') == 'user' and not message.get('worktree_deploy_child')
+                and message.get('kind') != 'user_confirmation' and team.get('kind') != 'user_confirmation'):
+            offline_conflict = (
+                team.get('internal_worktree_task') == 'resolve_conflict'
+                or message.get('internal_worktree_task') == 'resolve_conflict'
+                or str(message.get('request_id') or team.get('request_id') or '').startswith('worktree_conflict_')
+                or (message.get('text') or '').lstrip().startswith('【Tower 内部任务】解冲突并复测')
+            )
+        if offline_conflict:
+            continue
         phase = message.get('phase')
         has_body = (message.get('text') or '').strip() or message.get('images') or message.get('inline_images')
         process = (message.get('role') == 'assistant' and phase != 'final_answer'
@@ -57,7 +77,7 @@ def concise_messages(messages, *, running=False):
 def session_metadata(session_id, task, state, *, has_history, converted=False,
                      updated_at=None, resolved_from=None):
     """Shared metadata for the local API and the offline reader."""
-    return {
+    meta = {
         'session_id': session_id,
         'native_session_id': task.get('native_session_id'),
         'title': task.get('title'),
@@ -72,15 +92,29 @@ def session_metadata(session_id, task, state, *, has_history, converted=False,
                            if isinstance(x, (int, float))), default=None),
         'resolved_from': resolved_from,
     }
+    for key in ('group_id', 'group_name', 'topic_key', 'topic_title', 'source_kind', 'summary_one_liner'):
+        if task.get(key):
+            meta[key] = task[key]
+    return meta
 
 
 def data_directories(explicit):
     home = Path.home()
     candidates = [explicit, *(os.environ.get(key) for key in DATA_DIR_ENV)]
-    candidates.extend(home / rel for rel in (
-        DEFAULT_DATA_DIR, 'Library/Application Support/Tower', 'Library/Application Support/Tatai',
-        '.codex/session-board-ui',
-    ))
+    if sys.platform.startswith('linux'):
+        xdg_data = os.environ.get('XDG_DATA_HOME')
+        candidates.append(home / '.tower-devbox')
+        if xdg_data:
+            candidates.append(Path(xdg_data) / 'tower')
+        candidates.extend(home / rel for rel in (
+            '.local/share/tower', DEFAULT_DATA_DIR, '.codex/session-board-ui',
+            'Library/Application Support/Tower', 'Library/Application Support/Tatai',
+        ))
+    else:
+        candidates.extend(home / rel for rel in (
+            DEFAULT_DATA_DIR, 'Library/Application Support/Tower', 'Library/Application Support/Tatai',
+            '.codex/session-board-ui',
+        ))
     return list(dict.fromkeys(Path(path).expanduser().resolve() for path in candidates if path))
 
 
@@ -93,7 +127,92 @@ def http_get(port, path, token=None):
             return response.status, response.read()
 
 
-def read_online(session_id, directories, port, *, final_only, tail, resolve_alias):
+def parse_session_target(raw):
+    text = str(raw or '').strip()
+    if ':' in text:
+        node_raw, sid_raw = text.split(':', 1)
+        node = node_raw.strip().lower()
+        if not NODE_ALIAS_RE.fullmatch(node):
+            raise argparse.ArgumentTypeError('节点名仅允许小写字母、数字、连字符和下划线')
+        try:
+            sid = str(UUID(sid_raw.strip()))
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError('会话 ID 须为有效的 UUID 或 <node>:<uuid>') from exc
+        return node, sid
+    try:
+        return None, str(UUID(text))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError('会话 ID 须为有效的 UUID 或 <node>:<uuid>') from exc
+
+
+def _read_0600_bytes(path, max_bytes):
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            return None
+        if info.st_size > max_bytes:
+            return None
+        with os.fdopen(fd, 'rb') as handle:
+            fd = -1
+            return handle.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _load_direct_node(directories, node):
+    for directory in directories:
+        raw = _read_0600_bytes(directory / DIRECT_NODES_FILENAME, 256 * 1024)
+        if not raw:
+            continue
+        try:
+            parsed = json.loads(raw.decode('utf-8'))
+        except (UnicodeError, ValueError):
+            continue
+        items = parsed['nodes'] if isinstance(parsed, dict) and isinstance(parsed.get('nodes'), list) else (
+            parsed if isinstance(parsed, list) else (
+                [{'alias': k, **v} for k, v in parsed.items() if isinstance(v, dict)] if isinstance(parsed, dict) else []
+            )
+        )
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            alias = str(item.get('alias') or '').strip().lower()
+            if alias != node:
+                continue
+            base_url = str(item.get('base_url') or '').strip().rstrip('/')
+            parts = urlsplit(base_url)
+            if parts.scheme not in {'http', 'https'} or not parts.hostname or parts.username is not None:
+                continue
+            token = None
+            token_file = item.get('token_file')
+            if isinstance(token_file, str) and token_file.strip():
+                tb = _read_0600_bytes(Path(token_file.strip()).expanduser(), 1025)
+                if tb:
+                    try:
+                        token = tb.decode('ascii').strip()
+                    except UnicodeError:
+                        token = None
+            elif isinstance(item.get('token'), str):
+                token = item['token'].strip()
+            if token and len(token) <= 1024 and all(33 <= ord(c) <= 126 for c in token):
+                return {
+                    'scheme': parts.scheme, 'host': parts.hostname,
+                    'port': parts.port or (443 if parts.scheme == 'https' else 80),
+                    'base_path': parts.path.rstrip('/'), 'token': token,
+                }
+    return None
+
+
+def read_direct_node(node, session_id, directories, *, final_only, tail, resolve_alias):
+    target = _load_direct_node(directories, node)
+    if target is None:
+        raise ReadError(f'节点 {node} 离线或未配置（peer_offline）')
     params = {'include_meta': 1}
     if final_only:
         params['final_only'] = 1
@@ -101,7 +220,49 @@ def read_online(session_id, directories, port, *, final_only, tail, resolve_alia
         params['tail'] = tail
     if resolve_alias:
         params['resolve_alias'] = 1
-    path = f'/api/sessions/{session_id}/messages?{urlencode(params)}'
+    path = f"{target['base_path']}/api/sessions/{session_id}/messages?{urlencode(params)}"
+    headers = {'X-Board-Token': target['token']}
+    try:
+        if target['scheme'] == 'https':
+            conn = http.client.HTTPSConnection(target['host'], target['port'], timeout=15, context=ssl.create_default_context())
+        else:
+            conn = http.client.HTTPConnection(target['host'], target['port'], timeout=15)
+        with closing(conn):
+            conn.request('GET', path, headers=headers)
+            with closing(conn.getresponse()) as response:
+                status, body = response.status, response.read()
+    except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+        raise ReadError(f'节点 {node} 不可达（peer_offline）：{exc}') from exc
+    if status == 404:
+        raise ReadError(f'节点 {node} 中找不到会话 {session_id}（HTTP 404）')
+    if status != 200:
+        raise ReadError(f'节点 {node} 消息接口返回 HTTP {status}')
+    try:
+        data = json.loads(body)
+    except (ValueError, UnicodeError) as exc:
+        raise ReadError(f'节点 {node} 返回了无效的 JSON') from exc
+    if not isinstance(data, dict) or not isinstance(data.get('messages'), list):
+        raise ReadError(f'节点 {node} 返回了无效的记录')
+    data['node'] = node
+    data['namespaced_session_id'] = f'{node}:{session_id}'
+    if isinstance(data.get('session_meta'), dict):
+        data['session_meta']['node'] = node
+        data['session_meta']['namespaced_session_id'] = f'{node}:{session_id}'
+    return dict(data, source='direct_node')
+
+
+def read_online(session_id, directories, port, *, final_only, tail, resolve_alias, node=None):
+    params = {'include_meta': 1}
+    if final_only:
+        params['final_only'] = 1
+    if tail is not None:
+        params['tail'] = tail
+    if resolve_alias:
+        params['resolve_alias'] = 1
+    if node:
+        path = f'/api/nodes/{node}/sessions/{session_id}/messages?{urlencode(params)}'
+    else:
+        path = f'/api/sessions/{session_id}/messages?{urlencode(params)}'
 
     rejected = None
     try:
@@ -122,6 +283,11 @@ def read_online(session_id, directories, port, *, final_only, tail, resolve_alia
                 continue
             if status == 404:
                 raise ReadError(f'Tower 中找不到会话 {session_id}（HTTP 404）')
+            if status == 503:
+                err_info = json_object(body)
+                code = err_info.get('error_code') or 'peer_offline'
+                reason = err_info.get('reason') or '目标节点离线或不可达'
+                raise ReadError(f'节点 {node or "remote"} 不可用（{code}）：{reason}')
             if status != 200:
                 raise ReadError(f'Tower 消息接口返回 HTTP {status}')
             try:
@@ -178,6 +344,7 @@ def read_snapshot(path, query):
 
 
 def observed_metadata(directory, session_id):
+    meta = {}
     db_path = directory / 'board-state.sqlite3'
     if db_path.is_file():
         try:
@@ -185,10 +352,21 @@ def observed_metadata(directory, session_id):
                 'SELECT metadata_json FROM observed_sessions WHERE session_id=?', (session_id,),
             ).fetchone())
             if row:
-                return json_object(row['metadata_json'])
+                meta = json_object(row['metadata_json'])
         except sqlite3.Error:
             pass
-    return {}
+    topics_path = directory / 'session-topics.json'
+    if not topics_path.is_symlink() and topics_path.is_file():
+        try:
+            topics = json_object(topics_path.read_text(encoding='utf-8'))
+            entry = topics.get(session_id)
+            if isinstance(entry, dict):
+                for key in ('group_id', 'group_name', 'topic_key', 'topic_title', 'source_kind', 'summary_one_liner'):
+                    if isinstance(entry.get(key), str) and entry[key]:
+                        meta[key] = entry[key]
+        except OSError:
+            pass
+    return meta
 
 
 def legacy_response(session_id, directory, data, *, final_only):
@@ -254,7 +432,13 @@ def ledger_message(row, meta):
         return meta['single_model_message']
     kind = row['entry_kind']
     message = {'role': 'user', 'text': row['text'], 'timestamp': row['created_at']}
-    if kind not in {'user', 'user_confirmation'}:
+    if kind == 'system_trigger':
+        message.update(role='event', kind=kind, phase='event')
+        if meta.get('request_id'):
+            message['request_id'] = meta['request_id']
+        if isinstance(meta.get('trigger'), dict):
+            message['trigger'] = meta['trigger']
+    elif kind not in {'user', 'user_confirmation'}:
         message.update(role='assistant', phase='final_answer')
     if kind != 'user' or meta:
         message['team_meta'] = {**meta, 'kind': meta.get('kind') if kind == 'system' and meta.get('kind') else kind,
@@ -339,7 +523,9 @@ def message_label(message):
 def print_text(data, max_chars):
     meta = data['session_meta']
     messages, start, total = data['messages'], data['start'], data['total']
-    print(f"Tower 会话 {meta['session_id']}")
+    node = data.get('node') or meta.get('node')
+    display_id = f"{node}:{meta['session_id']}" if node else meta['session_id']
+    print(f"Tower 会话 {display_id}")
     print(f"标题 {meta.get('title') or '—'}")
     mode = MODE_LABELS.get(meta.get('team_mode'), '未知')
     if meta.get('team_has_history') and not meta.get('team_enabled'):
@@ -392,8 +578,8 @@ def limit_json_text(messages, max_chars):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='按 Tower 会话 ID 读取本机记录')
-    parser.add_argument('session_id', type=UUID, metavar='SESSION_ID')
+    parser = argparse.ArgumentParser(description='按 Tower 会话 ID 或 <node>:<session_id> 读取记录')
+    parser.add_argument('session_id', type=parse_session_target, metavar='SESSION_ID')
     parser.add_argument('--tail', type=lambda x: integer_at_least(x, 1))
     parser.add_argument('--all', action='store_true')
     parser.add_argument('--since', type=lambda x: integer_at_least(x, 0), default=0,
@@ -416,16 +602,19 @@ def main(argv=None):
     if not 1 <= port <= 65535:
         parser.error('端口必须在 1–65535 之间')
 
-    sid = str(args.session_id)
+    node, sid = args.session_id
     directories = data_directories(args.data_dir)
     tail = None
     if not args.all:
         tail = args.tail if args.tail is not None else (30 if args.since == 0 else None)
     final_only = not args.include_steps
     try:
-        data = read_online(sid, directories, port, final_only=final_only, tail=tail, resolve_alias=not args.no_alias)
+        data = read_online(sid, directories, port, final_only=final_only, tail=tail, resolve_alias=not args.no_alias, node=node)
         if data is None:
-            data = read_offline(sid, directories, final_only=final_only)
+            if node:
+                data = read_direct_node(node, sid, directories, final_only=final_only, tail=tail, resolve_alias=not args.no_alias)
+            else:
+                data = read_offline(sid, directories, final_only=final_only)
     except ReadError as exc:
         print(exc, file=sys.stderr)
         return 1

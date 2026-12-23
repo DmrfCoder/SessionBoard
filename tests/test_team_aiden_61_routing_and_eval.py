@@ -148,15 +148,28 @@ class PlanADynamicRoutingTests(_IsolatedAidenTestCase):
                 's2': {'verdict': 'REVISE'},
             }))
 
-            # 2-1:code NEVER routed to Aiden 6.1 (stays gpt-6.2-sol, effort=high)
+            # 2-1:code NEVER routed to Aiden 6.1 (stays gpt-6.2-sol, default effort=medium)
             routed_21 = team_orchestrator._route_dynamic_delegation(
                 (roles['2-1'], '实现后端调度模块', False, None, False, None, {}, {'action_mode': 'code'}),
                 '3-1', '2-2', team_cfg=cfg, is_revision=False,
             )
             self.assertEqual(routed_21['id'], '2-1')
             self.assertEqual(routed_21['model'], 'gpt-6.2-sol')
-            self.assertEqual(routed_21['effort'], 'high')
+            self.assertEqual(routed_21['effort'], 'medium')
             self.assertNotIn('aiden_route_tier', routed_21)
+
+            # 2-1:code with explicit effort_reason or rework stays on gpt-6.2-sol at effort=high
+            routed_21_high = team_orchestrator._route_dynamic_delegation(
+                (roles['2-1'], '实现并发状态机核心模块', False, 'high', False, None, {}, {
+                    'action_mode': 'code', 'effort_reason': '核心并发状态机防死锁',
+                }),
+                '3-1', '2-2', team_cfg=cfg, is_revision=False,
+            )
+            self.assertEqual(routed_21_high['id'], '2-1')
+            self.assertEqual(routed_21_high['model'], 'gpt-6.2-sol')
+            self.assertEqual(routed_21_high['effort'], 'high')
+            self.assertNotIn('effort_clamped_from', routed_21_high)
+            self.assertNotIn('aiden_route_tier', routed_21_high)
 
             # User-customized model on 1-2 is NEVER overridden
             custom_role = dict(roles['1-2'], model='gpt-6.2-mini')

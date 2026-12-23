@@ -651,6 +651,24 @@ def _parse_desktop_question_answer(record, pending_questions):
     return '\n\n'.join(chunks) if chunks else None
 
 
+def _system_error_texts(record):
+    for field in ('error', 'content'):
+        value = record.get(field)
+        if isinstance(value, str) and value.strip():
+            yield ' '.join(value.strip().split())
+
+
+def _is_stream_interrupted_continue(record):
+    return (
+        record.get('type') == 'ERROR_MESSAGE'
+        and record.get('source') == 'SYSTEM'
+        and any(
+            'stream was interrupted' in text and 'please continue' in text
+            for text in (value.casefold() for value in _system_error_texts(record))
+        )
+    )
+
+
 def parse_line(record, pending_questions=None):
     """Map one Antigravity transcript JSONL step to a board message dict, or None."""
     if not isinstance(record, dict):
@@ -739,9 +757,9 @@ def parse_line(record, pending_questions=None):
                     'board': False, 'tool_only': False}
         return None
     if step_type == 'ERROR_MESSAGE' and source == 'SYSTEM':
-        err = record.get('error')
-        if isinstance(err, str) and err.strip():
-            compact = ' '.join(err.strip().split())[:280]
+        err = next(_system_error_texts(record), '')
+        if err:
+            compact = err[:280]
             return {'role': 'assistant', 'text': f'系统重试/异常：{compact}', 'timestamp': timestamp,
                     'images': [], 'board': False, 'tool_only': True}
     return None
@@ -749,6 +767,15 @@ def parse_line(record, pending_questions=None):
 
 def _mark_prev_assistant_turn_end(messages, state):
     """Mark the most recent non-tool-only assistant item before a background wakeup."""
+    _mark_prev_assistant(messages, state, 'turn_end')
+
+
+def _mark_prev_assistant_stream_continued(messages, state):
+    """Keep the preceding reply segment when the host asks the model to resume it."""
+    _mark_prev_assistant(messages, state, 'stream_continued')
+
+
+def _mark_prev_assistant(messages, state, flag):
     prev_items = state.get('items') if isinstance(state, dict) and isinstance(state.get('items'), list) else ()
     for bucket in (messages, prev_items):
         for prev in reversed(bucket):
@@ -756,7 +783,7 @@ def _mark_prev_assistant_turn_end(messages, state):
             if role == 'user':
                 return
             if role == 'assistant' and not prev.get('tool_only'):
-                prev['turn_end'] = True
+                prev[flag] = True
                 return
 
 
@@ -785,6 +812,9 @@ def read_messages(path, offset=0, state=None, *, include_compactions=False):
         if (not reset_state and isinstance(state, dict))
         else False
     )
+    previous_step_can_continue = (
+        bool(state.get('previous_step_can_continue')) if not reset_state and isinstance(state, dict) else False
+    )
     in_scheduled_turn = bool(state.get('in_scheduled_turn')) if not reset_state and isinstance(state, dict) else False
     pending_calls = (
         list(state['pending_calls'])
@@ -810,6 +840,7 @@ def read_messages(path, offset=0, state=None, *, include_compactions=False):
             short_timer_ids = set()
             last_step_ts = 0.0
             last_reply_tool_less = False
+            previous_step_can_continue = False
             in_scheduled_turn = False
             pending_calls = []
             generic_idx = 0
@@ -843,6 +874,14 @@ def read_messages(path, offset=0, state=None, *, include_compactions=False):
         item = parse_line(record, pending_questions=pending_questions)
         if isinstance(record, dict):
             step_type = record.get('type')
+            if last_reply_tool_less and previous_step_can_continue and _is_stream_interrupted_continue(record):
+                _mark_prev_assistant_stream_continued(messages, state)
+                last_reply_tool_less = False
+            if step_type in _MEANINGFUL_STEP_TYPES:
+                previous_step_can_continue = (
+                    step_type == 'PLANNER_RESPONSE' and record.get('source') == 'MODEL'
+                    and not record.get('tool_calls') and item is not None and not item.get('tool_only')
+                )
             if step_type == 'SYSTEM_MESSAGE' and item is None:
                 scheduled_wakeup = (
                     _is_scheduled_turn_wakeup(record, daemon_task_ids, short_timer_ids, last_step_ts, last_reply_tool_less)
@@ -937,6 +976,7 @@ def read_messages(path, offset=0, state=None, *, include_compactions=False):
         state['short_timer_ids'] = short_timer_ids
         state['last_step_ts'] = last_step_ts
         state['last_reply_tool_less'] = last_reply_tool_less
+        state['previous_step_can_continue'] = previous_step_can_continue
         state['in_scheduled_turn'] = in_scheduled_turn
         state['pending_calls'] = pending_calls
         state['generic_idx'] = generic_idx
@@ -951,7 +991,7 @@ def with_phases(messages, open_turn=False):
 
     Tool-only steps stay in commentary (collapsible process log). Formal replies
     calling `ask_question`, preceding a tool-only `ask_question`, promising a
-    question card, ending a turn before a background wakeup, before the next user
+    question card, resuming after a stream interruption, ending a turn before a background wakeup, before the next user
     message, or at turn completion are marked `final_answer`.
     """
     result = []
@@ -960,6 +1000,7 @@ def with_phases(messages, open_turn=False):
         tool_only = bool(item.pop('tool_only', False))
         asks_question = bool(item.pop('asks_question', False))
         turn_end = bool(item.pop('turn_end', False))
+        stream_continued = bool(item.pop('stream_continued', False))
         if item['role'] == 'assistant':
             if tool_only:
                 item['phase'] = 'commentary'
@@ -980,6 +1021,7 @@ def with_phases(messages, open_turn=False):
                     asks_question
                     or followed_by_tool_ask
                     or turn_end
+                    or stream_continued
                     or later_real == 'user'
                     or (later_real is None and (not open_turn or promised_uncalled_question_card(item.get('text') or '')))
                 )
@@ -4212,35 +4254,54 @@ def active_turn_is_board_driven(path):
     return False
 
 
+def _completed_planner_text(record, *, allow_missing_source=False):
+    if record.get('type') != 'PLANNER_RESPONSE' or record.get('tool_calls'):
+        return None
+    source = record.get('source')
+    if source != 'MODEL' and not (source is None and allow_missing_source):
+        return None
+    if record.get('status') not in (None, 'DONE'):
+        return None
+    content = record.get('content')
+    return content if isinstance(content, str) and content.strip() else None
+
+
 def latest_final_answer_step(path):
-    """Return the latest tool-less planner reply if it is the last meaningful step."""
+    """Return the last meaningful reply, including any preceding interrupted segments."""
     chosen = preferred_transcript(path)
     if chosen is None:
         return None
-    last_record = None
+    answer = None
     for window in (64 * 1024, 512 * 1024, 4 * 1024 * 1024):
         records, offset, _size = _read_tail_records(chosen, tail_bytes=window)
-        for record in reversed(records):
-            if record.get('type') in _MEANINGFUL_STEP_TYPES:
-                last_record = record
+        meaningful = (record for record in reversed(records) if record.get('type') in _MEANINGFUL_STEP_TYPES)
+        last_record = next(meaningful, None)
+        if last_record is None:
+            if offset == 0:
                 break
-        if last_record is not None or offset == 0:
+            continue
+        content = _completed_planner_text(last_record, allow_missing_source=True)
+        if content is None:
+            return None
+        step_idx = last_record.get('step_index')
+        if not isinstance(step_idx, int) or isinstance(step_idx, bool):
+            step_idx = 0
+        parts = [content]
+        previous = next(meaningful, None)
+        while previous is not None and _is_stream_interrupted_continue(previous):
+            previous = next(meaningful, None)
+            if previous is None:
+                break
+            content = _completed_planner_text(previous)
+            if content is None:
+                break
+            parts.append(content)
+            previous = next(meaningful, None)
+        answer = (step_idx, '\n\n'.join(reversed(parts)))
+        # A window may end at the retry event or before reaching it.
+        if previous is not None or offset == 0:
             break
-    if not isinstance(last_record, dict):
-        return None
-    if (last_record.get('type') != 'PLANNER_RESPONSE'
-            or last_record.get('source') not in {'MODEL', None}
-            or last_record.get('status') == 'ERROR'):
-        return None
-    if last_record.get('tool_calls'):
-        return None
-    content = last_record.get('content')
-    if not isinstance(content, str) or not content.strip():
-        return None
-    step_idx = last_record.get('step_index')
-    if not isinstance(step_idx, int) or isinstance(step_idx, bool):
-        step_idx = 0
-    return (step_idx, content)
+    return answer
 
 
 

@@ -46,7 +46,8 @@ CAPABILITY_DEFAULTS = {FOLDER_BROWSE: True, GLOBAL_SETTINGS: False}
 
 KIB = 1024
 MIB = 1024 * KIB
-UI_PREFERENCES_MAX_BODY = 16 * KIB
+# Allow a full quick-links list even with non-ASCII URLs encoded as JSON surrogate pairs.
+UI_PREFERENCES_MAX_BODY = 384 * KIB
 
 
 def _absolute_path(value):
@@ -145,6 +146,24 @@ class Route:
 S = '/api/sessions/' + UUID
 
 ROUTES = (
+    # Capability Sync reads and writes are for paired owner devices only, never share guests.
+    Route('GET', '/api/capability-sync/status'),
+    Route('GET', '/api/capability-sync/devices'),
+    Route('GET', '/api/capability-sync/assets'),
+    Route('GET', '/api/capability-sync/history', params=[
+        Param('scope', 'company|personal'), Param('limit', '[1-9][0-9]?|100')]),
+    Route('PUT', '/api/capability-sync/config', body=JSON, max_body=64 * KIB),
+    Route('POST', '/api/capability-sync/repos/probe', body=JSON, max_body=64 * KIB),
+    Route('POST', '/api/capability-sync/inventory/scan', body=JSON, max_body=64 * KIB),
+    Route('POST', '/api/capability-sync/initialize', body=JSON, max_body=512 * KIB),
+    Route('POST', '/api/capability-sync/sync', body=JSON, max_body=64 * KIB),
+    Route('POST', '/api/capability-sync/dedup', body=JSON, max_body=64 * KIB),
+    Route('POST', '/api/capability-sync/skills/create', body=JSON, max_body=512 * KIB),
+    Route('POST', '/api/capability-sync/quarantine/resolve', body=JSON, max_body=64 * KIB),
+    Route('POST', '/api/capability-sync/conflicts/resolve', body=JSON, max_body=64 * KIB),
+    Route('POST', '/api/capability-sync/cli/align', body=JSON, max_body=64 * KIB),
+    Route('POST', '/api/capability-sync/rollback', body=JSON, max_body=64 * KIB),
+    Route('POST', '/api/capability-sync/uninstall', body=JSON, max_body=64 * KIB),
     # Native schedules: owner devices only; deliberately absent from share_routes_for.
     Route('GET', '/api/schedules', params=[Param('session_id', UUID),
           Param('status', 'active|paused|paused_error|completed'),
@@ -159,11 +178,19 @@ ROUTES = (
     Route('POST', '/api/schedules/' + SCHED_ID + '/delete', body=JSON, max_body=4 * KIB),
     Route('POST', '/api/schedules/' + SCHED_ID + '/pause', body=JSON, max_body=4 * KIB),
     Route('POST', '/api/schedules/' + SCHED_ID + '/resume', body=JSON, max_body=4 * KIB),
+    Route('POST', '/api/schedules/' + SCHED_ID + '/extend', body=JSON, max_body=4 * KIB),
     Route('POST', '/api/schedules/' + SCHED_ID + '/run-now', body=JSON, max_body=4 * KIB),
     Route('POST', '/api/schedules/runs/' + SRUN_ID + '/cancel', body=JSON, max_body=4 * KIB),
     # ---- GET ----
     Route('GET', '/api/summary', note='轻量状态摘要'),
-    Route('GET', '/api/sessions', params=[Param('detail', 'full|slim')], note='会话列表'),
+    Route('GET', '/api/sessions', params=[
+        Param('detail', 'full|slim'),
+        Param('group_id', r'[^\s\x00-\x1f\x7f]{1,128}'),
+        Param('source_kind', 'manual|feishu_group|feishu_dm'),
+        Param('topic_limit', NUMBER),
+        Param('include_archived', '0|1|true|false'),
+        Param('since_rev', r'[A-Za-z0-9._-]{1,64}'),
+    ], note='会话列表'),
     Route('GET', '/api/sessions/search', params=[
         Param('q', _search_query), Param('limit', NUMBER), Param('include_archived', '0|1|true|false'),
     ], note='按消息关键字搜索会话'),
@@ -199,7 +226,17 @@ ROUTES = (
     Route('GET', S + '/worktree/status'),
     Route('GET', S + '/worktree/diff', params=[Param('file', _worktree_file)]),
     Route('GET', S + '/team', note='单会话完整编队配置与验收详情'),
-    Route('GET', S + '/messages', params=[Param('since', NUMBER), Param('rev', NUMBER), Param('stamp', STAMP_PARAM), Param('pv', NUMBER)]),
+    Route('GET', S + '/goals', note='单会话统一目标账本详情'),
+    Route('GET', S + '/messages', params=[
+        Param('since', NUMBER),
+        Param('rev', NUMBER),
+        Param('stamp', STAMP_PARAM),
+        Param('pv', NUMBER),
+        Param('include_meta', '0|1|true|false'),
+        Param('final_only', '0|1|true|false'),
+        Param('resolve_alias', '0|1|true|false'),
+        Param('tail', NUMBER),
+    ]),
     Route('GET', S + '/archive-binding', note='会话绑定的外部问题档案信息'),
     Route('GET', S + '/images/' + NUMBER + '/' + NUMBER),
     Route('GET', S + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)'),
@@ -251,10 +288,13 @@ ROUTES = (
     Route('POST', S + '/interrupt', body=JSON, max_body=1 * KIB),
     Route('POST', S + '/confirmation/resolve', body=JSON, max_body=1 * KIB),
     Route('POST', S + '/read', body=JSON, max_body=1 * KIB),
+    Route('POST', S + '/viewed', body=JSON, max_body=1 * KIB, note='标记未读会话已点开以消除圆点'),
     Route('POST', S + '/archive', body=JSON, max_body=1 * KIB),
     Route('POST', S + '/pin', body=JSON, max_body=1 * KIB, note='置顶或取消置顶会话'),
     Route('POST', S + '/title', body=JSON, max_body=1 * KIB, note='自定义或恢复会话标题'),
+    Route('POST', S + '/topic', body=JSON, max_body=4 * KIB, note='更新会话群组与话题元数据'),
     Route('POST', S + '/team', body=JSON, max_body=256 * KIB, note='会话开启或调整多 Agent 协同编队'),
+    Route('POST', S + '/goals', body=JSON, max_body=256 * KIB, note='单会话统一目标账本编辑与归档'),
     Route('POST', S + '/uploads', body=IMAGE, max_body=8 * MIB),
     Route('POST', '/api/drafts/' + UUID + '/uploads', body=IMAGE, max_body=8 * MIB),
     # ---- PUT ----
@@ -264,6 +304,7 @@ ROUTES = (
     Route('PUT', '/api/teams/catalog', body=JSON, max_body=256 * KIB, note='保存多 Agent 协同编队与角色模板库'),
     Route('PUT', S + '/confirmation', body=JSON, max_body=1 * KIB),
     Route('PUT', S + '/permission', body=JSON, max_body=1 * KIB, note='会话级权限档位覆盖'),
+    Route('PUT', S + '/topic', body=JSON, max_body=4 * KIB, note='更新会话群组与话题元数据'),
 )
 
 

@@ -87,7 +87,7 @@ class CodexBridgeLimitTests(unittest.TestCase):
         self.bridges = []
         self.addCleanup(self.stop_bridges)
 
-    def new_bridge(self, prompt, *, approval_store=None):
+    def new_bridge(self, prompt, *, approval_store=None, lane='worker'):
         events = []
         running = threading.Event()
         question = threading.Event()
@@ -102,6 +102,7 @@ class CodexBridgeLimitTests(unittest.TestCase):
         bridge = bridge_module.AppServerBridge(
             f'root-{len(self.bridges)}', prompt, changed, self.root / 'companion.log',
             approval_store=approval_store, permission_tier=bridge_module.apolicy.ASK,
+            lane=lane,
         )
         bridge.test_events = events
         bridge.test_running = running
@@ -323,6 +324,81 @@ class CodexBridgeLimitTests(unittest.TestCase):
 
         holder.interrupt()
         self.assert_finished(held)
+
+    def test_priority_lane_bypasses_saturated_worker_slots(self):
+        with patch.dict(os.environ, {'TOWER_MAX_CODEX_BRIDGES': '3', 'TOWER_MAX_CONCURRENT_WORKERS': '5'}):
+            # limit_total=3 -> limit_worker=2 + 1 reserved priority slot
+            w1 = self.new_bridge('hold', lane='worker')
+            w2 = self.new_bridge('hold', lane='worker')
+            t1, t2 = self.start(w1), self.start(w2)
+            self.assertTrue(w1.test_running.wait(timeout=2))
+            self.assertTrue(w2.test_running.wait(timeout=2))
+
+            # 3rd worker queues behind the 2 active workers
+            w3 = self.new_bridge('done', lane='worker')
+            t3 = self.start(w3)
+            self.wait_for_queue(1)
+
+            # Priority lane immediately acquires the reserved 3rd slot and finishes
+            prio = self.new_bridge('done', lane='priority')
+            tp = self.start(prio)
+            self.assert_finished(tp)
+            self.assertEqual(prio.test_events[-1]['status'], 'completed')
+
+            # Queued 3rd worker is still waiting until a worker slot frees
+            self.assertIsNone(w3.process)
+            w1.interrupt()
+            w2.interrupt()
+            self.assert_finished(t1)
+            self.assert_finished(t2)
+            self.assert_finished(t3)
+            self.assertEqual(w3.test_events[-1]['status'], 'completed')
+
+    def test_bridge_strips_companion_pipe_env_and_reaps_process_group_orphans(self):
+        env_probe = self.root / 'env-probe.json'
+        orphan_pid_file = self.root / 'orphan.pid'
+        fake_orphan_codex = self.root / 'fake-codex-pg'
+        fake_orphan_codex.write_text(
+            f'#!{sys.executable}\n'
+            'import json, os, subprocess, sys\n'
+            f'open({str(env_probe)!r}, "w").write(json.dumps({{"pipe": os.environ.get("CODEX_APP_TOOLS_PIPE_PATH"), "pgid": os.getpgrp(), "pid": os.getpid()}}))\n'
+            'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
+            f'open({str(orphan_pid_file)!r}, "w").write(str(child.pid))\n'
+            'def emit(m): print(json.dumps(m), flush=True)\n'
+            'for raw in sys.stdin:\n'
+            '    msg = json.loads(raw)\n'
+            '    m, rpc = msg.get("method"), msg.get("id")\n'
+            '    if m == "initialize": emit({"id": rpc, "result": {}})\n'
+            '    elif m == "thread/resume": emit({"id": rpc, "result": {"thread": {"id": msg["params"]["threadId"]}}})\n'
+            '    elif m == "turn/start":\n'
+            '        emit({"id": rpc, "result": {"turn": {"id": "turn"}}})\n'
+            '        emit({"method": "turn/completed", "params": {"threadId": msg["params"]["threadId"], "turn": {"id": "turn", "status": "completed"}}})\n'
+            '        sys.exit(0)\n',
+            encoding='utf-8',
+        )
+        fake_orphan_codex.chmod(0o755)
+        with patch.object(bridge_module, 'resolve_codex_cli', return_value=str(fake_orphan_codex)), \
+             patch.dict(os.environ, {'CODEX_APP_TOOLS_PIPE_PATH': '/tmp/should-not-leak.sock'}):
+            b = self.new_bridge('done')
+            t = self.start(b)
+            self.assert_finished(t)
+        self.assertEqual(b.test_events[-1]['status'], 'completed')
+        probe = json.loads(env_probe.read_text(encoding='utf-8'))
+        self.assertIsNone(probe['pipe'])
+        self.assertEqual(probe['pgid'], probe['pid'])
+        self.assertNotEqual(probe['pgid'], os.getpgrp())
+        orphan_pid = int(orphan_pid_file.read_text(encoding='utf-8').strip())
+        # Verify the spawned grandchild in the bridge process group was reaped
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(orphan_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        self.assertFalse(alive, f'orphan pid {orphan_pid} survived process group cleanup')
 
 
 class ColdLedgerArchiveTests(unittest.TestCase):

@@ -34,6 +34,41 @@ function formatFileUri(uri){
   return p+(m[2]?':'+m[2]+(m[3]?'-'+m[3]:''):'')
 }
 
+let remoteLazyImageObserver=null;
+const remoteLazyImageCallbacks=typeof WeakMap==='function'?new WeakMap():null;
+
+function isRemoteImageTransport(){
+  return typeof Tatai!=='undefined'&&(Tatai.net?.transport?.name==='relay'||Boolean(Tatai.net?.isRelay)||Boolean(Tatai.computers?.isActiveRemote?.()))
+}
+
+function observeRemoteLazyImage(img,trigger){
+  if(!img||typeof trigger!=='function'||!remoteLazyImageCallbacks||typeof globalThis.IntersectionObserver!=='function'){
+    trigger();
+    return false
+  }
+  if(!remoteLazyImageObserver){
+    remoteLazyImageObserver=new globalThis.IntersectionObserver(entries=>{
+      for(const entry of entries){
+        if(!entry.isIntersecting&&entry.intersectionRatio<=0)continue;
+        const target=entry.target;
+        const cb=remoteLazyImageCallbacks.get(target);
+        remoteLazyImageCallbacks.delete(target);
+        try{remoteLazyImageObserver.unobserve(target)}catch{}
+        if(cb)cb()
+      }
+    },{rootMargin:'400px 0px'});
+  }
+  remoteLazyImageCallbacks.set(img,trigger);
+  try{
+    remoteLazyImageObserver.observe(img);
+    return true
+  }catch{
+    remoteLazyImageCallbacks.delete(img);
+    trigger();
+    return false
+  }
+}
+
 function attachManagedImage(img,container,rawPath,opts={}){
   if(!img||!rawPath)return null;
   let syncDone=false,settled=false,slot=container||null;
@@ -115,15 +150,36 @@ function attachManagedImage(img,container,rawPath,opts={}){
     }
     if(img.complete&&img.naturalWidth>0)finishLoad()
   };
-  const req=Tatai.net.image(rawPath,applyUrl);
-  syncDone=true;
-  if(opts.lazy!==false&&!/^(?:blob|data):/i.test(img.getAttribute?.('src')||img.src||''))img.loading='lazy';
-  if(!settled&&!instantCached){
-    if(img.complete&&img.naturalWidth>0)finishLoad();
-    else if(!syncLocalUrl)setLoading(true)
-  }
-  if(req&&typeof req.then==='function'){
-    req.then(url=>{if(!url)finishError()}).catch(()=>{finishError()})
+  const startImageFetch=()=>{
+    if(settled)return null;
+    const req=Tatai.net.image(rawPath,applyUrl);
+    if(req&&typeof req.then==='function'){
+      req.then(url=>{if(!url)finishError()}).catch(()=>{finishError()})
+    }
+    return req
+  };
+  const cachedSync=typeof Tatai!=='undefined'&&typeof Tatai.net?.peekImage==='function'?Tatai.net.peekImage(rawPath):null;
+  const deferRemoteLazy=!cachedSync&&opts.lazy!==false&&isRemoteImageTransport()&&typeof globalThis.IntersectionObserver==='function';
+  let req=null;
+  if(deferRemoteLazy){
+    setLoading(true);
+    req=new Promise(resolve=>{
+      observeRemoteLazyImage(img,()=>{
+        if(settled){resolve(null);return}
+        const started=startImageFetch();
+        if(started&&typeof started.then==='function')started.then(resolve,()=>resolve(null));
+        else resolve(started)
+      })
+    });
+    syncDone=true;
+  }else{
+    req=startImageFetch();
+    syncDone=true;
+    if(opts.lazy!==false&&!/^(?:blob|data):/i.test(img.getAttribute?.('src')||img.src||''))img.loading='lazy';
+    if(!settled&&!instantCached){
+      if(img.complete&&img.naturalWidth>0)finishLoad();
+      else if(!syncLocalUrl)setLoading(true)
+    }
   }
   return req
 }

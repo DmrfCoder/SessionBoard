@@ -553,7 +553,7 @@ export class RelayClient {
 
   // PONG and any other valid encrypted record prove the computer is reachable end to end.
   // Relay-level WebSocket traffic does not count.
-  probe({timeoutMs = 2500} = {}) {
+  probe({timeoutMs = 4000} = {}) {
     if (this.phase !== 'session' || !this.#session?.isOpen) return Promise.resolve(false);
     if (this.#clock() - this.#lastPeerFrameAt < RECENT_PEER_FRAME_SECONDS) return Promise.resolve(true);
     if (this.#probe) return this.#probe.promise;

@@ -19,10 +19,11 @@ import followup_outbox
 import observed_sessions
 import session_hosts
 
-from tatai.core import hook_bridge, hook_protocol
+from tatai.core import hook_bridge, hook_protocol, schedule_store
 from tatai import paths
 from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
 from tatai.core.dispatch import dispatch_ready_cli_followups, resolve_board_session, wake_worktree_waiters
+from tatai.web.handlers import worktree
 from tatai.web.handlers.worktree import (
     check_worktree_deploy_guard, main_readonly_prompt, observe_main_deploy_hook, worktree_deploy_prompt,
 )
@@ -31,7 +32,7 @@ from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, p
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.runner_identity import validate_hook_runner_claims
-from tatai.core.prompts import with_reply_style, append_referenced_sessions_prompt, clean_automatic_title, editable_prompt, image_prompt
+from tatai.core.prompts import with_reply_style, with_visual_guidance, append_referenced_sessions_prompt, clean_automatic_title, editable_prompt, image_prompt
 from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
 from tatai.core.uploads import adopt_draft_images, claude_can_read_upload, draft_images
 from tatai.core.workspace import chat_folder
@@ -39,7 +40,18 @@ from tatai.hosts.claude.hooks import claude_stop_output, claude_unanswered_outpu
 from tatai.hosts.claude.state import claude_prefs, claude_stops, claude_waits
 from tatai.hosts.origins import apply_session_origin, read_claude_first_entrypoint
 import tatai.paths  # for functions whose own local variable is called `paths`
+from tatai.web.handlers.sessions import extract_launch_topic_patch, set_session_topic
 from tatai.web.limits import MAX_PROMPT_CHARS
+
+
+def _remember_background_turn(current, fstate):
+    kind = fstate.get('system_trigger_kind') or current.get('_active_background_turn_kind')
+    if kind not in worktree.BACKGROUND_SILENT_HANDOFF_TRIGGERS:
+        request_id = fstate.get('client_request_id') or ''
+        kind = 'post_deploy_continue' if request_id.startswith('worktree_post_deploy_') else 'schedule'
+    current.update(last_turn_trigger_kind=kind, _active_background_turn_kind=kind)
+    current.setdefault('_bg_prev_activity_at', current.get('last_activity_at'))
+    current.setdefault('_bg_prev_app_unread', current.get('app_unread'))
 
 
 def _notify_claude_events(board):
@@ -177,6 +189,11 @@ class ClaudeHandlers:
         respond = launch.respond if launch else self.send_json
         prompt = payload.get('prompt')
         try:
+            topic_patch = extract_launch_topic_patch(payload)
+        except ValueError as exc:
+            respond(400, {'error': str(exc)[:200]})
+            return
+        try:
             images = launch.images(payload) if launch else draft_images(payload.get('draftId'), payload.get('image_ids'))
         except ValueError:
             respond(400, {'error': '图片已失效，请重新添加后再发送'})
@@ -240,8 +257,9 @@ class ClaudeHandlers:
             context_block, _ = build_referenced_sessions_context(self.server, resolved_refs)
             question = append_referenced_sessions_prompt(image_prompt(prompt, paths, tool='Read'), context_block)
             if question:
+                question = with_visual_guidance(question, host='claude', model=model)
                 question = with_reply_style(question)
-            full_prompt = worktree_deploy_prompt(question, launch.record if launch else None)
+            full_prompt = worktree_deploy_prompt(question, launch.record if launch else None, board=self.server)
             readonly = bool(launch and launch.main_readonly)
             if readonly:
                 full_prompt = main_readonly_prompt(full_prompt)
@@ -340,6 +358,8 @@ class ClaudeHandlers:
                     'bridge': runner,
                 }
                 persist_observed(self.server)
+            if topic_patch:
+                set_session_topic(self.server, session_id, topic_patch, require_existing=False)
             _notify_board_changed(self.server)
             runner.start()
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
@@ -360,6 +380,8 @@ class ClaudeHandlers:
 
     def handle_claude_stop(self, session_id):
         """Stop an active board CLI runner immediately, or signal a native Desktop App turn via hook."""
+        from tatai.core import cli_restart_resume
+
         try:
             payload = self.read_browser_json(1024)
             if not isinstance(payload, dict):
@@ -389,10 +411,16 @@ class ClaudeHandlers:
             if isinstance(expected, str) and expected and task.get('turn_id') and expected != task['turn_id']:
                 self.send_json(409, {'error': '任务轮次已变化，请刷新看板后重试'})
                 return
+            if cli_restart_resume.stop_pending_cli_restart_resume(self.server, session_id):
+                persist_observed(self.server)
+                _notify_claude_events(self.server)
+                self.send_json(200, {'ok': True, 'status': 'stopped', 'notice': '已取消本轮重启续跑。'})
+                return
             followup = self.server.followups.get(session_id)
             runner = followup.get('bridge') if followup and followup.get('status') in {'starting', 'running'} else None
             stop_req_id = followup.get('client_request_id') if followup else None
             if _is_cli_runner(runner):
+                cli_restart_resume.clear_inflight_cli_turn(self.server, session_id, request_id=stop_req_id)
                 claude_waits(self.server).drop_session(session_id, {'question'})
                 runner.interrupt()
                 if stop_req_id:
@@ -401,6 +429,7 @@ class ClaudeHandlers:
                 return
             orphaned = str(task.get('turn_id') or '').startswith('claude-cli-')
             if force:
+                cli_restart_resume.clear_inflight_cli_turn(self.server, session_id)
                 now = time.time()
                 claude_stops(self.server).pop(session_id, None)
                 claude_waits(self.server).drop_session(session_id, {'permission', 'question', 'standby'})
@@ -540,7 +569,13 @@ class ClaudeHandlers:
     def handle_claude_hook(self):
         try:
             import claude_hook_dispatch
-            event = claude_hook_dispatch.normalize(self.read_plugin_json())
+            raw = self.read_plugin_json()
+            event = claude_hook_dispatch.normalize(raw)
+            if event['hook_event_name'] == 'UserPromptSubmit':
+                for key in ('request_id', 'client_request_id', 'dispatch_request_id', 'input_kind', 'source',
+                            'ephemeral', 'temporary', 'board_async_rewake', 'isolated_background'):
+                    if key in raw:
+                        event[key] = raw[key]
             validate_hook_runner_claims(self.server, 'claude', event)
             if event.get('subagent'):
                 root_sid, is_child = event['session_id'], False
@@ -571,7 +606,7 @@ class ClaudeHandlers:
             policy_block = bool(policy.get('block'))
             pretool_block = event['hook_event_name'] == 'PreToolUse' and bool(policy_block or policy.get('stop_reason'))
             soft_question = pretool_block and not policy.get('enforced') and _claude_hook_questions(event)
-            waiting_non_terminal = self._claude_waiting_non_terminal(event)
+            deploy_suppressed, watch_armed_at = self._claude_completion_context(event)
             with self.server.lock:
                 if pretool_block and not soft_question:
                     output, wait, continuing, standby_until = None, None, False, None
@@ -586,7 +621,7 @@ class ClaudeHandlers:
                     continuing = True
                 post_io = self._record_claude_activity_locked(
                     event, continuing=continuing, standby_until=standby_until,
-                    waiting_non_terminal=waiting_non_terminal,
+                    deploy_suppressed=deploy_suppressed, watch_armed_at=watch_armed_at,
                 )
                 if event.get('board_stopped'):
                     mark_claude_stopped(self.server.sessions.get(root_sid))
@@ -661,24 +696,21 @@ class ClaudeHandlers:
             stops.pop(root_sid, None)
         if name == 'UserPromptSubmit':
             waits.drop_session(root_sid, {'standby', 'rewake', 'question', 'permission'})
+            output = None
             if not cli_runner and not event['injected_prompt']:
+                from board_hook_dispatch import append_goal_ledger_context
+
                 delta = cli_continuations.consume_unsynced_for_app(root_sid)
                 if not delta:
                     from tatai.core import teams
                     delta = teams.consume_worker_delta_for_desktop_hook(root_sid)
                 if delta:
-                    return (
-                        {
-                            'hookSpecificOutput': {
-                                'hookEventName': 'UserPromptSubmit',
-                                'additionalContext': delta['system_message'],
-                            }
-                        },
-                        None,
-                        False,
-                        None,
-                    )
-            return none
+                    output = {'hookSpecificOutput': {
+                        'hookEventName': 'UserPromptSubmit',
+                        'additionalContext': delta['system_message'],
+                    }}
+                output = append_goal_ledger_context(self.server, event, root_sid, output)
+            return output, None, False, None
         if name in {'SessionStart', 'Stop', 'StopFailure', 'SessionEnd'}:
             waits.drop_session(root_sid, {'standby', 'rewake', 'question', 'permission'})
             return none
@@ -761,25 +793,30 @@ class ClaudeHandlers:
 
     def record_claude_activity(self, event, continuing=False, standby_until=None):
         """Drive Claude session observation from official Hook events while keeping child CLI runs merged."""
-        waiting_non_terminal = self._claude_waiting_non_terminal(event, continuing)
+        deploy_suppressed, watch_armed_at = self._claude_completion_context(event, continuing)
         with self.server.lock:
             post_io = self._record_claude_activity_locked(
                 event, continuing=continuing, standby_until=standby_until,
-                waiting_non_terminal=waiting_non_terminal,
+                deploy_suppressed=deploy_suppressed, watch_armed_at=watch_armed_at,
             )
         self._finish_claude_activity_io(post_io)
 
-    def _claude_waiting_non_terminal(self, event, continuing=False):
-        if event.get('hook_event_name') != 'Stop' or continuing:
-            return False
-        from tatai.core import schedule_store
-        from tatai.web.handlers import worktree
+    def _claude_completion_context(self, event, continuing=False):
+        name = event.get('hook_event_name')
+        if name not in {'Stop', 'StopFailure', 'SessionEnd'} or continuing:
+            return False, None
+        sid = event['session_id']
+        watch_armed_at = schedule_store.session_watch_armed_at(sid)
+        if name != 'Stop':
+            return False, watch_armed_at
         try:
-            return schedule_store.session_has_active_watch(event['session_id']) or worktree.handoff_completion_suppressed(self.server, event['session_id'])
+            deploy_suppressed = worktree.handoff_completion_suppressed(self.server, sid)
         except Exception:
-            return False
+            deploy_suppressed = False
+        return deploy_suppressed, watch_armed_at
 
-    def _record_claude_activity_locked(self, event, continuing=False, standby_until=None, waiting_non_terminal=False):
+    def _record_claude_activity_locked(self, event, continuing=False, standby_until=None, *,
+                                       deploy_suppressed=False, watch_armed_at=None):
         """Update in-memory Claude session state under `self.server.lock` and return deferred I/O work."""
         name, sid = event['hook_event_name'], event['session_id']
         root_sid = event.get('root_board_sid') or sid
@@ -788,165 +825,208 @@ class ClaudeHandlers:
         now = time.time()
         if event['subagent']:
             sub_changed = False
-            with self.server.lock:
-                target_sid = root_sid
-                current = self.server.sessions.get(target_sid)
-                if current is None:
-                    mapped = cli_continuations.root_for_child(sid, 'claude')
-                    if mapped:
-                        target_sid = mapped
-                        current = self.server.sessions.get(target_sid)
-                if (current is not None
-                        and current.get('status') == 'running'
-                        and target_sid not in self.server.excluded_sessions):
-                    current['subagent_activity_at'] = max(float(current.get('subagent_activity_at') or 0.0), now)
+            target_sid = root_sid
+            current = self.server.sessions.get(target_sid)
+            if current is None:
+                mapped = cli_continuations.root_for_child(sid, 'claude')
+                if mapped:
+                    target_sid = mapped
+                    current = self.server.sessions.get(target_sid)
+            if (current is not None
+                    and current.get('status') == 'running'
+                    and target_sid not in self.server.excluded_sessions):
+                current['subagent_activity_at'] = max(float(current.get('subagent_activity_at') or 0.0), now)
+                if not worktree.is_background_turn_trigger(
+                    followup=self.server.followups.get(target_sid), task=current,
+                ):
                     current['last_activity_at'] = max(float(current.get('last_activity_at') or 0.0), now)
-                    sub_changed = True
-                    sub_map = getattr(self.server, '_claude_active_subagents', None)
-                    if sub_map is None:
-                        sub_map = self.server._claude_active_subagents = {}
-                    bucket = sub_map.setdefault(target_sid, {})
-                    agent_id = event.get('agent_id')
-                    if name == 'SubagentStop':
-                        if agent_id:
-                            bucket.pop(agent_id, None)
-                    elif name in {'PreToolUse', 'PostToolUse'} and agent_id:
-                        summary = _summarize_claude_tool(event.get('tool_name'), event.get('tool_input'))
-                        prev_entry = bucket.get(agent_id) or {}
-                        agent_name = (
-                            (event.get('agent_type') or '').strip()[:80]
-                            or prev_entry.get('name')
-                            or f'子代理 {agent_id[:6]}'
-                        )
-                        bucket[agent_id] = {
-                            'id': agent_id[:8],
-                            'name': agent_name,
-                            'summary': summary or prev_entry.get('summary') or '',
-                            'updated_at': now,
-                        }
-                    for aid in list(bucket):
-                        if now - float(bucket[aid].get('updated_at') or 0.0) > 600:
-                            bucket.pop(aid, None)
-                    if bucket:
-                        ordered = sorted(
-                            bucket.values(),
-                            key=lambda x: (float(x.get('updated_at') or 0.0), x.get('name') or ''),
-                            reverse=True,
-                        )[:6]
-                        current['active_subagents'] = [dict(x) for x in ordered]
-                    else:
-                        sub_map.pop(target_sid, None)
-                        current.pop('active_subagents', None)
+                sub_changed = True
+                sub_map = getattr(self.server, '_claude_active_subagents', None)
+                if sub_map is None:
+                    sub_map = self.server._claude_active_subagents = {}
+                bucket = sub_map.setdefault(target_sid, {})
+                agent_id = event.get('agent_id')
+                if name == 'SubagentStop':
+                    if agent_id:
+                        bucket.pop(agent_id, None)
+                elif name in {'PreToolUse', 'PostToolUse'} and agent_id:
+                    summary = _summarize_claude_tool(event.get('tool_name'), event.get('tool_input'))
+                    prev_entry = bucket.get(agent_id) or {}
+                    agent_name = (
+                        (event.get('agent_type') or '').strip()[:80]
+                        or prev_entry.get('name')
+                        or f'子代理 {agent_id[:6]}'
+                    )
+                    bucket[agent_id] = {
+                        'id': agent_id[:8],
+                        'name': agent_name,
+                        'summary': summary or prev_entry.get('summary') or '',
+                        'updated_at': now,
+                    }
+                for aid in list(bucket):
+                    if now - float(bucket[aid].get('updated_at') or 0.0) > 600:
+                        bucket.pop(aid, None)
+                if bucket:
+                    ordered = sorted(
+                        bucket.values(),
+                        key=lambda x: (float(x.get('updated_at') or 0.0), x.get('name') or ''),
+                        reverse=True,
+                    )[:6]
+                    current['active_subagents'] = [dict(x) for x in ordered]
+                else:
+                    sub_map.pop(target_sid, None)
+                    current.pop('active_subagents', None)
             return {'notify_subagent': sub_changed} if sub_changed else None
         changed = False
         stats_path = None
         context_stats_path = None
         activity_gen = 0
-        with self.server.lock:
-            if root_sid in self.server.excluded_sessions or sid in self.server.excluded_sessions:
-                return None
-            if event.get('transcript_path'):
-                transcripts = getattr(self.server, 'claude_transcripts', None)
-                if transcripts is None:
-                    transcripts = self.server.claude_transcripts = {}
-                transcripts[sid] = event['transcript_path']
-            target_task = None
-            if is_child:
-                self.server.sessions.pop(sid, None)
-                root_task = self.server.sessions.get(root_sid)
-                if root_task is not None:
+        if root_sid in self.server.excluded_sessions or sid in self.server.excluded_sessions:
+            return None
+        if event.get('transcript_path'):
+            transcripts = getattr(self.server, 'claude_transcripts', None)
+            if transcripts is None:
+                transcripts = self.server.claude_transcripts = {}
+            transcripts[sid] = event['transcript_path']
+        target_task = None
+        if is_child:
+            self.server.sessions.pop(sid, None)
+            root_task = self.server.sessions.get(root_sid)
+            if root_task is not None:
+                if not worktree.is_background_turn_trigger(
+                    followup=self.server.followups.get(root_sid), task=root_task,
+                ):
                     root_task['last_activity_at'] = now
-                    root_task['updated_at'] = now
-                    if name == 'PreToolUse' and event.get('tool_name') == 'AskUserQuestion':
-                        root_task['needs_input'] = True
-                    changed = True
-                    target_task = root_task
-                if name in {'PostToolUse', 'Stop', 'StopFailure', 'SessionEnd'}:
-                    context_stats_path = event.get('transcript_path') or (getattr(self.server, 'claude_transcripts', None) or {}).get(sid)
-            else:
-                current = self.server.sessions.get(sid)
-                fstate = self.server.followups.get(sid) or {}
-                active_cli = cli_runner and _is_cli_runner(fstate.get('bridge')) and fstate.get('status') in {'starting', 'running'}
-                person_prompt = name == 'UserPromptSubmit' and not event['injected_prompt']
-                session_title = clean_automatic_title(event.get('session_title'))
-                if current is None:
-                    if not person_prompt:
-                        return None
-                    prompt = (editable_prompt(event.get('prompt')) or '').strip()
-                    if observed_sessions.is_ignored_background_session(
-                        title=session_title or prompt,
-                        prompt=prompt,
-                    ):
-                        self.server.excluded_sessions.add(sid)
-                        return None
-                    self.server.sessions[sid] = {'session_id': sid, 'created_at': now,
-                                                 'title': prompt.splitlines()[0][:120] if prompt else 'Claude 任务'}
-                    current = self.server.sessions[sid]
-                cwd = event.get('cwd') or current.get('cwd')
-                current.update(provider='claude', native_session_id=event['native_session_id'], observed_by_board=True)
-                tpath_hint = event.get('transcript_path') or (getattr(self.server, 'claude_transcripts', None) or {}).get(sid)
-                if apply_session_origin(current, entrypoint=event.get('entrypoint'), transcript_path=tpath_hint):
-                    changed = True
-                if cwd:
-                    current.update(cwd=cwd, project_name=Path(cwd).name)
-                if session_title:
-                    current['title'] = session_title
-                if active_cli:
+                root_task['updated_at'] = now
+                if name == 'PreToolUse' and event.get('tool_name') == 'AskUserQuestion':
+                    root_task['needs_input'] = True
+                changed = True
+                target_task = root_task
+            if name in {'PostToolUse', 'Stop', 'StopFailure', 'SessionEnd'}:
+                context_stats_path = event.get('transcript_path') or (getattr(self.server, 'claude_transcripts', None) or {}).get(sid)
+        else:
+            current = self.server.sessions.get(sid)
+            fstate = self.server.followups.get(sid) or {}
+            active_cli = cli_runner and _is_cli_runner(fstate.get('bridge')) and fstate.get('status') in {'starting', 'running'}
+            person_prompt = name == 'UserPromptSubmit' and not event['injected_prompt']
+            session_title = clean_automatic_title(event.get('session_title'))
+            if current is None:
+                if not person_prompt:
+                    return None
+                prompt = (editable_prompt(event.get('prompt')) or '').strip()
+                if observed_sessions.is_ignored_background_session(
+                    title=session_title or prompt,
+                    prompt=prompt,
+                ):
+                    self.server.excluded_sessions.add(sid)
+                    return None
+                self.server.sessions[sid] = {'session_id': sid, 'created_at': now,
+                                             'title': prompt.splitlines()[0][:120] if prompt else 'Claude 任务'}
+                current = self.server.sessions[sid]
+            cwd = event.get('cwd') or current.get('cwd')
+            current.update(provider='claude', native_session_id=event['native_session_id'], observed_by_board=True)
+            tpath_hint = event.get('transcript_path') or (getattr(self.server, 'claude_transcripts', None) or {}).get(sid)
+            if apply_session_origin(current, entrypoint=event.get('entrypoint'), transcript_path=tpath_hint):
+                changed = True
+            if cwd:
+                current.update(cwd=cwd, project_name=Path(cwd).name)
+            if session_title:
+                current['title'] = session_title
+            if active_cli:
+                if worktree.is_background_turn_trigger(followup=fstate, task=current):
+                    _remember_background_turn(current, fstate)
+                else:
                     current['last_activity_at'] = now
-                    current['updated_at'] = now
-                    if name == 'PreToolUse' and event.get('tool_name') == 'AskUserQuestion':
-                        current['needs_input'] = True
-                    if name in {'PostToolUse', 'Stop', 'StopFailure', 'SessionEnd'}:
-                        context_stats_path = tpath_hint
-                    changed = True
-                elif name == 'UserPromptSubmit' or (name in {'PreToolUse', 'PostToolUse', 'PermissionRequest'} and current.get('status') == 'running'):
-                    if name == 'UserPromptSubmit':
-                        current['prompt_at'] = now
-                        current.pop('current_turn_tokens', None)
-                        current.pop('current_turn_usage', None)
-                        if not event['injected_prompt'] and fstate.get('status') not in {'starting', 'running', 'waiting_session'}:
-                            _clear_settled_followup(self.server, sid)
-                    if name == 'UserPromptSubmit' and current.get('status') != 'running':
-                        current['turn_started_at'] = now
-                    current.pop('standby_until', None)
-                    current.update(status='running', status_pending=False, needs_input=name == 'PermissionRequest',
-                                   updated_at=now, last_activity_at=now, last_event=name, app_unread=False)
-                    if event.get('prompt_id'):
-                        current['turn_id'] = event['prompt_id']
-                    if name == 'PostToolUse':
-                        context_stats_path = tpath_hint
-                    changed = True
-                elif name == 'Notification' and event.get('notification_type') == 'permission_prompt':
-                    current.update(needs_input=True, last_activity_at=now, last_event=name)
-                    changed = True
-                elif name == 'Stop' and continuing:
-                    current.update(status='running', status_pending=False, updated_at=now,
-                                   last_activity_at=now, last_event=name)
-                    changed = True
-                elif name in {'Stop', 'StopFailure', 'SessionEnd'} and (name != 'SessionEnd' or current.get('status') == 'running'):
-                    started = current.pop('turn_started_at', None)
+                current['updated_at'] = now
+                if name == 'PreToolUse' and event.get('tool_name') == 'AskUserQuestion':
+                    current['needs_input'] = True
+                    current['last_activity_at'] = now
+                if name in {'PostToolUse', 'Stop', 'StopFailure', 'SessionEnd'}:
+                    context_stats_path = tpath_hint
+                changed = True
+            elif name == 'UserPromptSubmit' or (name in {'PreToolUse', 'PostToolUse', 'PermissionRequest'} and current.get('status') == 'running'):
+                if name == 'UserPromptSubmit':
+                    current['prompt_at'] = now
                     current.pop('current_turn_tokens', None)
                     current.pop('current_turn_usage', None)
-                    turn_end = name in {'Stop', 'StopFailure'}
-                    current.pop('standby_until', None)
-                    current.pop('active_subagents', None)
-                    getattr(self.server, '_claude_active_subagents', {}).pop(sid, None)
-                    current.update(status='completed', status_pending=False, needs_input=False, updated_at=now,
-                                   last_activity_at=now, last_event=name, app_unread=turn_end and (name == 'StopFailure' or not waiting_non_terminal))
-                    if event.get('prompt_id') and name == 'Stop':
-                        current['turn_id'] = event['prompt_id']
-                    if name == 'StopFailure':
-                        current['last_error'] = event['error']
-                    elif turn_end:
-                        current.pop('last_error', None)
-                    if isinstance(started, (int, float)) and turn_end:
-                        current['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
-                    stats_path = self.server.claude_transcripts.get(sid) if hasattr(self.server, 'claude_transcripts') else None
-                    changed = True
-                target_task = current
-            if target_task is not None:
-                activity_gen = int(target_task.get('_activity_gen') or 0) + 1
-                target_task['_activity_gen'] = activity_gen
+                    if (not event['injected_prompt'] and fstate.get('status') not in {'starting', 'running', 'waiting_session'}
+                            and _clear_settled_followup(self.server, sid)):
+                        fstate = {}
+                        current.pop('_active_background_turn_kind', None)
+                        current.pop('_bg_prev_activity_at', None)
+                        current.pop('_bg_prev_app_unread', None)
+                if name == 'UserPromptSubmit' and current.get('status') != 'running':
+                    current['turn_started_at'] = now
+                current.pop('standby_until', None)
+                needs_input = name == 'PermissionRequest' or (name == 'PreToolUse' and event.get('tool_name') == 'AskUserQuestion')
+                if worktree.is_background_turn_trigger(followup=fstate, task=current):
+                    _remember_background_turn(current, fstate)
+                    if needs_input:
+                        current['last_activity_at'] = now
+                else:
+                    current.pop('_bg_prev_activity_at', None)
+                    current.pop('_bg_prev_app_unread', None)
+                    current.update(last_turn_trigger_kind='human', last_activity_at=now, app_unread=False)
+                current.update(status='running', status_pending=False, needs_input=needs_input,
+                               updated_at=now, last_event=name)
+                if event.get('prompt_id'):
+                    current['turn_id'] = event['prompt_id']
+                if name == 'PostToolUse':
+                    context_stats_path = tpath_hint
+                changed = True
+            elif name == 'Notification' and event.get('notification_type') == 'permission_prompt':
+                current.update(needs_input=True, last_activity_at=now, last_event=name)
+                changed = True
+            elif name == 'Stop' and continuing:
+                current.update(status='running', status_pending=False, updated_at=now, last_event=name)
+                if not worktree.is_background_turn_trigger(followup=fstate, task=current):
+                    current['last_activity_at'] = now
+                changed = True
+            elif name in {'Stop', 'StopFailure', 'SessionEnd'} and (name != 'SessionEnd' or current.get('status') == 'running'):
+                waiting_non_terminal = name == 'Stop' and deploy_suppressed
+                is_bg = worktree.is_background_turn_trigger(current.get('last_turn_trigger_kind'),
+                                                           followup=fstate, task=current)
+                failed = name == 'StopFailure' or bool(event.get('error'))
+                silent = worktree.silent_background_watch_handoff(
+                    current, is_background_turn=is_bg, watch_armed_at=watch_armed_at,
+                    has_error=failed or bool(event.get('user_canceled') or event.get('board_stopped')),
+                )
+                started = current.pop('turn_started_at', None)
+                current.pop('current_turn_tokens', None)
+                current.pop('current_turn_usage', None)
+                turn_end = name in {'Stop', 'StopFailure'}
+                current.pop('standby_until', None)
+                current.pop('active_subagents', None)
+                getattr(self.server, '_claude_active_subagents', {}).pop(sid, None)
+                current.update(status='completed', status_pending=False, needs_input=False, updated_at=now, last_event=name)
+                if not silent:
+                    current.update(last_activity_at=now, app_unread=failed or ((turn_end or is_bg) and not waiting_non_terminal))
+                seen_at = getattr(self.server, 'read_markers', {}).get(sid, 0)
+                for field, snapshot in (('last_activity_at', '_bg_prev_activity_at'), ('app_unread', '_bg_prev_app_unread')):
+                    if snapshot in current:
+                        previous = current.pop(snapshot)
+                        if silent:
+                            if previous is None:
+                                current.pop(field, None)
+                            elif field == 'app_unread' and seen_at and seen_at >= (current.get('last_activity_at') or 0):
+                                current[field] = False
+                            else:
+                                current[field] = previous
+                current.pop('_active_background_turn_kind', None)
+                if event.get('prompt_id') and name == 'Stop':
+                    current['turn_id'] = event['prompt_id']
+                if event.get('error'):
+                    current['last_error'] = event['error']
+                elif turn_end:
+                    current.pop('last_error', None)
+                if isinstance(started, (int, float)) and turn_end:
+                    current['last_turn_duration_ms'] = max(0, round((now - started) * 1000))
+                stats_path = self.server.claude_transcripts.get(sid) if hasattr(self.server, 'claude_transcripts') else None
+                changed = True
+            target_task = current
+        if target_task is not None:
+            activity_gen = int(target_task.get('_activity_gen') or 0) + 1
+            target_task['_activity_gen'] = activity_gen
         return {
             'sid': sid,
             'root_sid': root_sid,

@@ -123,13 +123,13 @@ class BenchmarkTests(unittest.TestCase):
         self.assertTrue(samples[4]['worktree_deploy_deferred'])
         self.assertIn('--wait-idle --detach', samples[5]['receipts'][0]['reply'])
 
-    def test_light_adversarial_samples_route_naturally_and_compress_prompt(self):
+    def test_adversarial_stage_and_goal_closeouts_use_respective_tiers(self):
         ids = ('clean-light-large-diff', 'light-hidden-scope-gap')
         samples = [sample for sample in benchmark.build_adversarial_samples() if sample['id'] in ids]
         self.assertEqual(tuple(sample['id'] for sample in samples), ids)
-        for sample in samples:
+        for sample, expected in zip(samples, (('light', [], 'low'), ('light', [], 'low'))):
             tier, _, fail_up, target = benchmark._refactored_plan(sample, self.root, benchmark._prompt_args(sample))
-            self.assertEqual((tier, fail_up, target['effort']), ('light', [], 'low'))
+            self.assertEqual((tier, fail_up, target['effort']), expected)
         clean, gap = benchmark.run_benchmark(samples, cwd=self.root)
         self.assertGreater(1 - clean['refactored']['prompt_chars'] / clean['legacy']['prompt_chars'], 0.45)
         self.assertEqual((clean['expected_verdict'], gap['expected_verdict']), ('PASS', 'REJECT'))
@@ -217,8 +217,7 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_live_adapter_uses_current_api_and_advisory_pass(self):
         sample = next(sample for sample in benchmark.build_adversarial_samples() if sample['id'] == 'queued-install')
-        advisory = {'verdict': 'REJECT', 'summary': '安装排队', 'item_updates': [],
-                    'hard_issues': [{'category': 'unmet_criterion', 'item_key': 'verify',
+        advisory = {'verdict': 'PASS', 'summary': '安装排队', 'advisory_only': True, 'hard_issues': [], 'advisory_notes': [{'category': 'unmet_criterion', 'item_key': 'verify',
                                      'reason': '等待其他会话收尾', 'action_required': 'needs_user_waiver'}]}
 
         calls = []
@@ -231,7 +230,8 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(timeout, 50)
             return advisory
 
-        with patch.object(benchmark.final_gate, 'evaluate', new=evaluate), \
+        with patch.object(benchmark, 'OUTPUT_SCHEMA', benchmark.final_gate.OUTPUT_SCHEMA), \
+                patch.object(benchmark.final_gate, 'evaluate', new=evaluate), \
                 patch.object(benchmark, '_run_legacy', return_value=advisory) as legacy:
             row, = benchmark.run_benchmark([sample], cwd=self.root, live=True, timeout=50)
         self.assertTrue(row['refactored']['advisory_only'])

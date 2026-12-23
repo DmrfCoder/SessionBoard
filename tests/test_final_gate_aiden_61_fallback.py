@@ -13,7 +13,7 @@ from tatai.core import final_gate, teams
 
 
 def _passing_verdict():
-    return dict(verdict='PASS', summary='各项通过', hard_issues=[], item_updates=[])
+    return dict(verdict='PASS', summary='各项通过', hard_issues=[], advisory_notes=[])
 
 
 def _codex_light_cfg(model=''):
@@ -33,12 +33,13 @@ class FinalGateAiden61FallbackTests(unittest.TestCase):
              patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids',
                           return_value=frozenset({'gpt-6.1-sol', 'team-gpt-6.1'})), \
              patch.object(app_server_bridge, '_aiden_model_quota_available_percent', return_value=80.0):
-            # All active gate tiers now normalize to lightweight fast routing on Aiden 6.1
             full_target = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='full')
-            self.assertEqual(full_target['gate_tier'], 'light')
+            self.assertEqual((full_target['gate_tier'], full_target['effort']), ('light', 'low'))
             self.assertEqual(full_target['model'], 'aiden_gw/gpt-6.1-sol')
             self.assertEqual(full_target['model_provider'], 'aiden_gw')
-            self.assertEqual(full_target['aiden_route_tier'], 'aiden_primary')
+            enabled_full = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='full', allow_aiden_full=True)
+            self.assertEqual(enabled_full['gate_tier'], 'light')
+            self.assertEqual(enabled_full['model'], 'aiden_gw/gpt-6.1-sol')
 
             # light tier with healthy Aiden routes to primary aiden_gw/gpt-6.1-sol
             light_primary = final_gate.resolve_gate_target(cfg, '/unused', gate_mode='light')
@@ -237,7 +238,9 @@ class FinalGateAiden61FallbackTests(unittest.TestCase):
             with patch.object(final_gate, '_run_process', side_effect=fake_run) as run_mock:
                 result = final_gate.evaluate(target, '', diagnostics=diagnostics, **args)
 
-        self.assertEqual(result, {'verdict': 'ERROR', 'error': '无法启动审查命令或读取结构化裁决'})
+        self.assertEqual(result['verdict'], 'ERROR')
+        self.assertEqual(result['error'], '无法启动审查命令或读取结构化裁决')
+        self.assertEqual(result['advisory_notes'], [])
         run_mock.assert_called_once()
         self.assertEqual(diagnostics['attempt_count'], 1)
         self.assertFalse(diagnostics['fallback_used'])

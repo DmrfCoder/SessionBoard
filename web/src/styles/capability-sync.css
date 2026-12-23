@@ -1,0 +1,186 @@
+.cap-sync-dialog.cn-modal {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(1120px, calc(100% - 32px));
+  max-width: 100%;
+  max-height: min(90dvh, 920px);
+  padding: 0;
+  background: var(--bg-canvas);
+  overflow-wrap: anywhere;
+}
+.cap-sync-dialog:not([open]) { display: none }
+.cap-sync-dialog::backdrop { background: rgb(15 23 42 / 46%) }
+.cap-sync-dialog :is(button, input, textarea, select, [tabindex]):focus-visible {
+  outline: 2px solid var(--status-run);
+  outline-offset: 2px;
+}
+.cap-sync-tabs, .cap-sync-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px 10px;
+}
+.cap-sync-tabs {
+  flex: none;
+  padding: 8px 20px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.cap-sync-tabs [aria-pressed="true"] {
+  border-color: var(--status-run);
+  color: var(--status-run);
+  background: color-mix(in srgb, var(--status-run) 7%, var(--bg-surface));
+}
+.cap-sync-actions:empty, .cap-sync-feedback:empty { display: none }
+.cap-sync-dialog .cn-btn { min-height: 33px; white-space: normal }
+.cap-sync-body { min-width: 0; min-height: 0; overscroll-behavior: contain }
+.cap-sync-view, .cap-sync-card, .cap-sync-group, .cap-sync-form {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.cap-sync-card {
+  align-content: start;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: 12px;
+  padding: 15px;
+}
+.cap-sync-card :is(h3, h4, p) { margin: 0 }
+.cap-sync-card h3 { font-size: 14px }
+.cap-sync-card h4 { font-size: 13px; color: var(--text-secondary) }
+.cap-sync-packs, .cap-sync-suggestions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.cap-sync-group { align-content: start }
+.cap-sync-suggestions { grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start }
+.cap-sync-packs > .cap-sync-card { border-block-start: 2px solid var(--border-strong) }
+.cap-sync-pack-version {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px 12px;
+}
+.cap-sync-pack-version code {
+  font-size: 18px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+.cap-sync-muted { color: var(--text-secondary); font-size: 12px; margin: 0 }
+.cap-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 5px;
+  padding: 3px 7px;
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 650;
+}
+.cap-sync-pill:not([data-tone="neutral"])::before {
+  content: "";
+  background: currentColor;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.cap-sync-pill[data-tone="ok"] { color: var(--green-600) }
+.cap-sync-pill[data-tone="warn"] { color: var(--status-ask) }
+.cap-sync-pill[data-tone="error"], .cap-sync-feedback[data-tone="error"] { color: var(--status-err) }
+.cap-sync-table-wrap { overflow: auto; min-width: 0 }
+.cap-sync-table { width: 100%; min-width: 640px; border-collapse: collapse; font-size: 12px }
+.cap-sync-table :is(td, th) {
+  padding: 10px 8px;
+  text-align: start;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.cap-sync-table thead th { background: var(--bg-muted); color: var(--text-secondary) }
+.cap-sync-table tr[data-selected="true"] { background: var(--bg-selected) }
+.cap-sync-device {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--status-run);
+  text-align: start;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+.cap-sync-device:hover { text-decoration: underline }
+.cap-sync-drawer {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+  padding: 12px;
+  border-inline-start: 3px solid var(--status-run);
+  background: var(--bg-muted);
+}
+.cap-sync-list { display: grid; gap: 1px; padding: 0; margin: 0; list-style: none }
+.cap-sync-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  flex-wrap: wrap;
+  gap: 5px 10px;
+  padding-block: 8px;
+  border-block-start: 1px solid var(--border-subtle);
+  font-size: 12px;
+}
+.cap-sync-field, .cap-sync-check { display: flex; gap: 7px; font-size: 13px }
+.cap-sync-field { flex-direction: column }
+.cap-sync-check { align-items: center }
+.cap-sync-field :is(input, select, textarea) { max-width: 100%; min-width: 0 }
+.cap-sync-readonly, .cap-sync-confirm, .cap-sync-feedback {
+  margin: 0;
+  padding: 8px 20px;
+  font-size: 13px;
+}
+.cap-sync-readonly, .cap-sync-confirm { background: var(--bg-muted); border-inline-start: 3px solid var(--status-ask) }
+.cap-sync-confirm p { margin: 0 0 7px }
+.cap-sync-confirm button + button { margin-inline-start: 8px }
+.cap-sync-probe { display: grid; gap: 6px }
+@media (max-width: 640px) {
+  .cap-sync-dialog.cn-modal { width: calc(100% - 16px); max-height: 94dvh }
+  .cap-sync-body, .cap-sync-tabs, .cap-sync-dialog .cn-modal-header { padding-inline: 12px }
+  .cap-sync-packs, .cap-sync-suggestions { grid-template-columns: minmax(0, 1fr) }
+  .cap-sync-card { padding: 12px }
+}
+/* Keep the capability catalogue the visual focus; diagnostics are opt-in. */
+.cap-sync-health-bar {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 12px;border:1px solid var(--border-default);border-radius:8px}
+.cap-sync-health-bar p {margin:0}
+.cap-sync-search {width:100%;box-sizing:border-box;margin:0}
+.cap-sync-filter {border:1px solid var(--border-default);border-radius:999px;padding:4px 12px;background:var(--bg-canvas);color:var(--text-secondary);cursor:pointer}
+.cap-sync-filter[aria-pressed="true"] {color:var(--text-primary);border-color:var(--status-run);background:var(--bg-muted)}
+.cap-sync-capability {list-style:none;padding:10px 6px;border-bottom:1px solid var(--border-default)}
+.cap-sync-capability:hover {background:var(--bg-muted)}
+.cap-sync-capability p {margin:4px 0;font-size:13px;line-height:1.55}
+.cap-sync-capability code {font-size:11px;color:var(--text-secondary)}
+.cap-sync-inline {border:0;background:none;color:var(--status-run);padding:2px 0;cursor:pointer}
+.cap-sync-reason {color:var(--status-err)}
+.cap-sync-tech-details {padding:10px 12px;border:1px solid var(--border-default);border-radius:8px;color:var(--text-secondary)}
+.cap-sync-tech-details>summary {cursor:pointer;font-size:12px}
+.cap-sync-table {min-width:640px}
+.cap-sync-table th:first-child {min-width:130px}
+.cap-sync-table td:last-child {min-width:150px;white-space:nowrap}
+.cap-sync-readonly {padding:5px 10px;font-size:12px;margin:0}
+@media(max-width:600px) {.cap-sync-health-bar{align-items:flex-start;flex-direction:column}.cap-sync-capability{padding:10px 0}.cap-sync-filter{padding:5px 9px}}
+
+.cap-sync-pack-heading, .cap-sync-capability-heading {display:flex;align-items:center;justify-content:space-between;gap:12px}
+.cap-sync-capability-labels {display:flex;align-items:center;flex-wrap:wrap;gap:7px}
+.cap-sync-pack-count {font-size:16px;font-weight:700;color:var(--text-primary)}
+.cap-sync-item-meta {display:grid;gap:4px;margin-top:4px}
+.cap-sync-capability-heading > .cap-sync-pill {flex-shrink:0}
+
+.cap-sync-catalogue-heading {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.cap-sync-filters {display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.cap-sync-filters .cap-sync-search {flex:1 1 180px;width:auto;min-width:0}
+.cap-sync-inline, .cap-sync-dialog .cap-sync-inline {font-size:12px;line-height:1.4;padding:0;margin-top:2px;font-weight:500;min-height:0}
+.cap-sync-status-notice {font-size:11px;line-height:1.5;color:var(--text-secondary);margin:4px 0 0}
+.cap-sync-status-cell {display:grid;justify-items:start;gap:4px}
+.cap-sync-tech-details[open] > :not(summary) {margin-top:10px}
+.cap-sync-actions > .cn-btn {flex:none}

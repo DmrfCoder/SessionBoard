@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -9,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import antigravity_sessions
 import claude_sessions
 
-from tatai.core import prompts, session_search, worktree_guard
+from tatai.core import prompts, session_search, transcripts, worktree_guard
 from tatai.core.prompts import clean_automatic_title, editable_prompt, presented_prompt, strip_prompt_prefixes, with_reply_language
 from tatai.hosts.codex.transcript import rollout_title
 from tatai.web.handlers.worktree import antigravity_worktree_prompt, main_readonly_prompt, worktree_deploy_prompt
@@ -24,11 +25,27 @@ RECORD = {
 }
 WORKSPACE = f"请在工作目录 {RECORD['worktree_path']} 下处理以下任务：\n\n"
 USER_TEXT = '修改筛选交互\n\n保留历史选择'
+HISTORICAL_NOTICE = (
+    '当前会话在 Tower 托管的 Worktree 中。只能在隔离目录开发和验证。'
+    '严禁在隔离副本直接覆盖安装、发布或生产部署。请先完成本轮并合回主干，'
+    '部署由 Tower 在合回后基于主仓目录接力。'
+)
+HISTORICAL_LEGACY_GUIDANCE = (
+    '若用户本轮明确要求部署、发布或安装，在完成隔离区修改与验证后，'
+    '请在最终回复末尾单独一行附上 <tower-deploy-after-merge>部署要求摘要</tower-deploy-after-merge>。'
+    '使用实际部署目标和要求替换摘要，未获授权时不要添加这个标签。'
+)
+HISTORICAL_GUIDANCE = HISTORICAL_LEGACY_GUIDANCE + (
+    '摘要仅写主干部署与基础健康核验。长耗时评测、业务验收与多轮迭代留给原隔离会话。'
+    '若发布完成后需唤醒本隔离会话继续验收或迭代，请改用 '
+    '<tower-deploy-after-merge continue="true">部署要求摘要</tower-deploy-after-merge>。'
+)
+HISTORICAL_CONSTRAINT = HISTORICAL_NOTICE + HISTORICAL_GUIDANCE
 
 
 class WorktreePromptDisplayTest(unittest.TestCase):
     def test_host_injections_keep_model_constraints_and_display_user_text(self):
-        deployment = worktree_guard.WORKTREE_DEPLOY_CONSTRAINT + '\n\n'
+        deployment = worktree_guard.WORKTREE_AUTO_DEPLOY_CONSTRAINT + '\n\n'
         for transport, prompt, expected in (
             ('Antigravity desktop new', antigravity_worktree_prompt(WORKSPACE + USER_TEXT, RECORD),
              deployment + WORKSPACE + USER_TEXT),
@@ -40,12 +57,40 @@ class WorktreePromptDisplayTest(unittest.TestCase):
             with self.subTest(transport=transport):
                 if transport.startswith('Antigravity desktop'):
                     context = worktree_guard.build_worktree_prompt_context(
-                        RECORD['worktree_path'], RECORD['repo_root'], RECORD['branch_name'])
+                        RECORD['worktree_path'], RECORD['repo_root'], RECORD['branch_name'], auto_deploy=True)
                     expected = context + '\n\n' + expected
                 self.assertEqual(prompt, expected)
                 self.assertEqual(presented_prompt(prompt), (USER_TEXT, None, None, []))
                 self.assertEqual(editable_prompt(prompt), USER_TEXT)
                 self.assertEqual(editable_prompt(prompt, keep_worktree_context=True), prompt)
+
+    def test_auto_deploy_guidance_is_replaced_when_turn_or_session_policy_changes(self):
+        enabled = antigravity_worktree_prompt(USER_TEXT, RECORD)
+        for record, kwargs, hold_only in (
+            (RECORD, {'allow_auto_deploy': False}, True),
+            ({**RECORD, 'meta': {'auto_merge_on_complete': False}}, {}, True),
+            ({**RECORD, 'meta': {'auto_deploy_after_merge': False}}, {}, False),
+            (RECORD, {'allow_auto_merge': True, 'allow_auto_deploy': False}, False),
+        ):
+            with self.subTest(record=record, kwargs=kwargs):
+                disabled = antigravity_worktree_prompt(enabled, record, **kwargs)
+                constraint, guidance = (
+                    (worktree_guard.WORKTREE_HOLD_ONLY_CONSTRAINT, worktree_guard.HOLD_ONLY_HANDOFF_GUIDANCE)
+                    if hold_only else
+                    (worktree_guard.WORKTREE_MERGE_ONLY_CONSTRAINT, worktree_guard._CONTEXT_DEPLOY_HANDOFF_GUIDANCE)
+                )
+                self.assertNotIn(worktree_guard.AUTO_DEPLOY_HANDOFF_GUIDANCE, disabled)
+                self.assertEqual(disabled.count(constraint), 1)
+                context, _, rest = disabled.partition('</tower-worktree-context>')
+                self.assertEqual(context.count(guidance), 1)
+                self.assertEqual(rest.count(constraint), 1)
+                self.assertEqual(presented_prompt(disabled)[0], USER_TEXT)
+                self.assertEqual(antigravity_worktree_prompt(disabled, RECORD), enabled)
+                merge_only = antigravity_worktree_prompt(disabled, RECORD, allow_auto_merge=True, allow_auto_deploy=False)
+                self.assertEqual(antigravity_worktree_prompt(merge_only, record, **kwargs), disabled)
+                cli = worktree_deploy_prompt(worktree_deploy_prompt(USER_TEXT, RECORD), record, **kwargs)
+                self.assertEqual(cli, constraint + '\n\n' + USER_TEXT)
+                self.assertEqual(presented_prompt(cli)[0], USER_TEXT)
 
     def test_visual_guidance_is_hidden_with_language_references_images_and_quote(self):
         sid = '01234567-89ab-4cde-8123-0123456789ab'
@@ -88,6 +133,16 @@ class WorktreePromptDisplayTest(unittest.TestCase):
         flat_end = flat.index(prompts.REPLY_STYLE_START) + len('<tower-reply')
         self.assertEqual(clean_automatic_title(flat[:flat_end] + '...'), ' '.join(USER_TEXT.split()))
 
+    def test_first_turn_guidance_is_hidden_even_when_the_title_is_truncated(self):
+        annotated = prompts.with_visual_guidance(USER_TEXT)
+        raw = prompts.with_reply_style(annotated)
+        self.assertEqual(prompts.strip_visual_guidance(raw), prompts.with_reply_style(USER_TEXT))
+        self.assertEqual(prompts.presented_prompt(raw)[0], USER_TEXT)
+        marker_at = annotated.index(prompts.VISUAL_GUIDANCE_START)
+        for end in range(marker_at + 1, len(annotated)):
+            with self.subTest(end=end):
+                self.assertEqual(clean_automatic_title(raw[:end] + '…'), USER_TEXT)
+
     def test_historical_constraints_and_confirmation_wrapper(self):
         legacy = worktree_guard.WORKTREE_DEPLOY_NOTICE + '\r\n\r\n'
         readonly = worktree_guard.MAIN_READONLY_REASON + '\r\n'
@@ -114,6 +169,52 @@ class WorktreePromptDisplayTest(unittest.TestCase):
         self.assertEqual(clean_automatic_title(flat[:48] + '…'), '')
         self.assertEqual(session_search._index_message({'role': 'assistant', 'text': status + '\n已复核'}).text,
                          '已复核')
+
+    def test_merge_handoff_is_hidden_in_projected_assistant_messages_and_search(self):
+        tag = f'<{worktree_guard.MERGE_HANDOFF_TAG}>已跑相关测试</{worktree_guard.MERGE_HANDOFF_TAG}>'
+        raw_reply = f'已验证。\n\n{tag}'
+        quoted_reply = f'例如：\n{tag}'
+        cancel = '<tower-cancel-deploy-callback batch_seq="1" />'
+        dual_replies = [f'已验证。\n{first}\n{second}' for first, second in ((tag, cancel), (cancel, tag))]
+        messages = [
+            {'role': 'assistant', 'text': raw_reply},
+            {'role': 'assistant', 'text': quoted_reply},
+            {'role': 'user', 'text': f'请解释 {tag}'},
+            *({'role': 'assistant', 'text': reply} for reply in dual_replies),
+        ]
+        with patch.object(transcripts, '_read_session_transcript', return_value={'messages': messages}), \
+                patch.object(transcripts, '_with_worktree_conflict_messages', side_effect=lambda _b, _s, result: result), \
+                patch.object(transcripts, 'with_system_trigger_messages', side_effect=lambda _b, _s, result: result), \
+                patch('tatai.web.handlers.worktree.deployment_records', return_value={}):
+            projected = transcripts._read_projected_transcript(
+                SimpleNamespace(), 'example', set(), None, ledger_only=False,
+                include_question_cards=False, copy_result=True,
+            )
+        self.assertEqual([message['text'] for message in projected['messages']],
+                         ['已验证。', quoted_reply, f'请解释 {tag}', '已验证。', '已验证。'])
+        self.assertEqual(messages[0]['text'], raw_reply)
+        self.assertEqual([message['text'] for message in messages[-2:]], dual_replies)
+        self.assertEqual(session_search._index_message(messages[0]).text, '已验证。')
+        self.assertEqual(session_search._index_message(messages[2]).text, f'请解释 {tag}')
+
+    def test_historical_worktree_injections_stay_hidden(self):
+        for injected in (HISTORICAL_NOTICE, HISTORICAL_NOTICE + HISTORICAL_LEGACY_GUIDANCE, HISTORICAL_CONSTRAINT):
+            with self.subTest(injected=injected):
+                raw = WORKSPACE + injected + '\r\n\r\n' + USER_TEXT
+                self.assertEqual(strip_prompt_prefixes(raw), USER_TEXT)
+                self.assertEqual(presented_prompt(raw), (USER_TEXT, None, None, []))
+                self.assertEqual(editable_prompt(raw), USER_TEXT)
+                self.assertEqual(clean_automatic_title(raw), USER_TEXT)
+                flat = ' '.join(USER_TEXT.split())
+                self.assertEqual(session_search._index_message({'role': 'user', 'text': raw}, raw_prompt=True).text,
+                                 flat)
+                for end in range(80, len(injected)):
+                    self.assertEqual(clean_automatic_title(injected[:end] + '…'), '')
+
+        for body in ('请解释下面的规则\n\n' + HISTORICAL_CONSTRAINT,
+                     HISTORICAL_NOTICE + ' 这条规则还有效吗？'):
+            self.assertEqual(editable_prompt(HISTORICAL_CONSTRAINT + '\n\n' + body), body)
+            self.assertEqual(clean_automatic_title(body), body)
 
     def test_worktree_constraints_after_the_workspace_prefix_are_hidden(self):
         deployment = worktree_deploy_prompt(USER_TEXT, RECORD)

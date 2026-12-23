@@ -406,6 +406,14 @@ test('renders both session-row watch badges while keeping the title and time on 
   assert.match(make('idle', ['paused', 'paused_error']).textContent, /守望已暂停/);
   assert.doesNotMatch(make('idle', []).textContent, /守望/);
   assert.match(legacy('task-list.js'), /JSON\.stringify\(taskWatchBadge\(x\)\)/);
+
+  const reply = scope.taskRow({
+    session_id: SESSION, status: 'completed', title: '人工追问回复', unread: true,
+    async_watches: [{status: 'active'}], last_activity_at: 1,
+  });
+  assert.equal(reply.matches(node => node.className === 'unread-dot').length, 1);
+  assert.match(reply.textContent, /守望中/);
+  assert.equal(reply.matches(node => node.className?.startsWith('spin-dot')).length, 0);
 });
 
 test('relay details distinguish the next check from the expiry and omit paused countdowns', async t => {
@@ -501,4 +509,83 @@ test('renders and updates detail watches with safe text and all four actions', a
   guest.module.syncSessionWatches(guest.watchTask(), () => assert.fail('guest refresh'));
   assert.equal(guest.$('detail-watches').hidden, true);
   assert.deepEqual(guest.calls, []);
+});
+
+for (const [reason, badge] of [
+  ['limit_expired', '已达上限·待续期'],
+  ['limit_wakeups', '唤醒用尽·待续期'],
+  ['limit_stalled', '连续无进展·已熔断'],
+]) test(`limit pause ${reason} offers extension in detail and list`, async t => {
+  const f = await fixture(t, {withWatches: true});
+  const watch = f.jobs.find(job => job.job_id === WATCH);
+  watch.status = 'paused';
+  watch.watch_meta.paused_by = reason;
+  const detail = f.$('detail-watches');
+  let refreshed = 0;
+  f.module.syncSessionWatches({...f.tasks[0], async_watches: [watch]}, () => { refreshed++; });
+  assert.match(detail.textContent, new RegExp(badge));
+  assert.equal(detail.matches(n => n.className === 'async-watch-tag' && n.textContent === badge)[0].dataset.tone, 'warning');
+  assert.equal(f.button('恢复守望', detail), undefined);
+  assert.ok(f.button('结束守望', detail));
+  assert.ok(f.button('查看链路', detail));
+  const button = f.button('续期继续 (+4h)', detail);
+  const pending = button.click();
+  assert.equal(button.disabled, true);
+  await pending;
+  assert.equal(refreshed, 1);
+  let call = f.calls.find(c => c.path === `/api/schedules/${WATCH}/extend`);
+  assert.equal(call.method, 'POST');
+  assert.deepEqual(call.data, {});
+  await f.module.open({rootRunId: ROOT, jobKind: 'async_watch'});
+  const card = f.find(n => n.dataset.jobId === WATCH);
+  assert.match(card.textContent, new RegExp(badge));
+  assert.equal(f.button('恢复守望', card), undefined);
+  assert.ok(f.button('查看链路', card));
+  assert.ok(f.button('结束守望', card));
+  await f.button('续期继续 (+4h)', card).click();
+  assert.equal(f.calls.filter(c => c.path === `/api/schedules/${WATCH}/extend`).length, 2);
+});
+
+test('active watches extend with an empty body on both surfaces and show both deadlines', async t => {
+  const f = await fixture(t, {withWatches: true});
+  const watch = f.jobs.find(job => job.job_id === WATCH);
+  watch.expires_at = Date.now() / 1000 + 3600;
+  watch.chain_expires_at = watch.expires_at + 14400;
+  const detail = f.$('detail-watches');
+  f.module.syncSessionWatches(f.watchTask());
+  const progress = () => detail.matches(n => n.className === 'async-watch-progress')[0].textContent;
+  assert.match(progress(), /本段距上限 1h · 整链上限 5h/);
+  await f.button('加时 +4h', detail).click();
+  await f.module.open();
+  const card = f.find(n => n.dataset.jobId === WATCH);
+  assert.match(card.textContent, /本段距上限 1h · 整链上限 5h/);
+  await f.button('加时 +4h', card).click();
+  const calls = f.calls.filter(c => c.path === `/api/schedules/${WATCH}/extend`);
+  assert.equal(calls.length, 2);
+  for (const call of calls) { assert.equal(call.method, 'POST'); assert.deepEqual(call.data, {}); }
+  watch.expires_at = Date.now() / 1000 - 1;
+  watch.chain_expires_at = watch.expires_at + 7200;
+  f.module.syncSessionWatches(f.watchTask());
+  assert.match(progress(), /本段已达上限 · 整链上限 2h/);
+  watch.chain_expires_at = watch.expires_at + 60;
+  f.module.syncSessionWatches(f.watchTask());
+  assert.doesNotMatch(progress(), /整链上限/);
+});
+
+test('probe errors keep resume and only offer extension when permitted', async t => {
+  const f = await fixture(t, {withWatches: true});
+  const watch = f.jobs.find(job => job.job_id === WATCH);
+  watch.status = 'paused_error';
+  for (const canExtend of [true, false]) {
+    watch.can_extend = canExtend;
+    f.module.syncSessionWatches(f.watchTask());
+    const detail = f.$('detail-watches');
+    assert.ok(f.button('恢复守望', detail));
+    assert.ok(f.button('取消守望', detail));
+    assert.equal(Boolean(f.button('加时 +4h', detail)), canExtend);
+    await f.module.open();
+    const card = f.find(n => n.dataset.jobId === WATCH);
+    assert.ok(f.button('恢复守望', card));
+    assert.equal(Boolean(f.button('加时 +4h', card)), canExtend);
+  }
 });

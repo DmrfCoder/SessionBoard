@@ -3,6 +3,7 @@
 when resuming a legacy CLI conversation fails, and falls back to `CliTurnRunner` only
 when legacy tests explicitly patch `cli_turn_runner`."""
 import time
+from functools import partial
 
 import antigravity_sessions
 import cli_continuations
@@ -12,6 +13,7 @@ import followup_outbox
 import session_hosts
 
 from tatai import paths
+from tatai.core import cli_restart_resume, concurrency
 from tatai.core.approvals.policy import ASK as TIER_ASK
 from tatai.core.followup_state import _set_followup_state
 from tatai.core.permissions import board_approvals, board_permissions, effective_tier
@@ -30,10 +32,33 @@ def _use_legacy_agy_cli():
     )
 
 
+def _render_cli_handoff_messages(items):
+    return antigravity_sessions.with_phases([
+        {
+            'role': item['role'],
+            'text': item['text'],
+            'tool_only': bool(item.get('tool_only')),
+            'asks_question': bool(item.get('asks_question')),
+            'turn_end': bool(item.get('turn_end')),
+            'stream_continued': bool(item.get('stream_continued')),
+        }
+        for item in items
+    ])
+
+
 def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt,
                                 read_only, request_id, stage, task, guest_tool_policy=None, workflow_read_only=False,
-                                read_only_tool_denial=None):
+                                read_only_tool_denial=None, lane=concurrency.LANE_PRIORITY, internal_worktree_task=None,
+                                restart_recovery_attempts=None, restart_parent_request_id=None):
     """Start a board follow-up turn on an Antigravity session with `AcpTurnRunner` (or patched legacy `CliTurnRunner`)."""
+    checkpoint = cli_restart_resume.prepare_inflight_cli_turn(
+        board, session_id, provider='antigravity', request_id=request_id,
+        raw_prompt=prompt, clean_prompt=clean_prompt, cwd=cwd, model=model, effort=effort,
+        image_paths=image_paths, read_only=read_only, workflow_read_only=workflow_read_only,
+        stage=stage, guest_tool_policy=guest_tool_policy, internal_worktree_task=internal_worktree_task,
+        _restart_recovery_attempts=restart_recovery_attempts, _restart_parent_request_id=restart_parent_request_id,
+    )
+    on_change = partial(board.update_followup, _cli_request_id=request_id)
     with board.lock:
         hints = dict(getattr(board, 'antigravity_transcripts', {}))
     root_path = antigravity_sessions.find_transcript(native, hints.get(session_id)) if native else None
@@ -54,10 +79,7 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             with _transcript_lock(board):
                 root_items = _read_antigravity_file_items(board, f'agy:{session_id}:root', root_path) if root_path else []
             app_anchor = len(root_items)
-            root_rendered = antigravity_sessions.with_phases(
-                [{'role': x['role'], 'text': x['text'], 'tool_only': x.get('tool_only', False)} for x in root_items],
-                False,
-            )
+            root_rendered = _render_cli_handoff_messages(root_items)
             handoff_text, handoff_file = cli_continuations.build_antigravity_handoff(
                 session_id,
                 cwd=cwd,
@@ -73,10 +95,7 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             root_items = _read_antigravity_file_items(board, f'agy:{session_id}:root', root_path) if root_path else []
         current_app_count = len(root_items)
         app_anchor = current_app_count
-        root_rendered = antigravity_sessions.with_phases(
-            [{'role': x['role'], 'text': x['text'], 'tool_only': x.get('tool_only', False)} for x in root_items],
-            False,
-        )
+        root_rendered = _render_cli_handoff_messages(root_items)
         if cont and cont.get('active_cli_id'):
             mode = 'resume'
             target_native_id = cont['active_cli_id']
@@ -183,7 +202,7 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             read_only=effective_read_only,
             turn_id=turn_id,
             data_dir=paths.DATA_DIR,
-            on_change=board.update_followup,
+            on_change=on_change,
             on_session_id=_on_agy_session,
             on_complete=_on_agy_complete,
         )
@@ -211,22 +230,22 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             store=approvals,
             endpoint='antigravity_cli',
             ticket_ttl=perms.ttl_for('antigravity_cli'),
-            on_change=board.update_followup,
+            on_change=on_change,
             on_session_id=_on_agy_session,
             on_complete=_on_agy_complete,
             clean_prompt=clean_prompt,
             read_only=effective_read_only,
             read_only_tool_denial=read_only_tool_denial or (workflow_tool_denial if workflow_read_only else None),
+            lane=concurrency.normalize_lane(lane, default=concurrency.LANE_PRIORITY),
         )
 
     now = time.time()
     with board.lock:
+        cli_restart_resume.record_inflight_cli_turn(board, session_id, dict(checkpoint, started_at=now, turn_id=turn_id))
         antigravity_stops(board).pop(session_id, None)
         cur_task = board.sessions.get(session_id)
         if cur_task:
-            if cur_task.get('last_event') == 'board_stopped':
-                cur_task.pop('last_event', None)
-            cur_task.pop('completed_at', None)
+            cli_restart_resume.clear_previous_cli_turn_result(cur_task)
             cur_task.update(status='running', status_pending=False, needs_input=False, turn_id=turn_id,
                             prompt_at=now, turn_started_at=now, updated_at=now, last_activity_at=now)
             if model:
@@ -248,6 +267,8 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             'effort': effort,
             'image_paths': [str(p) for p in image_paths],
             'bridge': runner,
+            **({'restart_resumed': True, 'suppress_outbox': True}
+               if internal_worktree_task == 'deploy_restart_resume' else {}),
         })
     followup_outbox.sync_from_followup(session_id, request_id, status='running')
     runner.start()

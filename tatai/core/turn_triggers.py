@@ -106,6 +106,11 @@ def build_async_watch_trigger(job, run, *, prompt, context, remaining_wakeups=No
     if remaining_wakeups is None:
         remaining_wakeups = snapshot.get('remaining_wakeups')
     remaining = f'剩余唤醒 {remaining_wakeups} 次' if type(remaining_wakeups) is int else ''
+    controller = _text(meta.get('team_controller_role_id')).strip()
+    controller_state = {
+        'team_controller_role_id': controller,
+        'team_escalated_to_coordinator': meta.get('team_escalated_to_coordinator') is True,
+    } if controller else {}
     return build_trigger_payload(
         'async_watch', summary=' · '.join(filter(None, (_compact(target, 72), state, remaining))),
         prompt=_watch_parts(_schedule_parts(_text(prompt))[0])[0], raw_context=context,
@@ -116,7 +121,7 @@ def build_async_watch_trigger(job, run, *, prompt, context, remaining_wakeups=No
             ('探针错误', snapshot.get('error', run.get('error'))),
         ),
         job_id=job.get('job_id'), run_id=run.get('run_id'),
-        watch_trigger=watch_trigger, remaining_wakeups=remaining_wakeups,
+        watch_trigger=watch_trigger, remaining_wakeups=remaining_wakeups, **controller_state,
     )
 
 

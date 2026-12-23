@@ -714,6 +714,50 @@ def _runtime_summary():
     }
 
 
+def _read_aiden_gateway_status():
+    """Read-only, side-effect-free Aiden gateway status snapshot with safe fallback."""
+    default = {
+        'configured': False,
+        'online': False,
+        'base_url': '',
+        'available_models': [],
+        'cooldowns': {},
+        'aiden_61_ready': False,
+        'last_ensure_error': None,
+    }
+    try:
+        import app_server_bridge
+        fn = getattr(app_server_bridge, 'aiden_gateway_runtime_status', None)
+        if not callable(fn):
+            return default
+        raw = fn()
+        if not isinstance(raw, dict):
+            return default
+        raw_err = raw.get('last_ensure_error')
+        return {
+            'configured': bool(raw.get('configured')),
+            'online': bool(raw.get('online')),
+            'base_url': str(raw.get('base_url') or ''),
+            'available_models': list(raw.get('available_models') or ()),
+            'cooldowns': dict(raw.get('cooldowns') or {}) if isinstance(raw.get('cooldowns'), dict) else {},
+            'aiden_61_ready': bool(raw.get('aiden_61_ready')),
+            'last_ensure_error': _scrub_error(raw_err, 220) if raw_err else None,
+        }
+    except Exception:
+        return default
+
+
+def _read_concurrency_stats():
+    """Read-only snapshot of global concurrency pools with safe fallback."""
+    try:
+        from tatai.core import concurrency
+        fn = getattr(concurrency, 'concurrency_runtime_stats', None)
+        raw = fn() if callable(fn) else None
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
 class AdminHandlers:
     """Mixin on Handler implementing local-only ``/api/admin/*`` management endpoints."""
 
@@ -803,6 +847,8 @@ class AdminHandlers:
         remote_info = remote_fn() if callable(remote_fn) else {'enabled': False, 'state': 'disabled'}
         feishu_fn = getattr(self.server, 'feishu_status', None)
         feishu_info = feishu_fn() if callable(feishu_fn) else {'enabled': False, 'connection_state': 'idle'}
+        aiden_gateway = _read_aiden_gateway_status()
+        concurrency_stats = _read_concurrency_stats()
 
         allow_hook_reg = os.environ.get('TATAI_ALLOW_HOOK_REGISTRATION') != '0'
         app_location = {
@@ -867,6 +913,18 @@ class AdminHandlers:
                     'code': 'feishu_degraded',
                     'message': feishu_info.get('last_error') or '飞书通道尚未就绪',
                 })
+        if aiden_gateway.get('configured') and (
+            not aiden_gateway.get('online')
+            or (not aiden_gateway.get('aiden_61_ready') and not aiden_gateway.get('available_models'))
+        ):
+            err_hint = f"（{aiden_gateway['last_ensure_error']}）" if aiden_gateway.get('last_ensure_error') else ''
+            issues.append({
+                'source': 'aiden_gateway',
+                'severity': 'warn',
+                'code': 'aiden_gateway_offline',
+                'title': 'Aiden 轻快通道已离线',
+                'message': f'Aiden 轻快通道已离线，编排轻任务已退回官方模型{err_hint}',
+            })
 
         if any(i['severity'] == 'error' for i in issues):
             overall_status = 'error'
@@ -900,6 +958,8 @@ class AdminHandlers:
             'spool_pending': spool_pending,
             'remote': remote_info,
             'feishu': feishu_info,
+            'aiden_gateway': aiden_gateway,
+            'concurrency': concurrency_stats,
             'allow_hook_registration': allow_hook_reg,
             'app_location': app_location,
             'runtime': _runtime_summary(),
@@ -1119,6 +1179,8 @@ class AdminHandlers:
                                 cleared_tables[tbl] = int(cur.rowcount or 0)
                         if 'runtime_kv' in existing_tables:
                             conn.execute("DELETE FROM runtime_kv WHERE key = 'observation_boundary'")
+                            conn.execute('DELETE FROM runtime_kv WHERE key GLOB ?',
+                                         (storage.VIEWED_MARKER_KV_PREFIX + '*',))
         except Exception as exc:
             self.send_json(503, {'ok': False, 'error': 'clear_failed', 'message': _scrub_error(exc, 240)})
             return
@@ -1150,11 +1212,13 @@ class AdminHandlers:
                     'transcripts',
                     'followups',
                     'read_markers',
+                    'viewed_markers',
                     'archived_sessions',
                     'followup_requests',
                     'excluded_sessions',
                     'pinned_sessions',
                     'custom_titles',
+                    'session_topics',
                 ):
                     container = getattr(self.server, attr, None)
                     if hasattr(container, 'clear'):

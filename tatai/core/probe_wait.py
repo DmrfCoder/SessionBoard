@@ -456,17 +456,25 @@ class _ProbeOutput:
         self.pending_space = value[-1].isspace()
 
 
-def _stop_process_group(process):
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(process.pid, sig)
-        except ProcessLookupError:
-            break
-        if sig == signal.SIGTERM:
+def _signal_process_group(process, sig):
+    try:
+        os.killpg(process.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        # macOS can report EPERM for a group containing only zombies.
+        if process.poll() is None:
             try:
-                process.wait(timeout=_TERMINATE_GRACE_SECS)
-            except subprocess.TimeoutExpired:
+                os.kill(process.pid, sig)
+            except (ProcessLookupError, PermissionError):
                 pass
+
+
+def _stop_process_group(process):
+    _signal_process_group(process, signal.SIGTERM)
+    try:
+        process.wait(timeout=_TERMINATE_GRACE_SECS)
+    except subprocess.TimeoutExpired:
+        pass
+    _signal_process_group(process, signal.SIGKILL)
     process.wait()
 
 

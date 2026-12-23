@@ -344,6 +344,7 @@ function slimTaskForCache(t){
     cwd:t.cwd||'',
     status:t.status||'completed',
     unread:!!t.unread,
+    unread_viewed:!!t.unread_viewed,
     board_archived:!!t.board_archived,
     last_activity_at:t.last_activity_at||0,
     updated_at:t.updated_at||0,
@@ -370,6 +371,22 @@ function slimTaskForCache(t){
   if(t.endpoint)out.endpoint=t.endpoint;
   if(t.permission_tier)out.permission_tier=t.permission_tier;
   if(t.has_team_resume_config||t.team_resume_config)out.has_team_resume_config=true;
+  const goals=t.goal_ledger||t.team?.goal_ledger;
+  if(goals&&(goals.epoch>1||goals.slim||goals.items?.length||goals.pending_messages?.length||goals.counts?.pending_raw
+      ||['running','failed'].includes(goals.distill_status))){
+    const clip=(value,limit)=>typeof value==='string'?value.slice(0,limit):'';
+    const {epoch,ledger_version,distilled_seq,last_raw_seq,distill_status,counts}=goals;
+    out.goal_ledger={epoch,ledger_version,distilled_seq,last_raw_seq,distill_status,counts,slim:true};
+    if(typeof goals.distill_error==='string')out.goal_ledger.distill_error=clip(goals.distill_error,180);
+    if(Array.isArray(goals.items))out.goal_ledger.items=goals.items.slice(0,60).map(item=>({
+      item_key:item.item_key,kind:item.kind,status:item.status,source:item.source,
+      text:clip(item.text,500),requires_human:!!item.requires_human,
+      evidence:clip(item.evidence,800),verified_tree_sha:clip(item.verified_tree_sha,7),
+    }));
+    if(Array.isArray(goals.pending_messages))out.goal_ledger.pending_messages=goals.pending_messages.slice(0,20).map(msg=>({
+      seq:msg.seq,text:clip(msg.text,500),source:msg.source,created_at:msg.created_at,
+    }));
+  }
   if(t.team?.enabled){
     const team=t.team;
     out.team={
@@ -445,7 +462,7 @@ function slimTaskForCache(t){
       }
       out.team.final_gate_state=slimGate;
     }
-    if(Array.isArray(team.acceptance_items)){
+    if(!goals&&Array.isArray(team.acceptance_items)){
       out.team.acceptance_items=team.acceptance_items.slice(0,60).map(item=>{
         const slimItem={
           item_key:item?.item_key||'',
@@ -464,7 +481,8 @@ function slimTaskForCache(t){
 
 function createBoardSnapshotCache(storage){
   const keyFor=scope=>BOARD_SNAPSHOT_PREFIX+(scope||'local');
-  const blockedUnscoped=scope=>!scope&&typeof Tatai!=='undefined'&&Tatai.net?.isRelay&&Tatai.computers;
+  const blockedUnscoped=scope=>!scope&&typeof Tatai!=='undefined'&&Tatai.net?.isRelay
+    &&Tatai.computers&&Tatai.computers.mode!=='local';
   function load(scope){
     if(!storage||blockedUnscoped(scope))return null;
     try{

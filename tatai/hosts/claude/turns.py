@@ -2,6 +2,7 @@
 the session, records the fork as a CLI continuation and hands its summary back to the App session."""
 import time
 import uuid
+from functools import partial
 
 import claude_sessions
 import cli_continuations
@@ -10,6 +11,7 @@ from confirmation_gate import bind_board_turn
 import followup_outbox
 
 from tatai import paths
+from tatai.core import cli_restart_resume
 from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
 from tatai.core.followup_state import _set_followup_state
 from tatai.core.permissions import board_approvals, board_permissions, effective_endpoint, effective_tier, is_team_worker_session
@@ -21,8 +23,17 @@ from tatai.hosts.claude.transcript import _sync_claude_file_entry
 def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt,
                            read_only, request_id, stage, task, guest_tool_policy=None, workflow_read_only=False,
                            read_only_shell=False, read_only_tool_denial=None,
-                           read_only_shell_denied_message=None):
+                           read_only_shell_denied_message=None, internal_worktree_task=None,
+                           restart_recovery_attempts=None, restart_parent_request_id=None):
     """Start a board follow-up turn on a Claude session with `claude -p` (Turbo)."""
+    turn_id = f'claude-cli-{request_id[:16]}'
+    checkpoint = cli_restart_resume.prepare_inflight_cli_turn(
+        board, session_id, provider='claude', request_id=request_id, turn_id=turn_id,
+        raw_prompt=prompt, clean_prompt=clean_prompt, cwd=cwd, model=model, effort=effort,
+        image_paths=image_paths, read_only=read_only, workflow_read_only=workflow_read_only,
+        stage=stage, guest_tool_policy=guest_tool_policy, internal_worktree_task=internal_worktree_task,
+        _restart_recovery_attempts=restart_recovery_attempts, _restart_parent_request_id=restart_parent_request_id,
+    )
     with board.lock:
         hints = dict(getattr(board, 'claude_transcripts', {}))
     root_path = claude_sessions.find_transcript(native, hints.get(session_id)) if native else None
@@ -115,7 +126,6 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         read_only_shell=read_only_shell,
         deny_subagents=is_team_worker_session(session_id),
     )
-    turn_id = f'claude-cli-{request_id[:16]}'
     if stage == 'restating':
         bind_board_turn(session_id, turn_id)
 
@@ -158,7 +168,7 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         read_only_shell_denied_message=read_only_shell_denied_message,
         turn_id=turn_id,
         data_dir=paths.DATA_DIR,
-        on_change=board.update_followup,
+        on_change=partial(board.update_followup, _cli_request_id=request_id),
         on_complete=_on_claude_complete,
         prompt=effective_prompt if use_stdio else None,
         permission_tier=tier,
@@ -171,9 +181,11 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
     )
     now = time.time()
     with board.lock:
+        cli_restart_resume.record_inflight_cli_turn(board, session_id, dict(checkpoint, started_at=now))
         claude_stops(board).pop(session_id, None)
         cur_task = board.sessions.get(session_id)
         if cur_task:
+            cli_restart_resume.clear_previous_cli_turn_result(cur_task)
             cur_task.update(status='running', status_pending=False, needs_input=False, turn_id=turn_id,
                             prompt_at=now, turn_started_at=now, updated_at=now, last_activity_at=now)
             if model:
@@ -195,6 +207,8 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
             'effort': effort,
             'image_paths': [str(p) for p in image_paths],
             'bridge': runner,
+            **({'restart_resumed': True, 'suppress_outbox': True}
+               if internal_worktree_task == 'deploy_restart_resume' else {}),
         })
     followup_outbox.sync_from_followup(session_id, request_id, status='running')
     runner.start()
@@ -217,6 +231,8 @@ def end_orphaned_cli_turns(board, *, session_id=None, now=None):
     with board.lock:
         for sid, task in list(board.sessions.items()):
             if session_id is not None and sid != session_id:
+                continue
+            if cli_restart_resume.has_pending_cli_restart_resume(board, sid):
                 continue
             turn = str(task.get('turn_id') or '')
             if task.get('provider') != 'claude' or task.get('status') != 'running' or not turn.startswith('claude-cli-'):

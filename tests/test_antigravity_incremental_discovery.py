@@ -272,7 +272,7 @@ class AntigravityIncrementalDiscoveryTests(unittest.TestCase):
                 self.assertEqual(len(board.sessions), 1817)
                 new_sid = session_hosts.canonical('antigravity', new_cid)
                 self.assertEqual(board.sessions[new_sid]['title'], 'Brand New Session')
-                self.assertEqual(board.read_markers[new_sid], 1764752400.0)
+                self.assertNotIn(new_sid, board.read_markers)
 
                 # 3) mark_native_dirty(nid) detects transcript update immediately
                 dirty_cid = cids[100]
@@ -309,7 +309,7 @@ class AntigravityIncrementalDiscoveryTests(unittest.TestCase):
                 ann_dir = ann_200.parent
                 orig_dir_st = ann_dir.stat()
                 ann_200.write_text(
-                    'last_user_view_time: { seconds: 1765000050 }\n',
+                    'title: "Updated Unread Annotation Title"\nlast_user_view_time: { seconds: 1765000050 }\n',
                     encoding='utf-8',
                 )
                 st_200 = ann_200.stat()
@@ -319,7 +319,9 @@ class AntigravityIncrementalDiscoveryTests(unittest.TestCase):
 
                 changed4, _ = agy_watch.sync_antigravity_sessions(board, gemini_home=gemini_home)
                 self.assertTrue(changed4)
-                self.assertEqual(board.read_markers[unread_sid], 1765000050.0)
+                self.assertEqual(board.sessions[unread_sid]['title'], 'Updated Unread Annotation Title')
+                self.assertEqual(board.read_markers[unread_sid], 1764583205.0)
+                self.assertIs(board.sessions[unread_sid]['app_unread'], True)
 
     def test_lock_free_pending_desktop_question_and_find_transcript(self):
         with tempfile.TemporaryDirectory() as tmp:

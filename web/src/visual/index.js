@@ -200,7 +200,17 @@ function cleanStylesheet(source, window) {
 }
 
 const BARE_AMPERSAND_RE = /&(?!(?:#(?:\d+|x[0-9a-fA-F]+)|amp|lt|gt|quot|apos);)/g;
-const VIEWBOX_RE = /^\s*-?\d+(?:\.\d+)?[\s,]+-?\d+(?:\.\d+)?[\s,]+(\d+(?:\.\d+)?)[\s,]+(\d+(?:\.\d+)?)\s*$/;
+const SVG_NUMBER = '[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?';
+const VIEWBOX_SEPARATOR = '(?:\\s*,\\s*|\\s+)';
+const VIEWBOX_RE = new RegExp(
+  `^\\s*${SVG_NUMBER}${VIEWBOX_SEPARATOR}${SVG_NUMBER}${VIEWBOX_SEPARATOR}(${SVG_NUMBER})${VIEWBOX_SEPARATOR}(${SVG_NUMBER})\\s*$`,
+);
+const SVG_PIXEL_LENGTH_RE = new RegExp(`^(${SVG_NUMBER})(?:px)?$`);
+
+function positiveSvgDimension(value) {
+  const dimension = Number(value);
+  return Number.isFinite(dimension) && dimension > 0 ? dimension : undefined;
+}
 
 export function sanitizeVisualSvg(rawSvg, window = globalThis) {
   const invalid = { ok: false };
@@ -263,19 +273,25 @@ export function sanitizeVisualSvg(rawSvg, window = globalThis) {
       }
     }
     if (!drawable) return invalid;
-    const vbMatch = VIEWBOX_RE.exec(target.documentElement.getAttribute('viewBox') || '');
-    if (vbMatch) {
-      const vbW = Number(vbMatch[1]);
-      const vbH = Number(vbMatch[2]);
-      if (vbW > 0 && vbH > 0) {
-        const wAttr = (target.documentElement.getAttribute('width') || '').trim();
-        const hAttr = (target.documentElement.getAttribute('height') || '').trim();
-        if (!wAttr || wAttr.endsWith('%')) target.documentElement.setAttribute('width', vbMatch[1]);
-        if (!hAttr || hAttr.endsWith('%')) target.documentElement.setAttribute('height', vbMatch[2]);
-      }
+    const cleanRoot = target.documentElement;
+    const vbMatch = VIEWBOX_RE.exec(cleanRoot.getAttribute('viewBox') || '');
+    const vbW = positiveSvgDimension(vbMatch?.[1]);
+    const vbH = positiveSvgDimension(vbMatch?.[2]);
+    const wAttr = (cleanRoot.getAttribute('width') || '').trim();
+    const hAttr = (cleanRoot.getAttribute('height') || '').trim();
+    let width = vbW;
+    let height = vbH;
+    if (vbW && vbH) {
+      if (!wAttr || wAttr.endsWith('%')) cleanRoot.setAttribute('width', vbMatch[1]);
+      if (!hAttr || hAttr.endsWith('%')) cleanRoot.setAttribute('height', vbMatch[2]);
+    } else {
+      width = positiveSvgDimension(SVG_PIXEL_LENGTH_RE.exec(wAttr)?.[1]);
+      height = positiveSvgDimension(SVG_PIXEL_LENGTH_RE.exec(hAttr)?.[1]);
     }
-    const svg = new window.XMLSerializer().serializeToString(target.documentElement);
-    return { ok: true, dataUrl: 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg) };
+    const svg = new window.XMLSerializer().serializeToString(cleanRoot);
+    const result = { ok: true, dataUrl: 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg) };
+    if (width && height) Object.assign(result, { width, height });
+    return result;
   } catch {
     return invalid;
   }

@@ -134,6 +134,13 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
         self.assertEqual(question.count(prompts.USER_REPLY_STYLE_RULE), 1)
         self.assertNotIn(prompts.REPLY_STYLE_START, prompts.presented_prompt(question)[0])
 
+    def assert_first_turn_guidance(self, question):
+        self.assert_reply_style(question)
+        visual = prompts.with_visual_guidance('').lstrip()
+        self.assertEqual(question.count(visual), 1)
+        self.assertIn(visual + '\n\n' + prompts.REPLY_STYLE_START, question)
+        self.assertEqual(prompts.clean_automatic_title(question), '请查看任务背景')
+
     def test_create_codex_direct_and_readonly(self):
         factory = self.mock_codex_create()
         for mode in ('direct', 'readonly_main'):
@@ -142,7 +149,7 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
                 self.assertEqual(code, 201, body)
                 sid = body['threadId']
                 self.assert_referenced(self.board.followups[sid]['bridge'].prompt, '请查看任务背景')
-                self.assert_reply_style(self.board.followups[sid]['bridge'].prompt)
+                self.assert_first_turn_guidance(self.board.followups[sid]['bridge'].prompt)
                 self.assertEqual(self.board.sessions[sid]['title'], '请查看任务背景')
                 if mode == 'readonly_main':
                     self.assertTrue(factory.call_args.kwargs['read_only'])
@@ -154,7 +161,7 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
             code, body = self.create('claude')
         self.assertEqual(code, 201, body)
         self.assert_referenced(build.call_args.args[1], '请查看任务背景')
-        self.assert_reply_style(build.call_args.args[1])
+        self.assert_first_turn_guidance(build.call_args.args[1])
         self.assertEqual(build.call_args.kwargs['title'], '请查看任务背景')
         self.assertEqual(self.board.sessions[body['threadId']]['title'], '请查看任务背景')
 
@@ -171,7 +178,9 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
             factory.side_effect = lambda provider, **kw: runner_for(**kw)
             code, body = self.create('antigravity')
         self.assertEqual(code, 201, body)
-        self.assert_referenced(build.call_args.args[1], '请查看任务背景')
+        question = antigravity_sessions.extract_board_followup(build.call_args.args[1])[0]
+        self.assert_referenced(question, '请查看任务背景')
+        self.assert_first_turn_guidance(question)
         self.assertEqual(self.board.sessions[body['threadId']]['title'], '请查看任务背景')
 
     def test_create_antigravity_app(self):
@@ -184,8 +193,9 @@ class SessionReferenceApiTests(test_worktree_core.GitWorktreeFixture):
             code, body = self.create('antigravity')
         self.assertEqual(code, 201, body)
         job = send.call_args.args[0]
-        self.assert_referenced(antigravity_sessions.extract_board_followup(job['prompt'])[0], '请查看任务背景')
-        self.assert_reply_style(job['prompt'])
+        question = antigravity_sessions.extract_board_followup(job['prompt'])[0]
+        self.assert_referenced(question, '请查看任务背景')
+        self.assert_first_turn_guidance(question)
         self.assertEqual(job['title'], '请查看任务背景')
         self.assertEqual(self.board.sessions[body['threadId']]['title'], '请查看任务背景')
 

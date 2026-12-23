@@ -10,9 +10,10 @@ from unittest.mock import patch
 import test_claude_followups
 import server
 import cli_turn_runner
-from tatai import paths
 import claude_launch
 import session_hosts as hosts
+from tatai import paths
+from tatai.core import prompts
 
 
 class Result:
@@ -207,7 +208,9 @@ class LaunchHttpTests(test_claude_followups.ClaudeFollowupTests):
         )
         self.assertEqual(value['session']['session_id'], sid)
         self.assertEqual(value['session']['provider'], 'claude')
-        self.assertEqual(build_cmd.call_args.args, (self.project, '修复登录'))
+        self.assertEqual(build_cmd.call_args.args, (self.project, prompts.with_reply_style(
+            prompts.with_visual_guidance('修复登录', host='claude'),
+        )))
         runner.return_value.start.assert_called_once()
         self.assertEqual(self.board.sessions[sid]['status'], 'running')
         self.assertTrue(self.board.sessions[sid]['created_by_board'])
@@ -231,7 +234,7 @@ class LaunchHttpTests(test_claude_followups.ClaudeFollowupTests):
         # card; the prompt then goes over stdin instead of after `--`.
         self.assertEqual(command[command.index('--permission-prompt-tool') + 1], 'stdio')
         self.assertNotIn('--', command)
-        self.assertEqual(runner.call_args.kwargs['prompt'].strip().splitlines()[-1], '修复登录')
+        self.assertEqual(prompts.presented_prompt(runner.call_args.kwargs['prompt'])[0], '修复登录')
 
     def upload_draft_image(self, draft_id, body=b'\x89PNG\r\n\x1a\n' + b'0' * 32):
         req = request.Request(f'http://127.0.0.1:{self.board.server_port}/api/drafts/{draft_id}/uploads', body,

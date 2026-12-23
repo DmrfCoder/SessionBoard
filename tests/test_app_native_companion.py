@@ -230,3 +230,30 @@ class CompanionTest(unittest.TestCase):
             self.assertIsNone(process.poll());self.assertTrue(self.relay.exists())
             app.response_gate.set();self.assertTrue(request.result()['ok'])
         self.assertTrue(self.exchange(op='shutdown')['shutdown']);process.wait(5)
+
+    def test_standby_exits_after_consecutive_stale_app_pipe_probe_failures(self):
+        live=self.app('live');owner=self.start(live);self.until(self.relay.exists)
+        self.assertEqual(self.ready()['pid'],owner.pid)
+        stale_app=self.app('stale');standby=self.start(stale_app)
+        # Let standby observe the live appPipe before stopping listener without unlinking socket file.
+        time.sleep(0.3)
+        self.assertIsNone(standby.poll())
+        stale_app.stopped=True;stale_app.listener.close();stale_app.thread.join(2)
+        self.assertTrue(stale_app.path.exists())
+        # Standby must detect 3 consecutive failed probes and exit cleanly without disturbing owner.
+        self.until(lambda:standby.poll() is not None)
+        self.assertEqual(standby.returncode,0)
+        self.assertIsNone(owner.poll())
+        self.assertEqual(self.ready()['pid'],owner.pid)
+        self.assertTrue(self.exchange(requestId='owner-still-healthy')['ok'])
+
+    def test_standby_exits_when_host_closes_stdin(self):
+        app=self.app('shared');owner=self.start(app);self.until(self.relay.exists)
+        standby=self.start(app)
+        time.sleep(0.2)
+        self.assertIsNone(standby.poll())
+        standby.stdin.close()
+        self.until(lambda:standby.poll() is not None)
+        self.assertEqual(standby.returncode,0)
+        self.assertIsNone(owner.poll())
+        self.assertEqual(self.ready()['pid'],owner.pid)

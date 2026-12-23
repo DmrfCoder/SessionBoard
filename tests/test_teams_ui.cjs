@@ -659,7 +659,7 @@ test('service restart recovery appears only for the current paused checkpoint', 
   for (const [gate_verdict, css, title, expected] of [
     ['PASS', 'pass', '终验通过', /终验通过.*gpt-6.2-sol.*超高/],
     ['REJECT', 'reject', '自动复核未通过 · 已退回补充', /自动复核未通过 · 已退回补充.*第 1\/2 次.*漏测 Android/],
-    ['FUSE_WARNING', 'fuse', '自动复核未通过 · 请你确认', /自动复核未通过 · 请你确认.*漏测 Android/],
+    ['FUSE_WARNING', 'fuse', '自动复核未通过 · 附提醒', /自动复核未通过 · 附提醒.*漏测 Android/],
     ['ERROR', 'error', '自动复核暂不可用', /自动复核暂不可用.*CLI 超时/],
   ]) {
     const card = sandbox.renderTeamEventCard({team_meta: {kind: 'gate', gate_verdict, round: 1,
@@ -1476,12 +1476,12 @@ test('service restart recovery appears only for the current paused checkpoint', 
   gateCard.scrollIntoView = (option) => { jumped = option; };
   messages.append(gateCard);
   sandbox.$ = (id) => id === 'messages' ? messages : detail.children.find((element) => element.id === id);
-  const checklistTask = {...doneTask, session_id: 'checklist-1', team: {...doneTask.team, acceptance_items: [
+  const checklistTask = {...doneTask, session_id: 'checklist-1', goal_ledger: {epoch: 1, ledger_version: 1, items: [
     {item_key: 'pass', status: 'passed', text: '服务器启动', evidence: '探针 HTTP 200', source: 'lead'},
     {item_key: 'fail', status: 'failed', text: '并发压测', evidence: '<b>未达到阈值</b>', source: 'user'},
     {item_key: 'pending', status: 'pending', text: '移动端截图', source: 'user'},
     {item_key: 'waived', status: 'waived', text: '附加场景', source: 'user'},
-  ]}};
+  ].map(item => ({...item, kind: 'north_star'}))}, team: {...doneTask.team}};
   sandbox.tasks = [checklistTask];
   sandbox.selected = checklistTask.session_id;
   sandbox.serverMessages = [{role: 'user', text: '验收'}];
@@ -1490,11 +1490,11 @@ test('service restart recovery appears only for the current paused checkpoint', 
   const checklist = sandbox.$('team-acceptance-bar');
   assert.deepEqual(detail.children.map((element) => element.id), ['team-flow-bar', 'team-acceptance-bar', 'conversation']);
   assert.equal(checklist._acceptanceToggle['aria-expanded'], 'false');
-  assert.match(collectText(checklist), /1\/4 通过.*1 未过.*1 待验.*1 豁免/);
+  assert.match(collectText(checklist), /1\/4 总目标达标.*1 未达标.*1 待实测/);
   assert.ok(findElement(checklist, (element) => element.className === 'team-acceptance-count is-fail'));
   checklist._acceptanceToggle.click();
   assert.equal(checklist._acceptanceToggle['aria-expanded'], 'true');
-  assert.match(collectText(checklist), /主控.*服务器启动.*探针 HTTP 200/);
+  assert.match(collectText(checklist), /自动.*服务器启动.*探针 HTTP 200/);
   assert.match(collectText(checklist), /<b>未达到阈值<\/b>/);
   assert.ok(!findElement(checklist, (element) => element.tagName === 'B'));
   const scoped = (id) => findElement(checklist, (element) => element.dataset?.acceptanceFocus === id);
@@ -1503,7 +1503,7 @@ test('service restart recovery appears only for the current paused checkpoint', 
   let nextError = '';
   const actions = [];
   sandbox.fetch = async (url, options) => {
-    assert.equal(url, '/api/sessions/checklist-1/team');
+    assert.equal(url, '/api/sessions/checklist-1/goals');
     const payload = JSON.parse(options.body);
     actions.push(payload);
     if (nextError) {
@@ -1511,22 +1511,17 @@ test('service restart recovery appears only for the current paused checkpoint', 
       nextError = '';
       return {ok: false, _json: {error}};
     }
-    const rows = checklistTask.team.acceptance_items.map((item) => ({...item}));
-    if (payload.action === 'acceptance_add') {
+    const rows = checklistTask.goal_ledger.items.map((item) => ({...item}));
+    if (payload.action === 'add') {
       await new Promise((resolve) => { finishAdd = resolve; });
-      rows.push({item_key: 'new', status: 'pending', text: payload.text, source: 'user'});
+      rows.push({item_key: 'new', kind: payload.kind, status: 'pending', text: payload.text, source: 'user'});
     } else {
       const item = rows.find((row) => row.item_key === payload.item_key);
-      if (payload.action === 'acceptance_waive') Object.assign(item, {status: 'waived', evidence: payload.reason});
-      if (payload.action === 'acceptance_reopen') Object.assign(item, {status: 'pending', evidence: ''});
-      if (payload.action === 'acceptance_delete') rows.splice(rows.indexOf(item), 1);
+      if (payload.action === 'waive') Object.assign(item, {status: 'waived', evidence: payload.reason});
+      if (payload.action === 'reopen') Object.assign(item, {status: 'pending', evidence: ''});
+      if (payload.action === 'delete') rows.splice(rows.indexOf(item), 1);
     }
-    return {ok: true, _json: {ok: true, team: {...checklistTask.team, acceptance_items: rows}}};
-  };
-  let refreshes = 0;
-  sandbox.refresh = async (options) => {
-    assert.equal(options.silent, true);
-    refreshes++;
+    return {ok: true, _json: {ok: true, goal_ledger: {...checklistTask.goal_ledger, ledger_version: checklistTask.goal_ledger.ledger_version + 1, items: rows}, team: checklistTask.team}};
   };
   const textInput = scoped('add-input');
   textInput.value = '验证续写';
@@ -1539,37 +1534,35 @@ test('service restart recovery appears only for the current paused checkpoint', 
   finishAdd();
   await addRequest;
   assert.equal(sandbox.tasks[0], checklistTask);
-  assert.equal(checklistTask.team.acceptance_items.at(-1).text, '验证续写');
-  assert.match(collectText(checklist), /1\/5 通过.*2 待验.*验证续写/);
+  assert.equal(checklistTask.goal_ledger.items.at(-1).text, '验证续写');
+  assert.match(collectText(checklist), /1\/5 总目标达标.*2 待实测.*验证续写/);
   assert.equal(scoped('add-input').value, '');
 
   scoped('waive-fail').click();
-  assert.ok(checklist._acceptanceWaiverInput);
-  const reasonInput = scoped('reason-fail');
+  const reasonInput = scoped('waive-input-fail');
   reasonInput.value = '用户确认延后';
   reasonInput.dispatch('input');
   await submitFor(reasonInput).dispatch('submit');
-  assert.deepEqual(actions.at(-1), {action: 'acceptance_waive', item_key: 'fail', reason: '用户确认延后'});
-  assert.match(collectText(checklist), /2 豁免.*用户确认延后/);
+  assert.deepEqual(actions.at(-1), {action: 'waive', item_key: 'fail', reason: '用户确认延后'});
+  assert.match(collectText(checklist), /已豁免.*用户确认延后/);
   scoped('waive-pending').click();
-  await submitFor(scoped('reason-pending')).dispatch('submit');
+  await submitFor(scoped('waive-input-pending')).dispatch('submit');
   assert.equal(actions.at(-1).reason, '');
   nextError = '请求未授权';
   await scoped('reopen-pass').click();
   assert.equal(findElement(checklist, (el) => el.role === 'alert').textContent, '请求未授权');
   await scoped('reopen-pass').click();
-  assert.equal(checklistTask.team.acceptance_items.find((row) => row.item_key === 'pass').status, 'pending');
+  assert.equal(checklistTask.goal_ledger.items.find((row) => row.item_key === 'pass').status, 'pending');
   await scoped('delete-new').click();
-  assert.equal(checklistTask.team.acceptance_items.some((row) => row.item_key === 'new'), false);
-  assert.equal(refreshes, 5);
+  assert.equal(checklistTask.goal_ledger.items.some((row) => row.item_key === 'new'), false);
   sandbox.renderTeamFlowBar({...doneTask, session_id: 'other-checklist'});
   assert.equal(checklist._acceptanceToggle['aria-expanded'], 'false');
-  assert.match(collectText(checklist), /暂无必检项/);
+  assert.equal(checklist._acceptancePanel, null);
   sandbox.renderTeamFlowBar(checklistTask);
   assert.equal(checklist._acceptanceToggle['aria-expanded'], 'true');
   sandbox.Tatai.shareGuest = {active: true, share: {mode: 'view'}};
   sandbox.renderTeamFlowBar(checklistTask);
-  assert.doesNotMatch(collectText(checklist), /追加必检项|重开|删除|确认豁免/);
+  assert.doesNotMatch(collectText(checklist), /输入目标条目|编辑|重开|删除|新主题归档/);
   assert.match(collectText(checklist), /用户确认延后/);
   delete sandbox.Tatai.shareGuest;
   sandbox.renderTeamFlowBar({session_id: 'single-no-checklist'});
@@ -1602,30 +1595,31 @@ test('service restart recovery appears only for the current paused checkpoint', 
   sandbox.insertTeamMentionAtCursor({name: '无标识角色'});
   assert.equal(promptEl.value, '@lead ');
 
-  sandbox.renderTeamFlowBar(legacyTask);
-  checklist._acceptanceToggle.click();
-  assert.match(collectText(checklist), /同步中…/);
-  assert.doesNotMatch(collectText(checklist), /暂无必检项/);
-  assert.equal(checklist._acceptancePanel['aria-busy'], 'true');
-  sandbox.tasksHydratedFromCache = false;
-  sandbox.renderTeamFlowBar(legacyTask);
-  assert.match(collectText(checklist), /暂无必检项/);
-  assert.equal(checklist._acceptancePanel['aria-busy'], 'false');
-  sandbox.tasksHydratedFromCache = true;
   const syncedTask = {
     ...legacyTask,
-    team: {...legacyTask.team, name: '日常开发', mode: 'dynamic', acceptance_items: []},
+    goal_ledger: {epoch: 1, ledger_version: 1, slim: true, counts: {north_star_open: 1}},
+  };
+  sandbox.tasks = [syncedTask];
+  let finishGoalLoad;
+  sandbox.fetch = (url, options) => {
+    assert.equal(url, '/api/sessions/legacy-cache/goals');
+    assert.equal(options.cache, 'no-store');
+    return new Promise(resolve => { finishGoalLoad = resolve; });
   };
   sandbox.renderTeamFlowBar(syncedTask);
-  assert.doesNotMatch(collectText(checklist), /同步中…/);
-  assert.match(collectText(checklist), /暂无必检项/);
-  sandbox.tasksHydratedFromCache = false;
-  syncedTask.team.acceptance_items = checklistTask.team.acceptance_items;
-  sandbox.tasks = [syncedTask];
-  sandbox.renderTeamFlowBar(syncedTask);
-  assert.match(collectText(checklist), /0\/4 通过.*1 待验.*3 豁免/);
+  checklist._acceptanceToggle.click();
+  assert.match(collectText(checklist), /同步中…/);
+  assert.doesNotMatch(collectText(checklist), /暂无目标条目/);
+  assert.equal(checklist._acceptancePanel['aria-busy'], 'true');
+  finishGoalLoad({ok: true, _json: {ok: true, goal_ledger: {
+    ...syncedTask.goal_ledger, slim: false,
+    items: [{kind: 'north_star', item_key: 'server', status: 'pending', text: '服务器启动'}],
+  }}});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(checklist._acceptancePanel['aria-busy'], 'false');
   assert.match(collectText(checklist), /服务器启动/);
-  assert.doesNotMatch(collectText(checklist), /同步中…|暂无必检项/);
+  assert.doesNotMatch(collectText(checklist), /同步中…|暂无目标条目/);
+  sandbox.tasksHydratedFromCache = false;
   sandbox.$ = detailLookup;
 
   const gateStates = {
@@ -1822,13 +1816,13 @@ test('service restart recovery appears only for the current paused checkpoint', 
     assert.equal(collectByClass(replyHead, 'msg-team-effort-tag')[0].textContent, '本单深度：' + label);
   }
   const acceptanceSource = teamsSrc.slice(teamsSrc.indexOf('const teamAcceptanceBySession'), teamsSrc.indexOf('function renderTeamFlowBar'));
-  assert.doesNotMatch(acceptanceSource, /innerHTML|outerHTML|insertAdjacentHTML|\.style\b|setAttribute\(['"]style|window\.(?:prompt|confirm)/);
+  assert.doesNotMatch(acceptanceSource, /innerHTML|outerHTML|insertAdjacentHTML|\.style\b|setAttribute\(['"]style|window\.prompt/);
   const styleSource = fs.readFileSync(path.join(root, 'web/src/styles/teams.css'), 'utf8');
   assert.match(styleSource, /\.tm-role-card\[data-tone="#1e3a8a"\]\{border-left-color:#1e3a8a\}/i);
   assert.match(styleSource, /\.msg-team-role-pill\[data-tone="#1e3a8a"\]\{[^}]*;color:#1e3a8a\}/i);
   assert.match(styleSource, /\.team-flow-parallel-pill\[data-tone="#1e3a8a"\]\{[^}]*;color:#1e3a8a\}/i);
   assert.match(styleSource, /\.team-flow-token-summary \[data-tone="#1e3a8a"\]\{--flow-color:#1e3a8a\}/i);
-  assert.match(styleSource, /@media \(max-width: 760px\)[\s\S]*?team-acceptance-input\{font-size:16px\}/);
+  assert.match(styleSource, /@media \(max-width: 760px\)[\s\S]*?team-acceptance-input,\.team-acceptance-select\{font-size:16px\}/);
   const handoffCard = sandbox.renderTeamEventCard({team_meta: {
     kind: 'handoff', from_host: 'antigravity', from_role: '主控架构师', from_mention: 'lead',
     to_host: 'codex', to_role: '编码工程师', to_mention: 'coder',
@@ -1922,16 +1916,18 @@ test('service restart recovery appears only for the current paused checkpoint', 
   }, 'team-parallel');
   assert.equal(collectByClass(singleHandoff, 'msg-team-parallel-tag').length, 0);
 
-  // Wave 2 (2): `requires_human` badge rendering, `acceptance_add` with `requires_human: true`, & share-guest read-only
+  // A single-agent goal card supports human prerequisites and remains read-only for guests.
   const humanChecklistTask = {
     ...doneTask,
     session_id: 'checklist-human',
-    team: {
-      ...doneTask.team,
-      acceptance_items: [
+    team: null,
+    goal_ledger: {
+      epoch: 1,
+      ledger_version: 1,
+      items: [
         {item_key: 'unlock', status: 'pending', text: '需先解锁实体手机并连接调试', source: 'lead', requires_human: true},
         {item_key: 'auto', status: 'passed', text: '自动化单测通过', source: 'user', requires_human: false},
-      ],
+      ].map(item => ({...item, kind: 'north_star'})),
     },
   };
   sandbox.$ = (id) => (id === 'messages' ? messages : detail.children.find((element) => element.id === id));
@@ -1948,20 +1944,21 @@ test('service restart recovery appears only for the current paused checkpoint', 
 
   const humanActions = [];
   sandbox.fetch = async (url, options) => {
-    assert.equal(url, '/api/sessions/checklist-human/team');
+    assert.equal(url, '/api/sessions/checklist-human/goals');
     const payload = JSON.parse(options.body);
     humanActions.push(payload);
-    const rows = humanChecklistTask.team.acceptance_items.map((item) => ({...item}));
-    if (payload.action === 'acceptance_add') {
+    const rows = humanChecklistTask.goal_ledger.items.map((item) => ({...item}));
+    if (payload.action === 'add') {
       rows.push({
         item_key: 'added-' + rows.length,
+        kind: payload.kind,
         status: 'pending',
         text: payload.text,
         source: 'user',
         requires_human: Boolean(payload.requires_human),
       });
     }
-    return {ok: true, _json: {ok: true, team: {...humanChecklistTask.team, acceptance_items: rows}}};
+    return {ok: true, _json: {ok: true, goal_ledger: {...humanChecklistTask.goal_ledger, ledger_version: humanChecklistTask.goal_ledger.ledger_version + 1, items: rows}, team: null}};
   };
   const humanToggleCb = findElement(humanChecklist, (el) => el.dataset?.acceptanceFocus === 'add-human');
   const humanTextIn = findElement(humanChecklist, (el) => el.dataset?.acceptanceFocus === 'add-input');
@@ -1973,9 +1970,9 @@ test('service restart recovery appears only for the current paused checkpoint', 
   const humanForm = findElement(humanChecklist, (el) => el.tagName === 'FORM' && el.children.includes(humanTextIn));
   await humanForm.dispatch('submit');
   assert.deepEqual(JSON.parse(JSON.stringify(humanActions.at(-1))), {
-    action: 'acceptance_add',
+    action: 'add',
     text: '人工扫码登录测试账号',
-    required: true,
+    kind: 'north_star',
     requires_human: true,
   });
   assert.equal(findElement(humanChecklist, (el) => el.dataset?.acceptanceFocus === 'add-human').checked, false);
@@ -1987,9 +1984,9 @@ test('service restart recovery appears only for the current paused checkpoint', 
   plainTextIn.dispatch('input');
   await findElement(humanChecklist, (el) => el.tagName === 'FORM' && el.children.includes(plainTextIn)).dispatch('submit');
   assert.deepEqual(JSON.parse(JSON.stringify(humanActions.at(-1))), {
-    action: 'acceptance_add',
+    action: 'add',
     text: '常规自动化检查',
-    required: true,
+    kind: 'north_star',
     requires_human: false,
   });
 
@@ -2000,6 +1997,44 @@ test('service restart recovery appears only for the current paused checkpoint', 
   assert.equal(findElement(humanChecklist, (el) => el.dataset?.acceptanceFocus === 'add-input'), undefined);
   assert.equal(collectByClass(humanChecklist, 'team-acceptance-badge').filter((b) => String(b.className).includes('is-human')).length, 2);
   delete sandbox.Tatai.shareGuest;
+  const archiveTask = {...humanChecklistTask, session_id: 'single-archive'};
+  sandbox.tasks = [archiveTask];
+  sandbox.selected = archiveTask.session_id;
+  sandbox.renderTeamFlowBar(archiveTask);
+  humanChecklist._acceptanceToggle.click();
+  const archiveField = (id) => findElement(humanChecklist, (el) => el.dataset?.acceptanceFocus === id);
+  const confirmBeforeArchive = sandbox.confirm;
+  sandbox.confirm = () => true;
+  sandbox.fetch = async (url, options) => {
+    assert.equal(url, '/api/sessions/single-archive/goals');
+    const action = JSON.parse(options.body);
+    assert.deepEqual(action, {action: 'archive_epoch'});
+    return {ok: true, _json: {ok: true, team: null, goal_ledger: {
+      epoch: 2, ledger_version: archiveTask.goal_ledger.ledger_version + 1, items: [], pending_messages: [],
+    }}};
+  };
+  await archiveField('archive').click();
+  sandbox.confirm = confirmBeforeArchive;
+  assert.equal(humanChecklist.hidden, false);
+  assert.match(collectText(humanChecklist), /主题 #2.*暂无目标条目/);
+  humanChecklist._acceptanceToggle.click();
+  assert.equal(humanChecklist.hidden, false);
+  humanChecklist._acceptanceToggle.click();
+  sandbox.fetch = async (url, options) => {
+    assert.equal(url, '/api/sessions/single-archive/goals');
+    const action = JSON.parse(options.body);
+    assert.deepEqual(action, {action: 'add', kind: 'north_star', text: '新主题目标', requires_human: false});
+    return {ok: true, _json: {ok: true, team: null, goal_ledger: {
+      ...archiveTask.goal_ledger, ledger_version: archiveTask.goal_ledger.ledger_version + 1,
+      items: [{item_key: 'new-goal', kind: 'north_star', status: 'pending', text: action.text}],
+    }}};
+  };
+  const archiveInput = archiveField('add-input');
+  archiveInput.value = '新主题目标';
+  archiveInput.dispatch('input');
+  await findElement(humanChecklist, (el) => el.tagName === 'FORM' && el.children.includes(archiveInput)).dispatch('submit');
+  assert.match(collectText(humanChecklist), /新主题目标/);
+
   sandbox.fetch = prevFetch;
   sandbox.$ = detailLookup;
 
@@ -2234,8 +2269,8 @@ test('service restart recovery appears only for the current paused checkpoint', 
   assert.equal(slimParallel.team.active_roles.length, 3);
   assert.equal(slimParallel.team.active_roles[0].mention, 'reviewer');
   const slimHuman = cacheEnv.slimTaskForCache(humanChecklistTask);
-  assert.equal(slimHuman.team.acceptance_items[0].requires_human, true);
-  assert.equal(Object.hasOwn(slimHuman.team.acceptance_items[1], 'requires_human'), false);
+  assert.equal(slimHuman.goal_ledger.items[0].requires_human, true);
+  assert.equal(slimHuman.goal_ledger.items[1].requires_human, false);
 
   const usageBadge = makeEl('span');
   const detailUsageEl = makeEl('span');
@@ -2314,30 +2349,32 @@ test('service restart recovery appears only for the current paused checkpoint', 
   }, false);
   assert.equal(collectByClass(badVerifyHead, 'msg-team-verify-tag').length, 0);
 
-  // Light-gate badge in `.team-gate-meta`
-  const lightGateCard = sandbox.renderTeamEventCard({
-    team_meta: {
-      kind: 'gate',
-      gate_verdict: 'PASS',
-      model: 'gpt-6.2-sol',
-      effort: 'medium',
-      gate_tier: 'light',
-      summary: '局部变更已轻量复核通过',
-    },
-  }, 'team-1');
-  const lightMeta = collectByClass(lightGateCard, 'team-gate-meta')[0];
-  assert.ok(lightMeta);
-  assert.match(lightMeta.textContent, /轻量复核/);
-  const fullGateCard = sandbox.renderTeamEventCard({
-    team_meta: {
-      kind: 'gate',
-      gate_verdict: 'PASS',
-      model: 'gpt-6.2-sol',
-      effort: 'xhigh',
-      gate_tier: 'full',
-    },
-  }, 'team-1');
-  assert.doesNotMatch(collectByClass(fullGateCard, 'team-gate-meta')[0].textContent, /轻量复核/);
+  // Current and historical gate metadata share one display label.
+  for (const tierMeta of [
+    {},
+    {gate_tier: 'light'},
+    {gate_tier: 'full'},
+    {gate_tier: 'light', tier_reason: 'worktree_deploy_continue_guard'},
+  ]) {
+    const card = sandbox.renderTeamEventCard({team_meta: {kind: 'gate', gate_verdict: 'PASS',
+      model: 'gpt-6.2-sol', effort: 'medium', ...tierMeta}}, 'team-1');
+    assert.equal(collectByClass(card, 'team-gate-meta')[0].textContent, 'gpt-6.2-sol · 中 · 自动复核');
+  }
+  const plainPassCard = sandbox.renderTeamEventCard({team_meta: {kind: 'gate', gate_verdict: 'PASS'}}, 'team-1');
+  assert.equal(collectByClass(plainPassCard, 'team-gate-meta')[0].textContent, '自动复核');
+  for (const snippet of [
+    ' 修复  登录\n<tower-async-watch-status>内部状态</tower-async-watch-status>  超时 ',
+    '修复 登录 超时 <tower-async-watch-status>未闭合状态',
+    '修复 登录 超时 <tower-async-watch-paused',
+    '<tower-async-watch-paused>内部暂停</tower-async-watch-paused>修复 登录 超时',
+  ]) {
+    const card = sandbox.renderTeamEventCard({team_meta: {kind: 'gate', gate_verdict: 'REJECT',
+      target_goal_snippet: snippet}}, 'team-1');
+    assert.equal(collectByClass(card, 'team-gate-goal')[0].textContent, '对照本轮目标：修复 登录 超时');
+  }
+  const emptyGoalCard = sandbox.renderTeamEventCard({team_meta: {kind: 'gate', gate_verdict: 'FUSE_WARNING',
+    target_goal_snippet: '<tower-async-watch-status>内部状态</tower-async-watch-status>'}}, 'team-1');
+  assert.equal(collectByClass(emptyGoalCard, 'team-gate-goal').length, 0);
 
   // Plain-language Final Gate reject / fuse cards, legacy summary sanitizer, and XSS safety
   assert.equal(
@@ -2374,7 +2411,7 @@ test('service restart recovery appears only for the current paused checkpoint', 
   const rejectCard = sandbox.renderTeamEventCard({team_meta: rejectMeta}, 'team-1');
   assert.equal(collectByClass(rejectCard, 'team-gate-title')[0].textContent, '自动复核未通过 · 已退回补充');
   const rejectMetaLine = collectByClass(rejectCard, 'team-gate-meta')[0].textContent;
-  assert.match(rejectMetaLine, /第 1\/2 次.*gpt-6\.2-sol.*中.*轻量复核.*同宿主复核/);
+  assert.equal(rejectMetaLine, '第 1/2 次 · gpt-6.2-sol · 中 · 自动复核 · 同宿主复核');
 
   const rejectGoal = collectByClass(rejectCard, 'team-gate-goal')[0];
   assert.ok(rejectGoal);
@@ -2421,15 +2458,14 @@ test('service restart recovery appears only for the current paused checkpoint', 
       target_goal_snippet: '验证移动端布局',
       summary: '执行与验证角色的原始回执共 0 条，省略 0 条。',
       hard_issues: [{action_required: 'needs_user_waiver', item_text: '真机验证', reason: '无真机连接'}],
-      next_step_hint: '自定义下一步提示 <script>bad()</script>',
+      next_step_hint: '等待人工裁决后继续。',
     },
   }, 'team-1');
-  assert.equal(collectByClass(fuseCustomCard, 'team-gate-title')[0].textContent, '自动复核未通过 · 请你确认');
+  assert.equal(collectByClass(fuseCustomCard, 'team-gate-title')[0].textContent, '自动复核未通过 · 附提醒');
   assert.equal(collectByClass(fuseCustomCard, 'team-gate-goal')[0].textContent, '对照本轮目标：验证移动端布局');
   assert.equal(collectByClass(fuseCustomCard, 'team-gate-summary')[0].textContent, '执行与验证角色的原始回执共 0 条，省略 0 条。');
-  const fuseCustomNext = collectByClass(fuseCustomCard, 'team-gate-next')[0];
-  assert.equal(fuseCustomNext.textContent, '自定义下一步提示 <script>bad()</script>');
-  assert.equal(fuseCustomNext.children.length, 0);
+  const fuseNext = '已达自动复核打回上限，当前回复已直接展示。如仍有未处理项，可直接追问。';
+  assert.equal(collectByClass(fuseCustomCard, 'team-gate-next')[0].textContent, fuseNext);
 
   const fuseFallbackCard = sandbox.renderTeamEventCard({
     team_meta: {
@@ -2440,12 +2476,12 @@ test('service restart recovery appears only for the current paused checkpoint', 
   }, 'team-1');
   assert.equal(
     collectByClass(fuseFallbackCard, 'team-gate-next')[0].textContent,
-    '已达自动打回上限，下方/上方将直接展示当前回复；你可继续追问，或在顶部验收清单中豁免或删除不适用项。',
+    fuseNext,
   );
-  assert.equal(collectByClass(fullGateCard, 'team-gate-title')[0].textContent, '终验通过');
-  assert.equal(collectByClass(fullGateCard, 'team-gate-issues').length, 0);
-  assert.equal(collectByClass(fullGateCard, 'team-gate-goal').length, 0);
-  assert.equal(collectByClass(fullGateCard, 'team-gate-next').length, 0);
+  assert.equal(collectByClass(plainPassCard, 'team-gate-title')[0].textContent, '终验通过');
+  assert.equal(collectByClass(plainPassCard, 'team-gate-issues').length, 0);
+  assert.equal(collectByClass(plainPassCard, 'team-gate-goal').length, 0);
+  assert.equal(collectByClass(plainPassCard, 'team-gate-next').length, 0);
 
   // PASS with advisory_notes renders gentle non-blocking transparent reminders
   const advisoryPassCard = sandbox.renderTeamEventCard({
@@ -2911,6 +2947,29 @@ test('service restart recovery appears only for the current paused checkpoint', 
     const final = {...event('role_reply'), text: '交付完成'};
     const render = (items) => { foldScope.serverMessages = items; foldScope.renderConversation(); };
     const at = (index) => messages.querySelector(`[data-scroll-key="server-${index}"]`);
+
+    render([user, gate('PASS'), final]);
+    const silentPass = at(1);
+    assert.equal(collectByClass(messages, 'team-orchestration-group').length, 0);
+    assert.equal(silentPass.hidden, true);
+    render([user, gate('PASS'), handoff, final]);
+    assert.equal(at(1), silentPass, 'cached gate node must be reused');
+    assert.equal(at(1).hidden, false, 'cached silent PASS must become visible inside a real orchestration');
+    assert.equal(collectByClass(messages, 'team-orchestration-group').length, 1);
+    render([user, gate('PASS'), final]);
+    assert.equal(at(1).hidden, true);
+    const advisoryPass = event('gate', {gate_verdict: 'PASS', advisory_notes: [{reason: '待部署后验证'}]});
+    render([user, advisoryPass, final]);
+    assert.equal(at(1).hidden, false);
+    assert.equal(collectByClass(messages, 'team-orchestration-group').length, 1);
+    render([user, event('gate', {gate_verdict: 'PASS', disclosed_blocker_pass: true}), final]);
+    assert.equal(at(1).hidden, false);
+    assert.equal(collectByClass(messages, 'team-orchestration-group').length, 1);
+    render([user, handoff, gate('PASS'), final]);
+    assert.equal(at(2).hidden, false);
+    assert.equal(collectByClass(messages, 'team-orchestration-group').length, 1);
+    assert.equal(foldScope.isPlainPassGateItem({kind: 'gate', gate_verdict: 'PASS'}), true);
+    assert.equal(foldScope.isPlainPassGateItem({kind: 'gate', gate_verdict: 'PASS', advisory_notes: ['注意']}), false);
 
     render([user, handoff, step, plan, gate('PASS'), gate('REJECT'), final]);
     let [group] = collectByClass(messages, 'team-orchestration-group');
@@ -4026,4 +4085,39 @@ test('service restart recovery appears only for the current paused checkpoint', 
 })().catch((err) => {
   console.error(err);
   process.exit(1);
+});
+
+test('delegation parse checkpoint explains failure and reuses checkpoint dispatch', async () => {
+  const ctx = vm.createContext({document: sandbox.document});
+  vm.runInContext(teamsSrc, ctx);
+  const reason = '3 条派单失败：首条目标角色无效 <img src=x>';
+  const cp = {kind: 'delegation_parse_error', checkpoint_id: 'cp-parse', reason, next_role_id: 'lead'};
+  const task = {session_id: 'team-parse', status: 'completed', team: {
+    enabled: true, status: 'paused_checkpoint', mode: 'dynamic', checkpoint: cp,
+    roles: [{id: 'lead', mention: 'lead', name: '主控', host: 'codex'}],
+  }};
+  ctx.tasks = [task];
+  const item = {text: '不要覆盖详细原因', team_meta: {kind: 'checkpoint', checkpoint_kind: cp.kind, checkpoint_id: cp.checkpoint_id}};
+  const card = ctx.renderTeamEventCard(item, task.session_id);
+  assert.match(card.className, /is-warning/);
+  assert.match(collectText(card), /已拦截：主控派单指令解析异常，未能启动执行角色/);
+  assert.ok(collectText(card).includes(reason));
+  const buttons = collectButtons(card);
+  assert.equal(buttons.length, 1);
+  assert.equal(buttons[0].textContent, '重新派发');
+  // Spy at the existing shared checkpoint action; no separate recovery protocol.
+  ctx.continueTeamCheckpoint = (...args) => { ctx.dispatched = args; };
+  buttons[0].click();
+  assert.equal(ctx.dispatched[0], task.session_id);
+  assert.equal(ctx.dispatched[1], '');
+  assert.equal(ctx.dispatched[3].btn, buttons[0]);
+  const summary = ctx.teamStateSummaryText(task);
+  assert.ok(summary.includes(reason));
+  assert.match(summary, /重新派发/);
+  const flow = ctx.buildTeamFlowModel(task, [item]);
+  assert.match(flow.headline, /已拦截.*未能启动执行角色/);
+  assert.ok(flow.headline.includes(reason));
+  assert.ok(flow.nodes.some(n => n.subtext === '重新派发' && n.state === 'paused'));
+  task.team.checkpoint = {...cp, checkpoint_id: 'cp-new'};
+  assert.equal(collectButtons(ctx.renderTeamEventCard(item, task.session_id)).length, 0);
 });

@@ -1,6 +1,7 @@
 """HTTP handlers for the session list: projects, image uploads, read and archive marks, outbox dismissal,
 and in-web file previews."""
 import errno
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -30,8 +31,12 @@ from tatai.remote.storage import StorageError
 
 PINNED_SESSIONS_FILENAME = 'pinned-sessions.json'
 CUSTOM_TITLES_FILENAME = 'custom-titles.json'
+SESSION_TOPICS_FILENAME = 'session-topics.json'
 UI_PREFERENCES_FILENAME = 'ui-preferences.json'
 _UI_PREF_ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
+_TOPIC_KEY_RE = re.compile(r'^[^\s\x00-\x1f\x7f]{1,128}$')
+TOPIC_SOURCE_KINDS = frozenset({'manual', 'feishu_group', 'feishu_dm'})
+TOPIC_FIELDS = ('group_id', 'group_name', 'topic_key', 'topic_title', 'source_kind', 'summary_one_liner')
 _UI_PREF_UNSET = object()
 _MAX_KNOWN_COMPUTERS = 24
 
@@ -94,11 +99,122 @@ def normalize_known_computers(raw):
     return list(computers.values())
 
 
+def can_sync_private_ui_preferences(handler):
+    principal = handler.current_principal()
+    return (principal.authenticated and principal.kind != 'share_guest'
+            and (principal.is_local or principal.kind == 'remote_device'))
+
+
+def normalize_quick_links(raw):
+    if not isinstance(raw, list) or len(raw) > 12:
+        raise ValueError('quick_links')
+    links = []
+    ids = set()
+    for item in raw:
+        if not isinstance(item, dict) or item.keys() - {'id', 'label', 'url'}:
+            raise ValueError('quick_links')
+        label, url = item.get('label'), item.get('url')
+        label = ' '.join(label.split()) if isinstance(label, str) else ''
+        if not 1 <= len(label) <= 32 or re.search(r'[\ud800-\udfff]', label):
+            raise ValueError('quick_links.label')
+        if (not isinstance(url, str) or len(url) > 2048
+                or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF
+                       for ch in url)):
+            raise ValueError('quick_links.url')
+        try:
+            parts = urlsplit(url)
+            valid_url = parts.scheme.lower() in ('http', 'https') and parts.netloc
+        except ValueError:
+            valid_url = False
+        if not valid_url:
+            raise ValueError('quick_links.url')
+        link = {'label': label, 'url': url}
+        if 'id' in item:
+            link_id = item['id']
+            if not isinstance(link_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', link_id) or link_id in ids:
+                raise ValueError('quick_links.id')
+            ids.add(link_id)
+            link['id'] = link_id
+        links.append(link)
+    for index, link in enumerate(links):
+        if 'id' in link:
+            continue
+        seed = json.dumps([link['label'], link['url'], index]).encode('ascii')
+        stem = 'ql_' + sha256(seed).hexdigest()[:12]
+        link_id = stem
+        suffix = 0
+        while link_id in ids:
+            suffix += 1
+            link_id = f'{stem}_{suffix}'
+        ids.add(link_id)
+        link['id'] = link_id
+    return links
+
+
 def _merge_known_computers(preferred, previous):
     combined = {item['agent_id']: dict(item) for item in preferred}
     for item in previous:
         combined[item['agent_id']] = {**item, **combined.get(item['agent_id'], {})}
     return list(combined.values())[:_MAX_KNOWN_COMPUTERS]
+
+
+def _file_persist_lock(board):
+    return vars(board).setdefault('_file_persist_lock', threading.Lock())
+
+
+def _persist_session_json(path, value, *, ensure_ascii=False):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        existing = path.lstat()
+        if not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.getuid():
+            raise PermissionError(f'refusing unsafe {path.stem} target')
+    except FileNotFoundError:
+        pass
+    temporary = path.with_name(f'.{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp')
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    descriptor = os.open(temporary, flags, 0o600)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
+            descriptor = -1
+            json.dump(value, output, ensure_ascii=ensure_ascii)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        if descriptor >= 0:
+            os.close(descriptor)
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _peer_file_stamp(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return info.st_mtime_ns, info.st_size, info.st_ino, info.st_ctime_ns
+
+
+def _load_local_peers(board):
+    store = PeerStore(paths.DATA_DIR)
+    path = store._path()
+    lock = vars(board).setdefault('_ui_peer_cache_lock', threading.Lock())
+    with lock:
+        try:
+            stamp = _peer_file_stamp(path)
+            cached = getattr(board, '_ui_peer_cache', None)
+            if cached is not None and cached[:2] == (path, stamp):
+                return cached[2]
+            peers = normalize_known_computers(store.load())
+            if _peer_file_stamp(path) == stamp:
+                board._ui_peer_cache = (path, stamp, peers)
+        except (OSError, StorageError):
+            return []
+    return peers
 
 
 def _load_stored_ui_preferences(board):
@@ -107,56 +223,72 @@ def _load_stored_ui_preferences(board):
     with board.lock:
         prefs = getattr(board, 'ui_preferences', None)
         loaded_path = getattr(board, '_ui_preferences_path', None)
-        if prefs is None or loaded_path != prefs_path:
-            prefs = {'computer_order': [], 'computer_order_updated_at': 0, 'known_computers': []}
-            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
-            fd = -1
-            try:
-                fd = os.open(str(prefs_path), flags)
-                info = os.fstat(fd)
-                if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_size <= 256 * 1024:
-                    with os.fdopen(fd, 'r', encoding='utf-8') as handle:
-                        fd = -1
-                        raw = json.load(handle)
-                    if isinstance(raw, dict):
-                        order = normalize_computer_order(raw.get('computer_order'))
-                        raw_ts = raw.get('computer_order_updated_at', 0)
-                        ts = int(raw_ts) if type(raw_ts) in (int, float) and 0 < raw_ts <= 1e15 else 0
-                        known = raw.get('known_computers')
-                        prefs = {
-                            'computer_order': order,
-                            'computer_order_updated_at': ts,
-                            'known_computers': normalize_known_computers(known) if isinstance(known, list) else [],
-                        }
-            except (OSError, ValueError):
-                pass
-            finally:
-                if fd >= 0:
-                    os.close(fd)
+        if prefs is not None and loaded_path == prefs_path:
+            return prefs
+    prefs = {'computer_order': [], 'computer_order_updated_at': 0, 'known_computers': [],
+             'quick_links': [], 'quick_links_updated_at': 0}
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    fd = -1
+    try:
+        fd = os.open(str(prefs_path), flags)
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_size <= 256 * 1024:
+            with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+                fd = -1
+                raw = json.load(handle)
+            if isinstance(raw, dict):
+                order = normalize_computer_order(raw.get('computer_order'))
+                raw_ts = raw.get('computer_order_updated_at', 0)
+                ts = int(raw_ts) if type(raw_ts) in (int, float) and 0 < raw_ts <= 1e15 else 0
+                known = raw.get('known_computers')
+                prefs.update({
+                    'computer_order': order,
+                    'computer_order_updated_at': ts,
+                    'known_computers': normalize_known_computers(known) if isinstance(known, list) else [],
+                })
+                try:
+                    prefs['quick_links'] = normalize_quick_links(raw.get('quick_links', []))
+                except ValueError:
+                    pass
+                else:
+                    ts = raw.get('quick_links_updated_at', 0)
+                    if type(ts) is int and 0 <= ts <= 10**15:
+                        prefs['quick_links_updated_at'] = ts
+    except (OSError, ValueError):
+        pass
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    with board.lock:
+        if getattr(board, 'ui_preferences', None) is None or getattr(board, '_ui_preferences_path', None) != prefs_path:
             board.ui_preferences = prefs
             board._ui_preferences_path = prefs_path
+        prefs = board.ui_preferences
         return prefs
 
 
-def load_ui_preferences(board, *, include_known_computers=True):
+def load_ui_preferences(board, *, include_known_computers=True, include_quick_links=None):
     prefs = _load_stored_ui_preferences(board)
     result = {
         'computer_order': list(prefs['computer_order']),
         'computer_order_updated_at': prefs['computer_order_updated_at'],
     }
     if include_known_computers:
-        try:
-            local_peers = normalize_known_computers(PeerStore(paths.DATA_DIR).load())
-        except (OSError, StorageError):
-            local_peers = []
+        local_peers = _load_local_peers(board)
         result['known_computers'] = _merge_known_computers(local_peers, prefs.get('known_computers', []))
+    if include_quick_links is None:
+        include_quick_links = include_known_computers
+    if include_quick_links:
+        result['quick_links'] = [dict(link) for link in prefs.get('quick_links', [])]
+        result['quick_links_updated_at'] = prefs.get('quick_links_updated_at', 0)
     return result
 
 
 def save_ui_preferences(
     board, computer_order=_UI_PREF_UNSET, computer_order_updated_at=None, known_computers=_UI_PREF_UNSET,
+    quick_links=_UI_PREF_UNSET,
 ):
-    """Persist tab order and synced computer metadata, then notify watching streams."""
+    """Persist interface preferences and notify watching streams."""
     if computer_order is not _UI_PREF_UNSET:
         order = normalize_computer_order(computer_order)
         if computer_order_updated_at is None:
@@ -166,50 +298,24 @@ def save_ui_preferences(
         else:
             raise ValueError('computer_order_updated_at')
     known = normalize_known_computers(known_computers) if known_computers is not _UI_PREF_UNSET else []
+    links = normalize_quick_links(quick_links) if quick_links is not _UI_PREF_UNSET else None
     prefs_path = paths.DATA_DIR / UI_PREFERENCES_FILENAME
-    with board.lock:
+    with _file_persist_lock(board):
         current = _load_stored_ui_preferences(board)
         next_prefs = dict(current)
         if computer_order is not _UI_PREF_UNSET and incoming_ts >= current['computer_order_updated_at']:
             next_prefs.update(computer_order=order, computer_order_updated_at=incoming_ts)
         if known:
             next_prefs['known_computers'] = _merge_known_computers(known, current.get('known_computers', []))
+        if links is not None and links != current.get('quick_links', []):
+            next_prefs.update(quick_links=links, quick_links_updated_at=max(
+                int(time.time() * 1000), current.get('quick_links_updated_at', 0) + 1))
         if next_prefs == current:
             return False
-        prefs_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            existing = os.lstat(str(prefs_path))
-            if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.getuid():
-                raise PermissionError('refusing unsafe ui-preferences target')
-        except FileNotFoundError:
-            pass
-        temporary = prefs_path.with_name(f'.{prefs_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp')
-        flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, 'O_NOFOLLOW', 0)
-            | getattr(os, 'O_CLOEXEC', 0)
-        )
-        descriptor = os.open(str(temporary), flags, 0o600)
-        try:
-            os.fchmod(descriptor, 0o600)
-            with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
-                descriptor = -1
-                json.dump(next_prefs, output, ensure_ascii=False)
-                output.flush()
-                os.fsync(output.fileno())
-        except BaseException:
-            if descriptor >= 0:
-                os.close(descriptor)
-            try:
-                temporary.unlink()
-            except OSError:
-                pass
-            raise
-        os.replace(temporary, prefs_path)
-        board.ui_preferences = next_prefs
-        board._ui_preferences_path = prefs_path
+        _persist_session_json(prefs_path, next_prefs)
+        with board.lock:
+            board.ui_preferences = next_prefs
+            board._ui_preferences_path = prefs_path
     events = getattr(board, 'events', None)
     if events is not None:
         with events:
@@ -226,36 +332,210 @@ def normalize_custom_title(raw):
     return ' '.join(raw.split())[:120]
 
 
+def normalize_topic_field(key, raw):
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f'invalid {key}')
+    if key in ('group_id', 'topic_key'):
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        if not _TOPIC_KEY_RE.fullmatch(cleaned):
+            raise ValueError(f'invalid {key}')
+        return cleaned
+    if key == 'source_kind':
+        cleaned = raw.strip().lower()
+        if not cleaned:
+            return None
+        if cleaned not in TOPIC_SOURCE_KINDS:
+            raise ValueError('invalid source_kind')
+        return cleaned
+    limit = 280 if key == 'summary_one_liner' else 120
+    cleaned = ' '.join(raw.split())[:limit]
+    return cleaned or None
+
+
+def normalize_topic_patch(raw, *, require_any=False):
+    if not isinstance(raw, dict):
+        raise ValueError('topic payload must be an object')
+    patch = {}
+    for key in TOPIC_FIELDS:
+        if key in raw:
+            patch[key] = normalize_topic_field(key, raw[key])
+    if require_any and not patch:
+        raise ValueError('at least one topic field is required')
+    return patch
+
+
+def extract_launch_topic_patch(payload):
+    if not isinstance(payload, dict):
+        return {}
+    patch = normalize_topic_patch(payload, require_any=False)
+    return {key: value for key, value in patch.items() if value is not None}
+
+
+def _clean_stored_topic_entry(raw):
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for key in TOPIC_FIELDS:
+        if key in raw:
+            try:
+                value = normalize_topic_field(key, raw[key])
+            except ValueError:
+                continue
+            if value is not None:
+                out[key] = value
+    return out
+
+
+def load_session_topics(board):
+    """Return the in-memory {session_id: topic_meta_dict} map on `board`, lazily loaded from disk."""
+    topics_path = paths.DATA_DIR / SESSION_TOPICS_FILENAME
+    with board.lock:
+        topics = getattr(board, 'session_topics', None)
+        loaded_path = getattr(board, '_session_topics_path', None)
+        if topics is not None and loaded_path == topics_path:
+            return {sid: dict(val) for sid, val in topics.items() if isinstance(val, dict)}
+    topics = {}
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    fd = -1
+    try:
+        fd = os.open(str(topics_path), flags)
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_size <= 8 * 1024 * 1024:
+            with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+                fd = -1
+                raw = json.load(handle)
+            if isinstance(raw, dict):
+                for sid, val in raw.items():
+                    if isinstance(sid, str):
+                        cleaned = _clean_stored_topic_entry(val)
+                        if cleaned:
+                            topics[sid] = cleaned
+    except (OSError, ValueError):
+        topics = {}
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    with board.lock:
+        if getattr(board, 'session_topics', None) is None or getattr(board, '_session_topics_path', None) != topics_path:
+            board.session_topics = topics
+            board._session_topics_path = topics_path
+        current = board.session_topics
+        return {sid: dict(val) for sid, val in current.items() if isinstance(val, dict)}
+
+
+def set_session_topic(board, session_id, raw_patch, *, require_existing=True):
+    """Merge lightweight group/topic metadata for a session and persist atomically."""
+    patch = normalize_topic_patch(raw_patch, require_any=require_existing)
+    if not patch:
+        existing = load_session_topics(board).get(session_id, {})
+        return True, {key: existing.get(key) for key in TOPIC_FIELDS}
+    topics_path = paths.DATA_DIR / SESSION_TOPICS_FILENAME
+    with _file_persist_lock(board):
+        with board.lock:
+            if require_existing and session_id not in board.sessions:
+                return False, None
+        topics = load_session_topics(board)
+        merged = dict(topics.get(session_id) or {})
+        for key, value in patch.items():
+            if value is None:
+                merged.pop(key, None)
+            else:
+                merged[key] = value
+        if merged:
+            topics[session_id] = merged
+        else:
+            topics.pop(session_id, None)
+        _persist_session_json(topics_path, topics)
+        with board.lock:
+            if merged:
+                board.session_topics[session_id] = dict(merged)
+            else:
+                board.session_topics.pop(session_id, None)
+    events = getattr(board, 'events', None)
+    if events is not None:
+        with events:
+            board.event_seq = getattr(board, 'event_seq', 0) + 1
+            events.notify_all()
+    return True, {key: merged.get(key) for key in TOPIC_FIELDS}
+
+
+def apply_topic_fields(target, meta):
+    if not isinstance(meta, dict) or not meta:
+        return target
+    for key in TOPIC_FIELDS:
+        value = meta.get(key)
+        if value:
+            target[key] = value
+    return target
+
+
+def build_recent_topics(sessions, *, group_id=None, source_kind=None, limit=20, include_archived=False):
+    """Return lightweight recent topic directory rows without concatenating session transcripts."""
+    filtered = []
+    for task in sessions:
+        if not isinstance(task, dict) or task.get('is_repo_integrator'):
+            continue
+        if not include_archived and task.get('board_archived'):
+            continue
+        if group_id is not None and task.get('group_id') != group_id:
+            continue
+        if source_kind is not None and task.get('source_kind') != source_kind:
+            continue
+        updated_at = task.get('updated_at') or task.get('last_activity_at') or task.get('created_at') or 0
+        filtered.append((float(updated_at) if isinstance(updated_at, (int, float)) else 0.0, task))
+    filtered.sort(key=lambda pair: (pair[0], str(pair[1].get('session_id') or '')), reverse=True)
+    cap = max(1, min(100, int(limit)))
+    items = []
+    for updated_at, task in filtered[:cap]:
+        items.append({
+            'session_id': task.get('session_id'),
+            'topic_title': task.get('topic_title') or task.get('custom_title') or task.get('title') or '',
+            'topic_key': task.get('topic_key') or None,
+            'summary_one_liner': task.get('summary_one_liner') or None,
+            'status': task.get('status') or 'unknown',
+            'updated_at': updated_at,
+        })
+    return items
+
+
 def load_custom_titles(board):
     """Return the in-memory {session_id: custom_title} map on `board`, lazily loaded from disk."""
     titles_path = paths.DATA_DIR / CUSTOM_TITLES_FILENAME
     with board.lock:
         titles = getattr(board, 'custom_titles', None)
         loaded_path = getattr(board, '_custom_titles_path', None)
-        if titles is None or loaded_path != titles_path:
-            titles = {}
-            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
-            fd = -1
-            try:
-                fd = os.open(str(titles_path), flags)
-                info = os.fstat(fd)
-                if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_size <= 4 * 1024 * 1024:
-                    with os.fdopen(fd, 'r', encoding='utf-8') as handle:
-                        fd = -1
-                        raw = json.load(handle)
-                    if isinstance(raw, dict):
-                        for sid, val in raw.items():
-                            if isinstance(sid, str) and isinstance(val, str):
-                                cleaned = ' '.join(val.split())[:120]
-                                if cleaned:
-                                    titles[sid] = cleaned
-            except (OSError, ValueError):
-                titles = {}
-            finally:
-                if fd >= 0:
-                    os.close(fd)
+        if titles is not None and loaded_path == titles_path:
+            return dict(titles)
+    titles = {}
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    fd = -1
+    try:
+        fd = os.open(str(titles_path), flags)
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_size <= 4 * 1024 * 1024:
+            with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+                fd = -1
+                raw = json.load(handle)
+            if isinstance(raw, dict):
+                for sid, val in raw.items():
+                    if isinstance(sid, str) and isinstance(val, str):
+                        cleaned = ' '.join(val.split())[:120]
+                        if cleaned:
+                            titles[sid] = cleaned
+    except (OSError, ValueError):
+        titles = {}
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    with board.lock:
+        if getattr(board, 'custom_titles', None) is None or getattr(board, '_custom_titles_path', None) != titles_path:
             board.custom_titles = titles
             board._custom_titles_path = titles_path
+        titles = board.custom_titles
         return dict(titles)
 
 
@@ -263,50 +543,25 @@ def set_custom_session_title(board, session_id, title):
     """Persist a board-only custom title for an observed session and advance `event_seq` for live sync."""
     normalized = normalize_custom_title(title)
     titles_path = paths.DATA_DIR / CUSTOM_TITLES_FILENAME
-    with board.lock:
-        task = board.sessions.get(session_id)
-        if task is None:
-            return False, None, ''
-        load_custom_titles(board)
-        titles = board.custom_titles
+    with _file_persist_lock(board):
+        with board.lock:
+            task = board.sessions.get(session_id)
+            if task is None:
+                return False, None, ''
+            auto_title = task.get('title') or ''
+        titles = load_custom_titles(board)
         if normalized:
             titles[session_id] = normalized
         else:
             titles.pop(session_id, None)
-        titles_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            existing = os.lstat(str(titles_path))
-            if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.getuid():
-                raise PermissionError('refusing unsafe custom-titles target')
-        except FileNotFoundError:
-            pass
-        temporary = titles_path.with_name(f'.{titles_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp')
-        flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, 'O_NOFOLLOW', 0)
-            | getattr(os, 'O_CLOEXEC', 0)
-        )
-        descriptor = os.open(str(temporary), flags, 0o600)
-        try:
-            os.fchmod(descriptor, 0o600)
-            with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
-                descriptor = -1
-                json.dump(titles, output, ensure_ascii=False)
-                output.flush()
-                os.fsync(output.fileno())
-        except BaseException:
-            if descriptor >= 0:
-                os.close(descriptor)
-            try:
-                temporary.unlink()
-            except OSError:
-                pass
-            raise
-        os.replace(temporary, titles_path)
-        auto_title = task.get('title') or ''
-        custom_title = titles.get(session_id) or None
+        _persist_session_json(titles_path, titles)
+        with board.lock:
+            # Retain the event-tracking map and mark only the changed session.
+            if normalized:
+                board.custom_titles[session_id] = normalized
+            else:
+                board.custom_titles.pop(session_id, None)
+        custom_title = normalized or None
     events = getattr(board, 'events', None)
     if events is not None:
         with events:
@@ -375,41 +630,45 @@ def load_pinned_sessions(board):
     with board.lock:
         marks = getattr(board, 'pinned_sessions', None)
         loaded_path = getattr(board, '_pinned_sessions_path', None)
-        if marks is None or loaded_path != pinned_path:
-            marks = {}
-            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
-            fd = -1
-            try:
-                fd = os.open(str(pinned_path), flags)
-                info = os.fstat(fd)
-                if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_size <= 4 * 1024 * 1024:
-                    with os.fdopen(fd, 'r', encoding='utf-8') as handle:
-                        fd = -1
-                        raw = json.load(handle)
-                    if isinstance(raw, dict):
-                        marks = {
-                            sid: float(ts)
-                            for sid, ts in raw.items()
-                            if isinstance(sid, str) and isinstance(ts, (int, float)) and not isinstance(ts, bool)
-                        }
-            except (OSError, ValueError):
-                marks = {}
-            finally:
-                if fd >= 0:
-                    os.close(fd)
+        if marks is not None and loaded_path == pinned_path:
+            return dict(marks)
+    marks = {}
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    fd = -1
+    try:
+        fd = os.open(str(pinned_path), flags)
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_size <= 4 * 1024 * 1024:
+            with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+                fd = -1
+                raw = json.load(handle)
+            if isinstance(raw, dict):
+                marks = {
+                    sid: float(ts)
+                    for sid, ts in raw.items()
+                    if isinstance(sid, str) and isinstance(ts, (int, float)) and not isinstance(ts, bool)
+                }
+    except (OSError, ValueError):
+        marks = {}
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    with board.lock:
+        if getattr(board, 'pinned_sessions', None) is None or getattr(board, '_pinned_sessions_path', None) != pinned_path:
             board.pinned_sessions = marks
             board._pinned_sessions_path = pinned_path
+        marks = board.pinned_sessions
         return dict(marks)
 
 
 def set_pinned_session(board, session_id, pinned):
     """Persist pin state for an observed session and advance `event_seq` for live cross-device sync."""
     pinned_path = paths.DATA_DIR / PINNED_SESSIONS_FILENAME
-    with board.lock:
-        if session_id not in board.sessions:
-            return False, None
-        load_pinned_sessions(board)
-        marks = board.pinned_sessions
+    with _file_persist_lock(board):
+        with board.lock:
+            if session_id not in board.sessions:
+                return False, None
+        marks = load_pinned_sessions(board)
         if pinned:
             ts = marks.get(session_id)
             if not isinstance(ts, (int, float)):
@@ -418,38 +677,9 @@ def set_pinned_session(board, session_id, pinned):
         else:
             marks.pop(session_id, None)
             ts = None
-        pinned_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            existing = os.lstat(str(pinned_path))
-            if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.getuid():
-                raise PermissionError('refusing unsafe pinned-sessions target')
-        except FileNotFoundError:
-            pass
-        temporary = pinned_path.with_name(f'.{pinned_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp')
-        flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, 'O_NOFOLLOW', 0)
-            | getattr(os, 'O_CLOEXEC', 0)
-        )
-        descriptor = os.open(str(temporary), flags, 0o600)
-        try:
-            os.fchmod(descriptor, 0o600)
-            with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
-                descriptor = -1
-                json.dump(marks, output)
-                output.flush()
-                os.fsync(output.fileno())
-        except BaseException:
-            if descriptor >= 0:
-                os.close(descriptor)
-            try:
-                temporary.unlink()
-            except OSError:
-                pass
-            raise
-        os.replace(temporary, pinned_path)
+        _persist_session_json(pinned_path, marks, ensure_ascii=True)
+        with board.lock:
+            board.pinned_sessions = marks
     events = getattr(board, 'events', None)
     if events is not None:
         with events:
@@ -621,6 +851,24 @@ class SessionHandlers:
             'custom_title': custom_title,
             'auto_title': auto_title,
         })
+
+    def handle_session_topic(self, session_id):
+        if self.current_principal().kind == 'share_guest':
+            self.send_json(403, {'error': 'forbidden'})
+            return
+        try:
+            payload = self.read_browser_json(4096)
+            known, topic = set_session_topic(self.server, session_id, payload, require_existing=True)
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {'error': str(exc)[:200] or 'invalid request'})
+            return
+        if not known:
+            self.send_json(404, {'error': 'task not observed'})
+            return
+        self.send_json(200, {'ok': True, 'session_id': session_id, 'topic': topic})
 
     def handle_archive(self, session_id):
         try:
@@ -796,7 +1044,32 @@ class SessionHandlers:
         except OSError as exc:
             self.send_json(500, {'error': f'读取文件失败：{str(exc)[:200]}'})
             return
-        if not download and content_type.startswith('image/'):
-            self.send_cached_bytes(data, content_type, cache='private, max-age=0, must-revalidate', extra_headers=extra_headers)
+        base_type = (content_type or '').split(';', 1)[0].strip().lower()
+        ext = resolved.suffix.lower()
+        is_remote = self.current_principal().kind in {'remote_device', 'share_guest'}
+        compressible = (
+            base_type.startswith('text/')
+            or base_type in {
+                'application/json', 'application/javascript', 'application/xml',
+                'application/xhtml+xml', 'image/svg+xml',
+            }
+            or ext in {
+                '.html', '.htm', '.svg', '.json', '.jsonl', '.md', '.markdown', '.txt', '.log',
+                '.csv', '.tsv', '.xml', '.yaml', '.yml', '.toml', '.ini', '.conf', '.cfg',
+                '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.css', '.scss', '.py', '.go',
+                '.java', '.kt', '.swift', '.rs', '.c', '.h', '.cpp', '.sh', '.sql', '.diff', '.patch',
+            }
+        )
+        if not download and compressible:
+            self.send_cached_bytes(
+                data, content_type, cache='private, max-age=0, must-revalidate',
+                extra_headers=extra_headers, compress=True,
+            )
+        elif not download and base_type.startswith('image/'):
+            from tatai.core.image_preview import maybe_optimize_remote_image
+            out_data, out_type = maybe_optimize_remote_image(data, content_type, remote=is_remote)
+            self.send_cached_bytes(
+                out_data, out_type, cache='private, max-age=0, must-revalidate', extra_headers=extra_headers,
+            )
         else:
             self.send_bytes(200, data, content_type, extra_headers=extra_headers)

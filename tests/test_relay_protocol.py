@@ -10,6 +10,7 @@ import shutil
 import struct
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -18,6 +19,7 @@ sys.path.insert(0, str(ROOT))
 
 from tatai.remote import crypto_available  # noqa: E402
 from tatai.remote.constants import SUPPORTED_VERSIONS  # noqa: E402
+from tatai.remote.routes import check_request, check_share_request  # noqa: E402
 
 CRYPTO = crypto_available()
 requires_crypto = unittest.skipUnless(CRYPTO, 'cryptography 未安装：跳过中继协议测试（用 .venv/bin/python 运行）')
@@ -28,8 +30,9 @@ if CRYPTO:
     from tatai.remote.agent import (AgentConnector, ConnectionEnded, DeviceRecord, LinkFailed, MemoryDeviceRegistry,
                                     PairingCompleted, PairingConfirmationEnded, PairingConfirmationRequested,
                                     RelayReady, RemoteRequest, RemoteStreamCancelled, SessionOpened)
-    from tatai.remote.constants import (CONNECTION_WINDOW, EnvelopeType, ErrorCode, InnerType, MAX_ENVELOPE_SIZE,
-                                        MAX_INNER_MESSAGE_SIZE, MAX_REQUEST_BODY, STREAM_WINDOW)
+    from tatai.remote.constants import (CONNECTION_WINDOW, EnvelopeType, ErrorCode, InnerType, MAX_DATA_CHUNK,
+                                        MAX_ENVELOPE_SIZE, MAX_INNER_MESSAGE_SIZE, MAX_REQUEST_BODY, MuxType,
+                                        STREAM_WINDOW)
     from tatai.remote.errors import RelayProtocolError
     from tatai.remote.handshake import AgentHandshake, DeviceHandshake
     from tatai.remote.keys import Identity, SystemRandomness
@@ -770,7 +773,7 @@ class SessionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             device.open_request('POST', '/api/threads', [], MAX_REQUEST_BODY + 1)
         stream = device.open_request('POST', '/api/threads', [], 10)
-        device._queue[-1] = mux.encode_request(stream, 'POST', '/api/threads', [], MAX_REQUEST_BODY + 1)
+        device._control_queue[-1] = mux.encode_request(stream, 'POST', '/api/threads', [], MAX_REQUEST_BODY + 1)
         self.assertEqual(transfer(device, agent), [])   # never reaches the application
         events = transfer(agent, device)
         self.assertEqual([(type(e), e.code, e.by_peer) for e in events],
@@ -802,10 +805,101 @@ class SessionTest(unittest.TestCase):
         agent, device = session_pair()
         stream = device.open_request('POST', '/api/threads', [('content-type', 'application/json')], 600000)
         transfer(device, agent)
-        for _ in range(STREAM_WINDOW // 16378 + 1):
-            device._queue.append(mux.encode_data(stream, b'x' * 16378, False))
-        events = transfer(device, agent)
+        events = []
+        for _ in range(STREAM_WINDOW // MAX_DATA_CHUNK + 1):
+            record = device._records.seal(mux.encode_data(stream, b'x' * MAX_DATA_CHUNK, False))
+            events.extend(agent.receive(record, T0))
         self.assertEqual(events[-1].code, ErrorCode.FLOW_CONTROL_ERROR)
+
+    def test_control_frames_precede_paced_data_with_consecutive_sequences(self):
+        agent, device = session_pair()
+        bulk, fast, cancelled = [device.open_request('GET', '/api/sessions') for _ in range(3)]
+        upload = device.open_request('POST', '/api/threads', body_length=STREAM_WINDOW)
+        device.send_data(upload, b'u' * (STREAM_WINDOW // 2))
+        transfer(device, agent)
+
+        body = b'abcdef' * MAX_DATA_CHUNK
+        agent.send_response(bulk, 200)
+        agent.send_data(bulk, body, end_stream=True)
+        agent.ping()
+        device.ping()
+        transfer(device, agent)
+        agent.ack(upload, STREAM_WINDOW // 2)
+        agent.cancel(cancelled)
+        agent.send_response(fast, 204, end_stream=True)
+
+        with patch.object(mux, 'parse_frame', wraps=mux.parse_frame) as parse:
+            controls = agent.data_to_send(max_data_frames=0)
+            for record in controls:
+                device.receive(record, T0)
+            self.assertEqual([call.args[0][0] for call in parse.call_args_list], [
+                MuxType.RESPONSE, MuxType.PING, MuxType.PONG, MuxType.WINDOW, MuxType.CANCEL, MuxType.RESPONSE,
+            ])
+        self.assertTrue(agent.has_pending_frames())
+        delivered = []
+        sequences = [int.from_bytes(record[2:10], 'big') for record in controls]
+        while agent.has_pending_frames():
+            records = agent.data_to_send(max_data_frames=2)
+            self.assertEqual(len(records), 2)
+            for record in records:
+                sequences.append(int.from_bytes(record[2:10], 'big'))
+                delivered.extend(device.receive(record, T0))
+        self.assertEqual(sequences, list(range(1, len(sequences) + 1)))
+        self.assertEqual(b''.join(event.data for event in delivered), body)
+        self.assertTrue(delivered[-1].end_stream)
+        self.assertEqual(agent.pending_bytes(), 0)
+
+    def test_local_and_peer_cancel_refund_only_unsealed_connection_credit(self):
+        for by_peer in (False, True):
+            with self.subTest(by_peer=by_peer):
+                agent, device = session_pair()
+                streams = [device.open_request('GET', '/api/sessions')
+                           for _ in range(CONNECTION_WINDOW // STREAM_WINDOW + 1)]
+                transfer(device, agent)
+                for stream in streams:
+                    agent.send_response(stream, 200)
+                    excess = MAX_DATA_CHUNK if by_peer and stream == streams[0] else 0
+                    agent.send_data(stream, b'x' * (STREAM_WINDOW + excess), end_stream=True)
+                for record in agent.data_to_send(max_data_frames=1):
+                    device.receive(record, T0)
+                self.assertEqual(agent.pending_bytes(streams[0]), STREAM_WINDOW if by_peer else STREAM_WINDOW - MAX_DATA_CHUNK)
+                if by_peer:
+                    device.cancel(streams[0])
+                    event, = transfer(device, agent)
+                    self.assertIsInstance(event, StreamCancelled)
+                else:
+                    agent.cancel(streams[0])
+
+                self.assertEqual(agent.pending_bytes(streams[0]), 0)
+                events = transfer(agent, device)
+                if not by_peer:
+                    self.assertIsInstance(events[0], StreamCancelled)
+                data = [event for event in events if isinstance(event, DataReceived)]
+                self.assertFalse(any(event.stream_id == streams[0] for event in data))
+                self.assertEqual(sum(len(event.data) for event in data), CONNECTION_WINDOW - MAX_DATA_CHUNK)
+                self.assertEqual(sum(len(event.data) for event in data if event.stream_id == streams[-1]),
+                                 STREAM_WINDOW - MAX_DATA_CHUNK)
+                self.assertEqual(agent.pending_bytes(streams[-1]), MAX_DATA_CHUNK)
+                self.assertEqual(agent._conn_send_window, 0)
+                self.assertFalse(agent.has_pending_frames())
+
+    def test_close_and_rekey_discard_pending_controls_and_data(self):
+        for explicit_close in (False, True):
+            with self.subTest(explicit_close=explicit_close):
+                agent, device = session_pair(max_records=4)
+                stream = device.open_request('POST', '/api/threads', body_length=100)
+                device.send_data(stream, b'x' * 100)
+                for _ in range(4):
+                    device.ping()
+                if explicit_close:
+                    device.close()
+                events = []
+                for record in device.data_to_send(max_data_frames=1):
+                    events.extend(agent.receive(record, T0))
+                self.assertEqual(events[-1].code, ErrorCode.SHUTDOWN if explicit_close else ErrorCode.REKEY)
+                self.assertFalse(any(isinstance(event, DataReceived) for event in events))
+                self.assertFalse(device.has_pending_frames())
+                self.assertEqual(device.pending_bytes(), 0)
 
     def test_connection_window_is_shared_across_streams(self):
         agent, device = session_pair()
@@ -1018,6 +1112,26 @@ class RelayLinkTest(unittest.TestCase):
         events = pump(relay, conn_id, session)
         self.assertEqual(type(events[0]), RemoteStreamCancelled)
         self.assertFalse(relay.connector.respond(99, 1, 200))
+
+    def test_connector_forwards_watch_extension_only_as_owner_json(self):
+        relay = FakeRelay(make_connector())
+        device, agent_public, _ = pair(relay)
+        conn_id, session = connect(relay, device, agent_public)
+        path = '/api/schedules/sched_0123456789ab/extend'
+        headers = [('content-type', 'application/json')]
+        body = b'{"extend_seconds":14400}'
+        stream = session.open_request('POST', path, headers, len(body))
+        session.send_data(stream, body)
+        request, data = pump(relay, conn_id, session)
+        self.assertIsInstance(request, RemoteRequest)
+        self.assertEqual((request.method, request.path, request.device_id),
+                         ('POST', path, relay.connector.device_of(conn_id)))
+        self.assertEqual((data.data, data.end_stream), (body, True))
+        self.assertEqual(check_request('POST', path, [], len(body), {}).status, 415)
+        self.assertEqual(check_request('POST', path, headers, 4097, {}).status, 413)
+        for mode in ('read', 'chat'):
+            scope = SimpleNamespace(session_id=SID, mode=mode)
+            self.assertFalse(check_share_request('POST', path, headers, len(body), scope).allowed)
 
 
 @requires_crypto

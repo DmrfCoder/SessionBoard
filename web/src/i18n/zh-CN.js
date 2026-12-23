@@ -3,7 +3,24 @@
 // (e.g. en-US) can drop in without touching rendering code.
 
 export const ZH_CN = {
+  teams: {
+    delegationParseError: '已拦截：主控派单指令解析异常，未能启动执行角色',
+    redelegate: '重新派发',
+  },
   schedules: {
+    limit_expired: '已达上限·待续期',
+    limit_wakeups: '唤醒用尽·待续期',
+    limit_stalled: '连续无进展·已熔断',
+    extendContinue: '续期继续 (+4h)',
+    extend: '加时 +4h',
+    endWatch: '结束守望',
+    watchRunNow: '立即复查',
+    watchResume: '恢复守望',
+    stageRemaining: '本段距上限 {time}',
+    chainRemaining: '整链上限 {time}',
+    stageExpired: '本段已达上限',
+    chainExpired: '整链已达上限',
+
     title: '定时任务',
     sessionEntry: '为此会话设定时提醒',
     badgeErrors: '定时任务 · {count} 个异常熔断',
@@ -160,6 +177,7 @@ export const ZH_CN = {
   },
   integratorDock: {
     title: '集成与发布',
+    pending: '{count} 个待处理',
     expand: '展开集成与发布',
     collapse: '收起集成与发布',
     blocked: '{count} 个受阻',
@@ -188,6 +206,9 @@ export const ZH_CN = {
   sidebar: {
     recentTasks: '最近任务',
     byProject: '按项目',
+    byGroup: '按群话题',
+    allGroups: '全部群',
+    ungrouped: '未分组',
     archivedView: '已归档会话',
     searchPlaceholder: '搜索标题、消息内容、项目或 ID（/）',
     searchMessagesLoading: '正在搜索消息内容…',
@@ -204,8 +225,9 @@ export const ZH_CN = {
     emptySearch: '没有找到匹配「{query}」的会话。',
     pinnedGroup: '已置顶',
     recentFinishedGroup: '刚完成',
-    clearRecentFinished: '清空',
-    clearRecentFinishedTitle: '清除当前「刚完成」滞留列表',
+    readAll: '全部已读',
+    readAllBusy: '正在标为已读…',
+    clearRecentFinishedTitle: '将「刚完成」中的会话全部标为已读并清空',
     pin: '置顶',
     unpin: '取消置顶',
     pinnedTag: '已置顶',
@@ -228,7 +250,7 @@ export const ZH_CN = {
     archiving: '归档中…',
     restoring: '恢复中…',
     markRead: '标为已读',
-    markReadTitle: '不打开会话，直接标为已读',
+    markReadTitle: '标为已读',
     markRecentFinishedReadTitle: '标为已读并从「刚完成」移除',
     markAllRead: '全部标为已读（{count}）',
     collapseAll: '全部折叠',
@@ -243,6 +265,7 @@ export const ZH_CN = {
     projectUnarchiveTitle: '把这个项目的会话放回列表',
     localTask: '本地任务',
     untitledTask: '未命名任务',
+    loadingArchived: '正在加载归档会话…',
     loadingTasks: '正在加载会话列表…',
     archivedHint: '已归档会话仅在看板隐藏，点击「恢复」可立即放回列表',
   },
@@ -252,7 +275,7 @@ export const ZH_CN = {
     statusAll: '全部',
     statusRunning: '运行中',
     statusPending: '待处理',
-    statusUnread: '未读',
+    runningWithUnread: '运行中 {running} · 刚完成未读 {unread}',
     statusArchived: '已归档',
   },
   status: {
@@ -359,6 +382,7 @@ export const ZH_CN = {
     collapseLines: '收起',
     htmlVisualTitle: 'HTML 交互图',
     htmlVisualFailed: '交互图加载失败',
+    svgVisualFailed: 'SVG 渲染失败，已切回源码',
     svgLang: 'SVG · 矢量图',
     svgAlt: 'SVG 图表预览',
     mermaidLang: 'mermaid · 图表',

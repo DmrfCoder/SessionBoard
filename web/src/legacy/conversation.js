@@ -250,6 +250,13 @@ function hasTeamFinalReplyAfter(groups,end){
   return false
 }
 
+function isPlainPassGateItem(item){
+  const meta=item?.team_meta;
+  return (meta?.kind||item?.kind)==='gate'&&(meta?.gate_verdict??item?.gate_verdict)==='PASS'&&
+    !(Array.isArray(meta?.advisory_notes??item?.advisory_notes)&&(meta?.advisory_notes??item?.advisory_notes).length)&&
+    !(meta?.disclosed_blocker_pass||item?.disclosed_blocker_pass);
+}
+
 function groupConversationFolds(groups,nodes,liveGroup,keep,currentTask){
   const result=[];
   const batchSegments=new Map();
@@ -295,9 +302,12 @@ function groupConversationFolds(groups,nodes,liveGroup,keep,currentTask){
     }else if(team){
       const steps=groups.slice(start,end);
       const live=steps.at(-1)===liveGroup;
-      if(steps.some(step=>!step.hiddenRestartCheckpoint)){
+      if(steps.some(step=>!step.hiddenRestartCheckpoint&&!step.items?.every(isPlainPassGateItem))){
         result.push({node:renderTeamOrchestrationGroup(steps,nodes.slice(start,end),live&&!hasTeamFinalReplyAfter(groups,end),keep),groups:steps});
-      }else for(let i=start;i<end;i++)result.push({node:nodes[i],groups:[groups[i]]});
+      }else for(let i=start;i<end;i++){
+        nodes[i].hidden=true;
+        result.push({node:nodes[i],groups:[groups[i]]});
+      }
     }else for(let i=start;i<end;i++)result.push({node:nodes[i],groups:[groups[i]]});
     start=end;
   }
@@ -768,7 +778,11 @@ function renderConversation(){
     });
     let cached=messageNodes.get(group.key);
     if(cached&&JSON.stringify(cached.signatures)===JSON.stringify(signatures)){
+      if(!sessionRunning||group!==lastServerGroup){
+        for(const bar of cached.node.querySelectorAll('[data-svg-preview-pending]'))showSvgVisualFailure(bar);
+      }
       if(group.process)updateProcessSummary(cached.node,group.items,group.replySource,isLive,staleSec,groupSubs,isLive?liveMetricsText:'',isLive?liveMetricsTitle:'');
+      cached.node.hidden=!!group.hiddenRestartCheckpoint;
       nodes.push(cached.node);
       continue
     }
@@ -810,6 +824,7 @@ function renderConversation(){
         if(!foldedEvents)details.parentNode.insertBefore(holder,details.nextSibling);
       }
     }
+    cached.node.hidden=!!group.hiddenRestartCheckpoint;
     nodes.push(cached.node);
   }
   let entries;
@@ -909,6 +924,8 @@ function renderConversation(){
 }
 
 const markedReadStamps=new Map();
+const markedViewedStamps=new Map();
+const viewingIds=new Map();
 const READ_SETTLE_MS=5000;
 let scopedReadChannel;
 
@@ -924,7 +941,7 @@ function applyMarkedReadStamps(items,scope=readScope(),authoritative=true,starte
   for(const [key,entry] of markedReadStamps){
     if(entry.scope===scope&&entry.settled&&startedAt>=entry.expiresAt)markedReadStamps.delete(key);
   }
-  return items.map(task=>{
+  const reads=items.map(task=>{
     if(!task)return task;
     const key=scope+task.session_id;
     const entry=markedReadStamps.get(key);
@@ -933,20 +950,63 @@ function applyMarkedReadStamps(items,scope=readScope(),authoritative=true,starte
       markedReadStamps.delete(key);
       return task
     }
-    return task.unread&&readMatches(task,entry)?{...task,unread:false}:task
+    return task.unread&&readMatches(task,entry)?{...task,unread:false,unread_viewed:false}:task
+  });
+  return applyMarkedViewedStamps(reads,scope,authoritative,startedAt)
+}
+
+function applyMarkedViewedStamps(items,scope=readScope(),authoritative=true,startedAt=Date.now()){
+  return items.map(task=>{
+    if(!task)return task;
+    const key=scope+task.session_id;
+    const entry=markedViewedStamps.get(key);
+    if(!entry)return task;
+    const matches=readMatches(task,entry);
+    if(authoritative&&startedAt>=entry.openedAt&&(
+      !matches||!task.unread||task.unread_viewed||startedAt>=entry.expiresAt
+    )){
+      markedViewedStamps.delete(key);
+      return task
+    }
+    return task.unread&&matches&&!task.unread_viewed?{...task,unread_viewed:true}:task
   })
+}
+
+function confirmedViewedSnapshot(task,scope=readScope()){
+  if(!task?.unread)return task?.unread_viewed?{...task,unread_viewed:false}:task;
+  const entry=markedViewedStamps.get(scope+task.session_id);
+  return entry&&readMatches(task,entry)&&!task.unread_viewed?{...task,unread_viewed:true}:task
 }
 
 function confirmedReadSnapshot(task,scope=readScope()){
   const entry=task&&markedReadStamps.get(scope+task.session_id);
-  if(!entry||!readMatches(task,entry))return task;
-  return {...task,unread:entry.settled?false:entry.wasUnread}
+  if(!entry||!readMatches(task,entry))return confirmedViewedSnapshot(task,scope);
+  return {...task,unread:entry.settled?false:entry.wasUnread,unread_viewed:!entry.settled&&entry.wasViewed}
+}
+
+function redrawMarkedViews(){
+  if(typeof renderListPreservingTitleInput==='function')renderListPreservingTitleInput();
+  else if(typeof renderList==='function')renderList()
+}
+
+function rememberViewed(task,scope){
+  const entry={stamp:task.content_stamp||null,status:task.status,openedAt:Date.now(),expiresAt:Infinity};
+  markedViewedStamps.set(scope+task.session_id,entry);
+  task.unread_viewed=true;
+  if(typeof updateComputerSnapshotTask==='function'){
+    updateComputerSnapshotTask(scope,task.session_id,item=>{
+      if(item.unread&&readMatches(item,entry))item.unread_viewed=true
+    })
+  }
+  if(typeof saveSessionListSnapshot==='function')saveSessionListSnapshot();
+  redrawMarkedViews();
+  return entry
 }
 
 function redrawMarkedReads(){
   if(typeof syncActiveComputerMetrics==='function')syncActiveComputerMetrics();
-  if(typeof renderListPreservingTitleInput==='function')renderListPreservingTitleInput();
-  else if(typeof renderList==='function')renderList()
+  redrawMarkedViews();
+  if(typeof showTask==='function')showTask()
 }
 
 function syncScopedSessionReads(){
@@ -958,10 +1018,16 @@ function syncScopedSessionReads(){
       if(data?.scope!==readScope()||typeof data.id!=='string')return;
       const task=tasks.find(item=>item.session_id===data.id);
       const key=data.scope+data.id;
+      if(data.kind==='viewed'){
+        if(readMatches(task,data)&&task.unread&&!task.unread_viewed)rememberViewed(task,data.scope);
+        return
+      }
       if(readMatches(task,data)&&task.unread&&!markedReadStamps.has(key)){
         const {scope,stamp,status}=data;
         markedReadStamps.set(key,{scope,stamp,status,settled:true,expiresAt:Date.now()+READ_SETTLE_MS});
+        markedViewedStamps.delete(key);
         task.unread=false;
+        task.unread_viewed=false;
         redrawMarkedReads()
       }
       if(typeof kick==='function')kick()
@@ -971,15 +1037,40 @@ function syncScopedSessionReads(){
   return scopedReadChannel
 }
 
+async function markViewed(id){
+  if(typeof isShareGuest==='function'&&isShareGuest())return;
+  const task=tasks.find(item=>item.session_id===id);
+  if(!task?.unread||task.unread_viewed)return;
+  const scope=readScope(),key=scope+id;
+  const pending=viewingIds.get(key);
+  if(pending&&readMatches(task,pending))return;
+  const entry=rememberViewed(task,scope);
+  viewingIds.set(key,entry);
+  try{syncScopedSessionReads()?.postMessage({kind:'viewed',scope,id,stamp:entry.stamp,status:entry.status})}catch(e){}
+  try{
+    const response=await fetch('/api/sessions/'+id+'/viewed',{
+      method:'POST',headers:{'Content-Type':'application/json'},body:'{}',signal:globalThis.AbortSignal?.timeout?.(20000)
+    });
+    if(response?.ok)entry.expiresAt=Date.now()+READ_SETTLE_MS;
+    // Older peers and temporary failures retain the local viewed state for this turn.
+  }catch(e){}finally{
+    if(viewingIds.get(key)===entry)viewingIds.delete(key)
+  }
+}
+
 function markRead(id,{quiet=false,redraw=true}={}){
   const task=tasks.find(item=>item.session_id===id);
   if(!id||!task)return Promise.resolve(false);
   const scope=readScope(),key=scope+id;
   if(readingIds.has(key))return markedReadStamps.get(key).request;
-  const entry={scope,stamp:task.content_stamp||null,status:task.status,wasUnread:!!task.unread,settled:false};
+  const entry={scope,stamp:task.content_stamp||null,status:task.status,
+    wasUnread:!!task.unread,wasViewed:!!task.unread_viewed,settled:false};
+  const previousViewed=markedViewedStamps.get(key);
+  markedViewedStamps.delete(key);
   readingIds.add(key);
   markedReadStamps.set(key,entry);
   task.unread=false;
+  task.unread_viewed=false;
   entry.request=(async()=>{
     try{
       const response=await fetch('/api/sessions/'+id+'/read',{
@@ -989,16 +1080,26 @@ function markRead(id,{quiet=false,redraw=true}={}){
       entry.settled=true;
       entry.expiresAt=Date.now()+READ_SETTLE_MS;
       if(typeof updateComputerSnapshotTask==='function'){
-        updateComputerSnapshotTask(scope,id,item=>{if(readMatches(item,entry))item.unread=false})
+        updateComputerSnapshotTask(scope,id,item=>{
+          if(readMatches(item,entry)){
+            item.unread=false;
+            item.unread_viewed=false
+          }
+        })
       }
       try{syncScopedSessionReads()?.postMessage({scope,id,stamp:entry.stamp,status:entry.status})}catch(e){}
       return true
     }catch(error){
       markedReadStamps.delete(key);
+      if(previousViewed&&readMatches(task,previousViewed)&&!markedViewedStamps.has(key)){
+        markedViewedStamps.set(key,previousViewed)
+      }
       if(scope===readScope()){
         const current=tasks.find(item=>item.session_id===id);
-        if(readMatches(current,entry))current.unread=entry.wasUnread;
-        if(redraw)redrawMarkedReads()
+        if(readMatches(current,entry)){
+          current.unread=entry.wasUnread;
+          current.unread_viewed=entry.wasViewed
+        }
       }
       if(!quiet){
         const message='标为已读失败，请重试';
@@ -1006,7 +1107,10 @@ function markRead(id,{quiet=false,redraw=true}={}){
         else globalThis.Tatai?.toast?.show?.(message,'error')
       }
       return false
-    }finally{readingIds.delete(key)}
+    }finally{
+      readingIds.delete(key);
+      if(redraw&&scope===readScope())redrawMarkedReads()
+    }
   })();
   if(redraw)redrawMarkedReads();
   return entry.request

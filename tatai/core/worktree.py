@@ -633,16 +633,19 @@ def auto_commit_main_after_deploy(repo_root, *, active_main_fn=None, commit_mess
     if not root:
         return blocked('invalid_repo', '未找到部署对应的 Git 主目录')
     with _repo_lock(root, _worktrees_root(data_dir, store)):
-        if active_main_fn is not None and (busy := active_main_fn(root)):
-            branch = _branch(root)
-            return blocked('main_checkout_busy', '主目录仍有其他活跃会话，已跳过部署后自动提交以免混入未完成改动',
-                           error_detail=_active_session_details(busy))
         branch = _branch(root)
         if operation := _ongoing_git_operation(root):
             return blocked('main_operation_in_progress', '主目录仍有未完成的 Git 操作，已跳过部署后自动提交',
                            error_detail=operation)
         if not branch or (expected_branch and branch != expected_branch):
             return blocked('branch_mismatch', '主目录当前分支与部署分支不符，已跳过部署后自动提交')
+        # Fast clean-tree check: if there are no uncommitted changes at all, skip immediately
+        # without blocking on active main sessions or running the heavier unsafe-file scanner.
+        if not _output(root, 'status', '--porcelain', '--untracked-files=normal', check=False).strip():
+            return clean()
+        if active_main_fn is not None and (busy := active_main_fn(root)):
+            return blocked('main_checkout_busy', '主目录仍有其他活跃会话，已跳过部署后自动提交以免混入未完成改动',
+                           error_detail=_active_session_details(busy))
         scan = scan_unsafe_main_commit_files(root, max_untracked_bytes=max_untracked_bytes)
         if not scan['has_changes']:
             return clean()
@@ -711,7 +714,8 @@ def _unique_branch(root, session_id, title):
 
 
 def create_worktree(repo_root, *, session_id, title='', host='codex', channel=None,
-                    base_ref=None, store=None, data_dir=None, meta=None, auto_merge_on_complete=True):
+                    base_ref=None, store=None, data_dir=None, meta=None, auto_merge_on_complete=True,
+                    auto_deploy_after_merge=True):
     """Create a clean checkout pinned to the resolved base commit and persist its identity.
 
     A successful result contains the store record plus `ok`. A failed Git
@@ -749,7 +753,8 @@ def create_worktree(repo_root, *, session_id, title='', host='codex', channel=No
         _mkdir_owned(bucket)
         path = bucket / uuid.uuid4().hex
         metadata = {**(meta or {}), 'default_target_branch': _local_branch(root, ref) or _branch(root),
-                    'auto_merge_on_complete': bool(auto_merge_on_complete)}
+                    'auto_merge_on_complete': bool(auto_merge_on_complete),
+                    'auto_deploy_after_merge': bool(auto_deploy_after_merge)}
         row = store.create_worktree(
             session_id, repo_root=root, worktree_path=str(path), branch_name=branch,
             base_ref=ref, base_commit=commit, host=host, channel=channel, status='creating',
@@ -789,6 +794,100 @@ def create_worktree(repo_root, *, session_id, title='', host='codex', channel=No
                 meta={**metadata, 'error': str(exc), 'cleanup_error': cleanup_error},
             )
             return {'ok': False, 'error': str(exc), 'record': broken}
+        finally:
+            project_groups.invalidate_git_root_cache()
+
+
+def recreate_cleaned_worktree(session_id, *, store=None, data_dir=None, title='', base_ref=None):
+    """Recreate a fresh active worktree for a session whose previous Tower worktree was cleaned.
+
+    Preserves the session's auto-merge/auto-deploy/target-branch preferences while checking out
+    a brand-new branch and directory from the latest target commit, so resuming an older
+    worktree session never silently falls back to editing the main repository.
+    """
+    store = store if store is not None else get_worktree_store(data_dir)
+    if not isinstance(session_id, str) or not session_id:
+        raise ValueError('session_id is required')
+    existing = store.get_worktree(session_id)
+    if not existing:
+        return {'ok': False, 'error': '该会话没有 Worktree 记录'}
+    root = resolve_repo_root(existing['repo_root'])
+    if root is None:
+        return {'ok': False, 'error': '原 Git 仓库目录已不可用', 'record': existing}
+    worktrees_root = _worktrees_root(data_dir, store)
+    with _repo_lock(root, worktrees_root):
+        existing = store.get_worktree(session_id)
+        if not existing:
+            return {'ok': False, 'error': '该会话没有 Worktree 记录'}
+        if (existing['repo_root'] == root and existing['status'] in ('active', 'ready_to_merge')
+                and _valid_managed_checkout(existing, worktrees_root)):
+            return {**existing, 'ok': True}
+        if not existing['managed_by_tower'] or existing['status'] != 'cleaned':
+            return {'ok': False, 'error': '该会话的 Worktree 当前状态不支持自动重建', 'record': existing}
+
+        old_meta = dict(existing.get('meta') or {})
+        preferred_ref = base_ref or old_meta.get('default_target_branch') or existing.get('base_ref') or 'HEAD'
+        ref = preferred_ref
+        try:
+            commit = _commit(root, ref, check=False)
+            if not commit:
+                ref = 'HEAD'
+                commit = _commit(root, ref, check=False)
+            if not commit:
+                return {'ok': False, 'error': '所选 Git 仓库尚无任何提交，无法重建 Worktree', 'record': existing}
+            file_count, size_bytes = _estimate_checkout(root, commit)
+            eff_title = title or old_meta.get('title') or ''
+            branch = _unique_branch(root, session_id, eff_title)
+        except WorktreeError as exc:
+            return {'ok': False, 'error': str(exc), 'record': existing}
+
+        bucket = worktrees_root / _repo_key(root)
+        _mkdir_owned(bucket)
+        path = bucket / uuid.uuid4().hex
+        preserved_meta = {}
+        for key in ('default_target_branch', 'auto_merge_on_complete', 'auto_deploy_after_merge', 'claude_trusted', 'title'):
+            if key in old_meta:
+                preserved_meta[key] = old_meta[key]
+        preserved_meta['default_target_branch'] = _local_branch(root, ref) or old_meta.get('default_target_branch') or _branch(root)
+        if eff_title and 'title' not in preserved_meta:
+            preserved_meta['title'] = eff_title
+
+        result = None
+        try:
+            result = _git(root, 'worktree', 'add', '-b', branch, '--', str(path), commit,
+                          check=False, timeout=600)
+            if result.returncode:
+                raise WorktreeError(result.stderr.decode('utf-8', 'replace').strip() or 'Git Worktree 重建失败')
+            row = store.update_worktree(
+                session_id,
+                expected_status='cleaned',
+                worktree_path=str(path),
+                branch_name=branch,
+                base_ref=ref,
+                base_commit=commit,
+                status='active',
+                size_bytes=size_bytes,
+                file_count=file_count,
+                cleaned_at=None,
+                meta=preserved_meta,
+            )
+            if row is None:
+                raise WorktreeError('无法保存重建的 Worktree 记录')
+            return {**row, 'ok': True}
+        except Exception as exc:
+            try:
+                registered = any(checkout == str(path) for checkout, _ in _checkouts(root))
+                if registered:
+                    _git(root, 'worktree', 'remove', '--force', '--', str(path))
+                elif path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                if registered or (result is not None and
+                                  b'Preparing worktree (new branch ' in result.stderr and
+                                  b'already exists' not in result.stderr):
+                    _git(root, 'update-ref', '-d', '--', _local_ref(branch), commit)
+            except (WorktreeError, OSError):
+                pass
+            return {'ok': False, 'error': str(exc), 'record': existing}
         finally:
             project_groups.invalidate_git_root_cache()
 
@@ -1423,6 +1522,34 @@ def merge_worktree(record, *, target_branch=None, mode='auto', commit_dirty=Fals
 def stash_and_merge_worktree(record, **kwargs):
     """Merge with explicit permission to temporarily stash main checkout changes."""
     return merge_worktree(record, stash_main=True, **kwargs)
+
+
+def inspect_no_changes(record, *, target_branch=None, data_dir=None, store=None) -> dict | None:
+    """Check whether a managed checkout needs no merge, without locking or writing Git state."""
+    if record.get('managed_by_tower') is not True or record.get('status') not in AUTO_MERGE_STATUSES:
+        return None
+    try:
+        if not _valid_managed_checkout(record, _worktrees_root(data_dir, store)):
+            return None
+        checkout = record['worktree_path']
+        if dirty_files(checkout) or _operation_in_progress(checkout):
+            return None
+        root, meta = record['repo_root'], record.get('meta') or {}
+        branch = _local_branch(root, target_branch or meta.get('default_target_branch') or _branch(root))
+        if not branch or branch == record['branch_name']:
+            return None
+        head, target = _commit(checkout, 'HEAD'), _commit(root, _local_ref(branch))
+        if not _already_merged(root, branch, head, target, meta):
+            return None
+        return {
+            'no_changes': True, 'target_branch': branch, 'head_commit': head, 'merged_commit': target,
+            'merge_changes': _already_merged_changes(
+                meta, root=root, target_branch=branch, head_commit=head, target_commit=target,
+            ),
+        }
+    except (WorktreeError, OSError):
+        # The regular merge path reports the Git error or checkout blocker.
+        return None
 
 
 def auto_merge_worktree(record, *, target_branch=None, active_main_fn=None, store=None,

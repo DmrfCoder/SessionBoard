@@ -21,13 +21,6 @@ function hydrateInitialBoardCache(){
 $('approve').addEventListener('click',()=>decide('accept'));
 $('decline').addEventListener('click',()=>decide('decline'));
 addEventListener('popstate',handlePopState);
-hydrateInitialBoardCache();
-if(typeof hydrateOpenDrafts==='function')hydrateOpenDrafts();
-if(typeof renderDraftDock==='function')renderDraftDock();
-if(!(typeof isShareGuest==='function'&&isShareGuest()))initNavigation();
-const initialRefreshJob=Promise.resolve(refresh());
-schedulePoll();
-connectEvents();
 let secondaryLoaded=false;
 const loadSecondaryBoot=()=>{
   if(secondaryLoaded)return;
@@ -39,8 +32,40 @@ const loadSecondaryBoot=()=>{
   loadClaudeUsage();
   loadAntigravityUsage()
 };
-initialRefreshJob.finally(loadSecondaryBoot);
-setTimeout(loadSecondaryBoot,160);
+const isGuestBoot=typeof isShareGuest==='function'&&isShareGuest();
+const hasRemotePeerBoot=!isGuestBoot&&typeof hasRemoteUrlPeer==='function'&&hasRemoteUrlPeer();
+if(hasRemotePeerBoot){
+  if(typeof hydrateOpenDrafts==='function')hydrateOpenDrafts();
+  if(typeof renderDraftDock==='function')renderDraftDock();
+  Promise.resolve(initNavigation()).then(res=>{
+    if(res?.switched||res?.status==='stale')return;
+    if(res?.status==='matched'||res?.status==='offline'){
+      schedulePoll();
+      connectEvents();
+      setTimeout(loadSecondaryBoot,160);
+      return;
+    }
+    hydrateInitialBoardCache();
+    const fallbackId=typeof defaultLocalInitialSelection==='function'?defaultLocalInitialSelection():null;
+    if(fallbackId&&!selected&&!draft)select(fallbackId,true);
+    else if(!selected&&!draft)select(null,false);
+    const initialRefreshJob=Promise.resolve(refresh());
+    schedulePoll();
+    connectEvents();
+    initialRefreshJob.finally(loadSecondaryBoot);
+    setTimeout(loadSecondaryBoot,160);
+  });
+}else{
+  hydrateInitialBoardCache();
+  if(typeof hydrateOpenDrafts==='function')hydrateOpenDrafts();
+  if(typeof renderDraftDock==='function')renderDraftDock();
+  if(!isGuestBoot)initNavigation();
+  const initialRefreshJob=Promise.resolve(refresh());
+  schedulePoll();
+  connectEvents();
+  initialRefreshJob.finally(loadSecondaryBoot);
+  setTimeout(loadSecondaryBoot,160);
+}
 setInterval(loadClaudeUsage,60000);
 setInterval(loadAntigravityUsage,60000);
 setInterval(loadModels,300000);

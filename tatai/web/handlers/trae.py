@@ -20,6 +20,8 @@ class TraeHandlers:
                 event, output = trae_hook_dispatch.dispatch(raw, stop_policy=stop_policy)
             else:
                 event, output = trae_hook_dispatch.dispatch(raw)
+                if event['hook_event_name'] == 'UserPromptSubmit':
+                    output = trae_hook_dispatch.append_prompt_context(self.server, event, output)
                 policy = hook_bridge.request_policy(self.server, event)
             output = hook_bridge.merge_output(event, output, policy)
             if event['hook_event_name'] in {'UserPromptSubmit', 'Stop', 'PreToolUse'}:

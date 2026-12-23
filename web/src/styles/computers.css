@@ -191,3 +191,12 @@
   .computer-popover,.computer-bind-modal,.computer-dot.is-connecting,.shell.is-computer-switching::before,.computer-skeleton-line,.board-loading-spinner{animation:none}
   .computer-tabs.is-reordering .computer-tab:not(.is-dragging),.computer-tab.is-settling{transition:none}
 }
+
+.quick-links-bar:not([hidden]){display:flex;gap:5px;overflow-x:auto;padding:2px;margin:5px -2px -2px}
+.tatai-share-guest .quick-links-bar{display:none!important}
+.quick-link-pill{display:inline-flex;align-items:center;gap:5px;flex:0 0 auto;max-width:100%;padding:3px 8px;border:1px solid var(--border-default);border-radius:999px;background:var(--bg-surface);color:var(--text-primary);font-size:11.5px;text-decoration:none}
+.quick-link-pill span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.quick-link-pill svg{width:12px;height:12px;flex:none;color:var(--text-secondary)}
+.quick-link-pill:hover{background:var(--bg-canvas);border-color:var(--border-strong)}
+.quick-link-pill:focus-visible{outline:2px solid var(--accent-ink);outline-offset:1px}
+@media(max-width:760px){.quick-links-bar{order:7;flex:1 0 100%;min-width:0}}

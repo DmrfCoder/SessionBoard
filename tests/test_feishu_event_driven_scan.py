@@ -339,12 +339,12 @@ class FeishuEventDrivenScanTests(unittest.TestCase):
                 sid = f'11111111-1111-4111-8111-{index:012d}'
                 task = board.sessions[sid] = {
                     'session_id': sid, 'status': 'running', 'observed_by_board': True,
-                    'created_at': now, 'last_activity_at': now,
+                    'created_at': now, 'last_activity_at': now, 'prompt_at': now,
                 }
                 job = schedule_store.create_job({
                     'name': '查询守望', 'job_kind': 'async_watch', 'target_kind': 'session_followup',
                     'delay_seconds': 120, 'target_config': {'session_id': sid, 'prompt': '读取结果'},
-                })
+                }, now=now)
                 svc, channel = self._make_ready_service(board)
                 intermediate = {'text': '查询已提交，守望中。', 'timestamp': now}
                 with patch.object(svc, '_read_final_message', return_value=intermediate) as read:
@@ -353,8 +353,8 @@ class FeishuEventDrivenScanTests(unittest.TestCase):
                     self.assertIn(sid, svc._state['active_sessions'])
                     task.update(status='completed', last_activity_at=now + 1)
                     board.notify_session(sid, 'completed')
-                    with patch.object(schedule_store, 'active_watch_session_ids',
-                                      wraps=schedule_store.active_watch_session_ids) as batch:
+                    with patch.object(schedule_store, 'active_watch_armed_times',
+                                      wraps=schedule_store.active_watch_armed_times) as batch:
                         svc.scan_once()
                     batch.assert_called_once_with()
                     key = svc._state['last_completion_keys'][sid]
@@ -380,6 +380,54 @@ class FeishuEventDrivenScanTests(unittest.TestCase):
                         self.assertNotEqual(svc._state['last_completion_keys'][sid], key)
                 svc.stop()
 
+    def test_watch_followup_completion_sends_cards_while_watches_remain_active(self):
+        board = _ObservableFakeBoard()
+        now = self.now[0]
+        for index, provider in enumerate(('codex', 'claude', 'antigravity', 'trae'), start=1):
+            sid = f'11111111-1111-4111-8111-{index:012d}'
+            board.sessions[sid] = {
+                'session_id': sid, 'status': 'running', 'provider': provider, 'observed_by_board': True,
+                'created_at': now, 'last_activity_at': now, 'prompt_at': now,
+            }
+            schedule_store.create_job({
+                'name': '查询守望', 'job_kind': 'async_watch', 'target_kind': 'session_followup',
+                'delay_seconds': 120, 'target_config': {'session_id': sid, 'prompt': '读取结果'},
+            }, now=now + 1)
+
+        svc, channel = self._make_ready_service(board)
+        self.addCleanup(svc.stop)
+        lookup = schedule_store.active_watch_armed_times
+
+        def active():
+            self.assertFalse(board.lock._is_owned())
+            return lookup()
+
+        with patch.object(svc, '_read_final_message', return_value={'text': '已登记查询。', 'timestamp': now + 2}) as final, \
+                patch.object(schedule_store, 'active_watch_armed_times', side_effect=active) as batch, \
+                patch.object(schedule_store, 'session_watch_armed_at') as single_lookup:
+            svc.scan_once()
+            for sid, task in board.sessions.items():
+                task.update(status='completed', last_activity_at=now + 2)
+                board.notify_session(sid, 'completed')
+            svc.scan_once()
+            self.assertEqual(channel.delivered, [])
+
+            for sid, task in board.sessions.items():
+                task.update(status='running', prompt_at=now + 3, last_activity_at=now + 3)
+                board.notify_session(sid, 'running')
+            svc.scan_once()
+            final.return_value = {'text': '这是追问的答复。', 'timestamp': now + 4}
+            for sid, task in board.sessions.items():
+                task.update(status='completed', last_activity_at=now + 4)
+                board.notify_session(sid, 'completed')
+            svc.scan_once()
+            self.assertEqual(len(channel.delivered), len(board.sessions))
+            self.assertTrue(all(card[1]['summary'] == '这是追问的答复。' for card in channel.delivered))
+            self.assertEqual(batch.call_count, 4)
+            single_lookup.assert_not_called()
+            svc.scan_once()
+            self.assertEqual(len(channel.delivered), len(board.sessions))
+
     def test_watch_does_not_silence_failures_or_manual_attention(self):
         for task_fields, team_pub in (
             ({'last_error': '查询失败'}, {}),
@@ -398,7 +446,7 @@ class FeishuEventDrivenScanTests(unittest.TestCase):
                     'created_at': self.now[0], 'last_activity_at': self.now[0], **task_fields,
                 }
                 svc, channel = self._make_ready_service(board)
-                with patch.object(schedule_store, 'session_has_active_watch', return_value=True) as watch, \
+                with patch.object(schedule_store, 'session_watch_armed_at', return_value=self.now[0]) as watch, \
                      patch.object(svc, '_read_final_message', return_value={'text': '待确认', 'timestamp': time.time_ns()}):
                     svc._scan_task_completion(task, svc._settings, channel, team_pub=team_pub)
                 watch.assert_called_once_with(sid)

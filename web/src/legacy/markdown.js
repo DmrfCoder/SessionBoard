@@ -510,6 +510,16 @@ function renderVisualizeStatic(card,rawHtml,spec,sid){
     DOMPurify.removeHook('beforeSanitizeAttributes');
   }
   const baseDir=visualizeDirname(spec.path);
+  const bindVisualizeImg=(img,target)=>{
+    if(!target)return;
+    const cached=typeof Tatai!=='undefined'&&typeof Tatai.net?.peekImage==='function'?Tatai.net.peekImage(target):null;
+    if(cached){img.setAttribute('src',cached);return}
+    if(typeof observeRemoteLazyImage==='function'&&typeof isRemoteImageTransport==='function'&&isRemoteImageTransport()){
+      observeRemoteLazyImage(img,()=>{Tatai.net.image(target,url=>img.setAttribute('src',url))});
+      return
+    }
+    Tatai.net.image(target,url=>img.setAttribute('src',url))
+  };
   for(const img of content.querySelectorAll('img')){
     const localSrc=img.getAttribute('data-vis-local-src')||'';
     let target='';
@@ -518,12 +528,12 @@ function renderVisualizeStatic(card,rawHtml,spec,sid){
       target=sid
         ?('/api/sessions/'+encodeURIComponent(sid)+'/file-raw?path='+encodeURIComponent(localSrc)+(baseDir?'&base='+encodeURIComponent(baseDir):''))
         :localSrc;
-      if(target)Tatai.net.image(target,url=>img.setAttribute('src',url));
+      bindVisualizeImg(img,target);
     }else{
       const curSrc=(img.getAttribute('src')||'').trim();
       if(curSrc&&!/^(?:https?:|data:|blob:)/i.test(curSrc)&&sid){
         target='/api/sessions/'+encodeURIComponent(sid)+'/file-raw?path='+encodeURIComponent(curSrc)+(baseDir?'&base='+encodeURIComponent(baseDir):'');
-        Tatai.net.image(target,url=>img.setAttribute('src',url));
+        bindVisualizeImg(img,target);
       }
     }
     img.addEventListener('click',event=>{
@@ -588,7 +598,7 @@ function fetchVisualizeHtml(sid,path){
   if(visualizeInFlight.has(cacheKey))return visualizeInFlight.get(cacheKey);
   const rawUrl='/api/sessions/'+encodeURIComponent(sid)+'/file-raw?path='+encodeURIComponent(path);
   const promise=(async()=>{
-    const response=await Tatai.net.request(rawUrl,{cache:'no-store'});
+    const response=await Tatai.net.request(rawUrl,{cache:'no-store',priority:'low'});
     if(!response||!response.ok)throw Error('HTTP '+(response?.status||'error'));
     const text=await response.text();
     writeVisualizeCache(cacheKey,text);
@@ -697,7 +707,7 @@ const MERMAID_STREAM_DELAY=180;
 const diagramViewCache=new Map();
 const mermaidStreamTimers=new Map();
 
-function isStreamingMermaidMarkdown({inPreview,sessionId,source}){
+function isStreamingDiagramMarkdown({inPreview,sessionId,source}){
   if(inPreview)return false;
   if(!sessionId||typeof selected==='undefined'||selected!==sessionId||typeof serverMessages==='undefined'||
     typeof tasks==='undefined'||typeof conversationIsRunning!=='function')return false;
@@ -813,13 +823,39 @@ function mountDiagramCodePreview({wrap,bar,pre,foldBtn,langLabel,copyBtn,stage,s
   syncView(diagramViewCache.get(viewKey)||'preview');
 }
 
-function mountVisualCodePreview(visual,kind,rawCode,preview){
+function showSvgVisualFailure(bar){
+  bar.removeAttribute('data-svg-preview-pending');
+  bar.classList.add('has-visual-feedback');
+  const status=document.createElement('span');
+  status.className='visual-diagram-status';
+  status.setAttribute('role','status');
+  status.textContent=uiText('codeBlock.svgVisualFailed','SVG 渲染失败，已切回源码');
+  bar.append(status);
+}
+
+function mountVisualCodePreview(visual,kind,rawCode,preview,streaming){
   if(kind==='svg'){
     const result=visual.sanitizeVisualSvg(rawCode);
-    if(!result.ok)return;
+    if(!result.ok){
+      if(streaming&&!/<\/svg\s*>/i.test(rawCode))preview.bar.setAttribute('data-svg-preview-pending','');
+      else showSvgVisualFailure(preview.bar);
+      return;
+    }
     const altText=uiText('codeBlock.svgAlt','SVG 图表预览');
     const open=()=>{if(typeof openLightbox==='function')openLightbox(result.dataUrl,altText)};
-    mountDiagramCodePreview({...preview,kind:'visual',open,stage:makeDiagramImage(result.dataUrl,altText,open),
+    const {width,height}=result;
+    const dimensions=width>0&&height>0?{width,height}:null;
+    const stage=makeDiagramImage(result.dataUrl,altText,open,dimensions);
+    let scrollHint;
+    if(dimensions&&width>=720){
+      stage.classList.add('is-wide-diagram');
+      if(width>=1200&&width/Math.max(1,height)>=2.2)stage.classList.add('is-ultra-wide-diagram');
+      scrollHint=document.createElement('div');
+      scrollHint.className='mermaid-mobile-scroll-hint';
+      scrollHint.textContent=uiText('codeBlock.mermaidScrollHint','左右滑动查看 · 点图放大');
+      preview.wrap.insertBefore(scrollHint,preview.pre);
+    }
+    mountDiagramCodePreview({...preview,kind:'visual',open,stage,scrollHint,
       label:uiText('codeBlock.svgLang','SVG · 矢量图')});
     return;
   }
@@ -989,7 +1025,8 @@ function enhanceMarkdownCodeBlocks(element,options={}){
     const kind=visual?.classifyVisualCodeBlock(language,rawCode);
     if(kind){
       const viewKey=(options.sessionId||'')+':visual:'+(options.foldPrefix||'')+':'+index+':'+rawCode.length+':'+rawCode.slice(0,40);
-      mountVisualCodePreview(visual,kind,rawCode,{wrap,bar,pre,foldBtn,langLabel,copyBtn,viewKey});
+      if(kind==='svg')streaming??=isStreamingDiagramMarkdown(options);
+      mountVisualCodePreview(visual,kind,rawCode,{wrap,bar,pre,foldBtn,langLabel,copyBtn,viewKey},streaming);
       continue;
     }
     if(language!=='mermaid'&&language!=='mmd')continue;
@@ -1000,7 +1037,7 @@ function enhanceMarkdownCodeBlocks(element,options={}){
     const cached=mermaid.getCached?.(rawCode);
     if(cached){mountMermaidCodePreview({...preview,rendered:cached});continue}
     const render=()=>renderMermaidCodeBlock(mermaid,rawCode,preview);
-    streaming??=isStreamingMermaidMarkdown(options);
+    streaming??=isStreamingDiagramMarkdown(options);
     if(streaming){
       const supported=mermaid.isSupported?.(rawCode);
       if(supported===false)continue;

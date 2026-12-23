@@ -37,6 +37,46 @@ class _LockProbe:
 
 
 class GateTieringAndAcceptanceContinuityTests(unittest.TestCase):
+    def test_deploy_continue_authorization_requires_valid_handoff_and_current_intent(self):
+        from tatai.web.handlers import worktree as handler
+
+        draft = '<tower-deploy-after-merge continue="true">部署并续跑验收</tower-deploy-after-merge>'
+        checkout = {
+            'managed_by_tower': True, 'host': 'codex', 'session_id': 'sid',
+            'worktree_path': '/isolated/topic', 'repo_root': '/project',
+            'base_ref': 'main', 'meta': {'auto_merge_armed': True, 'auto_merge_armed_at': 123},
+        }
+        store = Mock()
+        store.get_integration_job_by_turn.return_value = None
+        with (
+            patch.object(handler, 'worktree_store', return_value=store),
+            patch.object(handler, '_auto_merge_enabled', return_value=True) as auto_merge,
+            patch.object(handler, '_auto_deploy_enabled', return_value=True) as auto_deploy,
+            patch.object(handler.worktree, 'inspect_no_changes', return_value={'no_changes': False}) as inspect,
+        ):
+            def authorized(text=draft, cwd='/isolated/topic/sub'):
+                return handler.is_authorized_deploy_continue_handoff(
+                    None, 'sid', text, checkout=checkout, cwd=cwd,
+                )
+
+            self.assertTrue(authorized())
+            inspect.assert_called_once_with(checkout, target_branch='main', store=store)
+            self.assertFalse(authorized(text=draft.replace('true', 'invalid')))
+            self.assertFalse(authorized(cwd='/project'))
+            auto_merge.return_value = False
+            self.assertFalse(authorized())
+            auto_merge.return_value = True
+            checkout['meta']['deploy_declined'] = True
+            self.assertFalse(authorized())
+            del checkout['meta']['deploy_declined']
+            inspect.return_value = {'no_changes': True}
+            self.assertFalse(authorized())
+            auto_deploy.return_value = False
+            checkout['meta']['deferred_deploy'] = {'requested': True, 'turn_at': 122, 'source': 'user_prompt'}
+            self.assertFalse(authorized())
+            checkout['meta']['deferred_deploy']['turn_at'] = 123
+            self.assertTrue(authorized())
+
     def setUp(self):
         self.cfg = teams.daily_dev_preset()
 
@@ -145,15 +185,12 @@ class GateTieringAndAcceptanceContinuityTests(unittest.TestCase):
             turn_user_prompt='把刚采纳的结果合回主分支',
             prior_verified_tree_snapshot=snapshot,
         )
-        self.assertIn('输入输出对齐核对门禁', prompt)
         evidence = json.loads(prompt.split('\n\n')[-1])
-        self.assertEqual(
-            set(evidence),
-            {'current_turn_user_request', 'user_goal', 'model_final_reply'},
-        )
-        self.assertEqual(evidence['current_turn_user_request'], '把刚采纳的结果合回主分支')
-        self.assertEqual(evidence['user_goal'], '合并到主分支并提交收口')
-        self.assertEqual(evidence['model_final_reply'], '已在相同代码快照上完成合并与收口。')
+        self.assertEqual(set(evidence), {'user_request', 'final_reply', 'objective_facts'})
+        self.assertEqual(evidence['user_request']['turn_message'], '把刚采纳的结果合回主分支')
+        self.assertEqual(evidence['user_request']['original_goal'], '合并到主分支并提交收口')
+        self.assertEqual(evidence['final_reply'], '已在相同代码快照上完成合并与收口。')
+        self.assertTrue(evidence['objective_facts']['prior_verified_tree_snapshot']['accepted_by_user'])
 
     def test_accept_final_gate_fuse_persists_snapshot_and_clears_review_history(self):
         with TemporaryDirectory() as tmp, patch.object(paths, 'DATA_DIR', Path(tmp)):
@@ -307,7 +344,7 @@ class GateTieringAndAcceptanceContinuityTests(unittest.TestCase):
                 allow_delegation=True,
             )
             self.assertIn('@1-2（mode="code"）', coord_prompt)
-            self.assertIn('@2-2（mode="review"', coord_prompt)
+            self.assertIn('显式审查派 @2-2 mode="review"', coord_prompt)
 
 
 if __name__ == '__main__':

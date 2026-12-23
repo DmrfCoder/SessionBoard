@@ -497,7 +497,7 @@ test('0ms optimistic creating row appears synchronously before any await across 
     fetchHandler: async (url) => {
       if (url.startsWith('/api/projects')) return projectsGate;
       if (url === '/api/threads') return createGate;
-      if (url === '/api/sessions') return jsonReply({sessions: h.scope.tasks.filter(t => !t.is_draft_creating)});
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) return jsonReply({sessions: h.scope.tasks.filter(t => !t.is_draft_creating)});
       return jsonReply({messages: [], revision: 0});
     },
   });
@@ -563,7 +563,7 @@ test('0ms optimistic creating row appears synchronously before any await across 
         const body = JSON.parse(opts.body);
         return body.host === 'team' ? teamGate : claudeGate;
       }
-      if (url === '/api/sessions') return jsonReply({sessions: []});
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) return jsonReply({sessions: []});
       return jsonReply({messages: [], revision: 0});
     },
   });
@@ -659,7 +659,7 @@ test('stale GET /api/sessions preserves creating & promoted rows, promotes with/
     DateOverride: FakeDate,
     fetchHandler: async (url) => {
       if (url === '/api/threads') return createGate;
-      if (url === '/api/sessions') {
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) {
         sessionsCallCount++;
         if (sessionsCallCount === 1) return staleSessionsGate; // slow stale in-flight poll!
         return jsonReply({sessions: serverSessions});
@@ -739,7 +739,7 @@ test('stale GET /api/sessions preserves creating & promoted rows, promotes with/
   const fallbackGate = new Promise(resolve => { releaseFallback = resolve; });
   h.scope.fetch = async (url) => {
     if (url === '/api/threads') return fallbackGate;
-    if (url === '/api/sessions') return jsonReply({sessions: serverSessions});
+    if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) return jsonReply({sessions: serverSessions});
     return jsonReply({messages: [], revision: 0});
   };
   h.scope.navigateToDraft({host: 'codex', root: '/work/demo', name: 'Demo', target: {folderPath: '/work/demo'}});
@@ -790,7 +790,7 @@ test('multi-computer isolation keeps creating & promoted sessions computer-scope
           session: {session_id: SID_NEW, provider: 'codex', project_name: 'MacA', title: 'A 新任务', status: 'running', prompt_at: 200, updated_at: 200},
         }, 201);
       }
-      if (url === '/api/sessions') return jsonReply({sessions: remoteSessions[activeFetchComp]});
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) return jsonReply({sessions: remoteSessions[activeFetchComp]});
       return jsonReply({messages: [], revision: 0});
     },
   });
@@ -910,7 +910,7 @@ test('creating row interaction disables prefetch/actions/swipe, never fetches /m
       ],
       fetchHandler: async (url) => {
         if (url === '/api/threads') return createGate;
-        if (url === '/api/sessions') return jsonReply({sessions: h.scope.tasks.filter(t => !t.is_draft_creating)});
+        if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) return jsonReply({sessions: h.scope.tasks.filter(t => !t.is_draft_creating)});
         return jsonReply({messages: [], revision: 0});
       },
     });
@@ -986,7 +986,7 @@ test('switching away during submit still promotes row, records optimistic item, 
     ],
     fetchHandler: async (url) => {
       if (url === '/api/threads') return createGate;
-      if (url === '/api/sessions') {
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) {
         refreshCount++;
         return jsonReply({sessions: [h.scope.tasks.find(t => t.session_id === SID_OLD)]});
       }
@@ -1045,7 +1045,7 @@ test('awaitNewSession polls at 150ms, propagates info.session immediately withou
         launchPolls++;
         return jsonReply({threadId: SID_AGY, session: agySummary});
       }
-      if (url === '/api/sessions') {
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) {
         refreshCalls++;
         return jsonReply({sessions: []});
       }
@@ -1070,7 +1070,7 @@ test('awaitNewSession polls at 150ms, propagates info.session immediately withou
       if (url === '/api/antigravity-launch/launch-nosession') {
         return jsonReply({threadId: SID_AGY});
       }
-      if (url === '/api/sessions') {
+      if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) {
         fallbackRefreshes++;
         return jsonReply({sessions: [{session_id: SID_AGY, provider: 'antigravity', status: 'running'}]});
       }

@@ -27,7 +27,7 @@ import unicodedata
 import uuid
 
 from tatai import paths
-from tatai.core import prompts
+from tatai.core import goal_ledger, prompts
 from tatai.core.probe_wait import probe_limits
 from tatai.storage.conn_pool import acquire_connection, close_pooled_connections
 from tatai.storage.wal_keeper import (
@@ -54,6 +54,7 @@ _FRESH_ROLE_IDS = frozenset({'reviewer', 'researcher'})
 
 MENTION_RE = re.compile(r'^[a-zA-Z0-9_\u4e00-\u9fff-]{1,32}$')
 HEX_COLOR_RE = re.compile(r'^#[0-9a-fA-F]{6}$')
+_CODEX_CHANNEL_NAME_RE = re.compile(r'[A-Za-z0-9._-]{1,64}')
 
 TEAM_CONTEXT_OPEN = '<tower-team-context>\n'
 TEAM_CONTEXT_CLOSE = '\n</tower-team-context>\n\n'
@@ -66,7 +67,7 @@ ARCHIVE_POLICY_TAG_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 DELEGATE_TAG_RE = re.compile(
-    r'<tower-delegate(\s+[^<>]*?)>(.*?)</tower-delegate>',
+    r'<tower-delegate(?![\w-])([^<>]*?)>(.*?)</tower-delegate\s*>',
     re.DOTALL | re.IGNORECASE,
 )
 DELEGATE_ATTR_RE = re.compile(r"""\s+([a-z_]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+))""", re.IGNORECASE)
@@ -75,7 +76,6 @@ VERDICT_TAG_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 ACCEPTANCE_TAG_RE = re.compile(r'<tower-acceptance\b([^>]*)>(.*?)</tower-acceptance\s*>', re.DOTALL | re.IGNORECASE)
-SPEC_TAG_RE = re.compile(r'<tower-spec\b[^>]*>(.*?)</tower-spec\s*>', re.DOTALL | re.IGNORECASE)
 _SPEC_LIMIT = 4000
 VALID_STEP_STATUSES = ('ok', 'waiting', 'failed', 'blocked')
 _INLINE_CODE_PATTERN = r'(?<!`)(?P<ticks>`+)(?!`)(?:(?!\r?\n[ \t]*\r?\n).)*?(?<!`)(?P=ticks)(?!`)'
@@ -307,6 +307,15 @@ _DAILY_DEV_LEGACY_LEAD_PROMPTS = (
 _DAILY_DEV_LEGACY_LEAD_PROMPTS_NORMALIZED = frozenset(
     ' '.join(prompt.split()) for prompt in _DAILY_DEV_LEGACY_LEAD_PROMPTS
 )
+_LEGACY_ACCEPTANCE_PROMPT_RE = re.compile(
+    r'验收清单纪律：可在回复末尾用 <tower-acceptance>.*?补充用户硬指标与边界约束[^。]*。'
+)
+
+
+def _strip_legacy_acceptance_prompt(prompt):
+    return _LEGACY_ACCEPTANCE_PROMPT_RE.sub('', prompt)
+
+
 _DAILY_DEV_V3_FACTORY_LEAD_PROMPT = (
     '你是本编队的总控架构师、大白话需求翻译官、验收清单维护者与最终拍板汇报官。'
     '将用户原始目标拆成带范围、输入、产物路径和验收条件的明确工单。\n'
@@ -314,7 +323,6 @@ _DAILY_DEV_V3_FACTORY_LEAD_PROMPT = (
     '大仓摸底派 @researcher，编码和返修派 @coder，服务端或开发机部署、全链路脚本回测和日志根因排障派 @ops，'
     'Android 手机或云真机交互测试派 @qa，macOS 桌面与 Web 浏览器操作派 @operator，代码 Review 派 @reviewer。'
     '按原始证据甄别审查意见并组织补测，核对客观指标和终态截图。\n'
-    '验收清单纪律：可在回复末尾用 <tower-acceptance><item>...</item></tower-acceptance> 补充用户硬指标与边界约束。'
     '严禁自行删除或降格用户条目、自标通过或豁免。\n'
     '事实追问必须依据已有客观事实先如实直答，例如是否回测、结果是什么。严禁未经用户同意先启动新一轮耗时测试。\n'
     '凡涉及代码、部署或交付，结单报告须呈现「已验证达标」「实测未达标」「未覆盖场景」三栏。'
@@ -330,7 +338,6 @@ _DAILY_DEV_V4_FACTORY_LEAD_PROMPT = (
     '按原始证据甄别审查意见并组织补测，核对客观指标和终态截图。\n'
     '分层验证与生命周期：返修循环期间优先跑精准单测/局部自检（轻验证），待问题集中修完后再触发打包、签名、全量部署等重验证；'
     '同角色默认持续复用原会话共享上下文与热缓存。\n'
-    '验收清单纪律：可在回复末尾用 <tower-acceptance><item>...</item></tower-acceptance> 补充用户硬指标与边界约束（依赖人工/真机前置动作可加 kind="human"）。'
     '遇到 [需人工前置] 条目（如物理手机解锁、人工扫码确认）应尽早告知并请用户前置配合，切勿拖到最终结单。严禁自行删除或降格用户条目、自标通过或豁免。\n'
     '事实追问必须依据已有客观事实先如实直答，例如是否回测、结果是什么。严禁未经用户同意先启动新一轮耗时测试。\n'
     '凡涉及代码、部署或交付，结单报告须呈现「已验证达标」「实测未达标」「未覆盖场景」三栏。'
@@ -364,7 +371,6 @@ _DAILY_DEV_V6_FACTORY_LEAD_PROMPT = (
     '涉及重启共享服务时，先完成一次部署再并发跑线上实机验收（纯静态 @reviewer 可与部署并行）。\n'
     '分层验证与生命周期：返修循环期间优先跑精准单测/局部自检（轻验证），待问题集中修完后再触发打包、签名、全量部署等重验证；'
     '同角色默认持续复用原会话共享上下文与热缓存。\n'
-    '验收清单纪律：可在回复末尾用 <tower-acceptance><item>...</item></tower-acceptance> 补充用户硬指标与边界约束（依赖人工/真机前置动作可加 kind="human"）。'
     '遇到 [需人工前置] 条目（如物理手机解锁、人工扫码确认）应尽早告知并请用户前置配合，切勿拖到最终结单。严禁自行删除或降格用户条目、自标通过或豁免。\n'
     '事实追问必须依据已有客观事实先如实直答，例如是否回测、结果是什么。严禁未经用户同意先启动新一轮耗时测试。\n'
     '凡涉及代码、部署或交付，结单报告须呈现「已验证达标」「实测未达标」「未覆盖场景」三栏。'
@@ -400,7 +406,6 @@ _DAILY_DEV_V7_FACTORY_LEAD_PROMPT = (
     '涉及重启共享服务时，先完成一次部署再并发跑线上实机验收（纯静态 @reviewer 可与部署并行）。\n'
     '分层验证与生命周期：返修循环期间优先跑精准单测/局部自检（轻验证），待问题集中修完后再触发打包、签名、全量部署等重验证；'
     '同角色默认持续复用原会话共享上下文与热缓存。\n'
-    '验收清单纪律：可在回复末尾用 <tower-acceptance><item>...</item></tower-acceptance> 补充用户硬指标与边界约束（依赖人工/真机前置动作可加 kind="human"）。'
     '遇到 [需人工前置] 条目（如物理手机解锁、人工扫码确认）应尽早告知并请用户前置配合，切勿拖到最终结单。严禁自行删除或降格用户条目、自标通过或豁免。\n'
     '事实追问必须依据已有客观事实先如实直答，例如是否回测、结果是什么。严禁未经用户同意先启动新一轮耗时测试。\n'
     '凡涉及代码、部署或交付，结单报告须呈现「已验证达标」「实测未达标」「未覆盖场景」三栏。'
@@ -805,6 +810,7 @@ def tiered_dev_preset():
             + _TIERED_DEV_COMPACT_REVIEW
         ),
     )
+    roles['2-1']['effort'] = 'medium'
     return preset
 
 
@@ -925,23 +931,17 @@ CREATE TABLE IF NOT EXISTS team_ledger (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_team_ledger_root_seq ON team_ledger(root_session_id, seq);
-CREATE TABLE IF NOT EXISTS team_acceptance_items (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    root_session_id TEXT NOT NULL,
-    item_key TEXT NOT NULL,
-    text TEXT NOT NULL,
-    source TEXT NOT NULL DEFAULT 'user',
-    required INTEGER NOT NULL DEFAULT 1,
-    requires_human INTEGER NOT NULL DEFAULT 0,
-    origin_turn_seq INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'pending',
-    evidence TEXT NOT NULL DEFAULT '',
-    updated_by TEXT NOT NULL DEFAULT 'system',
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL,
-    UNIQUE(root_session_id, item_key)
-);
-CREATE INDEX IF NOT EXISTS idx_team_acceptance_root ON team_acceptance_items(root_session_id);
+INSERT OR IGNORE INTO team_meta(key, value) VALUES('__ledger_rewrite_rev__', '0');
+CREATE TRIGGER IF NOT EXISTS team_ledger_rewrite_update AFTER UPDATE ON team_ledger BEGIN
+    UPDATE team_meta SET value=CAST(value AS INTEGER)+1 WHERE key='__ledger_rewrite_rev__';
+END;
+CREATE TRIGGER IF NOT EXISTS team_ledger_rewrite_delete AFTER DELETE ON team_ledger BEGIN
+    UPDATE team_meta SET value=CAST(value AS INTEGER)+1 WHERE key='__ledger_rewrite_rev__';
+END;
+CREATE TRIGGER IF NOT EXISTS team_ledger_rewrite_insert BEFORE INSERT ON team_ledger
+    WHEN NEW.seq > 0 AND NEW.seq <= (SELECT MAX(seq) FROM team_ledger) BEGIN
+    UPDATE team_meta SET value=CAST(value AS INTEGER)+1 WHERE key='__ledger_rewrite_rev__';
+END;
 '''
 
 _lock = threading.RLock()
@@ -975,6 +975,10 @@ _team_summary_cache = {
     'fingerprint': None,
     'seeded_fp': None,
     'entries': _EMPTY_TEAM_SUMMARIES,
+    'db_identity': None,
+    'row_signatures': {},
+    'presets_sig': None,
+    'presets': {},
 }
 _EMPTY_STAMP_META = MappingProxyType({})
 _session_stamp_cache = (None, _EMPTY_STAMP_META)
@@ -1044,16 +1048,6 @@ def _prepare_teams_schema(conn, db_path):
             if not any(row['name'] == 'app_model' for row in conn.execute('PRAGMA table_info(team_workers)')):
                 conn.execute('ALTER TABLE team_workers ADD COLUMN app_model TEXT')
                 conn.execute('ALTER TABLE team_workers ADD COLUMN app_model_sent_at REAL NOT NULL DEFAULT 0')
-    if not any(row['name'] == 'requires_human' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
-        conn.execute('BEGIN IMMEDIATE')
-        with conn:
-            if not any(row['name'] == 'requires_human' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
-                conn.execute('ALTER TABLE team_acceptance_items ADD COLUMN requires_human INTEGER NOT NULL DEFAULT 0')
-    if not any(row['name'] == 'origin_turn_seq' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
-        conn.execute('BEGIN IMMEDIATE')
-        with conn:
-            if not any(row['name'] == 'origin_turn_seq' for row in conn.execute('PRAGMA table_info(team_acceptance_items)')):
-                conn.execute('ALTER TABLE team_acceptance_items ADD COLUMN origin_turn_seq INTEGER NOT NULL DEFAULT 0')
     for table in ('team_sessions', 'team_workers', 'team_presets', 'team_worker_history'):
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
             for action in ('INSERT', 'UPDATE', 'DELETE'):
@@ -1068,7 +1062,7 @@ def _prepare_teams_schema(conn, db_path):
 
 
 def _invalidate_cache(*, clear_detail_cache=True):
-    global _write_rev, _session_stamp_cache, _team_summary_rev
+    global _write_rev, _session_stamp_cache
     with _lock:
         _write_rev += 1
         _runtime_cache['fingerprint'] = None
@@ -1083,10 +1077,7 @@ def _invalidate_cache(*, clear_detail_cache=True):
                 seeded_fp=None,
                 entries=OrderedDict(),
             )
-        if _team_summary_cache['entries']:
-            _team_summary_rev += 1
-        _team_summary_cache.update(db_path=None, fingerprint=None, seeded_fp=None,
-                                   entries=_EMPTY_TEAM_SUMMARIES)
+        _team_summary_cache.update(fingerprint=None, seeded_fp=None)
         _worker_history_known['db_id'] = None
         _worker_history_known['entries'] = OrderedDict()
 
@@ -1282,7 +1273,7 @@ def _advance_session_caches(conn, before, after, sid, *, session, workers, ledge
     global _session_stamp_cache, _session_stamp_rev, _team_summary_rev
     runtime_current = _runtime_cache['fingerprint'] == before
     meta_current = _session_stamp_cache[0] == before
-    ledger_current = _ledger_stamp_cache['fingerprint'] == before
+    ledger_current = ledger != 'rewrite' and _ledger_stamp_cache['fingerprint'] == before
     entry_current = _team_session_cache['fingerprint'] == before
     summary_current = _team_summary_cache['fingerprint'] == before
     if not (runtime_current or meta_current or ledger_current or entry_current or summary_current):
@@ -1322,7 +1313,9 @@ def _advance_session_caches(conn, before, after, sid, *, session, workers, ledge
             ).fetchone()
         if session:
             state_hash = f"{hash(row['state_json'] if row else '') & 0xffff:04x}"
-        stamps = stamps.with_stamp(sid, f'team:{max_seq}:{count}:{state_hash}')
+        stamps = stamps.with_stamp(sid, _make_ledger_stamp(
+            max_seq, count, state_hash, _ledger_stamp_cache.get('rewrite_rev'),
+        ))
 
     if runtime_current and sid:
         history = _runtime_cache['history_ids']
@@ -1355,16 +1348,23 @@ def _advance_session_caches(conn, before, after, sid, *, session, workers, ledge
         cache = _team_summary_cache
         if sid and (session or workers):
             entries = dict(cache['entries'])
+            signatures = cache['row_signatures']
             if row:
-                snapshot = json.loads(row['config_json'])
-                config = config or _resolve_session_config(conn, snapshot)
-                worker_ids = dict(conn.execute(
+                worker_ids = tuple(conn.execute(
                     'SELECT role_id, worker_session_id FROM team_workers WHERE root_session_id=? ORDER BY role_id',
                     (sid,),
                 ))
-                entries[sid] = _team_summary_entry(config, snapshot, state, worker_ids)
+                signature = row['config_json'], row['state_json'], tuple(map(tuple, worker_ids))
+                if signatures.get(sid) != signature:
+                    snapshot = json.loads(row['config_json'])
+                    config = config or _resolve_session_config(conn, snapshot, presets=cache['presets'])
+                    updated = _team_summary_entry(config, snapshot, state, dict(worker_ids))
+                    if entries.get(sid) != updated:
+                        entries[sid] = updated
+                    signatures[sid] = signature
             else:
                 entries.pop(sid, None)
+                signatures.pop(sid, None)
             if entries != cache['entries']:
                 _team_summary_rev += 1
                 cache['entries'] = MappingProxyType(entries)
@@ -1553,6 +1553,7 @@ _REQUIRED_SEED_MARKERS = frozenset({
     'seed_tiered_dev_v8',
     'seed_tiered_dev_v9',
     'seed_tiered_dev_v10',
+    'seed_tiered_dev_v11',
     'seed_tiered_dev_research_role_v1',
     'seed_tiered_dev_entry_archive_v1',
     'seed_archive_multi_reader_v1',
@@ -1563,10 +1564,26 @@ _REQUIRED_SEED_MARKERS = frozenset({
     'seed_daily_dev_reviewer_gate_v1',
 })
 _SEED_CATALOG_MARKERS = _REQUIRED_SEED_MARKERS | {'seed_daily_dev_v1'}
+_COMPANY_PRESET_MARKER = 'seed_tiered_dev_company_v1'
+_CURRENT_SEED_MARKERS = _REQUIRED_SEED_MARKERS | {_COMPANY_PRESET_MARKER}
 
 
 def _applied_seed_markers(conn):
     return {row['key'] for row in conn.execute('SELECT key FROM team_meta')}
+
+
+def _seed_company_preset(conn, now, catalog=None):
+    append = catalog is None
+    catalog = load_default_team_catalog() if append else catalog
+    for order, preset in enumerate(catalog['presets']):
+        if preset['id'] == 'tiered-dev-company':
+            conn.execute(
+                'INSERT OR IGNORE INTO team_presets(preset_id, spec_json, sort_order, updated_at) '
+                'SELECT ?, ?, COALESCE(?, MAX(sort_order) + 1, 0), ? FROM team_presets',
+                (preset['id'], json.dumps(preset, ensure_ascii=False), None if append else order, now),
+            )
+            break
+    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES(?, '1')", (_COMPANY_PRESET_MARKER,))
 
 
 def _write_seed_catalog(conn, now):
@@ -1579,24 +1596,36 @@ def _write_seed_catalog(conn, now):
     conn.executemany(
         'INSERT OR REPLACE INTO team_presets(preset_id, spec_json, sort_order, updated_at) VALUES(?,?,?,?)',
         [(preset['id'], json.dumps(preset, ensure_ascii=False), idx, now)
-         for idx, preset in enumerate(catalog['presets'])],
+         for idx, preset in enumerate(catalog['presets']) if preset['id'] != 'tiered-dev-company'],
     )
     conn.executemany(
         "INSERT OR REPLACE INTO team_meta(key, value) VALUES(?, '1')",
         [(version,) for version in sorted(_SEED_CATALOG_MARKERS)],
     )
+    _seed_company_preset(conn, now, catalog)
 
 
 def ensure_seeded(data_dir=None):
     with _lock:
         conn = _open_db(data_dir, write=True)
         try:
-            if _REQUIRED_SEED_MARKERS <= _applied_seed_markers(conn):
+            initial_markers = _applied_seed_markers(conn)
+            if _CURRENT_SEED_MARKERS <= initial_markers:
                 return
             now = time.time()
             conn.execute('BEGIN IMMEDIATE')
             with conn:
                 applied = _applied_seed_markers(conn)
+                if _COMPANY_PRESET_MARKER not in initial_markers and (
+                    'seed_v1' in applied
+                    or conn.execute('SELECT 1 FROM team_presets LIMIT 1').fetchone()
+                    or conn.execute('SELECT 1 FROM team_roles LIMIT 1').fetchone()
+                ):
+                    # Apply this additive migration in isolation from legacy rewrites.
+                    if _COMPANY_PRESET_MARKER not in applied:
+                        _seed_company_preset(conn, now)
+                        _invalidate_cache(clear_detail_cache=False)
+                    return
                 if 'seed_v1' not in applied:
                     _write_seed_catalog(conn, now)
                     # The catalog already contains the intended defaults. Legacy
@@ -1721,6 +1750,9 @@ def ensure_seeded(data_dir=None):
                     }
                     _upgrade_preset_role_prompts(conn, factory['id'], replacements, now)
                     conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_v10', '1')")
+                if 'seed_tiered_dev_v11' not in applied:
+                    _migrate_tiered_dev_v11(conn, now)
+                    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_v11', '1')")
                 if 'seed_tiered_dev_research_role_v1' not in applied:
                     _migrate_tiered_dev_research_role_v1(conn, now)
                     conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_tiered_dev_research_role_v1', '1')")
@@ -1737,6 +1769,41 @@ def ensure_seeded(data_dir=None):
         # The new revision invalidates detail reads without evicting their cache
         # from a slim read that happens to trigger a legacy catalog migration.
         _invalidate_cache(clear_detail_cache=False)
+
+
+def _is_legacy_tiered_2_1_high_role(role):
+    """Return True when `role` is tiered-dev `2-1` on default Codex model with legacy `high` effort."""
+    if not isinstance(role, dict) or role.get('id') != '2-1':
+        return False
+    if str(role.get('host') or '').strip().lower() != 'codex':
+        return False
+    if str(role.get('model') or '').strip().lower() not in ('', 'gpt-6.2-sol'):
+        return False
+    return str(role.get('effort') or '').strip().lower() == 'high'
+
+
+def _migrate_tiered_dev_v11(conn, now):
+    """Non-destructively lower tiered-dev `2-1` default effort from `high` to `medium`."""
+    row = conn.execute("SELECT spec_json FROM team_presets WHERE preset_id='tiered-dev'").fetchone()
+    if not row:
+        return
+    try:
+        preset = json.loads(row['spec_json'])
+        raw_roles = preset.get('roles') if isinstance(preset, dict) else None
+    except (TypeError, ValueError):
+        return
+    if not isinstance(raw_roles, list) or not raw_roles:
+        return
+    changed = False
+    for role in raw_roles:
+        if _is_legacy_tiered_2_1_high_role(role):
+            role['effort'] = 'medium'
+            changed = True
+    if changed:
+        conn.execute(
+            "UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id='tiered-dev'",
+            (json.dumps(preset, ensure_ascii=False), now),
+        )
 
 
 def _migrate_tiered_dev_research_role_v1(conn, now):
@@ -1781,7 +1848,7 @@ def _upgrade_preset_role_prompts(conn, preset_id, replacements, now, *, missing_
         if not spec or not isinstance(prompt, str):
             continue
         expected_norms, updated_prompt = spec
-        if ' '.join(prompt.split()) in expected_norms:
+        if ' '.join(_strip_legacy_acceptance_prompt(prompt).split()) in expected_norms:
             role['prompt'] = updated_prompt
             changed = True
     if changed:
@@ -1953,7 +2020,7 @@ def _migrate_daily_dev_v5(conn, now):
         prompt = role.get('prompt')
         if not isinstance(prompt, str):
             continue
-        norm = ' '.join(prompt.split())
+        norm = ' '.join(_strip_legacy_acceptance_prompt(prompt).split())
         if rid == 'lead' and norm in lead_factory_norms:
             role['prompt'] = latest_roles['lead']
             changed = True
@@ -1985,7 +2052,7 @@ def _migrate_daily_dev_v4(conn, now):
         if not isinstance(role, dict) or role.get('id') != 'lead':
             continue
         prompt = role.get('prompt')
-        if isinstance(prompt, str) and ' '.join(prompt.split()) == _DAILY_DEV_V3_FACTORY_LEAD_PROMPT_NORMALIZED:
+        if isinstance(prompt, str) and ' '.join(_strip_legacy_acceptance_prompt(prompt).split()) == _DAILY_DEV_V3_FACTORY_LEAD_PROMPT_NORMALIZED:
             role['prompt'] = latest_lead_prompt
             changed = True
     if changed:
@@ -2229,6 +2296,14 @@ def normalize_role_level(value):
     return level if level in VALID_ROLE_LEVELS else ''
 
 
+def _codex_channel_name(value, label):
+    if value is None or value == '':
+        return ''
+    if not isinstance(value, str) or not _CODEX_CHANNEL_NAME_RE.fullmatch(value):
+        raise ValueError(f'{label}需为 1–64 位字母、数字、点、下划线或连字符')
+    return value
+
+
 def validate_role_spec(raw):
     if not isinstance(raw, dict):
         raise ValueError('角色配置格式不正确')
@@ -2261,7 +2336,7 @@ def validate_role_spec(raw):
     color = str(raw.get('color') or '#2563eb').strip()
     if not HEX_COLOR_RE.fullmatch(color):
         color = '#2563eb'
-    prompt = str(raw.get('prompt') or '').strip()[:6000]
+    prompt = _strip_legacy_acceptance_prompt(str(raw.get('prompt') or '')).strip()[:6000]
     return {
         'id': role_id,
         'mention': mention,
@@ -2270,6 +2345,8 @@ def validate_role_spec(raw):
         'host': host,
         'harness': harness,
         'model': model,
+        'codex_profile': _codex_channel_name(raw.get('codex_profile'), 'Codex 档案') if host == 'codex' else '',
+        'model_provider': _codex_channel_name(raw.get('model_provider'), 'Codex 服务商') if host == 'codex' else '',
         'effort': effort,
         'level': normalize_role_level(raw.get('level')),
         'permission_mode': permission_mode,
@@ -2353,7 +2430,7 @@ def normalize_final_gate(raw):
     model = raw.get('model')
     effort = raw.get('effort')
     limit = raw.get('max_rejections')
-    return {
+    gate = {
         'enabled': enabled if isinstance(enabled, bool) else DEFAULT_FINAL_GATE['enabled'],
         'host': host if host in ('auto', *VALID_HOSTS) else DEFAULT_FINAL_GATE['host'],
         'harness': 'cli',
@@ -2361,6 +2438,9 @@ def normalize_final_gate(raw):
         'effort': effort if effort in ('low', 'medium', 'high', 'xhigh') else DEFAULT_FINAL_GATE['effort'],
         'max_rejections': max(0, min(3, limit)) if type(limit) is int else DEFAULT_FINAL_GATE['max_rejections'],
     }
+    if gate['host'] in ('auto', 'codex'):
+        gate.update(_optional_codex_channels(raw))
+    return gate
 
 
 def normalize_research_route(raw):
@@ -2371,13 +2451,25 @@ def normalize_research_route(raw):
     harness = raw.get('harness')
     model = raw.get('model')
     effort = raw.get('effort')
-    return {
+    route = {
         'mode': mode if mode in ('role', 'custom') else DEFAULT_RESEARCH_ROUTE['mode'],
         'host': host if host in VALID_HOSTS else DEFAULT_RESEARCH_ROUTE['host'],
         'harness': harness if harness in VALID_HARNESS else DEFAULT_RESEARCH_ROUTE['harness'],
         'model': model[:120].strip() if isinstance(model, str) else DEFAULT_RESEARCH_ROUTE['model'],
         'effort': effort if effort in ('', 'low', 'medium', 'high', 'xhigh', 'max') else DEFAULT_RESEARCH_ROUTE['effort'],
     }
+    if route['host'] == 'codex':
+        route.update(_optional_codex_channels(raw))
+    return route
+
+
+def _optional_codex_channels(raw):
+    channels = {}
+    for field, label in (('codex_profile', 'Codex 档案'), ('model_provider', 'Codex 服务商')):
+        name = _codex_channel_name(raw.get(field), label)
+        if name:
+            channels[field] = name
+    return channels
 
 
 def _normalize_stage_budget(value, default, maximum):
@@ -2387,6 +2479,73 @@ def _normalize_stage_budget(value, default, maximum):
         return max(0, min(maximum, int(value)))
     except ValueError:
         return default
+
+
+def normalize_channel_policy(raw):
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, Mapping):
+        raise ValueError('编队渠道策略格式不正确')
+    mode = raw.get('mode', 'default')
+    if mode not in ('default', 'company_only'):
+        raise ValueError('不支持的编队渠道模式')
+    on_unavailable = raw.get('on_unavailable', 'pause' if mode == 'company_only' else 'fallback')
+    if on_unavailable not in ('pause', 'fallback'):
+        raise ValueError('不支持的渠道不可用处理方式')
+    policy = {'mode': mode, 'on_unavailable': on_unavailable}
+    for key, label in (('allowed_providers', '允许的服务商'), ('allowed_profiles', '允许的档案')):
+        values = raw.get(key, [])
+        if not isinstance(values, list):
+            raise ValueError(f'{label}需为列表')
+        names = [_codex_channel_name(value, label) for value in values]
+        if '' in names:
+            raise ValueError(f'{label}不可为空')
+        policy[key] = list(dict.fromkeys(names))
+    return policy
+
+
+def team_channel_policy(team_cfg):
+    return normalize_channel_policy((team_cfg or {}).get('channel_policy'))
+
+
+def is_company_only_team(team_cfg):
+    return team_channel_policy(team_cfg)['mode'] == 'company_only'
+
+
+def company_channel_on_unavailable(team_cfg):
+    return team_channel_policy(team_cfg)['on_unavailable']
+
+
+def is_allowed_company_target(team_cfg, *, host, model='', model_provider='', codex_profile='', profile_provider=''):
+    policy = team_channel_policy(team_cfg)
+    if policy['mode'] != 'company_only':
+        return True, ''
+    if host != 'codex':
+        return False, '公司渠道仅允许使用 Codex 命令行'
+    if any(part.startswith('team-gpt-') for part in str(model or '').strip().lower().split('/')):
+        return False, '公司渠道禁止使用共享订阅模型'
+
+    providers = policy['allowed_providers']
+    prefix, separator, suffix = str(model or '').partition('/')
+    encoded_provider = prefix if separator and prefix in (*providers, 'aiden_gw', 'openai') else ''
+    if encoded_provider and not suffix:
+        return False, '服务商后缺少模型名称'
+    if model_provider and encoded_provider and model_provider != encoded_provider:
+        return False, '模型前缀与指定服务商不一致'
+    provider = model_provider or encoded_provider
+    if 'openai' in (provider, profile_provider):
+        return False, '公司渠道禁止使用官方 Codex 服务商'
+    if provider and provider not in providers:
+        return False, '指定的服务商不在公司渠道允许列表内'
+    if codex_profile:
+        if codex_profile not in policy['allowed_profiles']:
+            return False, '指定的档案不在公司渠道允许列表内'
+        if profile_provider and providers and profile_provider not in providers:
+            return False, '档案使用的服务商不在公司渠道允许列表内'
+        return True, ''
+    if provider in providers:
+        return True, ''
+    return False, '请指定允许的公司档案或服务商'
 
 
 def validate_team_config(raw):
@@ -2469,6 +2628,8 @@ def validate_team_config(raw):
             if key in {'enabled', 'timeout', 'max_rejections'} and isinstance(value, (bool, str, int, float))
         }} if isinstance(raw.get('proposal_review'), dict) else {}),
         'research_route': normalize_research_route(raw.get('research_route')),
+        **({'channel_policy': normalize_channel_policy(raw['channel_policy'])}
+           if raw.get('channel_policy') is not None else {}),
         'roles': roles,
     }
 
@@ -2569,7 +2730,7 @@ def _legacy_session_overrides(config, baseline, snapshot):
     for key in tuple(overrides.keys() - {'roles', 'role_order', 'final_gate', 'research_route',
                                         'stage_budget_minutes', 'stage_budget_uncached_tokens',
                                         'entry_role', 'coordinator_role'}):
-        if config[key] == factory[key] or (early_tiered and config[key] == early_tiered[key]):
+        if config[key] == factory.get(key) or (early_tiered and config[key] == early_tiered.get(key)):
             overrides.pop(key)
     if config['max_role_cycles'] == 6:
         overrides.pop('max_role_cycles', None)
@@ -2627,6 +2788,8 @@ def _legacy_session_overrides(config, baseline, snapshot):
         if ' '.join(spec['prompt'].split()) in {' '.join(prompt.split()) for prompt in prompts}:
             changes.pop('prompt', None)
         if not tiered and _is_unmodified_v5_ops_role(spec):
+            changes.pop('effort', None)
+        if tiered and _is_legacy_tiered_2_1_high_role(spec):
             changes.pop('effort', None)
         if _is_unmodified_legacy_qa_role(spec):
             changes.pop('archive_mode', None)
@@ -2868,6 +3031,30 @@ def resolve_default_role_id(config, state=None):
     return entry_role_id(cfg)
 
 
+def resolve_active_controller_state(config, state) -> tuple[str | None, bool]:
+    """Return the enabled dynamic controller and whether its turn has escalated."""
+    if config.get('mode') == 'pipeline':
+        return None, False
+    coord_id, entry_id = coordinator_role_id(config), entry_role_id(config)
+    controllers = [
+        role['id'] for role in active_roles(config)
+        if role.get('enabled', True) and (role['id'] in (coord_id, entry_id) or role.get('can_delegate'))
+    ]
+    if not controllers:
+        return None, False
+    checkpoint = (state.get('inflight_checkpoint') or {}) if state.get('status') == 'running' else {}
+    controller = checkpoint.get('dynamic_coordinator_role_id') or checkpoint.get('dynamic_resume_role_id')
+    escalated = checkpoint.get('escalated_to_coordinator') is True
+    if controller not in controllers:
+        if escalated and coord_id in controllers:
+            controller = coord_id
+        else:
+            default = resolve_default_role_id(config, state)
+            controller = next(role_id for role_id in (default, entry_id, coord_id, *controllers)
+                              if role_id in controllers)
+    return controller, escalated or (controller == coord_id and coord_id != entry_id)
+
+
 def resolve_single_model_target(session_id, data_dir=None):
     with _lock:
         return _cached_team_field('single_targets', data_dir).get(session_id)
@@ -2922,11 +3109,13 @@ def _reset_team_session_cache(db_path_str, fp):
     )
 
 
-def _load_session_presets(conn):
+def _load_session_presets(conn, rows=None):
     presets = {}
-    for row in conn.execute('SELECT preset_id, spec_json FROM team_presets'):
+    if rows is None:
+        rows = conn.execute('SELECT preset_id, spec_json FROM team_presets')
+    for preset_id, spec_json in rows:
         try:
-            presets[row['preset_id']] = validate_team_config(json.loads(row['spec_json']))
+            presets[preset_id] = validate_team_config(json.loads(spec_json))
         except ValueError:
             continue
     return presets
@@ -2962,26 +3151,32 @@ def _team_summary_entry(config, snapshot, state, worker_ids):
     }
 
 
-def _read_team_summary_entries(conn, rows):
-    # Effective roles are embedded in each preset and session snapshot.
-    presets = _load_session_presets(conn)
+def _read_team_summary_entries(conn, rows, previous, previous_signatures, presets):
     workers = {}
     for sid, role_id, worker_id in conn.execute(
         'SELECT root_session_id, role_id, worker_session_id FROM team_workers ORDER BY root_session_id, role_id',
     ):
-        workers.setdefault(sid, {})[role_id] = worker_id
-    entries = {}
+        workers.setdefault(sid, []).append((role_id, worker_id))
+    entries, signatures = {}, {}
     for sid, config_json, state_json in rows:
+        worker_ids = tuple(workers.get(sid, ()))
+        signature = config_json, state_json, worker_ids
+        signatures[sid] = signature
+        if previous_signatures.get(sid) == signature:
+            if sid in previous:
+                entries[sid] = previous[sid]
+            continue
         try:
             state = json.loads(state_json)
             if not isinstance(state, dict):
                 continue
             snapshot = json.loads(config_json)
             config = _resolve_session_config(conn, snapshot, presets=presets)
-            entries[sid] = _team_summary_entry(config, snapshot, state, workers.get(sid, {}))
+            updated = _team_summary_entry(config, snapshot, state, dict(worker_ids))
+            entries[sid] = previous[sid] if previous.get(sid) == updated else updated
         except (TypeError, ValueError):
             continue
-    return MappingProxyType(entries)
+    return MappingProxyType(entries), signatures
 
 
 def all_team_summaries(data_dir=None) -> MappingProxyType[str, dict]:
@@ -2996,7 +3191,8 @@ def all_team_summaries(data_dir=None) -> MappingProxyType[str, dict]:
             if cache['db_path'] == db_path_str:
                 if cache['entries']:
                     _team_summary_rev += 1
-                cache.update(db_path=None, fingerprint=None, seeded_fp=None, entries=_EMPTY_TEAM_SUMMARIES)
+                cache.update(db_path=None, fingerprint=None, seeded_fp=None, entries=_EMPTY_TEAM_SUMMARIES,
+                             db_identity=None, row_signatures={}, presets_sig=None, presets={})
             return _EMPTY_TEAM_SUMMARIES
         if cache['fingerprint'] == fp:
             return cache['entries']
@@ -3019,11 +3215,17 @@ def all_team_summaries(data_dir=None) -> MappingProxyType[str, dict]:
                     )
                     first = rows.fetchone()
                     seeded = cache['seeded_fp'] == fp or (
-                        first is not None and _REQUIRED_SEED_MARKERS <= _applied_seed_markers(conn)
+                        first is not None and _CURRENT_SEED_MARKERS <= _applied_seed_markers(conn)
                     )
                     if first is None or seeded or not allow_migration:
-                        result = _EMPTY_TEAM_SUMMARIES if first is None else _read_team_summary_entries(
-                            conn, chain((first,), rows),
+                        presets_sig = tuple(map(tuple, conn.execute(
+                            'SELECT preset_id, spec_json FROM team_presets ORDER BY preset_id',
+                        ))) if first is not None else ()
+                        reuse = cache['db_identity'] == fp[:3] and cache['presets_sig'] == presets_sig
+                        presets = cache['presets'] if reuse else _load_session_presets(conn, presets_sig)
+                        result, signatures = (_EMPTY_TEAM_SUMMARIES, {}) if first is None else _read_team_summary_entries(
+                            conn, chain((first,), rows), cache['entries'] if reuse else _EMPTY_TEAM_SUMMARIES,
+                            cache['row_signatures'] if reuse else {}, presets,
                         )
                         if _db_fingerprint(db_path) == fp:
                             if result == cache['entries']:
@@ -3031,7 +3233,8 @@ def all_team_summaries(data_dir=None) -> MappingProxyType[str, dict]:
                             else:
                                 _team_summary_rev += 1
                             cache.update(db_path=db_path_str, fingerprint=fp, seeded_fp=fp if seeded else None,
-                                         entries=result, sessions_rev=sessions_rev)
+                                         entries=result, sessions_rev=sessions_rev, db_identity=fp[:3],
+                                         row_signatures=signatures, presets_sig=presets_sig, presets=presets)
                         return result
                     rows.close()
                 except sqlite3.Error:
@@ -3147,7 +3350,7 @@ def get_team_session(root_session_id, data_dir=None, *, allow_migration=True, co
                 return None
             seeded = False
             if allow_migration:
-                seeded = _REQUIRED_SEED_MARKERS <= _applied_seed_markers(conn)
+                seeded = _CURRENT_SEED_MARKERS <= _applied_seed_markers(conn)
                 if not seeded:
                     # Release the old read snapshot before migrating and re-read the session and preset together.
                     conn.rollback()
@@ -3161,7 +3364,7 @@ def get_team_session(root_session_id, data_dir=None, *, allow_migration=True, co
                                 _reset_team_session_cache(db_path_str, fp)
                             _cache_team_session(root_session_id, None)
                         return None
-                    seeded = _REQUIRED_SEED_MARKERS <= _applied_seed_markers(conn)
+                    seeded = _CURRENT_SEED_MARKERS <= _applied_seed_markers(conn)
             workers = {}
             for w in conn.execute(
                 'SELECT * FROM team_workers WHERE root_session_id=?',
@@ -3206,7 +3409,7 @@ _QUERY_START_RE = re.compile(
     r'what\b|why\b|how\b|did\b|was\b|were\b|has\b|have\b)', re.IGNORECASE
 )
 _QUERY_END_RE = re.compile(
-    r'(?:吗|么|呢|是什么|怎么样|如何|怎样|多少|几次|几条|过没|了没|(?:了|过|好|完|到|成)没有|对不对|好不好|'
+    r'(?:吗|么|嘛|呢|是什么|怎么样|如何|怎样|多少|几次|几条|过没|了没|(?:了|过|好|完|到|成)没有|对不对|好不好|'
     r'在哪(?:里|儿)?|是吧|(?:生效|下载|同步|完成|更新|好|完)没|'
     r'有遗漏吗|没漏吧|是这(?:些|几个|三|两|俩)?吧|对吧|理解对吗|对吗|行吗|可以吗|合理吗|怎么看|有啥建议)$'
 )
@@ -3268,10 +3471,10 @@ _DEFER_CODING_RE = re.compile(
     r'|(?:暂不|暂时不|先不要)(?:改代码|动代码|修改代码|改|动|写|做|实施|落地|编码)'
 )
 _MID_QUESTION_END_RE = re.compile(
-    r'(?:吗|(?<![什怎这那多要])么|呢|对不对|好不好|对吗|行吗|可以吗|合理吗|怎么看|有啥建议)$'
+    r'(?:吗|(?<![什怎这那多要])么|嘛|呢|对不对|好不好|对吗|行吗|可以吗|合理吗|怎么看|有啥建议)$'
 )
 _RHETORICAL_CHALLENGE_RE = re.compile(
-    r'(?:你们?|咱们|我们|这(?:个|里)?)(?:是)?(?:打算|准备|想要?)[^\n。；;，,]{1,28}(?:吗|(?<![什怎这那多要])么|呢)'
+    r'(?:你们?|咱们|我们|这(?:个|里)?)(?:是)?(?:打算|准备|想要?)[^\n。；;，,]{1,28}(?:吗|(?<![什怎这那多要])么|嘛|呢)'
 )
 _DISCUSSION_CLAUSE_SPLIT_RE = re.compile(r'[，,；;：:。\n]|(?<=？)\s*|(?<=\?)(?:\s+|$)')
 _IMPERATIVE_ACTION_CLAUSE_RE = re.compile(r'^(?:请|帮我|麻烦)')
@@ -3290,10 +3493,12 @@ def is_discussion_noise_acceptance_item(text):
         return True
     raw_clauses = [c.strip() for c in _DISCUSSION_CLAUSE_SPLIT_RE.split(cleaned) if c.strip()]
     for idx, raw_clause in enumerate(raw_clauses):
-        clause = raw_clause.rstrip('。？? ')
+        clause = raw_clause.rstrip('。！？!? ')
         if _RHETORICAL_CHALLENGE_RE.search(clause):
             return True
         if raw_clause.endswith(('？', '?')) or _MID_QUESTION_END_RE.search(clause):
+            if _oral_imperative_stem(raw_clause) and _is_imperative_execution_clause(raw_clause):
+                continue
             # Preserve trailing polite action requests such as `耗时必须在30秒以内，请修复并确认能跑通吗？`.
             if (
                 idx > 0
@@ -3312,6 +3517,26 @@ _QUERY_SENTENCE_SPLIT_RE = re.compile(
 _QUERY_CLAUSE_SPLIT_RE = re.compile(r'[，,]+|(?<=：)\s*|(?<=:)(?=\s|$)')
 _FEASIBILITY_ASK_START_RE = re.compile(
     r'^(?:能否|能不能|可不可以|是否可以|是否能|行不行|好不好|值不值得|有没有必要|有没有办法|有没有可能|咋)'
+)
+_CONSULTATION_CLAUSE_RE = re.compile(
+    r'能不能|能否|可否|可不可以|是否(?:能|可以|有可能)|有没有可能'
+    r'|聊(?:一下|下一个话题|下|聊)'
+)
+_FEASIBILITY_RESEARCH_RE = re.compile(
+    r'^(?:(?:你们?|请|帮我|麻烦|先|做(?:一下|下|个)?)\s*)*'
+    r'(?:可行性调研|调研[^\n，,。；;]*?可行性)'
+)
+_FEASIBILITY_RESEARCH_EXEC_RE = re.compile(
+    rf'{_EXEC_CONNECTOR}\s*(?:(?:请|直接|马上|立刻)\s*)*'
+    r'(?:实现|修改|改代码|修复|部署|上线|发布|安装|落地|执行|重构)'
+)
+_CONSULTATION_EXEC_SWITCH_RE = re.compile(
+    rf'{_EXEC_CONNECTOR}\s*(?:直接|马上|立刻|请|帮我|给我)\s*'
+    r'(?:实现|修改|改(?:成|代码)|修复|部署|上线|发布|安装|落地|执行|重构)'
+)
+_PROGRESS_QUERY_RE = re.compile(
+    r'^(?:最新|目前|当前|现在的?|任务的?)*\s*(?:进展|进度|状态)'
+    r'\s*(?:如何|怎么样|咋样)(?:了|呢)?[？?！! ]*$'
 )
 _INVENTORY_QUERY_RE = re.compile(
     r'(?:都|还|究竟|到底)?(?:有|落地了|完成了|做了|改了|修好了|覆盖了|实现了)?\s*'
@@ -3351,7 +3576,9 @@ _HYPOTHETICAL_EXEC_OVERRIDE_RE = re.compile(
 )
 _BARE_IMPERATIVE_EXEC_RE = re.compile(
     r'(?:^|并(?:且)?|然后|再)\s*(?:开始|继续)?(?:实施|推进|执行|做吧|干活)$'
-    r'|(?:^|并(?:且)?|然后|再)\s*(?:按(?:这个|这套|此|上述)(?:来|做|办|推进|执行|落地)|就这么(?:办|做|来)|照这个(?:做|来))'
+    r'|^(?:(?:那就|就|请|直接|立刻|马上|现在)\s*)*(?:开始|继续)\s*(?:改|修|做|实施|执行|推进|落地)(?:吧)?[。！! ]*$'
+    r'|(?:^|并(?:且)?|然后|再)\s*(?:(?:那就|就)?按(?:这个|这套|此|上述)(?:方案)?'
+    r'(?:来)?(?:做|办|改|推进|执行|落地)|按(?:这个|这套|此|上述)来|就这么(?:办|做|来)|照这个(?:做|来))'
     r'|(?:给我)(?:再|先|直接)?(?:实现|修改|修复|修掉|修好|改|部署|打包|发布|上线|安装|重构|实施|落地'
     r'|出(?:一版|个)?(?:预览|html|demo)|写(?:代码|脚本|文档|单测))'
     rf'|(?:^|{_EXEC_CONNECTOR})\s*(?:(?:请|先|直接|帮我)\s*)*{_WATCH_EXEC_ACTION}'
@@ -3379,17 +3606,45 @@ def _split_query_clauses(sentence):
 
 
 def _is_question_clause(line):
-    stripped = line.rstrip('。？? ')
+    stripped = line.rstrip('。！？!? ')
     clause = re.split(r'[，,]', stripped)[-1].strip()[-24:]
     return bool(
         _QUERY_START_RE.match(line)
         or _FEASIBILITY_ASK_START_RE.match(line)
+        or _PROGRESS_QUERY_RE.fullmatch(line)
         or line.endswith(('？', '?'))
         or _QUERY_END_RE.search(clause)
         or _CHOICE_OR_HOWTO_END_RE.search(clause)
         or _INVENTORY_QUERY_RE.search(stripped)
         or _DIAGNOSTIC_ASK_RE.search(stripped)
     )
+
+
+_ORAL_PARTICLE_END_RE = re.compile(r'嘛[。！？!? ]*$')
+_ORAL_QUESTION_START_RE = re.compile(
+    r'^(?:(?:你们?|咱们|我们|这(?:个|里|版)?)\s*)?'
+    r'(?:可以|能|会|要|想|打算|准备|该|应该|是|不是|有|没有|没|算|还|真|难道|岂不是)'
+)
+
+
+def _oral_imperative_stem(clause):
+    """Remove an ambiguous sentence particle only when its stem has no question cues."""
+    trimmed = clause.rstrip('。！! ')
+    if '?' in trimmed or '？' in trimmed or not trimmed.endswith('嘛'):
+        return None
+    stem = trimmed[:-1].rstrip()
+    if (
+        not stem
+        or stem.endswith(('了', '过', '的', '没', '不', '吗', '么', '呢', '吧'))
+        or _is_question_clause(stem)
+        or _RHETORICAL_CHALLENGE_RE.search(trimmed)
+        or _STATUS_QUERY_RE.search(stem)
+        or _OBSERVED_CONTEXT_CLAUSE_RE.search(stem)
+        or _WATCH_OBSERVATION_RE.search(stem)
+        or _ORAL_QUESTION_START_RE.match(stem)
+    ):
+        return None
+    return stem
 
 
 def _is_polite_imperative_question(clause):
@@ -3400,8 +3655,21 @@ def _is_polite_imperative_question(clause):
     )
 
 
+def _is_consultation_clause(clause):
+    return bool(
+        (_CONSULTATION_CLAUSE_RE.search(clause) and not _CONSULTATION_EXEC_SWITCH_RE.search(clause))
+        or (_FEASIBILITY_RESEARCH_RE.match(clause) and not _FEASIBILITY_RESEARCH_EXEC_RE.search(clause))
+    )
+
+
+_DIRECT_TASK_CLAUSE_RE = re.compile(
+    r'^(?:(?:请|帮我|麻烦|你们?|直接)\s*)*'
+    r'(?:实现(?:一个)?(?:本地)?原型|排查(?:并)?(?:解决|修复)|闭环完成|按第一性原理(?:分\s*[0-9一二三四五六七八九十]+\s*步)?根治)'
+)
+
+
 def _is_imperative_execution_clause(clause, *, sentence_is_feasibility=False, sentence=''):
-    if not clause:
+    if not clause or _is_consultation_clause(clause):
         return False
     if _PLANNING_DEFER_CLAUSE_RE.match(clause) or _DEFER_CODING_RE.search(clause):
         if re.match(r'^(?:如果|假设|假如)', clause) and _HYPOTHETICAL_EXEC_OVERRIDE_RE.search(clause):
@@ -3417,19 +3685,28 @@ def _is_imperative_execution_clause(clause, *, sentence_is_feasibility=False, se
         _is_question_clause(clause) or re.search(r'之?后.*才', sentence or clause)
     ):
         return False
-    if (sentence_is_feasibility or _is_question_clause(clause)) and not _is_polite_imperative_question(clause):
+    stem = _oral_imperative_stem(clause)
+    if _ORAL_PARTICLE_END_RE.search(clause) and (not stem or _PLAN_RECHECK_RE.search(stem)):
+        return False
+    action_clause = stem or clause
+    query_action = _QUERY_ACTION_RE.search(action_clause)
+    planning_action = _PLANNING_EXECUTION_BLOCK_RE.search(action_clause)
+    is_question = sentence_is_feasibility or (_is_question_clause(clause) and stem is None)
+    if is_question and not _is_polite_imperative_question(clause):
         if not (
-            _IMPERATIVE_ACTION_CLAUSE_RE.match(clause)
-            and (_QUERY_ACTION_RE.search(clause) or _PLANNING_EXECUTION_BLOCK_RE.search(clause))
+            (_IMPERATIVE_ACTION_CLAUSE_RE.match(clause) and (query_action or planning_action))
+            or _CONSULTATION_EXEC_SWITCH_RE.search(clause)
         ):
             return False
-    if (
-        (_QUERY_ACTION_RE.search(clause) and not (_FEASIBILITY_ASK_START_RE.match(clause) and not re.search(r'帮我|麻烦|请', clause)))
-        or _PLANNING_EXECUTION_BLOCK_RE.search(clause)
-        or _BARE_IMPERATIVE_EXEC_RE.search(clause)
-    ):
-        return True
-    return False
+    return bool(
+        (query_action and not (_FEASIBILITY_ASK_START_RE.match(clause) and not re.search(r'帮我|麻烦|请', clause)))
+        or planning_action
+        or _BARE_IMPERATIVE_EXEC_RE.search(action_clause)
+        or _DIRECT_TASK_CLAUSE_RE.match(action_clause)
+        or _EVERYDAY_EXEC_MANDATE_RE.search(action_clause)
+        or _CONSULTATION_EXEC_SWITCH_RE.search(action_clause)
+        or (_FEASIBILITY_RESEARCH_RE.match(action_clause) and _FEASIBILITY_RESEARCH_EXEC_RE.search(action_clause))
+    )
 
 
 def _has_imperative_execution_clause(text):
@@ -3510,7 +3787,7 @@ _PLANNING_DEFER_CLAUSE_RE = re.compile(
 _PLANNING_EXECUTION_BLOCK_RE = re.compile(
     rf'(?:^|[，,；;。.\n]\s*|{_EXEC_CONNECTOR})\s*'
     r'(?:(?:请|帮我|麻烦|能不能|需要|必须|务必|现在开始|立刻|马上|直接|给我)\s*)*'
-    r'(?:修复|修掉|修好|改代码|改掉|改好|补齐|补测|回测|重跑|重启|覆盖安装|安装|部署|打包|发布|上线|新建|写入|删除|重构|实施|执行|运行|落实'
+    r'(?:修(?:复|掉|好|一下|下)|改(?:代码|掉|好|一下|下)|补齐|补测|回测|重跑|重启|覆盖安装|安装|部署|打包|发布|上线|新建|写入|删除|重构|实施|执行|运行|落实'
     r'|落地(?!了?(?:哪些|多少|什么|几个|情况)|的?(?:节奏|方案|路径|计划|规划|可行性|复杂度|评估|对比|讨论|探讨))'
     rf'|优化(?:下|一下|掉|代码)|{_WATCH_EXEC_ACTION})'
     r'(?!节奏|方案|路径|计划|规划|可行性|复杂度|评估|对比|讨论|探讨|文档说明|[^\n，,。；;]{0,16}的(?:方案|思路|风险|成本|复杂度|影响|可行性))'
@@ -3526,7 +3803,8 @@ _HOLD_OFF_UNCONDITIONAL_RE = re.compile(
     r'(?:先(?:别|不要|不)(?:着急|急着)|暂(?:时)?不(?:着急|急着))(?:做|改|动|写|实施|落地|编码)'
     r'|(?:^|[，,。；;！？?!\n]\s*)(?:你)?(?:先(?:别|不要|不)|暂(?:时)?不)(?:做|改|改代码|动|动代码|写|写代码|实施|落地|编码)\s*(?:$|[，,。；;！？?!\n])'
     r'|(?<!不用)(?<!不必)(?<!无需)给我讲(?:一下|下|讲)[^\n。；;]*方案'
-    r'|方案[^\n。；;]*给我\s*review',
+    r'|方案[^\n。；;]*给我\s*review'
+    r'|等我(?:确认|拍板|同意|点头|看完|review)(?:之后|后)?再(?:改|动|写|做|实施|落地|编码|执行|部署)',
     re.IGNORECASE,
 )
 _HOLD_OFF_NO_EXEC_RE = re.compile(
@@ -3552,7 +3830,8 @@ def is_planning_or_discussion_prompt(text):
         return True
     for sentence in _split_query_sentences(text):
         for clause in _split_query_clauses(sentence):
-            if _DESIGN_REVIEW_CLAUSE_RE.search(clause) or _ARCHITECTURE_DISCUSSION_RE.search(clause):
+            if (_DESIGN_REVIEW_CLAUSE_RE.search(clause) or _ARCHITECTURE_DISCUSSION_RE.search(clause)
+                    or _is_consultation_clause(clause)):
                 return True
     return bool(_PLANNING_VERB_RE.search(text) and _PLANNING_NOUN_RE.search(text))
 
@@ -3624,7 +3903,9 @@ _PLAN_RECHECK_RE = re.compile(
     r'(?:再|然后)?(?:给|发|让)我(?:再)?(?:看看|看下|看一眼|过一下|review|确认(?:一下)?)(?:修改后的)?(?:方案|设计|计划)?\s*[。！!]*$'
     r'|(?:给|发|让)我(?:看下|看看|过一下|确认(?:一下)?)(?:修改后的)?(?:方案|设计|计划)'
     r'|(?:等)?我(?:确认|看完|review)(?:方案|设计|计划)?(?:之?后|后)?再(?:改(?:代码)?|动(?:代码)?|写(?:代码)?|做|实施|落地|编码|执行|开工|推进)?'
-    r'|修改后的方案',
+    r'|修改后的方案'
+    r'|^(?:(?:请|帮我|麻烦|先|直接|那就|就)\s*)*(?:修改|调整|修订|改|修)(?:一?下)?'
+    r'(?:这套|这版|这个|原|现有)?(?:方案|设计|计划|思路)[嘛吧。！!\s]*$',
     re.IGNORECASE,
 )
 _ANALYSIS_OR_PLANNING_LEAD_RE = re.compile(
@@ -3730,7 +4011,13 @@ def has_execution_mandate(text):
             _FEASIBILITY_ASK_START_RE.match(sentence) and not re.search(r'帮我|麻烦|请', sentence)
         )
         for clause in _split_query_clauses(sentence):
-            if _PLAN_RECHECK_RE.search(clause):
+            if _PLAN_RECHECK_RE.search(clause) or _is_consultation_clause(clause):
+                continue
+            if _ORAL_PARTICLE_END_RE.search(clause):
+                if _oral_imperative_stem(clause) and _is_imperative_execution_clause(
+                    clause, sentence_is_feasibility=sentence_is_feasibility, sentence=sentence,
+                ):
+                    return True
                 continue
             if _PLANNING_DEFER_CLAUSE_RE.match(clause) or _DEFER_CODING_RE.search(clause):
                 if not (re.match(r'^(?:如果|假设|假如)', clause) and _HYPOTHETICAL_EXEC_OVERRIDE_RE.search(clause)):
@@ -3743,7 +4030,9 @@ def has_execution_mandate(text):
                 _is_question_clause(clause) or re.search(r'之?后.*才', sentence or clause)
             ):
                 continue
-            if (sentence_is_feasibility or _is_question_clause(clause)) and not _is_polite_imperative_question(clause):
+            if ((sentence_is_feasibility or _is_question_clause(clause))
+                    and not _is_polite_imperative_question(clause)
+                    and not _CONSULTATION_EXEC_SWITCH_RE.search(clause)):
                 continue
             if _DIAGNOSTIC_LOOK_CLAUSE_RE.match(clause) and not _DIAGNOSTIC_LOOK_INLINE_EXEC_RE.search(clause):
                 continue
@@ -3840,6 +4129,9 @@ def classify_turn_commitment(
         or (prior_turn_was_proposal and prior_assistant_offer != 'plan_first')
     )
     if allow_offer_confirm:
+        # Confirmation words can start a modal question instead of approving a proposal.
+        if _ORAL_PARTICLE_END_RE.search(cleaned) and is_acceptance_query(cleaned):
+            return TURN_COMMITMENT_PLAN_ONLY
         if (
             not goal_anchor.is_substantive_goal(cleaned)
             or goal_anchor.is_short_choice_approval(cleaned)
@@ -3927,38 +4219,8 @@ def design_revision_requires_reconfirm(text):
 
 
 def extract_user_acceptance_items(text):
-    """Pick explicit acceptance criteria from a user turn without making model calls."""
-    text = strip_team_envelopes(text)
-    if is_acceptance_query(text):
-        return []
-    items = []
-    in_code = False
-    for line in text.splitlines():
-        line = line.strip()
-        if line.startswith('```'):
-            in_code = not in_code
-            continue
-        if in_code or is_acceptance_query(line) or line.startswith(('#', '>')):
-            continue
-        cleaned_line = _ACCEPTANCE_LIST_RE.sub('', line, count=1).strip()
-        if not cleaned_line or _HYPOTHETICAL_LINE_RE.search(cleaned_line):
-            continue
-        parts = re.split(r'(?<=[。；;])\s*', cleaned_line)
-        for part in parts:
-            part = part.strip()
-            if not part or _HYPOTHETICAL_LINE_RE.search(part):
-                continue
-            if re.fullmatch(r'(?:请)?(?:实施|落实|推进|继续)(?:并|后)验收[。；;]?', part):
-                continue
-            if (
-                len(part) >= 6
-                and not part.endswith(('：', ':'))
-                and not is_acceptance_query(part)
-                and not is_discussion_noise_acceptance_item(part)
-                and _ACCEPTANCE_REQUEST_RE.search(part)
-            ):
-                items.append(part)
-    return items[-20:]
+    """Compatibility entry point. User requirements are distilled by the goal ledger."""
+    return []
 
 
 _REQUIRES_HUMAN_RE = re.compile(
@@ -4042,51 +4304,30 @@ def parse_acceptance_directives(text, *, include_meta=False):
     return [_AcceptanceDirectiveText(item_text, requires_human=rh) for item_text, rh in recent]
 
 
+def _acceptance_projection(root_sid, items):
+    return [
+        dict(item, root_session_id=root_sid, required=True,
+             requires_human=bool(item['requires_human']), origin_turn_seq=0)
+        for item in items if item['kind'] == 'north_star'
+    ]
+
+
 def list_acceptance_items(root_sid, data_dir=None):
-    conn = _open_db(data_dir)
-    if conn is None:
-        return []
-    with closing(conn):
-        # Older stores receive the table on their next write.
-        if not conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_acceptance_items'"
-        ).fetchone():
-            return []
-        rows = conn.execute(
-            'SELECT * FROM team_acceptance_items WHERE root_session_id=? ORDER BY id',
-            (root_sid,),
-        )
-        return [
-            dict(
-                row,
-                required=bool(row['required']),
-                requires_human=bool(row['requires_human']) if 'requires_human' in row.keys() else False,
-                origin_turn_seq=(
-                    int(row['origin_turn_seq'])
-                    if 'origin_turn_seq' in row.keys() and row['origin_turn_seq'] is not None
-                    else 0
-                ),
-            )
-            for row in rows
-        ]
+    ledger = goal_ledger.get_session_ledger(root_sid, data_dir=data_dir)
+    return _acceptance_projection(root_sid, ledger['items'])
 
 
 def upsert_acceptance_items(root_sid, items, *, source='user', updated_by='system', turn_start_seq=None, data_dir=None):
+    """Bridge explicit board additions to the session ledger."""
     if source not in {'user', 'lead'}:
         raise ValueError('无效的验收项来源')
-    origin_turn_seq = (
-        turn_start_seq
-        if isinstance(turn_start_seq, int) and not isinstance(turn_start_seq, bool) and turn_start_seq > 0
-        else 0
-    )
-    now = time.time()
-    rows = {}
+    if source != 'user':
+        return 0
+    existing = {item['item_key']: item for item in list_acceptance_items(root_sid, data_dir)}
+    changed = 0
     for item in items:
         if isinstance(item, str):
-            explicit_rh = getattr(item, 'requires_human', None)
-            item = {'text': item}
-            if explicit_rh is not None:
-                item['requires_human'] = explicit_rh
+            item = {'text': item, 'requires_human': getattr(item, 'requires_human', None)}
         value = item.get('text') if isinstance(item, dict) else None
         if not isinstance(value, str):
             continue
@@ -4095,50 +4336,17 @@ def upsert_acceptance_items(root_sid, items, *, source='user', updated_by='syste
         if not canonical:
             continue
         key = hashlib.sha256(canonical.encode()).hexdigest()[:24]
-        required = source == 'lead' or item.get('required') is not False
-        raw_rh = item.get('requires_human')
-        if raw_rh is None:
-            requires_human = _detect_requires_human(value)
-        elif isinstance(raw_rh, bool):
-            requires_human = raw_rh
-        elif isinstance(raw_rh, str):
-            rh_low = raw_rh.strip().lower()
-            if rh_low in {'1', 'true', 'yes'}:
-                requires_human = True
-            elif rh_low in {'0', 'false', 'no'}:
-                requires_human = False
-            else:
-                requires_human = _detect_requires_human(value)
-        else:
-            requires_human = bool(raw_rh)
-        rows[key] = (
-            root_sid, key, value, source, int(required), int(requires_human), origin_turn_seq, updated_by, now, now,
+        prior = existing.get(key)
+        explicit = item.get('requires_human')
+        requires_human = (explicit is True or (isinstance(explicit, str) and
+                                               explicit.strip().lower() in {'1', 'true', 'yes'}))
+        if prior is not None and (explicit is None or prior['requires_human'] == requires_human):
+            continue
+        existing[key] = goal_ledger.upsert_item(
+            root_sid, key, 'north_star', value, requires_human=requires_human, data_dir=data_dir,
         )
-    if not rows:
-        return 0
-    with _lock:
-        with closing(_open_db(data_dir, write=True)) as conn, _session_commit(conn, data_dir, None):
-            before = conn.total_changes
-            conn.executemany(
-                'INSERT INTO team_acceptance_items '
-                '(root_session_id, item_key, text, source, required, requires_human, origin_turn_seq, updated_by, created_at, updated_at) '
-                'VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(root_session_id, item_key) DO UPDATE SET '
-                "source=CASE WHEN excluded.source='user' THEN 'user' ELSE team_acceptance_items.source END, "
-                'required=MAX(team_acceptance_items.required, excluded.required), '
-                'requires_human=CASE '
-                "WHEN excluded.source='user' THEN excluded.requires_human "
-                'ELSE MAX(team_acceptance_items.requires_human, excluded.requires_human) END, '
-                'origin_turn_seq=MAX(team_acceptance_items.origin_turn_seq, excluded.origin_turn_seq), '
-                'updated_by=excluded.updated_by, updated_at=excluded.updated_at '
-                "WHERE (excluded.source='user' AND (team_acceptance_items.source<>'user' "
-                'OR team_acceptance_items.required < excluded.required '
-                'OR team_acceptance_items.requires_human <> excluded.requires_human)) '
-                'OR (team_acceptance_items.requires_human < excluded.requires_human) '
-                'OR excluded.origin_turn_seq > team_acceptance_items.origin_turn_seq',
-                list(rows.values())[-20:],
-            )
-            changed = conn.total_changes - before
-        return changed
+        changed += 1
+    return changed
 
 
 def last_closed_gate_boundary(root_sid, *, before_seq=None, data_dir=None):
@@ -4182,195 +4390,57 @@ def filter_active_turn_acceptance_items(
     prior_goal_closed_seq=0,
     prior_goal_closed_at=0.0,
 ):
-    """Filter acceptance items according to current-turn scope and closed-gate boundary."""
-    item_list = list(items or ())
-    turn_seq = (
-        turn_start_seq
-        if isinstance(turn_start_seq, int) and not isinstance(turn_start_seq, bool) and turn_start_seq > 0
-        else 0
+    """Keep north-star criteria until explicitly waived, independent of prior gate turns."""
+    return [
+        item for item in (items or ())
+        if item.get('kind', 'north_star') == 'north_star' and item['status'] != 'waived'
+    ]
+
+
+def apply_gate_acceptance_updates(
+    root_sid, updates, *, verified_tree_sha='', verified_seq=0, snapshot=None, data_dir=None,
+):
+    evidenced = [
+        dict(update, evidence=update['evidence'].strip()[:2400])
+        for update in updates
+        if isinstance(update.get('evidence'), str) and update['evidence'].strip()
+    ]
+    if not evidenced:
+        return 0
+    return goal_ledger.apply_verification_updates(
+        root_sid, evidenced, verified_tree_sha=verified_tree_sha, verified_seq=verified_seq,
+        snapshot=snapshot, data_dir=data_dir,
     )
-    closed_seq = (
-        last_closed_seq
-        if isinstance(last_closed_seq, int) and not isinstance(last_closed_seq, bool) and last_closed_seq > 0
-        else 0
-    )
-    turn_ts = float(turn_started_at or 0.0)
-    closed_ts = float(last_closed_at or 0.0)
-
-    def _in_current_turn(item):
-        origin = item.get('origin_turn_seq')
-        if turn_seq > 0 and isinstance(origin, int) and not isinstance(origin, bool) and origin > 0:
-            return origin >= turn_seq
-        if turn_ts and item.get('created_at'):
-            return float(item['created_at']) >= turn_ts
-        return False
-
-    def _is_pre_closure(item):
-        origin = item.get('origin_turn_seq')
-        if closed_seq > 0 and isinstance(origin, int) and not isinstance(origin, bool) and origin > 0:
-            return origin <= closed_seq
-        if closed_ts and item.get('created_at'):
-            return float(item['created_at']) <= closed_ts
-        return False
-
-    if pure_query:
-        return [item for item in item_list if _in_current_turn(item)]
-    if substantive_new_goal and (closed_seq > 0 or closed_ts > 0):
-        return [item for item in item_list if _in_current_turn(item) or not _is_pre_closure(item)]
-    prior_closed = (
-        prior_goal_closed_seq
-        if isinstance(prior_goal_closed_seq, int) and not isinstance(prior_goal_closed_seq, bool) and prior_goal_closed_seq > 0
-        else 0
-    )
-    prior_closed_ts = float(prior_goal_closed_at or 0.0)
-    goal_seq = (
-        goal_origin_seq
-        if isinstance(goal_origin_seq, int) and not isinstance(goal_origin_seq, bool) and goal_origin_seq > 0
-        else 0
-    )
-    if (prior_closed > 0 or prior_closed_ts > 0) and (goal_seq == 0 or goal_seq > prior_closed):
-        def _is_before_prior_goal_closure(item):
-            origin = item.get('origin_turn_seq')
-            if prior_closed > 0 and isinstance(origin, int) and not isinstance(origin, bool) and origin > 0:
-                return origin <= prior_closed
-            if prior_closed_ts and item.get('created_at'):
-                return float(item['created_at']) <= prior_closed_ts
-            return False
-        return [
-            item for item in item_list
-            if _in_current_turn(item) or not _is_before_prior_goal_closure(item)
-        ]
-    return item_list
-
-
-def apply_gate_acceptance_updates(root_sid, updates, *, snapshot=None, data_dir=None):
-    expected = {item['item_key']: item for item in snapshot} if snapshot is not None else None
-    with _lock:
-        with closing(_open_db(data_dir, write=True)) as conn, _session_commit(conn, data_dir, None):
-            for update in updates:
-                key, status, evidence = update.get('item_key'), update.get('status'), update.get('evidence')
-                if not isinstance(key, str) or status not in ('passed', 'failed'):
-                    continue
-                if not isinstance(evidence, str) or not evidence.strip():
-                    continue
-                sql = (
-                    "UPDATE team_acceptance_items SET status=?, evidence=?, updated_by='final_gate', updated_at=? "
-                    "WHERE root_session_id=? AND item_key=? AND status<>'waived'"
-                )
-                params = (status, evidence.strip()[:2400], time.time(), root_sid, key)
-                if expected is not None:
-                    prior = expected.get(key)
-                    if prior is None:
-                        continue
-                    sql += ' AND id=? AND updated_at=?'
-                    params += (prior['id'], prior['updated_at'])
-                conn.execute(sql, params)
 
 
 def waive_acceptance_item(root_sid, item_key, reason='', data_dir=None):
-    with _lock:
-        with closing(_open_db(data_dir, write=True)) as conn, _session_commit(conn, data_dir, None):
-            changed = bool(conn.execute(
-                "UPDATE team_acceptance_items SET status='waived', evidence=?, updated_by='user', "
-                'updated_at=? WHERE root_session_id=? AND item_key=?',
-                (reason.strip()[:2400], time.time(), root_sid, item_key),
-            ).rowcount)
-        return changed
+    return goal_ledger.waive_item(root_sid, item_key, reason, data_dir=data_dir)
 
 
 def reopen_acceptance_item(root_sid, item_key, data_dir=None):
-    with _lock:
-        with closing(_open_db(data_dir, write=True)) as conn, _session_commit(conn, data_dir, None):
-            changed = bool(conn.execute(
-                "UPDATE team_acceptance_items SET status='pending', evidence='', updated_by='user', "
-                'updated_at=? WHERE root_session_id=? AND item_key=?',
-                (time.time(), root_sid, item_key),
-            ).rowcount)
-        return changed
+    return goal_ledger.reopen_item(root_sid, item_key, data_dir=data_dir)
 
 
 def delete_acceptance_item(root_sid, item_key, data_dir=None):
-    with _lock:
-        with closing(_open_db(data_dir, write=True)) as conn, _session_commit(conn, data_dir, None):
-            changed = bool(conn.execute(
-                'DELETE FROM team_acceptance_items WHERE root_session_id=? AND item_key=?',
-                (root_sid, item_key),
-            ).rowcount)
-        return changed
-
-
-_AUTO_WAIVE_REASON = '系统自动识别为历史方案讨论/提问句，无需作为硬性验收项'
+    return goal_ledger.delete_item(root_sid, item_key, data_dir=data_dir)
 
 
 def auto_waive_discussion_acceptance_items(root_sid, *, data_dir=None):
-    """Auto-waive historical auto-extracted discussion noise items without touching user/lead items."""
-    if not isinstance(root_sid, str) or not root_sid:
-        return []
-    conn = _open_db(data_dir)
-    if conn is None:
-        return []
-    with closing(conn):
-        # Older stores receive the table on their next write.
-        if not conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_acceptance_items'"
-        ).fetchone():
-            return []
-        rows = conn.execute(
-            "SELECT item_key, text FROM team_acceptance_items "
-            "WHERE root_session_id=? AND source='user' "
-            "AND updated_by IN ('system', 'final_gate') "
-            "AND status IN ('pending', 'failed') "
-            "ORDER BY id",
-            (root_sid,),
-        ).fetchall()
-    candidates = [
-        row['item_key']
-        for row in rows
-        if is_discussion_noise_acceptance_item(row['text'])
-    ]
-    if not candidates:
-        return []
-    now = time.time()
-    waived = []
-    with _lock:
-        with closing(_open_db(data_dir, write=True)) as conn, _session_commit(conn, data_dir, None):
-            for key in candidates:
-                cur = conn.execute(
-                    "UPDATE team_acceptance_items "
-                    "SET status='waived', evidence=?, updated_by='system_filter', updated_at=? "
-                    "WHERE root_session_id=? AND item_key=? AND source='user' "
-                    "AND updated_by IN ('system', 'final_gate') "
-                    "AND status IN ('pending', 'failed')",
-                    (_AUTO_WAIVE_REASON, now, root_sid, key),
-                )
-                if cur.rowcount:
-                    waived.append(key)
-    return waived
+    """Compatibility entry point. Only explicit ledger status controls waiver."""
+    return []
 
 
 def format_acceptance_block(root_sid, *, required_only=False, active_items=None, data_dir=None):
-    source_items = active_items if active_items is not None else list_acceptance_items(root_sid, data_dir=data_dir)
-    items = [
-        item for item in source_items
-        if item['status'] in ('pending', 'failed') and (not required_only or item['required'])
-    ]
-    if not items:
+    ledger = goal_ledger.get_session_ledger(root_sid, data_dir=data_dir)
+    if required_only or active_items is not None:
+        keys = None if active_items is None else {item['item_key'] for item in active_items}
+        ledger['items'] = [
+            item for item in filter_active_turn_acceptance_items(ledger['items'])
+            if keys is None or item['item_key'] in keys
+        ]
+    if not (ledger['items'] or ledger['pending_messages']):
         return ''
-    lines = ['外部持久任务验收清单（不可自行删改或降格）：']
-    recent = sorted(items, key=lambda item: (item.get('source') == 'user', item.get('id', 0)))[-20:]
-    has_human = False
-    for item in sorted(recent, key=lambda item: item.get('id', 0)):
-        status = '未达标' if item['status'] == 'failed' else '待核验'
-        text = item['text'].replace('<', '＜').replace('>', '＞')
-        human_tag = '[需人工前置] ' if item.get('requires_human') else ''
-        if human_tag:
-            has_human = True
-        lines.append(f"- [{item['item_key']}] {human_tag}{status} · {text}")
-    if has_human:
-        lines.append('提示：带 [需人工前置] 的条目依赖人工或实体设备前置条件，请尽早主动告知/询问用户完成前置操作，切勿拖到最终结单。')
-    if len(items) > 20:
-        lines.append(f'另有 {len(items) - 20} 项保存在会话验收清单中，结单时仍须核对。')
-    return '\n'.join(lines)
+    return goal_ledger.format_prompt_block(ledger)
 
 
 def public_session_info(root_session_id, data_dir=None, *, slim=False, copy_result=True):
@@ -4448,6 +4518,8 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
         'final_gate_state': gate_state,
         'async_review_state': st.get('async_review_state'),
         'status': st.get('status', 'idle'),
+        'last_turn_outcome': st.get('last_turn_outcome'),
+        'last_turn_trigger_kind': st.get('last_turn_trigger_kind'),
         'active_role_id': active_role_id,
         'active_role_name': active_role['name'] if active_role else (
             st.get('active_role_name') if active_role_id == '__final_gate__' else None
@@ -4467,16 +4539,34 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
         'checkpoint': st.get('checkpoint'),
         'stage_duration_notice': st.get('stage_duration_notice'),
         'last_error': st.get('last_error'),
+        'aiden_degraded_channels': [
+            str(ch).strip().lower()
+            for ch in (st.get('aiden_degraded_channels') or ())
+            if isinstance(ch, str) and ch.strip()
+        ],
+        'aiden_degraded_models': [
+            str(m).strip().lower()
+            for m in (st.get('aiden_degraded_models') or ())
+            if isinstance(m, str) and m.strip()
+        ],
+        'aiden_degraded_reason': (
+            str(st.get('aiden_degraded_reason')).strip()
+            if isinstance(st.get('aiden_degraded_reason'), str) and st.get('aiden_degraded_reason').strip()
+            else None
+        ),
         'hosts': list(dict.fromkeys(r['host'] for r in active_roles(cfg))),
         'roles': public_roles,
     }
     if slim:
         payload.update(slim=True, role_count=len(public_roles))
     else:
+        root_sid = info['root_session_id']
+        ledger = goal_ledger.serialize_public_ledger(root_sid, data_dir=data_dir)
         payload.update(
             final_gate=cfg['final_gate'],
             research_route=cfg['research_route'],
-            acceptance_items=list_acceptance_items(info['root_session_id'], data_dir=data_dir),
+            acceptance_items=_acceptance_projection(root_sid, ledger['items']),
+            goal_ledger=ledger,
         )
     return payload
 
@@ -4764,7 +4854,7 @@ def accept_final_gate_fuse(root_session_id, *, note='', expected_round=None, ver
                     now = time.time()
                     accepted = {
                         key: gate[key] for key in (
-                            'round', 'max_rejections', 'model', 'effort', 'host', 'gate_tier',
+                            'round', 'max_rejections', 'model', 'effort', 'host', 'gate_tier', 'tier_reason',
                             'summary', 'hard_issues', 'target_goal_snippet', 'stagnation_stop_loss',
                         ) if key in gate
                     }
@@ -4783,6 +4873,7 @@ def accept_final_gate_fuse(root_session_id, *, note='', expected_round=None, ver
                         'gate_verdict': 'ACCEPTED',
                         'round': gate.get('round'),
                         'max_rejections': gate.get('max_rejections'),
+                        **({'tier_reason': gate['tier_reason']} if 'tier_reason' in gate else {}),
                         'summary': clean_note or '你已确认采纳当前结果，已解除终验门禁待裁决状态。',
                         'accepted_at': now,
                         'previous_verdict': 'FUSE_WARNING',
@@ -4844,7 +4935,7 @@ def resolve_async_review_alert(root_session_id, alert_id, *, status, resolved_by
         conn = _open_db(data_dir, write=True)
         try:
             conn.execute('BEGIN IMMEDIATE')
-            with _session_commit(conn, data_dir, root_session_id, session=True):
+            with _session_commit(conn, data_dir, root_session_id, session=True, ledger='rewrite'):
                 rows = conn.execute(
                     "SELECT seq, meta_json FROM team_ledger "
                     "WHERE root_session_id=? AND entry_kind='system' ORDER BY seq DESC",
@@ -5501,6 +5592,16 @@ def latest_turn_spec(root_session_id, *, after_seq=0, data_dir=None) -> str:
             return (row['text'] or '').strip() if row else ''
 
 
+def _ledger_rewrite_revision(conn):
+    row = conn.execute("SELECT value FROM team_meta WHERE key='__ledger_rewrite_rev__'").fetchone()
+    return int(row[0]) if row is not None else None
+
+
+def _make_ledger_stamp(seq, count, state_hash, rewrite_rev):
+    stamp = f"team:{seq}:{count}:{state_hash.split('.', 1)[0]}"
+    return f'{stamp}.{rewrite_rev}' if rewrite_rev else stamp
+
+
 def all_ledger_stamps(data_dir=None):
     """Return one immutable ledger snapshot; external pure appends update only touched roots."""
     db_path = _db_file(data_dir)
@@ -5517,11 +5618,13 @@ def all_ledger_stamps(data_dir=None):
         with closing(conn):
             conn.execute('BEGIN')
             sessions_rev = _sessions_revision(conn)
+            rewrite_rev = _ledger_rewrite_revision(conn)
             total, max_id = conn.execute('SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM team_ledger').fetchone()
             added = None
             if (sessions_rev is not None and cache['fingerprint'] is not None
                     and cache['fingerprint'][:3] == fp[:3]
                     and cache.get('max_id') is not None
+                    and rewrite_rev is not None and cache.get('rewrite_rev') == rewrite_rev
                     and cache.get('sessions_rev') == sessions_rev and max_id >= cache['max_id']):
                 added = list(conn.execute('SELECT root_session_id, seq FROM team_ledger WHERE seq > ? ORDER BY seq',
                                           (cache['max_id'],)))
@@ -5531,16 +5634,21 @@ def all_ledger_stamps(data_dir=None):
                 stamps = cache['stamps']
                 for sid, seq in added:
                     _, old_seq, count, state_hash = stamps.get(sid, _EMPTY_LEDGER_STAMP).split(':')
-                    stamps = stamps.with_stamp(sid, f'team:{max(int(old_seq), seq)}:{int(count)+1}:{state_hash}')
+                    stamps = stamps.with_stamp(sid, _make_ledger_stamp(
+                        max(int(old_seq), seq), int(count) + 1, state_hash, rewrite_rev,
+                    ))
             else:
                 ledger = {r[0]: (r[1], r[2]) for r in conn.execute(
                     'SELECT root_session_id, COALESCE(MAX(seq), 0), COUNT(*) FROM team_ledger GROUP BY root_session_id')}
                 states = dict(conn.execute('SELECT root_session_id, state_json FROM team_sessions'))
-                stamps = _LedgerStamps({sid: f"team:{ledger.get(sid, (0,0))[0]}:{ledger.get(sid, (0,0))[1]}:{hash(states.get(sid, '')) & 0xffff:04x}"
-                                        for sid in ledger.keys() | states.keys()})
+                stamps = _LedgerStamps({
+                    sid: _make_ledger_stamp(*ledger.get(sid, (0, 0)), f"{hash(states.get(sid, '')) & 0xffff:04x}",
+                                            rewrite_rev)
+                    for sid in ledger.keys() | states.keys()
+                })
             if _db_fingerprint(db_path) == fp:
                 cache.update(fingerprint=fp, db_path=str(db_path), stamps=stamps, sessions_rev=sessions_rev,
-                             max_id=max_id, total_count=total)
+                             max_id=max_id, total_count=total, rewrite_rev=rewrite_rev)
             return MappingProxyType(stamps)
 
 
@@ -5549,6 +5657,20 @@ def ledger_stamp(root_session_id, data_dir=None):
     if not stamps and not _db_file(data_dir).exists():
         return 'team:0'
     return stamps.get(root_session_id, _EMPTY_LEDGER_STAMP)
+
+
+
+def ledger_replay_basis(root_session_id):
+    """Identify the database and append-only epoch for an incremental replay."""
+    with _lock:
+        stamp = ledger_stamp(root_session_id)
+        fp = _db_fingerprint(_db_file())
+        if fp is None or fp != _ledger_stamp_cache['fingerprint']:
+            return stamp, None
+        rewrite = _ledger_stamp_cache.get('rewrite_rev')
+        # Older read-only copies do not have rewrite triggers. Reuse an exact
+        # snapshot while their file version is stable, and discard it on writes.
+        return stamp, (fp[:3], rewrite) if rewrite is not None else (fp, None)
 
 
 # ----- Context Sync Builder & Protocol Parsers ---------------------------------------------------------------
@@ -5674,17 +5796,20 @@ def recover_worker_from_transcript_file(
 
 
 _ASYNC_WATCH_CONTEXT_RE = re.compile(
-    r'^[ \t]*<tower-async-watch-(status|paused)>\s*.*?^</tower-async-watch-\1>[ \t]*',
-    re.MULTILINE | re.DOTALL,
+    r'<tower-async-watch-(status|paused)\b[^>]*>.*?</tower-async-watch-\1\s*>',
+    re.DOTALL,
 )
 
 
 def strip_async_watch_context(text, *, keep_paused=False):
     if not isinstance(text, str):
         return text
-    return _ASYNC_WATCH_CONTEXT_RE.sub(
+    cleaned = _ASYNC_WATCH_CONTEXT_RE.sub(
         lambda match: match[0] if keep_paused and match[1] == 'paused' else '', text,
-    ).rstrip()
+    )
+    tail_kind = 'status' if keep_paused else '(?:status|paused)'
+    return re.sub(r'<tower-async-watch-' + tail_kind + r'\b.*$', '', cleaned,
+                  flags=re.DOTALL).rstrip()
 
 
 def strip_team_envelopes(text):
@@ -5695,27 +5820,58 @@ def strip_team_envelopes(text):
 
 
 def extract_and_strip_spec(text):
-    """Extract the last non-empty `<tower-spec>` block and strip all spec tags cleanly."""
+    """Extract the latest top-level spec, falling back to a spec inside a dispatch."""
     raw = strip_hallucinated_turn_tail(text)
-    if not raw:
-        return ('', '')
-    spec_text = ''
-    matched = False
-    for match in SPEC_TAG_RE.finditer(raw):
-        matched = True
-        candidate = match.group(1).strip()
-        if candidate:
-            spec_text = candidate
-    if not matched:
+    if '<tower-spec' not in raw.lower():
         return ('', raw)
+    _, specs = _scan_delegation_controls(raw)
+    if not specs:
+        return ('', raw)
+    top_level = nested = ''
+    spans = []
+    for opening, closing, delegate, contains_delegate in specs:
+        body = raw[opening.end():closing.start()].strip()
+        if delegate is not None:
+            nested = body or nested
+        else:
+            top_level = body or top_level
+        if delegate is not None or contains_delegate:
+            spans.extend((opening.span(), closing.span()))
+        else:
+            spans.append((opening.start(), closing.end()))
+    parts, pos = [], 0
+    for start, end in sorted(spans):
+        parts.append(raw[pos:start])
+        pos = end
+    parts.append(raw[pos:])
+    spec_text = top_level or nested
     if len(spec_text) > _SPEC_LIMIT:
         spec_text = spec_text[:_SPEC_LIMIT - 1].rstrip() + '…'
-    cleaned = re.sub(r'(?:\r?\n[ \t]*){3,}', '\n\n', SPEC_TAG_RE.sub('', raw)).strip()
-    return (spec_text, cleaned)
+    cleaned = ''.join(parts)
+    if top_level:
+        cleaned = _replace_control_matches(
+            cleaned, _iter_control_matches(cleaned, _SPEC_GAP_SCAN_RE, 'control'), lambda _: '\n\n',
+        )
+    return (spec_text, cleaned.strip())
 
 
 def _iter_control_matches(text, pattern, group):
     """Yield control blocks outside Markdown fences and inline code spans."""
+    if pattern in _TOWER_TAG_CONTROL_SCANS:
+        if '<' not in text:
+            return
+        lower = text.lower()
+        if '<tower-' not in lower and '</tower-' not in lower:
+            return
+    elif pattern is _TURN_ENVELOPE_RE and '<' not in text:
+        return
+    elif pattern is _SPEC_GAP_SCAN_RE and text.count('\n') < 3:
+        return
+    if '`' not in text and '~' not in text:
+        for token in pattern.finditer(text):
+            if token.group(group) is not None:
+                yield token
+        return
     fence = None
     start = 0
     for match in _CONTROL_FENCE_RE.finditer(text):
@@ -5742,9 +5898,13 @@ def _control_scan_re(pattern, flags=0):
     return re.compile(r'(?P<control>' + pattern + r')|' + _INLINE_CODE_PATTERN, flags | re.DOTALL)
 
 
-_DELEGATE_SCAN_RE = _control_scan_re(
-    r'<tower-delegate\s+[^<>]*?>|(?P<close></tower-delegate>)', re.IGNORECASE,
+_DELEGATION_CONTROL_SCAN_RE = _control_scan_re(
+    r'<tower-delegate(?![\w-])(?:(?P<attrs>[^<>]*)>)?'
+    r'|(?P<delegate_close></tower-delegate\s*>)'
+    r'|(?P<spec_open><tower-spec(?=[\s>])[^<>]*>)'
+    r'|(?P<spec_close></tower-spec\s*>)', re.IGNORECASE,
 )
+_SPEC_GAP_SCAN_RE = _control_scan_re(r'(?:\r?\n[ \t]*){3,}')
 _VERDICT_SCAN_RE = _control_scan_re(
     r'<tower-verdict\s+status=["\']?(?:PASS|REVISE)["\']?\s*>|(?P<close></tower-verdict>)',
     re.IGNORECASE,
@@ -5756,6 +5916,10 @@ _TURN_ENVELOPE_START = (
     r'<(?P<envelope>SYSTEM_MESSAGE|session-board-request|tower-team-context|tower-worktree-context)>'
 )
 _TURN_ENVELOPE_RE = _control_scan_re(_TURN_ENVELOPE_START, re.MULTILINE | re.IGNORECASE)
+_TOWER_TAG_CONTROL_SCANS = frozenset({
+    _STEP_STATUS_SCAN_RE, _DESIGN_CONFIRM_SCAN_RE, _ASYNC_HANDOFF_SCAN_RE, _PROBE_SCAN_RE,
+    _DELEGATION_CONTROL_SCAN_RE, _VERDICT_SCAN_RE, _WAIT_SCAN_RE, _ARCHIVE_POLICY_SCAN_RE,
+})
 _TURN_ENVELOPE_FEATURES = {
     'system_message': r'\[Message\] timestamp=|<session-board-request>|<tower-team-context>|<tower-worktree-context>|【看板追问】',
     'session-board-request': r'(?!)',  # Requires a complete request block.
@@ -5841,8 +6005,41 @@ def _iter_paired_control_matches(text, boundary_pattern, block_pattern):
             opening = token.start()
 
 
+def _scan_delegation_controls(text):
+    delegations, specs = [], []
+    delegate = None
+    open_specs = {}
+    delegate_count = 0
+    for token in _iter_control_matches(text, _DELEGATION_CONTROL_SCAN_RE, 'control'):
+        if token['spec_open']:
+            open_specs.setdefault(delegate, (token, delegate_count))
+        elif token['spec_close']:
+            spec = open_specs.pop(delegate, None)
+            if spec:
+                opening, prior_count = spec
+                specs.append((opening, token, delegate, delegate_count != prior_count))
+        elif token['delegate_close']:
+            if delegate is not None:
+                delegations.append((delegate, token))
+                open_specs.pop(delegate, None)
+                delegate = None
+        else:
+            if delegate is not None:
+                delegations.append((delegate, None))
+                open_specs.pop(delegate, None)
+            delegate = token
+            delegate_count += 1
+    if delegate is not None:
+        delegations.append((delegate, None))
+    return delegations, specs
+
+
 def _iter_delegation_matches(text):
-    return _iter_paired_control_matches(text, _DELEGATE_SCAN_RE, DELEGATE_TAG_RE)
+    for opening, closing in _scan_delegation_controls(text)[0]:
+        if closing is not None:
+            match = DELEGATE_TAG_RE.fullmatch(text, opening.start(), closing.end())
+            if match is not None:
+                yield match
 
 
 def _iter_verdict_matches(text):
@@ -5916,7 +6113,11 @@ def extract_and_strip_design_confirm(text) -> tuple[bool, str, str]:
 
 
 def strip_acceptance_tags(text):
-    text = SPEC_TAG_RE.sub('', text)
+    _, text = extract_and_strip_spec(text)
+    return _strip_acceptance_blocks(text)
+
+
+def _strip_acceptance_blocks(text):
     text = ACCEPTANCE_TAG_RE.sub('', text)
     text = _ACCEPTANCE_OPEN_TAIL_RE.sub('', text)
     text = _ACCEPTANCE_CLOSE_RE.sub('', text)
@@ -6085,7 +6286,7 @@ def parse_wait_directive(text):
     if not isinstance(text, str) or '<tower-wait>' not in text.lower():
         return None
     text = strip_acceptance_tags(strip_runbook_notes(strip_hallucinated_turn_tail(text)))
-    if (next(_iter_delegation_matches(text), None)
+    if (_scan_delegation_controls(text)[0]
             or next(_iter_verdict_matches(text), None)):
         return None
     matches = list(_iter_wait_matches(text))
@@ -6201,73 +6402,115 @@ def normalize_action_mode(value):
 
 def parse_delegations(text, roles, *, include_fresh=False, include_verify=False, include_parallel=False):
     """Extract target, brief, CLI authorization, and optional execution metadata."""
-    return _parse_delegations(text, roles, include_fresh, include_verify, include_parallel, False)
+    return parse_delegations_with_diagnostics(
+        text, roles, include_fresh=include_fresh, include_verify=include_verify, include_parallel=include_parallel,
+    )[0]
 
 
-def _parse_delegations(text, roles, include_fresh, include_verify, include_parallel, include_routing):
+def parse_delegations_with_diagnostics(
+    text, roles, *, include_fresh=False, include_verify=False, include_parallel=False, include_routing=False,
+):
+    """Return valid delegation tuples and a diagnostic for each rejected opening."""
     if not isinstance(text, str) or '<tower-delegate' not in text.lower():
-        return []
+        return [], []
     by_key = {}
     for r in roles or []:
         by_key[r['mention'].lower()] = r
         by_key[r['id'].lower()] = r
         by_key[r['name'].lower()] = r
     delegations = []
-    control = strip_acceptance_tags(strip_hallucinated_turn_tail(text))
-    for match in _iter_delegation_matches(control):
+    diagnostics = []
+    control = _strip_acceptance_blocks(strip_hallucinated_turn_tail(text))
+    blocks, specs = _scan_delegation_controls(control)
+    nested_spec_tags = {}
+    for spec_open, spec_close, owner, _ in specs:
+        if owner is not None:
+            nested_spec_tags.setdefault(owner, []).extend((spec_open, spec_close))
+    line, last_opening_pos = 1, 0
+    for opening, closing in blocks:
+        line += control.count('\n', last_opening_pos, opening.start())
+        last_opening_pos = opening.start()
+        rest = opening['attrs']
+        if rest is None:
+            diagnostics.append({'code': 'unclosed_tag', 'line': line, 'reason': '派单起始标签缺少 >'})
+            continue
         attrs = {}
-        rest = match[1]
+        error = None
         while rest.strip():
             attr = DELEGATE_ATTR_RE.match(rest)
-            if not attr or attr[1].lower() in attrs:
+            if not attr:
+                error = ('malformed_attributes', '派单属性格式错误')
                 break
-            attrs[attr[1].lower()] = next(part for part in attr.groups()[1:] if part is not None)
+            key = attr[1].lower()
+            if key in attrs:
+                error = ('duplicate_attribute', f'派单属性 {key} 重复')
+                break
+            attrs[key] = next(part for part in attr.groups()[1:] if part is not None)
             rest = rest[attr.end():]
-        if rest.strip():
+        if error:
+            diagnostics.append({'code': error[0], 'line': line, 'reason': error[1]})
             continue
-        raw_target = attrs.get('to', '').strip().lstrip('@').lower()
-        brief = match[2].strip()
-        target = by_key.get(raw_target)
-        if target and brief:
-            fallback_cli = attrs.get('fallback') == 'cli'
-            effort = normalize_delegate_effort(attrs.get('effort'))
-            force_fresh = attrs.get('fresh', '').strip().lower() in {'1', 'true', 'yes'}
-            verify_mode = normalize_verify_mode(attrs.get('verify'))
-            slice_label = normalize_delegate_slice(attrs.get('slice'))
-            scope_paths = normalize_delegate_scope(attrs.get('scope'))
-            raw_parallel = attrs.get('parallel')
-            parallel_disabled = isinstance(raw_parallel, str) and raw_parallel.strip().lower() in {'false', '0', 'no'}
-            parallel_meta = {}
-            if slice_label:
-                parallel_meta['slice'] = slice_label
-            if scope_paths:
-                parallel_meta['scope'] = scope_paths
-            if parallel_disabled:
-                parallel_meta['parallel'] = False
-            row = [target, brief, fallback_cli, effort]
-            if include_fresh:
-                row.append(force_fresh)
-            if include_verify:
-                row.append(verify_mode)
-            if include_parallel:
-                row.append(parallel_meta)
-            if include_routing:
-                routing_info = {
-                    'level': normalize_role_level(attrs.get('level')),
-                    'action_mode': normalize_action_mode(attrs.get('mode')) or normalize_action_mode(attrs.get('action')),
-                    **({'escalate': True} if attrs.get('escalate', '').strip().lower() in {'1', 'true', 'yes'} else {}),
-                }
-                raw_confirm = attrs.get('confirm_design', '').strip().lower()
-                if raw_confirm in {'1', 'true', 'yes'}:
-                    routing_info['confirm_design'] = True
-                elif raw_confirm in {'0', 'false', 'no'}:
-                    routing_info['confirm_design'] = False
-                esc_reason = ' '.join((attrs.get('escalation_reason') or '').split())[:64].strip()
-                if esc_reason:
-                    routing_info['escalation_reason'] = esc_reason
-                row.append(routing_info)
-            delegations.append(tuple(row))
-    return delegations
+        if closing is None:
+            diagnostics.append({'code': 'unclosed_tag', 'line': line, 'reason': '派单缺少 </tower-delegate>'})
+            continue
+        raw_target = attrs.get('to', '').strip().lstrip('@')
+        target = by_key.get(raw_target.lower())
+        if not target:
+            name = ' '.join(raw_target.split())[:64]
+            reason = f'目标角色 @{name} 不在当前名册' if name else '派单缺少目标角色 to'
+            diagnostics.append({'code': 'invalid_role', 'line': line, 'reason': reason})
+            continue
+        parts, pos = [], opening.end()
+        for marker in nested_spec_tags.get(opening, ()):
+            parts.append(control[pos:marker.start()])
+            pos = marker.end()
+        parts.append(control[pos:closing.start()])
+        brief = ''.join(parts).strip()
+        if not brief:
+            diagnostics.append({'code': 'empty_brief', 'line': line, 'reason': '派单正文为空'})
+            continue
+        fallback_cli = attrs.get('fallback') == 'cli'
+        effort = normalize_delegate_effort(attrs.get('effort'))
+        force_fresh = attrs.get('fresh', '').strip().lower() in {'1', 'true', 'yes'}
+        verify_mode = normalize_verify_mode(attrs.get('verify'))
+        slice_label = normalize_delegate_slice(attrs.get('slice'))
+        scope_paths = normalize_delegate_scope(attrs.get('scope'))
+        raw_parallel = attrs.get('parallel')
+        parallel_disabled = isinstance(raw_parallel, str) and raw_parallel.strip().lower() in {'false', '0', 'no'}
+        parallel_meta = {}
+        if slice_label:
+            parallel_meta['slice'] = slice_label
+        if scope_paths:
+            parallel_meta['scope'] = scope_paths
+        if parallel_disabled:
+            parallel_meta['parallel'] = False
+        row = [target, brief, fallback_cli, effort]
+        if include_fresh:
+            row.append(force_fresh)
+        if include_verify:
+            row.append(verify_mode)
+        if include_parallel:
+            row.append(parallel_meta)
+        if include_routing:
+            routing_info = {
+                'level': normalize_role_level(attrs.get('level')),
+                'action_mode': normalize_action_mode(attrs.get('mode')) or normalize_action_mode(attrs.get('action')),
+                **({'escalate': True} if attrs.get('escalate', '').strip().lower() in {'1', 'true', 'yes'} else {}),
+            }
+            raw_confirm = attrs.get('confirm_design', '').strip().lower()
+            if raw_confirm in {'1', 'true', 'yes'}:
+                routing_info['confirm_design'] = True
+            elif raw_confirm in {'0', 'false', 'no'}:
+                routing_info['confirm_design'] = False
+            esc_reason = ' '.join((attrs.get('escalation_reason') or '').split())[:64].strip()
+            if esc_reason:
+                routing_info['escalation_reason'] = esc_reason
+            effort_reason = ' '.join((attrs.get('effort_reason') or '').split())[:80].strip()
+            if effort_reason:
+                routing_info['effort_reason'] = effort_reason
+            row.append(routing_info)
+        delegations.append(tuple(row))
+    return delegations, diagnostics
 
 
 def parse_delegations_extended(text, roles):
@@ -6290,7 +6533,9 @@ def parse_delegations_v3(text, roles):
 
 def parse_delegations_v4(text, roles):
     """Extract v3 delegate tuples with an eighth element for per-order role routing."""
-    return _parse_delegations(text, roles, True, True, True, True)
+    return parse_delegations_with_diagnostics(
+        text, roles, include_fresh=True, include_verify=True, include_parallel=True, include_routing=True,
+    )[0]
 
 
 def parse_verdict(text, *, default='PASS'):
@@ -6942,7 +7187,7 @@ def build_worker_prompt_with_delta(
     review_snapshot_incremental=False,
     design_confirm_mode=False,
     manual_stop_notice='',
-    suppress_acceptance_block=False,
+    latest_user_instruction='',
     data_dir=None,
 ):
     """Assemble the hidden `<tower-team-context>` delta block + current task instruction."""
@@ -7009,18 +7254,27 @@ def build_worker_prompt_with_delta(
         f"协同编队：{team_config.get('name', '多 Agent 协同')}（模式：{'固定顺序流水线' if team_config.get('mode') == 'pipeline' else '智能主控动态协同'}）",
         f"你的当前身份：{role_spec['name']} (@{role_spec['mention']})" + (f" · 当前阶段：{phase_label}" if phase_label else ''),
     ]
-    clean_goal = (user_goal or '').strip()
-    if clean_goal:
-        parts.append(f"本轮用户原始总目标（最高优先级）：\n{clean_goal[:2400]}")
+    ledger = goal_ledger.get_session_ledger(root_session_id, data_dir=data_dir) if is_coordinator else None
+    has_ledger = bool(ledger and (ledger['items'] or ledger['pending_messages']))
+    if has_ledger:
+        parts.insert(1, goal_ledger.format_prompt_block(ledger))
+    else:
+        clean_goal = (user_goal or '').strip()
+        if clean_goal:
+            parts.append(f"本轮用户原始总目标（最高优先级）：\n{clean_goal[:2400]}")
     if manual_stop_notice:
-        parts.append(f'权限边界：{manual_stop_notice}')
-    if is_coordinator and not suppress_acceptance_block:
-        checklist = format_acceptance_block(root_session_id, data_dir=data_dir)
-        if checklist:
-            parts.append(checklist)
+        parts.append(f'上下文提示：{manual_stop_notice}')
     clean_spec = turn_spec.strip() if isinstance(turn_spec, str) else ''
-    if clean_spec and not is_coordinator:
-        parts.append("本轮架构施工契约（编码须严格遵循，审查须逐条对照核验）：\n" + clean_spec[:_SPEC_LIMIT])
+    if clean_spec:
+        if is_coordinator:
+            parts.append("换脑交接 · 当前有效架构施工契约：\n" + clean_spec)
+            if ledger and any(
+                item['kind'] == 'north_star' and item['status'] in {'pending', 'stale', 'failed'}
+                for item in ledger['items']
+            ):
+                parts.append('换脑交接提示：目标账本中仍有待核验、过期或未达标的总目标，请按上栏缺口继续推进。')
+        else:
+            parts.append("本轮架构施工契约（编码须严格遵循，审查须逐条对照核验）：\n" + clean_spec[:_SPEC_LIMIT])
     mandates = role_mandates if isinstance(role_mandates, dict) else {}
     my_mandate = (mandates.get(role_spec['id']) or '').strip()
     if my_mandate:
@@ -7048,23 +7302,31 @@ def build_worker_prompt_with_delta(
         if is_tiered_coord else
         '定时提醒或巡检一律用 tower-schedule 并回传 job_id，禁手搓 launchd/crontab 或在业务仓写调度脚本。'
     )
-    parts.append(
+    watch_instruction = (
         '回合内最多等 3 分钟。长作业保存外部任务 ID，用 tower-schedule watch 守望原会话，禁宿主定时器。'
-        '可无人值守，默认 4 小时、最多唤醒 6 次，触发即止。'
+        '可无人值守。'
         if is_tiered_coord else
         '预计 3 分钟内完成的工作可以在当前回合等待。预计超过 3 分钟或耗时不可控的外部作业'
         '（数仓查询、CI、云真机、长构建）禁止在回合内挂起等待或使用宿主自带定时器。'
         '先保存外部任务 ID，用 tower-schedule watch 为原会话注册异步守望。'
-        '任务推进中或无人值守时可直接注册，默认 4 小时、因果链最多唤醒 6 次，守望触发即结束。'
+        '任务推进中或无人值守时可直接注册。'
     )
+    parts.append(watch_instruction + '单阶段默认 4 小时、整链默认 8 小时（长任务最高 24 小时）、默认最多唤醒 8 次，达上限自动停靠待人工一键续期。')
     if is_coordinator and team_config.get('mode') == 'dynamic':
         parts.append(
             ('守望注册成功后末尾附 ' if is_tiered_coord else '确认守望注册成功后，在回复末尾输出 ')
             + '`<tower-async-handoff watch_id="sched_..." summary="外部任务与ID摘要" />`，立即让出本回合。'
         )
-    parts.append(_worker_visual_guidance(role_spec))
+    parts.append(
+        '机制用图，线性要点用列表/表格，禁卡片配字符箭头。静态图用原生 SVG（二维布局、图例、真箭头、整数 viewBox、浅底、text/tspan，禁 foreignObject）。'
+        '动效用 html-visual 内嵌 SVG。仅按用户要求用 Mermaid。单文件自包含，禁 CDN、远程字体、外链图和 100vh。'
+        if is_tiered_coord else _worker_visual_guidance(role_spec)
+    )
     if is_coordinator:
-        parts.append(_COORDINATOR_USER_REPLY_RULE)
+        parts.append(
+            '对外先用大白话给结论和要点。内部回执坐标仅作核验，除非用户索要或需提供交付路径。'
+            if is_tiered_coord else _COORDINATOR_USER_REPLY_RULE
+        )
     else:
         parts.append(
             "回执纪律（铁证即止 + 精简回传）：回执面向主控决策而非长篇报告；"
@@ -7186,7 +7448,7 @@ def build_worker_prompt_with_delta(
     interactive_binding = (
         archive_mode == 'coordinator_write' and supports_interactive_archive_binding(role_spec.get('host'), effective_harness)
     )
-    if interactive_binding and is_architect:
+    if interactive_binding and is_tiered_coord:
         parts.append(
             '协同执行约束：默认 direct，不进外部多阶段工作流，禁无关问卷及 sleep 等待。'
             '用户要求研发工作流或策略要求建档/命名时，允许按策略选型、确认命名与建档。'
@@ -7232,7 +7494,7 @@ def build_worker_prompt_with_delta(
     if delta_block:
         parts.append("自你上次发言以来的共享上下文增量（所有角色共享同一本地工作区目录，可直接按路径读取最新文件）：\n" + delta_block)
 
-    if is_first_line and not suppress_acceptance_block:
+    if is_first_line:
         researcher = next((r for r in downward_roles if r['id'] == '1-2'), None) or next(
             (r for r in downward_roles if r['id'] == 'researcher'), None,
         ) or next(
@@ -7251,7 +7513,7 @@ def build_worker_prompt_with_delta(
             '一线首接协议：'
             f'快通道闭环：已知事实/1–2 条只读轻查直接答零派单；长日志/外部会话/跨仓查证派 @{light_m}（mode="research" 只读或 mode="ops" 取证，可并发）；'
             f'纯文档/样式/文案/纯单测派 @{light_m}（mode="code"）；根因唯一、单模块 ≤2–3 源码文件的局部小修可直改，或派 @{senior_m} 单路编码'
-            '（标 slice/scope，单片禁塞 >2–3 大核源码，可设 effort="medium"）；写入后热步定向自测收口。'
+            '（标 slice/scope，单片禁塞 >2–3 大核源码，省略 effort 默认 medium，返工/高危附 effort_reason 升 high）；写入后热步定向自测收口。'
             '禁止自行出 <tower-spec>、抛改造方案选项或启动超限编码。'
         )
         if allow_escalation and allow_delegation and coord:
@@ -7283,7 +7545,7 @@ def build_worker_prompt_with_delta(
                     f' 委派给 @{mention}。'
                 )
 
-    if is_coordinator and not suppress_acceptance_block:
+    if is_coordinator:
         entry_review_id = entry_id if entry_id != coord_id else '2-2'
         entry_review = next((r for r in other_roles if r['id'] == entry_review_id), None)
         if is_architect and entry_review is not None:
@@ -7361,38 +7623,43 @@ def build_worker_prompt_with_delta(
         else:
             coder_role = next((r for r in downward_roles if r.get('permission_mode') == 'write'), None)
             coder_mention = coder_role['mention'] if coder_role else downward_roles[0]['mention']
-        spec_hint = '' if is_first_line else '多文件编码先出 <tower-spec> 按里程碑推进。'
+        spec_hint = '' if is_tiered_coord else '多文件编码先出 <tower-spec> 按里程碑推进。'
         delegation_notes = (
-            'effort 按职级；无需桌面/登录态才可 fallback="cli"。同角色复用会话与缓存。'
-            'slice/scope 无重叠自动并发，只读可并发，依赖/重叠标 parallel="false"。'
-            '仅用 `<tower-delegate>` 派名册角色，禁宿主子 Agent/Task。'
+            'effort(low≈1-2m/medium≈3-4m/high≈9m)省略默认 medium，返工/高危/大改或附 effort_reason 升 high；非桌面加 fallback="cli"，同角色复用。'
+            'slice/scope 零重叠并发，同批轻重一致防木桶，依赖标 parallel="false"。禁宿主子 Agent/Task。'
             if is_tiered_coord else
-            '省略 effort 按职级调档；仅无需桌面/登录态加 fallback="cli"；同角色默认持续复用原会话共享上下文与热缓存。'
-            '零重叠切片标 slice/scope 自动并发（只读/非写验证可同回复并发），有依赖/入口重叠标 parallel="false"。'
+            'effort（low≈1-2m / medium≈3-4m / high≈9m）日常省略默认 medium，仅返工/核心高危/跨多文件大改或附 effort_reason 才升 high；仅无需桌面/登录态加 fallback="cli"；同角色默认持续复用原会话共享上下文与热缓存。'
+            '零重叠切片标 slice/scope 自动并发（只读/非写验证可同回复并发），同批并行分片保持轻重一致防木桶干等（避免 high 重片与轻片混批），有依赖/入口重叠标 parallel="false"。'
             '调研、编码、审查与取证一律用 `<tower-delegate>` 派给名册内角色；严禁用宿主自带的子 Agent、Task 或并行子任务工具代替派单'
             '（它们不走编队职级、调研路由与额度降级，也不进台账）。'
         )
         delegation_heading = (
-            f'主控拆解与委派协议（{valid_mentions}）：拆工单并前置验收命令；达标直接交付，勿附控制标签。\n'
+            '主控拆解与委派协议：按名册拆单，前置验收命令，达标直交勿附标签。\n'
             if is_tiered_coord else
             f'主控拆解与委派协议（意图翻译官，可选：{valid_mentions}）：将目标译为可执行工单并前置验收命令；达标直接交付，勿附控制标签。\n'
+        )
+        mode_verify_line = (
+            'mode="research" 仅静态只读（待证问题/停止条件/锚点），脚本/探接口/复现派 mode="ops"（禁改码）；'
+            'verify：targeted(默认)/full(全量)/none(纯文档)。'
+            if is_tiered_coord else
+            'mode="research" 仅静态只读（待证问题/停止条件/锚点），跑脚本/探接口/无头复现派 mode="ops"（禁改源码）；'
+            'verify="targeted"（改码/集中返修默认）、verify="full"（收口全量）、verify="none"（纯文档）。'
         )
         parts.append(
             delegation_heading
             + f'`<tower-delegate to="{coder_mention}" verify="targeted" mode="research|plan|code|ops|review" '
-            'level="1-2|2-1|2-2|3-1" effort="medium|high" slice="简短需求名" scope="路径1,路径2" parallel="false" fallback="cli">任务与必交验收命令</tower-delegate>`\n'
-            'mode="research" 仅静态只读（待证问题/停止条件/锚点），跑脚本/探接口/无头复现派 mode="ops"（禁改源码）；'
-            'verify="targeted"（改码/集中返修默认）、verify="full"（收口全量）、verify="none"（纯文档）。'
+            'level="1-2|2-1|2-2|3-1" effort="low|medium|high" effort_reason="理由" slice="简短需求名" scope="路径1,路径2" parallel="false" fallback="cli">任务与验收命令</tower-delegate>`\n'
+            + mode_verify_line
             + spec_hint
             + delegation_notes
             + extra_hints
         )
-        if is_coordinator and not design_confirm_mode and not is_first_line:
-            parts.append(
-                '方案确认：咨询直答，常规直派；重大取舍或不可逆高危确需拍板才附 `<tower-design-confirm/>`。'
-                if is_tiered_coord else
-                '方案确认：咨询或先看方案直接回复勿派编码；正常推进直派执行；仅重大架构取舍或不可逆高危确需用户拍板时附 `<tower-design-confirm/>`。'
-            )
+    if is_coordinator and not design_confirm_mode:
+        parts.append(
+            '方案确认：仅提问、质疑、指出痛点或聊观点且无改动指令，先答复或给方案，禁派单改码部署。'
+            '明确下令且路径清晰，或方案已确认，禁形式确认，授权内直推验收。'
+            '待授权、扩范围、新增未授权操作、多方向取舍、推翻方案、不可逆高危或无法解阻时，附 `<tower-design-confirm/>` 等确认。'
+        )
     if expect_verdict:
         parts.append(
             "评审门禁协议：请在完成核查后，必须在回复最末尾附上结构化结论标签（二选一，不可省略）：\n"
@@ -7408,7 +7675,7 @@ def build_worker_prompt_with_delta(
             "progress 填写实际观察到的任务状态、累计步数或完成数量，省略巡检时间、轮次和等待时长。"
         )
 
-    if is_architect and not suppress_acceptance_block:
+    if is_architect:
         entry = next((r for r in downward_roles if r['id'] == entry_id), None)
         light_role = next((r for r in downward_roles if r['id'] == '1-2'), None) or next(
             (r for r in downward_roles if r['id'] == 'researcher'), None,
@@ -7434,7 +7701,7 @@ def build_worker_prompt_with_delta(
             + _ARCHITECT_PROPOSAL_STEPS
             + '多文件编码先写 <tower-spec>（边界/接口/红线/必测命令），首段写问题本质、核心不变量与根治机制或例外取舍。'
             '>12 文件或 ≥3 阶段先验 Milestone 1 再开下阶段。'
-            f'均衡并发拆派 @{senior_m} 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码，改点明确且非并发/安全可设 effort="medium"）；'
+            f'均衡并发拆派 @{senior_m} 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码，默认 medium、同批轻重一致防木桶）；'
             f'测试适配/UI微调/单模块小改与常规 ops 交 @{light_m}（mode="code"/"ops"，medium）。禁将常规 ops 派 @{senior_m}。'
         )
 
@@ -7444,10 +7711,11 @@ def build_worker_prompt_with_delta(
     )
     if async_wait_enabled:
         parts.append(
-            "后台等待协议：仅等已启动且 3 分钟内返回的命令/子代理。"
-            "末尾仅附 `<tower-wait>等待事项</tower-wait>`，禁同发委派/裁决。收到即续办，交付无标签。"
+            "后台等待协议：本角色已启动且 3 分钟内返回的宿主后台命令/子代理可用 `<tower-wait>事项</tower-wait>`，"
+            "禁同发委派/裁决。合回、部署、定时及守望回调须结束本轮接收。收到即续办，交付无标签。"
             if is_tiered_coord else
-            "后台等待协议仅用于预计 3 分钟内完成的已启动后台命令或子代理回执。"
+            "后台等待协议仅用于预计 3 分钟内完成的已启动后台命令或子代理回执，"
+            "严禁用于等待主干合回/部署自动回调或 Tower 定时/守望唤醒（此类回调须直接结束本轮释放会话才能送达）。"
             "使用此协议时，"
             "在回复末尾仅附一个 `<tower-wait>简要说明正在等待什么</tower-wait>`。"
             "等待标签不得与 `<tower-delegate>` 或 `<tower-verdict>` 同用。"
@@ -7460,7 +7728,13 @@ def build_worker_prompt_with_delta(
         )
 
     header = TEAM_CONTEXT_OPEN + '\n\n'.join(parts) + TEAM_CONTEXT_CLOSE
-    return header + instruction_text.strip(), (unseen[-1]['seq'] if unseen else cursor_seq)
+    instruction = instruction_text.strip()
+    if has_ledger:
+        latest_user_instruction = (latest_user_instruction or '').strip()
+        if latest_user_instruction and latest_user_instruction != instruction:
+            instruction = f'{latest_user_instruction}\n\n当前编排步骤：\n{instruction}'
+        instruction = '【当轮最新用户指令（当轮子任务）】\n' + instruction
+    return header + instruction, (unseen[-1]['seq'] if unseen else cursor_seq)
 
 
 def consume_worker_delta_for_desktop_hook(worker_session_id, data_dir=None):

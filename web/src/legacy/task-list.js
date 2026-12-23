@@ -1,13 +1,15 @@
 // The task list: search, multi-dimensional filters, pinning, explicit archived view, recent, project modes, and mobile swipe.
 
-const listModeKey='board-list-mode',collapsedProjectsKey='board-collapsed-projects';
-let listMode='recent',collapsedProjects=new Set(),activeSwipeWrap=null;
+const listModeKey='board-list-mode',collapsedProjectsKey='board-collapsed-projects',collapsedGroupsKey='board-collapsed-groups',selectedGroupKey='board-selected-group';
+let listMode='recent',collapsedProjects=new Set(),collapsedGroups=new Set(),selectedGroupId='',activeSwipeWrap=null;
 let rowTitleEditSessionId=null,rowTitleEditDraft='',rowTitleEditError='',rowTitleEditRequestId=0;
 let restoredRowTitleInput=null;
 
 try{
-  listMode=['recent','project'].includes(localStorage.getItem(listModeKey))?localStorage.getItem(listModeKey):'recent';
-  collapsedProjects=new Set(JSON.parse(localStorage.getItem(collapsedProjectsKey)||'[]'))
+  listMode=['recent','project','group'].includes(localStorage.getItem(listModeKey))?localStorage.getItem(listModeKey):'recent';
+  collapsedProjects=new Set(JSON.parse(localStorage.getItem(collapsedProjectsKey)||'[]'));
+  collapsedGroups=new Set(JSON.parse(localStorage.getItem(collapsedGroupsKey)||'[]'));
+  selectedGroupId=String(localStorage.getItem(selectedGroupKey)||'').trim()
 }catch(e){}
 
 const PIN_ICON_SVG='<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.8 2.2 13.8 6.2 12.6 7.4 11.4 6.7 8.8 9.3 9.4 11.3 8.3 12.4 5.9 10 3 12.9 2.1 12 5 9.1 2.6 6.7 3.7 5.6 5.7 6.2 8.3 3.6 7.6 2.4z" fill="currentColor"/></svg>';
@@ -81,7 +83,7 @@ function resetRowTitleEdit(){
 
 function rowTitleEditorNode(task){
   const row=document.createElement('div');
-  row.className='task is-row-editing'+(task.session_id===selected?' selected':'')+(task.unread?' unread':'')+(task.board_archived?' archived':'')+(task.pinned?' pinned':'');
+  row.className='task is-row-editing'+(task.session_id===selected?' selected':'')+(hasUnreadDot(task)?' unread':'')+(task.board_archived?' archived':'')+(task.pinned?' pinned':'');
   row.dataset.sessionId=task.session_id;
   row.setAttribute?.('role','group');
   row.setAttribute?.('aria-label',uiText('sidebar.renameTitle','重命名此会话'));
@@ -157,8 +159,48 @@ function rowTitleEditorNode(task){
 
 function setListMode(mode){
   cancelRowTitleEdit(false);
-  listMode=mode;
-  try{localStorage.setItem(listModeKey,mode)}catch(e){}
+  listMode=['recent','project','group'].includes(mode)?mode:'recent';
+  try{localStorage.setItem(listModeKey,listMode)}catch(e){}
+  listSignature='';
+  renderList()
+}
+
+function taskGroupId(task){
+  return String(task?.group_id||'').trim()
+}
+
+function taskGroupName(task){
+  return String(task?.group_name||task?.group_id||'').trim()||uiText('sidebar.ungrouped','未分组')
+}
+
+function taskSourceKindLabel(kind){
+  return ({feishu_group:'飞书群',feishu_dm:'飞书私聊',manual:'手动'})[String(kind||'').trim()]||''
+}
+
+function setGroupFilter(nextGroupId){
+  cancelRowTitleEdit(false);
+  selectedGroupId=String(nextGroupId||'').trim();
+  try{localStorage.setItem(selectedGroupKey,selectedGroupId)}catch(e){}
+  listSignature='';
+  renderList()
+}
+
+function toggleGroup(key){
+  cancelRowTitleEdit(false);
+  collapsedGroups.has(key)?collapsedGroups.delete(key):collapsedGroups.add(key);
+  try{localStorage.setItem(collapsedGroupsKey,JSON.stringify([...collapsedGroups]))}catch(e){}
+  listSignature='';
+  renderList()
+}
+
+function jumpToGroup(groupId){
+  cancelRowTitleEdit(false);
+  listMode='group';
+  selectedGroupId=String(groupId||'').trim();
+  try{
+    localStorage.setItem(listModeKey,'group');
+    localStorage.setItem(selectedGroupKey,selectedGroupId)
+  }catch(e){}
   listSignature='';
   renderList()
 }
@@ -301,13 +343,13 @@ function attachRowSwipe(wrap,row,tray){
 
 function isTaskPending(task){
   const needsRuling=typeof teamGateNeedsRuling==='function'?teamGateNeedsRuling(task):!!(task?.team?.enabled&&task.team.status!=='running'&&task.team.final_gate_state?.status==='fuse_warning');
-  return !!(needsRuling||task?.needs_approval||Number(task?.pending_approvals)>0||task?.awaiting==='question'||(task?.status==='running'&&task?.needs_input))
+  return !!(needsRuling||task?.needs_approval||Number(task?.pending_approvals)>0||task?.awaiting==='question'||Boolean(task?.pending_questions?.length)||(task?.status==='running'&&task?.needs_input))
 }
 
 function matchesTaskSearch(task,query){
   const q=String(query||'').trim().toLowerCase();
   if(!q)return true;
-  const hay=[task?.custom_title,task?.auto_title,task?.title,task?.project_name,task?.cwd,task?.project_root,task?.session_id,task?.native_session_id].filter(Boolean).join('\n').toLowerCase();
+  const hay=[task?.custom_title,task?.auto_title,task?.title,task?.topic_title,task?.topic_key,task?.group_name,task?.group_id,task?.summary_one_liner,task?.project_name,task?.cwd,task?.project_root,task?.session_id,task?.native_session_id].filter(Boolean).join('\n').toLowerCase();
   return q.split(/\s+/).every(term=>hay.includes(term))
 }
 
@@ -395,11 +437,14 @@ function setTaskSearch(query){
 
 function setStatusFilter(next){
   cancelRowTitleEdit(false);
-  const valid=['all','running','pending','unread','archived'];
-  const chosen=valid.includes(next)?next:'all';
+  const chosen=normalizeStatusFilter(next);
+  const enteringArchived=chosen==='archived'&&statusFilter!=='archived';
   statusFilter=chosen;
   showArchived=chosen==='archived';
-  try{localStorage.setItem(showArchivedKey,String(showArchived))}catch(e){}
+  persistStatusFilter();
+  if(enteringArchived&&typeof requestArchivedSessionsLoad==='function'){
+    requestArchivedSessionsLoad()
+  }
   listSignature='';
   renderList()
 }
@@ -411,6 +456,15 @@ function setHostFilter(next){
   renderList()
 }
 
+function renderTaskRowTime(row,task){
+  const time=row.querySelector('.task-time');
+  const pt=promptTime(task);
+  if(time&&pt){
+    time.textContent=listTime(pt);
+    time.title=shortDate.format(new Date(pt*1000))
+  }
+}
+
 function listRow(task,{inRecentFinished=false}={}){
   const wrap=document.createElement('div');
   wrap.className='task-swipe';
@@ -418,6 +472,13 @@ function listRow(task,{inRecentFinished=false}={}){
   if(task.is_draft_creating){
     wrap.dataset.trayCount='0';
     wrap.append(taskRow(task));
+    return wrap
+  }
+  if(task.is_repo_integrator===true){
+    wrap.dataset.trayCount='0';
+    const row=taskRow(task,contentSearchHits.get(task.session_id),taskSearchQuery);
+    renderTaskRowTime(row,task);
+    wrap.append(row);
     return wrap
   }
   if(rowTitleEditSessionId&&rowTitleEditSessionId===task.session_id){
@@ -431,7 +492,7 @@ function listRow(task,{inRecentFinished=false}={}){
   const canMarkRead=task.unread||inRecentFinished;
   const readTitle=canMarkRead?(inRecentFinished
     ?uiText('sidebar.markRecentFinishedReadTitle','标为已读并从「刚完成」移除')
-    :uiText('sidebar.markReadTitle','不打开会话，直接标为已读')):'';
+    :uiText('sidebar.markReadTitle','标为已读')):'';
   const onRead=event=>{
     event.preventDefault();
     event.stopPropagation();
@@ -566,79 +627,114 @@ function listRow(task,{inRecentFinished=false}={}){
     actions.append(archive);
     (worktreeRow||bottom).append(actions)
   }
-  const time=row.querySelector('.task-time');
-  const pt=promptTime(task);
-  if(time&&pt){
-    time.textContent=listTime(pt);
-    time.title=shortDate.format(new Date(pt*1000))
-  }
+  renderTaskRowTime(row,task);
   attachRowSwipe(wrap,row,tray);
   wrap.append(tray,row);
   return wrap
 }
 
 const RECENT_FINISHED_ICON_SVG='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M5.5 8.2 7.2 9.9 10.7 6.3"/></svg>';
-const seenRunningInView=new Set();
-const runningRecentFinished=new Map();
+const runningTrackersByComputer=new Map();
+function runningTrackerKey(compId){
+  return (typeof computerCacheScope==='function'?computerCacheScope(compId):(!compId||compId==='local'?'':'pc:'+compId+':'))||'local';
+}
+function getRunningTracker(compId){
+  const key=runningTrackerKey(compId);
+  if(!runningTrackersByComputer.has(key))runningTrackersByComputer.set(key,{seen:new Set(),recent:new Map()});
+  return runningTrackersByComputer.get(key);
+}
+let seenRunningInView=getRunningTracker('local').seen;
+let runningRecentFinished=getRunningTracker('local').recent;
+function activateRunningTracker(compId){
+  const tracker=getRunningTracker(compId);
+  seenRunningInView=tracker.seen;
+  runningRecentFinished=tracker.recent;
+  return tracker;
+}
+function activeRunningTracker(){
+  return activateRunningTracker(typeof currentActiveComputerId==='function'?currentActiveComputerId():'local');
+}
+
+function isActivelyRunningTask(task){
+  return !task.board_archived&&(task.status==='running'||task.status==='launching'||!!task.is_draft_creating)&&!isTaskPending(task)
+}
+
+function hasActiveAsyncWatch(task){
+  return Array.isArray(task?.async_watches)&&task.async_watches.some(watch=>watch&&watch.status==='active')
+}
 
 function isNonTerminalAutoProgress(task){
-  if(!task||isTaskPending(task)||taskRowError(task))return false;
-  return (task.async_watches||[]).some(watch=>watch.status==='active')
+  if(!task||isTaskPending(task))return false;
+  const progressing=hasActiveAsyncWatch(task)
     ||task.handoff_report_pending===true||task.worktree_deploy_running===true
     ||(typeof taskDeployCallbackBadge==='function'&&taskDeployCallbackBadge(task)?.tone==='watching')
     ||task.worktree_conflict_running===true;
+  return progressing&&!(typeof taskRowError==='function'?taskRowError(task):task.last_error)
 }
 
 function syncRunningRecentFinished(){
+  const activeId=typeof currentActiveComputerId==='function'?currentActiveComputerId():'local';
+  activateRunningTracker(activeId);
   const listTasks=ordinaryListTasks();
+  if(typeof tasksOwnerComputerId!=='undefined'&&tasksOwnerComputerId&&activeId&&tasksOwnerComputerId!==activeId)return;
+  if(typeof initialTasksLoaded==='boolean'&&!initialTasksLoaded&&!listTasks.length)return;
+  syncRunningRecentFinishedFor(activeId,listTasks);
+}
+
+function syncRunningRecentFinishedFor(compId,rawTasks){
+  const {seen,recent}=getRunningTracker(compId);
+  const listTasks=(rawTasks||[]).filter(task=>task&&task.is_repo_integrator!==true&&!task.is_draft_creating);
   const byId=new Map();
   const now=Date.now();
   for(const task of listTasks){
     const sid=task.session_id;
     if(!sid)continue;
     byId.set(sid,task);
-    if(task.is_draft_creating)continue;
-    const isActivelyRunning=!task.board_archived&&(task.status==='running'||task.status==='launching')&&!isTaskPending(task);
-    if(isActivelyRunning){
-      seenRunningInView.add(sid);
-      runningRecentFinished.delete(sid);
-    }else if(!task.board_archived&&isNonTerminalAutoProgress(task)){
-      seenRunningInView.delete(sid);
-      runningRecentFinished.delete(sid);
-    }else if(seenRunningInView.has(sid)){
-      seenRunningInView.delete(sid);
-      if(!task.board_archived)runningRecentFinished.set(sid,now);
+    if(isActivelyRunningTask(task)){
+      seen.add(sid);
+      recent.delete(sid);
+    }else if(!task.board_archived&&(hasActiveAsyncWatch(task)||isNonTerminalAutoProgress(task))){
+      seen.delete(sid);
+      recent.delete(sid);
+    }else if(seen.has(sid)){
+      seen.delete(sid);
+      if(!task.board_archived)recent.set(sid,now);
     }
   }
-  for(const sid of [...seenRunningInView]){
-    if(!byId.has(sid))seenRunningInView.delete(sid);
+  for(const sid of [...seen]){
+    if(!byId.has(sid))seen.delete(sid);
   }
-  for(const sid of runningRecentFinished.keys()){
+  for(const sid of recent.keys()){
     const task=byId.get(sid);
-    if(!task||task.board_archived||isNonTerminalAutoProgress(task))runningRecentFinished.delete(sid);
+    if(!task||task.board_archived||hasActiveAsyncWatch(task)||isNonTerminalAutoProgress(task))recent.delete(sid);
   }
 }
 
 function dismissRunningRecentFinished(sid){
+  activeRunningTracker();
   runningRecentFinished.delete(sid);
   if(tasks.find(task=>task.session_id===sid)?.unread)markRead(sid);
   listSignature='';
   renderListPreservingTitleInput()
 }
 
-function clearRunningRecentFinished(){
-  runningRecentFinished.clear();
+function clearRunningRecentFinished(button){
+  if(readAllPendingScopes.has(archiveScope()))return;
+  const unread=visibleRunningRecentFinished().filter(task=>task.unread);
+  activeRunningTracker().recent.clear();
   listSignature='';
+  if(unread.length)return markAllVisibleRead(unread,button);
   renderList();
 }
 
-function visibleRunningRecentFinished(alreadyShown){
-  if(statusFilter!=='running'||!runningRecentFinished.size)return [];
-  const shownIds=new Set((alreadyShown||[]).map(t=>t.session_id));
-  let pool=unarchivedPool().filter(task=>runningRecentFinished.has(task.session_id)&&!shownIds.has(task.session_id));
-  if(hostFilter!=='all')pool=pool.filter(task=>(task.provider||'codex')===hostFilter);
-  if(taskSearchQuery.trim())pool=pool.filter(matchesTaskListSearch);
-  return pool.sort((a,b)=>(runningRecentFinished.get(b.session_id)||0)-(runningRecentFinished.get(a.session_id)||0)||promptTime(b)-promptTime(a)||a.session_id.localeCompare(b.session_id));
+function visibleRunningRecentFinished(){
+  if(statusFilter!=='running')return [];
+  activeRunningTracker();
+  const pool=filteredTaskPool().filter(task=>!isActivelyRunningTask(task)
+    &&(task.unread||(runningRecentFinished.has(task.session_id)
+      &&!hasActiveAsyncWatch(task)&&!isNonTerminalAutoProgress(task))));
+  const finishedAt=task=>Math.max(runningRecentFinished.get(task.session_id)||0,activityTime(task)*1000);
+  return pool.sort((a,b)=>finishedAt(b)-finishedAt(a)||promptTime(b)-promptTime(a)||a.session_id.localeCompare(b.session_id));
 }
 
 function recentFinishedSection(items){
@@ -662,9 +758,9 @@ function recentFinishedSection(items){
   const clearBtn=document.createElement('button');
   clearBtn.type='button';
   clearBtn.className='recent-finished-clear';
-  clearBtn.textContent=uiText('sidebar.clearRecentFinished','清空');
-  clearBtn.title=uiText('sidebar.clearRecentFinishedTitle','清除当前「刚完成」滞留列表');
-  clearBtn.addEventListener('click',()=>clearRunningRecentFinished());
+  setReadAllButtonBusy(clearBtn,readAllPendingScopes.has(archiveScope()));
+  clearBtn.title=uiText('sidebar.clearRecentFinishedTitle','将「刚完成」中的会话全部标为已读并清空');
+  clearBtn.addEventListener('click',()=>clearRunningRecentFinished(clearBtn));
   head.append(left,clearBtn);
   section.append(head);
   for(const task of items)section.append(listRow(task,{inRecentFinished:true}));
@@ -697,31 +793,117 @@ function sortPinnedTasks(items){
 }
 
 function listRows(){
-  const shown=visibleTasks();
+  const recentFinished=visibleRunningRecentFinished();
+  const recentIds=new Set(recentFinished.map(task=>task.session_id));
+  const shown=visibleTasks().filter(task=>!recentIds.has(task.session_id));
   for(const button of document.querySelectorAll('.list-mode button'))button.setAttribute('aria-pressed',String(button.dataset.mode===listMode));
   const labelEl=typeof $==='function'?$('list-label'):null;
   if(labelEl){
     labelEl.textContent=statusFilter==='archived'
       ?uiText('sidebar.archivedView','已归档会话')
-      :{recent:uiText('sidebar.recentTasks','最近任务'),project:uiText('sidebar.byProject','按项目')}[listMode]
+      :{recent:uiText('sidebar.recentTasks','最近任务'),project:uiText('sidebar.byProject','按项目'),group:uiText('sidebar.byGroup','按群话题')}[listMode]
   }
-  const recentFinished=visibleRunningRecentFinished(shown);
-  if(!contentSearchHits.size)return groupedListRows(shown,recentFinished);
+  const readingRecent=statusFilter==='running'&&readAllPendingScopes.has(archiveScope());
+  const rows=recentFinished.length||readingRecent?[recentFinishedSection(recentFinished)]:[];
+  if(!contentSearchHits.size)return rows.concat(groupedListRows(shown));
   const messageOnly=task=>contentSearchHits.has(task.session_id)&&!matchesTaskSearch(task,taskSearchQuery);
-  const metadataMatch=task=>!messageOnly(task);
-  return [
-    ...groupedListRows(shown.filter(metadataMatch),recentFinished.filter(metadataMatch)),
-    ...groupedListRows(shown.filter(messageOnly),recentFinished.filter(messageOnly))
-  ]
+  return rows.concat(groupedListRows(shown.filter(task=>!messageOnly(task))),groupedListRows(shown.filter(messageOnly)));
 }
 
-function groupedListRows(shown,recentFinished){
-  const pinned=sortPinnedTasks(shown.filter(task=>task.pinned));
+function groupedListRows(shown){
+  const pinned=sortPinnedTasks(shown.filter(task=>task.pinned&&task.is_repo_integrator!==true));
   const pinnedIds=new Set(pinned.map(task=>task.session_id));
   const regular=shown.filter(task=>!pinnedIds.has(task.session_id));
   const nodes=[];
-  if(recentFinished.length)nodes.push(recentFinishedSection(recentFinished));
   if(pinned.length)nodes.push(pinnedSection(pinned));
+  if(listMode==='group'){
+    const byGroup=new Map();
+    for(const task of regular){
+      const gid=taskGroupId(task);
+      if(!byGroup.has(gid))byGroup.set(gid,[]);
+      byGroup.get(gid).push(task)
+    }
+    const orderedGroups=[...byGroup.entries()].map(([gid,items])=>{
+      const sortedItems=[...items].sort((a,b)=>promptTime(b)-promptTime(a)||a.session_id.localeCompare(b.session_id));
+      const name=gid?(sortedItems.find(x=>x.group_name)?.group_name||gid):uiText('sidebar.ungrouped','未分组');
+      const latest=sortedItems.length?promptTime(sortedItems[0]):0;
+      return {gid,name,items:sortedItems,latest}
+    }).sort((a,b)=>{
+      if(!a.gid!==!b.gid)return a.gid?-1:1;
+      return b.latest-a.latest||a.name.localeCompare(b.name,'zh-CN')
+    });
+    for(const {gid,name,items} of orderedGroups){
+      const key=gid||'__ungrouped__';
+      const collapsed=collapsedGroups.has(key)&&!selectedGroupId
+        &&!items.some(task=>task.is_draft_creating||task.session_id===rowTitleEditSessionId)&&!taskSearchQuery.trim();
+      const group=document.createElement('section');
+      group.className='project-group topic-group'+(collapsed?' collapsed':'');
+      group.dataset.groupId=gid;
+      const head=document.createElement('button');
+      head.type='button';
+      head.className='project-head';
+      head.setAttribute('aria-expanded',String(!collapsed));
+      head.title=collapsed?'展开群话题':'折叠群话题';
+      const chevron=document.createElement('span');
+      chevron.className='project-chevron';
+      chevron.setAttribute('aria-hidden','true');
+      chevron.textContent='›';
+      const label=document.createElement('span');
+      label.className='project-name';
+      label.textContent=name;
+      const count=document.createElement('span');
+      count.className='project-count';
+      const running=items.filter(task=>!task.board_archived&&isRunningListTask(task)).length;
+      const unread=items.filter(task=>task.is_repo_integrator!==true&&task.unread).length;
+      count.textContent=items.length+(running?' · '+running+' 运行':'');
+      head.append(chevron,label);
+      if(unread){
+        const badge=document.createElement('span');
+        badge.className='project-unread';
+        badge.textContent=uiText('sidebar.unreadCount','{count} 未读',{count:unread});
+        head.append(badge)
+      }
+      head.append(count);
+      head.addEventListener('click',()=>toggleGroup(key));
+      const headRow=document.createElement('div');
+      headRow.className='project-head-row';
+      headRow.append(head);
+      group.append(headRow);
+      if(!collapsed){
+        const children=document.createElement('div');
+        children.className='project-children';
+        for(const task of items){
+          const row=listRow(task);
+          row.classList.add('in-project','in-topic-group');
+          const titleEl=row.querySelector('.task-title');
+          if(titleEl&&task.topic_title)titleEl.textContent=task.topic_title;
+          if(task.summary_one_liner||task.source_kind){
+            const summaryEl=document.createElement('div');
+            summaryEl.className='task-topic-summary';
+            const srcLabel=taskSourceKindLabel(task.source_kind);
+            if(srcLabel){
+              const tag=document.createElement('span');
+              tag.className='task-source-tag';
+              tag.textContent=srcLabel;
+              summaryEl.append(tag)
+            }
+            if(task.summary_one_liner){
+              const txt=document.createElement('span');
+              txt.className='task-topic-summary-text';
+              txt.textContent=task.summary_one_liner;
+              summaryEl.append(txt)
+            }
+            const anchor=row.querySelector('a.task')||row;
+            anchor.append(summaryEl)
+          }
+          children.append(row)
+        }
+        group.append(children)
+      }
+      nodes.push(group)
+    }
+    return nodes
+  }
   if(listMode!=='project'){
     const sorted=[...regular].sort((a,b)=>promptTime(b)-promptTime(a)||a.session_id.localeCompare(b.session_id));
     for(const task of sorted)nodes.push(listRow(task));
@@ -761,7 +943,7 @@ function groupedListRows(shown,recentFinished){
     label.textContent=name;
     const count=document.createElement('span');
     count.className='project-count';
-    const running=items.filter(isRunningListTask).length,unread=items.filter(task=>task.unread).length;
+    const running=items.filter(task=>!task.board_archived&&isRunningListTask(task)).length,unread=items.filter(task=>task.is_repo_integrator!==true&&task.unread).length;
     count.textContent=items.length+(running?' · '+running+' 运行':'');
     head.append(chevron,folder,label);
     if(unread){
@@ -784,7 +966,7 @@ function groupedListRows(shown,recentFinished){
       const preferredHost='team';
       if(root)navigateToDraft({host:preferredHost,root,name,preserveHostIfExisting:true});else openNewTask({host:preferredHost})
     });
-    const archivable=items.filter(task=>!task.is_draft_creating);
+    const archivable=items.filter(task=>!task.is_draft_creating&&task.is_repo_integrator!==true);
     const allArchived=archivable.length>0&&archivable.every(task=>task.board_archived);
     const archive=document.createElement('button');
     archive.type='button';
@@ -807,7 +989,7 @@ function groupedListRows(shown,recentFinished){
         const row=listRow(task);
         row.classList.add('in-project');
         const titleEl=row.querySelector('.task-title');
-        if(titleEl)titleEl.textContent=typeof cleanTaskTitle==='function'?cleanTaskTitle(task):(task.title||uiText('sidebar.untitledTask','未命名任务'));
+        if(titleEl&&task.is_repo_integrator!==true)titleEl.textContent=typeof cleanTaskTitle==='function'?cleanTaskTitle(task):(task.title||uiText('sidebar.untitledTask','未命名任务'));
         children.append(row)
       }
       group.append(children)
@@ -818,28 +1000,52 @@ function groupedListRows(shown,recentFinished){
 }
 
 const showArchivedKey='codex-session-board-show-archived';
+const statusFilterKey='codex-session-board-status-filter';
+const statusFilters=['all','running','pending','archived'];
 let showArchived=false,hostFilter='all',statusFilter='all',taskSearchQuery='';
+let persistedStatusFilter=statusFilter;
+
+function normalizeStatusFilter(next){
+  if(next==='unread')return 'running';
+  return statusFilters.includes(next)?next:'all'
+}
 
 try{
-  showArchived=localStorage.getItem(showArchivedKey)==='true';
-  if(showArchived)statusFilter='archived'
+  const saved=localStorage.getItem(statusFilterKey);
+  statusFilter=normalizeStatusFilter(saved??(localStorage.getItem(showArchivedKey)==='true'?'archived':'all'));
+  showArchived=statusFilter==='archived';
+  persistedStatusFilter=saved??statusFilter;
 }catch(e){}
+
+function persistStatusFilter(){
+  persistedStatusFilter=statusFilter;
+  try{
+    localStorage.setItem(statusFilterKey,statusFilter);
+    localStorage.setItem(showArchivedKey,String(showArchived))
+  }catch(e){}
+}
 
 function ordinaryListTasks(){
   return tasks.filter(task=>task&&task.is_repo_integrator!==true)
 }
 
-const integratorDockTones=['blocked','deploying','queued','idle'];
+function pendingIntegratorTasks(){
+  return tasks.filter(task=>task?.is_repo_integrator===true&&!task.board_archived&&isTaskPending(task))
+}
+
+const integratorDockTones=['pending','blocked','deploying','queued','idle'];
 const integratorProjectOrder=new Intl.Collator('zh-CN',{numeric:true,sensitivity:'base'});
 let integratorDockExpanded=false,integratorDockAnchor=null;
 
-function integratorDockTone(info){
+function integratorDockTone(info,task){
+  if(isTaskPending(task))return 'pending';
   if(info.status==='blocked'||info.status==='deploying')return info.status;
   return info.status==='queued'||info.pending||info.pending_merge_count>0||info.pending_deploy_count>0?'queued':'idle'
 }
 
 function integratorDockSummary(tone,entries){
   const count=entries.filter(entry=>entry.tone===tone).length;
+  if(tone==='pending')return uiText('integratorDock.pending','{count} 个待处理',{count});
   if(tone==='blocked')return uiText('integratorDock.blocked','{count} 个受阻',{count});
   if(tone==='deploying')return uiText('integratorDock.deploying','{count} 个发布中',{count});
   if(tone==='idle')return uiText('integratorDock.idle','全部空闲');
@@ -855,7 +1061,7 @@ function integratorDockRow(id){
   const row=document.createElement('a');
   row.className='integrator-dock-row';
   row.dataset.sessionId=id;
-  row.href=boardPath('/?task='+encodeURIComponent(id));
+  row.href=typeof boardTaskUrl==='function'?boardTaskUrl(id):boardPath('/?task='+encodeURIComponent(id));
   row.addEventListener('click',event=>{
     if(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
     event.preventDefault();
@@ -881,8 +1087,8 @@ function renderIntegratorDock(){
   const entries=tasks.filter(task=>task?.is_repo_integrator===true).map(task=>{
     const info=worktreeIntegratorInfo(task);
     return {
-      id:task.session_id,name:taskProjectName(task),info,tone:integratorDockTone(info),
-      awaitingQuestion:task.awaiting==='question'||Boolean(task.pending_questions?.length),
+      id:task.session_id,name:taskProjectName(task),info,tone:integratorDockTone(info,task),
+      pendingLabel:integratorPendingLabel(task),
     }
   });
   dock.hidden=!entries.length;
@@ -917,7 +1123,7 @@ function renderIntegratorDock(){
   const existing=new Map(Array.from(rows.children,row=>[row.dataset.sessionId,row]));
   const activeRow=document.activeElement;
   let anchorRow;
-  entries.forEach(({id,name,info,tone,awaitingQuestion},index)=>{
+  entries.forEach(({id,name,info,tone,pendingLabel},index)=>{
     const row=existing.get(id)||integratorDockRow(id);
     existing.delete(id);
     const current=id===selected;
@@ -925,7 +1131,7 @@ function renderIntegratorDock(){
     row.setAttribute('aria-current',current?'page':'false');
     const [nameEl,subtitleEl]=row.children[1].children;
     if(nameEl.textContent!==name)nameEl.textContent=nameEl.title=name;
-    const subtitle=worktreeIntegratorSubtitle(info)+(awaitingQuestion?' · 待回答':'');
+    const subtitle=worktreeIntegratorSubtitle(info)+(pendingLabel?' · '+pendingLabel:'');
     if(subtitleEl.textContent!==subtitle)subtitleEl.textContent=subtitleEl.title=subtitle;
     if(rows.children[index]!==row)rows.insertBefore(row,rows.children[index]||null);
     if(id===integratorDockAnchor)anchorRow=row
@@ -953,24 +1159,35 @@ function matchesStatusFilter(task){
   if(statusFilter==='all'||statusFilter==='archived')return true;
   if(statusFilter==='running')return isRunningListTask(task);
   if(statusFilter==='pending')return isTaskPending(task);
-  if(statusFilter==='unread')return !!task.unread;
   return true
 }
 
 function isRunningListTask(task){
-  return (task.status==='running'||task.status==='launching'||task.is_draft_creating)&&!isTaskPending(task)
+  if(!task||isTaskPending(task))return false;
+  return task.status==='running'||task.status==='launching'||!!task.is_draft_creating
+    ||hasActiveAsyncWatch(task)||isNonTerminalAutoProgress(task)
 }
 
-function visibleTasks(){
-  let pool=unarchivedPool();
+function filteredTaskPool(pool=unarchivedPool()){
   if(hostFilter!=='all')pool=pool.filter(task=>(task.provider||'codex')===hostFilter);
-  pool=pool.filter(matchesStatusFilter);
+  if(listMode==='group'&&selectedGroupId)pool=pool.filter(task=>taskGroupId(task)===selectedGroupId);
   if(taskSearchQuery.trim())pool=pool.filter(matchesTaskListSearch);
   return pool
 }
 
+function visibleTasks(){
+  const pool=unarchivedPool();
+  return filteredTaskPool(statusFilter==='pending'?pool.concat(pendingIntegratorTasks()):pool).filter(matchesStatusFilter);
+}
+
 const pendingPinOverrides=new Map(),pendingTitleOverrides=new Map();
+const pendingAutoDeployOverrides=new Map();
 const SESSION_MUTATION_SETTLE_MS=5000;
+
+function applySessionFieldPatch(task,patch,group){
+  if(!group)Object.assign(task,patch);
+  else if(task[group])task[group]={...task[group],...patch}
+}
 
 function sessionMutationBusy(overrides,id){
   const entry=overrides.get(archiveOverrideKey(archiveScope(),id));
@@ -979,7 +1196,7 @@ function sessionMutationBusy(overrides,id){
 
 function applySessionListOverrides(items,{scope=archiveScope(),authoritative=true,startedAt=Date.now()}={}){
   let visible=applyPendingArchiveOverrides(items,{scope,authoritative});
-  for(const overrides of [pendingPinOverrides,pendingTitleOverrides]){
+  for(const overrides of [pendingPinOverrides,pendingTitleOverrides,pendingAutoDeployOverrides]){
     for(const [key,entry] of overrides){
       if(entry.scope===scope&&entry.settled&&startedAt>=entry.expiresAt)overrides.delete(key);
     }
@@ -988,11 +1205,14 @@ function applySessionListOverrides(items,{scope=archiveScope(),authoritative=tru
       const key=archiveOverrideKey(scope,task.session_id);
       const entry=overrides.get(key);
       if(!entry)return task;
-      if(authoritative&&entry.settled&&entry.matches(task,entry.patch)){
+      if(authoritative&&entry.settled&&(!entry.group||startedAt>=entry.settledAt)&&entry.matches(task,entry.patch)){
         overrides.delete(key);
         return task
       }
-      return {...task,...entry.patch}
+      if(entry.group&&!task[entry.group])return task;
+      const updated={...task};
+      applySessionFieldPatch(updated,entry.patch,entry.group);
+      return updated
     })
   }
   return typeof applyMarkedReadStamps==='function'?applyMarkedReadStamps(visible,scope,authoritative,startedAt):visible
@@ -1033,21 +1253,22 @@ function renderSessionMutation(id){
   if(typeof showTask==='function'&&selected===id)showTask()
 }
 
-async function changeSessionFields(id,overrides,makePatch,matches,send,onStart,onError){
+async function changeSessionFields(id,overrides,makePatch,matches,send,onStart,onError,group){
   const scope=archiveScope(),key=archiveOverrideKey(scope,id);
   const task=tasks.find(item=>item.session_id===id);
   if(!task||task.is_draft_creating||sessionMutationBusy(overrides,id))return false;
   const previous=overrides.get(key);
   const patch=makePatch(task);
-  const confirmed=Object.fromEntries(Object.keys(patch).map(field=>[field,task[field]]));
-  const entry={scope,patch,confirmed,matches,settled:false,expiresAt:Infinity};
+  const fields=group?task[group]:task;
+  const confirmed=Object.fromEntries(Object.keys(patch).map(field=>[field,fields[field]]));
+  const entry={scope,patch,confirmed,matches,group,settled:false,expiresAt:Infinity};
   overrides.set(key,entry);
   const sendRequest=archiveRequest();
   const signal=globalThis.AbortSignal?.timeout?.(20000);
   const request=(url,options)=>sendRequest(url,{...options,signal});
   const activeTask=()=>archiveScope()===scope?tasks.find(item=>item.session_id===id):null;
   onStart?.();
-  Object.assign(task,patch);
+  applySessionFieldPatch(task,patch,group);
   renderSessionMutation(id);
   try{
     entry.patch=await send(request,patch,scope);
@@ -1055,19 +1276,43 @@ async function changeSessionFields(id,overrides,makePatch,matches,send,onStart,o
     if(previous&&Date.now()<previous.expiresAt)overrides.set(key,previous);
     else overrides.delete(key);
     const current=activeTask();
-    if(current)Object.assign(current,confirmed);
+    if(current)applySessionFieldPatch(current,confirmed,group);
     if(archiveScope()===scope)renderSessionMutation(id);
     onError(signal?.aborted?Error('请求超时，请重试'):error,scope);
     return false
   }
   entry.confirmed=entry.patch;
   entry.settled=true;
-  entry.expiresAt=Date.now()+SESSION_MUTATION_SETTLE_MS;
-  updateComputerSnapshotTask(scope,id,item=>Object.assign(item,entry.patch));
+  entry.settledAt=Date.now();
+  entry.expiresAt=entry.settledAt+SESSION_MUTATION_SETTLE_MS;
+  updateComputerSnapshotTask(scope,id,item=>applySessionFieldPatch(item,entry.patch,group));
   const current=activeTask();
-  if(current)Object.assign(current,entry.patch);
+  if(current)applySessionFieldPatch(current,entry.patch,group);
   if(archiveScope()===scope)renderSessionMutation(id);
   return true
+}
+
+async function setWorktreeAutoDeploy(id,enabled){
+  if(!supportsAutoDeployToggle(tasks.find(task=>task.session_id===id)))return false;
+  let saved=enabled;
+  const ok=await changeSessionFields(
+    id,pendingAutoDeployOverrides,()=>({auto_deploy_after_merge:enabled}),
+    (task,patch)=>task.worktree?.auto_deploy_after_merge===patch.auto_deploy_after_merge,
+    async(request,patch)=>{
+      const response=await request('/api/sessions/'+encodeURIComponent(id)+'/worktree/settings',{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(patch)
+      });
+      const data=await readJson(response);
+      if(!response.ok||data?.ok===false)throw Error(data?.error||'HTTP '+response.status);
+      const setting=data?.worktree?.auto_deploy_after_merge;
+      if(typeof setting==='boolean')saved=setting;
+      return {auto_deploy_after_merge:saved}
+    },
+    null,(error,scope)=>reportSessionMutationError('保存合回后自动部署设置失败：'+error.message,scope),
+    'worktree'
+  );
+  if(ok)globalThis.Tatai?.toast?.show?.(saved?'已开启本会话合回后自动部署':'已关闭本会话合回后自动部署','success');
+  return ok
 }
 
 function setPinned(id,pinned){
@@ -1133,6 +1378,8 @@ function archiveSnapshotTasks(list,scope=archiveScope()){
     const entry=pendingArchiveOverrides.get(key);
     const snapshot={...task,board_archived:entry?.confirmed.archived??task.board_archived,
       ...pendingPinOverrides.get(key)?.confirmed,...pendingTitleOverrides.get(key)?.confirmed};
+    const autoDeploy=pendingAutoDeployOverrides.get(key);
+    if(autoDeploy)applySessionFieldPatch(snapshot,autoDeploy.confirmed,'worktree');
     return typeof confirmedReadSnapshot==='function'?confirmedReadSnapshot(snapshot,scope):snapshot
   })
 }
@@ -1263,10 +1510,11 @@ async function markAllVisibleRead(unread,button){
 }
 
 function setReadAllButtonBusy(button,pending){
+  if(!button)return;
   button.disabled=pending;
   button.classList?.toggle?.('is-action-busy',pending);
   button.setAttribute?.('aria-busy',String(pending));
-  button.textContent=pending?'正在标为已读…':'全部已读'
+  button.textContent=pending?uiText('sidebar.readAllBusy','正在标为已读…'):uiText('sidebar.readAll','全部已读')
 }
 
 function listTools(){
@@ -1315,7 +1563,7 @@ function listTools(){
     const items=[];
     const unread=visibleTasks().filter(task=>task.unread);
     const readingAll=readAllPendingScopes.has(archiveScope());
-    if(unread.length||readingAll){
+    if(statusFilter!=='running'&&(unread.length||readingAll)){
       const b=document.createElement('button');
       b.type='button';
       b.className='read-all';
@@ -1333,7 +1581,8 @@ function listTools(){
       b.addEventListener('click',()=>setAllProjects(!allCollapsed));
       items.push(b)
     }
-    const archivedCount=ordinary.filter(task=>task.board_archived).length;
+    const excludedArchivedAll=typeof serverExcludedArchivedCount==='function'?serverExcludedArchivedCount('all'):0;
+    const archivedCount=excludedArchivedAll+ordinary.filter(task=>task.board_archived).length;
     if(archivedCount||showArchived){
       const b=document.createElement('button');
       b.type='button';
@@ -1358,12 +1607,14 @@ function listTools(){
 
   const activeByHost=ordinary.filter(t=>!t.board_archived&&(hostFilter==='all'||(t.provider||'codex')===hostFilter));
   const archivedAll=ordinary.filter(t=>!!t.board_archived&&(hostFilter==='all'||(t.provider||'codex')===hostFilter));
+  const excludedArchivedByHost=typeof serverExcludedArchivedCount==='function'?serverExcludedArchivedCount(hostFilter):0;
+  const pendingIntegratorsByHost=pendingIntegratorTasks().filter(t=>hostFilter==='all'||(t.provider||'codex')===hostFilter);
   const statusCounts={
     all:activeByHost.length,
     running:activeByHost.filter(isRunningListTask).length,
-    pending:activeByHost.filter(isTaskPending).length,
+    pending:activeByHost.filter(isTaskPending).length+pendingIntegratorsByHost.length,
     unread:activeByHost.filter(t=>!!t.unread).length,
-    archived:archivedAll.length
+    archived:excludedArchivedByHost+archivedAll.length
   };
   const statusBar=document.createElement('div');
   statusBar.className='status-filters';
@@ -1373,7 +1624,6 @@ function listTools(){
     ['all','filters.statusAll','全部'],
     ['running','filters.statusRunning','运行中'],
     ['pending','filters.statusPending','待处理'],
-    ['unread','filters.statusUnread','未读'],
     ['archived','filters.statusArchived','已归档']
   ]){
     const b=document.createElement('button');
@@ -1389,6 +1639,14 @@ function listTools(){
       badge.textContent=String(count);
       b.append(badge)
     }
+    if(key==='running'&&statusCounts.unread>0){
+      const badge=document.createElement('span');
+      badge.className='filter-unread-count';
+      badge.textContent=String(statusCounts.unread);
+      b.append(badge);
+      b.title=uiText('filters.runningWithUnread','运行中 {running} · 刚完成未读 {unread}',statusCounts);
+      b.setAttribute('aria-label',b.title);
+    }
     b.addEventListener('click',()=>{
       setStatusFilter(statusFilter===key&&key!=='all'?'all':key)
     });
@@ -1396,7 +1654,54 @@ function listTools(){
   }
   const archivedBanner=statusFilter==='archived'?[Object.assign(document.createElement('div'),{className:'archived-banner',textContent:uiText('sidebar.archivedHint','已归档会话仅在看板隐藏，点击「恢复」可立即放回列表')})]:[];
   const notice=listNotice?[Object.assign(document.createElement('div'),{className:'list-notice',textContent:listNotice,role:'alert'})]:[];
-  return [...hostNodes,statusBar,...archivedBanner,...notice];
+  const groupNodes=[];
+  if(listMode==='group'){
+    const groupMap=new Map();
+    for(const task of pool){
+      const gid=taskGroupId(task);
+      if(!gid)continue;
+      const prev=groupMap.get(gid)||{gid,name:task.group_name||gid,count:0,unread:0,latest:0};
+      prev.count++;
+      if(task.unread)prev.unread++;
+      const pt=promptTime(task);
+      if(pt>=prev.latest){prev.latest=pt;if(task.group_name)prev.name=task.group_name}
+      groupMap.set(gid,prev)
+    }
+    const groups=[...groupMap.values()].sort((a,b)=>b.latest-a.latest||a.name.localeCompare(b.name,'zh-CN'));
+    if(selectedGroupId&&!groupMap.has(selectedGroupId))selectedGroupId='';
+    if(groups.length){
+      const gbar=document.createElement('div');
+      gbar.className='group-filters';
+      gbar.id='group-filters';
+      gbar.setAttribute('role','group');
+      gbar.setAttribute('aria-label',uiText('sidebar.byGroup','按群筛选'));
+      const allBtn=document.createElement('button');
+      allBtn.type='button';
+      allBtn.className='group-filter';
+      allBtn.dataset.groupId='';
+      allBtn.setAttribute('aria-pressed',String(!selectedGroupId));
+      allBtn.textContent=uiText('sidebar.allGroups','全部群');
+      allBtn.addEventListener('click',()=>setGroupFilter(''));
+      gbar.append(allBtn);
+      for(const g of groups){
+        const b=document.createElement('button');
+        b.type='button';
+        b.className='group-filter'+(g.unread?' has-unread':'');
+        b.dataset.groupId=g.gid;
+        b.setAttribute('aria-pressed',String(selectedGroupId===g.gid));
+        b.title=g.name+' ('+g.gid+')';
+        b.append(document.createTextNode(g.name));
+        const c=document.createElement('span');
+        c.className='filter-count';
+        c.textContent=String(g.count);
+        b.append(c);
+        b.addEventListener('click',()=>setGroupFilter(selectedGroupId===g.gid?'':g.gid));
+        gbar.append(b)
+      }
+      groupNodes.push(gbar)
+    }
+  }
+  return [...hostNodes,statusBar,...groupNodes,...archivedBanner,...notice];
 }
 
 function setAllProjects(collapse){
@@ -1480,6 +1785,8 @@ function emptyListNode(hasOrdinaryTasks){
 }
 
 function renderList(restoring=false,force=false){
+  // A device switch can restore the filter directly from that device's snapshot.
+  if(statusFilter!==persistedStatusFilter)persistStatusFilter();
   if(typeof renderDraftDock==='function')renderDraftDock();
   renderIntegratorDock();
   syncContentSearch();
@@ -1494,24 +1801,34 @@ function renderList(restoring=false,force=false){
   if(!force&&isRowTitleEditMounted())return;
   syncRunningRecentFinished();
   const ordinary=ordinaryListTasks();
-  const tasksLoadingNow=!contentSearchLoading&&typeof initialTasksLoaded==='boolean'&&!initialTasksLoaded&&!ordinary.length;
+  const pendingIntegrators=pendingIntegratorTasks();
+  const excludedArchivedAll=typeof serverExcludedArchivedCount==='function'?serverExcludedArchivedCount('all'):0;
+  const excludedArchivedByHost=typeof serverExcludedArchivedCount==='function'?serverExcludedArchivedCount(hostFilter):0;
+  const archivedLoadingNow=statusFilter==='archived'&&typeof isArchivedSessionsLoading==='function'&&isArchivedSessionsLoading();
+  const hasListTasks=ordinary.length>0||pendingIntegrators.length>0||excludedArchivedAll>0;
+  const tasksLoadingNow=!contentSearchLoading&&typeof initialTasksLoaded==='boolean'&&!initialTasksLoaded&&!hasListTasks;
   const recentKey=statusFilter==='running'?[...runningRecentFinished.keys()].sort().join(','):'';
-  const contentSearchSignature=JSON.stringify([contentSearchLoading,ordinary.filter(task=>contentSearchHits.has(task.session_id)).map(task=>{
+  const contentSearchSignature=JSON.stringify([contentSearchLoading,ordinary.concat(pendingIntegrators).filter(task=>contentSearchHits.has(task.session_id)).map(task=>{
     const hit=contentSearchHits.get(task.session_id);
     return [task.session_id,hit.snippet,hit.match_count]
   })]);
-  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+hostFilter+'#'+statusFilter+'#'+recentKey+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+ordinary.map(x=>[x.session_id,x.is_draft_creating?1:0,x.provider,x.project_name,x.project_root,x.title,x.custom_title||'',x.cwd,x.status,typeof taskWatchBadge==='function'?JSON.stringify(taskWatchBadge(x)):'',typeof taskDeployCallbackBadge==='function'?JSON.stringify(taskDeployCallbackBadge(x)):'',x.handoff_report_pending===true?(x.deploy_callback||x.worktree?.deploy_callback)?.batch_seq??true:false,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.needs_input,x.standby_until||0,x.unread,x.last_activity_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof worktreeRowSignature==='function'?worktreeRowSignature(x):'',typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)+':'+(x.team.final_gate_state?.status||'')):''].join(':')).join('|')+'@'+(ordinary.some(task=>task.session_id===selected)?selected:'')+'#'+(typeof draft==='undefined'?'':draft?.id||'')+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'');
-  const nextSignature=signature+'#'+contentSearchSignature;
+  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+selectedGroupId+'#'+hostFilter+'#'+statusFilter+'#'+recentKey+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+[...collapsedGroups].join(',')+'#'+ordinary.map(x=>[x.session_id,x.is_draft_creating?1:0,x.provider,x.project_name,x.project_root,x.title,x.custom_title||'',x.group_id||'',x.group_name||'',x.topic_key||'',x.topic_title||'',x.source_kind||'',x.summary_one_liner||'',x.cwd,x.status,hasActiveAsyncWatch(x),isRunningListTask(x),typeof taskWatchBadge==='function'?JSON.stringify(taskWatchBadge(x)):'',typeof taskDeployCallbackBadge==='function'?JSON.stringify(taskDeployCallbackBadge(x)):'',x.handoff_report_pending===true?(x.deploy_callback||x.worktree?.deploy_callback)?.batch_seq??true:false,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.pending_questions?.length,x.needs_input,x.standby_until||0,x.unread,x.unread_viewed?1:0,x.last_activity_at||x.updated_at||x.created_at,x.prompt_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof worktreeRowSignature==='function'?worktreeRowSignature(x):'',typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)+':'+(x.team.final_gate_state?.status||'')):''].join(':')).join('|')+'@'+(ordinary.some(task=>task.session_id===selected)?selected:'')+'#'+(typeof draft==='undefined'?'':draft?.id||'')+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'')+'#'+excludedArchivedAll+':'+excludedArchivedByHost+':'+(archivedLoadingNow?1:0);
+  const pendingSignature=JSON.stringify([pendingIntegrators.map(task=>[
+    task.session_id,task.provider,task.project_name,task.project_root,taskGroupId(task),task.group_name,
+    task.status,task.needs_approval,task.pending_approvals,task.awaiting,task.pending_questions?.length,
+    task.needs_input,task.last_activity_at,typeof worktreeRowSignature==='function'?worktreeRowSignature(task):'',
+  ]),pendingIntegrators.some(task=>task.session_id===selected)?selected:'']);
+  const nextSignature=signature+'#'+contentSearchSignature+'#'+pendingSignature;
   if(!force&&nextSignature===listSignature)return;
   const listVisible=isListVisible();
   if(listVisible&&!restoring)saveListScroll();
   listSignature=nextSignature;
   activeSwipeWrap=null;
   const tools=tasksLoadingNow?[]:listTools();
-  const rows=tasksLoadingNow?[]:listRows();
+  const rows=tasksLoadingNow||archivedLoadingNow?[]:listRows();
   restoringListScroll=true;
   try{
-    list.replaceChildren(...(tasksLoadingNow?[loadingListNode()]:(ordinary.length?[...tools,...(rows.length?rows:[emptyListNode(true)])]:[emptyListNode(false)])));
+    list.replaceChildren(...(tasksLoadingNow?[loadingListNode()]:(hasListTasks?[...tools,...(archivedLoadingNow?[loadingListNode(uiText('sidebar.loadingArchived','正在加载已归档会话…'))]:(rows.length?rows:[emptyListNode(true)]))]:[emptyListNode(false)])));
     if(listVisible)list.scrollTop=savedListScrollTop
   }finally{restoringListScroll=false}
 }

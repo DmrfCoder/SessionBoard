@@ -125,7 +125,7 @@ for (const [relay, grace] of [[false, 1200], [true, 2500]]) {
     await f.scope.messagesBusy;
     assert.equal(f.scope.serverMessages, final);
     assert.deepEqual(f.rendered, ['编排过程', '最终回复']);
-    assert.deepEqual(f.read, ['a']);
+    assert.deepEqual(f.read, []);
     assert.equal(f.pill.hidden, true);
   });
 }
@@ -142,7 +142,7 @@ for (const reason of ['null', 'abort']) {
     assert.equal(f.pill.hidden, false);
     f.requests[1].resolve(reply());
     await f.scope.messagesBusy;
-    assert.deepEqual(f.read, ['a']);
+    assert.deepEqual(f.read, []);
   });
 }
 
@@ -252,7 +252,7 @@ test('an unrelated list event does not requeue an in-flight detail, but a newer 
   f.scope.prefetchConversations = () => {};
   const fetch = f.scope.fetchBoardJson;
   let list;
-  f.scope.fetchBoardJson = (path, opts) => path === '/api/sessions' ? Promise.resolve({sessions: list}) : fetch(path, opts);
+  f.scope.fetchBoardJson = (path, opts) => (path === '/api/sessions' || path.startsWith('/api/sessions?')) ? Promise.resolve({sessions: list}) : fetch(path, opts);
   f.scope.select('a');
   list = f.scope.tasks.map(task => task.session_id === 'b' ? {...task, status: 'running', content_stamp: 'background'} : task);
   await f.scope.refreshOnce();
@@ -289,7 +289,7 @@ test('a promoted prefetch retries a drifting prefix and applies its reply before
   f.requests[2].resolve({unchanged: true, start: 1, messages: [], revision: 2, stamp: 'later'});
   await f.scope.messagesBusy;
   assert.equal(f.scope.shownStamp, 'later');
-  assert.deepEqual(f.read, ['a']);
+  assert.deepEqual(f.read, []);
 });
 
 test('a replacement at the same revision, stamp and length repaints the conversation', async () => {

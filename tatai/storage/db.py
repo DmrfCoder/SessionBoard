@@ -15,7 +15,7 @@ from weakref import WeakValueDictionary
 from tatai import paths
 from tatai.storage.conn_pool import acquire_connection, close_pooled_connections
 from tatai.storage.errors import UnsafeStoragePathError, UnsupportedSchemaVersionError
-from tatai.storage.schema import DB_FILENAME, MIGRATIONS, SCHEMA_VERSION, OBSERVED_DOMAIN_TRIGGERS
+from tatai.storage.schema import DB_FILENAME, MIGRATIONS, SCHEMA_VERSION, OBSERVED_DOMAIN_TRIGGERS, WORKTREE_SORT_INDEXES
 from tatai.storage.wal_keeper import (
     JOURNAL_SIZE_LIMIT_BYTES,
     close_wal_keeper,
@@ -326,6 +326,8 @@ def _connect_writable(target, *, initialized_only=False):
         if not initialized:
             _apply_schema(conn, target, ver)
             for ddl in OBSERVED_DOMAIN_TRIGGERS:
+                conn.execute(ddl)
+            for ddl in WORKTREE_SORT_INDEXES:
                 conn.execute(ddl)
             mark_schema_initialized('board_state', target, conn=conn)
         _harden_db_permissions(target)

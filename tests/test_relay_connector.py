@@ -50,19 +50,19 @@ if DEPS:
 
     from tatai.remote import envelope, routes
     from tatai.remote.agent import DeviceRecord
-    from tatai.remote.constants import EnvelopeType, ErrorCode, InnerType, MAX_ENVELOPE_SIZE
+    from tatai.remote.constants import EnvelopeType, ErrorCode, InnerType, MAX_ENVELOPE_SIZE, STREAM_WINDOW
     from tatai.remote.device_store import PersistentDeviceRegistry
     from tatai.remote.forward import ForwardTimeouts
     from tatai.remote.handshake import DeviceHandshake
     from tatai.remote.identity_store import IdentityStore
     from tatai.remote.keys import Identity, SystemRandomness
-    from tatai.remote.link import (FATAL, NETWORK, RATE_LIMITED, REPLACED, ReconnectPolicy, RelayEndpoint, classify,
-                                   verified_context)
+    from tatai.remote.link import (FATAL, NETWORK, RATE_LIMITED, REPLACED, ReconnectPolicy, RelayEndpoint, RelayLink,
+                                   classify, verified_context)
     from tatai.remote.pairing import DevicePairing, parse_pairing_link
     from tatai.remote import peer_hub
     from tatai.remote.schedule import agent_id_for, device_id_for
     from tatai.remote.service import RelayConfig, RelayService, RelayUnavailable
-    from tatai.remote.session import (DataReceived, ResponseReceived, SecureSession, SessionClosed,
+    from tatai.remote.session import (DataReceived, PongReceived, ResponseReceived, SecureSession, SessionClosed,
                                       StreamCancelled)
     from tatai.remote.storage import StorageError
     from tatai.remote.wire import b64url_encode
@@ -470,6 +470,8 @@ class LocalService:
 
             def do_GET(self):
                 entry = self._record()
+                if self.path.startswith('/api/sessions?'):
+                    return self._json(200, {'sessions': [], 'sessions_rev': 'fixture1', 'include_archived': False, 'archived_count': 0})
                 if self.path == '/api/summary' and owner.summary is not None:
                     return self._summary(entry)
                 if self.path == '/api/events':
@@ -812,6 +814,20 @@ def decide(method, target, content_type=None, body_length=0, **capabilities):
 
 
 S = '/api/sessions/' + SID
+CAPABILITY_SYNC_WRITES = (
+    ('PUT', '/api/capability-sync/config', 64 * 1024),
+    ('POST', '/api/capability-sync/repos/probe', 64 * 1024),
+    ('POST', '/api/capability-sync/inventory/scan', 64 * 1024),
+    ('POST', '/api/capability-sync/initialize', 512 * 1024),
+    ('POST', '/api/capability-sync/sync', 64 * 1024),
+    ('POST', '/api/capability-sync/dedup', 64 * 1024),
+    ('POST', '/api/capability-sync/skills/create', 512 * 1024),
+    ('POST', '/api/capability-sync/quarantine/resolve', 64 * 1024),
+    ('POST', '/api/capability-sync/conflicts/resolve', 64 * 1024),
+    ('POST', '/api/capability-sync/cli/align', 64 * 1024),
+    ('POST', '/api/capability-sync/rollback', 64 * 1024),
+    ('POST', '/api/capability-sync/uninstall', 64 * 1024),
+)
 
 
 @requires_deps
@@ -829,6 +845,29 @@ class WhitelistTest(unittest.TestCase):
         for query in ('?', '?x=1', '?since=1', '?refresh=1'):
             self.assertEqual(decide(method, target + query, content_type, body_length), 400, target + query)
 
+    def test_capability_sync_reads(self):
+        base = '/api/capability-sync'
+        for endpoint in ('status', 'devices', 'assets', 'history'):
+            with self.subTest(endpoint=endpoint):
+                self.assertOnly('GET', f'{base}/{endpoint}')
+        self.assertEqual(decide('GET', f'{base}/history?scope=company&limit=20'), 200)
+        for target in ('status?a=1', 'devices?a=1', 'assets?a=1', 'history?a=1',
+                       'history?scope=other', 'history?limit=101'):
+            with self.subTest(target=target):
+                self.assertEqual(decide('GET', f'{base}/{target}'), 400)
+
+    def test_capability_sync_writes_only_forwarded_for_owner(self):
+        guest_routes = {mode: routes.share_routes_for(SID, mode) for mode in ('view', 'chat')}
+        for method, target, max_body in CAPABILITY_SYNC_WRITES:
+            with self.subTest(target=target):
+                self.assertOnly(method, target, 'application/json', max_body)
+                self.assertEqual(decide(method, target, 'text/plain', 2), 415)
+                self.assertEqual(decide(method, target, body_length=2), 415)
+                self.assertEqual(decide(method, target, 'application/json', max_body + 1), 413)
+                self.assertNoQuery(method, target, 'application/json', 2)
+                for mode, table in guest_routes.items():
+                    self.assertIsNone(routes.find_route(method, target, table), mode)
+
     def test_row_get_summary(self):
         self.assertOnly('GET', '/api/summary')
         self.assertNoQuery('GET', '/api/summary')
@@ -836,6 +875,10 @@ class WhitelistTest(unittest.TestCase):
     def test_row_get_sessions(self):
         self.assertOnly('GET', '/api/sessions')
         self.assertNoQuery('GET', '/api/sessions')
+        self.assertEqual(decide('GET', '/api/sessions?detail=slim&group_id=group-1'
+                                '&source_kind=feishu_group&topic_limit=20&include_archived=false'), 200)
+        self.assertEqual(decide('GET', '/api/sessions?include_archived=0&since_rev=r0123456789abcdef0123'), 200)
+        self.assertEqual(decide('GET', '/api/sessions?since_rev=bad%20rev'), 400)
         self.assertEqual(decide('GET', '/api/sessions', body_length=1), 400)
 
     def test_row_get_session_search(self):
@@ -1029,14 +1072,31 @@ class WhitelistTest(unittest.TestCase):
         self.assertEqual(decide('GET', '/api/folders?path=%7E%2Fv2rayN-jp-configs'), 400)
 
     def test_row_get_messages(self):
+        from tatai.core.nodes import ALLOWED_MESSAGE_QUERY_KEYS
+
         self.assertOnly('GET', S + '/messages')
+        route = routes.find_route('GET', S + '/messages')
+        self.assertIsNotNone(route)
+        self.assertEqual(frozenset(route.params.keys()), ALLOWED_MESSAGE_QUERY_KEYS)
         self.assertEqual(decide('GET', S + '/messages?since=0'), 200)
         self.assertEqual(decide('GET', S + '/messages?since=42'), 200)
         self.assertEqual(decide('GET', S + '/messages?since=42&rev=17&stamp=12345%3Acompleted'), 200)
         self.assertEqual(decide('GET', S + '/messages?since=42&rev=17&stamp=123+456:running:o9'), 200)
         self.assertEqual(decide('GET', S + '/messages?since=42&rev=17&stamp=12345%3Acompleted&pv=2'), 200)
+        for flag in ('include_meta', 'final_only', 'resolve_alias'):
+            for ok_val in ('0', '1', 'true', 'false'):
+                self.assertEqual(decide('GET', f'{S}/messages?{flag}={ok_val}'), 200, (flag, ok_val))
+            for bad_val in ('2', 'yes', 'TRUE', 'False', '', '1&' + flag + '=0'):
+                self.assertEqual(decide('GET', f'{S}/messages?{flag}={bad_val}'), 400, (flag, bad_val))
+        for ok_tail in ('0', '1', '200'):
+            self.assertEqual(decide('GET', f'{S}/messages?tail={ok_tail}'), 200, ok_tail)
+        self.assertEqual(
+            decide('GET', S + '/messages?since=0&rev=3&stamp=123%3Arunning&pv=2&include_meta=1&final_only=true&resolve_alias=false&tail=25'),
+            200,
+        )
         for bad in ('?since=-1', '?since=a', '?since=', '?since=1&since=2', '?limit=1', '?since=1&rev=-2',
-                    '?since=1&rev=abc', '?since=1&pv=abc', '?since=1&pv=-1', '?since=1&pv=', '?since=1&pv=1&pv=2'):
+                    '?since=1&rev=abc', '?since=1&pv=abc', '?since=1&pv=-1', '?since=1&pv=', '?since=1&pv=1&pv=2',
+                    '?tail=-1', '?tail=abc', '?tail=1.5', '?tail=', '?tail=1&tail=2'):
             self.assertEqual(decide('GET', S + '/messages' + bad), 400, bad)
 
     def test_row_get_archive_binding(self):
@@ -1050,7 +1110,8 @@ class WhitelistTest(unittest.TestCase):
         self.assertNoQuery('GET', '/api/ui-preferences')
         self.assertEqual(decide('POST', '/api/ui-preferences', 'application/json', 256), 200)
         self.assertEqual(decide('POST', '/api/ui-preferences', 'application/json', 16 * 1024), 200)
-        self.assertEqual(decide('POST', '/api/ui-preferences', 'application/json', 16 * 1024 + 1), 413)
+        self.assertEqual(decide('POST', '/api/ui-preferences', 'application/json', 384 * 1024 + 1), 413)
+        self.assertEqual(decide('POST', '/api/ui-preferences', 'application/json', 384 * 1024), 200)
         self.assertEqual(decide('PUT', '/api/ui-preferences', 'application/json', 64), 403)
 
     def test_worktree_routes(self):
@@ -1220,10 +1281,31 @@ class WhitelistTest(unittest.TestCase):
                  for r in routes.ROUTES]
         u, s = routes.UUID, '/api/sessions/' + routes.UUID
         a, t, sh = routes.ATTEMPT_ID, routes.TICKET_ID, routes.SHARE_ID
+        sched, run = '/api/schedules/' + routes.SCHED_ID, '/api/schedules/runs/' + routes.SRUN_ID
         j, k, m = 'json', 1024, 1024 * 1024
         self.assertEqual(table, [
+            ('GET', '/api/capability-sync/status', (), None, 0, None),
+            ('GET', '/api/capability-sync/devices', (), None, 0, None),
+            ('GET', '/api/capability-sync/assets', (), None, 0, None),
+            ('GET', '/api/capability-sync/history', ('limit', 'scope'), None, 0, None),
+            *((method, target, (), j, max_body, None)
+              for method, target, max_body in CAPABILITY_SYNC_WRITES),
+            ('GET', '/api/schedules', ('job_kind', 'root_run_id', 'session_id', 'status'), None, 0, None),
+            ('GET', '/api/schedules/runs', ('limit',), None, 0, None),
+            ('GET', sched, ('include_script', 'limit'), None, 0, None),
+            ('GET', sched + '/runs', ('limit',), None, 0, None),
+            ('POST', '/api/schedules', (), j, 256 * k, None),
+            ('POST', '/api/schedules/preview', (), j, 16 * k, None),
+            ('PUT', sched, (), j, 256 * k, None),
+            ('POST', sched + '/delete', (), j, 4 * k, None),
+            ('POST', sched + '/pause', (), j, 4 * k, None),
+            ('POST', sched + '/resume', (), j, 4 * k, None),
+            ('POST', sched + '/extend', (), j, 4 * k, None),
+            ('POST', sched + '/run-now', (), j, 4 * k, None),
+            ('POST', run + '/cancel', (), j, 4 * k, None),
             ('GET', '/api/summary', (), None, 0, None),
-            ('GET', '/api/sessions', ('detail',), None, 0, None),
+            ('GET', '/api/sessions', ('detail', 'group_id', 'include_archived', 'since_rev', 'source_kind', 'topic_limit'),
+             None, 0, None),
             ('GET', '/api/sessions/search', ('include_archived', 'limit', 'q'), None, 0, None),
             ('GET', '/api/events', (), None, 0, None),
             ('GET', '/api/models', (), None, 0, None), ('GET', '/api/projects', ('host',), None, 0, None),
@@ -1250,7 +1332,8 @@ class WhitelistTest(unittest.TestCase):
             ('GET', s + '/worktree/status', (), None, 0, None),
             ('GET', s + '/worktree/diff', ('file',), None, 0, None),
             ('GET', s + '/team', (), None, 0, None),
-            ('GET', s + '/messages', ('pv', 'rev', 'since', 'stamp'), None, 0, None),
+            ('GET', s + '/goals', (), None, 0, None),
+            ('GET', s + '/messages', ('final_only', 'include_meta', 'pv', 'resolve_alias', 'rev', 'since', 'stamp', 'tail'), None, 0, None),
             ('GET', s + '/archive-binding', (), None, 0, None),
             ('GET', s + '/images/[0-9]+/[0-9]+', (), None, 0, None),
             ('GET', s + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)', (), None, 0, None),
@@ -1259,7 +1342,7 @@ class WhitelistTest(unittest.TestCase):
             ('GET', s + '/followup', (), None, 0, None), ('GET', s + '/questions', (), None, 0, None),
             ('GET', s + '/confirmation', (), None, 0, None),
             ('POST', '/api/threads', (), j, 256 * k, None),
-            ('POST', '/api/ui-preferences', (), j, 16 * k, None),
+            ('POST', '/api/ui-preferences', (), j, 384 * k, None),
             ('POST', '/api/worktrees/preflight', (), j, 16 * k, None),
             ('POST', '/api/worktrees/preference', (), j, 16 * k, None),
             ('POST', '/api/worktrees/settings', (), j, k, routes.GLOBAL_SETTINGS),
@@ -1291,9 +1374,12 @@ class WhitelistTest(unittest.TestCase):
             ('POST', s + '/followup', (), j, 256 * k, None), ('POST', s + '/questions', (), j, 32 * k, None),
             ('POST', s + '/approval', (), j, k, None), ('POST', s + '/interrupt', (), j, k, None),
             ('POST', s + '/confirmation/resolve', (), j, k, None), ('POST', s + '/read', (), j, k, None),
+            ('POST', s + '/viewed', (), j, k, None),
             ('POST', s + '/archive', (), j, k, None), ('POST', s + '/pin', (), j, k, None),
             ('POST', s + '/title', (), j, k, None),
+            ('POST', s + '/topic', (), j, 4 * k, None),
             ('POST', s + '/team', (), j, 256 * k, None),
+            ('POST', s + '/goals', (), j, 256 * k, None),
             ('POST', s + '/uploads', (), 'image', 8 * m, None),
             ('POST', '/api/drafts/' + u + '/uploads', (), 'image', 8 * m, None),
             ('PUT', '/api/permissions', (), j, 16 * k, routes.GLOBAL_SETTINGS),
@@ -1301,6 +1387,7 @@ class WhitelistTest(unittest.TestCase):
             ('PUT', '/api/teams/catalog', (), j, 256 * k, None),
             ('PUT', s + '/confirmation', (), j, k, None),
             ('PUT', s + '/permission', (), j, k, None),
+            ('PUT', s + '/topic', (), j, 4 * k, None),
         ])
 
 
@@ -1399,6 +1486,101 @@ class ConfigTest(unittest.TestCase):
 
 
 # ----- full flow through the fake relay ---------------------------------------------------------------------------
+
+@requires_deps
+class RelayPacingTest(unittest.IsolatedAsyncioTestCase):
+    async def test_writer_paces_multiple_connections_and_sends_late_controls_first(self):
+        from tests.test_relay_protocol import FakeRelay as ProtocolRelay, T0, connect, make_connector, pair, pump
+
+        connector = make_connector(require_confirmation=False)
+        relay = ProtocolRelay(connector)
+        peers, bulk_streams = {}, {}
+        for _ in range(3):
+            identity, public_key, _ = pair(relay)
+            conn_id, session = connect(relay, identity, public_key)
+            peers[conn_id] = session
+            bulk_streams[conn_id] = session.open_request('GET', '/api/sessions')
+            pump(relay, conn_id, session)
+        first_conn = next(iter(peers))
+        fast_stream = peers[first_conn].open_request('GET', '/api/events')
+        pump(relay, first_conn, peers[first_conn])
+        body = b'x' * STREAM_WINDOW
+        for conn_id, stream_id in bulk_streams.items():
+            connector.respond(conn_id, stream_id, 200)
+            connector.send_body(conn_id, stream_id, body, end_stream=True)
+
+        flush_depths = []
+        outbox = asyncio.Queue()
+        link = RelayLink(RelayEndpoint('ws://127.0.0.1', allow_insecure_loopback=True), lambda: connector,
+                         lambda events: None, on_flushed=lambda: flush_depths.append(outbox.qsize()))
+        link._outbox = outbox
+        link.flush()
+        self.assertEqual(outbox.qsize(), 3 + 8)  # initial response heads, plus the shared DATA budget
+        initial = outbox.qsize()
+
+        first_send = asyncio.Event()
+        unblock = asyncio.Event()
+        completed = asyncio.Event()
+        data_order, controls = [], []
+        received = {conn_id: bytearray() for conn_id in peers}
+        sent = 0
+
+        async def send(raw):
+            nonlocal sent
+            if not sent:
+                first_send.set()
+                await unblock.wait()
+            sent += 1
+            message = envelope.parse_envelope(raw)
+            if message.type == EnvelopeType.PONG:
+                controls.append(('relay pong', sent))
+                return
+            peer = peers[message.conn_id]
+            for event in peer.receive(message.payload, T0):
+                if isinstance(event, DataReceived):
+                    data_order.append(message.conn_id)
+                    received[message.conn_id] += event.data
+                elif isinstance(event, PongReceived):
+                    controls.append(('session pong', sent))
+                elif isinstance(event, ResponseReceived) and event.status == 204:
+                    self.assertEqual((message.conn_id, event.stream_id, event.end_stream),
+                                     (first_conn, fast_stream, True))
+                    controls.append(('fast response', sent))
+            if peer.has_pending_frames():
+                controls.append(('session ping', sent))
+                pump(relay, message.conn_id, peer)
+            if all(len(payload) == len(body) for payload in received.values()):
+                completed.set()
+
+        writer = asyncio.create_task(link._writer(mock.Mock(send=send), outbox))
+        try:
+            await asyncio.wait_for(first_send.wait(), 3)
+            link.flush()
+            self.assertEqual(outbox.qsize(), initial - 1)
+            connector.receive(envelope.encode_ping(EnvelopeType.PING, b'12345678'), T0)
+            peers[first_conn].ping()
+            pump(relay, first_conn, peers[first_conn])
+            connector._conns[first_conn].session.ping()
+            connector.respond(first_conn, fast_stream, 204, end_stream=True)
+            link.flush()
+            self.assertEqual(outbox.qsize(), initial - 1 + 4)
+            unblock.set()
+            await asyncio.wait_for(completed.wait(), 3)
+        finally:
+            writer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await writer
+
+        self.assertEqual(controls, [(kind, initial + index) for index, kind in enumerate(
+            ('relay pong', 'session pong', 'session ping', 'fast response'), start=1,
+        )])
+        self.assertEqual(data_order[:12], [conn_id for conn_id in peers for _ in range(4)])
+        self.assertEqual(received, {conn_id: body for conn_id in peers})
+        self.assertGreater(len(flush_depths), 3)
+        self.assertLessEqual(max(flush_depths[3:]), 8)
+        self.assertFalse(connector.has_pending_data())
+        self.assertTrue(outbox.empty())
+
 
 @requires_deps
 class ConnectorFlowTest(unittest.TestCase):
@@ -1513,11 +1695,20 @@ class ConnectorFlowTest(unittest.TestCase):
             'relay_url': self.h.relay.url,
         }])
         hub = peer_hub.PeerHub(self.h.data_dir, allow_insecure_loopback=True)
+        self.assertTrue(all(worker._sessions_mirror is None for worker in hub._workers.values()))
         self.addCleanup(hub.stop)
-        wait_for(lambda: hub.list_peers()[0]['attentionCount'] == 2)
-        self.assertEqual([entry['path'] for entry in self.h.local.requests], ['/api/summary'])
+        self.assertEqual(hub.list_peers()[0]['state'], 'idle')
+        self.assertIsNone(hub._workers[agent_id]._sessions_mirror)
+        hub.set_viewer_active(True)
+        wait_for(lambda: hub.list_peers()[0]['state'] == 'connected'
+                 and hub._workers[agent_id]._sessions_mirror is not None)
 
         accept = (('accept', 'application/json'),)
+        # Startup now prewarms the sessions mirror rather than the summary.
+        # Seed its independent ETag cache before checking revalidation.
+        st, _, body = hub.proxy_http(agent_id, 'GET', '/api/summary', accept)
+        self.assertEqual((st, self.h.local.last()['status']), (200, 200))
+        self.assertEqual(json.loads(body), self.h.local.summary)
         st, headers, body = hub.proxy_http(agent_id, 'GET', '/api/summary', accept)
         self.assertEqual((st, self.h.local.last()['status']), (200, 304))
         self.assertEqual(json.loads(body), self.h.local.summary)
@@ -1543,7 +1734,8 @@ class ConnectorFlowTest(unittest.TestCase):
         for status in (403, 404):
             self.h.local.summary_status = status
             hub._call_coro(worker._probe_summary_quiet())
-            self.assertEqual([entry['path'] for entry in self.h.local.requests[-2:]], ['/api/summary', '/api/sessions'])
+            self.assertEqual(self.h.local.requests[-2]['path'], '/api/summary')
+            self.assertTrue(self.h.local.requests[-1]['path'].startswith('/api/sessions?include_archived=0'))
 
         self.h.local.summary_status = 200
         hub.proxy_http(agent_id, 'GET', '/api/summary', accept)

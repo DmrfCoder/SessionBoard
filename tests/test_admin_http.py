@@ -569,6 +569,72 @@ class AdminHttpTest(unittest.TestCase):
         self.assertEqual(h_body['overall_status'], 'ok')
         self.assertEqual(h_body['issue_count'], 0)
 
+    def test_admin_health_aiden_gateway_and_concurrency_observability(self):
+        import app_server_bridge
+        from tatai.web.handlers import admin as admin_handlers
+
+        # Silence unrelated host issues so overall_status isolates Aiden gateway behavior.
+        self.fake_adapters['claude']._configured = False
+        self.fake_adapters['claude']._install_status = 'not_installed'
+
+        # 1. Unconfigured Aiden must NOT emit any warn issue, while concurrency stats are present.
+        with patch.object(admin_handlers, '_read_aiden_gateway_status', return_value={
+            'configured': False, 'online': False, 'base_url': '',
+            'available_models': [], 'cooldowns': {}, 'aiden_61_ready': False, 'last_ensure_error': None,
+        }):
+            st, body = self._request('GET', '/api/admin/health?probe=0')
+        self.assertEqual(st, 200)
+        self.assertEqual(body['overall_status'], 'ok')
+        self.assertEqual(body['issue_count'], 0)
+        self.assertFalse(body['aiden_gateway']['configured'])
+        self.assertIn('concurrency', body)
+        self.assertTrue({'codex_bridge', 'codex_exec', 'antigravity', 'global_worker'} <= set(body['concurrency'].keys()))
+
+        # 2. Configured & online with 6.1 ready -> healthy, no warn.
+        with patch.object(admin_handlers, '_read_aiden_gateway_status', return_value={
+            'configured': True, 'online': True, 'base_url': 'http://127.0.0.1:4141/v1',
+            'available_models': ['gpt-6.1-sol', 'gemini-4-neon'], 'cooldowns': {},
+            'aiden_61_ready': True, 'last_ensure_error': None,
+        }):
+            st2, body2 = self._request('GET', '/api/admin/health?probe=0')
+        self.assertEqual(st2, 200)
+        self.assertEqual(body2['overall_status'], 'ok')
+        self.assertFalse(any(i.get('code') == 'aiden_gateway_offline' for i in body2['issues']))
+        self.assertTrue(body2['aiden_gateway']['aiden_61_ready'])
+
+        # 3. Configured & offline -> emits warn issue aiden_gateway_offline and sets overall_status='warn'.
+        with patch.object(admin_handlers, '_read_aiden_gateway_status', return_value={
+            'configured': True, 'online': False, 'base_url': 'http://127.0.0.1:4141/v1',
+            'available_models': [], 'cooldowns': {}, 'aiden_61_ready': False,
+            'last_ensure_error': 'connection refused',
+        }):
+            st3, body3 = self._request('GET', '/api/admin/health?probe=0')
+        self.assertEqual(st3, 200)
+        self.assertEqual(body3['overall_status'], 'warn')
+        aiden_issues = [i for i in body3['issues'] if i.get('code') == 'aiden_gateway_offline']
+        self.assertEqual(len(aiden_issues), 1)
+        self.assertEqual(aiden_issues[0]['severity'], 'warn')
+        self.assertEqual(aiden_issues[0]['source'], 'aiden_gateway')
+        self.assertIn('官方模型', aiden_issues[0]['message'])
+        self.assertIn('connection refused', aiden_issues[0]['message'])
+
+        # 4. Configured & online=True but not aiden_61_ready and no available_models -> also warns.
+        with patch.object(admin_handlers, '_read_aiden_gateway_status', return_value={
+            'configured': True, 'online': True, 'base_url': 'http://127.0.0.1:4141/v1',
+            'available_models': [], 'cooldowns': {}, 'aiden_61_ready': False, 'last_ensure_error': None,
+        }):
+            st4, body4 = self._request('GET', '/api/admin/health?probe=0')
+        self.assertEqual(st4, 200)
+        self.assertEqual(body4['overall_status'], 'warn')
+        self.assertTrue(any(i.get('code') == 'aiden_gateway_offline' for i in body4['issues']))
+
+        # 5. Exception in app_server_bridge.aiden_gateway_runtime_status never causes HTTP 500.
+        with patch.object(app_server_bridge, 'aiden_gateway_runtime_status', side_effect=RuntimeError('boom')):
+            st5, body5 = self._request('GET', '/api/admin/health?probe=0')
+        self.assertEqual(st5, 200)
+        self.assertEqual(body5['overall_status'], 'ok')
+        self.assertFalse(body5['aiden_gateway']['configured'])
+
 
 if __name__ == '__main__':
     unittest.main()

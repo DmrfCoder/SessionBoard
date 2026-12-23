@@ -286,6 +286,24 @@ class ProbeRunnerTests(unittest.TestCase):
         result = probe_wait.run_probe_wait('printf ready', cwd='', command_runner=runner)
         self.assertEqual((result['status'], result['ticks'], result['observed_change']), ('matched', 2, False))
 
+    def test_stop_process_group_ignores_eperm_and_only_signals_a_live_leader(self):
+        for first_poll in (0, None):
+            with self.subTest(first_poll=first_poll):
+                process = Mock(pid=43210)
+                process.poll.side_effect = [first_poll, -signal.SIGTERM]
+                denied = PermissionError(1, 'Operation not permitted')
+                with patch.object(probe_wait.os, 'killpg', side_effect=denied) as kill_group, \
+                        patch.object(probe_wait.os, 'kill') as kill_pid:
+                    probe_wait._stop_process_group(process)
+                self.assertEqual(kill_group.call_args_list,
+                                 [call(process.pid, signal.SIGTERM), call(process.pid, signal.SIGKILL)])
+                self.assertEqual(process.wait.call_args_list,
+                                 [call(timeout=probe_wait._TERMINATE_GRACE_SECS), call()])
+                if first_poll is None:
+                    kill_pid.assert_called_once_with(process.pid, signal.SIGTERM)
+                else:
+                    kill_pid.assert_not_called()
+
     def test_cancellation_during_interval_and_during_command(self):
         for method, status in (('stop', 'stopped'), ('callback', 'interrupted'), ('wake', 'interrupted')):
             with self.subTest(method=method):

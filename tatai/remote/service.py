@@ -36,7 +36,7 @@ import time
 from . import envelope, routes
 from .constants import CONFIRMATION_TIMEOUT_SECONDS, ErrorCode, ERROR_NAMES, MAX_CONFIRMATION_TIMEOUT_SECONDS
 from .errors import CryptoUnavailable
-from .forward import ForwardTimeouts, LocalForwarder
+from .forward import ForwardTimeouts, LocalForwarder, device_tag
 from .link import LinkStatus, ReconnectPolicy, RelayEndpoint, RelayLink, WEBSOCKETS_MISSING, websockets_available
 from .storage import StorageError
 from .wire import b64url_decode, b64url_encode, encode_name
@@ -315,18 +315,25 @@ class RelayService:
                     self._slug_error = '专属后缀注册失败，请检查格式后重试'
                 self._notify('slug_registered', {'slug': event.slug, 'status': self._slug_status, 'error': self._slug_error})
             elif isinstance(event, LinkFailed):
-                self._notify('relay_offline', {'code': ERROR_NAMES.get(event.code, event.code)})
+                reason = ERROR_NAMES.get(event.code, event.code)
+                LOG.warning('relay link failed: code=%d reason=%s', event.code, reason)
+                self._notify('relay_offline', {'code': reason})
             elif isinstance(event, SessionOpened):
+                LOG.info('relay session opened: conn=%d device=%s', event.conn_id, device_tag(event.device_id))
                 self._sessions[event.conn_id] = event.device_id
                 self._registry.touch(event.device_id)
                 self._notify('device_online', {'device_id': b64url_encode(event.device_id)})
             elif isinstance(event, ShareSessionOpened):
+                LOG.info('relay share session opened: conn=%d device=%s', event.conn_id, device_tag(None, event.share_scope))
                 self._share_sessions[event.conn_id] = event.share_scope.share_id_str
                 self._notify('share_guest_online', {'share_id': event.share_scope.share_id_str})
             elif isinstance(event, ConnectionEnded):
                 forwarder.on_connection_ended(event.conn_id)
                 device_id = self._sessions.pop(event.conn_id, None)
                 share_id_str = self._share_sessions.pop(event.conn_id, None)
+                tag = 'share:' + share_id_str[:8] if share_id_str else device_tag(device_id or event.device_id)
+                LOG.info('relay session ended: conn=%d device=%s code=%d reason=%s by_peer=%s',
+                         event.conn_id, tag, event.code, ERROR_NAMES.get(event.code, event.code), event.by_peer)
                 if event.code == ErrorCode.QUOTA_EXCEEDED:
                     self.status_object.update(quota_exceeded_at=self._clock())
                 if device_id is not None:

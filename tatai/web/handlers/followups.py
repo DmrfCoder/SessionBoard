@@ -1,5 +1,6 @@
 """HTTP handlers for board follow-ups across hosts: send, queue, cancel, interrupt, questions,
 approvals and the confirmation gate."""
+from contextlib import contextmanager
 import json
 import logging
 from pathlib import Path
@@ -23,9 +24,10 @@ import followup_outbox
 import session_hosts
 
 from tatai import paths
-from tatai.core import hook_bridge, teams
+from tatai.core import goal_ledger, hook_bridge, teams, worktree_integrator
 from tatai.core.dispatch import (
-    dispatch_antigravity_sidecar_followup, dispatch_ready_cli_followups, launch_cli_followup_spec,
+    _automatic_followup, dispatch_antigravity_sidecar_followup, dispatch_ready_cli_followups,
+    launch_cli_followup_spec,
     register_followup_intent, resolve_session_confirmation,
 )
 from tatai.core.followup_state import (
@@ -39,6 +41,7 @@ from tatai.core.followup_state import (
     update_queued_cli_followup,
 )
 from tatai.core.mid_turn import session_followup_wait_reason, session_supports_mid_turn_followup
+from tatai.core.observed import persist_observed
 from tatai.core.outbox import build_session_outbox
 from tatai.core.permissions import board_approvals
 from tatai.core.prompts import (
@@ -64,8 +67,8 @@ from tatai.hosts.claude.state import claude_stops, claude_waits, restore_claude_
 from tatai.hosts.origins import resolve_session_origin
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.handlers.worktree import (
-    antigravity_worktree_prompt, apply_conflict_activity_guard, bound_worktree, conflict_records,
-    restore_cleaned_worktree_cwd, worktree_gc_admission, worktree_store,
+    antigravity_worktree_prompt, apply_conflict_activity_guard, arm_worktree_auto_merge, bound_worktree, conflict_records,
+    is_background_turn_trigger, restore_cleaned_worktree_cwd, worktree_gc_admission, worktree_store,
 )
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS, MAX_QUESTION_CHARS, MAX_WORKFLOW_PROMPT_CHARS
 
@@ -83,9 +86,8 @@ _GUEST_READONLY_GUIDANCE = (
 )
 
 
-def _watch_context(board, sid, session_ids, *, prompt, image_paths, is_team):
+def _watch_context(session_ids):
     from tatai.core import schedule_store
-    from tatai.core.team_orchestrator import is_post_stop_readonly_followup
 
     details = {}
     for session_id in session_ids:
@@ -107,17 +109,14 @@ def _watch_context(board, sid, session_ids, *, prompt, image_paths, is_team):
                     detail[key] = meta[key]
     if not details:
         return ''
-    if is_post_stop_readonly_followup(board, sid, prompt, image_paths=image_paths, is_team=is_team):
-        guidance = '本轮为停后只读查询。仅根据台账回答，不运行探针、不修改守望。'
-    else:
-        guidance = (
-            '由主模型根据本轮意图决定守望去留。与外部作业无关或仅查看进度时，不要修改守望。'
-            '若要提前执行守望的后续动作、提前收尾或取消、替换对应外部作业，'
-            '须先用 tower-schedule delete <job_id> 注销对应守望。'
-            '仅中途干预且后续仍需继续等待时，可先用 tower-schedule pause <job_id> 暂停。'
-            '守望已暂停且确认需要续等时，可用 tower-schedule resume <job_id> 恢复。'
-            '多 Agent 由主控在执行第一步统筹落实并核对回执。'
-        )
+    guidance = (
+        '由主模型根据本轮意图决定守望去留。与外部作业无关或仅查看进度时，不要修改守望。'
+        '若要提前执行守望的后续动作、提前收尾或取消、替换对应外部作业，'
+        '须先用 tower-schedule delete <job_id> 注销对应守望。'
+        '仅中途干预且后续仍需继续等待时，可先用 tower-schedule pause <job_id> 暂停。'
+        '守望已暂停且确认需要续等时，可用 tower-schedule resume <job_id> 恢复。'
+        '多 Agent 由主控在执行第一步统筹落实并核对回执。'
+    )
     return (
         '\n\n<tower-async-watch-status>\n'
         '以下是关联守望的台账快照。此追问未暂停活跃守望。' + guidance +
@@ -127,9 +126,9 @@ def _watch_context(board, sid, session_ids, *, prompt, image_paths, is_team):
     )
 
 
-def _manual_watch_context(board, sid, request_sid=None, *, prompt=None, image_paths=None, is_team=False):
+def _manual_watch_context(board, sid, request_sid=None):
     session_ids = dict.fromkeys(value for value in (sid, request_sid) if value)
-    return _watch_context(board, sid, session_ids, prompt=prompt, image_paths=image_paths, is_team=is_team)
+    return _watch_context(session_ids)
 
 
 def _is_manual_queued_followup(spec):
@@ -137,6 +136,37 @@ def _is_manual_queued_followup(spec):
     return not (
         spec.get('guest_name') or spec.get('guest_tool_policy') or spec.get('workflow') or spec.get('workflow_read_only')
         or spec.get('stage') or str(spec.get('request_id') or '').startswith('workflow_')
+    )
+
+
+def _should_record_board_goal(board, sid, request_id, workflow, payload, *, request_sid=None):
+    candidates = tuple(dict.fromkeys(value for value in (sid, request_sid) if value))
+    if workflow is not None or payload.get('internal_team_step'):
+        return False
+    if not isinstance(payload.get('input_kind'), str):
+        payload = dict(payload, input_kind=None)
+    if _automatic_followup(payload):
+        return False
+    with board.lock:
+        task = board.sessions.get(sid) or {}
+        if task.get('is_team_worker') or task.get('team_root_session_id'):
+            return False
+    return not (
+        any(teams.is_team_session(value) or teams.root_for_worker_session(value) for value in candidates)
+        or hook_bridge._is_worktree_deploy_session(board, candidates)
+        or is_background_turn_trigger(request_id=request_id, session_id=sid)
+    )
+
+
+def _record_board_goal(sid, text, request_id, messages, cwd):
+    if not text:
+        return
+    excerpt = next((msg['text'][-2000:] for msg in reversed(messages)
+                    if msg.get('role') == 'assistant' and isinstance(msg.get('text'), str)
+                    and msg['text'].strip()), '')
+    goal_ledger.record_user_message(
+        sid, text, request_id=request_id, source='board', assistant_context=excerpt,
+        trigger_distill=True, cwd=cwd,
     )
 
 
@@ -154,11 +184,7 @@ def refresh_followup_watch_context(board, sid, spec, *, request_sid=None, is_tea
     if not _is_manual_queued_followup(spec):
         return spec
     request_sid = request_sid or spec.get('request_sid')
-    session_ids = dict.fromkeys(value for value in (sid, request_sid) if value)
-    context = _watch_context(
-        board, sid, session_ids, prompt=spec.get('intent_text') or spec.get('clean_prompt'),
-        image_paths=spec.get('image_paths') or spec.get('image_ids'), is_team=is_team,
-    )
+    context = _manual_watch_context(board, sid, request_sid)
     updated = dict(spec, paused_watch_prompt=context)
     # The sidecar envelope is already part of prompt. Replace only its embedded watch block.
     for key in ('prompt', 'raw_prompt'):
@@ -341,9 +367,32 @@ class FollowupHandlers:
             })
         return items
 
+    def _integrator_followup_target(self, requested_sid):
+        from tatai.web.routes import _integrator_row_for_questions, _question_sids_for_session
+
+        integrator = _integrator_row_for_questions(self, requested_sid)
+        if not integrator:
+            return False, None
+        active_sid = worktree_integrator.active_run_session_id(integrator)
+        if not active_sid:
+            return True, None
+        candidates = [active_sid, *_question_sids_for_session(active_sid)]
+        with self.server.lock:
+            observed = [sid for sid in dict.fromkeys(candidates) if sid in self.server.sessions or sid in self.server.followups]
+            approval_sid = next((sid for sid in observed
+                                 if (self.server.followups.get(sid) or {}).get('status') == 'needs_approval'), None)
+            return True, approval_sid or (observed[0] if observed else None)
+
     def _session_followup_payload(self, sid, *, messages=None):
         """Return `(public_followup, outbox_items, known)` for `sid` without redundant transcript reads."""
         requested_sid = sid
+        with self.server.lock:
+            known = requested_sid in self.server.sessions
+        if not known:
+            is_integrator, child = self._integrator_followup_target(requested_sid)
+            with self.server.lock:
+                state = self.server.followups.get(child) if child else None
+                return _public_followup_state(state), [], is_integrator
         sid = teams.resolve_single_model_target(sid) or sid
         with self.server.lock:
             if requested_sid not in self.server.sessions:
@@ -384,7 +433,34 @@ class FollowupHandlers:
         )
         return public, outbox, True
 
+    def _notify_todo_user(self, session_id, *, abandoned=False):
+        notify = getattr(self.server, 'notify_todo_sink', None)
+        if callable(notify):
+            reason = 'user_abandoned' if abandoned else 'user_replied'
+            notify(f'notify_{reason}', session_id, reason=reason)
+
+    @contextmanager
+    def _notify_todo_on_reply(self, session_id, *, followup=False):
+        """Observe the acceptance response shared by the different host handlers."""
+        send = self.send_json
+
+        def send_reply(status, body):
+            if (200 <= status < 300 and isinstance(body, dict) and body.get('ok') is True
+                    and not body.get('duplicate') and (not followup or body.get('client_request_id'))):
+                self._notify_todo_user(session_id)
+            return send(status, body)
+
+        self.send_json = send_reply
+        try:
+            yield
+        finally:
+            self.send_json = send
+
     def handle_question_answer(self, session_id):
+        with self._notify_todo_on_reply(session_id):
+            return self._handle_question_answer(session_id)
+
+    def _handle_question_answer(self, session_id):
         session_id = teams.question_session_id(session_id)
         provider = session_hosts.owner(session_id)['provider']
         if provider == 'claude':
@@ -472,7 +548,7 @@ class FollowupHandlers:
             self.send_json(409, {'error': str(exc)[:400]})
 
     def handle_interrupt(self, session_id):
-        from tatai.core import team_orchestrator
+        from tatai.core import cli_restart_resume, team_orchestrator
         from tatai.web.handlers.worktree import active_deploy_child, deploy_callback_stop_notice, deployment_turn_active
 
         original_sid = session_id
@@ -482,6 +558,7 @@ class FollowupHandlers:
         def stop_response(body):
             if not body.get('ok') or body.get('canceled'):
                 return body
+            self._notify_todo_user(original_sid, abandoned=True)
             for sid in dict.fromkeys((original_sid, session_id)):
                 if notice := deploy_callback_stop_notice(self.server, sid):
                     return {**body, 'notice': ' '.join(filter(None, (body.get('notice'), notice)))}
@@ -511,6 +588,8 @@ class FollowupHandlers:
                 self.server, session_id, force=payload.get('force') is True,
                 manual=valid_payload and self._guest_followup_context(session_id) is None,
             )
+            if res.get('ok') and not res.get('canceled'):
+                self._notify_todo_user(original_sid, abandoned=True)
             self.send_json(200, res)
             return
         request_sid = session_id
@@ -561,6 +640,7 @@ class FollowupHandlers:
                                 updated_at=now, completed_at=now)
             self.server.save_observed_sessions()
             self.server.bump_event_seq()
+            self._notify_todo_user(original_sid, abandoned=True)
             self.send_json(200, {'ok': True, 'status': 'completed', 'notice': '已将看板上的 TRAE 会话状态重置为已结束（如 TRAE 客户端内仍在运行，请在 TRAE 中同步停止）'})
             return
         try:
@@ -588,11 +668,24 @@ class FollowupHandlers:
         if payload.get('cancel') is True:
             self.send_json(409, {'error': '当前没有可取消的停止请求'})
             return
+        with self.server.lock:
+            pending = cli_restart_resume.has_pending_cli_restart_resume(self.server, session_id)
+            if pending and isinstance(expected, str) and expected and turn_id and expected != turn_id:
+                self.send_json(409, {'error': '任务轮次已变化，请刷新看板后重试'})
+                return
+            stopped_resume = pending and cli_restart_resume.stop_pending_cli_restart_resume(self.server, session_id)
+        if stopped_resume:
+            persist_observed(self.server)
+            self.server.bump_event_seq()
+            pause_watches()
+            self.send_json(200, stop_response({'ok': True, 'status': 'stopped', 'notice': '已取消本轮重启续跑。'}))
+            return
         if _is_app_bridge(bridge):
             if isinstance(expected, str) and expected and turn_id and expected not in {turn_id, bridge.active_turn_id}:
                 self.send_json(409, {'error': '任务轮次已变化，请刷新看板后重试'})
                 return
             if bridge.interrupt():
+                cli_restart_resume.clear_inflight_cli_turn(self.server, session_id, request_id=stop_req_id)
                 pause_watches()
                 if stop_req_id:
                     followup_outbox.sync_from_followup(session_id, stop_req_id, status='failed', stopped=True)
@@ -778,7 +871,12 @@ class FollowupHandlers:
         send_prompt = req_prompt
         if snapshot.get('transport') == 'app_sidecar':
             record = bound_worktree(self.server, session_id)
-            send_prompt = antigravity_queue.delivery_text(antigravity_worktree_prompt(req_prompt, record), req_id)
+            readonly = (snapshot.get('guest_tool_policy') in {'readonly', 'owner_approval'}
+                        or snapshot.get('workflow_read_only') or task.get('is_team_worker')
+                        or teams.root_for_worker_session(session_id))
+            send_prompt = antigravity_queue.delivery_text(antigravity_worktree_prompt(
+                req_prompt, record, board=self.server, allow_auto_deploy=not (restating or readonly),
+            ), req_id)
 
         with self.server.lock:
             if (getattr(self.server, '_mid_turn_followups', {}).get(session_id) == req_id
@@ -1136,6 +1234,9 @@ class FollowupHandlers:
             return
         if messages is None:
             messages = read_transcript(self.server, session_id)['messages']
+        record_goal = _should_record_board_goal(
+            self.server, session_id, request_id, workflow, payload, request_sid=request_session_id,
+        )
         baseline_count = len(messages)
         baseline_matches = followup_outbox.count_matches(messages, prompt, image_ids, request_id)
         workflow_policy = {'workflow_read_only': True} if workflow and workflow['read_only'] else {}
@@ -1210,6 +1311,8 @@ class FollowupHandlers:
                                 live_task['answered_desktop_question_step'] = step_index
                                 live_task.pop('desktop_awaiting_question', None)
                     if resolved_q:
+                        if record_goal:
+                            _record_board_goal(session_id, intent_text, request_id, messages, task_snap.get('cwd'))
                         if live_task is not None:
                             now_q = time.time()
                             live_task.update(needs_input=False, last_activity_at=now_q, updated_at=now_q)
@@ -1256,9 +1359,7 @@ class FollowupHandlers:
                 self.send_json(409, {'error': '请先确认或取消上一次需求'})
                 return
             if workflow is None and not guest_ctx and not paused_watch_prompt:
-                paused_watch_prompt = _manual_watch_context(
-                    self.server, session_id, request_session_id, prompt=intent_text, image_paths=image_paths,
-                )
+                paused_watch_prompt = _manual_watch_context(self.server, session_id, request_session_id)
                 question += paused_watch_prompt
             stage = None
             request_prompt = question
@@ -1290,10 +1391,16 @@ class FollowupHandlers:
                     or (previous and previous.get('status') == 'waiting_session')
                 )
             )
+            if record_goal:
+                _record_board_goal(session_id, intent_text, request_id, messages, task.get('cwd'))
             if use_app_sidecar:
                 record = bound_worktree(self.server, session_id)
+                internal = bool(stage == 'restating' or guest_extra.get('workflow_read_only')
+                                or guest_extra.get('guest_tool_policy') in {'readonly', 'owner_approval'}
+                                or task.get('is_team_worker') or teams.root_for_worker_session(session_id))
                 sidecar_envelope = antigravity_queue.delivery_text(
-                    antigravity_worktree_prompt(request_prompt, record), request_id,
+                    antigravity_worktree_prompt(request_prompt, record, board=self.server,
+                                               allow_auto_deploy=not internal), request_id,
                 )
                 spec = {
                     'provider': 'antigravity',
@@ -1460,6 +1567,9 @@ class FollowupHandlers:
             )
         if launch_now:
             if use_app_sidecar:
+                if record:
+                    arm_worktree_auto_merge(self.server, session_id, record=record, prompt=intent_text,
+                                            internal=internal, request_id=request_id)
                 register_followup_intent(self.server, session_id, spec, sidecar_envelope)
                 if direct_app:
                     start_direct_antigravity_send(
@@ -1505,7 +1615,10 @@ class FollowupHandlers:
 
     def handle_followup(self, session_id, *, workflow=None):
         with worktree_gc_admission(self.server, session_id):
-            return self._handle_followup(session_id, workflow=workflow)
+            if workflow is not None:
+                return self._handle_followup(session_id, workflow=workflow)
+            with self._notify_todo_on_reply(session_id, followup=True):
+                return self._handle_followup(session_id)
 
     def _handle_followup(self, session_id, *, workflow=None):
         from tatai.core import team_orchestrator
@@ -1618,10 +1731,7 @@ class FollowupHandlers:
                             return
                         paused_watch_prompt = ''
                         if not guest_ctx and (prompt or image_paths):
-                            paused_watch_prompt = _manual_watch_context(
-                                self.server, session_id, prompt=None if resume_cp else intent_text,
-                                image_paths=image_paths, is_team=True,
-                            )
+                            paused_watch_prompt = _manual_watch_context(self.server, session_id)
                             effective_prompt += paused_watch_prompt
                         if not queued:
                             try:
@@ -1883,6 +1993,9 @@ class FollowupHandlers:
             messages = read_transcript(self.server, session_id)['messages']
             if provider == 'trae':
                 messages = [present_trae_reference_message(msg) for msg in messages]
+        record_goal = _should_record_board_goal(
+            self.server, session_id, request_id, workflow, payload, request_sid=request_session_id,
+        )
         baseline_count = len(messages)
         baseline_matches = followup_outbox.count_matches(messages, prompt, image_ids, request_id)
         workflow_policy = {'workflow_read_only': True} if workflow and workflow['read_only'] else {}
@@ -1919,14 +2032,14 @@ class FollowupHandlers:
                     self.send_json(409, {'error': '任务状态已变化，请稍后重试'})
                     return
                 if workflow is None and not guest_ctx:
-                    request_question += _manual_watch_context(
-                        self.server, session_id, request_session_id, prompt=intent_text, image_paths=image_paths,
-                    )
+                    request_question += _manual_watch_context(self.server, session_id, request_session_id)
                 if confirmation_stage == 'restating':
                     request_prompt = make_confirmation_prompt(request_question)
                     begin_board_request(session_id, request_question)
                 else:
                     request_prompt = request_question
+                if record_goal:
+                    _record_board_goal(session_id, intent_text, request_id, messages, task.get('cwd'))
                 from trae_native_bridge import TraeNativeBridge
                 now = time.time()
                 bridge = TraeNativeBridge(session_id, request_prompt, self.server.update_followup, self.server.rollout_paths.get(session_id), paths.DATA_DIR / 'companion.log', model=model, effort=effort, request_id=request_id)
@@ -2037,6 +2150,8 @@ class FollowupHandlers:
                     except Exception:
                         pass
                     with self.server.lock:
+                        if record_goal:
+                            _record_board_goal(session_id, intent_text, request_id, messages, task.get('cwd'))
                         self.server.record_followup_request(session_id, request_id)
                         _clear_settled_followup(self.server, session_id)
                     svc = getattr(self.server, '_feishu_service', None)
@@ -2075,7 +2190,7 @@ class FollowupHandlers:
                 return
             if workflow is None and not guest_ctx:
                 paused_watch_prompt = paused_watch_prompt or _manual_watch_context(
-                    self.server, session_id, request_session_id, prompt=intent_text, image_paths=image_paths,
+                    self.server, session_id, request_session_id,
                 )
                 request_question += paused_watch_prompt
             if confirmation:
@@ -2109,6 +2224,8 @@ class FollowupHandlers:
                 **guest_extra,
                 **_workflow_dispatch_fields(workflow),
             }
+            if record_goal:
+                _record_board_goal(session_id, intent_text, request_id, messages, task.get('cwd'))
             saved_image_paths = [str(p) for p in image_paths]
             active_in_flight = bool(previous and previous.get('status') in {'starting', 'running', 'waiting_relay'})
             should_queue = bool(
@@ -2198,6 +2315,7 @@ class FollowupHandlers:
         })
 
     def handle_confirmation_resolve(self, session_id):
+        original_sid = session_id
         session_id = teams.resolve_single_model_target(session_id) or session_id
         try:
             payload = self.read_browser_json(1024)
@@ -2217,13 +2335,19 @@ class FollowupHandlers:
             launch_cli_followup=launch_cli_followup_spec,
             dispatch_sidecar=dispatch_antigravity_sidecar_followup,
         )
+        if status_code in (200, 202) and body.get('ok') is True:
+            self._notify_todo_user(original_sid, abandoned=decision == 'cancel')
         svc = getattr(self.server, '_feishu_service', None)
         if svc is not None and status_code in (200, 202):
             svc.trigger_scan()
         self.send_json(status_code, body)
 
     def handle_approval(self, session_id):
-        session_id = teams.resolve_single_model_target(session_id) or session_id
+        is_integrator, child = self._integrator_followup_target(session_id)
+        if is_integrator and not child:
+            self.send_json(409, {'error': '当前没有待处理的批准请求'})
+            return
+        session_id = child or teams.resolve_single_model_target(session_id) or session_id
         provider = session_hosts.owner(session_id)['provider']
         if provider == 'claude':
             self.handle_claude_approval(session_id)

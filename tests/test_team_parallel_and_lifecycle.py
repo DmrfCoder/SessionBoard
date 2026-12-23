@@ -4,9 +4,10 @@
    convergence guard ordering, and multi-worker `interrupt_team_session`.
 3. Layered `session_policy` (`auto` / `reuse` / `fresh`), `fresh="true"` delegate attribute,
    and `reuse_within_turn` cross-turn high-context rotation.
-4. Human-precondition acceptance tiering (`requires_human`), SQLite migration, `final_gate`
-   prompt inclusion, and non-destructive `lead` prompt v4 migration.
+4. Human-precondition acceptance metadata, SQLite migration, and non-destructive
+   `lead` prompt v4 migration.
 """
+from functools import partial
 from contextlib import closing
 import json
 from pathlib import Path
@@ -26,7 +27,7 @@ import followup_outbox
 import session_hosts
 from tatai import paths
 from tatai.core import board as core_board
-from tatai.core import final_gate, team_orchestrator, teams
+from tatai.core import final_gate, goal_ledger, team_orchestrator, teams
 from tatai.web import handler as web_handler
 
 
@@ -676,8 +677,13 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         self.data.mkdir(parents=True)
         self.workspace.mkdir(parents=True)
         self.patches = [
+            # Exercise the real catch-up and gate using a local response with no new goals.
+            patch.object(goal_ledger, 'catch_up_sync', wraps=partial(
+                goal_ledger.catch_up_sync,
+                distiller=lambda _: {'north_stars': [], 'constraints': [], 'subtasks': []},
+            )),
             patch.object(final_gate, 'evaluate', return_value={
-                'verdict': 'PASS', 'summary': '默认门禁通过', 'hard_issues': [], 'item_updates': [],
+                'verdict': 'PASS', 'summary': '默认门禁通过', 'hard_issues': [], 'advisory_notes': [],
             }),
             patch.object(paths, 'DATA_DIR', self.data),
             patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
@@ -735,6 +741,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         # Simulate Turn 1 already completed earlier so ledger has prior entries.
         teams.append_ledger_entry(sid, 'user', '旧需求')
         teams.append_ledger_entry(sid, 'role_reply', '旧回执', role_id='coder')
+        teams.append_ledger_entry(sid, 'gate', '旧需求已采纳', meta={'gate_verdict': 'ACCEPTED'})
 
         # Turn 2 begins at user_seq, produces pre-restart coder/ops receipts AND a gate rejection (round 1),
         # then Tower crashes mid-turn while running.
@@ -774,7 +781,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
 
         def fake_gate(target, cwd, **kwargs):
             seen_gate_calls.append(kwargs)
-            return {'verdict': 'PASS', 'summary': '核对到重启前回执', 'hard_issues': [], 'item_updates': []}
+            return {'verdict': 'PASS', 'summary': '核对到重启前回执', 'hard_issues': [], 'advisory_notes': []}
 
         def fake_exec(role, full_prompt, instruction):
             if role['id'] == 'lead':
@@ -803,7 +810,8 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
 
         self.assertEqual(len(seen_gate_calls), 1)
         receipts = seen_gate_calls[0]['receipts']
-        self.assertEqual([r['role'] for r in receipts], ['coder', 'ops'])
+        self.assertEqual([(r['role'], r['phase']) for r in receipts],
+                         [('coder', 'current_turn'), ('ops', 'current_turn')])
         self.assertIn('全链路回测耗时 18 秒', receipts[1]['reply'])
         # Gate round continued from previous reject round (1 -> 2), not reset to 1!
         gate_entries = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'gate']
@@ -813,7 +821,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
     def test_retry_without_saved_turn_start_seq_scans_latest_user_entry(self):
         sid = '1b000002-0000-4000-8000-000000000002'
         self._init_session(sid)
-        teams.append_ledger_entry(sid, 'role_reply', '更早无关记录', role_id='coder')
+        teams.append_ledger_entry(sid, 'role_reply', '前一轮的执行记录', role_id='coder')
         user_seq = teams.append_ledger_entry(sid, 'user', '执行并验收')
         teams.append_ledger_entry(
             sid, 'role_reply', '重启前的真实测试回执', role_id='ops',
@@ -826,7 +834,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
 
         def fake_gate(target, cwd, **kwargs):
             seen_receipts.extend(kwargs['receipts'])
-            return {'verdict': 'PASS', 'summary': 'ok', 'hard_issues': [], 'item_updates': []}
+            return {'verdict': 'PASS', 'summary': 'ok', 'hard_issues': [], 'advisory_notes': []}
 
         with patch.object(final_gate, 'evaluate', side_effect=fake_gate):
             team_orchestrator.start_team_turn(
@@ -838,7 +846,9 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             )
             self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
 
-        self.assertEqual([r['role'] for r in seen_receipts], ['ops'])
+        self.assertEqual([(r['role'], r['phase']) for r in seen_receipts],
+                         [('coder', 'prior_turn'), ('ops', 'current_turn')])
+        self.assertEqual(seen_receipts[1]['reply'], '重启前的真实测试回执')
         self.assertEqual(teams.get_team_session(sid)['state']['turn_start_seq'], user_seq)
 
     # ----- 2. Parallel fan-out, active_roles, partial pause, serial write & interrupt -----
@@ -1283,11 +1293,12 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             self.assertIn('coder 回复 #1', seen_prompts['reviewer'][1])
 
             # P3 & P4: Idle cold cache below hard ceiling AND routine fresh="true" on healthy worker both reuse;
-            # hitting hard context ceiling (>= 260k fallback) rotates coder!
+            # Exceeding the measured context threshold rotates the coder.
             coder_wsid_1 = worker_sessions_used['coder'][0]
             stale_ts = time.time() - 660.0
             self.board.sessions[coder_wsid_1].update(
                 context_tokens=270_000,
+                context_limit=300_000,
                 last_activity_at=stale_ts,
                 updated_at=stale_ts,
             )
@@ -1349,12 +1360,14 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
 
     # ----- 4. Human-precondition acceptance tiering & Lead prompt v4 migration -----
 
-    def test_requires_human_migration_parsing_detection_api_and_final_gate(self):
+    def test_requires_human_migrates_and_survives_goal_api(self):
         sid = '1b000008-0000-4000-8000-000000000008'
-        # 1) Legacy DB without `requires_human` column: read-only returns False, write migrates via ALTER TABLE
+        # Legacy goals without human prerequisite metadata migrate with a false default.
         with closing(sqlite3.connect(self.data / 'teams.sqlite3')) as conn, conn:
-            old_schema = teams._SCHEMA.replace('    requires_human INTEGER NOT NULL DEFAULT 0,\n', '')
-            conn.executescript(old_schema)
+            conn.execute('''CREATE TABLE team_acceptance_items(
+                id INTEGER PRIMARY KEY, root_session_id TEXT, item_key TEXT, text TEXT,
+                source TEXT, required INTEGER, status TEXT, evidence TEXT, updated_by TEXT,
+                created_at REAL, updated_at REAL)''')
             conn.execute(
                 'INSERT INTO team_acceptance_items '
                 '(root_session_id, item_key, text, source, required, status, evidence, updated_by, created_at, updated_at) '
@@ -1365,55 +1378,38 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         self.assertEqual(len(legacy_items), 1)
         self.assertFalse(legacy_items[0]['requires_human'])
 
-        # 2) Directive parsing & conservative detection
-        self.assertFalse(teams._detect_requires_human('真机回测必须小于30秒'))
-        self.assertFalse(teams._detect_requires_human('必须覆盖全部三个全链路场景'))
-        self.assertTrue(teams._detect_requires_human('需先解锁物理手机屏幕后再实机验证'))
-        self.assertTrue(teams._detect_requires_human('需要人工扫码登录账号'))
+        from tatai.web.handlers import goals
 
-        raw = '<tower-acceptance kind="human"><item>请用户解锁实体手机</item></tower-acceptance>'
-        # Backward compatible str equality + meta propagation
-        self.assertEqual(teams.parse_acceptance_directives(raw), ['请用户解锁实体手机'])
-        self.assertEqual(
-            teams.parse_acceptance_directives(raw, include_meta=True),
-            [{'text': '请用户解锁实体手机', 'requires_human': True}],
-        )
-        teams.upsert_acceptance_items(sid, teams.parse_acceptance_directives(raw), source='lead', updated_by='lead', data_dir=self.data)
-
-        # 3) HTTP acceptance_add supports explicit requires_human and exposes it via public_session_info
         self._init_session(sid)
-        handler = SimpleNamespace(server=self.board, read_browser_json=Mock(), send_json=Mock())
-        handler.read_browser_json.return_value = {
-            'action': 'acceptance_add', 'text': '自定义人工前置步骤', 'requires_human': True,
-        }
-        web_handler.Handler.handle_session_team_action(handler, sid)
+        handler = SimpleNamespace(
+            server=self.board, current_principal=lambda: SimpleNamespace(kind='owner'),
+            read_browser_json=Mock(return_value={
+                'action': 'add', 'kind': 'north_star', 'text': '自定义人工前置步骤', 'requires_human': True,
+            }), send_json=Mock(),
+        )
+        goals.post_session_goals(handler, '', Mock(group=Mock(return_value=sid)))
         code, resp = handler.send_json.call_args.args
         self.assertEqual(code, 200, resp)
-        items_by_text = {it['text']: it for it in resp['team']['acceptance_items']}
+        items_by_text = {it['text']: it for it in resp['goal_ledger']['items']}
         self.assertFalse(items_by_text['必须通过自动化单测']['requires_human'])
-        self.assertTrue(items_by_text['请用户解锁实体手机']['requires_human'])
         self.assertTrue(items_by_text['自定义人工前置步骤']['requires_human'])
 
-        # 4) format_acceptance_block tags [需人工前置] and includes early reminder
+        # The shared goal context includes the human prerequisite.
         block = teams.format_acceptance_block(sid, data_dir=self.data)
-        self.assertIn('[需人工前置]', block)
-        self.assertIn('切勿拖到最终结单', block)
+        self.assertIn('[pending · 需人工验收] 自定义人工前置步骤', block)
 
-        # 5) final_gate._build_prompt carries input-vs-output evidence & instructs needs_user_waiver
+        # The review receives the user request and disclosed prerequisite through the reply.
         prompt = final_gate._build_prompt(
-            '测试目标',
-            [{'item_key': 'k1', 'required': True, 'status': 'pending', 'text': '人工确认'}],
-            [],
-            [],
-            '草稿',
+            '测试目标', [], [], [], '自动化通过，自定义人工前置步骤仍需用户验收。',
             turn_user_prompt='本轮测试请求',
         )
-        self.assertIn('needs_user_waiver', prompt)
-        payload = json.loads(prompt.split('\n\n', 1)[1])
-        self.assertEqual(payload['current_turn_user_request'], '本轮测试请求')
-        self.assertEqual(payload['user_goal'], '测试目标')
-        self.assertEqual(payload['model_final_reply'], '草稿')
-        self.assertNotIn('acceptance_items', payload)
+        guidance, raw_payload = prompt.split('\n\n', 1)
+        self.assertIn('已如实解释未达成项', guidance)
+        payload = json.loads(raw_payload)
+        self.assertEqual(set(payload), {'user_request', 'final_reply', 'objective_facts'})
+        self.assertEqual(payload['user_request']['turn_message'], '本轮测试请求')
+        self.assertEqual(payload['user_request']['original_goal'], '测试目标')
+        self.assertIn('自定义人工前置步骤仍需用户验收', payload['final_reply'])
 
     def test_daily_dev_v4_upgrades_only_factory_v3_prompt_and_docs_fresh(self):
         # The legacy factory preset contains the v4 lead prompt and documents fresh="true"
@@ -1465,6 +1461,8 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         self._init_session(sid, cfg)
         budget_at_audit = []
 
+        teams.upsert_acceptance_items(sid, ['耗时必须在30秒以内。'])
+
         def worker(role, full_prompt, instruction):
             if role['id'] == 'ops':
                 if instruction == '补充实测耗时':
@@ -1480,14 +1478,15 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             return ('<tower-delegate to="ops">回测耗时</tower-delegate>', sid)
 
         def audit(target, cwd, **kwargs):
+            self.assertEqual(kwargs['items'], [])
             budget_at_audit.append(teams.public_session_info(sid, data_dir=self.data)['budget_hop_count'])
             return {
                 'verdict': 'REJECT', 'summary': '缺少耗时证据',
                 'hard_issues': [{
-                    'category': 'unmet_criterion', 'item_key': kwargs['items'][0]['item_key'],
+                    'category': 'unmet_criterion', 'item_key': '',
                     'reason': '缺少实测耗时', 'action_required': 'needs_execution',
                 }],
-                'item_updates': [],
+                'advisory_notes': [],
             }
 
         with patch.object(final_gate, 'evaluate', side_effect=audit):
@@ -1530,6 +1529,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         cfg['max_hops'] = 1
         cfg['final_gate']['max_rejections'] = 2
         self._init_session(sid, cfg)
+        teams.upsert_acceptance_items(sid, ['耗时必须在30秒以内。'])
 
         calls = []
         gate_calls = []
@@ -1541,7 +1541,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             if rid == 'ops':
                 return ('已运行部分检查，耗时数据待补齐', f'w-ops-{len(calls)}')
             if rid == 'coder':
-                return ('已补全性能埋点与修复逻辑', f'w-coder-{len(calls)}')
+                return ('已补全性能埋点与修复逻辑，修复后实测24秒', f'w-coder-{len(calls)}')
             # lead
             if '执行反馈' in instruction:
                 lead_feedbacks.append(instruction)
@@ -1558,22 +1558,22 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
 
         def fake_eval(target, cwd, **kwargs):
             gate_calls.append(kwargs)
-            key = kwargs['items'][0]['item_key']
+            self.assertEqual(kwargs['items'], [])
             if len(gate_calls) == 1:
                 return {
                     'verdict': 'REJECT',
                     'summary': '缺少30秒内实测证据',
                     'hard_issues': [{
-                        'category': 'unmet_criterion', 'item_key': key,
+                        'category': 'unmet_criterion', 'item_key': '',
                         'reason': '缺少实测耗时', 'action_required': 'needs_execution',
                     }],
-                    'item_updates': [{'item_key': key, 'status': 'failed', 'evidence': '未提供耗时'}],
+                    'advisory_notes': [],
                 }
             return {
                 'verdict': 'PASS',
                 'summary': '复核通过',
                 'hard_issues': [],
-                'item_updates': [{'item_key': key, 'status': 'passed', 'evidence': '实测24秒'}],
+                'advisory_notes': [],
             }
 
         with patch.object(final_gate, 'evaluate', side_effect=fake_eval):
@@ -1598,7 +1598,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             self.assertEqual([d['role_id'] for d in cp['dynamic_remaining_delegations']], ['coder'])
 
             # The first clean verification in the new phase is productive. The remaining
-            # budget covers the serial coding wave, and both receipts reach the next gate.
+            # budget covers the serial coding wave.
             team_orchestrator.start_team_turn(
                 self.board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
                 worker_executor=worker,
@@ -1613,7 +1613,8 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         self.assertEqual(calls.count('coder'), 1)
         self.assertIn('@ops', lead_feedbacks[-1])
         self.assertIn('@coder', lead_feedbacks[-1])
-        self.assertEqual({r['role'] for r in gate_calls[1]['receipts']}, {'ops', 'coder'})
+        self.assertEqual([r['role'] for r in gate_calls[1]['receipts']], ['ops', 'ops', 'coder'])
+        self.assertEqual(gate_calls[1]['gate_tier'], 'light')
         pub_done = teams.public_session_info(sid, data_dir=self.data)
         self.assertEqual(pub_done['status'], 'idle')
         self.assertEqual((pub_done['hop_count'], pub_done['budget_hop_count']), (3, 2))
@@ -1623,6 +1624,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
         # 2) Parallelizable post-REJECT delegations (ops + qa) execute BOTH in a single resume wave
         sid2 = '1b000011-0000-4000-8000-000000000011'
         self._init_session(sid2, cfg)
+        teams.upsert_acceptance_items(sid2, ['耗时必须在30秒以内。'])
         gate_calls2 = []
         calls2 = []
 
@@ -1643,16 +1645,16 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
 
         def fake_eval2(target, cwd, **kwargs):
             gate_calls2.append(kwargs)
-            key = kwargs['items'][0]['item_key']
+            self.assertEqual(kwargs['items'], [])
             if len(gate_calls2) == 1:
                 return {
                     'verdict': 'REJECT', 'summary': '需要补测',
-                    'hard_issues': [{'category': 'unmet_criterion', 'item_key': key, 'reason': '未复核', 'action_required': 'needs_execution'}],
-                    'item_updates': [{'item_key': key, 'status': 'failed', 'evidence': '缺证据'}],
+                    'hard_issues': [{'category': 'unmet_criterion', 'item_key': '', 'reason': '未复核', 'action_required': 'needs_execution'}],
+                    'advisory_notes': [],
                 }
             return {
                 'verdict': 'PASS', 'summary': '全部通过', 'hard_issues': [],
-                'item_updates': [{'item_key': key, 'status': 'passed', 'evidence': '22秒通过'}],
+                'advisory_notes': [],
             }
 
         with patch.object(final_gate, 'evaluate', side_effect=fake_eval2):
@@ -2422,13 +2424,10 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             sid, 'role_reply', clean_review['text'], role_id='reviewer', meta=clean_review['meta'],
         )
         lead = next(r for r in teams.active_roles(cfg) if r['id'] == 'lead')
-        captured_ctx = {}
-
-        def fake_classify(team_cfg, turn_ctx):
-            captured_ctx.update(turn_ctx)
-            return 'skip'
-
-        with patch.object(final_gate, 'classify_gate_mode', side_effect=fake_classify):
+        with patch.object(final_gate, 'explain_gate_mode', wraps=final_gate.explain_gate_mode) as explain, \
+             patch.object(final_gate, 'evaluate', return_value={
+                 'verdict': 'PASS', 'summary': '审查已核对', 'hard_issues': [], 'advisory_notes': [],
+             }) as evaluate:
             res = team_orchestrator._audit_closing_reply(
                 self.board, sid, cfg, lead,
                 {'clean_reply': '已完成', 'changed_files': [], 'reply_meta': {'host': 'codex'}},
@@ -2437,8 +2436,12 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
                 turn_start_seq=turn_start_seq, initial_workspace={}, round_number=1,
                 stop_event=Event(),
             )
-        self.assertIsNone(res)
-        self.assertTrue(captured_ctx.get('has_independent_review'))
+        self.assertEqual(res['gate_verdict'], 'PASS')
+        self.assertEqual(res['tier_reason'], 'delivery_review')
+        self.assertTrue(explain.call_args.args[1]['has_independent_review'])
+        receipts = evaluate.call_args.kwargs['receipts']
+        self.assertEqual([receipt['role'] for receipt in receipts], ['coder', 'reviewer'])
+        self.assertEqual(receipts[-1]['meta']['verdict'], 'PASS')
 
     def test_parallel_batch_partial_failure_commits_error_and_preserves_siblings(self):
         sid = '1b000021-0000-4000-8000-000000000021'
@@ -2628,7 +2631,7 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
 
         def fake_eval(*args, **kwargs):
             eval_kwargs.update(kwargs)
-            return {'verdict': 'PASS', 'summary': 'ok', 'hard_issues': [], 'item_updates': []}
+            return {'verdict': 'PASS', 'summary': 'ok', 'hard_issues': [], 'advisory_notes': []}
 
         with patch.object(final_gate, 'evaluate', side_effect=fake_eval):
             team_orchestrator._audit_closing_reply(

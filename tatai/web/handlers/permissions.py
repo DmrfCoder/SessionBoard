@@ -180,13 +180,23 @@ class PermissionHandlers:
         decided_by = self._principal_decided_by()
         tickets = store.list(session_id=session_id, state=state_filter)
         if session_id:
-            from tatai.core import teams
-            tinfo = teams.get_team_session(session_id) if teams.is_team_session(session_id) else None
-            if tinfo:
-                workers = {w.get('worker_session_id') for w in tinfo['workers'].values()}
+            from tatai.core import teams, worktree_integrator
+            from tatai.web.routes import _integrator_row_for_questions, _question_sids_for_session
+
+            integrator = _integrator_row_for_questions(self, session_id)
+            if integrator is None:
+                tinfo = teams.get_team_session(session_id) if teams.is_team_session(session_id) else None
+                if tinfo:
+                    workers = {w.get('worker_session_id') for w in tinfo['workers'].values()}
+                else:
+                    workers = {teams.resolve_single_model_target(session_id)}
+            elif active_sid := worktree_integrator.active_run_session_id(integrator):
+                workers = [active_sid, *_question_sids_for_session(active_sid)]
             else:
-                workers = {teams.resolve_single_model_target(session_id)}
-            for wsid in workers - {None, '', session_id}:
+                workers = ()
+            for wsid in dict.fromkeys(workers):
+                if not wsid or wsid == session_id:
+                    continue
                 tickets.extend(dict(wt, session_id=session_id, worker_session_id=wsid)
                                for wt in store.list(session_id=wsid, state=state_filter))
         for ticket in tickets:

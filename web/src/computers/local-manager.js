@@ -6,9 +6,15 @@ import {applyComputerOrder, normalizeOrderList, ordersEqual, readSavedOrder, wri
 
 const ACTIVE_KEY = 'tatai.local.activeComputer';
 const DEFAULT_RELAY = 'https://jofun.net/tower';
+const PEER_EVENT_FIELDS = [
+  'state', 'reason', 'mirrorRev', 'mirrorLive', 'eventToken',
+  'totalCount', 'runningCount', 'unreadCount', 'pendingCount', 'attentionCount',
+];
 
 export function createLocalComputerManager({
   base = '',
+  doc = globalThis.document,
+  win = globalThis,
   directFetch,
   localTransport,
   net,
@@ -18,9 +24,32 @@ export function createLocalComputerManager({
   setIntervalFn = globalThis.setInterval,
   clearIntervalFn = globalThis.clearInterval,
 } = {}) {
+  const viewerId = `v_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 14)}`;
+  const isVisible = () => doc?.visibilityState !== 'hidden';
+  function reportViewer(visible, closing = false) {
+    try {
+      return Promise.resolve(directFetch(boardPath(base, '/api/peers/viewer'), {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({viewer_id: viewerId, visible, ...(closing ? {closing: true} : {})}),
+        keepalive: !visible || closing,
+      })).catch(() => {});
+    } catch { return Promise.resolve(); }
+  }
+  function visibilityChanged() {
+    if (disposed) return;
+    const visible = isVisible();
+    const reported = reportViewer(visible);
+    if (visible && (!eventsLive || remotePeers.some(peer => peer.state !== 'connected' || peer.mirrorLive !== true))) {
+      reported.then(() => { if (!disposed && !peersInFlight) refreshPeers(); });
+    }
+  }
+  function pageHidden(event) {
+    reportViewer(false, !event?.persisted);
+  }
   const peerTransports = new Map();
   const listeners = new Set();
   const switchListeners = new Set();
+  const eventListeners = new Set();
 
   let localComputer = {
     id: 'local',
@@ -42,11 +71,26 @@ export function createLocalComputerManager({
   let defaultRelay = DEFAULT_RELAY;
   let activeId = 'local';
   let pollTimer = 0;
+  let eventSource = null;
+  let eventsLive = false;
+  let peerUpdatesDuringRefresh = null;
   let disposed = false;
+  let started = false;
+  let peersInFlight = false;
   let savedOrder = readSavedOrder(storage);
   const peerPrefsTs = new Map();
   const pendingPeerActions = new Map();
   let peersRevision = 0;
+  let readyResolved = false;
+  let resolveReady;
+  const readyPromise = new Promise((resolve) => {
+    resolveReady = resolve;
+  });
+  const markReady = () => {
+    if (readyResolved) return;
+    readyResolved = true;
+    resolveReady(allComputers());
+  };
 
   const canonicalKey = (comp) => {
     if (!comp) return '';
@@ -200,9 +244,25 @@ export function createLocalComputerManager({
     return entry;
   }
 
+  function shouldSkipRestoreSaved() {
+    try {
+      const loc = globalThis.location;
+      if (!loc) return false;
+      const params = new URLSearchParams(loc.search || '');
+      const peer = params.get('peer');
+      if (typeof peer === 'string' && peer.trim()) return true;
+      const task = params.get('task');
+      if (typeof task === 'string' && task.trim()) return true;
+      if (/\/tasks\/[^/]+$/.test(String(loc.pathname || ''))) return true;
+    } catch {}
+    return false;
+  }
+
   async function refreshPeers({restoreSaved = false} = {}) {
     if (disposed) return allComputers();
     const revision = ++peersRevision;
+    const updates = peerUpdatesDuringRefresh = new Map();
+    peersInFlight = true;
     try {
       const res = await directFetch(boardPath(base, '/api/peers'), {cache: 'no-store'});
       if (!res?.ok || typeof res.json !== 'function') return allComputers();
@@ -212,7 +272,7 @@ export function createLocalComputerManager({
         localComputer = {...localComputer, ...data.local, id: 'local', kind: 'local', state: 'connected'};
       }
       if (Array.isArray(data?.peers)) {
-        remotePeers = data.peers.map((p) => ({...p, kind: 'remote'}));
+        remotePeers = data.peers.map((p) => ({...p, ...updates.get(p.id), kind: 'remote'}));
       }
       if (typeof data?.default_relay_url === 'string' && data.default_relay_url) {
         defaultRelay = data.default_relay_url;
@@ -220,7 +280,7 @@ export function createLocalComputerManager({
       if (data?.ui_preferences && typeof data.ui_preferences === 'object') {
         syncPreferences(data.ui_preferences, 'local');
       }
-      if (restoreSaved) {
+      if (restoreSaved && !shouldSkipRestoreSaved()) {
         const saved = readSavedActive();
         if (saved && saved !== 'local' && remotePeers.some((p) => p.id === saved)) {
           await switchTo(saved, {silentIfSame: true});
@@ -234,6 +294,12 @@ export function createLocalComputerManager({
       notify();
     } catch {
       // keep existing state when local service is briefly unavailable
+    } finally {
+      if (peerUpdatesDuringRefresh === updates) {
+        peerUpdatesDuringRefresh = null;
+        peersInFlight = false;
+        markReady();
+      }
     }
     return allComputers();
   }
@@ -257,8 +323,8 @@ export function createLocalComputerManager({
 
     if (prevId !== activeId) {
       const detail = {id: activeId, prevId, next, prev};
-      for (const fn of switchListeners) {
-        try { await fn(detail); } catch {}
+      for (const fn of [...switchListeners]) {
+        try { fn(detail)?.catch?.(() => {}); } catch {}
       }
     }
     return next;
@@ -384,15 +450,124 @@ export function createLocalComputerManager({
     reportMetrics(activeId, metrics);
   }
 
+  function dispatchEvent(detail) {
+    for (const fn of [...eventListeners]) {
+      try { fn(detail)?.catch?.(() => {}); } catch {}
+    }
+  }
+
+  function schedulePeerPoll() {
+    if (pollTimer) clearIntervalFn?.(pollTimer);
+    pollTimer = setIntervalFn?.(() => {
+      if (!eventsLive && isVisible()) reportViewer(true);
+      if (!peersInFlight) refreshPeers();
+    }, eventsLive ? 60000 : 15000);
+  }
+
+  function startEvents() {
+    if (typeof localTransport?.events !== 'function' || (localTransport.canStream && !localTransport.canStream())) return;
+    const source = eventSource = localTransport.events(`/api/events?viewer=1&vid=${encodeURIComponent(viewerId)}&visible=${isVisible() ? '1' : '0'}`);
+    if (!source) return;
+    let lastToken;
+    let opened = false;
+    const seenPeers = new Set();
+    const setLive = (live) => {
+      if (source !== eventSource || eventsLive === live) return;
+      eventsLive = live;
+      schedulePeerPoll();
+      dispatchEvent({id: 'local', source: 'status', live, connected: true});
+      for (const peer of remotePeers) {
+        if (peer.state === 'connected') {
+          dispatchEvent({id: peer.id, source: 'status', live: live && peer.mirrorLive === true, connected: true});
+        }
+      }
+    };
+    source.onopen = () => {
+      if (source !== eventSource) return;
+      if (opened && !eventsLive && !peersInFlight) refreshPeers();
+      opened = true;
+      setLive(true);
+    };
+    source.onerror = () => setLive(false);
+    source.addEventListener?.('ping', () => setLive(true));
+    source.onmessage = (event) => {
+      if (source !== eventSource) return;
+      setLive(true);
+      if (event.data === lastToken) return;
+      const initial = lastToken === undefined;
+      lastToken = event.data;
+      dispatchEvent({id: 'local', token: lastToken, source: 'sse', connected: true, initial});
+    };
+    source.addEventListener?.('peer', (event) => {
+      if (source !== eventSource) return;
+      let payload;
+      try { payload = JSON.parse(event.data); } catch { return; }
+      if (typeof payload?.id !== 'string' || !payload.id || payload.id === 'local') return;
+      setLive(true);
+      const patch = {};
+      for (const field of PEER_EVENT_FIELDS) {
+        if (Object.hasOwn(payload, field)) patch[field] = payload[field];
+      }
+      if (peerUpdatesDuringRefresh) {
+        peerUpdatesDuringRefresh.set(payload.id, {...peerUpdatesDuringRefresh.get(payload.id), ...patch});
+      }
+      const peer = findById(payload.id);
+      const wasConnected = peer?.state === 'connected';
+      const prevRev = peer?.mirrorRev;
+      const prevEventToken = peer?.eventToken;
+      const wasLive = peer?.state === 'connected' && peer.mirrorLive === true;
+      if (peer) {
+        Object.assign(peer, patch);
+        notify();
+      }
+      const connected = payload.state === 'connected';
+      const revChanged = prevRev != null && payload.mirrorRev != null && payload.mirrorRev !== prevRev;
+      const tokenChanged = prevEventToken != null && payload.eventToken != null && payload.eventToken !== prevEventToken;
+      const becameConnected = Boolean(peer) && !wasConnected && connected;
+      const live = connected && payload.mirrorLive === true;
+      if ((!peer && connected || peer && payload.state === 'removed') && !peersInFlight) refreshPeers();
+      if (live !== wasLive) dispatchEvent({id: payload.id, source: 'status', live, connected});
+      const initial = !seenPeers.has(payload.id) && !revChanged && !tokenChanged && !becameConnected;
+      if (payload.state === 'removed') seenPeers.delete(payload.id);
+      else seenPeers.add(payload.id);
+      dispatchEvent({
+        id: payload.id,
+        token: String(payload.mirrorRev ?? payload.rev ?? ''),
+        eventToken: payload.eventToken ?? null,
+        mirrorRev: payload.mirrorRev,
+        mirrorLive: Boolean(payload.mirrorLive),
+        state: payload.state,
+        source: 'peer-sse',
+        connected,
+        initial,
+      });
+    });
+    if (source.readyState === 1) source.onopen();
+  }
+
   function start() {
+    if (started || disposed) return;
+    started = true;
+    doc?.addEventListener?.('visibilitychange', visibilityChanged);
+    win?.addEventListener?.('pagehide', pageHidden);
+    reportViewer(isVisible());
     refreshPeers({restoreSaved: true});
-    if (!pollTimer && typeof setIntervalFn === 'function') {
-      pollTimer = setIntervalFn(() => { refreshPeers(); }, 15000);
+    schedulePeerPoll();
+    try { startEvents(); } catch {
+      // Peer polling remains available without an event stream.
     }
   }
 
   function dispose() {
+    reportViewer(false, true);
+    doc?.removeEventListener?.('visibilitychange', visibilityChanged);
+    win?.removeEventListener?.('pagehide', pageHidden);
     disposed = true;
+    const source = eventSource;
+    eventSource = null;
+    eventsLive = false;
+    source?.close?.();
+    eventListeners.clear();
     if (pollTimer && typeof clearIntervalFn === 'function') {
       clearIntervalFn(pollTimer);
       pollTimer = 0;
@@ -401,6 +576,15 @@ export function createLocalComputerManager({
       try { tr.dispose?.(); } catch {}
     }
     peerTransports.clear();
+    markReady();
+  }
+
+  function whenReady() {
+    if (readyResolved || disposed) return Promise.resolve(allComputers());
+    if (!started && !peersInFlight) {
+      return refreshPeers({restoreSaved: false}).then(() => allComputers());
+    }
+    return readyPromise;
   }
 
   return {
@@ -411,7 +595,9 @@ export function createLocalComputerManager({
     active: () => displayPeer(findById(activeId)) || localComputer,
     activeId: () => activeId,
     isActiveRemote: () => activeId !== 'local',
+    whenReady,
     switchTo,
+    selectComputer: switchTo,
     reorder,
     syncPreferences,
     bind,
@@ -436,6 +622,16 @@ export function createLocalComputerManager({
       if (typeof fn !== 'function') return () => {};
       switchListeners.add(fn);
       return () => switchListeners.delete(fn);
+    },
+    subscribeEvents(fn) {
+      if (typeof fn !== 'function') return () => {};
+      eventListeners.add(fn);
+      return () => eventListeners.delete(fn);
+    },
+    isEventsLive(id) {
+      if (id === 'local') return eventsLive;
+      const peer = findById(id);
+      return eventsLive && peer?.state === 'connected' && peer.mirrorLive === true;
     },
     start,
     dispose,

@@ -19,7 +19,7 @@ import confirmation_gate
 import feishu_bridge
 import server
 from tatai.core import board as core_board
-from tatai.core import archive_bridge, hook_bridge
+from tatai.core import archive_bridge, hook_bridge, prompts
 from tatai.web import handler as web_handler
 from tatai.web.handlers import antigravity as antigravity_handler
 import claude_statusline
@@ -41,19 +41,28 @@ PNG_BYTES = (
 
 
 class AntigravityHttpTests(unittest.TestCase):
-    def test_stop_active_watch_is_silent_but_error_is_unread(self):
+    def test_stop_active_watch_keeps_success_and_error_unread(self):
         from tatai.core import schedule_store
         sid = self.hook('PreInvocation', invocationNum=1)['session_id']
-        def active(_sid):
-            self.assertFalse(self.board.lock._is_owned())
-            return True
-        with patch.object(schedule_store, 'session_has_active_watch', side_effect=active):
-            self.hook('Stop', executionNum=1, terminationReason='SUCCESS', fullyIdle=True)
-        self.assertFalse(self.board.sessions[sid]['app_unread'])
+        task = self.board.sessions[sid]
+        watch = schedule_store.create_job({
+            'name': '查询守望', 'job_kind': 'async_watch', 'target_kind': 'session_followup',
+            'delay_seconds': 120, 'target_config': {'session_id': sid, 'prompt': '读取结果'},
+        })
+        armed_at = watch['watch_meta']['handoff_at']
+        self.hook('Stop', executionNum=1, terminationReason='SUCCESS', fullyIdle=True)
+        self.assertTrue(task['app_unread'])
+        self.assertEqual(schedule_store.session_watch_armed_at(sid), armed_at)
+        self.board.mark_read(sid)
+        self.assertFalse(task['app_unread'])
+        self.assertEqual(schedule_store.session_watch_armed_at(sid), armed_at)
         self.hook('PreInvocation', invocationNum=2)
-        with patch.object(schedule_store, 'session_has_active_watch', return_value=True):
-            self.hook('Stop', executionNum=2, terminationReason='ERROR', error='真实错误')
-        self.assertTrue(self.board.sessions[sid]['app_unread'])
+        self.hook('Stop', executionNum=2, terminationReason='SUCCESS', fullyIdle=True)
+        self.assertTrue(task['app_unread'])
+        self.hook('PreInvocation', invocationNum=3)
+        self.hook('Stop', executionNum=3, terminationReason='ERROR', error='真实错误')
+        self.assertTrue(task['app_unread'])
+        self.assertEqual(schedule_store.session_watch_armed_at(sid), armed_at)
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -588,6 +597,21 @@ class AntigravityHttpTests(unittest.TestCase):
         # Next Desktop App prompt has no duplicate injection
         next_app = self.hook('PreInvocation', invocationNum=3)
         self.assertEqual(next_app['output'], {})
+
+    def test_goal_tail_waits_for_card_change(self):
+        from tatai.core import goal_ledger
+
+        first = self.hook('PreInvocation', turnId='original', lastUserInput='<USER_REQUEST>验证原始目标</USER_REQUEST>')
+        sid = first['session_id']
+        self.assertNotIn('injectSteps', first['output'])
+        goal_ledger.add_item(sid, 'north_star', '人工确认的总目标')
+        second = self.hook('PreInvocation', turnId='update', lastUserInput='<USER_REQUEST>继续</USER_REQUEST>')
+        context = second['output']['injectSteps'][0]['systemMessage']['systemMessage']
+        self.assertIn('人工确认的总目标', context)
+        third = self.hook('PreInvocation', turnId='followup', lastUserInput='<USER_REQUEST>补充验证条件</USER_REQUEST>')
+        self.assertNotIn('injectSteps', third['output'])
+        self.assertEqual([row['text'] for row in goal_ledger.get_session_ledger(sid)['pending_messages']],
+                         ['验证原始目标', '补充验证条件'])
 
     def test_late_hooks_keep_completed_reply_visible_until_new_invocation(self):
         gemini_home = self.root / 'gemini'
@@ -1485,7 +1509,7 @@ class AntigravityHttpTests(unittest.TestCase):
             self.assertEqual(dispatched_sidecar, [])
             self.assertEqual(len(dispatched_cli), 1)
             self.assertEqual(dispatched_cli[0][1]['prompt'].count('<tower-visual-guidance>'), 1)
-            self.assertIn('优先用 `html-visual`。', dispatched_cli[0][1]['prompt'])
+            self.assertIn(prompts.visual_guidance_text(), dispatched_cli[0][1]['prompt'])
             self.assertIn('立即部署', dispatched_cli[0][1]['clean_prompt'])
             with self.board.lock:
                 self.assertEqual(self.board.sessions[sid].get('answered_desktop_question_step'), 1)
