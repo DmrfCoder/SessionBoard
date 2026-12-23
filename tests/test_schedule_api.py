@@ -771,6 +771,54 @@ class ScheduleHTTPTests(unittest.TestCase):
             self.assertRegex(prompt, r'tower-schedule[^\n]*回传 job_id')
             self.assertRegex(prompt, r'禁(?:手搓|自建) launchd/crontab')
 
+    def test_session_watch_preflight_and_settlement_http_endpoint(self):
+        missing_sid = 'cccccccc-dddd-4eee-8fff-000000000000'
+        watch_payload = lambda target: {
+            'name': '原生会话守望', 'job_kind': 'async_watch', 'target_kind': 'session_watch',
+            'preflight': True,
+            'target_config': {
+                'watch_session_id': target, 'settle_seconds': 0,
+                'escalate_target': {
+                    'target_kind': 'session_followup',
+                    'target_config': {'session_id': SID, 'prompt': '读取回执并继续'},
+                },
+            },
+        }
+        # Missing target session -> 422
+        code, body = self.request('POST', BASE, watch_payload(missing_sid))
+        self.assertEqual(code, 422)
+        self.assertIn('不存在', body['error'])
+
+        # Target session exists and is idle -> settlement endpoint reports settled, preflight returns 409
+        with self.board.lock:
+            self.board.sessions[CHILD_SID] = {
+                'session_id': CHILD_SID, 'status': 'idle', 'provider': 'codex', 'updated_at': time.time() - 60,
+            }
+        code, settle = self.request('GET', f'/api/sessions/{CHILD_SID}/settlement')
+        self.assertEqual(code, 200)
+        self.assertTrue(settle['settlement']['settled'])
+        self.assertEqual(settle['settlement']['state'], 'settled')
+
+        code, body = self.request('POST', BASE, watch_payload(CHILD_SID))
+        self.assertEqual(code, 409)
+        self.assertEqual(body['preflight']['outcome'], 'triggered')
+
+        # Target session running -> settlement reports not settled, preflight passes and creates watch (201)
+        with self.board.lock:
+            self.board.sessions[CHILD_SID]['status'] = 'running'
+        code, settle = self.request('GET', f'/api/sessions/{CHILD_SID}/settlement')
+        self.assertEqual(code, 200)
+        self.assertFalse(settle['settlement']['settled'])
+        self.assertEqual(settle['settlement']['state'], 'turn_running')
+
+        code, created = self.request('POST', BASE, watch_payload(CHILD_SID))
+        self.assertEqual(code, 201)
+        self.assertEqual(created['job']['target_kind'], 'session_watch')
+        self.assertEqual(created['preflight']['outcome'], 'pending')
+        self.assertTrue(check_request('GET', f'/api/sessions/{CHILD_SID}/settlement', [], 0, {}).allowed)
+        grant = SimpleNamespace(session_id=CHILD_SID, mode='read_only')
+        self.assertFalse(check_share_request('GET', f'/api/sessions/{CHILD_SID}/settlement', [], 0, grant).allowed)
+
 
 class ScheduleServeLifecycleTests(unittest.TestCase):
     def test_serve_stops_scheduler_before_dependencies_even_on_exit_error(self):

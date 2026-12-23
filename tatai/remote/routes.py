@@ -28,6 +28,10 @@ STAMP_PARAM = '[A-Za-z0-9._~%+:,-]{1,256}'
 ATTEMPT_ID = '[0-9a-f]{16}'
 SHARE_ID = '[A-Za-z0-9_-]{22}'
 TICKET_ID = 'apr_[0-9a-f]{32}'
+EXT_ID = '[A-Za-z0-9][A-Za-z0-9._-]{0,63}'
+PANEL_LIST_PATH = '/api/extensions/panels'
+PANEL_PAGE_RE = re.compile(PANEL_LIST_PATH + '/(' + EXT_ID + ')/page')
+PANEL_RPC_RE = re.compile(PANEL_LIST_PATH + '/(' + EXT_ID + ')/rpc')
 _APPROVAL_STATE_NAME = '(?:pending|approved|denied|expired|cancelled|superseded)'
 APPROVAL_STATE = _APPROVAL_STATE_NAME + '(?:(?:,|%2[Cc])' + _APPROVAL_STATE_NAME + ')*'
 _SAFE_PATH = re.compile('/[A-Za-z0-9._~/-]*')
@@ -48,6 +52,7 @@ KIB = 1024
 MIB = 1024 * KIB
 # Allow a full quick-links list even with non-ASCII URLs encoded as JSON surrogate pairs.
 UI_PREFERENCES_MAX_BODY = 384 * KIB
+PANEL_RPC_MAX_BODY = 512 * KIB
 
 
 def _absolute_path(value):
@@ -164,7 +169,11 @@ ROUTES = (
     Route('POST', '/api/capability-sync/cli/align', body=JSON, max_body=64 * KIB),
     Route('POST', '/api/capability-sync/rollback', body=JSON, max_body=64 * KIB),
     Route('POST', '/api/capability-sync/uninstall', body=JSON, max_body=64 * KIB),
-    # Native schedules: owner devices only; deliberately absent from share_routes_for.
+    # Extension panels and schedules are owner-only.
+    Route('GET', '/api/extensions/panels', note='已安装扩展面板列表'),
+    Route('GET', '/api/extensions/panels/' + EXT_ID + '/page', note='扩展面板页面载荷'),
+    Route('POST', '/api/extensions/panels/' + EXT_ID + '/rpc', body=JSON, max_body=PANEL_RPC_MAX_BODY,
+          note='扩展面板接口代理'),
     Route('GET', '/api/schedules', params=[Param('session_id', UUID),
           Param('status', 'active|paused|paused_error|completed'),
           Param('job_kind', 'schedule|async_watch'), Param('root_run_id', '[A-Za-z0-9][A-Za-z0-9_-]{0,127}')]),
@@ -224,6 +233,12 @@ ROUTES = (
     Route('GET', '/api/ui-preferences', note='看板界面偏好（多设备排序等）'),
     Route('GET', '/api/worktrees'),
     Route('GET', S + '/worktree/status'),
+    Route('GET', S + '/settlement', params=[
+        Param('delivery_job_id', r'sched_[0-9a-f]{12}'),
+        Param('wait_for_deploy', '0|1|true|false'),
+        Param('wait_for_watches', '0|1|true|false'),
+        Param('settle_seconds', NUMBER),
+    ], note='会话权威收口状态（含回合、合回、部署、回调与子守望）'),
     Route('GET', S + '/worktree/diff', params=[Param('file', _worktree_file)]),
     Route('GET', S + '/team', note='单会话完整编队配置与验收详情'),
     Route('GET', S + '/goals', note='单会话统一目标账本详情'),

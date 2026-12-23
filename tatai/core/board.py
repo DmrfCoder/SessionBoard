@@ -1,5 +1,6 @@
 """The board itself: the HTTP server object that holds every observed session, follow-up state and
 read/archive marks, restores them at start-up and persists them, plus the observation window."""
+from collections import deque
 from contextlib import nullcontext
 import copy
 from datetime import datetime, timezone
@@ -78,7 +79,7 @@ _EVENT_ROW_KEYS = _OBSERVER_NOTIFY_KEYS | frozenset({
     'status_pending', 'stop_requested', 'launch_id', 'worktree_deploy_source', 'is_team_worker',
     'native_session_id', 'turn_started_at', 'prompt_at', 'total_tokens', 'current_turn_tokens',
     'current_turn_usage', 'last_turn_duration_ms', 'last_turn_tokens', 'last_turn_usage', 'is_team_root',
-    'origin', 'sub_origin', 'prompt', 'last_user_input', 'completed_at',
+    'origin', 'sub_origin', 'prompt', 'last_user_input', 'completed_at', 'model', 'effort',
     'desktop_awaiting_question', 'needs_input', 'awaiting_question', 'awaiting', 'needs_approval', 'pending_approvals',
 })
 
@@ -778,6 +779,7 @@ class Board(ThreadingHTTPServer):
         self.booted_at = time.time()
         self.events = _BoardEventStreams()
         self.event_seq = 0
+        self._event_change_log = deque(maxlen=128)
         self.peer_event_seq = 0
         self.peer_event_snapshots = {}
         self.lock = _BoardLock()
@@ -2242,16 +2244,43 @@ class Board(ThreadingHTTPServer):
             self._event_full_dirty = False
         return changes
 
-    def bump_event_seq(self, sid=None):
-        """Advance event_seq and wake all /api/events SSE streams."""
-        wake = getattr(self, 'event_wake', None)
-        if wake is not None and sid is not None:
-            self.mark_event_dirty(sid)
+    def bump_event_seq(self, sid=None, *, sids=None, wake_watcher=True):
+        """Publish a change to SSE and optionally invalidate the signature watcher."""
+        scope_sids = (frozenset(sids) if sids is not None else None) or (frozenset({sid}) if sid else None)
+        wake = getattr(self, 'event_wake', None) if wake_watcher else None
+        if wake is not None and scope_sids is not None:
+            for changed_sid in scope_sids:
+                self.mark_event_dirty(changed_sid)
         with self.events:
+            log = getattr(self, '_event_change_log', None)
+            if log is None:
+                log = self._event_change_log = deque(maxlen=128)
             self.event_seq += 1
+            log.append((self.event_seq, scope_sids))
             self.events.notify_all()
-        if wake is not None and sid is None:
+        if wake is not None and scope_sids is None:
             wake.set()
+
+    def event_changes_since(self, prev_seq, current_seq):
+        """Return a precise scope only when the entire requested interval is known."""
+        unknown = ('all', ())
+        with self.events:
+            if not prev_seq < current_seq <= self.event_seq:
+                return unknown
+            expected = prev_seq + 1
+            changed = set()
+            for seq, sids in getattr(self, '_event_change_log', ()):
+                if seq <= prev_seq:
+                    continue
+                if seq != expected or sids is None:
+                    return unknown
+                changed.update(sids)
+                if len(changed) > 32:
+                    return unknown
+                if seq == current_seq:
+                    return ('sids', tuple(sorted(changed)))
+                expected += 1
+        return unknown
 
     def _on_relay_event(self, kind, data):
         """Connector-thread callback: non-blocking notification to wake SSE clients."""
@@ -2318,7 +2347,7 @@ class Board(ThreadingHTTPServer):
             shares = self.share_store()
         except RemoteStorageError:
             shares = None
-        return RelayService(config, listener=self._on_relay_event, share_store=shares)
+        return RelayService(config, listener=self._on_relay_event, share_store=shares, local_server=self)
 
     def configure_relay(self, settings=None, *, persist=False, **runtime_options):
         """Apply new remote settings; hot-update capabilities when only switches changed, otherwise restart."""

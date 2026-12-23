@@ -161,7 +161,7 @@ def parser():
             if name == 'preview': sub.add_argument('--count', type=int)
             else:
                 sub.add_argument('--name')
-                sub.add_argument('--target-kind', choices=('session_followup', 'new_session', 'script_check'))
+                sub.add_argument('--target-kind', choices=('session_followup', 'new_session', 'script_check', 'session_watch'))
                 for option in ('session-id', 'prompt', 'host', 'cwd', 'model', 'effort', 'team-id', 'script-type', 'condition', 'pattern'):
                     sub.add_argument('--' + option)
                 sub.add_argument('--script-file')
@@ -173,6 +173,11 @@ def parser():
                 sub.add_argument('--misfire-policy', choices=('run_once', 'run_latest', 'skip'))
                 if name == 'watch':
                     sub.add_argument('--no-preflight', action='store_true')
+                    sub.add_argument('--watch-session')
+                    sub.add_argument('--delivery-job-id')
+                    sub.add_argument('--settle-seconds', type=int)
+                    sub.add_argument('--no-wait-deploy', action='store_true')
+                    sub.add_argument('--no-wait-watches', action='store_true')
                     for option in ('summary', 'external-ids', 'stage', 'artifact-paths', 'next-action', 'dedupe-key', 'root-run-id'):
                         sub.add_argument('--' + option)
                     sub.add_argument('--ttl', type=duration)
@@ -248,8 +253,48 @@ def watch_payload(args, data):
     if os.environ.get('TOWER_SCHEDULE_ROOT_RUN_ID'):
         data['root_run_id'] = os.environ['TOWER_SCHEDULE_ROOT_RUN_ID']
     config = dict(data.get('target_config') or {})
+    session_watch = bool(args.watch_session or config.get('watch_session_id') or data.get('target_kind') == 'session_watch')
     predicate = bool(args.script_file or args.script_type or config.get('script_type') or 'script_content' in data or data.get('target_kind') == 'script_check')
-    if predicate:
+    if session_watch and predicate:
+        raise ScheduleError('会话守望（--watch-session）与脚本条件守望不可同时使用')
+    if session_watch:
+        if args.no_preflight:
+            data['preflight'] = False
+        else:
+            data.setdefault('preflight', True)
+        if data.get('schedule_kind') not in (None, 'interval'):
+            raise ScheduleError('会话守望仅支持 --every 周期检查')
+        if data.get('target_kind') not in (None, 'session_watch'):
+            raise ScheduleError('会话守望目标必须为 session_watch')
+        data.update(target_kind='session_watch', schedule_kind='interval')
+        data.setdefault('interval_seconds', 30)
+        if args.watch_session:
+            config['watch_session_id'] = args.watch_session
+        if args.delivery_job_id:
+            config['delivery_job_id'] = args.delivery_job_id
+        if args.settle_seconds is not None:
+            config['settle_seconds'] = args.settle_seconds
+        if args.no_wait_deploy:
+            config['wait_for_deploy'] = False
+        if args.no_wait_watches:
+            config['wait_for_watches'] = False
+        if not isinstance(config.get('watch_session_id'), str) or not config['watch_session_id'].strip():
+            raise ScheduleError('会话守望须提供目标会话 --watch-session')
+        ids = list(meta.get('external_ids') or ())
+        for extra in (config['watch_session_id'].strip(), (config.get('delivery_job_id') or '').strip()):
+            if extra and extra not in ids:
+                ids.append(extra)
+        meta['external_ids'] = ids
+        escalate = config.get('escalate_target', {})
+        if not isinstance(escalate, dict) or not isinstance(escalate.get('target_config', {}), dict):
+            raise ScheduleError('escalate_target 必须为对象且包含对象 target_config')
+        if escalate.get('target_kind') not in (None, 'session_followup'):
+            raise ScheduleError('守望只能唤醒原会话')
+        target = dict(escalate.get('target_config') or {})
+        for key in ('session_id', 'prompt'):
+            if key in config: target[key] = config.pop(key)
+        config['escalate_target'] = {'target_kind': 'session_followup', 'target_config': target}
+    elif predicate:
         if args.no_preflight:
             data['preflight'] = False
         else:

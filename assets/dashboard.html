@@ -1008,6 +1008,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   /* Sidebar List View: native bar already shows online status (🟢 Tower), so hide redundant "connected" pill on mobile and keep Search / Settings / + New crisp on row 1 */
   .brand{display:flex;flex-wrap:wrap;align-items:center;gap:0 6px;padding:8px 14px 6px;background:var(--bg-surface)}
   .brand-row{display:contents}
+  #open-extension-panels{order:4;flex:0 0 auto;width:32px}
   .mark.brand-icon,.brand-row h1{display:none}
   .brand-title-wrap{order:1;flex:1;min-width:0;display:flex;align-items:center}
   .brand-title-wrap:has(.connection:not(.loading):not(.error)){display:none}
@@ -4308,6 +4309,27 @@ textarea.team-acceptance-input{resize:vertical}
 .cap-sync-status-cell {display:grid;justify-items:start;gap:4px}
 .cap-sync-tech-details[open] > :not(summary) {margin-top:10px}
 .cap-sync-actions > .cn-btn {flex:none}
+#open-extension-panels:not([hidden]){display:inline-flex;align-items:center;justify-content:center;flex:none}
+.extension-panels-dialog{box-sizing:border-box;width:min(1240px,96vw);height:min(90dvh,920px);max-width:none;max-height:none;margin:auto;padding:0;border:1px solid var(--border-default);border-radius:18px;background:var(--bg-surface);color:var(--text-primary);overflow:hidden}
+.extension-panels-dialog[open]{display:flex;flex-direction:column}
+.extension-panels-dialog::backdrop{background:rgba(15,23,42,.42)}
+.extension-panels-header{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px;padding:10px 16px;border-bottom:1px solid var(--border-subtle)}
+.extension-panels-title{display:flex;align-items:center;gap:8px;margin:0;min-width:0;font-size:16px;overflow-wrap:anywhere}
+.extension-panels-title svg{flex:none;width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.extension-panels-tabs,.extension-panels-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.extension-panels-actions{margin-inline-start:auto}
+.extension-panels-dialog button{padding:6px 10px;border:1px solid var(--border-default);border-radius:8px;background:var(--bg-surface);color:var(--text-primary);font:inherit;cursor:pointer}
+.extension-panels-dialog button:hover,.extension-panels-tabs button[aria-current="true"]{background:var(--bg-muted)}
+.extension-panels-content{position:relative;flex:1;min-height:0;overflow:hidden}
+.extension-panels-frame{display:block;width:100%;height:100%;border:0}
+.extension-panels-frame[hidden],.extension-panels-tabs[hidden]{display:none}
+.extension-panels-status{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:16px;text-align:center;overflow-wrap:anywhere}
+.extension-panels-status span{color:var(--text-secondary)}
+button.detail-archive-binding-link{font:inherit;cursor:pointer}
+@media(max-width:760px){
+  .extension-panels-dialog{width:100vw;height:100dvh;max-height:100dvh;margin:0;border:0;border-radius:0;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+  .extension-panels-header{padding:8px 12px;gap:6px 10px}
+}
 html[data-theme="peach-cat"] {
   --peach-ink: #3B2338;
   --peach-ink-soft: #6D4E67;
@@ -5184,7 +5206,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
 </style>
 </head>
 <body><main class="shell" id="shell">
-  <aside class="sidebar" id="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="5.5,6.6 18.5,6.6 16.3,11 7.7,11" fill="#38bdf8" fill-opacity="0.3"/><path d="M10 6.6L10.5 11M14 6.6L13.5 11" stroke-width="1.25"/><path d="M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8"/><circle cx="12" cy="2.4" r="1.2" fill="#56dcff" stroke="none"/></svg></span><div class="brand-title-wrap"><h1>Tower</h1><span id="connection" class="connection loading" title="看板服务连接中…">看板服务连接中…</span></div><button type="button" class="sidebar-icon-btn sidebar-collapse-btn" id="sidebar-collapse-btn" aria-label="收起会话列表" title="收起左侧会话列表（⌘\）" aria-expanded="true" aria-controls="sidebar"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11"/></svg></button><button type="button" class="sidebar-search-toggle" id="task-search-toggle" aria-label="搜索会话" aria-expanded="false" aria-controls="sidebar-search" title="搜索会话（⌘K 或 /）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg></button><button type="button" class="sidebar-icon-btn" id="open-schedules" aria-label="定时任务" title="定时任务" aria-haspopup="dialog" aria-controls="schedules-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="6.25"/><path d="M9 5.5V9l2.5 1.5"/></svg><span id="schedules-badge" hidden aria-hidden="true"></span></button><button type="button" class="sidebar-icon-btn" id="open-capability-sync" aria-label="能力同步" title="能力同步" aria-haspopup="dialog" aria-controls="capability-sync-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h11m-3-3 3 3-3 3M15 12H4m3-3-3 3 3 3"/></svg><span class="console-count-pill settings-icon-badge" id="capability-sync-badge" hidden aria-hidden="true"></span></button><button type="button" class="sidebar-icon-btn sidebar-settings-btn" id="open-settings" aria-label="打开设置" title="打开 Tower 设置" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="2.5"/><path d="M14.7 11a1.2 1.2 0 0 0 .24 1.32l.04.04a1.45 1.45 0 1 1-2.05 2.05l-.04-.04a1.2 1.2 0 0 0-1.32-.24 1.2 1.2 0 0 0-.73 1.1v.12a1.45 1.45 0 1 1-2.9 0v-.06a1.2 1.2 0 0 0-.78-1.1 1.2 1.2 0 0 0-1.32.24l-.04.04a1.45 1.45 0 1 1-2.05-2.05l.04-.04a1.2 1.2 0 0 0 .24-1.32 1.2 1.2 0 0 0-1.1-.73h-.12a1.45 1.45 0 1 1 0-2.9h.06a1.2 1.2 0 0 0 1.1-.78 1.2 1.2 0 0 0-.24-1.32l-.04-.04a1.45 1.45 0 1 1 2.05-2.05l.04.04a1.2 1.2 0 0 0 1.32.24h.06a1.2 1.2 0 0 0 .73-1.1v-.12a1.45 1.45 0 1 1 2.9 0v.06a1.2 1.2 0 0 0 .73 1.1 1.2 1.2 0 0 0 1.32-.24l.04-.04a1.45 1.45 0 1 1 2.05 2.05l-.04.04a1.2 1.2 0 0 0-.24 1.32v.06a1.2 1.2 0 0 0 1.1.73h.12a1.45 1.45 0 1 1 0 2.9h-.06a1.2 1.2 0 0 0-1.1.73z"/></svg><span class="console-count-pill settings-icon-badge" id="settings-pairing-badge" hidden>0</span></button><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="computer-switcher-slot" id="computer-switcher-slot" hidden></div><div class="quick-links-bar" id="quick-links-bar" role="navigation" aria-label="快捷入口" hidden></div><div class="counts" hidden><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span></div></div><div class="sidebar-search" id="sidebar-search" hidden><div class="sidebar-search-field"><svg class="sidebar-search-icon" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg><input type="search" id="task-search" autocomplete="off" spellcheck="false" placeholder="搜索标题、消息内容、项目或 ID（/）" aria-label="搜索会话"><kbd class="sidebar-search-kbd" aria-hidden="true">⌘K</kbd><button type="button" id="task-search-clear" class="sidebar-search-clear" aria-label="清空搜索" hidden>×</button></div><button type="button" id="task-search-cancel" class="sidebar-search-cancel">取消</button></div><div class="listlabel"><span id="list-label" class="sr-only">最近任务</span><div class="view-bar"><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">按项目</button><button type="button" data-mode="group" id="list-mode-group" title="按群组和话题排列，快速切换群内话题会话">按群</button></div><div class="host-filters-slot" id="host-filters-slot" hidden></div></div><div class="quick-utils" id="list-quick-utils"></div></div>
+  <aside class="sidebar" id="sidebar" aria-label="任务列表"><div class="brand"><div class="brand-row"><span class="mark brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="5.5,6.6 18.5,6.6 16.3,11 7.7,11" fill="#38bdf8" fill-opacity="0.3"/><path d="M10 6.6L10.5 11M14 6.6L13.5 11" stroke-width="1.25"/><path d="M4.3 6.6H19.7M12 6.6V3.6M9 11L7.3 20.4M15 11L16.7 20.4M8.3 14.8H15.7M5.2 20.4H18.8"/><circle cx="12" cy="2.4" r="1.2" fill="#56dcff" stroke="none"/></svg></span><div class="brand-title-wrap"><h1>Tower</h1><span id="connection" class="connection loading" title="看板服务连接中…">看板服务连接中…</span></div><button type="button" class="sidebar-icon-btn sidebar-collapse-btn" id="sidebar-collapse-btn" aria-label="收起会话列表" title="收起左侧会话列表（⌘\）" aria-expanded="true" aria-controls="sidebar"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11"/></svg></button><button type="button" class="sidebar-search-toggle" id="task-search-toggle" aria-label="搜索会话" aria-expanded="false" aria-controls="sidebar-search" title="搜索会话（⌘K 或 /）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg></button><button type="button" class="sidebar-icon-btn" id="open-schedules" aria-label="定时任务" title="定时任务" aria-haspopup="dialog" aria-controls="schedules-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="6.25"/><path d="M9 5.5V9l2.5 1.5"/></svg><span id="schedules-badge" hidden aria-hidden="true"></span></button><button type="button" class="sidebar-icon-btn" id="open-capability-sync" aria-label="能力同步" title="能力同步" aria-haspopup="dialog" aria-controls="capability-sync-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h11m-3-3 3 3-3 3M15 12H4m3-3-3 3 3 3"/></svg><span class="console-count-pill settings-icon-badge" id="capability-sync-badge" hidden aria-hidden="true"></span></button><button type="button" class="sidebar-icon-btn" id="open-extension-panels" aria-label="扩展面板" title="扩展面板" aria-haspopup="dialog" aria-controls="extension-panels-dialog" hidden><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h16v12H4zM3 4h18v4H3zM9 12h6"/></svg></button><button type="button" class="sidebar-icon-btn sidebar-settings-btn" id="open-settings" aria-label="打开设置" title="打开 Tower 设置" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="2.5"/><path d="M14.7 11a1.2 1.2 0 0 0 .24 1.32l.04.04a1.45 1.45 0 1 1-2.05 2.05l-.04-.04a1.2 1.2 0 0 0-1.32-.24 1.2 1.2 0 0 0-.73 1.1v.12a1.45 1.45 0 1 1-2.9 0v-.06a1.2 1.2 0 0 0-.78-1.1 1.2 1.2 0 0 0-1.32.24l-.04.04a1.45 1.45 0 1 1-2.05-2.05l.04-.04a1.2 1.2 0 0 0 .24-1.32 1.2 1.2 0 0 0-1.1-.73h-.12a1.45 1.45 0 1 1 0-2.9h.06a1.2 1.2 0 0 0 1.1-.78 1.2 1.2 0 0 0-.24-1.32l-.04-.04a1.45 1.45 0 1 1 2.05-2.05l.04.04a1.2 1.2 0 0 0 1.32.24h.06a1.2 1.2 0 0 0 .73-1.1v-.12a1.45 1.45 0 1 1 2.9 0v.06a1.2 1.2 0 0 0 .73 1.1 1.2 1.2 0 0 0 1.32-.24l.04-.04a1.45 1.45 0 1 1 2.05 2.05l-.04.04a1.2 1.2 0 0 0-.24 1.32v.06a1.2 1.2 0 0 0 1.1.73h.12a1.45 1.45 0 1 1 0 2.9h-.06a1.2 1.2 0 0 0-1.1.73z"/></svg><span class="console-count-pill settings-icon-badge" id="settings-pairing-badge" hidden>0</span></button><button class="new-task-button" id="new-task" type="button" title="新建任务">＋ 新建</button></div><div class="computer-switcher-slot" id="computer-switcher-slot" hidden></div><div class="quick-links-bar" id="quick-links-bar" role="navigation" aria-label="快捷入口" hidden></div><div class="counts" hidden><span><strong id="total">0</strong> 个任务</span><span><strong id="running">0</strong> 正在执行</span></div></div><div class="sidebar-search" id="sidebar-search" hidden><div class="sidebar-search-field"><svg class="sidebar-search-icon" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.2"/><path d="m12 12 3.4 3.4"/></svg><input type="search" id="task-search" autocomplete="off" spellcheck="false" placeholder="搜索标题、消息内容、项目或 ID（/）" aria-label="搜索会话"><kbd class="sidebar-search-kbd" aria-hidden="true">⌘K</kbd><button type="button" id="task-search-clear" class="sidebar-search-clear" aria-label="清空搜索" hidden>×</button></div><button type="button" id="task-search-cancel" class="sidebar-search-cancel">取消</button></div><div class="listlabel"><span id="list-label" class="sr-only">最近任务</span><div class="view-bar"><div class="list-mode" role="group" aria-label="列表排列方式"><button type="button" data-mode="recent" title="按最近一次发消息的时间排列，新的在前；执行过程中顺序不变">最近</button><button type="button" data-mode="project" title="按项目名称排列，组内按创建时间新的在前；运行中顺序不变">按项目</button><button type="button" data-mode="group" id="list-mode-group" title="按群组和话题排列，快速切换群内话题会话">按群</button></div><div class="host-filters-slot" id="host-filters-slot" hidden></div></div><div class="quick-utils" id="list-quick-utils"></div></div>
     <section id="draft-dock" class="draft-dock" aria-label="新建会话草稿" hidden></section>
     <nav id="list" class="task-list"><div class="sidebar-empty">正在读取任务…</div></nav>
     <section id="integrator-dock" class="integrator-dock" aria-labelledby="integrator-dock-title" hidden>
@@ -5198,7 +5220,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       <div id="integrator-dock-list" class="integrator-dock-list" hidden></div>
     </section>
     <footer class="sidebar-footer" aria-label="配额与系统控制台"><div class="quota-bar-wrap" id="quota-bar-wrap"><div class="quota-strip" id="quota-summary-bar" role="group" aria-label="宿主额度消耗"><button type="button" class="quota-pill" id="quota-pill-codex" data-quota-host="codex" aria-haspopup="dialog" aria-controls="quota-usage-dialog" aria-label="查看 Codex 额度消耗"><span class="quota-pill-icon" data-host="codex"></span><span id="quota-pill-codex-win"></span><strong id="quota-pill-codex-val">…</strong></button><button type="button" class="quota-pill" id="quota-pill-aiden_neon" data-quota-host="aiden_neon" hidden aria-haspopup="dialog" aria-controls="quota-usage-dialog" aria-label="查看 Gemini Neon (Aiden) 额度消耗"><span class="quota-pill-icon" data-host="aiden_neon"></span><span id="quota-pill-aiden_neon-win"></span><strong id="quota-pill-aiden_neon-val">…</strong></button><button type="button" class="quota-pill" id="quota-pill-claude" data-quota-host="claude" aria-haspopup="dialog" aria-controls="quota-usage-dialog" aria-label="查看 Claude 额度消耗"><span class="quota-pill-icon" data-host="claude"></span><span id="quota-pill-claude-win"></span><strong id="quota-pill-claude-val">…</strong></button><button type="button" class="quota-pill" id="quota-pill-antigravity" data-quota-host="antigravity" aria-haspopup="dialog" aria-controls="quota-usage-dialog" aria-label="查看 Antigravity 额度消耗"><span class="quota-pill-icon" data-host="antigravity"></span><span id="quota-pill-antigravity-win"></span><strong id="quota-pill-antigravity-val">…</strong></button></div></div><div class="console-nav" id="console-nav" hidden><button type="button" class="console-nav-btn" id="open-health" title="查看宿主与通道健康状态"><span class="console-dot is-ok" id="health-status-dot" aria-hidden="true"></span><span id="health-status-label">就绪</span><span class="console-count-pill" id="health-issue-badge" hidden>0</span></button></div></footer></aside>
-  <section class="detail" aria-label="任务对话"><button type="button" class="pill-toggle sidebar-empty-expand-btn" id="sidebar-empty-expand-btn" aria-label="展开会话列表" title="展开左侧会话列表（⌘\）" aria-expanded="false" aria-controls="sidebar" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11m3-8 2.5 2.5-2.5 2.5"/></svg><span>展开会话列表</span></button><header class="detail-head" id="detail-head" hidden><button type="button" class="pill-toggle icon-action sidebar-expand-btn" id="sidebar-expand-btn" aria-label="展开会话列表" title="展开左侧会话列表（⌘\）" aria-expanded="false" aria-controls="sidebar" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11m3-8 2.5 2.5-2.5 2.5"/></svg></button><div class="detail-title-wrap" id="detail-title-wrap"><div class="detail-title-line"><h2 class="detail-title" id="detail-title"></h2><button class="icon-rename" id="rename-task-inline" type="button" aria-label="重命名会话" title="重命名会话" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/><path d="M9.8 4.2l2 2"/></svg></button></div><div class="detail-title-editor" id="detail-title-editor" hidden><span class="detail-title-proj" id="detail-title-proj" hidden></span><input type="text" class="detail-title-input" id="detail-title-input" maxlength="120" autocomplete="off" spellcheck="false" placeholder="输入会话名称（留空恢复默认）" aria-label="重命名会话"><button class="detail-title-btn primary" id="detail-title-save" type="button">保存</button><button class="detail-title-btn" id="detail-title-cancel" type="button">取消</button><button class="detail-title-btn reset" id="detail-title-reset" type="button" hidden>恢复默认</button><span class="detail-title-error" id="detail-title-error" role="alert" hidden></span></div><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span class="detail-archive-binding" id="detail-archive-binding" hidden></span><span id="detail-usage"></span></div></div><span class="context-usage" id="detail-context-usage" hidden></span><button class="pill-toggle draft-discard-btn" id="draft-discard-btn" type="button" hidden>丢弃草稿</button><button class="pill-toggle detail-mark-read" id="mark-read-task" type="button" aria-label="标为已读" title="标为已读并从未读区域移出" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M5.5 8.2 7.2 9.9 10.7 6.3"/></svg><span>已读</span></button><div class="detail-actions"><button class="pill-toggle icon-action" id="session-schedule-btn" type="button" aria-label="为此会话设定时提醒" title="为此会话设定时提醒" aria-haspopup="dialog" aria-controls="schedules-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="6.25"/><path d="M9 5.5V9l2.5 1.5"/></svg></button><button class="pill-toggle icon-action" id="share-session-btn" type="button" aria-label="分享会话" title="生成端到端加密单会话分享链接"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2.75v8.25"/><path d="m5.75 6 3.25-3.25L12.25 6"/><path d="M3.75 10.5v3.25a1.5 1.5 0 0 0 1.5 1.5h7.5a1.5 1.5 0 0 0 1.5-1.5V10.5"/></svg><span class="sr-only">分享</span></button><button class="pill-toggle icon-action" id="team-mode-btn" type="button" aria-pressed="false" aria-label="开启多 Agent" title="开启或配置多 Agent 跨宿主协同编队"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6.75" cy="6.25" r="2.25"/><path d="M2.5 14.25a4.25 4.25 0 0 1 8.5 0"/><circle cx="12.5" cy="6.75" r="1.75"/><path d="M12.25 10.25a3.25 3.25 0 0 1 3.25 3.25v.75"/></svg><span class="action-badge" id="team-mode-badge" hidden></span><span class="sr-only" id="team-mode-label">协同编队</span></button><button class="pill-toggle icon-action" id="final-only-btn" type="button" aria-pressed="false" aria-label="精简过程" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h12"/><path d="M5.25 9h7.5"/><path d="M7.5 13h3"/></svg><span class="sr-only">精简过程</span></button><button class="pill-toggle icon-action" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" aria-label="查找" title="在当前对话中查找（⌘F）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="m11.8 11.8 3.2 3.2"/></svg><span class="sr-only">查找</span></button><button class="pill-toggle icon-action pin-toggle" id="pin-task" type="button" aria-pressed="false" aria-label="置顶此会话" title="置顶此会话" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.8 3.2 14.8 7.2l-1.4 1.4-.9-.3-2.5 2.5.4 1.5-1.1 1.1-2.7-2.7-3.4 3.4"/><path d="M6.6 10.7 3.9 8l1.1-1.1 1.5.4 2.5-2.5-.3-.9 1.4-1.4"/></svg><span class="sr-only" id="pin-task-label">置顶</span></button><button id="auto-deploy-toggle" class="pill-toggle icon-action auto-deploy-toggle" type="button" aria-pressed="true" aria-label="合回后自动部署" title="合回后自动部署" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 11.5 5 10l2.75-4.25C9.5 3 12 2.5 15.5 2.5c0 3.5-.5 6-3.25 7.75L8 13z"/><path d="m6.25 8-2.5.25L2.5 11.5l3.25-.75M10 11.75l-.25 2.5L6.5 15.5l.75-3.25M4.25 13.75l-1.5 1.5"/><circle cx="11.5" cy="6.5" r="1"/></svg><span class="sr-only" id="auto-deploy-toggle-label">合回后自动部署</span></button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" aria-label="更多操作" title="重命名会话 / 复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档"><svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true"><circle cx="4" cy="9" r="1.35"/><circle cx="9" cy="9" r="1.35"/><circle cx="14" cy="9" r="1.35"/></svg></button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="detail-rename-btn" type="button" role="menuitem">重命名会话</button><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><section class="detail-watches" id="detail-watches" aria-label="异步守望" hidden></section><section class="detail-topic-bar" id="detail-topic-bar" aria-label="群组与话题信息" hidden></section><section class="worktree-detail" id="worktree-detail" aria-label="Git Worktree" hidden></section><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
+  <section class="detail" aria-label="任务对话"><button type="button" class="pill-toggle sidebar-empty-expand-btn" id="sidebar-empty-expand-btn" aria-label="展开会话列表" title="展开左侧会话列表（⌘\）" aria-expanded="false" aria-controls="sidebar" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11m3-8 2.5 2.5-2.5 2.5"/></svg><span>展开会话列表</span></button><header class="detail-head" id="detail-head" hidden><button type="button" class="pill-toggle icon-action sidebar-expand-btn" id="sidebar-expand-btn" aria-label="展开会话列表" title="展开左侧会话列表（⌘\）" aria-expanded="false" aria-controls="sidebar" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11m3-8 2.5 2.5-2.5 2.5"/></svg></button><div class="detail-title-wrap" id="detail-title-wrap"><div class="detail-title-line"><h2 class="detail-title" id="detail-title"></h2><button class="icon-rename" id="rename-task-inline" type="button" aria-label="重命名会话" title="重命名会话" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/><path d="M9.8 4.2l2 2"/></svg></button></div><div class="detail-title-editor" id="detail-title-editor" hidden><span class="detail-title-proj" id="detail-title-proj" hidden></span><input type="text" class="detail-title-input" id="detail-title-input" maxlength="120" autocomplete="off" spellcheck="false" placeholder="输入会话名称（留空恢复默认）" aria-label="重命名会话"><button class="detail-title-btn primary" id="detail-title-save" type="button">保存</button><button class="detail-title-btn" id="detail-title-cancel" type="button">取消</button><button class="detail-title-btn reset" id="detail-title-reset" type="button" hidden>恢复默认</button><span class="detail-title-error" id="detail-title-error" role="alert" hidden></span></div><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span class="detail-archive-binding" id="detail-archive-binding" hidden></span><span id="detail-usage"></span></div></div><span class="context-usage" id="detail-context-usage" hidden></span><button class="pill-toggle draft-discard-btn" id="draft-discard-btn" type="button" hidden>丢弃草稿</button><button class="pill-toggle detail-mark-read" id="mark-read-task" type="button" aria-label="标为已读" title="标为已读并从未读区域移出" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M5.5 8.2 7.2 9.9 10.7 6.3"/></svg><span>已读</span></button><div class="detail-actions"><button class="pill-toggle icon-action" id="session-schedule-btn" type="button" aria-label="为此会话设定时提醒" title="为此会话设定时提醒" aria-haspopup="dialog" aria-controls="schedules-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="6.25"/><path d="M9 5.5V9l2.5 1.5"/></svg></button><button class="pill-toggle icon-action" id="share-session-btn" type="button" aria-label="分享会话" title="生成端到端加密单会话分享链接"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2.75v8.25"/><path d="m5.75 6 3.25-3.25L12.25 6"/><path d="M3.75 10.5v3.25a1.5 1.5 0 0 0 1.5 1.5h7.5a1.5 1.5 0 0 0 1.5-1.5V10.5"/></svg><span class="sr-only">分享</span></button><button class="pill-toggle icon-action" id="team-mode-btn" type="button" aria-pressed="false" aria-label="开启多 Agent" title="开启或配置多 Agent 跨宿主协同编队"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6.75" cy="6.25" r="2.25"/><path d="M2.5 14.25a4.25 4.25 0 0 1 8.5 0"/><circle cx="12.5" cy="6.75" r="1.75"/><path d="M12.25 10.25a3.25 3.25 0 0 1 3.25 3.25v.75"/></svg><span class="action-badge" id="team-mode-badge" hidden></span><span class="sr-only" id="team-mode-label">协同编队</span></button><button class="pill-toggle icon-action" id="final-only-btn" type="button" aria-pressed="false" aria-label="精简过程" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h12"/><path d="M5.25 9h7.5"/><path d="M7.5 13h3"/></svg><span class="sr-only">精简过程</span></button><button class="pill-toggle icon-action" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" aria-label="查找" title="在当前对话中查找（⌘F）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="m11.8 11.8 3.2 3.2"/></svg><span class="sr-only">查找</span></button><button class="pill-toggle icon-action pin-toggle" id="pin-task" type="button" aria-pressed="false" aria-label="置顶此会话" title="置顶此会话" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.8 3.2 14.8 7.2l-1.4 1.4-.9-.3-2.5 2.5.4 1.5-1.1 1.1-2.7-2.7-3.4 3.4"/><path d="M6.6 10.7 3.9 8l1.1-1.1 1.5.4 2.5-2.5-.3-.9 1.4-1.4"/></svg><span class="sr-only" id="pin-task-label">置顶</span></button><button id="auto-deploy-toggle" class="pill-toggle icon-action auto-deploy-toggle" type="button" aria-pressed="true" aria-label="合回后自动部署" title="合回后自动部署" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 11.5 5 10l2.75-4.25C9.5 3 12 2.5 15.5 2.5c0 3.5-.5 6-3.25 7.75L8 13z"/><path d="m6.25 8-2.5.25L2.5 11.5l3.25-.75M10 11.75l-.25 2.5L6.5 15.5l.75-3.25M4.25 13.75l-1.5 1.5"/><circle cx="11.5" cy="6.5" r="1"/></svg><span class="sr-only" id="auto-deploy-toggle-label">合回后自动部署</span></button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" aria-label="更多操作" title="重命名会话 / 复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档"><svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true"><circle cx="4" cy="9" r="1.35"/><circle cx="9" cy="9" r="1.35"/><circle cx="14" cy="9" r="1.35"/></svg></button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="detail-rename-btn" type="button" role="menuitem">重命名会话</button><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><button class="more-item" id="detail-archive-open" type="button" role="menuitem" hidden>查看关联问题档案</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><section class="detail-watches" id="detail-watches" aria-label="异步守望" hidden></section><section class="detail-topic-bar" id="detail-topic-bar" aria-label="群组与话题信息" hidden></section><section class="worktree-detail" id="worktree-detail" aria-label="Git Worktree" hidden></section><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
     <div class="composer-area" id="composer-area" hidden><button type="button" class="scroll-bottom-btn" id="scroll-bottom-btn" hidden aria-label="跳到最新消息" title="跳到最新消息"><span class="scroll-bottom-arrow" aria-hidden="true"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3.5v10.5"/><path d="m4.5 9.8 4.5 4.5 4.5-4.5"/></svg></span><span class="scroll-bottom-label" id="scroll-bottom-label" hidden>有新消息</span></button><div class="composer-inner"><div class="sync-state" id="sync-state" role="status" hidden></div>
       <div class="approval" id="confirmation-review" hidden><div id="confirmation-review-text">请先查看上方模型对需求的复述。确认后才会执行原任务。</div><div class="approval-actions"><button id="confirm-execute" type="button">确认执行</button><button id="edit-requirement" type="button">修改需求</button><button id="cancel-execute" type="button">取消本次需求</button></div></div>
       <div class="approval" id="approval" hidden><div id="approval-detail"></div><div class="approval-actions"><button id="approve" type="button">批准一次</button><button id="decline" type="button">拒绝</button></div><div class="approval-error" id="approval-error" role="alert" hidden></div></div>
@@ -7095,7 +7117,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     function syncSession(task, { hadEvent = false } = {}) {
       syncDeviceScope();
       if (!task || !task.session_id) return Promise.resolve([]);
-      const hasApprovalSignals = Number(task.pending_approvals || 0) > 0 || Boolean(task.permission_tier);
+      const hasApprovalSignals = Number(task.pending_approvals || 0) > 0 || Boolean(task.needs_approval || task.permission_tier);
       if (hasApprovalSignals) capabilities2?.set({ approvals: true });
       if (capabilities2 && capabilities2.get().approvals === false && !hasApprovalSignals) {
         return Promise.resolve([]);
@@ -11325,6 +11347,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       session_followup: "唤醒会话",
       new_session: "新建会话",
       script_check: "托管脚本",
+      session_watch: "会话守望",
       once: "一次性",
       cron: "Cron",
       interval: "固定间隔",
@@ -11942,6 +11965,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       session_followup: "Resume a session",
       new_session: "Start a session",
       script_check: "Run a managed script",
+      session_watch: "Watch a session",
       once: "Once",
       cron: "Cron",
       interval: "Fixed interval",
@@ -12709,7 +12733,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     referrer.content = "no-referrer";
     const bridge = parsed.createElement("script");
     const id = JSON.stringify(String(channelId)).replace(/</g, "\\u003c");
-    bridge.textContent = `(${visualFrameBridge})(${id},${JSON.stringify(mode === "lightbox" ? "lightbox" : "chat")},${MIN_HEIGHT},${MAX_HEIGHT},${Boolean(reportInitialHeight)});`;
+    bridge.textContent = mode === "extension" ? `window.__TOWER_PANEL_CHANNEL__ = ${id};` : `(${visualFrameBridge})(${id},${JSON.stringify(mode === "lightbox" ? "lightbox" : "chat")},${MIN_HEIGHT},${MAX_HEIGHT},${Boolean(reportInitialHeight)});`;
     parsed.head.prepend(policy, referrer, bridge);
     return "<!doctype html>\n" + parsed.documentElement.outerHTML;
   }
@@ -22674,6 +22698,366 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     };
   }
 
+  // web/src/extension-panels/index.js
+  var ROOT = "/api/extensions/panels";
+  var ID = /^[A-Za-z0-9._-]{1,128}$/;
+  var PATH = /^[A-Za-z0-9._/-]{1,256}$/;
+  var validId = (value) => typeof value === "string" && ID.test(value);
+  var isObject = (value) => value && typeof value === "object" && !Array.isArray(value);
+  var panelPath = (id) => ROOT + "/" + encodeURIComponent(id);
+  function safeUrl(raw) {
+    if (typeof raw !== "string") return null;
+    try {
+      const url = new URL(raw);
+      return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password ? url.href : null;
+    } catch {
+      return null;
+    }
+  }
+  function createExtensionPanels({
+    net: net2,
+    i18n: i18n2,
+    themes: themes2,
+    document: doc2 = globalThis.document,
+    window: win = globalThis,
+    isGuest: isGuest2 = () => false,
+    basePath = pageBase(doc2),
+    onNotify,
+    copyText
+  } = {}) {
+    const text = (key, fallback) => i18n2?.t?.("extensionPanels." + key, null, fallback) ?? fallback;
+    let panels = [];
+    let button, discovery, active, dialog, heading, tabs, content, opener, unbindSwitch;
+    let destroyed = false;
+    let sequence = 0;
+    function element(tag, className, label) {
+      const node = doc2.createElement(tag);
+      if (className) node.className = className;
+      if (label) node.textContent = label;
+      return node;
+    }
+    function action(label, fn, className = "") {
+      const node = element("button", className, label);
+      node.type = "button";
+      node.addEventListener("click", fn);
+      return node;
+    }
+    function publish(next) {
+      const changed = JSON.stringify(next) !== JSON.stringify(panels);
+      panels = next;
+      if (button) {
+        const title = panels.length === 1 ? panels[0].title : text("title", "扩展面板");
+        button.hidden = destroyed || isGuest2() || !panels.length;
+        button.title = title;
+        button.setAttribute("aria-label", title);
+      }
+      if (changed) doc2.dispatchEvent(new win.Event("tower-extension-panels-change"));
+    }
+    async function read(path, signal) {
+      const response = await net2.request(path, { signal });
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      const result = await response.json();
+      if (result?.ok !== true) throw new Error("Invalid panel response");
+      return result;
+    }
+    async function refresh() {
+      discovery?.abort();
+      if (destroyed || isGuest2()) {
+        publish([]);
+        close();
+        return;
+      }
+      const request = new AbortController();
+      discovery = request;
+      try {
+        const result = await read(ROOT, request.signal);
+        if (request.signal.aborted || isGuest2()) return;
+        const known = /* @__PURE__ */ new Map();
+        for (const panel of Array.isArray(result.panels) ? result.panels : []) {
+          if (validId(panel?.id) && typeof panel.title === "string" && panel.title.trim() && !known.has(panel.id)) {
+            known.set(panel.id, { id: panel.id, title: panel.title, icon: panel.icon });
+          }
+        }
+        publish([...known.values()]);
+        if (active && !known.has(active.panel.id)) close();
+        else if (active) updateHeader(active.panel);
+      } catch {
+        if (!request.signal.aborted) {
+          publish([]);
+          close();
+        }
+      } finally {
+        if (discovery === request) discovery = null;
+      }
+    }
+    function hasPanel(id) {
+      return !destroyed && !isGuest2() && panels.some((panel) => panel.id === id);
+    }
+    const onEntry = () => open(panels[0]?.id);
+    function bindBoard(binding = {}) {
+      button?.removeEventListener("click", onEntry);
+      unbindSwitch?.();
+      button = binding.button;
+      button?.addEventListener("click", onEntry);
+      publish(panels);
+      unbindSwitch = binding.computers?.subscribeSwitch?.(() => {
+        discovery?.abort();
+        close();
+        publish([]);
+        queueMicrotask(refresh);
+      });
+      return refresh();
+    }
+    function stop(state) {
+      if (!state) return;
+      active = null;
+      state.controller.abort();
+      win.clearTimeout(state.readyTimer);
+      win.clearTimeout(state.fallbackTimer);
+      for (const { controller, timer } of state.requests.values()) {
+        win.clearTimeout(timer);
+        controller.abort();
+      }
+      state.requests.clear();
+      state.frame?.remove();
+    }
+    function close() {
+      stop(active);
+      if (!dialog) return;
+      const node = dialog;
+      dialog = heading = tabs = content = null;
+      if (node.open) node.close();
+      node.remove();
+      if (opener?.isConnected) opener.focus();
+      opener = null;
+    }
+    function mountDialog() {
+      if (dialog) return;
+      opener = doc2.activeElement;
+      dialog = element("dialog", "extension-panels-dialog");
+      dialog.id = "extension-panels-dialog";
+      dialog.setAttribute("aria-labelledby", "extension-panels-title");
+      const header = element("header", "extension-panels-header");
+      heading = element("h2", "extension-panels-title");
+      heading.id = "extension-panels-title";
+      tabs = element("nav", "extension-panels-tabs");
+      tabs.setAttribute("aria-label", text("title", "扩展面板"));
+      const controls = element("div", "extension-panels-actions");
+      controls.append(
+        action(text("refresh", "刷新"), () => active && load(active.panel, active.itemId)),
+        action(text("close", "关闭"), close)
+      );
+      header.append(heading, tabs, controls);
+      content = element("div", "extension-panels-content");
+      dialog.append(header, content);
+      dialog.addEventListener("cancel", (event) => {
+        event.preventDefault();
+        close();
+      });
+      dialog.addEventListener("click", (event) => {
+        if (event.target === dialog) close();
+      });
+      (doc2.getElementById("console-modal-root") || doc2.body).append(dialog);
+      dialog.showModal();
+    }
+    function updateHeader(panel) {
+      const icon = doc2.createElementNS("http://www.w3.org/2000/svg", "svg");
+      icon.setAttribute("viewBox", "0 0 24 24");
+      icon.setAttribute("aria-hidden", "true");
+      const outline = doc2.createElementNS("http://www.w3.org/2000/svg", "path");
+      outline.setAttribute("d", panel.icon === "archive" ? "M4 8h16v12H4zM3 4h18v4H3zM9 12h6" : "M3 4h18v16H3zM3 9h18M9 9v11");
+      icon.append(outline);
+      heading.replaceChildren(icon, doc2.createTextNode(panel.title));
+      tabs.hidden = panels.length < 2;
+      tabs.replaceChildren(...tabs.hidden ? [] : panels.map((entry) => {
+        const tab = action(entry.title, () => open(entry.id));
+        tab.setAttribute("aria-current", entry.id === panel.id ? "true" : "false");
+        return tab;
+      }));
+    }
+    function status(label) {
+      const node = element("div", "extension-panels-status", label);
+      node.setAttribute("role", "status");
+      content.replaceChildren(node);
+      return node;
+    }
+    function showError(state, error) {
+      if (active !== state || isGuest2()) return;
+      state.frame?.remove();
+      state.frame = null;
+      win.clearTimeout(state.readyTimer);
+      const node = status(text("loadFailed", "面板加载失败"));
+      if (error?.message) node.append(element("span", "", error.message));
+      node.append(action(text("retry", "重试"), () => load(state.panel, state.itemId)));
+    }
+    function send(state, type, fields) {
+      if (active !== state || isGuest2() || !state.frame?.contentWindow) return;
+      state.frame.contentWindow.postMessage({ type, channelId: state.channelId, ...fields }, "*");
+    }
+    function mountFrame(state, url, fallback) {
+      state.frame?.remove();
+      const frame = element("iframe", "extension-panels-frame");
+      const channelId = win.crypto?.randomUUID?.() || "panel-" + ++sequence + "-" + Math.random().toString(36).slice(2);
+      const html = prepareVisualHtmlDocument(state.html, channelId, {
+        mode: "extension",
+        parser: new win.DOMParser()
+      });
+      state.channelId = channelId;
+      state.frame = frame;
+      state.preparedHtml = html;
+      state.rendered = state.ready = false;
+      frame.hidden = true;
+      frame.title = state.panel.title;
+      frame.setAttribute("sandbox", "allow-scripts");
+      frame.setAttribute("referrerpolicy", "no-referrer");
+      const retry = () => {
+        if (active !== state || state.frame !== frame || state.rendered) return;
+        win.clearTimeout(state.readyTimer);
+        win.clearTimeout(state.fallbackTimer);
+        if (fallback) {
+          try {
+            mountFrame(state, fallback, null);
+          } catch (error) {
+            showError(state, error);
+          }
+        } else showError(state, new Error(text("sandboxUnavailable", "沙箱未响应")));
+      };
+      frame.addEventListener("error", retry);
+      if (fallback) frame.addEventListener("load", () => {
+        if (active === state && state.frame === frame && !state.rendered) {
+          state.fallbackTimer = win.setTimeout(retry, 250);
+        }
+      }, { once: true });
+      state.readyTimer = win.setTimeout(retry, 1e4);
+      frame.src = url + "#" + channelId;
+      content.append(frame);
+    }
+    async function load(panel, itemId) {
+      if (!hasPanel(panel.id)) return;
+      stop(active);
+      mountDialog();
+      const state = { panel, itemId, controller: new AbortController(), requests: /* @__PURE__ */ new Map() };
+      active = state;
+      updateHeader(panel);
+      state.loading = status(text("loading", "正在加载面板…"));
+      try {
+        const result = await read(panelPath(panel.id) + "/page", state.controller.signal);
+        if (active !== state || isGuest2()) return;
+        if (typeof result.html !== "string" || !result.html.trim()) throw new Error("Invalid panel document");
+        state.html = result.html;
+        state.panel = { ...panel, title: typeof result.title === "string" && result.title.trim() ? result.title : panel.title };
+        updateHeader(state.panel);
+        const url = resolveSandboxPath(doc2, basePath);
+        mountFrame(state, url, sandboxFallbackPath(url));
+      } catch (error) {
+        showError(state, error);
+      }
+    }
+    function open(panelId, { itemId } = {}) {
+      if (!hasPanel(panelId)) return;
+      const target = validId(itemId) ? itemId : null;
+      if (active?.panel.id === panelId) {
+        active.itemId = target;
+        if (active.ready) send(active, "tower-ext-navigate", { itemId: target });
+        return;
+      }
+      return load(panels.find((panel) => panel.id === panelId), target);
+    }
+    async function rpc(state, message) {
+      const { reqId, method, path, query, body, timeoutMs } = message;
+      if (!validId(reqId) || state.requests.has(reqId)) return;
+      const reply = (ok, status2, data, error) => send(state, "tower-ext-rpc-reply", { reqId, ok, status: status2, data, error });
+      if (!["GET", "POST"].includes(method) || typeof path !== "string" || !PATH.test(path) || path.startsWith("/") || path.includes("//") || path.split("/").includes("..") || query != null && !isObject(query) || body != null && !isObject(body) || !Number.isInteger(timeoutMs) || timeoutMs < 1e3 || timeoutMs > 12e4) {
+        reply(false, 400, null, "Invalid panel request");
+        return;
+      }
+      const request = new AbortController();
+      const timer = win.setTimeout(() => request.abort(), timeoutMs + 2e3);
+      state.requests.set(reqId, { controller: request, timer });
+      try {
+        const response = await net2.request(panelPath(state.panel.id) + "/rpc", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ method, path, query: query ?? null, body: body ?? null, timeout_ms: timeoutMs }),
+          signal: request.signal
+        });
+        const result = await response.json().catch(() => null);
+        const upstream = response.ok && Number.isInteger(result?.status);
+        reply(
+          upstream && result.ok === true,
+          upstream ? result.status : response.status,
+          upstream ? result.data ?? null : null,
+          typeof result?.error === "string" ? result.error : void 0
+        );
+      } catch {
+        const timeout = request.signal.aborted;
+        reply(false, timeout ? 504 : 502, null, timeout ? "Panel request timed out" : "Panel request failed");
+      } finally {
+        win.clearTimeout(timer);
+        state.requests.delete(reqId);
+      }
+    }
+    async function receive(event) {
+      const state = active;
+      const message = event.data;
+      if (!state?.frame || isGuest2() || event.origin !== "null" || event.source !== state.frame.contentWindow) return;
+      if (message?.type === "tower-visual-ready" && message.id === state.channelId && !state.rendered) {
+        state.rendered = true;
+        win.clearTimeout(state.readyTimer);
+        win.clearTimeout(state.fallbackTimer);
+        state.frame.contentWindow.postMessage({ type: "tower-visual-render", id: state.channelId, html: state.preparedHtml }, "*");
+        state.preparedHtml = state.html = null;
+        state.readyTimer = win.setTimeout(() => {
+          if (!state.ready) showError(state, new Error(text("sandboxUnavailable", "沙箱未响应")));
+        }, 1e4);
+        return;
+      }
+      if (message?.channelId !== state.channelId || !state.rendered) return;
+      if (message.type === "tower-ext-ready" && !state.ready) {
+        state.ready = true;
+        win.clearTimeout(state.readyTimer);
+        state.frame.hidden = false;
+        state.loading?.remove();
+        send(state, "tower-ext-init", { theme: themes2?.current?.() || "classic", itemId: state.itemId });
+      } else if (state.ready) {
+        if (message.type === "tower-ext-rpc") await rpc(state, message);
+        if (message.type === "tower-ext-open-url") {
+          const url = safeUrl(message.url);
+          if (url) win.open(url, "_blank", "noopener,noreferrer");
+        }
+        if (message.type === "tower-ext-copy" && validId(message.reqId) && typeof message.text === "string") {
+          let ok = false;
+          try {
+            if (copyText) ok = Boolean(await copyText(message.text));
+            else if (win.navigator?.clipboard?.writeText) {
+              await win.navigator.clipboard.writeText(message.text);
+              ok = true;
+            }
+          } catch {
+          }
+          if (!ok) onNotify?.(text("copyFailed", "复制失败"));
+          send(state, "tower-ext-copy-reply", { reqId: message.reqId, ok });
+        }
+        if (message.type === "tower-ext-escape") close();
+      }
+    }
+    win.addEventListener("message", receive);
+    const unbindTheme = themes2?.subscribe?.((theme) => {
+      if (active?.ready) send(active, "tower-ext-theme", { theme });
+    });
+    function destroy() {
+      destroyed = true;
+      discovery?.abort();
+      close();
+      publish([]);
+      button?.removeEventListener("click", onEntry);
+      unbindSwitch?.();
+      unbindTheme?.();
+      win.removeEventListener("message", receive);
+    }
+    return { bindBoard, hasPanel, open, close, refresh, destroy };
+  }
+
   // web/src/schedules/index.js
   var API2 = "/api/schedules";
   var STATES = ["active", "paused", "paused_error", "completed"];
@@ -22946,7 +23330,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           { className: "detail-watch-card", dataset: { tone: limitPaused ? "warning" : errored ? "error" : "" } },
           group(
             node("strong", { text: watch.name }),
-            watchTag(watch.mode === "observe" ? "状态观测" : watch.mode === "predicate" ? "条件守望" : "定时复查"),
+            watchTag(watch.mode === "observe" ? "状态观测" : watch.mode === "session" ? "会话守望" : watch.mode === "predicate" ? "条件守望" : "定时复查"),
             watchStatusTag(watch),
             watch.stage ? watchTag(watch.stage) : null
           ),
@@ -24298,6 +24682,17 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     isRemote: () => computers.isActiveRemote(),
     onNotify: toast.show
   });
+  var extensionPanels = createExtensionPanels({
+    net,
+    i18n,
+    themes,
+    document: doc,
+    window: globalThis,
+    isGuest,
+    basePath: base,
+    onNotify: toast.show,
+    copyText: (text) => globalThis.copyText?.(text)
+  });
   var settings = createSettings({
     capabilitySync,
     isGuest,
@@ -24348,6 +24743,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         themes.dispose();
         health.destroy();
         schedules.destroy();
+        extensionPanels.destroy();
         capabilitySync.destroy();
         onboarding.close();
         toast.dispose();
@@ -24369,6 +24765,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     teamGate: { defaults: defaultFinalGate, renderEditor: renderFinalGateEditor },
     teamResearchRoute: { defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor },
     health,
+    extensionPanels,
     schedules,
     capabilitySync,
     quickLinks,
@@ -35064,10 +35461,30 @@ function safeArchiveBindingUrl(raw){
   }catch(e){return null}
 }
 
+const EXTENSION_ITEM_ID_RE=/^[A-Za-z0-9._-]{1,128}$/;
+function extensionItemId(value){
+  return typeof value==='string'&&EXTENSION_ITEM_ID_RE.test(value)?value:null
+}
+
 function renderDetailArchiveBinding(binding){
   const el=$('detail-archive-binding');
+  const menu=$('detail-archive-open');
+  const guest=typeof isShareGuest==='function'&&isShareGuest();
+  const title=guest?null:binding?.title;
+  const url=title?safeArchiveBindingUrl(binding.url):null;
+  const panel=typeof Tatai==='undefined'?null:Tatai.extensionPanels;
+  const inPanel=Boolean(title&&binding.panelId&&binding.itemId&&panel?.hasPanel?.(binding.panelId));
+  function openBinding(){
+    if(typeof isShareGuest==='function'&&isShareGuest())return;
+    if(typeof closeDetailMore==='function')closeDetailMore();
+    if(inPanel&&panel.hasPanel(binding.panelId))panel.open(binding.panelId,{itemId:binding.itemId});
+    else if(url)window.open(url,'_blank','noopener,noreferrer')
+  }
+  if(menu){
+    menu.hidden=!(inPanel||url);
+    menu.onclick=menu.hidden?null:openBinding
+  }
   if(!el)return;
-  const title=binding?.title;
   if(!title){
     if(!el.hidden||el.dataset.sig){
       el.hidden=true;
@@ -35076,13 +35493,15 @@ function renderDetailArchiveBinding(binding){
     }
     return
   }
-  const url=safeArchiveBindingUrl(binding.url);
-  const sig=JSON.stringify([title,url]);
+  const sig=JSON.stringify([title,url,inPanel?binding.panelId:null,inPanel?binding.itemId:null]);
   if(el.dataset.sig===sig)return;
-  const chip=document.createElement(url?'a':'span');
-  chip.className=url?'detail-archive-binding-link':'detail-archive-binding-chip';
-  chip.title='问题档案：'+title+(url?'（点击打开）':'');
-  if(url){
+  const chip=document.createElement(inPanel?'button':url?'a':'span');
+  chip.className=inPanel||url?'detail-archive-binding-link':'detail-archive-binding-chip';
+  chip.title='问题档案：'+title+(inPanel||url?'（点击打开）':'');
+  if(inPanel){
+    chip.type='button';
+    chip.onclick=openBinding
+  }else if(url){
     chip.href=url;
     chip.target='_blank';
     chip.rel='noopener noreferrer'
@@ -35203,7 +35622,10 @@ async function refreshArchiveBinding({force=false}={}){
   try{
     const data=await fetchBoardJson('/api/sessions/'+id+'/archive-binding',{signal:controller.signal});
     const title=typeof data?.binding?.title==='string'?data.binding.title.trim():'';
-    if(data?.ok===true&&data.bound===true&&title)binding={title,url:safeArchiveBindingUrl(data.binding.url)}
+    if(data?.ok===true&&data.bound===true&&title){
+      binding={title,url:safeArchiveBindingUrl(data.binding.url),
+        panelId:extensionItemId(data.binding.panel_id),itemId:extensionItemId(data.binding.item_id)}
+    }
   }catch(e){
     // The extension is optional, including when a remote board lacks this route.
   }finally{
@@ -35212,8 +35634,8 @@ async function refreshArchiveBinding({force=false}={}){
   if(controller.signal.aborted||selected!==id||key!==archiveBindingKey(id,findTask())
     ||(typeof selectionGeneration==='number'&&generation!==selectionGeneration)
     ||(typeof currentComputerEpoch==='function'&&epoch!==currentComputerEpoch()))return;
-  archiveBindingBySession.set(key,{binding,expiresAt:Date.now()+(binding?15000:5000)});
-  if(typeof showTask==='function'&&(cached?.binding?.title!==binding?.title||cached?.binding?.url!==binding?.url))showTask()
+  archiveBindingBySession.set(key,{binding,expiresAt:Date.now()+(binding?60000:30000)});
+  if(typeof showTask==='function'&&(['title','url','panelId','itemId'].some(field=>cached?.binding?.[field]!==binding?.[field])))showTask()
 }
 
 function syncTitleEditorUI(task){
@@ -40965,6 +41387,8 @@ const RECENT_HISTORY_PREFETCH_LIMIT=24;
 const REMOTE_PREFETCH_LIMIT=4;
 const REMOTE_OTHER_PREFETCH_LIMIT=2;
 const REMOTE_PREFETCH_CONCURRENCY=1;
+const REMOTE_RUNNING_PREFETCH_COOLDOWN_MS=9000;
+const remoteRunningPrefetchedAt=new Map();
 const LOCAL_PREFETCH_CONCURRENCY=3;
 let prefetchEpoch=null,prefetchAgain=false;
 
@@ -41122,7 +41546,7 @@ function hasFreshPrefetch(task,cached){
 }
 
 function prefetchPriority(task,completed=pendingCompletedPrefetches(),scope=activeConversationCacheScope()){
-  if(isPriorityCompletedPrefetch(task,completed))return 0;
+  if(task.unread||isPriorityCompletedPrefetch(task,completed))return 0;
   if(messageCache.openedAt?.(task.session_id,scope)||isActiveConversation(task))return 1;
   return 2
 }
@@ -41145,6 +41569,9 @@ async function prefetchConversations(completedIds=[]){
     const canContinue=()=>epoch===prefetchComputerEpoch()&&document.visibilityState!=='hidden';
     const canRequest=()=>canContinue()&&!foregroundMessagesBusy();
     const remote=isRemoteBoardTransport();
+    const cutoff=Date.now()-REMOTE_RUNNING_PREFETCH_COOLDOWN_MS;
+    for(const [key,at] of remoteRunningPrefetchedAt)if(at<=cutoff)remoteRunningPrefetchedAt.delete(key);
+    const running=task=>task.status==='running'||task.status==='launching'||task.team?.status==='running';
     const concurrency=remote?REMOTE_PREFETCH_CONCURRENCY:LOCAL_PREFETCH_CONCURRENCY;
     let remaining=remote?REMOTE_PREFETCH_LIMIT:CONVERSATION_PREFETCH_LIMIT;
     let remoteOther=REMOTE_OTHER_PREFETCH_LIMIT;
@@ -41165,6 +41592,8 @@ async function prefetchConversations(completedIds=[]){
         if(hasFreshPrefetch(task,cached))completed.delete(task.session_id);
         const priority=prefetchPriority(task,completed);
         if(remote&&priority!==0&&!canPrefetchRemoteDelta(task,cached))continue;
+        if(remote&&priority===1&&running(task)&&cached&&
+          remoteRunningPrefetchedAt.has(prefetchSessionKey(task.session_id)))continue;
         if(priority!==2||task.status==='completed')byPriority[priority].push(task);
       }
       for(const id of completed)if(!available.has(id))completed.delete(id);
@@ -41196,9 +41625,13 @@ async function prefetchConversations(completedIds=[]){
             const task=tasks.find(t=>t.session_id===candidate.session_id);
             if(task?.content_stamp===candidate.content_stamp&&task.session_id!==selected&&!task.board_archived
               &&!hasFreshPrefetch(task,messageCache.peek?.(task.session_id))){
-              await prefetchSession(task,{
+              const key=prefetchSessionKey(task.session_id);
+              const result=await prefetchSession(task,{
                 scheduled:true,incrementalOnly:remote&&(priority!==0||!task.unread),canRequest,claimRequest,
               });
+              if(result&&remote&&running(task)&&canContinue()&&task.session_id!==selected){
+                remoteRunningPrefetchedAt.set(key,Date.now())
+              }
             }
           }
         }
@@ -41357,16 +41790,43 @@ async function syncHiddenSummary(){
   }
 }
 
-function kick(){
-  if(resumeQueued||boardUpdatesHidden())return;
-  if(typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.markEventDirty==='function')Tatai.approvals.markEventDirty();
-  if(typeof Tatai!=='undefined'&&Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
+const REMOTE_BACKGROUND_REFRESH_MS=1200;
+let kickFast=false;
+
+function remoteBackgroundDelay(epoch){
+  return typeof lastListRefreshEpoch!=='undefined'&&lastListRefreshEpoch===epoch
+    ?Math.max(0,lastListRefreshAt+REMOTE_BACKGROUND_REFRESH_MS-Date.now()):0
+}
+
+function scheduleBoardKick(backgroundOnly,{debounce=true}={}){
+  if(boardUpdatesHidden())return;
+  const remote=!!(Tatai.net?.isRelay||Tatai.computers?.isActiveRemote?.());
+  if(backgroundOnly&&kickTimer!==null)return;
   clearTimeout(kickTimer);
-  const remote=typeof Tatai!=='undefined'&&(Tatai.net?.isRelay||Tatai.computers?.isActiveRemote?.());
+  kickFast=!backgroundOnly;
+  const epoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
+  const remaining=backgroundOnly&&remote?remoteBackgroundDelay(epoch):0;
+  const delay=remaining||(!debounce?0:remote?350:120);
   kickTimer=setTimeout(()=>{
     kickTimer=null;
-    if(!boardUpdatesHidden())refresh();
-  },remote?350:120)
+    const fast=kickFast;
+    kickFast=false;
+    if(!boardUpdatesHidden()&&(typeof isCurrentComputerEpoch!=='function'||isCurrentComputerEpoch(epoch))){
+      refresh({backgroundOnly:!fast})
+    }
+  },delay)
+}
+
+function kick({changedSids=null}={}){
+  if(resumeQueued||boardUpdatesHidden())return;
+  const remote=!!(Tatai.net?.isRelay||Tatai.computers?.isActiveRemote?.());
+  const backgroundOnly=remote&&Array.isArray(changedSids)&&typeof selected!=='undefined'&&!!selected
+    &&!changedSids.includes(selected);
+  if(!backgroundOnly){
+    Tatai.approvals?.markEventDirty?.();
+    if(Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.()
+  }
+  scheduleBoardKick(backgroundOnly)
 }
 
 let lastEventAt=0,resumeQueued=null;
@@ -41400,7 +41860,7 @@ function onActiveComputerEvent(evt){
   }
   if(previous!==undefined ? previous===token : evt.initial)return;
   if(boardUpdatesHidden())queueHiddenSummary();
-  else kick();
+  else kick({changedSids:evt.source==='sse'?evt.changedSids??null:null});
 }
 
 function connectEvents(){
@@ -41430,7 +41890,7 @@ function connectEvents(){
   const stale=src=>src!==eventSource||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch));
   try{
     eventSource?.close();
-    let last=null;
+    let last=null,pendingDelta=null,recovering=false;
     lastEventAt=Date.now();
     const source=eventSource=Tatai.net.events('/api/events');
     const markLive=()=>{
@@ -41443,18 +41903,34 @@ function connectEvents(){
     };
     source.onopen=()=>{if(!stale(source))markLive()};
     source.addEventListener?.('ping',()=>{if(!stale(source))markLive()});
+    if(!guest)source.addEventListener?.('delta',e=>{
+      if(stale(source))return;
+      pendingDelta=null;
+      try{pendingDelta=JSON.parse(e.data)}catch(e){}
+    });
     source.onmessage=e=>{
       if(stale(source))return;
       markLive();
-      const changed=last!==null&&e.data!==last;
+      const changed=last!==null&&(e.data!==last||recovering);
+      const dot=e.data.lastIndexOf('.');
+      const suffix=e.data.slice(dot+1);
+      const seq=dot>=0&&/^\d+$/.test(suffix)?Number(suffix):NaN;
+      const changedSids=!recovering&&Number.isSafeInteger(seq)&&pendingDelta?.seq===seq
+        &&Array.isArray(pendingDelta.sids)&&pendingDelta.sids.every(sid=>typeof sid==='string'&&sid)
+        ?pendingDelta.sids:null;
+      pendingDelta=null;
+      recovering=false;
       last=e.data;
       if(changed){
         if(boardUpdatesHidden())queueHiddenSummary();
-        else kick()
+        else kick({changedSids})
       }
     };
     source.onerror=()=>{
-      if(stale(source)||!liveEvents||streamErrorTimer!==null)return;
+      if(stale(source))return;
+      pendingDelta=null;
+      recovering=!guest&&last!==null;
+      if(!liveEvents||streamErrorTimer!==null)return;
       streamErrorTimer=setTimeout(()=>{
         streamErrorTimer=null;
         if(stale(source))return;
@@ -42436,17 +42912,38 @@ async function sendFollowup(item){
 }
 // Refreshing the session list.
 
-function refresh(){
+let refreshAgainOnlyBackground=true;
+let lastListRefreshAt=-Infinity,lastListRefreshEpoch=null;
+let selectedAuxSync=null;
+
+function refresh({backgroundOnly=false}={}){
   if(globalThis.document?.visibilityState==='hidden')return;
-  if(refreshBusy){refreshAgain=true;return refreshBusy}
+  if(!backgroundOnly&&typeof kickTimer!=='undefined'&&kickTimer!==null){
+    clearTimeout(kickTimer);
+    kickTimer=null
+  }
+  if(refreshBusy){
+    refreshAgainOnlyBackground=(!refreshAgain||refreshAgainOnlyBackground)&&backgroundOnly;
+    refreshAgain=true;
+    return refreshBusy
+  }
   const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   const job=(async()=>{
     try{
-      do{
+      for(;;){
         refreshAgain=false;
-        await refreshOnce(myEpoch,{visibleOnly:true});
-        if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))break
-      }while(refreshAgain&&globalThis.document?.visibilityState!=='hidden')
+        lastListRefreshAt=Date.now();
+        lastListRefreshEpoch=myEpoch;
+        await refreshOnce(myEpoch,{visibleOnly:true,selectedEventDirty:!backgroundOnly});
+        if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))break;
+        if(!refreshAgain||globalThis.document?.visibilityState==='hidden')break;
+        backgroundOnly=refreshAgainOnlyBackground;
+        if(backgroundOnly&&typeof remoteBackgroundDelay==='function'&&remoteBackgroundDelay(myEpoch)>0){
+          refreshAgain=false;
+          scheduleBoardKick(true,{debounce:false});
+          break
+        }
+      }
     }finally{if(refreshBusy===job)refreshBusy=null}
   })();
   refreshBusy=job;
@@ -42571,7 +43068,15 @@ function applySessionsResponsePayload(syncState,data){
   return syncState.order.map(sid=>syncState.rowsById.get(sid)).filter(Boolean).map(row=>({...row}))
 }
 
-function selectedListSyncState(current,{cachedBehind,syncSigChanged,statusChanged}){
+function selectedOutboxSignature(task){
+  return Array.isArray(task?.pending_outbox)
+    ?task.pending_outbox.map(x=>(x?.requestId||'')+':'+(x?.state||'')+':'+(x?.updatedAt||'')).join('|'):''
+}
+
+function selectedListSyncState(current,{
+  cachedBehind,syncSigChanged,statusChanged,questionsChanged=false,selectedEventDirty=true,
+  lastQuestionsAt=-Infinity,lastFollowupAt=-Infinity,
+}){
   const isEffectiveRunning=!!(current?.team
     ?current.team.status==='running'
     :current?.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status)));
@@ -42580,9 +43085,12 @@ function selectedListSyncState(current,{cachedBehind,syncSigChanged,statusChange
   const changed=!!(current?.content_stamp&&current.content_stamp!==shownStamp)
     ||cachedBehind||syncSigChanged||statusChanged;
   const behind=!current?.content_stamp||changed||syncFailed||(active&&Date.now()-lastMessagesAt>10000);
-  const questions=active||changed||!!current?.pending_questions?.length
-    ||(typeof questionGroups!=='undefined'&&questionGroups.length>0);
-  return {isEffectiveRunning,behind,questions,followupActive:active&&!behind}
+  const now=Date.now();
+  const questions=changed||questionsChanged||!!current?.pending_questions?.length
+    ||(typeof questionGroups!=='undefined'&&questionGroups.length>0)
+    ||(active&&(selectedEventDirty||now-lastQuestionsAt>=15000));
+  const followupActive=active&&!behind&&(selectedEventDirty||now-lastFollowupAt>=10000);
+  return {isEffectiveRunning,behind,questions,followupActive}
 }
 
 function shouldRefreshListedMessages(current,{behind,statusChanged,syncSigChanged}){
@@ -42621,7 +43129,7 @@ function renderRelayConnectionStatus(state){
   dot?.classList?.toggle?.('recovering',recovering)
 }
 
-async function refreshOnce(expectedEpoch,{visibleOnly=false,forceIncludeArchived=false}={}){
+async function refreshOnce(expectedEpoch,{visibleOnly=false,forceIncludeArchived=false,selectedEventDirty=true}={}){
   const myEpoch=expectedEpoch!==undefined?expectedEpoch:(typeof currentComputerEpoch==='function'?currentComputerEpoch():'');
   const startedAt=Date.now();
   const relay=typeof Tatai!=='undefined'?Tatai.relay:null;
@@ -42660,7 +43168,7 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false,forceIncludeArchived
         return;
       }
       showTask();
-      const pendingSig=Array.isArray(current.pending_outbox)?current.pending_outbox.map(x=>(x?.requestId||'')+':'+(x?.state||'')+':'+(x?.updatedAt||'')).join('|'):'';
+      const pendingSig=selectedOutboxSignature(current);
       const curSyncSig=current.session_id+'|'+(current.content_stamp||'')+'|'+pendingSig;
       const syncSigChanged=!!(lastSelectedSyncSig&&lastSelectedSyncSig.startsWith(current.session_id+'|')&&lastSelectedSyncSig!==curSyncSig);
       lastSelectedSyncSig=curSyncSig;
@@ -42702,7 +43210,7 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false,forceIncludeArchived
     if(syncState.excludedArchived&&!forceIncludeArchived&&!selected&&!draft&&typeof pathSelection==='function'){
       const wanted=pathSelection();
       if(wanted&&!rawSessions.some(x=>x.session_id===wanted)){
-        return await refreshOnce(myEpoch,{visibleOnly,forceIncludeArchived:true})
+        return await refreshOnce(myEpoch,{visibleOnly,forceIncludeArchived:true,selectedEventDirty})
       }
     }
     const previousStates=new Map(tasks.map(t=>[t.session_id,{status:t.status,stamp:t.content_stamp}]));
@@ -42766,15 +43274,26 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false,forceIncludeArchived
       showTask();
       if(selected&&!draft&&typeof refreshArchiveBinding==='function')void refreshArchiveBinding();
       if(!selected&&!draft&&!tasks.length&&messages?.firstElementChild?.classList?.contains?.('conv-loading-shell'))messages.replaceChildren(empty('请选择左侧任务'));
-      const pendingSig=Array.isArray(current?.pending_outbox)?current.pending_outbox.map(x=>(x?.requestId||'')+':'+(x?.state||'')+':'+(x?.updatedAt||'')).join('|'):'';
+      const pendingSig=selectedOutboxSignature(current);
       const curSyncSig=selected&&!draft?(selected+'|'+(current?.content_stamp||'')+'|'+pendingSig):'';
-      const syncSigChanged=!!(selected&&!draft&&lastSelectedSyncSig&&lastSelectedSyncSig.startsWith(selected+'|')&&lastSelectedSyncSig!==curSyncSig);
+      const syncSigChanged=!!(selected&&!draft&&((lastSelectedSyncSig.startsWith(selected+'|')&&lastSelectedSyncSig!==curSyncSig)
+        ||(previousSelected&&selectedOutboxSignature(previousSelected)!==pendingSig)));
       lastSelectedSyncSig=curSyncSig;
       const cachedSel=selected&&typeof messageCache!=='undefined'&&typeof messageCache?.peek==='function'?messageCache.peek(selected):null;
       const cachedBehind=!!(cachedSel?.stamp&&current?.content_stamp&&cachedSel.stamp!==current.content_stamp);
       const previous=current&&previousStates.get(current.session_id);
       const statusChanged=!!(previous&&previous.status!==current.status);
-      const {isEffectiveRunning,behind,questions,followupActive}=selectedListSyncState(current,{cachedBehind,syncSigChanged,statusChanged});
+      const generation=typeof selectionGeneration==='number'?selectionGeneration:null;
+      if(selectedAuxSync?.id!==selected||selectedAuxSync?.epoch!==myEpoch||selectedAuxSync?.generation!==generation){
+        // Selection already starts its own detail reads.
+        const now=Date.now();
+        selectedAuxSync={id:selected,epoch:myEpoch,generation,lastQuestionsAt:now,lastFollowupAt:now}
+      }
+      const questionsChanged=JSON.stringify(previousSelected?.pending_questions??[])
+        !==JSON.stringify(current?.pending_questions??[]);
+      const {isEffectiveRunning,behind,questions,followupActive}=selectedListSyncState(current,{
+        cachedBehind,syncSigChanged,statusChanged,questionsChanged,selectedEventDirty,...selectedAuxSync,
+      });
       const staleMin=current&&typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(current,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(current):0)/60):0;
       const subSig=(isEffectiveRunning&&Array.isArray(current?.active_subagents)?current.active_subagents:[]).map(s=>(s?.id||'')+':'+(s?.name||'')+':'+(s?.summary||'')+':'+Math.floor(Number(s?.updated_at||0))).join('|');
       const curRunKey=selected?(selected+':'+isEffectiveRunning+':'+staleMin+':'+subSig):'';
@@ -42782,11 +43301,17 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false,forceIncludeArchived
       if(selected&&!draft&&outboxChanged)renderConversation();
       else if(selected&&(serverMessages.length||subSig||messageNodes?.has?.('live-subagents')||messageNodes?.has?.('live-thinking'))&&typeof lastSelectedRunning!=='undefined'&&((lastSelectedRunning&&lastSelectedRunning.startsWith(selected+':')&&lastSelectedRunning!==curRunKey)||(!lastSelectedRunning&&subSig&&!behind)||staleLiveDom))renderConversation();
       if(typeof lastSelectedRunning!=='undefined')lastSelectedRunning=curRunKey;
+      const pullQuestions=selected&&!draft&&questions;
+      const pullMessages=selected&&!draft&&shouldRefreshListedMessages(current,{behind,statusChanged,syncSigChanged});
+      const pullFollowup=selected&&!draft&&followupActive;
+      const now=Date.now();
+      if(pullQuestions)selectedAuxSync.lastQuestionsAt=now;
+      if(pullFollowup)selectedAuxSync.lastFollowupAt=now;
       await Promise.all([
-        selected&&!draft&&questions?refreshQuestions():null,
-        selected&&!draft&&shouldRefreshListedMessages(current,{behind,statusChanged,syncSigChanged})?refreshMessages():null,
-        selected&&!draft&&followupActive?refreshFollowup():null,
-        current&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.syncSession==='function'?Tatai.approvals.syncSession(current):null
+        pullQuestions?refreshQuestions():null,
+        pullMessages?refreshMessages():null,
+        pullFollowup?refreshFollowup():null,
+        current&&typeof Tatai!=='undefined'?Tatai.approvals?.syncSession?.(current,{hadEvent:selectedEventDirty}):null
       ]);
       if(staleComputer())return;
       showSync();
@@ -49935,6 +50460,16 @@ $('create-new-task').addEventListener('click',()=>{
     }catch{}
   }
 
+  Tatai.extensionPanels?.bindBoard({
+    button: document.getElementById('open-extension-panels'),
+    computers: Tatai.computers,
+  });
+  if (Tatai.extensionPanels) {
+    document.addEventListener('tower-extension-panels-change', () => {
+      const key = archiveBindingKey(selected, tasks.find(task => task.session_id === selected));
+      renderDetailArchiveBinding(key ? archiveBindingBySession.get(key)?.binding : null);
+    });
+  }
   Tatai.capabilitySync?.bindBoard({
     button: document.getElementById('open-capability-sync'),
     badge: document.getElementById('capability-sync-badge'),

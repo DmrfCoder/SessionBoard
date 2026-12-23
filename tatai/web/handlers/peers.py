@@ -18,7 +18,7 @@ from tatai.core.board import board_archived
 from tatai.remote.constants import MAX_REQUEST_BODY, REQUEST_HEADERS
 from tatai.core.board import VIEWER_ID_RE
 from tatai.remote.peer_hub import PeerError
-from tatai.remote.routes import safe_path
+from tatai.remote.routes import PANEL_RPC_RE, safe_path
 from tatai.remote.settings import DEFAULT_RELAY_URL
 from tatai.web.handlers import worktree
 from tatai.web.handlers.sessions import load_ui_preferences
@@ -330,6 +330,8 @@ class PeerHandlers:
 
         try:
             proxy_timeout = 60.0 if inner_path.endswith('/uploads') else 25.0
+            if method == 'POST' and PANEL_RPC_RE.fullmatch(inner_path):
+                proxy_timeout = 120.0
             status, resp_headers, resp_body = hub.proxy_http(
                 agent_id, method, target, headers=fwd_headers, body=body, timeout=proxy_timeout
             )

@@ -150,6 +150,7 @@ def _auto_deploy_enabled(board, record, *, store=None, default=None):
 
 
 _ACTIVE_DEPLOY_CALLBACK_STATES = {'armed', 'pending', 'dispatching'}
+_ACTIVE_INTEGRATION_STATES = {'queued', 'pending', 'merging', 'resolving_conflict', 'conflict_returning'}
 
 
 def has_active_deploy_callback(board, sid, *, record=None):
@@ -819,16 +820,90 @@ def public_worktree(record, *, default_auto_merge=_DEFAULT_AUTO_MERGE, default_a
         integration = _integration_status(store, record, snapshot=snapshot, integration_index=integration_index)
     else:
         integration = _integration_status(store, record) if store else {}
+    callback = _projected_deploy_callback(record)
+    callback_active = bool(callback and callback['state'] in _ACTIVE_DEPLOY_CALLBACK_STATES)
+    auto_state = (auto or {}).get('state') if isinstance(auto, dict) else None
+    latest_job_state = ((integration.get('latest_integration_job') or {}).get('state')
+                        if isinstance(integration, dict) else None)
+    merge_running = (
+        auto_state in _ACTIVE_INTEGRATION_STATES
+        or latest_job_state in _ACTIVE_INTEGRATION_STATES
+    )
+    deploy_running = deploy_state in {'queued', 'running'}
+    integration_busy = bool(merge_running or deploy_running or callback_active)
     return {**record, **integration, 'meta': public_meta,
             'auto_merge_on_complete': _auto_merge_enabled(board, record, default=default_auto_merge),
             'auto_deploy_after_merge': _auto_deploy_enabled(board, record, default=default_auto_deploy),
             'auto_merge': auto,
             'deferred_deploy': deferred, 'deploy_handoff': handoff,
             'deploy_handoff_warning': meta.get('deploy_handoff_warning'),
-            'deploy_callback': _projected_deploy_callback(record),
+            'deploy_callback': callback,
             'deploy_terminal_notice': meta.get('deploy_terminal_notice'),
-            'deploy_running': deploy_state in {'queued', 'running'}, 'deploy_completed': deploy_state == 'completed',
+            'deploy_running': deploy_running, 'deploy_completed': deploy_state == 'completed',
+            'merge_running': merge_running, 'callback_active': callback_active,
+            'integration_busy': integration_busy, 'integration_settled': not integration_busy,
             'gc': meta.get('gc')}
+
+
+def worktree_integration_state(board, sid, *, record=None):
+    """Return authoritative integration/merge/deploy/callback settlement state for a session."""
+    if record is None:
+        record = bound_worktree(board, sid, include_inactive=True)
+    if not record or not record.get('managed_by_tower'):
+        return {
+            'has_worktree': False,
+            'merge_running': False, 'deploy_running': False, 'deploy_completed': False,
+            'callback_active': False, 'callback_state': None, 'deploy_state': None,
+            'handoff_waiting': False, 'integration_busy': False, 'integration_blocked': False,
+            'integration_settled': True, 'last_updated_at': 0.0,
+        }
+    meta = record.get('meta') or {}
+    handoff = meta.get('deploy_handoff') or {}
+    auto = meta.get('auto_merge') or {}
+    store = worktree_store(board)
+    integration = _integration_status(store, record) if store else {}
+    latest_job = integration.get('latest_integration_job') or {}
+    deploy_state = (
+        _deploy_status(board, handoff, _active_deploy_child(board, _record_children(board, record)))
+        if handoff or meta.get('deploy_session_ids') else None
+    )
+    callback = _projected_deploy_callback(record)
+    callback_state = callback['state'] if callback else None
+    callback_active = bool(callback and callback_state in _ACTIVE_DEPLOY_CALLBACK_STATES)
+    merge_running = (
+        auto.get('state') in _ACTIVE_INTEGRATION_STATES
+        or latest_job.get('state') in _ACTIVE_INTEGRATION_STATES
+    )
+    deploy_running = deploy_state in {'queued', 'running'}
+    handoff_waiting = handoff_completion_suppressed(board, sid, record=record)
+    integration_busy = bool(merge_running or deploy_running or callback_active or handoff_waiting)
+    last_human = meta.get('last_human_turn_at') or 0
+    merge_blocked = auto.get('state') == 'blocked' and (auto.get('at') or 0) >= last_human
+    deploy_blocked = (
+        (deploy_state == 'blocked' and not (callback and callback_state in {'dispatched', 'reported', 'superseded'}))
+        or callback_state == 'failed'
+    )
+    timestamps = [
+        record.get('updated_at') or 0,
+        auto.get('at') or 0,
+        handoff.get('at') or 0,
+        handoff.get('completed_at') or 0,
+        latest_job.get('updated_at') or 0,
+    ]
+    return {
+        'has_worktree': True,
+        'merge_running': merge_running,
+        'deploy_running': deploy_running,
+        'deploy_completed': deploy_state == 'completed',
+        'callback_active': callback_active,
+        'callback_state': callback_state,
+        'deploy_state': deploy_state,
+        'handoff_waiting': handoff_waiting,
+        'integration_busy': integration_busy,
+        'integration_blocked': bool(not integration_busy and (merge_blocked or deploy_blocked)),
+        'integration_settled': not integration_busy,
+        'last_updated_at': max(float(ts) for ts in timestamps if isinstance(ts, (int, float))),
+    }
 
 
 def _peer(task):

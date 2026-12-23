@@ -74,10 +74,12 @@ from tatai.web.auth import (
 from tatai.web.handlers import goals, workflow, worktree
 from tatai.web.handlers.codex import _is_app_bridge
 from tatai.web.handlers.capability_sync import CAPABILITY_GET_ROUTES, CAPABILITY_POST_ROUTES, CAPABILITY_PUT_ROUTES
+from tatai.web.handlers.extension_panels import EXTENSION_PANEL_GET_ROUTES, EXTENSION_PANEL_POST_ROUTES
 from tatai.web.handlers.schedules import ScheduleHandlers
 from tatai.web.handlers.sessions import (
     apply_topic_fields, build_recent_topics, load_custom_titles, load_session_topics,
-    can_sync_private_ui_preferences, load_ui_preferences, normalize_topic_field, save_ui_preferences, set_custom_session_title,
+    UI_PREFERENCES_FILENAME, _file_persist_lock, _peer_file_stamp, can_sync_private_ui_preferences,
+    load_ui_preferences as _load_ui_preferences, normalize_topic_field, save_ui_preferences, set_custom_session_title,
 )
 from tatai.web.icons import HOST_ICON_APPS, host_app_icon
 from tatai.web.limits import MAX_PROMPT_BODY
@@ -103,6 +105,7 @@ DRAFT_UPLOAD_PATH_RE = re.compile('^/api/drafts/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f
 FOLLOWUP_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/followup$')
 APPROVAL_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/approval$')
 WORKTREE_GET_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/worktree/(status|diff)$')
+SESSION_SETTLEMENT_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/settlement$')
 WORKTREE_POST_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/worktree/(merge-preview|merge|resolve-conflict|skip-integration|integrator-deploy|integrator-troubleshoot|integrator-dismiss-blocker|integrator-cancel-queue|deploy-callback|remove|wait-promote|wait-cancel|settings)$')
 SCHEDULE_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})')
 SCHEDULE_RUNS_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})/runs')
@@ -495,9 +498,15 @@ def _serialize_session_watch(job):
         'job_id', 'name', 'status', 'root_run_id', 'interval_seconds', 'next_run_at', 'expires_at',
         'chain_expires_at',
     )}
-    view.update(mode=job.get('mode') or ('observe' if job.get('target_kind') == 'script_check'
-                    and (job.get('target_config') or {}).get('condition') == 'observe'
-                    else 'predicate' if job.get('target_kind') == 'script_check' else 'relay'),
+    target_kind = job.get('target_kind')
+    target_cfg = job.get('target_config') or {}
+    mode = job.get('mode') or (
+        'session' if target_kind == 'session_watch'
+        else 'observe' if target_kind == 'script_check' and target_cfg.get('condition') == 'observe'
+        else 'predicate' if target_kind == 'script_check'
+        else 'relay'
+    )
+    view.update(mode=mode,
                 wakeup_count=job.get('wakeup_count', 0), chain_wakeups=job.get('chain_wakeups', 0),
                 max_wakeups=job.get('max_wakeups', schedule_store.DEFAULT_WATCH_MAX_WAKEUPS),
                 stalled_wakeups=job.get('stalled_wakeups', 0),
@@ -505,12 +514,18 @@ def _serialize_session_watch(job):
                 default_extend_seconds=schedule_store.DEFAULT_EXTEND_SECONDS,
                 last_error=str(job.get('last_error') or '')[:240] or None,
                 consecutive_failures=int(job.get('consecutive_failures') or 0))
+    if target_kind == 'session_watch' and target_cfg.get('watch_session_id'):
+        view['watch_session_id'] = target_cfg['watch_session_id']
     view.update({key: meta.get(key, '') for key in ('summary', 'stage')})
     view.update(external_ids=list(meta.get('external_ids') or []), check_count=meta.get('check_count', 0),
                 last_check_at=meta.get('last_check_at'),
                 last_check_excerpt=str(meta.get('last_check_excerpt') or '')[:240],
                 paused_reason=meta.get('paused_reason'), paused_by=meta.get('paused_by'))
-    for key in ('observe_last_state', 'observe_last_verdict'):
+    if target_kind == 'script_check' and int(meta.get('unchanged_checks') or 0) >= 2:
+        view['unchanged_checks'] = int(meta.get('unchanged_checks') or 0)
+        if 'last_change_at' in meta:
+            view['last_change_at'] = meta.get('last_change_at')
+    for key in ('observe_last_state', 'observe_last_verdict', 'stagnant_last_verdict'):
         if key in meta:
             view[key] = str(meta[key] or '')[:120] if key == 'observe_last_state' else meta[key]
     return view
@@ -1421,7 +1436,6 @@ def get_sessions(self, path, match):
     server = self.server
     use_fast_send = (getattr(self, 'headers', None) is not None and 'send_json' not in vars(self)
                      and getattr(type(self), 'send_json', None) is BaseHandler.send_json)
-    backfill_claude_effort(server)
     principal = self.current_principal()
     is_local = self.from_local_browser()
     include_questions = principal.authenticated and principal.kind != 'share_guest'
@@ -1649,6 +1663,23 @@ def get_session_search(self, path, match):
     self.handle_session_search()
 
 
+def load_ui_preferences(board, *, include_known_computers=True):
+    prefs_path = paths.DATA_DIR / UI_PREFERENCES_FILENAME
+    with _file_persist_lock(board):
+        try:
+            signature = _peer_file_stamp(prefs_path)
+        except OSError:
+            signature = None
+        with board.lock:
+            previous = getattr(board, '_ui_preferences_file_signature', None)
+            if previous != (prefs_path, signature) and getattr(board, '_ui_preferences_path', None) == prefs_path:
+                board.ui_preferences = None
+        result = _load_ui_preferences(board, include_known_computers=include_known_computers)
+        with board.lock:
+            board._ui_preferences_file_signature = (prefs_path, signature)
+        return result
+
+
 def get_ui_preferences(self, path, match):
     self.send_json(200, load_ui_preferences(self.server, include_known_computers=can_sync_private_ui_preferences(self)))
 
@@ -1670,6 +1701,7 @@ def post_ui_preferences(self, path, match):
         self.send_json(403, {'error': 'forbidden'})
         return
     try:
+        load_ui_preferences(self.server, include_known_computers=False)
         fields = ('computer_order', 'computer_order_updated_at', 'known_computers', 'quick_links')
         updated = save_ui_preferences(self.server, **{key: payload[key] for key in fields if key in payload})
     except ValueError as exc:
@@ -2233,9 +2265,10 @@ def get_followup(self, path, match):
     if not known:
         self.send_json(404, {'error': 'task not observed'})
         return
+    queued = public.get('queued_messages') if isinstance(public, dict) else None
     self.send_json(200, {
         'followup': public,
-        'queued_messages': self._public_queued_messages(sid),
+        'queued_messages': queued if queued is not None else self._public_queued_messages(sid),
         'outbox': outbox,
     })
 
@@ -2432,8 +2465,38 @@ def _session_question_sources(self, session_id):
     return sids, sources
 
 
-def _session_questions(self, session_id):
-    sids, sources = _session_question_sources(self, session_id)
+def _send_cached_claude_questions(handler, session_id, source):
+    from tatai.web.handler import BaseHandler
+
+    if (getattr(type(handler), 'send_json', None) is not BaseHandler.send_json
+            or 'send_json' in vars(handler) or not hasattr(handler, 'headers')):
+        return False
+    task, _, _ = source
+    if task.get('provider') != 'claude':
+        return False
+    tickets = _pending_wait_questions(_board_state(handler.server).get('claude_waits'), session_id)
+    # last_poll changes on every wait request and is not exposed in a question card.
+    stamp = tuple((ticket['id'], deepcopy(ticket['detail'])) for ticket in tickets)
+    cache = vars(handler.server).setdefault('_claude_question_responses', OrderedDict())
+    lock = vars(handler.server).setdefault('_claude_question_response_lock', threading.Lock())
+    with lock:
+        cached = cache.get(session_id)
+        if cached is not None and cached[0] == stamp:
+            encoded, etag = cached[1:]
+        else:
+            payload = {'connected': True, 'pending': [claude_queue.question_group(ticket) for ticket in tickets]}
+            encoded = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            etag = f'"{sha256(encoded).hexdigest()[:24]}"'
+            cache[session_id] = (stamp, encoded, etag)
+            cache.move_to_end(session_id)
+            if len(cache) > 128:
+                cache.popitem(last=False)
+    _send_encoded_json_bytes(handler, encoded, etag)
+    return True
+
+
+def _session_questions(self, session_id, *, snapshot=None):
+    sids, sources = snapshot if snapshot is not None else _session_question_sources(self, session_id)
     if not sids:
         if _integrator_row_for_questions(self, session_id) is not None:
             return {'connected': True, 'pending': []}
@@ -2447,7 +2510,12 @@ def _session_questions(self, session_id):
 
 
 def get_questions(self, path, match):
-    data = _session_questions(self, match.group(1))
+    session_id = match.group(1)
+    snapshot = _session_question_sources(self, session_id)
+    sids, sources = snapshot
+    if len(sids) == 1 and sids[0] in sources and _send_cached_claude_questions(self, sids[0], sources[sids[0]]):
+        return
+    data = _session_questions(self, session_id, snapshot=snapshot)
     if data is None:
         self.send_json(404, {'error': 'task not observed'})
         return
@@ -3057,14 +3125,43 @@ def route(handler, routes, path):
     handler.send_error(404)
 
 
+def get_session_settlement(self, path, match):
+    from tatai.core import session_settlement
+    sid = match.group(1)
+    qs = parse_qs(urlsplit(self.path).query, keep_blank_values=False)
+    delivery_job_id = (qs.get('delivery_job_id') or [None])[0]
+    if delivery_job_id is not None and not re.fullmatch(r'sched_[0-9a-f]{12}', delivery_job_id):
+        return self.send_json(400, {'error': '无效的 delivery_job_id'})
+    wait_for_deploy = (qs.get('wait_for_deploy') or ['1'])[0].lower() not in ('0', 'false', 'no')
+    wait_for_watches = (qs.get('wait_for_watches') or ['1'])[0].lower() not in ('0', 'false', 'no')
+    raw_settle = (qs.get('settle_seconds') or ['0'])[0]
+    try:
+        settle_seconds = int(raw_settle)
+        if not 0 <= settle_seconds <= 300:
+            raise ValueError
+    except ValueError:
+        return self.send_json(400, {'error': 'settle_seconds 必须是 0–300 的整数'})
+    snapshot = session_settlement.evaluate_session_settlement(
+        self.server,
+        sid,
+        delivery_job_id=delivery_job_id,
+        wait_for_deploy=wait_for_deploy,
+        wait_for_watches=wait_for_watches,
+        settle_seconds=settle_seconds,
+    )
+    self.send_json(200, {'ok': True, 'settlement': snapshot})
+
+
 GET_ROUTES = [
     *CAPABILITY_GET_ROUTES,
+    *EXTENSION_PANEL_GET_ROUTES,
     (lambda path: path == '/api/schedules', ScheduleHandlers.get_schedule_jobs),
     (lambda path: path == '/api/schedules/runs', ScheduleHandlers.get_schedule_runs),
     (SCHEDULE_RUNS_PATH_RE.fullmatch, ScheduleHandlers.get_schedule_runs),
     (SCHEDULE_PATH_RE.fullmatch, ScheduleHandlers.get_schedule_job),
     (lambda path: path == '/api/worktrees', worktree.get_worktrees),
     (lambda path: WORKTREE_GET_PATH_RE.fullmatch(path), worktree.get_session_worktree),
+    (lambda path: SESSION_SETTLEMENT_PATH_RE.fullmatch(path), get_session_settlement),
     (lambda path: path == '/' or re.fullmatch('/tasks/[0-9a-f-]{36}', path), get_page),
     (lambda path: path == '/favicon.ico', get_favicon_ico),
     (lambda path: path == '/apple-touch-icon.png', get_apple_touch_icon),
@@ -3140,6 +3237,7 @@ def post_todo_sink_reconcile(self, path, match):
 POST_ROUTES = [
     *CAPABILITY_POST_ROUTES,
     (lambda path: path == '/api/todo-sink/reconcile', post_todo_sink_reconcile),
+    *EXTENSION_PANEL_POST_ROUTES,
     (lambda path: path == '/api/schedules/preview', ScheduleHandlers.post_schedule_preview),
     (lambda path: path == '/api/schedules', ScheduleHandlers.post_schedule_job),
     (SCHEDULE_CANCEL_PATH_RE.fullmatch, ScheduleHandlers.post_schedule_cancel_run),
@@ -3253,6 +3351,8 @@ def get_runtime_metrics(self, path, match):
             return fn(*args)
         except Exception:
             return {}
+    relay_service = getattr(self.server, 'relay_service', None)
+    relay = relay_service() if callable(relay_service) else None
     usage = resource.getrusage(resource.RUSAGE_SELF)
     self.send_json(200, dict(
         pid=os.getpid(), uptime_seconds=max(0, time.monotonic() - _RUNTIME_METRICS_STARTED),
@@ -3262,6 +3362,7 @@ def get_runtime_metrics(self, path, match):
         caches=dict(transcripts=transcript_cache_stats(self.server), teams=stats(teams, 'cache_stats'),
                     quota=stats(getattr(self.server, 'quota_usage', None), 'memory_stats'),
                     antigravity=stats(antigravity_sessions, 'cache_stats')),
+        relay_forward=stats(relay, 'forward_metrics'),
         sqlite_pool=pool_stats(), codex_bridges=stats(app_server_bridge, 'bridge_runtime_stats'),
         aiden_gateway=stats(app_server_bridge, 'aiden_gateway_runtime_status'),
         concurrency_lanes=stats(concurrency, 'concurrency_runtime_stats'),

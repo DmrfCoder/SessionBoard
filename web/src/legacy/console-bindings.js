@@ -94,6 +94,16 @@
     }catch{}
   }
 
+  Tatai.extensionPanels?.bindBoard({
+    button: document.getElementById('open-extension-panels'),
+    computers: Tatai.computers,
+  });
+  if (Tatai.extensionPanels) {
+    document.addEventListener('tower-extension-panels-change', () => {
+      const key = archiveBindingKey(selected, tasks.find(task => task.session_id === selected));
+      renderDetailArchiveBinding(key ? archiveBindingBySession.get(key)?.binding : null);
+    });
+  }
   Tatai.capabilitySync?.bindBoard({
     button: document.getElementById('open-capability-sync'),
     badge: document.getElementById('capability-sync-badge'),

@@ -74,6 +74,7 @@ function fixture() {
     hostIcon: () => element('span'), providerName: () => 'ChatGPT',
     taskStatusLabel: () => '已完成', usageText: () => '',
     empty: text => Object.assign(element(), {textContent: text}),
+    readScope: () => 'pc:' + computerId + ':',
     computerCacheScope: id => 'pc:' + id + ':',
     connectEvents: noop, schedulePoll: noop, loadModels: noop,
     loadUsageLimits: noop, loadClaudeUsage: noop, loadAntigravityUsage: noop,
@@ -242,7 +243,7 @@ test('polling respects both TTLs and refreshes only changed binding content', as
   await flush();
   assert.equal(chip.hidden, true);
   assert.equal(redraws(), 1); // The list refresh renders once; the unbound response adds no render.
-  tick(4999);
+  tick(29999);
   await scope.refreshArchiveBinding();
   assert.equal(calls.length, 1);
   tick(1);
@@ -252,7 +253,7 @@ test('polling respects both TTLs and refreshes only changed binding content', as
   calls[1].respond(bound());
   await firstBinding;
   const [link] = chip.children;
-  tick(14999);
+  tick(59999);
   await scope.refreshArchiveBinding();
   assert.equal(calls.length, 2);
   tick(1);
@@ -298,4 +299,28 @@ test('mobile rules preserve a 40px unbound header and show only the archive row 
   assert.ok(mobile.includes(eligible + ' .detail-meta:has(> ' + visible + '){display:flex}'));
   assert.ok(mobile.includes('.detail-meta:has(> #detail-archive-binding) > :not(#detail-archive-binding){display:none}'));
   assert.ok(mobile.includes('#detail-archive-binding .detail-archive-binding-name{max-width:100%}'));
+});
+
+test('a structured binding opens the installed extension from the badge and menu', async () => {
+  const f = fixture();
+  const opened = [];
+  f.scope.Tatai.extensionPanels = {
+    hasPanel: id => id === 'extension-one',
+    open: (id, {itemId}) => opened.push([id, itemId]),
+  };
+  const request = f.scope.refreshArchiveBinding();
+  f.calls[0].respond({ok: true, bound: true, binding: {title: '已绑定', url: DOC_URL,
+    panel_id: 'extension-one', item_id: 'item-42'}});
+  await request;
+  assert.equal(f.chip.children[0].tagName, 'button');
+  f.chip.children[0].onclick();
+  f.run("$('detail-archive-open').onclick()");
+  assert.deepEqual(opened, [['extension-one', 'item-42'], ['extension-one', 'item-42']]);
+  f.scope.Tatai.extensionPanels.hasPanel = () => false;
+  f.run('renderDetailArchiveBinding(archiveBindingBySession.get(archiveBindingKey(selected)).binding)');
+  assert.equal(f.chip.children[0].tagName, 'a');
+  f.setGuest(true);
+  f.run('renderDetailArchiveBinding(archiveBindingBySession.get(selected)?.binding)');
+  assert.equal(f.chip.hidden, true);
+  assert.equal(f.run("$('detail-archive-open').hidden"), true);
 });

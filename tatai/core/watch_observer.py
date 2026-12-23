@@ -12,6 +12,10 @@ OBSERVE_MAX_JUDGE_CALLS = 6
 OBSERVE_MAX_RUNNING_STATES = 16
 OBSERVE_JUDGE_TIMEOUT = 20.0
 OBSERVE_APP_TITLE = 'tower-watch-judge-probe'
+STAGNANT_CHECK_THRESHOLD = 12
+STAGNANT_MIN_SECONDS = 1200.0
+STAGNANT_MAX_JUDGE_CALLS = 3
+STAGNANT_MAX_VERIFIED_HASHES = 8
 _VERDICTS = ('running', 'terminal', 'probe_error')
 OBSERVE_JUDGE_SCHEMA = {
     'type': 'object',
@@ -430,3 +434,92 @@ def evaluate_observation_transition(job: dict, observation: dict, *, judge_fn, c
         updates['observe_baseline_state'] = state
     marker = 'wait_unverified' if not is_preflight and baseline == state else 'unverified'
     return decide('wait_unverified', marker, reason)
+
+
+def output_digest(text: str) -> str:
+    """Return a stable short digest for non-empty probe output."""
+    normalized = ' '.join(_text(text).split())
+    if not normalized:
+        return ''
+    return hashlib.sha256(normalized.encode('utf-8')).hexdigest()[:16]
+
+
+def should_check_stagnant(job: dict, *, now: float) -> bool:
+    """Check whether a predicate script watch has been outputting identical waiting text long enough to sanity-check."""
+    if (not isinstance(job, dict) or job.get('job_kind') != 'async_watch'
+            or job.get('target_kind') != 'script_check'
+            or (job.get('target_config') or {}).get('condition') == OBSERVE_CONDITION):
+        return False
+    meta = job.get('watch_meta') or {}
+    digest = meta.get('last_output_hash') or ''
+    if not digest:
+        return False
+    unchanged = int(meta.get('unchanged_checks') or 0)
+    last_change_at = meta.get('last_change_at')
+    if unchanged < STAGNANT_CHECK_THRESHOLD or not isinstance(last_change_at, (int, float)):
+        return False
+    if (now - float(last_change_at)) < STAGNANT_MIN_SECONDS:
+        return False
+    verified = meta.get('stagnant_verified_hashes') or ()
+    if digest in verified:
+        return False
+    if int(meta.get('stagnant_judge_calls') or 0) >= STAGNANT_MAX_JUDGE_CALLS:
+        return False
+    return True
+
+
+def evaluate_stagnant_predicate(job: dict, excerpt: str, *, now: float, judge_fn,
+                                cwd: str = '', stop_event=None) -> dict:
+    """Run a one-shot semantic sanity check on a stagnant predicate watch output."""
+    _check_stopped(stop_event)
+    meta = job.get('watch_meta') or {}
+    digest = output_digest(excerpt)
+    if not digest or not should_check_stagnant(job, now=now):
+        return {'action': 'wait', 'verdict': None, 'reason': '', 'error': None,
+                'judge_called': False, 'meta_updates': {}}
+    calls = int(meta.get('stagnant_judge_calls') or 0)
+    verified = list(meta.get('stagnant_verified_hashes') or ())
+    unchanged = int(meta.get('unchanged_checks') or 0)
+    last_change_at = float(meta.get('last_change_at') or now)
+    updates = {'stagnant_judge_calls': calls + 1}
+    context = {
+        'mode': 'stagnant_predicate_sanity_check',
+        'name': _text(job.get('name'))[:120],
+        'summary': _text(meta.get('summary'))[:600],
+        'next_action': _text(meta.get('next_action'))[:600],
+        'external_ids': [_text(value)[:120] for value in (meta.get('external_ids') or ())[:16]],
+        'unchanged_checks': unchanged,
+        'unchanged_seconds': max(0, int(now - last_change_at)),
+        'observation_text': _text(excerpt)[:2400],
+        'note': (
+            '该布尔探针已连续多次输出完全相同内容且未命中退出条件。请根据输出文本判断目标作业是否仍在运行'
+            '（running），或其实已经空闲/完成/阻塞只是探针条件可能写错（terminal），或输出本身表示探针故障（probe_error）。'
+        ),
+    }
+    try:
+        result = judge_fn(context, cwd=cwd, stop_event=stop_event)
+    except InterruptedError:
+        raise
+    except Exception as exc:
+        result = {'ok': False, 'error': str(exc)}
+    _check_stopped(stop_event)
+    verdict = result.get('verdict') if isinstance(result, dict) and result.get('ok') else None
+    if verdict == 'running':
+        verified = (verified + [digest])[-STAGNANT_MAX_VERIFIED_HASHES:]
+        updates.update(
+            stagnant_verified_hashes=verified,
+            stagnant_last_verdict='running',
+            stagnant_last_reason=_text(result.get('reason'))[:400],
+        )
+        return {'action': 'wait', 'verdict': 'running', 'reason': updates['stagnant_last_reason'],
+                'error': None, 'judge_called': True, 'meta_updates': updates}
+    if verdict in ('terminal', 'probe_error'):
+        reason = _text(result.get('reason'))[:400] or '探针输出长期未变化，语义复核判定目标可能已结束或条件异常'
+        mapped = 'stagnant_terminal' if verdict == 'terminal' else 'stagnant_probe_error'
+        updates.update(stagnant_last_verdict=mapped, stagnant_last_reason=reason)
+        return {'action': 'wake', 'verdict': mapped, 'reason': reason,
+                'error': None, 'judge_called': True, 'meta_updates': updates}
+    failure = _text(result.get('error'))[:400] if isinstance(result, dict) else '守望裁判暂不可用'
+    updates.update(stagnant_last_verdict='judge_unavailable', stagnant_last_reason=failure)
+    return {'action': 'wait', 'verdict': 'judge_unavailable', 'reason': failure,
+            'error': None, 'judge_called': True, 'meta_updates': updates}

@@ -279,13 +279,36 @@ def restore_antigravity_followup(board, session_id):
     return state
 
 
+_integration_config_lock = threading.Lock()
+_integration_config_cache = None
+
+
+def _antigravity_plugin_enabled():
+    global _integration_config_cache
+    path = paths.DATA_DIR / 'antigravity-integration.json'
+    with _integration_config_lock:
+        signature = file_signature(path)
+        key = (path, signature)
+        if _integration_config_cache is not None and _integration_config_cache[0] == key:
+            return _integration_config_cache[1]
+        if signature is None:
+            enabled = False
+        else:
+            try:
+                state = json.loads(path.read_text(encoding='utf-8'))
+            except OSError:
+                return False
+            except ValueError:
+                state = None
+            enabled = bool(isinstance(state, dict) and (state.get('enabled') or state.get('desired_enabled')))
+        if signature == file_signature(path):
+            _integration_config_cache = (key, enabled)
+        return enabled
+
+
 def antigravity_status(board):
     from tatai.hosts.antigravity import app as _agy_app
-    try:
-        state = json.loads((paths.DATA_DIR / 'antigravity-integration.json').read_text(encoding='utf-8'))
-        plugin_enabled = bool(isinstance(state, dict) and (state.get('enabled') or state.get('desired_enabled')))
-    except (OSError, ValueError):
-        plugin_enabled = False
+    plugin_enabled = _antigravity_plugin_enabled()
     mode = get_antigravity_transport_mode()
     direct_ready = _agy_app.direct_bridge_available()
     sidecar_connected = bool(direct_ready or antigravity_sidecar(board).is_connected())

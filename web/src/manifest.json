@@ -23,6 +23,7 @@
     "worktree.css",
     "schedules.css",
     "capability-sync.css",
+    "extension-panels.css",
     "theme-peach-cat.css"
   ],
   "legacy": [

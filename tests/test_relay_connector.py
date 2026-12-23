@@ -872,6 +872,26 @@ class WhitelistTest(unittest.TestCase):
         self.assertOnly('GET', '/api/summary')
         self.assertNoQuery('GET', '/api/summary')
 
+    def test_rows_extension_panels_only_forwarded_for_owner(self):
+        base = '/api/extensions/panels'
+        cases = [('GET', base, None, 0), ('GET', base + '/ext-1/page', None, 0),
+                 ('POST', base + '/ext-1/rpc', 'application/json', 512 * 1024)]
+        for method, target, content_type, length in cases:
+            with self.subTest(target=target):
+                self.assertOnly(method, target, content_type, length)
+                self.assertNoQuery(method, target, content_type, length)
+                headers = [('content-type', content_type)] if content_type else []
+                for mode in ('view', 'chat'):
+                    decision = routes.check_request(
+                        method, target, headers, length, {}, routes.share_routes_for(SID, mode)
+                    )
+                    self.assertFalse(decision.allowed, mode)
+        rpc = base + '/ext-1/rpc'
+        self.assertEqual(decide('POST', rpc, 'application/json', 512 * 1024 + 1), 413)
+        self.assertEqual(decide('POST', rpc, 'text/plain', 2), 415)
+        for extension_id in ('_bad', 'a' * 65):
+            self.assertEqual(decide('GET', f'{base}/{extension_id}/page'), 403)
+
     def test_row_get_sessions(self):
         self.assertOnly('GET', '/api/sessions')
         self.assertNoQuery('GET', '/api/sessions')
@@ -1282,6 +1302,7 @@ class WhitelistTest(unittest.TestCase):
         u, s = routes.UUID, '/api/sessions/' + routes.UUID
         a, t, sh = routes.ATTEMPT_ID, routes.TICKET_ID, routes.SHARE_ID
         sched, run = '/api/schedules/' + routes.SCHED_ID, '/api/schedules/runs/' + routes.SRUN_ID
+        panel = '/api/extensions/panels/[A-Za-z0-9][A-Za-z0-9._-]{0,63}'
         j, k, m = 'json', 1024, 1024 * 1024
         self.assertEqual(table, [
             ('GET', '/api/capability-sync/status', (), None, 0, None),
@@ -1290,6 +1311,9 @@ class WhitelistTest(unittest.TestCase):
             ('GET', '/api/capability-sync/history', ('limit', 'scope'), None, 0, None),
             *((method, target, (), j, max_body, None)
               for method, target, max_body in CAPABILITY_SYNC_WRITES),
+            ('GET', '/api/extensions/panels', (), None, 0, None),
+            ('GET', panel + '/page', (), None, 0, None),
+            ('POST', panel + '/rpc', (), j, 512 * k, None),
             ('GET', '/api/schedules', ('job_kind', 'root_run_id', 'session_id', 'status'), None, 0, None),
             ('GET', '/api/schedules/runs', ('limit',), None, 0, None),
             ('GET', sched, ('include_script', 'limit'), None, 0, None),

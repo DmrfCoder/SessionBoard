@@ -22,10 +22,30 @@ function safeArchiveBindingUrl(raw){
   }catch(e){return null}
 }
 
+const EXTENSION_ITEM_ID_RE=/^[A-Za-z0-9._-]{1,128}$/;
+function extensionItemId(value){
+  return typeof value==='string'&&EXTENSION_ITEM_ID_RE.test(value)?value:null
+}
+
 function renderDetailArchiveBinding(binding){
   const el=$('detail-archive-binding');
+  const menu=$('detail-archive-open');
+  const guest=typeof isShareGuest==='function'&&isShareGuest();
+  const title=guest?null:binding?.title;
+  const url=title?safeArchiveBindingUrl(binding.url):null;
+  const panel=typeof Tatai==='undefined'?null:Tatai.extensionPanels;
+  const inPanel=Boolean(title&&binding.panelId&&binding.itemId&&panel?.hasPanel?.(binding.panelId));
+  function openBinding(){
+    if(typeof isShareGuest==='function'&&isShareGuest())return;
+    if(typeof closeDetailMore==='function')closeDetailMore();
+    if(inPanel&&panel.hasPanel(binding.panelId))panel.open(binding.panelId,{itemId:binding.itemId});
+    else if(url)window.open(url,'_blank','noopener,noreferrer')
+  }
+  if(menu){
+    menu.hidden=!(inPanel||url);
+    menu.onclick=menu.hidden?null:openBinding
+  }
   if(!el)return;
-  const title=binding?.title;
   if(!title){
     if(!el.hidden||el.dataset.sig){
       el.hidden=true;
@@ -34,13 +54,15 @@ function renderDetailArchiveBinding(binding){
     }
     return
   }
-  const url=safeArchiveBindingUrl(binding.url);
-  const sig=JSON.stringify([title,url]);
+  const sig=JSON.stringify([title,url,inPanel?binding.panelId:null,inPanel?binding.itemId:null]);
   if(el.dataset.sig===sig)return;
-  const chip=document.createElement(url?'a':'span');
-  chip.className=url?'detail-archive-binding-link':'detail-archive-binding-chip';
-  chip.title='问题档案：'+title+(url?'（点击打开）':'');
-  if(url){
+  const chip=document.createElement(inPanel?'button':url?'a':'span');
+  chip.className=inPanel||url?'detail-archive-binding-link':'detail-archive-binding-chip';
+  chip.title='问题档案：'+title+(inPanel||url?'（点击打开）':'');
+  if(inPanel){
+    chip.type='button';
+    chip.onclick=openBinding
+  }else if(url){
     chip.href=url;
     chip.target='_blank';
     chip.rel='noopener noreferrer'
@@ -161,7 +183,10 @@ async function refreshArchiveBinding({force=false}={}){
   try{
     const data=await fetchBoardJson('/api/sessions/'+id+'/archive-binding',{signal:controller.signal});
     const title=typeof data?.binding?.title==='string'?data.binding.title.trim():'';
-    if(data?.ok===true&&data.bound===true&&title)binding={title,url:safeArchiveBindingUrl(data.binding.url)}
+    if(data?.ok===true&&data.bound===true&&title){
+      binding={title,url:safeArchiveBindingUrl(data.binding.url),
+        panelId:extensionItemId(data.binding.panel_id),itemId:extensionItemId(data.binding.item_id)}
+    }
   }catch(e){
     // The extension is optional, including when a remote board lacks this route.
   }finally{
@@ -170,8 +195,8 @@ async function refreshArchiveBinding({force=false}={}){
   if(controller.signal.aborted||selected!==id||key!==archiveBindingKey(id,findTask())
     ||(typeof selectionGeneration==='number'&&generation!==selectionGeneration)
     ||(typeof currentComputerEpoch==='function'&&epoch!==currentComputerEpoch()))return;
-  archiveBindingBySession.set(key,{binding,expiresAt:Date.now()+(binding?15000:5000)});
-  if(typeof showTask==='function'&&(cached?.binding?.title!==binding?.title||cached?.binding?.url!==binding?.url))showTask()
+  archiveBindingBySession.set(key,{binding,expiresAt:Date.now()+(binding?60000:30000)});
+  if(typeof showTask==='function'&&(['title','url','panelId','itemId'].some(field=>cached?.binding?.[field]!==binding?.[field])))showTask()
 }
 
 function syncTitleEditorUI(task){

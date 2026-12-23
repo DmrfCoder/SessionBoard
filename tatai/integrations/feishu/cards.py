@@ -1014,7 +1014,7 @@ def schedule_card(data):
     if paused:
         elements.append(_plain('连续失败已达阈值，任务已自动暂停，请到看板检查后恢复。', 100))
     mode = {'session_followup': '唤醒会话', 'new_session': '新建会话',
-            'script_check': '托管脚本'}.get(data.get('target_kind'), '未知模式')
+            'script_check': '托管脚本', 'session_watch': '会话守望'}.get(data.get('target_kind'), '未知模式')
     source = {'scheduled': '定时', 'misfire': '休眠补跑',
               'manual': '手动试跑'}.get(data.get('trigger_source'), '定时')
     elements.append(_plain('模式：%s · 来源：%s · 状态：%s' % (mode, source, clip(status, 24)), 140))

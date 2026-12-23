@@ -15,12 +15,14 @@ from urllib.parse import parse_qs, urlsplit
 
 from tatai import paths
 from tatai.core.board import Board, CLIENT_DISCONNECT_ERRORS, VIEWER_ID_RE
+from tatai.remote.routes import PANEL_LIST_PATH
 from tatai.web.auth import Principal, authorize_request, header_values, is_page_path, read_auth_enforce, resolve_principal
 from tatai.web.handlers.admin import AdminHandlers
 from tatai.web.handlers.antigravity import AntigravityHandlers
 from tatai.web.handlers.capability_sync import CapabilitySyncHandlers
 from tatai.web.handlers.claude import ClaudeHandlers
 from tatai.web.handlers.codex import CodexHandlers
+from tatai.web.handlers.extension_panels import ExtensionPanelHandlers
 from tatai.web.handlers.feishu import FeishuHandlers
 from tatai.web.handlers.followups import FollowupHandlers
 from tatai.web.handlers.peers import PeerHandlers
@@ -190,6 +192,8 @@ class BaseHandler(BaseHTTPRequestHandler):
         share_session = (principal.share_session_id if principal.kind == 'share_guest' else None)
         share_sig = (_share_guest_event_signature(board, principal.share_id, share_session)
                      if share_session else None)
+        changes_since = (getattr(board, 'event_changes_since', None)
+                         if principal.kind != 'share_guest' else None)
         include_peers = local and hasattr(board, 'peer_event_seq')
         viewer_id = None
         viewer_visible = True
@@ -250,13 +254,18 @@ class BaseHandler(BaseHTTPRequestHandler):
                 if viewer_id is not None and _viewer_socket_closed(getattr(self, 'connection', None)):
                     break
                 if current != seen:
-                    seen = current
+                    prev_seen, seen = seen, current
                     changed = True
                     if share_session:
                         next_sig = _share_guest_event_signature(board, principal.share_id, share_session)
                         changed = next_sig != share_sig
                         share_sig = next_sig
                     if changed:
+                        if changes_since is not None:
+                            scope, sids = changes_since(prev_seen, seen)
+                            if scope == 'sids' and sids:
+                                delta = json.dumps({'seq': seen, 'sids': sids}, separators=(',', ':'))
+                                self.wfile.write(f'event: delta\ndata: {delta}\n\n'.encode())
                         self.wfile.write(('data: %s.%s\n\n' % (board.booted_at, seen)).encode())
                         next_ping = time.monotonic() + ping
                 write_peers(peers)
@@ -361,11 +370,14 @@ class BaseHandler(BaseHTTPRequestHandler):
             self.send_auth_error(err)
             return False
         self._principal = principal
+        peer_proxy = PEER_PROXY_RE.fullmatch(path)
+        panel_path = peer_proxy[2] if peer_proxy else path
         strict_api = (
             path == '/api/schedules' or path.startswith('/api/schedules/')
             or path == '/api/capability-sync' or path.startswith('/api/capability-sync/')
             or path == '/api/nodes' or path.startswith('/api/nodes/')
             or path.startswith('/api/todo-sink/')
+            or panel_path == PANEL_LIST_PATH or panel_path.startswith(PANEL_LIST_PATH + '/')
             or (path.startswith('/api/sessions/') and ':' in path)
         )
         denied = authorize_request(method, path, principal, strict_api or self._auth_enforce())
@@ -405,7 +417,7 @@ class BaseHandler(BaseHTTPRequestHandler):
         return payload
 
 
-class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, PeerHandlers, ShareHandlers, FeishuHandlers, TeamHandlers, AdminHandlers, ScheduleHandlers, CapabilitySyncHandlers, TodoSinkHandlers, BaseHandler):
+class Handler(SessionHandlers, FollowupHandlers, PermissionHandlers, CodexHandlers, ClaudeHandlers, AntigravityHandlers, TraeHandlers, RemoteHandlers, PeerHandlers, ShareHandlers, FeishuHandlers, TeamHandlers, AdminHandlers, ScheduleHandlers, CapabilitySyncHandlers, TodoSinkHandlers, ExtensionPanelHandlers, BaseHandler):
     server: Board
 
     def do_GET(self):

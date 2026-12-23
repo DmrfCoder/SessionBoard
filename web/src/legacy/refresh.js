@@ -1,16 +1,37 @@
 // Refreshing the session list.
 
-function refresh(){
+let refreshAgainOnlyBackground=true;
+let lastListRefreshAt=-Infinity,lastListRefreshEpoch=null;
+let selectedAuxSync=null;
+
+function refresh({backgroundOnly=false}={}){
   if(globalThis.document?.visibilityState==='hidden')return;
-  if(refreshBusy){refreshAgain=true;return refreshBusy}
+  if(!backgroundOnly&&typeof kickTimer!=='undefined'&&kickTimer!==null){
+    clearTimeout(kickTimer);
+    kickTimer=null
+  }
+  if(refreshBusy){
+    refreshAgainOnlyBackground=(!refreshAgain||refreshAgainOnlyBackground)&&backgroundOnly;
+    refreshAgain=true;
+    return refreshBusy
+  }
   const myEpoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   const job=(async()=>{
     try{
-      do{
+      for(;;){
         refreshAgain=false;
-        await refreshOnce(myEpoch,{visibleOnly:true});
-        if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))break
-      }while(refreshAgain&&globalThis.document?.visibilityState!=='hidden')
+        lastListRefreshAt=Date.now();
+        lastListRefreshEpoch=myEpoch;
+        await refreshOnce(myEpoch,{visibleOnly:true,selectedEventDirty:!backgroundOnly});
+        if(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch))break;
+        if(!refreshAgain||globalThis.document?.visibilityState==='hidden')break;
+        backgroundOnly=refreshAgainOnlyBackground;
+        if(backgroundOnly&&typeof remoteBackgroundDelay==='function'&&remoteBackgroundDelay(myEpoch)>0){
+          refreshAgain=false;
+          scheduleBoardKick(true,{debounce:false});
+          break
+        }
+      }
     }finally{if(refreshBusy===job)refreshBusy=null}
   })();
   refreshBusy=job;
@@ -135,7 +156,15 @@ function applySessionsResponsePayload(syncState,data){
   return syncState.order.map(sid=>syncState.rowsById.get(sid)).filter(Boolean).map(row=>({...row}))
 }
 
-function selectedListSyncState(current,{cachedBehind,syncSigChanged,statusChanged}){
+function selectedOutboxSignature(task){
+  return Array.isArray(task?.pending_outbox)
+    ?task.pending_outbox.map(x=>(x?.requestId||'')+':'+(x?.state||'')+':'+(x?.updatedAt||'')).join('|'):''
+}
+
+function selectedListSyncState(current,{
+  cachedBehind,syncSigChanged,statusChanged,questionsChanged=false,selectedEventDirty=true,
+  lastQuestionsAt=-Infinity,lastFollowupAt=-Infinity,
+}){
   const isEffectiveRunning=!!(current?.team
     ?current.team.status==='running'
     :current?.status==='running'||(typeof followup!=='undefined'&&['starting','running'].includes(followup?.status)));
@@ -144,9 +173,12 @@ function selectedListSyncState(current,{cachedBehind,syncSigChanged,statusChange
   const changed=!!(current?.content_stamp&&current.content_stamp!==shownStamp)
     ||cachedBehind||syncSigChanged||statusChanged;
   const behind=!current?.content_stamp||changed||syncFailed||(active&&Date.now()-lastMessagesAt>10000);
-  const questions=active||changed||!!current?.pending_questions?.length
-    ||(typeof questionGroups!=='undefined'&&questionGroups.length>0);
-  return {isEffectiveRunning,behind,questions,followupActive:active&&!behind}
+  const now=Date.now();
+  const questions=changed||questionsChanged||!!current?.pending_questions?.length
+    ||(typeof questionGroups!=='undefined'&&questionGroups.length>0)
+    ||(active&&(selectedEventDirty||now-lastQuestionsAt>=15000));
+  const followupActive=active&&!behind&&(selectedEventDirty||now-lastFollowupAt>=10000);
+  return {isEffectiveRunning,behind,questions,followupActive}
 }
 
 function shouldRefreshListedMessages(current,{behind,statusChanged,syncSigChanged}){
@@ -185,7 +217,7 @@ function renderRelayConnectionStatus(state){
   dot?.classList?.toggle?.('recovering',recovering)
 }
 
-async function refreshOnce(expectedEpoch,{visibleOnly=false,forceIncludeArchived=false}={}){
+async function refreshOnce(expectedEpoch,{visibleOnly=false,forceIncludeArchived=false,selectedEventDirty=true}={}){
   const myEpoch=expectedEpoch!==undefined?expectedEpoch:(typeof currentComputerEpoch==='function'?currentComputerEpoch():'');
   const startedAt=Date.now();
   const relay=typeof Tatai!=='undefined'?Tatai.relay:null;
@@ -224,7 +256,7 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false,forceIncludeArchived
         return;
       }
       showTask();
-      const pendingSig=Array.isArray(current.pending_outbox)?current.pending_outbox.map(x=>(x?.requestId||'')+':'+(x?.state||'')+':'+(x?.updatedAt||'')).join('|'):'';
+      const pendingSig=selectedOutboxSignature(current);
       const curSyncSig=current.session_id+'|'+(current.content_stamp||'')+'|'+pendingSig;
       const syncSigChanged=!!(lastSelectedSyncSig&&lastSelectedSyncSig.startsWith(current.session_id+'|')&&lastSelectedSyncSig!==curSyncSig);
       lastSelectedSyncSig=curSyncSig;
@@ -266,7 +298,7 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false,forceIncludeArchived
     if(syncState.excludedArchived&&!forceIncludeArchived&&!selected&&!draft&&typeof pathSelection==='function'){
       const wanted=pathSelection();
       if(wanted&&!rawSessions.some(x=>x.session_id===wanted)){
-        return await refreshOnce(myEpoch,{visibleOnly,forceIncludeArchived:true})
+        return await refreshOnce(myEpoch,{visibleOnly,forceIncludeArchived:true,selectedEventDirty})
       }
     }
     const previousStates=new Map(tasks.map(t=>[t.session_id,{status:t.status,stamp:t.content_stamp}]));
@@ -330,15 +362,26 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false,forceIncludeArchived
       showTask();
       if(selected&&!draft&&typeof refreshArchiveBinding==='function')void refreshArchiveBinding();
       if(!selected&&!draft&&!tasks.length&&messages?.firstElementChild?.classList?.contains?.('conv-loading-shell'))messages.replaceChildren(empty('请选择左侧任务'));
-      const pendingSig=Array.isArray(current?.pending_outbox)?current.pending_outbox.map(x=>(x?.requestId||'')+':'+(x?.state||'')+':'+(x?.updatedAt||'')).join('|'):'';
+      const pendingSig=selectedOutboxSignature(current);
       const curSyncSig=selected&&!draft?(selected+'|'+(current?.content_stamp||'')+'|'+pendingSig):'';
-      const syncSigChanged=!!(selected&&!draft&&lastSelectedSyncSig&&lastSelectedSyncSig.startsWith(selected+'|')&&lastSelectedSyncSig!==curSyncSig);
+      const syncSigChanged=!!(selected&&!draft&&((lastSelectedSyncSig.startsWith(selected+'|')&&lastSelectedSyncSig!==curSyncSig)
+        ||(previousSelected&&selectedOutboxSignature(previousSelected)!==pendingSig)));
       lastSelectedSyncSig=curSyncSig;
       const cachedSel=selected&&typeof messageCache!=='undefined'&&typeof messageCache?.peek==='function'?messageCache.peek(selected):null;
       const cachedBehind=!!(cachedSel?.stamp&&current?.content_stamp&&cachedSel.stamp!==current.content_stamp);
       const previous=current&&previousStates.get(current.session_id);
       const statusChanged=!!(previous&&previous.status!==current.status);
-      const {isEffectiveRunning,behind,questions,followupActive}=selectedListSyncState(current,{cachedBehind,syncSigChanged,statusChanged});
+      const generation=typeof selectionGeneration==='number'?selectionGeneration:null;
+      if(selectedAuxSync?.id!==selected||selectedAuxSync?.epoch!==myEpoch||selectedAuxSync?.generation!==generation){
+        // Selection already starts its own detail reads.
+        const now=Date.now();
+        selectedAuxSync={id:selected,epoch:myEpoch,generation,lastQuestionsAt:now,lastFollowupAt:now}
+      }
+      const questionsChanged=JSON.stringify(previousSelected?.pending_questions??[])
+        !==JSON.stringify(current?.pending_questions??[]);
+      const {isEffectiveRunning,behind,questions,followupActive}=selectedListSyncState(current,{
+        cachedBehind,syncSigChanged,statusChanged,questionsChanged,selectedEventDirty,...selectedAuxSync,
+      });
       const staleMin=current&&typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(current,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(current):0)/60):0;
       const subSig=(isEffectiveRunning&&Array.isArray(current?.active_subagents)?current.active_subagents:[]).map(s=>(s?.id||'')+':'+(s?.name||'')+':'+(s?.summary||'')+':'+Math.floor(Number(s?.updated_at||0))).join('|');
       const curRunKey=selected?(selected+':'+isEffectiveRunning+':'+staleMin+':'+subSig):'';
@@ -346,11 +389,17 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false,forceIncludeArchived
       if(selected&&!draft&&outboxChanged)renderConversation();
       else if(selected&&(serverMessages.length||subSig||messageNodes?.has?.('live-subagents')||messageNodes?.has?.('live-thinking'))&&typeof lastSelectedRunning!=='undefined'&&((lastSelectedRunning&&lastSelectedRunning.startsWith(selected+':')&&lastSelectedRunning!==curRunKey)||(!lastSelectedRunning&&subSig&&!behind)||staleLiveDom))renderConversation();
       if(typeof lastSelectedRunning!=='undefined')lastSelectedRunning=curRunKey;
+      const pullQuestions=selected&&!draft&&questions;
+      const pullMessages=selected&&!draft&&shouldRefreshListedMessages(current,{behind,statusChanged,syncSigChanged});
+      const pullFollowup=selected&&!draft&&followupActive;
+      const now=Date.now();
+      if(pullQuestions)selectedAuxSync.lastQuestionsAt=now;
+      if(pullFollowup)selectedAuxSync.lastFollowupAt=now;
       await Promise.all([
-        selected&&!draft&&questions?refreshQuestions():null,
-        selected&&!draft&&shouldRefreshListedMessages(current,{behind,statusChanged,syncSigChanged})?refreshMessages():null,
-        selected&&!draft&&followupActive?refreshFollowup():null,
-        current&&typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.syncSession==='function'?Tatai.approvals.syncSession(current):null
+        pullQuestions?refreshQuestions():null,
+        pullMessages?refreshMessages():null,
+        pullFollowup?refreshFollowup():null,
+        current&&typeof Tatai!=='undefined'?Tatai.approvals?.syncSession?.(current,{hadEvent:selectedEventDirty}):null
       ]);
       if(staleComputer())return;
       showSync();

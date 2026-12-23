@@ -418,7 +418,7 @@ export function createApprovals({
   function syncSession(task, {hadEvent = false} = {}) {
     syncDeviceScope();
     if (!task || !task.session_id) return Promise.resolve([]);
-    const hasApprovalSignals = Number(task.pending_approvals || 0) > 0 || Boolean(task.permission_tier);
+    const hasApprovalSignals = Number(task.pending_approvals || 0) > 0 || Boolean(task.needs_approval || task.permission_tier);
     if (hasApprovalSignals) capabilities?.set({approvals: true});
     if (capabilities && capabilities.get().approvals === false && !hasApprovalSignals) {
       return Promise.resolve([]);

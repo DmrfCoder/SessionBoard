@@ -1,4 +1,6 @@
 """Domain storage repositories backed by `<DATA_DIR>/board-state.sqlite3`."""
+from collections import OrderedDict
+from copy import deepcopy
 from contextlib import ExitStack, contextmanager
 import json
 import math
@@ -24,6 +26,8 @@ from tatai.storage.migrate import (
     sanitize_observed_metadata,
     upsert_observed_row_in_tx,
 )
+
+from tatai.storage.wal_keeper import db_and_wal_signature, file_signature
 
 
 def _is_finite_number(value):
@@ -485,8 +489,27 @@ def get_session_prefs(data_dir, provider, session_id, *, extra_sources=None):
     return _decode_pref_row(row) if row is not None else {}
 
 
+_SESSION_PREFS_CACHE = OrderedDict()
+_SESSION_PREFS_LOCK = threading.Lock()
+
+
+def _session_prefs_signature(base):
+    # A directory entry change can introduce legacy files before the database changes.
+    return db_and_wal_signature(db_path(base)), file_signature(base)
+
+
 def get_all_session_prefs(data_dir, provider, *, extra_sources=None):
     base = resolve_data_dir(data_dir)
+    key = (str(base), provider)
+    signature = None
+    if not extra_sources:
+        with _SESSION_PREFS_LOCK:
+            signature = _session_prefs_signature(base)
+            cached = _SESSION_PREFS_CACHE.get(key)
+            if cached is not None and cached[0] == signature:
+                _SESSION_PREFS_CACHE.move_to_end(key)
+                return deepcopy(cached[1])
+
     if not _prepare_read(base, extra_sources=extra_sources):
         return {}
     with open_db(base, readonly=True) as conn:
@@ -494,7 +517,16 @@ def get_all_session_prefs(data_dir, provider, *, extra_sources=None):
             'SELECT session_id, standby_minutes, away, remote_allow, extra_json FROM session_prefs WHERE provider=?',
             (provider,),
         ).fetchall()
-    return {row['session_id']: _decode_pref_row(row) for row in rows}
+    decoded = {row['session_id']: _decode_pref_row(row) for row in rows}
+    if signature is not None:
+        with _SESSION_PREFS_LOCK:
+            if signature == _session_prefs_signature(base):
+                _SESSION_PREFS_CACHE[key] = (signature, decoded)
+                _SESSION_PREFS_CACHE.move_to_end(key)
+                if len(_SESSION_PREFS_CACHE) > 64:
+                    _SESSION_PREFS_CACHE.popitem(last=False)
+                return deepcopy(decoded)
+    return decoded
 
 
 def update_session_prefs(data_dir, provider, session_id, updater, *, extra_sources=None):
@@ -527,7 +559,9 @@ def update_session_prefs(data_dir, provider, session_id, updater, *, extra_sourc
                 ''',
                 (provider, session_id, standby, away, remote_allow, _json_dumps(extra), now),
             )
-            return dict(updated)
+    with _SESSION_PREFS_LOCK:
+        _SESSION_PREFS_CACHE.pop((str(base), provider), None)
+    return dict(updated)
 
 
 # ------------------------------------------------------------------ usage_snapshots
