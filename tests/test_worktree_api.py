@@ -1291,7 +1291,7 @@ class WorktreeAPITests(GitWorktreeFixture):
         finally:
             conn.close()
 
-    def test_idle_gc_preserves_busy_dirty_external_and_follows_up_from_main(self):
+    def test_idle_gc_preserves_busy_dirty_external_and_follows_up_in_recreated_worktree(self):
         ready = self.session(status='completed')
         dirty = self.session(status='completed')
         active = self.session(status='running')
@@ -1320,10 +1320,17 @@ class WorktreeAPITests(GitWorktreeFixture):
         with patch('tatai.core.dispatch.launch_codex_followup') as launch:
             code, response = self.call(f'/api/sessions/{ready}/followup', {'prompt': '继续验证'})
         self.assertEqual(code, 202, response)
-        self.assertEqual(launch.call_args.kwargs['cwd'], str(self.repo))
-        self.assertEqual(self.board.sessions[ready]['cwd'], str(self.repo))
+        recreated = self.store.get_worktree(ready)
+        recreated_path = Path(recreated['worktree_path'])
+        self.assertEqual(recreated['status'], 'active')
+        self.assertTrue(recreated['managed_by_tower'])
+        self.assertNotEqual(recreated_path, rows[ready])
+        self.assertNotEqual(recreated_path, self.repo)
+        self.assertTrue(recreated_path.is_dir())
+        self.assertEqual(launch.call_args.kwargs['cwd'], str(recreated_path))
+        self.assertEqual(self.board.sessions[ready]['cwd'], str(recreated_path))
         self.board.followups[ready]['status'] = 'starting'
-        self.assertIn(ready, {task['session_id'] for task in worktree_handlers.active_main_sessions(
+        self.assertNotIn(ready, {task['session_id'] for task in worktree_handlers.active_main_sessions(
             self.board, str(self.repo),
         )})
 
