@@ -33,6 +33,7 @@ _IGNORED_BG_TITLE_RE = re.compile(
     r'^[<\[\s/]*(?:'
     r'(?:larkai|session[-_]board|tower)-(?:[a-z0-9_-]*-)?(?:extractor|probe|summarizer|summary|archiver)(?:-[a-z0-9_-]+)*'
     r'|TowerDirectVerify'
+    r'|Tower\s+(?:会话目标蒸馏|方案前提质检)'
     r')[>\]\s/]*$',
     re.IGNORECASE,
 )
@@ -40,6 +41,7 @@ _IGNORED_BG_PROMPT_RE = re.compile(
     r'(?:'
     r'^\s*(?:你是|You\s+are\s+(?:an?\s+)?)(?:问题档案|issue[- ]archive|problem[- ]archive)(?:的)?(?:整理器|提取器|总结器|归档器|extractor|summarizer)(?:[。，,:\s]|$)'
     r'|<\s*/?\s*(?:larkai|session[-_]board|tower)-(?:[a-z0-9_-]*-)?(?:extractor|probe|summarizer|summary|archiver)(?:-[a-z0-9_-]+)*\s*>'
+    r'|<\s*/?\s*Tower\s+(?:会话目标蒸馏|方案前提质检)\s*>'
     r'|<session-tag>\s*(?:larkai|session[-_]board|tower)-[^<]*(?:extractor|probe|summarizer|archiver)'
     r')',
     re.IGNORECASE,

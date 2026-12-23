@@ -571,11 +571,25 @@ class BackgroundExtractorFilterTests(unittest.TestCase):
         self.assertTrue(observations.is_ignored_background_session(
             prompt='<session-tag>larkai-archive-extractor</session-tag>\n整理以下记录'
         ))
+        self.assertTrue(observations.is_ignored_background_session(title='tower-goal-distill-probe'))
+        self.assertTrue(observations.is_ignored_background_session(title='tower-proposal-review-probe'))
+        self.assertTrue(observations.is_ignored_background_session(title='Tower 会话目标蒸馏'))
+        self.assertTrue(observations.is_ignored_background_session(title='Tower 方案前提质检'))
+        self.assertTrue(observations.is_ignored_background_session(
+            prompt='<Tower 会话目标蒸馏>\n这是只读目标蒸馏。'
+        ))
+        self.assertTrue(observations.is_ignored_background_session(
+            prompt='<Tower 方案前提质检>\n仅审阅提供的提问、证据及草稿。'
+        ))
 
         # Real human discussions about 问题档案 or Tower or board-created sessions must never be ignored
         self.assertFalse(observations.is_ignored_background_session(
             title='问题档案内容更新逻辑',
             prompt='看一下当前问题档案的内容更新逻辑是怎么样的',
+        ))
+        self.assertFalse(observations.is_ignored_background_session(
+            title='为什么列表里多出 Tower 会话目标蒸馏',
+            prompt='另一台 mac 升级后会话列表里多出 Tower 会话目标蒸馏，这符合预期吗',
         ))
         self.assertFalse(observations.is_ignored_background_session(title='tower建设'))
         self.assertFalse(observations.is_ignored_background_session(
