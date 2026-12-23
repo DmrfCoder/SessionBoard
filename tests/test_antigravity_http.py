@@ -396,6 +396,7 @@ class AntigravityHttpTests(unittest.TestCase):
     def test_goal_tail_waits_for_card_change(self):
         from tatai.core import goal_ledger
 
+        schedule = self.enterContext(patch.object(goal_ledger, 'schedule_distill'))
         first = self.hook('PreInvocation', turnId='original', lastUserInput='<USER_REQUEST>验证原始目标</USER_REQUEST>')
         sid = first['session_id']
         self.assertNotIn('injectSteps', first['output'])
@@ -407,6 +408,7 @@ class AntigravityHttpTests(unittest.TestCase):
         self.assertNotIn('injectSteps', third['output'])
         self.assertEqual([row['text'] for row in goal_ledger.get_session_ledger(sid)['pending_messages']],
                          ['验证原始目标', '补充验证条件'])
+        schedule.assert_not_called()
 
     def test_late_hooks_keep_completed_reply_visible_until_new_invocation(self):
         gemini_home = self.root / 'gemini'

@@ -61,11 +61,14 @@ def append_goal_ledger_context(board, event, root_sid, output):
     if not user_input['is_human'] or not prompt.strip() or goal_anchor._is_automatic_goal(prompt):
         return output
 
+    cwd = event.get('cwd') or task.get('cwd')
     goal_ledger.record_user_message(root_sid, prompt, request_id=user_input['request_id'] or '',
-                                    source='hook', trigger_distill=True, cwd=event.get('cwd') or task.get('cwd'))
+                                    source='hook', trigger_distill='lazy', distill_policy='single_agent', cwd=cwd)
     count = task.get('compaction_count')
     marker = f'{provider}:{count}' if provider in {'claude', 'codex'} and type(count) is int and count > 0 else ''
-    tail = goal_ledger.consume_single_agent_injection(root_sid, compaction_marker=marker)
+    tail = goal_ledger.consume_single_agent_injection(
+        root_sid, compaction_marker=marker, trigger_on_compaction=True, cwd=cwd,
+    )
     if not tail:
         return output
     output = dict(output or {})

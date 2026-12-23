@@ -75,7 +75,7 @@ def post_session_goals(handler, path, match):
         elif action == 'archive_epoch':
             goal_ledger.archive_epoch(sid)
         else:
-            goal_ledger.schedule_distill(sid, team_cfg=info.get('config'), cwd=task.get('cwd'))
+            goal_ledger.schedule_distill(sid, team_cfg=info.get('config'), cwd=task.get('cwd'), debounce=0.0)
         if not changed:
             handler.send_json(404, {'error': '目标条目不存在'})
             return

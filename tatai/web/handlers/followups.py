@@ -166,7 +166,7 @@ def _record_board_goal(sid, text, request_id, messages, cwd):
                     and msg['text'].strip()), '')
     goal_ledger.record_user_message(
         sid, text, request_id=request_id, source='board', assistant_context=excerpt,
-        trigger_distill=True, cwd=cwd,
+        trigger_distill='lazy', distill_policy='single_agent', cwd=cwd,
     )
 
 

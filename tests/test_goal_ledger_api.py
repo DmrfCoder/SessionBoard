@@ -68,8 +68,7 @@ class GoalLedgerAPITest(fixture.SessionSlimAPITest):
             self.assertEqual(status, 200, body)
         with patch.object(goal_ledger, 'schedule_distill', return_value=True) as schedule:
             self.assertEqual(self.request_goals({'action': 'retry_distill'})[0], 200)
-            self.assertEqual(schedule.call_args.kwargs['cwd'], '/isolated/project')
-            self.assertIsNone(schedule.call_args.kwargs['team_cfg'])
+            schedule.assert_called_once_with(PLAIN_SID, team_cfg=None, cwd='/isolated/project', debounce=0.0)
         status, body = self.request_goals({'action': 'archive_epoch'})
         self.assertEqual(status, 200)
         self.assertEqual(body['goal_ledger']['epoch'], 2)

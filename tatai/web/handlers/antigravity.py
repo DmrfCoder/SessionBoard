@@ -1966,13 +1966,15 @@ class AntigravityHandlers:
                 request_id = f'ag-native:{native_id or sid}:{identity[0]}:{identity[1]}:{fingerprint}'
             goal_ledger.record_user_message(
                 root_sid, user_input['text'], request_id=request_id, source='hook',
-                trigger_distill=True, cwd=event.get('cwd'),
+                trigger_distill='lazy', distill_policy='single_agent', cwd=event.get('cwd'),
             )
         path = antigravity_sessions.find_transcript(native_id, event.get('transcript_path'))
         info = antigravity_sessions.context_and_compaction_info(path) if path else {}
         count = info.get('compaction_count')
         marker = f"ag:{count}:{info.get('last_compaction_step')}" if count else ''
-        return goal_ledger.consume_single_agent_injection(root_sid, compaction_marker=marker)
+        return goal_ledger.consume_single_agent_injection(
+            root_sid, compaction_marker=marker, trigger_on_compaction=True, cwd=event.get('cwd'),
+        )
 
     def antigravity_decide(self, event):
         """Hook decision for Antigravity Desktop observation, CLI delta injection, and CLI question cards."""

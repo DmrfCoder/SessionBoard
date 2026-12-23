@@ -87,8 +87,25 @@ class GoalLedgerHookTests(unittest.TestCase):
                 self.assertIsNone(self.submit(provider, prompt))
                 pending = goal_ledger.get_session_ledger(sid)['pending_messages']
                 self.assertEqual([(row['text'], row['source']) for row in pending], [(prompt, 'hook')])
-                self.assertEqual(self.schedule.call_args.args, (sid,))
+                self.schedule.assert_not_called()
+
+    def test_single_agent_schedules_with_debounce_at_either_threshold(self):
+        for threshold, prompts in (
+            ('message count', [f'{GOAL}（补充要求 {index}）' for index in range(6)]),
+            ('character count', ['甲' * 1200, '乙' * 1200]),
+        ):
+            with self.subTest(threshold=threshold):
+                goal_ledger.archive_epoch(SID)
+                goal_ledger.consume_single_agent_injection(SID)
+                self.schedule.reset_mock()
+                for prompt in prompts[:-1]:
+                    self.assertIsNone(self.submit('codex', prompt))
+                self.schedule.assert_not_called()
+                self.assertIsNone(self.submit('codex', prompts[-1]))
+                self.schedule.assert_called_once()
+                self.assertEqual(self.schedule.call_args.args, (SID,))
                 self.assertEqual(self.schedule.call_args.kwargs['cwd'], '/isolated/worktree')
+                self.assertGreater(self.schedule.call_args.kwargs['debounce'], 0)
 
     def test_board_request_and_hook_retries_share_one_record(self):
         for provider in ('claude', 'codex', 'trae'):
@@ -123,24 +140,32 @@ class GoalLedgerHookTests(unittest.TestCase):
     def test_unchanged_view_and_compaction_for_each_host(self):
         for provider in ('claude', 'codex', 'trae'):
             with self.subTest(provider=provider):
+                self.schedule.reset_mock()
                 sid = self.sid(provider)
                 goal_ledger.archive_epoch(sid)
                 self.board.sessions[sid] = {'compaction_count': 1}
                 goal_ledger.add_item(sid, 'north_star', GOAL)
                 self.assertIn(GOAL, self.context(self.submit(provider, '继续')))
                 self.assertIsNone(self.submit(provider, '继续'))
+                self.board.sessions[sid]['compaction_count'] = 2
+                self.submit(provider, '继续')
+                self.schedule.assert_not_called()
                 original = '等待入账的中途补充'
                 goal_ledger.record_user_message(sid, original)
                 self.assertIsNone(self.submit(provider, '继续'))
-                self.board.sessions[sid]['compaction_count'] = 2
+                self.schedule.assert_not_called()
+                self.board.sessions[sid]['compaction_count'] = 3
                 output = self.submit(provider, '继续')
                 if provider == 'trae':
                     self.assertIsNone(output)
+                    self.schedule.assert_not_called()
                 else:
                     self.assertIn(GOAL, self.context(output))
                     self.assertIn(original, self.context(output))
                     self.assertIsNone(self.submit(provider, '继续'))
-        self.schedule.assert_not_called()
+                    self.schedule.assert_called_once_with(
+                        sid, data_dir=paths.DATA_DIR.resolve(), cwd='/isolated/worktree', debounce=0.0,
+                    )
 
     def test_existing_cli_delta_precedes_goal_tail(self):
         self.delta.return_value = {'system_message': '已有 CLI 增量'}
