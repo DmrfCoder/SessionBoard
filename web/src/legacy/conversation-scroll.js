@@ -41,7 +41,7 @@ function createConversationScroller(view, content){
   }
   function firstVisible(children,viewTop,viewBottom=Infinity){
     for(const node of children||[]){
-      if(node.hidden)continue;
+      if(node.hidden||node.dataset?.scrollAnchor==='ignore')continue;
       const rect=node.getBoundingClientRect();
       if(rectHeight(rect)>0&&rect.bottom>viewTop&&rect.top<viewBottom)return {node,rect};
     }
@@ -58,14 +58,27 @@ function createConversationScroller(view, content){
   }
   function capture(){
     const rawTop=view.scrollTop,viewTop=view.getBoundingClientRect().top;
-    const first=firstVisible(content.children,viewTop);
+    const viewBottom=viewTop+view.clientHeight;
+    const first=firstVisible(content.children,viewTop,viewBottom);
     const top=clampTop(rawTop);
     if(!first)return {top};
     const {node,rect}=first,deep=findDeepAnchor(first,viewTop);
     const offset=deep.rect.top-viewTop,nodeOffset=rect.top-viewTop;
+    const fallbacks=[];
+    let passedFirst=false;
+    for(const candidate of content.children||[]){
+      if(candidate===node){passedFirst=true;continue}
+      if(!passedFirst||candidate.hidden||candidate.dataset?.scrollAnchor==='ignore')continue;
+      const candidateRect=candidate.getBoundingClientRect();
+      if(rectHeight(candidateRect)<=0||candidateRect.bottom<=viewTop||candidateRect.top>=viewBottom)continue;
+      const nodeOffset=candidateRect.top-viewTop;
+      fallbacks.push({node:candidate,nodeOffset,nodeDocTop:rawTop+nodeOffset,
+        key:candidate.dataset?.scrollKey??null,viewportKey:candidate.dataset?.viewportKey??null});
+      if(fallbacks.length===3)break;
+    }
     // Raw scrollTop cancels the rect's movement even during iOS rubber-banding.
     return {node,el:deep.node,offset,docTop:rawTop+offset,nodeOffset,nodeDocTop:rawTop+nodeOffset,top,
-      key:node.dataset?.scrollKey??null,viewportKey:node.dataset?.viewportKey??null};
+      key:node.dataset?.scrollKey??null,viewportKey:node.dataset?.viewportKey??null,fallbacks};
   }
   function resolveAnchor(saved){
     const el=saved.el;
@@ -82,6 +95,15 @@ function createConversationScroller(view, content){
     const fallback=node||(saved.key!=null&&Array.prototype.find.call(content.children,node=>node.dataset?.scrollKey===saved.key));
     const rect=fallback&&!fallback.hidden&&fallback.getBoundingClientRect();
     if(rect&&rectHeight(rect)>0)return {rect,offset:saved.nodeOffset,docTop:saved.nodeDocTop};
+    // Pagination may merge away the first process block. Preserve another
+    // original content node rather than anchoring to the fixed history control.
+    for(const fb of saved.fallbacks||[]){
+      const node=fb.node;
+      if(node.hidden||node.dataset?.scrollAnchor==='ignore'||node.isConnected===false||
+        !Array.prototype.includes.call(content.children,node))continue;
+      const rect=node.getBoundingClientRect();
+      if(rectHeight(rect)>0)return {rect,offset:fb.nodeOffset,docTop:fb.nodeDocTop};
+    }
   }
   function write(top){
     const target=clampTop(top);
@@ -346,7 +368,20 @@ function createConversationScroller(view, content){
       if(touching||!following||preservingViewport)compensateAnchor(anchor);
       renderAnchor=capture();
     },
-    afterRender({preserveViewport=false,hasNewMessages=false}={}){
+    isFollowing(){return following},
+    afterRender({preserveViewport=false,hasNewMessages=false,keepAnchor=false}={}){
+      if(keepAnchor){
+        clearJumpState();
+        cancelAnimationFrame(frame);
+        frame=0;
+        following=false;
+        preservingViewport=false;
+        compensateAnchor(renderAnchor||anchor,{includeUserScroll:touching||!renderAnchor,fallbackToTop:!!renderAnchor&&!touching});
+        anchor=capture();
+        renderAnchor=null;
+        syncJumpButton();
+        return
+      }
       preservingViewport=preserveViewport&&!jumpingToBottom;
       if(hasNewMessages&&!following&&!preservingViewport&&!jumpingToBottom)hasNewWhileAway=true;
       if(!jumpingToBottom&&(touching||!following||preservingViewport)){
@@ -357,7 +392,7 @@ function createConversationScroller(view, content){
       if(following&&!preservingViewport&&!jumpingToBottom)schedule();
       syncJumpButton();
     },
-    latest(){clearJumpState();preservingViewport=false;following=true;hasNewWhileAway=false;anchor=null;apply();schedule()},
+    latest(){clearJumpState();preservingViewport=false;following=true;hasNewWhileAway=false;anchor=null;renderAnchor=null;apply();schedule()},
     detach(){preservingViewport=false;stopFollowing()},
     keepBottomIfNear(){
       if(!following||preservingViewport)return;

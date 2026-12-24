@@ -26,7 +26,7 @@ function isChatSearchSkipped(node){
   if(!node||node.nodeType===3)return false;
   const tag=String(node.tagName||'').toUpperCase();
   if(CHAT_SEARCH_SKIP_TAGS.has(tag))return true;
-  if(node.hidden)return true;
+  if(node.hidden&&!node.classList?.contains('tool-steps-extra'))return true;
   const cls=String(node.className||'').split(/\s+/);
   for(const skip of CHAT_SEARCH_SKIP_CLASSES)if(cls.includes(skip))return true;
   return false
@@ -122,6 +122,34 @@ function updateChatSearchBarUI(){
     else if(!total)countEl.textContent=uiText('conversation.searchNoMatch','无匹配（0 / 0）');
     else countEl.textContent=uiText('conversation.searchCount','当前第 {current} / {total} 处',{current:chatSearchIndex+1,total})
   }
+  if(countEl&&chatSearchOpen&&query&&typeof hasOlderMessages!=='undefined'&&hasOlderMessages){
+    const loading=typeof loadingOlderMessages!=='undefined'&&loadingOlderMessages;
+    const hint=loading?'正在加载历史…':'仅搜索已加载消息；点击加载全部历史';
+    if(typeof countEl.append==='function'&&typeof document!=='undefined'&&typeof document.createElement==='function'){
+      const button=document.createElement('button');
+      button.type='button';
+      button.className='chat-search-load-older';
+      button.textContent=hint;
+      button.disabled=!!loading;
+      button.addEventListener('click',async()=>{
+        if(typeof loadOlderMessages!=='function')return;
+        const id=typeof selected!=='undefined'?selected:null;
+        const generation=typeof selectionGeneration!=='undefined'?selectionGeneration:null;
+        const hadHits=chatSearchHits.length>0;
+        button.disabled=true;
+        try{
+          await loadOlderMessages({all:true});
+        }catch(e){
+          button.textContent='历史加载失败，点击重试';
+          return
+        }finally{button.disabled=false}
+        if((typeof selected==='undefined'||selected===id)&&
+          (typeof selectionGeneration==='undefined'||selectionGeneration===generation)&&chatSearchOpen)
+          applyChatSearch({preserveIndex:hadHits,scroll:!hadHits});
+      });
+      countEl.append(button);
+    }else countEl.textContent+=' · '+hint;
+  }
   if(prevBtn)prevBtn.disabled=total<=0;
   if(nextBtn)nextBtn.disabled=total<=0
 }
@@ -141,6 +169,7 @@ function setActiveChatSearchHit(nextIndex,scroll=true){
   const hit=chatSearchHits[chatSearchIndex];
   hit.classList?.add('is-active');
   hit.setAttribute?.('aria-current','true');
+  if(scroll&&typeof conversationScroller!=='undefined')conversationScroller?.detach?.();
   revealSearchHit(hit);
   if(scroll&&typeof hit.scrollIntoView==='function')hit.scrollIntoView({block:'center',behavior:'smooth'});
   updateChatSearchBarUI();

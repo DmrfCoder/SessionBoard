@@ -1097,7 +1097,8 @@ class WhitelistTest(unittest.TestCase):
         self.assertOnly('GET', S + '/messages')
         route = routes.find_route('GET', S + '/messages')
         self.assertIsNotNone(route)
-        self.assertEqual(frozenset(route.params.keys()), ALLOWED_MESSAGE_QUERY_KEYS)
+        self.assertEqual(frozenset(route.params.keys()), ALLOWED_MESSAGE_QUERY_KEYS |
+                         {'ws', 'max_delta', 'tail_fallback', 'before', 'limit'})
         self.assertEqual(decide('GET', S + '/messages?since=0'), 200)
         self.assertEqual(decide('GET', S + '/messages?since=42'), 200)
         self.assertEqual(decide('GET', S + '/messages?since=42&rev=17&stamp=12345%3Acompleted'), 200)
@@ -1114,10 +1115,22 @@ class WhitelistTest(unittest.TestCase):
             decide('GET', S + '/messages?since=0&rev=3&stamp=123%3Arunning&pv=2&include_meta=1&final_only=true&resolve_alias=false&tail=25'),
             200,
         )
-        for bad in ('?since=-1', '?since=a', '?since=', '?since=1&since=2', '?limit=1', '?since=1&rev=-2',
+        for bad in ('?since=-1', '?since=a', '?since=', '?since=1&since=2', '?limit=0', '?since=1&rev=-2',
                     '?since=1&rev=abc', '?since=1&pv=abc', '?since=1&pv=-1', '?since=1&pv=', '?since=1&pv=1&pv=2',
                     '?tail=-1', '?tail=abc', '?tail=1.5', '?tail=', '?tail=1&tail=2'):
             self.assertEqual(decide('GET', S + '/messages' + bad), 400, bad)
+
+    def test_message_window_query_whitelist(self):
+        for query in ('tail=40&pv=3', 'before=80&limit=40&pv=3',
+                      'since=100&ws=60&max_delta=80&tail_fallback=40&pv=3',
+                      'before=0&ws=0', 'limit=01'):
+            self.assertEqual(decide('GET', S + '/messages?' + query), 200, query)
+        for key in ('ws', 'max_delta', 'tail_fallback', 'before', 'limit'):
+            for value in ('', '-1', '1.2', 'abc', '1&' + key + '=2'):
+                query = key + '=' + value
+                self.assertEqual(decide('GET', S + '/messages?' + query), 400, query)
+        for key in ('max_delta', 'tail_fallback', 'limit'):
+            self.assertEqual(decide('GET', S + '/messages?' + key + '=0'), 400)
 
     def test_row_get_archive_binding(self):
         target = S + '/archive-binding'
@@ -1354,10 +1367,11 @@ class WhitelistTest(unittest.TestCase):
             ('GET', '/api/ui-preferences', (), None, 0, None),
             ('GET', '/api/worktrees', (), None, 0, None),
             ('GET', s + '/worktree/status', (), None, 0, None),
+            ('GET', s + '/settlement', ('delivery_job_id', 'settle_seconds', 'wait_for_deploy', 'wait_for_watches'), None, 0, None),
             ('GET', s + '/worktree/diff', ('file',), None, 0, None),
             ('GET', s + '/team', (), None, 0, None),
             ('GET', s + '/goals', (), None, 0, None),
-            ('GET', s + '/messages', ('final_only', 'include_meta', 'pv', 'resolve_alias', 'rev', 'since', 'stamp', 'tail'), None, 0, None),
+            ('GET', s + '/messages', ('before', 'final_only', 'include_meta', 'limit', 'max_delta', 'pv', 'resolve_alias', 'rev', 'since', 'stamp', 'tail', 'tail_fallback', 'ws'), None, 0, None),
             ('GET', s + '/archive-binding', (), None, 0, None),
             ('GET', s + '/images/[0-9]+/[0-9]+', (), None, 0, None),
             ('GET', s + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)', (), None, 0, None),

@@ -4,3 +4,9 @@
 .session-ref-chips .host-icon{flex:none}
 .session-ref-project{min-width:0;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-secondary)}
 .queued-item-content{flex:1;min-width:0}
+
+.older-messages-bar{display:flex;justify-content:center;padding:10px 0 16px;flex:none}
+.older-messages-bar button{max-width:100%;min-height:44px;padding:8px 18px;border:1px solid var(--border-default);border-radius:999px;background:var(--bg-muted);color:var(--text-secondary);font:inherit;font-size:13px;cursor:pointer;white-space:normal;overflow-wrap:anywhere}
+.older-messages-bar button:hover{background:var(--bg-hover)}
+.older-messages-bar button:disabled{cursor:wait;opacity:.65}
+.older-messages-bar button:focus-visible{outline:2px solid var(--status-run);outline-offset:2px}

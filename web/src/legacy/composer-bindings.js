@@ -46,7 +46,7 @@ $('form').addEventListener('submit',event=>{
   const hasActiveQuestion=typeof questionGroups!=='undefined'&&Array.isArray(questionGroups)&&questionGroups.some(g=>!(g?.desktop_only===true&&g?.can_continue_from_board!==true));
   const running=conversationIsRunning(currentTask,followup?.status)||currentTask?.team?.status==='running';
   const willQueue=!!(!hasActiveQuestion&&$('queued-panel')&&!isGuest&&currentTask?.provider!=='trae'&&running);
-  const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:isGuest?'':chosenModel,effort:isGuest?'':chosenEffort,state:'pending',willQueue,error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
+  const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:isGuest?'':chosenModel,effort:isGuest?'':chosenEffort,state:'pending',willQueue,error:'',baselineCount:(typeof conversationTotalCount==='function'?conversationTotalCount():serverMessages.length),createdAt:Date.now()/1000};
   const refs=typeof getActiveSessionRefs==='function'?getActiveSessionRefs():[];
   if(refs.length){
     item.referenced_sessions=refs;

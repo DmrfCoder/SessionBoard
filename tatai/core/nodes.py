@@ -51,6 +51,11 @@ ALLOWED_MESSAGE_QUERY_KEYS = frozenset({
     'rev',
     'stamp',
     'pv',
+    'ws',
+    'max_delta',
+    'tail_fallback',
+    'before',
+    'limit',
 })
 
 

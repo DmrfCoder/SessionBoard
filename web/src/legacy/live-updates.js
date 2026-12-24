@@ -128,7 +128,8 @@ function scheduleBoardKick(backgroundOnly,{debounce=true}={}){
 }
 
 function kick({changedSids=null}={}){
-  if(resumeQueued||boardUpdatesHidden())return;
+  if(resumeQueued){resumePendingKick=true;return}
+  if(boardUpdatesHidden())return;
   const remote=!!(Tatai.net?.isRelay||Tatai.computers?.isActiveRemote?.());
   const backgroundOnly=remote&&Array.isArray(changedSids)&&typeof selected!=='undefined'&&!!selected
     &&!changedSids.includes(selected);
@@ -139,7 +140,7 @@ function kick({changedSids=null}={}){
   scheduleBoardKick(backgroundOnly)
 }
 
-let lastEventAt=0,resumeQueued=null;
+let lastEventAt=0,resumeQueued=null,resumePendingKick=false;
 let sharedEventsManager=null,unsubscribeSharedEvents=null;
 const activeEventTokens=new Map();
 const RELAY_RESUME_LIMIT_MS=3500;
@@ -173,7 +174,7 @@ function onActiveComputerEvent(evt){
   else kick({changedSids:evt.source==='sse'?evt.changedSids??null:null});
 }
 
-function connectEvents(){
+function connectEvents({forceReconnect=false}={}){
   ensureReadSyncChannel();
   clearTimeout(streamErrorTimer);
   streamErrorTimer=null;
@@ -189,6 +190,8 @@ function connectEvents(){
       sharedEventsManager=computers;
       unsubscribeSharedEvents=computers.subscribeEvents(onActiveComputerEvent);
     }
+    if(forceReconnect)computers.ensureActiveEvents?.({reconnect:true});
+    else computers.ensureActiveEvents?.();
     liveEvents=Boolean(computers.isEventsLive?.(computers.activeId?.()));
     schedulePoll();
     return;
@@ -256,7 +259,7 @@ function connectEvents(){
 
 function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=false}={}){
   if(boardUpdatesHidden()){
-    if(relayReady&&(reconnectEvents||!eventSource||eventSource.readyState===2))connectEvents();
+    if(relayReady&&(reconnectEvents||!eventSource||eventSource.readyState===2))connectEvents({forceReconnect:reconnectEvents});
     return
   }
   cancelHiddenSummary();
@@ -278,17 +281,18 @@ function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=fa
       let ready;
       try{
         ready=await Promise.race([
-          relay.resume({hiddenMs,forceProbe}),
+          relay.resume({hiddenMs,forceProbe,staleLink:(lastEventAt>0&&Date.now()-lastEventAt>8000)||Boolean(Tatai.computers?.activeEventsStale?.(8000))}),
           new Promise(resolve=>{timer=setTimeout(()=>resolve(false),RELAY_RESUME_LIMIT_MS)})
         ])
       }catch(e){ready=false}
       finally{clearTimeout(timer)}
       // A new encrypted session calls resume again when it is ready.
-      if(!ready&&!job.relayReady)return
+      if(!ready&&!job.relayReady&&!(relay.connection?.status?.state==='connected'&&!relay.connection.status.recovering))return
     }
     if(resumeQueued!==job||connection!==relay?.connection||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
     if(boardUpdatesHidden())return;
-    if(job.reconnectEvents||!eventSource||eventSource.readyState===2||(Date.now()-lastEventAt>20000))connectEvents();
+    const staleEvents=Date.now()-lastEventAt>20000||Boolean(Tatai.computers?.activeEventsStale?.(20000));
+    if(job.reconnectEvents||!eventSource||eventSource.readyState===2||staleEvents)connectEvents({forceReconnect:Boolean(job.reconnectEvents||staleEvents)});
     schedulePoll();
     Tatai.approvals?.markEventDirty?.();
     if(Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
@@ -297,7 +301,14 @@ function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=fa
       if(typeof refreshMessages==='function')refreshMessages();
       if(typeof refreshFollowup==='function')refreshFollowup()
     }
-  }).finally(()=>{if(resumeQueued===job)resumeQueued=null});
+  }).finally(()=>{
+    if(resumeQueued!==job)return;
+    resumeQueued=null;
+    if(resumePendingKick){
+      resumePendingKick=false;
+      if(connection===relay?.connection&&(typeof isCurrentComputerEpoch!=='function'||isCurrentComputerEpoch(myEpoch)))kick()
+    }
+  });
   return job.promise
 }
 

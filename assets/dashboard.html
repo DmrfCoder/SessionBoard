@@ -354,7 +354,7 @@
 .message.assistant{align-self:stretch;width:100%;max-width:100%}
 .message.process{align-self:flex-start;max-width:100%}
 .message.process .message-head{display:none}
-.final-only-mode .message.process:not([data-live="1"]){display:none}
+.final-only-mode .message.process:not([data-live="1"]):not(:has(.chat-search-hit.is-active)){display:none}
 
 .message.system-trigger{align-self:stretch;width:100%;max-width:100%;--trigger-tone:var(--text-secondary);--trigger-bg:var(--bg-canvas);--trigger-border:var(--border-subtle)}
 .system-trigger[data-trigger-kind="async_watch"]{--trigger-tone:#306481}
@@ -596,6 +596,12 @@ summary.system-trigger-summary:hover,.system-trigger-raw>summary:hover{backgroun
 .session-ref-chips .host-icon{flex:none}
 .session-ref-project{min-width:0;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-secondary)}
 .queued-item-content{flex:1;min-width:0}
+
+.older-messages-bar{display:flex;justify-content:center;padding:10px 0 16px;flex:none}
+.older-messages-bar button{max-width:100%;min-height:44px;padding:8px 18px;border:1px solid var(--border-default);border-radius:999px;background:var(--bg-muted);color:var(--text-secondary);font:inherit;font-size:13px;cursor:pointer;white-space:normal;overflow-wrap:anywhere}
+.older-messages-bar button:hover{background:var(--bg-hover)}
+.older-messages-bar button:disabled{cursor:wait;opacity:.65}
+.older-messages-bar button:focus-visible{outline:2px solid var(--status-run);outline-offset:2px}
 /* ================= UNIFIED COMPOSER ================= */
 .composer-area{position:relative;overflow:visible;padding:4px clamp(16px,5vw,56px) 14px;background:linear-gradient(180deg,rgba(255,255,255,0) 0%,#FFFFFF 22%);flex:none}
 .composer-inner{max-width:792px;margin:0 auto;position:relative}
@@ -1561,6 +1567,9 @@ tower-visual-host{display:block;width:100%}
   .mermaid-preview-stage.is-ultra-wide-diagram{--mermaid-mobile-width:880px}
   .mermaid-preview-stage.is-wide-diagram :is(.mermaid-preview-trigger,.mermaid-preview-img){min-width:var(--mermaid-mobile-width)}
   .chat-search-bar{flex:none;flex-wrap:nowrap;align-items:center;gap:6px;padding:7px 12px;background:var(--bg-surface)}
+  .chat-search-bar:has(.chat-search-load-older){flex-wrap:wrap}
+  #chat-search-count:has(.chat-search-load-older){flex:1 0 100%;order:2;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px}
+  #chat-search-count .chat-search-load-older{margin-left:0}
   .chat-search-bar input{flex:1;min-width:0;max-width:none;height:34px;border-radius:999px;background:var(--bg-muted);padding:0 12px;font-size:16px}
   .chat-search-count{min-width:0}
   .chat-search-count:empty{display:none}
@@ -1628,6 +1637,12 @@ tower-visual-host{display:block;width:100%}
   opacity: .78;
   cursor: progress;
 }
+
+.chat-search-load-older{margin-left:6px;max-width:100%;min-height:44px;padding:4px 8px;border:1px solid var(--border-default);border-radius:8px;background:var(--bg-muted);color:var(--text-secondary);font:inherit;white-space:normal;overflow-wrap:anywhere;cursor:pointer}
+.chat-search-load-older:hover{background:var(--bg-hover)}
+.chat-search-load-older:disabled{cursor:wait;opacity:.65}
+.chat-search-load-older:focus-visible{outline:2px solid var(--status-run);outline-offset:2px}
+#chat-search-count:has(.chat-search-load-older){white-space:normal}
 /* M2-3: Unified approval cards, sidebar approval badge, and composer permission tier control. */
 .approval-badge{order:3;display:inline-flex;align-items:center;border-radius:5px;background:var(--amber-50);border:1px solid #FDE68A;color:#92400E;padding:1px 6px;font-weight:700;font-size:10px;line-height:1.3;white-space:nowrap;flex:none}
 .approval-stream{max-width:792px;margin:18px auto 0;display:flex;flex-direction:column;gap:12px}
@@ -25058,7 +25073,7 @@ function createConversationScroller(view, content){
   }
   function firstVisible(children,viewTop,viewBottom=Infinity){
     for(const node of children||[]){
-      if(node.hidden)continue;
+      if(node.hidden||node.dataset?.scrollAnchor==='ignore')continue;
       const rect=node.getBoundingClientRect();
       if(rectHeight(rect)>0&&rect.bottom>viewTop&&rect.top<viewBottom)return {node,rect};
     }
@@ -25075,14 +25090,27 @@ function createConversationScroller(view, content){
   }
   function capture(){
     const rawTop=view.scrollTop,viewTop=view.getBoundingClientRect().top;
-    const first=firstVisible(content.children,viewTop);
+    const viewBottom=viewTop+view.clientHeight;
+    const first=firstVisible(content.children,viewTop,viewBottom);
     const top=clampTop(rawTop);
     if(!first)return {top};
     const {node,rect}=first,deep=findDeepAnchor(first,viewTop);
     const offset=deep.rect.top-viewTop,nodeOffset=rect.top-viewTop;
+    const fallbacks=[];
+    let passedFirst=false;
+    for(const candidate of content.children||[]){
+      if(candidate===node){passedFirst=true;continue}
+      if(!passedFirst||candidate.hidden||candidate.dataset?.scrollAnchor==='ignore')continue;
+      const candidateRect=candidate.getBoundingClientRect();
+      if(rectHeight(candidateRect)<=0||candidateRect.bottom<=viewTop||candidateRect.top>=viewBottom)continue;
+      const nodeOffset=candidateRect.top-viewTop;
+      fallbacks.push({node:candidate,nodeOffset,nodeDocTop:rawTop+nodeOffset,
+        key:candidate.dataset?.scrollKey??null,viewportKey:candidate.dataset?.viewportKey??null});
+      if(fallbacks.length===3)break;
+    }
     // Raw scrollTop cancels the rect's movement even during iOS rubber-banding.
     return {node,el:deep.node,offset,docTop:rawTop+offset,nodeOffset,nodeDocTop:rawTop+nodeOffset,top,
-      key:node.dataset?.scrollKey??null,viewportKey:node.dataset?.viewportKey??null};
+      key:node.dataset?.scrollKey??null,viewportKey:node.dataset?.viewportKey??null,fallbacks};
   }
   function resolveAnchor(saved){
     const el=saved.el;
@@ -25099,6 +25127,15 @@ function createConversationScroller(view, content){
     const fallback=node||(saved.key!=null&&Array.prototype.find.call(content.children,node=>node.dataset?.scrollKey===saved.key));
     const rect=fallback&&!fallback.hidden&&fallback.getBoundingClientRect();
     if(rect&&rectHeight(rect)>0)return {rect,offset:saved.nodeOffset,docTop:saved.nodeDocTop};
+    // Pagination may merge away the first process block. Preserve another
+    // original content node rather than anchoring to the fixed history control.
+    for(const fb of saved.fallbacks||[]){
+      const node=fb.node;
+      if(node.hidden||node.dataset?.scrollAnchor==='ignore'||node.isConnected===false||
+        !Array.prototype.includes.call(content.children,node))continue;
+      const rect=node.getBoundingClientRect();
+      if(rectHeight(rect)>0)return {rect,offset:fb.nodeOffset,docTop:fb.nodeDocTop};
+    }
   }
   function write(top){
     const target=clampTop(top);
@@ -25363,7 +25400,20 @@ function createConversationScroller(view, content){
       if(touching||!following||preservingViewport)compensateAnchor(anchor);
       renderAnchor=capture();
     },
-    afterRender({preserveViewport=false,hasNewMessages=false}={}){
+    isFollowing(){return following},
+    afterRender({preserveViewport=false,hasNewMessages=false,keepAnchor=false}={}){
+      if(keepAnchor){
+        clearJumpState();
+        cancelAnimationFrame(frame);
+        frame=0;
+        following=false;
+        preservingViewport=false;
+        compensateAnchor(renderAnchor||anchor,{includeUserScroll:touching||!renderAnchor,fallbackToTop:!!renderAnchor&&!touching});
+        anchor=capture();
+        renderAnchor=null;
+        syncJumpButton();
+        return
+      }
       preservingViewport=preserveViewport&&!jumpingToBottom;
       if(hasNewMessages&&!following&&!preservingViewport&&!jumpingToBottom)hasNewWhileAway=true;
       if(!jumpingToBottom&&(touching||!following||preservingViewport)){
@@ -25374,7 +25424,7 @@ function createConversationScroller(view, content){
       if(following&&!preservingViewport&&!jumpingToBottom)schedule();
       syncJumpButton();
     },
-    latest(){clearJumpState();preservingViewport=false;following=true;hasNewWhileAway=false;anchor=null;apply();schedule()},
+    latest(){clearJumpState();preservingViewport=false;following=true;hasNewWhileAway=false;anchor=null;renderAnchor=null;apply();schedule()},
     detach(){preservingViewport=false;stopFollowing()},
     keepBottomIfNear(){
       if(!following||preservingViewport)return;
@@ -25411,6 +25461,10 @@ let modelCatalog=[],chosenModel='',chosenEffort='',settingsSignature='';
 let questionGroups=[],questionSignature="",questionConnected=false;
 const questionDrafts=new Map(),questionSends=new Map();
 const numberFormat=new Intl.NumberFormat('zh-CN');
+
+// Absolute transcript window; older history is loaded on demand.
+let serverWindowStart=0,serverTotalMessages=0,hasOlderMessages=false,loadingOlderMessages=false,olderMessagesError='';
+function conversationTotalCount(){return (typeof serverWindowStart==='number'?serverWindowStart:0)+(Array.isArray(serverMessages)?serverMessages.length:0)}
 // Unsent follow-up text, kept per session.
 
 // Each session keeps its own unsent follow-up text; switching sessions never carries it over.
@@ -25673,6 +25727,8 @@ function mergeMessageCacheMeta(previous={},next={}){
   }
 }
 
+const IDB_MAX_CACHED_MESSAGES=80;
+
 // Conversations already opened render at once; later reads fetch only what changed.
 function createMessageCache(store,limit){
   const memory=new Map();
@@ -25735,7 +25791,8 @@ function createMessageCache(store,limit){
       if(reads.get(key)!==read||!Array.isArray(entry?.messages))return memory.get(key)||null;
       const openedAt=recentOpens.get(key)||0;
       const meta=mergeMessageCacheMeta(entry,{openedAt,accessedAt:openedAt});
-      const loaded=updateSource(key,{...entry,...mergeMessageCacheMeta(meta,read.touch)},read.source);
+      const windowStart=Number.isInteger(entry.windowStart)?entry.windowStart:0;
+      const loaded=updateSource(key,{...entry,windowStart,total:entry.total??windowStart+entry.messages.length,...mergeMessageCacheMeta(meta,read.touch)},read.source);
       remember(key,loaded,read.prefetchScope);
       return loaded
     },()=>memory.get(key)||null).finally(()=>{
@@ -25746,16 +25803,18 @@ function createMessageCache(store,limit){
     reads.set(key,read);
     return read
   }
-  function saveByKey(key,messages,revision,stamp,{source,prefetchScope}={}){
+  function saveByKey(key,messages,revision,stamp,{source,prefetchScope,windowStart=0,total=windowStart+messages.length}={}){
     const savedAt=Date.now(),previous=memory.get(key);
     const openedAt=source==='user'?savedAt:(recentOpens.get(key)||previous?.openedAt||0);
     const accessedAt=source==='user'||source==='active'?savedAt:openedAt;
     const meta=mergeMessageCacheMeta(previous,{source,openedAt,accessedAt});
     if(source==='user')recordRecentOpen(key,meta.openedAt);
-    const entry={messages,revision,stamp,savedAt,...meta};
+    const entry={messages,revision,stamp,savedAt,windowStart,total,...meta};
     if(!remember(key,entry,prefetchScope))return;
     reads.delete(key);
-    try{store?.put(key,entry,limit)?.catch?.(()=>{})}catch(e){}
+    const trimmed=Math.max(0,messages.length-IDB_MAX_CACHED_MESSAGES);
+    const persisted={...entry,messages:trimmed?messages.slice(trimmed):messages,windowStart:windowStart+trimmed};
+    try{store?.put(key,persisted,limit)?.catch?.(()=>{})}catch(e){}
   }
   return{
     peek(id){return memory.get(scopedKey(id))||null},
@@ -25872,16 +25931,40 @@ function prefixSigV2(list){
   return 'v2:'+list.length+':'+total+':'+hex(forward)+':'+hex(reverse)
 }
 
-function mergeMessages(old,data){
+function mergeMessages(old,data,windowStart=0){
+  if(data.window_reset===true)return data.messages||[];
   if(!Number.isInteger(data.start))return data.messages||[];
-  if(data.start<0||data.start>old.length)return null;
-  if(data.unchanged===true&&data.prefix_sig_v2===undefined&&data.start===old.length)return old;
-  const prefix=old.slice(0,data.start);
-  if(data.prefix_sig_v2!==undefined){
+  if(data.start<0)return null;
+  // Pre-window servers can still send a complete transcript.
+  if(windowStart>0&&data.start===0&&data.window_start===undefined)return data.messages||[];
+  if(!old.length&&data.start>0&&!data.unchanged&&(arguments.length>=3||data.window_start!==undefined))return data.messages||[];
+  if(data.window_start!==undefined&&data.window_start!==windowStart)return null;
+  const localStart=data.start-windowStart;
+  if(localStart<0||localStart>old.length)return null;
+  if(arguments.length===2&&data.unchanged===true&&data.prefix_sig_v2===undefined&&data.start===old.length)return old;
+  const prefix=old.slice(0,localStart);
+  if(data.window_sig!==undefined){
+    if(prefixSigV2(prefix)!==data.window_sig)return null;
+  }else if(data.prefix_sig_v2!==undefined){
     if(prefixSigV2(prefix)!==data.prefix_sig_v2)return null;
   }else if(data.prefix_sig!==undefined&&prefixSig(prefix)!==data.prefix_sig)return null;
-  if(data.unchanged===true)return data.start===old.length?old:null;
+  if(data.unchanged===true)return localStart===old.length?old:null;
   return prefix.concat(data.messages||[])
+}
+
+function mergeOlderMessagePage(currentMessages,currentWindowStart,pageData){
+  if(!Array.isArray(pageData.messages))return null;
+  if(pageData.page!==true){
+    if(pageData.window_reset===true||pageData.start>0||pageData.unchanged)return null;
+    const anchor=pageData.messages.slice(currentWindowStart,currentWindowStart+Math.min(3,currentMessages.length));
+    if(prefixSigV2(anchor)!==prefixSigV2(currentMessages.slice(0,3)))return null;
+    return {messages:pageData.messages,windowStart:0,total:pageData.total??pageData.messages.length,hasMore:false}
+  }
+  if(pageData.end!==currentWindowStart||!Number.isInteger(pageData.start)||pageData.start<0
+    ||pageData.start>=pageData.end||pageData.messages.length!==pageData.end-pageData.start)return null;
+  if(pageData.next_anchor_sig!==prefixSigV2(currentMessages.slice(0,Math.min(3,currentMessages.length))))return null;
+  return {messages:pageData.messages.concat(currentMessages),windowStart:pageData.start,
+    total:pageData.total??currentWindowStart+currentMessages.length,hasMore:pageData.has_more??pageData.start>0}
 }
 
 function idbConversationStore(){
@@ -36269,7 +36352,7 @@ function retryFailedTurn(triggerBtn=$('retry-turn-btn')){
     retryOf:info.retryOf||'',
     state:'pending',
     error:'',
-    baselineCount:typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages.length:0,
+    baselineCount:typeof conversationTotalCount==='function'?conversationTotalCount():(typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages.length:0),
     createdAt:Date.now()/1000,
   };
   item.baselineMatches=typeof landedCount==='function'?landedCount(item):0;
@@ -36415,7 +36498,7 @@ function nudgeMissingQuestionCard(){
     effort:typeof chosenEffort!=='undefined'?chosenEffort:'',
     state:'pending',
     error:'',
-    baselineCount:typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages.length:0,
+    baselineCount:typeof conversationTotalCount==='function'?conversationTotalCount():(typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages.length:0),
     createdAt:Date.now()/1000,
   };
   item.baselineMatches=typeof landedCount==='function'?landedCount(item):0;
@@ -40047,7 +40130,7 @@ function nextStepNode(step){
 function sendChoice(text){
   const id=selected;
   if(!id||busy||(typeof isFollowupSubmitting==='function'&&isFollowupSubmitting(id)))return;
-  const item={sessionId:id,requestId:newRequestId(),text,photos:[],imageIds:[],quote:null,model:'',effort:'',state:'pending',error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
+  const item={sessionId:id,requestId:newRequestId(),text,photos:[],imageIds:[],quote:null,model:'',effort:'',state:'pending',error:'',baselineCount:(typeof conversationTotalCount==='function'?conversationTotalCount():serverMessages.length),createdAt:Date.now()/1000};
   item.baselineMatches=landedCount(item);
   optimisticItems(id).push(item);
   conversationScroller.latest();
@@ -40300,6 +40383,10 @@ function applyCachedConversation(id,entry){
   cancelConversationLoading();
   if(typeof messageCache!=='undefined')messageCache?.touch?.(id,{opened:true});
   serverMessages=entry.messages;
+  const windowStart=Number.isInteger(entry.windowStart)&&entry.windowStart>0?entry.windowStart:0;
+  if(typeof serverWindowStart!=='undefined')serverWindowStart=windowStart;
+  if(typeof serverTotalMessages!=='undefined')serverTotalMessages=Number.isInteger(entry.total)?entry.total:windowStart+entry.messages.length;
+  if(typeof hasOlderMessages!=='undefined')hasOlderMessages=windowStart>0;
   shownRevision=entry.revision;
   shownStamp=entry.stamp||null;
   if(typeof pruneOptimisticForSelected==='function')pruneOptimisticForSelected(id);
@@ -40844,8 +40931,9 @@ function syncWorktreeConflictConversation(task){
   if((status.running||previous.conflict.length)&&JSON.stringify(status)!==previous.conflictStatus)renderConversation();
 }
 
-function renderConversation(){
+function renderConversation(opts = {}){
   if(!selected)return;
+  const windowStart = typeof serverWindowStart === 'number' && serverWindowStart > 0 ? serverWindowStart : 0;
   const currentTask=tasks.find(x=>x.session_id===selected);
   const conflictStatus=worktreeConflictStatus(currentTask);
   const conflictRunning=conflictStatus.running;
@@ -40888,7 +40976,7 @@ function renderConversation(){
       const processEntryOnly=!!(deployProcess||conflictProcess)&&!isTeamCard&&!boundary&&!questionPrompt&&
         item.role==='assistant'&&item.phase!=='final_answer'&&!item.images?.length&&
         item.worktree_conflict_trigger!==true&&!item.team_meta?.changed_files?.length&&!item.next_step?.active;
-      groups.push({key:'server-'+index,start:index,conflictProcess,conflictInteraction,deployProcess,processEntryOnly,
+      groups.push({key:'server-'+(windowStart+index),start:windowStart+index,conflictProcess,conflictInteraction,deployProcess,processEntryOnly,
         batchSeq:batchProcess&&item.batch_seq,batchKind:item.batch_kind,items:[item]});
       continue
     }
@@ -40900,7 +40988,7 @@ function renderConversation(){
       last.orchestration=last.orchestration||orchestration;
     }else{
       const processLike=process||(!questionPrompt&&!boundary&&item.role!=='user'&&teamProcessKinds.has(kind));
-      groups.push({key:'server-'+index,start:index,process,processLike,orchestration,replySource,teamRoleKey,questionPrompt,hiddenRestartCheckpoint,items:[item]});
+      groups.push({key:'server-'+(windowStart+index),start:windowStart+index,process,processLike,orchestration,replySource,teamRoleKey,questionPrompt,hiddenRestartCheckpoint,items:[item]});
     }
   }
   const lastServerGroup=groups.findLast(group=>!group.hiddenRestartCheckpoint&&group.items[0]?.kind!=='compaction');
@@ -41137,6 +41225,24 @@ function renderConversation(){
       node.dataset.viewportKey='business:'+businessNodeIndex++;
     }
   }
+  if((typeof hasOlderMessages!=='undefined'&&hasOlderMessages)||windowStart>0){
+    keep.add('older-messages-bar');
+    let cached=messageNodes.get('older-messages-bar');
+    if(!cached){
+      const node=document.createElement('div');
+      node.className='older-messages-bar';
+      node.dataset.scrollKey='older-messages-bar';
+      const button=document.createElement('button');
+      button.type='button';
+      button.addEventListener('click',()=>requestOlderConversationMessages());
+      node.append(button);
+      cached={node,button};
+      messageNodes.set('older-messages-bar',cached);
+    }
+    cached.node.dataset.scrollAnchor='ignore';
+    syncOlderConversationButton(cached,windowStart);
+    nodes.unshift(cached.node);
+  }
   syncConversationChildren(messages,nodes);
   for(const key of messageNodes.keys())if(!keep.has(key))messageNodes.delete(key);
   const previous=lastConversationRender;
@@ -41173,9 +41279,48 @@ function renderConversation(){
   lastConversationRender={id:selected,generation,provider,finalOnly,business,conflict,conflictView,
     conflictStatus:conflictStatusSignature,preserveViewport,visibleServerSigs,tailContentSig,optimisticMeta};
   if(selected&&typeof renderComposer==='function')renderComposer(currentTask);
-  conversationScroller.afterRender({preserveViewport,hasNewMessages});
-  scrollToPendingWorktreeBatch();
+  if(opts.windowReset===true)conversationScroller.latest();
+  else if(opts.prependOlder===true)conversationScroller.afterRender({preserveViewport:false,keepAnchor:true,hasNewMessages:false});
+  else conversationScroller.afterRender({preserveViewport,hasNewMessages});
+  if(opts.windowReset!==true&&opts.prependOlder!==true)scrollToPendingWorktreeBatch();
   if(typeof applyChatSearch==='function')applyChatSearch({preserveIndex:true,scroll:false});
+}
+
+// Loading/retry changes need only a button update, not a transcript signature scan.
+function syncOlderConversationButton(cached,windowStart=typeof serverWindowStart==='number'?serverWindowStart:0){
+  if(!cached?.button)return false;
+  const loading=typeof loadingOlderMessages!=='undefined'&&loadingOlderMessages;
+  const error=typeof olderMessagesError!=='undefined'&&olderMessagesError;
+  const label=loading?'正在加载更早消息…':error?'加载失败，点击重试':('查看更早消息（还有 '+windowStart+' 条）');
+  if(cached.button.textContent!==label)cached.button.textContent=label;
+  if(cached.button.disabled!==!!loading)cached.button.disabled=!!loading;
+  const title=error?String(error):'';
+  if(cached.button.title!==title)cached.button.title=title;
+  return true;
+}
+
+function requestOlderConversationMessages(){
+  if(typeof loadOlderMessages!=='function')return;
+  const id=selected,generation=typeof selectionGeneration!=='undefined'?selectionGeneration:null;
+  const job=loadOlderMessages();
+  if(!syncOlderConversationButton(messageNodes.get('older-messages-bar')))renderConversation();
+  return Promise.resolve(job).finally(()=>{
+    if(selected===id&&(typeof selectionGeneration==='undefined'||selectionGeneration===generation))
+      syncOlderConversationButton(messageNodes.get('older-messages-bar'));
+  });
+}
+
+// Only a deliberate reader on a scrollable page can request older history.
+if(typeof conversation!=='undefined'&&typeof conversation.addEventListener==='function'){
+  conversation.addEventListener('scroll',()=>{
+    const conv=conversation;
+    if(typeof hasOlderMessages==='undefined'||!hasOlderMessages||
+      (typeof loadingOlderMessages!=='undefined'&&loadingOlderMessages)||
+      (typeof olderMessagesError!=='undefined'&&olderMessagesError)||
+      typeof conversationScroller==='undefined'||typeof conversationScroller.isFollowing!=='function'||
+      conversationScroller.isFollowing()||conv.scrollHeight<=conv.clientHeight+24||conv.scrollTop>120)return;
+    requestOlderConversationMessages();
+  },{passive:true});
 }
 
 const markedReadStamps=new Map();
@@ -41434,7 +41579,7 @@ function pruneOptimisticForSelected(id){
     if(item.state==='failed'&&!systemTrigger)continue;
     const exact=serverMessages.some(message=>(message.role==='user'||message.kind==='system_trigger')&&message.request_id&&message.request_id===item.requestId);
     const appears=exact||!systemTrigger&&(item.baselineMatches!==undefined?landedCount(item)>item.baselineMatches:
-      serverMessages.slice(item.baselineCount).some(message=>message.role==='user'&&typeof message.text==='string'&&(item.text?(message.text===item.text||message.text.includes(item.text)):((item.photos?.length||item.images?.length||item.imageIds?.length)&&message.images?.length))));
+      serverMessages.slice(Math.max(0,item.baselineCount-(typeof serverWindowStart==='number'?serverWindowStart:0))).some(message=>message.role==='user'&&typeof message.text==='string'&&(item.text?(message.text===item.text||message.text.includes(item.text)):((item.photos?.length||item.images?.length||item.imageIds?.length)&&message.images?.length))));
     if(appears){
       if(typeof seedMatchedServerMessageImages==='function')seedMatchedServerMessageImages(item,serverMessages);
       for(const photo of item.photos||[])URL.revokeObjectURL(photo.url);
@@ -41458,6 +41603,7 @@ function taskNeedsLiveMessageSync(task){
 }
 
 function selectedMessagesAreFresh(task){
+  if(typeof tasksHydratedFromCache==='boolean'&&tasksHydratedFromCache)return false;
   return !fullReload&&!syncFailed&&shownRevision>=0&&!!task?.content_stamp
     &&shownStamp===task.content_stamp&&!taskNeedsLiveMessageSync(task)
 }
@@ -41470,15 +41616,65 @@ function finishCachedMessageSync(){
   showSync()
 }
 
-function conversationMessagesPath(id,have,revision,stamp){
-  let path='/api/sessions/'+id+'/messages';
-  if(have>0){
-    path+='?since='+have;
-    if(revision>=0)path+='&rev='+encodeURIComponent(String(revision));
-    if(stamp)path+='&stamp='+encodeURIComponent(String(stamp));
-    path+='&pv=2';
+const CONVERSATION_TAIL_SIZE=40,CONVERSATION_MAX_DELTA=80,CONVERSATION_OLDER_PAGE_SIZE=40;
+const conversationLegacyScopes=new Set(),conversationNoTailScopes=new Set();
+
+function conversationProtocolScope(){return typeof activeConversationCacheScope==='function'?activeConversationCacheScope():''}
+
+function conversationMessagesPath(id,have,revision,stamp,opts={}){
+  const scope=opts.scope??conversationProtocolScope(),legacy=conversationLegacyScopes.has(scope);
+  const base='/api/sessions/'+id+'/messages';
+  const ws=opts.windowStart??0;
+  const noTail=opts.noTail||conversationNoTailScopes.has(scope)||(legacy&&typeof isShareGuest==='function'&&isShareGuest());
+  if(opts.before!==undefined&&!legacy)return base+'?before='+opts.before+'&limit='+CONVERSATION_OLDER_PAGE_SIZE+'&pv=3';
+  if(opts.before!==undefined)return base;
+  if(!(have>0)||opts.tailOnly)return noTail?base:base+'?tail='+CONVERSATION_TAIL_SIZE+'&pv='+(legacy?2:3);
+  let path=base+'?since='+(ws+have);
+  if(!legacy){
+    path+='&ws='+ws+'&max_delta='+CONVERSATION_MAX_DELTA;
+    if(!opts.incrementalOnly)path+='&tail_fallback='+CONVERSATION_TAIL_SIZE;
   }
-  return path
+  // Old protocol signatures describe the entire prefix, unavailable for a window.
+  if(legacy&&ws>0)return noTail?base:base+'?tail='+CONVERSATION_TAIL_SIZE+'&pv=2';
+  if(revision>=0)path+='&rev='+encodeURIComponent(String(revision));
+  if(stamp)path+='&stamp='+encodeURIComponent(String(stamp));
+  return path+'&pv='+(legacy?2:3)
+}
+
+async function fetchConversationMessages(id,have,revision,stamp,opts={},fetcher=fetchBoardJson){
+  const scope=opts.scope??conversationProtocolScope(),options={...opts,scope};
+  const read=async()=>{
+    const path=conversationMessagesPath(id,have,revision,stamp,options);
+    const data=await fetcher(path);
+    if(data?.backgroundHttpStatus===400)throw Object.assign(Error('HTTP 400'),{status:400});
+    // pv=2 tail replies have no explicit reset marker, but replace the local window.
+    return data&&path.includes('?tail=')?{...data,window_reset:true}:data
+  };
+  for(let attempt=0;attempt<3;attempt++){
+    try{return await read()}
+    catch(e){
+      if(!(e?.status===400||/HTTP\s*400\b/.test(String(e?.message))))throw e;
+      if(!conversationLegacyScopes.has(scope)){
+        conversationLegacyScopes.add(scope);
+      }else if(conversationMessagesPath(id,have,revision,stamp,options).includes('?tail=')){
+        conversationNoTailScopes.add(scope);
+      }else throw e;
+    }
+  }
+  throw Object.assign(Error('HTTP 400'),{status:400});
+}
+
+function messageResponseWindowStart(data,previousStart,previousLength){
+  if(data.window_reset===true||!Number.isInteger(data.start))return data.window_start??data.start??0;
+  if(data.window_start!==undefined)return data.window_start;
+  if(data.start===0)return 0;
+  return previousLength?previousStart:data.start
+}
+
+function updateConversationWindow(start,total,hasMore){
+  if(typeof serverWindowStart==='number')serverWindowStart=start;
+  if(typeof serverTotalMessages==='number')serverTotalMessages=total;
+  if(typeof hasOlderMessages==='boolean')hasOlderMessages=hasMore;
 }
 
 function messageCacheWaitMs(){
@@ -41504,6 +41700,10 @@ async function loadMessages(){
   const id=selected,generation=selectionGeneration;
   if(!id)return;
   const reloading=fullReload;
+  let prevMessages=serverMessages,prevWindowStart=typeof serverWindowStart==='number'?serverWindowStart:0;
+  const coldStale=typeof sessionInitialSyncPending==='boolean'&&sessionInitialSyncPending
+    &&!!currentTaskStampMismatch();
+  function currentTaskStampMismatch(){return tasks.find(t=>t.session_id===id)?.content_stamp!==shownStamp}
   const epoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   const currentTask=()=>Array.isArray(tasks)?tasks.find(t=>t.session_id===id):null;
   const controller=new AbortController();
@@ -41533,6 +41733,8 @@ async function loadMessages(){
       finishCachedMessageSync();
       return
     }
+    prevMessages=serverMessages;
+    prevWindowStart=typeof serverWindowStart==='number'?serverWindowStart:0;
     let data=null,refreshAfterPrefetch=false;
     if(prefetched){
       const result=await prefetched;
@@ -41553,10 +41755,10 @@ async function loadMessages(){
       if(typeof messagesLoading!=='undefined')messagesLoading=true;
       showSync();
       const timeoutMs=(typeof boardBase!=='undefined'&&boardBase)||isRemoteBoardTransport()?25000:15000;
-      data=await fetchBoardJson(conversationMessagesPath(id,have,shownRevision,shownStamp),{signal:controller.signal,priority:'high'},timeoutMs);
+      data=await fetchConversationMessages(id,have,shownRevision,shownStamp,{windowStart:prevWindowStart},path=>fetchBoardJson(path,{signal:controller.signal,priority:'high'},timeoutMs));
     }
     if(controller.signal.aborted||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(epoch)))return;
-    if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages(serverMessages,data); // kept on one line: tests/test_conversation_scroll.cjs matches this text
+    if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages(serverMessages,data,typeof serverWindowStart==='number'?serverWindowStart:prevWindowStart); // kept on one line: tests/test_conversation_scroll.cjs matches this text
     syncFailed=false;
     clearSyncRetry();
     if(typeof messagesLoading!=='undefined')messagesLoading=false;
@@ -41568,7 +41770,14 @@ async function loadMessages(){
       messagesAgain=true;
       return
     }
+    if(typeof olderMessagesError==='string')olderMessagesError='';
     if(refreshAfterPrefetch)messagesAgain=true;
+    const nextWindowStart=messageResponseWindowStart(data,prevWindowStart,prevMessages.length);
+    const nextTotal=data.total??nextWindowStart+merged.length;
+    const windowReset=data.window_reset===true||(prevMessages.length>0&&nextWindowStart>=prevWindowStart+prevMessages.length)
+      ||(coldStale&&nextWindowStart!==prevWindowStart);
+    updateConversationWindow(nextWindowStart,nextTotal,data.has_more??nextWindowStart>0);
+    const cacheOpts={source:'user',windowStart:nextWindowStart,total:nextTotal};
     if(typeof cancelConversationLoading==='function')cancelConversationLoading();
     let outboxChanged=false;
     let metricsChanged=false;
@@ -41604,7 +41813,7 @@ async function loadMessages(){
         const revisionChanged=data.revision!==shownRevision;
         shownRevision=data.revision;
         const pruned=pruneOptimisticForSelected(id);
-        if(stampChanged||revisionChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp,{source:'user'});
+        if(stampChanged||revisionChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp,cacheOpts);
         showSync();
         if(outboxChanged||pruned||metricsChanged||followupRunChanged||queuedChanged)renderConversation();
         if(('followup' in data||metricsChanged||queuedChanged)&&typeof showTask==='function')showTask();
@@ -41612,12 +41821,12 @@ async function loadMessages(){
       }
       shownRevision=data.revision;
       serverMessages=merged;
-      messageCache.save(id,serverMessages,data.revision,shownStamp,{source:'user'});
+      messageCache.save(id,serverMessages,data.revision,shownStamp,cacheOpts);
       if(typeof applyDraftPhotoBlobsForSession==='function')applyDraftPhotoBlobsForSession(id,serverMessages);
       if(typeof applyRecentSessionPhotoBlobs==='function')applyRecentSessionPhotoBlobs(id,serverMessages);
       pruneOptimisticForSelected(id);
       showSync();
-      renderConversation();
+      renderConversation(windowReset?{windowReset:true}:undefined);
       if(typeof showTask==='function')showTask()
     }catch(renderErr){
       if(typeof console!=='undefined'&&typeof console.error==='function')console.error('render after message sync failed:',renderErr);
@@ -41640,6 +41849,54 @@ async function loadMessages(){
       showSync()
     }
   }
+}
+
+let olderMessagesJob=null;
+function loadOlderMessages({all=false}={}){
+  const id=selected,generation=selectionGeneration,epoch=prefetchComputerEpoch();
+  if(!id)return Promise.resolve();
+  if(olderMessagesJob?.id===id&&olderMessagesJob.generation===generation&&olderMessagesJob.epoch===epoch)return olderMessagesJob.promise;
+  const job={id,generation,epoch,promise:null};
+  olderMessagesJob=job;
+  if(typeof loadingOlderMessages==='boolean')loadingOlderMessages=true;
+  if(typeof olderMessagesError==='string')olderMessagesError='';
+  const current=()=>selected===id&&generation===selectionGeneration&&epoch===prefetchComputerEpoch();
+  job.promise=Promise.resolve().then(async()=>{
+    try{
+      do{
+        if(!current())return;
+        const ws=typeof serverWindowStart==='number'?serverWindowStart:0;
+        if(ws<=0)return;
+        const beforeMessages=serverMessages;
+        const data=await fetchConversationMessages(id,0,undefined,undefined,{before:ws});
+        if(!current())return;
+        // A tail refresh during the page request invalidates its boundary.
+        const nowWs=typeof serverWindowStart==='number'?serverWindowStart:0;
+        const merged=nowWs===ws?mergeOlderMessagePage(serverMessages,ws,data):null;
+        if(!merged){
+          fullReload=true;
+          if(typeof olderMessagesError==='string')olderMessagesError='历史边界已变化，正在加载最新消息…';
+          await refreshMessages();
+          return
+        }
+        serverMessages=merged.messages;
+        updateConversationWindow(merged.windowStart,merged.total,merged.hasMore);
+        messageCache.save(id,serverMessages,shownRevision,shownStamp,{source:'user',windowStart:merged.windowStart,total:merged.total});
+        renderConversation({prependOlder:true});
+        if(!all||!merged.hasMore||serverMessages===beforeMessages)return;
+      }while(current())
+    }catch(e){
+      if(current()&&typeof olderMessagesError==='string')olderMessagesError='暂时无法加载更早消息，请重试';
+    }finally{
+      if(olderMessagesJob===job){
+        olderMessagesJob=null;
+        if(typeof loadingOlderMessages==='boolean')loadingOlderMessages=false;
+        if(current()&&typeof syncOlderConversationButton==='function'&&typeof messageNodes!=='undefined')
+          syncOlderConversationButton(messageNodes.get('older-messages-bar'));
+      }
+    }
+  });
+  return job.promise
 }
 
 function syncText(){
@@ -41766,11 +42023,19 @@ function prefetchSession(task,{scheduled=false,incrementalOnly=false,canRequest=
   const isCurrent=()=>!signal?.aborted&&epoch===prefetchComputerEpoch()&&key===prefetchSessionKey(id)&&inflightPrefetches.get(key)===entry;
   const userInitiated=()=>entry.foreground||entry.intent;
   const canFetch=()=>isCurrent()&&(userInitiated()||canRequest());
-  const fetchMessages=path=>{
+  const mustUseDelta=()=>incrementalOnly&&!userInitiated();
+  const fetchMessages=async path=>{
+    if(mustUseDelta()&&!path.includes('?since='))return null;
     if(!canFetch()||(!userInitiated()&&!claimRequest()))return null;
-    return waitForMessageSource(fetchBoardJson(path,{
-      signal,priority:userInitiated()?'high':undefined,
-    }),signal)
+    let stop;
+    const aborted=new Promise(resolve=>{
+      stop=()=>resolve(null);
+      signal?.addEventListener('abort',stop,{once:true});
+      if(signal?.aborted)stop();
+    });
+    try{return await Promise.race([fetchBoardJson(path,{signal,priority:userInitiated()?'high':undefined}),aborted])}
+    catch(e){if(signal?.aborted)return null;throw e}
+    finally{signal?.removeEventListener('abort',stop)}
   };
   entry.promise=(async()=>{
     try{
@@ -41786,28 +42051,28 @@ function prefetchSession(task,{scheduled=false,incrementalOnly=false,canRequest=
         return null
       }
       const old=cached?.messages||[];
-      const mustUseDelta=()=>incrementalOnly&&!userInitiated();
       if(mustUseDelta()&&(!old.length||!(cached?.revision>=0)))return null;
-      let data=await fetchMessages(conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp));
+      let data=await fetchConversationMessages(id,old.length,cached?.revision,cached?.stamp,{windowStart:cached?.windowStart??0,incrementalOnly:mustUseDelta()},fetchMessages);
       if(!data||!isCurrent())return null;
-      let merged=mergeMessages(old,data);
+      let merged=mergeMessages(old,data,cached?.windowStart??0);
       if(merged===null&&old.length){
         if(mustUseDelta())return null;
-        data=await fetchMessages(conversationMessagesPath(id,0));
+        data=await fetchConversationMessages(id,0,undefined,undefined,{},fetchMessages);
         if(!data||!isCurrent())return null;
         merged=mergeMessages([],data)
       }
       if(merged===null)return null;
+      const nextWindowStart=messageResponseWindowStart(data,cached?.windowStart??0,old.length);
       const current=tasks.find(t=>t.session_id===id);
       if(id!==selected&&current?.content_stamp===stamp&&data.stamp===stamp&&!current.board_archived){
         const latest=messageCache.peek(id);
         if(!latest||latest===cached||latest.stamp!==stamp){
-          messageCache.save(id,merged,data.revision,data.stamp??null,{source:isActiveConversation(current)?'active':'prefetch',prefetchScope});
+          messageCache.save(id,merged,data.revision,data.stamp??null,{source:isActiveConversation(current)?'active':'prefetch',prefetchScope,windowStart:nextWindowStart,total:data.total});
           if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function')reconcileOutbox(id,data.outbox,{knownMessages:merged})
         }
         if(hasFreshPrefetch(current,messageCache.peek(id)))completed.delete(id);
       }
-      return {...data,unchanged:false,start:undefined,messages:merged}
+      return {...data,unchanged:false,window_reset:true,start:nextWindowStart,window_start:nextWindowStart,has_more:data.has_more??nextWindowStart>0,messages:merged}
     }catch(e){return null}
     finally{
       releaseSlot?.();
@@ -42112,7 +42377,8 @@ function scheduleBoardKick(backgroundOnly,{debounce=true}={}){
 }
 
 function kick({changedSids=null}={}){
-  if(resumeQueued||boardUpdatesHidden())return;
+  if(resumeQueued){resumePendingKick=true;return}
+  if(boardUpdatesHidden())return;
   const remote=!!(Tatai.net?.isRelay||Tatai.computers?.isActiveRemote?.());
   const backgroundOnly=remote&&Array.isArray(changedSids)&&typeof selected!=='undefined'&&!!selected
     &&!changedSids.includes(selected);
@@ -42123,7 +42389,7 @@ function kick({changedSids=null}={}){
   scheduleBoardKick(backgroundOnly)
 }
 
-let lastEventAt=0,resumeQueued=null;
+let lastEventAt=0,resumeQueued=null,resumePendingKick=false;
 let sharedEventsManager=null,unsubscribeSharedEvents=null;
 const activeEventTokens=new Map();
 const RELAY_RESUME_LIMIT_MS=3500;
@@ -42157,7 +42423,7 @@ function onActiveComputerEvent(evt){
   else kick({changedSids:evt.source==='sse'?evt.changedSids??null:null});
 }
 
-function connectEvents(){
+function connectEvents({forceReconnect=false}={}){
   ensureReadSyncChannel();
   clearTimeout(streamErrorTimer);
   streamErrorTimer=null;
@@ -42173,6 +42439,8 @@ function connectEvents(){
       sharedEventsManager=computers;
       unsubscribeSharedEvents=computers.subscribeEvents(onActiveComputerEvent);
     }
+    if(forceReconnect)computers.ensureActiveEvents?.({reconnect:true});
+    else computers.ensureActiveEvents?.();
     liveEvents=Boolean(computers.isEventsLive?.(computers.activeId?.()));
     schedulePoll();
     return;
@@ -42240,7 +42508,7 @@ function connectEvents(){
 
 function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=false}={}){
   if(boardUpdatesHidden()){
-    if(relayReady&&(reconnectEvents||!eventSource||eventSource.readyState===2))connectEvents();
+    if(relayReady&&(reconnectEvents||!eventSource||eventSource.readyState===2))connectEvents({forceReconnect:reconnectEvents});
     return
   }
   cancelHiddenSummary();
@@ -42262,17 +42530,18 @@ function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=fa
       let ready;
       try{
         ready=await Promise.race([
-          relay.resume({hiddenMs,forceProbe}),
+          relay.resume({hiddenMs,forceProbe,staleLink:(lastEventAt>0&&Date.now()-lastEventAt>8000)||Boolean(Tatai.computers?.activeEventsStale?.(8000))}),
           new Promise(resolve=>{timer=setTimeout(()=>resolve(false),RELAY_RESUME_LIMIT_MS)})
         ])
       }catch(e){ready=false}
       finally{clearTimeout(timer)}
       // A new encrypted session calls resume again when it is ready.
-      if(!ready&&!job.relayReady)return
+      if(!ready&&!job.relayReady&&!(relay.connection?.status?.state==='connected'&&!relay.connection.status.recovering))return
     }
     if(resumeQueued!==job||connection!==relay?.connection||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
     if(boardUpdatesHidden())return;
-    if(job.reconnectEvents||!eventSource||eventSource.readyState===2||(Date.now()-lastEventAt>20000))connectEvents();
+    const staleEvents=Date.now()-lastEventAt>20000||Boolean(Tatai.computers?.activeEventsStale?.(20000));
+    if(job.reconnectEvents||!eventSource||eventSource.readyState===2||staleEvents)connectEvents({forceReconnect:Boolean(job.reconnectEvents||staleEvents)});
     schedulePoll();
     Tatai.approvals?.markEventDirty?.();
     if(Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
@@ -42281,7 +42550,14 @@ function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=fa
       if(typeof refreshMessages==='function')refreshMessages();
       if(typeof refreshFollowup==='function')refreshFollowup()
     }
-  }).finally(()=>{if(resumeQueued===job)resumeQueued=null});
+  }).finally(()=>{
+    if(resumeQueued!==job)return;
+    resumeQueued=null;
+    if(resumePendingKick){
+      resumePendingKick=false;
+      if(connection===relay?.connection&&(typeof isCurrentComputerEpoch!=='function'||isCurrentComputerEpoch(myEpoch)))kick()
+    }
+  });
   return job.promise
 }
 
@@ -42879,7 +43155,7 @@ function acceptedOutboxWasSuperseded(id,item,messages){
   const supersessionEvidence=message=>message&&!isTeamOrchestrationDiagnostic(message)&&
     message.team_meta?.checkpoint_kind!=='service_restart'&&message.checkpoint_kind!=='service_restart';
   if(id===selected&&typeof followup!=='undefined'&&followup?.status==='completed'&&
-    followup.client_request_id===item.requestId&&messages.slice(baseline).some(supersessionEvidence))return true;
+    followup.client_request_id===item.requestId&&messages.slice(Math.max(0,baseline-(id===selected&&typeof serverMessages!=='undefined'&&messages===serverMessages&&typeof serverWindowStart==='number'?serverWindowStart:0))).some(supersessionEvidence))return true;
   const itemSec=outboxMessageTimeSec(item.createdAt);
   return itemSec>=1e9&&messages.some(message=>{
     if(!supersessionEvidence(message))return false;
@@ -42939,7 +43215,7 @@ function reconcileOutbox(id,outbox,{onlyRequestId=null,knownMessages=selected===
       }
       next.push(existing)
     }else{
-      next.push({sessionId:id,requestId:row.requestId,text:text||'',photos:[],imageIds:Array.isArray(row.imageIds)?row.imageIds.slice():[],images:Array.isArray(row.images)?row.images:[],quote:row.quote||null,model:row.model||'',effort:row.effort||'',state:row.state,stopped:!!row.stopped,error:row.error||'',baselineCount:Number.isInteger(row.baselineCount)?row.baselineCount:(typeof serverMessages!=='undefined'?serverMessages.length:0),baselineMatches:Number.isInteger(row.baselineMatches)?row.baselineMatches:0,createdAt:Number.isFinite(row.createdAt)?row.createdAt:0,updatedAt:Number.isFinite(row.updatedAt)?row.updatedAt:0,fromServer:true,fromOutbox:true,retryFreshId:row.state==='failed',
+      next.push({sessionId:id,requestId:row.requestId,text:text||'',photos:[],imageIds:Array.isArray(row.imageIds)?row.imageIds.slice():[],images:Array.isArray(row.images)?row.images:[],quote:row.quote||null,model:row.model||'',effort:row.effort||'',state:row.state,stopped:!!row.stopped,error:row.error||'',baselineCount:Number.isInteger(row.baselineCount)?row.baselineCount:(typeof conversationTotalCount==='function'?conversationTotalCount():(typeof serverMessages!=='undefined'?serverMessages.length:0)),baselineMatches:Number.isInteger(row.baselineMatches)?row.baselineMatches:0,createdAt:Number.isFinite(row.createdAt)?row.createdAt:0,updatedAt:Number.isFinite(row.updatedAt)?row.updatedAt:0,fromServer:true,fromOutbox:true,retryFreshId:row.state==='failed',
         ...(row.system_trigger===true?{system_trigger:true}:{}),
         ...(row.triggerKind?{triggerKind:row.triggerKind}:{}),
         ...(Array.isArray(row.referenced_sessions)?{referenced_sessions:row.referenced_sessions}:{})})
@@ -42976,7 +43252,7 @@ function itemAppearsInMessages(item,msgs){
   if(item.system_trigger===true||String(item.requestId||'').startsWith('workflow_'))return false;
   const matches=m=>m.role==='user'&&typeof m.text==='string'&&(item.text?(m.text===item.text||m.text.includes(item.text)):((item.photos?.length||item.images?.length||item.imageIds?.length)&&m.images?.length));
   if(item.baselineMatches!==undefined)return msgs.filter(matches).length>item.baselineMatches;
-  return msgs.slice(item.baselineCount||0).some(matches)
+  return msgs.slice(Math.max(0,(item.baselineCount||0)-(typeof serverMessages!=='undefined'&&msgs===serverMessages&&typeof serverWindowStart==='number'?serverWindowStart:0))).some(matches)
 }
 
 function reconcileTasksPendingOutbox(sessionList){
@@ -43029,7 +43305,7 @@ async function sendFollowup(item){
     item.retryFreshId=false;
     item.createdAt=Date.now()/1000;
     if(typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)){
-      item.baselineCount=serverMessages.length;
+      item.baselineCount=(typeof conversationTotalCount==='function'?conversationTotalCount():serverMessages.length);
       if(typeof landedCount==='function')item.baselineMatches=landedCount(item)
     }
   }
@@ -43388,7 +43664,7 @@ function selectedListSyncState(current,{
 }
 
 function shouldRefreshListedMessages(current,{behind,statusChanged,syncSigChanged}){
-  return behind&&(statusChanged||syncSigChanged||syncFailed
+  return behind&&(!!(current?.content_stamp&&current.content_stamp!==shownStamp)||statusChanged||syncSigChanged||syncFailed
     ||typeof hasCurrentMessageRequest!=='function'||!hasCurrentMessageRequest(current))
 }
 
@@ -44026,7 +44302,7 @@ $('form').addEventListener('submit',event=>{
   const hasActiveQuestion=typeof questionGroups!=='undefined'&&Array.isArray(questionGroups)&&questionGroups.some(g=>!(g?.desktop_only===true&&g?.can_continue_from_board!==true));
   const running=conversationIsRunning(currentTask,followup?.status)||currentTask?.team?.status==='running';
   const willQueue=!!(!hasActiveQuestion&&$('queued-panel')&&!isGuest&&currentTask?.provider!=='trae'&&running);
-  const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:isGuest?'':chosenModel,effort:isGuest?'':chosenEffort,state:'pending',willQueue,error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
+  const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:isGuest?'':chosenModel,effort:isGuest?'':chosenEffort,state:'pending',willQueue,error:'',baselineCount:(typeof conversationTotalCount==='function'?conversationTotalCount():serverMessages.length),createdAt:Date.now()/1000};
   const refs=typeof getActiveSessionRefs==='function'?getActiveSessionRefs():[];
   if(refs.length){
     item.referenced_sessions=refs;
@@ -49946,6 +50222,11 @@ function select(id,_markAsRead=false,opts=null){
   renderedCount=0;
   lastWasProcess=false;
   serverMessages=[];
+  if(typeof serverWindowStart!=='undefined')serverWindowStart=0;
+  if(typeof serverTotalMessages!=='undefined')serverTotalMessages=0;
+  if(typeof hasOlderMessages!=='undefined')hasOlderMessages=false;
+  if(typeof loadingOlderMessages!=='undefined')loadingOlderMessages=false;
+  if(typeof olderMessagesError!=='undefined')olderMessagesError='';
   if(typeof currentTurnMetrics!=='undefined')currentTurnMetrics=null;
   followup=null;
   if(typeof queuedMessages!=='undefined')queuedMessages=[];
@@ -50217,7 +50498,7 @@ function isChatSearchSkipped(node){
   if(!node||node.nodeType===3)return false;
   const tag=String(node.tagName||'').toUpperCase();
   if(CHAT_SEARCH_SKIP_TAGS.has(tag))return true;
-  if(node.hidden)return true;
+  if(node.hidden&&!node.classList?.contains('tool-steps-extra'))return true;
   const cls=String(node.className||'').split(/\s+/);
   for(const skip of CHAT_SEARCH_SKIP_CLASSES)if(cls.includes(skip))return true;
   return false
@@ -50313,6 +50594,34 @@ function updateChatSearchBarUI(){
     else if(!total)countEl.textContent=uiText('conversation.searchNoMatch','无匹配（0 / 0）');
     else countEl.textContent=uiText('conversation.searchCount','当前第 {current} / {total} 处',{current:chatSearchIndex+1,total})
   }
+  if(countEl&&chatSearchOpen&&query&&typeof hasOlderMessages!=='undefined'&&hasOlderMessages){
+    const loading=typeof loadingOlderMessages!=='undefined'&&loadingOlderMessages;
+    const hint=loading?'正在加载历史…':'仅搜索已加载消息；点击加载全部历史';
+    if(typeof countEl.append==='function'&&typeof document!=='undefined'&&typeof document.createElement==='function'){
+      const button=document.createElement('button');
+      button.type='button';
+      button.className='chat-search-load-older';
+      button.textContent=hint;
+      button.disabled=!!loading;
+      button.addEventListener('click',async()=>{
+        if(typeof loadOlderMessages!=='function')return;
+        const id=typeof selected!=='undefined'?selected:null;
+        const generation=typeof selectionGeneration!=='undefined'?selectionGeneration:null;
+        const hadHits=chatSearchHits.length>0;
+        button.disabled=true;
+        try{
+          await loadOlderMessages({all:true});
+        }catch(e){
+          button.textContent='历史加载失败，点击重试';
+          return
+        }finally{button.disabled=false}
+        if((typeof selected==='undefined'||selected===id)&&
+          (typeof selectionGeneration==='undefined'||selectionGeneration===generation)&&chatSearchOpen)
+          applyChatSearch({preserveIndex:hadHits,scroll:!hadHits});
+      });
+      countEl.append(button);
+    }else countEl.textContent+=' · '+hint;
+  }
   if(prevBtn)prevBtn.disabled=total<=0;
   if(nextBtn)nextBtn.disabled=total<=0
 }
@@ -50332,6 +50641,7 @@ function setActiveChatSearchHit(nextIndex,scroll=true){
   const hit=chatSearchHits[chatSearchIndex];
   hit.classList?.add('is-active');
   hit.setAttribute?.('aria-current','true');
+  if(scroll&&typeof conversationScroller!=='undefined')conversationScroller?.detach?.();
   revealSearchHit(hit);
   if(scroll&&typeof hit.scrollIntoView==='function')hit.scrollIntoView({block:'center',behavior:'smooth'});
   updateChatSearchBarUI();
@@ -51228,28 +51538,37 @@ function drainBackgroundFocus(entry){
           if(!upToDate())continue;
           if(task.content_stamp&&cached?.stamp===task.content_stamp)continue;
           const old=cached?.messages||[];
-          const path=conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp);
+          const windowOpts={windowStart:cached?.windowStart??0,scope:computerCacheScope(entry.id)};
           let data;
           while(upToDate()){
             const pending=foreground();
             if(pending?.then){await waitForMessageSource(pending,job.abort?.signal);continue}
             if(pending)break;
             let yielded=false;
-            data=await fetchBackgroundJson(transport,path,job.abort?.signal,upToDate,()=>{
+            const fetchMessages=path=>fetchBackgroundJson(transport,path,job.abort?.signal,upToDate,()=>{
               yielded=Boolean(foreground());return !yielded;
             });
+            data=typeof fetchConversationMessages==='function'
+              ?await fetchConversationMessages(id,old.length,cached?.revision,cached?.stamp,windowOpts,fetchMessages)
+              :await fetchMessages(conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp,windowOpts));
             if(!yielded)break;
           }
           if(!data||(!Array.isArray(data.messages)&&!data.unchanged)||!upToDate())continue;
-          let merged=mergeMessages(old,data);
+          let merged=mergeMessages(old,data,cached?.windowStart??0);
           if(merged===null&&old.length){
-            data=await fetchBackgroundJson(transport,conversationMessagesPath(id,0),job.abort?.signal,upToDate);
+            const fetchMessages=path=>fetchBackgroundJson(transport,path,job.abort?.signal,upToDate);
+            data=typeof fetchConversationMessages==='function'
+              ?await fetchConversationMessages(id,0,undefined,undefined,windowOpts,fetchMessages)
+              :await fetchMessages(conversationMessagesPath(id,0,undefined,undefined,windowOpts));
             if(!data||!upToDate())continue;
             merged=mergeMessages([],data);
           }
           if(merged!==null){
-            messageCache.saveFor(entry.id,id,merged,data.revision,data.stamp??task.content_stamp,{source:index===0?'active':'prefetch'});
-            if(job.handoffEpoch)return {...data,unchanged:false,start:undefined,messages:merged};
+            const windowStart=typeof messageResponseWindowStart==='function'
+              ?messageResponseWindowStart(data,cached?.windowStart??0,old.length)
+              :data.window_start??data.start??(old.length?(cached?.windowStart??0):0);
+            messageCache.saveFor(entry.id,id,merged,data.revision,data.stamp??task.content_stamp,{source:index===0?'active':'prefetch',windowStart,total:data.total});
+            if(job.handoffEpoch)return {...data,unchanged:false,window_reset:true,start:windowStart,window_start:windowStart,has_more:data.has_more??windowStart>0,messages:merged};
           }
         }
       }

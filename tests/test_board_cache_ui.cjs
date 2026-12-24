@@ -177,7 +177,7 @@ async function testFinishedSessionsReleasePrefetchSlots(){
 
   scope.tasks=[...finished,{session_id:'unread',status:'completed',unread:true,content_stamp:'new'}];
   await scope.prefetchConversations();
-  assert.deepEqual(calls,['/api/sessions/unread/messages'],'normal prefetch resumes in the first completed poll');
+  assert.deepEqual(calls,['/api/sessions/unread/messages?tail=40&pv=3'],'normal prefetch resumes in the first completed poll');
   assert.equal(cache.prefetchSlots(),80,'even completed entries outside the prefetch window release protection');
   assert.equal(cache.peek('unread').source,'prefetch');
   assert.equal((await store.get('unread')).source,'prefetch');

@@ -317,6 +317,7 @@ export function createComputerPool({
     clearEventError(entry);
     const source = entry.eventSource;
     entry.eventSource = null;
+    entry.lastEventAt = 0;
     setEventsLive(entry, false);
     source?.close?.();
   }
@@ -334,6 +335,7 @@ export function createComputerPool({
     let recovering = entry.eventToken !== undefined;
     const markLive = () => {
       if (entry.eventSource !== source) return;
+      entry.lastEventAt = Date.now();
       clearEventError(entry);
       setEventsLive(entry, true);
       abortBackgroundProbe(entry);
@@ -378,6 +380,20 @@ export function createComputerPool({
     if (source.readyState === 1) markLive();
   }
 
+  function ensureActiveEvents({reconnect = false} = {}) {
+    const entry = entries.get(activeId);
+    if (!entry) return;
+    if (reconnect) closeEvents(entry);
+    ensureEvents(entry);
+  }
+
+  function activeEventsStale(maxIdleMs = 20000) {
+    const entry = entries.get(activeId);
+    return Boolean(entry?.connection?.status?.state === 'connected'
+      && (!entry.eventsLive || !entry.eventSource
+        || (entry.lastEventAt > 0 && Date.now() - entry.lastEventAt > maxIdleMs)));
+  }
+
   function ensureEntry(record, {usePrimary = false} = {}) {
     if (!record?.agentId) return null;
     const id = record.agentId;
@@ -390,6 +406,7 @@ export function createComputerPool({
       id,
       record: {...record},
       started: false,
+      lastEventAt: 0,
       lastUsedAt: Date.now(),
       metricsAt: -Infinity,
       metricsProbe: null,
@@ -851,6 +868,8 @@ export function createComputerPool({
     reconnect,
     nudgeAll,
     resumeAll,
+    ensureActiveEvents,
+    activeEventsStale,
     pauseBackgroundProbes,
     resumeBackgroundProbes,
     syncBackgroundMetrics,

@@ -1,0 +1,175 @@
+"""Bounded latest-message windows, replay and backwards paging regressions."""
+import sys
+from pathlib import Path
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+from urllib.parse import urlencode
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+
+from tatai.core import transcripts, teams
+from tatai.web import routes
+
+SID = '11111111-1111-4111-8111-111111111111'
+
+
+def history(count=240):
+    return [{'role': 'user' if i % 10 == 0 else 'assistant', 'text': str(i)} for i in range(count)]
+
+
+def team(kind, **meta):
+    return {'role': 'assistant', 'text': kind, 'team_meta': dict(kind=kind, **meta)}
+
+
+class WindowProtocolTests(unittest.TestCase):
+    def test_tail_alignment_and_bound(self):
+        data = {'messages': history(245), 'revision': 7}
+        window = transcripts.transcript_tail_window(data, 40)
+        self.assertEqual(window['start'], 200)
+        self.assertEqual(window['window_start'], 200)
+        self.assertEqual(window['total'], 245)
+        self.assertTrue(window['has_more'])
+        self.assertTrue(window['window_reset'])
+        self.assertEqual(window['revision'], 7)
+        messages = [{'role': 'assistant'} for _ in range(300)]
+        messages[179] = {'role': 'user'}
+        window = transcripts.transcript_tail_window({'messages': messages}, 40)
+        self.assertEqual(window['start'], 260)
+        messages[220] = {'kind': 'mode_divider'}
+        self.assertEqual(transcripts.transcript_tail_window({'messages': messages}, 40)['start'], 220)
+        self.assertEqual(transcripts.transcript_tail_window({'messages': messages}, 40, max_tail=50)['start'], 260)
+
+    def test_shrink_replays_tail_without_full_reset(self):
+        messages = history(200) + [team('role_reply'), team('handoff'), team('role_reply')]
+        data = transcripts.transcript_window_since({'messages': messages}, 208,
+                                                  window_start=160, max_delta=80, tail_fallback=40)
+        self.assertEqual(data['start'], 202)
+        self.assertEqual(data['messages'], messages[202:])
+        self.assertNotIn('window_reset', data)
+        self.assertEqual(data['window_sig'], transcripts.transcript_prefix_sig_v2(messages[160:202]))
+        self.assertNotIn('prefix_sig', data)
+
+    def test_stale_and_drifted_window_reset_same_response(self):
+        messages = history(245)
+        for since, ws in ((20, 0), (245, 244), (300, 280)):
+            data = transcripts.transcript_window_since({'messages': messages}, since,
+                                                      window_start=ws, max_delta=80, tail_fallback=40)
+            self.assertTrue(data['window_reset'])
+            self.assertEqual(data['start'], 200)
+            self.assertEqual(data['messages'], messages[200:])
+
+    def test_reply_reclassification_includes_adjacent_previous_reply(self):
+        for kind in ('handoff', 'gate', 'role_reply'):
+            messages = history(10) + [team('role_reply', is_intermediate=True), team('system'),
+                                      team(kind), team('role_live'), team('system')]
+            self.assertEqual(transcripts._team_incremental_start(messages, 14), 10)
+            data = transcripts.transcript_window_since({'messages': messages}, 15, window_start=5)
+            self.assertEqual(data['start'], 10)
+            self.assertTrue(data['messages'][0]['team_meta']['is_intermediate'])
+        for boundary in ({'role': 'user'}, {'kind': 'system_trigger', 'role': 'event'}, {'kind': 'mode_divider'}):
+            messages = [team('role_reply'), boundary, team('gate')]
+            self.assertEqual(transcripts._team_incremental_start(messages, 2), 2)
+        messages = [team('role_reply'), {'role': 'event', 'event_state': 'running'}, team('role_live')]
+        self.assertEqual(transcripts._team_incremental_start(messages, 2), 0)
+
+    def test_before_pages_are_contiguous_and_signed(self):
+        messages = history(245)
+        page = transcripts.transcript_before_page({'messages': messages}, 205, 40)
+        self.assertEqual((page['start'], page['end']), (160, 205))
+        self.assertTrue(page['page'])
+        self.assertEqual(page['messages'], messages[160:205])
+        self.assertEqual(page['next_anchor_sig'], transcripts.transcript_prefix_sig_v2(messages[205:208]))
+        all_messages = list(messages[205:])
+        before = 205
+        while before:
+            page = transcripts.transcript_before_page({'messages': messages}, before, 40)
+            self.assertEqual(page['end'], before)
+            before = page['start']
+            all_messages = page['messages'] + all_messages
+        self.assertEqual(all_messages, messages)
+        for before, expected in ((999, 245), (-1, 0)):
+            page = transcripts.transcript_before_page({'messages': messages}, before, 40)
+            self.assertEqual(page['end'], expected)
+        self.assertEqual(transcripts.transcript_before_page({'messages': []}, 0, 40)['messages'], [])
+
+    def test_zero_window_has_legacy_prefix_signatures(self):
+        messages = history(45)
+        data = transcripts.transcript_window_since({'messages': messages}, 40)
+        self.assertEqual(data['prefix_sig'], transcripts.transcript_prefix_sig(messages[:30]))
+        self.assertEqual(data['prefix_sig_v2'], data['window_sig'])
+
+
+class WindowRouteTests(unittest.TestCase):
+    def request(self, query, *, cached=False, unlanded=False):
+        raw = {'messages': history(245), 'revision': 7}
+        server = SimpleNamespace(lock=threading.RLock(), sessions={SID: {'status': 'completed'}})
+        url = '/api/sessions/' + SID + '/messages'
+        handler = SimpleNamespace(server=server, path=url + '?' + urlencode(query, doseq=True),
+                                  current_principal=lambda: SimpleNamespace(kind='owner'), send_json=Mock(),
+                                  _session_followup_payload=lambda *a, **k: (None, [], False),
+                                  _public_queued_messages=lambda *a: [])
+        snapshot = {'message_count': 245, 'revision': 7, 'content_stamp': 'stamp', 'result': raw}
+        with (patch.object(teams, 'has_team_history', return_value=False),
+              patch.object(teams, 'resolve_single_model_target', return_value=None),
+              patch.object(routes, 'content_stamp', return_value='stamp'),
+              patch.object(routes, 'cached_transcript_snapshot', return_value=snapshot if cached else None),
+              patch.object(routes, 'read_transcript', return_value=raw) as read,
+              patch.object(routes.followup_outbox, 'has_unlanded', return_value=unlanded),
+              patch.object(routes.goal_ledger, 'serialize_public_ledger', return_value=None)):
+            routes.get_messages(handler, url, routes.MESSAGE_PATH_RE.fullmatch(url))
+        status, result = handler.send_json.call_args.args
+        return status, result, read.call_count
+
+    def test_legacy_tail_exact_and_v3_aligned(self):
+        for pv, expected in ((1, 205), (2, 205), (3, 200)):
+            status, data, _ = self.request({'tail': 40, 'pv': pv})
+            self.assertEqual(status, 200)
+            self.assertEqual(data['start'], expected)
+            self.assertEqual(data['messages'], history(245)[expected:])
+            self.assertEqual(data.get('window_reset', False), pv == 3)
+
+    def test_unchanged_cached_window_no_reread(self):
+        query = {'since': 245, 'ws': 200, 'rev': 7, 'stamp': 'stamp', 'pv': 3}
+        status, data, reads = self.request(query, cached=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(reads, 0)
+        self.assertTrue(data['unchanged'])
+        self.assertEqual((data['window_start'], data['total']), (200, 245))
+        self.assertTrue(data['has_more'])
+        self.assertEqual(data['messages'], [])
+        query.update(ws=250, max_delta=80, tail_fallback=40)
+        _, data, reads = self.request(query, cached=True)
+        self.assertEqual(reads, 1)
+        self.assertTrue(data['window_reset'])
+
+    def test_tail_and_page_reuse_valid_snapshot_without_outbox(self):
+        for query in ({'tail': 40, 'pv': 3}, {'before': 200, 'limit': 40, 'pv': 3}):
+            query['stamp'] = 'stamp'
+            status, _, reads = self.request(query, cached=True)
+            self.assertEqual(status, 200)
+            self.assertEqual(reads, 0)
+            _, _, reads = self.request(query, cached=True, unlanded=True)
+            self.assertEqual(reads, 1)
+
+    def test_route_reset_and_page(self):
+        _, data, _ = self.request({'since': 20, 'ws': 0, 'max_delta': 80, 'tail_fallback': 40, 'pv': 3})
+        self.assertTrue(data['window_reset'])
+        self.assertEqual(data['start'], 200)
+        _, data, _ = self.request({'before': 200, 'pv': 3})
+        self.assertEqual((data['start'], data['end']), (160, 200))
+        self.assertTrue(data['page'])
+
+    def test_invalid_window_parameters(self):
+        for key in ('ws', 'max_delta', 'tail_fallback', 'before', 'limit'):
+            for value in ('', '-1', '1.5', 'abc', ['1', '2']):
+                status, _, reads = self.request({key: value})
+                self.assertEqual(status, 400, (key, value))
+                self.assertEqual(reads, 0)
+        for key in ('max_delta', 'tail_fallback', 'limit'):
+            self.assertEqual(self.request({key: 0})[0], 400)
+
+
+if __name__ == '__main__':
+    unittest.main()

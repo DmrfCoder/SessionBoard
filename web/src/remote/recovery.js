@@ -46,7 +46,7 @@ export class WakeRecovery {
 
   reset() { this.#retry = WAKE_RETRY_MS.length; }
 
-  resume(connection, {hiddenMs = 0, forceProbe = false} = {}, {
+  resume(connection, {hiddenMs = 0, forceProbe = false, staleLink = false} = {}, {
     startedAt, beginProbe, finishProbe, onProbeFailure, restart, timers,
   }) {
     const {state} = connection.status;
@@ -56,7 +56,7 @@ export class WakeRecovery {
     const client = connection.client;
     if (state === 'idle' || state === 'stopped') return Promise.resolve(false);
     if (state === 'connected' && !client) return Promise.resolve(false);
-    if (state === 'connected' && !(hiddenMs >= WAKE_AFTER_MS || forceProbe || client.needsProbe)) return Promise.resolve(true);
+    if (state === 'connected' && !(hiddenMs >= WAKE_AFTER_MS || forceProbe || staleLink || client.needsProbe)) return Promise.resolve(true);
     const replace = state === 'waiting' || (state === 'connecting'
       && (hiddenMs >= WAKE_AFTER_MS || Date.now() - startedAt >= STALLED_HANDSHAKE_MS));
 

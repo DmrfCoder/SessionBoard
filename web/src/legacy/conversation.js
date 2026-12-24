@@ -45,6 +45,10 @@ function applyCachedConversation(id,entry){
   cancelConversationLoading();
   if(typeof messageCache!=='undefined')messageCache?.touch?.(id,{opened:true});
   serverMessages=entry.messages;
+  const windowStart=Number.isInteger(entry.windowStart)&&entry.windowStart>0?entry.windowStart:0;
+  if(typeof serverWindowStart!=='undefined')serverWindowStart=windowStart;
+  if(typeof serverTotalMessages!=='undefined')serverTotalMessages=Number.isInteger(entry.total)?entry.total:windowStart+entry.messages.length;
+  if(typeof hasOlderMessages!=='undefined')hasOlderMessages=windowStart>0;
   shownRevision=entry.revision;
   shownStamp=entry.stamp||null;
   if(typeof pruneOptimisticForSelected==='function')pruneOptimisticForSelected(id);
@@ -589,8 +593,9 @@ function syncWorktreeConflictConversation(task){
   if((status.running||previous.conflict.length)&&JSON.stringify(status)!==previous.conflictStatus)renderConversation();
 }
 
-function renderConversation(){
+function renderConversation(opts = {}){
   if(!selected)return;
+  const windowStart = typeof serverWindowStart === 'number' && serverWindowStart > 0 ? serverWindowStart : 0;
   const currentTask=tasks.find(x=>x.session_id===selected);
   const conflictStatus=worktreeConflictStatus(currentTask);
   const conflictRunning=conflictStatus.running;
@@ -633,7 +638,7 @@ function renderConversation(){
       const processEntryOnly=!!(deployProcess||conflictProcess)&&!isTeamCard&&!boundary&&!questionPrompt&&
         item.role==='assistant'&&item.phase!=='final_answer'&&!item.images?.length&&
         item.worktree_conflict_trigger!==true&&!item.team_meta?.changed_files?.length&&!item.next_step?.active;
-      groups.push({key:'server-'+index,start:index,conflictProcess,conflictInteraction,deployProcess,processEntryOnly,
+      groups.push({key:'server-'+(windowStart+index),start:windowStart+index,conflictProcess,conflictInteraction,deployProcess,processEntryOnly,
         batchSeq:batchProcess&&item.batch_seq,batchKind:item.batch_kind,items:[item]});
       continue
     }
@@ -645,7 +650,7 @@ function renderConversation(){
       last.orchestration=last.orchestration||orchestration;
     }else{
       const processLike=process||(!questionPrompt&&!boundary&&item.role!=='user'&&teamProcessKinds.has(kind));
-      groups.push({key:'server-'+index,start:index,process,processLike,orchestration,replySource,teamRoleKey,questionPrompt,hiddenRestartCheckpoint,items:[item]});
+      groups.push({key:'server-'+(windowStart+index),start:windowStart+index,process,processLike,orchestration,replySource,teamRoleKey,questionPrompt,hiddenRestartCheckpoint,items:[item]});
     }
   }
   const lastServerGroup=groups.findLast(group=>!group.hiddenRestartCheckpoint&&group.items[0]?.kind!=='compaction');
@@ -882,6 +887,24 @@ function renderConversation(){
       node.dataset.viewportKey='business:'+businessNodeIndex++;
     }
   }
+  if((typeof hasOlderMessages!=='undefined'&&hasOlderMessages)||windowStart>0){
+    keep.add('older-messages-bar');
+    let cached=messageNodes.get('older-messages-bar');
+    if(!cached){
+      const node=document.createElement('div');
+      node.className='older-messages-bar';
+      node.dataset.scrollKey='older-messages-bar';
+      const button=document.createElement('button');
+      button.type='button';
+      button.addEventListener('click',()=>requestOlderConversationMessages());
+      node.append(button);
+      cached={node,button};
+      messageNodes.set('older-messages-bar',cached);
+    }
+    cached.node.dataset.scrollAnchor='ignore';
+    syncOlderConversationButton(cached,windowStart);
+    nodes.unshift(cached.node);
+  }
   syncConversationChildren(messages,nodes);
   for(const key of messageNodes.keys())if(!keep.has(key))messageNodes.delete(key);
   const previous=lastConversationRender;
@@ -918,9 +941,48 @@ function renderConversation(){
   lastConversationRender={id:selected,generation,provider,finalOnly,business,conflict,conflictView,
     conflictStatus:conflictStatusSignature,preserveViewport,visibleServerSigs,tailContentSig,optimisticMeta};
   if(selected&&typeof renderComposer==='function')renderComposer(currentTask);
-  conversationScroller.afterRender({preserveViewport,hasNewMessages});
-  scrollToPendingWorktreeBatch();
+  if(opts.windowReset===true)conversationScroller.latest();
+  else if(opts.prependOlder===true)conversationScroller.afterRender({preserveViewport:false,keepAnchor:true,hasNewMessages:false});
+  else conversationScroller.afterRender({preserveViewport,hasNewMessages});
+  if(opts.windowReset!==true&&opts.prependOlder!==true)scrollToPendingWorktreeBatch();
   if(typeof applyChatSearch==='function')applyChatSearch({preserveIndex:true,scroll:false});
+}
+
+// Loading/retry changes need only a button update, not a transcript signature scan.
+function syncOlderConversationButton(cached,windowStart=typeof serverWindowStart==='number'?serverWindowStart:0){
+  if(!cached?.button)return false;
+  const loading=typeof loadingOlderMessages!=='undefined'&&loadingOlderMessages;
+  const error=typeof olderMessagesError!=='undefined'&&olderMessagesError;
+  const label=loading?'正在加载更早消息…':error?'加载失败，点击重试':('查看更早消息（还有 '+windowStart+' 条）');
+  if(cached.button.textContent!==label)cached.button.textContent=label;
+  if(cached.button.disabled!==!!loading)cached.button.disabled=!!loading;
+  const title=error?String(error):'';
+  if(cached.button.title!==title)cached.button.title=title;
+  return true;
+}
+
+function requestOlderConversationMessages(){
+  if(typeof loadOlderMessages!=='function')return;
+  const id=selected,generation=typeof selectionGeneration!=='undefined'?selectionGeneration:null;
+  const job=loadOlderMessages();
+  if(!syncOlderConversationButton(messageNodes.get('older-messages-bar')))renderConversation();
+  return Promise.resolve(job).finally(()=>{
+    if(selected===id&&(typeof selectionGeneration==='undefined'||selectionGeneration===generation))
+      syncOlderConversationButton(messageNodes.get('older-messages-bar'));
+  });
+}
+
+// Only a deliberate reader on a scrollable page can request older history.
+if(typeof conversation!=='undefined'&&typeof conversation.addEventListener==='function'){
+  conversation.addEventListener('scroll',()=>{
+    const conv=conversation;
+    if(typeof hasOlderMessages==='undefined'||!hasOlderMessages||
+      (typeof loadingOlderMessages!=='undefined'&&loadingOlderMessages)||
+      (typeof olderMessagesError!=='undefined'&&olderMessagesError)||
+      typeof conversationScroller==='undefined'||typeof conversationScroller.isFollowing!=='function'||
+      conversationScroller.isFollowing()||conv.scrollHeight<=conv.clientHeight+24||conv.scrollTop>120)return;
+    requestOlderConversationMessages();
+  },{passive:true});
 }
 
 const markedReadStamps=new Map();

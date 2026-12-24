@@ -22,6 +22,7 @@ from urllib.parse import unquote, unquote_plus
 
 UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 NUMBER = '[0-9]+'
+POSITIVE_NUMBER = '[0-9]*[1-9][0-9]*'
 SCHED_ID = 'sched_[0-9a-f]{12}'
 SRUN_ID = 'srun_[0-9a-f]{16}'
 STAMP_PARAM = '[A-Za-z0-9._~%+:,-]{1,256}'
@@ -251,6 +252,11 @@ ROUTES = (
         Param('final_only', '0|1|true|false'),
         Param('resolve_alias', '0|1|true|false'),
         Param('tail', NUMBER),
+        Param('ws', NUMBER),
+        Param('max_delta', POSITIVE_NUMBER),
+        Param('tail_fallback', POSITIVE_NUMBER),
+        Param('before', NUMBER),
+        Param('limit', POSITIVE_NUMBER),
     ]),
     Route('GET', S + '/archive-binding', note='会话绑定的外部问题档案信息'),
     Route('GET', S + '/images/' + NUMBER + '/' + NUMBER),
@@ -442,7 +448,12 @@ def share_routes_for(session_id, mode):
         Route('GET', '/api/share/session', note='访客获取单个分享会话元数据'),
         Route('GET', '/api/events', note='事件流心跳唤醒'),
         Route('GET', '/api/host-icons/(codex|claude|antigravity)\\.png'),
-        Route('GET', prefix + '/messages', params=[Param('since', NUMBER), Param('rev', NUMBER), Param('stamp', STAMP_PARAM), Param('pv', NUMBER)]),
+        Route('GET', prefix + '/messages', params=[
+            Param('since', NUMBER), Param('rev', NUMBER), Param('stamp', STAMP_PARAM),
+            Param('pv', NUMBER), Param('tail', NUMBER), Param('ws', NUMBER),
+            Param('max_delta', POSITIVE_NUMBER), Param('tail_fallback', POSITIVE_NUMBER),
+            Param('before', NUMBER), Param('limit', POSITIVE_NUMBER),
+        ]),
         Route('GET', prefix + '/followup'),
         Route('GET', prefix + '/questions'),
         Route('GET', prefix + '/images/' + NUMBER + '/' + NUMBER),

@@ -8,7 +8,7 @@ const {legacy} = require('./harness/frontend.cjs');
 const A = '11111111-1111-4111-8111-111111111111';
 const B = '22222222-2222-4222-8222-222222222222';
 const questionsPath = id => `/api/sessions/${id}/questions`;
-const messagesPath = id => `/api/sessions/${id}/messages`;
+const messagesPath = id => `/api/sessions/${id}/messages?tail=40&pv=3`;
 const afterRequests = () => new Promise(resolve => setImmediate(resolve));
 
 function question(id, text) {

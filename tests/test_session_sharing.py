@@ -135,6 +135,9 @@ class ShareRouteIsolationTest(unittest.TestCase):
             '/api/host-icons/antigravity.png',
             f'/api/sessions/{SID_1}/messages',
             f'/api/sessions/{SID_1}/messages?since=5',
+            f'/api/sessions/{SID_1}/messages?tail=40&pv=3',
+            f'/api/sessions/{SID_1}/messages?before=80&limit=40&pv=3',
+            f'/api/sessions/{SID_1}/messages?since=100&ws=60&max_delta=80&tail_fallback=40&pv=3',
             f'/api/sessions/{SID_1}/messages?since=5&rev=12&stamp=12345%3Arunning%3Ao1%3A1796105619.123456%3Aabcdef',
             f'/api/sessions/{SID_1}/messages?since=5&rev=12&stamp=12345%3Arunning%3Ao1%3A1796105619.123456%3Aabcdef&pv=2',
             f'/api/sessions/{SID_1}/followup',
@@ -143,6 +146,16 @@ class ShareRouteIsolationTest(unittest.TestCase):
             f'/api/sessions/{SID_1}/uploads/' + 'A' * 24 + '.png',
         ):
             self.assertTrue(remote_routes.check_share_request('GET', path, [], 0, scope_view).allowed, path)
+
+        for mode in ('view', 'chat'):
+            scope = scope_view if mode == 'view' else scope_chat
+            for key in ('ws', 'max_delta', 'tail_fallback', 'before', 'limit'):
+                for value in ('', '-1', 'abc', '1&' + key + '=2'):
+                    path = f'/api/sessions/{SID_1}/messages?{key}={value}'
+                    self.assertEqual(remote_routes.check_share_request('GET', path, [], 0, scope).status, 400)
+            for key in ('max_delta', 'tail_fallback', 'limit'):
+                path = f'/api/sessions/{SID_1}/messages?{key}=0'
+                self.assertEqual(remote_routes.check_share_request('GET', path, [], 0, scope).status, 400)
 
         # Forbidden read routes (other session, session list, approvals, file preview, shares, remote, admin).
         for path in (

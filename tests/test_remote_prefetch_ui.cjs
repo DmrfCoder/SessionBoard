@@ -75,7 +75,7 @@ test('remote list cold start only fetches cold unread completions', async () => 
   f.scope.tasks[0].status = 'running';
   f.scope.tasks[1].unread = true;
   await f.scope.prefetchConversations(['s1', 's2']);
-  assert.deepEqual(f.requests, ['/api/sessions/s1/messages']);
+  assert.deepEqual(f.requests, ['/api/sessions/s1/messages?tail=40&pv=3']);
 });
 
 test('a remote computer refreshes at most two opened stale caches, one at a time', async () => {
@@ -89,8 +89,8 @@ test('a remote computer refreshes at most two opened stale caches, one at a time
   for (const task of f.scope.tasks.slice(5, 10)) task.updated_at += 100;
   await f.scope.prefetchConversations();
   assert.deepEqual(f.requests, [
-    '/api/sessions/s0/messages?since=1&rev=1&stamp=old&pv=2',
-    '/api/sessions/s1/messages?since=1&rev=1&stamp=old&pv=2',
+    '/api/sessions/s0/messages?since=1&ws=0&max_delta=80&rev=1&stamp=old&pv=3',
+    '/api/sessions/s1/messages?since=1&ws=0&max_delta=80&rev=1&stamp=old&pv=3',
   ]);
   assert.equal(f.peak, 1);
   assert.equal(f.cached.get('s0').stamp, 'new');
@@ -99,7 +99,7 @@ test('a remote computer refreshes at most two opened stale caches, one at a time
 test('remote row intent can fetch a cold conversation', async () => {
   const f = fixture({relay: true});
   await f.scope.prefetchSessionIntent('s12');
-  assert.deepEqual(f.requests, ['/api/sessions/s12/messages']);
+  assert.deepEqual(f.requests, ['/api/sessions/s12/messages?tail=40&pv=3']);
 });
 
 test('remote background prefix drift does not retry with full history', async () => {
@@ -107,7 +107,7 @@ test('remote background prefix drift does not retry with full history', async ()
   f.warm('s0');
   f.messageResponse = () => ({start: 1, prefix_sig: 'changed', messages: [], revision: 2, stamp: 'new'});
   await f.scope.prefetchConversations();
-  assert.deepEqual(f.requests, ['/api/sessions/s0/messages?since=1&rev=1&stamp=old&pv=2']);
+  assert.deepEqual(f.requests, ['/api/sessions/s0/messages?since=1&ws=0&max_delta=80&rev=1&stamp=old&pv=3']);
   assert.equal(f.cached.get('s0').stamp, 'old');
 });
 
@@ -123,7 +123,7 @@ test('background prefetch waits for the selected message request', async () => {
   f.scope.messagesBusy = null;
   foreground.resolve();
   await scheduled;
-  assert.deepEqual(f.requests, ['/api/sessions/s1/messages?since=1&rev=1&stamp=old&pv=2']);
+  assert.deepEqual(f.requests, ['/api/sessions/s1/messages?since=1&ws=0&max_delta=80&rev=1&stamp=old&pv=3']);
 });
 
 for (const relay of [false, true]) {
@@ -156,7 +156,7 @@ for (const relay of [false, true]) {
     foreground.resolve();
     await f.scope.prefetchConversations();
     assert.deepEqual(ids().slice(0, 4), completed);
-    assert.match(f.requests[1], /\/s7\/messages\?since=1&rev=1&stamp=old&pv=2$/);
+    assert.equal(f.requests[1], '/api/sessions/s7/messages?since=1&ws=0&max_delta=80'+(relay?'':'&tail_fallback=40')+'&rev=1&stamp=old&pv=3');
     assert.equal(vm.runInContext('pendingCompletedPrefetches().size', f.scope), 0);
     if (relay) assert.equal(f.peak, 1);
   });
@@ -187,7 +187,7 @@ test('switching computers preserves the original completion queue without mixing
   scope = 'pc:first:';
   f.switchComputer();
   await f.scope.prefetchConversations();
-  assert.deepEqual(f.requests, ['/api/sessions/s0/messages?since=1&rev=1&stamp=old&pv=2']);
+  assert.deepEqual(f.requests, ['/api/sessions/s0/messages?since=1&ws=0&max_delta=80&rev=1&stamp=old&pv=3']);
 });
 
 test('local direct still prefetches cold history with three workers', async () => {
@@ -200,7 +200,7 @@ test('local direct still prefetches cold history with three workers', async () =
   gate.resolve();
   await scheduled;
   assert.equal(f.requests.length, 6);
-  assert.ok(f.requests.every(url => !url.includes('?')));
+  assert.ok(f.requests.every(url => url.endsWith('?tail=40&pv=3')),'cold history reads are bounded tails');
   assert.equal(f.peak, 3);
 });
 
@@ -233,8 +233,8 @@ for (const autoSelect of [false, true]) {
     const f = fixture({relay: true, desktop: autoSelect});
     f.warm('s1');
     const gate = deferred();
-    f.gate = url => url.endsWith('/s0/messages') ? gate.promise : undefined;
-    f.scope.loadMessages = () => f.scope.fetchBoardJson('/api/sessions/s0/messages');
+    f.gate = url => url.split('?')[0].endsWith('/s0/messages') ? gate.promise : undefined;
+    f.scope.loadMessages = () => f.scope.fetchBoardJson('/api/sessions/s0/messages?tail=40&pv=3');
     f.scope.refreshQuestions = () => {};
     f.scope.showSync = () => {};
     f.scope.select = id => {
@@ -245,13 +245,13 @@ for (const autoSelect of [false, true]) {
 
     const refreshed = f.scope.refreshOnce();
     await turn();
-    assert.deepEqual(f.requests, ['/api/sessions/s0/messages']);
+    assert.deepEqual(f.requests, ['/api/sessions/s0/messages?tail=40&pv=3']);
     gate.resolve();
     await refreshed;
     await turn();
     assert.deepEqual(f.requests, [
-      '/api/sessions/s0/messages',
-      '/api/sessions/s1/messages?since=1&rev=1&stamp=old&pv=2',
+      '/api/sessions/s0/messages?tail=40&pv=3',
+      '/api/sessions/s1/messages?since=1&ws=0&max_delta=80&rev=1&stamp=old&pv=3',
     ]);
   });
 }

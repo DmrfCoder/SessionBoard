@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from urllib.parse import parse_qs, urlsplit, urlencode
 from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -394,6 +395,35 @@ class CrossNodeTests(unittest.TestCase):
         source = (ROOT / 'scripts' / 'read_session.py').read_bytes()
         for plugin in ('session-board', 'session-board-claude', 'session-board-antigravity'):
             self.assertEqual((ROOT / 'plugins' / plugin / 'scripts' / 'read_session.py').read_bytes(), source)
+
+    def test_window_message_query_sanitizer_preserves_protocol_and_rejects_unknown_keys(self):
+        params = {'tail': ['40'], 'since': ['120'], 'rev': ['7'], 'stamp': ['stamp +/?'],
+                  'pv': ['3'], 'ws': ['80'], 'max_delta': ['80'], 'tail_fallback': ['40'],
+                  'before': ['80'], 'limit': ['40']}
+        query = cross_nodes.sanitize_message_query(dict(params, token=['secret'], empty=[]))
+        self.assertEqual(parse_qs(query), params)
+        self.assertEqual(cross_nodes.sanitize_message_query({'limit': ['40', '90']}), 'limit=40')
+
+    def test_window_message_query_reaches_direct_and_relay_nodes(self):
+        for params in ({'tail': '40', 'pv': '3'},
+                       {'since': '120', 'rev': '7', 'stamp': 'stamp +/?', 'pv': '3',
+                        'ws': '80', 'max_delta': '80', 'tail_fallback': '40'},
+                       {'before': '80', 'limit': '40', 'pv': '3'}):
+            query = urlencode(dict(params, token='must-not-forward'))
+            for route in (f'/api/nodes/mac/sessions/{SID_MAC}/messages',
+                          f'/api/sessions/mac:{SID_MAC}/messages'):
+                status, _ = self.call('GET', route + '?' + query)
+                self.assertEqual(status, 200)
+                self.assertEqual(parse_qs(urlsplit(self.remote_mac.calls[-1][1]).query),
+                                 {key: [value] for key, value in params.items()})
+            hub = MagicMock()
+            hub.list_peers.return_value = [{'id': 'agent_xyz_43', 'alias': 'devbox', 'state': 'connected'}]
+            hub.proxy_http.return_value = (200, [], b'{"messages": []}')
+            with patch.object(self.board, 'peer_hub', return_value=hub):
+                status, _ = self.call('GET', f'/api/nodes/devbox/sessions/{SID_MAC}/messages?' + query)
+                self.assertEqual(status, 200)
+                self.assertEqual(parse_qs(urlsplit(hub.proxy_http.call_args.args[2]).query),
+                                 {key: [value] for key, value in params.items()})
 
     def test_remote_messages_route_query_whitelist_aligned_with_allowed_keys(self):
         from tatai.remote import routes as remote_routes
