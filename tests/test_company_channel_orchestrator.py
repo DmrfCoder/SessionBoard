@@ -218,6 +218,223 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         legacy_route.assert_called_once()
         self.assertEqual(attempt.call_args.args[3], role)
 
+    def test_company_channel_413_rotates_once_on_same_channel_without_personal_fallback(self):
+        role = dict(self.roles['qa'])
+        expected = {'reply': '恢复成功', 'worker_sid': 'fresh-qa'}
+        with (
+            patch.object(
+                orchestrator, '_execute_role_attempt',
+                side_effect=[RuntimeError('unexpected status 413 Payload Too Large: Entry too big'), expected],
+            ) as attempt,
+            patch.object(teams, 'append_ledger_entry') as ledger,
+        ):
+            result = self.execute(role)
+        self.assertEqual(result, expected)
+        self.assertEqual(attempt.call_count, 2)
+        first_call, second_call = attempt.call_args_list
+        self.assertIsNone(first_call.kwargs.get('force_rotate_reason'))
+        self.assertEqual(second_call.kwargs.get('force_rotate_reason'), 'payload_overflow_reset')
+        self.assertIsNone(second_call.kwargs.get('resume_attach'))
+        self.assertEqual(second_call.kwargs.get('harness_override'), 'cli')
+        self.assertFalse(second_call.kwargs.get('allow_cli_fallback'))
+        retry_role = second_call.args[3]
+        self.assertEqual(retry_role['host'], 'codex')
+        self.assertEqual(retry_role['harness'], 'cli')
+        self.assertEqual(retry_role['codex_profile'], role['codex_profile'])
+        self.assertEqual(retry_role['model_provider'], 'volcengine-coding-plan')
+        ledger.assert_called_once()
+        self.assertEqual(ledger.call_args.kwargs['meta']['kind'], 'payload_overflow_fresh_retry')
+
+    def test_company_channel_persistent_413_pauses_manual_with_overflow_copy(self):
+        role = dict(self.roles['qa'])
+        err = RuntimeError('unexpected status 413 Payload Too Large: Entry too big')
+        with (
+            patch.object(orchestrator, '_execute_role_attempt', side_effect=[err, err]) as attempt,
+            patch.object(teams, 'append_ledger_entry'),
+            self.assertRaises(orchestrator._HarnessUnavailablePause) as caught,
+        ):
+            self.execute(role)
+        self.assertEqual(attempt.call_count, 2)
+        pause = caught.exception
+        self.assertEqual(pause.pause_kind, 'company_channel')
+        self.assertEqual(pause.recovery_mode, 'manual')
+        self.assertFalse(pause.can_fallback_cli)
+        self.assertEqual(pause.pause_title, '请求体或上下文超限 · 已暂停')
+        self.assertEqual(pause.resume_hint, '请精简本步输入或减少单次大图后，点击「重试继续」或发送新指令。')
+        self.assertIn('请求体或上下文超过公司网关上限', pause.reason)
+        with (
+            patch.object(teams, 'update_team_state') as save,
+            patch.object(teams, 'list_ledger_entries', return_value=[]),
+            patch.object(teams, 'append_ledger_entry') as ledger,
+        ):
+            outcome = orchestrator._record_harness_pause_checkpoint(
+                self.board, 'root', pause, dynamic_resume_role_id='qa',
+            )
+        cp = save.call_args.kwargs['checkpoint']
+        self.assertEqual(outcome, 'paused_checkpoint')
+        self.assertEqual(cp['company_recovery_mode'], 'manual')
+        self.assertEqual(cp['pause_title'], '请求体或上下文超限 · 已暂停')
+        self.assertEqual(cp['resume_hint'], '请精简本步输入或减少单次大图后，点击「重试继续」或发送新指令。')
+        self.assertEqual(ledger.call_args.kwargs['meta']['pause_title'], '请求体或上下文超限 · 已暂停')
+        self.assertFalse(orchestrator._is_auto_resumable({'status': outcome, 'checkpoint': cp}, time.time()))
+
+        # Already-fresh worker overflow does not blindly rotate a second time
+        fresh_err = RuntimeError('unexpected status 413 Payload Too Large: Entry too big')
+        setattr(fresh_err, '_fresh_worker_attempt', True)
+        with (
+            patch.object(orchestrator, '_execute_role_attempt', side_effect=fresh_err) as fresh_attempt,
+            self.assertRaises(orchestrator._HarnessUnavailablePause) as fresh_caught,
+        ):
+            self.execute(role)
+        fresh_attempt.assert_called_once()
+        self.assertEqual(fresh_caught.exception.recovery_mode, 'manual')
+        self.assertEqual(fresh_caught.exception.pause_title, '请求体或上下文超限 · 已暂停')
+
+    def test_company_channel_safety_policy_pause_has_title_and_single_attempt(self):
+        role = dict(self.roles['2-1'])
+        with (
+            patch.object(
+                orchestrator, '_execute_role_attempt',
+                side_effect=RuntimeError('misalignment_policy_violation'),
+            ) as attempt,
+            self.assertRaises(orchestrator._HarnessUnavailablePause) as caught,
+        ):
+            self.execute(role)
+        attempt.assert_called_once()
+        pause = caught.exception
+        self.assertEqual(pause.recovery_mode, 'manual')
+        self.assertEqual(pause.pause_title, '安全策略拦截 · 已暂停')
+        self.assertEqual(pause.resume_hint, '请核对任务内容后，点击「重试继续」或发送新指令。')
+        with (
+            patch.object(teams, 'update_team_state') as save,
+            patch.object(teams, 'list_ledger_entries', return_value=[]),
+            patch.object(teams, 'append_ledger_entry') as ledger,
+        ):
+            orchestrator._record_harness_pause_checkpoint(self.board, 'root', pause, dynamic_resume_role_id='2-1')
+        cp = save.call_args.kwargs['checkpoint']
+        self.assertEqual(cp['pause_title'], '安全策略拦截 · 已暂停')
+        self.assertEqual(cp['resume_hint'], '请核对任务内容后，点击「重试继续」或发送新指令。')
+        self.assertEqual(ledger.call_args.kwargs['meta']['pause_title'], '安全策略拦截 · 已暂停')
+
+    def test_precheck_rotates_existing_worker_on_last_error_followup_or_rollout_413(self):
+        role = dict(self.roles['qa'], harness='cli', model_provider='volcengine-coding-plan')
+        old_wsid = 'qa-worker-bloated'
+        existing_worker = {
+            'worker_session_id': old_wsid,
+            'native_session_id': old_wsid,
+            'provider': 'codex',
+            'cursor_seq': 42,
+            'app_model': '',
+        }
+        # First verify _read_codex_rollout_last_error parses real Codex error+turn_aborted rollout tail
+        rollout_file = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'rollout.jsonl'
+        rollout_file.write_text(
+            json.dumps({'type': 'event_msg', 'payload': {'type': 'task_started'}}) + '\n'
+            + json.dumps({
+                'type': 'event_msg',
+                'payload': {
+                    'type': 'error',
+                    'message': 'unexpected status 413 Payload Too Large: Entry too big',
+                    'codexErrorInfo': {'httpConnectionFailed': {'httpStatusCode': 413}},
+                },
+            }) + '\n'
+            + json.dumps({'type': 'event_msg', 'payload': {'type': 'turn_aborted', 'reason': 'interrupted'}}) + '\n',
+            encoding='utf-8',
+        )
+        with patch('tatai.hosts.codex.transcript._find_codex_rollout', return_value=str(rollout_file)):
+            parsed = orchestrator._read_codex_rollout_last_error(self.board, old_wsid)
+        self.assertTrue(orchestrator.app_server_bridge.is_payload_or_context_overflow_error(parsed), parsed)
+
+        for case in ('session_last_error', 'followup_error', 'rollout_tail'):
+            with self.subTest(case=case):
+                self.board.sessions.clear()
+                self.board.followups.clear()
+                if case == 'session_last_error':
+                    self.board.sessions[old_wsid] = {
+                        'status': 'failed',
+                        'last_error': 'Codex 执行失败：unexpected status 413 Payload Too Large: Entry too big',
+                    }
+                elif case == 'followup_error':
+                    self.board.sessions[old_wsid] = {'status': 'failed', 'last_error': ''}
+                    self.board.followups[old_wsid] = {'error': 'context_length_exceeded'}
+                else:
+                    # Simulate post-restart where worker is not yet loaded in board.sessions
+                    pass
+                captured_cursor = []
+
+                def fake_build_prompt(*args, **kwargs):
+                    captured_cursor.append(kwargs.get('cursor_seq'))
+                    return 'prompt', 0
+
+                def fake_worker_executor(r, full_prompt, instr):
+                    return 'ok reply', 'qa-worker-fresh'
+
+                binding_key = orchestrator._resolve_codex_bucket_binding(
+                    'qa', role, '', {}, is_coordinator=False, is_workflow_actor=False,
+                )
+                with (
+                    patch.object(teams, 'get_team_session', return_value={
+                        'config': self.cfg,
+                        'state': {'status': 'running', 'last_user_prompt': '验证', 'turn_read_only': True},
+                        'workers': {binding_key: dict(existing_worker)},
+                    }),
+                    patch.object(teams, 'build_worker_prompt_with_delta', side_effect=fake_build_prompt),
+                    patch.object(teams, 'bind_worker_session'),
+                    patch.object(teams, 'update_team_state'),
+                    patch.object(teams, 'append_ledger_entry', return_value=1),
+                    patch.object(teams, 'advance_worker_cursor'),
+                    patch.object(teams, 'latest_turn_spec', return_value=''),
+                    patch.object(orchestrator, '_wait_workspace_accessible'),
+                    patch.object(orchestrator, '_record_worker_hook_diagnostics'),
+                    patch.object(orchestrator, '_retire_replaced_codex_worker'),
+                    patch('tatai.web.handlers.worktree.bound_worktree', return_value=None),
+                    patch('tatai.hosts.codex.transcript._find_codex_rollout', return_value=str(rollout_file)),
+                ):
+                    result = orchestrator._execute_role_attempt(
+                        self.board,
+                        'root',
+                        self.cfg,
+                        role,
+                        '验证',
+                        worker_executor=fake_worker_executor,
+                        harness_override='cli',
+                        allow_cli_fallback=False,
+                    )
+                self.assertEqual(captured_cursor, [0])
+                self.assertTrue(result['reply_meta'].get('session_rotated'))
+                self.assertEqual(result['reply_meta'].get('rotation_reason'), 'payload_overflow_reset')
+
+    def test_ordinary_team_413_rotates_once_without_quota_fallback(self):
+        cfg = teams.tiered_dev_preset()
+        role = next(r for r in teams.active_roles(cfg) if r['id'] == '2-1')
+        expected = {'reply': '普通编队恢复成功', 'worker_sid': 'fresh-2-1'}
+        with (
+            patch.object(orchestrator, '_apply_aiden_gemini_override', return_value=role),
+            patch.object(
+                orchestrator, '_execute_role_attempt',
+                side_effect=[RuntimeError('unexpected status 413 Payload Too Large: Entry too big'), expected],
+            ) as attempt,
+            patch.object(teams, 'append_ledger_entry') as ledger,
+        ):
+            result = orchestrator._execute_role_step(self.board, 'root', cfg, role, '验证')
+        self.assertEqual(result, expected)
+        self.assertEqual(attempt.call_count, 2)
+        self.assertEqual(attempt.call_args_list[1].kwargs.get('force_rotate_reason'), 'payload_overflow_reset')
+        self.assertIsNone(attempt.call_args_list[1].kwargs.get('resume_attach'))
+        ledger.assert_called_once()
+        self.assertEqual(ledger.call_args.kwargs['meta']['kind'], 'payload_overflow_fresh_retry')
+
+        # Persistent 413 on ordinary team raises clear RuntimeError without quota fallback
+        err = RuntimeError('unexpected status 413 Payload Too Large: Entry too big')
+        with (
+            patch.object(orchestrator, '_apply_aiden_gemini_override', return_value=role),
+            patch.object(orchestrator, '_execute_role_attempt', side_effect=[err, err]) as attempt2,
+            patch.object(teams, 'append_ledger_entry'),
+            self.assertRaisesRegex(RuntimeError, '请求体或上下文超限'),
+        ):
+            orchestrator._execute_role_step(self.board, 'root', cfg, role, '验证')
+        self.assertEqual(attempt2.call_count, 2)
+
 
 class CodexCompanyRestartTests(unittest.TestCase):
     def test_restart_reloads_and_dispatches_the_persisted_codex_channel(self):

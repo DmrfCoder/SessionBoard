@@ -240,7 +240,8 @@ class _HarnessUnavailablePause(Exception):
     """Pause a role until its configured execution channel is available."""
 
     def __init__(self, *, role, host, reason, can_fallback_cli=True, requires_sidecar=False,
-                 pause_kind='harness_unavailable', recovery_mode='preflight'):
+                 pause_kind='harness_unavailable', recovery_mode='preflight',
+                 pause_title=None, resume_hint=None):
         super().__init__(reason)
         self.role = role
         self.host = host
@@ -249,6 +250,8 @@ class _HarnessUnavailablePause(Exception):
         self.requires_sidecar = requires_sidecar
         self.pause_kind = pause_kind
         self.recovery_mode = recovery_mode
+        self.pause_title = pause_title
+        self.resume_hint = resume_hint
 
 
 class _ReadonlyCodexFailover(Exception):
@@ -3060,13 +3063,14 @@ def _company_channel_target(team_cfg, role, *, ensure_running=False):
     return channel, ''
 
 
-def _company_pause(team_cfg, role, reason, *, recovery_mode='preflight'):
+def _company_pause(team_cfg, role, reason, *, recovery_mode='preflight', pause_title=None, resume_hint=None):
     message = f"@{role.get('mention') or role['id']} 的公司渠道已暂停。{reason}。"
     if teams.company_channel_on_unavailable(team_cfg) != 'pause':
         raise RuntimeError(message)
     return _HarnessUnavailablePause(
         role=role, host='codex', reason=message, can_fallback_cli=False,
         pause_kind='company_channel', recovery_mode=recovery_mode,
+        pause_title=pause_title, resume_hint=resume_hint,
     )
 
 
@@ -5539,27 +5543,31 @@ def _read_codex_rollout_last_error(board, worker_sid):
         if not isinstance(payload, dict):
             continue
         ev_type = payload.get('type')
-        if ev_type not in {'task_complete', 'turn_aborted'}:
-            continue
-        raw_err = payload.get('error')
-        if not raw_err:
+        if ev_type == 'task_started':
             return ''
+        if ev_type not in {'task_complete', 'turn_aborted', 'error'}:
+            continue
+        raw_err = payload.get('error') if ev_type != 'error' else (payload.get('error') or payload)
+        if not raw_err:
+            if ev_type == 'task_complete':
+                return ''
+            continue
         if isinstance(raw_err, str):
             return raw_err.strip()[:300]
         if isinstance(raw_err, dict):
-            msg = ''
-            for ek in ('message', 'detail', 'reason', 'codex_error_info', 'codexErrorInfo'):
-                ev = raw_err.get(ek)
-                if isinstance(ev, str) and ev.strip():
-                    msg = ev.strip()
-                    break
-            code = raw_err.get('codex_error_info') or raw_err.get('codexErrorInfo') or ''
-            if isinstance(code, dict):
-                code = next((str(k) for k in code.keys()), '')
-            code_str = str(code).strip() if code else ''
-            if msg and code_str and code_str.lower() != 'other' and code_str not in msg:
-                return f'{msg} ({code_str})'[:300]
-            return (msg or code_str)[:300]
+            msg, code_str, http_status = app_server_bridge._extract_codex_error_details(raw_err)
+            if not msg and not code_str and http_status is None:
+                if ev_type == 'task_complete':
+                    return ''
+                continue
+            parts = []
+            if msg:
+                parts.append(msg)
+            if http_status is not None and str(http_status) not in msg:
+                parts.append(f'HTTP {http_status}')
+            if code_str and code_str.lower() != 'other' and code_str not in msg:
+                parts.append(f'({code_str})')
+            return ' '.join(parts).strip()[:300]
         return ''
     return ''
 
@@ -5599,43 +5607,118 @@ def _resolve_worker_empty_reply_error(board, worker_sid, host):
     return f_err
 
 
+def _fresh_worker_had_progress(board, worker_sid):
+    """Return True if a newly started worker thread already produced assistant/tool output."""
+    if not worker_sid:
+        return False
+    try:
+        msgs = list((read_raw_host_transcript(board, worker_sid) or {}).get('messages') or [])
+    except Exception:
+        return False
+    return any(
+        isinstance(m, dict) and str(m.get('role') or '').strip().lower() in {'assistant', 'tool'}
+        for m in msgs
+    )
+
+
 def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwargs):
     """Run one role step, moving it to another host when its host's subscription quota is used up."""
     _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
+    workflow_actor = bool(
+        str(kwargs.get('root_req_id') or '').startswith('workflow_')
+        and role.get('id') in {teams.coordinator_role_id(team_cfg), teams.entry_role_id(team_cfg)}
+    )
     if teams.is_company_only_team(team_cfg):
         channel, error = _company_channel_target(team_cfg, role, ensure_running=True)
         if error or role.get('company_channel_unavailable'):
             raise _company_pause(team_cfg, role, error or role['company_channel_unavailable'])
         role = dict(role, harness='cli', model_provider=channel['model_provider'])
         kwargs.update(harness_override='cli', allow_cli_fallback=False, codex_options=None)
-        try:
-            result = _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, **kwargs)
-        except (RuntimeError, BridgeError, OSError, _ReadonlyCodexFailover) as exc:
+        overflow_fresh_retried = False
+        while True:
             _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
-            if isinstance(exc, InterruptedError):
-                raise
-            recovery = 'same_channel'
-            safe_error = app_server_bridge.redact_codex_error(str(exc))
-            detail = ' '.join(safe_error.split())[:120]
-            _LOG.warning('公司 Codex 角色 %s 执行失败：%s', role.get('id'), detail)
-            reason = (
-                f'公司 Codex 执行失败（{detail}），请检查档案和服务状态后重试'
-                if detail else '公司 Codex 执行失败，请检查档案和服务状态后重试'
-            )
-            if _is_thread_safety_policy_error(exc):
-                reason, recovery = '公司 Codex 触发安全策略，请核对任务后手动重试', 'manual'
-            elif is_quota_exhausted_error(safe_error) or app_server_bridge.is_model_queue_or_quota_error(safe_error):
-                reason = '公司模型服务繁忙、限流或额度不足'
-            if (recovery != 'manual' and channel['model_provider'] == 'aiden_gw'
-                    and channel['wire_model'] == app_server_bridge.AIDEN_NEON_MODEL):
-                recovery = 'aiden'
-            raise _company_pause(team_cfg, role, reason, recovery_mode=recovery) from None
+            try:
+                result = _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, **kwargs)
+                break
+            except (RuntimeError, BridgeError, OSError, _ReadonlyCodexFailover) as exc:
+                stop_event = kwargs.get('stop_event')
+                _check_step_cancellation(stop_event, kwargs.get('cancel_event'))
+                if isinstance(exc, InterruptedError):
+                    raise
+                safe_error = app_server_bridge.redact_codex_error(str(exc))
+                detail = ' '.join(safe_error.split())[:120]
+                if app_server_bridge.is_payload_or_context_overflow_error(exc):
+                    if (
+                        not overflow_fresh_retried
+                        and not workflow_actor
+                        and not (stop_event is not None and stop_event.is_set())
+                        and not kwargs.get('force_rotate_reason')
+                        and not getattr(exc, '_fresh_worker_attempt', False)
+                    ):
+                        overflow_fresh_retried = True
+                        note = (
+                            f"@{role.get('mention') or role['id']} 原线程请求体或上下文超限（{detail}），"
+                            "本步自动在同公司渠道新建干净线程重试。"
+                        )
+                        _LOG.warning(
+                            'Payload/context overflow for company role %s; rotating to fresh worker thread',
+                            role.get('id'),
+                        )
+                        try:
+                            teams.append_ledger_entry(
+                                root_sid, 'system', note, role_id=role.get('id'),
+                                meta={
+                                    'kind': 'payload_overflow_fresh_retry',
+                                    'host': role.get('host'),
+                                    'model': role.get('model') or '',
+                                    'reason': detail,
+                                },
+                            )
+                            board.bump_event_seq()
+                        except Exception:
+                            _LOG.exception('Unable to record the payload overflow retry note')
+                        kwargs.update(force_rotate_reason='payload_overflow_reset', resume_attach=None)
+                        continue
+                    _LOG.warning('公司 Codex 角色 %s 请求体或上下文超限：%s', role.get('id'), detail)
+                    reason = (
+                        f'请求体或上下文超过公司网关上限（{detail}）'
+                        if detail else '请求体或上下文超过公司网关上限'
+                    )
+                    raise _company_pause(
+                        team_cfg,
+                        role,
+                        reason,
+                        recovery_mode='manual',
+                        pause_title='请求体或上下文超限 · 已暂停',
+                        resume_hint='请精简本步输入或减少单次大图后，点击「重试继续」或发送新指令。',
+                    ) from None
+                recovery = 'same_channel'
+                pause_title = None
+                resume_hint = None
+                _LOG.warning('公司 Codex 角色 %s 执行失败：%s', role.get('id'), detail)
+                reason = (
+                    f'公司 Codex 执行失败（{detail}），请检查档案和服务状态后重试'
+                    if detail else '公司 Codex 执行失败，请检查档案和服务状态后重试'
+                )
+                if _is_thread_safety_policy_error(exc):
+                    reason, recovery = '公司 Codex 触发安全策略，请核对任务后手动重试', 'manual'
+                    pause_title = '安全策略拦截 · 已暂停'
+                    resume_hint = '请核对任务内容后，点击「重试继续」或发送新指令。'
+                elif is_quota_exhausted_error(safe_error) or app_server_bridge.is_model_queue_or_quota_error(safe_error):
+                    reason = '公司模型服务繁忙、限流或额度不足'
+                if (recovery != 'manual' and channel['model_provider'] == 'aiden_gw'
+                        and channel['wire_model'] == app_server_bridge.AIDEN_NEON_MODEL):
+                    recovery = 'aiden'
+                raise _company_pause(
+                    team_cfg,
+                    role,
+                    reason,
+                    recovery_mode=recovery,
+                    pause_title=pause_title,
+                    resume_hint=resume_hint,
+                ) from None
         _company_channel_success_at[_company_channel_key(channel)] = time.time()
         return result
-    workflow_actor = bool(
-        str(kwargs.get('root_req_id') or '').startswith('workflow_')
-        and role.get('id') in {teams.coordinator_role_id(team_cfg), teams.entry_role_id(team_cfg)}
-    )
     attach = kwargs.get('resume_attach')
     bound_workflow_actor = (
         workflow_actor and team_cfg.get('mode') == 'dynamic'
@@ -5668,6 +5751,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
     _, session_degraded_models = _get_session_aiden_degradation(root_sid)
     excluded_aiden_models = set(session_degraded_models)
     aiden_fallback_hops = 0
+    overflow_fresh_retried = False
     safety_fresh_retried = False
     safety_host_fallback_hops = 0
     stale_worker_retried = False
@@ -5692,6 +5776,45 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
             _check_step_cancellation(stop_event, kwargs.get('cancel_event'))
             if isinstance(exc, InterruptedError):
                 raise
+            if app_server_bridge.is_payload_or_context_overflow_error(exc):
+                safe_error = app_server_bridge.redact_codex_error(str(exc))
+                detail = ' '.join(safe_error.split())[:180]
+                if (
+                    not workflow_actor
+                    and not overflow_fresh_retried
+                    and not (stop_event is not None and stop_event.is_set())
+                    and not kwargs.get('force_rotate_reason')
+                    and not getattr(exc, '_fresh_worker_attempt', False)
+                ):
+                    overflow_fresh_retried = True
+                    note = (
+                        f"@{role.get('mention') or role['id']} 原线程请求体或上下文超限（{detail}），"
+                        "本步自动新建干净线程重试。"
+                    )
+                    _LOG.warning(
+                        'Payload/context overflow for role %s on %s; rotating to fresh worker thread',
+                        role.get('id'), role.get('host'),
+                    )
+                    try:
+                        teams.append_ledger_entry(
+                            root_sid, 'system', note, role_id=role.get('id'),
+                            meta={
+                                'kind': 'payload_overflow_fresh_retry',
+                                'host': role.get('host'),
+                                'model': role.get('model') or '',
+                                'reason': detail,
+                            },
+                        )
+                        board.bump_event_seq()
+                    except Exception:
+                        _LOG.exception('Unable to record the payload overflow retry note')
+                    kwargs.update(force_rotate_reason='payload_overflow_reset', resume_attach=None)
+                    continue
+                raise RuntimeError(
+                    f"@{role.get('mention') or role['id']} 请求体或上下文超限（{detail}），请精简本步输入或减少单次大图后重试。"
+                    if detail else
+                    f"@{role.get('mention') or role['id']} 请求体或上下文超限，请精简本步输入或减少单次大图后重试。"
+                ) from None
             if role.get('aiden_gemini_origin_host'):
                 role = _fallback_aiden_gemini_role(board, root_sid, role, str(exc))
                 kwargs.update(harness_override=native_harness_override, codex_options=None, resume_attach=None)
@@ -6416,14 +6539,27 @@ def _execute_role_attempt(
     elif (
         existing_worker is not None and not is_workflow_actor and not is_root_worker
     ):
+        wsid = existing_worker['worker_session_id']
         with board.lock:
-            prev_last_error = str(
-                (board.sessions.get(existing_worker['worker_session_id']) or {}).get('last_error') or ''
-            ).strip()
+            wsession = board.sessions.get(wsid) or {}
+            prev_last_error = str(wsession.get('last_error') or '').strip()
+            if not prev_last_error:
+                prev_last_error = str((board.followups.get(wsid) or {}).get('error') or '').strip()
+            wstatus = str(wsession.get('status') or '').strip().lower()
+        if (
+            not prev_last_error
+            and role.get('host') == 'codex'
+            and (not wsession or wstatus != 'completed')
+        ):
+            prev_last_error = _read_codex_rollout_last_error(board, wsid)
         if _is_thread_safety_policy_error(prev_last_error):
             existing_worker = None
             session_rotated = True
             rotation_reason = 'safety_policy_reset'
+        elif app_server_bridge.is_payload_or_context_overflow_error(prev_last_error):
+            existing_worker = None
+            session_rotated = True
+            rotation_reason = 'payload_overflow_reset'
     if (
         existing_worker is not None and not is_workflow_actor
         and (not effective_force_fresh or not can_rotate)
@@ -7056,7 +7192,7 @@ def _execute_role_attempt(
                 )
     except _SubtaskCanceledByCoordinator:
         canceled = True
-    except (_HarnessUnavailablePause, RuntimeError, InterruptedError) as exc:
+    except (_HarnessUnavailablePause, RuntimeError, BridgeError, InterruptedError) as exc:
         _check_step_cancellation(stop_event)
         if cancel_event is not None and cancel_event.is_set():
             canceled = True
@@ -7077,6 +7213,16 @@ def _execute_role_attempt(
                 and not host_quota_exhausted('codex') and _is_codex_cli_available()
             ):
                 raise _ReadonlyCodexFailover(dict(role, phase_label=phase_label), str(exc)) from exc
+            if (
+                not is_reused_worker and not attached
+                and not isinstance(exc, (_HarnessUnavailablePause, InterruptedError))
+                and app_server_bridge.is_payload_or_context_overflow_error(exc)
+                and not _fresh_worker_had_progress(board, worker_sid)
+            ):
+                try:
+                    setattr(exc, '_fresh_worker_attempt', True)
+                except Exception:
+                    pass
             raise
     finally:
         if on_worker_bound is not None:
@@ -7097,9 +7243,16 @@ def _execute_role_attempt(
     if not canceled and not raw_reply.strip():
         f_err = _resolve_worker_empty_reply_error(board, worker_sid, host)
         detail = f'（底层错误：{f_err}）' if f_err else ''
-        raise RuntimeError(
+        err = RuntimeError(
             f"角色「{role['name']}」（@{role['mention']}）执行结束但未返回任何有效内容{detail}，协同流程已终止，请重试或检查该宿主日志。"
         )
+        if (
+            not is_reused_worker and not attached
+            and app_server_bridge.is_payload_or_context_overflow_error(f_err or err)
+            and not _fresh_worker_had_progress(board, worker_sid)
+        ):
+            setattr(err, '_fresh_worker_attempt', True)
+        raise err
 
     changed_files = []
     scoped_changed_files = None
@@ -7648,8 +7801,9 @@ def _record_harness_pause_checkpoint(
             'company_recovery_mode': pause.recovery_mode,
             'company_failure_at': paused_at,
             'company_retry_after': paused_at + 60 if pause.recovery_mode == 'aiden' else paused_at,
-            'resume_hint': '公司渠道恢复后可点击「重试」继续。',
-        } if company_pause else {}),
+            'resume_hint': pause.resume_hint or '公司渠道恢复后可点击「重试」继续。',
+        } if company_pause else ({'resume_hint': pause.resume_hint} if pause.resume_hint else {})),
+        **({'pause_title': pause.pause_title} if pause.pause_title else {}),
         **({'requires_sidecar': True} if pause.requires_sidecar else {}),
         'pending_instruction': pending_instruction,
         'pending_stage_plan': pending_stage_plan or [],

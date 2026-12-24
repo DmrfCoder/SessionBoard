@@ -1592,12 +1592,54 @@ TRANSIENT_CODEX_ERROR_CODES = frozenset({
 })
 
 
-def _extract_codex_error_message(raw_err):
-    """Return `(message, code)` extracted from a Codex error dict or string."""
-    if isinstance(raw_err, str):
-        return raw_err.strip(), ""
+_HTTP_STATUS_KEYS = ("httpStatusCode", "http_status_code", "statusCode", "status")
+
+
+def _coerce_http_status(value):
+    """Return an integer HTTP status code (100..599) when valid, else None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if 100 <= value <= 599 else None
+    if isinstance(value, str):
+        raw = value.strip()
+        if raw.isdigit():
+            num = int(raw)
+            return num if 100 <= num <= 599 else None
+    return None
+
+
+def _extract_http_status_from_error_dict(raw_err):
+    """Extract an HTTP status code from a Codex error payload (including nested codexErrorInfo)."""
     if not isinstance(raw_err, dict):
-        return "", ""
+        return None
+    for key in ("codexErrorInfo", "codex_error_info", "code"):
+        nested = raw_err.get(key)
+        if isinstance(nested, dict):
+            for sk in _HTTP_STATUS_KEYS:
+                status = _coerce_http_status(nested.get(sk))
+                if status is not None:
+                    return status
+            for val in nested.values():
+                if isinstance(val, dict):
+                    for sk in _HTTP_STATUS_KEYS:
+                        status = _coerce_http_status(val.get(sk))
+                        if status is not None:
+                            return status
+    for sk in _HTTP_STATUS_KEYS:
+        status = _coerce_http_status(raw_err.get(sk))
+        if status is not None:
+            return status
+    return None
+
+
+def _extract_codex_error_details(raw_err):
+    """Return `(message, code, http_status)` extracted from a Codex error dict or string."""
+    if isinstance(raw_err, str):
+        return raw_err.strip(), "", None
+    if not isinstance(raw_err, dict):
+        return "", "", None
+    http_status = _extract_http_status_from_error_dict(raw_err)
     code = raw_err.get("codexErrorInfo") or raw_err.get("codex_error_info") or raw_err.get("code") or ""
     if isinstance(code, dict):
         code = next((str(k) for k in code.keys()), "")
@@ -1605,20 +1647,87 @@ def _extract_codex_error_message(raw_err):
     for key in ("message", "additionalDetails", "detail", "reason"):
         val = raw_err.get(key)
         if isinstance(val, str) and val.strip():
-            return val.strip(), code_str
-    return code_str, code_str
+            return val.strip(), code_str, http_status
+    return code_str, code_str, http_status
+
+
+def _extract_codex_error_message(raw_err):
+    """Return `(message, code)` extracted from a Codex error dict or string."""
+    err_msg, err_code, _ = _extract_codex_error_details(raw_err)
+    return err_msg, err_code
+
+
+def _extract_turn_completed_error_details(params):
+    """Return `(is_failed, err_msg, err_code, http_status)` from a `turn/completed` payload."""
+    if not isinstance(params, dict):
+        return False, "", "", None
+    turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+    turn_status = str(turn.get("status") or params.get("status") or "").strip().lower()
+    raw_err = turn.get("error") or params.get("error")
+    err_msg, err_code, http_status = _extract_codex_error_details(raw_err)
+    is_failed = (turn_status == "failed") or bool(err_msg)
+    return is_failed, err_msg, err_code, http_status
 
 
 def _extract_turn_completed_error(params):
     """Return `(is_failed, err_msg, err_code)` from a `turn/completed` notification payload."""
-    if not isinstance(params, dict):
-        return False, "", ""
-    turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
-    turn_status = str(turn.get("status") or params.get("status") or "").strip().lower()
-    raw_err = turn.get("error") or params.get("error")
-    err_msg, err_code = _extract_codex_error_message(raw_err)
-    is_failed = (turn_status == "failed") or bool(err_msg)
+    is_failed, err_msg, err_code, _ = _extract_turn_completed_error_details(params)
     return is_failed, err_msg, err_code
+
+
+_OVERFLOW_ERROR_CODES = frozenset({
+    "contextwindowexceeded",
+    "context_length_exceeded",
+    "contextlengthexceeded",
+    "payload_too_large",
+    "payloadtoolarge",
+    "request_too_large",
+    "requesttoolarge",
+    "request_entity_too_large",
+    "requestentitytoolarge",
+})
+
+_PAYLOAD_OR_CONTEXT_OVERFLOW_RE = re.compile(
+    r"(?:\b(?:status|http|code|error)\s*[:=]?\s*413\b"
+    r"|\b413\s+(?:payload|request\s+entity|content)\s+too\s+large\b"
+    r"|payload\s+too\s+large"
+    r"|request\s+entity\s+too\s+large"
+    r"|content\s+too\s+large"
+    r"|entry\s+too\s+big"
+    r"|request\s+body\s+too\s+large"
+    r"|context_length_exceeded"
+    r"|contextwindowexceeded"
+    r"|context_window_exceeded"
+    r"|maximum\s+context\s+length"
+    r"|exceeds\s+the\s+context\s+window"
+    r"|prompt\s+is\s+too\s+long"
+    r"|input\s+is\s+too\s+long"
+    r"|request_too_large)",
+    re.IGNORECASE,
+)
+
+_HTTP_4XX_IN_TEXT_RE = re.compile(
+    r"(?:\b(?:http(?:/\d(?:\.\d)?)?|status(?:\s+code)?|code|error)\s*[:=]?\s*(4\d\d)\b"
+    r"|\b(4(?:00|01|03|04|05|06|09|10|11|12|13|14|15|16|17|22|26|31|51))\s+"
+    r"(?:bad\s+request|unauthorized|forbidden|not\s+found|method\s+not\s+allowed"
+    r"|conflict|payload\s+too\s+large|request\s+entity\s+too\s+large"
+    r"|content\s+too\s+large|unprocessable(?:\s+entity|\s+content)?)\b)",
+    re.IGNORECASE,
+)
+
+
+def is_payload_or_context_overflow_error(exc_or_text, err_code="", *, http_status=None):
+    """Single source of truth for deterministic HTTP 413 / context window overflow errors."""
+    if _coerce_http_status(http_status) == 413:
+        return True
+    if isinstance(err_code, str) and err_code.strip():
+        norm_code = re.sub(r"[\s-]+", "_", err_code.strip().lower())
+        if norm_code in _OVERFLOW_ERROR_CODES or norm_code.replace("_", "") in _OVERFLOW_ERROR_CODES:
+            return True
+    text = str(exc_or_text or "").strip()
+    if not text:
+        return False
+    return bool(_PAYLOAD_OR_CONTEXT_OVERFLOW_RE.search(text))
 
 
 _NON_TRANSIENT_CODEX_ERROR_RE = re.compile(
@@ -1633,10 +1742,30 @@ _NON_TRANSIENT_CODEX_ERROR_RE = re.compile(
 )
 
 
-def _is_transient_codex_turn_error(err_msg, err_code=""):
+def _has_deterministic_4xx_in_text(err_msg):
+    if not isinstance(err_msg, str) or not err_msg:
+        return False
+    for match in _HTTP_4XX_IN_TEXT_RE.finditer(err_msg):
+        raw = match.group(1) or match.group(2)
+        status = _coerce_http_status(raw)
+        if status is not None and 400 <= status < 500 and status not in (408, 429):
+            return True
+    return False
+
+
+def _is_transient_codex_turn_error(err_msg, err_code="", *, http_status=None):
     """True when a Codex turn failed due to a transient routing/network/upstream error."""
+    if is_payload_or_context_overflow_error(err_msg, err_code, http_status=http_status):
+        return False
+    status = _coerce_http_status(http_status)
+    if status is not None and 400 <= status < 500 and status not in (408, 429):
+        return False
+    if _has_deterministic_4xx_in_text(err_msg):
+        return False
     if isinstance(err_msg, str) and _NON_TRANSIENT_CODEX_ERROR_RE.search(err_msg):
         return False
+    if status in (408, 429) or (status is not None and 500 <= status < 600):
+        return True
     if isinstance(err_code, str) and err_code.strip().lower() in TRANSIENT_CODEX_ERROR_CODES:
         return True
     if isinstance(err_msg, str) and TRANSIENT_CODEX_ERROR_RE.search(err_msg):
@@ -1733,8 +1862,10 @@ class AppServerBridge:
         self._stopped_by_user = False
         self.turn_error = None
         self._turn_error_code = ""
+        self._turn_error_http_status = None
         self._last_turn_error = None
         self._last_turn_error_code = ""
+        self._last_turn_error_http_status = None
         self._turn_had_items = False
         self._turn_retry_count = 0
         self._defer_terminal_error = False
@@ -2647,10 +2778,11 @@ class AppServerBridge:
             self._handle_thread_status_changed(params)
         elif method == "error":
             if params.get("willRetry") is not True:
-                em, ec = _extract_codex_error_message(params.get("error") or params)
+                em, ec, eh = _extract_codex_error_details(params.get("error") or params)
                 if em:
                     self._last_turn_error = self._safe_error(em)
                     self._last_turn_error_code = ec
+                    self._last_turn_error_http_status = eh
         elif method == "item/agentMessage/delta":
             delta = params.get("delta")
             if isinstance(delta, str):
@@ -2691,14 +2823,18 @@ class AppServerBridge:
                     error=DENY_STOPPED_ERROR if self.denied_and_stopped else STOPPED_ERROR,
                 )
             else:
-                is_failed, err_msg, err_code = _extract_turn_completed_error(params)
+                is_failed, err_msg, err_code, err_http_status = _extract_turn_completed_error_details(params)
                 if not is_failed and self._last_turn_error and not (self.latest_agent_text or "").strip():
                     is_failed = True
                     err_msg = self._last_turn_error
                     err_code = self._last_turn_error_code
+                    err_http_status = self._last_turn_error_http_status
                 if is_failed:
                     self.turn_error = self._safe_error(err_msg or self._last_turn_error or "Codex 执行失败")
                     self._turn_error_code = err_code or self._last_turn_error_code
+                    self._turn_error_http_status = (
+                        err_http_status if err_http_status is not None else self._last_turn_error_http_status
+                    )
                     if not self._defer_terminal_error:
                         self.changed(
                             status="failed",
@@ -2921,8 +3057,10 @@ class AppServerBridge:
                     self.completed = False
                     self.turn_error = None
                     self._turn_error_code = ""
+                    self._turn_error_http_status = None
                     self._last_turn_error = None
                     self._last_turn_error_code = ""
+                    self._last_turn_error_http_status = None
                     self._turn_had_items = False
                     self.latest_agent_text = ""
 
@@ -2993,7 +3131,11 @@ class AppServerBridge:
                         and attempt < len(retry_delays)
                         and not self._turn_had_items
                         and not self.latest_agent_text.strip()
-                        and _is_transient_codex_turn_error(self.turn_error, self._turn_error_code)
+                        and _is_transient_codex_turn_error(
+                            self.turn_error,
+                            self._turn_error_code,
+                            http_status=self._turn_error_http_status,
+                        )
                     ):
                         delay = max(0.0, float(retry_delays[attempt]))
                         attempt += 1

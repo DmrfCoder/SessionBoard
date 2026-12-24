@@ -400,6 +400,127 @@ class CodexBridgeLimitTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertFalse(alive, f'orphan pid {orphan_pid} survived process group cleanup')
 
+    def test_overflow_and_http_4xx_error_classification(self):
+        # Structured http_status=413 and overflow error codes
+        self.assertTrue(bridge_module.is_payload_or_context_overflow_error('', http_status=413))
+        for code in (
+            'contextWindowExceeded',
+            'context_length_exceeded',
+            'payload_too_large',
+            'request_too_large',
+            'request_entity_too_large',
+        ):
+            self.assertTrue(bridge_module.is_payload_or_context_overflow_error('', code), code)
+        for text in (
+            'unexpected status 413 Payload Too Large: Entry too big',
+            'HTTP 413 error from gateway',
+            'status=413',
+            'maximum context length exceeded',
+            'input is too long for this model',
+            'prompt is too long',
+            'request body too large',
+        ):
+            self.assertTrue(bridge_module.is_payload_or_context_overflow_error(text), text)
+        # Bare number 413 must NOT false-positive
+        for benign in (
+            'line 413 failed with assertion error',
+            'issue #413 is still open',
+            'processed 413 items',
+            '503 Service Unavailable',
+            'HTTP 429 rate limit exceeded',
+        ):
+            self.assertFalse(bridge_module.is_payload_or_context_overflow_error(benign), benign)
+
+        # Structured extraction preserves httpStatusCode inside codexErrorInfo
+        nested_err = {
+            'message': 'unexpected status 413 Payload Too Large: Entry too big',
+            'codexErrorInfo': {'httpConnectionFailed': {'httpStatusCode': 413}},
+        }
+        msg, code, status = bridge_module._extract_codex_error_details(nested_err)
+        self.assertEqual(msg, 'unexpected status 413 Payload Too Large: Entry too big')
+        self.assertEqual(code, 'httpConnectionFailed')
+        self.assertEqual(status, 413)
+        self.assertEqual(bridge_module._extract_codex_error_message(nested_err), (msg, code))
+
+        # Transient classification: 413 / contextWindowExceeded / 400 / 422 are non-transient
+        self.assertFalse(bridge_module._is_transient_codex_turn_error(
+            'unexpected status 413 Payload Too Large: Entry too big', 'httpConnectionFailed', http_status=413,
+        ))
+        self.assertFalse(bridge_module._is_transient_codex_turn_error(
+            'upstream gateway rejected request', 'httpConnectionFailed', http_status=413,
+        ))
+        self.assertFalse(bridge_module._is_transient_codex_turn_error(
+            'context limit reached', 'contextWindowExceeded',
+        ))
+        self.assertFalse(bridge_module._is_transient_codex_turn_error(
+            'bad request', 'httpConnectionFailed', http_status=400,
+        ))
+        self.assertFalse(bridge_module._is_transient_codex_turn_error(
+            'HTTP 422 Unprocessable Entity', 'httpConnectionFailed',
+        ))
+        # 429 / 408 / 502 / 503 / network error remain transient
+        self.assertTrue(bridge_module._is_transient_codex_turn_error(
+            'HTTP 429 Too Many Requests', 'httpConnectionFailed', http_status=429,
+        ))
+        self.assertTrue(bridge_module._is_transient_codex_turn_error(
+            'HTTP 408 Request Timeout', 'httpConnectionFailed', http_status=408,
+        ))
+        self.assertTrue(bridge_module._is_transient_codex_turn_error(
+            '502 Bad Gateway', 'httpConnectionFailed', http_status=502,
+        ))
+        self.assertTrue(bridge_module._is_transient_codex_turn_error(
+            '503 Service Unavailable', 'httpConnectionFailed', http_status=503,
+        ))
+        self.assertTrue(bridge_module._is_transient_codex_turn_error(
+            'connection reset by peer', 'networkError',
+        ))
+
+    def test_bridge_does_not_retry_413_but_retries_503(self):
+        turns_file = self.root / 'turns.json'
+        fake_err_codex = self.root / 'fake-codex-err'
+        fake_err_codex.write_text(
+            f'#!{sys.executable}\n'
+            'import json, sys\n'
+            f'turns_file = {str(turns_file)!r}\n'
+            'count = 0\n'
+            'def emit(m): print(json.dumps(m), flush=True)\n'
+            'for raw in sys.stdin:\n'
+            '    msg = json.loads(raw)\n'
+            '    m, rpc = msg.get("method"), msg.get("id")\n'
+            '    if m == "initialize": emit({"id": rpc, "result": {}})\n'
+            '    elif m == "thread/resume": emit({"id": rpc, "result": {"thread": {"id": msg["params"]["threadId"]}}})\n'
+            '    elif m == "turn/start":\n'
+            '        count += 1\n'
+            '        open(turns_file, "w").write(json.dumps({"count": count}))\n'
+            '        prompt = msg["params"]["input"][0]["text"]\n'
+            '        tid = msg["params"]["threadId"]\n'
+            '        emit({"id": rpc, "result": {"turn": {"id": f"turn-{count}"}}})\n'
+            '        if prompt == "fail-413":\n'
+            '            emit({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": f"turn-{count}", "status": "failed", "error": {"message": "unexpected status 413 Payload Too Large: Entry too big", "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 413}}}}}})\n'
+            '        elif prompt == "fail-503-once":\n'
+            '            if count == 1:\n'
+            '                emit({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": f"turn-{count}", "status": "failed", "error": {"message": "503 Service Unavailable", "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 503}}}}}})\n'
+            '            else:\n'
+            '                emit({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": f"turn-{count}", "status": "completed"}}})\n',
+            encoding='utf-8',
+        )
+        fake_err_codex.chmod(0o755)
+        with patch.object(bridge_module, 'resolve_codex_cli', return_value=str(fake_err_codex)):
+            b413 = self.new_bridge('fail-413')
+            b413.TRANSIENT_TURN_RETRY_DELAYS = (0.01, 0.01)
+            self.assert_finished(self.start(b413))
+            self.assertEqual(b413._turn_retry_count, 0)
+            self.assertEqual(json.loads(turns_file.read_text(encoding='utf-8'))['count'], 1)
+            self.assertEqual(b413.test_events[-1]['status'], 'failed')
+            self.assertIn('413', b413.test_events[-1]['error'])
+
+            b503 = self.new_bridge('fail-503-once')
+            b503.TRANSIENT_TURN_RETRY_DELAYS = (0.01, 0.01)
+            self.assert_finished(self.start(b503))
+            self.assertEqual(b503._turn_retry_count, 1)
+            self.assertEqual(json.loads(turns_file.read_text(encoding='utf-8'))['count'], 2)
+            self.assertEqual(b503.test_events[-1]['status'], 'completed')
+
 
 class ColdLedgerArchiveTests(unittest.TestCase):
     def setUp(self):

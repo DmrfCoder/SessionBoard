@@ -130,3 +130,28 @@ test('company pause shows recovery status and only retries the same channel', ()
   }, task.session_id);
   assert.equal(historical.find(n => n.className === 'team-checkpoint-actions').children.length, 0);
 });
+
+for (const pauseTitle of ['请求体或上下文超限 · 已暂停', '安全策略拦截 · 已暂停']) {
+  test(`company pause renders backend title and hint: ${pauseTitle}`, () => {
+    const hint = '请精简本步输入后，点击「重试继续」或发送新指令。';
+    const checkpoint = {kind: 'company_channel', checkpoint_id: 'custom', pause_title: ` ${pauseTitle} `,
+      resume_hint: ` ${hint} `, can_fallback_cli: true, reason: '详细原因'};
+    const task = {session_id: 'team-custom', team: {enabled: true, status: 'paused_checkpoint', checkpoint}};
+    const scope = vm.createContext({document: {createElement: tag => new Element(tag)}, tasks: [task]});
+    vm.runInContext(frontend.legacy('teams.js'), scope);
+    const event = {team_meta: {...checkpoint, kind: 'checkpoint', checkpoint_kind: 'company_channel'}};
+    const card = scope.renderTeamEventCard(event, task.session_id);
+    assert.equal(card.find(n => n.className === 'team-checkpoint-title').textContent, pauseTitle);
+    assert.ok(card.textContent.includes(hint));
+    assert.equal(scope.teamStateSummaryText(task), `${pauseTitle}。${hint}`);
+    const flow = scope.buildTeamFlowModel(task, [event]);
+    assert.equal(flow.headline, pauseTitle);
+    const node = flow.nodes.find(n => n.state === 'paused');
+    assert.equal(node.subtext, pauseTitle);
+    assert.ok(node.title.includes(hint));
+    assert.deepEqual(card.find(n => n.className === 'team-checkpoint-actions').children.map(n => n.textContent), ['重试继续']);
+    assert.doesNotMatch(card.textContent, /公司渠道暂不可用|切换 CLI|个人账号/);
+    assert.equal(scope.companyPauseTitle({pause_title: '   '}), '公司渠道暂不可用 · 已暂停等待恢复');
+    assert.equal(scope.companyPauseResumeHint({resume_hint: '   '}), '渠道恢复后可点击上方「重试继续」。');
+  });
+}
