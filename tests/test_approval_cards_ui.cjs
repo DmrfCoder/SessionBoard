@@ -1137,3 +1137,88 @@ test('multiple resolved session-approved commands collapse into a single process
   assert.equal(stream.querySelectorAll('.approval-card.is-terminal').length, 1);
   assert.ok(stream.querySelector('[data-ticket-id="apr_new_1"]'));
 });
+
+function businessTicket(overrides = {}) {
+  return {
+    id: 'apr_business', session_id: 'ad43f3d0-a986-4bb0-9434-881d708118cb',
+    kind: 'business_action', channel: 'business_api', state: 'pending',
+    title: '<b>执行发布</b>', summary: '请核对本次业务动作',
+    metadata: {action_code: 'publish-42', revision: 0, draft_id: 'draft-17', payload_sha256: 'a'.repeat(64), extra: 'must not send'},
+    options: [{id: 'approve', label: '确认执行'}, {id: 'reject', label: '暂不执行'}, {id: 'allow_once', label: '宿主放行'}],
+    actions: ['approve', 'reject', 'allow_once', 'deny_with_message'],
+    ...overrides,
+  };
+}
+
+test('business cards render bound metadata and custom options, isolated from host decisions', async () => {
+  const {approvalsMod, i18nMod} = await loadModules();
+  const {doc, stream} = makeFakeDoc();
+  const decisions = [];
+  const renderer = approvalsMod.createApprovalCardsRenderer({doc, i18n: i18nMod.createI18n(), onDecide: (...args) => decisions.push(args)});
+  const ticket = businessTicket();
+  renderer.render(stream, [ticket]);
+  const card = stream.querySelector('.approval-card.is-business');
+  assert.equal(card.dataset.ticketKind, 'business_action');
+  assert.equal(card.querySelector('.approval-status-pill').textContent, '待授权');
+  assert.equal(card.querySelector('.approval-title').textContent, ticket.title);
+  assert.equal(card.querySelector('.approval-summary').textContent, ticket.summary);
+  assert.deepEqual(card.querySelectorAll('.approval-business-binding-value').map(el => el.textContent), ['publish-42', '0', 'draft-17', 'aaaaaaaaaaaa…aaaaaaaaaaaa']);
+  assert.equal(card.querySelectorAll('.approval-business-binding-value')[3].title, ticket.metadata.payload_sha256);
+  assert.deepEqual(card.querySelectorAll('.approval-btn').map(el => el.textContent), ['确认执行', '暂不执行']);
+  assert.equal(card.querySelector('.approval-deny-form'), null);
+  card.querySelector('[data-decision="reject"]').dispatchEvent({type: 'click'});
+  assert.deepEqual(decisions, [[ticket, 'reject', null]]);
+  assert.equal(approvalsMod.hasTicketDetail(ticket), true);
+  assert.equal(approvalsMod.isRemoteCappedPending({...ticket, actions: ['reject']}), false);
+  assert.deepEqual(approvalsMod.resolveBusinessOptions({...ticket, actions: ['reject']}), [{id: 'reject', label: '暂不执行'}]);
+  assert.deepEqual(approvalsMod.resolveBusinessOptions({...ticket, actions: undefined}), []);
+  assert.deepEqual(approvalsMod.resolveBusinessOptions({...ticket, options: ['approve', {id: 'reject'}]}), [{id: 'reject', label: '暂不执行'}]);
+  renderer.render(stream, [{...ticket, kind: 'command', channel: 'host', detail: {command: 'echo ok'}}]);
+  assert.deepEqual(stream.querySelectorAll('.approval-btn').map(el => el.dataset.decision), ['allow_once', 'deny_with_message']);
+  renderer.render(stream, [{...ticket, kind: 'other'}]);
+  assert.ok(stream.querySelector('.is-business'), 'business channel alone must classify business cards');
+});
+
+test('business button sends session and only binding tuple; undelivered response is not a host warning', async () => {
+  const {approvalsMod, i18nMod} = await loadModules();
+  for (const decision of ['approve', 'reject']) {
+    const {doc, stream} = makeFakeDoc();
+    const ticket = businessTicket();
+    const requests = [];
+    const ctrl = approvalsMod.createApprovals({document: doc, i18n: i18nMod.createI18n(), net: {
+      async request(url, init) {
+        requests.push({url, init});
+        if (init.method === 'POST') return makeResponse(200, {ok: true, delivered: false});
+        if (url.startsWith('/api/approvals?')) return makeResponse(200, {approvals: [ticket]});
+        throw new Error(`unexpected request ${url}`);
+      },
+    }});
+    await ctrl.selectSession(ticket.session_id);
+    assert.equal(ctrl.hasPendingTickets(ticket.session_id), false, 'business authorization must not block composer');
+    stream.querySelector(`[data-decision="${decision}"]`).dispatchEvent({type: 'click'});
+    await new Promise(resolve => setImmediate(resolve));
+    const post = requests.find(req => req.init.method === 'POST');
+    assert.equal(post.url, '/api/approvals/apr_business/decide');
+    assert.deepEqual(JSON.parse(post.init.body), {decision, session_id: ticket.session_id, metadata: {
+      draft_id: 'draft-17', action_code: 'publish-42', revision: 0, payload_sha256: 'a'.repeat(64),
+    }});
+    assert.equal(requests.length, 2, 'business ticket needs no detail fetch');
+    assert.doesNotMatch(stream.textContent, /未能送达宿主|未送达宿主/);
+    assert.equal(ctrl.getSessionTickets(ticket.session_id)[0].state, decision === 'reject' ? 'denied' : 'approved');
+    ctrl.dispose();
+  }
+});
+
+test('terminal business cards show outcomes, bound action and decision identity without host delivery errors', async () => {
+  const {approvalsMod, i18nMod} = await loadModules();
+  const {doc, stream} = makeFakeDoc();
+  const renderer = approvalsMod.createApprovalCardsRenderer({doc, i18n: i18nMod.createI18n()});
+  for (const [state, decision, text] of [['approved', 'approve', '已授权执行'], ['denied', 'reject', '暂不执行']]) {
+    renderer.render(stream, [businessTicket({state, decision, delivery: 'failed:host_offline', decided_by: {via: 'remote', device_id: 'device-42', at: 1700000100}})]);
+    const card = stream.querySelector('.approval-card.is-terminal');
+    assert.equal(card.querySelector('.approval-status-pill').textContent, text);
+    assert.match(card.querySelector('.approval-resolution-line').textContent, /远程设备.*device-42.*\d{2}:\d{2}:\d{2}/);
+    assert.match(card.querySelector('.approval-business-binding').textContent, /publish-42.*版本0.*draft-17/);
+    assert.doesNotMatch(stream.textContent, /条命令|未送达宿主|未能送达宿主/);
+  }
+});

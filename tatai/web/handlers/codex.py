@@ -25,6 +25,8 @@ from tatai.core.dispatch import dispatch_ready_cli_followups, wake_worktree_wait
 from tatai.core.followup_state import _clear_settled_followup, pending_cli_followups
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
+from tatai.core import hook_protocol
+from tatai.core.permissions import _scheduled_launch
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.runner_identity import validate_hook_runner_claims
 from tatai.core.prompts import with_reply_style, with_visual_guidance, append_referenced_sessions_prompt, clean_automatic_title, image_prompt
@@ -76,6 +78,8 @@ class CodexHandlers:
     def launch_thread(self, payload, *, launch=None):
         from tatai.web.routes import _notify_board_changed, _with_session_summary
 
+        from tatai.web.handlers.followups import classify_handler_input, record_verified_input
+        classification = classify_handler_input(self, payload, scheduled=_scheduled_launch.get())
         respond = launch.respond if launch else self.send_json
         readonly_request = bool(launch and payload.get('worktree_mode') == 'readonly_main')
         folder_root = None
@@ -246,6 +250,15 @@ class CodexHandlers:
                 question = worktree_deploy_prompt(question, launch.record, board=self.server)
             if readonly and question:
                 question = main_readonly_prompt(question)
+            if prompt:
+                hook_protocol.register_dispatch_intent(
+                    self.server, session_id=session_id, request_id=payload.get('client_request_id'),
+                    raw_text=prompt, delivered_prompt=question, provider='codex',
+                    input_kind=classification.input_kind, source=classification.source,
+                    has_images=bool(paths), preserve_classification=True,
+                )
+                record_verified_input(self.server, classification, session_id, prompt,
+                                      dedupe_key=f'thread:{session_id}')
             session_row = {
                 'session_id': session_id,
                 'title': prompt[:120] or ('查看图片' if paths else '未命名任务'),

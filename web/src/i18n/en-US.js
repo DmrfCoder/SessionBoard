@@ -1,4 +1,14 @@
 export const EN_US = {
+  approvals: {
+    businessPendingBadge: 'Awaiting authorization',
+    businessActionCode: 'Action code',
+    businessRevision: 'Revision',
+    businessDraftId: 'Draft ID',
+    businessPayloadSha256: 'Payload fingerprint',
+    kinds: {business_action: 'Business authorization'},
+    actions: {approve: 'Confirm execution', reject: 'Do not execute yet'},
+    outcomes: {business_approved: 'Execution authorized', business_rejected: 'Not authorized'},
+  },
   common: {
     copied: 'Copied',
     copyFailed: 'Copy failed',

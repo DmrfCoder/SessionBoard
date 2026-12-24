@@ -297,7 +297,7 @@ class ShareHandlers:
         from tatai.core import teams
         native_sid = teams.resolve_single_model_target(sid) or sid
         approvals = board_approvals(self.server)
-        pending_count = sum(1 for t in approvals.pending() if t.get('session_id') == native_sid)
+        pending_count = sum(1 for t in approvals.pending_host() if t.get('session_id') == native_sid)
         pending_outbox = list_unlanded_by_session().get(native_sid)
         custom_titles = load_custom_titles(self.server)
         agy_mode = get_antigravity_transport_mode()

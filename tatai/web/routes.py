@@ -124,6 +124,10 @@ INTERRUPT_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]
 CONFIRMATION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation$')
 CONFIRMATION_RESOLVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation/resolve$')
 SESSION_PERMISSION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/permission$')
+HUMAN_INPUTS_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/human-inputs$')
+NODE_APPROVALS_RE = re.compile(r'^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/approvals$')
+NODE_APPROVAL_DETAIL_RE = re.compile(r'^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/approvals/(apr_[0-9a-f]{32})$')
+NODE_HUMAN_INPUTS_RE = re.compile(r'^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/sessions/([0-9a-f-]{36})/human-inputs$')
 APPROVAL_TICKET_PATH_RE = re.compile('^/api/approvals/([A-Za-z0-9_-]{4,128})$')
 APPROVAL_DECIDE_PATH_RE = re.compile('^/api/approvals/([A-Za-z0-9_-]{4,128})/decide$')
 FILE_PREVIEW_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/file$')
@@ -652,10 +656,14 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     hidden_team_workers = teams.all_hidden_worker_session_ids()
     perms = board_permissions(server)
     pending_counts = {}
+    host_pending_counts = {}
     for ticket in board_approvals(server).pending():
         tsid = ticket.get('session_id')
         if tsid:
             pending_counts[tsid] = pending_counts.get(tsid, 0) + 1
+            from tatai.core.approvals.model import is_business_ticket
+            if not is_business_ticket(ticket):
+                host_pending_counts[tsid] = host_pending_counts.get(tsid, 0) + 1
     team_flags = teams.runtime_flags()
     team_ids, history_ids, single_targets = team_flags
     continuations_map = cli_continuations.all_continuations()
@@ -879,7 +887,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                 )
                 lookup_sids = list(dict.fromkeys([active_run_sid, *run_sids]))
                 task['pending_approvals'] = sum(pending_counts.get(sid, 0) for sid in lookup_sids)
-                task['needs_approval'] = bool(task['pending_approvals']) or any(
+                task['needs_approval'] = any(host_pending_counts.get(sid, 0) for sid in lookup_sids) or any(
                     followups.get(sid, {}).get('status') == 'needs_approval' for sid in lookup_sids
                 )
                 for sid in lookup_sids:
@@ -963,7 +971,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             if not isinstance(state, dict):
                 state = None
             task['needs_approval'] = bool(state and state.get('status') == 'needs_approval')
-        if pcount > 0:
+        if host_pending_counts.get(native_sid, 0) > 0:
             task['needs_approval'] = True
         team_info = tpub = None
         if sid in team_ids or sid in history_ids:
@@ -1038,6 +1046,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                     total_wpcount = sum(pending_counts.get(worker_sid, 0) for worker_sid in external_worker_sids)
                     if total_wpcount > 0:
                         task['pending_approvals'] = pcount + total_wpcount
+                    if any(host_pending_counts.get(worker_sid, 0) for worker_sid in external_worker_sids):
                         task['needs_approval'] = True
         idle_team_projection = team_summaries is not None and tpub and tpub.get('status') != 'running'
         task['supports_mid_turn_followup'] = not idle_team_projection and session_supports_mid_turn_followup(
@@ -2802,6 +2811,30 @@ def put_session_permission(self, path, match):
     self.handle_put_session_permission(teams.resolve_single_model_target(sid) or sid)
 
 
+def post_approvals(self, path, match):
+    self.handle_post_approvals()
+
+
+def get_human_inputs(self, path, match):
+    self.handle_get_session_human_inputs(match.group(1))
+
+
+def get_node_approvals(self, path, match):
+    self.handle_node_approvals_list(match.group(1))
+
+
+def get_node_approval_detail(self, path, match):
+    self.handle_node_approval_detail(match.group(1), match.group(2))
+
+
+def post_node_approvals(self, path, match):
+    self.handle_node_approval_create(match.group(1))
+
+
+def get_node_human_inputs(self, path, match):
+    self.handle_node_human_inputs(match.group(1), match.group(2))
+
+
 def get_approvals(self, path, match):
     self.handle_get_approvals()
 
@@ -3170,6 +3203,10 @@ GET_ROUTES = [
     (lambda path: path == '/api/hosts', get_hosts),
     (lambda path: path == '/api/permissions', get_permissions),
     (lambda path: path == '/api/approvals', get_approvals),
+    (lambda path: HUMAN_INPUTS_PATH_RE.fullmatch(path), get_human_inputs),
+    (lambda path: NODE_APPROVALS_RE.fullmatch(path), get_node_approvals),
+    (lambda path: NODE_APPROVAL_DETAIL_RE.fullmatch(path), get_node_approval_detail),
+    (lambda path: NODE_HUMAN_INPUTS_RE.fullmatch(path), get_node_human_inputs),
     (lambda path: APPROVAL_TICKET_PATH_RE.fullmatch(path), get_approval_detail),
     (lambda path: path == '/api/sessions', get_sessions),
     (lambda path: path == '/api/sessions/search', get_session_search),
@@ -3254,6 +3291,8 @@ POST_ROUTES = [
     (lambda path: FOLLOWUP_PATH_RE.fullmatch(path), post_followup),
     (lambda path: INTERRUPT_PATH_RE.fullmatch(path), post_interrupt),
     (lambda path: CONFIRMATION_RESOLVE_PATH_RE.fullmatch(path), post_confirmation_resolve),
+    (lambda path: path == '/api/approvals', post_approvals),
+    (lambda path: NODE_APPROVALS_RE.fullmatch(path), post_node_approvals),
     (lambda path: APPROVAL_DECIDE_PATH_RE.fullmatch(path), post_approval_decide),
     (lambda path: APPROVAL_PATH_RE.fullmatch(path), post_approval),
     (lambda path: QUESTIONS_PATH_RE.fullmatch(path), post_questions),

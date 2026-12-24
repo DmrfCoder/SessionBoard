@@ -32,6 +32,7 @@ from tatai.core.dispatch import (
 from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
 from tatai.core.ids import UUID_TEXT
 from tatai.core.observed import persist_observed
+from tatai.core.permissions import _scheduled_launch
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.runner_identity import validate_hook_runner_claims
 from tatai.core.prompts import (
@@ -249,7 +250,12 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id, *, authoritative=Fal
         prev_auth = bool(info.get('bound_authoritative')) if isinstance(info, dict) else False
         had_session = bool(prev_sid and prev_sid in board.sessions)
         topic_patch = dict(info.get('topic_meta') or {}) if isinstance(info, dict) else {}
+        classification = info.get('human_input_classification') if isinstance(info, dict) else None
+        initial_prompt = info.get('prompt') if isinstance(info, dict) else None
+    from tatai.web.handlers.followups import record_verified_input
     sid = _bind_app_launch(board, launch_id, conv_id, authoritative=authoritative)
+    if sid and classification is not None:
+        record_verified_input(board, classification, sid, initial_prompt, dedupe_key=f'thread:{sid}')
     if sid and (sid != prev_sid or not had_session or (authoritative and not prev_auth)):
         if topic_patch:
             try:
@@ -823,6 +829,8 @@ class AntigravityHandlers:
         """Start a brand-new Antigravity session via App Sidecar (`agentapi`) or Turbo CLI (`agy -p`)."""
         from tatai.web.routes import _notify_board_changed, _with_session_summary
 
+        from tatai.web.handlers.followups import classify_handler_input, record_verified_input
+        classification = classify_handler_input(self, payload, scheduled=_scheduled_launch.get())
         respond = launch.respond if launch else self.send_json
         prompt = payload.get('prompt')
         try:
@@ -884,6 +892,8 @@ class AntigravityHandlers:
         launch_req_id = 'launch_' + launch_id.replace('-', '')
 
         def respond_created(sid):
+            if sid:
+                record_verified_input(self.server, classification, sid, prompt, dedupe_key=f'thread:{sid}')
             body = {
                 'threadId': sid, 'hostId': 'antigravity', 'pending': sid is None, 'launchId': launch_id,
             }
@@ -934,6 +944,7 @@ class AntigravityHandlers:
                         'title': title,
                         'prompt': prompt,
                         'launch_req_id': launch_req_id,
+                        'human_input_classification': classification,
                         'transport': 'app_sidecar',
                         'excluded_conv_ids': excluded_conv_ids,
                         **({'project_id': project_id} if deployment or readonly else {}),
@@ -945,7 +956,7 @@ class AntigravityHandlers:
                     antigravity_launches(self.server)[launch_id] = launch_entry
                 hook_protocol.register_dispatch_intent(
                     self.server, request_id=launch_req_id, raw_text=prompt, delivered_prompt=envelope,
-                    input_kind='human', source='board', provider='antigravity', has_images=bool(paths),
+                    input_kind=classification.input_kind, source=classification.source, provider='antigravity', has_images=bool(paths),
                     quote_present=bool(resolved_refs),
                     preserve_classification=True,
                 )
@@ -1115,6 +1126,8 @@ class AntigravityHandlers:
                         'bridge': active_runner,
                     }
                     persist_observed(self.server)
+                record_verified_input(self.server, classification, sid, prompt,
+                                      dedupe_key=f'thread:{sid}', turn_id=turn_id)
                 if topic_patch:
                     try:
                         set_session_topic(self.server, sid, topic_patch, require_existing=False)
@@ -1183,7 +1196,7 @@ class AntigravityHandlers:
                 }
             hook_protocol.register_dispatch_intent(
                 self.server, request_id=launch_req_id, raw_text=prompt, delivered_prompt=full_prompt,
-                input_kind='human', source='board', provider='antigravity', has_images=bool(paths),
+                input_kind=classification.input_kind, source=classification.source, provider='antigravity', has_images=bool(paths),
                 quote_present=bool(resolved_refs),
                 preserve_classification=True,
             )

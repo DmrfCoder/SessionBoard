@@ -24,7 +24,7 @@ import followup_outbox
 import session_hosts
 
 from tatai import paths
-from tatai.core import goal_ledger, hook_bridge, teams, worktree_integrator
+from tatai.core import goal_ledger, hook_bridge, human_inputs, teams, worktree_integrator
 from tatai.core.dispatch import (
     _automatic_followup, dispatch_antigravity_sidecar_followup, dispatch_ready_cli_followups,
     launch_cli_followup_spec,
@@ -43,7 +43,7 @@ from tatai.core.followup_state import (
 from tatai.core.mid_turn import session_followup_wait_reason, session_supports_mid_turn_followup
 from tatai.core.observed import persist_observed
 from tatai.core.outbox import build_session_outbox
-from tatai.core.permissions import board_approvals
+from tatai.core.permissions import _scheduled_launch, board_approvals
 from tatai.core.prompts import (
     append_referenced_sessions_prompt, editable_prompt, extract_referenced_sessions, image_prompt,
     public_referenced_sessions, quoted_followup, with_reply_language, with_reply_style, with_visual_guidance,
@@ -170,6 +170,40 @@ def _record_board_goal(sid, text, request_id, messages, cwd):
     )
 
 
+def classify_handler_input(handler, payload, *, workflow=None, scheduled=False, team_internal=False):
+    principal = None
+    current = getattr(handler, 'current_principal', None)
+    if hasattr(handler, 'headers') and callable(current):
+        principal = current()
+    return human_inputs.classify_http_input(
+        principal=principal, payload=payload, workflow=workflow, scheduled=scheduled,
+        team_internal=team_internal,
+    )
+
+
+def record_verified_input(board, classification, session_id, text, *, dedupe_key=None, turn_id=None):
+    if classification.provenance_verified is not True or not isinstance(text, str) or not text.strip():
+        return
+    ledger = human_inputs.board_human_inputs(board)
+    if ledger is not None:
+        ledger.record(session_id=session_id, source=classification.source,
+                      principal=classification.principal, text=text, turn_id=turn_id, dedupe_key=dedupe_key)
+
+
+def classified_dispatch_fields(handler, classification, payload, workflow=None):
+    # Bare mixin fixtures predate HTTP authentication. Preserve their dispatch contract,
+    # but never give those fixtures trusted ledger provenance.
+    explicit = workflow or any(payload.get(k) for k in (
+        'input_origin', 'input_kind', 'system_trigger', 'system_trigger_kind',
+        'internal_team_step', 'internal_worktree_task'))
+    if not hasattr(handler, 'headers') and not explicit:
+        return {}
+    fields = {'input_kind': classification.input_kind, 'intent_source': classification.source}
+    if payload.get('input_origin'):
+        fields['input_origin'] = payload['input_origin']
+    return fields
+
+
 def _workflow_dispatch_fields(workflow):
     if not workflow:
         return {}
@@ -255,7 +289,7 @@ def _queued_send_state(board, sid, task, state, team_state, *, team_active):
     approvals = board_approvals(board)
     for check_sid, (check_task, check_state) in sessions.items():
         wait_reason = session_followup_wait_reason(board, check_sid, check_task, check_state)
-        if (wait_reason == 'approval' or approvals.pending(check_sid)
+        if (wait_reason == 'approval' or approvals.pending_host(check_sid)
                 or (pending_board_request(check_sid) or {}).get('phase') == 'awaiting'):
             return 'blocked', '当前对话正在等待批准或确认，请先处理后再发送排队消息'
         if wait_reason == 'question':
@@ -310,6 +344,17 @@ def _normalize_question_answers_payload(payload):
 
 
 class FollowupHandlers:
+    def _classify_followup_origin(self, session_id, *, payload, workflow=None, team_internal=False):
+        with self.server.lock:
+            task = self.server.sessions.get(session_id) or {}
+            worker = bool(task.get('is_team_worker') or task.get('team_root_session_id'))
+        return classify_handler_input(self, payload, workflow=workflow, scheduled=_scheduled_launch.get(),
+                                      team_internal=team_internal or worker)
+
+    def _record_verified_human_input(self, classification, session_id, text, *, request_id=None, turn_id=None):
+        record_verified_input(self.server, classification, session_id, text,
+                              dedupe_key=f'http:{request_id}' if request_id else None, turn_id=turn_id)
+
     """Follow-ups typed on the board for any host: sending, queueing and cancelling CLI turns, interrupting, answering questions and approvals, and the confirmation gate."""
 
     def _guest_followup_context(self, session_id):
@@ -1234,13 +1279,15 @@ class FollowupHandlers:
             return
         if messages is None:
             messages = read_transcript(self.server, session_id)['messages']
+        classification = self._classify_followup_origin(session_id, payload=payload, workflow=workflow)
+        origin_fields = classified_dispatch_fields(self, classification, payload, workflow)
         record_goal = _should_record_board_goal(
-            self.server, session_id, request_id, workflow, payload, request_sid=request_session_id,
+            self.server, session_id, request_id, workflow, dict(payload, **origin_fields), request_sid=request_session_id,
         )
         baseline_count = len(messages)
         baseline_matches = followup_outbox.count_matches(messages, prompt, image_ids, request_id)
         workflow_policy = {'workflow_read_only': True} if workflow and workflow['read_only'] else {}
-        workflow_dispatch = _workflow_dispatch_fields(workflow)
+        workflow_dispatch = {**_workflow_dispatch_fields(workflow), **origin_fields}
         launch_now = False
         direct_app = direct_bridge_available() if use_app_sidecar else False
         sidecar = antigravity_sidecar(self.server) if (use_app_sidecar and not direct_app) else None
@@ -1565,6 +1612,7 @@ class FollowupHandlers:
                 workflow=workflow,
                 now=now,
             )
+        self._record_verified_human_input(classification, session_id, intent_text, request_id=request_id)
         if launch_now:
             if use_app_sidecar:
                 if record:
@@ -1708,6 +1756,8 @@ class FollowupHandlers:
                 effective_prompt, references = self._with_followup_references(
                     payload, session_id, prompt, effective_prompt,
                 )
+                classification = self._classify_followup_origin(session_id, payload=payload)
+                origin_fields = classified_dispatch_fields(self, classification, payload)
                 with self.server.lock:
                     task = self.server.sessions.get(session_id)
                     if task is None:
@@ -1738,6 +1788,10 @@ class FollowupHandlers:
                                 user_meta = {'referenced_sessions': references} if references else {}
                                 if guest_ctx:
                                     user_meta['guest_tool_policy'] = guest_ctx['tool_policy']
+                                register_followup_intent(self.server, session_id, {
+                                    'provider': 'team', 'request_id': request_id, 'intent_text': intent_text,
+                                    **origin_fields,
+                                }, effective_prompt)
                                 request_id = team_orchestrator.start_team_turn(
                                     self.server, session_id,
                                     prompt=effective_prompt, display_text=intent_text,
@@ -1757,6 +1811,7 @@ class FollowupHandlers:
                             spec = {
                                 'provider': 'team',
                                 'team_turn': True,
+                                **origin_fields,
                                 'request_id': request_id,
                                 'prompt': effective_prompt,
                                 'clean_prompt': prompt,
@@ -1778,6 +1833,8 @@ class FollowupHandlers:
                             enqueue_cli_followup(self.server, session_id, spec)
                             self.server.record_followup_request(session_id, request_id)
                             self.server.bump_event_seq()
+                if not duplicate:
+                    self._record_verified_human_input(classification, session_id, intent_text, request_id=request_id)
                 public_followup, outbox_items, _ = self._session_followup_payload(session_id)
                 self.send_json(202, {
                     'ok': True,
@@ -1993,8 +2050,10 @@ class FollowupHandlers:
             messages = read_transcript(self.server, session_id)['messages']
             if provider == 'trae':
                 messages = [present_trae_reference_message(msg) for msg in messages]
+        classification = self._classify_followup_origin(session_id, payload=payload, workflow=workflow)
+        origin_fields = classified_dispatch_fields(self, classification, payload, workflow)
         record_goal = _should_record_board_goal(
-            self.server, session_id, request_id, workflow, payload, request_sid=request_session_id,
+            self.server, session_id, request_id, workflow, dict(payload, **origin_fields), request_sid=request_session_id,
         )
         baseline_count = len(messages)
         baseline_matches = followup_outbox.count_matches(messages, prompt, image_ids, request_id)
@@ -2064,10 +2123,12 @@ class FollowupHandlers:
                     workflow=workflow,
                     now=now,
                 )
+            self._record_verified_human_input(classification, session_id, intent_text, request_id=request_id)
             register_followup_intent(self.server, session_id, {
                 'provider': 'trae', 'request_id': request_id, 'clean_prompt': intent_text,
                 'image_paths': image_paths, 'quote': quote,
                 **_workflow_dispatch_fields(workflow),
+                **origin_fields,
             }, request_prompt)
             bridge.start()
             public_followup, outbox_items, _ = self._session_followup_payload(session_id, messages=messages)
@@ -2223,6 +2284,7 @@ class FollowupHandlers:
                 'created_at': now,
                 **guest_extra,
                 **_workflow_dispatch_fields(workflow),
+                **origin_fields,
             }
             if record_goal:
                 _record_board_goal(session_id, intent_text, request_id, messages, task.get('cwd'))
@@ -2295,6 +2357,7 @@ class FollowupHandlers:
                 workflow=workflow,
                 now=now,
             )
+        self._record_verified_human_input(classification, session_id, intent_text, request_id=request_id)
         if launch_now:
             try:
                 launch_cli_followup_spec(self.server, session_id, spec)

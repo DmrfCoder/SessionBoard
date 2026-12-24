@@ -43,6 +43,8 @@ INVALID = 'invalid_decision'
 NOT_OFFERED = 'not_offered'
 FORBIDDEN = 'forbidden'
 MESSAGE_REQUIRED = 'message_required'
+SESSION_MISMATCH = 'session_mismatch'
+BINDING_MISMATCH = 'binding_mismatch'
 
 CAUSE_USER = 'user'
 CAUSE_EXPIRED = 'expired'
@@ -150,6 +152,8 @@ class ApprovalStore:
         denied or expires; never when it is cancelled or superseded (the host is
         gone or already withdrew the request).
         """
+        if model.is_business_ticket({'kind': kind, 'channel': channel}):
+            raise ValueError('business tickets must use open_business')
         if not session_id:
             raise ValueError('session_id')
         options = model.clean_options(options)
@@ -173,11 +177,37 @@ class ApprovalStore:
         self._emit([event])
         return snapshot
 
+    def open_business(self, *, session_id, title, summary='', options=None, metadata=None,
+                      expires_sec=model.DEFAULT_BUSINESS_EXPIRES_SEC, turn_id=None, endpoint='unknown'):
+        """Create a persistent business action, without a host callback or session rules."""
+        if not isinstance(session_id, str) or not model.clean_line(session_id, model.LIMITS['id']).strip():
+            raise ValueError('session_id')
+        title = model.clean_line(title, model.LIMITS['title']).strip()
+        if not title:
+            raise ValueError('title')
+        if (isinstance(expires_sec, bool) or not isinstance(expires_sec, (int, float)) or
+                not model.MIN_BUSINESS_EXPIRES_SEC <= expires_sec <= model.MAX_BUSINESS_EXPIRES_SEC):
+            raise ValueError('expires_sec')
+        now = self.clock()
+        ticket = model.Ticket(
+            session_id=session_id, turn_id=turn_id, endpoint=endpoint,
+            channel=model.CHANNEL_BUSINESS, kind=model.KIND_BUSINESS, title=title, summary=summary,
+            options=options, metadata=metadata, resumable=True, created_at=now, expires_at=now + expires_sec,
+        )
+        with self._lock:
+            self._tickets[ticket.id] = ticket
+            event = self._event(EVENT_CREATED, ticket)
+            snapshot = ticket.to_dict()
+            self._changed.notify_all()
+        self._persist()
+        self._emit([event])
+        return snapshot
+
     def reattach(self, ticket_id, on_decide):
         """Give a pending ticket (e.g. one recovered as resumable) a new answer callback."""
         with self._lock:
             ticket = self._tickets.get(ticket_id)
-            if ticket is None or not ticket.pending:
+            if ticket is None or not ticket.pending or ticket.is_business:
                 return False
             self._callbacks[ticket_id] = on_decide
             return True
@@ -204,6 +234,9 @@ class ApprovalStore:
     def pending(self, session_id=None):
         return self.list(session_id=session_id, state=model.PENDING)
 
+    def pending_host(self, session_id=None):
+        return [t for t in self.pending(session_id) if not model.is_business_ticket(t)]
+
     def pending_count(self, session_id=None):
         return len(self.pending(session_id=session_id))
 
@@ -216,13 +249,19 @@ class ApprovalStore:
             return self._allowed(ticket, decided_by)
 
     def _allowed(self, ticket, decided_by):
+        options = model.option_ids(ticket.options)
+        if ticket.is_business:
+            via = (decided_by or {}).get('via') or model.VIA_LOCAL
+            if via not in (model.VIA_LOCAL, model.VIA_REMOTE, model.VIA_SYSTEM):
+                return []
         if self.policy is None:
-            return list(ticket.options)
+            return options
         try:
             allowed = self.policy(ticket.to_dict(), decided_by or {})
         except Exception:
-            allowed = [d for d in ticket.options if d in model.DENY_DECISIONS]
-        return [d for d in ticket.options if d in set(allowed or ())]
+            allowed = [] if ticket.is_business else [d for d in options if d in model.DENY_DECISIONS]
+        allowed = set(model.option_ids(allowed))
+        return [d for d in options if d in allowed]
 
     def wait(self, ticket_id, timeout=None):
         """Block until the ticket leaves `pending` (or `timeout`); returns its snapshot."""
@@ -242,6 +281,8 @@ class ApprovalStore:
         """Whether `request` (ticket-shaped dict: session_id, endpoint, kind, tool, detail) may be
         approved without a ticket. Returns {'cause': 'session_rule', 'rule': ...},
         {'cause': 'auto_edit'} or None (open a ticket)."""
+        if model.is_business_ticket(request):
+            return None
         if not isinstance(request, dict) or not request.get('session_id'):
             return None
         rule = self.rules.match(request['session_id'], request)
@@ -252,7 +293,8 @@ class ApprovalStore:
         return None
 
     # -- decisions ------------------------------------------------------
-    def decide(self, ticket_id, decision, *, decided_by=None, message=None):
+    def decide(self, ticket_id, decision, *, decided_by=None, message=None,
+               expected_session_id=None, expected_metadata=None):
         """Apply a user's decision. Exactly one of several concurrent calls wins (`decided`);
         the others get `already_decided` (or `expired` / `closed`) and the winner's snapshot."""
         now = self.clock()
@@ -261,13 +303,20 @@ class ApprovalStore:
             ticket = self._tickets.get(ticket_id)
             if ticket is None:
                 return DecideResult(False, NOT_FOUND)
+            if expected_session_id is not None and expected_session_id != ticket.session_id:
+                return DecideResult(False, SESSION_MISMATCH, ticket.to_dict())
+            if ticket.is_business:
+                try:
+                    model.validate_business_binding(ticket.metadata, expected_metadata=expected_metadata)
+                except ValueError:
+                    return DecideResult(False, BINDING_MISMATCH, ticket.to_dict())
             if not ticket.pending:
                 return DecideResult(False, _final_code(ticket.state), ticket.to_dict())
             if ticket.expires_at is not None and now >= ticket.expires_at:
                 expired = self._expire_locked(ticket, now)
-            elif decision not in model.DECISIONS:
+            elif decision not in (model.BUSINESS_DECISIONS if ticket.is_business else model.DECISIONS):
                 return DecideResult(False, INVALID, ticket.to_dict())
-            elif decision not in ticket.options:
+            elif decision not in model.option_ids(ticket.options):
                 return DecideResult(False, NOT_OFFERED, ticket.to_dict())
             elif decision not in self._allowed(ticket, decided_by):
                 return DecideResult(False, FORBIDDEN, ticket.to_dict())
@@ -275,12 +324,13 @@ class ApprovalStore:
                 text = model.clean_text(message, model.LIMITS['message']).strip() if message else ''
                 if decision == model.DENY_WITH_MESSAGE and not text:
                     return DecideResult(False, MESSAGE_REQUIRED, ticket.to_dict())
-                ticket.state = model.APPROVED if decision in model.ALLOW_DECISIONS else model.DENIED
+                allow = model.BUSINESS_ALLOW_DECISIONS if ticket.is_business else model.ALLOW_DECISIONS
+                ticket.state = model.APPROVED if decision in allow else model.DENIED
                 ticket.decision = decision
                 ticket.message = text if decision == model.DENY_WITH_MESSAGE else ''
                 ticket.decided_by = model.clean_decided_by(decided_by, now)
                 ticket.updated_at = now
-                if decision == model.ALLOW_SESSION and ticket.remember:
+                if not ticket.is_business and decision == model.ALLOW_SESSION and ticket.remember:
                     self.rules.add(ticket.session_id, ticket.remember, endpoint=ticket.endpoint)
                 callback = self._callbacks.pop(ticket.id, None)
                 resolution = Resolution(
@@ -326,6 +376,8 @@ class ApprovalStore:
         ticket.state_reason = model.REASON_EXPIRED
         decision = model.DENY if model.DENY in ticket.options else (
             model.DENY_AND_STOP if model.DENY_AND_STOP in ticket.options else model.DENY)
+        if ticket.is_business:
+            decision = model.REJECT
         ticket.decision = decision
         ticket.message = model.REASON_EXPIRED
         ticket.decided_by = {'via': model.VIA_SYSTEM, 'device_id': None, 'at': now}
@@ -405,7 +457,7 @@ class ApprovalStore:
             raise ValueError('state')
         with self._lock:
             ids = [t.id for t in self._tickets.values()
-                   if t.pending and t.session_id == session_id and (turn_id is None or t.turn_id == turn_id)]
+                   if t.pending and not t.is_business and t.session_id == session_id and (turn_id is None or t.turn_id == turn_id)]
         return self._close(ids, state, reason)
 
     # -- restart recovery -----------------------------------------------
@@ -477,13 +529,14 @@ class ApprovalStore:
                 title=record.get('title'), summary=record.get('summary'), risk=record.get('risk'),
                 options=record.get('options') or (), resumable=record.get('resumable'),
                 created_at=float(record.get('created_at') or 0), ticket_id=model.clean_line(record['id'], 128),
-                expires_at=record.get('expires_at'),
+                expires_at=record.get('expires_at'), metadata=record.get('metadata'),
             )
         except (TypeError, ValueError):
             return None
         ticket.state = record.get('state') if record.get('state') in model.STATES else model.CANCELLED
         ticket.state_reason = model.clean_line(record.get('state_reason'), model.LIMITS['reason'])
-        ticket.decision = record.get('decision') if record.get('decision') in model.DECISIONS else None
+        decisions = model.BUSINESS_DECISIONS if ticket.is_business else model.DECISIONS
+        ticket.decision = record.get('decision') if record.get('decision') in decisions else None
         ticket.message = model.clean_text(record.get('message'), model.LIMITS['message'])
         ticket.decided_by = record.get('decided_by') if isinstance(record.get('decided_by'), dict) else None
         ticket.updated_at = float(record.get('updated_at') or ticket.created_at)

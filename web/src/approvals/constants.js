@@ -30,6 +30,24 @@ export const DECISION_ORDER = Object.freeze([
   'deny_and_stop',
 ]);
 
+export const BUSINESS_DECISION_ORDER = Object.freeze(['approve', 'reject']);
+export const BUSINESS_ALLOW_DECISIONS = new Set(['approve']);
+export const BUSINESS_DENY_DECISIONS = new Set(['reject']);
+
+export function isBusinessTicket(ticket) {
+  return ticket?.kind === 'business_action' || ticket?.channel === 'business_api';
+}
+
+export function resolveBusinessOptions(ticket) {
+  if (!isBusinessTicket(ticket) || !Array.isArray(ticket.options) || !Array.isArray(ticket.actions)) return [];
+  const defaults = {approve: '确认执行', reject: '暂不执行'};
+  return BUSINESS_DECISION_ORDER.flatMap(id => {
+    const option = ticket.options.find(opt => opt && typeof opt === 'object' && opt.id === id);
+    if (!option || !ticket.actions.includes(id)) return [];
+    return [{id, label: typeof option.label === 'string' && option.label.trim() ? option.label : defaults[id]}];
+  });
+}
+
 export const ALLOW_DECISIONS = new Set(['allow_once', 'allow_session']);
 export const DENY_DECISIONS = new Set(['deny', 'deny_with_message', 'deny_and_stop']);
 export const TERMINAL_STATES = new Set(['approved', 'denied', 'expired', 'superseded', 'cancelled']);
@@ -58,7 +76,7 @@ export function filterAllowedActions(actions) {
 
 // True when a pending ticket only offers deny-type decisions (typically constrained by remote_cap).
 export function isRemoteCappedPending(ticket) {
-  if (!ticket || ticket.state !== 'pending') return false;
+  if (isBusinessTicket(ticket) || !ticket || ticket.state !== 'pending') return false;
   const actions = filterAllowedActions(ticket.actions);
   if (!actions.length) return false;
   const hasAllow = actions.some((action) => ALLOW_DECISIONS.has(action));
@@ -80,6 +98,7 @@ export function isRestartCancelled(ticket) {
 
 // True when a ticket snapshot already carries in-memory detail content.
 export function hasTicketDetail(ticket) {
+  if (isBusinessTicket(ticket)) return true;
   const detail = ticket?.detail;
   if (!detail || typeof detail !== 'object') return false;
   if (typeof detail.command === 'string' && detail.command.length > 0) return true;
@@ -184,6 +203,10 @@ export function viaLabel(decidedBy, t) {
 
 export function outcomeKeyForTicket(ticket) {
   if (!ticket) return 'cancelled';
+  if (isBusinessTicket(ticket)) {
+    if (ticket.state === 'approved') return 'business_approved';
+    if (ticket.state === 'denied') return 'business_rejected';
+  }
   if (ticket.state === 'approved') {
     return ticket.decision === 'allow_session' ? 'approved_session' : 'approved_once';
   }

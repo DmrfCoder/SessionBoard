@@ -29,6 +29,8 @@ _TEAM = re.compile(r'<tower-team-context>\s*.*?</tower-team-context>', re.DOTALL
 _TEAM_POLICY = re.compile(r'<tower-archive-policy>\s*(.*?)\s*</tower-archive-policy>', re.DOTALL)
 _SEPARATOR = re.compile(r'[ \t]*(?:\r?\n(?:[ \t]*\r?\n)?)?')
 _BOARD_SOURCES = frozenset({'board', 'board_desktop', 'board_cli', 'tower', 'scheduled', 'workflow', 'team'})
+_AUTOMATED_SOURCES = frozenset({'bridge_api', 'local_api', 'share_guest', 'schedule', 'scheduled',
+                                'workflow', 'team', 'system', 'background', 'automation', 'script', 'cli_bridge'})
 _NATIVE_SOURCES = frozenset({'desktop_native', 'host_native', 'desktop', 'app', 'user_explicit', 'terminal'})
 _RECOMMENDED_MARKER = r'(?:\((?:recommended|推荐)\)|（推荐）)'
 _RECOMMENDED = re.compile(rf'^{_RECOMMENDED_MARKER}\s*|\s*{_RECOMMENDED_MARKER}$', re.IGNORECASE)
@@ -231,11 +233,14 @@ def resolve_user_input(board, event, *, host_root, raw_prompt_text):
     raw = raw_prompt_text if isinstance(raw_prompt_text, str) else ''
     source = event.get('source')
     source_key = source.lower() if isinstance(source, str) else ''
-    native = source_key in _NATIVE_SOURCES
+    origin = event.get('input_origin')
+    automated_source = origin if isinstance(origin, str) and origin else (source_key if source_key in _AUTOMATED_SOURCES else None)
+    native = source_key in _NATIVE_SOURCES and not automated_source
     trusted_request_id = next((event[key] for key in ('dispatch_request_id', 'request_id', 'client_request_id')
                                if isinstance(event.get(key), str) and event[key]), None)
     if event.get('hook_event_name') == EVENT_QUESTION_ANSWERED or event.get('_legacy_question_reply'):
-        return _input('', 'question_answer', source or 'board', trusted_request_id, 'tower_unwrap'), None
+        return _input('', 'system' if automated_source else 'question_answer', automated_source or source or 'board',
+                      trusted_request_id, 'tower_unwrap'), None
     if native and not trusted_request_id:
         return _input(raw, 'human', 'desktop_native', None, 'host_native'), None
     text, envelope_id, policy, wrapped = _leading_envelope(raw)
@@ -250,7 +255,10 @@ def resolve_user_input(board, event, *, host_root, raw_prompt_text):
         fingerprint=prompt_fingerprint(raw), allow_fingerprint=board_origin and not native and request_id is None,
     )
     if record is not None:
-        return _input(record['raw_text'], record['input_kind'], record['source'], record['request_id'], resolution,
+        kind = record['input_kind']
+        if automated_source and kind in {'human', 'question_answer'}:
+            kind = 'system'
+        return _input(record['raw_text'], kind, automated_source or record['source'], record['request_id'], resolution,
                       has_images=record['has_images'], quote_present=record['quote_present']), record
 
     visible = strip_reply_style(strip_visual_guidance(text))
@@ -285,11 +293,18 @@ def resolve_user_input(board, event, *, host_root, raw_prompt_text):
             kind = 'system'
         else:
             kind = 'human'
+    if automated_source:
+        from tatai.core.human_inputs import _automatic
+        classification = _automatic(automated_source)
+        if kind in {'human', 'question_answer'}:
+            kind = classification.input_kind
+        source = classification.source
     resolution = 'tower_unwrap' if wrapped or board_origin or trusted_request_id or kind != 'human' else 'host_native'
-    if resolution == 'host_native':
-        source = 'desktop_native'
-    elif source_key not in _BOARD_SOURCES and kind != 'question_answer':
-        source = 'board'
+    if not automated_source:
+        if resolution == 'host_native':
+            source = 'desktop_native'
+        elif source_key not in _BOARD_SOURCES and kind != 'question_answer':
+            source = 'board'
     return _input(text, kind, source, request_id, resolution, has_images=has_images, quote_present=has_quote), None
 
 

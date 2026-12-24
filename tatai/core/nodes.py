@@ -41,6 +41,7 @@ CONTROLLED_FOLLOWUP_KEYS = frozenset({
     'quote',
     'mode',
     'confirm_before',
+    'input_origin',
 })
 ALLOWED_MESSAGE_QUERY_KEYS = frozenset({
     'include_meta',
@@ -458,6 +459,7 @@ def proxy_node_followup(server, node_alias, session_id, raw_payload, *, timeout=
     if not UUID_RE.fullmatch(sid):
         raise ValueError('invalid session id')
     payload = sanitize_controlled_followup_payload(raw_payload)
+    payload['input_origin'] = 'bridge_api'
     target_path = f'/api/sessions/{sid}/followup'
     kind, target = resolve_node_target(server, alias, data_dir=data_dir)
     if kind == 'local':
@@ -489,3 +491,89 @@ def proxy_node_followup(server, node_alias, session_id, raw_payload, *, timeout=
         data['node'] = alias
         data['namespaced_session_id'] = f'{alias}:{sid}'
     return status, data
+
+
+def _proxy_node_json(server, node_alias, method, target_path, *, payload=None, session_id=None,
+                     timeout=15.0, data_dir=None):
+    alias = normalize_node_alias(node_alias)
+    kind, target = resolve_node_target(server, alias, data_dir=data_dir)
+    if kind == 'local':
+        return None, None
+    if kind == 'direct':
+        status, raw, latency = _direct_http_request(target, method, target_path, body=payload,
+            timeout=min(float(timeout), target.get('timeout', float(timeout))))
+    else:
+        hub, agent_id = target
+        started = time.monotonic()
+        try:
+            status, _headers, raw = hub.proxy_http(agent_id, method, target_path,
+                headers=[('content-type', 'application/json')] if payload is not None else [],
+                body=json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8') if payload is not None else b'',
+                timeout=float(timeout))
+        except Exception as exc:
+            raise NodeOfflineError(alias, str(exc), latency_ms=(time.monotonic() - started) * 1000) from exc
+        latency = (time.monotonic() - started) * 1000
+    data = _decode_json_body(alias, status, raw, latency_ms=latency)
+    if 200 <= status < 300:
+        data['node'] = alias
+        if session_id:
+            data['namespaced_session_id'] = f'{alias}:{session_id}'
+    return status, data
+
+
+def _controlled_query(query_params, allowed):
+    pairs = []
+    for key, values in (query_params or {}).items():
+        if key not in allowed or not isinstance(values, (list, tuple)) or len(values) != 1:
+            raise ValueError('invalid query parameter')
+        pairs.append((key, values[0]))
+    return urlencode(pairs)
+
+
+def proxy_node_approvals_list(server, node_alias, *, query_params=None, timeout=15.0, data_dir=None):
+    qs = _controlled_query(query_params, {'session_id', 'state'})
+    sid = (query_params or {}).get('session_id', [None])[0]
+    if sid is not None and (not isinstance(sid, str) or not UUID_RE.fullmatch(sid)):
+        raise ValueError('invalid session id')
+    return _proxy_node_json(server, node_alias, 'GET', '/api/approvals' + ('?' + qs if qs else ''),
+                            session_id=sid, timeout=timeout, data_dir=data_dir)
+
+
+def proxy_node_approval_detail(server, node_alias, ticket_id, *, timeout=15.0, data_dir=None):
+    if not isinstance(ticket_id, str) or not re.fullmatch(r'apr_[0-9a-f]{32}', ticket_id):
+        raise ValueError('invalid ticket id')
+    status, data = _proxy_node_json(server, node_alias, 'GET', '/api/approvals/' + ticket_id,
+                                   timeout=timeout, data_dir=data_dir)
+    if status is not None and 200 <= status < 300 and data.get('session_id'):
+        data['namespaced_session_id'] = f"{data['node']}:{data['session_id']}"
+    return status, data
+
+
+def proxy_node_approval_create(server, node_alias, raw_payload, *, timeout=15.0, data_dir=None):
+    if not isinstance(raw_payload, dict):
+        raise ValueError('payload must be a JSON object')
+    payload = {k: raw_payload[k] for k in ('session_id', 'title', 'summary', 'options', 'metadata', 'expires_sec', 'turn_id')
+               if k in raw_payload}
+    sid = payload.get('session_id')
+    if not isinstance(sid, str) or not UUID_RE.fullmatch(sid.lower()):
+        raise ValueError('invalid session id')
+    payload['session_id'] = sid = sid.lower()
+    return _proxy_node_json(server, node_alias, 'POST', '/api/approvals', payload=payload,
+                            session_id=sid, timeout=timeout, data_dir=data_dir)
+
+
+def proxy_node_human_inputs(server, node_alias, session_id, *, query_params=None, timeout=15.0, data_dir=None):
+    from tatai.core.human_inputs import EVENT_ID_RE
+    if not isinstance(session_id, str) or not UUID_RE.fullmatch(session_id.lower()):
+        raise ValueError('invalid session id')
+    sid = session_id.lower()
+    qs = _controlled_query(query_params, {'after_event_id', 'limit'})
+    query = query_params or {}
+    if 'after_event_id' in query and not EVENT_ID_RE.fullmatch(query['after_event_id'][0]):
+        raise ValueError('invalid cursor')
+    if 'limit' in query:
+        value = query['limit'][0]
+        if not value.isascii() or not value.isdigit() or not 1 <= int(value) <= 1000:
+            raise ValueError('invalid limit')
+    return _proxy_node_json(server, node_alias, 'GET', f'/api/sessions/{sid}/human-inputs' + ('?' + qs if qs else ''),
+                            session_id=sid, timeout=timeout, data_dir=data_dir)

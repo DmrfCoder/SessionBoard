@@ -22,6 +22,7 @@ from urllib.parse import unquote, unquote_plus
 
 UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 NUMBER = '[0-9]+'
+HUMAN_INPUT_EVENT_ID = '[A-Za-z0-9_.:-]{4,128}'
 SCHED_ID = 'sched_[0-9a-f]{12}'
 SRUN_ID = 'srun_[0-9a-f]{16}'
 STAMP_PARAM = '[A-Za-z0-9._~%+:,-]{1,256}'
@@ -223,6 +224,8 @@ ROUTES = (
     Route('GET', '/api/approvals', params=[Param('session_id', UUID), Param('state', APPROVAL_STATE)],
           note='审批票据列表'),
     Route('GET', '/api/approvals/' + TICKET_ID, note='单张审批票据详情'),
+    Route('GET', S + '/human-inputs', params=[Param('after_event_id', HUMAN_INPUT_EVENT_ID), Param('limit', NUMBER)],
+          note='查询服务端可信人工输入账本'),
     Route('GET', '/api/remote/pairing/requests', note='已配对设备查看待确认配对请求（11.6）'),
     Route('GET', '/api/shares', params=[Param('session_id', UUID), Param('include_inactive', '0|1|true|false')],
           note='会话分享链接列表'),
@@ -282,6 +285,7 @@ ROUTES = (
     Route('POST', S + '/worktree/settings', body=JSON, max_body=1 * KIB),
     Route('POST', '/api/antigravity-transport', body=JSON, max_body=1 * KIB, capability=GLOBAL_SETTINGS,
           note='修改全局设置'),
+    Route('POST', '/api/approvals', body=JSON, max_body=32 * KIB, note='创建业务授权票据'),
     Route('POST', '/api/approvals/' + TICKET_ID + '/decide', body=JSON, max_body=8 * KIB, note='审批票据决定'),
     Route('POST', '/api/remote/pairing/requests/' + ATTEMPT_ID + '/confirm', body=JSON, max_body=1 * KIB,
           note='已配对设备确认新设备配对（11.6）'),

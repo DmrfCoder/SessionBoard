@@ -431,6 +431,11 @@ export const ZH_CN = {
     defaultTitle: '权限请求',
     hostDisconnected: '宿主连接已断开',
     pendingBadge: '待审批',
+    businessPendingBadge: '待授权',
+    businessActionCode: '动作编号',
+    businessRevision: '版本',
+    businessDraftId: '草稿编号',
+    businessPayloadSha256: '摘要指纹',
     restartBadge: '重启作废',
     waitingInBoard: '{host} 正在等待你在上方审批卡中处理。',
     countdownRemaining: '剩余 {time}',
@@ -470,6 +475,7 @@ export const ZH_CN = {
     messageLabelPrefix: '附带说明：{message}',
     reasonLabelPrefix: '状态说明：{reason}',
     kinds: {
+      business_action: '业务授权',
       command: '命令执行',
       file_change: '文件修改',
       network: '网络请求',
@@ -486,6 +492,8 @@ export const ZH_CN = {
       move: '移动',
     },
     actions: {
+      approve: '确认执行',
+      reject: '暂不执行',
       allow_once: '批准一次',
       allow_session: '本会话同类放行',
       deny: '拒绝',
@@ -493,6 +501,8 @@ export const ZH_CN = {
       deny_and_stop: '拒绝并停止本轮',
     },
     outcomes: {
+      business_approved: '已授权执行',
+      business_rejected: '暂不执行',
       approved_once: '已批准',
       approved_session: '已本会话放行',
       denied: '已拒绝',

@@ -15,8 +15,10 @@ import uuid
 # -- vocabulary ------------------------------------------------------------
 
 ENDPOINTS = ('claude_app', 'claude_cli', 'codex_app', 'codex_cli', 'antigravity_app', 'antigravity_cli', 'trae')
-CHANNELS = ('claude_stdio', 'claude_defer', 'codex_app_server', 'agy_acp', 'agy_hook')
-KINDS = ('command', 'file_change', 'network', 'permission_grant', 'mcp', 'plan', 'question', 'other')
+KIND_BUSINESS = 'business_action'
+CHANNEL_BUSINESS = 'business_api'
+CHANNELS = ('claude_stdio', 'claude_defer', 'codex_app_server', 'agy_acp', 'agy_hook', CHANNEL_BUSINESS)
+KINDS = ('command', 'file_change', 'network', 'permission_grant', 'mcp', 'plan', 'question', 'other', KIND_BUSINESS)
 
 ALLOW_ONCE = 'allow_once'
 ALLOW_SESSION = 'allow_session'
@@ -26,6 +28,19 @@ DENY_AND_STOP = 'deny_and_stop'
 DECISIONS = (ALLOW_ONCE, ALLOW_SESSION, DENY, DENY_WITH_MESSAGE, DENY_AND_STOP)
 ALLOW_DECISIONS = frozenset({ALLOW_ONCE, ALLOW_SESSION})
 DENY_DECISIONS = frozenset({DENY, DENY_WITH_MESSAGE, DENY_AND_STOP})
+
+APPROVE = 'approve'
+REJECT = 'reject'
+BUSINESS_DECISIONS = (APPROVE, REJECT)
+BUSINESS_ALLOW_DECISIONS = frozenset({APPROVE})
+BUSINESS_DENY_DECISIONS = frozenset({REJECT})
+DEFAULT_BUSINESS_OPTIONS = ({'id': APPROVE, 'label': '确认执行'}, {'id': REJECT, 'label': '暂不执行'})
+DEFAULT_BUSINESS_EXPIRES_SEC = 86400
+MIN_BUSINESS_EXPIRES_SEC = 1
+MAX_BUSINESS_EXPIRES_SEC = 7 * 24 * 3600
+MAX_BUSINESS_METADATA_BYTES = 8192
+MAX_OPTION_LABEL_CHARS = 80
+REQUIRED_BUSINESS_METADATA_KEYS = ('draft_id', 'action_code', 'revision', 'payload_sha256')
 
 PENDING = 'pending'
 APPROVED = 'approved'
@@ -191,6 +206,88 @@ def clean_options(options):
     return [d for d in DECISIONS if d in wanted]
 
 
+def is_business_ticket(ticket):
+    if isinstance(ticket, dict):
+        return ticket.get('kind') == KIND_BUSINESS or ticket.get('channel') == CHANNEL_BUSINESS
+    return getattr(ticket, 'kind', None) == KIND_BUSINESS or getattr(ticket, 'channel', None) == CHANNEL_BUSINESS
+
+
+def option_ids(options):
+    return [o.get('id') if isinstance(o, dict) else o for o in (options or ())]
+
+
+def clean_business_options(options):
+    if options is None:
+        return copy.deepcopy(list(DEFAULT_BUSINESS_OPTIONS))
+    if not isinstance(options, (list, tuple)) or not options:
+        raise ValueError('business options must be a nonempty list')
+    result, seen = [], set()
+    for option in options:
+        if not isinstance(option, dict) or option.get('id') not in BUSINESS_DECISIONS:
+            raise ValueError('invalid business decision')
+        oid, label = option['id'], option.get('label')
+        if oid in seen or not isinstance(label, str):
+            raise ValueError('invalid business option')
+        # Clean without truncating: oversize labels must be rejected.
+        label = clean_line(label, len(label) + 1).strip()
+        if not label or len(label) > MAX_OPTION_LABEL_CHARS:
+            raise ValueError('invalid business option label')
+        seen.add(oid)
+        result.append({'id': oid, 'label': label})
+    return result
+
+
+def validate_business_metadata(metadata):
+    if not isinstance(metadata, dict):
+        raise ValueError('metadata must be an object')
+    for key, limit in (('draft_id', 128), ('action_code', 128)):
+        value = metadata.get(key)
+        if not isinstance(value, str) or not value.strip() or len(value) > limit or not value.isprintable():
+            raise ValueError('invalid ' + key)
+    revision = metadata.get('revision')
+    if not ((type(revision) is int and revision >= 0) or
+            (isinstance(revision, str) and revision.strip() and len(revision) <= 64 and revision.isprintable())):
+        raise ValueError('invalid revision')
+    digest = metadata.get('payload_sha256')
+    if not isinstance(digest, str) or not digest or len(digest) > 128 or not digest.isprintable() or any(c.isspace() for c in digest):
+        raise ValueError('invalid payload_sha256')
+
+    def check(value, depth):
+        if depth > 6:
+            raise ValueError('metadata nesting exceeds 6')
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if not isinstance(key, str):
+                    raise ValueError('metadata keys must be strings')
+                check(child, depth + 1)
+        elif isinstance(value, list):
+            for child in value:
+                check(child, depth + 1)
+        elif value is not None and type(value) not in (str, int, float, bool):
+            raise ValueError('metadata must contain JSON values')
+
+    check(metadata, 0)
+    try:
+        payload = json.dumps(metadata, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
+    except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
+        raise ValueError('invalid metadata JSON') from exc
+    if len(payload) > MAX_BUSINESS_METADATA_BYTES:
+        raise ValueError('metadata exceeds 8192 bytes')
+    return copy.deepcopy(metadata)
+
+
+def validate_business_binding(ticket_metadata, *, expected_metadata=None):
+    validate_business_metadata(ticket_metadata)
+    if expected_metadata is not None:
+        if not isinstance(expected_metadata, dict):
+            raise ValueError('expected_metadata must be an object')
+        for key in REQUIRED_BUSINESS_METADATA_KEYS:
+            if key in expected_metadata:
+                actual, expected = ticket_metadata[key], expected_metadata[key]
+                if type(actual) is not type(expected) or actual != expected:
+                    raise ValueError('business binding mismatch: ' + key)
+
+
 # -- the ticket ------------------------------------------------------------
 
 def new_ticket_id():
@@ -204,12 +301,12 @@ class Ticket:
     META_FIELDS = (
         'id', 'session_id', 'turn_id', 'endpoint', 'channel', 'kind', 'tool', 'title', 'summary',
         'options', 'created_at', 'expires_at', 'resumable', 'state', 'state_reason', 'decision',
-        'message', 'decided_by', 'updated_at', 'delivery', 'risk',
+        'message', 'decided_by', 'updated_at', 'delivery', 'risk', 'metadata',
     )
 
     def __init__(self, *, session_id, turn_id, endpoint, channel, kind, tool='', title='', summary='',
-                 detail=None, risk=None, options=(), host_ref=None, remember=None, resumable=False,
-                 created_at=None, expires_at=None, ticket_id=None):
+                 detail=None, risk=None, options=None, host_ref=None, remember=None, resumable=False,
+                 created_at=None, expires_at=None, ticket_id=None, metadata=None):
         now = time.time() if created_at is None else float(created_at)
         self.id = ticket_id or new_ticket_id()
         self.session_id = clean_line(session_id, LIMITS['id'])
@@ -217,17 +314,23 @@ class Ticket:
         self.endpoint = endpoint if endpoint in ENDPOINTS else 'unknown'
         self.channel = channel if channel in CHANNELS else 'unknown'
         self.kind = kind if kind in KINDS else 'other'
+        if self.is_business:
+            self.kind, self.channel = KIND_BUSINESS, CHANNEL_BUSINESS
         self.tool = clean_line(tool, LIMITS['tool'])
         self.detail = clean_detail(detail)
         self.title = clean_line(title, LIMITS['title']) or self._fallback_title()
         self.summary = clean_text(summary, LIMITS['summary'])
         self.risk = clean_risk(risk)
-        self.options = clean_options(options)
+        self.options = clean_business_options(options) if self.is_business else clean_options(options)
+        self.metadata = validate_business_metadata(metadata) if self.is_business else {}
         # Opaque to the core: whatever the runner needs to answer the host (JSON-RPC id, option ids...).
         self.host_ref = copy.deepcopy(host_ref) if isinstance(host_ref, dict) else {}
         # Normalized session rules this request would add on `allow_session` (see rules.py).
         self.remember = copy.deepcopy(remember) if isinstance(remember, list) else []
-        self.resumable = bool(resumable)
+        self.resumable = True if self.is_business else bool(resumable)
+        if self.is_business:
+            self.remember = []
+            self.host_ref = {}
         self.created_at = now
         self.expires_at = float(expires_at) if expires_at is not None else None
         self.state = PENDING
@@ -245,6 +348,10 @@ class Ticket:
         if self.detail.get('files'):
             return clean_line(self.detail['files'][0]['path'], LIMITS['title'])
         return self.tool or '权限请求'
+
+    @property
+    def is_business(self):
+        return is_business_ticket(self)
 
     @property
     def pending(self):

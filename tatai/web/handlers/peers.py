@@ -281,6 +281,15 @@ class PeerHandlers:
             self.send_json(403, {'error': '不允许转发此路径'})
             return
 
+        principal = self.current_principal()
+        if method == 'POST' and inner_path == '/api/approvals' and not (
+                principal.authenticated is True and principal.kind == 'local_tool'):
+            self.send_json(403, {'error': 'forbidden'})
+            return
+        if method == 'POST' and inner_path.startswith('/api/approvals/') and inner_path.endswith('/decide') and not (
+                principal.authenticated is True and principal.kind == 'browser'):
+            self.send_json(403, {'error': 'forbidden'})
+            return
         query = urlsplit(self.path).query
         target = f'{inner_path}?{query}' if query else inner_path
         hub = self.server.peer_hub()
@@ -321,6 +330,18 @@ class PeerHandlers:
                 return
             if length > 0:
                 body = self.rfile.read(length)
+
+        if not (principal.authenticated is True and principal.kind == 'browser') and method == 'POST' and (
+                inner_path == '/api/threads' or inner_path.endswith('/followup')):
+            try:
+                payload = json.loads(body)
+                if not isinstance(payload, dict):
+                    raise ValueError('请求体必须是 JSON 对象')
+                payload['input_origin'] = 'bridge_api'
+                body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
+            except (ValueError, UnicodeError) as exc:
+                self.send_json(400, {'error': str(exc)[:200]})
+                return
 
         fwd_headers = []
         for hname in (*REQUEST_HEADERS, 'if-none-match'):
@@ -434,3 +455,59 @@ class PeerHandlers:
             self.send_json(exc.status, exc.to_payload())
             return
         self.send_json(status, data)
+
+    def _handle_node_evidence(self, proxy, node_alias, *, local_handler, args=(), create=False):
+        if not self._require_local_peer_admin():
+            return
+        principal = self.current_principal()
+        if create and not (principal.authenticated is True and principal.kind == 'local_tool'):
+            self.send_json(403, {'error': 'forbidden'})
+            return
+        try:
+            kwargs = {}
+            if create:
+                payload = self.read_browser_json(32768)
+                args = (*args, payload)
+            elif proxy in (cross_nodes.proxy_node_approvals_list, cross_nodes.proxy_node_human_inputs):
+                kwargs['query_params'] = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            elif urlsplit(self.path).query:
+                raise ValueError('unsupported query')
+            status, data = proxy(self.server, node_alias, *args, **kwargs)
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (ValueError, TypeError) as exc:
+            self.send_json(400, {'error': str(exc)[:200]})
+            return
+        except cross_nodes.NodeOfflineError as exc:
+            self.send_json(exc.status, exc.to_payload())
+            return
+        if status is None:
+            if create:
+                # Delegate the already-consumed body only for this invocation.
+                original = self.read_browser_json
+                try:
+                    self.read_browser_json = lambda limit: payload
+                    local_handler()
+                finally:
+                    self.read_browser_json = original
+            else:
+                local_handler()
+            return
+        self.send_json(status, data)
+
+    def handle_node_approvals_list(self, node_alias):
+        self._handle_node_evidence(cross_nodes.proxy_node_approvals_list, node_alias,
+                                   local_handler=self.handle_get_approvals)
+
+    def handle_node_approval_detail(self, node_alias, ticket_id):
+        self._handle_node_evidence(cross_nodes.proxy_node_approval_detail, node_alias, args=(ticket_id,),
+                                   local_handler=lambda: self.handle_get_approval_detail(ticket_id))
+
+    def handle_node_approval_create(self, node_alias):
+        self._handle_node_evidence(cross_nodes.proxy_node_approval_create, node_alias, create=True,
+                                   local_handler=self.handle_post_approvals)
+
+    def handle_node_human_inputs(self, node_alias, session_id):
+        self._handle_node_evidence(cross_nodes.proxy_node_human_inputs, node_alias, args=(session_id,),
+                                   local_handler=lambda: self.handle_get_session_human_inputs(session_id))

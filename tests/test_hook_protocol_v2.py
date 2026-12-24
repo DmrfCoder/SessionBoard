@@ -380,3 +380,27 @@ class HookProtocolTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class AutomatedSourceClassificationTests(unittest.TestCase):
+    def test_automated_origins_never_fallback_to_human_board(self):
+        board = SimpleNamespace()
+        for source in ('bridge_api', 'local_api', 'share_guest', 'scheduled', 'workflow', 'team', 'background'):
+            for event in ({'input_origin': source}, {'source': source},
+                          {'source': 'desktop_native', 'input_origin': source, 'input_kind': 'human'}):
+                value, record = protocol.resolve_user_input(board, event, host_root=SID, raw_prompt_text='确认执行')
+                self.assertFalse(value['is_human'])
+                self.assertNotEqual(value['kind'], 'human')
+                self.assertNotIn(value['source'], ('board', 'desktop_native'))
+                self.assertEqual(len(value), 8)
+                self.assertIsNone(record)
+
+    def test_explicit_automation_overrides_registered_human(self):
+        board = SimpleNamespace()
+        protocol.register_dispatch_intent(board, request_id=REQUEST_ID, session_id=SID,
+                                          raw_text='确认', input_kind='human', source='board')
+        value, record = protocol.resolve_user_input(
+            board, {'dispatch_request_id': REQUEST_ID, 'input_origin': 'bridge_api'},
+            host_root=SID, raw_prompt_text='确认')
+        self.assertIsNotNone(record)
+        self.assertEqual((value['kind'], value['source'], value['is_human']), ('system', 'bridge_api', False))

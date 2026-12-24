@@ -15,6 +15,7 @@ import gzip
 import hashlib
 import http.server
 import json
+import re
 import logging
 import os
 from pathlib import Path
@@ -1005,7 +1006,11 @@ class WhitelistTest(unittest.TestCase):
 
     def test_row_approvals_routes(self):
         ticket_id = 'apr_' + '0123456789abcdef' * 2
-        self.assertOnly('GET', '/api/approvals')
+        self.assertEqual(decide('GET', '/api/approvals'), 200)
+        self.assertEqual(decide('POST', '/api/approvals', 'application/json', 32768), 200)
+        self.assertEqual(decide('POST', '/api/approvals', 'application/json', 32769), 413)
+        self.assertEqual(decide('POST', '/api/approvals', 'text/plain', 10), 415)
+        self.assertNoQuery('POST', '/api/approvals', 'application/json', 10)
         self.assertEqual(decide('GET', '/api/approvals?session_id=' + SID), 200)
         self.assertEqual(decide('GET', '/api/approvals?state=pending'), 200)
         self.assertEqual(decide('GET', '/api/approvals?session_id=%s&state=pending,approved' % SID), 200)
@@ -1280,6 +1285,16 @@ class WhitelistTest(unittest.TestCase):
                        '/api/sessions/%s/messages%%3F' % SID, '/api/sessions;x', '/api/sessions/' + SID + '/read#x'):
             self.assertEqual(decide('GET', target), 403, target)
 
+    def test_human_inputs_whitelist_and_share_isolation(self):
+        target = '/api/sessions/' + SID + '/human-inputs'
+        self.assertOnly('GET', target)
+        self.assertEqual(decide('GET', target + '?after_event_id=hin_1234&limit=200'), 200)
+        for query in ('?after_event_id=x', '?after_event_id=bad%20cursor', '?limit=-1', '?unknown=1', '?limit=1&limit=2'):
+            self.assertEqual(decide('GET', target + query), 400)
+        for mode in ('read', 'interact'):
+            self.assertFalse(any(r.method == 'GET' and re.fullmatch(r.pattern, target) for r in routes.share_routes_for(SID, mode)))
+            self.assertFalse(any(r.method == 'POST' and re.fullmatch(r.pattern, '/api/approvals') for r in routes.share_routes_for(SID, mode)))
+
     def test_folder_browse_switch(self):
         self.assertEqual(decide('GET', '/api/folders', folders=False), 403)
         self.assertEqual(decide('GET', '/api/folders?path=%2F', folders=False), 403)
@@ -1338,6 +1353,7 @@ class WhitelistTest(unittest.TestCase):
             ('GET', '/api/permissions', (), None, 0, None),
             ('GET', '/api/approvals', ('session_id', 'state'), None, 0, None),
             ('GET', '/api/approvals/' + t, (), None, 0, None),
+            ('GET', s + '/human-inputs', ('after_event_id', 'limit'), None, 0, None),
             ('GET', '/api/remote/pairing/requests', (), None, 0, None),
             ('GET', '/api/shares', ('include_inactive', 'session_id'), None, 0, None),
             ('GET', '/api/feishu/status', (), None, 0, None),
@@ -1346,6 +1362,7 @@ class WhitelistTest(unittest.TestCase):
             ('GET', '/api/ui-preferences', (), None, 0, None),
             ('GET', '/api/worktrees', (), None, 0, None),
             ('GET', s + '/worktree/status', (), None, 0, None),
+            ('GET', s + '/settlement', ('delivery_job_id', 'settle_seconds', 'wait_for_deploy', 'wait_for_watches'), None, 0, None),
             ('GET', s + '/worktree/diff', ('file',), None, 0, None),
             ('GET', s + '/team', (), None, 0, None),
             ('GET', s + '/goals', (), None, 0, None),
@@ -1375,6 +1392,7 @@ class WhitelistTest(unittest.TestCase):
             ('POST', s + '/worktree/wait-cancel', (), j, 16 * k, None),
             ('POST', s + '/worktree/settings', (), j, k, None),
             ('POST', '/api/antigravity-transport', (), j, k, routes.GLOBAL_SETTINGS),
+            ('POST', '/api/approvals', (), j, 32 * k, None),
             ('POST', '/api/approvals/' + t + '/decide', (), j, 8 * k, None),
             ('POST', '/api/remote/pairing/requests/' + a + '/confirm', (), j, k, None),
             ('POST', '/api/remote/pairing/requests/' + a + '/reject', (), j, k, None),
@@ -2315,3 +2333,170 @@ class RealRelayTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class BusinessEvidenceHTTPTests(unittest.TestCase):
+    def _handler(self, payload=None, kind='local_tool', authenticated=True):
+        from types import SimpleNamespace
+        from tatai.web.handlers.permissions import PermissionHandlers
+        from tatai.core.approvals.store import ApprovalStore
+        sid = '11111111-1111-1111-1111-111111111111'
+        handler = PermissionHandlers()
+        handler.server = SimpleNamespace(lock=threading.Lock(), sessions={sid: {}}, approvals=ApprovalStore(),
+                                         excluded_sessions=set())
+        handler.current_principal = mock.Mock(return_value=SimpleNamespace(
+            kind=kind, authenticated=authenticated, is_local=kind in ('local_tool', 'browser'), device_id='[ph_DEVICE_CODE_8_ph]'))
+        handler._principal_decided_by = mock.Mock(return_value={'via': 'local', 'device_id': '[ph_DEVICE_CODE_9_ph]'})
+        handler.read_browser_json = mock.Mock(return_value=payload)
+        handler.send_json = mock.Mock()
+        handler.path = '/api/approvals'
+        return handler, sid
+
+    def _payload(self):
+        return dict(session_id='11111111-1111-1111-1111-111111111111', title='发布确认', summary='摘要',
+                    metadata=dict(draft_id='draft', action_code='publish', revision=1, payload_sha256='a' * 64))
+
+    def test_create_read_decide_binding_and_identity(self):
+        handler, sid = self._handler(self._payload())
+        with mock.patch('tatai.web.handlers.permissions._bump_board_events') as bump:
+            handler.handle_post_approvals()
+            self.assertEqual(handler.send_json.call_args.args[0], 201)
+            created = handler.send_json.call_args.args[1]
+            ticket = created['ticket']
+            self.assertEqual(ticket['metadata'], self._payload()['metadata'])
+            self.assertEqual(ticket['actions'], ['approve', 'reject'])
+            bump.assert_called_once_with(handler.server)
+            handler.handle_get_approval_detail(ticket['id'])
+            self.assertEqual(handler.send_json.call_args.args[1]['metadata'], ticket['metadata'])
+            handler.current_principal.return_value.kind = 'browser'
+            for payload, status in (({'session_id': 'wrong'}, 403), ({'metadata': {'revision': True}}, 409)):
+                handler.read_browser_json.return_value = dict(payload, decision='approve')
+                handler.handle_post_approval_decide(ticket['id'])
+                self.assertEqual(handler.send_json.call_args.args[0], status)
+            handler.read_browser_json.return_value = dict(decision='approve', session_id=sid, metadata=ticket['metadata'])
+            handler.handle_post_approval_decide(ticket['id'])
+            result = handler.send_json.call_args.args[1]['ticket']
+            self.assertEqual((result['state'], result['decision']), ('approved', 'approve'))
+            self.assertEqual(result['decided_by']['device_id'], handler._principal_decided_by()['device_id'])
+            self.assertIsInstance(result['decided_by']['at'], float)
+            self.assertEqual(bump.call_count, 2)
+
+    def test_create_denies_unauthenticated_browser_guest_and_unknown_sessions(self):
+        for kind, authenticated, status in (('local_tool', False, 401), ('browser', True, 403), ('share_guest', True, 403)):
+            handler, _ = self._handler(self._payload(), kind=kind, authenticated=authenticated)
+            handler.handle_post_approvals()
+            self.assertEqual(handler.send_json.call_args.args[0], status)
+        for task, excluded, status in ((None, False, 404), ({'is_team_worker': True}, False, 403), ({}, True, 403)):
+            handler, sid = self._handler(self._payload())
+            handler.server.sessions = {} if task is None else {sid: task}
+            if excluded:
+                handler.server.excluded_sessions.add(sid)
+            handler.handle_post_approvals()
+            self.assertEqual(handler.send_json.call_args.args[0], status)
+        for fields in ({'metadata': {}}, {'metadata': dict(self._payload()['metadata'], extra='x' * 8192)},
+                       {'session_id': 'bad'}, {'options': [{'id': 'allow_once', 'label': 'bad'}]}, {'expires_sec': True}):
+            handler, _ = self._handler(dict(self._payload(), **fields))
+            handler.handle_post_approvals()
+            self.assertEqual(handler.send_json.call_args.args[0], 400)
+
+    def test_human_query_validation_and_auth(self):
+        for kind, authenticated, status in (('browser', False, 401), ('share_guest', True, 403), ('local_tool', True, 200)):
+            handler, sid = self._handler(kind=kind, authenticated=authenticated)
+            handler.path = '/api/sessions/' + sid + '/human-inputs'
+            handler.handle_get_session_human_inputs(sid)
+            self.assertEqual(handler.send_json.call_args.args[0], status)
+        handler, sid = self._handler()
+        for query in ('?limit=0', '?limit=1001', '?limit=1&limit=2', '?x=1', '?after_event_id=x'):
+            handler.path = '/api/sessions/' + sid + '/human-inputs' + query
+            handler.handle_get_session_human_inputs(sid)
+            self.assertEqual(handler.send_json.call_args.args[0], 400)
+
+    def test_cross_node_proxy_filters_and_forces_bridge(self):
+        from types import SimpleNamespace
+        from tatai.core import nodes
+        hub = mock.Mock()
+        hub.proxy_http.return_value = (201, [], b'{"ok":true}')
+        with mock.patch.object(nodes, 'resolve_node_target', return_value=('peer', (hub, 'peer-id'))):
+            status, data = nodes.proxy_node_approval_create(SimpleNamespace(), 'mac', dict(self._payload(), unwanted=True))
+            self.assertEqual((status, data['node']), (201, 'mac'))
+            forwarded = json.loads(hub.proxy_http.call_args.kwargs['body'])
+            self.assertNotIn('unwanted', forwarded)
+            nodes.proxy_node_followup(SimpleNamespace(), 'mac', self._payload()['session_id'],
+                                     {'prompt': '确认', 'input_origin': 'human'})
+            self.assertEqual(json.loads(hub.proxy_http.call_args.kwargs['body'])['input_origin'], 'bridge_api')
+        with mock.patch.object(nodes, 'resolve_node_target', return_value=('local', None)):
+            self.assertEqual(nodes.proxy_node_approvals_list(SimpleNamespace(), 'local'), (None, None))
+
+    def test_remote_whitelist_without_optional_transport_dependencies(self):
+        from tatai.remote import routes as remote_routes
+        sid = self._payload()['session_id']
+        self.assertTrue(remote_routes.check_request('POST', '/api/approvals', [('content-type', 'application/json')], 32768, {}).allowed)
+        self.assertFalse(remote_routes.check_request('POST', '/api/approvals', [('content-type', 'application/json')], 32769, {}).allowed)
+        self.assertFalse(remote_routes.check_request('POST', '/api/approvals', [('content-type', 'text/plain')], 20, {}).allowed)
+        target = '/api/sessions/' + sid + '/human-inputs'
+        self.assertTrue(remote_routes.check_request('GET', target + '?after_event_id=hin_1234&limit=2', [], 0, {}).allowed)
+        self.assertFalse(remote_routes.check_request('GET', target + '?after_event_id=bad%20cursor', [], 0, {}).allowed)
+        for mode in ('read', 'interact'):
+            for method, path in (('GET', target), ('POST', '/api/approvals')):
+                self.assertFalse(any(r.method == method and re.fullmatch(r.pattern, path)
+                                     for r in remote_routes.share_routes_for(sid, mode)))
+
+    def test_actual_http_strict_auth_even_when_auth_enforcement_disabled(self):
+        from tests.test_local_auth import LocalAuthHTTPTests, SID as AUTH_SID
+        fixture = LocalAuthHTTPTests(methodName='test_board_creates_0600_connector_token_file')
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        payload = dict(self._payload(), session_id=AUTH_SID)
+        fixture.board.auth.enforce = False
+        for method, path, body in (('POST', '/api/approvals', payload),
+                                   ('GET', '/api/sessions/' + AUTH_SID + '/human-inputs', None)):
+            self.assertEqual(fixture.call(method, path, body)[0], 401)
+            self.assertEqual(fixture.call(method, path, body, headers=fixture.remote_headers(token='forged'))[0], 403)
+        cookie, _, _ = fixture.bootstrap_cookie()
+        self.assertEqual(fixture.call('POST', '/api/approvals', payload,
+                                     headers={'Cookie': cookie, 'Origin': f'http://127.0.0.1:{fixture.port}'})[0], 403)
+        status, _, data = fixture.call('POST', '/api/approvals', payload, headers={'X-Board-Token': fixture.board.token})
+        self.assertEqual(status, 201, data)
+        self.assertEqual(fixture.call('POST', '/api/nodes/local/approvals', payload,
+                                     headers={'X-Board-Token': fixture.board.token})[0], 201)
+        self.assertEqual(fixture.call('POST', '/api/nodes/local/approvals', payload,
+                                     headers={'Cookie': cookie, 'Origin': f'http://127.0.0.1:{fixture.port}'})[0], 403)
+        from tatai.core.human_inputs import board_human_inputs
+        ledger = board_human_inputs(fixture.board)
+        self.addCleanup(ledger.close)
+        event = ledger.record(session_id=AUTH_SID, source='board', principal='browser:local', text='确认动作')
+        second = ledger.record(session_id=AUTH_SID, source='board', principal='browser:local', text='第二次确认')
+        status, _, raw = fixture.call('GET', '/api/sessions/' + AUTH_SID + '/human-inputs?after_event_id=' + event['event_id'],
+                                      headers={'X-Board-Token': fixture.board.token})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)['events'], [second])
+        status, _, raw = fixture.call('GET', '/api/nodes/local/sessions/' + AUTH_SID + '/human-inputs',
+                                      headers={'X-Board-Token': fixture.board.token})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)['events'], [event, second])
+        remote = fixture.remote_headers(token=fixture.board.connector_token)
+        self.assertEqual(fixture.call('POST', '/api/approvals', payload, headers=remote)[0], 201)
+        self.assertEqual(fixture.call('GET', '/api/nodes/local/approvals', headers=remote)[0], 403)
+
+    def test_whitelist_specification_is_verified_without_transport_dependencies(self):
+        from tatai.remote import routes as remote_routes
+        check = WhitelistTest()
+        with mock.patch.dict(globals(), {'routes': remote_routes}):
+            check.test_route_table_is_exactly_the_specification()
+            check.test_row_approvals_routes()
+            check.test_human_inputs_whitelist_and_share_isolation()
+
+    def test_direct_evidence_proxy_and_invalid_query(self):
+        from types import SimpleNamespace
+        from tatai.core import nodes
+        sid = self._payload()['session_id']
+        with mock.patch.object(nodes, 'resolve_node_target', return_value=('direct', {'timeout': 5})), \
+             mock.patch.object(nodes, '_direct_http_request', return_value=(200, b'{"events":[]}', 1)) as request:
+            status, data = nodes.proxy_node_human_inputs(SimpleNamespace(), 'mac', sid,
+                                                        query_params={'limit': ['2']})
+            self.assertEqual(status, 200)
+            self.assertEqual(data['namespaced_session_id'], 'mac:' + sid)
+            self.assertEqual(request.call_args.args[1:3], ('GET', '/api/sessions/' + sid + '/human-inputs?limit=2'))
+        for query in ({'bad': ['1']}, {'limit': ['0']}, {'limit': ['1', '2']}, {'after_event_id': ['bad cursor']}):
+            with self.assertRaises(ValueError):
+                nodes.proxy_node_human_inputs(SimpleNamespace(), 'mac', sid, query_params=query)

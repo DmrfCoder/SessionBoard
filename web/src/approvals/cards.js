@@ -11,6 +11,8 @@ import {
   filterAllowedActions,
   formatCountdown,
   formatRawDetail,
+  isBusinessTicket,
+  resolveBusinessOptions,
   isRemoteCappedPending,
   isRestartCancelled,
   isTerminalState,
@@ -19,6 +21,8 @@ import {
 } from './constants.js';
 
 const ACTION_STYLE_CLASS = {
+  approve: 'is-primary',
+  reject: 'is-danger-outline',
   allow_once: 'is-primary',
   allow_session: 'is-secondary',
   deny: 'is-danger-outline',
@@ -308,7 +312,7 @@ export function createApprovalCardsRenderer({
 
   function buildMetaBadges(ticket, permissionsSnapshot) {
     const meta = makeEl(doc, 'div', 'approval-meta');
-    const kind = ticket.kind || 'other';
+    const kind = isBusinessTicket(ticket) ? 'business_action' : ticket.kind || 'other';
     meta.append(makeEl(doc, 'span', `approval-kind is-kind-${kind}`, t(`approvals.kinds.${kind}`, undefined, t('approvals.kinds.other', undefined, '其他操作'))));
     if (ticket.tool) {
       meta.append(makeEl(doc, 'code', 'approval-tool', ticket.tool));
@@ -319,14 +323,39 @@ export function createApprovalCardsRenderer({
     return meta;
   }
 
+  function buildBusinessBindingBlock(ticket) {
+    const block = makeEl(doc, 'div', 'approval-business-binding');
+    const fields = [
+      ['action_code', 'businessActionCode', '动作编号'],
+      ['revision', 'businessRevision', '版本'],
+      ['draft_id', 'businessDraftId', '草稿编号'],
+      ['payload_sha256', 'businessPayloadSha256', '摘要指纹'],
+    ];
+    for (const [field, key, fallback] of fields) {
+      const value = ticket.metadata?.[field];
+      if (value === undefined || value === null) continue;
+      const raw = String(value);
+      const row = makeEl(doc, 'div', 'approval-business-binding-row');
+      row.append(makeEl(doc, 'span', 'approval-business-binding-label', t(`approvals.${key}`, undefined, fallback)));
+      const compact = field === 'payload_sha256' && raw.length > 24 ? `${raw.slice(0, 12)}…${raw.slice(-12)}` : raw;
+      const text = makeEl(doc, 'code', 'approval-business-binding-value', compact);
+      text.title = raw;
+      row.append(text);
+      block.append(row);
+    }
+    return block;
+  }
+
   function buildPendingCard(ticket, permissionsSnapshot) {
-    const card = makeEl(doc, 'article', 'approval-card is-pending');
+    const business = isBusinessTicket(ticket);
+    const card = makeEl(doc, 'article', 'approval-card is-pending' + (business ? ' is-business' : ''));
+    if (business) card.dataset.ticketKind = 'business_action';
     card.dataset.ticketId = ticket.id;
     card.dataset.state = 'pending';
 
     const head = makeEl(doc, 'div', 'approval-card-head');
     const headLeft = makeEl(doc, 'div', 'approval-card-head-left');
-    headLeft.append(makeEl(doc, 'span', 'approval-status-pill is-pending', t('approvals.pendingBadge', undefined, '待审批')));
+    headLeft.append(makeEl(doc, 'span', 'approval-status-pill is-pending', business ? t('approvals.businessPendingBadge', undefined, '待授权') : t('approvals.pendingBadge', undefined, '待审批')));
     headLeft.append(buildMetaBadges(ticket, permissionsSnapshot));
     head.append(headLeft);
 
@@ -348,8 +377,13 @@ export function createApprovalCardsRenderer({
 
     card.append(makeEl(doc, 'h4', 'approval-title', ticket.title || ticket.tool || t('approvals.defaultTitle', undefined, '权限请求')));
 
-    const body = buildDetailContent(ticket);
-    if (body.children.length) card.append(body);
+    if (business) {
+      if (ticket.summary) card.append(makeEl(doc, 'p', 'approval-summary', ticket.summary));
+      card.append(buildBusinessBindingBlock(ticket));
+    } else {
+      const body = buildDetailContent(ticket);
+      if (body.children.length) card.append(body);
+    }
 
     if (isRemoteCappedPending(ticket)) {
       const capNotice = makeEl(
@@ -369,7 +403,8 @@ export function createApprovalCardsRenderer({
       card.append(noticeEl);
     }
 
-    const actions = filterAllowedActions(ticket.actions);
+    const businessOptions = business ? resolveBusinessOptions(ticket) : [];
+    const actions = business ? businessOptions.map(opt => opt.id) : filterAllowedActions(ticket.actions);
     const busyDecision = submittingByTicket.get(ticket.id) || null;
     const actionsBar = makeEl(doc, 'div', 'approval-card-actions');
     for (const action of actions) {
@@ -379,7 +414,7 @@ export function createApprovalCardsRenderer({
         `approval-btn ${ACTION_STYLE_CLASS[action] || 'is-secondary'}`,
         busyDecision === action
           ? t('approvals.submitting', undefined, '提交中…')
-          : t(`approvals.actions.${action}`, undefined, action),
+          : business ? businessOptions.find(opt => opt.id === action).label : t(`approvals.actions.${action}`, undefined, action),
       );
       btn.type = 'button';
       btn.dataset.decision = action;
@@ -520,8 +555,10 @@ export function createApprovalCardsRenderer({
   }
 
   function buildTerminalCard(ticket, permissionsSnapshot) {
+    const business = isBusinessTicket(ticket);
     const state = ticket.state || 'cancelled';
-    const details = makeEl(doc, 'details', `approval-card is-terminal is-state-${state}`);
+    const details = makeEl(doc, 'details', `approval-card is-terminal is-state-${state}${business ? ' is-business' : ''}`);
+    if (business) details.dataset.ticketKind = 'business_action';
     details.dataset.ticketId = ticket.id;
     details.dataset.state = state;
     details.open = expandedTerminalIds.has(ticket.id);
@@ -533,7 +570,7 @@ export function createApprovalCardsRenderer({
     const outcomeKey = outcomeKeyForTicket(ticket);
     const outcomeText = t(`approvals.outcomes.${outcomeKey}`, undefined, outcomeKey);
     const viaText = ticket.decided_by ? viaLabel(ticket.decided_by, t) : '';
-    const deliveryFailed = typeof ticket.delivery === 'string' && ticket.delivery.startsWith('failed');
+    const deliveryFailed = !isBusinessTicket(ticket) && typeof ticket.delivery === 'string' && ticket.delivery.startsWith('failed');
 
     const summary = makeEl(doc, 'summary', 'approval-terminal-summary');
     summary.append(makeEl(doc, 'span', `approval-status-pill is-${state}`, outcomeText));
@@ -584,8 +621,13 @@ export function createApprovalCardsRenderer({
     }
     body.append(resMeta);
 
-    const detailContent = buildDetailContent(ticket);
-    if (detailContent.children.length) body.append(detailContent);
+    if (business) {
+      if (ticket.summary) body.append(makeEl(doc, 'p', 'approval-summary', ticket.summary));
+      body.append(buildBusinessBindingBlock(ticket));
+    } else {
+      const detailContent = buildDetailContent(ticket);
+      if (detailContent.children.length) body.append(detailContent);
+    }
 
     details.append(body);
     return details;
@@ -605,8 +647,8 @@ export function createApprovalCardsRenderer({
       if (ticket.state === 'approved') approved += 1;
       else if (ticket.state === 'denied') denied += 1;
       else other += 1;
-      if (ticket.kind && ticket.kind !== 'command') allCommands = false;
-      const deliveryFailed = typeof ticket.delivery === 'string' && ticket.delivery.startsWith('failed');
+      if (ticket.kind !== 'command' || isBusinessTicket(ticket)) allCommands = false;
+      const deliveryFailed = !isBusinessTicket(ticket) && typeof ticket.delivery === 'string' && ticket.delivery.startsWith('failed');
       const hasNotice = Boolean(noticeByTicket.get(ticket.id)?.text);
       if (deliveryFailed || hasNotice || expandedTerminalIds.has(ticket.id)) {
         needsAttention = true;
@@ -684,7 +726,7 @@ export function createApprovalCardsRenderer({
     const latestUserTime = Number(options.latestUserMessageTime || 0);
     const activeTerminal = latestUserTime > 0
       ? terminal.filter((ticket) => {
-          const deliveryFailed = typeof ticket.delivery === 'string' && ticket.delivery.startsWith('failed');
+          const deliveryFailed = !isBusinessTicket(ticket) && typeof ticket.delivery === 'string' && ticket.delivery.startsWith('failed');
           if (deliveryFailed || noticeByTicket.get(ticket.id)?.text) return true;
           const tSec = ticketTimeSec(ticket);
           return tSec <= 0 || tSec >= latestUserTime - 2;

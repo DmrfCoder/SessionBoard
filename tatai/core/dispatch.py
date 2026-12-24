@@ -37,12 +37,13 @@ from tatai.hosts.origins import resolve_session_origin
 from tatai.hosts import registry as host_registry
 
 
-_AUTOMATIC_INPUT_KINDS = frozenset({'scheduled', 'system', 'workflow_internal'})
+_AUTOMATIC_INPUT_KINDS = frozenset({'scheduled', 'system', 'workflow_internal', 'team_internal'})
 
 
 def _automatic_followup(spec):
     return bool(spec.get('system_trigger') or spec.get('system_trigger_kind') or spec.get('internal_worktree_task')
-                or spec.get('input_kind') in _AUTOMATIC_INPUT_KINDS)
+                or spec.get('input_kind') in _AUTOMATIC_INPUT_KINDS
+                or (isinstance(spec.get('input_origin'), str) and bool(spec['input_origin'])))
 
 
 def _followup_trigger_fields(spec):
@@ -128,12 +129,18 @@ def register_followup_intent(board, session_id, spec, delivered_prompt):
     raw_text = spec.get('intent_text', spec.get('clean_prompt'))
     if raw_text is None:
         raw_text = editable_prompt(delivered_prompt)
+    input_kind = spec.get('input_kind', 'system' if internal else 'human')
+    source = spec.get('intent_source', 'board')
+    if internal:
+        if input_kind in ('human', 'question_answer'):
+            input_kind = 'system'
+        if source in ('board', 'board_desktop'):
+            source = spec.get('input_origin') or ('team' if spec.get('internal_team_step') else input_kind)
     return hook_protocol.register_dispatch_intent(
         board, request_id=spec.get('request_id'), session_id=session_id,
         raw_text=raw_text,
         delivered_prompt=delivered_prompt,
-        input_kind=spec.get('input_kind', 'system' if internal else 'human'),
-        source=spec.get('intent_source', 'board'), provider=spec['provider'],
+        input_kind=input_kind, source=source, provider=spec['provider'],
         has_images=bool(spec.get('image_paths')), quote_present=spec.get('quote') is not None,
         team_meta=spec.get('team_meta'), question_reply=spec.get('question_reply'),
     )

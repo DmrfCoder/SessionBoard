@@ -192,3 +192,9 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
 @media(prefers-reduced-motion:reduce){
   .approval-btn,.permission-pill,.permission-pill .chevron,.permission-option{transition:none}
 }
+
+.approval-card.is-business{border-color:var(--accent,#6366f1)}
+.approval-business-binding{display:grid;gap:6px;padding:10px 12px;border:1px solid var(--border,#e5e7eb);border-radius:8px;margin:10px 0}
+.approval-business-binding-row{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;min-width:0}
+.approval-business-binding-label{font-size:12px;color:var(--muted,#6b7280)}
+.approval-business-binding-value{font-size:12px;overflow-wrap:anywhere;min-width:0}

@@ -54,5 +54,9 @@ def make_store_policy(tier_for, remote_cap):
     current tier, `remote_cap()` the current cap (both read by the caller from settings)."""
     def policy(ticket, decided_by):
         via = (decided_by or {}).get('via') or model.VIA_REMOTE
+        if model.is_business_ticket(ticket):
+            if via not in (model.VIA_LOCAL, model.VIA_REMOTE, model.VIA_SYSTEM):
+                return []
+            return [d for d in model.option_ids(ticket.get('options')) if d in model.BUSINESS_DECISIONS]
         return allowed_decisions(tier_for(ticket), remote_cap(), via, ticket.get('options') or ())
     return policy

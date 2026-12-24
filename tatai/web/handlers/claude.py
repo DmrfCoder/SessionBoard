@@ -30,6 +30,7 @@ from tatai.web.handlers.worktree import (
 from tatai.core.worktree_guard import evaluate_main_readonly_guard
 from tatai.core.followup_state import _clear_settled_followup, _is_cli_runner, pending_cli_followups
 from tatai.core.observed import persist_observed
+from tatai.core.permissions import _scheduled_launch
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.runner_identity import validate_hook_runner_claims
 from tatai.core.prompts import with_reply_style, with_visual_guidance, append_referenced_sessions_prompt, clean_automatic_title, editable_prompt, image_prompt
@@ -186,6 +187,8 @@ class ClaudeHandlers:
         """Start a brand-new Claude session directly via non-interactive `claude -p` in Turbo mode."""
         from tatai.web.routes import _notify_board_changed, _with_session_summary
 
+        from tatai.web.handlers.followups import classify_handler_input, record_verified_input
+        classification = classify_handler_input(self, payload, scheduled=_scheduled_launch.get())
         respond = launch.respond if launch else self.send_json
         prompt = payload.get('prompt')
         try:
@@ -266,10 +269,12 @@ class ClaudeHandlers:
             hook_protocol.register_dispatch_intent(
                 self.server, session_id=session_id, request_id=(payload.get('client_request_id')
                     or hook_protocol.extract_leading_request_id(prompt)),
-                raw_text=prompt, delivered_prompt=full_prompt, input_kind='human', source='board',
+                raw_text=prompt, delivered_prompt=full_prompt, input_kind=classification.input_kind, source=classification.source,
                 provider='claude', has_images=bool(paths),
                 preserve_classification=True,
             )
+            record_verified_input(self.server, classification, session_id, prompt,
+                                  dedupe_key=f'thread:{session_id}')
             perms = board_permissions(self.server)
             approvals = board_approvals(self.server)
             tier = TIER_ASK if readonly else perms.effective_tier_for('claude_cli')

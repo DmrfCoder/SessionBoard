@@ -254,7 +254,8 @@ class ExpiryTests(StoreTestBase):
         store = self.make_store()
         second = self.open(store)
         self.clock.now += 3600
-        store.start_sweeper(interval=0.05)
+        sweeper = store.start_sweeper(interval=0.05)
+        self.addCleanup(sweeper.join, 5)
         self.addCleanup(store.close)
         self.assertEqual(store.wait(second['id'], timeout=5)['state'], 'expired')
 
@@ -646,6 +647,188 @@ class NotificationTests(StoreTestBase):
         self.store.decide(ticket['id'], 'bogus')
         self.store.decide('apr_none', 'deny')
         self.assertEqual(events, [])
+
+
+class BusinessApprovalTests(StoreTestBase):
+    def metadata(self, **fields):
+        result = dict(draft_id='draft-1', action_code='publish', revision=1, payload_sha256='a' * 64,
+                      extra={'中文': ['完整元数据', 42]})
+        result.update(fields)
+        return result
+
+    def business(self, **fields):
+        values = dict(session_id='s1', turn_id='t1', title='确认发布', summary='发布摘要', metadata=self.metadata())
+        values.update(fields)
+        return self.store.open_business(**values)
+
+    def test_create_snapshot_and_domain(self):
+        events = []
+        self.store.subscribe(events.append)
+        ticket = self.business()
+        self.assertEqual(ticket['metadata'], self.metadata())
+        self.assertEqual(ticket['options'], list(model.DEFAULT_BUSINESS_OPTIONS))
+        self.assertEqual(ticket['kind'], model.KIND_BUSINESS)
+        self.assertEqual(ticket['channel'], model.CHANNEL_BUSINESS)
+        self.assertTrue(ticket['resumable'])
+        self.assertEqual(ticket['remember'], [])
+        self.assertEqual(ticket['expires_at'], self.clock.now + 86400)
+        self.assertEqual(events[0]['type'], 'approval.created')
+        self.assertEqual(self.store.get(ticket['id']), ticket)
+        self.assertEqual(self.store.list(session_id='s1'), [ticket])
+        ticket['metadata']['extra']['中文'].append('mutation')
+        self.assertEqual(self.store.get(ticket['id'])['metadata'], self.metadata())
+        for key in ('kind', 'channel'):
+            with self.assertRaises(ValueError):
+                self.open(**{key: model.KIND_BUSINESS if key == 'kind' else model.CHANNEL_BUSINESS})
+
+    def test_metadata_size_boundary_and_missing_bindings(self):
+        for key in model.REQUIRED_BUSINESS_METADATA_KEYS:
+            metadata = self.metadata()
+            del metadata[key]
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.business(metadata=metadata)
+        metadata = self.metadata(padding='')
+        size = len(json.dumps(metadata, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8'))
+        metadata['padding'] = 'x' * (8192 - size)
+        self.assertEqual(self.business(metadata=metadata)['metadata'], metadata)
+        metadata['padding'] += '中'
+        with self.assertRaises(ValueError):
+            self.business(metadata=metadata)
+        self.assertEqual(len(self.store.list()), 1)
+
+    def test_invalid_metadata_and_expiry_rejected(self):
+        nested = 'x'
+        for _ in range(7):
+            nested = [nested]
+        bad = [None, [], self.metadata(revision=True), self.metadata(revision=-1),
+               self.metadata(draft_id=''), self.metadata(action_code='x\n'),
+               self.metadata(payload_sha256='a b'), self.metadata(extra=float('nan')),
+               self.metadata(extra=nested), self.metadata(extra={1: 'bad'})]
+        for metadata in bad:
+            with self.subTest(metadata=metadata), self.assertRaises(ValueError):
+                self.business(metadata=metadata)
+        for expiry in (True, None, '10', 0, -1, 604801, float('nan'), float('inf')):
+            with self.subTest(expiry=expiry), self.assertRaises(ValueError):
+                self.business(expires_sec=expiry)
+        for fields in ({'session_id': ''}, {'session_id': '   '}, {'title': '\x1b[31m\x00 '}):
+            with self.assertRaises(ValueError):
+                self.business(**fields)
+        self.assertEqual(self.store.list(), [])
+
+    def test_option_and_decision_domains_do_not_mix(self):
+        for decision in model.DECISIONS:
+            with self.subTest(decision=decision), self.assertRaises(ValueError):
+                self.business(options=[{'id': decision, 'label': '错误'}])
+        for options in ([], ['approve'], [{'id': 'approve', 'label': ''}],
+                        [{'id': 'approve', 'label': 'x' * 81}],
+                        [{'id': 'approve', 'label': '确认'}] * 2):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.business(options=options)
+        ticket = self.business()
+        for decision in model.DECISIONS:
+            self.assertEqual(self.store.decide(ticket['id'], decision).code, 'invalid_decision')
+        host = self.open()
+        for decision in model.BUSINESS_DECISIONS:
+            self.assertEqual(self.store.decide(host['id'], decision).code, 'invalid_decision')
+            with self.assertRaises(ValueError):
+                self.open(options=[decision])
+        offered = self.business(options=[{'id': 'reject', 'label': '暂不执行'}])
+        self.assertEqual(self.store.decide(offered['id'], 'approve').code, 'not_offered')
+        self.assertTrue(self.store.decide(offered['id'], 'reject').ok)
+        self.assertEqual(model.option_ids(ticket['options']), ['approve', 'reject'])
+        self.assertEqual(model.clean_business_options([{'id': 'approve', 'label': '\x1b[31m确认\x00'}]),
+                         [{'id': 'approve', 'label': '确认'}])
+
+    def test_binding_session_identity_and_final_state(self):
+        ticket = self.business()
+        self.assertEqual(self.store.decide(ticket['id'], 'approve', expected_session_id='other').code,
+                         'session_mismatch')
+        for key in model.REQUIRED_BUSINESS_METADATA_KEYS:
+            self.assertEqual(self.store.decide(ticket['id'], 'approve', expected_metadata={key: 'changed'}).code,
+                             'binding_mismatch')
+        self.assertEqual(self.store.decide(ticket['id'], 'approve', expected_metadata={'revision': True}).code,
+                         'binding_mismatch')
+        self.assertEqual(self.store.decide(ticket['id'], 'approve', expected_metadata=[]).code, 'binding_mismatch')
+        result = self.store.decide(ticket['id'], 'approve', expected_session_id='s1',
+                                   expected_metadata=self.metadata(), decided_by={'via': 'remote', 'device_id': 'paired-1'})
+        self.assertTrue(result.ok)
+        self.assertEqual(result.ticket['state'], 'approved')
+        self.assertEqual(result.ticket['decision'], 'approve')
+        self.assertEqual(result.ticket['metadata'], self.metadata())
+        self.assertEqual(result.ticket['decided_by'], {'via': 'remote', 'device_id': 'paired-1', 'at': self.clock.now})
+        self.assertEqual(self.store.decide(ticket['id'], 'reject').code, 'already_decided')
+        self.assertEqual(self.store.get(ticket['id']), result.ticket)
+        self.assertEqual(self.answers, [])
+
+    def test_host_lifecycle_rules_and_callbacks_are_isolated(self):
+        ticket, host = self.business(), self.open()
+        self.assertEqual([t['id'] for t in self.store.pending_host('s1')], [host['id']])
+        self.assertEqual(self.store.close_turn('s1', 't1'), [host['id']])
+        self.assertEqual(self.store.get(ticket['id'])['state'], 'pending')
+        self.assertFalse(self.store.reattach(ticket['id'], self.answers.append))
+        from unittest.mock import Mock
+        self.store.rules = Mock()
+        self.assertIsNone(self.store.auto_resolve(ticket, tier=policy.TURBO, board_auto_edit=True))
+        self.assertTrue(self.store.decide(ticket['id'], 'approve').ok)
+        self.store.rules.match.assert_not_called()
+        self.store.rules.add.assert_not_called()
+        self.assertEqual(self.answers, [])
+
+    def test_expiry_uses_business_reject(self):
+        ticket = self.business(expires_sec=1)
+        self.clock.now += 1
+        self.assertEqual(self.store.sweep(), [ticket['id']])
+        expired = self.store.get(ticket['id'])
+        self.assertEqual((expired['state'], expired['decision']), ('expired', 'reject'))
+        self.assertEqual(expired['metadata'], self.metadata())
+        self.assertEqual(expired['decided_by']['via'], 'system')
+        self.assertEqual(self.store.decide(ticket['id'], 'approve').code, 'expired')
+
+    def test_restart_preserves_pending_and_decided_business_tickets(self):
+        pending, decided = self.business(), self.business(metadata=self.metadata(revision='v2'))
+        self.store.decide(decided['id'], 'reject', decided_by={'via': 'local', 'device_id': 'mac'})
+        final = self.store.get(decided['id'])
+        recovered = self.make_store()
+        self.assertEqual(recovered.get(pending['id']), pending)
+        self.assertEqual(recovered.get(decided['id']), final)
+        self.assertEqual(recovered.pending_host(), [])
+        self.assertTrue(recovered.decide(pending['id'], 'approve').ok)
+        again = self.make_store()
+        self.assertEqual(again.get(pending['id'])['decision'], 'approve')
+        self.assertEqual(again.get(decided['id'])['metadata'], self.metadata(revision='v2'))
+
+    def test_business_policy_ignores_host_cap_and_denies_feishu(self):
+        from unittest.mock import Mock
+        tier_for, remote_cap = Mock(return_value=policy.TURBO), Mock(return_value=policy.DENY_ONLY)
+        self.store.policy = policy.make_store_policy(tier_for, remote_cap)
+        ticket = self.business()
+        for via in ('local', 'remote', 'system'):
+            self.assertEqual(self.store.options_for(ticket['id'], {'via': via}), ['approve', 'reject'])
+        tier_for.assert_not_called()
+        remote_cap.assert_not_called()
+        for via in ('feishu', 'unknown'):
+            self.assertEqual(self.store.options_for(ticket['id'], {'via': via}), [])
+            self.assertEqual(self.store.decide(ticket['id'], 'approve', decided_by={'via': via}).code, 'forbidden')
+        self.store.policy = None
+        self.assertEqual(self.store.decide(ticket['id'], 'reject', decided_by={'via': 'feishu'}).code, 'forbidden')
+
+    def test_feishu_service_skips_business_cards_and_actions(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        self.addCleanup(lambda: sys.path.remove(str(ROOT / 'scripts')))
+        from tatai.integrations.feishu.service import FeishuService
+        service = FeishuService.__new__(FeishuService)
+        ticket = self.business()
+        service.board = SimpleNamespace(approvals=self.store)
+        service._submit_work = Mock()
+        for event in ('approval.created', 'approval.updated'):
+            service._on_approval_event({'type': event, 'ticket': ticket})
+        service._sync_approval_created(ticket)
+        service._sync_approval_updated(ticket)
+        service._handle_approval_action(SimpleNamespace(ref_id=ticket['id']))
+        service._submit_work.assert_not_called()
+        self.assertEqual(self.store.get(ticket['id'])['state'], 'pending')
 
 
 if __name__ == '__main__':

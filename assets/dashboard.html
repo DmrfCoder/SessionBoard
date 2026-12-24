@@ -1822,6 +1822,12 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
 @media(prefers-reduced-motion:reduce){
   .approval-btn,.permission-pill,.permission-pill .chevron,.permission-option{transition:none}
 }
+
+.approval-card.is-business{border-color:var(--accent,#6366f1)}
+.approval-business-binding{display:grid;gap:6px;padding:10px 12px;border:1px solid var(--border,#e5e7eb);border-radius:8px;margin:10px 0}
+.approval-business-binding-row{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;min-width:0}
+.approval-business-binding-label{font-size:12px;color:var(--muted,#6b7280)}
+.approval-business-binding-value{font-size:12px;overflow-wrap:anywhere;min-width:0}
 /* Settings Console (M4-1), Health Panel (M4-2), First-Run Onboarding Wizard (M4-3),
    and Strict-CSP Relay PDF Preview Card. Harmonized Neutral Zinc commercial design tokens. */
 
@@ -5431,9 +5437,11 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
   function fetchApprovalDetail(net2, ticketId) {
     return requestJson(net2, `/api/approvals/${encodeURIComponent(ticketId)}`, { method: "GET" });
   }
-  function decideApproval(net2, ticketId, { decision, message } = {}) {
+  function decideApproval(net2, ticketId, { decision, message, sessionId, metadata } = {}) {
     const payload = { decision };
     if (typeof message === "string") payload.message = message;
+    if (sessionId !== void 0) payload.session_id = sessionId;
+    if (metadata && typeof metadata === "object" && !Array.isArray(metadata)) payload.metadata = metadata;
     return requestJson(net2, `/api/approvals/${encodeURIComponent(ticketId)}/decide`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -5471,6 +5479,19 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     "deny_with_message",
     "deny_and_stop"
   ]);
+  var BUSINESS_DECISION_ORDER = Object.freeze(["approve", "reject"]);
+  function isBusinessTicket(ticket) {
+    return ticket?.kind === "business_action" || ticket?.channel === "business_api";
+  }
+  function resolveBusinessOptions(ticket) {
+    if (!isBusinessTicket(ticket) || !Array.isArray(ticket.options) || !Array.isArray(ticket.actions)) return [];
+    const defaults = { approve: "确认执行", reject: "暂不执行" };
+    return BUSINESS_DECISION_ORDER.flatMap((id) => {
+      const option = ticket.options.find((opt) => opt && typeof opt === "object" && opt.id === id);
+      if (!option || !ticket.actions.includes(id)) return [];
+      return [{ id, label: typeof option.label === "string" && option.label.trim() ? option.label : defaults[id] }];
+    });
+  }
   var ALLOW_DECISIONS = /* @__PURE__ */ new Set(["allow_once", "allow_session"]);
   var DENY_DECISIONS = /* @__PURE__ */ new Set(["deny", "deny_with_message", "deny_and_stop"]);
   var TERMINAL_STATES = /* @__PURE__ */ new Set(["approved", "denied", "expired", "superseded", "cancelled"]);
@@ -5493,7 +5514,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     return out;
   }
   function isRemoteCappedPending(ticket) {
-    if (!ticket || ticket.state !== "pending") return false;
+    if (isBusinessTicket(ticket) || !ticket || ticket.state !== "pending") return false;
     const actions = filterAllowedActions(ticket.actions);
     if (!actions.length) return false;
     const hasAllow = actions.some((action) => ALLOW_DECISIONS.has(action));
@@ -5511,6 +5532,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     return /看板重启|重启.*作废|重启.*重新发起|重启|restart/i.test(reason);
   }
   function hasTicketDetail(ticket) {
+    if (isBusinessTicket(ticket)) return true;
     const detail = ticket?.detail;
     if (!detail || typeof detail !== "object") return false;
     if (typeof detail.command === "string" && detail.command.length > 0) return true;
@@ -5602,6 +5624,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
   }
   function outcomeKeyForTicket(ticket) {
     if (!ticket) return "cancelled";
+    if (isBusinessTicket(ticket)) {
+      if (ticket.state === "approved") return "business_approved";
+      if (ticket.state === "denied") return "business_rejected";
+    }
     if (ticket.state === "approved") {
       return ticket.decision === "allow_session" ? "approved_session" : "approved_once";
     }
@@ -5639,6 +5665,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
 
   // web/src/approvals/cards.js
   var ACTION_STYLE_CLASS = {
+    approve: "is-primary",
+    reject: "is-danger-outline",
     allow_once: "is-primary",
     allow_session: "is-secondary",
     deny: "is-danger-outline",
@@ -5890,7 +5918,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     }
     function buildMetaBadges(ticket, permissionsSnapshot) {
       const meta = makeEl(doc2, "div", "approval-meta");
-      const kind = ticket.kind || "other";
+      const kind = isBusinessTicket(ticket) ? "business_action" : ticket.kind || "other";
       meta.append(makeEl(doc2, "span", `approval-kind is-kind-${kind}`, t(`approvals.kinds.${kind}`, void 0, t("approvals.kinds.other", void 0, "其他操作"))));
       if (ticket.tool) {
         meta.append(makeEl(doc2, "code", "approval-tool", ticket.tool));
@@ -5900,13 +5928,37 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       }
       return meta;
     }
+    function buildBusinessBindingBlock(ticket) {
+      const block = makeEl(doc2, "div", "approval-business-binding");
+      const fields = [
+        ["action_code", "businessActionCode", "动作编号"],
+        ["revision", "businessRevision", "版本"],
+        ["draft_id", "businessDraftId", "草稿编号"],
+        ["payload_sha256", "businessPayloadSha256", "摘要指纹"]
+      ];
+      for (const [field, key, fallback] of fields) {
+        const value = ticket.metadata?.[field];
+        if (value === void 0 || value === null) continue;
+        const raw = String(value);
+        const row = makeEl(doc2, "div", "approval-business-binding-row");
+        row.append(makeEl(doc2, "span", "approval-business-binding-label", t(`approvals.${key}`, void 0, fallback)));
+        const compact = field === "payload_sha256" && raw.length > 24 ? `${raw.slice(0, 12)}…${raw.slice(-12)}` : raw;
+        const text = makeEl(doc2, "code", "approval-business-binding-value", compact);
+        text.title = raw;
+        row.append(text);
+        block.append(row);
+      }
+      return block;
+    }
     function buildPendingCard(ticket, permissionsSnapshot) {
-      const card = makeEl(doc2, "article", "approval-card is-pending");
+      const business = isBusinessTicket(ticket);
+      const card = makeEl(doc2, "article", "approval-card is-pending" + (business ? " is-business" : ""));
+      if (business) card.dataset.ticketKind = "business_action";
       card.dataset.ticketId = ticket.id;
       card.dataset.state = "pending";
       const head = makeEl(doc2, "div", "approval-card-head");
       const headLeft = makeEl(doc2, "div", "approval-card-head-left");
-      headLeft.append(makeEl(doc2, "span", "approval-status-pill is-pending", t("approvals.pendingBadge", void 0, "待审批")));
+      headLeft.append(makeEl(doc2, "span", "approval-status-pill is-pending", business ? t("approvals.businessPendingBadge", void 0, "待授权") : t("approvals.pendingBadge", void 0, "待审批")));
       headLeft.append(buildMetaBadges(ticket, permissionsSnapshot));
       head.append(headLeft);
       const countdown = formatCountdown(ticket.expires_at, now());
@@ -5923,8 +5975,13 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       }
       card.append(head);
       card.append(makeEl(doc2, "h4", "approval-title", ticket.title || ticket.tool || t("approvals.defaultTitle", void 0, "权限请求")));
-      const body = buildDetailContent(ticket);
-      if (body.children.length) card.append(body);
+      if (business) {
+        if (ticket.summary) card.append(makeEl(doc2, "p", "approval-summary", ticket.summary));
+        card.append(buildBusinessBindingBlock(ticket));
+      } else {
+        const body = buildDetailContent(ticket);
+        if (body.children.length) card.append(body);
+      }
       if (isRemoteCappedPending(ticket)) {
         const capNotice = makeEl(
           doc2,
@@ -5941,7 +5998,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         noticeEl.setAttribute("role", "alert");
         card.append(noticeEl);
       }
-      const actions = filterAllowedActions(ticket.actions);
+      const businessOptions = business ? resolveBusinessOptions(ticket) : [];
+      const actions = business ? businessOptions.map((opt) => opt.id) : filterAllowedActions(ticket.actions);
       const busyDecision = submittingByTicket.get(ticket.id) || null;
       const actionsBar = makeEl(doc2, "div", "approval-card-actions");
       for (const action of actions) {
@@ -5949,7 +6007,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           doc2,
           "button",
           `approval-btn ${ACTION_STYLE_CLASS[action] || "is-secondary"}`,
-          busyDecision === action ? t("approvals.submitting", void 0, "提交中…") : t(`approvals.actions.${action}`, void 0, action)
+          busyDecision === action ? t("approvals.submitting", void 0, "提交中…") : business ? businessOptions.find((opt) => opt.id === action).label : t(`approvals.actions.${action}`, void 0, action)
         );
         btn.type = "button";
         btn.dataset.decision = action;
@@ -6072,8 +6130,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       return card;
     }
     function buildTerminalCard(ticket, permissionsSnapshot) {
+      const business = isBusinessTicket(ticket);
       const state = ticket.state || "cancelled";
-      const details = makeEl(doc2, "details", `approval-card is-terminal is-state-${state}`);
+      const details = makeEl(doc2, "details", `approval-card is-terminal is-state-${state}${business ? " is-business" : ""}`);
+      if (business) details.dataset.ticketKind = "business_action";
       details.dataset.ticketId = ticket.id;
       details.dataset.state = state;
       details.open = expandedTerminalIds.has(ticket.id);
@@ -6084,7 +6144,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const outcomeKey = outcomeKeyForTicket(ticket);
       const outcomeText = t(`approvals.outcomes.${outcomeKey}`, void 0, outcomeKey);
       const viaText = ticket.decided_by ? viaLabel(ticket.decided_by, t) : "";
-      const deliveryFailed = typeof ticket.delivery === "string" && ticket.delivery.startsWith("failed");
+      const deliveryFailed = !isBusinessTicket(ticket) && typeof ticket.delivery === "string" && ticket.delivery.startsWith("failed");
       const summary = makeEl(doc2, "summary", "approval-terminal-summary");
       summary.append(makeEl(doc2, "span", `approval-status-pill is-${state}`, outcomeText));
       summary.append(makeEl(doc2, "span", "approval-terminal-title", ticket.title || ticket.tool || t("approvals.defaultTitle", void 0, "权限请求")));
@@ -6129,8 +6189,13 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         resMeta.append(makeEl(doc2, "div", "approval-resolution-line", t("approvals.reasonLabelPrefix", { reason: ticket.state_reason }, `状态说明：${ticket.state_reason}`)));
       }
       body.append(resMeta);
-      const detailContent = buildDetailContent(ticket);
-      if (detailContent.children.length) body.append(detailContent);
+      if (business) {
+        if (ticket.summary) body.append(makeEl(doc2, "p", "approval-summary", ticket.summary));
+        body.append(buildBusinessBindingBlock(ticket));
+      } else {
+        const detailContent = buildDetailContent(ticket);
+        if (detailContent.children.length) body.append(detailContent);
+      }
       details.append(body);
       return details;
     }
@@ -6146,8 +6211,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         if (ticket.state === "approved") approved += 1;
         else if (ticket.state === "denied") denied += 1;
         else other += 1;
-        if (ticket.kind && ticket.kind !== "command") allCommands = false;
-        const deliveryFailed = typeof ticket.delivery === "string" && ticket.delivery.startsWith("failed");
+        if (ticket.kind !== "command" || isBusinessTicket(ticket)) allCommands = false;
+        const deliveryFailed = !isBusinessTicket(ticket) && typeof ticket.delivery === "string" && ticket.delivery.startsWith("failed");
         const hasNotice = Boolean(noticeByTicket.get(ticket.id)?.text);
         if (deliveryFailed || hasNotice || expandedTerminalIds.has(ticket.id)) {
           needsAttention = true;
@@ -6216,7 +6281,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const groupKey = String(options.sessionId || "__default__");
       const latestUserTime = Number(options.latestUserMessageTime || 0);
       const activeTerminal = latestUserTime > 0 ? terminal.filter((ticket) => {
-        const deliveryFailed = typeof ticket.delivery === "string" && ticket.delivery.startsWith("failed");
+        const deliveryFailed = !isBusinessTicket(ticket) && typeof ticket.delivery === "string" && ticket.delivery.startsWith("failed");
         if (deliveryFailed || noticeByTicket.get(ticket.id)?.text) return true;
         const tSec = ticketTimeSec(ticket);
         return tSec <= 0 || tSec >= latestUserTime - 2;
@@ -7168,7 +7233,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const original = (ticketsBySession.get(sid) || []).find((ticket) => ticket.id === ticketId);
       if (original && original.state !== "pending") return null;
       const isVisible = () => scope === deviceScope() && activeScope === scope && selectedSessionId === sid;
-      submittingDecisions.set(key, { scope, sid, ticketId });
+      submittingDecisions.set(key, { scope, sid, ticketId, business: isBusinessTicket(original) });
       cards.setNotice(ticketId, null);
       if (selectedSessionId === sid) renderCurrentStream();
       let result = null;
@@ -7189,15 +7254,19 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       try {
         const res = await decideApproval(net2, ticketId, {
           decision,
-          ...typeof message === "string" ? { message } : {}
+          ...typeof message === "string" ? { message } : {},
+          ...isBusinessTicket(original) ? {
+            sessionId: original.session_id,
+            metadata: Object.fromEntries(["draft_id", "action_code", "revision", "payload_sha256"].map((key2) => [key2, original.metadata?.[key2]]))
+          } : {}
         });
         result = res;
         if (res.ok) {
-          const ticket = res.data?.ticket || original && { ...original, state: decision.startsWith("deny") ? "denied" : "approved", decision, message, actions: [] };
+          const ticket = res.data?.ticket || original && { ...original, state: decision === "reject" || decision.startsWith("deny") ? "denied" : "approved", decision, message, actions: [] };
           settle(ticket);
           if (scope !== deviceScope() || activeScope !== scope) return result;
           cards.clearDraft(ticketId);
-          if (res.data?.delivered === false) {
+          if (res.data?.delivered === false && !isBusinessTicket(ticket || original)) {
             const reason = ticket?.delivery || res.data?.message || t("approvals.hostDisconnected", void 0, "宿主连接已断开");
             cards.setNotice(ticketId, {
               type: "warn",
@@ -7292,8 +7361,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     function hasPendingTickets(sessionId) {
       if (!sessionId) return false;
       if (activeScope !== deviceScope()) return false;
-      if ([...submittingDecisions.values()].some((entry) => entry.scope === activeScope && entry.sid === sessionId)) return true;
-      return decisionDisplay(sessionId, ticketsBySession.get(sessionId) || []).some((ticket) => ticket?.state === "pending");
+      if ([...submittingDecisions.values()].some((entry) => entry.scope === activeScope && entry.sid === sessionId && !entry.business)) return true;
+      return decisionDisplay(sessionId, ticketsBySession.get(sessionId) || []).some((ticket) => ticket?.state === "pending" && !isBusinessTicket(ticket));
     }
     function getSessionTickets(sessionId) {
       return activeScope === deviceScope() ? decisionDisplay(sessionId, ticketsBySession.get(sessionId) || []) : [];
@@ -11738,6 +11807,11 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       defaultTitle: "权限请求",
       hostDisconnected: "宿主连接已断开",
       pendingBadge: "待审批",
+      businessPendingBadge: "待授权",
+      businessActionCode: "动作编号",
+      businessRevision: "版本",
+      businessDraftId: "草稿编号",
+      businessPayloadSha256: "摘要指纹",
       restartBadge: "重启作废",
       waitingInBoard: "{host} 正在等待你在上方审批卡中处理。",
       countdownRemaining: "剩余 {time}",
@@ -11777,6 +11851,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       messageLabelPrefix: "附带说明：{message}",
       reasonLabelPrefix: "状态说明：{reason}",
       kinds: {
+        business_action: "业务授权",
         command: "命令执行",
         file_change: "文件修改",
         network: "网络请求",
@@ -11793,6 +11868,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         move: "移动"
       },
       actions: {
+        approve: "确认执行",
+        reject: "暂不执行",
         allow_once: "批准一次",
         allow_session: "本会话同类放行",
         deny: "拒绝",
@@ -11800,6 +11877,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         deny_and_stop: "拒绝并停止本轮"
       },
       outcomes: {
+        business_approved: "已授权执行",
+        business_rejected: "暂不执行",
         approved_once: "已批准",
         approved_session: "已本会话放行",
         denied: "已拒绝",
@@ -11925,6 +12004,16 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
 
   // web/src/i18n/en-US.js
   var EN_US = {
+    approvals: {
+      businessPendingBadge: "Awaiting authorization",
+      businessActionCode: "Action code",
+      businessRevision: "Revision",
+      businessDraftId: "Draft ID",
+      businessPayloadSha256: "Payload fingerprint",
+      kinds: { business_action: "Business authorization" },
+      actions: { approve: "Confirm execution", reject: "Do not execute yet" },
+      outcomes: { business_approved: "Execution authorized", business_rejected: "Not authorized" }
+    },
     common: {
       copied: "Copied",
       copyFailed: "Copy failed"
