@@ -337,6 +337,8 @@ function loadBuiltI18n() {
     document: {querySelector: () => null},
     fetch: () => Promise.resolve({ok: true}),
     EventSource: class {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
   };
   vm.createContext(ctx);
   vm.runInContext(m[1], ctx);
@@ -1696,4 +1698,65 @@ test('renderMarkdown disables single-tilde strikethrough for numeric ranges whil
   assert.equal(carouselDels.length, 1, 'preview carousel markdown must share double-tilde-only rule');
   assert.equal(carouselDels[0].textContent, '废弃项');
   assert.ok(previewCarousel.textContent.includes('4~7 天与 8~14 天'));
+});
+
+test('renderMarkdown renders CJK punctuation-adjacent emphasis and strikethrough without breaking code or math', () => {
+  const h = createHarness();
+
+  // 1. Exact user-reported pattern: CJK period before closing ** immediately followed by ASCII word
+  const reportBox = makeEl('div');
+  h.scope.renderMarkdown(
+    reportBox,
+    '- **触达承接**\n  - **26年：在系统限制与合规收紧下，三端稳住 Push 与桌面/厂商触达大盘，同步推进鸿蒙生态起步、秒开体验验证与 AI 提效试跑。**Push 三端累计上线 99 项策略覆盖 16 个 App',
+  );
+  const reportStrongs = reportBox.querySelectorAll('strong').map((el) => el.textContent);
+  assert.deepEqual(reportStrongs, [
+    '触达承接',
+    '26年：在系统限制与合规收紧下，三端稳住 Push 与桌面/厂商触达大盘，同步推进鸿蒙生态起步、秒开体验验证与 AI 提效试跑。',
+  ]);
+  assert.ok(!reportBox.textContent.includes('**'), 'no raw ** markers should leak into rendered text');
+
+  // 2. CJK quotes, brackets, colons, ASCII symbols, inline code, links, and multi-span sentences
+  const cjkCases = [
+    ['起草了**「触达承接」**的草稿', ['「触达承接」']],
+    ['推进**“秒开”**体验与**(Beta)**版本', ['“秒开”', '(Beta)']],
+    ['拿到**+0.1885%**增益，**26年：**Push 三端', ['+0.1885%', '26年：']],
+    ['中文**（括号）**中文与**第一段。**Push 三端**重点**。', ['（括号）', '第一段。', '重点']],
+    ['前文**「词A」**中间**「词B」**后文', ['「词A」', '「词B」']],
+    ['中文**`code`**中文与中文**[链接](https://example.com)**中文', ['code', '链接']],
+    ['Push**「秒开」**方案与推进**"Beta"**版', ['「秒开」', '"Beta"']],
+  ];
+  for (const [md, expectedStrongs] of cjkCases) {
+    const box = makeEl('div');
+    h.scope.renderMarkdown(box, md);
+    assert.deepEqual(box.querySelectorAll('strong').map((el) => el.textContent), expectedStrongs, `strong mismatch for: ${md}`);
+    assert.ok(!box.textContent.includes('**'), `raw ** leaked for: ${md}`);
+  }
+
+  // 3. Italic, bold-italic, nesting, and CJK-adjacent double-tilde strikethrough
+  const nestedBox = makeEl('div');
+  h.scope.renderMarkdown(
+    nestedBox,
+    '中文*「斜体」*中文；***粗斜体。***后文；**外层（*斜体*）**正文；*外层，**加粗**，结束。*正文；这是~~「旧方案」~~新方案，~~旧方案。~~新方案',
+  );
+  assert.ok(!nestedBox.textContent.includes('*'), 'no raw * markers should leak in nested CJK emphasis');
+  assert.ok(!nestedBox.textContent.includes('~~'), 'no raw ~~ markers should leak in CJK strikethrough');
+  assert.deepEqual(nestedBox.querySelectorAll('del').map((el) => el.textContent), ['「旧方案」', '旧方案。']);
+
+  // 4. Negative safety checks: code spans, escaped asterisks, math/Python expressions, underscores
+  const safeCases = [
+    ['代码里的 `**不要改。**Push` 保持原样', '**不要改。**Push'],
+    ['\\*\\*转义。\\*\\*Push', '**转义。**Push'],
+    ['2 * 3 * 4 = 24', '2 * 3 * 4 = 24'],
+    ['a*(b+c)*d', 'a*(b+c)*d'],
+    ['a**(b+1) + c**(d+1)', 'a**(b+1) + c**(d+1)'],
+    ['foo_bar_baz', 'foo_bar_baz'],
+  ];
+  for (const [md, expectedText] of safeCases) {
+    const safeBox = makeEl('div');
+    h.scope.renderMarkdown(safeBox, md);
+    assert.equal(safeBox.querySelectorAll('strong').length, 0, `must not produce <strong> for: ${md}`);
+    assert.equal(safeBox.querySelectorAll('em').length, 0, `must not produce <em> for: ${md}`);
+    assert.ok(safeBox.textContent.includes(expectedText), `text must remain intact for: ${md}`);
+  }
 });

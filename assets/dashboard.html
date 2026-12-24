@@ -38681,6 +38681,51 @@ function messageNode(item,msgKey='',renderContext=null){
 
 let boardMarkedRef=null,boardMarkedParser=null;
 
+// CJK-friendly CommonMark emphasis (* / ** / ***) and double-tilde strikethrough (~~) rules.
+// Standard CommonMark rejects delimiter runs where punctuation touches non-whitespace text without
+// spaces (e.g. "**...试跑。**Push", "起草了**「触达承接」**的草稿", "拿到**+0.1885%**增益",
+// "中文**`code`**中文"), causing raw ** / ~~ markers to leak in CJK prose.
+const MD_CJK_CHAR_SRC='[\\p{sc=Han}\\p{sc=Hiragana}\\p{sc=Katakana}\\p{sc=Hangul}]';
+const MD_CJK_PUNCT_SRC='[\\u3001-\\u303F\\uFF01-\\uFF0F\\uFF1A-\\uFF20\\uFF3B-\\uFF40\\uFF5B-\\uFF65\\u2018\\u2019\\u201C\\u201D\\u2014\\u2026\\u00B7\\uFE10-\\uFE1F\\uFE30-\\uFE6F]';
+const MD_OPEN_PUNCT_SRC='[\\p{Ps}\\p{Pi}]';
+const MD_PUNCT_NO_TILDE='(?!~)[\\p{P}\\p{S}]';
+const MD_PUNCT_SPACE_NO_TILDE='(?!~)[\\s\\p{P}\\p{S}]';
+const MD_NOT_PUNCT_SPACE_NO_TILDE='(?:[^\\s\\p{P}\\p{S}]|~)';
+const MD_CJK_CHAR_RE=new RegExp('^'+MD_CJK_CHAR_SRC+'$','u');
+const MD_CJK_PUNCT_RE=new RegExp('^'+MD_CJK_PUNCT_SRC+'$','u');
+const MD_CJK_NON_OPEN_PUNCT='(?![*~])(?!'+MD_OPEN_PUNCT_SRC+')'+MD_CJK_PUNCT_SRC;
+const MD_ANY_NON_OPEN_PUNCT_AST='(?![*~])(?!'+MD_OPEN_PUNCT_SRC+')'+MD_PUNCT_NO_TILDE;
+const MD_EM_STRONG_L_AST=new RegExp('^\\*+(?:((?!\\*)'+MD_PUNCT_NO_TILDE+')|([^\\s*]))?','u');
+const MD_EM_STRONG_R_AST=new RegExp(
+  '^[^_*]*?__[^_*]*?\\*[^_*]*?(?=__)'
+  +'|[^*]+(?=[^*])'
+  +'|(?!\\*)'+MD_PUNCT_NO_TILDE+'(\\*+)(?=[\\s]|$)'
+  +'|'+MD_NOT_PUNCT_SPACE_NO_TILDE+'(\\*+)(?!\\*)(?='+MD_PUNCT_SPACE_NO_TILDE+'|$)'
+  +'|(?:'+MD_CJK_NON_OPEN_PUNCT+'(\\*+)(?='+MD_NOT_PUNCT_SPACE_NO_TILDE+')'
+    +'|'+MD_ANY_NON_OPEN_PUNCT_AST+'(\\*+)(?='+MD_CJK_CHAR_SRC+'))'
+  +'|(?!\\*)'+MD_PUNCT_SPACE_NO_TILDE+'(\\*+)(?='+MD_NOT_PUNCT_SPACE_NO_TILDE+')'
+  +'|[\\s](\\*+)(?!\\*)(?='+MD_PUNCT_NO_TILDE+')'
+  +'|(?!\\*)'+MD_PUNCT_NO_TILDE+'(\\*+)(?!\\*)(?='+MD_PUNCT_NO_TILDE+')'
+  +'|'+MD_NOT_PUNCT_SPACE_NO_TILDE+'(\\*+)(?='+MD_NOT_PUNCT_SPACE_NO_TILDE+')',
+  'gu'
+);
+const MD_PUNCT_ALL='[\\p{P}\\p{S}]';
+const MD_PUNCT_SPACE_ALL='[\\s\\p{P}\\p{S}]';
+const MD_NOT_PUNCT_SPACE_ALL='[^\\s\\p{P}\\p{S}]';
+const MD_DEL_L=new RegExp('^~~(?:((?!~)'+MD_PUNCT_ALL+')|[^\\s~])','u');
+const MD_DEL_R=new RegExp(
+  '^[^~]+(?=[^~])'
+  +'|(?!~)'+MD_PUNCT_ALL+'(~~)(?=[\\s]|$)'
+  +'|'+MD_NOT_PUNCT_SPACE_ALL+'(~~)(?!~)(?='+MD_PUNCT_SPACE_ALL+'|$)'
+  +'|(?:'+MD_CJK_NON_OPEN_PUNCT+'(~~)(?!~)(?='+MD_NOT_PUNCT_SPACE_ALL+')'
+    +'|(?![~])(?!'+MD_OPEN_PUNCT_SRC+')'+MD_PUNCT_ALL+'(~~)(?!~)(?='+MD_CJK_CHAR_SRC+'))'
+  +'|(?!~)'+MD_PUNCT_SPACE_ALL+'(~~)(?='+MD_NOT_PUNCT_SPACE_ALL+')'
+  +'|[\\s](~~)(?!~)(?='+MD_PUNCT_ALL+')'
+  +'|(?!~)'+MD_PUNCT_ALL+'(~~)(?!~)(?='+MD_PUNCT_ALL+')'
+  +'|'+MD_NOT_PUNCT_SPACE_ALL+'(~~)(?='+MD_NOT_PUNCT_SPACE_ALL+')',
+  'gu'
+);
+
 function parseMarkdownHtml(source){
   if(typeof marked==='undefined')return '';
   if(typeof marked.Marked==='function'){
@@ -38692,9 +38737,93 @@ function parseMarkdownHtml(source){
         gfm:true,
         breaks:true,
         tokenizer:{
-          del(src){
+          emStrong(src,maskedSrc,prevChar=''){
+            if(!src.startsWith('*'))return false;
+            let match=MD_EM_STRONG_L_AST.exec(src);
+            if(!match||(!match[1]&&!match[2]))return;
+            const punctAfter=match[1]||'';
+            if(
+              !punctAfter
+              ||!prevChar
+              ||this.rules.inline.punctuation.exec(prevChar)
+              ||MD_CJK_CHAR_RE.test(prevChar)
+              ||MD_CJK_PUNCT_RE.test(punctAfter)
+            ){
+              const lLength=[...match[0]].length-1;
+              let rDelim,rLength,delimTotal=lLength,midDelimTotal=0;
+              const isSamePrev=prevChar==='*';
+              MD_EM_STRONG_R_AST.lastIndex=0;
+              maskedSrc=maskedSrc.slice(-1*src.length+lLength);
+              while((match=MD_EM_STRONG_R_AST.exec(maskedSrc))!==null){
+                rDelim=match[1]||match[2]||match[3]||match[4]||match[5]||match[6]||match[7]||match[8];
+                if(!rDelim)continue;
+                rLength=[...rDelim].length;
+                if(match[5]||match[6]){
+                  delimTotal+=rLength;
+                  continue;
+                }else if(match[3]||match[4]){
+                  if(lLength%3&&!((lLength+rLength)%3)){
+                    delimTotal+=rLength;
+                    continue;
+                  }
+                  if(isSamePrev)break;
+                }else if(match[7]||match[8]){
+                  if(lLength%3&&!((lLength+rLength)%3)){
+                    midDelimTotal+=rLength;
+                    continue;
+                  }
+                  if(isSamePrev)break;
+                }
+                delimTotal-=rLength;
+                if(delimTotal>0)continue;
+                rLength=Math.min(rLength,rLength+delimTotal+midDelimTotal);
+                const lastCharLength=[...match[0]][0].length;
+                const raw=src.slice(0,lLength+match.index+lastCharLength+rLength);
+                if(Math.min(lLength,rLength)%2){
+                  const text=raw.slice(1,-1);
+                  return{type:'em',raw,text,tokens:this.lexer.inlineTokens(text)};
+                }
+                const text=raw.slice(2,-2);
+                return{type:'strong',raw,text,tokens:this.lexer.inlineTokens(text)};
+              }
+            }
+            return;
+          },
+          del(src,maskedSrc,prevChar=''){
             if(!src.startsWith('~~')||src.startsWith('~~~'))return;
-            return false;
+            let match=MD_DEL_L.exec(src);
+            if(!match)return;
+            const punctAfter=match[1]||'';
+            if(
+              !punctAfter
+              ||!prevChar
+              ||this.rules.inline.punctuation.exec(prevChar)
+              ||MD_CJK_CHAR_RE.test(prevChar)
+              ||MD_CJK_PUNCT_RE.test(punctAfter)
+            ){
+              const lLength=2;
+              let rDelim,rLength,delimTotal=lLength;
+              MD_DEL_R.lastIndex=0;
+              maskedSrc=maskedSrc.slice(-1*src.length+lLength);
+              while((match=MD_DEL_R.exec(maskedSrc))!==null){
+                rDelim=match[1]||match[2]||match[3]||match[4]||match[5]||match[6]||match[7]||match[8];
+                if(!rDelim)continue;
+                rLength=[...rDelim].length;
+                if(rLength!==lLength)continue;
+                if(match[5]||match[6]){
+                  delimTotal+=rLength;
+                  continue;
+                }
+                delimTotal-=rLength;
+                if(delimTotal>0)continue;
+                rLength=Math.min(rLength,rLength+delimTotal);
+                const lastCharLength=[...match[0]][0].length;
+                const raw=src.slice(0,lLength+match.index+lastCharLength+rLength);
+                const text=raw.slice(lLength,-lLength);
+                return{type:'del',raw,text,tokens:this.lexer.inlineTokens(text)};
+              }
+            }
+            return;
           }
         }
       });
