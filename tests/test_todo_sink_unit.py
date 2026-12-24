@@ -194,6 +194,20 @@ class ConfigTests(IsolatedCase):
 
 
 class SchemaTests(IsolatedCase):
+    def test_l4_bool_compatibility_and_self_meta_rejection(self):
+        for base in (event(), fact_event(), event(kind='close')):
+            with self.subTest(kind=base['event_type']):
+                self.assertTrue(schema.validate_event(dict(base, is_l4=True))['is_l4'])
+                for bad in (1, None, 'true'):
+                    with self.assertRaises(ValueError):
+                        schema.validate_event(dict(base, is_l4=bad))
+                with self.assertRaises(ValueError):
+                    schema.validate_event(dict(base, is_self_meta=True))
+        closed = schema.build_sanitized_excluded_close_event(node='devbox', session_id='s', event_seq=1,
+                                                            ui_base_url='http://localhost:19001')
+        self.assertEqual((closed['title'], closed['project_name'], closed['close_reason']),
+                         ('Excluded session', 'excluded', 'Session excluded from Todo sync'))
+
     def test_libra_draft_tiers_and_object_specific_restrictions(self):
         draft = watch_event(tier='action_now', next_action='前往 Libra 提审启动')
         self.assertNotIn('watch_condition', draft)
@@ -253,7 +267,7 @@ class SchemaTests(IsolatedCase):
         for field in ('project_name', 'source_url', 'artifacts'):
             self.assertNotIn(field, minimal)
         invalid = [{'title': ''}, {'summary': ''}, {'title': 'x' * 151}, {'summary': 'x' * 401},
-                   {'artifacts': ['x'] * 21}, {'artifacts': ['x' * 121]}, {'is_l4': True},
+                   {'artifacts': ['x'] * 21}, {'artifacts': ['x' * 121]},
                    {'is_self_meta': True}, {'tier': 'watching'}, {'next_action': 'Review'},
                    {'watch_condition': 'Tomorrow'}, {'close_reason': 'Done'}]
         for change in invalid:
@@ -263,15 +277,15 @@ class SchemaTests(IsolatedCase):
     def test_artifact_extraction_security_and_technical_tokens(self):
         arts = schema.extract_artifacts('日志 /Users/u/Downloads/1223_honor.txt 版本 3.9.49-rc.1.1-bugfix '
             '分支 dev_v3.9.49 /service/settings/v3 `missing_shared_tag` `1128` `【抖音推送】测试` '
-            '`>= 41.0.0` 10.37.0.157 config.yaml settings.yml build.gradle Cargo.toml '
-            '/code/Push_Android2/private.java /code/Push_Android_L3）/safe.kt token=fixture-only-value')
+            '`>= 41.0.0` 192.0.2.10 config.yaml settings.yml build.gradle Cargo.toml '
+            '/code/Push_Android2/private.java /code/Push_Android_L3）/safe.kt token=fixture-only-value secret=fixturesecret password=fixturepassword cookie=fixturecookie Bearer fixturebearer')
         for value in ('1223_honor.txt', '3.9.49-rc.1.1-bugfix', 'dev_v3.9.49',
-                      '/service/settings/v3', 'missing_shared_tag', 'config.yaml', 'safe.kt'):
+                      '/service/settings/v3', 'missing_shared_tag', 'config.yaml', 'safe.kt', 'private.java'):
             self.assertIn(value, arts)
-        for value in ('1128', 'private.java', '10.37.0.157'):
+        for value in ('1128', '192.0.2.10'):
             self.assertNotIn(value, arts)
-        self.assertFalse(any('/Users/' in a or 'token' in a or '抖音' in a for a in arts))
-        self.assertFalse(schema._NON_L3_PUSH.search('Push_Android_L3）'))
+        self.assertFalse(any('/Users/' in a or '抖音' in a or any(word in a.lower() for word in
+                             ('token', 'secret', 'password', 'cookie', 'bearer')) for a in arts))
 
     def test_object_redacted_close_and_mixed_batch_boundaries(self):
         closed = schema.build_sanitized_excluded_close_event(node='devbox', session_id='session-1',
@@ -469,7 +483,7 @@ class FilterTests(IsolatedCase):
                 self.assertEqual(filters.classify_external_watches({}, assistant_text=text), [])
         self.assertEqual(filters.classify_external_watches({}, assistant_text='已启动实验6120665',
                                                          user_text='什么是实验'), [])
-        self.assertEqual(filters.classify_external_watches({'is_l4': True}, assistant_text='已启动实验6120665'), [])
+        self.assertEqual(len(filters.classify_external_watches({'is_l4': True}, assistant_text='已启动实验6120665')), 1)
 
     def test_completion_fact_evidence_and_negative_matrix(self):
         for text in ('已定位日志根因', '已完成修复', '已推送远程分支', '已升级 SDK 到3.9.49', '已完成核验报告',
@@ -483,20 +497,40 @@ class FilterTests(IsolatedCase):
         for text in ('纯问答', '纯方案讨论', '尚未完成修复', '修复失败', '请用户确认修复操作'):
             with self.subTest(text=text):
                 self.assertIsNone(filters.classify_completion_fact({}, assistant_text=text))
-        for ctx in ({'is_l4': True}, {'cwd': '/code/Push_Android2'}, {'privacy_excluded': True},
+        for ctx in ({'privacy_excluded': True},
                     {'cwd': '/code/PersonalAI'}):
             self.assertIsNone(filters.classify_completion_fact(ctx, assistant_text='已完成修复'))
         self.assertIsNone(filters.classify_completion_fact({}, assistant_text='已完成修复', user_text='什么是修复'))
 
-    def test_l4_and_non_l3_push_paths_are_lexically_filtered(self):
-        self.assertTrue(filters.evaluate_exclusion({'is_l4': True}).is_l4)
-        for name in ('Push_Android', 'Push_Android2', 'Push_Android3', 'Push_Android3_fix'):
-            with self.subTest(name=name):
-                result = filters.evaluate_exclusion({'cwd': '/code/' + name})
-                self.assertTrue(result.excluded)
-                self.assertTrue(result.is_l4)
-        for name in ('Push_Android_L3', 'Push_Android_L3_2'):
-            self.assertFalse(filters.evaluate_exclusion({'cwd': '/code/' + name}).excluded)
+    def test_l4_and_non_l3_push_metadata_no_longer_exclude(self):
+        contexts = [{'is_l4': True}, {'security_level': 'L4'}, {'archive_level': 'l4'},
+                    {'topic_meta': {'title': 'L4 investigation'}}]
+        contexts += [{'cwd': '/code/' + name} for name in
+                     ('Push_Android', 'Push_Android2', 'Push_Android3', 'Push_Android3_fix', 'Push_Android_L3')]
+        for ctx in contexts:
+            with self.subTest(ctx=ctx):
+                result = filters.evaluate_exclusion(ctx)
+                self.assertFalse(result.excluded)
+                self.assertFalse(result.is_l4)
+                self.assertIsNotNone(filters.classify_completion_fact(ctx, assistant_text='已完成修复'))
+                self.assertEqual(len(filters.classify_external_watches(ctx, assistant_text='已启动实验6120665')), 1)
+
+    def test_evidence_keeps_push_paths_but_redacts_credentials_home_and_ip(self):
+        text = '/code/Push_Android2/private.java /Users/u/Downloads/log.txt 192.0.2.10 '
+        text += 'token=fixturetoken secret=fixturesecret password=fixturepassword cookie=fixturecookie Bearer fixturebearer'
+        safe = filters._safe_completion_evidence(text)
+        self.assertIn('/code/Push_Android2/private.java', safe)
+        for value in ('/Users/u/', '192.0.2.10', 'fixturetoken', 'fixturesecret',
+                      'fixturepassword', 'fixturecookie', 'fixturebearer'):
+            self.assertNotIn(value, safe)
+
+    def test_privacy_bridge_self_exclusions_still_block_classifiers(self):
+        for ctx in ({'privacy_excluded': True}, {'knowledge_excluded': True}, {'cwd': '/code/PersonalAI'},
+                    {'source_kind': 'feishu_group'}, {'workspace_kind': 'tower_agent_workspace'}):
+            self.assertEqual(filters.classify_external_watches(ctx, assistant_text='已启动实验6120665'), [])
+            self.assertIsNone(filters.classify_completion_fact(ctx, assistant_text='已完成修复'))
+        self.assertTrue(filters.evaluate_exclusion({'session_id': 's'},
+                        blacklist={'excluded_session_ids': ['s']}).excluded)
 
     def test_blacklist_dimensions_and_knowledge_flags(self):
         cases = [('excluded_paths', '/private/work', {'cwd': '/private/work/child'}),
@@ -560,6 +594,18 @@ class FilterTests(IsolatedCase):
 
 
 class StoreTests(IsolatedCase):
+    def test_drop_outbox_item_compare_and_swap(self):
+        store = TodoSinkStore(self.data)
+        first = event()
+        store.enqueue_event(first, now=1)
+        self.assertFalse(store.drop_outbox_item(first['canonical_key'], 'wrong'))
+        self.assertEqual(len(store.list_pending_outbox()), 1)
+        replacement = event(seq=2)
+        store.enqueue_event(replacement, now=1)
+        self.assertFalse(store.drop_outbox_item(first['canonical_key'], first['event_id']))
+        self.assertTrue(store.drop_outbox_item(replacement['canonical_key'], replacement['event_id']))
+        self.assertEqual(store.list_pending_outbox(), [])
+
     def test_three_namespaces_fact_ack_and_excluded_cleanup(self):
         store = TodoSinkStore(self.data)
         for e in (event(), watch_event(), fact_event()):
@@ -926,7 +972,7 @@ class EvaluatorTests(IsolatedCase):
         return result
 
     def test_exclusion_precedes_archive_waiting_deployment_and_natural(self):
-        result = self.evaluate(self.context(exclusion_reasons=('l4',), is_l4=True, archived=True,
+        result = self.evaluate(self.context(exclusion_reasons=('privacy_blacklist',), is_l4=False, archived=True,
                                             waiting_confirmation=True, batch_history=[self.batch('blocked')]))
         self.assertEqual(result['kind'], 'excluded')
         self.assertNotIn('event_fields', result)
