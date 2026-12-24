@@ -36,6 +36,59 @@ function activeTeamCatalogComputerId() {
   return (typeof currentActiveComputerId === 'function' ? currentActiveComputerId() : '') || 'local';
 }
 
+function teamPresetPreferenceGuest() {
+  return (typeof isShareGuest === 'function' && isShareGuest())
+    || (typeof Tatai !== 'undefined' && !!Tatai.shareGuest?.active);
+}
+
+const pendingTeamPresetPreferences = new Map();
+
+function getLastNewSessionTeamPresetId(scope = activeTeamCatalogComputerId()) {
+  try { return globalThis.localStorage?.getItem('tower-last-team-preset:' + scope) || ''; }
+  catch { return ''; }
+}
+
+function rememberLastTeamPresetId(presetId, {persistRemote = true} = {}) {
+  if (teamPresetPreferenceGuest() || typeof presetId !== 'string' || !presetId.trim()) return;
+  const scope = activeTeamCatalogComputerId();
+  try { globalThis.localStorage?.setItem('tower-last-team-preset:' + scope, presetId); } catch {}
+  if (!persistRemote) return;
+  const request = {};
+  pendingTeamPresetPreferences.set(scope, request);
+  try {
+    Promise.resolve(fetch('/api/ui-preferences', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({last_team_preset_id: presetId}),
+    })).catch(() => {}).finally(() => {
+      if (pendingTeamPresetPreferences.get(scope) === request) pendingTeamPresetPreferences.delete(scope);
+    });
+  } catch { if (pendingTeamPresetPreferences.get(scope) === request) pendingTeamPresetPreferences.delete(scope); }
+}
+
+function resolveDefaultDraftTeamPreset(presets, preferredId = '') {
+  return presets.find(p => p.id === (preferredId || getLastNewSessionTeamPresetId()))
+    || presets[0] || defaultFallbackTeamConfig();
+}
+
+function syncLastTeamPresetPreference(uiPrefs, compId = activeTeamCatalogComputerId()) {
+  if (teamPresetPreferenceGuest() || !uiPrefs || !Object.hasOwn(uiPrefs, 'last_team_preset_id')
+    || pendingTeamPresetPreferences.has(compId)) return;
+  const id = typeof uiPrefs.last_team_preset_id === 'string' ? uiPrefs.last_team_preset_id : '';
+  try {
+    const key = 'tower-last-team-preset:' + compId;
+    if (id) globalThis.localStorage?.setItem(key, id);
+    else globalThis.localStorage?.removeItem(key);
+  } catch {}
+  if (compId !== activeTeamCatalogComputerId() || typeof draft === 'undefined' || !draft
+    || draft.host !== 'team' || draft.teamCustomized || draft.sending || draft.creatingItem) return;
+  if (typeof $ === 'function' && $('prompt')?.value?.trim()) return;
+  const preset = resolveDefaultDraftTeamPreset(teamCatalog.presets, id);
+  if (JSON.stringify(draft.team) === JSON.stringify(preset)) return;
+  draft.team = cloneTeamData(preset);
+  if (typeof renderDraftIntro === 'function') renderDraftIntro();
+  if (typeof renderDraftComposer === 'function') renderDraftComposer();
+}
+
 const sessionTeamDetailCache = new Map();
 const SESSION_TEAM_DETAIL_LIMIT = 32;
 const SESSION_TEAM_DETAIL_FIELDS = [
@@ -313,10 +366,9 @@ async function loadTeamCatalog(force = false) {
     }
     activeTeamModal?.refreshCatalog?.();
     if (typeof draft !== 'undefined' && draft && draft.host === 'team') {
-      if (!draft.team || !draft.teamCustomized) {
-        const wantedId = draft.team?.id;
-        const matched = (wantedId && teamCatalog.presets.find((p) => p.id === wantedId)) || teamCatalog.presets[0];
-        if (matched) draft.team = cloneTeamData(matched);
+      if (!draft.team || (!draft.teamCustomized && !draft.sending && !draft.creatingItem
+        && !(typeof $ === 'function' && $('prompt')?.value?.trim()))) {
+        draft.team = cloneTeamData(resolveDefaultDraftTeamPreset(teamCatalog.presets));
       }
       ensureDraftTeamConfig(draft);
       if (typeof renderDraftIntro === 'function') renderDraftIntro();
@@ -389,7 +441,7 @@ function defaultFallbackTeamConfig() {
 function ensureDraftTeamConfig(d) {
   if (!d) return null;
   if (!d.team) {
-    const first = teamCatalog.presets[0] || defaultFallbackTeamConfig();
+    const first = resolveDefaultDraftTeamPreset(teamCatalog.presets);
     d.team = cloneTeamData(first);
   }
   return d.team;
@@ -478,9 +530,9 @@ function roleEffortOptionsForHost(host, modelId = '') {
   return [['', '默认思考'], ...efforts.map((e) => [e, labels[e] || e])];
 }
 
-function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false} = {}) {
+function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false, collapsible = false, expanded = true, onToggleExpanded = null, onSelectPreset = null} = {}) {
   const wrap = document.createElement('div');
-  wrap.className = 'draft-team-box';
+  wrap.className = 'draft-team-box' + (collapsible && !expanded ? ' is-collapsed' : '');
 
   // Top preset pills + open settings shortcut
   const top = document.createElement('div');
@@ -499,6 +551,7 @@ function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false} = {}) {
       btn.addEventListener('click', () => {
         const cloned = cloneTeamData(p);
         Object.assign(teamCfg, cloned);
+        onSelectPreset?.(p.id, p);
         onUpdate();
       });
       pills.append(btn);
@@ -513,8 +566,21 @@ function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false} = {}) {
   manageBtn.addEventListener('click', () => {
     if (typeof Tatai !== 'undefined' && Tatai.settings?.open) Tatai.settings.open('teams');
   });
-  top.append(pills, manageBtn);
+  const actions = document.createElement('div');
+  actions.className = 'draft-team-top-actions';
+  if (collapsible) {
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'subtle-button draft-team-details-toggle';
+    toggle.setAttribute('aria-expanded', String(Boolean(expanded)));
+    toggle.textContent = expanded ? '收起详情' : '展开详情';
+    toggle.addEventListener('click', () => onToggleExpanded?.(!expanded));
+    actions.append(toggle);
+  }
+  actions.append(manageBtn);
+  top.append(pills, actions);
   wrap.append(top);
+  if (collapsible && !expanded) return wrap;
 
   // Mode selector
   const modeRow = document.createElement('div');

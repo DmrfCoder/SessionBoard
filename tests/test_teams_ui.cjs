@@ -4201,3 +4201,103 @@ test('delegation parse checkpoint explains failure and reuses checkpoint dispatc
   task.team.checkpoint = {...cp, checkpoint_id: 'cp-new'};
   assert.equal(collectButtons(ctx.renderTeamEventCard(item, task.session_id)).length, 0);
 });
+
+function newPresetContext() {
+  const storage = new Map();
+  const posts = [];
+  let computer = 'mac-a', guest = false;
+  const ctx = vm.createContext({
+    document: sandbox.document, Option: function (text, value) {Object.assign(this, {text, value});},
+    setTimeout, clearTimeout, currentActiveComputerId: () => computer,
+    isShareGuest: () => guest, draft: null, $: () => ({value: ''}),
+    localStorage: {getItem: key => storage.get(key) || null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key)},
+    fetch: async (url, opts) => {
+      if (opts?.method === 'POST') posts.push({url, body: JSON.parse(opts.body)});
+      return {ok: true, _json: {presets: [{id: 'first', name: 'First', roles: []}, {id: 'last', name: 'Last', roles: []}]}};
+    },
+    readJson: async res => res._json,
+  });
+  vm.runInContext(teamsSrc, ctx);
+  vm.runInContext("teamCatalog.presets = [{id: 'first', name: 'First', roles: []}, {id: 'last', name: 'Last', roles: []}]", ctx);
+  return {ctx, storage, posts, computer: id => {computer = id;}, guest: value => {guest = value;}};
+}
+
+test('新建编队显式折叠，切换预设不展开，旧编辑器仍默认展开', () => {
+  const {ctx} = newPresetContext();
+  const team = {id: 'first', roles: []};
+  let expanded = false, editor, updates = 0, selectedPreset;
+  const render = () => editor = ctx.buildCompactTeamEditor(team, () => {updates++; render();}, {
+    collapsible: true, expanded,
+    onToggleExpanded: next => {expanded = next; render();},
+    onSelectPreset: (id, preset) => {selectedPreset = {id, preset};},
+  });
+  const find = cls => findElement(editor, el => (el.className || '').split(' ').includes(cls));
+  render();
+  assert.match(editor.className, /is-collapsed/);
+  assert.ok(!find('draft-team-mode-row'));
+  assert.ok(!find('draft-team-foot'));
+  assert.equal(find('draft-team-details-toggle')['aria-expanded'], 'false');
+  find('draft-team-presets').children[1].click();
+  assert.equal(team.id, 'last');
+  assert.equal(selectedPreset.id, 'last');
+  assert.notEqual(team.roles, selectedPreset.preset.roles);
+  assert.equal(updates, 1);
+  assert.equal(expanded, false);
+  find('draft-team-details-toggle').click();
+  assert.equal(expanded, true);
+  assert.equal(find('draft-team-details-toggle')['aria-expanded'], 'true');
+  assert.ok(find('draft-team-mode-row'));
+  assert.ok(find('draft-team-foot'));
+  find('draft-team-details-toggle').click();
+  assert.equal(expanded, false);
+  assert.ok(!find('draft-team-mode-row'));
+  const legacyEditor = ctx.buildCompactTeamEditor(team, () => {});
+  assert.ok(findElement(legacyEditor, el => el.className === 'draft-team-mode-row'));
+  assert.ok(!findElement(legacyEditor, el => (el.className || '').includes('draft-team-details-toggle')));
+});
+
+test('编队记忆按电脑隔离，目录刷新优先记忆，删除预设回退', async () => {
+  const h = newPresetContext();
+  h.ctx.rememberLastTeamPresetId('last');
+  assert.equal(h.storage.get('tower-last-team-preset:mac-a'), 'last');
+  assert.deepEqual(h.posts, [{url: '/api/ui-preferences', body: {last_team_preset_id: 'last'}}]);
+  assert.equal(h.ctx.ensureDraftTeamConfig({}).id, 'last');
+  h.ctx.draft = {host: 'team', team: {id: 'fallback'}, teamDetailsExpanded: false};
+  await h.ctx.loadTeamCatalog(true);
+  assert.equal(h.ctx.draft.team.id, 'last');
+  assert.equal(h.ctx.draft.teamDetailsExpanded, false);
+  h.computer('mac-b');
+  assert.equal(h.ctx.ensureDraftTeamConfig({}).id, 'first');
+  h.ctx.syncLastTeamPresetPreference({last_team_preset_id: 'last'}, 'mac-b');
+  assert.equal(h.ctx.draft.team.id, 'last');
+  h.ctx.draft.teamCustomized = true;
+  h.ctx.syncLastTeamPresetPreference({last_team_preset_id: 'first'}, 'mac-b');
+  assert.equal(h.ctx.draft.team.id, 'last', '手工配置不可被偏好刷新覆盖');
+  h.ctx.draft.teamCustomized = false;
+  h.ctx.$ = () => ({value: '已输入任务'});
+  h.ctx.syncLastTeamPresetPreference({last_team_preset_id: 'first'}, 'mac-b');
+  assert.equal(h.ctx.draft.team.id, 'last', '已编辑草稿不可被偏好刷新覆盖');
+  h.ctx.$ = () => ({value: ''});
+  h.ctx.syncLastTeamPresetPreference({last_team_preset_id: 'deleted'}, 'mac-b');
+  assert.equal(h.ctx.draft.team.id, 'first');
+  assert.equal(h.ctx.resolveDefaultDraftTeamPreset([]).id, 'fast-dev');
+  assert.equal(h.ctx.getLastNewSessionTeamPresetId('mac-a'), 'last');
+});
+
+test('访客禁写编队记忆，已有会话编辑不写新建偏好，存储与网络失败静默', async () => {
+  const h = newPresetContext();
+  h.guest(true);
+  h.ctx.rememberLastTeamPresetId('last');
+  h.ctx.syncLastTeamPresetPreference({last_team_preset_id: 'last'}, 'mac-a');
+  assert.equal(h.storage.size, 0);
+  assert.equal(h.posts.length, 0);
+  h.guest(false);
+  h.ctx.buildCompactTeamEditor({id: 'first', roles: []}, () => {}).children[0].children[0].children[1].click();
+  assert.equal(h.storage.size, 0);
+  assert.equal(h.posts.length, 0);
+  h.ctx.localStorage = {getItem() {throw Error('disabled');}, setItem() {throw Error('disabled');}};
+  h.ctx.fetch = () => Promise.reject(Error('offline'));
+  assert.doesNotThrow(() => h.ctx.rememberLastTeamPresetId('last'));
+  assert.equal(h.ctx.getLastNewSessionTeamPresetId(), '');
+  await new Promise(resolve => setImmediate(resolve));
+});

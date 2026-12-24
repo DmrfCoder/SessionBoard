@@ -215,7 +215,7 @@ def _is_mutating_shell_command(tool_input, *, cwd=None):
     return not (_readonly_shell_segment(words, cwd=None if found else cwd or os.getcwd(),
                                          redirected=redirected) if words else found)
 
-_READ_ONLY_ACTION_SUFFIXES = ('#research', '#review', '#plan')
+_READ_ONLY_ACTION_TOKENS = {'research', 'review', 'plan'}
 
 
 def _team_role_read_only(event, config, role_id, role_key, slot):
@@ -229,7 +229,7 @@ def _team_role_read_only(event, config, role_id, role_key, slot):
     if isinstance(slot, dict) and slot.get('read_only'):
         return True
     for key in (role_key, event.get('team_role_id')):
-        if isinstance(key, str) and key.endswith(_READ_ONLY_ACTION_SUFFIXES):
+        if _READ_ONLY_ACTION_TOKENS.intersection(teams.role_key_subslot_tokens(key)):
             return True
     spec = next((r for r in config.get('roles', []) if r.get('id') == role_id), None) if role_id else None
     return bool(spec and spec.get('permission_mode') == 'read_only')
@@ -406,7 +406,7 @@ def _payload(board, event, provider, host_root):
     active_is_coord = state.get('active_role_is_coordinator')
     active_role_id = teams.base_role_id(state.get('active_role_id')) if state.get('active_role_id') else None
     is_delegated_subslot = bool(
-        any(isinstance(key, str) and '#' in key for key in (role_key, event.get('team_role_id')))
+        any(teams.has_delegated_subslot(key) for key in (role_key, event.get('team_role_id')))
         or teams.normalize_action_mode(event.get('team_action_mode'))
         or (slot_for_worker and (
             slot_for_worker.get('slot_id')
@@ -553,11 +553,14 @@ def _payload(board, event, provider, host_root):
         }
     team_payload = None
     if team:
+        eff_harness = (event.get('harness') or (slot_for_worker or {}).get('harness')
+                       or state.get('active_harness') or (role_spec or {}).get('harness') or 'auto')
         team_payload = dict(
             root_session_id=team_root, mode=config.get('mode'), role_id=role_id,
             role_mention=(role_spec or {}).get('mention'), is_coordinator=coordinator,
             permission_mode=permission or (role_spec or {}).get('permission_mode'),
             archive_mode=payload.get('archive_mode'), turn_read_only=team_turn_read_only,
+            harness=teams.archive_policy_harness(provider, eff_harness, archive_mode=payload.get('archive_mode')),
             worker_read_only=payload['team_worker_read_only'], role_read_only=payload['team_role_read_only'],
         )
     if intent and isinstance(intent.get('team_meta'), dict):

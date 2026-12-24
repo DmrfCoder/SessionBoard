@@ -177,7 +177,7 @@ class BoardHTTPTest(unittest.TestCase):
         status, body = self.call('/api/teams/catalog')
         self.assertEqual(status, 200, body)
         catalog = json.loads(body)
-        self.assertEqual([preset['id'] for preset in catalog['presets']], ['tiered-dev', 'tiered-dev-company'])
+        self.assertEqual([preset['id'] for preset in catalog['presets']], ['tiered-dev', 'tiered-dev-claude', 'tiered-dev-company'])
         self.assertCountEqual([role['id'] for role in catalog['roles']], [
             'planner', 'plan-reviewer', 'coder', 'code-reviewer', 'verifier',
             'designer', 'qa', 'researcher', 'ops',
@@ -470,7 +470,8 @@ class BoardHTTPTest(unittest.TestCase):
         }
         path.write_text(json.dumps(old), encoding='utf-8')
         initial = json.loads(self.call(api, extra_headers=owner)[1])
-        self.assertEqual(initial, {**old, 'quick_links': [], 'quick_links_updated_at': 0})
+        self.assertEqual(initial, {**old, 'quick_links': [], 'quick_links_updated_at': 0,
+                                   'last_team_preset_id': '', 'last_team_preset_updated_at': 0})
 
         event_seq = self.board.event_seq
         links = [{'label': '  Example  docs ', 'url': 'https://example.com/docs'},
@@ -525,6 +526,7 @@ class BoardHTTPTest(unittest.TestCase):
         self.assertEqual(self.board.event_seq, event_seq + 3)
         self.assertEqual(json.loads(path.read_text()), {
             **old, 'quick_links': [], 'quick_links_updated_at': deleted['quick_links_updated_at'],
+            'last_team_preset_id': '', 'last_team_preset_updated_at': 0,
         })
 
     def test_quick_links_validation_and_full_list_at_url_limit(self):

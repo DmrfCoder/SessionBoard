@@ -3723,6 +3723,7 @@ def _launch_or_resume_codex_worker(
     binding_role_id=None,
     dispatch_intent=None,
     team_cfg=None,
+    on_before_turn_start=None,
 ):
     bind_role_id = binding_role_id or role['id']
     read_only = role.get('permission_mode') == 'read_only' or bool(role.get('coordinator_delegate_only'))
@@ -3850,6 +3851,8 @@ def _launch_or_resume_codex_worker(
                     'bridge': bridge,
                 }
             register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
+            if on_before_turn_start is not None:
+                on_before_turn_start(worker_sid, 'app')
             bridge.start()
             return worker_sid, baseline_count, 'app'
 
@@ -3913,6 +3916,8 @@ def _launch_or_resume_codex_worker(
             }
         teams.bind_worker_session(root_sid, bind_role_id, worker_sid, 'codex', worker_sid, app_model=model or None)
         register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
+        if on_before_turn_start is not None:
+            on_before_turn_start(worker_sid, 'cli')
         bridge.proceed.set()
         return worker_sid, 0, 'cli'
 
@@ -7621,11 +7626,29 @@ def _execute_role_attempt(
                 )
                 notified_delegation = (pre_worker_sid, archive_mode)
             if host == 'codex':
+                def notify_before_turn_start(new_worker_sid, new_harness):
+                    nonlocal notified_delegation
+                    mode = archive_mode
+                    if new_worker_sid == root_sid and not is_root_worker:
+                        mode = teams.resolve_role_archive_mode(
+                            team_cfg, role, is_coordinator=is_coordinator, is_root_worker=True,
+                        )
+                    if notified_delegation != (new_worker_sid, mode):
+                        _notify_role_delegation(
+                            board, root_sid, team_cfg, role, new_worker_sid,
+                            archive_mode=mode, actual_harness=new_harness, cwd=cwd,
+                        )
+                        notified_delegation = (new_worker_sid, mode)
+
+                before_turn_kw = {}
+                if _accepts_kwarg(_launch_or_resume_codex_worker, 'on_before_turn_start'):
+                    before_turn_kw['on_before_turn_start'] = notify_before_turn_start
                 worker_sid, baseline_count, actual_harness = _launch_or_resume_codex_worker(
                     board, root_sid, role, cwd, full_prompt, instruction_text, image_paths, existing_worker,
                     harness_override=harness_override, codex_options=codex_options,
                     **({'team_cfg': team_cfg} if company_only else {}),
                     binding_role_id=binding_role_id, dispatch_intent=dispatch_intent,
+                    **before_turn_kw,
                 )
             elif host == 'claude':
                 worker_sid, baseline_count, actual_harness = _launch_or_resume_claude_worker(

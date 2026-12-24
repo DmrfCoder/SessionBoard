@@ -325,7 +325,7 @@ function startDraft(preset,pendingDraft=null){
         target:preset?.target||(hostChanged&&saved?.target?.projectId?null:saved?.target)||null,
         host,model:hostChanged?'':saved?.model||'',effort:hostChanged?'':saved?.effort||'',
         team:!hostChanged&&saved?.team?JSON.parse(JSON.stringify(saved.team)):null,
-        teamCustomized:!hostChanged&&!!saved?.teamCustomized,refCount:saved?.refCount||0,
+        teamDetailsExpanded:false,teamCustomized:!hostChanged&&!!saved?.teamCustomized,refCount:saved?.refCount||0,
         worktree:(!saved||hasWorktreeOverride)?worktree||null:null,
         savedWorktree:saved&&!hasWorktreeOverride?saved:null,sending:false,error:''
       };
@@ -400,7 +400,7 @@ function renderDraftIntro(){
       draft.host=host;
       draft.model='';
       draft.effort='';
-      if(host==='team'&&typeof ensureDraftTeamConfig==='function'){draft.team=null;draft.teamCustomized=false;ensureDraftTeamConfig(draft);loadTeamCatalog(true)}
+      if(host==='team'&&typeof ensureDraftTeamConfig==='function'){draft.team=null;draft.teamCustomized=false;draft.teamDetailsExpanded=false;ensureDraftTeamConfig(draft);loadTeamCatalog(true)}
       for(const id of ['model-select','effort-select'])delete $(id).dataset.draft;
       if(draft.target?.projectId)draft.target=null;
       if(draft.root==='__chat__')draft.target={chat:true};
@@ -440,7 +440,11 @@ function renderDraftIntro(){
   }
   if(draft.host==='team'&&typeof buildCompactTeamEditor==='function'){
     const tcfg=ensureDraftTeamConfig(draft);
-    options.append(buildCompactTeamEditor(tcfg,()=>{if(draft)draft.teamCustomized=true;renderDraftIntro();renderDraftComposer()}));
+    options.append(buildCompactTeamEditor(tcfg,()=>{if(draft)draft.teamCustomized=true;renderDraftIntro();renderDraftComposer()},{
+      collapsible:true,expanded:Boolean(draft.teamDetailsExpanded),
+      onToggleExpanded:expanded=>{if(!draft)return;draft.teamDetailsExpanded=expanded;renderDraftIntro()},
+      onSelectPreset:id=>rememberLastTeamPresetId(id)
+    }));
   }
   const note=document.createElement('p');
   note.className='draft-note';
@@ -551,7 +555,7 @@ async function sendDraft(){
     const target=draftTarget(d);
     const body={...target,prompt:text,host:d.host,draftId:d.id,image_ids:imageIds};
     if(refs.length)body.referenced_sessions=refs.map(ref=>({session_id:ref.session_id}));
-    if(d.host==='team'&&d.team)body.team=d.team;
+    if(d.host==='team'&&d.team){body.team=d.team;if(typeof rememberLastTeamPresetId==='function')rememberLastTeamPresetId(d.team.id)}
     if(d.host==='codex'||d.host==='claude'||(d.host==='antigravity'&&antigravityUsesCli())){
       if(d.model)body.model=d.model;
       if(d.effort)body.effort=d.effort

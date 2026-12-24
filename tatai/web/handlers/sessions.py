@@ -105,6 +105,17 @@ def can_sync_private_ui_preferences(handler):
             and (principal.is_local or principal.kind == 'remote_device'))
 
 
+def normalize_last_team_preset_id(raw):
+    if raw is None:
+        return ''
+    if not isinstance(raw, str) or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in raw):
+        raise ValueError('last_team_preset_id')
+    value = raw.strip()
+    if len(value) > 128:
+        raise ValueError('last_team_preset_id')
+    return value
+
+
 def normalize_quick_links(raw):
     if not isinstance(raw, list) or len(raw) > 12:
         raise ValueError('quick_links')
@@ -226,7 +237,8 @@ def _load_stored_ui_preferences(board):
         if prefs is not None and loaded_path == prefs_path:
             return prefs
     prefs = {'computer_order': [], 'computer_order_updated_at': 0, 'known_computers': [],
-             'quick_links': [], 'quick_links_updated_at': 0}
+             'quick_links': [], 'quick_links_updated_at': 0,
+             'last_team_preset_id': '', 'last_team_preset_updated_at': 0}
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
     fd = -1
     try:
@@ -254,6 +266,14 @@ def _load_stored_ui_preferences(board):
                     ts = raw.get('quick_links_updated_at', 0)
                     if type(ts) is int and 0 <= ts <= 10**15:
                         prefs['quick_links_updated_at'] = ts
+                try:
+                    prefs['last_team_preset_id'] = normalize_last_team_preset_id(raw.get('last_team_preset_id'))
+                except ValueError:
+                    pass
+                else:
+                    ts = raw.get('last_team_preset_updated_at', 0)
+                    if type(ts) is int and 0 <= ts <= 10**15:
+                        prefs['last_team_preset_updated_at'] = ts
     except (OSError, ValueError):
         pass
     finally:
@@ -274,6 +294,8 @@ def load_ui_preferences(board, *, include_known_computers=True, include_quick_li
         'computer_order_updated_at': prefs['computer_order_updated_at'],
     }
     if include_known_computers:
+        result['last_team_preset_id'] = prefs.get('last_team_preset_id', '')
+        result['last_team_preset_updated_at'] = prefs.get('last_team_preset_updated_at', 0)
         local_peers = _load_local_peers(board)
         result['known_computers'] = _merge_known_computers(local_peers, prefs.get('known_computers', []))
     if include_quick_links is None:
@@ -286,7 +308,7 @@ def load_ui_preferences(board, *, include_known_computers=True, include_quick_li
 
 def save_ui_preferences(
     board, computer_order=_UI_PREF_UNSET, computer_order_updated_at=None, known_computers=_UI_PREF_UNSET,
-    quick_links=_UI_PREF_UNSET,
+    quick_links=_UI_PREF_UNSET, last_team_preset_id=_UI_PREF_UNSET,
 ):
     """Persist interface preferences and notify watching streams."""
     if computer_order is not _UI_PREF_UNSET:
@@ -299,6 +321,8 @@ def save_ui_preferences(
             raise ValueError('computer_order_updated_at')
     known = normalize_known_computers(known_computers) if known_computers is not _UI_PREF_UNSET else []
     links = normalize_quick_links(quick_links) if quick_links is not _UI_PREF_UNSET else None
+    preset_id = (normalize_last_team_preset_id(last_team_preset_id)
+                 if last_team_preset_id is not _UI_PREF_UNSET else _UI_PREF_UNSET)
     prefs_path = paths.DATA_DIR / UI_PREFERENCES_FILENAME
     with _file_persist_lock(board):
         current = _load_stored_ui_preferences(board)
@@ -310,6 +334,9 @@ def save_ui_preferences(
         if links is not None and links != current.get('quick_links', []):
             next_prefs.update(quick_links=links, quick_links_updated_at=max(
                 int(time.time() * 1000), current.get('quick_links_updated_at', 0) + 1))
+        if preset_id is not _UI_PREF_UNSET and preset_id != current.get('last_team_preset_id', ''):
+            next_prefs.update(last_team_preset_id=preset_id, last_team_preset_updated_at=max(
+                int(time.time() * 1000), current.get('last_team_preset_updated_at', 0) + 1))
         if next_prefs == current:
             return False
         _persist_session_json(prefs_path, next_prefs)

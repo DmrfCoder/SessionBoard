@@ -183,6 +183,95 @@ class TeamArchivePolicyTests(unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
+    def test_structured_worker_binding_dimensions(self):
+        for key, expected in (
+            (None, ()), ('2-2', ()), ('2-2###', ()), ('2-2#codex:aiden_gw:', ()),
+            ('3-1#aiden', ()), ('2-2#research#codex:aiden_gw:', ('research',)),
+            ('2-2#review#aiden-light', ('review', 'aiden-light')),
+            ('3-1#codex:provider:profile#code#aiden', ('code',)),
+            ('3-1#codex-fallback', ('codex-fallback',)),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(teams.role_key_subslot_tokens(key), expected)
+                self.assertEqual(teams.has_delegated_subslot(key), bool(expected))
+        for part in ('aiden', 'codex:', 'codex:aiden_gw:'):
+            self.assertTrue(teams.is_channel_bucket_suffix(part))
+        for part in (None, '', 'aiden-light', 'codex-fallback', 'research'):
+            self.assertFalse(teams.is_channel_bucket_suffix(part))
+
+    def test_codex_execution_notifies_once_before_launch_and_supports_legacy_mocks(self):
+        sid = '12345678-1234-4234-8234-123456789abc'
+        worker_sid = '22345678-1234-4234-8234-123456789abc'
+        cfg = teams.tiered_dev_preset()
+        role = dict(next(r for r in cfg['roles'] if r['id'] == '2-2'),
+                    host='codex', harness='cli', model='')
+        teams.enable_team_session(sid, cfg, data_dir=self.data)
+        self.board.sessions[sid] = {'provider': 'codex', 'cwd': ''}
+        for supports_callback in (True, False):
+            with self.subTest(supports_callback=supports_callback):
+                # Fresh worker on each attempt, never reuse a prior mocked binding.
+                order = []
+                def launch(*args, on_before_turn_start=None, **kwargs):
+                    if on_before_turn_start:
+                        on_before_turn_start(worker_sid, 'cli')
+                    order.append('turn')
+                    return worker_sid, 0, 'cli'
+
+                def legacy_launch(board, root_sid, role, cwd, full_prompt, clean_prompt,
+                                  images, existing, *, harness_override=None, codex_options=None,
+                                  binding_role_id=None, dispatch_intent=None):
+                    order.append('turn')
+                    return worker_sid, 0, 'cli'
+
+                with (
+                    patch.object(team_orchestrator, '_launch_or_resume_codex_worker',
+                                 new=launch if supports_callback else legacy_launch),
+                    patch.object(team_orchestrator, '_notify_role_delegation',
+                                 side_effect=lambda *a, **k: order.append('notify')) as notify,
+                    patch.object(team_orchestrator, '_await_worker_reply', side_effect=InterruptedError('test stop')),
+                    patch.object(team_orchestrator, '_record_worker_hook_diagnostics'),
+                    patch.object(team_orchestrator, '_is_codex_cli_available', return_value=True),
+                    patch.object(team_orchestrator, '_resolve_codex_bucket_binding',
+                                 return_value='2-2#codex:test:' + str(supports_callback)),
+                    self.assertRaises(InterruptedError),
+                ):
+                    team_orchestrator._execute_role_attempt(
+                        self.board, sid, cfg, role, 'task', dynamic_controller=True,
+                        codex_options=(None, None), harness_override='cli')
+                notify.assert_called_once()
+                self.assertEqual(order, ['notify', 'turn'] if supports_callback else ['turn', 'notify'])
+
+    def test_new_codex_worker_notifies_after_binding_before_first_turn(self):
+        worker_sid = '12345678-1234-4234-8234-123456789abc'
+        role = {'id': 'lead', 'name': 'Lead', 'mention': 'lead', 'host': 'codex', 'harness': 'cli'}
+        for harness in ('cli', 'app'):
+            with self.subTest(harness=harness):
+                order = []
+                bridge = Mock(task_id=worker_sid, start_error=None)
+                bridge.start.side_effect = lambda: order.append('start')
+                bridge.proceed.set.side_effect = lambda: order.append('proceed')
+                board = SimpleNamespace(lock=threading.RLock(), sessions={}, followups={},
+                                        rollout_paths={}, update_followup=Mock())
+                with (
+                    patch.object(team_orchestrator, 'AppServerBridge', return_value=bridge),
+                    patch.object(team_orchestrator, 'AppNativeBridge', return_value=bridge),
+                    patch.object(team_orchestrator.app_server_bridge, 'wait_for_bridge_thread_ready', return_value=True),
+                    patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(True, None, None)),
+                    patch.object(team_orchestrator, 'codex_app_runs_unattended', return_value=True),
+                    patch.object(team_orchestrator, 'start_named_thread', return_value={'id': worker_sid}),
+                    patch.object(team_orchestrator, 'board_permissions'),
+                    patch.object(team_orchestrator, 'board_approvals'),
+                    patch.object(team_orchestrator.teams, 'bind_worker_session', side_effect=lambda *a, **k: order.append('bind')),
+                    patch.object(team_orchestrator, 'register_followup_intent', side_effect=lambda *a, **k: order.append('intent')),
+                ):
+                    sid, _, actual = team_orchestrator._launch_or_resume_codex_worker(
+                        board, 'root', role, '', 'task', 'task', [], None, harness_override=harness,
+                        on_before_turn_start=lambda sid, h: order.append(('notify', sid, h)))
+                self.assertEqual((sid, actual), (worker_sid, harness))
+                expected = ['bind', 'intent', ('notify', worker_sid, harness), 'start'] if harness == 'app' else [
+                    'start', 'bind', 'intent', ('notify', worker_sid, harness), 'proceed']
+                self.assertEqual(order, expected)
+
     def test_extension_discovery_merges_directories_by_id_then_sorts_by_priority(self):
         preferred = self.root / 'Library/Application Support/Tower/extensions'
         secondary = self.root / '.codex/session-board-ui/extensions'
@@ -1342,7 +1431,7 @@ class TeamArchivePolicyTests(unittest.TestCase):
         self.assertEqual(policy['archive_mode'], 'coordinator_write')
         self.assertEqual(policy['host'], 'codex')
         self.assertEqual(policy['harness'], 'app')
-        self.assertIn('一次性绑定确认', prompt)
+        self.assertIn('按档案插件明确要求一次性确认绑定', prompt)
         self.assertNotIn('非交互 CLI 通道', prompt)
         self.assertNotIn('严禁弹窗或调用 request_user_input_async', prompt)
 
