@@ -14,8 +14,11 @@ from tatai.core import goal_ledger, schedule_store, teams
 from tatai.core.followup_state import single_model_task_view
 from tatai.core.transcripts import read_transcript
 
-from .filters import classify_natural_followup, classify_external_watches, classify_completion_fact, evaluate_exclusion
-from .schema import extract_entity_anchors, extract_mr_urls, extract_settings_deploy_urls
+from .filters import (
+    classify_completion_fact, classify_external_watches, classify_natural_followup,
+    classify_progress_fact, evaluate_exclusion, is_bridge_workspace_session,
+)
+from .schema import extract_entity_anchors, extract_mr_urls, extract_settings_deploy_urls, extract_uggt_urls
 
 _HUMAN_CHECKPOINT_KINDS = frozenset({
     'design_confirm', 'stage_confirm', 'human_confirm', 'manual_confirm', 'user_confirm',
@@ -482,12 +485,14 @@ def _event_metadata(ctx, *texts):
         fields['mr_urls'] = list(dict.fromkeys(url.split('#', 1)[0].split('?', 1)[0] for url in urls))
     if urls := extract_settings_deploy_urls(*texts):
         fields['settings_deploy_urls'] = urls
+    if urls := extract_uggt_urls(*texts):
+        fields['uggt_urls'] = urls
     return fields
 
 
 def _merge_exit_metadata(metadata, fields):
     result = {**metadata, **fields}
-    for name in ('entity_anchors', 'mr_urls', 'settings_deploy_urls', 'artifacts'):
+    for name in ('entity_anchors', 'mr_urls', 'settings_deploy_urls', 'uggt_urls', 'artifacts'):
         values = list(dict.fromkeys([*fields.get(name, ()), *metadata.get(name, ())]))
         if values:
             result[name] = values
@@ -496,12 +501,24 @@ def _merge_exit_metadata(metadata, fields):
     return result
 
 
+def _session_status(ctx, *, waiting, deployment, team):
+    if waiting or deployment == 'deploy_blocked':
+        return 'waiting_confirmation'
+    if deployment == 'deploy_in_progress' or ctx['active_watches']:
+        return 'watching'
+    if ctx.get('status') == 'running' or ctx.get('status_pending') or team.get('status') == 'running':
+        return 'running'
+    if ctx.get('status') == 'completed':
+        return 'completed'
+    return 'idle'
+
+
 def close_fields(reason):
     return {'trigger_reason': reason, 'close_reason': _CLOSE_TEXT[reason]}
 
 
 def evaluate_session_todo(board, session_id, *, config, allow_natural_followup=False,
-                          model_classifier=None, now=None, hidden_deploys=None):
+                          allow_progress_fact=False, model_classifier=None, now=None, hidden_deploys=None):
     ctx = extract_session_context(board, session_id, blacklist=config.privacy_blacklist, now=now)
     decision = {key: ctx[key] for key in ('session_id', 'is_l4', 'is_self_meta', 'exclusion_reasons')}
     if ctx['exclusion_reasons']:
@@ -532,12 +549,35 @@ def evaluate_session_todo(board, session_id, *, config, allow_natural_followup=F
     deployment, deploy_terminal, batch = _deployment(ctx)
     decision['deploy_terminal'] = deploy_terminal
     decision['has_active_watch'] = bool(ctx['active_watches'])
+    session_status = _session_status(ctx, waiting=waiting, deployment=deployment, team=team)
+    is_bridge = any(is_bridge_workspace_session(row) for row in (ctx, *ctx['source_rows'].values()))
+
+    transcript_cache = None
+    ledger_loaded = False
+
+    def load_recent(*, include_ledger=True):
+        nonlocal transcript_cache, ledger_loaded
+        if include_ledger and not ledger_loaded:
+            ledger_loaded = True
+            if not ctx.get('goal_ledger'):
+                try:
+                    data_dir = getattr(getattr(board, 'worktree_store', None), 'data_dir', None)
+                    if sid in goal_ledger.list_public_ledger_summaries([sid], data_dir=data_dir):
+                        ctx['goal_ledger'] = goal_ledger.get_session_ledger(
+                            sid, data_dir=data_dir, migrate_legacy=False,
+                        )
+                except (OSError, ValueError, sqlite3.Error):
+                    pass
+        if transcript_cache is None:
+            transcript_cache = _read_recent_messages(board, ctx)
+        return transcript_cache
+
     event = None
     occurred_at = None
     if waiting:
         occurred_at = ctx['confirmation_at']
         if occurred_at is None:
-            _, _, last_msg_ts, _ = _read_last_messages(board, ctx)
+            _, _, last_msg_ts, _, _ = load_recent(include_ledger=False)
             occurred_at = _positive_timestamp(last_msg_ts, *(ctx.get(field) for field in _SESSION_TIME_FIELDS))
         event = dict(tier='action_now', trigger_reason='waiting_confirmation',
                      next_action='在 Tower 打开会话，回答提问或处理待确认事项')
@@ -556,28 +596,39 @@ def evaluate_session_todo(board, session_id, *, config, allow_natural_followup=F
         occurred_at = _watch_timestamp(ctx['active_watches'])
         event = dict(tier='watching', trigger_reason='async_watch', watch_condition='等待异步守望结果')
     if event is not None:
-        return _upsert_decision(decision, occurred_at, {**_event_metadata(ctx), **event})
-    if (allow_natural_followup and ctx.get('status') in ('completed', 'idle') and not ctx.get('status_pending')
-            and team.get('status') != 'running'):
-        if not ctx.get('goal_ledger'):
-            try:
-                data_dir = getattr(getattr(board, 'worktree_store', None), 'data_dir', None)
-                if sid in goal_ledger.list_public_ledger_summaries([sid], data_dir=data_dir):
-                    ctx['goal_ledger'] = goal_ledger.get_session_ledger(sid, data_dir=data_dir,
-                                                                       migrate_legacy=False)
-            except (OSError, ValueError, sqlite3.Error):
-                pass
-        assistant, user, _, assistant_msg_ts, recent_users = _read_recent_messages(board, ctx)
-        result = classify_natural_followup(ctx, assistant_text=assistant, user_text=user,
-                                           model_classifier=model_classifier)
+        metadata = _event_metadata(ctx)
+        primary = _upsert_decision(decision, occurred_at, {**metadata, **event, 'session_status': session_status})
+        if allow_natural_followup or allow_progress_fact:
+            assistant, user, last_msg_ts, assistant_msg_ts, recent_users = load_recent()
+            pfact = classify_progress_fact(
+                ctx, session_status=session_status, assistant_text=assistant, user_text=user,
+                recent_user_texts=recent_users, goal_ledger=ctx.get('goal_ledger'),
+            )
+            fact_at = _positive_timestamp(
+                occurred_at, assistant_msg_ts, last_msg_ts, *(ctx.get(field) for field in _SESSION_TIME_FIELDS),
+            )
+            if pfact and fact_at is not None and int(fact_at) >= 1:
+                primary['progress_fact'] = dict(
+                    decision, kind='fact', event_occurred_at=int(fact_at),
+                    event_fields=_merge_exit_metadata(metadata, pfact),
+                )
+        return primary
+    if allow_natural_followup and session_status in ('completed', 'idle'):
+        assistant, user, _, assistant_msg_ts, recent_users = load_recent()
+        result = (
+            None if is_bridge else classify_natural_followup(
+                ctx, assistant_text=assistant, user_text=user, model_classifier=model_classifier,
+            )
+        )
         watches = classify_external_watches(ctx, assistant_text=assistant, user_text=user,
                                             goal_ledger=ctx.get('goal_ledger'))
         fact = classify_completion_fact(ctx, assistant_text=assistant, user_text=user,
-                                        recent_user_texts=recent_users, goal_ledger=ctx.get('goal_ledger'))
+                                        recent_user_texts=recent_users, goal_ledger=ctx.get('goal_ledger'),
+                                        session_status=session_status)
         occurred_at = _positive_timestamp(assistant_msg_ts, *(ctx.get(field) for field in _SESSION_TIME_FIELDS))
         primary = dict(decision, kind='noop')
         if result:
-            event = dict(tier='action_now', trigger_reason='session_followup', **result)
+            event = dict(tier='action_now', trigger_reason='session_followup', session_status=session_status, **result)
             primary = _upsert_decision(decision, occurred_at, {**_event_metadata(ctx, assistant, user), **event})
         if occurred_at is not None and int(occurred_at) >= 1:
             metadata = _event_metadata(ctx)
@@ -593,4 +644,21 @@ def evaluate_session_todo(board, session_id, *, config, allow_natural_followup=F
                 primary['completion_fact'] = dict(decision, kind='fact', event_occurred_at=int(occurred_at),
                                                   event_fields=_merge_exit_metadata(metadata, fact))
         return primary
+    if session_status == 'running' and (allow_natural_followup or allow_progress_fact):
+        assistant, user, last_msg_ts, assistant_msg_ts, recent_users = load_recent()
+        pfact = classify_progress_fact(
+            ctx, session_status='running', assistant_text=assistant, user_text=user,
+            recent_user_texts=recent_users, goal_ledger=ctx.get('goal_ledger'),
+        )
+        fact_at = _positive_timestamp(
+            assistant_msg_ts, last_msg_ts, *(ctx.get(field) for field in _SESSION_TIME_FIELDS),
+        )
+        if pfact and fact_at is not None and int(fact_at) >= 1:
+            return dict(
+                decision, kind='noop',
+                progress_fact=dict(
+                    decision, kind='fact', event_occurred_at=int(fact_at),
+                    event_fields=_merge_exit_metadata(_event_metadata(ctx), pfact),
+                ),
+            )
     return dict(decision, kind='noop')

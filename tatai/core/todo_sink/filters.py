@@ -8,14 +8,14 @@ import re
 from .schema import (
     MAX_NEXT_ACTION_LEN, MAX_SUMMARY_LEN, MAX_TITLE_LEN, _clean_text,
     extract_artifacts, extract_entity_anchors, extract_mr_urls,
-    extract_settings_deploy_urls, watch_canonical_key_for,
+    extract_settings_deploy_urls, extract_uggt_urls, watch_canonical_key_for,
 )
 
 _PATH_FIELDS = ('cwd', 'project_root', 'repo_root', 'worktree_path', 'project_name')
 _TOPIC_FIELDS = ('topic_id', 'topic_key', 'topic_title', 'group_name')
 _SELF_PROJECT = re.compile(r'(?<![a-z0-9])(?:personal[-_]?ai|agent[-_]loop)(?![a-z0-9])', re.I | re.ASCII)
 _SELF_TOPIC = re.compile(r'(?<![a-z0-9])agent-loop-[a-z0-9._-]+', re.I | re.ASCII)
-_FEISHU_SOURCES = ('feishu_group', 'feishu_dm', 'manual')
+_BRIDGE_SOURCES = ('feishu_group', 'feishu_dm')
 
 _NEGATIVE = tuple(re.compile(pattern, re.I) for pattern in (
     r'纯问答|概念解释|代码阅读结论|仅(?:做|是)?(?:解释|分析)|\b(?:conceptual explanation|read-only analysis)\b',
@@ -109,16 +109,43 @@ def _matches_blacklist(blacklist, paths, projects, topics, session_ids):
     return False
 
 
-def evaluate_exclusion(session_ctx, *, blacklist=None):
+def _context_rows(session_ctx):
     session = _mapping(session_ctx)
     topic = _mapping(session.get('topic_meta'))
     archive = _mapping(session.get('archive_meta'))
     worktree = _mapping(session.get('worktree'))
     metadata = _mapping(session.get('metadata'))
+    return session, metadata, topic, archive, worktree
+
+
+def _path_segments(path):
+    return [segment for segment in path.replace('\\', '/').split('/') if segment]
+
+
+def _is_agent_workspace_path(path):
+    return any('tower_agent_workspace' in segment.casefold() for segment in _path_segments(path))
+
+
+def _is_agent_workspace_flag(rows):
+    return (
+        any(value.casefold() == 'tower_agent_workspace' for value in _values(rows, ('workspace_kind',)))
+        or any(row.get('is_tower_agent_workspace') is True for row in rows)
+    )
+
+
+def is_bridge_workspace_session(session_ctx):
+    rows = _context_rows(session_ctx)
+    paths = _values(rows, (*_PATH_FIELDS, 'worktree_dir'))
+    if any(_is_agent_workspace_path(path) for path in paths) or _is_agent_workspace_flag(rows):
+        return True
+    return any(value.casefold() in _BRIDGE_SOURCES for value in _values(rows, ('source_kind',)))
+
+
+def evaluate_exclusion(session_ctx, *, blacklist=None):
+    session, metadata, topic, archive, worktree = _context_rows(session_ctx)
     rows = (session, metadata, topic, archive, worktree)
     paths = _values(rows, (*_PATH_FIELDS, 'worktree_dir'))
     topics = _values(rows, _TOPIC_FIELDS) + _values((topic, archive), ('id', 'key', 'title'))
-    segments = [segment for path in paths for segment in path.replace('\\', '/').split('/')]
     private = topic.get('excluded') is True or any(
         row.get(flag) is True for row in rows
         for flag in ('privacy_excluded', 'knowledge_excluded', 'exclude_from_todo')
@@ -127,21 +154,20 @@ def evaluate_exclusion(session_ctx, *, blacklist=None):
         _mapping(blacklist), [_path(path) for path in paths],
         _values(rows, ('project_name',)), topics, _values((session, metadata), ('session_id',)),
     )
-    personal = any(_SELF_PROJECT.search(segment) for segment in segments) or any(
-        _SELF_TOPIC.search(value) for value in topics
+    is_agent_workspace = _is_agent_workspace_flag(rows) or any(_is_agent_workspace_path(path) for path in paths)
+    personal_path = not is_agent_workspace and any(
+        _SELF_PROJECT.search(segment)
+        for path in paths
+        if not _is_agent_workspace_path(path)
+        for segment in _path_segments(path)
     )
-    feishu = any(value.casefold() in _FEISHU_SOURCES for value in _values(rows, ('source_kind',)))
-    agent_workspace = (
-        any('tower_agent_workspace' in segment.casefold() for segment in segments)
-        or any(value.casefold() == 'tower_agent_workspace' for value in _values(rows, ('workspace_kind',)))
-        or any(row.get('is_tower_agent_workspace') is True for row in rows)
-    )
+    personal = personal_path or any(_SELF_TOPIC.search(value) for value in topics)
     reasons = tuple(reason for hit, reason in (
-        (private, 'privacy_or_knowledge_excluded'), (blacklisted, 'privacy_blacklist'),
-        (personal, 'personalai_or_agent_loop'), (feishu, 'feishu_bridge'),
-        (agent_workspace, 'tower_agent_workspace'),
+        (private, 'privacy_or_knowledge_excluded'),
+        (blacklisted, 'privacy_blacklist'),
+        (personal, 'personalai_or_agent_loop'),
     ) if hit)
-    return ExclusionDecision(bool(reasons), False, personal or feishu or agent_workspace, reasons)
+    return ExclusionDecision(bool(reasons), False, personal, reasons)
 
 
 def _suppressed(text):
@@ -232,13 +258,33 @@ def _scrub_completion_text(text, limit):
     return _clean_text(text, limit)
 
 
-def _completed_ledger_texts(ledger):
+_COMPLETED_LEDGER_STATUSES = ('completed', 'done', 'succeeded', 'success', 'landed')
+_PROGRESS_LEDGER_STATUSES = (
+    'pending', 'open', 'in_progress', 'running', 'waiting_owner', 'blocked',
+    *_COMPLETED_LEDGER_STATUSES,
+)
+
+
+def _ledger_texts(ledger, statuses, *, include_next_action=False):
     items = _mapping(ledger).get('items', ())
     if not isinstance(items, (list, tuple)):
         return []
-    return [' '.join(_text(item.get(key)) for key in ('title', 'text', 'summary', 'result', 'evidence'))
-            for raw in items if (item := _mapping(raw)).get('status') in
-            ('completed', 'done', 'succeeded', 'success', 'landed')]
+    keys = ('title', 'text', 'summary', 'result', 'evidence', 'next_action') if include_next_action else (
+        'title', 'text', 'summary', 'result', 'evidence'
+    )
+    texts = []
+    for raw in items:
+        item = _mapping(raw)
+        if item.get('status') not in statuses:
+            continue
+        joined = ' '.join(value for key in keys if (value := _text(item.get(key))))
+        if joined:
+            texts.append(joined)
+    return texts
+
+
+def _completed_ledger_texts(ledger):
+    return _ledger_texts(ledger, _COMPLETED_LEDGER_STATUSES)
 
 
 _EXPERIMENT = re.compile(r'(?:Libra\s*|新)?实验\s*[`「#]*([0-9]{5,10})(?![0-9])', re.I)
@@ -362,27 +408,213 @@ _FACT_DONE = re.compile(
     r'(?:已|完成|成功).{0,100}(?:定位|根因|修复|修正|修改|改动|升级|推送|推分支|核验|验证|实测|回读|报告)|'
     r'(?:定位|修复|升级|推送|验证|核验|报告).{0,25}(?:完成|成功|已生效)|'
     r'\b(?:fixed|resolved|upgraded|pushed|verified|tested|root cause identified)\b', re.I)
+_FACT_PROGRESS = re.compile(
+    r'排查|定位|根因|复现|分析结论|分析结果|改码|修改|修复|修正|实现|改造|重构|升级|'
+    r'单测|测试|验证|核验|回读|构建|打包|提交|推送|推分支|合回|合并|部署|发布|灰度|提审|'
+    r'实验|知微|确认卡|待确认|审批|方案落地|已落地|已推进|处理中|排查中|进展|阶段总结|'
+    r'\b(?:fixed|resolved|upgraded|pushed|verified|tested|investigating|analyzing|'
+    r'implementing|debugging|deploying|submitted|created|merged|root cause)\b', re.I)
 _FACT_FAILURE = re.compile(r'未完成|尚未完成|暂未完成|未能(?:定位|修复|升级|推送|验证|完成)|无法定位|定位失败|修复失败|升级失败|推送失败|验证失败|仅(?:做|是)?(?:分析|讨论|方案)|只(?:做|是)?(?:分析|讨论|方案)|^(?:如果|假设|计划|打算|准备|建议)', re.I)
+_FACT_REQUEST = re.compile(r'^(?:请|需要你|待你|需用户)|(?:已|已经)(?:请|请求|要求)(?:你|用户|主人)')
+_FACT_PURE_DISCUSSION = re.compile(r'纯问答|纯方案|仅(?:做|是)?(?:方案讨论|架构讨论)|方案对比|架构取舍')
+_EXTERNAL_ANCHOR_PREFIXES = ('uggt:', 'libra:', 'mr:', 'settings_deploy:', 'meego:')
+_PROGRESS_STATUS_PREFIX = {
+    'waiting_confirmation': '待确认：',
+    'running': '执行中：',
+    'watching': '观察中：',
+}
 
 
-def classify_completion_fact(session_ctx, *, assistant_text='', user_text='', recent_user_texts=(), goal_ledger=None):
+def _has_external_anchor(anchors):
+    return any(anchor.startswith(_EXTERNAL_ANCHOR_PREFIXES) for anchor in anchors)
+
+
+def _is_valid_fact_clause(clause):
+    return (
+        not _FACT_FAILURE.search(clause)
+        and not _FACT_REQUEST.search(clause.strip(' *-#'))
+        and not clause.rstrip().endswith(('?', '？'))
+    )
+
+
+def classify_completion_fact(
+    session_ctx,
+    *,
+    assistant_text='',
+    user_text='',
+    recent_user_texts=(),
+    goal_ledger=None,
+    session_status=None,
+):
     if evaluate_exclusion(session_ctx).excluded or _PURE_QUESTION.search(_text(user_text)):
         return None
     text = _text(assistant_text)
-    if re.search(r'纯问答|纯方案|仅(?:做|是)?(?:方案讨论|架构讨论)|方案对比|架构取舍', text):
+    if _FACT_PURE_DISCUSSION.search(text):
         return None
+    session = _mapping(session_ctx)
+    title_raw = _text(session.get('title'))
+    ledger_texts = _completed_ledger_texts(goal_ledger or session.get('goal_ledger'))
     clauses = [v.strip() for v in re.split(r'[\n。；;]+', text) if v.strip()]
-    completed = [v for v in clauses if _FACT_DONE.search(v) and not _FACT_FAILURE.search(v)
-                 and not re.search(r'^(?:请|需要你|待你|需用户)|(?:已|已经)(?:请|请求|要求)(?:你|用户|主人)', v.strip(' *-#'))]
-    if not completed:
-        return None
-    summary = _scrub_completion_text('；'.join(completed), MAX_SUMMARY_LEN)
+    completed = [
+        v for v in clauses
+        if _FACT_DONE.search(v) and not _FACT_FAILURE.search(v)
+        and not _FACT_REQUEST.search(v.strip(' *-#'))
+    ]
+    safe_text = _safe_completion_evidence(text)
+    safe_title = _safe_completion_evidence(title_raw)
+    safe_ledger = [_safe_completion_evidence(item) for item in ledger_texts]
+    assistant_evidence = [t for t in (safe_text, safe_title, *safe_ledger) if t]
+    user_evidence = [
+        t for t in (_safe_completion_evidence(user_text), *(_safe_completion_evidence(u) for u in recent_user_texts))
+        if t
+    ]
+    assistant_artifacts = extract_artifacts(*assistant_evidence)
+    entity_anchors = extract_entity_anchors(*assistant_evidence)
+    mr_urls = extract_mr_urls(*assistant_evidence)
+    settings_deploy_urls = extract_settings_deploy_urls(*assistant_evidence)
+    uggt_urls = extract_uggt_urls(*assistant_evidence)
+    assistant_external_ref = bool(
+        uggt_urls or mr_urls or settings_deploy_urls or _has_external_anchor(entity_anchors)
+    )
+
+    summary_source = ''
+    if completed:
+        summary_source = '；'.join(completed)
+    else:
+        valid_clauses = [v for v in clauses if _is_valid_fact_clause(v)]
+        valid_ledger = [v for v in ledger_texts if _is_valid_fact_clause(v)]
+        fallback_parts = list(dict.fromkeys([*valid_clauses, *valid_ledger]))
+        has_failure = any(_FACT_FAILURE.search(v) for v in clauses)
+        is_pure_request = bool(clauses) and all(
+            _FACT_REQUEST.search(v.strip(' *-#')) or v.rstrip().endswith(('?', '？'))
+            for v in clauses
+        )
+        title_has_signal = bool(safe_title) and (
+            bool(_FACT_PROGRESS.search(safe_title))
+            or bool(extract_uggt_urls(safe_title))
+            or _has_external_anchor(extract_entity_anchors(safe_title))
+        )
+        if fallback_parts:
+            has_progress_in_fallback = any(_FACT_PROGRESS.search(v) for v in fallback_parts)
+            if has_failure and not has_progress_in_fallback:
+                return None
+            if assistant_external_ref or assistant_artifacts or has_progress_in_fallback:
+                summary_source = '；'.join(fallback_parts)
+        elif not has_failure and not is_pure_request and title_has_signal:
+            summary_source = title_raw
+        if not summary_source:
+            return None
+
+    summary = _scrub_completion_text(summary_source, MAX_SUMMARY_LEN)
     if not summary:
         return None
+    title = _scrub_completion_text(title_raw or (completed[0] if completed else summary_source), MAX_TITLE_LEN)
+    artifacts = extract_artifacts(*assistant_evidence, *user_evidence)
+    result = dict(
+        title=title or '会话完成结论',
+        summary=summary,
+        trigger_reason='session_completed_fact',
+        artifacts=artifacts,
+        entity_anchors=entity_anchors,
+        mr_urls=mr_urls,
+        settings_deploy_urls=settings_deploy_urls,
+        uggt_urls=uggt_urls,
+    )
+    if session_status in ('completed', 'idle'):
+        result['session_status'] = session_status
+    return {k: v for k, v in result.items() if not isinstance(v, list) or v}
+
+
+def classify_progress_fact(
+    session_ctx,
+    *,
+    session_status,
+    assistant_text='',
+    user_text='',
+    recent_user_texts=(),
+    goal_ledger=None,
+):
+    if session_status not in _PROGRESS_STATUS_PREFIX or evaluate_exclusion(session_ctx).excluded:
+        return None
+    text = _text(assistant_text)
+    user = _text(user_text)
+    if _PURE_QUESTION.search(user) or _FACT_PURE_DISCUSSION.search(text):
+        return None
+    session = _mapping(session_ctx)
+    metadata = _mapping(session.get('metadata'))
+    title_raw = _text(session.get('title'))
+    summary_one_liner = _text(session.get('summary_one_liner')) or _text(metadata.get('summary_one_liner'))
+    recent_users = [_text(u) for u in (recent_user_texts or ()) if _text(u)]
+    ledger_texts = _ledger_texts(goal_ledger or session.get('goal_ledger'), _PROGRESS_LEDGER_STATUSES, include_next_action=True)
+
     safe_text = _safe_completion_evidence(text)
-    title = _scrub_completion_text(_mapping(session_ctx).get('title') or completed[0], MAX_TITLE_LEN)
-    result = dict(title=title or '会话完成结论', summary=summary,
-                artifacts=extract_artifacts(text, user_text, *recent_user_texts),
-                entity_anchors=extract_entity_anchors(safe_text), mr_urls=extract_mr_urls(safe_text),
-                settings_deploy_urls=extract_settings_deploy_urls(safe_text))
+    safe_title = _safe_completion_evidence(title_raw)
+    safe_one_liner = _safe_completion_evidence(summary_one_liner)
+    safe_ledger = [_safe_completion_evidence(item) for item in ledger_texts]
+    safe_user = _safe_completion_evidence(user)
+    safe_recent_users = [_safe_completion_evidence(item) for item in recent_users]
+    assistant_evidence = [t for t in (safe_text, safe_one_liner, safe_title, *safe_ledger) if t]
+    user_evidence = [t for t in (safe_user, *safe_recent_users) if t]
+
+    assistant_artifacts = extract_artifacts(*assistant_evidence)
+    assistant_anchors = extract_entity_anchors(*assistant_evidence)
+    assistant_mr_urls = extract_mr_urls(*assistant_evidence)
+    assistant_settings_urls = extract_settings_deploy_urls(*assistant_evidence)
+    assistant_uggt_urls = extract_uggt_urls(*assistant_evidence)
+    assistant_external_ref = bool(
+        assistant_uggt_urls or assistant_mr_urls or assistant_settings_urls
+        or _has_external_anchor(assistant_anchors)
+    )
+
+    clauses = [v.strip() for v in re.split(r'[\n。；;]+', text) if v.strip()]
+    valid_clauses = [v for v in clauses if _is_valid_fact_clause(v)]
+    progress_clauses = [v for v in valid_clauses if _FACT_PROGRESS.search(v)]
+
+    if clauses and not valid_clauses:
+        if any(_FACT_FAILURE.search(v) for v in clauses) or (not safe_one_liner and not ledger_texts):
+            return None
+
+    has_progress_signal = bool(
+        assistant_external_ref
+        or assistant_artifacts
+        or progress_clauses
+        or any(_FACT_PROGRESS.search(v) for v in (safe_title, safe_one_liner, *safe_ledger) if v)
+    )
+    if not has_progress_signal:
+        return None
+
+    if progress_clauses:
+        raw_summary = '；'.join(progress_clauses)
+    elif valid_clauses:
+        raw_summary = '；'.join(valid_clauses)
+    elif safe_one_liner:
+        raw_summary = summary_one_liner
+    elif ledger_texts:
+        raw_summary = '；'.join(ledger_texts)
+    elif title_raw:
+        raw_summary = f'{_PROGRESS_STATUS_PREFIX[session_status]}{title_raw}'
+    else:
+        return None
+
+    summary = _scrub_completion_text(raw_summary, MAX_SUMMARY_LEN)
+    if not summary:
+        return None
+    title = _scrub_completion_text(title_raw or raw_summary, MAX_TITLE_LEN)
+    all_evidence = [*assistant_evidence, *user_evidence]
+    artifacts = extract_artifacts(*all_evidence)
+    entity_anchors = extract_entity_anchors(*all_evidence)
+    mr_urls = extract_mr_urls(*all_evidence)
+    settings_deploy_urls = extract_settings_deploy_urls(*all_evidence)
+    uggt_urls = extract_uggt_urls(*all_evidence)
+    result = dict(
+        title=title or '会话进展',
+        summary=summary,
+        trigger_reason='session_progress_fact',
+        session_status=session_status,
+        artifacts=artifacts,
+        entity_anchors=entity_anchors,
+        mr_urls=mr_urls,
+        settings_deploy_urls=settings_deploy_urls,
+        uggt_urls=uggt_urls,
+    )
     return {k: v for k, v in result.items() if not isinstance(v, list) or v}
