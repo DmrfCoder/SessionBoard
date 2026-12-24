@@ -391,7 +391,7 @@ test('mergeMessages verifies prefix_sig (including emojis) and triggers full rel
   await f.scope.refreshMessages();
   assert.deepEqual(
     f.requests.map(r => r.url),
-    ['/api/sessions/sess-sync-1/messages?since=4&pv=2', '/api/sessions/sess-sync-1/messages']
+    ['/api/sessions/sess-sync-1/messages?since=4&ws=0&max_delta=80&tail_fallback=40&pv=3', '/api/sessions/sess-sync-1/messages?tail=40&pv=3']
   );
   assert.equal(f.scope.serverMessages.length, 6);
   assert.equal(f.scope.serverMessages[2].text, 'CLI 续写');

@@ -1760,3 +1760,89 @@ test('renderMarkdown renders CJK punctuation-adjacent emphasis and strikethrough
     assert.ok(safeBox.textContent.includes(expectedText), `text must remain intact for: ${md}`);
   }
 });
+
+function collapsedSearchFixture() {
+  const h = createHarness({selected: 'search-history'});
+  const root = h.getEl('messages');
+  const details = Object.assign(makeEl('details'), {className: 'process-details'});
+  details.open = false;
+  const wrap = Object.assign(makeEl('div'), {className: 'tool-steps is-collapsed'});
+  const extra = Object.assign(makeEl('div'), {className: 'tool-steps-extra'});
+  extra.hidden = true;
+  extra.append('needle in extra');
+  const toggle = Object.assign(makeEl('button'), {className: 'tool-fold-toggle'});
+  wrap.append(toggle, extra);
+  details.append('needle in details', wrap);
+  return {...h, root, details, wrap, extra, toggle};
+}
+
+test('search collects closed process details and hidden extra tool steps, but excludes other hidden content', () => {
+  const h = collapsedSearchFixture();
+  const hidden = makeEl('div');hidden.hidden = true;hidden.append('needle hidden');
+  h.root.append(h.details, hidden);
+  h.scope.openChatSearch(false);
+  assert.equal(h.scope.setChatSearchQuery('needle', {scroll: false}), 2);
+  assert.equal(h.details.open, true);
+  assert.equal(h.extra.hidden, true, 'inactive extra hit remains folded');
+  h.scope.setActiveChatSearchHit(1, true);
+  assert.equal(h.extra.hidden, false);
+  assert.equal(h.wrap.classList.contains('is-collapsed'), false);
+  assert.equal(h.toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(h.root.querySelectorAll('mark.chat-search-hit')[1].scrolledIntoView, 1);
+});
+
+test('active search jump detaches following before revealing parents and scrolling', () => {
+  const h = collapsedSearchFixture();h.root.append(h.details);
+  h.scope.openChatSearch(false);
+  h.scope.setChatSearchQuery('needle', {scroll: false});
+  h.details.open = false;
+  const order = [];
+  let open = false, hidden = true;
+  Object.defineProperty(h.details, 'open', {get: () => open, set: value => {order.push('details');open = value;}});
+  Object.defineProperty(h.extra, 'hidden', {get: () => hidden, set: value => {order.push('extra');hidden = value;}});
+  h.scope.conversationScroller.detach = () => order.push('detach');
+  const hit = h.root.querySelectorAll('mark.chat-search-hit')[1];
+  hit.scrollIntoView = () => order.push('scroll');
+  h.scope.setActiveChatSearchHit(1, true);
+  assert.equal(order[0], 'detach');
+  assert.equal(order.at(-1), 'scroll');
+  assert.ok(order.includes('details'));assert.ok(order.includes('extra'));
+  order.length = 0;
+  h.scope.setActiveChatSearchHit(1, false);
+  assert.deepEqual(order, [], 'passive highlight refresh does not detach or scroll');
+});
+
+test('zero-hit window loads all history then reveals and scrolls to its first folded tool hit', async () => {
+  const h = collapsedSearchFixture();
+  h.scope.hasOlderMessages = true;
+  h.scope.openChatSearch(false);
+  assert.equal(h.scope.setChatSearchQuery('needle'), 0);
+  const order = [];
+  h.scope.conversationScroller.detach = () => order.push('detach');
+  // Only the hidden tool steps contain the keyword in the loaded historical page.
+  h.details.textContent = '';h.details.append(h.wrap);
+  h.scope.loadOlderMessages = async options => {
+    assert.equal(options.all, true);
+    h.root.append(h.details);h.scope.hasOlderMessages = false;
+  };
+  const button = h.getEl('chat-search-count').querySelector('.chat-search-load-older');
+  assert.ok(button);
+  button.dispatch('click');
+  await new Promise(setImmediate);
+  const hits = h.root.querySelectorAll('mark.chat-search-hit');
+  assert.equal(hits.length, 1);
+  assert.equal(h.details.open, true);assert.equal(h.extra.hidden, false);
+  assert.equal(hits[0].scrolledIntoView, 1);
+  assert.deepEqual(order, ['detach']);
+  assert.equal(h.getEl('chat-search-count').textContent, '当前第 1 / 1 处');
+});
+
+test('mobile history search wraps controls without changing the normal single row, and final-only reveals active hits', () => {
+  const css = fs.readFileSync(path.join(ROOT, 'web/src/styles/ui-polish.css'), 'utf8');
+  const detail = fs.readFileSync(path.join(ROOT, 'web/src/styles/detail.css'), 'utf8');
+  assert.match(css, /\.chat-search-bar:has\(\.chat-search-load-older\)\{flex-wrap:wrap\}/);
+  assert.match(css, /#chat-search-count:has\(\.chat-search-load-older\)\{flex:1 0 100%;order:2;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px\}/);
+  assert.match(css, /\.chat-search-load-older\{[^}]*min-height:44px/);
+  assert.match(css, /\.chat-search-bar\{[^}]*flex-wrap:nowrap/);
+  assert.ok(detail.includes('.final-only-mode .message.process:not([data-live="1"]):not(:has(.chat-search-hit.is-active)){display:none}'));
+});

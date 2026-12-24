@@ -328,6 +328,11 @@ function select(id,_markAsRead=false,opts=null){
   renderedCount=0;
   lastWasProcess=false;
   serverMessages=[];
+  if(typeof serverWindowStart!=='undefined')serverWindowStart=0;
+  if(typeof serverTotalMessages!=='undefined')serverTotalMessages=0;
+  if(typeof hasOlderMessages!=='undefined')hasOlderMessages=false;
+  if(typeof loadingOlderMessages!=='undefined')loadingOlderMessages=false;
+  if(typeof olderMessagesError!=='undefined')olderMessagesError='';
   if(typeof currentTurnMetrics!=='undefined')currentTurnMetrics=null;
   followup=null;
   if(typeof queuedMessages!=='undefined')queuedMessages=[];

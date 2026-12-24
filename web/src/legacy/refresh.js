@@ -182,7 +182,7 @@ function selectedListSyncState(current,{
 }
 
 function shouldRefreshListedMessages(current,{behind,statusChanged,syncSigChanged}){
-  return behind&&(statusChanged||syncSigChanged||syncFailed
+  return behind&&(!!(current?.content_stamp&&current.content_stamp!==shownStamp)||statusChanged||syncSigChanged||syncFailed
     ||typeof hasCurrentMessageRequest!=='function'||!hasCurrentMessageRequest(current))
 }
 

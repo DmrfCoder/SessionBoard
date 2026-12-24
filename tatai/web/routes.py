@@ -55,7 +55,10 @@ from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.prompts import editable_prompt
 from tatai.core.quota_usage import HOSTS as QUOTA_HOSTS, WINDOWS as QUOTA_WINDOWS, valid_model_id
 from tatai.core.session_search import is_visible_session
-from tatai.core.transcripts import cached_transcript_snapshot, read_transcript, read_transcript_image, transcript_since
+from tatai.core.transcripts import (
+    cached_transcript_snapshot, read_transcript, read_transcript_image,
+    transcript_since, transcript_tail_window, transcript_before_page, transcript_window_since,
+)
 from tatai.core.uploads import UPLOADED_IMAGE_PATH_RE, uploaded_image_path
 from tatai.core.workspace import chat_folder
 from tatai.hosts.antigravity.app import (
@@ -2053,6 +2056,21 @@ def get_messages(self, path, match):
             self.send_json(400, {'error': 'tail must be a positive integer'})
             return
 
+    window_params = {}
+    for key, minimum in (('ws', 0), ('max_delta', 1), ('tail_fallback', 1), ('before', 0), ('limit', 1)):
+        values = query.get(key)
+        if values is None:
+            continue
+        try:
+            if len(values) != 1 or not re.fullmatch(r'[0-9]+', values[0]) or int(values[0]) < minimum:
+                raise ValueError
+            window_params[key] = int(values[0])
+        except ValueError:
+            self.send_json(400, {'error': key + ' must be a ' + ('nonnegative' if minimum == 0 else 'positive') + ' integer'})
+            return
+    window_start = window_params.get('ws', 0)
+    before = window_params.get('before')
+
     session_id = match.group(1)
     resolved_from = None
     with self.server.lock:
@@ -2100,13 +2118,14 @@ def get_messages(self, path, match):
     except ValueError:
         since_int = -1
     raw = None
-    if tail is None and not (final_only or include_meta) and since_param and rev_param and stamp_param == str(stamp):
+    if not (final_only or include_meta) and stamp_param == str(stamp) and (tail is not None or before is not None or (since_param and rev_param)):
         cached = cached_transcript_snapshot(
             self.server, session_id, has_history=has_history,
             ledger_only=task is None, include_question_cards=include_question_cards,
         )
-        if (cached is not None and since_int == cached['message_count']
-                and rev_param == str(cached['revision'])):
+        if (cached is not None and (tail is not None or before is not None or (
+                since_int == cached['message_count'] and 0 <= window_start <= cached['message_count']
+                and rev_param == str(cached['revision'])))):
             if task and task.get('is_repo_integrator'):
                 # This snapshot validates each child version, source title and pending outbox entry.
                 raw = cached['result']
@@ -2151,13 +2170,23 @@ def get_messages(self, path, match):
         raw = dict(raw, messages=concise_messages(raw_messages, running=running))
 
     messages = raw.get('messages') or []
-    unchanged = (tail is None and since_int == len(messages) and rev_param == str(raw.get('revision', ''))
+    unchanged = (tail is None and before is None and 0 <= window_start <= len(messages) and since_int == len(messages) and rev_param == str(raw.get('revision', ''))
                  and bool(rev_param) and stamp_param == str(stamp))
-    if tail is not None:
+    if before is not None:
+        data = transcript_before_page(raw, before, window_params.get('limit', 40))
+    elif tail is not None and protocol_version >= 3:
+        data = transcript_tail_window(raw, tail)
+    elif tail is not None:
         start = max(0, len(messages) - tail)
         data = dict(raw, messages=messages[start:], start=start, total=len(messages))
     elif unchanged:
-        data = dict(raw, messages=[], start=len(messages), total=len(messages), unchanged=True)
+        data = dict(raw, messages=[], start=len(messages), total=len(messages), unchanged=True,
+                    window_start=window_start, has_more=window_start > 0)
+    elif since_param and (protocol_version >= 3 or any(key in window_params for key in ('ws', 'max_delta', 'tail_fallback'))):
+        data = transcript_window_since(raw, since_int, window_start=window_start,
+                                       max_delta=window_params.get('max_delta'),
+                                       tail_fallback=window_params.get('tail_fallback'),
+                                       protocol_version=protocol_version)
     else:
         data = transcript_since(raw, since_param, protocol_version=protocol_version)
         if final_only:

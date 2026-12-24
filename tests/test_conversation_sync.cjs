@@ -8,9 +8,9 @@ const tick=()=>new Promise(r=>setTimeout(r,0));
 
 function fixture(responses){
   const calls=[],saved=[],listeners={},docListeners={};
-  const scope={setTimeout,clearTimeout,AbortController,Date,Promise,Error,Number,boardBase:'',
+  const scope={TextEncoder,setTimeout,clearTimeout,AbortController,Date,Promise,Error,Number,boardBase:'',
     selected:'s1',selectionGeneration:1,serverMessages:[],shownRevision:-1,draft:null,tasks:[{session_id:'s1',content_stamp:'9:completed'}],
-    pendingRead:false,messages:{replaceChildren(){}},empty:()=>null,optimisticItems:()=>[],renderConversation(){scope.renders++},renders:0,
+    pendingRead:false,messages:{replaceChildren(){}},empty:()=>null,optimisticItems:()=>[],renderConversation(opts){scope.renders++;scope.renderOptions.push(opts)},renders:0,renderOptions:[],
     messageCache:{save:(...a)=>saved.push(a)},markRead(){},boardPath:p=>p,
     $:()=>scope.syncEl,syncEl:{hidden:true,textContent:'',classList:{toggle(){}}},
     document:{visibilityState:'visible',addEventListener:(n,f)=>docListeners[n]=f},addEventListener:(n,f)=>listeners[n]=f,
@@ -56,7 +56,7 @@ function fixture(responses){
     const first=scope.refreshMessages();scope.refreshMessages();scope.refreshMessages();
     await tick();assert.equal(calls.length,1,'only one request at a time');
     await first;
-    assert.deepEqual(calls,['/api/sessions/s1/messages','/api/sessions/s1/messages?since=1&rev=3&stamp=1%3Arunning&pv=2']);
+    assert.deepEqual(calls,['/api/sessions/s1/messages?tail=40&pv=3','/api/sessions/s1/messages?since=1&ws=0&max_delta=80&tail_fallback=40&rev=3&stamp=1%3Arunning&pv=3']);
     assert.equal(scope.serverMessages.length,2);
     assert.equal(vm.runInContext('shownStamp',scope),'2:completed');
   }
@@ -161,15 +161,16 @@ function fixture(responses){
     assert.equal(pending(3000),undefined);
     source.onmessage({data:'1.2'});
     assert.equal(pending(5000),undefined,'recovery cancels the grace period');
-    assert.equal(pending(120),undefined,'the unchanged event does not request a refresh');
+    fire(120);
+    assert.equal(scope.refreshCalls,2,'recovered stream probes changes even at the same version');
     source.onerror();fire(5000);
     assert.equal(vm.runInContext('liveEvents',scope),false,'a sustained error falls back to quick polling');
     assert.ok(pending(3000));
     source.onmessage({data:'1.3'});fire(120);
-    assert.equal(scope.refreshCalls,2,'a changed version after reconnect refreshes once');
+    assert.equal(scope.refreshCalls,3,'a changed version after reconnect refreshes once');
     assert.equal(pending(3000),undefined);
     docListeners.visibilitychange();listeners.focus();listeners.pageshow();await tick();
-    assert.equal(scope.refreshCalls,3,'returning to the page refreshes once');
+    assert.equal(scope.refreshCalls,4,'returning to the page refreshes once');
   }
   {
     // Cold open in relay mode: awaits async IndexedDB hydration (pendingCacheLoad) before sending /messages,
@@ -194,7 +195,7 @@ function fixture(responses){
     assert.equal(calls.length,0,'relay cold open must wait briefly for pendingCacheLoad before issuing full reload');
     resolveCache();
     await p;
-    assert.deepEqual(calls,['/api/sessions/s1/messages?since=2&rev=7&stamp=99%3Arunning&pv=2'],'first network call after IDB hydrate must request incremental delta with rev & stamp');
+    assert.deepEqual(calls,['/api/sessions/s1/messages?since=2&ws=0&max_delta=80&tail_fallback=40&rev=7&stamp=99%3Arunning&pv=3'],'first network call after IDB hydrate must request incremental delta with rev & stamp');
     assert.equal(scope.serverMessages.length,2,'unchanged reply keeps cached messages intact');
 
     // Completed task with matching stamp & no local pending items skips network fetch entirely.
@@ -299,6 +300,232 @@ function fixture(responses){
     assert.equal(vm.runInContext('syncFailed',scope),false,'post-fetch render error must not show network syncFailed');
     assert.equal(scope.syncEl.hidden,true);
     assert.equal(scope.serverMessages.length,2);
+  }
+
+  {
+    const {scope,calls,saved}=fixture([{messages:[{text:'latest'}],start:960,window_start:960,total:961,
+      has_more:true,window_reset:true,revision:10,stamp:'9:completed'}]);
+    Object.assign(scope,{serverWindowStart:0,serverTotalMessages:0,hasOlderMessages:false});
+    scope.serverMessages=[{text:'ancient'}];scope.shownRevision=1;
+    await scope.refreshMessages();
+    assert.equal(calls.length,1,'ancient cache jumps to latest tail in one RTT');
+    assert.equal(scope.serverWindowStart,960);
+    assert.equal(scope.serverTotalMessages,961);
+    assert.equal(scope.hasOlderMessages,true);
+    assert.equal(scope.serverMessages[0].text,'latest');
+    assert.equal(scope.renderOptions.at(-1).windowReset,true);
+    assert.equal(saved.at(-1)[4].windowStart,960);
+  }
+  {
+    const {scope,calls}=fixture([{start:980,window_start:980,total:981,messages:[{text:'fresh'}],
+      window_reset:true,revision:2,stamp:'9:completed'}]);
+    Object.assign(scope,{serverWindowStart:900,serverTotalMessages:902,hasOlderMessages:true});
+    scope.serverMessages=[{text:'old'},{text:'changed'}];scope.shownRevision=1;
+    // Force a local window-signature mismatch and check that recovery is a bounded tail.
+    const first=scope.fetchBoardJson;
+    let mismatch=true;
+    scope.fetchBoardJson=(...args)=>mismatch?(mismatch=false,Promise.resolve({start:901,window_start:900,
+      total:902,messages:[],window_sig:'invalid'})):first(...args);
+    await scope.refreshMessages();
+    assert.deepEqual(calls,['/api/sessions/s1/messages?tail=40&pv=3']);
+    assert.equal(scope.serverMessages[0].text,'fresh');
+  }
+  {
+    const {scope,calls}=fixture([{messages:[{text:'verified'}],revision:3,stamp:'9:completed'}]);
+    scope.serverMessages=[{text:'unverified'}];scope.shownRevision=3;
+    scope.tasksHydratedFromCache=true;
+    vm.runInContext('shownStamp="9:completed"',scope);
+    await scope.refreshMessages();
+    assert.equal(calls.length,1,'unverified cold list must never suppress the initial read');
+    assert.equal(scope.serverMessages[0].text,'verified');
+  }
+  {
+    const {scope,calls}=fixture([Object.assign(Error('HTTP 400'),{status:400}),
+      {start:60,total:100,messages:[{text:'legacy'}],revision:1,stamp:'9:completed'}]);
+    scope.serverWindowStart=0;
+    await scope.refreshMessages();
+    assert.deepEqual(calls,['/api/sessions/s1/messages?tail=40&pv=3','/api/sessions/s1/messages?tail=40&pv=2']);
+    assert.equal(scope.serverWindowStart,60);
+    assert.equal(scope.serverMessages[0].text,'legacy');
+    scope.activeConversationCacheScope=()=> 'pc:other:';
+    assert.ok(scope.conversationMessagesPath('s1',0).endsWith('pv=3'),'fallback is isolated by computer');
+  }
+  {
+    const current=[{text:'anchor'},{text:'latest'}];
+    const {scope,calls}=fixture([]);
+    Object.assign(scope,{serverWindowStart:40,serverTotalMessages:42,hasOlderMessages:true,
+      loadingOlderMessages:false,olderMessagesError:''});
+    scope.serverMessages=current;scope.shownRevision=1;
+    let resolvePage;
+    scope.fetchBoardJson=path=>{
+      calls.push(path);
+      return new Promise(resolve=>resolvePage=resolve)
+    };
+    const job=scope.loadOlderMessages();
+    assert.equal(scope.loadOlderMessages(),job,'history requests are mutually exclusive');
+    await tick();
+    resolvePage({page:true,start:0,end:40,total:42,has_more:false,messages:Array.from({length:40},(_,i)=>({text:String(i)})),
+      next_anchor_sig:scope.prefixSigV2(current)});
+    await job;
+    assert.deepEqual(calls,['/api/sessions/s1/messages?before=40&limit=40&pv=3']);
+    assert.equal(scope.serverMessages.length,42);
+    assert.equal(scope.serverWindowStart,0);
+    assert.equal(scope.loadingOlderMessages,false);
+    assert.equal(scope.renderOptions.at(-1).prependOlder,true);
+  }
+
+  {
+    const {scope,calls}=fixture([{unchanged:true,start:502,window_start:500,total:502,messages:[],revision:7,stamp:'done'}]);
+    scope.serverWindowStart=0;
+    scope.tasks=[{session_id:'s1',status:'running',content_stamp:'done'}];
+    scope.pendingCacheLoad={id:'s1',generation:1,promise:Promise.resolve().then(()=>{
+      scope.serverWindowStart=500;scope.serverMessages=[{text:'cached1'},{text:'cached2'}];scope.shownRevision=7;
+      vm.runInContext('shownStamp="done"',scope);
+    })};
+    await scope.refreshMessages();
+    assert.ok(calls[0].includes('since=502&ws=500'),'hydration updates the absolute request window');
+    assert.equal(scope.serverMessages.length,2);
+  }
+  {
+    const {scope,calls}=fixture([{start:100,window_start:100,total:101,messages:[{text:'prefetched tail'}],
+      window_reset:true,revision:2,stamp:'done'}]);
+    scope.selected=null;scope.tasks=[{session_id:'s1',status:'completed',content_stamp:'done'}];
+    scope.messageCache=scope.createMessageCache(null,80);
+    scope.messageCache.save('s1',Array.from({length:100},()=>({text:'old'})),1,'old');
+    await scope.prefetchSession(scope.tasks[0]);
+    assert.deepEqual(calls,['/api/sessions/s1/messages?since=100&ws=0&max_delta=80&tail_fallback=40&rev=1&stamp=old&pv=3'],'hot background cache uses bounded delta, not a cold tail');
+    assert.equal(scope.messageCache.peek('s1').windowStart,100);
+    assert.equal(scope.messageCache.peek('s1').total,101);
+  }
+  {
+    const {scope,calls}=fixture([]);
+    Object.assign(scope,{serverWindowStart:80,serverTotalMessages:81,hasOlderMessages:true,
+      loadingOlderMessages:false,olderMessagesError:''});
+    scope.serverMessages=[{text:'latest'}];scope.shownRevision=1;
+    scope.fetchBoardJson=async path=>{
+      calls.push(path);
+      const end=scope.serverWindowStart,start=Math.max(0,end-40);
+      return {page:true,start,end,total:81,has_more:start>0,
+        messages:Array.from({length:end-start},(_,i)=>({text:String(start+i)})),
+        next_anchor_sig:scope.prefixSigV2(scope.serverMessages.slice(0,3))}
+    };
+    await scope.loadOlderMessages({all:true});
+    assert.equal(calls.length,2);
+    assert.equal(scope.serverMessages.length,81);
+    assert.equal(scope.hasOlderMessages,false);
+    // A mismatched page triggers exactly one bounded recovery read.
+    scope.serverWindowStart=40;scope.hasOlderMessages=true;calls.length=0;
+    scope.fetchBoardJson=async path=>{
+      calls.push(path);
+      return path.includes('before=')?{page:true,start:0,end:40,total:81,messages:Array(40).fill({text:'old'}),next_anchor_sig:'bad'}
+        :{window_reset:true,start:80,window_start:80,total:81,messages:[{text:'recovered'}],revision:2,stamp:'9:completed'};
+    };
+    await scope.loadOlderMessages();
+    assert.deepEqual(calls,['/api/sessions/s1/messages?before=40&limit=40&pv=3','/api/sessions/s1/messages?tail=40&pv=3']);
+    assert.equal(scope.serverMessages[0].text,'recovered');
+  }
+  {
+    const {scope}=fixture([]);
+    Object.assign(scope,{serverWindowStart:40,loadingOlderMessages:false,olderMessagesError:''});
+    scope.serverMessages=[{text:'one'}];
+    let resolve;
+    scope.fetchBoardJson=()=>new Promise(r=>resolve=r);
+    const job=scope.loadOlderMessages();await tick();
+    scope.selectionGeneration++;
+    resolve({page:true,start:0,end:40,messages:Array(40).fill({text:'old'}),next_anchor_sig:scope.prefixSigV2(scope.serverMessages)});
+    await job;
+    assert.equal(scope.serverMessages.length,1,'late older pages cannot modify a new selection');
+    assert.equal(scope.loadingOlderMessages,false);
+  }
+  {
+    const {scope,calls}=fixture([{start:502,window_start:500,total:503,has_more:true,
+      messages:[{text:'new'}],window_sig:'',revision:2,stamp:'done'}]);
+    scope.selected=null;scope.tasks=[{session_id:'s1',status:'completed',content_stamp:'done'}];
+    scope.messageCache=scope.createMessageCache(null,80);
+    scope.messageCache.save('s1',[{text:'a'},{text:'b'}],1,'old',{windowStart:500,total:502});
+    scope.fetchBoardJson=async path=>{
+      calls.push(path);
+      return {start:502,window_start:500,total:503,has_more:true,messages:[{text:'new'}],
+        window_sig:scope.prefixSigV2([{text:'a'},{text:'b'}]),revision:2,stamp:'done'};
+    };
+    const data=await scope.prefetchSession(scope.tasks[0]);
+    assert.deepEqual(calls,['/api/sessions/s1/messages?since=502&ws=500&max_delta=80&tail_fallback=40&rev=1&stamp=old&pv=3']);
+    assert.equal(data.window_start,500);assert.equal(data.has_more,true);
+    assert.deepEqual(Array.from(data.messages,m=>m.text),['a','b','new']);
+  }
+  {
+    const {scope,calls}=fixture([]);
+    scope.selected=null;scope.messageCache=scope.createMessageCache(null,80);
+    scope.messageCache.save('s1',[{text:'a'}],1,'old',{windowStart:500,total:501});
+    scope.fetchBoardJson=async path=>{calls.push(path);return {start:501,window_start:500,
+      messages:[],window_sig:'drift',revision:2,stamp:'done'}};
+    assert.equal(await scope.prefetchSession({session_id:'s1',content_stamp:'done'},{incrementalOnly:true}),null);
+    assert.deepEqual(calls,['/api/sessions/s1/messages?since=501&ws=500&max_delta=80&rev=1&stamp=old&pv=3']);
+  }
+  {
+    for(const ws of [0,500]){
+      const {scope,calls}=fixture([]);scope.isShareGuest=()=>true;
+      const data=await scope.fetchConversationMessages('s1',0,1,'old',{windowStart:ws},async path=>{
+        calls.push(path);
+        if(path.includes('?'))throw Object.assign(Error('HTTP 400'),{status:400});
+        return {messages:[{text:'legacy guest'}]};
+      });
+      assert.equal(data.messages[0].text,'legacy guest');
+      assert.deepEqual(calls,['/api/sessions/s1/messages?tail=40&pv=3','/api/sessions/s1/messages']);
+      assert.equal(scope.conversationMessagesPath('s1',2,1,'old',{windowStart:0}),
+        '/api/sessions/s1/messages?since=2&rev=1&stamp=old&pv=2');
+      assert.equal(scope.conversationMessagesPath('s1',2,1,'old',{windowStart:500}),'/api/sessions/s1/messages');
+    }
+  }
+  {
+    const {scope,calls}=fixture([]);
+    const fetcher=async path=>{calls.push(path);if(path.includes('?'))throw Error('HTTP 400');return {messages:[]}};
+    await scope.fetchConversationMessages('s1',0,undefined,undefined,{},fetcher);
+    assert.deepEqual(calls,['/api/sessions/s1/messages?tail=40&pv=3','/api/sessions/s1/messages?tail=40&pv=2','/api/sessions/s1/messages']);
+    calls.length=0;await scope.fetchConversationMessages('s1',0,undefined,undefined,{},fetcher);
+    assert.deepEqual(calls,['/api/sessions/s1/messages'],'unsupported tail is remembered');
+    calls.length=0;
+    await assert.rejects(scope.fetchConversationMessages('s1',0,undefined,undefined,{},async path=>{
+      calls.push(path);throw Error('HTTP 400');
+    }));
+    assert.equal(calls.length,1,'a bare legacy 400 is never retried in a loop');
+  }
+  {
+    const {scope,calls}=fixture([]);
+    Object.assign(scope,{serverWindowStart:40,loadingOlderMessages:false,olderMessagesError:''});
+    scope.serverMessages=[{text:'old'}];scope.shownRevision=1;
+    let buttonUpdates=0;scope.messageNodes=new Map([['older-messages-bar',{}]]);
+    scope.syncOlderConversationButton=()=>buttonUpdates++;
+    scope.fetchBoardJson=async path=>{
+      calls.push(path);
+      return path.includes('before=')?{page:true,start:0,end:40,messages:[],next_anchor_sig:'bad'}:
+        {window_reset:true,start:80,window_start:80,total:81,has_more:true,messages:[{text:'recovered'}],revision:2,stamp:'9:completed'};
+    };
+    await scope.loadOlderMessages();
+    assert.equal(scope.olderMessagesError,'','successful boundary recovery clears the old error');
+    assert.equal(scope.renders,1,'self healing renders only the latest window');
+    assert.equal(buttonUpdates,1,'loading completion updates the button without a transcript repaint');
+    scope.fetchBoardJson=async()=>{throw Error('offline')};
+    await scope.loadOlderMessages();
+    assert.equal(scope.olderMessagesError,'暂时无法加载更早消息，请重试');
+    assert.equal(buttonUpdates,2);assert.equal(scope.renders,1);
+  }
+  {
+    const {scope,calls}=fixture([]);
+    scope.selected=null;scope.messageCache=scope.createMessageCache(null,80);
+    scope.messageCache.save('s1',[{text:'cached'}],1,'old');
+    scope.fetchBoardJson=async path=>{
+      calls.push(path);
+      if(path.endsWith('pv=3'))throw Object.assign(Error('HTTP 400'),{status:400});
+      return {messages:[{text:'legacy updated'}],revision:2,stamp:'done'};
+    };
+    const data=await scope.prefetchSession({session_id:'s1',content_stamp:'done'});
+    assert.equal(data.messages[0].text,'legacy updated','prefetch must propagate 400 into protocol fallback');
+    assert.equal(calls.length,2);assert.ok(calls[1].endsWith('&pv=2'));
+    scope.fetchBoardJson=()=>new Promise(()=>{});
+    const pending=scope.prefetchSession({session_id:'s2',content_stamp:'done'},{intent:true});
+    await tick();scope.cancelOtherMessagePrefetches('s1');
+    assert.equal(await pending,null,'abort settles even if the underlying transport ignores its signal');
   }
   console.log('conversation sync ok');
 })().catch(e=>{console.error(e);process.exit(1)});
