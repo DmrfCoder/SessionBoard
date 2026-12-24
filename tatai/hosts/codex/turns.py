@@ -20,7 +20,7 @@ from tatai.hosts.codex.transcript import _find_codex_rollout, _sync_codex_file_e
 def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, prompt,
                           read_only, request_id, stage, guest_tool_policy=None, workflow_read_only=False,
                           internal_worktree_task=None, restart_recovery_attempts=None, restart_parent_request_id=None,
-                          model_provider=None, codex_profile=None):
+                          model_provider=None, codex_profile=None, enable_browser_mcp=False):
     """Start a board follow-up turn through Codex App Server."""
     channel_options = {key: value for key, value in (
         ('model_provider', model_provider), ('codex_profile', codex_profile),
@@ -125,6 +125,7 @@ def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image
         endpoint=endpoint,
         ticket_ttl=perms.ttl_for(endpoint),
         workspace_roots=[cwd] if cwd else (),
+        enable_browser_mcp=bool(enable_browser_mcp),
         **channel_options,
     )
     now = time.time()
