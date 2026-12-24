@@ -10,20 +10,20 @@ import time
 from tatai import paths
 from tatai.storage.db import db_exists
 
-from .client import COUNTERS, OUTCOMES, post_tower_events
+from .client import COUNTERS, OUTCOMES, post_tower_events, outcome_matches_event_type
 from .config import MAX_HTTP_TIMEOUT_SECONDS, load_ingest_token, load_sink_config
 from .evaluator import (
     _explicit_sources, _hidden_deploys, _record_batches, close_fields, evaluate_session_todo, extract_session_context,
     find_superseded_blocked_sessions, list_recent_unarchived_sessions, resolve_session_root,
 )
 from .schema import (
-    build_close_event, build_sanitized_excluded_close_event, build_upsert_event,
+    build_close_event, build_sanitized_excluded_close_event, build_upsert_event, build_fact_event, is_watch_canonical_key,
     canonical_key_for, compute_event_fingerprint,
 )
-from .store import TodoSinkStore
+from .store import TodoSinkStore, fact_store_key_for
 
 _CONFIG_CHECK_SECONDS = 30.0
-_NATURAL_REASONS = (None, 'updated', 'completed', 'natural_stop')
+_NATURAL_REASONS = (None, 'updated', 'completed', 'natural_stop', 'idle')
 
 
 class TodoSinkService:
@@ -154,7 +154,7 @@ class TodoSinkService:
             self._wake.wait(wait)
 
     def _pending(self, config):
-        return {item['canonical_key']: item for item in self.store.list_pending_outbox()
+        return {item['store_key']: item for item in self.store.list_pending_outbox()
                 if item['node'] == config.node}
 
     def _decision(self, sid, config, *, natural=False, now=None, hidden_deploys=None):
@@ -172,28 +172,25 @@ class TodoSinkService:
         kind = decision['kind']
         if kind == 'noop':
             return 'noop'
-        if kind == 'upsert':
+        sid = decision['session_id']
+        session_key = canonical_key_for(config.node, sid)
+        has_db = not dry_run or db_exists(self.store.data_dir)
+        if kind == 'excluded':
+            return self._apply_excluded(decision, config, pending, now, occurred_at,
+                                        dry_run=dry_run, has_db=has_db)
+        if kind in ('upsert', 'fact'):
             source_occurred_at = decision.get('event_occurred_at')
             if (type(source_occurred_at) not in (int, float) or source_occurred_at < 1
                     or (type(source_occurred_at) is float and not isfinite(source_occurred_at))):
                 return 'noop'
             occurred_at = source_occurred_at
-        sid = decision['session_id']
-        key = canonical_key_for(config.node, sid)
+        # Ordinary close commands can never target an external object or fact namespace.
+        key = (fact_store_key_for(config.node, sid) if kind == 'fact' else
+               decision.get('canonical_key', session_key) if kind == 'upsert' else session_key)
         queued = pending.get(key)
-        state = self.store.get_session_state(key) if not dry_run or db_exists(self.store.data_dir) else None
-        state = state or {}
+        state = (self.store.get_session_state(key) or {}) if has_db else {}
         pushed = bool(state.get('pushed_active'))
         fields = decision.get('event_fields', {})
-        if kind == 'excluded':
-            if dry_run:
-                if not pushed:
-                    return 'dropped' if queued else 'noop'
-            else:
-                dropped = self.store.drop_unsent_if_unpushed(key)
-                if not dropped['was_pushed']:
-                    pending.pop(key, None)
-                    return 'dropped' if dropped['dropped_unsent'] else 'noop'
         if kind == 'close':
             if not queued and not pushed:
                 return 'noop'
@@ -201,29 +198,72 @@ class TodoSinkService:
                 active_tier = queued['event'].get('tier') if queued else state.get('last_tier')
                 if active_tier != 'action_now':
                     return 'noop'
-
         event_args = dict(node=config.node, session_id=sid, ui_base_url=config.ui_base_url,
-                          occurred_at=max(0, int(occurred_at)),
-                          event_seq=1, is_l4=decision['is_l4'], is_self_meta=decision['is_self_meta'])
-        if kind == 'excluded':
-            event = build_sanitized_excluded_close_event(**event_args)
-        elif kind == 'upsert':
-            event = build_upsert_event(**event_args, **fields)
+                          occurred_at=max(0, int(occurred_at)), event_seq=1,
+                          is_l4=decision['is_l4'], is_self_meta=decision['is_self_meta'])
+        if kind == 'upsert':
+            event = build_upsert_event(**event_args, canonical_key=key, **fields)
+        elif kind == 'fact':
+            event = build_fact_event(**event_args, **fields)
         else:
             event = build_close_event(**event_args, **fields)
         fingerprint = compute_event_fingerprint(event)
         if queued and queued['fingerprint'] == fingerprint:
             return 'duplicate'
-        if not queued and kind == 'upsert' and pushed and state.get('last_fingerprint') == fingerprint:
+        delivered = pushed if kind == 'upsert' else kind == 'fact' and state.get('last_event_type') == 'fact'
+        if not queued and delivered and state.get('last_fingerprint') == fingerprint:
             return 'duplicate'
         if not dry_run:
-            event['event_seq'] = self.store.next_event_seq(now)
-            self.store.enqueue_event(event, fingerprint=fingerprint, now=now)
-            pending[key] = {
-                'canonical_key': key, 'event': event, 'event_type': event['event_type'],
-                'event_seq': event['event_seq'], 'trigger_reason': event['trigger_reason'], 'fingerprint': fingerprint,
-            }
-        return 'upsert' if kind == 'upsert' else 'close'
+            self._enqueue(event, key, config, pending, now, fingerprint)
+        return kind
+
+    def _enqueue(self, event, key, config, pending, now, fingerprint):
+        event['event_seq'] = self.store.next_event_seq(now)
+        self.store.enqueue_event(event, fingerprint=fingerprint, now=now)
+        pending[key] = dict(store_key=key, canonical_key=event['canonical_key'], node=config.node,
+                            session_id=event['session_id'], event=event, event_type=event['event_type'],
+                            event_seq=event['event_seq'], trigger_reason=event['trigger_reason'], fingerprint=fingerprint)
+
+    def _apply_excluded(self, decision, config, pending, now, occurred_at, *, dry_run, has_db):
+        sid = decision['session_id']
+        session_key = canonical_key_for(config.node, sid)
+        fact_key = fact_store_key_for(config.node, sid)
+        state = (self.store.get_session_state(session_key) or {}) if has_db else {}
+        fact_pushed = self.store.has_pushed_fact(config.node, sid) if has_db else False
+        watches = self.store.list_session_watches(config.node, sid) if has_db else []
+        watch_states = {row['canonical_key']: row for row in watches}
+        keys = [session_key, *dict.fromkeys([
+            *(key for key, item in pending.items() if is_watch_canonical_key(key)
+              and item['event']['session_id'] == sid and item['event']['node'] == config.node),
+            *watch_states])]
+        dropped = bool(pending.get(fact_key))
+        if not dry_run:
+            dropped = self.store.drop_unsent_fact(config.node, sid) or dropped
+            pending.pop(fact_key, None)
+        closed = False
+        duplicate = False
+        for key in keys:
+            pushed = (bool(state.get('pushed_active')) or fact_pushed) if key == session_key else bool(
+                watch_states.get(key, {}).get('pushed_active'))
+            queued = pending.get(key)
+            if not pushed:
+                dropped = bool(queued) or dropped
+                if not dry_run:
+                    result = self.store.drop_unsent_if_unpushed(key)
+                    dropped = result['dropped_unsent'] or dropped
+                    pending.pop(key, None)
+                continue
+            event = build_sanitized_excluded_close_event(node=config.node, session_id=sid, event_seq=1,
+                ui_base_url=config.ui_base_url, canonical_key=key, occurred_at=max(0, int(occurred_at)),
+                is_l4=decision['is_l4'], is_self_meta=decision['is_self_meta'])
+            fingerprint = compute_event_fingerprint(event)
+            if queued and queued['fingerprint'] == fingerprint:
+                duplicate = True
+                continue
+            if not dry_run:
+                self._enqueue(event, key, config, pending, now, fingerprint)
+            closed = True
+        return 'close' if closed else 'dropped' if dropped else 'duplicate' if duplicate else 'noop'
 
     def _current(self, sid, config, pending):
         key = canonical_key_for(config.node, sid)
@@ -293,6 +333,10 @@ class TodoSinkService:
                 and decision['event_fields']['trigger_reason'] in ('session_followup', 'waiting_confirmation')):
             return
         yield decision
+        if decision['kind'] not in ('excluded', 'close'):
+            yield from decision.get('external_watches', ())
+            if decision.get('completion_fact'):
+                yield decision['completion_fact']
 
     def _drain_commands(self):
         commands = list(self._deferred_commands)
@@ -374,9 +418,7 @@ class TodoSinkService:
                 results = result.results_by_id
                 if len(results) == len(batch) and all(
                     (entry := results.get(item['event_id'], {})).get('canonical_key') == item['canonical_key']
-                    and entry.get('outcome') in OUTCOMES
-                    and (entry['outcome'] != 'upserted' or item['event_type'] == 'upsert')
-                    and (entry['outcome'] != 'closed' or item['event_type'] == 'close')
+                    and outcome_matches_event_type(item['event_type'], entry.get('outcome'))
                     for item in batch
                 ):
                     accepted = result.accepted if type(result.accepted) is int else 0
@@ -429,7 +471,7 @@ class TodoSinkService:
                 counts = self.store.ack_batch_results(safe, results, now=finished_at)
                 pending = None
                 for outcome in OUTCOMES:
-                    stats[outcome] += counts[outcome]
+                    stats['facts_saved' if outcome == 'fact_saved' else outcome] += counts[outcome]
                 stats['accepted'] += accepted
                 if self._stop.is_set() or not self._queue.empty():
                     break
@@ -475,7 +517,8 @@ class TodoSinkService:
             pending = self._pending(config) if has_db else {}
             recent = {row['session_id'] for row in list_recent_unarchived_sessions(self.board, days=days, now=now)}
             active = self.store.list_pushed_active(node=config.node) if has_db else []
-            targets = dict.fromkeys([*sorted(recent), *(row['session_id'] for row in active),
+            fact_sessions = self.store.list_pushed_fact_session_ids(node=config.node) if has_db else []
+            targets = dict.fromkeys([*sorted(recent), *fact_sessions, *(row['session_id'] for row in active),
                                      *(item['event']['session_id'] for item in pending.values())])
             for sid in targets:
                 decision = self._decision(sid, config, now=now)
@@ -483,7 +526,7 @@ class TodoSinkService:
                 if decision is not None:
                     totals[self._apply(decision, config, pending, now, now, dry_run=dry_run)] += 1
             report.update(scanned=len(targets), **{key: totals[key] for key in
-                                                  ('upsert', 'close', 'dropped', 'duplicate', 'noop')})
+                                                  ('upsert', 'close', 'dropped', 'duplicate', 'noop', 'fact')})
             if flush and not dry_run:
                 report['delivery'] = self.flush_once(now=now)
             if not dry_run:
