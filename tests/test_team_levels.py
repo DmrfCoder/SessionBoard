@@ -375,10 +375,10 @@ class TeamLevelTests(unittest.TestCase):
         expected = {
             '3-1': ('antigravity', 'auto', 'gemini-4-neon-xhigh', 'xhigh', 'write', '#1e3a8a'),
             '2-2': ('antigravity', 'auto', 'gemini-4-neon-high', 'high', 'write', '#7c3aed'),
-            '2-1': ('codex', 'cli', 'gpt-6.2-sol', 'medium', 'write', '#0f766e'),
-            '1-2': ('codex', 'cli', 'gpt-6.2-sol', 'medium', 'write', '#0284c7'),
-            'operator': ('codex', 'app', 'gpt-6.1-terra', 'medium', 'standard', '#059669'),
-            'qa': ('codex', 'cli', 'gpt-6.2-sol', 'medium', 'standard', '#16a34a'),
+            '2-1': ('codex', 'cli', 'aiden_gw/gpt-6.1-sol', 'medium', 'write', '#0f766e'),
+            '1-2': ('codex', 'cli', 'aiden_gw/gpt-6.1-sol', 'medium', 'write', '#0284c7'),
+            'operator': ('codex', 'app', 'aiden_gw/gpt-6.1-terra', 'medium', 'standard', '#059669'),
+            'qa': ('codex', 'cli', 'aiden_gw/gpt-6.1-sol', 'medium', 'standard', '#16a34a'),
         }
         fields = ('host', 'harness', 'model', 'effort', 'permission_mode', 'color')
         self.assertEqual({key: tuple(role[field] for field in fields) for key, role in self.roles.items()}, expected)
@@ -764,7 +764,8 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual(p_arch.count('mode="research" 仅静态只读（待证问题/停止条件/锚点）'), 1)
 
     def test_coordinator_prompt_compactness_and_auto_chain_contract(self):
-        for rid, max_len in (('2-2', 3600), ('3-1', 3500)):
+        # Explicit Aiden model prefixes add 36 characters to the six-role roster.
+        for rid, max_len in (('2-2', 3636), ('3-1', 3536)):
             with self.subTest(role=rid):
                 prompt, _ = teams.build_worker_prompt_with_delta(
                     self.sid, self.cfg, self.roles[rid], '', allow_delegation=True, is_coordinator=True,

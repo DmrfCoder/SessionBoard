@@ -16,10 +16,10 @@ class Element {
   replaceChildren(...nodes) { this.children = nodes; }
   find(f) { return f(this) ? this : this.children.map(c => c.find(f)).find(Boolean); }
 }
-async function mount(t, channels, company = false) {
+async function mount(t, channels, company = false, roleOverrides = {}) {
   // Discovery must run even if the main application has already cached models.
   globalThis.modelCatalog = [{id: 'cached-model'}];
-  const role = {id: 'lead', mention: 'lead', name: '主控', host: 'codex', model: '', codex_profile: 'custom-old', model_provider: 'custom-provider'};
+  const role = {id: 'lead', mention: 'lead', name: '主控', host: 'codex', model: '', codex_profile: 'custom-old', model_provider: 'custom-provider', ...roleOverrides};
   const original = {id: 'dev', name: '研发', mode: 'pipeline', roles: [role]};
   if (company) original.channel_policy = {mode: 'company_only', on_unavailable: 'pause', allowed_profiles: ['ark-coding-plan'], allowed_providers: ['aiden_gw']};
   const saved = [], calls = [];
@@ -211,4 +211,35 @@ test('concurrency card separates host caps, presets and provider pool status', a
   const codexRow = root.find(n => n.children.some(c => c.attributes['aria-label'] === 'Codex 最大并发上限'));
   assert.deepEqual(codexRow.children.filter(n => n.tagName === 'BUTTON' && /^\d+$/.test(n.textContent)).map(n => n.textContent), ['8', '12', '16', '24']);
   section.destroy();
+});
+
+test('ordinary Aiden team displays and saves local Codex fallback while ordinary roles stay hidden', async t => {
+  const {root, save} = await mount(t, undefined, false, {
+    codex_profile: '', model_provider: 'aiden_gw', model: 'aiden_gw/gpt-6.1-sol',
+    fallback_channels: [{codex_profile: '', model_provider: '', model: 'gpt-6.2-sol', effort: 'medium'}],
+  });
+  const section = () => root.find(n => n.dataset.section === 'role-fallback-channels');
+  assert.match(section().textContent, /备用通道（主通道不可用时按序自动降级，留空服务商即回退本地 Codex）/);
+  assert.doesNotMatch(section().textContent, /备用公司通道/);
+  const model = section().find(n => n.dataset.fallbackField === 'model');
+  model.value = 'gpt-6.1-terra'; model.fire('input');
+  assert.deepEqual((await save()).presets[0].roles[0].fallback_channels,
+    [{codex_profile: '', model_provider: '', model: 'gpt-6.1-terra', effort: 'medium'}]);
+  section().find(n => n.dataset.action === 'delete-fallback-channel').fire('click');
+  assert.match(section().textContent, /当前不兜底/);
+  assert.equal((await save()).presets[0].roles[0].fallback_channels, undefined);
+  const add = section().find(n => n.dataset.action === 'add-fallback-channel');
+  assert.equal(add.textContent, '+ 添加备用通道'); add.fire('click');
+  const added = section().find(n => n.dataset.fallbackField === 'model');
+  added.value = 'gpt-6.2-sol'; added.fire('input');
+  assert.equal((await save()).presets[0].roles[0].fallback_channels[0].model, 'gpt-6.2-sol');
+  for (const roleOverrides of [
+    {model_provider: '', model: ' AIDEN_GW/gpt-6.1-sol '},
+    {model_provider: '', fallback_channels: [{model: 'gpt-6.2-sol'}]},
+  ]) {
+    const mounted = await mount(t, undefined, false, roleOverrides);
+    assert.ok(mounted.root.find(n => n.dataset.section === 'role-fallback-channels'));
+  }
+  const ordinary = await mount(t, undefined);
+  assert.equal(ordinary.root.find(n => n.dataset.section === 'role-fallback-channels'), undefined);
 });

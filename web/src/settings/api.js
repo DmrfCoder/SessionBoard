@@ -143,14 +143,6 @@ export function updateAntigravityTransport(net, mode) {
   return requestJson(net, '/api/antigravity-transport', {method: 'POST', body: {mode}});
 }
 
-export function fetchTeamAidenGemini(net, options = {}) {
-  return requestJson(net, '/api/teams/aiden-gemini', {...options, method: 'GET'});
-}
-
-export function updateTeamAidenGemini(net, enabled) {
-  return requestJson(net, '/api/teams/aiden-gemini', {method: 'POST', body: {enabled: Boolean(enabled)}});
-}
-
 export function fetchConcurrencySettings(net, options = {}) {
   return requestJson(net, '/api/concurrency/settings', {...options, method: 'GET'});
 }
