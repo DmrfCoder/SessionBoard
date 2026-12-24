@@ -106,6 +106,15 @@ class _BoardTestBase(unittest.TestCase):
             headers['User-Agent'] = 'Mozilla/5.0 TestBrowser'
             if method in {'POST', 'PUT'}:
                 headers['Origin'] = self.origin
+        elif principal == 'browser':
+            headers['Cookie'] = self.board.auth.session_cookie_header().split(';')[0]
+            if method in {'POST', 'PUT'}:
+                headers['Origin'] = self.origin
+        elif principal == 'guest':
+            record = self.board.share_store().create('53eac0f8-7e7a-4d3f-9c5d-7a4feeea35a3')
+            headers['X-Tatai-Principal'] = 'share-guest'
+            headers['X-Tatai-Share-Id'] = record.share_id_str
+            headers['X-Tatai-Connector-Token'] = self.board.connector_token
         elif principal == 'remote_device':
             headers['X-Tatai-Principal'] = 'remote-device'
             headers['X-Tatai-Device-Id'] = DEVICE_ID
@@ -1181,3 +1190,42 @@ class AntigravityAcpIntegrationTests(_BoardTestBase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ExternalBusinessHttpTests(_BoardTestBase):
+    def test_external_create_decide_readback_and_terminal_conflict(self):
+        sid = '53eac0f8-7e7a-4d3f-9c5d-7a4feeea35a3'
+        self.register_session(sid, provider='codex')
+        self.board.auth.enforce = False
+        metadata = {'action_id': 'send', 'fingerprint': 'fp', 'version': 2, 'short_id': 'A1', 'platform': 'PersonalAI', 'nested': {'x': [1, 2]}}
+        body = {'session_id': sid, 'title': '确认发送', 'metadata': metadata, 'options': [{'id': 'confirm', 'label': '确认'}, {'id': 'cancel', 'label': '取消'}]}
+        self.assertEqual(self.req('POST', '/api/approvals', body, principal='remote_legacy')[0], 401)
+        self.assertEqual(self.req('POST', '/api/approvals', body, principal='guest')[0], 403)
+        self.assertEqual(self.req('GET', f'/api/sessions/{sid}/human-inputs', principal='remote_legacy')[0], 401)
+        self.assertEqual(self.req('GET', f'/api/sessions/{sid}/human-inputs', principal='guest')[0], 403)
+        for actor in ('browser', 'remote_device'):
+            status, created = self.req('POST', '/api/approvals', body, principal='plugin')
+            self.assertEqual(status, 201, created)
+            tid = created['ticket_id']
+            self.assertEqual(created['ticket']['id'], tid)
+            status, sessions = self.req('GET', '/api/sessions', principal='plugin')
+            rows = sessions.get('sessions', sessions.get('tasks', [])) if isinstance(sessions, dict) else sessions
+            row = next(row for row in rows if row['session_id'] == sid)
+            self.assertGreaterEqual(row['pending_approvals'], 1)
+            self.assertTrue(row['needs_approval'])
+            status, result = self.req('POST', f'/api/approvals/{tid}/decide', {'decision': 'confirm'}, principal=actor)
+            self.assertEqual(status, 200, result)
+            ticket = result['ticket']
+            self.assertEqual(ticket['state'], 'decided')
+            self.assertEqual(ticket['delivery'], 'recorded')
+            self.assertTrue(ticket['decided_by'].get('principal') or ticket['decided_by'].get('device_id'))
+            status, readback = self.req('GET', f'/api/approvals/{tid}', principal='plugin')
+            self.assertEqual(readback['metadata'], metadata)
+            self.assertEqual(readback['decided_by'], ticket['decided_by'])
+            status, _ = self.req('POST', f'/api/approvals/{tid}/decide', {'decision': 'cancel'}, principal=actor)
+            self.assertEqual(status, 409)
+            self.assertEqual(self.req('GET', f'/api/approvals/{tid}', principal='plugin')[1]['decision'], 'confirm')
+        status, created = self.req('POST', '/api/approvals', dict(body, expires_sec=0.001), principal='plugin')
+        self.assertEqual(status, 201)
+        time.sleep(0.01)
+        self.assertEqual(self.req('POST', f"/api/approvals/{created['ticket_id']}/decide", {'decision': 'confirm'}, principal='browser')[0], 409)

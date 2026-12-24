@@ -1,4 +1,8 @@
 export const EN_US = {
+  approvals: {
+    kinds: {external: 'External confirmation'},
+    outcomes: {decided: 'Decided'},
+  },
   common: {
     copied: 'Copied',
     copyFailed: 'Copy failed',

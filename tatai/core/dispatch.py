@@ -50,7 +50,7 @@ def _followup_trigger_fields(spec):
     if not kind and spec.get('internal_worktree_task') in turn_triggers.WORKTREE_CONTINUATION_KINDS:
         kind = spec['internal_worktree_task']
     fields = {'system_trigger_kind': kind} if kind else {}
-    fields.update({key: spec[key] for key in ('input_kind', 'intent_source') if spec.get(key)})
+    fields.update({key: spec[key] for key in ('input_kind', 'intent_source', 'provenance_verified', 'input_origin') if key in spec})
     return fields
 
 
@@ -132,8 +132,9 @@ def register_followup_intent(board, session_id, spec, delivered_prompt):
         board, request_id=spec.get('request_id'), session_id=session_id,
         raw_text=raw_text,
         delivered_prompt=delivered_prompt,
-        input_kind=spec.get('input_kind', 'system' if internal else 'human'),
-        source=spec.get('intent_source', 'board'), provider=spec['provider'],
+        input_kind=spec.get('input_kind') or ('external_api' if spec.get('provenance_verified') is False else 'system' if internal else 'human'),
+        source=spec.get('intent_source') or ('external_api' if spec.get('provenance_verified') is False else 'board'),
+        provenance_verified=spec.get('provenance_verified'), provider=spec['provider'],
         has_images=bool(spec.get('image_paths')), quote_present=spec.get('quote') is not None,
         team_meta=spec.get('team_meta'), question_reply=spec.get('question_reply'),
     )
@@ -797,11 +798,13 @@ def _dispatch_ready_team_followup(board, sid, task, head, *, send_now=False):
             # A queued receipt recovered without its persisted spec uses the generic CLI wrapper.
             prompt = quoted_followup(head.get('clean_prompt') or '', head.get('quote'))
         spec = refresh_followup_watch_context(board, sid, dict(head, prompt=prompt), is_team=True)
+        register_followup_intent(board, sid, dict(spec, provider='team'), spec['prompt'])
         team_orchestrator.start_team_turn(
             board, sid, prompt=spec['prompt'], display_text=head.get('intent_text', head.get('clean_prompt')),
             image_paths=images, image_ids=head.get('image_ids') or [Path(p).name for p in images],
             quote=head.get('quote'), request_id=req_id,
-            **({'user_meta': {'guest_tool_policy': head['guest_tool_policy']}} if head.get('guest_tool_policy') else {}),
+            user_meta={**_followup_trigger_fields(head),
+                       **({'guest_tool_policy': head['guest_tool_policy']} if head.get('guest_tool_policy') else {})},
         )
     except team_orchestrator.TeamBusyError:
         return

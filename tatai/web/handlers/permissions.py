@@ -9,9 +9,11 @@ Endpoints:
 - ``POST /api/approvals/<ticket_id>/decide``: decide a pending ticket with principal audit and strict HTTP status mapping.
 """
 import json
+import math
+import unicodedata
 from urllib.parse import parse_qs, urlsplit
 
-from tatai.core.approvals import store as approval_store
+from tatai.core.approvals import model, store as approval_store
 from tatai.core.permissions import (
     _UNSET,
     _bump_board_events,
@@ -58,10 +60,67 @@ class PermissionHandlers:
 
     def _principal_decided_by(self):
         principal = self.current_principal()
-        return {
-            'via': 'local' if principal.is_local else 'remote',
-            'device_id': principal.device_id,
-        }
+        local_device_id = None
+        try:
+            status = self.server.remote_status()
+            if isinstance(status, dict):
+                local_device_id = status.get('agent_id') or None
+        except Exception:
+            pass
+        if principal.authenticated and principal.kind == 'remote_device':
+            return {'via': 'remote', 'principal': f'remote_device:{principal.device_id}',
+                    'device_id': principal.device_id}
+        if principal.authenticated and principal.kind in {'browser', 'local_tool'}:
+            return {'via': 'local', 'principal': 'local_browser' if principal.kind == 'browser' else 'local_tool',
+                    'device_id': local_device_id}
+        if principal.kind == 'legacy' and principal.is_local:
+            return {'via': 'local', 'principal': 'local_browser', 'device_id': local_device_id}
+        return {'via': 'remote', 'principal': None, 'device_id': None}
+
+    def handle_post_approval_create(self):
+        principal = self.current_principal()
+        if not principal.authenticated:
+            self.send_json(401, {'error': 'authentication_required'})
+            return
+        if principal.kind not in {'local_tool', 'browser', 'remote_device'}:
+            self.send_json(403, {'error': 'forbidden'})
+            return
+        try:
+            payload = self.read_browser_json(64 * 1024)
+            if not isinstance(payload, dict):
+                raise ValueError('请求体必须为 JSON 对象')
+            session_id = payload.get('session_id')
+            if (not isinstance(session_id, str) or not session_id or len(session_id) > model.LIMITS['id']
+                    or any(c.isspace() or unicodedata.category(c).startswith('C') for c in session_id)):
+                raise ValueError('session_id 必须为非空合法字符串')
+            for key in ('title', 'summary'):
+                if key in payload and not isinstance(payload[key], str):
+                    raise ValueError(key + ' 必须为字符串')
+            metadata = payload.get('metadata', {})
+            if not isinstance(metadata, dict):
+                raise ValueError('metadata 必须为 JSON 对象')
+            json.dumps(metadata, allow_nan=False)
+            ttl = payload.get('expires_sec')
+            if 'expires_sec' in payload and (isinstance(ttl, bool) or not isinstance(ttl, (int, float))
+                    or not math.isfinite(ttl) or not 0 < ttl <= 7 * 86400):
+                raise ValueError('expires_sec 必须为七天以内的正数')
+            if 'options' in payload and payload['options'] is None:
+                raise ValueError('options 必须为非空列表')
+            options = model.clean_external_options(payload.get('options'))
+            store = board_approvals(self.server)
+            ticket = store.open(session_id=session_id, title=payload.get('title', ''),
+                                summary=payload.get('summary', ''), options=options, metadata=metadata,
+                                ttl=ttl, channel=model.CHANNEL_EXTERNAL, endpoint=model.ENDPOINT_EXTERNAL,
+                                kind=model.KIND_EXTERNAL, resumable=True)
+        except PermissionError:
+            self.send_json(403, {'error': 'origin', 'message': '请求来源不被允许'})
+            return
+        except (ValueError, TypeError, OverflowError) as exc:
+            self.send_json(400, {'error': 'invalid_request', 'message': str(exc)[:200]})
+            return
+        _bump_board_events(self.server)
+        ticket['actions'] = store.options_for(ticket['id'], self._principal_decided_by())
+        self.send_json(201, {'ok': True, 'ticket_id': ticket['id'], 'ticket': ticket})
 
     def handle_get_permissions(self):
         perms = board_permissions(self.server)
@@ -213,6 +272,13 @@ class PermissionHandlers:
         self.send_json(200, ticket)
 
     def handle_post_approval_decide(self, ticket_id):
+        principal = self.current_principal()
+        if not principal.authenticated and not (principal.kind == 'legacy' and principal.is_local):
+            self.send_json(401, {'error': 'authentication_required'})
+            return
+        if principal.kind not in {'local_tool', 'browser', 'remote_device', 'legacy'}:
+            self.send_json(403, {'error': 'forbidden'})
+            return
         try:
             payload = self.read_browser_json(8192)
             if not isinstance(payload, dict):
@@ -234,6 +300,8 @@ class PermissionHandlers:
         status = _DECIDE_HTTP_STATUS.get(result.code, 400)
         ticket = dict(result.ticket) if isinstance(result.ticket, dict) else None
         if ticket is not None:
+            if ticket.get('channel') == model.CHANNEL_EXTERNAL and (result.ok or result.code == approval_store.EXPIRED_CODE):
+                _bump_board_events(self.server)
             ticket['actions'] = store.options_for(ticket_id, decided_by)
         if result.ok:
             self.send_json(status, {

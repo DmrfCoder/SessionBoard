@@ -11,6 +11,7 @@ import {
 import {createApprovalCardsRenderer} from './cards.js';
 import {
   hasTicketDetail,
+  isExternalTicket,
   isRestartCancelled,
   isTerminalState,
   viaLabel,
@@ -269,7 +270,7 @@ export function createApprovals({
   async function ensureTicketDetails(sessionId, tickets) {
     const generation = scopeGeneration;
     const pendingMissing = tickets.filter(
-      (ticket) => ticket?.state === 'pending' && !hasTicketDetail(ticket) && !detailRequested.has(ticket.id),
+      (ticket) => ticket?.state === 'pending' && !isExternalTicket(ticket) && !hasTicketDetail(ticket) && !detailRequested.has(ticket.id),
     );
     if (!pendingMissing.length) return;
     for (const ticket of pendingMissing) {
@@ -504,11 +505,11 @@ export function createApprovals({
       result = res;
 
       if (res.ok) {
-        const ticket = res.data?.ticket || (original && {...original, state: decision.startsWith('deny') ? 'denied' : 'approved', decision, message, actions: []});
+        const ticket = res.data?.ticket || (original && {...original, state: isExternalTicket(original) ? 'decided' : decision.startsWith('deny') ? 'denied' : 'approved', decision, message, actions: []});
         settle(ticket);
         if (scope !== deviceScope() || activeScope !== scope) return result;
         cards.clearDraft(ticketId);
-        if (res.data?.delivered === false) {
+        if (res.data?.delivered === false && ticket?.delivery !== 'recorded' && !isExternalTicket(ticket) && !isExternalTicket(original)) {
           const reason = ticket?.delivery || res.data?.message || t('approvals.hostDisconnected', undefined, '宿主连接已断开');
           cards.setNotice(ticketId, {
             type: 'warn',

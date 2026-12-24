@@ -1738,6 +1738,8 @@ class FeishuService:
         ticket = event.get('ticket')
         if not isinstance(ticket, dict) or not ticket.get('id'):
             return
+        if ticket.get('channel') == 'external':
+            return
         if ev_type == approval_store.EVENT_CREATED:
             self._submit_work(self._sync_approval_created, dict(ticket))
         elif ev_type == approval_store.EVENT_UPDATED:

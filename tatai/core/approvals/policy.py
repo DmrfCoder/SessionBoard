@@ -53,6 +53,8 @@ def make_store_policy(tier_for, remote_cap):
     """A policy callable for ApprovalStore: `tier_for(ticket_dict)` returns the endpoint's
     current tier, `remote_cap()` the current cap (both read by the caller from settings)."""
     def policy(ticket, decided_by):
+        if ticket.get('channel') == model.CHANNEL_EXTERNAL:
+            return model.option_ids(ticket.get('options') or ())
         via = (decided_by or {}).get('via') or model.VIA_REMOTE
         return allowed_decisions(tier_for(ticket), remote_cap(), via, ticket.get('options') or ())
     return policy

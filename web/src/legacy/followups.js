@@ -306,7 +306,7 @@ async function sendFollowup(item){
     item.uploadingPhotos=false;
     if(!sameComputer())throw Error('电脑已切换，请切回原电脑后重试');
     if(item.sendingVisible&&isVisible())renderConversation();
-    const body={prompt:item.text,image_ids:item.imageIds,client_request_id:item.requestId};
+    const body={input_origin:'board',prompt:item.text,image_ids:item.imageIds,client_request_id:item.requestId};
     if(!integrator&&!(typeof isShareGuest==='function'&&isShareGuest())&&item.referenced_sessions?.length){
       body.referenced_sessions=item.referenced_sessions.map(ref=>({session_id:ref.session_id}))
     }

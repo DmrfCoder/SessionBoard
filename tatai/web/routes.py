@@ -21,6 +21,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -98,6 +99,11 @@ NAMESPACED_MESSAGE_PATH_RE = re.compile('^/api/sessions/([a-z0-9][a-z0-9_-]{0,63
 NODE_HEALTH_RE = re.compile('^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/health$')
 NODE_MESSAGES_RE = re.compile('^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/messages$')
 NODE_FOLLOWUP_RE = re.compile('^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/followup$')
+HUMAN_INPUTS_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/human-inputs$')
+NODE_APPROVAL_CREATE_RE = re.compile(r'^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/approvals$')
+NODE_APPROVAL_DETAIL_RE = re.compile(r'^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/approvals/([A-Za-z0-9_-]{4,128})$')
+NODE_APPROVAL_DECIDE_RE = re.compile(r'^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/approvals/([A-Za-z0-9_-]{4,128})/decide$')
+NODE_HUMAN_INPUTS_RE = re.compile('^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/human-inputs$')
 ARCHIVE_BINDING_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive-binding$')
 IMAGE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/images/(\\d+)/(\\d+)$')
 UPLOAD_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/uploads$')
@@ -925,8 +931,10 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         else:
             task['permission_tier'] = perms.effective_tier_for(ep, native_sid)
             task['permission_override'] = None if perms.allowed_tiers(ep) == (TIER_HOST,) else perms.session_override(native_sid)
-        pcount = pending_counts.get(native_sid, 0)
+        pcount = pending_counts.get(sid, 0) + (pending_counts.get(native_sid, 0) if native_sid != sid else 0)
         task['pending_approvals'] = pcount
+        if pcount > 0:
+            task['needs_approval'] = True
         task['effective_transport'] = effective_session_transport(
             task, antigravity_mode=agy_mode, transcript_path=tpath_hint, rollout_path=rpath_hint, origin_info=origin_info,
         )
@@ -2616,6 +2624,11 @@ def post_followup(self, path, match):
             if payload.get('referenced_sessions'):
                 raise worktree.WorktreeRequestError('主仓排查不支持引用其他会话')
             status, body = worktree_integrator.handle_followup(self.server, sid, payload)
+            if status == 202:
+                provenance = self._resolve_followup_provenance(payload)
+                if provenance['provenance_verified'] is True:
+                    self._record_verified_human_input(sid, payload.get('client_request_id') or str(uuid.uuid4()),
+                                                      (payload.get('prompt') or '').strip(), provenance)
         except worktree.WorktreeRequestError as exc:
             self.send_json(exc.status, exc.body)
             return
@@ -3144,6 +3157,30 @@ def get_session_settlement(self, path, match):
     self.send_json(200, {'ok': True, 'settlement': snapshot})
 
 
+
+def post_approval_create(self, path, match):
+    self.handle_post_approval_create()
+
+
+def get_human_inputs(self, path, match):
+    self.handle_get_human_inputs(match.group(1))
+
+
+def post_node_approval_create(self, path, match):
+    self.handle_node_approval_create(match.group(1))
+
+
+def get_node_approval_detail(self, path, match):
+    self.handle_node_approval_detail(match.group(1), match.group(2))
+
+
+def post_node_approval_decide(self, path, match):
+    self.handle_node_approval_decide(match.group(1), match.group(2))
+
+
+def get_node_human_inputs(self, path, match):
+    self.handle_node_human_inputs(match.group(1), match.group(2))
+
 GET_ROUTES = [
     *CAPABILITY_GET_ROUTES,
     *EXTENSION_PANEL_GET_ROUTES,
@@ -3170,6 +3207,9 @@ GET_ROUTES = [
     (lambda path: path == '/api/hosts', get_hosts),
     (lambda path: path == '/api/permissions', get_permissions),
     (lambda path: path == '/api/approvals', get_approvals),
+    (lambda path: HUMAN_INPUTS_PATH_RE.fullmatch(path), get_human_inputs),
+    (lambda path: NODE_APPROVAL_DETAIL_RE.fullmatch(path), get_node_approval_detail),
+    (lambda path: NODE_HUMAN_INPUTS_RE.fullmatch(path), get_node_human_inputs),
     (lambda path: APPROVAL_TICKET_PATH_RE.fullmatch(path), get_approval_detail),
     (lambda path: path == '/api/sessions', get_sessions),
     (lambda path: path == '/api/sessions/search', get_session_search),
@@ -3226,6 +3266,9 @@ def post_todo_sink_reconcile(self, path, match):
 
 
 POST_ROUTES = [
+    (lambda path: path == '/api/approvals', post_approval_create),
+    (lambda path: NODE_APPROVAL_CREATE_RE.fullmatch(path), post_node_approval_create),
+    (lambda path: NODE_APPROVAL_DECIDE_RE.fullmatch(path), post_node_approval_decide),
     *CAPABILITY_POST_ROUTES,
     (lambda path: path == '/api/todo-sink/reconcile', post_todo_sink_reconcile),
     *EXTENSION_PANEL_POST_ROUTES,

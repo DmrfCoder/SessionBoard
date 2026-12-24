@@ -14,9 +14,13 @@ import uuid
 
 # -- vocabulary ------------------------------------------------------------
 
+ENDPOINT_EXTERNAL = 'external'
+CHANNEL_EXTERNAL = 'external'
+KIND_EXTERNAL = 'external'
+
 ENDPOINTS = ('claude_app', 'claude_cli', 'codex_app', 'codex_cli', 'antigravity_app', 'antigravity_cli', 'trae')
-CHANNELS = ('claude_stdio', 'claude_defer', 'codex_app_server', 'agy_acp', 'agy_hook')
-KINDS = ('command', 'file_change', 'network', 'permission_grant', 'mcp', 'plan', 'question', 'other')
+CHANNELS = (CHANNEL_EXTERNAL, 'claude_stdio', 'claude_defer', 'codex_app_server', 'agy_acp', 'agy_hook')
+KINDS = (KIND_EXTERNAL, 'command', 'file_change', 'network', 'permission_grant', 'mcp', 'plan', 'question', 'other')
 
 ALLOW_ONCE = 'allow_once'
 ALLOW_SESSION = 'allow_session'
@@ -33,7 +37,8 @@ DENIED = 'denied'
 EXPIRED = 'expired'
 CANCELLED = 'cancelled'
 SUPERSEDED = 'superseded'
-STATES = (PENDING, APPROVED, DENIED, EXPIRED, CANCELLED, SUPERSEDED)
+DECIDED = 'decided'
+STATES = (DECIDED, PENDING, APPROVED, DENIED, EXPIRED, CANCELLED, SUPERSEDED)
 FINAL_STATES = frozenset(STATES) - {PENDING}
 
 VIA_LOCAL = 'local'
@@ -67,6 +72,7 @@ LIMITS = {
     'flag': 120,
     'message': 2000,
     'device_id': 200,
+    'principal': 200,
     'action': 1000,
 }
 MAX_FILES = 50
@@ -180,6 +186,7 @@ def clean_decided_by(decided_by, now):
     via = decided_by.get('via')
     return {
         'via': via if via in VIAS else VIA_LOCAL,
+        'principal': clean_line(decided_by.get('principal'), LIMITS['principal']) or None,
         'device_id': clean_line(decided_by.get('device_id'), LIMITS['device_id']) or None,
         'at': float(decided_by.get('at') or now),
     }
@@ -189,6 +196,44 @@ def clean_options(options):
     """Known decisions in canonical order, without duplicates."""
     wanted = set(options or ())
     return [d for d in DECISIONS if d in wanted]
+
+
+_EXTERNAL_OPTION_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$')
+
+
+def clean_external_options(options):
+    """Normalize business buttons without applying the host decision vocabulary."""
+    if options is None:
+        return [{'id': 'confirm', 'label': '确认', 'style': 'primary'},
+                {'id': 'cancel', 'label': '取消', 'style': 'danger'}]
+    if not isinstance(options, list):
+        raise ValueError('options must be a non-empty list')
+    out, seen = [], set()
+    for item in options:
+        if isinstance(item, str):
+            action, label, item = item, item, {}
+        elif isinstance(item, dict):
+            action = next((item[k] for k in ('id', 'value', 'decision', 'action', 'key') if item.get(k)), None)
+            label = next((item[k] for k in ('label', 'title', 'text', 'name') if item.get(k)), action)
+        else:
+            continue
+        if not isinstance(action, str) or not _EXTERNAL_OPTION_ID.fullmatch(action) or action in seen:
+            continue
+        entry = {'id': action, 'label': clean_line(label, LIMITS['title']) or action}
+        for key, limit in (('style', LIMITS['flag']), ('description', LIMITS['summary'])):
+            if key in item:
+                entry[key] = clean_text(item[key], limit)
+        seen.add(action)
+        out.append(entry)
+        if len(out) == 12:
+            break
+    if not out:
+        raise ValueError('options needs at least one valid action')
+    return out
+
+
+def option_ids(options):
+    return [item.get('id') if isinstance(item, dict) else item for item in options]
 
 
 # -- the ticket ------------------------------------------------------------
@@ -204,17 +249,17 @@ class Ticket:
     META_FIELDS = (
         'id', 'session_id', 'turn_id', 'endpoint', 'channel', 'kind', 'tool', 'title', 'summary',
         'options', 'created_at', 'expires_at', 'resumable', 'state', 'state_reason', 'decision',
-        'message', 'decided_by', 'updated_at', 'delivery', 'risk',
+        'message', 'decided_by', 'updated_at', 'delivery', 'risk', 'metadata',
     )
 
     def __init__(self, *, session_id, turn_id, endpoint, channel, kind, tool='', title='', summary='',
-                 detail=None, risk=None, options=(), host_ref=None, remember=None, resumable=False,
-                 created_at=None, expires_at=None, ticket_id=None):
+                 detail=None, risk=None, options=None, host_ref=None, remember=None, resumable=False,
+                 created_at=None, expires_at=None, ticket_id=None, metadata=None):
         now = time.time() if created_at is None else float(created_at)
         self.id = ticket_id or new_ticket_id()
         self.session_id = clean_line(session_id, LIMITS['id'])
         self.turn_id = clean_line(turn_id, LIMITS['id']) or None
-        self.endpoint = endpoint if endpoint in ENDPOINTS else 'unknown'
+        self.endpoint = endpoint if endpoint in ENDPOINTS or endpoint == ENDPOINT_EXTERNAL else 'unknown'
         self.channel = channel if channel in CHANNELS else 'unknown'
         self.kind = kind if kind in KINDS else 'other'
         self.tool = clean_line(tool, LIMITS['tool'])
@@ -222,7 +267,8 @@ class Ticket:
         self.title = clean_line(title, LIMITS['title']) or self._fallback_title()
         self.summary = clean_text(summary, LIMITS['summary'])
         self.risk = clean_risk(risk)
-        self.options = clean_options(options)
+        self.options = clean_external_options(options) if self.is_external else clean_options(options)
+        self.metadata = copy.deepcopy(metadata) if isinstance(metadata, dict) else {}
         # Opaque to the core: whatever the runner needs to answer the host (JSON-RPC id, option ids...).
         self.host_ref = copy.deepcopy(host_ref) if isinstance(host_ref, dict) else {}
         # Normalized session rules this request would add on `allow_session` (see rules.py).
@@ -245,6 +291,10 @@ class Ticket:
         if self.detail.get('files'):
             return clean_line(self.detail['files'][0]['path'], LIMITS['title'])
         return self.tool or '权限请求'
+
+    @property
+    def is_external(self):
+        return self.channel == CHANNEL_EXTERNAL
 
     @property
     def pending(self):
