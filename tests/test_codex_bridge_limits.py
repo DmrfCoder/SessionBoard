@@ -777,3 +777,220 @@ class AidenPerModelCooldownTests(unittest.TestCase):
             # Unrelated model cooldown & quota cache remain untouched
             self.assertTrue(bridge_module.is_aiden_model_in_cooldown('gpt-6.1-sol'))
             self.assertIn((base, 'gpt-6.1-sol'), bridge_module._AIDEN_QUOTA_PCT_CACHE)
+
+
+class CodexBrowserMcpBridgeTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def _make_exec(self, rel_path, content='#!/bin/sh\nexit 0\n'):
+        path = self.root / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding='utf-8')
+        path.chmod(0o755)
+        return path
+
+    def test_resolve_chrome_devtools_mcp_symlink_js_shebang_and_native(self):
+        fake_node = self._make_exec('bin/node')
+        js_target = self.root / 'pkg' / 'build' / 'src' / 'bin' / 'chrome-devtools-mcp.js'
+        js_target.parent.mkdir(parents=True, exist_ok=True)
+        js_target.write_text('console.log("ok");\n', encoding='utf-8')
+        js_link = self.root / 'links' / 'mcp-link'
+        js_link.parent.mkdir(parents=True, exist_ok=True)
+        js_link.symlink_to(js_target)
+
+        with patch.dict(os.environ, {
+            'TOWER_NODE_BIN': str(fake_node),
+            'TOWER_CHROME_DEVTOOLS_MCP_BIN': str(js_link),
+        }):
+            resolved = bridge_module.resolve_chrome_devtools_mcp()
+        self.assertEqual(resolved, (str(fake_node), [os.path.realpath(str(js_target))]))
+
+        # Extensionless file with node shebang also wraps with resolved node
+        shebang_entry = self._make_exec('shebang/chrome-devtools-mcp', '#!/usr/bin/env node\nconsole.log(1);\n')
+        with patch.dict(os.environ, {
+            'TOWER_NODE_BIN': str(fake_node),
+            'TOWER_CHROME_DEVTOOLS_MCP_BIN': str(shebang_entry),
+        }):
+            resolved_shebang = bridge_module.resolve_chrome_devtools_mcp()
+        self.assertEqual(resolved_shebang, (str(fake_node), [os.path.realpath(str(shebang_entry))]))
+
+        # Native executable without .js/.mjs or node shebang returns (real_path, [])
+        native_bin = self._make_exec('native/chrome-devtools-mcp', '#!/bin/sh\necho native\n')
+        with patch.dict(os.environ, {'TOWER_CHROME_DEVTOOLS_MCP_BIN': str(native_bin)}):
+            resolved_native = bridge_module.resolve_chrome_devtools_mcp()
+        self.assertEqual(resolved_native, (os.path.realpath(str(native_bin)), []))
+
+        # DATA_DIR/tools/chrome-devtools-mcp discovery works when env var is unset
+        data_dir = self.root / 'data'
+        tool_js = data_dir / 'tools' / 'chrome-devtools-mcp' / 'build' / 'src' / 'index.js'
+        tool_js.parent.mkdir(parents=True, exist_ok=True)
+        tool_js.write_text('export {};\n', encoding='utf-8')
+        from tatai import paths as tatai_paths
+        with patch.dict(os.environ, {'TOWER_NODE_BIN': str(fake_node), 'TOWER_CHROME_DEVTOOLS_MCP_BIN': ''}), \
+             patch.object(tatai_paths, 'DATA_DIR', data_dir), \
+             patch.object(bridge_module.shutil, 'which', return_value=None):
+            resolved_data = bridge_module.resolve_chrome_devtools_mcp()
+        self.assertEqual(resolved_data, (str(fake_node), [os.path.realpath(str(tool_js))]))
+
+    def test_launch_command_browser_mcp_flags_path_and_user_config_preservation(self):
+        codex_home = self.root / 'codex_home'
+        codex_home.mkdir()
+        (codex_home / 'config.toml').write_text(
+            '[mcp_servers.node_repl]\ncommand = "node"\n',
+            encoding='utf-8',
+        )
+        fake_node = self._make_exec('custom_node_dir/node')
+        mcp_js = self.root / 'mcp' / 'chrome-devtools-mcp.js'
+        mcp_js.parent.mkdir(parents=True, exist_ok=True)
+        mcp_js.write_text('console.log(1);\n', encoding='utf-8')
+
+        channel = {
+            'codex_profile': None,
+            'model_provider': 'aiden_gw',
+            'provider_info': {'base_url': 'http://127.0.0.1:24336/v1'},
+            'wire_model': 'gpt-6.1-terra',
+            'is_official': False,
+        }
+
+        # 1) enable_browser_mcp=False -> no browser MCP args, PATH unchanged
+        bridge_off = bridge_module.AppServerBridge(
+            'task-off', 'hi', lambda *a, **kw: None, self.root / 'off.log',
+            model_provider='aiden_gw', enable_browser_mcp=False,
+        )
+        env_off = {'PATH': '/usr/bin', 'CODEX_HOME': str(codex_home)}
+        with patch.object(bridge_module, '_read_aiden_gw_config', return_value='http://127.0.0.1:24336/v1'), \
+             patch.object(bridge_module, '_ensure_aiden_gateway_running', return_value=True), \
+             patch.object(bridge_module, 'resolve_chrome_devtools_mcp', return_value=(str(fake_node), [str(mcp_js)])):
+            cmd_off = bridge_off._launch_command('/fake/codex', channel, env_off)
+        self.assertFalse(any('chrome_devtools' in arg or 'chrome_isolated' in arg for arg in cmd_off))
+        self.assertFalse(any('node_repl' in arg for arg in cmd_off))
+        self.assertEqual(env_off['PATH'], '/usr/bin')
+        self.assertIn('model_provider="aiden_gw"', cmd_off)
+
+        # 2) enable_browser_mcp=True -> injects both MCPs, prepends PATH, never touches node_repl, keeps aiden_gw lock
+        bridge_on = bridge_module.AppServerBridge(
+            'task-on', 'hi', lambda *a, **kw: None, self.root / 'on.log',
+            model_provider='aiden_gw', enable_browser_mcp=True,
+        )
+        env_on = {'PATH': '/usr/bin', 'CODEX_HOME': str(codex_home)}
+        with patch.object(bridge_module, '_read_aiden_gw_config', return_value='http://127.0.0.1:24336/v1'), \
+             patch.object(bridge_module, '_ensure_aiden_gateway_running', return_value=True), \
+             patch.object(bridge_module, 'resolve_chrome_devtools_mcp', return_value=(str(fake_node), [str(mcp_js)])):
+            cmd_on = bridge_on._launch_command('/fake/codex', channel, env_on)
+
+        self.assertIn('model_provider="aiden_gw"', cmd_on)
+        self.assertFalse(any('node_repl' in arg for arg in cmd_on))
+        self.assertEqual(env_on['PATH'], f'{fake_node.parent}{os.pathsep}/usr/bin')
+        self.assertIn(f'mcp_servers.chrome_devtools.command={json.dumps(str(fake_node))}', cmd_on)
+        self.assertIn(
+            f'mcp_servers.chrome_devtools.args={json.dumps([str(mcp_js), "--autoConnect"])}',
+            cmd_on,
+        )
+        self.assertIn(f'mcp_servers.chrome_isolated.command={json.dumps(str(fake_node))}', cmd_on)
+        self.assertIn(
+            f'mcp_servers.chrome_isolated.args={json.dumps([str(mcp_js), "--isolated", "--headless"])}',
+            cmd_on,
+        )
+
+        # 3) Existing user-configured chrome_devtools in config.toml is never overwritten
+        (codex_home / 'config.toml').write_text(
+            '[mcp_servers.node_repl]\ncommand = "node"\n'
+            '[mcp_servers."chrome_devtools"]\ncommand = "/custom/mcp"\n',
+            encoding='utf-8',
+        )
+        env_existing = {'PATH': f'{fake_node.parent}{os.pathsep}/usr/bin', 'CODEX_HOME': str(codex_home)}
+        with patch.object(bridge_module, '_read_aiden_gw_config', return_value='http://127.0.0.1:24336/v1'), \
+             patch.object(bridge_module, '_ensure_aiden_gateway_running', return_value=True), \
+             patch.object(bridge_module, 'resolve_chrome_devtools_mcp', return_value=(str(fake_node), [str(mcp_js)])):
+            cmd_existing = bridge_on._launch_command('/fake/codex', channel, env_existing)
+        self.assertFalse(any('mcp_servers.chrome_devtools.' in arg for arg in cmd_existing))
+        self.assertTrue(any('mcp_servers.chrome_isolated.' in arg for arg in cmd_existing))
+        self.assertFalse(any('node_repl' in arg for arg in cmd_existing))
+        # PATH not duplicated when already present
+        self.assertEqual(env_existing['PATH'], f'{fake_node.parent}{os.pathsep}/usr/bin')
+
+        # 4) Company channel with codex_profile keeps profile overrides intact alongside browser MCP
+        (codex_home / 'ark-connector.config.toml').write_text(
+            'model = "gpt-6.2-sol"\n'
+            '[model_providers.ark]\n'
+            'base_url = "https://ark.example.internal/v1"\n'
+            'wire_api = "responses"\n',
+            encoding='utf-8',
+        )
+        profile_channel = {
+            'codex_profile': 'ark-connector',
+            'model_provider': 'ark',
+            'provider_info': None,
+            'wire_model': 'gpt-6.2-sol',
+            'is_official': False,
+        }
+        bridge_profile = bridge_module.AppServerBridge(
+            'task-profile', 'hi', lambda *a, **kw: None, self.root / 'profile.log',
+            model_provider='ark', codex_profile='ark-connector', enable_browser_mcp=True,
+        )
+        env_profile = {'PATH': '/usr/bin', 'CODEX_HOME': str(codex_home)}
+        with patch.object(bridge_module, 'resolve_chrome_devtools_mcp', return_value=(str(fake_node), [str(mcp_js)])):
+            cmd_profile = bridge_profile._launch_command('/fake/codex', profile_channel, env_profile)
+        self.assertIn('model_provider="ark"', cmd_profile)
+        self.assertTrue(any('mcp_servers.chrome_isolated.' in arg for arg in cmd_profile))
+        self.assertFalse(any('node_repl' in arg for arg in cmd_profile))
+
+    def test_read_codex_mcp_server_names_regex_fallback_and_quoted_names(self):
+        codex_home = self.root / 'codex_regex'
+        codex_home.mkdir()
+        (codex_home / 'config.toml').write_text(
+            '[mcp_servers.bare_one]\n'
+            '[mcp_servers."quoted_two"]\n'
+            "[mcp_servers.'single_three']\n"
+            '[mcp_servers.nested_four.env]\n',
+            encoding='utf-8',
+        )
+        with patch.object(bridge_module, 'tomllib', None):
+            names = bridge_module._read_codex_mcp_server_names(codex_home)
+        self.assertEqual(names, {'bare_one', 'quoted_two', 'single_three', 'nested_four'})
+
+    def test_launch_codex_followup_forwards_enable_browser_mcp_only_to_bridge(self):
+        from tatai.hosts.codex import turns as codex_turns
+
+        board = SimpleNamespace(
+            lock=threading.Lock(),
+            sessions={},
+            followups={},
+            update_followup=lambda *a, **kw: None,
+        )
+        mock_bridge = Mock()
+        mock_perms = Mock()
+        mock_perms.ttl_for.return_value = 60
+
+        with patch.object(codex_turns.cli_restart_resume, 'prepare_inflight_cli_turn', return_value={}) as prep_mock, \
+             patch.object(codex_turns.cli_restart_resume, 'record_inflight_cli_turn'), \
+             patch.object(codex_turns, '_find_codex_rollout', return_value=None), \
+             patch.object(codex_turns.cli_continuations, 'get', return_value=None), \
+             patch.object(codex_turns, 'board_permissions', return_value=mock_perms), \
+             patch.object(codex_turns, 'board_approvals', return_value=Mock()), \
+             patch.object(codex_turns, 'effective_endpoint', return_value='codex_cli'), \
+             patch.object(codex_turns, 'effective_tier', return_value=bridge_module.apolicy.TURBO), \
+             patch.object(codex_turns, '_set_followup_state'), \
+             patch.object(codex_turns.followup_outbox, 'sync_from_followup'), \
+             patch.object(codex_turns, 'AppServerBridge', return_value=mock_bridge) as bridge_cls:
+            codex_turns.launch_codex_followup(
+                board,
+                'sess-browser',
+                clean_prompt='open page',
+                cwd=str(self.root),
+                effort='medium',
+                image_paths=[],
+                model='aiden_gw/gpt-6.1-terra',
+                prompt='open page',
+                read_only=False,
+                request_id='req-1',
+                stage='followup',
+                model_provider='aiden_gw',
+                enable_browser_mcp=True,
+            )
+
+        self.assertNotIn('enable_browser_mcp', prep_mock.call_args.kwargs)
+        self.assertTrue(bridge_cls.call_args.kwargs['enable_browser_mcp'])
+        self.assertEqual(bridge_cls.call_args.kwargs['model_provider'], 'aiden_gw')
+        mock_bridge.start.assert_called_once()

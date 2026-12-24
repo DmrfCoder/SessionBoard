@@ -3216,6 +3216,14 @@ _EXTERNAL_WRITE_TOOL_NAME_RE = re.compile(
     r'(?:^|_|\.)(?:send|reply|create|update|delete|remove|write|edit|patch|post|put|publish|deploy|submit|approve|reject|upload|move|copy|push|install|uninstall|click|tap|type|press|swipe|input|comment|react|revoke|occupy|release)(?:_|$)',
     re.IGNORECASE,
 )
+_CHROME_DEVTOOLS_WRITE_TOOL_RE = re.compile(
+    r'(?:^|__|[_./-])(?:click|fill|fill_form|press_key|type_text|upload_file|handle_dialog|evaluate_script|drag|navigate_page|new_page|close_page)(?:$|[_./-])',
+    re.IGNORECASE,
+)
+_CHROME_DEVTOOLS_READONLY_TOOL_RE = re.compile(
+    r'(?:^|__|[_./-])(?:list_pages|take_snapshot|take_screenshot|list_console_messages|list_network_requests|wait_for|get_[a-z0-9_]*)(?:$|[_./-])',
+    re.IGNORECASE,
+)
 
 
 def _is_company_fallback_eligible_error(exc, safe_error, channel):
@@ -3321,6 +3329,13 @@ def _is_external_write_tool(name, kind, args_dict, summary):
         return _is_external_write_command(cmd)
     if low_kind in {'read', 'search', 'edit'} or short_name in _LOCAL_SAFE_TOOL_NAMES:
         return False
+    if 'chrome_isolated' in low_name:
+        return False
+    if 'chrome_devtools' in low_name:
+        if _CHROME_DEVTOOLS_READONLY_TOOL_RE.search(low_name):
+            return False
+        if _CHROME_DEVTOOLS_WRITE_TOOL_RE.search(low_name):
+            return True
     if low_name.startswith(('mcp__', 'mcp_', 'lark_', 'feishu_', 'adb_', 'dora_', 'byted_', 'inf_')) or low_kind == 'mcp':
         return bool(_EXTERNAL_WRITE_TOOL_NAME_RE.search(low_name))
     if _EXTERNAL_WRITE_TOOL_NAME_RE.search(short_name):
@@ -3708,6 +3723,22 @@ def _ensure_existing_worker_registered(board, root_sid, role, cwd, existing_work
     return existing_worker
 
 
+def _cli_browser_tools_guidance(has_mcp: bool) -> str:
+    if has_mcp:
+        return (
+            '<tower-cli-browser-tools>\n'
+            '当前运行在独立 Codex CLI 模式，严禁调用依赖桌面端的 node_repl / cua 浏览器工具。\n'
+            '- 需复用用户已登录 Mac Chrome（如内网 SSO 控制台、WebShell、Netlink、飞书网页）时，使用 chrome_devtools 工具（list_pages / select_page / take_snapshot / take_screenshot / click / fill 等）；若报 Could not find DevToolsActivePort，直接告知用户在 Chrome 新标签页打开 chrome://inspect/#remote-debugging 勾选启用远程调试并允许连接弹窗，严禁冒充或编造结果。\n'
+            '- 需零干扰验收本地/公开页面并截图保存到工作区 .ui-audit/ 时，使用 chrome_isolated 工具。\n'
+            '</tower-cli-browser-tools>'
+        )
+    return (
+        '<tower-cli-browser-tools>\n'
+        '当前运行在独立 Codex CLI 模式，本机未发现 chrome-devtools-mcp，无法直接复用用户已登录 Mac Chrome（严禁调用桌面端 node_repl / cua）；无头页面核验可用独立临时目录脚本完成。\n'
+        '</tower-cli-browser-tools>'
+    )
+
+
 def _launch_or_resume_codex_worker(
     board,
     root_sid,
@@ -3760,6 +3791,14 @@ def _launch_or_resume_codex_worker(
                 ),
                 can_fallback_cli=bool(resolve_codex_cli()),
             )
+
+    enable_browser_mcp = (not app_ready) and (not read_only) and (role.get('id') in teams._OPERATOR_ROLE_IDS)
+    if enable_browser_mcp:
+        resolver = getattr(app_server_bridge, 'resolve_chrome_devtools_mcp', None)
+        has_mcp = bool(resolver()) if callable(resolver) else False
+        guidance = _cli_browser_tools_guidance(has_mcp)
+        if guidance and '<tower-cli-browser-tools>' not in str(full_prompt or ''):
+            full_prompt = f'{full_prompt}\n\n{guidance}' if full_prompt else guidance
 
     req_id = f"team_{uuid.uuid4().hex[:16]}"
     prompt_with_imgs = with_reply_language(image_prompt(full_prompt, image_paths or []))
@@ -3874,6 +3913,7 @@ def _launch_or_resume_codex_worker(
             ticket_ttl=perms.ttl_for('codex_cli'),
             workspace_roots=[cwd] if cwd else (),
             thread_name=codex_worker_title,
+            enable_browser_mcp=enable_browser_mcp,
             **channel_options,
         )
         bridge.start()
@@ -3969,6 +4009,7 @@ def _launch_or_resume_codex_worker(
         read_only=read_only,
         request_id=req_id,
         stage=None,
+        enable_browser_mcp=enable_browser_mcp,
         **channel_options,
     )
     return worker_sid, baseline_count, 'cli'

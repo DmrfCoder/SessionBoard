@@ -42,10 +42,14 @@ class CompanyChannelTests(unittest.TestCase):
         self.assertEqual([r['id'] for r in self.company['roles']], ['3-1', '2-2', '2-1', '1-2', 'operator', 'qa'])
         for original, company in zip(self.original['roles'], self.company['roles']):
             with self.subTest(role=original['id']):
+                ignored = role_changes | ({'prompt'} if original['id'] == 'operator' else set())
                 self.assertEqual(
-                    {k: v for k, v in original.items() if k not in role_changes},
-                    {k: v for k, v in company.items() if k not in role_changes},
+                    {k: v for k, v in original.items() if k not in ignored},
+                    {k: v for k, v in company.items() if k not in ignored},
                 )
+                if original['id'] == 'operator':
+                    for token in ('chrome_devtools', 'chrome_isolated', 'node_repl', 'DevToolsActivePort', '.ui-audit/'):
+                        self.assertIn(token, company['prompt'])
                 self.assertEqual((company['host'], company['harness']), ('codex', 'cli'))
                 exp_model, exp_provider, exp_profile, exp_effort, exp_fallbacks = expected_channels[original['id']]
                 self.assertEqual(

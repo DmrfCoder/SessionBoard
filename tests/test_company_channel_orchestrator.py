@@ -811,6 +811,150 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         self.assertIsNone(meta['reset_at'])
         self.assertNotIn('自动回切', ledger.call_args.args[2])
 
+    def test_cli_operator_enables_browser_mcp_and_injects_guidance_on_create_and_resume(self):
+        worker_sid = 'op-worker-1'
+        for has_mcp, expect_text in (
+            (True, 'chrome_devtools'),
+            (False, '未发现 chrome-devtools-mcp'),
+        ):
+            with (
+                self.subTest(has_mcp=has_mcp),
+                patch.object(
+                    orchestrator.app_server_bridge,
+                    'resolve_chrome_devtools_mcp',
+                    return_value=('/opt/homebrew/bin/node', ['/tmp/chrome-devtools-mcp.js']) if has_mcp else None,
+                    create=True,
+                ),
+                patch.object(orchestrator, 'AppServerBridge') as bridge,
+                patch.object(orchestrator.app_server_bridge, 'wait_for_bridge_thread_ready', return_value=True),
+                patch.object(orchestrator, 'launch_codex_followup') as followup,
+                patch.object(orchestrator, 'board_permissions'),
+                patch.object(orchestrator, 'board_approvals'),
+                patch.object(orchestrator, 'read_raw_host_transcript', return_value={}),
+                patch.object(orchestrator, 'register_followup_intent'),
+                patch.object(orchestrator, 'cli_dispatch_prompt', side_effect=lambda _b, _p, _s, prompt, _r: prompt),
+                patch.object(orchestrator.teams, 'bind_worker_session'),
+            ):
+                bridge.return_value.task_id = worker_sid
+                bridge.return_value.start_error = None
+
+                # Create new worker thread
+                sid, _, harness = orchestrator._launch_or_resume_codex_worker(
+                    self.board, 'root', self.roles['operator'], '', '打开控制台', '打开控制台', [], None,
+                    team_cfg=self.cfg, harness_override='cli',
+                )
+                self.assertEqual((sid, harness), (worker_sid, 'cli'))
+                self.assertTrue(bridge.call_args.kwargs['enable_browser_mcp'])
+                create_prompt = bridge.call_args.args[1]
+                self.assertIn('<tower-cli-browser-tools>', create_prompt)
+                self.assertIn(expect_text, create_prompt)
+
+                # Resume existing worker thread
+                sid2, _, harness2 = orchestrator._launch_or_resume_codex_worker(
+                    self.board, 'root', self.roles['operator'], '', '继续点击', '继续点击', [],
+                    {'worker_session_id': worker_sid},
+                    team_cfg=self.cfg, harness_override='cli',
+                )
+                self.assertEqual((sid2, harness2), (worker_sid, 'cli'))
+                self.assertTrue(followup.call_args.kwargs['enable_browser_mcp'])
+                resume_prompt = followup.call_args.kwargs['prompt']
+                self.assertIn('<tower-cli-browser-tools>', resume_prompt)
+                self.assertIn(expect_text, resume_prompt)
+
+    def test_non_operator_and_desktop_app_mode_do_not_enable_browser_mcp(self):
+        worker_sid = 'worker-no-mcp'
+        # Non-operator CLI roles (@2-1, @qa) must NOT enable browser MCP or inject guidance
+        for role_id in ('2-1', 'qa'):
+            with (
+                self.subTest(cli_role=role_id),
+                patch.object(
+                    orchestrator.app_server_bridge,
+                    'resolve_chrome_devtools_mcp',
+                    return_value=('/opt/homebrew/bin/node', ['/tmp/chrome-devtools-mcp.js']),
+                    create=True,
+                ),
+                patch.object(orchestrator, 'AppServerBridge') as bridge,
+                patch.object(orchestrator.app_server_bridge, 'wait_for_bridge_thread_ready', return_value=True),
+                patch.object(orchestrator, 'launch_codex_followup') as followup,
+                patch.object(orchestrator, 'board_permissions'),
+                patch.object(orchestrator, 'board_approvals'),
+                patch.object(orchestrator, 'read_raw_host_transcript', return_value={}),
+                patch.object(orchestrator, 'register_followup_intent'),
+                patch.object(orchestrator, 'cli_dispatch_prompt', side_effect=lambda _b, _p, _s, prompt, _r: prompt),
+                patch.object(orchestrator.teams, 'bind_worker_session'),
+            ):
+                bridge.return_value.task_id = worker_sid
+                bridge.return_value.start_error = None
+                for existing in (None, {'worker_session_id': worker_sid}):
+                    orchestrator._launch_or_resume_codex_worker(
+                        self.board, 'root', self.roles[role_id], '', '检查日志', '检查日志', [], existing,
+                        team_cfg=self.cfg, harness_override='cli',
+                    )
+                self.assertFalse(bridge.call_args.kwargs['enable_browser_mcp'])
+                self.assertNotIn('<tower-cli-browser-tools>', bridge.call_args.args[1])
+                self.assertFalse(followup.call_args.kwargs['enable_browser_mcp'])
+                self.assertNotIn('<tower-cli-browser-tools>', followup.call_args.kwargs['prompt'])
+
+        # Desktop app mode for ordinary (non-company) operator must NOT inject CLI browser MCP guidance
+        ordinary_cfg = teams.tiered_dev_preset()
+        ordinary_op = next(r for r in teams.active_roles(ordinary_cfg) if r['id'] == 'operator')
+        app_sid = '01950000-0000-7000-8000-000000000001'
+        self.board.rollout_paths = {}
+        with (
+            patch.object(orchestrator, 'codex_app_runs_unattended', return_value=True),
+            patch.object(orchestrator, 'check_native_harness_ready', return_value=(True, '', {})),
+            patch.object(orchestrator, 'start_named_thread', return_value={'id': app_sid, 'path': '/tmp/r.jsonl'}),
+            patch.object(orchestrator, 'AppNativeBridge') as native_bridge,
+            patch.object(orchestrator, 'AppServerBridge') as cli_bridge,
+            patch.object(orchestrator, 'launch_codex_followup') as cli_followup,
+            patch.object(orchestrator, 'register_followup_intent'),
+            patch.object(orchestrator.teams, 'bind_worker_session'),
+        ):
+            sid, _, harness = orchestrator._launch_or_resume_codex_worker(
+                self.board, 'root', ordinary_op, '', '桌面操作', '桌面操作', [], None,
+                team_cfg=ordinary_cfg, harness_override='app',
+            )
+            self.assertEqual((sid, harness), (app_sid, 'app'))
+            cli_bridge.assert_not_called()
+            cli_followup.assert_not_called()
+            self.assertNotIn('<tower-cli-browser-tools>', native_bridge.call_args.args[1])
+
+    def test_chrome_devtools_write_tools_classified_as_state_c_and_readonly_or_isolated_as_state_b(self):
+        role = self.roles['operator']
+        state_c_tools = (
+            'mcp__chrome_devtools__click',
+            'mcp__chrome_devtools__fill',
+            'mcp__chrome_devtools__evaluate_script',
+        )
+        for tool_name in state_c_tools:
+            transcript = {'messages': [
+                {'role': 'assistant', 'tool_steps': [
+                    {'name': tool_name, 'kind': 'mcp', 'summary': 'ok', 'status': 'completed'},
+                ]},
+            ]}
+            with self.subTest(state_c=tool_name), patch.object(
+                orchestrator, 'read_raw_host_transcript', return_value=transcript,
+            ):
+                res = orchestrator._classify_company_fallback_progress(self.board, 'w-op', 0, role, '')
+                self.assertEqual(res['state'], 'ambiguous_external_write')
+
+        state_b_tools = (
+            'mcp__chrome_devtools__take_snapshot',
+            'mcp__chrome_devtools__list_pages',
+            'mcp__chrome_isolated__click',
+        )
+        for tool_name in state_b_tools:
+            transcript = {'messages': [
+                {'role': 'assistant', 'tool_steps': [
+                    {'name': tool_name, 'kind': 'mcp', 'summary': 'ok', 'status': 'completed'},
+                ]},
+            ]}
+            with self.subTest(state_b=tool_name), patch.object(
+                orchestrator, 'read_raw_host_transcript', return_value=transcript,
+            ):
+                res = orchestrator._classify_company_fallback_progress(self.board, 'w-op', 0, role, '')
+                self.assertEqual(res['state'], 'verified_resume')
+
 
 class CodexCompanyRestartTests(unittest.TestCase):
     def test_restart_reloads_and_dispatches_the_persisted_codex_channel(self):

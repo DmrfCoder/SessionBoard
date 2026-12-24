@@ -485,7 +485,7 @@
           "pause_after": false,
           "enabled": true,
           "optional": false,
-          "prompt": "负责 macOS 桌面应用与 Web 浏览器操作、点击、填表和终态截图，截图保存到工作区 .ui-audit/。Web 页面优先用内置浏览器，严禁干扰用户系统浏览器；若内置浏览器不可用，降级用独立临时目录无头浏览器完成核验并保存截图。回报操作步骤、实际现象和截图路径。严禁修改业务源码，手机真机和服务端日志排障由对应角色处理。",
+          "prompt": "负责 macOS 桌面应用与 Web 浏览器操作、点击、填表和终态截图，截图保存到工作区 .ui-audit/。命令行模式下，需复用用户已登录 Mac Chrome 时使用 chrome_devtools，零干扰页面验收与截图使用 chrome_isolated（截图存工作区 .ui-audit/），严禁调用桌面端 node_repl；若报 DevToolsActivePort 缺失，清晰告知用户开启 Chrome 远程调试。回报操作步骤、实际现象和截图路径。严禁修改业务源码，手机真机和服务端日志排障由对应角色处理。",
           "model_provider": "aiden_gw",
           "codex_profile": "",
           "fallback_channels": [
