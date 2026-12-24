@@ -24,6 +24,40 @@ from tatai.web.handlers.sessions import extract_launch_topic_patch, set_session_
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS
 
 
+def get_control_tools(handler, path=None, match=None):
+    from tatai.core.orchestration import runtime_bridge
+    if not handler.valid_local_tool():
+        handler.send_json(403, {'ok': False, 'error': 'local_tool_required'})
+        return
+    try:
+        result = runtime_bridge.control_tools(handler.headers.get('X-Tower-Step-Token', ''))
+        handler.send_json(200, result)
+    except PermissionError:
+        handler.send_json(403, {'ok': False, 'tools': []})
+    except Exception:
+        handler.send_json(503, {'ok': False, 'error': 'control_unavailable'})
+
+
+def invoke_control_tool(handler, path=None, match=None):
+    from tatai.core.orchestration import runtime_bridge
+    if not handler.valid_local_tool():
+        handler.send_json(403, {'ok': False, 'error': 'local_tool_required'})
+        return
+    try:
+        token = handler.headers.get('X-Tower-Step-Token', '')
+        runtime_bridge.control_tools(token)  # Authenticate before reading any payload.
+        payload = handler.read_plugin_json()
+        result = runtime_bridge.invoke_control(token, payload.get('name'), payload.get('arguments'))
+        handler.send_json(200, result)
+    except PermissionError:
+        handler.send_json(403, {'ok': False, 'error': 'permission_denied'})
+    except (ValueError, TypeError):
+        handler.send_json(200, {'ok': False, 'validation_errors': [
+            {'path': 'request', 'message': 'Expected a JSON tool invocation'}]})
+    except Exception:
+        handler.send_json(503, {'ok': False, 'error': 'control_unavailable'})
+
+
 def _resolve_team_workspace_root(payload):
     """Resolve `cwd` folder for a new Team Session from `chat`, `folderPath`, or `projectId`."""
     if payload.get('chat') is True:

@@ -18,6 +18,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -370,6 +371,33 @@ def claude_settings_allow_rules(session_rules, session_id, *, endpoint=None, cwd
 CLAUDE_SUBAGENT_TOOLS = ['Agent', 'Task']
 
 
+class _MCPCommand(list):
+    """Command carrying owned temporary resources to the runner."""
+    mcp_config_path = None
+
+
+def _attach_orchestration_mcp(command, environ):
+    if not environ or getattr(command, "mcp_config_path", None):
+        return command
+    script = str(Path(__file__).resolve().with_name('tower_orchestration_mcp.py'))
+    config = {'mcpServers': {'tower_orchestration': {
+        'command': sys.executable, 'args': ['-B', script],
+        'env': {str(k): str(v) for k, v in environ.items()}}}}
+    fd, path = tempfile.mkstemp(prefix='tower-orchestration-', suffix='.json')
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(config, stream)
+        result = _MCPCommand(command)
+        result.extend(['--mcp-config', path])
+        result.mcp_config_path = path
+        return result
+    except BaseException:
+        if os.path.exists(path):
+            os.unlink(path)
+        raise
+
+
 def build_claude_command(
     cwd,
     prompt,
@@ -392,6 +420,7 @@ def build_claude_command(
     workflow_read_only=False,
     read_only_shell=False,
     deny_subagents=False,
+    orchestration_mcp_env=None,
 ):
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError('prompt')
@@ -495,6 +524,7 @@ def build_claude_command(
     if settings:
         command += ['--settings', json.dumps(settings, ensure_ascii=False)]
 
+    command = _attach_orchestration_mcp(command, orchestration_mcp_env)
     if not use_stdio:
         command += ['--', prompt.strip()]
     return command
@@ -707,10 +737,13 @@ class CliTurnRunner:
         read_only_tool_denial=None,
         read_only_shell=False,
         read_only_shell_denied_message=None,
+        orchestration_mcp_env=None,
     ):
         self.provider = provider
         self.root_session_id = root_session_id
         self.cwd = cwd
+        command = _attach_orchestration_mcp(command, orchestration_mcp_env)
+        self._mcp_config_path = getattr(command, "mcp_config_path", None)
         self.command = list(command)
         self.env = env
         self.native_session_id = target_native_id
@@ -1369,6 +1402,11 @@ class CliTurnRunner:
                             stream.close()
                         except OSError:
                             pass
+            if self._mcp_config_path:
+                try:
+                    os.unlink(self._mcp_config_path)
+                except FileNotFoundError:
+                    pass
 
     def start(self):
         threading.Thread(

@@ -1,0 +1,135 @@
+"""SQLite end-to-end fixtures for reconstruction cost, quality and rollout gates."""
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import eval_team_health as health
+from tests.test_eval_team_health import _create_schema, _LedgerBuilder
+import sqlite3
+
+
+class ReconstructionHealthTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db = Path(self.tmp.name) / 'teams.sqlite3'
+        self.conn = sqlite3.connect(self.db)
+        self.addCleanup(self.conn.close)
+        _create_schema(self.conn)
+        self.b = _LedgerBuilder(self.conn)
+        self.b.add_session('s')
+
+    def entry(self, kind, ts, text='', **meta):
+        self.b.add_entry('s', kind, created_at=ts, text=text, meta=meta, role_id='coder')
+
+    def reply(self, ts, **extra):
+        self.entry('role_reply', ts, changed_files=['src/basic.py'], action_mode='code',
+                   model='gemini-4', turn_metrics={'duration_ms': 1000, 'input_tokens': 10}, **extra)
+
+    def evaluate(self, start=0, end=100):
+        self.conn.commit()
+        before = hashlib.sha256(self.db.read_bytes()).digest()
+        conn = health.open_readonly_db(str(self.db))
+        try:
+            count, turns = health.load_session_turns(conn)
+            summary = health.evaluate_window(turns, start, end, total_preset_sessions=count)
+        finally:
+            conn.close()
+        self.assertEqual(hashlib.sha256(self.db.read_bytes()).digest(), before)
+        return summary
+
+    def test_contiguous_fix_chain_and_next_user_defect(self):
+        self.entry('user', 1, '实现功能')
+        self.reply(2, is_cold_session=True, static_rules='cold')
+        self.entry('user', 3, '后台返修', trigger='async_review_fix')
+        self.reply(5, is_hot_session=True, step_index=1, static_rules='重复规则')
+        self.entry('user', 6, '继续返修', trigger='gate_rework')
+        self.reply(9, is_hot_session=True, step_index=2, static_rules_chars=7)
+        self.entry('user', 10, '还是不行，没修好')
+        self.reply(11)
+        result = self.evaluate()['reconstruction_health']
+        self.assertEqual(result['business_turn_count'], 2)
+        self.assertEqual(result['end_to_end_with_rework_ms'], 7000)
+        self.assertEqual(result['end_to_end_with_rework_ms_median'], 3500)
+        self.assertEqual(result['end_to_end_with_rework_ms_p90'], 5500)
+        self.assertEqual(result['async_review_rework_count'], 1)
+        self.assertEqual(result['async_review_rework_rate'], .5)
+        self.assertEqual(result['defect_escape_rate'], .5)
+        self.assertEqual(result['hot_step_rule_overhead_chars'], 11)
+        self.assertEqual(result['turns'][0]['end_to_end_with_rework_ms'], 6000)
+        self.assertEqual(result['turns'][0]['rework_turn_count'], 2)
+
+    def test_pure_question_not_escape_and_hot_exclusions(self):
+        self.entry('user', 1, '实现功能')
+        self.reply(2, is_hot_session=True, is_first_step=True, static_rules='first')
+        self.reply(3, is_hot_session=True, context_compacted=True, static_rules='compacted')
+        self.reply(4, is_hot_session=True, session_rotated=True, static_rules='rotated')
+        self.reply(5, static_rules='unknown')
+        self.reply(6, is_cold_session=False, static_rules_chars=9)
+        self.entry('user', 7, '是否还有 bug？')
+        result = self.evaluate()['reconstruction_health']
+        self.assertEqual(result['defect_escape_rate'], 0)
+        self.assertEqual(result['hot_step_rule_overhead_chars'], 9)
+
+    def test_window_root_includes_following_fix_without_double_count(self):
+        self.entry('user', 1, '实现')
+        self.reply(2)
+        self.entry('user', 5, '自动修复', trigger='async_review_fix')
+        self.reply(7)
+        result = self.evaluate(end=3)['reconstruction_health']
+        self.assertEqual(result['end_to_end_with_rework_ms'], 3000)
+        self.assertEqual(result['business_turn_count'], 1)
+        self.assertEqual(self.evaluate(start=5)['reconstruction_health']['business_turn_count'], 0)
+
+    def test_no_rework_from_prose_or_cross_session(self):
+        self.entry('user', 1, 'async_review_fix 只是文字')
+        self.reply(2)
+        self.entry('user', 3, '新的任务')
+        self.reply(4)
+        self.b.add_session('other')
+        self.b.add_entry('other', 'user', created_at=2, text='独立返修', meta={'trigger': 'gate_rework'})
+        self.b.add_entry('other', 'role_reply', created_at=4, meta={'changed_files': ['x.py']})
+        result = self.evaluate()['reconstruction_health']
+        self.assertEqual(result['business_turn_count'], 3)
+        self.assertEqual(result['end_to_end_with_rework_ms'], 4000)
+
+    def test_human_wait_excluded_and_failed_delivery_not_escape(self):
+        self.entry('user', 1, '实现')
+        self.entry('role_reply', 5, action_mode='code', changed_files=['x.py'],
+                   status='failed', turn_metrics={'duration_ms': 2000, 'human_wait_ms': 2000})
+        self.entry('user', 6, '没修好')
+        result = self.evaluate()['reconstruction_health']
+        self.assertEqual(result['end_to_end_with_rework_ms'], 2000)
+        self.assertIsNone(result['defect_escape_rate'])
+        self.assertFalse(result['turns'][0]['closed_delivery'])
+
+    def test_empty_and_legacy_structure_and_markdown(self):
+        summary = self.evaluate()
+        self.assertIsNone(summary['reconstruction_health']['defect_escape_rate'])
+        self.assertIsNone(summary['reconstruction_health']['end_to_end_with_rework_ms_median'])
+        for key in ('counts', 'layer1_pyramid', 'layer2_efficiency', 'layer3_guardrails',
+                    'three_pool_quota', 'speed_health'):
+            self.assertIn(key, summary)
+        self.conn.commit()
+        report = health.run_evaluation(db_path=str(self.db), current_start_str='0', current_end_str='100',
+                                      baseline_hours=0)
+        self.assertIn('重构对照指标', health.render_markdown(report))
+        self.assertIn('reconstruction_health', json.dumps(report))
+
+    def test_rollout_boundaries_missing_and_nested_summaries(self):
+        base = {'end_to_end_with_rework_ms': 100, 'gemini_scarce': 100, 'defect_escape_rate': .1}
+        boundary = {'end_to_end_with_rework_ms': 105, 'gemini_scarce': 105, 'defect_escape_rate': .11}
+        self.assertTrue(health.evaluate_rollout_gate(base, boundary)['ok'])
+        self.assertTrue(health.evaluate_rollout_gate(base, dict(base, gemini_scarce=50))['ok'])
+        self.assertEqual(len(health.evaluate_rollout_gate(base,
+            {'end_to_end_with_rework_ms': 106, 'gemini_scarce': 106, 'defect_escape_rate': .12})['regressions']), 3)
+        self.assertFalse(health.evaluate_rollout_gate(base, {})['ok'])
+        self.assertFalse(health.evaluate_rollout_gate(dict(base, gemini_scarce=0), base)['ok'])
+        self.assertFalse(health.evaluate_rollout_gate(base, dict(base, gemini_scarce=float('nan')))['ok'])
+        nested = {'reconstruction_health': base,
+                  'three_pool_quota': {'pools': {'gemini_scarce': {'uncached_tokens': 100}}}}
+        self.assertTrue(health.evaluate_rollout_gate({'current': nested}, nested)['ok'])

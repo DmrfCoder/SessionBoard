@@ -1,0 +1,119 @@
+"""Mechanical anti-regression gates for the host-neutral orchestration core."""
+import ast
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import eval_team_health
+from tatai.core.orchestration import policy, control_mcp
+from tatai.core.orchestration.contracts import (
+    DeliveryState, NodeStatus, RecoveryAction, RunRecord, RunStatus, SideEffectClass, TaskNode)
+from tatai.core.orchestration.store import OrchestrationStore
+from tatai.core.orchestration.state_machine import plan_recovery, can_auto_merge_or_deploy
+
+ROOT = Path(__file__).resolve().parents[1] / 'tatai/core/orchestration'
+MODULES = ('contracts', 'store', 'state_machine', 'cow_worktree', 'control_mcp')
+KERNEL = ('contracts', 'store', 'state_machine')
+FORBIDDEN = ('tatai.hosts', 'tatai.core.team_orchestrator', 'tatai.core.teams',
+             'app_server_bridge', 'claude_launch', 'antigravity_launch', 'antigravity_app_sidecar')
+
+
+def imported_modules(tree):
+    result = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            result.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            # Resolve relative imports from tatai.core.orchestration as well.
+            base = '.'.join(('tatai', 'core', 'orchestration')[:4-node.level]) if node.level else ''
+            module = '.'.join(part for part in (base, node.module) if part)
+            result.append(module)
+            result.extend(module + '.' + alias.name for alias in node.names)
+    return result
+
+
+class ArchitectureGuards(unittest.TestCase):
+    def test_dependency_direction_and_size(self):
+        for name in MODULES:
+            source = (ROOT / (name + '.py')).read_text()
+            tree = ast.parse(source)
+            with self.subTest(module=name):
+                self.assertLessEqual(len(source.splitlines()), 600)
+                for module in imported_modules(tree):
+                    self.assertFalse(any(module == p or module.startswith(p + '.') for p in FORBIDDEN), module)
+                    if name in KERNEL:
+                        self.assertNotIn('re', module.split('.'))
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        self.assertLessEqual(node.end_lineno - node.lineno + 1, 120, node.name)
+                    if name in KERNEL and isinstance(node, ast.Constant) and isinstance(node.value, str):
+                        self.assertNotIn(node.value.lower(),
+                                         ('codex', 'claude', 'antigravity', '3-1', '2-2', '2-1', '1-2'))
+                        self.assertNotIn('<tower-', node.value)
+                        self.assertFalse(node.value.lower().startswith(
+                            ('gpt-', 'gemini-', 'claude-', 'neon-', 'aiden_gw/')), node.value)
+
+    def test_import_scanner_cannot_bypass_relative_or_from_imports(self):
+        for source, target in [('from .. import teams', 'tatai.core.teams'),
+                               ('from tatai import hosts', 'tatai.hosts'),
+                               ('from . import re', 'tatai.core.orchestration.re')]:
+            self.assertIn(target, imported_modules(ast.parse(source)))
+
+    def test_prompt_lifecycle_budget(self):
+        for context in ({'is_cold_session': True}, {'session_rotated': True},
+                        {'compaction_count': 2, 'last_injected_compaction_count': 1}):
+            static = policy.build_lifecycle_context(**context)['static_rules']
+            self.assertGreater(len(static), 0)
+            self.assertLessEqual(len(static), 1200)
+        self.assertEqual(policy.build_lifecycle_context(
+            compaction_count=2, last_injected_compaction_count=2)['static_rules'], '')
+
+    def test_health_gate_each_dimension_blocks(self):
+        base = {'end_to_end_with_rework_ms': 100, 'gemini_scarce': 100, 'defect_escape_rate': .1}
+        self.assertTrue(eval_team_health.evaluate_rollout_gate(base, base)['ok'])
+        for key, value in [('end_to_end_with_rework_ms', 106), ('gemini_scarce', 106),
+                           ('defect_escape_rate', .12)]:
+            gate = eval_team_health.evaluate_rollout_gate(base, dict(base, **{key: value}))
+            self.assertFalse(gate['ok'])
+            self.assertEqual([r['metric'] for r in gate['regressions']], [key])
+
+    def test_external_unknown_and_exception_pause(self):
+        def broken(node):
+            raise RuntimeError('probe failed')
+        for probe in (lambda node: 'unknown', broken):
+            with tempfile.TemporaryDirectory() as tmp:
+                store = OrchestrationStore(str(Path(tmp) / 'state.db'))
+                try:
+                    store.create_run(RunRecord('run', 'root'))
+                    store.add_nodes('run', [TaskNode('external', side_effect_class=SideEffectClass.EXTERNAL_SIDE_EFFECT,
+                                                     idempotency_key='unique', status=NodeStatus.RUNNING)])
+                    decision = plan_recovery(store, 'run', probe_fn=probe)[0]
+                    self.assertEqual(decision.action, RecoveryAction.PAUSE_FOR_HUMAN)
+                    self.assertEqual(store.get_node('external').status, NodeStatus.PAUSED_NEEDS_HUMAN)
+                finally:
+                    store.close()
+
+    def test_review_states_cannot_merge_or_deploy(self):
+        for state in (DeliveryState.PREVIEW_PENDING_REVIEW, DeliveryState.BLOCKED_BY_REVIEW):
+            self.assertFalse(can_auto_merge_or_deploy(RunRecord(
+                'run', 'root', status=RunStatus.COMPLETED, delivery_state=state))[0])
+        self.assertEqual(policy.classify_review_tier(['src/auth.py']), 'sync_blocking')
+        self.assertEqual(policy.classify_review_tier(['src/basic.py'], auto_merge_or_deploy_planned=True),
+                         'sync_blocking')
+
+    def test_nonteam_tools_are_hidden_and_calls_denied(self):
+        for coordinator in (True, False):
+            self.assertEqual(control_mcp.tools_for_context(is_team_session=False,
+                                                          is_coordinator=coordinator), [])
+            for tool in control_mcp.ORCHESTRATION_TOOLS:
+                self.assertFalse(control_mcp.validate_tool_call(tool['name'], {}, is_team_session=False,
+                                                               is_coordinator=coordinator)[0])
+            called = []
+            server = control_mcp.OrchestrationMCPServer(lambda *args: called.append(args),
+                step_token='token', is_team_session=False, is_coordinator=coordinator)
+            response = server.handle({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                                      'params': {'name': 'tower_publish_spec', 'arguments': {}}})
+            self.assertTrue(response['result']['isError'])
+            self.assertEqual(called, [])

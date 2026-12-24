@@ -1,0 +1,326 @@
+"""Local contracts for the independent MCP and policy slice."""
+import ast
+import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+from tatai.core.orchestration.control_mcp import (
+    ORCHESTRATION_TOOLS, OrchestrationMCPServer, tools_for_context, validate_tool_call)
+from tatai.core.orchestration.policy import (
+    COLD_RULES_CHAR_BUDGET, build_lifecycle_context, classify_entry_route,
+    classify_review_tier, delivery_gate, should_promote_mid_run)
+
+spec = importlib.util.spec_from_file_location('tower_mcp_entry', ROOT / 'scripts/tower_orchestration_mcp.py')
+entry = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(entry)
+
+
+def task(**extra):
+    return dict(task_kind='research', side_effect_class='read_only_idempotent', brief='inspect', **extra)
+
+
+def request(method, params=None, request_id=1):
+    return {'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params or {}}
+
+
+VALID = {
+    'tower_dispatch_tasks': {'tasks': [task()]},
+    'tower_submit_result': {'status': 'ok', 'summary': 'done', 'verification': {
+        'command': 'python3 -B -m unittest', 'exit_code': 0, 'passed_count': 1, 'failed_count': 0},
+        'verdict': 'PASS', 'evidence_refs': ['evidence'], 'progress': 'complete'},
+    'tower_wait_or_confirm': {'kind': 'async_watch', 'summary': 'watch', 'watch_id': 'job'},
+    'tower_cancel_or_replan': {'node_ids': ['node'], 'reason': 'replan'},
+    'tower_publish_spec': {'essence': 'goal', 'invariants': ['safe'],
+        'root_cause_or_exception': 'root', 'file_boundaries': ['src/a.py'],
+        'verify_commands': ['test']},
+}
+
+
+class MCPTests(unittest.TestCase):
+    def validate(self, name, arguments, **extra):
+        return validate_tool_call(name, arguments, is_team_session=True,
+                                  is_coordinator=name != 'tower_submit_result', **extra)
+
+    def test_visibility_and_deep_copy(self):
+        self.assertEqual([], tools_for_context(is_team_session=False, is_coordinator=True))
+        self.assertEqual(4, len(tools_for_context(is_team_session=True, is_coordinator=True)))
+        worker = tools_for_context(is_team_session=True, is_coordinator=False)
+        self.assertEqual(['tower_submit_result'], [t['name'] for t in worker])
+        worker[0]['inputSchema'].clear()
+        self.assertIn('properties', ORCHESTRATION_TOOLS[1]['inputSchema'])
+
+    def test_all_schemas_valid_and_invalid(self):
+        for name, args in VALID.items():
+            with self.subTest(name=name):
+                self.assertTrue(self.validate(name, args)[0])
+                self.assertFalse(self.validate(name, {})[0])
+                bad = dict(args, unexpected=True)
+                self.assertFalse(self.validate(name, bad)[0])
+                self.assertFalse(self.validate(name, [args])[0])
+                required = next(t for t in ORCHESTRATION_TOOLS if t['name'] == name)['inputSchema']['required']
+                for field in required:
+                    bad = dict(args, **{field: None})
+                    self.assertFalse(self.validate(name, bad)[0])
+
+    def test_enum_and_nested_validation(self):
+        cases = [
+            ('tower_dispatch_tasks', {'tasks': []}),
+            ('tower_dispatch_tasks', {'tasks': [dict(task(), task_kind='unknown')]}),
+            ('tower_dispatch_tasks', {'tasks': [dict(task(), side_effect_class='unknown')]}),
+            ('tower_submit_result', {'status': 'unknown', 'summary': 'x'}),
+            ('tower_submit_result', {'status': 'ok', 'summary': ' '}),
+            ('tower_submit_result', {'status': 'ok', 'summary': 'x', 'verdict': 'CLEAN'}),
+            ('tower_submit_result', {'status': 'ok', 'summary': 'x', 'verification': {'exit_code': True}}),
+            ('tower_submit_result', {'status': 'ok', 'summary': 'x', 'verification': {'passed_count': -1}}),
+            ('tower_wait_or_confirm', {'kind': 'unknown', 'summary': 'x'}),
+            ('tower_cancel_or_replan', {'node_ids': [''], 'reason': 'x'}),
+            ('tower_publish_spec', dict(VALID['tower_publish_spec'], invariants=[1])),
+        ]
+        for name, args in cases:
+            with self.subTest(name=name, args=args):
+                valid, payload = self.validate(name, args)
+                self.assertFalse(valid)
+                self.assertTrue(payload['validation_errors'])
+
+    def test_unknown_name_and_missing_token_file(self):
+        self.assertFalse(self.validate([], {})[0])
+        transport = entry.BoardTransport({'TOWER_BOARD_TOKEN_FILE': '/tmp/tower-missing-token-test',
+                                          'TOWER_TEAM_STEP_TOKEN': 'step'})
+        with self.assertRaises(PermissionError):
+            transport.tools()
+
+    def test_effect_and_parallel_scopes(self):
+        external = dict(task(), side_effect_class='external_side_effect')
+        self.assertFalse(self.validate('tower_dispatch_tasks', {'tasks': [external]})[0])
+        self.assertTrue(self.validate('tower_dispatch_tasks', {'tasks': [dict(external, idempotency_key='key')]})[0])
+        code = dict(task(), task_kind='code', side_effect_class='local_isolated_write')
+        self.assertFalse(self.validate('tower_dispatch_tasks', {'tasks': [code, code]})[0])
+        for first, second in [('src/a', 'src/a'), ('src', 'src/a'), ('src/a', './src/a'),
+                              ('src/a', 'src/z/../a'), ('src/a', '../escape'), ('src/a', 'src/*')]:
+            args = {'tasks': [dict(code, scope_paths=[first]), dict(code, scope_paths=[second])]}
+            self.assertFalse(self.validate('tower_dispatch_tasks', args)[0])
+        self.assertTrue(self.validate('tower_dispatch_tasks', {'tasks': [
+            dict(code, scope_paths=['src/a']), dict(code, scope_paths=['src/ab'])]})[0])
+        self.assertTrue(self.validate('tower_dispatch_tasks', {'tasks': [code]})[0])
+
+    def test_rpc_role_flow_and_token_fail_closed(self):
+        for coordinator in (True, False):
+            calls = []
+            server = OrchestrationMCPServer(lambda n, a: calls.append((n, a)) or {'ok': True, 'handle': 'h'},
+                                             step_token='token', is_coordinator=coordinator)
+            self.assertIn('serverInfo', server.handle(request('initialize'))['result'])
+            self.assertIsNone(server.handle({'jsonrpc': '2.0', 'method': 'notifications/initialized'}))
+            self.assertEqual({}, server.handle(request('ping'))['result'])
+            self.assertEqual(4 if coordinator else 1, len(server.handle(request('tools/list'))['result']['tools']))
+            for name, args in VALID.items():
+                result = server.handle(request('tools/call', {'name': name, 'arguments': args}))['result']
+                allowed = (name != 'tower_submit_result') == coordinator
+                self.assertEqual(not allowed, result['isError'])
+            self.assertEqual(4 if coordinator else 1, len(calls))
+        for token, team in [('', True), ('token', False)]:
+            server = OrchestrationMCPServer(lambda *a: self.fail('unauthorized call'), step_token=token,
+                                             is_team_session=team, is_coordinator=True)
+            self.assertEqual([], server.handle(request('tools/list'))['result']['tools'])
+            self.assertTrue(server.handle(request('tools/call', {'name': 'tower_dispatch_tasks',
+                'arguments': VALID['tower_dispatch_tasks']}))['result']['isError'])
+
+    def test_remote_authority_narrows_and_transport_failure(self):
+        server = OrchestrationMCPServer(lambda *a: self.fail('no authority'), step_token='token',
+                                       is_coordinator=True, tools_provider=lambda: {'tools': []})
+        self.assertEqual([], server.handle(request('tools/list'))['result']['tools'])
+        self.assertTrue(server.handle(request('tools/call', {'name': 'tower_dispatch_tasks',
+            'arguments': VALID['tower_dispatch_tasks']}))['result']['isError'])
+        def broken(*args):
+            raise RuntimeError('secret-token')
+        server.tools_provider = broken
+        self.assertEqual([], server.handle(request('tools/list'))['result']['tools'])
+        result = server.handle(request('tools/call', {'name': 'tower_dispatch_tasks'}))
+        self.assertNotIn('secret-token', json.dumps(result))
+
+    def test_wire_formats_and_errors(self):
+        server = OrchestrationMCPServer(lambda *a: {'ok': True}, step_token='x', is_coordinator=True)
+        for framed in (True, False):
+            messages = [request('initialize'), {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
+                        request('tools/list'), request('tools/call', {'name': 'tower_dispatch_tasks',
+                            'arguments': VALID['tower_dispatch_tasks']})]
+            bodies = [json.dumps(m).encode() for m in messages]
+            wire = b''.join((b'Content-Length: %d\r\n\r\n' % len(b) + b) if framed else b + b'\n' for b in bodies)
+            sink = io.BytesIO()
+            server.serve(io.BytesIO(wire), sink)
+            if framed:
+                source = io.BytesIO(sink.getvalue())
+                replies = []
+                while True:
+                    header = source.readline()
+                    if not header:
+                        break
+                    length = int(header.split(b':')[1])
+                    source.readline()
+                    replies.append(json.loads(source.read(length)))
+            else:
+                replies = [json.loads(line) for line in sink.getvalue().splitlines()]
+            self.assertEqual(3, len(replies))
+            self.assertFalse(replies[-1]['result']['isError'])
+        sink = io.BytesIO()
+        server.serve(io.BytesIO(b'invalid\n'), sink)
+        self.assertEqual(-32700, json.loads(sink.getvalue())['error']['code'])
+        self.assertEqual(-32600, server.handle([])['error']['code'])
+        self.assertEqual(-32601, server.handle(request('unknown'))['error']['code'])
+        self.assertEqual(-32602, server.handle(dict(request('tools/list'), params=[]))['error']['code'])
+
+    def test_cli_absent_credentials(self):
+        import os
+        env = dict(os.environ)
+        for key in ('TOWER_TEAM_STEP_TOKEN', 'TOWER_BOARD_TOKEN', 'TOWER_BOARD_TOKEN_FILE', 'TOWER_BOARD_URL'):
+            env.pop(key, None)
+        result = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/tower_orchestration_mcp.py')],
+            input=json.dumps(request('tools/list')) + '\n', text=True, capture_output=True, env=env, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual([], json.loads(result.stdout)['result']['tools'])
+
+    def test_http_transport(self):
+        received = []
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_GET(self):
+                received.append((self.path, self.headers, None))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({'tools': ORCHESTRATION_TOOLS}).encode())
+            def do_POST(self):
+                received.append((self.path, self.headers, json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true,"handle":"queued"}')
+        http = HTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        try:
+            transport = entry.BoardTransport({'TOWER_BOARD_URL': 'http://127.0.0.1:%s' % http.server_port,
+                'TOWER_BOARD_TOKEN': 'board', 'TOWER_TEAM_STEP_TOKEN': 'step'})
+            server = OrchestrationMCPServer(transport.invoke, step_token=transport.step_token,
+                is_coordinator=True, tools_provider=transport.tools)
+            self.assertEqual(4, len(server.handle(request('tools/list'))['result']['tools']))
+            result = server.handle(request('tools/call', {'name': 'tower_dispatch_tasks',
+                'arguments': VALID['tower_dispatch_tasks']}))['result']
+            self.assertEqual('queued', json.loads(result['content'][0]['text'])['handle'])
+            self.assertEqual('/internal/team/control/invoke', received[-1][0])
+            self.assertEqual('board', received[-1][1]['X-Board-Token'])
+            self.assertEqual('step', received[-1][1]['X-Tower-Step-Token'])
+            self.assertEqual('tower_dispatch_tasks', received[-1][2]['name'])
+        finally:
+            http.shutdown()
+            thread.join()
+            http.server_close()
+        for url in ('https://example.com', 'http://example.com', 'http://user@localhost', 'http://localhost/path'):
+            with self.assertRaises(ValueError):
+                entry.BoardTransport({'TOWER_BOARD_URL': url})
+
+
+class PolicyTests(unittest.TestCase):
+    def test_entry_routing(self):
+        self.assertEqual('fast_track', classify_entry_route('fix typo')['route'])
+        for args in ({'prompt': '彻底重构'}, {'has_active_spec': True}, {'requires_heavy_ops': True},
+                     {'explicit_review': True}, {'changed_files': ['src/auth.py']},
+                     {'changed_files': ['src/a%s.py' % i for i in range(5)]}):
+            result = classify_entry_route(**args)
+            self.assertEqual('architect_orchestration', result['route'])
+            self.assertTrue(result['skip_escalation_hop'])
+        result = classify_entry_route('重构', explicit_role_id='custom-role')
+        self.assertEqual('explicit_role_selected', result['reason'])
+
+    def test_mid_run_promotion(self):
+        self.assertFalse(should_promote_mid_run(['src/feature.py'])[0])
+        self.assertTrue(should_promote_mid_run([], touched_high_risk=True)[0])
+        self.assertTrue(should_promote_mid_run([], failure_count=2)[0])
+        self.assertTrue(should_promote_mid_run(['src/auth.py'])[0])
+        self.assertTrue(should_promote_mid_run(['src/a%s.py' % i for i in range(5)])[0])
+
+    def test_review_classification(self):
+        for files in ([], ['README.md'], ['tests/test_auth.py'], ['web/style.css']):
+            self.assertEqual('fast_path_exempt', classify_review_tier(files))
+        for files in (['src/auth.py'], ['src/policy.py'], ['src/state_machine.py'], ['deploy/config'],
+                      ['src/a%s.py' % i for i in range(5)]):
+            self.assertEqual('sync_blocking', classify_review_tier(files))
+        self.assertEqual('sync_blocking', classify_review_tier([], explicit_review=True))
+        self.assertEqual('sync_blocking', classify_review_tier([], auto_merge_or_deploy_planned=True))
+        self.assertEqual('async_gated_merge', classify_review_tier(['src/feature.py', 'tests/test_feature.py']))
+        self.assertEqual('async_gated_merge', classify_review_tier(['config.json']))
+        self.assertEqual('sync_blocking', classify_review_tier([], risk_classifier=lambda _: True))
+
+    def test_pending_review_blocks_merge_and_deploy(self):
+        gate = delivery_gate('async_gated_merge', verification_passed=True)
+        self.assertEqual('preview_pending_review', gate['status'])
+        self.assertTrue(gate['can_deliver_preview'])
+        self.assertFalse(gate['can_auto_merge'])
+        self.assertFalse(gate['can_deploy'])
+        self.assertTrue(delivery_gate('async_gated_merge', verification_passed=True,
+                                     review_verdict='CLEAN')['can_auto_merge'])
+        for tier in ('sync_blocking', 'async_gated_merge'):
+            for verdict in ('PASS', 'REVISE', None):
+                self.assertFalse(delivery_gate(tier, verification_passed=True,
+                                              review_verdict=verdict)['can_auto_merge'])
+        self.assertFalse(delivery_gate('sync_blocking', verification_passed=True)['can_deliver_preview'])
+        self.assertFalse(delivery_gate('fast_path_exempt', verification_passed=False)['can_deploy'])
+        self.assertTrue(delivery_gate('fast_path_exempt', verification_passed=True)['can_deploy'])
+        for tier in ('sync_blocking', 'async_gated_merge', 'fast_path_exempt'):
+            for verdict in ('ALERT', 'REVISE', 'FAILED', 'unknown'):
+                gate = delivery_gate(tier, verification_passed=True, review_verdict=verdict)
+                self.assertFalse(gate['can_auto_merge'])
+                self.assertFalse(gate['can_deploy'])
+                self.assertFalse(gate['can_deliver_preview'])
+
+    def test_lifecycle_budget_and_watermarks(self):
+        cold = build_lifecycle_context(is_cold_session=True, rules_version='2', compaction_count=3)
+        self.assertGreater(len(cold['static_rules']), 0)
+        self.assertLessEqual(len(cold['static_rules']), COLD_RULES_CHAR_BUDGET)
+        hot = build_lifecycle_context(rules_version='2', last_injected_rules_version='2',
+            compaction_count=3, last_injected_compaction_count=3,
+            incremental_ledger='delta', goal_delta='goal', spec_delta='spec')
+        self.assertEqual('', hot['static_rules'])
+        self.assertEqual('delta\ngoal\nspec', hot['incremental_context'])
+        self.assertEqual(3, hot['last_injected_compaction_count'])
+        for args in ({'session_rotated': True}, {'compaction_count': 1},
+                     {'rules_version': '2'}, {'is_cold_session': True}):
+            self.assertTrue(build_lifecycle_context(**args)['rules_injected'])
+        for invalid in (-1, True, '1'):
+            with self.assertRaises(ValueError):
+                build_lifecycle_context(compaction_count=invalid)
+        self.assertNotIn('<tower-', cold['static_rules'])
+
+    def test_architecture_size_and_import_boundaries(self):
+        files = ['tatai/core/orchestration/control_mcp.py', 'scripts/tower_orchestration_mcp.py',
+                 'tatai/core/orchestration/policy.py']
+        stdlib = {'copy', 'json', 'os', 'posixpath', 'sys', 'pathlib', 'urllib'}
+        for file in files:
+            source = (ROOT / file).read_text()
+            tree = ast.parse(source)
+            self.assertLessEqual(len(source.splitlines()), 550)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    self.assertLessEqual(node.end_lineno - node.lineno + 1, 100)
+                if isinstance(node, ast.ImportFrom):
+                    module = node.module or ''
+                    self.assertFalse(module.startswith('tatai.hosts'))
+                    self.assertNotIn('team_orchestrator', module)
+                    if file.endswith('control_mcp.py'):
+                        self.assertIn(module.split('.')[0], stdlib)
+                if isinstance(node, ast.Import) and file.endswith('control_mcp.py'):
+                    for alias in node.names:
+                        self.assertIn(alias.name.split('.')[0], stdlib)
+            if file.endswith('policy.py'):
+                for role in ('3-1', '2-2', '2-1', '1-2'):
+                    self.assertNotIn(role, source)
+
+
+if __name__ == '__main__':
+    unittest.main()

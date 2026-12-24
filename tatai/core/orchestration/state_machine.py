@@ -1,0 +1,266 @@
+"""One-step state transitions and evidence-first recovery, independent of executors."""
+from __future__ import annotations
+
+from .contracts import (AdvanceOutcome, ControlIntent, ControlIntentKind, DeliveryState,
+                        NodeStatus, RecoveryAction, RecoveryDecision, ReviewPolicyTier,
+                        RunStatus, SideEffectClass, StepReceipt, TaskKind, TaskNode)
+
+
+_TERMINAL = {NodeStatus.COMPLETED, NodeStatus.FAILED, NodeStatus.CANCELED}
+
+
+def _require_run(store, run_id):
+    run = store.get_run(run_id)
+    if run is None:
+        raise KeyError(run_id)
+    return run
+
+
+def _outcome(store, run_id, **kwargs):
+    run = _require_run(store, run_id)
+    return AdvanceOutcome(run_id, status=run.status, delivery_state=run.delivery_state, **kwargs)
+
+
+def apply_control_intent(store, run_id, intent) -> AdvanceOutcome:
+    if isinstance(intent, dict):
+        intent = ControlIntent.from_dict(intent)
+    if intent.run_id and intent.run_id != run_id:
+        raise ValueError("intent belongs to another run")
+    with store.transaction():
+        _require_run(store, run_id)
+        if any(e.event_kind == "intent_applied" and e.payload["intent_id"] == intent.intent_id
+               for e in store.list_events(run_id)):
+            return _outcome(store, run_id, applied=False, reason="already applied")
+        payload = intent.payload
+        if intent.kind == ControlIntentKind.DISPATCH:
+            _dispatch(store, run_id, payload)
+        elif intent.kind == ControlIntentKind.SUBMIT_RESULT:
+            _submit(store, run_id, intent)
+        elif intent.kind == ControlIntentKind.WAIT_OR_CONFIRM:
+            store.update_run(run_id, status=RunStatus.AWAITING_HUMAN,
+                             delivery_state=DeliveryState.PAUSED_NEEDS_HUMAN)
+        elif intent.kind == ControlIntentKind.CANCEL_OR_REPLAN:
+            _cancel(store, run_id, payload)
+        elif intent.kind == ControlIntentKind.PUBLISH_SPEC:
+            spec = payload.get("spec", payload)
+            if not isinstance(spec, dict):
+                raise ValueError("spec must be an object")
+            store.update_run(run_id, spec=spec)
+        else:
+            raise ValueError("unsupported intent")
+        store.record_control_intent(run_id, intent)
+        event = store.append_event(run_id, "intent_applied", {"intent_id": intent.intent_id,
+                                   "kind": intent.kind.value}, intent.node_id or None)
+        return _outcome(store, run_id, ready_nodes=select_ready_nodes(store, run_id), events=[event])
+
+
+def _dispatch(store, run_id, payload):
+    run = _require_run(store, run_id)
+    if run.delivery_state == DeliveryState.PAUSED_NEEDS_HUMAN:
+        raise ValueError("dispatch blocked by unresolved safety gate")
+    nodes = [TaskNode.from_dict(n) if isinstance(n, dict) else n
+             for n in payload.get("nodes", [])]
+    if not nodes:
+        raise ValueError("dispatch requires nodes")
+    for node in nodes:
+        if node.status != NodeStatus.PENDING:
+            raise ValueError("new nodes must be pending")
+        if (node.side_effect_class == SideEffectClass.EXTERNAL_SIDE_EFFECT and
+                not node.idempotency_key.strip()):
+            raise ValueError("external side effect requires an idempotency key")
+    store.add_nodes(run_id, nodes)
+    meta = dict(run.meta)
+    meta.pop("async_review_verdict", None)
+    meta.pop("review_findings", None)
+    store.update_run(run_id, status=RunStatus.RUNNING, delivery_state=DeliveryState.IN_PROGRESS, meta=meta)
+
+
+def _submit(store, run_id, intent):
+    payload = intent.payload
+    receipt_data = payload.get("receipt", {})
+    receipt = receipt_data if isinstance(receipt_data, StepReceipt) else StepReceipt.from_dict(receipt_data)
+    node_id = intent.node_id or payload.get("node_id") or receipt.node_id
+    node = store.get_node(node_id)
+    if node is None or node.run_id != run_id:
+        raise ValueError("result node outside run")
+    if receipt.node_id and receipt.node_id != node_id:
+        raise ValueError("receipt node mismatch")
+    status = NodeStatus(payload.get("status", receipt.status))
+    if status not in _TERMINAL | {NodeStatus.PAUSED_NEEDS_HUMAN}:
+        raise ValueError("result must have a final or paused status")
+    if node.status in _TERMINAL:
+        raise ValueError("terminal node cannot accept another result")
+    receipt.node_id, receipt.status = node_id, status
+    changes = dict(status=status, receipt=receipt, error=payload.get("error", ""))
+    if receipt.external_handle:
+        changes["external_handle"] = receipt.external_handle
+    store.update_node(node_id, **changes)
+    store.append_event(run_id, "node_result", receipt.to_dict(), node_id)
+
+
+def _cancel(store, run_id, payload):
+    node_ids = payload.get("node_ids", [])
+    for node_id in node_ids:
+        node = store.get_node(node_id)
+        if node is None or node.run_id != run_id:
+            raise ValueError("cancel node outside run")
+        if node.status not in _TERMINAL:
+            store.update_node(node_id, status=NodeStatus.CANCELED)
+    if payload.get("nodes"):
+        _dispatch(store, run_id, payload)
+    else:
+        store.update_run(run_id, delivery_state=DeliveryState.IN_PROGRESS)
+
+
+def select_ready_nodes(store, run_id):
+    run = _require_run(store, run_id)
+    if run.delivery_state in {DeliveryState.PAUSED_NEEDS_HUMAN, DeliveryState.BLOCKED_BY_REVIEW}:
+        return []
+    nodes = store.list_nodes(run_id)
+    completed = {n.node_id for n in nodes if n.status == NodeStatus.COMPLETED}
+    return [n for n in nodes if n.status == NodeStatus.PENDING and set(n.deps) <= completed]
+
+
+def _review_passed(nodes):
+    # Insertion order is the durable task-wave order. A later clean review
+    # supersedes previous findings, but cannot approve a subsequent code wave.
+    last_code = max((i for i, n in enumerate(nodes) if n.task_kind == TaskKind.CODE
+                     and n.status != NodeStatus.CANCELED), default=-1)
+    reviews = [n for n in nodes[last_code + 1:]
+               if n.task_kind == TaskKind.REVIEW and n.status != NodeStatus.CANCELED]
+    clean = [i for i, n in enumerate(reviews) if n.status == NodeStatus.COMPLETED
+             and n.receipt is not None and n.receipt.verdict == "CLEAN"]
+    return bool(clean) and all(n.status == NodeStatus.COMPLETED and n.receipt is not None
+                              and n.receipt.verdict == "CLEAN" for n in reviews[clean[-1]:])
+
+
+def _unresolved_failures(nodes):
+    # Independent tasks with a different role/scope cannot erase each other's
+    # failures. Replacements are appended, so a successful retry is auditable.
+    return [n for i, n in enumerate(nodes) if n.status == NodeStatus.FAILED and not any(
+        later.status == NodeStatus.COMPLETED and later.task_kind == n.task_kind
+        and later.role_id == n.role_id and later.scope == n.scope
+        and (n.side_effect_class != SideEffectClass.EXTERNAL_SIDE_EFFECT
+             or later.idempotency_key == n.idempotency_key)
+        for later in nodes[i + 1:])]
+
+
+def advance_run(store, run_id, *, review_tier=ReviewPolicyTier.FAST_PATH_EXEMPT):
+    tier = ReviewPolicyTier(review_tier)
+    with store.transaction():
+        run = _require_run(store, run_id)
+        nodes = store.list_nodes(run_id)
+        tiers = [ReviewPolicyTier.FAST_PATH_EXEMPT, ReviewPolicyTier.ASYNC_GATED_MERGE,
+                 ReviewPolicyTier.SYNC_BLOCKING]
+        strongest = max([tier, ReviewPolicyTier(run.meta.get("review_tier", tier.value))] +
+                        [n.review_tier for n in nodes], key=tiers.index)
+        run = store.update_run(run_id, meta=dict(run.meta, review_tier=strongest.value))
+        if run.delivery_state in {DeliveryState.PAUSED_NEEDS_HUMAN, DeliveryState.BLOCKED_BY_REVIEW}:
+            return _outcome(store, run_id, reason="human or review gate")
+        if any(n.status == NodeStatus.PAUSED_NEEDS_HUMAN for n in nodes):
+            store.update_run(run_id, status=RunStatus.PAUSED,
+                             delivery_state=DeliveryState.PAUSED_NEEDS_HUMAN)
+        elif _unresolved_failures(nodes):
+            store.update_run(run_id, status=RunStatus.FAILED, delivery_state=DeliveryState.IN_PROGRESS)
+        elif nodes and all(n.status in _TERMINAL for n in nodes):
+            _finish(store, run_id, run, nodes, tier)
+        elif nodes:
+            store.update_run(run_id, status=RunStatus.RUNNING, delivery_state=DeliveryState.IN_PROGRESS)
+        else:
+            store.update_run(run_id, status=RunStatus.PLANNING, delivery_state=DeliveryState.IN_PROGRESS)
+        return _outcome(store, run_id, ready_nodes=select_ready_nodes(store, run_id))
+
+
+def _finish(store, run_id, run, nodes, tier):
+    # An already established gate cannot be bypassed by a caller's default tier.
+    effective = ReviewPolicyTier(run.meta.get("review_tier", tier.value))
+    meta = dict(run.meta, review_tier=effective.value)
+    passed = _review_passed(nodes) or run.meta.get("async_review_verdict") == "CLEAN"
+    if effective == ReviewPolicyTier.SYNC_BLOCKING and not passed:
+        status, delivery = RunStatus.AWAITING_ASYNC, DeliveryState.IN_PROGRESS
+    elif effective == ReviewPolicyTier.ASYNC_GATED_MERGE and not passed:
+        status, delivery = RunStatus.COMPLETED, DeliveryState.PREVIEW_PENDING_REVIEW
+    else:
+        status, delivery = RunStatus.COMPLETED, DeliveryState.VERIFIED_DELIVERABLE
+    store.update_run(run_id, status=status, delivery_state=delivery, meta=meta)
+
+
+def on_async_review_result(store, run_id, *, verdict, findings):
+    if verdict not in {"CLEAN", "ALERT"}:
+        raise ValueError("unsupported review verdict")
+    if not isinstance(findings, list) or any(not isinstance(f, dict) for f in findings):
+        raise ValueError("findings must be objects")
+    if verdict == "CLEAN" and any(f.get("severity") in {"P0", "P1"} for f in findings):
+        raise ValueError("clean review cannot contain severe findings")
+    with store.transaction():
+        run = _require_run(store, run_id)
+        meta = dict(run.meta, async_review_verdict=verdict, review_findings=findings)
+        changes = {"meta": meta}
+        if verdict == "ALERT":
+            changes.update(status=RunStatus.PAUSED, delivery_state=DeliveryState.BLOCKED_BY_REVIEW)
+        elif run.delivery_state in {DeliveryState.PREVIEW_PENDING_REVIEW, DeliveryState.BLOCKED_BY_REVIEW}:
+            changes.update(status=RunStatus.RUNNING, delivery_state=DeliveryState.IN_PROGRESS)
+        store.append_event(run_id, "async_review_result", {"verdict": verdict, "findings": findings})
+        result = store.update_run(run_id, **changes)
+        if verdict == "CLEAN" and run.delivery_state in {
+                DeliveryState.PREVIEW_PENDING_REVIEW, DeliveryState.BLOCKED_BY_REVIEW}:
+            advance_run(store, run_id)
+            result = store.get_run(run_id)
+        return result
+
+
+def can_auto_merge_or_deploy(run):
+    if run.delivery_state != DeliveryState.VERIFIED_DELIVERABLE:
+        return False, run.delivery_state.value
+    if run.status != RunStatus.COMPLETED:
+        return False, run.status.value
+    return True, "ok"
+
+
+def plan_recovery(store, run_id, *, probe_fn):
+    _require_run(store, run_id)
+    decisions = []
+    for node in store.list_nodes(run_id):
+        if node.status not in {NodeStatus.RUNNING, NodeStatus.INTEGRATING}:
+            continue
+        try:
+            evidence = probe_fn(node)
+        except Exception:
+            evidence = "unknown"
+        decision = _recovery_decision(node, evidence)
+        with store.transaction():
+            # Probing may take time; do not overwrite a result submitted meanwhile.
+            current = store.get_node(node.node_id)
+            if current.status not in {NodeStatus.RUNNING, NodeStatus.INTEGRATING}:
+                decisions.append(RecoveryDecision(node.node_id, RecoveryAction.NOOP, "already settled"))
+                continue
+            _apply_recovery(store, run_id, current, decision)
+            store.append_event(run_id, "recovery_decision", decision.to_dict(), node.node_id)
+        decisions.append(decision)
+    return decisions
+
+
+def _recovery_decision(node, evidence):
+    if evidence == "completed":
+        return RecoveryDecision(node.node_id, RecoveryAction.CLAIM_EXISTING, "completion confirmed")
+    if node.side_effect_class == SideEffectClass.EXTERNAL_SIDE_EFFECT:
+        if evidence == "not_started":
+            return RecoveryDecision(node.node_id, RecoveryAction.DISPATCH_FRESH, "not started confirmed")
+        return RecoveryDecision(node.node_id, RecoveryAction.PAUSE_FOR_HUMAN, "external result uncertain")
+    rebuild = node.side_effect_class == SideEffectClass.LOCAL_ISOLATED_WRITE
+    return RecoveryDecision(node.node_id, RecoveryAction.REPLAY_CLEAN,
+                            "rebuild isolated copy" if rebuild else "safe idempotent replay", rebuild)
+
+
+def _apply_recovery(store, run_id, node, decision):
+    if decision.action == RecoveryAction.PAUSE_FOR_HUMAN:
+        store.update_node(node.node_id, status=NodeStatus.PAUSED_NEEDS_HUMAN, error=decision.reason)
+        store.update_run(run_id, status=RunStatus.PAUSED,
+                         delivery_state=DeliveryState.PAUSED_NEEDS_HUMAN)
+    elif decision.action == RecoveryAction.CLAIM_EXISTING:
+        receipt = node.receipt or StepReceipt(node_id=node.node_id, summary="recovered completion",
+                                             external_handle=node.external_handle,
+                                             idempotency_key=node.idempotency_key)
+        store.update_node(node.node_id, status=NodeStatus.COMPLETED, receipt=receipt, error="")
+    else:
+        store.update_node(node.node_id, status=NodeStatus.PENDING, receipt=None, error="")

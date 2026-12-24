@@ -49,7 +49,7 @@ def _render_cli_handoff_messages(items):
 def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, native, prompt,
                                 read_only, request_id, stage, task, guest_tool_policy=None, workflow_read_only=False,
                                 read_only_tool_denial=None, lane=concurrency.LANE_PRIORITY, internal_worktree_task=None,
-                                restart_recovery_attempts=None, restart_parent_request_id=None):
+                                restart_recovery_attempts=None, restart_parent_request_id=None, orchestration_mcp_env=None):
     """Start a board follow-up turn on an Antigravity session with `AcpTurnRunner` (or patched legacy `CliTurnRunner`)."""
     checkpoint = cli_restart_resume.prepare_inflight_cli_turn(
         board, session_id, provider='antigravity', request_id=request_id,
@@ -215,6 +215,7 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             return runner_read_only_denial(board, sid, 'antigravity', native_id or native, tool_name, tool_input)
 
         runner = agy_acp.AcpTurnRunner(
+            orchestration_mcp_env=orchestration_mcp_env,
             root_session_id=session_id,
             cwd=cwd,
             prompt=effective_prompt,

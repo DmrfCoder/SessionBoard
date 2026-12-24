@@ -24,7 +24,7 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
                            read_only, request_id, stage, task, guest_tool_policy=None, workflow_read_only=False,
                            read_only_shell=False, read_only_tool_denial=None,
                            read_only_shell_denied_message=None, internal_worktree_task=None,
-                           restart_recovery_attempts=None, restart_parent_request_id=None):
+                           restart_recovery_attempts=None, restart_parent_request_id=None, orchestration_mcp_env=None):
     """Start a board follow-up turn on a Claude session with `claude -p` (Turbo)."""
     turn_id = f'claude-cli-{request_id[:16]}'
     checkpoint = cli_restart_resume.prepare_inflight_cli_turn(
@@ -125,6 +125,7 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         workflow_read_only=workflow_read_only,
         read_only_shell=read_only_shell,
         deny_subagents=is_team_worker_session(session_id),
+        orchestration_mcp_env=orchestration_mcp_env,
     )
     if stage == 'restating':
         bind_board_turn(session_id, turn_id)

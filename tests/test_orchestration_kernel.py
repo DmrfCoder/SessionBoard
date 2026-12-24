@@ -1,0 +1,310 @@
+"""Focused kernel invariants; all persistence is isolated in temporary directories."""
+import ast
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+
+from tatai.core.orchestration.contracts import *
+from tatai.core.orchestration.store import OrchestrationStore
+from tatai.core.orchestration.state_machine import (
+    advance_run, apply_control_intent, can_auto_merge_or_deploy,
+    on_async_review_result, plan_recovery, select_ready_nodes)
+
+
+class KernelTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, 'state.db')
+        self.store = OrchestrationStore(self.path)
+        self.store.create_run(RunRecord('run', 'root', coordinator_role='lead'))
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def intent(self, kind, payload=None, **kwargs):
+        return apply_control_intent(self.store, 'run', ControlIntent(kind, payload or {}, **kwargs))
+
+    def dispatch(self, *nodes):
+        return self.intent(ControlIntentKind.DISPATCH, {'nodes': [n.to_dict() for n in nodes]})
+
+    def finish(self, node_id, **receipt):
+        return self.intent(ControlIntentKind.SUBMIT_RESULT,
+                           {'receipt': StepReceipt(node_id=node_id, **receipt).to_dict()})
+
+    def test_round_trip_contracts(self):
+        records = [RunRecord('a', 'b'), TaskNode('n', receipt=StepReceipt()),
+                   StepReceipt(), OrchestrationEvent('a', 'e'),
+                   ControlIntent(ControlIntentKind.DISPATCH),
+                   RecoveryDecision('n', RecoveryAction.REPLAY_CLEAN),
+                   AdvanceOutcome('a', ready_nodes=[TaskNode('n')])]
+        for record in records:
+            with self.subTest(cls=type(record).__name__):
+                self.assertEqual(type(record).from_dict(json.loads(json.dumps(record.to_dict()))), record)
+        with self.assertRaises(ValueError):
+            TaskNode.from_dict({'node_id': 'n', 'status': 'invalid'})
+
+    def test_dag_ready_order_and_reopen(self):
+        self.dispatch(TaskNode('first'), TaskNode('second', deps=['first']))
+        self.assertEqual([n.node_id for n in select_ready_nodes(self.store, 'run')], ['first'])
+        self.finish('first')
+        self.assertEqual([n.node_id for n in advance_run(self.store, 'run').ready_nodes], ['second'])
+        self.finish('second')
+        advance_run(self.store, 'run')
+        self.assertEqual(can_auto_merge_or_deploy(self.store.get_run('run')), (True, 'ok'))
+        self.store.close()
+        self.store = OrchestrationStore(self.path)
+        self.assertEqual(len(self.store.list_nodes('run')), 2)
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+        self.assertEqual(self.store._db.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
+        events = self.store.list_events('run')
+        self.assertEqual(self.store.list_events('run', events[-1].seq), [])
+
+    def test_invalid_dags_atomic(self):
+        invalid = [[TaskNode('a', deps=['missing'])], [TaskNode('a', deps=['a'])],
+                   [TaskNode('a', deps=['b']), TaskNode('b', deps=['a'])],
+                   [TaskNode('a'), TaskNode('a')]]
+        for nodes in invalid:
+            with self.subTest(nodes=nodes), self.assertRaises(ValueError):
+                self.dispatch(*nodes)
+            self.assertEqual(self.store.list_nodes('run'), [])
+            self.assertEqual(self.store.list_events('run'), [])
+        with self.assertRaises(ValueError):
+            self.dispatch(TaskNode('x', side_effect_class=SideEffectClass.EXTERNAL_SIDE_EFFECT))
+
+    def test_all_intents_and_exactly_once(self):
+        self.intent(ControlIntentKind.PUBLISH_SPEC, {'spec': {'invariants': ['safe']}})
+        self.assertEqual(self.store.get_run('run').spec, {'invariants': ['safe']})
+        intent = ControlIntent(ControlIntentKind.DISPATCH, {'nodes': [TaskNode('a').to_dict()]})
+        self.store.record_control_intent('run', intent)
+        self.assertEqual(len(self.store.list_pending_intents('run')), 1)
+        apply_control_intent(self.store, 'run', intent)
+        self.assertFalse(apply_control_intent(self.store, 'run', intent).applied)
+        self.assertEqual(self.store.list_pending_intents('run'), [])
+        self.intent(ControlIntentKind.CANCEL_OR_REPLAN, {'node_ids': ['a'],
+                    'nodes': [TaskNode('replacement').to_dict()]})
+        self.assertEqual(self.store.get_node('a').status, NodeStatus.CANCELED)
+        self.finish('replacement', summary='done')
+        self.intent(ControlIntentKind.WAIT_OR_CONFIRM, {'reason': 'check'})
+        self.assertEqual(self.store.get_run('run').status, RunStatus.AWAITING_HUMAN)
+        self.assertFalse(can_auto_merge_or_deploy(self.store.get_run('run'))[0])
+        self.assertEqual(select_ready_nodes(self.store, 'run'), [])
+        with self.assertRaises(ValueError):
+            self.dispatch(TaskNode('unsafe-resume'))
+
+    def test_cross_run_results_and_atomic_cancel(self):
+        self.dispatch(TaskNode('a'))
+        self.store.create_run(RunRecord('other', 'root'))
+        self.store.add_nodes('other', [TaskNode('foreign')])
+        with self.assertRaises(ValueError):
+            self.finish('foreign')
+        with self.assertRaises(ValueError):
+            self.intent(ControlIntentKind.CANCEL_OR_REPLAN, {'node_ids': ['a', 'foreign']})
+        self.assertEqual(self.store.get_node('a').status, NodeStatus.PENDING)
+        self.finish('a')
+        with self.assertRaises(ValueError):
+            self.finish('a', status=NodeStatus.FAILED)
+
+    def test_tokens_expiry_revocation_scope(self):
+        self.dispatch(TaskNode('a', role_id='worker'))
+        token = self.store.issue_step_token('run', role_id='lead', is_coordinator=True)
+        self.assertTrue(self.store.validate_step_token(token, run_id='run')['is_coordinator'])
+        self.assertIsNone(self.store.validate_step_token(token, run_id='wrong'))
+        self.store.revoke_step_token(token)
+        self.assertIsNone(self.store.validate_step_token(token))
+        token = self.store.issue_step_token('run', node_id='a', role_id='worker', ttl_seconds=-1)
+        self.assertIsNone(self.store.validate_step_token(token))
+        token = self.store.issue_step_token('run', node_id='a', role_id='worker')
+        self.assertIsNotNone(self.store.validate_step_token(token, node_id='a', role_id='worker'))
+        for kwargs in [{'role_id': 'wrong', 'is_coordinator': True},
+                       {'node_id': 'a', 'role_id': 'wrong'}, {'role_id': 'worker'},
+                       {'role_id': 'lead', 'is_coordinator': True, 'root_session_id': 'wrong'}]:
+            with self.assertRaises(ValueError):
+                self.store.issue_step_token('run', **kwargs)
+
+    def test_safe_recovery_levels(self):
+        for index, side in enumerate([SideEffectClass.READ_ONLY_IDEMPOTENT,
+                                      SideEffectClass.LOCAL_ISOLATED_WRITE]):
+            for evidence, action in [('completed', RecoveryAction.CLAIM_EXISTING),
+                                     ('unknown', RecoveryAction.REPLAY_CLEAN)]:
+                node_id = str(index) + evidence
+                self.dispatch(TaskNode(node_id, side_effect_class=side))
+                self.store.update_node(node_id, status=NodeStatus.RUNNING)
+                decision = plan_recovery(self.store, 'run', probe_fn=lambda _: evidence)[0]
+                self.assertEqual(decision.action, action)
+                self.assertEqual(decision.rebuild_worktree,
+                                 evidence != 'completed' and side == SideEffectClass.LOCAL_ISOLATED_WRITE)
+                if action == RecoveryAction.REPLAY_CLEAN:
+                    self.finish(node_id)
+
+    def test_external_recovery_never_blindly_replays(self):
+        cases = [('completed', RecoveryAction.CLAIM_EXISTING),
+                 ('not_started', RecoveryAction.DISPATCH_FRESH),
+                 ('unknown', RecoveryAction.PAUSE_FOR_HUMAN),
+                 ('in_progress', RecoveryAction.PAUSE_FOR_HUMAN),
+                 ('exception', RecoveryAction.PAUSE_FOR_HUMAN)]
+        for index, (evidence, action) in enumerate(cases):
+            run_id, node_id = 'external' + str(index), 'operation' + str(index)
+            self.store.create_run(RunRecord(run_id, 'root'))
+            self.store.add_nodes(run_id, [TaskNode(node_id, side_effect_class=SideEffectClass.EXTERNAL_SIDE_EFFECT,
+                                 idempotency_key='key', external_handle='remote-task')])
+            self.store.update_node(node_id, status=NodeStatus.INTEGRATING)
+            def probe(node):
+                self.assertEqual(node.external_handle, 'remote-task')
+                if evidence == 'exception':
+                    raise RuntimeError('unavailable')
+                return evidence
+            decision = plan_recovery(self.store, run_id, probe_fn=probe)[0]
+            self.assertEqual(decision.action, action)
+            self.assertNotEqual(decision.action, RecoveryAction.REPLAY_CLEAN)
+            if action == RecoveryAction.PAUSE_FOR_HUMAN:
+                self.assertEqual(self.store.get_node(node_id).status, NodeStatus.PAUSED_NEEDS_HUMAN)
+                self.assertEqual(self.store.get_run(run_id).delivery_state, DeliveryState.PAUSED_NEEDS_HUMAN)
+                self.assertFalse(can_auto_merge_or_deploy(self.store.get_run(run_id))[0])
+
+    def test_review_gates(self):
+        self.dispatch(TaskNode('a'))
+        self.finish('a')
+        advance_run(self.store, 'run', review_tier=ReviewPolicyTier.ASYNC_GATED_MERGE)
+        run = self.store.get_run('run')
+        self.assertEqual(run.delivery_state, DeliveryState.PREVIEW_PENDING_REVIEW)
+        self.assertFalse(can_auto_merge_or_deploy(run)[0])
+        advance_run(self.store, 'run')
+        self.assertFalse(can_auto_merge_or_deploy(self.store.get_run('run'))[0])
+        run = on_async_review_result(self.store, 'run', verdict='CLEAN', findings=[])
+        self.assertTrue(can_auto_merge_or_deploy(run)[0])
+        run = on_async_review_result(self.store, 'run', verdict='ALERT', findings=[{'severity': 'P0'}])
+        self.assertEqual(run.delivery_state, DeliveryState.BLOCKED_BY_REVIEW)
+        advance_run(self.store, 'run')
+        self.assertFalse(can_auto_merge_or_deploy(self.store.get_run('run'))[0])
+
+    def test_sync_requires_clean_review(self):
+        self.dispatch(TaskNode('a'))
+        advance_run(self.store, 'run', review_tier=ReviewPolicyTier.SYNC_BLOCKING)
+        self.finish('a')
+        advance_run(self.store, 'run', review_tier=ReviewPolicyTier.SYNC_BLOCKING)
+        self.assertEqual(self.store.get_run('run').delivery_state, DeliveryState.IN_PROGRESS)
+        self.assertFalse(can_auto_merge_or_deploy(self.store.get_run('run'))[0])
+        self.dispatch(TaskNode('review', task_kind=TaskKind.REVIEW))
+        self.finish('review', verdict='CLEAN')
+        advance_run(self.store, 'run')
+        self.assertTrue(can_auto_merge_or_deploy(self.store.get_run('run'))[0])
+
+    def test_transaction_rollback_and_concurrent_events(self):
+        with self.assertRaises(RuntimeError):
+            with self.store.transaction():
+                self.store.update_run('run', spec={'bad': True})
+                self.store.append_event('run', 'bad')
+                raise RuntimeError()
+        self.assertEqual(self.store.get_run('run').spec, {})
+        threads = [threading.Thread(target=self.store.append_event, args=('run', 'tick')) for _ in range(12)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(len(self.store.list_events('run')), 12)
+        self.assertEqual(len({e.seq for e in self.store.list_events('run')}), 12)
+
+    def test_recovery_does_not_overwrite_concurrent_completion(self):
+        self.dispatch(TaskNode('a'))
+        self.store.update_node('a', status=NodeStatus.RUNNING)
+        def probe(node):
+            self.finish(node.node_id)
+            return 'unknown'
+        decisions = plan_recovery(self.store, 'run', probe_fn=probe)
+        self.assertEqual(decisions[0].action, RecoveryAction.NOOP)
+        self.assertEqual(self.store.get_node('a').status, NodeStatus.COMPLETED)
+
+    def test_new_work_invalidates_async_review(self):
+        self.dispatch(TaskNode('a'))
+        self.finish('a')
+        advance_run(self.store, 'run', review_tier=ReviewPolicyTier.ASYNC_GATED_MERGE)
+        on_async_review_result(self.store, 'run', verdict='CLEAN', findings=[])
+        self.dispatch(TaskNode('b'))
+        self.finish('b')
+        advance_run(self.store, 'run')
+        self.assertEqual(self.store.get_run('run').delivery_state, DeliveryState.PREVIEW_PENDING_REVIEW)
+        self.assertFalse(can_auto_merge_or_deploy(self.store.get_run('run'))[0])
+
+    def test_revise_repair_clean_and_review_order(self):
+        self.dispatch(TaskNode('code-old', task_kind=TaskKind.CODE))
+        self.finish('code-old')
+        self.dispatch(TaskNode('review-old', task_kind=TaskKind.REVIEW))
+        self.finish('review-old', verdict='REVISE')
+        advance_run(self.store, 'run', review_tier=ReviewPolicyTier.SYNC_BLOCKING)
+        self.assertFalse(can_auto_merge_or_deploy(self.store.get_run('run'))[0])
+        self.dispatch(TaskNode('repair', task_kind=TaskKind.CODE))
+        self.finish('repair')
+        advance_run(self.store, 'run')
+        self.assertFalse(can_auto_merge_or_deploy(self.store.get_run('run'))[0])
+        self.dispatch(TaskNode('review-new', task_kind=TaskKind.REVIEW))
+        self.finish('review-new', verdict='CLEAN')
+        advance_run(self.store, 'run')
+        self.assertTrue(can_auto_merge_or_deploy(self.store.get_run('run'))[0])
+        self.dispatch(TaskNode('review-alert', task_kind=TaskKind.REVIEW))
+        self.finish('review-alert', verdict='ALERT')
+        advance_run(self.store, 'run')
+        self.assertFalse(can_auto_merge_or_deploy(self.store.get_run('run'))[0])
+        self.dispatch(TaskNode('review-final', task_kind=TaskKind.REVIEW))
+        self.finish('review-final', verdict='CLEAN')
+        advance_run(self.store, 'run')
+        self.assertTrue(can_auto_merge_or_deploy(self.store.get_run('run'))[0])
+
+    def test_failed_retry_and_canceled_history_do_not_deadlock(self):
+        self.dispatch(TaskNode('failed', task_kind=TaskKind.CODE))
+        self.finish('failed', status=NodeStatus.FAILED)
+        advance_run(self.store, 'run')
+        self.assertEqual(self.store.get_run('run').status, RunStatus.FAILED)
+        self.dispatch(TaskNode('retry', task_kind=TaskKind.CODE))
+        self.finish('retry')
+        self.dispatch(TaskNode('obsolete'))
+        self.intent(ControlIntentKind.CANCEL_OR_REPLAN, {'node_ids': ['obsolete'],
+                    'nodes': [TaskNode('replacement').to_dict()]})
+        self.finish('replacement')
+        advance_run(self.store, 'run')
+        self.assertTrue(can_auto_merge_or_deploy(self.store.get_run('run'))[0])
+
+    def test_unrelated_success_cannot_erase_failure(self):
+        self.dispatch(TaskNode('failed', task_kind=TaskKind.CODE, scope=['critical']))
+        self.finish('failed', status=NodeStatus.FAILED)
+        self.dispatch(TaskNode('other', task_kind=TaskKind.CODE, scope=['unrelated']))
+        self.finish('other')
+        advance_run(self.store, 'run')
+        self.assertFalse(can_auto_merge_or_deploy(self.store.get_run('run'))[0])
+
+    def test_clean_unlocks_review_block_but_not_unfinished_or_human_work(self):
+        self.dispatch(TaskNode('a'))
+        self.finish('a')
+        on_async_review_result(self.store, 'run', verdict='ALERT', findings=[{'severity': 'P1'}])
+        run = on_async_review_result(self.store, 'run', verdict='CLEAN', findings=[])
+        self.assertTrue(can_auto_merge_or_deploy(run)[0])
+        self.dispatch(TaskNode('unfinished'))
+        on_async_review_result(self.store, 'run', verdict='ALERT', findings=[])
+        run = on_async_review_result(self.store, 'run', verdict='CLEAN', findings=[])
+        self.assertEqual(run.status, RunStatus.RUNNING)
+        self.assertFalse(can_auto_merge_or_deploy(run)[0])
+        self.store.update_node('unfinished', status=NodeStatus.PAUSED_NEEDS_HUMAN)
+        advance_run(self.store, 'run')
+        run = on_async_review_result(self.store, 'run', verdict='CLEAN', findings=[])
+        self.assertEqual(run.delivery_state, DeliveryState.PAUSED_NEEDS_HUMAN)
+
+    def test_core_architecture_limits(self):
+        base = Path(__file__).resolve().parents[1] / 'tatai/core/orchestration'
+        for name in ['contracts.py', 'store.py', 'state_machine.py']:
+            source = (base / name).read_text()
+            self.assertLessEqual(len(source.splitlines()), 550)
+            tree = ast.parse(source)
+            for item in ast.walk(tree):
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    self.assertLessEqual(item.end_lineno - item.lineno + 1, 100)
+                if isinstance(item, ast.Import):
+                    self.assertNotIn('re', [alias.name for alias in item.names])
+                if isinstance(item, ast.ImportFrom):
+                    self.assertNotEqual(item.module, 're')
+
+
+if __name__ == '__main__':
+    unittest.main()

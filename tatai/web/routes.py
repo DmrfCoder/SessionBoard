@@ -3144,6 +3144,16 @@ def get_session_settlement(self, path, match):
     self.send_json(200, {'ok': True, 'settlement': snapshot})
 
 
+def get_team_control_tools(self, path, match):
+    from tatai.web.handlers.teams import get_control_tools
+    get_control_tools(self, path, match)
+
+
+def post_team_control_invoke(self, path, match):
+    from tatai.web.handlers.teams import invoke_control_tool
+    invoke_control_tool(self, path, match)
+
+
 GET_ROUTES = [
     *CAPABILITY_GET_ROUTES,
     *EXTENSION_PANEL_GET_ROUTES,
@@ -3165,6 +3175,7 @@ GET_ROUTES = [
     (lambda path: path in VENDOR_SCRIPTS, get_vendor_script),
     (lambda path: path == '/health', get_health),
     (lambda path: path == '/internal/service/activity', get_service_activity),
+    (lambda path: path == '/internal/team/control/tools', get_team_control_tools),
     (lambda path: path == '/internal/workflow/session-status', workflow.session_status),
     (lambda path: path == '/api/summary', get_summary),
     (lambda path: path == '/api/hosts', get_hosts),
@@ -3239,6 +3250,7 @@ POST_ROUTES = [
     (lambda path: WORKTREE_POST_PATH_RE.fullmatch(path), worktree.post_session_worktree),
     (lambda path: path == '/api/hook', post_hook),
     (lambda path: path == '/internal/board-hooks', post_board_hooks),
+    (lambda path: path == '/internal/team/control/invoke', post_team_control_invoke),
     (lambda path: path == '/internal/workflow/trigger', workflow.trigger),
     (lambda path: path == '/internal/trae-hooks', post_trae_hooks),
     (lambda path: path == '/internal/claude-hooks', post_claude_hooks),

@@ -30,6 +30,7 @@ from pathlib import Path
 import queue
 import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -223,11 +224,13 @@ class AcpTurnRunner:
         read_only_tool_denial=None,
         lane=concurrency.LANE_PRIORITY,
         slot_wait_timeout=None,
+        orchestration_mcp_env=None,
     ):
         if tier not in TIER_MODES:
             raise ValueError('不支持的权限档位')
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError('prompt')
+        self.orchestration_mcp_env = dict(orchestration_mcp_env or {})
         self.read_only = bool(read_only)
         self.read_only_tool_denial = read_only_tool_denial
         self.clean_prompt = clean_prompt
@@ -698,6 +701,12 @@ class AcpTurnRunner:
         caps = self.agent_capabilities
         session_caps = caps.get('sessionCapabilities') or caps.get('session_capabilities') or {}
         base = {'cwd': self.real_cwd, 'mcpServers': []}
+        if self.orchestration_mcp_env:
+            script = str(Path(__file__).resolve().parents[3] / 'scripts/tower_orchestration_mcp.py')
+            base['mcpServers'] = [{'name': 'tower_orchestration', 'command': sys.executable,
+                                  'args': ['-B', script], 'env': [
+                                      {'name': str(k), 'value': str(v)}
+                                      for k, v in self.orchestration_mcp_env.items()]}]
         extra = [os.path.realpath(d) for d in self.extra_dirs if os.path.isabs(d)]
         if extra and 'additionalDirectories' in session_caps:
             base['additionalDirectories'] = extra  # parameter name per ACP; unverified on agy
@@ -705,14 +714,22 @@ class AcpTurnRunner:
             self.notes.append('agy acp 未声明 additionalDirectories，附加目录未传入')
 
         def call_with_dirs(method, params):
-            try:
-                return self._call(method, params)
-            except AcpError as exc:
-                if exc.code == INVALID_PARAMS and 'additionalDirectories' in params:
-                    self.notes.append('agy acp 拒绝 additionalDirectories，已去掉后重试')
-                    params = {k: v for k, v in params.items() if k != 'additionalDirectories'}
+            params = dict(params)
+            while True:
+                try:
                     return self._call(method, params)
-                raise
+                except AcpError as exc:
+                    if exc.code != INVALID_PARAMS:
+                        raise
+                    if 'additionalDirectories' in params:
+                        self.notes.append('agy acp 拒绝 additionalDirectories，已去掉后重试')
+                        params.pop('additionalDirectories')
+                    elif params.get('mcpServers'):
+                        self.notes.append('agy acp 拒绝按次 MCP 配置，已降级为空工具配置')
+                        params['mcpServers'] = []
+                        base['mcpServers'] = []
+                    else:
+                        raise
 
         if self.target_native_id:
             errors = []

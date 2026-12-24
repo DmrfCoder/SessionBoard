@@ -1981,8 +1981,9 @@ def _has_pending_cli_restart_resume(board, sid):
         return False
 
 
-def _classify_auto_merge_turn(board, sid, *, inputs=None):
-    """Return the current turn phase and its integration blocker."""
+def _classify_auto_merge_turn(board, sid, *, inputs=None, check_delivery=True):
+    """Return the turn phase; only automatic callers enforce delivery review."""
+    from tatai.core.orchestration.runtime_bridge import check_auto_merge_delivery_gate
     if _has_pending_cli_restart_resume(board, sid):
         return 'running', None
     task, followup, queued, dispatching = inputs if inputs is not None else _auto_merge_turn_inputs(board, sid)
@@ -2053,6 +2054,10 @@ def _classify_auto_merge_turn(board, sid, *, inputs=None):
             or (task.get('provider') == 'antigravity' and (
                 antigravity_waits(board).pending(sid, 'question') or antigravity_waits(board).pending(sid, 'permission')))):
         return 'waiting_input', None
+    if check_delivery:
+        allowed, reason = check_auto_merge_delivery_gate(sid)
+        if not allowed:
+            return 'waiting_input', None
     return 'completed', None
 
 
@@ -2396,7 +2401,14 @@ def _armed_deploy_handoffs(board):
 
 
 def _queue_deploy_handoff(board, store, record, branch=None, commit=None, *, request_at=None,
-                          integration_job_id=None):
+                          integration_job_id=None, manual=False):
+    from tatai.core.orchestration.runtime_bridge import check_auto_merge_delivery_gate
+    if not manual:
+        allowed, reason = check_auto_merge_delivery_gate(_record_sid(record))
+        if not allowed:
+            store.update_worktree_meta(record['session_id'], {
+                'orchestration_delivery_blocker': reason})
+            return None
     current = store.get_worktree(record['session_id'])
     if not current:
         return None
@@ -2420,7 +2432,8 @@ def _queue_deploy_handoff(board, store, record, branch=None, commit=None, *, req
         return None
     info = _deploy_info(current, branch, commit)
     integrator = worktree_integrator.ensure_repo_integrator(store, current['repo_root'], host=current['host'])
-    info.update(request_at=request_at, request=deferred, integrator_session_id=integrator['session_id'])
+    info.update(request_at=request_at, request=deferred, integrator_session_id=integrator['session_id'],
+                manual_delivery_override=manual)
     if integration_job_id:
         info['integration_job_id'] = integration_job_id
     if handoff.get('deployed_commit'):
@@ -3457,7 +3470,7 @@ def _observe_integration_turn(board, store, row, default_enabled, sidecar_jobs):
         task, followup, _, _ = inputs
         if is_post_deploy_report_followup(followup):
             return False
-        state, blocker = _classify_auto_merge_turn(board, sid, inputs=inputs)
+        state, blocker = _classify_auto_merge_turn(board, sid, inputs=inputs, check_delivery=False)
         if (state == 'running' and task.get('provider') in {'claude', 'antigravity'}
                 and not task.get('is_team_worker') and not teams.is_team_session(sid)
                 and followup.get('status') not in _FOLLOWUP_RUNNING | {'needs_approval'}):
@@ -3509,7 +3522,9 @@ def _observe_integration_turn(board, store, row, default_enabled, sidecar_jobs):
             _sync_integration_job(store, row, job, armed=job['state'] in {'queued', 'pending'})
             return True
         if not enabled:
-            if armed and state == 'completed' and not _native_codex_questions_pending(board, sid):
+            from tatai.core.orchestration.runtime_bridge import check_auto_merge_delivery_gate
+            if (armed and state == 'completed' and check_auto_merge_delivery_gate(sid)[0]
+                    and not _native_codex_questions_pending(board, sid)):
                 decision = _read_agent_delivery_decision(board, sid, row)
                 if decision['action'] == 'deploy':
                     _record_agent_deploy_handoff(board, sid, store, row, {}, parsed=decision['deploy_parsed'])
@@ -3533,6 +3548,16 @@ def _observe_integration_turn(board, store, row, default_enabled, sidecar_jobs):
             return True
         if state != 'completed':
             return False
+        from tatai.core.orchestration.runtime_bridge import check_auto_merge_delivery_gate
+        allowed, reason = check_auto_merge_delivery_gate(sid)
+        if not allowed:
+            if meta.get('orchestration_delivery_blocker') != reason:
+                store.update_worktree_meta(record_id, {'orchestration_delivery_blocker': reason})
+                return True
+            return False
+        if meta.get('orchestration_delivery_blocker'):
+            row = store.update_worktree_meta(record_id, {'orchestration_delivery_blocker': None}) or row
+            meta = row['meta']
         if job and job['state'] == 'conflict_returning':
             _record_agent_deploy_handoff(board, sid, store, row, {})
             return bool(_transition_integration_job(
@@ -3651,6 +3676,12 @@ def _claim_integration_merges(board, store, main, deploy_records, occupied, jobs
         if not row:
             continue
         sid = _record_sid(row)
+        from tatai.core.orchestration.runtime_bridge import check_auto_merge_delivery_gate
+        allowed, reason = check_auto_merge_delivery_gate(sid)
+        if not allowed:
+            changed |= bool(_transition_integration_job(store, row, job, 'pending',
+                blocker='orchestration_delivery_gate', message=reason, armed=True))
+            continue
         if row['status'] not in worktree.AUTO_MERGE_STATUSES:
             changed |= bool(_transition_integration_job(
                 store, row, job, 'skipped', message='隔离目录已不可用，本轮合回已跳过', armed=False,
@@ -3789,7 +3820,15 @@ def _dispatch_worktree_auto_merges(board):
             _save_post_deploy_commit(board, store, job, _commit_receipt(
                 job['branch'], 'blocked', '无法启动部署后自动提交', blocker='git_error',
             ))
-    worktree_integrator.dispatch_deployments(board, records, occupied | set(main))
+    from tatai.core.orchestration.runtime_bridge import check_auto_merge_delivery_gate
+    delivery_records = []
+    for row in records:
+        allowed, reason = check_auto_merge_delivery_gate(_record_sid(row))
+        if allowed or (row['meta'].get('deploy_handoff') or {}).get('manual_delivery_override'):
+            delivery_records.append(row)
+        else:
+            store.update_worktree_meta(row['session_id'], {'orchestration_delivery_blocker': reason})
+    worktree_integrator.dispatch_deployments(board, delivery_records, occupied | set(main))
     for sid, row, job, lease in jobs:
         record_id = row['session_id']
         worker = threading.Thread(target=_run_auto_merge, args=(board, sid, row, store, job, lease),
@@ -4679,7 +4718,7 @@ def post_session_worktree(handler, path, match):
                 ):
                     return False
                 inputs = _auto_merge_turn_inputs(board, source_sid)
-            phase, blocker = _classify_auto_merge_turn(board, source_sid, inputs=inputs)
+            phase, blocker = _classify_auto_merge_turn(board, source_sid, inputs=inputs, check_delivery=False)
             if phase == 'running' or (deploy and inputs[0] and phase != 'completed'
                                       and not (force and blocker in _GATE_BLOCKERS)):
                 return False
@@ -4692,7 +4731,7 @@ def post_session_worktree(handler, path, match):
             with _auto_merge_metadata_lock(board):
                 record = store.get_worktree(record_id) or record
                 job = store.get_latest_integration_job(record_id)
-                _, blocker = _classify_auto_merge_turn(board, source_sid)
+                _, blocker = _classify_auto_merge_turn(board, source_sid, check_delivery=False)
                 if job and job['turn_key'] == _integration_turn_key(record) and job['state'] == 'blocked':
                     blocker = job['blocker'] if job['blocker'] in _GATE_BLOCKERS else blocker
                 if blocker in _GATE_BLOCKERS and not force:
@@ -4770,7 +4809,7 @@ def post_session_worktree(handler, path, match):
                 result = worktree.remove_worktree(record, **args, store=store)
             if operation == 'merge' and result['ok'] and (deploy or 'deploy_after_merge' not in payload):
                 queued = _queue_deploy_handoff(
-                    board, store, record, result.get('target_branch'), result.get('merged_commit'),
+                    board, store, record, result.get('target_branch'), result.get('merged_commit'), manual=True,
                     request_at=intent['at'] if intent else None,
                     integration_job_id=job['job_id'] if job and job['state'] in {'merged', 'skipped'} else None,
                 )

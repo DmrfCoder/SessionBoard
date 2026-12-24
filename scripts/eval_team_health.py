@@ -410,6 +410,7 @@ def load_session_turns(conn: sqlite3.Connection, preset: str = 'tiered-dev') -> 
                 'user_seq': int(seq),
                 'user_created_at': ts,
                 'user_text': entry['text'],
+                'user_meta': meta,
                 'entries': [],
                 'next_user_text': None,
             })
@@ -746,6 +747,124 @@ def _compute_turn_speed_stats(turn: dict[str, Any], info: dict[str, Any]) -> dic
         'auto_chained_steps': auto_chained_steps,
         'review_test_ms': review_test_ms,
     }
+
+
+
+REWORK_TRIGGERS = frozenset({'async_review_fix', 'gate_rework'})
+ROLLOUT_RELATIVE_TOLERANCE = 0.05
+ROLLOUT_DEFECT_ABSOLUTE_TOLERANCE = 0.01
+
+
+def _is_rework_turn(turn):
+    """Use explicit provenance only; never guess rework from reply prose."""
+    metadata = [turn.get('user_meta', {})]
+    metadata.extend(e.get('meta', {}) for e in turn['entries']
+                    if e['entry_kind'] in ('handoff', 'system'))
+    return any(any(isinstance(meta.get(key), str) and meta[key] in REWORK_TRIGGERS
+                   for key in ('trigger', 'kind', 'source', 'auto_chained_from'))
+               or any(meta.get(key) is True for key in REWORK_TRIGGERS)
+               for meta in metadata)
+
+
+def _hot_rule_overhead(turn):
+    total = 0.0
+    for entry in turn['entries']:
+        meta = entry['meta']
+        lifecycle = meta.get('lifecycle_context') or {}
+        if not isinstance(lifecycle, dict):
+            lifecycle = {}
+        data = dict(meta, **lifecycle)
+        # Count only explicitly observed hot, non-first, non-compacted steps.
+        hot = data.get('is_hot_session') is True or data.get('is_cold_session') is False
+        first = data.get('is_first_step') is True or data.get('step_index') == 0
+        compacted = (data.get('context_compacted') or data.get('session_rotated')
+                     or _nonneg_num(data.get('compaction_count')) >
+                     _nonneg_num(data.get('last_injected_compaction_count')))
+        if hot and not first and not compacted:
+            chars = data.get('static_rules_chars', data.get('static_rule_head_chars'))
+            total += (_nonneg_num(chars) if chars is not None
+                      else len(str(data.get('static_rules') or '')))
+    return total
+
+
+def compute_reconstruction_metrics(turns, selected):
+    """Attribute contiguous explicit fix turns to one business turn, once.
+
+    Sum active wall durations (excluding human waits and idle time between turns).
+    A root selected by the window retains its following fixes even across the
+    window boundary. Unobserved hot-rule telemetry is not inferred from prose.
+    """
+    groups = {}
+    for turn in sorted(turns, key=lambda t: (t['root_session_id'], t['user_seq'])):
+        groups.setdefault(turn['root_session_id'], []).append(turn)
+    chains = []
+    for session in groups.values():
+        for turn in session:
+            if _is_rework_turn(turn) and chains and chains[-1][0]['root_session_id'] == turn['root_session_id']:
+                chains[-1].append(turn)
+            else:
+                chains.append([turn])
+    keys = {(t['root_session_id'], t['user_seq']) for t in selected}
+    cards = []
+    for chain in chains:
+        root = chain[0]
+        if (root['root_session_id'], root['user_seq']) not in keys:
+            continue
+        infos = [_analyze_turn(t) for t in chain]
+        closed = infos[-1]['is_closed_delivery']
+        terminal = [e['meta'] for e in chain[-1]['entries'] if e['entry_kind'] == 'role_reply']
+        if terminal:
+            delivery = terminal[-1].get('delivery_state')
+            status = terminal[-1].get('status')
+            if delivery is not None:
+                closed = delivery == 'verified_deliverable'
+            elif status in ('failed', 'blocked', 'waiting'):
+                closed = False
+        followup = chain[-1].get('next_user_text')
+        cards.append({'root_session_id': root['root_session_id'], 'user_seq': root['user_seq'],
+                      'end_to_end_with_rework_ms': sum(i['wall_min'] * 60000 for i in infos),
+                      'async_review_rework_count': int(len(chain) > 1 or _is_rework_turn(root)),
+                      'rework_turn_count': len(chain) - 1,
+                      'closed_delivery': closed,
+                      'defect_escaped': bool(closed and followup is not None and has_defect_signal(followup)),
+                      'hot_step_rule_overhead_chars': sum(_hot_rule_overhead(t) for t in chain)})
+    durations = [c['end_to_end_with_rework_ms'] for c in cards]
+    fixes = sum(c['async_review_rework_count'] for c in cards)
+    return {'turns': cards, 'business_turn_count': len(cards),
+            'end_to_end_with_rework_ms': sum(durations),
+            'end_to_end_with_rework_ms_median': statistics.median(durations) if durations else None,
+            'end_to_end_with_rework_ms_p90': _percentile(durations, 90),
+            'async_review_rework_count': fixes,
+            'async_review_rework_rate': _safe_div(fixes, len(cards)),
+            'defect_escape_rate': _safe_div(sum(c['defect_escaped'] for c in cards),
+                                          sum(c['closed_delivery'] for c in cards)),
+            'hot_step_rule_overhead_chars': sum(c['hot_step_rule_overhead_chars'] for c in cards)}
+
+
+def evaluate_rollout_gate(baseline_summary, candidate_summary):
+    """Fail closed on missing comparisons; allow <=5% cost/time and <=1pp defects.
+
+    Accept either flat summaries or evaluate_window/build_report results.
+    """
+    def values(summary):
+        summary = summary.get('current', summary)
+        metrics = summary.get('reconstruction_health', summary)
+        scarce = summary.get('three_pool_quota', {}).get('pools', {}).get('gemini_scarce', {})
+        return {key: metrics.get(key) for key in ('end_to_end_with_rework_ms', 'defect_escape_rate')} | {
+            'gemini_scarce': summary.get('gemini_scarce', scarce.get('uncached_tokens'))}
+    base, candidate = values(baseline_summary), values(candidate_summary)
+    regressions = []
+    for key, before in base.items():
+        after = candidate[key]
+        if any(isinstance(v, bool) or not isinstance(v, (int, float))
+               or not math.isfinite(v) or v < 0 for v in (before, after)):
+            regressions.append({'metric': key, 'reason': 'missing_or_invalid_metric'})
+            continue
+        limit = (before + ROLLOUT_DEFECT_ABSOLUTE_TOLERANCE if key == 'defect_escape_rate'
+                 else before * (1 + ROLLOUT_RELATIVE_TOLERANCE))
+        if after > limit + 1e-9:
+            regressions.append({'metric': key, 'baseline': before, 'candidate': after, 'limit': limit})
+    return {'ok': not regressions, 'regressions': regressions}
 
 
 def evaluate_window(
@@ -1438,6 +1557,7 @@ def evaluate_window(
         'three_pool_quota': three_pool_quota,
         'choreography_health': choreography_health,
         'speed_health': speed_health,
+        'reconstruction_health': compute_reconstruction_metrics(turns, selected),
     }
 
 
@@ -2055,6 +2175,12 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"自动串联省去唤醒 {cur_sh.get('auto_chained_steps', 0)} 次"
         )
 
+    reconstruction = report['current'].get('reconstruction_health')
+    if reconstruction:
+        lines.extend(['', '## 重构对照指标', '', '| 指标 | 当前 |', '|---|---:|'])
+        for key, value in reconstruction.items():
+            if key != 'turns':
+                lines.append(f'| {key} | {value if value is not None else "-"} |')
     return '\n'.join(lines) + '\n'
 
 

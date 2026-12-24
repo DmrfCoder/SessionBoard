@@ -1,0 +1,257 @@
+"""SQLite truth source with atomic event/state updates and scoped credentials."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import replace
+import json
+import os
+import secrets
+import sqlite3
+import threading
+import time
+from typing import Optional
+
+from .contracts import (ControlIntent, OrchestrationEvent, RunRecord, TaskNode)
+
+
+_RUN_JSON = {"spec": "spec_json", "meta": "meta_json"}
+_NODE_JSON = {"deps": "deps_json", "scope": "scope_json", "receipt": "receipt_json"}
+
+
+def _columns(record, mapping):
+    return {mapping.get(key, key): json.dumps(value) if key in mapping else value
+            for key, value in record.to_dict().items()}
+
+
+def _decode(row, cls, mapping):
+    if row is None:
+        return None
+    data = dict(row)
+    for key, column in mapping.items():
+        data[key] = json.loads(data.pop(column))
+    return cls.from_dict(data)
+
+
+class OrchestrationStore:
+    def __init__(self, db_path):
+        self.db_path = os.fspath(db_path)
+        self._lock = threading.RLock()
+        self._depth = 0
+        if self.db_path != ":memory:":
+            parent = os.path.dirname(os.path.abspath(self.db_path))
+            os.makedirs(parent, exist_ok=True)
+            fd = os.open(self.db_path, os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
+            os.chmod(self.db_path, 0o600)
+        self._db = sqlite3.connect(self.db_path, check_same_thread=False, isolation_level=None)
+        self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA foreign_keys=ON")
+        self._db.execute("PRAGMA busy_timeout=5000")
+        self._db.executescript('''
+            CREATE TABLE IF NOT EXISTS orch_runs (
+                run_id TEXT PRIMARY KEY, root_session_id TEXT NOT NULL, status TEXT NOT NULL,
+                delivery_state TEXT NOT NULL, coordinator_role TEXT NOT NULL,
+                spec_json TEXT NOT NULL, meta_json TEXT NOT NULL,
+                created_at REAL NOT NULL, updated_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS orch_nodes (
+                node_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES orch_runs(run_id),
+                parent_node_id TEXT, deps_json TEXT NOT NULL, task_kind TEXT NOT NULL,
+                side_effect_class TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+                external_handle TEXT NOT NULL, role_id TEXT NOT NULL, scope_json TEXT NOT NULL,
+                work_dir TEXT NOT NULL, base_tree_sha TEXT NOT NULL, status TEXT NOT NULL,
+                review_tier TEXT NOT NULL, receipt_json TEXT NOT NULL, error TEXT NOT NULL,
+                created_at REAL NOT NULL, updated_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS orch_events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL REFERENCES orch_runs(run_id), node_id TEXT,
+                event_kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS orch_step_tokens (
+                token TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES orch_runs(run_id),
+                root_session_id TEXT NOT NULL, node_id TEXT, role_id TEXT NOT NULL,
+                is_coordinator INTEGER NOT NULL, expires_at REAL NOT NULL,
+                revoked INTEGER NOT NULL, created_at REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS orch_nodes_run ON orch_nodes(run_id);
+            CREATE INDEX IF NOT EXISTS orch_events_run ON orch_events(run_id, seq);
+        ''')
+
+    @contextmanager
+    def transaction(self):
+        with self._lock:
+            outer = self._depth == 0
+            if outer:
+                self._db.execute("BEGIN IMMEDIATE")
+            self._depth += 1
+            try:
+                yield self
+                if outer:
+                    self._db.execute("COMMIT")
+            except BaseException:
+                if outer:
+                    self._db.execute("ROLLBACK")
+                raise
+            finally:
+                self._depth -= 1
+
+    def close(self):
+        with self._lock:
+            self._db.close()
+
+    def _insert(self, table, values):
+        names = list(values)
+        self._db.execute("INSERT INTO " + table + " (" + ",".join(names) +
+                         ") VALUES (" + ",".join("?" for _ in names) + ")",
+                         [values[key] for key in names])
+
+    def create_run(self, run: Optional[RunRecord] = None, **kwargs):
+        run = run or RunRecord(**kwargs)
+        with self.transaction():
+            self._insert("orch_runs", _columns(run, _RUN_JSON))
+        return run
+
+    def get_run(self, run_id):
+        with self._lock:
+            row = self._db.execute("SELECT * FROM orch_runs WHERE run_id=?", (run_id,)).fetchone()
+            return _decode(row, RunRecord, _RUN_JSON)
+
+    def update_run(self, run_id, **changes):
+        with self.transaction():
+            current = self.get_run(run_id)
+            if current is None:
+                raise KeyError(run_id)
+            run = replace(current, **dict(changes, updated_at=time.time()))
+            self._update("orch_runs", "run_id", run_id, _columns(run, _RUN_JSON))
+            return run
+
+    def _update(self, table, key, identifier, values):
+        values.pop(key)
+        self._db.execute("UPDATE " + table + " SET " +
+                         ",".join(name + "=?" for name in values) + " WHERE " + key + "=?",
+                         list(values.values()) + [identifier])
+
+    def add_nodes(self, run_id, nodes):
+        nodes = [TaskNode.from_dict(n) if isinstance(n, dict) else n for n in nodes]
+        with self.transaction():
+            if self.get_run(run_id) is None:
+                raise KeyError(run_id)
+            existing = self.list_nodes(run_id)
+            ids = {n.node_id for n in existing}
+            new_ids = [n.node_id for n in nodes]
+            if len(set(new_ids)) != len(new_ids) or ids.intersection(new_ids):
+                raise ValueError("duplicate node identifier")
+            for node in nodes:
+                if not node.node_id or (node.run_id and node.run_id != run_id):
+                    raise ValueError("node belongs to another run or has no identifier")
+            graph = {n.node_id: list(n.deps) for n in existing + nodes}
+            self._validate_dag(graph)
+            for node in nodes:
+                if node.parent_node_id and node.parent_node_id not in graph:
+                    raise ValueError("missing parent node")
+            result = [replace(n, run_id=run_id) for n in nodes]
+            for node in result:
+                self._insert("orch_nodes", _columns(node, _NODE_JSON))
+            return result
+
+    @staticmethod
+    def _validate_dag(graph):
+        remaining = {key: set(deps) for key, deps in graph.items()}
+        if any(not deps.issubset(graph) for deps in remaining.values()):
+            raise ValueError("missing dependency")
+        while remaining:
+            ready = {key for key, deps in remaining.items() if not deps}
+            if not ready:
+                raise ValueError("dependency cycle")
+            remaining = {key: deps - ready for key, deps in remaining.items() if key not in ready}
+
+    def get_node(self, node_id):
+        with self._lock:
+            row = self._db.execute("SELECT * FROM orch_nodes WHERE node_id=?", (node_id,)).fetchone()
+            return _decode(row, TaskNode, _NODE_JSON)
+
+    def list_nodes(self, run_id):
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM orch_nodes WHERE run_id=? ORDER BY rowid",
+                                    (run_id,)).fetchall()
+            return [_decode(row, TaskNode, _NODE_JSON) for row in rows]
+
+    def update_node(self, node_id, **changes):
+        if set(changes).intersection({"node_id", "run_id", "deps", "parent_node_id"}):
+            raise ValueError("graph identity and dependencies are immutable")
+        with self.transaction():
+            current = self.get_node(node_id)
+            if current is None:
+                raise KeyError(node_id)
+            node = replace(current, **dict(changes, updated_at=time.time()))
+            self._update("orch_nodes", "node_id", node_id, _columns(node, _NODE_JSON))
+            return node
+
+    def append_event(self, run_id, event_kind, payload=None, node_id=None):
+        event = OrchestrationEvent(run_id, event_kind, node_id, payload or {})
+        with self.transaction():
+            values = _columns(event, {"payload": "payload_json"})
+            values.pop("seq")
+            self._insert("orch_events", values)
+            event.seq = self._db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        return event
+
+    def list_events(self, run_id, after_seq=0):
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM orch_events WHERE run_id=? AND seq>? ORDER BY seq",
+                                    (run_id, after_seq)).fetchall()
+            return [_decode(row, OrchestrationEvent, {"payload": "payload_json"}) for row in rows]
+
+    def issue_step_token(self, run_id, root_session_id=None, node_id=None, role_id="",
+                         is_coordinator=False, ttl_seconds=300, expires_at=None):
+        with self.transaction():
+            run = self.get_run(run_id)
+            if run is None:
+                raise KeyError(run_id)
+            root_session_id = root_session_id or run.root_session_id
+            if root_session_id != run.root_session_id or not role_id:
+                raise ValueError("invalid token scope")
+            node = self.get_node(node_id) if node_id else None
+            if node_id and (node is None or node.run_id != run_id or node.role_id != role_id):
+                raise ValueError("invalid node scope")
+            if is_coordinator and role_id != run.coordinator_role:
+                raise ValueError("invalid coordinator scope")
+            if not is_coordinator and node is None:
+                raise ValueError("worker token requires a node")
+            token = secrets.token_urlsafe(32)
+            now = time.time()
+            self._insert("orch_step_tokens", dict(token=token, run_id=run_id,
+                root_session_id=root_session_id, node_id=node_id, role_id=role_id,
+                is_coordinator=int(is_coordinator), expires_at=expires_at if expires_at is not None
+                else now + ttl_seconds, revoked=0, created_at=now))
+            return token
+
+    def validate_step_token(self, token, **scope):
+        with self._lock:
+            row = self._db.execute("SELECT * FROM orch_step_tokens WHERE token=?", (token,)).fetchone()
+            if row is None or row["revoked"] or row["expires_at"] <= time.time():
+                return None
+            result = dict(row)
+            if any(key not in result or result[key] != value for key, value in scope.items()):
+                return None
+            result["is_coordinator"] = bool(result["is_coordinator"])
+            return result
+
+    def revoke_step_token(self, token):
+        with self.transaction():
+            self._db.execute("UPDATE orch_step_tokens SET revoked=1 WHERE token=?", (token,))
+
+    def record_control_intent(self, run_id, intent):
+        if isinstance(intent, dict):
+            intent = ControlIntent.from_dict(intent)
+        if intent.run_id and intent.run_id != run_id:
+            raise ValueError("intent belongs to another run")
+        with self.transaction():
+            for event in self.list_events(run_id):
+                if event.event_kind == "control_intent" and event.payload["intent_id"] == intent.intent_id:
+                    return event
+            return self.append_event(run_id, "control_intent", intent.to_dict(), intent.node_id or None)
+
+    def list_pending_intents(self, run_id):
+        events = self.list_events(run_id)
+        applied = {e.payload["intent_id"] for e in events if e.event_kind == "intent_applied"}
+        return [ControlIntent.from_dict(e.payload) for e in events
+                if e.event_kind == "control_intent" and e.payload["intent_id"] not in applied]

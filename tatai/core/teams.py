@@ -2974,6 +2974,8 @@ def validate_team_config(raw):
         ),
         'auto_resume_on_restart': auto_resume_on_restart,
         **({'auto_chain': raw.get('auto_chain') is not False} if 'auto_chain' in raw else {}),
+        **({'orchestration_cow_enabled': bool(raw.get('orchestration_cow_enabled'))}
+           if 'orchestration_cow_enabled' in raw else {}),
         'final_gate': normalize_final_gate(raw.get('final_gate')),
         **({'proposal_review': {
             key: value for key, value in raw['proposal_review'].items()
@@ -5151,7 +5153,10 @@ def update_team_state(root_session_id, data_dir=None, *, record_manual_stop=Fals
                 )
         finally:
             conn.close()
-        return state
+    if isinstance(updates.get('async_review_state'), dict):
+        from tatai.core.orchestration.runtime_bridge import sync_async_review_result
+        sync_async_review_result(root_session_id, updates['async_review_state'], data_dir=data_dir)
+    return state
 
 
 def touch_inflight_checkpoint(root_session_id, data_dir=None):
@@ -5282,13 +5287,14 @@ def get_async_review_alert(root_session_id, alert_id, data_dir=None):
 
 def resolve_async_review_alert(root_session_id, alert_id, *, status, resolved_by='user', data_dir=None):
     """Resolve an async review alert (`dismissed` or `fix_dispatched`) inside one transaction."""
-    if status not in ('dismissed', 'fix_dispatched'):
+    if status not in ('resolved', 'dismissed', 'fix_dispatched'):
         raise ValueError(f'无效的审查提醒处理状态：{status}')
     if not isinstance(root_session_id, str) or not root_session_id:
         return None, False
     if not isinstance(alert_id, str) or not alert_id:
         return public_session_info(root_session_id, data_dir=data_dir), False
     changed = False
+    resolved_state = None
     with _lock:
         conn = _open_db(data_dir, write=True)
         try:
@@ -5319,6 +5325,9 @@ def resolve_async_review_alert(root_session_id, alert_id, *, status, resolved_by
                     matched_meta['status'] = status
                     matched_meta['resolved_at'] = now
                     matched_meta['resolved_by'] = resolved_by
+                    if status in ('resolved', 'dismissed'):
+                        matched_meta['findings'] = [dict(f, resolved=True) if isinstance(f, dict) else f
+                                                   for f in matched_meta.get('findings') or []]
                     conn.execute(
                         'UPDATE team_ledger SET meta_json=? WHERE seq=?',
                         (json.dumps(matched_meta, ensure_ascii=False), matched_seq),
@@ -5334,6 +5343,10 @@ def resolve_async_review_alert(root_session_id, alert_id, *, status, resolved_by
                         if isinstance(async_state, dict) and async_state.get('alert_id') == alert_id:
                             async_state['status'] = status
                             async_state['resolved_at'] = now
+                            if status in ('resolved', 'dismissed'):
+                                async_state['findings'] = [dict(f, resolved=True) if isinstance(f, dict) else f
+                                                          for f in async_state.get('findings') or []]
+                                resolved_state = dict(async_state)
                         conn.execute(
                             'UPDATE team_sessions SET state_json=?, updated_at=? WHERE root_session_id=?',
                             (json.dumps(state, ensure_ascii=False), now, root_session_id),
@@ -5341,7 +5354,10 @@ def resolve_async_review_alert(root_session_id, alert_id, *, status, resolved_by
                     changed = True
         finally:
             conn.close()
-        return public_session_info(root_session_id, data_dir=data_dir), changed
+    if resolved_state is not None:
+        from tatai.core.orchestration.runtime_bridge import sync_async_review_result
+        sync_async_review_result(root_session_id, resolved_state, data_dir=data_dir)
+    return public_session_info(root_session_id, data_dir=data_dir), changed
 
 
 def build_gate_rework_prompt(gate_state, *, note=''):
@@ -7564,6 +7580,7 @@ def build_worker_prompt_with_delta(
     manual_stop_notice='',
     latest_user_instruction='',
     data_dir=None,
+    lifecycle_state=None,
 ):
     """Assemble the hidden `<tower-team-context>` delta block + current task instruction."""
     roles = active_roles(team_config)
@@ -7589,6 +7606,54 @@ def build_worker_prompt_with_delta(
     ]
     unseen = list_ledger_entries(root_session_id, after_seq=cursor_seq, data_dir=data_dir)
     delta_block = _summarize_delta_entries(unseen, exclude_role_id=role_spec['id'] if cursor_seq > 0 else None)
+
+    if lifecycle_state and (lifecycle_state.get('mcp_control_active') or lifecycle_state.get('enabled')):
+        from tatai.core.orchestration.policy import build_lifecycle_context
+        context = build_lifecycle_context(
+            is_cold_session=bool(lifecycle_state.get('is_cold_session')),
+            session_rotated=bool(lifecycle_state.get('session_rotated')),
+            compaction_count=int(lifecycle_state.get('compaction_count') or 0),
+            last_injected_compaction_count=int(lifecycle_state.get('last_injected_compaction_count') or 0),
+            incremental_ledger=delta_block,
+            goal_delta=user_goal if lifecycle_state.get('goal_changed') or lifecycle_state.get('is_cold_session')
+                or lifecycle_state.get('session_rotated') or int(lifecycle_state.get('compaction_count') or 0) >
+                int(lifecycle_state.get('last_injected_compaction_count') or 0) else '',
+            spec_delta=turn_spec if lifecycle_state.get('spec_changed') or lifecycle_state.get('is_cold_session')
+                or lifecycle_state.get('session_rotated') or int(lifecycle_state.get('compaction_count') or 0) >
+                int(lifecycle_state.get('last_injected_compaction_count') or 0) else '',
+        )
+        lifecycle_state.update(context)
+        compact_archive_mode = resolve_role_archive_mode(team_config, role_spec,
+            is_coordinator=is_coordinator, is_root_worker=is_root_worker)
+        compact_harness = archive_policy_harness(role_spec.get('host'),
+            str(harness or role_spec.get('harness') or 'auto').strip().lower() or 'auto',
+            archive_mode=compact_archive_mode)
+        mandates = role_mandates if isinstance(role_mandates, dict) else {}
+        mandate_lines = [f"- @{r['mention']}：{mandates[r['id']]}" for r in roles
+                         if isinstance(mandates.get(r['id']), str) and mandates[r['id']].strip()]
+        metadata = dict(v=1, root_session_id=root_session_id, role_id=role_spec['id'],
+                        role_mention=role_spec.get('mention'), role_name=role_spec.get('name'),
+                        team_mode=team_config.get('mode'), harness=compact_harness,
+                        model=role_spec.get('model'), user_input=bool(user_input),
+                        is_coordinator=bool(is_coordinator), host=role_spec.get('host'),
+                        archive_mode=compact_archive_mode)
+        compact = [f'<tower-archive-policy>{json.dumps(metadata, ensure_ascii=False)}</tower-archive-policy>',
+                   f"当前角色：{role_spec['name']}；阶段：{phase_label}",
+                   context['static_rules'], context['incremental_context'],
+                   role_spec.get('prompt') if context['rules_injected'] else '',
+                   ('本轮明确分工：\n' + '\n'.join(mandate_lines)) if mandate_lines else '',
+                   ('可派角色：' + ', '.join('@' + r['mention'] + ':' + r['name'] + ' ' +
+                        str(r.get('prompt') or '')[:60] for r in other_roles))
+                        if is_coordinator and context['rules_injected'] else '',
+                   goal_ledger.format_prompt_block(goal_ledger.get_session_ledger(root_session_id, data_dir=data_dir))
+                        if is_coordinator else '',
+                   parallel_scope_note or '', review_diff_context or '',
+                   manual_stop_notice or '', latest_user_instruction or '',
+                   '本轮只读：主控及所有受委派角色禁止写入。' if turn_read_only else '',
+                   '本步只读规划：方案确认前禁止写入，需确认时提交结构化确认。' if design_confirm_mode else '',
+                   '当前角色只读，禁止修改、新增或删除文件。' if role_spec.get('permission_mode') == 'read_only' else '']
+        header = TEAM_CONTEXT_OPEN + '\n\n'.join(str(p) for p in compact if p) + TEAM_CONTEXT_CLOSE
+        return header + instruction_text.strip(), (unseen[-1]['seq'] if unseen else cursor_seq)
 
     effective_harness = str(harness or role_spec.get('harness') or 'auto').strip().lower() or 'auto'
     archive_mode = resolve_role_archive_mode(

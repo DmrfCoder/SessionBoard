@@ -1,0 +1,146 @@
+"""Deterministic entry, quality-gate and prompt-lifecycle policies.
+
+This layer neither executes workers nor depends on a host adapter. Risk classifiers
+are injectable so alternate frontends can reuse the contracts independently.
+"""
+from pathlib import PurePosixPath
+import re
+
+COLD_RULES_CHAR_BUDGET = 1200
+_COLD_RULES = '''使用结构化 MCP 控制面派单、回执、等待、纠偏和发布施工契约。派单立即返回句柄，不等待 Worker。
+每项任务明确副作用等级；外部操作携带幂等键。重启后先查真实回执，外部结果不明必须暂停核验，不得盲目重做。
+并发写必须声明互不重叠的范围并使用独立副本；只读角色不得写入。验证按本次改动最小范围执行。
+高敏核心、跨模块大改、明确要求审查、自动合回或部署必须同步审查。常规源码改动可先预览，但异步审查 CLEAN 前禁止自动合回或部署，返修计入总耗时。
+仅处理目标与施工契约内事项，提交结构化结果与真实验证证据。'''
+assert len(_COLD_RULES) <= COLD_RULES_CHAR_BUDGET
+
+
+def _risk(changed_files, risk_classifier=None):
+    if risk_classifier is not None:
+        return bool(risk_classifier(changed_files))
+    try:
+        from tatai.core import team_policy
+    except (ImportError, TypeError):
+        # Legacy policy imports a host bridge with Python >=3.10 annotations.
+        # The standalone 3.9 control plane retains conservative risk detection.
+        pattern = (r'(?:^|[^a-z0-9])(?:auth(?:entication|orization)?|authn|authz|oauth2?|sso|'
+                   r'login|logout|signin|signup|passwords?|tokens?|jwt|permissions?|rbac|acl|'
+                   r'polic(?:y|ies)|security|crypto|encrypt\w*|secrets?|credentials?|sandbox|'
+                   r'hook[-_]bridge|pay|payments?|billing|checkout|wallets?|refunds?|invoices?|'
+                   r'pricing|subscriptions?|orders?|team[-_]orchestrator|final[-_]gate|guards?|'
+                   r'state[-_]?machines?|fsm|migrations?|schemas?|install[-_]app|build[-_]release|'
+                   r'deploy\w*|releases?|rollbacks?|dockerfile|docker[-_]compose|k8s|helm|'
+                   r'terraform|\.github|workflows?)(?:$|[^a-z0-9])')
+        for path in _production_files(changed_files):
+            words = re.sub(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])', '_', path).lower()
+            if re.search(pattern, words):
+                return True
+        return False
+    return (team_policy.has_high_risk_changed_files(changed_files)
+            or team_policy.has_sensitive_changes(changed_files))
+
+
+def _production_files(changed_files):
+    """Unknown/config paths are production, never silently exempted."""
+    result = []
+    for raw in changed_files or ():
+        path = str(raw).replace('\\', '/').strip()
+        if path.endswith(' (已删除/还原)'):
+            path = path[:-len(' (已删除/还原)')]
+        parts = PurePosixPath(path).parts
+        name = parts[-1] if parts else ''
+        lower = name.lower()
+        exempt = (lower.endswith(('.md', '.markdown', '.txt', '.rst', '.adoc', '.mdx',
+                                  '.css', '.scss', '.less'))
+                  or any(p.lower() in ('tests', '__tests__') for p in parts[:-1])
+                  or (lower.startswith('test_') and lower.endswith('.py'))
+                  or any(marker in lower for marker in ('.test.', '.spec.'))
+                  or lower.endswith(('_test.go', '_test.rs', '_test.py'))
+                  or name.endswith(('Test.java', 'Test.kt', 'Tests.swift')))
+        if path and not exempt:
+            result.append(path)
+    return list(dict.fromkeys(result))
+
+
+def classify_entry_route(prompt='', *, explicit_role_id=None, has_active_spec=False,
+                         changed_files=(), requires_heavy_ops=False, explicit_review=False,
+                         risk_classifier=None):
+    """Honor explicit routing; complex entries skip the redundant escalation hop."""
+    if explicit_role_id:
+        return {'route': 'fast_track', 'reason': 'explicit_role_selected',
+                'skip_escalation_hop': True}
+    if has_active_spec:
+        return {'route': 'architect_orchestration', 'reason': 'active_spec',
+                'skip_escalation_hop': True}
+    files = list(changed_files or ())
+    reason = ''
+    if requires_heavy_ops:
+        reason = 'heavy_operations'
+    elif explicit_review:
+        reason = 'explicit_review'
+    elif _risk(files, risk_classifier):
+        reason = 'high_risk_changes'
+    elif len(_production_files(files)) >= 5:
+        reason = 'cross_module_change'
+    elif any(word in str(prompt).lower() for word in
+             ('重构', '架构', '多模块', '跨模块', '并行开发', 'refactor', 'architecture', 'cross-module')):
+        reason = 'complex_request'
+    return {'route': 'architect_orchestration' if reason else 'fast_track',
+            'reason': reason or 'bounded_task', 'skip_escalation_hop': bool(reason)}
+
+
+def should_promote_mid_run(changed_files, *, failure_count=0, touched_high_risk=False,
+                           risk_classifier=None):
+    files = list(changed_files or ())
+    if touched_high_risk or _risk(files, risk_classifier):
+        return True, 'high_risk_changes'
+    if len(_production_files(files)) >= 5:
+        return True, 'cross_module_change'
+    if failure_count >= 2:
+        return True, 'repeated_verification_failure'
+    return False, 'bounded_task'
+
+
+def classify_review_tier(changed_files=(), *, explicit_review=False,
+                         auto_merge_or_deploy_planned=False, risk_classifier=None):
+    files = list(changed_files or ())
+    production = _production_files(files)
+    if (explicit_review or auto_merge_or_deploy_planned or _risk(files, risk_classifier)
+            or len(production) >= 5):
+        return 'sync_blocking'
+    return 'async_gated_merge' if production else 'fast_path_exempt'
+
+
+def delivery_gate(review_tier, *, verification_passed, review_verdict=None):
+    """Only a CLEAN review releases a pending review for merge/deploy."""
+    if review_tier not in ('sync_blocking', 'async_gated_merge', 'fast_path_exempt'):
+        raise ValueError('Unknown review tier')
+    clean = review_verdict == 'CLEAN'
+    revised = review_verdict is not None and review_verdict != 'CLEAN'
+    allowed = verification_passed and not revised and (clean or review_tier == 'fast_path_exempt')
+    preview = verification_passed and not revised and review_tier == 'async_gated_merge' and not clean
+    return {'status': 'ready' if allowed else 'preview_pending_review' if preview else 'blocked',
+            'can_deliver_preview': bool(allowed or preview), 'can_auto_merge': bool(allowed),
+            'can_deploy': bool(allowed)}
+
+
+def build_lifecycle_context(*, is_cold_session=False, session_rotated=False, compaction_count=0,
+                            last_injected_compaction_count=0, rules_version='1',
+                            last_injected_rules_version='1', incremental_ledger='',
+                            goal_delta='', spec_delta=''):
+    if (not isinstance(compaction_count, int) or isinstance(compaction_count, bool)
+            or not isinstance(last_injected_compaction_count, int)
+            or isinstance(last_injected_compaction_count, bool)
+            or compaction_count < 0 or last_injected_compaction_count < 0):
+        raise ValueError('Compaction watermarks must be nonnegative integers')
+    inject = (is_cold_session or session_rotated
+              or compaction_count > last_injected_compaction_count
+              or rules_version != last_injected_rules_version)
+    static = _COLD_RULES if inject else ''
+    assert len(static) <= COLD_RULES_CHAR_BUDGET
+    return {'static_rules': static,
+            'incremental_context': '\n'.join(str(item) for item in
+                                            (incremental_ledger, goal_delta, spec_delta) if item),
+            'last_injected_compaction_count': compaction_count if inject else last_injected_compaction_count,
+            'last_injected_rules_version': rules_version if inject else last_injected_rules_version,
+            'rules_injected': bool(inject)}

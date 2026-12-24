@@ -292,10 +292,28 @@ def _root_native_candidates(provider, host_root, *, turn_native, root_task_nativ
             yield row.get('native_session_id')
 
 
+def _subagent_type(tool_name, tool_input):
+    if not isinstance(tool_name, str) or not isinstance(tool_input, dict):
+        return ''
+    name = re.split(r'__|\.', tool_name.strip().lower())[-1]
+    if name not in ('invoke_subagent', 'task', 'agent'):
+        return ''
+    values = [tool_input.get(key) for key in
+              ('TypeName', 'type_name', 'subagent_type', 'agent_type', 'name')]
+    normalized = [value.strip().lower() for value in values if isinstance(value, str)]
+    if 'browser' in normalized:
+        return 'browser'
+    if 'self' in normalized:
+        return 'self'
+    return ''
+
+
 def _is_browser_tool(tool_name, tool_input):
     if not isinstance(tool_name, str):
         return False
     name = tool_name.strip().lower()
+    if _subagent_type(tool_name, tool_input) == "browser":
+        return True
     if name == 'call_mcp_tool':
         if not isinstance(tool_input, dict):
             return False
@@ -1332,10 +1350,15 @@ def request_policy(board, event, *, require_response=False):
             f'<tower-delegate to="{operator_mention}">浏览器操作任务</tower-delegate>'
             f' 委派给 @{operator_mention}。'
         )
-    elif name == 'PreToolUse' and read_only and tool in _FILE_MUTATING_TOOLS:
+    elif name == 'PreToolUse' and read_only and (
+        tool in _FILE_MUTATING_TOOLS
+        or _subagent_type(payload['tool_name'], payload['tool_input']) in ('self', 'browser')
+    ):
         local_block = _READONLY_REASON
     elif name == 'PreToolUse' and worker_read_only:
-        if tool in _FILE_MUTATING_TOOLS:
+        if _subagent_type(payload['tool_name'], payload['tool_input']) in ('self', 'browser'):
+            local_block = _WORKER_FILE_REASON
+        elif tool in _FILE_MUTATING_TOOLS:
             local_block = _WORKER_FILE_REASON
         elif tool in _SHELL_TOOLS and (
             tool in _NON_COMMAND_SHELL_TOOLS or _is_mutating_shell_command(payload['tool_input'], cwd=payload['cwd'])

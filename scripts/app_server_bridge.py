@@ -2229,6 +2229,7 @@ class AppServerBridge:
         model_provider=None,
         codex_profile=None,
         enable_browser_mcp=False,
+        orchestration_mcp_env=None,
     ):
         self.task_id = task_id
         self.root_session_id = root_session_id or task_id
@@ -2263,6 +2264,7 @@ class AppServerBridge:
         self.model = model
         self.model_provider = model_provider
         self.codex_profile = codex_profile
+        self.orchestration_mcp_env = dict(orchestration_mcp_env or {})
         self.enable_browser_mcp = bool(enable_browser_mcp)
         self._wire_model = ""
         self.effort = effort
@@ -3391,6 +3393,17 @@ class AppServerBridge:
                         "-c",
                         f"mcp_servers.{server_name}.args={_toml_literal([*mcp_base_args, *extra_args])}",
                     ])
+        if self.orchestration_mcp_env:
+            existing = _read_codex_mcp_server_names(env.get("CODEX_HOME"))
+            name = "tower_orchestration"
+            while name in existing:
+                name += "_ctl"
+            script = str(Path(__file__).resolve().with_name("tower_orchestration_mcp.py"))
+            cmd.extend(["-c", f"mcp_servers.{name}.command={_toml_literal(sys.executable)}",
+                        "-c", f"mcp_servers.{name}.args={_toml_literal(['-B', script])}"])
+            # Credentials travel only in the process environment, never argv.
+            env.update({str(k): str(v) for k, v in self.orchestration_mcp_env.items()})
+            cmd.extend(["-c", f"mcp_servers.{name}.env_vars={_toml_literal(list(self.orchestration_mcp_env))}"])
         return [*cmd, "app-server", "--listen", "stdio://"]
 
     def run(self):
