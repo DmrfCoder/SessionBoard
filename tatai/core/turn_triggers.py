@@ -14,11 +14,13 @@ TRIGGER_LABELS = {
     'schedule': '定时任务',
     'schedule_new': '定时新建会话',
     'post_deploy_continue': '部署后续跑',
+    'deploy_handoff_rejected': '发布交接被拒绝',
     'workflow': '工作流触发',
     'gate_rework': '终验返修',
     'async_review_fix': '后台审查修复',
 }
 TRIGGER_KINDS = frozenset(TRIGGER_LABELS)
+WORKTREE_CONTINUATION_KINDS = frozenset({'post_deploy_continue', 'deploy_handoff_rejected'})
 
 _WATCH_RE = re.compile(r'^<tower-async-watch>\s*(.*?)</tower-async-watch>\s*\Z', re.MULTILINE | re.DOTALL)
 _SCHEDULE_RE = re.compile(
@@ -156,6 +158,15 @@ def build_post_deploy_continue_trigger(pending, *, prompt=''):
         details=_details(('批次', batch), ('批次状态', state), ('结算结果', outcome),
                          ('部署后提交', commit), ('部署回执', receipt)),
         batch_seq=seq, batch_state=state, outcome=outcome, post_deploy_commit=commit, receipt=receipt,
+    )
+
+
+def build_deploy_handoff_rejected_trigger(pending, *, prompt=''):
+    reason = _text(pending.get('reason')).strip()
+    message = _text(pending.get('message')).strip()
+    return build_trigger_payload(
+        'deploy_handoff_rejected', summary='Tower 发布交接被拒绝', prompt=prompt,
+        details=_details(('原因', message)), reason=reason,
     )
 
 

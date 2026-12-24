@@ -14180,19 +14180,19 @@ def start_team_turn(
             if (is_post_deploy_report or resume_checkpoint or (not record_user_entry and isinstance(prev_gate_state, dict) and prev_gate_state.get('status') == 'reject'))
             else None
         )
-        is_post_deploy_continue = (
-            worktree_task == 'post_deploy_continue'
+        is_worktree_continuation = (
+            worktree_task in turn_triggers.WORKTREE_CONTINUATION_KINDS
             and not turn_read_only
             and not is_worktree_conflict
         )
-        is_automatic_continuation = is_system_trigger or is_post_deploy_continue
+        is_automatic_continuation = is_system_trigger or is_worktree_continuation
         original_prompt = teams.strip_async_watch_context(state.get('last_user_prompt') or '')
         if is_automatic_continuation and goal_anchor._is_automatic_goal(original_prompt):
             original_prompt = ''
         is_internal = bool(
             is_worktree_conflict
             or not record_user_entry
-            or (worktree_task and not is_post_deploy_continue)
+            or (worktree_task and not is_worktree_continuation)
             or req_id.startswith('workflow_')
             or (record_user_entry and prev_gate_state and prev_gate_state.get('status') == 'reject')
         )
@@ -14322,7 +14322,7 @@ def start_team_turn(
             )
             if goal_text:
                 if not is_system_trigger or (
-                    not state.get('last_user_prompt') and not is_post_deploy_continue
+                    not state.get('last_user_prompt') and not is_worktree_continuation
                     and not goal_anchor._is_automatic_goal(goal_text)
                 ):
                     state_updates['last_user_prompt'] = goal_text
@@ -14422,7 +14422,7 @@ def start_team_turn(
             internal_worktree_turn = bool(
                 turn_read_only
                 or is_worktree_conflict
-                or (worktree_task and not is_post_deploy_continue)
+                or (worktree_task and not is_worktree_continuation)
             )
             if not is_post_deploy_report:
                 arm_worktree_auto_merge(
@@ -14431,7 +14431,7 @@ def start_team_turn(
                     prompt=user_text,
                     internal=internal_worktree_turn,
                     request_id=req_id,
-                    continuation=is_post_deploy_continue,
+                    continuation=is_worktree_continuation,
                     preserve_turn_policy=preserve_turn_policy,
                     allow_prompt_deploy_intent=allow_prompt_deploy_intent,
                 )

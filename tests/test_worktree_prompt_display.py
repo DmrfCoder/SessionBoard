@@ -41,9 +41,52 @@ HISTORICAL_GUIDANCE = HISTORICAL_LEGACY_GUIDANCE + (
     '<tower-deploy-after-merge continue="true">部署要求摘要</tower-deploy-after-merge>。'
 )
 HISTORICAL_CONSTRAINT = HISTORICAL_NOTICE + HISTORICAL_GUIDANCE
+PREVIOUS_DELIVERY_OPTIONS = (
+    '结合对话上下文自主决定本轮是否交付。纯问答、调研、Demo 预览、未验收、等待用户确认或用户要求暂缓时，'
+    '请省略所有交接标签，改动会暂留隔离分支。每轮最多输出一种交接标签。'
+    '代码已完成并验证、适合合回但暂不部署时，在最终回复末尾单独一行附上 '
+    '<tower-merge-to-main />，Tower 仅合回主干。'
+)
+PREVIOUS_DEPLOY_DETAILS = (
+    '标签摘要仅写主干部署目标与基础健康核验。若部署后仍需唤醒原隔离会话继续验收或迭代，请改用 '
+    '<tower-deploy-after-merge continue="true">部署要求摘要</tower-deploy-after-merge>。'
+)
+PREVIOUS_CONTEXT_RECEIPT = (
+    '交接时只需简述隔离区验证。部署提交后仍在等待结果，请勿宣称已上线。'
+    'Tower 会在主干部署结束并取得真实回执后自动唤醒本会话，由你输出最终验收回复。'
+)
 
 
 class WorktreePromptDisplayTest(unittest.TestCase):
+    def test_previous_delivery_guidance_upgrades_in_cli_and_desktop_prompts(self):
+        for automatic, old_intro, old_deploy in (
+            (True, '本会话已授权你自主决定何时合回主干与部署。',
+             '代码已完成并验证、符合用户意图且适合上线时，无需询问是否部署，在最终回复末尾单独一行附上 '
+             '<tower-deploy-after-merge>部署要求摘要</tower-deploy-after-merge>。'),
+            (False, '本会话已授权你自主决定何时合回主干，自动部署已关闭。',
+             '若用户本轮明确要求基于当前代码仓部署、发包或覆盖安装，在完成隔离区修改与验证后，'
+             '请在最终回复末尾单独一行附上 <tower-deploy-after-merge>部署要求摘要</tower-deploy-after-merge>。'
+             '使用实际部署目标和要求替换摘要，未获授权时不要添加这个标签。'),
+        ):
+            old_guidance = old_intro + PREVIOUS_DELIVERY_OPTIONS + old_deploy + PREVIOUS_DEPLOY_DETAILS
+            previous = worktree_guard.WORKTREE_DEPLOY_NOTICE + old_guidance + '\n\n' + USER_TEXT
+            for transport in (worktree_deploy_prompt, antigravity_worktree_prompt):
+                with self.subTest(automatic=automatic, transport=transport.__name__):
+                    old_prompt = previous
+                    if transport is antigravity_worktree_prompt:
+                        old_prompt = (
+                            '<tower-worktree-context>\n'
+                            + old_guidance + PREVIOUS_CONTEXT_RECEIPT
+                            + '\n</tower-worktree-context>\n\n' + previous
+                        )
+                    self.assertEqual(presented_prompt(old_prompt)[0], USER_TEXT)
+                    upgraded = transport(old_prompt, RECORD, allow_auto_merge=True, allow_auto_deploy=automatic)
+                    expected_blocks = 2 if transport is antigravity_worktree_prompt else 1
+                    self.assertEqual(upgraded.count('收到拒绝后不要等待部署回执'), expected_blocks)
+                    self.assertEqual(upgraded.count(old_intro), expected_blocks)
+                    self.assertNotIn(old_guidance + PREVIOUS_CONTEXT_RECEIPT, upgraded)
+                    self.assertEqual(presented_prompt(upgraded)[0], USER_TEXT)
+
     def test_host_injections_keep_model_constraints_and_display_user_text(self):
         deployment = worktree_guard.WORKTREE_AUTO_DEPLOY_CONSTRAINT + '\n\n'
         for transport, prompt, expected in (

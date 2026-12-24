@@ -138,13 +138,19 @@ class TurnTriggerTests(unittest.TestCase):
             'batch_seq': 3, 'batch_state': 'deployed', 'outcome': 'success',
             'post_deploy_commit': 'head', 'receipt': ['服务健康'],
         })
+        rejected = triggers.build_deploy_handoff_rejected_trigger({
+            'reason': 'already_deployed', 'message': '目标分支的当前提交已部署，本轮没有执行上线',
+        }, prompt='不要等待部署回执')
         workflow = triggers.build_workflow_trigger(
             display_text='核对流程\n生成结论', prompt='完整指令', source='larkai_workflow', node_key='verify', stage_mode='write',
         )
         gate = triggers.build_gate_rework_trigger({'round': 2, 'hard_issues': ['回归遗漏']}, prompt='返修', note=' 先跑回归 ')
         review = triggers.build_async_review_fix_trigger({'alert_id': 'alert', 'findings': [{}]}, prompt='修复')
-        self.assertEqual({item['kind'] for item in (watch, schedule, new, deploy, workflow, gate, review)},
+        self.assertEqual({item['kind'] for item in (watch, schedule, new, deploy, rejected, workflow, gate, review)},
                          triggers.TRIGGER_KINDS)
+        self.assertEqual(rejected['reason'], 'already_deployed')
+        self.assertEqual(rejected['summary'], 'Tower 发布交接被拒绝')
+        self.assertEqual(rejected['details'], [{'label': '原因', 'value': '目标分支的当前提交已部署，本轮没有执行上线'}])
         self.assertEqual(watch['summary'], 'query-42 · 状态变更 · 剩余唤醒 0 次')
         self.assertIn('严禁重复提交', watch['prompt'])
         self.assertNotIn('<tower-async-watch>', watch['prompt'])

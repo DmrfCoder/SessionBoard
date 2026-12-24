@@ -190,6 +190,12 @@ class WorktreeGuardTests(unittest.TestCase):
         for guidance in (explicit, automatic):
             self.assertIn(f'<{MERGE_HANDOFF_TAG} />', guidance)
             self.assertIn('Demo 预览、未验收、等待用户确认或用户要求暂缓', guidance)
+            self.assertIn('上线对象是主干最新提交', guidance)
+            self.assertIn('隔离分支没有新改动且仅凭自动部署授权时，只有该提交尚未成功部署才会执行', guidance)
+            self.assertIn('请求会被拒绝并写明原因', guidance)
+            self.assertIn('重新部署同一提交须由用户明确下令', guidance)
+            self.assertIn('每个部署交接标签的执行或拒绝结果', guidance)
+            self.assertIn('收到拒绝后不要等待部署回执', guidance)
             self.assertIn('请勿宣称已上线', guidance)
             self.assertIn('取得真实回执后自动唤醒本会话', guidance)
             self.assertIn(f'<{DEPLOY_HANDOFF_TAG} continue="true">', guidance)

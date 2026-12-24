@@ -47,8 +47,8 @@ def _automatic_followup(spec):
 
 def _followup_trigger_fields(spec):
     kind = spec.get('system_trigger_kind') or (spec.get('system_trigger') or {}).get('kind')
-    if not kind and spec.get('internal_worktree_task') == 'post_deploy_continue':
-        kind = 'post_deploy_continue'
+    if not kind and spec.get('internal_worktree_task') in turn_triggers.WORKTREE_CONTINUATION_KINDS:
+        kind = spec['internal_worktree_task']
     fields = {'system_trigger_kind': kind} if kind else {}
     fields.update({key: spec[key] for key in ('input_kind', 'intent_source') if spec.get(key)})
     return fields
@@ -403,7 +403,7 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
         antigravity_worktree_prompt, arm_worktree_auto_merge, bound_worktree, main_readonly_prompt, main_readonly_root,
     )
 
-    continuation = spec.get('internal_worktree_task') == 'post_deploy_continue'
+    continuation = spec.get('internal_worktree_task') in turn_triggers.WORKTREE_CONTINUATION_KINDS
     reporting = spec.get('internal_worktree_task') == 'post_deploy_report'
     deploy_restart = spec.get('internal_worktree_task') == 'deploy_restart_resume'
     record = bound_worktree(board, session_id, include_inactive=True) if reporting else bound_worktree(board, session_id)
@@ -604,7 +604,7 @@ def _launch_cli_followup_spec(board, session_id, spec):
     replay = bool(restart_parent and spec.get('_restart_replay'))
     workflow_read_only = reporting or bool(spec.get('workflow_read_only'))
     read_only = bool(spec.get('read_only') or stage == 'restating' or guest_tool_policy == 'readonly' or workflow_read_only)
-    continuation = task_kind == 'post_deploy_continue'
+    continuation = task_kind in turn_triggers.WORKTREE_CONTINUATION_KINDS
     internal = bool(read_only or guest_tool_policy == 'owner_approval'
                     or (spec.get('internal_worktree_task') and not continuation) or spec.get('internal_team_step')
                     or request_id.startswith('worktree_conflict_'))
@@ -714,7 +714,7 @@ def dispatch_worktree_internal_followup(board, sid, prompt, request_id, *, task_
         if not task:
             raise RuntimeError('任务未被看板收录')
         provider = task.get('provider') or 'codex'
-        if reporting or deploy_restart or task_kind == 'post_deploy_continue':
+        if reporting or deploy_restart or task_kind in turn_triggers.WORKTREE_CONTINUATION_KINDS:
             previous = board.followups.get(sid)
             if deploy_restart:
                 state = previous or {}

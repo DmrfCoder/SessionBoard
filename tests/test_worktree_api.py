@@ -1505,13 +1505,13 @@ class WorktreeAPITests(GitWorktreeFixture):
         self.assertIs(factory.call_args.args[1]['worktree_auto_deploy'], False)
         attach.assert_called_once_with({}, 'scheduled-session')
 
-    def test_auto_deploy_requires_new_changes_and_a_normal_turn(self):
+    def test_auto_deploy_requires_a_normal_handoff_and_accepts_an_undeployed_target(self):
         options = (
             ('hold', '调整筛选', False, True, None),
             ('merge', '调整筛选', False, True, None),
             ('tag', '调整筛选', False, True, 'agent_handoff'),
             ('no-changes', '为什么这么设计', False, False, None),
-            ('no-changes-tag', '为什么这么设计', False, False, None),
+            ('no-changes-tag', '为什么这么设计', False, False, 'agent_handoff'),
             ('declined', '调整筛选，本轮不要部署', False, True, None),
             ('internal', '内部任务', True, True, None),
         )
@@ -1550,7 +1550,14 @@ class WorktreeAPITests(GitWorktreeFixture):
                     self.assertIs(handoff['request']['authorized_by_setting'], True)
                     self.assertEqual(handoff['merged_commit'], job['merged_commit'])
                     self.assertEqual(handoff['integration_job_id'], job['job_id'])
-                    self.assertTrue(any(call.kwargs.get('roots') == {str(self.repo)} for call in deploy.call_args_list))
+                    if changed:
+                        self.assertTrue(any(call.kwargs.get('roots') == {str(self.repo)} for call in deploy.call_args_list))
+                    else:
+                        self.assertTrue(job['message'])
+                        self.assertTrue(any(any(
+                            record['session_id'] == sid and record['meta'].get('deploy_handoff') == handoff
+                            for record in call.args[1]
+                        ) for call in deploy.call_args_list))
                     # Leave later subtests free to claim the same repository's merge lease.
                     self.store.update_integration_job(job['job_id'], state='deployed')
                     self.store.update_worktree_meta(sid, {
@@ -1632,7 +1639,7 @@ class WorktreeAPITests(GitWorktreeFixture):
     def test_delivery_tags_obey_the_session_switches(self):
         cases = (
             ('merge-off', MERGE_REPLY, False, False, None),
-            ('both-off', DEPLOY_REPLY, False, False, None),
+            ('both-off', DEPLOY_REPLY, False, False, 'auto_deploy_disabled'),
             ('deploy-off', DEPLOY_REPLY, True, True, 'auto_deploy_disabled'),
             ('deploy-closed-mid-turn', DEPLOY_REPLY, True, False, 'auto_deploy_disabled'),
         )
