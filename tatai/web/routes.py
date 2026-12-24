@@ -3366,12 +3366,12 @@ def get_runtime_metrics(self, path, match):
         sqlite_pool=pool_stats(), codex_bridges=stats(app_server_bridge, 'bridge_runtime_stats'),
         aiden_gateway=stats(app_server_bridge, 'aiden_gateway_runtime_status'),
         concurrency_lanes=stats(concurrency, 'concurrency_runtime_stats'),
-        concurrency_settings=stats(concurrency, 'concurrency_settings_payload', getattr(self.server, 'data_dir', None))))
+        concurrency_settings=stats(concurrency, 'concurrency_settings_payload', (getattr(self.server, 'data_dir', None) or paths.DATA_DIR))))
 
 
 def get_concurrency_settings_route(self, path, match):
     from tatai.core import concurrency
-    data_dir = getattr(self.server, 'data_dir', None)
+    data_dir = (getattr(self.server, 'data_dir', None) or paths.DATA_DIR)
     self.send_json(200, concurrency.concurrency_settings_payload(data_dir, force_sample=True))
 
 
@@ -3395,7 +3395,7 @@ def post_concurrency_settings_route(self, path, match):
     if not self.from_local_browser() and not allow_remote:
         self.send_json(403, {'error': 'forbidden', 'message': '远程设备默认不能修改全局并发设置'})
         return
-    data_dir = getattr(self.server, 'data_dir', None)
+    data_dir = (getattr(self.server, 'data_dir', None) or paths.DATA_DIR)
     try:
         concurrency.set_concurrency_settings(
             data_dir,
