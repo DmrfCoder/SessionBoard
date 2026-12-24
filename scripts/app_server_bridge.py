@@ -135,6 +135,30 @@ def _short_rpc_limit():
     return _positive_env("TOWER_MAX_CODEX_SHORT_RPCS", MAX_CONCURRENT_SHORT_RPCS, int)
 
 
+def _resolve_bridge_provider_lightweight(bridge):
+    prov = getattr(bridge, "model_provider", None)
+    if isinstance(prov, str) and prov.strip():
+        return prov.strip()
+    model = getattr(bridge, "model", None)
+    if isinstance(model, str) and model.strip():
+        parsed_prov, _ = parse_model_spec(model, known_providers=())
+        if parsed_prov:
+            return parsed_prov
+    codex_profile = getattr(bridge, "codex_profile", None)
+    if codex_profile or model:
+        try:
+            channel = resolve_codex_launch_channel(
+                model=model,
+                model_provider=prov,
+                codex_profile=codex_profile,
+            )
+            if isinstance(channel, dict):
+                return channel.get("model_provider") or None
+        except Exception:
+            pass
+    return None
+
+
 def _acquire_bridge_slot(bridge, *, pool="worker"):
     global _waiting_short_rpcs
     is_short_rpc = pool == "short_rpc"
@@ -164,11 +188,14 @@ def _acquire_bridge_slot(bridge, *, pool="worker"):
             finally:
                 _waiting_short_rpcs -= 1
 
+    provider = _resolve_bridge_provider_lightweight(bridge)
+    bridge._resolved_provider = provider
     lane = concurrency.normalize_lane(getattr(bridge, "lane", None), default=concurrency.LANE_WORKER)
     timeout_secs = BRIDGE_SLOT_WAIT_TIMEOUT
     try:
-        lease = concurrency.codex_bridge_limiter().acquire(
+        lease = concurrency.acquire_codex_bridge_slot(
             lane=lane,
+            provider=provider,
             cancel_event=interrupt_ev,
             timeout=timeout_secs,
             progress_aware=True,
@@ -1166,30 +1193,141 @@ def clear_aiden_recovery_state():
         _AIDEN_LAST_RECOVERY_AT["models"].clear()
 
 
-def mark_aiden_model_cooldown(model_spec, *, reason="", ttl_secs=AIDEN_61_COOLDOWN_SECS):
+def _aiden_model_cooldown_keys(model_spec):
+    raw = str(model_spec or "").strip().lower()
+    if not raw:
+        return []
+    _, wire = parse_model_spec(model_spec, known_providers=())
+    keys = []
+
+    def _add(k):
+        if k and k not in keys:
+            keys.append(k)
+
+    _add(raw)
+    w = (wire or "").strip().lower()
+    if w:
+        _add(w)
+        _add(f"{AIDEN_GW_PROVIDER}/{w}")
+    return keys
+
+
+def mark_aiden_model_cooldown(model_spec, *, reason="", ttl_secs=AIDEN_61_COOLDOWN_SECS, until=None):
     """Put `model_spec` into temporary cooldown and return the expiry epoch timestamp."""
-    key = str(model_spec or "").strip().lower()
-    until = time.time() + max(1.0, float(ttl_secs))
-    if key:
+    keys = _aiden_model_cooldown_keys(model_spec)
+    if until is not None:
+        exp = float(until)
+    else:
+        exp = time.time() + max(1.0, float(ttl_secs))
+    if keys:
+        entry = {"until": exp, "reason": str(reason or "")}
         with _AIDEN_ROUTE_LOCK:
-            _AIDEN_MODEL_COOLDOWNS[key] = {"until": until, "reason": str(reason or "")}
-    return until
+            for key in keys:
+                _AIDEN_MODEL_COOLDOWNS[key] = dict(entry)
+    return exp
+
+
+def get_aiden_model_cooldown_info(model_spec):
+    """Return unexpired `{'until': float, 'reason': str}` for `model_spec`, pruning expired entries."""
+    keys = _aiden_model_cooldown_keys(model_spec)
+    if not keys:
+        return None
+    now = time.time()
+    best = None
+    with _AIDEN_ROUTE_LOCK:
+        for key in keys:
+            entry = _AIDEN_MODEL_COOLDOWNS.get(key)
+            if not entry:
+                continue
+            until = float(entry.get("until") or 0.0)
+            if until > now:
+                if best is None or until > best["until"]:
+                    best = {"until": until, "reason": str(entry.get("reason") or "")}
+            else:
+                _AIDEN_MODEL_COOLDOWNS.pop(key, None)
+    return best
 
 
 def is_aiden_model_in_cooldown(model_spec):
     """Return True if `model_spec` is currently in cooldown, pruning expired entries."""
-    key = str(model_spec or "").strip().lower()
-    if not key:
-        return False
+    return get_aiden_model_cooldown_info(model_spec) is not None
+
+
+def aiden_model_quota_reset_at(wire_model, *, force=False):
+    """Read `resetsAt` epoch seconds from local Aiden `/v2/quota?model=...`; fail-open to `None`."""
+    _, parsed_wire = parse_model_spec(wire_model, known_providers=())
+    wire = (parsed_wire or str(wire_model or "")).strip()
+    if not wire:
+        return None
+    base_url = _read_aiden_gw_config()
+    if not base_url:
+        return None
+    if _is_loopback_base_url(base_url):
+        try:
+            if not _loopback_listening(base_url):
+                return None
+        except Exception:
+            return None
+    try:
+        origin = _aiden_gateway_origin(base_url)
+        quota_url = f"{origin}/v2/quota?model={quote(wire, safe='')}"
+        if force:
+            quota_url += "&refresh=true"
+        payload = _fetch_aiden_json(quota_url, timeout=1.5)
+    except Exception:
+        return None
+
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if isinstance(rows, dict):
+        rows = [rows]
+    elif rows is None and isinstance(payload, dict) and (payload.get("model") or payload.get("id")):
+        rows = [payload]
+    if not isinstance(rows, list):
+        return None
+
+    wire_lower = wire.lower()
+    match = None
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("model") or row.get("id") or "").strip().lower()
+        if name == wire_lower:
+            match = row
+            break
+    if match is None:
+        return None
+
+    win = _extract_aiden_quota_window(match)
+    if isinstance(win, dict):
+        resets_at = _finite_number(win.get("resetsAt"))
+        if resets_at is not None:
+            return float(resets_at)
+    fallback_reset = _parse_aiden_epoch_seconds(
+        match.get("quota_reset_time_ms"),
+        match.get("quota_reset_time") or match.get("quota_next_refresh_time") or match.get("resetsAt"),
+    )
+    return float(fallback_reset) if fallback_reset is not None else None
+
+
+def mark_aiden_model_exhausted(model_spec, *, reason="", fallback_ttl_secs=AIDEN_61_COOLDOWN_SECS):
+    """Cooldown `model_spec` until its exact 24h Aiden quota reset timestamp, falling back to TTL."""
     now = time.time()
-    with _AIDEN_ROUTE_LOCK:
-        entry = _AIDEN_MODEL_COOLDOWNS.get(key)
-        if not entry:
-            return False
-        if entry["until"] > now:
-            return True
-        _AIDEN_MODEL_COOLDOWNS.pop(key, None)
-        return False
+    _, parsed_wire = parse_model_spec(model_spec, known_providers=())
+    wire = (parsed_wire or str(model_spec or "")).strip()
+    resets_at = None
+    if wire:
+        try:
+            resets_at = aiden_model_quota_reset_at(wire)
+        except Exception:
+            resets_at = None
+    if resets_at is not None and now < resets_at <= now + 86700.0:
+        until = float(resets_at)
+        source = "quota_reset"
+    else:
+        until = now + max(1.0, float(fallback_ttl_secs))
+        source = "ttl"
+    mark_aiden_model_cooldown(model_spec, reason=reason, until=until)
+    return until, source
 
 
 def clear_aiden_model_cooldowns():
@@ -1827,6 +1965,7 @@ class AppServerBridge:
         self.latest_agent_text = ""
         self._slot_pool = "worker"
         self._slot_lease = None
+        self._resolved_provider = None
         self._process_pgid = None
         self.slot_acquired = threading.Event()
         self.interrupt_requested = _BridgeInterruptEvent()
@@ -2835,6 +2974,14 @@ class AppServerBridge:
                     self._turn_error_http_status = (
                         err_http_status if err_http_status is not None else self._last_turn_error_http_status
                     )
+                    if (
+                        _coerce_http_status(self._turn_error_http_status) == 429
+                        or is_model_queue_or_quota_error(self.turn_error)
+                    ):
+                        concurrency.record_upstream_rate_limit(
+                            "codex_bridge",
+                            provider=getattr(self, "_resolved_provider", None),
+                        )
                     if not self._defer_terminal_error:
                         self.changed(
                             status="failed",
@@ -2955,6 +3102,8 @@ class AppServerBridge:
             channel = resolve_codex_launch_channel(
                 model=self.model, model_provider=self.model_provider, codex_profile=self.codex_profile,
             )
+            if not self._resolved_provider and channel.get("model_provider"):
+                self._resolved_provider = channel.get("model_provider")
             self._wire_model = wire_model = channel["wire_model"]
             cmd = self._launch_command(codex, channel, env)
             with self.log_path.open("ab") as errors:

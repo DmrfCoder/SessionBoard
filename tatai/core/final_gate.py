@@ -162,6 +162,39 @@ def _validate_company_review_target(target, team_cfg):
     return channel
 
 
+def _is_aiden_channel_target(target):
+    if not isinstance(target, dict) or target.get('host') != 'codex':
+        return False
+    provider = (target.get('model_provider') or '').strip()
+    if provider == app_server_bridge.AIDEN_GW_PROVIDER:
+        return True
+    parse_spec = getattr(app_server_bridge, 'parse_model_spec', None)
+    explicit_provider = parse_spec(target.get('model'))[0] if callable(parse_spec) else None
+    return explicit_provider == app_server_bridge.AIDEN_GW_PROVIDER
+
+
+def _mark_aiden_company_exhausted(target, reason='', *, force=False):
+    if not _is_aiden_channel_target(target):
+        return False
+    model = (target.get('model') or '').strip()
+    if not model:
+        return False
+    reason_text = str(reason or '')
+    if not force:
+        is_queue_err = getattr(app_server_bridge, 'is_aiden_queue_or_quota_error', None)
+        if callable(is_queue_err) and not is_queue_err(reason_text):
+            return False
+    mark_exhausted = getattr(app_server_bridge, 'mark_aiden_model_exhausted', None)
+    if callable(mark_exhausted):
+        mark_exhausted(model, reason=reason_text[:160])
+        return True
+    mark_cooldown = getattr(app_server_bridge, 'mark_aiden_model_cooldown', None)
+    if callable(mark_cooldown):
+        mark_cooldown(model, reason=reason_text[:160])
+        return True
+    return False
+
+
 def _company_review_candidate(role, team_cfg, *, effort, session_aiden_degraded=False, exclude_aiden_models=()):
     target = {
         'host': role.get('host'), 'harness': 'cli', 'effort': effort,
@@ -180,6 +213,36 @@ def _company_review_candidate(role, team_cfg, *, effort, session_aiden_degraded=
     ):
         return None
     return target
+
+
+def _iter_company_role_candidates(
+    team_cfg,
+    *,
+    effort,
+    session_aiden_degraded=False,
+    exclude_aiden_models=(),
+):
+    candidates = []
+    seen = set()
+    for role in teams.active_roles(team_cfg):
+        if not role.get('enabled', True):
+            continue
+        host = role.get('host')
+        for channel in teams.role_company_channel_targets(role):
+            spec = {**channel, 'host': host}
+            target = _company_review_candidate(
+                spec, team_cfg, effort=effort,
+                session_aiden_degraded=session_aiden_degraded,
+                exclude_aiden_models=exclude_aiden_models,
+            )
+            if target is None:
+                continue
+            key = (target['model'], target['model_provider'], target['codex_profile'])
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append(target)
+    return candidates
 
 
 def resolve_gate_target(
@@ -201,21 +264,33 @@ def resolve_gate_target(
             'same_family_fallback': False,
         }
         if _codex_cli_available():
-            roles = [role for role in teams.active_roles(team_cfg) if role.get('enabled', True)]
-            roles.sort(key=lambda role: (
-                not role.get('codex_profile'),
-                role.get('model_provider') != 'aiden_gw' and not (role.get('model') or '').startswith('aiden_gw/'),
-            ))
+            role_candidates = _iter_company_role_candidates(
+                team_cfg, effort='low',
+                session_aiden_degraded=session_aiden_degraded,
+                exclude_aiden_models=exclude_aiden_models,
+            )
+            role_candidates.sort(key=lambda item: (0 if _is_aiden_channel_target(item) else 1,))
+            ordered = []
+            seen = set()
             explicit_target = {**raw_config, **config} if isinstance(raw_config, dict) else config
             if explicit_target['host'] == 'auto':
                 explicit_target = dict(explicit_target, host='codex')
-            for candidate in (explicit_target, *roles):
-                target = _company_review_candidate(
-                    candidate, team_cfg, effort='low',
-                    session_aiden_degraded=session_aiden_degraded, exclude_aiden_models=exclude_aiden_models,
-                )
-                if target is not None:
-                    return {**target, **gate_fields}
+            explicit_candidate = _company_review_candidate(
+                explicit_target, team_cfg, effort='low',
+                session_aiden_degraded=session_aiden_degraded,
+                exclude_aiden_models=exclude_aiden_models,
+            )
+            for item in ([explicit_candidate] if explicit_candidate is not None else []) + role_candidates:
+                key = (item['model'], item['model_provider'], item['codex_profile'])
+                if key in seen:
+                    continue
+                seen.add(key)
+                ordered.append({**item, **gate_fields})
+            if ordered:
+                primary = dict(ordered[0])
+                if len(ordered) > 1:
+                    primary['fallback_targets'] = [dict(alt) for alt in ordered[1:]]
+                return primary
         return {
             **gate_fields, 'host': 'codex', 'harness': 'cli', 'model': '', 'effort': 'low',
             '_company_review_config': _company_review_config({}, team_cfg),
@@ -1179,6 +1254,64 @@ def evaluate(
     attempt_target, attempt_timeout = target, effective_timeout
     aiden_hops, non_aiden_attempts, attempt = 0, 0, 0
     try:
+        if company_cfg is not None:
+            raw_candidates = [target, *(target.get('fallback_targets') or ())]
+            company_candidates = []
+            seen_keys = set()
+            for cand in raw_candidates:
+                if not isinstance(cand, dict):
+                    continue
+                key = (cand.get('model') or '', cand.get('model_provider') or '', cand.get('codex_profile') or '')
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                company_candidates.append({**cand, 'gate_tier': effective_tier})
+            last_error_msg = ''
+            for idx, cand in enumerate(company_candidates):
+                if cand.get('company_channel_unavailable'):
+                    last_error_msg = str(cand['company_channel_unavailable'])[:300]
+                    continue
+                try:
+                    _validate_company_review_target(cand, company_cfg)
+                except (RuntimeError, app_server_bridge.BridgeError, OSError, ValueError) as exc:
+                    last_error_msg = str(exc)[:300]
+                    continue
+                if idx > 0:
+                    if _is_aiden_channel_target(cand) and app_server_bridge.is_aiden_model_in_cooldown(cand.get('model')):
+                        continue
+                    telemetry.update(fallback_used=True, fallback_target=cand)
+                attempt += 1
+                telemetry['attempt_count'] = attempt
+                telemetry['model'] = cand.get('model')
+                telemetry['model_provider'] = cand.get('model_provider')
+                telemetry['aiden_route_tier'] = cand.get('aiden_route_tier')
+                try:
+                    return run_attempt(cand, effective_timeout, telemetry if attempt == 1 else None)
+                except InterruptedError:
+                    raise
+                except subprocess.TimeoutExpired as exc:
+                    telemetry['timed_out'] = True
+                    detail = _gate_error_detail(exc, cand, attempt)
+                    errors.append(detail)
+                    if stop_event is not None and stop_event.is_set():
+                        raise InterruptedError('协同任务已停止') from exc
+                    _mark_aiden_company_exhausted(cand, exc, force=True)
+                    last_error_msg = f'审查命令超过 {effective_timeout} 秒'
+                except (app_server_bridge.BridgeError, OSError, ValueError, RuntimeError) as exc:
+                    detail = _gate_error_detail(exc, cand, attempt)
+                    errors.append(detail)
+                    if isinstance(exc, ValueError):
+                        if isinstance(exc, json.JSONDecodeError):
+                            return _review_error('无法启动审查命令或读取结构化裁决')
+                        return _review_error(str(exc)[:300])
+                    _mark_aiden_company_exhausted(cand, detail)
+                    last_error_msg = (
+                        '无法启动审查命令或读取结构化裁决'
+                        if isinstance(exc, (OSError, json.JSONDecodeError))
+                        else str(exc)[:300]
+                    )
+            return _review_error(last_error_msg or (errors[-1] if errors else '审查未返回结果'))
+
         while attempt < 4:
             attempt += 1
             telemetry['attempt_count'] = attempt

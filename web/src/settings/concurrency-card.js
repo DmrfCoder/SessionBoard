@@ -1,7 +1,8 @@
 import {createLatestSettingsLoad, fetchConcurrencySettings, updateConcurrencySettings} from './api.js';
 import {el, badge, noticeBox, errorMessage} from './dom.js';
 
-const PRESETS = [6, 8, 12, 16];
+const CODEX_PRESETS = [8, 12, 16, 24];
+const AGY_PRESETS = [6, 8, 12, 16];
 const MODE_LABELS = {
   expanded: '空闲全速',
   recovering: '平滑恢复中',
@@ -66,7 +67,7 @@ export function createConcurrencySection({net, doc, onNotify}) {
     }
   }
 
-  function renderLimitRow({label, field, currentVal, getDraft, setDraft, minLimit, maxLimit, locked}) {
+  function renderLimitRow({label, field, currentVal, getDraft, setDraft, minLimit, maxLimit, presets, locked}) {
     const input = el(doc, 'input', {
       type: 'number',
       className: 'cn-input',
@@ -92,7 +93,7 @@ export function createConcurrencySection({net, doc, onNotify}) {
     });
     input.style.width = '72px';
 
-    const presetButtons = PRESETS.map((val) => el(doc, 'button', {
+    const presetButtons = presets.filter((val) => val >= minLimit && val <= maxLimit).map((val) => el(doc, 'button', {
       type: 'button',
       className: `cn-btn cn-btn-secondary${Number(currentVal) === val ? ' active' : ''}`,
       disabled: saving || locked,
@@ -124,7 +125,7 @@ export function createConcurrencySection({net, doc, onNotify}) {
   function renderCard() {
     if (!state) return null;
     const minLimit = Number(state.min_limit) || 2;
-    const maxLimit = Number(state.max_limit) || 24;
+    const maxLimit = Number(state.max_limit) || 32;
     const dynamic = state.dynamic_enabled !== false;
     const res = state.resource || {};
     const modeLabel = MODE_LABELS[res.mode] || (dynamic ? '动态调控' : '固定上限');
@@ -156,6 +157,7 @@ export function createConcurrencySection({net, doc, onNotify}) {
       setDraft: (v) => { draftCodex = v; },
       minLimit,
       maxLimit,
+      presets: CODEX_PRESETS,
       locked: Boolean(state.env_override),
     });
 
@@ -166,10 +168,14 @@ export function createConcurrencySection({net, doc, onNotify}) {
       getDraft: () => draftAgy,
       setDraft: (v) => { draftAgy = v; },
       minLimit,
-      maxLimit,
+      maxLimit: Number(state.max_limit_antigravity) || 24,
+      presets: AGY_PRESETS,
       locked: Boolean(state.env_override_antigravity),
     });
 
+    const poolText = Object.entries(state.provider_pools || {}).filter(([key, pool]) =>
+      ['aiden', 'ark', 'official'].includes(key) && (pool.rate_limited || Number(pool.active) > 0))
+      .map(([key, pool]) => `${{aiden: 'Aiden', ark: 'Ark', official: '官方'}[key]} ${pool.active || 0}/${pool.effective_limit ?? pool.limit ?? maxLimit}${pool.rate_limited ? '（限流退避）' : ''}`).join(' · ');
     const envWarnings = [];
     if (state.env_override) envWarnings.push(`Codex 已由环境变量锁定为 ${state.env_override}`);
     if (state.env_override_antigravity) envWarnings.push(`Antigravity 已由环境变量锁定为 ${state.env_override_antigravity}`);
@@ -183,9 +189,9 @@ export function createConcurrencySection({net, doc, onNotify}) {
       ),
       el(doc, 'p', {
         className: 'cn-muted',
-        text: '根据本机 CPU 负载、内存压力与上游限流情况动态伸缩实际并发，不强杀在途任务；槽位满时只要前面任务仍在正常推进即自动持续排队，前台对话各保留 2 个专用槽位。',
+        text: '根据本机 CPU 负载、内存压力与上游限流情况动态伸缩实际并发，不强杀在途任务；槽位满时只要前面任务仍在正常推进即自动持续排队，前台对话与主控按容量自动预留专用槽位，上游通道独立限流退避。',
       }),
-      el(doc, 'p', {className: 'cn-muted', text: `${cpuText} · ${memText}`}),
+      el(doc, 'p', {className: 'cn-muted', text: `${cpuText} · ${memText}${poolText ? ` · ${poolText}` : ''}`}),
       el(doc, 'div', {
         className: 'cn-segmented',
         attrs: {role: 'group', 'aria-label': '并发调控模式'},

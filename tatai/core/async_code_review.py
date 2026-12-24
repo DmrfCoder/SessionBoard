@@ -228,20 +228,11 @@ def select_reviewer_target(
                 model_provider=bindings.get('model_provider') or '',
             ) if model else 'other')
         company_candidates = []
-        seen_routes = set()
-        for role in teams.active_roles(team_cfg):
-            if not role.get('enabled', True):
-                continue
-            target = final_gate._company_review_candidate(
-                role, team_cfg, effort='medium',
-                session_aiden_degraded=session_aiden_degraded, exclude_aiden_models=exclude_aiden_models,
-            )
-            if target is None:
-                continue
-            binding = (target['model'], target['model_provider'], target['codex_profile'])
-            if binding in seen_routes:
-                continue
-            seen_routes.add(binding)
+        for target in final_gate._iter_company_role_candidates(
+            team_cfg, effort='medium',
+            session_aiden_degraded=session_aiden_degraded,
+            exclude_aiden_models=exclude_aiden_models,
+        ):
             family = team_policy.model_family(
                 target['model'], target['host'], codex_profile=target['codex_profile'],
                 model_provider=target['model_provider'],
@@ -254,7 +245,9 @@ def select_reviewer_target(
                 and family != 'other' and family not in writer_families,
             )
             company_candidates.append(target)
-        company_candidates.sort(key=lambda target: (not target['heterogeneous'], not target['codex_profile']))
+        company_candidates.sort(
+            key=lambda target: (not target['heterogeneous'], not final_gate._is_aiden_channel_target(target)),
+        )
         if not company_candidates:
             return None
         return dict(company_candidates[0], fallback_targets=company_candidates[1:])
@@ -581,10 +574,14 @@ def schedule_async_code_review(
             for candidate in candidates:
                 if not _is_job_current(root_session_id, job_id, stop_event):
                     return
+                if company_only:
+                    try:
+                        final_gate._validate_company_review_target(candidate, team_cfg)
+                    except (RuntimeError, app_server_bridge.BridgeError, OSError, ValueError) as exc:
+                        last_error = str(exc)[:300]
+                        continue
                 try:
                     if callable(runner):
-                        if company_only:
-                            final_gate._validate_company_review_target(candidate, team_cfg)
                         raw = runner(
                             candidate,
                             cwd,
@@ -617,15 +614,11 @@ def schedule_async_code_review(
                     return
                 except Exception as exc:
                     last_error = str(exc)[:300]
-                    cand_model = candidate.get('model') or ''
-                    is_aiden_cand = (
-                        candidate.get('model_provider') == app_server_bridge.AIDEN_GW_PROVIDER
-                        or app_server_bridge.parse_model_spec(cand_model)[0] == app_server_bridge.AIDEN_GW_PROVIDER
+                    final_gate._mark_aiden_company_exhausted(
+                        candidate,
+                        last_error,
+                        force=isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)),
                     )
-                    if is_aiden_cand and app_server_bridge.is_aiden_queue_or_quota_error(last_error):
-                        app_server_bridge.mark_aiden_model_cooldown(cand_model, reason=last_error[:160])
-                    if company_only and teams.company_channel_on_unavailable(team_cfg) == 'pause':
-                        break
 
             duration_ms = round((time.monotonic() - started_mono) * 1000)
             with emit_lock:

@@ -270,7 +270,7 @@
           "pause_after": false,
           "enabled": true,
           "optional": false,
-          "prompt": "负责主力业务编码、核心模块和复杂重构，补齐必要单测并提供变更文件和自检结果。部署回测工单负责复杂部署与深层日志排障，回传原始证据。"
+          "prompt": "负责主力业务编码、核心模块和复杂重构，补齐必要单测并提供变更文件和自检结果。部署回测工单负责复杂部署与深层日志排障，回传原始证据。远程 SSH、查库或读日志须合并为 1–2 次批量脚本一次拉齐，严禁逐条发零散命令或用终端做时间换算。"
         },
         {
           "id": "1-2",
@@ -290,7 +290,7 @@
           "pause_after": false,
           "enabled": true,
           "optional": false,
-          "prompt": "按明确文件边界完成 1–2 文件小修，或执行既定部署与回测脚本。收到只读调研工单时扫描代码和配置，回传精简现状与关键路径。"
+          "prompt": "按明确文件边界完成 1–2 文件小修，或执行既定部署与回测脚本。收到只读调研工单时扫描代码和配置，回传精简现状与关键路径。远程 SSH、查库或读日志须合并为 1–2 次批量脚本一次拉齐，严禁逐条发零散命令或用终端做时间换算。"
         },
         {
           "id": "operator",
@@ -392,7 +392,7 @@
           "color": "#7c3aed",
           "host": "codex",
           "harness": "cli",
-          "model": "",
+          "model": "aiden_gw/gemini-4-neon",
           "effort": "high",
           "level": "2-2",
           "permission_mode": "write",
@@ -404,8 +404,8 @@
           "enabled": true,
           "optional": false,
           "prompt": "负责一线答疑、查证和局部小修。受委派时限于局部只读调研（mode=\"research\"）或独立审查（mode=\"review\"）。执行独立审查时只读 git diff 与 scope 改动文件及直接关联测试，PASS 用 3–5 行收口，REVISE 只列阻塞缺陷与最小改点。",
-          "model_provider": "",
-          "codex_profile": "ark-coding-plan"
+          "model_provider": "aiden_gw",
+          "codex_profile": ""
         },
         {
           "id": "2-1",
@@ -414,7 +414,7 @@
           "color": "#0f766e",
           "host": "codex",
           "harness": "cli",
-          "model": "",
+          "model": "aiden_gw/gpt-6.1-sol",
           "effort": "medium",
           "level": "2-1",
           "permission_mode": "write",
@@ -425,9 +425,17 @@
           "pause_after": false,
           "enabled": true,
           "optional": false,
-          "prompt": "负责主力业务编码、核心模块和复杂重构，补齐必要单测并提供变更文件和自检结果。部署回测工单负责复杂部署与深层日志排障，回传原始证据。",
-          "model_provider": "",
-          "codex_profile": "ark-coding-plan"
+          "prompt": "负责主力业务编码、核心模块和复杂重构，补齐必要单测并提供变更文件和自检结果。部署回测工单负责复杂部署与深层日志排障，回传原始证据。远程 SSH、查库或读日志须合并为 1–2 次批量脚本一次拉齐，严禁逐条发零散命令或用终端做时间换算。",
+          "model_provider": "aiden_gw",
+          "codex_profile": "",
+          "fallback_channels": [
+            {
+              "model": "gpt-6.2-sol",
+              "model_provider": "",
+              "codex_profile": "ark-coding-plan",
+              "effort": "medium"
+            }
+          ]
         },
         {
           "id": "1-2",
@@ -436,7 +444,7 @@
           "color": "#0284c7",
           "host": "codex",
           "harness": "cli",
-          "model": "",
+          "model": "aiden_gw/gpt-6.1-sol",
           "effort": "medium",
           "level": "1-2",
           "permission_mode": "write",
@@ -447,9 +455,17 @@
           "pause_after": false,
           "enabled": true,
           "optional": false,
-          "prompt": "按明确文件边界完成 1–2 文件小修，或执行既定部署与回测脚本。收到只读调研工单时扫描代码和配置，回传精简现状与关键路径。",
-          "model_provider": "",
-          "codex_profile": "ark-coding-plan"
+          "prompt": "按明确文件边界完成 1–2 文件小修，或执行既定部署与回测脚本。收到只读调研工单时扫描代码和配置，回传精简现状与关键路径。远程 SSH、查库或读日志须合并为 1–2 次批量脚本一次拉齐，严禁逐条发零散命令或用终端做时间换算。",
+          "model_provider": "aiden_gw",
+          "codex_profile": "",
+          "fallback_channels": [
+            {
+              "model": "gpt-6.2-sol",
+              "model_provider": "",
+              "codex_profile": "ark-coding-plan",
+              "effort": "medium"
+            }
+          ]
         },
         {
           "id": "operator",
@@ -458,7 +474,7 @@
           "color": "#059669",
           "host": "codex",
           "harness": "cli",
-          "model": "",
+          "model": "aiden_gw/gpt-6.1-terra",
           "effort": "medium",
           "level": "1-2",
           "permission_mode": "standard",
@@ -470,8 +486,16 @@
           "enabled": true,
           "optional": false,
           "prompt": "负责 macOS 桌面应用与 Web 浏览器操作、点击、填表和终态截图，截图保存到工作区 .ui-audit/。Web 页面优先用内置浏览器，严禁干扰用户系统浏览器；若内置浏览器不可用，降级用独立临时目录无头浏览器完成核验并保存截图。回报操作步骤、实际现象和截图路径。严禁修改业务源码，手机真机和服务端日志排障由对应角色处理。",
-          "model_provider": "",
-          "codex_profile": "ark-coding-plan"
+          "model_provider": "aiden_gw",
+          "codex_profile": "",
+          "fallback_channels": [
+            {
+              "model": "gpt-6.2-sol",
+              "model_provider": "",
+              "codex_profile": "ark-coding-plan",
+              "effort": "medium"
+            }
+          ]
         },
         {
           "id": "qa",
@@ -480,7 +504,7 @@
           "color": "#16a34a",
           "host": "codex",
           "harness": "cli",
-          "model": "",
+          "model": "aiden_gw/gpt-6.1-sol",
           "effort": "medium",
           "level": "1-2",
           "permission_mode": "standard",
@@ -492,8 +516,16 @@
           "enabled": true,
           "optional": true,
           "prompt": "负责 Android 本地手机与云真机功能测试、装包交互和终态 UI 截图，截图保存到工作区 .ui-audit/。严禁修改业务源码，常规脚本回测交给 @1-2，复杂部署与深层排障交给 @2-1。用完云真机必须核验归还。",
-          "model_provider": "",
-          "codex_profile": "ark-coding-plan"
+          "model_provider": "aiden_gw",
+          "codex_profile": "",
+          "fallback_channels": [
+            {
+              "model": "gpt-6.2-sol",
+              "model_provider": "",
+              "codex_profile": "ark-coding-plan",
+              "effort": "medium"
+            }
+          ]
         }
       ],
       "channel_policy": {

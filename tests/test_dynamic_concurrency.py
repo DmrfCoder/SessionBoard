@@ -121,6 +121,118 @@ class DynamicConcurrencyTests(unittest.TestCase):
         finally:
             first.release()
 
+    def test_codex_ceiling_up_to_32_and_priority_reserve_scaling(self):
+        self.assertEqual(concurrency.MAX_CODEX_BRIDGES_SETTING, 32)
+        self.assertEqual(concurrency.MAX_ANTIGRAVITY_TURNS_SETTING, 24)
+        self.assertEqual(concurrency._codex_bridge_priority_reserve(12), 2)
+        self.assertEqual(concurrency._codex_bridge_priority_reserve(16), 4)
+        self.assertEqual(concurrency._codex_bridge_priority_reserve(24), 6)
+        self.assertEqual(concurrency._codex_bridge_priority_reserve(32), 6)
+        self.assertEqual(concurrency.derived_worker_limit(12, concurrency._codex_bridge_priority_reserve(12)), 10)
+        self.assertEqual(concurrency.derived_worker_limit(24, concurrency._codex_bridge_priority_reserve(24)), 18)
+        self.assertEqual(concurrency.derived_worker_limit(32, concurrency._codex_bridge_priority_reserve(32)), 26)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            with concurrency._SETTINGS_LOCK:
+                saved_cache = dict(concurrency._SETTINGS_CACHE)
+
+            def _restore_cache():
+                with concurrency._SETTINGS_LOCK:
+                    concurrency._SETTINGS_CACHE.clear()
+                    concurrency._SETTINGS_CACHE.update(saved_cache)
+
+            self.addCleanup(_restore_cache)
+            self.addCleanup(concurrency.reset_provider_rate_limits)
+
+            with patch.object(concurrency, '_resolve_settings_data_dir', return_value=data_dir):
+                updated = concurrency.set_concurrency_settings(data_dir, max_codex_bridges=32, dynamic_enabled=False)
+                self.assertEqual(updated['max_codex_bridges'], 32)
+                with self.assertRaises(ValueError):
+                    concurrency.set_concurrency_settings(data_dir, max_codex_bridges=33)
+
+                payload = concurrency.concurrency_settings_payload(data_dir)
+                self.assertEqual(payload['max_limit'], 32)
+                self.assertEqual(payload['max_limit_antigravity'], 24)
+                self.assertIn('provider_pools', payload)
+                self.assertEqual(set(payload['provider_pools']), {'aiden', 'ark', 'official'})
+                for pool_info in payload['provider_pools'].values():
+                    self.assertIn('active_total', pool_info)
+                    self.assertIn('limit_total', pool_info)
+                    self.assertIn('rate_limited', pool_info)
+
+                # Verify 24 slots yields worker=18 (priority reserve=6)
+                concurrency.set_concurrency_settings(data_dir, max_codex_bridges=24, dynamic_enabled=False)
+                with patch.dict('os.environ', {}, clear=False):
+                    import os
+                    saved_b = os.environ.pop('TOWER_MAX_CODEX_BRIDGES', None)
+                    saved_w = os.environ.pop('TOWER_MAX_CODEX_BRIDGE_WORKERS', None)
+                    try:
+                        p24 = concurrency.concurrency_settings_payload(data_dir)
+                        self.assertEqual(p24['effective_codex_total'], 24)
+                        self.assertEqual(p24['effective_codex_worker'], 18)
+                    finally:
+                        if saved_b is not None:
+                            os.environ['TOWER_MAX_CODEX_BRIDGES'] = saved_b
+                        if saved_w is not None:
+                            os.environ['TOWER_MAX_CODEX_BRIDGE_WORKERS'] = saved_w
+
+    def test_provider_buckets_isolate_429_backoff_and_atomic_slot_acquire_release(self):
+        self.assertEqual(concurrency.codex_provider_bucket('aiden_gw'), 'aiden')
+        self.assertEqual(concurrency.codex_provider_bucket(None), 'official')
+        self.assertEqual(concurrency.codex_provider_bucket(''), 'official')
+        self.assertEqual(concurrency.codex_provider_bucket('openai'), 'official')
+        self.assertEqual(concurrency.codex_provider_bucket('ark'), 'ark')
+        self.assertEqual(concurrency.codex_provider_bucket('volcengine_ark'), 'ark')
+
+        self.addCleanup(concurrency.reset_provider_rate_limits)
+        concurrency.reset_provider_rate_limits()
+
+        with patch.dict('os.environ', {'TOWER_MAX_CODEX_BRIDGES': '6', 'TOWER_MAX_CONCURRENT_WORKERS': '10'}):
+            # 1. Aiden 429 throttles only aiden, never ark or official
+            concurrency.record_upstream_rate_limit('codex_bridge', cooldown_secs=60.0, provider='aiden_gw')
+            pstats = concurrency.codex_provider_runtime_stats()
+            self.assertTrue(pstats['codex_aiden']['rate_limited'])
+            self.assertEqual(pstats['codex_aiden']['limit_total'], 4)
+            self.assertFalse(pstats['codex_ark']['rate_limited'])
+            self.assertEqual(pstats['codex_ark']['limit_total'], 6)
+            self.assertFalse(pstats['codex_official']['rate_limited'])
+            self.assertEqual(pstats['codex_official']['limit_total'], 6)
+
+            # Throttle aiden down to floor (2 total -> 1 worker)
+            concurrency.record_upstream_rate_limit('codex_bridge', cooldown_secs=60.0, provider='aiden_gw')
+            self.assertEqual(concurrency.codex_provider_runtime_stats()['codex_aiden']['limit_total'], 2)
+
+            # Acquire 1 aiden worker slot -> saturates aiden worker limit (1/1)
+            a1 = concurrency.acquire_codex_bridge_slot(lane='worker', provider='aiden_gw', timeout=0.1)
+            self.addCleanup(a1.release)
+            with self.assertRaises(concurrency.SlotTimeoutError):
+                concurrency.acquire_codex_bridge_slot(lane='worker', provider='aiden_gw', timeout=0.03)
+
+            # Ark worker still acquires immediately without being blocked by aiden 429
+            k1 = concurrency.acquire_codex_bridge_slot(lane='worker', provider='ark', timeout=0.1)
+            k2 = concurrency.acquire_codex_bridge_slot(lane='worker', provider='ark', timeout=0.1)
+            self.addCleanup(k1.release)
+            self.addCleanup(k2.release)
+
+            # Reverse isolation: ark 429 does not affect official
+            concurrency.record_upstream_rate_limit('codex_bridge', cooldown_secs=60.0, provider='ark')
+            pstats2 = concurrency.codex_provider_runtime_stats()
+            self.assertTrue(pstats2['codex_ark']['rate_limited'])
+            self.assertEqual(pstats2['codex_ark']['limit_total'], 4)
+            self.assertFalse(pstats2['codex_official']['rate_limited'])
+            self.assertEqual(pstats2['codex_official']['limit_total'], 6)
+
+            # Release all leases and verify zero leaks across all 3 layers
+            a1.release()
+            a1.release()  # idempotent
+            k1.release()
+            k2.release()
+            self.assertEqual(concurrency.codex_bridge_limiter().stats()['active_total'], 0)
+            self.assertEqual(concurrency.global_worker_limiter().stats()['active_total'], 0)
+            self.assertEqual(concurrency.codex_provider_limiter('aiden_gw').stats()['active_total'], 0)
+            self.assertEqual(concurrency.codex_provider_limiter('ark').stats()['active_total'], 0)
+
 
 if __name__ == '__main__':
     unittest.main()

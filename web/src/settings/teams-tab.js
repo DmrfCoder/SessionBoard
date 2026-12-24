@@ -414,6 +414,33 @@ export function createTeamsTab({net, doc, onNotify}) {
     return section;
   }
 
+  function renderFallbackChannels(role) {
+    if (!role.fallback_channels?.length) delete role.fallback_channels;
+    const channels = role.fallback_channels || [];
+    const section = el(doc, 'div', {className: 'tm-field tm-field-full', dataset: {section: 'role-fallback-channels'}},
+      el(doc, 'strong', {}, '备用公司通道（主通道额度耗尽时按序自动降级，留空即不兜底）'));
+    if (!channels.length) section.append(el(doc, 'p', {className: 'cn-muted'}, '当前不兜底（主通道额度耗尽时暂停）'));
+    channels.forEach((channel, index) => {
+      const row = el(doc, 'div', {className: 'tm-grid-2', dataset: {fallbackIndex: String(index)}},
+        renderChannelField('备用 Codex 档案', 'codex_profile', channel, codexChannels.profiles, '默认（无档案）'),
+        renderChannelField('备用服务商', 'model_provider', channel, codexChannels.providers, '默认'),
+        el(doc, 'input', {type: 'text', className: 'cn-input', value: channel.model || '', placeholder: '如：gpt-6.2-sol',
+          dataset: {fallbackField: 'model'}, on: {input: (e) => { channel.model = e.target.value.trim(); dirty = true; }}}),
+        makeSelect(doc, [['', '沿用主档位'], ...EFFORT_OPTIONS.filter(([value]) => value && value !== 'max')], channel.effort || '',
+          (value) => { channel.effort = value; dirty = true; }, 'cn-select', {dataset: {fallbackField: 'effort'}}),
+        el(doc, 'button', {type: 'button', className: 'cn-btn cn-btn-secondary', dataset: {action: 'delete-fallback-channel'},
+          on: {click: () => { channels.splice(index, 1); if (!channels.length) delete role.fallback_channels; dirty = true; render(); }}}, '删除备用通道'));
+      section.append(row);
+    });
+    section.append(el(doc, 'button', {type: 'button', className: 'cn-btn cn-btn-secondary', disabled: channels.length >= 4,
+      dataset: {action: 'add-fallback-channel'}, on: {click: () => {
+        if (channels.length >= 4) return;
+        role.fallback_channels = [...channels, {codex_profile: '', model_provider: '', model: '', effort: ''}];
+        dirty = true; render();
+      }}}, '+ 添加备用公司通道'));
+    return section;
+  }
+
   function renderRoleEditorCard(preset, role, rIdx) {
     const isEnabled = role.enabled !== false;
     const card = el(doc, 'div', {className: 'tm-role-card' + (isEnabled ? '' : ' is-disabled'), dataset: {tone: role.color || '#2563eb'}});
@@ -582,6 +609,7 @@ export function createTeamsTab({net, doc, onNotify}) {
           if (v !== 'codex') {
             delete role.codex_profile;
             delete role.model_provider;
+            delete role.fallback_channels;
           }
           dirty = true;
           render();
@@ -615,6 +643,8 @@ export function createTeamsTab({net, doc, onNotify}) {
         renderChannelField('服务商 (Provider)', 'model_provider', role, codexChannels.providers, '默认'),
       ));
     }
+
+    if (preset.channel_policy?.mode === 'company_only' && role.host === 'codex') card.append(renderFallbackChannels(role));
 
     const hintNode = renderHostHintBox(role.host || 'codex');
     if (hintNode) card.append(hintNode);
