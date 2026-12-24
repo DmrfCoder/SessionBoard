@@ -3019,6 +3019,24 @@ _AIDEN_COMPANY_UNAVAILABLE = {
 _company_channel_success_at = {}
 
 
+def _company_role_candidates(team_cfg, role):
+    """Build ordered company-channel role copies [primary, *fallback_channels]."""
+    targets = teams.role_company_channel_targets(role)
+    if not targets:
+        return [dict(role)]
+    candidates = []
+    for idx, target in enumerate(targets):
+        cand = dict(role)
+        cand['model'] = target.get('model') or ''
+        cand['model_provider'] = target.get('model_provider') or ''
+        cand['codex_profile'] = target.get('codex_profile') or ''
+        cand['effort'] = target.get('effort') or ''
+        if idx > 0:
+            cand.pop('company_channel_unavailable', None)
+        candidates.append(cand)
+    return candidates
+
+
 def _company_channel_target(team_cfg, role, *, ensure_running=False):
     model = role.get('model') or ''
     options = _codex_channel_options(role)
@@ -3058,7 +3076,7 @@ def _company_channel_target(team_cfg, role, *, ensure_running=False):
                 return channel, _AIDEN_COMPANY_UNAVAILABLE['aiden_gw_unavailable']
             if not route.get('available'):
                 return channel, _AIDEN_COMPANY_UNAVAILABLE.get(route.get('reason'), 'Aiden Gemini 暂不可用')
-        elif app_server_bridge.is_aiden_model_in_cooldown(f'aiden_gw/{wire_model}'):
+        elif app_server_bridge.is_aiden_model_in_cooldown(wire_model):
             return channel, 'Aiden 模型正在冷却'
     return channel, ''
 
@@ -3085,12 +3103,363 @@ def _company_pause_ready(sid, checkpoint, now):
     role = next((r for r in teams.active_roles(cfg) if r['id'] == checkpoint.get('blocked_role_id')), None)
     if role is None or now < (checkpoint.get('company_retry_after') or 0):
         return False
-    channel, error = _company_channel_target(cfg, role)
-    if error:
+    recovery_mode = checkpoint.get('company_recovery_mode')
+    failure_at = checkpoint.get('company_failure_at') or 0
+    candidates = _company_role_candidates(cfg, role)
+    for idx, cand in enumerate(candidates):
+        channel, error = _company_channel_target(cfg, cand)
+        if error:
+            continue
+        if recovery_mode != 'same_channel':
+            return True
+        if idx == 0 and channel.get('model_provider') == 'aiden_gw':
+            return True
+        if _company_channel_success_at.get(_company_channel_key(channel), 0) > failure_at:
+            return True
+    return False
+
+
+_COMPANY_TIMEOUT_OR_GATEWAY_ERROR_RE = re.compile(
+    r'timed?\s*out|timeout|bad\s+gateway|service\s+unavailable|gateway\s+timeout|'
+    r'\b(?:502|503|504)\b|connection\s+(?:reset|refused|closed|aborted)|'
+    r'unexpected\s+eof|代理连接提前关闭|网关不可用|连接超时|请求超时|服务暂不可用',
+    re.IGNORECASE,
+)
+_EXTERNAL_WRITE_SHELL_RE = re.compile(
+    r'(?:'
+    r'\blark-cli\b[^|;&\n]*\b(?:send|reply|create|update|edit|write|delete|remove|patch|post|put|append|upload|approve|reject|comment|react|move|copy|import|revoke|add|set|close|complete|cancel|\+send|\+reply|\+create|\+update|\+delete|\+write|\+edit|\+append|\+patch|\+upload)\b|'
+    r'\b(?:feishu|lark)\b[^|;&\n]*\b(?:send|post|webhook|reply)\b|'
+    r'\b(?:curl|wget)\b[^|;&\n]*(?:(?:-X|--request)\s*(?:POST|PUT|PATCH|DELETE)\b|(?:^|\s)(?:-d|--data(?:-raw|-binary|-urlencode)?|-F|--form)\b)|'
+    r'\bhttp\s+(?:POST|PUT|PATCH|DELETE)\b|'
+    r'\bgit\s+(?:[^\n|;&]*\s)?push\b|'
+    r'\b(?:adb)\b[^|;&\n]*\b(?:install|uninstall|push|reboot|monkey|backup|restore|shell\s+(?:input|am|pm|settings|svc|rm|mv|cp|mkdir|touch|echo|setprop|monkey))\b|'
+    r'\b(?:bdc|dora)\b(?![^|;&\n]*\b(?:list|ls|status|info|get|show|help|--help)\b)|'
+    r'\b(?:bytedcli|inf-cli)\b[^|;&\n]*(?:--yes\b|\b(?:create|update|delete|publish|deploy|submit|approve|reject|send|push|set|add|remove|enable|disable|whitelist|release|occupy|renew|apply|edit|write|patch|post|put|restart|scale|rollback)\b)|'
+    r'\b(?:scp|rsync)\b[^|;&\n]*\S+@\S+:|'
+    r'\bssh\b[^|;&\n]*(?:>>?|<<|\b(?:tee|rm|mv|cp|mkdir|touch|chmod|chown|sed\s+-i|systemctl|nginx|docker|kubectl|install|deploy|restart|reload|kill|pkill|rsync|scp|python|bash|sh)\b)'
+    r')',
+    re.IGNORECASE,
+)
+_INFLIGHT_TOOL_STATUSES = frozenset({
+    'running', 'in_progress', 'pending', 'started', 'interrupted', 'aborted', 'incomplete', 'cancelled', 'canceled',
+})
+_COMPLETED_TOOL_STATUSES = frozenset({'completed', 'done', 'ok', 'success', 'succeeded', 'failed', 'error'})
+_LOCAL_SAFE_TOOL_NAMES = frozenset({
+    'read_file', 'view_file', 'view_file_outline', 'view_code_item', 'list_dir', 'find_by_name',
+    'grep_search', 'search_files', 'glob', 'ls', 'cat', 'read', 'search', 'web_search', 'search_web',
+    'edit_file', 'write_file', 'write_to_file', 'apply_patch', 'patch_file', 'create_file',
+    'replace_file_content', 'multi_replace_file_content', 'str_replace_editor', 'delete_file',
+    'update_plan', 'todo_write',
+})
+_COMMAND_TOOL_NAMES = frozenset({
+    'bash', 'exec_command', 'shell', 'shell_command', 'run_command', 'write_stdin',
+    'send_command_input', 'command_status', 'container.exec', 'terminal', 'commandexecution', 'command_execution',
+})
+_EXTERNAL_WRITE_TOOL_NAME_RE = re.compile(
+    r'(?:^|_|\.)(?:send|reply|create|update|delete|remove|write|edit|patch|post|put|publish|deploy|submit|approve|reject|upload|move|copy|push|install|uninstall|click|tap|type|press|swipe|input|comment|react|revoke|occupy|release)(?:_|$)',
+    re.IGNORECASE,
+)
+
+
+def _is_company_fallback_eligible_error(exc, safe_error, channel):
+    if isinstance(exc, _ReadonlyCodexFailover):
         return False
-    if checkpoint.get('company_recovery_mode') == 'same_channel':
-        return _company_channel_success_at.get(_company_channel_key(channel), 0) > checkpoint['company_failure_at']
-    return True
+    if _is_thread_safety_policy_error(exc) or app_server_bridge.is_payload_or_context_overflow_error(exc):
+        return False
+    if is_quota_exhausted_error(safe_error) or app_server_bridge.is_model_queue_or_quota_error(safe_error):
+        return True
+    if _COMPANY_TIMEOUT_OR_GATEWAY_ERROR_RE.search(safe_error):
+        return True
+    if channel.get('model_provider') == 'aiden_gw' and app_server_bridge.is_aiden_unavailable_error(safe_error):
+        return True
+    return False
+
+
+def _format_reset_clock(reset_at):
+    try:
+        ts = float(reset_at)
+    except (TypeError, ValueError):
+        return ''
+    if ts <= 0:
+        return ''
+    return time.strftime('%H:%M', time.localtime(ts))
+
+
+def _record_company_channel_fallback(
+    board,
+    root_sid,
+    role,
+    *,
+    from_channel,
+    to_channel,
+    reset_at,
+    handoff_state,
+    reason,
+):
+    from_model = from_channel.get('wire_model') or role.get('model') or from_channel.get('codex_profile') or '主通道'
+    to_model = to_channel.get('wire_model') or to_channel.get('codex_profile') or '备用通道'
+    reset_clock = _format_reset_clock(reset_at)
+    reset_part = f'，预计 {reset_clock} 自动回切' if reset_clock else ''
+    clean_reason = ' '.join(str(reason or '通道暂不可用').split())[:120]
+    note = (
+        f"@{role.get('mention') or role['id']} 公司渠道已自动降级：{from_model} → {to_model}"
+        f"（{clean_reason}{reset_part}）。"
+    )
+    meta = {
+        'kind': 'company_channel_fallback',
+        'from_provider': from_channel.get('model_provider') or '',
+        'from_model': from_model,
+        'to_provider': to_channel.get('model_provider') or '',
+        'to_profile': to_channel.get('codex_profile') or '',
+        'to_model': to_model,
+        'reset_at': float(reset_at) if reset_at else None,
+        'handoff_state': handoff_state,
+        'reason': clean_reason,
+    }
+    try:
+        teams.append_ledger_entry(root_sid, 'system', note, role_id=role.get('id'), meta=meta)
+        board.bump_event_seq()
+    except Exception:
+        _LOG.exception('Unable to record company channel fallback note for %s', root_sid)
+
+
+def _extract_tool_args_dict(raw_args):
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str):
+        text = raw_args.strip()
+        if text.startswith('{'):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
+        return {'raw': text}
+    return {}
+
+
+def _extract_command_from_tool(args_dict, summary):
+    for key in ('command', 'cmd', 'commandline', 'command_line', 'shell_command', 'CommandLine'):
+        val = args_dict.get(key)
+        if isinstance(val, list) and all(isinstance(x, str) for x in val):
+            return ' '.join(val)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return str(summary or args_dict.get('raw') or '').strip()
+
+
+def _is_external_write_command(command):
+    if not command:
+        return False
+    return bool(_EXTERNAL_WRITE_SHELL_RE.search(str(command)))
+
+
+def _is_external_write_tool(name, kind, args_dict, summary):
+    low_name = str(name or '').strip().lower()
+    low_kind = str(kind or '').strip().lower()
+    short_name = low_name.rsplit('.', 1)[-1]
+    if low_kind == 'command' or low_name in _COMMAND_TOOL_NAMES or short_name in _COMMAND_TOOL_NAMES:
+        cmd = _extract_command_from_tool(args_dict, summary)
+        return _is_external_write_command(cmd)
+    if low_kind in {'read', 'search', 'edit'} or short_name in _LOCAL_SAFE_TOOL_NAMES:
+        return False
+    if low_name.startswith(('mcp__', 'mcp_', 'lark_', 'feishu_', 'adb_', 'dora_', 'byted_', 'inf_')) or low_kind == 'mcp':
+        return bool(_EXTERNAL_WRITE_TOOL_NAME_RE.search(low_name))
+    if _EXTERNAL_WRITE_TOOL_NAME_RE.search(short_name):
+        return True
+    return False
+
+
+def _read_lightweight_git_status(cwd):
+    if not cwd or not os.path.isdir(cwd):
+        return ''
+    try:
+        proc = subprocess.run(
+            ['git', '-C', str(cwd), 'status', '--short'],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+    except Exception:
+        return ''
+    if proc.returncode != 0:
+        return ''
+    lines = [line.rstrip() for line in (proc.stdout or '').splitlines() if line.strip()]
+    if not lines:
+        return ''
+    if len(lines) > 20:
+        lines = lines[:20] + [f'...（共 {len(lines)} 项变更）']
+    return '\n'.join(lines)
+
+
+def _classify_company_fallback_progress(board, worker_sid, baseline_count, role, cwd):
+    """Classify mid-step side effects into clean (A), verified_resume (B), or ambiguous_external_write (C)."""
+    empty = {
+        'state': 'clean',
+        'actions': [],
+        'ambiguous_detail': '',
+        'git_status_summary': '',
+        'handoff_prefix': '',
+    }
+    if not worker_sid:
+        return empty
+    try:
+        transcript = read_raw_host_transcript(board, worker_sid) or {}
+    except Exception:
+        return empty
+    messages = [
+        m for m in ((transcript.get('messages') or [])[max(0, int(baseline_count or 0)):])
+        if isinstance(m, dict)
+    ]
+    if not messages:
+        return empty
+
+    actions = []
+    pending_calls = {}  # call_id -> action_desc
+    pending_anon = []   # list of action_desc without call_id
+    ambiguous_reasons = []
+
+    def _record_action(name, kind, raw_args, summary, *, status='', completed=None, call_id=None, track_completion=False):
+        args_dict = _extract_tool_args_dict(raw_args)
+        cmd_or_sum = _extract_command_from_tool(args_dict, summary) if (
+            str(kind or '').lower() == 'command' or str(name or '').lower() in _COMMAND_TOOL_NAMES
+        ) else str(summary or '').strip()
+        desc = f'{name}: {cmd_or_sum[:100]}' if cmd_or_sum else str(name or 'tool')
+        if desc not in actions:
+            actions.append(desc)
+        low_status = str(status or '').strip().lower()
+        if completed is False or low_status in _INFLIGHT_TOOL_STATUSES:
+            ambiguous_reasons.append(f'存在在途未返回的工具调用（{desc}）')
+        elif track_completion and low_status not in _COMPLETED_TOOL_STATUSES:
+            if call_id:
+                pending_calls[str(call_id)] = desc
+            else:
+                pending_anon.append(desc)
+        if _is_external_write_tool(name, kind, args_dict, summary):
+            ambiguous_reasons.append(f'存在结果不可本地验真的外部写操作（{desc}）')
+
+    def _complete_call(call_id=None):
+        if call_id and str(call_id) in pending_calls:
+            pending_calls.pop(str(call_id), None)
+        elif pending_anon:
+            pending_anon.pop(0)
+        elif not call_id and pending_calls:
+            first_key = next(iter(pending_calls))
+            pending_calls.pop(first_key, None)
+
+    for msg in messages:
+        mtype = str(msg.get('type') or '').strip().lower()
+        mrole = str(msg.get('role') or '').strip().lower()
+        if mtype in {'tool_result', 'function_call_output', 'custom_tool_call_output', 'commandexecutionoutput', 'tool_output'} or mrole == 'tool':
+            _complete_call(msg.get('call_id') or msg.get('tool_call_id') or msg.get('id'))
+            continue
+        if mtype in {'tool_call', 'function_call', 'custom_tool_call', 'commandexecution', 'command_execution', 'mcp_tool_call'} or mrole == 'tool_call':
+            name = msg.get('name') or msg.get('tool') or ('commandExecution' if 'command' in mtype else mtype)
+            kind = msg.get('kind') or ('command' if 'command' in mtype else '')
+            raw_args = msg.get('arguments') or msg.get('args') or msg.get('input') or msg.get('command')
+            summary = msg.get('summary') or (msg.get('command') if isinstance(msg.get('command'), str) else '')
+            has_inline_result = any(k in msg and msg[k] is not None for k in ('output', 'result', 'exit_code'))
+            status = msg.get('status') or ('completed' if has_inline_result else '')
+            _record_action(
+                name, kind, raw_args, summary,
+                status=status,
+                completed=msg.get('completed'),
+                call_id=msg.get('call_id') or msg.get('id'),
+                track_completion=not has_inline_result,
+            )
+            continue
+
+        for step in (msg.get('tool_steps') or ()):
+            if not isinstance(step, dict):
+                continue
+            _record_action(
+                step.get('name') or 'tool',
+                step.get('kind') or '',
+                step.get('args') or step.get('input') or step.get('arguments'),
+                step.get('summary') or '',
+                status=step.get('status') or '',
+                completed=step.get('completed'),
+                call_id=step.get('call_id') or step.get('id'),
+                track_completion=False,
+            )
+
+        for tc in (msg.get('tool_calls') or ()):
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get('function') if isinstance(tc.get('function'), dict) else {}
+            name = fn.get('name') or tc.get('name') or 'tool'
+            raw_args = fn.get('arguments') or tc.get('arguments') or tc.get('args') or tc.get('input')
+            _record_action(
+                name, tc.get('kind') or '', raw_args, tc.get('summary') or '',
+                status=tc.get('status') or '',
+                completed=tc.get('completed'),
+                call_id=tc.get('id') or tc.get('call_id'),
+                track_completion=True,
+            )
+
+        content = msg.get('content')
+        if isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                btype = str(block.get('type') or '').strip().lower()
+                if btype in {'tool_use', 'tool_call', 'function_call', 'commandexecution'}:
+                    _record_action(
+                        block.get('name') or btype,
+                        block.get('kind') or ('command' if 'command' in btype else ''),
+                        block.get('input') or block.get('arguments') or block.get('args'),
+                        block.get('summary') or '',
+                        status=block.get('status') or '',
+                        completed=block.get('completed'),
+                        call_id=block.get('id') or block.get('call_id'),
+                        track_completion=True,
+                    )
+                elif btype in {'tool_result', 'function_call_output'}:
+                    _complete_call(block.get('tool_use_id') or block.get('call_id') or block.get('id'))
+
+    for desc in list(pending_calls.values()) + pending_anon:
+        ambiguous_reasons.append(f'存在在途未返回的工具调用（{desc}）')
+
+    if not actions:
+        return empty
+
+    if ambiguous_reasons:
+        return {
+            'state': 'ambiguous_external_write',
+            'actions': actions[:12],
+            'ambiguous_detail': ambiguous_reasons[0],
+            'git_status_summary': '',
+            'handoff_prefix': '',
+        }
+
+    git_summary = _read_lightweight_git_status(cwd)
+    action_lines = '\n'.join(f'- {item}' for item in actions[:12])
+    prefix_parts = [
+        '【公司渠道降级续跑交接】前序 Aiden 通道已执行以下已确认动作，请先核对当前工作区与文件最新状态，切勿重复已落地改动，仅补齐未完成项。',
+        f'已执行动作：\n{action_lines}',
+    ]
+    if git_summary:
+        prefix_parts.append(f'当前工作区变更（git status --short）：\n{git_summary}')
+    return {
+        'state': 'verified_resume',
+        'actions': actions[:12],
+        'ambiguous_detail': '',
+        'git_status_summary': git_summary,
+        'handoff_prefix': '\n'.join(prefix_parts),
+    }
+
+
+def _attach_failed_worker_context(exc, worker_sid, baseline_count, cwd):
+    if not worker_sid:
+        return
+    for attr, val in (
+        ('_failed_worker_sid', worker_sid),
+        ('_failed_baseline_count', baseline_count),
+        ('_failed_cwd', cwd),
+    ):
+        try:
+            setattr(exc, attr, val)
+        except Exception:
+            pass
 
 
 def _company_step_route_options(team_cfg, role):
@@ -5629,96 +5998,241 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
         and role.get('id') in {teams.coordinator_role_id(team_cfg), teams.entry_role_id(team_cfg)}
     )
     if teams.is_company_only_team(team_cfg):
-        channel, error = _company_channel_target(team_cfg, role, ensure_running=True)
-        if error or role.get('company_channel_unavailable'):
-            raise _company_pause(team_cfg, role, error or role['company_channel_unavailable'])
-        role = dict(role, harness='cli', model_provider=channel['model_provider'])
-        kwargs.update(harness_override='cli', allow_cli_fallback=False, codex_options=None)
-        overflow_fresh_retried = False
-        while True:
-            _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
-            try:
-                result = _execute_role_step_once(board, root_sid, team_cfg, role, instruction_text, **kwargs)
-                break
-            except (RuntimeError, BridgeError, OSError, _ReadonlyCodexFailover) as exc:
-                stop_event = kwargs.get('stop_event')
-                _check_step_cancellation(stop_event, kwargs.get('cancel_event'))
-                if isinstance(exc, InterruptedError):
-                    raise
-                safe_error = app_server_bridge.redact_codex_error(str(exc))
-                detail = ' '.join(safe_error.split())[:120]
-                if app_server_bridge.is_payload_or_context_overflow_error(exc):
-                    if (
-                        not overflow_fresh_retried
-                        and not workflow_actor
-                        and not (stop_event is not None and stop_event.is_set())
-                        and not kwargs.get('force_rotate_reason')
-                        and not getattr(exc, '_fresh_worker_attempt', False)
-                    ):
-                        overflow_fresh_retried = True
-                        note = (
-                            f"@{role.get('mention') or role['id']} 原线程请求体或上下文超限（{detail}），"
-                            "本步自动在同公司渠道新建干净线程重试。"
-                        )
-                        _LOG.warning(
-                            'Payload/context overflow for company role %s; rotating to fresh worker thread',
-                            role.get('id'),
-                        )
-                        try:
-                            teams.append_ledger_entry(
-                                root_sid, 'system', note, role_id=role.get('id'),
-                                meta={
-                                    'kind': 'payload_overflow_fresh_retry',
-                                    'host': role.get('host'),
-                                    'model': role.get('model') or '',
-                                    'reason': detail,
-                                },
-                            )
-                            board.bump_event_seq()
-                        except Exception:
-                            _LOG.exception('Unable to record the payload overflow retry note')
-                        kwargs.update(force_rotate_reason='payload_overflow_reset', resume_attach=None)
-                        continue
-                    _LOG.warning('公司 Codex 角色 %s 请求体或上下文超限：%s', role.get('id'), detail)
-                    reason = (
-                        f'请求体或上下文超过公司网关上限（{detail}）'
-                        if detail else '请求体或上下文超过公司网关上限'
-                    )
-                    raise _company_pause(
-                        team_cfg,
-                        role,
-                        reason,
-                        recovery_mode='manual',
-                        pause_title='请求体或上下文超限 · 已暂停',
-                        resume_hint='请精简本步输入或减少单次大图后，点击「重试继续」或发送新指令。',
-                    ) from None
-                recovery = 'same_channel'
-                pause_title = None
-                resume_hint = None
-                _LOG.warning('公司 Codex 角色 %s 执行失败：%s', role.get('id'), detail)
-                reason = (
-                    f'公司 Codex 执行失败（{detail}），请检查档案和服务状态后重试'
-                    if detail else '公司 Codex 执行失败，请检查档案和服务状态后重试'
-                )
-                if _is_thread_safety_policy_error(exc):
-                    reason, recovery = '公司 Codex 触发安全策略，请核对任务后手动重试', 'manual'
-                    pause_title = '安全策略拦截 · 已暂停'
-                    resume_hint = '请核对任务内容后，点击「重试继续」或发送新指令。'
-                elif is_quota_exhausted_error(safe_error) or app_server_bridge.is_model_queue_or_quota_error(safe_error):
-                    reason = '公司模型服务繁忙、限流或额度不足'
-                if (recovery != 'manual' and channel['model_provider'] == 'aiden_gw'
-                        and channel['wire_model'] == app_server_bridge.AIDEN_NEON_MODEL):
-                    recovery = 'aiden'
+        prior_stage_exec_secs = float(kwargs.pop('stage_exec_secs', 0.0) or 0.0)
+        stage_budget_minutes = team_cfg.get('stage_budget_minutes')
+        try:
+            stage_budget_secs = (
+                float(stage_budget_minutes) * 60.0
+                if stage_budget_minutes is not None and float(stage_budget_minutes) > 0
+                else 0.0
+            )
+        except (TypeError, ValueError):
+            stage_budget_secs = 0.0
+        step_loop_started_at = time.monotonic()
+
+        def _check_company_stage_budget(target_role):
+            if stage_budget_secs <= 0:
+                return
+            elapsed = prior_stage_exec_secs + max(0.0, time.monotonic() - step_loop_started_at)
+            if elapsed >= stage_budget_secs:
                 raise _company_pause(
                     team_cfg,
-                    role,
-                    reason,
-                    recovery_mode=recovery,
-                    pause_title=pause_title,
-                    resume_hint=resume_hint,
-                ) from None
-        _company_channel_success_at[_company_channel_key(channel)] = time.time()
-        return result
+                    target_role,
+                    f'本阶段已运行 {elapsed / 60:.1f} 分钟，达到阶段时长上限（{stage_budget_minutes} 分钟），已停止自动切换并暂停',
+                    recovery_mode='manual',
+                    pause_title='阶段预算已耗尽 · 已暂停',
+                    resume_hint='请确认是否继续推进，或点击「重试继续」/ 调整阶段预算后重启。',
+                )
+
+        candidates = _company_role_candidates(team_cfg, role)
+
+        def _find_next_valid_company_candidate(start_idx):
+            for idx in range(start_idx, len(candidates)):
+                cand = candidates[idx]
+                ch, err = _company_channel_target(team_cfg, cand, ensure_running=True)
+                if not err and not cand.get('company_channel_unavailable'):
+                    return idx, cand, ch
+                if ch.get('model_provider') == 'aiden_gw' and err == 'Aiden 模型正在冷却':
+                    continue
+                return None
+            return None
+
+        current_instruction = instruction_text
+        cand_idx = 0
+        while cand_idx < len(candidates):
+            stop_event = kwargs.get('stop_event')
+            _check_step_cancellation(stop_event, kwargs.get('cancel_event'))
+            cand_role = candidates[cand_idx]
+            channel, error = _company_channel_target(team_cfg, cand_role, ensure_running=True)
+            if error or cand_role.get('company_channel_unavailable'):
+                if (
+                    channel.get('model_provider') == 'aiden_gw'
+                    and error == 'Aiden 模型正在冷却'
+                    and not workflow_actor
+                    and not (stop_event is not None and stop_event.is_set())
+                ):
+                    nxt = _find_next_valid_company_candidate(cand_idx + 1)
+                    if nxt is not None:
+                        _check_company_stage_budget(cand_role)
+                        cd_info = app_server_bridge.get_aiden_model_cooldown_info(channel.get('wire_model') or '')
+                        reset_at = cd_info.get('until') if isinstance(cd_info, dict) else None
+                        cd_reason = (cd_info.get('reason') if isinstance(cd_info, dict) else '') or error
+                        _record_company_channel_fallback(
+                            board,
+                            root_sid,
+                            cand_role,
+                            from_channel=channel,
+                            to_channel=nxt[2],
+                            reset_at=reset_at,
+                            handoff_state='preflight_cooldown',
+                            reason=cd_reason,
+                        )
+                        kwargs.update(resume_attach=None, force_rotate_reason=None)
+                        cand_idx = nxt[0]
+                        continue
+                raise _company_pause(team_cfg, cand_role, error or cand_role['company_channel_unavailable'])
+
+            _check_company_stage_budget(cand_role)
+            exec_role = dict(cand_role, harness='cli', model_provider=channel['model_provider'])
+            step_kwargs = dict(kwargs, harness_override='cli', allow_cli_fallback=False, codex_options=None)
+            overflow_fresh_retried = False
+            switched_to_next = False
+            while True:
+                stop_event = step_kwargs.get('stop_event')
+                _check_step_cancellation(stop_event, step_kwargs.get('cancel_event'))
+                try:
+                    result = _execute_role_step_once(
+                        board, root_sid, team_cfg, exec_role, current_instruction, **step_kwargs,
+                    )
+                    _company_channel_success_at[_company_channel_key(channel)] = time.time()
+                    if channel.get('model_provider') == 'aiden_gw' and channel.get('wire_model'):
+                        app_server_bridge.record_aiden_recovery(model=channel['wire_model'], reason='success')
+                    return result
+                except (RuntimeError, BridgeError, OSError, _ReadonlyCodexFailover) as exc:
+                    _check_step_cancellation(stop_event, step_kwargs.get('cancel_event'))
+                    if isinstance(exc, InterruptedError):
+                        raise
+                    safe_error = app_server_bridge.redact_codex_error(str(exc))
+                    detail = ' '.join(safe_error.split())[:120]
+                    if app_server_bridge.is_payload_or_context_overflow_error(exc):
+                        if (
+                            not overflow_fresh_retried
+                            and not workflow_actor
+                            and not (stop_event is not None and stop_event.is_set())
+                            and not step_kwargs.get('force_rotate_reason')
+                            and not getattr(exc, '_fresh_worker_attempt', False)
+                        ):
+                            overflow_fresh_retried = True
+                            note = (
+                                f"@{exec_role.get('mention') or exec_role['id']} 原线程请求体或上下文超限（{detail}），"
+                                "本步自动在同公司渠道新建干净线程重试。"
+                            )
+                            _LOG.warning(
+                                'Payload/context overflow for company role %s; rotating to fresh worker thread',
+                                exec_role.get('id'),
+                            )
+                            try:
+                                teams.append_ledger_entry(
+                                    root_sid, 'system', note, role_id=exec_role.get('id'),
+                                    meta={
+                                        'kind': 'payload_overflow_fresh_retry',
+                                        'host': exec_role.get('host'),
+                                        'model': exec_role.get('model') or '',
+                                        'reason': detail,
+                                    },
+                                )
+                                board.bump_event_seq()
+                            except Exception:
+                                _LOG.exception('Unable to record the payload overflow retry note')
+                            step_kwargs.update(force_rotate_reason='payload_overflow_reset', resume_attach=None)
+                            continue
+                        _LOG.warning('公司 Codex 角色 %s 请求体或上下文超限：%s', exec_role.get('id'), detail)
+                        reason = (
+                            f'请求体或上下文超过公司网关上限（{detail}）'
+                            if detail else '请求体或上下文超过公司网关上限'
+                        )
+                        raise _company_pause(
+                            team_cfg,
+                            exec_role,
+                            reason,
+                            recovery_mode='manual',
+                            pause_title='请求体或上下文超限 · 已暂停',
+                            resume_hint='请精简本步输入或减少单次大图后，点击「重试继续」或发送新指令。',
+                        ) from None
+
+                    if _is_thread_safety_policy_error(exc):
+                        _LOG.warning('公司 Codex 角色 %s 触发安全策略：%s', exec_role.get('id'), detail)
+                        raise _company_pause(
+                            team_cfg,
+                            exec_role,
+                            '公司 Codex 触发安全策略，请核对任务后手动重试',
+                            recovery_mode='manual',
+                            pause_title='安全策略拦截 · 已暂停',
+                            resume_hint='请核对任务内容后，点击「重试继续」或发送新指令。',
+                        ) from None
+
+                    fallback_eligible = _is_company_fallback_eligible_error(exc, safe_error, channel)
+                    if (
+                        fallback_eligible
+                        and not workflow_actor
+                        and not (stop_event is not None and stop_event.is_set())
+                    ):
+                        nxt = _find_next_valid_company_candidate(cand_idx + 1)
+                        if nxt is not None:
+                            _check_company_stage_budget(exec_role)
+                            until_ts = None
+                            if channel.get('model_provider') == 'aiden_gw' and channel.get('wire_model'):
+                                until_ts, _ = app_server_bridge.mark_aiden_model_exhausted(
+                                    f"aiden_gw/{channel['wire_model']}", reason=detail,
+                                )
+                            progress = _classify_company_fallback_progress(
+                                board,
+                                getattr(exc, '_failed_worker_sid', None),
+                                getattr(exc, '_failed_baseline_count', 0),
+                                exec_role,
+                                getattr(exc, '_failed_cwd', '') or step_kwargs.get('cwd') or '',
+                            )
+                            if progress['state'] == 'ambiguous_external_write':
+                                _LOG.warning(
+                                    'Company fallback blocked for role %s due to ambiguous/external side effect: %s',
+                                    exec_role.get('id'), progress['ambiguous_detail'],
+                                )
+                                actions_text = '；'.join(progress['actions'][:5])
+                                ambig = progress['ambiguous_detail'] or '存在在途未返回工具或外部写操作'
+                                pause_reason = (
+                                    f'前序通道执行中途失败且{ambig}，为避免重复外部写入已停止自动切换'
+                                    + (f'（已观察动作：{actions_text}）' if actions_text else '')
+                                )
+                                raise _company_pause(
+                                    team_cfg,
+                                    exec_role,
+                                    pause_reason,
+                                    recovery_mode='manual',
+                                    pause_title='通道中途受阻 · 待核对后继续',
+                                    resume_hint='请先核对外部系统与工作区最新状态，确认无重复写入风险后点击「重试继续」或发送新指令。',
+                                ) from None
+                            if progress['state'] == 'verified_resume' and progress.get('handoff_prefix'):
+                                current_instruction = f"{progress['handoff_prefix']}\n\n{instruction_text}"
+                            else:
+                                current_instruction = instruction_text
+                            _record_company_channel_fallback(
+                                board,
+                                root_sid,
+                                exec_role,
+                                from_channel=channel,
+                                to_channel=nxt[2],
+                                reset_at=until_ts,
+                                handoff_state=progress['state'],
+                                reason=detail or '通道暂不可用',
+                            )
+                            kwargs.update(resume_attach=None, force_rotate_reason=None)
+                            cand_idx = nxt[0]
+                            switched_to_next = True
+                            break
+
+                    recovery = 'same_channel'
+                    _LOG.warning('公司 Codex 角色 %s 执行失败：%s', exec_role.get('id'), detail)
+                    reason = (
+                        f'公司 Codex 执行失败（{detail}），请检查档案和服务状态后重试'
+                        if detail else '公司 Codex 执行失败，请检查档案和服务状态后重试'
+                    )
+                    if is_quota_exhausted_error(safe_error) or app_server_bridge.is_model_queue_or_quota_error(safe_error):
+                        reason = '公司模型服务繁忙、限流或额度不足'
+                    if channel.get('model_provider') == 'aiden_gw':
+                        if fallback_eligible and channel.get('wire_model') and channel['wire_model'] != app_server_bridge.AIDEN_NEON_MODEL:
+                            app_server_bridge.mark_aiden_model_exhausted(
+                                f"aiden_gw/{channel['wire_model']}", reason=detail,
+                            )
+                        recovery = 'aiden'
+                    raise _company_pause(
+                        team_cfg,
+                        exec_role,
+                        reason,
+                        recovery_mode=recovery,
+                    ) from None
+            if not switched_to_next:
+                break
+        raise _company_pause(team_cfg, role, '没有可用的公司渠道候选')
     attach = kwargs.get('resume_attach')
     bound_workflow_actor = (
         workflow_actor and team_cfg.get('mode') == 'dynamic'
@@ -7192,11 +7706,15 @@ def _execute_role_attempt(
                 )
     except _SubtaskCanceledByCoordinator:
         canceled = True
+    except OSError as exc:
+        _attach_failed_worker_context(exc, worker_sid, baseline_count, cwd)
+        raise
     except (_HarnessUnavailablePause, RuntimeError, BridgeError, InterruptedError) as exc:
         _check_step_cancellation(stop_event)
         if cancel_event is not None and cancel_event.is_set():
             canceled = True
         else:
+            _attach_failed_worker_context(exc, worker_sid, baseline_count, cwd)
             retryable = (
                 exc.host == 'antigravity' if isinstance(exc, _HarnessUnavailablePause)
                 else bool(_ANTIGRAVITY_RETRYABLE_ERROR.search(str(exc)))
@@ -7246,6 +7764,7 @@ def _execute_role_attempt(
         err = RuntimeError(
             f"角色「{role['name']}」（@{role['mention']}）执行结束但未返回任何有效内容{detail}，协同流程已终止，请重试或检查该宿主日志。"
         )
+        _attach_failed_worker_context(err, worker_sid, baseline_count, cwd)
         if (
             not is_reused_worker and not attached
             and app_server_bridge.is_payload_or_context_overflow_error(f_err or err)

@@ -25,8 +25,9 @@ VALID_LANES = frozenset({LANE_WORKER, LANE_PRIORITY})
 
 DEFAULT_MAX_CODEX_BRIDGES = 12
 MIN_CODEX_BRIDGES_SETTING = 2
-MAX_CODEX_BRIDGES_SETTING = 24
+MAX_CODEX_BRIDGES_SETTING = 32
 DEFAULT_CODEX_BRIDGE_PRIORITY_RESERVE = 2
+CODEX_PROVIDER_BUCKETS = ('aiden', 'ark', 'official')
 DEFAULT_MAX_CODEX_EXEC = 2
 DEFAULT_CODEX_EXEC_PRIORITY_RESERVE = 1
 DEFAULT_MAX_ANTIGRAVITY_TURNS = 12
@@ -96,13 +97,21 @@ def derived_worker_limit(total: int, reserve: int, *, env_override: int | None =
 class SlotLease:
     """Handle for an acquired concurrency slot; idempotent on release and usable as a context manager."""
 
-    __slots__ = ('_limiter', 'lane', 'wait_ms', '_owner_tid', '_released')
+    __slots__ = ('_limiter', 'lane', 'wait_ms', '_owner_tid', '_extra_limiters', '_released')
 
-    def __init__(self, limiter: ConcurrencyLaneLimiter, lane: str, wait_ms: float, owner_tid: int):
+    def __init__(
+        self,
+        limiter: ConcurrencyLaneLimiter,
+        lane: str,
+        wait_ms: float,
+        owner_tid: int,
+        extra_limiters: tuple[ConcurrencyLaneLimiter, ...] = (),
+    ):
         self._limiter = limiter
         self.lane = lane
         self.wait_ms = wait_ms
         self._owner_tid = owner_tid
+        self._extra_limiters = extra_limiters
         self._released = False
 
     @property
@@ -113,7 +122,7 @@ class SlotLease:
         if self._released:
             return
         self._released = True
-        self._limiter._release(self.lane, self._owner_tid)
+        self._limiter._release(self.lane, self._owner_tid, extra_limiters=self._extra_limiters)
 
     def __enter__(self) -> SlotLease:
         return self
@@ -217,11 +226,19 @@ class ConcurrencyLaneLimiter:
             self._owner_counts[owner_tid] = prev - 1
         self._last_progress_at = time.monotonic()
 
-    def _release(self, lane: str, owner_tid: int) -> None:
+    def _release(
+        self,
+        lane: str,
+        owner_tid: int,
+        *,
+        extra_limiters: tuple[ConcurrencyLaneLimiter, ...] = (),
+    ) -> None:
         with self._cond:
             self._release_locked(lane, owner_tid)
             if lane == LANE_WORKER and self._global_worker_limiter is not None:
                 self._global_worker_limiter._release_locked(LANE_WORKER, owner_tid)
+            for extra in extra_limiters:
+                extra._release_locked(lane, owner_tid)
             self._cond.notify_all()
 
     def notify_all(self) -> None:
@@ -243,6 +260,7 @@ class ConcurrencyLaneLimiter:
         progress_aware: bool = False,
         activity_probe: Callable[[], float | None] | None = None,
         max_total_wait: float | None = 3600.0,
+        extra_limiters: tuple[ConcurrencyLaneLimiter, ...] = (),
     ) -> SlotLease:
         lane_name = normalize_lane(lane)
         cancel_ev = cancel_event if cancel_event is not None else stop_event
@@ -255,9 +273,16 @@ class ConcurrencyLaneLimiter:
         hard_deadline = None if (not progress_aware or max_total_wait is None) else (now_start + float(max_total_wait))
         owner_tid = threading.get_ident()
         parent = self._global_worker_limiter if lane_name == LANE_WORKER else None
+        extras = tuple(lim for lim in (extra_limiters or ()) if lim is not None and lim is not self)
+        for extra in extras:
+            if extra._cond is not self._cond:
+                raise ValueError('extra_limiters must share the same threading.Condition')
 
         def _probe_progress_locked() -> float:
             ts = max(self._last_progress_at, parent._last_progress_at if parent is not None else 0.0)
+            for extra in extras:
+                if extra._last_progress_at > ts:
+                    ts = extra._last_progress_at
             if callable(activity_probe):
                 try:
                     probed = activity_probe()
@@ -272,14 +297,18 @@ class ConcurrencyLaneLimiter:
                 self._total_cancelled += 1
                 raise SlotCancelledError(f'{self.name} 槽位等待已取消')
 
-            can_now = self._can_admit_locked(lane_name) and (
-                parent is None or parent._can_admit_locked(LANE_WORKER)
+            can_now = (
+                self._can_admit_locked(lane_name)
+                and (parent is None or parent._can_admit_locked(LANE_WORKER))
+                and all(extra._can_admit_locked(lane_name) for extra in extras)
             )
             if can_now:
                 self._claim_locked(lane_name, owner_tid)
                 if parent is not None:
                     parent._claim_locked(LANE_WORKER, owner_tid)
-                return SlotLease(self, lane_name, 0.0, owner_tid)
+                for extra in extras:
+                    extra._claim_locked(lane_name, owner_tid)
+                return SlotLease(self, lane_name, 0.0, owner_tid, extra_limiters=extras)
 
             if timeout is not None and timeout <= 0:
                 self._total_timeouts += 1
@@ -289,10 +318,14 @@ class ConcurrencyLaneLimiter:
             last_seen_progress = _probe_progress_locked() if progress_aware else 0.0
             if lane_name == LANE_PRIORITY:
                 self._queued_priority += 1
+                for extra in extras:
+                    extra._queued_priority += 1
             else:
                 self._queued_worker += 1
                 if parent is not None:
                     parent._queued_worker += 1
+                for extra in extras:
+                    extra._queued_worker += 1
             try:
                 while True:
                     if cancel_ev is not None and cancel_ev.is_set():
@@ -302,10 +335,15 @@ class ConcurrencyLaneLimiter:
                         if parent is not None:
                             parent._record_wait_locked(wait_ms)
                             parent._total_cancelled += 1
+                        for extra in extras:
+                            extra._record_wait_locked(wait_ms)
+                            extra._total_cancelled += 1
                         raise SlotCancelledError(f'{self.name} 槽位等待已取消')
 
-                    can_admit = self._can_admit_locked(lane_name) and (
-                        parent is None or parent._can_admit_locked(LANE_WORKER)
+                    can_admit = (
+                        self._can_admit_locked(lane_name)
+                        and (parent is None or parent._can_admit_locked(LANE_WORKER))
+                        and all(extra._can_admit_locked(lane_name) for extra in extras)
                     )
                     if can_admit:
                         wait_ms = (time.monotonic() - started) * 1000.0
@@ -314,7 +352,10 @@ class ConcurrencyLaneLimiter:
                         if parent is not None:
                             parent._record_wait_locked(wait_ms)
                             parent._claim_locked(LANE_WORKER, owner_tid)
-                        return SlotLease(self, lane_name, wait_ms, owner_tid)
+                        for extra in extras:
+                            extra._record_wait_locked(wait_ms)
+                            extra._claim_locked(lane_name, owner_tid)
+                        return SlotLease(self, lane_name, wait_ms, owner_tid, extra_limiters=extras)
 
                     now_m = time.monotonic()
                     if progress_aware and deadline is not None:
@@ -336,6 +377,9 @@ class ConcurrencyLaneLimiter:
                             if parent is not None:
                                 parent._record_wait_locked(wait_ms)
                                 parent._total_timeouts += 1
+                            for extra in extras:
+                                extra._record_wait_locked(wait_ms)
+                                extra._total_timeouts += 1
                             if progress_aware:
                                 raise SlotTimeoutError(
                                     f'{self.name} 并发已满，排队等待超过 {timeout:g} 秒且队列长时间无推进'
@@ -356,10 +400,14 @@ class ConcurrencyLaneLimiter:
             finally:
                 if lane_name == LANE_PRIORITY:
                     self._queued_priority = max(0, self._queued_priority - 1)
+                    for extra in extras:
+                        extra._queued_priority = max(0, extra._queued_priority - 1)
                 else:
                     self._queued_worker = max(0, self._queued_worker - 1)
                     if parent is not None:
                         parent._queued_worker = max(0, parent._queued_worker - 1)
+                    for extra in extras:
+                        extra._queued_worker = max(0, extra._queued_worker - 1)
                 self._cond.notify_all()
 
     @contextmanager
@@ -447,6 +495,14 @@ def _clamp_codex_limit(value: Any, default: int = DEFAULT_MAX_CODEX_BRIDGES) -> 
     return max(MIN_CODEX_BRIDGES_SETTING, min(MAX_CODEX_BRIDGES_SETTING, parsed))
 
 
+def _clamp_antigravity_limit(value: Any, default: int = DEFAULT_MAX_ANTIGRAVITY_TURNS) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(MIN_ANTIGRAVITY_TURNS_SETTING, min(MAX_ANTIGRAVITY_TURNS_SETTING, parsed))
+
+
 def get_concurrency_settings(data_dir=None) -> dict[str, Any]:
     """Read persisted concurrency settings (`max_codex_bridges`, `max_antigravity_turns`, `dynamic_enabled`)."""
     resolved = _resolve_settings_data_dir(data_dir)
@@ -472,7 +528,7 @@ def get_concurrency_settings(data_dir=None) -> dict[str, Any]:
         if 'max_codex_bridges' in stored:
             max_bridges = _clamp_codex_limit(stored.get('max_codex_bridges'), DEFAULT_MAX_CODEX_BRIDGES)
         if 'max_antigravity_turns' in stored:
-            max_antigravity = _clamp_codex_limit(stored.get('max_antigravity_turns'), DEFAULT_MAX_ANTIGRAVITY_TURNS)
+            max_antigravity = _clamp_antigravity_limit(stored.get('max_antigravity_turns'), DEFAULT_MAX_ANTIGRAVITY_TURNS)
         if isinstance(stored.get('dynamic_enabled'), bool):
             dynamic_enabled = stored['dynamic_enabled']
     with _SETTINGS_LOCK:
@@ -542,6 +598,8 @@ def set_concurrency_settings(
         _SETTINGS_CACHE['dynamic_enabled'] = next_dyn
     _RESOURCE_CONTROLLER.on_settings_changed(next_max)
     _AGY_RESOURCE_CONTROLLER.on_settings_changed(next_agy)
+    for backoff in _PROVIDER_BACKOFFS.values():
+        backoff.on_settings_changed(next_max)
     notify_all()
     return dict(payload)
 
@@ -559,7 +617,7 @@ def _sample_host_resources() -> dict[str, Any]:
     mem_pressure = 'normal'
     mem_total_gb: float | None = None
     mem_available_gb: float | None = None
-    if sys.platform == 'darwin':
+    if sys.platform == 'darwin' and isinstance(subprocess.Popen, type):
         try:
             out = subprocess.run(
                 ['sysctl', '-n', 'kern.memorystatus_vm_pressure_level', 'hw.memsize'],
@@ -722,16 +780,120 @@ class _SystemResourceController:
             }
 
 
+def codex_provider_bucket(provider: str | None) -> str:
+    """Map a Codex model_provider name to an isolated upstream bucket ('aiden' | 'ark' | 'official')."""
+    cleaned = str(provider or '').strip().lower()
+    if not cleaned or cleaned == 'openai':
+        return 'official'
+    if cleaned in {'aiden_gw', 'aiden'}:
+        return 'aiden'
+    return 'ark'
+
+
+class _ProviderRateLimitBackoff:
+    """Per-upstream-provider 429 negative feedback limiter (independent of other providers)."""
+
+    def __init__(self, bucket: str):
+        self.bucket = bucket
+        self._lock = threading.Lock()
+        self._rate_limit_until = 0.0
+        self._backoff_limit: int | None = None
+        self._recovery_step_at = 0.0
+
+    def on_settings_changed(self, new_ceiling: int) -> None:
+        ceiling = max(1, int(new_ceiling))
+        with self._lock:
+            if self._backoff_limit is not None:
+                self._backoff_limit = min(self._backoff_limit, ceiling)
+
+    def record_rate_limit(self, current_ceiling: int, cooldown_secs: float = _RATE_LIMIT_COOLDOWN_SECS) -> int:
+        now = time.monotonic()
+        ceiling = max(1, int(current_ceiling))
+        floor = min(ceiling, 2)
+        with self._lock:
+            self._rate_limit_until = max(self._rate_limit_until, now + max(5.0, float(cooldown_secs)))
+            base = ceiling if self._backoff_limit is None else min(self._backoff_limit, ceiling)
+            step = 2 if ceiling >= 4 else 1
+            self._backoff_limit = max(floor, base - step)
+            self._recovery_step_at = self._rate_limit_until
+            return self._backoff_limit
+
+    def clear(self) -> None:
+        with self._lock:
+            self._rate_limit_until = 0.0
+            self._backoff_limit = None
+            self._recovery_step_at = 0.0
+
+    def effective_limit(self, base_ceiling: int) -> int:
+        ceiling = max(1, int(base_ceiling))
+        now = time.monotonic()
+        with self._lock:
+            if self._backoff_limit is None:
+                return ceiling
+            if now < self._rate_limit_until:
+                floor = min(ceiling, 2)
+                return max(floor, min(ceiling, self._backoff_limit))
+            elapsed = now - self._recovery_step_at
+            if elapsed >= 0.0:
+                steps = int(elapsed // 10.0) + 1
+                recovered = self._backoff_limit + steps * 2
+                if recovered >= ceiling:
+                    self._backoff_limit = None
+                    return ceiling
+                self._backoff_limit = recovered
+                self._recovery_step_at = now + 10.0
+                return recovered
+            return min(ceiling, self._backoff_limit)
+
+    def is_rate_limited(self) -> bool:
+        with self._lock:
+            return time.monotonic() < self._rate_limit_until
+
+
 _RESOURCE_CONTROLLER = _SystemResourceController()
 _AGY_RESOURCE_CONTROLLER = _SystemResourceController()
+_PROVIDER_BACKOFFS: dict[str, _ProviderRateLimitBackoff] = {
+    bucket: _ProviderRateLimitBackoff(bucket) for bucket in CODEX_PROVIDER_BUCKETS
+}
 
 
-def record_upstream_rate_limit(pool: str = 'codex_bridge', cooldown_secs: float = _RATE_LIMIT_COOLDOWN_SECS) -> None:
-    """Apply temporary dynamic backoff when upstream API returns 429 / rate limit."""
+def record_upstream_rate_limit(
+    pool: str = 'codex_bridge',
+    cooldown_secs: float = _RATE_LIMIT_COOLDOWN_SECS,
+    *,
+    provider: str | None = None,
+) -> None:
+    """Apply temporary dynamic backoff when upstream API returns 429 / rate limit.
+
+    When `provider` is supplied for a Codex pool, only that upstream provider's
+    bucket (`aiden` / `ark` / `official`) is throttled so other providers are
+    never penalized.
+    """
     if pool in {'codex_bridge', 'codex_exec', 'global_worker'}:
+        if provider is not None:
+            bucket = codex_provider_bucket(provider)
+            backoff = _PROVIDER_BACKOFFS.get(bucket)
+            if backoff is not None:
+                backoff.record_rate_limit(_codex_bridge_total_limit(), cooldown_secs=cooldown_secs)
+                notify_all()
+                return
         _RESOURCE_CONTROLLER.record_rate_limit(cooldown_secs=cooldown_secs)
     elif pool == 'antigravity':
         _AGY_RESOURCE_CONTROLLER.record_rate_limit(cooldown_secs=cooldown_secs)
+
+
+def reset_provider_rate_limits() -> None:
+    """Clear per-provider 429 backoff states (primarily for isolated tests)."""
+    for backoff in _PROVIDER_BACKOFFS.values():
+        backoff.clear()
+    notify_all()
+
+
+def _codex_bridge_priority_reserve(total: int) -> int:
+    total_i = max(1, int(total))
+    if total_i <= 12:
+        return DEFAULT_CODEX_BRIDGE_PRIORITY_RESERVE
+    return min(6, max(DEFAULT_CODEX_BRIDGE_PRIORITY_RESERVE, total_i // 4))
 
 
 def _codex_bridge_total_limit() -> int:
@@ -748,7 +910,24 @@ def _codex_bridge_worker_limit() -> int:
     total = _codex_bridge_total_limit()
     return derived_worker_limit(
         total,
-        DEFAULT_CODEX_BRIDGE_PRIORITY_RESERVE,
+        _codex_bridge_priority_reserve(total),
+        env_override=_optional_positive_env_int('TOWER_MAX_CODEX_BRIDGE_WORKERS'),
+    )
+
+
+def _codex_provider_total_limit(bucket: str) -> int:
+    base = _codex_bridge_total_limit()
+    backoff = _PROVIDER_BACKOFFS.get(bucket)
+    if backoff is None:
+        return base
+    return backoff.effective_limit(base)
+
+
+def _codex_provider_worker_limit(bucket: str) -> int:
+    total = _codex_provider_total_limit(bucket)
+    return derived_worker_limit(
+        total,
+        _codex_bridge_priority_reserve(total),
         env_override=_optional_positive_env_int('TOWER_MAX_CODEX_BRIDGE_WORKERS'),
     )
 
@@ -801,6 +980,21 @@ def _antigravity_worker_limit() -> int:
     )
 
 
+def _codex_provider_pool_snapshot(bucket: str) -> dict[str, Any]:
+    limiter = _CODEX_PROVIDER_LIMITERS[bucket]
+    st = limiter.stats()
+    st['rate_limited'] = _PROVIDER_BACKOFFS[bucket].is_rate_limited()
+    return st
+
+
+def codex_provider_runtime_stats() -> dict[str, dict[str, Any]]:
+    """Read-only runtime snapshot of per-upstream Codex provider buckets."""
+    return {
+        f'codex_{bucket}': _codex_provider_pool_snapshot(bucket)
+        for bucket in CODEX_PROVIDER_BUCKETS
+    }
+
+
 def concurrency_settings_payload(data_dir=None, *, force_sample: bool = False) -> dict[str, Any]:
     """Full settings + live dynamic resource snapshot for `/api/concurrency/settings`."""
     cfg = get_concurrency_settings(data_dir)
@@ -819,12 +1013,25 @@ def concurrency_settings_payload(data_dir=None, *, force_sample: bool = False) -
     bridge_stats = _CODEX_BRIDGE_LIMITER.stats()
     agy_stats = _ANTIGRAVITY_LIMITER.stats()
     global_stats = _GLOBAL_WORKER_LIMITER.stats()
+    provider_pools: dict[str, dict[str, Any]] = {}
+    for bucket in CODEX_PROVIDER_BUCKETS:
+        st = _codex_provider_pool_snapshot(bucket)
+        provider_pools[bucket] = {
+            'active_total': st['active_total'],
+            'active_worker': st['active_worker'],
+            'active_priority': st['active_priority'],
+            'queued': st['queued'],
+            'limit_total': st['limit_total'],
+            'limit_worker': st['limit_worker'],
+            'rate_limited': st['rate_limited'],
+        }
     return {
         'ok': True,
         'max_codex_bridges': cfg['max_codex_bridges'],
         'max_antigravity_turns': cfg['max_antigravity_turns'],
         'min_limit': MIN_CODEX_BRIDGES_SETTING,
         'max_limit': MAX_CODEX_BRIDGES_SETTING,
+        'max_limit_antigravity': MAX_ANTIGRAVITY_TURNS_SETTING,
         'dynamic_enabled': cfg['dynamic_enabled'],
         'env_override': env_override,
         'env_override_antigravity': env_override_agy,
@@ -837,6 +1044,7 @@ def concurrency_settings_payload(data_dir=None, *, force_sample: bool = False) -
         'queued_codex': bridge_stats['queued'],
         'active_antigravity': agy_stats['active_total'],
         'queued_antigravity': agy_stats['queued'],
+        'provider_pools': provider_pools,
         'resource': resource,
         'resource_antigravity': resource_agy,
     }
@@ -858,6 +1066,17 @@ _CODEX_BRIDGE_LIMITER = ConcurrencyLaneLimiter(
     global_worker_limiter=_GLOBAL_WORKER_LIMITER,
     condition=_SHARED_POOL_CONDITION,
 )
+
+_CODEX_PROVIDER_LIMITERS: dict[str, ConcurrencyLaneLimiter] = {
+    bucket: ConcurrencyLaneLimiter(
+        f'codex_bridge_{bucket}',
+        limit_total=(lambda b=bucket: _codex_provider_total_limit(b)),
+        limit_worker=(lambda b=bucket: _codex_provider_worker_limit(b)),
+        priority_reserve=DEFAULT_CODEX_BRIDGE_PRIORITY_RESERVE,
+        condition=_SHARED_POOL_CONDITION,
+    )
+    for bucket in CODEX_PROVIDER_BUCKETS
+}
 
 _CODEX_EXEC_LIMITER = ConcurrencyLaneLimiter(
     'codex_exec',
@@ -894,6 +1113,36 @@ def get_limiter(pool: str) -> ConcurrencyLaneLimiter:
 
 def codex_bridge_limiter() -> ConcurrencyLaneLimiter:
     return _CODEX_BRIDGE_LIMITER
+
+
+def codex_provider_limiter(provider: str | None) -> ConcurrencyLaneLimiter:
+    bucket = codex_provider_bucket(provider)
+    return _CODEX_PROVIDER_LIMITERS[bucket]
+
+
+def acquire_codex_bridge_slot(
+    *,
+    lane: str = LANE_WORKER,
+    provider: str | None = None,
+    cancel_event: threading.Event | None = None,
+    stop_event: threading.Event | None = None,
+    timeout: float | None = None,
+    progress_aware: bool = False,
+    activity_probe: Callable[[], float | None] | None = None,
+    max_total_wait: float | None = 3600.0,
+) -> SlotLease:
+    """Atomically acquire both the local Codex bridge slot and the upstream provider bucket slot."""
+    bucket_limiter = codex_provider_limiter(provider)
+    return _CODEX_BRIDGE_LIMITER.acquire(
+        lane=lane,
+        cancel_event=cancel_event,
+        stop_event=stop_event,
+        timeout=timeout,
+        progress_aware=progress_aware,
+        activity_probe=activity_probe,
+        max_total_wait=max_total_wait,
+        extra_limiters=(bucket_limiter,),
+    )
 
 
 def codex_exec_limiter() -> ConcurrencyLaneLimiter:
@@ -958,12 +1207,22 @@ def notify_all() -> None:
         _SHARED_POOL_CONDITION.notify_all()
 
 
-def concurrency_runtime_stats() -> dict[str, dict[str, Any]]:
+def concurrency_runtime_stats(*, include_provider_pools: bool = False) -> dict[str, dict[str, Any]]:
     """Read-only runtime snapshot of all concurrency pools for /api/runtime-metrics."""
-    return {name: limiter.stats() for name, limiter in _POOLS.items()}
+    result = {name: limiter.stats() for name, limiter in _POOLS.items()}
+    provider_stats = codex_provider_runtime_stats()
+    result['codex_bridge']['provider_pools'] = {
+        bucket: provider_stats[f'codex_{bucket}']
+        for bucket in CODEX_PROVIDER_BUCKETS
+    }
+    if include_provider_pools:
+        result.update(provider_stats)
+    return result
 
 
 def reset_runtime_stats() -> None:
     """Reset cumulative counters on all built-in pools (for isolated tests)."""
     for limiter in _POOLS.values():
+        limiter.reset_stats()
+    for limiter in _CODEX_PROVIDER_LIMITERS.values():
         limiter.reset_stats()

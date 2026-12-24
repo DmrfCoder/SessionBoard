@@ -2296,12 +2296,84 @@ def normalize_role_level(value):
     return level if level in VALID_ROLE_LEVELS else ''
 
 
+_VALID_FALLBACK_EFFORTS = ('', 'low', 'medium', 'high', 'xhigh')
+
+
 def _codex_channel_name(value, label):
     if value is None or value == '':
         return ''
     if not isinstance(value, str) or not _CODEX_CHANNEL_NAME_RE.fullmatch(value):
         raise ValueError(f'{label}需为 1–64 位字母、数字、点、下划线或连字符')
     return value
+
+
+def _normalize_fallback_channels(raw_list):
+    if raw_list is None:
+        return []
+    if not isinstance(raw_list, list):
+        raise ValueError('备选通道需为列表')
+    if len(raw_list) > 4:
+        raise ValueError('备选通道最多配置 4 项')
+    channels = []
+    seen = set()
+    for item in raw_list:
+        if not isinstance(item, Mapping):
+            raise ValueError('备选通道条目格式不正确')
+        model = str(item.get('model') or '').strip()[:120]
+        model_provider = _codex_channel_name(item.get('model_provider'), '备选通道服务商')
+        codex_profile = _codex_channel_name(item.get('codex_profile'), '备选通道档案')
+        effort = str(item.get('effort') or '').strip().lower()
+        if effort not in _VALID_FALLBACK_EFFORTS:
+            raise ValueError(f'备选通道思考力度不支持：{effort}')
+        if not model and not model_provider and not codex_profile:
+            continue
+        key = (model, model_provider, codex_profile, effort)
+        if key in seen:
+            continue
+        seen.add(key)
+        channels.append({
+            'model': model,
+            'model_provider': model_provider,
+            'codex_profile': codex_profile,
+            'effort': effort,
+        })
+    return channels
+
+
+def role_company_channel_targets(role):
+    """Return ordered [primary, *fallback_channels] targets for a role."""
+    role_map = role if isinstance(role, Mapping) else {}
+    primary_effort = str(role_map.get('effort') or '').strip().lower()
+    primary = {
+        'model': str(role_map.get('model') or '').strip()[:120],
+        'model_provider': str(role_map.get('model_provider') or '').strip(),
+        'codex_profile': str(role_map.get('codex_profile') or '').strip(),
+        'effort': primary_effort,
+    }
+    targets = [primary]
+    seen = {(primary['model'], primary['model_provider'], primary['codex_profile'], primary['effort'])}
+    raw_fallbacks = role_map.get('fallback_channels')
+    if isinstance(raw_fallbacks, list):
+        for item in raw_fallbacks:
+            if not isinstance(item, Mapping):
+                continue
+            model = str(item.get('model') or '').strip()[:120]
+            model_provider = str(item.get('model_provider') or '').strip()
+            codex_profile = str(item.get('codex_profile') or '').strip()
+            if not model and not model_provider and not codex_profile:
+                continue
+            effort = str(item.get('effort') or '').strip().lower() or primary_effort
+            key = (model, model_provider, codex_profile, effort)
+            if key in seen:
+                continue
+            seen.add(key)
+            targets.append({
+                'model': model,
+                'model_provider': model_provider,
+                'codex_profile': codex_profile,
+                'effort': effort,
+            })
+    return targets
 
 
 def validate_role_spec(raw):
@@ -2337,7 +2409,12 @@ def validate_role_spec(raw):
     if not HEX_COLOR_RE.fullmatch(color):
         color = '#2563eb'
     prompt = _strip_legacy_acceptance_prompt(str(raw.get('prompt') or '')).strip()[:6000]
-    return {
+    fallback_channels = (
+        _normalize_fallback_channels(raw.get('fallback_channels'))
+        if host == 'codex' and raw.get('fallback_channels') is not None
+        else []
+    )
+    spec = {
         'id': role_id,
         'mention': mention,
         'name': name,
@@ -2359,6 +2436,9 @@ def validate_role_spec(raw):
         'optional': bool(raw.get('optional', False)),
         'prompt': prompt,
     }
+    if fallback_channels:
+        spec['fallback_channels'] = fallback_channels
+    return spec
 
 
 def resolve_role_session_policy(team_config, role_spec, *, is_coordinator=False, is_root_worker=False):

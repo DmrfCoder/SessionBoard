@@ -38,6 +38,10 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         self.gateway = self.enterContext(patch.object(
             orchestrator.app_server_bridge, 'resolve_aiden_gemini_route', return_value={'available': True},
         ))
+        orchestrator.app_server_bridge.clear_aiden_model_cooldowns()
+        orchestrator._company_channel_success_at.clear()
+        self.addCleanup(orchestrator.app_server_bridge.clear_aiden_model_cooldowns)
+        self.addCleanup(orchestrator._company_channel_success_at.clear)
         self.fallback = self.enterContext(patch.object(orchestrator, '_fallback_aiden_gemini_role'))
         self.quota_fallback = self.enterContext(patch.object(orchestrator, '_quota_fallback_role'))
         self.readonly_fallback = self.enterContext(patch.object(orchestrator, '_build_readonly_codex_failover_role'))
@@ -49,23 +53,36 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         return orchestrator._execute_role_step(self.board, 'root', self.cfg, role, '验证', **kwargs)
 
     def test_role_channels_pass_to_execution_and_operator_forces_cli(self):
-        for role_id in ('3-1', '2-2', '2-1', 'operator'):
+        expected_models = {
+            '3-1': 'aiden_gw/gemini-4-neon',
+            '2-2': 'aiden_gw/gemini-4-neon',
+            '2-1': 'aiden_gw/gpt-6.1-sol',
+            '1-2': 'aiden_gw/gpt-6.1-sol',
+            'qa': 'aiden_gw/gpt-6.1-sol',
+            'operator': 'aiden_gw/gpt-6.1-terra',
+        }
+        for role_id, expected_model in expected_models.items():
             with self.subTest(role=role_id), patch.object(orchestrator, '_execute_role_attempt') as attempt:
                 self.execute(dict(self.roles[role_id], harness='app'), harness_override='app')
                 role = attempt.call_args.args[3]
                 self.assertEqual((role['host'], role['harness']), ('codex', 'cli'))
                 self.assertEqual(attempt.call_args.kwargs['harness_override'], 'cli')
-                if role_id == '3-1':
-                    self.assertEqual(role['model_provider'], 'aiden_gw')
-                else:
-                    self.assertEqual((role['codex_profile'], role['model']), ('ark-coding-plan', ''))
+                self.assertEqual(role['model_provider'], 'aiden_gw')
+                self.assertEqual(role['model'], expected_model)
 
     def test_worker_bridge_uses_profile_for_creation_and_followup(self):
         worker_sid = 'test-worker'
-        for role_id in ('3-1', '2-2', '2-1', 'operator'):
-            role = dict(self.roles[role_id], harness='app')
+        ark_fallback_role = orchestrator._company_role_candidates(self.cfg, self.roles['2-1'])[1]
+        cases = [
+            ('3-1', dict(self.roles['3-1'], harness='app'), 'aiden_gw', None),
+            ('2-2', dict(self.roles['2-2'], harness='app'), 'aiden_gw', None),
+            ('2-1', dict(self.roles['2-1'], harness='app'), 'aiden_gw', None),
+            ('operator', dict(self.roles['operator'], harness='app'), 'aiden_gw', None),
+            ('2-1-ark-fallback', dict(ark_fallback_role, harness='app'), None, ('ark-coding-plan', 'gpt-6.2-sol')),
+        ]
+        for label, role, expect_provider, expect_ark in cases:
             with (
-                self.subTest(role=role_id),
+                self.subTest(role=label),
                 patch.object(orchestrator, 'check_native_harness_ready') as desktop,
                 patch.object(orchestrator, 'AppServerBridge') as bridge,
                 patch.object(orchestrator.app_server_bridge, 'wait_for_bridge_thread_ready', return_value=True),
@@ -88,10 +105,10 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
                 desktop.assert_not_called()
                 for launch in (bridge, followup):
                     opts = launch.call_args.kwargs
-                    if role_id == '3-1':
-                        self.assertEqual(opts['model_provider'], 'aiden_gw')
+                    if expect_provider:
+                        self.assertEqual(opts['model_provider'], expect_provider)
                     else:
-                        self.assertEqual((opts['codex_profile'], opts['model']), ('ark-coding-plan', ''))
+                        self.assertEqual((opts['codex_profile'], opts['model']), expect_ark)
 
     def test_aiden_preflight_pauses_without_launching(self):
         for reason in ('cooldown', 'aiden_gw_unavailable', 'model_missing', 'low_quota'):
@@ -104,13 +121,15 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
                 attempt.assert_not_called()
 
     def test_execution_failure_never_retries_on_personal_channel(self):
-        ark = self.roles['2-1']
+        ark_only = dict(orchestrator._company_role_candidates(self.cfg, self.roles['2-1'])[1])
+        ark_only.pop('fallback_channels', None)
         for role, error in (
             (self.roles['3-1'], RuntimeError('HTTP 429 quota expired')),
-            (ark, RuntimeError('HTTP 429 rate limit')),
-            (ark, RuntimeError('Codex failed')),
-            (ark, RuntimeError('misalignment_policy_violation')),
-            (ark, orchestrator._ReadonlyCodexFailover(ark, 'readonly transport unavailable')),
+            (self.roles['2-2'], RuntimeError('HTTP 429 quota expired')),
+            (ark_only, RuntimeError('HTTP 429 rate limit')),
+            (ark_only, RuntimeError('Codex failed')),
+            (ark_only, RuntimeError('misalignment_policy_violation')),
+            (ark_only, orchestrator._ReadonlyCodexFailover(ark_only, 'readonly transport unavailable')),
         ):
             with self.subTest(role=role['id'], error=error), patch.object(
                 orchestrator, '_execute_role_attempt', side_effect=error,
@@ -126,7 +145,7 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
             dict(self.roles['2-1'], codex_profile='missing'),
             dict(self.roles['2-1'], model_provider='openai'),
             dict(self.roles['3-1'], model='aiden_gw/team-gpt-6.1'),
-            dict(self.roles['2-1'], codex_profile='', model='gemini-4-neon'),
+            dict(self.roles['2-1'], model_provider='', codex_profile='', model='gemini-4-neon'),
         ):
             with self.subTest(role=role), patch.object(orchestrator, '_execute_role_attempt') as attempt:
                 with self.assertRaises(orchestrator._HarnessUnavailablePause):
@@ -191,18 +210,35 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         cfg = dict(self.cfg, research_route={'mode': 'custom', 'host': 'antigravity', 'model': 'gemini-4-neon'})
         routed = orchestrator._apply_level_and_mode_routing(role, action_mode='research', team_cfg=cfg)
         routed = orchestrator._apply_aiden_61_dynamic_route(routed, action='research', team_cfg=cfg)
-        self.assertEqual((routed['host'], routed['harness'], routed['codex_profile']), ('codex', 'cli', 'ark-coding-plan'))
+        self.assertEqual(
+            (routed['host'], routed['harness'], routed['model_provider'], routed['model']),
+            ('codex', 'cli', 'aiden_gw', 'aiden_gw/gemini-4-neon'),
+        )
         catalog = Mock()
         self.assertEqual(orchestrator._normalize_codex_model_effort(catalog, '', 'high', role=role), ('', 'high'))
         self.assertEqual(orchestrator._normalize_codex_model_effort(catalog, 'custom/name', 'high', role=role),
                          ('custom/name', 'high'))
         catalog.available_models.assert_not_called()
-        variants = [role, dict(role, codex_profile='another'), dict(role, codex_profile='', model_provider='aiden_gw')]
+        variants = [
+            role,
+            dict(role, model_provider='', codex_profile='ark-coding-plan'),
+            dict(role, model_provider='', codex_profile='another'),
+        ]
         buckets = {orchestrator._resolve_codex_bucket_binding(
             '2-2', variant, '', {}, is_coordinator=True, is_workflow_actor=False,
         ) for variant in variants}
         self.assertEqual(len(buckets), len(variants))
         self.assertNotIn('2-2', buckets)
+        # Primary Aiden and fallback Ark of the same role must map to distinct worker buckets
+        cands = orchestrator._company_role_candidates(self.cfg, self.roles['2-1'])
+        self.assertEqual(len(cands), 2)
+        b_aiden = orchestrator._resolve_codex_bucket_binding(
+            '2-1', cands[0], cands[0]['model'], {}, is_coordinator=False, is_workflow_actor=False,
+        )
+        b_ark = orchestrator._resolve_codex_bucket_binding(
+            '2-1', cands[1], cands[1]['model'], {}, is_coordinator=False, is_workflow_actor=False,
+        )
+        self.assertNotEqual(b_aiden, b_ark)
         self.assertFalse(orchestrator._try_attach_inflight_worker(
             self.board, 'root', role, {'worker_sid': 'old', 'host': 'codex', 'harness': 'app', 'app_model': ''}, None,
         )[-1])
@@ -240,8 +276,9 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         retry_role = second_call.args[3]
         self.assertEqual(retry_role['host'], 'codex')
         self.assertEqual(retry_role['harness'], 'cli')
-        self.assertEqual(retry_role['codex_profile'], role['codex_profile'])
-        self.assertEqual(retry_role['model_provider'], 'volcengine-coding-plan')
+        self.assertEqual(retry_role['codex_profile'], '')
+        self.assertEqual(retry_role['model_provider'], 'aiden_gw')
+        self.assertEqual(retry_role['model'], 'aiden_gw/gpt-6.1-sol')
         ledger.assert_called_once()
         self.assertEqual(ledger.call_args.kwargs['meta']['kind'], 'payload_overflow_fresh_retry')
 
@@ -434,6 +471,237 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         ):
             orchestrator._execute_role_step(self.board, 'root', cfg, role, '验证')
         self.assertEqual(attempt2.call_count, 2)
+
+    def test_cooldown_skips_directly_to_ark_without_affecting_other_aiden_models(self):
+        reset_ts = time.time() + 3600
+        orchestrator.app_server_bridge.mark_aiden_model_cooldown(
+            'gpt-6.1-sol', reason='24h quota exhausted', until=reset_ts,
+        )
+        expected_ark = {'reply': 'ark ok', 'worker_sid': 'w-ark'}
+        expected_terra = {'reply': 'terra ok', 'worker_sid': 'w-terra'}
+        with (
+            patch.object(orchestrator.app_server_bridge, 'aiden_model_quota_reset_at') as quota_net,
+            patch.object(orchestrator, '_execute_role_attempt', return_value=expected_ark) as attempt_21,
+            patch.object(teams, 'append_ledger_entry') as ledger,
+        ):
+            res_21 = self.execute(self.roles['2-1'])
+        self.assertEqual(res_21, expected_ark)
+        quota_net.assert_not_called()
+        attempt_21.assert_called_once()
+        used_role = attempt_21.call_args.args[3]
+        self.assertEqual(used_role['codex_profile'], 'ark-coding-plan')
+        self.assertEqual(used_role['model_provider'], 'volcengine-coding-plan')
+        self.assertEqual(used_role['model'], 'gpt-6.2-sol')
+        ledger.assert_called_once()
+        meta = ledger.call_args.kwargs['meta']
+        self.assertEqual(meta['kind'], 'company_channel_fallback')
+        self.assertEqual(meta['handoff_state'], 'preflight_cooldown')
+        self.assertEqual(meta['from_model'], 'gpt-6.1-sol')
+        self.assertEqual(meta['to_model'], 'gpt-6.2-sol')
+        self.assertEqual(meta['to_profile'], 'ark-coding-plan')
+        self.assertAlmostEqual(meta['reset_at'], reset_ts, delta=1.0)
+
+        # Cooling down gpt-6.1-sol must NOT affect gpt-6.1-terra (@operator)
+        with patch.object(orchestrator, '_execute_role_attempt', return_value=expected_terra) as attempt_op:
+            res_op = self.execute(self.roles['operator'])
+        self.assertEqual(res_op, expected_terra)
+        attempt_op.assert_called_once()
+        op_role = attempt_op.call_args.args[3]
+        self.assertEqual(op_role['model_provider'], 'aiden_gw')
+        self.assertEqual(op_role['model'], 'aiden_gw/gpt-6.1-terra')
+
+    def test_midstep_state_a_clean_fallback_to_ark_records_reset_at_ledger(self):
+        err = RuntimeError('HTTP 429 quota exceeded')
+        setattr(err, '_failed_worker_sid', 'w-aiden-clean')
+        setattr(err, '_failed_baseline_count', 0)
+        reset_ts = time.time() + 7200
+        expected = {'reply': 'ark ok', 'worker_sid': 'w-ark-1'}
+        with (
+            patch.object(orchestrator.app_server_bridge, 'aiden_model_quota_reset_at', return_value=reset_ts),
+            patch.object(orchestrator, 'read_raw_host_transcript', return_value={'messages': [
+                {'role': 'user', 'content': '验证'},
+                {'role': 'assistant', 'content': ''},
+            ]}),
+            patch.object(orchestrator, '_execute_role_attempt', side_effect=[err, expected]) as attempt,
+            patch.object(teams, 'append_ledger_entry') as ledger,
+        ):
+            res = self.execute(self.roles['2-1'])
+        self.assertEqual(res, expected)
+        self.assertEqual(attempt.call_count, 2)
+        first_role = attempt.call_args_list[0].args[3]
+        second_role = attempt.call_args_list[1].args[3]
+        second_instr = attempt.call_args_list[1].args[4]
+        self.assertEqual(first_role['model_provider'], 'aiden_gw')
+        self.assertEqual(second_role['model_provider'], 'volcengine-coding-plan')
+        self.assertEqual(second_role['codex_profile'], 'ark-coding-plan')
+        self.assertEqual(second_role['model'], 'gpt-6.2-sol')
+        self.assertIsNone(attempt.call_args_list[1].kwargs.get('resume_attach'))
+        self.assertEqual(second_instr, '验证')
+        self.assertTrue(orchestrator.app_server_bridge.is_aiden_model_in_cooldown('gpt-6.1-sol'))
+        ledger.assert_called_once()
+        meta = ledger.call_args.kwargs['meta']
+        self.assertEqual(meta['kind'], 'company_channel_fallback')
+        self.assertEqual(meta['handoff_state'], 'clean')
+        self.assertEqual(meta['from_model'], 'gpt-6.1-sol')
+        self.assertEqual(meta['to_model'], 'gpt-6.2-sol')
+        self.assertEqual(meta['to_profile'], 'ark-coding-plan')
+        self.assertAlmostEqual(meta['reset_at'], reset_ts, delta=1.0)
+        self.assertIn('自动回切', ledger.call_args.args[2])
+
+    def test_midstep_state_b_verified_resume_prepends_handoff_instructions(self):
+        err = RuntimeError('HTTP 429 rate limit')
+        setattr(err, '_failed_worker_sid', 'w-aiden-edits')
+        setattr(err, '_failed_baseline_count', 0)
+        reset_ts = time.time() + 5400
+        expected = {'reply': 'ark resumed', 'worker_sid': 'w-ark-2'}
+        transcript = {
+            'messages': [
+                {
+                    'role': 'assistant',
+                    'content': '',
+                    'tool_steps': [
+                        {'name': 'read_file', 'kind': 'read', 'summary': 'tatai/core/teams.py', 'status': 'completed'},
+                        {'name': 'edit_file', 'kind': 'edit', 'summary': 'tatai/core/team_orchestrator.py', 'status': 'completed'},
+                    ],
+                },
+            ],
+        }
+        with (
+            patch.object(orchestrator.app_server_bridge, 'aiden_model_quota_reset_at', return_value=reset_ts),
+            patch.object(orchestrator, 'read_raw_host_transcript', return_value=transcript),
+            patch.object(orchestrator, '_read_lightweight_git_status', return_value=' M tatai/core/team_orchestrator.py'),
+            patch.object(orchestrator, '_execute_role_attempt', side_effect=[err, expected]) as attempt,
+            patch.object(teams, 'append_ledger_entry') as ledger,
+        ):
+            res = self.execute(self.roles['2-1'])
+        self.assertEqual(res, expected)
+        self.assertEqual(attempt.call_count, 2)
+        second_instr = attempt.call_args_list[1].args[4]
+        self.assertIn('【公司渠道降级续跑交接】前序 Aiden 通道已执行以下已确认动作，请先核对当前工作区与文件最新状态，切勿重复已落地改动，仅补齐未完成项。', second_instr)
+        self.assertIn('edit_file: tatai/core/team_orchestrator.py', second_instr)
+        self.assertIn('M tatai/core/team_orchestrator.py', second_instr)
+        self.assertIn('验证', second_instr)
+        meta = ledger.call_args.kwargs['meta']
+        self.assertEqual(meta['handoff_state'], 'verified_resume')
+
+    def test_midstep_state_c_ambiguous_or_external_write_blocks_replay_and_pauses_manual(self):
+        cases = (
+            ('inflight_unreturned_tool', {'messages': [
+                {'type': 'function_call', 'call_id': 'c1', 'name': 'exec_command', 'arguments': '{"command": "pytest"}'},
+            ]}),
+            ('inflight_tool_step_running', {'messages': [
+                {'role': 'assistant', 'tool_steps': [
+                    {'name': 'exec_command', 'kind': 'command', 'summary': 'python3 run.py', 'status': 'running'},
+                ]},
+            ]}),
+            ('external_lark_send', {'messages': [
+                {'role': 'assistant', 'tool_steps': [
+                    {'name': 'exec_command', 'kind': 'command', 'summary': 'lark-cli im +send --chat-id oc_1 --text hi', 'status': 'completed'},
+                ]},
+            ]}),
+            ('external_adb_install', {'messages': [
+                {'role': 'assistant', 'tool_steps': [
+                    {'name': 'exec_command', 'kind': 'command', 'summary': 'adb install -r app.apk', 'status': 'completed'},
+                ]},
+            ]}),
+            ('external_ssh_write', {'messages': [
+                {'role': 'assistant', 'tool_steps': [
+                    {'name': 'exec_command', 'kind': 'command', 'summary': 'ssh root@47.113.223.247 "systemctl reload nginx"', 'status': 'completed'},
+                ]},
+            ]}),
+        )
+        for label, transcript in cases:
+            with self.subTest(case=label):
+                orchestrator.app_server_bridge.clear_aiden_model_cooldowns()
+                err = RuntimeError('HTTP 429 quota exceeded')
+                setattr(err, '_failed_worker_sid', f'w-{label}')
+                setattr(err, '_failed_baseline_count', 0)
+                with (
+                    patch.object(orchestrator.app_server_bridge, 'aiden_model_quota_reset_at', return_value=None),
+                    patch.object(orchestrator, 'read_raw_host_transcript', return_value=transcript),
+                    patch.object(orchestrator, '_execute_role_attempt', side_effect=err) as attempt,
+                    self.assertRaises(orchestrator._HarnessUnavailablePause) as caught,
+                ):
+                    self.execute(self.roles['2-1'])
+                attempt.assert_called_once()
+                pause = caught.exception
+                self.assertEqual(pause.pause_kind, 'company_channel')
+                self.assertEqual(pause.recovery_mode, 'manual')
+                self.assertEqual(pause.pause_title, '通道中途受阻 · 待核对后继续')
+
+    def test_3_1_and_2_2_have_no_fallback_and_pause_immediately(self):
+        for role_id in ('3-1', '2-2'):
+            with self.subTest(role=role_id):
+                role = self.roles[role_id]
+                self.assertFalse(role.get('fallback_channels'))
+                with (
+                    patch.object(orchestrator, '_execute_role_attempt', side_effect=RuntimeError('HTTP 429 quota exceeded')) as attempt,
+                    self.assertRaises(orchestrator._HarnessUnavailablePause) as caught,
+                ):
+                    self.execute(role)
+                attempt.assert_called_once()
+                self.assertEqual(caught.exception.pause_kind, 'company_channel')
+                self.assertEqual(caught.exception.recovery_mode, 'aiden')
+
+    def test_ark_failure_pauses_without_looping_back_to_aiden_or_personal(self):
+        err_aiden = RuntimeError('HTTP 429 quota exceeded')
+        err_ark = RuntimeError('HTTP 429 ark rate limit')
+        with (
+            patch.object(orchestrator.app_server_bridge, 'aiden_model_quota_reset_at', return_value=time.time() + 3600),
+            patch.object(orchestrator, '_execute_role_attempt', side_effect=[err_aiden, err_ark]) as attempt,
+            patch.object(teams, 'append_ledger_entry'),
+            self.assertRaises(orchestrator._HarnessUnavailablePause) as caught,
+        ):
+            self.execute(self.roles['2-1'])
+        self.assertEqual(attempt.call_count, 2)
+        self.assertEqual(attempt.call_args_list[0].args[3]['model_provider'], 'aiden_gw')
+        self.assertEqual(attempt.call_args_list[1].args[3]['model_provider'], 'volcengine-coding-plan')
+        self.assertEqual(caught.exception.pause_kind, 'company_channel')
+        self.assertFalse(caught.exception.can_fallback_cli)
+
+    def test_413_on_role_with_fallback_never_switches_to_ark(self):
+        err = RuntimeError('unexpected status 413 Payload Too Large: Entry too big')
+        with (
+            patch.object(orchestrator, '_execute_role_attempt', side_effect=[err, err]) as attempt,
+            patch.object(teams, 'append_ledger_entry'),
+            self.assertRaises(orchestrator._HarnessUnavailablePause) as caught,
+        ):
+            self.execute(self.roles['2-1'])
+        self.assertEqual(attempt.call_count, 2)
+        for call in attempt.call_args_list:
+            self.assertEqual(call.args[3]['model_provider'], 'aiden_gw')
+            self.assertEqual(call.args[3]['model'], 'aiden_gw/gpt-6.1-sol')
+        self.assertEqual(caught.exception.recovery_mode, 'manual')
+        self.assertEqual(caught.exception.pause_title, '请求体或上下文超限 · 已暂停')
+
+    def test_stage_budget_exhaustion_pauses_and_non_neon_aiden_pause_auto_resumes(self):
+        cfg = dict(self.cfg, stage_budget_minutes=1)
+        with (
+            patch.object(orchestrator, '_execute_role_attempt') as attempt,
+            self.assertRaises(orchestrator._HarnessUnavailablePause) as caught,
+        ):
+            orchestrator._execute_role_step(self.board, 'root', cfg, self.roles['2-1'], '验证', stage_exec_secs=65.0)
+        attempt.assert_not_called()
+        self.assertEqual(caught.exception.recovery_mode, 'manual')
+        self.assertEqual(caught.exception.pause_title, '阶段预算已耗尽 · 已暂停')
+
+        # Non-Neon Aiden role without fallback auto-resumes once cooldown expires
+        role_no_fb = dict(self.roles['2-1'])
+        role_no_fb.pop('fallback_channels', None)
+        cfg_no_fb = dict(self.cfg, roles=[role_no_fb if r['id'] == '2-1' else r for r in self.cfg['roles']])
+        now = time.time()
+        orchestrator.app_server_bridge.mark_aiden_model_cooldown('gpt-6.1-sol', reason='quota', until=now + 60)
+        cp = {
+            'kind': 'company_channel',
+            'blocked_role_id': '2-1',
+            'company_recovery_mode': 'aiden',
+            'company_failure_at': now - 5,
+            'company_retry_after': now - 1,
+        }
+        with patch.object(teams, 'get_team_session', return_value={'config': cfg_no_fb}):
+            self.assertFalse(orchestrator._company_pause_ready('root', cp, now))
+            orchestrator.app_server_bridge.clear_aiden_model_cooldowns()
+            self.assertTrue(orchestrator._company_pause_ready('root', cp, now + 61))
 
 
 class CodexCompanyRestartTests(unittest.TestCase):

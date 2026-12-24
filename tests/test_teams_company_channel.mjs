@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import vm from 'node:vm';
+import {createConcurrencySection} from '../web/src/settings/concurrency-card.js';
 import {createTeamsTab} from '../web/src/settings/teams-tab.js';
 import frontend from './harness/frontend.cjs';
 class Element {
-  constructor(tag) { this.tagName = tag.toUpperCase(); this.children = []; this.dataset = {}; this.listeners = {}; this.attributes = {}; this.text = ''; }
+  constructor(tag) { this.tagName = tag.toUpperCase(); this.children = []; this.dataset = {}; this.listeners = {}; this.attributes = {}; this.style = {}; this.text = ''; }
   get textContent() { return this.text + this.children.map(c => c.textContent).join(''); }
   set textContent(v) { this.text = v; this.replaceChildren(); }
   set innerHTML(v) { assert.fail('inline HTML'); }
@@ -155,3 +156,59 @@ for (const pauseTitle of ['请求体或上下文超限 · 已暂停', '安全策
     assert.equal(scope.companyPauseResumeHint({resume_hint: '   '}), '渠道恢复后可点击上方「重试继续」。');
   });
 }
+
+test('company fallback channels add, edit, preserve and delete without dirty empty fields', async t => {
+  const {root, save} = await mount(t, {profiles: [{id: 'ark-connector'}], providers: [{id: 'aiden_gw'}]}, true);
+  const section = () => root.find(n => n.dataset.section === 'role-fallback-channels');
+  const action = key => section().find(n => n.dataset.action === key);
+  assert.match(section().textContent, /当前不兜底/);
+  action('add-fallback-channel').fire('click');
+  const set = (key, value) => { const input = section().find(n => n.dataset.roleField === key || n.dataset.fallbackField === key); input.value = value; input.fire(input.tagName === 'SELECT' ? 'change' : 'input'); };
+  set('codex_profile', 'ark-connector'); set('model_provider', 'custom-company'); set('model', 'gpt-6.2-sol'); set('effort', 'medium');
+  assert.deepEqual((await save()).presets[0].roles[0].fallback_channels, [{codex_profile: 'ark-connector', model_provider: 'custom-company', model: 'gpt-6.2-sol', effort: 'medium'}]);
+  for (let i = 0; i < 5; i++) action('add-fallback-channel').fire('click');
+  assert.equal((await save()).presets[0].roles[0].fallback_channels.length, 4);
+  assert.equal(action('add-fallback-channel').disabled, true);
+  for (let i = 0; i < 4; i++) action('delete-fallback-channel').fire('click');
+  assert.equal((await save()).presets[0].roles[0].fallback_channels, undefined);
+  action('add-fallback-channel').fire('click');
+  const host = root.find(n => n.tagName === 'SELECT' && n.children.some(c => c.value === 'claude'));
+  host.value = 'claude'; host.fire('change');
+  assert.equal(section(), undefined);
+  assert.equal((await save()).presets[0].roles[0].fallback_channels, undefined);
+});
+
+test('ordinary team hides fallback editor', async t => {
+  const {root} = await mount(t, undefined);
+  assert.equal(root.find(n => n.dataset.section === 'role-fallback-channels'), undefined);
+});
+
+test('fallback ledger and overflow retry render safe compact summaries', () => {
+  const scope = vm.createContext({document: {createElement: tag => new Element(tag)}, tasks: []});
+  vm.runInContext(frontend.legacy('teams.js'), scope);
+  const card = scope.renderTeamEventCard({text: '额度耗尽', team_meta: {kind: 'company_channel_fallback', from_model: 'aiden/sol', to_model: 'ark/sol', reset_at: 1798168140}}, 's');
+  assert.equal(card.dataset.noticeKind, 'company_channel_fallback');
+  assert.match(card.textContent, /公司渠道自动降级.*aiden\/sol → ark\/sol.*预计回切/);
+  const retry = scope.renderTeamEventCard({team_meta: {kind: 'payload_overflow_fresh_retry'}}, 's');
+  assert.match(retry.textContent, /同渠道换新重试/);
+});
+
+
+test('concurrency card separates host caps, presets and provider pool status', async () => {
+  const doc = {createElement: tag => new Element(tag), createTextNode: text => Object.assign(new Element('text'), {text})};
+  const data = {max_limit: 32, max_limit_antigravity: 24, max_codex_bridges: 24, max_antigravity_turns: 12,
+    active_codex: 3, effective_codex_total: 24, resource: {},
+    provider_pools: {aiden: {active: 2, effective_limit: 24}, ark: {active: 1, effective_limit: 24, rate_limited: true}, official: {active: 0, limit: 24}}};
+  const net = {request: async () => ({ok: true, json: async () => data, text: async () => JSON.stringify(data)})};
+  const section = createConcurrencySection({net, doc});
+  await section.mount();
+  const root = section.element;
+  assert.equal(root.find(n => n.attributes['aria-label'] === 'Codex 最大并发上限').attributes.max, '32');
+  assert.equal(root.find(n => n.attributes['aria-label'] === 'Antigravity 最大并发上限').attributes.max, '24');
+  assert.match(root.textContent, /Aiden 2\/24 · Ark 1\/24（限流退避）/);
+  assert.match(root.textContent, /按容量自动预留/);
+  assert.doesNotMatch(root.textContent, /各保留 2 个|官方 0/);
+  const codexRow = root.find(n => n.children.some(c => c.attributes['aria-label'] === 'Codex 最大并发上限'));
+  assert.deepEqual(codexRow.children.filter(n => n.tagName === 'BUTTON' && /^\d+$/.test(n.textContent)).map(n => n.textContent), ['8', '12', '16', '24']);
+  section.destroy();
+});

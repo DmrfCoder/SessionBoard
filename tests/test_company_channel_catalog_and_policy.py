@@ -23,12 +23,23 @@ class CompanyChannelTests(unittest.TestCase):
 
     def test_company_preset_preserves_role_structure_and_budgets(self):
         team_changes = {'id', 'name', 'roles', 'channel_policy', 'final_gate', 'research_route'}
-        role_changes = {'host', 'harness', 'model', 'effort', 'model_provider', 'codex_profile'}
+        role_changes = {'host', 'harness', 'model', 'effort', 'model_provider', 'codex_profile', 'fallback_channels'}
+        ark_fallback = [{'model': 'gpt-6.2-sol', 'model_provider': '', 'codex_profile': 'ark-coding-plan', 'effort': 'medium'}]
+        expected_channels = {
+            '3-1': ('aiden_gw/gemini-4-neon', 'aiden_gw', '', 'xhigh', None),
+            '2-2': ('aiden_gw/gemini-4-neon', 'aiden_gw', '', 'high', None),
+            '2-1': ('aiden_gw/gpt-6.1-sol', 'aiden_gw', '', 'medium', ark_fallback),
+            '1-2': ('aiden_gw/gpt-6.1-sol', 'aiden_gw', '', 'medium', ark_fallback),
+            'operator': ('aiden_gw/gpt-6.1-terra', 'aiden_gw', '', 'medium', ark_fallback),
+            'qa': ('aiden_gw/gpt-6.1-sol', 'aiden_gw', '', 'medium', ark_fallback),
+        }
+        batch_rule = '远程 SSH、查库或读日志须合并为 1–2 次批量脚本一次拉齐，严禁逐条发零散命令或用终端做时间换算。'
         self.assertEqual(
             {k: v for k, v in self.original.items() if k not in team_changes},
             {k: v for k, v in self.company.items() if k not in team_changes},
         )
         self.assertEqual(len(self.original['roles']), len(self.company['roles']))
+        self.assertEqual([r['id'] for r in self.company['roles']], ['3-1', '2-2', '2-1', '1-2', 'operator', 'qa'])
         for original, company in zip(self.original['roles'], self.company['roles']):
             with self.subTest(role=original['id']):
                 self.assertEqual(
@@ -36,13 +47,29 @@ class CompanyChannelTests(unittest.TestCase):
                     {k: v for k, v in company.items() if k not in role_changes},
                 )
                 self.assertEqual((company['host'], company['harness']), ('codex', 'cli'))
-                if original['id'] == '3-1':
-                    self.assertEqual((company['model'], company['model_provider'], company['codex_profile'],
-                                      company['effort']), ('aiden_gw/gemini-4-neon', 'aiden_gw', '', 'xhigh'))
+                exp_model, exp_provider, exp_profile, exp_effort, exp_fallbacks = expected_channels[original['id']]
+                self.assertEqual(
+                    (company['model'], company['model_provider'], company['codex_profile'], company['effort']),
+                    (exp_model, exp_provider, exp_profile, exp_effort),
+                )
+                if exp_fallbacks is None:
+                    self.assertNotIn('fallback_channels', company)
                 else:
-                    effort = 'high' if original['id'] == '2-2' else 'medium'
-                    self.assertEqual((company['model'], company['model_provider'], company['codex_profile'],
-                                      company['effort']), ('', '', 'ark-coding-plan', effort))
+                    self.assertEqual(company.get('fallback_channels'), exp_fallbacks)
+                if original['id'] in ('2-1', '1-2'):
+                    self.assertIn(batch_rule, original['prompt'])
+                    self.assertIn(batch_rule, company['prompt'])
+                for target in teams.role_company_channel_targets(company):
+                    self.assertEqual(
+                        teams.is_allowed_company_target(
+                            self.company,
+                            host='codex',
+                            model=target['model'],
+                            model_provider=target['model_provider'],
+                            codex_profile=target['codex_profile'],
+                        ),
+                        (True, ''),
+                    )
         self.assertEqual(self.company['final_gate'],
                          dict(enabled=True, host='codex', harness='cli', model='', effort='low', max_rejections=1))
         self.assertEqual(self.company['research_route'],
@@ -168,20 +195,83 @@ class CompanyChannelTests(unittest.TestCase):
                                                           writer_codex_profile='ark-coding-plan'))
         self.assertTrue(team_policy.is_heterogeneous_pair('doubao-seed', 'codex', 'gemini-4-neon', 'codex'))
 
+    def test_fallback_channels_validation_and_target_resolution(self):
+        # Empty / omitted / all-empty items omit fallback_channels for backward compatibility.
+        for raw_fallbacks in (None, [], [{'model': '', 'model_provider': '', 'codex_profile': '', 'effort': ''}]):
+            spec = teams.validate_role_spec({'id': 'dev', 'host': 'codex', 'fallback_channels': raw_fallbacks})
+            self.assertNotIn('fallback_channels', spec)
+
+        # Non-codex hosts ignore fallback_channels entirely.
+        for host in ('claude', 'antigravity'):
+            spec = teams.validate_role_spec({
+                'id': 'dev',
+                'host': host,
+                'fallback_channels': [{'model': 'gpt-6.2-sol', 'codex_profile': 'invalid/name', 'effort': 'bogus'}],
+            })
+            self.assertNotIn('fallback_channels', spec)
+
+        # Deduping preserving order + skipping empty entries + stripping whitespace.
+        entry_a = {'model': ' gpt-6.2-sol ', 'model_provider': '', 'codex_profile': 'ark-coding-plan', 'effort': 'MEDIUM'}
+        entry_b = {'model': 'aiden_gw/aiu-gpt-6.1-sol', 'model_provider': 'aiden_gw', 'codex_profile': '', 'effort': ''}
+        spec = teams.validate_role_spec({
+            'id': 'dev',
+            'host': 'codex',
+            'model': 'aiden_gw/gpt-6.1-sol',
+            'model_provider': 'aiden_gw',
+            'effort': 'high',
+            'fallback_channels': [
+                {'model': '', 'model_provider': '', 'codex_profile': ''},
+                entry_a,
+                dict(entry_a),
+                entry_b,
+            ],
+        })
+        self.assertEqual(spec['fallback_channels'], [
+            {'model': 'gpt-6.2-sol', 'model_provider': '', 'codex_profile': 'ark-coding-plan', 'effort': 'medium'},
+            {'model': 'aiden_gw/aiu-gpt-6.1-sol', 'model_provider': 'aiden_gw', 'codex_profile': '', 'effort': ''},
+        ])
+
+        # role_company_channel_targets preserves order and inherits primary effort when fallback effort is empty.
+        self.assertEqual(teams.role_company_channel_targets(spec), [
+            {'model': 'aiden_gw/gpt-6.1-sol', 'model_provider': 'aiden_gw', 'codex_profile': '', 'effort': 'high'},
+            {'model': 'gpt-6.2-sol', 'model_provider': '', 'codex_profile': 'ark-coding-plan', 'effort': 'medium'},
+            {'model': 'aiden_gw/aiu-gpt-6.1-sol', 'model_provider': 'aiden_gw', 'codex_profile': '', 'effort': 'high'},
+        ])
+
+        # Invalid payloads raise ValueError.
+        invalid_payloads = [
+            'not-a-list',
+            ['not-a-dict'],
+            [{'model': f'm-{i}', 'codex_profile': 'ark-coding-plan'} for i in range(5)],
+            [{'model': 'gpt-6.2-sol', 'model_provider': 'invalid/provider'}],
+            [{'model': 'gpt-6.2-sol', 'codex_profile': 'invalid/profile'}],
+            [{'model': 'gpt-6.2-sol', 'codex_profile': 'ark-coding-plan', 'effort': 'max'}],
+        ]
+        for bad in invalid_payloads:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                teams.validate_role_spec({'id': 'dev', 'host': 'codex', 'fallback_channels': bad})
+
+        # Catalog save/load round-trip preserves fallback_channels.
+        with tempfile.TemporaryDirectory() as data:
+            teams.save_catalog({'presets': [self.company]}, Path(data))
+            stored = teams.load_catalog(Path(data))['presets'][0]
+        self.assertEqual(stored, self.company)
+
     def test_profile_routing_preserves_empty_model_and_never_falls_back(self):
         resolve = Mock(side_effect=AssertionError('explicit channels must not query fallback routes'))
         role = next(r for r in self.company['roles'] if r['id'] == '1-2')
+        profile_role = dict(role, model='', model_provider='', codex_profile='ark-coding-plan')
         for policy in ({}, dict(company_only=True, team_cfg=self.company)):
-            step = team_policy.resolve_step_route(role, action_mode='code', route_resolver=resolve, **policy)
-            self.assertEqual(step, role)
+            step = team_policy.resolve_step_route(profile_role, action_mode='code', route_resolver=resolve, **policy)
+            self.assertEqual(step, profile_role)
             gate = team_policy.resolve_gate_abundant_override(
                 host='codex', tier='light', explicit_model='', default_model='gpt-6.2-sol',
-                codex_profile=role['codex_profile'], route_resolver=resolve, **policy,
+                codex_profile=profile_role['codex_profile'], route_resolver=resolve, **policy,
             )
             self.assertEqual(gate, ('', {'codex_profile': 'ark-coding-plan'}))
         for model in ('gpt-6.2-sol', 'aiden_gw/team-gpt-6.1'):
             step = team_policy.resolve_step_route(
-                dict(role, model=model, codex_profile=''), action_mode='code', team_cfg=self.company,
+                dict(role, model=model, model_provider='', codex_profile=''), action_mode='code', team_cfg=self.company,
             )
             self.assertEqual(step['model'], '')
             self.assertIn('company_channel_unavailable', step)

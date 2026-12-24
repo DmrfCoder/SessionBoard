@@ -18575,7 +18575,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
   }
 
   // web/src/settings/concurrency-card.js
-  var PRESETS = [6, 8, 12, 16];
+  var CODEX_PRESETS = [8, 12, 16, 24];
+  var AGY_PRESETS = [6, 8, 12, 16];
   var MODE_LABELS = {
     expanded: "空闲全速",
     recovering: "平滑恢复中",
@@ -18633,7 +18634,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         paint();
       }
     }
-    function renderLimitRow({ label, field, currentVal, getDraft, setDraft, minLimit, maxLimit, locked }) {
+    function renderLimitRow({ label, field, currentVal, getDraft, setDraft, minLimit, maxLimit, presets, locked }) {
       const input = el(doc2, "input", {
         type: "number",
         className: "cn-input",
@@ -18658,7 +18659,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         }
       });
       input.style.width = "72px";
-      const presetButtons = PRESETS.map((val) => el(doc2, "button", {
+      const presetButtons = presets.filter((val) => val >= minLimit && val <= maxLimit).map((val) => el(doc2, "button", {
         type: "button",
         className: `cn-btn cn-btn-secondary${Number(currentVal) === val ? " active" : ""}`,
         disabled: saving || locked,
@@ -18691,7 +18692,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     function renderCard() {
       if (!state) return null;
       const minLimit = Number(state.min_limit) || 2;
-      const maxLimit = Number(state.max_limit) || 24;
+      const maxLimit = Number(state.max_limit) || 32;
       const dynamic = state.dynamic_enabled !== false;
       const res = state.resource || {};
       const modeLabel = MODE_LABELS[res.mode] || (dynamic ? "动态调控" : "固定上限");
@@ -18721,6 +18722,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         },
         minLimit,
         maxLimit,
+        presets: CODEX_PRESETS,
         locked: Boolean(state.env_override)
       });
       const agyRow = renderLimitRow({
@@ -18732,9 +18734,11 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           draftAgy = v;
         },
         minLimit,
-        maxLimit,
+        maxLimit: Number(state.max_limit_antigravity) || 24,
+        presets: AGY_PRESETS,
         locked: Boolean(state.env_override_antigravity)
       });
+      const poolText = Object.entries(state.provider_pools || {}).filter(([key, pool]) => ["aiden", "ark", "official"].includes(key) && (pool.rate_limited || Number(pool.active) > 0)).map(([key, pool]) => `${{ aiden: "Aiden", ark: "Ark", official: "官方" }[key]} ${pool.active || 0}/${pool.effective_limit ?? pool.limit ?? maxLimit}${pool.rate_limited ? "（限流退避）" : ""}`).join(" · ");
       const envWarnings = [];
       if (state.env_override) envWarnings.push(`Codex 已由环境变量锁定为 ${state.env_override}`);
       if (state.env_override_antigravity) envWarnings.push(`Antigravity 已由环境变量锁定为 ${state.env_override_antigravity}`);
@@ -18756,9 +18760,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         ),
         el(doc2, "p", {
           className: "cn-muted",
-          text: "根据本机 CPU 负载、内存压力与上游限流情况动态伸缩实际并发，不强杀在途任务；槽位满时只要前面任务仍在正常推进即自动持续排队，前台对话各保留 2 个专用槽位。"
+          text: "根据本机 CPU 负载、内存压力与上游限流情况动态伸缩实际并发，不强杀在途任务；槽位满时只要前面任务仍在正常推进即自动持续排队，前台对话与主控按容量自动预留专用槽位，上游通道独立限流退避。"
         }),
-        el(doc2, "p", { className: "cn-muted", text: `${cpuText} · ${memText}` }),
+        el(doc2, "p", { className: "cn-muted", text: `${cpuText} · ${memText}${poolText ? ` · ${poolText}` : ""}` }),
         el(doc2, "div", {
           className: "cn-segmented",
           attrs: { role: "group", "aria-label": "并发调控模式" }
@@ -21576,6 +21580,73 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       }
       return section;
     }
+    function renderFallbackChannels(role) {
+      if (!role.fallback_channels?.length) delete role.fallback_channels;
+      const channels = role.fallback_channels || [];
+      const section = el(
+        doc2,
+        "div",
+        { className: "tm-field tm-field-full", dataset: { section: "role-fallback-channels" } },
+        el(doc2, "strong", {}, "备用公司通道（主通道额度耗尽时按序自动降级，留空即不兜底）")
+      );
+      if (!channels.length) section.append(el(doc2, "p", { className: "cn-muted" }, "当前不兜底（主通道额度耗尽时暂停）"));
+      channels.forEach((channel, index) => {
+        const row = el(
+          doc2,
+          "div",
+          { className: "tm-grid-2", dataset: { fallbackIndex: String(index) } },
+          renderChannelField("备用 Codex 档案", "codex_profile", channel, codexChannels.profiles, "默认（无档案）"),
+          renderChannelField("备用服务商", "model_provider", channel, codexChannels.providers, "默认"),
+          el(doc2, "input", {
+            type: "text",
+            className: "cn-input",
+            value: channel.model || "",
+            placeholder: "如：gpt-6.2-sol",
+            dataset: { fallbackField: "model" },
+            on: { input: (e) => {
+              channel.model = e.target.value.trim();
+              dirty = true;
+            } }
+          }),
+          makeSelect(
+            doc2,
+            [["", "沿用主档位"], ...EFFORT_OPTIONS.filter(([value]) => value && value !== "max")],
+            channel.effort || "",
+            (value) => {
+              channel.effort = value;
+              dirty = true;
+            },
+            "cn-select",
+            { dataset: { fallbackField: "effort" } }
+          ),
+          el(doc2, "button", {
+            type: "button",
+            className: "cn-btn cn-btn-secondary",
+            dataset: { action: "delete-fallback-channel" },
+            on: { click: () => {
+              channels.splice(index, 1);
+              if (!channels.length) delete role.fallback_channels;
+              dirty = true;
+              render();
+            } }
+          }, "删除备用通道")
+        );
+        section.append(row);
+      });
+      section.append(el(doc2, "button", {
+        type: "button",
+        className: "cn-btn cn-btn-secondary",
+        disabled: channels.length >= 4,
+        dataset: { action: "add-fallback-channel" },
+        on: { click: () => {
+          if (channels.length >= 4) return;
+          role.fallback_channels = [...channels, { codex_profile: "", model_provider: "", model: "", effort: "" }];
+          dirty = true;
+          render();
+        } }
+      }, "+ 添加备用公司通道"));
+      return section;
+    }
     function renderRoleEditorCard(preset, role, rIdx) {
       const isEnabled = role.enabled !== false;
       const card = el(doc2, "div", { className: "tm-role-card" + (isEnabled ? "" : " is-disabled"), dataset: { tone: role.color || "#2563eb" } });
@@ -21737,6 +21808,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
             if (v !== "codex") {
               delete role.codex_profile;
               delete role.model_provider;
+              delete role.fallback_channels;
             }
             dirty = true;
             render();
@@ -21773,6 +21845,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           renderChannelField("服务商 (Provider)", "model_provider", role, codexChannels.providers, "默认")
         ));
       }
+      if (preset.channel_policy?.mode === "company_only" && role.host === "codex") card.append(renderFallbackChannels(role));
       const hintNode = renderHostHintBox(role.host || "codex");
       if (hintNode) card.append(hintNode);
       const modelCatalogGlobal = Array.isArray(globalThis.modelCatalog) ? globalThis.modelCatalog : [];
@@ -29518,6 +29591,22 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
     label.textContent = item.text;
     divider.append(label);
     return divider;
+  }
+  if (tm.kind === 'company_channel_fallback' || tm.kind === 'payload_overflow_fresh_retry') {
+    const row = document.createElement('div');
+    row.className = 'team-mode-divider';
+    row.dataset.noticeKind = tm.kind;
+    const label = document.createElement('strong');
+    label.textContent = tm.kind === 'company_channel_fallback' ? '公司渠道自动降级' : '请求超限 · 同渠道换新重试';
+    const summary = document.createElement('span');
+    const reset = Number(tm.reset_at);
+    const resetDate = new Date(reset < 1e12 ? reset * 1000 : reset);
+    const recovery = reset > 0 && Number.isFinite(resetDate.getTime()) ? ` · 预计回切 ${resetDate.toLocaleString()}` : '';
+    summary.textContent = tm.kind === 'company_channel_fallback'
+      ? ` ${tm.from_model || '主通道'} → ${tm.to_model || '备用通道'}${recovery}${item.text ? ` · ${item.text}` : ''}`
+      : ` ${item.text || tm.reason || '使用干净新线程继续本步'}`;
+    row.append(label, summary);
+    return row;
   }
   if (tm.kind === 'gate') {
     return renderGateCard(tm);

@@ -619,3 +619,85 @@ class ColdLedgerArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(sqlite3.IntegrityError, '源记录不一致'):
             self.archive_entries(keep_recent_per_session=1)
         self.assertEqual(self.rows(source), before)
+
+
+class AidenPerModelCooldownTests(unittest.TestCase):
+    def setUp(self):
+        bridge_module.clear_aiden_model_cooldowns()
+        self.addCleanup(bridge_module.clear_aiden_model_cooldowns)
+
+    def test_mark_exhausted_aligns_to_quota_reset_and_falls_back_to_ttl(self):
+        now = 1_700_000_000.0
+        reset_at = now + 3600.0
+        with patch.object(bridge_module.time, 'time', return_value=now), \
+             patch.object(bridge_module, '_read_aiden_gw_config', return_value='http://127.0.0.1:4100/v1'), \
+             patch.object(bridge_module, '_loopback_listening', return_value=True), \
+             patch.object(
+                 bridge_module,
+                 '_fetch_aiden_json',
+                 return_value={
+                     'data': [{
+                         'model': 'gpt-6.1-sol',
+                         'quota_available_percent': 0.0,
+                         'quota_reset_time_ms': int(reset_at * 1000),
+                     }],
+                 },
+             ):
+            until, source = bridge_module.mark_aiden_model_exhausted(
+                'aiden_gw/gpt-6.1-sol', reason='daily_exhausted', fallback_ttl_secs=120.0,
+            )
+            self.assertEqual(source, 'quota_reset')
+            self.assertAlmostEqual(until, reset_at, places=3)
+            info = bridge_module.get_aiden_model_cooldown_info('gpt-6.1-sol')
+            self.assertIsNotNone(info)
+            self.assertAlmostEqual(info['until'], reset_at, places=3)
+            self.assertEqual(info['reason'], 'daily_exhausted')
+
+        # Fallback to TTL when gateway offline or reset timestamp missing/out-of-range
+        bridge_module.clear_aiden_model_cooldowns()
+        with patch.object(bridge_module.time, 'time', return_value=now), \
+             patch.object(bridge_module, '_read_aiden_gw_config', return_value='http://127.0.0.1:4100/v1'), \
+             patch.object(bridge_module, '_loopback_listening', return_value=False):
+            until_ttl, source_ttl = bridge_module.mark_aiden_model_exhausted(
+                'gpt-6.1-terra', reason='offline_429', fallback_ttl_secs=90.0,
+            )
+            self.assertEqual(source_ttl, 'ttl')
+            self.assertAlmostEqual(until_ttl, now + 90.0, places=3)
+
+        # Out-of-range resetsAt (> 86700s) also falls back to TTL
+        bridge_module.clear_aiden_model_cooldowns()
+        with patch.object(bridge_module.time, 'time', return_value=now), \
+             patch.object(bridge_module, 'aiden_model_quota_reset_at', return_value=now + 100000.0):
+            until_oob, source_oob = bridge_module.mark_aiden_model_exhausted(
+                'aiden_gw/gpt-6.1-sol', reason='oob', fallback_ttl_secs=75.0,
+            )
+            self.assertEqual(source_oob, 'ttl')
+            self.assertAlmostEqual(until_oob, now + 75.0, places=3)
+
+    def test_bare_and_prefixed_lookup_expiry_cleanup_and_model_isolation(self):
+        now = 2_000_000_000.0
+        with patch.object(bridge_module.time, 'time', return_value=now):
+            bridge_module.mark_aiden_model_cooldown('gpt-6.1-sol', reason='quota', until=now + 30.0)
+            # Bare and prefixed lookup both hit
+            self.assertTrue(bridge_module.is_aiden_model_in_cooldown('gpt-6.1-sol'))
+            self.assertTrue(bridge_module.is_aiden_model_in_cooldown('aiden_gw/gpt-6.1-sol'))
+            self.assertTrue(bridge_module.is_aiden_model_in_cooldown('AIDEN_GW/GPT-6.1-SOL'))
+            info = bridge_module.get_aiden_model_cooldown_info('aiden_gw/gpt-6.1-sol')
+            self.assertEqual(info, {'until': now + 30.0, 'reason': 'quota'})
+
+            # Independent Aiden model is completely unaffected
+            self.assertFalse(bridge_module.is_aiden_model_in_cooldown('gpt-6.1-terra'))
+            self.assertFalse(bridge_module.is_aiden_model_in_cooldown('aiden_gw/gpt-6.1-terra'))
+            self.assertIsNone(bridge_module.get_aiden_model_cooldown_info('gpt-6.1-terra'))
+
+            # Prefixed write also hits bare lookup
+            bridge_module.mark_aiden_model_cooldown('aiden_gw/gpt-6.1-terra', reason='terra_429', ttl_secs=60.0)
+            self.assertTrue(bridge_module.is_aiden_model_in_cooldown('gpt-6.1-terra'))
+
+        # After 31s, gpt-6.1-sol expires and cleans both keys, while gpt-6.1-terra remains active
+        with patch.object(bridge_module.time, 'time', return_value=now + 31.0):
+            self.assertIsNone(bridge_module.get_aiden_model_cooldown_info('aiden_gw/gpt-6.1-sol'))
+            self.assertFalse(bridge_module.is_aiden_model_in_cooldown('gpt-6.1-sol'))
+            self.assertNotIn('gpt-6.1-sol', bridge_module._AIDEN_MODEL_COOLDOWNS)
+            self.assertNotIn('aiden_gw/gpt-6.1-sol', bridge_module._AIDEN_MODEL_COOLDOWNS)
+            self.assertTrue(bridge_module.is_aiden_model_in_cooldown('gpt-6.1-terra'))
