@@ -1,5 +1,6 @@
 from contextlib import closing
 import json
+import copy
 from pathlib import Path
 import sqlite3
 import sys
@@ -110,27 +111,148 @@ class CompanyChannelTests(unittest.TestCase):
                     else:
                         self.assertEqual(json.loads(row[0]), self.company)
 
-    def test_private_claude_preset_only_changes_controller_channels(self):
+    def test_private_claude_v2_matches_jingang_nine_role_channels(self):
         catalog = teams.load_default_team_catalog()
         self.assertEqual([p['id'] for p in catalog['presets']],
                          ['tiered-dev', 'tiered-dev-claude', 'tiered-dev-company'])
-        self.assertEqual([p['name'] for p in catalog['presets']],
-                         ['私人gemini 职级梯队', '私人claude 职级梯队', '公司gemini 职级梯队'])
         claude = catalog['presets'][1]
-        excluded = {'id', 'name', 'research_route', 'roles'}
-        self.assertEqual({k: v for k, v in claude.items() if k not in excluded},
-                         {k: v for k, v in self.original.items() if k not in excluded})
-        self.assertEqual(claude['research_route'],
-                         dict(mode='role', host='claude', harness='cli', model='', effort='medium'))
-        for original, actual in zip(self.original['roles'], claude['roles']):
-            expected = dict(original)
-            if original['id'] in {'3-1', '2-2'}:
-                expected.update(host='claude', harness='cli', model='opus',
-                                effort='max' if original['id'] == '3-1' else 'high')
-            self.assertEqual(actual, expected)
-        qa = next(r for r in claude['roles'] if r['id'] == 'qa')
-        self.assertEqual(qa['archive_mode'], 'read_only')
-        self.assertTrue(qa['optional'])
+        self.assertEqual(claude['name'], '私人claude 职级梯队')
+        self.assertEqual([r['id'] for r in claude['roles']],
+                         ['3-1', '2-2', '2-1', '1-2', 'operator', 'qa', '3-1-gemini', 'designer', 'ui-reviewer'])
+        self.assertEqual(claude['final_gate'], dict(enabled=True, host='antigravity', harness='cli',
+                                                  model='', effort='medium', max_rejections=2))
+        self.assertEqual(claude['research_route'], dict(mode='custom', host='antigravity', harness='auto',
+                                                      model='gemini-4-neon-medium', effort='medium'))
+        expected = [('claude', 'cli', 'fable', 'high'), ('claude', 'cli', 'fable', 'medium'),
+                    ('codex', 'cli', 'gpt-6.2-sol', 'high'), ('codex', 'cli', 'gpt-6.2-sol', 'medium'),
+                    ('codex', 'app', 'gpt-6.1-terra', 'medium'), ('codex', 'cli', 'gpt-6.2-sol', 'medium'),
+                    ('antigravity', 'auto', 'gemini-4-neon-xhigh', 'xhigh'),
+                    ('claude', 'cli', 'fable', 'high'), ('claude', 'cli', 'opus', 'high')]
+        self.assertEqual([(r['host'], r['harness'], r['model'], r['effort']) for r in claude['roles']], expected)
+        self.assertEqual((claude['mode'], claude['coordinator_role'], claude['entry_role'], claude['max_hops'],
+                          claude['max_revisions'], claude['max_role_cycles'], claude['stage_budget_minutes'],
+                          claude['stage_budget_uncached_tokens'], claude['auto_resume_on_restart']),
+                         ('dynamic', '3-1', '2-2', 20, 2, 3, 90, 10000000, True))
+        roles = {r['id']: r for r in claude['roles']}
+        self.assertFalse(roles['3-1-gemini']['enabled'])
+        self.assertTrue(roles['3-1-gemini']['optional'])
+        for role_id in ('qa', 'designer', 'ui-reviewer'):
+            self.assertEqual(roles[role_id]['archive_mode'], 'read_only')
+        self.assertTrue(roles['ui-reviewer']['review_gate'])
+        self.assertEqual(roles['ui-reviewer']['permission_mode'], 'read_only')
+        self.assertTrue(roles['qa']['optional'])
+
+    def _exercise_claude_v2_migration(self, current, duplicate=None):
+        with tempfile.TemporaryDirectory() as data:
+            data = Path(data)
+            teams.ensure_seeded(data)
+            with closing(teams._open_db(data, write=True)) as db, db:
+                db.execute("DELETE FROM team_meta WHERE key IN "
+                           "('seed_tiered_dev_claude_v2', 'seed_tiered_dev_research_role_v1')")
+                db.execute("UPDATE team_presets SET spec_json=?, updated_at=1 WHERE preset_id='tiered-dev-claude'",
+                           (json.dumps(current, ensure_ascii=False, indent=3),))
+                if duplicate is not None:
+                    db.execute('INSERT INTO team_presets VALUES(?,?,?,?)',
+                               ('tiered-dev-2', json.dumps(duplicate, ensure_ascii=False, indent=3), 3, 1))
+                db.execute('INSERT INTO team_presets VALUES(?,?,?,?)',
+                           ('custom', '{"id":"custom","name":"保留"}', 4, 1))
+                before = {r['preset_id']: tuple(r) for r in db.execute('SELECT * FROM team_presets')}
+                role_rows = [tuple(r) for r in db.execute('SELECT * FROM team_roles')]
+            teams.ensure_seeded(data)
+            with closing(teams._open_db(data)) as db:
+                after = {r['preset_id']: tuple(r) for r in db.execute('SELECT * FROM team_presets')}
+                markers = dict(db.execute('SELECT key, value FROM team_meta'))
+                self.assertEqual(markers['seed_tiered_dev_claude_v2'], '1')
+                self.assertNotIn('seed_tiered_dev_research_role_v1', markers)
+                self.assertEqual([tuple(r) for r in db.execute('SELECT * FROM team_roles')], role_rows)
+                for preset_id in ('tiered-dev', 'tiered-dev-company', 'custom'):
+                    self.assertEqual(after[preset_id], before[preset_id])
+            # Run the same migration again, without allowing pending legacy rewrites.
+            with closing(teams._open_db(data, write=True)) as db, db:
+                db.execute("DELETE FROM team_meta WHERE key='seed_tiered_dev_claude_v2'")
+            teams.ensure_seeded(data)
+            with closing(teams._open_db(data)) as db:
+                self.assertEqual({r['preset_id']: tuple(r) for r in db.execute('SELECT * FROM team_presets')}, after)
+            return before, after
+
+    def test_fresh_claude_v2_and_frozen_v1_baseline(self):
+        v2 = teams.load_default_team_catalog()['presets'][1]
+        with tempfile.TemporaryDirectory() as data:
+            catalog = teams.load_catalog(Path(data))
+            self.assertEqual(catalog['presets'][1], v2)
+        v1 = teams._tiered_dev_claude_v1_preset()
+        self.assertEqual(len(v1['roles']), 6)
+        self.assertEqual([(r['host'], r['model'], r['effort']) for r in v1['roles'][:2]],
+                         [('claude', 'opus', 'max'), ('claude', 'opus', 'high')])
+        v1['roles'].clear()
+        self.assertEqual(len(teams._tiered_dev_claude_v1_preset()['roles']), 6)
+
+    def test_invalid_claude_spec_and_duplicate_do_not_trigger_cleanup(self):
+        v2 = teams.load_default_team_catalog()['presets'][1]
+        duplicate = dict(v2, id='tiered-dev-2', name='职级研发梯队-claude版')
+        for current in ([], {'id': 'tiered-dev-claude', 'roles': []}):
+            with self.subTest(current=current):
+                before, after = self._exercise_claude_v2_migration(current, duplicate)
+                self.assertEqual(after['tiered-dev-claude'], before['tiered-dev-claude'])
+                self.assertEqual(after['tiered-dev-2'], before['tiered-dev-2'])
+        for duplicate in ([], {'id': 'tiered-dev-2', 'name': '职级研发梯队-claude版', 'roles': []}):
+            with self.subTest(duplicate=duplicate):
+                before, after = self._exercise_claude_v2_migration(v2, duplicate)
+                self.assertEqual(after['tiered-dev-2'], before['tiered-dev-2'])
+
+    def test_claude_v1_upgrades_and_exact_v2_duplicate_is_removed(self):
+        v2 = teams.load_default_team_catalog()['presets'][1]
+        duplicate = dict(v2, id='tiered-dev-2', name='职级研发梯队-claude版')
+        for current in (teams._tiered_dev_claude_v1_preset(), v2):
+            for extra in (None, duplicate):
+                with self.subTest(version=current['roles'][0]['model'], duplicate=extra is not None):
+                    _, after = self._exercise_claude_v2_migration(current, extra)
+                    self.assertEqual(json.loads(after['tiered-dev-claude'][1]), v2)
+                    self.assertNotIn('tiered-dev-2', after)
+
+    def test_claude_user_changes_prevent_upgrade_and_duplicate_cleanup(self):
+        v2 = teams.load_default_team_catalog()['presets'][1]
+        duplicate = dict(v2, id='tiered-dev-2', name='职级研发梯队-claude版')
+        for source in (teams._tiered_dev_claude_v1_preset(), v2):
+            for change in ('name', 'prompt', 'model', 'route', 'role'):
+                current = copy.deepcopy(source)
+                if change == 'name':
+                    current['name'] = '我的 Claude'
+                elif change == 'prompt':
+                    current['roles'][0]['prompt'] += ' 用户要求'
+                elif change == 'model':
+                    current['roles'][0]['model'] = 'custom-model'
+                elif change == 'route':
+                    current['research_route']['model'] = 'custom-model'
+                else:
+                    current['roles'].pop()
+                with self.subTest(source=source['roles'][0]['model'], change=change):
+                    before, after = self._exercise_claude_v2_migration(current, duplicate)
+                    self.assertEqual(after['tiered-dev-claude'], before['tiered-dev-claude'])
+                    self.assertEqual(after['tiered-dev-2'], before['tiered-dev-2'])
+
+    def test_claude_duplicate_customizations_are_preserved_after_v1_upgrade(self):
+        v2 = teams.load_default_team_catalog()['presets'][1]
+        for change in ('name', 'prompt', 'model', 'route', 'role', 'budget', 'enabled'):
+            duplicate = copy.deepcopy(dict(v2, id='tiered-dev-2', name='职级研发梯队-claude版'))
+            if change == 'name':
+                duplicate['name'] += ' 自定义'
+            elif change == 'prompt':
+                duplicate['roles'][0]['prompt'] += ' 用户要求'
+            elif change == 'model':
+                duplicate['roles'][0]['model'] = 'custom-model'
+            elif change == 'route':
+                duplicate['research_route']['model'] = 'custom-model'
+            elif change == 'role':
+                duplicate['roles'].pop()
+            elif change == 'budget':
+                duplicate['max_hops'] = 21
+            else:
+                duplicate['roles'][6]['enabled'] = True
+            with self.subTest(change=change):
+                before, after = self._exercise_claude_v2_migration(teams._tiered_dev_claude_v1_preset(), duplicate)
+                self.assertEqual(json.loads(after['tiered-dev-claude'][1]), v2)
+                self.assertEqual(after['tiered-dev-2'], before['tiered-dev-2'])
 
     def test_trio_additive_migration_renames_only_factory_names_and_is_idempotent(self):
         for custom_names in (False, True):
