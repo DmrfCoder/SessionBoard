@@ -2883,6 +2883,23 @@ def is_allowed_company_target(team_cfg, *, host, model='', model_provider='', co
     return False, '请指定允许的公司档案或服务商'
 
 
+def validate_company_session_config(team_cfg):
+    """Reject company-locked session configs whose active roles cannot run on company Codex CLI."""
+    if not is_company_only_team(team_cfg):
+        return
+    bad_roles = [
+        f"@{role.get('mention') or role.get('id')}"
+        for role in active_roles(team_cfg)
+        if role.get('host') != 'codex'
+    ]
+    if bad_roles:
+        joined = '、'.join(bad_roles[:3])
+        suffix = f' 等 {len(bad_roles)} 个角色' if len(bad_roles) > 3 else ''
+        raise ValueError(
+            f'当前编队锁定了公司渠道，但启用角色 {joined}{suffix} 不是 Codex 命令行；请重新选择编队模板或调整角色宿主。'
+        )
+
+
 def validate_team_config(raw):
     if not isinstance(raw, dict):
         raise ValueError('编队配置格式不正确')
@@ -4907,6 +4924,8 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
             acceptance_items=_acceptance_projection(root_sid, ledger['items']),
             goal_ledger=ledger,
         )
+        if 'channel_policy' in cfg:
+            payload['channel_policy'] = json.loads(json.dumps(cfg['channel_policy']))
     return payload
 
 

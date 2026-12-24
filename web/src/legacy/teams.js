@@ -32,6 +32,14 @@ function cloneTeamData(obj) {
   return JSON.parse(JSON.stringify(obj));
 }
 
+function replaceTeamConfigInPlace(target, source) {
+  if (!target || typeof target !== 'object') return target;
+  const cloned = cloneTeamData(source);
+  for (const key of Object.keys(target)) delete target[key];
+  Object.assign(target, cloned);
+  return target;
+}
+
 function activeTeamCatalogComputerId() {
   return (typeof currentActiveComputerId === 'function' ? currentActiveComputerId() : '') || 'local';
 }
@@ -92,8 +100,9 @@ function syncLastTeamPresetPreference(uiPrefs, compId = activeTeamCatalogCompute
 const sessionTeamDetailCache = new Map();
 const SESSION_TEAM_DETAIL_LIMIT = 32;
 const SESSION_TEAM_DETAIL_FIELDS = [
-  'acceptance_items', 'goal_ledger', 'final_gate', 'research_route', 'max_hops', 'max_revisions',
-  'max_role_cycles', 'stage_budget_minutes', 'stage_budget_uncached_tokens', 'auto_resume_on_restart',
+  'acceptance_items', 'goal_ledger', 'final_gate', 'research_route', 'channel_policy',
+  'max_hops', 'max_revisions', 'max_role_cycles', 'stage_budget_minutes',
+  'stage_budget_uncached_tokens', 'auto_resume_on_restart',
 ];
 const SESSION_TEAM_ROLE_FIELDS = ['id', 'mention', 'name', 'color', 'host', 'model', 'level', 'enabled', 'optional'];
 const SESSION_TEAM_GATE_FIELDS = ['status', 'round', 'max_rejections', 'accepted_at', 'stagnation_stop_loss'];
@@ -163,6 +172,7 @@ function mergeSessionTeamDetail(task, detail) {
     const merged = {...team};
     for (const field of SESSION_TEAM_DETAIL_FIELDS) {
       if (Object.hasOwn(full, field)) merged[field] = full[field];
+      else if (field === 'channel_policy') delete merged[field];
     }
     merged.roles = roles.map(role => {
       const saved = fullRoles.get(role.id);
@@ -549,8 +559,7 @@ function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false, collapsibl
       btn.textContent = p.name;
       btn.title = p.description || p.name;
       btn.addEventListener('click', () => {
-        const cloned = cloneTeamData(p);
-        Object.assign(teamCfg, cloned);
+        replaceTeamConfigInPlace(teamCfg, p);
         onSelectPreset?.(p.id, p);
         onUpdate();
       });
@@ -994,6 +1003,7 @@ async function openSessionTeamModal(sessionId) {
       auto_resume_on_restart: task.team.auto_resume_on_restart !== false,
       final_gate: task.team.final_gate || (typeof Tatai !== 'undefined' ? Tatai.teamGate?.defaults() : undefined),
       research_route: task.team.research_route || (typeof Tatai !== 'undefined' ? Tatai.teamResearchRoute?.defaults() : undefined),
+      ...(task.team.channel_policy ? {channel_policy: task.team.channel_policy} : {}),
       roles: task.team.roles || [],
     })
     : cloneTeamData(task.team_resume_config || teamCatalog.presets[0] || defaultFallbackTeamConfig());

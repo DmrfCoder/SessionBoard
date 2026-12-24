@@ -243,3 +243,200 @@ test('ordinary Aiden team displays and saves local Codex fallback while ordinary
   const ordinary = await mount(t, undefined);
   assert.equal(ordinary.root.find(n => n.dataset.section === 'role-fallback-channels'), undefined);
 });
+
+test('switching preset in compact editor clears stale channel_policy and optional fields', () => {
+  const companyPreset = {
+    id: 'tiered-dev-company',
+    name: '公司gemini 职级梯队',
+    mode: 'dynamic',
+    coordinator_role: '3-1',
+    entry_role: '2-2',
+    channel_policy: {mode: 'company_only', on_unavailable: 'pause', allowed_providers: ['aiden_gw'], allowed_profiles: ['ark-connector']},
+    proposal_review: {enabled: true},
+    roles: [{id: '2-2', mention: '2-2', name: '骨干', host: 'codex', harness: 'cli', model: 'aiden_gw/gemini-4-neon', enabled: true}],
+  };
+  const privatePreset = {
+    id: 'tiered-dev',
+    name: '私人gemini 职级梯队',
+    mode: 'dynamic',
+    coordinator_role: '3-1',
+    entry_role: '2-2',
+    roles: [{id: '2-2', mention: '2-2', name: '骨干', host: 'antigravity', harness: 'auto', model: 'gemini-4-neon-high', enabled: true}],
+  };
+  class ModalElement extends Element {
+    constructor(tag) {
+      super(tag);
+      this.classList = {
+        add: (...cls) => { this.className = [this.className || '', ...cls].filter(Boolean).join(' '); },
+        remove: (...cls) => { this.className = (this.className || '').split(/\s+/).filter(c => c && !cls.includes(c)).join(' '); },
+      };
+    }
+    remove() {
+      if (this.parent) this.parent.children = this.parent.children.filter(c => c !== this);
+    }
+    append(...nodes) {
+      for (const n of nodes) { if (n && typeof n === 'object') n.parent = this; }
+      this.children.push(...nodes);
+    }
+    replaceChildren(...nodes) {
+      for (const n of nodes) { if (n && typeof n === 'object') n.parent = this; }
+      this.children = nodes;
+    }
+  }
+  class OptionEl extends ModalElement {
+    constructor(text, value) { super('option'); this.text = text; this.value = value; }
+  }
+  const scope = vm.createContext({
+    document: {createElement: tag => new ModalElement(tag)},
+    Option: OptionEl,
+    tasks: [],
+    _presets: [privatePreset, companyPreset],
+  });
+  vm.runInContext(frontend.legacy('teams.js'), scope);
+  vm.runInContext('teamCatalog.presets = _presets;', scope);
+  const draftCfg = scope.cloneTeamData(companyPreset);
+  let updates = 0;
+  const editor = scope.buildCompactTeamEditor(draftCfg, () => { updates += 1; });
+  const privatePill = editor.find(n => n.className?.includes('tm-preset-pill') && n.textContent === '私人gemini 职级梯队');
+  assert.ok(privatePill);
+  privatePill.fire('click');
+  assert.equal(updates, 1);
+  assert.equal(draftCfg.id, 'tiered-dev');
+  assert.equal(draftCfg.channel_policy, undefined);
+  assert.equal('channel_policy' in draftCfg, false);
+  assert.equal('proposal_review' in draftCfg, false);
+  assert.equal(draftCfg.roles[0].host, 'antigravity');
+
+  // Switching back to company preset restores channel_policy cleanly.
+  const companyPill = editor.find(n => n.className?.includes('tm-preset-pill') && n.textContent === '公司gemini 职级梯队');
+  companyPill.fire('click');
+  assert.deepEqual(JSON.parse(JSON.stringify(draftCfg.channel_policy)), companyPreset.channel_policy);
+});
+
+test('mergeSessionTeamDetail propagates and clears channel_policy cleanly', () => {
+  const scope = vm.createContext({
+    document: {createElement: tag => new Element(tag)},
+    tasks: [],
+  });
+  vm.runInContext(frontend.legacy('teams.js'), scope);
+  const policy = {mode: 'company_only', on_unavailable: 'pause', allowed_providers: ['aiden_gw'], allowed_profiles: ['ark-connector']};
+  const role = {id: '2-2', mention: '2-2', name: '骨干', color: '#2563eb', host: 'codex', model: 'aiden_gw/gemini-4-neon', level: '2-2', enabled: true, optional: false};
+  const task = {
+    session_id: 's-1',
+    content_stamp: 'v1',
+    team: {enabled: true, slim: true, preset_id: 'tiered-dev-company', name: '公司', mode: 'dynamic', roles: [role]},
+  };
+  scope.mergeSessionTeamDetail(task, {
+    stamp: {content: 'v1'},
+    team: {enabled: true, slim: false, preset_id: 'tiered-dev-company', name: '公司', mode: 'dynamic', channel_policy: policy, roles: [{...role, prompt: 'p'}]},
+  });
+  assert.deepEqual(task.team.channel_policy, policy);
+
+  // If full detail no longer has channel_policy, stale policy is removed.
+  task.team.slim = true;
+  scope.mergeSessionTeamDetail(task, {
+    stamp: {content: 'v1'},
+    team: {enabled: true, slim: false, preset_id: 'tiered-dev', name: '私人', mode: 'dynamic', roles: [{...role, prompt: 'p'}]},
+  });
+  assert.equal('channel_policy' in task.team, false);
+});
+
+test('openSessionTeamModal preserves channel_policy on edit and removes it when switching to private preset', async () => {
+  class ModalElement extends Element {
+    constructor(tag) {
+      super(tag);
+      this.classList = {
+        add: (...cls) => { this.className = [this.className || '', ...cls].filter(Boolean).join(' '); },
+        remove: (...cls) => { this.className = (this.className || '').split(/\s+/).filter(c => c && !cls.includes(c)).join(' '); },
+      };
+    }
+    remove() {
+      if (this.parent) this.parent.children = this.parent.children.filter(c => c !== this);
+    }
+    append(...nodes) {
+      for (const n of nodes) { if (n && typeof n === 'object') n.parent = this; }
+      this.children.push(...nodes);
+    }
+    replaceChildren(...nodes) {
+      for (const n of nodes) { if (n && typeof n === 'object') n.parent = this; }
+      this.children = nodes;
+    }
+  }
+  class OptionEl extends ModalElement {
+    constructor(text, value) { super('option'); this.text = text; this.value = value; }
+  }
+  const body = new ModalElement('body');
+  const submitted = [];
+  const policy = {mode: 'company_only', on_unavailable: 'pause', allowed_providers: ['aiden_gw'], allowed_profiles: ['ark-connector']};
+  const companyPreset = {
+    id: 'tiered-dev-company',
+    name: '公司gemini 职级梯队',
+    mode: 'dynamic',
+    coordinator_role: '2-2',
+    entry_role: '2-2',
+    channel_policy: policy,
+    roles: [{id: '2-2', mention: '2-2', name: '骨干', host: 'codex', harness: 'cli', model: 'aiden_gw/gemini-4-neon', enabled: true, prompt: 'p'}],
+  };
+  const privatePreset = {
+    id: 'tiered-dev',
+    name: '私人gemini 职级梯队',
+    mode: 'dynamic',
+    coordinator_role: '2-2',
+    entry_role: '2-2',
+    roles: [{id: '2-2', mention: '2-2', name: '骨干', host: 'antigravity', harness: 'auto', model: 'gemini-4-neon-high', enabled: true, prompt: 'p'}],
+  };
+  const task = {
+    session_id: 'sid-co',
+    provider: 'codex',
+    team: {
+      enabled: true,
+      preset_id: 'tiered-dev-company',
+      name: '公司gemini 职级梯队',
+      mode: 'dynamic',
+      coordinator_role: '2-2',
+      entry_role: '2-2',
+      max_hops: 12,
+      channel_policy: policy,
+      roles: companyPreset.roles,
+    },
+  };
+  const scope = vm.createContext({
+    document: {createElement: tag => new ModalElement(tag), body, activeElement: null},
+    Option: OptionEl,
+    setTimeout,
+    clearTimeout,
+    tasks: [task],
+    selected: 'sid-co',
+    _presets: [privatePreset, companyPreset],
+    readJson: async res => res.json(),
+    fetch: async (url, opts) => {
+      if (url === '/api/teams/catalog') return {ok: true, json: async () => ({presets: [privatePreset, companyPreset], roles: []})};
+      if (url === '/api/sessions/sid-co/team' && opts?.method === 'POST') {
+        const parsed = JSON.parse(opts.body);
+        submitted.push(parsed);
+        return {ok: true, json: async () => ({ok: true, team: {...task.team, ...parsed.team, preset_id: parsed.team.id}})};
+      }
+      return {ok: true, json: async () => ({})};
+    },
+  });
+  vm.runInContext(frontend.legacy('teams.js'), scope);
+  vm.runInContext('teamCatalog.presets = _presets;', scope);
+
+  // Case 1: Editing without switching preset keeps channel_policy.
+  await scope.openSessionTeamModal('sid-co');
+  const saveBtn1 = body.find(n => n.tagName === 'BUTTON' && n.textContent === '保存编队变更');
+  assert.ok(saveBtn1);
+  saveBtn1.fire('click');
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(submitted[0].team.channel_policy, policy);
+
+  // Case 2: Switching to private preset pill removes channel_policy before save.
+  await scope.openSessionTeamModal('sid-co');
+  const privatePill = body.find(n => n.className?.includes('tm-preset-pill') && n.textContent === '私人gemini 职级梯队');
+  privatePill.fire('click');
+  const saveBtn2 = body.find(n => n.tagName === 'BUTTON' && n.textContent === '保存编队变更');
+  saveBtn2.fire('click');
+  await new Promise(r => setImmediate(r));
+  assert.equal(submitted[1].team.id, 'tiered-dev');
+  assert.equal('channel_policy' in submitted[1].team, false);
+});
