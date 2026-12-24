@@ -390,3 +390,36 @@ test('localStorage 不可用时仍保留每台电脑最近八条草稿', () => {
   h.resume();
   assert.equal(h.get('prompt').value, '草稿 9');
 });
+
+test('新建编队草稿默认折叠，选择保持折叠，切回团队重置折叠并提交记忆', async () => {
+  const h = fixture();
+  const memories = [];
+  let opts;
+  h.ctx.loadTeamCatalog = noop;
+  h.ctx.rememberLastTeamPresetId = id => memories.push(id);
+  h.ctx.buildCompactTeamEditor = (team, update, options) => {
+    opts = {team, update, ...options};
+    return makeElement();
+  };
+  h.open({...alpha, host: 'team'});
+  assert.equal(h.ctx.draft.teamDetailsExpanded, false);
+  assert.equal(opts.collapsible, true);
+  assert.equal(opts.expanded, false);
+  opts.team.id = 'chosen';
+  opts.onSelectPreset('chosen');
+  opts.update();
+  assert.equal(opts.expanded, false);
+  opts.onToggleExpanded(true);
+  assert.equal(opts.expanded, true);
+  opts.onToggleExpanded(false);
+  assert.equal(opts.expanded, false);
+  const hostButton = host => h.get('messages').children[0].children[2].children.find(button => button.dataset.host === host);
+  opts.onToggleExpanded(true);
+  hostButton('codex').dispatch('click');
+  hostButton('team').dispatch('click');
+  assert.equal(opts.expanded, false);
+  opts.team.id = 'submitted';
+  h.input('创建编队会话');
+  await h.ctx.sendDraft();
+  assert.deepEqual(memories, ['chosen', 'submitted']);
+});

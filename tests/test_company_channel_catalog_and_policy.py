@@ -114,6 +114,95 @@ class CompanyChannelTests(unittest.TestCase):
                     else:
                         self.assertEqual(json.loads(row[0]), self.company)
 
+    def test_private_claude_preset_only_changes_controller_channels(self):
+        catalog = teams.load_default_team_catalog()
+        self.assertEqual([p['id'] for p in catalog['presets']],
+                         ['tiered-dev', 'tiered-dev-claude', 'tiered-dev-company'])
+        self.assertEqual([p['name'] for p in catalog['presets']],
+                         ['私人gemini 职级梯队', '私人claude 职级梯队', '公司gemini 职级梯队'])
+        claude = catalog['presets'][1]
+        excluded = {'id', 'name', 'research_route', 'roles'}
+        self.assertEqual({k: v for k, v in claude.items() if k not in excluded},
+                         {k: v for k, v in self.original.items() if k not in excluded})
+        self.assertEqual(claude['research_route'],
+                         dict(mode='role', host='claude', harness='cli', model='', effort='medium'))
+        for original, actual in zip(self.original['roles'], claude['roles']):
+            expected = dict(original)
+            if original['id'] in {'3-1', '2-2'}:
+                expected.update(host='claude', harness='cli', model='opus',
+                                effort='max' if original['id'] == '3-1' else 'high')
+            self.assertEqual(actual, expected)
+        qa = next(r for r in claude['roles'] if r['id'] == 'qa')
+        self.assertEqual(qa['archive_mode'], 'read_only')
+        self.assertTrue(qa['optional'])
+
+    def test_trio_additive_migration_renames_only_factory_names_and_is_idempotent(self):
+        for custom_names in (False, True):
+            with self.subTest(custom_names=custom_names), tempfile.TemporaryDirectory() as data:
+                data = Path(data)
+                teams.ensure_seeded(data)
+                original = dict(self.original, name='我的私人编队' if custom_names else '研发职级梯队')
+                company = dict(self.company, name='我的公司编队' if custom_names else '研发职级梯队（公司渠道）')
+                original['roles'][0]['prompt'] = '保留自定义职责'
+                custom_json = '{"id":"custom","name":"自定义","opaque":true}'
+                with closing(teams._open_db(data, write=True)) as db, db:
+                    db.execute("DELETE FROM team_meta WHERE key IN "
+                               "('seed_tiered_dev_trio_v1', 'seed_tiered_dev_research_role_v1')")
+                    db.execute('DELETE FROM team_presets')
+                    db.executemany('INSERT INTO team_presets VALUES(?,?,?,?)', [
+                        ('tiered-dev', json.dumps(original, ensure_ascii=False), 4, 1),
+                        ('custom', custom_json, 5, 2),
+                        ('tiered-dev-company', json.dumps(company, ensure_ascii=False), 6, 3)])
+                    roles = [tuple(r) for r in db.execute('SELECT * FROM team_roles ORDER BY role_id')]
+                teams.ensure_seeded(data)
+                with closing(teams._open_db(data)) as db:
+                    rows = [tuple(r) for r in db.execute('SELECT * FROM team_presets ORDER BY sort_order')]
+                    self.assertEqual([r[0] for r in rows],
+                                     ['tiered-dev', 'tiered-dev-claude', 'custom', 'tiered-dev-company'])
+                    self.assertEqual([r[2] for r in rows], [4, 5, 6, 7])
+                    expected = dict(original, name=original['name'] if custom_names else '私人gemini 职级梯队')
+                    self.assertEqual(json.loads(rows[0][1]), expected)
+                    self.assertEqual(json.loads(rows[-1][1])['name'],
+                                     company['name'] if custom_names else '公司gemini 职级梯队')
+                    self.assertEqual(rows[2], ('custom', custom_json, 6, 2))
+                    self.assertEqual([tuple(r) for r in db.execute('SELECT * FROM team_roles ORDER BY role_id')], roles)
+                    markers = dict(db.execute("SELECT key, value FROM team_meta WHERE key != '__sessions_rev__'"))
+                    self.assertEqual(markers['seed_tiered_dev_trio_v1'], '1')
+                    self.assertNotIn('seed_tiered_dev_research_role_v1', markers)
+                # Re-run the additive migration with its marker removed; no duplicate or reorder.
+                with closing(teams._open_db(data, write=True)) as db, db:
+                    db.execute("DELETE FROM team_meta WHERE key='seed_tiered_dev_trio_v1'")
+                teams.ensure_seeded(data)
+                with closing(teams._open_db(data)) as db:
+                    self.assertEqual([tuple(r) for r in db.execute('SELECT * FROM team_presets ORDER BY sort_order')], rows)
+
+    def test_trio_additive_migration_without_anchor_or_seed_marker(self):
+        for existing_row in ('preset', 'role', 'none'):
+            with self.subTest(existing_row=existing_row), tempfile.TemporaryDirectory() as data:
+                data = Path(data)
+                with closing(teams._open_db(data, write=True)) as db, db:
+                    if existing_row == 'preset':
+                        db.execute('INSERT INTO team_presets VALUES(?,?,?,?)',
+                                   ('custom', '{"id":"custom","name":"我的编队"}', 8, 1))
+                    elif existing_row == 'role':
+                        db.execute('INSERT INTO team_roles VALUES(?,?,?,?)',
+                                   ('custom', '{"id":"custom"}', 8, 1))
+                teams.ensure_seeded(data)
+                with closing(teams._open_db(data)) as db:
+                    rows = [tuple(r) for r in db.execute('SELECT * FROM team_presets ORDER BY sort_order')]
+                    markers = dict(db.execute('SELECT key, value FROM team_meta'))
+                    self.assertIn('seed_tiered_dev_trio_v1', markers)
+                    self.assertIn('seed_tiered_dev_company_v1', markers)
+                    if existing_row == 'none':
+                        self.assertEqual([r[0] for r in rows],
+                                         ['tiered-dev', 'tiered-dev-claude', 'tiered-dev-company'])
+                        self.assertEqual([r[2] for r in rows], [0, 1, 2])
+                    else:
+                        self.assertNotIn('seed_v1', markers)
+                        self.assertEqual(rows[-1][0], 'tiered-dev-claude')
+                        if existing_row == 'preset':
+                            self.assertEqual(rows[0], ('custom', '{"id":"custom","name":"我的编队"}', 8, 1))
+
     def test_channel_schema_and_allowed_targets(self):
         self.assertFalse(teams.is_company_only_team(self.original))
         self.assertNotIn('channel_policy', self.original)

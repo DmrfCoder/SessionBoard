@@ -792,6 +792,7 @@ _TIERED_DEV_V9_FACTORY_PROMPTS = {
 def tiered_dev_preset():
     """Built-in skill ladder with first-line triage and architecture escalation."""
     preset = _tiered_dev_v1_preset()
+    preset['name'] = '私人gemini 职级梯队'
     preset['entry_role'] = '2-2'
     preset['max_role_cycles'] = 3
     preset['final_gate'] = dict(DEFAULT_FINAL_GATE)
@@ -1565,7 +1566,8 @@ _REQUIRED_SEED_MARKERS = frozenset({
 })
 _SEED_CATALOG_MARKERS = _REQUIRED_SEED_MARKERS | {'seed_daily_dev_v1'}
 _COMPANY_PRESET_MARKER = 'seed_tiered_dev_company_v1'
-_CURRENT_SEED_MARKERS = _REQUIRED_SEED_MARKERS | {_COMPANY_PRESET_MARKER}
+_TRIO_PRESET_MARKER = 'seed_tiered_dev_trio_v1'
+_CURRENT_SEED_MARKERS = _REQUIRED_SEED_MARKERS | {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER}
 
 
 def _applied_seed_markers(conn):
@@ -1586,6 +1588,38 @@ def _seed_company_preset(conn, now, catalog=None):
     conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES(?, '1')", (_COMPANY_PRESET_MARKER,))
 
 
+def _seed_tiered_trio_presets(conn, now, catalog=None):
+    """Add the private Claude ladder without rewriting customized catalog rows."""
+    catalog = load_default_team_catalog() if catalog is None else catalog
+    for preset_id, old_name, new_name in (
+        ('tiered-dev', '研发职级梯队', '私人gemini 职级梯队'),
+        ('tiered-dev-company', '研发职级梯队（公司渠道）', '公司gemini 职级梯队'),
+    ):
+        row = conn.execute('SELECT spec_json FROM team_presets WHERE preset_id=?', (preset_id,)).fetchone()
+        if row is None:
+            continue
+        try:
+            spec = json.loads(row['spec_json'])
+        except (ValueError, TypeError):
+            continue
+        if isinstance(spec, dict) and spec.get('name') == old_name:
+            spec['name'] = new_name
+            conn.execute('UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id=?',
+                         (json.dumps(spec, ensure_ascii=False), now, preset_id))
+    if not conn.execute("SELECT 1 FROM team_presets WHERE preset_id='tiered-dev-claude'").fetchone():
+        preset = next(p for p in catalog['presets'] if p['id'] == 'tiered-dev-claude')
+        anchor = conn.execute("SELECT sort_order FROM team_presets WHERE preset_id='tiered-dev'").fetchone()
+        if anchor is not None:
+            order = anchor['sort_order'] + 1
+            conn.execute('UPDATE team_presets SET sort_order=sort_order+1 WHERE sort_order>?',
+                         (anchor['sort_order'],))
+        else:
+            order = conn.execute('SELECT COALESCE(MAX(sort_order)+1, 0) FROM team_presets').fetchone()[0]
+        conn.execute('INSERT OR IGNORE INTO team_presets(preset_id, spec_json, sort_order, updated_at) '
+                     'VALUES(?,?,?,?)', (preset['id'], json.dumps(preset, ensure_ascii=False), order, now))
+    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES(?, '1')", (_TRIO_PRESET_MARKER,))
+
+
 def _write_seed_catalog(conn, now):
     catalog = load_default_team_catalog()
     conn.executemany(
@@ -1596,13 +1630,12 @@ def _write_seed_catalog(conn, now):
     conn.executemany(
         'INSERT OR REPLACE INTO team_presets(preset_id, spec_json, sort_order, updated_at) VALUES(?,?,?,?)',
         [(preset['id'], json.dumps(preset, ensure_ascii=False), idx, now)
-         for idx, preset in enumerate(catalog['presets']) if preset['id'] != 'tiered-dev-company'],
+         for idx, preset in enumerate(catalog['presets'])],
     )
     conn.executemany(
         "INSERT OR REPLACE INTO team_meta(key, value) VALUES(?, '1')",
-        [(version,) for version in sorted(_SEED_CATALOG_MARKERS)],
+        [(version,) for version in sorted(_SEED_CATALOG_MARKERS | {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER})],
     )
-    _seed_company_preset(conn, now, catalog)
 
 
 def ensure_seeded(data_dir=None):
@@ -1616,15 +1649,17 @@ def ensure_seeded(data_dir=None):
             conn.execute('BEGIN IMMEDIATE')
             with conn:
                 applied = _applied_seed_markers(conn)
-                if _COMPANY_PRESET_MARKER not in initial_markers and (
+                if not {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER} <= initial_markers and (
                     'seed_v1' in applied
                     or conn.execute('SELECT 1 FROM team_presets LIMIT 1').fetchone()
                     or conn.execute('SELECT 1 FROM team_roles LIMIT 1').fetchone()
                 ):
-                    # Apply this additive migration in isolation from legacy rewrites.
+                    # Apply only missing additive migrations, isolated from legacy rewrites.
                     if _COMPANY_PRESET_MARKER not in applied:
                         _seed_company_preset(conn, now)
-                        _invalidate_cache(clear_detail_cache=False)
+                    if _TRIO_PRESET_MARKER not in applied:
+                        _seed_tiered_trio_presets(conn, now)
+                    _invalidate_cache(clear_detail_cache=False)
                     return
                 if 'seed_v1' not in applied:
                     _write_seed_catalog(conn, now)
@@ -5139,6 +5174,23 @@ def base_role_id(role_key):
     if isinstance(role_key, str) and '#' in role_key:
         return role_key.split('#', 1)[0]
     return role_key
+
+
+def is_channel_bucket_suffix(part):
+    """Channel isolation is not a delegated action slot."""
+    return isinstance(part, str) and (part == 'aiden' or part.startswith('codex:'))
+
+
+def role_key_subslot_tokens(role_key):
+    """Return delegated slot dimensions, excluding channel bucket dimensions."""
+    if not isinstance(role_key, str):
+        return ()
+    return tuple(part for part in role_key.split('#')[1:]
+                 if part and not is_channel_bucket_suffix(part))
+
+
+def has_delegated_subslot(role_key):
+    return bool(role_key_subslot_tokens(role_key))
 
 
 def _worker_history_matches(existing, root_session_id, role_id, provider, native_session_id):

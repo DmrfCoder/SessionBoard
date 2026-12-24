@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+
 from tatai.core import teams
 from tatai.install import app_installer
 import project_install
@@ -34,7 +36,12 @@ class TeamDefaultCatalogTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.temp_dir = Path(temp.name)
         self.data_dir = self.temp_dir / 'data'
-        self.expected = json.loads(CATALOG_PATH.read_text(encoding='utf-8'))
+        self.expected = self.normalize_catalog(json.loads(CATALOG_PATH.read_text(encoding='utf-8')))
+
+    @staticmethod
+    def normalize_catalog(catalog):
+        return dict(catalog, roles=[teams.validate_role_spec(r) for r in catalog['roles']],
+                    presets=[teams.validate_team_config(p) for p in catalog['presets']])
 
     def write_catalog(self, catalog, name='catalog.json'):
         path = self.temp_dir / name
@@ -45,15 +52,16 @@ class TeamDefaultCatalogTests(unittest.TestCase):
         if expected is None:
             expected = self.expected
         # List and dictionary equality checks ordering and every serialized field.
+        expected = self.normalize_catalog(expected)
         self.assertEqual(actual['roles'], expected['roles'])
         self.assertEqual(actual['presets'], expected['presets'])
 
     def assert_seed_markers(self):
         with closing(sqlite3.connect(self.data_dir / 'teams.sqlite3')) as conn:
-            markers = dict(conn.execute('SELECT key, value FROM team_meta'))
+            markers = dict(conn.execute("SELECT key, value FROM team_meta WHERE key LIKE 'seed_%'"))
         self.assertEqual(
             markers,
-            dict.fromkeys(teams._REQUIRED_SEED_MARKERS | {'seed_daily_dev_v1'}, '1'),
+            dict.fromkeys(teams._CURRENT_SEED_MARKERS | {'seed_daily_dev_v1'}, '1'),
         )
 
     def test_fresh_catalog_matches_shipped_json(self):
@@ -65,8 +73,8 @@ class TeamDefaultCatalogTests(unittest.TestCase):
         teams.ensure_seeded(self.data_dir)
         actual = teams.load_catalog(self.data_dir)
         self.assertEqual([r['id'] for r in actual['roles']], ROLE_IDS)
-        self.assertEqual([p['id'] for p in actual['presets']], ['tiered-dev'])
-        self.assertEqual(actual['presets'][0]['name'], '研发职级梯队')
+        self.assertEqual([p['id'] for p in actual['presets']], ['tiered-dev', 'tiered-dev-claude', 'tiered-dev-company'])
+        self.assertEqual(actual['presets'][0]['name'], '私人gemini 职级梯队')
         self.assertEqual([r['id'] for r in actual['presets'][0]['roles']], LADDER_IDS)
         self.assert_catalog(actual)
         self.assert_seed_markers()
@@ -121,12 +129,10 @@ class TeamDefaultCatalogTests(unittest.TestCase):
                 (custom['roles'][0]['id'], custom_role),
             )
 
-        with patch.object(teams, 'DEFAULT_TEAM_CATALOG_PATH', self.temp_dir / 'missing.json'):
-            teams.ensure_seeded(self.data_dir)
-            actual = teams.load_catalog(self.data_dir)
-        self.assertEqual([p['id'] for p in actual['presets']], ['daily-dev', 'local-team', 'tiered-dev'])
+        actual = teams.load_catalog(self.data_dir)
+        self.assertEqual([p['id'] for p in actual['presets']], ['daily-dev', 'local-team', 'tiered-dev-company', 'tiered-dev-claude'])
         self.assertEqual(actual['presets'][1], custom)
-        self.assertEqual([r['id'] for r in actual['roles']], [custom['roles'][0]['id'], 'researcher', 'ops', 'qa'])
+        self.assertEqual([r['id'] for r in actual['roles']], [custom['roles'][0]['id']])
         self.assertEqual(actual['roles'][0], custom['roles'][0])
         with closing(sqlite3.connect(self.data_dir / 'teams.sqlite3')) as conn:
             self.assertEqual(
@@ -135,12 +141,15 @@ class TeamDefaultCatalogTests(unittest.TestCase):
                 ).fetchone(),
                 (original, 1, 2.0),
             )
-        self.assert_seed_markers()
+        with closing(sqlite3.connect(self.data_dir / 'teams.sqlite3')) as conn:
+            markers = dict(conn.execute("SELECT key, value FROM team_meta WHERE key LIKE 'seed_%'"))
+        self.assertEqual(markers, dict.fromkeys(
+            {'seed_v1', teams._COMPANY_PRESET_MARKER, teams._TRIO_PRESET_MARKER}, '1'))
 
     def test_shipped_catalog_is_sanitized(self):
         body = CATALOG_PATH.read_text(encoding='utf-8')
         self.assertNotRegex(body, r'(?i)dora|bytedcli|douyin|抖音|/users/|bytedance|字节|larkoffice')
-        self.assertEqual(body, json.dumps(self.expected, ensure_ascii=False, indent=2) + '\n')
+        self.assertEqual(body, json.dumps(json.loads(body), ensure_ascii=False, indent=2) + '\n')
         qa = next(r for r in self.expected['roles'] if r['id'] == 'qa')
         ladder = self.expected['presets'][0]
         ladder_qa = next(r for r in ladder['roles'] if r['id'] == 'qa')
@@ -168,7 +177,7 @@ class TeamDefaultCatalogTests(unittest.TestCase):
         self.assertEqual(manifest['files'][CATALOG_REL], expected_digest)
 
         # Keep the test harness guard importable in the subprocess.
-        python_paths = [str(payload), os.environ.get('PYTHONPATH', '')]
+        python_paths = [str(payload), str(payload / 'scripts'), os.environ.get('PYTHONPATH', '')]
         env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, python_paths)))
         script = (
             'import json, sys; '

@@ -82,7 +82,7 @@ class TeamLevelTests(unittest.TestCase):
         data_dir_patch.start()
         self.addCleanup(data_dir_patch.stop)
         self.addCleanup(teams._invalidate_cache)
-        self.cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        self.cfg = next(p for p in teams.load_default_team_catalog()['presets'] if p['id'] == 'tiered-dev')
         self.roles = {role['id']: role for role in self.cfg['roles']}
         self.sid = '45a1bc34-2571-4428-b99a-5cc553bf2472'
 
@@ -366,7 +366,7 @@ class TeamLevelTests(unittest.TestCase):
     def test_tiered_preset(self):
         preset = teams.tiered_dev_preset()
         self.assertEqual((preset['id'], preset['name'], preset['mode'], preset['coordinator_role'], preset['entry_role']),
-                         ('tiered-dev', '研发职级梯队', 'dynamic', '3-1', '2-2'))
+                         ('tiered-dev', '私人gemini 职级梯队', 'dynamic', '3-1', '2-2'))
         self.assertEqual((preset['max_hops'], preset['max_revisions'], preset['max_role_cycles']), (20, 2, 3))
         self.assertEqual(preset['final_gate'], teams.DEFAULT_FINAL_GATE)
         self.assertIsNot(preset['final_gate'], teams.DEFAULT_FINAL_GATE)
@@ -440,7 +440,7 @@ class TeamLevelTests(unittest.TestCase):
 
     def test_tiered_migration_preserves_existing_and_custom_presets(self):
         catalog = teams.load_catalog()
-        self.assertEqual([preset['id'] for preset in catalog['presets']], ['tiered-dev', 'tiered-dev-company'])
+        self.assertEqual([preset['id'] for preset in catalog['presets']], ['tiered-dev', 'tiered-dev-claude', 'tiered-dev-company'])
         self.assertEqual(len(catalog['roles']), 9)
         daily = dict(teams.daily_dev_preset(), name='用户自定义日常开发')
         custom = dict(daily, id='custom')
@@ -518,13 +518,13 @@ class TeamLevelTests(unittest.TestCase):
                     conn.close()
                 preset = next((p for p in teams.load_catalog()['presets'] if p['id'] == 'tiered-dev'), None)
                 if customization == 'none':
-                    self.assertEqual(preset, self.cfg)
+                    self.assertEqual(preset, teams.validate_team_config(teams.tiered_dev_preset()))
                     self.assertEqual((preset['stage_budget_minutes'], preset['stage_budget_uncached_tokens']),
                                      (90, 10_000_000))
                 elif customization == 'research-route':
-                    self.assertEqual(preset, dict(self.cfg, research_route=legacy['research_route']))
+                    self.assertEqual(preset, dict(teams.validate_team_config(teams.tiered_dev_preset()), research_route=legacy['research_route']))
                 elif customization == 'stage-budget':
-                    self.assertEqual(preset, dict(self.cfg, stage_budget_minutes=0,
+                    self.assertEqual(preset, dict(teams.validate_team_config(teams.tiered_dev_preset()), stage_budget_minutes=0,
                                                   stage_budget_uncached_tokens=5_500_000))
                 elif customization == 'deleted':
                     self.assertIsNone(preset)
@@ -553,7 +553,7 @@ class TeamLevelTests(unittest.TestCase):
                              (json.dumps(legacy),))
             preset = next(p for p in teams.load_catalog()['presets'] if p['id'] == 'tiered-dev')
             self.assertEqual((preset['entry_role'], preset['max_role_cycles']), ('2-2', 3))
-            self.assertEqual(preset, self.cfg)
+            self.assertEqual(preset, teams.validate_team_config(teams.tiered_dev_preset()))
             self.assertEqual(next(r for r in preset['roles'] if r['id'] == '2-2')['archive_mode'], 'auto')
             for key in markers:
                 self.assertEqual(conn.execute('SELECT value FROM team_meta WHERE key=?', (key,)).fetchone()['value'], '1')

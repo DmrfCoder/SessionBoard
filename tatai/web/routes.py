@@ -1693,16 +1693,16 @@ def post_ui_preferences(self, path, match):
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         self.send_json(400, {'error': 'invalid json'})
         return
-    if not isinstance(payload, dict) or not {'computer_order', 'known_computers', 'quick_links'}.intersection(payload):
-        self.send_json(400, {'error': 'computer_order, known_computers or quick_links required'})
+    if not isinstance(payload, dict) or not {'computer_order', 'known_computers', 'quick_links', 'last_team_preset_id'}.intersection(payload):
+        self.send_json(400, {'error': 'computer_order, known_computers, quick_links or last_team_preset_id required'})
         return
     include_known = can_sync_private_ui_preferences(self)
-    if {'known_computers', 'quick_links'}.intersection(payload) and not include_known:
+    if {'known_computers', 'quick_links', 'last_team_preset_id'}.intersection(payload) and not include_known:
         self.send_json(403, {'error': 'forbidden'})
         return
     try:
         load_ui_preferences(self.server, include_known_computers=False)
-        fields = ('computer_order', 'computer_order_updated_at', 'known_computers', 'quick_links')
+        fields = ('computer_order', 'computer_order_updated_at', 'known_computers', 'quick_links', 'last_team_preset_id')
         updated = save_ui_preferences(self.server, **{key: payload[key] for key in fields if key in payload})
     except ValueError as exc:
         self.send_json(400, {'error': str(exc)})

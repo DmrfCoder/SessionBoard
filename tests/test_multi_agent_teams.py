@@ -1115,8 +1115,8 @@ class MultiAgentTeamsTests(unittest.TestCase):
 
     def test_catalog_seeds_and_supports_arbitrary_custom_roles_and_reset(self):
         cat = teams.load_catalog(self.data)
-        self.assertEqual([preset['id'] for preset in cat['presets']], ['tiered-dev', 'tiered-dev-company'])
-        self.assertEqual(cat['presets'][0]['name'], '研发职级梯队')
+        self.assertEqual([preset['id'] for preset in cat['presets']], ['tiered-dev', 'tiered-dev-claude', 'tiered-dev-company'])
+        self.assertEqual(cat['presets'][0]['name'], '私人gemini 职级梯队')
         self.assertEqual(len(cat['roles']), 9)
         self.assertEqual(cat['presets'], teams.default_seed_presets())
         self.assertEqual(cat['roles'], teams.default_seed_roles())

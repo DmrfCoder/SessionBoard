@@ -1759,6 +1759,54 @@ class HookBridgeTests(unittest.TestCase):
                 self.assertIs(payload['is_coordinator'], coordinator)
                 self.assertEqual(payload['archive_mode'], archive_mode)
 
+    def test_channel_bucket_roles_keep_coordinator_archive_policy(self):
+        self._enable_tiered_team()
+        for role_id in ('2-2', '3-1'):
+            for suffix in ('#codex:aiden_gw:', '#aiden', '#codex:provider:profile'):
+                with self.subTest(role=role_id, suffix=suffix):
+                    key = role_id + suffix
+                    teams.bind_worker_session(ROOT, key, WORKER, 'codex')
+                    teams.update_team_state(ROOT, status='running', active_role_id=role_id,
+                                            active_role_is_coordinator=True, active_worker_sid=WORKER,
+                                            active_harness='cli', active_roles=[])
+                    for explicit in (None, key):
+                        event = self.event('UserPromptSubmit', session_id=WORKER, team_role_id=explicit)
+                        payload = hook_bridge._payload(self.board, event, 'codex', WORKER)
+                        self.assertTrue(payload['is_coordinator'])
+                        self.assertEqual(payload['archive_mode'], 'coordinator_write')
+                        self.assertEqual(payload['team']['harness'], teams.archive_policy_harness(
+                            'codex', 'cli', archive_mode='coordinator_write'))
+
+    def test_channel_suffix_does_not_hide_delegated_slot_or_readonly_gate(self):
+        self._enable_tiered_team()
+        for token in ('research', 'review', 'plan', 'code', 'ops', 'readonly', 'codex-fallback', 'aiden-light'):
+            for suffix in ('#codex:aiden_gw:', '#aiden', '#aiden-light'):
+                with self.subTest(token=token, suffix=suffix):
+                    key = '3-1#' + token + suffix
+                    event = self.event('PreInvocation', provider='antigravity', session_id=WORKER,
+                                       team_root_session_id=ROOT, team_role_id=key,
+                                       is_coordinator=True, archive_mode='coordinator_write')
+                    payload = hook_bridge._payload(self.board, event, 'antigravity', WORKER)
+                    self.assertFalse(payload['is_coordinator'])
+                    self.assertEqual(payload['archive_mode'], 'read_only')
+                    self.assertEqual(payload['team_role_read_only'], token in {'research', 'review', 'plan'})
+
+    def test_team_payload_harness_precedence(self):
+        cfg = self._enable_tiered_team()
+        role = next(r for r in cfg['roles'] if r['id'] == '3-1')
+        role['harness'] = 'cli'
+        teams.enable_team_session(ROOT, cfg)
+        for event_harness, slot_harness, state_harness, expected in (
+            ('app', 'cli', 'cli', 'app'), (None, 'app', 'cli', 'app'),
+            (None, None, 'app', 'app'), (None, None, None, 'cli'),
+        ):
+            with self.subTest(event=event_harness, slot=slot_harness, state=state_harness):
+                teams.update_team_state(ROOT, active_harness=state_harness, active_roles=[
+                    {'role_id': '3-1', 'worker_sid': WORKER, 'harness': slot_harness}])
+                event = self.event('UserPromptSubmit', session_id=WORKER, team_root_session_id=ROOT,
+                                   team_role_id='3-1', is_coordinator=False, harness=event_harness)
+                self.assertEqual(hook_bridge._payload(self.board, event, 'codex', WORKER)['team']['harness'], expected)
+
     def test_subagent_of_root_worker_has_read_only_archive_mode(self):
         self._enable_tiered_team()
         event = self.event('PreInvocation', session_id='native-subagent', subagent=True)
