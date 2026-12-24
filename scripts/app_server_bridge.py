@@ -2100,7 +2100,16 @@ class AppServerBridge:
         lane=concurrency.LANE_WORKER,
         model_provider=None,
         codex_profile=None,
+        source_session_id=None,
+        team_root_session_id=None,
+        team_role_id=None,
+        team_role_mention=None,
     ):
+        context = identity.runner_dispatch_identity()
+        self.source_session_id = source_session_id
+        self.team_root_session_id = team_root_session_id or context.get('team_root_session_id')
+        self.team_role_id = team_role_id or context.get('team_role_id')
+        self.team_role_mention = team_role_mention or context.get('team_role_mention')
         self.task_id = task_id
         self.root_session_id = root_session_id or task_id
         # New task: this same process creates the thread and runs its first turn.
@@ -3253,10 +3262,19 @@ class AppServerBridge:
                 if key not in identity.RUNNER_IDENTITY_ENV_KEYS
                 and key != "CODEX_APP_TOOLS_PIPE_PATH"
             }
+            env[identity.ENV_DISPATCH_SCRIPT] = str(Path(__file__).resolve().with_name('tower_dispatch.py'))
             env[identity.ENV_CLI_RUNNER] = '1'
             env[identity.ENV_CLI_PROVIDER] = 'codex'
             if self.board_session_id:
                 env[identity.ENV_ROOT_SESSION] = str(self.board_session_id)
+            effective_source = self.team_root_session_id or self.source_session_id or self.board_session_id
+            if effective_source:
+                env[identity.ENV_SOURCE_SESSION] = str(effective_source)
+            for key, value in ((identity.ENV_TEAM_ROOT_SESSION, self.team_root_session_id),
+                               (identity.ENV_TEAM_ROLE_ID, self.team_role_id),
+                               (identity.ENV_TEAM_ROLE_MENTION, self.team_role_mention)):
+                if value:
+                    env[key] = str(value)
             channel = resolve_codex_launch_channel(
                 model=self.model, model_provider=self.model_provider, codex_profile=self.codex_profile,
             )

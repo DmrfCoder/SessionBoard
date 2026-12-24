@@ -66,6 +66,7 @@ _CLEARABLE_SQLITE_TABLES = (
     'feishu_state',
 )
 _CLEARABLE_LEGACY_FILES = (
+    'session-dispatch-sources.json',
     'observed-sessions.json',
     'created-threads.json',
     'read-markers.json',
@@ -1219,6 +1220,7 @@ class AdminHandlers:
                     'pinned_sessions',
                     'custom_titles',
                     'session_topics',
+                    'session_dispatch_sources',
                 ):
                     container = getattr(self.server, attr, None)
                     if hasattr(container, 'clear'):

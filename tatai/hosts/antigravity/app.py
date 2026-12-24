@@ -1,6 +1,8 @@
 """The Antigravity desktop app as a follow-up channel: direct local hub (`agentapi`) discovery and
 presence-lock routing, background app wake, Sidecar fallback queue, and new-conversation binding."""
 import json
+import copy
+from tatai.core.dispatch_provenance import set_session_dispatch_source
 import logging
 import os
 from pathlib import Path
@@ -831,6 +833,7 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id, *, authoritative=Fal
         prompt = info.get('prompt') or ''
         launch_req_id = info.get('launch_req_id')
         launch_model = info.get('model')
+        dispatch_source = copy.deepcopy(info.get('dispatch_source'))
     sid = session_hosts.register('antigravity', conv_id, root)
     now = time.time()
     stale_tentative_sid = None
@@ -913,6 +916,10 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id, *, authoritative=Fal
             if callable(mark_deleted):
                 mark_deleted(stale_tentative_sid)
     persist_observed(board)
+    try:
+        set_session_dispatch_source(board, sid, dispatch_source)
+    except (OSError, ValueError):
+        pass
     return sid
 
 

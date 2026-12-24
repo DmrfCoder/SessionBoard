@@ -747,7 +747,7 @@ class _EventSessionMap(dict):
 
 _EVENT_SESSION_MAPS = (
     'rollout_paths', 'claude_transcripts', 'antigravity_transcripts', 'read_markers', 'viewed_markers',
-    'archived_sessions', 'custom_titles', 'session_topics', 'followups', 'claude_stop_requests', 'antigravity_stop_requests',
+    'archived_sessions', 'custom_titles', 'session_topics', 'session_dispatch_sources', 'followups', 'claude_stop_requests', 'antigravity_stop_requests',
 )
 
 
@@ -963,17 +963,20 @@ class Board(ThreadingHTTPServer):
             self.followup_requests = {}
         try:
             from tatai.web.handlers.sessions import load_custom_titles, load_pinned_sessions, load_session_topics
+            from tatai.core.dispatch_provenance import load_session_dispatch_sources
             # Load into private state before the server begins serving requests.
             preferences = SimpleNamespace(lock=nullcontext())
             load_custom_titles(preferences)
             load_pinned_sessions(preferences)
             load_session_topics(preferences)
+            load_session_dispatch_sources(preferences)
             del preferences.lock
             vars(self).update(vars(preferences))
         except (OSError, ValueError):
             vars(self).setdefault('custom_titles', {})
             vars(self).setdefault('pinned_sessions', {})
             vars(self).setdefault('session_topics', {})
+            vars(self).setdefault('session_dispatch_sources', {})
         self._init_event_tracking()
         try:
             restore_queued_cli_followups(self)

@@ -3826,6 +3826,9 @@ def _launch_or_resume_codex_worker(
             ticket_ttl=perms.ttl_for('codex_cli'),
             workspace_roots=[cwd] if cwd else (),
             thread_name=codex_worker_title,
+            team_root_session_id=root_sid,
+            team_role_id=role['id'],
+            team_role_mention=role['mention'],
             **channel_options,
         )
         bridge.start()
@@ -3911,20 +3914,22 @@ def _launch_or_resume_codex_worker(
             wtask['worker_status'] = 'running'
     prompt_with_imgs = cli_dispatch_prompt(board, 'codex', worker_sid, prompt_with_imgs, req_id)
     register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
-    launch_codex_followup(
-        board,
-        worker_sid,
-        clean_prompt=clean_prompt,
-        cwd=cwd,
-        effort=effort,
-        image_paths=image_paths or [],
-        model=model,
-        prompt=prompt_with_imgs,
-        read_only=read_only,
-        request_id=req_id,
-        stage=None,
-        **channel_options,
-    )
+    with identity.team_runner_identity(team_root_session_id=root_sid, team_role_id=role['id'],
+                                       team_role_mention=role['mention']):
+        launch_codex_followup(
+            board,
+            worker_sid,
+            clean_prompt=clean_prompt,
+            cwd=cwd,
+            effort=effort,
+            image_paths=image_paths or [],
+            model=model,
+            prompt=prompt_with_imgs,
+            read_only=read_only,
+            request_id=req_id,
+            stage=None,
+            **channel_options,
+        )
     return worker_sid, baseline_count, 'cli'
 
 
@@ -4008,6 +4013,8 @@ def _launch_or_resume_claude_worker(
             cwd=cwd,
             command=cmd,
             env=cli_turn_runner.clean_cli_env(provider='claude', root_session_id=worker_sid,
+                                             team_root_session_id=root_sid, team_role_id=role['id'],
+                                             team_role_mention=role['mention'],
                                              data_dir=paths.DATA_DIR, port=paths.PORT),
             target_native_id=native,
             clean_prompt=clean_prompt,
@@ -4073,24 +4080,26 @@ def _launch_or_resume_claude_worker(
     native = wtask_copy.get('native_session_id') or (existing_worker or {}).get('native_session_id') or worker_sid
     prompt_with_imgs = cli_dispatch_prompt(board, 'claude', worker_sid, prompt_with_imgs, req_id)
     register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
-    launch_claude_followup(
-        board,
-        worker_sid,
-        clean_prompt=clean_prompt,
-        cwd=cwd,
-        effort=effort,
-        image_paths=image_paths or [],
-        model=model,
-        native=native,
-        prompt=prompt_with_imgs,
-        read_only=read_only,
-        request_id=req_id,
-        stage=None,
-        task=wtask_copy,
-        workflow_read_only=workflow_read_only,
-        read_only_shell=read_only_shell,
-        read_only_shell_denied_message=read_only_shell_denied_message,
-    )
+    with identity.team_runner_identity(team_root_session_id=root_sid, team_role_id=role['id'],
+                                       team_role_mention=role['mention']):
+        launch_claude_followup(
+            board,
+            worker_sid,
+            clean_prompt=clean_prompt,
+            cwd=cwd,
+            effort=effort,
+            image_paths=image_paths or [],
+            model=model,
+            native=native,
+            prompt=prompt_with_imgs,
+            read_only=read_only,
+            request_id=req_id,
+            stage=None,
+            task=wtask_copy,
+            workflow_read_only=workflow_read_only,
+            read_only_shell=read_only_shell,
+            read_only_shell_denied_message=read_only_shell_denied_message,
+        )
     return worker_sid, baseline_count, 'cli'
 
 
@@ -4375,6 +4384,8 @@ def _launch_or_resume_antigravity_worker(
 
         prompt_with_imgs = cli_dispatch_prompt(board, 'antigravity', None, prompt_with_imgs, req_id)
         env = cli_turn_runner.clean_cli_env(provider='antigravity', launch_id=launch_id,
+                                           team_root_session_id=root_sid, team_role_id=role['id'],
+                                           team_role_mention=role['mention'],
                                            data_dir=paths.DATA_DIR, port=paths.PORT)
         if _use_legacy_agy_cli():
             cmd = cli_turn_runner.build_antigravity_command(
@@ -4490,23 +4501,25 @@ def _launch_or_resume_antigravity_worker(
 
     prompt_with_imgs = cli_dispatch_prompt(board, 'antigravity', worker_sid, prompt_with_imgs, req_id)
     register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
-    launch_antigravity_followup(
-        board,
-        worker_sid,
-        clean_prompt=clean_prompt,
-        cwd=cwd,
-        effort=effort,
-        image_paths=image_paths or [],
-        model=model,
-        native=native,
-        prompt=prompt_with_imgs,
-        read_only=read_only,
-        request_id=req_id,
-        stage=None,
-        task=wtask_copy,
-        workflow_read_only=workflow_read_only,
-        lane='priority' if is_coordinator else 'worker',
-    )
+    with identity.team_runner_identity(team_root_session_id=root_sid, team_role_id=role['id'],
+                                       team_role_mention=role['mention']):
+        launch_antigravity_followup(
+            board,
+            worker_sid,
+            clean_prompt=clean_prompt,
+            cwd=cwd,
+            effort=effort,
+            image_paths=image_paths or [],
+            model=model,
+            native=native,
+            prompt=prompt_with_imgs,
+            read_only=read_only,
+            request_id=req_id,
+            stage=None,
+            task=wtask_copy,
+            workflow_read_only=workflow_read_only,
+            lane='priority' if is_coordinator else 'worker',
+        )
     if worker_sid != root_sid and native:
         schedule_hide_background_conversation(native, force=True)
     return worker_sid, baseline_count, 'cli'

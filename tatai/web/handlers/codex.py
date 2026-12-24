@@ -15,11 +15,13 @@ from app_server_bridge import (
     query_app_server,
     start_named_thread,
     wait_for_bridge_thread_ready,
+    resolve_codex_profile,
 )
 import cli_continuations
 import folder_picker
 
 from tatai.core import hook_bridge, worktree
+from tatai.core.dispatch_provenance import resolve_thread_dispatch, strip_internal_dispatch_fields, set_session_dispatch_source, enrich_dispatch_source
 from tatai import paths
 from tatai.core.dispatch import dispatch_ready_cli_followups, wake_worktree_waiters
 from tatai.core.followup_state import _clear_settled_followup, pending_cli_followups
@@ -58,6 +60,8 @@ class CodexHandlers:
             payload = self.read_browser_json(MAX_PROMPT_BODY)
             if not isinstance(payload, dict):
                 raise ValueError('payload')
+            strip_internal_dispatch_fields(payload)
+            resolve_thread_dispatch(self, payload)
             mode = payload.get('worktree_mode', 'direct')
             if mode not in ('direct', 'worktree', 'wait_main', 'auto'):
                 raise ValueError('worktree_mode')
@@ -80,6 +84,8 @@ class CodexHandlers:
         readonly_request = bool(launch and payload.get('worktree_mode') == 'readonly_main')
         folder_root = None
         try:
+            if payload.get('_dispatch_resolved') is not True:
+                resolve_thread_dispatch(self, payload)
             topic_patch = extract_launch_topic_patch(payload)
             host = payload.get('host')
             launch_options = {'launch': launch} if launch else {}
@@ -125,6 +131,14 @@ class CodexHandlers:
             prompt = prompt.strip()
             model = payload.get('model') or None
             effort = payload.get('effort') or None
+            channel_options = {}
+            for key in ('model_provider', 'codex_profile'):
+                value = payload.get(key)
+                if value not in (None, ''):
+                    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', value):
+                        raise ValueError(key)
+                    channel_options[key] = value
+            profile = resolve_codex_profile(channel_options.get('codex_profile')) if channel_options.get('codex_profile') else None
             if model is not None and not isinstance(model, str):
                 raise ValueError('model')
             if effort is not None and not isinstance(effort, str):
@@ -147,7 +161,7 @@ class CodexHandlers:
         except SessionRefError as exc:
             respond(exc.status, {'error': exc.message})
             return
-        if model or effort:
+        if (model or effort) and not channel_options and not (model and '/' in model):
             try:
                 catalog = {item['id']: item for item in self.server.available_models()}
             except Exception as exc:
@@ -199,7 +213,7 @@ class CodexHandlers:
                 start_params.update(sandbox='read-only', approvalPolicy='never')
             if model:
                 start_params['model'] = model
-            if prompt or images or context_block:
+            if prompt or images or context_block or channel_options:
                 # One app-server process creates the thread and runs its first turn.
                 perms = board_permissions(self.server)
                 approvals = board_approvals(self.server)
@@ -221,6 +235,7 @@ class CodexHandlers:
                     workspace_roots=[root] if root else (),
                     thread_name=board_title,
                     **({'read_only': True} if readonly else {}),
+                    **channel_options,
                 )
                 bridge.start()
                 if not wait_for_bridge_thread_ready(bridge, startup_timeout=40) or bridge.start_error:
@@ -268,8 +283,14 @@ class CodexHandlers:
                 session_row['model'] = model
             if effort:
                 session_row['effort'] = effort
+            session_row.update(channel_options)
+            if profile:
+                for key in ('model', 'effort'):
+                    if not session_row.get(key) and profile.get('reasoning_effort' if key == 'effort' else key):
+                        session_row[key] = profile['reasoning_effort' if key == 'effort' else key]
             with self.server.lock:
                 self.server.sessions[session_id] = session_row
+            set_session_dispatch_source(self.server, session_id, payload.get('_resolved_dispatch_source'))
             if topic_patch:
                 try:
                     set_session_topic(self.server, session_id, topic_patch, require_existing=False)
@@ -292,6 +313,8 @@ class CodexHandlers:
             if bridge is not None:
                 bridge.proceed.set()
             body = {'threadId': session_id, 'hostId': 'local'}
+            if payload.get('_resolved_dispatch_source'):
+                body['dispatch_source'] = enrich_dispatch_source(self.server, payload['_resolved_dispatch_source'])
             respond(201, body if launch else _with_session_summary(self, body))
         except (WorktreeRequestError, worktree.WorktreeError):
             raise

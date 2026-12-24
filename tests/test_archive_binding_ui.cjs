@@ -288,16 +288,16 @@ test('computer switch clears bindings and aborts a pending request', async () =>
 
 test('mobile rules preserve a 40px unbound header and show only the archive row when eligible', () => {
   const html = page();
-  assert.match(html, /id="detail-status"><\/span><span class="detail-archive-binding" id="detail-archive-binding" hidden><\/span><span id="detail-usage">/);
+  assert.match(html, /id="detail-status"><\/span><span class="detail-archive-binding" id="detail-archive-binding" hidden><\/span><span class="detail-dispatch-source" id="detail-dispatch-source" hidden><\/span><span id="detail-usage">/);
   assert.match(html, /\.detail-archive-binding:not\(\[hidden\]\)\{display:inline-flex\}/);
   assert.match(html, /\.detail-archive-binding-name\{[^}]*max-width:260px[^}]*text-overflow:ellipsis/);
   const mobile = html.slice(html.indexOf('@media(max-width:760px){'));
   const eligible = '#shell.mobile-detail.mobile-chrome-ready:not(.keyboard-open):not(.mobile-header-collapsed) #detail-head:not(.is-editing-title)';
-  const visible = '#detail-archive-binding:not([hidden])';
+  const visible = ':is(#detail-archive-binding,#detail-dispatch-source):not([hidden])';
   assert.ok(mobile.includes('#shell.mobile-detail.mobile-chrome-ready #detail-head:not(.is-editing-title){\n    height:40px;min-height:40px'));
   assert.ok(mobile.includes(eligible + ':has(' + visible + '){\n    height:auto;min-height:56px'));
   assert.ok(mobile.includes(eligible + ' .detail-meta:has(> ' + visible + '){display:flex}'));
-  assert.ok(mobile.includes('.detail-meta:has(> #detail-archive-binding) > :not(#detail-archive-binding){display:none}'));
+  assert.ok(mobile.includes('.detail-meta:has(> #detail-archive-binding) > :not(#detail-archive-binding):not(#detail-dispatch-source){display:none}'));
   assert.ok(mobile.includes('#detail-archive-binding .detail-archive-binding-name{max-width:100%}'));
 });
 

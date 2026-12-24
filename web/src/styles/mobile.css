@@ -222,11 +222,14 @@
   #shell.mobile-detail.mobile-chrome-ready.mobile-aux-open #worktree-detail:not([data-integrator="true"]):not([data-waiting="true"]){
     max-height:min(45dvh,340px);overflow-y:auto
   }
-  #shell.mobile-detail.mobile-chrome-ready:not(.keyboard-open):not(.mobile-header-collapsed) #detail-head:not(.is-editing-title):has(#detail-archive-binding:not([hidden])){
+  #shell.mobile-detail.mobile-chrome-ready:not(.keyboard-open):not(.mobile-header-collapsed) #detail-head:not(.is-editing-title):has(:is(#detail-archive-binding,#detail-dispatch-source):not([hidden])){
     height:auto;min-height:56px;padding-block:4px
   }
-  #shell.mobile-detail.mobile-chrome-ready:not(.keyboard-open):not(.mobile-header-collapsed) #detail-head:not(.is-editing-title) .detail-meta:has(> #detail-archive-binding:not([hidden])){display:flex}
-  .detail-meta:has(> #detail-archive-binding) > :not(#detail-archive-binding){display:none}
+  #shell.mobile-detail.mobile-chrome-ready:not(.keyboard-open):not(.mobile-header-collapsed) #detail-head:not(.is-editing-title) .detail-meta:has(> :is(#detail-archive-binding,#detail-dispatch-source):not([hidden])){display:flex}
+  .detail-meta:has(> #detail-archive-binding) > :not(#detail-archive-binding):not(#detail-dispatch-source){display:none}
+  .detail-meta:has(> #detail-dispatch-source:not([hidden])){min-width:0;max-width:100%;flex-wrap:wrap;gap:4px}
+  #detail-dispatch-source{max-width:100%}
+  #detail-dispatch-source .detail-dispatch-source-name{max-width:min(45vw,240px)}
   #detail-archive-binding .detail-archive-binding-name{max-width:100%}
   #shell.mobile-detail.mobile-chrome-ready.mobile-aux-open #detail-context-usage{order:2;max-width:100%;overflow:hidden;text-overflow:ellipsis}
   #shell.mobile-detail.mobile-chrome-ready.mobile-aux-open .detail-actions{order:1;flex:1 0 100%;flex-wrap:wrap}

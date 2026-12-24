@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import time
+from tatai.core.dispatch_provenance import set_session_dispatch_source, enrich_dispatch_source
 import uuid
 
 from app_server_bridge import query_app_server
@@ -153,7 +154,8 @@ class TeamHandlers:
             if not isinstance(raw_team, dict):
                 catalog = teams.load_catalog()
                 presets = catalog.get('presets') or []
-                preset_id = payload.get('presetId')
+                from tatai.web.handlers.sessions import load_ui_preferences
+                preset_id = payload.get('presetId') or load_ui_preferences(self.server).get('last_team_preset_id')
                 chosen = next((p for p in presets if p['id'] == preset_id), None) or (presets[0] if presets else None)
                 if not chosen:
                     raise ValueError('请先配置至少一个协同编队')
@@ -259,6 +261,7 @@ class TeamHandlers:
             respond(503, {'error': f'启动协同编队失败：{str(exc)[:300]}'})
             return
 
+        set_session_dispatch_source(self.server, session_id, payload.get('_resolved_dispatch_source'))
         _notify_board_changed(self.server)
         body = {
             'threadId': session_id,
@@ -266,6 +269,8 @@ class TeamHandlers:
             'pending': False,
             'team': teams.public_session_info(session_id),
         }
+        if payload.get('_resolved_dispatch_source'):
+            body['dispatch_source'] = enrich_dispatch_source(self.server, payload['_resolved_dispatch_source'])
         respond(201, body if launch else _with_session_summary(self, body))
 
     def handle_get_session_team(self, session_id):

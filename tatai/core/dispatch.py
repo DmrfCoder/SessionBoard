@@ -479,6 +479,7 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
 def launch_codex_main_readonly(launch):
     """Create the original Codex thread and apply the read-only sandbox before its first turn."""
     import re
+    from tatai.core.dispatch_provenance import set_session_dispatch_source, enrich_dispatch_source
 
     import folder_picker
     from tatai.core.ids import UUID_TEXT
@@ -498,7 +499,15 @@ def launch_codex_main_readonly(launch):
             or any(value is not None and not isinstance(value, str) for value in (model, effort))):
         raise WorktreeRequestError('无效的项目或任务内容')
     model, effort = ((value or '').strip() or None for value in (model, effort))
-    if model or effort:
+    channel_options = {}
+    for key in ('model_provider', 'codex_profile'):
+        value = payload.get(key)
+        if value not in (None, ''):
+            if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', value):
+                raise WorktreeRequestError('无效的 ' + key)
+            channel_options[key] = value
+    profile = codex.resolve_codex_profile(channel_options['codex_profile']) if channel_options.get('codex_profile') else None
+    if (model or effort) and not channel_options and not (model and '/' in model):
         catalog = {item['id']: item for item in board.available_models()}
         if model and model not in catalog:
             raise WorktreeRequestError('所选模型当前不可用')
@@ -536,13 +545,13 @@ def launch_codex_main_readonly(launch):
 
     bridge = None
     try:
-        if prompt or images:
+        if prompt or images or channel_options:
             perms = board_permissions(board)
             bridge = codex.AppServerBridge(
                 None, '', board.update_followup, paths.DATA_DIR / 'companion.log',
                 model=model, effort=effort, read_only=True, start_params=start_params, cwd=root,
                 approval_store=board_approvals(board), endpoint='codex_cli', ticket_ttl=perms.ttl_for('codex_cli'),
-                thread_name=title,
+                thread_name=title, **channel_options,
             )
             bridge.start()
             if not codex.wait_for_bridge_thread_ready(bridge, startup_timeout=40) or bridge.start_error:
@@ -563,15 +572,25 @@ def launch_codex_main_readonly(launch):
                 'last_event': 'board_created', 'created_by_board': True, 'observed_by_board': True,
                 'status_pending': False, 'origin': 'board', 'endpoint': 'codex_cli',
                 **({'model': model} if model else {}), **({'effort': effort} if effort else {}),
+                **channel_options,
             }
+            if profile:
+                for key in ('model', 'effort'):
+                    profile_key = 'reasoning_effort' if key == 'effort' else key
+                    if not board.sessions[sid].get(key) and profile.get(profile_key):
+                        board.sessions[sid][key] = profile[profile_key]
             board.save_created_threads()
             if bridge:
                 bridge.prompt = main_readonly_prompt(question)
                 board.followups[sid] = {'status': 'starting', 'bridge': bridge, 'updated_at': now, 'submitted_at': now}
+        set_session_dispatch_source(board, sid, payload.get('_resolved_dispatch_source'))
         _notify_board_changed(board)
         if bridge:
             bridge.proceed.set()
-        launch.respond(201, {'threadId': sid, 'hostId': 'local'})
+        body = {'threadId': sid, 'hostId': 'local'}
+        if payload.get('_resolved_dispatch_source'):
+            body['dispatch_source'] = enrich_dispatch_source(board, payload['_resolved_dispatch_source'])
+        launch.respond(201, body)
     except Exception:
         if bridge:
             bridge.interrupt()

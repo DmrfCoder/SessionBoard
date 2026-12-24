@@ -34,7 +34,7 @@ from tatai.web.handlers.sessions import load_custom_titles
 
 
 _STRIPPED_GUEST_FIELDS = frozenset({
-    'cwd', 'resume_command', 'native_session_id', 'launch_id',
+    'dispatch_source', 'cwd', 'resume_command', 'native_session_id', 'launch_id',
     'desktop_local_id', 'app_unread', 'desktop_awaiting_question',
     'board_archived', 'pinned', 'pinned_at', 'unread', 'has_cli_continuation',
     'permission_override', 'permission_tier', 'origin', 'endpoint', 'sub_origin',

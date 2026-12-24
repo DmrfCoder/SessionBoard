@@ -258,6 +258,20 @@ function taskSearchSnippet(searchHit,searchQuery){
   return box
 }
 
+function taskDispatchBadge(task){
+  if(!task?.dispatch_source||task.is_repo_integrator||(typeof isShareGuest==='function'&&isShareGuest()))return null;
+  const ds=task.dispatch_source;
+  const role=ds.source_role_mention?'@'+ds.source_role_mention:'';
+  const meta=[role,ds.source_team_name].filter(Boolean).join(' · ');
+  switch(ds.kind){
+    case 'team':return {label:role?'编队 '+role+' 派发':'编队派发',tone:'dispatch-team',
+      title:'派发自：'+(ds.source_title||ds.source_session_id||'原会话')+(meta?'（'+meta+'）':'')};
+    case 'session':return {label:'会话派发',tone:'dispatch-session',title:'派发自：'+(ds.source_title||ds.source_session_id||'原会话')};
+    case 'schedule':return {label:'定时派发',tone:'dispatch-schedule',title:'由定时任务「'+(ds.schedule_name||ds.schedule_job_id||'定时任务')+'」派发'};
+    default:return {label:'接口派发',tone:'dispatch-api',title:'由本地接口派发'+(ds.caller?'（'+ds.caller+'）':'')}
+  }
+}
+
 function taskWatchBadge(task){
   const watches=task.async_watches||[];
   const active=watches.filter(watch=>watch.status==='active');
@@ -395,13 +409,13 @@ function taskRow(task,searchHit,searchQuery){
     }
   }
   a.append(top,bottom);
-  const badges=[taskWatchBadge(task),taskDeployCallbackBadge(task)].filter(Boolean);
+  const badges=[taskDispatchBadge(task),taskWatchBadge(task),taskDeployCallbackBadge(task)].filter(Boolean);
   if(badges.length){
     const meta=document.createElement('div');
     meta.className='task-watch-meta';
     for(const {label,tone,title} of badges){
       const badge=document.createElement('span');
-      badge.className='async-watch-tag';
+      badge.className='async-watch-tag'+(tone.startsWith('dispatch-')?' task-dispatch-tag':'');
       badge.dataset.tone=tone;
       badge.textContent=label;
       if(title)badge.title=title;

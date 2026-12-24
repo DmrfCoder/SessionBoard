@@ -905,6 +905,7 @@ class ScheduleEngine:
         return True
 
     def _launch_session(self, entry, config, prompt, deadline, system_trigger, clean_display):
+        from tatai.core import dispatch_provenance
         team_id = config.get('team_id')
         mode = config.get('worktree_mode') or 'direct'
         if mode not in ('direct', 'worktree', 'readonly_main'):
@@ -932,7 +933,9 @@ class ScheduleEngine:
         # The session is not bound yet. Carry the correlation ID through the
         # launcher's worktree, language and host-specific wrappers.
         delivered_prompt = f'<session-board-request>{request_id}</session-board-request>\n{prompt}'
-        launch.payload = {**payload, 'prompt': delivered_prompt, 'client_request_id': request_id}
+        launch.payload = {**payload, 'prompt': delivered_prompt, 'client_request_id': request_id,
+                          '_resolved_dispatch_source': dispatch_provenance.build_schedule_dispatch_source(self.board, entry.job),
+                          '_dispatch_resolved': True}
         hook_protocol.register_dispatch_intent(
             self.board, request_id=request_id, raw_text=clean_display, delivered_prompt=delivered_prompt,
             input_kind='scheduled', source='schedule',
@@ -988,6 +991,14 @@ class ScheduleEngine:
                 raise
 
     def _attach_new_turn(self, entry, sid):
+        from tatai.core import dispatch_provenance
+        if entry.job.get('target_kind') == 'new_session':
+            try:
+                if sid not in dispatch_provenance.load_session_dispatch_sources(self.board):
+                    dispatch_provenance.set_session_dispatch_source(self.board, sid,
+                        dispatch_provenance.build_schedule_dispatch_source(self.board, entry.job))
+            except (OSError, ValueError):
+                pass
         launch_request_id = entry.run['request_id']
         request_id = launch_request_id
         launch_ids = dict.fromkeys((launch_request_id, launch_request_id.replace('-', '')))

@@ -49,6 +49,9 @@ from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
 from tatai.core.events import _worktree_snapshot, board_signature, cached_host_stamp_probe, content_stamp
 from tatai.core.followup_state import _is_cli_runner, single_model_task_view
+from tatai.core.dispatch_provenance import (
+    enrich_dispatch_source, load_session_dispatch_sources, resolve_thread_dispatch, strip_internal_dispatch_fields,
+)
 from tatai.core.mid_turn import session_followup_wait_reason, session_supports_mid_turn_followup
 from tatai.core.outbox import build_session_outbox, list_unlanded_by_session
 from tatai.core.permissions import board_approvals, board_permissions
@@ -706,6 +709,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         pinned_map = dict(_board_dict(board_state, 'pinned_sessions'))
         custom_titles = dict(_board_dict(board_state, 'custom_titles'))
         session_topics = dict(_board_dict(board_state, 'session_topics'))
+        dispatch_sources = dict(_board_dict(board_state, 'session_dispatch_sources'))
         read_markers = dict(_board_dict(board_state, 'read_markers'))
         viewed_markers = dict(_board_dict(board_state, 'viewed_markers'))
         followups = {sid: dict(row) for sid, row in _board_dict(board_state, 'followups').items()
@@ -781,6 +785,8 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         data_dir = str(store.data_dir)
 
         def cold_row_key(task, sid):
+            if sid in dispatch_sources:
+                return None
             if sid in live_ids or single_targets.get(sid) or _session_has_live_state(task):
                 return None
             revision = row_revs.get(sid)
@@ -1067,6 +1073,11 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                                    slim=slim_list)
     for task in summaries:
         sid = task['session_id']
+        task.pop('dispatch_source', None)
+        if include_questions and dispatch_sources.get(sid):
+            task['dispatch_source'] = enrich_dispatch_source(
+                server, dispatch_sources[sid], custom_titles=custom_titles,
+                sessions_map=source_rows, archived_map=archived_sessions)
         if sid in goal_summaries:
             task['goal_ledger'] = goal_summaries[sid] if slim else goal_ledger.serialize_public_ledger(sid)
         else:
@@ -1128,6 +1139,13 @@ def _with_session_summary(handler, body, *, server=None):
         else:
             if summary is not None:
                 body['session'] = summary
+        if getattr(principal, 'kind', None) != 'share_guest':
+            board = server if server is not None else handler.server
+            source = load_session_dispatch_sources(board).get(sid)
+            if source:
+                body['dispatch_source'] = enrich_dispatch_source(board, source)
+                if isinstance(body.get('session'), dict):
+                    body['session']['dispatch_source'] = body['dispatch_source']
     return body
 
 
@@ -1243,7 +1261,7 @@ def _session_list_memory(server, child_ids=()):
         extra_state = {name: dict(_board_dict(state, name)) for name in (
             'pinned_sessions', 'claude_stop_requests', 'antigravity_stop_requests',
             'pending_cli_followups', 'rollout_paths', 'claude_transcripts', 'antigravity_transcripts',
-            'custom_titles', 'session_topics', 'read_markers', 'viewed_markers', 'archived_sessions',
+            'custom_titles', 'session_topics', 'session_dispatch_sources', 'read_markers', 'viewed_markers', 'archived_sessions',
         )}
         _, deploy_results, _ = worktree._main_deploy_state(server)
         deploy_results = dict(deploy_results)
@@ -2200,6 +2218,11 @@ def get_messages(self, path, match):
             session_id, meta_task, state, has_history=has_history, converted=converted,
             updated_at=(info or {}).get('updated_at'), resolved_from=resolved_from,
         )
+        if not is_guest:
+            source = load_session_dispatch_sources(self.server).get(session_id)
+            if source:
+                meta['dispatch_source'] = enrich_dispatch_source(self.server, source,
+                    custom_titles=load_custom_titles(self.server))
         data = dict(data, session_meta=meta)
     if include_pending_questions and task is not None:
         questions = _session_questions(self, session_id) or {}
@@ -2571,6 +2594,8 @@ def post_threads(self, path, match):
         payload = self.read_browser_json(MAX_PROMPT_BODY)
         if not isinstance(payload, dict):
             raise ValueError('payload')
+        strip_internal_dispatch_fields(payload)
+        resolve_thread_dispatch(self, payload)
         mode = payload.get('worktree_mode', 'auto')
         if mode not in ('direct', 'worktree', 'wait_main', 'auto', 'readonly_main'):
             raise ValueError('worktree_mode')
