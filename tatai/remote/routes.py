@@ -33,7 +33,7 @@ EXT_ID = '[A-Za-z0-9][A-Za-z0-9._-]{0,63}'
 PANEL_LIST_PATH = '/api/extensions/panels'
 PANEL_PAGE_RE = re.compile(PANEL_LIST_PATH + '/(' + EXT_ID + ')/page')
 PANEL_RPC_RE = re.compile(PANEL_LIST_PATH + '/(' + EXT_ID + ')/rpc')
-_APPROVAL_STATE_NAME = '(?:pending|approved|denied|expired|cancelled|superseded)'
+_APPROVAL_STATE_NAME = '(?:pending|decided|approved|denied|expired|cancelled|superseded)'
 APPROVAL_STATE = _APPROVAL_STATE_NAME + '(?:(?:,|%2[Cc])' + _APPROVAL_STATE_NAME + ')*'
 _SAFE_PATH = re.compile('/[A-Za-z0-9._~/-]*')
 _DOT_SEGMENT = re.compile('(^|/)\\.{1,2}(/|$)')
@@ -221,6 +221,7 @@ ROUTES = (
     Route('GET', '/api/antigravity-launch/' + UUID, note='新建 Antigravity 会话时轮询'),
     Route('GET', '/api/host-icons/(codex|claude|antigravity)\\.png'),
     Route('GET', '/api/permissions', note='只读权限档位与远程上限'),
+    Route('POST', '/api/approvals', body=JSON, max_body=64 * KIB, note='创建外部业务审批票据'),
     Route('GET', '/api/approvals', params=[Param('session_id', UUID), Param('state', APPROVAL_STATE)],
           note='审批票据列表'),
     Route('GET', '/api/approvals/' + TICKET_ID, note='单张审批票据详情'),
@@ -265,6 +266,7 @@ ROUTES = (
     Route('GET', S + '/file-raw',
           params=[Param('path', _file_ref), Param('base', _preview_base_path), Param('download', '1|true|yes')],
           note='会话内文件原始字节与下载'),
+    Route('GET', S + '/human-inputs', params=[Param('after_event_id', '[A-Za-z0-9_.:-]{1,128}'), Param('limit', NUMBER)], note='查询会话可信人工发言事件'),
     Route('GET', S + '/followup'),
     Route('GET', S + '/questions'),
     Route('GET', S + '/confirmation'),

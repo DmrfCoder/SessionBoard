@@ -9,6 +9,8 @@ import {
   countLines,
   endpointDisplayName,
   filterAllowedActions,
+  isExternalTicket,
+  externalOptionMeta,
   formatCountdown,
   formatRawDetail,
   isRemoteCappedPending,
@@ -308,7 +310,12 @@ export function createApprovalCardsRenderer({
 
   function buildMetaBadges(ticket, permissionsSnapshot) {
     const meta = makeEl(doc, 'div', 'approval-meta');
-    const kind = ticket.kind || 'other';
+    const kind = isExternalTicket(ticket) ? 'external' : ticket.kind || 'other';
+    if (isExternalTicket(ticket)) {
+      for (const value of [ticket.metadata?.platform, ticket.metadata?.short_id]) {
+        if (typeof value === 'string' && value.trim()) meta.append(makeEl(doc, 'span', 'approval-endpoint', value));
+      }
+    }
     meta.append(makeEl(doc, 'span', `approval-kind is-kind-${kind}`, t(`approvals.kinds.${kind}`, undefined, t('approvals.kinds.other', undefined, '其他操作'))));
     if (ticket.tool) {
       meta.append(makeEl(doc, 'code', 'approval-tool', ticket.tool));
@@ -369,22 +376,26 @@ export function createApprovalCardsRenderer({
       card.append(noticeEl);
     }
 
-    const actions = filterAllowedActions(ticket.actions);
+    const actions = filterAllowedActions(ticket.actions, ticket);
     const busyDecision = submittingByTicket.get(ticket.id) || null;
     const actionsBar = makeEl(doc, 'div', 'approval-card-actions');
     for (const action of actions) {
+      const external = isExternalTicket(ticket);
+      const option = externalOptionMeta(ticket, action);
+      const externalClass = {'primary': 'is-primary', 'danger': 'is-danger', 'danger-outline': 'is-danger-outline', 'secondary': 'is-secondary'}[option.style]
+        || (/confirm|approve/i.test(action) ? 'is-primary' : /cancel|reject|deny/i.test(action) ? 'is-danger-outline' : 'is-secondary');
       const btn = makeEl(
         doc,
         'button',
-        `approval-btn ${ACTION_STYLE_CLASS[action] || 'is-secondary'}`,
+        `approval-btn ${external ? externalClass : ACTION_STYLE_CLASS[action] || 'is-secondary'}`,
         busyDecision === action
           ? t('approvals.submitting', undefined, '提交中…')
-          : t(`approvals.actions.${action}`, undefined, action),
+          : external ? option.label : t(`approvals.actions.${action}`, undefined, action),
       );
       btn.type = 'button';
       btn.dataset.decision = action;
       btn.disabled = Boolean(busyDecision);
-      if (action === 'deny_with_message') {
+      if (!external && action === 'deny_with_message') {
         btn.setAttribute('aria-expanded', String(denyFormOpenIds.has(ticket.id)));
         btn.addEventListener('click', () => {
           if (submittingByTicket.has(ticket.id)) return;
@@ -406,7 +417,7 @@ export function createApprovalCardsRenderer({
     }
     card.append(actionsBar);
 
-    if (actions.includes('deny_with_message') && denyFormOpenIds.has(ticket.id)) {
+    if (!isExternalTicket(ticket) && actions.includes('deny_with_message') && denyFormOpenIds.has(ticket.id)) {
       const form = makeEl(doc, 'form', 'approval-deny-form');
       form.dataset.ticketId = ticket.id;
 
@@ -531,16 +542,19 @@ export function createApprovalCardsRenderer({
     });
 
     const outcomeKey = outcomeKeyForTicket(ticket);
-    const outcomeText = t(`approvals.outcomes.${outcomeKey}`, undefined, outcomeKey);
+    const baseOutcomeText = t(`approvals.outcomes.${outcomeKey}`, undefined, outcomeKey);
+    const chosenLabel = ticket.state === 'decided' && ticket.decision ? externalOptionMeta(ticket, ticket.decision).label : '';
+    const outcomeText = chosenLabel ? `${baseOutcomeText} · ${chosenLabel}` : baseOutcomeText;
     const viaText = ticket.decided_by ? viaLabel(ticket.decided_by, t) : '';
-    const deliveryFailed = typeof ticket.delivery === 'string' && ticket.delivery.startsWith('failed');
+    const deliveryFailed = !isExternalTicket(ticket) && ticket.delivery !== 'recorded' && typeof ticket.delivery === 'string' && ticket.delivery.startsWith('failed');
 
     const summary = makeEl(doc, 'summary', 'approval-terminal-summary');
     summary.append(makeEl(doc, 'span', `approval-status-pill is-${state}`, outcomeText));
     summary.append(makeEl(doc, 'span', 'approval-terminal-title', ticket.title || ticket.tool || t('approvals.defaultTitle', undefined, '权限请求')));
     if (viaText) {
       const viaEl = makeEl(doc, 'span', 'approval-via-pill', viaText);
-      if (ticket.decided_by?.device_id) viaEl.title = `${viaText} · ${ticket.decided_by.device_id}`;
+      const actor = [ticket.decided_by?.principal, ticket.decided_by?.device_id].filter(Boolean).join(' · ');
+      if (actor) { viaEl.title = `${viaText} · ${actor}`; viaEl.textContent = `${viaText} · ${actor}`; }
       summary.append(viaEl);
     }
     if (deliveryFailed) {
@@ -572,7 +586,8 @@ export function createApprovalCardsRenderer({
     resMeta.append(buildMetaBadges(ticket, permissionsSnapshot));
     if (viaText) {
       const timeStr = formatDecisionTime(ticket.decided_by?.at || ticket.updated_at);
-      const deviceSuffix = ticket.decided_by?.device_id ? `（${ticket.decided_by.device_id}）` : '';
+      const actor = [ticket.decided_by?.principal, ticket.decided_by?.device_id].filter(Boolean).join(' · ');
+      const deviceSuffix = actor ? `（${actor}）` : '';
       const byText = t('approvals.decidedByPrefix', {via: `${viaText}${deviceSuffix}${timeStr ? ` · ${timeStr}` : ''}`}, `处理来源：${viaText}`);
       resMeta.append(makeEl(doc, 'div', 'approval-resolution-line', byText));
     }
@@ -597,6 +612,7 @@ export function createApprovalCardsRenderer({
 
     let approved = 0;
     let denied = 0;
+    let decided = 0;
     let other = 0;
     let allCommands = true;
     let needsAttention = false;
@@ -604,9 +620,10 @@ export function createApprovalCardsRenderer({
     for (const ticket of tickets) {
       if (ticket.state === 'approved') approved += 1;
       else if (ticket.state === 'denied') denied += 1;
+      else if (ticket.state === 'decided') decided += 1;
       else other += 1;
       if (ticket.kind && ticket.kind !== 'command') allCommands = false;
-      const deliveryFailed = typeof ticket.delivery === 'string' && ticket.delivery.startsWith('failed');
+      const deliveryFailed = !isExternalTicket(ticket) && ticket.delivery !== 'recorded' && typeof ticket.delivery === 'string' && ticket.delivery.startsWith('failed');
       const hasNotice = Boolean(noticeByTicket.get(ticket.id)?.text);
       if (deliveryFailed || hasNotice || expandedTerminalIds.has(ticket.id)) {
         needsAttention = true;
@@ -620,7 +637,7 @@ export function createApprovalCardsRenderer({
     });
 
     const summary = makeEl(doc, 'summary', 'process-summary approval-process-summary');
-    const dotClass = denied > 0 ? 'is-denied' : approved > 0 ? 'is-approved' : 'is-other';
+    const dotClass = denied > 0 ? 'is-denied' : approved + decided > 0 ? 'is-approved' : 'is-other';
     summary.append(makeEl(doc, 'span', `approval-process-dot ${dotClass}`));
 
     let summaryLabel = '';
@@ -634,6 +651,7 @@ export function createApprovalCardsRenderer({
     } else {
       const parts = [];
       if (approved > 0) parts.push(`${approved} 条放行`);
+      if (decided > 0) parts.push(`${decided} 条已处理`);
       if (denied > 0) parts.push(`${denied} 条拒绝`);
       if (other > 0) parts.push(`${other} 条已结束`);
       summaryLabel = t(
@@ -684,7 +702,7 @@ export function createApprovalCardsRenderer({
     const latestUserTime = Number(options.latestUserMessageTime || 0);
     const activeTerminal = latestUserTime > 0
       ? terminal.filter((ticket) => {
-          const deliveryFailed = typeof ticket.delivery === 'string' && ticket.delivery.startsWith('failed');
+          const deliveryFailed = !isExternalTicket(ticket) && ticket.delivery !== 'recorded' && typeof ticket.delivery === 'string' && ticket.delivery.startsWith('failed');
           if (deliveryFailed || noticeByTicket.get(ticket.id)?.text) return true;
           const tSec = ticketTimeSec(ticket);
           return tSec <= 0 || tSec >= latestUserTime - 2;

@@ -8,7 +8,8 @@ import re
 import secrets
 import sqlite3
 import time
-from urllib.parse import quote as url_quote
+import unicodedata
+from urllib.parse import parse_qs, urlsplit, quote as url_quote
 import uuid
 
 import antigravity_followups as antigravity_queue
@@ -23,7 +24,7 @@ from confirmation_gate import approve_board_request, begin_board_request, cancel
 import followup_outbox
 import session_hosts
 
-from tatai import paths
+from tatai import paths, storage
 from tatai.core import goal_ledger, hook_bridge, teams, worktree_integrator
 from tatai.core.dispatch import (
     _automatic_followup, dispatch_antigravity_sidecar_followup, dispatch_ready_cli_followups,
@@ -84,6 +85,22 @@ _GUEST_READONLY_GUIDANCE = (
     '不要修改任何文件、不要执行终端命令或调用变更工具。\n'
     '</tower-guest-policy>\n'
 )
+
+
+TRUSTED_HUMAN_SOURCES = frozenset({'board', 'board_desktop', 'desktop_native'})
+NON_HUMAN_ORIGIN_KINDS = {
+    'bridge_api': 'bridge_api', 'scheduled': 'scheduled', 'system': 'system',
+    'workflow': 'workflow_internal', 'workflow_internal': 'workflow_internal', 'team_internal': 'team_internal',
+}
+
+
+def _provenance_spec(provenance):
+    return {'input_kind': provenance['input_kind'], 'intent_source': provenance['source'],
+            'provenance_verified': provenance['provenance_verified'], 'input_origin': provenance['input_origin']}
+
+
+def _public_provenance(provenance):
+    return {key: provenance[key] for key in ('provenance_verified', 'input_kind', 'source')}
 
 
 def _watch_context(session_ids):
@@ -312,6 +329,89 @@ def _normalize_question_answers_payload(payload):
 class FollowupHandlers:
     """Follow-ups typed on the board for any host: sending, queueing and cancelling CLI turns, interrupting, answering questions and approvals, and the confirmation gate."""
 
+    def _resolve_followup_provenance(self, payload, *, workflow=None, guest_ctx=None):
+        principal = self.current_principal()
+        origin = payload.get('input_origin') if 'input_origin' in payload else payload.get('source')
+        declared = origin.strip().lower() if isinstance(origin, str) else ''
+
+        def unverified(kind, source):
+            return {'provenance_verified': False, 'input_kind': kind, 'source': source,
+                    'input_origin': source, 'principal': None, 'device_id': None}
+
+        if workflow is not None:
+            return unverified('workflow_internal', 'workflow')
+        if guest_ctx is not None or principal.kind == 'share_guest':
+            return unverified('share_guest', 'share_guest')
+        # Token authentication proves a caller, never a human UI action.
+        if not principal.authenticated:
+            return unverified('external_api', 'unverified_http')
+        if principal.kind == 'local_tool':
+            return unverified('bridge_api', 'bridge_api') if declared == 'bridge_api' else unverified('external_api', 'local_tool_api')
+        if ('input_origin' in payload or 'source' in payload) and declared not in TRUSTED_HUMAN_SOURCES:
+            safe = re.sub(r'[^a-z0-9_.:-]', '_', declared)[:100] or 'unknown'
+            if safe in TRUSTED_HUMAN_SOURCES:
+                safe = 'unknown'
+            return unverified(NON_HUMAN_ORIGIN_KINDS.get(declared, 'external_api'), safe)
+        if principal.kind not in {'browser', 'remote_device'}:
+            return unverified('external_api', 'unknown')
+        if principal.kind == 'browser':
+            # Resolve only after read_browser_json has enforced CSRF; keep the helper
+            # fail-closed as well when called independently of that entry point.
+            if not self.valid_write_origin():
+                return unverified('external_api', 'unverified_http')
+            device_id = None
+            try:
+                status = self.server.remote_status()
+                if isinstance(status, dict):
+                    device_id = status.get('agent_id') or None
+            except Exception:
+                pass
+            actor = 'local_browser'
+        else:
+            device_id = principal.device_id
+            actor = f'remote_device:{device_id}'
+        source = declared if declared in {'board', 'board_desktop'} else 'board'
+        return {'provenance_verified': True, 'input_kind': 'human', 'source': source,
+                'input_origin': source, 'principal': actor, 'device_id': device_id}
+
+    def _record_verified_human_input(self, session_id, request_id, text, provenance, *, event_ts=None):
+        if (provenance.get('provenance_verified') is not True or provenance.get('input_kind') != 'human'
+                or provenance.get('source') not in TRUSTED_HUMAN_SOURCES
+                or not isinstance(text, str) or not text.strip()):
+            return None
+        return storage.record_human_input_event(
+            getattr(self.server, 'data_dir', None) or paths.DATA_DIR,
+            session_id=session_id, request_id=request_id, source=provenance['source'], text=text.strip(),
+            principal=provenance['principal'], device_id=provenance['device_id'], event_ts=event_ts,
+        )
+
+    def handle_get_human_inputs(self, session_id):
+        principal = self.current_principal()
+        if not principal.authenticated:
+            self.send_json(401, {'error': 'authentication_required'})
+            return
+        if principal.kind not in {'local_tool', 'browser', 'remote_device'}:
+            self.send_json(403, {'error': 'forbidden'})
+            return
+        try:
+            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            after = (query.get('after_event_id') or [''])[0] or None
+            if after is not None and (len(after) > 128 or any(
+                    c.isspace() or unicodedata.category(c).startswith('C') for c in after)):
+                raise ValueError('invalid after_event_id')
+            raw_limit = (query.get('limit') or ['200'])[0]
+            if not re.fullmatch(r'[0-9]+', raw_limit) or len(raw_limit) > 4:
+                raise ValueError('invalid limit')
+            limit = int(raw_limit)
+            if not 1 <= limit <= 1000:
+                raise ValueError('invalid limit')
+            events = storage.list_human_input_events(getattr(self.server, 'data_dir', None) or paths.DATA_DIR,
+                                                    session_id, after_event_id=after, limit=limit)
+        except (ValueError, TypeError) as exc:
+            self.send_json(400, {'error': 'invalid_request', 'message': str(exc)[:200]})
+            return
+        self.send_json(200, {'ok': True, 'session_id': session_id, 'events': events})
+
     def _guest_followup_context(self, session_id):
         principal = self.current_principal()
         if principal.kind != 'share_guest':
@@ -521,7 +621,7 @@ class FollowupHandlers:
                 if matched_native_q is not None:
                     hook_bridge.notify_question_answered(
                         self.server, session_id, matched_native_q, payload['answers'],
-                        provider='codex', delivery_channel='codex_app_native', source='board',
+                        provider='codex', delivery_channel='codex_app_native', source=provenance['source'],
                     )
                 try:
                     teams.record_user_question_confirmation(
@@ -1104,6 +1204,7 @@ class FollowupHandlers:
         except (ValueError, TypeError, json.JSONDecodeError):
             self.send_json(400, {'error': '无效请求'})
             return
+        provenance = self._resolve_followup_provenance(payload, workflow=workflow, guest_ctx=guest_ctx)
         if guest_ctx and payload.get('referenced_sessions'):
             self.send_json(403, {'error': '访客无权引用其他会话上下文'})
             return
@@ -1230,7 +1331,7 @@ class FollowupHandlers:
             outbox = build_session_outbox(
                 self.server, session_id, state_snap, messages=messages, include_references=guest_ctx is None,
             )
-            self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'followup': public, 'outbox': outbox})
+            self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'input_provenance': _public_provenance(provenance), 'followup': public, 'outbox': outbox})
             return
         if messages is None:
             messages = read_transcript(self.server, session_id)['messages']
@@ -1259,7 +1360,7 @@ class FollowupHandlers:
                     public = self.claude_public_followup(session_id, public)
                 elif provider == 'antigravity':
                     public = self.antigravity_public_followup(session_id, public)
-                self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'followup': public, 'outbox': followup_outbox.list_unlanded(session_id)})
+                self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'input_provenance': _public_provenance(provenance), 'followup': public, 'outbox': followup_outbox.list_unlanded(session_id)})
                 return
             task = self.server.sessions.get(session_id)
             if not task:
@@ -1288,6 +1389,10 @@ class FollowupHandlers:
                             live['resolving'] = True
                             claimed.append(live)
         if claimed:
+            register_followup_intent(self.server, session_id, {
+                'provider': provider, 'request_id': request_id, 'intent_text': intent_text,
+                'image_paths': image_paths, 'quote': quote, **_provenance_spec(provenance),
+            }, question)
             group_for = antigravity_queue.question_group if provider == 'antigravity' else claude_queue.question_group
             try:
                 if not guest_ctx:
@@ -1299,7 +1404,7 @@ class FollowupHandlers:
                     direct_answers = {item['id']: intent_text for item in group['questions']}
                     hook_bridge.notify_question_answered(
                         self.server, session_id, group, direct_answers, provider=provider,
-                        delivery_channel='direct_followup', source='board',
+                        delivery_channel='direct_followup', source=provenance['source'],
                     )
                 with self.server.lock:
                     live_task = self.server.sessions.get(session_id)
@@ -1329,7 +1434,9 @@ class FollowupHandlers:
             if svc is not None:
                 svc.notify_question_answered(session_id)
             public_followup, outbox_items, _ = self._session_followup_payload(session_id, messages=messages)
+            self._record_verified_human_input(request_session_id or session_id, request_id, intent_text, provenance)
             self.send_json(202, {
+                'input_provenance': _public_provenance(provenance),
                 'ok': True,
                 'client_request_id': request_id,
                 'queued': False,
@@ -1421,6 +1528,7 @@ class FollowupHandlers:
                     'created_at': now,
                     **guest_extra,
                     **workflow_dispatch,
+                    **_provenance_spec(provenance),
                 }
                 if should_queue:
                     q_items = enqueue_cli_followup(self.server, session_id, spec)
@@ -1494,6 +1602,7 @@ class FollowupHandlers:
                     'created_at': now,
                     **guest_extra,
                     **workflow_dispatch,
+                    **_provenance_spec(provenance),
                 }
                 if should_queue:
                     q_items = enqueue_cli_followup(self.server, session_id, spec)
@@ -1604,7 +1713,9 @@ class FollowupHandlers:
                     self.send_json(503, {'error': f'启动 {host_label} CLI 失败：{str(exc)[:300]}'})
                     return
         public_followup, outbox_items, _ = self._session_followup_payload(session_id, messages=messages)
+        self._record_verified_human_input(request_session_id or session_id, request_id, intent_text, provenance)
         self.send_json(202, {
+            'input_provenance': _public_provenance(provenance),
             'ok': True,
             'client_request_id': request_id,
             'queued': not launch_now,
@@ -1650,6 +1761,7 @@ class FollowupHandlers:
             except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
                 self.send_json(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的追问'})
                 return
+            provenance = self._resolve_followup_provenance(payload, workflow=workflow, guest_ctx=guest_ctx)
             if guest_ctx and payload.get('referenced_sessions'):
                 self.send_json(403, {'error': '访客无权引用其他会话上下文'})
                 return
@@ -1735,9 +1847,13 @@ class FollowupHandlers:
                             effective_prompt += paused_watch_prompt
                         if not queued:
                             try:
-                                user_meta = {'referenced_sessions': references} if references else {}
+                                user_meta = {**_provenance_spec(provenance), 'referenced_sessions': references}
                                 if guest_ctx:
                                     user_meta['guest_tool_policy'] = guest_ctx['tool_policy']
+                                register_followup_intent(self.server, session_id, {
+                                    'provider': 'team', 'request_id': request_id, 'intent_text': intent_text,
+                                    'image_paths': image_paths, 'quote': quote, **_provenance_spec(provenance),
+                                }, effective_prompt)
                                 request_id = team_orchestrator.start_team_turn(
                                     self.server, session_id,
                                     prompt=effective_prompt, display_text=intent_text,
@@ -1767,6 +1883,7 @@ class FollowupHandlers:
                                 'image_ids': list(image_ids),
                                 'quote': quote,
                                 'created_at': now,
+                                **_provenance_spec(provenance),
                             }
                             if guest_ctx:
                                 spec.update(guest_name=guest_ctx['guest_name'], guest_tool_policy=guest_ctx['tool_policy'])
@@ -1779,7 +1896,10 @@ class FollowupHandlers:
                             self.server.record_followup_request(session_id, request_id)
                             self.server.bump_event_seq()
                 public_followup, outbox_items, _ = self._session_followup_payload(session_id)
+                if not duplicate:
+                    self._record_verified_human_input(session_id, request_id, intent_text, provenance)
                 self.send_json(202, {
+                    'input_provenance': _public_provenance(provenance),
                     'ok': True,
                     'client_request_id': request_id,
                     'queued': queued,
@@ -1843,6 +1963,7 @@ class FollowupHandlers:
         except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
             self.send_json(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的追问'})
             return
+        provenance = self._resolve_followup_provenance(payload, workflow=workflow, guest_ctx=guest_ctx)
         if guest_ctx and payload.get('referenced_sessions'):
             self.send_json(403, {'error': '访客无权引用其他会话上下文'})
             return
@@ -1957,7 +2078,7 @@ class FollowupHandlers:
             outbox = build_session_outbox(
                 self.server, session_id, state_snap, messages=messages, include_references=guest_ctx is None,
             )
-            self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'followup': public, 'delivery_uncertain': public is None, 'outbox': outbox})
+            self.send_json(202, {'ok': True, 'client_request_id': request_id, 'duplicate': True, 'input_provenance': _public_provenance(provenance), 'followup': public, 'delivery_uncertain': public is None, 'outbox': outbox})
             return
         host = {'provider': provider} if workflow else session_hosts.owner(session_id)
         if host['provider'] == 'trae' and guest_ctx and guest_ctx['tool_policy'] != 'trusted':
@@ -2068,10 +2189,13 @@ class FollowupHandlers:
                 'provider': 'trae', 'request_id': request_id, 'clean_prompt': intent_text,
                 'image_paths': image_paths, 'quote': quote,
                 **_workflow_dispatch_fields(workflow),
+                **_provenance_spec(provenance),
             }, request_prompt)
             bridge.start()
             public_followup, outbox_items, _ = self._session_followup_payload(session_id, messages=messages)
+            self._record_verified_human_input(request_session_id or session_id, request_id, intent_text, provenance)
             self.send_json(202, {
+                'input_provenance': _public_provenance(provenance),
                 'ok': True,
                 'client_request_id': request_id,
                 'followup': public_followup,
@@ -2112,6 +2236,10 @@ class FollowupHandlers:
             answer_text = request_question if codex_bridge_ref is not None else (intent_text or request_question)
             ans_map = {str(q['id']): answer_text for q in codex_direct_q['questions'] if isinstance(q, dict) and q.get('id')}
             if ans_map:
+                register_followup_intent(self.server, session_id, {
+                    'provider': 'codex', 'request_id': request_id, 'intent_text': intent_text,
+                    'image_paths': image_paths, 'quote': quote, **_provenance_spec(provenance),
+                }, answer_text)
                 if not guest_ctx:
                     paused_watch_prompt = _manual_watch_context(self.server, session_id, request_session_id)
                 ans_payload = {
@@ -2124,7 +2252,7 @@ class FollowupHandlers:
                     if codex_bridge_ref is not None:
                         receipt_answers = dict.fromkeys(ans_map, intent_text or request_question)
                         hook_bridge.answer_codex_bridge_question(
-                            self.server, session_id, codex_bridge_ref, ans_payload, receipt_answers=receipt_answers,
+                            self.server, session_id, codex_bridge_ref, ans_payload, receipt_answers=receipt_answers, source=provenance['source'],
                         )
                         ans_ok = True
                     else:
@@ -2136,7 +2264,7 @@ class FollowupHandlers:
                     if codex_bridge_ref is None:
                         hook_bridge.notify_question_answered(
                             self.server, session_id, codex_direct_q, ans_map, provider='codex',
-                            delivery_channel='codex_app_native', source='board',
+                            delivery_channel='codex_app_native', source=provenance['source'],
                         )
                     try:
                         teams.record_user_question_confirmation(
@@ -2158,7 +2286,9 @@ class FollowupHandlers:
                     if svc is not None:
                         svc.notify_question_answered(session_id)
                     public_followup, outbox_items, _ = self._session_followup_payload(session_id, messages=messages)
+                    self._record_verified_human_input(request_session_id or session_id, request_id, intent_text, provenance)
                     self.send_json(202, {
+                        'input_provenance': _public_provenance(provenance),
                         'ok': True,
                         'client_request_id': request_id,
                         'queued': False,
@@ -2223,6 +2353,7 @@ class FollowupHandlers:
                 'created_at': now,
                 **guest_extra,
                 **_workflow_dispatch_fields(workflow),
+                **_provenance_spec(provenance),
             }
             if record_goal:
                 _record_board_goal(session_id, intent_text, request_id, messages, task.get('cwd'))
@@ -2305,7 +2436,9 @@ class FollowupHandlers:
                 self.send_json(503, {'error': f'启动 Codex 追问失败：{str(exc)[:300]}'})
                 return
         public_followup, outbox_items, _ = self._session_followup_payload(session_id, messages=messages)
+        self._record_verified_human_input(request_session_id or session_id, request_id, intent_text, provenance)
         self.send_json(202, {
+            'input_provenance': _public_provenance(provenance),
             'ok': True,
             'client_request_id': request_id,
             'queued': not launch_now,

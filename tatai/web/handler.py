@@ -34,7 +34,7 @@ from tatai.web.handlers.shares import ShareHandlers, _share_guest_event_signatur
 from tatai.web.handlers.teams import TeamHandlers
 from tatai.web.handlers.todo_sink import TodoSinkHandlers
 from tatai.web.handlers.trae import TraeHandlers
-from tatai.web.routes import GET_ROUTES, PEER_PROXY_RE, POST_ROUTES, PUT_ROUTES, route
+from tatai.web.routes import HUMAN_INPUTS_PATH_RE, GET_ROUTES, PEER_PROXY_RE, POST_ROUTES, PUT_ROUTES, route
 
 
 EVENT_PING = 15
@@ -373,7 +373,9 @@ class BaseHandler(BaseHTTPRequestHandler):
         peer_proxy = PEER_PROXY_RE.fullmatch(path)
         panel_path = peer_proxy[2] if peer_proxy else path
         strict_api = (
-            path == '/api/schedules' or path.startswith('/api/schedules/')
+            (method == 'POST' and panel_path == '/api/approvals')
+            or bool(HUMAN_INPUTS_PATH_RE.fullmatch(panel_path))
+            or path == '/api/schedules' or path.startswith('/api/schedules/')
             or path == '/api/capability-sync' or path.startswith('/api/capability-sync/')
             or path == '/api/nodes' or path.startswith('/api/nodes/')
             or path.startswith('/api/todo-sink/')

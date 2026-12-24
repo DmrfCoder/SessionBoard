@@ -32,7 +32,7 @@ export const DECISION_ORDER = Object.freeze([
 
 export const ALLOW_DECISIONS = new Set(['allow_once', 'allow_session']);
 export const DENY_DECISIONS = new Set(['deny', 'deny_with_message', 'deny_and_stop']);
-export const TERMINAL_STATES = new Set(['approved', 'denied', 'expired', 'superseded', 'cancelled']);
+export const TERMINAL_STATES = new Set(['approved', 'denied', 'decided', 'expired', 'superseded', 'cancelled']);
 
 export const TURBO_CONFIRM_STORAGE_KEY = 'tatai-turbo-risk-confirmed';
 export const COMMAND_FOLD_LINES = 8;
@@ -43,12 +43,21 @@ export function isTerminalState(state) {
 }
 
 // Preserve only valid decisions actually offered in ticket.actions (never invent hidden buttons).
-export function filterAllowedActions(actions) {
+export function isExternalTicket(ticket) {
+  return ticket?.channel === 'external' || (Array.isArray(ticket?.options) && ticket.options.some(option => option && typeof option === 'object'));
+}
+
+export function externalOptionMeta(ticket, actionId) {
+  const option = Array.isArray(ticket?.options) ? ticket.options.find(option => option && typeof option === 'object' && option.id === actionId) : null;
+  return {id: actionId, label: typeof option?.label === 'string' && option.label.trim() ? option.label : actionId, style: option?.style || ''};
+}
+
+export function filterAllowedActions(actions, ticket = null) {
   if (!Array.isArray(actions)) return [];
   const seen = new Set();
   const out = [];
   for (const action of actions) {
-    if (DECISION_ORDER.includes(action) && !seen.has(action)) {
+    if ((isExternalTicket(ticket) ? typeof action === 'string' && action.trim().length > 0 : DECISION_ORDER.includes(action)) && !seen.has(action)) {
       seen.add(action);
       out.push(action);
     }
@@ -58,7 +67,7 @@ export function filterAllowedActions(actions) {
 
 // True when a pending ticket only offers deny-type decisions (typically constrained by remote_cap).
 export function isRemoteCappedPending(ticket) {
-  if (!ticket || ticket.state !== 'pending') return false;
+  if (!ticket || isExternalTicket(ticket) || ticket.state !== 'pending') return false;
   const actions = filterAllowedActions(ticket.actions);
   if (!actions.length) return false;
   const hasAllow = actions.some((action) => ALLOW_DECISIONS.has(action));
@@ -184,6 +193,7 @@ export function viaLabel(decidedBy, t) {
 
 export function outcomeKeyForTicket(ticket) {
   if (!ticket) return 'cancelled';
+  if (ticket.state === 'decided') return 'decided';
   if (ticket.state === 'approved') {
     return ticket.decision === 'allow_session' ? 'approved_session' : 'approved_once';
   }

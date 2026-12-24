@@ -125,6 +125,8 @@ def _rebuild_spec_from_outbox(board, sid, row):
         'stage': None,
         'image_paths': image_paths,
         'created_at': float(row.get('createdAt') or time.time()),
+        'provenance_verified': False, 'input_kind': 'external_api',
+        'intent_source': 'recovered_outbox', 'input_origin': 'recovered_outbox',
     }
     if row.get('workflow_read_only'):
         spec['workflow_read_only'] = True

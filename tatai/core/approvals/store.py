@@ -68,7 +68,7 @@ class DecideResult:
 
 
 def _final_code(state):
-    if state in (model.APPROVED, model.DENIED):
+    if state in (model.APPROVED, model.DENIED, model.DECIDED):
         return ALREADY_DECIDED
     if state == model.EXPIRED:
         return EXPIRED_CODE
@@ -141,9 +141,9 @@ class ApprovalStore:
         return {'type': kind, 'seq': self._seq, 'ticket': ticket.to_dict()}
 
     # -- open -----------------------------------------------------------
-    def open(self, *, session_id, endpoint, channel, kind, options, on_decide=None, turn_id=None, tool='',
-             title='', summary='', detail=None, risk=None, host_ref=None, remember=None, resumable=False,
-             ttl=None):
+    def open(self, *, session_id, endpoint, channel, kind, options=None, on_decide=None, turn_id=None, tool='',
+             title='', summary='', detail=None, risk=None, host_ref=None, remember=None, resumable=None,
+             ttl=None, metadata=None):
         """Open a ticket and register the runner's answer callback. Returns the ticket snapshot.
 
         `on_decide(resolution)` is called exactly once if the ticket is approved,
@@ -152,7 +152,10 @@ class ApprovalStore:
         """
         if not session_id:
             raise ValueError('session_id')
-        options = model.clean_options(options)
+        external = channel == model.CHANNEL_EXTERNAL
+        options = model.clean_external_options(options) if external else model.clean_options(options)
+        if resumable is None:
+            resumable = external
         if not options:
             raise ValueError('a ticket needs at least one decision')
         now = self.clock()
@@ -160,7 +163,7 @@ class ApprovalStore:
         ticket = model.Ticket(
             session_id=session_id, turn_id=turn_id, endpoint=endpoint, channel=channel, kind=kind, tool=tool,
             title=title, summary=summary, detail=detail, risk=risk, options=options, host_ref=host_ref,
-            remember=remember, resumable=resumable, created_at=now, expires_at=now + ttl,
+            remember=remember, resumable=resumable, created_at=now, expires_at=now + ttl, metadata=metadata,
         )
         with self._lock:
             self._tickets[ticket.id] = ticket
@@ -216,13 +219,14 @@ class ApprovalStore:
             return self._allowed(ticket, decided_by)
 
     def _allowed(self, ticket, decided_by):
+        offered = model.option_ids(ticket.options) if ticket.is_external else list(ticket.options)
         if self.policy is None:
-            return list(ticket.options)
+            return offered
         try:
             allowed = self.policy(ticket.to_dict(), decided_by or {})
         except Exception:
-            allowed = [d for d in ticket.options if d in model.DENY_DECISIONS]
-        return [d for d in ticket.options if d in set(allowed or ())]
+            allowed = [] if ticket.is_external else [d for d in offered if d in model.DENY_DECISIONS]
+        return [d for d in offered if d in set(allowed or ())]
 
     def wait(self, ticket_id, timeout=None):
         """Block until the ticket leaves `pending` (or `timeout`); returns its snapshot."""
@@ -242,7 +246,7 @@ class ApprovalStore:
         """Whether `request` (ticket-shaped dict: session_id, endpoint, kind, tool, detail) may be
         approved without a ticket. Returns {'cause': 'session_rule', 'rule': ...},
         {'cause': 'auto_edit'} or None (open a ticket)."""
-        if not isinstance(request, dict) or not request.get('session_id'):
+        if not isinstance(request, dict) or not request.get('session_id') or request.get('channel') == model.CHANNEL_EXTERNAL:
             return None
         rule = self.rules.match(request['session_id'], request)
         if rule is not None:
@@ -265,22 +269,26 @@ class ApprovalStore:
                 return DecideResult(False, _final_code(ticket.state), ticket.to_dict())
             if ticket.expires_at is not None and now >= ticket.expires_at:
                 expired = self._expire_locked(ticket, now)
-            elif decision not in model.DECISIONS:
+            elif not ticket.is_external and decision not in model.DECISIONS:
                 return DecideResult(False, INVALID, ticket.to_dict())
-            elif decision not in ticket.options:
+            elif decision not in (model.option_ids(ticket.options) if ticket.is_external else ticket.options):
                 return DecideResult(False, NOT_OFFERED, ticket.to_dict())
             elif decision not in self._allowed(ticket, decided_by):
                 return DecideResult(False, FORBIDDEN, ticket.to_dict())
             else:
                 text = model.clean_text(message, model.LIMITS['message']).strip() if message else ''
-                if decision == model.DENY_WITH_MESSAGE and not text:
+                cleaned_by = model.clean_decided_by(decided_by, now)
+                if ticket.is_external and not (cleaned_by.get('principal') or cleaned_by.get('device_id')):
+                    return DecideResult(False, FORBIDDEN, ticket.to_dict())
+                if not ticket.is_external and decision == model.DENY_WITH_MESSAGE and not text:
                     return DecideResult(False, MESSAGE_REQUIRED, ticket.to_dict())
-                ticket.state = model.APPROVED if decision in model.ALLOW_DECISIONS else model.DENIED
+                ticket.state = model.DECIDED if ticket.is_external else (
+                    model.APPROVED if decision in model.ALLOW_DECISIONS else model.DENIED)
                 ticket.decision = decision
-                ticket.message = text if decision == model.DENY_WITH_MESSAGE else ''
-                ticket.decided_by = model.clean_decided_by(decided_by, now)
+                ticket.message = text if not ticket.is_external and decision == model.DENY_WITH_MESSAGE else ''
+                ticket.decided_by = cleaned_by
                 ticket.updated_at = now
-                if decision == model.ALLOW_SESSION and ticket.remember:
+                if not ticket.is_external and decision == model.ALLOW_SESSION and ticket.remember:
                     self.rules.add(ticket.session_id, ticket.remember, endpoint=ticket.endpoint)
                 callback = self._callbacks.pop(ticket.id, None)
                 resolution = Resolution(
@@ -307,7 +315,10 @@ class ApprovalStore:
 
     def _deliver(self, ticket_id, callback, resolution):
         if callback is None:
-            status, ok = 'none', False
+            with self._lock:
+                ticket = self._tickets.get(ticket_id)
+                external = ticket is not None and ticket.is_external
+            status, ok = ('recorded', True) if external else ('none', False)
         else:
             try:
                 callback(resolution)
@@ -326,9 +337,13 @@ class ApprovalStore:
         ticket.state_reason = model.REASON_EXPIRED
         decision = model.DENY if model.DENY in ticket.options else (
             model.DENY_AND_STOP if model.DENY_AND_STOP in ticket.options else model.DENY)
+        if ticket.is_external:
+            decision = None
         ticket.decision = decision
         ticket.message = model.REASON_EXPIRED
         ticket.decided_by = {'via': model.VIA_SYSTEM, 'device_id': None, 'at': now}
+        if ticket.is_external:
+            ticket.decided_by['principal'] = 'system'
         ticket.updated_at = now
         callback = self._callbacks.pop(ticket.id, None)
         self._changed.notify_all()
@@ -405,7 +420,7 @@ class ApprovalStore:
             raise ValueError('state')
         with self._lock:
             ids = [t.id for t in self._tickets.values()
-                   if t.pending and t.session_id == session_id and (turn_id is None or t.turn_id == turn_id)]
+                   if t.pending and not t.is_external and t.session_id == session_id and (turn_id is None or t.turn_id == turn_id)]
         return self._close(ids, state, reason)
 
     # -- restart recovery -----------------------------------------------
@@ -475,7 +490,7 @@ class ApprovalStore:
                 session_id=record['session_id'], turn_id=record.get('turn_id'), endpoint=record.get('endpoint'),
                 channel=record.get('channel'), kind=record.get('kind'), tool=record.get('tool'),
                 title=record.get('title'), summary=record.get('summary'), risk=record.get('risk'),
-                options=record.get('options') or (), resumable=record.get('resumable'),
+                options=record.get('options'), resumable=record.get('resumable'), metadata=record.get('metadata'),
                 created_at=float(record.get('created_at') or 0), ticket_id=model.clean_line(record['id'], 128),
                 expires_at=record.get('expires_at'),
             )
@@ -483,7 +498,7 @@ class ApprovalStore:
             return None
         ticket.state = record.get('state') if record.get('state') in model.STATES else model.CANCELLED
         ticket.state_reason = model.clean_line(record.get('state_reason'), model.LIMITS['reason'])
-        ticket.decision = record.get('decision') if record.get('decision') in model.DECISIONS else None
+        ticket.decision = record.get('decision') if ticket.is_external or record.get('decision') in model.DECISIONS else None
         ticket.message = model.clean_text(record.get('message'), model.LIMITS['message'])
         ticket.decided_by = record.get('decided_by') if isinstance(record.get('decided_by'), dict) else None
         ticket.updated_at = float(record.get('updated_at') or ticket.created_at)

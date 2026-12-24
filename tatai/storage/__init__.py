@@ -48,6 +48,9 @@ from tatai.storage.schema import (
 )
 from tatai.storage.stores import (
     VIEWED_MARKER_KV_PREFIX,
+    TRUSTED_HUMAN_SOURCES,
+    record_human_input_event,
+    list_human_input_events,
     confirmation_transaction,
     delete_kv,
     get_all_session_prefs,
@@ -78,6 +81,9 @@ from tatai.storage.stores import (
 )
 
 __all__ = [
+    'TRUSTED_HUMAN_SOURCES',
+    'record_human_input_event',
+    'list_human_input_events',
     'BACKUP_DIRNAME',
     'BUSY_TIMEOUT_MS',
     'DATA_TABLES',

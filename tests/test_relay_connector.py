@@ -868,6 +868,15 @@ class WhitelistTest(unittest.TestCase):
                 for mode, table in guest_routes.items():
                     self.assertIsNone(routes.find_route(method, target, table), mode)
 
+    def test_external_approvals_and_human_events_whitelist(self):
+        self.assertEqual(decide('POST', '/api/approvals', 'application/json', 100), 200)
+        self.assertEqual(decide('GET', S + '/human-inputs?after_event_id=hin_000000000001&limit=20'), 200)
+        self.assertEqual(decide('GET', '/api/approvals?state=decided'), 200)
+        for mode in ('view', 'chat'):
+            table = routes.share_routes_for(SID, mode)
+            for method, target in [('POST', '/api/approvals'), ('GET', S + '/human-inputs')]:
+                self.assertIsNone(routes.find_route(method, target, table))
+
     def test_row_get_summary(self):
         self.assertOnly('GET', '/api/summary')
         self.assertNoQuery('GET', '/api/summary')
@@ -2329,3 +2338,17 @@ class RealRelayTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ExternalBusinessWhitelistWithoutCryptoTest(unittest.TestCase):
+    def test_external_routes_and_share_isolation(self):
+        from tatai.remote import routes as route_table
+        cases = [('POST', '/api/approvals', [('content-type', 'application/json')], 100),
+                 ('GET', '/api/sessions/' + SID + '/human-inputs?after_event_id=hin_000000000001&limit=20', [], 0),
+                 ('GET', '/api/approvals?state=decided', [], 0)]
+        for method, target, headers, length in cases:
+            self.assertTrue(route_table.check_request(method, target, headers, length, {}).allowed)
+        for mode in ('view', 'chat'):
+            for method, target, headers, length in cases:
+                self.assertFalse(route_table.check_request(method, target, headers, length, {},
+                    route_table.share_routes_for(SID, mode)).allowed)

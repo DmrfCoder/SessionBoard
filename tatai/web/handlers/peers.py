@@ -9,6 +9,7 @@ Security boundary:
 """
 
 import json
+import re
 import socket
 from urllib.parse import urlsplit
 from urllib.parse import parse_qs
@@ -322,6 +323,29 @@ class PeerHandlers:
             if length > 0:
                 body = self.rfile.read(length)
 
+        if method == 'POST' and re.fullmatch(r'/api/sessions/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/followup', inner_path):
+            try:
+                payload = json.loads(body or b'{}')
+                if not isinstance(payload, dict):
+                    raise ValueError('followup payload must be an object')
+                caller = self.current_principal()
+                origin = payload.get('input_origin') if 'input_origin' in payload else payload.get('source')
+                if caller.authenticated and caller.kind == 'browser':
+                    if 'input_origin' not in payload and 'source' not in payload:
+                        payload['input_origin'] = 'board'
+                    elif 'input_origin' not in payload:
+                        payload['input_origin'] = origin
+                else:
+                    for field in ('source', 'input_kind', 'provenance_verified'):
+                        payload.pop(field, None)
+                    if not isinstance(origin, str) or not origin.strip() or origin.strip().lower() in {'board', 'board_desktop', 'desktop_native', 'human'}:
+                        origin = 'bridge_api'
+                    payload['input_origin'] = origin
+                body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
+            except (ValueError, TypeError, UnicodeError):
+                self.send_json(400, {'error': 'invalid followup payload'})
+                return
+
         fwd_headers = []
         for hname in (*REQUEST_HEADERS, 'if-none-match'):
             val = self.headers.get(hname)
@@ -423,7 +447,8 @@ class PeerHandlers:
             return
         try:
             payload = self.read_browser_json(MAX_PROMPT_BODY)
-            status, data = cross_nodes.proxy_node_followup(self.server, node_alias, session_id, payload)
+            status, data = cross_nodes.proxy_node_followup(self.server, node_alias, session_id, payload,
+                caller_is_human_browser=(self.current_principal().authenticated and self.current_principal().kind == 'browser'))
         except PermissionError:
             self.send_json(403, {'ok': False, 'error': 'origin'})
             return
@@ -434,3 +459,48 @@ class PeerHandlers:
             self.send_json(exc.status, exc.to_payload())
             return
         self.send_json(status, data)
+
+
+    def _handle_node_business(self, node_alias, proxy, local, *, write=False):
+        if not self._require_local_peer_admin():
+            return
+        if write and not self.valid_write_origin():
+            self.send_json(403, {'error': 'origin'})
+            return
+        try:
+            kind, _ = cross_nodes.resolve_node_target(self.server, node_alias)
+            if kind == 'local':
+                return local()
+            payload = self.read_browser_json(MAX_PROMPT_BODY) if write else None
+            status, data = proxy(payload)
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {'error': str(exc)[:200]})
+            return
+        except cross_nodes.NodeOfflineError as exc:
+            self.send_json(exc.status, exc.to_payload())
+            return
+        self.send_json(status, data)
+
+    def handle_node_approval_create(self, node_alias):
+        return self._handle_node_business(node_alias,
+            lambda payload: cross_nodes.proxy_node_approval_create(self.server, node_alias, payload),
+            self.handle_post_approval_create, write=True)
+
+    def handle_node_approval_detail(self, node_alias, ticket_id):
+        return self._handle_node_business(node_alias,
+            lambda _: cross_nodes.proxy_node_approval_detail(self.server, node_alias, ticket_id),
+            lambda: self.handle_get_approval_detail(ticket_id))
+
+    def handle_node_approval_decide(self, node_alias, ticket_id):
+        return self._handle_node_business(node_alias,
+            lambda payload: cross_nodes.proxy_node_approval_decide(self.server, node_alias, ticket_id, payload),
+            lambda: self.handle_post_approval_decide(ticket_id), write=True)
+
+    def handle_node_human_inputs(self, node_alias, session_id):
+        return self._handle_node_business(node_alias,
+            lambda _: cross_nodes.proxy_node_human_inputs(self.server, node_alias, session_id,
+                query_params=parse_qs(urlsplit(self.path).query, keep_blank_values=True)),
+            lambda: self.handle_get_human_inputs(session_id))
