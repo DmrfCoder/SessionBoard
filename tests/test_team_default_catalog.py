@@ -144,7 +144,8 @@ class TeamDefaultCatalogTests(unittest.TestCase):
         with closing(sqlite3.connect(self.data_dir / 'teams.sqlite3')) as conn:
             markers = dict(conn.execute("SELECT key, value FROM team_meta WHERE key LIKE 'seed_%'"))
         self.assertEqual(markers, dict.fromkeys(
-            {'seed_v1', teams._COMPANY_PRESET_MARKER, teams._TRIO_PRESET_MARKER}, '1'))
+            {'seed_v1', teams._COMPANY_PRESET_MARKER, teams._TRIO_PRESET_MARKER,
+             teams._CLAUDE_V2_PRESET_MARKER}, '1'))
 
     def test_shipped_catalog_is_sanitized(self):
         body = CATALOG_PATH.read_text(encoding='utf-8')

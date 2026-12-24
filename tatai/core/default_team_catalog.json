@@ -337,7 +337,7 @@
     {
       "id": "tiered-dev-claude",
       "name": "私人claude 职级梯队",
-      "description": "@2-2 一线首接，直接答疑或处理小修，复杂任务升级 @3-1，保留桌面和真机专用通道。",
+      "description": "@2-2（Fable medium）一线首接，常规研发对齐研发职级梯队节奏，复杂任务升级 @3-1（Fable high）；编码与真机仍走 GPT；终审用 Gemini Neon 独立把关。@3-1-gemini 为默认关闭的 Gemini 备援架构师。产品/工程 UI 改版或用户点名时按需派 @designer（Fable high）出规范、@ui-reviewer（Opus high）审截图。只读调研单统一走 Gemini Neon medium。",
       "mode": "dynamic",
       "coordinator_role": "3-1",
       "entry_role": "2-2",
@@ -349,17 +349,17 @@
       "auto_resume_on_restart": true,
       "final_gate": {
         "enabled": true,
-        "host": "auto",
+        "host": "antigravity",
         "harness": "cli",
         "model": "",
-        "effort": "low",
-        "max_rejections": 1
+        "effort": "medium",
+        "max_rejections": 2
       },
       "research_route": {
-        "mode": "role",
-        "host": "claude",
-        "harness": "cli",
-        "model": "",
+        "mode": "custom",
+        "host": "antigravity",
+        "harness": "auto",
+        "model": "gemini-4-neon-medium",
         "effort": "medium"
       },
       "roles": [
@@ -370,8 +370,8 @@
           "color": "#1e3a8a",
           "host": "claude",
           "harness": "cli",
-          "model": "opus",
-          "effort": "max",
+          "model": "fable",
+          "effort": "high",
           "level": "3-1",
           "permission_mode": "write",
           "archive_mode": "auto",
@@ -381,7 +381,7 @@
           "pause_after": false,
           "enabled": true,
           "optional": false,
-          "prompt": "亲自制定大改方案，统筹接口契约、跨端协作与最终验收，直到交付。"
+          "prompt": "负责复杂任务与升级任务的全局架构、接口契约、跨端统筹与最终验收，直到交付。产品工程内涉及新页面、新组件或视觉改版时，按需在编码前派 @designer 产出 .ui-audit/design-spec.md，再在编码工单中要求 @2-1/@1-2 按规范实现；有显著可见界面改动时，在 @operator（网页/桌面）或 @qa（Android）完成终态截图后，派 @ui-reviewer 做审美与交互审查，与代码审查同一验证波并发，REVISE 合并进返修单。核对原始验收证据后申请终验。"
         },
         {
           "id": "2-2",
@@ -390,8 +390,8 @@
           "color": "#7c3aed",
           "host": "claude",
           "harness": "cli",
-          "model": "opus",
-          "effort": "high",
+          "model": "fable",
+          "effort": "medium",
           "level": "2-2",
           "permission_mode": "write",
           "archive_mode": "auto",
@@ -401,7 +401,7 @@
           "pause_after": false,
           "enabled": true,
           "optional": false,
-          "prompt": "负责一线答疑、查证和局部小修。受委派时限于局部只读调研（mode=\"research\"）或独立审查（mode=\"review\"）。执行独立审查时只读 git diff 与 scope 改动文件及直接关联测试，PASS 用 3–5 行收口，REVISE 只列阻塞缺陷与最小改点。"
+          "prompt": "负责一线首接与任务分流。受委派时按工单权限执行只读规划（mode=\"plan\"）或独立审查（mode=\"review\"）。执行独立审查时只读 git diff 与 scope 改动文件及直接关联测试，PASS 用 3–5 行收口，REVISE 只列阻塞缺陷与最小改点。你直接修改的代码若涉及鉴权、权限、支付、密钥、状态机、数据迁移或部署脚本，即使只有 1–2 个文件也不得自行收口，须派 @2-1 以 mode=\"review\" 独立审查，PASS 后才收口。日常代码任务与单文件小工具按一线首接协议正常直推；仅在产品工程内涉及新页面、新组件、视觉改版或用户明确点名设计/视觉审查时，按需先派 @designer 产出 .ui-audit/design-spec.md，再派 @2-1 实现，改完后派 @operator（网页/桌面/iOS 模拟器）或 @qa（Android）截终态图并派 @ui-reviewer 审查 PASS 后收口。"
         },
         {
           "id": "2-1",
@@ -411,7 +411,7 @@
           "host": "codex",
           "harness": "cli",
           "model": "gpt-6.2-sol",
-          "effort": "medium",
+          "effort": "high",
           "level": "2-1",
           "permission_mode": "write",
           "archive_mode": "auto",
@@ -421,7 +421,7 @@
           "pause_after": false,
           "enabled": true,
           "optional": false,
-          "prompt": "负责主力业务编码、核心模块和复杂重构，补齐必要单测并提供变更文件和自检结果。部署回测工单负责复杂部署与深层日志排障，回传原始证据。远程 SSH、查库或读日志须合并为 1–2 次批量脚本一次拉齐，严禁逐条发零散命令或用终端做时间换算。"
+          "prompt": "负责主力业务编码、核心模块和复杂重构，补齐必要单测并提供变更文件和自检结果。部署回测工单负责复杂部署与深层日志排障，回传原始证据。"
         },
         {
           "id": "1-2",
@@ -441,7 +441,7 @@
           "pause_after": false,
           "enabled": true,
           "optional": false,
-          "prompt": "按明确文件边界完成 1–2 文件小修，或执行既定部署与回测脚本。收到只读调研工单时扫描代码和配置，回传精简现状与关键路径。远程 SSH、查库或读日志须合并为 1–2 次批量脚本一次拉齐，严禁逐条发零散命令或用终端做时间换算。"
+          "prompt": "按明确文件边界完成 1–2 文件小修，或执行既定部署与回测脚本。收到只读调研工单时扫描代码和配置，回传精简现状与关键路径。"
         },
         {
           "id": "operator",
@@ -482,6 +482,66 @@
           "enabled": true,
           "optional": true,
           "prompt": "负责 Android 本地手机与云真机功能测试、装包交互和终态 UI 截图，截图保存到工作区 .ui-audit/。严禁修改业务源码，常规脚本回测交给 @1-2，复杂部署与深层排障交给 @2-1。用完云真机必须核验归还。"
+        },
+        {
+          "id": "3-1-gemini",
+          "mention": "3-1-gemini",
+          "name": "高级架构师（Gemini 备援）",
+          "color": "#475569",
+          "host": "antigravity",
+          "harness": "auto",
+          "model": "gemini-4-neon-xhigh",
+          "effort": "xhigh",
+          "level": "3-1",
+          "permission_mode": "write",
+          "archive_mode": "auto",
+          "session_policy": "auto",
+          "can_delegate": true,
+          "review_gate": false,
+          "pause_after": false,
+          "enabled": false,
+          "optional": true,
+          "prompt": "@3-1 的 Gemini 备援：用户直接点名时，以与 @3-1 相同的职责接管。负责复杂任务与升级任务的全局架构、接口契约、跨端统筹与最终验收，直到交付。产品工程内涉及新页面、新组件或视觉改版时，按需在编码前派 @designer 产出 .ui-audit/design-spec.md，再在编码工单中要求 @2-1/@1-2 按规范实现；有显著可见界面改动时，在 @operator（网页/桌面）或 @qa（Android）完成终态截图后，派 @ui-reviewer 做审美与交互审查，与代码审查同一验证波并发，REVISE 合并进返修单。核对原始验收证据后申请终验。"
+        },
+        {
+          "id": "designer",
+          "mention": "designer",
+          "name": "UI 设计师",
+          "color": "#db2777",
+          "host": "claude",
+          "harness": "cli",
+          "model": "fable",
+          "effort": "high",
+          "level": "1-2",
+          "permission_mode": "write",
+          "archive_mode": "read_only",
+          "session_policy": "auto",
+          "can_delegate": false,
+          "review_gate": false,
+          "pause_after": false,
+          "enabled": true,
+          "optional": false,
+          "prompt": "你负责 App 与网页的视觉方向和界面设计，在编码前出场。先通读相关页面现有代码与设计约定，再产出可直接指导编码的设计规范：布局与信息层级、色板、字号与字重、间距栅格、圆角阴影、组件状态（默认/悬停/按下/禁用/加载/空/错误）、动效与响应式断点，写入工作区 .ui-audit/design-spec.md；需要的图标或配图素材落盘到 .ui-audit/assets/ 并注明路径与尺寸。审美要克制、统一、有辨识度，避免模板化默认样式。可调用 frontend-design、ui-ux-pro-max、jofun-app 技能。严禁修改业务源码，实现交给编码角色；回报规范文件路径与关键设计决策。"
+        },
+        {
+          "id": "ui-reviewer",
+          "mention": "ui-reviewer",
+          "name": "视觉审查官",
+          "color": "#9333ea",
+          "host": "claude",
+          "harness": "cli",
+          "model": "opus",
+          "effort": "high",
+          "level": "1-2",
+          "permission_mode": "read_only",
+          "archive_mode": "read_only",
+          "session_policy": "auto",
+          "can_delegate": false,
+          "review_gate": true,
+          "pause_after": false,
+          "enabled": true,
+          "optional": false,
+          "prompt": "你负责对界面改动做审美与交互审查，只读不改码。逐张查看工作区 .ui-audit/ 下的终态截图，对照 .ui-audit/design-spec.md（若有）与 git diff 中的样式改动，检查：视觉层级与留白、对齐与间距一致性、色彩与对比度、字体排版、组件状态是否齐全、多屏与多端一致性、文案截断溢出、交互反馈与可用性、是否有模板化的 AI 味。可调用 jofun-app、ui-ux-pro-max 技能作为审查标准。截图缺失或覆盖不全时判 REVISE 并列出需补拍的页面与状态。PASS 用 3–5 行收口；REVISE 只列阻塞问题，每条写明截图路径、问题位置、现状与最小改法。"
         }
       ]
     },

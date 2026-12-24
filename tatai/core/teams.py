@@ -1567,7 +1567,199 @@ _REQUIRED_SEED_MARKERS = frozenset({
 _SEED_CATALOG_MARKERS = _REQUIRED_SEED_MARKERS | {'seed_daily_dev_v1'}
 _COMPANY_PRESET_MARKER = 'seed_tiered_dev_company_v1'
 _TRIO_PRESET_MARKER = 'seed_tiered_dev_trio_v1'
-_CURRENT_SEED_MARKERS = _REQUIRED_SEED_MARKERS | {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER}
+_CLAUDE_V2_PRESET_MARKER = 'seed_tiered_dev_claude_v2'
+_CURRENT_SEED_MARKERS = _REQUIRED_SEED_MARKERS | {
+    _COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER,
+}
+
+
+# Frozen v1 factory specification: never derive upgrade eligibility from a newer catalog.
+_TIERED_DEV_CLAUDE_V1_SPEC_JSON = r'''
+{
+  "id": "tiered-dev-claude",
+  "name": "私人claude 职级梯队",
+  "description": "@2-2 一线首接，直接答疑或处理小修，复杂任务升级 @3-1，保留桌面和真机专用通道。",
+  "mode": "dynamic",
+  "coordinator_role": "3-1",
+  "entry_role": "2-2",
+  "max_hops": 20,
+  "max_revisions": 2,
+  "max_role_cycles": 3,
+  "stage_budget_minutes": 90,
+  "stage_budget_uncached_tokens": 10000000,
+  "auto_resume_on_restart": true,
+  "final_gate": {
+    "enabled": true,
+    "host": "auto",
+    "harness": "cli",
+    "model": "",
+    "effort": "low",
+    "max_rejections": 1
+  },
+  "research_route": {
+    "mode": "role",
+    "host": "claude",
+    "harness": "cli",
+    "model": "",
+    "effort": "medium"
+  },
+  "roles": [
+    {
+      "id": "3-1",
+      "mention": "3-1",
+      "name": "高级架构师",
+      "color": "#1e3a8a",
+      "host": "claude",
+      "harness": "cli",
+      "model": "opus",
+      "effort": "max",
+      "level": "3-1",
+      "permission_mode": "write",
+      "archive_mode": "auto",
+      "session_policy": "auto",
+      "can_delegate": true,
+      "review_gate": false,
+      "pause_after": false,
+      "enabled": true,
+      "optional": false,
+      "prompt": "亲自制定大改方案，统筹接口契约、跨端协作与最终验收，直到交付。"
+    },
+    {
+      "id": "2-2",
+      "mention": "2-2",
+      "name": "方向技术骨干",
+      "color": "#7c3aed",
+      "host": "claude",
+      "harness": "cli",
+      "model": "opus",
+      "effort": "high",
+      "level": "2-2",
+      "permission_mode": "write",
+      "archive_mode": "auto",
+      "session_policy": "auto",
+      "can_delegate": true,
+      "review_gate": false,
+      "pause_after": false,
+      "enabled": true,
+      "optional": false,
+      "prompt": "负责一线答疑、查证和局部小修。受委派时限于局部只读调研（mode=\"research\"）或独立审查（mode=\"review\"）。执行独立审查时只读 git diff 与 scope 改动文件及直接关联测试，PASS 用 3–5 行收口，REVISE 只列阻塞缺陷与最小改点。"
+    },
+    {
+      "id": "2-1",
+      "mention": "2-1",
+      "name": "独立研发",
+      "color": "#0f766e",
+      "host": "codex",
+      "harness": "cli",
+      "model": "gpt-6.2-sol",
+      "effort": "medium",
+      "level": "2-1",
+      "permission_mode": "write",
+      "archive_mode": "auto",
+      "session_policy": "auto",
+      "can_delegate": false,
+      "review_gate": false,
+      "pause_after": false,
+      "enabled": true,
+      "optional": false,
+      "prompt": "负责主力业务编码、核心模块和复杂重构，补齐必要单测并提供变更文件和自检结果。部署回测工单负责复杂部署与深层日志排障，回传原始证据。远程 SSH、查库或读日志须合并为 1–2 次批量脚本一次拉齐，严禁逐条发零散命令或用终端做时间换算。"
+    },
+    {
+      "id": "1-2",
+      "mention": "1-2",
+      "name": "校招执行研发",
+      "color": "#0284c7",
+      "host": "codex",
+      "harness": "cli",
+      "model": "gpt-6.2-sol",
+      "effort": "medium",
+      "level": "1-2",
+      "permission_mode": "write",
+      "archive_mode": "auto",
+      "session_policy": "auto",
+      "can_delegate": false,
+      "review_gate": false,
+      "pause_after": false,
+      "enabled": true,
+      "optional": false,
+      "prompt": "按明确文件边界完成 1–2 文件小修，或执行既定部署与回测脚本。收到只读调研工单时扫描代码和配置，回传精简现状与关键路径。远程 SSH、查库或读日志须合并为 1–2 次批量脚本一次拉齐，严禁逐条发零散命令或用终端做时间换算。"
+    },
+    {
+      "id": "operator",
+      "mention": "operator",
+      "name": "电脑操作员",
+      "color": "#059669",
+      "host": "codex",
+      "harness": "app",
+      "model": "gpt-6.1-terra",
+      "effort": "medium",
+      "level": "1-2",
+      "permission_mode": "standard",
+      "archive_mode": "auto",
+      "session_policy": "auto",
+      "can_delegate": false,
+      "review_gate": false,
+      "pause_after": false,
+      "enabled": true,
+      "optional": false,
+      "prompt": "负责 macOS 桌面应用与 Web 浏览器操作、点击、填表和终态截图，截图保存到工作区 .ui-audit/。Web 页面优先用内置浏览器，严禁干扰用户系统浏览器；若内置浏览器不可用，降级用独立临时目录无头浏览器完成核验并保存截图。回报操作步骤、实际现象和截图路径。严禁修改业务源码，手机真机和服务端日志排障由对应角色处理。"
+    },
+    {
+      "id": "qa",
+      "mention": "qa",
+      "name": "App 测试员",
+      "color": "#16a34a",
+      "host": "codex",
+      "harness": "cli",
+      "model": "gpt-6.2-sol",
+      "effort": "medium",
+      "level": "1-2",
+      "permission_mode": "standard",
+      "archive_mode": "read_only",
+      "session_policy": "auto",
+      "can_delegate": false,
+      "review_gate": false,
+      "pause_after": false,
+      "enabled": true,
+      "optional": true,
+      "prompt": "负责 Android 本地手机与云真机功能测试、装包交互和终态 UI 截图，截图保存到工作区 .ui-audit/。严禁修改业务源码，常规脚本回测交给 @1-2，复杂部署与深层排障交给 @2-1。用完云真机必须核验归还。"
+    }
+  ]
+}
+'''
+
+
+def _tiered_dev_claude_v1_preset():
+    return validate_team_config(json.loads(_TIERED_DEV_CLAUDE_V1_SPEC_JSON))
+
+
+def _seed_tiered_dev_claude_v2(conn, now, catalog=None):
+    """Upgrade only an exact v1 factory row, then remove only its exact v2 duplicate."""
+    catalog = load_default_team_catalog() if catalog is None else catalog
+    v2 = next(p for p in catalog['presets'] if p['id'] == 'tiered-dev-claude')
+    row = conn.execute("SELECT spec_json FROM team_presets WHERE preset_id='tiered-dev-claude'").fetchone()
+    current = None
+    if row is not None:
+        try:
+            current = validate_team_config(json.loads(row['spec_json']))
+        except (ValueError, TypeError, AttributeError):
+            pass
+    if current == _tiered_dev_claude_v1_preset():
+        conn.execute("UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id='tiered-dev-claude'",
+                     (json.dumps(v2, ensure_ascii=False), now))
+        current = v2
+    if current == v2:
+        duplicate = conn.execute("SELECT spec_json FROM team_presets WHERE preset_id='tiered-dev-2'").fetchone()
+        if duplicate is not None:
+            try:
+                spec = json.loads(duplicate['spec_json'])
+                if isinstance(spec, dict) and spec.get('name') == '职级研发梯队-claude版':
+                    spec.update(id=v2['id'], name=v2['name'])
+                    if validate_team_config(spec) == v2:
+                        conn.execute("DELETE FROM team_presets WHERE preset_id='tiered-dev-2'")
+            except (ValueError, TypeError, AttributeError):
+                pass
+    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES(?, '1')", (_CLAUDE_V2_PRESET_MARKER,))
 
 
 def _applied_seed_markers(conn):
@@ -1634,7 +1826,7 @@ def _write_seed_catalog(conn, now):
     )
     conn.executemany(
         "INSERT OR REPLACE INTO team_meta(key, value) VALUES(?, '1')",
-        [(version,) for version in sorted(_SEED_CATALOG_MARKERS | {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER})],
+        [(version,) for version in sorted(_SEED_CATALOG_MARKERS | {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER})],
     )
 
 
@@ -1649,7 +1841,7 @@ def ensure_seeded(data_dir=None):
             conn.execute('BEGIN IMMEDIATE')
             with conn:
                 applied = _applied_seed_markers(conn)
-                if not {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER} <= initial_markers and (
+                if not {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER} <= initial_markers and (
                     'seed_v1' in applied
                     or conn.execute('SELECT 1 FROM team_presets LIMIT 1').fetchone()
                     or conn.execute('SELECT 1 FROM team_roles LIMIT 1').fetchone()
@@ -1659,6 +1851,8 @@ def ensure_seeded(data_dir=None):
                         _seed_company_preset(conn, now)
                     if _TRIO_PRESET_MARKER not in applied:
                         _seed_tiered_trio_presets(conn, now)
+                    if _CLAUDE_V2_PRESET_MARKER not in applied:
+                        _seed_tiered_dev_claude_v2(conn, now)
                     _invalidate_cache(clear_detail_cache=False)
                     return
                 if 'seed_v1' not in applied:
