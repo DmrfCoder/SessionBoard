@@ -10303,12 +10303,6 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
   function updateAntigravityTransport(net2, mode) {
     return requestJson2(net2, "/api/antigravity-transport", { method: "POST", body: { mode } });
   }
-  function fetchTeamAidenGemini(net2, options = {}) {
-    return requestJson2(net2, "/api/teams/aiden-gemini", { ...options, method: "GET" });
-  }
-  function updateTeamAidenGemini(net2, enabled) {
-    return requestJson2(net2, "/api/teams/aiden-gemini", { method: "POST", body: { enabled: Boolean(enabled) } });
-  }
   function fetchConcurrencySettings(net2, options = {}) {
     return requestJson2(net2, "/api/concurrency/settings", { ...options, method: "GET" });
   }
@@ -18439,143 +18433,6 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     };
   }
 
-  // web/src/settings/aiden-gemini-card.js
-  var LOCAL = "本地 Antigravity（默认）";
-  var GATEWAY = "Aiden 网关（gemini-4-neon）";
-  var UPDATE_EVENT = "tatai:team-aiden-gemini-updated";
-  var SWITCH_ERROR = "切换编队 Gemini 路由失败，请稍后重试";
-  var states = /* @__PURE__ */ new WeakMap();
-  function createTeamAidenGeminiSection({ net: net2, doc: doc2, onNotify, onChange }) {
-    const key = net2.transport || net2;
-    if (!states.has(key)) {
-      states.set(key, { status: null, pending: false, settledUntil: 0, revision: 0, error: "", listeners: /* @__PURE__ */ new Set() });
-    }
-    const state = states.get(key);
-    const latestLoad = createLatestSettingsLoad();
-    const element = el(doc2, "div");
-    element.hidden = true;
-    function publish() {
-      for (const listener of state.listeners) listener();
-    }
-    async function refresh() {
-      if (state.pending || Date.now() < state.settledUntil) return;
-      const { signal, isCurrent } = latestLoad.start();
-      const revision = state.revision;
-      try {
-        const res = await fetchTeamAidenGemini(net2, { signal });
-        if (!isCurrent() || revision !== state.revision) return;
-        if (!res.ok && res.status !== 404) return;
-        const next = res.ok && typeof res.data?.enabled === "boolean" ? res.data : null;
-        const previous = state.status;
-        state.status = next;
-        if (next?.enabled !== previous?.enabled || next?.available !== previous?.available || next?.reason !== previous?.reason) {
-          publish();
-        }
-      } catch {
-      }
-    }
-    async function select(enabled) {
-      const previous = state.status;
-      if (!previous || state.pending || enabled === previous.enabled || enabled && previous.available === false) return;
-      state.revision++;
-      state.pending = true;
-      state.error = "";
-      state.status = { ...previous, enabled };
-      publish();
-      let saved = false;
-      try {
-        const res = await updateTeamAidenGemini(net2, enabled);
-        if (!res.ok || res.data?.ok === false) {
-          throw new Error(res.status === 403 ? "当前设备无权修改全局设置，请在主机端修改或授权" : errorMessage(res, SWITCH_ERROR));
-        }
-        state.status = { ...previous, enabled, ...res.data };
-        state.settledUntil = Date.now() + 5e3;
-        saved = true;
-      } catch (error) {
-        state.status = previous;
-        state.error = error.message || SWITCH_ERROR;
-      } finally {
-        state.pending = false;
-        publish();
-      }
-      if (saved) {
-        const view = doc2.defaultView || globalThis;
-        if (typeof view.CustomEvent === "function") {
-          view.dispatchEvent?.(new view.CustomEvent(UPDATE_EVENT, { detail: state.status }));
-        }
-        onNotify?.(`编队 Gemini 路由已切换为 ${enabled ? GATEWAY : LOCAL}`, "ok");
-      } else {
-        onNotify?.(state.error, "error");
-      }
-    }
-    function renderCard() {
-      if (!state.status) return null;
-      const { enabled, available, reason } = state.status;
-      const unavailable = available === false;
-      const active = enabled && !unavailable;
-      const title = "编队 Gemini 路由（Aiden 网关）";
-      const button = (value, label) => el(doc2, "button", {
-        type: "button",
-        className: `cn-seg-btn${enabled === value ? " active" : ""}`,
-        disabled: state.pending || value && unavailable,
-        attrs: { "aria-pressed": enabled === value },
-        dataset: { aidenGemini: value ? "on" : "off" },
-        text: state.pending && enabled === value ? "切换中…" : label,
-        on: { click: () => select(value) }
-      });
-      return el(
-        doc2,
-        "div",
-        { className: "cn-card", dataset: { section: "team-aiden-gemini" } },
-        el(
-          doc2,
-          "div",
-          { className: "cn-card-head" },
-          el(
-            doc2,
-            "div",
-            { className: "cn-card-title-group" },
-            el(doc2, "h4", { className: "cn-card-title", text: title }),
-            badge(
-              doc2,
-              unavailable ? "本机未配置 Aiden" : active ? "Aiden 网关 · gemini-4-neon" : LOCAL,
-              unavailable ? "muted" : active ? "ok" : "info"
-            )
-          )
-        ),
-        el(doc2, "p", {
-          className: "cn-muted",
-          text: "开启后，编队内所有 Gemini 角色（包括主控、规划审查和只读调研）在运行时优先使用本机 Aiden 网关的 gemini-4-neon。角色模板保持原配置。Aiden 不可用或 24 小时额度不足时自动回退到本地 Antigravity。"
-        }),
-        el(doc2, "div", {
-          className: "cn-segmented",
-          attrs: { role: "group", "aria-label": title, "aria-busy": state.pending }
-        }, button(false, LOCAL), button(true, GATEWAY)),
-        unavailable ? noticeBox(doc2, reason || "本机 Aiden 网关当前不可用。", "warn") : null,
-        state.error ? el(doc2, "div", { attrs: { role: "alert" } }, noticeBox(doc2, state.error, "error")) : null
-      );
-    }
-    function paint() {
-      const card = renderCard();
-      element.replaceChildren(...card ? [card] : []);
-      element.hidden = !card;
-      onChange?.(state.status);
-    }
-    return {
-      element,
-      mount() {
-        state.listeners.add(paint);
-        paint();
-        return refresh();
-      },
-      refresh,
-      destroy() {
-        latestLoad.cancel();
-        state.listeners.delete(paint);
-      }
-    };
-  }
-
   // web/src/settings/concurrency-card.js
   var CODEX_PRESETS = [8, 12, 16, 24];
   var AGY_PRESETS = [6, 8, 12, 16];
@@ -18833,7 +18690,6 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     }
   ];
   function createHostsTab({ net: net2, doc: doc2, isRelay, onNotify, onHealthChanged }) {
-    const aidenGemini = createTeamAidenGeminiSection({ net: net2, doc: doc2, onNotify });
     const concurrencySection = createConcurrencySection({ net: net2, doc: doc2, onNotify });
     let root = null;
     let health2 = null;
@@ -19199,7 +19055,6 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         root.append(
           noticeBox(doc2, "宿主插件与钩子的安装、卸载和本地探测仅支持在电脑端本机浏览器中操作。", "info"),
           loading && !agyTransport ? loadingSkeleton("正在读取 Antigravity 默认通道…") : renderAntigravityCard(),
-          aidenGemini.element,
           ...worktreeCards
         );
         return;
@@ -19239,18 +19094,17 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       for (const hostId of HOST_ORDER) {
         root.append(renderHostCard(hostId));
       }
-      root.append(renderAntigravityCard(), aidenGemini.element, concurrencySection.element, ...worktreeCards);
+      root.append(renderAntigravityCard(), concurrencySection.element, ...worktreeCards);
     }
     return {
       mount(container) {
         root = container;
-        return Promise.all([loadWorktreeSettings(), load({ probe: true, refresh: false }), aidenGemini.mount(), concurrencySection.mount()]);
+        return Promise.all([loadWorktreeSettings(), load({ probe: true, refresh: false }), concurrencySection.mount()]);
       },
       refresh({ background = false } = {}) {
-        return Promise.all([loadWorktreeSettings(), load({ probe: !background, refresh: !background, background }), aidenGemini.refresh(), concurrencySection.refresh()]);
+        return Promise.all([loadWorktreeSettings(), load({ probe: !background, refresh: !background, background }), concurrencySection.refresh()]);
       },
       destroy() {
-        aidenGemini.destroy();
         concurrencySection.destroy();
         latestLoad.cancel();
         latestWorktrees.cancel();
@@ -21327,7 +21181,6 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     return sel;
   }
   function createTeamsTab({ net: net2, doc: doc2, onNotify }) {
-    const aidenGemini = createTeamAidenGeminiSection({ net: net2, doc: doc2, onNotify });
     let rootEl = null;
     let initialized = false;
     let loading = false;
@@ -21582,16 +21435,16 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       }
       return section;
     }
-    function renderFallbackChannels(role) {
+    function renderFallbackChannels(role, isCompanyOnly) {
       if (!role.fallback_channels?.length) delete role.fallback_channels;
       const channels = role.fallback_channels || [];
       const section = el(
         doc2,
         "div",
         { className: "tm-field tm-field-full", dataset: { section: "role-fallback-channels" } },
-        el(doc2, "strong", {}, "备用公司通道（主通道额度耗尽时按序自动降级，留空即不兜底）")
+        el(doc2, "strong", {}, isCompanyOnly ? "备用公司通道（主通道额度耗尽时按序自动降级，留空即不兜底）" : "备用通道（主通道不可用时按序自动降级，留空服务商即回退本地 Codex）")
       );
-      if (!channels.length) section.append(el(doc2, "p", { className: "cn-muted" }, "当前不兜底（主通道额度耗尽时暂停）"));
+      if (!channels.length) section.append(el(doc2, "p", { className: "cn-muted" }, isCompanyOnly ? "当前不兜底（主通道额度耗尽时暂停）" : "当前不兜底"));
       channels.forEach((channel, index) => {
         const row = el(
           doc2,
@@ -21646,7 +21499,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           dirty = true;
           render();
         } }
-      }, "+ 添加备用公司通道"));
+      }, isCompanyOnly ? "+ 添加备用公司通道" : "+ 添加备用通道"));
       return section;
     }
     function renderRoleEditorCard(preset, role, rIdx) {
@@ -21847,7 +21700,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           renderChannelField("服务商 (Provider)", "model_provider", role, codexChannels.providers, "默认")
         ));
       }
-      if (preset.channel_policy?.mode === "company_only" && role.host === "codex") card.append(renderFallbackChannels(role));
+      const isCompanyOnly = preset.channel_policy?.mode === "company_only";
+      if (role.host === "codex" && (isCompanyOnly || Boolean(role.fallback_channels?.length) || role.model_provider === "aiden_gw" || String(role.model || "").trim().toLowerCase().startsWith("aiden_gw/"))) {
+        card.append(renderFallbackChannels(role, isCompanyOnly));
+      }
       const hintNode = renderHostHintBox(role.host || "codex");
       if (hintNode) card.append(hintNode);
       const modelCatalogGlobal = Array.isArray(globalThis.modelCatalog) ? globalThis.modelCatalog : [];
@@ -22070,7 +21926,6 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       if (banner) {
         rootEl.append(noticeBox(doc2, banner.text, banner.tone || "info"));
       }
-      rootEl.append(aidenGemini.element);
       if (loading && !initialized) {
         rootEl.append(el(doc2, "div", { className: "cn-empty" }, "正在读取多 Agent 编队配置…"));
         return;
@@ -22471,13 +22326,12 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         rootEl = container;
         initialized = false;
         dirty = false;
-        return Promise.all([load({ silent: false }), aidenGemini.mount()]);
+        return Promise.all([load({ silent: false })]);
       },
       refresh() {
-        return Promise.all([load({ silent: true }), aidenGemini.refresh()]);
+        return Promise.all([load({ silent: true })]);
       },
       destroy() {
-        aidenGemini.destroy();
         rootEl = null;
       }
     };

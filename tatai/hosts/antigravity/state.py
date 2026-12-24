@@ -148,25 +148,8 @@ def set_antigravity_transport_mode(mode, data_dir=None):
 
 
 def get_team_aiden_gemini_enabled(data_dir=None):
-    """Read the per-device team switch without triggering legacy storage migration."""
-    base = Path(data_dir) if data_dir is not None else paths.DATA_DIR
-    db = storage.db_path(base)
-    with _TEAM_AIDEN_GEMINI_CACHE_LOCK:
-        fingerprint = (db, db_and_wal_signature(db))
-        if _TEAM_AIDEN_GEMINI_CACHE['fp'] == fingerprint:
-            return _TEAM_AIDEN_GEMINI_CACHE['enabled']
-    enabled = False
-    if fingerprint[1][0] is not None:
-        try:
-            with storage.open_db(base, readonly=True) as conn:
-                raw = _read_kv(conn, TEAM_AIDEN_GEMINI_KV_KEY)
-            enabled = isinstance(raw, dict) and raw.get('enabled') is True
-        except (OSError, sqlite3.Error, storage.StorageError):
-            return False
-    with _TEAM_AIDEN_GEMINI_CACHE_LOCK:
-        if db_and_wal_signature(db) == fingerprint[1]:
-            _TEAM_AIDEN_GEMINI_CACHE.update(fp=fingerprint, enabled=enabled)
-    return enabled
+    """Retired switch: historical KV values must never reroute private Gemini roles."""
+    return False
 
 
 def set_team_aiden_gemini_enabled(enabled, data_dir=None):

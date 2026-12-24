@@ -2,7 +2,6 @@
 // Displays all 4 hosts, detected CLI/App versions, verified ranges, install/uninstall/repair buttons,
 // App Translocation warning, and Antigravity App vs Turbo CLI transport switcher.
 
-import {createTeamAidenGeminiSection} from './aiden-gemini-card.js';
 import {createConcurrencySection} from './concurrency-card.js';
 import {
   createLatestSettingsLoad,
@@ -69,7 +68,6 @@ const WORKTREE_SETTINGS = [
 ];
 
 export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
-  const aidenGemini = createTeamAidenGeminiSection({net, doc, onNotify});
   const concurrencySection = createConcurrencySection({net, doc, onNotify});
   let root = null;
   let health = null;
@@ -449,7 +447,6 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
       root.append(
         noticeBox(doc, '宿主插件与钩子的安装、卸载和本地探测仅支持在电脑端本机浏览器中操作。', 'info'),
         loading && !agyTransport ? loadingSkeleton('正在读取 Antigravity 默认通道…') : renderAntigravityCard(),
-        aidenGemini.element,
         ...worktreeCards,
       );
       return;
@@ -493,19 +490,18 @@ export function createHostsTab({net, doc, isRelay, onNotify, onHealthChanged}) {
     for (const hostId of HOST_ORDER) {
       root.append(renderHostCard(hostId));
     }
-    root.append(renderAntigravityCard(), aidenGemini.element, concurrencySection.element, ...worktreeCards);
+    root.append(renderAntigravityCard(), concurrencySection.element, ...worktreeCards);
   }
 
   return {
     mount(container) {
       root = container;
-      return Promise.all([loadWorktreeSettings(), load({probe: true, refresh: false}), aidenGemini.mount(), concurrencySection.mount()]);
+      return Promise.all([loadWorktreeSettings(), load({probe: true, refresh: false}), concurrencySection.mount()]);
     },
     refresh({background = false} = {}) {
-      return Promise.all([loadWorktreeSettings(), load({probe: !background, refresh: !background, background}), aidenGemini.refresh(), concurrencySection.refresh()]);
+      return Promise.all([loadWorktreeSettings(), load({probe: !background, refresh: !background, background}), concurrencySection.refresh()]);
     },
     destroy() {
-      aidenGemini.destroy();
       concurrencySection.destroy();
       latestLoad.cancel();
       latestWorktrees.cancel();

@@ -1568,8 +1568,9 @@ _SEED_CATALOG_MARKERS = _REQUIRED_SEED_MARKERS | {'seed_daily_dev_v1'}
 _COMPANY_PRESET_MARKER = 'seed_tiered_dev_company_v1'
 _TRIO_PRESET_MARKER = 'seed_tiered_dev_trio_v1'
 _CLAUDE_V2_PRESET_MARKER = 'seed_tiered_dev_claude_v2'
+_TIERED_DEV_AIDEN_EXEC_MARKER = 'seed_tiered_dev_aiden_exec_v1'
 _CURRENT_SEED_MARKERS = _REQUIRED_SEED_MARKERS | {
-    _COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER,
+    _COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER,
 }
 
 
@@ -1812,6 +1813,29 @@ def _seed_tiered_trio_presets(conn, now, catalog=None):
     conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES(?, '1')", (_TRIO_PRESET_MARKER,))
 
 
+def _seed_tiered_dev_aiden_exec(conn, now):
+    row = conn.execute("SELECT spec_json FROM team_presets WHERE preset_id='tiered-dev'").fetchone()
+    if row:
+        preset = json.loads(row[0])
+        changed = False
+        for role in preset.get('roles', []):
+            rid = role.get('id')
+            if rid not in {'2-1', '1-2', 'operator', 'qa'} or role.get('host') != 'codex':
+                continue
+            local = 'gpt-6.1-terra' if rid == 'operator' else 'gpt-6.2-sol'
+            if role.get('model') not in ('', local) or any(role.get(k) for k in ('model_provider', 'codex_profile', 'fallback_channels')):
+                continue
+            # A custom harness/effort/prompt remains untouched.
+            role.update(model='aiden_gw/' + ('gpt-6.1-terra' if rid == 'operator' else 'gpt-6.1-sol'),
+                        model_provider='aiden_gw', codex_profile='',
+                        fallback_channels=[dict(model=local, model_provider='', codex_profile='', effort='medium')])
+            changed = True
+        if changed:
+            conn.execute("UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id='tiered-dev'",
+                         (json.dumps(preset, ensure_ascii=False), now))
+    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES(?, '1')", (_TIERED_DEV_AIDEN_EXEC_MARKER,))
+
+
 def _write_seed_catalog(conn, now):
     catalog = load_default_team_catalog()
     conn.executemany(
@@ -1826,7 +1850,7 @@ def _write_seed_catalog(conn, now):
     )
     conn.executemany(
         "INSERT OR REPLACE INTO team_meta(key, value) VALUES(?, '1')",
-        [(version,) for version in sorted(_SEED_CATALOG_MARKERS | {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER})],
+        [(version,) for version in sorted(_SEED_CATALOG_MARKERS | {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER})],
     )
 
 
@@ -1841,7 +1865,7 @@ def ensure_seeded(data_dir=None):
             conn.execute('BEGIN IMMEDIATE')
             with conn:
                 applied = _applied_seed_markers(conn)
-                if not {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER} <= initial_markers and (
+                if not {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER} <= initial_markers and (
                     'seed_v1' in applied
                     or conn.execute('SELECT 1 FROM team_presets LIMIT 1').fetchone()
                     or conn.execute('SELECT 1 FROM team_roles LIMIT 1').fetchone()
@@ -1853,6 +1877,8 @@ def ensure_seeded(data_dir=None):
                         _seed_tiered_trio_presets(conn, now)
                     if _CLAUDE_V2_PRESET_MARKER not in applied:
                         _seed_tiered_dev_claude_v2(conn, now)
+                    if _TIERED_DEV_AIDEN_EXEC_MARKER not in applied:
+                        _seed_tiered_dev_aiden_exec(conn, now)
                     _invalidate_cache(clear_detail_cache=False)
                     return
                 if 'seed_v1' not in applied:
@@ -4805,6 +4831,10 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
                 prompt=role.get('prompt', ''),
                 bound_worker_sid=(info['workers'].get(role['id']) or {}).get('worker_session_id'),
             )
+        if not slim:
+            for key in ('model_provider', 'codex_profile', 'fallback_channels'):
+                if key in role:
+                    public_role[key] = json.loads(json.dumps(role[key]))
         public_roles.append(public_role)
     payload = {
         'enabled': True,

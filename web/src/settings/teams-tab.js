@@ -2,7 +2,6 @@
 // Strict CSP compliant: zero innerHTML, zero inline style attributes.
 // Silent diff-guarded refresh: never flickers or clobbers unsaved edits during SSE pushes.
 
-import {createTeamAidenGeminiSection} from './aiden-gemini-card.js';
 import {fetchTeamsCatalog, saveTeamsCatalog} from './api.js';
 import {clear, el, noticeBox} from './dom.js';
 import {defaultFinalGate, renderFinalGateEditor} from './final-gate.js';
@@ -191,7 +190,6 @@ function makeSelect(doc, options, currentVal, onChange, className = 'cn-select',
 }
 
 export function createTeamsTab({net, doc, onNotify}) {
-  const aidenGemini = createTeamAidenGeminiSection({net, doc, onNotify});
   let rootEl = null;
   let initialized = false;
   let loading = false;
@@ -414,12 +412,12 @@ export function createTeamsTab({net, doc, onNotify}) {
     return section;
   }
 
-  function renderFallbackChannels(role) {
+  function renderFallbackChannels(role, isCompanyOnly) {
     if (!role.fallback_channels?.length) delete role.fallback_channels;
     const channels = role.fallback_channels || [];
     const section = el(doc, 'div', {className: 'tm-field tm-field-full', dataset: {section: 'role-fallback-channels'}},
-      el(doc, 'strong', {}, '备用公司通道（主通道额度耗尽时按序自动降级，留空即不兜底）'));
-    if (!channels.length) section.append(el(doc, 'p', {className: 'cn-muted'}, '当前不兜底（主通道额度耗尽时暂停）'));
+      el(doc, 'strong', {}, isCompanyOnly ? '备用公司通道（主通道额度耗尽时按序自动降级，留空即不兜底）' : '备用通道（主通道不可用时按序自动降级，留空服务商即回退本地 Codex）'));
+    if (!channels.length) section.append(el(doc, 'p', {className: 'cn-muted'}, isCompanyOnly ? '当前不兜底（主通道额度耗尽时暂停）' : '当前不兜底'));
     channels.forEach((channel, index) => {
       const row = el(doc, 'div', {className: 'tm-grid-2', dataset: {fallbackIndex: String(index)}},
         renderChannelField('备用 Codex 档案', 'codex_profile', channel, codexChannels.profiles, '默认（无档案）'),
@@ -437,7 +435,7 @@ export function createTeamsTab({net, doc, onNotify}) {
         if (channels.length >= 4) return;
         role.fallback_channels = [...channels, {codex_profile: '', model_provider: '', model: '', effort: ''}];
         dirty = true; render();
-      }}}, '+ 添加备用公司通道'));
+      }}}, isCompanyOnly ? '+ 添加备用公司通道' : '+ 添加备用通道'));
     return section;
   }
 
@@ -644,7 +642,12 @@ export function createTeamsTab({net, doc, onNotify}) {
       ));
     }
 
-    if (preset.channel_policy?.mode === 'company_only' && role.host === 'codex') card.append(renderFallbackChannels(role));
+    const isCompanyOnly = preset.channel_policy?.mode === 'company_only';
+    if (role.host === 'codex' && (isCompanyOnly || Boolean(role.fallback_channels?.length)
+        || role.model_provider === 'aiden_gw'
+        || String(role.model || '').trim().toLowerCase().startsWith('aiden_gw/'))) {
+      card.append(renderFallbackChannels(role, isCompanyOnly));
+    }
 
     const hintNode = renderHostHintBox(role.host || 'codex');
     if (hintNode) card.append(hintNode);
@@ -891,8 +894,6 @@ export function createTeamsTab({net, doc, onNotify}) {
     if (banner) {
       rootEl.append(noticeBox(doc, banner.text, banner.tone || 'info'));
     }
-
-    rootEl.append(aidenGemini.element);
 
     if (loading && !initialized) {
       rootEl.append(el(doc, 'div', {className: 'cn-empty'}, '正在读取多 Agent 编队配置…'));
@@ -1296,13 +1297,12 @@ export function createTeamsTab({net, doc, onNotify}) {
       rootEl = container;
       initialized = false;
       dirty = false;
-      return Promise.all([load({silent: false}), aidenGemini.mount()]);
+      return Promise.all([load({silent: false})]);
     },
     refresh() {
-      return Promise.all([load({silent: true}), aidenGemini.refresh()]);
+      return Promise.all([load({silent: true})]);
     },
     destroy() {
-      aidenGemini.destroy();
       rootEl = null;
     },
   };

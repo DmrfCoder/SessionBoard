@@ -1533,6 +1533,39 @@ def _ensure_aiden_gateway_singleflight(base_url, *, cooldown_secs=AIDEN_GATEWAY_
         return started
 
 
+def resolve_aiden_model_availability(model_spec, *, exclude_models=(), ensure_running=True):
+    """Preflight any explicit Aiden model without choosing an implicit fallback."""
+    provider, wire = parse_model_spec(model_spec)
+    wire = wire or str(model_spec or '').strip()
+    spec = f'{AIDEN_GW_PROVIDER}/{wire}'
+    route = dict(available=False, model=spec, wire_model=wire, provider=AIDEN_GW_PROVIDER)
+    base_url = _read_aiden_gw_config()
+    if not base_url:
+        return dict(route, reason='no_aiden_gw')
+    names = {spec.lower(), wire.lower()}
+    if names.intersection(str(m).strip().lower() for m in exclude_models or ()):
+        return dict(route, reason='excluded')
+    if is_aiden_model_in_cooldown(spec) or is_aiden_model_in_cooldown(wire):
+        return dict(route, reason='cooldown')
+    refresh_models = False
+    try:
+        if _is_loopback_base_url(base_url) and not _loopback_listening(base_url):
+            if not ensure_running or not _ensure_aiden_gateway_singleflight(base_url):
+                return dict(route, reason='aiden_gw_unavailable')
+            refresh_models = True
+        available = aiden_gateway_raw_model_ids(force=refresh_models)
+        if not available:
+            return dict(route, reason='aiden_gw_unavailable')
+        if wire not in available:
+            return dict(route, reason='model_missing')
+        quota = _aiden_model_quota_available_percent(base_url, wire)
+        if quota is not None and quota < AIDEN_61_MIN_QUOTA_PERCENT:
+            return dict(route, reason='low_quota')
+    except (OSError, ValueError, BridgeError):
+        return dict(route, reason='aiden_gw_unavailable')
+    return dict(route, available=True, reason='available')
+
+
 def resolve_aiden_gemini_route(*, exclude_models=(), ensure_running=False):
     """Check the Gemini route without selecting a replacement model."""
     route = {

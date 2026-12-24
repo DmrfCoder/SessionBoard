@@ -1021,3 +1021,119 @@ class EvalTeamHealthThreePoolAndChoreographyTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class ExplicitAidenRoleTests(_IsolatedAidenTestCase):
+    def role(self, rid):
+        preset = next(p for p in teams.load_default_team_catalog()['presets'] if p['id'] == 'tiered-dev')
+        return preset, next(r for r in preset['roles'] if r['id'] == rid)
+
+    def test_preflight_all_execution_roles_and_official_harness(self):
+        for rid in ('2-1', '1-2', 'operator', 'qa'):
+            for reason in ('available', 'no_aiden_gw', 'cooldown', 'aiden_gw_unavailable', 'low_quota'):
+                with self.subTest(rid=rid, reason=reason):
+                    cfg, role = self.role(rid)
+                    wire = role['model'].split('/', 1)[1]
+                    route = dict(available=reason == 'available', reason=reason, model=role['model'], wire_model=wire)
+                    with patch.object(app_server_bridge, 'resolve_aiden_model_availability', return_value=route), \
+                         patch.object(team_orchestrator, '_get_session_aiden_degradation', return_value=([], [])), \
+                         patch.object(team_orchestrator, '_mark_session_aiden_degraded'), \
+                         patch.object(teams, 'append_ledger_entry') as ledger, \
+                         patch.object(team_orchestrator, '_execute_role_step_once', return_value={}) as execute:
+                        team_orchestrator._execute_role_step(self.board, 'explicit-'+rid, cfg, role, '任务')
+                        effective = execute.call_args.args[3]
+                        options = execute.call_args.kwargs
+                        if reason == 'available':
+                            self.assertEqual(effective['model'], role['model'])
+                            self.assertEqual(effective['model_provider'], 'aiden_gw')
+                            self.assertEqual(options['harness_override'], 'cli')
+                        else:
+                            self.assertEqual(effective['model'], 'gpt-6.1-terra' if rid == 'operator' else 'gpt-6.2-sol')
+                            self.assertEqual(effective['model_provider'], '')
+                            self.assertEqual(effective['codex_profile'], '')
+                            self.assertIsNone(options['harness_override'])
+                            if rid == 'operator':
+                                self.assertEqual(effective['harness'], 'app')
+                            if reason == 'no_aiden_gw':
+                                ledger.assert_not_called()
+                                self.assertNotIn('aiden_fallback_from', effective)
+                            else:
+                                self.assertEqual(effective['aiden_route_tier'], 'official')
+                                ledger.assert_called_once()
+
+    def test_runtime_failure_restores_explicit_local_model_and_native_override(self):
+        for rid in ('2-1', '1-2', 'operator', 'qa'):
+            cfg, role = self.role(rid)
+            route = dict(available=True, reason='available', model=role['model'], wire_model=role['model'].split('/')[1])
+            with patch.object(app_server_bridge, 'resolve_aiden_model_availability', return_value=route), \
+                 patch.object(team_orchestrator, '_get_session_aiden_degradation', return_value=([], [])), \
+                 patch.object(team_orchestrator, '_mark_session_aiden_degraded') as degraded, \
+                 patch.object(teams, 'append_ledger_entry'), \
+                 patch.object(team_orchestrator, '_execute_role_step_once', side_effect=[RuntimeError('429 quota exceeded'), {}]) as execute:
+                team_orchestrator._execute_role_step(self.board, 'runtime-'+rid, cfg, role, '任务', harness_override='app')
+                effective = execute.call_args.args[3]
+                self.assertEqual(effective['model'], 'gpt-6.1-terra' if rid == 'operator' else 'gpt-6.2-sol')
+                self.assertEqual(effective['model_provider'], '')
+                self.assertEqual(execute.call_args.kwargs['harness_override'], 'app')
+                self.assertEqual(execute.call_count, 2)
+                self.assertTrue(degraded.called)
+                self.assertTrue(app_server_bridge.is_aiden_model_in_cooldown(role['model']))
+
+    def test_session_degraded_role_does_not_return_to_aiden(self):
+        cfg, role = self.role('operator')
+        route = dict(available=True, reason='available', model=role['model'], wire_model='gpt-6.1-terra')
+        with patch.object(app_server_bridge, 'resolve_aiden_model_availability', return_value=route), \
+             patch.object(team_orchestrator, '_get_session_aiden_degradation', return_value=(['aiden_codex'], [])), \
+             patch.object(team_orchestrator, '_mark_session_aiden_degraded'), \
+             patch.object(teams, 'append_ledger_entry'), \
+             patch.object(team_orchestrator, '_execute_role_step_once', return_value={}) as execute:
+            team_orchestrator._execute_role_step(self.board, 'sticky', cfg, role, '任务')
+            self.assertEqual(execute.call_args.args[3]['model'], 'gpt-6.1-terra')
+
+    def test_generic_model_availability_checks_terra_sol_and_does_not_probe_unconfigured(self):
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value=None), \
+             patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids') as models:
+            self.assertEqual(app_server_bridge.resolve_aiden_model_availability('aiden_gw/gpt-6.1-terra')['reason'], 'no_aiden_gw')
+            models.assert_not_called()
+        for wire in ('gpt-6.1-terra', 'gpt-6.1-sol'):
+            with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://gateway.test'), \
+                 patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids', return_value={wire}), \
+                 patch.object(app_server_bridge, '_aiden_model_quota_available_percent', return_value=30):
+                self.assertTrue(app_server_bridge.resolve_aiden_model_availability('aiden_gw/'+wire)['available'])
+                self.assertEqual(app_server_bridge.resolve_aiden_model_availability('aiden_gw/'+wire, exclude_models=[wire])['reason'], 'excluded')
+
+    def test_generic_model_gateway_start_cooldown_missing_and_quota(self):
+        wire = 'gpt-6.1-terra'
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://127.0.0.1:23456/v1'), \
+             patch.object(app_server_bridge, '_loopback_listening', return_value=False), \
+             patch.object(app_server_bridge, '_ensure_aiden_gateway_singleflight', return_value=True) as start, \
+             patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids', return_value={wire}) as models, \
+             patch.object(app_server_bridge, '_aiden_model_quota_available_percent', return_value=None):
+            self.assertTrue(app_server_bridge.resolve_aiden_model_availability(wire)['available'])
+            start.assert_called_once()
+            models.assert_called_once_with(force=True)
+        with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://gateway.test'), \
+             patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids', return_value={wire}) as models, \
+             patch.object(app_server_bridge, '_aiden_model_quota_available_percent', return_value=1):
+            self.assertEqual(app_server_bridge.resolve_aiden_model_availability(wire)['reason'], 'low_quota')
+            models.return_value = {'another-model'}
+            self.assertEqual(app_server_bridge.resolve_aiden_model_availability(wire)['reason'], 'model_missing')
+            models.return_value = set()
+            self.assertEqual(app_server_bridge.resolve_aiden_model_availability(wire)['reason'], 'aiden_gw_unavailable')
+            app_server_bridge.mark_aiden_model_cooldown('aiden_gw/'+wire)
+            self.assertEqual(app_server_bridge.resolve_aiden_model_availability(wire)['reason'], 'cooldown')
+
+    def test_explicit_contract_works_for_custom_preset_role_and_checkpoint(self):
+        cfg, original = self.role('operator')
+        cfg = dict(cfg, id='my-private-team', coordinator_role='custom', entry_role='custom')
+        role = dict(original, id='custom', mention='custom')
+        cfg['roles'] = [role]
+        route = dict(available=True, reason='available', model=role['model'], wire_model='gpt-6.1-terra')
+        with patch.object(app_server_bridge, 'resolve_aiden_model_availability', return_value=route), \
+             patch.object(team_orchestrator, '_get_session_aiden_degradation', return_value=([], [])), \
+             patch.object(team_orchestrator, '_execute_role_step_once', return_value={}) as execute:
+            team_orchestrator._execute_role_step(self.board, 'custom', cfg, role, '任务')
+            self.assertEqual(execute.call_args.args[3]['model'], role['model'])
+            self.assertEqual(team_orchestrator._required_native_hosts_for_checkpoint(cfg, {}, root_sid='custom'), [])
+            route['available'] = False
+            route['reason'] = 'no_aiden_gw'
+            self.assertEqual(team_orchestrator._required_native_hosts_for_checkpoint(cfg, {}, root_sid='custom'), ['codex'])

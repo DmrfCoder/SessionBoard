@@ -145,7 +145,7 @@ class TeamDefaultCatalogTests(unittest.TestCase):
             markers = dict(conn.execute("SELECT key, value FROM team_meta WHERE key LIKE 'seed_%'"))
         self.assertEqual(markers, dict.fromkeys(
             {'seed_v1', teams._COMPANY_PRESET_MARKER, teams._TRIO_PRESET_MARKER,
-             teams._CLAUDE_V2_PRESET_MARKER}, '1'))
+             teams._CLAUDE_V2_PRESET_MARKER, teams._TIERED_DEV_AIDEN_EXEC_MARKER}, '1'))
 
     def test_shipped_catalog_is_sanitized(self):
         body = CATALOG_PATH.read_text(encoding='utf-8')
@@ -236,3 +236,56 @@ class TeamDefaultCatalogTests(unittest.TestCase):
         path.write_text('{invalid JSON', encoding='utf-8')
         with self.assertRaisesRegex(ValueError, r'catalog\.json'):
             teams.load_default_team_catalog(path)
+
+class TieredAidenExecMigrationTests(unittest.TestCase):
+    def test_incremental_upgrade_is_idempotent_and_preserves_custom_roles_and_other_presets(self):
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp)
+            teams.ensure_seeded(data)
+            catalog = teams.load_catalog(data)
+            private = copy.deepcopy(next(p for p in catalog['presets'] if p['id'] == 'tiered-dev'))
+            before_other = [p for p in catalog['presets'] if p['id'] != 'tiered-dev']
+            for role in private['roles']:
+                if role['id'] not in {'2-1', '1-2', 'operator', 'qa'}:
+                    continue
+                role.update(model='gpt-6.1-terra' if role['id'] == 'operator' else 'gpt-6.2-sol', model_provider='', codex_profile='')
+                role.pop('fallback_channels', None)
+            custom = next(r for r in private['roles'] if r['id'] == 'qa')
+            custom.update(model='my-custom-model', prompt='个人职责配置')
+            before_custom = copy.deepcopy(custom)
+            before_controllers = [copy.deepcopy(r) for r in private['roles'] if r['id'] in {'3-1', '2-2'}]
+            with closing(sqlite3.connect(data / 'teams.sqlite3')) as conn, conn:
+                conn.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='tiered-dev'", (json.dumps(private, ensure_ascii=False),))
+                conn.execute('DELETE FROM team_meta WHERE key=?', (teams._TIERED_DEV_AIDEN_EXEC_MARKER,))
+            teams._invalidate_cache()
+            teams.ensure_seeded(data)
+            upgraded = teams.load_catalog(data)
+            roles = next(p for p in upgraded['presets'] if p['id'] == 'tiered-dev')['roles']
+            for rid in ('2-1', '1-2', 'operator'):
+                role = next(r for r in roles if r['id'] == rid)
+                self.assertEqual(role['model'], 'aiden_gw/gpt-6.1-terra' if rid == 'operator' else 'aiden_gw/gpt-6.1-sol')
+                self.assertEqual(role['fallback_channels'][0]['model'], 'gpt-6.1-terra' if rid == 'operator' else 'gpt-6.2-sol')
+                if rid == 'operator':
+                    self.assertEqual(role['harness'], 'app')
+            self.assertEqual(next(r for r in roles if r['id'] == 'qa'), before_custom)
+            self.assertEqual([r for r in roles if r['id'] in {'3-1', '2-2'}], before_controllers)
+            self.assertEqual([p for p in upgraded['presets'] if p['id'] != 'tiered-dev'], before_other)
+            teams.ensure_seeded(data)
+            self.assertEqual(teams.load_catalog(data), upgraded)
+
+    def test_provider_profile_and_fallback_customizations_are_protected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp)
+            teams.ensure_seeded(data)
+            private = next(p for p in teams.load_catalog(data)['presets'] if p['id'] == 'tiered-dev')
+            for role in private['roles']:
+                if role['id'] not in {'2-1', '1-2', 'operator', 'qa'}:
+                    continue
+                role.update(model='gpt-6.1-terra' if role['id'] == 'operator' else 'gpt-6.2-sol')
+            before = copy.deepcopy(private)
+            with closing(sqlite3.connect(data / 'teams.sqlite3')) as conn, conn:
+                conn.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='tiered-dev'", (json.dumps(private, ensure_ascii=False),))
+                conn.execute('DELETE FROM team_meta WHERE key=?', (teams._TIERED_DEV_AIDEN_EXEC_MARKER,))
+            teams._invalidate_cache()
+            teams.ensure_seeded(data)
+            self.assertEqual(next(p for p in teams.load_catalog(data)['presets'] if p['id'] == 'tiered-dev'), before)

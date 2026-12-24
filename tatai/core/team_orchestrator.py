@@ -116,7 +116,6 @@ from tatai.hosts.antigravity.state import (
     antigravity_stops,
     antigravity_waits,
     get_antigravity_transport_mode,
-    get_team_aiden_gemini_enabled,
 )
 from tatai.hosts.antigravity.turns import _use_legacy_agy_cli, launch_antigravity_followup
 from tatai.hosts.claude.hooks import mark_claude_stopped
@@ -667,18 +666,19 @@ def _required_native_hosts_for_checkpoint(cfg, cp, *, root_req_id=None, root_sid
         host = role.get('host')
         harness = (role.get('harness') or 'auto').strip().lower()
         if host == 'codex' and harness == 'app':
+            # Explicit Aiden roles execute through CLI while their personal fallback stays native.
+            if not teams.is_company_only_team(cfg) and role.get('fallback_channels') and (
+                role.get('model_provider') == 'aiden_gw'
+                or app_server_bridge.parse_model_spec(role.get('model'))[0] == 'aiden_gw'
+            ):
+                degraded, excluded = _get_session_aiden_degradation(root_sid)
+                if 'aiden_codex' not in degraded and app_server_bridge.resolve_aiden_model_availability(
+                    role.get('model'), exclude_models=excluded,
+                )['available']:
+                    continue
             if host not in required:
                 required.append(host)
         elif host == 'antigravity' and (harness == 'app' or (harness == 'auto' and agy_mode == 'app')):
-            workflow_actor = bool(
-                str(root_req_id or cp.get('workflow_turn_id') or '').startswith('workflow_')
-                and cfg.get('mode') == 'dynamic'
-                and rid in {teams.coordinator_role_id(cfg), teams.entry_role_id(cfg)}
-            )
-            if _apply_aiden_gemini_override(
-                role, workflow_actor=workflow_actor, root_sid=root_sid,
-            ).get('host') == 'codex':
-                continue
             if host not in required:
                 required.append(host)
     return required
@@ -2922,57 +2922,6 @@ def _format_worker_app_title(
     if sanitize_for_antigravity:
         return antigravity_app_sidecar.sanitize_title(combined, max_len=limit)
     return combined[:limit]
-
-
-def _apply_aiden_gemini_override(
-    role,
-    *,
-    effort_override=None,
-    workflow_actor=False,
-    ensure_running=True,
-    root_sid=None,
-    team_cfg=None,
-):
-    if team_cfg is not None and teams.is_company_only_team(team_cfg):
-        return role
-    if (
-        workflow_actor or not _is_antigravity_gemini_role(role)
-        or role.get('aiden_gemini_fallback_from') or role.get('failover_from_host')
-        or not get_team_aiden_gemini_enabled()
-    ):
-        return role
-    if root_sid:
-        degraded_channels, _ = _get_session_aiden_degradation(root_sid)
-        if 'aiden_gemini' in degraded_channels:
-            return role
-
-    if not _is_codex_cli_available():
-        if app_server_bridge._read_aiden_gw_config() and not app_server_bridge.is_aiden_model_in_cooldown(
-            app_server_bridge.AIDEN_GEMINI_MODEL,
-        ):
-            return dict(role, aiden_gemini_unavailable_reason='codex_cli_unavailable')
-        if root_sid and app_server_bridge._read_aiden_gw_config():
-            _mark_session_aiden_degraded(root_sid, channel='aiden_gemini')
-        return role
-    route = app_server_bridge.resolve_aiden_gemini_route(ensure_running=ensure_running)
-    if not route['available']:
-        reason = route['reason']
-        if reason == 'cooldown':
-            if root_sid:
-                _mark_session_aiden_degraded(root_sid, channel='aiden_gemini')
-            return role
-        if reason in {'no_aiden_gw', 'excluded'}:
-            return role
-        return dict(role, aiden_gemini_unavailable_reason=reason)
-
-    effort = teams.normalize_delegate_effort(effort_override) or role.get('aiden_gemini_review_effort') or role.get('effort')
-    return dict(
-        role, host='codex', harness='cli', model=route['model'],
-        effort=_extract_antigravity_effort(role.get('model'), effort),
-        aiden_gemini_origin_host=role['host'], aiden_gemini_origin_harness=role.get('harness'),
-        aiden_gemini_origin_model=role['model'], aiden_gemini_origin_effort=role.get('effort'),
-        aiden_route_tier=route['tier'],
-    )
 
 
 def apply_step_effort_override(role, effort_override):
@@ -6052,6 +6001,48 @@ def _fresh_worker_had_progress(board, worker_sid):
     )
 
 
+def _resolve_explicit_aiden_role(root_sid, role, targets, start=0):
+    """Select ordered role channels; never invent a personal fallback for company teams."""
+    degraded, excluded = _get_session_aiden_degradation(root_sid)
+    primary_model = targets[0]['model']
+    reason = 'unavailable'
+    for index in range(start, len(targets)):
+        target = targets[index]
+        provider, wire = app_server_bridge.parse_model_spec(target['model'])
+        provider = target.get('model_provider') or provider or ''
+        selected = dict(role, **target)
+        for key in ('aiden_fallback_from', 'aiden_route_tier', 'aiden_unavailable_reason'):
+            selected.pop(key, None)
+        if provider == 'aiden_gw':
+            route = app_server_bridge.resolve_aiden_model_availability(target['model'], exclude_models=excluded)
+            reason = route['reason']
+            if start == 0 and reason != 'no_aiden_gw' and 'aiden_codex' in degraded:
+                reason = 'session_degraded'
+            if not route['available'] or reason == 'session_degraded':
+                continue
+            selected.update(model=route['model'], model_provider='aiden_gw', aiden_route_tier='aiden_primary')
+        else:
+            selected.update(model=wire or target['model'], model_provider=provider,
+                            codex_profile=target.get('codex_profile') or '')
+            if reason != 'no_aiden_gw':
+                selected.update(aiden_fallback_from=primary_model, aiden_route_tier='official')
+                _mark_session_aiden_degraded(root_sid, channel='aiden_codex', model=primary_model, reason=reason)
+        return selected, index, reason
+    raise RuntimeError(f"@{role.get('mention') or role['id']} 没有可用的角色备用通道")
+
+
+def _record_explicit_aiden_fallback(board, root_sid, role, from_model, reason):
+    try:
+        teams.append_ledger_entry(root_sid, 'system',
+            f"@{role.get('mention') or role['id']} 网关暂不可用，本步切至 {role['model']} 继续执行。",
+            role_id=role['id'], meta=dict(kind='aiden_model_fallback', from_model=from_model,
+                to_model=role['model'], to_tier=role.get('aiden_route_tier'), reason=str(reason)[:160],
+                session_sticky_degraded=True))
+        board.bump_event_seq()
+    except Exception:
+        _LOG.exception('Unable to record explicit Aiden role fallback')
+
+
 def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwargs):
     """Run one role step, moving it to another host when its host's subscription quota is used up."""
     _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
@@ -6303,26 +6294,26 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                 break
         raise _company_pause(team_cfg, role, '没有可用的公司渠道候选')
     attach = kwargs.get('resume_attach')
-    bound_workflow_actor = (
-        workflow_actor and team_cfg.get('mode') == 'dynamic'
-        and (kwargs.get('dynamic_controller') or kwargs.get('allow_delegation'))
-    )
     _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
-    if not (isinstance(attach, dict) and (attach.get('failover') or attach.get('live_in_process'))):
-        role = _apply_aiden_gemini_override(
-            role,
-            effort_override=kwargs.get('effort_override'),
-            workflow_actor=bound_workflow_actor,
-            root_sid=root_sid,
-        )
     native_harness_override = kwargs.get('harness_override')
-    if role.get('aiden_gemini_origin_host'):
-        kwargs.update(harness_override=None, codex_options=None)
-    elif reason := role.get('aiden_gemini_unavailable_reason'):
-        _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
-        role = _fallback_aiden_gemini_role(board, root_sid, role, reason)
+    explicit_aiden_role = (
+        role.get('host') == 'codex' and bool(role.get('fallback_channels'))
+        and (role.get('model_provider') == 'aiden_gw'
+             or app_server_bridge.parse_model_spec(role.get('model'))[0] == 'aiden_gw')
+    )
+    explicit_targets = teams.role_company_channel_targets(role) if explicit_aiden_role else []
+    explicit_target_index = 0
+    if explicit_aiden_role and not workflow_actor:
+        role, explicit_target_index, reason = _resolve_explicit_aiden_role(root_sid, role, explicit_targets)
+        if role.get('model_provider') == 'aiden_gw':
+            kwargs.update(harness_override='cli', codex_options=None)
+        else:
+            kwargs.update(harness_override=native_harness_override, codex_options=None, resume_attach=None)
+            if reason != 'no_aiden_gw':
+                _record_explicit_aiden_fallback(board, root_sid, role, explicit_targets[0]['model'], reason)
     if (
         not workflow_actor and not attach and not role.get('aiden_gemini_origin_host')
+        and not (role.get('host') == 'codex' and role.get('model_provider') == 'aiden_gw')
         and host_quota_exhausted(role.get('host'))
     ):
         role = _quota_fallback_role(team_cfg, role)
@@ -6407,12 +6398,24 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                 and not (stop_event is not None and stop_event.is_set())
                 and role.get('host') == 'codex'
                 and app_server_bridge.parse_model_spec(role.get('model'))[0] == app_server_bridge.AIDEN_GW_PROVIDER
-                and aiden_fallback_hops < 2
-                and app_server_bridge.is_aiden_queue_or_quota_error(str(exc))
+                and aiden_fallback_hops < (len(explicit_targets) - 1 if explicit_aiden_role else 2)
+                and (app_server_bridge.is_aiden_queue_or_quota_error(str(exc))
+                     or app_server_bridge.is_aiden_unavailable_error(str(exc)))
             ):
                 prev_model = role['model']
                 app_server_bridge.mark_aiden_model_cooldown(prev_model, reason=str(exc)[:160])
                 excluded_aiden_models.add(prev_model)
+                if explicit_aiden_role:
+                    _mark_session_aiden_degraded(root_sid, channel='aiden_codex', model=prev_model, reason=str(exc)[:160])
+                    role, explicit_target_index, _ = _resolve_explicit_aiden_role(
+                        root_sid, role, explicit_targets, start=explicit_target_index + 1)
+                    role.update(aiden_fallback_from=prev_model, aiden_route_tier=(
+                        'aiden_fallback' if role.get('model_provider') == 'aiden_gw' else 'official'))
+                    _record_explicit_aiden_fallback(board, root_sid, role, prev_model, str(exc))
+                    kwargs.update(harness_override=('cli' if role.get('model_provider') == 'aiden_gw' else native_harness_override),
+                                  codex_options=None, resume_attach=None)
+                    aiden_fallback_hops += 1
+                    continue
                 next_route = app_server_bridge.resolve_aiden_61_route(
                     exclude_models=excluded_aiden_models,
                     official_model='gpt-6.2-sol',
@@ -6428,6 +6431,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                 next_role = dict(
                     role,
                     model=next_route['model'],
+                    model_provider=next_route.get('provider') or '', codex_profile='',
                     aiden_route_tier=next_route['tier'],
                     aiden_fallback_from=prev_model,
                 )
@@ -11301,8 +11305,6 @@ def _prepare_review_step_context(
         )
 
     if not aiden_light_offloaded and recommended_effort == 'medium' and not effort_override:
-        if _is_antigravity_gemini_role(effective_role) and get_team_aiden_gemini_enabled():
-            effective_role['aiden_gemini_review_effort'] = 'medium'
         preserve_agy_warm_cache = False
         if warm_eligible and effective_role.get('host') == 'antigravity' and not callable(worker_executor):
             _, _, agy_detail = check_native_harness_ready(board, 'antigravity')

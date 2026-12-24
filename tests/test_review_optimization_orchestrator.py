@@ -321,6 +321,8 @@ class WarmCacheExpirationTests(_ReviewOptTestCase):
             'updated_at': now - 650.0,
         }
         teams.bind_worker_session(root_sid, '2-2#review', wsid_stale, reviewer['host'], wsid_stale)
+        with teams._open_db(write=True) as conn:
+            conn.execute('UPDATE team_workers SET updated_at=? WHERE root_session_id=?', (now - 650.0, root_sid))
         teams.update_team_state(root_sid)
 
         # Modify src/backfetch.py after initial review seq
@@ -412,6 +414,8 @@ class WarmCacheExpirationTests(_ReviewOptTestCase):
             'updated_at': now - 450.0,
         }
         teams.bind_worker_session(root_sid, '2-2#heavy', wsid_heavy, reviewer['host'], wsid_heavy)
+        with teams._open_db(write=True) as conn:
+            conn.execute('UPDATE team_workers SET updated_at=? WHERE root_session_id=?', (now - 450.0, root_sid))
         heavy_history = {
             'heavy-slice': {
                 'binding_role_id': '2-2#heavy',
@@ -441,6 +445,9 @@ class WarmCacheExpirationTests(_ReviewOptTestCase):
         self.assertEqual(heavy_ctx['review_warm_skipped_reason'], 'cache_expired')
         self.assertEqual(heavy_ctx['review_round'], 2)
 
+        # Restore the stale backfetch binding: the heavy-context scenario refreshed its worker timestamp.
+        with teams._open_db(write=True) as conn:
+            conn.execute('UPDATE team_workers SET updated_at=? WHERE root_session_id=?', (now - 650.0, root_sid))
         # 3) End-to-end _run_dynamic_flow persists review_warm_skipped_reason, review_diff_mode, review_tier in ledger
         team_orchestrator._persist_recent_review_history(root_sid, review_history)
         coord_calls = {'n': 0}
@@ -992,6 +999,8 @@ class SnapshotIncrementalAndLowRiskShardingTests(_ReviewOptTestCase):
             'updated_at': now - 650.0,
         }
         teams.bind_worker_session(root_sid, '2-2#review', 'w-snap-stale', 'codex', 'w-snap-stale')
+        with teams._open_db(write=True) as conn:
+            conn.execute('UPDATE team_workers SET updated_at=? WHERE root_session_id=?', (now - 650.0, root_sid))
 
         r2_codex = team_orchestrator._prepare_review_step_context(
             self.board,
@@ -1041,6 +1050,8 @@ class SnapshotIncrementalAndLowRiskShardingTests(_ReviewOptTestCase):
             'updated_at': now - 650.0,
         }
         teams.bind_worker_session(root_sid, '2-2#agy-rev', 'w-agy-stale', 'antigravity', 'w-agy-stale')
+        with teams._open_db(write=True) as conn:
+            conn.execute('UPDATE team_workers SET updated_at=? WHERE root_session_id=?', (now - 650.0, root_sid))
         agy_hist = {
             'engine': dict(review_history['engine'], binding_role_id='2-2#agy-rev'),
         }
@@ -1184,8 +1195,7 @@ class SnapshotIncrementalAndLowRiskShardingTests(_ReviewOptTestCase):
             'reason': 'aiden_primary_available',
         }
 
-        with patch.object(team_orchestrator, 'get_team_aiden_gemini_enabled', return_value=False), \
-             patch.object(team_orchestrator, '_is_codex_cli_available', return_value=True), \
+        with patch.object(team_orchestrator, '_is_codex_cli_available', return_value=True), \
              patch.object(app_server_bridge, 'resolve_aiden_61_route', return_value=healthy_route):
             # 1. Pure low-risk Round 1 light review -> offloads to Aiden 6.1
             light_ctx = team_orchestrator._prepare_review_step_context(
@@ -1267,8 +1277,7 @@ class SnapshotIncrementalAndLowRiskShardingTests(_ReviewOptTestCase):
             'reason': 'aiden_gw_unavailable',
             'aiden_unavailable_reason': 'aiden_gw_unavailable',
         }
-        with patch.object(team_orchestrator, 'get_team_aiden_gemini_enabled', return_value=False), \
-             patch.object(team_orchestrator, '_is_codex_cli_available', return_value=True), \
+        with patch.object(team_orchestrator, '_is_codex_cli_available', return_value=True), \
              patch.object(app_server_bridge, 'resolve_aiden_61_route', return_value=unavailable_route):
             unavail_ctx = team_orchestrator._prepare_review_step_context(
                 self.board, root_sid, cwd, turn_start_seq, agy_reviewer, None,
@@ -1284,8 +1293,7 @@ class SnapshotIncrementalAndLowRiskShardingTests(_ReviewOptTestCase):
         # 6. Pure low-risk Round 1 light review STILL offloads to Aiden 6.1 on a fresh session even when aiden_gemini switch is ON,
         # while prod standard/deep reviews stay on Antigravity Gemini!
         teams.update_team_state(root_sid, aiden_degraded_channels=[], aiden_degraded_models=[])
-        with patch.object(team_orchestrator, 'get_team_aiden_gemini_enabled', return_value=True), \
-             patch.object(team_orchestrator, '_is_codex_cli_available', return_value=True), \
+        with patch.object(team_orchestrator, '_is_codex_cli_available', return_value=True), \
              patch.object(app_server_bridge, 'resolve_aiden_61_route', return_value=healthy_route):
             light_on_ctx = team_orchestrator._prepare_review_step_context(
                 self.board, root_sid, cwd, turn_start_seq, agy_reviewer, None,
