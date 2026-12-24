@@ -10,6 +10,7 @@ Two lanes are supported on every pool:
 from __future__ import annotations
 
 from contextlib import contextmanager
+import logging
 import math
 import os
 import re
@@ -18,6 +19,8 @@ import sys
 import threading
 import time
 from typing import Any, Callable, Iterator
+
+_LOG = logging.getLogger(__name__)
 
 LANE_WORKER = 'worker'
 LANE_PRIORITY = 'priority'
@@ -480,11 +483,8 @@ _SETTINGS_CACHE: dict[str, Any] = {
 def _resolve_settings_data_dir(data_dir=None):
     if data_dir is not None:
         return data_dir
-    try:
-        from tatai.core import paths
-        return paths.DATA_DIR
-    except Exception:
-        return None
+    from tatai import paths
+    return paths.DATA_DIR
 
 
 def _clamp_codex_limit(value: Any, default: int = DEFAULT_MAX_CODEX_BRIDGES) -> int:
@@ -520,6 +520,7 @@ def get_concurrency_settings(data_dir=None) -> dict[str, Any]:
             from tatai.storage import stores
             stored = stores.get_kv(resolved, CONCURRENCY_SETTINGS_KV_KEY, None)
         except Exception:
+            _LOG.exception('Failed to read persisted concurrency settings')
             stored = None
     max_bridges = DEFAULT_MAX_CODEX_BRIDGES
     max_antigravity = DEFAULT_MAX_ANTIGRAVITY_TURNS
@@ -590,7 +591,7 @@ def set_concurrency_settings(
             from tatai.storage import stores
             stores.set_kv(resolved, CONCURRENCY_SETTINGS_KV_KEY, payload)
         except Exception:
-            pass
+            _LOG.exception('Failed to persist concurrency settings')
     with _SETTINGS_LOCK:
         _SETTINGS_CACHE['loaded_dir'] = resolved_key
         _SETTINGS_CACHE['max_codex_bridges'] = next_max

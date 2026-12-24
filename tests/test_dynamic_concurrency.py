@@ -42,6 +42,19 @@ class DynamicConcurrencyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 concurrency.set_concurrency_settings(data_dir, max_antigravity_turns=30)
 
+    def test_implicit_data_dir_persists_and_reloads_settings(self):
+        from tatai import paths
+        from tatai.storage import stores
+        with tempfile.TemporaryDirectory() as tmp, patch.object(paths, 'DATA_DIR', Path(tmp)):
+            concurrency.set_concurrency_settings(data_dir=None, max_codex_bridges=24)
+            with concurrency._SETTINGS_LOCK:
+                concurrency._SETTINGS_CACHE['loaded_dir'] = None
+            self.assertEqual(concurrency.get_concurrency_settings()['max_codex_bridges'], 24)
+            self.assertEqual(concurrency.concurrency_settings_payload()['max_codex_bridges'], 24)
+            stored = stores.get_kv(Path(tmp), concurrency.CONCURRENCY_SETTINGS_KV_KEY, None)
+            self.assertEqual(stored['max_codex_bridges'], 24)
+            self.assertTrue(list(Path(tmp).glob('*.sqlite3')))
+
     def test_resource_controller_fast_drop_and_slow_rise(self):
         samples = [
             {'cpu_count': 14, 'load_1m': 2.0, 'load_ratio': 0.14, 'mem_pressure': 'normal', 'mem_available_gb': 20.0},
