@@ -121,11 +121,16 @@ class TodoSinkTest(unittest.TestCase):
         with (
             patch('tatai.core.todo_sink.evaluator.cli_continuations.root_for_child',
                   side_effect=lambda sid: 'root' if sid == 'child' else None),
-            patch('tatai.core.todo_sink.evaluator.read_transcript') as transcript,
+            patch('tatai.core.todo_sink.evaluator.read_transcript', return_value={'messages': []}) as transcript,
         ):
+            direct = evaluate_session_todo(self.board, 'child', config=TodoSinkConfig())
+            self.assertEqual((direct['session_id'], direct['event_fields']['trigger_reason']),
+                             ('root', 'waiting_confirmation'))
+            transcript.assert_not_called()
             self.service.notify_session_changed('child')
             self.step()
-            transcript.assert_not_called()
+            transcript.assert_called_once()
+            self.assertEqual(transcript.call_args.args[1], 'root')
         self.assertEqual(self.sent[-1]['session_id'], 'root')
         self.assertEqual(self.sent[-1]['trigger_reason'], 'waiting_confirmation')
 
@@ -733,9 +738,12 @@ class TodoSinkExitTests(unittest.TestCase):
 
     def test_reconcile_unsafe_and_archived_skip_natural_reads(self):
         cases = [dict(privacy_excluded=True), dict(cwd='/project/PersonalAI'),
-                 dict(source_kind='feishu_group'), dict(is_tower_agent_workspace=True)]
+                 dict(topic_key='agent-loop-meta'), dict(cwd='/project/demo')]
         for index, fields in enumerate(cases):
             self.row(f'unsafe-{index}', status='completed', **fields)
+        config = json.loads(self.config.read_text())
+        config['excluded_session_ids'] = ['unsafe-3']
+        self.config.write_text(json.dumps(config))
         self.row('archived', status='completed')
         self.board.archived_sessions['archived'] = self.now
         with patch('tatai.core.todo_sink.evaluator.read_transcript') as read, \
@@ -870,7 +878,10 @@ class TodoSinkExitTests(unittest.TestCase):
 
     def test_metadata_exclusion_never_reads_transcript_or_ledger(self):
         cases = [dict(privacy_excluded=True), dict(cwd='/project/PersonalAI'),
-                 dict(source_kind='feishu_group'), dict(is_tower_agent_workspace=True)]
+                 dict(topic_key='agent-loop-meta'), dict(cwd='/project/demo')]
+        config = json.loads(self.config.read_text())
+        config['excluded_session_ids'] = ['unsafe-3']
+        self.config.write_text(json.dumps(config))
         for index, fields in enumerate(cases):
             sid = f'unsafe-{index}'
             self.row(sid, status='completed', **fields)
@@ -905,3 +916,178 @@ class TodoSinkExitTests(unittest.TestCase):
         count = len(self.sent)
         self.service.reconcile_recent_sessions(now=self.now + 21 * 86400)
         self.assertEqual(len(self.sent), count)
+
+    def test_bridge_workspace_and_feishu_merge_rules(self):
+        natural_text = (
+            '已启动实验 6120665。已创建 [MR !42](https://code.byted.org/g/r/merge_requests/42)，待合并。'
+            '已完成修复验证。请你在主仓授权合回 MR 42。'
+        )
+        bridge_cases = [
+            ('bridge-ws', dict(cwd='/code/PersonalAI/tower_agent_workspace/chat-1',
+                               project_root='/code/PersonalAI', status='completed')),
+            ('bridge-group', dict(source_kind='feishu_group', status='completed')),
+            ('bridge-dm', dict(source_kind='feishu_dm', status='completed')),
+        ]
+        for sid, fields in bridge_cases:
+            with self.subTest(natural=sid):
+                self.row(sid, title='桥接任务修复', **fields)
+                with self.transcript(natural_text) as read:
+                    self.service.notify_session_changed(sid, reason='completed')
+                    self.step()
+                    read.assert_called_once()
+                events = [e for e in self.sent if e['session_id'] == sid]
+                self.assertFalse(any(e['event_type'] == 'upsert' and e['canonical_key'] == f'tower:mac:{sid}'
+                                     for e in events))
+                self.assertTrue(any(e['trigger_reason'] == 'session_completed_fact' for e in events))
+                self.assertEqual({e['canonical_key'] for e in events if e['trigger_reason'] == 'external_watch'},
+                                 {'tower_watch:libra:6120665', 'tower_watch:mr:42'})
+
+        progress_text = '正在排查知微单 agt_0123456789abcdef 回调链路，已定位异常分支等待确认。'
+        self.row('bridge-wait', cwd='/code/PersonalAI/tower_agent_workspace/chat-2',
+                 project_root='/code/PersonalAI', needs_input=True, title='桥接待确认')
+        with self.transcript(progress_text) as read:
+            self.service.notify_session_changed('bridge-wait', reason='waiting_confirmation')
+            self.step(1)
+            read.assert_called_once()
+        wait_events = [e for e in self.sent if e['session_id'] == 'bridge-wait']
+        self.assertEqual(next(e for e in wait_events
+                              if e['event_type'] == 'upsert' and e['canonical_key'] == 'tower:mac:bridge-wait')['trigger_reason'],
+                         'waiting_confirmation')
+        self.assertEqual(next(e for e in wait_events if e['event_type'] == 'fact')['trigger_reason'],
+                         'session_progress_fact')
+
+        for sid, state, expected_trigger in (
+            ('bridge-blocked', 'blocked', 'deploy_blocked'),
+            ('bridge-deploying', 'started', 'deploy_in_progress'),
+        ):
+            with self.subTest(deploy=sid):
+                self.row(sid, source_kind='feishu_group', title='桥接发布任务')
+                batch = TodoSinkTest.batch(self, state, sources=[{'session_id': sid}])
+                TodoSinkTest.deployment_fixture(self, [batch])
+                with self.transcript(progress_text) as read:
+                    self.service.notify_session_changed(sid, reason='updated')
+                    self.step(2)
+                    read.assert_called_once()
+                deploy_events = [e for e in self.sent if e['session_id'] == sid]
+                self.assertEqual(next(e for e in deploy_events
+                                      if e['event_type'] == 'upsert' and e['canonical_key'] == f'tower:mac:{sid}')['trigger_reason'],
+                                 expected_trigger)
+                self.assertEqual(next(e for e in deploy_events if e['event_type'] == 'fact')['trigger_reason'],
+                                 'session_progress_fact')
+
+    def test_live_fact_lifecycle_uggt_and_single_read(self):
+        (self.directory / 'remote-settings.json').write_text(json.dumps({
+            'enabled': True, 'relay_url': 'https://jofun.net/tower', 'custom_slug': 'xuefanggang',
+        }))
+        sid = '11111111-2222-3333-4444-555555555555'
+        expected_url = f'https://jofun.net/tower/xuefanggang/tasks/{sid}'
+        uggt_id = 'agt_0123456789abcdef'
+        self.row(sid, status='running', cwd='/project/Push_Android_L3', title='知微通知链路排查')
+        self.row('empty-shell', status='running', cwd='/project/demo', title='Example')
+
+        running_msg = {'messages': [
+            {'role': 'user', 'text': '排查通知到达问题', 'timestamp': self.now - 2},
+            {'role': 'assistant', 'text': f'正在排查通知到达链路，已提交知微任务 {uggt_id} 并抓取关键日志。',
+             'timestamp': self.now},
+        ]}
+        with patch('tatai.core.todo_sink.evaluator.read_transcript', return_value=running_msg) as read:
+            self.service.notify_session_changed(sid, reason='updated')
+            self.step(0)
+            read.assert_called_once()
+        self.assertFalse(any(e['event_type'] == 'upsert' and e['canonical_key'] == f'tower:mac:{sid}'
+                             for e in self.sent))
+        fact1 = next(e for e in self.sent if e['session_id'] == sid and e['event_type'] == 'fact')
+        self.assertEqual((fact1['trigger_reason'], fact1['session_status'], fact1['source_url']),
+                         ('session_progress_fact', 'running', expected_url))
+        self.assertEqual(fact1['uggt_urls'], [f'http://uggt.bytedance.net/workbench?task={uggt_id}'])
+        self.assertIn(f'uggt:{uggt_id}', fact1['entity_anchors'])
+
+        # Waiting confirmation without confirmation_at must still read transcript only once.
+        self.board.sessions[sid]['needs_input'] = True
+        waiting_msg = {'messages': [
+            {'role': 'user', 'text': '继续核对知微结论', 'timestamp': self.now + 1},
+            {'role': 'assistant',
+             'text': f'已核对知微报告 https://uggt.bytedance.net/workbench?task={uggt_id} ，已定位根因等待确认方案。',
+             'timestamp': self.now + 2},
+        ]}
+        with patch('tatai.core.todo_sink.evaluator.read_transcript', return_value=waiting_msg) as read:
+            self.service.notify_session_changed(sid, reason='waiting_confirmation')
+            self.step(2)
+            read.assert_called_once()
+        main_wait = next(e for e in self.sent if e['event_type'] == 'upsert' and e['canonical_key'] == f'tower:mac:{sid}')
+        self.assertEqual((main_wait['trigger_reason'], main_wait['session_status'], main_wait['source_url']),
+                         ('waiting_confirmation', 'waiting_confirmation', expected_url))
+        fact2 = [e for e in self.sent if e['session_id'] == sid and e['event_type'] == 'fact'][-1]
+        self.assertEqual((fact2['trigger_reason'], fact2['session_status'], fact2['source_url']),
+                         ('session_progress_fact', 'waiting_confirmation', expected_url))
+        self.assertEqual(fact2['uggt_urls'], [f'https://uggt.bytedance.net/workbench?task={uggt_id}'])
+        self.assertGreater(fact2['event_seq'], fact1['event_seq'])
+
+        # Completion smoothly overwrites the same fact canonical_key.
+        self.board.sessions[sid].update(needs_input=False, status='completed')
+        done_msg = {'messages': [
+            {'role': 'user', 'text': '执行修复', 'timestamp': self.now + 3},
+            {'role': 'assistant',
+             'text': f'已完成通知链路修复并验证通过，知微报告 https://uggt.bytedance.net/workbench?task={uggt_id} 已归档。',
+             'timestamp': self.now + 4},
+        ]}
+        with patch('tatai.core.todo_sink.evaluator.read_transcript', return_value=done_msg) as read:
+            self.service.notify_session_changed(sid, reason='completed')
+            self.step(4)
+            read.assert_called_once()
+        fact3 = [e for e in self.sent if e['session_id'] == sid and e['event_type'] == 'fact'][-1]
+        self.assertEqual((fact3['trigger_reason'], fact3['session_status'], fact3['source_url']),
+                         ('session_completed_fact', 'completed', expected_url))
+        self.assertEqual(fact3['canonical_key'], fact1['canonical_key'])
+        self.assertGreater(fact3['event_seq'], fact2['event_seq'])
+
+        # Empty shell never emits progress_fact; second reconcile is fully duplicate.
+        def messages_for(board, target_sid, **kwargs):
+            return done_msg if target_sid == sid else {'messages': []}
+        with patch('tatai.core.todo_sink.evaluator.read_transcript', side_effect=messages_for):
+            first_rec = self.service.reconcile_recent_sessions(now=self.now + 5)
+            second_rec = self.service.reconcile_recent_sessions(now=self.now + 6)
+        self.assertFalse(any(e['session_id'] == 'empty-shell' for e in self.sent))
+        self.assertGreaterEqual(first_rec['duplicate'], 1)
+        self.assertEqual(second_rec['delivery']['batches'], 0)
+        self.assertEqual(second_rec['fact'], 0)
+
+    def test_scheme_a_remote_url_and_reconcile_backfill_for_bridge_sessions(self):
+        (self.directory / 'remote-settings.json').write_text(json.dumps({
+            'enabled': True, 'relay_url': 'https://jofun.net/tower', 'custom_slug': 'xuefanggang',
+        }))
+        ws_sid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        fg_sid = 'feishu-bridge-1'
+        self.row(ws_sid, status='completed', cwd='/code/PersonalAI/tower_agent_workspace/chat-9',
+                 project_root='/code/PersonalAI', title='代理工作区知微排查')
+        self.row(fg_sid, status='completed', source_kind='feishu_group', title='飞书群MR推进')
+        self.seed_old_exclusion(ws_sid)
+        self.seed_old_exclusion(fg_sid)
+        self.sent.clear()
+
+        def messages_for(board, sid, **kwargs):
+            if sid == ws_sid:
+                text = '已完成知微分析 agt_abcdef0123456789 并更新实验 6120665 待提审。'
+            else:
+                text = '已创建 MR https://code.byted.org/g/r/merge_requests/42 并完成回归验证。'
+            return {'messages': [
+                {'role': 'user', 'text': '处理任务', 'timestamp': self.now - 1},
+                {'role': 'assistant', 'text': text, 'timestamp': self.now},
+            ]}
+
+        with patch('tatai.core.todo_sink.evaluator.read_transcript', side_effect=messages_for):
+            first = self.service.reconcile_recent_sessions(now=self.now)
+            second = self.service.reconcile_recent_sessions(now=self.now + 1)
+
+        self.assertEqual((first['fact'], first['upsert']), (2, 2))
+        self.assertEqual(second['duplicate'], 4)
+        self.assertEqual(second['delivery']['batches'], 0)
+        ws_fact = next(e for e in self.sent if e['session_id'] == ws_sid and e['event_type'] == 'fact')
+        fg_fact = next(e for e in self.sent if e['session_id'] == fg_sid and e['event_type'] == 'fact')
+        self.assertEqual(ws_fact['source_url'], f'https://jofun.net/tower/xuefanggang/tasks/{ws_sid}')
+        self.assertEqual(ws_fact['uggt_urls'], ['http://uggt.bytedance.net/workbench?task=agt_abcdef0123456789'])
+        self.assertEqual(fg_fact['source_url'], f'https://jofun.net/tower/xuefanggang/?task={fg_sid}')
+        self.assertEqual(fg_fact['mr_urls'], ['https://code.byted.org/g/r/merge_requests/42'])
+        for sid in (ws_sid, fg_sid):
+            state = self.service.store.get_session_state(f'tower:mac:{sid}')
+            self.assertEqual((state['last_event_type'], state['last_trigger_reason']), ('close', 'l4_or_excluded'))

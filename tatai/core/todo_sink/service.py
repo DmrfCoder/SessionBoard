@@ -55,7 +55,9 @@ class TodoSinkService:
         self._enabled = self._load_config().enabled
 
     def _load_config(self):
-        return load_sink_config(self._config_path, env=self._env, default_port=paths.PORT)
+        return load_sink_config(
+            self._config_path, env=self._env, default_port=paths.PORT, data_dir=self.store.data_dir,
+        )
 
     def start(self):
         with self._lifecycle:
@@ -174,9 +176,12 @@ class TodoSinkService:
         return {item['store_key']: item for item in self.store.list_pending_outbox()
                 if item['node'] == config.node}
 
-    def _decision(self, sid, config, *, natural=False, now=None, hidden_deploys=None):
-        return evaluate_session_todo(self.board, sid, config=config, allow_natural_followup=natural,
-                                     model_classifier=self._model_classifier, now=now, hidden_deploys=hidden_deploys)
+    def _decision(self, sid, config, *, natural=False, live_fact=False, now=None, hidden_deploys=None):
+        return evaluate_session_todo(
+            self.board, sid, config=config, allow_natural_followup=natural,
+            allow_progress_fact=live_fact, model_classifier=self._model_classifier,
+            now=now, hidden_deploys=hidden_deploys,
+        )
 
     def _explicit_close(self, sid, config, reason):
         ctx = extract_session_context(self.board, sid, blacklist=config.privacy_blacklist, metadata_only=True)
@@ -334,12 +339,17 @@ class TodoSinkService:
                             yield self._settled(old, config, 'superseded', now)
             else:
                 for source in sources:
-                    yield self._decision(source, config, now=now)
+                    decision = self._decision(source, config, live_fact=True, now=now)
+                    yield decision
+                    if decision['kind'] not in ('excluded', 'close') and decision.get('progress_fact'):
+                        yield decision['progress_fact']
             return
 
         reason = detail.get('reason')
-        decision = self._decision(sid, config, natural=command_kind == 'evaluate' and reason in _NATURAL_REASONS,
-                                  now=now, hidden_deploys=hidden_deploys)
+        decision = self._decision(
+            sid, config, natural=command_kind == 'evaluate' and reason in _NATURAL_REASONS,
+            live_fact=True, now=now, hidden_deploys=hidden_deploys,
+        )
         trigger, event_type, seq = self._current(decision['session_id'], config, pending)
         if command_kind == 'watch':
             if (decision['kind'] == 'noop' and trigger == 'async_watch' and event_type == 'upsert'
@@ -354,6 +364,8 @@ class TodoSinkService:
             yield from decision.get('external_watches', ())
             if decision.get('completion_fact'):
                 yield decision['completion_fact']
+            elif decision.get('progress_fact'):
+                yield decision['progress_fact']
 
     def _drain_commands(self):
         commands = list(self._deferred_commands)
@@ -560,11 +572,15 @@ class TodoSinkService:
                 if decision is not None:
                     totals[self._apply(decision, config, pending, now, now, dry_run=dry_run)] += 1
                 if sid in recent and raw_decision['kind'] not in ('excluded', 'close'):
-                    natural = self._decision(sid, config, natural=True, now=now, hidden_deploys=hidden_deploys)
+                    natural = self._decision(
+                        sid, config, natural=True, live_fact=True, now=now, hidden_deploys=hidden_deploys,
+                    )
                     if natural['kind'] not in ('excluded', 'close'):
                         exits = list(natural.get('external_watches', ()))
                         if natural.get('completion_fact'):
                             exits.append(natural['completion_fact'])
+                        elif natural.get('progress_fact'):
+                            exits.append(natural['progress_fact'])
                         for extra in exits:
                             totals[self._apply(extra, config, pending, now, now, dry_run=dry_run)] += 1
             report.update(scanned=len(targets), **{key: totals[key] for key in

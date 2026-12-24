@@ -192,6 +192,137 @@ class ConfigTests(IsolatedCase):
         self.assertNotIn('X-Focus-Ingest-Token', scrubbed)
         self.assertEqual(config.scrub_secret_text('unknown transport secret'), '[REDACTED]')
 
+    def _write_remote_settings(self, directory, payload):
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / 'remote-settings.json'
+        path.write_text(json.dumps(payload), encoding='utf-8')
+        return path
+
+    def test_plan_a_remote_ui_base_url_resolution_priority_and_normalization(self):
+        mac_dir = self.home / 'Library' / 'Application Support' / 'Tower'
+        devbox_dir = self.home / '.tower-devbox'
+        board_dir = self.root / 'env-board'
+        explicit_data_dir = self.root / 'arg-board'
+
+        self._write_remote_settings(devbox_dir, {
+            'enabled': True, 'relay_url': 'wss://jofun.net/tower/v1/agent',
+            'custom_slug': 'xuefanggang-devbox', 'access_pin': 'pin-secret-1234',
+        })
+        env_base = {'HOME': str(self.home)}
+        for raw_ui in (None, '', 'http://127.0.0.1:50544', 'http://localhost:50544', 'http://[::1]:50544'):
+            cfg_path = self.settings() if raw_ui is None else self.settings(ui_base_url=raw_ui)
+            with self.subTest(raw_ui=raw_ui):
+                loaded = config.load_sink_config(cfg_path, env=env_base)
+                self.assertTrue(loaded.enabled)
+                self.assertEqual(loaded.ui_base_url, 'https://jofun.net/tower/xuefanggang-devbox')
+
+        # macOS Tower path takes precedence over Linux devbox path
+        self._write_remote_settings(mac_dir, {
+            'enabled': True, 'relay_url': 'https://jofun.net/tower/',
+            'custom_slug': 'xuefanggang', 'access_pin': 'pin-mac-9999',
+        })
+        cfg_path = self.settings()
+        loaded = config.load_sink_config(cfg_path, env=env_base)
+        self.assertEqual(loaded.ui_base_url, 'https://jofun.net/tower/xuefanggang')
+
+        # BOARD_DATA_DIR takes precedence over macOS Tower path
+        self._write_remote_settings(board_dir, {
+            'enabled': True, 'relay_url': 'ws://relay.example.test/tower/v1/agent/',
+            'custom_slug': 'env-slug',
+        })
+        loaded = config.load_sink_config(cfg_path, env={**env_base, 'BOARD_DATA_DIR': str(board_dir)})
+        self.assertEqual(loaded.ui_base_url, 'http://relay.example.test/tower/env-slug')
+
+        # Explicit data_dir takes highest precedence
+        self._write_remote_settings(explicit_data_dir, {
+            'enabled': True, 'relay_url': 'https://jofun.net/tower',
+            'custom_slug': 'data-dir-slug',
+        })
+        loaded = config.load_sink_config(
+            cfg_path, env={**env_base, 'BOARD_DATA_DIR': str(board_dir)}, data_dir=explicit_data_dir,
+        )
+        self.assertEqual(loaded.ui_base_url, 'https://jofun.net/tower/data-dir-slug')
+
+        # Explicit non-loopback ui_base_url is preserved and not overridden
+        explicit_cfg = self.settings(ui_base_url='https://custom.example.test/tower/')
+        loaded = config.load_sink_config(explicit_cfg, env=env_base, data_dir=explicit_data_dir)
+        self.assertTrue(loaded.enabled)
+        self.assertEqual(loaded.ui_base_url, 'https://custom.example.test/tower')
+
+        # Invalid non-empty ui_base_url still fails with invalid_ui_base_url
+        for bad_url in ('ftp://jofun.net/tower', 'http://127.0.0.1:50544/?q=1', 'http://127.0.0.1:50544/#frag'):
+            with self.subTest(bad_url=bad_url):
+                loaded = config.load_sink_config(self.settings(ui_base_url=bad_url), env=env_base, data_dir=explicit_data_dir)
+                self.assertFalse(loaded.enabled)
+                self.assertEqual(loaded.disabled_reason, 'invalid_ui_base_url')
+
+        # Disabled or absent remote-settings falls back to local default port
+        empty_home = self.root / 'empty-home'
+        empty_home.mkdir()
+        disabled_dir = self.root / 'disabled-remote'
+        self._write_remote_settings(disabled_dir, {
+            'enabled': False, 'relay_url': 'https://jofun.net/tower', 'custom_slug': 'xuefanggang',
+        })
+        loaded = config.load_sink_config(self.settings(), env={'HOME': str(empty_home)}, data_dir=disabled_dir, default_port=51234)
+        self.assertTrue(loaded.enabled)
+        self.assertEqual(loaded.ui_base_url, 'http://127.0.0.1:51234')
+
+    def test_remote_settings_cache_invalidation_symlink_and_pin_isolation(self):
+        remote_dir = self.root / 'cache-remote'
+        empty_home = self.root / 'cache-home'
+        empty_home.mkdir()
+        env = {'HOME': str(empty_home)}
+        cfg_path = self.settings()
+        pin = 'super-secret-access-pin-987654'
+
+        remote_file = self._write_remote_settings(remote_dir, {
+            'enabled': True, 'relay_url': 'https://jofun.net/tower',
+            'custom_slug': 'first-slug', 'access_pin': pin,
+        })
+        first = config.load_sink_config(cfg_path, env=env, data_dir=remote_dir)
+        self.assertEqual(first.ui_base_url, 'https://jofun.net/tower/first-slug')
+        self.assertNotIn(pin, repr(first))
+        self.assertNotIn(pin, json.dumps(first.__dict__))
+
+        # Modify slug -> cache invalidates immediately
+        self._write_remote_settings(remote_dir, {
+            'enabled': True, 'relay_url': 'https://jofun.net/tower',
+            'custom_slug': 'second-slug', 'access_pin': pin,
+        })
+        second = config.load_sink_config(cfg_path, env=env, data_dir=remote_dir)
+        self.assertEqual(second.ui_base_url, 'https://jofun.net/tower/second-slug')
+
+        # Disable remote settings -> falls back immediately
+        self._write_remote_settings(remote_dir, {
+            'enabled': False, 'relay_url': 'https://jofun.net/tower',
+            'custom_slug': 'second-slug', 'access_pin': pin,
+        })
+        disabled = config.load_sink_config(cfg_path, env=env, data_dir=remote_dir, default_port=50544)
+        self.assertEqual(disabled.ui_base_url, 'http://127.0.0.1:50544')
+
+        # Re-enable then delete -> falls back immediately
+        self._write_remote_settings(remote_dir, {
+            'enabled': True, 'relay_url': 'https://jofun.net/tower',
+            'custom_slug': 'third-slug', 'access_pin': pin,
+        })
+        self.assertEqual(config.load_sink_config(cfg_path, env=env, data_dir=remote_dir).ui_base_url,
+                         'https://jofun.net/tower/third-slug')
+        remote_file.unlink()
+        self.assertEqual(config.load_sink_config(cfg_path, env=env, data_dir=remote_dir, default_port=50544).ui_base_url,
+                         'http://127.0.0.1:50544')
+
+        # Symlinked remote-settings.json is rejected and pin never leaks
+        target = self.root / 'remote-target.json'
+        target.write_text(json.dumps({
+            'enabled': True, 'relay_url': 'https://jofun.net/tower',
+            'custom_slug': 'symlink-slug', 'access_pin': pin,
+        }), encoding='utf-8')
+        remote_file.symlink_to(target)
+        symlink_loaded = config.load_sink_config(cfg_path, env=env, data_dir=remote_dir, default_port=50544)
+        self.assertTrue(symlink_loaded.enabled)
+        self.assertEqual(symlink_loaded.ui_base_url, 'http://127.0.0.1:50544')
+        self.assertNotIn(pin, repr(symlink_loaded))
+
 
 class SchemaTests(IsolatedCase):
     def test_l4_bool_compatibility_and_self_meta_rejection(self):
@@ -290,10 +421,10 @@ class SchemaTests(IsolatedCase):
     def test_object_redacted_close_and_mixed_batch_boundaries(self):
         closed = schema.build_sanitized_excluded_close_event(node='devbox', session_id='session-1',
             event_seq=4, canonical_key='tower_watch:libra:6120665', ui_base_url='http://localhost:19001')
-        for field in ('topic_id', 'entity_anchors', 'mr_urls', 'settings_deploy_urls', 'artifacts'):
+        for field in ('topic_id', 'entity_anchors', 'mr_urls', 'settings_deploy_urls', 'uggt_urls', 'session_status', 'artifacts'):
             self.assertNotIn(field, closed)
             with self.assertRaises(ValueError):
-                schema.validate_event(dict(closed, **{field: []}))
+                schema.validate_event(dict(closed, **{field: 'running' if field == 'session_status' else []}))
         mixed = [event(), watch_event(), fact_event(), closed]
         self.assertEqual(len(schema.build_request_payload('devbox', mixed)['events']), 4)
         many = [fact_event(seq=i + 1, session_id=f's{i}') for i in range(51)]
@@ -307,14 +438,15 @@ class SchemaTests(IsolatedCase):
         with self.assertRaises(ValueError):
             schema.build_request_payload('devbox', [dict(exact[0], project_name=exact[0]['project_name'] + 'x'), *exact[1:]])
 
-    def test_all_fourteen_trigger_reasons_and_wrong_group(self):
-        self.assertEqual(len(schema.TRIGGER_REASONS), 14)
+    def test_all_fifteen_trigger_reasons_and_wrong_group(self):
+        self.assertEqual(len(schema.TRIGGER_REASONS), 15)
         self.assertEqual(schema.VALID_EVENT_TYPES, {'upsert', 'close', 'fact'})
+        self.assertEqual(schema.FACT_TRIGGER_REASONS, {'session_completed_fact', 'session_progress_fact'})
         for trigger in schema.TRIGGER_REASONS:
             if trigger == 'external_watch':
                 valid = watch_event()
-            elif trigger == 'session_completed_fact':
-                valid = fact_event()
+            elif trigger in schema.FACT_TRIGGER_REASONS:
+                valid = fact_event(trigger_reason=trigger)
             elif trigger == 'l4_or_excluded':
                 valid = schema.build_sanitized_excluded_close_event(node='devbox', session_id='s',
                     event_seq=1, ui_base_url='http://localhost:19001')
@@ -327,6 +459,78 @@ class SchemaTests(IsolatedCase):
                     schema.validate_event(dict(valid, event_type=kind))
         with self.assertRaises(ValueError):
             event(trigger_reason='invented')
+
+    def test_build_source_url_task_fallback_and_remote_slug(self):
+        uid = '12345678-1234-5678-1234-567812345678'
+        self.assertEqual(
+            schema.build_source_url('https://jofun.net/tower/xuefanggang/', uid),
+            f'https://jofun.net/tower/xuefanggang/tasks/{uid}',
+        )
+        self.assertEqual(
+            schema.build_source_url('https://jofun.net/tower/xuefanggang', 'custom/session 1'),
+            'https://jofun.net/tower/xuefanggang/?task=custom%2Fsession%201',
+        )
+        self.assertEqual(
+            schema.build_source_url('http://127.0.0.1:19001', 'session-1'),
+            'http://127.0.0.1:19001/?task=session-1',
+        )
+        self.assertEqual(
+            schema.build_source_url('https://jofun.net/tower/xuefanggang', uid, sanitized=True),
+            'https://jofun.net/tower/xuefanggang/',
+        )
+
+    def test_uggt_url_and_anchor_extraction_dedup_and_validation(self):
+        tid1 = 'agt_0123456789abcdef'
+        tid2 = 'agt_fedcba98765432100123456789abcdef'
+        https_url = f'https://uggt.bytedance.net/workbench?task={tid1}'
+        http_url = f'http://uggt.bytedance.net/workbench?task={tid2}'
+        # Explicit URL + bare ID of same task ID -> deduped, preferring explicit URL regardless of order
+        self.assertEqual(schema.extract_uggt_urls(f'单号 {tid1} 报告 {https_url}'), [https_url])
+        self.assertEqual(schema.extract_uggt_urls(f'报告 {https_url} 单号 {tid1}'), [https_url])
+        # Bare 16-32 hex ID auto-completes to http://uggt.bytedance.net/workbench?task=<id>
+        self.assertEqual(schema.extract_uggt_urls(f'知微分析 {tid2} 已产出'), [http_url])
+        self.assertEqual(
+            schema.extract_entity_anchors(f'uggt:{tid1} {https_url} {tid2}'),
+            [f'uggt:{tid1}', f'uggt:{tid2}'],
+        )
+        # Reject fake domains, wrong paths, multiple task params, credential queries, fragments, userinfo
+        bad_urls = (
+            f'https://uggt.bytedance.net.evil.com/workbench?task={tid1}',
+            f'https://uggt.bytedance.net/other?task={tid1}',
+            f'https://uggt.bytedance.net/workbench?task={tid1}&task={tid2}',
+            f'https://uggt.bytedance.net/workbench?task={tid1}&token=secret123',
+            f'https://uggt.bytedance.net/workbench?task={tid1}#frag',
+            f'https://user@uggt.bytedance.net/workbench?task={tid1}',
+        )
+        for bad in bad_urls:
+            with self.subTest(bad=bad):
+                self.assertEqual(schema.extract_uggt_urls(bad), [])
+                self.assertEqual(schema.extract_entity_anchors(bad), [])
+                with self.assertRaises(ValueError):
+                    schema.validate_event(dict(fact_event(), uggt_urls=[bad]))
+
+    def test_progress_fact_uggt_urls_session_status_and_redacted_close(self):
+        uggt_url = 'https://uggt.bytedance.net/workbench?task=agt_0123456789abcdef'
+        for status in ('running', 'waiting_confirmation', 'watching', 'completed', 'idle'):
+            with self.subTest(status=status):
+                built = fact_event(
+                    trigger_reason='session_progress_fact',
+                    session_status=status,
+                    uggt_urls=[uggt_url, uggt_url],
+                    entity_anchors=['uggt:agt_0123456789abcdef'],
+                )
+                self.assertEqual(built['trigger_reason'], 'session_progress_fact')
+                self.assertEqual(built['session_status'], status)
+                self.assertEqual(built['uggt_urls'], [uggt_url])
+        for bad_status in ('', 'paused', 'done', 123):
+            with self.subTest(bad_status=bad_status), self.assertRaises(ValueError):
+                schema.validate_event(dict(fact_event(trigger_reason='session_progress_fact'), session_status=bad_status))
+        closed = schema.build_sanitized_excluded_close_event(
+            node='devbox', session_id='s', event_seq=1, ui_base_url='https://jofun.net/tower/xuefanggang',
+        )
+        for forbidden, value in (('uggt_urls', [uggt_url]), ('session_status', 'running')):
+            with self.subTest(forbidden=forbidden), self.assertRaises(ValueError):
+                schema.validate_event(dict(closed, **{forbidden: value}))
 
     def test_text_limits_normalized_builders_and_strict_validator(self):
         built = event(title='x' * 151, summary='中' * 401)
@@ -524,11 +728,19 @@ class FilterTests(IsolatedCase):
                       'fixturepassword', 'fixturecookie', 'fixturebearer'):
             self.assertNotIn(value, safe)
 
-    def test_privacy_bridge_self_exclusions_still_block_classifiers(self):
-        for ctx in ({'privacy_excluded': True}, {'knowledge_excluded': True}, {'cwd': '/code/PersonalAI'},
-                    {'source_kind': 'feishu_group'}, {'workspace_kind': 'tower_agent_workspace'}):
-            self.assertEqual(filters.classify_external_watches(ctx, assistant_text='已启动实验6120665'), [])
-            self.assertIsNone(filters.classify_completion_fact(ctx, assistant_text='已完成修复'))
+    def test_minimal_exclusions_block_classifiers_while_bridge_and_workspace_pass(self):
+        for ctx in ({'privacy_excluded': True}, {'knowledge_excluded': True}, {'cwd': '/code/PersonalAI'}):
+            with self.subTest(blocked=ctx):
+                self.assertEqual(filters.classify_external_watches(ctx, assistant_text='已启动实验6120665'), [])
+                self.assertIsNone(filters.classify_completion_fact(ctx, assistant_text='已完成修复'))
+                self.assertIsNone(filters.classify_progress_fact(ctx, session_status='running', assistant_text='正在排查通知问题'))
+        for ctx in ({'source_kind': 'feishu_group'}, {'source_kind': 'feishu_dm'}, {'source_kind': 'manual'},
+                    {'workspace_kind': 'tower_agent_workspace'}, {'cwd': '/tmp/tower_agent_workspace/s'}):
+            with self.subTest(allowed=ctx):
+                self.assertFalse(filters.evaluate_exclusion(ctx).excluded)
+                self.assertEqual(len(filters.classify_external_watches(ctx, assistant_text='已启动实验6120665')), 1)
+                self.assertIsNotNone(filters.classify_completion_fact(ctx, assistant_text='已完成修复'))
+                self.assertIsNotNone(filters.classify_progress_fact(ctx, session_status='running', assistant_text='正在排查通知问题'))
         self.assertTrue(filters.evaluate_exclusion({'session_id': 's'},
                         blacklist={'excluded_session_ids': ['s']}).excluded)
 
@@ -545,16 +757,96 @@ class FilterTests(IsolatedCase):
             self.assertTrue(filters.evaluate_exclusion({flag: True}).excluded)
         self.assertTrue(filters.evaluate_exclusion({'topic_meta': {'excluded': True}}).excluded)
 
-    def test_self_meta_projects_topics_feishu_and_agent_workspace(self):
-        contexts = [{'cwd': '/code/PersonalAI'}, {'cwd': '/code/personal-ai'},
-                    {'topic_id': 'agent-loop-build'}, {'cwd': '/tmp/tower_agent_workspace/s'},
-                    {'is_tower_agent_workspace': True}, {'workspace_kind': 'tower_agent_workspace'}]
-        contexts += [{'topic_meta': {'source_kind': kind}} for kind in ('feishu_group', 'feishu_dm', 'manual')]
-        for ctx in contexts:
-            with self.subTest(ctx=ctx):
+    def test_self_meta_exclusions_and_bridge_workspace_detection(self):
+        for ctx in ({'cwd': '/code/PersonalAI'}, {'cwd': '/code/personal-ai'}, {'topic_id': 'agent-loop-build'}):
+            with self.subTest(self_meta=ctx):
                 result = filters.evaluate_exclusion(ctx)
                 self.assertTrue(result.excluded)
                 self.assertTrue(result.is_self_meta)
+                self.assertEqual(result.reasons, ('personalai_or_agent_loop',))
+
+        # PersonalAI/tower_agent_workspace/* must NOT be misclassified as personalai_or_agent_loop
+        nested_workspace = {
+            'cwd': '/code/PersonalAI/tower_agent_workspace/task-1',
+            'project_root': '/code/PersonalAI',
+            'project_name': 'PersonalAI',
+        }
+        nested_decision = filters.evaluate_exclusion(nested_workspace)
+        self.assertFalse(nested_decision.excluded)
+        self.assertFalse(nested_decision.is_self_meta)
+        self.assertTrue(filters.is_bridge_workspace_session(nested_workspace))
+
+        # Bridge/workspace contexts are not excluded, and is_bridge_workspace_session identifies them accurately
+        bridge_cases = [
+            ({'cwd': '/tmp/tower_agent_workspace/s'}, True),
+            ({'is_tower_agent_workspace': True}, True),
+            ({'workspace_kind': 'tower_agent_workspace'}, True),
+            ({'topic_meta': {'source_kind': 'feishu_group'}}, True),
+            ({'topic_meta': {'source_kind': 'feishu_dm'}}, True),
+            ({'topic_meta': {'source_kind': 'manual'}}, False),
+            ({'cwd': '/code/normal-project', 'project_name': 'demo'}, False),
+        ]
+        for ctx, expected_bridge in bridge_cases:
+            with self.subTest(ctx=ctx):
+                decision = filters.evaluate_exclusion(ctx)
+                self.assertFalse(decision.excluded)
+                self.assertFalse(decision.is_self_meta)
+                self.assertIs(filters.is_bridge_workspace_session(ctx), expected_bridge)
+
+    def test_completion_and_progress_fact_positive_and_negative_matrix(self):
+        tid = 'agt_0123456789abcdef'
+        uggt_url = f'http://uggt.bytedance.net/workbench?task={tid}'
+
+        # Completion fact positives: uggt / MR / Libra / investigation / code fix with session_status
+        comp_uggt = filters.classify_completion_fact(
+            {'title': '知微厂商分析'},
+            assistant_text=f'知微分析单 {tid} 排查结论已输出，定位到系统通知折叠逻辑',
+            session_status='completed',
+        )
+        self.assertIsNotNone(comp_uggt)
+        self.assertEqual(comp_uggt['trigger_reason'], 'session_completed_fact')
+        self.assertEqual(comp_uggt['session_status'], 'completed')
+        self.assertEqual(comp_uggt['uggt_urls'], [uggt_url])
+        self.assertIn(f'uggt:{tid}', comp_uggt['entity_anchors'])
+
+        comp_mr = filters.classify_completion_fact(
+            {}, assistant_text=f'提交 MR 42 修复回退路径 {MR_URL}', session_status='idle',
+        )
+        self.assertIsNotNone(comp_mr)
+        self.assertEqual(comp_mr['session_status'], 'idle')
+        self.assertEqual(comp_mr['mr_urls'], [MR_URL])
+
+        # Progress fact positives: running / waiting_confirmation / watching
+        for status, text in (
+            ('running', f'正在排查知微单 {tid}，已定位到厂商广播拦截入口'),
+            ('waiting_confirmation', f'等待确认卡：请确认是否合并 {MR_URL} 并推进实验6120665'),
+            ('watching', '观察中：实验6120665 灰度放量指标平稳，继续核验次日留存'),
+        ):
+            with self.subTest(status=status):
+                pf = filters.classify_progress_fact({'title': '推进任务'}, session_status=status, assistant_text=text)
+                self.assertIsNotNone(pf)
+                self.assertEqual(pf['trigger_reason'], 'session_progress_fact')
+                self.assertEqual(pf['session_status'], status)
+                if status == 'running':
+                    self.assertEqual(pf['uggt_urls'], [uggt_url])
+                    self.assertIn(f'uggt:{tid}', pf['entity_anchors'])
+
+        # Strict anti-false-positive matrix for both progress and completion facts
+        negatives = [
+            ('pure_question', {}, '修复是指解决代码缺陷', '什么是修复'),
+            ('pure_discussion_with_refs', {}, f'纯方案讨论：对比实验6120665和知微 {tid} 的架构取舍', ''),
+            ('pure_failure_with_one_liner', {'summary_one_liner': '正在排查通知问题'}, '定位失败', ''),
+            ('user_only_refs_no_progress', {}, '好的，收到', f'请看 1223_honor.txt 和 {tid}'),
+            ('empty_shell', {'title': 'Example'}, '', ''),
+        ]
+        for label, ctx, assistant_text, user_text in negatives:
+            with self.subTest(label=label):
+                self.assertIsNone(filters.classify_progress_fact(
+                    ctx, session_status='running', assistant_text=assistant_text, user_text=user_text,
+                ))
+                self.assertIsNone(filters.classify_completion_fact(
+                    ctx, assistant_text=assistant_text, user_text=user_text,
+                ))
 
     def test_five_negative_categories_never_create_todos(self):
         for text in ('纯问答：请合并 Codebase MR 42', '纯方案讨论：请合并 Codebase MR 42',
@@ -951,7 +1243,8 @@ class EvaluatorTests(IsolatedCase):
                    exists=True, archived=False, team={}, worktree={}, waiting_confirmation=False,
                    batch_history=[], related_ids={'s'}, integration_job={}, active_watches=[],
                    confirmation_at=120, completed_at=120, integrator_status='deploying', integrator_active_batch_id='b',
-                   status='completed', goal_ledger={'items': []}, title='Release', project_name='tower')
+                   status='completed', goal_ledger={'items': []}, title='Release', project_name='tower',
+                   source_rows={})
         ctx.update(changes)
         return ctx
 

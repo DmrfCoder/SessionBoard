@@ -381,10 +381,10 @@ class TodoSinkMockE2E(unittest.TestCase):
         waiting = self.row(status='completed', pending_questions=[{'created_at': int(self.now) - 30}])
         sid = self.row(status='completed')
         self.board.session_topics[sid] = {'topic_key': 'tower-fixture'}
-        with patch('tatai.core.todo_sink.evaluator.read_transcript') as transcript:
+        with patch('tatai.core.todo_sink.evaluator.read_transcript', return_value={'messages': []}) as transcript:
             self.emit(waiting, 'completed')
             self.drain()
-            transcript.assert_not_called()
+            transcript.assert_called_once()
             self.model.assert_not_called()
             for text in denied:
                 transcript.return_value = {'messages': [{'role': 'assistant', 'text': text + '。' + action}]}
@@ -537,9 +537,7 @@ class TodoSinkMockE2E(unittest.TestCase):
         self.write_config(excluded_session_ids=[private])
         excluded = [private]
         for metadata in (
-            {'privacy_excluded': True}, {'cwd': '/work/PersonalAI'},
-            {'topic_key': 'agent-loop-private'}, {'source_kind': 'feishu_group'},
-            {'source_kind': 'feishu_dm'}, {'source_kind': 'manual'}, {'cwd': '/work/tower_agent_workspace/demo'},
+            {'privacy_excluded': True}, {'cwd': '/work/PersonalAI'}, {'topic_key': 'agent-loop-private'},
         ):
             excluded.append(self.row(needs_input=True, **metadata))
         for sid in excluded:
@@ -554,6 +552,8 @@ class TodoSinkMockE2E(unittest.TestCase):
         event = self.latest(allowed, 'waiting_confirmation', 'action_now')
         self.assertIn('mr_urls', event)
         self.assertIn('topic_id', event)
+        self.assertEqual(len(self.receiver.facts), 1)
+        self.assertEqual(self.receiver.facts[0]['trigger_reason'], 'session_progress_fact')
         self.write_config(excluded_session_ids=[private, allowed])
         self.emit(allowed)
         self.drain()
@@ -562,9 +562,11 @@ class TodoSinkMockE2E(unittest.TestCase):
                          ('Excluded session', '', 'excluded', self.ui + '/'))
         self.assertFalse({'topic_id', 'entity_anchors', 'mr_urls'} & close.keys())
         self.assertNotIn('private lane', json.dumps(close))
+        self.assertEqual(self.receiver.facts, [])
+        count = len(self.receiver.received)
         self.emit(allowed)
         self.drain()
-        self.assertEqual(len(self.receiver.received), 2)
+        self.assertEqual(len(self.receiver.received), count)
 
     def test_settled_only_supersedes_same_project_and_branch(self):
         old, new, foreign = (self.row() for _ in range(3))
@@ -621,7 +623,8 @@ class TodoSinkMockE2E(unittest.TestCase):
         chat = self.row(status='completed')
         with patch('tatai.core.todo_sink.evaluator.read_transcript', return_value={'messages': []}) as transcript:
             result = self.reconcile()
-            self.assertEqual({call.args[1] for call in transcript.call_args_list}, {chat})
+            self.assertEqual({call.args[1] for call in transcript.call_args_list},
+                             {waiting, blocked, deploying, watched, chat})
         self.assertEqual((result['days'], result['upsert'], result['close']), (14, 4, 3))
         self.assertEqual((result['delivery']['accepted'], result['delivery']['upserted'],
                           result['delivery']['closed'], result['delivery']['pending']), (7, 4, 3, 0))
@@ -848,9 +851,13 @@ class TodoSinkMockE2E(unittest.TestCase):
         self.latest(sid, 'l4_or_excluded')
 
     def test_unsafe_exit_metadata_never_reads_or_sends(self):
+        blacklisted = self.row(status='completed')
+        self.write_config(excluded_session_ids=[blacklisted])
+        sids = [blacklisted]
         for fields in (dict(privacy_excluded=True), dict(cwd='/project/PersonalAI'),
-                       dict(source_kind='feishu_group'), dict(is_tower_agent_workspace=True)):
-            sid = self.row(status='completed', **fields)
+                       dict(topic_key='agent-loop-private')):
+            sids.append(self.row(status='completed', **fields))
+        for sid in sids:
             with self.exit_transcript('已启动实验 6120665。已完成修复验证。') as read, \
                  patch('tatai.core.todo_sink.evaluator.goal_ledger.get_session_ledger') as ledger:
                 self.emit(sid, 'completed'); self.drain()
@@ -1008,3 +1015,88 @@ class TodoSinkMockE2E(unittest.TestCase):
         with patch('tatai.core.todo_sink.evaluator.read_transcript', side_effect=messages):
             again = self.service.reconcile_recent_sessions(now=self.now+1)
         self.assertEqual((again['duplicate'], again['delivery']['batches']), (3, 0))
+
+    def test_startup_scheme_a_bridge_workspace_and_uggt_live_facts_e2e(self):
+        remote_pin = 'pin-secret-never-leak'
+        (self.folder / 'remote-settings.json').write_text(json.dumps({
+            'enabled': True, 'relay_url': 'https://jofun.net/tower',
+            'custom_slug': 'xuefanggang', 'access_pin': remote_pin,
+        }))
+        ws_running = self.row(
+            status='running', cwd='/work/PersonalAI/tower_agent_workspace/chat-1',
+            project_root='/work/PersonalAI', title='代理工作区知微排查',
+        )
+        fg_done = self.row(status='completed', source_kind='feishu_group', title='飞书群实验与知微推进')
+        non_uuid = self.row('manual-non-uuid-1', status='completed', source_kind='manual', title='手工非UUID任务')
+        self_repo = self.row(status='completed', cwd='/work/PersonalAI', title='PersonalAI主仓')
+        blacklisted = self.row(status='completed', title='隐私黑名单会话')
+        self.write_config(excluded_session_ids=[blacklisted])
+
+        uggt_bare = 'agt_0123456789abcdef'
+        uggt_explicit = 'https://uggt.bytedance.net/workbench?task=agt_fedcba9876543210'
+        completed = Event()
+        self.service = self.new_service(startup_reconcile_delay=0)
+        self.board._todo_sink = self.service
+        self.addCleanup(self.service.stop)
+        original = self.service.reconcile_recent_sessions
+
+        def reconcile(**kwargs):
+            result = original(**kwargs)
+            completed.set()
+            return result
+
+        def messages(board, sid, **kwargs):
+            self.assertNotIn(sid, (self_repo, blacklisted))
+            if sid == ws_running:
+                text = f'正在排查通知回调异常，已提交知微单 {uggt_bare} 并抓取系统日志。'
+            elif sid == fg_done:
+                text = (f'已更新实验 6120665 配置并保存，当前未启动待提审。'
+                        f'知微报告 {uggt_explicit} 已核验完成。请你在主仓授权合回 MR 42。')
+            else:
+                text = '已完成推送链路回归验证并归档产物 1223_honor.txt。'
+            return {'messages': [
+                dict(role='user', text='排查任务进展', timestamp=self.now - 1),
+                dict(role='assistant', text=text, timestamp=self.now),
+            ]}
+
+        with patch('tatai.core.todo_sink.evaluator.read_transcript', side_effect=messages) as read, \
+             patch.object(self.service, 'reconcile_recent_sessions', side_effect=reconcile) as startup:
+            self.service.start()
+            self.assertTrue(completed.wait(3))
+            self.service.stop()
+            startup.assert_called_once_with(days=14, flush=True)
+            self.assertEqual({call.args[1] for call in read.call_args_list}, {ws_running, fg_done, non_uuid})
+
+        facts_by_sid = {f['session_id']: f for f in self.receiver.facts}
+        self.assertEqual(set(facts_by_sid), {ws_running, fg_done, non_uuid})
+        self.assertNotIn(f'tower:mac:{ws_running}', self.receiver.latest)
+        self.assertNotIn(f'tower:mac:{fg_done}', self.receiver.latest)
+        self.assertNotIn(f'tower:mac:{non_uuid}', self.receiver.latest)
+        self.assertFalse({self_repo, blacklisted} & {e['session_id'] for e in self.receiver.received})
+
+        ws_fact = facts_by_sid[ws_running]
+        self.assertEqual((ws_fact['trigger_reason'], ws_fact['session_status']),
+                         ('session_progress_fact', 'running'))
+        self.assertEqual(ws_fact['source_url'], f'https://jofun.net/tower/xuefanggang/tasks/{ws_running}')
+        self.assertEqual(ws_fact['uggt_urls'], [f'http://uggt.bytedance.net/workbench?task={uggt_bare}'])
+        self.assertIn(f'uggt:{uggt_bare}', ws_fact['entity_anchors'])
+
+        fg_fact = facts_by_sid[fg_done]
+        self.assertEqual((fg_fact['trigger_reason'], fg_fact['session_status']),
+                         ('session_completed_fact', 'completed'))
+        self.assertEqual(fg_fact['source_url'], f'https://jofun.net/tower/xuefanggang/tasks/{fg_done}')
+        self.assertEqual(fg_fact['uggt_urls'], [uggt_explicit])
+        self.assertIn('uggt:agt_fedcba9876543210', fg_fact['entity_anchors'])
+
+        watch = self.receiver.latest['tower_watch:libra:6120665']
+        self.assertEqual((watch['event_type'], watch['tier'], watch['source_url']),
+                         ('upsert', 'action_now', f'https://jofun.net/tower/xuefanggang/tasks/{fg_done}'))
+
+        manual_fact = facts_by_sid[non_uuid]
+        self.assertEqual(manual_fact['trigger_reason'], 'session_completed_fact')
+        self.assertEqual(manual_fact['source_url'], f'https://jofun.net/tower/xuefanggang/?task={non_uuid}')
+        self.assertNotIn(remote_pin, json.dumps(self.receiver.received, ensure_ascii=False))
+
+        with patch('tatai.core.todo_sink.evaluator.read_transcript', side_effect=messages):
+            again = self.service.reconcile_recent_sessions(now=self.now + 1)
+        self.assertEqual((again['duplicate'], again['delivery']['batches']), (4, 0))
