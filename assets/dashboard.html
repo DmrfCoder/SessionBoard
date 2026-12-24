@@ -46020,7 +46020,8 @@ function drawWorktreeDetail(state){
   const busySessionId=visiblePeer?.visible!==false&&visiblePeer?.session_id&&visiblePeer.session_id!==task.session_id&&
     tasks.some(item=>item.session_id===visiblePeer.session_id)?visiblePeer.session_id:null;
   const blockedDuration=blocked?worktreeBlockedDuration(autoMerge.blocked_at):'';
-  const signature=JSON.stringify([wt,wt?.deploy_callback,wt?.deploy_terminal_notice,waiting,warning,detail,job,activeLease,leasePeer,blockedDuration,running,deployRunning,
+  const deployWarningMessage=wt?.deploy_handoff_warning?.message?.trim();
+  const signature=JSON.stringify([wt,wt?.deploy_callback,wt?.deploy_terminal_notice,deployWarningMessage,waiting,warning,detail,job,activeLease,leasePeer,blockedDuration,running,deployRunning,
     notice,busy,state.noticeError,state.progress,autoMergeRequest?.checked,deploySessionId,postCommit,busySessionId]);
   if(state.drawn===signature)return;
   state.drawn=signature;
@@ -46142,12 +46143,14 @@ function drawWorktreeDetail(state){
       }
       bar.append(leaseBanner)
     }
-    if(autoMerge?.state==='skipped'&&autoMerge?.reason==='model_held'&&!isMerged&&!notice){
+    const showHeld=autoMerge?.state==='skipped'&&autoMerge.reason==='model_held'&&!isMerged&&!notice;
+    const showSkipped=autoMerge?.state==='skipped'&&mergeBlocker==='user_skipped'&&!notice;
+    if(showHeld){
       const held=worktreeNode('div',autoMerge.message||'改动暂留隔离分支（本轮未触发合回）','worktree-hint');
       held.setAttribute('role','status');
       bar.append(held)
     }
-    if(autoMerge?.state==='skipped'&&mergeBlocker==='user_skipped'&&!notice){
+    if(showSkipped){
       const skipped=worktreeNode('div',autoMerge.message||'已跳过本轮自动合回','worktree-hint');
       skipped.setAttribute('role','status');
       bar.append(skipped)
@@ -46196,6 +46199,12 @@ function drawWorktreeDetail(state){
       const line=worktreeNode('div',[worktreeBatchName(terminalNotice.batch_seq)+result,terminalNotice.summary]
         .filter(Boolean).join(' · '),'worktree-alert'+(blockedBatch?'':' worktree-lifecycle-neutral'));
       line.setAttribute('role',blockedBatch?'alert':'status');
+      bar.append(line)
+    }
+    const alreadyShown=(showHeld||showSkipped)&&autoMerge.message?.trim()===deployWarningMessage;
+    if(deployWarningMessage&&!alreadyShown){
+      const line=worktreeNode('div',deployWarningMessage,'worktree-alert');
+      line.setAttribute('role','alert');
       bar.append(line)
     }
     if(wt.status==='cleaned'&&wt.gc?.reason){

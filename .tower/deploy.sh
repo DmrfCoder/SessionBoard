@@ -35,7 +35,11 @@ if [ -z "$PYTHON_BIN" ]; then
     echo "deploy: 需要 Python 3.11 或更高版本" >&2
     exit 1
 fi
-make build-check
+if ! make build-check; then
+    echo "deploy: assets/dashboard.html 与 web/src 不一致，自动重新构建"
+    make build
+    make build-check
+fi
 
 cloud_url='https://jofun.net/tower/'
 ota_url="${cloud_url}releases/latest.json"
