@@ -28,7 +28,8 @@ _NATURAL_REASONS = (None, 'updated', 'completed', 'natural_stop', 'idle')
 
 class TodoSinkService:
     def __init__(self, board, *, data_dir=None, config_path=None, env=None, model_classifier=None,
-                 post_fn=None, backoff_base=2.0, backoff_cap=300.0, http_timeout=4.5):
+                 post_fn=None, backoff_base=2.0, backoff_cap=300.0, http_timeout=4.5,
+                 startup_reconcile=True, startup_reconcile_delay=2.0):
         self.board = board
         self.store = TodoSinkStore(paths.DATA_DIR if data_dir is None else data_dir)
         self._config_path = config_path
@@ -38,6 +39,9 @@ class TodoSinkService:
         self._backoff_base = max(0.1, backoff_base)
         self._backoff_cap = max(self._backoff_base, backoff_cap)
         self._http_timeout = min(MAX_HTTP_TIMEOUT_SECONDS, max(0.1, http_timeout))
+        self._startup_reconcile = bool(startup_reconcile)
+        self._startup_reconcile_delay = max(0.0, float(startup_reconcile_delay))
+        self._startup_reconcile_at = None
         self._queue = queue.SimpleQueue()
         self._retry_command = None
         self._deferred_commands = deque()
@@ -67,6 +71,8 @@ class TodoSinkService:
                     unsubscribe = subscribe(callback)
                     if callable(unsubscribe):
                         self._unsubscribers.append(unsubscribe)
+            self._startup_reconcile_at = (time.monotonic() + self._startup_reconcile_delay
+                                          if self._startup_reconcile else None)
             self._worker = threading.Thread(target=self._run, name='todo-sink-worker', daemon=True)
             self._worker.start()
 
@@ -74,6 +80,7 @@ class TodoSinkService:
         with self._lifecycle:
             with self._submit_lock:
                 self._stop.set()
+                self._startup_reconcile_at = None
             for unsubscribe in self._unsubscribers:
                 unsubscribe()
             self._unsubscribers.clear()
@@ -142,7 +149,14 @@ class TodoSinkService:
                     if processed.get('enabled') and not processed.get('errors') and not self._queue.empty():
                         continue
                     break
-                delivery = self.flush_once()
+                delivery = None
+                reconcile_at = self._startup_reconcile_at
+                if reconcile_at is not None and time.monotonic() >= reconcile_at:
+                    self._startup_reconcile_at = None
+                    reconcile_report = self.reconcile_recent_sessions(days=14, flush=True)
+                    delivery = reconcile_report.get('delivery')
+                if delivery is None:
+                    delivery = self.flush_once()
                 delay = self.store.next_due_delay() if delivery.get('pending') else None
                 if delivery.get('backoff') or processed.get('errors') or delay == 0:
                     delay = min(self._backoff_base, delay) if delay else self._backoff_base
@@ -151,6 +165,9 @@ class TodoSinkService:
                 if self._stop.is_set():
                     break
                 wait = self._backoff_base
+            reconcile_at = self._startup_reconcile_at
+            if reconcile_at is not None:
+                wait = min(wait, max(0.0, reconcile_at - time.monotonic()))
             self._wake.wait(wait)
 
     def _pending(self, config):
@@ -520,11 +537,20 @@ class TodoSinkService:
             fact_sessions = self.store.list_pushed_fact_session_ids(node=config.node) if has_db else []
             targets = dict.fromkeys([*sorted(recent), *fact_sessions, *(row['session_id'] for row in active),
                                      *(item['event']['session_id'] for item in pending.values())])
+            hidden_deploys = _hidden_deploys(self.board)
             for sid in targets:
-                decision = self._decision(sid, config, now=now)
-                decision = self._reconcile_decision(decision, config, pending, recent=sid in recent, now=now)
+                raw_decision = self._decision(sid, config, now=now, hidden_deploys=hidden_deploys)
+                decision = self._reconcile_decision(raw_decision, config, pending, recent=sid in recent, now=now)
                 if decision is not None:
                     totals[self._apply(decision, config, pending, now, now, dry_run=dry_run)] += 1
+                if sid in recent and raw_decision['kind'] not in ('excluded', 'close'):
+                    natural = self._decision(sid, config, natural=True, now=now, hidden_deploys=hidden_deploys)
+                    if natural['kind'] not in ('excluded', 'close'):
+                        exits = list(natural.get('external_watches', ()))
+                        if natural.get('completion_fact'):
+                            exits.append(natural['completion_fact'])
+                        for extra in exits:
+                            totals[self._apply(extra, config, pending, now, now, dry_run=dry_run)] += 1
             report.update(scanned=len(targets), **{key: totals[key] for key in
                                                   ('upsert', 'close', 'dropped', 'duplicate', 'noop', 'fact')})
             if flush and not dry_run:

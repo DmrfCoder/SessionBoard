@@ -619,9 +619,9 @@ class TodoSinkMockE2E(unittest.TestCase):
         self.assertEqual((watch['status'], watch['created_at']), ('active', watch_created))
         old = self.row(needs_approval=True, updated_at=older)
         chat = self.row(status='completed')
-        with patch('tatai.core.todo_sink.evaluator.read_transcript') as transcript:
+        with patch('tatai.core.todo_sink.evaluator.read_transcript', return_value={'messages': []}) as transcript:
             result = self.reconcile()
-            transcript.assert_not_called()
+            self.assertEqual({call.args[1] for call in transcript.call_args_list}, {chat})
         self.assertEqual((result['days'], result['upsert'], result['close']), (14, 4, 3))
         self.assertEqual((result['delivery']['accepted'], result['delivery']['upserted'],
                           result['delivery']['closed'], result['delivery']['pending']), (7, 4, 3, 0))
@@ -924,3 +924,35 @@ class TodoSinkMockE2E(unittest.TestCase):
         count = len(self.receiver.received)
         self.emit(sid, 'updated'); self.drain()
         self.assertEqual(len(self.receiver.received), count)
+
+    def test_startup_historical_exits_backfill_once(self):
+        honor = self.row(status='completed', cwd='/project/Push_Android_L3')
+        draft = self.row(status='completed', cwd='/project/Push_Android_L3')
+        old = self.row(status='completed', updated_at=self.now-20*86400)
+        completed = Event()
+        service = self.new_service(startup_reconcile_delay=0)
+        self.service = service; self.board._todo_sink = service
+        self.addCleanup(service.stop)
+        original = service.reconcile_recent_sessions
+        def reconcile(**kwargs):
+            result = original(**kwargs); completed.set(); return result
+        def messages(board, sid, **kwargs):
+            text = ('已完成 PushSDK 3.9.49-rc.1.1-bugfix 升级并推送分支 rc/develop。' if sid==honor else
+                    '已更新实验 6120665 配置并回读核验生效，当前未启动待提审。')
+            return {'messages': [dict(role='user', text='排查 1223_honor.txt', timestamp=self.now-1),
+                                 dict(role='assistant', text=text, timestamp=self.now)]}
+        with patch.object(service, 'reconcile_recent_sessions', side_effect=reconcile) as reconcile_mock, \
+             patch('tatai.core.todo_sink.evaluator.read_transcript', side_effect=messages) as read:
+            before = time.monotonic(); service.start()
+            self.assertLess(time.monotonic()-before, .5)
+            self.assertTrue(completed.wait(3))
+            service.stop()
+            reconcile_mock.assert_called_once_with(days=14, flush=True)
+            self.assertEqual({call.args[1] for call in read.call_args_list}, {honor, draft})
+        self.assertEqual(len(self.receiver.facts), 2)
+        self.assertEqual(self.receiver.latest['tower_watch:libra:6120665']['tier'], 'action_now')
+        self.assertNotIn(f'tower:mac:{old}', self.receiver.latest)
+        with patch('tatai.core.todo_sink.evaluator.read_transcript', side_effect=messages):
+            result = service.reconcile_recent_sessions(now=self.now)
+        self.assertEqual(result['duplicate'], 3)
+        self.assertEqual(result['delivery']['accepted'], 0)

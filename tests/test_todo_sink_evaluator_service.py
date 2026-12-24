@@ -136,7 +136,9 @@ class TodoSinkTest(unittest.TestCase):
             {'role': 'assistant', 'text': '保密的原始正文。请你在主仓授权合回 MR 42。'},
         ]}) as transcript:
             self.service.reconcile_recent_sessions(now=self.now, flush=False)
-            transcript.assert_not_called()
+            transcript.assert_called_once()
+            self.assertFalse(self.service.store.list_pending_outbox())
+            transcript.reset_mock()
             self.service.notify_session_changed('s', reason='completed')
             self.step(1)
             transcript.assert_called_once()
@@ -612,6 +614,82 @@ class TodoSinkExitTests(unittest.TestCase):
                                  ['https://code.byted.org/g/r/merge_requests/42'])
                 self.assertEqual(next(e for e in watches if 'settings_deploy' in e['canonical_key'])['settings_deploy_urls'],
                                  ['https://settings.bytedance.net/deploy/900123'])
+
+    def historical_messages(self, sid):
+        text = ('已完成 PushSDK 3.9.49-rc.1.1-bugfix 升级并推送远端分支 rc/develop。' if sid == 'honor'
+                else '已更新实验 6120665 并回读核验生效，目前未启动，待提审。')
+        return {'messages': [dict(role='user', text='处理 1223_honor.txt', timestamp=self.now-1),
+                             dict(role='assistant', text=text, timestamp=self.now)]}
+
+    def test_historical_backfill_duplicate_and_closed_main_preserved(self):
+        for sid in ('honor', 'draft', 'old'):
+            self.row(sid, status='completed', cwd='/project/Push_Android_L3',
+                     updated_at=self.now - 20*86400 if sid == 'old' else self.now)
+        cfg = self.service._load_config(); pending = {}
+        main = dict(kind='upsert', session_id='draft', is_l4=False, is_self_meta=False,
+                    event_occurred_at=self.now, event_fields=dict(title='Approve', project_name='demo',
+                    tier='action_now', trigger_reason='session_followup', next_action='Approve MR'))
+        self.service._apply(main, cfg, pending, self.now, self.now)
+        self.service.flush_once(now=self.now)
+        self.service.notify_user_replied('draft'); self.step(1)
+        with patch('tatai.core.todo_sink.evaluator.read_transcript',
+                   side_effect=lambda board, sid, **kw: self.historical_messages(sid)) as read:
+            first = self.service.reconcile_recent_sessions(now=self.now+2)
+            self.assertEqual({call.args[1] for call in read.call_args_list}, {'draft', 'honor'})
+            second = self.service.reconcile_recent_sessions(now=self.now+3)
+        self.assertEqual((first['upsert'], first['fact']), (1, 2))
+        self.assertEqual(second['duplicate'], 3)
+        self.assertEqual(second['delivery']['accepted'], 0)
+        self.assertEqual(self.service.store.get_session_state('tower:mac:draft')['last_event_type'], 'close')
+        self.assertEqual(self.service.store.get_session_state('tower:mac:draft')['last_trigger_reason'], 'user_replied')
+        self.assertFalse(any(e['session_id']=='old' for e in self.sent))
+        for sid in ('honor', 'draft'):
+            self.board.sessions[sid]['privacy_excluded'] = True
+        with patch('tatai.core.todo_sink.evaluator.read_transcript') as read:
+            self.service.reconcile_recent_sessions(now=self.now+4); read.assert_not_called()
+        self.assertFalse(self.service.store.list_pushed_active())
+        self.assertFalse(self.service.store.list_pushed_fact_session_ids())
+
+    def test_reconcile_unsafe_and_archived_skip_natural_reads(self):
+        cases = [dict(is_l4=True), dict(cwd='/project/Push_Android2'), dict(privacy_excluded=True),
+                 dict(cwd='/project/PersonalAI')]
+        for index, fields in enumerate(cases):
+            self.row(f'unsafe-{index}', status='completed', **fields)
+        self.row('archived', status='completed')
+        self.board.archived_sessions['archived'] = self.now
+        with patch('tatai.core.todo_sink.evaluator.read_transcript') as read, \
+             patch('tatai.core.todo_sink.evaluator.goal_ledger.get_session_ledger') as ledger:
+            result = self.service.reconcile_recent_sessions(now=self.now)
+            read.assert_not_called(); ledger.assert_not_called()
+        self.assertEqual(result['fact'], 0)
+        self.assertFalse(self.sent)
+
+    def test_startup_background_once_and_nonblocking_stop_delay(self):
+        entered, release, flushed = threading.Event(), threading.Event(), threading.Event()
+        service = TodoSinkService(self.board, data_dir=self.directory, config_path=self.config, env={},
+                                  startup_reconcile_delay=0)
+        self.addCleanup(service.stop)
+        self.addCleanup(release.set)
+        def reconcile(**kwargs):
+            entered.set(); release.wait(2)
+            return {'delivery': {'pending': 0}}
+        with patch.object(service, 'reconcile_recent_sessions', side_effect=reconcile) as reconcile_mock, \
+             patch.object(service, 'flush_once', side_effect=lambda: (flushed.set() or {'pending': 0})):
+            import time
+            before = time.monotonic(); service.start()
+            self.assertLess(time.monotonic()-before, .5)
+            self.assertTrue(entered.wait(2))
+            release.set(); service._wake.set()
+            self.assertTrue(flushed.wait(2))
+            service.stop()
+            reconcile_mock.assert_called_once_with(days=14, flush=True)
+        delayed = TodoSinkService(self.board, data_dir=self.directory, config_path=self.config, env={},
+                                  startup_reconcile_delay=60)
+        with patch.object(delayed, 'reconcile_recent_sessions') as reconcile_mock:
+            before = time.monotonic(); delayed.start(); delayed.stop()
+            self.assertLess(time.monotonic()-before, .5)
+            reconcile_mock.assert_not_called()
+            self.assertIsNone(delayed._startup_reconcile_at)
 
     def test_draft_action_now_and_fact(self):
         self.complete('已经给新实验 `6120665` 加上了「抖音版本 `>= 41.0.0`」的过滤条件并回读核验生效，目前仍保持未启动/待提审状态（未切线上流量）。均未启动或提交审批。')
