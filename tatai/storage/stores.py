@@ -1,10 +1,11 @@
 """Domain storage repositories backed by `<DATA_DIR>/board-state.sqlite3`."""
 from collections import OrderedDict
 from copy import deepcopy
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import json
 import math
 import os
+import sqlite3
 from pathlib import Path
 import threading
 import time
@@ -892,6 +893,55 @@ class WorktreeStore:
     def _read(self, sql, params=()):
         with self._reader() as conn:
             return [] if conn is None else [self._decode(row) for row in conn.execute(sql, params)]
+
+    def _recovery_read(self, sql, params=()):
+        """Recovery hints must never migrate or create the source database."""
+        path = db_path(self.data_dir).expanduser().resolve()
+        if not path.is_file():
+            return []
+        try:
+            with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1.0)) as conn:
+                conn.row_factory = sqlite3.Row
+                return [dict(row) for row in conn.execute(sql, params)]
+        except sqlite3.OperationalError as exc:
+            if 'no such table' in str(exc):
+                return []
+            raise
+
+    def find_latest_integration_job_by_branch(self, repo_root, branch_name):
+        rows = self._recovery_read(
+            'SELECT * FROM worktree_integration_jobs WHERE repo_root=? AND branch_name=? '
+            'ORDER BY created_at DESC, rowid DESC LIMIT 1', (str(repo_root), branch_name))
+        return self._decode(rows[0]) if rows else None
+
+    def find_session_hints_for_worktree(self, *, worktree_path=None, session_id=None):
+        clauses, params = [], []
+        for column, value in (('cwd', worktree_path), ('session_id', session_id)):
+            if value is not None:
+                clauses.append(column + '=?')
+                params.append(str(value))
+        if not clauses:
+            return []
+        result = []
+        for table in ('created_threads', 'observed_sessions'):
+            for row in self._recovery_read('SELECT * FROM ' + table + ' WHERE ' + ' OR '.join(clauses), params):
+                payload = {}
+                for key in ('metadata_json', 'payload_json'):
+                    try:
+                        value = json.loads(row.get(key) or '{}')
+                        if isinstance(value, dict):
+                            payload.update(value)
+                    except (ValueError, TypeError):
+                        pass
+                result.append({
+                    'session_id': row['session_id'],
+                    'provider': payload.get('provider') or row.get('provider'),
+                    'title': payload.get('title') or row.get('title') or '',
+                    'cwd': row.get('cwd') or payload.get('cwd'),
+                    'is_team_worker': bool(payload.get('is_team_worker')),
+                    'source': table,
+                })
+        return result
 
     def read_snapshot(self) -> dict:
         """Read Worktree rows and settings in one SQLite snapshot, excluding expired leases."""

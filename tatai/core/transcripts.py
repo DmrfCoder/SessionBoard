@@ -29,7 +29,8 @@ from tatai.core.transcript_cache import (
 )
 from tatai.core.turn_metrics import parse_timestamp_seconds
 from tatai.core.worktree_guard import (
-    CANCEL_DEPLOY_CALLBACK_TAG, MERGE_HANDOFF_TAG, POST_DEPLOY_REPORT_TAG,
+    CANCEL_DEPLOY_CALLBACK_TAG, DEPLOY_HANDOFF_TAG, MERGE_HANDOFF_TAG, POST_DEPLOY_REPORT_TAG,
+    strip_trailing_worktree_deploy_handoff_tag,
     strip_worktree_deploy_callback_cancel, strip_worktree_merge_handoff_tag,
 )
 from tatai.hosts.antigravity.transcript import read_antigravity_transcript
@@ -50,7 +51,8 @@ def _has_worktree_control_tag(message):
     if message.get('role') != 'assistant' or not isinstance(text, str):
         return False
     lowered = text.lower()
-    return CANCEL_DEPLOY_CALLBACK_TAG in lowered or MERGE_HANDOFF_TAG in lowered
+    return (CANCEL_DEPLOY_CALLBACK_TAG in lowered or MERGE_HANDOFF_TAG in lowered
+            or DEPLOY_HANDOFF_TAG in lowered)
 
 
 def _has_hallucinated_turn_tail(message):
@@ -839,7 +841,8 @@ def _read_projected_transcript(board, session_id, visited, image_sources, *, led
             text = message['text']
             cleaned = text
             while True:
-                stripped = strip_worktree_deploy_callback_cancel(strip_worktree_merge_handoff_tag(cleaned))
+                stripped = strip_trailing_worktree_deploy_handoff_tag(
+                    strip_worktree_deploy_callback_cancel(strip_worktree_merge_handoff_tag(cleaned)))
                 if stripped == cleaned:
                     break
                 cleaned = stripped

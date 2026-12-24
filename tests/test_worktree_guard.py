@@ -4,6 +4,7 @@ import shlex
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tatai.core.worktree_guard import (
     CANCEL_DEPLOY_CALLBACK_TAG,
@@ -28,6 +29,7 @@ from tatai.core.worktree_guard import (
     parse_worktree_merge_handoff,
     strip_worktree_deploy_callback_cancel,
     strip_worktree_deploy_handoff_tag,
+    strip_trailing_worktree_deploy_handoff_tag,
     strip_worktree_merge_handoff_tag,
     worktree_deploy_declined,
 )
@@ -77,6 +79,62 @@ class DeployCallbackGuardTests(unittest.TestCase):
                 attr = ' batch_seq="5"' if seq else ''
                 self.assertIn(f'<{CANCEL_DEPLOY_CALLBACK_TAG}{attr} />', guidance)
         self.assertEqual(build_deploy_callback_guidance({'state': 'canceled'}), [])
+
+
+class DeployHandoffDisplayTests(unittest.TestCase):
+    def test_strips_only_valid_standalone_trailing_deploy_handoffs(self):
+        for attrs in ('', ' continue="true"'):
+            with self.subTest(attrs=attrs):
+                tag = f'<{DEPLOY_HANDOFF_TAG}{attrs}>部署 `Tower.app` 并核验首页</{DEPLOY_HANDOFF_TAG}>'
+                reply = f'已验证。\r\n\r\n{tag}\r\n \t'
+                self.assertTrue(parse_worktree_deploy_handoff(reply)['summary'])
+                self.assertEqual(strip_trailing_worktree_deploy_handoff_tag(reply), '已验证。')
+        self.assertIsNone(strip_trailing_worktree_deploy_handoff_tag(None))
+
+    def test_preserves_rejected_declarations_and_examples(self):
+        tag = f'<{DEPLOY_HANDOFF_TAG}>部署到预发</{DEPLOY_HANDOFF_TAG}>'
+        for reply in (
+            f'{tag}\n后续说明', f'已验证。 {tag}', f'{tag}\n{tag}',
+            f'<{DEPLOY_HANDOFF_TAG}>{tag}</{DEPLOY_HANDOFF_TAG}>',
+            f'<{DEPLOY_HANDOFF_TAG}>部署要求摘要</{DEPLOY_HANDOFF_TAG}>',
+            f'<{DEPLOY_HANDOFF_TAG}>...</{DEPLOY_HANDOFF_TAG}>',
+            f'<{DEPLOY_HANDOFF_TAG}>',
+            f'<{DEPLOY_HANDOFF_TAG} continue=>部署</{DEPLOY_HANDOFF_TAG}>',
+            f'<{DEPLOY_HANDOFF_TAG} continue=yes continue=no>部署</{DEPLOY_HANDOFF_TAG}>',
+            f'```xml\n{tag}\n```', f'~~~xml\n{tag}', f'`{tag}`',
+            f'> {tag}', f'    {tag}', f'示例：\n\n{tag}', f'Example:\n{tag}', f'例如 {tag}',
+        ):
+            with self.subTest(reply=reply):
+                self.assertEqual(strip_trailing_worktree_deploy_handoff_tag(reply), reply)
+        example = f'示例：\n> {tag}\n\n已验证。'
+        self.assertEqual(strip_trailing_worktree_deploy_handoff_tag(f'{example}\n{tag}'), example)
+
+    def test_projection_hides_deploy_and_cancel_tails_without_changing_source(self):
+        from tatai.core import transcripts
+
+        deploy = f'<{DEPLOY_HANDOFF_TAG} continue="true">部署并核验首页</{DEPLOY_HANDOFF_TAG}>'
+        cancel = f'<{CANCEL_DEPLOY_CALLBACK_TAG} batch_seq="1" />'
+        texts = [
+            f'已验证。\n{deploy}', f'已验证。\n{deploy}\n{cancel}', f'已验证。\n{cancel}\n{deploy}',
+            deploy + '\n继续说明', deploy + '\n' + deploy,
+            f'<{DEPLOY_HANDOFF_TAG}>部署要求摘要</{DEPLOY_HANDOFF_TAG}>',
+            f'<{DEPLOY_HANDOFF_TAG}>', f'示例：\n{deploy}', f'> {deploy}', f'```xml\n{deploy}\n```',
+        ]
+        messages = [{'role': 'assistant', 'text': text} for text in texts]
+        messages.append({'role': 'user', 'text': deploy})
+        source = {'messages': messages}
+        self.assertTrue(transcripts._has_worktree_control_tag(messages[0]))
+        self.assertFalse(transcripts._has_worktree_control_tag(messages[-1]))
+        with patch.object(transcripts, '_read_session_transcript', return_value=source), \
+                patch.object(transcripts, '_with_worktree_conflict_messages', side_effect=lambda _b, _s, result: result), \
+                patch.object(transcripts, 'with_system_trigger_messages', side_effect=lambda _b, _s, result: result):
+            projected = transcripts._read_projected_transcript(
+                object(), 'session', set(), {}, ledger_only=False,
+                include_question_cards=False, copy_result=False, deployments={},
+            )
+        self.assertEqual([message['text'] for message in projected['messages']],
+                         ['已验证。'] * 3 + texts[3:] + [deploy])
+        self.assertEqual([message['text'] for message in source['messages']], texts + [deploy])
 
 
 class MainReadonlyGuardTests(unittest.TestCase):
