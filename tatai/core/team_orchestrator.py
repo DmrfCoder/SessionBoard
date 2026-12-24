@@ -3037,6 +3037,60 @@ def _company_role_candidates(team_cfg, role):
     return candidates
 
 
+def _format_company_cooldown_suffix(model_spec):
+    if not model_spec:
+        return ''
+    try:
+        info = app_server_bridge.get_aiden_model_cooldown_info(model_spec)
+    except Exception:
+        return ''
+    if not isinstance(info, dict):
+        return ''
+    try:
+        until = float(info.get('until') or 0.0)
+    except (TypeError, ValueError):
+        return ''
+    now = time.time()
+    if until <= now:
+        return ''
+    now_local = time.localtime(now)
+    until_local = time.localtime(until)
+    clock = time.strftime('%H:%M', until_local)
+    if (until_local.tm_year, until_local.tm_yday) != (now_local.tm_year, now_local.tm_yday):
+        return f'（预计次日 {clock} 恢复）'
+    return f'（预计 {clock} 恢复）'
+
+
+def _clear_company_checkpoint_aiden_cooldown(team_cfg, checkpoint):
+    if not isinstance(team_cfg, dict) or not isinstance(checkpoint, dict):
+        return False
+    target_role_id = checkpoint.get('blocked_role_id') or checkpoint.get('dynamic_resume_role_id') or ''
+    target_mention = str(checkpoint.get('blocked_role_mention') or '').lstrip('@').strip()
+    roles = list(teams.active_roles(team_cfg))
+    if not roles:
+        roles = [r for r in (team_cfg.get('roles') or []) if isinstance(r, dict)]
+    role = None
+    if target_role_id:
+        role = next((r for r in roles if r.get('id') == target_role_id), None)
+    if role is None and target_mention:
+        role = next(
+            (r for r in roles if str(r.get('mention') or r.get('id') or '').lstrip('@').strip() == target_mention),
+            None,
+        )
+    if role is None:
+        return False
+    cleared = False
+    for target in teams.role_company_channel_targets(role):
+        if not isinstance(target, dict):
+            continue
+        provider = str(target.get('model_provider') or '').strip()
+        model = str(target.get('model') or '').strip()
+        if provider == 'aiden_gw' or model.lower().startswith('aiden_gw/'):
+            if model and app_server_bridge.clear_aiden_model_cooldown(model):
+                cleared = True
+    return cleared
+
+
 def _company_channel_target(team_cfg, role, *, ensure_running=False):
     model = role.get('model') or ''
     options = _codex_channel_options(role)
@@ -3075,9 +3129,12 @@ def _company_channel_target(team_cfg, role, *, ensure_running=False):
             except (BridgeError, OSError, ValueError):
                 return channel, _AIDEN_COMPANY_UNAVAILABLE['aiden_gw_unavailable']
             if not route.get('available'):
-                return channel, _AIDEN_COMPANY_UNAVAILABLE.get(route.get('reason'), 'Aiden Gemini 暂不可用')
+                base_msg = _AIDEN_COMPANY_UNAVAILABLE.get(route.get('reason'), 'Aiden Gemini 暂不可用')
+                if route.get('reason') == 'cooldown':
+                    base_msg += _format_company_cooldown_suffix(wire_model)
+                return channel, base_msg
         elif app_server_bridge.is_aiden_model_in_cooldown(wire_model):
-            return channel, 'Aiden 模型正在冷却'
+            return channel, 'Aiden 模型正在冷却' + _format_company_cooldown_suffix(wire_model)
     return channel, ''
 
 
@@ -6032,7 +6089,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                 ch, err = _company_channel_target(team_cfg, cand, ensure_running=True)
                 if not err and not cand.get('company_channel_unavailable'):
                     return idx, cand, ch
-                if ch.get('model_provider') == 'aiden_gw' and err == 'Aiden 模型正在冷却':
+                if ch.get('model_provider') == 'aiden_gw' and err.startswith('Aiden 模型正在冷却'):
                     continue
                 return None
             return None
@@ -6047,7 +6104,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
             if error or cand_role.get('company_channel_unavailable'):
                 if (
                     channel.get('model_provider') == 'aiden_gw'
-                    and error == 'Aiden 模型正在冷却'
+                    and error.startswith('Aiden 模型正在冷却')
                     and not workflow_actor
                     and not (stop_event is not None and stop_event.is_set())
                 ):
@@ -6162,9 +6219,14 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                             _check_company_stage_budget(exec_role)
                             until_ts = None
                             if channel.get('model_provider') == 'aiden_gw' and channel.get('wire_model'):
+                                is_timeout_exc = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
                                 until_ts, _ = app_server_bridge.mark_aiden_model_exhausted(
-                                    f"aiden_gw/{channel['wire_model']}", reason=detail,
+                                    f"aiden_gw/{channel['wire_model']}",
+                                    reason=detail,
+                                    is_timeout=is_timeout_exc,
                                 )
+                                if not until_ts or until_ts <= 0:
+                                    until_ts = None
                             progress = _classify_company_fallback_progress(
                                 board,
                                 getattr(exc, '_failed_worker_sid', None),
@@ -6221,7 +6283,9 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                     if channel.get('model_provider') == 'aiden_gw':
                         if fallback_eligible and channel.get('wire_model') and channel['wire_model'] != app_server_bridge.AIDEN_NEON_MODEL:
                             app_server_bridge.mark_aiden_model_exhausted(
-                                f"aiden_gw/{channel['wire_model']}", reason=detail,
+                                f"aiden_gw/{channel['wire_model']}",
+                                reason=detail,
+                                is_timeout=isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)),
                             )
                         recovery = 'aiden'
                     raise _company_pause(
@@ -14581,6 +14645,14 @@ def start_team_turn(
     conflict_resume_id = checkpoint.get('worktree_conflict_request_id') if service_restart else None
     req_id = workflow_resume_id or conflict_resume_id or request_id or f"team_req_{uuid.uuid4().hex[:16]}"
     is_system_trigger = isinstance(system_trigger, dict) and bool(system_trigger.get('kind'))
+    if (
+        resume_checkpoint
+        and auto_resume_until is None
+        and not is_system_trigger
+        and teams.is_company_only_team(current['config'])
+        and checkpoint.get('kind') == 'company_channel'
+    ):
+        _clear_company_checkpoint_aiden_cooldown(current['config'], checkpoint)
     from tatai.web.handlers import worktree as worktree_handlers
 
     trigger_kind = system_trigger.get('kind') if is_system_trigger else 'human'

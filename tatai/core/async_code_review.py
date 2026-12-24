@@ -614,10 +614,12 @@ def schedule_async_code_review(
                     return
                 except Exception as exc:
                     last_error = str(exc)[:300]
+                    is_timeout = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
                     final_gate._mark_aiden_company_exhausted(
                         candidate,
                         last_error,
-                        force=isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)),
+                        force=is_timeout,
+                        is_timeout=is_timeout,
                     )
 
             duration_ms = round((time.monotonic() - started_mono) * 1000)

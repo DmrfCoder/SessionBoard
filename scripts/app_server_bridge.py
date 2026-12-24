@@ -1253,50 +1253,78 @@ def is_aiden_model_in_cooldown(model_spec):
     return get_aiden_model_cooldown_info(model_spec) is not None
 
 
-def aiden_model_quota_reset_at(wire_model, *, force=False):
-    """Read `resetsAt` epoch seconds from local Aiden `/v2/quota?model=...`; fail-open to `None`."""
-    _, parsed_wire = parse_model_spec(wire_model, known_providers=())
-    wire = (parsed_wire or str(wire_model or "")).strip()
-    if not wire:
-        return None
-    base_url = _read_aiden_gw_config()
-    if not base_url:
-        return None
-    if _is_loopback_base_url(base_url):
-        try:
-            if not _loopback_listening(base_url):
-                return None
-        except Exception:
-            return None
-    try:
-        origin = _aiden_gateway_origin(base_url)
-        quota_url = f"{origin}/v2/quota?model={quote(wire, safe='')}"
-        if force:
-            quota_url += "&refresh=true"
-        payload = _fetch_aiden_json(quota_url, timeout=1.5)
-    except Exception:
-        return None
+def clear_aiden_model_cooldown(model_spec):
+    """Clear cooldown keys and quota cache for a single Aiden model; return True if a cooldown entry was removed."""
+    keys = _aiden_model_cooldown_keys(model_spec)
+    _, parsed_wire = parse_model_spec(model_spec, known_providers=())
+    wire_lower = (parsed_wire or str(model_spec or "")).strip().lower()
+    removed = False
+    with _AIDEN_ROUTE_LOCK:
+        for key in keys:
+            if _AIDEN_MODEL_COOLDOWNS.pop(key, None) is not None:
+                removed = True
+        if wire_lower:
+            for cache_key in list(_AIDEN_QUOTA_PCT_CACHE.keys()):
+                if isinstance(cache_key, tuple) and len(cache_key) >= 2 and str(cache_key[1]).lower() == wire_lower:
+                    _AIDEN_QUOTA_PCT_CACHE.pop(cache_key, None)
+    return removed
 
-    rows = payload.get("data") if isinstance(payload, dict) else None
-    if isinstance(rows, dict):
-        rows = [rows]
-    elif rows is None and isinstance(payload, dict) and (payload.get("model") or payload.get("id")):
-        rows = [payload]
-    if not isinstance(rows, list):
-        return None
 
-    wire_lower = wire.lower()
-    match = None
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        name = str(row.get("model") or row.get("id") or "").strip().lower()
-        if name == wire_lower:
-            match = row
-            break
-    if match is None:
-        return None
+_AIDEN_QUOTA_EXHAUSTION_REASON_RE = re.compile(
+    r"quota|exhausted|balance|insufficient|credits?|daily[\s_-]*limit|daily_exhausted|额度|配额|余额",
+    re.IGNORECASE,
+)
+_AIDEN_TIMEOUT_OR_ABORT_REASON_RE = re.compile(
+    r"timed?\s*out|timeout|upstream\s+stream\s+error|\baborted\b|超时|审查命令超过",
+    re.IGNORECASE,
+)
+_AIDEN_TRANSIENT_NON_QUOTA_REASON_RE = re.compile(
+    r"\b(?:502|503|504)\b|bad[\s_-]*gateway|service[\s_-]*unavailable|gateway[\s_-]*timeout|"
+    r"connection[\s_-]*refused|econnrefused|stream\s+error|\baborted\b",
+    re.IGNORECASE,
+)
 
+
+def _is_aiden_quota_exhaustion_reason(reason):
+    text = str(reason or "").strip()
+    return bool(text and _AIDEN_QUOTA_EXHAUSTION_REASON_RE.search(text))
+
+
+def _is_aiden_timeout_or_abort_reason(reason):
+    text = str(reason or "").strip()
+    if not text or _is_aiden_quota_exhaustion_reason(text):
+        return False
+    return bool(_AIDEN_TIMEOUT_OR_ABORT_REASON_RE.search(text))
+
+
+def _is_aiden_transient_non_quota_reason(reason):
+    text = str(reason or "").strip()
+    if not text or _is_aiden_quota_exhaustion_reason(text) or re.search(r"\b429\b", text):
+        return False
+    return bool(_AIDEN_TRANSIENT_NON_QUOTA_REASON_RE.search(text))
+
+
+def _extract_aiden_quota_available_pct(match):
+    if not isinstance(match, dict):
+        return None
+    for key in ("quota_available_percent", "remaining_percent", "available_percent"):
+        num = _finite_number(match.get(key))
+        if num is not None:
+            return float(num)
+    win = _extract_aiden_quota_window(match)
+    if isinstance(win, dict):
+        rem = _finite_number(win.get("remainingPercent"))
+        if rem is not None:
+            return float(rem)
+        used = _finite_number(win.get("usedPercent"))
+        if used is not None:
+            return max(0.0, 100.0 - float(used))
+    return None
+
+
+def _extract_aiden_quota_reset_at(match):
+    if not isinstance(match, dict):
+        return None
     win = _extract_aiden_quota_window(match)
     if isinstance(win, dict):
         resets_at = _finite_number(win.get("resetsAt"))
@@ -1309,17 +1337,114 @@ def aiden_model_quota_reset_at(wire_model, *, force=False):
     return float(fallback_reset) if fallback_reset is not None else None
 
 
-def mark_aiden_model_exhausted(model_spec, *, reason="", fallback_ttl_secs=AIDEN_61_COOLDOWN_SECS):
-    """Cooldown `model_spec` until its exact 24h Aiden quota reset timestamp, falling back to TTL."""
+def _fetch_aiden_model_quota_row(wire_model, *, force=False):
+    """Fetch a single model quota row from local Aiden `/v2/quota?model=...`; returns `(base_url, row)`."""
+    _, parsed_wire = parse_model_spec(wire_model, known_providers=())
+    wire = (parsed_wire or str(wire_model or "")).strip()
+    if not wire:
+        return None, None
+    base_url = _read_aiden_gw_config()
+    if not base_url:
+        return None, None
+    if _is_loopback_base_url(base_url):
+        try:
+            if not _loopback_listening(base_url):
+                return base_url, None
+        except Exception:
+            return base_url, None
+    try:
+        origin = _aiden_gateway_origin(base_url)
+        quota_url = f"{origin}/v2/quota?model={quote(wire, safe='')}"
+        if force:
+            quota_url += "&refresh=true"
+        payload = _fetch_aiden_json(quota_url, timeout=1.5)
+    except Exception:
+        return base_url, None
+
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if isinstance(rows, dict):
+        rows = [rows]
+    elif rows is None and isinstance(payload, dict) and (payload.get("model") or payload.get("id")):
+        rows = [payload]
+    if not isinstance(rows, list):
+        return base_url, None
+
+    wire_lower = wire.lower()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("model") or row.get("id") or "").strip().lower()
+        if name == wire_lower:
+            return base_url, row
+    return base_url, None
+
+
+def aiden_model_quota_reset_at(wire_model, *, force=False):
+    """Read `resetsAt` epoch seconds from local Aiden `/v2/quota?model=...`; fail-open to `None`."""
+    _, match = _fetch_aiden_model_quota_row(wire_model, force=force)
+    return _extract_aiden_quota_reset_at(match)
+
+
+_ORIG_AIDEN_MODEL_QUOTA_RESET_AT = aiden_model_quota_reset_at
+
+
+def mark_aiden_model_exhausted(
+    model_spec,
+    *,
+    reason="",
+    fallback_ttl_secs=AIDEN_61_COOLDOWN_SECS,
+    transient_ttl_secs=60.0,
+    is_timeout=False,
+):
+    """Cooldown `model_spec` based on live quota and error type, avoiding 24h lockouts on transient failures."""
     now = time.time()
     _, parsed_wire = parse_model_spec(model_spec, known_providers=())
     wire = (parsed_wire or str(model_spec or "")).strip()
+    available_pct = None
     resets_at = None
     if wire:
         try:
-            resets_at = aiden_model_quota_reset_at(wire)
+            if aiden_model_quota_reset_at is _ORIG_AIDEN_MODEL_QUOTA_RESET_AT:
+                base_url, match = _fetch_aiden_model_quota_row(wire, force=True)
+                if match is not None:
+                    available_pct = _extract_aiden_quota_available_pct(match)
+                    resets_at = _extract_aiden_quota_reset_at(match)
+                    if base_url:
+                        cache_key = (str(base_url).strip(), wire.lower())
+                        with _AIDEN_ROUTE_LOCK:
+                            _AIDEN_QUOTA_PCT_CACHE[cache_key] = {"ts": now, "pct": available_pct}
+            else:
+                resets_at = aiden_model_quota_reset_at(wire)
         except Exception:
+            available_pct = None
             resets_at = None
+
+    pure_timeout = bool(is_timeout) or _is_aiden_timeout_or_abort_reason(reason)
+    short_ttl = min(max(1.0, float(fallback_ttl_secs)), max(1.0, float(transient_ttl_secs)))
+
+    if available_pct is not None and available_pct >= AIDEN_61_MIN_QUOTA_PERCENT:
+        if pure_timeout:
+            return 0.0, "skipped_transient"
+        until = now + short_ttl
+        mark_aiden_model_cooldown(model_spec, reason=reason, until=until)
+        return until, "transient_ttl"
+
+    if available_pct is not None and available_pct < AIDEN_61_MIN_QUOTA_PERCENT:
+        if resets_at is not None and now < resets_at <= now + 86700.0:
+            until = float(resets_at)
+            source = "quota_reset"
+        else:
+            until = now + max(1.0, float(fallback_ttl_secs))
+            source = "ttl"
+        mark_aiden_model_cooldown(model_spec, reason=reason, until=until)
+        return until, source
+
+    if pure_timeout:
+        return 0.0, "skipped_transient"
+    if _is_aiden_transient_non_quota_reason(reason):
+        until = now + short_ttl
+        mark_aiden_model_cooldown(model_spec, reason=reason, until=until)
+        return until, "transient_ttl"
     if resets_at is not None and now < resets_at <= now + 86700.0:
         until = float(resets_at)
         source = "quota_reset"

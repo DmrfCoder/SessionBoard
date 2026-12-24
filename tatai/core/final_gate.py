@@ -173,7 +173,7 @@ def _is_aiden_channel_target(target):
     return explicit_provider == app_server_bridge.AIDEN_GW_PROVIDER
 
 
-def _mark_aiden_company_exhausted(target, reason='', *, force=False):
+def _mark_aiden_company_exhausted(target, reason='', *, force=False, is_timeout=False):
     if not _is_aiden_channel_target(target):
         return False
     model = (target.get('model') or '').strip()
@@ -186,7 +186,10 @@ def _mark_aiden_company_exhausted(target, reason='', *, force=False):
             return False
     mark_exhausted = getattr(app_server_bridge, 'mark_aiden_model_exhausted', None)
     if callable(mark_exhausted):
-        mark_exhausted(model, reason=reason_text[:160])
+        try:
+            mark_exhausted(model, reason=reason_text[:160], is_timeout=is_timeout)
+        except TypeError:
+            mark_exhausted(model, reason=reason_text[:160])
         return True
     mark_cooldown = getattr(app_server_bridge, 'mark_aiden_model_cooldown', None)
     if callable(mark_cooldown):
@@ -1295,7 +1298,7 @@ def evaluate(
                     errors.append(detail)
                     if stop_event is not None and stop_event.is_set():
                         raise InterruptedError('协同任务已停止') from exc
-                    _mark_aiden_company_exhausted(cand, exc, force=True)
+                    _mark_aiden_company_exhausted(cand, exc, force=True, is_timeout=True)
                     last_error_msg = f'审查命令超过 {effective_timeout} 秒'
                 except (app_server_bridge.BridgeError, OSError, ValueError, RuntimeError) as exc:
                     detail = _gate_error_detail(exc, cand, attempt)

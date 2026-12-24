@@ -703,6 +703,114 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
             orchestrator.app_server_bridge.clear_aiden_model_cooldowns()
             self.assertTrue(orchestrator._company_pause_ready('root', cp, now + 61))
 
+    def test_manual_retry_clears_blocked_role_aiden_cooldown_but_auto_resume_does_not(self):
+        now = time.time()
+        orchestrator.app_server_bridge.mark_aiden_model_cooldown('aiden_gw/gemini-4-neon', reason='stale 24h', until=now + 7200)
+        orchestrator.app_server_bridge.mark_aiden_model_cooldown('aiden_gw/gpt-6.1-sol', reason='other', until=now + 7200)
+        cp = {
+            'checkpoint_id': 'cp-retry-1',
+            'kind': 'company_channel',
+            'blocked_role_id': '3-1',
+            'dynamic_resume_role_id': '3-1',
+            'paused_at': now - 60,
+            'auto_resume_until': now + 1800,
+            'company_recovery_mode': 'aiden',
+            'company_failure_at': now - 60,
+            'company_retry_after': now - 10,
+        }
+        session_info = {
+            'config': self.cfg,
+            'state': {'enabled': True, 'status': 'paused_checkpoint', 'checkpoint': cp},
+        }
+        fake_thread = Mock()
+        self.board.record_followup_request = Mock()
+        with (
+            patch.object(teams, 'get_team_session', return_value=session_info),
+            patch.object(orchestrator, '_cancel_async_code_review'),
+            patch.object(orchestrator.threading, 'Thread', return_value=fake_thread),
+            patch('tatai.web.handlers.worktree.is_background_turn_trigger', return_value=False),
+            patch('tatai.web.handlers.worktree.arm_worktree_auto_merge'),
+            patch.object(teams, 'update_team_state'),
+            patch.object(teams, 'append_ledger_entry', return_value=1),
+            patch.object(orchestrator, '_is_auto_resumable', return_value=True),
+        ):
+            # 1) Background auto-resume (auto_resume_until is not None) must NOT clear cooldown
+            orchestrator.start_team_turn(
+                self.board, 'root-auto', resume_checkpoint=True,
+                expected_checkpoint_id='cp-retry-1', auto_resume_until=cp['auto_resume_until'],
+            )
+            self.assertTrue(orchestrator.app_server_bridge.is_aiden_model_in_cooldown('gemini-4-neon'))
+            self.assertTrue(orchestrator.app_server_bridge.is_aiden_model_in_cooldown('gpt-6.1-sol'))
+            with orchestrator._active_runs_lock:
+                orchestrator._active_stop_events.pop('root-auto', None)
+                orchestrator._active_runs.pop('root-auto', None)
+
+            # 2) Human manual retry (resume_checkpoint=True, auto_resume_until=None) clears only blocked role's model
+            orchestrator.start_team_turn(
+                self.board, 'root-manual', resume_checkpoint=True,
+                expected_checkpoint_id='cp-retry-1', auto_resume_until=None,
+            )
+            self.assertFalse(orchestrator.app_server_bridge.is_aiden_model_in_cooldown('gemini-4-neon'))
+            self.assertTrue(orchestrator.app_server_bridge.is_aiden_model_in_cooldown('gpt-6.1-sol'))
+            with orchestrator._active_runs_lock:
+                orchestrator._active_stop_events.pop('root-manual', None)
+                orchestrator._active_runs.pop('root-manual', None)
+
+        # Once cleared, preflight succeeds and role executes normally
+        expected = {'reply': 'resumed ok', 'worker_sid': 'w-31'}
+        with patch.object(orchestrator, '_execute_role_attempt', return_value=expected) as attempt:
+            self.assertEqual(self.execute(self.roles['3-1']), expected)
+        attempt.assert_called_once()
+
+    def test_cooldown_pause_message_includes_expected_recovery_clock(self):
+        # Same-day recovery suffix
+        now_same = time.mktime((2026, 12, 24, 13, 0, 0, 0, 0, -1))
+        until_same = now_same + 1800  # 13:30 same day
+        until_next = time.mktime((2026, 12, 25, 11, 9, 0, 0, 0, -1))  # next day 11:09
+        with patch.object(orchestrator.time, 'time', return_value=now_same), \
+             patch.object(orchestrator.app_server_bridge.time, 'time', return_value=now_same):
+            orchestrator.app_server_bridge.mark_aiden_model_cooldown('aiden_gw/gemini-4-neon', reason='cd', until=until_same)
+            self.gateway.return_value = {'available': False, 'reason': 'cooldown'}
+            with self.assertRaises(orchestrator._HarnessUnavailablePause) as caught_same:
+                self.execute(self.roles['3-1'])
+            self.assertIn('Aiden Gemini 正在冷却（预计 13:30 恢复）', caught_same.exception.reason)
+
+            # Next-day recovery suffix
+            orchestrator.app_server_bridge.mark_aiden_model_cooldown('aiden_gw/gemini-4-neon', reason='cd', until=until_next)
+            with self.assertRaises(orchestrator._HarnessUnavailablePause) as caught_next:
+                self.execute(self.roles['3-1'])
+            self.assertIn('Aiden Gemini 正在冷却（预计次日 11:09 恢复）', caught_next.exception.reason)
+
+            # Non-Neon Aiden model without fallback also shows suffix
+            role_no_fb = dict(self.roles['2-1'])
+            role_no_fb.pop('fallback_channels', None)
+            orchestrator.app_server_bridge.mark_aiden_model_cooldown('aiden_gw/gpt-6.1-sol', reason='cd', until=until_same)
+            with self.assertRaises(orchestrator._HarnessUnavailablePause) as caught_non_neon:
+                self.execute(role_no_fb)
+            self.assertIn('Aiden 模型正在冷却（预计 13:30 恢复）', caught_non_neon.exception.reason)
+
+    def test_skipped_transient_fallback_records_reset_at_none(self):
+        err = TimeoutError("Command 'codex' timed out after 120 seconds")
+        expected = {'reply': 'ark ok', 'worker_sid': 'w-ark-timeout'}
+        with (
+            patch.object(
+                orchestrator.app_server_bridge,
+                'mark_aiden_model_exhausted',
+                return_value=(0.0, 'skipped_transient'),
+            ) as mark_mock,
+            patch.object(orchestrator, '_execute_role_attempt', side_effect=[err, expected]) as attempt,
+            patch.object(teams, 'append_ledger_entry') as ledger,
+        ):
+            res = self.execute(self.roles['2-1'])
+        self.assertEqual(res, expected)
+        self.assertEqual(attempt.call_count, 2)
+        self.assertTrue(mark_mock.call_args.kwargs.get('is_timeout'))
+        ledger.assert_called_once()
+        meta = ledger.call_args.kwargs['meta']
+        self.assertEqual(meta['kind'], 'company_channel_fallback')
+        self.assertIsNone(meta['reset_at'])
+        self.assertNotIn('自动回切', ledger.call_args.args[2])
+
 
 class CodexCompanyRestartTests(unittest.TestCase):
     def test_restart_reloads_and_dispatches_the_persisted_codex_channel(self):

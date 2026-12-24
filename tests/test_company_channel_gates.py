@@ -118,6 +118,7 @@ class CompanyChannelGateTests(unittest.TestCase):
                 self.assertEqual(result['verdict'], 'PASS')
                 self.assertEqual(attempted[-1], ('gpt-6.2-sol', 'ark-coding-plan'))
                 self.assertGreaterEqual(mark_exhausted.call_count, 1)
+                self.assertEqual(mark_exhausted.call_args.kwargs['is_timeout'], isinstance(error, subprocess.TimeoutExpired))
                 abundant.assert_not_called()
 
         # When every company candidate fails, returns ERROR and never touches personal route.
@@ -241,6 +242,7 @@ class CompanyChannelGateTests(unittest.TestCase):
             self.assertEqual(attempted[-1][:2], ('gpt-6.2-sol', 'ark-coding-plan'))
             self.assertIs(attempted[-1][2], self.company)
             self.assertGreaterEqual(mark_exhausted.call_count, 1)
+            self.assertFalse(mark_exhausted.call_args.kwargs['is_timeout'])
 
     def test_proposal_prefers_aiden_falls_back_to_company_ark_and_blocks_personal(self):
         personal = {'host': 'codex', 'model': 'gpt-6.2-sol'}
@@ -278,6 +280,7 @@ class CompanyChannelGateTests(unittest.TestCase):
             self.assertEqual(attempted[-1][:2], ('gpt-6.2-sol', 'ark-coding-plan'))
             self.assertEqual(attempted[-1][2]['channel_policy'], self.company['channel_policy'])
             self.assertGreaterEqual(mark_exhausted.call_count, 1)
+            self.assertFalse(mark_exhausted.call_args.kwargs['is_timeout'])
 
     def test_goal_ledger_default_distill_prefers_aiden_falls_back_to_company_ark_and_blocks_personal(self):
         payload = {
@@ -302,6 +305,7 @@ class CompanyChannelGateTests(unittest.TestCase):
             self.assertEqual(attempted[0][0], 'aiden_gw/gemini-4-neon')
             self.assertEqual(attempted[-1], ('gpt-6.2-sol', 'ark-coding-plan'))
             self.assertGreaterEqual(mark_exhausted.call_count, 1)
+            self.assertFalse(mark_exhausted.call_args.kwargs['is_timeout'])
 
         # Injected personal/Claude/Antigravity/shared-subscription targets are strictly rejected.
         bad_target = {
@@ -318,6 +322,134 @@ class CompanyChannelGateTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 goal_ledger._default_distill(payload, self.company, '')
             execute.assert_not_called()
+
+
+    def test_scheduled_review_falls_back_from_failed_aiden_to_company_ark_timeout(self):
+        finished = threading.Event()
+        final_states = []
+        attempted = []
+
+        def update_state(*args, async_review_state):
+            final_states.append(async_review_state)
+            if async_review_state['status'] in ('clean', 'error'):
+                finished.set()
+
+        def fake_call(cand, *args, **kwargs):
+            attempted.append((cand.get('model'), cand.get('codex_profile'), kwargs.get('team_cfg')))
+            if final_gate._is_aiden_channel_target(cand):
+                raise subprocess.TimeoutExpired('codex', 120)
+            return {'verdict': 'CLEAN', 'findings': []}
+
+        with patch.object(teams, 'update_team_state', side_effect=update_state), patch.object(
+            final_gate, 'run_readonly_structured_call', side_effect=fake_call,
+        ), patch.object(
+            final_gate.app_server_bridge, 'mark_aiden_model_exhausted', return_value=(9999999999.0, 'quota_reset'),
+        ) as mark_exhausted:
+            job = async_code_review.schedule_async_code_review(
+                Mock(), 'company-test', team_cfg=self.company, cwd='', snapshot={}, user_goal='核对',
+                writer_models=[('aiden_gw/gpt-6.1-sol', 'codex')], trigger_reason='test',
+            )
+            self.assertTrue(job)
+            self.assertTrue(finished.wait(3))
+            self.assertEqual(final_states[-1]['status'], 'clean')
+            self.assertEqual(attempted[0][0], 'aiden_gw/gemini-4-neon')
+            self.assertEqual(attempted[-1][:2], ('gpt-6.2-sol', 'ark-coding-plan'))
+            self.assertIs(attempted[-1][2], self.company)
+            self.assertGreaterEqual(mark_exhausted.call_count, 1)
+            self.assertTrue(mark_exhausted.call_args.kwargs['is_timeout'])
+
+    def test_proposal_prefers_aiden_falls_back_to_company_ark_and_blocks_personal_timeout(self):
+        personal = {'host': 'codex', 'model': 'gpt-6.2-sol'}
+        blocked = dict(
+            personal,
+            fallback_targets=[
+                {'host': 'claude'},
+                {'host': 'antigravity'},
+                {'host': 'codex', 'model': 'aiden_gw/team-gpt-6.1', 'model_provider': 'aiden_gw'},
+            ],
+        )
+        with patch.object(final_gate, 'run_readonly_structured_call', return_value={'verdict': 'PASS'}) as execute:
+            result = proposal_review.evaluate_proposal(blocked, '', turn_user_text='审核', team_cfg=self.company)
+            self.assertEqual((result['status'], result['verdict']), ('error', 'PASS'))
+            execute.assert_not_called()
+
+        # Coordinator 3-1 is Aiden Neon -> proposal reviewer picks heterogeneous Aiden GPT first, Ark fallback next.
+        target = proposal_review.resolve_proposal_review_target(self.company, '')
+        self.assertEqual(target['model'], 'aiden_gw/gpt-6.1-sol')
+        self.assertEqual(target['effort'], 'low')
+        attempted = []
+
+        def fake_call(cand, *args, **kwargs):
+            attempted.append((cand.get('model'), cand.get('codex_profile'), kwargs.get('team_cfg')))
+            if final_gate._is_aiden_channel_target(cand):
+                raise subprocess.TimeoutExpired('codex', 120)
+            return {'verdict': 'PASS', 'summary': 'ok', 'issues': []}
+
+        with patch.object(final_gate, 'run_readonly_structured_call', side_effect=fake_call), patch.object(
+            final_gate.app_server_bridge, 'mark_aiden_model_exhausted', return_value=(9999999999.0, 'quota_reset'),
+        ) as mark_exhausted:
+            result = proposal_review.evaluate_proposal(target, '', turn_user_text='审核')
+            self.assertEqual(result['status'], 'passed')
+            self.assertEqual(attempted[0][0], 'aiden_gw/gpt-6.1-sol')
+            self.assertEqual(attempted[-1][:2], ('gpt-6.2-sol', 'ark-coding-plan'))
+            self.assertEqual(attempted[-1][2]['channel_policy'], self.company['channel_policy'])
+            self.assertGreaterEqual(mark_exhausted.call_count, 1)
+            self.assertTrue(mark_exhausted.call_args.kwargs['is_timeout'])
+
+    def test_goal_ledger_default_distill_prefers_aiden_falls_back_to_company_ark_and_blocks_personal_timeout(self):
+        payload = {
+            'session_id': 's1', 'epoch': 1, 'distilled_seq': 0,
+            'pending_messages': [{'seq': 1, 'text': '重构通道', 'assistant_context': ''}],
+            'north_stars': [], 'constraints': [], 'subtasks': [],
+        }
+        distilled = {'north_stars': [{'item_key': 'g1', 'text': '重构通道'}], 'constraints': [], 'subtasks': []}
+        attempted = []
+
+        def fake_call(cand, *args, **kwargs):
+            attempted.append((cand.get('model'), cand.get('codex_profile')))
+            if final_gate._is_aiden_channel_target(cand):
+                raise subprocess.TimeoutExpired('codex', 120)
+            return distilled
+
+        with patch.object(final_gate, 'run_readonly_structured_call', side_effect=fake_call), patch.object(
+            final_gate.app_server_bridge, 'mark_aiden_model_exhausted', return_value=(9999999999.0, 'quota_reset'),
+        ) as mark_exhausted:
+            result = goal_ledger._default_distill(payload, self.company, '')
+            self.assertEqual(result, distilled)
+            self.assertEqual(attempted[0][0], 'aiden_gw/gemini-4-neon')
+            self.assertEqual(attempted[-1], ('gpt-6.2-sol', 'ark-coding-plan'))
+            self.assertGreaterEqual(mark_exhausted.call_count, 1)
+            self.assertTrue(mark_exhausted.call_args.kwargs['is_timeout'])
+
+        # Injected personal/Claude/Antigravity/shared-subscription targets are strictly rejected.
+        bad_target = {
+            'host': 'codex', 'harness': 'cli', 'model': 'gpt-6.2-sol', 'effort': 'low',
+            'fallback_targets': [
+                {'host': 'claude', 'model': 'opus'},
+                {'host': 'antigravity', 'model': 'gemini-4-neon-medium'},
+                {'host': 'codex', 'model': 'aiden_gw/team-gpt-6.1', 'model_provider': 'aiden_gw'},
+            ],
+        }
+        with patch.object(goal_ledger, 'resolve_distill_target', return_value=bad_target), patch.object(
+            final_gate, 'run_readonly_structured_call', return_value=distilled,
+        ) as execute:
+            with self.assertRaises(RuntimeError):
+                goal_ledger._default_distill(payload, self.company, '')
+            execute.assert_not_called()
+
+
+    def test_timeout_forwarding_helpers_accept_legacy_mark_signature(self):
+        calls = []
+
+        def legacy_mark(model, *, reason=''):
+            calls.append((model, reason))
+            return (0.0, 'skipped_transient')
+
+        target = {'host': 'codex', 'model': 'aiden_gw/gemini-4-neon', 'model_provider': 'aiden_gw'}
+        with patch.object(final_gate.app_server_bridge, 'mark_aiden_model_exhausted', side_effect=legacy_mark):
+            final_gate._mark_aiden_company_exhausted(target, 'timeout', force=True, is_timeout=True)
+            proposal_review._cooldown_failed_aiden_candidate(target, 'timeout', force=True, is_timeout=True)
+        self.assertEqual(calls, [(target['model'], 'timeout'), (target['model'], 'timeout')])
 
 
 if __name__ == '__main__':
