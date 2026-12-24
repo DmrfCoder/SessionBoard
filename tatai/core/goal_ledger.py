@@ -966,10 +966,12 @@ def _default_distill(payload, team_cfg, cwd):
                 )
             except Exception as exc:
                 last_exc = exc
+                is_timeout = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
                 final_gate._mark_aiden_company_exhausted(
                     candidate,
                     str(exc),
-                    force=isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)),
+                    force=is_timeout,
+                    is_timeout=is_timeout,
                 )
         if last_exc is not None:
             raise last_exc

@@ -701,3 +701,79 @@ class AidenPerModelCooldownTests(unittest.TestCase):
             self.assertNotIn('gpt-6.1-sol', bridge_module._AIDEN_MODEL_COOLDOWNS)
             self.assertNotIn('aiden_gw/gpt-6.1-sol', bridge_module._AIDEN_MODEL_COOLDOWNS)
             self.assertTrue(bridge_module.is_aiden_model_in_cooldown('gpt-6.1-terra'))
+
+    def test_timeout_and_transient_errors_do_not_lock_24h_when_quota_is_healthy(self):
+        now = 1_798_088_494.0
+        reset_at = now + 76862.0  # ~21.35h later
+        healthy_payload = {
+            'data': [{
+                'model': 'gemini-4-neon',
+                'quota_available_percent': 87.53,
+                'quota_reset_time_ms': int(reset_at * 1000),
+            }],
+        }
+        exhausted_payload = {
+            'data': [{
+                'model': 'gemini-4-neon',
+                'quota_available_percent': 0.0,
+                'quota_reset_time_ms': int(reset_at * 1000),
+            }],
+        }
+        # 1) 120s timeout / upstream stream aborted with 87.53% remaining quota -> skipped_transient, no cooldown
+        with patch.object(bridge_module.time, 'time', return_value=now), \
+             patch.object(bridge_module, '_read_aiden_gw_config', return_value='http://127.0.0.1:24336/v1'), \
+             patch.object(bridge_module, '_loopback_listening', return_value=True), \
+             patch.object(bridge_module, '_fetch_aiden_json', return_value=healthy_payload):
+            for kwargs in (
+                {'reason': "Command 'codex' timed out after 120 seconds", 'is_timeout': True},
+                {'reason': 'upstream stream error: aborted', 'is_timeout': False},
+            ):
+                until, source = bridge_module.mark_aiden_model_exhausted('aiden_gw/gemini-4-neon', **kwargs)
+                self.assertEqual((until, source), (0.0, 'skipped_transient'))
+                self.assertFalse(bridge_module.is_aiden_model_in_cooldown('gemini-4-neon'))
+                self.assertFalse(bridge_module.is_aiden_model_in_cooldown('aiden_gw/gemini-4-neon'))
+
+            # 2) 429 / 503 with 87.53% remaining quota -> short transient_ttl (60s), never 24h resetsAt
+            for reason in ('HTTP 429 rate limit', '503 Service Unavailable'):
+                bridge_module.clear_aiden_model_cooldowns()
+                until, source = bridge_module.mark_aiden_model_exhausted(
+                    'aiden_gw/gemini-4-neon', reason=reason, fallback_ttl_secs=600.0, transient_ttl_secs=60.0,
+                )
+                self.assertEqual(source, 'transient_ttl')
+                self.assertAlmostEqual(until, now + 60.0, places=3)
+                self.assertLess(until, reset_at - 3600.0)
+                info = bridge_module.get_aiden_model_cooldown_info('gemini-4-neon')
+                self.assertIsNotNone(info)
+                self.assertAlmostEqual(info['until'], now + 60.0, places=3)
+
+        # 3) Real 0% quota still aligns to 24h resetsAt (quota_reset)
+        bridge_module.clear_aiden_model_cooldowns()
+        with patch.object(bridge_module.time, 'time', return_value=now), \
+             patch.object(bridge_module, '_read_aiden_gw_config', return_value='http://127.0.0.1:24336/v1'), \
+             patch.object(bridge_module, '_loopback_listening', return_value=True), \
+             patch.object(bridge_module, '_fetch_aiden_json', return_value=exhausted_payload):
+            until, source = bridge_module.mark_aiden_model_exhausted(
+                'aiden_gw/gemini-4-neon', reason='HTTP 429 quota exhausted',
+            )
+            self.assertEqual(source, 'quota_reset')
+            self.assertAlmostEqual(until, reset_at, places=3)
+
+    def test_clear_aiden_model_cooldown_is_isolated_and_clears_quota_cache(self):
+        now = 2_100_000_000.0
+        base = 'http://127.0.0.1:24336/v1'
+        with patch.object(bridge_module.time, 'time', return_value=now):
+            bridge_module.mark_aiden_model_cooldown('aiden_gw/gemini-4-neon', reason='stale', until=now + 3600.0)
+            bridge_module.mark_aiden_model_cooldown('aiden_gw/gpt-6.1-sol', reason='other', until=now + 3600.0)
+            with bridge_module._AIDEN_ROUTE_LOCK:
+                bridge_module._AIDEN_QUOTA_PCT_CACHE[(base, 'gemini-4-neon')] = {'ts': now, 'pct': 0.0}
+                bridge_module._AIDEN_QUOTA_PCT_CACHE[(base, 'gpt-6.1-sol')] = {'ts': now, 'pct': 12.0}
+
+            self.assertTrue(bridge_module.clear_aiden_model_cooldown('aiden_gw/gemini-4-neon'))
+            self.assertFalse(bridge_module.clear_aiden_model_cooldown('aiden_gw/gemini-4-neon'))
+            self.assertFalse(bridge_module.is_aiden_model_in_cooldown('gemini-4-neon'))
+            self.assertFalse(bridge_module.is_aiden_model_in_cooldown('aiden_gw/gemini-4-neon'))
+            self.assertNotIn((base, 'gemini-4-neon'), bridge_module._AIDEN_QUOTA_PCT_CACHE)
+
+            # Unrelated model cooldown & quota cache remain untouched
+            self.assertTrue(bridge_module.is_aiden_model_in_cooldown('gpt-6.1-sol'))
+            self.assertIn((base, 'gpt-6.1-sol'), bridge_module._AIDEN_QUOTA_PCT_CACHE)

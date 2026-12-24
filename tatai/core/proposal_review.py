@@ -252,7 +252,7 @@ def normalize_proposal_review_result(raw) -> dict:
     }
 
 
-def _cooldown_failed_aiden_candidate(candidate, error_text, *, force=False):
+def _cooldown_failed_aiden_candidate(candidate, error_text, *, force=False, is_timeout=False):
     if not isinstance(candidate, Mapping):
         return
     bridge = getattr(final_gate, 'app_server_bridge', None)
@@ -266,7 +266,10 @@ def _cooldown_failed_aiden_candidate(candidate, error_text, *, force=False):
     if is_aiden and (force or bridge.is_aiden_queue_or_quota_error(error_text)):
         mark_exhausted = getattr(bridge, 'mark_aiden_model_exhausted', None)
         if callable(mark_exhausted):
-            mark_exhausted(cand_model, reason=str(error_text)[:160])
+            try:
+                mark_exhausted(cand_model, reason=str(error_text)[:160], is_timeout=is_timeout)
+            except TypeError:
+                mark_exhausted(cand_model, reason=str(error_text)[:160])
         else:
             bridge.mark_aiden_model_cooldown(cand_model, reason=str(error_text)[:160])
 
@@ -319,7 +322,7 @@ def evaluate_proposal(
             raise
         except (TimeoutError, subprocess.TimeoutExpired):
             last_error = '方案质检超时'
-            _cooldown_failed_aiden_candidate(candidate, last_error, force=True)
+            _cooldown_failed_aiden_candidate(candidate, last_error, force=True, is_timeout=True)
         except Exception as exc:
             last_error = f'{type(exc).__name__}: {exc}'[:300]
             _cooldown_failed_aiden_candidate(candidate, str(exc))
