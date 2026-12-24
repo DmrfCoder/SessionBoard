@@ -80,7 +80,6 @@ _SETTINGS_ID = re.compile(
     r'(?:deploy(?:ment)?|publish|release|order|record|ticket|发布单)(?:[_-]?id)?'
     r'[^0-9a-zA-Z]*([0-9]+)(?![0-9])', re.I)
 _CREDENTIAL = re.compile(r'token|secret|password|cookie|bearer|x-focus-ingest-token', re.I)
-_NON_L3_PUSH = re.compile(r'Push_Android(?!_L3(?![a-z0-9]))[^\s`]*', re.I)
 
 
 def watch_canonical_key_for(primary_anchor):
@@ -159,7 +158,7 @@ def extract_entity_anchors(*texts, topic_id=None):
 
 
 def _safe_artifact(value):
-    return not (_CREDENTIAL.search(value) or _NON_L3_PUSH.search(value)
+    return not (_CREDENTIAL.search(value)
                 or re.search(r'/(?:Users|home)/', value)
                 or re.search(r'(?<![\d.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![\d.])', value))
 
@@ -180,9 +179,7 @@ def extract_artifacts(*texts, max_items=MAX_ARTIFACTS):
         for text in texts:
             if not isinstance(text, str):
                 continue
-            # Remove unsafe paths and credential-bearing tokens before basename extraction.
-            text = re.sub(r'[^\s`]*Push_Android[^\s`]*',
-                          lambda m: '' if _NON_L3_PUSH.search(m.group()) else m.group(), text)
+            # Remove credential-bearing tokens before basename extraction.
             text = re.sub(r'(?i)(?:token|secret|password|cookie|bearer)[\w-]*\s*[:=]\s*[^\s`]+', '', text)
             text = re.sub(r'[^\s`]*(?:token|secret|password|cookie|bearer)[^\s`]*', '', text, flags=re.I)
             for match in re.finditer(pattern, text):
@@ -334,7 +331,7 @@ def validate_event(event):
         tier = event.get('tier')
         if not _identifier(tier) or tier not in VALID_TIERS or trigger not in UPSERT_TRIGGER_REASONS:
             raise ValueError('invalid upsert tier or trigger')
-        if event['is_l4'] or event['is_self_meta']:
+        if event['is_self_meta']:
             raise ValueError('excluded session')
         required_detail = 'next_action' if tier == 'action_now' else 'watch_condition'
         allowed |= _UPSERT_FIELDS
@@ -373,12 +370,12 @@ def validate_event(event):
                     or not source.path.endswith('/') or '?' in event['source_url']
                     or '#' in event['source_url'] or '/tasks/' in source.path):
                 raise ValueError('excluded close contains unredacted fields')
-        elif event['is_l4'] or event['is_self_meta']:
+        elif event['is_self_meta']:
             raise ValueError('excluded session requires a redacted close')
     else:
         allowed |= {'artifacts'}
         if (trigger not in FACT_TRIGGER_REASONS or key != session_key
-                or event['is_l4'] is not False or event['is_self_meta'] is not False
+                or event['is_self_meta'] is not False
                 or not _identifier(event['title']) or not _identifier(event['summary'])):
             raise ValueError('invalid fact')
         if 'project_name' in event and not _identifier(event['project_name']):
