@@ -55,6 +55,7 @@ function makeEl(id = '', classes = []) {
     setAttribute(name, value) { attributes.set(name, value); },
     getAttribute(name) { return attributes.get(name); },
     addEventListener(name, callback) { listeners.set(name, callback); },
+    dispatch(name) { listeners.get(name)?.({}); },
     click() { listeners.get('click')?.({preventDefault() {}, stopPropagation() {}}); },
     focus() {},
   };
@@ -396,7 +397,7 @@ test('opening a prefetched session preserves unread through an unchanged message
   await tick();
 
   assert.deepEqual(h.readPosts, []);
-  assert.deepEqual(h.viewedPosts, [{url: `/api/sessions/${SID_A}/viewed`, body: '{}'}]);
+  assert.deepEqual(h.viewedPosts, [{url: `/api/sessions/${SID_A}/viewed`, body: JSON.stringify({content_stamp:'100:completed'})}]);
   assert.equal(h.scope.tasks[0].unread_viewed, true);
   assert.equal(h.scope.tasks[0].unread, true);
   assert.equal(h.scope.pendingRead, false);
@@ -514,7 +515,7 @@ test('opening a deep link preserves unread when messages arrive before the list'
       if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) {
         return {ok: true, status: 200, text: async () => JSON.stringify({sessions: [{session_id: SID_A, provider: 'codex', status: 'completed', unread: true, content_stamp: '100:completed'}]})};
       }
-      if (options.method === 'POST' && url === `/api/sessions/${SID_A}/read`) {
+      if (options.method === 'POST' && url === `/api/sessions/${SID_A}/viewed`) {
         return {ok: true, status: 200, text: async () => '{"ok":true}'};
       }
       throw new Error(`Unexpected fetch: ${url}`);
@@ -534,8 +535,8 @@ test('opening a deep link preserves unread when messages arrive before the list'
   assert.deepEqual(h.readPosts, []);
   assert.equal(h.scope.pendingRead, false);
   assert.equal(h.scope.tasks[0].unread, true);
-  assert.equal(Boolean(h.scope.tasks[0].unread_viewed), false);
-  assert.deepEqual(h.viewedPosts, []);
+  assert.equal(Boolean(h.scope.tasks[0].unread_viewed), true);
+  assert.equal(h.viewedPosts.length, 1);
 });
 
 test('desktop auto-selection on refresh preserves unread', async () => {
@@ -1046,4 +1047,170 @@ test('cross-tab reads update the hidden list and badge locally while visible tab
   assert.deepEqual(tabBTimers.map(({ms}) => ms), [120]);
   await tabBTimers[0].fn();
   assert.equal(tabBRefreshed, 1);
+});
+
+function viewedRegressionHarness({mobile=false,initial,response}={}){
+  let server={session_id:SID_A,provider:'codex',status:'completed',unread:true,unread_viewed:false,content_stamp:'s1',last_activity_at:10,...initial};
+  let stamp=server.content_stamp;
+  const h=createBoardHarness({mobile,initialTasks:[{...server}],fetchHandler:async(url,opts={})=>{
+    if(url.endsWith('/viewed')){
+      if(response)return response({server,opts,setServer:task=>{server=task}});
+      server={...server,unread_viewed:true};return {ok:true,status:200,json:async()=>({unread_viewed:true})}
+    }
+    if(url==='/api/sessions'||url.startsWith('/api/sessions?'))return {ok:true,text:async()=>JSON.stringify({sessions:[server]})};
+    return {ok:true,text:async()=>JSON.stringify({messages:[{role:'assistant',text:'reply',phase:'final_answer'}],revision:1,stamp})}
+  }});
+  return Object.assign(h,{setServer(patch){server={...server,...patch}},setReply(s){stamp=s},server(){return server}})
+}
+async function openViewed(h,explicit=true){
+  h.scope.select(SID_A,false,{explicitView:explicit});await h.scope.messagesBusy;await tick()
+}
+test('旧版空200不重试，跨标签已看广播兼容缺失活动水位',async()=>{
+  const h=viewedRegressionHarness({response:async()=>({ok:true,status:200,text:async()=>''})});
+  await openViewed(h);
+  for(let i=0;i<3;i++){h.scope.flushPendingViewedSync();await tick()}
+  assert.equal(h.viewedPosts.length,1);
+  assert.equal(h.scope.tasks[0].unread_viewed,true);
+  let channel;
+  const peer=viewedRegressionHarness();
+  peer.scope.BroadcastChannel=class{constructor(){channel=this}unref(){}};
+  peer.scope.syncScopedSessionReads();
+  channel.onmessage({data:{kind:'viewed',scope:'',id:SID_A,status:'completed',stamp:'old'}});
+  assert.equal(peer.scope.tasks[0].unread_viewed,false);
+  channel.onmessage({data:{kind:'viewed',scope:'',id:SID_A,status:'completed',stamp:'s1'}});
+  assert.equal(peer.scope.tasks[0].unread_viewed,true);
+  assert.equal(peer.scope.tasks[0].unread,true)
+});
+for(const mobile of [false,true])test(`滞后运行快照点进后最新正文与列表到齐才确认：mobile=${mobile}`,async()=>{
+  const h=viewedRegressionHarness({mobile,initial:{status:'running',unread:false,content_stamp:'r1'}});
+  await openViewed(h);assert.equal(h.viewedPosts.length,0);
+  h.setServer({status:'completed',unread:true,content_stamp:'s1',last_activity_at:20});h.setReply('s1');
+  await h.scope.refreshOnce();await tick();
+  assert.equal(h.viewedPosts.length,1);assert.equal(h.scope.tasks[0].unread_viewed,true);
+  assert.equal(h.scope.tasks[0].unread,true);assert.equal(h.readPosts.length,0)
+});
+test('点进旧轮已看快照后新轮到齐仍兑现本次明确查看意图',async()=>{
+  const h=viewedRegressionHarness({initial:{unread_viewed:true}});await openViewed(h);
+  h.setServer({content_stamp:'s2',last_activity_at:20,unread_viewed:false});h.setReply('s2');
+  await h.scope.refreshOnce();await tick();assert.equal(h.viewedPosts.length,1);assert.equal(h.scope.tasks[0].unread_viewed,true)
+});
+test('手机后台完成不误消，前台恢复确认，列表残留selected不误消',async()=>{
+  const h=viewedRegressionHarness({mobile:true,initial:{status:'running',unread:false,content_stamp:'r1'}});await openViewed(h);
+  h.scope.document.visibilityState='hidden';h.setServer({status:'completed',unread:true,content_stamp:'s1'});h.setReply('s1');
+  await h.scope.refreshOnce();await tick();assert.equal(h.viewedPosts.length,0);
+  h.scope.document.visibilityState='visible';h.docListeners.visibilitychange();await tick();assert.equal(h.viewedPosts.length,1);
+  h.getEl('shell').classList.remove('mobile-detail');h.setServer({content_stamp:'s2',last_activity_at:20,unread_viewed:false});h.setReply('s2');
+  await h.scope.refreshOnce();await tick();h.docListeners.visibilitychange();
+  assert.equal(h.viewedPosts.length,1);assert.equal(h.scope.tasks[0].unread_viewed,false)
+});
+for(const failure of ['503','offline'])test(`已看轮次${failure}失败退回列表后刷新补偿`,async()=>{
+  let calls=0;
+  const h=viewedRegressionHarness({mobile:true,response:async({server,setServer})=>{
+    if(++calls===1){if(failure==='offline')throw Error('offline');return {ok:false,status:503}}
+    setServer({...server,unread_viewed:true});return {ok:true,json:async()=>({unread_viewed:true})}
+  }});
+  await openViewed(h);assert.equal(calls,1);h.scope.select(null);
+  await h.scope.refreshOnce();await tick();assert.equal(calls,2);assert.equal(h.server().unread_viewed,true);assert.equal(h.readPosts.length,0)
+});
+test('补偿前新轮到达作废队列，相同正文戳但水位前进也亮蓝点',async()=>{
+  for(const stamp of ['s2','s1']){
+    let calls=0;const h=viewedRegressionHarness({mobile:true,response:async()=>{calls++;return {ok:false,status:503}}});
+    await openViewed(h);h.scope.select(null);h.setServer({content_stamp:stamp,last_activity_at:20,unread_viewed:false});
+    await h.scope.refreshOnce();await tick();assert.equal(calls,1);assert.equal(h.scope.tasks[0].unread_viewed,false)
+  }
+});
+test('服务端200 stale不假成功，撤销乐观态并拉新正文重新对账',async()=>{
+  let calls=0,release;
+  const h=viewedRegressionHarness({response:async({server,setServer})=>{
+    if(++calls===1){setServer({...server,content_stamp:'s2',last_activity_at:20});h.setReply('s2');return {ok:true,json:async()=>({stale:true,unread_viewed:false})}}
+    return new Promise(resolve=>{release=()=>{setServer({...server,unread_viewed:true});resolve({ok:true,json:async()=>({unread_viewed:true})})}})
+  }});
+  let revoked=false;h.scope.renderList=()=>{if(calls===1&&h.scope.tasks[0].unread_viewed===false)revoked=true};
+  await openViewed(h);await h.scope.refreshBusy;await tick();
+  assert.equal(revoked,true);assert.equal(calls,2);assert.equal(h.scope.shownStamp,'s2');release();await tick();
+  assert.equal(h.scope.tasks[0].unread_viewed,true);assert.equal(h.readPosts.length,0)
+});
+test('桌面被动选中及已结算旧轮后静默新轮，须正文主动交互',async()=>{
+  for(const explicit of [false,true]){
+    const h=viewedRegressionHarness();await openViewed(h,explicit);assert.equal(h.viewedPosts.length,explicit?1:0);
+    if(!explicit){h.getEl('conversation').dispatch('pointerdown');await tick();assert.equal(h.viewedPosts.length,1)}
+    await h.scope.refreshOnce();h.setServer({content_stamp:'s2',last_activity_at:20,unread_viewed:false});h.setReply('s2');
+    await h.scope.refreshOnce();await tick();assert.equal(h.viewedPosts.length,1);assert.equal(h.scope.tasks[0].unread_viewed,false);
+    h.getEl('conversation').dispatch('wheel');await tick();assert.equal(h.viewedPosts.length,2);assert.equal(h.scope.tasks[0].unread_viewed,true)
+  }
+});
+test('桌面明确打开稳定已看会话，权威列表结算后新轮不误消',async()=>{
+  const h=viewedRegressionHarness({initial:{unread_viewed:true}});await openViewed(h);await h.scope.refreshOnce();
+  h.setServer({content_stamp:'s2',last_activity_at:20,unread_viewed:false});h.setReply('s2');await h.scope.refreshOnce();await tick();
+  assert.equal(h.viewedPosts.length,0);assert.equal(h.scope.tasks[0].unread_viewed,false);
+  h.getEl('prompt').dispatch('focus');await tick();assert.equal(h.viewedPosts.length,1)
+});
+test('正文未就绪、加载失败与隐藏页面均不确认查看',async()=>{
+  const h=viewedRegressionHarness();h.scope.selected=SID_A;h.scope.setSelectedViewIntent(SID_A,{explicit:true});
+  h.scope.syncSelectedViewedState();assert.equal(h.viewedPosts.length,0);
+  h.scope.shownRevision=1;h.scope.shownStamp='old';h.scope.syncSelectedViewedState();assert.equal(h.viewedPosts.length,0);
+  h.scope.shownStamp='s1';h.scope.syncFailed=true;h.scope.syncSelectedViewedState();assert.equal(h.viewedPosts.length,0);
+  h.scope.syncFailed=false;h.scope.document.visibilityState='hidden';h.scope.syncSelectedViewedState();assert.equal(h.viewedPosts.length,0)
+});
+test('非stale的200未写入回执撤销乐观态，后续刷新再次确认',async()=>{
+  let calls=0;const h=viewedRegressionHarness({response:async()=>({ok:true,json:async()=>({unread_viewed:++calls>1})})});
+  await openViewed(h);assert.equal(h.scope.tasks[0].unread_viewed,false);await h.scope.refreshOnce();await tick();
+  assert.equal(calls,2);assert.equal(h.scope.tasks[0].unread_viewed,true)
+});
+test('连续stale最多追加两次拉取避免无限重入',async()=>{
+  let calls=0;const h=viewedRegressionHarness({response:async()=>{calls++;return {ok:true,json:async()=>({stale:true,unread_viewed:false})}}});
+  await openViewed(h);for(let i=0;i<5;i++){await h.scope.refreshBusy;await tick()}
+  assert.equal(calls,3);assert.equal(h.scope.tasks[0].unread_viewed,false)
+});
+test('移动详情无查看意图时stale仍有界重对账',async()=>{
+  let calls=0;const h=viewedRegressionHarness({mobile:true,response:async()=>{
+    calls++;return {ok:true,status:200,text:async()=>JSON.stringify({stale:true,unread_viewed:false})}
+  }});
+  h.scope.selected=SID_A;h.getEl('shell').classList.add('mobile-detail');
+  h.scope.shownRevision=1;h.scope.shownStamp='s1';h.scope.clearSelectedViewIntent();
+  h.scope.syncSelectedViewedState();
+  for(let i=0;i<8;i++){await h.scope.refreshBusy;await tick()}
+  assert.equal(calls,3);assert.equal(h.scope.tasks[0].unread_viewed,false)
+});
+test('旧轮在途查看请求不阻塞新正文确认',async()=>{
+  const releases=[];const h=viewedRegressionHarness({mobile:true,response:()=>new Promise(resolve=>releases.push(resolve))});
+  await openViewed(h);assert.equal(releases.length,1);
+  h.setServer({content_stamp:'s2',last_activity_at:20,unread_viewed:false});h.setReply('s2');
+  await h.scope.refreshOnce();await tick();
+  assert.equal(releases.length,2);
+  releases[0]({ok:true,json:async()=>({stale:true,unread_viewed:false})});await tick();
+  releases[1]({ok:true,json:async()=>({unread_viewed:true})});await tick();
+  assert.equal(h.scope.tasks[0].unread_viewed,true);assert.equal(h.readPosts.length,0)
+});
+test('短暂回退快照不覆盖已看水位，随后前进立即失效',async()=>{
+  const h=viewedRegressionHarness();await openViewed(h);const old={...h.server(),last_activity_at:9,unread_viewed:false};
+  assert.equal(h.scope.applyMarkedViewedStamps([old])[0].unread_viewed,true);
+  assert.equal(h.scope.applyMarkedViewedStamps([{...old,last_activity_at:11}])[0].unread_viewed,false)
+});
+test('无正文戳需完成初始同步，查看请求兼容空对象',async()=>{
+  const h=viewedRegressionHarness({initial:{content_stamp:null}});h.scope.messagesLoading=true;h.scope.sessionInitialSyncPending=true;
+  h.scope.selected=SID_A;h.scope.shownRevision=1;h.scope.setSelectedViewIntent(SID_A,{explicit:true});
+  h.scope.syncSelectedViewedState();assert.equal(h.viewedPosts.length,0);h.scope.finishCachedMessageSync();await tick();
+  assert.equal(h.viewedPosts[0].body,'{}');assert.equal(h.scope.tasks[0].unread,true)
+});
+
+test('后台补偿跨会话不串水位，切回前台重试仍只覆盖已看轮次',async()=>{
+  let calls=0;
+  const h=viewedRegressionHarness({mobile:true,response:async()=>({ok:++calls>1,status:calls===1?503:200,json:async()=>({unread_viewed:true})})});
+  await openViewed(h);assert.equal(calls,1);
+  h.scope.select(null);h.scope.document.visibilityState='hidden';
+  h.scope.document.visibilityState='visible';h.docListeners.visibilitychange();await tick();
+  assert.equal(calls,2);assert.equal(h.scope.selected,null);assert.equal(h.scope.tasks[0].unread,true);
+  assert.equal(h.readPosts.length,0)
+});
+
+test('手动已读失败恢复的已看标记不能覆盖前进后的活动水位',async()=>{
+  const h=viewedRegressionHarness();await openViewed(h);
+  let fail;
+  h.scope.fetch=async()=>new Promise((_resolve,reject)=>{fail=()=>reject(Error('offline'))});
+  const request=h.scope.markRead(SID_A,{quiet:true});
+  h.scope.tasks=[{...h.scope.tasks[0],last_activity_at:20,unread:true,unread_viewed:false}];
+  fail();await request;
+  const fresh={...h.scope.tasks[0],unread:true,unread_viewed:false};
+  assert.equal(h.scope.applyMarkedViewedStamps([fresh])[0].unread_viewed,false)
 });

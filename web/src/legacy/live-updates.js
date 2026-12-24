@@ -296,6 +296,8 @@ function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=fa
     schedulePoll();
     Tatai.approvals?.markEventDirty?.();
     if(Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
+    if(typeof flushPendingViewedSync==='function')flushPendingViewedSync();
+    if(typeof syncSelectedViewedState==='function')syncSelectedViewedState();
     if(typeof refresh==='function')refresh();
     if(typeof selected!=='undefined'&&selected&&!(typeof draft!=='undefined'&&draft)){
       if(typeof refreshMessages==='function')refreshMessages();
@@ -312,8 +314,15 @@ function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=fa
   return job.promise
 }
 
-if(typeof document!=='undefined'&&(typeof Tatai==='undefined'||!Tatai.relay?.resume)){
-  document.addEventListener?.('visibilitychange',()=>{if(boardUpdatesHidden())pauseLiveUpdates()})
+if(typeof document!=='undefined'){
+  document.addEventListener?.('visibilitychange',()=>{
+    if(boardUpdatesHidden()){
+      if(typeof Tatai==='undefined'||!Tatai.relay?.resume)pauseLiveUpdates()
+    }else{
+      if(typeof flushPendingViewedSync==='function')flushPendingViewedSync();
+      if(typeof syncSelectedViewedState==='function')syncSelectedViewedState()
+    }
+  })
 }
 
 let runningStaleTickTimer=null;

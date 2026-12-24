@@ -259,6 +259,7 @@ def content_stamp(board, task, *, include_outbox=True, continuations=None, outbo
     deployment = (meta.get('auto_merge'), meta.get('deploy_handoff'), meta.get('post_deploy_commit'),
                   worktree_integrator.resolve_deploy_callback(record),
                   meta.get('last_human_turn_at'), meta.get('deploy_terminal_notice'),
+                  meta.get('deploy_handoff_warning'),
                   state, children, child_stamps)
     return f'{stamp}:d{_stamp_digest(deployment)}'
 

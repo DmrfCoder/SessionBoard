@@ -266,6 +266,8 @@ function createHarness({
   const docListeners = new Map();
   const controls = new Map();
   const markedRead = [];
+  const viewedIntents = [];
+  const viewedSyncs = [];
   const refreshCalls = [];
 
   const getEl = id => {
@@ -433,6 +435,8 @@ function createHarness({
     refreshFollowup() {},
     refreshQuestions() {},
     refreshConfirmation() {},
+    setSelectedViewIntent(id, opts) { viewedIntents.push({id, explicit:!!opts?.explicit}); },
+    syncSelectedViewedState() { viewedSyncs.push(scope.selected); },
     markRead(id) {
       markedRead.push(id);
       const t = scope.tasks.find(x => x.session_id === id);
@@ -477,6 +481,8 @@ function createHarness({
     messages,
     shell,
     markedRead,
+    viewedIntents,
+    viewedSyncs,
     refreshCalls,
     docListeners,
     setMobile(v) { isMobile = v; },
@@ -770,10 +776,15 @@ test('In-detail jumps (conv-ref, moved-link, same-task tap) and Desktop sidebar 
   const genBefore = vm.runInContext('selectionGeneration', h.scope);
   h.scope.tasks.find(t => t.session_id === TASK_C).status = 'completed';
   h.scope.tasks.find(t => t.session_id === TASK_C).unread = true;
+  const viewsBefore = h.viewedSyncs.length;
   h.scope.navigateToTask(TASK_C, true);
   assert.equal(h.hist.pushCalls, pushesAfterFirst);
   assert.equal(vm.runInContext('selectionGeneration', h.scope), genBefore);
-  assert.ok(h.markedRead.includes(TASK_C), 're-tapping unread completed task still marks it read');
+  assert.deepEqual(h.markedRead, [], 'opening detail never performs manual read');
+  assert.equal(h.scope.tasks.find(t => t.session_id === TASK_C).unread, true);
+  assert.deepEqual(h.viewedIntents.at(-1), {id:TASK_C, explicit:true});
+  assert.ok(h.viewedSyncs.length > viewsBefore);
+  assert.equal(h.viewedSyncs.at(-1), TASK_C);
 
   // One back pops straight to List
   h.controls.get('mobile-back').dispatch('click');

@@ -658,7 +658,8 @@ def _materialize_session_rows(projected, reused, cache_keys, previous, context, 
 
 def _session_summary_rows(server, *, is_local, session_id=None, prune_children=False,
                           include_questions=False, slim=False, readonly=None, project_roots=None,
-                          antigravity_bridge_ready=None, include_watches=False, row_cache=None):
+                          antigravity_bridge_ready=None, include_watches=False, row_cache=None,
+                          include_unread_activity=False):
     from tatai.core import teams
 
     child_ids = cli_continuations.all_child_ids()
@@ -1107,6 +1108,8 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         task['unread_viewed'] = worktree.business_session_unread_viewed(
             task, viewed_markers.get(sid, 0), unread=task['unread'],
         )
+        if include_unread_activity:
+            task['_unread_activity_at'] = worktree.business_session_unread_activity_at(task)
         for key in ('app_unread', '_conflict_business_activity', '_conflict_alert_unread',
                     '_conflict_alert_at', '_deploy_terminal_notice_unread'):
             task.pop(key, None)
@@ -1123,6 +1126,23 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     for task, grouped in zip(sessions, grouping):
         task.update(project_root=grouped['project_root'], project_name=grouped['project_name'])
     return summaries
+
+
+def project_session_viewed_target(server, sid):
+    """Use the session list's unread activity and content projection."""
+    rows = _session_summary_rows(
+        server, is_local=True, session_id=sid, include_questions=True, slim=True,
+        antigravity_bridge_ready=False, include_unread_activity=True,
+    )
+    if rows:
+        row = rows[0]
+        return {'unread': bool(row['unread']),
+                'activity_at': float(row.get('_unread_activity_at') or 0) if row.get('unread') else 0.0,
+                'content_stamp': row.get('content_stamp')}
+    with server.lock:
+        if sid in server.sessions:
+            return {'unread': False, 'activity_at': 0.0, 'content_stamp': None}
+    return None
 
 
 def serialize_session_by_id(server, session_id, *, is_local=True, include_questions=False):
@@ -2805,16 +2825,24 @@ def post_read(self, path, match):
 def post_viewed(self, path, match):
     sid = match.group(1)
     try:
-        if not isinstance(self.read_browser_json(1024), dict):
+        payload = self.read_browser_json(1024)
+        if not isinstance(payload, dict):
             raise ValueError('expected object')
-        known = self.server.mark_viewed(sid) or worktree_integrator.mark_viewed(self.server, sid)
+        expected_stamp = payload.get('content_stamp')
+        if expected_stamp is not None and not isinstance(expected_stamp, str):
+            raise ValueError('expected content stamp string')
+        expected_stamp = expected_stamp or None
+        result = self.server.mark_viewed_detail(sid, expected_stamp=expected_stamp)
+        if result is None:
+            result = worktree_integrator.mark_viewed_detail(self.server, sid, expected_stamp=expected_stamp)
     except PermissionError:
         self.send_json(403, {'error': 'origin'})
         return
     except (OSError, ValueError, TypeError):
         self.send_json(400, {'error': 'invalid request'})
         return
-    self.send_json(200 if known else 404, {'ok': True} if known else {'error': 'task not observed'})
+    self.send_json(200 if result is not None else 404,
+                   result if result is not None else {'error': 'task not observed'})
 
 
 def post_archive(self, path, match):

@@ -530,16 +530,11 @@ def business_session_unread_viewed(task, viewed_at, *, unread=None):
 def viewed_target_activity_at(board, sid, *, task=None):
     """Return the current unread activity on a projection without clearing it."""
     if task is None:
-        from tatai.core.followup_state import single_model_task_view
+        from tatai.web.routes import project_session_viewed_target
 
-        target = teams.resolve_single_model_target(sid)
-        with board.lock:
-            current = board.sessions.get(sid)
-            if current is None:
-                return None
-            _, view = single_model_task_view(board, current, single_targets={sid: target})
-    else:
-        view = dict(task)
+        target = project_session_viewed_target(board, sid)
+        return None if target is None else target['activity_at']
+    view = dict(task)
     tpub = None
     if not view.get('is_repo_integrator'):
         team_info = teams.get_team_session(sid, copy_result=False)

@@ -3225,12 +3225,12 @@ def mark_read(board, sid):
 
 
 def mark_viewed(board, sid):
-    from tatai.web.handlers.worktree import viewed_target_activity_at
+    return mark_viewed_detail(board, sid) is not None
 
-    task = next(iter(integrator_session_views(board, session_id=sid)), None)
-    if task is None:
-        return False
-    return board._save_viewed_activity(sid, viewed_target_activity_at(board, sid, task=task))
+
+def mark_viewed_detail(board, sid, *, expected_stamp=None):
+    # Board's same-source projection includes repository integrators.
+    return board.mark_viewed_detail(sid, expected_stamp=expected_stamp)
 
 
 def _checked_integrator(store, conn, sid, *, allow_queued=False):
