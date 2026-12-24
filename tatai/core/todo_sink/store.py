@@ -6,7 +6,18 @@ import time
 
 from tatai.storage.db import open_db, write_transaction
 
-from .client import MAX_BYTES, MAX_EVENTS, NODES, OUTCOMES, encode_batch, encode_json
+from .client import MAX_BYTES, MAX_EVENTS, NODES, OUTCOMES, encode_batch, encode_json, outcome_matches_event_type
+
+from .schema import canonical_key_for, is_watch_canonical_key
+
+
+def fact_store_key_for(node, session_id):
+    return 'fact:' + canonical_key_for(node, session_id)
+
+
+def storage_key_for_event(event):
+    return (fact_store_key_for(event['node'], event['session_id'])
+            if event['event_type'] == 'fact' else event['canonical_key'])
 
 
 class TodoSinkStore:
@@ -39,10 +50,16 @@ class TodoSinkStore:
         session_id = event['session_id']
         if (not isinstance(node, str) or node not in NODES
                 or not isinstance(session_id, str) or not session_id
-                or key != f'tower:{node}:{session_id}'
+                or not (key == canonical_key_for(node, session_id) or
+                        (event_type in ('upsert', 'close') and is_watch_canonical_key(key)))
                 or not isinstance(event_id, str) or not event_id.strip()
-                or type(seq) is not int or seq < 1 or event_type not in ('upsert', 'close')):
+                or type(seq) is not int or seq < 1 or event_type not in ('upsert', 'close', 'fact')):
             raise ValueError('Invalid Todo event identity')
+        if event_type == 'upsert' and (
+                (trigger == 'external_watch' and not is_watch_canonical_key(key))
+                or (trigger != 'external_watch' and key != canonical_key_for(node, session_id))):
+            raise ValueError('Invalid Todo upsert key')
+        key = storage_key_for_event(event)
         payload = encode_json(event)
         if len(payload) + len(encode_batch(node, [])) > MAX_BYTES:
             raise ValueError('Todo event exceeds byte limit')
@@ -64,6 +81,7 @@ class TodoSinkStore:
                 ON CONFLICT(canonical_key) DO UPDATE SET
                     event_id = excluded.event_id, event_seq = excluded.event_seq,
                     event_type = excluded.event_type, trigger_reason = excluded.trigger_reason,
+                    node = excluded.node, session_id = excluded.session_id,
                     payload_json = excluded.payload_json, fingerprint = excluded.fingerprint,
                     attempts = 0, next_retry_at = excluded.next_retry_at, last_error = '',
                     updated_at = excluded.updated_at
@@ -89,6 +107,35 @@ class TodoSinkStore:
                 'SELECT * FROM todo_sink_sessions WHERE canonical_key = ?', (canonical_key,)
             ).fetchone()
             return dict(row) if row else None
+
+    def get_fact_state(self, node, session_id):
+        return self.get_session_state(fact_store_key_for(node, session_id))
+
+    def has_pushed_fact(self, node, session_id):
+        state = self.get_fact_state(node, session_id)
+        return bool(state and state['last_event_type'] == 'fact')
+
+    def drop_unsent_fact(self, node, session_id):
+        with open_db(self.data_dir) as conn, write_transaction(conn):
+            deleted = conn.execute('DELETE FROM todo_sink_outbox WHERE canonical_key = ?',
+                                   (fact_store_key_for(node, session_id),))
+            return bool(deleted.rowcount)
+
+    def list_session_watches(self, node, session_id):
+        with open_db(self.data_dir) as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM todo_sink_sessions WHERE node = ? AND session_id = ? "
+                "AND canonical_key LIKE 'tower_watch:%' ORDER BY updated_at DESC", (node, session_id))]
+
+    def list_pushed_fact_session_ids(self, node=None):
+        sql = ("SELECT DISTINCT session_id FROM todo_sink_sessions "
+               "WHERE canonical_key LIKE 'fact:tower:%' AND last_event_type = 'fact'")
+        params = ()
+        if node is not None:
+            sql += ' AND node = ?'
+            params = (node,)
+        with open_db(self.data_dir) as conn:
+            return [row['session_id'] for row in conn.execute(sql + ' ORDER BY session_id', params)]
 
     def list_pushed_active(self, node=None) -> list[dict]:
         sql = 'SELECT * FROM todo_sink_sessions WHERE pushed_active = 1'
@@ -152,19 +199,19 @@ class TodoSinkStore:
         rejected = 0
         with open_db(self.data_dir) as conn, write_transaction(conn):
             for item in sent_items:
-                key = item['canonical_key']
+                wire_key = item['canonical_key']
+                key = item.get('store_key', wire_key)
                 event_id = item['event_id']
                 result = results_by_id.get(event_id)
                 if isinstance(result, dict):
-                    if result.get('canonical_key', key) != key:
+                    if result.get('canonical_key', wire_key) != wire_key:
                         continue
                     outcome = result.get('outcome')
                 else:
                     outcome = result
                 if not isinstance(outcome, str) or outcome not in OUTCOMES:
                     continue
-                if ((outcome == 'upserted' and item['event_type'] != 'upsert')
-                        or (outcome == 'closed' and item['event_type'] != 'close')):
+                if not outcome_matches_event_type(item['event_type'], outcome):
                     continue
                 deleted = conn.execute("""
                     DELETE FROM todo_sink_outbox WHERE canonical_key = ? AND event_id = ?
@@ -173,10 +220,16 @@ class TodoSinkStore:
                 counts[outcome] += 1
                 if outcome == 'rejected_unsafe':
                     rejected += deleted
-                elif (outcome == 'upserted'
+                elif (outcome in ('upserted', 'fact_saved')
                       or (item['event_type'] == 'close' and outcome in ('closed', 'ignored_stale'))):
                     # A replaced outbox row can still have reached the receiver.
                     _record_delivery(conn, item, now)
+                    if (item['event_type'] == 'close' and item['trigger_reason'] == 'l4_or_excluded'
+                            and wire_key == canonical_key_for(item['node'], item['session_id'])):
+                        conn.execute('''UPDATE todo_sink_sessions SET last_event_type = 'close',
+                            last_trigger_reason = 'l4_or_excluded', last_fingerprint = '', updated_at = ?
+                            WHERE canonical_key = ?''',
+                            (now, fact_store_key_for(item['node'], item['session_id'])))
             if rejected:
                 conn.execute("""
                     INSERT INTO todo_sink_meta(key, value_int, updated_at)
@@ -199,7 +252,7 @@ class TodoSinkStore:
                         last_error = ?, updated_at = ?
                     WHERE canonical_key = ? AND event_id = ?
                 """, (now, max_delay, base_delay, error_text[:240], now,
-                      item['canonical_key'], item['event_id'])).rowcount
+                      item.get('store_key', item['canonical_key']), item['event_id'])).rowcount
         return updated
 
     def next_due_delay(self, now=None) -> float | None:
@@ -212,6 +265,8 @@ class TodoSinkStore:
 def _outbox_item(row):
     item = dict(row)
     item['event'] = json.loads(item['payload_json'])
+    item['store_key'] = row['canonical_key']
+    item['canonical_key'] = item['event']['canonical_key']
     return item
 
 
@@ -225,15 +280,16 @@ def _record_delivery(conn, item, now):
             last_tier, last_trigger_reason, last_fingerprint, last_pushed_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(canonical_key) DO UPDATE SET
+            session_id = excluded.session_id, node = excluded.node,
             pushed_active = excluded.pushed_active, last_event_seq = excluded.last_event_seq,
             last_event_type = excluded.last_event_type, last_trigger_reason = excluded.last_trigger_reason,
             last_tier = CASE WHEN excluded.pushed_active THEN excluded.last_tier ELSE last_tier END,
-            last_fingerprint = CASE WHEN excluded.pushed_active
+            last_fingerprint = CASE WHEN excluded.pushed_active OR excluded.last_event_type = 'fact'
                 THEN excluded.last_fingerprint ELSE last_fingerprint END,
             last_pushed_at = excluded.last_pushed_at, updated_at = excluded.updated_at
         WHERE excluded.last_event_seq > last_event_seq
            OR (excluded.last_event_seq = last_event_seq
                AND (excluded.last_event_type = 'close' OR last_event_type = 'upsert'))
-    """, (item['canonical_key'], item['session_id'], item['node'], active, item['event_seq'],
+    """, (item.get('store_key', storage_key_for_event(event)), item['session_id'], item['node'], active, item['event_seq'],
           event_type, event.get('tier', '') if active else '', item['trigger_reason'],
-          item['fingerprint'] if active else '', now, now))
+          item['fingerprint'] if active or event_type == 'fact' else '', now, now))

@@ -14,8 +14,8 @@ from tatai.core import goal_ledger, schedule_store, teams
 from tatai.core.followup_state import single_model_task_view
 from tatai.core.transcripts import read_transcript
 
-from .filters import classify_natural_followup, evaluate_exclusion
-from .schema import extract_entity_anchors, extract_mr_urls
+from .filters import classify_natural_followup, classify_external_watches, classify_completion_fact, evaluate_exclusion
+from .schema import extract_entity_anchors, extract_mr_urls, extract_settings_deploy_urls
 
 _HUMAN_CHECKPOINT_KINDS = frozenset({
     'design_confirm', 'stage_confirm', 'human_confirm', 'manual_confirm', 'user_confirm',
@@ -365,10 +365,11 @@ def _enrich_context(board, ctx, snapshot=None, *, now=None):
                batch_history=_record_batches(integrator))
 
 
-def _read_last_messages(board, ctx):
+def _read_recent_messages(board, ctx, *, max_recent_users=20):
     try:
         transcript = read_transcript(board, ctx['session_id'], copy_result=False)
         texts = {}
+        recent_users = []
         first_message = True
         last_msg_ts = None
         assistant_msg_ts = None
@@ -386,11 +387,17 @@ def _read_last_messages(board, ctx):
                 texts[role] = message['text']
                 if role == 'assistant':
                     assistant_msg_ts = stamp
-            if len(texts) == 2:
+            if role == 'user' and isinstance(message.get('text'), str) and len(recent_users) < max_recent_users:
+                recent_users.append(message['text'])
+            if len(texts) == 2 and len(recent_users) >= max_recent_users:
                 break
-        return texts.get('assistant', ''), texts.get('user', ''), last_msg_ts, assistant_msg_ts
+        return texts.get('assistant', ''), texts.get('user', ''), last_msg_ts, assistant_msg_ts, tuple(recent_users)
     except Exception:
-        return '', '', None, None
+        return '', '', None, None, ()
+
+
+def _read_last_messages(board, ctx):
+    return _read_recent_messages(board, ctx)[:4]
 
 
 def extract_session_context(board, session_id, *, include_transcript=False, blacklist=None,
@@ -473,7 +480,20 @@ def _event_metadata(ctx, *texts):
         fields['entity_anchors'] = anchors
     if urls := extract_mr_urls(*texts):
         fields['mr_urls'] = list(dict.fromkeys(url.split('#', 1)[0].split('?', 1)[0] for url in urls))
+    if urls := extract_settings_deploy_urls(*texts):
+        fields['settings_deploy_urls'] = urls
     return fields
+
+
+def _merge_exit_metadata(metadata, fields):
+    result = {**metadata, **fields}
+    for name in ('entity_anchors', 'mr_urls', 'settings_deploy_urls', 'artifacts'):
+        values = list(dict.fromkeys([*fields.get(name, ()), *metadata.get(name, ())]))
+        if values:
+            result[name] = values
+        else:
+            result.pop(name, None)
+    return result
 
 
 def close_fields(reason):
@@ -537,7 +557,7 @@ def evaluate_session_todo(board, session_id, *, config, allow_natural_followup=F
         event = dict(tier='watching', trigger_reason='async_watch', watch_condition='等待异步守望结果')
     if event is not None:
         return _upsert_decision(decision, occurred_at, {**_event_metadata(ctx), **event})
-    if (allow_natural_followup and ctx.get('status') == 'completed' and not ctx.get('status_pending')
+    if (allow_natural_followup and ctx.get('status') in ('completed', 'idle') and not ctx.get('status_pending')
             and team.get('status') != 'running'):
         if not ctx.get('goal_ledger'):
             try:
@@ -547,11 +567,30 @@ def evaluate_session_todo(board, session_id, *, config, allow_natural_followup=F
                                                                        migrate_legacy=False)
             except (OSError, ValueError, sqlite3.Error):
                 pass
-        assistant, user, _, assistant_msg_ts = _read_last_messages(board, ctx)
+        assistant, user, _, assistant_msg_ts, recent_users = _read_recent_messages(board, ctx)
         result = classify_natural_followup(ctx, assistant_text=assistant, user_text=user,
                                            model_classifier=model_classifier)
+        watches = classify_external_watches(ctx, assistant_text=assistant, user_text=user,
+                                            goal_ledger=ctx.get('goal_ledger'))
+        fact = classify_completion_fact(ctx, assistant_text=assistant, user_text=user,
+                                        recent_user_texts=recent_users, goal_ledger=ctx.get('goal_ledger'))
+        occurred_at = _positive_timestamp(assistant_msg_ts, *(ctx.get(field) for field in _SESSION_TIME_FIELDS))
+        primary = dict(decision, kind='noop')
         if result:
             event = dict(tier='action_now', trigger_reason='session_followup', **result)
-            occurred_at = _positive_timestamp(assistant_msg_ts, *(ctx.get(field) for field in _SESSION_TIME_FIELDS))
-            return _upsert_decision(decision, occurred_at, {**_event_metadata(ctx, assistant, user), **event})
+            primary = _upsert_decision(decision, occurred_at, {**_event_metadata(ctx, assistant, user), **event})
+        if occurred_at is not None and int(occurred_at) >= 1:
+            metadata = _event_metadata(ctx)
+            if watches:
+                primary['external_watches'] = []
+                for watch in watches:
+                    fields = _merge_exit_metadata(metadata, {k: v for k, v in watch.items()
+                                                            if k not in ('primary_anchor', 'canonical_key')})
+                    fields.update(tier=watch.get('tier', 'watching'), trigger_reason='external_watch')
+                    primary['external_watches'].append(dict(decision, kind='upsert',
+                        canonical_key=watch['canonical_key'], event_occurred_at=int(occurred_at), event_fields=fields))
+            if fact:
+                primary['completion_fact'] = dict(decision, kind='fact', event_occurred_at=int(occurred_at),
+                                                  event_fields=_merge_exit_metadata(metadata, fact))
+        return primary
     return dict(decision, kind='noop')
