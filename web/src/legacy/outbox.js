@@ -88,7 +88,7 @@ function nextStepNode(step){
 function sendChoice(text){
   const id=selected;
   if(!id||busy||(typeof isFollowupSubmitting==='function'&&isFollowupSubmitting(id)))return;
-  const item={sessionId:id,requestId:newRequestId(),text,photos:[],imageIds:[],quote:null,model:'',effort:'',state:'pending',error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
+  const item={sessionId:id,requestId:newRequestId(),text,photos:[],imageIds:[],quote:null,model:'',effort:'',state:'pending',error:'',baselineCount:(typeof conversationTotalCount==='function'?conversationTotalCount():serverMessages.length),createdAt:Date.now()/1000};
   item.baselineMatches=landedCount(item);
   optimisticItems(id).push(item);
   conversationScroller.latest();

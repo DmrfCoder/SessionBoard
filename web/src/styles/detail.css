@@ -105,7 +105,7 @@
 .message.assistant{align-self:stretch;width:100%;max-width:100%}
 .message.process{align-self:flex-start;max-width:100%}
 .message.process .message-head{display:none}
-.final-only-mode .message.process:not([data-live="1"]){display:none}
+.final-only-mode .message.process:not([data-live="1"]):not(:has(.chat-search-hit.is-active)){display:none}
 
 .message.system-trigger{align-self:stretch;width:100%;max-width:100%;--trigger-tone:var(--text-secondary);--trigger-bg:var(--bg-canvas);--trigger-border:var(--border-subtle)}
 .system-trigger[data-trigger-kind="async_watch"]{--trigger-tone:#306481}

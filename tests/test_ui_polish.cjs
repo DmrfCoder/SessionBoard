@@ -337,6 +337,8 @@ function loadBuiltI18n() {
     document: {querySelector: () => null},
     fetch: () => Promise.resolve({ok: true}),
     EventSource: class {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
   };
   vm.createContext(ctx);
   vm.runInContext(m[1], ctx);
@@ -1696,4 +1698,151 @@ test('renderMarkdown disables single-tilde strikethrough for numeric ranges whil
   assert.equal(carouselDels.length, 1, 'preview carousel markdown must share double-tilde-only rule');
   assert.equal(carouselDels[0].textContent, '废弃项');
   assert.ok(previewCarousel.textContent.includes('4~7 天与 8~14 天'));
+});
+
+test('renderMarkdown renders CJK punctuation-adjacent emphasis and strikethrough without breaking code or math', () => {
+  const h = createHarness();
+
+  // 1. Exact user-reported pattern: CJK period before closing ** immediately followed by ASCII word
+  const reportBox = makeEl('div');
+  h.scope.renderMarkdown(
+    reportBox,
+    '- **触达承接**\n  - **26年：在系统限制与合规收紧下，三端稳住 Push 与桌面/厂商触达大盘，同步推进鸿蒙生态起步、秒开体验验证与 AI 提效试跑。**Push 三端累计上线 99 项策略覆盖 16 个 App',
+  );
+  const reportStrongs = reportBox.querySelectorAll('strong').map((el) => el.textContent);
+  assert.deepEqual(reportStrongs, [
+    '触达承接',
+    '26年：在系统限制与合规收紧下，三端稳住 Push 与桌面/厂商触达大盘，同步推进鸿蒙生态起步、秒开体验验证与 AI 提效试跑。',
+  ]);
+  assert.ok(!reportBox.textContent.includes('**'), 'no raw ** markers should leak into rendered text');
+
+  // 2. CJK quotes, brackets, colons, ASCII symbols, inline code, links, and multi-span sentences
+  const cjkCases = [
+    ['起草了**「触达承接」**的草稿', ['「触达承接」']],
+    ['推进**“秒开”**体验与**(Beta)**版本', ['“秒开”', '(Beta)']],
+    ['拿到**+0.1885%**增益，**26年：**Push 三端', ['+0.1885%', '26年：']],
+    ['中文**（括号）**中文与**第一段。**Push 三端**重点**。', ['（括号）', '第一段。', '重点']],
+    ['前文**「词A」**中间**「词B」**后文', ['「词A」', '「词B」']],
+    ['中文**`code`**中文与中文**[链接](https://example.com)**中文', ['code', '链接']],
+    ['Push**「秒开」**方案与推进**"Beta"**版', ['「秒开」', '"Beta"']],
+  ];
+  for (const [md, expectedStrongs] of cjkCases) {
+    const box = makeEl('div');
+    h.scope.renderMarkdown(box, md);
+    assert.deepEqual(box.querySelectorAll('strong').map((el) => el.textContent), expectedStrongs, `strong mismatch for: ${md}`);
+    assert.ok(!box.textContent.includes('**'), `raw ** leaked for: ${md}`);
+  }
+
+  // 3. Italic, bold-italic, nesting, and CJK-adjacent double-tilde strikethrough
+  const nestedBox = makeEl('div');
+  h.scope.renderMarkdown(
+    nestedBox,
+    '中文*「斜体」*中文；***粗斜体。***后文；**外层（*斜体*）**正文；*外层，**加粗**，结束。*正文；这是~~「旧方案」~~新方案，~~旧方案。~~新方案',
+  );
+  assert.ok(!nestedBox.textContent.includes('*'), 'no raw * markers should leak in nested CJK emphasis');
+  assert.ok(!nestedBox.textContent.includes('~~'), 'no raw ~~ markers should leak in CJK strikethrough');
+  assert.deepEqual(nestedBox.querySelectorAll('del').map((el) => el.textContent), ['「旧方案」', '旧方案。']);
+
+  // 4. Negative safety checks: code spans, escaped asterisks, math/Python expressions, underscores
+  const safeCases = [
+    ['代码里的 `**不要改。**Push` 保持原样', '**不要改。**Push'],
+    ['\\*\\*转义。\\*\\*Push', '**转义。**Push'],
+    ['2 * 3 * 4 = 24', '2 * 3 * 4 = 24'],
+    ['a*(b+c)*d', 'a*(b+c)*d'],
+    ['a**(b+1) + c**(d+1)', 'a**(b+1) + c**(d+1)'],
+    ['foo_bar_baz', 'foo_bar_baz'],
+  ];
+  for (const [md, expectedText] of safeCases) {
+    const safeBox = makeEl('div');
+    h.scope.renderMarkdown(safeBox, md);
+    assert.equal(safeBox.querySelectorAll('strong').length, 0, `must not produce <strong> for: ${md}`);
+    assert.equal(safeBox.querySelectorAll('em').length, 0, `must not produce <em> for: ${md}`);
+    assert.ok(safeBox.textContent.includes(expectedText), `text must remain intact for: ${md}`);
+  }
+});
+
+function collapsedSearchFixture() {
+  const h = createHarness({selected: 'search-history'});
+  const root = h.getEl('messages');
+  const details = Object.assign(makeEl('details'), {className: 'process-details'});
+  details.open = false;
+  const wrap = Object.assign(makeEl('div'), {className: 'tool-steps is-collapsed'});
+  const extra = Object.assign(makeEl('div'), {className: 'tool-steps-extra'});
+  extra.hidden = true;
+  extra.append('needle in extra');
+  const toggle = Object.assign(makeEl('button'), {className: 'tool-fold-toggle'});
+  wrap.append(toggle, extra);
+  details.append('needle in details', wrap);
+  return {...h, root, details, wrap, extra, toggle};
+}
+
+test('search collects closed process details and hidden extra tool steps, but excludes other hidden content', () => {
+  const h = collapsedSearchFixture();
+  const hidden = makeEl('div');hidden.hidden = true;hidden.append('needle hidden');
+  h.root.append(h.details, hidden);
+  h.scope.openChatSearch(false);
+  assert.equal(h.scope.setChatSearchQuery('needle', {scroll: false}), 2);
+  assert.equal(h.details.open, true);
+  assert.equal(h.extra.hidden, true, 'inactive extra hit remains folded');
+  h.scope.setActiveChatSearchHit(1, true);
+  assert.equal(h.extra.hidden, false);
+  assert.equal(h.wrap.classList.contains('is-collapsed'), false);
+  assert.equal(h.toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(h.root.querySelectorAll('mark.chat-search-hit')[1].scrolledIntoView, 1);
+});
+
+test('active search jump detaches following before revealing parents and scrolling', () => {
+  const h = collapsedSearchFixture();h.root.append(h.details);
+  h.scope.openChatSearch(false);
+  h.scope.setChatSearchQuery('needle', {scroll: false});
+  h.details.open = false;
+  const order = [];
+  let open = false, hidden = true;
+  Object.defineProperty(h.details, 'open', {get: () => open, set: value => {order.push('details');open = value;}});
+  Object.defineProperty(h.extra, 'hidden', {get: () => hidden, set: value => {order.push('extra');hidden = value;}});
+  h.scope.conversationScroller.detach = () => order.push('detach');
+  const hit = h.root.querySelectorAll('mark.chat-search-hit')[1];
+  hit.scrollIntoView = () => order.push('scroll');
+  h.scope.setActiveChatSearchHit(1, true);
+  assert.equal(order[0], 'detach');
+  assert.equal(order.at(-1), 'scroll');
+  assert.ok(order.includes('details'));assert.ok(order.includes('extra'));
+  order.length = 0;
+  h.scope.setActiveChatSearchHit(1, false);
+  assert.deepEqual(order, [], 'passive highlight refresh does not detach or scroll');
+});
+
+test('zero-hit window loads all history then reveals and scrolls to its first folded tool hit', async () => {
+  const h = collapsedSearchFixture();
+  h.scope.hasOlderMessages = true;
+  h.scope.openChatSearch(false);
+  assert.equal(h.scope.setChatSearchQuery('needle'), 0);
+  const order = [];
+  h.scope.conversationScroller.detach = () => order.push('detach');
+  // Only the hidden tool steps contain the keyword in the loaded historical page.
+  h.details.textContent = '';h.details.append(h.wrap);
+  h.scope.loadOlderMessages = async options => {
+    assert.equal(options.all, true);
+    h.root.append(h.details);h.scope.hasOlderMessages = false;
+  };
+  const button = h.getEl('chat-search-count').querySelector('.chat-search-load-older');
+  assert.ok(button);
+  button.dispatch('click');
+  await new Promise(setImmediate);
+  const hits = h.root.querySelectorAll('mark.chat-search-hit');
+  assert.equal(hits.length, 1);
+  assert.equal(h.details.open, true);assert.equal(h.extra.hidden, false);
+  assert.equal(hits[0].scrolledIntoView, 1);
+  assert.deepEqual(order, ['detach']);
+  assert.equal(h.getEl('chat-search-count').textContent, '当前第 1 / 1 处');
+});
+
+test('mobile history search wraps controls without changing the normal single row, and final-only reveals active hits', () => {
+  const css = fs.readFileSync(path.join(ROOT, 'web/src/styles/ui-polish.css'), 'utf8');
+  const detail = fs.readFileSync(path.join(ROOT, 'web/src/styles/detail.css'), 'utf8');
+  assert.match(css, /\.chat-search-bar:has\(\.chat-search-load-older\)\{flex-wrap:wrap\}/);
+  assert.match(css, /#chat-search-count:has\(\.chat-search-load-older\)\{flex:1 0 100%;order:2;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px\}/);
+  assert.match(css, /\.chat-search-load-older\{[^}]*min-height:44px/);
+  assert.match(css, /\.chat-search-bar\{[^}]*flex-wrap:nowrap/);
+  assert.ok(detail.includes('.final-only-mode .message.process:not([data-live="1"]):not(:has(.chat-search-hit.is-active)){display:none}'));
 });

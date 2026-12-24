@@ -292,6 +292,8 @@ def _toml_literal(value):
         return str(value)
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_literal(item) for item in value) + "]"
     if isinstance(value, dict):
         return "{" + ", ".join(f"{_toml_literal(key)} = {_toml_literal(item)}" for key, item in value.items()) + "}"
     raise BridgeError("Codex 档案包含不支持的启动参数类型")
@@ -1769,6 +1771,132 @@ def resolve_codex_cli():
     return codex
 
 
+_MCP_SERVER_HEADER_RE = re.compile(
+    r"""^\[\s*mcp_servers\s*\.\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))(?:\s*\..+)?\s*\]\s*(?:#.*)?$"""
+)
+
+
+def _is_executable_file(path):
+    try:
+        return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def resolve_node_bin() -> str | None:
+    """Resolve an executable Node.js binary for running JS-based MCP servers."""
+    candidates = []
+    env_node = (os.environ.get("TOWER_NODE_BIN") or "").strip()
+    if env_node:
+        candidates.append(env_node)
+    which_node = shutil.which("node")
+    if which_node:
+        candidates.append(which_node)
+    candidates.extend((
+        "/opt/homebrew/bin/node",
+        "/usr/local/bin/node",
+        "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node",
+    ))
+    seen = set()
+    for candidate in candidates:
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        if _is_executable_file(candidate):
+            return str(candidate)
+    return None
+
+
+def _has_node_shebang(path):
+    try:
+        with open(path, "rb") as handle:
+            first_line = handle.readline(256).decode("utf-8", errors="ignore")
+    except OSError:
+        return False
+    return first_line.startswith("#!") and "node" in first_line.lower()
+
+
+def resolve_chrome_devtools_mcp() -> tuple[str, list[str]] | None:
+    """Resolve chrome-devtools-mcp command and base args without modifying user config."""
+    candidates = []
+    env_bin = (os.environ.get("TOWER_CHROME_DEVTOOLS_MCP_BIN") or "").strip()
+    if env_bin:
+        candidates.append(env_bin)
+    try:
+        from tatai import paths as _tatai_paths
+        data_dir = getattr(_tatai_paths, "DATA_DIR", None)
+    except Exception:
+        data_dir = None
+    if data_dir is not None:
+        mcp_root = Path(data_dir) / "tools" / "chrome-devtools-mcp"
+        candidates.extend((
+            str(mcp_root / "node_modules" / ".bin" / "chrome-devtools-mcp"),
+            str(mcp_root / "build" / "src" / "bin" / "chrome-devtools-mcp.js"),
+            str(mcp_root / "build" / "src" / "index.js"),
+        ))
+    which_mcp = shutil.which("chrome-devtools-mcp")
+    if which_mcp:
+        candidates.append(which_mcp)
+    antigravity_rel = Path(
+        "Applications/Antigravity.app/Contents/Resources/app.asar.unpacked/"
+        "node_modules/chrome-devtools-mcp/build/src/bin/chrome-devtools-mcp.js"
+    )
+    candidates.extend((
+        str(Path("/") / antigravity_rel),
+        str(Path.home() / antigravity_rel),
+    ))
+
+    seen = set()
+    for candidate in candidates:
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            if not os.path.exists(candidate):
+                continue
+            real_path = os.path.realpath(candidate)
+            if not os.path.isfile(real_path):
+                continue
+        except OSError:
+            continue
+        if real_path.lower().endswith((".js", ".mjs")) or _has_node_shebang(real_path):
+            node_bin = resolve_node_bin()
+            if node_bin:
+                return (node_bin, [real_path])
+            continue
+        if _is_executable_file(real_path):
+            return (real_path, [])
+    return None
+
+
+def _read_codex_mcp_server_names(codex_home=None) -> set[str]:
+    """Read configured `[mcp_servers.<name>]` names from Codex config.toml (read-only)."""
+    try:
+        config_path = _codex_home(codex_home) / "config.toml"
+        if not config_path.is_file():
+            return set()
+        raw = config_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return set()
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(raw)
+            servers = parsed.get("mcp_servers")
+            if isinstance(servers, dict):
+                return {str(name) for name in servers.keys() if isinstance(name, str) and name}
+            return set()
+        except Exception:
+            pass
+    names = set()
+    for line in raw.splitlines():
+        match = _MCP_SERVER_HEADER_RE.fullmatch(line.strip())
+        if match:
+            name = match.group(1) or match.group(2) or match.group(3)
+            if name:
+                names.add(name)
+    return names
+
+
 def _active_writer_conflict(message):
     text = (message or "").lower()
     return "already has an active writer" in text or "active writer" in text
@@ -2104,6 +2232,7 @@ class AppServerBridge:
         team_root_session_id=None,
         team_role_id=None,
         team_role_mention=None,
+        enable_browser_mcp=False,
     ):
         context = identity.runner_dispatch_identity()
         self.source_session_id = source_session_id
@@ -2143,6 +2272,7 @@ class AppServerBridge:
         self.model = model
         self.model_provider = model_provider
         self.codex_profile = codex_profile
+        self.enable_browser_mcp = bool(enable_browser_mcp)
         self._wire_model = ""
         self.effort = effort
         self.on_change = on_change
@@ -3247,6 +3377,29 @@ class AppServerBridge:
             cmd.extend(["-c", f'model_provider="{provider}"'])
         elif channel["is_official"]:
             _apply_aiden_placeholder_env(env)
+        if self.enable_browser_mcp:
+            browser_mcp = resolve_chrome_devtools_mcp()
+            if browser_mcp:
+                mcp_cmd, mcp_base_args = browser_mcp
+                cmd_dir = os.path.dirname(mcp_cmd)
+                if cmd_dir:
+                    current_path = env.get("PATH") or ""
+                    path_parts = [part for part in current_path.split(os.pathsep) if part]
+                    if cmd_dir not in path_parts:
+                        env["PATH"] = f"{cmd_dir}{os.pathsep}{current_path}" if current_path else cmd_dir
+                existing_mcps = _read_codex_mcp_server_names(env.get("CODEX_HOME"))
+                for server_name, extra_args in (
+                    ("chrome_devtools", ("--autoConnect",)),
+                    ("chrome_isolated", ("--isolated", "--headless")),
+                ):
+                    if server_name in existing_mcps:
+                        continue
+                    cmd.extend([
+                        "-c",
+                        f"mcp_servers.{server_name}.command={_toml_literal(mcp_cmd)}",
+                        "-c",
+                        f"mcp_servers.{server_name}.args={_toml_literal([*mcp_base_args, *extra_args])}",
+                    ])
         return [*cmd, "app-server", "--listen", "stdio://"]
 
     def run(self):

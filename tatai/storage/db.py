@@ -3,6 +3,7 @@ from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 import errno
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -29,6 +30,8 @@ from tatai.storage.wal_keeper import (
 )
 
 BUSY_TIMEOUT_MS = 5000
+logger = logging.getLogger(__name__)
+_CORRUPTION_CODES = {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}
 
 _INIT_LOCKS_GUARD = threading.Lock()
 _INIT_LOCKS = {}
@@ -568,3 +571,94 @@ def observed_domain_revision(data_dir):
             "name IN ('observed_domain_insert', 'observed_domain_update', 'observed_domain_delete')",
         ).fetchone()[0]
         return 0 if installed == len(OBSERVED_DOMAIN_TRIGGERS) else None
+
+
+def _is_corruption_error(exc):
+    code = getattr(exc, 'sqlite_errorcode', 0)
+    if (code & 0xff) in _CORRUPTION_CODES:
+        return True
+    msg = str(exc).lower()
+    return 'file is not a database' in msg or 'database disk image is malformed' in msg
+
+
+def ensure_healthy_db(data_dir=None):
+    """Verify `<data_dir>/board-state.sqlite3` on startup; quarantine and recreate if corrupt.
+
+    Never touches missing databases, never downgrades/quarantines newer schema versions,
+    and re-raises transient lock/permission errors rather than quarantining healthy files.
+    """
+    base = resolve_data_dir(data_dir)
+    target = base / DB_FILENAME
+    exists = _check_safe_directory(base, create=False)
+    info = _check_safe_file(target, allow_missing=True) if exists else None
+    if info is None:
+        return {'status': 'missing'}
+    _check_db_and_sidecars(target, include_main=False)
+
+    corrupt_reason = None
+    if info.st_size > 0:
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+        fd = os.open(str(target), flags)
+        try:
+            magic = os.pread(fd, 16, 0)
+        finally:
+            os.close(fd)
+        if magic != b'SQLite format 3\x00':
+            corrupt_reason = 'file is not a database (invalid header)'
+
+    conn = None
+    if corrupt_reason is None:
+        try:
+            conn = sqlite3.connect(
+                target.absolute().as_uri() + '?mode=rw',
+                uri=True,
+                timeout=BUSY_TIMEOUT_MS / 1000.0,
+                isolation_level=None,
+            )
+            conn.execute('PRAGMA query_only=ON')
+            row = conn.execute('PRAGMA quick_check(1)').fetchone()
+            if row is None or str(row[0]).lower() != 'ok':
+                corrupt_reason = f'quick_check failed: {row[0] if row else None}'
+            else:
+                ver = read_schema_version(conn)
+                if ver > SCHEMA_VERSION:
+                    raise UnsupportedSchemaVersionError(ver, SCHEMA_VERSION, target)
+        except UnsupportedSchemaVersionError:
+            raise
+        except sqlite3.DatabaseError as exc:
+            if not _is_corruption_error(exc):
+                raise
+            corrupt_reason = str(exc)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+
+    if corrupt_reason is None:
+        return {'status': 'ok'}
+
+    with _dir_lock(base):
+        close_wal_keeper(target)
+        stamp = time.strftime('%Y%m%d-%H%M%S', time.localtime())
+        backup = target.with_name(f'{target.name}.corrupt-{stamp}.bak')
+        if backup.exists():
+            backup = target.with_name(f'{target.name}.corrupt-{stamp}-{secrets.token_hex(3)}.bak')
+        target.replace(backup)
+        for suffix in ('-wal', '-shm', '-journal'):
+            sidecar = Path(str(target) + suffix)
+            if sidecar.exists():
+                try:
+                    sidecar.replace(Path(str(backup) + suffix))
+                except OSError:
+                    pass
+        with open_db(base, readonly=False):
+            pass
+    logger.error(
+        'Corrupt %s quarantined to %s (%s); recreated clean database',
+        target.name,
+        backup,
+        corrupt_reason,
+    )
+    return {'status': 'recovered', 'backup': str(backup), 'reason': corrupt_reason}

@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import fcntl
 import hashlib
+import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -19,6 +22,18 @@ import uuid
 from scripts import project_groups
 from tatai.storage.db import resolve_data_dir
 from tatai.storage.stores import get_worktree_store
+
+WORKTREE_MANIFEST_FILENAME = 'tower-worktree.json'
+WORKTREE_MANIFEST_VERSION = 1
+_LOG = logging.getLogger(__name__)
+_MANIFEST_META_FIELDS = (
+    'bound_session_id', 'default_target_branch', 'auto_merge_on_complete',
+    'auto_deploy_after_merge', 'title',
+)
+_MANIFEST_ROW_FIELDS = (
+    'session_id', 'repo_root', 'worktree_path', 'branch_name', 'base_ref',
+    'base_commit', 'host', 'channel', 'created_at', 'updated_at',
+)
 
 DEFAULT_THRESHOLDS = {
     'max_checkout_bytes': 500 * 1024 * 1024,
@@ -182,6 +197,241 @@ def resolve_repo_root(cwd):
 def _worktrees_root(data_dir=None, store=None):
     base = resolve_data_dir(data_dir if data_dir is not None else getattr(store, 'data_dir', None))
     return base.expanduser().resolve() / 'worktrees'
+
+
+def _manifest_git_dir(worktree_path, repo_root=None):
+    path = Path(worktree_path).expanduser()
+    if not path.is_absolute() or path.is_symlink() or path.resolve() != path or not path.is_dir():
+        raise WorktreeError('Invalid manifest checkout path')
+    root, checkout = _checkout_roots(path)
+    if checkout != str(path) or root == checkout or (repo_root is not None and root != str(repo_root)):
+        raise WorktreeError('Invalid manifest repository')
+    git_dir = Path(_output(path, 'rev-parse', '--absolute-git-dir'))
+    common = Path(_output(path, 'rev-parse', '--git-common-dir'))
+    if not common.is_absolute():
+        common = path / common
+    control_root = common.resolve() / 'worktrees'
+    if (git_dir.is_symlink() or git_dir.resolve() != git_dir or git_dir.parent != control_root
+            or not git_dir.is_dir()):
+        raise WorktreeError('Invalid linked worktree control directory')
+    return git_dir
+
+
+def write_worktree_manifest(record) -> bool:
+    """Keep ownership outside the checkout, with the Git registration lifecycle."""
+    temporary = None
+    try:
+        if not record or not record.get('managed_by_tower'):
+            return False
+        git_dir = _manifest_git_dir(record['worktree_path'], record['repo_root'])
+        if _branch(record['worktree_path']) != record['branch_name']:
+            return False
+        meta = record.get('meta') or {}
+        manifest = {key: record.get(key) for key in _MANIFEST_ROW_FIELDS}
+        manifest.update({key: meta.get(key) for key in _MANIFEST_META_FIELDS})
+        manifest['schema_version'] = WORKTREE_MANIFEST_VERSION
+        fd, temporary = tempfile.mkstemp(prefix='.tower-worktree-', dir=git_dir)
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(manifest, stream, ensure_ascii=False, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, git_dir / WORKTREE_MANIFEST_FILENAME)
+        return True
+    except (OSError, WorktreeError, ValueError, TypeError, KeyError) as exc:
+        _LOG.warning('Cannot persist worktree manifest: %s', exc)
+        return False
+    finally:
+        if temporary and os.path.exists(temporary):
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def read_worktree_manifest(worktree_path, *, repo_root=None) -> dict | None:
+    try:
+        git_dir = _manifest_git_dir(worktree_path, repo_root)
+        manifest_path = git_dir / WORKTREE_MANIFEST_FILENAME
+        if manifest_path.is_symlink():
+            return None
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        if (not isinstance(manifest, dict) or type(manifest.get('schema_version')) is not int
+                or manifest['schema_version'] != WORKTREE_MANIFEST_VERSION
+                or not isinstance(manifest.get('session_id'), str) or not manifest['session_id'].strip()
+                or manifest.get('worktree_path') != str(worktree_path)
+                or manifest.get('repo_root') != _checkout_roots(worktree_path)[0]
+                or not manifest.get('branch_name')
+                or manifest['branch_name'] != _branch(worktree_path)):
+            return None
+        if any(not isinstance(manifest.get(key), str) or not manifest[key].strip()
+               for key in ('repo_root', 'worktree_path', 'branch_name', 'base_ref', 'base_commit', 'host')):
+            return None
+        if any(manifest.get(key) is not None and not isinstance(manifest[key], str)
+               for key in ('bound_session_id', 'default_target_branch', 'channel', 'title')):
+            return None
+        if any(manifest.get(key) is not None and not isinstance(manifest[key], bool)
+               for key in ('auto_merge_on_complete', 'auto_deploy_after_merge')):
+            return None
+        return manifest
+    except (OSError, WorktreeError, ValueError, TypeError, KeyError):
+        return None
+
+
+def _team_recovery_hints(store, data_dir):
+    base = resolve_data_dir(data_dir if data_dir is not None else getattr(store, 'data_dir', None))
+    path = base.expanduser().resolve() / 'teams.sqlite3'
+    roots, workers, worker_roots = set(), set(), {}
+    if not path.is_file():
+        return roots, workers, worker_roots
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1.0)) as conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'team_sessions' in tables:
+            roots.update(row[0] for row in conn.execute('SELECT root_session_id FROM team_sessions'))
+        for table in ('team_workers', 'team_worker_history'):
+            if table in tables:
+                workers.update(row[0] for row in conn.execute('SELECT worker_session_id FROM ' + table))
+                if table == 'team_workers':
+                    columns = {row[1] for row in conn.execute('PRAGMA table_info(team_workers)')}
+                    if 'root_session_id' in columns:
+                        worker_roots.update(conn.execute('SELECT worker_session_id, root_session_id FROM team_workers'))
+    return roots, workers, worker_roots
+
+
+def recover_managed_worktree_path(store, worktree_path, *, data_dir=None, hint_session_ids=()) -> dict | None:
+    """Recover only a registered checkout with deterministic, non-worker ownership."""
+    worktrees_root = _worktrees_root(data_dir, store)
+    try:
+        raw = Path(worktree_path).expanduser()
+        path = raw.absolute()
+        if path.resolve() != path:
+            return None
+        relative = path.relative_to(worktrees_root)
+        if len(relative.parts) < 2 or any(part.startswith('.') for part in relative.parts[:2]):
+            return None
+        checkout_dir = worktrees_root.joinpath(*relative.parts[:2])
+        if checkout_dir.is_symlink() or checkout_dir.parent.is_symlink():
+            return None
+        root, checkout = _checkout_roots(checkout_dir)
+        if (not root or checkout != str(checkout_dir) or checkout == root
+                or checkout_dir.parent != worktrees_root / _repo_key(root)):
+            return None
+        branch = _branch(checkout)
+        if not branch or dict(_checkouts(root)).get(checkout) != _local_ref(branch):
+            return None
+        with _repo_lock(root, worktrees_root):
+            existing = [row for row in store.list_worktrees(repo_root=root) if row['worktree_path'] == checkout]
+            if existing:
+                if len(existing) != 1:
+                    return None
+                row = existing[0]
+                if row['status'] not in {'creating', 'active', 'ready_to_merge', 'merged'}:
+                    return None
+                if not _valid_managed_checkout(row, worktrees_root):
+                    return None
+                if read_worktree_manifest(checkout, repo_root=root) is None:
+                    write_worktree_manifest(row)
+                return row
+            manifest = read_worktree_manifest(checkout, repo_root=root)
+            source = 'manifest'
+            if manifest:
+                sid = manifest['session_id']
+                fields = {key: manifest.get(key) for key in _MANIFEST_ROW_FIELDS if key not in {'session_id', 'created_at', 'updated_at'}}
+                meta = {key: manifest[key] for key in _MANIFEST_META_FIELDS if manifest.get(key) is not None}
+            else:
+                job = store.find_latest_integration_job_by_branch(root, branch)
+                if job:
+                    sid = job.get('worktree_session_id')
+                    source = 'integration_job'
+                    meta = {'bound_session_id': job.get('bound_session_id') or sid,
+                            'default_target_branch': job.get('target_branch')}
+                else:
+                    source = 'session_hint'
+                    roots, workers, worker_roots = _team_recovery_hints(store, data_dir)
+                    hints = store.find_session_hints_for_worktree(worktree_path=checkout)
+                    hinted_roots = set()
+                    for hint_sid in hint_session_ids:
+                        candidate = worker_roots.get(hint_sid, hint_sid)
+                        hinted_roots.add(candidate)
+                        hints.extend(store.find_session_hints_for_worktree(session_id=candidate))
+                    workers.update(hint['session_id'] for hint in hints if hint['is_team_worker'])
+                    candidates = roots | hinted_roots | {hint['session_id'] for hint in hints
+                                                         if not hint['is_team_worker'] and hint['cwd'] == checkout}
+                    for candidate in tuple(candidates):
+                        if any(hint['is_team_worker'] for hint in
+                               store.find_session_hints_for_worktree(session_id=candidate)):
+                            workers.add(candidate)
+                    candidates -= workers
+                    candidates = {sid for sid in candidates if isinstance(sid, str)
+                                  and (short := re.sub(r'[^a-zA-Z0-9]', '', sid)[:10])
+                                  and branch.lower().startswith('tower/' + short.lower() + '-')}
+                    if len(candidates) != 1:
+                        return None
+                    sid = candidates.pop()
+                    meta = {'bound_session_id': sid, 'default_target_branch': _branch(root)}
+                if not isinstance(sid, str) or not sid.strip():
+                    return None
+                settings = store.get_settings()
+                meta.update(auto_merge_on_complete=bool(settings.get('auto_merge_on_complete', True)),
+                            auto_deploy_after_merge=bool(settings.get('auto_deploy_after_merge', True)))
+                target = _local_branch(root, meta.get('default_target_branch')) or _branch(root)
+                meta['default_target_branch'] = target
+                hints = store.find_session_hints_for_worktree(session_id=meta.get('bound_session_id') or sid)
+                non_workers = [hint for hint in hints if not hint['is_team_worker']]
+                hosts = {hint['provider'] for hint in non_workers if hint['provider']}
+                titles = {hint['title'] for hint in non_workers if hint['title']}
+                if len(titles) == 1:
+                    meta['title'] = titles.pop()
+                target_ref = _local_ref(target) if target else 'HEAD'
+                base_commit = _output(root, 'merge-base', branch, target_ref, check=False) or _commit(checkout, 'HEAD')
+                fields = {'repo_root': root, 'worktree_path': checkout, 'branch_name': branch,
+                          'base_ref': target or 'HEAD', 'base_commit': base_commit,
+                          'host': hosts.pop() if len(hosts) == 1 else 'codex', 'channel': None}
+            # A different checkout or a terminal row is never overwritten or resurrected.
+            if store.get_worktree(sid):
+                return None
+            meta.update(auto_merge_armed=False, recovered_from=source, recovered_at=time.time())
+            try:
+                file_count, size_bytes = _estimate_checkout(root, _commit(checkout, 'HEAD'))
+            except (OSError, WorktreeError, ValueError):
+                file_count, size_bytes = 0, 0
+            row = store.create_worktree(sid, **fields, managed_by_tower=True, status='active', meta=meta,
+                                        size_bytes=size_bytes, file_count=file_count)
+            if row:
+                if manifest:
+                    timestamps = {key: manifest[key] for key in ('created_at', 'updated_at')
+                                  if isinstance(manifest.get(key), (int, float))}
+                    if timestamps:
+                        with store._write() as conn:
+                            conn.execute('UPDATE session_worktrees SET ' + ', '.join(key + '=?' for key in timestamps)
+                                         + ' WHERE session_id=?', (*timestamps.values(), sid))
+                        row = store.get_worktree(sid)
+                write_worktree_manifest(row)
+                project_groups.invalidate_git_root_cache()
+            return row
+    except (OSError, WorktreeError, ValueError, TypeError, sqlite3.Error) as exc:
+        _LOG.warning('Cannot recover managed worktree %s: %s', worktree_path, exc)
+        return None
+
+
+def recover_untracked_worktrees(store, data_dir=None):
+    known_paths = {row['worktree_path'] for row in store.list_worktrees()}
+    root = _worktrees_root(data_dir, store)
+    recovered = []
+    if not root.is_dir():
+        return recovered
+    for bucket in sorted(root.iterdir()):
+        if bucket.name.startswith('.') or bucket.is_symlink() or not bucket.is_dir():
+            continue
+        for checkout in sorted(bucket.iterdir()):
+            if checkout.name.startswith('.') or checkout.is_symlink() or not checkout.is_dir():
+                continue
+            existed = str(checkout) in known_paths
+            row = recover_managed_worktree_path(store, checkout, data_dir=data_dir)
+            if row and not existed:
+                recovered.append(row)
+                known_paths.add(row['worktree_path'])
+    return recovered
 
 
 def _git_paths(output):
@@ -734,6 +984,7 @@ def create_worktree(repo_root, *, session_id, title='', host='codex', channel=No
         if existing:
             if (existing['repo_root'] == root and existing['status'] in ('active', 'ready_to_merge')
                     and _valid_managed_checkout(existing, worktrees_root)):
+                write_worktree_manifest(existing)
                 return {**existing, 'ok': True}
             return {'ok': False, 'error': '该会话已有 Worktree 记录', 'record': existing}
 
@@ -752,7 +1003,7 @@ def create_worktree(repo_root, *, session_id, title='', host='codex', channel=No
         bucket = worktrees_root / _repo_key(root)
         _mkdir_owned(bucket)
         path = bucket / uuid.uuid4().hex
-        metadata = {**(meta or {}), 'default_target_branch': _local_branch(root, ref) or _branch(root),
+        metadata = {**(meta or {}), 'title': title or (meta or {}).get('title') or '', 'default_target_branch': _local_branch(root, ref) or _branch(root),
                     'auto_merge_on_complete': bool(auto_merge_on_complete),
                     'auto_deploy_after_merge': bool(auto_deploy_after_merge)}
         row = store.create_worktree(
@@ -772,6 +1023,7 @@ def create_worktree(repo_root, *, session_id, title='', host='codex', channel=No
             row = store.update_worktree(session_id, expected_status='creating', status='active')
             if row is None:
                 raise WorktreeError('无法保存已创建的 Worktree')
+            write_worktree_manifest(row)
             return {**row, 'ok': True}
         except Exception as exc:
             cleanup_error = None
@@ -845,7 +1097,7 @@ def recreate_cleaned_worktree(session_id, *, store=None, data_dir=None, title=''
         _mkdir_owned(bucket)
         path = bucket / uuid.uuid4().hex
         preserved_meta = {}
-        for key in ('default_target_branch', 'auto_merge_on_complete', 'auto_deploy_after_merge', 'claude_trusted', 'title'):
+        for key in ('bound_session_id', 'default_target_branch', 'auto_merge_on_complete', 'auto_deploy_after_merge', 'claude_trusted', 'title'):
             if key in old_meta:
                 preserved_meta[key] = old_meta[key]
         preserved_meta['default_target_branch'] = _local_branch(root, ref) or old_meta.get('default_target_branch') or _branch(root)
@@ -873,6 +1125,7 @@ def recreate_cleaned_worktree(session_id, *, store=None, data_dir=None, title=''
             )
             if row is None:
                 raise WorktreeError('无法保存重建的 Worktree 记录')
+            write_worktree_manifest(row)
             return {**row, 'ok': True}
         except Exception as exc:
             try:
@@ -1856,6 +2109,7 @@ def reconcile_worktrees(store, data_dir=None):
     from tatai.core.worktree_queue import reconcile_wait_queue
 
     reconcile_wait_queue(store)
+    recover_untracked_worktrees(store, data_dir=data_dir)
     worktrees_root = _worktrees_root(data_dir, store)
     orphaned, errors = [], {}
     records = store.list_worktrees()

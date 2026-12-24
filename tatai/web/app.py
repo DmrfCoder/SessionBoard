@@ -14,7 +14,7 @@ import time
 
 import feishu_bridge
 
-from tatai import paths
+from tatai import paths, storage
 from tatai.core import runtime_updater
 from tatai.core.log_maintenance import LogMaintenance
 from tatai.core.board import Board
@@ -60,6 +60,7 @@ def serve():
         paths.DATA_DIR,
         current_root=(web_routes.RUNTIME or {}).get('root') if isinstance(web_routes.RUNTIME, dict) else None,
     )
+    storage.ensure_healthy_db(paths.DATA_DIR)
     with ExitStack() as signal_cleanup, Board((paths.HOST, paths.PORT), Handler) as board:
         board.start_async_persistence()
         board.start_hook_post_executor()

@@ -956,7 +956,8 @@ test('five connected computers maintain isolated lists, counters, and incrementa
     }
     const isDelta = url.includes('since=1');
     assert.equal(isDelta, revision === 2);
-    if (isDelta) assert.match(url, /rev=1&stamp=v1&pv=2/);
+    if (isDelta) assert.match(url, /\?since=1&ws=0&max_delta=80&tail_fallback=40&rev=1&stamp=v1&pv=3$/);
+    else assert.match(url, /\?tail=40&pv=3$/);
     return {ok: true, json: async () => ({
       start: isDelta ? 1 : undefined, messages: [{text: id + ':' + revision}], revision, stamp: 'v' + revision,
     })};

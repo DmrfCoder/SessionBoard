@@ -170,7 +170,7 @@ test('the foreground adopts an already running remote incremental-only read', as
   await f.advance(2501);
   assert.equal(f.requests[0].signal.aborted, false);
   assert.equal(f.requests.length, 1);
-  assert.match(f.requests[0].path, /pv=2$/);
+  assert.match(f.requests[0].path, /pv=3$/);
   f.requests[0].resolve(reply());
   await f.scope.messagesBusy;
   assert.equal(f.scope.serverMessages, final);
@@ -197,7 +197,7 @@ test('foreground v2 prefix drift drops the stale history and retries once with a
     prefix_sig: f.scope.prefixSig(old), prefix_sig_v2: f.scope.prefixSigV2(edited)});
   await turn();
   assert.deepEqual(f.requests.map(r => r.path), [
-    '/api/sessions/a/messages?since=1&rev=2&stamp=running&pv=2', '/api/sessions/a/messages',
+    '/api/sessions/a/messages?since=1&ws=0&max_delta=80&tail_fallback=40&rev=2&stamp=running&pv=3', '/api/sessions/a/messages?tail=40&pv=3',
   ]);
   f.requests[1].resolve({messages: [...edited, ...final], revision: 3, stamp: 'done'});
   await f.scope.messagesBusy;
@@ -208,7 +208,7 @@ test('a cold completed detail lets messages go first and skips the redundant fol
   const f = fixture();
   f.scope.tasks[1].team = {enabled: true, slim: false};
   f.scope.select('b');
-  assert.deepEqual(f.requests.map(r => r.path), ['/api/sessions/b/messages']);
+  assert.deepEqual(f.requests.map(r => r.path), ['/api/sessions/b/messages?tail=40&pv=3']);
   assert.deepEqual(f.auxiliary, []);
   assert.equal(f.hasTimer(400), true);
   f.requests[0].resolve(reply());
@@ -223,7 +223,7 @@ test('questions, approvals and slim team details start immediately while archive
   Object.assign(f.scope.tasks[1], {team: {enabled: true, slim: true}, pending_questions: [{}],
     pending_approvals: 1, awaiting: true});
   f.scope.select('b');
-  assert.deepEqual(f.requests.map(r => r.path), ['/api/sessions/b/messages']);
+  assert.deepEqual(f.requests.map(r => r.path), ['/api/sessions/b/messages?tail=40&pv=3']);
   assert.deepEqual(f.auxiliary, [['team', 'b'], ['questions', 'b'], ['followup', 'b'], ['confirmation', 'b'], ['approvals', 'b']]);
   await f.advance(399);
   assert.equal(f.auxiliary.some(([panel]) => panel === 'archive'), false);
@@ -254,6 +254,8 @@ test('an unrelated list event does not requeue an in-flight detail, but a newer 
   let list;
   f.scope.fetchBoardJson = (path, opts) => (path === '/api/sessions' || path.startsWith('/api/sessions?')) ? Promise.resolve({sessions: list}) : fetch(path, opts);
   f.scope.select('a');
+  // An unrelated event carries the displayed stamp; the detail read is already current.
+  f.scope.shownStamp = 'done';
   list = f.scope.tasks.map(task => task.session_id === 'b' ? {...task, status: 'running', content_stamp: 'background'} : task);
   await f.scope.refreshOnce();
   assert.equal(f.scope.messagesAgain, false);
@@ -280,7 +282,7 @@ test('a promoted prefetch retries a drifting prefix and applies its reply before
   f.requests[0].resolve({start: 1, prefix_sig: 'drifted', messages: [], revision: 2, stamp: 'done'});
   await turn();
   assert.equal(f.requests[1].priority, 'high');
-  assert.equal(f.requests[1].path, '/api/sessions/a/messages');
+  assert.equal(f.requests[1].path, '/api/sessions/a/messages?tail=40&pv=3');
   f.requests[1].resolve(reply());
   await turn();
   assert.equal(f.scope.serverMessages, final);

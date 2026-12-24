@@ -161,6 +161,7 @@ class TeamHandlers:
                     raise ValueError('请先配置至少一个协同编队')
                 raw_team = chosen
             team_cfg = teams.validate_team_config(raw_team)
+            teams.validate_company_session_config(team_cfg)
             root, project_name = _resolve_team_workspace_root(payload)
             topic_patch = extract_launch_topic_patch(payload)
         except PermissionError:
@@ -315,6 +316,7 @@ class TeamHandlers:
                 if not isinstance(raw_team, dict):
                     raise ValueError('请选择或配置协同编队')
                 team_cfg = teams.validate_team_config(raw_team)
+                teams.validate_company_session_config(team_cfg)
                 cwd = task.get('cwd') or ''
                 if any(r['host'] == 'claude' for r in team_cfg['roles']) and cwd and not claude_launch.is_trusted(cwd):
                     if not claude_launch.auto_trust_folder(cwd):
@@ -367,7 +369,9 @@ class TeamHandlers:
                 if not teams.is_team_session(session_id):
                     self.send_json(400, {'error': '当前会话尚未开启多 Agent 协作'})
                     return
-                info = teams.update_team_session_config(session_id, payload.get('team') or {})
+                raw_team = payload.get('team') or {}
+                teams.validate_company_session_config(teams.validate_team_config(raw_team))
+                info = teams.update_team_session_config(session_id, raw_team)
                 self.server.bump_event_seq()
                 self.send_json(200, {'ok': True, 'team': info})
                 return

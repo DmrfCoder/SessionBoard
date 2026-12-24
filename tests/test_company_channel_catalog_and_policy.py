@@ -43,10 +43,14 @@ class CompanyChannelTests(unittest.TestCase):
         self.assertEqual([r['id'] for r in self.company['roles']], ['3-1', '2-2', '2-1', '1-2', 'operator', 'qa'])
         for original, company in zip(self.original['roles'], self.company['roles']):
             with self.subTest(role=original['id']):
+                ignored = role_changes | ({'prompt'} if original['id'] == 'operator' else set())
                 self.assertEqual(
-                    {k: v for k, v in original.items() if k not in role_changes},
-                    {k: v for k, v in company.items() if k not in role_changes},
+                    {k: v for k, v in original.items() if k not in ignored},
+                    {k: v for k, v in company.items() if k not in ignored},
                 )
+                if original['id'] == 'operator':
+                    for token in ('chrome_devtools', 'chrome_isolated', 'node_repl', 'DevToolsActivePort', '.ui-audit/'):
+                        self.assertIn(token, company['prompt'])
                 self.assertEqual((company['host'], company['harness']), ('codex', 'cli'))
                 exp_model, exp_provider, exp_profile, exp_effort, exp_fallbacks = expected_channels[original['id']]
                 self.assertEqual(
@@ -500,6 +504,62 @@ class CompanyChannelTests(unittest.TestCase):
         )
         self.assertEqual((route['model'], route['provider']), ('agentplan/ark-code-latest', 'volcengine-coding-plan'))
         resolve.assert_not_called()
+
+    def test_validate_company_session_config_and_full_serialization(self):
+        # Valid company team and ordinary private team pass; disabled non-codex role in company team also passes.
+        teams.validate_company_session_config(self.company)
+        teams.validate_company_session_config(self.original)
+        disabled_private = copy.deepcopy(self.company)
+        disabled_private['roles'].append(dict(self.original['roles'][0], id='opt-agy', mention='opt-agy', enabled=False))
+        teams.validate_company_session_config(disabled_private)
+
+        # Misconfigured company-locked team with enabled antigravity/claude role raises ValueError.
+        mismatched = dict(self.original, channel_policy=copy.deepcopy(self.company['channel_policy']))
+        with self.assertRaisesRegex(ValueError, r'锁定了公司渠道.*@3-1.*@2-2'):
+            teams.validate_company_session_config(mismatched)
+
+        # Full serialization exposes channel_policy for company sessions only and omits it from slim payloads.
+        with tempfile.TemporaryDirectory() as data:
+            data = Path(data)
+            teams.enable_team_session('sid-company', self.company, virtual_root=True, data_dir=data)
+            teams.enable_team_session('sid-private', self.original, virtual_root=True, data_dir=data)
+            full_company = teams.public_session_info('sid-company', data_dir=data)
+            slim_company = teams.public_session_info('sid-company', data_dir=data, slim=True)
+            full_private = teams.public_session_info('sid-private', data_dir=data)
+            self.assertEqual(full_company['channel_policy'], self.company['channel_policy'])
+            self.assertNotIn('channel_policy', slim_company)
+            self.assertNotIn('channel_policy', full_private)
+
+    def test_team_handlers_reject_company_locked_non_codex_payloads(self):
+        import threading
+        from unittest.mock import patch
+        from tatai.web.handlers.teams import TeamHandlers
+
+        mismatched = dict(self.original, channel_policy=copy.deepcopy(self.company['channel_policy']))
+
+        class FakeHandler(TeamHandlers):
+            def __init__(self, body):
+                self._body = body
+                self.sent = []
+                self.server = Mock(lock=threading.Lock(), sessions={'sid-1': {'session_id': 'sid-1', 'cwd': ''}})
+
+            def read_browser_json(self, _limit):
+                return self._body
+
+            def send_json(self, code, data):
+                self.sent.append((code, data))
+
+        create_handler = FakeHandler({})
+        create_handler.handle_create_team_session({'prompt': 'test', 'team': mismatched})
+        self.assertEqual(create_handler.sent[0][0], 400)
+        self.assertIn('锁定了公司渠道', create_handler.sent[0][1]['error'])
+
+        for action, already_team in (('enable', False), ('update', True)):
+            with self.subTest(action=action), patch.object(teams, 'is_team_session', return_value=already_team):
+                h = FakeHandler({'action': action, 'team': mismatched})
+                h.handle_session_team_action('sid-1')
+                self.assertEqual(h.sent[0][0], 400)
+                self.assertIn('锁定了公司渠道', h.sent[0][1]['error'])
 
 
 if __name__ == '__main__':

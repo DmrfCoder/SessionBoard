@@ -64,7 +64,7 @@ class TodoSinkTest(unittest.TestCase):
         self.sent.extend(events)
         results = [{
             'event_id': event['event_id'], 'canonical_key': event['canonical_key'],
-            'outcome': 'upserted' if event['event_type'] == 'upsert' else 'closed',
+            'outcome': {'upsert': 'upserted', 'close': 'closed', 'fact': 'fact_saved'}[event['event_type']],
         } for event in events]
         return TodoSinkDeliveryResult(ok=True, accepted=len(results), results=results)
 
@@ -136,7 +136,9 @@ class TodoSinkTest(unittest.TestCase):
             {'role': 'assistant', 'text': '保密的原始正文。请你在主仓授权合回 MR 42。'},
         ]}) as transcript:
             self.service.reconcile_recent_sessions(now=self.now, flush=False)
-            transcript.assert_not_called()
+            transcript.assert_called_once()
+            self.assertFalse(self.service.store.list_pending_outbox())
+            transcript.reset_mock()
             self.service.notify_session_changed('s', reason='completed')
             self.step(1)
             transcript.assert_called_once()
@@ -167,8 +169,8 @@ class TodoSinkTest(unittest.TestCase):
         self.step()
         self.service.notify_session_changed('never')
         self.step(1, flush=False)
-        self.board.sessions['never']['security_level'] = 'L4'
-        self.board.sessions['known']['security_level'] = 'L4'
+        self.board.sessions['never']['privacy_excluded'] = True
+        self.board.sessions['known']['privacy_excluded'] = True
         with patch('tatai.core.todo_sink.evaluator.read_transcript') as transcript:
             decision = evaluate_session_todo(self.board, 'known', config=TodoSinkConfig(),
                                              allow_natural_followup=True)
@@ -179,7 +181,7 @@ class TodoSinkTest(unittest.TestCase):
         self.assertEqual([event['session_id'] for event in self.sent], ['known', 'known'])
         close = self.sent[-1]
         self.assertEqual(close['trigger_reason'], 'l4_or_excluded')
-        self.assertTrue(close['is_l4'])
+        self.assertFalse(close['is_l4'])
         self.assertEqual(close['title'], 'Excluded session')
         self.assertEqual(close['source_url'], f'http://127.0.0.1:{paths.PORT}/')
         self.assertFalse({'topic_id', 'entity_anchors', 'mr_urls'} & close.keys())
@@ -567,3 +569,339 @@ class TodoSinkHandlerTest(unittest.TestCase):
         service.reconcile_recent_sessions.assert_called_once_with(days=14, flush=True, dry_run=False)
         self.assertEqual(request(kind='browser', body=b'{"days":7,"flush":false,"dry_run":true}'), 200)
         service.reconcile_recent_sessions.assert_called_with(days=7, flush=False, dry_run=True)
+
+
+class TodoSinkExitTests(unittest.TestCase):
+    now = TodoSinkTest.now
+    setUp = TodoSinkTest.setUp
+    tearDown = TodoSinkTest.tearDown
+    row = TodoSinkTest.row
+    step = TodoSinkTest.step
+    post = TodoSinkTest.post
+    def transcript(self, text, *, stamp=None):
+        return patch('tatai.core.todo_sink.evaluator.read_transcript', return_value={'messages': [
+            {'role': 'user', 'text': '/Users/u/Downloads/1223_honor.txt 请处理日志', 'timestamp': self.now - 2},
+            {'role': 'user', 'text': '完成修改并验证', 'timestamp': self.now - 1},
+            {'role': 'assistant', 'text': text, 'timestamp': stamp or self.now},
+        ]})
+
+    def complete(self, text, *, sid='s', status='completed', flush=True, offset=0):
+        self.row(sid, status=status, cwd='/project/Push_Android_L3', title='荣耀日志修复')
+        with self.transcript(text, stamp=self.now + offset) as read:
+            self.service.notify_session_changed(sid, reason=status)
+            result = self.step(offset, flush=flush)
+            read.assert_called_once()
+        return result
+
+    def test_exit_three_single_read_and_independent_keys(self):
+        text = ('已启动实验 6120665。已创建 [MR !42](https://code.byted.org/g/r/merge_requests/42)，待合并。'
+                '已提交灰度 [发布单 900123](https://settings.bytedance.net/deploy/900123)。'
+                '已完成修复验证。请你在主仓授权合回 MR 42。')
+        for status in ('completed', 'idle'):
+            with self.subTest(status=status):
+                sid = status
+                self.complete(text, sid=sid, status=status, flush=False)
+                items = [i for i in self.service.store.list_pending_outbox() if i['session_id'] == sid]
+                # The three external objects are globally coalesced, while session and fact are separate.
+                self.assertEqual({i['event_type'] for i in items}, {'upsert', 'fact'})
+                self.assertIn(f'fact:tower:mac:{sid}', {i['store_key'] for i in items})
+                self.assertIn(f'tower:mac:{sid}', {i['store_key'] for i in items})
+                self.assertEqual(next(i for i in items if i['store_key'] == f'tower:mac:{sid}')['trigger_reason'],
+                                 'session_followup')
+                watches = [i['event'] for i in items if i['canonical_key'].startswith('tower_watch:')]
+                self.assertEqual(len(watches), 3)
+                self.assertEqual(next(e for e in watches if e['canonical_key'].endswith('mr:42'))['mr_urls'],
+                                 ['https://code.byted.org/g/r/merge_requests/42'])
+                self.assertEqual(next(e for e in watches if 'settings_deploy' in e['canonical_key'])['settings_deploy_urls'],
+                                 ['https://settings.bytedance.net/deploy/900123'])
+
+    def historical_messages(self, sid):
+        text = ('已完成 PushSDK 3.9.49-rc.1.1-bugfix 升级并推送远端分支 rc/develop。' if sid == 'honor'
+                else '已更新实验 6120665 并回读核验生效，目前未启动，待提审。')
+        return {'messages': [dict(role='user', text='处理 1223_honor.txt', timestamp=self.now-1),
+                             dict(role='assistant', text=text, timestamp=self.now)]}
+
+    def seed_old_exclusion(self, sid):
+        from tatai.core.todo_sink import schema
+        cfg = self.service._load_config()
+        common = dict(node=cfg.node, session_id=sid, ui_base_url=cfg.ui_base_url,
+                      title='Old completed work', summary='Fixed', occurred_at=self.now-10)
+        events = [schema.build_upsert_event(**common, event_seq=1, tier='action_now',
+                                           trigger_reason='session_followup', next_action='Approve MR'),
+                  schema.build_fact_event(**common, event_seq=2),
+                  schema.build_upsert_event(**common, event_seq=3, tier='watching',
+                      trigger_reason='external_watch', primary_anchor='libra:6120665',
+                      entity_anchors=['libra:6120665'], watch_condition='Review tomorrow')]
+        for event in events:
+            self.service.store.enqueue_event(event, fingerprint='old', now=self.now-10)
+        self.service.flush_once(now=self.now-10)
+        for key in (f'tower:mac:{sid}', 'tower_watch:libra:6120665'):
+            event = schema.build_sanitized_excluded_close_event(node='mac', session_id=sid,
+                ui_base_url=cfg.ui_base_url, event_seq=4, canonical_key=key, is_l4=True)
+            self.service.store.enqueue_event(event, now=self.now-9)
+        batch = self.service.store.claim_due_batch(now=self.now-9)
+        # Seed acknowledged old-policy history without using the new retry invalidation.
+        self.service.store.ack_batch_results(batch, {i['event_id']: dict(
+            canonical_key=i['canonical_key'], outcome='closed') for i in batch}, now=self.now-9)
+        return cfg
+
+    def test_retired_l4_and_push_gates_historical_backfill(self):
+        for index, fields in enumerate((dict(is_l4=True), dict(security_level='L4'),
+                                       dict(cwd='/project/Push_Android2'))):
+            self.row(f'restored-{index}', status='completed', **fields)
+        def messages(board, sid, **kwargs):
+            value = 6120665 + int(sid.rsplit('-', 1)[-1])
+            return {'messages': [dict(role='user', text='更新配置', timestamp=self.now-1),
+                                 dict(role='assistant', text=f'已更新实验 {value} 并保存，未启动待提审。已完成修复验证。',
+                                      timestamp=self.now)]}
+        with patch('tatai.core.todo_sink.evaluator.read_transcript', side_effect=messages):
+            first = self.service.reconcile_recent_sessions(now=self.now)
+            second = self.service.reconcile_recent_sessions(now=self.now+1)
+        self.assertEqual((first['fact'], first['upsert']), (3, 3))
+        self.assertEqual(second['duplicate'], 6)
+        self.assertEqual(second['delivery']['accepted'], 0)
+        self.assertTrue(all(e['is_l4'] is False for e in self.sent))
+
+    def test_old_ack_exclusion_restores_exits_not_closed_main(self):
+        self.row('draft', status='completed', is_l4=True, cwd='/project/Push_Android2')
+        self.seed_old_exclusion('draft')
+        self.assertEqual(self.service.store.get_fact_state('mac', 'draft')['last_event_type'], 'close')
+        self.assertEqual(self.service.store.get_session_state('tower_watch:libra:6120665')['last_event_type'], 'close')
+        with self.transcript('已更新实验 6120665 并保存，未启动待提审。已完成修复验证。'):
+            first = self.service.reconcile_recent_sessions(now=self.now)
+            second = self.service.reconcile_recent_sessions(now=self.now+1)
+        self.assertEqual((first['upsert'], first['fact'], second['duplicate']), (1, 1, 2))
+        state = self.service.store.get_session_state('tower:mac:draft')
+        self.assertEqual((state['last_event_type'], state['last_trigger_reason']), ('close', 'l4_or_excluded'))
+        for key in ('tower_watch:libra:6120665', 'fact:tower:mac:draft'):
+            self.assertGreater(self.service.store.get_session_state(key)['last_event_seq'], 4)
+        for reason in ('user_replied', 'watch_completed', 'session_archived'):
+            self.service._submit('close', 'draft', self.now+2, reason=reason); self.step(2)
+        self.assertEqual(len(self.service.store.list_pushed_active()), 1)
+
+    def test_obsolete_close_discard_and_deleted_fail_closed(self):
+        from tatai.core.todo_sink import schema
+        self.row('restored', status='completed', is_l4=True, cwd='/project/Push_Android2')
+        cfg = self.service._load_config()
+        def queue_close(sid):
+            event = schema.build_sanitized_excluded_close_event(node='mac', session_id=sid,
+                        event_seq=self.service.store.next_event_seq(self.now), ui_base_url=cfg.ui_base_url, is_l4=True)
+            self.service.store.enqueue_event(event, now=self.now)
+            return event
+        stale = queue_close('restored')
+        self.assertFalse(self.service.store.drop_outbox_item(stale['canonical_key'], 'wrong-id'))
+        self.service.flush_once(now=self.now)
+        self.assertFalse(self.sent)
+        self.assertFalse(self.service.store.list_pending_outbox())
+        queue_close('restored')
+        with self.transcript('已更新实验 6120665 并保存，未启动待提审。已完成修复验证。'):
+            result = self.service.reconcile_recent_sessions(now=self.now+1)
+        self.assertEqual(result['dropped'], 1)
+        self.assertFalse(any(e['event_type']=='close' for e in self.sent))
+        queue_close('deleted')
+        self.service.flush_once(now=self.now+2)
+        self.assertEqual((self.sent[-1]['session_id'], self.sent[-1]['trigger_reason']), ('deleted', 'l4_or_excluded'))
+
+    def test_historical_backfill_duplicate_and_closed_main_preserved(self):
+        for sid in ('honor', 'draft', 'old'):
+            self.row(sid, status='completed', cwd='/project/Push_Android_L3',
+                     updated_at=self.now - 20*86400 if sid == 'old' else self.now)
+        cfg = self.service._load_config(); pending = {}
+        main = dict(kind='upsert', session_id='draft', is_l4=False, is_self_meta=False,
+                    event_occurred_at=self.now, event_fields=dict(title='Approve', project_name='demo',
+                    tier='action_now', trigger_reason='session_followup', next_action='Approve MR'))
+        self.service._apply(main, cfg, pending, self.now, self.now)
+        self.service.flush_once(now=self.now)
+        self.service.notify_user_replied('draft'); self.step(1)
+        with patch('tatai.core.todo_sink.evaluator.read_transcript',
+                   side_effect=lambda board, sid, **kw: self.historical_messages(sid)) as read:
+            first = self.service.reconcile_recent_sessions(now=self.now+2)
+            self.assertEqual({call.args[1] for call in read.call_args_list}, {'draft', 'honor'})
+            second = self.service.reconcile_recent_sessions(now=self.now+3)
+        self.assertEqual((first['upsert'], first['fact']), (1, 2))
+        self.assertEqual(second['duplicate'], 3)
+        self.assertEqual(second['delivery']['accepted'], 0)
+        self.assertEqual(self.service.store.get_session_state('tower:mac:draft')['last_event_type'], 'close')
+        self.assertEqual(self.service.store.get_session_state('tower:mac:draft')['last_trigger_reason'], 'user_replied')
+        self.assertFalse(any(e['session_id']=='old' for e in self.sent))
+        for sid in ('honor', 'draft'):
+            self.board.sessions[sid]['privacy_excluded'] = True
+        with patch('tatai.core.todo_sink.evaluator.read_transcript') as read:
+            self.service.reconcile_recent_sessions(now=self.now+4); read.assert_not_called()
+        self.assertFalse(self.service.store.list_pushed_active())
+        self.assertFalse(self.service.store.list_pushed_fact_session_ids())
+
+    def test_reconcile_unsafe_and_archived_skip_natural_reads(self):
+        cases = [dict(privacy_excluded=True), dict(cwd='/project/PersonalAI'),
+                 dict(source_kind='feishu_group'), dict(is_tower_agent_workspace=True)]
+        for index, fields in enumerate(cases):
+            self.row(f'unsafe-{index}', status='completed', **fields)
+        self.row('archived', status='completed')
+        self.board.archived_sessions['archived'] = self.now
+        with patch('tatai.core.todo_sink.evaluator.read_transcript') as read, \
+             patch('tatai.core.todo_sink.evaluator.goal_ledger.get_session_ledger') as ledger:
+            result = self.service.reconcile_recent_sessions(now=self.now)
+            read.assert_not_called(); ledger.assert_not_called()
+        self.assertEqual(result['fact'], 0)
+        self.assertFalse(self.sent)
+
+    def test_startup_background_once_and_nonblocking_stop_delay(self):
+        entered, release, flushed = threading.Event(), threading.Event(), threading.Event()
+        service = TodoSinkService(self.board, data_dir=self.directory, config_path=self.config, env={},
+                                  startup_reconcile_delay=0)
+        self.addCleanup(service.stop)
+        self.addCleanup(release.set)
+        def reconcile(**kwargs):
+            entered.set(); release.wait(2)
+            return {'delivery': {'pending': 0}}
+        with patch.object(service, 'reconcile_recent_sessions', side_effect=reconcile) as reconcile_mock, \
+             patch.object(service, 'flush_once', side_effect=lambda: (flushed.set() or {'pending': 0})):
+            import time
+            before = time.monotonic(); service.start()
+            self.assertLess(time.monotonic()-before, .5)
+            self.assertTrue(entered.wait(2))
+            release.set(); service._wake.set()
+            self.assertTrue(flushed.wait(2))
+            service.stop()
+            reconcile_mock.assert_called_once_with(days=14, flush=True)
+        delayed = TodoSinkService(self.board, data_dir=self.directory, config_path=self.config, env={},
+                                  startup_reconcile_delay=60)
+        with patch.object(delayed, 'reconcile_recent_sessions') as reconcile_mock:
+            before = time.monotonic(); delayed.start(); delayed.stop()
+            self.assertLess(time.monotonic()-before, .5)
+            reconcile_mock.assert_not_called()
+            self.assertIsNone(delayed._startup_reconcile_at)
+
+    def test_draft_action_now_and_fact(self):
+        self.complete('已经给新实验 `6120665` 加上了「抖音版本 `>= 41.0.0`」的过滤条件并回读核验生效，目前仍保持未启动/待提审状态（未切线上流量）。均未启动或提交审批。')
+        watches = [e for e in self.sent if e['trigger_reason'] == 'external_watch']
+        self.assertEqual(len(watches), 1)
+        event = watches[0]
+        self.assertEqual((event['canonical_key'], event['tier'], event['title'], event['next_action']),
+                         ('tower_watch:libra:6120665', 'action_now', '实验 6120665 待提审启动',
+                          '前往 Libra 核对配置并提审启动实验 6120665'))
+        self.assertNotIn('watch_condition', event)
+        self.assertEqual(len([e for e in self.sent if e['trigger_reason'] == 'session_completed_fact']), 1)
+
+    def test_draft_lifecycle_upgrade_and_exclusion(self):
+        self.complete('已将实验 6120665 受众配置更新并保存，当前待提审。')
+        self.assertEqual(self.sent[0]['tier'], 'action_now')
+        for reason in ('user_replied', 'watch_completed', 'session_archived'):
+            self.service._submit('close', 's', self.now + 1, reason=reason)
+            self.step(1)
+        self.service.reconcile_recent_sessions(now=self.now + 2)
+        self.assertEqual(self.service.store.list_pushed_active()[0]['last_tier'], 'action_now')
+        self.assertFalse(any(e['event_type'] == 'close' and e['canonical_key'].startswith('tower_watch:') for e in self.sent))
+        self.complete('已启动实验 6120665，建议观察 7 天留存。', offset=3)
+        latest = next(e for e in reversed(self.sent) if e['canonical_key'] == 'tower_watch:libra:6120665')
+        self.assertEqual(latest['tier'], 'watching')
+        self.assertTrue(latest['watch_condition'])
+        self.assertNotIn('next_action', latest)
+        self.board.sessions['s']['privacy_excluded'] = True
+        self.service.notify_session_changed('s', reason='updated'); self.step(4)
+        self.assertFalse(self.service.store.list_pushed_active())
+        self.assertEqual(self.sent[-1]['trigger_reason'], 'l4_or_excluded')
+
+    def test_draft_excluded_before_send_is_dropped(self):
+        self.complete('已将实验 6120665 更新并保存，当前待提审。', flush=False)
+        self.assertTrue(any(i['event'].get('tier') == 'action_now' for i in self.service.store.list_pending_outbox()))
+        self.board.sessions['s']['privacy_excluded'] = True
+        with self.transcript('must not read') as read:
+            self.service.notify_session_changed('s', reason='updated'); self.step(1)
+            read.assert_not_called()
+        self.assertFalse(self.sent)
+        self.assertFalse(self.service.store.list_pending_outbox())
+
+    def test_fact_artifacts_restart_dedup_and_new_progress(self):
+        text = '已完成 PushSDK 3.9.49-rc.1.1-bugfix 升级并推送远端分支 rc/develop（尚未创建 MR）。'
+        self.complete(text)
+        self.assertFalse(any(e['trigger_reason'] == 'external_watch' for e in self.sent))
+        fact = self.sent[-1]
+        self.assertEqual((fact['event_type'], fact['trigger_reason']), ('fact', 'session_completed_fact'))
+        self.assertTrue({'1223_honor.txt', '3.9.49-rc.1.1-bugfix'} <= set(fact['artifacts']))
+        self.assertNotIn('/Users/', json.dumps(fact))
+        self.assertNotIn(self.token, json.dumps(fact))
+        self.assertEqual(self.service.store.get_fact_state('mac', 's')['pushed_active'], 0)
+        self.assertFalse(self.service.store.list_pushed_active())
+        self.complete(text, offset=1)
+        self.assertEqual(len(self.sent), 1)
+        self.service = TodoSinkService(self.board, data_dir=self.directory, config_path=self.config, env={}, post_fn=self.post)
+        self.complete(text, offset=2)
+        self.assertEqual(len(self.sent), 1)
+        self.complete('已完成 PushSDK 3.9.50 升级并验证。', offset=3)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_ordinary_closes_and_reconcile_preserve_watches(self):
+        self.complete('已启动实验 6120665。')
+        for reason in ('user_replied', 'watch_completed', 'session_archived', 'user_abandoned'):
+            self.service._submit('close', 's', self.now, reason=reason)
+            self.step(1)
+        self.service.reconcile_recent_sessions(now=self.now + 2)
+        self.assertEqual(len(self.service.store.list_pushed_active()), 1)
+        self.assertFalse(any(e['event_type'] == 'close' and e['canonical_key'].startswith('tower_watch:') for e in self.sent))
+
+    def test_excluded_unsent_drop_and_pushed_fanout_dedup(self):
+        self.complete('已启动实验 6120665。已完成修复验证。', flush=False)
+        self.board.sessions['s']['privacy_excluded'] = True
+        with self.transcript('must not read') as read:
+            self.service.notify_session_changed('s', reason='updated')
+            self.step(1)
+            read.assert_not_called()
+        self.assertFalse(self.sent)
+        self.assertFalse(self.service.store.list_pending_outbox())
+        self.complete('已启动实验 6120665。已创建 MR https://code.byted.org/g/r/merge_requests/42。已完成修复验证。', sid='p')
+        self.board.sessions['p']['privacy_excluded'] = True
+        self.service.notify_session_changed('p', reason='updated')
+        self.step(2, flush=False)
+        before = len(self.service.store.list_pending_outbox())
+        self.service.notify_session_changed('p', reason='updated')
+        result = self.step(3, flush=False)
+        self.assertEqual(result['duplicate'], 1)
+        self.assertEqual(len(self.service.store.list_pending_outbox()), before)
+        self.service.flush_once(now=self.now + 3)
+        closes = [e for e in self.sent if e['event_type'] == 'close']
+        self.assertEqual(len(closes), 3)
+        for event in closes:
+            self.assertEqual(event['trigger_reason'], 'l4_or_excluded')
+            self.assertFalse(set(event) & {'entity_anchors', 'mr_urls', 'settings_deploy_urls', 'topic_id', 'artifacts'})
+        count = len(self.sent)
+        self.service.notify_session_changed('p', reason='updated'); self.step(4)
+        self.assertEqual(len(self.sent), count)
+
+    def test_metadata_exclusion_never_reads_transcript_or_ledger(self):
+        cases = [dict(privacy_excluded=True), dict(cwd='/project/PersonalAI'),
+                 dict(source_kind='feishu_group'), dict(is_tower_agent_workspace=True)]
+        for index, fields in enumerate(cases):
+            sid = f'unsafe-{index}'
+            self.row(sid, status='completed', **fields)
+            with patch('tatai.core.todo_sink.evaluator.read_transcript') as read, \
+                 patch('tatai.core.todo_sink.evaluator.goal_ledger.get_session_ledger') as ledger, \
+                 patch('tatai.core.todo_sink.evaluator.goal_ledger.list_public_ledger_summaries') as summaries:
+                self.service.notify_session_changed(sid, reason='completed'); self.step()
+                read.assert_not_called(); ledger.assert_not_called(); summaries.assert_not_called()
+        self.assertFalse(self.sent)
+
+    def test_fact_only_realtime_cleanup_and_private_blacklist(self):
+        self.complete('已完成日志定位并验证。')
+        config = json.loads(self.config.read_text())
+        config['excluded_session_ids'] = ['s']
+        self.config.write_text(json.dumps(config))
+        with self.transcript('private content') as read, \
+             patch('tatai.core.todo_sink.evaluator.goal_ledger.get_session_ledger') as ledger:
+            self.service.notify_session_changed('s', reason='updated'); self.step(1)
+            read.assert_not_called(); ledger.assert_not_called()
+        self.assertEqual(self.sent[-1]['trigger_reason'], 'l4_or_excluded')
+        self.assertFalse(self.service.store.has_pushed_fact('mac', 's'))
+        count = len(self.sent)
+        self.service.notify_session_changed('s', reason='updated'); self.step(2)
+        self.assertEqual(len(self.sent), count)
+
+    def test_fact_only_historical_cleanup_outside_window(self):
+        self.complete('已完成日志定位与修复验证。')
+        self.board.sessions['s'].update(privacy_excluded=True, updated_at=self.now - 20 * 86400)
+        self.service.reconcile_recent_sessions(now=self.now + 20 * 86400)
+        self.assertEqual(self.sent[-1]['trigger_reason'], 'l4_or_excluded')
+        self.assertFalse(self.service.store.has_pushed_fact('mac', 's'))
+        count = len(self.sent)
+        self.service.reconcile_recent_sessions(now=self.now + 21 * 86400)
+        self.assertEqual(len(self.sent), count)

@@ -17,8 +17,14 @@ from tatai.core.archive_bridge import _DeadlineHTTPHandler, _DeadlineHTTPSHandle
 MAX_EVENTS = 50
 MAX_BYTES = 256 * 1024
 NODES = frozenset({'mac', 'devbox'})
-COUNTERS = ('accepted', 'upserted', 'closed', 'ignored_stale', 'rejected_unsafe')
-OUTCOMES = frozenset(COUNTERS[1:])
+COUNTERS = ('accepted', 'upserted', 'closed', 'facts_saved', 'ignored_stale', 'rejected_unsafe')
+OUTCOMES = frozenset({'upserted', 'closed', 'fact_saved', 'ignored_stale', 'rejected_unsafe'})
+
+
+def outcome_matches_event_type(event_type, outcome):
+    return (event_type in ('upsert', 'close', 'fact') and
+            (outcome in ('ignored_stale', 'rejected_unsafe') or
+             outcome == {'upsert': 'upserted', 'close': 'closed', 'fact': 'fact_saved'}[event_type]))
 
 
 def encode_json(value):
@@ -49,6 +55,7 @@ class TodoSinkDeliveryResult:
     accepted: int = 0
     upserted: int = 0
     closed: int = 0
+    facts_saved: int = 0
     ignored_stale: int = 0
     rejected_unsafe: int = 0
     results: list[dict] = field(default_factory=list)
@@ -84,6 +91,8 @@ def _parse_response(raw, events):
     if not isinstance(data, dict):
         raise ValueError
     counters = {name: data.get(name) for name in COUNTERS}
+    if 'facts_saved' not in data and not any(event.get('event_type') == 'fact' for event in events):
+        counters['facts_saved'] = 0
     if any(type(count) is not int or count < 0 for count in counters.values()):
         raise ValueError
 
@@ -103,8 +112,7 @@ def _parse_response(raw, events):
             raise ValueError
         event = expected.pop(event_id, None)
         if (event is None or event['canonical_key'] != key
-                or (outcome == 'upserted' and event.get('event_type') == 'close')
-                or (outcome == 'closed' and event.get('event_type') == 'upsert')):
+                or not outcome_matches_event_type(event.get('event_type'), outcome)):
             raise ValueError
         matched.append({'event_id': event_id, 'canonical_key': key, 'outcome': outcome})
     return TodoSinkDeliveryResult(ok=True, http_status=200, results=matched, **counters)

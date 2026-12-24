@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import frontend from './harness/frontend.cjs';
 import { ErrorCode } from '../web/src/relay/constants.js';
 import { generateIdentity } from '../web/src/relay/crypto.js';
+import {createComputerPool} from '../web/src/remote/computer-pool.js';
 import { RelayConnection } from '../web/src/remote/connection.js';
 import { CLOCK_JUMP_WAKE_MS, listenForWake, RECOVERY_GRACE_MS } from '../web/src/remote/recovery.js';
 import { ShareRelayConnection } from '../web/src/remote/share-connection.js';
@@ -160,6 +161,21 @@ for (const Connection of [RelayConnection, ShareRelayConnection]) {
     assert.deepEqual(connection.diagnostics.map(({event, session}) => [event, session]), [
       ['connected', 1], ['probe-failed', 1], ['closed', 1], ['connected', 2],
     ]);
+  });
+
+  test(`${Connection.name}: a stale link after a short hide probes and replaces the dead connection`, async (t) => {
+    const {connection, sockets, clients, accept} = await fixture(Connection);
+    t.after(() => connection.stop());
+    await accept();
+    const wake = connection.resume({hiddenMs: 1000, staleLink: true});
+    await turn();
+    assert.equal(clients[0].probes, 1);
+    clients[0].probeResult.resolve(false);
+    await turn();
+    assert.equal(sockets[0].closed, true);
+    assert.equal(sockets.length, 2);
+    await accept();
+    assert.equal(await wake, true);
   });
 
   test(`${Connection.name}: diagnostics retain 20 frozen records with verified close metadata`, async (t) => {
@@ -445,4 +461,62 @@ test('refresh preserves cached content and stays yellow through the grace window
   status.reason = 'offline';
   await scope.refreshOnce();
   assert.equal(document.title, '🔴 Tower · 离线');
+});
+
+test('active computer SSE tracks open, ping and message liveness and rebuilds only its own stream', (t) => {
+  let now = 100000;
+  t.mock.method(Date, 'now', () => now);
+  const timers = fakeTimers();
+  const streams = [];
+  const connection = {
+    status: {state: 'connected'},
+    subscribe: () => () => {}, start() {}, stop() {},
+  };
+  const pool = createComputerPool({
+    endpoint: 'wss://test.invalid/v1/client', keys: {},
+    doc: {visibilityState: 'visible'}, win: timers,
+    primaryConnection: connection,
+    primaryTransport: {events() {
+      const listeners = new Map();
+      const source = {readyState: 0,
+        addEventListener: (type, fn) => listeners.set(type, fn),
+        ping: () => listeners.get('ping')?.(),
+        close() { this.readyState = 2; },
+      };
+      streams.push(source);
+      return source;
+    }},
+  });
+  t.after(() => pool.dispose());
+  pool.init({agentId: 'active'});
+  assert.equal(pool.activeEventsStale(), true);
+  streams[0].onopen();
+  assert.equal(pool.activeEventsStale(), false);
+  now += 20001;
+  assert.equal(pool.activeEventsStale(), true);
+  streams[0].ping();
+  assert.equal(pool.activeEventsStale(), false);
+  now += 20001;
+  streams[0].onmessage({data: 'boot.1'});
+  assert.equal(pool.activeEventsStale(), false);
+  now += 20001;
+  const relay = {connection, resume: async () => true};
+  const {scope, calls} = legacyFixture(relay);
+  scope.Tatai.computers = pool;
+  scope.refresh = () => calls.push('list');
+  scope.refreshMessages = () => calls.push('messages');
+  scope.connectEvents();
+  return scope.resume({hiddenMs: 1000}).then(() => {
+    assert.equal(streams[0].readyState, 2);
+    assert.equal(streams.length, 2);
+    assert.equal(pool.activeEventsStale(), true);
+    // Late events from the replaced source cannot resurrect its liveness.
+    streams[0].ping();
+    assert.equal(pool.activeEventsStale(), true);
+    streams[1].onopen();
+    assert.equal(pool.activeEventsStale(), false);
+    pool.ensureActiveEvents();
+    assert.equal(streams.length, 2);
+    assert.deepEqual(calls, ['list', 'messages']);
+  });
 });

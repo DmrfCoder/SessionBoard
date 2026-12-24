@@ -362,3 +362,57 @@ test('computer switch renders the historical list before immediately requesting 
   await f.scope.refreshBusy;
   assert.equal(f.scope.tasks[0].content_stamp, 'current');
 });
+
+test('a silent active computer stream is force-rebuilt and its stale link is probed on a short wake', async () => {
+  const f = fixture({sharedEvents: true});
+  const computers = f.scope.Tatai.computers;
+  const reconnects = [];
+  const probes = [];
+  let stale = false;
+  computers.activeEventsStale = () => stale;
+  computers.ensureActiveEvents = (options) => reconnects.push(options?.reconnect === true);
+  f.scope.Tatai.relay = {connection: {status: {state: 'connected'}}, resume: async (options) => {
+    probes.push({...options});
+    return true;
+  }};
+  f.scope.connectEvents();
+  f.emit('active', {source: 'status', live: true});
+  f.emit('active', {token: 'boot.1', initial: true});
+  stale = true;
+  await f.scope.resume({hiddenMs: 1000});
+  assert.equal(probes[0].staleLink, true);
+  assert.deepEqual(reconnects, [false, true]);
+  assert.ok(f.requests.includes('/messages'));
+});
+
+test('an event arriving while wake recovery is queued schedules another refresh after convergence', async () => {
+  const f = fixture({sharedEvents: true});
+  let finish;
+  f.scope.Tatai.relay = {connection: {}, resume: () => new Promise(resolve => { finish = resolve; })};
+  f.scope.connectEvents();
+  const wake = f.scope.resume({hiddenMs: 5000});
+  await turn();
+  f.scope.kick();
+  assert.equal(f.hasTimer(120), false);
+  finish(true);
+  await wake;
+  await turn();
+  assert.equal(f.hasTimer(120), true);
+  const before = f.requests.filter(path => path.startsWith('/api/sessions')).length;
+  await f.advance(120);
+  assert.equal(f.requests.filter(path => path.startsWith('/api/sessions')).length, before + 1);
+});
+
+test('a bounded wake timeout still refreshes an established non-recovering relay', async () => {
+  const f = fixture({sharedEvents: true});
+  f.scope.Tatai.relay = {
+    connection: {status: {state: 'connected', recovering: false}},
+    resume: () => new Promise(() => {}),
+  };
+  const wake = f.scope.resume({hiddenMs: 5000});
+  await turn();
+  await f.advance(3500);
+  await wake;
+  assert.ok(f.requests.includes('/messages'));
+  assert.ok(f.requests.some(path => path.startsWith('/api/sessions')));
+});
