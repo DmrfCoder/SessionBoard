@@ -14,7 +14,7 @@ from uuid import uuid4
 
 PROTOCOL_VERSION = 2
 EVENT_QUESTION_ANSWERED = 'QuestionAnswered'
-VALID_INPUT_KINDS = frozenset({'human', 'question_answer', 'team_internal', 'workflow_internal', 'scheduled', 'system'})
+VALID_INPUT_KINDS = frozenset({'human', 'question_answer', 'team_internal', 'workflow_internal', 'scheduled', 'system', 'bridge_api', 'external_api', 'share_guest'})
 VALID_DELIVERY_CHANNELS = frozenset({
     'live_ticket', 'desktop_takeover', 'direct_followup', 'app_server_sync', 'app_server_async', 'codex_app_native',
 })
@@ -151,7 +151,7 @@ class DispatchIntentRegistry:
                 if preserve_classification:
                     existing = self._records[previous][0]
                     record = dict(record)
-                    for field in ('input_kind', 'source', 'team_meta', 'question_reply'):
+                    for field in ('input_kind', 'source', 'team_meta', 'question_reply', 'provenance_verified'):
                         record[field] = existing.get(field)
                     if existing.get('raw_text'):
                         record['raw_text'] = existing['raw_text']
@@ -208,21 +208,25 @@ class DispatchIntentRegistry:
 def register_dispatch_intent(
     board, *, request_id=None, session_id=None, raw_text='', delivered_prompt=None, input_kind='human',
     source='board', provider=None, has_images=False, quote_present=False, team_meta=None, workspace_meta=None,
-    question_reply=None, preserve_classification: bool = False,
+    question_reply=None, preserve_classification: bool = False, provenance_verified=None,
 ):
     if input_kind not in VALID_INPUT_KINDS:
         raise ValueError(f'invalid input kind: {input_kind}')
-    record = dict(request_id=request_id, session_id=session_id, raw_text=raw_text, input_kind=input_kind,
+    if provenance_verified is None:
+        provenance_verified = input_kind == 'human' and source in {'board', 'board_desktop', 'desktop_native'}
+    record = dict(provenance_verified=bool(provenance_verified), request_id=request_id, session_id=session_id, raw_text=raw_text, input_kind=input_kind,
                   source=source, provider=provider, has_images=bool(has_images), quote_present=bool(quote_present),
                   team_meta=team_meta, workspace_meta=workspace_meta, question_reply=question_reply)
     return _board_registry(board, '_hook_dispatch_intents', DispatchIntentRegistry).register(
         record, raw_text if delivered_prompt is None else delivered_prompt,
-        preserve_classification=preserve_classification,
+        preserve_classification=preserve_classification or source == 'team',
     )
 
 
-def _input(text, kind, source, request_id, resolution, *, has_images=False, quote_present=False):
-    return dict(text=text, kind=kind, source=source, request_id=request_id,
+def _input(text, kind, source, request_id, resolution, *, has_images=False, quote_present=False, provenance_verified=None):
+    if provenance_verified is None:
+        provenance_verified = kind == 'human' and source in {'board', 'board_desktop', 'desktop_native'}
+    return dict(provenance_verified=provenance_verified, text=text, kind=kind, source=source, request_id=request_id,
                 is_human=kind in {'human', 'question_answer'}, has_images=has_images,
                 quote_present=quote_present, resolution=resolution)
 
@@ -257,9 +261,10 @@ def resolve_user_input(board, event, *, host_root, raw_prompt_text):
     if record is not None:
         kind = record['input_kind']
         if automated_source and kind in {'human', 'question_answer'}:
-            kind = 'system'
+            kind = 'bridge_api' if automated_source == 'bridge_api' else 'system'
         return _input(record['raw_text'], kind, automated_source or record['source'], record['request_id'], resolution,
-                      has_images=record['has_images'], quote_present=record['quote_present']), record
+                      has_images=record['has_images'], quote_present=record['quote_present'],
+                      provenance_verified=False if automated_source else record.get('provenance_verified', False)), record
 
     visible = strip_reply_style(strip_visual_guidance(text))
     wrapped = wrapped or visible != text
@@ -305,6 +310,8 @@ def resolve_user_input(board, event, *, host_root, raw_prompt_text):
             source = 'desktop_native'
         elif source_key not in _BOARD_SOURCES and kind != 'question_answer':
             source = 'board'
+    if not automated_source and source_key and source_key not in _BOARD_SOURCES and source_key not in _NATIVE_SOURCES and kind == 'human':
+        kind, source, resolution = 'external_api', source_key, 'tower_unwrap'
     return _input(text, kind, source, request_id, resolution, has_images=has_images, quote_present=has_quote), None
 
 

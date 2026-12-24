@@ -2883,6 +2883,23 @@ def is_allowed_company_target(team_cfg, *, host, model='', model_provider='', co
     return False, '请指定允许的公司档案或服务商'
 
 
+def validate_company_session_config(team_cfg):
+    """Reject company-locked session configs whose active roles cannot run on company Codex CLI."""
+    if not is_company_only_team(team_cfg):
+        return
+    bad_roles = [
+        f"@{role.get('mention') or role.get('id')}"
+        for role in active_roles(team_cfg)
+        if role.get('host') != 'codex'
+    ]
+    if bad_roles:
+        joined = '、'.join(bad_roles[:3])
+        suffix = f' 等 {len(bad_roles)} 个角色' if len(bad_roles) > 3 else ''
+        raise ValueError(
+            f'当前编队锁定了公司渠道，但启用角色 {joined}{suffix} 不是 Codex 命令行；请重新选择编队模板或调整角色宿主。'
+        )
+
+
 def validate_team_config(raw):
     if not isinstance(raw, dict):
         raise ValueError('编队配置格式不正确')
@@ -4787,6 +4804,25 @@ def public_session_info(root_session_id, data_dir=None, *, slim=False, copy_resu
     )
 
 
+def resolve_worker_session_origin(worker_sid, data_dir=None):
+    """Read current or historical worker bindings without creating/migrating a database."""
+    if not isinstance(worker_sid, str) or not worker_sid:
+        return None
+    with _lock:
+        conn = _open_db(data_dir, write=False)
+        if conn is None:
+            return None
+        try:
+            row = conn.execute(
+                'SELECT root_session_id, role_id, updated_at FROM team_workers WHERE worker_session_id=? '
+                'UNION ALL SELECT root_session_id, role_id, updated_at FROM team_worker_history '
+                'WHERE worker_session_id=? ORDER BY updated_at DESC LIMIT 1', (worker_sid, worker_sid),
+            ).fetchone()
+            return {'root_session_id': row['root_session_id'], 'role_id': row['role_id']} if row else None
+        finally:
+            conn.close()
+
+
 def serialize_team_session(info, data_dir=None, *, slim=False):
     """Project an already-loaded team session for the API."""
     if not info or info['state'].get('enabled', True) is not True:
@@ -4839,6 +4875,7 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
     payload = {
         'enabled': True,
         'preset_id': cfg.get('id'),
+        'id': cfg.get('id'),
         'name': cfg.get('name'),
         'mode': cfg.get('mode', 'dynamic'),
         'coordinator_role': cfg.get('coordinator_role'),
@@ -4896,17 +4933,24 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
         'hosts': list(dict.fromkeys(r['host'] for r in active_roles(cfg))),
         'roles': public_roles,
     }
+    if not slim and 'channel_policy' in cfg:
+        payload['channel_policy'] = copy.deepcopy(cfg['channel_policy'])
     if slim:
         payload.update(slim=True, role_count=len(public_roles))
     else:
         root_sid = info['root_session_id']
         ledger = goal_ledger.serialize_public_ledger(root_sid, data_dir=data_dir)
         payload.update(
-            final_gate=cfg['final_gate'],
-            research_route=cfg['research_route'],
+            description=cfg.get('description', ''),
+            final_gate=copy.deepcopy(cfg['final_gate']),
+            research_route=copy.deepcopy(cfg['research_route']),
             acceptance_items=_acceptance_projection(root_sid, ledger['items']),
             goal_ledger=ledger,
         )
+    if not slim:
+        for key in ('auto_chain', 'proposal_review'):
+            if key in cfg:
+                payload[key] = copy.deepcopy(cfg[key])
     return payload
 
 
@@ -7698,6 +7742,7 @@ def build_worker_prompt_with_delta(
             "- 关键参数与前提：...\n"
             "</tower-runbook-note>"
         )
+    parts.append('跨会话派发用 python3 -B "${TOWER_DISPATCH_SCRIPT:-scripts/tower_dispatch.py}"（或传 source_session_id），自动继承编队与渠道。')
     if turn_read_only:
         parts.append("本轮为研发工作流只读阶段。主控和所有受委派角色仅可只读查证与分析，严禁修改文件或执行写操作。")
     elif role_spec.get('permission_mode') == 'read_only':

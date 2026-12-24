@@ -2,6 +2,9 @@
 from collections import OrderedDict
 from copy import deepcopy
 from contextlib import ExitStack, closing, contextmanager
+from datetime import datetime, timezone
+import re
+import uuid
 import json
 import math
 import os
@@ -1425,3 +1428,89 @@ class WorktreeStore:
 def get_worktree_store(data_dir=None):
     """Get the Worktree domain repository for the board storage location."""
     return WorktreeStore(data_dir)
+
+
+# ------------------------------------------------------------------ trusted human inputs
+
+TRUSTED_HUMAN_SOURCES = frozenset({'board', 'board_desktop', 'desktop_native'})
+
+
+def _human_input_event(row):
+    event = {key: row[key] for key in (
+        'event_id', 'session_id', 'request_id', 'source', 'principal', 'device_id', 'text', 'created_at',
+    )}
+    event.update(created_at=float(row['event_ts']), created_at_iso=row['created_at'], turn_id=row['turn_id'],
+                 event_ts=float(row['event_ts']), timestamp=float(row['event_ts']),
+                 provenance_verified=True, input_kind='human')
+    if row['turn_id'] is not None:
+        event['turn_id'] = row['turn_id']
+    return event
+
+
+def record_human_input_event(data_dir, *, session_id, request_id, source, text,
+                             principal='', device_id=None, event_ts=None, turn_id=None):
+    """Persist an already server-verified human submission; callers must verify provenance first."""
+    if not isinstance(source, str) or source not in TRUSTED_HUMAN_SOURCES:
+        raise ValueError('invalid human source')
+    for name, value in (('session_id', session_id), ('request_id', request_id), ('text', text)):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f'invalid {name}')
+    ts = time.time() if event_ts is None else event_ts
+    if not _is_finite_number(ts):
+        raise ValueError('invalid event_ts')
+    ts = float(ts)
+    created_at = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+    if not isinstance(principal, str) or any(value is not None and not isinstance(value, str)
+                                              for value in (device_id, turn_id)):
+        raise ValueError('invalid human identity')
+    base = resolve_data_dir(data_dir)
+    ensure_migrated(base)
+    with open_db(base, readonly=False) as conn:
+        with write_transaction(conn):
+            row = conn.execute('SELECT * FROM human_input_events WHERE session_id=? AND request_id=?',
+                               (session_id, request_id)).fetchone()
+            if row is None:
+                cursor = conn.execute(
+                    """INSERT INTO human_input_events
+                    (event_id, session_id, request_id, source, input_kind, provenance_verified,
+                     principal, device_id, text, event_ts, created_at, turn_id)
+                    VALUES (?, ?, ?, ?, 'human', 1, ?, ?, ?, ?, ?, ?)""",
+                    ('pending_' + uuid.uuid4().hex, session_id, request_id, source, principal,
+                     device_id, text, ts, created_at, turn_id),
+                )
+                seq = cursor.lastrowid
+                conn.execute('UPDATE human_input_events SET event_id=? WHERE seq=?',
+                             (f'hin_{seq:012d}', seq))
+                row = conn.execute('SELECT * FROM human_input_events WHERE seq=?', (seq,)).fetchone()
+            return _human_input_event(row)
+
+
+def list_human_input_events(data_dir, session_id, *, after_event_id=None, limit=200):
+    """Read the durable ascending cursor without creating or migrating storage."""
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ValueError('invalid session_id')
+    if not isinstance(limit, int) or isinstance(limit, bool):
+        raise ValueError('invalid limit')
+    limit = max(1, min(limit, 1000))
+    base = resolve_data_dir(data_dir)
+    if not db_exists(base):
+        return []
+    with open_db(base, readonly=True) as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='human_input_events'").fetchone():
+            return []
+        after_seq = 0
+        if after_event_id:
+            if not isinstance(after_event_id, str):
+                return []
+            row = conn.execute('SELECT seq FROM human_input_events WHERE session_id=? AND event_id=?',
+                               (session_id, after_event_id)).fetchone()
+            if row is None:
+                return []
+            after_seq = row['seq']
+        rows = conn.execute(
+            """SELECT * FROM human_input_events WHERE session_id=? AND seq>?
+            AND provenance_verified=1 AND input_kind='human'
+            AND source IN ('board', 'board_desktop', 'desktop_native') ORDER BY seq ASC LIMIT ?""",
+            (session_id, after_seq, limit),
+        ).fetchall()
+    return [_human_input_event(row) for row in rows]

@@ -15,10 +15,13 @@ import uuid
 # -- vocabulary ------------------------------------------------------------
 
 ENDPOINTS = ('claude_app', 'claude_cli', 'codex_app', 'codex_cli', 'antigravity_app', 'antigravity_cli', 'trae')
+ENDPOINT_EXTERNAL = 'external'
+CHANNEL_EXTERNAL = 'external'
+KIND_EXTERNAL = 'external'
 KIND_BUSINESS = 'business_action'
 CHANNEL_BUSINESS = 'business_api'
-CHANNELS = ('claude_stdio', 'claude_defer', 'codex_app_server', 'agy_acp', 'agy_hook', CHANNEL_BUSINESS)
-KINDS = ('command', 'file_change', 'network', 'permission_grant', 'mcp', 'plan', 'question', 'other', KIND_BUSINESS)
+CHANNELS = ('claude_stdio', 'claude_defer', 'codex_app_server', 'agy_acp', 'agy_hook', CHANNEL_BUSINESS, CHANNEL_EXTERNAL)
+KINDS = ('command', 'file_change', 'network', 'permission_grant', 'mcp', 'plan', 'question', 'other', KIND_BUSINESS, KIND_EXTERNAL)
 
 ALLOW_ONCE = 'allow_once'
 ALLOW_SESSION = 'allow_session'
@@ -48,7 +51,8 @@ DENIED = 'denied'
 EXPIRED = 'expired'
 CANCELLED = 'cancelled'
 SUPERSEDED = 'superseded'
-STATES = (PENDING, APPROVED, DENIED, EXPIRED, CANCELLED, SUPERSEDED)
+DECIDED = 'decided'
+STATES = (DECIDED, PENDING, APPROVED, DENIED, EXPIRED, CANCELLED, SUPERSEDED)
 FINAL_STATES = frozenset(STATES) - {PENDING}
 
 VIA_LOCAL = 'local'
@@ -83,6 +87,7 @@ LIMITS = {
     'message': 2000,
     'device_id': 200,
     'action': 1000,
+    'principal': 200,
 }
 MAX_FILES = 50
 MAX_ACTIONS = 50
@@ -196,6 +201,7 @@ def clean_decided_by(decided_by, now):
     return {
         'via': via if via in VIAS else VIA_LOCAL,
         'device_id': clean_line(decided_by.get('device_id'), LIMITS['device_id']) or None,
+        'principal': clean_line(decided_by.get('principal'), LIMITS['principal']) or None,
         'at': float(decided_by.get('at') or now),
     }
 
@@ -208,8 +214,8 @@ def clean_options(options):
 
 def is_business_ticket(ticket):
     if isinstance(ticket, dict):
-        return ticket.get('kind') == KIND_BUSINESS or ticket.get('channel') == CHANNEL_BUSINESS
-    return getattr(ticket, 'kind', None) == KIND_BUSINESS or getattr(ticket, 'channel', None) == CHANNEL_BUSINESS
+        return ticket.get('kind') in (KIND_BUSINESS, KIND_EXTERNAL) or ticket.get('channel') in (CHANNEL_BUSINESS, CHANNEL_EXTERNAL)
+    return getattr(ticket, 'kind', None) in (KIND_BUSINESS, KIND_EXTERNAL) or getattr(ticket, 'channel', None) in (CHANNEL_BUSINESS, CHANNEL_EXTERNAL)
 
 
 def option_ids(options):
@@ -222,24 +228,35 @@ def clean_business_options(options):
     if not isinstance(options, (list, tuple)) or not options:
         raise ValueError('business options must be a nonempty list')
     result, seen = [], set()
-    for option in options:
-        if not isinstance(option, dict) or option.get('id') not in BUSINESS_DECISIONS:
-            raise ValueError('invalid business decision')
-        oid, label = option['id'], option.get('label')
-        if oid in seen or not isinstance(label, str):
+    for raw in options:
+        if isinstance(raw, str):
+            option = {'id': raw, 'label': raw}
+        elif isinstance(raw, dict):
+            oid = next((raw[k] for k in ('id', 'value', 'decision', 'action', 'key') if raw.get(k)), None)
+            label = next((raw[k] for k in ('label', 'title', 'text', 'name') if k in raw), oid)
+            option = dict(raw, id=oid, label=label)
+        else:
             raise ValueError('invalid business option')
-        # Clean without truncating: oversize labels must be rejected.
+        oid, label = option.get('id'), option.get('label')
+        if not isinstance(oid, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}', oid) or oid in DECISIONS:
+            raise ValueError('invalid business decision')
+        if oid in seen:
+            raise ValueError('duplicate business option')
+        if not isinstance(label, str):
+            raise ValueError('invalid business option label')
         label = clean_line(label, len(label) + 1).strip()
         if not label or len(label) > MAX_OPTION_LABEL_CHARS:
             raise ValueError('invalid business option label')
         seen.add(oid)
-        result.append({'id': oid, 'label': label})
+        entry = {'id': oid, 'label': label}
+        for key in ('style', 'description'):
+            if key in option:
+                entry[key] = clean_text(option[key], LIMITS['summary'])
+        result.append(entry)
     return result
 
 
-def validate_business_metadata(metadata):
-    if not isinstance(metadata, dict):
-        raise ValueError('metadata must be an object')
+def _validate_l1_binding_fields(metadata):
     for key, limit in (('draft_id', 128), ('action_code', 128)):
         value = metadata.get(key)
         if not isinstance(value, str) or not value.strip() or len(value) > limit or not value.isprintable():
@@ -251,6 +268,15 @@ def validate_business_metadata(metadata):
     digest = metadata.get('payload_sha256')
     if not isinstance(digest, str) or not digest or len(digest) > 128 or not digest.isprintable() or any(c.isspace() for c in digest):
         raise ValueError('invalid payload_sha256')
+
+
+
+def validate_business_metadata(metadata, *, require_l1_binding=False):
+    if not isinstance(metadata, dict):
+        raise ValueError('metadata must be an object')
+    bound = require_l1_binding or any(k in metadata for k in REQUIRED_BUSINESS_METADATA_KEYS)
+    if bound:
+        _validate_l1_binding_fields(metadata)
 
     def check(value, depth):
         if depth > 6:
@@ -277,13 +303,13 @@ def validate_business_metadata(metadata):
 
 
 def validate_business_binding(ticket_metadata, *, expected_metadata=None):
-    validate_business_metadata(ticket_metadata)
+    validate_business_metadata(ticket_metadata, require_l1_binding=any(k in (expected_metadata or {}) for k in REQUIRED_BUSINESS_METADATA_KEYS))
     if expected_metadata is not None:
         if not isinstance(expected_metadata, dict):
             raise ValueError('expected_metadata must be an object')
         for key in REQUIRED_BUSINESS_METADATA_KEYS:
             if key in expected_metadata:
-                actual, expected = ticket_metadata[key], expected_metadata[key]
+                actual, expected = ticket_metadata.get(key), expected_metadata[key]
                 if type(actual) is not type(expected) or actual != expected:
                     raise ValueError('business binding mismatch: ' + key)
 
@@ -311,7 +337,7 @@ class Ticket:
         self.id = ticket_id or new_ticket_id()
         self.session_id = clean_line(session_id, LIMITS['id'])
         self.turn_id = clean_line(turn_id, LIMITS['id']) or None
-        self.endpoint = endpoint if endpoint in ENDPOINTS else 'unknown'
+        self.endpoint = endpoint if endpoint in ENDPOINTS or endpoint == ENDPOINT_EXTERNAL else 'unknown'
         self.channel = channel if channel in CHANNELS else 'unknown'
         self.kind = kind if kind in KINDS else 'other'
         if self.is_business:
@@ -322,7 +348,7 @@ class Ticket:
         self.summary = clean_text(summary, LIMITS['summary'])
         self.risk = clean_risk(risk)
         self.options = clean_business_options(options) if self.is_business else clean_options(options)
-        self.metadata = validate_business_metadata(metadata) if self.is_business else {}
+        self.metadata = validate_business_metadata(metadata or {}) if self.is_business else {}
         # Opaque to the core: whatever the runner needs to answer the host (JSON-RPC id, option ids...).
         self.host_ref = copy.deepcopy(host_ref) if isinstance(host_ref, dict) else {}
         # Normalized session rules this request would add on `allow_session` (see rules.py).
@@ -354,6 +380,10 @@ class Ticket:
         return is_business_ticket(self)
 
     @property
+    def is_external(self):
+        return self.is_business
+
+    @property
     def pending(self):
         return self.state == PENDING
 
@@ -370,3 +400,5 @@ class Ticket:
     def meta(self):
         """What is persisted: metadata only."""
         return self.to_dict(include_detail=False)
+
+clean_external_options = clean_business_options

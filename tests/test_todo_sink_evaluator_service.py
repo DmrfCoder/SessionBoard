@@ -169,8 +169,8 @@ class TodoSinkTest(unittest.TestCase):
         self.step()
         self.service.notify_session_changed('never')
         self.step(1, flush=False)
-        self.board.sessions['never']['security_level'] = 'L4'
-        self.board.sessions['known']['security_level'] = 'L4'
+        self.board.sessions['never']['privacy_excluded'] = True
+        self.board.sessions['known']['privacy_excluded'] = True
         with patch('tatai.core.todo_sink.evaluator.read_transcript') as transcript:
             decision = evaluate_session_todo(self.board, 'known', config=TodoSinkConfig(),
                                              allow_natural_followup=True)
@@ -181,7 +181,7 @@ class TodoSinkTest(unittest.TestCase):
         self.assertEqual([event['session_id'] for event in self.sent], ['known', 'known'])
         close = self.sent[-1]
         self.assertEqual(close['trigger_reason'], 'l4_or_excluded')
-        self.assertTrue(close['is_l4'])
+        self.assertFalse(close['is_l4'])
         self.assertEqual(close['title'], 'Excluded session')
         self.assertEqual(close['source_url'], f'http://127.0.0.1:{paths.PORT}/')
         self.assertFalse({'topic_id', 'entity_anchors', 'mr_urls'} & close.keys())
@@ -621,6 +621,87 @@ class TodoSinkExitTests(unittest.TestCase):
         return {'messages': [dict(role='user', text='处理 1223_honor.txt', timestamp=self.now-1),
                              dict(role='assistant', text=text, timestamp=self.now)]}
 
+    def seed_old_exclusion(self, sid):
+        from tatai.core.todo_sink import schema
+        cfg = self.service._load_config()
+        common = dict(node=cfg.node, session_id=sid, ui_base_url=cfg.ui_base_url,
+                      title='Old completed work', summary='Fixed', occurred_at=self.now-10)
+        events = [schema.build_upsert_event(**common, event_seq=1, tier='action_now',
+                                           trigger_reason='session_followup', next_action='Approve MR'),
+                  schema.build_fact_event(**common, event_seq=2),
+                  schema.build_upsert_event(**common, event_seq=3, tier='watching',
+                      trigger_reason='external_watch', primary_anchor='libra:6120665',
+                      entity_anchors=['libra:6120665'], watch_condition='Review tomorrow')]
+        for event in events:
+            self.service.store.enqueue_event(event, fingerprint='old', now=self.now-10)
+        self.service.flush_once(now=self.now-10)
+        for key in (f'tower:mac:{sid}', 'tower_watch:libra:6120665'):
+            event = schema.build_sanitized_excluded_close_event(node='mac', session_id=sid,
+                ui_base_url=cfg.ui_base_url, event_seq=4, canonical_key=key, is_l4=True)
+            self.service.store.enqueue_event(event, now=self.now-9)
+        batch = self.service.store.claim_due_batch(now=self.now-9)
+        # Seed acknowledged old-policy history without using the new retry invalidation.
+        self.service.store.ack_batch_results(batch, {i['event_id']: dict(
+            canonical_key=i['canonical_key'], outcome='closed') for i in batch}, now=self.now-9)
+        return cfg
+
+    def test_retired_l4_and_push_gates_historical_backfill(self):
+        for index, fields in enumerate((dict(is_l4=True), dict(security_level='L4'),
+                                       dict(cwd='/project/Push_Android2'))):
+            self.row(f'restored-{index}', status='completed', **fields)
+        def messages(board, sid, **kwargs):
+            value = 6120665 + int(sid.rsplit('-', 1)[-1])
+            return {'messages': [dict(role='user', text='更新配置', timestamp=self.now-1),
+                                 dict(role='assistant', text=f'已更新实验 {value} 并保存，未启动待提审。已完成修复验证。',
+                                      timestamp=self.now)]}
+        with patch('tatai.core.todo_sink.evaluator.read_transcript', side_effect=messages):
+            first = self.service.reconcile_recent_sessions(now=self.now)
+            second = self.service.reconcile_recent_sessions(now=self.now+1)
+        self.assertEqual((first['fact'], first['upsert']), (3, 3))
+        self.assertEqual(second['duplicate'], 6)
+        self.assertEqual(second['delivery']['accepted'], 0)
+        self.assertTrue(all(e['is_l4'] is False for e in self.sent))
+
+    def test_old_ack_exclusion_restores_exits_not_closed_main(self):
+        self.row('draft', status='completed', is_l4=True, cwd='/project/Push_Android2')
+        self.seed_old_exclusion('draft')
+        self.assertEqual(self.service.store.get_fact_state('mac', 'draft')['last_event_type'], 'close')
+        self.assertEqual(self.service.store.get_session_state('tower_watch:libra:6120665')['last_event_type'], 'close')
+        with self.transcript('已更新实验 6120665 并保存，未启动待提审。已完成修复验证。'):
+            first = self.service.reconcile_recent_sessions(now=self.now)
+            second = self.service.reconcile_recent_sessions(now=self.now+1)
+        self.assertEqual((first['upsert'], first['fact'], second['duplicate']), (1, 1, 2))
+        state = self.service.store.get_session_state('tower:mac:draft')
+        self.assertEqual((state['last_event_type'], state['last_trigger_reason']), ('close', 'l4_or_excluded'))
+        for key in ('tower_watch:libra:6120665', 'fact:tower:mac:draft'):
+            self.assertGreater(self.service.store.get_session_state(key)['last_event_seq'], 4)
+        for reason in ('user_replied', 'watch_completed', 'session_archived'):
+            self.service._submit('close', 'draft', self.now+2, reason=reason); self.step(2)
+        self.assertEqual(len(self.service.store.list_pushed_active()), 1)
+
+    def test_obsolete_close_discard_and_deleted_fail_closed(self):
+        from tatai.core.todo_sink import schema
+        self.row('restored', status='completed', is_l4=True, cwd='/project/Push_Android2')
+        cfg = self.service._load_config()
+        def queue_close(sid):
+            event = schema.build_sanitized_excluded_close_event(node='mac', session_id=sid,
+                        event_seq=self.service.store.next_event_seq(self.now), ui_base_url=cfg.ui_base_url, is_l4=True)
+            self.service.store.enqueue_event(event, now=self.now)
+            return event
+        stale = queue_close('restored')
+        self.assertFalse(self.service.store.drop_outbox_item(stale['canonical_key'], 'wrong-id'))
+        self.service.flush_once(now=self.now)
+        self.assertFalse(self.sent)
+        self.assertFalse(self.service.store.list_pending_outbox())
+        queue_close('restored')
+        with self.transcript('已更新实验 6120665 并保存，未启动待提审。已完成修复验证。'):
+            result = self.service.reconcile_recent_sessions(now=self.now+1)
+        self.assertEqual(result['dropped'], 1)
+        self.assertFalse(any(e['event_type']=='close' for e in self.sent))
+        queue_close('deleted')
+        self.service.flush_once(now=self.now+2)
+        self.assertEqual((self.sent[-1]['session_id'], self.sent[-1]['trigger_reason']), ('deleted', 'l4_or_excluded'))
+
     def test_historical_backfill_duplicate_and_closed_main_preserved(self):
         for sid in ('honor', 'draft', 'old'):
             self.row(sid, status='completed', cwd='/project/Push_Android_L3',
@@ -651,8 +732,8 @@ class TodoSinkExitTests(unittest.TestCase):
         self.assertFalse(self.service.store.list_pushed_fact_session_ids())
 
     def test_reconcile_unsafe_and_archived_skip_natural_reads(self):
-        cases = [dict(is_l4=True), dict(cwd='/project/Push_Android2'), dict(privacy_excluded=True),
-                 dict(cwd='/project/PersonalAI')]
+        cases = [dict(privacy_excluded=True), dict(cwd='/project/PersonalAI'),
+                 dict(source_kind='feishu_group'), dict(is_tower_agent_workspace=True)]
         for index, fields in enumerate(cases):
             self.row(f'unsafe-{index}', status='completed', **fields)
         self.row('archived', status='completed')
@@ -788,8 +869,8 @@ class TodoSinkExitTests(unittest.TestCase):
         self.assertEqual(len(self.sent), count)
 
     def test_metadata_exclusion_never_reads_transcript_or_ledger(self):
-        cases = [dict(is_l4=True), dict(cwd='/project/Push_Android2'), dict(privacy_excluded=True),
-                 dict(cwd='/project/PersonalAI'), dict(source_kind='feishu_group')]
+        cases = [dict(privacy_excluded=True), dict(cwd='/project/PersonalAI'),
+                 dict(source_kind='feishu_group'), dict(is_tower_agent_workspace=True)]
         for index, fields in enumerate(cases):
             sid = f'unsafe-{index}'
             self.row(sid, status='completed', **fields)

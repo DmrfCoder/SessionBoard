@@ -354,28 +354,37 @@ function drainBackgroundFocus(entry){
           if(!upToDate())continue;
           if(task.content_stamp&&cached?.stamp===task.content_stamp)continue;
           const old=cached?.messages||[];
-          const path=conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp);
+          const windowOpts={windowStart:cached?.windowStart??0,scope:computerCacheScope(entry.id)};
           let data;
           while(upToDate()){
             const pending=foreground();
             if(pending?.then){await waitForMessageSource(pending,job.abort?.signal);continue}
             if(pending)break;
             let yielded=false;
-            data=await fetchBackgroundJson(transport,path,job.abort?.signal,upToDate,()=>{
+            const fetchMessages=path=>fetchBackgroundJson(transport,path,job.abort?.signal,upToDate,()=>{
               yielded=Boolean(foreground());return !yielded;
             });
+            data=typeof fetchConversationMessages==='function'
+              ?await fetchConversationMessages(id,old.length,cached?.revision,cached?.stamp,windowOpts,fetchMessages)
+              :await fetchMessages(conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp,windowOpts));
             if(!yielded)break;
           }
           if(!data||(!Array.isArray(data.messages)&&!data.unchanged)||!upToDate())continue;
-          let merged=mergeMessages(old,data);
+          let merged=mergeMessages(old,data,cached?.windowStart??0);
           if(merged===null&&old.length){
-            data=await fetchBackgroundJson(transport,conversationMessagesPath(id,0),job.abort?.signal,upToDate);
+            const fetchMessages=path=>fetchBackgroundJson(transport,path,job.abort?.signal,upToDate);
+            data=typeof fetchConversationMessages==='function'
+              ?await fetchConversationMessages(id,0,undefined,undefined,windowOpts,fetchMessages)
+              :await fetchMessages(conversationMessagesPath(id,0,undefined,undefined,windowOpts));
             if(!data||!upToDate())continue;
             merged=mergeMessages([],data);
           }
           if(merged!==null){
-            messageCache.saveFor(entry.id,id,merged,data.revision,data.stamp??task.content_stamp,{source:index===0?'active':'prefetch'});
-            if(job.handoffEpoch)return {...data,unchanged:false,start:undefined,messages:merged};
+            const windowStart=typeof messageResponseWindowStart==='function'
+              ?messageResponseWindowStart(data,cached?.windowStart??0,old.length)
+              :data.window_start??data.start??(old.length?(cached?.windowStart??0):0);
+            messageCache.saveFor(entry.id,id,merged,data.revision,data.stamp??task.content_stamp,{source:index===0?'active':'prefetch',windowStart,total:data.total});
+            if(job.handoffEpoch)return {...data,unchanged:false,window_reset:true,start:windowStart,window_start:windowStart,has_more:data.has_more??windowStart>0,messages:merged};
           }
         }
       }

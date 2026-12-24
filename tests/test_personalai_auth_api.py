@@ -73,7 +73,7 @@ class PersonalAIAuthAPITests(unittest.TestCase):
 
     def test_create_validation_and_node_ownership(self):
         for fields, expected in (({'session_id': 'bad'}, 400), ({'session_id': str(uuid4())}, 404),
-                                 ({'metadata': {}}, 400), ({'expires_sec': True}, 400),
+                                 ({'expires_sec': True}, 400),
                                  ({'expires_sec': 0}, 400), ({'expires_sec': 604801}, 400),
                                  ({'options': [{'id': 'allow_once', 'label': 'bad'}]}, 400),
                                  ({'metadata': dict(self.payload()['metadata'], extra='中' * 8192)}, 400)):
@@ -179,7 +179,7 @@ class PersonalAIAuthAPITests(unittest.TestCase):
         self.assertEqual([e['created_at'] for e in events], sorted(e['created_at'] for e in events))
 
     def test_automatic_followups_never_write_human_evidence(self):
-        variants = [({'input_origin': 'bridge_api'}, self.browser), ({'input_origin': 'board'}, self.browser),
+        variants = [({'input_origin': 'bridge_api'}, self.browser), ({'input_origin': 'unknown'}, self.browser),
                     ({'provenance_verified': True, 'source': 'board'}, self.local), ({}, self.local),
                     ({'internal_team_step': True}, self.browser), ({'system_trigger': {'kind': 'automation'}}, self.browser)]
         for fields, headers in variants:

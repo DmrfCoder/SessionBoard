@@ -484,6 +484,7 @@ export const ZH_CN = {
       plan: '计划确认',
       question: '提问',
       other: '其他操作',
+      external: '外部确认',
     },
     fileChanges: {
       add: '新增',
@@ -503,6 +504,7 @@ export const ZH_CN = {
     outcomes: {
       business_approved: '已授权执行',
       business_rejected: '暂不执行',
+      decided: '已处理',
       approved_once: '已批准',
       approved_session: '已本会话放行',
       denied: '已拒绝',

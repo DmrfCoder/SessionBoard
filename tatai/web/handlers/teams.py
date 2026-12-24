@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import time
+from tatai.core.dispatch_provenance import set_session_dispatch_source, enrich_dispatch_source
 import uuid
 
 from app_server_bridge import query_app_server
@@ -156,12 +157,14 @@ class TeamHandlers:
             if not isinstance(raw_team, dict):
                 catalog = teams.load_catalog()
                 presets = catalog.get('presets') or []
-                preset_id = payload.get('presetId')
+                from tatai.web.handlers.sessions import load_ui_preferences
+                preset_id = payload.get('presetId') or load_ui_preferences(self.server).get('last_team_preset_id')
                 chosen = next((p for p in presets if p['id'] == preset_id), None) or (presets[0] if presets else None)
                 if not chosen:
                     raise ValueError('请先配置至少一个协同编队')
                 raw_team = chosen
             team_cfg = teams.validate_team_config(raw_team)
+            teams.validate_company_session_config(team_cfg)
             root, project_name = _resolve_team_workspace_root(payload)
             topic_patch = extract_launch_topic_patch(payload)
         except PermissionError:
@@ -271,6 +274,7 @@ class TeamHandlers:
 
         record_verified_input(self.server, classification, session_id, prompt,
                               dedupe_key=f'thread:{session_id}')
+        set_session_dispatch_source(self.server, session_id, payload.get('_resolved_dispatch_source'))
         _notify_board_changed(self.server)
         body = {
             'threadId': session_id,
@@ -278,6 +282,8 @@ class TeamHandlers:
             'pending': False,
             'team': teams.public_session_info(session_id),
         }
+        if payload.get('_resolved_dispatch_source'):
+            body['dispatch_source'] = enrich_dispatch_source(self.server, payload['_resolved_dispatch_source'])
         respond(201, body if launch else _with_session_summary(self, body))
 
     def handle_get_session_team(self, session_id):
@@ -322,6 +328,7 @@ class TeamHandlers:
                 if not isinstance(raw_team, dict):
                     raise ValueError('请选择或配置协同编队')
                 team_cfg = teams.validate_team_config(raw_team)
+                teams.validate_company_session_config(team_cfg)
                 cwd = task.get('cwd') or ''
                 if any(r['host'] == 'claude' for r in team_cfg['roles']) and cwd and not claude_launch.is_trusted(cwd):
                     if not claude_launch.auto_trust_folder(cwd):
@@ -374,7 +381,9 @@ class TeamHandlers:
                 if not teams.is_team_session(session_id):
                     self.send_json(400, {'error': '当前会话尚未开启多 Agent 协作'})
                     return
-                info = teams.update_team_session_config(session_id, payload.get('team') or {})
+                raw_team = payload.get('team') or {}
+                teams.validate_company_session_config(teams.validate_team_config(raw_team))
+                info = teams.update_team_session_config(session_id, raw_team)
                 self.server.bump_event_seq()
                 self.send_json(200, {'ok': True, 'team': info})
                 return

@@ -243,15 +243,14 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
             self.board, 'root', role, {'worker_sid': 'old', 'host': 'codex', 'harness': 'app', 'app_model': ''}, None,
         )[-1])
 
-    def test_ordinary_team_keeps_legacy_routing(self):
+    def test_ordinary_team_keeps_private_neon_routing(self):
         cfg = teams.tiered_dev_preset()
         role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
         with (
-            patch.object(orchestrator, '_apply_aiden_gemini_override', return_value=role) as legacy_route,
             patch.object(orchestrator, '_execute_role_attempt') as attempt,
         ):
             orchestrator._execute_role_step(self.board, 'root', cfg, role, '验证')
-        legacy_route.assert_called_once()
+        self.assertEqual(role['host'], 'antigravity')
         self.assertEqual(attempt.call_args.args[3], role)
 
     def test_company_channel_413_rotates_once_on_same_channel_without_personal_fallback(self):
@@ -446,7 +445,6 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         role = next(r for r in teams.active_roles(cfg) if r['id'] == '2-1')
         expected = {'reply': '普通编队恢复成功', 'worker_sid': 'fresh-2-1'}
         with (
-            patch.object(orchestrator, '_apply_aiden_gemini_override', return_value=role),
             patch.object(
                 orchestrator, '_execute_role_attempt',
                 side_effect=[RuntimeError('unexpected status 413 Payload Too Large: Entry too big'), expected],
@@ -464,7 +462,6 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         # Persistent 413 on ordinary team raises clear RuntimeError without quota fallback
         err = RuntimeError('unexpected status 413 Payload Too Large: Entry too big')
         with (
-            patch.object(orchestrator, '_apply_aiden_gemini_override', return_value=role),
             patch.object(orchestrator, '_execute_role_attempt', side_effect=[err, err]) as attempt2,
             patch.object(teams, 'append_ledger_entry'),
             self.assertRaisesRegex(RuntimeError, '请求体或上下文超限'),

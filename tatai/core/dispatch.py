@@ -43,7 +43,9 @@ _AUTOMATIC_INPUT_KINDS = frozenset({'scheduled', 'system', 'workflow_internal', 
 def _automatic_followup(spec):
     return bool(spec.get('system_trigger') or spec.get('system_trigger_kind') or spec.get('internal_worktree_task')
                 or spec.get('input_kind') in _AUTOMATIC_INPUT_KINDS
-                or (isinstance(spec.get('input_origin'), str) and bool(spec['input_origin'])))
+                or (isinstance(spec.get('input_origin'), str) and bool(spec['input_origin'])
+                    and not (spec.get('provenance_verified') is True
+                             and spec['input_origin'] in {'board', 'board_desktop'})))
 
 
 def _followup_trigger_fields(spec):
@@ -51,7 +53,7 @@ def _followup_trigger_fields(spec):
     if not kind and spec.get('internal_worktree_task') in turn_triggers.WORKTREE_CONTINUATION_KINDS:
         kind = spec['internal_worktree_task']
     fields = {'system_trigger_kind': kind} if kind else {}
-    fields.update({key: spec[key] for key in ('input_kind', 'intent_source') if spec.get(key)})
+    fields.update({key: spec[key] for key in ('input_kind', 'intent_source', 'provenance_verified', 'input_origin') if key in spec})
     return fields
 
 
@@ -129,8 +131,8 @@ def register_followup_intent(board, session_id, spec, delivered_prompt):
     raw_text = spec.get('intent_text', spec.get('clean_prompt'))
     if raw_text is None:
         raw_text = editable_prompt(delivered_prompt)
-    input_kind = spec.get('input_kind', 'system' if internal else 'human')
-    source = spec.get('intent_source', 'board')
+    input_kind = spec.get('input_kind') or ('external_api' if spec.get('provenance_verified') is False else 'system' if internal else 'human')
+    source = spec.get('intent_source') or ('external_api' if spec.get('provenance_verified') is False else 'board')
     if internal:
         if input_kind in ('human', 'question_answer'):
             input_kind = 'system'
@@ -140,7 +142,7 @@ def register_followup_intent(board, session_id, spec, delivered_prompt):
         board, request_id=spec.get('request_id'), session_id=session_id,
         raw_text=raw_text,
         delivered_prompt=delivered_prompt,
-        input_kind=input_kind, source=source, provider=spec['provider'],
+        input_kind=input_kind, source=source, provenance_verified=spec.get('provenance_verified'), provider=spec['provider'],
         has_images=bool(spec.get('image_paths')), quote_present=spec.get('quote') is not None,
         team_meta=spec.get('team_meta'), question_reply=spec.get('question_reply'),
     )
@@ -486,6 +488,7 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
 def launch_codex_main_readonly(launch):
     """Create the original Codex thread and apply the read-only sandbox before its first turn."""
     import re
+    from tatai.core.dispatch_provenance import set_session_dispatch_source, enrich_dispatch_source
 
     import folder_picker
     from tatai.core.ids import UUID_TEXT
@@ -505,7 +508,15 @@ def launch_codex_main_readonly(launch):
             or any(value is not None and not isinstance(value, str) for value in (model, effort))):
         raise WorktreeRequestError('无效的项目或任务内容')
     model, effort = ((value or '').strip() or None for value in (model, effort))
-    if model or effort:
+    channel_options = {}
+    for key in ('model_provider', 'codex_profile'):
+        value = payload.get(key)
+        if value not in (None, ''):
+            if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', value):
+                raise WorktreeRequestError('无效的 ' + key)
+            channel_options[key] = value
+    profile = codex.resolve_codex_profile(channel_options['codex_profile']) if channel_options.get('codex_profile') else None
+    if (model or effort) and not channel_options and not (model and '/' in model):
         catalog = {item['id']: item for item in board.available_models()}
         if model and model not in catalog:
             raise WorktreeRequestError('所选模型当前不可用')
@@ -543,13 +554,13 @@ def launch_codex_main_readonly(launch):
 
     bridge = None
     try:
-        if prompt or images:
+        if prompt or images or channel_options:
             perms = board_permissions(board)
             bridge = codex.AppServerBridge(
                 None, '', board.update_followup, paths.DATA_DIR / 'companion.log',
                 model=model, effort=effort, read_only=True, start_params=start_params, cwd=root,
                 approval_store=board_approvals(board), endpoint='codex_cli', ticket_ttl=perms.ttl_for('codex_cli'),
-                thread_name=title,
+                thread_name=title, **channel_options,
             )
             bridge.start()
             if not codex.wait_for_bridge_thread_ready(bridge, startup_timeout=40) or bridge.start_error:
@@ -570,15 +581,25 @@ def launch_codex_main_readonly(launch):
                 'last_event': 'board_created', 'created_by_board': True, 'observed_by_board': True,
                 'status_pending': False, 'origin': 'board', 'endpoint': 'codex_cli',
                 **({'model': model} if model else {}), **({'effort': effort} if effort else {}),
+                **channel_options,
             }
+            if profile:
+                for key in ('model', 'effort'):
+                    profile_key = 'reasoning_effort' if key == 'effort' else key
+                    if not board.sessions[sid].get(key) and profile.get(profile_key):
+                        board.sessions[sid][key] = profile[profile_key]
             board.save_created_threads()
             if bridge:
                 bridge.prompt = main_readonly_prompt(question)
                 board.followups[sid] = {'status': 'starting', 'bridge': bridge, 'updated_at': now, 'submitted_at': now}
+        set_session_dispatch_source(board, sid, payload.get('_resolved_dispatch_source'))
         _notify_board_changed(board)
         if bridge:
             bridge.proceed.set()
-        launch.respond(201, {'threadId': sid, 'hostId': 'local'})
+        body = {'threadId': sid, 'hostId': 'local'}
+        if payload.get('_resolved_dispatch_source'):
+            body['dispatch_source'] = enrich_dispatch_source(board, payload['_resolved_dispatch_source'])
+        launch.respond(201, body)
     except Exception:
         if bridge:
             bridge.interrupt()
@@ -804,11 +825,13 @@ def _dispatch_ready_team_followup(board, sid, task, head, *, send_now=False):
             # A queued receipt recovered without its persisted spec uses the generic CLI wrapper.
             prompt = quoted_followup(head.get('clean_prompt') or '', head.get('quote'))
         spec = refresh_followup_watch_context(board, sid, dict(head, prompt=prompt), is_team=True)
+        register_followup_intent(board, sid, dict(spec, provider='team'), spec['prompt'])
         team_orchestrator.start_team_turn(
             board, sid, prompt=spec['prompt'], display_text=head.get('intent_text', head.get('clean_prompt')),
             image_paths=images, image_ids=head.get('image_ids') or [Path(p).name for p in images],
             quote=head.get('quote'), request_id=req_id,
-            **({'user_meta': {'guest_tool_policy': head['guest_tool_policy']}} if head.get('guest_tool_policy') else {}),
+            user_meta={**_followup_trigger_fields(head),
+                       **({'guest_tool_policy': head['guest_tool_policy']} if head.get('guest_tool_policy') else {})},
         )
     except team_orchestrator.TeamBusyError:
         return

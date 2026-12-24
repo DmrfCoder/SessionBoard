@@ -869,6 +869,15 @@ class WhitelistTest(unittest.TestCase):
                 for mode, table in guest_routes.items():
                     self.assertIsNone(routes.find_route(method, target, table), mode)
 
+    def test_external_approvals_and_human_events_whitelist(self):
+        self.assertEqual(decide('POST', '/api/approvals', 'application/json', 100), 200)
+        self.assertEqual(decide('GET', S + '/human-inputs?after_event_id=hin_000000000001&limit=20'), 200)
+        self.assertEqual(decide('GET', '/api/approvals?state=decided'), 200)
+        for mode in ('view', 'chat'):
+            table = routes.share_routes_for(SID, mode)
+            for method, target in [('POST', '/api/approvals'), ('GET', S + '/human-inputs')]:
+                self.assertIsNone(routes.find_route(method, target, table))
+
     def test_row_get_summary(self):
         self.assertOnly('GET', '/api/summary')
         self.assertNoQuery('GET', '/api/summary')
@@ -1095,7 +1104,8 @@ class WhitelistTest(unittest.TestCase):
         self.assertOnly('GET', S + '/messages')
         route = routes.find_route('GET', S + '/messages')
         self.assertIsNotNone(route)
-        self.assertEqual(frozenset(route.params.keys()), ALLOWED_MESSAGE_QUERY_KEYS)
+        self.assertEqual(frozenset(route.params.keys()), ALLOWED_MESSAGE_QUERY_KEYS |
+                         {'ws', 'max_delta', 'tail_fallback', 'before', 'limit'})
         self.assertEqual(decide('GET', S + '/messages?since=0'), 200)
         self.assertEqual(decide('GET', S + '/messages?since=42'), 200)
         self.assertEqual(decide('GET', S + '/messages?since=42&rev=17&stamp=12345%3Acompleted'), 200)
@@ -1112,10 +1122,22 @@ class WhitelistTest(unittest.TestCase):
             decide('GET', S + '/messages?since=0&rev=3&stamp=123%3Arunning&pv=2&include_meta=1&final_only=true&resolve_alias=false&tail=25'),
             200,
         )
-        for bad in ('?since=-1', '?since=a', '?since=', '?since=1&since=2', '?limit=1', '?since=1&rev=-2',
+        for bad in ('?since=-1', '?since=a', '?since=', '?since=1&since=2', '?limit=0', '?since=1&rev=-2',
                     '?since=1&rev=abc', '?since=1&pv=abc', '?since=1&pv=-1', '?since=1&pv=', '?since=1&pv=1&pv=2',
                     '?tail=-1', '?tail=abc', '?tail=1.5', '?tail=', '?tail=1&tail=2'):
             self.assertEqual(decide('GET', S + '/messages' + bad), 400, bad)
+
+    def test_message_window_query_whitelist(self):
+        for query in ('tail=40&pv=3', 'before=80&limit=40&pv=3',
+                      'since=100&ws=60&max_delta=80&tail_fallback=40&pv=3',
+                      'before=0&ws=0', 'limit=01'):
+            self.assertEqual(decide('GET', S + '/messages?' + query), 200, query)
+        for key in ('ws', 'max_delta', 'tail_fallback', 'before', 'limit'):
+            for value in ('', '-1', '1.2', 'abc', '1&' + key + '=2'):
+                query = key + '=' + value
+                self.assertEqual(decide('GET', S + '/messages?' + query), 400, query)
+        for key in ('max_delta', 'tail_fallback', 'limit'):
+            self.assertEqual(decide('GET', S + '/messages?' + key + '=0'), 400)
 
     def test_row_get_archive_binding(self):
         target = S + '/archive-binding'
@@ -1366,7 +1388,7 @@ class WhitelistTest(unittest.TestCase):
             ('GET', s + '/worktree/diff', ('file',), None, 0, None),
             ('GET', s + '/team', (), None, 0, None),
             ('GET', s + '/goals', (), None, 0, None),
-            ('GET', s + '/messages', ('final_only', 'include_meta', 'pv', 'resolve_alias', 'rev', 'since', 'stamp', 'tail'), None, 0, None),
+            ('GET', s + '/messages', ('before', 'final_only', 'include_meta', 'limit', 'max_delta', 'pv', 'resolve_alias', 'rev', 'since', 'stamp', 'tail', 'tail_fallback', 'ws'), None, 0, None),
             ('GET', s + '/archive-binding', (), None, 0, None),
             ('GET', s + '/images/[0-9]+/[0-9]+', (), None, 0, None),
             ('GET', s + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)', (), None, 0, None),
@@ -2393,7 +2415,7 @@ class BusinessEvidenceHTTPTests(unittest.TestCase):
                 handler.server.excluded_sessions.add(sid)
             handler.handle_post_approvals()
             self.assertEqual(handler.send_json.call_args.args[0], status)
-        for fields in ({'metadata': {}}, {'metadata': dict(self._payload()['metadata'], extra='x' * 8192)},
+        for fields in ({'metadata': dict(self._payload()['metadata'], extra='x' * 8192)},
                        {'session_id': 'bad'}, {'options': [{'id': 'allow_once', 'label': 'bad'}]}, {'expires_sec': True}):
             handler, _ = self._handler(dict(self._payload(), **fields))
             handler.handle_post_approvals()
@@ -2500,3 +2522,15 @@ class BusinessEvidenceHTTPTests(unittest.TestCase):
         for query in ({'bad': ['1']}, {'limit': ['0']}, {'limit': ['1', '2']}, {'after_event_id': ['bad cursor']}):
             with self.assertRaises(ValueError):
                 nodes.proxy_node_human_inputs(SimpleNamespace(), 'mac', sid, query_params=query)
+class ExternalBusinessWhitelistWithoutCryptoTest(unittest.TestCase):
+    def test_external_routes_and_share_isolation(self):
+        from tatai.remote import routes as route_table
+        cases = [('POST', '/api/approvals', [('content-type', 'application/json')], 100),
+                 ('GET', '/api/sessions/' + SID + '/human-inputs?after_event_id=hin_000000000001&limit=20', [], 0),
+                 ('GET', '/api/approvals?state=decided', [], 0)]
+        for method, target, headers, length in cases:
+            self.assertTrue(route_table.check_request(method, target, headers, length, {}).allowed)
+        for mode in ('view', 'chat'):
+            for method, target, headers, length in cases:
+                self.assertFalse(route_table.check_request(method, target, headers, length, {},
+                    route_table.share_routes_for(SID, mode)).allowed)

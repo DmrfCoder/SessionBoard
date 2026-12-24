@@ -66,6 +66,7 @@ class PermissionHandlers:
         return {
             'via': 'local' if principal.is_local else 'remote',
             'device_id': principal.device_id,
+            'principal': 'local_browser' if principal.kind == 'browser' else f'{principal.kind}:{principal.device_id or "local"}',
         }
 
     def handle_get_permissions(self):
@@ -198,7 +199,7 @@ class PermissionHandlers:
             metadata = model.validate_business_metadata(payload.get('metadata'))
             expiry = payload.get('expires_sec', model.DEFAULT_BUSINESS_EXPIRES_SEC)
             if (isinstance(expiry, bool) or not isinstance(expiry, (int, float)) or
-                    not model.MIN_BUSINESS_EXPIRES_SEC <= expiry <= model.MAX_BUSINESS_EXPIRES_SEC):
+                    not 0 < expiry <= model.MAX_BUSINESS_EXPIRES_SEC):
                 raise ValueError('expires_sec 超出范围')
         except PermissionError:
             self.send_json(403, {'error': 'origin'})
@@ -239,7 +240,7 @@ class PermissionHandlers:
             query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
             if any(k not in {'after_event_id', 'limit'} or len(v) != 1 for k, v in query.items()):
                 raise ValueError('无效查询参数')
-            cursor = query.get('after_event_id', [None])[0]
+            cursor = query.get('after_event_id', [None])[0] or None
             if cursor is not None and not human_inputs.EVENT_ID_RE.fullmatch(cursor):
                 raise ValueError('无效 after_event_id')
             raw_limit = query.get('limit', ['200'])[0]
@@ -250,7 +251,7 @@ class PermissionHandlers:
         except (ValueError, TypeError) as exc:
             self.send_json(400, {'error': 'invalid_request', 'message': str(exc)[:200]})
             return
-        self.send_json(200, {'ok': True, 'events': events})
+        self.send_json(200, {'ok': True, 'session_id': session_id, 'events': events})
 
     def handle_get_approvals(self):
         query = parse_qs(urlsplit(self.path).query)
@@ -348,8 +349,9 @@ class PermissionHandlers:
         ticket = dict(result.ticket) if isinstance(result.ticket, dict) else None
         if ticket is not None:
             ticket['actions'] = store.options_for(ticket_id, decided_by)
-        if result.ok:
+        if result.ok or result.code == approval_store.EXPIRED_CODE:
             _bump_board_events(self.server)
+        if result.ok:
             self.send_json(status, {
                 'ok': True,
                 'code': result.code,
@@ -364,3 +366,6 @@ class PermissionHandlers:
                 'message': _DECIDE_MESSAGES.get(result.code, '无法处理该审批决定'),
                 'ticket': ticket,
             })
+
+    handle_post_approval_create = handle_post_approvals
+    handle_get_human_inputs = handle_get_session_human_inputs

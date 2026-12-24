@@ -1356,7 +1356,8 @@ def request_policy(board, event, *, require_response=False):
             and not payload.get('is_team_session') and not payload.get('workflow_request_id')
             and not payload.get('workflow_read_only')
             and turn.get('is_new_user_turn') is True
-            and user_input.get('resolution') == 'host_native'
+            and (user_input.get('resolution') == 'host_native' and (event.get('source') in {'desktop_native', 'host_native', 'desktop', 'app', 'user_explicit', 'terminal'}
+                 or (event.get('provider') and not event.get('cli_runner') and not event.get('board_driven_turn'))))
             and user_input.get('kind') == 'human' and user_input.get('source') == 'desktop_native'
             and isinstance(user_input.get('text'), str) and user_input['text'].strip()):
         try:

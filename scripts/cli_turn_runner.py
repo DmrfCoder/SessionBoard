@@ -310,7 +310,8 @@ CLAUDE_PROCESS_GONE_REASON = 'Claude 进程已退出，请重新发起'
 
 from tatai import identity as _identity
 
-def clean_cli_env(*, provider=None, root_session_id=None, launch_id=None, data_dir=None, port=None):
+def clean_cli_env(*, provider=None, root_session_id=None, launch_id=None, data_dir=None, port=None,
+                  source_session_id=None, team_root_session_id=None, team_role_id=None, team_role_mention=None):
     """Build a clean subprocess environment tagged as a board-managed CLI runner."""
     env = {
         key: value
@@ -322,11 +323,24 @@ def clean_cli_env(*, provider=None, root_session_id=None, launch_id=None, data_d
     }
     env.setdefault('TERM', 'xterm-256color')
     env.setdefault('LANG', 'en_US.UTF-8')
+    env[_identity.ENV_DISPATCH_SCRIPT] = str(Path(__file__).resolve().with_name('tower_dispatch.py'))
     env[_identity.ENV_CLI_RUNNER] = '1'
     if provider:
         env[_identity.ENV_CLI_PROVIDER] = str(provider)
     if root_session_id:
         env[_identity.ENV_ROOT_SESSION] = str(root_session_id)
+    context = _identity.runner_dispatch_identity()
+    team_root_session_id = team_root_session_id or context.get('team_root_session_id')
+    team_role_id = team_role_id or context.get('team_role_id')
+    team_role_mention = team_role_mention or context.get('team_role_mention')
+    effective_source = team_root_session_id or source_session_id or root_session_id
+    if effective_source:
+        env[_identity.ENV_SOURCE_SESSION] = str(effective_source)
+    for key, value in ((_identity.ENV_TEAM_ROOT_SESSION, team_root_session_id),
+                       (_identity.ENV_TEAM_ROLE_ID, team_role_id),
+                       (_identity.ENV_TEAM_ROLE_MENTION, team_role_mention)):
+        if value:
+            env[key] = str(value)
     if launch_id:
         env[_identity.ENV_AGY_LAUNCH_ID] = str(launch_id)
     if data_dir:

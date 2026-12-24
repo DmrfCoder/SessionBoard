@@ -44,6 +44,7 @@ CONTROLLED_FOLLOWUP_KEYS = frozenset({
     'input_origin',
 })
 ALLOWED_MESSAGE_QUERY_KEYS = frozenset({
+    'ws', 'max_delta', 'tail_fallback', 'before', 'limit',
     'include_meta',
     'final_only',
     'tail',
@@ -569,7 +570,7 @@ def proxy_node_human_inputs(server, node_alias, session_id, *, query_params=None
     sid = session_id.lower()
     qs = _controlled_query(query_params, {'after_event_id', 'limit'})
     query = query_params or {}
-    if 'after_event_id' in query and not EVENT_ID_RE.fullmatch(query['after_event_id'][0]):
+    if query.get('after_event_id', [''])[0] and not EVENT_ID_RE.fullmatch(query['after_event_id'][0]):
         raise ValueError('invalid cursor')
     if 'limit' in query:
         value = query['limit'][0]
@@ -577,3 +578,12 @@ def proxy_node_human_inputs(server, node_alias, session_id, *, query_params=None
             raise ValueError('invalid limit')
     return _proxy_node_json(server, node_alias, 'GET', f'/api/sessions/{sid}/human-inputs' + ('?' + qs if qs else ''),
                             session_id=sid, timeout=timeout, data_dir=data_dir)
+
+
+def proxy_node_approval_decide(server, node_alias, ticket_id, raw_payload, *, timeout=15.0, data_dir=None):
+    if not isinstance(ticket_id, str) or not re.fullmatch(r'apr_[0-9a-f]{32}', ticket_id):
+        raise ValueError('invalid ticket id')
+    if not isinstance(raw_payload, dict):
+        raise ValueError('invalid decision payload')
+    return _proxy_node_json(server, node_alias, 'POST', '/api/approvals/' + ticket_id + '/decide',
+                            payload=raw_payload, timeout=timeout, data_dir=data_dir)

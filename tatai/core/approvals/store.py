@@ -70,7 +70,7 @@ class DecideResult:
 
 
 def _final_code(state):
-    if state in (model.APPROVED, model.DENIED):
+    if state in (model.APPROVED, model.DENIED, model.DECIDED):
         return ALREADY_DECIDED
     if state == model.EXPIRED:
         return EXPIRED_CODE
@@ -143,20 +143,21 @@ class ApprovalStore:
         return {'type': kind, 'seq': self._seq, 'ticket': ticket.to_dict()}
 
     # -- open -----------------------------------------------------------
-    def open(self, *, session_id, endpoint, channel, kind, options, on_decide=None, turn_id=None, tool='',
+    def open(self, *, session_id, endpoint, channel, kind, options=None, on_decide=None, turn_id=None, tool='',
              title='', summary='', detail=None, risk=None, host_ref=None, remember=None, resumable=False,
-             ttl=None):
+             ttl=None, metadata=None):
         """Open a ticket and register the runner's answer callback. Returns the ticket snapshot.
 
         `on_decide(resolution)` is called exactly once if the ticket is approved,
         denied or expires; never when it is cancelled or superseded (the host is
         gone or already withdrew the request).
         """
-        if model.is_business_ticket({'kind': kind, 'channel': channel}):
+        if kind == model.KIND_BUSINESS or channel == model.CHANNEL_BUSINESS:
             raise ValueError('business tickets must use open_business')
         if not session_id:
             raise ValueError('session_id')
-        options = model.clean_options(options)
+        external = model.is_business_ticket({'kind': kind, 'channel': channel})
+        options = model.clean_business_options(options) if external else model.clean_options(options)
         if not options:
             raise ValueError('a ticket needs at least one decision')
         now = self.clock()
@@ -164,7 +165,7 @@ class ApprovalStore:
         ticket = model.Ticket(
             session_id=session_id, turn_id=turn_id, endpoint=endpoint, channel=channel, kind=kind, tool=tool,
             title=title, summary=summary, detail=detail, risk=risk, options=options, host_ref=host_ref,
-            remember=remember, resumable=resumable, created_at=now, expires_at=now + ttl,
+            remember=remember, resumable=resumable, created_at=now, expires_at=now + ttl, metadata=metadata,
         )
         with self._lock:
             self._tickets[ticket.id] = ticket
@@ -186,8 +187,9 @@ class ApprovalStore:
         if not title:
             raise ValueError('title')
         if (isinstance(expires_sec, bool) or not isinstance(expires_sec, (int, float)) or
-                not model.MIN_BUSINESS_EXPIRES_SEC <= expires_sec <= model.MAX_BUSINESS_EXPIRES_SEC):
+                not 0 < expires_sec <= model.MAX_BUSINESS_EXPIRES_SEC):
             raise ValueError('expires_sec')
+        metadata = model.validate_business_metadata(metadata)
         now = self.clock()
         ticket = model.Ticket(
             session_id=session_id, turn_id=turn_id, endpoint=endpoint,
@@ -314,18 +316,21 @@ class ApprovalStore:
                 return DecideResult(False, _final_code(ticket.state), ticket.to_dict())
             if ticket.expires_at is not None and now >= ticket.expires_at:
                 expired = self._expire_locked(ticket, now)
-            elif decision not in (model.BUSINESS_DECISIONS if ticket.is_business else model.DECISIONS):
+            elif decision in model.DECISIONS if ticket.is_business else decision not in model.DECISIONS:
                 return DecideResult(False, INVALID, ticket.to_dict())
             elif decision not in model.option_ids(ticket.options):
                 return DecideResult(False, NOT_OFFERED, ticket.to_dict())
             elif decision not in self._allowed(ticket, decided_by):
                 return DecideResult(False, FORBIDDEN, ticket.to_dict())
             else:
+                if ticket.is_business and ticket.endpoint == model.ENDPOINT_EXTERNAL and not any(isinstance((decided_by or {}).get(k), str) and (decided_by or {})[k].strip() for k in ('principal', 'device_id')):
+                    return DecideResult(False, FORBIDDEN, ticket.to_dict())
                 text = model.clean_text(message, model.LIMITS['message']).strip() if message else ''
                 if decision == model.DENY_WITH_MESSAGE and not text:
                     return DecideResult(False, MESSAGE_REQUIRED, ticket.to_dict())
                 allow = model.BUSINESS_ALLOW_DECISIONS if ticket.is_business else model.ALLOW_DECISIONS
-                ticket.state = model.APPROVED if decision in allow else model.DENIED
+                ticket.state = (model.APPROVED if decision == model.APPROVE else model.DENIED if decision == model.REJECT
+                                else model.DECIDED) if ticket.is_business else (model.APPROVED if decision in allow else model.DENIED)
                 ticket.decision = decision
                 ticket.message = text if decision == model.DENY_WITH_MESSAGE else ''
                 ticket.decided_by = model.clean_decided_by(decided_by, now)
@@ -357,7 +362,9 @@ class ApprovalStore:
 
     def _deliver(self, ticket_id, callback, resolution):
         if callback is None:
-            status, ok = 'none', False
+            with self._lock:
+                business = self._tickets.get(ticket_id) and self._tickets[ticket_id].is_business
+            status, ok = ('recorded', True) if business else ('none', False)
         else:
             try:
                 callback(resolution)
@@ -380,7 +387,7 @@ class ApprovalStore:
             decision = model.REJECT
         ticket.decision = decision
         ticket.message = model.REASON_EXPIRED
-        ticket.decided_by = {'via': model.VIA_SYSTEM, 'device_id': None, 'at': now}
+        ticket.decided_by = {'via': model.VIA_SYSTEM, 'device_id': None, 'at': now, 'principal': 'system'}
         ticket.updated_at = now
         callback = self._callbacks.pop(ticket.id, None)
         self._changed.notify_all()
@@ -535,7 +542,7 @@ class ApprovalStore:
             return None
         ticket.state = record.get('state') if record.get('state') in model.STATES else model.CANCELLED
         ticket.state_reason = model.clean_line(record.get('state_reason'), model.LIMITS['reason'])
-        decisions = model.BUSINESS_DECISIONS if ticket.is_business else model.DECISIONS
+        decisions = model.option_ids(ticket.options) if ticket.is_business else model.DECISIONS
         ticket.decision = record.get('decision') if record.get('decision') in decisions else None
         ticket.message = model.clean_text(record.get('message'), model.LIMITS['message'])
         ticket.decided_by = record.get('decided_by') if isinstance(record.get('decided_by'), dict) else None

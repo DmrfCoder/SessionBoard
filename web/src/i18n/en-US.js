@@ -5,9 +5,9 @@ export const EN_US = {
     businessRevision: 'Revision',
     businessDraftId: 'Draft ID',
     businessPayloadSha256: 'Payload fingerprint',
-    kinds: {business_action: 'Business authorization'},
+    kinds: {business_action: 'Business authorization', external: 'External confirmation'},
     actions: {approve: 'Confirm execution', reject: 'Do not execute yet'},
-    outcomes: {business_approved: 'Execution authorized', business_rejected: 'Not authorized'},
+    outcomes: {business_approved: 'Execution authorized', business_rejected: 'Not authorized', decided: 'Decided'},
   },
   common: {
     copied: 'Copied',

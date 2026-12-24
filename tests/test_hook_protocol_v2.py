@@ -78,6 +78,7 @@ class HookProtocolTests(unittest.TestCase):
         self.assertEqual(payload['user_input'], {
             'text': '1', 'kind': 'human', 'source': 'board', 'request_id': REQUEST_ID, 'is_human': True,
             'has_images': True, 'quote_present': True, 'resolution': 'registry_request_id',
+            'provenance_verified': True,
         })
         self.assertEqual(payload['workspace']['mode'], 'direct')
         self.assertTrue(payload['prompt'].endswith(TEAM + '1'))
@@ -392,7 +393,7 @@ class AutomatedSourceClassificationTests(unittest.TestCase):
                 self.assertFalse(value['is_human'])
                 self.assertNotEqual(value['kind'], 'human')
                 self.assertNotIn(value['source'], ('board', 'desktop_native'))
-                self.assertEqual(len(value), 8)
+                self.assertEqual(len(value), 9)
                 self.assertIsNone(record)
 
     def test_explicit_automation_overrides_registered_human(self):
@@ -403,4 +404,13 @@ class AutomatedSourceClassificationTests(unittest.TestCase):
             board, {'dispatch_request_id': REQUEST_ID, 'input_origin': 'bridge_api'},
             host_root=SID, raw_prompt_text='确认')
         self.assertIsNotNone(record)
-        self.assertEqual((value['kind'], value['source'], value['is_human']), ('system', 'bridge_api', False))
+        self.assertEqual((value['kind'], value['source'], value['is_human']), ('bridge_api', 'bridge_api', False))
+class NonHumanOriginTest(unittest.TestCase):
+    def test_bridge_and_unknown_are_not_native_human(self):
+        for event in ({'input_origin': 'bridge_api'}, {'source': 'bridge_api'}, {'source': 'unknown_api'}):
+            result, _ = protocol.resolve_user_input(type('Board', (), {})(), event,
+                                                    host_root=SID, raw_prompt_text='确认')
+            self.assertNotEqual(result['kind'], 'human')
+            self.assertNotEqual(result['source'], 'board')
+            self.assertFalse(result['provenance_verified'])
+            self.assertEqual(result['resolution'], 'tower_unwrap')

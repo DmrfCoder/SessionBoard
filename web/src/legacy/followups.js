@@ -103,7 +103,7 @@ function acceptedOutboxWasSuperseded(id,item,messages){
   const supersessionEvidence=message=>message&&!isTeamOrchestrationDiagnostic(message)&&
     message.team_meta?.checkpoint_kind!=='service_restart'&&message.checkpoint_kind!=='service_restart';
   if(id===selected&&typeof followup!=='undefined'&&followup?.status==='completed'&&
-    followup.client_request_id===item.requestId&&messages.slice(baseline).some(supersessionEvidence))return true;
+    followup.client_request_id===item.requestId&&messages.slice(Math.max(0,baseline-(id===selected&&typeof serverMessages!=='undefined'&&messages===serverMessages&&typeof serverWindowStart==='number'?serverWindowStart:0))).some(supersessionEvidence))return true;
   const itemSec=outboxMessageTimeSec(item.createdAt);
   return itemSec>=1e9&&messages.some(message=>{
     if(!supersessionEvidence(message))return false;
@@ -163,7 +163,7 @@ function reconcileOutbox(id,outbox,{onlyRequestId=null,knownMessages=selected===
       }
       next.push(existing)
     }else{
-      next.push({sessionId:id,requestId:row.requestId,text:text||'',photos:[],imageIds:Array.isArray(row.imageIds)?row.imageIds.slice():[],images:Array.isArray(row.images)?row.images:[],quote:row.quote||null,model:row.model||'',effort:row.effort||'',state:row.state,stopped:!!row.stopped,error:row.error||'',baselineCount:Number.isInteger(row.baselineCount)?row.baselineCount:(typeof serverMessages!=='undefined'?serverMessages.length:0),baselineMatches:Number.isInteger(row.baselineMatches)?row.baselineMatches:0,createdAt:Number.isFinite(row.createdAt)?row.createdAt:0,updatedAt:Number.isFinite(row.updatedAt)?row.updatedAt:0,fromServer:true,fromOutbox:true,retryFreshId:row.state==='failed',
+      next.push({sessionId:id,requestId:row.requestId,text:text||'',photos:[],imageIds:Array.isArray(row.imageIds)?row.imageIds.slice():[],images:Array.isArray(row.images)?row.images:[],quote:row.quote||null,model:row.model||'',effort:row.effort||'',state:row.state,stopped:!!row.stopped,error:row.error||'',baselineCount:Number.isInteger(row.baselineCount)?row.baselineCount:(typeof conversationTotalCount==='function'?conversationTotalCount():(typeof serverMessages!=='undefined'?serverMessages.length:0)),baselineMatches:Number.isInteger(row.baselineMatches)?row.baselineMatches:0,createdAt:Number.isFinite(row.createdAt)?row.createdAt:0,updatedAt:Number.isFinite(row.updatedAt)?row.updatedAt:0,fromServer:true,fromOutbox:true,retryFreshId:row.state==='failed',
         ...(row.system_trigger===true?{system_trigger:true}:{}),
         ...(row.triggerKind?{triggerKind:row.triggerKind}:{}),
         ...(Array.isArray(row.referenced_sessions)?{referenced_sessions:row.referenced_sessions}:{})})
@@ -200,7 +200,7 @@ function itemAppearsInMessages(item,msgs){
   if(item.system_trigger===true||String(item.requestId||'').startsWith('workflow_'))return false;
   const matches=m=>m.role==='user'&&typeof m.text==='string'&&(item.text?(m.text===item.text||m.text.includes(item.text)):((item.photos?.length||item.images?.length||item.imageIds?.length)&&m.images?.length));
   if(item.baselineMatches!==undefined)return msgs.filter(matches).length>item.baselineMatches;
-  return msgs.slice(item.baselineCount||0).some(matches)
+  return msgs.slice(Math.max(0,(item.baselineCount||0)-(typeof serverMessages!=='undefined'&&msgs===serverMessages&&typeof serverWindowStart==='number'?serverWindowStart:0))).some(matches)
 }
 
 function reconcileTasksPendingOutbox(sessionList){
@@ -253,7 +253,7 @@ async function sendFollowup(item){
     item.retryFreshId=false;
     item.createdAt=Date.now()/1000;
     if(typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)){
-      item.baselineCount=serverMessages.length;
+      item.baselineCount=(typeof conversationTotalCount==='function'?conversationTotalCount():serverMessages.length);
       if(typeof landedCount==='function')item.baselineMatches=landedCount(item)
     }
   }
@@ -306,7 +306,7 @@ async function sendFollowup(item){
     item.uploadingPhotos=false;
     if(!sameComputer())throw Error('电脑已切换，请切回原电脑后重试');
     if(item.sendingVisible&&isVisible())renderConversation();
-    const body={prompt:item.text,image_ids:item.imageIds,client_request_id:item.requestId};
+    const body={input_origin:'board',prompt:item.text,image_ids:item.imageIds,client_request_id:item.requestId};
     if(!integrator&&!(typeof isShareGuest==='function'&&isShareGuest())&&item.referenced_sessions?.length){
       body.referenced_sessions=item.referenced_sessions.map(ref=>({session_id:ref.session_id}))
     }

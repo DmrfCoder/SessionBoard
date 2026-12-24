@@ -620,6 +620,10 @@ def _board_signature_rows(board, cache, *, tracked, changed_rows):
                 or tick - cache.last_sweep >= COLD_SWEEP_INTERVAL)
         maps = {name: vars(board).get(name, {}) for name in _EVENT_SESSION_MAPS}
         # Late initialization or replacement of an auxiliary map must invalidate its previous keys.
+        dispatch_dependencies = {}
+        for dispatched_sid, entry in maps['session_dispatch_sources'].items():
+            if isinstance(entry, dict) and entry.get('source_session_id'):
+                dispatch_dependencies.setdefault(entry['source_session_id'], set()).add(dispatched_sid)
         for name, current in maps.items():
             if current is None:
                 maps[name] = current = {}
@@ -659,7 +663,8 @@ def _board_signature_rows(board, cache, *, tracked, changed_rows):
             sources = list(candidates)
             while sources:
                 sid = sources.pop()
-                parents = set(cache.dependencies.get(sid, ())) | set(deploy_dependencies.get(sid, ()))
+                parents = (set(cache.dependencies.get(sid, ())) | set(deploy_dependencies.get(sid, ()))
+                           | dispatch_dependencies.get(sid, set()))
                 cli_root = continuation_ids.get(sid) or native_roots.get((None, sid))
                 if cli_root:
                     parents.add(cli_root)
@@ -685,6 +690,7 @@ def _board_signature_rows(board, cache, *, tracked, changed_rows):
                 maps['read_markers'].get(sid, 0), maps['viewed_markers'].get(sid, 0),
                 maps['archived_sessions'].get(sid),
                 maps['custom_titles'].get(sid), maps['session_topics'].get(sid),
+                maps['session_dispatch_sources'].get(sid),
                 maps['claude_stop_requests'].get(sid),
                 maps['antigravity_stop_requests'].get(sid),
             )
@@ -724,7 +730,7 @@ def _board_signature_rows(board, cache, *, tracked, changed_rows):
                 cache.hot_until.pop(sid, None)
                 cache.host_stamps.pop(sid, None)
                 continue
-            followup, seen_at, viewed_at, archived_at, title, topic, claude_stop, antigravity_stop = per_session[sid]
+            followup, seen_at, viewed_at, archived_at, title, topic, dispatch_source, claude_stop, antigravity_stop = per_session[sid]
             conflict = conflicts.get(sid)
             activity = worktree.apply_conflict_activity_guard(board, task, conflict) if conflict else task
             active = _is_active(task, followup, sid, outbox_stamps) or sid in active_special
@@ -749,7 +755,7 @@ def _board_signature_rows(board, cache, *, tracked, changed_rows):
                 sid, task.get('status'), task.get('provider'), task.get('endpoint'), task.get('title'),
                 activity.get('last_activity_at'),
                 task.get('subagent_activity_at'), task.get('active_subagents'), bool(activity.get('app_unread')),
-                seen_at, viewed_at, archived_at, title, topic, followup.get('status'), followup.get('stopped'), followup.get('error'),
+                seen_at, viewed_at, archived_at, title, topic, dispatch_source, followup.get('status'), followup.get('stopped'), followup.get('error'),
                 bool(followup.get('awaiting_question')),
                 followup.get('client_request_id'), followup.get('dismissed'), task.get('turn_id'),
                 task.get('stop_requested'), claude_stop, antigravity_stop,
@@ -760,6 +766,11 @@ def _board_signature_rows(board, cache, *, tracked, changed_rows):
                 bool(task.get('awaiting_question')), task.get('awaiting'), bool(task.get('needs_approval')),
                 task.get('pending_approvals'),
                 task.get('updated_at'), task.get('model'), task.get('effort'), stamp,
+                ((maps['custom_titles'].get(dispatch_source.get('source_session_id')),
+                  (session_map.get(dispatch_source.get('source_session_id')) or {}).get('title'),
+                  dispatch_source.get('source_session_id') in session_map,
+                  maps['archived_sessions'].get(dispatch_source.get('source_session_id')))
+                 if isinstance(dispatch_source, dict) else None),
             )
             row_digest = int.from_bytes(hashlib.sha1(_signature_bytes(row)).digest(), 'big')
             if cache.replace_row(sid, row_digest) and len(changed_rows) <= 32:

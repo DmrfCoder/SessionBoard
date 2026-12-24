@@ -296,6 +296,7 @@ _SERVER_ROUTE_SAMPLES = {
         (f'/api/sessions/{SID}/confirmation/resolve', True),
         ('/api/approvals', True),
         ('/api/nodes/mac/approvals', False),
+        (f'/api/nodes/mac/approvals/{TICKET_SAMPLE}/decide', False),
         (f'/api/approvals/{TICKET_SAMPLE}/decide', True),
         (f'/api/sessions/{SID}/approval', True),
         (f'/api/sessions/{SID}/questions', True),

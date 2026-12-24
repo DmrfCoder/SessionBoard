@@ -331,13 +331,19 @@ class PeerHandlers:
             if length > 0:
                 body = self.rfile.read(length)
 
-        if not (principal.authenticated is True and principal.kind == 'browser') and method == 'POST' and (
+        if method == 'POST' and (
                 inner_path == '/api/threads' or inner_path.endswith('/followup')):
             try:
                 payload = json.loads(body)
                 if not isinstance(payload, dict):
                     raise ValueError('请求体必须是 JSON 对象')
-                payload['input_origin'] = 'bridge_api'
+                if principal.authenticated is True and principal.kind == 'browser':
+                    if 'input_origin' not in payload and 'source' not in payload:
+                        payload['input_origin'] = 'board'
+                else:
+                    for key in ('source', 'input_kind', 'provenance_verified', 'principal', 'human_verified', 'trusted_human'):
+                        payload.pop(key, None)
+                    payload['input_origin'] = 'bridge_api'
                 body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
             except (ValueError, UnicodeError) as exc:
                 self.send_json(400, {'error': str(exc)[:200]})
@@ -456,16 +462,17 @@ class PeerHandlers:
             return
         self.send_json(status, data)
 
-    def _handle_node_evidence(self, proxy, node_alias, *, local_handler, args=(), create=False):
+    def _handle_node_evidence(self, proxy, node_alias, *, local_handler, args=(), create=False, decide=False):
         if not self._require_local_peer_admin():
             return
         principal = self.current_principal()
-        if create and not (principal.authenticated is True and principal.kind == 'local_tool'):
+        if (create and not (principal.authenticated is True and principal.kind == 'local_tool')) or (
+                decide and not (principal.authenticated is True and principal.kind == 'browser')):
             self.send_json(403, {'error': 'forbidden'})
             return
         try:
             kwargs = {}
-            if create:
+            if create or decide:
                 payload = self.read_browser_json(32768)
                 args = (*args, payload)
             elif proxy in (cross_nodes.proxy_node_approvals_list, cross_nodes.proxy_node_human_inputs):
@@ -483,7 +490,7 @@ class PeerHandlers:
             self.send_json(exc.status, exc.to_payload())
             return
         if status is None:
-            if create:
+            if create or decide:
                 # Delegate the already-consumed body only for this invocation.
                 original = self.read_browser_json
                 try:
@@ -511,3 +518,7 @@ class PeerHandlers:
     def handle_node_human_inputs(self, node_alias, session_id):
         self._handle_node_evidence(cross_nodes.proxy_node_human_inputs, node_alias, args=(session_id,),
                                    local_handler=lambda: self.handle_get_session_human_inputs(session_id))
+
+    def handle_node_approval_decide(self, node_alias, ticket_id):
+        self._handle_node_evidence(cross_nodes.proxy_node_approval_decide, node_alias, args=(ticket_id,), decide=True,
+                                   local_handler=lambda: self.handle_post_approval_decide(ticket_id))

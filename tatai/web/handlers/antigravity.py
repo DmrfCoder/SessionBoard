@@ -1,6 +1,8 @@
 """HTTP handlers for Antigravity: new sessions, transport mode, the desktop Sidecar's job queue,
 answers, stop, settings, approvals, follow-ups and the Antigravity plugin's hooks and waits."""
 import json
+import copy
+from tatai.core.dispatch_provenance import set_session_dispatch_source, enrich_dispatch_source
 import logging
 import os
 from pathlib import Path
@@ -832,6 +834,11 @@ class AntigravityHandlers:
         from tatai.web.handlers.followups import classify_handler_input, record_verified_input
         classification = classify_handler_input(self, payload, scheduled=_scheduled_launch.get())
         respond = launch.respond if launch else self.send_json
+        requested_transport = payload.get('antigravity_transport')
+        if requested_transport not in (None, '', 'app', 'cli'):
+            respond(400, {'error': '不支持的 Antigravity 执行通道'})
+            return
+        transport_mode = requested_transport or get_antigravity_transport_mode()
         prompt = payload.get('prompt')
         try:
             images = launch.images(payload) if launch else draft_images(payload.get('draftId'), payload.get('image_ids'))
@@ -847,7 +854,6 @@ class AntigravityHandlers:
         except SessionRefError as exc:
             respond(exc.status, {'error': exc.message})
             return
-        transport_mode = get_antigravity_transport_mode()
         try:
             topic_patch = extract_launch_topic_patch(payload)
         except ValueError as exc:
@@ -897,6 +903,8 @@ class AntigravityHandlers:
             body = {
                 'threadId': sid, 'hostId': 'antigravity', 'pending': sid is None, 'launchId': launch_id,
             }
+            if payload.get('_resolved_dispatch_source'):
+                body['dispatch_source'] = enrich_dispatch_source(self.server, payload['_resolved_dispatch_source'])
             respond(201, body if launch else _with_session_summary(self, body))
 
         title = (prompt or '查看图片').splitlines()[0][:120]
@@ -951,6 +959,8 @@ class AntigravityHandlers:
                         **({'topic_meta': topic_patch} if topic_patch else {}),
                         **launch_binding,
                     }
+                    if payload.get('_resolved_dispatch_source'):
+                        launch_entry['dispatch_source'] = copy.deepcopy(payload['_resolved_dispatch_source'])
                     if model:
                         launch_entry['model'] = model
                     antigravity_launches(self.server)[launch_id] = launch_entry
@@ -1133,6 +1143,10 @@ class AntigravityHandlers:
                         set_session_topic(self.server, sid, topic_patch, require_existing=False)
                     except (OSError, ValueError):
                         pass
+                try:
+                    set_session_dispatch_source(self.server, sid, payload.get('_resolved_dispatch_source'))
+                except (OSError, ValueError):
+                    pass
                 if not finish_antigravity_launch(self.server, launch_id, sid=sid):
                     _notify_board_changed(self.server)
 

@@ -1,6 +1,7 @@
 """HTTP handlers for Claude: new sessions, answers, stop, settings, approvals, follow-ups and the
 Claude plugin's hooks and waits."""
 import json
+from tatai.core.dispatch_provenance import set_session_dispatch_source, enrich_dispatch_source
 from pathlib import Path
 import subprocess
 import threading
@@ -367,6 +368,7 @@ class ClaudeHandlers:
                 set_session_topic(self.server, session_id, topic_patch, require_existing=False)
             _notify_board_changed(self.server)
             runner.start()
+            set_session_dispatch_source(self.server, session_id, payload.get('_resolved_dispatch_source'))
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
             with self.server.lock:
                 removed = self.server.sessions.pop(session_id, None)
@@ -381,6 +383,8 @@ class ClaudeHandlers:
             respond(503, {'error': str(exc)[:300] or '启动 Claude 会话失败'})
             return
         body = {'threadId': session_id, 'hostId': 'claude', 'pending': False, 'launchId': native}
+        if payload.get('_resolved_dispatch_source'):
+            body['dispatch_source'] = enrich_dispatch_source(self.server, payload['_resolved_dispatch_source'])
         respond(201, body if launch else _with_session_summary(self, body))
 
     def handle_claude_stop(self, session_id):

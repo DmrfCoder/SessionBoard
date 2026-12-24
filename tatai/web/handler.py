@@ -34,7 +34,7 @@ from tatai.web.handlers.shares import ShareHandlers, _share_guest_event_signatur
 from tatai.web.handlers.teams import TeamHandlers
 from tatai.web.handlers.todo_sink import TodoSinkHandlers
 from tatai.web.handlers.trae import TraeHandlers
-from tatai.web.routes import GET_ROUTES, PEER_PROXY_RE, POST_ROUTES, PUT_ROUTES, route
+from tatai.web.routes import HUMAN_INPUTS_PATH_RE, GET_ROUTES, PEER_PROXY_RE, POST_ROUTES, PUT_ROUTES, route
 
 
 EVENT_PING = 15

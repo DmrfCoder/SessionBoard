@@ -202,7 +202,7 @@ function retryFailedTurn(triggerBtn=$('retry-turn-btn')){
     retryOf:info.retryOf||'',
     state:'pending',
     error:'',
-    baselineCount:typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages.length:0,
+    baselineCount:typeof conversationTotalCount==='function'?conversationTotalCount():(typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages.length:0),
     createdAt:Date.now()/1000,
   };
   item.baselineMatches=typeof landedCount==='function'?landedCount(item):0;
@@ -348,7 +348,7 @@ function nudgeMissingQuestionCard(){
     effort:typeof chosenEffort!=='undefined'?chosenEffort:'',
     state:'pending',
     error:'',
-    baselineCount:typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages.length:0,
+    baselineCount:typeof conversationTotalCount==='function'?conversationTotalCount():(typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages.length:0),
     createdAt:Date.now()/1000,
   };
   item.baselineMatches=typeof landedCount==='function'?landedCount(item):0;

@@ -354,7 +354,7 @@
 .message.assistant{align-self:stretch;width:100%;max-width:100%}
 .message.process{align-self:flex-start;max-width:100%}
 .message.process .message-head{display:none}
-.final-only-mode .message.process:not([data-live="1"]){display:none}
+.final-only-mode .message.process:not([data-live="1"]):not(:has(.chat-search-hit.is-active)){display:none}
 
 .message.system-trigger{align-self:stretch;width:100%;max-width:100%;--trigger-tone:var(--text-secondary);--trigger-bg:var(--bg-canvas);--trigger-border:var(--border-subtle)}
 .system-trigger[data-trigger-kind="async_watch"]{--trigger-tone:#306481}
@@ -590,12 +590,27 @@ summary.system-trigger-summary:hover,.system-trigger-raw>summary:hover{backgroun
 .detail-topic-summary{flex:1;min-width:120px;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .detail-topic-copy-id{margin-left:auto;padding:2px 8px;border:1px solid var(--border-subtle);border-radius:6px;background:var(--bg-surface);color:var(--text-secondary);font-size:11px;font-weight:600;cursor:pointer;white-space:nowrap}
 .detail-topic-copy-id:hover{background:var(--bg-hover);color:var(--text-primary)}
+
+.detail-dispatch-source:not([hidden]){display:inline-flex;min-width:0;max-width:460px}
+.detail-dispatch-source-link,.detail-dispatch-source-chip{display:inline-flex;align-items:center;gap:4px;max-width:100%;min-width:0;border:1px solid var(--border);border-radius:6px;padding:2px 6px;background:var(--bg-subtle);color:var(--text-secondary);font:inherit;line-height:1.4}
+.detail-dispatch-source-link{cursor:pointer;color:var(--status-run)}
+.detail-dispatch-source-link:is(:hover,:focus-visible){background:var(--bg-hover);text-decoration:underline}
+.detail-dispatch-source-link:focus-visible{outline:2px solid currentColor;outline-offset:-2px}
+.detail-dispatch-source-label{flex:none}
+.detail-dispatch-source-name,.detail-dispatch-source-meta{min-width:0;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.detail-dispatch-source-meta{max-width:180px;flex:0 1 auto}
 .session-ref-chips{display:flex;flex-wrap:wrap;gap:4px;margin:0 0 5px}
 .session-ref-message-chip{display:inline-flex;min-width:0;max-width:100%;align-items:center;gap:5px;padding:3px 7px;border:1px solid var(--border-default);border-radius:999px;background:var(--bg-surface);color:var(--text-primary);font-size:11px;line-height:1.35;text-align:left;cursor:pointer}
 .session-ref-message-chip:hover{background:var(--bg-hover);border-color:var(--border-strong)}
 .session-ref-chips .host-icon{flex:none}
 .session-ref-project{min-width:0;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-secondary)}
 .queued-item-content{flex:1;min-width:0}
+
+.older-messages-bar{display:flex;justify-content:center;padding:10px 0 16px;flex:none}
+.older-messages-bar button{max-width:100%;min-height:44px;padding:8px 18px;border:1px solid var(--border-default);border-radius:999px;background:var(--bg-muted);color:var(--text-secondary);font:inherit;font-size:13px;cursor:pointer;white-space:normal;overflow-wrap:anywhere}
+.older-messages-bar button:hover{background:var(--bg-hover)}
+.older-messages-bar button:disabled{cursor:wait;opacity:.65}
+.older-messages-bar button:focus-visible{outline:2px solid var(--status-run);outline-offset:2px}
 /* ================= UNIFIED COMPOSER ================= */
 .composer-area{position:relative;overflow:visible;padding:4px clamp(16px,5vw,56px) 14px;background:linear-gradient(180deg,rgba(255,255,255,0) 0%,#FFFFFF 22%);flex:none}
 .composer-inner{max-width:792px;margin:0 auto;position:relative}
@@ -1215,11 +1230,14 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   #shell.mobile-detail.mobile-chrome-ready.mobile-aux-open #worktree-detail:not([data-integrator="true"]):not([data-waiting="true"]){
     max-height:min(45dvh,340px);overflow-y:auto
   }
-  #shell.mobile-detail.mobile-chrome-ready:not(.keyboard-open):not(.mobile-header-collapsed) #detail-head:not(.is-editing-title):has(#detail-archive-binding:not([hidden])){
+  #shell.mobile-detail.mobile-chrome-ready:not(.keyboard-open):not(.mobile-header-collapsed) #detail-head:not(.is-editing-title):has(:is(#detail-archive-binding,#detail-dispatch-source):not([hidden])){
     height:auto;min-height:56px;padding-block:4px
   }
-  #shell.mobile-detail.mobile-chrome-ready:not(.keyboard-open):not(.mobile-header-collapsed) #detail-head:not(.is-editing-title) .detail-meta:has(> #detail-archive-binding:not([hidden])){display:flex}
-  .detail-meta:has(> #detail-archive-binding) > :not(#detail-archive-binding){display:none}
+  #shell.mobile-detail.mobile-chrome-ready:not(.keyboard-open):not(.mobile-header-collapsed) #detail-head:not(.is-editing-title) .detail-meta:has(> :is(#detail-archive-binding,#detail-dispatch-source):not([hidden])){display:flex}
+  .detail-meta:has(> #detail-archive-binding) > :not(#detail-archive-binding):not(#detail-dispatch-source){display:none}
+  .detail-meta:has(> #detail-dispatch-source:not([hidden])){min-width:0;max-width:100%;flex-wrap:wrap;gap:4px}
+  #detail-dispatch-source{max-width:100%}
+  #detail-dispatch-source .detail-dispatch-source-name{max-width:min(45vw,240px)}
   #detail-archive-binding .detail-archive-binding-name{max-width:100%}
   #shell.mobile-detail.mobile-chrome-ready.mobile-aux-open #detail-context-usage{order:2;max-width:100%;overflow:hidden;text-overflow:ellipsis}
   #shell.mobile-detail.mobile-chrome-ready.mobile-aux-open .detail-actions{order:1;flex:1 0 100%;flex-wrap:wrap}
@@ -1561,6 +1579,9 @@ tower-visual-host{display:block;width:100%}
   .mermaid-preview-stage.is-ultra-wide-diagram{--mermaid-mobile-width:880px}
   .mermaid-preview-stage.is-wide-diagram :is(.mermaid-preview-trigger,.mermaid-preview-img){min-width:var(--mermaid-mobile-width)}
   .chat-search-bar{flex:none;flex-wrap:nowrap;align-items:center;gap:6px;padding:7px 12px;background:var(--bg-surface)}
+  .chat-search-bar:has(.chat-search-load-older){flex-wrap:wrap}
+  #chat-search-count:has(.chat-search-load-older){flex:1 0 100%;order:2;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px}
+  #chat-search-count .chat-search-load-older{margin-left:0}
   .chat-search-bar input{flex:1;min-width:0;max-width:none;height:34px;border-radius:999px;background:var(--bg-muted);padding:0 12px;font-size:16px}
   .chat-search-count{min-width:0}
   .chat-search-count:empty{display:none}
@@ -1628,6 +1649,12 @@ tower-visual-host{display:block;width:100%}
   opacity: .78;
   cursor: progress;
 }
+
+.chat-search-load-older{margin-left:6px;max-width:100%;min-height:44px;padding:4px 8px;border:1px solid var(--border-default);border-radius:8px;background:var(--bg-muted);color:var(--text-secondary);font:inherit;white-space:normal;overflow-wrap:anywhere;cursor:pointer}
+.chat-search-load-older:hover{background:var(--bg-hover)}
+.chat-search-load-older:disabled{cursor:wait;opacity:.65}
+.chat-search-load-older:focus-visible{outline:2px solid var(--status-run);outline-offset:2px}
+#chat-search-count:has(.chat-search-load-older){white-space:normal}
 /* M2-3: Unified approval cards, sidebar approval badge, and composer permission tier control. */
 .approval-badge{order:3;display:inline-flex;align-items:center;border-radius:5px;background:var(--amber-50);border:1px solid #FDE68A;color:#92400E;padding:1px 6px;font-weight:700;font-size:10px;line-height:1.3;white-space:nowrap;flex:none}
 .approval-stream{max-width:792px;margin:18px auto 0;display:flex;flex-direction:column;gap:12px}
@@ -4131,6 +4158,12 @@ textarea.team-acceptance-input{resize:vertical}
   border-inline-start: 3px solid #f59e0b;
   background: color-mix(in srgb, #f59e0b 6%, var(--bg-surface));
 }
+
+.async-watch-tag[data-tone^="dispatch-"]{font-weight:400;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.async-watch-tag[data-tone="dispatch-team"]{color:#496b91;background:#edf3fa;border-color:#dce7f4}
+.async-watch-tag[data-tone="dispatch-session"]{color:#637087;background:#f1f4f8;border-color:#e1e6ed}
+.async-watch-tag[data-tone="dispatch-schedule"]{color:#7b6c49;background:#f8f4e9;border-color:#ebe3cf}
+.async-watch-tag[data-tone="dispatch-api"]{color:#6d737c;background:#f3f4f5;border-color:#e4e6e9}
 .cap-sync-dialog.cn-modal {
   position: fixed;
   inset: 0;
@@ -5228,7 +5261,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       <div id="integrator-dock-list" class="integrator-dock-list" hidden></div>
     </section>
     <footer class="sidebar-footer" aria-label="配额与系统控制台"><div class="quota-bar-wrap" id="quota-bar-wrap"><div class="quota-strip" id="quota-summary-bar" role="group" aria-label="宿主额度消耗"><button type="button" class="quota-pill" id="quota-pill-codex" data-quota-host="codex" aria-haspopup="dialog" aria-controls="quota-usage-dialog" aria-label="查看 Codex 额度消耗"><span class="quota-pill-icon" data-host="codex"></span><span id="quota-pill-codex-win"></span><strong id="quota-pill-codex-val">…</strong></button><button type="button" class="quota-pill" id="quota-pill-aiden_neon" data-quota-host="aiden_neon" hidden aria-haspopup="dialog" aria-controls="quota-usage-dialog" aria-label="查看 Gemini Neon (Aiden) 额度消耗"><span class="quota-pill-icon" data-host="aiden_neon"></span><span id="quota-pill-aiden_neon-win"></span><strong id="quota-pill-aiden_neon-val">…</strong></button><button type="button" class="quota-pill" id="quota-pill-claude" data-quota-host="claude" aria-haspopup="dialog" aria-controls="quota-usage-dialog" aria-label="查看 Claude 额度消耗"><span class="quota-pill-icon" data-host="claude"></span><span id="quota-pill-claude-win"></span><strong id="quota-pill-claude-val">…</strong></button><button type="button" class="quota-pill" id="quota-pill-antigravity" data-quota-host="antigravity" aria-haspopup="dialog" aria-controls="quota-usage-dialog" aria-label="查看 Antigravity 额度消耗"><span class="quota-pill-icon" data-host="antigravity"></span><span id="quota-pill-antigravity-win"></span><strong id="quota-pill-antigravity-val">…</strong></button></div></div><div class="console-nav" id="console-nav" hidden><button type="button" class="console-nav-btn" id="open-health" title="查看宿主与通道健康状态"><span class="console-dot is-ok" id="health-status-dot" aria-hidden="true"></span><span id="health-status-label">就绪</span><span class="console-count-pill" id="health-issue-badge" hidden>0</span></button></div></footer></aside>
-  <section class="detail" aria-label="任务对话"><button type="button" class="pill-toggle sidebar-empty-expand-btn" id="sidebar-empty-expand-btn" aria-label="展开会话列表" title="展开左侧会话列表（⌘\）" aria-expanded="false" aria-controls="sidebar" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11m3-8 2.5 2.5-2.5 2.5"/></svg><span>展开会话列表</span></button><header class="detail-head" id="detail-head" hidden><button type="button" class="pill-toggle icon-action sidebar-expand-btn" id="sidebar-expand-btn" aria-label="展开会话列表" title="展开左侧会话列表（⌘\）" aria-expanded="false" aria-controls="sidebar" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11m3-8 2.5 2.5-2.5 2.5"/></svg></button><div class="detail-title-wrap" id="detail-title-wrap"><div class="detail-title-line"><h2 class="detail-title" id="detail-title"></h2><button class="icon-rename" id="rename-task-inline" type="button" aria-label="重命名会话" title="重命名会话" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/><path d="M9.8 4.2l2 2"/></svg></button></div><div class="detail-title-editor" id="detail-title-editor" hidden><span class="detail-title-proj" id="detail-title-proj" hidden></span><input type="text" class="detail-title-input" id="detail-title-input" maxlength="120" autocomplete="off" spellcheck="false" placeholder="输入会话名称（留空恢复默认）" aria-label="重命名会话"><button class="detail-title-btn primary" id="detail-title-save" type="button">保存</button><button class="detail-title-btn" id="detail-title-cancel" type="button">取消</button><button class="detail-title-btn reset" id="detail-title-reset" type="button" hidden>恢复默认</button><span class="detail-title-error" id="detail-title-error" role="alert" hidden></span></div><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span class="detail-archive-binding" id="detail-archive-binding" hidden></span><span id="detail-usage"></span></div></div><span class="context-usage" id="detail-context-usage" hidden></span><button class="pill-toggle draft-discard-btn" id="draft-discard-btn" type="button" hidden>丢弃草稿</button><button class="pill-toggle detail-mark-read" id="mark-read-task" type="button" aria-label="标为已读" title="标为已读并从未读区域移出" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M5.5 8.2 7.2 9.9 10.7 6.3"/></svg><span>已读</span></button><div class="detail-actions"><button class="pill-toggle icon-action" id="session-schedule-btn" type="button" aria-label="为此会话设定时提醒" title="为此会话设定时提醒" aria-haspopup="dialog" aria-controls="schedules-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="6.25"/><path d="M9 5.5V9l2.5 1.5"/></svg></button><button class="pill-toggle icon-action" id="share-session-btn" type="button" aria-label="分享会话" title="生成端到端加密单会话分享链接"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2.75v8.25"/><path d="m5.75 6 3.25-3.25L12.25 6"/><path d="M3.75 10.5v3.25a1.5 1.5 0 0 0 1.5 1.5h7.5a1.5 1.5 0 0 0 1.5-1.5V10.5"/></svg><span class="sr-only">分享</span></button><button class="pill-toggle icon-action" id="team-mode-btn" type="button" aria-pressed="false" aria-label="开启多 Agent" title="开启或配置多 Agent 跨宿主协同编队"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6.75" cy="6.25" r="2.25"/><path d="M2.5 14.25a4.25 4.25 0 0 1 8.5 0"/><circle cx="12.5" cy="6.75" r="1.75"/><path d="M12.25 10.25a3.25 3.25 0 0 1 3.25 3.25v.75"/></svg><span class="action-badge" id="team-mode-badge" hidden></span><span class="sr-only" id="team-mode-label">协同编队</span></button><button class="pill-toggle icon-action" id="final-only-btn" type="button" aria-pressed="false" aria-label="精简过程" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h12"/><path d="M5.25 9h7.5"/><path d="M7.5 13h3"/></svg><span class="sr-only">精简过程</span></button><button class="pill-toggle icon-action" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" aria-label="查找" title="在当前对话中查找（⌘F）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="m11.8 11.8 3.2 3.2"/></svg><span class="sr-only">查找</span></button><button class="pill-toggle icon-action pin-toggle" id="pin-task" type="button" aria-pressed="false" aria-label="置顶此会话" title="置顶此会话" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.8 3.2 14.8 7.2l-1.4 1.4-.9-.3-2.5 2.5.4 1.5-1.1 1.1-2.7-2.7-3.4 3.4"/><path d="M6.6 10.7 3.9 8l1.1-1.1 1.5.4 2.5-2.5-.3-.9 1.4-1.4"/></svg><span class="sr-only" id="pin-task-label">置顶</span></button><button id="auto-deploy-toggle" class="pill-toggle icon-action auto-deploy-toggle" type="button" aria-pressed="true" aria-label="合回后自动部署" title="合回后自动部署" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 11.5 5 10l2.75-4.25C9.5 3 12 2.5 15.5 2.5c0 3.5-.5 6-3.25 7.75L8 13z"/><path d="m6.25 8-2.5.25L2.5 11.5l3.25-.75M10 11.75l-.25 2.5L6.5 15.5l.75-3.25M4.25 13.75l-1.5 1.5"/><circle cx="11.5" cy="6.5" r="1"/></svg><span class="sr-only" id="auto-deploy-toggle-label">合回后自动部署</span></button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" aria-label="更多操作" title="重命名会话 / 复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档"><svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true"><circle cx="4" cy="9" r="1.35"/><circle cx="9" cy="9" r="1.35"/><circle cx="14" cy="9" r="1.35"/></svg></button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="detail-rename-btn" type="button" role="menuitem">重命名会话</button><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><button class="more-item" id="detail-archive-open" type="button" role="menuitem" hidden>查看关联问题档案</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><section class="detail-watches" id="detail-watches" aria-label="异步守望" hidden></section><section class="detail-topic-bar" id="detail-topic-bar" aria-label="群组与话题信息" hidden></section><section class="worktree-detail" id="worktree-detail" aria-label="Git Worktree" hidden></section><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
+  <section class="detail" aria-label="任务对话"><button type="button" class="pill-toggle sidebar-empty-expand-btn" id="sidebar-empty-expand-btn" aria-label="展开会话列表" title="展开左侧会话列表（⌘\）" aria-expanded="false" aria-controls="sidebar" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11m3-8 2.5 2.5-2.5 2.5"/></svg><span>展开会话列表</span></button><header class="detail-head" id="detail-head" hidden><button type="button" class="pill-toggle icon-action sidebar-expand-btn" id="sidebar-expand-btn" aria-label="展开会话列表" title="展开左侧会话列表（⌘\）" aria-expanded="false" aria-controls="sidebar" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="13" height="11" rx="2"/><path d="M7 3.5v11m3-8 2.5 2.5-2.5 2.5"/></svg></button><div class="detail-title-wrap" id="detail-title-wrap"><div class="detail-title-line"><h2 class="detail-title" id="detail-title"></h2><button class="icon-rename" id="rename-task-inline" type="button" aria-label="重命名会话" title="重命名会话" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6 12.2l-3.1.8.8-3.1 7.6-7.2z"/><path d="M9.8 4.2l2 2"/></svg></button></div><div class="detail-title-editor" id="detail-title-editor" hidden><span class="detail-title-proj" id="detail-title-proj" hidden></span><input type="text" class="detail-title-input" id="detail-title-input" maxlength="120" autocomplete="off" spellcheck="false" placeholder="输入会话名称（留空恢复默认）" aria-label="重命名会话"><button class="detail-title-btn primary" id="detail-title-save" type="button">保存</button><button class="detail-title-btn" id="detail-title-cancel" type="button">取消</button><button class="detail-title-btn reset" id="detail-title-reset" type="button" hidden>恢复默认</button><span class="detail-title-error" id="detail-title-error" role="alert" hidden></span></div><div class="detail-meta"><span id="detail-id"></span><span class="status" id="detail-status"></span><span class="detail-archive-binding" id="detail-archive-binding" hidden></span><span class="detail-dispatch-source" id="detail-dispatch-source" hidden></span><span id="detail-usage"></span></div></div><span class="context-usage" id="detail-context-usage" hidden></span><button class="pill-toggle draft-discard-btn" id="draft-discard-btn" type="button" hidden>丢弃草稿</button><button class="pill-toggle detail-mark-read" id="mark-read-task" type="button" aria-label="标为已读" title="标为已读并从未读区域移出" hidden><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M5.5 8.2 7.2 9.9 10.7 6.3"/></svg><span>已读</span></button><div class="detail-actions"><button class="pill-toggle icon-action" id="session-schedule-btn" type="button" aria-label="为此会话设定时提醒" title="为此会话设定时提醒" aria-haspopup="dialog" aria-controls="schedules-dialog" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="6.25"/><path d="M9 5.5V9l2.5 1.5"/></svg></button><button class="pill-toggle icon-action" id="share-session-btn" type="button" aria-label="分享会话" title="生成端到端加密单会话分享链接"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2.75v8.25"/><path d="m5.75 6 3.25-3.25L12.25 6"/><path d="M3.75 10.5v3.25a1.5 1.5 0 0 0 1.5 1.5h7.5a1.5 1.5 0 0 0 1.5-1.5V10.5"/></svg><span class="sr-only">分享</span></button><button class="pill-toggle icon-action" id="team-mode-btn" type="button" aria-pressed="false" aria-label="开启多 Agent" title="开启或配置多 Agent 跨宿主协同编队"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6.75" cy="6.25" r="2.25"/><path d="M2.5 14.25a4.25 4.25 0 0 1 8.5 0"/><circle cx="12.5" cy="6.75" r="1.75"/><path d="M12.25 10.25a3.25 3.25 0 0 1 3.25 3.25v.75"/></svg><span class="action-badge" id="team-mode-badge" hidden></span><span class="sr-only" id="team-mode-label">协同编队</span></button><button class="pill-toggle icon-action" id="final-only-btn" type="button" aria-pressed="false" aria-label="精简过程" title="隐藏已完成的历史工具调用过程，仅保留问答与进行中的步骤"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h12"/><path d="M5.25 9h7.5"/><path d="M7.5 13h3"/></svg><span class="sr-only">精简过程</span></button><button class="pill-toggle icon-action" id="chat-search-toggle" type="button" aria-expanded="false" aria-controls="chat-search-bar" aria-label="查找" title="在当前对话中查找（⌘F）"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="m11.8 11.8 3.2 3.2"/></svg><span class="sr-only">查找</span></button><button class="pill-toggle icon-action pin-toggle" id="pin-task" type="button" aria-pressed="false" aria-label="置顶此会话" title="置顶此会话" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.8 3.2 14.8 7.2l-1.4 1.4-.9-.3-2.5 2.5.4 1.5-1.1 1.1-2.7-2.7-3.4 3.4"/><path d="M6.6 10.7 3.9 8l1.1-1.1 1.5.4 2.5-2.5-.3-.9 1.4-1.4"/></svg><span class="sr-only" id="pin-task-label">置顶</span></button><button id="auto-deploy-toggle" class="pill-toggle icon-action auto-deploy-toggle" type="button" aria-pressed="true" aria-label="合回后自动部署" title="合回后自动部署" hidden><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 11.5 5 10l2.75-4.25C9.5 3 12 2.5 15.5 2.5c0 3.5-.5 6-3.25 7.75L8 13z"/><path d="m6.25 8-2.5.25L2.5 11.5l3.25-.75M10 11.75l-.25 2.5L6.5 15.5l.75-3.25M4.25 13.75l-1.5 1.5"/><circle cx="11.5" cy="6.5" r="1"/></svg><span class="sr-only" id="auto-deploy-toggle-label">合回后自动部署</span></button><div class="more-menu-wrap" id="detail-more-wrap"><button class="icon-more" id="detail-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="detail-more-menu" aria-label="更多操作" title="重命名会话 / 复制终端命令 / 在桌面端打开 / 复制会话 ID / 归档"><svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true"><circle cx="4" cy="9" r="1.35"/><circle cx="9" cy="9" r="1.35"/><circle cx="14" cy="9" r="1.35"/></svg></button><div class="more-menu" id="detail-more-menu" role="menu" hidden><button class="more-item" id="detail-rename-btn" type="button" role="menuitem">重命名会话</button><button class="more-item" id="copy-screen" type="button" role="menuitem" hidden>复制终端命令</button><a class="more-item open-app" id="open-app" href="#" role="menuitem">在 Codex 中打开 ↗</a><button class="more-item" id="copy-session-id" type="button" role="menuitem">复制会话 ID</button><button class="more-item" id="detail-archive-open" type="button" role="menuitem" hidden>查看关联问题档案</button><div class="more-divider" role="separator"></div><button class="more-item" id="detail-archive-btn" type="button" role="menuitem">归档此会话</button></div></div></div></header><section class="detail-watches" id="detail-watches" aria-label="异步守望" hidden></section><section class="detail-topic-bar" id="detail-topic-bar" aria-label="群组与话题信息" hidden></section><section class="worktree-detail" id="worktree-detail" aria-label="Git Worktree" hidden></section><div class="chat-search-bar" id="chat-search-bar" hidden role="search" aria-label="在当前对话中搜索"><input type="search" id="chat-search-input" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="搜索对话内容"><span class="chat-search-count" id="chat-search-count" role="status"></span><button type="button" class="subtle-button chat-search-nav" id="chat-search-prev" aria-label="上一处" title="上一处（Shift+Enter）" disabled>↑</button><button type="button" class="subtle-button chat-search-nav" id="chat-search-next" aria-label="下一处" title="下一处（Enter）" disabled>↓</button><button type="button" class="subtle-button chat-search-close" id="chat-search-close" aria-label="关闭查找" title="关闭（Esc）">✕</button></div><div class="conversation" id="conversation"><div class="detail-empty" id="messages"><strong>选择一个任务</strong>左侧选择任务后，这里会显示使用者提问和模型回复。</div><div class="approval-stream" id="approval-stream" hidden aria-label="审批记录"></div></div>
     <div class="composer-area" id="composer-area" hidden><button type="button" class="scroll-bottom-btn" id="scroll-bottom-btn" hidden aria-label="跳到最新消息" title="跳到最新消息"><span class="scroll-bottom-arrow" aria-hidden="true"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3.5v10.5"/><path d="m4.5 9.8 4.5 4.5 4.5-4.5"/></svg></span><span class="scroll-bottom-label" id="scroll-bottom-label" hidden>有新消息</span></button><div class="composer-inner"><div class="sync-state" id="sync-state" role="status" hidden></div>
       <div class="approval" id="confirmation-review" hidden><div id="confirmation-review-text">请先查看上方模型对需求的复述。确认后才会执行原任务。</div><div class="approval-actions"><button id="confirm-execute" type="button">确认执行</button><button id="edit-requirement" type="button">修改需求</button><button id="cancel-execute" type="button">取消本次需求</button></div></div>
       <div class="approval" id="approval" hidden><div id="approval-detail"></div><div class="approval-actions"><button id="approve" type="button">批准一次</button><button id="decline" type="button">拒绝</button></div><div class="approval-error" id="approval-error" role="alert" hidden></div></div>
@@ -5481,7 +5514,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
   ]);
   var BUSINESS_DECISION_ORDER = Object.freeze(["approve", "reject"]);
   function isBusinessTicket(ticket) {
-    return ticket?.kind === "business_action" || ticket?.channel === "business_api";
+    return ticket?.kind === "business_action" || ticket?.kind === "external" || ticket?.channel === "business_api" || ticket?.channel === "external" || Array.isArray(ticket?.options) && ticket.options.some((option) => option && typeof option === "object");
   }
   function resolveBusinessOptions(ticket) {
     if (!isBusinessTicket(ticket) || !Array.isArray(ticket.options) || !Array.isArray(ticket.actions)) return [];
@@ -5494,19 +5527,26 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
   }
   var ALLOW_DECISIONS = /* @__PURE__ */ new Set(["allow_once", "allow_session"]);
   var DENY_DECISIONS = /* @__PURE__ */ new Set(["deny", "deny_with_message", "deny_and_stop"]);
-  var TERMINAL_STATES = /* @__PURE__ */ new Set(["approved", "denied", "expired", "superseded", "cancelled"]);
+  var TERMINAL_STATES = /* @__PURE__ */ new Set(["approved", "denied", "decided", "expired", "superseded", "cancelled"]);
   var TURBO_CONFIRM_STORAGE_KEY = "tatai-turbo-risk-confirmed";
   var COMMAND_FOLD_LINES = 8;
   var COMMAND_FOLD_CHARS = 480;
   function isTerminalState(state) {
     return TERMINAL_STATES.has(state);
   }
-  function filterAllowedActions(actions) {
+  function isExternalTicket(ticket) {
+    return isBusinessTicket(ticket);
+  }
+  function externalOptionMeta(ticket, actionId) {
+    const option = Array.isArray(ticket?.options) ? ticket.options.find((option2) => option2 && typeof option2 === "object" && option2.id === actionId) : null;
+    return { id: actionId, label: typeof option?.label === "string" && option.label.trim() ? option.label : actionId, style: option?.style || "" };
+  }
+  function filterAllowedActions(actions, ticket = null) {
     if (!Array.isArray(actions)) return [];
     const seen = /* @__PURE__ */ new Set();
     const out = [];
     for (const action of actions) {
-      if (DECISION_ORDER.includes(action) && !seen.has(action)) {
+      if ((isExternalTicket(ticket) ? typeof action === "string" && action.trim().length > 0 : DECISION_ORDER.includes(action)) && !seen.has(action)) {
         seen.add(action);
         out.push(action);
       }
@@ -5628,6 +5668,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       if (ticket.state === "approved") return "business_approved";
       if (ticket.state === "denied") return "business_rejected";
     }
+    if (ticket.state === "decided") return "decided";
     if (ticket.state === "approved") {
       return ticket.decision === "allow_session" ? "approved_session" : "approved_once";
     }
@@ -5918,7 +5959,13 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     }
     function buildMetaBadges(ticket, permissionsSnapshot) {
       const meta = makeEl(doc2, "div", "approval-meta");
-      const kind = isBusinessTicket(ticket) ? "business_action" : ticket.kind || "other";
+      const bound = ["action_code", "revision", "draft_id", "payload_sha256"].some((key) => ticket.metadata?.[key] !== void 0);
+      const kind = isBusinessTicket(ticket) ? bound ? "business_action" : "external" : ticket.kind || "other";
+      if (isExternalTicket(ticket)) {
+        for (const value of [ticket.metadata?.platform, ticket.metadata?.short_id]) {
+          if (typeof value === "string" && value.trim()) meta.append(makeEl(doc2, "span", "approval-endpoint", value));
+        }
+      }
       meta.append(makeEl(doc2, "span", `approval-kind is-kind-${kind}`, t(`approvals.kinds.${kind}`, void 0, t("approvals.kinds.other", void 0, "其他操作"))));
       if (ticket.tool) {
         meta.append(makeEl(doc2, "code", "approval-tool", ticket.tool));
@@ -5998,21 +6045,25 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         noticeEl.setAttribute("role", "alert");
         card.append(noticeEl);
       }
-      const businessOptions = business ? resolveBusinessOptions(ticket) : [];
-      const actions = business ? businessOptions.map((opt) => opt.id) : filterAllowedActions(ticket.actions);
+      const bound = business && ["action_code", "revision", "draft_id", "payload_sha256"].some((key) => ticket.metadata?.[key] !== void 0);
+      const businessOptions = bound ? resolveBusinessOptions(ticket) : [];
+      const actions = bound ? businessOptions.map((opt) => opt.id) : filterAllowedActions(ticket.actions, ticket);
       const busyDecision = submittingByTicket.get(ticket.id) || null;
       const actionsBar = makeEl(doc2, "div", "approval-card-actions");
       for (const action of actions) {
+        const external = isExternalTicket(ticket);
+        const option = externalOptionMeta(ticket, action);
+        const externalClass = { "primary": "is-primary", "danger": "is-danger", "danger-outline": "is-danger-outline", "secondary": "is-secondary" }[option.style] || (/confirm|approve/i.test(action) ? "is-primary" : /cancel|reject|deny/i.test(action) ? "is-danger-outline" : "is-secondary");
         const btn = makeEl(
           doc2,
           "button",
-          `approval-btn ${ACTION_STYLE_CLASS[action] || "is-secondary"}`,
-          busyDecision === action ? t("approvals.submitting", void 0, "提交中…") : business ? businessOptions.find((opt) => opt.id === action).label : t(`approvals.actions.${action}`, void 0, action)
+          `approval-btn ${external ? externalClass : ACTION_STYLE_CLASS[action] || "is-secondary"}`,
+          busyDecision === action ? t("approvals.submitting", void 0, "提交中…") : bound ? businessOptions.find((opt) => opt.id === action).label : external ? option.label : t(`approvals.actions.${action}`, void 0, action)
         );
         btn.type = "button";
         btn.dataset.decision = action;
         btn.disabled = Boolean(busyDecision);
-        if (action === "deny_with_message") {
+        if (!external && action === "deny_with_message") {
           btn.setAttribute("aria-expanded", String(denyFormOpenIds.has(ticket.id)));
           btn.addEventListener("click", () => {
             if (submittingByTicket.has(ticket.id)) return;
@@ -6033,7 +6084,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         actionsBar.append(btn);
       }
       card.append(actionsBar);
-      if (actions.includes("deny_with_message") && denyFormOpenIds.has(ticket.id)) {
+      if (!isExternalTicket(ticket) && actions.includes("deny_with_message") && denyFormOpenIds.has(ticket.id)) {
         const form = makeEl(doc2, "form", "approval-deny-form");
         form.dataset.ticketId = ticket.id;
         const label = makeEl(doc2, "label", "approval-deny-label", t("approvals.denyMessageLabel", void 0, "填写拒绝说明"));
@@ -6142,7 +6193,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         else expandedTerminalIds.delete(ticket.id);
       });
       const outcomeKey = outcomeKeyForTicket(ticket);
-      const outcomeText = t(`approvals.outcomes.${outcomeKey}`, void 0, outcomeKey);
+      const baseOutcomeText = t(`approvals.outcomes.${outcomeKey}`, void 0, outcomeKey);
+      const chosenLabel = ticket.state === "decided" && ticket.decision ? externalOptionMeta(ticket, ticket.decision).label : "";
+      const outcomeText = chosenLabel ? `${baseOutcomeText} · ${chosenLabel}` : baseOutcomeText;
       const viaText = ticket.decided_by ? viaLabel(ticket.decided_by, t) : "";
       const deliveryFailed = !isBusinessTicket(ticket) && typeof ticket.delivery === "string" && ticket.delivery.startsWith("failed");
       const summary = makeEl(doc2, "summary", "approval-terminal-summary");
@@ -6150,7 +6203,11 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       summary.append(makeEl(doc2, "span", "approval-terminal-title", ticket.title || ticket.tool || t("approvals.defaultTitle", void 0, "权限请求")));
       if (viaText) {
         const viaEl = makeEl(doc2, "span", "approval-via-pill", viaText);
-        if (ticket.decided_by?.device_id) viaEl.title = `${viaText} · ${ticket.decided_by.device_id}`;
+        const actor = [ticket.decided_by?.principal, ticket.decided_by?.device_id].filter(Boolean).join(" · ");
+        if (actor) {
+          viaEl.title = `${viaText} · ${actor}`;
+          viaEl.textContent = `${viaText} · ${actor}`;
+        }
         summary.append(viaEl);
       }
       if (deliveryFailed) {
@@ -6178,7 +6235,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       resMeta.append(buildMetaBadges(ticket, permissionsSnapshot));
       if (viaText) {
         const timeStr = formatDecisionTime(ticket.decided_by?.at || ticket.updated_at);
-        const deviceSuffix = ticket.decided_by?.device_id ? `（${ticket.decided_by.device_id}）` : "";
+        const actor = [ticket.decided_by?.principal, ticket.decided_by?.device_id].filter(Boolean).join(" · ");
+        const deviceSuffix = actor ? `（${actor}）` : "";
         const byText = t("approvals.decidedByPrefix", { via: `${viaText}${deviceSuffix}${timeStr ? ` · ${timeStr}` : ""}` }, `处理来源：${viaText}`);
         resMeta.append(makeEl(doc2, "div", "approval-resolution-line", byText));
       }
@@ -6204,12 +6262,14 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       group.dataset.terminalCount = String(tickets.length);
       let approved = 0;
       let denied = 0;
+      let decided = 0;
       let other = 0;
       let allCommands = true;
       let needsAttention = false;
       for (const ticket of tickets) {
         if (ticket.state === "approved") approved += 1;
         else if (ticket.state === "denied") denied += 1;
+        else if (ticket.state === "decided") decided += 1;
         else other += 1;
         if (ticket.kind !== "command" || isBusinessTicket(ticket)) allCommands = false;
         const deliveryFailed = !isBusinessTicket(ticket) && typeof ticket.delivery === "string" && ticket.delivery.startsWith("failed");
@@ -6224,7 +6284,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         else expandedTerminalGroupSessions.delete(groupKey);
       });
       const summary = makeEl(doc2, "summary", "process-summary approval-process-summary");
-      const dotClass = denied > 0 ? "is-denied" : approved > 0 ? "is-approved" : "is-other";
+      const dotClass = denied > 0 ? "is-denied" : approved + decided > 0 ? "is-approved" : "is-other";
       summary.append(makeEl(doc2, "span", `approval-process-dot ${dotClass}`));
       let summaryLabel = "";
       if (approved === tickets.length) {
@@ -6237,6 +6297,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       } else {
         const parts = [];
         if (approved > 0) parts.push(`${approved} 条放行`);
+        if (decided > 0) parts.push(`${decided} 条已处理`);
         if (denied > 0) parts.push(`${denied} 条拒绝`);
         if (other > 0) parts.push(`${other} 条已结束`);
         summaryLabel = t(
@@ -7043,7 +7104,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     async function ensureTicketDetails(sessionId, tickets) {
       const generation = scopeGeneration;
       const pendingMissing = tickets.filter(
-        (ticket) => ticket?.state === "pending" && !hasTicketDetail(ticket) && !detailRequested.has(ticket.id)
+        (ticket) => ticket?.state === "pending" && !isExternalTicket(ticket) && !hasTicketDetail(ticket) && !detailRequested.has(ticket.id)
       );
       if (!pendingMissing.length) return;
       for (const ticket of pendingMissing) {
@@ -7255,14 +7316,14 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         const res = await decideApproval(net2, ticketId, {
           decision,
           ...typeof message === "string" ? { message } : {},
-          ...isBusinessTicket(original) ? {
+          ...isBusinessTicket(original) && ["draft_id", "action_code", "revision", "payload_sha256"].some((key2) => original.metadata?.[key2] !== void 0) ? {
             sessionId: original.session_id,
             metadata: Object.fromEntries(["draft_id", "action_code", "revision", "payload_sha256"].map((key2) => [key2, original.metadata?.[key2]]))
           } : {}
         });
         result = res;
         if (res.ok) {
-          const ticket = res.data?.ticket || original && { ...original, state: decision === "reject" || decision.startsWith("deny") ? "denied" : "approved", decision, message, actions: [] };
+          const ticket = res.data?.ticket || original && { ...original, state: isBusinessTicket(original) && !["draft_id", "action_code", "revision", "payload_sha256"].some((key2) => original.metadata?.[key2] !== void 0) ? "decided" : decision === "reject" || decision.startsWith("deny") ? "denied" : "approved", decision, message, actions: [] };
           settle(ticket);
           if (scope !== deviceScope() || activeScope !== scope) return result;
           cards.clearDraft(ticketId);
@@ -11859,7 +11920,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         mcp: "MCP 工具",
         plan: "计划确认",
         question: "提问",
-        other: "其他操作"
+        other: "其他操作",
+        external: "外部确认"
       },
       fileChanges: {
         add: "新增",
@@ -11879,6 +11941,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       outcomes: {
         business_approved: "已授权执行",
         business_rejected: "暂不执行",
+        decided: "已处理",
         approved_once: "已批准",
         approved_session: "已本会话放行",
         denied: "已拒绝",
@@ -12010,9 +12073,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       businessRevision: "Revision",
       businessDraftId: "Draft ID",
       businessPayloadSha256: "Payload fingerprint",
-      kinds: { business_action: "Business authorization" },
+      kinds: { business_action: "Business authorization", external: "External confirmation" },
       actions: { approve: "Confirm execution", reject: "Do not execute yet" },
-      outcomes: { business_approved: "Execution authorized", business_rejected: "Not authorized" }
+      outcomes: { business_approved: "Execution authorized", business_rejected: "Not authorized", decided: "Decided" }
     },
     common: {
       copied: "Copied",
@@ -25001,7 +25064,7 @@ function createConversationScroller(view, content){
   }
   function firstVisible(children,viewTop,viewBottom=Infinity){
     for(const node of children||[]){
-      if(node.hidden)continue;
+      if(node.hidden||node.dataset?.scrollAnchor==='ignore')continue;
       const rect=node.getBoundingClientRect();
       if(rectHeight(rect)>0&&rect.bottom>viewTop&&rect.top<viewBottom)return {node,rect};
     }
@@ -25018,14 +25081,27 @@ function createConversationScroller(view, content){
   }
   function capture(){
     const rawTop=view.scrollTop,viewTop=view.getBoundingClientRect().top;
-    const first=firstVisible(content.children,viewTop);
+    const viewBottom=viewTop+view.clientHeight;
+    const first=firstVisible(content.children,viewTop,viewBottom);
     const top=clampTop(rawTop);
     if(!first)return {top};
     const {node,rect}=first,deep=findDeepAnchor(first,viewTop);
     const offset=deep.rect.top-viewTop,nodeOffset=rect.top-viewTop;
+    const fallbacks=[];
+    let passedFirst=false;
+    for(const candidate of content.children||[]){
+      if(candidate===node){passedFirst=true;continue}
+      if(!passedFirst||candidate.hidden||candidate.dataset?.scrollAnchor==='ignore')continue;
+      const candidateRect=candidate.getBoundingClientRect();
+      if(rectHeight(candidateRect)<=0||candidateRect.bottom<=viewTop||candidateRect.top>=viewBottom)continue;
+      const nodeOffset=candidateRect.top-viewTop;
+      fallbacks.push({node:candidate,nodeOffset,nodeDocTop:rawTop+nodeOffset,
+        key:candidate.dataset?.scrollKey??null,viewportKey:candidate.dataset?.viewportKey??null});
+      if(fallbacks.length===3)break;
+    }
     // Raw scrollTop cancels the rect's movement even during iOS rubber-banding.
     return {node,el:deep.node,offset,docTop:rawTop+offset,nodeOffset,nodeDocTop:rawTop+nodeOffset,top,
-      key:node.dataset?.scrollKey??null,viewportKey:node.dataset?.viewportKey??null};
+      key:node.dataset?.scrollKey??null,viewportKey:node.dataset?.viewportKey??null,fallbacks};
   }
   function resolveAnchor(saved){
     const el=saved.el;
@@ -25042,6 +25118,15 @@ function createConversationScroller(view, content){
     const fallback=node||(saved.key!=null&&Array.prototype.find.call(content.children,node=>node.dataset?.scrollKey===saved.key));
     const rect=fallback&&!fallback.hidden&&fallback.getBoundingClientRect();
     if(rect&&rectHeight(rect)>0)return {rect,offset:saved.nodeOffset,docTop:saved.nodeDocTop};
+    // Pagination may merge away the first process block. Preserve another
+    // original content node rather than anchoring to the fixed history control.
+    for(const fb of saved.fallbacks||[]){
+      const node=fb.node;
+      if(node.hidden||node.dataset?.scrollAnchor==='ignore'||node.isConnected===false||
+        !Array.prototype.includes.call(content.children,node))continue;
+      const rect=node.getBoundingClientRect();
+      if(rectHeight(rect)>0)return {rect,offset:fb.nodeOffset,docTop:fb.nodeDocTop};
+    }
   }
   function write(top){
     const target=clampTop(top);
@@ -25306,7 +25391,20 @@ function createConversationScroller(view, content){
       if(touching||!following||preservingViewport)compensateAnchor(anchor);
       renderAnchor=capture();
     },
-    afterRender({preserveViewport=false,hasNewMessages=false}={}){
+    isFollowing(){return following},
+    afterRender({preserveViewport=false,hasNewMessages=false,keepAnchor=false}={}){
+      if(keepAnchor){
+        clearJumpState();
+        cancelAnimationFrame(frame);
+        frame=0;
+        following=false;
+        preservingViewport=false;
+        compensateAnchor(renderAnchor||anchor,{includeUserScroll:touching||!renderAnchor,fallbackToTop:!!renderAnchor&&!touching});
+        anchor=capture();
+        renderAnchor=null;
+        syncJumpButton();
+        return
+      }
       preservingViewport=preserveViewport&&!jumpingToBottom;
       if(hasNewMessages&&!following&&!preservingViewport&&!jumpingToBottom)hasNewWhileAway=true;
       if(!jumpingToBottom&&(touching||!following||preservingViewport)){
@@ -25317,7 +25415,7 @@ function createConversationScroller(view, content){
       if(following&&!preservingViewport&&!jumpingToBottom)schedule();
       syncJumpButton();
     },
-    latest(){clearJumpState();preservingViewport=false;following=true;hasNewWhileAway=false;anchor=null;apply();schedule()},
+    latest(){clearJumpState();preservingViewport=false;following=true;hasNewWhileAway=false;anchor=null;renderAnchor=null;apply();schedule()},
     detach(){preservingViewport=false;stopFollowing()},
     keepBottomIfNear(){
       if(!following||preservingViewport)return;
@@ -25354,6 +25452,10 @@ let modelCatalog=[],chosenModel='',chosenEffort='',settingsSignature='';
 let questionGroups=[],questionSignature="",questionConnected=false;
 const questionDrafts=new Map(),questionSends=new Map();
 const numberFormat=new Intl.NumberFormat('zh-CN');
+
+// Absolute transcript window; older history is loaded on demand.
+let serverWindowStart=0,serverTotalMessages=0,hasOlderMessages=false,loadingOlderMessages=false,olderMessagesError='';
+function conversationTotalCount(){return (typeof serverWindowStart==='number'?serverWindowStart:0)+(Array.isArray(serverMessages)?serverMessages.length:0)}
 // Unsent follow-up text, kept per session.
 
 // Each session keeps its own unsent follow-up text; switching sessions never carries it over.
@@ -25616,6 +25718,8 @@ function mergeMessageCacheMeta(previous={},next={}){
   }
 }
 
+const IDB_MAX_CACHED_MESSAGES=80;
+
 // Conversations already opened render at once; later reads fetch only what changed.
 function createMessageCache(store,limit){
   const memory=new Map();
@@ -25678,7 +25782,8 @@ function createMessageCache(store,limit){
       if(reads.get(key)!==read||!Array.isArray(entry?.messages))return memory.get(key)||null;
       const openedAt=recentOpens.get(key)||0;
       const meta=mergeMessageCacheMeta(entry,{openedAt,accessedAt:openedAt});
-      const loaded=updateSource(key,{...entry,...mergeMessageCacheMeta(meta,read.touch)},read.source);
+      const windowStart=Number.isInteger(entry.windowStart)?entry.windowStart:0;
+      const loaded=updateSource(key,{...entry,windowStart,total:entry.total??windowStart+entry.messages.length,...mergeMessageCacheMeta(meta,read.touch)},read.source);
       remember(key,loaded,read.prefetchScope);
       return loaded
     },()=>memory.get(key)||null).finally(()=>{
@@ -25689,16 +25794,18 @@ function createMessageCache(store,limit){
     reads.set(key,read);
     return read
   }
-  function saveByKey(key,messages,revision,stamp,{source,prefetchScope}={}){
+  function saveByKey(key,messages,revision,stamp,{source,prefetchScope,windowStart=0,total=windowStart+messages.length}={}){
     const savedAt=Date.now(),previous=memory.get(key);
     const openedAt=source==='user'?savedAt:(recentOpens.get(key)||previous?.openedAt||0);
     const accessedAt=source==='user'||source==='active'?savedAt:openedAt;
     const meta=mergeMessageCacheMeta(previous,{source,openedAt,accessedAt});
     if(source==='user')recordRecentOpen(key,meta.openedAt);
-    const entry={messages,revision,stamp,savedAt,...meta};
+    const entry={messages,revision,stamp,savedAt,windowStart,total,...meta};
     if(!remember(key,entry,prefetchScope))return;
     reads.delete(key);
-    try{store?.put(key,entry,limit)?.catch?.(()=>{})}catch(e){}
+    const trimmed=Math.max(0,messages.length-IDB_MAX_CACHED_MESSAGES);
+    const persisted={...entry,messages:trimmed?messages.slice(trimmed):messages,windowStart:windowStart+trimmed};
+    try{store?.put(key,persisted,limit)?.catch?.(()=>{})}catch(e){}
   }
   return{
     peek(id){return memory.get(scopedKey(id))||null},
@@ -25815,16 +25922,40 @@ function prefixSigV2(list){
   return 'v2:'+list.length+':'+total+':'+hex(forward)+':'+hex(reverse)
 }
 
-function mergeMessages(old,data){
+function mergeMessages(old,data,windowStart=0){
+  if(data.window_reset===true)return data.messages||[];
   if(!Number.isInteger(data.start))return data.messages||[];
-  if(data.start<0||data.start>old.length)return null;
-  if(data.unchanged===true&&data.prefix_sig_v2===undefined&&data.start===old.length)return old;
-  const prefix=old.slice(0,data.start);
-  if(data.prefix_sig_v2!==undefined){
+  if(data.start<0)return null;
+  // Pre-window servers can still send a complete transcript.
+  if(windowStart>0&&data.start===0&&data.window_start===undefined)return data.messages||[];
+  if(!old.length&&data.start>0&&!data.unchanged&&(arguments.length>=3||data.window_start!==undefined))return data.messages||[];
+  if(data.window_start!==undefined&&data.window_start!==windowStart)return null;
+  const localStart=data.start-windowStart;
+  if(localStart<0||localStart>old.length)return null;
+  if(arguments.length===2&&data.unchanged===true&&data.prefix_sig_v2===undefined&&data.start===old.length)return old;
+  const prefix=old.slice(0,localStart);
+  if(data.window_sig!==undefined){
+    if(prefixSigV2(prefix)!==data.window_sig)return null;
+  }else if(data.prefix_sig_v2!==undefined){
     if(prefixSigV2(prefix)!==data.prefix_sig_v2)return null;
   }else if(data.prefix_sig!==undefined&&prefixSig(prefix)!==data.prefix_sig)return null;
-  if(data.unchanged===true)return data.start===old.length?old:null;
+  if(data.unchanged===true)return localStart===old.length?old:null;
   return prefix.concat(data.messages||[])
+}
+
+function mergeOlderMessagePage(currentMessages,currentWindowStart,pageData){
+  if(!Array.isArray(pageData.messages))return null;
+  if(pageData.page!==true){
+    if(pageData.window_reset===true||pageData.start>0||pageData.unchanged)return null;
+    const anchor=pageData.messages.slice(currentWindowStart,currentWindowStart+Math.min(3,currentMessages.length));
+    if(prefixSigV2(anchor)!==prefixSigV2(currentMessages.slice(0,3)))return null;
+    return {messages:pageData.messages,windowStart:0,total:pageData.total??pageData.messages.length,hasMore:false}
+  }
+  if(pageData.end!==currentWindowStart||!Number.isInteger(pageData.start)||pageData.start<0
+    ||pageData.start>=pageData.end||pageData.messages.length!==pageData.end-pageData.start)return null;
+  if(pageData.next_anchor_sig!==prefixSigV2(currentMessages.slice(0,Math.min(3,currentMessages.length))))return null;
+  return {messages:pageData.messages.concat(currentMessages),windowStart:pageData.start,
+    total:pageData.total??currentWindowStart+currentMessages.length,hasMore:pageData.has_more??pageData.start>0}
 }
 
 function idbConversationStore(){
@@ -27406,6 +27537,14 @@ function cloneTeamData(obj) {
   return JSON.parse(JSON.stringify(obj));
 }
 
+function replaceTeamConfigInPlace(target, source) {
+  if (!target || typeof target !== 'object') return target;
+  const cloned = cloneTeamData(source);
+  for (const key of Object.keys(target)) delete target[key];
+  Object.assign(target, cloned);
+  return target;
+}
+
 function activeTeamCatalogComputerId() {
   return (typeof currentActiveComputerId === 'function' ? currentActiveComputerId() : '') || 'local';
 }
@@ -27466,8 +27605,9 @@ function syncLastTeamPresetPreference(uiPrefs, compId = activeTeamCatalogCompute
 const sessionTeamDetailCache = new Map();
 const SESSION_TEAM_DETAIL_LIMIT = 32;
 const SESSION_TEAM_DETAIL_FIELDS = [
-  'acceptance_items', 'goal_ledger', 'final_gate', 'research_route', 'max_hops', 'max_revisions',
-  'max_role_cycles', 'stage_budget_minutes', 'stage_budget_uncached_tokens', 'auto_resume_on_restart',
+  'acceptance_items', 'goal_ledger', 'final_gate', 'research_route', 'channel_policy',
+  'max_hops', 'max_revisions', 'max_role_cycles', 'stage_budget_minutes',
+  'stage_budget_uncached_tokens', 'auto_resume_on_restart',
 ];
 const SESSION_TEAM_ROLE_FIELDS = ['id', 'mention', 'name', 'color', 'host', 'model', 'level', 'enabled', 'optional'];
 const SESSION_TEAM_GATE_FIELDS = ['status', 'round', 'max_rejections', 'accepted_at', 'stagnation_stop_loss'];
@@ -27537,6 +27677,7 @@ function mergeSessionTeamDetail(task, detail) {
     const merged = {...team};
     for (const field of SESSION_TEAM_DETAIL_FIELDS) {
       if (Object.hasOwn(full, field)) merged[field] = full[field];
+      else if (field === 'channel_policy') delete merged[field];
     }
     merged.roles = roles.map(role => {
       const saved = fullRoles.get(role.id);
@@ -27923,8 +28064,7 @@ function buildCompactTeamEditor(teamCfg, onUpdate, {showGate = false, collapsibl
       btn.textContent = p.name;
       btn.title = p.description || p.name;
       btn.addEventListener('click', () => {
-        const cloned = cloneTeamData(p);
-        Object.assign(teamCfg, cloned);
+        replaceTeamConfigInPlace(teamCfg, p);
         onSelectPreset?.(p.id, p);
         onUpdate();
       });
@@ -28368,6 +28508,7 @@ async function openSessionTeamModal(sessionId) {
       auto_resume_on_restart: task.team.auto_resume_on_restart !== false,
       final_gate: task.team.final_gate || (typeof Tatai !== 'undefined' ? Tatai.teamGate?.defaults() : undefined),
       research_route: task.team.research_route || (typeof Tatai !== 'undefined' ? Tatai.teamResearchRoute?.defaults() : undefined),
+      ...(task.team.channel_policy ? {channel_policy: task.team.channel_policy} : {}),
       roles: task.team.roles || [],
     })
     : cloneTeamData(task.team_resume_config || teamCatalog.presets[0] || defaultFallbackTeamConfig());
@@ -33511,6 +33652,20 @@ function taskSearchSnippet(searchHit,searchQuery){
   return box
 }
 
+function taskDispatchBadge(task){
+  if(!task?.dispatch_source||task.is_repo_integrator||(typeof isShareGuest==='function'&&isShareGuest()))return null;
+  const ds=task.dispatch_source;
+  const role=ds.source_role_mention?'@'+ds.source_role_mention:'';
+  const meta=[role,ds.source_team_name].filter(Boolean).join(' · ');
+  switch(ds.kind){
+    case 'team':return {label:role?'编队 '+role+' 派发':'编队派发',tone:'dispatch-team',
+      title:'派发自：'+(ds.source_title||ds.source_session_id||'原会话')+(meta?'（'+meta+'）':'')};
+    case 'session':return {label:'会话派发',tone:'dispatch-session',title:'派发自：'+(ds.source_title||ds.source_session_id||'原会话')};
+    case 'schedule':return {label:'定时派发',tone:'dispatch-schedule',title:'由定时任务「'+(ds.schedule_name||ds.schedule_job_id||'定时任务')+'」派发'};
+    default:return {label:'接口派发',tone:'dispatch-api',title:'由本地接口派发'+(ds.caller?'（'+ds.caller+'）':'')}
+  }
+}
+
 function taskWatchBadge(task){
   const watches=task.async_watches||[];
   const active=watches.filter(watch=>watch.status==='active');
@@ -33648,13 +33803,13 @@ function taskRow(task,searchHit,searchQuery){
     }
   }
   a.append(top,bottom);
-  const badges=[taskWatchBadge(task),taskDeployCallbackBadge(task)].filter(Boolean);
+  const badges=[taskDispatchBadge(task),taskWatchBadge(task),taskDeployCallbackBadge(task)].filter(Boolean);
   if(badges.length){
     const meta=document.createElement('div');
     meta.className='task-watch-meta';
     for(const {label,tone,title} of badges){
       const badge=document.createElement('span');
-      badge.className='async-watch-tag';
+      badge.className='async-watch-tag'+(tone.startsWith('dispatch-')?' task-dispatch-tag':'');
       badge.dataset.tone=tone;
       badge.textContent=label;
       if(title)badge.title=title;
@@ -35628,6 +35783,52 @@ function renderDetailArchiveBinding(binding){
   el.hidden=false
 }
 
+function renderDetailDispatchSource(task){
+  const el=$('detail-dispatch-source');
+  if(!el)return;
+  const ds=task?.dispatch_source;
+  if(!ds||(typeof isShareGuest==='function'&&isShareGuest())){
+    el.hidden=true;el.textContent='';delete el.dataset.sig;return
+  }
+  const sourceId=typeof ds.source_session_id==='string'?ds.source_session_id:'';
+  const hasSource=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sourceId)
+    &&['team','session','schedule'].includes(ds.kind);
+  const canJump=hasSource&&(ds.source_exists!==false||(typeof tasks!=='undefined'&&Array.isArray(tasks)&&tasks.some(x=>x.session_id===sourceId)));
+  const role=ds.source_role_mention?'@'+ds.source_role_mention:'';
+  const meta=[role,ds.source_team_name].filter(Boolean).join(' · ');
+  const schedule=ds.schedule_name||ds.schedule_job_id||'定时任务';
+  let prefix='',name='',suffix='',title='';
+  if(hasSource){
+    prefix='派发自 ·';name=ds.source_title||sourceId.slice(0,8);
+    suffix=meta?'（'+meta+'）':'';
+    if(ds.kind==='schedule')suffix+='（定时派发 · '+schedule+'）';
+    title='派发自：'+name+suffix+(canJump?'（点击跳回原会话）':'')
+  }else if(ds.kind==='schedule'){
+    prefix='定时派发 ·';name=schedule;title='由定时任务「'+schedule+'」派发'
+  }else if(ds.kind==='team'||ds.kind==='session'){
+    prefix='派发自 ·';name=ds.source_title||'原会话';suffix=meta?'（'+meta+'）':'';title='派发自：'+name+suffix
+  }else{
+    prefix='本地接口派发';name=ds.caller?' · '+ds.caller:'';title=prefix+name;
+    if(ds.channel_resolution==='default_team_fallback')title+='（未指定来源或编队，已按本机默认编队启动）'
+  }
+  const sig=JSON.stringify([sourceId,canJump,prefix,name,suffix,title]);
+  if(el.dataset.sig===sig){el.hidden=false;return}
+  const chip=document.createElement(canJump?'button':'span');
+  chip.className=canJump?'detail-dispatch-source-link':'detail-dispatch-source-chip';chip.title=title;
+  if(canJump){
+    chip.type='button';chip.onclick=()=>{
+      if(typeof isShareGuest==='function'&&isShareGuest())return;
+      if(typeof closeDetailMore==='function')closeDetailMore();
+      navigateToTask(sourceId,true)
+    }
+  }
+  for(const [className,text] of [['detail-dispatch-source-label',prefix],['detail-dispatch-source-name',name],['detail-dispatch-source-meta',suffix]]){
+    if(!text)continue;
+    const part=document.createElement('span');part.className=className;part.textContent=text;chip.appendChild(part)
+  }
+  el.textContent='';el.appendChild(chip);el.dataset.sig=sig;el.hidden=false
+}
+
 function renderDetailTopicBar(task){
   const bar=typeof $==='function'?$('detail-topic-bar'):null;
   if(!bar)return;
@@ -35789,6 +35990,7 @@ function syncTitleEditorUI(task){
 function startTitleEdit(){
   if((typeof draft!=='undefined'&&draft)||!selected)return;
   const task=tasks.find(x=>x.session_id===selected);
+  renderDetailDispatchSource(selected?task:null);
   if(!task||sessionMutationBusy(pendingTitleOverrides,task.session_id))return;
   if(typeof closeDetailMore==='function')closeDetailMore();
   if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(true);
@@ -35856,6 +36058,7 @@ function supportsAutoDeployToggle(task){
 
 function showTask(){
   const task=tasks.find(x=>x.session_id===selected);
+  renderDetailDispatchSource(selected?task:null);
   const guest=typeof isShareGuest==='function'&&isShareGuest();
   const markReadBtn=$('mark-read-task');
   if(markReadBtn){
@@ -36212,7 +36415,7 @@ function retryFailedTurn(triggerBtn=$('retry-turn-btn')){
     retryOf:info.retryOf||'',
     state:'pending',
     error:'',
-    baselineCount:typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages.length:0,
+    baselineCount:typeof conversationTotalCount==='function'?conversationTotalCount():(typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages.length:0),
     createdAt:Date.now()/1000,
   };
   item.baselineMatches=typeof landedCount==='function'?landedCount(item):0;
@@ -36358,7 +36561,7 @@ function nudgeMissingQuestionCard(){
     effort:typeof chosenEffort!=='undefined'?chosenEffort:'',
     state:'pending',
     error:'',
-    baselineCount:typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages.length:0,
+    baselineCount:typeof conversationTotalCount==='function'?conversationTotalCount():(typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)?serverMessages.length:0),
     createdAt:Date.now()/1000,
   };
   item.baselineMatches=typeof landedCount==='function'?landedCount(item):0;
@@ -39990,7 +40193,7 @@ function nextStepNode(step){
 function sendChoice(text){
   const id=selected;
   if(!id||busy||(typeof isFollowupSubmitting==='function'&&isFollowupSubmitting(id)))return;
-  const item={sessionId:id,requestId:newRequestId(),text,photos:[],imageIds:[],quote:null,model:'',effort:'',state:'pending',error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
+  const item={sessionId:id,requestId:newRequestId(),text,photos:[],imageIds:[],quote:null,model:'',effort:'',state:'pending',error:'',baselineCount:(typeof conversationTotalCount==='function'?conversationTotalCount():serverMessages.length),createdAt:Date.now()/1000};
   item.baselineMatches=landedCount(item);
   optimisticItems(id).push(item);
   conversationScroller.latest();
@@ -40243,6 +40446,10 @@ function applyCachedConversation(id,entry){
   cancelConversationLoading();
   if(typeof messageCache!=='undefined')messageCache?.touch?.(id,{opened:true});
   serverMessages=entry.messages;
+  const windowStart=Number.isInteger(entry.windowStart)&&entry.windowStart>0?entry.windowStart:0;
+  if(typeof serverWindowStart!=='undefined')serverWindowStart=windowStart;
+  if(typeof serverTotalMessages!=='undefined')serverTotalMessages=Number.isInteger(entry.total)?entry.total:windowStart+entry.messages.length;
+  if(typeof hasOlderMessages!=='undefined')hasOlderMessages=windowStart>0;
   shownRevision=entry.revision;
   shownStamp=entry.stamp||null;
   if(typeof pruneOptimisticForSelected==='function')pruneOptimisticForSelected(id);
@@ -40787,8 +40994,9 @@ function syncWorktreeConflictConversation(task){
   if((status.running||previous.conflict.length)&&JSON.stringify(status)!==previous.conflictStatus)renderConversation();
 }
 
-function renderConversation(){
+function renderConversation(opts = {}){
   if(!selected)return;
+  const windowStart = typeof serverWindowStart === 'number' && serverWindowStart > 0 ? serverWindowStart : 0;
   const currentTask=tasks.find(x=>x.session_id===selected);
   const conflictStatus=worktreeConflictStatus(currentTask);
   const conflictRunning=conflictStatus.running;
@@ -40831,7 +41039,7 @@ function renderConversation(){
       const processEntryOnly=!!(deployProcess||conflictProcess)&&!isTeamCard&&!boundary&&!questionPrompt&&
         item.role==='assistant'&&item.phase!=='final_answer'&&!item.images?.length&&
         item.worktree_conflict_trigger!==true&&!item.team_meta?.changed_files?.length&&!item.next_step?.active;
-      groups.push({key:'server-'+index,start:index,conflictProcess,conflictInteraction,deployProcess,processEntryOnly,
+      groups.push({key:'server-'+(windowStart+index),start:windowStart+index,conflictProcess,conflictInteraction,deployProcess,processEntryOnly,
         batchSeq:batchProcess&&item.batch_seq,batchKind:item.batch_kind,items:[item]});
       continue
     }
@@ -40843,7 +41051,7 @@ function renderConversation(){
       last.orchestration=last.orchestration||orchestration;
     }else{
       const processLike=process||(!questionPrompt&&!boundary&&item.role!=='user'&&teamProcessKinds.has(kind));
-      groups.push({key:'server-'+index,start:index,process,processLike,orchestration,replySource,teamRoleKey,questionPrompt,hiddenRestartCheckpoint,items:[item]});
+      groups.push({key:'server-'+(windowStart+index),start:windowStart+index,process,processLike,orchestration,replySource,teamRoleKey,questionPrompt,hiddenRestartCheckpoint,items:[item]});
     }
   }
   const lastServerGroup=groups.findLast(group=>!group.hiddenRestartCheckpoint&&group.items[0]?.kind!=='compaction');
@@ -41080,6 +41288,24 @@ function renderConversation(){
       node.dataset.viewportKey='business:'+businessNodeIndex++;
     }
   }
+  if((typeof hasOlderMessages!=='undefined'&&hasOlderMessages)||windowStart>0){
+    keep.add('older-messages-bar');
+    let cached=messageNodes.get('older-messages-bar');
+    if(!cached){
+      const node=document.createElement('div');
+      node.className='older-messages-bar';
+      node.dataset.scrollKey='older-messages-bar';
+      const button=document.createElement('button');
+      button.type='button';
+      button.addEventListener('click',()=>requestOlderConversationMessages());
+      node.append(button);
+      cached={node,button};
+      messageNodes.set('older-messages-bar',cached);
+    }
+    cached.node.dataset.scrollAnchor='ignore';
+    syncOlderConversationButton(cached,windowStart);
+    nodes.unshift(cached.node);
+  }
   syncConversationChildren(messages,nodes);
   for(const key of messageNodes.keys())if(!keep.has(key))messageNodes.delete(key);
   const previous=lastConversationRender;
@@ -41116,9 +41342,48 @@ function renderConversation(){
   lastConversationRender={id:selected,generation,provider,finalOnly,business,conflict,conflictView,
     conflictStatus:conflictStatusSignature,preserveViewport,visibleServerSigs,tailContentSig,optimisticMeta};
   if(selected&&typeof renderComposer==='function')renderComposer(currentTask);
-  conversationScroller.afterRender({preserveViewport,hasNewMessages});
-  scrollToPendingWorktreeBatch();
+  if(opts.windowReset===true)conversationScroller.latest();
+  else if(opts.prependOlder===true)conversationScroller.afterRender({preserveViewport:false,keepAnchor:true,hasNewMessages:false});
+  else conversationScroller.afterRender({preserveViewport,hasNewMessages});
+  if(opts.windowReset!==true&&opts.prependOlder!==true)scrollToPendingWorktreeBatch();
   if(typeof applyChatSearch==='function')applyChatSearch({preserveIndex:true,scroll:false});
+}
+
+// Loading/retry changes need only a button update, not a transcript signature scan.
+function syncOlderConversationButton(cached,windowStart=typeof serverWindowStart==='number'?serverWindowStart:0){
+  if(!cached?.button)return false;
+  const loading=typeof loadingOlderMessages!=='undefined'&&loadingOlderMessages;
+  const error=typeof olderMessagesError!=='undefined'&&olderMessagesError;
+  const label=loading?'正在加载更早消息…':error?'加载失败，点击重试':('查看更早消息（还有 '+windowStart+' 条）');
+  if(cached.button.textContent!==label)cached.button.textContent=label;
+  if(cached.button.disabled!==!!loading)cached.button.disabled=!!loading;
+  const title=error?String(error):'';
+  if(cached.button.title!==title)cached.button.title=title;
+  return true;
+}
+
+function requestOlderConversationMessages(){
+  if(typeof loadOlderMessages!=='function')return;
+  const id=selected,generation=typeof selectionGeneration!=='undefined'?selectionGeneration:null;
+  const job=loadOlderMessages();
+  if(!syncOlderConversationButton(messageNodes.get('older-messages-bar')))renderConversation();
+  return Promise.resolve(job).finally(()=>{
+    if(selected===id&&(typeof selectionGeneration==='undefined'||selectionGeneration===generation))
+      syncOlderConversationButton(messageNodes.get('older-messages-bar'));
+  });
+}
+
+// Only a deliberate reader on a scrollable page can request older history.
+if(typeof conversation!=='undefined'&&typeof conversation.addEventListener==='function'){
+  conversation.addEventListener('scroll',()=>{
+    const conv=conversation;
+    if(typeof hasOlderMessages==='undefined'||!hasOlderMessages||
+      (typeof loadingOlderMessages!=='undefined'&&loadingOlderMessages)||
+      (typeof olderMessagesError!=='undefined'&&olderMessagesError)||
+      typeof conversationScroller==='undefined'||typeof conversationScroller.isFollowing!=='function'||
+      conversationScroller.isFollowing()||conv.scrollHeight<=conv.clientHeight+24||conv.scrollTop>120)return;
+    requestOlderConversationMessages();
+  },{passive:true});
 }
 
 const markedReadStamps=new Map();
@@ -41377,7 +41642,7 @@ function pruneOptimisticForSelected(id){
     if(item.state==='failed'&&!systemTrigger)continue;
     const exact=serverMessages.some(message=>(message.role==='user'||message.kind==='system_trigger')&&message.request_id&&message.request_id===item.requestId);
     const appears=exact||!systemTrigger&&(item.baselineMatches!==undefined?landedCount(item)>item.baselineMatches:
-      serverMessages.slice(item.baselineCount).some(message=>message.role==='user'&&typeof message.text==='string'&&(item.text?(message.text===item.text||message.text.includes(item.text)):((item.photos?.length||item.images?.length||item.imageIds?.length)&&message.images?.length))));
+      serverMessages.slice(Math.max(0,item.baselineCount-(typeof serverWindowStart==='number'?serverWindowStart:0))).some(message=>message.role==='user'&&typeof message.text==='string'&&(item.text?(message.text===item.text||message.text.includes(item.text)):((item.photos?.length||item.images?.length||item.imageIds?.length)&&message.images?.length))));
     if(appears){
       if(typeof seedMatchedServerMessageImages==='function')seedMatchedServerMessageImages(item,serverMessages);
       for(const photo of item.photos||[])URL.revokeObjectURL(photo.url);
@@ -41401,6 +41666,7 @@ function taskNeedsLiveMessageSync(task){
 }
 
 function selectedMessagesAreFresh(task){
+  if(typeof tasksHydratedFromCache==='boolean'&&tasksHydratedFromCache)return false;
   return !fullReload&&!syncFailed&&shownRevision>=0&&!!task?.content_stamp
     &&shownStamp===task.content_stamp&&!taskNeedsLiveMessageSync(task)
 }
@@ -41413,15 +41679,65 @@ function finishCachedMessageSync(){
   showSync()
 }
 
-function conversationMessagesPath(id,have,revision,stamp){
-  let path='/api/sessions/'+id+'/messages';
-  if(have>0){
-    path+='?since='+have;
-    if(revision>=0)path+='&rev='+encodeURIComponent(String(revision));
-    if(stamp)path+='&stamp='+encodeURIComponent(String(stamp));
-    path+='&pv=2';
+const CONVERSATION_TAIL_SIZE=40,CONVERSATION_MAX_DELTA=80,CONVERSATION_OLDER_PAGE_SIZE=40;
+const conversationLegacyScopes=new Set(),conversationNoTailScopes=new Set();
+
+function conversationProtocolScope(){return typeof activeConversationCacheScope==='function'?activeConversationCacheScope():''}
+
+function conversationMessagesPath(id,have,revision,stamp,opts={}){
+  const scope=opts.scope??conversationProtocolScope(),legacy=conversationLegacyScopes.has(scope);
+  const base='/api/sessions/'+id+'/messages';
+  const ws=opts.windowStart??0;
+  const noTail=opts.noTail||conversationNoTailScopes.has(scope)||(legacy&&typeof isShareGuest==='function'&&isShareGuest());
+  if(opts.before!==undefined&&!legacy)return base+'?before='+opts.before+'&limit='+CONVERSATION_OLDER_PAGE_SIZE+'&pv=3';
+  if(opts.before!==undefined)return base;
+  if(!(have>0)||opts.tailOnly)return noTail?base:base+'?tail='+CONVERSATION_TAIL_SIZE+'&pv='+(legacy?2:3);
+  let path=base+'?since='+(ws+have);
+  if(!legacy){
+    path+='&ws='+ws+'&max_delta='+CONVERSATION_MAX_DELTA;
+    if(!opts.incrementalOnly)path+='&tail_fallback='+CONVERSATION_TAIL_SIZE;
   }
-  return path
+  // Old protocol signatures describe the entire prefix, unavailable for a window.
+  if(legacy&&ws>0)return noTail?base:base+'?tail='+CONVERSATION_TAIL_SIZE+'&pv=2';
+  if(revision>=0)path+='&rev='+encodeURIComponent(String(revision));
+  if(stamp)path+='&stamp='+encodeURIComponent(String(stamp));
+  return path+'&pv='+(legacy?2:3)
+}
+
+async function fetchConversationMessages(id,have,revision,stamp,opts={},fetcher=fetchBoardJson){
+  const scope=opts.scope??conversationProtocolScope(),options={...opts,scope};
+  const read=async()=>{
+    const path=conversationMessagesPath(id,have,revision,stamp,options);
+    const data=await fetcher(path);
+    if(data?.backgroundHttpStatus===400)throw Object.assign(Error('HTTP 400'),{status:400});
+    // pv=2 tail replies have no explicit reset marker, but replace the local window.
+    return data&&path.includes('?tail=')?{...data,window_reset:true}:data
+  };
+  for(let attempt=0;attempt<3;attempt++){
+    try{return await read()}
+    catch(e){
+      if(!(e?.status===400||/HTTP\s*400\b/.test(String(e?.message))))throw e;
+      if(!conversationLegacyScopes.has(scope)){
+        conversationLegacyScopes.add(scope);
+      }else if(conversationMessagesPath(id,have,revision,stamp,options).includes('?tail=')){
+        conversationNoTailScopes.add(scope);
+      }else throw e;
+    }
+  }
+  throw Object.assign(Error('HTTP 400'),{status:400});
+}
+
+function messageResponseWindowStart(data,previousStart,previousLength){
+  if(data.window_reset===true||!Number.isInteger(data.start))return data.window_start??data.start??0;
+  if(data.window_start!==undefined)return data.window_start;
+  if(data.start===0)return 0;
+  return previousLength?previousStart:data.start
+}
+
+function updateConversationWindow(start,total,hasMore){
+  if(typeof serverWindowStart==='number')serverWindowStart=start;
+  if(typeof serverTotalMessages==='number')serverTotalMessages=total;
+  if(typeof hasOlderMessages==='boolean')hasOlderMessages=hasMore;
 }
 
 function messageCacheWaitMs(){
@@ -41447,6 +41763,10 @@ async function loadMessages(){
   const id=selected,generation=selectionGeneration;
   if(!id)return;
   const reloading=fullReload;
+  let prevMessages=serverMessages,prevWindowStart=typeof serverWindowStart==='number'?serverWindowStart:0;
+  const coldStale=typeof sessionInitialSyncPending==='boolean'&&sessionInitialSyncPending
+    &&!!currentTaskStampMismatch();
+  function currentTaskStampMismatch(){return tasks.find(t=>t.session_id===id)?.content_stamp!==shownStamp}
   const epoch=typeof currentComputerEpoch==='function'?currentComputerEpoch():'';
   const currentTask=()=>Array.isArray(tasks)?tasks.find(t=>t.session_id===id):null;
   const controller=new AbortController();
@@ -41476,6 +41796,8 @@ async function loadMessages(){
       finishCachedMessageSync();
       return
     }
+    prevMessages=serverMessages;
+    prevWindowStart=typeof serverWindowStart==='number'?serverWindowStart:0;
     let data=null,refreshAfterPrefetch=false;
     if(prefetched){
       const result=await prefetched;
@@ -41496,10 +41818,10 @@ async function loadMessages(){
       if(typeof messagesLoading!=='undefined')messagesLoading=true;
       showSync();
       const timeoutMs=(typeof boardBase!=='undefined'&&boardBase)||isRemoteBoardTransport()?25000:15000;
-      data=await fetchBoardJson(conversationMessagesPath(id,have,shownRevision,shownStamp),{signal:controller.signal,priority:'high'},timeoutMs);
+      data=await fetchConversationMessages(id,have,shownRevision,shownStamp,{windowStart:prevWindowStart},path=>fetchBoardJson(path,{signal:controller.signal,priority:'high'},timeoutMs));
     }
     if(controller.signal.aborted||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(epoch)))return;
-    if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages(serverMessages,data); // kept on one line: tests/test_conversation_scroll.cjs matches this text
+    if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages(serverMessages,data,typeof serverWindowStart==='number'?serverWindowStart:prevWindowStart); // kept on one line: tests/test_conversation_scroll.cjs matches this text
     syncFailed=false;
     clearSyncRetry();
     if(typeof messagesLoading!=='undefined')messagesLoading=false;
@@ -41511,7 +41833,14 @@ async function loadMessages(){
       messagesAgain=true;
       return
     }
+    if(typeof olderMessagesError==='string')olderMessagesError='';
     if(refreshAfterPrefetch)messagesAgain=true;
+    const nextWindowStart=messageResponseWindowStart(data,prevWindowStart,prevMessages.length);
+    const nextTotal=data.total??nextWindowStart+merged.length;
+    const windowReset=data.window_reset===true||(prevMessages.length>0&&nextWindowStart>=prevWindowStart+prevMessages.length)
+      ||(coldStale&&nextWindowStart!==prevWindowStart);
+    updateConversationWindow(nextWindowStart,nextTotal,data.has_more??nextWindowStart>0);
+    const cacheOpts={source:'user',windowStart:nextWindowStart,total:nextTotal};
     if(typeof cancelConversationLoading==='function')cancelConversationLoading();
     let outboxChanged=false;
     let metricsChanged=false;
@@ -41547,7 +41876,7 @@ async function loadMessages(){
         const revisionChanged=data.revision!==shownRevision;
         shownRevision=data.revision;
         const pruned=pruneOptimisticForSelected(id);
-        if(stampChanged||revisionChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp,{source:'user'});
+        if(stampChanged||revisionChanged)messageCache.save(id,serverMessages,shownRevision,shownStamp,cacheOpts);
         showSync();
         if(outboxChanged||pruned||metricsChanged||followupRunChanged||queuedChanged)renderConversation();
         if(('followup' in data||metricsChanged||queuedChanged)&&typeof showTask==='function')showTask();
@@ -41555,12 +41884,12 @@ async function loadMessages(){
       }
       shownRevision=data.revision;
       serverMessages=merged;
-      messageCache.save(id,serverMessages,data.revision,shownStamp,{source:'user'});
+      messageCache.save(id,serverMessages,data.revision,shownStamp,cacheOpts);
       if(typeof applyDraftPhotoBlobsForSession==='function')applyDraftPhotoBlobsForSession(id,serverMessages);
       if(typeof applyRecentSessionPhotoBlobs==='function')applyRecentSessionPhotoBlobs(id,serverMessages);
       pruneOptimisticForSelected(id);
       showSync();
-      renderConversation();
+      renderConversation(windowReset?{windowReset:true}:undefined);
       if(typeof showTask==='function')showTask()
     }catch(renderErr){
       if(typeof console!=='undefined'&&typeof console.error==='function')console.error('render after message sync failed:',renderErr);
@@ -41583,6 +41912,54 @@ async function loadMessages(){
       showSync()
     }
   }
+}
+
+let olderMessagesJob=null;
+function loadOlderMessages({all=false}={}){
+  const id=selected,generation=selectionGeneration,epoch=prefetchComputerEpoch();
+  if(!id)return Promise.resolve();
+  if(olderMessagesJob?.id===id&&olderMessagesJob.generation===generation&&olderMessagesJob.epoch===epoch)return olderMessagesJob.promise;
+  const job={id,generation,epoch,promise:null};
+  olderMessagesJob=job;
+  if(typeof loadingOlderMessages==='boolean')loadingOlderMessages=true;
+  if(typeof olderMessagesError==='string')olderMessagesError='';
+  const current=()=>selected===id&&generation===selectionGeneration&&epoch===prefetchComputerEpoch();
+  job.promise=Promise.resolve().then(async()=>{
+    try{
+      do{
+        if(!current())return;
+        const ws=typeof serverWindowStart==='number'?serverWindowStart:0;
+        if(ws<=0)return;
+        const beforeMessages=serverMessages;
+        const data=await fetchConversationMessages(id,0,undefined,undefined,{before:ws});
+        if(!current())return;
+        // A tail refresh during the page request invalidates its boundary.
+        const nowWs=typeof serverWindowStart==='number'?serverWindowStart:0;
+        const merged=nowWs===ws?mergeOlderMessagePage(serverMessages,ws,data):null;
+        if(!merged){
+          fullReload=true;
+          if(typeof olderMessagesError==='string')olderMessagesError='历史边界已变化，正在加载最新消息…';
+          await refreshMessages();
+          return
+        }
+        serverMessages=merged.messages;
+        updateConversationWindow(merged.windowStart,merged.total,merged.hasMore);
+        messageCache.save(id,serverMessages,shownRevision,shownStamp,{source:'user',windowStart:merged.windowStart,total:merged.total});
+        renderConversation({prependOlder:true});
+        if(!all||!merged.hasMore||serverMessages===beforeMessages)return;
+      }while(current())
+    }catch(e){
+      if(current()&&typeof olderMessagesError==='string')olderMessagesError='暂时无法加载更早消息，请重试';
+    }finally{
+      if(olderMessagesJob===job){
+        olderMessagesJob=null;
+        if(typeof loadingOlderMessages==='boolean')loadingOlderMessages=false;
+        if(current()&&typeof syncOlderConversationButton==='function'&&typeof messageNodes!=='undefined')
+          syncOlderConversationButton(messageNodes.get('older-messages-bar'));
+      }
+    }
+  });
+  return job.promise
 }
 
 function syncText(){
@@ -41709,11 +42086,19 @@ function prefetchSession(task,{scheduled=false,incrementalOnly=false,canRequest=
   const isCurrent=()=>!signal?.aborted&&epoch===prefetchComputerEpoch()&&key===prefetchSessionKey(id)&&inflightPrefetches.get(key)===entry;
   const userInitiated=()=>entry.foreground||entry.intent;
   const canFetch=()=>isCurrent()&&(userInitiated()||canRequest());
-  const fetchMessages=path=>{
+  const mustUseDelta=()=>incrementalOnly&&!userInitiated();
+  const fetchMessages=async path=>{
+    if(mustUseDelta()&&!path.includes('?since='))return null;
     if(!canFetch()||(!userInitiated()&&!claimRequest()))return null;
-    return waitForMessageSource(fetchBoardJson(path,{
-      signal,priority:userInitiated()?'high':undefined,
-    }),signal)
+    let stop;
+    const aborted=new Promise(resolve=>{
+      stop=()=>resolve(null);
+      signal?.addEventListener('abort',stop,{once:true});
+      if(signal?.aborted)stop();
+    });
+    try{return await Promise.race([fetchBoardJson(path,{signal,priority:userInitiated()?'high':undefined}),aborted])}
+    catch(e){if(signal?.aborted)return null;throw e}
+    finally{signal?.removeEventListener('abort',stop)}
   };
   entry.promise=(async()=>{
     try{
@@ -41729,28 +42114,28 @@ function prefetchSession(task,{scheduled=false,incrementalOnly=false,canRequest=
         return null
       }
       const old=cached?.messages||[];
-      const mustUseDelta=()=>incrementalOnly&&!userInitiated();
       if(mustUseDelta()&&(!old.length||!(cached?.revision>=0)))return null;
-      let data=await fetchMessages(conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp));
+      let data=await fetchConversationMessages(id,old.length,cached?.revision,cached?.stamp,{windowStart:cached?.windowStart??0,incrementalOnly:mustUseDelta()},fetchMessages);
       if(!data||!isCurrent())return null;
-      let merged=mergeMessages(old,data);
+      let merged=mergeMessages(old,data,cached?.windowStart??0);
       if(merged===null&&old.length){
         if(mustUseDelta())return null;
-        data=await fetchMessages(conversationMessagesPath(id,0));
+        data=await fetchConversationMessages(id,0,undefined,undefined,{},fetchMessages);
         if(!data||!isCurrent())return null;
         merged=mergeMessages([],data)
       }
       if(merged===null)return null;
+      const nextWindowStart=messageResponseWindowStart(data,cached?.windowStart??0,old.length);
       const current=tasks.find(t=>t.session_id===id);
       if(id!==selected&&current?.content_stamp===stamp&&data.stamp===stamp&&!current.board_archived){
         const latest=messageCache.peek(id);
         if(!latest||latest===cached||latest.stamp!==stamp){
-          messageCache.save(id,merged,data.revision,data.stamp??null,{source:isActiveConversation(current)?'active':'prefetch',prefetchScope});
+          messageCache.save(id,merged,data.revision,data.stamp??null,{source:isActiveConversation(current)?'active':'prefetch',prefetchScope,windowStart:nextWindowStart,total:data.total});
           if(Array.isArray(data.outbox)&&typeof reconcileOutbox==='function')reconcileOutbox(id,data.outbox,{knownMessages:merged})
         }
         if(hasFreshPrefetch(current,messageCache.peek(id)))completed.delete(id);
       }
-      return {...data,unchanged:false,start:undefined,messages:merged}
+      return {...data,unchanged:false,window_reset:true,start:nextWindowStart,window_start:nextWindowStart,has_more:data.has_more??nextWindowStart>0,messages:merged}
     }catch(e){return null}
     finally{
       releaseSlot?.();
@@ -42055,7 +42440,8 @@ function scheduleBoardKick(backgroundOnly,{debounce=true}={}){
 }
 
 function kick({changedSids=null}={}){
-  if(resumeQueued||boardUpdatesHidden())return;
+  if(resumeQueued){resumePendingKick=true;return}
+  if(boardUpdatesHidden())return;
   const remote=!!(Tatai.net?.isRelay||Tatai.computers?.isActiveRemote?.());
   const backgroundOnly=remote&&Array.isArray(changedSids)&&typeof selected!=='undefined'&&!!selected
     &&!changedSids.includes(selected);
@@ -42066,7 +42452,7 @@ function kick({changedSids=null}={}){
   scheduleBoardKick(backgroundOnly)
 }
 
-let lastEventAt=0,resumeQueued=null;
+let lastEventAt=0,resumeQueued=null,resumePendingKick=false;
 let sharedEventsManager=null,unsubscribeSharedEvents=null;
 const activeEventTokens=new Map();
 const RELAY_RESUME_LIMIT_MS=3500;
@@ -42100,7 +42486,7 @@ function onActiveComputerEvent(evt){
   else kick({changedSids:evt.source==='sse'?evt.changedSids??null:null});
 }
 
-function connectEvents(){
+function connectEvents({forceReconnect=false}={}){
   ensureReadSyncChannel();
   clearTimeout(streamErrorTimer);
   streamErrorTimer=null;
@@ -42116,6 +42502,8 @@ function connectEvents(){
       sharedEventsManager=computers;
       unsubscribeSharedEvents=computers.subscribeEvents(onActiveComputerEvent);
     }
+    if(forceReconnect)computers.ensureActiveEvents?.({reconnect:true});
+    else computers.ensureActiveEvents?.();
     liveEvents=Boolean(computers.isEventsLive?.(computers.activeId?.()));
     schedulePoll();
     return;
@@ -42183,7 +42571,7 @@ function connectEvents(){
 
 function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=false}={}){
   if(boardUpdatesHidden()){
-    if(relayReady&&(reconnectEvents||!eventSource||eventSource.readyState===2))connectEvents();
+    if(relayReady&&(reconnectEvents||!eventSource||eventSource.readyState===2))connectEvents({forceReconnect:reconnectEvents});
     return
   }
   cancelHiddenSummary();
@@ -42205,17 +42593,18 @@ function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=fa
       let ready;
       try{
         ready=await Promise.race([
-          relay.resume({hiddenMs,forceProbe}),
+          relay.resume({hiddenMs,forceProbe,staleLink:(lastEventAt>0&&Date.now()-lastEventAt>8000)||Boolean(Tatai.computers?.activeEventsStale?.(8000))}),
           new Promise(resolve=>{timer=setTimeout(()=>resolve(false),RELAY_RESUME_LIMIT_MS)})
         ])
       }catch(e){ready=false}
       finally{clearTimeout(timer)}
       // A new encrypted session calls resume again when it is ready.
-      if(!ready&&!job.relayReady)return
+      if(!ready&&!job.relayReady&&!(relay.connection?.status?.state==='connected'&&!relay.connection.status.recovering))return
     }
     if(resumeQueued!==job||connection!==relay?.connection||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(myEpoch)))return;
     if(boardUpdatesHidden())return;
-    if(job.reconnectEvents||!eventSource||eventSource.readyState===2||(Date.now()-lastEventAt>20000))connectEvents();
+    const staleEvents=Date.now()-lastEventAt>20000||Boolean(Tatai.computers?.activeEventsStale?.(20000));
+    if(job.reconnectEvents||!eventSource||eventSource.readyState===2||staleEvents)connectEvents({forceReconnect:Boolean(job.reconnectEvents||staleEvents)});
     schedulePoll();
     Tatai.approvals?.markEventDirty?.();
     if(Tatai.settings?.isOpen?.())Tatai.settings.refreshActive?.();
@@ -42224,7 +42613,14 @@ function resume({hiddenMs=0,forceProbe=false,reconnectEvents=false,relayReady=fa
       if(typeof refreshMessages==='function')refreshMessages();
       if(typeof refreshFollowup==='function')refreshFollowup()
     }
-  }).finally(()=>{if(resumeQueued===job)resumeQueued=null});
+  }).finally(()=>{
+    if(resumeQueued!==job)return;
+    resumeQueued=null;
+    if(resumePendingKick){
+      resumePendingKick=false;
+      if(connection===relay?.connection&&(typeof isCurrentComputerEpoch!=='function'||isCurrentComputerEpoch(myEpoch)))kick()
+    }
+  });
   return job.promise
 }
 
@@ -42822,7 +43218,7 @@ function acceptedOutboxWasSuperseded(id,item,messages){
   const supersessionEvidence=message=>message&&!isTeamOrchestrationDiagnostic(message)&&
     message.team_meta?.checkpoint_kind!=='service_restart'&&message.checkpoint_kind!=='service_restart';
   if(id===selected&&typeof followup!=='undefined'&&followup?.status==='completed'&&
-    followup.client_request_id===item.requestId&&messages.slice(baseline).some(supersessionEvidence))return true;
+    followup.client_request_id===item.requestId&&messages.slice(Math.max(0,baseline-(id===selected&&typeof serverMessages!=='undefined'&&messages===serverMessages&&typeof serverWindowStart==='number'?serverWindowStart:0))).some(supersessionEvidence))return true;
   const itemSec=outboxMessageTimeSec(item.createdAt);
   return itemSec>=1e9&&messages.some(message=>{
     if(!supersessionEvidence(message))return false;
@@ -42882,7 +43278,7 @@ function reconcileOutbox(id,outbox,{onlyRequestId=null,knownMessages=selected===
       }
       next.push(existing)
     }else{
-      next.push({sessionId:id,requestId:row.requestId,text:text||'',photos:[],imageIds:Array.isArray(row.imageIds)?row.imageIds.slice():[],images:Array.isArray(row.images)?row.images:[],quote:row.quote||null,model:row.model||'',effort:row.effort||'',state:row.state,stopped:!!row.stopped,error:row.error||'',baselineCount:Number.isInteger(row.baselineCount)?row.baselineCount:(typeof serverMessages!=='undefined'?serverMessages.length:0),baselineMatches:Number.isInteger(row.baselineMatches)?row.baselineMatches:0,createdAt:Number.isFinite(row.createdAt)?row.createdAt:0,updatedAt:Number.isFinite(row.updatedAt)?row.updatedAt:0,fromServer:true,fromOutbox:true,retryFreshId:row.state==='failed',
+      next.push({sessionId:id,requestId:row.requestId,text:text||'',photos:[],imageIds:Array.isArray(row.imageIds)?row.imageIds.slice():[],images:Array.isArray(row.images)?row.images:[],quote:row.quote||null,model:row.model||'',effort:row.effort||'',state:row.state,stopped:!!row.stopped,error:row.error||'',baselineCount:Number.isInteger(row.baselineCount)?row.baselineCount:(typeof conversationTotalCount==='function'?conversationTotalCount():(typeof serverMessages!=='undefined'?serverMessages.length:0)),baselineMatches:Number.isInteger(row.baselineMatches)?row.baselineMatches:0,createdAt:Number.isFinite(row.createdAt)?row.createdAt:0,updatedAt:Number.isFinite(row.updatedAt)?row.updatedAt:0,fromServer:true,fromOutbox:true,retryFreshId:row.state==='failed',
         ...(row.system_trigger===true?{system_trigger:true}:{}),
         ...(row.triggerKind?{triggerKind:row.triggerKind}:{}),
         ...(Array.isArray(row.referenced_sessions)?{referenced_sessions:row.referenced_sessions}:{})})
@@ -42919,7 +43315,7 @@ function itemAppearsInMessages(item,msgs){
   if(item.system_trigger===true||String(item.requestId||'').startsWith('workflow_'))return false;
   const matches=m=>m.role==='user'&&typeof m.text==='string'&&(item.text?(m.text===item.text||m.text.includes(item.text)):((item.photos?.length||item.images?.length||item.imageIds?.length)&&m.images?.length));
   if(item.baselineMatches!==undefined)return msgs.filter(matches).length>item.baselineMatches;
-  return msgs.slice(item.baselineCount||0).some(matches)
+  return msgs.slice(Math.max(0,(item.baselineCount||0)-(typeof serverMessages!=='undefined'&&msgs===serverMessages&&typeof serverWindowStart==='number'?serverWindowStart:0))).some(matches)
 }
 
 function reconcileTasksPendingOutbox(sessionList){
@@ -42972,7 +43368,7 @@ async function sendFollowup(item){
     item.retryFreshId=false;
     item.createdAt=Date.now()/1000;
     if(typeof serverMessages!=='undefined'&&Array.isArray(serverMessages)){
-      item.baselineCount=serverMessages.length;
+      item.baselineCount=(typeof conversationTotalCount==='function'?conversationTotalCount():serverMessages.length);
       if(typeof landedCount==='function')item.baselineMatches=landedCount(item)
     }
   }
@@ -43025,7 +43421,7 @@ async function sendFollowup(item){
     item.uploadingPhotos=false;
     if(!sameComputer())throw Error('电脑已切换，请切回原电脑后重试');
     if(item.sendingVisible&&isVisible())renderConversation();
-    const body={prompt:item.text,image_ids:item.imageIds,client_request_id:item.requestId};
+    const body={input_origin:'board',prompt:item.text,image_ids:item.imageIds,client_request_id:item.requestId};
     if(!integrator&&!(typeof isShareGuest==='function'&&isShareGuest())&&item.referenced_sessions?.length){
       body.referenced_sessions=item.referenced_sessions.map(ref=>({session_id:ref.session_id}))
     }
@@ -43331,7 +43727,7 @@ function selectedListSyncState(current,{
 }
 
 function shouldRefreshListedMessages(current,{behind,statusChanged,syncSigChanged}){
-  return behind&&(statusChanged||syncSigChanged||syncFailed
+  return behind&&(!!(current?.content_stamp&&current.content_stamp!==shownStamp)||statusChanged||syncSigChanged||syncFailed
     ||typeof hasCurrentMessageRequest!=='function'||!hasCurrentMessageRequest(current))
 }
 
@@ -43969,7 +44365,7 @@ $('form').addEventListener('submit',event=>{
   const hasActiveQuestion=typeof questionGroups!=='undefined'&&Array.isArray(questionGroups)&&questionGroups.some(g=>!(g?.desktop_only===true&&g?.can_continue_from_board!==true));
   const running=conversationIsRunning(currentTask,followup?.status)||currentTask?.team?.status==='running';
   const willQueue=!!(!hasActiveQuestion&&$('queued-panel')&&!isGuest&&currentTask?.provider!=='trae'&&running);
-  const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:isGuest?'':chosenModel,effort:isGuest?'':chosenEffort,state:'pending',willQueue,error:'',baselineCount:serverMessages.length,createdAt:Date.now()/1000};
+  const item={sessionId:id,requestId:newRequestId(),text:prompt,photos:pendingPhotos,imageIds:[],quote:quote?{...quote}:null,model:isGuest?'':chosenModel,effort:isGuest?'':chosenEffort,state:'pending',willQueue,error:'',baselineCount:(typeof conversationTotalCount==='function'?conversationTotalCount():serverMessages.length),createdAt:Date.now()/1000};
   const refs=typeof getActiveSessionRefs==='function'?getActiveSessionRefs():[];
   if(refs.length){
     item.referenced_sessions=refs;
@@ -49889,6 +50285,11 @@ function select(id,_markAsRead=false,opts=null){
   renderedCount=0;
   lastWasProcess=false;
   serverMessages=[];
+  if(typeof serverWindowStart!=='undefined')serverWindowStart=0;
+  if(typeof serverTotalMessages!=='undefined')serverTotalMessages=0;
+  if(typeof hasOlderMessages!=='undefined')hasOlderMessages=false;
+  if(typeof loadingOlderMessages!=='undefined')loadingOlderMessages=false;
+  if(typeof olderMessagesError!=='undefined')olderMessagesError='';
   if(typeof currentTurnMetrics!=='undefined')currentTurnMetrics=null;
   followup=null;
   if(typeof queuedMessages!=='undefined')queuedMessages=[];
@@ -50160,7 +50561,7 @@ function isChatSearchSkipped(node){
   if(!node||node.nodeType===3)return false;
   const tag=String(node.tagName||'').toUpperCase();
   if(CHAT_SEARCH_SKIP_TAGS.has(tag))return true;
-  if(node.hidden)return true;
+  if(node.hidden&&!node.classList?.contains('tool-steps-extra'))return true;
   const cls=String(node.className||'').split(/\s+/);
   for(const skip of CHAT_SEARCH_SKIP_CLASSES)if(cls.includes(skip))return true;
   return false
@@ -50256,6 +50657,34 @@ function updateChatSearchBarUI(){
     else if(!total)countEl.textContent=uiText('conversation.searchNoMatch','无匹配（0 / 0）');
     else countEl.textContent=uiText('conversation.searchCount','当前第 {current} / {total} 处',{current:chatSearchIndex+1,total})
   }
+  if(countEl&&chatSearchOpen&&query&&typeof hasOlderMessages!=='undefined'&&hasOlderMessages){
+    const loading=typeof loadingOlderMessages!=='undefined'&&loadingOlderMessages;
+    const hint=loading?'正在加载历史…':'仅搜索已加载消息；点击加载全部历史';
+    if(typeof countEl.append==='function'&&typeof document!=='undefined'&&typeof document.createElement==='function'){
+      const button=document.createElement('button');
+      button.type='button';
+      button.className='chat-search-load-older';
+      button.textContent=hint;
+      button.disabled=!!loading;
+      button.addEventListener('click',async()=>{
+        if(typeof loadOlderMessages!=='function')return;
+        const id=typeof selected!=='undefined'?selected:null;
+        const generation=typeof selectionGeneration!=='undefined'?selectionGeneration:null;
+        const hadHits=chatSearchHits.length>0;
+        button.disabled=true;
+        try{
+          await loadOlderMessages({all:true});
+        }catch(e){
+          button.textContent='历史加载失败，点击重试';
+          return
+        }finally{button.disabled=false}
+        if((typeof selected==='undefined'||selected===id)&&
+          (typeof selectionGeneration==='undefined'||selectionGeneration===generation)&&chatSearchOpen)
+          applyChatSearch({preserveIndex:hadHits,scroll:!hadHits});
+      });
+      countEl.append(button);
+    }else countEl.textContent+=' · '+hint;
+  }
   if(prevBtn)prevBtn.disabled=total<=0;
   if(nextBtn)nextBtn.disabled=total<=0
 }
@@ -50275,6 +50704,7 @@ function setActiveChatSearchHit(nextIndex,scroll=true){
   const hit=chatSearchHits[chatSearchIndex];
   hit.classList?.add('is-active');
   hit.setAttribute?.('aria-current','true');
+  if(scroll&&typeof conversationScroller!=='undefined')conversationScroller?.detach?.();
   revealSearchHit(hit);
   if(scroll&&typeof hit.scrollIntoView==='function')hit.scrollIntoView({block:'center',behavior:'smooth'});
   updateChatSearchBarUI();
@@ -51171,28 +51601,37 @@ function drainBackgroundFocus(entry){
           if(!upToDate())continue;
           if(task.content_stamp&&cached?.stamp===task.content_stamp)continue;
           const old=cached?.messages||[];
-          const path=conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp);
+          const windowOpts={windowStart:cached?.windowStart??0,scope:computerCacheScope(entry.id)};
           let data;
           while(upToDate()){
             const pending=foreground();
             if(pending?.then){await waitForMessageSource(pending,job.abort?.signal);continue}
             if(pending)break;
             let yielded=false;
-            data=await fetchBackgroundJson(transport,path,job.abort?.signal,upToDate,()=>{
+            const fetchMessages=path=>fetchBackgroundJson(transport,path,job.abort?.signal,upToDate,()=>{
               yielded=Boolean(foreground());return !yielded;
             });
+            data=typeof fetchConversationMessages==='function'
+              ?await fetchConversationMessages(id,old.length,cached?.revision,cached?.stamp,windowOpts,fetchMessages)
+              :await fetchMessages(conversationMessagesPath(id,old.length,cached?.revision,cached?.stamp,windowOpts));
             if(!yielded)break;
           }
           if(!data||(!Array.isArray(data.messages)&&!data.unchanged)||!upToDate())continue;
-          let merged=mergeMessages(old,data);
+          let merged=mergeMessages(old,data,cached?.windowStart??0);
           if(merged===null&&old.length){
-            data=await fetchBackgroundJson(transport,conversationMessagesPath(id,0),job.abort?.signal,upToDate);
+            const fetchMessages=path=>fetchBackgroundJson(transport,path,job.abort?.signal,upToDate);
+            data=typeof fetchConversationMessages==='function'
+              ?await fetchConversationMessages(id,0,undefined,undefined,windowOpts,fetchMessages)
+              :await fetchMessages(conversationMessagesPath(id,0,undefined,undefined,windowOpts));
             if(!data||!upToDate())continue;
             merged=mergeMessages([],data);
           }
           if(merged!==null){
-            messageCache.saveFor(entry.id,id,merged,data.revision,data.stamp??task.content_stamp,{source:index===0?'active':'prefetch'});
-            if(job.handoffEpoch)return {...data,unchanged:false,start:undefined,messages:merged};
+            const windowStart=typeof messageResponseWindowStart==='function'
+              ?messageResponseWindowStart(data,cached?.windowStart??0,old.length)
+              :data.window_start??data.start??(old.length?(cached?.windowStart??0):0);
+            messageCache.saveFor(entry.id,id,merged,data.revision,data.stamp??task.content_stamp,{source:index===0?'active':'prefetch',windowStart,total:data.total});
+            if(job.handoffEpoch)return {...data,unchanged:false,window_reset:true,start:windowStart,window_start:windowStart,has_more:data.has_more??windowStart>0,messages:merged};
           }
         }
       }

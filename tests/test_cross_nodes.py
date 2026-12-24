@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from urllib.parse import parse_qs, urlsplit, urlencode
 from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -464,6 +465,105 @@ class CrossNodeTests(unittest.TestCase):
         st, _ = self.call('POST', f'/api/nodes/mac/sessions/{SID_MAC}/followup', {'prompt': '   '})
         self.assertEqual(st, 400)
 
+    def test_business_routes_direct_peer_and_followup_provenance(self):
+        from tatai import storage
+        from test_permission_tiers import DEVICE_ID
+        self._write_direct_nodes({'nodes': [{'alias': 'selfnode', 'base_url': f'http://127.0.0.1:{self.port}', 'token': self.board.token}]})
+        payload = {'session_id': SID_LOCAL, 'title': '确认发送', 'metadata': {'fingerprint': 'fp', 'version': 3}, 'options': [{'id': 'confirm', 'label': '确认'}, {'id': 'cancel', 'label': '取消'}]}
+        st, result = self.call('POST', '/api/nodes/selfnode/approvals', payload)
+        self.assertEqual(st, 201, result)
+        tid = result['ticket_id']
+        self.assertEqual(result['node'], 'selfnode')
+        st, ticket = self.call('GET', f'/api/nodes/selfnode/approvals/{tid}')
+        self.assertEqual(st, 200, ticket)
+        self.assertEqual(ticket['metadata'], payload['metadata'])
+        st, decided = self.call('POST', f'/api/nodes/selfnode/approvals/{tid}/decide', {'decision': 'confirm'})
+        self.assertEqual(st, 403, decided)
+        from tatai.web.auth import Principal
+        with patch.object(Handler, 'current_principal', return_value=Principal('browser', True, 'local')):
+            st, decided = self.call('POST', f'/api/approvals/{tid}/decide', {'decision': 'confirm'},
+                                    extra_headers={'Origin': f'http://127.0.0.1:{self.port}'})
+        self.assertEqual(st, 200, decided)
+        self.assertEqual(decided['ticket']['state'], 'decided')
+        self.assertTrue(decided['ticket']['decided_by']['principal'])
+        first = storage.record_human_input_event(self.data, session_id=SID_LOCAL, request_id='seed1', source='board', text='first')
+        second = storage.record_human_input_event(self.data, session_id=SID_LOCAL, request_id='seed2', source='board', text='second')
+        st, events = self.call('GET', f"/api/nodes/selfnode/sessions/{SID_LOCAL}/human-inputs?after_event_id={first['event_id']}")
+        self.assertEqual(st, 200, events)
+        self.assertEqual(events['events'], [second])
+        self.assertEqual(events['namespaced_session_id'], f'selfnode:{SID_LOCAL}')
+        st, events = self.call('GET', f'/api/nodes/selfnode/sessions/{SID_LOCAL}/human-inputs?after_event_id=')
+        self.assertEqual(st, 200, events)
+        self.assertEqual(events['events'], [first, second])
+        # A real target HTTP handler verifies the forwarded principal, without executing any host CLI.
+        def accept(handler, sid):
+            body = handler.read_browser_json(256 * 1024)
+            provenance = handler._resolve_followup_provenance(body)
+            handler._record_verified_human_input(sid, body['client_request_id'], body['prompt'], provenance)
+            handler.send_json(202, {'ok': True, 'provenance': provenance, 'received': body})
+        hub = MagicMock()
+        peer_id = 'p' * 43
+        hub.list_peers.return_value = [{'id': peer_id, 'alias': 'peer-target'}]
+        hub.has_peer.return_value = True
+        def forward(agent, method, target, *, headers=None, body=None, **kwargs):
+            forwarded_headers = dict(headers or [])
+            forwarded_headers.update({'X-Tatai-Principal': 'remote-device', 'X-Tatai-Device-Id': DEVICE_ID,
+                                      'X-Tatai-Connector-Token': self.board.connector_token})
+            conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+            try:
+                conn.request(method, target, body=body, headers=forwarded_headers)
+                response = conn.getresponse()
+                return response.status, response.getheaders(), response.read()
+            finally:
+                conn.close()
+        hub.proxy_http.side_effect = forward
+        with patch.object(Handler, 'handle_followup', accept), patch.object(self.board, 'peer_hub', return_value=hub):
+            for alias in ('selfnode', 'peer-target'):
+                for origin in ('board', 'bridge_api'):
+                    st, accepted = self.call('POST', f'/api/nodes/{alias}/sessions/{SID_LOCAL}/followup',
+                        {'prompt': 'injected', 'client_request_id': alias + origin, 'input_origin': origin})
+                    self.assertEqual(st, 202, accepted)
+                    self.assertFalse(accepted['provenance']['provenance_verified'])
+                    self.assertEqual(accepted['received']['input_origin'], 'bridge_api')
+            # Peer proxy must not promote a token caller's forged human fields.
+            peer_path = f'/api/peers/{peer_id}/api/sessions/{SID_LOCAL}'
+            st, accepted = self.call('POST', peer_path + '/followup', {'prompt': 'script', 'client_request_id': 'script',
+                'input_origin': 'board', 'source': 'board', 'input_kind': 'human', 'provenance_verified': True})
+            self.assertEqual(st, 202, accepted)
+            self.assertFalse(accepted['provenance']['provenance_verified'])
+            self.assertNotIn('source', accepted['received'])
+            cookie = self.board.auth.session_cookie_header().split(';')[0]
+            browser_headers = {'Cookie': cookie, 'Origin': f'http://127.0.0.1:{self.port}'}
+            st, accepted = self.call('POST', peer_path + '/followup', {'prompt': 'human', 'client_request_id': 'browser'},
+                                     token=False, extra_headers=browser_headers)
+            self.assertEqual(st, 202, accepted)
+            self.assertTrue(accepted['provenance']['provenance_verified'])
+            st, accepted = self.call('POST', peer_path + '/followup', {'prompt': 'bridge', 'client_request_id': 'browser-bridge', 'input_origin': 'bridge_api'},
+                                     token=False, extra_headers=browser_headers)
+            self.assertEqual(st, 202, accepted)
+            self.assertFalse(accepted['provenance']['provenance_verified'])
+            st, accepted = self.call('POST', peer_path + '/followup', {'prompt': 'null origin', 'client_request_id': 'browser-null', 'input_origin': None},
+                                     token=False, extra_headers=browser_headers)
+            self.assertEqual(st, 202, accepted)
+            self.assertIsNone(accepted['received']['input_origin'])
+            self.assertFalse(accepted['provenance']['provenance_verified'])
+            st, listed = self.call('GET', peer_path + f"/human-inputs?after_event_id={second['event_id']}")
+            self.assertEqual(st, 200, listed)
+            self.assertEqual([event['request_id'] for event in listed['events']], ['browser'])
+            st, created = self.call('POST', '/api/nodes/peer-target/approvals', payload)
+            self.assertEqual(st, 201, created)
+            st, readback = self.call('GET', f"/api/nodes/peer-target/approvals/{created['ticket_id']}")
+            self.assertEqual(st, 200, readback)
+            self.assertEqual(readback['metadata'], payload['metadata'])
+            st, listed = self.call('GET', f'/api/nodes/peer-target/sessions/{SID_LOCAL}/human-inputs?limit=1')
+            self.assertEqual(st, 200, listed)
+            self.assertEqual(len(listed['events']), 1)
+            st, created = self.call('POST', f'/api/peers/{peer_id}/api/approvals', payload)
+            self.assertEqual(st, 201, created)
+            st, readback = self.call('GET', f"/api/peers/{peer_id}/api/approvals/{created['ticket_id']}")
+            self.assertEqual(st, 200, readback)
+            self.assertEqual(readback['metadata'], payload['metadata'])
+
     def test_read_session_cli_supports_namespaced_node_and_plugin_byte_parity(self):
         # 1. Online via local Tower daemon
         out, err = io.StringIO(), io.StringIO()
@@ -502,6 +602,35 @@ class CrossNodeTests(unittest.TestCase):
         source = (ROOT / 'scripts' / 'read_session.py').read_bytes()
         for plugin in ('session-board', 'session-board-claude', 'session-board-antigravity'):
             self.assertEqual((ROOT / 'plugins' / plugin / 'scripts' / 'read_session.py').read_bytes(), source)
+
+    def test_window_message_query_sanitizer_preserves_protocol_and_rejects_unknown_keys(self):
+        params = {'tail': ['40'], 'since': ['120'], 'rev': ['7'], 'stamp': ['stamp +/?'],
+                  'pv': ['3'], 'ws': ['80'], 'max_delta': ['80'], 'tail_fallback': ['40'],
+                  'before': ['80'], 'limit': ['40']}
+        query = cross_nodes.sanitize_message_query(dict(params, token=['secret'], empty=[]))
+        self.assertEqual(parse_qs(query), params)
+        self.assertEqual(cross_nodes.sanitize_message_query({'limit': ['40', '90']}), 'limit=40')
+
+    def test_window_message_query_reaches_direct_and_relay_nodes(self):
+        for params in ({'tail': '40', 'pv': '3'},
+                       {'since': '120', 'rev': '7', 'stamp': 'stamp +/?', 'pv': '3',
+                        'ws': '80', 'max_delta': '80', 'tail_fallback': '40'},
+                       {'before': '80', 'limit': '40', 'pv': '3'}):
+            query = urlencode(dict(params, token='must-not-forward'))
+            for route in (f'/api/nodes/mac/sessions/{SID_MAC}/messages',
+                          f'/api/sessions/mac:{SID_MAC}/messages'):
+                status, _ = self.call('GET', route + '?' + query)
+                self.assertEqual(status, 200)
+                self.assertEqual(parse_qs(urlsplit(self.remote_mac.calls[-1][1]).query),
+                                 {key: [value] for key, value in params.items()})
+            hub = MagicMock()
+            hub.list_peers.return_value = [{'id': 'agent_xyz_43', 'alias': 'devbox', 'state': 'connected'}]
+            hub.proxy_http.return_value = (200, [], b'{"messages": []}')
+            with patch.object(self.board, 'peer_hub', return_value=hub):
+                status, _ = self.call('GET', f'/api/nodes/devbox/sessions/{SID_MAC}/messages?' + query)
+                self.assertEqual(status, 200)
+                self.assertEqual(parse_qs(urlsplit(hub.proxy_http.call_args.args[2]).query),
+                                 {key: [value] for key, value in params.items()})
 
     def test_remote_messages_route_query_whitelist_aligned_with_allowed_keys(self):
         from tatai.remote import routes as remote_routes

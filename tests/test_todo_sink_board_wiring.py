@@ -151,7 +151,7 @@ class TodoSinkBoardWiringTest(unittest.TestCase):
                 try:
                     fixture.row('s')
                     self.seed_events(fixture, pushed=pushed, include_fact=True, draft=draft)
-                    fixture.board.sessions['s']['is_l4'] = True
+                    fixture.board.sessions['s']['privacy_excluded'] = True
                     with patch('tatai.core.todo_sink.evaluator.read_transcript') as transcript:
                         fixture.service.notify_session_changed('s', reason='completed')
                         fixture.step(1)
@@ -164,10 +164,26 @@ class TodoSinkBoardWiringTest(unittest.TestCase):
                                          {'tower:mac:s', 'tower_watch:libra:6120665'})
                         for e in fixture.sent:
                             self.assertEqual((e['event_type'], e['trigger_reason']), ('close', 'l4_or_excluded'))
+                            self.assertIs(e['is_l4'], False)
                             self.assertNotIn('Business', json.dumps(e))
                             for key in ('topic_id', 'entity_anchors', 'mr_urls', 'settings_deploy_urls', 'artifacts'):
                                 self.assertNotIn(key, e)
                         self.assertFalse(fixture.service.store.has_pushed_fact('mac', 's'))
                         self.assertFalse(fixture.service.store.get_session_state('tower_watch:libra:6120665')['pushed_active'])
+                finally:
+                    fixture.doCleanups()
+
+
+    def test_l4_and_push_metadata_do_not_trigger_exclusion_wiring(self):
+        for fields in ({'is_l4': True}, {'cwd': '/project/Push_Android2'}):
+            with self.subTest(fields=fields):
+                fixture = sink_test.TodoSinkTest()
+                fixture.setUp()
+                try:
+                    fixture.row('s', needs_input=True, **fields)
+                    fixture.service.notify_session_changed('s', reason='waiting_confirmation')
+                    fixture.step()
+                    self.assertEqual(fixture.sent[-1]['trigger_reason'], 'waiting_confirmation')
+                    self.assertFalse(any(e['trigger_reason'] == 'l4_or_excluded' for e in fixture.sent))
                 finally:
                     fixture.doCleanups()

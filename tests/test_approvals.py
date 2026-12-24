@@ -719,7 +719,7 @@ class BusinessApprovalTests(StoreTestBase):
         for decision in model.DECISIONS:
             with self.subTest(decision=decision), self.assertRaises(ValueError):
                 self.business(options=[{'id': decision, 'label': '错误'}])
-        for options in ([], ['approve'], [{'id': 'approve', 'label': ''}],
+        for options in ([], [{'id': 'approve', 'label': ''}],
                         [{'id': 'approve', 'label': 'x' * 81}],
                         [{'id': 'approve', 'label': '确认'}] * 2):
             with self.subTest(options=options), self.assertRaises(ValueError):
@@ -755,7 +755,7 @@ class BusinessApprovalTests(StoreTestBase):
         self.assertEqual(result.ticket['state'], 'approved')
         self.assertEqual(result.ticket['decision'], 'approve')
         self.assertEqual(result.ticket['metadata'], self.metadata())
-        self.assertEqual(result.ticket['decided_by'], {'via': 'remote', 'device_id': 'paired-1', 'at': self.clock.now})
+        self.assertEqual(result.ticket['decided_by'], {'via': 'remote', 'device_id': 'paired-1', 'at': self.clock.now, 'principal': None})
         self.assertEqual(self.store.decide(ticket['id'], 'reject').code, 'already_decided')
         self.assertEqual(self.store.get(ticket['id']), result.ticket)
         self.assertEqual(self.answers, [])
@@ -829,6 +829,176 @@ class BusinessApprovalTests(StoreTestBase):
         service._handle_approval_action(SimpleNamespace(ref_id=ticket['id']))
         service._submit_work.assert_not_called()
         self.assertEqual(self.store.get(ticket['id'])['state'], 'pending')
+class ExternalApprovalTests(StoreTestBase):
+    def external(self, **fields):
+        values = dict(session_id='s1', endpoint=model.ENDPOINT_EXTERNAL,
+                      channel=model.CHANNEL_EXTERNAL, kind=model.KIND_EXTERNAL)
+        values.update(fields)
+        return self.store.open(**values)
+
+    def test_metadata_and_custom_options_survive_restart_and_decision(self):
+        metadata = {'action_id': 'a1', 'fingerprint': 'f' * 5000, 'version': 7,
+                    'short_id': 'abc', 'platform': 'personalai', 'nested': {'任意': [1, False, None]}}
+        options = [{'action': 'send:now', 'text': '发送', 'style': 'primary', 'description': '外发'}, 'cancel']
+        ticket = self.external(metadata=metadata, options=options)
+        metadata['nested']['任意'].append('mutated')
+        restored = self.make_store()
+        loaded = restored.get(ticket['id'])
+        self.assertEqual(loaded['metadata'], ticket['metadata'])
+        self.assertEqual(loaded['options'], ticket['options'])
+        self.assertEqual(loaded['state'], model.PENDING)
+        res = restored.decide(ticket['id'], 'send:now', decided_by={'via': 'local', 'principal': 'local_browser'})
+        self.assertTrue(res.ok)
+        self.assertTrue(res.delivered)
+        self.assertEqual((res.ticket['state'], res.ticket['delivery']), ('decided', 'recorded'))
+        again = self.make_store().get(ticket['id'])
+        self.assertEqual(again, res.ticket)
+        denied = restored.decide(ticket['id'], 'cancel', decided_by={'principal': 'other'})
+        self.assertEqual(denied.code, 'already_decided')
+        self.assertEqual(denied.ticket, res.ticket)
+
+    def test_identity_is_required_and_device_only_is_accepted(self):
+        ticket = self.external()
+        for identity in (None, {}, {'via': 'local'}, {'principal': '  ', 'device_id': ''}):
+            with self.subTest(identity=identity):
+                res = self.store.decide(ticket['id'], 'approve', decided_by=identity)
+                self.assertEqual(res.code, 'forbidden')
+                self.assertEqual(res.ticket['state'], 'pending')
+        self.assertEqual(self.store.decide(ticket['id'], 'unknown', decided_by={'principal': 'p'}).code,
+                         'not_offered')
+        res = self.store.decide(ticket['id'], 'approve', decided_by={'via': 'remote', 'device_id': 'phone'})
+        self.assertTrue(res.ok)
+        self.assertEqual(res.ticket['decided_by']['device_id'], 'phone')
+
+    def test_expiry_never_records_a_business_decision_and_is_immutable(self):
+        ticket = self.external(ttl=2)
+        self.clock.now += 2
+        expired = self.store.decide(ticket['id'], 'approve', decided_by={'principal': 'p'})
+        self.assertEqual(expired.code, 'expired')
+        self.assertEqual(expired.ticket['decision'], 'reject')
+        self.assertEqual(expired.ticket['decided_by']['principal'], 'system')
+        self.clock.now += 1
+        again = self.store.decide(ticket['id'], 'cancel', decided_by={'principal': 'other'})
+        self.assertEqual(again.code, 'expired')
+        self.assertEqual(again.ticket, expired.ticket)
+
+    def test_host_turn_rules_and_remote_cap_are_isolated(self):
+        external = self.external(options=['custom_allow', 'cancel'], remember=[{'kind': 'command', 'command': 'pwd'}])
+        host = self.open()
+        self.assertEqual(self.store.close_turn('s1'), [host['id']])
+        self.assertEqual(self.store.get(external['id'])['state'], 'pending')
+        self.store.policy = policy.make_store_policy(lambda _: self.fail('host tier must not be read'),
+                                                     lambda: self.fail('remote cap must not be read'))
+        self.assertEqual(self.store.options_for(external['id'], {'via': 'remote'}), ['custom_allow', 'cancel'])
+        from unittest.mock import patch
+        with patch.object(self.store.rules, 'add') as add, patch.object(self.store.rules, 'match') as match:
+            self.assertIsNone(self.store.auto_resolve(external, tier=policy.AUTO_EDIT, board_auto_edit=True))
+            self.assertTrue(self.store.decide(external['id'], 'custom_allow',
+                                             decided_by={'via': 'remote', 'principal': 'owner'}).ok)
+            add.assert_not_called()
+            match.assert_not_called()
+
+    def test_option_validation_defaults_aliases_deduplication_and_limit(self):
+        self.assertEqual(model.option_ids(model.clean_external_options(None)), ['approve', 'reject'])
+        self.assertEqual(model.option_ids(model.clean_external_options([{'value': 'yes', 'title': '是'}, 'safe'])), ['yes', 'safe'])
+        for invalid in ([], {}, 'confirm', [None], ['allow_once'], [{'id': 'a', 'label': 'ok'}] * 2):
+            with self.assertRaises(ValueError):
+                model.clean_external_options(invalid)
+
+    def test_feishu_ignores_external_events(self):
+        from tatai.integrations.feishu.service import FeishuService
+        from unittest.mock import Mock
+        service = Mock()
+        FeishuService._on_approval_event(service, {'type': 'approval.created', 'ticket': self.external()})
+        FeishuService._on_approval_event(service, {'type': 'approval.updated', 'ticket': self.external()})
+        service._submit_work.assert_not_called()
+
+
+class ExternalApprovalHandlerTests(StoreTestBase):
+    def setUp(self):
+        super().setUp()
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tatai.web.handlers.permissions import PermissionHandlers
+        from tatai.web.auth import Principal
+
+        class TestHandler(PermissionHandlers):
+            def current_principal(inner):
+                return inner.principal
+
+            def read_browser_json(inner, limit):
+                if inner.origin_error:
+                    raise PermissionError('origin')
+                return inner.payload
+
+            def send_json(inner, status, body):
+                inner.response = (status, body)
+
+        self.handler = TestHandler()
+        self.handler.server = SimpleNamespace(approvals=self.store, lock=threading.Lock(), sessions={'11111111-1111-1111-1111-111111111111': {}}, remote_status=lambda: {'agent_id': 'local-id'})
+        self.handler.principal = Principal(kind='local_tool', authenticated=True, is_local=True, via='local')
+        self.handler.payload = {'session_id': '11111111-1111-1111-1111-111111111111', 'title': 'Confirm', 'metadata': {'fingerprint': 'f', 'version': 1}}
+        self.handler.origin_error = False
+        self.bump = patch('tatai.web.handlers.permissions._bump_board_events').start()
+        self.addCleanup(patch.stopall)
+
+    def test_create_requires_authentication_and_refuses_readonly_guest(self):
+        from tatai.web.auth import Principal, resolve_principal
+        for headers in ({}, {'X-Board-Token': 'wrong'}):
+            self.handler.principal, _ = resolve_principal(headers, board_token='valid', enforce=True)
+            self.handler.handle_post_approval_create()
+            self.assertEqual(self.handler.response[0], 401)
+        self.handler.principal = Principal(kind='share_guest', authenticated=True, is_local=False, via='share')
+        self.handler.handle_post_approval_create()
+        self.assertEqual(self.handler.response[0], 403)
+        self.assertEqual(self.store.list(), [])
+
+    def test_valid_board_token_creates_then_decides_and_reads_identity(self):
+        from tatai.web.auth import resolve_principal
+        self.handler.principal, _ = resolve_principal({'X-Board-Token': 'valid'}, board_token='valid', enforce=True)
+        self.handler.handle_post_approval_create()
+        status, body = self.handler.response
+        self.assertEqual(status, 201)
+        self.assertEqual(body['ticket_id'], body['ticket']['id'])
+        self.assertEqual(body['ticket']['metadata'], self.handler.payload['metadata'])
+        self.assertEqual(body['ticket']['actions'], ['approve', 'reject'])
+        self.handler.principal = __import__('tatai.web.auth', fromlist=['Principal']).Principal('browser', True, 'local')
+        self.handler.payload = {'decision': 'approve'}
+        self.handler.handle_post_approval_decide(body['ticket_id'])
+        self.assertEqual(self.handler.response[0], 200)
+        self.assertTrue(self.handler.response[1]['delivered'])
+        self.handler.handle_get_approval_detail(body['ticket_id'])
+        ticket = self.handler.response[1]
+        self.assertEqual(ticket['decided_by']['principal'], 'local_browser')
+        self.assertIsNone(ticket['decided_by']['device_id'])
+        self.handler.handle_post_approval_decide(body['ticket_id'])
+        self.assertEqual(self.handler.response[0], 409)
+        self.assertGreaterEqual(self.bump.call_count, 2)
+
+    def test_create_rejects_bad_payload_and_origin(self):
+        for fields in ({'session_id': ''}, {'session_id': 'bad id'}, {'session_id': 'x\x00'},
+                       {'title': 1}, {'summary': None}, {'metadata': []}, {'metadata': {'n': float('nan')}},
+                       {'options': []}, {'options': None}, {'expires_sec': True}, {'expires_sec': 0},
+                       {'expires_sec': float('inf')}, {'expires_sec': 604801}):
+            with self.subTest(fields=fields):
+                self.handler.payload = {'session_id': 's1', **fields}
+                self.handler.handle_post_approval_create()
+                self.assertEqual(self.handler.response[0], 400)
+        self.handler.origin_error = True
+        self.handler.handle_post_approval_create()
+        self.assertEqual(self.handler.response[0], 403)
+
+    def test_decision_identity_for_browser_remote_legacy_and_unknown(self):
+        from tatai.web.auth import Principal
+        for kind, local, authenticated, expected in (
+                ('browser', True, True, 'local_browser'), ('legacy', True, False, 'local_browser'),
+                ('remote_device', False, True, 'remote_device:phone'), ('share_guest', False, True, None)):
+            self.handler.principal = Principal(kind=kind, is_local=local, authenticated=authenticated,
+                                               via='local' if local else 'remote', device_id='phone')
+            self.assertTrue(self.handler._principal_decided_by()['principal'])
+        self.handler.principal = Principal(kind='unauthenticated', is_local=False, authenticated=False, via='remote')
+        self.handler.handle_post_approval_decide('missing')
+        self.assertEqual(self.handler.response[0], 404)
 
 
 if __name__ == '__main__':

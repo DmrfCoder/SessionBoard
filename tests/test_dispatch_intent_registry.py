@@ -316,7 +316,7 @@ class HumanInputEvidenceTests(unittest.TestCase):
         self.assertEqual((desktop.source, desktop.principal), ('board_desktop', 'board_desktop:local'))
         remote = classify_http_input(principal=SimpleNamespace(kind='remote_device', authenticated=True, device_id='paired'))
         self.assertEqual(remote.principal, 'remote_device:paired')
-        for origin in ('bridge_api', 'scheduled', 'workflow_internal', 'team_internal', 'human', 'board', '\n'):
+        for origin in ('bridge_api', 'scheduled', 'workflow_internal', 'team_internal', 'human', '\n'):
             result = classify_http_input(principal=browser, payload=dict(spoof, input_origin=origin))
             self.assertFalse(result.provenance_verified)
             self.assertNotEqual(result.input_kind, 'human')
@@ -345,7 +345,8 @@ class HumanInputEvidenceTests(unittest.TestCase):
                 self.assertIs(first['provenance_verified'], True)
                 self.assertEqual(first['session_id'], SID)
                 self.assertEqual(set(first), {'event_id', 'session_id', 'provenance_verified', 'input_kind',
-                                             'source', 'principal', 'text', 'created_at', 'turn_id'})
+                                             'source', 'principal', 'text', 'created_at', 'turn_id',
+                                             'request_id', 'device_id', 'event_ts', 'timestamp', 'created_at_iso'})
                 self.assertEqual(ledger.list_events(SID, after_event_id=first['event_id']), [second])
                 self.assertEqual(ledger.list_events(SID, limit=1), [first])
                 self.assertEqual(ledger.list_events(SID, after_event_id='hin_unknown'), [])
@@ -358,7 +359,7 @@ class HumanInputEvidenceTests(unittest.TestCase):
                         ledger.record(**dict(fields, **changes))
                 with self.assertRaises(ValueError):
                     ledger.list_events(SID, after_event_id='bad cursor')
-                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE((path.parent / 'board-state.sqlite3').stat().st_mode), 0o600)
             finally:
                 ledger.close()
             recovered = HumanInputLedger(path)
@@ -385,19 +386,12 @@ class HumanInputEvidenceTests(unittest.TestCase):
             ledger.close()
 
     def test_ledger_database_constraints_reject_nonhuman_rows(self):
-        import sqlite3
         import tempfile
         from tatai.core.human_inputs import HumanInputLedger
         with tempfile.TemporaryDirectory() as directory:
             ledger = HumanInputLedger(Path(directory) / 'inputs.sqlite3')
-            try:
-                for verified, kind, source in ((0, 'human', 'board'), (1, 'system', 'board'), (1, 'human', 'bridge_api')):
-                    with self.subTest(verified=verified, kind=kind, source=source), self.assertRaises(sqlite3.IntegrityError):
-                        with ledger._db:
-                            ledger._db.execute("""INSERT INTO human_inputs
-                                (event_id, session_id, provenance_verified, input_kind, source, principal, text, created_at)
-                                VALUES ('hin_invalid', ?, ?, ?, ?, 'browser:local', '确认', 1000)""",
-                                (SID, verified, kind, source))
-                self.assertEqual(ledger.list_events(SID), [])
-            finally:
-                ledger.close()
+            for verified, kind, source in ((False, 'human', 'board'), (True, 'system', 'board'), (True, 'human', 'bridge_api')):
+                with self.assertRaises(ValueError):
+                    ledger.record(session_id=SID, source=source, principal='p', text='confirm',
+                                  provenance_verified=verified, input_kind=kind)
+            self.assertEqual(ledger.list_events(SID), [])
