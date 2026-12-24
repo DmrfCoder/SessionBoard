@@ -312,24 +312,123 @@ def transcript_prefix_sig_v2(messages):
     return f'v2:{len(messages)}:{total_utf16_len}:{forward:08x}:{reverse:08x}'
 
 
-def _team_incremental_start(messages, index):
-    # Replay the live suffix and the adjacent reply, which may be reclassified
-    # as intermediate once the ledger receives another handoff or reply.
+def _window_turn_boundary(message):
+    return turn_triggers.is_turn_boundary_message(message) or (
+        isinstance(message, dict) and (message.get('kind') == 'mode_divider'
+        or turn_triggers._team_meta(message).get('kind') == 'mode_divider'))
+
+
+def _team_incremental_start(messages, index, *, include_previous=True):
+    if not include_previous:
+        # Keep the pv=2 replay offsets exactly as published.
+        while index > 0:
+            message = messages[index]
+            if not isinstance(message, dict) or (
+                    turn_triggers._team_meta(message).get('kind') != 'role_live'
+                    and message.get('worktree_conflict_state') != 'running'
+                    and message.get('event_state') not in {'queued', 'running'}):
+                break
+            index -= 1
+        previous = index
+        while (previous > 0 and isinstance(messages[previous], dict)
+               and turn_triggers._team_meta(messages[previous]).get('kind') == 'system'):
+            previous -= 1
+        if isinstance(messages[previous], dict) and turn_triggers._team_meta(messages[previous]).get('kind') == 'role_reply':
+            return previous
+        return index
+    # Live rows disappear at landing; adjacent replies can change classification.
     while index > 0:
         message = messages[index]
-        if not isinstance(message, dict) or (
-                turn_triggers._team_meta(message).get('kind') != 'role_live'
+        if _window_turn_boundary(message) or not isinstance(message, dict):
+            break
+        if (turn_triggers._team_meta(message).get('kind') not in {'role_live', 'system'}
                 and message.get('worktree_conflict_state') != 'running'
                 and message.get('event_state') not in {'queued', 'running'}):
             break
         index -= 1
-    previous = index
-    while (previous > 0 and isinstance(messages[previous], dict)
-           and turn_triggers._team_meta(messages[previous]).get('kind') == 'system'):
-        previous -= 1
-    if isinstance(messages[previous], dict) and turn_triggers._team_meta(messages[previous]).get('kind') == 'role_reply':
-        return previous
+    message = messages[index]
+    if isinstance(message, dict) and not _window_turn_boundary(message):
+        kind = turn_triggers._team_meta(message).get('kind')
+        if kind in {'handoff', 'gate', 'role_reply'}:
+            previous = index - 1
+            while previous >= 0 and not _window_turn_boundary(messages[previous]):
+                candidate = messages[previous]
+                if not isinstance(candidate, dict):
+                    break
+                previous_kind = turn_triggers._team_meta(candidate).get('kind')
+                if previous_kind == 'system':
+                    previous -= 1
+                    continue
+                if previous_kind == 'role_reply':
+                    index = previous
+                break
     return index
+
+
+def _bounded_window_start(messages, end, size, max_size):
+    start = max(0, end - size)
+    if start == end:
+        return start
+    for index in range(start, max(0, end - max_size) - 1, -1):
+        if _window_turn_boundary(messages[index]):
+            return index
+    return start
+
+
+def transcript_tail_window(data, tail, *, max_tail=None, align_turn=True):
+    """Return a bounded latest window without slicing off a nearby turn boundary."""
+    messages = data.get('messages') or []
+    total = len(messages)
+    tail = max(1, int(tail))
+    max_tail = min(max(tail * 2, tail), 120) if max_tail is None else max(tail, int(max_tail))
+    start = (_bounded_window_start(messages, total, tail, max_tail) if align_turn
+             else max(0, total - tail))
+    return dict(data, messages=messages[start:], start=start, window_start=start,
+                total=total, has_more=start > 0, window_reset=True)
+
+
+def transcript_before_page(data, before, limit, *, max_limit=None):
+    """Page backwards; the signature binds the page to the retained window."""
+    messages = data.get('messages') or []
+    total = len(messages)
+    end = min(total, max(0, int(before)))
+    limit = max(1, int(limit))
+    max_limit = min(max(limit * 2, limit), 120) if max_limit is None else max(limit, int(max_limit))
+    start = _bounded_window_start(messages, end, limit, max_limit)
+    return dict(data, page=True, messages=messages[start:end], start=start, end=end,
+                total=total, has_more=start > 0,
+                next_anchor_sig=transcript_prefix_sig_v2(messages[end:min(total, end + 3)]))
+
+
+def transcript_window_since(data, since, *, window_start=0, max_delta=None,
+                            tail_fallback=None, protocol_version=3):
+    """Replay only the changed suffix, resetting stale windows in the same response."""
+    messages = data.get('messages') or []
+    total = len(messages)
+    since = max(0, int(since))
+    window_start = max(0, int(window_start))
+    anchor = min(since, total)
+    start = 0
+    if anchor:
+        last = messages[anchor - 1]
+        if isinstance(last, dict) and isinstance(last.get('team_meta'), dict):
+            start = _team_incremental_start(messages, anchor - 1)
+        else:
+            for index in range(anchor - 1, -1, -1):
+                if _window_turn_boundary(messages[index]):
+                    start = index
+                    break
+    if (window_start > total or start < window_start
+            or (max_delta is not None and total - start > max_delta)):
+        if tail_fallback is not None and tail_fallback > 0:
+            return transcript_tail_window(data, tail_fallback, align_turn=protocol_version >= 3)
+    result = dict(data, messages=messages[start:], start=start, window_start=window_start,
+                  total=total, has_more=window_start > 0,
+                  window_sig=transcript_prefix_sig_v2(messages[window_start:start]))
+    if window_start == 0:
+        result.update(prefix_sig=transcript_prefix_sig(messages[:start]),
+                      prefix_sig_v2=transcript_prefix_sig_v2(messages[:start]))
+    return result
 
 
 def transcript_since(data, since, *, protocol_version=1):
@@ -348,7 +447,7 @@ def transcript_since(data, since, *, protocol_version=1):
         return data
     last = messages[since - 1]
     if protocol_version >= 2 and isinstance(last, dict) and isinstance(last.get('team_meta'), dict):
-        start = _team_incremental_start(messages, since - 1)
+        start = _team_incremental_start(messages, since - 1, include_previous=protocol_version >= 3)
     else:
         start = 0
         for index in range(since - 1, -1, -1):

@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
+import logging
 import os
 import re
 import shlex
@@ -19,7 +20,7 @@ import cli_continuations
 import followup_outbox
 import session_hosts
 
-from tatai.core import archive_bridge, hook_protocol, teams
+from tatai.core import archive_bridge, hook_protocol, human_inputs, teams
 from tatai.core.write_attribution import is_readonly_shell_command
 
 INITIAL_ENTRY_TIMEOUT = 5.0
@@ -1370,6 +1371,44 @@ def request_policy(board, event, *, require_response=False):
     if browser_block:
         return {'block': local_block, 'enforced': enforce}
     prompt_entry = name in _PROMPT_ENTRY_EVENTS and not event.get('_legacy_question_reply')
+    # Keep the normalizer pure: only the verified native new-turn entry writes evidence.
+    user_input = payload['user_input']
+    turn = payload['turn']
+    if (prompt_entry and not is_deploy and not event.get('subagent')
+            and not payload.get('team_worker') and not payload.get('is_team_worker')
+            and not payload.get('is_team_session') and not payload.get('workflow_request_id')
+            and not payload.get('workflow_read_only')
+            and turn.get('is_new_user_turn') is True
+            and (user_input.get('resolution') == 'host_native' and (event.get('source') in {'desktop_native', 'host_native', 'desktop', 'app', 'user_explicit', 'terminal'}
+                 or (event.get('provider') and not event.get('cli_runner') and not event.get('board_driven_turn'))))
+            and user_input.get('kind') == 'human' and user_input.get('source') == 'desktop_native'
+            and isinstance(user_input.get('text'), str) and user_input['text'].strip()):
+        try:
+            ledger = human_inputs.board_human_inputs(board)
+            if ledger is not None:
+                turn_id = turn.get('turn_id')
+                ledger.record(session_id=payload['session_id'], source='desktop_native',
+                              principal=f"desktop_native:{payload['provider']}", text=user_input['text'],
+                              turn_id=turn_id, dedupe_key=f'native:{turn_id}' if turn_id else None)
+        except Exception:
+            logging.getLogger(__name__).exception('Could not record native human input')
+    # App conversations can bind asynchronously after the create HTTP response.
+    try:
+        with board.lock:
+            launches = vars(board).get('antigravity_launches') or {}
+            initial_inputs = [(info.get('human_input_classification'), info.get('prompt'))
+                              for info in launches.values() if isinstance(info, dict)
+                              and info.get('session_id') == payload['session_id']]
+        for classification, text in initial_inputs:
+            if (classification is not None and classification.provenance_verified is True
+                    and isinstance(text, str) and text.strip()):
+                ledger = human_inputs.board_human_inputs(board)
+                if ledger is not None:
+                    sid = payload['session_id']
+                    ledger.record(session_id=sid, source=classification.source, principal=classification.principal,
+                                  text=text, dedupe_key=f'thread:{sid}')
+    except Exception:
+        logging.getLogger(__name__).exception('Could not record bound App initial input')
     jit_event = _prompt_entry_event(payload['provider'])
     allow_jit = name == 'PreToolUse' and not enforce and not local_block and not is_deploy
     calls = []

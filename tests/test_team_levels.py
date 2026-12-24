@@ -764,8 +764,8 @@ class TeamLevelTests(unittest.TestCase):
         self.assertEqual(p_arch.count('mode="research" 仅静态只读（待证问题/停止条件/锚点）'), 1)
 
     def test_coordinator_prompt_compactness_and_auto_chain_contract(self):
-        # Explicit Aiden model prefixes add 36 characters to the six-role roster.
-        for rid, max_len in (('2-2', 3636), ('3-1', 3536)):
+        # Explicit Aiden model prefixes (+36) and cross-session dispatch hint (+91 on tatai-v1).
+        for rid, max_len in (('2-2', 3736), ('3-1', 3636)):
             with self.subTest(role=rid):
                 prompt, _ = teams.build_worker_prompt_with_delta(
                     self.sid, self.cfg, self.roles[rid], '', allow_delegation=True, is_coordinator=True,

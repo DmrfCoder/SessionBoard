@@ -13,8 +13,6 @@ from .schema import (
 
 _PATH_FIELDS = ('cwd', 'project_root', 'repo_root', 'worktree_path', 'project_name')
 _TOPIC_FIELDS = ('topic_id', 'topic_key', 'topic_title', 'group_name')
-_L4 = re.compile(r'(?<![a-z0-9])l4(?![a-z0-9])', re.I | re.ASCII)
-_L3 = re.compile(r'(?<![a-z0-9])l3(?![a-z0-9])', re.I | re.ASCII)
 _SELF_PROJECT = re.compile(r'(?<![a-z0-9])(?:personal[-_]?ai|agent[-_]loop)(?![a-z0-9])', re.I | re.ASCII)
 _SELF_TOPIC = re.compile(r'(?<![a-z0-9])agent-loop-[a-z0-9._-]+', re.I | re.ASCII)
 _FEISHU_SOURCES = ('feishu_group', 'feishu_dm', 'manual')
@@ -121,13 +119,6 @@ def evaluate_exclusion(session_ctx, *, blacklist=None):
     paths = _values(rows, (*_PATH_FIELDS, 'worktree_dir'))
     topics = _values(rows, _TOPIC_FIELDS) + _values((topic, archive), ('id', 'key', 'title'))
     segments = [segment for path in paths for segment in path.replace('\\', '/').split('/')]
-    titles = topics + _values(rows, ('archive_title', 'archive_topic_title'))
-    explicit_l4 = (
-        any(row.get('is_l4') is True for row in rows)
-        or any(value.casefold() == 'l4' for value in _values(rows, ('security_level', 'archive_level')))
-        or any(_L4.search(title) for title in titles)
-    )
-    non_l3_push = any('push_android' in segment.casefold() and not _L3.search(segment) for segment in segments)
     private = topic.get('excluded') is True or any(
         row.get(flag) is True for row in rows
         for flag in ('privacy_excluded', 'knowledge_excluded', 'exclude_from_todo')
@@ -146,12 +137,11 @@ def evaluate_exclusion(session_ctx, *, blacklist=None):
         or any(row.get('is_tower_agent_workspace') is True for row in rows)
     )
     reasons = tuple(reason for hit, reason in (
-        (explicit_l4, 'l4'), (non_l3_push, 'non_l3_push_android'),
         (private, 'privacy_or_knowledge_excluded'), (blacklisted, 'privacy_blacklist'),
         (personal, 'personalai_or_agent_loop'), (feishu, 'feishu_bridge'),
         (agent_workspace, 'tower_agent_workspace'),
     ) if hit)
-    return ExclusionDecision(bool(reasons), explicit_l4 or non_l3_push, personal or feishu or agent_workspace, reasons)
+    return ExclusionDecision(bool(reasons), False, personal or feishu or agent_workspace, reasons)
 
 
 def _suppressed(text):
@@ -222,8 +212,6 @@ def classify_natural_followup(session_ctx, *, assistant_text='', user_text='', m
 
 
 # These exits consume only metadata-approved content; never export raw transcripts.
-_PUSH_TOKEN = re.compile(r'[^\s`<>，。；！？、（）]*Push_Android[^\s`<>，。；！？、（）]*', re.I)
-_L3_PUSH_COMPONENT = re.compile(r'^Push_Android_L3[\w.-]*$', re.I)
 
 
 def _safe_completion_evidence(text):
@@ -231,12 +219,6 @@ def _safe_completion_evidence(text):
     text = re.sub(r'https?://[^\s/]+:[^\s/]+@[^\s<>`]+', '[REDACTED]', text, flags=re.I)
     text = re.sub(r'(?i)\bBearer\s+[^\s,;，。；`]+', '[REDACTED]', text)
     text = re.sub(r'(?i)(?:x-focus-ingest-token|token|secret|password|cookie)\s*[:=]\s*["\']?[^\s,;，。；`"\']+', '[REDACTED]', text)
-    def safe_path(match):
-        value = match.group()
-        components = value.replace('\\', '/').split('/')
-        return '' if any('push_android' in part.lower() and not _L3_PUSH_COMPONENT.fullmatch(part)
-                         for part in components) else value
-    text = _PUSH_TOKEN.sub(safe_path, text)
     text = re.sub(r'/(?:Users|home)/[^/\s]+/', '', text)
     text = re.sub(r'(?<![\d.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![\d.])', '', text)
     return text

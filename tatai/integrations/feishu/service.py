@@ -40,7 +40,7 @@ import observed_sessions
 
 from tatai import paths, storage
 from tatai.core import schedule_store, teams
-from tatai.core.approvals import store as approval_store
+from tatai.core.approvals import model as approval_model, store as approval_store
 from tatai.core.followup_state import _clear_settled_followup
 from tatai.core.transcripts import read_transcript
 from tatai.hosts.antigravity.state import antigravity_waits
@@ -1736,7 +1736,9 @@ class FeishuService:
             return
         ev_type = event.get('type')
         ticket = event.get('ticket')
-        if not isinstance(ticket, dict) or not ticket.get('id'):
+        if not isinstance(ticket, dict) or not ticket.get('id') or approval_model.is_business_ticket(ticket):
+            return
+        if ticket.get('channel') == 'external':
             return
         if ev_type == approval_store.EVENT_CREATED:
             self._submit_work(self._sync_approval_created, dict(ticket))
@@ -1798,6 +1800,8 @@ class FeishuService:
         }
 
     def _sync_approval_created(self, ticket):
+        if approval_model.is_business_ticket(ticket):
+            return
         with self._lock:
             channel = self._ready_channel()
             settings = dict(self._settings)
@@ -1850,6 +1854,8 @@ class FeishuService:
         self._save_state()
 
     def _sync_approval_updated(self, ticket):
+        if approval_model.is_business_ticket(ticket):
+            return
         tid = ticket['id']
         with self._state_lock:
             entry = dict(self._state.setdefault('approvals', {}).get(tid) or {})
@@ -1951,6 +1957,10 @@ class FeishuService:
         return ActionReply(toast, 'success', Notice('question', updated_data))
 
     def _handle_approval_action(self, action):
+        store = getattr(self.board, 'approvals', None)
+        ticket = store.get(action.ref_id) if store is not None else None
+        if approval_model.is_business_ticket(ticket):
+            return ActionReply('请在看板处理业务授权', 'error')
         with self._lock:
             settings = dict(self._settings)
         allowed, reason = is_operator_allowed(settings, action.operator)

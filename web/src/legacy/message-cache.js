@@ -37,6 +37,8 @@ function mergeMessageCacheMeta(previous={},next={}){
   }
 }
 
+const IDB_MAX_CACHED_MESSAGES=80;
+
 // Conversations already opened render at once; later reads fetch only what changed.
 function createMessageCache(store,limit){
   const memory=new Map();
@@ -99,7 +101,8 @@ function createMessageCache(store,limit){
       if(reads.get(key)!==read||!Array.isArray(entry?.messages))return memory.get(key)||null;
       const openedAt=recentOpens.get(key)||0;
       const meta=mergeMessageCacheMeta(entry,{openedAt,accessedAt:openedAt});
-      const loaded=updateSource(key,{...entry,...mergeMessageCacheMeta(meta,read.touch)},read.source);
+      const windowStart=Number.isInteger(entry.windowStart)?entry.windowStart:0;
+      const loaded=updateSource(key,{...entry,windowStart,total:entry.total??windowStart+entry.messages.length,...mergeMessageCacheMeta(meta,read.touch)},read.source);
       remember(key,loaded,read.prefetchScope);
       return loaded
     },()=>memory.get(key)||null).finally(()=>{
@@ -110,16 +113,18 @@ function createMessageCache(store,limit){
     reads.set(key,read);
     return read
   }
-  function saveByKey(key,messages,revision,stamp,{source,prefetchScope}={}){
+  function saveByKey(key,messages,revision,stamp,{source,prefetchScope,windowStart=0,total=windowStart+messages.length}={}){
     const savedAt=Date.now(),previous=memory.get(key);
     const openedAt=source==='user'?savedAt:(recentOpens.get(key)||previous?.openedAt||0);
     const accessedAt=source==='user'||source==='active'?savedAt:openedAt;
     const meta=mergeMessageCacheMeta(previous,{source,openedAt,accessedAt});
     if(source==='user')recordRecentOpen(key,meta.openedAt);
-    const entry={messages,revision,stamp,savedAt,...meta};
+    const entry={messages,revision,stamp,savedAt,windowStart,total,...meta};
     if(!remember(key,entry,prefetchScope))return;
     reads.delete(key);
-    try{store?.put(key,entry,limit)?.catch?.(()=>{})}catch(e){}
+    const trimmed=Math.max(0,messages.length-IDB_MAX_CACHED_MESSAGES);
+    const persisted={...entry,messages:trimmed?messages.slice(trimmed):messages,windowStart:windowStart+trimmed};
+    try{store?.put(key,persisted,limit)?.catch?.(()=>{})}catch(e){}
   }
   return{
     peek(id){return memory.get(scopedKey(id))||null},
@@ -236,16 +241,40 @@ function prefixSigV2(list){
   return 'v2:'+list.length+':'+total+':'+hex(forward)+':'+hex(reverse)
 }
 
-function mergeMessages(old,data){
+function mergeMessages(old,data,windowStart=0){
+  if(data.window_reset===true)return data.messages||[];
   if(!Number.isInteger(data.start))return data.messages||[];
-  if(data.start<0||data.start>old.length)return null;
-  if(data.unchanged===true&&data.prefix_sig_v2===undefined&&data.start===old.length)return old;
-  const prefix=old.slice(0,data.start);
-  if(data.prefix_sig_v2!==undefined){
+  if(data.start<0)return null;
+  // Pre-window servers can still send a complete transcript.
+  if(windowStart>0&&data.start===0&&data.window_start===undefined)return data.messages||[];
+  if(!old.length&&data.start>0&&!data.unchanged&&(arguments.length>=3||data.window_start!==undefined))return data.messages||[];
+  if(data.window_start!==undefined&&data.window_start!==windowStart)return null;
+  const localStart=data.start-windowStart;
+  if(localStart<0||localStart>old.length)return null;
+  if(arguments.length===2&&data.unchanged===true&&data.prefix_sig_v2===undefined&&data.start===old.length)return old;
+  const prefix=old.slice(0,localStart);
+  if(data.window_sig!==undefined){
+    if(prefixSigV2(prefix)!==data.window_sig)return null;
+  }else if(data.prefix_sig_v2!==undefined){
     if(prefixSigV2(prefix)!==data.prefix_sig_v2)return null;
   }else if(data.prefix_sig!==undefined&&prefixSig(prefix)!==data.prefix_sig)return null;
-  if(data.unchanged===true)return data.start===old.length?old:null;
+  if(data.unchanged===true)return localStart===old.length?old:null;
   return prefix.concat(data.messages||[])
+}
+
+function mergeOlderMessagePage(currentMessages,currentWindowStart,pageData){
+  if(!Array.isArray(pageData.messages))return null;
+  if(pageData.page!==true){
+    if(pageData.window_reset===true||pageData.start>0||pageData.unchanged)return null;
+    const anchor=pageData.messages.slice(currentWindowStart,currentWindowStart+Math.min(3,currentMessages.length));
+    if(prefixSigV2(anchor)!==prefixSigV2(currentMessages.slice(0,3)))return null;
+    return {messages:pageData.messages,windowStart:0,total:pageData.total??pageData.messages.length,hasMore:false}
+  }
+  if(pageData.end!==currentWindowStart||!Number.isInteger(pageData.start)||pageData.start<0
+    ||pageData.start>=pageData.end||pageData.messages.length!==pageData.end-pageData.start)return null;
+  if(pageData.next_anchor_sig!==prefixSigV2(currentMessages.slice(0,Math.min(3,currentMessages.length))))return null;
+  return {messages:pageData.messages.concat(currentMessages),windowStart:pageData.start,
+    total:pageData.total??currentWindowStart+currentMessages.length,hasMore:pageData.has_more??pageData.start>0}
 }
 
 function idbConversationStore(){

@@ -27,3 +27,7 @@ let modelCatalog=[],chosenModel='',chosenEffort='',settingsSignature='';
 let questionGroups=[],questionSignature="",questionConnected=false;
 const questionDrafts=new Map(),questionSends=new Map();
 const numberFormat=new Intl.NumberFormat('zh-CN');
+
+// Absolute transcript window; older history is loaded on demand.
+let serverWindowStart=0,serverTotalMessages=0,hasOlderMessages=false,loadingOlderMessages=false,olderMessagesError='';
+function conversationTotalCount(){return (typeof serverWindowStart==='number'?serverWindowStart:0)+(Array.isArray(serverMessages)?serverMessages.length:0)}

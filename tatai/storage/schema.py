@@ -1,6 +1,6 @@
 """Schema version registry and DDL for `<DATA_DIR>/board-state.sqlite3`."""
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 DB_FILENAME = 'board-state.sqlite3'
 BACKUP_DIRNAME = 'json-backups'
 
@@ -316,6 +316,29 @@ CREATE INDEX IF NOT EXISTS idx_todo_sink_sessions_active
     ON todo_sink_sessions(pushed_active, updated_at DESC);
 '''
 
+SCHEMA_V6_NAME = 'human_input_events_table'
+
+SCHEMA_V6_DDL = '''
+CREATE TABLE IF NOT EXISTS human_input_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    session_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('board', 'board_desktop', 'desktop_native')),
+    input_kind TEXT NOT NULL CHECK (input_kind = 'human'),
+    provenance_verified INTEGER NOT NULL CHECK (provenance_verified = 1),
+    principal TEXT NOT NULL DEFAULT '',
+    device_id TEXT,
+    text TEXT NOT NULL,
+    event_ts REAL NOT NULL,
+    created_at TEXT NOT NULL,
+    turn_id TEXT,
+    UNIQUE (session_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_human_input_events_session_seq
+    ON human_input_events(session_id, seq ASC);
+'''
+
 DATA_TABLES = (
     'observed_sessions',
     'created_threads',
@@ -338,6 +361,7 @@ DATA_TABLES = (
     'todo_sink_meta',
     'todo_sink_outbox',
     'todo_sink_sessions',
+    'human_input_events',
 )
 
 MIGRATIONS = (
@@ -346,6 +370,7 @@ MIGRATIONS = (
     (3, SCHEMA_V3_NAME, SCHEMA_V3_DDL),
     (4, SCHEMA_V4_NAME, SCHEMA_V4_DDL),
     (5, SCHEMA_V5_NAME, SCHEMA_V5_DDL),
+    (6, SCHEMA_V6_NAME, SCHEMA_V6_DDL),
 )
 
 

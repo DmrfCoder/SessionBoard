@@ -41,11 +41,17 @@ ENV_STATUSLINE_DATA_DIR = 'SESSION_BOARD_DATA_DIR'  # read by the copied statusl
 ENV_CLI_RUNNER = 'SESSION_BOARD_CLI_RUNNER'
 ENV_CLI_PROVIDER = 'SESSION_BOARD_CLI_PROVIDER'
 ENV_ROOT_SESSION = 'SESSION_BOARD_ROOT_SESSION'
+ENV_DISPATCH_SCRIPT = 'TOWER_DISPATCH_SCRIPT'
+ENV_SOURCE_SESSION = 'TOWER_SESSION_ID'
+ENV_TEAM_ROOT_SESSION = 'TOWER_TEAM_ROOT_SESSION'
+ENV_TEAM_ROLE_ID = 'TOWER_TEAM_ROLE_ID'
+ENV_TEAM_ROLE_MENTION = 'TOWER_TEAM_ROLE_MENTION'
 ENV_AGY_LAUNCH_ID = 'SESSION_BOARD_AGY_LAUNCH_ID'
 RUNNER_IDENTITY_ENV_KEYS = frozenset(
     f'{prefix}_{suffix}'
     for prefix in ('SESSION_BOARD', 'TATAI', 'TOWER')
-    for suffix in ('CLI_RUNNER', 'CLI_PROVIDER', 'ROOT_SESSION', 'AGY_LAUNCH_ID')
+    for suffix in ('CLI_RUNNER', 'CLI_PROVIDER', 'ROOT_SESSION', 'AGY_LAUNCH_ID',
+                   'SESSION_ID', 'TEAM_ROOT_SESSION', 'TEAM_ROLE_ID', 'TEAM_ROLE_MENTION', 'DISPATCH_SCRIPT')
 )
 ENV_GATEWAY_HOST = 'BOARD_GATEWAY_HOST'
 ENV_GATEWAY_PORT = 'BOARD_GATEWAY_PORT'
@@ -71,3 +77,27 @@ TRAE_SOCKET_PREFIX = 'session-board-trae-'  # trae_integration.SOCKET_PREFIX
 
 # Bundle identifier of the temporary bundle used to render the Antigravity logo.
 LOGO_BUNDLE_ID = 'session-board.antigravity.logo'
+
+
+# Host launchers construct their runners synchronously. Context-local defaults let
+# team resumes carry provenance without changing the public single-host APIs.
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+_runner_dispatch_identity = ContextVar('runner_dispatch_identity', default={})
+
+
+def runner_dispatch_identity():
+    return dict(_runner_dispatch_identity.get())
+
+
+@contextmanager
+def team_runner_identity(*, team_root_session_id, team_role_id, team_role_mention):
+    token = _runner_dispatch_identity.set(dict(
+        team_root_session_id=team_root_session_id, team_role_id=team_role_id,
+        team_role_mention=team_role_mention,
+    ))
+    try:
+        yield
+    finally:
+        _runner_dispatch_identity.reset(token)

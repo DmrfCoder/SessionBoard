@@ -21,6 +21,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -49,13 +50,19 @@ from tatai.core.board import board_archived
 from tatai.core.dispatch import terminal_resume_command
 from tatai.core.events import _worktree_snapshot, board_signature, cached_host_stamp_probe, content_stamp
 from tatai.core.followup_state import _is_cli_runner, single_model_task_view
+from tatai.core.dispatch_provenance import (
+    enrich_dispatch_source, load_session_dispatch_sources, resolve_thread_dispatch, strip_internal_dispatch_fields,
+)
 from tatai.core.mid_turn import session_followup_wait_reason, session_supports_mid_turn_followup
 from tatai.core.outbox import build_session_outbox, list_unlanded_by_session
 from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.prompts import editable_prompt
 from tatai.core.quota_usage import HOSTS as QUOTA_HOSTS, WINDOWS as QUOTA_WINDOWS, valid_model_id
 from tatai.core.session_search import is_visible_session
-from tatai.core.transcripts import cached_transcript_snapshot, read_transcript, read_transcript_image, transcript_since
+from tatai.core.transcripts import (
+    cached_transcript_snapshot, read_transcript, read_transcript_image,
+    transcript_since, transcript_tail_window, transcript_before_page, transcript_window_since,
+)
 from tatai.core.uploads import UPLOADED_IMAGE_PATH_RE, uploaded_image_path
 from tatai.core.workspace import chat_folder
 from tatai.hosts.antigravity.app import (
@@ -98,6 +105,11 @@ NAMESPACED_MESSAGE_PATH_RE = re.compile('^/api/sessions/([a-z0-9][a-z0-9_-]{0,63
 NODE_HEALTH_RE = re.compile('^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/health$')
 NODE_MESSAGES_RE = re.compile('^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/messages$')
 NODE_FOLLOWUP_RE = re.compile('^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/followup$')
+HUMAN_INPUTS_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/human-inputs$')
+NODE_APPROVAL_CREATE_RE = re.compile(r'^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/approvals$')
+NODE_APPROVAL_DETAIL_RE = re.compile(r'^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/approvals/([A-Za-z0-9_-]{4,128})$')
+NODE_APPROVAL_DECIDE_RE = re.compile(r'^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/approvals/([A-Za-z0-9_-]{4,128})/decide$')
+NODE_HUMAN_INPUTS_RE = re.compile('^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/human-inputs$')
 ARCHIVE_BINDING_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive-binding$')
 IMAGE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/images/(\\d+)/(\\d+)$')
 UPLOAD_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/uploads$')
@@ -124,6 +136,7 @@ INTERRUPT_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]
 CONFIRMATION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation$')
 CONFIRMATION_RESOLVE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation/resolve$')
 SESSION_PERMISSION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/permission$')
+NODE_APPROVALS_RE = re.compile(r'^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/approvals$')
 APPROVAL_TICKET_PATH_RE = re.compile('^/api/approvals/([A-Za-z0-9_-]{4,128})$')
 APPROVAL_DECIDE_PATH_RE = re.compile('^/api/approvals/([A-Za-z0-9_-]{4,128})/decide$')
 FILE_PREVIEW_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/file$')
@@ -652,10 +665,14 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
     hidden_team_workers = teams.all_hidden_worker_session_ids()
     perms = board_permissions(server)
     pending_counts = {}
+    host_pending_counts = {}
     for ticket in board_approvals(server).pending():
         tsid = ticket.get('session_id')
         if tsid:
             pending_counts[tsid] = pending_counts.get(tsid, 0) + 1
+            from tatai.core.approvals.model import is_business_ticket
+            if not is_business_ticket(ticket):
+                host_pending_counts[tsid] = host_pending_counts.get(tsid, 0) + 1
     team_flags = teams.runtime_flags()
     team_ids, history_ids, single_targets = team_flags
     continuations_map = cli_continuations.all_continuations()
@@ -706,6 +723,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         pinned_map = dict(_board_dict(board_state, 'pinned_sessions'))
         custom_titles = dict(_board_dict(board_state, 'custom_titles'))
         session_topics = dict(_board_dict(board_state, 'session_topics'))
+        dispatch_sources = dict(_board_dict(board_state, 'session_dispatch_sources'))
         read_markers = dict(_board_dict(board_state, 'read_markers'))
         viewed_markers = dict(_board_dict(board_state, 'viewed_markers'))
         followups = {sid: dict(row) for sid, row in _board_dict(board_state, 'followups').items()
@@ -781,6 +799,8 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         data_dir = str(store.data_dir)
 
         def cold_row_key(task, sid):
+            if sid in dispatch_sources:
+                return None
             if sid in live_ids or single_targets.get(sid) or _session_has_live_state(task):
                 return None
             revision = row_revs.get(sid)
@@ -879,7 +899,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                 )
                 lookup_sids = list(dict.fromkeys([active_run_sid, *run_sids]))
                 task['pending_approvals'] = sum(pending_counts.get(sid, 0) for sid in lookup_sids)
-                task['needs_approval'] = bool(task['pending_approvals']) or any(
+                task['needs_approval'] = any(host_pending_counts.get(sid, 0) for sid in lookup_sids) or any(
                     followups.get(sid, {}).get('status') == 'needs_approval' for sid in lookup_sids
                 )
                 for sid in lookup_sids:
@@ -925,8 +945,10 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         else:
             task['permission_tier'] = perms.effective_tier_for(ep, native_sid)
             task['permission_override'] = None if perms.allowed_tiers(ep) == (TIER_HOST,) else perms.session_override(native_sid)
-        pcount = pending_counts.get(native_sid, 0)
+        pcount = pending_counts.get(sid, 0) + (pending_counts.get(native_sid, 0) if native_sid != sid else 0)
         task['pending_approvals'] = pcount
+        if pcount > 0:
+            task['needs_approval'] = True
         task['effective_transport'] = effective_session_transport(
             task, antigravity_mode=agy_mode, transcript_path=tpath_hint, rollout_path=rpath_hint, origin_info=origin_info,
         )
@@ -963,7 +985,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
             if not isinstance(state, dict):
                 state = None
             task['needs_approval'] = bool(state and state.get('status') == 'needs_approval')
-        if pcount > 0:
+        if host_pending_counts.get(native_sid, 0) > 0:
             task['needs_approval'] = True
         team_info = tpub = None
         if sid in team_ids or sid in history_ids:
@@ -1038,6 +1060,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                     total_wpcount = sum(pending_counts.get(worker_sid, 0) for worker_sid in external_worker_sids)
                     if total_wpcount > 0:
                         task['pending_approvals'] = pcount + total_wpcount
+                    if any(host_pending_counts.get(worker_sid, 0) for worker_sid in external_worker_sids):
                         task['needs_approval'] = True
         idle_team_projection = team_summaries is not None and tpub and tpub.get('status') != 'running'
         task['supports_mid_turn_followup'] = not idle_team_projection and session_supports_mid_turn_followup(
@@ -1067,6 +1090,11 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                                    slim=slim_list)
     for task in summaries:
         sid = task['session_id']
+        task.pop('dispatch_source', None)
+        if include_questions and dispatch_sources.get(sid):
+            task['dispatch_source'] = enrich_dispatch_source(
+                server, dispatch_sources[sid], custom_titles=custom_titles,
+                sessions_map=source_rows, archived_map=archived_sessions)
         if sid in goal_summaries:
             task['goal_ledger'] = goal_summaries[sid] if slim else goal_ledger.serialize_public_ledger(sid)
         else:
@@ -1128,6 +1156,13 @@ def _with_session_summary(handler, body, *, server=None):
         else:
             if summary is not None:
                 body['session'] = summary
+        if getattr(principal, 'kind', None) != 'share_guest':
+            board = server if server is not None else handler.server
+            source = load_session_dispatch_sources(board).get(sid)
+            if source:
+                body['dispatch_source'] = enrich_dispatch_source(board, source)
+                if isinstance(body.get('session'), dict):
+                    body['session']['dispatch_source'] = body['dispatch_source']
     return body
 
 
@@ -1243,7 +1278,7 @@ def _session_list_memory(server, child_ids=()):
         extra_state = {name: dict(_board_dict(state, name)) for name in (
             'pinned_sessions', 'claude_stop_requests', 'antigravity_stop_requests',
             'pending_cli_followups', 'rollout_paths', 'claude_transcripts', 'antigravity_transcripts',
-            'custom_titles', 'session_topics', 'read_markers', 'viewed_markers', 'archived_sessions',
+            'custom_titles', 'session_topics', 'session_dispatch_sources', 'read_markers', 'viewed_markers', 'archived_sessions',
         )}
         _, deploy_results, _ = worktree._main_deploy_state(server)
         deploy_results = dict(deploy_results)
@@ -2053,6 +2088,21 @@ def get_messages(self, path, match):
             self.send_json(400, {'error': 'tail must be a positive integer'})
             return
 
+    window_params = {}
+    for key, minimum in (('ws', 0), ('max_delta', 1), ('tail_fallback', 1), ('before', 0), ('limit', 1)):
+        values = query.get(key)
+        if values is None:
+            continue
+        try:
+            if len(values) != 1 or not re.fullmatch(r'[0-9]+', values[0]) or int(values[0]) < minimum:
+                raise ValueError
+            window_params[key] = int(values[0])
+        except ValueError:
+            self.send_json(400, {'error': key + ' must be a ' + ('nonnegative' if minimum == 0 else 'positive') + ' integer'})
+            return
+    window_start = window_params.get('ws', 0)
+    before = window_params.get('before')
+
     session_id = match.group(1)
     resolved_from = None
     with self.server.lock:
@@ -2100,13 +2150,14 @@ def get_messages(self, path, match):
     except ValueError:
         since_int = -1
     raw = None
-    if tail is None and not (final_only or include_meta) and since_param and rev_param and stamp_param == str(stamp):
+    if not (final_only or include_meta) and stamp_param == str(stamp) and (tail is not None or before is not None or (since_param and rev_param)):
         cached = cached_transcript_snapshot(
             self.server, session_id, has_history=has_history,
             ledger_only=task is None, include_question_cards=include_question_cards,
         )
-        if (cached is not None and since_int == cached['message_count']
-                and rev_param == str(cached['revision'])):
+        if (cached is not None and (tail is not None or before is not None or (
+                since_int == cached['message_count'] and 0 <= window_start <= cached['message_count']
+                and rev_param == str(cached['revision'])))):
             if task and task.get('is_repo_integrator'):
                 # This snapshot validates each child version, source title and pending outbox entry.
                 raw = cached['result']
@@ -2151,13 +2202,23 @@ def get_messages(self, path, match):
         raw = dict(raw, messages=concise_messages(raw_messages, running=running))
 
     messages = raw.get('messages') or []
-    unchanged = (tail is None and since_int == len(messages) and rev_param == str(raw.get('revision', ''))
+    unchanged = (tail is None and before is None and 0 <= window_start <= len(messages) and since_int == len(messages) and rev_param == str(raw.get('revision', ''))
                  and bool(rev_param) and stamp_param == str(stamp))
-    if tail is not None:
+    if before is not None:
+        data = transcript_before_page(raw, before, window_params.get('limit', 40))
+    elif tail is not None and protocol_version >= 3:
+        data = transcript_tail_window(raw, tail)
+    elif tail is not None:
         start = max(0, len(messages) - tail)
         data = dict(raw, messages=messages[start:], start=start, total=len(messages))
     elif unchanged:
-        data = dict(raw, messages=[], start=len(messages), total=len(messages), unchanged=True)
+        data = dict(raw, messages=[], start=len(messages), total=len(messages), unchanged=True,
+                    window_start=window_start, has_more=window_start > 0)
+    elif since_param and (protocol_version >= 3 or any(key in window_params for key in ('ws', 'max_delta', 'tail_fallback'))):
+        data = transcript_window_since(raw, since_int, window_start=window_start,
+                                       max_delta=window_params.get('max_delta'),
+                                       tail_fallback=window_params.get('tail_fallback'),
+                                       protocol_version=protocol_version)
     else:
         data = transcript_since(raw, since_param, protocol_version=protocol_version)
         if final_only:
@@ -2200,6 +2261,11 @@ def get_messages(self, path, match):
             session_id, meta_task, state, has_history=has_history, converted=converted,
             updated_at=(info or {}).get('updated_at'), resolved_from=resolved_from,
         )
+        if not is_guest:
+            source = load_session_dispatch_sources(self.server).get(session_id)
+            if source:
+                meta['dispatch_source'] = enrich_dispatch_source(self.server, source,
+                    custom_titles=load_custom_titles(self.server))
         data = dict(data, session_meta=meta)
     if include_pending_questions and task is not None:
         questions = _session_questions(self, session_id) or {}
@@ -2571,6 +2637,8 @@ def post_threads(self, path, match):
         payload = self.read_browser_json(MAX_PROMPT_BODY)
         if not isinstance(payload, dict):
             raise ValueError('payload')
+        strip_internal_dispatch_fields(payload)
+        resolve_thread_dispatch(self, payload)
         mode = payload.get('worktree_mode', 'auto')
         if mode not in ('direct', 'worktree', 'wait_main', 'auto', 'readonly_main'):
             raise ValueError('worktree_mode')
@@ -2616,6 +2684,11 @@ def post_followup(self, path, match):
             if payload.get('referenced_sessions'):
                 raise worktree.WorktreeRequestError('主仓排查不支持引用其他会话')
             status, body = worktree_integrator.handle_followup(self.server, sid, payload)
+            if status == 202:
+                provenance = self._resolve_followup_provenance(payload)
+                if provenance['provenance_verified'] is True:
+                    self._record_verified_human_input(sid, payload.get('client_request_id') or str(uuid.uuid4()),
+                                                      (payload.get('prompt') or '').strip(), provenance)
         except worktree.WorktreeRequestError as exc:
             self.send_json(exc.status, exc.body)
             return
@@ -2800,6 +2873,30 @@ def put_session_permission(self, path, match):
     from tatai.core import teams
     sid = match.group(1)
     self.handle_put_session_permission(teams.resolve_single_model_target(sid) or sid)
+
+
+def post_approvals(self, path, match):
+    self.handle_post_approvals()
+
+
+def get_human_inputs(self, path, match):
+    self.handle_get_session_human_inputs(match.group(1))
+
+
+def get_node_approvals(self, path, match):
+    self.handle_node_approvals_list(match.group(1))
+
+
+def get_node_approval_detail(self, path, match):
+    self.handle_node_approval_detail(match.group(1), match.group(2))
+
+
+def post_node_approvals(self, path, match):
+    self.handle_node_approval_create(match.group(1))
+
+
+def get_node_human_inputs(self, path, match):
+    self.handle_node_human_inputs(match.group(1), match.group(2))
 
 
 def get_approvals(self, path, match):
@@ -3154,6 +3251,29 @@ def post_team_control_invoke(self, path, match):
     invoke_control_tool(self, path, match)
 
 
+def post_approval_create(self, path, match):
+    self.handle_post_approval_create()
+
+
+def get_human_inputs(self, path, match):
+    self.handle_get_human_inputs(match.group(1))
+
+
+def post_node_approval_create(self, path, match):
+    self.handle_node_approval_create(match.group(1))
+
+
+def get_node_approval_detail(self, path, match):
+    self.handle_node_approval_detail(match.group(1), match.group(2))
+
+
+def post_node_approval_decide(self, path, match):
+    self.handle_node_approval_decide(match.group(1), match.group(2))
+
+
+def get_node_human_inputs(self, path, match):
+    self.handle_node_human_inputs(match.group(1), match.group(2))
+
 GET_ROUTES = [
     *CAPABILITY_GET_ROUTES,
     *EXTENSION_PANEL_GET_ROUTES,
@@ -3181,6 +3301,10 @@ GET_ROUTES = [
     (lambda path: path == '/api/hosts', get_hosts),
     (lambda path: path == '/api/permissions', get_permissions),
     (lambda path: path == '/api/approvals', get_approvals),
+    (lambda path: HUMAN_INPUTS_PATH_RE.fullmatch(path), get_human_inputs),
+    (lambda path: NODE_APPROVALS_RE.fullmatch(path), get_node_approvals),
+    (lambda path: NODE_APPROVAL_DETAIL_RE.fullmatch(path), get_node_approval_detail),
+    (lambda path: NODE_HUMAN_INPUTS_RE.fullmatch(path), get_node_human_inputs),
     (lambda path: APPROVAL_TICKET_PATH_RE.fullmatch(path), get_approval_detail),
     (lambda path: path == '/api/sessions', get_sessions),
     (lambda path: path == '/api/sessions/search', get_session_search),
@@ -3237,6 +3361,9 @@ def post_todo_sink_reconcile(self, path, match):
 
 
 POST_ROUTES = [
+    (lambda path: path == '/api/approvals', post_approval_create),
+    (lambda path: NODE_APPROVAL_CREATE_RE.fullmatch(path), post_node_approval_create),
+    (lambda path: NODE_APPROVAL_DECIDE_RE.fullmatch(path), post_node_approval_decide),
     *CAPABILITY_POST_ROUTES,
     (lambda path: path == '/api/todo-sink/reconcile', post_todo_sink_reconcile),
     *EXTENSION_PANEL_POST_ROUTES,
@@ -3266,6 +3393,7 @@ POST_ROUTES = [
     (lambda path: FOLLOWUP_PATH_RE.fullmatch(path), post_followup),
     (lambda path: INTERRUPT_PATH_RE.fullmatch(path), post_interrupt),
     (lambda path: CONFIRMATION_RESOLVE_PATH_RE.fullmatch(path), post_confirmation_resolve),
+    (lambda path: path == '/api/approvals', post_approvals),
     (lambda path: APPROVAL_DECIDE_PATH_RE.fullmatch(path), post_approval_decide),
     (lambda path: APPROVAL_PATH_RE.fullmatch(path), post_approval),
     (lambda path: QUESTIONS_PATH_RE.fullmatch(path), post_questions),

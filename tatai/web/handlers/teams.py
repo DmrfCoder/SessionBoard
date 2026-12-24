@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import time
+from tatai.core.dispatch_provenance import set_session_dispatch_source, enrich_dispatch_source
 import uuid
 
 from app_server_bridge import query_app_server
@@ -12,7 +13,8 @@ import claude_launch
 import folder_picker
 
 from tatai import identity, paths
-from tatai.core import goal_ledger, team_orchestrator, teams, turn_triggers
+from tatai.core import hook_protocol, goal_ledger, team_orchestrator, teams, turn_triggers
+from tatai.core.permissions import _scheduled_launch
 from tatai.core.observed import persist_observed
 from tatai.core.followup_state import session_busy, single_model_task_view
 from tatai.core.prompts import append_referenced_sessions_prompt
@@ -175,6 +177,8 @@ class TeamHandlers:
     def handle_create_team_session(self, payload, *, launch=None):
         from tatai.web.routes import _notify_board_changed, _with_session_summary
 
+        from tatai.web.handlers.followups import classify_handler_input, record_verified_input
+        classification = classify_handler_input(self, payload, scheduled=_scheduled_launch.get())
         respond = launch.respond if launch else self.send_json
         try:
             prompt = (payload.get('prompt') or '').strip()
@@ -187,7 +191,8 @@ class TeamHandlers:
             if not isinstance(raw_team, dict):
                 catalog = teams.load_catalog()
                 presets = catalog.get('presets') or []
-                preset_id = payload.get('presetId')
+                from tatai.web.handlers.sessions import load_ui_preferences
+                preset_id = payload.get('presetId') or load_ui_preferences(self.server).get('last_team_preset_id')
                 chosen = next((p for p in presets if p['id'] == preset_id), None) or (presets[0] if presets else None)
                 if not chosen:
                     raise ValueError('请先配置至少一个协同编队')
@@ -270,6 +275,12 @@ class TeamHandlers:
         try:
             context_block, references = build_referenced_sessions_context(self.server, resolved_refs)
             teams.enable_team_session(session_id, team_cfg, virtual_root=True)
+            request_id = payload.get('client_request_id') or str(uuid.uuid4())
+            hook_protocol.register_dispatch_intent(
+                self.server, session_id=session_id, request_id=request_id, raw_text=prompt,
+                delivered_prompt=append_referenced_sessions_prompt(prompt, context_block),
+                input_kind=classification.input_kind, source=classification.source, provider='team',
+            )
             team_orchestrator.start_team_turn(
                 self.server,
                 session_id,
@@ -278,6 +289,7 @@ class TeamHandlers:
                 user_meta={'referenced_sessions': references} if references else None,
                 image_paths=adopted_paths,
                 image_ids=image_ids,
+                request_id=request_id,
             )
         except Exception as exc:
             with self.server.lock:
@@ -294,6 +306,9 @@ class TeamHandlers:
             respond(503, {'error': f'启动协同编队失败：{str(exc)[:300]}'})
             return
 
+        record_verified_input(self.server, classification, session_id, prompt,
+                              dedupe_key=f'thread:{session_id}')
+        set_session_dispatch_source(self.server, session_id, payload.get('_resolved_dispatch_source'))
         _notify_board_changed(self.server)
         body = {
             'threadId': session_id,
@@ -301,6 +316,8 @@ class TeamHandlers:
             'pending': False,
             'team': teams.public_session_info(session_id),
         }
+        if payload.get('_resolved_dispatch_source'):
+            body['dispatch_source'] = enrich_dispatch_source(self.server, payload['_resolved_dispatch_source'])
         respond(201, body if launch else _with_session_summary(self, body))
 
     def handle_get_session_team(self, session_id):

@@ -11,6 +11,8 @@ import {
 import {createApprovalCardsRenderer} from './cards.js';
 import {
   hasTicketDetail,
+  isBusinessTicket,
+  isExternalTicket,
   isRestartCancelled,
   isTerminalState,
   viaLabel,
@@ -269,7 +271,7 @@ export function createApprovals({
   async function ensureTicketDetails(sessionId, tickets) {
     const generation = scopeGeneration;
     const pendingMissing = tickets.filter(
-      (ticket) => ticket?.state === 'pending' && !hasTicketDetail(ticket) && !detailRequested.has(ticket.id),
+      (ticket) => ticket?.state === 'pending' && !isExternalTicket(ticket) && !hasTicketDetail(ticket) && !detailRequested.has(ticket.id),
     );
     if (!pendingMissing.length) return;
     for (const ticket of pendingMissing) {
@@ -479,7 +481,7 @@ export function createApprovals({
     const original = (ticketsBySession.get(sid) || []).find(ticket => ticket.id === ticketId);
     if (original && original.state !== 'pending') return null;
     const isVisible = () => scope === deviceScope() && activeScope === scope && selectedSessionId === sid;
-    submittingDecisions.set(key, {scope, sid, ticketId});
+    submittingDecisions.set(key, {scope, sid, ticketId, business: isBusinessTicket(original)});
     cards.setNotice(ticketId, null);
     if (selectedSessionId === sid) renderCurrentStream();
 
@@ -500,15 +502,19 @@ export function createApprovals({
       const res = await decideApproval(net, ticketId, {
         decision,
         ...(typeof message === 'string' ? {message} : {}),
+        ...(isBusinessTicket(original) && ['draft_id', 'action_code', 'revision', 'payload_sha256'].some(key => original.metadata?.[key] !== undefined) ? {
+          sessionId: original.session_id,
+          metadata: Object.fromEntries(['draft_id', 'action_code', 'revision', 'payload_sha256'].map(key => [key, original.metadata?.[key]])),
+        } : {}),
       });
       result = res;
 
       if (res.ok) {
-        const ticket = res.data?.ticket || (original && {...original, state: decision.startsWith('deny') ? 'denied' : 'approved', decision, message, actions: []});
+        const ticket = res.data?.ticket || (original && {...original, state: isBusinessTicket(original) && !['draft_id', 'action_code', 'revision', 'payload_sha256'].some(key => original.metadata?.[key] !== undefined) ? 'decided' : (decision === 'reject' || decision.startsWith('deny')) ? 'denied' : 'approved', decision, message, actions: []});
         settle(ticket);
         if (scope !== deviceScope() || activeScope !== scope) return result;
         cards.clearDraft(ticketId);
-        if (res.data?.delivered === false) {
+        if (res.data?.delivered === false && !isBusinessTicket(ticket || original)) {
           const reason = ticket?.delivery || res.data?.message || t('approvals.hostDisconnected', undefined, '宿主连接已断开');
           cards.setNotice(ticketId, {
             type: 'warn',
@@ -610,8 +616,8 @@ export function createApprovals({
   function hasPendingTickets(sessionId) {
     if (!sessionId) return false;
     if (activeScope !== deviceScope()) return false;
-    if ([...submittingDecisions.values()].some(entry => entry.scope === activeScope && entry.sid === sessionId)) return true;
-    return decisionDisplay(sessionId, ticketsBySession.get(sessionId) || []).some(ticket => ticket?.state === 'pending');
+    if ([...submittingDecisions.values()].some(entry => entry.scope === activeScope && entry.sid === sessionId && !entry.business)) return true;
+    return decisionDisplay(sessionId, ticketsBySession.get(sessionId) || []).some(ticket => ticket?.state === 'pending' && !isBusinessTicket(ticket));
   }
 
   function getSessionTickets(sessionId) {

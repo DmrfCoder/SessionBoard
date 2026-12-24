@@ -668,7 +668,7 @@ test('a completed conversation keeps user source and skips fresh prefetch after 
   const h = createFullBoardFixture({
     initialTasks: [task],
     store: {get: async () => null, touch: (...args) => touches.push(args)},
-    fetchHandler: async url => boardReply(url.endsWith('/messages')
+    fetchHandler: async url => boardReply(url.split('?')[0].endsWith('/messages')
       ? {messages: [{role: 'assistant', text: '最新回复'}], revision: 2, stamp: 'done'} : {}),
   });
   h.scope.navigateToTask(SID_A);
@@ -802,7 +802,7 @@ test('pointerdown starts a delta read that the click reuses while keeping cached
   row.dispatchEvent({type: 'mouseenter', sourceCapabilities: {firesTouchEvents: true}});
   assert.equal(h.requests.length, 0, 'touch-generated hover does not prefetch');
   row.dispatchEvent({type: 'pointerdown', button: 0, pointerType: 'touch', isPrimary: true});
-  assert.equal(h.requests[0].url, `/api/sessions/${SID_A}/messages?since=2&rev=2&stamp=running&pv=2`);
+  assert.equal(h.requests[0].url, `/api/sessions/${SID_A}/messages?since=2&ws=0&max_delta=80&tail_fallback=40&rev=2&stamp=running&pv=3`);
 
   row.dispatchEvent({type: 'click', preventDefault() {}});
   assert.equal(messageRequests(h).length, 1);

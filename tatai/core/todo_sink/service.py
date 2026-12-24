@@ -468,8 +468,15 @@ class TodoSinkService:
                     # Recheck older durable entries before a retry can expose newly excluded data.
                     ctx = extract_session_context(self.board, item['event']['session_id'],
                                                   blacklist=config.privacy_blacklist, metadata_only=True)
-                    if (not ctx['exclusion_reasons'] or
-                            item['trigger_reason'] == 'l4_or_excluded'):
+                    if item['trigger_reason'] == 'l4_or_excluded':
+                        if ctx.get('exists') and not ctx['exclusion_reasons']:
+                            self.store.drop_outbox_item(item['store_key'], item['event_id'])
+                            if pending is not None:
+                                pending.pop(item['store_key'], None)
+                            continue
+                        safe.append(item)
+                        continue
+                    if not ctx['exclusion_reasons']:
                         safe.append(item)
                         continue
                     if pending is None:
@@ -540,6 +547,15 @@ class TodoSinkService:
             hidden_deploys = _hidden_deploys(self.board)
             for sid in targets:
                 raw_decision = self._decision(sid, config, now=now, hidden_deploys=hidden_deploys)
+                if sid in recent and raw_decision['kind'] != 'excluded':
+                    session_key = canonical_key_for(config.node, sid)
+                    for key, item in list(pending.items()):
+                        if (item['trigger_reason'] == 'l4_or_excluded'
+                                and (key == session_key or (is_watch_canonical_key(key)
+                                     and item['event']['session_id'] == sid and item['node'] == config.node))):
+                            pending.pop(key, None)
+                            if dry_run or self.store.drop_outbox_item(key, item['event_id']):
+                                totals['dropped'] += 1
                 decision = self._reconcile_decision(raw_decision, config, pending, recent=sid in recent, now=now)
                 if decision is not None:
                     totals[self._apply(decision, config, pending, now, now, dry_run=dry_run)] += 1

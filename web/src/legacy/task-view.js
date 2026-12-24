@@ -81,6 +81,52 @@ function renderDetailArchiveBinding(binding){
   el.hidden=false
 }
 
+function renderDetailDispatchSource(task){
+  const el=$('detail-dispatch-source');
+  if(!el)return;
+  const ds=task?.dispatch_source;
+  if(!ds||(typeof isShareGuest==='function'&&isShareGuest())){
+    el.hidden=true;el.textContent='';delete el.dataset.sig;return
+  }
+  const sourceId=typeof ds.source_session_id==='string'?ds.source_session_id:'';
+  const hasSource=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sourceId)
+    &&['team','session','schedule'].includes(ds.kind);
+  const canJump=hasSource&&(ds.source_exists!==false||(typeof tasks!=='undefined'&&Array.isArray(tasks)&&tasks.some(x=>x.session_id===sourceId)));
+  const role=ds.source_role_mention?'@'+ds.source_role_mention:'';
+  const meta=[role,ds.source_team_name].filter(Boolean).join(' · ');
+  const schedule=ds.schedule_name||ds.schedule_job_id||'定时任务';
+  let prefix='',name='',suffix='',title='';
+  if(hasSource){
+    prefix='派发自 ·';name=ds.source_title||sourceId.slice(0,8);
+    suffix=meta?'（'+meta+'）':'';
+    if(ds.kind==='schedule')suffix+='（定时派发 · '+schedule+'）';
+    title='派发自：'+name+suffix+(canJump?'（点击跳回原会话）':'')
+  }else if(ds.kind==='schedule'){
+    prefix='定时派发 ·';name=schedule;title='由定时任务「'+schedule+'」派发'
+  }else if(ds.kind==='team'||ds.kind==='session'){
+    prefix='派发自 ·';name=ds.source_title||'原会话';suffix=meta?'（'+meta+'）':'';title='派发自：'+name+suffix
+  }else{
+    prefix='本地接口派发';name=ds.caller?' · '+ds.caller:'';title=prefix+name;
+    if(ds.channel_resolution==='default_team_fallback')title+='（未指定来源或编队，已按本机默认编队启动）'
+  }
+  const sig=JSON.stringify([sourceId,canJump,prefix,name,suffix,title]);
+  if(el.dataset.sig===sig){el.hidden=false;return}
+  const chip=document.createElement(canJump?'button':'span');
+  chip.className=canJump?'detail-dispatch-source-link':'detail-dispatch-source-chip';chip.title=title;
+  if(canJump){
+    chip.type='button';chip.onclick=()=>{
+      if(typeof isShareGuest==='function'&&isShareGuest())return;
+      if(typeof closeDetailMore==='function')closeDetailMore();
+      navigateToTask(sourceId,true)
+    }
+  }
+  for(const [className,text] of [['detail-dispatch-source-label',prefix],['detail-dispatch-source-name',name],['detail-dispatch-source-meta',suffix]]){
+    if(!text)continue;
+    const part=document.createElement('span');part.className=className;part.textContent=text;chip.appendChild(part)
+  }
+  el.textContent='';el.appendChild(chip);el.dataset.sig=sig;el.hidden=false
+}
+
 function renderDetailTopicBar(task){
   const bar=typeof $==='function'?$('detail-topic-bar'):null;
   if(!bar)return;
@@ -242,6 +288,7 @@ function syncTitleEditorUI(task){
 function startTitleEdit(){
   if((typeof draft!=='undefined'&&draft)||!selected)return;
   const task=tasks.find(x=>x.session_id===selected);
+  renderDetailDispatchSource(selected?task:null);
   if(!task||sessionMutationBusy(pendingTitleOverrides,task.session_id))return;
   if(typeof closeDetailMore==='function')closeDetailMore();
   if(typeof cancelRowTitleEdit==='function')cancelRowTitleEdit(true);
@@ -309,6 +356,7 @@ function supportsAutoDeployToggle(task){
 
 function showTask(){
   const task=tasks.find(x=>x.session_id===selected);
+  renderDetailDispatchSource(selected?task:null);
   const guest=typeof isShareGuest==='function'&&isShareGuest();
   const markReadBtn=$('mark-read-task');
   if(markReadBtn){

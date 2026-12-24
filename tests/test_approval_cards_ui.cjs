@@ -1137,3 +1137,236 @@ test('multiple resolved session-approved commands collapse into a single process
   assert.equal(stream.querySelectorAll('.approval-card.is-terminal').length, 1);
   assert.ok(stream.querySelector('[data-ticket-id="apr_new_1"]'));
 });
+
+function businessTicket(overrides = {}) {
+  return {
+    id: 'apr_business', session_id: 'ad43f3d0-a986-4bb0-9434-881d708118cb',
+    kind: 'business_action', channel: 'business_api', state: 'pending',
+    title: '<b>执行发布</b>', summary: '请核对本次业务动作',
+    metadata: {action_code: 'publish-42', revision: 0, draft_id: 'draft-17', payload_sha256: 'a'.repeat(64), extra: 'must not send'},
+    options: [{id: 'approve', label: '确认执行'}, {id: 'reject', label: '暂不执行'}, {id: 'allow_once', label: '宿主放行'}],
+    actions: ['approve', 'reject', 'allow_once', 'deny_with_message'],
+    ...overrides,
+  };
+}
+
+test('business cards render bound metadata and custom options, isolated from host decisions', async () => {
+  const {approvalsMod, i18nMod} = await loadModules();
+  const {doc, stream} = makeFakeDoc();
+  const decisions = [];
+  const renderer = approvalsMod.createApprovalCardsRenderer({doc, i18n: i18nMod.createI18n(), onDecide: (...args) => decisions.push(args)});
+  const ticket = businessTicket();
+  renderer.render(stream, [ticket]);
+  const card = stream.querySelector('.approval-card.is-business');
+  assert.equal(card.dataset.ticketKind, 'business_action');
+  assert.equal(card.querySelector('.approval-status-pill').textContent, '待授权');
+  assert.equal(card.querySelector('.approval-title').textContent, ticket.title);
+  assert.equal(card.querySelector('.approval-summary').textContent, ticket.summary);
+  assert.deepEqual(card.querySelectorAll('.approval-business-binding-value').map(el => el.textContent), ['publish-42', '0', 'draft-17', 'aaaaaaaaaaaa…aaaaaaaaaaaa']);
+  assert.equal(card.querySelectorAll('.approval-business-binding-value')[3].title, ticket.metadata.payload_sha256);
+  assert.deepEqual(card.querySelectorAll('.approval-btn').map(el => el.textContent), ['确认执行', '暂不执行']);
+  assert.equal(card.querySelector('.approval-deny-form'), null);
+  card.querySelector('[data-decision="reject"]').dispatchEvent({type: 'click'});
+  assert.deepEqual(decisions, [[ticket, 'reject', null]]);
+  assert.equal(approvalsMod.hasTicketDetail(ticket), true);
+  assert.equal(approvalsMod.isRemoteCappedPending({...ticket, actions: ['reject']}), false);
+  assert.deepEqual(approvalsMod.resolveBusinessOptions({...ticket, actions: ['reject']}), [{id: 'reject', label: '暂不执行'}]);
+  assert.deepEqual(approvalsMod.resolveBusinessOptions({...ticket, actions: undefined}), []);
+  assert.deepEqual(approvalsMod.resolveBusinessOptions({...ticket, options: ['approve', {id: 'reject'}]}), [{id: 'reject', label: '暂不执行'}]);
+  renderer.render(stream, [{...ticket, kind: 'command', channel: 'host', options: ['allow_once', 'deny_with_message'], detail: {command: 'echo ok'}}]);
+  assert.deepEqual(stream.querySelectorAll('.approval-btn').map(el => el.dataset.decision), ['allow_once', 'deny_with_message']);
+  renderer.render(stream, [{...ticket, kind: 'other'}]);
+  assert.ok(stream.querySelector('.is-business'), 'business channel alone must classify business cards');
+});
+
+test('business button sends session and only binding tuple; undelivered response is not a host warning', async () => {
+  const {approvalsMod, i18nMod} = await loadModules();
+  for (const decision of ['approve', 'reject']) {
+    const {doc, stream} = makeFakeDoc();
+    const ticket = businessTicket();
+    const requests = [];
+    const ctrl = approvalsMod.createApprovals({document: doc, i18n: i18nMod.createI18n(), net: {
+      async request(url, init) {
+        requests.push({url, init});
+        if (init.method === 'POST') return makeResponse(200, {ok: true, delivered: false});
+        if (url.startsWith('/api/approvals?')) return makeResponse(200, {approvals: [ticket]});
+        throw new Error(`unexpected request ${url}`);
+      },
+    }});
+    await ctrl.selectSession(ticket.session_id);
+    assert.equal(ctrl.hasPendingTickets(ticket.session_id), false, 'business authorization must not block composer');
+    stream.querySelector(`[data-decision="${decision}"]`).dispatchEvent({type: 'click'});
+    await new Promise(resolve => setImmediate(resolve));
+    const post = requests.find(req => req.init.method === 'POST');
+    assert.equal(post.url, '/api/approvals/apr_business/decide');
+    assert.deepEqual(JSON.parse(post.init.body), {decision, session_id: ticket.session_id, metadata: {
+      draft_id: 'draft-17', action_code: 'publish-42', revision: 0, payload_sha256: 'a'.repeat(64),
+    }});
+    assert.equal(requests.length, 2, 'business ticket needs no detail fetch');
+    assert.doesNotMatch(stream.textContent, /未能送达宿主|未送达宿主/);
+    assert.equal(ctrl.getSessionTickets(ticket.session_id)[0].state, decision === 'reject' ? 'denied' : 'approved');
+    ctrl.dispose();
+  }
+});
+
+test('terminal business cards show outcomes, bound action and decision identity without host delivery errors', async () => {
+  const {approvalsMod, i18nMod} = await loadModules();
+  const {doc, stream} = makeFakeDoc();
+  const renderer = approvalsMod.createApprovalCardsRenderer({doc, i18n: i18nMod.createI18n()});
+  for (const [state, decision, text] of [['approved', 'approve', '已授权执行'], ['denied', 'reject', '暂不执行']]) {
+    renderer.render(stream, [businessTicket({state, decision, delivery: 'failed:host_offline', decided_by: {via: 'remote', device_id: 'device-42', at: 1700000100}})]);
+    const card = stream.querySelector('.approval-card.is-terminal');
+    assert.equal(card.querySelector('.approval-status-pill').textContent, text);
+    assert.match(card.querySelector('.approval-resolution-line').textContent, /远程设备.*device-42.*\d{2}:\d{2}:\d{2}/);
+    assert.match(card.querySelector('.approval-business-binding').textContent, /publish-42.*版本0.*draft-17/);
+    assert.doesNotMatch(stream.textContent, /条命令|未送达宿主|未能送达宿主/);
+  }
+});
+
+test('external confirmation keeps custom labels, styles and decisions without host detail or delivery alerts', async () => {
+  const {approvalsMod, i18nMod} = await loadModules();
+  const {doc, stream} = makeFakeDoc();
+  const calls = [];
+  const ticket = {
+    id: 'apr_external', session_id: 'sess-external', channel: 'external', state: 'pending',
+    title: '发送邮件', summary: '<script>不可执行</script>', metadata: {platform: 'PersonalAI', short_id: 'A123'},
+    options: [
+      {id: 'send_mail', label: '确认发送', style: 'primary'},
+      {id: 'cancel_mail', label: '取消发送', style: 'danger-outline'},
+      {id: 'deny_with_message', label: '直接拒绝', style: 'danger'},
+      {id: 'later', label: '稍后处理', style: 'secondary'},
+    ],
+    actions: ['send_mail', 'cancel_mail', 'deny_with_message', 'later', 'send_mail', '', null],
+  };
+  const ctrl = approvalsMod.createApprovals({
+    net: {async request(url, init) {
+      calls.push({url, init});
+      if (url.includes('?session_id=')) return makeResponse(200, {approvals: [ticket]});
+      if (url.endsWith('/decide')) return makeResponse(200, {ok: true, delivered: false, ticket: {
+        ...ticket, state: 'decided', decision: JSON.parse(init.body).decision, delivery: 'recorded',
+        decided_by: {principal: 'owner', device_id: 'device-1', via: 'local'}, actions: [],
+      }});
+      throw Error('must not fetch external details');
+    }},
+    i18n: i18nMod.createI18n(), document: doc, setIntervalFn: () => 1, clearIntervalFn: () => {},
+  });
+  await ctrl.selectSession(ticket.session_id);
+  assert.equal(calls.length, 1);
+  assert.match(stream.textContent, /外部确认/);
+  assert.match(stream.textContent, /PersonalAI.*A123/);
+  const buttons = stream.querySelectorAll('.approval-btn');
+  assert.deepEqual(buttons.map(b => b.textContent), ['确认发送', '取消发送', '直接拒绝', '稍后处理']);
+  for (const [i, style] of ['is-primary', 'is-danger-outline', 'is-danger', 'is-secondary'].entries()) {
+    assert.ok(buttons[i].classList.contains(style));
+  }
+  buttons[0].click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(JSON.parse(calls[1].init.body), {decision: 'send_mail'});
+  const terminal = stream.querySelector('[data-ticket-id="apr_external"]');
+  assert.equal(terminal.dataset.state, 'decided');
+  assert.match(terminal.textContent, /已处理 · 确认发送/);
+  assert.match(terminal.textContent, /owner.*device-1/);
+  assert.match(stream.querySelector('.approval-process-summary').textContent, /1 条已处理/);
+  assert.doesNotMatch(stream.textContent, /未能送达宿主|未送达宿主|宿主连接已断开/);
+  ctrl.dispose();
+});
+
+test('external actions bypass host caps, preserve order, and submit deny_with_message directly', async () => {
+  const {approvalsMod, i18nMod} = await loadModules();
+  const {doc, stream} = makeFakeDoc();
+  const decisions = [];
+  const ticket = {id: 'external-options-only', state: 'pending', options: [{id: 'deny_with_message', label: '取消'}], actions: ['deny_with_message']};
+  assert.equal(approvalsMod.isExternalTicket(ticket), true);
+  assert.equal(approvalsMod.isRemoteCappedPending(ticket), false);
+  assert.deepEqual(approvalsMod.filterAllowedActions(['custom', 'custom', ' ', 1, 'deny'], ticket), ['custom', 'deny']);
+  assert.deepEqual(approvalsMod.filterAllowedActions(['custom', 'deny']), ['deny']);
+  const renderer = approvalsMod.createApprovalCardsRenderer({doc, i18n: i18nMod.createI18n(), onDecide: (...args) => decisions.push(args)});
+  renderer.render(stream, [ticket]);
+  stream.querySelector('.approval-btn').click();
+  assert.deepEqual(decisions[0], [ticket, 'deny_with_message', null]);
+  assert.equal(stream.querySelector('.approval-deny-form'), null);
+  assert.equal(approvalsMod.outcomeKeyForTicket({state: 'decided'}), 'decided');
+});
+
+// Run storage assertions under the same isolated HOME/guard as the JS suite; never touch runtime data.
+test('Schema V6 human ledger migrates V5, enforces provenance, persists idempotent ascending cursors', () => {
+  const {spawnSync} = require('node:child_process');
+  const python = [process.env.PYTHON, 'python3.13', 'python3.12', 'python3.11', 'python3'].filter(Boolean).find(candidate =>
+    spawnSync(candidate, ['-B', '-c', 'import sqlite3; assert hasattr(sqlite3, "SQLITE_CORRUPT")'], {encoding: 'utf8'}).status === 0);
+  assert.ok(python, 'a supported Python interpreter is required');
+  const result = spawnSync(python, ['-B', '-c', String.raw`
+import sys, tempfile, sqlite3
+from pathlib import Path
+sys.path.insert(0, 'scripts')
+from tatai import storage
+from tatai.storage.schema import MIGRATIONS
+with tempfile.TemporaryDirectory() as tmp:
+    base = Path(tmp)
+    assert storage.list_human_input_events(base, 's') == []
+    assert not storage.db_exists(base)
+    # An actual V5 database must acquire the V6 table on first writable access.
+    with sqlite3.connect(storage.db_path(base)) as conn:
+        for version, name, ddl in MIGRATIONS:
+            if version <= 5:
+                conn.executescript(ddl)
+                conn.execute('INSERT INTO schema_migrations VALUES (?, ?, ?)', (version, name, 1))
+        conn.execute('PRAGMA user_version=5')
+    event = storage.record_human_input_event(base, session_id='s', request_id='r1', source='board', text='确认', principal='owner', event_ts=1700000000, turn_id='turn')
+    assert event['event_id'] == 'hin_000000000001'
+    assert event['timestamp'] == event['event_ts'] == 1700000000.0
+    assert event['created_at'] == 1700000000.0
+    assert event['created_at_iso'] == '2023-11-14T22:13:20+00:00'
+    assert event['provenance_verified'] is True and event['input_kind'] == 'human'
+    assert event['turn_id'] == 'turn'
+    assert storage.record_human_input_event(base, session_id='s', request_id='r1', source='board', text='changed') == event
+    other = storage.record_human_input_event(base, session_id='other', request_id='r2', source='desktop_native', text='other')
+    last = storage.record_human_input_event(base, session_id='s', request_id='r3', source='board_desktop', text='取消')
+    assert storage.list_human_input_events(base, 's') == [event, last]
+    assert storage.list_human_input_events(base, 's', after_event_id=event['event_id']) == [last]
+    for cursor in ('1', 'hin_1', other['event_id']):
+        assert storage.list_human_input_events(base, 's', after_event_id=cursor) == []
+    assert storage.list_human_input_events(base, 's', after_event_id='unknown') == []
+    assert storage.list_human_input_events(base, 's', limit=1) == [event]
+    for field, value in [('source', 'bridge_api'), ('text', ' '), ('request_id', ''), ('event_ts', float('nan')), ('event_ts', float('inf'))]:
+        args = dict(session_id='s', request_id='bad', source='board', text='text')
+        args[field] = value
+        try:
+            storage.record_human_input_event(base, **args)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(field)
+    with storage.open_db(base, readonly=False) as conn:
+        assert storage.read_schema_version(conn) == 6
+        for field, value in [('source', 'bridge_api'), ('input_kind', 'system'), ('provenance_verified', 0)]:
+            try:
+                conn.execute('UPDATE human_input_events SET ' + field + '=? WHERE seq=1', (value,))
+            except sqlite3.IntegrityError:
+                pass
+            else:
+                raise AssertionError('missing CHECK: ' + field)
+`], {cwd: ROOT, encoding: 'utf8'});
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+});
+
+
+test('external recorded optimistic response falls back to decided without a host warning', async () => {
+  const {approvalsMod, i18nMod} = await loadModules();
+  const {doc, stream} = makeFakeDoc();
+  const ticket = {id: 'external-fallback', session_id: 'fallback', state: 'pending', channel: 'external',
+    options: [{id: 'confirm', label: '确认'}, {id: 'cancel', label: '取消'}], actions: ['confirm', 'cancel']};
+  const ctrl = approvalsMod.createApprovals({
+    net: {async request(url) {
+      return makeResponse(200, url.endsWith('/decide') ? {ok: true, delivered: false} : {approvals: [ticket]});
+    }},
+    document: doc, i18n: i18nMod.createI18n(), setIntervalFn: () => 1, clearIntervalFn: () => {},
+  });
+  await ctrl.selectSession('fallback');
+  assert.ok(stream.querySelector('[data-decision="confirm"]').classList.contains('is-primary'));
+  assert.ok(stream.querySelector('[data-decision="cancel"]').classList.contains('is-danger-outline'));
+  await ctrl.decideTicket(ticket.id, 'cancel');
+  assert.equal(stream.querySelector('[data-ticket-id="external-fallback"]').dataset.state, 'decided');
+  assert.match(stream.textContent, /已处理 · 取消/);
+  assert.doesNotMatch(stream.textContent, /未送达宿主|未能送达宿主|宿主连接已断开/);
+  ctrl.dispose();
+});

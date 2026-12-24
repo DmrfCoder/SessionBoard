@@ -34,7 +34,7 @@ from tatai.web.handlers.sessions import load_custom_titles
 
 
 _STRIPPED_GUEST_FIELDS = frozenset({
-    'cwd', 'resume_command', 'native_session_id', 'launch_id',
+    'dispatch_source', 'cwd', 'resume_command', 'native_session_id', 'launch_id',
     'desktop_local_id', 'app_unread', 'desktop_awaiting_question',
     'board_archived', 'pinned', 'pinned_at', 'unread', 'has_cli_continuation',
     'permission_override', 'permission_tier', 'origin', 'endpoint', 'sub_origin',
@@ -297,7 +297,7 @@ class ShareHandlers:
         from tatai.core import teams
         native_sid = teams.resolve_single_model_target(sid) or sid
         approvals = board_approvals(self.server)
-        pending_count = sum(1 for t in approvals.pending() if t.get('session_id') == native_sid)
+        pending_count = sum(1 for t in approvals.pending_host() if t.get('session_id') == native_sid)
         pending_outbox = list_unlanded_by_session().get(native_sid)
         custom_titles = load_custom_titles(self.server)
         agy_mode = get_antigravity_transport_mode()

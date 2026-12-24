@@ -60,6 +60,8 @@ class RunnerIdentityIsolationTests(unittest.TestCase):
             self.assertEqual({k: v for k, v in env.items() if k in inherited}, {
                 identity.ENV_CLI_RUNNER: '1', identity.ENV_CLI_PROVIDER: 'claude',
                 identity.ENV_ROOT_SESSION: ROOT, 'UNRELATED': 'keep',
+                identity.ENV_SOURCE_SESSION: ROOT,
+                identity.ENV_DISPATCH_SCRIPT: str(Path(cli_turn_runner.__file__).resolve().with_name('tower_dispatch.py')),
             })
             for isolated in (adapter._clean_probe_env(), final_gate.isolated_environment()):
                 self.assertTrue(identity.RUNNER_IDENTITY_ENV_KEYS.isdisjoint(isolated))
@@ -72,6 +74,8 @@ class RunnerIdentityIsolationTests(unittest.TestCase):
             self.assertEqual({k: v for k, v in env.items() if k in inherited}, {
                 identity.ENV_CLI_RUNNER: '1', identity.ENV_CLI_PROVIDER: 'codex',
                 identity.ENV_ROOT_SESSION: ROOT, 'CODEX_THREAD_ID': 'old-codex', 'UNRELATED': 'keep',
+                identity.ENV_SOURCE_SESSION: ROOT,
+                identity.ENV_DISPATCH_SCRIPT: str(Path(app_server_bridge.__file__).resolve().with_name('tower_dispatch.py')),
             })
             acp = AcpTurnRunner(root_session_id=ROOT, cwd=str(self.data), prompt='任务', command=['agy'], ephemeral=True)
             self.assertTrue(identity.RUNNER_IDENTITY_ENV_KEYS.isdisjoint(acp.env))

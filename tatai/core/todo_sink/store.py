@@ -89,6 +89,14 @@ class TodoSinkStore:
                   payload.decode('utf-8'), fingerprint, now, now, now))
             return {'action': 'coalesced' if old else 'enqueued', 'event_id': event_id}
 
+    def drop_outbox_item(self, canonical_key, event_id) -> bool:
+        """Discard only the observed outbox version, never a concurrent replacement."""
+        with open_db(self.data_dir) as conn, write_transaction(conn):
+            return bool(conn.execute(
+                'DELETE FROM todo_sink_outbox WHERE canonical_key = ? AND event_id = ?',
+                (canonical_key, event_id),
+            ).rowcount)
+
     def drop_unsent_if_unpushed(self, canonical_key) -> dict:
         with open_db(self.data_dir) as conn, write_transaction(conn):
             state = conn.execute("""

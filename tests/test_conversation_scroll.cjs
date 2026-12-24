@@ -574,9 +574,238 @@ for(const [boundary,first,second,resting] of [['顶部',-42,-16,0],['底部',154
   });
 }
 
+test('前置大量历史精确保留首可见锚点，回到底部立即恢复追底',()=>{
+  const h=fixture();
+  h.c.afterRender();h.flush();h.resize();
+  assert.equal(h.c.isFollowing(),true);
+  h.events.wheel({deltaY:-400});h.userScrollTo(1100);
+  const offset=h.b.getBoundingClientRect().top;
+  h.c.beforeRender();
+  const added=Array.from({length:40},(_,i)=>h.block('DIV',i*100,100));
+  h.content.children.unshift(...added);
+  h.a.absoluteTop+=4000;h.b.absoluteTop+=4000;h.view.scrollHeight+=4000;
+  h.c.afterRender({keepAnchor:true});h.flush();
+  assert.equal(h.view.scrollTop,5100);
+  assert.equal(h.b.getBoundingClientRect().top,offset);
+  assert.equal(h.c.isFollowing(),false);
+  const writes=h.writes();h.resize();
+  assert.equal(h.writes(),writes,'观察器不重复补偿');
+  h.userScrollTo(h.view.scrollHeight-h.view.clientHeight);
+  assert.equal(h.c.isFollowing(),true);
+  h.view.scrollHeight+=200;h.resize();
+  assert.equal(h.view.scrollTop,5700,'前置历史不能永久开启视口保护');
+});
+
+test('keepAnchor 取消尚未执行的追底帧，latest 清空旧渲染锚点并落底',()=>{
+  const h=fixture();
+  h.c.afterRender();h.flush();h.resize();
+  h.c.beforeRender();h.c.afterRender({preserveViewport:true});
+  h.c.beforeRender();
+  h.a.absoluteTop+=800;h.b.absoluteTop+=800;h.view.scrollHeight+=800;
+  h.c.afterRender({keepAnchor:true});h.flush();
+  assert.equal(h.view.scrollTop,2300);
+  assert.equal(h.c.isFollowing(),false);
+  h.c.beforeRender();
+  h.content.children=[h.block('DIV',0,3200)];h.view.scrollHeight=3200;
+  h.c.latest();h.flush();
+  assert.equal(h.view.scrollTop,2700);
+  assert.equal(h.c.isFollowing(),true);
+  h.c.afterRender();h.flush();
+  assert.equal(h.view.scrollTop,2700,'不会恢复窗口重置前的旧锚点');
+  h.view.scrollHeight+=300;h.resize();
+  assert.equal(h.view.scrollTop,3000);
+});
+
+function windowRenderFixture(){
+  class Node{
+    constructor(tag='DIV'){this.tagName=tag;this.dataset={};this.children=[];this.classList={contains:()=>false};this.listeners={}}
+    setAttribute(){}
+    addEventListener(name,fn){this.listeners[name]=fn}
+    append(...nodes){for(const node of nodes){node.parentNode=this;this.children.push(node)}}
+    get firstChild(){return this.children[0]||null}
+    get nextSibling(){const siblings=this.parentNode?.children||[];return siblings[siblings.indexOf(this)+1]||null}
+    insertBefore(node,cursor){node.remove();const index=cursor?this.children.indexOf(cursor):this.children.length;this.children.splice(index,0,node);node.parentNode=this}
+    remove(){if(this.parentNode){const list=this.parentNode.children;list.splice(list.indexOf(this),1);this.parentNode=null}}
+    querySelectorAll(){return []}
+    querySelector(){return null}
+  }
+  const messages=new Node(),events={},renders=[],made=[];
+  const scope={selected:'s',selectionGeneration:1,tasks:[],serverMessages:[{role:'user',text:'latest'}],
+    serverWindowStart:100,serverTotalMessages:101,hasOlderMessages:true,loadingOlderMessages:false,olderMessagesError:'',
+    shownRevision:-1,shownStamp:null,finalOnly:false,messageNodes:new Map(),messages,
+    document:{createElement:tag=>new Node(tag.toUpperCase())},
+    conversation:{scrollHeight:2000,clientHeight:500,scrollTop:100,addEventListener:(name,fn)=>events[name]=fn},
+    conversationScroller:{beforeRender(){},afterRender:opts=>renders.push(opts),latest:()=>renders.push('latest'),isFollowing:()=>false},
+    selectedProvider:()=>null,optimisticItems:()=>[],messageNode:(item,key)=>{const node=new Node();made.push(key);return node},
+    isWorktreeDeployFinal:()=>false,empty:()=>new Node(),setTimeout,clearTimeout,$:()=>null};
+  vm.createContext(scope);vm.runInContext(legacy('conversation.js'),scope);
+  return {scope,messages,events,renders,made};
+}
+
+test('全局索引复用尾部 DOM、缓存窗口恢复、窗口重置落底',()=>{
+  const h=windowRenderFixture(),s=h.scope;
+  s.renderConversation();
+  const tail=s.messageNodes.get('server-100').node;
+  const bar=s.messageNodes.get('older-messages-bar').node;
+  assert.equal(h.messages.firstChild,bar);
+  assert.equal(bar.dataset.scrollAnchor,'ignore','新建历史控件不参与内容锚定');
+  delete bar.dataset.scrollAnchor;
+  assert.equal(s.messageNodes.get('older-messages-bar').button.textContent,'查看更早消息（还有 100 条）');
+  s.serverWindowStart=99;s.serverMessages.unshift({role:'user',text:'older'});
+  s.renderConversation({prependOlder:true});
+  assert.equal(s.messageNodes.get('server-100').node,tail);
+  assert.equal(s.messageNodes.get('older-messages-bar').node,bar);
+  assert.equal(bar.dataset.scrollAnchor,'ignore','复用历史控件也恢复非内容标记');
+  assert.deepEqual(h.made,['server-100','server-99']);
+  assert.equal(h.renders.at(-1).keepAnchor,true);
+  assert.equal(h.renders.at(-1).hasNewMessages,false);
+  s.renderConversation({windowReset:true});
+  assert.equal(h.renders.at(-1),'latest');
+  s.serverMessages=[];
+  assert.equal(s.applyCachedConversation('s',{messages:[{role:'user',text:'cached'}],windowStart:900,total:901,revision:1}),true);
+  assert.equal(s.serverWindowStart,900);assert.equal(s.serverTotalMessages,901);assert.equal(s.hasOlderMessages,true);
+});
+
+test('不足一屏、追底、加载中与失败时绝不自动连锁翻历史',()=>{
+  const h=windowRenderFixture(),s=h.scope;let loads=0;
+  s.loadOlderMessages=()=>{loads++;return Promise.resolve()};
+  s.conversation.scrollHeight=524;h.events.scroll();assert.equal(loads,0);
+  s.conversation.scrollHeight=2000;s.conversationScroller.isFollowing=()=>true;h.events.scroll();assert.equal(loads,0);
+  s.conversationScroller.isFollowing=()=>false;s.loadingOlderMessages=true;h.events.scroll();assert.equal(loads,0);
+  s.loadingOlderMessages=false;s.olderMessagesError='failed';h.events.scroll();assert.equal(loads,0);
+  s.olderMessagesError='';s.conversation.scrollTop=121;h.events.scroll();assert.equal(loads,0);
+  s.conversation.scrollTop=120;h.events.scroll();assert.equal(loads,1);
+});
+
+test('聊天搜索明确提示未加载历史，一键加载全部后重新搜索',async()=>{
+  const count={textContent:'',children:[],append(...nodes){this.children.push(...nodes)}};
+  const buttons=[];let loads=0;
+  const scope={hasOlderMessages:true,loadingOlderMessages:false,selected:'s',selectionGeneration:1,
+    messages:{querySelectorAll:()=>[],childNodes:[]},$:id=>id==='chat-search-count'?count:null,
+    document:{createElement:tag=>{const node={tagName:tag,addEventListener(name,fn){this[name]=fn}};if(tag==='button')buttons.push(node);return node}},
+    loadOlderMessages:async opts=>{assert.equal(opts.all,true);loads++;scope.hasOlderMessages=false}};
+  vm.createContext(scope);vm.runInContext(legacy('ui-polish.js'),scope);
+  scope.openChatSearch(false);scope.setChatSearchQuery('关键词');
+  assert.match(buttons.at(-1).textContent,/仅搜索已加载消息/);
+  await buttons.at(-1).click();
+  assert.equal(loads,1);assert.equal(count.textContent,'无匹配（0 / 0）');
+});
+
 assert.ok(html.includes('<div class="composer-area" id="composer-area" hidden><button type="button" class="scroll-bottom-btn" id="scroll-bottom-btn"'),'scroll-bottom button must be anchored directly inside composer-area');
 assert.ok(html.includes('.scroll-bottom-btn{position:absolute;left:50%;bottom:calc(100% + 10px);transform:translateX(-50%)'),'scroll-bottom button must sit horizontally centered directly above composer bar');
 assert.ok(html.includes("if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages("),'old-selection responses must be rejected');
 assert.ok(html.includes('function refreshMessages(){if(messagesBusy){messagesAgain=true;return messagesBusy}'),'one conversation request at a time, so replies cannot land out of order');
 assert.ok(html.includes('messages.insertBefore(node,cursor)') || html.includes('parent.insertBefore(node,cursor)'), 'unchanged message nodes must be retained');
 console.log('Conversation scroll regression checks passed');
+
+test('加载历史成功仅扫描一次消息，开始与结束轻量同步按钮',async()=>{
+  const h=windowRenderFixture(),s=h.scope;
+  s.renderConversation();
+  const button=s.messageNodes.get('older-messages-bar').button;
+  let finish;
+  s.loadOlderMessages=()=>{
+    s.loadingOlderMessages=true;
+    return new Promise(resolve=>{finish=()=>{
+      s.serverWindowStart=99;s.serverMessages.unshift({role:'user',text:'older'});
+      s.loadingOlderMessages=false;
+      s.renderConversation({prependOlder:true});resolve();
+    }});
+  };
+  h.renders.length=0;
+  const job=s.requestOlderConversationMessages();
+  assert.equal(button.disabled,true);
+  assert.match(button.textContent,/正在加载/);
+  assert.equal(h.renders.length,0);
+  finish();await job;
+  assert.equal(h.renders.length,1);
+  assert.equal(h.renders[0].keepAnchor,true);
+  assert.equal(button.disabled,false);
+  assert.match(button.textContent,/99 条/);
+});
+
+test('历史请求失败只更新重试按钮，不重扫消息或触动旧会话',async()=>{
+  const h=windowRenderFixture(),s=h.scope;
+  s.renderConversation();h.renders.length=0;
+  const button=s.messageNodes.get('older-messages-bar').button;
+  s.loadOlderMessages=()=>{
+    s.loadingOlderMessages=true;
+    return Promise.resolve().then(()=>{s.loadingOlderMessages=false;s.olderMessagesError='网络错误'});
+  };
+  await s.requestOlderConversationMessages();
+  assert.equal(h.renders.length,0);
+  assert.equal(button.disabled,false);
+  assert.equal(button.textContent,'加载失败，点击重试');
+  assert.equal(button.title,'网络错误');
+  s.loadOlderMessages=()=>Promise.resolve().then(()=>{s.selected='other';s.olderMessagesError=''});
+  await s.requestOlderConversationMessages();
+  assert.equal(button.title,'网络错误','迟到回包不改变旧会话按钮');
+});
+
+test('历史入口与搜索入口只使用正式样式表，无运行时 style 标签',()=>{
+  const fs=require('node:fs'),path=require('node:path');
+  for(const name of ['conversation.js','ui-polish.js'])
+    assert.doesNotMatch(legacy(name),/createElement\(['"]style['"]\)/);
+  const css=name=>fs.readFileSync(path.join(__dirname,'../web/src/styles',name),'utf8');
+  assert.match(css('messages.css'),/\.older-messages-bar button\{[^}]*min-height:44px/);
+  assert.match(css('ui-polish.css'),/\.chat-search-load-older\{[^}]*min-height:44px/);
+  assert.ok(css('ui-polish.css').includes('#chat-search-count:has(.chat-search-load-older)'));
+});
+
+function topHistoryFixture(){
+  const h=fixture();
+  const bar=h.block('DIV',0,44);
+  bar.dataset={scrollKey:'older-messages-bar',scrollAnchor:'ignore'};
+  h.a.absoluteTop=44;h.a.height=180;
+  h.b.absoluteTop=224;h.b.height=180;
+  h.content.children=[bar,h.a,h.b];
+  h.c.reset();h.moveTopTo(0);
+  return {...h,bar};
+}
+
+test('最顶部前插历史跳过控件，原首条正文视口位置误差不超过 1px',()=>{
+  const h=topHistoryFixture();
+  const before=h.a.getBoundingClientRect().top;
+  h.c.beforeRender();
+  const older=h.block('DIV',44,965);
+  h.content.children.splice(1,0,older);
+  h.a.absoluteTop+=965;h.b.absoluteTop+=965;h.view.scrollHeight+=965;
+  h.c.afterRender({keepAnchor:true});h.flush();
+  assert.ok(Math.abs(h.a.getBoundingClientRect().top-before)<=1);
+  assert.equal(h.bar.absoluteTop,0,'控件保持在容器首部');
+  assert.equal(h.view.scrollTop,965);
+  const writes=h.writes();h.resize();
+  assert.equal(h.writes(),writes,'后续 ResizeObserver 不重复补偿');
+});
+
+test('最后一页移除历史控件后，原首条正文仍保留视口位置',()=>{
+  const h=topHistoryFixture();
+  let hasOlderMessages=true;
+  const before=h.a.getBoundingClientRect().top;
+  h.c.beforeRender();
+  const older=h.block('DIV',0,800);
+  hasOlderMessages=false;
+  h.bar.isConnected=false;
+  h.content.children=[older,h.a,h.b];
+  h.a.absoluteTop+=800-44;h.b.absoluteTop+=800-44;h.view.scrollHeight+=800-44;
+  h.c.afterRender({keepAnchor:true});h.flush();
+  assert.equal(hasOlderMessages,false);
+  assert.ok(Math.abs(h.a.getBoundingClientRect().top-before)<=1);
+  assert.equal(h.view.scrollTop,756,'补偿包含被移除的控件高度');
+});
+
+test('分页边界合并替换首条正文时，回退到第二条存活可见正文',()=>{
+  const h=topHistoryFixture();
+  h.a.dataset.viewportKey='process-old';
+  h.b.dataset.viewportKey='business-stable';
+  const before=h.b.getBoundingClientRect().top;
+  h.c.beforeRender();
+  const merged=h.block('DIV',44,1100);
+  merged.dataset={scrollKey:'process-new',viewportKey:'process-new'};
+  h.a.isConnected=false;
+  h.content.children=[h.bar,merged,h.b];
+  h.b.absoluteTop=1144;h.view.scrollHeight+=920;
+  h.c.afterRender({keepAnchor:true});h.flush();
+  assert.ok(Math.abs(h.b.getBoundingClientRect().top-before)<=1);
+  assert.equal(h.view.scrollTop,920);
+  assert.equal(h.c.isFollowing(),false);
+});

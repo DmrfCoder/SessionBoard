@@ -11,7 +11,8 @@ Endpoints:
 import json
 from urllib.parse import parse_qs, urlsplit
 
-from tatai.core.approvals import store as approval_store
+from tatai.core import human_inputs
+from tatai.core.approvals import model, store as approval_store
 from tatai.core.permissions import (
     _UNSET,
     _bump_board_events,
@@ -29,6 +30,8 @@ _ALLOWED_UPDATE_KEYS = frozenset({
 })
 
 _DECIDE_HTTP_STATUS = {
+    approval_store.SESSION_MISMATCH: 403,
+    approval_store.BINDING_MISMATCH: 409,
     approval_store.OK: 200,
     approval_store.ALREADY_DECIDED: 409,
     approval_store.EXPIRED_CODE: 409,
@@ -41,6 +44,8 @@ _DECIDE_HTTP_STATUS = {
 }
 
 _DECIDE_MESSAGES = {
+    approval_store.SESSION_MISMATCH: '票据不属于该会话',
+    approval_store.BINDING_MISMATCH: '动作绑定信息不匹配',
     approval_store.OK: '已提交审批决定',
     approval_store.ALREADY_DECIDED: '该审批请求已被处理，请刷新看板',
     approval_store.EXPIRED_CODE: '该审批请求已过期',
@@ -61,6 +66,7 @@ class PermissionHandlers:
         return {
             'via': 'local' if principal.is_local else 'remote',
             'device_id': principal.device_id,
+            'principal': 'local_browser' if principal.kind == 'browser' else f'{principal.kind}:{principal.device_id or "local"}',
         }
 
     def handle_get_permissions(self):
@@ -165,6 +171,88 @@ class PermissionHandlers:
         _bump_board_events(self.server)
         self.send_json(200, {'ok': True, **result})
 
+    def handle_post_approvals(self):
+        principal = self.current_principal()
+        if principal.authenticated is not True:
+            self.send_json(401, {'error': 'unauthenticated'})
+            return
+        if principal.kind not in {'local_tool', 'remote_device'}:
+            self.send_json(403, {'error': 'forbidden'})
+            return
+        try:
+            payload = self.read_browser_json(32768)
+            if not isinstance(payload, dict):
+                raise ValueError('请求体必须为 JSON 对象')
+            sid = payload.get('session_id')
+            if not isinstance(sid, str) or not human_inputs.UUID_RE.fullmatch(sid.lower()):
+                raise ValueError('session_id 必须为 UUID')
+            sid = sid.lower()
+            title, summary = payload.get('title'), payload.get('summary', '')
+            if not isinstance(title, str) or not model.clean_line(title, model.LIMITS['title']).strip():
+                raise ValueError('title 必须为非空字符串')
+            if not isinstance(summary, str):
+                raise ValueError('summary 必须为字符串')
+            turn_id = payload.get('turn_id')
+            if turn_id is not None and not isinstance(turn_id, str):
+                raise ValueError('turn_id 必须为字符串')
+            options = model.clean_business_options(payload.get('options'))
+            metadata = model.validate_business_metadata(payload.get('metadata'))
+            expiry = payload.get('expires_sec', model.DEFAULT_BUSINESS_EXPIRES_SEC)
+            if (isinstance(expiry, bool) or not isinstance(expiry, (int, float)) or
+                    not 0 < expiry <= model.MAX_BUSINESS_EXPIRES_SEC):
+                raise ValueError('expires_sec 超出范围')
+        except PermissionError:
+            self.send_json(403, {'error': 'origin'})
+            return
+        except (ValueError, TypeError) as exc:
+            self.send_json(400, {'error': 'invalid_request', 'message': str(exc)[:200]})
+            return
+        from tatai.core import teams
+        hidden_workers = teams.all_hidden_worker_session_ids()
+        with self.server.lock:
+            task = self.server.sessions.get(sid)
+            forbidden = (sid in getattr(self.server, 'excluded_sessions', ()) or sid in hidden_workers
+                         or bool((task or {}).get('is_team_worker')))
+        if forbidden:
+            self.send_json(403, {'error': 'forbidden'})
+            return
+        if task is None:
+            self.send_json(404, {'error': 'not_found'})
+            return
+        store = board_approvals(self.server)
+        ticket = store.open_business(session_id=sid, title=title, summary=summary, options=options,
+                                     metadata=metadata, expires_sec=expiry, turn_id=turn_id)
+        _bump_board_events(self.server)
+        ticket['actions'] = store.options_for(ticket['id'], self._principal_decided_by())
+        self.send_json(201, {'ok': True, 'ticket_id': ticket['id'], 'ticket': ticket})
+
+    def handle_get_session_human_inputs(self, session_id):
+        principal = self.current_principal()
+        if principal.authenticated is not True:
+            self.send_json(401, {'error': 'unauthenticated'})
+            return
+        if principal.kind == 'share_guest':
+            self.send_json(403, {'error': 'forbidden'})
+            return
+        try:
+            if not isinstance(session_id, str) or not human_inputs.UUID_RE.fullmatch(session_id.lower()):
+                raise ValueError('session_id 必须为 UUID')
+            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            if any(k not in {'after_event_id', 'limit'} or len(v) != 1 for k, v in query.items()):
+                raise ValueError('无效查询参数')
+            cursor = query.get('after_event_id', [None])[0] or None
+            if cursor is not None and not human_inputs.EVENT_ID_RE.fullmatch(cursor):
+                raise ValueError('无效 after_event_id')
+            raw_limit = query.get('limit', ['200'])[0]
+            if not raw_limit.isascii() or not raw_limit.isdigit() or not 1 <= int(raw_limit) <= 1000:
+                raise ValueError('无效 limit')
+            ledger = human_inputs.board_human_inputs(self.server)
+            events = ledger.list_events(session_id, after_event_id=cursor, limit=int(raw_limit)) if ledger else []
+        except (ValueError, TypeError) as exc:
+            self.send_json(400, {'error': 'invalid_request', 'message': str(exc)[:200]})
+            return
+        self.send_json(200, {'ok': True, 'session_id': session_id, 'events': events})
+
     def handle_get_approvals(self):
         query = parse_qs(urlsplit(self.path).query)
         session_id = (query.get('session_id') or [None])[0] or None
@@ -213,10 +301,36 @@ class PermissionHandlers:
         self.send_json(200, ticket)
 
     def handle_post_approval_decide(self, ticket_id):
+        store = board_approvals(self.server)
+        existing = store.get(ticket_id)
+        if existing is not None and model.is_business_ticket(existing):
+            principal = self.current_principal()
+            if principal.authenticated is not True:
+                self.send_json(401, {'ok': False, 'code': 'unauthenticated', 'error': 'unauthenticated',
+                                     'message': '业务授权决定需要已鉴权的看板身份'})
+                return
+            if principal.kind not in {'browser', 'remote_device'}:
+                self.send_json(403, {'ok': False, 'code': 'forbidden', 'error': 'forbidden',
+                                     'message': '业务授权仅允许已鉴权的看板浏览器或配对客户端提交'})
+                return
         try:
             payload = self.read_browser_json(8192)
             if not isinstance(payload, dict):
                 raise ValueError('请求体必须为 JSON 对象')
+            session_id = payload.get('session_id')
+            if isinstance(session_id, str):
+                session_id = session_id.lower()
+            if 'session_id' in payload and not isinstance(session_id, str):
+                raise ValueError('session_id 必须为字符串')
+            expected_metadata = payload.get('metadata')
+            if 'metadata' in payload and not isinstance(expected_metadata, dict):
+                raise ValueError('metadata 必须为字典')
+            expected_metadata = dict(expected_metadata or {})
+            for key in model.REQUIRED_BUSINESS_METADATA_KEYS:
+                if key in payload:
+                    if key in expected_metadata and (type(payload[key]) is not type(expected_metadata[key]) or payload[key] != expected_metadata[key]):
+                        raise ValueError('动作绑定字段冲突')
+                    expected_metadata[key] = payload[key]
             decision = payload.get('decision')
             message = payload.get('message')
             if message is not None and not isinstance(message, str):
@@ -228,13 +342,15 @@ class PermissionHandlers:
             self.send_json(400, {'error': 'invalid_request', 'message': str(exc)[:200]})
             return
 
-        store = board_approvals(self.server)
         decided_by = self._principal_decided_by()
-        result = store.decide(ticket_id, decision, decided_by=decided_by, message=message)
+        result = store.decide(ticket_id, decision, decided_by=decided_by, message=message,
+                              expected_session_id=session_id, expected_metadata=expected_metadata or None)
         status = _DECIDE_HTTP_STATUS.get(result.code, 400)
         ticket = dict(result.ticket) if isinstance(result.ticket, dict) else None
         if ticket is not None:
             ticket['actions'] = store.options_for(ticket_id, decided_by)
+        if result.ok or result.code == approval_store.EXPIRED_CODE:
+            _bump_board_events(self.server)
         if result.ok:
             self.send_json(status, {
                 'ok': True,
@@ -250,3 +366,6 @@ class PermissionHandlers:
                 'message': _DECIDE_MESSAGES.get(result.code, '无法处理该审批决定'),
                 'ticket': ticket,
             })
+
+    handle_post_approval_create = handle_post_approvals
+    handle_get_human_inputs = handle_get_session_human_inputs

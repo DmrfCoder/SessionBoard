@@ -47,9 +47,11 @@ export function fetchApprovalDetail(net, ticketId) {
   return requestJson(net, `/api/approvals/${encodeURIComponent(ticketId)}`, {method: 'GET'});
 }
 
-export function decideApproval(net, ticketId, {decision, message} = {}) {
+export function decideApproval(net, ticketId, {decision, message, sessionId, metadata} = {}) {
   const payload = {decision};
   if (typeof message === 'string') payload.message = message;
+  if (sessionId !== undefined) payload.session_id = sessionId;
+  if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) payload.metadata = metadata;
   return requestJson(net, `/api/approvals/${encodeURIComponent(ticketId)}/decide`, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
