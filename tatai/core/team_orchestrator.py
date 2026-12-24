@@ -8253,7 +8253,9 @@ def _execute_role_attempt(
 
 
 def _commit_role_reply(board, root_sid, role, result, gate_meta=None, *, clear_active_worker=False, allow_mermaid=True):
-    from tatai.core.worktree_guard import strip_worktree_deploy_callback_cancel, strip_worktree_merge_handoff_tag
+    from tatai.core.worktree_guard import (strip_worktree_deploy_callback_cancel,
+                                          strip_worktree_merge_handoff_tag,
+                                          strip_trailing_worktree_deploy_handoff_tag)
 
     meta = dict(result['reply_meta'])
     if gate_meta is not None:
@@ -8272,14 +8274,19 @@ def _commit_role_reply(board, root_sid, role, result, gate_meta=None, *, clear_a
     controls = (
         ('_deploy_callback_cancel_control', strip_worktree_deploy_callback_cancel),
         ('_worktree_merge_control', strip_worktree_merge_handoff_tag),
+        ('_worktree_deploy_control', strip_trailing_worktree_deploy_handoff_tag),
     )
-    # A trailing control can expose the other one on the preceding line.
-    for key, strip in (*controls, controls[0]):
-        visible = strip(raw)
-        if visible != raw and final:
-            meta[key] = raw[len(visible):].strip()
-        reply = visible if reply == raw else strip(reply)
-        raw = visible
+    progressed = True
+    while progressed:
+        progressed = False
+        for key, strip in controls:
+            visible = strip(raw)
+            if visible != raw:
+                progressed = True
+                if final:
+                    meta.setdefault(key, raw[len(visible):].strip())
+            reply = visible if reply == raw else strip(reply)
+            raw = visible
     if final and '_gate_pre_deploy_snapshot' in result:
         meta['_gate_pre_deploy_snapshot'] = result['_gate_pre_deploy_snapshot']
     if (spec_turn_seq := result.pop('deferred_spec_seq', None)) is not None:
@@ -16518,7 +16525,7 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                 'timestamp': timestamp,
                 'team_meta': {
                     **{key: value for key, value in meta.items()
-                       if key not in {'_deploy_callback_cancel_control', '_worktree_merge_control', '_gate_pre_deploy_snapshot'}},
+                       if key not in {'_deploy_callback_cancel_control', '_worktree_merge_control', '_worktree_deploy_control', '_gate_pre_deploy_snapshot'}},
                     'kind': 'role_reply',
                     'role_id': e['role_id'],
                     'is_intermediate': is_intermediate,

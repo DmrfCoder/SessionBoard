@@ -26,6 +26,9 @@ from tatai.hosts.claude.state import claude_waits
 from tatai.storage.stores import WorktreeStore, get_all_session_prefs, get_session_prefs, update_session_prefs
 
 _LOG = logging.getLogger(__name__)
+_RECOVERY_NEGATIVE = {}
+_RECOVERY_LOCK = threading.Lock()
+_RECOVERY_NEGATIVE_TTL = 30
 _PREFERENCES = {'wait_main': 'wait_main', 'use_worktree': 'worktree', 'direct_main': 'direct'}
 _LIVE_CHECKOUT = {'creating', 'active', 'ready_to_merge', 'merged', 'abandoned'}
 _FOLLOWUP_RUNNING = {'starting', 'running', 'waiting_relay', 'waiting_session'}
@@ -1016,6 +1019,52 @@ def bound_worktree(board, *session_ids, launch_id=None, native_id=None, include_
     for task in tasks:
         if record := _checkout_for(task, by_id, by_path, str(store.data_dir), external=False):
             return record
+    # No filesystem probing for ordinary project paths. Never run Git under board.lock.
+    root = Path(os.path.abspath(os.path.expanduser(os.fspath(store.data_dir)))) / 'worktrees'
+    owns_lock = getattr(board.lock, '_is_owned', None)
+    if owns_lock and owns_lock():
+        return None
+    for task in tasks:
+        cwd = task.get('cwd')
+        if not isinstance(cwd, str):
+            continue
+        try:
+            parts = Path(cwd).relative_to(root).parts
+        except ValueError:
+            continue
+        if len(parts) < 2 or any(part.startswith('.') for part in parts[:2]):
+            continue
+        checkout = root.joinpath(*parts[:2])
+        key = str(checkout)
+        with _RECOVERY_LOCK:
+            try:
+                stamp = checkout.stat().st_mtime_ns
+            except OSError:
+                stamp = None
+            cached = _RECOVERY_NEGATIVE.get(key)
+            if cached and cached[1] == stamp and time.monotonic() - cached[0] < _RECOVERY_NEGATIVE_TTL:
+                continue
+            # Another caller may have persisted the ownership while we waited.
+            current_by_id, current_by_path = _bound_records(store)
+            recovered = next((current_by_id[sid] for sid in ids if sid in current_by_id), None)
+            recovered = recovered or current_by_path.get(key)
+            if not recovered:
+                recovered = worktree.recover_managed_worktree_path(
+                    store, cwd, data_dir=store.data_dir, hint_session_ids=tuple(ids))
+            if not recovered:
+                _RECOVERY_NEGATIVE[key] = (time.monotonic(), stamp)
+                # Retain only unexpired failures, bounding a long-running board's cache.
+                now = time.monotonic()
+                for old_key, value in tuple(_RECOVERY_NEGATIVE.items()):
+                    if now - value[0] >= _RECOVERY_NEGATIVE_TTL:
+                        _RECOVERY_NEGATIVE.pop(old_key, None)
+                continue
+            _RECOVERY_NEGATIVE.pop(key, None)
+        board.bump_event_seq()
+        if ((include_inactive or recovered['status'] in _LIVE_CHECKOUT)
+                and (recovered['session_id'] in ids or _record_sid(recovered) in ids
+                     or recovered['worktree_path'] == key)):
+            return recovered
     return None
 
 
@@ -1726,6 +1775,13 @@ def rollback_worktree(board, record):
     store.delete_worktree(record['session_id'])
 
 
+def _sync_worktree_manifest(record):
+    if (record and record.get('managed_by_tower')
+            and record.get('status') in worktree.AUTO_MERGE_STATUSES | {'creating'}):
+        return worktree.write_worktree_manifest(record)
+    return False
+
+
 def bind_worktree(board, record, sid, *, arm=True, prompt=None):
     if not record or not sid:
         return False
@@ -1734,6 +1790,7 @@ def bind_worktree(board, record, sid, *, arm=True, prompt=None):
     if current and current['meta'].get('bound_session_id') != sid:
         bound = store.update_worktree_meta(current['session_id'], {'bound_session_id': sid},
                                           allowed_statuses=_LIVE_CHECKOUT)
+        _sync_worktree_manifest(bound)
         if arm and bound and not bound['meta'].get('auto_merge') and not bound['meta'].get('auto_merge_armed'):
             arm_worktree_auto_merge(board, sid, record=bound, prompt=prompt)
         return bound is not None
@@ -2474,8 +2531,9 @@ def _latest_worktree_reply(board, sid, armed_at):
                                           'parallel_batch_id', 'is_intermediate', 'is_mid_turn_reply')
             ):
                 text = entry['text']
-                if control := meta.get('_worktree_merge_control'):
-                    text = f'{text.rstrip()}\n{control}'
+                for key in ('_worktree_merge_control', '_worktree_deploy_control'):
+                    if control := meta.get(key):
+                        text = f'{text.rstrip()}\n{control}'
                 return text, entry['role_id']
         return None, None
     for msg in reversed(read_raw_host_transcript(board, sid).get('messages') or ()):
@@ -2723,14 +2781,89 @@ def _record_agent_deploy_handoff(board, sid, store, record, result, *, parsed=No
         store.update_worktree_meta(record_id, updates)
 
 
+def _handoff_turn_context(board, sid, record):
+    with board.lock:
+        task = dict(board.sessions.get(sid) or {})
+        followup = dict(getattr(board, 'followups', {}).get(sid) or {})
+    team = teams.get_team_session(sid, allow_migration=False) if teams.is_team_session(sid) else None
+    state = (team or {}).get('state') or {}
+    internal = bool(
+        task.get('main_readonly') or task.get('is_team_worker') or task.get('is_repo_integrator')
+        or followup.get('guest_tool_policy') in {'readonly', 'owner_approval'}
+        or followup.get('workflow_read_only') or followup.get('confirmation_stage') == 'restating'
+        or followup.get('internal_worktree_task') or state.get('turn_read_only')
+        or state.get('active_internal_worktree_task')
+        or str(followup.get('client_request_id') or '').startswith('worktree_conflict_')
+        or (record or {}).get('meta', {}).get('auto_merge_internal')
+        or main_readonly_root(board, sid)
+    )
+    anchor = followup.get('submitted_at') or task.get('turn_started_at') or task.get('prompt_at') or 0
+    if type(anchor) not in (int, float) or not math.isfinite(anchor):
+        anchor = 0
+    return anchor, followup.get('client_request_id'), internal
+
+
+def _reject_unbound_handoff(board, sid, store, record, anchor, request_id):
+    text, _ = _latest_worktree_reply(board, sid, anchor - 0.001)
+    decision = worktree_guard.parse_worktree_delivery_decision(text)
+    if decision['action'] not in {'merge', 'deploy'} and not decision['rejected_reason']:
+        return
+    if not record or _record_sid(record) != sid:
+        reason, detail = 'worktree_record_missing', '未找到可归属本会话的托管隔离目录记录'
+    elif not record.get('managed_by_tower'):
+        reason, detail = 'worktree_unmanaged', '当前目录不是 Tower 托管的隔离目录'
+    else:
+        reason, detail = 'worktree_inactive', '托管隔离目录当前已失效或不可用'
+    message = '交付交接未生效：' + detail + '，未创建合回或部署任务。'
+    warning = {'reason': reason, 'message': message, 'request_id': request_id, 'turn_at': anchor}
+    with _auto_merge_metadata_lock(board):
+        changed = False
+        if record and _record_sid(record) == sid and record.get('managed_by_tower'):
+            current = store.get_worktree(record['session_id'])
+            if current and current['meta'].get('deploy_handoff_warning') != warning:
+                store.update_worktree_meta(record['session_id'], {'deploy_handoff_warning': warning})
+                changed = True
+        if teams.is_team_session(sid):
+            entries = teams.list_ledger_entries(sid, data_dir=store.data_dir)
+            duplicate = any(entry['entry_kind'] == 'system'
+                            and entry['meta'].get('kind') == 'worktree_handoff_rejected'
+                            and entry['meta'].get('request_id') == request_id
+                            and entry['meta'].get('turn_at') == anchor for entry in entries)
+            if not duplicate:
+                teams.append_ledger_entry(sid, 'system', message, data_dir=store.data_dir,
+                                          meta={**warning, 'kind': 'worktree_handoff_rejected'})
+                changed = True
+        if changed or not teams.is_team_session(sid):
+            _LOG.warning('Worktree handoff rejected for %s: %s', sid, reason)
+            board.bump_event_seq()
+
+
 def prepare_post_deploy_report_wait(board, sid):
     """Persist a final reply's deployment handoff before exposing turn completion."""
     record = bound_worktree(board, sid, include_inactive=True)
-    if (not record or not record['managed_by_tower'] or record['host'] == 'trae'
-            or _record_sid(record) != sid):
+    store = worktree_store(board)
+    turn_anchor, req_id, is_internal_turn = _handoff_turn_context(board, sid, record)
+    valid = bool(record and record.get('managed_by_tower') and record['host'] != 'trae'
+                 and _record_sid(record) == sid and record['status'] in worktree.AUTO_MERGE_STATUSES)
+    if not valid:
+        if not is_internal_turn and turn_anchor > 0:
+            _reject_unbound_handoff(board, sid, store, record, turn_anchor, req_id)
         return False
     meta = record['meta']
-    store = worktree_store(board)
+    if (meta.get('auto_merge_armed') is not True and not is_internal_turn and turn_anchor > 0
+            and meta.get('recovered_from') and (meta.get('recovered_at') or 0) >= turn_anchor):
+        text, _ = _latest_worktree_reply(board, sid, turn_anchor - 0.001)
+        decision = worktree_guard.parse_worktree_delivery_decision(text)
+        settled = (store.get_integration_job_by_turn(record['session_id'], 'request:' + req_id)
+                   if req_id else store.get_integration_job_by_turn(record['session_id'], 'turn:' + str(turn_anchor - 0.001)))
+        if (decision['action'] in {'merge', 'deploy'} or decision['rejected_reason']) and not settled:
+            with _auto_merge_metadata_lock(board):
+                armed = arm_worktree_auto_merge(board, sid, record=record, request_id=req_id,
+                                               allow_prompt_deploy_intent=False)
+                if armed and armed['meta'].get('auto_merge_armed') is True:
+                    arm_at = min(armed['meta'].get('auto_merge_armed_at') or turn_anchor, turn_anchor - 0.001)
+                    record = store.update_worktree_meta(record['session_id'], {'auto_merge_armed_at': arm_at}) or armed
+                    meta = record['meta']
     if (meta.get('auto_merge_armed') is True and not meta.get('auto_merge_internal')
             and _auto_merge_enabled(board, record, store=store)):
         parsed = _read_agent_deploy_handoff(board, sid, record)
@@ -4095,6 +4228,7 @@ class WorktreeLaunch:
         meta = {**result['meta'], 'default_target_branch':
                 selected_branch if selected_branch in preflight['branches'] else preflight['current_branch']}
         self.record = self.store.update_worktree(self.reservation_id, base_ref=requested_ref, meta=meta) or result
+        _sync_worktree_manifest(self.record)
         if host == 'antigravity':
             # Native registration can arrive after the first reply or a Board restart.
             self.record = arm_worktree_auto_merge(
@@ -4507,6 +4641,7 @@ def post_session_worktree(handler, path, match):
                 saved = store.update_worktree_meta(record_id, updates, allowed_statuses=_LIVE_CHECKOUT)
                 if not saved:
                     raise WorktreeRequestError('该托管 Worktree 已不可用')
+            _sync_worktree_manifest(saved)
             board.bump_event_seq()
             return 200, {'ok': True, 'worktree': public_worktree(saved, board=board, store=store)}
         if operation == 'remove':

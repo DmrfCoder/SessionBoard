@@ -389,18 +389,18 @@ def _handoff_openings(prose, pattern):
     ]
 
 
-def parse_worktree_deploy_handoff(text):
+def _deploy_handoff(text):
     """Read a standalone trailing handoff and explain rejected protocol declarations."""
     empty = {'summary': '', 'continue_after_deploy': False, 'rejected_reason': '', 'warning': ''}
     if not isinstance(text, str) or WORKTREE_CONTEXT_MARKER in text:
-        return empty
+        return empty, None
     prose = _request_prose(text)
     openings = _handoff_openings(prose, _HANDOFF_OPEN)
     if not openings:
-        return empty
+        return empty, None
 
     def rejected(reason, detail):
-        return {**empty, 'rejected_reason': reason, 'warning': f'发布交接未生效：{detail}'}
+        return {**empty, 'rejected_reason': reason, 'warning': f'发布交接未生效：{detail}'}, None
 
     if len(openings) != 1:
         return rejected('multiple_tags', '仅允许一处交接标签，且不能嵌套。')
@@ -418,7 +418,17 @@ def parse_worktree_deploy_handoff(text):
                      if attr['name'].lower() == 'continue']
     if len(continuations) > 1:
         return rejected('duplicate_continue', 'continue 属性只能填写一次。')
-    return {**empty, 'summary': summary[:1200], 'continue_after_deploy': continuations in (['true'], ['1'], ['yes'])}
+    return {**empty, 'summary': summary[:1200], 'continue_after_deploy': continuations in (['true'], ['1'], ['yes'])}, match
+
+
+def parse_worktree_deploy_handoff(text):
+    return _deploy_handoff(text)[0]
+
+
+def strip_trailing_worktree_deploy_handoff_tag(text):
+    """Hide only a valid standalone trailing deployment control declaration."""
+    _, match = _deploy_handoff(text)
+    return text[:match.start()].rstrip() if match else text
 
 
 def extract_worktree_deploy_handoff(text):
