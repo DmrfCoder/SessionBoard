@@ -13277,7 +13277,9 @@ def _run_dynamic_flow(
                     checkpoint = dict(checkpoint_progress(), kind='orchestration_review_required',
                         checkpoint_id=uuid.uuid4().hex[:12], reason=delivery_reason,
                         pending_instruction='请完成独立审查并修复阻塞项后再次提交结构化回执',
-                        dynamic_resume_role_id=current_role['id'])
+                        dynamic_resume_role_id=current_role['id'],
+                        next_role_id=current_role['id'],
+                        next_role_mention=current_role.get('mention') or '')
                     return _record_dynamic_pause_checkpoint(board, root_sid, checkpoint,
                         role_id=current_role['id'], ledger_text=delivery_reason)
                 if res['seq'] is not None:
