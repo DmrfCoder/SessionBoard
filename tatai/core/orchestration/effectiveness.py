@@ -469,8 +469,10 @@ def _evaluate_alerts(
     if current["run_count"] < MIN_SAMPLE_RUNS:
         return False, "insufficient_sample", []
     alerts: List[Dict[str, str]] = []
+    counts = adoption.get("control_channel_counts") or {}
+    ctrl_total = sum(_to_int(counts.get(k), 0) for k in ("desktop_mcp", "cli_mcp", "legacy_tags"))
     fb = adoption.get("legacy_tag_fallback_ratio")
-    if fb is not None and fb >= 0.4:
+    if ctrl_total >= 3 and fb is not None and fb >= 0.4:
         alerts.append(_alert(
             "red" if fb >= 0.7 else "yellow", "legacy_tag_fallback_high", "控制协议回退比例偏高",
             f"本期控制调用中旧标签回退占比达 {int(round(fb * 100))}%，未充分走原生结构化控制工具。",
@@ -611,14 +613,16 @@ def render_chinese_summary(report: Dict[str, Any], *, only_alert: bool = False) 
     return "\n".join(lines)
 
 
-def build_recommended_schedule_spec(runtime_root: os.PathLike[str] | str) -> Dict[str, Any]:
+def build_recommended_schedule_spec(runtime_root: os.PathLike[str] | str, *, data_dir: Optional[os.PathLike[str] | str] = None) -> Dict[str, Any]:
     fallback_root = str(Path(runtime_root).resolve())
+    default_data_dir = str(Path(data_dir).expanduser().resolve()) if data_dir is not None else ""
     script = (
         "import json, os, pathlib, sys\n"
-        f"FALLBACK_ROOT = {fallback_root!r}\n"
-        "data_dir = pathlib.Path(os.environ.get('BOARD_DATA_DIR') or (pathlib.Path.home() / '.codex' / 'session-board-ui'))\n"
-        "runtime_root, loc = FALLBACK_ROOT, data_dir / 'runtime-location.json'\n"
-        "if loc.is_file():\n"
+        f"FALLBACK_ROOT, DEFAULT_DATA_DIR = {fallback_root!r}, {default_data_dir!r}\n"
+        "raw_dir = (os.environ.get('BOARD_DATA_DIR') or '').strip() or DEFAULT_DATA_DIR\n"
+        "data_dir = pathlib.Path(raw_dir).expanduser() if raw_dir else None\n"
+        "runtime_root, loc = FALLBACK_ROOT, (data_dir / 'runtime-location.json' if data_dir else None)\n"
+        "if loc and loc.is_file():\n"
         "    try:\n"
         "        cand = json.loads(loc.read_text(encoding='utf-8')).get('root')\n"
         "        if isinstance(cand, str) and pathlib.Path(cand).is_dir():\n"
@@ -627,7 +631,8 @@ def build_recommended_schedule_spec(runtime_root: os.PathLike[str] | str) -> Dic
         "        pass\n"
         "if runtime_root and runtime_root not in sys.path:\n"
         "    sys.path.insert(0, runtime_root)\n"
-        "from tatai.core.orchestration import effectiveness\n"
+        "from tatai import paths\nfrom tatai.core.orchestration import effectiveness\n"
+        "data_dir = data_dir or pathlib.Path(paths.DATA_DIR)\n"
         "report = effectiveness.build_effectiveness_report(data_dir=data_dir)\n"
         "grade = report.get('overall_grade')\n"
         "if grade in ('yellow', 'red'):\n"

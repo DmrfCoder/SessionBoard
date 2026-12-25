@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -292,6 +293,94 @@ class EffectivenessKernelTests(unittest.TestCase):
         self.assertEqual(spec['target_config']['condition'], 'exit_nonzero')
         compile(spec['script_content'], 'weekly_effectiveness_check.py', 'exec')
 
+    def test_legacy_tag_fallback_requires_minimum_control_samples(self):
+        # 3 runs so sample_ready=True, but only 1 control call (legacy_tags=1, others='none'):
+        # must NOT false-alarm legacy_tag_fallback_high despite ratio=1.0.
+        db_path = self.root / 'orchestration.sqlite3'
+        store = OrchestrationStore(db_path)
+        try:
+            for idx, sid in enumerate((SID_A, SID_B, SID_C), start=1):
+                _seed_healthy_run(store, f'low-{idx}', sid, self.now - idx * 3600, channel='none')
+                context_store.update_blackboard(store, sid, {'goals': ['ok']}, updated_by='lead')
+        finally:
+            store.close()
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("UPDATE orch_nodes SET control_channel = 'legacy_tags' WHERE node_id = 'low-1-n1'")
+            conn.commit()
+
+        report = effectiveness.build_effectiveness_report(self.root, window_days=7, now=self.now)
+        self.assertTrue(report['sample_ready'])
+        self.assertEqual(report['feature_adoption']['legacy_tag_fallback_ratio'], 1.0)
+        self.assertEqual(report['feature_adoption']['control_channel_counts']['legacy_tags'], 1)
+        self.assertNotIn('legacy_tag_fallback_high', [a['code'] for a in report['alerts']])
+        self.assertEqual(report['overall_grade'], 'green')
+
+        # 3 control calls: 2 legacy_tags + 1 desktop_mcp (ratio=0.6667 -> yellow)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("UPDATE orch_nodes SET control_channel = 'legacy_tags' WHERE node_id = 'low-2-n1'")
+            conn.execute("UPDATE orch_nodes SET control_channel = 'desktop_mcp' WHERE node_id = 'low-3-n1'")
+            conn.commit()
+        report_yellow = effectiveness.build_effectiveness_report(self.root, window_days=7, now=self.now)
+        alerts_yellow = {a['code']: a['severity'] for a in report_yellow['alerts']}
+        self.assertEqual(alerts_yellow.get('legacy_tag_fallback_high'), 'yellow')
+        self.assertEqual(report_yellow['overall_grade'], 'yellow')
+
+        # 3 control calls: all 3 legacy_tags (ratio=1.0 -> red)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("UPDATE orch_nodes SET control_channel = 'legacy_tags' WHERE node_id = 'low-3-n1'")
+            conn.commit()
+        report_red = effectiveness.build_effectiveness_report(self.root, window_days=7, now=self.now)
+        alerts_red = {a['code']: a['severity'] for a in report_red['alerts']}
+        self.assertEqual(alerts_red.get('legacy_tag_fallback_high'), 'red')
+        self.assertEqual(report_red['overall_grade'], 'red')
+
+    def test_recommended_schedule_script_reads_injected_data_dir_without_env(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        now = time.time()
+        clean_env = {k: v for k, v in os.environ.items() if k != 'BOARD_DATA_DIR'}
+
+        # Healthy custom data_dir -> exit 0 and reports real runs=3 (not empty fallback dir)
+        healthy_dir = self.root / 'custom_healthy_data'
+        healthy_dir.mkdir()
+        store = OrchestrationStore(healthy_dir / 'orchestration.sqlite3')
+        try:
+            for idx, sid in enumerate((SID_A, SID_B, SID_C), start=1):
+                _seed_healthy_run(store, f'ok-{idx}', sid, now - idx * 600, channel='desktop_mcp')
+                context_store.update_blackboard(store, sid, {'goals': ['ok']}, updated_by='lead')
+        finally:
+            store.close()
+
+        spec_ok = effectiveness.build_recommended_schedule_spec(repo_root, data_dir=healthy_dir)
+        res_ok = subprocess.run(
+            [sys.executable, '-B', '-c', spec_ok['script_content']],
+            capture_output=True, text=True, check=False, env=clean_env,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertIn('grade=green', res_ok.stdout)
+        self.assertIn('runs=3', res_ok.stdout)
+
+        # Regressed custom data_dir -> exit 2 with alert summary
+        alert_dir = self.root / 'custom_alert_data'
+        alert_dir.mkdir()
+        store2 = OrchestrationStore(alert_dir / 'orchestration.sqlite3')
+        try:
+            for idx, sid in enumerate((SID_A, SID_B, SID_C), start=1):
+                _seed_healthy_run(
+                    store2, f'bad-{idx}', sid, now - idx * 600,
+                    channel='legacy_tags', with_dep=False, attempt=3, verdict='REVISE',
+                )
+        finally:
+            store2.close()
+
+        spec_bad = effectiveness.build_recommended_schedule_spec(repo_root, data_dir=alert_dir)
+        res_bad = subprocess.run(
+            [sys.executable, '-B', '-c', spec_bad['script_content']],
+            capture_output=True, text=True, check=False, env=clean_env,
+        )
+        self.assertEqual(res_bad.returncode, 2, res_bad.stderr)
+        self.assertIn('红灯', res_bad.stdout)
+        self.assertIn('本期 3 次运行', res_bad.stdout)
+
 
 class EffectivenessHttpAndCliTests(unittest.TestCase):
     def setUp(self):
@@ -401,6 +490,7 @@ class EffectivenessHttpAndCliTests(unittest.TestCase):
         self.assertEqual(sched['job_id'], job['job_id'])
         self.assertEqual(sched['cron'], '0 20 * * 0')
         self.assertEqual(sched['recommended_schedule']['name'], effectiveness.WEEKLY_SCHEDULE_NAME)
+        self.assertIn(str(self.folder.resolve()), sched['recommended_schedule']['script_content'])
 
     def test_cli_exit_codes_for_green_and_alert(self):
         script = Path(__file__).resolve().parents[1] / 'scripts' / 'check_team_effectiveness.py'
