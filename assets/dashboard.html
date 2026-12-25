@@ -270,18 +270,22 @@
 .group-section-count{display:inline-flex;align-items:center;justify-content:center;min-width:17px;height:16px;padding:0 5px;border-radius:999px;background:var(--bg-muted);color:var(--text-secondary);font-size:10px;font-weight:700;font-variant-numeric:tabular-nums}
 .group-section-attention .group-section-count{background:#FEF3C7;color:#B45309}
 
-.chat-avatar{position:relative;flex:none;width:32px;height:32px;border-radius:9px;display:inline-flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;color:#fff;user-select:none}
-.chat-avatar-tone-0{background:linear-gradient(135deg,#2563EB,#3B82F6)}
-.chat-avatar-tone-1{background:linear-gradient(135deg,#0D9488,#14B8A6)}
-.chat-avatar-tone-2{background:linear-gradient(135deg,#4F46E5,#6366F1)}
-.chat-avatar-tone-3{background:linear-gradient(135deg,#D97706,#F59E0B)}
-.chat-avatar-tone-4{background:linear-gradient(135deg,#7C3AED,#8B5CF6)}
-.chat-avatar-tone-5{background:linear-gradient(135deg,#0284C7,#0EA5E9)}
-.chat-avatar-dm{border-radius:50%;background:linear-gradient(135deg,#059669,#10B981)}
+.chat-avatar{position:relative;flex:none;width:32px;height:32px;border-radius:9px;display:inline-flex;align-items:center;justify-content:center;border:1px solid transparent;user-select:none}
+.chat-avatar-icon{width:17px;height:17px;display:block;flex:none}
+.chat-avatar-group{background:#EFF6FF;border-color:rgba(37,99,235,.14);color:#2563EB}
+.chat-avatar-small{background:#EEF2FF;border-color:rgba(79,70,229,.14);color:#4F46E5}
+.chat-avatar-dm{background:#F3E8FF;border-color:rgba(124,58,237,.14);color:#7C3AED}
+.chat-avatar.is-pending{background:#FFFBEB;border-color:rgba(217,119,6,.24);color:#D97706}
 .chat-avatar-dot{position:absolute;right:-2px;top:-2px;width:9px;height:9px;border-radius:50%;border:2px solid var(--bg-surface)}
 .chat-avatar-dot.is-pending{background:#F59E0B}
 .chat-avatar-dot.is-running{background:var(--status-run)}
 .chat-avatar-dot.is-unread{background:#16A34A}
+@media(prefers-color-scheme:dark){
+  .chat-avatar-group{background:rgba(59,130,246,.16);border-color:rgba(96,165,250,.22);color:#93C5FD}
+  .chat-avatar-small{background:rgba(99,102,241,.18);border-color:rgba(129,140,248,.24);color:#A5B4FC}
+  .chat-avatar-dm{background:rgba(139,92,246,.18);border-color:rgba(167,139,250,.24);color:#C4B5FD}
+  .chat-avatar.is-pending{background:rgba(245,158,11,.18);border-color:rgba(251,191,36,.28);color:#FCD34D}
+}
 
 .chat-single-wrap{margin-bottom:3px}
 .chat-card{position:relative;display:flex;flex-direction:row;align-items:center;gap:9px;padding:8px 10px;border-radius:10px;border:1px solid transparent;text-decoration:none;color:inherit;transition:background .12s ease,border-color .12s ease}
@@ -293,17 +297,22 @@
 .chat-card-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
 .chat-card-line1{display:flex;align-items:center;gap:6px;min-width:0}
 .chat-group-name{flex:1;min-width:0;font-size:13px;font-weight:650;color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chat-group-name:has(+ .chat-kind-tag){flex:0 1 auto}
 .chat-kind-tag{flex:none;padding:0 5px;border-radius:4px;background:var(--bg-muted);color:var(--text-tertiary);font-size:10px;font-weight:600;line-height:1.5}
 .chat-card-right{flex:none;display:inline-flex;align-items:center;gap:5px;margin-left:auto}
 .chat-status-pill{flex:none;display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:650;line-height:1.4;white-space:nowrap}
 .chat-status-pill.is-pending{background:#FEF3C7;color:#B45309;border:1px solid #FDE68A}
 .chat-status-pill.is-running{background:var(--blue-50);color:var(--status-run);border:1px solid #BFDBFE}
-.chat-unread-pill{flex:none;padding:1px 5px;border-radius:999px;background:#DCFCE7;color:#15803D;font-size:10px;font-weight:700;line-height:1.4}
+.chat-unread-badge{flex:none;display:inline-flex;align-items:center;justify-content:center;min-width:17px;height:16px;padding:0 5px;border-radius:999px;background:#ECFDF5;border:1px solid #BBF7D0;color:#15803D;font-size:10px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums}
+.chat-unread-dot{flex:none;width:7px;height:7px;border-radius:50%;background:#16A34A}
 .chat-topic-count-pill{flex:none;padding:1px 6px;border-radius:999px;background:var(--bg-muted);color:var(--text-secondary);font-size:10.5px;font-weight:620;line-height:1.4;white-space:nowrap}
 .chat-time{flex:none;font-size:10.5px;color:var(--text-tertiary);font-variant-numeric:tabular-nums;white-space:nowrap}
 
 .chat-card-line2{display:flex;align-items:center;gap:5px;min-width:0;font-size:11.5px;color:var(--text-secondary);line-height:1.35}
+.chat-line2-right{flex:none;display:inline-flex;align-items:center;gap:5px;margin-left:auto}
 .chat-topic-title{flex:0 1 auto;min-width:0;max-width:100%;font-weight:550;color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chat-card .chat-topic-title.task-title{font-size:11.5px;font-weight:450;line-height:1.35;color:var(--text-secondary)}
+.task.chat-card.unread .chat-topic-title.task-title,.task.chat-card.selected .chat-topic-title.task-title{font-weight:500}
 .chat-summary-sep{flex:none;color:var(--text-tertiary)}
 .chat-topic-summary,.chat-latest-preview{flex:1;min-width:0;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
@@ -311,10 +320,12 @@
 .chat-multi-group.is-pending{border-color:rgba(245,158,11,.35)}
 .chat-group-head{display:flex;align-items:center;gap:9px;width:100%;padding:8px 10px;border:0;background:transparent;text-align:left;cursor:pointer;color:inherit;transition:background .12s ease}
 .chat-group-head:hover{background:var(--bg-hover)}
+.chat-multi-group.is-expanded .chat-group-head{padding-bottom:6px}
 
 .chat-subtopics{position:relative;margin:0 8px 7px 24px;padding-left:10px;border-left:1.5px solid var(--border-default);display:flex;flex-direction:column;gap:2px}
-.chat-subtopic-wrap{margin:0}
-.chat-subtopic-row{position:relative;display:flex;flex-direction:column;gap:3px;padding:6px 8px;border-radius:8px;border:1px solid transparent;text-decoration:none;color:inherit;transition:background .12s ease,border-color .12s ease}
+.chat-subtopic-wrap{margin:0;border-radius:8px;overflow:hidden}
+.chat-subtopic-wrap:not(.swiping):not(.swiped) .task-swipe-tray{visibility:hidden}
+.chat-subtopic-row{position:relative;z-index:1;display:flex;flex-direction:column;gap:3px;padding:6px 8px;border-radius:8px;border:1px solid transparent;background:var(--bg-surface);text-decoration:none;color:inherit;transition:background .12s ease,border-color .12s ease}
 .chat-subtopic-row:hover{background:var(--bg-hover)}
 .chat-subtopic-row.selected{background:var(--bg-selected);border-color:var(--border-default)}
 .chat-subtopic-row .chat-row-actions{right:6px}
@@ -324,6 +335,8 @@
 .chat-subtopic-dot.is-running{background:var(--status-run)}
 .chat-subtopic-dot.is-unread{background:#16A34A}
 .chat-subtopic-title{flex:1;min-width:0;font-size:12px;font-weight:560;color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chat-subtopic-row .chat-subtopic-title.task-title{font-size:12px;font-weight:520;line-height:1.38;color:var(--text-primary)}
+.task.chat-subtopic-row.unread .chat-subtopic-title.task-title,.task.chat-subtopic-row.selected .chat-subtopic-title.task-title{font-weight:620}
 .chat-subtopic-state{flex:none;padding:0 5px;border-radius:999px;font-size:10px;font-weight:650;line-height:1.45}
 .chat-subtopic-state.is-pending{background:#FEF3C7;color:#B45309}
 .chat-subtopic-state.is-running{background:var(--blue-50);color:var(--status-run)}
@@ -675,7 +688,7 @@ summary.system-trigger-summary:hover,.system-trigger-raw>summary:hover{backgroun
 .detail-topic-main{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
 .detail-topic-breadcrumb{display:flex;align-items:center;gap:6px;flex:1;min-width:0;flex-wrap:wrap}
 .detail-topic-crumb-sep{flex:none;color:var(--text-tertiary);font-size:12px;user-select:none}
-.detail-topic-group{display:inline-flex;align-items:center;padding:2px 8px;border:1px solid var(--border-default);border-radius:999px;background:var(--bg-surface);color:var(--text-primary);font-size:11.5px;font-weight:600;cursor:pointer}
+.detail-topic-group{display:inline-flex;align-items:center;max-width:220px;padding:2px 8px;border:1px solid var(--border-default);border-radius:999px;background:var(--bg-surface);color:var(--text-primary);font-size:11.5px;font-weight:600;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .detail-topic-group:hover{background:var(--bg-hover)}
 .detail-topic-source{flex:none;padding:1px 6px;border-radius:5px;background:var(--blue-50);color:var(--status-run);font-size:10.5px;font-weight:650}
 .detail-topic-title{font-weight:600;color:var(--text-primary);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1130,7 +1143,7 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .shell.mobile-detail .detail{display:flex}
 
   /* Sidebar List View: native bar already shows online status (🟢 Tower), so hide redundant "connected" pill on mobile and keep Search / Settings / + New crisp on row 1 */
-  .brand{display:flex;flex-wrap:wrap;align-items:center;gap:0 6px;padding:8px 14px 6px;background:var(--bg-surface)}
+  .brand{display:flex;flex-wrap:wrap;align-items:center;gap:0 6px;padding:6px 14px 4px;background:var(--bg-surface)}
   .brand-row{display:contents}
   #open-extension-panels{order:4;flex:0 0 auto;width:32px}
   .mark.brand-icon,.brand-row h1{display:none}
@@ -1148,19 +1161,20 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .brand:not(:has(.connection.loading,.connection.error,#computer-switcher-slot:not([hidden]):not(.has-multi))) .sidebar-search-toggle{flex:1;min-width:0;width:auto;justify-content:flex-start;padding:0 13px;gap:7px;color:var(--text-tertiary)}
   .brand:not(:has(.connection.loading,.connection.error,#computer-switcher-slot:not([hidden]):not(.has-multi))) .sidebar-search-toggle::after{content:"搜索会话";font-size:13px;font-weight:450;white-space:nowrap}
   .sidebar:is(.is-search-open,:has(#sidebar-search:not([hidden]))):not(:has(#sidebar-search[hidden])) > .brand{display:none}
-  .new-task-button{order:5;height:36px;padding:0 12px;border-radius:999px;font-size:12.5px;font-weight:620}
-  .listlabel{padding:2px 14px 6px;gap:4px;background:var(--bg-surface);border-bottom:0}
-  .view-bar{gap:8px}
-  .host-filters-slot{flex:1;min-width:0}
-  .list-mode{border-radius:9px;padding:2px}
-  .list-mode button{padding:3.5px 9px;font-size:11.5px;border-radius:7px}
+  .new-task-button{order:5;height:34px;padding:0 11px;border-radius:999px;font-size:12px;font-weight:620}
+  .listlabel{padding:2px 14px 5px;flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 8px;background:var(--bg-surface);border-bottom:0}
+  .view-bar{display:contents}
+  .list-mode{order:1;flex:none;border-radius:9px;padding:2px}
+  .list-mode button{padding:3px 8.5px;font-size:11.5px;border-radius:7px}
+  .quick-utils{order:2;flex:0 1 auto;margin-left:auto;display:flex;align-items:center;justify-content:flex-end;flex-wrap:nowrap;gap:5px;font-size:11.5px}
+  .host-filters-slot{order:3;flex:1 0 100%;min-width:0}
   .host-filters{gap:5px;padding-bottom:1px}
   .host-filter{height:27px;padding:0 9px;font-size:11.5px}
   .task-list{padding:2px 0 18px}
-  .sidebar-footer{padding:9px 14px calc(10px + env(safe-area-inset-bottom));background:var(--bg-surface);backdrop-filter:none;-webkit-backdrop-filter:none;border-top:1px solid var(--border-subtle);gap:8px;z-index:30}
-  .quota-strip{padding:4px 6px;border-radius:11px;min-height:36px}
-  .quota-pill{font-size:11.5px;padding:3px 4px}
-  .console-nav-btn{height:36px;border-radius:10px;font-size:12.5px}
+  .sidebar-footer{padding:6px 12px calc(7px + env(safe-area-inset-bottom));background:var(--bg-surface);backdrop-filter:none;-webkit-backdrop-filter:none;border-top:1px solid var(--border-subtle);gap:6px;z-index:30}
+  .quota-strip{padding:2px 5px;border-radius:9px;min-height:30px}
+  .quota-pill{font-size:11px;padding:2px 4px}
+  .console-nav-btn{height:30px;border-radius:9px;font-size:12px}
 
   /* Clean iOS-style mobile rows + swipe action tray */
   .task-swipe{margin:0;border-radius:0;border-bottom:1px solid #F2F3F7}
@@ -1189,6 +1203,53 @@ div.approval .approval-error{margin-top:8px;color:var(--status-err);font-weight:
   .project-head{padding:8px 11px;border-radius:11px}
   .project-children{margin:4px 0 0 8px;padding-left:6px}
   .task-swipe.in-project .task{padding:10px 10px}
+
+  /* Mobile Group Chat View: strict typography hierarchy, single-row quick filters, aligned times & crisp avatars */
+  .group-quick-filters-wrap{margin:1px 0 4px;padding:0 14px}
+  .group-quick-filters{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch;gap:6px;padding:1px 0}
+  .group-quick-filters::-webkit-scrollbar{display:none}
+  .group-quick-filter{flex:none;height:26px;padding:0 10px;font-size:11.5px;line-height:1}
+  .group-active-filter-bar{margin:0 14px 5px}
+  .group-section{margin:2px 0 6px}
+  .group-section-head{padding:5px 14px 4px;font-size:11px}
+  .chat-avatar{width:36px;height:36px;border-radius:10px}
+  .chat-avatar-icon{width:19px;height:19px}
+  .chat-single-wrap{margin-bottom:0;border-bottom:1px solid var(--border-subtle)}
+  .task.chat-card,.task.chat-single-card{padding:10px 14px;gap:10px;border:0;border-radius:0;background:var(--bg-surface)}
+  .task.chat-card.is-pending{border-color:transparent}
+  .chat-card-body{gap:3px}
+  .chat-group-name{font-size:14.5px;font-weight:620;line-height:1.32;color:var(--text-primary);letter-spacing:-.01em}
+  .chat-time{font-size:11.5px;line-height:1.2}
+  .chat-card-line2{font-size:12.5px;line-height:1.36;color:var(--text-secondary);gap:5px}
+  .chat-card .chat-topic-title.task-title,.task.chat-card .chat-topic-title.task-title,.task.chat-card.unread .chat-topic-title.task-title,.task.chat-card.selected .chat-topic-title.task-title{font-size:12.5px;font-weight:420;line-height:1.36;color:var(--text-secondary)}
+  .chat-card .chat-topic-summary,.chat-card .chat-latest-preview,.chat-card-line2 .chat-latest-preview{font-size:12.5px;font-weight:400;color:var(--text-tertiary)}
+  .chat-multi-group{margin:0;border:0;border-bottom:1px solid var(--border-subtle);border-radius:0;background:var(--bg-surface)}
+  .chat-group-head{padding:10px 14px;gap:10px}
+  .chat-multi-group.is-expanded .chat-group-head{padding-bottom:7px}
+  .chat-subtopics{margin:0 10px 8px 31px;padding-left:10px;border-left:1.5px solid var(--border-default);gap:2px}
+  .chat-subtopic-wrap{border-bottom:0;border-radius:8px;overflow:hidden}
+  .task.chat-subtopic-row{position:relative;z-index:1;padding:7px 10px;gap:3px;border-radius:8px;background:var(--bg-surface)}
+  .task.chat-subtopic-row:active{background:var(--bg-hover)}
+  .task.chat-subtopic-row.selected{background:var(--bg-selected)}
+  .task.chat-subtopic-row .chat-subtopic-title.task-title{font-size:13px;font-weight:500;line-height:1.35;color:var(--text-primary)}
+  .task.chat-subtopic-row.unread .chat-subtopic-title.task-title,.task.chat-subtopic-row.selected .chat-subtopic-title.task-title{font-weight:600}
+  .chat-subtopic-dot{width:6px;height:6px}
+  .chat-subtopic-time{font-size:11px}
+
+  /* Mobile Detail Topic Bar: clean single-line truncated breadcrumb + horizontal scrollable actions & topic switcher */
+  .detail-topic-bar{padding:6px 12px;gap:5px}
+  .detail-topic-main{flex-direction:column;align-items:stretch;gap:5px}
+  .detail-topic-breadcrumb{flex-wrap:nowrap;width:100%;min-width:0;overflow:hidden;gap:5px}
+  .detail-topic-group{flex:0 1 auto;max-width:46%;min-width:0;display:inline-block;padding:2px 8px;line-height:1.4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .detail-topic-title{flex:1 1 0;min-width:0;max-width:none}
+  .detail-topic-actions{width:100%;margin-left:0;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch;gap:5px;padding-bottom:1px}
+  .detail-topic-actions::-webkit-scrollbar{display:none}
+  .detail-topic-metrics,.detail-topic-source-link,.detail-topic-new-btn,.detail-topic-copy-id{flex:none;min-height:28px;padding:0 9px;font-size:11.5px}
+  .detail-topic-summary{font-size:11.5px;line-height:1.35}
+  .detail-topic-switcher{gap:5px;padding-top:1px}
+  .detail-topic-switcher-list{flex:1;min-width:0;gap:5px;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+  .detail-topic-pill{min-height:28px;padding:0 10px;max-width:176px;font-size:11.5px}
+  .keyboard-open .detail-topic-summary,.keyboard-open .detail-topic-switcher{display:none}
 
   /* Detail Header: native bar already shows "< × Project · Session", so keep in-page bar a sleek single-row icon bar without redundant close button */
   .detail-head{position:relative;z-index:30;height:44px;min-height:44px;padding:0 12px;gap:6px;flex-wrap:nowrap;align-items:center;background:var(--bg-surface);backdrop-filter:none;-webkit-backdrop-filter:none;border-bottom:1px solid var(--border-subtle)}
@@ -1661,7 +1722,7 @@ tower-visual-host{display:block;width:100%}
   .row-pin{opacity:1}
 }
 @media(max-width:760px){
-  .sidebar-search-toggle,.sidebar-icon-btn{width:36px;height:36px;border-radius:999px;border-color:transparent;background:var(--bg-muted);box-shadow:none}
+  .sidebar-search-toggle,.sidebar-icon-btn{width:34px;height:34px;border-radius:999px;border-color:transparent;background:var(--bg-muted);box-shadow:none}
   .sidebar-search-toggle{order:3;display:inline-flex;align-items:center;justify-content:center}
   .sidebar-settings-btn{order:4}
   .sidebar-search-toggle svg,.sidebar-icon-btn svg{width:15px;height:15px;flex:none}
@@ -35379,30 +35440,111 @@ function cleanGroupName(rawName,fallbackId=''){
   return fid||uiText('sidebar.ungrouped','未分组')
 }
 
+const GENERIC_TOPIC_TITLE_RE=/^(?:核心结论|结论|排查结论|核查结论|分析结论|研判结论|私下研判|摘要|总结|回复|汇报|进展|更新|咨询|问题|情况说明|未命名任务|新话题|话题)[：:。！!？?…\s]*$/u;
+
+function normalizeTopicMatchKey(text){
+  return String(text||'').replace(/[\s,，、·・•|:\-—：/…\.。!！?？()（）【】\[\]]+/g,'').toLowerCase()
+}
+
+function commonTopicPrefixLen(a,b){
+  const len=Math.min(a.length,b.length);
+  let i=0;
+  while(i<len&&a[i]===b[i])i++;
+  return i
+}
+
+function extractGroupMemberTokens(text){
+  return String(text||'')
+    .replace(/等\s*\d+\s*人.*$/u,'')
+    .split(/[,，、]+/)
+    .map(part=>part.replace(/\s+/g,' ').trim().toLowerCase())
+    .filter(part=>part.length>=2)
+}
+
+function isBracketPrefixMatchingGroup(inner,groupCandidates){
+  const normInner=normalizeTopicMatchKey(inner);
+  if(normInner.length<2)return false;
+  const innerTokens=extractGroupMemberTokens(inner);
+  for(const g of groupCandidates){
+    const normGroup=normalizeTopicMatchKey(g);
+    if(!normGroup)continue;
+    if(normInner===normGroup)return true;
+    if(commonTopicPrefixLen(normInner,normGroup)>=4)return true;
+    const groupTokens=extractGroupMemberTokens(g);
+    if(groupTokens.length>=2&&innerTokens.length>=1){
+      const groupSet=new Set(groupTokens);
+      if(innerTokens.some(tok=>groupSet.has(tok)))return true
+    }
+  }
+  return false
+}
+
+function fallbackTopicTitleFromSummary(summary){
+  let s=String(summary||'').replace(/\s+/g,' ').trim();
+  if(!s)return '';
+  s=s.replace(/\*\*(.+?)\*\*/g,'$1').replace(/__(.+?)__/g,'$1').trim();
+  const shellRe=/^(?:核心结论|排查结论|核查结论|分析结论|研判结论|结论|总结|摘要|私下研判|暂交私下研判|回复|说明)\s*(?:[（(][^）)]{0,48}[）)])?\s*[：:·・•|\-—]+\s*/u;
+  for(let i=0;i<3;i++){
+    const next=s.replace(shellRe,'').trim();
+    if(next===s)break;
+    s=next
+  }
+  s=s.replace(/^[（(]\s*(?:暂交)?私下研判[^）)]{0,32}[）)]\s*[：:·・•|\-—]?\s*/u,'').trim();
+  s=s.replace(/^[,，、·・•|\-—:：\s]+/,'').trim();
+  if(!s||GENERIC_TOPIC_TITLE_RE.test(s))return '';
+  const firstClause=s.split(/[。！？\n；;]/u).map(x=>x.trim()).find(Boolean)||s;
+  const chosen=firstClause.length>=8?firstClause:s;
+  return chosen.replace(/[,，、;；:：\s]+$/,'').trim()
+}
+
 function cleanTopicTitle(task,groupNameOverride=''){
   const rawGroup=String(groupNameOverride||task?.group_name||'').replace(/\s+/g,' ').trim();
   const cleanedGroup=rawGroup?cleanGroupName(rawGroup,''):'';
   const custom=typeof task?.custom_title==='string'?task.custom_title.trim():'';
   const base=custom||String(task?.topic_title||task?.auto_title||task?.title||'').replace(/\s+/g,' ').trim();
-  if(!base)return cleanTaskTitle(task);
+  if(!base){
+    const fromSummary=fallbackTopicTitleFromSummary(task?.summary_one_liner);
+    return fromSummary||cleanTaskTitle(task)
+  }
   let title=base;
   const candidates=[];
   if(cleanedGroup)candidates.push(cleanedGroup);
   if(rawGroup&&rawGroup!==cleanedGroup)candidates.push(rawGroup);
-  for(const g of candidates){
-    const esc=g.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-    const bracketRe=new RegExp('^(?:【|\\[)\\s*'+esc+'[,，、\\s]*\\s*(?:】|\\])\\s*(?:[·•:\\-—：/]+\\s*)?','u');
-    if(bracketRe.test(title)){
-      const rest=title.replace(bracketRe,'').trim();
-      if(rest){title=rest;break}
+  for(let pass=0;pass<2;pass++){
+    let changed=false;
+    const bracketMatch=title.match(/^(?:【([^】]{1,80})】|\[([^\]]{1,80})\])\s*(?:[·・•|:\-—：/]+\s*)?/u);
+    if(bracketMatch&&candidates.length){
+      const inner=(bracketMatch[1]||bracketMatch[2]||'').trim();
+      const rest=title.slice(bracketMatch[0].length).trim();
+      if(rest&&isBracketPrefixMatchingGroup(inner,candidates)){
+        title=rest;
+        changed=true
+      }
     }
-    const sepRe=new RegExp('^'+esc+'[,，、]*\\s*(?:[·•]|\\s+-\\s+|[-—:：/])\\s*','u');
-    if(sepRe.test(title)){
-      const rest=title.replace(sepRe,'').trim();
-      if(rest){title=rest;break}
+    for(const g of candidates){
+      const esc=g.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+      const sepRe=new RegExp('^'+esc+'[,，、]*\\s*[·・•|:\\-—：/]\\s*','iu');
+      if(sepRe.test(title)){
+        const rest=title.replace(sepRe,'').trim();
+        if(rest){
+          title=rest;
+          changed=true;
+          break
+        }
+      }
+    }
+    if(!changed)break
+  }
+  const trimmed=title.replace(/^[,，、·・•|\-—:：\s]+/,'').trim();
+  if(!custom){
+    const normTrimmed=normalizeTopicMatchKey(trimmed);
+    const normGroup=normalizeTopicMatchKey(cleanedGroup);
+    const isPlaceholder=!trimmed||GENERIC_TOPIC_TITLE_RE.test(trimmed)||(normGroup&&normTrimmed===normGroup);
+    if(isPlaceholder){
+      const fromSummary=fallbackTopicTitleFromSummary(task?.summary_one_liner);
+      if(fromSummary)return fromSummary
     }
   }
-  const trimmed=title.replace(/^[,，·•\-—:：\s]+/,'').trim();
   return trimmed||base
 }
 
@@ -36822,34 +36964,84 @@ function createPinGlyph(){
   return fallback
 }
 
-function chatAvatarToneClass(seed,sourceKind){
-  if(sourceKind==='feishu_dm')return 'chat-avatar-dm';
-  let hash=0;
-  const text=String(seed||'');
-  for(let i=0;i<text.length;i++)hash=((hash*31)+text.charCodeAt(i))>>>0;
-  return 'chat-avatar-tone-'+(hash%6)
+function isMemberListGroupName(name){
+  const s=String(name||'').trim();
+  if(!s)return false;
+  if(/等\s*\d+\s*人/u.test(s))return true;
+  const parts=s.split(/[,，、]+/).map(p=>p.trim()).filter(Boolean);
+  return parts.length>=2&&parts.every(p=>p.length<=16)
 }
 
-function chatAvatarGlyph(name,sourceKind){
-  const stripped=String(name||'').replace(/^[^\p{L}\p{N}]+/u,'').trim();
-  if(stripped)return stripped.slice(0,1).toUpperCase();
-  return sourceKind==='feishu_dm'?'私':'群'
+function chatAvatarVariant(name,sourceKind){
+  if(sourceKind==='feishu_dm')return 'dm';
+  if(isMemberListGroupName(name))return 'small';
+  return 'group'
+}
+
+function createChatAvatarIcon(variant){
+  const ns='http://www.w3.org/2000/svg';
+  if(typeof document.createElementNS!=='function'){
+    const fallback=document.createElement('span');
+    fallback.className='chat-avatar-icon';
+    fallback.textContent=variant==='dm'?'私':'群';
+    return fallback
+  }
+  const svg=document.createElementNS(ns,'svg');
+  svg.setAttribute('class','chat-avatar-icon');
+  svg.setAttribute('viewBox','0 0 20 20');
+  svg.setAttribute('fill','none');
+  svg.setAttribute('stroke','currentColor');
+  svg.setAttribute('stroke-width','1.65');
+  svg.setAttribute('stroke-linecap','round');
+  svg.setAttribute('stroke-linejoin','round');
+  svg.setAttribute('aria-hidden','true');
+  const add=(tag,attrs)=>{
+    const el=document.createElementNS(ns,tag);
+    for(const [k,v] of Object.entries(attrs))el.setAttribute(k,String(v));
+    svg.append(el)
+  };
+  if(variant==='dm'){
+    add('path',{d:'M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v5a2.5 2.5 0 0 1-2.5 2.5H9l-3.1 2.3a.5.5 0 0 1-.9-.4V13h-.5A2.5 2.5 0 0 1 4 10.5v-5z'});
+    add('path',{d:'M7.5 7.4h5'});
+    add('path',{d:'M7.5 10h3.2'})
+  }else if(variant==='small'){
+    add('circle',{cx:'10',cy:'6.6',r:'2.15'});
+    add('path',{d:'M6.2 15.2a3.8 3.8 0 0 1 7.6 0'});
+    add('circle',{cx:'4.6',cy:'8.2',r:'1.5'});
+    add('path',{d:'M2.3 14.8a2.5 2.5 0 0 1 2.6-2.3'});
+    add('circle',{cx:'15.4',cy:'8.2',r:'1.5'});
+    add('path',{d:'M17.7 14.8a2.5 2.5 0 0 0-2.6-2.3'})
+  }else{
+    add('circle',{cx:'7.6',cy:'7',r:'2.4'});
+    add('path',{d:'M3.1 15.4a4.5 4.5 0 0 1 9 0'});
+    add('circle',{cx:'13.6',cy:'7.5',r:'1.9'});
+    add('path',{d:'M13.2 15.4h3.7a3.3 3.3 0 0 0-3.1-3.3'})
+  }
+  return svg
 }
 
 function createChatAvatar(name,sourceKind,state){
+  const variant=chatAvatarVariant(name,sourceKind);
   const wrap=document.createElement('span');
-  wrap.className='chat-avatar '+chatAvatarToneClass(name,sourceKind);
+  wrap.className='chat-avatar chat-avatar-'+variant+(state==='pending'?' is-pending':'');
+  wrap.dataset.avatarVariant=variant;
   wrap.setAttribute('aria-hidden','true');
-  const glyph=document.createElement('span');
-  glyph.className='chat-avatar-glyph';
-  glyph.textContent=chatAvatarGlyph(name,sourceKind);
-  wrap.append(glyph);
+  wrap.append(createChatAvatarIcon(variant));
   if(state==='pending'||state==='running'||state==='unread'){
     const dot=document.createElement('span');
     dot.className='chat-avatar-dot is-'+state;
     wrap.append(dot)
   }
   return wrap
+}
+
+function isRedundantSummaryForTitle(summary,pureTitle){
+  if(!summary||!pureTitle)return true;
+  if(summary===pureTitle)return true;
+  const cleanedSummary=typeof fallbackTopicTitleFromSummary==='function'?fallbackTopicTitleFromSummary(summary):summary;
+  if(cleanedSummary&&cleanedSummary===pureTitle)return true;
+  if(summary.includes(pureTitle)&&summary.length-pureTitle.length<=36)return true;
+  return false
 }
 
 function buildGroupRowActionsAndTray(wrap,task,{inRecentFinished=false}={}){
@@ -37042,18 +37234,6 @@ function singleGroupChatCard(group){
   }
   const right=document.createElement('span');
   right.className='chat-card-right';
-  if(state==='pending'){
-    const pill=document.createElement('span');
-    pill.className='chat-status-pill is-pending';
-    const pCount=Number(task.pending_approvals||0);
-    pill.textContent=pCount>0?uiText('status.pendingApprovalsBadge','待审批（{count}）',{count:pCount}):uiText('sidebar.groupQuickPending','待确认');
-    right.append(pill)
-  }else if(state==='running'){
-    const pill=document.createElement('span');
-    pill.className='chat-status-pill is-running';
-    pill.textContent=uiText('sidebar.groupQuickRunning','进行中');
-    right.append(pill)
-  }
   const timeEl=document.createElement('span');
   timeEl.className='task-time chat-time';
   timeEl.textContent=formatGroupRowTime(task);
@@ -37069,7 +37249,7 @@ function singleGroupChatCard(group){
   topicEl.title=pureTitle;
   line2.append(topicEl);
   const summary=String(task.summary_one_liner||'').trim();
-  if(summary&&summary!==pureTitle){
+  if(summary&&!isRedundantSummaryForTitle(summary,pureTitle)){
     const sep=document.createElement('span');
     sep.className='chat-summary-sep';
     sep.setAttribute('aria-hidden','true');
@@ -37079,6 +37259,28 @@ function singleGroupChatCard(group){
     sumEl.textContent=summary;
     sumEl.title=summary;
     line2.append(sep,sumEl)
+  }
+  if(state==='pending'||state==='running'||state==='unread'){
+    const line2Right=document.createElement('span');
+    line2Right.className='chat-line2-right';
+    if(state==='pending'){
+      const pill=document.createElement('span');
+      pill.className='chat-status-pill is-pending';
+      const pCount=Number(task.pending_approvals||0);
+      pill.textContent=uiText('sidebar.groupQuickPending','待确认')+(pCount>0?' '+pCount:'');
+      line2Right.append(pill)
+    }else if(state==='running'){
+      const pill=document.createElement('span');
+      pill.className='chat-status-pill is-running';
+      pill.textContent=uiText('sidebar.groupQuickRunning','进行中');
+      line2Right.append(pill)
+    }else if(state==='unread'){
+      const uDot=document.createElement('span');
+      uDot.className='chat-unread-dot';
+      uDot.setAttribute('aria-label',uiText('sidebar.groupQuickUnread','未读'));
+      line2Right.append(uDot)
+    }
+    line2.append(line2Right)
   }
   body.append(line1,line2);
   const hit=contentSearchHits.get(task.session_id);
@@ -37132,7 +37334,8 @@ function chatSubtopicRow(task,groupName){
   if(state==='pending'){
     const tag=document.createElement('span');
     tag.className='chat-subtopic-state is-pending';
-    tag.textContent=uiText('sidebar.groupQuickPending','待确认');
+    const pCount=Number(task.pending_approvals||0);
+    tag.textContent=uiText('sidebar.groupQuickPending','待确认')+(pCount>1?' '+pCount:'');
     main.append(tag)
   }else if(state==='running'){
     const tag=document.createElement('span');
@@ -37210,45 +37413,56 @@ function multiGroupChatSection(group){
     line1.append(dmTag)
   }
 
+  const latestTask=group.latestTask||group.items[0];
+  const buildGroupBadges=container=>{
+    if(group.pendingCount>0){
+      const pill=document.createElement('span');
+      pill.className='chat-status-pill is-pending';
+      pill.textContent=uiText('sidebar.groupQuickPending','待确认')+' '+group.pendingCount;
+      container.append(pill)
+    }else if(group.runningCount>0){
+      const pill=document.createElement('span');
+      pill.className='chat-status-pill is-running';
+      pill.textContent=uiText('sidebar.groupQuickRunning','进行中')+(group.runningCount>1?' '+group.runningCount:'');
+      container.append(pill)
+    }else if(group.unreadCount>0){
+      const badge=document.createElement('span');
+      badge.className='chat-unread-badge';
+      badge.textContent=String(group.unreadCount);
+      badge.setAttribute('aria-label',uiText('sidebar.unreadCount','{count} 未读',{count:group.unreadCount}));
+      container.append(badge)
+    }
+    const countPill=document.createElement('span');
+    countPill.className='chat-topic-count-pill';
+    countPill.textContent=uiText('sidebar.topicCount','{count} 话题',{count:group.items.length})+(expanded?' ▾':' ▸');
+    container.append(countPill)
+  };
+
   const right=document.createElement('span');
   right.className='chat-card-right';
-  if(group.pendingCount>0){
-    const pill=document.createElement('span');
-    pill.className='chat-status-pill is-pending';
-    pill.textContent=uiText('sidebar.groupQuickPending','待确认')+(group.pendingCount>1?' '+group.pendingCount:'');
-    right.append(pill)
-  }else if(group.runningCount>0){
-    const pill=document.createElement('span');
-    pill.className='chat-status-pill is-running';
-    pill.textContent=uiText('sidebar.groupQuickRunning','进行中')+(group.runningCount>1?' '+group.runningCount:'');
-    right.append(pill)
-  }else if(group.unreadCount>0){
-    const pill=document.createElement('span');
-    pill.className='chat-unread-pill';
-    pill.textContent=uiText('sidebar.unreadCount','{count} 未读',{count:group.unreadCount});
-    right.append(pill)
-  }
-  const countPill=document.createElement('span');
-  countPill.className='chat-topic-count-pill';
-  countPill.textContent=uiText('sidebar.topicCount','{count} 话题',{count:group.items.length})+(expanded?' ▾':' ▸');
-  right.append(countPill);
-  line1.append(right);
-
-  const latestTask=group.latestTask||group.items[0];
-  const line2=document.createElement('div');
-  line2.className='chat-card-line2';
-  const previewTitle=safeCleanTopicTitle(latestTask,group.name);
-  const previewEl=document.createElement('span');
-  previewEl.className='chat-latest-preview';
-  const latestSummary=String(latestTask?.summary_one_liner||'').trim();
-  previewEl.textContent=latestSummary&&latestSummary!==previewTitle?(previewTitle+' · '+latestSummary):previewTitle;
-  previewEl.title=previewEl.textContent;
+  if(expanded)buildGroupBadges(right);
   const timeEl=document.createElement('span');
   timeEl.className='task-time chat-time';
   timeEl.textContent=formatGroupRowTime(latestTask);
-  line2.append(previewEl,timeEl);
+  right.append(timeEl);
+  line1.append(right);
+  body.append(line1);
 
-  body.append(line1,line2);
+  if(!expanded){
+    const line2=document.createElement('div');
+    line2.className='chat-card-line2';
+    const previewTitle=safeCleanTopicTitle(latestTask,group.name);
+    const previewEl=document.createElement('span');
+    previewEl.className='chat-latest-preview';
+    const latestSummary=String(latestTask?.summary_one_liner||'').trim();
+    previewEl.textContent=latestSummary&&!isRedundantSummaryForTitle(latestSummary,previewTitle)?(previewTitle+' · '+latestSummary):previewTitle;
+    previewEl.title=previewEl.textContent;
+    const line2Right=document.createElement('span');
+    line2Right.className='chat-line2-right';
+    buildGroupBadges(line2Right);
+    line2.append(previewEl,line2Right);
+    body.append(line2)
+  }
   head.append(avatar,body);
   section.append(head);
 

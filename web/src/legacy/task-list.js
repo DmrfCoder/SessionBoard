@@ -1012,34 +1012,84 @@ function createPinGlyph(){
   return fallback
 }
 
-function chatAvatarToneClass(seed,sourceKind){
-  if(sourceKind==='feishu_dm')return 'chat-avatar-dm';
-  let hash=0;
-  const text=String(seed||'');
-  for(let i=0;i<text.length;i++)hash=((hash*31)+text.charCodeAt(i))>>>0;
-  return 'chat-avatar-tone-'+(hash%6)
+function isMemberListGroupName(name){
+  const s=String(name||'').trim();
+  if(!s)return false;
+  if(/等\s*\d+\s*人/u.test(s))return true;
+  const parts=s.split(/[,，、]+/).map(p=>p.trim()).filter(Boolean);
+  return parts.length>=2&&parts.every(p=>p.length<=16)
 }
 
-function chatAvatarGlyph(name,sourceKind){
-  const stripped=String(name||'').replace(/^[^\p{L}\p{N}]+/u,'').trim();
-  if(stripped)return stripped.slice(0,1).toUpperCase();
-  return sourceKind==='feishu_dm'?'私':'群'
+function chatAvatarVariant(name,sourceKind){
+  if(sourceKind==='feishu_dm')return 'dm';
+  if(isMemberListGroupName(name))return 'small';
+  return 'group'
+}
+
+function createChatAvatarIcon(variant){
+  const ns='http://www.w3.org/2000/svg';
+  if(typeof document.createElementNS!=='function'){
+    const fallback=document.createElement('span');
+    fallback.className='chat-avatar-icon';
+    fallback.textContent=variant==='dm'?'私':'群';
+    return fallback
+  }
+  const svg=document.createElementNS(ns,'svg');
+  svg.setAttribute('class','chat-avatar-icon');
+  svg.setAttribute('viewBox','0 0 20 20');
+  svg.setAttribute('fill','none');
+  svg.setAttribute('stroke','currentColor');
+  svg.setAttribute('stroke-width','1.65');
+  svg.setAttribute('stroke-linecap','round');
+  svg.setAttribute('stroke-linejoin','round');
+  svg.setAttribute('aria-hidden','true');
+  const add=(tag,attrs)=>{
+    const el=document.createElementNS(ns,tag);
+    for(const [k,v] of Object.entries(attrs))el.setAttribute(k,String(v));
+    svg.append(el)
+  };
+  if(variant==='dm'){
+    add('path',{d:'M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v5a2.5 2.5 0 0 1-2.5 2.5H9l-3.1 2.3a.5.5 0 0 1-.9-.4V13h-.5A2.5 2.5 0 0 1 4 10.5v-5z'});
+    add('path',{d:'M7.5 7.4h5'});
+    add('path',{d:'M7.5 10h3.2'})
+  }else if(variant==='small'){
+    add('circle',{cx:'10',cy:'6.6',r:'2.15'});
+    add('path',{d:'M6.2 15.2a3.8 3.8 0 0 1 7.6 0'});
+    add('circle',{cx:'4.6',cy:'8.2',r:'1.5'});
+    add('path',{d:'M2.3 14.8a2.5 2.5 0 0 1 2.6-2.3'});
+    add('circle',{cx:'15.4',cy:'8.2',r:'1.5'});
+    add('path',{d:'M17.7 14.8a2.5 2.5 0 0 0-2.6-2.3'})
+  }else{
+    add('circle',{cx:'7.6',cy:'7',r:'2.4'});
+    add('path',{d:'M3.1 15.4a4.5 4.5 0 0 1 9 0'});
+    add('circle',{cx:'13.6',cy:'7.5',r:'1.9'});
+    add('path',{d:'M13.2 15.4h3.7a3.3 3.3 0 0 0-3.1-3.3'})
+  }
+  return svg
 }
 
 function createChatAvatar(name,sourceKind,state){
+  const variant=chatAvatarVariant(name,sourceKind);
   const wrap=document.createElement('span');
-  wrap.className='chat-avatar '+chatAvatarToneClass(name,sourceKind);
+  wrap.className='chat-avatar chat-avatar-'+variant+(state==='pending'?' is-pending':'');
+  wrap.dataset.avatarVariant=variant;
   wrap.setAttribute('aria-hidden','true');
-  const glyph=document.createElement('span');
-  glyph.className='chat-avatar-glyph';
-  glyph.textContent=chatAvatarGlyph(name,sourceKind);
-  wrap.append(glyph);
+  wrap.append(createChatAvatarIcon(variant));
   if(state==='pending'||state==='running'||state==='unread'){
     const dot=document.createElement('span');
     dot.className='chat-avatar-dot is-'+state;
     wrap.append(dot)
   }
   return wrap
+}
+
+function isRedundantSummaryForTitle(summary,pureTitle){
+  if(!summary||!pureTitle)return true;
+  if(summary===pureTitle)return true;
+  const cleanedSummary=typeof fallbackTopicTitleFromSummary==='function'?fallbackTopicTitleFromSummary(summary):summary;
+  if(cleanedSummary&&cleanedSummary===pureTitle)return true;
+  if(summary.includes(pureTitle)&&summary.length-pureTitle.length<=36)return true;
+  return false
 }
 
 function buildGroupRowActionsAndTray(wrap,task,{inRecentFinished=false}={}){
@@ -1232,18 +1282,6 @@ function singleGroupChatCard(group){
   }
   const right=document.createElement('span');
   right.className='chat-card-right';
-  if(state==='pending'){
-    const pill=document.createElement('span');
-    pill.className='chat-status-pill is-pending';
-    const pCount=Number(task.pending_approvals||0);
-    pill.textContent=pCount>0?uiText('status.pendingApprovalsBadge','待审批（{count}）',{count:pCount}):uiText('sidebar.groupQuickPending','待确认');
-    right.append(pill)
-  }else if(state==='running'){
-    const pill=document.createElement('span');
-    pill.className='chat-status-pill is-running';
-    pill.textContent=uiText('sidebar.groupQuickRunning','进行中');
-    right.append(pill)
-  }
   const timeEl=document.createElement('span');
   timeEl.className='task-time chat-time';
   timeEl.textContent=formatGroupRowTime(task);
@@ -1259,7 +1297,7 @@ function singleGroupChatCard(group){
   topicEl.title=pureTitle;
   line2.append(topicEl);
   const summary=String(task.summary_one_liner||'').trim();
-  if(summary&&summary!==pureTitle){
+  if(summary&&!isRedundantSummaryForTitle(summary,pureTitle)){
     const sep=document.createElement('span');
     sep.className='chat-summary-sep';
     sep.setAttribute('aria-hidden','true');
@@ -1269,6 +1307,28 @@ function singleGroupChatCard(group){
     sumEl.textContent=summary;
     sumEl.title=summary;
     line2.append(sep,sumEl)
+  }
+  if(state==='pending'||state==='running'||state==='unread'){
+    const line2Right=document.createElement('span');
+    line2Right.className='chat-line2-right';
+    if(state==='pending'){
+      const pill=document.createElement('span');
+      pill.className='chat-status-pill is-pending';
+      const pCount=Number(task.pending_approvals||0);
+      pill.textContent=uiText('sidebar.groupQuickPending','待确认')+(pCount>0?' '+pCount:'');
+      line2Right.append(pill)
+    }else if(state==='running'){
+      const pill=document.createElement('span');
+      pill.className='chat-status-pill is-running';
+      pill.textContent=uiText('sidebar.groupQuickRunning','进行中');
+      line2Right.append(pill)
+    }else if(state==='unread'){
+      const uDot=document.createElement('span');
+      uDot.className='chat-unread-dot';
+      uDot.setAttribute('aria-label',uiText('sidebar.groupQuickUnread','未读'));
+      line2Right.append(uDot)
+    }
+    line2.append(line2Right)
   }
   body.append(line1,line2);
   const hit=contentSearchHits.get(task.session_id);
@@ -1322,7 +1382,8 @@ function chatSubtopicRow(task,groupName){
   if(state==='pending'){
     const tag=document.createElement('span');
     tag.className='chat-subtopic-state is-pending';
-    tag.textContent=uiText('sidebar.groupQuickPending','待确认');
+    const pCount=Number(task.pending_approvals||0);
+    tag.textContent=uiText('sidebar.groupQuickPending','待确认')+(pCount>1?' '+pCount:'');
     main.append(tag)
   }else if(state==='running'){
     const tag=document.createElement('span');
@@ -1400,45 +1461,56 @@ function multiGroupChatSection(group){
     line1.append(dmTag)
   }
 
+  const latestTask=group.latestTask||group.items[0];
+  const buildGroupBadges=container=>{
+    if(group.pendingCount>0){
+      const pill=document.createElement('span');
+      pill.className='chat-status-pill is-pending';
+      pill.textContent=uiText('sidebar.groupQuickPending','待确认')+' '+group.pendingCount;
+      container.append(pill)
+    }else if(group.runningCount>0){
+      const pill=document.createElement('span');
+      pill.className='chat-status-pill is-running';
+      pill.textContent=uiText('sidebar.groupQuickRunning','进行中')+(group.runningCount>1?' '+group.runningCount:'');
+      container.append(pill)
+    }else if(group.unreadCount>0){
+      const badge=document.createElement('span');
+      badge.className='chat-unread-badge';
+      badge.textContent=String(group.unreadCount);
+      badge.setAttribute('aria-label',uiText('sidebar.unreadCount','{count} 未读',{count:group.unreadCount}));
+      container.append(badge)
+    }
+    const countPill=document.createElement('span');
+    countPill.className='chat-topic-count-pill';
+    countPill.textContent=uiText('sidebar.topicCount','{count} 话题',{count:group.items.length})+(expanded?' ▾':' ▸');
+    container.append(countPill)
+  };
+
   const right=document.createElement('span');
   right.className='chat-card-right';
-  if(group.pendingCount>0){
-    const pill=document.createElement('span');
-    pill.className='chat-status-pill is-pending';
-    pill.textContent=uiText('sidebar.groupQuickPending','待确认')+(group.pendingCount>1?' '+group.pendingCount:'');
-    right.append(pill)
-  }else if(group.runningCount>0){
-    const pill=document.createElement('span');
-    pill.className='chat-status-pill is-running';
-    pill.textContent=uiText('sidebar.groupQuickRunning','进行中')+(group.runningCount>1?' '+group.runningCount:'');
-    right.append(pill)
-  }else if(group.unreadCount>0){
-    const pill=document.createElement('span');
-    pill.className='chat-unread-pill';
-    pill.textContent=uiText('sidebar.unreadCount','{count} 未读',{count:group.unreadCount});
-    right.append(pill)
-  }
-  const countPill=document.createElement('span');
-  countPill.className='chat-topic-count-pill';
-  countPill.textContent=uiText('sidebar.topicCount','{count} 话题',{count:group.items.length})+(expanded?' ▾':' ▸');
-  right.append(countPill);
-  line1.append(right);
-
-  const latestTask=group.latestTask||group.items[0];
-  const line2=document.createElement('div');
-  line2.className='chat-card-line2';
-  const previewTitle=safeCleanTopicTitle(latestTask,group.name);
-  const previewEl=document.createElement('span');
-  previewEl.className='chat-latest-preview';
-  const latestSummary=String(latestTask?.summary_one_liner||'').trim();
-  previewEl.textContent=latestSummary&&latestSummary!==previewTitle?(previewTitle+' · '+latestSummary):previewTitle;
-  previewEl.title=previewEl.textContent;
+  if(expanded)buildGroupBadges(right);
   const timeEl=document.createElement('span');
   timeEl.className='task-time chat-time';
   timeEl.textContent=formatGroupRowTime(latestTask);
-  line2.append(previewEl,timeEl);
+  right.append(timeEl);
+  line1.append(right);
+  body.append(line1);
 
-  body.append(line1,line2);
+  if(!expanded){
+    const line2=document.createElement('div');
+    line2.className='chat-card-line2';
+    const previewTitle=safeCleanTopicTitle(latestTask,group.name);
+    const previewEl=document.createElement('span');
+    previewEl.className='chat-latest-preview';
+    const latestSummary=String(latestTask?.summary_one_liner||'').trim();
+    previewEl.textContent=latestSummary&&!isRedundantSummaryForTitle(latestSummary,previewTitle)?(previewTitle+' · '+latestSummary):previewTitle;
+    previewEl.title=previewEl.textContent;
+    const line2Right=document.createElement('span');
+    line2Right.className='chat-line2-right';
+    buildGroupBadges(line2Right);
+    line2.append(previewEl,line2Right);
+    body.append(line2)
+  }
   head.append(avatar,body);
   section.append(head);
 

@@ -219,7 +219,7 @@ tower-visual-host{display:block;width:100%}
   .row-pin{opacity:1}
 }
 @media(max-width:760px){
-  .sidebar-search-toggle,.sidebar-icon-btn{width:36px;height:36px;border-radius:999px;border-color:transparent;background:var(--bg-muted);box-shadow:none}
+  .sidebar-search-toggle,.sidebar-icon-btn{width:34px;height:34px;border-radius:999px;border-color:transparent;background:var(--bg-muted);box-shadow:none}
   .sidebar-search-toggle{order:3;display:inline-flex;align-items:center;justify-content:center}
   .sidebar-settings-btn{order:4}
   .sidebar-search-toggle svg,.sidebar-icon-btn svg{width:15px;height:15px;flex:none}

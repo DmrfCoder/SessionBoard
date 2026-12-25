@@ -343,7 +343,7 @@ summary.system-trigger-summary:hover,.system-trigger-raw>summary:hover{backgroun
 .detail-topic-main{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
 .detail-topic-breadcrumb{display:flex;align-items:center;gap:6px;flex:1;min-width:0;flex-wrap:wrap}
 .detail-topic-crumb-sep{flex:none;color:var(--text-tertiary);font-size:12px;user-select:none}
-.detail-topic-group{display:inline-flex;align-items:center;padding:2px 8px;border:1px solid var(--border-default);border-radius:999px;background:var(--bg-surface);color:var(--text-primary);font-size:11.5px;font-weight:600;cursor:pointer}
+.detail-topic-group{display:inline-flex;align-items:center;max-width:220px;padding:2px 8px;border:1px solid var(--border-default);border-radius:999px;background:var(--bg-surface);color:var(--text-primary);font-size:11.5px;font-weight:600;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .detail-topic-group:hover{background:var(--bg-hover)}
 .detail-topic-source{flex:none;padding:1px 6px;border-radius:5px;background:var(--blue-50);color:var(--status-run);font-size:10.5px;font-weight:650}
 .detail-topic-title{font-weight:600;color:var(--text-primary);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

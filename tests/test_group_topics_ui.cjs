@@ -50,6 +50,7 @@ function makeNode(tag, id = '') {
     setAttribute(k, v) {
       attrs.set(k, String(v));
       if (k === 'id') node.id = String(v);
+      if (k === 'class') node.className = String(v);
       if (k === 'style') node._inlineStyleWrites++;
     },
     getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
@@ -492,5 +493,193 @@ test('detail topic bar shows breadcrumb, metrics, safe source_url, sibling switc
   // Non-grouped session hides the bar cleanly.
   scope.renderDetailTopicBar({session_id: '33333333-3333-4333-8333-333333333333', title: '普通会话'});
   assert.equal(bar.hidden, true);
+});
+
+test('mobile group chat typography rules, top bar merge, and detail-topic-bar mobile CSS', () => {
+  const mobileCss = fs.readFileSync(path.resolve(__dirname, '../web/src/styles/mobile.css'), 'utf8');
+  const sidebarCss = fs.readFileSync(path.resolve(__dirname, '../web/src/styles/sidebar.css'), 'utf8');
+  assert.match(mobileCss, /\.chat-group-name\{[^}]*font-size:14\.5px;[^}]*font-weight:620/);
+  assert.match(mobileCss, /\.task\.chat-card \.chat-topic-title\.task-title[^}]*\{[^}]*font-size:12\.5px;[^}]*font-weight:420/);
+  assert.match(mobileCss, /\.task\.chat-card,\.task\.chat-single-card\{[^}]*padding:10px 14px/);
+  assert.match(mobileCss, /\.task\.chat-subtopic-row\{[^}]*padding:7px 10px/);
+  assert.match(mobileCss, /\.task\.chat-subtopic-row \.chat-subtopic-title\.task-title\{[^}]*font-size:13px;[^}]*font-weight:500/);
+  assert.match(mobileCss, /\.listlabel\{[^}]*flex-direction:row;[^}]*justify-content:space-between/);
+  assert.match(mobileCss, /\.view-bar\{display:contents\}/);
+  assert.match(mobileCss, /\.group-quick-filters\{[^}]*flex-wrap:nowrap;[^}]*overflow-x:auto;[^}]*scrollbar-width:none/);
+  assert.match(mobileCss, /\.group-quick-filter\{[^}]*height:26px/);
+  assert.match(mobileCss, /\.chat-avatar\{width:36px;height:36px;border-radius:10px\}/);
+  assert.match(mobileCss, /\.detail-topic-group\{[^}]*text-overflow:ellipsis;white-space:nowrap/);
+  assert.match(mobileCss, /\.detail-topic-switcher-list\{[^}]*overflow-x:auto/);
+  assert.match(sidebarCss, /\.chat-avatar-group\{background:#EFF6FF/);
+  assert.match(sidebarCss, /\.chat-avatar-small\{background:#EEF2FF/);
+  assert.match(sidebarCss, /\.chat-avatar-dm\{background:#F3E8FF/);
+  assert.match(sidebarCss, /\.chat-avatar\.is-pending\{background:#FFFBEB/);
+});
+
+test('group cards unify time in line1 right, dedupe expanded multi-topic preview, use vector avatars & unified 待确认 wording', () => {
+  const {scope, byId} = setup();
+  scope.tasks = [
+    {
+      session_id: '[ph_PASSWORD_12_ph]',
+      provider: 'claude', status: 'running', pending_approvals: 2, updated_at: 600,
+      group_id: 'oc_single_pending', group_name: '厂商策略审批群',
+      topic_title: '配额申请单', source_kind: 'feishu_group',
+      summary_one_liner: '等待确认配额放宽上限。',
+    },
+    {
+      session_id: '[ph_PASSWORD_13_ph]',
+      provider: 'claude', status: 'completed', unread: true, updated_at: 520,
+      group_id: 'oc_small_multi', group_name: '薛方岗, 蔡书文, 段磊, 姜玲等6人',
+      topic_title: '话题甲', source_kind: 'feishu_group',
+    },
+    {
+      session_id: '[ph_PASSWORD_14_ph]',
+      provider: 'claude', status: 'completed', unread: true, updated_at: 510,
+      group_id: 'oc_small_multi', group_name: '薛方岗, 蔡书文, 段磊, 姜玲等6人',
+      topic_title: '话题乙', source_kind: 'feishu_group',
+    },
+    {
+      session_id: '[ph_PASSWORD_15_ph]',
+      provider: 'claude', status: 'completed', unread: false, updated_at: 400,
+      group_id: 'oc_dm_one', group_name: '张文泽',
+      topic_title: '私聊对齐方案', source_kind: 'feishu_dm',
+    },
+    {
+      session_id: '[ph_PASSWORD_16_ph]',
+      provider: 'claude', status: 'completed', unread: false, updated_at: 320,
+      group_id: 'oc_collapsed_multi', group_name: '普通研发群',
+      topic_title: '历史话题一', source_kind: 'feishu_group',
+    },
+    {
+      session_id: '[ph_PASSWORD_17_ph]',
+      provider: 'claude', status: 'completed', unread: false, updated_at: 310,
+      group_id: 'oc_collapsed_multi', group_name: '普通研发群',
+      topic_title: '历史话题二', source_kind: 'feishu_group',
+    },
+  ];
+
+  scope.setListMode('group');
+  const listEl = byId.get('list');
+  assertTreeStrictCsp(listEl);
+
+  // 1) Single-topic card with pending_approvals uses unified 待确认 wording (never 待审批),
+  //    puts time at line1 right, status pill at line2 right, and renders amber pending vector avatar.
+  const singlePending = listEl.querySelectorAll('.chat-single-wrap').find(el => el.dataset.groupId === 'oc_single_pending');
+  assert.ok(singlePending);
+  const singleLine1 = singlePending.querySelector('.chat-card-line1');
+  const singleLine2 = singlePending.querySelector('.chat-card-line2');
+  assert.ok(singleLine1.querySelector('.chat-time'), 'single card time is in line1');
+  assert.equal(singleLine1.querySelector('.chat-status-pill'), null, 'single card status pill moved to line2');
+  const singlePill = singleLine2.querySelector('.chat-status-pill');
+  assert.ok(singlePill);
+  assert.ok(singlePill.classList.contains('is-pending'));
+  assert.equal(singlePill.textContent, '待确认 2');
+  assert.ok(!singlePill.textContent.includes('待审批'));
+  const pendingAvatar = singlePending.querySelector('.chat-avatar');
+  assert.ok(pendingAvatar.classList.contains('is-pending'));
+  assert.ok(pendingAvatar.querySelector('svg.chat-avatar-icon'));
+  const pendingDot = pendingAvatar.querySelector('.chat-avatar-dot');
+  assert.ok(pendingDot && pendingDot.classList.contains('is-pending'));
+  assert.equal(pendingAvatar.querySelector('.chat-avatar-glyph'), null);
+
+  // 2) Expanded multi-topic member-list group hides line2 duplicate preview, keeps time in line1 right,
+  //    replaces bright green "2 未读" pill with compact numeric badge, and uses small-group vector avatar.
+  const expandedMulti = listEl.querySelectorAll('.chat-multi-group').find(el => el.dataset.groupId === 'oc_small_multi');
+  assert.ok(expandedMulti.classList.contains('is-expanded'));
+  const expHead = expandedMulti.querySelector('.chat-group-head');
+  assert.equal(expHead.querySelector('.chat-card-line2'), null, 'expanded multi-topic head hides duplicate line2 preview');
+  const expRight = expHead.querySelector('.chat-card-line1').querySelector('.chat-card-right');
+  assert.ok(expRight.querySelector('.chat-time'), 'expanded multi-topic time stays in line1 right');
+  assert.equal(expRight.children[expRight.children.length - 1].classList.contains('chat-time'), true);
+  assert.equal(expHead.querySelector('.chat-unread-pill'), null, 'legacy bright green unread pill removed');
+  assert.equal(expHead.querySelector('.chat-unread-badge').textContent, '2');
+  assert.ok(expandedMulti.querySelector('.chat-avatar').classList.contains('chat-avatar-small'));
+  assert.ok(expandedMulti.querySelector('svg.chat-avatar-icon'));
+
+  // 3) Collapsed multi-topic group shows time in line1 right and preview + topic count pill in line2.
+  const collapsedMulti = listEl.querySelectorAll('.chat-multi-group').find(el => el.dataset.groupId === 'oc_collapsed_multi');
+  assert.ok(collapsedMulti.classList.contains('collapsed'));
+  const colHead = collapsedMulti.querySelector('.chat-group-head');
+  assert.ok(colHead.querySelector('.chat-card-line1').querySelector('.chat-time'), 'collapsed multi-topic time stays in line1 right');
+  const colLine2 = colHead.querySelector('.chat-card-line2');
+  assert.ok(colLine2, 'collapsed multi-topic shows line2 preview');
+  assert.equal(colLine2.querySelector('.chat-latest-preview').textContent, '历史话题一');
+  assert.ok(colLine2.querySelector('.chat-topic-count-pill').textContent.includes('2 话题'));
+  assert.ok(collapsedMulti.querySelector('.chat-avatar').classList.contains('chat-avatar-group'));
+
+  // 4) DM uses dm vector avatar.
+  const dmCard = listEl.querySelectorAll('.chat-single-wrap').find(el => el.dataset.groupId === 'oc_dm_one');
+  assert.ok(dmCard.querySelector('.chat-avatar').classList.contains('chat-avatar-dm'));
+  assert.ok(dmCard.querySelector('svg.chat-avatar-icon'));
+});
+
+test('legacy dirty title cleaning handles truncated bracket group prefixes, multi-separators, and placeholder summary fallback', () => {
+  const {scope, byId} = setup();
+
+  // 1) Truncated bracket prefix with trailing comma in member-list group name
+  const t1 = {
+    session_id: '[ph_PASSWORD_18_ph]',
+    group_id: 'oc_dirty_1',
+    group_name: '薛方岗, 蔡书文, 段磊, 姜玲等6人',
+    topic_title: '【薛方岗, 蔡书文, 段磊,】抖音鸿蒙206过滤白名单排查',
+  };
+  assert.equal(scope.cleanTopicTitle(t1), '抖音鸿蒙206过滤白名单排查');
+  assert.equal(t1.topic_title, '【薛方岗, 蔡书文, 段磊,】抖音鸿蒙206过滤白名单排查', 'original field untouched');
+
+  // Non-matching bracket tag is preserved
+  assert.equal(
+    scope.cleanTopicTitle({group_name: '研发值班群', topic_title: '【紧急】接口超时排查'}),
+    '【紧急】接口超时排查'
+  );
+  // Short prefixes (<4 effective chars) and business tags must NOT be stripped
+  assert.equal(
+    scope.cleanTopicTitle({group_name: '研发值班群', topic_title: '【研发】接口超时排查'}),
+    '【研发】接口超时排查'
+  );
+  assert.equal(
+    scope.cleanTopicTitle({group_name: '研发值班群', topic_title: '【研发值】接口超时排查'}),
+    '【研发值】接口超时排查'
+  );
+  assert.equal(
+    scope.cleanTopicTitle({group_name: '小米厂商quota策略咨询', topic_title: '【小米】策略调整'}),
+    '【小米】策略调整'
+  );
+  // Exact short group name match is still stripped cleanly
+  assert.equal(
+    scope.cleanTopicTitle({group_name: '发布群', topic_title: '【发布群】灰度审批'}),
+    '灰度审批'
+  );
+
+  // 2) Repeated group name with diverse separators and arbitrary whitespace
+  for (const sep of [' · ', '・', ' • ', ' | ', ': ', '：', ' - ', ' — ']) {
+    const cleaned = scope.cleanTopicTitle({
+      group_name: '小米厂商quota策略咨询',
+      topic_title: '小米厂商quota策略咨询' + sep + '张文泽 咨询',
+    });
+    assert.equal(cleaned, '张文泽 咨询', 'separator failed: ' + JSON.stringify(sep));
+  }
+
+  // 3) Generic placeholder titles or titles equal to group name fall back to cleaned summary_one_liner
+  for (const placeholder of ['核心结论', '结论', '排查结论', '核查结论', '私下研判', '摘要', '小米厂商quota策略咨询']) {
+    const cleaned = scope.cleanTopicTitle({
+      group_name: '小米厂商quota策略咨询',
+      topic_title: placeholder,
+      summary_one_liner: '结论（暂交私下研判，待确认）：小米侧配额已放宽至 200w，观察明日到达率。',
+    });
+    assert.equal(cleaned, '小米侧配额已放宽至 200w，观察明日到达率', 'placeholder failed: ' + placeholder);
+  }
+
+  // When single card falls back title from summary_one_liner, line2 does not duplicate the summary after "·"
+  scope.tasks = [{
+    session_id: '[ph_PASSWORD_19_ph]',
+    provider: 'claude', status: 'completed', updated_at: 700,
+    group_id: 'oc_placeholder_card', group_name: '小米厂商quota策略咨询',
+    topic_title: '核心结论', source_kind: 'feishu_group',
+    summary_one_liner: '结论（暂交私下研判）：小米侧配额已放宽至 200w',
+  }];
+  scope.setListMode('group');
+  const card = byId.get('list').querySelector('.chat-single-wrap');
+  assert.equal(card.querySelector('.chat-topic-title').textContent, '小米侧配额已放宽至 200w');
+  assert.equal(card.querySelector('.chat-topic-summary'), null, 'does not duplicate fallback summary in line2');
 });
 
