@@ -1097,12 +1097,19 @@ def reconcile_interrupted_team_sessions(board):
             if runtime_bridge.needs_external_recovery(root_sid, recovery_cp, recovery_role):
                 recovery = runtime_bridge.evaluate_restart_recovery(root_sid, recovery_cp, recovery_role)
                 if not recovery['safe_to_resume']:
-                    cp = dict(recovery_cp, kind='recovery_human_verify', reason=recovery['reason'])
+                    resume_role = recovery_role or recovery_roles.get(teams.coordinator_role_id(cfg)) or {}
+                    cp = dict(recovery_cp, kind='recovery_human_verify', reason=recovery['reason'],
+                              checkpoint_id=uuid.uuid4().hex[:12], paused_at=now,
+                              next_role_id=resume_role.get('id'), next_role_name=resume_role.get('name'),
+                              next_role_mention=resume_role.get('mention'))
                     cp.pop('auto_resume_at', None)
                     cp.pop('auto_resume_until', None)
                     teams.update_team_state(root_sid, status='paused_checkpoint', checkpoint=cp,
-                                            inflight_checkpoint=None, turn_id=None, phase_label='待核验外部回执')
-                    teams.append_ledger_entry(root_sid, 'checkpoint', recovery['reason'], meta=cp)
+                                            inflight_checkpoint=None, turn_id=None, phase_label='待核验外部回执',
+                                            active_role_id=None, active_role_name=None, active_role_host=None,
+                                            active_worker_sid=None, active_roles=[], active_harness=None)
+                    teams.append_ledger_entry(root_sid, 'checkpoint', recovery['reason'],
+                                              role_id=resume_role['id'] if resume_role else None, meta=cp)
                     board_changed |= _settle_team_board_session(board, root_sid, now=now,
                         event='team_turn_paused', stale_only=True)
                     reconciled += 1
@@ -15386,8 +15393,11 @@ def start_team_turn(
             if stop_event.is_set():
                 raise InterruptedError('这条协同任务已在看板上停止')
             if checkpoint.get('kind') in {
-                'service_restart', 'design_confirm', 'desktop_question_resume', _GOAL_CATCHUP_CHECKPOINT,
+                'service_restart', 'recovery_human_verify', 'design_confirm', 'desktop_question_resume', _GOAL_CATCHUP_CHECKPOINT,
             } and (resume_checkpoint or is_design_cp_reply):
+                state_updates['checkpoint'] = None
+            if checkpoint.get('kind') == 'recovery_human_verify' and (resume_checkpoint or record_user_entry):
+                runtime_bridge.clear_human_recovery_pause(root_session_id)
                 state_updates['checkpoint'] = None
             teams.update_team_state(root_session_id, **state_updates)
             if resume_checkpoint and checkpoint.get('kind') == 'design_confirm':
@@ -15728,8 +15738,8 @@ def start_team_turn(
                     root, batch = worktree_integrator.active_deploy_batch_for_session(board, root_session_id)
                     context = (
                         worktree_integrator.build_deploy_restart_resume_context(board, root, batch)
-                        if batch else '【Tower 重启自动续跑】本轮此前因 Tower 服务重启中断，请先核对当前工作区已有进展，'
-                        '避免重复已完成改动，直接继续完成未竟步骤。'
+                        if batch else '【Tower 重启自动续跑】本轮此前因 Tower 服务重启中断，请先只读核对当前工作区或外部平台/页面已有进展，'
+                        '避免重复已完成改动或重复提交，核实后再继续完成未竟步骤。'
                     )
                     # The worker attach path consumes the existing result without sending this prompt.
                     restart_context = f'\n\n{context}' if context else ''
@@ -15752,14 +15762,14 @@ def start_team_turn(
                         cp.get('dynamic_convergence_state')
                         if checkpoint_kind in {
                             'hop_limit_guard', 'harness_unavailable', 'company_channel',
-                            'service_restart', 'design_confirm', 'delegation_parse_error', _GOAL_CATCHUP_CHECKPOINT,
+                            'service_restart', 'recovery_human_verify', 'design_confirm', 'delegation_parse_error', _GOAL_CATCHUP_CHECKPOINT,
                         } else None
                     )
                     if resume_guard_kind == 'convergence_guard':
                         convergence_state = None
                     saved_attaches = (
                         dict(cp.get('worker_attaches') or {})
-                        if checkpoint_kind in {'service_restart', 'desktop_question_resume'} and isinstance(cp.get('worker_attaches'), dict) else {}
+                        if checkpoint_kind in {'service_restart', 'recovery_human_verify', 'desktop_question_resume'} and isinstance(cp.get('worker_attaches'), dict) else {}
                     )
                     dyn_role = next(
                         (r for r in cur_roles if r['id'] == cp['dynamic_resume_role_id']),
@@ -15881,7 +15891,7 @@ def start_team_turn(
                         worker_executor=worker_executor,
                         resume_worker_attaches=(
                             dict(cp.get('worker_attaches') or {})
-                            if cp.get('kind') in {'service_restart', 'desktop_question_resume'} and isinstance(cp.get('worker_attaches'), dict) else None
+                            if cp.get('kind') in {'service_restart', 'recovery_human_verify', 'desktop_question_resume'} and isinstance(cp.get('worker_attaches'), dict) else None
                         ),
                     )
             else:

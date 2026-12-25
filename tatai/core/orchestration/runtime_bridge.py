@@ -15,15 +15,12 @@ from .store import OrchestrationStore
 _local = threading.local()
 _lock = threading.RLock()
 
-
 def _db_path(data_dir=None): return Path(data_dir or paths.DATA_DIR) / 'orchestration.sqlite3'
 def _store(data_dir=None): return OrchestrationStore(_db_path(data_dir))
-
 
 def _latest_run(store, root_sid):
     row = store._db.execute('SELECT run_id FROM orch_runs WHERE root_session_id=? ORDER BY created_at DESC LIMIT 1', (root_sid,)).fetchone()
     return store.get_run(row[0]) if row else None
-
 
 def begin_step_control_session(root_sid, role_id, *, is_coordinator, node_id=None,
                                board_url=None, token_file=None, run_id=None, conversation_ids=None):
@@ -45,14 +42,12 @@ def begin_step_control_session(root_sid, role_id, *, is_coordinator, node_id=Non
             'TOWER_BOARD_URL': board_url or 'http://127.0.0.1:' + str(paths.PORT),
             'TOWER_BOARD_TOKEN_FILE': str(token_file or Path(paths.DATA_DIR) / 'token')}
 
-
 def finish_step_control_session(step_token, run_id):
     desktop_auth.unregister_step_token(step_token)
     with closing(_store()) as store, store.transaction():
         store.revoke_step_token(step_token)
         return [ControlIntent.from_dict(e.payload) for e in store.list_events(run_id)
                 if e.event_kind == 'control_intent' and e.payload.get('step_token') == step_token]
-
 
 def control_tools(step_token, *, data_dir=None):
     with closing(_store(data_dir)) as store:
@@ -454,14 +449,11 @@ def classify_checkpoint_side_effect(checkpoint, role_spec):
     roles = checkpoint.get('active_roles') or []
     if any(classify_checkpoint_side_effect({}, r) == SideEffectClass.EXTERNAL_SIDE_EFFECT for r in roles):
         return SideEffectClass.EXTERNAL_SIDE_EFFECT
-    if explicit:
-        return SideEffectClass(explicit)
     if (checkpoint.get('kind') in ('deploy', 'install', 'external_write', 'remote_change')
-            or role_spec.get('action_mode') == 'ops' or role_spec.get('task_kind') == 'ops'):
+            or bool(checkpoint.get('external_handle') or role_spec.get('external_handle'))):
         return SideEffectClass.EXTERNAL_SIDE_EFFECT
     return (SideEffectClass.LOCAL_ISOLATED_WRITE if role_spec.get('permission_mode') == 'write'
             else SideEffectClass.READ_ONLY_IDEMPOTENT)
-
 
 def needs_external_recovery(root_sid, checkpoint, role_spec):
     if classify_checkpoint_side_effect(checkpoint, role_spec) == SideEffectClass.EXTERNAL_SIDE_EFFECT:
@@ -473,6 +465,20 @@ def needs_external_recovery(root_sid, checkpoint, role_spec):
         return bool(run and any(n.side_effect_class == SideEffectClass.EXTERNAL_SIDE_EFFECT
             and n.status in (NodeStatus.RUNNING, NodeStatus.INTEGRATING) for n in store.list_nodes(run.run_id)))
 
+def clear_human_recovery_pause(root_sid, *, data_dir=None):
+    """Release only the latest run's human-recovery lock after explicit continuation."""
+    if not _db_path(data_dir).exists(): return
+    with _lock, closing(_store(data_dir)) as store, store.transaction():
+        run = _latest_run(store, root_sid)
+        if not run: return
+        paused = [n for n in store.list_nodes(run.run_id) if n.status == NodeStatus.PAUSED_NEEDS_HUMAN]
+        if not paused and run.delivery_state != DeliveryState.PAUSED_NEEDS_HUMAN: return
+        for node in paused:
+            store.update_node(node.node_id, status=NodeStatus.PENDING, error='')
+        changes = {'status': RunStatus.RUNNING}
+        if run.delivery_state == DeliveryState.PAUSED_NEEDS_HUMAN:
+            changes['delivery_state'] = DeliveryState.IN_PROGRESS
+        store.update_run(run.run_id, **changes)
 
 def evaluate_restart_recovery(root_sid, checkpoint, role_spec, *, probe_fn=None, data_dir=None):
     with closing(_store(data_dir)) as store:
@@ -497,9 +503,7 @@ def evaluate_restart_recovery(root_sid, checkpoint, role_spec, *, probe_fn=None,
         return {'safe_to_resume': not paused, 'reason': '外部操作结果不明，必须先人工核验真实回执' if paused else '',
                 'decisions': [d.to_dict() for d in decisions]}
 
-
 def _review_bypassed(status): return status in ('cancelled', 'canceled', 'skipped', 'error', 'failed') or str(status or '').startswith('skipped_')
-
 
 def sync_async_review_result(root_sid, state, *, data_dir=None, run_id=None):
     if not _db_path(data_dir).exists(): return
@@ -542,7 +546,6 @@ def sync_async_review_result(root_sid, state, *, data_dir=None, run_id=None):
                 changes.update(status=RunStatus.COMPLETED, delivery_state=DeliveryState.PREVIEW_PENDING_REVIEW)
             store.update_run(run.run_id, **changes)
 
-
 def settle_review_schedule(root_sid, result):
     from tatai.core import teams
     run_id = result.get('orchestration_run_id')
@@ -555,7 +558,6 @@ def settle_review_schedule(root_sid, result):
         review = {'status': 'skipped_not_scheduled'}
     sync_async_review_result(root_sid, review, run_id=run_id)
 
-
 def closing_delivery_gate(result):
     run_id = result.get('orchestration_run_id')
     if not run_id: return True, ''
@@ -565,7 +567,6 @@ def closing_delivery_gate(result):
         if run.delivery_state in (DeliveryState.BLOCKED_BY_REVIEW, DeliveryState.PAUSED_NEEDS_HUMAN):
             return False, '存在待核验或审查阻塞，尚不可交付'
         return True, ''
-
 
 def check_auto_merge_delivery_gate(root_session_id, *, data_dir=None):
     from tatai.core import teams

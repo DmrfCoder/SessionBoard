@@ -442,8 +442,49 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         self.assertTrue(result['safe_to_resume'])
         self.assertTrue(result['decisions'][-1]['rebuild_worktree'])
 
+    def test_ops_classification_requires_explicit_external_evidence(self):
+        for key in ('action_mode', 'task_kind'):
+            for permission, expected in [('write', SideEffectClass.LOCAL_ISOLATED_WRITE),
+                                         ('read_only', SideEffectClass.READ_ONLY_IDEMPOTENT)]:
+                role = {key: 'ops', 'permission_mode': permission}
+                self.assertEqual(bridge.classify_checkpoint_side_effect({}, role), expected)
+                self.assertEqual(bridge.classify_checkpoint_side_effect({'active_roles': [role]}, {}),
+                                 SideEffectClass.READ_ONLY_IDEMPOTENT)
+        for cp in [{'kind': kind} for kind in ('deploy', 'install', 'external_write', 'remote_change')] + [
+                {'external_handle': 'job'}, {'side_effect_class': 'external_side_effect'},
+                {'active_roles': [{'side_effect_class': 'external_side_effect'}]}]:
+            self.assertEqual(bridge.classify_checkpoint_side_effect(cp, {'side_effect_class': 'read_only_idempotent'}),
+                             SideEffectClass.EXTERNAL_SIDE_EFFECT)
+        self.assertEqual(bridge.classify_checkpoint_side_effect({}, {'external_handle': 'job'}),
+                         SideEffectClass.EXTERNAL_SIDE_EFFECT)
+
+    def test_clear_human_recovery_pause_is_latest_run_scoped_and_idempotent(self):
+        missing = self.data / 'missing'
+        bridge.clear_human_recovery_pause(self.sid, data_dir=missing)
+        self.assertFalse(missing.exists())
+        with closing(self.store()) as store:
+            store.add_nodes(self.run_id, [TaskNode('old-paused', status=NodeStatus.PAUSED_NEEDS_HUMAN)])
+            store.update_run(self.run_id, delivery_state=DeliveryState.PAUSED_NEEDS_HUMAN)
+            store.create_run(RunRecord('latest', self.sid, status=RunStatus.PAUSED,
+                                       delivery_state=DeliveryState.PAUSED_NEEDS_HUMAN))
+            store.add_nodes('latest', [TaskNode('paused', status=NodeStatus.PAUSED_NEEDS_HUMAN, error='unknown'),
+                                       TaskNode('done', status=NodeStatus.COMPLETED)])
+        for _ in range(2):
+            bridge.clear_human_recovery_pause(self.sid, data_dir=self.data)
+        with closing(self.store()) as store:
+            self.assertEqual(store.get_node('paused').status, NodeStatus.PENDING)
+            self.assertEqual(store.get_node('paused').error, '')
+            self.assertEqual(store.get_node('done').status, NodeStatus.COMPLETED)
+            self.assertEqual(store.get_run('latest').status, RunStatus.RUNNING)
+            self.assertEqual(store.get_run('latest').delivery_state, DeliveryState.IN_PROGRESS)
+            self.assertEqual(store.get_node('old-paused').status, NodeStatus.PAUSED_NEEDS_HUMAN)
+            self.assertEqual(store.get_run(self.run_id).delivery_state, DeliveryState.PAUSED_NEEDS_HUMAN)
+
     def test_restart_production_stays_paused_for_external_side_effect(self):
-        teams.update_team_state(self.sid, status='running', active_role_id='ops',
+        role = teams.active_roles(self.cfg)[0]
+        teams.update_team_state(self.sid, status='running', active_role_id=role['id'],
+            active_role_name=role['name'], active_role_host=role['host'], active_worker_sid='worker',
+            active_harness='cli', active_roles=[{'role_id': role['id']}],
             inflight_checkpoint={'side_effect_class': 'external_side_effect', 'updated_at': time.time()})
         with patch.object(team_orchestrator, 'start_team_turn', side_effect=AssertionError('must not replay')), \
              patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
@@ -452,6 +493,15 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         self.assertEqual(state['status'], 'paused_checkpoint')
         self.assertEqual(state['checkpoint']['kind'], 'recovery_human_verify')
         self.assertNotIn('auto_resume_at', state['checkpoint'])
+        cp = state['checkpoint']
+        self.assertRegex(cp['checkpoint_id'], r'^[0-9a-f]{12}$')
+        self.assertGreater(cp['paused_at'], 0)
+        for key in ('id', 'name', 'mention'):
+            self.assertEqual(cp['next_role_' + key], role[key])
+        for key in ('active_role_id', 'active_role_name', 'active_role_host', 'active_worker_sid', 'active_harness'):
+            self.assertIsNone(state[key])
+        self.assertEqual(state['active_roles'], [])
+        self.assertEqual(teams.list_ledger_entries(self.sid)[-1]['role_id'], role['id'])
 
     def test_async_review_gates_merge_and_syncs_kernel(self):
         with closing(self.store()) as store:
