@@ -387,7 +387,7 @@ def evaluate_restart_recovery(root_sid, checkpoint, role_spec, *, probe_fn=None,
 
 
 def _review_bypassed(status):
-    return status in ('cancelled', 'canceled', 'skipped') or str(status or '').startswith('skipped_')
+    return status in ('cancelled', 'canceled', 'skipped', 'error', 'failed') or str(status or '').startswith('skipped_')
 
 
 def sync_async_review_result(root_sid, state, *, data_dir=None, run_id=None):
@@ -472,7 +472,13 @@ def check_auto_merge_delivery_gate(root_session_id, *, data_dir=None):
     from tatai.core import teams
     try:
         info = teams.get_team_session(root_session_id, data_dir=data_dir) or {}
-        review = (info.get('state') or {}).get('async_review_state') or {}
+        state = info.get('state') or {}
+        review = state.get('async_review_state') or {}
+        current_turn_seq = state.get('turn_start_seq') or 0
+        if review and review.get('turn_seq') and current_turn_seq and review['turn_seq'] != current_turn_seq:
+            # Stale async_review_state from an earlier turn must not block the current turn;
+            # unresolved P0/P1 alerts remain enforced via ledger entries below.
+            review = {}
         if review and review.get('status') not in ('clean', 'resolved', 'dismissed') and not _review_bypassed(review.get('status')):
             return False, '异步审查未通过，禁止自动合回或部署'
         if review.get('status') not in ('resolved', 'dismissed') and any(f.get('severity') in ('P0', 'P1') and not f.get('resolved')

@@ -1212,7 +1212,8 @@ function drawWorktreeDetail(state){
     tasks.some(item=>item.session_id===visiblePeer.session_id)?visiblePeer.session_id:null;
   const blockedDuration=blocked?worktreeBlockedDuration(autoMerge.blocked_at):'';
   const deployWarningMessage=wt?.deploy_handoff_warning?.message?.trim();
-  const signature=JSON.stringify([wt,wt?.deploy_callback,wt?.deploy_terminal_notice,deployWarningMessage,waiting,warning,detail,job,activeLease,leasePeer,blockedDuration,running,deployRunning,
+  const deliveryBlockerMessage=(wt?.orchestration_delivery_blocker||wt?.meta?.orchestration_delivery_blocker||'').trim();
+  const signature=JSON.stringify([wt,wt?.deploy_callback,wt?.deploy_terminal_notice,deployWarningMessage,deliveryBlockerMessage,waiting,warning,detail,job,activeLease,leasePeer,blockedDuration,running,deployRunning,
     notice,busy,state.noticeError,state.progress,autoMergeRequest?.checked,deploySessionId,postCommit,busySessionId]);
   if(state.drawn===signature)return;
   state.drawn=signature;
@@ -1395,6 +1396,11 @@ function drawWorktreeDetail(state){
     const alreadyShown=(showHeld||showSkipped)&&autoMerge.message?.trim()===deployWarningMessage;
     if(deployWarningMessage&&!alreadyShown){
       const line=worktreeNode('div',deployWarningMessage,'worktree-alert');
+      line.setAttribute('role','alert');
+      bar.append(line)
+    }
+    if(deliveryBlockerMessage&&deliveryBlockerMessage!==deployWarningMessage&&autoMerge?.message?.trim()!==deliveryBlockerMessage){
+      const line=worktreeNode('div','自动合回/部署等待放行：'+deliveryBlockerMessage,'worktree-alert');
       line.setAttribute('role','alert');
       bar.append(line)
     }

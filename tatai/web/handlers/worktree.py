@@ -591,7 +591,7 @@ def _record_deploy_human_turn(store, record, when):
     if when > max(meta.get('last_human_turn_at') or 0, meta.get('auto_merge_armed_at') or 0):
         return _update_worktree_meta_if_current(
             store, record, {'last_human_turn_at': when, 'deploy_handoff_warning': None,
-                            'pending_handoff_rejection': None},
+                            'pending_handoff_rejection': None, 'orchestration_delivery_blocker': None},
             check=('last_human_turn_at', 'auto_merge_armed_at'),
         )
     return None
@@ -835,6 +835,7 @@ def public_worktree(record, *, default_auto_merge=_DEFAULT_AUTO_MERGE, default_a
             'auto_merge': auto,
             'deferred_deploy': deferred, 'deploy_handoff': handoff,
             'deploy_handoff_warning': meta.get('deploy_handoff_warning'),
+            'orchestration_delivery_blocker': meta.get('orchestration_delivery_blocker'),
             'deploy_callback': callback,
             'deploy_terminal_notice': meta.get('deploy_terminal_notice'),
             'deploy_running': deploy_running, 'deploy_completed': deploy_state == 'completed',
@@ -1917,6 +1918,7 @@ def _arm_worktree_auto_merge(store, record, intent, prompt, internal, request_id
                                     message='新回合已开始，原工单已跳过', meta={'reason': 'session_not_ready'}, armed=False)
     prev_arm_at = meta.get('auto_merge_armed_at')
     updates.update(auto_merge_armed=True, auto_merge_armed_at=now, auto_merge_internal=internal,
+                   orchestration_delivery_blocker=None,
                    auto_deploy_armed=(not internal and _auto_merge_enabled(None, current, store=store)
                                       and _auto_deploy_enabled(None, current, store=store)),
                    auto_merge_request_id=request_id, integration_conflict_job=None, auto_merge_turn_key=None)
@@ -3820,9 +3822,12 @@ def _dispatch_worktree_auto_merges(board):
     for row in records:
         allowed, reason = check_auto_merge_delivery_gate(_record_sid(row))
         if allowed or (row['meta'].get('deploy_handoff') or {}).get('manual_delivery_override'):
+            if allowed and row['meta'].get('orchestration_delivery_blocker'):
+                store.update_worktree_meta(row['session_id'], {'orchestration_delivery_blocker': None})
             delivery_records.append(row)
         else:
-            store.update_worktree_meta(row['session_id'], {'orchestration_delivery_blocker': reason})
+            if row['meta'].get('orchestration_delivery_blocker') != reason:
+                store.update_worktree_meta(row['session_id'], {'orchestration_delivery_blocker': reason})
     worktree_integrator.dispatch_deployments(board, delivery_records, occupied | set(main))
     for sid, row, job, lease in jobs:
         record_id = row['session_id']

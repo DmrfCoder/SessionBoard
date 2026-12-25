@@ -1074,6 +1074,12 @@ def reconcile_interrupted_team_sessions(board):
         info = teams.get_team_session(root_sid)
         cfg = (info or {}).get('config') or {}
         st = (info or {}).get('state') or {}
+        async_rev = st.get('async_review_state')
+        if isinstance(async_rev, dict) and async_rev.get('status') in {'running', 'queued', 'pending'}:
+            from tatai.core import async_code_review
+            if not async_code_review.is_async_review_active(root_sid):
+                async_code_review.cancel_async_review(root_sid, reason='service_restart')
+                st = (teams.get_team_session(root_sid) or {}).get('state') or st
         if st.get('manual_stop_active') and st.get('status') != 'stopped' and (
             st.get('last_turn_outcome') == 'stopped' or st.get('status') in {'running', 'paused_checkpoint'}
         ):
