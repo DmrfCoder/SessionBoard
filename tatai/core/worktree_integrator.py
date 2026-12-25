@@ -1152,6 +1152,7 @@ def _batch_request(row, batch, manual, *, launch_request=None):
 
 
 def _integration_in_progress(board, store, root, records, *, merging=None):
+    from tatai.core import deploy_queue
     from tatai.web.handlers import worktree as handlers
 
     with board.lock:
@@ -1160,8 +1161,7 @@ def _integration_in_progress(board, store, root, records, *, merging=None):
         busy = root in post_commits or any(record['session_id'] in in_flight for record in records)
     if merging is None:
         merging = store.count_integration_jobs(repo_root=root, state='merging')
-    return busy or merging or any((record['meta'].get('deploy_handoff') or {}).get('launch_id')
-                                   for record in records)
+    return busy or merging or deploy_queue.has_active_handoff_launch(records)
 
 
 def _main_checkout_blocker(board, root, *, is_troubleshoot, snapshot=None):
@@ -2814,6 +2814,27 @@ def reconcile_deployments(board, *, restarting=False):
                             'restart_recovered': True, 'reattached_at': time.monotonic(),
                         }
                     continue
+                if restarting:
+                    from tatai.core import deploy_queue
+                    receipt = _local_install_receipt_for_batch(board, root, batch) or {}
+                    script_pid = batch.get('deploy_script_pid')
+                    decision = deploy_queue.reconcile_restarted_batch_decision(
+                        batch,
+                        receipt=receipt,
+                        script_alive=bool(script_pid and _pid_alive(script_pid)),
+                        install_alive=_install_receipt_pid_alive(receipt),
+                    )
+                    if decision == 'requeue' and deploy_queue.requeue_interrupted_queued_batch(store, root, batch_id):
+                        continue
+                    if decision == 'settle_ok' and _renew_or_reacquire_deploy_lease(store, root, batch):
+                        with board.lock:
+                            _runtime(board)[batch_id] = {
+                                'committing': True, 'launching': False, 'syncing': False,
+                                'restart_recovered': True, 'script_restart_recovered': True,
+                                'reattached_at': time.monotonic(),
+                            }
+                        script_pending.append((row, batch, receipt))
+                        continue
                 _finish(board, root, batch_id, error=_RESTART_LOST_MESSAGE, restart_lost=True)
                 if restarting:
                     _settle_lost_team_turn(board, sid, _RESTART_LOST_MESSAGE)
