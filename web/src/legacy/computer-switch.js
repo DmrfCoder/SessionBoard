@@ -122,6 +122,8 @@ function captureComputerSnapshot(compId){
     selected:selected||null,
     hostFilter:typeof hostFilter!=='undefined'?hostFilter:'all',
     statusFilter:typeof statusFilter!=='undefined'?statusFilter:'all',
+    selectedGroupId:typeof selectedGroupId!=='undefined'?selectedGroupId:'',
+    groupQuickFilter:typeof groupQuickFilter!=='undefined'?groupQuickFilter:'all',
     taskSearchQuery:typeof taskSearchQuery!=='undefined'?taskSearchQuery:'',
     listScrollTop:list?.scrollTop||0,
     antigravityStatus:antigravityStatus||null,
@@ -665,6 +667,12 @@ function handleComputerSwitched(detail){
     hostFilter=snap?.hostFilter||'all';
     statusFilter=normalizeStatusFilter(snap?.statusFilter);
     showArchived=statusFilter==='archived';
+    if(typeof restoreNodeListMode==='function'){
+      restoreNodeListMode(nextId,tasks,{
+        selectedGroupId:snap?.selectedGroupId||'',
+        groupQuickFilter:snap?.groupQuickFilter||'all',
+      })
+    }
     taskSearchQuery=snap?.taskSearchQuery||'';
     const searchInput=$('task-search');
     if(searchInput)searchInput.value=taskSearchQuery;
@@ -709,6 +717,9 @@ function handleComputerSwitched(detail){
     hostFilter='all';
     statusFilter='all';
     showArchived=false;
+    if(typeof restoreNodeListMode==='function'){
+      restoreNodeListMode(nextId,[],{selectedGroupId:'',groupQuickFilter:'all'})
+    }
     taskSearchQuery='';
     const searchInput=$('task-search');
     if(searchInput)searchInput.value='';

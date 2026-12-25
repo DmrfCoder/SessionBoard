@@ -69,6 +69,44 @@ function cleanTaskTitle(task){
   return title||uiText('sidebar.untitledTask','未命名任务')
 }
 
+function isPlaceholderProjectName(name){
+  return /^(?:group|dm)$/i.test(String(name||'').trim())
+}
+
+function cleanGroupName(rawName,fallbackId=''){
+  const cleaned=String(rawName||'').replace(/\s+/g,' ').trim().replace(/[,，、\s]+$/g,'').trim();
+  if(cleaned)return cleaned;
+  const fid=String(fallbackId||'').trim();
+  return fid||uiText('sidebar.ungrouped','未分组')
+}
+
+function cleanTopicTitle(task,groupNameOverride=''){
+  const rawGroup=String(groupNameOverride||task?.group_name||'').replace(/\s+/g,' ').trim();
+  const cleanedGroup=rawGroup?cleanGroupName(rawGroup,''):'';
+  const custom=typeof task?.custom_title==='string'?task.custom_title.trim():'';
+  const base=custom||String(task?.topic_title||task?.auto_title||task?.title||'').replace(/\s+/g,' ').trim();
+  if(!base)return cleanTaskTitle(task);
+  let title=base;
+  const candidates=[];
+  if(cleanedGroup)candidates.push(cleanedGroup);
+  if(rawGroup&&rawGroup!==cleanedGroup)candidates.push(rawGroup);
+  for(const g of candidates){
+    const esc=g.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+    const bracketRe=new RegExp('^(?:【|\\[)\\s*'+esc+'[,，、\\s]*\\s*(?:】|\\])\\s*(?:[·•:\\-—：/]+\\s*)?','u');
+    if(bracketRe.test(title)){
+      const rest=title.replace(bracketRe,'').trim();
+      if(rest){title=rest;break}
+    }
+    const sepRe=new RegExp('^'+esc+'[,，、]*\\s*(?:[·•]|\\s+-\\s+|[-—:：/])\\s*','u');
+    if(sepRe.test(title)){
+      const rest=title.replace(sepRe,'').trim();
+      if(rest){title=rest;break}
+    }
+  }
+  const trimmed=title.replace(/^[,，·•\-—:：\s]+/,'').trim();
+  return trimmed||base
+}
+
 function compactRowContextAlert(task){
   if(!task||task.status!=='completed'||taskRowError(task)||task.team?.enabled)return null;
   if(typeof taskContextHealth!=='function')return null;
@@ -261,6 +299,7 @@ function taskSearchSnippet(searchHit,searchQuery){
 function taskDispatchBadge(task){
   if(!task?.dispatch_source||task.is_repo_integrator||(typeof isShareGuest==='function'&&isShareGuest()))return null;
   const ds=task.dispatch_source;
+  const suppressApiBadge=Boolean(String(task?.group_id||'').trim())||(typeof listMode!=='undefined'&&listMode==='group');
   const role=ds.source_role_mention?'@'+ds.source_role_mention:'';
   const meta=[role,ds.source_team_name].filter(Boolean).join(' · ');
   switch(ds.kind){
@@ -268,7 +307,7 @@ function taskDispatchBadge(task){
       title:'派发自：'+(ds.source_title||ds.source_session_id||'原会话')+(meta?'（'+meta+'）':'')};
     case 'session':return {label:'会话派发',tone:'dispatch-session',title:'派发自：'+(ds.source_title||ds.source_session_id||'原会话')};
     case 'schedule':return {label:'定时派发',tone:'dispatch-schedule',title:'由定时任务「'+(ds.schedule_name||ds.schedule_job_id||'定时任务')+'」派发'};
-    default:return {label:'接口派发',tone:'dispatch-api',title:'由本地接口派发'+(ds.caller?'（'+ds.caller+'）':'')}
+    default:return suppressApiBadge?null:{label:'接口派发',tone:'dispatch-api',title:'由本地接口派发'+(ds.caller?'（'+ds.caller+'）':'')}
   }
 }
 
@@ -304,8 +343,11 @@ function taskRow(task,searchHit,searchQuery){
   const isStalled=staleSec>=STALE_RUNNING_SECONDS;
   const pendingApprovals=Number(task.pending_approvals||0);
   const needsAction=!!(teamGateNeedsRuling(task)||task.needs_approval||pendingApprovals>0||task.awaiting||Boolean(task.pending_questions?.length)||(task.status==='running'&&task.needs_input));
+  const hasGroupMeta=Boolean(String(task?.group_id||'').trim());
+  const inGroupMode=typeof listMode!=='undefined'&&listMode==='group';
+  const suppressRowNoise=hasGroupMeta||inGroupMode;
   const a=document.createElement('a');
-  a.className='task'+(active?' selected':'')+(hasUnreadDot(task)?' unread':'')+(task.board_archived?' archived':'');
+  a.className='task'+(active?' selected':'')+(hasUnreadDot(task)?' unread':'')+(task.board_archived?' archived':'')+(hasGroupMeta?' has-group-meta':'');
   a.href=creating
     ?(typeof boardListUrl==='function'?boardListUrl():boardPath('/'))
     :(typeof boardTaskUrl==='function'?boardTaskUrl(task.session_id):boardPath('/?task='+encodeURIComponent(task.session_id)));
@@ -341,7 +383,7 @@ function taskRow(task,searchHit,searchQuery){
     project.title=project.textContent;
     title.append(badge,project)
   }else{
-    title.textContent=cleanTaskTitle(task)
+    title.textContent=hasGroupMeta?cleanTopicTitle(task):cleanTaskTitle(task)
   }
   const time=document.createElement('span');
   time.className='task-time';
@@ -357,7 +399,8 @@ function taskRow(task,searchHit,searchQuery){
     bottom.append(subtitle);
   }else{
     const dot=statusIcon(task);
-    const compactMeta=compactRowUsage(task);
+    const errorText=taskRowError(task);
+    const compactMeta=suppressRowNoise?(errorText?'出错结束':''):compactRowUsage(task);
     const isActionState=!!(needsAction||task.status_pending||running);
     const status=document.createElement('span');
     status.className='state-tag'+(needsAction?' approval':running?(isStalled?' running stalled':' running'):compactMeta?' done-with-meta':'');
@@ -372,10 +415,14 @@ function taskRow(task,searchHit,searchQuery){
     if(pendingApprovals>0&&task.awaiting!=='question')status.hidden=true;
     const hostProj=document.createElement('span');
     hostProj.className='task-host-proj';
-    const proj=document.createElement('span');
-    proj.className='proj-tag';
-    proj.textContent=task.project_name||uiText('sidebar.localTask','本地任务');
-    hostProj.append(hostIcon(task.team?.enabled?'team':task.provider),proj);
+    hostProj.append(hostIcon(task.team?.enabled?'team':task.provider));
+    const hideProjTag=suppressRowNoise&&(inGroupMode||isPlaceholderProjectName(task.project_name));
+    if(!hideProjTag){
+      const proj=document.createElement('span');
+      proj.className='proj-tag';
+      proj.textContent=task.project_name||uiText('sidebar.localTask','本地任务');
+      hostProj.append(proj)
+    }
     if(task.team?.enabled){
       const ttag=document.createElement('span');
       ttag.className='team-row-tag';
@@ -396,7 +443,7 @@ function taskRow(task,searchHit,searchQuery){
     bottom.append(hostProj,sep);
     if(!isActionState&&compactMeta){
       const meta=document.createElement('span');
-      const error=taskRowError(task);
+      const error=errorText;
       const ctxAlert=error?null:compactRowContextAlert(task);
       meta.className='task-meta-info'+(error?' has-error':ctxAlert?(ctxAlert.level==='danger'?' is-context-danger':' is-context-warning'):'');
       meta.textContent=compactMeta;

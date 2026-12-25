@@ -11,7 +11,7 @@ import stat
 import subprocess
 import threading
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 import antigravity_sessions
 from app_server_bridge import query_app_server
@@ -36,7 +36,9 @@ UI_PREFERENCES_FILENAME = 'ui-preferences.json'
 _UI_PREF_ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
 _TOPIC_KEY_RE = re.compile(r'^[^\s\x00-\x1f\x7f]{1,128}$')
 TOPIC_SOURCE_KINDS = frozenset({'manual', 'feishu_group', 'feishu_dm'})
-TOPIC_FIELDS = ('group_id', 'group_name', 'topic_key', 'topic_title', 'source_kind', 'summary_one_liner')
+TOPIC_FIELDS = ('group_id', 'group_name', 'topic_key', 'topic_title', 'source_kind', 'summary_one_liner', 'source_url')
+_TOPIC_SOURCE_URL_MAX_LEN = 1000
+_TOPIC_SOURCE_URL_SENSITIVE_PARAMS = ('token', 'secret', 'password', 'credential', 'signature')
 _UI_PREF_UNSET = object()
 _MAX_KNOWN_COMPUTERS = 24
 
@@ -359,6 +361,36 @@ def normalize_custom_title(raw):
     return ' '.join(raw.split())[:120]
 
 
+def _has_sensitive_url_params(segment):
+    if not segment:
+        return False
+    for param_key, _ in parse_qsl(segment, keep_blank_values=True):
+        lowered = param_key.lower()
+        if any(word in lowered for word in _TOPIC_SOURCE_URL_SENSITIVE_PARAMS):
+            return True
+    return False
+
+
+def normalize_topic_source_url(raw):
+    if raw == '':
+        return None
+    if (len(raw) > _TOPIC_SOURCE_URL_MAX_LEN
+            or any(ch.isspace() or ord(ch) < 32 or 127 <= ord(ch) <= 159 or 0xD800 <= ord(ch) <= 0xDFFF
+                   for ch in raw)):
+        raise ValueError('invalid source_url')
+    try:
+        parts = urlsplit(raw)
+    except ValueError as exc:
+        raise ValueError('invalid source_url') from exc
+    if (parts.scheme.lower() not in ('http', 'https')
+            or not parts.netloc or not parts.hostname
+            or parts.username is not None or parts.password is not None):
+        raise ValueError('invalid source_url')
+    if _has_sensitive_url_params(parts.query) or ('=' in parts.fragment and _has_sensitive_url_params(parts.fragment.lstrip('?#'))):
+        raise ValueError('invalid source_url')
+    return raw
+
+
 def normalize_topic_field(key, raw):
     if raw is None:
         return None
@@ -378,6 +410,8 @@ def normalize_topic_field(key, raw):
         if cleaned not in TOPIC_SOURCE_KINDS:
             raise ValueError('invalid source_kind')
         return cleaned
+    if key == 'source_url':
+        return normalize_topic_source_url(raw)
     limit = 280 if key == 'summary_one_liner' else 120
     cleaned = ' '.join(raw.split())[:limit]
     return cleaned or None

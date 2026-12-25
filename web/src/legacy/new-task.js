@@ -11,6 +11,7 @@ function renderHostChoice(){
 
 const newTaskProjectCache=new Map();
 let newTaskProjectsRequest=null,newTaskFolderRequest=null;
+let newTaskTopicMeta=null;
 
 function renderNewTaskProjects(data,{initial=false,stale,context}){
   const select=$('project-select'),previous=select.value,root=newTaskRoot;
@@ -150,11 +151,15 @@ function openNewTask(preset={}){
   newTaskWorktree=null;
   newTaskHost=preset.host||'team';
   newTaskRoot=preset.root||'';
+  newTaskTopicMeta=preset.topicMeta&&typeof preset.topicMeta==='object'?{...preset.topicMeta}:null;
   folderView=null;
   newTaskFolderRequest?.abort();
   $('folder-new-name').value='';
   $('new-task-modal').hidden=false;
   $('new-task-error').textContent='';
   renderHostChoice();
+  if(newTaskTopicMeta?.group_name){
+    $('new-task-note').textContent='将在群「'+newTaskTopicMeta.group_name+'」下新建话题会话。'+($('new-task-note').textContent?' '+$('new-task-note').textContent:'')
+  }
   loadNewTaskProjects()
 }
