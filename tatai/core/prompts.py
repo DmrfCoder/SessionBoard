@@ -234,6 +234,13 @@ def clean_automatic_title(title):
     return cleaned
 
 
+def compact_visual_guidance_text(host=None, model=None):
+    """Shared compact visual contract for user-facing team prompts."""
+    return (
+        '列表，禁卡片配字符箭头。静态`svg`代码块：二维、图例、真箭头、整数`viewBox`、浅底、<text>/<tspan>，禁<foreignObject>。动效/UI原型`html-visual`嵌<svg>；仅用户要求`mermaid`。自包含，禁CDN/远程字体/外链图/100vh。'
+    )
+
+
 def visual_guidance_text(host=None, model=None):
     return (
         '图示用于讲清原理、架构、流转、分支或回环机制；纯线性步骤或要点清单直接用文字列表/表格，'
@@ -243,6 +250,7 @@ def visual_guidance_text(host=None, model=None):
         '需动画演示步骤流转或交互探索（播放/分步/点击高亮/滑块）时用 `html-visual`，且核心原理画布仍用内嵌 `<svg>` 驱动动效。'
         '除非用户本轮明确要求 Mermaid，否则禁止输出 `mermaid` / `mmd` 代码块。'
         '单文件100%自包含，禁外部CDN、远程字体、外链图片、100vh、min-height: 100vh。'
+        'UI Demo/原型直出`html-visual`。'
     )
 
 

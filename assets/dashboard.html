@@ -41643,23 +41643,27 @@ function isChatLocalLinkRef(raw){
   if(!text)return false;
   if(/^[a-z][a-z0-9+.-]*:/i.test(text)||text.startsWith('//')||text.startsWith('#'))return false;
   if(/^\/(?:api|assets)(?:\/|$)/i.test(text))return false;
-  if(text==='~'||text.startsWith('~/')||/^\/(?:Users|tmp|private\/tmp|var\/folders)\//.test(text))return true;
+  if(text==='~'||text.startsWith('~/')||/^\/(?:Users|tmp|private\/tmp|var\/folders)\//.test(text))return previewableCodeRef(raw)!==null;
   if(text.startsWith('./')||text.startsWith('../'))return true;
   return previewableCodeRef(text)!==null;
 }
 
 function previewableCodeRef(text){
+  if(/[\r\n\t]/.test(String(text||'')))return null;
   const raw=String(text||'').trim();
   if(!raw||raw.length>512)return null;
   const stripped=stripCodeRefAnchor(raw);
   if(!stripped)return null;
-  if(/\s/.test(stripped)||/^[a-z][a-z0-9+.-]*:\/\//i.test(stripped)||/^[-@]/.test(stripped)||/[()[\]{}<>;=|&$*?`"']/.test(stripped))return null;
+  if(/^[a-z][a-z0-9+.-]*:\/\//i.test(stripped)||/^[-@]/.test(stripped)||/[()[\]{}<>;=|&$*?`"']/.test(stripped))return null;
   if(NON_FILE_CODE_NAMES.has(stripped.toLowerCase()))return null;
   if(stripped==='~'||stripped==='~/')return raw;
   if(/^(?:\/Users\/|\/tmp\/|\/private\/tmp\/|\/var\/folders\/|~\/)/.test(stripped)){
+    if(/[^\S ]| {2,}|(?:^|\/) | (?:\/|$)|(?:^|\s)--?[a-zA-Z0-9]/.test(stripped))return null;
+    if(stripped.includes(' ')&&!PREVIEWABLE_EXT_RE.test(stripped)&&!stripped.endsWith('/')&&!stripped.includes('/Library/Application Support/'))return null;
     const rest=stripped.replace(/^(?:\/Users\/|\/tmp\/|\/private\/tmp\/|\/var\/folders\/|~\/)/,'');
     return rest.length>0?raw:null;
   }
+  if(/\s/.test(stripped))return null;
   if(stripped.endsWith('/')){
     if(stripped.startsWith('/')||stripped.startsWith('.')||stripped.length<3)return null;
     if(/(?:^|\/)\.\.(?:\/|$)/.test(stripped))return null;

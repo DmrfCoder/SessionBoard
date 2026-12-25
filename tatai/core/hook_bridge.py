@@ -1347,7 +1347,7 @@ def request_policy(board, event, *, require_response=False):
     )
     if browser_block:
         local_block = (
-            '编队主控禁止直接调用浏览器工具。请使用 '
+            '编队主控禁止直接调用浏览器工具。请优先使用结构化派单工具 tower_dispatch_tasks 委派浏览器任务，或使用 '
             f'<tower-delegate to="{operator_mention}">浏览器操作任务</tower-delegate>'
             f' 委派给 @{operator_mention}。'
         )

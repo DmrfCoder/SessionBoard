@@ -52,6 +52,208 @@ class TeamVisualPromptTests(unittest.TestCase):
                 self.assertIn(prompts.visual_guidance_text(), prompt.splitlines())
                 self.assertIn('回执纪律（铁证即止 + 精简回传）', prompt)
 
+    def _compact_state(self, **changes):
+        return dict(enabled=True, blackboard_text='', blackboard_version=0,
+                    rules_version=teams.COMPACT_PROMPT_RULES_VERSION,
+                    visual_rules_version=teams.COMPACT_VISUAL_RULES_VERSION, **changes)
+
+    def _compact_prompt(self, state, *, pipeline=False, **options):
+        config = teams.daily_dev_preset()
+        if pipeline:
+            config['mode'] = 'pipeline'
+        role = next(r for r in config['roles'] if r['id'] == 'coder')
+        with patch.object(teams, 'list_ledger_entries', return_value=[]):
+            return teams.build_worker_prompt_with_delta(
+                'visual-prompt', config, role, 'task', lifecycle_state=state, **options)[0]
+
+    def test_compact_contract_is_shared_bounded_and_has_no_legacy_tags(self):
+        guidance = prompts.compact_visual_guidance_text()
+        self.assertLessEqual(len(guidance), 155)
+        for token in ('`svg`', '`html-visual`', '`mermaid`', '`viewBox`', '<text>', '<tspan>',
+                      '<foreignObject>', '<svg>', '二维', '图例', '真箭头', '浅底',
+                      '代码块', '自包含', 'CDN', '远程字体', '外链图', '100vh', '禁卡片配字符箭头'):
+            self.assertIn(token, guidance)
+        self.assertNotIn('<tower-', guidance + teams._COMPACT_SCHEDULE_WATCH_RULE)
+        for host in ('codex', 'claude', 'antigravity'):
+            self.assertEqual(prompts.compact_visual_guidance_text(host, 'any-model'), guidance)
+        config = teams.tiered_dev_preset()
+        role = next(r for r in config['roles'] if r['id'] == '3-1')
+        with patch.object(teams, 'list_ledger_entries', return_value=[]):
+            prompt, _ = teams.build_worker_prompt_with_delta(
+                'visual-prompt', config, role, 'task', is_coordinator=True, allow_delegation=True)
+        self.assertEqual(prompt.count(guidance), 1)
+
+    def test_compact_coordinator_injects_once_per_lifecycle_trigger(self):
+        for trigger in ({'is_cold_session': True}, {'session_rotated': True}, {'compaction_count': 1}):
+            with self.subTest(trigger=trigger):
+                state = self._compact_state(last_injected_rules_version=teams.COMPACT_PROMPT_RULES_VERSION, **trigger)
+                prompt = self._compact_prompt(state, is_coordinator=True)
+                self.assertEqual(prompt.count(prompts.compact_visual_guidance_text()), 1)
+                self.assertEqual(prompt.count(teams._COMPACT_SCHEDULE_WATCH_RULE), 1)
+                self.assertTrue(state['visual_guidance_injected'])
+                # Existing transport envelopes are not part of injected static rules.
+                self.assertNotIn('<tower-', state['static_rules'])
+                self.assertNotIn('<tower-async-handoff', prompt)
+                state.update(is_cold_session=False, session_rotated=False)
+                hot = self._compact_prompt(state, is_coordinator=True)
+                self.assertEqual(state['static_rules'], '')
+                self.assertFalse(state['visual_guidance_injected'])
+                self.assertNotIn(prompts.compact_visual_guidance_text(), hot)
+                self.assertNotIn(teams._COMPACT_SCHEDULE_WATCH_RULE, hot)
+
+    def test_background_worker_never_receives_visual_or_schedule_rules(self):
+        for trigger in ({'is_cold_session': True}, {'session_rotated': True}, {'compaction_count': 1}):
+            with self.subTest(trigger=trigger):
+                state = self._compact_state(last_injected_visual_version='1', **trigger)
+                prompt = self._compact_prompt(state, is_coordinator=False, user_input=False)
+                self.assertFalse(state['visual_guidance_injected'])
+                self.assertEqual(state['last_injected_visual_version'], '')
+                self.assertNotIn(prompts.compact_visual_guidance_text(), prompt)
+                self.assertNotIn('tower-schedule', prompt)
+
+    def test_hot_background_worker_directly_named_gets_visual_once(self):
+        state = self._compact_state(is_cold_session=True)
+        self._compact_prompt(state, user_input=False)
+        state['is_cold_session'] = False
+        prompt = self._compact_prompt(state, user_input=True)
+        self.assertEqual(state['static_rules'], '')
+        self.assertTrue(state['visual_guidance_injected'])
+        self.assertEqual(state['last_injected_visual_version'], '1')
+        self.assertIn(prompts.compact_visual_guidance_text(), prompt)
+        self.assertNotIn('tower-schedule', prompt)
+        hot = self._compact_prompt(state, user_input=True)
+        self.assertFalse(state['visual_guidance_injected'])
+        self.assertNotIn(prompts.compact_visual_guidance_text(), hot)
+        self.assertEqual(state['static_rules'], '')
+        self._compact_prompt(state, user_input=False)
+        self.assertEqual(state['last_injected_visual_version'], '1')
+
+    def test_pipeline_visual_injects_on_cold_start_not_hot_steps(self):
+        state = self._compact_state(is_cold_session=True)
+        cold = self._compact_prompt(state, pipeline=True)
+        self.assertIn(prompts.compact_visual_guidance_text(), cold)
+        self.assertNotIn('tower-schedule', cold)
+        state['is_cold_session'] = False
+        hot = self._compact_prompt(state, pipeline=True)
+        self.assertEqual(state['static_rules'], '')
+        self.assertNotIn(prompts.compact_visual_guidance_text(), hot)
+
+    def test_legacy_hot_callers_without_watermarks_remain_compatible(self):
+        for changes in ({}, {'rules_version': teams.COMPACT_PROMPT_RULES_VERSION},
+                        {'rules_version': teams.COMPACT_PROMPT_RULES_VERSION, 'last_injected_rules_version': None}):
+            with self.subTest(changes=changes):
+                state = dict(enabled=True, blackboard_text='', blackboard_version=0, **changes)
+                prompt = self._compact_prompt(state, is_coordinator=True)
+                self.assertEqual(state['static_rules'], '')
+                self.assertFalse(state['visual_guidance_injected'])
+                self.assertNotIn(prompts.compact_visual_guidance_text(), prompt)
+                self.assertNotIn('tower-schedule', prompt)
+
+    def test_visual_version_upgrade_does_not_reinject_core_or_schedule(self):
+        state = self._compact_state(last_injected_rules_version=teams.COMPACT_PROMPT_RULES_VERSION, last_injected_visual_version='old')
+        prompt = self._compact_prompt(state, is_coordinator=True)
+        self.assertEqual(state['static_rules'], '')
+        self.assertIn(prompts.compact_visual_guidance_text(), prompt)
+        self.assertNotIn('tower-schedule', prompt)
+        self.assertNotIn(prompts.compact_visual_guidance_text(),
+                         self._compact_prompt(state, is_coordinator=True))
+
+    def _micro_prompt(self, role_id, *, state=None, instruction='task', **options):
+        config = teams.tiered_dev_preset()
+        role = next(r for r in config['roles'] if r['id'] == role_id)
+        state = state if state is not None else self._compact_state(is_cold_session=True)
+        with patch.object(teams, 'list_ledger_entries', return_value=[]):
+            prompt, _ = teams.build_worker_prompt_with_delta(
+                'micro-prompt', config, role, instruction, lifecycle_state=state, **options)
+        return prompt, state
+
+    def test_role_micro_rules_are_precisely_isolated(self):
+        rules = (teams._COMPACT_DESIGN_CONFIRM_RULE, teams._COMPACT_COORD_GOVERNANCE_RULE,
+                 teams._COMPACT_REVIEW_FOCUS_RULE, teams._COMPACT_WORKER_VERIFY_LOG_RULE,
+                 teams._COMPACT_OPERATOR_FALLBACK_RULE)
+        cases = [('3-1', dict(is_coordinator=True), {0, 1}),
+                 ('2-2', dict(is_coordinator=True), {0, 1}),
+                 ('2-2', dict(action_mode='review', user_input=False), {2}),
+                 ('2-1', dict(action_mode='code', user_input=False), {3}),
+                 ('1-2', dict(action_mode='ops', user_input=False), {3}),
+                 ('qa', dict(user_input=False), {3}),
+                 ('operator', dict(user_input=False), {4})]
+        for role_id, options, expected in cases:
+            with self.subTest(role=role_id, options=options):
+                prompt, state = self._micro_prompt(role_id, **options)
+                for index, rule in enumerate(rules):
+                    self.assertEqual(rule in prompt, index in expected)
+                state['is_cold_session'] = False
+                hot, state = self._micro_prompt(role_id, state=state, **options)
+                for rule in rules:
+                    self.assertNotIn(rule, hot)
+                self.assertEqual(state['outer_rules_chars'], 0)
+
+    def test_design_confirm_and_interactive_binding_skip_redundant_rules(self):
+        prompt, _ = self._micro_prompt('3-1', is_coordinator=True, design_confirm_mode=True)
+        self.assertNotIn(teams._COMPACT_DESIGN_CONFIRM_RULE, prompt)
+        self.assertIn(teams._COMPACT_COORD_GOVERNANCE_RULE, prompt)
+        with patch.object(teams, 'supports_interactive_archive_binding', return_value=True):
+            prompt, _ = self._micro_prompt('3-1', is_coordinator=True)
+        self.assertNotIn(teams._COMPACT_NON_INTERACTIVE_WORKFLOW_RULE, prompt)
+        prompt, _ = self._micro_prompt('2-1', user_input=False)
+        self.assertIn(teams._COMPACT_NON_INTERACTIVE_WORKFLOW_RULE, prompt)
+
+    def test_second_review_converges_and_bounds_prior_findings(self):
+        prior = '上轮阻塞证据' * 150
+        prompt, _ = self._micro_prompt('2-2', action_mode='review', review_round=2,
+                                       prior_review_findings=prior, user_input=False)
+        self.assertIn('第 2 轮复审：单调收敛', prompt)
+        self.assertIn('上轮审查发现：\n' + prior[:600], prompt)
+        self.assertNotIn(prior[:601], prompt)
+        state = self._compact_state(is_cold_session=False,
+                                    last_injected_rules_version=teams.COMPACT_PROMPT_RULES_VERSION)
+        hot, state = self._micro_prompt('2-2', state=state, action_mode='review', review_round=2,
+                                       prior_review_findings=prior, user_input=False)
+        self.assertIn('第 2 轮复审：单调收敛', hot)
+        self.assertIn('上轮审查发现：\n' + prior[:600], hot)
+        self.assertNotIn(prior[:601], hot)
+        self.assertEqual(state['static_rules'], '')
+        self.assertEqual(state['outer_rules_chars'], 0)
+        empty, _ = self._micro_prompt('2-2', state=state, action_mode='review', review_round=2,
+                                     user_input=False)
+        self.assertIn('第 2 轮复审：单调收敛', empty)
+        self.assertNotIn('上轮审查发现：', empty)
+        for round_number in (1, True, '2'):
+            prompt, _ = self._micro_prompt('2-2', action_mode='review', review_round=round_number,
+                                           prior_review_findings=prior, user_input=False)
+            self.assertNotIn('上轮审查发现：', prompt)
+
+    def test_v2_hot_session_upgrades_once_then_returns_to_zero(self):
+        state = self._compact_state(last_injected_rules_version='2',
+                                    last_injected_visual_version=teams.COMPACT_VISUAL_RULES_VERSION)
+        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '3')
+        prompt, state = self._micro_prompt('3-1', state=state, is_coordinator=True)
+        self.assertIn(teams._COMPACT_DESIGN_CONFIRM_RULE, prompt)
+        self.assertGreater(state['outer_rules_chars'], 0)
+        self.assertEqual(state['last_injected_rules_version'], teams.COMPACT_PROMPT_RULES_VERSION)
+        hot, state = self._micro_prompt('3-1', state=state, is_coordinator=True)
+        self.assertEqual(state['static_rules'], '')
+        self.assertEqual(state['outer_rules_chars'], 0)
+        self.assertNotIn(teams._COMPACT_DESIGN_CONFIRM_RULE, hot)
+
+    def test_latest_user_instruction_is_once_at_tail_with_goal_ledger(self):
+        ledger = {'items': [{'kind': 'north_star'}], 'pending_messages': []}
+        with patch.object(teams.goal_ledger, 'get_session_ledger', return_value=ledger), \
+                patch.object(teams.goal_ledger, 'format_prompt_block', return_value='目标账本'):
+            prompt, _ = self._micro_prompt('3-1', is_coordinator=True,
+                                           latest_user_instruction='最新要求')
+            self.assertEqual(prompt.count('最新要求'), 1)
+            self.assertTrue(prompt.endswith('【当轮最新用户指令（当轮子任务）】\n最新要求\n\n当前编排步骤：\ntask'))
+            prompt, _ = self._micro_prompt('3-1', is_coordinator=True,
+                                           latest_user_instruction=' task ')
+            self.assertTrue(prompt.endswith('【当轮最新用户指令（当轮子任务）】\ntask'))
+
+    def test_orchestration_core_rules_remain_presentation_free(self):
+        from tatai.core.orchestration import policy
+        for token in ('svg', 'html-visual', 'mermaid', 'viewBox', 'tower-schedule', '<tower-'):
+            self.assertNotIn(token, policy._COLD_RULES)
+
 
 class MermaidGuardParsingTests(unittest.TestCase):
     def test_mermaid_fence_parses_top_level_markers_and_language_tokens(self):

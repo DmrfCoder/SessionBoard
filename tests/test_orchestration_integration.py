@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from tatai import paths
-from tatai.core import teams, team_orchestrator
+from tatai.core import prompts, teams, team_orchestrator
 from tatai.core.board import Board
 from tatai.core.orchestration import runtime_bridge as bridge
 from tatai.core.orchestration.contracts import (DeliveryState, NodeStatus, RunRecord,
@@ -60,6 +60,108 @@ class OrchestrationIntegrationTests(unittest.TestCase):
 
     def invoke(self, name, arguments, token=None):
         return bridge.invoke_control(token or self.token, name, arguments)
+
+    def test_extended_dispatch_projection_and_probe_defaults(self):
+        self.assertTrue(self.invoke('tower_dispatch_tasks', {'tasks': [self.task(
+            effort='high', effort_reason='complex', level='L3-1', fallback_cli=True,
+            confirm_design=False, escalation_reason='decision', session_mode='fresh')]})['ok'])
+        intents = bridge.finish_step_control_session(self.token, self.run_id)
+        item = bridge.project_control_intents(intents, self.cfg)['delegations'][0]
+        self.assertEqual(len(item), 8)
+        self.assertEqual(item[2:5], (True, 'high', True))
+        self.assertEqual(item[7], dict(action_mode='code', session_mode='fresh', level='3-1', effort_reason='complex',
+                                     confirm_design=False, escalation_reason='decision'))
+        env = bridge.begin_step_control_session(self.sid, 'lead', is_coordinator=True)
+        token = env['TOWER_TEAM_STEP_TOKEN']
+        self.assertFalse(self.invoke('tower_wait_or_confirm', dict(kind='probe', summary='wait'), token)['ok'])
+        for fields, expected in [({}, dict(expect='exit0', interval=30, timeout=180, cmd_timeout=20,
+                                           label='wait', baseline='')),
+                                (dict(expect='change', interval=5, timeout=10, cmd_timeout=5,
+                                      label='ready', baseline='old'),
+                                 dict(expect='change', interval=5, timeout=10, cmd_timeout=5,
+                                      label='ready', baseline='old'))]:
+            self.assertTrue(self.invoke('tower_wait_or_confirm', dict(kind='probe', summary='wait',
+                probe_command='test -f ready', **fields), token)['ok'])
+            intents = bridge.finish_step_control_session(token, env['TOWER_TEAM_RUN_ID'])
+            projected = bridge.project_control_intents(intents, self.cfg)
+            self.assertEqual(projected['probe_directive'], dict(command='test -f ready', **expected))
+            env = bridge.begin_step_control_session(self.sid, 'lead', is_coordinator=True)
+            token = env['TOWER_TEAM_STEP_TOKEN']
+
+    def test_structured_step_strips_notes_and_keeps_probe(self):
+        cfg = dict(self.cfg, orchestration_control_enabled=True)
+        def worker(role, full_prompt, instruction):
+            env = bridge.current_control_env()
+            self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_wait_or_confirm',
+                dict(kind='probe', summary='ready', probe_command='test -f ready'))['ok'])
+            return '正在等待\n<tower-runbook-note>private note</tower-runbook-note>', self.sid
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
+            result = team_orchestrator._execute_role_attempt(self.board, self.sid, cfg,
+                next(r for r in self.cfg['roles'] if r['id'] == 'lead'), 'wait',
+                worker_executor=worker, dynamic_controller=True, allow_delegation=True,
+                stop_event=threading.Event(), root_req_id='probe-test')
+        self.assertNotIn('private note', result['clean_reply'])
+        self.assertNotIn('tower-runbook-note', result['raw_reply'])
+        self.assertEqual(result['probe_directive']['command'], 'test -f ready')
+        self.assertEqual(result['reply_meta']['probe_wait']['label'], 'ready')
+
+    def test_dag_review_pipeline_and_live_downstream_checkpoint(self):
+        cfg = dict(self.cfg, auto_chain=False, orchestration_control_enabled=True)
+        teams.enable_team_session(self.sid, cfg)
+        lead_calls, checkpoints, review_calls = [], [], []
+        original_execute = team_orchestrator._execute_role_step
+        original_prepare = team_orchestrator._prepare_review_step_context
+        def prepare(*args, **kwargs):
+            context = original_prepare(*args, **kwargs)
+            if args[4].get('action_mode') == 'review':
+                context['diff_context'] = 'precise review diff'
+            return context
+        def execute(*args, **kwargs):
+            if args[3].get('action_mode') == 'review':
+                review_calls.append(kwargs)
+            result = original_execute(*args, **kwargs)
+            if args[3]['id'] != 'lead':
+                result['reply_meta']['turn_metrics'] = {'input_tokens': 7}
+            return result
+        def worker(role, full_prompt, instruction):
+            if role['id'] == 'lead':
+                lead_calls.append(True)
+                if len(lead_calls) == 1:
+                    env = bridge.current_control_env()
+                    self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_dispatch_tasks',
+                        {'tasks': [self.task(id='code', scope_paths=['a']),
+                            dict(task_kind='review', side_effect_class='read_only_idempotent',
+                                 brief='review', target_role='reviewer', id='review', depends_on=['code'])]})['ok'])
+                return 'done', self.sid
+            state = teams.get_team_session(self.sid)['state']
+            checkpoints.append((role['id'], state['inflight_checkpoint']))
+            if role['id'] == 'reviewer':
+                env = bridge.current_control_env()
+                self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_submit_result',
+                    dict(status='ok', summary='clean', verdict='PASS'))['ok'])
+            return 'done', 'worker-' + role['id']
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None), \
+             patch.object(team_orchestrator, '_execute_role_step', execute), \
+             patch.object(team_orchestrator, '_prepare_review_step_context', prepare):
+            team_orchestrator.start_team_turn(self.board, self.sid, prompt='implement then review', worker_executor=worker)
+            deadline = time.monotonic() + 8
+            while team_orchestrator.is_team_run_active(self.sid) and time.monotonic() < deadline:
+                time.sleep(0.02)
+        self.assertFalse(team_orchestrator.is_team_run_active(self.sid))
+        code_cp = next(cp for rid, cp in checkpoints if rid == 'coder')
+        self.assertEqual(code_cp['dynamic_resume_role_id'], 'coder')
+        self.assertEqual([d['role_id'] for d in code_cp['dynamic_remaining_delegations']], ['reviewer'])
+        self.assertEqual(code_cp['dynamic_remaining_delegations'][0]['routing_meta']['action_mode'], 'review')
+        self.assertTrue(code_cp['dynamic_remaining_delegations'][0]['routing_meta']['depends_on'])
+        review_cp = next(cp for rid, cp in checkpoints if rid == 'reviewer')
+        self.assertEqual(review_cp['dynamic_remaining_delegations'], [])
+        self.assertGreaterEqual(review_cp['stage_uncached_tokens'], 7)
+        self.assertIn('dynamic_convergence_state', review_cp)
+        self.assertTrue(review_calls[0]['expect_verdict'])
+        self.assertEqual(review_calls[0]['review_diff_context'], 'precise review diff')
+        handoffs = [e for e in teams.list_ledger_entries(self.sid) if e['entry_kind'] == 'handoff']
+        self.assertGreaterEqual(len(handoffs), 2)
+        self.assertTrue(teams.get_team_session(self.sid)['state'].get('recent_review_history'))
 
     def test_http_routes_local_board_and_scoped_credentials(self):
         thread = threading.Thread(target=self.board.serve_forever, daemon=True)
@@ -160,6 +262,121 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         delegated = bridge.project_control_intents(intents, self.cfg)['delegations']
         self.assertEqual([d[6]['slice'] for d in delegated], ['second'])
 
+    def test_structured_dag_routes_tiered_roles_and_preserves_node_metadata(self):
+        cfg = teams.tiered_dev_preset()
+        cfg.update(entry_role='lead', coordinator_role='lead', auto_chain=False,
+                   orchestration_control_enabled=True, final_gate={'enabled': False})
+        cfg['roles'].append(next(r for r in self.cfg['roles'] if r['id'] == 'lead'))
+        for role in cfg['roles']:
+            role.update(host='codex', harness='cli')
+        self.assertEqual(next(r for r in cfg['roles'] if r['id'] == '2-2')['permission_mode'], 'write')
+        teams.enable_team_session(self.sid, cfg)
+        lead_calls, executed, outcomes = [], {}, []
+        original_dag = bridge.execute_structured_dag
+
+        def execute_dag(run_id, specs, executor, **kwargs):
+            outcomes.append(specs)
+            return original_dag(run_id, specs, executor, **kwargs)
+
+        def worker(role, full_prompt, instruction):
+            env = bridge.current_control_env()
+            if role['id'] == 'lead':
+                lead_calls.append(True)
+                if len(lead_calls) == 1:
+                    tasks = [dict(id='code', target_role='2-1', task_kind='code', brief='code',
+                                  side_effect_class='local_isolated_write', level='2-1')]
+                    for tid, kind, target in [('review', 'review', '2-2'), ('research', 'research', '2-2'),
+                                              ('plan', 'plan', '2-2'), ('ops', 'ops', '2-1'),
+                                              ('light_review', 'review', '1-2')]:
+                        tasks.append(dict(id=tid, target_role=target, task_kind=kind, brief=tid,
+                                          side_effect_class='read_only_idempotent', depends_on=['code'],
+                                          level='1-2' if tid == 'review' else None))
+                    tasks = [{k: v for k, v in task.items() if v is not None} for task in tasks]
+                    result = bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_dispatch_tasks', {'tasks': tasks})
+                    self.assertTrue(result['ok'], result)
+                return 'done', self.sid
+            executed[instruction] = dict(role)
+            if role.get('action_mode') == 'review':
+                self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_submit_result',
+                                                     dict(status='ok', summary='clean', verdict='PASS'))['ok'])
+            return 'done', 'worker-' + instruction
+
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None), \
+             patch.object(bridge, 'execute_structured_dag', side_effect=execute_dag):
+            team_orchestrator.start_team_turn(self.board, self.sid, prompt='route DAG', worker_executor=worker)
+            deadline = time.monotonic() + 8
+            while team_orchestrator.is_team_run_active(self.sid) and time.monotonic() < deadline:
+                time.sleep(0.02)
+        self.assertFalse(team_orchestrator.is_team_run_active(self.sid))
+        self.assertEqual(set(executed), {'code', 'review', 'research', 'plan', 'ops', 'light_review'},
+                         teams.get_team_session(self.sid)['state'])
+        for tid in ('review', 'research', 'plan', 'light_review'):
+            self.assertEqual(executed[tid]['permission_mode'], 'read_only', tid)
+            self.assertEqual(executed[tid]['archive_mode'], 'read_only', tid)
+        self.assertEqual(executed['review']['worker_binding_role_id'], '2-2#review')
+        self.assertEqual(executed['review']['effective_level'], '1-2')
+        self.assertEqual(executed['light_review']['id'], '1-2')
+        self.assertEqual(executed['ops']['id'], '1-2')
+        specs = {spec['node_id']: spec for spec in outcomes[0]}
+        for tid, role in executed.items():
+            self.assertEqual(specs[role['_orch_node_id']]['role_id'], role['id'], tid)
+            self.assertEqual(role['_orch_session_mode'], 'auto')
+            self.assertEqual(role['side_effect_class'], specs[role['_orch_node_id']]['side_effect_class'])
+
+    def test_failed_dag_excludes_transitive_cancellations_from_live_checkpoint(self):
+        self.init_git()
+        cfg = dict(self.cfg, auto_chain=False, orchestration_control_enabled=True)
+        teams.enable_team_session(self.sid, cfg)
+        lead_calls, executed, saved, results = [], [], [], []
+        original_save = team_orchestrator._save_inflight_checkpoint
+        original_dag = bridge.execute_structured_dag
+
+        def save(root_sid, checkpoint, **kwargs):
+            saved.append(json.loads(json.dumps(checkpoint)))
+            return original_save(root_sid, checkpoint, **kwargs)
+
+        def execute_dag(*args, **kwargs):
+            outcome = original_dag(*args, **kwargs)
+            results.append(outcome)
+            return outcome
+
+        def worker(role, full_prompt, instruction):
+            env = bridge.current_control_env()
+            if role['id'] == 'lead':
+                lead_calls.append(True)
+                if len(lead_calls) == 1:
+                    result = bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_dispatch_tasks', {'tasks': [
+                        dict(self.task(id='bad', scope_paths=['bad.py']), brief='bad'), dict(self.task(id='child', scope_paths=['child.py'], depends_on=['bad']), brief='child'),
+                        dict(self.task(id='grandchild', scope_paths=['grandchild.py'], depends_on=['child']), brief='grandchild')]})
+                    self.assertTrue(result['ok'], result)
+                return '前置失败，已取消下游', self.sid
+            executed.append(instruction)
+            self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_submit_result',
+                                                 dict(status='failed', summary='upstream failure'))['ok'])
+            return 'failed', 'worker-bad'
+
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None), \
+             patch.object(team_orchestrator, '_save_inflight_checkpoint', side_effect=save), \
+             patch.object(bridge, 'execute_structured_dag', side_effect=execute_dag):
+            team_orchestrator.start_team_turn(self.board, self.sid, prompt='failure DAG', worker_executor=worker)
+            deadline = time.monotonic() + 8
+            while team_orchestrator.is_team_run_active(self.sid) and time.monotonic() < deadline:
+                time.sleep(0.02)
+        self.assertFalse(team_orchestrator.is_team_run_active(self.sid))
+        self.assertEqual(executed, ['bad'], dict(state=teams.get_team_session(self.sid)['state'], results=results, lead_calls=lead_calls))
+        self.assertEqual(len(results[0]['failed_node_ids']), 1)
+        active = next(i for i, cp in enumerate(saved) if cp.get('pending_instruction') == 'bad')
+        after = saved[active + 1:]
+        self.assertTrue(after)
+        self.assertTrue(any(cp.get('pending_coordinator_summary') for cp in after))
+        for cp in after:
+            self.assertNotIn(cp.get('pending_instruction'), ('child', 'grandchild'))
+            self.assertEqual(cp.get('dynamic_remaining_delegations', []), [])
+        with closing(self.store()) as store:
+            canceled = [node for node in store.list_nodes(results[0]['run_id'])
+                        if node.status == NodeStatus.CANCELED]
+            self.assertEqual(len(canceled), 2)
+
     def test_real_step_prefers_mcp_without_text_parsers(self):
         cfg = dict(self.cfg, orchestration_control_enabled=True)
 
@@ -222,6 +439,53 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         self.assertTrue(state['static_rules'])
         again, _ = teams.build_worker_prompt_with_delta(self.sid, self.cfg, role, 'task')
         self.assertEqual(legacy, again)
+
+    def test_runtime_old_hot_coordinator_backfills_and_persists_both_watermarks(self):
+        cfg = dict(self.cfg, orchestration_control_enabled=True)
+        role = dict(next(r for r in cfg['roles'] if r['id'] == 'lead'),
+                    host='codex', harness='cli')
+        worker_sid = 'existing-visual-worker'
+        self.board.sessions[worker_sid] = dict(session_id=worker_sid, provider='codex',
+            status='completed', cwd=str(self.workspace), updated_at=time.time())
+        teams.bind_worker_session(self.sid, role['id'], worker_sid, 'codex')
+        # Upgrade from an already-hot conversation with no version watermarks.
+        teams.update_team_state(self.sid, orchestration_lifecycle={role['id']: {
+            'last_injected_compaction_count': 0, 'last_injected_blackboard_version': 0}})
+        captured = []
+
+        def worker(_role, full_prompt, instruction):
+            captured.append(full_prompt)
+            return 'done', worker_sid
+
+        real_build = teams.build_worker_prompt_with_delta
+        states = []
+
+        def build(*args, **kwargs):
+            lifecycle = kwargs['lifecycle_state']
+            self.assertFalse(lifecycle['is_cold_session'])
+            self.assertEqual(lifecycle['rules_version'], teams.COMPACT_PROMPT_RULES_VERSION)
+            self.assertEqual(lifecycle['visual_rules_version'], teams.COMPACT_VISUAL_RULES_VERSION)
+            result = real_build(*args, **kwargs)
+            states.append(dict(lifecycle))
+            return result
+
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None), \
+             patch.object(teams, 'build_worker_prompt_with_delta', side_effect=build):
+            for _ in range(2):
+                team_orchestrator._execute_role_attempt(self.board, self.sid, cfg, role, 'task',
+                    worker_executor=worker, dynamic_controller=True, allow_delegation=True,
+                    harness_override='cli', session_mode='continue', stop_event=threading.Event())
+                saved = teams.get_team_session(self.sid)['state']['orchestration_lifecycle'][role['id']]
+                self.assertEqual(saved['last_injected_rules_version'], teams.COMPACT_PROMPT_RULES_VERSION)
+                self.assertEqual(saved['last_injected_visual_version'], teams.COMPACT_VISUAL_RULES_VERSION)
+        self.assertTrue(states[0]['rules_injected'])
+        self.assertTrue(states[0]['visual_guidance_injected'])
+        self.assertEqual(captured[0].count(prompts.compact_visual_guidance_text()), 1)
+        self.assertEqual(captured[0].count(teams._COMPACT_SCHEDULE_WATCH_RULE), 1)
+        self.assertEqual(states[1]['static_rules'], '')
+        self.assertFalse(states[1]['visual_guidance_injected'])
+        self.assertNotIn(prompts.compact_visual_guidance_text(), captured[1])
+        self.assertNotIn(teams._COMPACT_SCHEDULE_WATCH_RULE, captured[1])
 
     def git(self, *args):
         return subprocess.check_output(['git', *args], cwd=self.workspace,
@@ -675,6 +939,27 @@ class OrchestrationIntegrationTests(unittest.TestCase):
             next(n for n in ast.parse(Path(team_orchestrator.__file__).read_text()).body
                  if isinstance(n, ast.FunctionDef) and n.name == '_execute_role_attempt'))
         self.assertIn("host in ('codex', 'claude') and planned_harness == 'cli'", step)
+
+    def test_compact_latest_instruction_survives_without_ledger_and_is_not_duplicated(self):
+        role = next(r for r in self.cfg['roles'] if r['id'] == 'lead')
+        for ledger in (None, {'items': [], 'pending_messages': []},
+                       {'items': ['item'], 'pending_messages': []}):
+            for latest in ('纠偏指令', '当前步骤'):
+                with self.subTest(ledger=ledger, latest=latest), \
+                     patch.object(teams.goal_ledger, 'get_session_ledger', return_value=ledger), \
+                     patch.object(teams.goal_ledger, 'format_prompt_block', return_value=''):
+                    state = {'enabled': True, 'is_cold_session': False,
+                             'rules_version': teams.COMPACT_PROMPT_RULES_VERSION,
+                             'visual_rules_version': teams.COMPACT_VISUAL_RULES_VERSION,
+                             'last_injected_rules_version': teams.COMPACT_PROMPT_RULES_VERSION,
+                             'last_injected_visual_version': teams.COMPACT_VISUAL_RULES_VERSION}
+                    text, _ = teams.build_worker_prompt_with_delta(self.sid, self.cfg, role, '当前步骤',
+                        is_coordinator=True, lifecycle_state=state, latest_user_instruction=latest)
+                self.assertEqual(text.count(latest), 1)
+                self.assertIn('当前步骤', text)
+                self.assertEqual('【当轮最新用户指令（当轮子任务）】' in text, bool(ledger and ledger['items']))
+                self.assertEqual(state['static_rules'], '')
+                self.assertEqual(state['outer_rules_chars'], 0)
 
     def test_cancelled_parallel_wave_always_cleans_real_slices(self):
         self.init_git()

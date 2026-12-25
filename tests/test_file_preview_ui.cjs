@@ -625,6 +625,84 @@ test('a[data-file-uri] and CLI inline code paths trigger openFilePreview while n
   }
 });
 
+test('spaced local Worktree paths open inline previews and encode image thumbnails', () => {
+  const h = createPreviewHarness();
+  const opened = [];
+  const images = [];
+  h.scope.openFilePreview = ref => opened.push(ref);
+  h.scope.Tatai = {net: {image() {}}};
+  h.scope.attachManagedImage = (_img, _card, url) => images.push(url);
+  const root = '/Users/demo/Library/Application Support/Tower/worktrees/My Project/.ui-audit/';
+  const refs = [root + 'onboarding-ui-demo.html', root + 'screen shot.png', root + 'review notes.md', root + 'My Docs/', root + 'My Docs'];
+  const container = makeEl('div');
+  h.scope.renderMarkdown(container, refs.map(ref => '`' + ref + '`').join('、'));
+  const codes = container.querySelectorAll('code.file-code-ref');
+  assert.deepEqual(codes.map(code => code.textContent), refs);
+  for (const code of codes) code.dispatch('click');
+  assert.deepEqual(opened, refs);
+  assert.equal(h.scope.isDirectoryCodeRef(refs[3]), true);
+  assert.equal(h.scope.isDirectoryCodeRef(refs[4]), true);
+  for (const ref of refs) assert.equal(h.scope.isChatLocalLinkRef(ref), true);
+
+  const imageContainer = makeEl('div');
+  const innerHTML = Object.getOwnPropertyDescriptor(imageContainer, 'innerHTML');
+  Object.defineProperty(imageContainer, 'innerHTML', {
+    get: innerHTML.get,
+    set(markup) {
+      innerHTML.set.call(this, markup);
+      for (const code of this.querySelectorAll('code')) {
+        code.parentNode.insertBefore = function(node, before) {
+          node.parentNode = this;
+          this.children.splice(this.children.indexOf(before), 0, node);
+        };
+        code.parentNode.append = function(...nodes) {
+          for (const node of nodes) {
+            node.remove?.();
+            node.parentNode = this;
+            this.children.push(node);
+          }
+        };
+      }
+    },
+  });
+  // Give only this test browser-like node moving, without changing the existing harness.
+  const createElement = h.scope.document.createElement;
+  h.scope.document.createElement = tag => {
+    const el = createElement(tag);
+    el.append = function(...nodes) {
+      for (const node of nodes) {
+        node.remove?.();
+        node.parentNode = this;
+        this.children.push(node);
+      }
+    };
+    return el;
+  };
+  h.scope.renderMarkdown(imageContainer, '`' + refs[1] + '`');
+  assert.equal(imageContainer.querySelectorAll('.inline-code-image-thumb').length, 1);
+  assert.deepEqual(images, [`/api/sessions/${TASK_ID}/file-raw?path=${encodeURIComponent(refs[1])}`]);
+  imageContainer.querySelector('code').dispatch('click');
+  assert.equal(opened.at(-1), refs[1]);
+});
+
+test('only safe absolute local paths allow single spaces; commands and malformed paths stay plain', () => {
+  const h = createPreviewHarness();
+  const accepted = ['/tmp/My Docs/demo.html', '/private/tmp/My Docs/shot.png', '/var/folders/ab/My Docs/note.md', '~/My Docs/', '/Users/demo/My Docs/a.html:12'];
+  for (const ref of accepted) assert.equal(h.scope.previewableCodeRef(ref), ref);
+  const rejected = [
+    'cat foo.py', 'git status', 'npm run build', 'docs/My Docs/a.md',
+    '/Users/demo/app --flag', '/Users/demo/app -x.html', '/Users/demo/ordinary sentence',
+    '/Users/demo/My  Docs/a.html', '/Users/demo/ My Docs/a.html', '/Users/demo/My Docs /a.html',
+    '/Users/demo/My\nDocs/a.html', '/Users/demo/My\tDocs/a.html', '/Users/demo/a.html\n',
+    ...Array.from('()[]{}<>;=|&$*?`"\'').map(char => `/Users/demo/My${char}Docs/a.html`),
+  ];
+  for (const ref of rejected) assert.equal(h.scope.previewableCodeRef(ref), null, ref);
+  for (const ref of rejected.filter(ref => ref.startsWith('/Users/'))) assert.equal(h.scope.isChatLocalLinkRef(ref), false, ref);
+  const container = makeEl('div');
+  h.scope.renderMarkdown(container, rejected.filter(ref => !/[\n`]/.test(ref)).map(ref => '`' + ref + '`').join('、'));
+  assert.equal(container.querySelectorAll('code.file-code-ref').length, 0);
+});
+
 test('Markdown preview unwraps carousels & alerts, rewrites local img src, supports previewStack back, and mobile overlay close', async () => {
   const mdDir = '/Users/demo/.gemini/antigravity/brain/332da222';
   const mdPath = mdDir + '/m1-ui-verification.md';

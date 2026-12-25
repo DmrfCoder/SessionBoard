@@ -51,6 +51,25 @@ class MCPTests(unittest.TestCase):
         return validate_tool_call(name, arguments, is_team_session=True,
                                   is_coordinator=name != 'tower_submit_result', **extra)
 
+    def test_dispatch_extended_fields_and_strict_booleans(self):
+        fields = dict(effort='high', effort_reason='complex', level='3',
+                      fallback_cli=True, confirm_design=False, escalation_reason='decision')
+        self.assertTrue(self.validate('tower_dispatch_tasks', {'tasks': [task(**fields)]})[0])
+        for key, bad in [('fallback_cli', 1), ('confirm_design', 'false'), ('effort', 'xhigh')]:
+            with self.subTest(key=key):
+                self.assertFalse(self.validate('tower_dispatch_tasks',
+                    {'tasks': [task(**dict(fields, **{key: bad}))]})[0])
+
+    def test_probe_and_watch_fail_closed(self):
+        for kind in ('probe', 'async_watch'):
+            self.assertFalse(self.validate('tower_wait_or_confirm', dict(kind=kind, summary='wait'))[0])
+        probe = dict(kind='probe', summary='wait', probe_command='test -f ready',
+                     interval=5, timeout=10, cmd_timeout=5, expect='change', baseline='', label='ready')
+        self.assertTrue(self.validate('tower_wait_or_confirm', probe)[0])
+        for key, bad in [('interval', True), ('interval', 4), ('timeout', 9),
+                         ('cmd_timeout', 4), ('expect', 'unknown'), ('probe_command', ' ')]:
+            self.assertFalse(self.validate('tower_wait_or_confirm', dict(probe, **{key: bad}))[0])
+
     def test_visibility_and_deep_copy(self):
         self.assertEqual([], tools_for_context(is_team_session=False, is_coordinator=True))
         self.assertEqual(6, len(tools_for_context(is_team_session=True, is_coordinator=True)))

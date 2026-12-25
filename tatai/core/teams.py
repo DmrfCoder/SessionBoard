@@ -42,6 +42,56 @@ VALID_HOSTS = ('codex', 'claude', 'antigravity')
 VALID_HARNESS = ('auto', 'app', 'cli')
 VALID_PERMISSION_MODES = ('read_only', 'standard', 'write')
 VALID_TEAM_MODES = ('dynamic', 'pipeline')
+COMPACT_PROMPT_RULES_VERSION = '3'
+COMPACT_VISUAL_RULES_VERSION = '1'
+_COMPACT_SCHEDULE_WATCH_RULE = (
+    '定时/巡检用 tower-schedule 回传 job_id，禁自建 launchd/crontab；超过 3 分钟长作业先用 '
+    'tower-schedule watch 注册，再通过结构化等待工具提交 watch_id 让出回合。'
+)
+OUTER_COMPACT_RULES_CHAR_BUDGET = 750
+_COMPACT_DESIGN_CONFIRM_RULE = (
+    '方案边界：纯提问/探讨先答禁擅改部署；明确指令直推验收；扩范围、高危或多方案取舍用结构化确认工具暂停。'
+)
+_COMPACT_COORD_GOVERNANCE_RULE = (
+    '梯队红线：第一性原理治本禁补丁掩盖；常规单测/小改/运维交低阶角色；部署、浏览器与真机验收须凭专职原始回执与截图收口。'
+)
+_COMPACT_REVIEW_FOCUS_RULE = (
+    '审查收敛：仅锚定差异包与工单边界，禁读无关大文件或外部技能文档；复审只验上轮阻塞项是否闭合严禁发散；PASS 极简确认，REVISE 只列实锤阻塞项。'
+)
+_COMPACT_WORKER_VERIFY_LOG_RULE = (
+    '验证与日志：按工单验证档位最小跑测（禁小改跑全量）；测试用摘要参数，长日志与真机 logcat 先写临时文件再抽关键片段。'
+)
+_COMPACT_OPERATOR_FALLBACK_RULE = (
+    '浏览器兜底：优先内置浏览器，异常时自动降级独立临时目录无头浏览器完成校验与截图落盘，不得直接放弃。'
+)
+_COMPACT_NON_INTERACTIVE_WORKFLOW_RULE = (
+    '直通边界：由编排驱动，外部工作流一律直通，禁问卷、弹窗与 sleep 空等。'
+)
+
+
+def compact_static_rules_for_role(role_spec, *, rules_injected, is_coordinator=False,
+                                  is_review_step=False, action='', design_confirm_mode=False,
+                                  interactive_binding=False):
+    """Outer model judgement rules only; task evidence and editable roles stay separate."""
+    if not rules_injected:
+        return []
+    rules = []
+    if is_coordinator:
+        if not design_confirm_mode:
+            rules.append(_COMPACT_DESIGN_CONFIRM_RULE)
+        rules.append(_COMPACT_COORD_GOVERNANCE_RULE)
+    if is_review_step:
+        rules.append(_COMPACT_REVIEW_FOCUS_RULE)
+    role_id = base_role_id(role_spec.get('id') or '')
+    if not is_coordinator and not is_review_step and (action in ('code', 'ops') or role_id == 'qa'):
+        rules.append(_COMPACT_WORKER_VERIFY_LOG_RULE)
+    if role_id == 'operator':
+        rules.append(_COMPACT_OPERATOR_FALLBACK_RULE)
+    if not interactive_binding:
+        rules.append(_COMPACT_NON_INTERACTIVE_WORKFLOW_RULE)
+    return rules
+
+
 VALID_ARCHIVE_MODES = ('auto', 'coordinator_write', 'read_only', 'skip_context', 'slot_write')
 VALID_SESSION_POLICIES = ('auto', 'reuse', 'fresh')
 VALID_ROLE_LEVELS = ('', '1-2', '2-1', '2-2', '3-1')
@@ -7514,9 +7564,7 @@ _ARCHITECT_ROOT_CAUSE_RULE = (
 )
 _ARCHITECT_EXCEPTION_BOUNDARY = '仅紧急止血或外部依赖受限被迫绕行可作例外，须明示取舍与遗留边界。'
 _COORDINATOR_USER_REPLY_RULE = (
-    '对外回复纪律：面向用户用精简大白话先给结论再讲核心逻辑，能短勿长。'
-    '内部回执的文件路径、行号、函数/字段名、提交哈希、临时文件与 file:// 链接仅作核验，'
-    '默认不进用户回复（覆盖宿主加链接规则）；用户明确索要或交付物路径除外。'
+    '对外回复纪律：精简大白话先给结论与逻辑；内部坐标/链接仅供核验，用户索要/交付路径除外。'
 )
 _ARCHITECT_PROPOSAL_STEPS = (
     '事实直答，单点直修，禁套话。系统/机制/流程或通用闭环方案用精简大白话每点一两句点透（默认不贴代码路径/符号）：'
@@ -7674,7 +7722,12 @@ def build_worker_prompt_with_delta(
                 bb_text = bb_ctx.get('text') or ''
             if bb_version is None:
                 bb_version = int(bb_ctx.get('version') or 0)
+        rules_ver = str(lifecycle_state.get('rules_version') or '1')
+        last_rules_ver = (str(lifecycle_state['last_injected_rules_version'])
+                          if lifecycle_state.get('last_injected_rules_version') is not None else rules_ver)
         context = build_lifecycle_context(
+            rules_version=rules_ver,
+            last_injected_rules_version=last_rules_ver,
             is_cold_session=bool(lifecycle_state.get('is_cold_session')),
             session_rotated=bool(lifecycle_state.get('session_rotated')),
             compaction_count=int(lifecycle_state.get('compaction_count') or 0),
@@ -7691,11 +7744,48 @@ def build_worker_prompt_with_delta(
             last_injected_blackboard_version=int(lifecycle_state.get('last_injected_blackboard_version') or 0),
         )
         lifecycle_state.update(context)
+        user_facing = bool(is_coordinator or user_input or team_config.get('mode') == 'pipeline')
+        visual_ver = lifecycle_state.get('visual_rules_version')
+        inject_visual = user_facing and (context['rules_injected'] or
+            bool(visual_ver) and str(visual_ver) != str(lifecycle_state.get('last_injected_visual_version') or ''))
+        lifecycle_state['visual_guidance_injected'] = bool(inject_visual)
+        if inject_visual:
+            lifecycle_state['last_injected_visual_version'] = str(visual_ver or COMPACT_VISUAL_RULES_VERSION)
+        elif context['rules_injected']:
+            # A background cold start must not mark a user-facing capability as delivered.
+            lifecycle_state['last_injected_visual_version'] = ''
         compact_archive_mode = resolve_role_archive_mode(team_config, role_spec,
             is_coordinator=is_coordinator, is_root_worker=is_root_worker)
         compact_harness = archive_policy_harness(role_spec.get('host'),
             str(harness or role_spec.get('harness') or 'auto').strip().lower() or 'auto',
             archive_mode=compact_archive_mode)
+        is_review_step = (
+            action == 'review'
+            or (not action and bool(role_spec.get('review_gate')))
+            or (role_spec.get('permission_mode') == 'read_only'
+                and (role_spec.get('review_gate') or role_spec.get('id') in {'reviewer', 'code-reviewer'}))
+        )
+        interactive_binding = (
+            compact_archive_mode == 'coordinator_write'
+            and supports_interactive_archive_binding(role_spec.get('host'), compact_harness)
+        )
+        outer_rules = compact_static_rules_for_role(
+            role_spec, rules_injected=context['rules_injected'], is_coordinator=is_coordinator,
+            is_review_step=is_review_step, action=action, design_confirm_mode=design_confirm_mode,
+            interactive_binding=interactive_binding)
+        if inject_visual:
+            outer_rules.append(prompts.compact_visual_guidance_text(role_spec.get('host'), role_spec.get('model')))
+        if is_coordinator and context['rules_injected']:
+            outer_rules.append(_COMPACT_SCHEDULE_WATCH_RULE)
+        lifecycle_state['outer_rules_chars'] = sum(len(rule) for rule in outer_rules)
+        review_followup = ''
+        if (is_review_step and isinstance(review_round, int)
+                and not isinstance(review_round, bool) and review_round >= 2):
+            review_followup = f'第 {review_round} 轮复审：单调收敛，只核查上轮阻塞项闭合，禁止扩展审查范围。'
+            if prior_review_findings:
+                review_followup += '\n上轮审查发现：\n' + str(prior_review_findings)[:600]
+        ledger = goal_ledger.get_session_ledger(root_session_id, data_dir=data_dir) if is_coordinator else None
+        has_ledger = bool(ledger and (ledger['items'] or ledger['pending_messages']))
         mandates = role_mandates if isinstance(role_mandates, dict) else {}
         mandate_lines = [f"- @{r['mention']}：{mandates[r['id']]}" for r in roles
                          if isinstance(mandates.get(r['id']), str) and mandates[r['id']].strip()]
@@ -7708,20 +7798,26 @@ def build_worker_prompt_with_delta(
         compact = [f'<tower-archive-policy>{json.dumps(metadata, ensure_ascii=False)}</tower-archive-policy>',
                    f"当前角色：{role_spec['name']}；阶段：{phase_label}",
                    context['static_rules'], context['incremental_context'],
+                   *outer_rules, review_followup,
                    role_spec.get('prompt') if context['rules_injected'] else '',
                    ('本轮明确分工：\n' + '\n'.join(mandate_lines)) if mandate_lines else '',
                    ('可派角色：' + ', '.join('@' + r['mention'] + ':' + r['name'] + ' ' +
                         str(r.get('prompt') or '')[:60] for r in other_roles))
                         if is_coordinator and context['rules_injected'] else '',
-                   goal_ledger.format_prompt_block(goal_ledger.get_session_ledger(root_session_id, data_dir=data_dir))
-                        if is_coordinator else '',
+                   goal_ledger.format_prompt_block(ledger) if is_coordinator else '',
                    parallel_scope_note or '', review_diff_context or '',
-                   manual_stop_notice or '', latest_user_instruction or '',
+                   manual_stop_notice or '',
                    '本轮只读：主控及所有受委派角色禁止写入。' if turn_read_only else '',
                    '本步只读规划：方案确认前禁止写入，需确认时提交结构化确认。' if design_confirm_mode else '',
                    '当前角色只读，禁止修改、新增或删除文件。' if role_spec.get('permission_mode') == 'read_only' else '']
         header = TEAM_CONTEXT_OPEN + '\n\n'.join(str(p) for p in compact if p) + TEAM_CONTEXT_CLOSE
-        return header + instruction_text.strip(), (unseen[-1]['seq'] if unseen else cursor_seq)
+        instruction = instruction_text.strip()
+        latest_instruction = (latest_user_instruction or '').strip()
+        if latest_instruction and latest_instruction != instruction:
+            instruction = f'{latest_instruction}\n\n当前编排步骤：\n{instruction}'
+        if has_ledger:
+            instruction = '【当轮最新用户指令（当轮子任务）】\n' + instruction
+        return header + instruction, (unseen[-1]['seq'] if unseen else cursor_seq)
 
     effective_harness = str(harness or role_spec.get('harness') or 'auto').strip().lower() or 'auto'
     archive_mode = resolve_role_archive_mode(
@@ -7805,36 +7901,34 @@ def build_worker_prompt_with_delta(
         parts.append(f"职级纪律（{role_level}）：{_LEVEL_DISCIPLINES[role_level]}")
     if action in _ACTION_DISCIPLINES:
         parts.append(f"本单执行纪律：{_ACTION_DISCIPLINES[action]}")
-    parts.append(
-        '定时提醒/巡检用 tower-schedule，回传 job_id。禁自建 launchd/crontab 或在业务仓写调度脚本。'
-        if is_tiered_coord else
-        '定时提醒或巡检一律用 tower-schedule 并回传 job_id，禁手搓 launchd/crontab 或在业务仓写调度脚本。'
-    )
-    watch_instruction = (
-        '回合内最多等 3 分钟。长作业保存外部任务 ID，用 tower-schedule watch 守望原会话，禁宿主定时器。'
-        '可无人值守。'
-        if is_tiered_coord else
-        '预计 3 分钟内完成的工作可以在当前回合等待。预计超过 3 分钟或耗时不可控的外部作业'
-        '（数仓查询、CI、云真机、长构建）禁止在回合内挂起等待或使用宿主自带定时器。'
-        '先保存外部任务 ID，用 tower-schedule watch 为原会话注册异步守望。'
-        '任务推进中或无人值守时可直接注册。'
-    )
-    parts.append(watch_instruction + '单阶段默认 4 小时、整链默认 8 小时（长任务最高 24 小时）、默认最多唤醒 8 次，达上限自动停靠待人工一键续期。')
+    if is_tiered_coord:
+        parts.append(
+            '定时 tower-schedule 回传 job_id，禁自建 launchd/crontab/仓内调度；'
+            '≤3分钟等；长作业存ID，tower-schedule watch 守望原会话（无人值守，禁宿主定时器，'
+            '阶段4/链8h，限24h/8次唤醒，超限续期）。'
+        )
+    else:
+        parts.append('定时提醒或巡检一律用 tower-schedule 并回传 job_id，禁手搓 launchd/crontab 或在业务仓写调度脚本。')
+        parts.append(
+            '预计 3 分钟内完成的工作可以在当前回合等待。预计超过 3 分钟或耗时不可控的外部作业'
+            '（数仓查询、CI、云真机、长构建）禁止在回合内挂起等待或使用宿主自带定时器。'
+            '先保存外部任务 ID，用 tower-schedule watch 为原会话注册异步守望。'
+            '任务推进中或无人值守时可直接注册。'
+            '单阶段默认 4 小时、整链默认 8 小时（长任务最高 24 小时）、默认最多唤醒 8 次，达上限自动停靠待人工一键续期。'
+        )
     if is_coordinator and team_config.get('mode') == 'dynamic':
         parts.append(
-            ('守望注册成功后末尾附 ' if is_tiered_coord else '确认守望注册成功后，在回复末尾输出 ')
-            + '`<tower-async-handoff watch_id="sched_..." summary="外部任务与ID摘要" />`，立即让出本回合。'
+            '附 `<tower-async-handoff watch_id="sched_..." summary="任务ID" />` 让出回合。'
+            if is_tiered_coord else
+            '确认守望注册成功后，在回复末尾输出 '
+            '`<tower-async-handoff watch_id="sched_..." summary="外部任务与ID摘要" />`，立即让出本回合。'
         )
     parts.append(
-        '机制用图，线性要点用列表/表格，禁卡片配字符箭头。静态图用原生 SVG（二维布局、图例、真箭头、整数 viewBox、浅底、text/tspan，禁 foreignObject）。'
-        '动效用 html-visual 内嵌 SVG。仅按用户要求用 Mermaid。单文件自包含，禁 CDN、远程字体、外链图和 100vh。'
+        prompts.compact_visual_guidance_text(role_spec.get('host'), role_spec.get('model'))
         if is_tiered_coord else _worker_visual_guidance(role_spec)
     )
     if is_coordinator:
-        parts.append(
-            '对外先用大白话给结论和要点。内部回执坐标仅作核验，除非用户索要或需提供交付路径。'
-            if is_tiered_coord else _COORDINATOR_USER_REPLY_RULE
-        )
+        parts.append(_COORDINATOR_USER_REPLY_RULE)
     else:
         parts.append(
             "回执纪律（铁证即止 + 精简回传）：回执面向主控决策而非长篇报告；"

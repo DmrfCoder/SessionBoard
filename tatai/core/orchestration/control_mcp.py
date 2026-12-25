@@ -28,6 +28,9 @@ TASK_SCHEMA = _object({
     'scope_paths': _array(), 'verify_mode': _string(), 'risk_level': _string(),
     'idempotency_key': _string(), 'target_role': _string(),
     'session_mode': _string('auto|fresh|continue'),
+    'effort': _string('low|medium|high'), 'effort_reason': _string(),
+    'level': _string(), 'fallback_cli': {'type': 'boolean'},
+    'confirm_design': {'type': 'boolean'}, 'escalation_reason': _string(),
 }, 'task_kind side_effect_class brief')
 
 
@@ -47,7 +50,12 @@ ORCHESTRATION_TOOLS = [
     }, 'status summary')),
     _tool('tower_wait_or_confirm', 'Register a watch, probe or design confirmation without waiting.',
           _object({'kind': _string('async_watch|probe|design_confirm'), 'summary': _string(),
-                   'watch_id': _string(), 'probe_command': _string(), 'options': _array()},
+                   'watch_id': _string(), 'probe_command': _string(), 'options': _array(),
+                   'interval': {'type': 'integer', 'minimum': 5},
+                   'timeout': {'type': 'integer', 'minimum': 10},
+                   'cmd_timeout': {'type': 'integer', 'minimum': 5},
+                   'expect': _string('exit0|nonempty|change'),
+                   'baseline': {'type': 'string'}, 'label': _string()},
                   'kind summary')),
     _tool('tower_cancel_or_replan', 'Cancel or replan selected nodes.',
           _object({'node_ids': _array(minimum=1), 'reason': _string()}, 'node_ids reason')),
@@ -86,7 +94,7 @@ def tools_for_context(*, is_team_session, is_coordinator):
 def _validate(schema, value, path, errors):
     kind = schema['type']
     valid = {'object': isinstance(value, dict), 'array': isinstance(value, list),
-             'string': isinstance(value, str),
+             'string': isinstance(value, str), 'boolean': isinstance(value, bool),
              'integer': isinstance(value, int) and not isinstance(value, bool)}[kind]
     if not valid:
         errors.append({'path': path, 'message': 'Expected ' + kind})
@@ -154,6 +162,10 @@ def validate_tool_call(name, arguments, *, is_team_session, is_coordinator):
     _validate(allowed[name]['inputSchema'], arguments, 'arguments', errors)
     if not errors and name == 'tower_dispatch_tasks':
         errors.extend(_dispatch_errors(arguments['tasks']))
+    elif not errors and name == 'tower_wait_or_confirm':
+        required = {'probe': 'probe_command', 'async_watch': 'watch_id'}.get(arguments['kind'])
+        if required and not str(arguments.get(required) or '').strip():
+            errors.append({'path': 'arguments.' + required, 'message': 'Required for this wait kind'})
     elif not errors and name == 'tower_read_context':
         kind = arguments['kind']
         if kind == 'handoff' and not arguments.get('handoff_id'):

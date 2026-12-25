@@ -7558,6 +7558,10 @@ def _execute_role_attempt(
         lifecycle_map = dict(state.get('orchestration_lifecycle') or {})
         previous_lifecycle = lifecycle_map.get(binding_role_id) or {}
         lifecycle = dict(enabled=True, mcp_control_active=True,
+            rules_version=teams.COMPACT_PROMPT_RULES_VERSION,
+            last_injected_rules_version=str(previous_lifecycle.get('last_injected_rules_version') or '1'),
+            visual_rules_version=teams.COMPACT_VISUAL_RULES_VERSION,
+            last_injected_visual_version=str(previous_lifecycle.get('last_injected_visual_version') or ''),
             is_cold_session=not is_reused_worker, session_rotated=session_rotated,
             compaction_count=int(pre_wtask.get('compaction_count') or 0),
             last_injected_compaction_count=int(previous_lifecycle.get('last_injected_compaction_count') or 0),
@@ -7595,6 +7599,8 @@ def _execute_role_attempt(
         with (state_lock or threading.RLock()):
             lifecycle_map = dict(((teams.get_team_session(root_sid) or {}).get('state') or {}).get('orchestration_lifecycle') or {})
             lifecycle_map[binding_role_id] = dict(
+                last_injected_rules_version=lifecycle['last_injected_rules_version'],
+                last_injected_visual_version=str(lifecycle.get('last_injected_visual_version') or ''),
                 last_injected_compaction_count=lifecycle['last_injected_compaction_count'],
                 last_injected_blackboard_version=int(lifecycle.get('last_injected_blackboard_version') or 0),
                 goal=user_goal, spec=turn_spec)
@@ -8139,6 +8145,7 @@ def _execute_role_attempt(
         dag_nodes = list(structured.get('dag_nodes') or ())
         has_dag_dependencies = bool(structured.get('has_dependencies'))
         async_handoff = structured['async_handoff']
+        raw_reply = teams.strip_runbook_notes(raw_reply, strip_open_tail=False)
         control_reply = delegation_reply = raw_reply
         disabled_probe = False
     else:
@@ -8219,7 +8226,10 @@ def _execute_role_attempt(
             (target, brief, False, *options)
             for target, brief, _, *options in delegations
         ]
-    probe_directive, probe_error = None, ''
+    probe_directive = (structured.get('probe_directive') if control_intents and allow_probe
+                       and dynamic_controller and is_coordinator and not delegations
+                       and not preserve_active_roles else None)
+    probe_error = ''
     if disabled_probe and not delegations and not (
         teams.clean_display_reply(control_reply) or (step_status == 'waiting' and step_progress)
     ):
@@ -13602,12 +13612,15 @@ def _run_dynamic_flow(
             resumed_first_override = None
             res_changed_files = res['changed_files']
 
+        routing_items = [*delegations, *[
+            entry['delegation'] for entry in res.get('dag_nodes', ())
+        ]] if isinstance(res, dict) and res.get('has_dependencies') else delegations
         batch_review_role_ids = {
-            item[0]['id'] for item in delegations
+            item[0]['id'] for item in routing_items
             if (item[7] or {}).get('action_mode') == 'review'
         }
         batch_write_role_ids = {
-            item[0]['id'] for item in delegations
+            item[0]['id'] for item in routing_items
             if (item[7] or {}).get('action_mode') in {'code', 'ops'}
             or (
                 not (item[7] or {}).get('action_mode')
@@ -13615,8 +13628,8 @@ def _run_dynamic_flow(
             )
         }
 
-        def _route_item(idx):
-            item = delegations[idx]
+        def _route_item(idx, item=None):
+            item = delegations[idx] if item is None else item
             item_parallel = item[6] or {}
             scope_paths = item_parallel.get('scope') or item_parallel.get('scope_paths')
             slice_label = item_parallel.get('slice') or item_parallel.get('slice_label')
@@ -13775,7 +13788,10 @@ def _run_dynamic_flow(
                 for entry in dag_nodes_from_res:
                     nid = entry['node_id']
                     d_item = entry['delegation']
-                    d_target = d_item[0]
+                    d_target = _route_item(None, d_item)
+                    d_target.update({key: d_item[0][key] for key in
+                        ('_orch_node_id', 'side_effect_class', '_orch_session_mode') if key in d_item[0]})
+                    d_item = (d_target, *d_item[1:])
                     d_pmeta = d_item[6] if len(d_item) > 6 and isinstance(d_item[6], dict) else {}
                     dag_item_map[nid] = (entry.get('task_id') or nid, d_item)
                     nodes_spec.append({
@@ -13815,12 +13831,52 @@ def _run_dynamic_flow(
                         'session_mode': smode,
                     })
 
+            # Topological checkpoint order also supports the sequential legacy recovery path.
+            ordered_specs, pending_specs = [], list(nodes_spec)
+            while pending_specs:
+                ready_specs = [s for s in pending_specs if all(
+                    d in {n['node_id'] for n in ordered_specs} for d in s['deps'])]
+                if not ready_specs:
+                    raise ValueError('Invalid task dependency graph')
+                ordered_specs.extend(ready_specs)
+                pending_specs = [s for s in pending_specs if s not in ready_specs]
             dag_sub_results = {}
-            dag_res_lock = threading.Lock()
+            dag_canceled = set()
+            dag_running = set()
+            wave_start_passed = passed_acceptance_count()
+            wave_budget_charged = False
             base_hop = total_hops
             total_hops += 1
             with state_lock:
                 teams.update_team_state(root_sid, hop_count=total_hops)
+
+            def _checkpoint_dag():
+                unfinished = [s['node_id'] for s in ordered_specs
+                    if s['node_id'] not in dag_sub_results and s['node_id'] not in dag_canceled]
+                if not unfinished:
+                    _save_inflight_checkpoint(root_sid, {
+                        'dynamic_remaining_delegations': [], **checkpoint_progress(),
+                        'dynamic_resume_role_id': current_role['id'], 'pending_coordinator_summary': True,
+                        'dynamic_feedback_blocks': list(feedback_blocks), 'user_goal': user_goal,
+                    }, state_lock=state_lock, preserve_attaches=True)
+                    return
+                active = next((nid for nid in unfinished if nid in dag_running), unfinished[0])
+                item = dag_item_map[active][1]
+                remaining = [_serialize_delegation_item(dag_item_map[nid][1],
+                    handoff_logged=nid in dag_running) for nid in unfinished if nid != active]
+                _save_inflight_checkpoint(root_sid, {
+                    'dynamic_resume_role_id': item[0]['id'],
+                    'dynamic_coordinator_role_id': current_role['id'],
+                    'dynamic_remaining_delegations': remaining,
+                    'dynamic_feedback_blocks': list(feedback_blocks), **checkpoint_progress(),
+                    'dynamic_handoff_logged': active in dag_running,
+                    'pending_instruction': item[1], 'allow_cli_fallback': bool(item[2]),
+                    'effort_override': item[3], 'force_fresh': bool(item[4]),
+                    'verify_mode': item[5], 'slice': (item[6] or {}).get('slice'),
+                    'scope': list((item[6] or {}).get('scope') or ()), 'routing_meta': item[7],
+                    'user_goal': user_goal, 'role_mandates': role_mandates or {},
+                    'side_effect_class': item[0].get('side_effect_class'),
+                }, state_lock=state_lock, preserve_attaches=True)
 
             def _run_dag_node(node, *, cwd=None):
                 tid, d_item = dag_item_map[node.node_id]
@@ -13831,6 +13887,24 @@ def _run_dynamic_flow(
                 if cwd and cwd != gate_cwd:
                     step_role['_orch_cwd'] = cwd
                 d_smode = d_rmeta.get('session_mode') or d_pmeta.get('session_mode')
+                with state_lock:
+                    step_role, step_options = _prepare_dynamic_step_role(board, step_role, d_effort, worker_executor)
+                    rev_ctx = _prepare_review_step_context(
+                        board, root_sid, cwd or gate_cwd, turn_start_seq, step_role, step_options,
+                        brief=d_brief, effort_override=d_effort, force_fresh=d_fresh,
+                        slice_label=d_pmeta.get('slice') or tid, scope_paths=list(d_pmeta.get('scope') or ()),
+                        review_history=review_history, worker_executor=worker_executor,
+                        turn_start_head=turn_start_head, team_cfg=team_cfg,
+                    )
+                    step_role = rev_ctx['step_role']
+                    teams.append_ledger_entry(root_sid, 'handoff', d_brief[:280], role_id=current_role['id'],
+                        meta=_build_handoff_meta(current_role, step_role, step_role,
+                            changed_files=res_changed_files, effort_override=d_effort, force_fresh=d_fresh, verify_mode=d_verify,
+                            slice_label=d_pmeta.get('slice') or tid, scope_paths=d_pmeta.get('scope') or []))
+                    board.bump_event_seq()
+                    dag_running.add(node.node_id)
+                    _checkpoint_dag()
+                stage_t0 = time.monotonic()
                 t0 = time.time()
                 sub_res = _execute_role_step(
                     board,
@@ -13839,7 +13913,14 @@ def _run_dynamic_flow(
                     step_role,
                     d_brief,
                     allow_delegation=False,
-                    expect_verdict=bool(step_role.get('review_gate')),
+                    expect_verdict=bool(step_role.get('review_gate') or
+                        teams.normalize_action_mode(step_role.get('action_mode')) == 'review'),
+                    codex_options=rev_ctx['codex_options'],
+                    review_diff_context=rev_ctx['diff_context'], review_warm_reuse=rev_ctx['warm_reuse'],
+                    review_round=rev_ctx['review_round'], prior_review_findings=rev_ctx['prior_review_findings'],
+                    review_diff_truncated=rev_ctx.get('review_diff_truncated', False),
+                    review_diff_mode=rev_ctx.get('review_diff_mode'),
+                    review_snapshot_incremental=rev_ctx.get('review_snapshot_incremental', False),
                     step_index=base_hop + 1,
                     total_steps=None,
                     user_goal=user_goal,
@@ -13860,10 +13941,28 @@ def _run_dynamic_flow(
                     scope_paths=list(d_pmeta.get('scope') or ()),
                 )
                 t1 = time.time()
-                with dag_res_lock:
-                    dag_sub_results[node.node_id] = (step_role, d_brief, d_pmeta, tid, sub_res)
                 sub_meta = sub_res.get('reply_meta') or {}
                 st = sub_meta.get('step_status') or ('failed' if sub_meta.get('worker_error') else 'ok')
+                with state_lock:
+                    _commit_role_reply(board, root_sid, step_role, sub_res)
+                    _accumulate_stage_usage([sub_res], stage_t0)
+                    _record_review_history_entry(review_history, rev_ctx['rkey'], sub_res, step_role,
+                        warm_reuse=rev_ctx['warm_reuse'], scope_paths=d_pmeta.get('scope') or [],
+                        reviewed_files=rev_ctx.get('reviewed_files'), cwd=cwd or gate_cwd)
+                    if rev_ctx['rkey'] is not None:
+                        _persist_recent_review_history(root_sid, review_history)
+                    observe_completed_wave([(step_role, d_brief, d_pmeta, sub_res, rev_ctx)])
+                    dag_sub_results[node.node_id] = (step_role, d_brief, d_pmeta, tid, sub_res)
+                    dag_running.discard(node.node_id)
+                    if st in ('failed', 'blocked'):
+                        failed_deps = {node.node_id}
+                        for spec in ordered_specs:
+                            if failed_deps.intersection(spec['deps']):
+                                failed_deps.add(spec['node_id'])
+                                dag_canceled.add(spec['node_id'])
+                    feedback_blocks.append(_format_delegation_feedback(
+                        step_role, sub_res, slice_label=d_pmeta.get('slice') or tid))
+                    _checkpoint_dag()
                 telem = runtime_bridge._extract_node_telemetry(sub_res, step_role, t0, t1)
                 tm = sub_meta.get('turn_metrics') if isinstance(sub_meta.get('turn_metrics'), dict) else {}
                 usage = (
@@ -13898,17 +13997,16 @@ def _run_dynamic_flow(
                 nid = spec['node_id']
                 if nid in dag_sub_results:
                     step_role, d_brief, d_pmeta, tid, sub_res = dag_sub_results[nid]
-                    _commit_role_reply(board, root_sid, step_role, sub_res)
                     track_step_writer(step_role, sub_res)
                     last_executed_role = step_role
                     role_total_calls[step_role['id']] = role_total_calls.get(step_role['id'], 0) + 1
-                    feedback_blocks.append(_format_delegation_feedback(
-                        step_role, sub_res, slice_label=d_pmeta.get('slice') or tid,
-                    ))
-            if dag_outcome.get('canceled_node_ids'):
-                canceled_labels = [dag_item_map[nid][0] for nid in dag_outcome['canceled_node_ids'] if nid in dag_item_map]
+            dag_canceled.update(dag_outcome.get('canceled_node_ids') or ())
+            if dag_canceled:
+                canceled_labels = [dag_item_map[s['node_id']][0] for s in ordered_specs if s['node_id'] in dag_canceled]
                 if canceled_labels:
                     feedback_blocks.append(f"【DAG 下游已取消】因前置依赖失败，已跳过下游节点：{'、'.join(canceled_labels)}。")
+            with state_lock:
+                _checkpoint_dag()
             pos = len(delegations)
 
         while pos < len(delegations):

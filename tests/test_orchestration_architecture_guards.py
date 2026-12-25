@@ -4,9 +4,11 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import eval_team_health
+from tatai.core import prompts, teams
 from tatai.core.orchestration import policy, control_mcp
 from tatai.core.orchestration.contracts import (
     DeliveryState, NodeStatus, RecoveryAction, RunRecord, RunStatus, SideEffectClass, TaskNode)
@@ -93,6 +95,44 @@ class ArchitectureGuards(unittest.TestCase):
             self.assertLessEqual(len(static), 1200)
         self.assertEqual(policy.build_lifecycle_context(
             compaction_count=2, last_injected_compaction_count=2)['static_rules'], '')
+
+    def test_outer_compact_prompt_budget_and_hot_zero_overhead(self):
+        config = teams.tiered_dev_preset()
+        cases = [('3-1', dict(is_coordinator=True)), ('2-2', dict(is_coordinator=True)),
+                 ('2-2', dict(action_mode='review')), ('2-1', dict(action_mode='code')),
+                 ('1-2', dict(action_mode='ops')), ('operator', {}), ('qa', {})]
+        for role_id, options in cases:
+            with self.subTest(role=role_id, options=options):
+                role = next(r for r in config['roles'] if r['id'] == role_id)
+                state = dict(enabled=True, blackboard_text='', blackboard_version=0,
+                             is_cold_session=True, rules_version=teams.COMPACT_PROMPT_RULES_VERSION,
+                             visual_rules_version=teams.COMPACT_VISUAL_RULES_VERSION)
+                with patch.object(teams, 'list_ledger_entries', return_value=[]), \
+                        patch.object(teams, 'supports_interactive_archive_binding', return_value=False):
+                    prompt, _ = teams.build_worker_prompt_with_delta(
+                        'outer-guard', config, role, 'task', lifecycle_state=state, **options)
+                    self.assertGreater(len(state['static_rules']) + state['outer_rules_chars'], 0)
+                    self.assertLessEqual(len(state['static_rules']) + state['outer_rules_chars'],
+                                         teams.OUTER_COMPACT_RULES_CHAR_BUDGET)
+                    self.assertEqual(teams.OUTER_COMPACT_RULES_CHAR_BUDGET, 750)
+                    self.assertNotIn('<tower-', state['static_rules'])
+                    # Transport envelopes and role/task payloads are not static rules.
+                    rules = teams.compact_static_rules_for_role(
+                        role, rules_injected=True, is_coordinator=options.get('is_coordinator', False),
+                        is_review_step=options.get('action_mode') == 'review',
+                        action=options.get('action_mode', ''))
+                    if state['visual_guidance_injected']:
+                        rules.append(prompts.compact_visual_guidance_text())
+                    if options.get('is_coordinator'):
+                        rules.append(teams._COMPACT_SCHEDULE_WATCH_RULE)
+                    self.assertEqual(state['outer_rules_chars'], sum(map(len, rules)))
+                    self.assertNotIn('<tower-', ''.join(rules))
+                    self.assertTrue(all(rule in prompt for rule in rules))
+                    state['is_cold_session'] = False
+                    teams.build_worker_prompt_with_delta(
+                        'outer-guard', config, role, 'task', lifecycle_state=state, **options)
+                    self.assertEqual(state['static_rules'], '')
+                    self.assertEqual(state['outer_rules_chars'], 0)
 
     def test_health_gate_each_dimension_blocks(self):
         base = {'end_to_end_with_rework_ms': 100, 'gemini_scarce': 100, 'defect_escape_rate': .1}
