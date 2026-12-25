@@ -138,6 +138,18 @@ function makeEl(tag, id = '') {
       };
       return walk(this);
     },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (node) => {
+        for (const child of node.children || []) {
+          if (!child || typeof child !== 'object') continue;
+          if (child.matches && child.matches(sel)) out.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    },
     addEventListener(type, fn) {
       if (!listeners.has(type)) listeners.set(type, []);
       listeners.get(type).push(fn);
@@ -467,7 +479,7 @@ test('2. Process logs default collapsed with step count & snippet, preserve manu
   assert.equal(getEl('final-only-btn').classList.contains('active'), true);
   assert.equal(messagesEl.classList.contains('final-only-mode'), true);
   assert.equal(storage.get('codex-session-board-final-only:sess-proc'), 'true');
-  assert.match(html, /\.final-only-mode \.message\.process:not\(\[data-live="1"\]\)\{display:none\}/);
+  assert.match(html, /\.final-only-mode \.message\.process:not\(\[data-live="1"\]\)[^{]*\{display:none\}/);
 
   task.status = 'completed';
   scope.renderConversation();
@@ -496,7 +508,7 @@ test('context badge reports token usage, compression count, and warning threshol
     scope.renderDetailUsage({context_tokens: tokens, context_limit: 512000, compaction_count: 2});
     assert.equal(badge.hidden, false);
     assert.equal(badge.className, severity);
-    assert.equal(badge.textContent, `上下文 ${context} · 已压缩 2 次`);
+    assert.equal(badge.textContent, `上下文 ${context} · 压缩 2 次`);
     assert.equal(badge.title, `上下文 ${exact} / 512,000 Token · 已压缩 2 次`);
   }
   for (const [fields, count] of [
@@ -510,9 +522,18 @@ test('context badge reports token usage, compression count, and warning threshol
   ]) {
     scope.renderDetailUsage({context_tokens: 358400, context_limit: 512000, ...fields});
     assert.equal(badge.className, 'context-usage is-warning');
-    assert.equal(badge.textContent, `上下文 358K/512K (70%) · 已压缩 ${count} 次`);
+    assert.equal(badge.textContent, count > 0 ? `上下文 358K/512K (70%) · 压缩 ${count} 次` : '上下文 358K/512K (70%)');
     assert.equal(badge.title, `上下文 358,400 / 512,000 Token · 已压缩 ${count} 次`);
   }
+  scope.renderDetailUsage({
+    status: 'completed', last_turn_duration_ms: 12000, last_turn_tokens: 42000,
+    team: {enabled: true, status: 'idle'},
+  });
+  assert.equal(target.hidden, true);
+  assert.equal(target.textContent, '');
+  scope.renderDetailUsage({status: 'completed', last_turn_duration_ms: 12000, last_turn_tokens: 42000});
+  assert.equal(target.hidden, false);
+  assert.equal(target.textContent, '耗时 12秒 · 42K tok');
   scope.renderDetailUsage({});
   assert.equal(badge.hidden, true);
 });
@@ -1219,7 +1240,8 @@ test('Claude high-context & cold-cache watermark, sidebar indicator, and one-cli
   scope.renderDetailUsage(heavyColdTask, nowMs);
   assert.equal(badge.hidden, false);
   assert.equal(badge.className, 'context-usage is-danger');
-  assert.equal(badge.textContent, '上下文 558K/1000K (55%) · 已压缩 0 次 · 缓存已冷');
+  assert.equal(badge.textContent, '上下文 558K/1000K (55%) · 缓存已冷');
+  assert.match(badge.title, /已压缩 0 次/);
   assert.match(badge.title, /全量缓存重写/);
 
   // 2. Warm Claude at 190K shows warning; idle 60m at 130K shows warning + cold cache
@@ -1443,7 +1465,7 @@ test('12. Health panel Aiden gateway & concurrency overview, team flow degradati
   });
   const degPills = findAll(flowBar, n => n.dataset?.aidenDegraded);
   assert.equal(degPills.length, 1);
-  assert.match(degPills[0].textContent, /Aiden 轻快通道离线.*已退回官方/);
+  assert.match(degPills[0].textContent, /Aiden 离线.*已退回官方/);
   assert.match(degPills[0].title, /Aiden Codex/);
   assert.match(degPills[0].title, /gpt-6\.1-sol/);
   assert.match(degPills[0].title, /aiden_gw_unavailable/);

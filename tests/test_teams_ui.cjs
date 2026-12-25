@@ -1644,7 +1644,17 @@ test('service restart recovery appears only for the current paused checkpoint', 
     const gateNode = collectByClass(flow, 'team-flow-gate-node').at(0);
     assert.ok(chip.textContent.startsWith(label), state);
     assert.equal(gateNode.tagName, state === 'running' ? 'DIV' : 'BUTTON');
+    if (state === 'error') {
+      assert.equal(flowModel.headline, '本轮报告已送达');
+      const headText = collectText(flow._flowHead);
+      assert.equal((headText.match(/终验暂不可用/g) || []).length, 1);
+      assert.doesNotMatch(collectText(flow), /终验门禁暂不可用/);
+    }
+    if (state === 'fuse_warning') {
+      assert.equal(flowModel.headline, '本轮已暂停 · 待人工裁决');
+    }
     if (state === 'pass') {
+      assert.equal(flowModel.headline, '本轮协同已完成');
       gateNode.click();
       assert.equal(jumped.block, 'center');
       assert.ok(gateCard.classList.contains('team-gate-highlight'));
@@ -1657,6 +1667,7 @@ test('service restart recovery appears only for the current paused checkpoint', 
       assert.match(sandbox.teamStateSummaryText(checklistTask), /终验第 1\/2 次打回返修中/);
     }
     if (state === 'accepted') {
+      assert.equal(flowModel.headline, '本轮协同已完成');
       assert.equal(flowModel.tone, 'done');
       assert.equal(flowModel.nodes[gateIndex].state, 'done');
       assert.equal(collectByClass(gateNode, 'team-flow-node-mark')[0].textContent, '✓');
@@ -2283,16 +2294,21 @@ test('service restart recovery appears only for the current paused checkpoint', 
   vm.createContext(usageEnv);
   vm.runInContext(fs.readFileSync(path.join(root, 'web/src/legacy/usage.js'), 'utf8'), usageEnv);
   usageEnv.renderDetailUsage({
+    status: 'completed',
+    last_turn_duration_ms: 9000,
+    last_turn_tokens: 18000,
     context_tokens: 120000,
     context_limit: 512000,
     compaction_count: 1,
     context_source_role: 'coder',
-    team: {enabled: true},
+    team: {enabled: true, status: 'idle'},
   });
-  assert.equal(usageBadge.textContent, '上下文 120K/512K (23%) · 已压缩 1 次');
+  assert.equal(detailUsageEl.hidden, true);
+  assert.equal(detailUsageEl.textContent, '');
+  assert.equal(usageBadge.textContent, '上下文 120K/512K (23%) · 压缩 1 次');
   assert.equal(usageBadge.title, '上下文 120,000 / 512,000 Token · 已压缩 1 次 · 当前角色: coder');
   usageEnv.renderDetailUsage({context_tokens: 120000, context_limit: 512000});
-  assert.equal(usageBadge.textContent, '上下文 120K/512K (23%) · 已压缩 0 次');
+  assert.equal(usageBadge.textContent, '上下文 120K/512K (23%)');
   assert.equal(usageBadge.title, '上下文 120,000 / 512,000 Token · 已压缩 0 次');
 
   // Verify-tier badge (`verify_mode`, with `verify_tier` fallback) on handoff cards & team assistant headers, plus light-gate badge

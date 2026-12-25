@@ -2433,3 +2433,46 @@ test('orchestration_delivery_blocker surfaces as a visible alert and clears when
   context.renderWorktreeDetail(task);
   assert.equal(detail.findAll(matchesClass('worktree-alert')).length, 0);
 });
+
+test('terminal no-action deploy_callback is hidden and active merged worktree omits default low-signal hints', () => {
+  const task = {session_id: 'clean-wt', status: 'completed', worktree: {
+    managed_by_tower: true,
+    branch_name: 'tower/clean-branch',
+    base_ref: 'tatai-v1',
+    status: 'active',
+    size_bytes: 50 * 1024 * 1024,
+    auto_merge: {state: 'merged', target_branch: 'tatai-v1'},
+    deploy_callback: {batch_id: 'batch-19', batch_seq: 19, state: 'dispatched'},
+  }};
+  const {context, detail} = setup(() => reply({
+    ok: true,
+    status_detail: {status: 'active', disk_bytes: 50 * 1024 * 1024, disk_bytes_estimated: true, has_uncommitted: false},
+  }), task);
+  context.renderWorktreeDetail(task);
+
+  assert.equal(detail.findAll(matchesClass('worktree-alert')).length, 0);
+  assert.doesNotMatch(detail.textContent, /已向会话投递回调/);
+  assert.doesNotMatch(detail.textContent, /看板托管|估算占用|可用/);
+  assert.equal(detail.findAll(matchesClass('worktree-hint')).length, 0);
+  const summary = detail.findAll(matchesClass('worktree-summary'))[0];
+  assert.match(summary.title, /看板托管.*基线 tatai-v1.*50 MiB.*可用/);
+  const branchBadge = detail.findAll(matchesClass('worktree-badge-branch'))[0];
+  assert.equal(branchBadge.title, 'tower/clean-branch · 看板托管');
+
+  for (const terminalState of ['reported', 'dismissed']) {
+    task.worktree.deploy_callback = {batch_id: 'batch-19', batch_seq: 19, state: terminalState};
+    context.renderWorktreeDetail(task);
+    assert.equal(detail.findAll(matchesClass('worktree-alert')).length, 0, terminalState);
+  }
+  task.worktree.deploy_callback = {batch_id: 'batch-19', batch_seq: 19, state: 'dispatched', can_replay: true};
+  context.renderWorktreeDetail(task);
+  assert.equal(detail.findAll(matchesClass('worktree-alert')).length, 1);
+  assert.match(detail.textContent, /补发回执给会话/);
+
+  task.worktree.deploy_callback = null;
+  task.worktree.auto_merge = null;
+  context.renderWorktreeDetail(task);
+  const unmergedHint = detail.findAll(matchesClass('worktree-hint'))[0];
+  assert.ok(unmergedHint);
+  assert.equal(unmergedHint.textContent, '基线 tatai-v1');
+});

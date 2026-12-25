@@ -337,7 +337,7 @@ function renderSpanRow(span, totalDurationMs, t) {
     + (badgesHtml ? `<span class="team-wf-badges">${badgesHtml}</span>` : '')
     + '</div>'
     + `<div class="team-wf-track" title="${titleAttr}">`
-    + `<div class="team-wf-bar is-${statusTone} tone-${toneIdx}" style="left:${layout.leftPct}%;width:${layout.widthPct}%" data-left="${layout.leftPct}" data-width="${layout.widthPct}"></div>`
+    + `<div class="team-wf-bar is-${statusTone} tone-${toneIdx}" data-left="${layout.leftPct}" data-width="${layout.widthPct}"></div>`
     + '</div>'
     + '<div class="team-wf-row-metrics">'
     + `<span class="team-wf-metric-dur">${escapeHtml(durationText)}</span>`
@@ -560,6 +560,18 @@ export function mountTeamWaterfallPanel(container, traceData, options = {}) {
     const parsed = new globalThis.DOMParser().parseFromString(html, 'text/html');
     const nodes = Array.from(parsed.body?.childNodes || []);
     container.replaceChildren(...nodes);
+    if (typeof container.querySelectorAll === 'function') {
+      for (const bar of container.querySelectorAll('.team-wf-bar[data-left][data-width]')) {
+        const left = bar.dataset?.left ?? bar.getAttribute?.('data-left');
+        const width = bar.dataset?.width ?? bar.getAttribute?.('data-width');
+        if (left !== undefined && left !== null && left !== '') {
+          bar.style.left = `${left}%`;
+        }
+        if (width !== undefined && width !== null && width !== '') {
+          bar.style.width = `${width}%`;
+        }
+      }
+    }
   }
   return html;
 }

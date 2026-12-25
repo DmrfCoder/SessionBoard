@@ -108,6 +108,7 @@
   white-space: nowrap;
 }
 .worktree-badge-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.worktree-badge-branch { max-width: min(220px, 42vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .worktree-badge-branch::before, .task-worktree-row .worktree-badge-warning::before {
   content: "";
   flex: none;
@@ -137,7 +138,7 @@
 .worktree-danger { color: var(--status-err); }
 .worktree-detail {
   flex: none;
-  padding: 8px 14px;
+  padding: 7px var(--detail-gutter, 20px);
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
   color: var(--text-primary);
@@ -169,15 +170,16 @@
   min-width: 0;
 }
 .worktree-status {
-  gap: 8px 12px;
-  padding: 7px 9px;
-  border: 1px solid var(--border-default);
-  border-radius: 8px;
-  background: var(--bg-surface);
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
-.worktree-summary { flex: 1 1 280px; gap: 4px 8px; }
+.worktree-summary { flex: 1 1 220px; min-width: 0; gap: 4px 8px; }
 .worktree-summary .worktree-hint { flex: 1 1 170px; min-width: 0; }
-.worktree-actions { gap: 5px; }
+.worktree-actions { flex: 0 1 auto; flex-wrap: wrap; gap: 5px; }
 .worktree-alert > .worktree-actions { margin-top: 7px; }
 .worktree-actions .subtle-button { padding: 4px 8px; border-radius: 6px; font-size: 11px; }
 .worktree-auto-merge-toggle {
@@ -727,7 +729,7 @@
 .worktree-patch .wt-meta { color: var(--text-secondary); background: var(--bg-muted); font-weight: 650; }
 @media (max-width: 600px) {
   [data-section="worktree-auto-commit-deploy"] .cn-seg-btn { min-height: 44px; }
-  .worktree-detail { padding-inline: 10px; }
+  .worktree-detail { padding-inline: var(--detail-gutter, 12px); }
   .worktree-detail button, #worktree-diff-files button { min-height: 36px; }
   .worktree-auto-merge-toggle { min-height: 36px; }
   .worktree-dialog { padding: 13px; }

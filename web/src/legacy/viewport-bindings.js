@@ -147,7 +147,9 @@ function wideWorktreeSummary(worktree,blocked){
     label=done?'部署后已提交':'部署后提交中';
     tone=done?'done':'running'
   }else if(merge){
-    label=merge.classList.contains('worktree-auto-merge-queued')?'合回排队':merge.textContent.trim();
+    const rawMerge=merge.textContent.trim();
+    label=merge.classList.contains('worktree-auto-merge-queued')?'合回排队'
+      :rawMerge.replace(/\s*·\s*(?:今天\s+|\d{2}-\d{2}\s+)\d{2}:\d{2}$/,'');
     tone=merge.classList.contains('worktree-auto-merge-success')?'done':'running'
   }
   const branchText=branch?.textContent.trim().replace(/^wt\s+/,'');
@@ -260,10 +262,19 @@ function setupCollapsibleChrome(){
     wideSessionKey=sessionKey;
     if(wideToggle.hidden)return;
     const flowLabel=flow?.querySelector('.team-flow-headline')?.textContent.trim()||'编队';
-    const flowMetrics=flow?Array.from(flow.querySelectorAll('.team-flow-meta .team-flow-chip'),chip=>chip.textContent.trim()).filter(metric=>{
-      const core=metric.replace(/^(?:已|共)\s*/,'');
-      return metric&&!flowLabel.includes(metric)&&!(core&&flowLabel.includes(core))&&!(/流转/.test(metric)&&/流转/.test(flowLabel))
-    }):[];
+    const flowMetrics=[];
+    if(flow){
+      const seenMetrics=new Set();
+      for(const chip of flow.querySelectorAll('.team-flow-meta .team-flow-chip')){
+        const metric=chip.textContent.trim();
+        if(!metric||seenMetrics.has(metric))continue;
+        const core=metric.replace(/^(?:已|共)\s*/,'');
+        if(flowLabel.includes(metric)||(core&&flowLabel.includes(core)))continue;
+        if((/流转/.test(metric)&&/流转/.test(flowLabel))||(/终验/.test(metric)&&/终验/.test(flowLabel))||(/人工采纳/.test(metric)&&/人工采纳/.test(flowLabel)))continue;
+        seenMetrics.add(metric);
+        flowMetrics.push(metric)
+      }
+    }
     const count=acceptance?.querySelector('.team-acceptance-count')?.textContent.trim();
     const acceptanceLabel=[acceptance?.querySelector('.team-acceptance-title')?.textContent.trim()||'验收清单',count].filter(Boolean).join(' · ');
     const summaries=[wideWorktreeSummary(collapsibleWorktree,worktreeBlocked),

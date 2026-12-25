@@ -310,6 +310,13 @@ if (require.main === module) {
     headline.textContent = '本轮协同已完成 · 共流转 3 棒';
     mutate(headline, 'characterData');
     assert.equal(flowLabel.textContent, '本轮协同已完成 · 共流转 3 棒 · 终验已通过 · 共 4k · 17s');
+    headline.textContent = '本轮报告已送达 · 终验门禁暂不可用';
+    flow.matchesForTest['.team-flow-meta .team-flow-chip'] = ['终验暂不可用', '共 4k', '17s'].map(textContent => ({textContent}));
+    mutate(headline, 'characterData');
+    assert.equal(flowLabel.textContent, '本轮报告已送达 · 终验门禁暂不可用 · 共 4k · 17s');
+    headline.textContent = '本轮协同已完成 · 共流转 3 棒';
+    flow.matchesForTest['.team-flow-meta .team-flow-chip'] = ['已流转 3 棒', '终验已通过', '共 4k', '17s'].map(textContent => ({textContent}));
+    mutate(headline, 'characterData');
     assert.equal(flowLabel.dataset.tone, 'done');
     assert.equal(acceptanceLabel.textContent, '验收清单 · 2/3 通过');
     assert.equal(watchesLabel.hidden, false);
@@ -387,6 +394,31 @@ if (require.main === module) {
     watches.hidden = true;
     mutate(watches, 'attributes', 'hidden');
     assert.equal(toggle.hidden, true);
+  });
+
+  test('wide worktree summary strips trailing merge timestamp from badge while preserving full tooltip', () => {
+    const {nodes, add, worktree, mutate} = fixture({mobile: false, staticWorktree: true});
+    const [summary] = nodes.get('detail-info-bar').children;
+    const [checkout] = summary.children;
+    worktree.hidden = false;
+    const branch = add(worktree, 'branch');
+    branch.textContent = 'wt tower/demo';
+    branch.title = 'tower/demo · 看板托管';
+    const merge = add(worktree, 'merge');
+    merge.className = 'worktree-auto-merge-result worktree-auto-merge-success';
+    merge.textContent = '已合回 tatai-v1 · 今天 11:52';
+    worktree.matchesForTest = {
+      '.worktree-badge-branch': branch,
+      '.worktree-auto-merge-queued,.worktree-auto-merge-result,.worktree-lifecycle-neutral[role="status"],.worktree-repo-lease [role="status"]': merge,
+    };
+    mutate(worktree, 'attributes', 'hidden');
+    assert.equal(checkout.textContent, '已合回 tatai-v1 · tower/demo');
+    assert.equal(checkout.dataset.tone, 'done');
+    assert.match(checkout.title, /已合回 tatai-v1 · 今天 11:52/);
+    merge.textContent = '已合回 tatai-v1，已部署 · 12-25 09:05';
+    mutate(merge, 'characterData');
+    assert.equal(checkout.textContent, '已合回 tatai-v1，已部署 · tower/demo');
+    assert.match(checkout.title, /12-25 09:05/);
   });
 
   test('independent integration and waiting panels stay visible outside the wide disclosure', () => {

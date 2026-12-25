@@ -235,10 +235,11 @@ test('renderTeamWaterfallPanel renders expanded timeline, badges, run switcher, 
   assert.match(html, /data-run-id="run_latest"/);
   assert.match(html, /data-run-id="run_older"/);
 
-  // Timeline bar proportions (including 2% min width for 50ms/10000ms)
-  assert.match(html, /style="left:0%;width:40%"/);
-  assert.match(html, /style="left:5%;width:2%"/);
-  assert.match(html, /style="left:40%;width:60%"/);
+  // Timeline bar proportions use data-* attributes with zero inline style= (strict CSP)
+  assert.doesNotMatch(html, /\bstyle=/i);
+  assert.match(html, /data-left="0" data-width="40"/);
+  assert.match(html, /data-left="5" data-width="2"/);
+  assert.match(html, /data-left="40" data-width="60"/);
 
   // Badges: rework, rotation, verdict, deps
   assert.match(html, /data-wf-badge="rotation"[^>]*>换脑: new_task_turn</);
@@ -496,4 +497,71 @@ test('renderTeamWaterfallPanel renders control_channel badges, suppresses none/e
   assert.match(htmlEn, /data-control-channel="desktop_mcp">Desktop Tool</);
   assert.match(htmlEn, /data-control-channel="cli_mcp">Native Tool</);
   assert.match(htmlEn, /data-control-channel="legacy_tags">Tag Fallback</);
+});
+
+test('mountTeamWaterfallPanel applies bar left/width via CSSOM without inline style attributes', async () => {
+  const {mountTeamWaterfallPanel} = await loadWaterfall();
+  const prevDOMParser = globalThis.DOMParser;
+
+  const parseBars = (html) => {
+    const bars = [];
+    const re = /class="[^"]*\bteam-wf-bar\b[^"]*"[^>]*data-left="([^"]+)"[^>]*data-width="([^"]+)"/g;
+    let m;
+    while ((m = re.exec(html))) {
+      bars.push({
+        dataset: {left: m[1], width: m[2]},
+        style: {},
+        getAttribute(name) {
+          if (name === 'data-left') return m[1];
+          if (name === 'data-width') return m[2];
+          return null;
+        },
+      });
+    }
+    return bars;
+  };
+
+  let mountedNodes = [];
+  let parsedBars = [];
+  globalThis.DOMParser = class MockDOMParser {
+    parseFromString(markup) {
+      parsedBars = parseBars(markup);
+      return {body: {childNodes: [{markup}]}};
+    }
+  };
+
+  try {
+    const container = {
+      replaceChildren(...nodes) {
+        mountedNodes = nodes;
+      },
+      querySelectorAll(selector) {
+        assert.equal(selector, '.team-wf-bar[data-left][data-width]');
+        return parsedBars;
+      },
+    };
+
+    const html = mountTeamWaterfallPanel(container, makeSampleTrace(), {
+      expanded: true,
+      selectedRunId: 'run_latest',
+    });
+
+    assert.doesNotMatch(html, /\bstyle=/i);
+    assert.equal(mountedNodes.length, 1);
+    assert.equal(parsedBars.length, 3);
+    assert.deepEqual(
+      parsedBars.map((b) => ({left: b.style.left, width: b.style.width})),
+      [
+        {left: '0%', width: '40%'},
+        {left: '5%', width: '2%'},
+        {left: '40%', width: '60%'},
+      ],
+    );
+  } finally {
+    if (prevDOMParser === undefined) {
+      delete globalThis.DOMParser;
+    } else {
+      globalThis.DOMParser = prevDOMParser;
+    }
+  }
 });

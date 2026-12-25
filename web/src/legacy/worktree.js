@@ -1258,7 +1258,14 @@ function drawWorktreeDetail(state){
     const isMerged=worktreeIsMerged(wt,detail,autoMerge,job);
     if(status&&!(status==='merged'&&job&&!isMerged))bits.push(WORKTREE_STATUS_LABELS[status]||status);
     if(detail?.has_uncommitted)bits.push('有未提交改动');
-    summary.append(worktreeBranchBadge(branch,wt.managed_by_tower),worktreeNode('span',bits.join(' · '),'worktree-hint'));
+    summary.title=bits.join(' · ');
+    const inlineBits=[];
+    if(!wt.managed_by_tower)inlineBits.push('外部 Worktree · 只读');
+    if(!isMerged&&(wt.base_ref||wt.base_commit))inlineBits.push('基线 '+(wt.base_ref||wt.base_commit.slice(0,8)));
+    if(status&&status!=='active'&&status!=='merged')inlineBits.push(WORKTREE_STATUS_LABELS[status]||status);
+    if(detail?.has_uncommitted)inlineBits.push('有未提交改动');
+    summary.append(worktreeBranchBadge(branch,wt.managed_by_tower));
+    if(inlineBits.length)summary.append(worktreeNode('span',inlineBits.join(' · '),'worktree-hint'));
     const targetBranch=job?.target_branch||(isMerged&&wt.meta?.merged_target)||autoMerge?.target_branch||handoff?.target_branch||
       wt.meta?.default_target_branch||'原分支';
     const merging=autoMerge?.state==='merging';
@@ -1378,7 +1385,9 @@ function drawWorktreeDetail(state){
       }
       bar.append(line)
     }
-    if(callback&&!callbackShown){
+    const terminalNoActionCallback=callback&&['dispatched','reported','dismissed'].includes(callback.state)&&
+      !callback.can_cancel&&!callback.can_restore&&!callback.can_replay;
+    if(callback&&!callbackShown&&!terminalNoActionCallback){
       const line=worktreeNode('div','','worktree-alert worktree-lifecycle-neutral');
       const actions=worktreeNode('div','','worktree-actions worktree-integration-actions');
       appendWorktreeDeployCallback(state,line,callback,actions);

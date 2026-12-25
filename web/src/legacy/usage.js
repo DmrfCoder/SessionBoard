@@ -299,10 +299,12 @@ function syncWorktreeDeployUsageTimer(task){
 function renderDetailUsage(task,nowMs=Date.now()){
   const el=typeof $==='function'?$('detail-usage'):null;
   if(!el)return;
-  const text=usageText(task,nowMs);
+  const suppressTeamUsage=!!task?.team?.enabled&&!(detailUsageIsRunning(task)&&task.team.status!=='running');
+  const text=suppressTeamUsage?'':usageText(task,nowMs);
   el.textContent=text;
-  el.title=usageTooltip(task,nowMs);
-  el.classList?.toggle?.('is-live',!!(detailUsageIsRunning(task)&&text));
+  el.title=suppressTeamUsage?'':usageTooltip(task,nowMs);
+  el.hidden=suppressTeamUsage;
+  el.classList?.toggle?.('is-live',!!(!suppressTeamUsage&&detailUsageIsRunning(task)&&text));
   syncWorktreeDeployUsageTimer(task);
   const badge=$('detail-context-usage');
   if(!badge)return;
@@ -314,7 +316,8 @@ function renderDetailUsage(task,nowMs=Date.now()){
   const compactions=Number.isFinite(task?.compaction_count)&&task.compaction_count>=0?Math.floor(task.compaction_count):0;
   const level=health?.level||(ratio>=0.85?'danger':ratio>=0.7?'warning':'normal');
   badge.className='context-usage'+(level==='danger'?' is-danger':level==='warning'?' is-warning':'');
-  badge.textContent='上下文 '+contextTokensShort(tokens)+'/'+contextTokensShort(limit)+' ('+percent+'%) · 已压缩 '+compactions+' 次'
+  badge.textContent='上下文 '+contextTokensShort(tokens)+'/'+contextTokensShort(limit)+' ('+percent+'%)'
+    +(compactions>0?' · 压缩 '+compactions+' 次':'')
     +(health?.coldCache?' · 缓存已冷':'');
   const sourceRole=(!task.team||task.team.enabled!==false)&&typeof task.context_source_role==='string'?task.context_source_role.trim():'';
   const costHint=health?.coldCache
