@@ -2801,7 +2801,7 @@ def _mark_session_aiden_degraded(root_sid, *, channel=None, model=None, reason=N
         with _parallel_state_lock:
             channels, models, channel_at, model_at = _get_session_aiden_degradation_details(root_sid)
             updates = {}
-            sticky_skip = clean_reason == 'session_degraded'
+            sticky_skip = clean_reason in {'session_degraded', 'excluded'}
             if clean_ch:
                 already_locked = clean_ch in channels
                 if not already_locked:
@@ -2885,27 +2885,26 @@ def _reconcile_session_aiden_recovery_for_new_turn(root_sid):
                             available = app_server_bridge.resolve_aiden_gemini_route(ensure_running=False).get('available')
                     elif ch == 'aiden_codex':
                         codex_models = {m for m in models if app_server_bridge.aiden_channel_for_model(m) == ch}
-                        if codex_models:
-                            available = bool(codex_models.intersection(unlocked_models))
-                        else:
+                        available = bool(codex_models.intersection(unlocked_models))
+                        if not available:
                             cfg = (teams.get_team_session(root_sid) or {}).get('config') or {}
                             explicit_models = set()
                             for role in cfg.get('roles') or []:
                                 model = role.get('model') or ''
                                 provider, wire = app_server_bridge.parse_model_spec(model)
-                                if ((role.get('model_provider') or provider) == app_server_bridge.AIDEN_GW_PROVIDER
+                                if (wire and (role.get('model_provider') or provider) == app_server_bridge.AIDEN_GW_PROVIDER
                                         and app_server_bridge.aiden_channel_for_model(
                                             f'{app_server_bridge.AIDEN_GW_PROVIDER}/{wire}') == ch):
                                     explicit_models.add(f'{app_server_bridge.AIDEN_GW_PROVIDER}/{wire}')
                             if explicit_models:
-                                for m in sorted(explicit_models):
+                                for m in sorted(explicit_models - codex_models):
                                     if (not app_server_bridge.is_aiden_model_in_cooldown(m)
                                             and app_server_bridge.resolve_aiden_model_availability(
                                                 m, ensure_running=False).get('available')):
                                         available = True
                                         probed_models.append(m)
                                         break
-                            else:
+                            elif not codex_models:
                                 route = app_server_bridge.resolve_aiden_61_route(ensure_running=False)
                                 available = route.get('provider') == app_server_bridge.AIDEN_GW_PROVIDER
                     if available:
@@ -6188,7 +6187,7 @@ def _resolve_explicit_aiden_role(root_sid, role, targets, start=0):
                             codex_profile=target.get('codex_profile') or '')
             if reason != 'no_aiden_gw':
                 selected.update(aiden_fallback_from=primary_model, aiden_route_tier='official')
-                if reason != 'session_degraded':
+                if reason not in {'session_degraded', 'excluded'}:
                     _mark_session_aiden_degraded(root_sid, channel='aiden_codex', model=primary_model, reason=reason)
         return selected, index, reason
     raise RuntimeError(f"@{role.get('mention') or role['id']} 没有可用的角色备用通道")
@@ -6197,7 +6196,7 @@ def _resolve_explicit_aiden_role(root_sid, role, targets, start=0):
 def _record_explicit_aiden_fallback(board, root_sid, role, from_model, reason):
     try:
         message = (f"@{role.get('mention') or role['id']} 本轮已降级至 {role['model']} 继续执行。"
-                   if str(reason) == 'session_degraded' else
+                   if str(reason) in {'session_degraded', 'excluded'} else
                    f"@{role.get('mention') or role['id']} 网关暂不可用，本步切至 {role['model']} 继续执行。")
         teams.append_ledger_entry(root_sid, 'system', message,
             role_id=role['id'], meta=dict(kind='aiden_model_fallback', from_model=from_model,

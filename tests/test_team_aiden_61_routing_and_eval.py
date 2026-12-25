@@ -157,6 +157,85 @@ class AidenBoundaryRecoveryTests(_IsolatedAidenTestCase):
         self.assertEqual(self.state(sid)['aiden_degraded_models'], [self.TERRA])
         self.assertEqual(self.state(sid)['aiden_degraded_model_at'], {self.TERRA: 100.0})
 
+    def test_excluded_model_fallback_keeps_recovered_channel_and_original_failure(self):
+        sid = self.seed(models=[self.SOL, self.TERRA])
+        with patch.object(app_server_bridge, 'get_aiden_last_recovery_at', return_value=0.0), \
+             patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://gateway.test'), \
+             patch.object(app_server_bridge, 'is_aiden_model_in_cooldown', side_effect=lambda m: m == self.TERRA), \
+             patch.object(app_server_bridge, 'resolve_aiden_model_availability', return_value={'available': True}), \
+             patch.object(app_server_bridge, 'record_aiden_recovery'):
+            team_orchestrator._reconcile_session_aiden_recovery_for_new_turn(sid)
+        before = self.state(sid)
+        targets = [dict(model=self.TERRA), dict(model='gpt-6.1-terra')]
+        with patch.object(app_server_bridge, 'resolve_aiden_model_availability',
+                          return_value=dict(available=False, reason='excluded')) as probe, \
+             patch.object(team_orchestrator, '_mark_session_aiden_degraded',
+                          wraps=team_orchestrator._mark_session_aiden_degraded) as mark:
+            role, index, reason = team_orchestrator._resolve_explicit_aiden_role(
+                sid, dict(id='operator', mention='operator'), targets)
+            probe.assert_called_once_with(self.TERRA, exclude_models={self.TERRA})
+            mark.assert_not_called()
+        self.assertEqual((index, reason), (1, 'excluded'))
+        self.assertEqual(role['aiden_fallback_from'], self.TERRA)
+        self.assertEqual(role['aiden_route_tier'], 'official')
+        after = self.state(sid)
+        for key in ('aiden_degraded_channels', 'aiden_degraded_models',
+                    'aiden_degraded_channel_at', 'aiden_degraded_model_at', 'aiden_degraded_reason'):
+            self.assertEqual(after[key], before[key])
+        with patch.object(teams, 'append_ledger_entry') as ledger:
+            team_orchestrator._record_explicit_aiden_fallback(self.board, sid, role, self.TERRA, reason)
+        self.assertIn('本轮已降级', ledger.call_args.args[2])
+        self.assertNotIn('网关暂不可用', ledger.call_args.args[2])
+        self.assertEqual(ledger.call_args.kwargs['meta']['reason'], 'excluded')
+        with patch.object(app_server_bridge, 'resolve_aiden_model_availability',
+                          return_value=dict(available=True, reason='available', model=self.SOL)):
+            healthy, index, reason = team_orchestrator._resolve_explicit_aiden_role(
+                sid, dict(id='2-1'), [dict(model=self.SOL), dict(model='gpt-6.2-sol')])
+        self.assertEqual(index, 0)
+        self.assertEqual(healthy['aiden_route_tier'], 'aiden_primary')
+
+    def test_excluded_mark_does_not_refresh_locked_items_or_failure(self):
+        sid = self.seed(models=[self.TERRA])
+        team_orchestrator._mark_session_aiden_degraded(sid, channel='aiden_codex',
+            model=self.TERRA, reason='excluded', at=200.0)
+        st = self.state(sid)
+        self.assertEqual(st['aiden_degraded_channel_at'], {'aiden_codex': 100.0})
+        self.assertEqual(st['aiden_degraded_model_at'], {self.TERRA: 100.0})
+        self.assertEqual(st['aiden_degraded_reason'], 'aiden_gw_unavailable')
+
+    def test_channel_recovery_probes_healthy_config_peer_when_only_locked_model_is_cooling(self):
+        for available, cooldown in ((True, False), (False, False), (True, True)):
+            with self.subTest(available=available, peer_cooldown=cooldown):
+                sid = self.seed(models=[self.TERRA])
+                cfg = teams.get_team_session(sid)['config']
+                cfg['roles'][0].update(model=self.SOL, model_provider='aiden_gw')
+                cfg['roles'][1].update(model='', model_provider='aiden_gw')
+                teams.update_team_session_config(sid, cfg)
+                with patch.object(app_server_bridge, 'get_aiden_last_recovery_at', return_value=0.0), \
+                     patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://gateway.test'), \
+                     patch.object(app_server_bridge, 'is_aiden_model_in_cooldown',
+                                  side_effect=lambda m: m == self.TERRA or cooldown), \
+                     patch.object(app_server_bridge, 'resolve_aiden_model_availability',
+                                  return_value={'available': available}) as probe, \
+                     patch.object(app_server_bridge, 'resolve_aiden_61_route') as default_probe, \
+                     patch.object(app_server_bridge, 'record_aiden_recovery') as record:
+                    result = team_orchestrator._reconcile_session_aiden_recovery_for_new_turn(sid)
+                default_probe.assert_not_called()
+                if cooldown:
+                    probe.assert_not_called()
+                else:
+                    probe.assert_called_once_with(self.SOL, ensure_running=False)
+                self.assertEqual(result['unlocked_models'], [])
+                self.assertEqual(self.state(sid)['aiden_degraded_models'], [self.TERRA])
+                self.assertEqual(self.state(sid)['aiden_degraded_model_at'], {self.TERRA: 100.0})
+                if available and not cooldown:
+                    self.assertEqual(result['unlocked_channels'], ['aiden_codex'])
+                    record.assert_any_call(model=self.SOL, reason='probe')
+                    record.assert_any_call(channel='aiden_codex', reason='probe')
+                else:
+                    self.assertEqual(result['unlocked_channels'], [])
+                    record.assert_not_called()
+
     def test_unconfigured_gateway_does_not_probe(self):
         sid = self.seed()
         with patch.object(app_server_bridge, 'get_aiden_last_recovery_at', return_value=0.0), \
