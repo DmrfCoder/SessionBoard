@@ -727,6 +727,46 @@ class OrchestrationIntegrationTests(unittest.TestCase):
                 self.board, Store(), record, True, {}))
         self.assertIn({'orchestration_delivery_blocker': None}, updates)
 
+    def test_stale_turn_and_error_async_review_never_block_delivery_gate(self):
+        from tatai.core import async_code_review
+        with closing(self.store()) as store:
+            store.add_nodes(self.run_id, [TaskNode('done', status=NodeStatus.COMPLETED)])
+            store.update_run(self.run_id, status=RunStatus.COMPLETED,
+                delivery_state=DeliveryState.VERIFIED_DELIVERABLE, meta={'turn_seq': 200})
+        # Stale error or running async review from an earlier turn must not block the new turn.
+        for stale_status in ('error', 'running', 'queued', 'pending'):
+            teams.update_team_state(self.sid, turn_start_seq=200,
+                async_review_state={'job_id': 'old', 'status': stale_status, 'turn_seq': 100})
+            self.assertTrue(bridge.check_auto_merge_delivery_gate(self.sid)[0], stale_status)
+        # Current-turn reviewer infra error (without P0/P1 findings) unlocks preview instead of deadlocking.
+        for err_status in ('error', 'failed'):
+            with closing(self.store()) as store:
+                store.update_run(self.run_id, status=RunStatus.COMPLETED,
+                    delivery_state=DeliveryState.PREVIEW_PENDING_REVIEW,
+                    meta={'turn_seq': 200, 'review_tier': 'async_gated_merge'})
+            teams.update_team_state(self.sid, turn_start_seq=200,
+                async_review_state={'job_id': 'cur', 'status': err_status, 'turn_seq': 200, 'error': 'exit 1'})
+            self.assertTrue(bridge.check_auto_merge_delivery_gate(self.sid)[0], err_status)
+            with closing(self.store()) as store:
+                self.assertEqual(store.get_run(self.run_id).delivery_state, DeliveryState.VERIFIED_DELIVERABLE)
+        # cancel_async_review cleans stale persisted error/running states even without an in-memory thread.
+        teams.update_team_state(self.sid, async_review_state={'job_id': 'orphan', 'status': 'error', 'turn_seq': 200})
+        self.assertFalse(async_code_review.cancel_async_review(self.sid, reason='superseded_by_followup'))
+        self.assertEqual(teams.get_team_session(self.sid)['state']['async_review_state']['status'], 'cancelled')
+        # Restart reconciliation clears orphaned running async reviews.
+        teams.update_team_state(self.sid, status='idle',
+            async_review_state={'job_id': 'orphan-run', 'status': 'running', 'turn_seq': 200})
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        self.assertEqual(teams.get_team_session(self.sid)['state']['async_review_state']['status'], 'cancelled')
+        # Public worktree payload exposes orchestration_delivery_blocker for UI visibility.
+        rec = {'session_id': self.sid, 'repo_root': str(self.workspace), 'worktree_path': str(self.workspace),
+               'branch_name': 'tower/test', 'base_ref': 'tatai-v1', 'base_commit': 'abc', 'host': 'team',
+               'managed_by_tower': True, 'status': 'active', 'size_bytes': 1, 'file_count': 1,
+               'meta': {'orchestration_delivery_blocker': '异步审查未通过，禁止自动合回或部署'}}
+        pub = worktree_handlers.public_worktree(rec, board=self.board)
+        self.assertEqual(pub['orchestration_delivery_blocker'], '异步审查未通过，禁止自动合回或部署')
+
     def test_cleanup_nonempty_parent_is_safe_and_cancelled_future_guarded(self):
         self.init_git()
         plan = bridge.prepare_parallel_write_slices(str(self.workspace), [1, 2])
