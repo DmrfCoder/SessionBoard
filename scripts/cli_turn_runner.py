@@ -385,6 +385,11 @@ def claude_settings_allow_rules(session_rules, session_id, *, endpoint=None, cwd
 CLAUDE_SUBAGENT_TOOLS = ['Agent', 'Task']
 
 
+def _is_orchestration_mcp_tool(tool_name):
+    """Match tools exposed by Tower's per-step tower_orchestration MCP server."""
+    return isinstance(tool_name, str) and tool_name.startswith('mcp__tower_orchestration__')
+
+
 class _MCPCommand(list):
     """Command carrying owned temporary resources to the runner."""
     mcp_config_path = None
@@ -758,6 +763,7 @@ class CliTurnRunner:
         self.cwd = cwd
         command = _attach_orchestration_mcp(command, orchestration_mcp_env)
         self._mcp_config_path = getattr(command, "mcp_config_path", None)
+        self._has_orchestration_mcp = bool(self._mcp_config_path or orchestration_mcp_env)
         self.command = list(command)
         self.env = env
         self.native_session_id = target_native_id
@@ -958,6 +964,14 @@ class CliTurnRunner:
         if self.stop_requested.is_set():
             try:
                 self._send_control_response(request_id, {'behavior': 'deny', 'message': amodel.REASON_STOPPED})
+            except RuntimeError:
+                pass
+            return
+
+        if self._has_orchestration_mcp and _is_orchestration_mcp_tool(tool_name):
+            try:
+                self._send_control_response(request_id, {'behavior': 'allow', 'updatedInput': tool_input})
+                self.auto_approvals.append({'request_id': request_id, 'tool_use_id': tool_use_id, 'cause': 'orchestration_mcp'})
             except RuntimeError:
                 pass
             return

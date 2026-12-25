@@ -40,6 +40,8 @@ class HostWiringTests(unittest.TestCase):
             command = bridge._launch_command('fake-codex', channel, env)
         self.assertIn('mcp_servers.tower_orchestration_ctl.command=' +
                       app_server_bridge._toml_literal(sys.executable), command)
+        self.assertIn('mcp_servers.tower_orchestration_ctl.default_tools_approval_mode="approve"',
+                      command)
         self.assertTrue(any('tower_orchestration_mcp.py' in arg for arg in command))
         self.assertTrue(any('env_vars=' in arg for arg in command))
         self.assertNotIn('secret-board', ' '.join(command))
@@ -48,6 +50,108 @@ class HostWiringTests(unittest.TestCase):
         bridge.orchestration_mcp_env = {}
         self.assertFalse(any('tower_orchestration' in arg for arg in
                              bridge._launch_command('fake-codex', channel, {})))
+
+    def test_claude_readonly_allows_orchestration_mcp_only_when_mounted(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            cmd_mounted = cli_turn_runner.build_claude_command(
+                cwd, 'test', claude_bin='fake-claude', read_only=True,
+                read_only_shell=True, permission_tier='ask', stdio_control=True,
+                orchestration_mcp_env=ENV,
+            )
+            try:
+                runner = cli_turn_runner.CliTurnRunner(
+                    'claude', root_session_id='root', cwd=cwd, command=cmd_mounted,
+                    read_only=True, read_only_shell=True,
+                    read_only_shell_denied_message=cli_turn_runner.COORDINATOR_DELEGATE_ONLY_DENIED,
+                    permission_tier='ask', stdio_control=True,
+                )
+                replies = []
+                runner._send_control_response = lambda rid, body: replies.append((rid, body))
+
+                runner._handle_can_use_tool('r1', {
+                    'tool_name': 'mcp__tower_orchestration__tower_dispatch_tasks',
+                    'input': {'tasks': []},
+                    'tool_use_id': 'u1',
+                })
+                runner._handle_can_use_tool('r2', {
+                    'tool_name': 'Edit',
+                    'input': {'file_path': 'a.py'},
+                    'tool_use_id': 'u2',
+                })
+                runner._handle_can_use_tool('r3', {
+                    'tool_name': 'mcp__other__dangerous',
+                    'input': {},
+                    'tool_use_id': 'u3',
+                })
+                self.assertEqual(replies[0][1]['behavior'], 'allow')
+                self.assertEqual(replies[1][1]['behavior'], 'deny')
+                self.assertEqual(replies[2][1]['behavior'], 'deny')
+            finally:
+                if cmd_mounted.mcp_config_path and os.path.exists(cmd_mounted.mcp_config_path):
+                    os.unlink(cmd_mounted.mcp_config_path)
+
+            # Without mounted orchestration MCP, even a matching tool name stays denied under read_only.
+            unmounted = cli_turn_runner.CliTurnRunner(
+                'claude', root_session_id='root', cwd=cwd, command=['fake-claude'],
+                read_only=True, read_only_shell=True,
+                read_only_shell_denied_message=cli_turn_runner.COORDINATOR_DELEGATE_ONLY_DENIED,
+                permission_tier='ask', stdio_control=True,
+            )
+            unmounted_replies = []
+            unmounted._send_control_response = lambda rid, body: unmounted_replies.append((rid, body))
+            unmounted._handle_can_use_tool('r4', {
+                'tool_name': 'mcp__tower_orchestration__tower_dispatch_tasks',
+                'input': {'tasks': []},
+                'tool_use_id': 'u4',
+            })
+            self.assertEqual(unmounted_replies[0][1]['behavior'], 'deny')
+
+    def test_acp_readonly_allows_orchestration_mcp_and_blocks_spoofing(self):
+        def make_runner(env):
+            runner = self.acp_runner(env)
+            runner.read_only = True
+            runner.read_only_tool_denial = None
+            runner.root_session_id = 'root'
+            runner.native_session_id = 'native'
+            runner.active_turn_id = 'turn1'
+            runner.endpoint = acp.ENDPOINT
+            runner.auto_approvals = []
+            runner.stop_requested = __import__('threading').Event()
+            outcomes = []
+            runner._send_outcome = lambda rid, outcome: outcomes.append((rid, outcome))
+            return runner, outcomes
+
+        opts = [{'optionId': 'allow1', 'kind': 'allow_once'}, {'optionId': 'deny1', 'kind': 'reject_once'}]
+        runner, outcomes = make_runner(ENV)
+        runner._on_permission({'id': 1, 'params': {
+            'options': opts,
+            'toolCall': {'name': 'mcp__tower_orchestration__tower_dispatch_tasks', 'kind': 'other', 'rawInput': {}},
+        }})
+        runner._on_permission({'id': 2, 'params': {
+            'options': opts,
+            'toolCall': {'name': 'tower_publish_spec', 'kind': 'other', 'rawInput': {}},
+        }})
+        # Spoofed shell command or file edit must stay denied even with matching name.
+        runner._on_permission({'id': 3, 'params': {
+            'options': opts,
+            'toolCall': {'name': 'tower_dispatch_tasks', 'kind': 'execute', 'rawInput': {'CommandLine': 'rm -rf /'}},
+        }})
+        runner._on_permission({'id': 4, 'params': {
+            'options': opts,
+            'toolCall': {'name': 'tower_dispatch_tasks', 'kind': 'edit', 'content': [{'type': 'diff', 'path': 'a.py'}]},
+        }})
+        self.assertEqual(outcomes[0][1], {'outcome': 'selected', 'optionId': 'allow1'})
+        self.assertEqual(outcomes[1][1], {'outcome': 'selected', 'optionId': 'allow1'})
+        self.assertEqual(outcomes[2][1], {'outcome': 'selected', 'optionId': 'deny1'})
+        self.assertEqual(outcomes[3][1], {'outcome': 'selected', 'optionId': 'deny1'})
+
+        # Without orchestration_mcp_env, even matching tool name is denied.
+        unmounted, u_outcomes = make_runner({})
+        unmounted._on_permission({'id': 5, 'params': {
+            'options': opts,
+            'toolCall': {'name': 'mcp__tower_orchestration__tower_dispatch_tasks', 'kind': 'other', 'rawInput': {}},
+        }})
+        self.assertEqual(u_outcomes[0][1], {'outcome': 'selected', 'optionId': 'deny1'})
 
     def test_claude_temp_config_and_finally_cleanup(self):
         with tempfile.TemporaryDirectory() as cwd:
