@@ -17,6 +17,10 @@ from tatai import paths, storage
 from tatai.core import team_orchestrator, teams
 from tatai.core.board import Board
 from tatai.core.followup_state import session_busy
+from contextlib import closing
+from tatai.core.orchestration import runtime_bridge as bridge
+from tatai.core.orchestration.contracts import DeliveryState, NodeStatus, RunRecord, RunStatus, TaskNode
+from tatai.core.orchestration.store import OrchestrationStore
 
 
 def _wait_until(predicate, timeout=6.0, interval=0.03):
@@ -226,6 +230,69 @@ class TeamRestartAutoResumeTests(unittest.TestCase):
         final_st = teams.get_team_session(sid)['state']
         self.assertIsNone(final_st.get('inflight_checkpoint'))
         self.assertEqual(final_st.get('restart_recovery_attempts'), [])
+
+    def test_plain_ops_checkpoint_and_sqlite_node_auto_resume_after_restart(self):
+        for key in ('action_mode', 'task_kind'):
+            with self.subTest(key=key):
+                sid = self._seed_created_session()
+                cp = dict(dynamic_resume_role_id='coder', pending_instruction='核对已有进展', updated_at=time.time(),
+                          active_roles=[{'role_id': 'coder', key: 'ops', 'permission_mode': 'write'}])
+                teams.update_team_state(sid, status='running', active_role_id='coder', inflight_checkpoint=cp,
+                                        active_roles=cp['active_roles'])
+                effect = bridge.classify_checkpoint_side_effect({}, {key: 'ops', 'permission_mode': 'write'})
+                with closing(OrchestrationStore(self.data / 'orchestration.sqlite3')) as store:
+                    store.create_run(RunRecord(sid + ':run', sid))
+                    store.add_nodes(sid + ':run', [TaskNode(sid + ':node', task_kind='ops',
+                        status=NodeStatus.RUNNING, side_effect_class=effect)])
+                with patch.object(team_orchestrator, '_ensure_native_resume_watcher') as watch:
+                    team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+                state = teams.get_team_session(sid)['state']
+                self.assertEqual(state['checkpoint']['kind'], 'service_restart')
+                self.assertIn(sid, watch.call_args.args[1])
+                seen = []
+                def run_dynamic(*args, resume_frame, **kwargs):
+                    seen.append(resume_frame.get('restart_context', ''))
+                    return 'completed'
+                with patch.object(team_orchestrator, '_run_dynamic_flow', side_effect=run_dynamic):
+                    team_orchestrator.start_team_turn(self.board, sid, resume_checkpoint=True)
+                    self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+                self.assertEqual(len(seen), 1)
+                self.assertIn('先只读核对', seen[0])
+                self.assertIn('外部平台/页面', seen[0])
+                self.assertIn('重复提交', seen[0])
+
+    def test_human_recovery_resume_or_new_prompt_unlocks_sqlite_pause(self):
+        for resume in (True, False):
+            with self.subTest(resume=resume):
+                sid = self._seed_created_session()
+                cp = dict(self._seed_restart_pause(sid), kind='recovery_human_verify',
+                          dynamic_convergence_state={'marker': 'kept'}, worker_attaches={'coder': {'worker_sid': 'existing'}})
+                teams.update_team_state(sid, checkpoint=cp)
+                with closing(OrchestrationStore(self.data / 'orchestration.sqlite3')) as store:
+                    store.create_run(RunRecord(sid + ':run', sid, status=RunStatus.PAUSED,
+                                               delivery_state=DeliveryState.PAUSED_NEEDS_HUMAN))
+                    store.add_nodes(sid + ':run', [TaskNode(sid + ':node', status=NodeStatus.PAUSED_NEEDS_HUMAN,
+                                                          error='unknown receipt')])
+                seen = []
+                def run_dynamic(*args, resume_frame=None, **kwargs):
+                    seen.append(resume_frame)
+                    self.assertIsNone(teams.get_team_session(sid)['state']['checkpoint'])
+                    return 'completed'
+                with patch.object(bridge, 'clear_human_recovery_pause', wraps=bridge.clear_human_recovery_pause) as clear, \
+                     patch.object(team_orchestrator, '_run_dynamic_flow', side_effect=run_dynamic):
+                    team_orchestrator.start_team_turn(self.board, sid, resume_checkpoint=resume,
+                                                     prompt='' if resume else '继续核对进展')
+                    self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+                    clear.assert_called_once_with(sid)
+                self.assertEqual(len(seen), 1)
+                if resume:
+                    self.assertEqual(seen[0]['convergence_state'], cp['dynamic_convergence_state'])
+                    self.assertEqual(seen[0]['worker_attaches'], cp['worker_attaches'])
+                with closing(OrchestrationStore(self.data / 'orchestration.sqlite3')) as store:
+                    self.assertEqual(store.get_node(sid + ':node').status, NodeStatus.PENDING)
+                    self.assertEqual(store.get_node(sid + ':node').error, '')
+                    self.assertEqual(store.get_run(sid + ':run').delivery_state, DeliveryState.IN_PROGRESS)
+                    self.assertEqual(store.get_run(sid + ':run').status, RunStatus.RUNNING)
 
     def test_manual_checkpoint_resumes_reset_stage_budget_and_auto_resumes_keep_it(self):
         cases = (
@@ -588,7 +655,7 @@ class TeamRestartAutoResumeTests(unittest.TestCase):
             self.assertEqual(root_sid, sid)
             self.assertEqual(kwargs['root_req_id'], request_id)
             self.assertEqual(teams.get_team_session(sid)['state']['active_internal_worktree_task'], 'resolve_conflict')
-            self.assertIn('请先核对当前工作区已有进展', instruction)
+            self.assertIn('请先只读核对当前工作区或外部平台/页面已有进展', instruction)
             self.assertFalse(cfg['final_gate']['enabled'])
             return 'completed'
 

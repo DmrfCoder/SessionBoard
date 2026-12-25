@@ -1074,6 +1074,11 @@ def reconcile_interrupted_team_sessions(board):
         info = teams.get_team_session(root_sid)
         cfg = (info or {}).get('config') or {}
         st = (info or {}).get('state') or {}
+        if st.get('aiden_degraded_channels') or st.get('aiden_degraded_models'):
+            recovered = _reconcile_session_aiden_recovery_for_new_turn(root_sid)
+            if recovered['unlocked_channels'] or recovered['unlocked_models']:
+                board_changed = True
+                st = (teams.get_team_session(root_sid) or {}).get('state') or st
         async_rev = st.get('async_review_state')
         if isinstance(async_rev, dict) and async_rev.get('status') in {'running', 'queued', 'pending'}:
             from tatai.core import async_code_review
@@ -1097,12 +1102,19 @@ def reconcile_interrupted_team_sessions(board):
             if runtime_bridge.needs_external_recovery(root_sid, recovery_cp, recovery_role):
                 recovery = runtime_bridge.evaluate_restart_recovery(root_sid, recovery_cp, recovery_role)
                 if not recovery['safe_to_resume']:
-                    cp = dict(recovery_cp, kind='recovery_human_verify', reason=recovery['reason'])
+                    resume_role = recovery_role or recovery_roles.get(teams.coordinator_role_id(cfg)) or {}
+                    cp = dict(recovery_cp, kind='recovery_human_verify', reason=recovery['reason'],
+                              checkpoint_id=uuid.uuid4().hex[:12], paused_at=now,
+                              next_role_id=resume_role.get('id'), next_role_name=resume_role.get('name'),
+                              next_role_mention=resume_role.get('mention'))
                     cp.pop('auto_resume_at', None)
                     cp.pop('auto_resume_until', None)
                     teams.update_team_state(root_sid, status='paused_checkpoint', checkpoint=cp,
-                                            inflight_checkpoint=None, turn_id=None, phase_label='待核验外部回执')
-                    teams.append_ledger_entry(root_sid, 'checkpoint', recovery['reason'], meta=cp)
+                                            inflight_checkpoint=None, turn_id=None, phase_label='待核验外部回执',
+                                            active_role_id=None, active_role_name=None, active_role_host=None,
+                                            active_worker_sid=None, active_roles=[], active_harness=None)
+                    teams.append_ledger_entry(root_sid, 'checkpoint', recovery['reason'],
+                                              role_id=resume_role['id'] if resume_role else None, meta=cp)
                     board_changed |= _settle_team_board_session(board, root_sid, now=now,
                         event='team_turn_paused', stale_only=True)
                     reconciled += 1
@@ -2776,7 +2788,7 @@ def _get_session_aiden_degradation(root_sid):
 
 
 def _mark_session_aiden_degraded(root_sid, *, channel=None, model=None, reason=None, at=None):
-    """Record Aiden gateway degradation and timestamp for `root_sid` until passive recovery unlocks it on a new turn."""
+    """Record Aiden gateway degradation and timestamp for `root_sid` until boundary recovery unlocks it."""
     if not root_sid or (not channel and not model):
         return
     clean_ch = str(channel).strip().lower() if isinstance(channel, str) and channel.strip() else None
@@ -2789,21 +2801,25 @@ def _mark_session_aiden_degraded(root_sid, *, channel=None, model=None, reason=N
         with _parallel_state_lock:
             channels, models, channel_at, model_at = _get_session_aiden_degradation_details(root_sid)
             updates = {}
+            sticky_skip = clean_reason in {'session_degraded', 'excluded'}
             if clean_ch:
-                if clean_ch not in channels:
+                already_locked = clean_ch in channels
+                if not already_locked:
                     channels.add(clean_ch)
                     updates['aiden_degraded_channels'] = sorted(channels)
-                if ts > channel_at.get(clean_ch, 0.0):
+                if not (sticky_skip and already_locked) and ts > channel_at.get(clean_ch, 0.0):
                     channel_at[clean_ch] = ts
                     updates['aiden_degraded_channel_at'] = dict(channel_at)
             if clean_model:
-                if clean_model not in models:
+                already_locked = clean_model in models
+                if not already_locked:
                     models.add(clean_model)
                     updates['aiden_degraded_models'] = sorted(models)
-                if ts > model_at.get(clean_model, 0.0):
+                if not (sticky_skip and already_locked) and ts > model_at.get(clean_model, 0.0):
                     model_at[clean_model] = ts
                     updates['aiden_degraded_model_at'] = dict(model_at)
-            if clean_reason:
+            state = (teams.get_team_session(root_sid) or {}).get('state') or {}
+            if clean_reason and not (sticky_skip and state.get('aiden_degraded_reason')):
                 updates['aiden_degraded_reason'] = clean_reason
             if updates:
                 teams.update_team_state(root_sid, **updates)
@@ -2811,8 +2827,14 @@ def _mark_session_aiden_degraded(root_sid, *, channel=None, model=None, reason=N
         _LOG.debug('Unable to persist session-sticky Aiden degradation for %s', root_sid, exc_info=True)
 
 
+def _is_non_recoverable_aiden_policy_reason(reason):
+    """Gateway liveness cannot establish recovery from a policy rejection."""
+    text = str(reason or '').lower()
+    return any(marker in text for marker in ('409', '隐私合规', 'privacy', 'compliance'))
+
+
 def _reconcile_session_aiden_recovery_for_new_turn(root_sid):
-    """Passively unlock degraded Aiden channels/models at the start of a new user turn when newer recovery evidence exists."""
+    """Unlock at turn/restart boundaries using newer evidence or read-only gateway preflight."""
     if not root_sid:
         return {'unlocked_channels': [], 'unlocked_models': []}
     try:
@@ -2844,6 +2866,54 @@ def _reconcile_session_aiden_recovery_for_new_turn(root_sid):
                 )
                 if (model_recovered or channel_wide_recovered) and not app_server_bridge.is_aiden_model_in_cooldown(m):
                     unlocked_models.append(m)
+            state = (teams.get_team_session(root_sid) or {}).get('state') or {}
+            if (not _is_non_recoverable_aiden_policy_reason(state.get('aiden_degraded_reason'))
+                    and (len(unlocked_channels) < len(channels) or len(unlocked_models) < len(models))
+                    and app_server_bridge._read_aiden_gw_config()):
+                probed_models = []
+                probed_channels = []
+                for m in sorted(models - set(unlocked_models)):
+                    if app_server_bridge.is_aiden_model_in_cooldown(m):
+                        continue
+                    if app_server_bridge.resolve_aiden_model_availability(m, ensure_running=False).get('available'):
+                        unlocked_models.append(m)
+                        probed_models.append(m)
+                for ch in sorted(channels - set(unlocked_channels)):
+                    available = False
+                    if ch == 'aiden_gemini':
+                        if not app_server_bridge.is_aiden_model_in_cooldown(app_server_bridge.AIDEN_GEMINI_MODEL):
+                            available = app_server_bridge.resolve_aiden_gemini_route(ensure_running=False).get('available')
+                    elif ch == 'aiden_codex':
+                        codex_models = {m for m in models if app_server_bridge.aiden_channel_for_model(m) == ch}
+                        available = bool(codex_models.intersection(unlocked_models))
+                        if not available:
+                            cfg = (teams.get_team_session(root_sid) or {}).get('config') or {}
+                            explicit_models = set()
+                            for role in cfg.get('roles') or []:
+                                model = role.get('model') or ''
+                                provider, wire = app_server_bridge.parse_model_spec(model)
+                                if (wire and (role.get('model_provider') or provider) == app_server_bridge.AIDEN_GW_PROVIDER
+                                        and app_server_bridge.aiden_channel_for_model(
+                                            f'{app_server_bridge.AIDEN_GW_PROVIDER}/{wire}') == ch):
+                                    explicit_models.add(f'{app_server_bridge.AIDEN_GW_PROVIDER}/{wire}')
+                            if explicit_models:
+                                for m in sorted(explicit_models - codex_models):
+                                    if (not app_server_bridge.is_aiden_model_in_cooldown(m)
+                                            and app_server_bridge.resolve_aiden_model_availability(
+                                                m, ensure_running=False).get('available')):
+                                        available = True
+                                        probed_models.append(m)
+                                        break
+                            elif not codex_models:
+                                route = app_server_bridge.resolve_aiden_61_route(ensure_running=False)
+                                available = route.get('provider') == app_server_bridge.AIDEN_GW_PROVIDER
+                    if available:
+                        unlocked_channels.append(ch)
+                        probed_channels.append(ch)
+                for m in probed_models:
+                    app_server_bridge.record_aiden_recovery(model=m, reason='probe')
+                for ch in probed_channels:
+                    app_server_bridge.record_aiden_recovery(channel=ch, reason='probe')
             if not unlocked_channels and not unlocked_models:
                 return {'unlocked_channels': [], 'unlocked_models': []}
             for ch in unlocked_channels:
@@ -6117,15 +6187,18 @@ def _resolve_explicit_aiden_role(root_sid, role, targets, start=0):
                             codex_profile=target.get('codex_profile') or '')
             if reason != 'no_aiden_gw':
                 selected.update(aiden_fallback_from=primary_model, aiden_route_tier='official')
-                _mark_session_aiden_degraded(root_sid, channel='aiden_codex', model=primary_model, reason=reason)
+                if reason not in {'session_degraded', 'excluded'}:
+                    _mark_session_aiden_degraded(root_sid, channel='aiden_codex', model=primary_model, reason=reason)
         return selected, index, reason
     raise RuntimeError(f"@{role.get('mention') or role['id']} 没有可用的角色备用通道")
 
 
 def _record_explicit_aiden_fallback(board, root_sid, role, from_model, reason):
     try:
-        teams.append_ledger_entry(root_sid, 'system',
-            f"@{role.get('mention') or role['id']} 网关暂不可用，本步切至 {role['model']} 继续执行。",
+        message = (f"@{role.get('mention') or role['id']} 本轮已降级至 {role['model']} 继续执行。"
+                   if str(reason) in {'session_degraded', 'excluded'} else
+                   f"@{role.get('mention') or role['id']} 网关暂不可用，本步切至 {role['model']} 继续执行。")
+        teams.append_ledger_entry(root_sid, 'system', message,
             role_id=role['id'], meta=dict(kind='aiden_model_fallback', from_model=from_model,
                 to_model=role['model'], to_tier=role.get('aiden_route_tier'), reason=str(reason)[:160],
                 session_sticky_degraded=True))
@@ -15173,7 +15246,7 @@ def start_team_turn(
             has_pending_wave=bool(checkpoint.get('has_pending_wave')),
         )
     is_design_cp_reply = design_reply_intent in {'approve', 'approve_with_revision', 'revise', 'cancel'}
-    if not (resume_checkpoint or is_design_cp_reply or is_post_deploy_report):
+    if not is_post_deploy_report:
         _reconcile_session_aiden_recovery_for_new_turn(root_session_id)
 
     try:
@@ -15386,8 +15459,11 @@ def start_team_turn(
             if stop_event.is_set():
                 raise InterruptedError('这条协同任务已在看板上停止')
             if checkpoint.get('kind') in {
-                'service_restart', 'design_confirm', 'desktop_question_resume', _GOAL_CATCHUP_CHECKPOINT,
+                'service_restart', 'recovery_human_verify', 'design_confirm', 'desktop_question_resume', _GOAL_CATCHUP_CHECKPOINT,
             } and (resume_checkpoint or is_design_cp_reply):
+                state_updates['checkpoint'] = None
+            if checkpoint.get('kind') == 'recovery_human_verify' and (resume_checkpoint or record_user_entry):
+                runtime_bridge.clear_human_recovery_pause(root_session_id)
                 state_updates['checkpoint'] = None
             teams.update_team_state(root_session_id, **state_updates)
             if resume_checkpoint and checkpoint.get('kind') == 'design_confirm':
@@ -15728,8 +15804,8 @@ def start_team_turn(
                     root, batch = worktree_integrator.active_deploy_batch_for_session(board, root_session_id)
                     context = (
                         worktree_integrator.build_deploy_restart_resume_context(board, root, batch)
-                        if batch else '【Tower 重启自动续跑】本轮此前因 Tower 服务重启中断，请先核对当前工作区已有进展，'
-                        '避免重复已完成改动，直接继续完成未竟步骤。'
+                        if batch else '【Tower 重启自动续跑】本轮此前因 Tower 服务重启中断，请先只读核对当前工作区或外部平台/页面已有进展，'
+                        '避免重复已完成改动或重复提交，核实后再继续完成未竟步骤。'
                     )
                     # The worker attach path consumes the existing result without sending this prompt.
                     restart_context = f'\n\n{context}' if context else ''
@@ -15752,14 +15828,14 @@ def start_team_turn(
                         cp.get('dynamic_convergence_state')
                         if checkpoint_kind in {
                             'hop_limit_guard', 'harness_unavailable', 'company_channel',
-                            'service_restart', 'design_confirm', 'delegation_parse_error', _GOAL_CATCHUP_CHECKPOINT,
+                            'service_restart', 'recovery_human_verify', 'design_confirm', 'delegation_parse_error', _GOAL_CATCHUP_CHECKPOINT,
                         } else None
                     )
                     if resume_guard_kind == 'convergence_guard':
                         convergence_state = None
                     saved_attaches = (
                         dict(cp.get('worker_attaches') or {})
-                        if checkpoint_kind in {'service_restart', 'desktop_question_resume'} and isinstance(cp.get('worker_attaches'), dict) else {}
+                        if checkpoint_kind in {'service_restart', 'recovery_human_verify', 'desktop_question_resume'} and isinstance(cp.get('worker_attaches'), dict) else {}
                     )
                     dyn_role = next(
                         (r for r in cur_roles if r['id'] == cp['dynamic_resume_role_id']),
@@ -15881,7 +15957,7 @@ def start_team_turn(
                         worker_executor=worker_executor,
                         resume_worker_attaches=(
                             dict(cp.get('worker_attaches') or {})
-                            if cp.get('kind') in {'service_restart', 'desktop_question_resume'} and isinstance(cp.get('worker_attaches'), dict) else None
+                            if cp.get('kind') in {'service_restart', 'recovery_human_verify', 'desktop_question_resume'} and isinstance(cp.get('worker_attaches'), dict) else None
                         ),
                     )
             else:

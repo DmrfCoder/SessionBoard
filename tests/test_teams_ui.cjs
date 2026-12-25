@@ -394,6 +394,53 @@ test('sticky composer placeholder is confined to idle dynamic team input', () =>
   assert.equal(render(task), '输入消息，继续追问…');
 });
 
+test('external recovery verification has dedicated checkpoint, composer and headline copy', () => {
+  const ctx = vm.createContext({document: sandbox.document});
+  vm.runInContext(teamsSrc, ctx);
+  for (const [mention, roleId, roleName] of [[undefined, undefined, undefined], ['coder', 'next-coder', undefined], ['coder', 'next-coder', '编码工程师']]) {
+    const checkpoint = {
+      kind: 'recovery_human_verify', checkpoint_id: 'cp-verify',
+      next_role_mention: mention, next_role_id: roleId, next_role_name: roleName,
+      blocked_role_id: 'stale-role', blocked_role_name: '过期阻塞角色',
+      // Stale channel metadata must not turn this pause into a desktop connection prompt.
+      blocked_role_mention: 'stale',
+    };
+    const task = {session_id: 'team-verify', status: 'completed',
+      team: {enabled: true, status: 'paused_checkpoint', checkpoint}};
+    ctx.tasks = [task];
+    const action = mention ? '已核验，交由 @coder 继续' : '已核验，继续执行';
+    for (const kind of ['checkpoint', 'recovery_human_verify']) {
+      for (const detail of [
+        {text: '页面已有提交，请核对回执', reason: '重启前结果未知', expected: '页面已有提交，请核对回执'},
+        {reason: '重启前结果未知', expected: '重启前结果未知'},
+        {expected: '服务重启时检测到显式外部操作结果不明，请核对当前状态后继续。'},
+      ]) {
+        const item = {text: detail.text, team_meta: {...checkpoint, kind,
+          checkpoint_kind: kind === 'checkpoint' ? checkpoint.kind : undefined, reason: detail.reason}};
+        const card = ctx.renderTeamEventCard(item, task.session_id);
+        assert.match(card.className, /team-checkpoint-card is-warning/);
+        assert.equal(findElement(card, node => node.className === 'team-checkpoint-title').textContent, '外部操作结果待核验');
+        assert.equal(findElement(card, node => node.className === 'team-checkpoint-body').children[1].textContent, detail.expected);
+        assert.equal(collectButtons(card).length, 1);
+        assert.equal(collectButtons(card)[0].textContent, action);
+        assert.doesNotMatch(collectText(card), /阶段「」|@下一角色|连接桌面端/);
+      }
+    }
+    const summary = ctx.teamStateSummaryText(task);
+    assert.equal(summary, `检测到显式外部操作在重启时结果不明；核验后点击上方「${action}」恢复，或在下方补充说明继续。`);
+    const flow = ctx.buildTeamFlowModel(task, []);
+    assert.equal(flow.headline, '已暂停：待核验外部操作回执');
+    const paused = flow.nodes.find(node => node.state === 'paused');
+    assert.ok(paused);
+    assert.equal(paused.subtext, '外部操作待核验');
+    assert.equal(paused.role_name, roleName || '外部核验');
+    assert.equal(paused.mention, mention || '');
+    assert.equal(paused.role_id, roleId || '');
+    assert.doesNotMatch([paused.subtext, paused.role_name, paused.mention].join(' '), /桌面端|下一角色|过期阻塞角色|stale/);
+    assert.doesNotMatch(summary + flow.headline, /阶段「」|@下一角色|连接桌面端/);
+  }
+});
+
 test('service restart recovery appears only for the current paused checkpoint', () => {
   const ctx = vm.createContext({document: sandbox.document});
   vm.runInContext(teamsSrc, ctx);

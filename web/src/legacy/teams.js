@@ -2308,7 +2308,7 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
     return card;
   }
 
-  if (tm.kind === 'checkpoint' || tm.kind === 'design_confirm') {
+  if (tm.kind === 'checkpoint' || tm.kind === 'design_confirm' || tm.kind === 'recovery_human_verify') {
     const cpKind = tm.kind === 'design_confirm'
       ? 'design_confirm'
       : (tm.checkpoint_kind || (tm.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm'));
@@ -2317,6 +2317,7 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
     const isHarnessPause = cpKind === 'harness_unavailable';
     const isCompanyPause = cpKind === 'company_channel';
     const isServiceRestart = cpKind === 'service_restart';
+    const isRecoveryHumanVerify = tm.kind === 'recovery_human_verify' || cpKind === 'recovery_human_verify';
     const isConvergencePause = cpKind === 'convergence_guard';
     const isHopLimitPause = cpKind === 'hop_limit_guard';
     const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
@@ -2333,7 +2334,7 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
       return card;
     }
     card.className = 'team-checkpoint-card'
-      + ((isParseError || isHarnessPause || isCompanyPause || isServiceRestart || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
+      + ((isParseError || isHarnessPause || isCompanyPause || isServiceRestart || isRecoveryHumanVerify || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
     const textWrap = document.createElement('div');
     textWrap.className = 'team-checkpoint-body';
     if (isParseError) {
@@ -2342,6 +2343,13 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
       title.textContent = delegationParseUiText('delegationParseError');
       const detail = document.createElement('div');
       detail.textContent = tm.reason || activeCp?.reason || item.text || '';
+      textWrap.append(title, detail);
+    } else if (isRecoveryHumanVerify) {
+      const title = document.createElement('div');
+      title.className = 'team-checkpoint-title';
+      title.textContent = '外部操作结果待核验';
+      const detail = document.createElement('div');
+      detail.textContent = item.text || tm.reason || '服务重启时检测到显式外部操作结果不明，请核对当前状态后继续。';
       textWrap.append(title, detail);
     } else if (isServiceRestart) {
       const title = document.createElement('div');
@@ -2454,6 +2462,15 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
         btn.type = 'button';
         btn.className = 'send';
         btn.textContent = delegationParseUiText('redelegate');
+        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn, card}));
+        act.append(btn);
+      } else if (isRecoveryHumanVerify) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'send';
+        btn.textContent = tm.next_role_mention
+          ? `已核验，交由 @${tm.next_role_mention} 继续`
+          : '已核验，继续执行';
         btn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '', '', {btn, card}));
         act.append(btn);
       } else if (isServiceRestart) {
@@ -3232,6 +3249,10 @@ function teamStateSummaryText(task) {
           ? `返修闭环连续${stallRounds}轮未收敛`
           : `${whoLabel}连续${stallRounds}轮未见新进展`;
       return `${stallSummary}已自动暂停，可点击上方「继续执行下一轮」放行，或在下方输入指令收口。`;
+    }
+    if (cp.kind === 'recovery_human_verify') {
+      const action = cp.next_role_mention ? `已核验，交由 @${cp.next_role_mention} 继续` : '已核验，继续执行';
+      return `检测到显式外部操作在重启时结果不明；核验后点击上方「${action}」恢复，或在下方补充说明继续。`;
     }
     if (cp.kind === 'service_restart') {
       const who = cp.next_role_name || (cp.next_role_mention ? `@${cp.next_role_mention}` : '断点环节');
@@ -4082,17 +4103,18 @@ function buildTeamFlowModel(task, msgs) {
     const isConvergencePause = cp.kind === 'convergence_guard';
     const isServiceRestart = cp.kind === 'service_restart';
     const isCompanyPause = cp.kind === 'company_channel';
+    const isRecoveryHumanVerify = cp.kind === 'recovery_human_verify';
     const isHarnessPause = cp.kind === 'harness_unavailable'
       || (!!cp.blocked_role_mention && !isParseError && !isCompanyPause && !isDesignConfirm
-        && !isHopLimitPause && !isConvergencePause && !isServiceRestart);
+        && !isHopLimitPause && !isConvergencePause && !isServiceRestart && !isRecoveryHumanVerify);
     const convergenceSubtext = cp.stall_kind === 'external_wait_stall'
       ? '外部无变化 · 已止损'
       : cp.stall_kind === 'rework_loop' ? '返修未收敛 · 已止损' : '连续无进展 · 已止损';
     const hopLimitSubtext = cp.hop_limit_kind === 'safety_cap'
       ? '安全上限触顶 · 待追加'
       : (cp.hop_limit_kind === 'stage_budget' ? '高额 Token 兜底 · 待确认' : '预算触顶 · 待追加');
-    const pausedRoleId = cp.blocked_role_id || cp.next_role_id || '';
-    const pausedMention = cp.blocked_role_mention || cp.next_role_mention || (isDesignConfirm ? normalizeTeamMention(cp.design_coordinator_mention || '3-1') : '');
+    const pausedRoleId = isRecoveryHumanVerify ? (cp.next_role_id || '') : (cp.blocked_role_id || cp.next_role_id || '');
+    const pausedMention = isRecoveryHumanVerify ? (cp.next_role_mention || '') : cp.blocked_role_mention || cp.next_role_mention || (isDesignConfirm ? normalizeTeamMention(cp.design_coordinator_mention || '3-1') : '');
     const pausedRole = roleById.get(pausedRoleId) || allRoles.find((r) => r.mention === pausedMention);
     const pausedLevel = teamRoleLevel(cp.routing_meta) || teamRoleLevel(cp) || teamRoleLevel(pausedRole);
     if (pausedRole?.id) visitedIds.add(pausedRole.id);
@@ -4102,15 +4124,15 @@ function buildTeamFlowModel(task, msgs) {
     nodes.push({
       type: 'node',
       state: 'paused',
-      role_id: pausedRole?.id || pausedRoleId,
-      role_name: cp.blocked_role_name || cp.next_role_name || pausedRole?.name || (isDesignConfirm ? '方案设计' : '下一角色'),
-      mention: pausedMention || pausedRole?.mention || '',
-      host: cp.blocked_host || pausedRole?.host || 'codex',
+      role_id: isRecoveryHumanVerify ? pausedRoleId : (pausedRole?.id || pausedRoleId),
+      role_name: isRecoveryHumanVerify ? (cp.next_role_name || '外部核验') : cp.blocked_role_name || cp.next_role_name || pausedRole?.name || (isDesignConfirm ? '方案设计' : '下一角色'),
+      mention: isRecoveryHumanVerify ? pausedMention : (pausedMention || pausedRole?.mention || ''),
+      host: (!isRecoveryHumanVerify && cp.blocked_host) || pausedRole?.host || 'codex',
       color: pausedRole?.color || '',
       level: pausedLevel,
       phase_label: pendingHandoff?.escalate || isTeamEscalation(cp) ? TEAM_ESCALATE_LABEL
         : (teamActionLabel(cp.routing_meta, pausedLevel) || teamActionLabel(cp, pausedLevel)),
-      subtext: isParseError ? delegationParseUiText('redelegate') : isCompanyPause ? companyPauseTitle(cp) : isDesignConfirm ? '方案待确认' : isServiceRestart ? '重启恢复中 · 自动续跑' : isHarnessPause ? '等待桌面端/切换 CLI' : isHopLimitPause ? hopLimitSubtext : isConvergencePause ? convergenceSubtext : '等待确认继续',
+      subtext: isRecoveryHumanVerify ? '外部操作待核验' : isParseError ? delegationParseUiText('redelegate') : isCompanyPause ? companyPauseTitle(cp) : isDesignConfirm ? '方案待确认' : isServiceRestart ? '重启恢复中 · 自动续跑' : isHarnessPause ? '等待桌面端/切换 CLI' : isHopLimitPause ? hopLimitSubtext : isConvergencePause ? convergenceSubtext : '等待确认继续',
       title: isCompanyPause ? `${companyPauseTitle(cp)}。${companyPauseResumeHint(cp)}` : cp.reason || (isDesignConfirm ? '方案待确认，等待确认后开始编码' : '当前阶段已暂停等待确认'),
     });
   }
@@ -4234,6 +4256,8 @@ function buildTeamFlowModel(task, msgs) {
     } else if (cpKind === 'design_confirm') {
       const reasonLabel = tm.checkpoint?.design_gate_reason ? designConfirmReasonLabel(tm.checkpoint.design_gate_reason) : '';
       headline = reasonLabel ? `方案待确认 · ${reasonLabel}` : '方案待确认：等待确认方案后开始编码';
+    } else if (cpKind === 'recovery_human_verify') {
+      headline = '已暂停：待核验外部操作回执';
     } else if (cpKind === 'service_restart') {
       headline = `重启恢复中：等待宿主就绪后自动从「${who}」续跑`;
     } else if (cpKind === 'company_channel') {
