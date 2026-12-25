@@ -468,7 +468,7 @@ export function createApprovals({
       }
       return t('approvals.conflictClosed', undefined, '该审批已被宿主撤回或取消，已自动同步最新状态');
     }
-    const via = viaLabel(ticket?.decided_by, t);
+    const via = viaLabel(ticket?.decided_by, t, ticket);
     return t('approvals.conflictAlreadyDecided', {via}, `该审批已被${via}处理，已自动同步最新结果`);
   }
 

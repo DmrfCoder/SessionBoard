@@ -1001,5 +1001,401 @@ class ExternalApprovalHandlerTests(StoreTestBase):
         self.assertEqual(self.handler.response[0], 404)
 
 
+class BusinessSyncDecisionTests(StoreTestBase):
+    SID = "11111111-1111-1111-1111-111111111111"
+
+    def binding(self, **overrides):
+        meta = {
+            "draft_id": "draft-sync-1",
+            "action_code": "A1",
+            "revision": 1,
+            "payload_sha256": "b" * 64,
+        }
+        meta.update(overrides)
+        return meta
+
+    def open_bound(self, **overrides):
+        params = dict(
+            session_id=self.SID,
+            title="确认发送飞书消息",
+            summary="请核对后发送",
+            metadata=self.binding(),
+        )
+        params.update(overrides)
+        return self.store.open_business(**params)
+
+    def test_sync_store_validates_business_only_session_and_full_binding(self):
+        host_ticket = self.open(session_id=self.SID)
+        res_host = self.store.sync_business_decision(
+            host_ticket["id"], "approve",
+            decided_by={"via": "feishu", "principal": "ou_1"},
+            expected_session_id=self.SID,
+            expected_metadata=self.binding(),
+        )
+        self.assertFalse(res_host.ok)
+        self.assertEqual(res_host.code, "forbidden")
+
+        missing = self.store.sync_business_decision(
+            "apr_" + "0" * 32, "approve",
+            decided_by={"via": "feishu", "principal": "ou_1"},
+            expected_session_id=self.SID,
+            expected_metadata=self.binding(),
+        )
+        self.assertEqual(missing.code, "not_found")
+
+        ticket = self.open_bound()
+        for bad_sid in (None, "", "22222222-2222-2222-2222-222222222222", 123):
+            res = self.store.sync_business_decision(
+                ticket["id"], "approve",
+                decided_by={"via": "feishu", "principal": "ou_1"},
+                expected_session_id=bad_sid,
+                expected_metadata=self.binding(),
+            )
+            self.assertEqual(res.code, "session_mismatch")
+
+        # Missing any required L1 key or mismatched value/type must fail with binding_mismatch
+        for key in model.REQUIRED_BUSINESS_METADATA_KEYS:
+            partial = self.binding()
+            del partial[key]
+            self.assertEqual(self.store.sync_business_decision(
+                ticket["id"], "approve",
+                decided_by={"via": "feishu", "principal": "ou_1"},
+                expected_session_id=self.SID,
+                expected_metadata=partial,
+            ).code, "binding_mismatch")
+            wrong = self.binding(**{key: "wrong-value"})
+            self.assertEqual(self.store.sync_business_decision(
+                ticket["id"], "approve",
+                decided_by={"via": "feishu", "principal": "ou_1"},
+                expected_session_id=self.SID,
+                expected_metadata=wrong,
+            ).code, "binding_mismatch")
+        self.assertEqual(self.store.sync_business_decision(
+            ticket["id"], "approve",
+            decided_by={"via": "feishu", "principal": "ou_1"},
+            expected_session_id=self.SID,
+            expected_metadata=self.binding(revision=True),
+        ).code, "binding_mismatch")
+        self.assertEqual(self.store.sync_business_decision(
+            ticket["id"], "approve",
+            decided_by={"via": "feishu", "principal": "ou_1"},
+            expected_session_id=self.SID,
+            expected_metadata="not-a-dict",
+        ).code, "binding_mismatch")
+        self.assertEqual(self.store.get(ticket["id"])["state"], "pending")
+
+    def test_sync_store_approve_reject_cancel_persist_and_emit_events(self):
+        events = []
+        self.store.subscribe(events.append)
+        cases = [
+            ("approve", "approved", "approve", "feishu", "ou_alice", "飞书卡片点击同意"),
+            ("reject", "denied", "reject", "remote", "remote_device:phone", "移动端拒绝"),
+            ("cancel", "cancelled", None, "system", "draft_reconciler", "草稿已作废"),
+            ("approve", "approved", "approve", "local", "local_tool:cli", ""),
+        ]
+        for decision, state, expected_decision, via, principal, reason in cases:
+            ticket = self.open_bound()
+            events.clear()
+            res = self.store.sync_business_decision(
+                ticket["id"], decision,
+                decided_by={"via": via, "principal": principal},
+                expected_session_id=self.SID,
+                expected_metadata=self.binding(),
+                reason=reason,
+            )
+            self.assertTrue(res.ok)
+            self.assertTrue(res.delivered)
+            self.assertEqual(res.ticket["state"], state)
+            self.assertEqual(res.ticket["decision"], expected_decision)
+            self.assertEqual(res.ticket["state_reason"], reason)
+            self.assertEqual(res.ticket["decided_by"]["via"], via)
+            self.assertEqual(res.ticket["decided_by"]["principal"], principal)
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["type"], "approval.updated")
+            self.assertEqual(events[0]["ticket"]["id"], ticket["id"])
+            self.assertEqual(events[0]["ticket"]["state"], state)
+            reloaded = self.make_store().get(ticket["id"])
+            self.assertEqual(reloaded, res.ticket)
+
+    def test_sync_store_invalid_inputs_and_atomic_preemption(self):
+        t1 = self.open_bound()
+        self.assertEqual(self.store.sync_business_decision(
+            t1["id"], "allow_once",
+            decided_by={"via": "feishu", "principal": "ou_1"},
+            expected_session_id=self.SID,
+            expected_metadata=self.binding(),
+        ).code, "invalid_decision")
+        self.assertEqual(self.store.sync_business_decision(
+            t1["id"], "approve",
+            decided_by={"via": "slack", "principal": "u1"},
+            expected_session_id=self.SID,
+            expected_metadata=self.binding(),
+        ).code, "invalid_decision")
+
+        # First writer wins via sync, second writer via decide or sync gets already_decided + winner snapshot
+        win = self.store.sync_business_decision(
+            t1["id"], "approve",
+            decided_by={"via": "feishu", "principal": "ou_winner"},
+            expected_session_id=self.SID,
+            expected_metadata=self.binding(),
+        )
+        self.assertTrue(win.ok)
+        lose_sync = self.store.sync_business_decision(
+            t1["id"], "reject",
+            decided_by={"via": "system", "principal": "sync"},
+            expected_session_id=self.SID,
+            expected_metadata=self.binding(),
+        )
+        self.assertFalse(lose_sync.ok)
+        self.assertEqual(lose_sync.code, "already_decided")
+        self.assertEqual(lose_sync.ticket, win.ticket)
+        lose_decide = self.store.decide(
+            t1["id"], "reject",
+            decided_by={"via": "local", "principal": "local_browser"},
+            expected_session_id=self.SID,
+            expected_metadata=self.binding(),
+        )
+        self.assertEqual(lose_decide.code, "already_decided")
+        self.assertEqual(lose_decide.ticket, win.ticket)
+
+        # Cancelled ticket returns closed on subsequent sync
+        t2 = self.open_bound()
+        cwin = self.store.sync_business_decision(
+            t2["id"], "cancel",
+            decided_by={"via": "system", "principal": "gc"},
+            expected_session_id=self.SID,
+            expected_metadata=self.binding(),
+            reason="上游撤销",
+        )
+        self.assertTrue(cwin.ok)
+        clase = self.store.sync_business_decision(
+            t2["id"], "approve",
+            decided_by={"via": "feishu", "principal": "ou_late"},
+            expected_session_id=self.SID,
+            expected_metadata=self.binding(),
+        )
+        self.assertEqual(clase.code, "closed")
+        self.assertEqual(clase.ticket, cwin.ticket)
+
+        # Expired ticket returns expired on sync
+        t3 = self.open_bound(expires_sec=5)
+        self.clock.now += 5
+        exp = self.store.sync_business_decision(
+            t3["id"], "approve",
+            decided_by={"via": "feishu", "principal": "ou_late"},
+            expected_session_id=self.SID,
+            expected_metadata=self.binding(),
+        )
+        self.assertFalse(exp.ok)
+        self.assertEqual(exp.code, "expired")
+        self.assertEqual(exp.ticket["state"], "expired")
+
+    def test_sync_and_decide_concurrent_race_has_single_winner(self):
+        ticket = self.open_bound()
+        barrier = threading.Barrier(6)
+        results = []
+        lock = threading.Lock()
+
+        def worker(idx):
+            barrier.wait()
+            if idx % 2 == 0:
+                res = self.store.sync_business_decision(
+                    ticket["id"], "approve" if idx == 0 else "reject",
+                    decided_by={"via": "feishu", "principal": f"ou_{idx}"},
+                    expected_session_id=self.SID,
+                    expected_metadata=self.binding(),
+                )
+            else:
+                res = self.store.decide(
+                    ticket["id"], "approve" if idx == 1 else "reject",
+                    decided_by={"via": "local", "principal": f"browser_{idx}"},
+                    expected_session_id=self.SID,
+                    expected_metadata=self.binding(),
+                )
+            with lock:
+                results.append(res)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        winners = [r for r in results if r.ok]
+        losers = [r for r in results if not r.ok]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(len(losers), 5)
+        self.assertTrue(all(r.code == "already_decided" and r.ticket == winners[0].ticket for r in losers))
+
+
+class BusinessSyncHandlerTests(StoreTestBase):
+    SID = "11111111-1111-1111-1111-111111111111"
+
+    def setUp(self):
+        super().setUp()
+        scripts_dir = str(ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+            self.addCleanup(lambda: sys.path.remove(scripts_dir) if scripts_dir in sys.path else None)
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tatai.web.handlers.permissions import PermissionHandlers
+        from tatai.web.handlers.peers import PeerHandlers
+        from tatai.web.auth import Principal
+
+        class TestHandler(PeerHandlers, PermissionHandlers):
+            def current_principal(inner):
+                return inner.principal
+
+            def valid_write_origin(inner):
+                return not inner.origin_error
+
+            def read_browser_json(inner, limit):
+                if inner.origin_error:
+                    raise PermissionError("origin")
+                return inner.payload
+
+            def send_json(inner, status, body):
+                inner.response = (status, body)
+
+        self.Principal = Principal
+        self.handler = TestHandler()
+        self.handler.path = "/api/approvals/test/sync"
+        self.handler.server = SimpleNamespace(
+            approvals=self.store,
+            lock=threading.Lock(),
+            sessions={self.SID: {}},
+            remote_status=lambda: {"agent_id": "local-id"},
+        )
+        self.handler.principal = Principal(kind="local_tool", authenticated=True, is_local=True, via="local")
+        self.handler.origin_error = False
+        self.handler.payload = {}
+        self.bump = patch("tatai.web.handlers.permissions._bump_board_events").start()
+        self.addCleanup(patch.stopall)
+
+    def binding(self, **overrides):
+        meta = {
+            "draft_id": "draft-http-1",
+            "action_code": "A1",
+            "revision": 1,
+            "payload_sha256": "c" * 64,
+        }
+        meta.update(overrides)
+        return meta
+
+    def sync_payload(self, **overrides):
+        body = {
+            "session_id": self.SID,
+            "metadata": self.binding(),
+            "decision": "approve",
+            "via": "feishu",
+            "principal": "ou_feishu_owner",
+            "reason": "飞书卡片确认",
+        }
+        body.update(overrides)
+        return body
+
+    def test_sync_handler_auth_validation_binding_preemption_and_sse_bump(self):
+        ticket = self.store.open_business(session_id=self.SID, title="审批", metadata=self.binding())
+        self.handler.payload = self.sync_payload()
+
+        # Unauthenticated -> 401
+        self.handler.principal = self.Principal(kind="unauthenticated", authenticated=False, is_local=False, via="remote")
+        self.handler.handle_post_approval_sync(ticket["id"])
+        self.assertEqual(self.handler.response[0], 401)
+
+        # Browser and share_guest -> 403
+        for kind, local in (("browser", True), ("share_guest", False)):
+            self.handler.principal = self.Principal(kind=kind, authenticated=True, is_local=local, via="local" if local else "share")
+            self.handler.handle_post_approval_sync(ticket["id"])
+            self.assertEqual(self.handler.response[0], 403)
+
+        # Strict payload validation as local_tool -> 400
+        self.handler.principal = self.Principal(kind="local_tool", authenticated=True, is_local=True, via="local")
+        bad_payloads = [
+            self.sync_payload(session_id=""),
+            self.sync_payload(metadata={}),
+            self.sync_payload(metadata={"draft_id": "draft-http-1", "action_code": "A1", "revision": 1}),
+            self.sync_payload(decision="allow_once"),
+            self.sync_payload(via="slack"),
+        ]
+        for bad in bad_payloads:
+            self.handler.payload = bad
+            self.handler.handle_post_approval_sync(ticket["id"])
+            self.assertEqual(self.handler.response[0], 400)
+
+        # Wrong session -> 403; wrong binding -> 409
+        self.handler.payload = self.sync_payload(session_id="22222222-2222-2222-2222-222222222222")
+        self.handler.handle_post_approval_sync(ticket["id"])
+        self.assertEqual(self.handler.response[0], 403)
+
+        self.handler.payload = self.sync_payload(metadata=self.binding(revision=2))
+        self.handler.handle_post_approval_sync(ticket["id"])
+        self.assertEqual(self.handler.response[0], 409)
+        self.assertEqual(self.handler.response[1]["code"], "binding_mismatch")
+
+        # Valid sync via remote_device with via="feishu" -> 200 and SSE bump
+        self.handler.principal = self.Principal(kind="remote_device", authenticated=True, is_local=False, via="remote", device_id="dev-1")
+        self.handler.payload = self.sync_payload()
+        self.handler.handle_post_approval_sync(ticket["id"])
+        status, body = self.handler.response
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["ticket"]["state"], "approved")
+        self.assertEqual(body["ticket"]["decided_by"]["via"], "feishu")
+        self.assertEqual(body["ticket"]["decided_by"]["principal"], "ou_feishu_owner")
+        self.assertEqual(body["ticket"]["actions"], [])
+        self.bump.assert_called_once_with(self.handler.server)
+
+        # Second sync is atomically rejected with 409 already_decided + winner snapshot
+        self.handler.payload = self.sync_payload(decision="reject", via="system")
+        self.handler.handle_post_approval_sync(ticket["id"])
+        self.assertEqual(self.handler.response[0], 409)
+        self.assertEqual(self.handler.response[1]["code"], "already_decided")
+        self.assertEqual(self.handler.response[1]["ticket"]["state"], "approved")
+
+    def test_node_sync_route_proxies_and_enforces_local_tool_auth(self):
+        from unittest.mock import patch
+        from tatai.web.routes import NODE_APPROVAL_SYNC_RE, APPROVAL_SYNC_PATH_RE
+        from tatai.remote.routes import find_route
+
+        ticket = self.store.open_business(session_id=self.SID, title="审批", metadata=self.binding())
+        self.assertIsNotNone(APPROVAL_SYNC_PATH_RE.fullmatch(f"/api/approvals/{ticket['id']}/sync"))
+        self.assertIsNotNone(NODE_APPROVAL_SYNC_RE.fullmatch(f"/api/nodes/mac/approvals/{ticket['id']}/sync"))
+        self.assertIsNotNone(find_route("POST", f"/api/approvals/{ticket['id']}/sync"))
+
+        # Browser forbidden on node sync
+        self.handler.principal = self.Principal(kind="browser", authenticated=True, is_local=True, via="local")
+        self.handler.path = f"/api/nodes/local/approvals/{ticket['id']}/sync"
+        self.handler.payload = self.sync_payload(decision="cancel", via="system", reason="外部取消")
+        self.handler.handle_node_approval_sync("local", ticket["id"])
+        self.assertEqual(self.handler.response[0], 403)
+
+        # local_tool delegates local alias to local handle_post_approval_sync
+        self.handler.principal = self.Principal(kind="local_tool", authenticated=True, is_local=True, via="local")
+        with patch("tatai.core.nodes.resolve_node_target", return_value=("local", None)):
+            self.handler.handle_node_approval_sync("local", ticket["id"])
+        self.assertEqual(self.handler.response[0], 200)
+        self.assertEqual(self.handler.response[1]["ticket"]["state"], "cancelled")
+        self.assertEqual(self.handler.response[1]["ticket"]["decided_by"]["via"], "system")
+
+        # Remote node alias forwards via _proxy_node_json to /api/approvals/<id>/sync
+        with patch("tatai.core.nodes._proxy_node_json", return_value=(200, {"ok": True, "node": "mac"})) as proxy_mock:
+            self.handler.handle_node_approval_sync("mac", ticket["id"])
+        self.assertEqual(self.handler.response[0], 200)
+        proxy_mock.assert_called_once()
+        args, kwargs = proxy_mock.call_args
+        self.assertEqual(args[1:4], ("mac", "POST", f"/api/approvals/{ticket['id']}/sync"))
+        self.assertEqual(kwargs["session_id"], self.SID)
+
+        # Peer HTTP proxy rejects browser on /api/approvals/<id>/sync and enforces local_tool
+        from tatai.web.routes import POST_ROUTES
+        self.assertTrue(any(pred(f"/api/approvals/{ticket['id']}/sync") for pred, _ in POST_ROUTES))
+        self.assertTrue(any(pred(f"/api/nodes/mac/approvals/{ticket['id']}/sync") for pred, _ in POST_ROUTES))
+        self.handler.principal = self.Principal(kind="browser", authenticated=True, is_local=True, via="local")
+        self.handler.path = f"/api/peers/peer1/api/approvals/{ticket['id']}/sync"
+        self.handler.handle_peer_proxy("POST", "peer1", f"/api/approvals/{ticket['id']}/sync")
+        self.assertEqual(self.handler.response[0], 403)
+
+
 if __name__ == '__main__':
     unittest.main()

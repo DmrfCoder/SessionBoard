@@ -305,6 +305,7 @@ ROUTES = (
           note='修改全局设置'),
     Route('POST', '/api/approvals', body=JSON, max_body=32 * KIB, note='创建业务授权票据'),
     Route('POST', '/api/approvals/' + TICKET_ID + '/decide', body=JSON, max_body=8 * KIB, note='审批票据决定'),
+    Route('POST', '/api/approvals/' + TICKET_ID + '/sync', body=JSON, max_body=8 * KIB, note='业务票据外部终态同步'),
     Route('POST', '/api/remote/pairing/requests/' + ATTEMPT_ID + '/confirm', body=JSON, max_body=1 * KIB,
           note='已配对设备确认新设备配对（11.6）'),
     Route('POST', '/api/remote/pairing/requests/' + ATTEMPT_ID + '/reject', body=JSON, max_body=1 * KIB,

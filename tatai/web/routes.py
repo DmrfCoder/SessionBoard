@@ -109,6 +109,7 @@ HUMAN_INPUTS_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a
 NODE_APPROVAL_CREATE_RE = re.compile(r'^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/approvals$')
 NODE_APPROVAL_DETAIL_RE = re.compile(r'^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/approvals/([A-Za-z0-9_-]{4,128})$')
 NODE_APPROVAL_DECIDE_RE = re.compile(r'^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/approvals/([A-Za-z0-9_-]{4,128})/decide$')
+NODE_APPROVAL_SYNC_RE = re.compile(r'^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/approvals/([A-Za-z0-9_-]{4,128})/sync$')
 NODE_HUMAN_INPUTS_RE = re.compile('^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/human-inputs$')
 ARCHIVE_BINDING_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/archive-binding$')
 IMAGE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/images/(\\d+)/(\\d+)$')
@@ -140,6 +141,7 @@ SESSION_PERMISSION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}
 NODE_APPROVALS_RE = re.compile(r'^/api/nodes/([a-z0-9][a-z0-9_-]{0,63})/approvals$')
 APPROVAL_TICKET_PATH_RE = re.compile('^/api/approvals/([A-Za-z0-9_-]{4,128})$')
 APPROVAL_DECIDE_PATH_RE = re.compile('^/api/approvals/([A-Za-z0-9_-]{4,128})/decide$')
+APPROVAL_SYNC_PATH_RE = re.compile('^/api/approvals/([A-Za-z0-9_-]{4,128})/sync$')
 FILE_PREVIEW_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/file$')
 FILE_RAW_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/file-raw$')
 REMOTE_PAIRING_CONFIRM_RE = re.compile('^/api/remote/pairing/requests/([A-Za-z0-9_-]{1,64})/confirm$')
@@ -3035,6 +3037,10 @@ def post_approval_decide(self, path, match):
     self.handle_post_approval_decide(match.group(1))
 
 
+def post_approval_sync(self, path, match):
+    self.handle_post_approval_sync(match.group(1))
+
+
 def get_auth_bootstrap(self, path, match):
     auth = getattr(self.server, 'auth', None)
     if auth is None:
@@ -3395,6 +3401,10 @@ def post_node_approval_decide(self, path, match):
     self.handle_node_approval_decide(match.group(1), match.group(2))
 
 
+def post_node_approval_sync(self, path, match):
+    self.handle_node_approval_sync(match.group(1), match.group(2))
+
+
 def get_node_human_inputs(self, path, match):
     self.handle_node_human_inputs(match.group(1), match.group(2))
 
@@ -3490,6 +3500,7 @@ POST_ROUTES = [
     (lambda path: path == '/api/approvals', post_approval_create),
     (lambda path: NODE_APPROVAL_CREATE_RE.fullmatch(path), post_node_approval_create),
     (lambda path: NODE_APPROVAL_DECIDE_RE.fullmatch(path), post_node_approval_decide),
+    (lambda path: NODE_APPROVAL_SYNC_RE.fullmatch(path), post_node_approval_sync),
     *CAPABILITY_POST_ROUTES,
     (lambda path: path == '/api/todo-sink/reconcile', post_todo_sink_reconcile),
     *EXTENSION_PANEL_POST_ROUTES,
@@ -3521,6 +3532,7 @@ POST_ROUTES = [
     (lambda path: CONFIRMATION_RESOLVE_PATH_RE.fullmatch(path), post_confirmation_resolve),
     (lambda path: path == '/api/approvals', post_approvals),
     (lambda path: APPROVAL_DECIDE_PATH_RE.fullmatch(path), post_approval_decide),
+    (lambda path: APPROVAL_SYNC_PATH_RE.fullmatch(path), post_approval_sync),
     (lambda path: APPROVAL_PATH_RE.fullmatch(path), post_approval),
     (lambda path: QUESTIONS_PATH_RE.fullmatch(path), post_questions),
     (lambda path: READ_PATH_RE.fullmatch(path), post_read),

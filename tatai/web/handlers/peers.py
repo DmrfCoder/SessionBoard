@@ -286,6 +286,10 @@ class PeerHandlers:
                 principal.authenticated is True and principal.kind == 'local_tool'):
             self.send_json(403, {'error': 'forbidden'})
             return
+        if method == 'POST' and inner_path.startswith('/api/approvals/') and inner_path.endswith('/sync') and not (
+                principal.authenticated is True and principal.kind == 'local_tool'):
+            self.send_json(403, {'error': 'forbidden'})
+            return
         if method == 'POST' and inner_path.startswith('/api/approvals/') and inner_path.endswith('/decide') and not (
                 principal.authenticated is True and principal.kind == 'browser'):
             self.send_json(403, {'error': 'forbidden'})
@@ -522,3 +526,7 @@ class PeerHandlers:
     def handle_node_approval_decide(self, node_alias, ticket_id):
         self._handle_node_evidence(cross_nodes.proxy_node_approval_decide, node_alias, args=(ticket_id,), decide=True,
                                    local_handler=lambda: self.handle_post_approval_decide(ticket_id))
+
+    def handle_node_approval_sync(self, node_alias, ticket_id):
+        self._handle_node_evidence(cross_nodes.proxy_node_approval_sync, node_alias, args=(ticket_id,), create=True,
+                                   local_handler=lambda: self.handle_post_approval_sync(ticket_id))

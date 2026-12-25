@@ -19,7 +19,8 @@ import {
   isRestartCancelled,
   isTerminalState,
   outcomeKeyForTicket,
-  viaLabel,
+  safeHttpUrl,
+  viaBadgeLabel,
 } from './constants.js';
 
 const ACTION_STYLE_CLASS = {
@@ -354,6 +355,100 @@ export function createApprovalCardsRenderer({
     return block;
   }
 
+  function buildBusinessPreviewBlock(ticket) {
+    const preview = ticket.metadata?.preview;
+    if (!preview || typeof preview !== 'object' || Array.isArray(preview)) return null;
+    const box = makeEl(doc, 'div', 'approval-business-preview');
+
+    const actionLabel = typeof preview.action_label === 'string' ? preview.action_label.trim() : '';
+    const targetText = typeof preview.target === 'string' ? preview.target.trim() : '';
+    if (actionLabel || targetText) {
+      const headRow = makeEl(doc, 'div', 'approval-preview-head');
+      if (actionLabel) headRow.append(makeEl(doc, 'span', 'approval-preview-action-badge', actionLabel));
+      if (targetText) headRow.append(makeEl(doc, 'span', 'approval-preview-target', targetText));
+      box.append(headRow);
+    }
+
+    const messageText = typeof preview.message_text === 'string' ? preview.message_text : '';
+    if (messageText.trim()) {
+      box.append(makeEl(doc, 'blockquote', 'approval-preview-quote', messageText));
+    }
+
+    if (Array.isArray(preview.items) && preview.items.length) {
+      const entries = [];
+      for (const item of preview.items) {
+        if (entries.length >= 10) break;
+        if (!item || typeof item !== 'object') continue;
+        const label = item.label === null || item.label === undefined ? '' : String(item.label).trim();
+        const value = item.value === null || item.value === undefined ? '' : String(item.value).trim();
+        if (!label && !value) continue;
+        entries.push({label, value});
+      }
+      if (entries.length) {
+        const table = makeEl(doc, 'div', 'approval-preview-items');
+        for (const entry of entries) {
+          const row = makeEl(doc, 'div', 'approval-preview-item');
+          row.append(makeEl(doc, 'span', 'approval-preview-item-label', entry.label));
+          row.append(makeEl(doc, 'span', 'approval-preview-item-value', entry.value));
+          table.append(row);
+        }
+        box.append(table);
+      }
+    }
+
+    const safeUrl = safeHttpUrl(preview.url);
+    if (safeUrl) {
+      const urlLabel = typeof preview.url_label === 'string' && preview.url_label.trim()
+        ? preview.url_label.trim()
+        : t('approvals.viewDetailLink', undefined, '查看详情');
+      const linkRow = makeEl(doc, 'div', 'approval-preview-link-row');
+      const link = makeEl(doc, 'a', 'approval-preview-link', urlLabel);
+      link.href = safeUrl;
+      link.setAttribute('href', safeUrl);
+      link.target = '_blank';
+      link.setAttribute('target', '_blank');
+      link.rel = 'noopener noreferrer';
+      link.setAttribute('rel', 'noopener noreferrer');
+      linkRow.append(link);
+      box.append(linkRow);
+    }
+
+    const riskNote = typeof preview.risk_note === 'string' ? preview.risk_note.trim() : '';
+    if (riskNote) {
+      const riskEl = makeEl(doc, 'div', 'approval-preview-risk', riskNote);
+      riskEl.setAttribute('role', 'note');
+      box.append(riskEl);
+    }
+
+    return box.children.length ? box : null;
+  }
+
+  function buildBusinessMainContent(ticket) {
+    const previewEl = buildBusinessPreviewBlock(ticket);
+    if (previewEl) return previewEl;
+    if (ticket.summary) return makeEl(doc, 'p', 'approval-summary', ticket.summary);
+    return null;
+  }
+
+  function buildBusinessTechDetails(ticket) {
+    const bindingBlock = buildBusinessBindingBlock(ticket);
+    if (!bindingBlock.children.length) return null;
+    const rawCode = ticket.metadata?.action_code;
+    const codeStr = rawCode !== undefined && rawCode !== null ? String(rawCode).trim() : '';
+    const rawRev = ticket.metadata?.revision;
+    const revText = rawRev !== undefined && rawRev !== null ? String(rawRev).trim() : '';
+    const revStr = revText ? (/^v/i.test(revText) ? revText : `v${revText}`) : '';
+    const tag = codeStr && revStr ? `#${codeStr}-${revStr}` : codeStr ? `#${codeStr}` : revStr;
+    const summaryText = tag
+      ? t('approvals.techDetailsSummaryTag', {tag}, `技术详情（${tag}）`)
+      : t('approvals.techDetailsSummary', undefined, '技术详情');
+    const details = makeEl(doc, 'details', 'approval-tech-details');
+    details.open = false;
+    details.append(makeEl(doc, 'summary', 'approval-tech-details-summary', summaryText));
+    details.append(bindingBlock);
+    return details;
+  }
+
   function buildPendingCard(ticket, permissionsSnapshot) {
     const business = isBusinessTicket(ticket);
     const card = makeEl(doc, 'article', 'approval-card is-pending' + (business ? ' is-business' : ''));
@@ -386,8 +481,8 @@ export function createApprovalCardsRenderer({
     card.append(makeEl(doc, 'h4', 'approval-title', ticket.title || ticket.tool || t('approvals.defaultTitle', undefined, '权限请求')));
 
     if (business) {
-      if (ticket.summary) card.append(makeEl(doc, 'p', 'approval-summary', ticket.summary));
-      card.append(buildBusinessBindingBlock(ticket));
+      const mainContent = buildBusinessMainContent(ticket);
+      if (mainContent) card.append(mainContent);
     } else {
       const body = buildDetailContent(ticket);
       if (body.children.length) card.append(body);
@@ -419,7 +514,7 @@ export function createApprovalCardsRenderer({
     for (const action of actions) {
       const external = isExternalTicket(ticket);
       const option = externalOptionMeta(ticket, action);
-      const externalClass = {'primary': 'is-primary', 'danger': 'is-danger', 'danger-outline': 'is-danger-outline', 'secondary': 'is-secondary'}[option.style]
+      const externalClass = {'primary': 'is-primary', 'danger': 'is-danger', 'danger-outline': 'is-danger-outline', 'secondary': 'is-secondary', 'ghost': 'is-ghost'}[option.style]
         || (/confirm|approve/i.test(action) ? 'is-primary' : /cancel|reject|deny/i.test(action) ? 'is-danger-outline' : 'is-secondary');
       const btn = makeEl(
         doc,
@@ -453,6 +548,11 @@ export function createApprovalCardsRenderer({
       actionsBar.append(btn);
     }
     card.append(actionsBar);
+
+    if (business) {
+      const techDetails = buildBusinessTechDetails(ticket);
+      if (techDetails) card.append(techDetails);
+    }
 
     if (!isExternalTicket(ticket) && actions.includes('deny_with_message') && denyFormOpenIds.has(ticket.id)) {
       const form = makeEl(doc, 'form', 'approval-deny-form');
@@ -584,7 +684,7 @@ export function createApprovalCardsRenderer({
     const baseOutcomeText = t(`approvals.outcomes.${outcomeKey}`, undefined, outcomeKey);
     const chosenLabel = ticket.state === 'decided' && ticket.decision ? externalOptionMeta(ticket, ticket.decision).label : '';
     const outcomeText = chosenLabel ? `${baseOutcomeText} · ${chosenLabel}` : baseOutcomeText;
-    const viaText = ticket.decided_by ? viaLabel(ticket.decided_by, t) : '';
+    const viaText = ticket.decided_by ? viaBadgeLabel(ticket.decided_by, t, ticket) : '';
     const deliveryFailed = !isBusinessTicket(ticket) && typeof ticket.delivery === 'string' && ticket.delivery.startsWith('failed');
 
     const summary = makeEl(doc, 'summary', 'approval-terminal-summary');
@@ -639,8 +739,10 @@ export function createApprovalCardsRenderer({
     body.append(resMeta);
 
     if (business) {
-      if (ticket.summary) body.append(makeEl(doc, 'p', 'approval-summary', ticket.summary));
-      body.append(buildBusinessBindingBlock(ticket));
+      const mainContent = buildBusinessMainContent(ticket);
+      if (mainContent) body.append(mainContent);
+      const techDetails = buildBusinessTechDetails(ticket);
+      if (techDetails) body.append(techDetails);
     } else {
       const detailContent = buildDetailContent(ticket);
       if (detailContent.children.length) body.append(detailContent);

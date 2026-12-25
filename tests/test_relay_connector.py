@@ -1449,6 +1449,7 @@ class WhitelistTest(unittest.TestCase):
             ('POST', '/api/antigravity-transport', (), j, k, routes.GLOBAL_SETTINGS),
             ('POST', '/api/approvals', (), j, 32 * k, None),
             ('POST', '/api/approvals/' + t + '/decide', (), j, 8 * k, None),
+            ('POST', '/api/approvals/' + t + '/sync', (), j, 8 * k, None),
             ('POST', '/api/remote/pairing/requests/' + a + '/confirm', (), j, k, None),
             ('POST', '/api/remote/pairing/requests/' + a + '/reject', (), j, k, None),
             ('POST', s + '/shares', (), j, 4 * k, None),
