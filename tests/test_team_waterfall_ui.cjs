@@ -441,3 +441,59 @@ test('bridge.js and shell.js both import teams/waterfall.js and mount Tatai.team
     assert.match(src, /\bteamWaterfall,/, `${name} must mount teamWaterfall on Tatai`);
   }
 });
+
+test('renderTeamWaterfallPanel renders control_channel badges, suppresses none/empty, and stays XSS-safe', async () => {
+  const {renderTeamWaterfallPanel} = await loadWaterfall();
+  const {ZH_CN} = await import('../web/src/i18n/zh-CN.js');
+  const {EN_US} = await import('../web/src/i18n/en-US.js');
+
+  assert.equal(ZH_CN.teams.waterfallChannelDesktopMcp, '桌面工具');
+  assert.equal(ZH_CN.teams.waterfallChannelCliMcp, '原生工具');
+  assert.equal(ZH_CN.teams.waterfallChannelLegacyTags, '标签回退');
+  assert.equal(EN_US.teams.waterfallChannelDesktopMcp, 'Desktop Tool');
+  assert.equal(EN_US.teams.waterfallChannelCliMcp, 'Native Tool');
+  assert.equal(EN_US.teams.waterfallChannelLegacyTags, 'Tag Fallback');
+
+  const xss = '<img src=x onerror="alert(1)"><script>evil()</script>';
+  const trace = {
+    runs: [
+      {
+        run_id: 'run_channels',
+        status: 'completed',
+        delivery_state: 'verified_deliverable',
+        total_duration_ms: 4000,
+        summary: {node_count: 6, total_input_tokens: 600, total_cached_input_tokens: 300, total_output_tokens: 120},
+        spans: [
+          {node_id: 'n_desktop', role_id: '3-1', task_kind: 'plan', status: 'completed', offset_ms: 0, duration_ms: 1000, control_channel: 'desktop_mcp'},
+          {node_id: 'n_cli', role_id: '2-1', task_kind: 'code', status: 'completed', offset_ms: 1000, duration_ms: 1000, control_channel: 'cli_mcp'},
+          {node_id: 'n_legacy', role_id: '1-2', task_kind: 'code', status: 'completed', offset_ms: 2000, duration_ms: 1000, control_channel: 'legacy_tags'},
+          {node_id: 'n_none', role_id: '2-2', task_kind: 'review', status: 'completed', offset_ms: 3000, duration_ms: 500, control_channel: 'none'},
+          {node_id: 'n_empty', role_id: '2-2', task_kind: 'review', status: 'completed', offset_ms: 3500, duration_ms: 250, control_channel: ''},
+          {node_id: 'n_xss', role_id: '2-2', task_kind: 'review', status: 'completed', offset_ms: 3750, duration_ms: 250, control_channel: xss},
+        ],
+      },
+    ],
+    legacy_spans: [],
+    blackboard: {version: 0, fields: {}},
+    handoffs: [],
+  };
+
+  const htmlZh = renderTeamWaterfallPanel(trace, {expanded: true});
+  assert.match(htmlZh, /class="team-wf-badge team-wf-badge-channel is-channel-desktop" data-wf-badge="control-channel" data-control-channel="desktop_mcp">桌面工具</);
+  assert.match(htmlZh, /class="team-wf-badge team-wf-badge-channel is-channel-cli" data-wf-badge="control-channel" data-control-channel="cli_mcp">原生工具</);
+  assert.match(htmlZh, /class="team-wf-badge team-wf-badge-fallback is-channel-legacy" data-wf-badge="control-channel" data-control-channel="legacy_tags">标签回退</);
+
+  const channelMatches = htmlZh.match(/data-wf-badge="control-channel"/g) || [];
+  assert.equal(channelMatches.length, 3, 'none/empty/unknown control_channel must not render noisy badges');
+  assert.doesNotMatch(htmlZh, /<script>/i);
+  assert.doesNotMatch(htmlZh, /<img\s/i);
+
+  const enT = (key, _vars, fallback) => {
+    const subKey = key.startsWith('teams.') ? key.slice('teams.'.length) : key;
+    return EN_US.teams[subKey] || fallback || key;
+  };
+  const htmlEn = renderTeamWaterfallPanel(trace, {expanded: true, t: enT});
+  assert.match(htmlEn, /data-control-channel="desktop_mcp">Desktop Tool</);
+  assert.match(htmlEn, /data-control-channel="cli_mcp">Native Tool</);
+  assert.match(htmlEn, /data-control-channel="legacy_tags">Tag Fallback</);
+});

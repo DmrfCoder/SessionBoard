@@ -170,6 +170,7 @@ class TaskNode(JsonRecord):
     attempt: int = 1
     rotation_reason: str = ""
     handoff_id: str = ""
+    control_channel: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     _enums = {"task_kind": TaskKind, "side_effect_class": SideEffectClass,
@@ -180,6 +181,8 @@ class TaskNode(JsonRecord):
         super().__post_init__()
         if self.session_mode not in ("auto", "fresh", "continue"):
             raise ValueError("invalid session_mode")
+        if self.control_channel not in ("", "desktop_mcp", "cli_mcp", "legacy_tags", "none"):
+            raise ValueError("invalid control_channel")
 
 
 @dataclass

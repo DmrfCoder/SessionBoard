@@ -2,8 +2,8 @@
 """Golden benchmark suite and regression gate for Tower multi-agent orchestration.
 
 Usage:
-    python3 -B scripts/eval_team_golden.py --mode mock [--baseline <json>] [--out <json>] [--category <cat>]
-    python3 -B scripts/eval_team_golden.py --mode live --base-url <url> [--out <json>]
+    python3 -B scripts/eval_team_golden.py --mode mock [--sample all|core] [--baseline <json>] [--save-baseline <json>] [--record-latest] [--data-dir <dir>] [--out <json>] [--category <cat>]
+    python3 -B scripts/eval_team_golden.py --mode live --base-url <url> [--sample all|core] [--out <json>]
 """
 from __future__ import annotations
 
@@ -47,6 +47,15 @@ from tatai.core.orchestration.contracts import (
 from tatai.core.orchestration.store import OrchestrationStore
 
 DEFAULT_FIXTURES_PATH = REPO_ROOT / "tests" / "fixtures" / "golden_team_tasks.json"
+SAMPLE_MODES = ("all", "core")
+# Deterministic 5-task core subset covering all 5 core capabilities:
+# G03: concurrent CoW write & 3-way integration (parallel_cow_write)
+# G06: DAG parallel dependency streaming (dag_streaming)
+# G10: cross-task context isolation & rotation (context_isolation)
+# G11: incremental structured blackboard/delta sync & compaction reinject (context_isolation)
+# G14: high-risk sync-blocking review gate (quality_gate)
+CORE_SAMPLE_TASK_IDS = ("G03", "G06", "G10", "G11", "G14")
+LATEST_BASELINE_REL_PATH = Path("orchestration_baselines") / "golden_latest.json"
 REQUIRED_TASK_FIELDS = (
     "id",
     "title",
@@ -963,7 +972,11 @@ def load_golden_tasks(
     fixtures_path: str | Path = DEFAULT_FIXTURES_PATH,
     *,
     category: str | None = None,
+    sample: str = "all",
 ) -> list[dict[str, Any]]:
+    normalized_sample = str(sample or "all").strip().lower()
+    if normalized_sample not in SAMPLE_MODES:
+        raise ValueError(f"Unsupported sample mode {sample!r}; expected one of {SAMPLE_MODES}")
     data = json.loads(Path(fixtures_path).read_text(encoding="utf-8"))
     tasks = data.get("tasks")
     if not isinstance(tasks, list) or not tasks:
@@ -974,6 +987,13 @@ def load_golden_tasks(
         for field in REQUIRED_TASK_FIELDS:
             if field not in task:
                 raise ValueError(f"Task {task.get('id', idx)} missing required field '{field}'")
+    if normalized_sample == "core":
+        core_set = set(CORE_SAMPLE_TASK_IDS)
+        tasks = [t for t in tasks if t["id"] in core_set]
+        if len(tasks) != len(CORE_SAMPLE_TASK_IDS):
+            found = {t["id"] for t in tasks}
+            missing = [tid for tid in CORE_SAMPLE_TASK_IDS if tid not in found]
+            raise ValueError(f"Core sample tasks missing from fixtures: {missing}")
     if category is not None:
         normalized = category.strip()
         tasks = [t for t in tasks if t["category"] == normalized]
@@ -1098,12 +1118,101 @@ def evaluate_golden_regression(
     }
 
 
+def _atomic_write_json(path: str | Path, payload: dict[str, Any]) -> Path:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    rendered = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(rendered)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def resolve_data_dir(data_dir: str | Path | None = None) -> Path:
+    if data_dir is not None and str(data_dir).strip():
+        return Path(data_dir).expanduser()
+    env_dir = (os.environ.get("BOARD_DATA_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    from tatai import paths
+    return Path(paths.DATA_DIR)
+
+
+def build_latest_baseline_record(
+    report: dict[str, Any],
+    *,
+    sample: str | None = None,
+    gate_passed: bool | None = None,
+    updated_at: float | None = None,
+) -> dict[str, Any]:
+    summary = report.get("summary")
+    if not isinstance(summary, dict):
+        raise ValueError("Cannot build latest baseline record without a numeric summary")
+    resolved_sample = str(sample or report.get("sample") or "all").strip().lower()
+    if gate_passed is None:
+        reg = report.get("regression_gate")
+        if isinstance(reg, dict) and "gate_passed" in reg:
+            resolved_gate = bool(reg["gate_passed"])
+        else:
+            resolved_gate = bool(
+                report.get("status") == "completed"
+                and int(summary.get("total_tasks", 0)) > 0
+                and int(summary.get("failed_tasks", 0)) == 0
+            )
+    else:
+        resolved_gate = bool(gate_passed)
+    return {
+        "mode": str(report.get("mode") or "mock"),
+        "sample": resolved_sample,
+        "updated_at": round(float(updated_at if updated_at is not None else time.time()), 3),
+        "pass_rate": float(summary.get("pass_rate", 0.0)),
+        "passed_tasks": int(summary.get("passed_tasks", 0)),
+        "total_tasks": int(summary.get("total_tasks", 0)),
+        "defect_escape_rate": float(summary.get("defect_escape_rate", 0.0)),
+        "p50_duration_ms": float(summary.get("p50_duration_ms", 0.0)),
+        "p90_duration_ms": float(summary.get("p90_duration_ms", 0.0)),
+        "avg_scarce_tokens": float(summary.get("avg_scarce_tokens", 0.0)),
+        "gate_passed": resolved_gate,
+    }
+
+
+def record_latest_baseline(
+    report: dict[str, Any],
+    *,
+    data_dir: str | Path | None = None,
+    sample: str | None = None,
+    gate_passed: bool | None = None,
+    updated_at: float | None = None,
+) -> Path:
+    root = resolve_data_dir(data_dir)
+    target = root / LATEST_BASELINE_REL_PATH
+    record = build_latest_baseline_record(
+        report,
+        sample=sample,
+        gate_passed=gate_passed,
+        updated_at=updated_at,
+    )
+    return _atomic_write_json(target, record)
+
+
 def run_mock_evaluation(
     fixtures_path: str | Path = DEFAULT_FIXTURES_PATH,
     *,
     category: str | None = None,
+    sample: str = "all",
 ) -> dict[str, Any]:
-    tasks = load_golden_tasks(fixtures_path, category=category)
+    tasks = load_golden_tasks(fixtures_path, category=category, sample=sample)
     results: list[dict[str, Any]] = []
     for task in tasks:
         task_id = task["id"]
@@ -1141,6 +1250,7 @@ def run_mock_evaluation(
     return {
         "status": status,
         "mode": "mock",
+        "sample": str(sample or "all").strip().lower(),
         "category_filter": category,
         "summary": summary,
         "tasks": results,
@@ -1152,14 +1262,17 @@ def run_live_evaluation(
     base_url: str | None,
     fixtures_path: str | Path = DEFAULT_FIXTURES_PATH,
     category: str | None = None,
+    sample: str = "all",
     timeout_seconds: float = 3.0,
 ) -> dict[str, Any]:
-    tasks = load_golden_tasks(fixtures_path, category=category)
+    tasks = load_golden_tasks(fixtures_path, category=category, sample=sample)
+    normalized_sample = str(sample or "all").strip().lower()
     url = (base_url or "").strip().rstrip("/")
     if not url:
         return {
             "status": "skipped_no_live_server",
             "mode": "live",
+            "sample": normalized_sample,
             "base_url": "",
             "reason": "No --base-url configured for live server evaluation",
             "category_filter": category,
@@ -1175,6 +1288,7 @@ def run_live_evaluation(
                 return {
                     "status": "skipped_no_live_server",
                     "mode": "live",
+                    "sample": normalized_sample,
                     "base_url": url,
                     "reason": f"Live server health probe returned HTTP {resp.status}",
                     "category_filter": category,
@@ -1186,6 +1300,7 @@ def run_live_evaluation(
         return {
             "status": "skipped_no_live_server",
             "mode": "live",
+            "sample": normalized_sample,
             "base_url": url,
             "reason": f"Live server unreachable: {exc}",
             "category_filter": category,
@@ -1196,6 +1311,7 @@ def run_live_evaluation(
     return {
         "status": "skipped_no_live_server",
         "mode": "live",
+        "sample": normalized_sample,
         "base_url": url,
         "reason": "Live replay runner endpoint not yet wired; refusing to fake pass",
         "category_filter": category,
@@ -1208,7 +1324,12 @@ def run_live_evaluation(
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run Tower multi-agent golden benchmark evaluation.")
     parser.add_argument("--mode", choices=("mock", "live"), default="mock", help="Evaluation mode")
+    parser.add_argument("--sample", choices=SAMPLE_MODES, default="all", help="Task subset: all (15) or core (5)")
     parser.add_argument("--baseline", default=None, help="Path to baseline JSON report/summary for regression gating")
+    parser.add_argument("--save-baseline", default=None, help="Atomically save current report as a baseline JSON file")
+    parser.add_argument("--record-latest", action="store_true", default=False,
+                        help="Atomically persist compact latest baseline summary under <data_dir>/orchestration_baselines/golden_latest.json")
+    parser.add_argument("--data-dir", default=None, help="Override data directory when --record-latest is set")
     parser.add_argument("--out", default=None, help="Optional path to write JSON report")
     parser.add_argument("--category", default=None, help="Filter golden tasks by category")
     parser.add_argument("--fixtures", default=str(DEFAULT_FIXTURES_PATH), help="Path to golden tasks JSON fixture")
@@ -1225,16 +1346,19 @@ def main(argv: list[str] | None = None) -> int:
                 base_url=args.base_url,
                 fixtures_path=args.fixtures,
                 category=args.category,
+                sample=args.sample,
             )
         else:
             report = run_mock_evaluation(
                 fixtures_path=args.fixtures,
                 category=args.category,
+                sample=args.sample,
             )
     except ValueError as exc:
         report = {
             "status": "failed",
             "mode": args.mode,
+            "sample": args.sample,
             "category_filter": args.category,
             "error": str(exc),
             "summary": summarize_results([]),
@@ -1242,9 +1366,7 @@ def main(argv: list[str] | None = None) -> int:
         }
         rendered = json.dumps(report, ensure_ascii=False, indent=2)
         if args.out:
-            out_path = Path(args.out)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(rendered + "\n", encoding="utf-8")
+            _atomic_write_json(args.out, report)
         print(rendered)
         return 1
 
@@ -1263,11 +1385,25 @@ def main(argv: list[str] | None = None) -> int:
         if not gate["gate_passed"]:
             exit_code = 1
 
+    has_summary = isinstance(report.get("summary"), dict) and report["summary"].get("total_tasks", 0) > 0
+    if args.save_baseline and has_summary:
+        _atomic_write_json(args.save_baseline, report)
+
+    if args.record_latest and has_summary:
+        record_latest_baseline(
+            report,
+            data_dir=args.data_dir,
+            sample=args.sample,
+            gate_passed=(
+                bool(report["regression_gate"]["gate_passed"])
+                if "regression_gate" in report
+                else (exit_code == 0)
+            ),
+        )
+
     rendered = json.dumps(report, ensure_ascii=False, indent=2)
     if args.out:
-        out_path = Path(args.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(rendered + "\n", encoding="utf-8")
+        _atomic_write_json(args.out, report)
     print(rendered)
     return exit_code
 

@@ -18,6 +18,7 @@ BRIDGE_OR_INIT = frozenset({'__init__', 'runtime_bridge'})
 REQUIRED_KERNEL_MODULES = frozenset({
     'contracts', 'store', 'state_machine', 'cow_worktree', 'control_mcp',
     'policy', 'context_store', 'dag_executor', 'trace', 'desktop_auth',
+    'effectiveness',
 })
 NO_RE_EXCLUDED = frozenset({'policy'})
 FORBIDDEN = ('tatai.hosts', 'tatai.core.team_orchestrator', 'tatai.core.teams',

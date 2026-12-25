@@ -50,6 +50,9 @@ export const ZH_CN = {
     waterfallFieldExcluded: '排除路径',
     waterfallFieldRisks: '风险',
     waterfallFieldDecisions: '决策',
+    waterfallChannelDesktopMcp: '桌面工具',
+    waterfallChannelCliMcp: '原生工具',
+    waterfallChannelLegacyTags: '标签回退',
   },
   schedules: {
     limit_expired: '已达上限·待续期',

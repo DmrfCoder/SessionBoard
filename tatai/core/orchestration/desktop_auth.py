@@ -27,6 +27,7 @@ _LOCK = threading.RLock()
 _ACTIVE_CONVS: dict[str, dict] = {}
 _TOKEN_CONVS: dict[str, set[str]] = {}
 _CALL_TICKETS: dict[str, dict] = {}
+_DESKTOP_USED_TOKENS: set[str] = set()
 
 
 def _normalize_action(action) -> str:
@@ -125,6 +126,16 @@ def unregister_step_token(step_token: str) -> None:
         stale_tickets = [tid for tid, entry in _CALL_TICKETS.items() if entry['step_token'] == token]
         for tid in stale_tickets:
             _CALL_TICKETS.pop(tid, None)
+        _DESKTOP_USED_TOKENS.discard(token)
+
+
+def used_desktop_mcp(step_token: str) -> bool:
+    """Return whether a valid desktop MCP call ticket was consumed for this step token."""
+    token = step_token.strip() if isinstance(step_token, str) else ''
+    if not token:
+        return False
+    with _LOCK:
+        return token in _DESKTOP_USED_TOKENS
 
 
 def mint_call_ticket(
@@ -170,11 +181,13 @@ def consume_call_ticket(ticket, *, expected_action: str = '') -> str | None:
     with _LOCK:
         entry = _CALL_TICKETS.pop(raw, None)
         _prune_locked(now)
-    if entry is None or entry['expires_at'] <= now:
-        return None
-    if expected and entry['action'] != expected:
-        return None
-    return entry['step_token']
+        if entry is None or entry['expires_at'] <= now:
+            return None
+        if expected and entry['action'] != expected:
+            return None
+        token = entry['step_token']
+        _DESKTOP_USED_TOKENS.add(token)
+        return token
 
 
 def reset_for_tests() -> None:
@@ -183,3 +196,4 @@ def reset_for_tests() -> None:
         _ACTIVE_CONVS.clear()
         _TOKEN_CONVS.clear()
         _CALL_TICKETS.clear()
+        _DESKTOP_USED_TOKENS.clear()

@@ -29,6 +29,7 @@ _NODE_EXTRA_COLUMNS = (
     ("attempt", "INTEGER NOT NULL DEFAULT 1"),
     ("rotation_reason", "TEXT NOT NULL DEFAULT ''"),
     ("handoff_id", "TEXT NOT NULL DEFAULT ''"),
+    ("control_channel", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -87,6 +88,7 @@ class OrchestrationStore:
                 attempt INTEGER NOT NULL DEFAULT 1,
                 rotation_reason TEXT NOT NULL DEFAULT '',
                 handoff_id TEXT NOT NULL DEFAULT '',
+                control_channel TEXT NOT NULL DEFAULT '',
                 created_at REAL NOT NULL, updated_at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS orch_events (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,

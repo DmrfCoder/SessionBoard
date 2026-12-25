@@ -2873,6 +2873,9 @@ textarea.team-acceptance-input{resize:vertical}
 .team-wf-badge.is-rotation{border-color:color-mix(in srgb,#7c3aed 40%,var(--border-default,#e4e4e7));color:color-mix(in srgb,#6d28d9 92%,var(--text-primary,#18181b));background:color-mix(in srgb,#8b5cf6 12%,var(--bg-surface,#ffffff))}
 .team-wf-badge.is-verdict-pass{border-color:color-mix(in srgb,#10b981 40%,var(--border-default,#e4e4e7));color:color-mix(in srgb,#047857 92%,var(--text-primary,#18181b));background:color-mix(in srgb,#10b981 12%,var(--bg-surface,#ffffff))}
 .team-wf-badge.is-deps{font-family:"SF Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:9.5px}
+.team-wf-badge-channel{border-color:color-mix(in srgb,#2563eb 38%,var(--border-default,#e4e4e7));color:color-mix(in srgb,#1d4ed8 90%,var(--text-primary,#18181b));background:color-mix(in srgb,#3b82f6 12%,var(--bg-surface,#ffffff))}
+.team-wf-badge-channel.is-channel-desktop{border-color:color-mix(in srgb,#059669 40%,var(--border-default,#e4e4e7));color:color-mix(in srgb,#047857 92%,var(--text-primary,#18181b));background:color-mix(in srgb,#10b981 12%,var(--bg-surface,#ffffff))}
+.team-wf-badge-fallback{border-color:color-mix(in srgb,#d97706 48%,var(--border-default,#e4e4e7));color:color-mix(in srgb,#b45309 92%,var(--text-primary,#18181b));background:color-mix(in srgb,#f59e0b 14%,var(--bg-surface,#ffffff))}
 .team-wf-track{position:relative;height:14px;border-radius:999px;background:var(--bg-muted,#eceef2);overflow:hidden;min-width:0}
 .team-wf-bar{position:absolute;top:2px;bottom:2px;border-radius:999px;min-width:4px;transition:opacity .15s ease}
 .team-wf-bar.tone-0{background:#2563eb}
@@ -2920,6 +2923,73 @@ textarea.team-acceptance-input{resize:vertical}
   .team-wf-footer{grid-template-columns:minmax(0,1fr)}
   .team-wf-handoff-item{flex-wrap:wrap}
   .team-wf-ho-preview{flex-basis:100%;white-space:normal;overflow-wrap:anywhere}
+}
+
+/* Settings Teams Subtabs & Effectiveness Checkup */
+.tm-subtabs{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:14px;padding:3px;border-radius:10px;border:1px solid var(--border-subtle,#eceef2);background:var(--bg-canvas,#f7f8fa);max-width:100%}
+.tm-subtab-btn{border:1px solid transparent;border-radius:8px;padding:5px 13px;background:transparent;color:var(--text-secondary,#52525b);font:inherit;font-size:12.5px;font-weight:580;cursor:pointer;white-space:nowrap;transition:background .14s ease,color .14s ease,border-color .14s ease}
+.tm-subtab-btn:hover{color:var(--text-primary,#18181b);background:var(--bg-hover,rgba(0,0,0,.04))}
+.tm-subtab-btn.is-active{background:var(--bg-surface,#ffffff);color:var(--text-primary,#18181b);border-color:var(--border-default,#e4e4e7);font-weight:640;box-shadow:var(--shadow-sm,0 1px 2px rgba(9,9,11,.05))}
+
+.tm-eff-host,.tm-eff-root{display:flex;flex-direction:column;gap:12px;min-width:0;max-width:100%}
+.tm-eff-toolbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:10px 12px;border-radius:12px;border:1px solid var(--border-subtle,#eceef2);background:var(--bg-surface,#ffffff);min-width:0}
+.tm-eff-status-group{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
+.tm-eff-grade-badge{display:inline-flex;align-items:center;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:660;border:1px solid transparent;white-space:nowrap}
+.tm-eff-grade-badge.is-green{background:color-mix(in srgb,#10b981 16%,var(--bg-surface,#ffffff));border-color:color-mix(in srgb,#10b981 40%,var(--border-default,#e4e4e7));color:color-mix(in srgb,#047857 92%,var(--text-primary,#18181b))}
+.tm-eff-grade-badge.is-yellow{background:color-mix(in srgb,#f59e0b 16%,var(--bg-surface,#ffffff));border-color:color-mix(in srgb,#d97706 42%,var(--border-default,#e4e4e7));color:color-mix(in srgb,#b45309 92%,var(--text-primary,#18181b))}
+.tm-eff-grade-badge.is-red{background:color-mix(in srgb,#ef4444 16%,var(--bg-surface,#ffffff));border-color:color-mix(in srgb,#dc2626 42%,var(--border-default,#e4e4e7));color:color-mix(in srgb,#b91c1c 92%,var(--text-primary,#18181b))}
+.tm-eff-grade-badge.is-muted{background:var(--bg-muted,#f4f4f5);border-color:var(--border-default,#e4e4e7);color:var(--text-secondary,#52525b)}
+.tm-eff-sample-meta{font-size:12px;color:var(--text-secondary,#52525b);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.tm-eff-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
+.tm-eff-win-group{display:inline-flex;align-items:center;gap:3px;padding:2px;border-radius:8px;border:1px solid var(--border-default,#e4e4e7);background:var(--bg-canvas,#f7f8fa)}
+.tm-eff-win-btn{border:0;border-radius:6px;padding:3.5px 9px;background:transparent;color:var(--text-secondary,#52525b);font:inherit;font-size:11.5px;font-weight:580;cursor:pointer;white-space:nowrap}
+.tm-eff-win-btn:hover:not(:disabled){color:var(--text-primary,#18181b)}
+.tm-eff-win-btn.is-active{background:var(--accent-ink,#18181b);color:var(--bg-surface,#ffffff);font-weight:640}
+.tm-eff-win-btn:disabled{opacity:.55;cursor:wait}
+
+.tm-eff-grid,.tm-eff-bottom-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;min-width:0}
+.tm-eff-card{padding:13px 15px;display:flex;flex-direction:column;gap:8px;min-width:0;box-sizing:border-box}
+.tm-eff-card-title{margin:0;font-size:13px;font-weight:660;color:var(--text-primary,#18181b)}
+.tm-eff-metric-row{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:5px 0;border-bottom:1px dashed var(--border-subtle,#eceef2);min-width:0}
+.tm-eff-metric-row:last-of-type{border-bottom:0;padding-bottom:0}
+.tm-eff-metric-label-col{display:flex;flex-direction:column;gap:1px;min-width:0}
+.tm-eff-metric-label{font-size:12px;color:var(--text-secondary,#52525b);overflow-wrap:anywhere}
+.tm-eff-metric-sub{font-size:11px;color:var(--text-tertiary,#71717a);overflow-wrap:anywhere}
+.tm-eff-metric-val-wrap{display:inline-flex;align-items:center;flex-wrap:wrap;justify-content:flex-end;gap:5px;min-width:0;font-variant-numeric:tabular-nums}
+.tm-eff-metric-val{font-size:13px;font-weight:660;color:var(--text-primary,#18181b);overflow-wrap:anywhere;text-align:right}
+.tm-eff-delta{display:inline-flex;align-items:center;padding:0.5px 6px;border-radius:999px;font-size:11px;font-weight:640;white-space:nowrap}
+.tm-eff-delta.is-good{background:color-mix(in srgb,#10b981 15%,var(--bg-surface,#ffffff));color:color-mix(in srgb,#047857 92%,var(--text-primary,#18181b))}
+.tm-eff-delta.is-bad{background:color-mix(in srgb,#ef4444 15%,var(--bg-surface,#ffffff));color:color-mix(in srgb,#b91c1c 92%,var(--text-primary,#18181b))}
+.tm-eff-delta.is-neutral{background:var(--bg-muted,#f4f4f5);color:var(--text-secondary,#52525b)}
+
+.tm-eff-alerts-section{display:flex;flex-direction:column;gap:8px;min-width:0}
+.tm-eff-section-title{margin:0;font-size:12.5px;font-weight:660;color:var(--text-primary,#18181b)}
+.tm-eff-alert-list{display:flex;flex-direction:column;gap:8px;min-width:0}
+.tm-eff-alert-item{padding:10px 12px;border-radius:10px;border:1px solid var(--border-default,#e4e4e7);border-inline-start:3px solid #d97706;background:color-mix(in srgb,#f59e0b 9%,var(--bg-surface,#ffffff));display:flex;flex-direction:column;gap:4px;min-width:0}
+.tm-eff-alert-item.is-red{border-inline-start-color:#dc2626;background:color-mix(in srgb,#ef4444 9%,var(--bg-surface,#ffffff))}
+.tm-eff-alert-head{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0}
+.tm-eff-alert-sev{display:inline-flex;align-items:center;padding:1px 6px;border-radius:5px;font-size:11px;font-weight:700;white-space:nowrap}
+.tm-eff-alert-sev.is-red{background:color-mix(in srgb,#ef4444 18%,var(--bg-surface,#ffffff));color:color-mix(in srgb,#b91c1c 94%,var(--text-primary,#18181b))}
+.tm-eff-alert-sev.is-yellow{background:color-mix(in srgb,#f59e0b 20%,var(--bg-surface,#ffffff));color:color-mix(in srgb,#b45309 94%,var(--text-primary,#18181b))}
+.tm-eff-alert-title{font-size:12.5px;color:var(--text-primary,#18181b);overflow-wrap:anywhere}
+.tm-eff-alert-detail,.tm-eff-alert-suggestion,.tm-eff-muted{margin:0;font-size:12px;line-height:1.5;color:var(--text-secondary,#52525b);overflow-wrap:anywhere}
+.tm-eff-alert-suggestion{color:var(--text-primary,#18181b)}
+.tm-eff-card-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:4px}
+
+@media (max-width: 640px){
+  .tm-eff-grid,.tm-eff-bottom-grid{grid-template-columns:minmax(0,1fr)}
+  .tm-eff-toolbar{flex-direction:column;align-items:stretch}
+  .tm-eff-controls{justify-content:space-between}
+}
+@media (max-width: 430px){
+  .tm-subtabs{width:100%;display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .tm-subtab-btn{min-height:36px;text-align:center;padding:5px 8px}
+  .tm-eff-toolbar{padding:9px 10px}
+  .tm-eff-win-group{flex:1 1 auto;justify-content:space-between}
+  .tm-eff-win-btn{flex:1 1 0;min-height:32px;padding:4px 6px;text-align:center}
+  .tm-eff-card{padding:11px 12px}
+  .tm-eff-metric-row{flex-wrap:wrap;gap:4px 8px}
+  .tm-eff-card-actions .cn-btn{min-height:36px;flex:1 1 auto}
 }
 /* Single-session sharing modal, guest attribution badge, and read-only guest footer. */
 .guest-msg-badge{
@@ -10614,6 +10684,34 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
   function saveTeamsCatalog(net2, payload) {
     return requestJson2(net2, "/api/teams/catalog", { method: "PUT", body: payload });
   }
+  function fetchTeamsEffectiveness(net2, { windowDays = 7, splitAt = null, preset = "" } = {}, options = {}) {
+    const params = [];
+    const days = Number(windowDays);
+    if (Number.isFinite(days) && days > 0) {
+      params.push(`window_days=${Math.round(days)}`);
+    }
+    if (splitAt !== null && splitAt !== void 0 && String(splitAt).trim() !== "") {
+      params.push(`split_at=${encodeURIComponent(String(splitAt).trim())}`);
+    }
+    const cleanPreset = String(preset || "").trim();
+    if (cleanPreset) {
+      params.push(`preset=${encodeURIComponent(cleanPreset)}`);
+    }
+    const qs = params.length ? `?${params.join("&")}` : "";
+    return requestJson2(net2, `/api/teams/effectiveness${qs}`, { ...options, method: "GET" });
+  }
+  function createScheduleJob(net2, payload = {}) {
+    return requestJson2(net2, "/api/schedules", { method: "POST", body: payload || {} });
+  }
+  function pauseScheduleJob(net2, jobId) {
+    return requestJson2(net2, `/api/schedules/${encodeURIComponent(jobId)}/pause`, { method: "POST", body: {} });
+  }
+  function resumeScheduleJob(net2, jobId) {
+    return requestJson2(net2, `/api/schedules/${encodeURIComponent(jobId)}/resume`, { method: "POST", body: {} });
+  }
+  function runScheduleJobNow(net2, jobId) {
+    return requestJson2(net2, `/api/schedules/${encodeURIComponent(jobId)}/run-now`, { method: "POST", body: {} });
+  }
 
   // web/src/settings/dom.js
   var HOST_ORDER = ["codex", "claude", "antigravity", "trae"];
@@ -11580,7 +11678,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       waterfallFieldContracts: "契约",
       waterfallFieldExcluded: "排除路径",
       waterfallFieldRisks: "风险",
-      waterfallFieldDecisions: "决策"
+      waterfallFieldDecisions: "决策",
+      waterfallChannelDesktopMcp: "桌面工具",
+      waterfallChannelCliMcp: "原生工具",
+      waterfallChannelLegacyTags: "标签回退"
     },
     schedules: {
       limit_expired: "已达上限·待续期",
@@ -12264,7 +12365,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       waterfallFieldContracts: "Contracts",
       waterfallFieldExcluded: "Excluded paths",
       waterfallFieldRisks: "Open risks",
-      waterfallFieldDecisions: "Decisions"
+      waterfallFieldDecisions: "Decisions",
+      waterfallChannelDesktopMcp: "Desktop Tool",
+      waterfallChannelCliMcp: "Native Tool",
+      waterfallChannelLegacyTags: "Tag Fallback"
     },
     schedules: {
       limit_expired: "Limit reached · extend to continue",
@@ -21348,6 +21452,589 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     return wrap;
   }
 
+  // web/src/settings/teams-effectiveness.js
+  var WINDOW_DAY_OPTIONS = [7, 14, 30];
+  var GRADE_META = {
+    green: { label: "运行健康", tone: "green" },
+    yellow: { label: "需关注", tone: "yellow" },
+    red: { label: "存在劣化告警", tone: "red" },
+    insufficient_sample: { label: "样本积累中", tone: "muted" }
+  };
+  function getGradeMeta(grade) {
+    const key = String(grade || "").trim().toLowerCase();
+    return GRADE_META[key] || GRADE_META.insufficient_sample;
+  }
+  function toFiniteNum(val) {
+    if (val === null || val === void 0 || val === "" || typeof val === "boolean") return null;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : null;
+  }
+  function formatDurationMs(ms) {
+    const n = toFiniteNum(ms);
+    if (n === null || n < 0) return "—";
+    if (n < 1e3) return `${Math.round(n)} ms`;
+    if (n < 6e4) return `${(n / 1e3).toFixed(n >= 1e4 ? 1 : 2)} s`;
+    const mins = Math.floor(n / 6e4);
+    const secs = Math.round(n % 6e4 / 1e3);
+    return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  }
+  function formatPercent(ratio, digits = 1) {
+    const n = toFiniteNum(ratio);
+    if (n === null) return "—";
+    return `${(n * 100).toFixed(digits)}%`;
+  }
+  function formatTokenCount(count2) {
+    const n = toFiniteNum(count2);
+    if (n === null || n < 0) return "—";
+    if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
+    if (n >= 1e4) return `${(n / 1e3).toFixed(1)}k`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(2)}k`;
+    return String(Math.round(n));
+  }
+  function formatNumber(val, digits = 1) {
+    const n = toFiniteNum(val);
+    if (n === null) return "—";
+    return Number.isInteger(n) ? String(n) : n.toFixed(digits);
+  }
+  function formatDeltaPct(ratio, { lowerIsBetter = false } = {}) {
+    const n = toFiniteNum(ratio);
+    if (n === null) return { text: "—", tone: "neutral" };
+    const value = n * 100;
+    const rounded = Math.abs(value) < 0.05 ? 0 : value;
+    if (rounded === 0) return { text: "0.0%", tone: "neutral" };
+    const sign = rounded > 0 ? "+" : "";
+    const text = `${sign}${rounded.toFixed(1)}%`;
+    const improved = lowerIsBetter ? rounded < 0 : rounded > 0;
+    return { text, tone: improved ? "good" : "bad" };
+  }
+  function formatDeltaPp(ratioDiff, { lowerIsBetter = false } = {}) {
+    const n = toFiniteNum(ratioDiff);
+    if (n === null) return { text: "—", tone: "neutral" };
+    const pp = n * 100;
+    const rounded = Math.abs(pp) < 0.05 ? 0 : pp;
+    if (rounded === 0) return { text: "0.0 pp", tone: "neutral" };
+    const sign = rounded > 0 ? "+" : "";
+    const text = `${sign}${rounded.toFixed(1)} pp`;
+    const improved = lowerIsBetter ? rounded < 0 : rounded > 0;
+    return { text, tone: improved ? "good" : "bad" };
+  }
+  function formatDeltaNum(delta, { lowerIsBetter = false, digits = 2 } = {}) {
+    const n = toFiniteNum(delta);
+    if (n === null) return { text: "—", tone: "neutral" };
+    const eps = 0.5 * 10 ** -digits;
+    const rounded = Math.abs(n) < eps ? 0 : n;
+    if (rounded === 0) return { text: 0 .toFixed(digits), tone: "neutral" };
+    const sign = rounded > 0 ? "+" : "";
+    const text = `${sign}${rounded.toFixed(digits)}`;
+    const improved = lowerIsBetter ? rounded < 0 : rounded > 0;
+    return { text, tone: improved ? "good" : "bad" };
+  }
+  function renderDeltaChip(doc2, deltaInfo) {
+    if (!deltaInfo || deltaInfo.text === "—") return null;
+    return el(
+      doc2,
+      "span",
+      { className: `tm-eff-delta is-${deltaInfo.tone || "neutral"}` },
+      deltaInfo.text
+    );
+  }
+  function renderMetricRow(doc2, label, valueText, deltaInfo = null, subText = "") {
+    const valueWrap = el(
+      doc2,
+      "div",
+      { className: "tm-eff-metric-val-wrap" },
+      el(doc2, "span", { className: "tm-eff-metric-val" }, valueText),
+      renderDeltaChip(doc2, deltaInfo)
+    );
+    return el(
+      doc2,
+      "div",
+      { className: "tm-eff-metric-row" },
+      el(
+        doc2,
+        "div",
+        { className: "tm-eff-metric-label-col" },
+        el(doc2, "span", { className: "tm-eff-metric-label" }, label),
+        subText ? el(doc2, "span", { className: "tm-eff-metric-sub" }, subText) : null
+      ),
+      valueWrap
+    );
+  }
+  function renderCoreCards(doc2, data) {
+    const cur = data?.current || {};
+    const base2 = data?.baseline || {};
+    const deltas = data?.deltas || {};
+    const adoption = data?.feature_adoption || {};
+    const p50Ms = toFiniteNum(cur.duration_p50_ms);
+    const baseP50Ms = toFiniteNum(base2.duration_p50_ms);
+    const p50PctVal = toFiniteNum(deltas.duration_p50_ms_pct);
+    const p50Delta = p50PctVal !== null ? formatDeltaPct(p50PctVal, { lowerIsBetter: true }) : null;
+    const avgPeak = toFiniteNum(cur.avg_parallel_peak);
+    const avgPeakDeltaVal = toFiniteNum(deltas.avg_parallel_peak_delta);
+    const avgPeakDelta = avgPeakDeltaVal !== null ? formatDeltaNum(avgPeakDeltaVal, { lowerIsBetter: false, digits: 2 }) : null;
+    const parallelRatio = toFiniteNum(cur.parallel_run_ratio);
+    const speedCard = el(
+      doc2,
+      "section",
+      { className: "cn-card tm-eff-card", dataset: { effCard: "speed" } },
+      el(doc2, "h4", { className: "tm-eff-card-title" }, "速度与并发"),
+      renderMetricRow(doc2, "轮次 P50 耗时", formatDurationMs(p50Ms), p50Delta, baseP50Ms !== null ? `上期 ${formatDurationMs(baseP50Ms)}` : ""),
+      renderMetricRow(doc2, "平均并发峰值", avgPeak !== null ? `${formatNumber(avgPeak, 2)} 路` : "—", avgPeakDelta),
+      renderMetricRow(doc2, "并行任务占比", formatPercent(parallelRatio))
+    );
+    const firstPass = toFiniteNum(cur.first_pass_ratio);
+    const firstPassPpVal = toFiniteNum(deltas.first_pass_ratio_pp);
+    const firstPassDelta = firstPassPpVal !== null ? formatDeltaPp(firstPassPpVal, { lowerIsBetter: false }) : null;
+    const avgRework = toFiniteNum(cur.avg_rework_count);
+    const reworkDeltaVal = toFiniteNum(deltas.avg_rework_count_delta);
+    const reworkDelta = reworkDeltaVal !== null ? formatDeltaNum(reworkDeltaVal, { lowerIsBetter: true, digits: 2 }) : null;
+    const reviewPass = toFiniteNum(cur.review_pass_ratio);
+    const nodeFail = toFiniteNum(cur.node_failure_ratio);
+    const qualityCard = el(
+      doc2,
+      "section",
+      { className: "cn-card tm-eff-card", dataset: { effCard: "quality" } },
+      el(doc2, "h4", { className: "tm-eff-card-title" }, "质量与返修"),
+      renderMetricRow(doc2, "一次通过率", formatPercent(firstPass), firstPassDelta),
+      renderMetricRow(doc2, "平均返修次数", avgRework !== null ? `${formatNumber(avgRework, 2)} 次/轮` : "—", reworkDelta),
+      renderMetricRow(doc2, "审查通过率", formatPercent(reviewPass)),
+      renderMetricRow(doc2, "节点失败率", formatPercent(nodeFail))
+    );
+    const cacheHit = toFiniteNum(cur.cache_hit_ratio);
+    const cachePpVal = toFiniteNum(deltas.cache_hit_ratio_pp);
+    const cacheDelta = cachePpVal !== null ? formatDeltaPp(cachePpVal, { lowerIsBetter: false }) : null;
+    const freshInputPerNode = toFiniteNum(cur.avg_fresh_input_per_node);
+    const freshInputPctVal = toFiniteNum(deltas.avg_fresh_input_per_node_pct);
+    const freshInputDelta = freshInputPctVal !== null ? formatDeltaPct(freshInputPctVal, { lowerIsBetter: true }) : null;
+    const totalOutput = toFiniteNum(cur.output_tokens);
+    const tokenCard = el(
+      doc2,
+      "section",
+      { className: "cn-card tm-eff-card", dataset: { effCard: "tokens" } },
+      el(doc2, "h4", { className: "tm-eff-card-title" }, "缓存与新增消耗"),
+      renderMetricRow(doc2, "有效缓存命中率", formatPercent(cacheHit), cacheDelta),
+      renderMetricRow(doc2, "单步新增输入 Token", formatTokenCount(freshInputPerNode), freshInputDelta, "未命中缓存的真实消耗"),
+      renderMetricRow(doc2, "总输出 Token", formatTokenCount(totalOutput))
+    );
+    const nativeRatio = toFiniteNum(adoption.native_control_ratio);
+    const fallbackRatio = toFiniteNum(adoption.legacy_tag_fallback_ratio);
+    const bbRatio = toFiniteNum(adoption.blackboard_session_ratio);
+    const bbAvgVer = toFiniteNum(adoption.avg_blackboard_version);
+    const handoffRatio = toFiniteNum(adoption.handoff_coverage_ratio);
+    const dagRatio = toFiniteNum(adoption.dag_dependency_run_ratio);
+    const rotations = toFiniteNum(adoption.task_isolation_rotation_count);
+    const reuses = toFiniteNum(adoption.intra_turn_reuse_count);
+    const nativeSummary = nativeRatio !== null || fallbackRatio !== null ? `${formatPercent(nativeRatio)} / 回退 ${formatPercent(fallbackRatio)}` : "—";
+    const bbSummary = bbRatio !== null ? `${formatPercent(bbRatio)}${bbAvgVer !== null ? ` · 均 v${formatNumber(bbAvgVer, 1)}` : ""}` : "—";
+    const rotReuseSummary = rotations !== null || reuses !== null ? `换脑 ${rotations ?? 0} 次 / 复用 ${reuses ?? 0} 次` : "—";
+    const adoptionCard = el(
+      doc2,
+      "section",
+      { className: "cn-card tm-eff-card", dataset: { effCard: "adoption" } },
+      el(doc2, "h4", { className: "tm-eff-card-title" }, "新能力真实命中率"),
+      renderMetricRow(doc2, "原生控制工具 / 标签回退", nativeSummary),
+      renderMetricRow(doc2, "白板活跃会话率", bbSummary),
+      renderMetricRow(doc2, "交接包覆盖率", formatPercent(handoffRatio)),
+      renderMetricRow(doc2, "DAG 依赖触发率", formatPercent(dagRatio)),
+      renderMetricRow(doc2, "跨任务换脑 / 同轮复用", rotReuseSummary)
+    );
+    return el(doc2, "div", { className: "tm-eff-grid" }, speedCard, qualityCard, tokenCard, adoptionCard);
+  }
+  function normalizeAlertSeverity(alert) {
+    const sev = String(alert?.severity || alert?.level || "yellow").trim().toLowerCase();
+    if (sev === "red" || sev === "critical" || sev === "error" || sev === "high") {
+      return { tone: "red", label: "告警" };
+    }
+    return { tone: "yellow", label: "关注" };
+  }
+  function renderAlertsSection(doc2, data) {
+    const alerts = Array.isArray(data?.alerts) ? data.alerts : [];
+    const sampleReady = Boolean(data?.sample_ready);
+    const minRuns = toFiniteNum(data?.min_sample_runs) ?? 3;
+    const currentRuns = toFiniteNum(data?.current?.run_count) ?? 0;
+    const section = el(doc2, "section", { className: "tm-eff-alerts-section", dataset: { effSection: "alerts" } });
+    if (alerts.length > 0) {
+      section.append(el(doc2, "h4", { className: "tm-eff-section-title" }, `静默回退与风险预警（${alerts.length}）`));
+      const list = el(doc2, "div", { className: "tm-eff-alert-list" });
+      for (const item of alerts) {
+        const sev = normalizeAlertSeverity(item);
+        const title = String(item?.title || item?.code || "运行指标异常");
+        const detail = String(item?.detail || item?.message || "");
+        const suggestion = String(item?.suggestion || item?.recommendation || "");
+        list.append(
+          el(
+            doc2,
+            "div",
+            { className: `tm-eff-alert-item is-${sev.tone}`, dataset: { alertSeverity: sev.tone } },
+            el(
+              doc2,
+              "div",
+              { className: "tm-eff-alert-head" },
+              el(doc2, "span", { className: `tm-eff-alert-sev is-${sev.tone}` }, sev.label),
+              el(doc2, "strong", { className: "tm-eff-alert-title" }, title)
+            ),
+            detail ? el(doc2, "p", { className: "tm-eff-alert-detail" }, detail) : null,
+            suggestion ? el(doc2, "p", { className: "tm-eff-alert-suggestion" }, `建议：${suggestion}`) : null
+          )
+        );
+      }
+      section.append(list);
+      return section;
+    }
+    if (sampleReady) {
+      section.append(
+        noticeBox(doc2, "本周期未检测到明显劣化或静默回退，编排新能力与核心指标运行正常。", "ok")
+      );
+      return section;
+    }
+    section.append(
+      noticeBox(
+        doc2,
+        `当前样本量不足（本期已采集 ${currentRuns} 轮，达标门槛 ${minRuns} 轮），暂不给出绿灯结论；继续正常使用多 Agent 编队后将自动启用前后对照与异常检测。`,
+        "info"
+      )
+    );
+    return section;
+  }
+  function renderGoldenBaselineCard(doc2, golden) {
+    const card = el(doc2, "section", { className: "cn-card tm-eff-card", dataset: { effCard: "golden" } });
+    card.append(el(doc2, "h4", { className: "tm-eff-card-title" }, "黄金基准基线"));
+    const hasRecord = Boolean(
+      golden && typeof golden === "object" && golden.available !== false && (golden.updated_at || golden.pass_rate !== void 0 || golden.total_tasks)
+    );
+    if (!hasRecord) {
+      card.append(
+        el(
+          doc2,
+          "p",
+          { className: "tm-eff-muted" },
+          "尚未记录黄金基准基线。运行实机或离线黄金评测并传入 --record-latest 后，此处将自动展示最新通过率、缺陷逃逸率与耗时基线。"
+        )
+      );
+      return card;
+    }
+    const modeLabel = golden.mode === "live" ? "实机模型评测" : golden.mode === "mock" ? "离线模拟评测" : String(golden.mode || "未知模式");
+    const sampleLabel = golden.sample ? `（${golden.sample}）` : "";
+    const passed = toFiniteNum(golden.passed_tasks);
+    const total = toFiniteNum(golden.total_tasks);
+    const passText = toFiniteNum(golden.pass_rate) !== null ? `${formatPercent(golden.pass_rate)}${passed !== null && total !== null ? ` (${passed}/${total})` : ""}` : passed !== null && total !== null ? `${passed}/${total}` : "—";
+    card.append(
+      renderMetricRow(doc2, "评测模式", `${modeLabel}${sampleLabel}`),
+      renderMetricRow(doc2, "任务通过率", passText),
+      renderMetricRow(doc2, "缺陷逃逸率", formatPercent(golden.defect_escape_rate)),
+      renderMetricRow(doc2, "P50 耗时", formatDurationMs(golden.p50_duration_ms)),
+      renderMetricRow(doc2, "更新时间", formatTimestamp(golden.updated_at))
+    );
+    return card;
+  }
+  function renderScheduleCard(doc2, schedule, { busy, onEnable, onPause, onResume, onRunNow }) {
+    const card = el(doc2, "section", { className: "cn-card tm-eff-card", dataset: { effCard: "schedule" } });
+    card.append(el(doc2, "h4", { className: "tm-eff-card-title" }, "每周自动实效体检"));
+    const s = schedule && typeof schedule === "object" ? schedule : {};
+    const jobId = String(s.job_id || "").trim();
+    const exists = Boolean(jobId);
+    const status = String(s.status || "").trim().toLowerCase();
+    const hasRecommended = Boolean(
+      s.recommended_schedule && typeof s.recommended_schedule === "object" && Object.keys(s.recommended_schedule).length > 0
+    );
+    if (!exists) {
+      card.append(
+        el(
+          doc2,
+          "p",
+          { className: "tm-eff-muted" },
+          hasRecommended ? "尚未开启每周定时实效体检。开启后将按周期静默检查真实运行数据，全绿不打扰，出现劣化或静默回退时自动提醒。" : "暂未获取到巡检配置，请先刷新页面获取巡检配置后再开启每周定时实效体检。"
+        ),
+        el(
+          doc2,
+          "div",
+          { className: "tm-eff-card-actions" },
+          el(
+            doc2,
+            "button",
+            {
+              type: "button",
+              className: "cn-btn cn-btn-primary cn-btn-sm",
+              disabled: busy || !hasRecommended,
+              dataset: { action: "eff-schedule-enable" },
+              on: { click: () => onEnable(s.recommended_schedule) }
+            },
+            busy ? "处理中…" : "开启每周体检"
+          )
+        )
+      );
+      return card;
+    }
+    const statusLabel = status === "active" ? "运行中（已开启）" : status === "paused" ? "已暂停" : status === "paused_error" ? "异常暂停" : status || "已注册";
+    card.append(
+      renderMetricRow(doc2, "任务状态", statusLabel),
+      renderMetricRow(doc2, "下次执行", formatTimestamp(s.next_run_at)),
+      renderMetricRow(doc2, "上次执行", s.last_run_at ? `${formatTimestamp(s.last_run_at)}${s.last_status ? ` · ${s.last_status}` : ""}` : "尚未执行")
+    );
+    const actions = el(doc2, "div", { className: "tm-eff-card-actions" });
+    if (status === "active") {
+      actions.append(
+        el(
+          doc2,
+          "button",
+          {
+            type: "button",
+            className: "cn-btn cn-btn-sm",
+            disabled: busy,
+            dataset: { action: "eff-schedule-pause" },
+            on: { click: () => onPause(jobId) }
+          },
+          "暂停体检"
+        )
+      );
+    } else {
+      actions.append(
+        el(
+          doc2,
+          "button",
+          {
+            type: "button",
+            className: "cn-btn cn-btn-primary cn-btn-sm",
+            disabled: busy,
+            dataset: { action: "eff-schedule-resume" },
+            on: { click: () => onResume(jobId) }
+          },
+          "恢复体检"
+        )
+      );
+    }
+    actions.append(
+      el(
+        doc2,
+        "button",
+        {
+          type: "button",
+          className: "cn-btn cn-btn-sm",
+          disabled: busy,
+          dataset: { action: "eff-schedule-run-now" },
+          on: { click: () => onRunNow(jobId) }
+        },
+        "立即体检"
+      )
+    );
+    card.append(actions);
+    return card;
+  }
+  function createTeamsEffectivenessView({ net: net2, doc: doc2, isRelay = false, onNotify = null }) {
+    let rootEl = null;
+    let destroyed = false;
+    let loading = false;
+    let scheduleBusy = false;
+    let windowDays = 7;
+    let data = null;
+    let errorText = "";
+    let banner = null;
+    const loader = createLatestSettingsLoad();
+    async function refresh({ silent = false } = {}) {
+      if (destroyed || !rootEl) return;
+      const req = loader.start();
+      if (!silent) {
+        loading = true;
+        errorText = "";
+        render();
+      }
+      try {
+        const res = await fetchTeamsEffectiveness(net2, { windowDays }, { signal: req.signal });
+        if (destroyed || !req.isCurrent()) return;
+        loading = false;
+        if (!res.ok) {
+          errorText = errorMessage(res, "读取多 Agent 实效体检数据失败");
+          render();
+          return;
+        }
+        data = res.data || {};
+        errorText = "";
+        render();
+      } catch (err) {
+        if (destroyed || !req.isCurrent() || err?.name === "AbortError") return;
+        loading = false;
+        errorText = err?.message || "读取多 Agent 实效体检数据失败";
+        render();
+      }
+    }
+    async function handleScheduleAction(fn, okText, failFallback) {
+      if (scheduleBusy || destroyed) return;
+      scheduleBusy = true;
+      banner = null;
+      render();
+      try {
+        const res = await fn();
+        if (destroyed) return;
+        scheduleBusy = false;
+        if (!res.ok) {
+          banner = { tone: "error", text: errorMessage(res, failFallback) };
+          render();
+          return;
+        }
+        banner = { tone: "ok", text: okText };
+        onNotify?.(okText);
+        await refresh({ silent: true });
+      } catch (err) {
+        if (destroyed) return;
+        scheduleBusy = false;
+        banner = { tone: "error", text: err?.message || failFallback };
+        render();
+      }
+    }
+    function handleEnableSchedule(recommended) {
+      if (!recommended || typeof recommended !== "object" || Object.keys(recommended).length === 0) {
+        banner = { tone: "error", text: "请先刷新页面获取巡检配置" };
+        render();
+        return Promise.resolve();
+      }
+      return handleScheduleAction(
+        () => createScheduleJob(net2, recommended),
+        "已开启每周自动实效体检",
+        "开启每周体检失败"
+      );
+    }
+    function handlePauseSchedule(jobId) {
+      return handleScheduleAction(
+        () => pauseScheduleJob(net2, jobId),
+        "已暂停每周自动实效体检",
+        "暂停每周体检失败"
+      );
+    }
+    function handleResumeSchedule(jobId) {
+      return handleScheduleAction(
+        () => resumeScheduleJob(net2, jobId),
+        "已恢复每周自动实效体检",
+        "恢复每周体检失败"
+      );
+    }
+    function handleRunScheduleNow(jobId) {
+      return handleScheduleAction(
+        () => runScheduleJobNow(net2, jobId),
+        "已触发立即执行实效体检",
+        "触发立即体检失败"
+      );
+    }
+    function render() {
+      if (!rootEl || destroyed) return;
+      clear(rootEl);
+      const wrap = el(doc2, "div", { className: "tm-eff-root", dataset: { relay: isRelay ? "1" : "0" } });
+      const gradeMeta = getGradeMeta(data?.overall_grade);
+      const curRuns = toFiniteNum(data?.current?.run_count);
+      const curNodes = toFiniteNum(data?.current?.node_count);
+      const baseRuns = toFiniteNum(data?.baseline?.run_count);
+      const sampleText = data ? `本期 ${curRuns ?? 0} 轮 / ${curNodes ?? 0} 步 · 上期 ${baseRuns ?? 0} 轮` : "等待加载运行数据…";
+      const windowBtns = WINDOW_DAY_OPTIONS.map((days) => el(
+        doc2,
+        "button",
+        {
+          type: "button",
+          className: `tm-eff-win-btn${windowDays === days ? " is-active" : ""}`,
+          disabled: loading,
+          dataset: { windowDays: String(days) },
+          attrs: { "aria-pressed": windowDays === days ? "true" : "false" },
+          on: {
+            click: () => {
+              if (windowDays === days) return;
+              windowDays = days;
+              banner = null;
+              refresh({ silent: false });
+            }
+          }
+        },
+        `近 ${days} 天`
+      ));
+      const toolbar = el(
+        doc2,
+        "div",
+        { className: "tm-eff-toolbar" },
+        el(
+          doc2,
+          "div",
+          { className: "tm-eff-status-group" },
+          el(
+            doc2,
+            "span",
+            {
+              className: `tm-eff-grade-badge is-${gradeMeta.tone}`,
+              dataset: { grade: String(data?.overall_grade || "insufficient_sample") }
+            },
+            gradeMeta.label
+          ),
+          el(doc2, "span", { className: "tm-eff-sample-meta" }, sampleText)
+        ),
+        el(
+          doc2,
+          "div",
+          { className: "tm-eff-controls" },
+          el(doc2, "div", { className: "tm-eff-win-group" }, ...windowBtns),
+          el(
+            doc2,
+            "button",
+            {
+              type: "button",
+              className: "cn-btn cn-btn-sm",
+              disabled: loading,
+              dataset: { action: "eff-refresh" },
+              on: { click: () => refresh({ silent: false }) }
+            },
+            loading ? "刷新中…" : "刷新"
+          )
+        )
+      );
+      wrap.append(toolbar);
+      if (banner) {
+        wrap.append(noticeBox(doc2, banner.text, banner.tone || "info"));
+      }
+      if (loading && !data) {
+        wrap.append(el(doc2, "div", { className: "cn-empty" }, "正在汇总多 Agent 编队真实运行实效数据…"));
+        rootEl.append(wrap);
+        return;
+      }
+      if (errorText && !data) {
+        wrap.append(noticeBox(doc2, errorText, "error"));
+        rootEl.append(wrap);
+        return;
+      }
+      if (errorText) {
+        wrap.append(noticeBox(doc2, errorText, "error"));
+      }
+      wrap.append(renderCoreCards(doc2, data));
+      wrap.append(renderAlertsSection(doc2, data));
+      const bottomGrid = el(
+        doc2,
+        "div",
+        { className: "tm-eff-bottom-grid" },
+        renderGoldenBaselineCard(doc2, data?.golden_baseline),
+        renderScheduleCard(doc2, data?.schedule_status, {
+          busy: scheduleBusy,
+          onEnable: handleEnableSchedule,
+          onPause: handlePauseSchedule,
+          onResume: handleResumeSchedule,
+          onRunNow: handleRunScheduleNow
+        })
+      );
+      wrap.append(bottomGrid);
+      rootEl.append(wrap);
+    }
+    return {
+      mount(container) {
+        destroyed = false;
+        rootEl = container;
+        render();
+        return refresh({ silent: false });
+      },
+      refresh,
+      destroy() {
+        destroyed = true;
+        loader.cancel();
+        rootEl = null;
+      },
+      getState() {
+        return { windowDays, loading, scheduleBusy, data, errorText };
+      }
+    };
+  }
+
   // web/src/settings/teams-tab.js
   var COLOR_OPTIONS = [
     ["#2563eb", "皇家蓝"],
@@ -21513,7 +22200,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     }
     return sel;
   }
-  function createTeamsTab({ net: net2, doc: doc2, onNotify }) {
+  function createTeamsTab({ net: net2, doc: doc2, isRelay = false, onNotify }) {
     let rootEl = null;
     let initialized = false;
     let loading = false;
@@ -21526,6 +22213,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     let hostHints = {};
     let codexChannels = { profiles: [], providers: [] };
     let activePresetIdx = 0;
+    let activeSubtab = "config";
+    let effectivenessView = null;
+    let effectivenessHost = null;
     function notifyUpdated() {
       try {
         if (typeof globalThis.dispatchEvent === "function" && typeof globalThis.CustomEvent === "function") {
@@ -21572,7 +22262,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         if (!initialized || !silent) {
           initialized = true;
           banner = { tone: "error", text: res.data?.error || "读取多 Agent 编队失败" };
-          render();
+          if (activeSubtab === "config") render();
         }
         return;
       }
@@ -21593,7 +22283,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       roleLibrary = normalizeTeamDefaults(Array.isArray(res.data?.roles) ? deepClone(res.data.roles) : []);
       hostHints = res.data?.host_hints || {};
       if (activePresetIdx >= presets.length) activePresetIdx = Math.max(0, presets.length - 1);
-      render();
+      if (activeSubtab === "config") render();
     }
     async function persistAll(successMsg = "编队配置已保存（本机与所有远程看板端同步生效）") {
       if (saving) return;
@@ -22240,8 +22930,45 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       );
       return card;
     }
+    function destroyEffectivenessView() {
+      if (effectivenessView) {
+        effectivenessView.destroy();
+        effectivenessView = null;
+      }
+      effectivenessHost = null;
+    }
+    function renderSubtabs() {
+      const items = [
+        ["config", "编队配置"],
+        ["effectiveness", "实效体检"]
+      ];
+      return el(
+        doc2,
+        "div",
+        { className: "tm-subtabs", attrs: { role: "tablist", "aria-label": "多 Agent 编队视图切换" } },
+        ...items.map(([id, label]) => el(
+          doc2,
+          "button",
+          {
+            type: "button",
+            className: `tm-subtab-btn${activeSubtab === id ? " is-active" : ""}`,
+            dataset: { subtab: id },
+            attrs: { role: "tab", "aria-selected": activeSubtab === id ? "true" : "false" },
+            on: {
+              click: () => {
+                if (activeSubtab === id) return;
+                activeSubtab = id;
+                render();
+              }
+            }
+          },
+          label
+        ))
+      );
+    }
     function render() {
       if (!rootEl) return;
+      destroyEffectivenessView();
       clear(rootEl);
       const header = el(
         doc2,
@@ -22256,6 +22983,14 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         )
       );
       rootEl.append(header);
+      rootEl.append(renderSubtabs());
+      if (activeSubtab === "effectiveness") {
+        effectivenessHost = el(doc2, "div", { className: "tm-eff-host", dataset: { subtabPanel: "effectiveness" } });
+        rootEl.append(effectivenessHost);
+        effectivenessView = createTeamsEffectivenessView({ net: net2, doc: doc2, isRelay, onNotify });
+        effectivenessView.mount(effectivenessHost);
+        return;
+      }
       if (banner) {
         rootEl.append(noticeBox(doc2, banner.text, banner.tone || "info"));
       }
@@ -22659,12 +23394,18 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         rootEl = container;
         initialized = false;
         dirty = false;
+        activeSubtab = "config";
+        destroyEffectivenessView();
         return Promise.all([load({ silent: false })]);
       },
       refresh() {
+        if (activeSubtab === "effectiveness" && effectivenessView) {
+          return Promise.all([effectivenessView.refresh({ silent: true })]);
+        }
         return Promise.all([load({ silent: true })]);
       },
       destroy() {
+        destroyEffectivenessView();
         rootEl = null;
       }
     };
@@ -24406,6 +25147,23 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     paused_needs_human: ["teams.waterfallStatusPaused", "待人工介入"],
     pending: ["teams.waterfallStatusPending", "等待中"]
   };
+  var CONTROL_CHANNEL_META = {
+    desktop_mcp: {
+      i18nKey: "teams.waterfallChannelDesktopMcp",
+      fallback: "桌面工具",
+      cls: "team-wf-badge-channel is-channel-desktop"
+    },
+    cli_mcp: {
+      i18nKey: "teams.waterfallChannelCliMcp",
+      fallback: "原生工具",
+      cls: "team-wf-badge-channel is-channel-cli"
+    },
+    legacy_tags: {
+      i18nKey: "teams.waterfallChannelLegacyTags",
+      fallback: "标签回退",
+      cls: "team-wf-badge-fallback is-channel-legacy"
+    }
+  };
   var ROLE_TONE_COUNT = 6;
   function escapeHtml(value) {
     return String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
@@ -24614,6 +25372,14 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const depsText = deps.join(", ");
       const label = t("teams.waterfallDeps", { deps: depsText }, `依赖: ${depsText}`);
       badges.push(`<span class="team-wf-badge is-deps" data-wf-badge="deps">${escapeHtml(label)}</span>`);
+    }
+    const channelKey = String(span?.control_channel || "").trim().toLowerCase();
+    const channelMeta = CONTROL_CHANNEL_META[channelKey];
+    if (channelMeta) {
+      const label = t(channelMeta.i18nKey, {}, channelMeta.fallback);
+      badges.push(
+        `<span class="team-wf-badge ${channelMeta.cls}" data-wf-badge="control-channel" data-control-channel="${escapeHtml(channelKey)}">${escapeHtml(label)}</span>`
+      );
     }
     return badges.join("");
   }

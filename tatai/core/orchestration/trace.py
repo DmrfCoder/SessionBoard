@@ -91,6 +91,7 @@ def _extract_telemetry(node) -> Dict[str, Any]:
         attempt = max(1, _to_int(tele.get("attempt"), 1))
     rotation_reason = str(node.rotation_reason or "") or str(tele.get("rotation_reason") or "")
     handoff_id = str(node.handoff_id or "") or str(tele.get("handoff_id") or "")
+    control_channel = str(getattr(node, "control_channel", "") or "") or str(tele.get("control_channel") or "")
 
     return {
         "started_at": started_at,
@@ -104,6 +105,7 @@ def _extract_telemetry(node) -> Dict[str, Any]:
         "attempt": attempt,
         "rotation_reason": rotation_reason,
         "handoff_id": handoff_id,
+        "control_channel": control_channel,
     }
 
 
@@ -152,6 +154,7 @@ def _build_run_trace(run, nodes) -> Dict[str, Any]:
     total_input = 0
     total_cached = 0
     total_output = 0
+    control_channels = {"desktop_mcp": 0, "cli_mcp": 0, "legacy_tags": 0, "none": 0}
 
     for _, _, _, node, tele in prepared:
         started_at = tele["started_at"]
@@ -163,6 +166,7 @@ def _build_run_trace(run, nodes) -> Dict[str, Any]:
         out_tok = tele["output_tokens"]
         verdict = str(node.receipt.verdict or "") if node.receipt is not None else ""
         summary_src = (node.receipt.summary if node.receipt is not None and node.receipt.summary else node.error)
+        channel = tele["control_channel"]
 
         total_input += in_tok
         total_cached += cached_tok
@@ -170,6 +174,7 @@ def _build_run_trace(run, nodes) -> Dict[str, Any]:
         attempt_reworks += max(0, tele["attempt"] - 1)
         if verdict.upper() in ("ALERT", "REVISE"):
             alert_verdicts += 1
+        control_channels[channel if channel in control_channels else "none"] += 1
 
         spans.append({
             "node_id": node.node_id,
@@ -192,6 +197,7 @@ def _build_run_trace(run, nodes) -> Dict[str, Any]:
             "attempt": tele["attempt"],
             "rotation_reason": tele["rotation_reason"],
             "handoff_id": tele["handoff_id"],
+            "control_channel": channel,
             "verdict": verdict,
             "summary": _clip_summary(summary_src),
         })
@@ -213,6 +219,7 @@ def _build_run_trace(run, nodes) -> Dict[str, Any]:
         "total_output_tokens": total_output,
         "cache_hit_ratio": _cache_ratio(total_cached, total_input),
         "parallel_peak": _compute_parallel_peak(spans),
+        "control_channels": control_channels,
     }
 
     return {

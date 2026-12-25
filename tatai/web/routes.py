@@ -2886,6 +2886,95 @@ def get_teams_catalog(self, path, match):
     self.handle_get_teams_catalog()
 
 
+def _effectiveness_schedule_status(runtime_root):
+    from tatai.core.orchestration import effectiveness
+
+    recommended = effectiveness.build_recommended_schedule_spec(runtime_root)
+    matched = None
+    try:
+        jobs = schedule_store.list_jobs(job_kind='schedule') or []
+    except Exception:
+        jobs = []
+    for job in jobs:
+        if job.get('target_kind') != 'script_check':
+            continue
+        name = str(job.get('name') or '').strip()
+        if name == effectiveness.WEEKLY_SCHEDULE_NAME:
+            matched = job
+            break
+        if matched is None and '实效' in name and job.get('schedule_kind') == 'cron':
+            matched = job
+    return {
+        'enabled': bool(matched and matched.get('enabled') and matched.get('status') == 'active'),
+        'job_id': matched.get('job_id') if matched else None,
+        'name': matched.get('name') if matched else None,
+        'status': matched.get('status') if matched else None,
+        'cron': matched.get('cron_expr') if matched else None,
+        'next_run_at': matched.get('next_run_at') if matched else None,
+        'last_run_at': matched.get('last_run_at') if matched else None,
+        'last_status': (matched.get('last_run_status') or matched.get('last_status')) if matched else None,
+        'recommended_schedule': recommended,
+    }
+
+
+def get_teams_effectiveness(self, path, match):
+    from tatai.core.orchestration import effectiveness
+
+    principal_fn = getattr(self, 'current_principal', None)
+    principal = principal_fn() if callable(principal_fn) else getattr(self, '_principal', None)
+    if principal is not None and getattr(principal, 'kind', '') == 'share_guest':
+        self.send_json(403, {'ok': False, 'error': 'forbidden'})
+        return
+
+    query = parse_qs(urlsplit(getattr(self, 'path', path)).query)
+    raw_window = (query.get('window_days') or [None])[0]
+    window_days = effectiveness.DEFAULT_WINDOW_DAYS
+    if raw_window is not None and raw_window != '':
+        try:
+            window_days = int(raw_window)
+        except (TypeError, ValueError):
+            self.send_json(400, {'ok': False, 'error': 'invalid window_days'})
+            return
+        if not (1 <= window_days <= effectiveness.MAX_WINDOW_DAYS):
+            self.send_json(400, {'ok': False, 'error': 'invalid window_days'})
+            return
+
+    raw_split = (query.get('split_at') or [None])[0]
+    split_at = None
+    if raw_split is not None and raw_split != '':
+        try:
+            split_at = float(raw_split)
+        except (TypeError, ValueError):
+            self.send_json(400, {'ok': False, 'error': 'invalid split_at'})
+            return
+        if not (split_at > 0.0 and split_at == split_at and split_at < float('inf')):
+            self.send_json(400, {'ok': False, 'error': 'invalid split_at'})
+            return
+
+    raw_preset = (query.get('preset') or [None])[0]
+    preset = raw_preset.strip() if isinstance(raw_preset, str) and raw_preset.strip() else None
+    if preset is not None and len(preset) > 64:
+        self.send_json(400, {'ok': False, 'error': 'invalid preset'})
+        return
+
+    try:
+        report = effectiveness.build_effectiveness_report(
+            data_dir=paths.DATA_DIR,
+            window_days=window_days,
+            split_at=split_at,
+            preset=preset,
+        )
+    except ValueError as exc:
+        self.send_json(400, {'ok': False, 'error': str(exc)[:200]})
+        return
+    except Exception as exc:
+        self.send_json(503, {'ok': False, 'error': str(exc)[:300]})
+        return
+
+    report['schedule_status'] = _effectiveness_schedule_status(paths.ASSETS_DIR.parent)
+    self.send_json(200, report)
+
+
 def put_teams_catalog(self, path, match):
     self.handle_put_teams_catalog()
 
@@ -3382,6 +3471,7 @@ GET_ROUTES = [
     (lambda path: path == '/api/feishu/status', get_feishu_status),
     (lambda path: path == '/api/feishu/settings', get_feishu_settings),
     (lambda path: path == '/api/teams/catalog', get_teams_catalog),
+    (lambda path: path == '/api/teams/effectiveness', get_teams_effectiveness),
     (lambda path: path == '/api/admin/health', get_admin_health),
     (lambda path: path == '/api/admin/storage', get_admin_storage),
     (lambda path: path == '/api/admin/app-prefs', get_admin_app_prefs),

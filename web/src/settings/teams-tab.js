@@ -6,6 +6,7 @@ import {fetchTeamsCatalog, saveTeamsCatalog} from './api.js';
 import {clear, el, noticeBox} from './dom.js';
 import {defaultFinalGate, renderFinalGateEditor} from './final-gate.js';
 import {defaultResearchRoute, renderResearchRouteEditor} from './research-route.js';
+import {createTeamsEffectivenessView} from './teams-effectiveness.js';
 
 const COLOR_OPTIONS = [
   ['#2563eb', '皇家蓝'],
@@ -189,7 +190,7 @@ function makeSelect(doc, options, currentVal, onChange, className = 'cn-select',
   return sel;
 }
 
-export function createTeamsTab({net, doc, onNotify}) {
+export function createTeamsTab({net, doc, isRelay = false, onNotify}) {
   let rootEl = null;
   let initialized = false;
   let loading = false;
@@ -202,6 +203,9 @@ export function createTeamsTab({net, doc, onNotify}) {
   let hostHints = {};
   let codexChannels = {profiles: [], providers: []};
   let activePresetIdx = 0;
+  let activeSubtab = 'config';
+  let effectivenessView = null;
+  let effectivenessHost = null;
 
   function notifyUpdated() {
     try {
@@ -249,7 +253,7 @@ export function createTeamsTab({net, doc, onNotify}) {
       if (!initialized || !silent) {
         initialized = true;
         banner = {tone: 'error', text: res.data?.error || '读取多 Agent 编队失败'};
-        render();
+        if (activeSubtab === 'config') render();
       }
       return;
     }
@@ -270,7 +274,7 @@ export function createTeamsTab({net, doc, onNotify}) {
     roleLibrary = normalizeTeamDefaults(Array.isArray(res.data?.roles) ? deepClone(res.data.roles) : []);
     hostHints = res.data?.host_hints || {};
     if (activePresetIdx >= presets.length) activePresetIdx = Math.max(0, presets.length - 1);
-    render();
+    if (activeSubtab === 'config') render();
   }
 
   async function persistAll(successMsg = '编队配置已保存（本机与所有远程看板端同步生效）') {
@@ -873,8 +877,47 @@ export function createTeamsTab({net, doc, onNotify}) {
     return card;
   }
 
+  function destroyEffectivenessView() {
+    if (effectivenessView) {
+      effectivenessView.destroy();
+      effectivenessView = null;
+    }
+    effectivenessHost = null;
+  }
+
+  function renderSubtabs() {
+    const items = [
+      ['config', '编队配置'],
+      ['effectiveness', '实效体检'],
+    ];
+    return el(
+      doc,
+      'div',
+      {className: 'tm-subtabs', attrs: {role: 'tablist', 'aria-label': '多 Agent 编队视图切换'}},
+      ...items.map(([id, label]) => el(
+        doc,
+        'button',
+        {
+          type: 'button',
+          className: `tm-subtab-btn${activeSubtab === id ? ' is-active' : ''}`,
+          dataset: {subtab: id},
+          attrs: {role: 'tab', 'aria-selected': activeSubtab === id ? 'true' : 'false'},
+          on: {
+            click: () => {
+              if (activeSubtab === id) return;
+              activeSubtab = id;
+              render();
+            },
+          },
+        },
+        label,
+      )),
+    );
+  }
+
   function render() {
     if (!rootEl) return;
+    destroyEffectivenessView();
     clear(rootEl);
 
     const header = el(
@@ -890,6 +933,15 @@ export function createTeamsTab({net, doc, onNotify}) {
       ),
     );
     rootEl.append(header);
+    rootEl.append(renderSubtabs());
+
+    if (activeSubtab === 'effectiveness') {
+      effectivenessHost = el(doc, 'div', {className: 'tm-eff-host', dataset: {subtabPanel: 'effectiveness'}});
+      rootEl.append(effectivenessHost);
+      effectivenessView = createTeamsEffectivenessView({net, doc, isRelay, onNotify});
+      effectivenessView.mount(effectivenessHost);
+      return;
+    }
 
     if (banner) {
       rootEl.append(noticeBox(doc, banner.text, banner.tone || 'info'));
@@ -1297,12 +1349,18 @@ export function createTeamsTab({net, doc, onNotify}) {
       rootEl = container;
       initialized = false;
       dirty = false;
+      activeSubtab = 'config';
+      destroyEffectivenessView();
       return Promise.all([load({silent: false})]);
     },
     refresh() {
+      if (activeSubtab === 'effectiveness' && effectivenessView) {
+        return Promise.all([effectivenessView.refresh({silent: true})]);
+      }
       return Promise.all([load({silent: true})]);
     },
     destroy() {
+      destroyEffectivenessView();
       rootEl = null;
     },
   };

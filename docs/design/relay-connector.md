@@ -156,6 +156,13 @@
 
 `ext_id` 匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`。面板回环响应上限为 8 MiB。
 
+多 Agent 编队执行瀑布与实效体检使用以下只读 owner-only 白名单，分享访客在连接器与本机服务均被拒绝（403）：
+
+| 方法 | 路径 | 允许查询参数 | 用途 |
+| --- | --- | --- | --- |
+| GET | `/api/sessions/<uuid>/team/trace` | `handoff_id`（`[A-Za-z0-9_-]{3,64}`）、`max_runs`（正整数） | 单会话多 Agent 执行瀑布与交接包详情 |
+| GET | `/api/teams/effectiveness` | `window_days`（正整数）、`split_at`（时间戳数字）、`preset`（`[A-Za-z0-9._-]{1,64}`） | 多 Agent 编队真实运行实效对照与新能力命中率体检 |
+
 ### 5.2 请求头
 
 转给本机服务的请求头只有：
