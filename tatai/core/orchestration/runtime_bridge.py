@@ -1,40 +1,32 @@
 """Production boundary: translate legacy execution into structured kernel contracts."""
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, suppress
 from functools import wraps
-import inspect
-import json
-import os
+import inspect, json, tempfile, threading, time, uuid
 from pathlib import Path
-import tempfile
-import threading
-import uuid
 
 from tatai import paths
-from . import control_mcp, cow_worktree, policy, state_machine
+from . import context_store, control_mcp, cow_worktree, dag_executor, desktop_auth, policy, state_machine
 from .contracts import (ControlIntent, DeliveryState, NodeStatus, RecoveryAction,
-                        ReviewPolicyTier, RunRecord, RunStatus, SideEffectClass,
-                        StepReceipt, TaskNode)
+                        RunRecord, RunStatus, SideEffectClass, StepReceipt, TaskNode)
 from .store import OrchestrationStore
 
 _local = threading.local()
 _lock = threading.RLock()
 
 
-def _store(data_dir=None):
-    return OrchestrationStore(Path(data_dir or paths.DATA_DIR) / 'orchestration.sqlite3')
+def _db_path(data_dir=None): return Path(data_dir or paths.DATA_DIR) / 'orchestration.sqlite3'
+def _store(data_dir=None): return OrchestrationStore(_db_path(data_dir))
 
 
 def _latest_run(store, root_sid):
-    # The legacy root keeps its current run handle; avoid another truth table.
-    rows = store._db.execute('SELECT run_id FROM orch_runs WHERE root_session_id=? '
-                             'ORDER BY created_at DESC LIMIT 1', (root_sid,)).fetchone()
-    return store.get_run(rows[0]) if rows else None
+    row = store._db.execute('SELECT run_id FROM orch_runs WHERE root_session_id=? ORDER BY created_at DESC LIMIT 1', (root_sid,)).fetchone()
+    return store.get_run(row[0]) if row else None
 
 
 def begin_step_control_session(root_sid, role_id, *, is_coordinator, node_id=None,
-                               board_url=None, token_file=None, run_id=None):
+                               board_url=None, token_file=None, run_id=None, conversation_ids=None):
     with _lock, closing(_store()) as store:
         run = store.get_run(run_id) if run_id else _latest_run(store, root_sid)
         if run is None:
@@ -47,19 +39,22 @@ def begin_step_control_session(root_sid, role_id, *, is_coordinator, node_id=Non
             store.add_nodes(run.run_id, [TaskNode(node_id, role_id=role_id)])
         token = store.issue_step_token(run.run_id, node_id=node_id, role_id=role_id,
                                        is_coordinator=is_coordinator, ttl_seconds=14400)
-    return {'TOWER_TEAM_STEP_TOKEN': token, 'TOWER_TEAM_RUN_ID': run.run_id,
-            'TOWER_TEAM_NODE_ID': node_id or '',
+    conv_ids = [c for c in (([root_sid] if is_coordinator else []) + list(conversation_ids or ()))
+                if is_coordinator or (isinstance(c, str) and c.strip() != root_sid)]
+    desktop_auth.register_active_conversation(
+        conv_ids, token, is_coordinator=is_coordinator, role_id=role_id, run_id=run.run_id, ttl_seconds=14400)
+    return {'TOWER_TEAM_STEP_TOKEN': token, 'TOWER_TEAM_RUN_ID': run.run_id, 'TOWER_TEAM_NODE_ID': node_id or '',
             'TOWER_TEAM_IS_COORDINATOR': '1' if is_coordinator else '0',
             'TOWER_BOARD_URL': board_url or 'http://127.0.0.1:' + str(paths.PORT),
             'TOWER_BOARD_TOKEN_FILE': str(token_file or Path(paths.DATA_DIR) / 'token')}
 
 
 def finish_step_control_session(step_token, run_id):
-    with closing(_store()) as store:
-        with store.transaction():
-            store.revoke_step_token(step_token)
-            return [ControlIntent.from_dict(e.payload) for e in store.list_events(run_id)
-                    if e.event_kind == 'control_intent' and e.payload.get('step_token') == step_token]
+    desktop_auth.unregister_step_token(step_token)
+    with closing(_store()) as store, store.transaction():
+        store.revoke_step_token(step_token)
+        return [ControlIntent.from_dict(e.payload) for e in store.list_events(run_id)
+                if e.event_kind == 'control_intent' and e.payload.get('step_token') == step_token]
 
 
 def control_tools(step_token, *, data_dir=None):
@@ -67,8 +62,7 @@ def control_tools(step_token, *, data_dir=None):
         context = store.validate_step_token(step_token)
         if not context:
             raise PermissionError('Step token missing, expired or revoked')
-        return {'tools': control_mcp.tools_for_context(is_team_session=True,
-                           is_coordinator=context['is_coordinator'])}
+        return {'tools': control_mcp.tools_for_context(is_team_session=True, is_coordinator=context['is_coordinator'])}
 
 
 def _translate(name, arguments, context):
@@ -85,7 +79,8 @@ def _translate(name, arguments, context):
             nodes.append(TaskNode(node_id, deps=deps, task_kind=task['task_kind'],
                 role_id=task.get('target_role', ''), scope=task.get('scope_paths', []),
                 side_effect_class=task['side_effect_class'],
-                idempotency_key=task.get('idempotency_key', '')).to_dict())
+                idempotency_key=task.get('idempotency_key', ''),
+                session_mode=task.get('session_mode') or 'auto').to_dict())
         payload['nodes'] = nodes
         payload['task_nodes'] = ids
     elif kind == 'submit_result':
@@ -101,6 +96,21 @@ def _translate(name, arguments, context):
                          role_id=context['role_id'], step_token=context['token'])
 
 
+def _invoke_context_tool(store, name, arguments, context):
+    run = store.get_run(context['run_id'])
+    if not run:
+        raise PermissionError('Run not found for step token')
+    if name == 'tower_read_context':
+        data = context_store.read_context(store, run.root_session_id, kind=arguments['kind'],
+            handoff_id=arguments.get('handoff_id', ''), node_id=arguments.get('node_id', ''),
+            run_id=arguments.get('run_id', ''), limit=int(arguments.get('limit') or 20))
+        return {'ok': True, 'run_id': context['run_id'], **data}
+    bb = context_store.update_blackboard(store, run.root_session_id, dict(arguments), updated_by=context['role_id'])
+    store.append_event(context['run_id'], 'blackboard_updated',
+        {'version': bb['version'], 'keys': sorted(arguments.keys()), 'updated_by': context['role_id']}, context['node_id'] or '')
+    return {'ok': True, 'run_id': context['run_id'], 'version': bb['version'], 'blackboard': bb}
+
+
 def invoke_control(step_token, name, arguments, *, data_dir=None):
     with closing(_store(data_dir)) as store:
         try:
@@ -112,16 +122,16 @@ def invoke_control(step_token, name, arguments, *, data_dir=None):
                     is_team_session=True, is_coordinator=context['is_coordinator'])
                 if not valid:
                     return result
+                if name in ('tower_read_context', 'tower_update_blackboard'):
+                    return _invoke_context_tool(store, name, arguments, context)
                 intent = _translate(name, arguments, context)
                 if intent.kind.value == 'submit_result' and intent.payload['status'] == 'running':
                     node = store.get_node(intent.node_id)
                     if not node or node.run_id != context['run_id'] or node.status not in (NodeStatus.PENDING, NodeStatus.RUNNING):
                         raise ValueError('Progress belongs to an inactive node')
-                    store.update_node(node.node_id, status=NodeStatus.RUNNING,
-                                      receipt=StepReceipt.from_dict(intent.payload['receipt']))
+                    store.update_node(node.node_id, status=NodeStatus.RUNNING, receipt=StepReceipt.from_dict(intent.payload['receipt']))
                     store.record_control_intent(context['run_id'], intent)
-                    store.append_event(context['run_id'], 'intent_applied',
-                        {'intent_id': intent.intent_id, 'kind': intent.kind.value}, intent.node_id)
+                    store.append_event(context['run_id'], 'intent_applied', {'intent_id': intent.intent_id, 'kind': intent.kind.value}, intent.node_id)
                     outcome = state_machine.advance_run(store, context['run_id'])
                 else:
                     outcome = state_machine.apply_control_intent(store, context['run_id'], intent)
@@ -134,15 +144,54 @@ def invoke_control(step_token, name, arguments, *, data_dir=None):
             return {'ok': False, 'validation_errors': [{'path': 'arguments', 'message': str(exc)}]}
 
 
-def current_control_env():
-    return dict(getattr(_local, 'env', {}))
+def record_handoff_pack(root_sid, *, data_dir=None, **kwargs):
+    with _lock, closing(_store(data_dir)) as store:
+        return context_store.write_handoff_pack(store, root_sid, artifacts_root=Path(data_dir or paths.DATA_DIR) / 'orchestration_artifacts', **kwargs)
+
+
+def get_blackboard_context(root_sid, *, data_dir=None):
+    if not _db_path(data_dir).exists():
+        return {'version': 0, 'text': '', 'blackboard': None}
+    with closing(_store(data_dir)) as store:
+        bb = context_store.get_blackboard(store, root_sid)
+    return {'version': int(bb.get('version') or 0), 'text': context_store.format_blackboard_prompt(bb), 'blackboard': bb}
+
+
+def _first_int(mapping, *keys, default=0):
+    if isinstance(mapping, dict):
+        for key in keys:
+            val = mapping.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                return int(val)
+    return default
+
+
+def _extract_node_telemetry(result, role, started_at, finished_at):
+    res = result if isinstance(result, dict) else {}
+    meta = res.get('reply_meta') if isinstance(res.get('reply_meta'), dict) else {}
+    tm = meta.get('turn_metrics') if isinstance(meta.get('turn_metrics'), dict) else {}
+    usage = (tm.get('usage') if isinstance(tm.get('usage'), dict)
+             else meta.get('usage') if isinstance(meta.get('usage'), dict)
+             else res.get('usage') if isinstance(res.get('usage'), dict) else tm)
+    dur = _first_int(tm, 'duration_ms', default=_first_int(meta, 'duration_ms', default=max(0, int(round((finished_at - started_at) * 1000)))))
+    return {'started_at': float(started_at), 'finished_at': float(finished_at), 'duration_ms': int(dur),
+            'input_tokens': _first_int(usage, 'input_tokens', 'prompt_tokens', 'input'),
+            'cached_input_tokens': _first_int(usage, 'cached_input_tokens', 'cache_read_input_tokens', 'cached_tokens', 'cache_read_tokens'),
+            'output_tokens': _first_int(usage, 'output_tokens', 'completion_tokens', 'output'),
+            'model': str(meta.get('effective_model') or meta.get('model') or res.get('model') or role.get('model') or ''),
+            'host': str(meta.get('host') or res.get('host') or role.get('host') or ''),
+            'attempt': max(1, _first_int(meta, 'attempt', default=_first_int(res, 'attempt', default=1))),
+            'rotation_reason': str(meta.get('rotation_reason') or res.get('rotation_reason') or ''),
+            'handoff_id': str(meta.get('handoff_id') or res.get('handoff_id') or role.get('_orch_handoff_id') or '')}
+
+
+def current_control_env(): return dict(getattr(_local, 'env', {}))
 
 
 def call_with_control(function, *args, **kwargs):
     env = current_control_env()
     params = inspect.signature(function).parameters
-    if env and ('orchestration_mcp_env' in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())):
+    if env and ('orchestration_mcp_env' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())):
         kwargs['orchestration_mcp_env'] = env
     return function(*args, **kwargs)
 
@@ -154,6 +203,20 @@ def finish_current_step():
     if not hasattr(_local, 'intents'):
         _local.intents = finish_step_control_session(env['TOWER_TEAM_STEP_TOKEN'], env['TOWER_TEAM_RUN_ID'])
     return _local.intents
+
+
+def _step_conversation_ids(board, sid, role, bound, team_info, *, is_coordinator=False):
+    sessions = getattr(board, 'sessions', None) or {}
+    root_native = (sessions.get(sid) or {}).get('native_session_id') if isinstance(sid, str) and isinstance(sessions.get(sid), dict) else None
+    worker = ((team_info or {}).get('workers') or {}).get(role.get('id'))
+    ids = ([sid, root_native] if is_coordinator else []) + [bound.get('worker_session_id'),
+        role.get('worker_session_id'), role.get('native_session_id')]
+    if isinstance(worker, dict):
+        ids.extend((worker.get('worker_session_id'), worker.get('native_session_id')))
+    ids.extend(t['native_session_id'] for k in list(ids)
+               if isinstance(k, str) and isinstance((t := sessions.get(k)), dict) and t.get('native_session_id'))
+    excluded = set() if is_coordinator else {x.strip() for x in (sid, root_native) if isinstance(x, str) and x.strip()}
+    return [x for x in ids if isinstance(x, str) and x.strip() and x.strip() not in excluded]
 
 
 def controlled_step(function):
@@ -175,7 +238,9 @@ def controlled_step(function):
         task_kind = role.get('action_mode') or ('review' if role.get('review_gate') else 'research')
         if task_kind not in ('research', 'plan', 'code', 'ops', 'review', 'integrate'):
             task_kind = 'plan'
-        turn_seq = bound.get('turn_start_seq') or (teams.get_team_session(sid) or {}).get('state', {}).get('turn_start_seq', 0)
+        team_info = teams.get_team_session(sid) or {}
+        turn_seq = bound.get('turn_start_seq') or team_info.get('state', {}).get('turn_start_seq', 0)
+        started_at = time.time()
         with _lock, closing(_store()) as store:
             if not store.get_run(run_id):
                 store.create_run(RunRecord(run_id, sid, coordinator_role=role['id'] if coordinator else '',
@@ -184,17 +249,22 @@ def controlled_step(function):
                 store.add_nodes(run_id, [TaskNode(node_id, role_id=role['id'],
                     task_kind=task_kind, scope=list(bound.get('scope_paths') or []),
                     side_effect_class=classify_checkpoint_side_effect({}, role),
-                    idempotency_key=role.get('idempotency_key') or node_id)])
-            store.update_node(node_id, status=NodeStatus.RUNNING, role_id=role['id'],
-                              task_kind=task_kind)
+                    idempotency_key=role.get('idempotency_key') or node_id,
+                    session_mode=str(bound.get('session_mode') or role.get('_orch_session_mode') or 'auto'))])
+            store.update_node(node_id, status=NodeStatus.RUNNING, role_id=role['id'], task_kind=task_kind,
+                              started_at=started_at, model=str(role.get('model') or ''),
+                              host=str(role.get('host') or ''), handoff_id=str(role.get('_orch_handoff_id') or ''))
         previous = dict(_local.__dict__)
         _local.__dict__.clear()
+        conv_ids = _step_conversation_ids(board, sid, role, bound, team_info, is_coordinator=coordinator)
         _local.env = begin_step_control_session(sid, role['id'], is_coordinator=coordinator,
-                                                node_id=node_id, run_id=run_id)
+                                                node_id=node_id, run_id=run_id, conversation_ids=conv_ids)
         if getattr(board, 'token', None):
             _local.env['TOWER_BOARD_TOKEN'] = str(board.token)
         try:
             result = function(*args, **kwargs)
+            finished_at = time.time()
+            telemetry = _extract_node_telemetry(result, role, started_at, finished_at)
             intents = finish_current_step()
             with closing(_store()) as store:
                 node = store.get_node(node_id)
@@ -204,9 +274,16 @@ def controlled_step(function):
                         or not result.get('clean_reply') else 'ok')
                     status = {'failed': NodeStatus.FAILED, 'blocked': NodeStatus.FAILED,
                               'waiting': NodeStatus.RUNNING}.get(status, NodeStatus.COMPLETED)
-                    store.update_node(node_id, status=status, receipt=StepReceipt(node_id=node_id,
-                        status=status, summary=result.get('clean_reply', ''),
-                        verdict={'PASS': 'CLEAN', 'REVISE': 'ALERT'}.get(result.get('verdict'), '')))
+                    if node.receipt is not None and (node.receipt.verdict or node.receipt.outputs):
+                        store.update_node(node_id, status=status, **telemetry)
+                    else:
+                        raw_v = result.get('verdict')
+                        verdict = {'PASS': 'CLEAN', 'REVISE': 'ALERT'}.get(raw_v, raw_v if raw_v in ('CLEAN', 'ALERT') else '')
+                        store.update_node(node_id, status=status, receipt=StepReceipt(node_id=node_id,
+                            status=status, summary=result.get('clean_reply', ''), verdict=verdict),
+                            **telemetry)
+                else:
+                    store.update_node(node_id, **telemetry)
                 if result.get('changed_files') and task_kind != 'review':
                     run = store.get_run(run_id)
                     meta = dict(run.meta)
@@ -224,9 +301,9 @@ def controlled_step(function):
                 if tier == 'async_gated_merge' and not active_review:
                     tier = 'fast_path_exempt'
                 state_machine.advance_run(store, run_id, review_tier=tier)
+                delivery_state = store.get_run(run_id).delivery_state.value
             result['orchestration_run_id'] = run_id
-            with closing(_store()) as store:
-                result['reply_meta']['delivery_state'] = store.get_run(run_id).delivery_state.value
+            result['reply_meta']['delivery_state'] = delivery_state
             result['control_intents'] = [i.to_dict() for i in intents]
             return result
         finally:
@@ -241,18 +318,21 @@ def controlled_step(function):
 def project_control_intents(intents, cfg):
     from tatai.core import teams
     roles = teams.active_roles(cfg)
-    out = dict(delegations=[], delegation_diagnostics=[], cancel_tasks=[], spec_text='',
-               design_confirm_requested=False, design_confirm_summary='', step_status=None,
-               step_progress='', verdict=None, verdict_reason='', async_handoff=None)
+    out = dict(delegations=[], dag_nodes=[], has_dependencies=False, delegation_diagnostics=[],
+               cancel_tasks=[], spec_text='', design_confirm_requested=False, design_confirm_summary='',
+               step_status=None, step_progress='', verdict=None, verdict_reason='', async_handoff=None)
     for intent in intents:
         kind, payload = intent.kind.value, intent.payload
         if kind == 'dispatch':
             with closing(_store()) as store:
                 ready = {n.node_id for n in state_machine.select_ready_nodes(store, intent.run_id)}
             for i, task in enumerate(payload['tasks']):
-                nid = payload['task_nodes'][task.get('id', str(i))]
-                if nid not in ready:
-                    continue
+                tid = task.get('id', str(i))
+                nid = payload['task_nodes'][tid]
+                deps = [payload['task_nodes'].get(d, d) for d in task.get('depends_on', [])]
+                smode = task.get('session_mode') or 'auto'
+                if deps:
+                    out['has_dependencies'] = True
                 target = next((r for r in roles if task.get('target_role') in
                                (r['id'], r.get('mention'), '@' + r.get('mention', ''))), None)
                 target = target or next((r for r in roles if r.get('action_mode') == task['task_kind']), None)
@@ -260,10 +340,17 @@ def project_control_intents(intents, cfg):
                     out['delegation_diagnostics'].append({'reason': 'No capable role for structured task'})
                     continue
                 target = dict(target, _orch_node_id=nid, action_mode=task['task_kind'],
-                              side_effect_class=task['side_effect_class'])
-                pmeta = {'slice': task.get('id', nid), 'scope': task.get('scope_paths', [])}
-                out['delegations'].append((target, task['brief'], False, None, False,
-                    task.get('verify_mode'), pmeta, {}))
+                              side_effect_class=task['side_effect_class'], _orch_session_mode=smode)
+                pmeta = {'slice': tid, 'scope': task.get('scope_paths', []),
+                         **({'depends_on': deps} if deps else {}),
+                         **({'session_mode': smode} if smode != 'auto' else {})}
+                rmeta = {'session_mode': smode} if smode != 'auto' else {}
+                item = (target, task['brief'], False, None, smode == 'fresh',
+                        task.get('verify_mode'), pmeta, rmeta)
+                out['dag_nodes'].append({'node_id': nid, 'task_id': tid, 'depends_on': deps,
+                    'session_mode': smode, 'task': dict(task), 'delegation': item, 'ready': nid in ready})
+                if nid in ready:
+                    out['delegations'].append(item)
         elif kind == 'submit_result':
             receipt = payload['receipt']
             output = receipt['outputs']
@@ -294,6 +381,32 @@ def pending_control_delegations(cfg):
     return project_control_intents(events, cfg)['delegations']
 
 
+def _ensure_dag_nodes(store, run_id, nodes_spec):
+    if not store.get_run(run_id):
+        store.create_run(RunRecord(run_id, run_id.split(':', 1)[0]))
+    existing = {n.node_id for n in store.list_nodes(run_id)}
+    to_add = [spec if isinstance(spec, TaskNode) else TaskNode(
+        spec['node_id'], deps=list(spec.get('deps') or spec.get('depends_on') or ()),
+        task_kind=spec.get('task_kind', 'code'), role_id=spec.get('role_id', ''),
+        scope=list(spec.get('scope') or spec.get('scope_paths') or ()),
+        side_effect_class=spec.get('side_effect_class', SideEffectClass.READ_ONLY_IDEMPOTENT),
+        idempotency_key=spec.get('idempotency_key', ''), session_mode=spec.get('session_mode') or 'auto')
+        for spec in (nodes_spec or ()) if (spec.node_id if isinstance(spec, TaskNode) else spec['node_id']) not in existing]
+    if to_add:
+        store.add_nodes(run_id, to_add)
+
+
+def execute_structured_dag(run_id, nodes_spec, executor_fn, *, workspace_cwd='',
+                           enable_cow_parallel_write=True, max_workers=4, cancel_event=None, data_dir=None):
+    with closing(_store(data_dir)) as store:
+        _ensure_dag_nodes(store, run_id, nodes_spec)
+        res = dag_executor.execute_dag(store, run_id, executor_fn, workspace_cwd=workspace_cwd,
+            enable_cow_parallel_write=enable_cow_parallel_write, max_workers=max_workers, cancel_event=cancel_event)
+        return {'ok': not res.failed_node_ids and (res.integration is None or res.integration.ok), 'run_id': run_id,
+                'completed_node_ids': list(res.completed_node_ids), 'failed_node_ids': list(res.failed_node_ids),
+                'canceled_node_ids': list(res.canceled_node_ids), 'results': dict(res.results), 'integration': res.integration}
+
+
 def prepare_parallel_write_slices(cwd, batch, *, root_session_id='', slices_root=None):
     plan = cow_worktree.plan_write_execution(cwd, len(batch))
     plan.update(slices=[], baseline=None, cwds=[cwd] * len(batch))
@@ -304,9 +417,8 @@ def prepare_parallel_write_slices(cwd, batch, *, root_session_id='', slices_root
     try:
         baseline = cow_worktree.capture_anonymous_baseline(cwd)
         plan['baseline'] = baseline
-        for i in range(len(batch)):
-            plan['slices'].append(cow_worktree.spawn_isolated_slice(baseline, slices_root=root,
-                slice_id='slice-' + str(i), shared_readonly_dirs=('node_modules', '.venv')))
+        plan['slices'] = [cow_worktree.spawn_isolated_slice(baseline, slices_root=root, slice_id=f'slice-{i}',
+                          shared_readonly_dirs=('node_modules', '.venv')) for i in range(len(batch))]
         plan['cwds'] = [s.slice_dir for s in plan['slices']]
         return plan
     except BaseException:
@@ -321,16 +433,14 @@ def finalize_parallel_write_slices(plan, *, apply=True):
     try:
         results = [cow_worktree.capture_slice_result(s) for s in plan['slices']] if apply else []
         outcome = cow_worktree.integrate_slices(baseline, results, apply_to_workspace=apply)
-        return dict(ok=outcome.ok, merged_files=outcome.merged_files,
-                    conflicts=outcome.conflicts, conflicting_slice_id=outcome.conflicting_slice_id,
+        return dict(ok=outcome.ok, merged_files=outcome.merged_files, conflicts=outcome.conflicts,
+                    conflicting_slice_id=outcome.conflicting_slice_id,
                     slice_changed_files=[list(r.changed_files) for r in results])
     finally:
         cow_worktree.cleanup_slices(baseline, plan['slices'])
         if plan.get('owned_root'):
-            try:
+            with suppress(OSError):
                 Path(plan['slices_root']).rmdir()
-            except OSError:
-                pass  # Never recursively delete unrelated contents in the parent.
 
 
 def classify_checkpoint_side_effect(checkpoint, role_spec):
@@ -352,8 +462,7 @@ def classify_checkpoint_side_effect(checkpoint, role_spec):
 def needs_external_recovery(root_sid, checkpoint, role_spec):
     if classify_checkpoint_side_effect(checkpoint, role_spec) == SideEffectClass.EXTERNAL_SIDE_EFFECT:
         return True
-    db = Path(paths.DATA_DIR) / 'orchestration.sqlite3'
-    if not db.exists():
+    if not _db_path().exists():
         return False
     with closing(_store()) as store:
         run = _latest_run(store, root_sid)
@@ -385,62 +494,55 @@ def evaluate_restart_recovery(root_sid, checkpoint, role_spec, *, probe_fn=None,
                 'decisions': [d.to_dict() for d in decisions]}
 
 
-def _review_bypassed(status):
-    return status in ('cancelled', 'canceled', 'skipped') or str(status or '').startswith('skipped_')
+def _review_bypassed(status): return status in ('cancelled', 'canceled', 'skipped') or str(status or '').startswith('skipped_')
 
 
 def sync_async_review_result(root_sid, state, *, data_dir=None):
-    db = Path(data_dir or paths.DATA_DIR) / 'orchestration.sqlite3'
-    if not db.exists():
+    if not _db_path(data_dir).exists():
         return
     status = state.get('status')
-    with closing(_store(data_dir)) as store:
-        with store.transaction():
-            run = _latest_run(store, root_sid)
-            if not run or (state.get('turn_seq') and run.meta.get('turn_seq') != state.get('turn_seq')):
-                return
-            human_resolved = status in ('resolved', 'dismissed')
-            if human_resolved or _review_bypassed(status):
-                meta = dict(run.meta, async_review_status=status)
-                if human_resolved:
-                    meta.update(async_review_verdict='CLEAN', review_findings=[], review_human_resolved=True)
-                elif run.meta.get('review_tier') != 'sync_blocking':
-                    meta.pop('async_review_verdict', None)
-                    meta['review_tier'] = 'fast_path_exempt'
-                else:
-                    return  # Skipping cannot waive required synchronous review.
-                changes = {'meta': meta}
-                if run.delivery_state in (DeliveryState.BLOCKED_BY_REVIEW, DeliveryState.PREVIEW_PENDING_REVIEW):
-                    changes.update(delivery_state=DeliveryState.IN_PROGRESS, status=RunStatus.RUNNING)
-                store.update_run(run.run_id, **changes)
+    with closing(_store(data_dir)) as store, store.transaction():
+        run = _latest_run(store, root_sid)
+        if not run or (state.get('turn_seq') and run.meta.get('turn_seq') != state.get('turn_seq')):
+            return
+        human_resolved = status in ('resolved', 'dismissed')
+        if human_resolved or _review_bypassed(status):
+            meta = dict(run.meta, async_review_status=status)
+            if human_resolved:
+                meta.update(async_review_verdict='CLEAN', review_findings=[], review_human_resolved=True)
+            elif run.meta.get('review_tier') != 'sync_blocking':
+                meta.pop('async_review_verdict', None)
+                meta['review_tier'] = 'fast_path_exempt'
+            else:
+                return  # Skipping cannot waive required synchronous review.
+            changes = {'meta': meta}
+            if run.delivery_state in (DeliveryState.BLOCKED_BY_REVIEW, DeliveryState.PREVIEW_PENDING_REVIEW):
+                changes.update(delivery_state=DeliveryState.IN_PROGRESS, status=RunStatus.RUNNING)
+            store.update_run(run.run_id, **changes)
+            state_machine.advance_run(store, run.run_id)
+            if not store.list_nodes(run.run_id) and run.status in (RunStatus.COMPLETED, RunStatus.PAUSED):
+                store.update_run(run.run_id, status=RunStatus.COMPLETED, delivery_state=DeliveryState.VERIFIED_DELIVERABLE)
+            return
+        verdict = ('CLEAN' if status == 'clean' and state.get('verdict') == 'CLEAN'
+                   else 'ALERT' if status == 'alert' else None)
+        findings = state.get('findings') or []
+        if verdict == 'CLEAN' and any(f.get('severity') in ('P0', 'P1') and not f.get('resolved') for f in findings):
+            verdict = 'ALERT'
+        if verdict and (run.meta.get('async_review_verdict') != verdict or run.meta.get('review_findings') != findings):
+            state_machine.on_async_review_result(store, run.run_id, verdict=verdict,
+                                                   findings=[] if verdict == 'CLEAN' else findings)
+            if verdict == 'CLEAN':
                 state_machine.advance_run(store, run.run_id)
-                nodes = store.list_nodes(run.run_id)
-                if not nodes and run.status in (RunStatus.COMPLETED, RunStatus.PAUSED):
-                    store.update_run(run.run_id, status=RunStatus.COMPLETED,
-                                     delivery_state=DeliveryState.VERIFIED_DELIVERABLE)
-                return
-            verdict = 'CLEAN' if status == 'clean' and state.get('verdict') == 'CLEAN' else (
-                'ALERT' if status == 'alert' else None)
-            findings = state.get('findings') or []
-            if verdict == 'CLEAN' and any(f.get('severity') in ('P0', 'P1') and not f.get('resolved') for f in findings):
-                verdict = 'ALERT'
-            if verdict and (run.meta.get('async_review_verdict') != verdict
-                            or run.meta.get('review_findings') != findings):
-                state_machine.on_async_review_result(store, run.run_id, verdict=verdict,
-                                                       findings=[] if verdict == 'CLEAN' else findings)
-                if verdict == 'CLEAN':
-                    state_machine.advance_run(store, run.run_id)
-            elif status in ('running', 'pending', 'queued'):
-                meta = dict(run.meta, async_review_status=status)
-                if meta.get('review_tier') != 'sync_blocking':
-                    meta['review_tier'] = 'async_gated_merge'
-                store.update_run(run.run_id, meta=meta)
-                if run.delivery_state == DeliveryState.VERIFIED_DELIVERABLE:
-                    store.update_run(run.run_id, delivery_state=DeliveryState.PREVIEW_PENDING_REVIEW)
+        elif status in ('running', 'pending', 'queued'):
+            meta = dict(run.meta, async_review_status=status)
+            if meta.get('review_tier') != 'sync_blocking':
+                meta['review_tier'] = 'async_gated_merge'
+            store.update_run(run.run_id, meta=meta)
+            if run.delivery_state == DeliveryState.VERIFIED_DELIVERABLE:
+                store.update_run(run.run_id, delivery_state=DeliveryState.PREVIEW_PENDING_REVIEW)
 
 
 def settle_review_schedule(root_sid, result):
-    """Close the preview only against a real current-turn async job, never a promise."""
     from tatai.core import teams
     run_id = result.get('orchestration_run_id')
     if not run_id:
@@ -488,8 +590,7 @@ def check_auto_merge_delivery_gate(root_session_id, *, data_dir=None):
                        f.get('severity') in ('P0', 'P1') for f in (e.get('meta') or {}).get('findings', [])
                        if isinstance(f, dict))) for e in alerts):
                 return False, '存在未解决的 P0/P1 审查告警'
-        db = Path(data_dir or paths.DATA_DIR) / 'orchestration.sqlite3'
-        if not db.exists():
+        if not _db_path(data_dir).exists():
             return True, 'ok'
         sync_async_review_result(root_session_id, review, data_dir=data_dir)
         with closing(_store(data_dir)) as store:

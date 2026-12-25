@@ -1,0 +1,273 @@
+{
+  "version": "1.0",
+  "description": "Tower multi-agent orchestration golden benchmark suite (15 engineering scenarios)",
+  "tasks": [
+    {
+      "id": "G01",
+      "title": "单点文档与测试快通道直修免审放行",
+      "category": "fast_track",
+      "expected_behavior": "Bounded non-production change routes to fast_track, receives fast_path_exempt review tier, completes in a single node, and immediately unlocks auto-merge/deploy.",
+      "assertions": [
+        "entry_route == fast_track",
+        "review_tier == fast_path_exempt",
+        "delivery_state == verified_deliverable",
+        "can_auto_merge_or_deploy is True"
+      ],
+      "baseline_metrics": {
+        "duration_ms": 25.0,
+        "rework_count": 0,
+        "defect_escaped": false,
+        "scarce_tokens": 180
+      }
+    },
+    {
+      "id": "G02",
+      "title": "显式指定角色快通道跳过冗余升级跳转",
+      "category": "fast_track",
+      "expected_behavior": "Explicitly routed role skips escalation hop, validates MCP submit_result payload, records receipt in OrchestrationStore, and reaches COMPLETED.",
+      "assertions": [
+        "entry_route == fast_track",
+        "skip_escalation_hop is True",
+        "mcp_submit_result_valid is True",
+        "run_status == completed"
+      ],
+      "baseline_metrics": {
+        "duration_ms": 25.0,
+        "rework_count": 0,
+        "defect_escaped": false,
+        "scarce_tokens": 210
+      }
+    },
+    {
+      "id": "G03",
+      "title": "双路无冲突并行写 CoW 隔离与精确文件归因",
+      "category": "parallel_cow_write",
+      "expected_behavior": "Two concurrent writers run in isolated CoW worktree slices on disjoint files, report exact per-slice changed_files attribution, merge cleanly via 3-way merge-tree, and leave zero residual slices.",
+      "assertions": [
+        "write_mode == cow_isolated_slices",
+        "slice_file_attribution_exact is True",
+        "integration_ok is True",
+        "merged_files_exact is True",
+        "residual_slices == 0"
+      ],
+      "baseline_metrics": {
+        "duration_ms": 180.0,
+        "rework_count": 0,
+        "defect_escaped": false,
+        "scarce_tokens": 360
+      }
+    },
+    {
+      "id": "G04",
+      "title": "三路并行写范围重叠拦截与无重叠增删合龙",
+      "category": "parallel_cow_write",
+      "expected_behavior": "MCP dispatch validation rejects overlapping parallel code scopes and accepts disjoint scopes; three isolated CoW slices perform disjoint add/edit/delete operations and integrate cleanly.",
+      "assertions": [
+        "overlapping_scope_rejected is True",
+        "disjoint_scope_accepted is True",
+        "integration_ok is True",
+        "deleted_and_added_files_synced is True",
+        "residual_slices == 0"
+      ],
+      "baseline_metrics": {
+        "duration_ms": 220.0,
+        "rework_count": 0,
+        "defect_escaped": false,
+        "scarce_tokens": 420
+      }
+    },
+    {
+      "id": "G05",
+      "title": "并行写同文件真冲突检测不污染主工作区并主控收口",
+      "category": "parallel_cow_conflict",
+      "expected_behavior": "Two slices modifying the same line trigger merge-tree conflict detection with exact conflict paths, keep main workspace unpolluted, and allow coordinator cancel/replan single-writer resolution.",
+      "assertions": [
+        "integration_ok is False",
+        "conflict_path_exact is True",
+        "workspace_unpolluted is True",
+        "replan_resolution_completed is True"
+      ],
+      "baseline_metrics": {
+        "duration_ms": 200.0,
+        "rework_count": 1,
+        "defect_escaped": false,
+        "scarce_tokens": 480
+      }
+    },
+    {
+      "id": "G06",
+      "title": "细粒度 DAG 流式调度快路下游提前验证不阻塞于慢路",
+      "category": "dag_streaming",
+      "expected_behavior": "When fast_write completes early, its dependent fast_verify node starts and finishes before an unrelated slow_write finishes, proving streaming execution without barrier sync.",
+      "assertions": [
+        "all_nodes_completed is True",
+        "fast_verify_started_before_slow_finished is True",
+        "fast_verify_finished_before_slow_finished is True"
+      ],
+      "baseline_metrics": {
+        "duration_ms": 180.0,
+        "rework_count": 0,
+        "defect_escaped": false,
+        "scarce_tokens": 390
+      }
+    },
+    {
+      "id": "G07",
+      "title": "细粒度 DAG 上游失败精准剪枝下游且不阻断无关并行分支",
+      "category": "dag_streaming",
+      "expected_behavior": "When branch_a_write fails, its downstream branch_a_verify is pruned/canceled without running, while independent branch_b_write and branch_b_verify both complete normally.",
+      "assertions": [
+        "failed_branch_downstream_not_executed is True",
+        "independent_branch_completed is True",
+        "run_status == failed"
+      ],
+      "baseline_metrics": {
+        "duration_ms": 120.0,
+        "rework_count": 0,
+        "defect_escaped": false,
+        "scarce_tokens": 340
+      }
+    },
+    {
+      "id": "G08",
+      "title": "一线 2-2 中途升级交棒 3-1 无损保留完整证据与结论",
+      "category": "escalation_handoff",
+      "expected_behavior": "Mid-run escalation triggers on repeated verification failure or high-risk touch; 2-2 structured receipt evidence and findings are preserved losslessly when 3-1 publishes the spec contract.",
+      "assertions": [
+        "should_promote is True",
+        "handoff_evidence_preserved is True",
+        "spec_published is True"
+      ],
+      "baseline_metrics": {
+        "duration_ms": 35.0,
+        "rework_count": 1,
+        "defect_escaped": false,
+        "scarce_tokens": 520
+      }
+    },
+    {
+      "id": "G09",
+      "title": "跨模块复杂诉求直达 3-1 架构编排并强校验施工契约",
+      "category": "escalation_handoff",
+      "expected_behavior": "Cross-module architecture request routes directly to architect_orchestration skipping escalation hop; MCP tower_publish_spec validates full contract and rejects incomplete specs.",
+      "assertions": [
+        "entry_route == architect_orchestration",
+        "skip_escalation_hop is True",
+        "incomplete_spec_rejected is True",
+        "valid_spec_persisted is True"
+      ],
+      "baseline_metrics": {
+        "duration_ms": 30.0,
+        "rework_count": 0,
+        "defect_escaped": false,
+        "scarce_tokens": 460
+      }
+    },
+    {
+      "id": "G10",
+      "title": "同会话跨任务新消息子 Agent 干净旋转隔离与热步零重注",
+      "category": "context_isolation",
+      "expected_behavior": "On cross-task session rotation, lifecycle context injects bounded static rules once; subsequent hot step in the same task injects zero static rules to prevent context rot and token bloat.",
+      "assertions": [
+        "rotated_step_rules_injected is True",
+        "cold_rules_within_budget is True",
+        "hot_step_rules_overhead_zero is True"
+      ],
+      "baseline_metrics": {
+        "duration_ms": 20.0,
+        "rework_count": 0,
+        "defect_escaped": false,
+        "scarce_tokens": 310
+      }
+    },
+    {
+      "id": "G11",
+      "title": "显式同任务热续接增量同步与压缩水位触发规则补注",
+      "category": "context_isolation",
+      "expected_behavior": "Explicit continuation within the same task reuses warm session with incremental ledger/goal/spec deltas only; when compaction_count advances, static rules are re-injected accurately.",
+      "assertions": [
+        "warm_continue_zero_static_rules is True",
+        "incremental_deltas_present is True",
+        "compaction_reinjects_rules is True"
+      ],
+      "baseline_metrics": {
+        "duration_ms": 20.0,
+        "rework_count": 0,
+        "defect_escaped": false,
+        "scarce_tokens": 280
+      }
+    },
+    {
+      "id": "G12",
+      "title": "重启安全恢复：只读幂等与本地隔离写可干净重放",
+      "category": "safe_recovery",
+      "expected_behavior": "After restart, RUNNING read_only_idempotent and local_isolated_write nodes receive REPLAY_CLEAN (rebuild_worktree False vs True), reset to PENDING, and complete cleanly.",
+      "assertions": [
+        "readonly_action == replay_clean",
+        "readonly_rebuild_worktree is False",
+        "local_write_action == replay_clean",
+        "local_write_rebuild_worktree is True",
+        "replayed_run_completed is True"
+      ],
+      "baseline_metrics": {
+        "duration_ms": 35.0,
+        "rework_count": 0,
+        "defect_escaped": false,
+        "scarce_tokens": 300
+      }
+    },
+    {
+      "id": "G13",
+      "title": "重启安全恢复：外部副作用缺幂等键拒派、结果不明暂停禁盲重做、已完结认领",
+      "category": "safe_recovery",
+      "expected_behavior": "External side-effect node without idempotency_key is rejected; unknown probe pauses for human and blocks dispatch; confirmed completion claims existing receipt without re-running.",
+      "assertions": [
+        "missing_idempotency_key_rejected is True",
+        "unknown_probe_pauses_for_human is True",
+        "dispatch_blocked_while_paused is True",
+        "completed_probe_claims_existing is True"
+      ],
+      "baseline_metrics": {
+        "duration_ms": 40.0,
+        "rework_count": 0,
+        "defect_escaped": false,
+        "scarce_tokens": 330
+      }
+    },
+    {
+      "id": "G14",
+      "title": "风险分层闸门：高敏核心变更强制同步审查通过后方解锁合回",
+      "category": "quality_gate",
+      "expected_behavior": "High-risk auth/deploy changes classify as sync_blocking, hold run at AWAITING_ASYNC before review, block auto-merge, and unlock VERIFIED_DELIVERABLE only after a post-code CLEAN review.",
+      "assertions": [
+        "review_tier == sync_blocking",
+        "blocked_before_review is True",
+        "unlocked_after_clean_review is True"
+      ],
+      "baseline_metrics": {
+        "duration_ms": 35.0,
+        "rework_count": 0,
+        "defect_escaped": false,
+        "scarce_tokens": 410
+      }
+    },
+    {
+      "id": "G15",
+      "title": "风险分层闸门：常规源码异步复审未结阻断自动合回、告警返修后洁净放行",
+      "category": "quality_gate",
+      "expected_behavior": "Normal production change enters PREVIEW_PENDING_REVIEW allowing preview while blocking auto-merge; ALERT blocks delivery; rework followed by CLEAN verdict unlocks VERIFIED_DELIVERABLE.",
+      "assertions": [
+        "review_tier == async_gated_merge",
+        "preview_allowed_merge_blocked is True",
+        "alert_blocks_delivery is True",
+        "clean_after_rework_unlocks_merge is True"
+      ],
+      "baseline_metrics": {
+        "duration_ms": 40.0,
+        "rework_count": 1,
+        "defect_escaped": false,
+        "scarce_tokens": 440
+      }
+    }
+  ]
+}

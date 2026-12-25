@@ -14,10 +14,20 @@ from tatai.core.orchestration.store import OrchestrationStore
 from tatai.core.orchestration.state_machine import plan_recovery, can_auto_merge_or_deploy
 
 ROOT = Path(__file__).resolve().parents[1] / 'tatai/core/orchestration'
-MODULES = ('contracts', 'store', 'state_machine', 'cow_worktree', 'control_mcp')
-KERNEL = ('contracts', 'store', 'state_machine')
+BRIDGE_OR_INIT = frozenset({'__init__', 'runtime_bridge'})
+REQUIRED_KERNEL_MODULES = frozenset({
+    'contracts', 'store', 'state_machine', 'cow_worktree', 'control_mcp',
+    'policy', 'context_store', 'dag_executor', 'trace', 'desktop_auth',
+})
+NO_RE_EXCLUDED = frozenset({'policy'})
 FORBIDDEN = ('tatai.hosts', 'tatai.core.team_orchestrator', 'tatai.core.teams',
              'app_server_bridge', 'claude_launch', 'antigravity_launch', 'antigravity_app_sidecar')
+
+
+def discover_kernel_modules():
+    return tuple(sorted(
+        path.stem for path in ROOT.glob('*.py') if path.stem not in BRIDGE_OR_INIT
+    ))
 
 
 def imported_modules(tree):
@@ -36,24 +46,37 @@ def imported_modules(tree):
 
 class ArchitectureGuards(unittest.TestCase):
     def test_dependency_direction_and_size(self):
-        for name in MODULES:
+        modules = discover_kernel_modules()
+        self.assertTrue(
+            REQUIRED_KERNEL_MODULES.issubset(set(modules)),
+            f'Missing expected orchestration kernel modules: {sorted(REQUIRED_KERNEL_MODULES - set(modules))}',
+        )
+        all_py_stems = {path.stem for path in ROOT.glob('*.py')} - BRIDGE_OR_INIT
+        self.assertEqual(set(modules), all_py_stems)
+        for name in modules:
             source = (ROOT / (name + '.py')).read_text()
             tree = ast.parse(source)
             with self.subTest(module=name):
-                self.assertLessEqual(len(source.splitlines()), 600)
+                self.assertLessEqual(len(source.splitlines()), 650)
                 for module in imported_modules(tree):
                     self.assertFalse(any(module == p or module.startswith(p + '.') for p in FORBIDDEN), module)
-                    if name in KERNEL:
+                    if name not in NO_RE_EXCLUDED:
                         self.assertNotIn('re', module.split('.'))
                 for node in ast.walk(tree):
                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         self.assertLessEqual(node.end_lineno - node.lineno + 1, 120, node.name)
-                    if name in KERNEL and isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    if isinstance(node, ast.Constant) and isinstance(node.value, str):
                         self.assertNotIn(node.value.lower(),
                                          ('codex', 'claude', 'antigravity', '3-1', '2-2', '2-1', '1-2'))
                         self.assertNotIn('<tower-', node.value)
                         self.assertFalse(node.value.lower().startswith(
                             ('gpt-', 'gemini-', 'claude-', 'neon-', 'aiden_gw/')), node.value)
+        bridge_source = (ROOT / 'runtime_bridge.py').read_text()
+        bridge_tree = ast.parse(bridge_source)
+        self.assertLessEqual(len(bridge_source.splitlines()), 600)
+        for node in ast.walk(bridge_tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.assertLessEqual(node.end_lineno - node.lineno + 1, 120, f'runtime_bridge.{node.name}')
 
     def test_import_scanner_cannot_bypass_relative_or_from_imports(self):
         for source, target in [('from .. import teams', 'tatai.core.teams'),

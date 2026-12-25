@@ -204,6 +204,21 @@ def _antigravity_sidecar_configured(gemini_home=None):
         return False
 
 
+def desktop_orchestration_mcp_ready(gemini_home=None):
+    """Read-only check whether the installed Antigravity plugin exposes `tower_orchestration` MCP."""
+    try:
+        base = Path(gemini_home) if gemini_home is not None else (Path.home() / '.gemini')
+        mcp_path = base / 'config' / 'plugins' / identity.ANTIGRAVITY_PLUGIN / 'mcp_config.json'
+        if mcp_path.is_symlink() or not mcp_path.is_file():
+            return False
+        cfg = json.loads(mcp_path.read_text(encoding='utf-8'))
+        servers = cfg.get('mcpServers') if isinstance(cfg, dict) else None
+        entry = servers.get('tower_orchestration') if isinstance(servers, dict) else None
+        return isinstance(entry, dict) and isinstance(entry.get('command'), str) and bool(entry['command'].strip())
+    except (OSError, ValueError):
+        return False
+
+
 def antigravity_sidecar(board):
     queue = getattr(board, 'antigravity_sidecar', None)
     if queue is None:

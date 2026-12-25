@@ -4323,9 +4323,196 @@ function rememberTeamFlowScroll(sid, scrollLeft) {
   }
 }
 
+const teamWaterfallStateBySession = new Map();
+
+function getTeamWaterfallState(sid) {
+  const key = String(sid || '');
+  if (!key) return null;
+  let state = teamWaterfallStateBySession.get(key);
+  if (!state) {
+    state = {
+      expanded: false,
+      selectedRunId: '',
+      data: null,
+      loading: false,
+      error: '',
+      fetchedAt: 0,
+      activeHandoff: null,
+      handoffLoadingId: '',
+      handoffError: '',
+      handoffsById: new Map(),
+    };
+    teamWaterfallStateBySession.set(key, state);
+    while (teamWaterfallStateBySession.size > 32) {
+      teamWaterfallStateBySession.delete(teamWaterfallStateBySession.keys().next().value);
+    }
+  }
+  return state;
+}
+
+async function teamWaterfallRequestJson(url) {
+  const response = globalThis.Tatai?.net?.request
+    ? await globalThis.Tatai.net.request(url, {method: 'GET'})
+    : await fetch(url, {headers: {Accept: 'application/json'}});
+  let body = null;
+  if (typeof readJson === 'function') {
+    body = await readJson(response);
+  } else {
+    const raw = typeof response?.text === 'function' ? await response.text() : '';
+    if (raw) {
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        body = null;
+      }
+    }
+  }
+  if (!response?.ok) {
+    const errMsg = (body && typeof body.error === 'string' && body.error)
+      || `HTTP ${response?.status || 0}`;
+    throw new Error(errMsg);
+  }
+  return body;
+}
+
+function renderTeamWaterfallSlot(slot, sid) {
+  if (!slot) return;
+  const mounter = globalThis.Tatai?.teamWaterfall?.mountTeamWaterfallPanel;
+  const isGuest = (typeof isShareGuest === 'function' && isShareGuest())
+    || Boolean(globalThis.Tatai?.shareGuest?.active);
+  if (!sid || isGuest || typeof mounter !== 'function') {
+    slot.hidden = true;
+    slot.dataset.sessionId = '';
+    slot.replaceChildren();
+    return;
+  }
+  const state = getTeamWaterfallState(sid);
+  slot.hidden = false;
+  slot.dataset.sessionId = sid;
+  mounter(slot, state.data, {
+    expanded: state.expanded,
+    selectedRunId: state.selectedRunId,
+    activeHandoff: state.activeHandoff,
+    handoffLoadingId: state.handoffLoadingId,
+    handoffError: state.handoffError,
+    loading: state.loading,
+    error: state.error,
+  });
+}
+
+async function fetchTeamWaterfallTrace(sid, {force = false} = {}) {
+  const state = getTeamWaterfallState(sid);
+  if (!state || state.loading) return;
+  if (!force && state.data && !state.error) return;
+  state.loading = true;
+  state.error = '';
+  const bar = typeof $ === 'function' ? $('team-flow-bar') : null;
+  if (bar?._flowWaterfall && bar._flowWaterfall.dataset?.sessionId === sid) {
+    renderTeamWaterfallSlot(bar._flowWaterfall, sid);
+  }
+  try {
+    const url = '/api/sessions/' + encodeURIComponent(sid) + '/team/trace';
+    const body = await teamWaterfallRequestJson(url);
+    state.data = body || {runs: [], legacy_spans: [], blackboard: null, handoffs: []};
+    state.fetchedAt = Date.now();
+    state.error = '';
+    const runs = Array.isArray(state.data.runs) ? state.data.runs : [];
+    if (state.selectedRunId && !runs.some((r) => String(r?.run_id || '') === state.selectedRunId)) {
+      state.selectedRunId = '';
+    }
+  } catch (err) {
+    const fallback = globalThis.Tatai?.i18n?.t?.('teams.waterfallLoadFailed', {}, '加载执行瀑布失败') || '加载执行瀑布失败';
+    state.error = err?.message ? `${fallback} (${err.message})` : fallback;
+  } finally {
+    state.loading = false;
+    const latestBar = typeof $ === 'function' ? $('team-flow-bar') : null;
+    if (latestBar?._flowWaterfall && latestBar._flowWaterfall.dataset?.sessionId === sid) {
+      renderTeamWaterfallSlot(latestBar._flowWaterfall, sid);
+    }
+  }
+}
+
+async function fetchTeamWaterfallHandoff(sid, handoffId) {
+  const state = getTeamWaterfallState(sid);
+  const hid = String(handoffId || '').trim();
+  if (!state || !hid || state.handoffLoadingId === hid) return;
+  const bar = typeof $ === 'function' ? $('team-flow-bar') : null;
+  if (state.handoffsById.has(hid)) {
+    state.activeHandoff = state.handoffsById.get(hid);
+    state.handoffError = '';
+    if (bar?._flowWaterfall && bar._flowWaterfall.dataset?.sessionId === sid) {
+      renderTeamWaterfallSlot(bar._flowWaterfall, sid);
+    }
+    return;
+  }
+  state.handoffLoadingId = hid;
+  state.handoffError = '';
+  if (bar?._flowWaterfall && bar._flowWaterfall.dataset?.sessionId === sid) {
+    renderTeamWaterfallSlot(bar._flowWaterfall, sid);
+  }
+  try {
+    const url = '/api/sessions/' + encodeURIComponent(sid) + '/team/trace?handoff_id=' + encodeURIComponent(hid);
+    const body = await teamWaterfallRequestJson(url);
+    const handoff = body?.handoff || null;
+    if (handoff) {
+      state.handoffsById.set(hid, handoff);
+      state.activeHandoff = handoff;
+    }
+  } catch (err) {
+    state.handoffError = err?.message || 'load handoff failed';
+  } finally {
+    state.handoffLoadingId = '';
+    const latestBar = typeof $ === 'function' ? $('team-flow-bar') : null;
+    if (latestBar?._flowWaterfall && latestBar._flowWaterfall.dataset?.sessionId === sid) {
+      renderTeamWaterfallSlot(latestBar._flowWaterfall, sid);
+    }
+  }
+}
+
+function handleTeamWaterfallClick(slot, event) {
+  const btn = event?.target?.closest?.('[data-wf-action]');
+  if (!btn || !slot) return;
+  const sid = String(slot.dataset?.sessionId || lastTeamFlowSessionId || '');
+  const state = getTeamWaterfallState(sid);
+  if (!state) return;
+  const action = btn.dataset.wfAction;
+  if (action === 'toggle') {
+    state.expanded = !state.expanded;
+    renderTeamWaterfallSlot(slot, sid);
+    if (state.expanded && (!state.data || state.error)) {
+      fetchTeamWaterfallTrace(sid);
+    }
+    return;
+  }
+  if (action === 'refresh') {
+    fetchTeamWaterfallTrace(sid, {force: true});
+    return;
+  }
+  if (action === 'select-run') {
+    state.selectedRunId = String(btn.dataset.runId || '');
+    renderTeamWaterfallSlot(slot, sid);
+    return;
+  }
+  if (action === 'load-handoff') {
+    const hid = String(btn.dataset.handoffId || '');
+    if (hid) fetchTeamWaterfallHandoff(sid, hid);
+    return;
+  }
+  if (action === 'close-handoff') {
+    state.activeHandoff = null;
+    state.handoffError = '';
+    renderTeamWaterfallSlot(slot, sid);
+  }
+}
+
 function ensureTeamFlowSlots(bar) {
-  if (bar._flowHead && bar._flowTrack && bar._flowSummary) {
-    return {head: bar._flowHead, track: bar._flowTrack, summary: bar._flowSummary};
+  if (bar._flowHead && bar._flowTrack && bar._flowSummary && bar._flowWaterfall) {
+    return {
+      head: bar._flowHead,
+      track: bar._flowTrack,
+      summary: bar._flowSummary,
+      waterfall: bar._flowWaterfall,
+    };
   }
   const head = document.createElement('div');
   head.className = 'team-flow-head';
@@ -4358,11 +4545,17 @@ function ensureTeamFlowSlots(bar) {
   summary.className = 'team-flow-token-summary';
   summary.hidden = true;
 
+  const waterfall = document.createElement('div');
+  waterfall.className = 'team-flow-waterfall';
+  waterfall.hidden = true;
+  waterfall.addEventListener('click', (event) => handleTeamWaterfallClick(waterfall, event));
+
   bar._flowHead = head;
   bar._flowTrack = track;
   bar._flowSummary = summary;
-  bar.replaceChildren(head, track, summary);
-  return {head, track, summary};
+  bar._flowWaterfall = waterfall;
+  bar.replaceChildren(head, track, summary, waterfall);
+  return {head, track, summary, waterfall};
 }
 
 function buildTeamFlowNodesKey(nodes) {
@@ -5007,6 +5200,11 @@ function renderTeamFlowBar(task) {
         bar._flowSummary._flowKey = '';
         bar._flowSummary.replaceChildren();
       }
+      if (bar._flowWaterfall) {
+        bar._flowWaterfall.hidden = true;
+        bar._flowWaterfall.dataset.sessionId = '';
+        bar._flowWaterfall.replaceChildren();
+      }
       if (!bar._flowTrack) bar.replaceChildren();
       keepBottomAfterTeamBarChange(bar, previousHidden, previousHeight);
     }
@@ -5091,7 +5289,7 @@ function renderTeamFlowBar(task) {
   }
   teamFlowPendingTask = null;
 
-  const {head, track, summary} = ensureTeamFlowSlots(bar);
+  const {head, track, summary, waterfall} = ensureTeamFlowSlots(bar);
   if (lastTeamFlowSessionId && !bar.hidden && !track.hidden) {
     rememberTeamFlowScroll(lastTeamFlowSessionId, track.scrollLeft);
   }
@@ -5308,6 +5506,8 @@ function renderTeamFlowBar(task) {
     summary._flowKey = summaryKey;
     summary.replaceChildren(...groups);
   }
+
+  renderTeamWaterfallSlot(waterfall, sid);
 
   lastTeamFlowSessionId = sid;
   lastTeamFlowNodesKey = showTrack ? nodesKey : '';

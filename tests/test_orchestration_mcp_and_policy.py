@@ -41,6 +41,8 @@ VALID = {
     'tower_publish_spec': {'essence': 'goal', 'invariants': ['safe'],
         'root_cause_or_exception': 'root', 'file_boundaries': ['src/a.py'],
         'verify_commands': ['test']},
+    'tower_read_context': {'kind': 'blackboard'},
+    'tower_update_blackboard': {'goals': ['deliver milestone']},
 }
 
 
@@ -51,9 +53,9 @@ class MCPTests(unittest.TestCase):
 
     def test_visibility_and_deep_copy(self):
         self.assertEqual([], tools_for_context(is_team_session=False, is_coordinator=True))
-        self.assertEqual(4, len(tools_for_context(is_team_session=True, is_coordinator=True)))
+        self.assertEqual(6, len(tools_for_context(is_team_session=True, is_coordinator=True)))
         worker = tools_for_context(is_team_session=True, is_coordinator=False)
-        self.assertEqual(['tower_submit_result'], [t['name'] for t in worker])
+        self.assertEqual(['tower_submit_result', 'tower_read_context'], [t['name'] for t in worker])
         worker[0]['inputSchema'].clear()
         self.assertIn('properties', ORCHESTRATION_TOOLS[1]['inputSchema'])
 
@@ -83,12 +85,29 @@ class MCPTests(unittest.TestCase):
             ('tower_wait_or_confirm', {'kind': 'unknown', 'summary': 'x'}),
             ('tower_cancel_or_replan', {'node_ids': [''], 'reason': 'x'}),
             ('tower_publish_spec', dict(VALID['tower_publish_spec'], invariants=[1])),
+            ('tower_dispatch_tasks', {'tasks': [dict(task(), session_mode='invalid')]}),
+            ('tower_read_context', {'kind': 'unknown'}),
+            ('tower_read_context', {'kind': 'handoff'}),
+            ('tower_read_context', {'kind': 'node_receipt'}),
+            ('tower_read_context', {'kind': 'handoff_list', 'limit': 0}),
+            ('tower_update_blackboard', {}),
+            ('tower_update_blackboard', {'goals': [1]}),
         ]
         for name, args in cases:
             with self.subTest(name=name, args=args):
                 valid, payload = self.validate(name, args)
                 self.assertFalse(valid)
                 self.assertTrue(payload['validation_errors'])
+        for valid_read in (
+            {'kind': 'handoff', 'handoff_id': 'hf-1'},
+            {'kind': 'node_receipt', 'node_id': 'n-1'},
+            {'kind': 'handoff_list', 'limit': 5},
+        ):
+            self.assertTrue(validate_tool_call(
+                'tower_read_context', valid_read, is_team_session=True, is_coordinator=False)[0])
+        self.assertFalse(validate_tool_call(
+            'tower_update_blackboard', VALID['tower_update_blackboard'],
+            is_team_session=True, is_coordinator=False)[0])
 
     def test_unknown_name_and_missing_token_file(self):
         self.assertFalse(self.validate([], {})[0])
@@ -119,12 +138,17 @@ class MCPTests(unittest.TestCase):
             self.assertIn('serverInfo', server.handle(request('initialize'))['result'])
             self.assertIsNone(server.handle({'jsonrpc': '2.0', 'method': 'notifications/initialized'}))
             self.assertEqual({}, server.handle(request('ping'))['result'])
-            self.assertEqual(4 if coordinator else 1, len(server.handle(request('tools/list'))['result']['tools']))
+            self.assertEqual(6 if coordinator else 2, len(server.handle(request('tools/list'))['result']['tools']))
             for name, args in VALID.items():
                 result = server.handle(request('tools/call', {'name': name, 'arguments': args}))['result']
-                allowed = (name != 'tower_submit_result') == coordinator
+                if name == 'tower_read_context':
+                    allowed = True
+                elif name == 'tower_submit_result':
+                    allowed = not coordinator
+                else:
+                    allowed = coordinator
                 self.assertEqual(not allowed, result['isError'])
-            self.assertEqual(4 if coordinator else 1, len(calls))
+            self.assertEqual(6 if coordinator else 2, len(calls))
         for token, team in [('', True), ('token', False)]:
             server = OrchestrationMCPServer(lambda *a: self.fail('unauthorized call'), step_token=token,
                                              is_team_session=team, is_coordinator=True)
@@ -209,7 +233,7 @@ class MCPTests(unittest.TestCase):
                 'TOWER_BOARD_TOKEN': 'board', 'TOWER_TEAM_STEP_TOKEN': 'step'})
             server = OrchestrationMCPServer(transport.invoke, step_token=transport.step_token,
                 is_coordinator=True, tools_provider=transport.tools)
-            self.assertEqual(4, len(server.handle(request('tools/list'))['result']['tools']))
+            self.assertEqual(6, len(server.handle(request('tools/list'))['result']['tools']))
             result = server.handle(request('tools/call', {'name': 'tower_dispatch_tasks',
                 'arguments': VALID['tower_dispatch_tasks']}))['result']
             self.assertEqual('queued', json.loads(result['content'][0]['text'])['handle'])

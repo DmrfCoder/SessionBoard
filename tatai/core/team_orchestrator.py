@@ -7018,6 +7018,7 @@ def _execute_role_attempt(
     allow_terminal_mermaid=True,
     turn_start_seq=0,
     force_fresh=False,
+    session_mode=None,
     force_rotate_reason=None,
     direct_user_target=False,
     parallel_group=False,
@@ -7185,14 +7186,9 @@ def _execute_role_attempt(
         if run is not None:
             with run.lock:
                 canceled_worker_reset = existing_worker.get('worker_session_id') in run.canceled_worker_sids
-    worker_unhealthy = False
-    if existing_worker and force_fresh and not is_coordinator:
-        with board.lock:
-            ws_status = str(
-                (board.sessions.get(existing_worker['worker_session_id']) or {}).get('status') or ''
-            ).strip().lower()
-        worker_unhealthy = ws_status in {'failed', 'error'}
-    effective_force_fresh = bool(canceled_worker_reset or (force_fresh and worker_unhealthy))
+    norm_session_mode = teams.normalize_session_mode(session_mode or role.get('_orch_session_mode'))
+    explicit_fresh = bool(norm_session_mode == 'fresh' or (force_fresh and norm_session_mode != 'continue'))
+    effective_force_fresh = bool(canceled_worker_reset or explicit_fresh)
     is_root_worker = bool(existing_worker and existing_worker.get('worker_session_id') == root_sid)
     if review_warm_reuse and not effective_force_fresh:
         session_policy = 'reuse_within_turn'
@@ -7259,18 +7255,37 @@ def _execute_role_attempt(
             session_rotated = True
             rotation_reason = 'role_fresh_policy'
         elif session_policy == 'reuse_within_turn':
-            with board.lock:
-                wsession = dict(board.sessions.get(existing_worker['worker_session_id']) or {})
-            ctx_tokens = _safe_nonneg_int(wsession.get('context_tokens'))
-            ctx_window = _resolve_worker_context_window(wsession, role, context_tokens=ctx_tokens)
-            compaction_cnt = _safe_nonneg_int(wsession.get('compaction_count'))
+            valid_turn_start = (
+                isinstance(turn_start_seq, int)
+                and not isinstance(turn_start_seq, bool)
+                and turn_start_seq > 0
+            )
+            is_new_turn_worker = (
+                valid_turn_start
+                and _safe_nonneg_int(existing_worker.get('cursor_seq')) < turn_start_seq
+            )
             if (
-                (ctx_window > 0 and ctx_tokens >= int(ctx_window * INTRA_TURN_ROTATE_CONTEXT_RATIO))
-                or compaction_cnt >= WORKER_MAX_COMPACTIONS
+                is_new_turn_worker
+                and norm_session_mode != 'continue'
+                and not review_warm_reuse
+                and not direct_user_target
             ):
                 existing_worker = None
                 session_rotated = True
-                rotation_reason = 'intra_turn_high_context'
+                rotation_reason = 'new_turn_task_isolation'
+            else:
+                with board.lock:
+                    wsession = dict(board.sessions.get(existing_worker['worker_session_id']) or {})
+                ctx_tokens = _safe_nonneg_int(wsession.get('context_tokens'))
+                ctx_window = _resolve_worker_context_window(wsession, role, context_tokens=ctx_tokens)
+                compaction_cnt = _safe_nonneg_int(wsession.get('compaction_count'))
+                if (
+                    (ctx_window > 0 and ctx_tokens >= int(ctx_window * INTRA_TURN_ROTATE_CONTEXT_RATIO))
+                    or compaction_cnt >= WORKER_MAX_COMPACTIONS
+                ):
+                    existing_worker = None
+                    session_rotated = True
+                    rotation_reason = 'intra_turn_high_context'
     elif (
         is_coordinator
         and not is_root_worker
@@ -7467,6 +7482,7 @@ def _execute_role_attempt(
             is_cold_session=not is_reused_worker, session_rotated=session_rotated,
             compaction_count=int(pre_wtask.get('compaction_count') or 0),
             last_injected_compaction_count=int(previous_lifecycle.get('last_injected_compaction_count') or 0),
+            last_injected_blackboard_version=int(previous_lifecycle.get('last_injected_blackboard_version') or 0),
             goal_changed=previous_lifecycle.get('goal') != user_goal,
             spec_changed=previous_lifecycle.get('spec') != turn_spec)
         review_prompt_kw['lifecycle_state'] = lifecycle
@@ -7501,6 +7517,7 @@ def _execute_role_attempt(
             lifecycle_map = dict(((teams.get_team_session(root_sid) or {}).get('state') or {}).get('orchestration_lifecycle') or {})
             lifecycle_map[binding_role_id] = dict(
                 last_injected_compaction_count=lifecycle['last_injected_compaction_count'],
+                last_injected_blackboard_version=int(lifecycle.get('last_injected_blackboard_version') or 0),
                 goal=user_goal, spec=turn_spec)
             teams.update_team_state(root_sid, orchestration_lifecycle=lifecycle_map)
     allow_auto_deploy = bool(
@@ -8029,6 +8046,8 @@ def _execute_role_attempt(
             **({'commit_deltas': commit_deltas} if commit_deltas else {}),
         })
     control_intents = runtime_bridge.finish_current_step()
+    dag_nodes = []
+    has_dag_dependencies = False
     if control_intents:
         structured = runtime_bridge.project_control_intents(control_intents, team_cfg)
         cancel_tasks = structured['cancel_tasks']
@@ -8038,6 +8057,8 @@ def _execute_role_attempt(
         step_status, step_progress = structured['step_status'], structured['step_progress']
         verdict, verdict_reason = structured['verdict'], structured['verdict_reason']
         delegations, delegation_diagnostics = structured['delegations'], structured['delegation_diagnostics']
+        dag_nodes = list(structured.get('dag_nodes') or ())
+        has_dag_dependencies = bool(structured.get('has_dependencies'))
         async_handoff = structured['async_handoff']
         control_reply = delegation_reply = raw_reply
         disabled_probe = False
@@ -8262,6 +8283,7 @@ def _execute_role_attempt(
         'verdict': verdict,
         'verdict_reason': verdict_reason,
         'delegations': delegations,
+        **({'dag_nodes': dag_nodes, 'has_dependencies': has_dag_dependencies} if dag_nodes else {}),
         'delegation_diagnostics': delegation_diagnostics,
         'blocked_escalations': blocked_escalations,
         'probe_directive': probe_directive,
@@ -10328,6 +10350,12 @@ def _normalize_parallel_meta(raw):
     scope_paths = teams.normalize_delegate_scope(raw.get('scope'))
     if scope_paths:
         out['scope'] = scope_paths
+    depends_on = teams.normalize_delegate_depends_on(raw.get('depends_on'))
+    if depends_on:
+        out['depends_on'] = depends_on
+    session_mode = teams.normalize_session_mode(raw.get('session_mode'))
+    if session_mode:
+        out['session_mode'] = session_mode
     if raw.get('parallel') is False:
         out['parallel'] = False
     return out
@@ -10337,6 +10365,8 @@ def _normalize_routing_meta(raw):
     raw = raw if isinstance(raw, dict) else {}
     level = teams.normalize_role_level(raw.get('level'))
     action = teams.normalize_action_mode(raw.get('action_mode'))
+    session_mode = teams.normalize_session_mode(raw.get('session_mode'))
+    depends_on = teams.normalize_delegate_depends_on(raw.get('depends_on'))
     auto_shards = _safe_nonneg_int(raw.get('auto_review_shards'))
     esc_reason = ' '.join(str(raw.get('escalation_reason') or '').split())[:64].strip()
     effort_reason = ' '.join(str(raw.get('effort_reason') or '').split())[:80].strip()
@@ -10344,6 +10374,8 @@ def _normalize_routing_meta(raw):
     return {
         **({'level': level} if level else {}),
         **({'action_mode': action} if action else {}),
+        **({'session_mode': session_mode} if session_mode else {}),
+        **({'depends_on': depends_on} if depends_on else {}),
         **({'escalate': True} if raw.get('escalate') is True else {}),
         **({'confirm_design': raw['confirm_design']} if isinstance(raw.get('confirm_design'), bool) else {}),
         **({'escalation_reason': esc_reason} if esc_reason else {}),
@@ -13362,9 +13394,30 @@ def _run_dynamic_flow(
                     current_role, target, dict(target, action_mode='escalate', phase_label='升级总控'),
                     changed_files=res['changed_files'], effort_override=None,
                 )
+                handoff_pack = None
+                try:
+                    handoff_pack = runtime_bridge.record_handoff_pack(
+                        root_sid,
+                        run_id=str(res.get('orchestration_run_id') or ''),
+                        from_role=current_role['id'],
+                        to_role=target['id'],
+                        brief=brief,
+                        raw_reply=res.get('raw_reply') or res.get('clean_reply') or '',
+                        spec_text=res.get('spec_text') or res.get('design_confirm_summary') or '',
+                        changed_files=res.get('changed_files') or (),
+                        from_worker_session_id=str(res.get('worker_sid') or ''),
+                        ledger_seq=int(res.get('seq') or 0),
+                    )
+                except Exception:
+                    handoff_pack = None
+                handoff_id = (handoff_pack or {}).get('handoff_id') or ''
+                if handoff_id:
+                    target = dict(target, _orch_handoff_id=handoff_id)
                 teams.append_ledger_entry(
                     root_sid, 'handoff', brief[:280], role_id=current_role['id'],
                     meta=dict(meta, escalated=True, **(
+                        {'handoff_id': handoff_id} if handoff_id else {}
+                    ), **(
                         {'auto_escalated': True, 'auto_escalation_reason': auto_escalation_reason}
                         if auto_escalation_reason else {}
                     )),
@@ -13377,6 +13430,11 @@ def _run_dynamic_flow(
                     f"升级原因与摸底交接：\n{brief}\n"
                     f"一线执行反馈：\n{_format_delegation_feedback(current_role, res)}"
                 )
+                if handoff_id:
+                    escalation_prompt += (
+                        f'\n完整无损交接包 ID：`{handoff_id}`（如需完整原始回复、草案或上下文，'
+                        f'请调用 `tower_read_context(kind="handoff", handoff_id="{handoff_id}")` 按需回查）。'
+                    )
                 if dispatch_warning:
                     escalation_prompt += f'\n\n{dispatch_warning}'
                 if auto_escalation_reason:
@@ -13609,6 +13667,169 @@ def _run_dynamic_flow(
             return False, None, tracker.should_pause(role, **intent, after_soft_nudge=explicit)
 
         pos = 0
+        dag_nodes_from_res = (
+            list(res.get('dag_nodes') or ())
+            if isinstance(res, dict) and res.get('has_dependencies') and res.get('dag_nodes')
+            else []
+        )
+        has_inline_deps = any(
+            isinstance(d, (list, tuple)) and (
+                (len(d) > 6 and isinstance(d[6], dict) and d[6].get('depends_on'))
+                or (len(d) > 7 and isinstance(d[7], dict) and d[7].get('depends_on'))
+            )
+            for d in delegations
+        )
+        if (
+            not resumed_batch
+            and not design_gate_active
+            and (dag_nodes_from_res or has_inline_deps)
+        ):
+            dag_run_id = (
+                (res.get('orchestration_run_id') if isinstance(res, dict) else None)
+                or f'{root_sid}:{root_req_id or "current"}'
+            )
+            dag_item_map = {}
+            nodes_spec = []
+            if dag_nodes_from_res:
+                for entry in dag_nodes_from_res:
+                    nid = entry['node_id']
+                    d_item = entry['delegation']
+                    d_target = d_item[0]
+                    d_pmeta = d_item[6] if len(d_item) > 6 and isinstance(d_item[6], dict) else {}
+                    dag_item_map[nid] = (entry.get('task_id') or nid, d_item)
+                    nodes_spec.append({
+                        'node_id': nid,
+                        'deps': list(entry.get('depends_on') or ()),
+                        'task_kind': (entry.get('task') or {}).get('task_kind') or d_target.get('action_mode') or 'code',
+                        'role_id': d_target['id'],
+                        'scope': list(d_pmeta.get('scope') or ()),
+                        'side_effect_class': (entry.get('task') or {}).get('side_effect_class')
+                            or runtime_bridge.classify_checkpoint_side_effect({}, d_target).value,
+                        'session_mode': entry.get('session_mode') or 'auto',
+                    })
+            else:
+                id_by_label = {}
+                raw_specs = []
+                for idx, d_item in enumerate(delegations):
+                    d_target = _route_item(idx)
+                    d_pmeta = _normalize_parallel_meta(d_item[6] if len(d_item) > 6 else {})
+                    d_rmeta = _normalize_routing_meta(d_item[7] if len(d_item) > 7 else {})
+                    tid = d_pmeta.get('slice') or str(idx)
+                    nid = d_target.get('_orch_node_id') or uuid.uuid4().hex
+                    id_by_label[tid] = nid
+                    raw_specs.append((nid, tid, (d_target, *d_item[1:]), d_pmeta, d_rmeta))
+                for nid, tid, d_item, d_pmeta, d_rmeta in raw_specs:
+                    d_target = d_item[0]
+                    raw_deps = d_pmeta.get('depends_on') or d_rmeta.get('depends_on') or ()
+                    dep_nids = [id_by_label.get(dep, dep) for dep in raw_deps]
+                    smode = d_rmeta.get('session_mode') or d_pmeta.get('session_mode') or ('fresh' if d_item[4] else 'auto')
+                    dag_item_map[nid] = (tid, d_item)
+                    nodes_spec.append({
+                        'node_id': nid,
+                        'deps': dep_nids,
+                        'task_kind': d_target.get('action_mode') or 'code',
+                        'role_id': d_target['id'],
+                        'scope': list(d_pmeta.get('scope') or ()),
+                        'side_effect_class': runtime_bridge.classify_checkpoint_side_effect({}, d_target).value,
+                        'session_mode': smode,
+                    })
+
+            dag_sub_results = {}
+            dag_res_lock = threading.Lock()
+            base_hop = total_hops
+            total_hops += 1
+            with state_lock:
+                teams.update_team_state(root_sid, hop_count=total_hops)
+
+            def _run_dag_node(node, *, cwd=None):
+                tid, d_item = dag_item_map[node.node_id]
+                d_target, d_brief, d_fallback, d_effort, d_fresh, d_verify, d_pmeta, d_rmeta = d_item
+                d_pmeta = _normalize_parallel_meta(d_pmeta)
+                d_rmeta = _normalize_routing_meta(d_rmeta)
+                step_role = dict(d_target, _orch_node_id=node.node_id)
+                if cwd and cwd != gate_cwd:
+                    step_role['_orch_cwd'] = cwd
+                d_smode = d_rmeta.get('session_mode') or d_pmeta.get('session_mode')
+                t0 = time.time()
+                sub_res = _execute_role_step(
+                    board,
+                    root_sid,
+                    team_cfg,
+                    step_role,
+                    d_brief,
+                    allow_delegation=False,
+                    expect_verdict=bool(step_role.get('review_gate')),
+                    step_index=base_hop + 1,
+                    total_steps=None,
+                    user_goal=user_goal,
+                    role_mandates=role_mandates,
+                    allow_cli_fallback=d_fallback,
+                    effort_override=d_effort,
+                    root_req_id=root_req_id,
+                    stop_event=stop_event,
+                    worker_executor=worker_executor,
+                    turn_start_seq=turn_start_seq,
+                    force_fresh=bool(d_fresh or (cwd and cwd != gate_cwd)),
+                    session_mode=d_smode,
+                    parallel_group=True,
+                    defer_commit=True,
+                    state_lock=state_lock,
+                    verify_mode=d_verify,
+                    slice_label=d_pmeta.get('slice') or tid,
+                    scope_paths=list(d_pmeta.get('scope') or ()),
+                )
+                t1 = time.time()
+                with dag_res_lock:
+                    dag_sub_results[node.node_id] = (step_role, d_brief, d_pmeta, tid, sub_res)
+                sub_meta = sub_res.get('reply_meta') or {}
+                st = sub_meta.get('step_status') or ('failed' if sub_meta.get('worker_error') else 'ok')
+                telem = runtime_bridge._extract_node_telemetry(sub_res, step_role, t0, t1)
+                tm = sub_meta.get('turn_metrics') if isinstance(sub_meta.get('turn_metrics'), dict) else {}
+                usage = (
+                    sub_meta.get('usage') if isinstance(sub_meta.get('usage'), dict)
+                    else (tm.get('usage') if isinstance(tm.get('usage'), dict) else {})
+                )
+                return {
+                    'status': 'failed' if st in ('failed', 'blocked') else 'completed',
+                    'summary': sub_res.get('clean_reply') or '',
+                    'verdict': sub_res.get('verdict') or sub_meta.get('verdict') or '',
+                    'usage': dict(usage),
+                    'rotation_reason': telem.get('rotation_reason') or '',
+                    'handoff_id': telem.get('handoff_id') or '',
+                    'model': telem.get('model') or '',
+                    'host': telem.get('host') or '',
+                    'telemetry': telem,
+                }
+
+            dag_outcome = runtime_bridge.execute_structured_dag(
+                dag_run_id,
+                nodes_spec,
+                _run_dag_node,
+                workspace_cwd=gate_cwd,
+                enable_cow_parallel_write=bool(not callable(worker_executor) or team_cfg.get('orchestration_cow_enabled')),
+                max_workers=max(2, min(4, len(nodes_spec))),
+                cancel_event=stop_event,
+            )
+            integration = dag_outcome.get('integration')
+            if integration is not None and not getattr(integration, 'ok', True):
+                feedback_blocks.append('并行写合龙冲突（主工作区未落盘）：' + str(getattr(integration, 'conflicts', ())))
+            for spec in nodes_spec:
+                nid = spec['node_id']
+                if nid in dag_sub_results:
+                    step_role, d_brief, d_pmeta, tid, sub_res = dag_sub_results[nid]
+                    _commit_role_reply(board, root_sid, step_role, sub_res)
+                    track_step_writer(step_role, sub_res)
+                    last_executed_role = step_role
+                    role_total_calls[step_role['id']] = role_total_calls.get(step_role['id'], 0) + 1
+                    feedback_blocks.append(_format_delegation_feedback(
+                        step_role, sub_res, slice_label=d_pmeta.get('slice') or tid,
+                    ))
+            if dag_outcome.get('canceled_node_ids'):
+                canceled_labels = [dag_item_map[nid][0] for nid in dag_outcome['canceled_node_ids'] if nid in dag_item_map]
+                if canceled_labels:
+                    feedback_blocks.append(f"【DAG 下游已取消】因前置依赖失败，已跳过下游节点：{'、'.join(canceled_labels)}。")
+            pos = len(delegations)
+
         while pos < len(delegations):
             last_wave_steps = []
             target_role, brief, allow_cli_fallback, effort_override, force_fresh, explicit_verify, parallel_meta, routing_meta = delegations[pos]
@@ -14104,6 +14325,7 @@ def _run_dynamic_flow(
                         worker_executor=worker_executor,
                         turn_start_seq=turn_start_seq,
                         force_fresh=force_fresh,
+                        session_mode=(routing_meta or {}).get('session_mode') or (parallel_meta or {}).get('session_mode'),
                         state_lock=state_lock,
                         verify_mode=eff_verify,
                         verify_source=eff_verify_source,
@@ -14415,6 +14637,7 @@ def _run_dynamic_flow(
                         worker_executor=worker_executor,
                         turn_start_seq=turn_start_seq,
                         force_fresh=b_fresh or bool(write_plan and write_plan['slices']),
+                        session_mode=(batch[b_idx][7] or {}).get('session_mode') or (batch[b_idx][6] or {}).get('session_mode'),
                         parallel_group=True,
                         defer_commit=True,
                         state_lock=state_lock,

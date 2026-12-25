@@ -83,7 +83,7 @@ class AntigravitySidecarPackagingTests(unittest.TestCase):
         self.assertIn('scripts/antigravity_app_sidecar.py', manifest)
 
         info = agy_int.package(PLUGIN_SOURCE)
-        self.assertEqual(info['version'], '1.1.0')
+        self.assertEqual(info['version'], '1.2.0')
         self.assertIn('sidecars/app_bridge/sidecar.json', info['files'])
         self.assertIn('sidecars/app_bridge/bridge_client.py', info['files'])
         self.assertTrue(os.access(BRIDGE_CLIENT, os.X_OK))

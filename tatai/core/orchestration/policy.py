@@ -124,23 +124,38 @@ def delivery_gate(review_tier, *, verification_passed, review_verdict=None):
             'can_deploy': bool(allowed)}
 
 
+def _check_nonneg_int(value, label):
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ValueError(label + ' must be nonnegative integers')
+
+
 def build_lifecycle_context(*, is_cold_session=False, session_rotated=False, compaction_count=0,
                             last_injected_compaction_count=0, rules_version='1',
                             last_injected_rules_version='1', incremental_ledger='',
-                            goal_delta='', spec_delta=''):
-    if (not isinstance(compaction_count, int) or isinstance(compaction_count, bool)
-            or not isinstance(last_injected_compaction_count, int)
-            or isinstance(last_injected_compaction_count, bool)
-            or compaction_count < 0 or last_injected_compaction_count < 0):
-        raise ValueError('Compaction watermarks must be nonnegative integers')
+                            goal_delta='', spec_delta='', blackboard_text='',
+                            blackboard_version=0, last_injected_blackboard_version=0):
+    _check_nonneg_int(compaction_count, 'Compaction watermarks')
+    _check_nonneg_int(last_injected_compaction_count, 'Compaction watermarks')
+    _check_nonneg_int(blackboard_version, 'Blackboard watermarks')
+    _check_nonneg_int(last_injected_blackboard_version, 'Blackboard watermarks')
     inject = (is_cold_session or session_rotated
               or compaction_count > last_injected_compaction_count
               or rules_version != last_injected_rules_version)
+    bb_clean = str(blackboard_text or '').strip()
+    bb_trigger = (is_cold_session or session_rotated
+                  or compaction_count > last_injected_compaction_count
+                  or blackboard_version > last_injected_blackboard_version)
+    inject_bb = bool(bb_clean) and bb_trigger
     static = _COLD_RULES if inject else ''
     assert len(static) <= COLD_RULES_CHAR_BUDGET
+    injected_bb = bb_clean if inject_bb else ''
     return {'static_rules': static,
             'incremental_context': '\n'.join(str(item) for item in
-                                            (incremental_ledger, goal_delta, spec_delta) if item),
+                                            (injected_bb, incremental_ledger, goal_delta, spec_delta) if item),
+            'blackboard_context': injected_bb,
             'last_injected_compaction_count': compaction_count if inject else last_injected_compaction_count,
             'last_injected_rules_version': rules_version if inject else last_injected_rules_version,
-            'rules_injected': bool(inject)}
+            'last_injected_blackboard_version': (blackboard_version if inject_bb
+                                                 else last_injected_blackboard_version),
+            'rules_injected': bool(inject),
+            'blackboard_injected': bool(inject_bb)}

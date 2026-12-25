@@ -48,6 +48,7 @@ import {createCapabilitySync} from './capability-sync/index.js';
 import {createSchedules} from './schedules/index.js';
 import {defaultFinalGate, renderFinalGateEditor} from './settings/final-gate.js';
 import {defaultResearchRoute, normalizeResearchRoute, renderResearchRouteEditor} from './settings/research-route.js';
+import * as teamWaterfall from './teams/waterfall.js';
 import { createTabBadge } from './tab-badge.js';
 import { createThemeManager } from './themes/index.js';
 
@@ -216,6 +217,7 @@ win.Tatai = {
   themes,
   teamGate: {defaults: defaultFinalGate, renderEditor: renderFinalGateEditor},
   teamResearchRoute: {defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor},
+  teamWaterfall,
   health,
   extensionPanels,
   schedules,

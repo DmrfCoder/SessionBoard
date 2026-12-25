@@ -1292,11 +1292,25 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             self.assertIn('第一轮任务', seen_prompts['reviewer'][1])
             self.assertIn('coder 回复 #1', seen_prompts['reviewer'][1])
 
-            # P3 & P4: Idle cold cache below hard ceiling AND routine fresh="true" on healthy worker both reuse;
-            # Exceeding the measured context threshold rotates the coder.
+            # Turn 2 (P0-1):
+            # 1) Cross-turn delegation without session_mode="continue" rotates cleanly by task boundary.
+            # 2) Explicit fresh="true" on a healthy worker must rotate rather than be silently swallowed.
             coder_wsid_1 = worker_sessions_used['coder'][0]
+
+            lead_script = [
+                '<tower-delegate to="coder">跨轮任务边界干净启动</tower-delegate>',
+                '<tower-delegate to="coder" fresh="true">同轮显式重置健康会话</tower-delegate>',
+                'Turn 2 结束',
+            ]
+            team_orchestrator.start_team_turn(self.board, sid, prompt='第二轮任务', worker_executor=fake_exec)
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+            # Turn 3 (P0-1):
+            # Explicit session_mode="continue" bypasses new_turn_task_isolation,
+            # but exceeding the hard context ceiling still triggers intra_turn_high_context rotation.
+            coder_wsid_3 = worker_sessions_used['coder'][3]
             stale_ts = time.time() - 660.0
-            self.board.sessions[coder_wsid_1].update(
+            self.board.sessions[coder_wsid_3].update(
                 context_tokens=270_000,
                 context_limit=300_000,
                 last_activity_at=stale_ts,
@@ -1304,34 +1318,38 @@ class TeamParallelAndLifecycleTests(unittest.TestCase):
             )
 
             lead_script = [
-                '<tower-delegate to="coder">跨轮超硬上下文上限任务</tower-delegate>',
-                '<tower-delegate to="coder" fresh="true">同轮误带 fresh 的常规任务</tower-delegate>',
-                'Turn 2 结束',
+                '<tower-delegate to="coder" session_mode="continue">跨轮续接但超硬上下文上限</tower-delegate>',
+                'Turn 3 结束',
             ]
-            team_orchestrator.start_team_turn(self.board, sid, prompt='第二轮任务', worker_executor=fake_exec)
+            team_orchestrator.start_team_turn(self.board, sid, prompt='第三轮任务', worker_executor=fake_exec)
             self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
 
-        self.assertEqual(len(worker_sessions_used['coder']), 4)
+        self.assertEqual(len(worker_sessions_used['coder']), 5)
         coder_wsid_2 = worker_sessions_used['coder'][2]
         coder_wsid_3 = worker_sessions_used['coder'][3]
+        coder_wsid_4 = worker_sessions_used['coder'][4]
         self.assertEqual(seen_cursors['coder'][2], 0)
-        self.assertGreater(seen_cursors['coder'][3], 0)
+        self.assertEqual(seen_cursors['coder'][3], 0)
+        self.assertEqual(seen_cursors['coder'][4], 0)
         self.assertNotEqual(coder_wsid_2, coder_wsid_1)
-        self.assertEqual(coder_wsid_3, coder_wsid_2)
+        self.assertNotEqual(coder_wsid_3, coder_wsid_2)
+        self.assertNotEqual(coder_wsid_4, coder_wsid_3)
 
         entries = teams.list_ledger_entries(sid)
         coder_replies = [e['meta'] for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == 'coder']
         reviewer_replies = [e['meta'] for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == 'reviewer']
         self.assertFalse(coder_replies[1].get('session_rotated'))
         self.assertTrue(coder_replies[2].get('session_rotated'))
-        self.assertEqual(coder_replies[2].get('rotation_reason'), 'intra_turn_high_context')
-        self.assertFalse(coder_replies[3].get('session_rotated'))
-        self.assertIsNone(coder_replies[3].get('rotation_reason'))
+        self.assertEqual(coder_replies[2].get('rotation_reason'), 'new_turn_task_isolation')
+        self.assertTrue(coder_replies[3].get('session_rotated'))
+        self.assertEqual(coder_replies[3].get('rotation_reason'), 'delegate_fresh')
+        self.assertTrue(coder_replies[4].get('session_rotated'))
+        self.assertEqual(coder_replies[4].get('rotation_reason'), 'intra_turn_high_context')
         self.assertTrue(reviewer_replies[1].get('session_rotated'))
         self.assertEqual(reviewer_replies[1].get('rotation_reason'), 'role_fresh_policy')
         fresh_handoffs = [e['meta'] for e in entries if e['entry_kind'] == 'handoff' and e['meta'].get('requested_fresh')]
         self.assertEqual(len(fresh_handoffs), 1)
-        self.assertFalse(fresh_handoffs[0].get('session_rotated'))
+        self.assertTrue(fresh_handoffs[0].get('requested_fresh'))
         # Lead stayed on root_sid without rotation
         lead_replies = [e['meta'] for e in entries if e['entry_kind'] == 'role_reply' and e['role_id'] == 'lead']
         self.assertTrue(all(not m.get('session_rotated') for m in lead_replies))

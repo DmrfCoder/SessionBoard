@@ -131,6 +131,7 @@ PIN_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 TITLE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/title$')
 TOPIC_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/topic$')
 TEAM_SESSION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/team$')
+TEAM_TRACE_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/team/trace$')
 GOALS_SESSION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/goals$')
 INTERRUPT_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/interrupt$')
 CONFIRMATION_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/confirmation$')
@@ -2841,6 +2842,10 @@ def get_session_team(self, path, match):
     self.handle_get_session_team(match.group(1))
 
 
+def get_session_team_trace(self, path, match):
+    self.handle_get_session_team_trace(match.group(1))
+
+
 def post_session_team(self, path, match):
     sid = match.group(1)
     if worktree.main_readonly_root(self.server, sid):
@@ -3310,6 +3315,7 @@ GET_ROUTES = [
     (lambda path: path == '/api/sessions/search', get_session_search),
     (lambda path: GOALS_SESSION_PATH_RE.fullmatch(path), goals.get_session_goals),
     (lambda path: TEAM_SESSION_PATH_RE.fullmatch(path), get_session_team),
+    (lambda path: TEAM_TRACE_PATH_RE.fullmatch(path), get_session_team_trace),
     (lambda path: path == '/api/events', get_events),
     (lambda path: path == '/api/models', get_models),
     (lambda path: CLAUDE_LAUNCH_PATH_RE.fullmatch(path), get_claude_launch),

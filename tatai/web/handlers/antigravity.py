@@ -88,6 +88,12 @@ def _with_tool_overwrite(output, overwrite):
     return output
 
 
+def _is_desktop_orchestration_tool(tool_name):
+    return isinstance(tool_name, str) and (
+        tool_name == 'tower_team_control' or tool_name.endswith('__tower_team_control')
+    )
+
+
 def _prefetch_worktree_overwrite_support(event):
     if (event['hook_event_name'] == 'PreToolUse' and event.get('tool_name') == 'run_command'
             and not event.get('cli_runner')):
@@ -1544,6 +1550,29 @@ class AntigravityHandlers:
                 return {'cwd': cwd, 'scope_paths': scope_paths}
         return None
 
+    def _desktop_orchestration_tool_decision(self, event, *fallback_sids):
+        if not isinstance(event, dict) or event.get('hook_event_name') != 'PreToolUse':
+            return None
+        if not _is_desktop_orchestration_tool(event.get('tool_name')):
+            return None
+        from tatai.core.orchestration import desktop_auth
+        tool_input = event.get('tool_input') if isinstance(event.get('tool_input'), dict) else {}
+        action = tool_input.get('action', '')
+        candidates = []
+        for cid in (event.get('native_session_id'), event.get('conversation_id'),
+                    event.get('session_id'), *fallback_sids):
+            if isinstance(cid, str) and cid.strip() and cid.strip() not in candidates:
+                candidates.append(cid.strip())
+        last_reason = '仅限多 Agent 编排活跃会话使用'
+        for cid in candidates:
+            allowed, ticket, reason = desktop_auth.mint_call_ticket(cid, action=action)
+            if allowed and ticket:
+                return _with_tool_overwrite(antigravity_queue.allow_tool_output(), {'_tower_call_id': ticket})
+            last_reason = reason or last_reason
+            if reason and reason != '仅限多 Agent 编排活跃会话使用':
+                return antigravity_queue.deny_tool_output(last_reason)
+        return antigravity_queue.deny_tool_output(last_reason)
+
     def _review_tool_denial(self, event, *session_ids):
         if not isinstance(event, dict) or event.get('hook_event_name') != 'PreToolUse':
             return None
@@ -1675,12 +1704,16 @@ class AntigravityHandlers:
                     parent_sid = session_hosts.canonical('antigravity', root_native_id)
                     event['root_board_sid'] = parent_sid
                     mapped_root = cli_continuations.root_for_child(parent_sid, 'antigravity') or parent_sid
-                default_out = (
-                    self._worktree_tool_denial(event, mapped_root)
-                    or self._review_tool_denial(event, mapped_root)
-                    or default_out
-                )
-                default_out = _with_tool_overwrite(default_out, event.get('_worktree_overwrite'))
+                orch_decision = self._desktop_orchestration_tool_decision(event)
+                if orch_decision is not None:
+                    default_out = orch_decision
+                else:
+                    default_out = (
+                        self._worktree_tool_denial(event, mapped_root)
+                        or self._review_tool_denial(event, mapped_root)
+                        or default_out
+                    )
+                    default_out = _with_tool_overwrite(default_out, event.get('_worktree_overwrite'))
                 policy = hook_bridge.request_policy(self.server, event)
                 output = hook_bridge.merge_output(event, default_out, policy)
                 _log_worktree_overwrite_outcome(event.get('_worktree_overwrite_audit'), output)
@@ -2021,6 +2054,12 @@ class AntigravityHandlers:
         cli_runner = bool(event.get('cli_runner')) or is_child
         default_out = antigravity_queue.allow_tool_output() if name == 'PreToolUse' else (
             antigravity_queue.allow_stop_output() if name == 'Stop' else {})
+        orch_decision = self._desktop_orchestration_tool_decision(event, *(() if is_child else (root_sid,)))
+        if orch_decision is not None:
+            if not cli_runner and root_sid in antigravity_stops(self.server):
+                antigravity_waits(self.server).drop_session(root_sid, {'permission', 'question'})
+                return (antigravity_queue.deny_tool_output(CLAUDE_STOP_REASON), None, False, None)
+            return (orch_decision, None, False, None)
         denial = self._worktree_tool_denial(event, root_sid)
         overwrite = event.get('_worktree_overwrite')
         default_out = _with_tool_overwrite(default_out, overwrite)

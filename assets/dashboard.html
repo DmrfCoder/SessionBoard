@@ -2833,6 +2833,94 @@ textarea.team-acceptance-input{resize:vertical}
   .team-async-review-actions{gap:6px}
   .team-async-review-btn{min-height:40px;flex:1 1 auto}
 }
+.team-flow-waterfall{min-width:0;max-width:100%}
+.team-flow-waterfall[hidden]{display:none}
+.team-wf-panel{border:1px solid var(--border-default,#e4e4e7);border-radius:10px;background:var(--bg-surface,#ffffff);color:var(--text-primary,#18181b);overflow:hidden;min-width:0}
+.team-wf-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 10px;padding:6px 10px;background:color-mix(in srgb,var(--bg-muted,#f4f4f5) 55%,var(--bg-surface,#ffffff));min-width:0}
+.team-wf-toggle{display:inline-flex;align-items:center;gap:5px;border:0;background:transparent;color:var(--text-primary,#18181b);font:inherit;font-size:12px;font-weight:620;cursor:pointer;padding:2px 4px;border-radius:6px;white-space:nowrap}
+.team-wf-toggle:hover,.team-wf-toggle-text:hover,.team-wf-refresh:hover:not(:disabled){background:var(--bg-hover,rgba(0,0,0,.05))}
+.team-wf-caret{font-size:11px;color:var(--text-tertiary,#71717a);width:12px;text-align:center}
+.team-wf-head-chips{display:flex;align-items:center;flex-wrap:wrap;gap:5px;min-width:0;flex:1 1 auto}
+.team-wf-head-actions{display:flex;align-items:center;gap:6px;flex:none;margin-inline-start:auto}
+.team-wf-refresh,.team-wf-toggle-text{border:1px solid var(--border-default,#e4e4e7);background:var(--bg-surface,#ffffff);color:var(--text-secondary,#52525b);font:inherit;font-size:11px;font-weight:560;padding:2px 8px;border-radius:6px;cursor:pointer;white-space:nowrap}
+.team-wf-refresh:disabled{opacity:.5;cursor:wait}
+.team-wf-chip{display:inline-flex;align-items:center;font-size:11px;font-weight:600;padding:1px 7px;border-radius:999px;border:1px solid var(--border-default,#e4e4e7);background:var(--bg-surface,#ffffff);color:var(--text-secondary,#52525b);white-space:nowrap}
+.team-wf-chip.is-duration{border-color:color-mix(in srgb,#059669 35%,var(--border-default,#e4e4e7));color:color-mix(in srgb,#059669 85%,var(--text-primary,#18181b))}
+.team-wf-chip.is-cache{border-color:color-mix(in srgb,#2563eb 35%,var(--border-default,#e4e4e7));color:color-mix(in srgb,#2563eb 85%,var(--text-primary,#18181b))}
+.team-wf-chip.is-rework{border-color:color-mix(in srgb,#d97706 45%,var(--border-default,#e4e4e7));color:color-mix(in srgb,#d97706 90%,var(--text-primary,#18181b))}
+.team-wf-chip.is-bb{border-color:color-mix(in srgb,#7c3aed 38%,var(--border-default,#e4e4e7));color:color-mix(in srgb,#7c3aed 88%,var(--text-primary,#18181b))}
+.team-wf-body{padding:9px 10px 10px;border-top:1px solid var(--border-subtle,#eceef2);display:flex;flex-direction:column;gap:8px;min-width:0}
+.team-wf-state{padding:12px 10px;font-size:12px;color:var(--text-secondary,#52525b);text-align:center}
+.team-wf-error{padding:6px 9px;border-radius:7px;font-size:12px;color:#b91c1c;background:color-mix(in srgb,#ef4444 10%,var(--bg-surface,#ffffff));border:1px solid color-mix(in srgb,#ef4444 30%,var(--border-default,#e4e4e7));overflow-wrap:anywhere}
+.team-wf-legacy-banner{padding:5px 9px;border-radius:7px;font-size:11.5px;font-weight:560;color:var(--text-secondary,#52525b);background:color-mix(in srgb,#f59e0b 12%,var(--bg-surface,#ffffff));border:1px solid color-mix(in srgb,#f59e0b 32%,var(--border-default,#e4e4e7))}
+.team-wf-run-switcher{display:flex;align-items:center;flex-wrap:wrap;gap:5px;min-width:0}
+.team-wf-run-btn{border:1px solid var(--border-default,#e4e4e7);background:var(--bg-canvas,#f7f8fa);color:var(--text-secondary,#52525b);font:inherit;font-size:11px;font-weight:560;padding:2px 8px;border-radius:999px;cursor:pointer;white-space:nowrap}
+.team-wf-run-btn.is-selected{border-color:#2563eb;background:color-mix(in srgb,#2563eb 14%,var(--bg-surface,#ffffff));color:color-mix(in srgb,#2563eb 90%,var(--text-primary,#18181b));font-weight:650}
+.team-wf-summary-strip{font-size:11.5px;color:var(--text-secondary,#52525b);line-height:1.45;overflow-wrap:anywhere}
+.team-wf-timeline{display:flex;flex-direction:column;gap:6px;min-width:0}
+.team-wf-row{display:grid;grid-template-columns:minmax(130px,220px) minmax(120px,1fr) minmax(110px,auto);align-items:center;gap:8px;padding:5px 7px;border-radius:8px;border:1px solid var(--border-subtle,#eceef2);background:color-mix(in srgb,var(--bg-canvas,#f7f8fa) 70%,var(--bg-surface,#ffffff));min-width:0}
+.team-wf-row-meta{display:flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0;font-size:11.5px}
+.team-wf-role{font-weight:650;color:var(--text-primary,#18181b);overflow-wrap:anywhere}
+.team-wf-kind{font-size:10.5px;padding:0 5px;border-radius:4px;background:var(--bg-muted,#f4f4f5);color:var(--text-secondary,#52525b)}
+.team-wf-status{font-size:10.5px;font-weight:600;padding:0 6px;border-radius:999px;white-space:nowrap}
+.team-wf-status.is-completed{background:color-mix(in srgb,#10b981 16%,var(--bg-surface,#ffffff));color:color-mix(in srgb,#047857 90%,var(--text-primary,#18181b))}
+.team-wf-status.is-running{background:color-mix(in srgb,#2563eb 16%,var(--bg-surface,#ffffff));color:color-mix(in srgb,#1d4ed8 90%,var(--text-primary,#18181b))}
+.team-wf-status.is-failed{background:color-mix(in srgb,#ef4444 16%,var(--bg-surface,#ffffff));color:color-mix(in srgb,#b91c1c 90%,var(--text-primary,#18181b))}
+.team-wf-status.is-canceled,.team-wf-status.is-pending{background:var(--bg-muted,#f4f4f5);color:var(--text-tertiary,#71717a)}
+.team-wf-badges{display:inline-flex;align-items:center;flex-wrap:wrap;gap:3px;min-width:0}
+.team-wf-badge{font-size:10px;font-weight:600;padding:0 5px;border-radius:4px;border:1px solid var(--border-default,#e4e4e7);background:var(--bg-surface,#ffffff);color:var(--text-secondary,#52525b);max-width:100%;overflow-wrap:anywhere}
+.team-wf-badge.is-rework,.team-wf-badge.is-verdict-revise{border-color:color-mix(in srgb,#d97706 45%,var(--border-default,#e4e4e7));color:color-mix(in srgb,#b45309 92%,var(--text-primary,#18181b));background:color-mix(in srgb,#f59e0b 12%,var(--bg-surface,#ffffff))}
+.team-wf-badge.is-rotation{border-color:color-mix(in srgb,#7c3aed 40%,var(--border-default,#e4e4e7));color:color-mix(in srgb,#6d28d9 92%,var(--text-primary,#18181b));background:color-mix(in srgb,#8b5cf6 12%,var(--bg-surface,#ffffff))}
+.team-wf-badge.is-verdict-pass{border-color:color-mix(in srgb,#10b981 40%,var(--border-default,#e4e4e7));color:color-mix(in srgb,#047857 92%,var(--text-primary,#18181b));background:color-mix(in srgb,#10b981 12%,var(--bg-surface,#ffffff))}
+.team-wf-badge.is-deps{font-family:"SF Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:9.5px}
+.team-wf-track{position:relative;height:14px;border-radius:999px;background:var(--bg-muted,#eceef2);overflow:hidden;min-width:0}
+.team-wf-bar{position:absolute;top:2px;bottom:2px;border-radius:999px;min-width:4px;transition:opacity .15s ease}
+.team-wf-bar.tone-0{background:#2563eb}
+.team-wf-bar.tone-1{background:#059669}
+.team-wf-bar.tone-2{background:#7c3aed}
+.team-wf-bar.tone-3{background:#d97706}
+.team-wf-bar.tone-4{background:#0f766e}
+.team-wf-bar.tone-5{background:#db2777}
+.team-wf-bar.is-failed{background:#dc2626}
+.team-wf-bar.is-canceled,.team-wf-bar.is-pending{background:#94a3b8;opacity:.75}
+.team-wf-row-metrics{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px;font-size:11px;color:var(--text-secondary,#52525b);font-variant-numeric:tabular-nums;min-width:0}
+.team-wf-metric-dur{font-weight:650;color:var(--text-primary,#18181b);white-space:nowrap}
+.team-wf-metric-cache,.team-wf-metric-tokens{white-space:nowrap}
+.team-wf-footer{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;min-width:0}
+.team-wf-section{border:1px solid var(--border-subtle,#eceef2);border-radius:8px;padding:7px 9px;background:color-mix(in srgb,var(--bg-canvas,#f7f8fa) 60%,var(--bg-surface,#ffffff));display:flex;flex-direction:column;gap:6px;min-width:0}
+.team-wf-section-head{display:flex;align-items:center;flex-wrap:wrap;gap:6px;font-size:11.5px}
+.team-wf-section-title{font-weight:650;color:var(--text-primary,#18181b)}
+.team-wf-muted{font-size:11px;color:var(--text-tertiary,#71717a)}
+.team-wf-bb-grid{display:flex;flex-direction:column;gap:5px;min-width:0}
+.team-wf-bb-field{display:flex;flex-direction:column;gap:2px;font-size:11.5px;min-width:0}
+.team-wf-bb-key{font-weight:620;color:var(--text-secondary,#52525b)}
+.team-wf-bb-list,.team-wf-ho-list,.team-wf-ho-files{margin:0;padding-inline-start:16px;font-size:11.5px;line-height:1.45;color:var(--text-primary,#18181b);overflow-wrap:anywhere}
+.team-wf-handoff-list{display:flex;flex-direction:column;gap:5px;min-width:0}
+.team-wf-handoff-item{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:6px;border:1px solid var(--border-subtle,#eceef2);background:var(--bg-surface,#ffffff);font-size:11.5px;min-width:0}
+.team-wf-handoff-item.is-active{border-color:#2563eb}
+.team-wf-ho-route{font-weight:620;white-space:nowrap;flex:none}
+.team-wf-ho-preview{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-secondary,#52525b)}
+.team-wf-btn-link{border:0;background:transparent;color:#2563eb;font:inherit;font-size:11px;font-weight:600;cursor:pointer;padding:1px 4px;white-space:nowrap;flex:none}
+.team-wf-btn-link:hover:not(:disabled){text-decoration:underline}
+.team-wf-btn-link:disabled{opacity:.55;cursor:wait}
+.team-wf-handoff-detail{margin-top:4px;padding:7px 8px;border-radius:7px;border:1px solid color-mix(in srgb,#2563eb 28%,var(--border-default,#e4e4e7));background:var(--bg-surface,#ffffff);display:flex;flex-direction:column;gap:5px;min-width:0}
+.team-wf-ho-detail-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px}
+.team-wf-ho-block{display:flex;flex-direction:column;gap:2px;font-size:11.5px;min-width:0}
+.team-wf-ho-label{font-weight:620;color:var(--text-secondary,#52525b)}
+.team-wf-ho-text{margin:0;line-height:1.45;color:var(--text-primary,#18181b);overflow-wrap:anywhere}
+.team-wf-ho-files code{font-family:"SF Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;overflow-wrap:anywhere}
+@media (max-width: 640px){
+  .team-wf-row{grid-template-columns:minmax(0,1fr);gap:5px}
+  .team-wf-row-metrics{justify-content:flex-start}
+}
+@media (max-width: 430px){
+  .team-wf-head{padding:6px 8px;gap:5px}
+  .team-wf-body{padding:8px}
+  .team-wf-toggle,.team-wf-refresh,.team-wf-toggle-text,.team-wf-run-btn{min-height:32px}
+  .team-wf-footer{grid-template-columns:minmax(0,1fr)}
+  .team-wf-handoff-item{flex-wrap:wrap}
+  .team-wf-ho-preview{flex-basis:100%;white-space:normal;overflow-wrap:anywhere}
+}
 /* Single-session sharing modal, guest attribution badge, and read-only guest footer. */
 .guest-msg-badge{
   display:inline-flex;align-items:center;gap:4px;
@@ -5347,8 +5435,13 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
 <script src="/assets/vendor/purify.min.js"></script>
 <script>'use strict';
 (() => {
+  var __defProp = Object.defineProperty;
   var __typeError = (msg) => {
     throw TypeError(msg);
+  };
+  var __export = (target, all) => {
+    for (var name in all)
+      __defProp(target, name, { get: all[name], enumerable: true });
   };
   var __accessCheck = (obj, member, msg) => member.has(obj) || __typeError("Cannot " + msg);
   var __privateGet = (obj, member, getter) => (__accessCheck(obj, member, "read from private field"), getter ? getter.call(obj) : member.get(obj));
@@ -11443,7 +11536,51 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
   var ZH_CN = {
     teams: {
       delegationParseError: "已拦截：主控派单指令解析异常，未能启动执行角色",
-      redelegate: "重新派发"
+      redelegate: "重新派发",
+      waterfallTitle: "执行瀑布与消耗",
+      waterfallExpand: "展开瀑布",
+      waterfallCollapse: "收起瀑布",
+      waterfallRefresh: "刷新",
+      waterfallLoading: "正在加载执行瀑布…",
+      waterfallLoadFailed: "加载执行瀑布失败",
+      waterfallEmpty: "暂无节点执行瀑布记录",
+      waterfallSteps: "{count} 步",
+      waterfallDuration: "耗时 {value}",
+      waterfallParallelPeak: "并发峰值 {count}x",
+      waterfallCacheHit: "缓存 {pct}",
+      waterfallRework: "返修 {count}",
+      waterfallReworkAttempt: "返修 #{attempt}",
+      waterfallRotation: "换脑: {reason}",
+      waterfallDeps: "依赖: {deps}",
+      waterfallTokens: "输入 {input} / 输出 {output}",
+      waterfallBlackboard: "结构化白板",
+      waterfallHandoffs: "交接包",
+      waterfallHandoffView: "查看详情",
+      waterfallHandoffHide: "收起",
+      waterfallHandoffLoading: "正在加载交接包…",
+      waterfallHandoffFacts: "验证事实",
+      waterfallHandoffFiles: "变更文件",
+      waterfallHandoffSummary: "交接摘要",
+      waterfallLegacyBanner: "历史流水线视图（来自旧版台账）",
+      waterfallRunLabel: "轮次 #{index}",
+      waterfallVerdictPass: "通过",
+      waterfallVerdictRevise: "返修",
+      waterfallStatusCompleted: "已完成",
+      waterfallStatusRunning: "运行中",
+      waterfallStatusFailed: "失败",
+      waterfallStatusCanceled: "已取消",
+      waterfallStatusPending: "等待中",
+      waterfallDeliveryReady: "待合回",
+      waterfallDeliveryReview: "待审查",
+      waterfallDeliveryBlocked: "已阻塞",
+      waterfallDeliveryMerged: "已合回",
+      waterfallDeliveryPending: "进行中",
+      waterfallFieldGoals: "目标",
+      waterfallFieldConstraints: "约束",
+      waterfallFieldContracts: "契约",
+      waterfallFieldExcluded: "排除路径",
+      waterfallFieldRisks: "风险",
+      waterfallFieldDecisions: "决策"
     },
     schedules: {
       limit_expired: "已达上限·待续期",
@@ -12083,7 +12220,51 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     },
     teams: {
       delegationParseError: "Blocked: coordinator delegation could not be parsed; no execution roles started",
-      redelegate: "Dispatch again"
+      redelegate: "Dispatch again",
+      waterfallTitle: "Execution Waterfall & Usage",
+      waterfallExpand: "Expand waterfall",
+      waterfallCollapse: "Collapse waterfall",
+      waterfallRefresh: "Refresh",
+      waterfallLoading: "Loading execution waterfall…",
+      waterfallLoadFailed: "Failed to load execution waterfall",
+      waterfallEmpty: "No node execution waterfall records yet",
+      waterfallSteps: "{count} steps",
+      waterfallDuration: "Duration {value}",
+      waterfallParallelPeak: "Peak {count}x",
+      waterfallCacheHit: "Cache {pct}",
+      waterfallRework: "Rework {count}",
+      waterfallReworkAttempt: "Retry #{attempt}",
+      waterfallRotation: "Rotated: {reason}",
+      waterfallDeps: "Deps: {deps}",
+      waterfallTokens: "In {input} / Out {output}",
+      waterfallBlackboard: "Structured Blackboard",
+      waterfallHandoffs: "Handoffs",
+      waterfallHandoffView: "Details",
+      waterfallHandoffHide: "Hide",
+      waterfallHandoffLoading: "Loading handoff…",
+      waterfallHandoffFacts: "Verified facts",
+      waterfallHandoffFiles: "Changed files",
+      waterfallHandoffSummary: "Handoff summary",
+      waterfallLegacyBanner: "Legacy pipeline view (from historical ledger)",
+      waterfallRunLabel: "Run #{index}",
+      waterfallVerdictPass: "Pass",
+      waterfallVerdictRevise: "Revise",
+      waterfallStatusCompleted: "Completed",
+      waterfallStatusRunning: "Running",
+      waterfallStatusFailed: "Failed",
+      waterfallStatusCanceled: "Canceled",
+      waterfallStatusPending: "Pending",
+      waterfallDeliveryReady: "Ready to merge",
+      waterfallDeliveryReview: "Needs review",
+      waterfallDeliveryBlocked: "Blocked",
+      waterfallDeliveryMerged: "Merged",
+      waterfallDeliveryPending: "In progress",
+      waterfallFieldGoals: "Goals",
+      waterfallFieldConstraints: "Constraints",
+      waterfallFieldContracts: "Contracts",
+      waterfallFieldExcluded: "Excluded paths",
+      waterfallFieldRisks: "Open risks",
+      waterfallFieldDecisions: "Decisions"
     },
     schedules: {
       limit_expired: "Limit reached · extend to continue",
@@ -24182,6 +24363,405 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     return { bindBoard, open, close, destroy, canScheduleSession, syncSessionButton, syncSessionWatches };
   }
 
+  // web/src/teams/waterfall.js
+  var waterfall_exports = {};
+  __export(waterfall_exports, {
+    computeWaterfallBarLayout: () => computeWaterfallBarLayout,
+    escapeHtml: () => escapeHtml,
+    formatCachePct: () => formatCachePct,
+    formatWaterfallDuration: () => formatWaterfallDuration,
+    formatWaterfallSummary: () => formatWaterfallSummary,
+    formatWaterfallTokens: () => formatWaterfallTokens,
+    mountTeamWaterfallPanel: () => mountTeamWaterfallPanel,
+    renderTeamWaterfallPanel: () => renderTeamWaterfallPanel
+  });
+  var BLACKBOARD_FIELD_ORDER = [
+    ["goals", "teams.waterfallFieldGoals", "目标"],
+    ["constraints", "teams.waterfallFieldConstraints", "约束"],
+    ["contracts", "teams.waterfallFieldContracts", "契约"],
+    ["excluded_paths", "teams.waterfallFieldExcluded", "排除路径"],
+    ["open_risks", "teams.waterfallFieldRisks", "风险"],
+    ["decisions", "teams.waterfallFieldDecisions", "决策"]
+  ];
+  var DELIVERY_LABELS = {
+    verified_deliverable: ["teams.waterfallDeliveryReady", "可交付"],
+    preview_pending_review: ["teams.waterfallDeliveryReview", "待审查"],
+    blocked_by_review: ["teams.waterfallDeliveryBlocked", "已阻塞"],
+    paused_needs_human: ["teams.waterfallDeliveryPaused", "待人工介入"],
+    ready_to_merge: ["teams.waterfallDeliveryReady", "待合回"],
+    needs_review: ["teams.waterfallDeliveryReview", "待审查"],
+    blocked: ["teams.waterfallDeliveryBlocked", "已阻塞"],
+    merged: ["teams.waterfallDeliveryMerged", "已合回"],
+    pending: ["teams.waterfallDeliveryPending", "进行中"],
+    in_progress: ["teams.waterfallDeliveryPending", "进行中"]
+  };
+  var STATUS_LABELS = {
+    completed: ["teams.waterfallStatusCompleted", "已完成"],
+    done: ["teams.waterfallStatusCompleted", "已完成"],
+    running: ["teams.waterfallStatusRunning", "运行中"],
+    failed: ["teams.waterfallStatusFailed", "失败"],
+    error: ["teams.waterfallStatusFailed", "失败"],
+    canceled: ["teams.waterfallStatusCanceled", "已取消"],
+    cancelled: ["teams.waterfallStatusCanceled", "已取消"],
+    paused_needs_human: ["teams.waterfallStatusPaused", "待人工介入"],
+    pending: ["teams.waterfallStatusPending", "等待中"]
+  };
+  var ROLE_TONE_COUNT = 6;
+  function escapeHtml(value) {
+    return String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+  }
+  function defaultTranslate(key, vars = {}, fallback = "") {
+    const i18n2 = globalThis.Tatai?.i18n;
+    if (i18n2 && typeof i18n2.t === "function") {
+      const res = i18n2.t(key, vars, fallback);
+      if (res && res !== key) return res;
+    }
+    let text = fallback || key;
+    if (vars && typeof vars === "object") {
+      for (const [k, v] of Object.entries(vars)) {
+        text = text.replaceAll(`{${k}}`, String(v ?? ""));
+      }
+    }
+    return text;
+  }
+  function toFiniteNumber(value, fallback = 0) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : fallback;
+  }
+  function formatWaterfallDuration(ms) {
+    const totalMs = Math.max(0, Math.round(toFiniteNumber(ms, 0)));
+    if (totalMs < 1e3) return `${totalMs}ms`;
+    const seconds = totalMs / 1e3;
+    if (seconds < 60) return `${seconds.toFixed(seconds >= 10 ? 1 : 2)}s`;
+    const mins = Math.floor(seconds / 60);
+    const remSec = Math.round(seconds % 60);
+    if (mins < 60) return remSec > 0 ? `${mins}m ${String(remSec).padStart(2, "0")}s` : `${mins}m`;
+    const hours = Math.floor(mins / 60);
+    const remMin = mins % 60;
+    return `${hours}h ${remMin}m`;
+  }
+  function formatWaterfallTokens(count2) {
+    const n = Math.max(0, Math.round(toFiniteNumber(count2, 0)));
+    if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(n >= 1e5 ? 0 : 1)}k`;
+    return String(n);
+  }
+  function formatCachePct(ratio) {
+    const r = Math.max(0, Math.min(1, toFiniteNumber(ratio, 0)));
+    return `${Math.round(r * 100)}%`;
+  }
+  function computeWaterfallBarLayout(span, totalDurationMs) {
+    const total = Math.max(0, toFiniteNumber(totalDurationMs, 0));
+    const offset = Math.max(0, toFiniteNumber(span?.offset_ms, 0));
+    const duration = Math.max(0, toFiniteNumber(span?.duration_ms, 0));
+    if (total <= 0) {
+      return { leftPct: 0, widthPct: 2 };
+    }
+    const rawLeft = Math.max(0, Math.min(98, offset / total * 100));
+    const rawWidth = duration / total * 100;
+    const widthPct = Math.max(2, Math.min(100, rawWidth));
+    const leftPct = Math.max(0, Math.min(100 - widthPct, rawLeft));
+    return {
+      leftPct: Number(leftPct.toFixed(2)),
+      widthPct: Number(widthPct.toFixed(2))
+    };
+  }
+  function normalizeStatusTone(status) {
+    const s = String(status || "").trim().toLowerCase();
+    if (s === "completed" || s === "done") return "completed";
+    if (s === "running" || s === "active") return "running";
+    if (s === "failed" || s === "error") return "failed";
+    if (s === "canceled" || s === "cancelled") return "canceled";
+    return "pending";
+  }
+  function roleToneIndex(roleId) {
+    const text = String(roleId || "");
+    let hash = 0;
+    for (let i = 0; i < text.length; i += 1) {
+      hash = (hash << 5) - hash + text.charCodeAt(i) | 0;
+    }
+    return Math.abs(hash) % ROLE_TONE_COUNT;
+  }
+  function translateStatus(status, t) {
+    const key = String(status || "").trim().toLowerCase();
+    const entry = STATUS_LABELS[key];
+    if (entry) return t(entry[0], {}, entry[1]);
+    return key || t("teams.waterfallStatusPending", {}, "等待中");
+  }
+  function translateDelivery(deliveryState, t) {
+    const key = String(deliveryState || "").trim().toLowerCase();
+    const entry = DELIVERY_LABELS[key];
+    if (entry) return t(entry[0], {}, entry[1]);
+    return key || "";
+  }
+  function formatWaterfallSummary(run, { t = defaultTranslate } = {}) {
+    const safeRun = run && typeof run === "object" ? run : {};
+    const summary = safeRun.summary && typeof safeRun.summary === "object" ? safeRun.summary : {};
+    const spans = Array.isArray(safeRun.spans) ? safeRun.spans : [];
+    const totalDurationMs = Math.max(
+      0,
+      Math.round(
+        toFiniteNumber(
+          safeRun.total_duration_ms,
+          spans.reduce((acc, s) => Math.max(acc, toFiniteNumber(s?.offset_ms, 0) + toFiniteNumber(s?.duration_ms, 0)), 0)
+        )
+      )
+    );
+    const nodeCount = Math.max(0, Math.round(toFiniteNumber(summary.node_count, spans.length)));
+    const parallelPeak = Math.max(0, Math.round(toFiniteNumber(summary.parallel_peak, spans.length ? 1 : 0)));
+    const totalInputTokens = Math.max(0, Math.round(toFiniteNumber(summary.total_input_tokens, 0)));
+    const totalCachedInputTokens = Math.max(0, Math.round(toFiniteNumber(summary.total_cached_input_tokens, 0)));
+    const totalOutputTokens = Math.max(0, Math.round(toFiniteNumber(summary.total_output_tokens, 0)));
+    const cacheHitRatio = summary.cache_hit_ratio !== void 0 ? Math.max(0, Math.min(1, toFiniteNumber(summary.cache_hit_ratio, 0))) : totalInputTokens > 0 ? Math.min(1, totalCachedInputTokens / totalInputTokens) : 0;
+    const reworkCount = Math.max(0, Math.round(toFiniteNumber(summary.rework_count, 0)));
+    const totalDurationText = formatWaterfallDuration(totalDurationMs);
+    const inputTokensText = formatWaterfallTokens(totalInputTokens);
+    const outputTokensText = formatWaterfallTokens(totalOutputTokens);
+    const cacheHitPctText = formatCachePct(cacheHitRatio);
+    const deliveryState = String(safeRun.delivery_state || "");
+    const deliveryLabel = translateDelivery(deliveryState, t);
+    const status = String(safeRun.status || "");
+    const statusLabel = translateStatus(status, t);
+    const parts = [
+      t("teams.waterfallSteps", { count: nodeCount }, `${nodeCount} 步`),
+      t("teams.waterfallDuration", { value: totalDurationText }, `耗时 ${totalDurationText}`)
+    ];
+    if (parallelPeak > 1) {
+      parts.push(t("teams.waterfallParallelPeak", { count: parallelPeak }, `并发峰值 ${parallelPeak}x`));
+    }
+    if (totalInputTokens > 0 || totalOutputTokens > 0) {
+      parts.push(t("teams.waterfallTokens", { input: inputTokensText, output: outputTokensText }, `输入 ${inputTokensText} / 输出 ${outputTokensText}`));
+      parts.push(t("teams.waterfallCacheHit", { pct: cacheHitPctText }, `缓存 ${cacheHitPctText}`));
+    }
+    if (reworkCount > 0) {
+      parts.push(t("teams.waterfallRework", { count: reworkCount }, `返修 ${reworkCount}`));
+    }
+    if (deliveryLabel) {
+      parts.push(deliveryLabel);
+    }
+    return {
+      nodeCount,
+      totalDurationMs,
+      totalDurationText,
+      parallelPeak,
+      totalInputTokens,
+      totalCachedInputTokens,
+      totalOutputTokens,
+      inputTokensText,
+      outputTokensText,
+      cacheHitRatio,
+      cacheHitPctText,
+      reworkCount,
+      deliveryState,
+      deliveryLabel,
+      status,
+      statusLabel,
+      summaryLine: parts.join(" · ")
+    };
+  }
+  function buildLegacyVirtualRun(legacySpans) {
+    const spans = Array.isArray(legacySpans) ? legacySpans : [];
+    let totalInput = 0;
+    let totalCached = 0;
+    let totalOutput = 0;
+    let maxEnd = 0;
+    for (const s of spans) {
+      totalInput += Math.max(0, toFiniteNumber(s?.input_tokens, 0));
+      totalCached += Math.max(0, toFiniteNumber(s?.cached_input_tokens, 0));
+      totalOutput += Math.max(0, toFiniteNumber(s?.output_tokens, 0));
+      const end = Math.max(0, toFiniteNumber(s?.offset_ms, 0)) + Math.max(0, toFiniteNumber(s?.duration_ms, 0));
+      if (end > maxEnd) maxEnd = end;
+    }
+    return {
+      run_id: "legacy_ledger",
+      status: "completed",
+      delivery_state: "",
+      total_duration_ms: maxEnd,
+      summary: {
+        node_count: spans.length,
+        rework_count: 0,
+        total_input_tokens: totalInput,
+        total_cached_input_tokens: totalCached,
+        total_output_tokens: totalOutput,
+        cache_hit_ratio: totalInput > 0 ? Math.min(1, totalCached / totalInput) : 0,
+        parallel_peak: spans.length > 0 ? 1 : 0
+      },
+      spans
+    };
+  }
+  function renderSpanBadges(span, t) {
+    const badges = [];
+    const attempt = Math.round(toFiniteNumber(span?.attempt, 1));
+    if (attempt > 1) {
+      const label = t("teams.waterfallReworkAttempt", { attempt }, `返修 #${attempt}`);
+      badges.push(`<span class="team-wf-badge is-rework" data-wf-badge="rework">${escapeHtml(label)}</span>`);
+    }
+    const rotationReason = String(span?.rotation_reason || "").trim();
+    if (rotationReason) {
+      const label = t("teams.waterfallRotation", { reason: rotationReason }, `换脑: ${rotationReason}`);
+      badges.push(`<span class="team-wf-badge is-rotation" data-wf-badge="rotation">${escapeHtml(label)}</span>`);
+    }
+    const verdictRaw = String(span?.verdict || "").trim().toUpperCase();
+    if (verdictRaw) {
+      const isRevise = verdictRaw === "ALERT" || verdictRaw === "REVISE" || verdictRaw === "FAIL";
+      const label = isRevise ? t("teams.waterfallVerdictRevise", {}, "返修") : t("teams.waterfallVerdictPass", {}, "通过");
+      badges.push(
+        `<span class="team-wf-badge ${isRevise ? "is-verdict-revise" : "is-verdict-pass"}" data-wf-badge="verdict">${escapeHtml(label)}</span>`
+      );
+    }
+    const deps = Array.isArray(span?.deps) ? span.deps.map((d) => String(d || "").trim()).filter(Boolean) : [];
+    if (deps.length > 0) {
+      const depsText = deps.join(", ");
+      const label = t("teams.waterfallDeps", { deps: depsText }, `依赖: ${depsText}`);
+      badges.push(`<span class="team-wf-badge is-deps" data-wf-badge="deps">${escapeHtml(label)}</span>`);
+    }
+    return badges.join("");
+  }
+  function renderSpanRow(span, totalDurationMs, t) {
+    const roleLabel = String(span?.role_name || span?.role_id || "-");
+    const taskKind = String(span?.task_kind || "").trim();
+    const statusTone = normalizeStatusTone(span?.status);
+    const statusLabel = translateStatus(span?.status, t);
+    const layout = computeWaterfallBarLayout(span, totalDurationMs);
+    const durationText = formatWaterfallDuration(span?.duration_ms);
+    const inTok = Math.max(0, Math.round(toFiniteNumber(span?.input_tokens, 0)));
+    const outTok = Math.max(0, Math.round(toFiniteNumber(span?.output_tokens, 0)));
+    const cachePct = formatCachePct(span?.cache_hit_ratio);
+    const toneIdx = roleToneIndex(span?.role_id || roleLabel);
+    const tipParts = [
+      roleLabel,
+      taskKind,
+      statusLabel,
+      `+${formatWaterfallDuration(span?.offset_ms)} / ${durationText}`,
+      span?.model || span?.host || "",
+      inTok > 0 || outTok > 0 ? `in ${inTok} / out ${outTok} (cache ${cachePct})` : "",
+      span?.summary || ""
+    ].filter(Boolean);
+    const titleAttr = escapeHtml(tipParts.join(" · "));
+    const badgesHtml = renderSpanBadges(span, t);
+    const tokensHtml = inTok > 0 || outTok > 0 ? `<span class="team-wf-metric-cache">${escapeHtml(t("teams.waterfallCacheHit", { pct: cachePct }, `缓存 ${cachePct}`))}</span><span class="team-wf-metric-tokens">↑${escapeHtml(formatWaterfallTokens(inTok))} ↓${escapeHtml(formatWaterfallTokens(outTok))}</span>` : "";
+    return `<div class="team-wf-row is-${statusTone}" data-node-id="${escapeHtml(span?.node_id || "")}" data-status="${statusTone}"><div class="team-wf-row-meta"><span class="team-wf-role">${escapeHtml(roleLabel)}</span>` + (taskKind ? `<span class="team-wf-kind">${escapeHtml(taskKind)}</span>` : "") + `<span class="team-wf-status is-${statusTone}">${escapeHtml(statusLabel)}</span>` + (badgesHtml ? `<span class="team-wf-badges">${badgesHtml}</span>` : "") + `</div><div class="team-wf-track" title="${titleAttr}"><div class="team-wf-bar is-${statusTone} tone-${toneIdx}" style="left:${layout.leftPct}%;width:${layout.widthPct}%" data-left="${layout.leftPct}" data-width="${layout.widthPct}"></div></div><div class="team-wf-row-metrics"><span class="team-wf-metric-dur">${escapeHtml(durationText)}</span>` + tokensHtml + "</div></div>";
+  }
+  function renderBlackboardSection(blackboard, t) {
+    if (!blackboard || typeof blackboard !== "object") return "";
+    const version = Math.max(0, Math.round(toFiniteNumber(blackboard.version, 0)));
+    const fields = blackboard.fields && typeof blackboard.fields === "object" ? blackboard.fields : {};
+    const populated = [];
+    for (const [key, i18nKey, fallback] of BLACKBOARD_FIELD_ORDER) {
+      const rawItems = Array.isArray(fields[key]) ? fields[key] : [];
+      const items = rawItems.map((item) => String(item ?? "").trim()).filter(Boolean);
+      if (items.length > 0) {
+        populated.push({ key, label: t(i18nKey, {}, fallback), items });
+      }
+    }
+    if (version === 0 && populated.length === 0) return "";
+    const updatedBy = String(blackboard.updated_by || "").trim();
+    const titleText = t("teams.waterfallBlackboard", {}, "结构化白板");
+    const fieldsHtml = populated.map((entry) => `<div class="team-wf-bb-field" data-bb-field="${escapeHtml(entry.key)}"><span class="team-wf-bb-key">${escapeHtml(entry.label)}</span><ul class="team-wf-bb-list">` + entry.items.map((item) => `<li>${escapeHtml(item)}</li>`).join("") + "</ul></div>").join("");
+    return `<section class="team-wf-section team-wf-blackboard"><div class="team-wf-section-head"><span class="team-wf-section-title">${escapeHtml(titleText)}</span><span class="team-wf-chip">v${version}</span>` + (updatedBy ? `<span class="team-wf-muted">@${escapeHtml(updatedBy)}</span>` : "") + "</div>" + (fieldsHtml ? `<div class="team-wf-bb-grid">${fieldsHtml}</div>` : "") + "</section>";
+  }
+  function renderHandoffDetail(handoff, t) {
+    if (!handoff || typeof handoff !== "object") return "";
+    const fromRole = String(handoff.from_role || "-");
+    const toRole = String(handoff.to_role || "-");
+    const summary = String(handoff.summary || "").trim();
+    const facts = Array.isArray(handoff.verified_facts) ? handoff.verified_facts.map((x) => String(x ?? "").trim()).filter(Boolean) : [];
+    const files = Array.isArray(handoff.changed_files) ? handoff.changed_files.map((x) => String(x ?? "").trim()).filter(Boolean) : [];
+    const summaryHtml = summary ? `<div class="team-wf-ho-block"><span class="team-wf-ho-label">${escapeHtml(t("teams.waterfallHandoffSummary", {}, "交接摘要"))}</span><p class="team-wf-ho-text">${escapeHtml(summary)}</p></div>` : "";
+    const factsHtml = facts.length ? `<div class="team-wf-ho-block"><span class="team-wf-ho-label">${escapeHtml(t("teams.waterfallHandoffFacts", {}, "验证事实"))}</span><ul class="team-wf-ho-list">${facts.map((f) => `<li>${escapeHtml(f)}</li>`).join("")}</ul></div>` : "";
+    const filesHtml = files.length ? `<div class="team-wf-ho-block"><span class="team-wf-ho-label">${escapeHtml(t("teams.waterfallHandoffFiles", {}, "变更文件"))}</span><ul class="team-wf-ho-files">${files.map((f) => `<li><code>${escapeHtml(f)}</code></li>`).join("")}</ul></div>` : "";
+    return `<div class="team-wf-handoff-detail" data-handoff-detail="${escapeHtml(handoff.handoff_id || "")}"><div class="team-wf-ho-detail-head"><span class="team-wf-ho-route">${escapeHtml(fromRole)} → ${escapeHtml(toRole)}</span><button type="button" class="team-wf-btn-link" data-wf-action="close-handoff">${escapeHtml(t("teams.waterfallHandoffHide", {}, "收起"))}</button></div>` + summaryHtml + factsHtml + filesHtml + "</div>";
+  }
+  function renderHandoffsSection(handoffs, { activeHandoff, handoffLoadingId, handoffError }, t) {
+    const list = Array.isArray(handoffs) ? handoffs : [];
+    if (list.length === 0 && !activeHandoff) return "";
+    const activeId = String(activeHandoff?.handoff_id || "");
+    const itemsHtml = list.map((item) => {
+      const hid = String(item?.handoff_id || "");
+      const isActive = Boolean(activeId && hid && activeId === hid);
+      const isLoading = Boolean(handoffLoadingId && hid && handoffLoadingId === hid);
+      const route = `${String(item?.from_role || "-")} → ${String(item?.to_role || "-")}`;
+      const btnLabel = isLoading ? t("teams.waterfallHandoffLoading", {}, "正在加载交接包…") : isActive ? t("teams.waterfallHandoffHide", {}, "收起") : t("teams.waterfallHandoffView", {}, "查看详情");
+      const action = isActive ? "close-handoff" : "load-handoff";
+      return `<div class="team-wf-handoff-item${isActive ? " is-active" : ""}" data-handoff-id="${escapeHtml(hid)}"><span class="team-wf-ho-route">${escapeHtml(route)}</span><span class="team-wf-ho-preview">${escapeHtml(item?.summary || "")}</span><button type="button" class="team-wf-btn-link" data-wf-action="${action}" data-handoff-id="${escapeHtml(hid)}"${isLoading ? " disabled" : ""}>${escapeHtml(btnLabel)}</button></div>`;
+    }).join("");
+    const errHtml = handoffError ? `<div class="team-wf-error">${escapeHtml(handoffError)}</div>` : "";
+    return `<section class="team-wf-section team-wf-handoffs"><div class="team-wf-section-head"><span class="team-wf-section-title">${escapeHtml(t("teams.waterfallHandoffs", {}, "交接包"))}</span><span class="team-wf-chip">${list.length}</span></div><div class="team-wf-handoff-list">${itemsHtml}</div>` + errHtml + (activeHandoff ? renderHandoffDetail(activeHandoff, t) : "") + "</section>";
+  }
+  function renderTeamWaterfallPanel(traceData, options = {}) {
+    const {
+      expanded = false,
+      selectedRunId = "",
+      activeHandoff = null,
+      handoffLoadingId = "",
+      handoffError = "",
+      loading = false,
+      error = "",
+      t = defaultTranslate
+    } = options || {};
+    const data = traceData && typeof traceData === "object" ? traceData : {};
+    const runs = Array.isArray(data.runs) ? data.runs : [];
+    const legacySpans = Array.isArray(data.legacy_spans) ? data.legacy_spans : [];
+    const blackboard = data.blackboard && typeof data.blackboard === "object" ? data.blackboard : null;
+    const handoffs = Array.isArray(data.handoffs) ? data.handoffs : [];
+    const isLegacyMode = runs.length === 0 && legacySpans.length > 0;
+    const activeRun = runs.length > 0 ? runs.find((r) => String(r?.run_id || "") === String(selectedRunId || "")) || runs[0] : isLegacyMode ? buildLegacyVirtualRun(legacySpans) : null;
+    const metrics = activeRun ? formatWaterfallSummary(activeRun, { t }) : null;
+    const bbVersion = Math.max(0, Math.round(toFiniteNumber(blackboard?.version, 0)));
+    const headerChips = [];
+    if (metrics && metrics.nodeCount > 0) {
+      headerChips.push(`<span class="team-wf-chip">${escapeHtml(t("teams.waterfallSteps", { count: metrics.nodeCount }, `${metrics.nodeCount} 步`))}</span>`);
+      headerChips.push(`<span class="team-wf-chip is-duration">${escapeHtml(metrics.totalDurationText)}</span>`);
+      if (metrics.totalInputTokens > 0) {
+        headerChips.push(`<span class="team-wf-chip is-cache">${escapeHtml(t("teams.waterfallCacheHit", { pct: metrics.cacheHitPctText }, `缓存 ${metrics.cacheHitPctText}`))}</span>`);
+      }
+      if (metrics.reworkCount > 0) {
+        headerChips.push(`<span class="team-wf-chip is-rework">${escapeHtml(t("teams.waterfallRework", { count: metrics.reworkCount }, `返修 ${metrics.reworkCount}`))}</span>`);
+      }
+    }
+    if (bbVersion > 0) {
+      headerChips.push(`<span class="team-wf-chip is-bb">v${bbVersion}</span>`);
+    }
+    const toggleLabel = expanded ? t("teams.waterfallCollapse", {}, "收起瀑布") : t("teams.waterfallExpand", {}, "展开瀑布");
+    let bodyHtml = "";
+    if (expanded) {
+      if (loading && !activeRun) {
+        bodyHtml = `<div class="team-wf-state team-wf-loading">${escapeHtml(t("teams.waterfallLoading", {}, "正在加载执行瀑布…"))}</div>`;
+      } else if (error && !activeRun) {
+        bodyHtml = `<div class="team-wf-state team-wf-error">${escapeHtml(error)}</div>`;
+      } else if (!activeRun) {
+        bodyHtml = `<div class="team-wf-state team-wf-empty">${escapeHtml(t("teams.waterfallEmpty", {}, "暂无节点执行瀑布记录"))}</div>`;
+      } else {
+        const switcherHtml = runs.length > 1 ? '<div class="team-wf-run-switcher" role="tablist">' + runs.map((run, idx) => {
+          const rid = String(run?.run_id || "");
+          const isSelected = rid === String(activeRun.run_id || "");
+          const label = t("teams.waterfallRunLabel", { index: runs.length - idx }, `轮次 #${runs.length - idx}`);
+          const dur = formatWaterfallDuration(run?.total_duration_ms);
+          return `<button type="button" class="team-wf-run-btn${isSelected ? " is-selected" : ""}" data-wf-action="select-run" data-run-id="${escapeHtml(rid)}" aria-pressed="${isSelected ? "true" : "false"}">${escapeHtml(label)} · ${escapeHtml(dur)}</button>`;
+        }).join("") + "</div>" : "";
+        const legacyBannerHtml = isLegacyMode ? `<div class="team-wf-legacy-banner" data-wf-source="legacy_ledger">${escapeHtml(t("teams.waterfallLegacyBanner", {}, "历史流水线视图（来自旧版台账）"))}</div>` : "";
+        const summaryBarHtml = `<div class="team-wf-summary-strip">${escapeHtml(metrics.summaryLine)}</div>`;
+        const errorStripHtml = error ? `<div class="team-wf-error">${escapeHtml(error)}</div>` : "";
+        const spans = Array.isArray(activeRun.spans) ? activeRun.spans : [];
+        const rowsHtml = spans.map((span) => renderSpanRow(span, metrics.totalDurationMs, t)).join("");
+        const bbHtml = renderBlackboardSection(blackboard, t);
+        const hoHtml = renderHandoffsSection(handoffs, { activeHandoff, handoffLoadingId, handoffError }, t);
+        bodyHtml = '<div class="team-wf-body">' + switcherHtml + legacyBannerHtml + errorStripHtml + summaryBarHtml + `<div class="team-wf-timeline">${rowsHtml}</div>` + (bbHtml || hoHtml ? `<div class="team-wf-footer">${bbHtml}${hoHtml}</div>` : "") + "</div>";
+      }
+    }
+    return `<section class="team-wf-panel${expanded ? " is-expanded" : " is-collapsed"}" data-wf-source="${isLegacyMode ? "legacy_ledger" : "orchestration"}"><div class="team-wf-head"><button type="button" class="team-wf-toggle" data-wf-action="toggle" aria-expanded="${expanded ? "true" : "false"}"><span class="team-wf-caret" aria-hidden="true">${expanded ? "▾" : "▸"}</span><span class="team-wf-title">${escapeHtml(t("teams.waterfallTitle", {}, "执行瀑布与消耗"))}</span></button><div class="team-wf-head-chips">${headerChips.join("")}</div><div class="team-wf-head-actions">` + (expanded ? `<button type="button" class="team-wf-refresh" data-wf-action="refresh"${loading ? " disabled" : ""}>${escapeHtml(t("teams.waterfallRefresh", {}, "刷新"))}</button>` : "") + `<button type="button" class="team-wf-toggle-text" data-wf-action="toggle" aria-expanded="${expanded ? "true" : "false"}">${escapeHtml(toggleLabel)}</button></div></div>` + bodyHtml + "</section>";
+  }
+  function mountTeamWaterfallPanel(container, traceData, options = {}) {
+    if (!container) return "";
+    const html = renderTeamWaterfallPanel(traceData, options);
+    if (typeof globalThis.DOMParser === "function" && typeof container.replaceChildren === "function") {
+      const parsed = new globalThis.DOMParser().parseFromString(html, "text/html");
+      const nodes = Array.from(parsed.body?.childNodes || []);
+      container.replaceChildren(...nodes);
+    }
+    return html;
+  }
+
   // web/src/tab-badge.js
   var BASE_TOWER_SVG_INNER = [
     "<defs>",
@@ -24845,6 +25425,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     themes,
     teamGate: { defaults: defaultFinalGate, renderEditor: renderFinalGateEditor },
     teamResearchRoute: { defaults: defaultResearchRoute, normalize: normalizeResearchRoute, renderEditor: renderResearchRouteEditor },
+    teamWaterfall: waterfall_exports,
     health,
     extensionPanels,
     schedules,
@@ -31828,9 +32409,196 @@ function rememberTeamFlowScroll(sid, scrollLeft) {
   }
 }
 
+const teamWaterfallStateBySession = new Map();
+
+function getTeamWaterfallState(sid) {
+  const key = String(sid || '');
+  if (!key) return null;
+  let state = teamWaterfallStateBySession.get(key);
+  if (!state) {
+    state = {
+      expanded: false,
+      selectedRunId: '',
+      data: null,
+      loading: false,
+      error: '',
+      fetchedAt: 0,
+      activeHandoff: null,
+      handoffLoadingId: '',
+      handoffError: '',
+      handoffsById: new Map(),
+    };
+    teamWaterfallStateBySession.set(key, state);
+    while (teamWaterfallStateBySession.size > 32) {
+      teamWaterfallStateBySession.delete(teamWaterfallStateBySession.keys().next().value);
+    }
+  }
+  return state;
+}
+
+async function teamWaterfallRequestJson(url) {
+  const response = globalThis.Tatai?.net?.request
+    ? await globalThis.Tatai.net.request(url, {method: 'GET'})
+    : await fetch(url, {headers: {Accept: 'application/json'}});
+  let body = null;
+  if (typeof readJson === 'function') {
+    body = await readJson(response);
+  } else {
+    const raw = typeof response?.text === 'function' ? await response.text() : '';
+    if (raw) {
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        body = null;
+      }
+    }
+  }
+  if (!response?.ok) {
+    const errMsg = (body && typeof body.error === 'string' && body.error)
+      || `HTTP ${response?.status || 0}`;
+    throw new Error(errMsg);
+  }
+  return body;
+}
+
+function renderTeamWaterfallSlot(slot, sid) {
+  if (!slot) return;
+  const mounter = globalThis.Tatai?.teamWaterfall?.mountTeamWaterfallPanel;
+  const isGuest = (typeof isShareGuest === 'function' && isShareGuest())
+    || Boolean(globalThis.Tatai?.shareGuest?.active);
+  if (!sid || isGuest || typeof mounter !== 'function') {
+    slot.hidden = true;
+    slot.dataset.sessionId = '';
+    slot.replaceChildren();
+    return;
+  }
+  const state = getTeamWaterfallState(sid);
+  slot.hidden = false;
+  slot.dataset.sessionId = sid;
+  mounter(slot, state.data, {
+    expanded: state.expanded,
+    selectedRunId: state.selectedRunId,
+    activeHandoff: state.activeHandoff,
+    handoffLoadingId: state.handoffLoadingId,
+    handoffError: state.handoffError,
+    loading: state.loading,
+    error: state.error,
+  });
+}
+
+async function fetchTeamWaterfallTrace(sid, {force = false} = {}) {
+  const state = getTeamWaterfallState(sid);
+  if (!state || state.loading) return;
+  if (!force && state.data && !state.error) return;
+  state.loading = true;
+  state.error = '';
+  const bar = typeof $ === 'function' ? $('team-flow-bar') : null;
+  if (bar?._flowWaterfall && bar._flowWaterfall.dataset?.sessionId === sid) {
+    renderTeamWaterfallSlot(bar._flowWaterfall, sid);
+  }
+  try {
+    const url = '/api/sessions/' + encodeURIComponent(sid) + '/team/trace';
+    const body = await teamWaterfallRequestJson(url);
+    state.data = body || {runs: [], legacy_spans: [], blackboard: null, handoffs: []};
+    state.fetchedAt = Date.now();
+    state.error = '';
+    const runs = Array.isArray(state.data.runs) ? state.data.runs : [];
+    if (state.selectedRunId && !runs.some((r) => String(r?.run_id || '') === state.selectedRunId)) {
+      state.selectedRunId = '';
+    }
+  } catch (err) {
+    const fallback = globalThis.Tatai?.i18n?.t?.('teams.waterfallLoadFailed', {}, '加载执行瀑布失败') || '加载执行瀑布失败';
+    state.error = err?.message ? `${fallback} (${err.message})` : fallback;
+  } finally {
+    state.loading = false;
+    const latestBar = typeof $ === 'function' ? $('team-flow-bar') : null;
+    if (latestBar?._flowWaterfall && latestBar._flowWaterfall.dataset?.sessionId === sid) {
+      renderTeamWaterfallSlot(latestBar._flowWaterfall, sid);
+    }
+  }
+}
+
+async function fetchTeamWaterfallHandoff(sid, handoffId) {
+  const state = getTeamWaterfallState(sid);
+  const hid = String(handoffId || '').trim();
+  if (!state || !hid || state.handoffLoadingId === hid) return;
+  const bar = typeof $ === 'function' ? $('team-flow-bar') : null;
+  if (state.handoffsById.has(hid)) {
+    state.activeHandoff = state.handoffsById.get(hid);
+    state.handoffError = '';
+    if (bar?._flowWaterfall && bar._flowWaterfall.dataset?.sessionId === sid) {
+      renderTeamWaterfallSlot(bar._flowWaterfall, sid);
+    }
+    return;
+  }
+  state.handoffLoadingId = hid;
+  state.handoffError = '';
+  if (bar?._flowWaterfall && bar._flowWaterfall.dataset?.sessionId === sid) {
+    renderTeamWaterfallSlot(bar._flowWaterfall, sid);
+  }
+  try {
+    const url = '/api/sessions/' + encodeURIComponent(sid) + '/team/trace?handoff_id=' + encodeURIComponent(hid);
+    const body = await teamWaterfallRequestJson(url);
+    const handoff = body?.handoff || null;
+    if (handoff) {
+      state.handoffsById.set(hid, handoff);
+      state.activeHandoff = handoff;
+    }
+  } catch (err) {
+    state.handoffError = err?.message || 'load handoff failed';
+  } finally {
+    state.handoffLoadingId = '';
+    const latestBar = typeof $ === 'function' ? $('team-flow-bar') : null;
+    if (latestBar?._flowWaterfall && latestBar._flowWaterfall.dataset?.sessionId === sid) {
+      renderTeamWaterfallSlot(latestBar._flowWaterfall, sid);
+    }
+  }
+}
+
+function handleTeamWaterfallClick(slot, event) {
+  const btn = event?.target?.closest?.('[data-wf-action]');
+  if (!btn || !slot) return;
+  const sid = String(slot.dataset?.sessionId || lastTeamFlowSessionId || '');
+  const state = getTeamWaterfallState(sid);
+  if (!state) return;
+  const action = btn.dataset.wfAction;
+  if (action === 'toggle') {
+    state.expanded = !state.expanded;
+    renderTeamWaterfallSlot(slot, sid);
+    if (state.expanded && (!state.data || state.error)) {
+      fetchTeamWaterfallTrace(sid);
+    }
+    return;
+  }
+  if (action === 'refresh') {
+    fetchTeamWaterfallTrace(sid, {force: true});
+    return;
+  }
+  if (action === 'select-run') {
+    state.selectedRunId = String(btn.dataset.runId || '');
+    renderTeamWaterfallSlot(slot, sid);
+    return;
+  }
+  if (action === 'load-handoff') {
+    const hid = String(btn.dataset.handoffId || '');
+    if (hid) fetchTeamWaterfallHandoff(sid, hid);
+    return;
+  }
+  if (action === 'close-handoff') {
+    state.activeHandoff = null;
+    state.handoffError = '';
+    renderTeamWaterfallSlot(slot, sid);
+  }
+}
+
 function ensureTeamFlowSlots(bar) {
-  if (bar._flowHead && bar._flowTrack && bar._flowSummary) {
-    return {head: bar._flowHead, track: bar._flowTrack, summary: bar._flowSummary};
+  if (bar._flowHead && bar._flowTrack && bar._flowSummary && bar._flowWaterfall) {
+    return {
+      head: bar._flowHead,
+      track: bar._flowTrack,
+      summary: bar._flowSummary,
+      waterfall: bar._flowWaterfall,
+    };
   }
   const head = document.createElement('div');
   head.className = 'team-flow-head';
@@ -31863,11 +32631,17 @@ function ensureTeamFlowSlots(bar) {
   summary.className = 'team-flow-token-summary';
   summary.hidden = true;
 
+  const waterfall = document.createElement('div');
+  waterfall.className = 'team-flow-waterfall';
+  waterfall.hidden = true;
+  waterfall.addEventListener('click', (event) => handleTeamWaterfallClick(waterfall, event));
+
   bar._flowHead = head;
   bar._flowTrack = track;
   bar._flowSummary = summary;
-  bar.replaceChildren(head, track, summary);
-  return {head, track, summary};
+  bar._flowWaterfall = waterfall;
+  bar.replaceChildren(head, track, summary, waterfall);
+  return {head, track, summary, waterfall};
 }
 
 function buildTeamFlowNodesKey(nodes) {
@@ -32512,6 +33286,11 @@ function renderTeamFlowBar(task) {
         bar._flowSummary._flowKey = '';
         bar._flowSummary.replaceChildren();
       }
+      if (bar._flowWaterfall) {
+        bar._flowWaterfall.hidden = true;
+        bar._flowWaterfall.dataset.sessionId = '';
+        bar._flowWaterfall.replaceChildren();
+      }
       if (!bar._flowTrack) bar.replaceChildren();
       keepBottomAfterTeamBarChange(bar, previousHidden, previousHeight);
     }
@@ -32596,7 +33375,7 @@ function renderTeamFlowBar(task) {
   }
   teamFlowPendingTask = null;
 
-  const {head, track, summary} = ensureTeamFlowSlots(bar);
+  const {head, track, summary, waterfall} = ensureTeamFlowSlots(bar);
   if (lastTeamFlowSessionId && !bar.hidden && !track.hidden) {
     rememberTeamFlowScroll(lastTeamFlowSessionId, track.scrollLeft);
   }
@@ -32813,6 +33592,8 @@ function renderTeamFlowBar(task) {
     summary._flowKey = summaryKey;
     summary.replaceChildren(...groups);
   }
+
+  renderTeamWaterfallSlot(waterfall, sid);
 
   lastTeamFlowSessionId = sid;
   lastTeamFlowNodesKey = showTrack ? nodesKey : '';

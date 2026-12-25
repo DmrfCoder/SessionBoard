@@ -1,10 +1,12 @@
 """HTTP handlers for Multi-Agent Team Presets, Role Library, new Team Sessions,
 in-place single-session upgrades, runtime roster edits, and checkpoint continuations."""
+from contextlib import closing
 import inspect
 import json
 import os
 from pathlib import Path
 import time
+from urllib.parse import parse_qs, urlsplit
 from tatai.core.dispatch_provenance import set_session_dispatch_source, enrich_dispatch_source
 import uuid
 
@@ -41,20 +43,46 @@ def get_control_tools(handler, path=None, match=None):
 
 
 def invoke_control_tool(handler, path=None, match=None):
-    from tatai.core.orchestration import runtime_bridge
+    from tatai.core.orchestration import desktop_auth, runtime_bridge
     if not handler.valid_local_tool():
         handler.send_json(403, {'ok': False, 'error': 'local_tool_required'})
         return
     try:
-        token = handler.headers.get('X-Tower-Step-Token', '')
-        runtime_bridge.control_tools(token)  # Authenticate before reading any payload.
-        payload = handler.read_plugin_json()
-        result = runtime_bridge.invoke_control(token, payload.get('name'), payload.get('arguments'))
+        token = (handler.headers.get('X-Tower-Step-Token') or '').strip()
+        if token:
+            runtime_bridge.control_tools(token)  # Authenticate before reading any payload.
+            payload = handler.read_plugin_json()
+            if not isinstance(payload, dict):
+                raise ValueError('Expected JSON object')
+            name = payload.get('name')
+            arguments = payload.get('arguments')
+        else:
+            payload = handler.read_plugin_json()
+            if not isinstance(payload, dict):
+                raise ValueError('Expected JSON object')
+            name = payload.get('name')
+            raw_args = payload.get('arguments')
+            call_id = payload.get('call_id')
+            if not call_id and isinstance(raw_args, dict):
+                call_id = raw_args.get('_tower_call_id')
+            if not isinstance(call_id, str) or not call_id.strip():
+                raise PermissionError('Missing step token or call_id')
+            expected_action = (name[6:].strip() if isinstance(name, str) and name.startswith('tower_') else '')
+            if not expected_action:
+                raise PermissionError('Invalid tool name')
+            token = desktop_auth.consume_call_ticket(call_id, expected_action=expected_action)
+            if not token:
+                raise PermissionError('Invalid, expired, or replayed call_id')
+            if isinstance(raw_args, dict) and '_tower_call_id' in raw_args:
+                arguments = {k: v for k, v in raw_args.items() if k != '_tower_call_id'}
+            else:
+                arguments = raw_args
+        result = runtime_bridge.invoke_control(token, name, arguments)
         handler.send_json(200, result)
     except PermissionError:
         handler.send_json(403, {'ok': False, 'error': 'permission_denied'})
     except (ValueError, TypeError):
-        handler.send_json(200, {'ok': False, 'validation_errors': [
+        handler.send_json(400, {'ok': False, 'validation_errors': [
             {'path': 'request', 'message': 'Expected a JSON tool invocation'}]})
     except Exception:
         handler.send_json(503, {'ok': False, 'error': 'control_unavailable'})
@@ -145,6 +173,81 @@ def _capture_accepted_snapshot(server, session_id, *, note=''):
         return snap if isinstance(snap, dict) and snap else None
     except Exception:
         return None
+
+
+def _build_legacy_ledger_spans(session_id):
+    """Build read-only fallback timeline spans from historical team_ledger role replies."""
+    entries = teams.list_ledger_entries(session_id)
+    replies = [e for e in entries if isinstance(e, dict) and e.get('entry_kind') == 'role_reply']
+    if not replies:
+        return []
+
+    raw_items = []
+    for idx, entry in enumerate(replies):
+        meta = entry.get('meta') if isinstance(entry.get('meta'), dict) else {}
+        tm = meta.get('turn_metrics') if isinstance(meta.get('turn_metrics'), dict) else {}
+        usage = tm.get('usage') if isinstance(tm.get('usage'), dict) else {}
+        try:
+            duration_ms = max(0, int(tm.get('duration_ms') or 0))
+        except (TypeError, ValueError):
+            duration_ms = 0
+        try:
+            finished_at = float(entry.get('created_at') or 0.0)
+        except (TypeError, ValueError):
+            finished_at = 0.0
+        started_at = max(0.0, finished_at - (duration_ms / 1000.0)) if (finished_at > 0.0 and duration_ms > 0) else finished_at
+        try:
+            input_tokens = max(0, int(tm.get('input_tokens') or usage.get('input_tokens') or 0))
+        except (TypeError, ValueError):
+            input_tokens = 0
+        try:
+            cached_tokens = max(0, int(
+                tm.get('cached_input_tokens')
+                or usage.get('cached_input_tokens')
+                or usage.get('cache_read_input_tokens')
+                or 0
+            ))
+        except (TypeError, ValueError):
+            cached_tokens = 0
+        try:
+            output_tokens = max(0, int(tm.get('output_tokens') or usage.get('output_tokens') or 0))
+        except (TypeError, ValueError):
+            output_tokens = 0
+        raw_items.append((idx, entry, meta, started_at, finished_at, duration_ms,
+                          input_tokens, cached_tokens, output_tokens))
+
+    timed_starts = [item[3] for item in raw_items if item[3] > 0.0]
+    origin = min(timed_starts) if timed_starts else 0.0
+    spans = []
+    for idx, entry, meta, started_at, finished_at, duration_ms, in_tok, cached_tok, out_tok in raw_items:
+        offset_ms = max(0, int(round((started_at - origin) * 1000.0))) if (started_at > 0.0 and origin > 0.0) else 0
+        ratio = round(min(cached_tok, in_tok) / in_tok, 4) if (in_tok > 0 and cached_tok > 0) else 0.0
+        text = str(entry.get('text') or '').strip()
+        summary = (text[:237] + '...') if len(text) > 240 else text
+        step_status = str(meta.get('step_status') or '').strip().lower()
+        status = 'failed' if (step_status in {'failed', 'blocked'} or meta.get('worker_error')) else 'completed'
+        spans.append({
+            'node_id': f"ledger_{entry.get('seq', idx)}",
+            'seq': entry.get('seq'),
+            'role_id': str(entry.get('role_id') or ''),
+            'role_name': str(meta.get('role_name') or ''),
+            'task_kind': str(meta.get('task_kind') or meta.get('phase_label') or ''),
+            'status': status,
+            'started_at': started_at,
+            'finished_at': finished_at,
+            'offset_ms': offset_ms,
+            'duration_ms': duration_ms,
+            'input_tokens': in_tok,
+            'cached_input_tokens': cached_tok,
+            'output_tokens': out_tok,
+            'cache_hit_ratio': ratio,
+            'model': str(meta.get('model') or ''),
+            'host': str(meta.get('host') or ''),
+            'verdict': str(meta.get('verdict') or ''),
+            'summary': summary,
+            'source': 'legacy_ledger',
+        })
+    return spans
 
 
 class TeamHandlers:
@@ -335,6 +438,94 @@ class TeamHandlers:
             'team': full_team,
             'team_resume_config': resume_cfg,
             'has_team_resume_config': bool(resume_cfg),
+        })
+
+    def handle_get_session_team_trace(self, session_id):
+        from tatai.core.orchestration import context_store, trace
+        from tatai.core.orchestration.store import OrchestrationStore
+
+        principal = getattr(self, '_principal', None)
+        if principal is not None and getattr(principal, 'kind', '') == 'share_guest':
+            self.send_json(403, {'ok': False, 'error': 'forbidden'})
+            return
+
+        with self.server.lock:
+            exists = session_id in self.server.sessions
+        info = teams.get_team_session(session_id)
+        if not exists and info is None and not teams.has_team_history(session_id):
+            self.send_json(404, {'ok': False, 'error': '会话不存在'})
+            return
+
+        qs = parse_qs(urlsplit(getattr(self, 'path', '') or '').query)
+        handoff_id = (qs.get('handoff_id') or [''])[0].strip()
+        raw_max_runs = (qs.get('max_runs') or [''])[0].strip()
+        max_runs = 10
+        if raw_max_runs:
+            try:
+                max_runs = int(raw_max_runs)
+            except ValueError:
+                self.send_json(400, {'ok': False, 'error': 'invalid_max_runs'})
+                return
+            if max_runs < 1:
+                self.send_json(400, {'ok': False, 'error': 'invalid_max_runs'})
+                return
+            max_runs = min(max_runs, 50)
+
+        db_path = Path(paths.DATA_DIR) / 'orchestration.sqlite3'
+        if handoff_id:
+            if not db_path.is_file():
+                self.send_json(404, {'ok': False, 'error': 'handoff_not_found'})
+                return
+            try:
+                with closing(OrchestrationStore(db_path)) as store:
+                    handoff = trace.get_session_handoff(store, session_id, handoff_id)
+            except PermissionError:
+                self.send_json(403, {'ok': False, 'error': 'forbidden'})
+                return
+            except (KeyError, FileNotFoundError):
+                self.send_json(404, {'ok': False, 'error': 'handoff_not_found'})
+                return
+            except ValueError:
+                self.send_json(400, {'ok': False, 'error': 'invalid_handoff_id'})
+                return
+            self.send_json(200, {'ok': True, 'session_id': session_id, 'handoff': handoff})
+            return
+
+        if db_path.is_file():
+            try:
+                with closing(OrchestrationStore(db_path)) as store:
+                    trace_data = trace.build_session_trace(store, session_id, max_runs=max_runs)
+            except ValueError as exc:
+                self.send_json(400, {'ok': False, 'error': str(exc)[:200]})
+                return
+        else:
+            trace_data = {
+                'root_session_id': session_id,
+                'runs': [],
+                'blackboard': {
+                    'version': 0,
+                    'updated_by': '',
+                    'updated_at': 0.0,
+                    'fields': {key: [] for key in context_store.BLACKBOARD_KEYS},
+                },
+                'handoffs': [],
+            }
+
+        if trace_data['runs']:
+            legacy_spans = []
+            source = 'orchestration'
+        else:
+            legacy_spans = _build_legacy_ledger_spans(session_id)
+            source = 'legacy_ledger' if legacy_spans else 'orchestration'
+
+        self.send_json(200, {
+            'ok': True,
+            'session_id': session_id,
+            'source': source,
+            'runs': trace_data['runs'],
+            'legacy_spans': legacy_spans,
+            'blackboard': trace_data['blackboard'],
+            'handoffs': trace_data['handoffs'],
         })
 
     def handle_session_team_action(self, session_id):

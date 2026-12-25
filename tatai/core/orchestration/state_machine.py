@@ -145,10 +145,40 @@ def _unresolved_failures(nodes):
         for later in nodes[i + 1:])]
 
 
+def propagate_upstream_failures(store, run_id) -> list[str]:
+    canceled: list[str] = []
+    with store.transaction():
+        _require_run(store, run_id)
+        changed = True
+        while changed:
+            changed = False
+            nodes = store.list_nodes(run_id)
+            by_id = {n.node_id: n for n in nodes}
+            for node in nodes:
+                if node.status != NodeStatus.PENDING:
+                    continue
+                failed_dep = next(
+                    (dep for dep in node.deps
+                     if dep in by_id and by_id[dep].status in {NodeStatus.FAILED, NodeStatus.CANCELED}),
+                    None,
+                )
+                if failed_dep is None:
+                    continue
+                reason = "upstream_failed:" + failed_dep
+                receipt = StepReceipt(node_id=node.node_id, status=NodeStatus.CANCELED, summary=reason)
+                store.update_node(node.node_id, status=NodeStatus.CANCELED, receipt=receipt, error=reason)
+                store.append_event(run_id, "node_canceled",
+                                   {"reason": reason, "failed_dep": failed_dep}, node.node_id)
+                canceled.append(node.node_id)
+                changed = True
+    return canceled
+
+
 def advance_run(store, run_id, *, review_tier=ReviewPolicyTier.FAST_PATH_EXEMPT):
     tier = ReviewPolicyTier(review_tier)
     with store.transaction():
         run = _require_run(store, run_id)
+        propagate_upstream_failures(store, run_id)
         nodes = store.list_nodes(run_id)
         tiers = [ReviewPolicyTier.FAST_PATH_EXEMPT, ReviewPolicyTier.ASYNC_GATED_MERGE,
                  ReviewPolicyTier.SYNC_BLOCKING]

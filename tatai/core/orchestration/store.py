@@ -16,6 +16,20 @@ from .contracts import (ControlIntent, OrchestrationEvent, RunRecord, TaskNode)
 
 _RUN_JSON = {"spec": "spec_json", "meta": "meta_json"}
 _NODE_JSON = {"deps": "deps_json", "scope": "scope_json", "receipt": "receipt_json"}
+_NODE_EXTRA_COLUMNS = (
+    ("session_mode", "TEXT NOT NULL DEFAULT 'auto'"),
+    ("started_at", "REAL NOT NULL DEFAULT 0.0"),
+    ("finished_at", "REAL NOT NULL DEFAULT 0.0"),
+    ("duration_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("cached_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("model", "TEXT NOT NULL DEFAULT ''"),
+    ("host", "TEXT NOT NULL DEFAULT ''"),
+    ("attempt", "INTEGER NOT NULL DEFAULT 1"),
+    ("rotation_reason", "TEXT NOT NULL DEFAULT ''"),
+    ("handoff_id", "TEXT NOT NULL DEFAULT ''"),
+)
 
 
 def _columns(record, mapping):
@@ -61,6 +75,18 @@ class OrchestrationStore:
                 external_handle TEXT NOT NULL, role_id TEXT NOT NULL, scope_json TEXT NOT NULL,
                 work_dir TEXT NOT NULL, base_tree_sha TEXT NOT NULL, status TEXT NOT NULL,
                 review_tier TEXT NOT NULL, receipt_json TEXT NOT NULL, error TEXT NOT NULL,
+                session_mode TEXT NOT NULL DEFAULT 'auto',
+                started_at REAL NOT NULL DEFAULT 0.0,
+                finished_at REAL NOT NULL DEFAULT 0.0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                model TEXT NOT NULL DEFAULT '',
+                host TEXT NOT NULL DEFAULT '',
+                attempt INTEGER NOT NULL DEFAULT 1,
+                rotation_reason TEXT NOT NULL DEFAULT '',
+                handoff_id TEXT NOT NULL DEFAULT '',
                 created_at REAL NOT NULL, updated_at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS orch_events (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -71,9 +97,32 @@ class OrchestrationStore:
                 root_session_id TEXT NOT NULL, node_id TEXT, role_id TEXT NOT NULL,
                 is_coordinator INTEGER NOT NULL, expires_at REAL NOT NULL,
                 revoked INTEGER NOT NULL, created_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS orch_blackboard (
+                root_session_id TEXT PRIMARY KEY,
+                version INTEGER NOT NULL DEFAULT 1,
+                payload_json TEXT NOT NULL,
+                updated_by TEXT NOT NULL DEFAULT '',
+                updated_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS orch_handoffs (
+                handoff_id TEXT PRIMARY KEY,
+                root_session_id TEXT NOT NULL,
+                run_id TEXT NOT NULL DEFAULT '',
+                from_role TEXT NOT NULL DEFAULT '',
+                to_role TEXT NOT NULL DEFAULT '',
+                artifact_path TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL);
             CREATE INDEX IF NOT EXISTS orch_nodes_run ON orch_nodes(run_id);
             CREATE INDEX IF NOT EXISTS orch_events_run ON orch_events(run_id, seq);
+            CREATE INDEX IF NOT EXISTS idx_orch_handoffs_root ON orch_handoffs(root_session_id, created_at);
         ''')
+        self._migrate_node_columns()
+
+    def _migrate_node_columns(self):
+        existing = {row["name"] for row in self._db.execute("PRAGMA table_info(orch_nodes)").fetchall()}
+        for name, ddl in _NODE_EXTRA_COLUMNS:
+            if name not in existing:
+                self._db.execute("ALTER TABLE orch_nodes ADD COLUMN " + name + " " + ddl)
 
     @contextmanager
     def transaction(self):

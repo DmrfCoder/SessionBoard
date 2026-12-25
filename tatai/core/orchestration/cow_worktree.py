@@ -268,6 +268,42 @@ def _apply_tree(baseline: BaselineSnapshot, tree: str, changed: list[str]) -> No
                 os.unlink(temp)
 
 
+def integrate_single_slice(baseline: BaselineSnapshot, slice_result: SliceResult,
+                           *, apply_to_workspace: bool = True) -> IntegrationOutcome:
+    if baseline is None or not baseline.repo_root:
+        return IntegrationOutcome(True)
+    valid, cwd = is_git_workspace(baseline.repo_root)
+    if not valid:
+        return IntegrationOutcome(True)
+    if not slice_result.result_commit or not _changed(cwd, baseline.baseline_tree, slice_result.result_commit):
+        return IntegrationOutcome(True, merged_files=[], merged_tree=baseline.baseline_tree,
+                                  merged_commit=baseline.baseline_commit)
+    current = capture_anonymous_baseline(cwd)
+    merged = _git(cwd, 'merge-tree', '--write-tree', '--name-only', '-z',
+                  '--merge-base', baseline.baseline_commit, current.baseline_commit,
+                  slice_result.result_commit, check=False)
+    parts = merged.stdout.split(b'\0')
+    if merged.returncode:
+        if merged.returncode != 1:
+            raise RuntimeError(_decode(merged.stderr) or 'merge-tree failed')
+        conflicts = []
+        for part in parts[1:]:
+            if not part:
+                break
+            conflicts.append(_decode(part))
+        if not conflicts:
+            raise RuntimeError('merge-tree returned a conflict without paths')
+        return IntegrationOutcome(False, conflicts=sorted(set(conflicts)),
+                                  conflicting_slice_id=slice_result.slice_id)
+    tree = _decode(parts[0]).strip()
+    merged_commit = _commit(cwd, tree, (current.baseline_commit, slice_result.result_commit))
+    changed = _changed(cwd, current.baseline_tree, tree)
+    if changed and apply_to_workspace:
+        _apply_tree(baseline, tree, changed)
+    return IntegrationOutcome(True, merged_files=changed, merged_tree=tree,
+                              merged_commit=merged_commit)
+
+
 def integrate_slices(baseline: BaselineSnapshot, slice_results: list[SliceResult],
                      *, apply_to_workspace: bool = True) -> IntegrationOutcome:
     cwd = baseline.repo_root

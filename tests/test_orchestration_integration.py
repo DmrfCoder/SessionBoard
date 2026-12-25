@@ -84,7 +84,7 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         self.assertEqual(request('tools', self.token, board_token='invalid')[0], 403)
         status, tools = request('tools', self.token)
         self.assertEqual(status, 200)
-        self.assertEqual(len(tools['tools']), 4)
+        self.assertEqual(len(tools['tools']), 6)
         status, invalid = request('invoke', self.token, {'name': 'tower_dispatch_tasks', 'arguments': {}})
         self.assertEqual(status, 200)
         self.assertFalse(invalid['ok'])
@@ -103,7 +103,8 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         node_id = dispatch['accepted_node_ids'][0]
         env = bridge.begin_step_control_session(self.sid, 'coder', is_coordinator=False, node_id=node_id)
         token = env['TOWER_TEAM_STEP_TOKEN']
-        self.assertEqual([t['name'] for t in bridge.control_tools(token)['tools']], ['tower_submit_result'])
+        self.assertEqual([t['name'] for t in bridge.control_tools(token)['tools']],
+                         ['tower_submit_result', 'tower_read_context'])
         self.assertFalse(self.invoke('tower_publish_spec', {}, token)['ok'])
         result = self.invoke('tower_submit_result', {'status': 'ok', 'summary': '完成',
             'verification': {'command': 'test', 'exit_code': 0, 'passed_count': 2}}, token)
@@ -691,6 +692,239 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         source = Path(team_orchestrator.__file__).read_text()
         self.assertIn('h.future.done() and not h.future.cancelled()', source)
         self.assertIn('h.future.exception() is None', source)
+
+    def test_p0_1_task_boundary_isolation_continue_and_explicit_fresh(self):
+        coder = next(r for r in self.cfg['roles'] if r['id'] == 'coder')
+        worker_seq = [0]
+
+        def worker(role, full_prompt, instruction):
+            worker_seq[0] += 1
+            return 'done ' + instruction, 'coder-ws-' + str(worker_seq[0])
+
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
+            # Turn 1 initial step: creates worker-1 at cursor_seq >= 1
+            r1 = team_orchestrator._execute_role_attempt(
+                self.board, self.sid, self.cfg, coder, 'task-1',
+                worker_executor=worker, turn_start_seq=1, stop_event=threading.Event(),
+            )
+            w1 = r1['worker_sid']
+            self.board.sessions[w1] = dict(session_id=w1, provider=coder['host'], status='completed',
+                                           cwd=str(self.workspace), updated_at=time.time())
+            teams.bind_worker_session(self.sid, coder['id'], w1, coder['host'], cursor_seq=5)
+
+            # Same turn (turn_start_seq=5 <= cursor_seq=5): warm reuse
+            r_same = team_orchestrator._execute_role_attempt(
+                self.board, self.sid, self.cfg, coder, 'task-1-rework',
+                worker_executor=worker, turn_start_seq=5, stop_event=threading.Event(),
+            )
+            self.assertFalse(r_same['reply_meta'].get('session_rotated'))
+
+            # Cross turn (turn_start_seq=10 > cursor_seq=5): auto task isolation rotates worker
+            teams.bind_worker_session(self.sid, coder['id'], w1, coder['host'], cursor_seq=5)
+            r_cross = team_orchestrator._execute_role_attempt(
+                self.board, self.sid, self.cfg, coder, 'task-2',
+                worker_executor=worker, turn_start_seq=10, stop_event=threading.Event(),
+            )
+            self.assertTrue(r_cross['reply_meta'].get('session_rotated'))
+            self.assertEqual(r_cross['reply_meta'].get('rotation_reason'), 'new_turn_task_isolation')
+
+            # Cross turn with explicit session_mode='continue': reuses existing worker
+            teams.bind_worker_session(self.sid, coder['id'], w1, coder['host'], cursor_seq=5)
+            r_cont = team_orchestrator._execute_role_attempt(
+                self.board, self.sid, self.cfg, coder, 'task-2-continue',
+                worker_executor=worker, turn_start_seq=10, session_mode='continue',
+                stop_event=threading.Event(),
+            )
+            self.assertFalse(r_cont['reply_meta'].get('session_rotated'))
+
+            # Healthy worker with explicit session_mode='fresh': rotates unconditionally
+            teams.bind_worker_session(self.sid, coder['id'], w1, coder['host'], cursor_seq=10)
+            r_fresh = team_orchestrator._execute_role_attempt(
+                self.board, self.sid, self.cfg, coder, 'task-2-fresh',
+                worker_executor=worker, turn_start_seq=10, session_mode='fresh',
+                stop_event=threading.Event(),
+            )
+            self.assertTrue(r_fresh['reply_meta'].get('session_rotated'))
+            self.assertEqual(r_fresh['reply_meta'].get('rotation_reason'), 'delegate_fresh')
+
+    def test_p0_1_escalation_lossless_handoff_and_cross_session_denied(self):
+        cfg = teams.tiered_dev_preset()
+        cfg['final_gate']['enabled'] = False
+        cfg['auto_chain'] = False
+        teams.enable_team_session(self.sid, cfg)
+        long_draft = 'FULL_UNTRUNCATED_SPEC_' + ('X' * 2500) + '_TAIL_MARKER'
+        captured_prompts = []
+
+        def worker(role, full_prompt, instruction):
+            if role['id'] == '2-2':
+                return (
+                    f'<tower-spec>{long_draft}</tower-spec>'
+                    '<tower-delegate to="3-1" escalate="true">需要架构师接管</tower-delegate>',
+                    'ws-2-2',
+                )
+            captured_prompts.append(instruction)
+            return '架构师已接管完成', self.sid
+
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
+            team_orchestrator.start_team_turn(self.board, self.sid, prompt='升级验证', worker_executor=worker)
+            deadline = time.monotonic() + 5
+            while team_orchestrator.is_team_run_active(self.sid) and time.monotonic() < deadline:
+                time.sleep(0.02)
+        self.assertTrue(captured_prompts)
+        self.assertIn('tower_read_context', captured_prompts[0])
+        handoffs = [e for e in teams.list_ledger_entries(self.sid)
+                    if e['entry_kind'] == 'handoff' and (e.get('meta') or {}).get('handoff_id')]
+        self.assertTrue(handoffs)
+        handoff_id = handoffs[-1]['meta']['handoff_id']
+
+        # Read back full untruncated pack via MCP tower_read_context
+        read_res = self.invoke('tower_read_context', {'kind': 'handoff', 'handoff_id': handoff_id})
+        self.assertTrue(read_res['ok'], read_res)
+        self.assertIn('TAIL_MARKER', read_res['handoff']['raw_reply'])
+        self.assertEqual(read_res['handoff']['spec_text'], long_draft)
+
+        # Cross-session access must be rejected with PermissionError
+        other_sid = 'aabb0000-0000-4000-8000-000000000099'
+        other_env = bridge.begin_step_control_session(other_sid, 'lead', is_coordinator=True)
+        with self.assertRaises(PermissionError):
+            bridge.invoke_control(other_env['TOWER_TEAM_STEP_TOKEN'], 'tower_read_context',
+                                  {'kind': 'handoff', 'handoff_id': handoff_id})
+
+    def test_p0_1_blackboard_update_and_lifecycle_zero_duplicate_injection(self):
+        # Worker cannot update blackboard
+        w_env = bridge.begin_step_control_session(self.sid, 'coder', is_coordinator=False)
+        denied = bridge.invoke_control(w_env['TOWER_TEAM_STEP_TOKEN'], 'tower_update_blackboard',
+                                       {'goals': ['unauthorized']})
+        self.assertFalse(denied['ok'])
+        self.assertEqual(denied['error'], 'permission_denied')
+
+        # Coordinator updates blackboard v1
+        up1 = self.invoke('tower_update_blackboard', {'goals': ['实现 P0-1 白板'], 'constraints': ['零回归']})
+        self.assertTrue(up1['ok'], up1)
+        self.assertEqual(up1['version'], 1)
+
+        coder = next(r for r in self.cfg['roles'] if r['id'] == 'coder')
+        state = dict(enabled=True, is_cold_session=True, compaction_count=0,
+                     last_injected_compaction_count=0, last_injected_blackboard_version=0)
+        p1, _ = teams.build_worker_prompt_with_delta(self.sid, self.cfg, coder, 'step1', lifecycle_state=state)
+        self.assertIn('实现 P0-1 白板', p1)
+        self.assertTrue(state['blackboard_injected'])
+        self.assertEqual(state['last_injected_blackboard_version'], 1)
+
+        # Hot step with unchanged blackboard version -> zero duplicate injection
+        state['is_cold_session'] = False
+        p2, _ = teams.build_worker_prompt_with_delta(self.sid, self.cfg, coder, 'step2', lifecycle_state=state)
+        self.assertNotIn('实现 P0-1 白板', p2)
+        self.assertFalse(state['blackboard_injected'])
+
+        # Blackboard updated to v2 -> injected on next hot step
+        up2 = self.invoke('tower_update_blackboard', {'decisions': ['采用覆盖白板']})
+        self.assertEqual(up2['version'], 2)
+        p3, _ = teams.build_worker_prompt_with_delta(self.sid, self.cfg, coder, 'step3', lifecycle_state=state)
+        self.assertIn('采用覆盖白板', p3)
+        self.assertTrue(state['blackboard_injected'])
+        self.assertEqual(state['last_injected_blackboard_version'], 2)
+
+    def test_p0_2_streaming_dag_dependency_and_node_telemetry(self):
+        cfg = dict(self.cfg, auto_chain=False, orchestration_control_enabled=True)
+        teams.enable_team_session(self.sid, cfg)
+        events = []
+        ev_lock = threading.Lock()
+        lead_calls = [0]
+
+        def worker(role, full_prompt, instruction):
+            if role['id'] == 'lead':
+                lead_calls[0] += 1
+                if lead_calls[0] == 1:
+                    return (
+                        '<tower-delegate to="coder" slice="fast_a">fast_a</tower-delegate>'
+                        '<tower-delegate to="coder" slice="slow_b">slow_b</tower-delegate>'
+                        '<tower-delegate to="coder" slice="after_fast" depends_on="fast_a">after_fast</tower-delegate>',
+                        self.sid,
+                    )
+                return 'DAG 全部完成', self.sid
+            if 'slow_b' in instruction:
+                time.sleep(0.25)
+                with ev_lock:
+                    events.append('slow_b_done')
+                return 'slow_b ok', 'ws-slow'
+            if 'fast_a' in instruction:
+                time.sleep(0.02)
+                with ev_lock:
+                    events.append('fast_a_done')
+                return 'fast_a ok', 'ws-fast'
+            with ev_lock:
+                events.append('after_fast_done')
+            return 'after_fast ok', 'ws-after'
+
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
+            team_orchestrator.start_team_turn(self.board, self.sid, prompt='DAG流式执行', worker_executor=worker)
+            deadline = time.monotonic() + 5
+            while team_orchestrator.is_team_run_active(self.sid) and time.monotonic() < deadline:
+                time.sleep(0.02)
+        self.assertFalse(team_orchestrator.is_team_run_active(self.sid))
+        # Streaming proof: after_fast finishes BEFORE slow_b finishes
+        self.assertEqual(events, ['fast_a_done', 'after_fast_done', 'slow_b_done'])
+
+        # Verify orch_nodes telemetry persistence
+        with closing(self.store()) as store:
+            runs = store._db.execute('SELECT run_id FROM orch_runs WHERE root_session_id=?', (self.sid,)).fetchall()
+            all_nodes = [n for r in runs for n in store.list_nodes(r['run_id'])]
+            completed_nodes = [n for n in all_nodes if n.status == NodeStatus.COMPLETED and n.started_at > 0]
+            self.assertGreaterEqual(len(completed_nodes), 3)
+            self.assertTrue(all(n.finished_at >= n.started_at and n.duration_ms >= 0 for n in completed_nodes))
+            self.assertTrue(any(n.host for n in completed_nodes))
+
+    def test_p0_2_dag_code_to_review_preserves_clean_verdict_and_nonblocking_fast_path(self):
+        cfg = dict(self.cfg, auto_chain=False)
+        teams.enable_team_session(self.sid, cfg)
+        events = []
+        ev_lock = threading.Lock()
+        lead_calls = [0]
+
+        def worker(role, full_prompt, instruction):
+            if role['id'] == 'lead':
+                lead_calls[0] += 1
+                if lead_calls[0] == 1:
+                    return (
+                        '<tower-delegate to="coder" slice="code_fast">code_fast</tower-delegate>'
+                        '<tower-delegate to="coder" slice="slow_other">slow_other</tower-delegate>'
+                        '<tower-delegate to="reviewer" slice="rev_fast" depends_on="code_fast">rev_fast</tower-delegate>',
+                        self.sid,
+                    )
+                return '审查与开发均已完成', self.sid
+            if 'slow_other' in instruction:
+                time.sleep(0.25)
+                with ev_lock:
+                    events.append('slow_other_done')
+                return 'slow_other ok', 'ws-slow-other'
+            if 'code_fast' in instruction:
+                time.sleep(0.02)
+                with ev_lock:
+                    events.append('code_fast_done')
+                return 'code_fast ok', 'ws-code-fast'
+            with ev_lock:
+                events.append('rev_fast_done')
+            return '审查通过。\n<tower-verdict>PASS</tower-verdict>', 'ws-rev-fast'
+
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
+            team_orchestrator.start_team_turn(self.board, self.sid, prompt='代码到审查DAG', worker_executor=worker)
+            deadline = time.monotonic() + 5
+            while team_orchestrator.is_team_run_active(self.sid) and time.monotonic() < deadline:
+                time.sleep(0.02)
+        self.assertFalse(team_orchestrator.is_team_run_active(self.sid))
+        self.assertEqual(events, ['code_fast_done', 'rev_fast_done', 'slow_other_done'])
+        with closing(self.store()) as store:
+            runs = store._db.execute('SELECT run_id FROM orch_runs WHERE root_session_id=?', (self.sid,)).fetchall()
+            review_nodes = [
+                n for r in runs for n in store.list_nodes(r['run_id'])
+                if n.role_id == 'reviewer' and n.status == NodeStatus.COMPLETED
+            ]
+            self.assertTrue(review_nodes)
+            self.assertIsNotNone(review_nodes[-1].receipt)
+            self.assertEqual(review_nodes[-1].receipt.verdict, 'CLEAN')
+            self.assertGreater(review_nodes[-1].started_at, 0)
+            self.assertGreaterEqual(review_nodes[-1].finished_at, review_nodes[-1].started_at)
 
 
 if __name__ == '__main__':

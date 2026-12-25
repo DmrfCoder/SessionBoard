@@ -155,6 +155,61 @@ def _validate_sidecars(root, *, required=False):
     return True
 
 
+def _validate_mcp_command(root, command, args):
+    if (not isinstance(command, str) or not command.strip()
+            or not isinstance(args, list) or not args
+            or not all(isinstance(arg, str) for arg in args)
+            or any(arg in {'-c', '-m'} for arg in args)):
+        return False
+    shim_path = Path(root) / 'scripts' / 'tower_mcp_shim.py'
+    if shim_path.is_symlink() or not shim_path.is_file():
+        return False
+    cmd = command.strip()
+    base = os.path.basename(cmd)
+    if base in {'python3', 'python'}:
+        return any(arg == 'scripts/tower_mcp_shim.py' or arg.endswith('/tower_mcp_shim.py') for arg in args)
+    if cmd == '/bin/sh':
+        if len(args) < 2:
+            return False
+        wrapper_path = Path(root) / 'scripts' / 'run-python.sh'
+        if wrapper_path.is_symlink() or not wrapper_path.is_file():
+            return False
+        wrapper_arg = Path(args[0])
+        resolved_wrapper = (wrapper_arg if wrapper_arg.is_absolute() else (Path(root) / wrapper_arg)).resolve()
+        if resolved_wrapper != wrapper_path.resolve():
+            return False
+        rest = args[1:]
+        index = 0
+        while index < len(rest) and rest[index] in {'--wait', '-B', '-I'}:
+            index += 1
+        return index == len(rest) - 1 and (
+            rest[index] == 'scripts/tower_mcp_shim.py' or rest[index].endswith('/tower_mcp_shim.py')
+        )
+    return False
+
+
+def _validate_mcp_config(root, *, required=False):
+    """Validate optional (1.0/1.1) or required (1.2+) mcp_config.json layout and command."""
+    mcp_path = Path(root) / 'mcp_config.json'
+    if not mcp_path.exists():
+        if required:
+            raise AntigravityIntegrationError('Antigravity plugin is missing mcp_config.json')
+        return True
+    if mcp_path.is_symlink() or not mcp_path.is_file():
+        raise AntigravityIntegrationError('Antigravity plugin mcp_config.json must be a regular file')
+    try:
+        cfg = json.loads(mcp_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise AntigravityIntegrationError('Invalid Antigravity mcp_config.json: ' + str(exc)) from exc
+    servers = cfg.get('mcpServers') if isinstance(cfg, dict) else None
+    if not isinstance(servers, dict) or set(servers.keys()) != {'tower_orchestration'}:
+        raise AntigravityIntegrationError('Antigravity plugin mcp_config.json contains unexpected MCP servers')
+    entry = servers.get('tower_orchestration')
+    if not isinstance(entry, dict) or not _validate_mcp_command(root, entry.get('command'), entry.get('args')):
+        raise AntigravityIntegrationError('Antigravity plugin MCP server contains an unreviewed command')
+    return True
+
+
 def _is_our_installed_dir(path):
     """True only when an installed plugin directory contains our reviewed Hook (and optional Sidecar) handlers."""
     try:
@@ -180,6 +235,7 @@ def _is_our_installed_dir(path):
                     return False
     try:
         _validate_sidecars(root, required=False)
+        _validate_mcp_config(root, required=False)
     except AntigravityIntegrationError:
         return False
     return True
@@ -247,6 +303,7 @@ def package(source):
                         or 'antigravity_hook_client.py' not in handler.get('command', '')):
                     raise AntigravityIntegrationError('Antigravity plugin contains an unreviewed Hook handler')
     _validate_sidecars(source, required=True)
+    _validate_mcp_config(source, required=True)
     return {'source': str(source), 'files': files, 'version': version, 'content_hash': install.manifest_hash(files)}
 
 

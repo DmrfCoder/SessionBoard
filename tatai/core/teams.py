@@ -6816,6 +6816,26 @@ def normalize_action_mode(value):
     return mode if mode in VALID_ACTION_MODES else ''
 
 
+def normalize_session_mode(value):
+    raw = str(value or '').strip().lower()
+    return raw if raw in {'auto', 'fresh', 'continue'} else None
+
+
+def normalize_delegate_depends_on(value):
+    if isinstance(value, (list, tuple)):
+        parts = [str(item or '').strip() for item in value]
+    elif isinstance(value, str):
+        parts = [p.strip() for p in re.split(r'[\s,，;；]+', value) if p.strip()]
+    else:
+        return []
+    out, seen = [], set()
+    for part in parts:
+        if part and part not in seen:
+            seen.add(part)
+            out.append(part)
+    return out
+
+
 def parse_delegations(text, roles, *, include_fresh=False, include_verify=False, include_parallel=False):
     """Extract target, brief, CLI authorization, and optional execution metadata."""
     return parse_delegations_with_diagnostics(
@@ -6887,10 +6907,13 @@ def parse_delegations_with_diagnostics(
             continue
         fallback_cli = attrs.get('fallback') == 'cli'
         effort = normalize_delegate_effort(attrs.get('effort'))
-        force_fresh = attrs.get('fresh', '').strip().lower() in {'1', 'true', 'yes'}
+        raw_fresh = attrs.get('fresh', '').strip().lower() in {'1', 'true', 'yes'}
+        session_mode = normalize_session_mode(attrs.get('session_mode'))
+        force_fresh = bool(raw_fresh or session_mode == 'fresh')
         verify_mode = normalize_verify_mode(attrs.get('verify'))
         slice_label = normalize_delegate_slice(attrs.get('slice'))
         scope_paths = normalize_delegate_scope(attrs.get('scope'))
+        depends_on = normalize_delegate_depends_on(attrs.get('depends_on'))
         raw_parallel = attrs.get('parallel')
         parallel_disabled = isinstance(raw_parallel, str) and raw_parallel.strip().lower() in {'false', '0', 'no'}
         parallel_meta = {}
@@ -6898,6 +6921,10 @@ def parse_delegations_with_diagnostics(
             parallel_meta['slice'] = slice_label
         if scope_paths:
             parallel_meta['scope'] = scope_paths
+        if depends_on:
+            parallel_meta['depends_on'] = depends_on
+        if session_mode:
+            parallel_meta['session_mode'] = session_mode
         if parallel_disabled:
             parallel_meta['parallel'] = False
         row = [target, brief, fallback_cli, effort]
@@ -6912,6 +6939,8 @@ def parse_delegations_with_diagnostics(
                 'level': normalize_role_level(attrs.get('level')),
                 'action_mode': normalize_action_mode(attrs.get('mode')) or normalize_action_mode(attrs.get('action')),
                 **({'escalate': True} if attrs.get('escalate', '').strip().lower() in {'1', 'true', 'yes'} else {}),
+                **({'session_mode': session_mode} if session_mode else {}),
+                **({'depends_on': depends_on} if depends_on else {}),
             }
             raw_confirm = attrs.get('confirm_design', '').strip().lower()
             if raw_confirm in {'1', 'true', 'yes'}:
@@ -7634,6 +7663,15 @@ def build_worker_prompt_with_delta(
 
     if lifecycle_state and (lifecycle_state.get('mcp_control_active') or lifecycle_state.get('enabled')):
         from tatai.core.orchestration.policy import build_lifecycle_context
+        bb_text = lifecycle_state.get('blackboard_text')
+        bb_version = lifecycle_state.get('blackboard_version')
+        if bb_text is None or bb_version is None:
+            from tatai.core.orchestration import runtime_bridge as _orch_bridge
+            bb_ctx = _orch_bridge.get_blackboard_context(root_session_id, data_dir=data_dir)
+            if bb_text is None:
+                bb_text = bb_ctx.get('text') or ''
+            if bb_version is None:
+                bb_version = int(bb_ctx.get('version') or 0)
         context = build_lifecycle_context(
             is_cold_session=bool(lifecycle_state.get('is_cold_session')),
             session_rotated=bool(lifecycle_state.get('session_rotated')),
@@ -7646,6 +7684,9 @@ def build_worker_prompt_with_delta(
             spec_delta=turn_spec if lifecycle_state.get('spec_changed') or lifecycle_state.get('is_cold_session')
                 or lifecycle_state.get('session_rotated') or int(lifecycle_state.get('compaction_count') or 0) >
                 int(lifecycle_state.get('last_injected_compaction_count') or 0) else '',
+            blackboard_text=str(bb_text or ''),
+            blackboard_version=int(bb_version or 0),
+            last_injected_blackboard_version=int(lifecycle_state.get('last_injected_blackboard_version') or 0),
         )
         lifecycle_state.update(context)
         compact_archive_mode = resolve_role_archive_mode(team_config, role_spec,

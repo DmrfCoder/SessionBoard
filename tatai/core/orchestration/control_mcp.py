@@ -27,6 +27,7 @@ TASK_SCHEMA = _object({
     'brief': _string(), 'id': _string(), 'depends_on': _array(),
     'scope_paths': _array(), 'verify_mode': _string(), 'risk_level': _string(),
     'idempotency_key': _string(), 'target_role': _string(),
+    'session_mode': _string('auto|fresh|continue'),
 }, 'task_kind side_effect_class brief')
 
 
@@ -54,14 +55,32 @@ ORCHESTRATION_TOOLS = [
         'essence': _string(), 'invariants': _array(), 'root_cause_or_exception': _string(),
         'file_boundaries': _array(), 'verify_commands': _array(),
     }, 'essence invariants root_cause_or_exception file_boundaries verify_commands')),
+    _tool('tower_read_context', 'Read session-scoped blackboard, handoff pack, or node receipt on demand.',
+          _object({
+              'kind': _string('handoff|blackboard|node_receipt|handoff_list'),
+              'handoff_id': _string(), 'node_id': _string(), 'run_id': _string(),
+              'limit': {'type': 'integer', 'minimum': 1},
+          }, 'kind')),
+    _tool('tower_update_blackboard', 'Update selected keys of the session-scoped structured blackboard.',
+          _object({
+              'goals': _array(), 'constraints': _array(), 'contracts': _array(),
+              'excluded_paths': _array(), 'open_risks': _array(), 'decisions': _array(),
+          }, '')),
 ]
+
+_WORKER_ONLY_TOOLS = frozenset({'tower_submit_result'})
+_SHARED_TOOLS = frozenset({'tower_read_context'})
 
 
 def tools_for_context(*, is_team_session, is_coordinator):
     if not is_team_session:
         return []
-    return copy.deepcopy([tool for tool in ORCHESTRATION_TOOLS
-                          if (tool['name'] != 'tower_submit_result') == bool(is_coordinator)])
+    if is_coordinator:
+        selected = [tool for tool in ORCHESTRATION_TOOLS if tool['name'] not in _WORKER_ONLY_TOOLS]
+    else:
+        selected = [tool for tool in ORCHESTRATION_TOOLS
+                    if tool['name'] in _WORKER_ONLY_TOOLS or tool['name'] in _SHARED_TOOLS]
+    return copy.deepcopy(selected)
 
 
 def _validate(schema, value, path, errors):
@@ -135,6 +154,15 @@ def validate_tool_call(name, arguments, *, is_team_session, is_coordinator):
     _validate(allowed[name]['inputSchema'], arguments, 'arguments', errors)
     if not errors and name == 'tower_dispatch_tasks':
         errors.extend(_dispatch_errors(arguments['tasks']))
+    elif not errors and name == 'tower_read_context':
+        kind = arguments['kind']
+        if kind == 'handoff' and not arguments.get('handoff_id'):
+            errors.append({'path': 'arguments.handoff_id', 'message': 'Handoff lookup requires handoff_id'})
+        elif kind == 'node_receipt' and not (arguments.get('node_id') or arguments.get('run_id')):
+            errors.append({'path': 'arguments.node_id', 'message': 'Node receipt lookup requires node_id or run_id'})
+    elif not errors and name == 'tower_update_blackboard':
+        if not arguments:
+            errors.append({'path': 'arguments', 'message': 'At least one blackboard key is required'})
     if errors:
         return False, {'ok': False, 'error': 'validation_failed', 'validation_errors': errors}
     return True, {'ok': True}

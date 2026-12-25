@@ -117,7 +117,7 @@ class AntigravityIntegrationTests(unittest.TestCase):
 
     def test_package_validates_real_plugin_and_rejects_unreviewed_handler(self):
         info = agy_int.package(PLUGIN_SOURCE)
-        self.assertEqual(info['version'], '1.1.0')
+        self.assertEqual(info['version'], '1.2.0')
         bad = self.root / 'bad-plugin'
         shutil.copytree(PLUGIN_SOURCE, bad)
         (bad / 'hooks.json').write_text(json.dumps({
@@ -138,20 +138,22 @@ class AntigravityIntegrationTests(unittest.TestCase):
             v2 = self.root / 'v2'
             shutil.copytree(PLUGIN_SOURCE, v2)
             manifest = json.loads((v2 / 'plugin.json').read_text(encoding='utf-8'))
-            manifest['version'] = '1.2.0'
+            manifest['version'] = '1.3.0'
             (v2 / 'plugin.json').write_text(json.dumps(manifest), encoding='utf-8')
             failing = FakeAgyCli(fail_install=True)
 
             def fail_only_v2(cli, *args, **kwargs):
-                if len(args) > 2 and args[1] == 'install' and '1.2.0' in (Path(args[2]) / 'plugin.json').read_text():
+                if len(args) > 2 and args[1] == 'install' and '1.3.0' in (Path(args[2]) / 'plugin.json').read_text():
                     return failing(cli, *args, **kwargs)
                 return fake(cli, *args, **kwargs)
 
             with patch.object(agy_int, 'run', side_effect=fail_only_v2):
                 with self.assertRaises(agy_int.AntigravityIntegrationError):
                     agy_int.apply(self.data, source=v2, cli='/fake/agy', home=self.home)
-            installed = json.loads((self.home / '.gemini/config/plugins' / agy_int.PLUGIN / 'plugin.json').read_text())
-            self.assertEqual(installed['version'], '1.1.0')
+            installed_dir = self.home / '.gemini/config/plugins' / agy_int.PLUGIN
+            installed = json.loads((installed_dir / 'plugin.json').read_text())
+            self.assertEqual(installed['version'], '1.2.0')
+            self.assertTrue((installed_dir / 'mcp_config.json').is_file())
 
             # Uninstall preserves selection unless forget=True
             res = agy_int.uninstall(self.data, cli='/fake/agy', home=self.home)

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "tower_orchestration": {
+      "command": "/bin/sh",
+      "args": ["scripts/run-python.sh", "-B", "scripts/tower_mcp_shim.py"]
+    }
+  }
+}

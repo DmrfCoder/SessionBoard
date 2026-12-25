@@ -1,0 +1,442 @@
+"""Fine-grained event-driven DAG executor with CoW parallel-write isolation."""
+from __future__ import annotations
+
+import concurrent.futures
+from dataclasses import dataclass, field
+import inspect
+from pathlib import Path
+import tempfile
+import time
+from typing import Any, Callable, Optional
+
+from . import cow_worktree, state_machine
+from .contracts import (
+    DeliveryState,
+    NodeStatus,
+    RunStatus,
+    SideEffectClass,
+    StepReceipt,
+    TaskNode,
+)
+
+_TERMINAL = {NodeStatus.COMPLETED, NodeStatus.FAILED, NodeStatus.CANCELED}
+_TELEMETRY_KEYS = (
+    "started_at",
+    "finished_at",
+    "duration_ms",
+    "input_tokens",
+    "cached_input_tokens",
+    "output_tokens",
+    "model",
+    "host",
+    "attempt",
+    "rotation_reason",
+    "handoff_id",
+)
+_STATUS_MAP = {
+    "ok": NodeStatus.COMPLETED,
+    "completed": NodeStatus.COMPLETED,
+    "failed": NodeStatus.FAILED,
+    "blocked": NodeStatus.FAILED,
+    "canceled": NodeStatus.CANCELED,
+    "cancelled": NodeStatus.CANCELED,
+    "paused_needs_human": NodeStatus.PAUSED_NEEDS_HUMAN,
+}
+_VERDICT_MAP = {"PASS": "CLEAN", "REVISE": "ALERT"}
+
+
+@dataclass
+class DagExecutionResult:
+    run_status: RunStatus
+    delivery_state: DeliveryState
+    node_results: dict[str, Any] = field(default_factory=dict)
+    completed_node_ids: list[str] = field(default_factory=list)
+    failed_node_ids: list[str] = field(default_factory=list)
+    canceled_node_ids: list[str] = field(default_factory=list)
+    merged_files: list[str] = field(default_factory=list)
+    conflicts: list[str] = field(default_factory=list)
+    conflicting_slice_id: str = ""
+    slice_changed_files: dict[str, list[str]] = field(default_factory=dict)
+    timeline: list[dict[str, Any]] = field(default_factory=list)
+    integration: Optional[cow_worktree.IntegrationOutcome] = None
+
+    @property
+    def results(self) -> dict[str, Any]:
+        return self.node_results
+
+
+@dataclass
+class _CowContext:
+    baseline: Optional[cow_worktree.BaselineSnapshot] = None
+    slices_root: str = ""
+    owned_root: bool = False
+    write_order: list[str] = field(default_factory=list)
+    write_slices: dict[str, cow_worktree.IsolatedSlice] = field(default_factory=dict)
+    slice_results: dict[str, cow_worktree.SliceResult] = field(default_factory=dict)
+    slice_changed_files: dict[str, list[str]] = field(default_factory=dict)
+    merged: bool = False
+    integration: Optional[cow_worktree.IntegrationOutcome] = None
+
+
+def _invoke_executor(fn: Callable[..., Any], node: TaskNode, work_dir: str) -> Any:
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return fn(node, cwd=work_dir)
+    names = {p.name for p in params}
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+    positional = [
+        p for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if "cwd" in names:
+        return fn(node, cwd=work_dir)
+    if "work_dir" in names:
+        return fn(node, work_dir=work_dir)
+    if has_var_kw:
+        return fn(node, cwd=work_dir)
+    if len(positional) >= 2:
+        return fn(node, work_dir)
+    return fn(node)
+
+
+def _setup_cow_context(
+    store,
+    run_id: str,
+    workspace_cwd: str,
+    enable_cow_parallel_write: bool,
+    slices_root: Optional[str],
+) -> _CowContext:
+    ctx = _CowContext()
+    if not enable_cow_parallel_write or not workspace_cwd:
+        return ctx
+    nodes = store.list_nodes(run_id)
+    write_nodes = [
+        n for n in nodes
+        if n.side_effect_class == SideEffectClass.LOCAL_ISOLATED_WRITE and n.status not in _TERMINAL
+    ]
+    if len(write_nodes) < 2:
+        return ctx
+    plan = cow_worktree.plan_write_execution(workspace_cwd, len(write_nodes))
+    if plan.get("mode") != "cow_isolated_slices":
+        return ctx
+    ctx.owned_root = slices_root is None
+    ctx.slices_root = slices_root or tempfile.mkdtemp(prefix="tower-dag-cow-")
+    try:
+        ctx.baseline = cow_worktree.capture_anonymous_baseline(workspace_cwd)
+        for idx, node in enumerate(write_nodes):
+            isolated = cow_worktree.spawn_isolated_slice(
+                ctx.baseline,
+                slices_root=ctx.slices_root,
+                slice_id="slice-" + str(idx),
+                shared_readonly_dirs=("node_modules", ".venv"),
+            )
+            ctx.write_order.append(node.node_id)
+            ctx.write_slices[node.node_id] = isolated
+            store.update_node(
+                node.node_id,
+                work_dir=isolated.slice_dir,
+                base_tree_sha=ctx.baseline.baseline_tree,
+            )
+    except BaseException:
+        _cleanup_cow_context(ctx)
+        raise
+    return ctx
+
+
+def _cleanup_cow_context(ctx: _CowContext) -> None:
+    if ctx.baseline is not None and ctx.write_slices:
+        cow_worktree.cleanup_slices(ctx.baseline, list(ctx.write_slices.values()))
+    if ctx.owned_root and ctx.slices_root:
+        try:
+            Path(ctx.slices_root).rmdir()
+        except OSError:
+            pass
+
+
+def _write_ancestors(node_id: str, by_id: dict[str, TaskNode], write_ids: set[str]) -> set[str]:
+    visited: set[str] = set()
+    found: set[str] = set()
+    stack = list(by_id[node_id].deps) if node_id in by_id else []
+    while stack:
+        dep = stack.pop()
+        if dep in visited:
+            continue
+        visited.add(dep)
+        if dep in write_ids:
+            found.add(dep)
+        elif dep in by_id:
+            stack.extend(by_id[dep].deps)
+    return found
+
+
+def _resolve_node_cwd(
+    node: TaskNode,
+    by_id: dict[str, TaskNode],
+    ctx: _CowContext,
+    workspace_cwd: str,
+) -> tuple[bool, str]:
+    """Return (can_launch_now, cwd) for a ready node."""
+    if ctx.baseline is None:
+        return True, node.work_dir or workspace_cwd
+    if node.node_id in ctx.write_slices:
+        return True, ctx.write_slices[node.node_id].slice_dir
+    ancestors = _write_ancestors(node.node_id, by_id, set(ctx.write_slices))
+    if not ancestors:
+        return True, node.work_dir or workspace_cwd
+    if ctx.merged:
+        if ctx.integration is not None and not ctx.integration.ok:
+            return False, workspace_cwd
+        return True, workspace_cwd
+    if len(ancestors) == 1 and node.side_effect_class == SideEffectClass.READ_ONLY_IDEMPOTENT:
+        only_writer = next(iter(ancestors))
+        return True, ctx.write_slices[only_writer].slice_dir
+    return False, workspace_cwd
+
+
+def _parse_output(node_id: str, out: Any) -> tuple[NodeStatus, Optional[StepReceipt], str, dict[str, Any]]:
+    if isinstance(out, StepReceipt):
+        status = out.status
+        error = str(out.meta.get("error") or (out.summary if status == NodeStatus.FAILED else ""))
+        return status, out, error, {}
+    if isinstance(out, dict):
+        raw_status = out.get("status", "completed")
+        if isinstance(raw_status, NodeStatus):
+            status = raw_status
+        else:
+            status = _STATUS_MAP.get(str(raw_status or "completed").lower(), NodeStatus.COMPLETED)
+        summary = str(out.get("summary") or "")
+        raw_verdict = str(out.get("verdict") or "")
+        verdict = _VERDICT_MAP.get(raw_verdict, raw_verdict)
+        error = str(out.get("error") or (summary if status == NodeStatus.FAILED else ""))
+        explicit = out.get("receipt")
+        if isinstance(explicit, dict):
+            explicit = StepReceipt.from_dict(explicit)
+        elif not isinstance(explicit, StepReceipt):
+            outputs = out.get("outputs") if isinstance(out.get("outputs"), dict) else {}
+            findings = out.get("findings") if isinstance(out.get("findings"), list) else []
+            explicit = StepReceipt(
+                node_id=node_id,
+                status=status,
+                summary=summary,
+                verdict=verdict,
+                outputs=dict(outputs),
+                findings=list(findings),
+            )
+        telem = dict(out.get("telemetry") or {})
+        for key in _TELEMETRY_KEYS:
+            if key not in telem and key in out:
+                telem[key] = out[key]
+        return status, explicit, error, telem
+    summary = "" if out is None else str(out)
+    receipt = StepReceipt(node_id=node_id, status=NodeStatus.COMPLETED, summary=summary)
+    return NodeStatus.COMPLETED, receipt, "", {}
+
+
+def _merge_missing_telemetry(existing: TaskNode, telem: dict[str, Any], t0: float, t1: float) -> dict[str, Any]:
+    defaults: dict[str, Any] = {
+        "started_at": float(telem.get("started_at") or t0),
+        "finished_at": float(telem.get("finished_at") or t1),
+        "duration_ms": (
+            int(telem["duration_ms"])
+            if isinstance(telem.get("duration_ms"), int) and telem["duration_ms"] >= 0
+            else max(0, int(round((t1 - t0) * 1000)))
+        ),
+        "input_tokens": int(telem.get("input_tokens") or 0),
+        "cached_input_tokens": int(telem.get("cached_input_tokens") or 0),
+        "output_tokens": int(telem.get("output_tokens") or 0),
+        "model": str(telem.get("model") or ""),
+        "host": str(telem.get("host") or ""),
+        "attempt": int(telem.get("attempt") or 1),
+        "rotation_reason": str(telem.get("rotation_reason") or ""),
+        "handoff_id": str(telem.get("handoff_id") or ""),
+    }
+    updates: dict[str, Any] = {}
+    for key, val in defaults.items():
+        cur = getattr(existing, key)
+        if key == "attempt":
+            if cur <= 1 and val > 1:
+                updates[key] = val
+        elif isinstance(cur, (int, float)):
+            if cur == 0 and val != 0:
+                updates[key] = val
+        elif not cur and val:
+            updates[key] = val
+    return updates
+
+
+def _settle_node(store, node_id: str, out: Any, t0: float, t1: float) -> NodeStatus:
+    status, receipt, error, telem = _parse_output(node_id, out)
+    with store.transaction():
+        existing = store.get_node(node_id)
+        if existing is None:
+            return status
+        telem_updates = _merge_missing_telemetry(existing, telem, t0, t1)
+        if existing.receipt is not None:
+            final_status = existing.status if existing.status in _TERMINAL else status
+            if existing.status not in _TERMINAL:
+                telem_updates["status"] = final_status
+                if error and not existing.error:
+                    telem_updates["error"] = error
+            if telem_updates:
+                store.update_node(node_id, **telem_updates)
+            return final_status
+        if receipt is not None:
+            receipt.node_id = node_id
+            receipt.status = status
+        store.update_node(
+            node_id,
+            status=status,
+            receipt=receipt,
+            error=error,
+            **telem_updates,
+        )
+        return status
+
+
+def _cancel_pending_nodes(store, run_id: str, reason: str, canceled_ids: list[str],
+                          only_ids: Optional[set[str]] = None) -> None:
+    with store.transaction():
+        for node in store.list_nodes(run_id):
+            if node.status != NodeStatus.PENDING:
+                continue
+            if only_ids is not None and node.node_id not in only_ids:
+                continue
+            receipt = StepReceipt(node_id=node.node_id, status=NodeStatus.CANCELED, summary=reason)
+            store.update_node(node.node_id, status=NodeStatus.CANCELED, receipt=receipt, error=reason)
+            store.append_event(run_id, "node_canceled", {"reason": reason}, node.node_id)
+            if node.node_id not in canceled_ids:
+                canceled_ids.append(node.node_id)
+
+
+def _maybe_integrate_slices(store, run_id: str, ctx: _CowContext, canceled_ids: list[str]) -> None:
+    if ctx.baseline is None or ctx.merged:
+        return
+    nodes = store.list_nodes(run_id)
+    by_id = {n.node_id: n for n in nodes}
+    if any(by_id[nid].status not in _TERMINAL for nid in ctx.write_order if nid in by_id):
+        return
+    ordered = [ctx.slice_results[nid] for nid in ctx.write_order if nid in ctx.slice_results]
+    ctx.integration = cow_worktree.integrate_slices(ctx.baseline, ordered, apply_to_workspace=True)
+    ctx.merged = True
+    if not ctx.integration.ok:
+        write_set = set(ctx.write_slices)
+        blocked = {
+            n.node_id for n in nodes
+            if n.status == NodeStatus.PENDING and _write_ancestors(n.node_id, by_id, write_set)
+        }
+        if blocked:
+            _cancel_pending_nodes(store, run_id, "merge_conflict", canceled_ids, only_ids=blocked)
+
+
+def _append_unique(target: list[str], items: list[str]) -> None:
+    seen = set(target)
+    for item in items:
+        if item not in seen:
+            target.append(item)
+            seen.add(item)
+
+
+def execute_dag(
+    store,
+    run_id: str,
+    executor_fn: Optional[Callable[..., Any]] = None,
+    *,
+    worker_fn: Optional[Callable[..., Any]] = None,
+    workspace_cwd: str = "",
+    enable_cow_parallel_write: bool = True,
+    max_workers: int = 4,
+    cancel_event=None,
+    slices_root: Optional[str] = None,
+) -> DagExecutionResult:
+    fn = executor_fn if executor_fn is not None else worker_fn
+    if not callable(fn):
+        raise TypeError("execute_dag requires a callable executor_fn")
+    completed_ids: list[str] = []
+    failed_ids: list[str] = []
+    canceled_ids: list[str] = []
+    node_results: dict[str, Any] = {}
+    timeline: list[dict[str, Any]] = []
+    inflight: dict[concurrent.futures.Future, tuple[str, float, str]] = {}
+    cancel_triggered = False
+
+    ctx = _setup_cow_context(store, run_id, workspace_cwd, enable_cow_parallel_write, slices_root)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_workers or 4))) as pool:
+            while True:
+                _append_unique(canceled_ids, state_machine.propagate_upstream_failures(store, run_id))
+                if cancel_event is not None and cancel_event.is_set():
+                    cancel_triggered = True
+                    _cancel_pending_nodes(store, run_id, "canceled", canceled_ids)
+                if not cancel_triggered:
+                    _maybe_integrate_slices(store, run_id, ctx, canceled_ids)
+                    nodes = store.list_nodes(run_id)
+                    by_id = {n.node_id: n for n in nodes}
+                    running_ids = {nid for nid, _, _ in inflight.values()}
+                    for ready in state_machine.select_ready_nodes(store, run_id):
+                        if ready.node_id in running_ids:
+                            continue
+                        can_launch, node_cwd = _resolve_node_cwd(ready, by_id, ctx, workspace_cwd)
+                        if not can_launch:
+                            continue
+                        t0 = time.time()
+                        store.update_node(ready.node_id, status=NodeStatus.RUNNING, started_at=t0)
+                        fut = pool.submit(_invoke_executor, fn, ready, node_cwd)
+                        inflight[fut] = (ready.node_id, t0, node_cwd)
+                        running_ids.add(ready.node_id)
+                if not inflight:
+                    break
+                done, _ = concurrent.futures.wait(
+                    list(inflight.keys()), return_when=concurrent.futures.FIRST_COMPLETED
+                )
+                for fut in done:
+                    nid, t0, node_cwd = inflight.pop(fut)
+                    t1 = time.time()
+                    try:
+                        out = fut.result()
+                    except Exception as exc:
+                        out = {"status": "failed", "summary": str(exc), "error": str(exc)}
+                    node_results[nid] = out
+                    final_status = _settle_node(store, nid, out, t0, t1)
+                    timeline.append({
+                        "node_id": nid,
+                        "started_at": t0,
+                        "finished_at": t1,
+                        "duration_ms": max(0, int(round((t1 - t0) * 1000))),
+                        "status": final_status.value,
+                        "cwd": node_cwd,
+                    })
+                    if final_status == NodeStatus.COMPLETED:
+                        completed_ids.append(nid)
+                        if nid in ctx.write_slices:
+                            sr = cow_worktree.capture_slice_result(ctx.write_slices[nid])
+                            ctx.slice_results[nid] = sr
+                            ctx.slice_changed_files[nid] = list(sr.changed_files)
+                    elif final_status == NodeStatus.CANCELED:
+                        _append_unique(canceled_ids, [nid])
+                    else:
+                        failed_ids.append(nid)
+                _append_unique(canceled_ids, state_machine.propagate_upstream_failures(store, run_id))
+                state_machine.advance_run(store, run_id)
+        if not cancel_triggered:
+            _maybe_integrate_slices(store, run_id, ctx, canceled_ids)
+        state_machine.advance_run(store, run_id)
+        final_run = store.get_run(run_id)
+    finally:
+        _cleanup_cow_context(ctx)
+
+    integration = ctx.integration
+    return DagExecutionResult(
+        run_status=final_run.status,
+        delivery_state=final_run.delivery_state,
+        node_results=node_results,
+        completed_node_ids=completed_ids,
+        failed_node_ids=failed_ids,
+        canceled_node_ids=canceled_ids,
+        merged_files=list(integration.merged_files) if integration and integration.ok else [],
+        conflicts=list(integration.conflicts) if integration and not integration.ok else [],
+        conflicting_slice_id=integration.conflicting_slice_id if integration else "",
+        slice_changed_files=dict(ctx.slice_changed_files),
+        timeline=timeline,
+        integration=integration,
+    )

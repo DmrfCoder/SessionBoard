@@ -158,11 +158,28 @@ class TaskNode(JsonRecord):
     review_tier: ReviewPolicyTier = ReviewPolicyTier.FAST_PATH_EXEMPT
     receipt: Optional[StepReceipt] = None
     error: str = ""
+    session_mode: str = "auto"
+    started_at: float = 0.0
+    finished_at: float = 0.0
+    duration_ms: int = 0
+    input_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+    model: str = ""
+    host: str = ""
+    attempt: int = 1
+    rotation_reason: str = ""
+    handoff_id: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     _enums = {"task_kind": TaskKind, "side_effect_class": SideEffectClass,
               "status": NodeStatus, "review_tier": ReviewPolicyTier}
     _records = {"receipt": StepReceipt}
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.session_mode not in ("auto", "fresh", "continue"):
+            raise ValueError("invalid session_mode")
 
 
 @dataclass
