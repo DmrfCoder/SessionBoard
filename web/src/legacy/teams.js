@@ -4262,16 +4262,16 @@ function buildTeamFlowModel(task, msgs) {
     headline = '已停止本轮协同';
   } else if (gate?.status === 'fuse_warning') {
     tone = 'failed';
-    headline = '终验门禁熔断 · 待人工裁决';
+    headline = '本轮已暂停 · 待人工裁决';
   } else if (gate?.status === 'error') {
     tone = 'paused';
-    headline = '本轮报告已送达 · 终验门禁暂不可用';
+    headline = '本轮报告已送达';
   } else if (gate?.status === 'accepted') {
     tone = 'done';
-    headline = '本轮协同已完成 · 已人工采纳结果';
+    headline = '本轮协同已完成';
   } else if (gate?.status === 'pass' || executed.length > 0) {
     tone = 'done';
-    headline = gate?.status === 'pass' ? '本轮协同已完成 · 终验已通过' : `本轮协同已完成 · 共流转 ${executed.length} 棒`;
+    headline = gate?.status === 'pass' ? '本轮协同已完成' : `本轮协同已完成 · 共流转 ${executed.length} 棒`;
   }
 
   let progressText = '';
@@ -5169,7 +5169,7 @@ function formatTeamAidenDegradedInfo(team) {
     channels,
     models,
     reason,
-    label: 'Aiden 轻快通道离线 · 已退回官方',
+    label: 'Aiden 离线 · 已退回官方',
     title: tipParts.join(' · '),
   };
 }
