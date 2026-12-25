@@ -77,6 +77,25 @@ class GoldenEvalMockRunTests(unittest.TestCase):
         self.assertEqual(report["summary"]["passed_tasks"], 2)
         self.assertTrue(all(t["category"] == "dag_streaming" for t in report["tasks"]))
 
+    def test_core_sample_selects_five_deterministic_core_scenarios(self):
+        tasks = golden.load_golden_tasks(sample="core")
+        self.assertEqual([t["id"] for t in tasks], list(golden.CORE_SAMPLE_TASK_IDS))
+        self.assertEqual(len(tasks), 5)
+        categories = {t["category"] for t in tasks}
+        self.assertTrue(
+            {"parallel_cow_write", "dag_streaming", "context_isolation", "quality_gate"}.issubset(categories)
+        )
+
+        report = golden.run_mock_evaluation(sample="core")
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["sample"], "core")
+        self.assertEqual(report["summary"]["total_tasks"], 5)
+        self.assertEqual(report["summary"]["passed_tasks"], 5)
+        self.assertEqual([t["id"] for t in report["tasks"]], list(golden.CORE_SAMPLE_TASK_IDS))
+
+        with self.assertRaises(ValueError):
+            golden.load_golden_tasks(sample="invalid_subset")
+
     def test_invalid_category_raises_value_error(self):
         for bad_category in ("nonexistent_category", "", "   "):
             with self.subTest(category=bad_category):
@@ -212,6 +231,102 @@ class GoldenEvalCliTests(unittest.TestCase):
             self.assertEqual(parsed["summary"]["total_tasks"], 0)
             self.assertIn("does_not_exist", parsed["error"])
             self.assertTrue(out_path.exists())
+
+    def test_cli_save_baseline_and_regression_loop(self):
+        with tempfile.TemporaryDirectory(prefix="tower-golden-save-base-") as tmp:
+            baseline_path = Path(tmp) / "baselines" / "core_baseline.json"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = golden.main([
+                    "--mode", "mock",
+                    "--sample", "core",
+                    "--save-baseline", str(baseline_path),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(baseline_path.exists())
+            saved = json.loads(baseline_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["sample"], "core")
+            self.assertEqual(saved["summary"]["total_tasks"], 5)
+            self.assertEqual(saved["summary"]["passed_tasks"], 5)
+            # No leftover temp files from atomic write
+            leftovers = [p for p in baseline_path.parent.iterdir() if p.name.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+
+            # Identical baseline vs candidate passes gate deterministically
+            gate_same = golden.evaluate_golden_regression(saved, saved)
+            self.assertTrue(gate_same["gate_passed"])
+
+            # End-to-end CLI --baseline pass using generously padded durations derived from saved baseline
+            padded = json.loads(json.dumps(saved))
+            padded["summary"]["p50_duration_ms"] = max(10000.0, saved["summary"]["p50_duration_ms"] * 100.0)
+            padded["summary"]["p90_duration_ms"] = max(10000.0, saved["summary"]["p90_duration_ms"] * 100.0)
+            padded_path = Path(tmp) / "baselines" / "padded_baseline.json"
+            padded_path.write_text(json.dumps(padded), encoding="utf-8")
+
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc2 = golden.main([
+                    "--mode", "mock",
+                    "--sample", "core",
+                    "--baseline", str(padded_path),
+                ])
+            self.assertEqual(rc2, 0)
+            report2 = json.loads(buf2.getvalue())
+            self.assertTrue(report2["regression_gate"]["gate_passed"])
+
+    def test_cli_record_latest_atomic_and_opt_in_only(self):
+        with tempfile.TemporaryDirectory(prefix="tower-golden-record-latest-") as tmp:
+            data_dir = Path(tmp) / "user_data"
+            latest_file = data_dir / "orchestration_baselines" / "golden_latest.json"
+
+            # Without --record-latest, data_dir must remain untouched (read-only safety)
+            buf_ro = io.StringIO()
+            with contextlib.redirect_stdout(buf_ro):
+                rc_ro = golden.main(["--mode", "mock", "--sample", "core", "--data-dir", str(data_dir)])
+            self.assertEqual(rc_ro, 0)
+            self.assertFalse(data_dir.exists())
+            self.assertFalse(latest_file.exists())
+
+            # With --record-latest, compact latest baseline summary is atomically written
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = golden.main([
+                    "--mode", "mock",
+                    "--sample", "core",
+                    "--record-latest",
+                    "--data-dir", str(data_dir),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(latest_file.exists())
+            leftovers = [p for p in latest_file.parent.iterdir() if p.name.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+
+            record = json.loads(latest_file.read_text(encoding="utf-8"))
+            expected_keys = {
+                "mode",
+                "sample",
+                "updated_at",
+                "pass_rate",
+                "passed_tasks",
+                "total_tasks",
+                "defect_escape_rate",
+                "p50_duration_ms",
+                "p90_duration_ms",
+                "avg_scarce_tokens",
+                "gate_passed",
+            }
+            self.assertEqual(set(record.keys()), expected_keys)
+            self.assertEqual(record["mode"], "mock")
+            self.assertEqual(record["sample"], "core")
+            self.assertEqual(record["passed_tasks"], 5)
+            self.assertEqual(record["total_tasks"], 5)
+            self.assertEqual(record["pass_rate"], 1.0)
+            self.assertEqual(record["defect_escape_rate"], 0.0)
+            self.assertGreater(record["updated_at"], 0)
+            self.assertGreater(record["p50_duration_ms"], 0.0)
+            self.assertGreaterEqual(record["p90_duration_ms"], record["p50_duration_ms"])
+            self.assertGreater(record["avg_scarce_tokens"], 0.0)
+            self.assertTrue(record["gate_passed"])
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ import session_hosts
 from tatai import identity, paths
 from tatai.core import board as core_board
 from tatai.core import teams
-from tatai.core.orchestration import context_store, trace
+from tatai.core.orchestration import context_store, desktop_auth, runtime_bridge, trace
 from tatai.core.orchestration.contracts import (
     DeliveryState, NodeStatus, RunRecord, RunStatus, SideEffectClass, StepReceipt, TaskKind, TaskNode,
 )
@@ -103,6 +103,7 @@ class TraceKernelTests(unittest.TestCase):
                 attempt=2,
                 rotation_reason='new_task_boundary',
                 handoff_id=handoff['handoff_id'],
+                control_channel='desktop_mcp',
                 receipt=StepReceipt(node_id='n1', summary=long_summary),
             ),
             TaskNode(
@@ -120,6 +121,7 @@ class TraceKernelTests(unittest.TestCase):
                 model='model-beta',
                 host='host-beta',
                 attempt=1,
+                control_channel='cli_mcp',
                 receipt=StepReceipt(node_id='n2', summary='完成切片 B'),
             ),
             TaskNode(
@@ -143,6 +145,7 @@ class TraceKernelTests(unittest.TestCase):
                             'output_tokens': 100,
                             'model': 'model-rev',
                             'host': 'host-rev',
+                            'control_channel': 'legacy_tags',
                         }
                     },
                 ),
@@ -163,9 +166,16 @@ class TraceKernelTests(unittest.TestCase):
         self.assertEqual(summary['total_output_tokens'], 600)
         self.assertAlmostEqual(summary['cache_hit_ratio'], 0.5, places=4)
         self.assertEqual(summary['parallel_peak'], 2)
+        self.assertEqual(summary['control_channels'], {
+            'desktop_mcp': 1,
+            'cli_mcp': 1,
+            'legacy_tags': 1,
+            'none': 0,
+        })
 
         spans = run['spans']
         self.assertEqual([s['node_id'] for s in spans], ['n1', 'n2', 'n3'])
+        self.assertEqual([s['control_channel'] for s in spans], ['desktop_mcp', 'cli_mcp', 'legacy_tags'])
         self.assertEqual([s['offset_ms'] for s in spans], [0, 200, 1400])
         self.assertEqual([s['duration_ms'] for s in spans], [1000, 1200, 600])
         self.assertAlmostEqual(spans[0]['cache_hit_ratio'], 0.6, places=4)
@@ -192,6 +202,76 @@ class TraceKernelTests(unittest.TestCase):
         self.assertEqual(result['handoffs'], [])
         self.assertEqual(result['blackboard']['version'], 0)
         self.assertEqual(set(result['blackboard']['fields'].keys()), set(context_store.BLACKBOARD_KEYS))
+
+    def test_runtime_bridge_records_all_control_channels(self):
+        desktop_auth.reset_for_tests()
+        self.addCleanup(desktop_auth.reset_for_tests)
+        with patch.object(paths, 'DATA_DIR', self.root):
+            board = Mock(sessions={SID: {'native_session_id': 'native-root'}}, token='tok')
+            team_cfg = {
+                'mode': 'dynamic',
+                'orchestration_control_enabled': True,
+                'roles': [
+                    {'id': 'lead', 'mention': 'lead', 'can_delegate': True, 'action_mode': 'plan'},
+                    {'id': 'dev', 'mention': 'dev', 'action_mode': 'code', 'permission_mode': 'write'},
+                ],
+            }
+
+            @runtime_bridge.controlled_step
+            def fake_step(board, root_sid, team_cfg, role, root_req_id='req-ch',
+                          dynamic_controller=False, allow_delegation=False, mode='none'):
+                env = runtime_bridge.current_control_env()
+                token = env['TOWER_TEAM_STEP_TOKEN']
+                if mode == 'desktop_mcp':
+                    ok, ticket, err = desktop_auth.mint_call_ticket(root_sid, action='publish_spec')
+                    self.assertTrue(ok, err)
+                    consumed = desktop_auth.consume_call_ticket(ticket, expected_action='publish_spec')
+                    self.assertEqual(consumed, token)
+                    res = runtime_bridge.invoke_control(consumed, 'tower_publish_spec', {
+                        'essence': '验证桌面 MCP 通道遥测',
+                        'invariants': ['control_channel 如实落库'],
+                        'root_cause_or_exception': 'none',
+                        'file_boundaries': ['tatai/core/orchestration/runtime_bridge.py'],
+                        'verify_commands': ['make test-py T="tests/test_orchestration_trace_api.py"'],
+                    })
+                    self.assertTrue(res['ok'], res)
+                    # Simulate team_orchestrator calling finish_current_step() inside the wrapped step.
+                    runtime_bridge.finish_current_step()
+                    return {'clean_reply': '已发布规格', 'reply_meta': {}}
+                if mode == 'cli_mcp':
+                    res = runtime_bridge.invoke_control(token, 'tower_submit_result', {'status': 'ok', 'summary': '完成'})
+                    self.assertTrue(res['ok'])
+                    return {'clean_reply': '完成', 'reply_meta': {}}
+                if mode == 'legacy_tags':
+                    return {'clean_reply': '旧标签交接', 'verdict': 'PASS', 'reply_meta': {'step_status': 'ok'}}
+                return {'clean_reply': '普通文本回复', 'reply_meta': {}}
+
+            lead = dict(team_cfg['roles'][0], _orch_node_id='node-desktop')
+            dev_cli = dict(team_cfg['roles'][1], _orch_node_id='node-cli')
+            dev_legacy = dict(team_cfg['roles'][1], _orch_node_id='node-legacy')
+            dev_none = dict(team_cfg['roles'][1], _orch_node_id='node-none')
+
+            fake_step(board, SID, team_cfg, lead, dynamic_controller=True, allow_delegation=True, mode='desktop_mcp')
+            fake_step(board, SID, team_cfg, dev_cli, mode='cli_mcp')
+            fake_step(board, SID, team_cfg, dev_legacy, mode='legacy_tags')
+            fake_step(board, SID, team_cfg, dev_none, mode='none')
+
+            # Verify desktop_auth cleaned up after step finished
+            tr = trace.build_session_trace(self.store, SID, max_runs=5)
+            self.assertEqual(len(tr['runs']), 1)
+            by_id = {s['node_id']: s['control_channel'] for s in tr['runs'][0]['spans']}
+            self.assertEqual(by_id, {
+                'node-desktop': 'desktop_mcp',
+                'node-cli': 'cli_mcp',
+                'node-legacy': 'legacy_tags',
+                'node-none': 'none',
+            })
+            self.assertEqual(tr['runs'][0]['summary']['control_channels'], {
+                'desktop_mcp': 1,
+                'cli_mcp': 1,
+                'legacy_tags': 1,
+                'none': 1,
+            })
 
     def test_trace_module_satisfies_architecture_guards(self):
         trace_path = Path(__file__).resolve().parents[1] / 'tatai/core/orchestration/trace.py'

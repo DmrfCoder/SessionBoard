@@ -35,6 +35,24 @@ const STATUS_LABELS = {
   pending: ['teams.waterfallStatusPending', '等待中'],
 };
 
+const CONTROL_CHANNEL_META = {
+  desktop_mcp: {
+    i18nKey: 'teams.waterfallChannelDesktopMcp',
+    fallback: '桌面工具',
+    cls: 'team-wf-badge-channel is-channel-desktop',
+  },
+  cli_mcp: {
+    i18nKey: 'teams.waterfallChannelCliMcp',
+    fallback: '原生工具',
+    cls: 'team-wf-badge-channel is-channel-cli',
+  },
+  legacy_tags: {
+    i18nKey: 'teams.waterfallChannelLegacyTags',
+    fallback: '标签回退',
+    cls: 'team-wf-badge-fallback is-channel-legacy',
+  },
+};
+
 const ROLE_TONE_COUNT = 6;
 
 export function escapeHtml(value) {
@@ -270,6 +288,14 @@ function renderSpanBadges(span, t) {
     const depsText = deps.join(', ');
     const label = t('teams.waterfallDeps', {deps: depsText}, `依赖: ${depsText}`);
     badges.push(`<span class="team-wf-badge is-deps" data-wf-badge="deps">${escapeHtml(label)}</span>`);
+  }
+  const channelKey = String(span?.control_channel || '').trim().toLowerCase();
+  const channelMeta = CONTROL_CHANNEL_META[channelKey];
+  if (channelMeta) {
+    const label = t(channelMeta.i18nKey, {}, channelMeta.fallback);
+    badges.push(
+      `<span class="team-wf-badge ${channelMeta.cls}" data-wf-badge="control-channel" data-control-channel="${escapeHtml(channelKey)}">${escapeHtml(label)}</span>`,
+    );
   }
   return badges.join('');
 }

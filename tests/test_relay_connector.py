@@ -988,6 +988,37 @@ class WhitelistTest(unittest.TestCase):
         for method in ('GET', 'POST'):
             self.assertEqual(decide(method, '/api/teams/aiden-gemini', 'application/json', 15, settings=True), 403)
 
+    def test_row_get_session_team_trace(self):
+        path = S + '/team/trace'
+        self.assertOnly('GET', path)
+        self.assertEqual(decide('GET', path + '?handoff_id=ho_0123456789abcdef'), 200)
+        self.assertEqual(decide('GET', path + '?max_runs=10'), 200)
+        self.assertEqual(decide('GET', path + '?handoff_id=ho_0123456789abcdef&max_runs=10'), 200)
+        self.assertEqual(decide('POST', path, 'application/json', 2), 403)
+        for bad in ('?handoff_id=../x', '?handoff_id=ab', '?handoff_id=' + 'a' * 65,
+                    '?max_runs=0', '?max_runs=-1', '?max_runs=abc', '?unknown=1',
+                    '?handoff_id=ho_0123&handoff_id=ho_4567'):
+            self.assertEqual(decide('GET', path + bad), 400, bad)
+        for mode in ('view', 'chat'):
+            scope = mock.Mock(session_id=SID, mode=mode)
+            decision = routes.check_share_request('GET', path, [], 0, scope)
+            self.assertEqual((decision.allowed, decision.status), (False, 403))
+
+    def test_row_get_teams_effectiveness(self):
+        path = '/api/teams/effectiveness'
+        self.assertOnly('GET', path)
+        self.assertEqual(decide('GET', path + '?window_days=7'), 200)
+        self.assertEqual(decide('GET', path + '?split_at=1700000000'), 200)
+        self.assertEqual(decide('GET', path + '?split_at=1700000000.5&preset=tiered-dev&window_days=14'), 200)
+        self.assertEqual(decide('POST', path, 'application/json', 2), 403)
+        for bad in ('?window_days=0', '?window_days=-7', '?split_at=abc', '?split_at=1.2.3',
+                    '?preset=../bad', '?preset=' + 'a' * 65, '?unknown=1', '?window_days=7&window_days=14'):
+            self.assertEqual(decide('GET', path + bad), 400, bad)
+        for mode in ('view', 'chat'):
+            scope = mock.Mock(session_id=SID, mode=mode)
+            decision = routes.check_share_request('GET', path, [], 0, scope)
+            self.assertEqual((decision.allowed, decision.status), (False, 403))
+
     def test_row_get_antigravity_launch(self):
         self.assertOnly('GET', '/api/antigravity-launch/' + SID)
         self.assertEqual(decide('GET', '/api/antigravity-launch/' + SID.upper()), 403)
@@ -1381,12 +1412,14 @@ class WhitelistTest(unittest.TestCase):
             ('GET', '/api/feishu/status', (), None, 0, None),
             ('GET', '/api/feishu/settings', (), None, 0, None),
             ('GET', '/api/teams/catalog', (), None, 0, None),
+            ('GET', '/api/teams/effectiveness', ('preset', 'split_at', 'window_days'), None, 0, None),
             ('GET', '/api/ui-preferences', (), None, 0, None),
             ('GET', '/api/worktrees', (), None, 0, None),
             ('GET', s + '/worktree/status', (), None, 0, None),
             ('GET', s + '/settlement', ('delivery_job_id', 'settle_seconds', 'wait_for_deploy', 'wait_for_watches'), None, 0, None),
             ('GET', s + '/worktree/diff', ('file',), None, 0, None),
             ('GET', s + '/team', (), None, 0, None),
+            ('GET', s + '/team/trace', ('handoff_id', 'max_runs'), None, 0, None),
             ('GET', s + '/goals', (), None, 0, None),
             ('GET', s + '/messages', ('before', 'final_only', 'include_meta', 'limit', 'max_delta', 'pv', 'resolve_alias', 'rev', 'since', 'stamp', 'tail', 'tail_fallback', 'ws'), None, 0, None),
             ('GET', s + '/archive-binding', (), None, 0, None),

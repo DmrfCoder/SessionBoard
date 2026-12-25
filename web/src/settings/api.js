@@ -274,3 +274,38 @@ export function fetchTeamsCatalog(net) {
 export function saveTeamsCatalog(net, payload) {
   return requestJson(net, '/api/teams/catalog', {method: 'PUT', body: payload});
 }
+
+export function fetchTeamsEffectiveness(net, {windowDays = 7, splitAt = null, preset = ''} = {}, options = {}) {
+  const params = [];
+  const days = Number(windowDays);
+  if (Number.isFinite(days) && days > 0) {
+    params.push(`window_days=${Math.round(days)}`);
+  }
+  if (splitAt !== null && splitAt !== undefined && String(splitAt).trim() !== '') {
+    params.push(`split_at=${encodeURIComponent(String(splitAt).trim())}`);
+  }
+  const cleanPreset = String(preset || '').trim();
+  if (cleanPreset) {
+    params.push(`preset=${encodeURIComponent(cleanPreset)}`);
+  }
+  const qs = params.length ? `?${params.join('&')}` : '';
+  return requestJson(net, `/api/teams/effectiveness${qs}`, {...options, method: 'GET'});
+}
+
+// ----- Schedules (/api/schedules/*) ----------------------------------------------------------------------
+
+export function createScheduleJob(net, payload = {}) {
+  return requestJson(net, '/api/schedules', {method: 'POST', body: payload || {}});
+}
+
+export function pauseScheduleJob(net, jobId) {
+  return requestJson(net, `/api/schedules/${encodeURIComponent(jobId)}/pause`, {method: 'POST', body: {}});
+}
+
+export function resumeScheduleJob(net, jobId) {
+  return requestJson(net, `/api/schedules/${encodeURIComponent(jobId)}/resume`, {method: 'POST', body: {}});
+}
+
+export function runScheduleJobNow(net, jobId) {
+  return requestJson(net, `/api/schedules/${encodeURIComponent(jobId)}/run-now`, {method: 'POST', body: {}});
+}

@@ -60,6 +60,9 @@ export const EN_US = {
     waterfallFieldExcluded: 'Excluded paths',
     waterfallFieldRisks: 'Open risks',
     waterfallFieldDecisions: 'Decisions',
+    waterfallChannelDesktopMcp: 'Desktop Tool',
+    waterfallChannelCliMcp: 'Native Tool',
+    waterfallChannelLegacyTags: 'Tag Fallback',
   },
   schedules: {
     limit_expired: 'Limit reached · extend to continue',

@@ -243,6 +243,7 @@ def _build_legacy_ledger_spans(session_id):
             'cache_hit_ratio': ratio,
             'model': str(meta.get('model') or ''),
             'host': str(meta.get('host') or ''),
+            'control_channel': str(meta.get('control_channel') or ''),
             'verdict': str(meta.get('verdict') or ''),
             'summary': summary,
             'source': 'legacy_ledger',

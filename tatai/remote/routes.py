@@ -24,6 +24,9 @@ UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 NUMBER = '[0-9]+'
 HUMAN_INPUT_EVENT_ID = '[A-Za-z0-9_.:-]{4,128}'
 POSITIVE_NUMBER = '[0-9]*[1-9][0-9]*'
+HANDOFF_ID = '[A-Za-z0-9_-]{3,64}'
+PRESET_ID = '[A-Za-z0-9._-]{1,64}'
+EPOCH_SECONDS = '[0-9]+(?:\\.[0-9]+)?'
 SCHED_ID = 'sched_[0-9a-f]{12}'
 SRUN_ID = 'srun_[0-9a-f]{16}'
 STAMP_PARAM = '[A-Za-z0-9._~%+:,-]{1,256}'
@@ -233,6 +236,11 @@ ROUTES = (
     Route('GET', '/api/feishu/status', note='飞书通道与绑定状态'),
     Route('GET', '/api/feishu/settings', note='飞书通知配置（不含密钥）'),
     Route('GET', '/api/teams/catalog', note='多 Agent 协同编队与角色模板库'),
+    Route('GET', '/api/teams/effectiveness', params=[
+        Param('window_days', POSITIVE_NUMBER),
+        Param('split_at', EPOCH_SECONDS),
+        Param('preset', PRESET_ID),
+    ], note='多 Agent 编队真实运行实效对照与新能力命中率体检'),
     Route('GET', '/api/ui-preferences', note='看板界面偏好（多设备排序等）'),
     Route('GET', '/api/worktrees'),
     Route('GET', S + '/worktree/status'),
@@ -244,6 +252,10 @@ ROUTES = (
     ], note='会话权威收口状态（含回合、合回、部署、回调与子守望）'),
     Route('GET', S + '/worktree/diff', params=[Param('file', _worktree_file)]),
     Route('GET', S + '/team', note='单会话完整编队配置与验收详情'),
+    Route('GET', S + '/team/trace', params=[
+        Param('handoff_id', HANDOFF_ID),
+        Param('max_runs', POSITIVE_NUMBER),
+    ], note='单会话多 Agent 执行瀑布与交接包详情'),
     Route('GET', S + '/goals', note='单会话统一目标账本详情'),
     Route('GET', S + '/messages', params=[
         Param('since', NUMBER),

@@ -30,19 +30,16 @@ def begin_step_control_session(root_sid, role_id, *, is_coordinator, node_id=Non
     with _lock, closing(_store()) as store:
         run = store.get_run(run_id) if run_id else _latest_run(store, root_sid)
         if run is None:
-            run = store.create_run(RunRecord(run_id or uuid.uuid4().hex, root_sid,
-                                             coordinator_role=role_id if is_coordinator else ''))
+            run = store.create_run(RunRecord(run_id or uuid.uuid4().hex, root_sid, coordinator_role=role_id if is_coordinator else ''))
         if is_coordinator and run.coordinator_role != role_id:
             store.update_run(run.run_id, coordinator_role=role_id)
         if not is_coordinator and node_id is None:
             node_id = uuid.uuid4().hex
             store.add_nodes(run.run_id, [TaskNode(node_id, role_id=role_id)])
-        token = store.issue_step_token(run.run_id, node_id=node_id, role_id=role_id,
-                                       is_coordinator=is_coordinator, ttl_seconds=14400)
+        token = store.issue_step_token(run.run_id, node_id=node_id, role_id=role_id, is_coordinator=is_coordinator, ttl_seconds=14400)
     conv_ids = [c for c in (([root_sid] if is_coordinator else []) + list(conversation_ids or ()))
                 if is_coordinator or (isinstance(c, str) and c.strip() != root_sid)]
-    desktop_auth.register_active_conversation(
-        conv_ids, token, is_coordinator=is_coordinator, role_id=role_id, run_id=run.run_id, ttl_seconds=14400)
+    desktop_auth.register_active_conversation(conv_ids, token, is_coordinator=is_coordinator, role_id=role_id, run_id=run.run_id, ttl_seconds=14400)
     return {'TOWER_TEAM_STEP_TOKEN': token, 'TOWER_TEAM_RUN_ID': run.run_id, 'TOWER_TEAM_NODE_ID': node_id or '',
             'TOWER_TEAM_IS_COORDINATOR': '1' if is_coordinator else '0',
             'TOWER_BOARD_URL': board_url or 'http://127.0.0.1:' + str(paths.PORT),
@@ -196,12 +193,22 @@ def call_with_control(function, *args, **kwargs):
     return function(*args, **kwargs)
 
 
+def _resolve_control_channel(intents, result, used_desktop):
+    if intents:
+        return 'desktop_mcp' if used_desktop else 'cli_mcp'
+    res = result if isinstance(result, dict) else {}
+    meta = res.get('reply_meta') if isinstance(res.get('reply_meta'), dict) else {}
+    legacy_keys = ('delegations', 'verdict', 'step_status', 'async_handoff', 'probe_directive', 'design_confirm_requested')
+    return 'legacy_tags' if (any(res.get(k) for k in legacy_keys) or meta.get('step_status') or meta.get('verdict')) else 'none'
+
+
 def finish_current_step():
     env = current_control_env()
-    if not env:
-        return []
+    if not env: return []
     if not hasattr(_local, 'intents'):
-        _local.intents = finish_step_control_session(env['TOWER_TEAM_STEP_TOKEN'], env['TOWER_TEAM_RUN_ID'])
+        token = env['TOWER_TEAM_STEP_TOKEN']
+        _local.used_desktop_mcp = desktop_auth.used_desktop_mcp(token)
+        _local.intents = finish_step_control_session(token, env['TOWER_TEAM_RUN_ID'])
     return _local.intents
 
 
@@ -252,13 +259,12 @@ def controlled_step(function):
                     idempotency_key=role.get('idempotency_key') or node_id,
                     session_mode=str(bound.get('session_mode') or role.get('_orch_session_mode') or 'auto'))])
             store.update_node(node_id, status=NodeStatus.RUNNING, role_id=role['id'], task_kind=task_kind,
-                              started_at=started_at, model=str(role.get('model') or ''),
-                              host=str(role.get('host') or ''), handoff_id=str(role.get('_orch_handoff_id') or ''))
+                              started_at=started_at, model=str(role.get('model') or ''), host=str(role.get('host') or ''),
+                              handoff_id=str(role.get('_orch_handoff_id') or ''))
         previous = dict(_local.__dict__)
         _local.__dict__.clear()
         conv_ids = _step_conversation_ids(board, sid, role, bound, team_info, is_coordinator=coordinator)
-        _local.env = begin_step_control_session(sid, role['id'], is_coordinator=coordinator,
-                                                node_id=node_id, run_id=run_id, conversation_ids=conv_ids)
+        _local.env = begin_step_control_session(sid, role['id'], is_coordinator=coordinator, node_id=node_id, run_id=run_id, conversation_ids=conv_ids)
         if getattr(board, 'token', None):
             _local.env['TOWER_BOARD_TOKEN'] = str(board.token)
         try:
@@ -266,22 +272,20 @@ def controlled_step(function):
             finished_at = time.time()
             telemetry = _extract_node_telemetry(result, role, started_at, finished_at)
             intents = finish_current_step()
+            telemetry['control_channel'] = _resolve_control_channel(intents, result, getattr(_local, 'used_desktop_mcp', False))
             with closing(_store()) as store:
                 node = store.get_node(node_id)
                 if node.status == NodeStatus.RUNNING:
                     meta = result.get('reply_meta') or {}
-                    status = meta.get('step_status') or ('failed' if meta.get('worker_error')
-                        or not result.get('clean_reply') else 'ok')
-                    status = {'failed': NodeStatus.FAILED, 'blocked': NodeStatus.FAILED,
-                              'waiting': NodeStatus.RUNNING}.get(status, NodeStatus.COMPLETED)
+                    raw_st = meta.get('step_status') or ('failed' if meta.get('worker_error') or not result.get('clean_reply') else 'ok')
+                    status = {'failed': NodeStatus.FAILED, 'blocked': NodeStatus.FAILED, 'waiting': NodeStatus.RUNNING}.get(raw_st, NodeStatus.COMPLETED)
                     if node.receipt is not None and (node.receipt.verdict or node.receipt.outputs):
                         store.update_node(node_id, status=status, **telemetry)
                     else:
                         raw_v = result.get('verdict')
                         verdict = {'PASS': 'CLEAN', 'REVISE': 'ALERT'}.get(raw_v, raw_v if raw_v in ('CLEAN', 'ALERT') else '')
-                        store.update_node(node_id, status=status, receipt=StepReceipt(node_id=node_id,
-                            status=status, summary=result.get('clean_reply', ''), verdict=verdict),
-                            **telemetry)
+                        receipt = StepReceipt(node_id=node_id, status=status, summary=result.get('clean_reply', ''), verdict=verdict)
+                        store.update_node(node_id, status=status, receipt=receipt, **telemetry)
                 else:
                     store.update_node(node_id, **telemetry)
                 if result.get('changed_files') and task_kind != 'review':
