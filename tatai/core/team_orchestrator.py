@@ -16248,7 +16248,10 @@ def start_team_turn(
                 gate_warning or is_post_deploy_report
             ):
                 try:
+                    from tatai.core import deploy_queue
                     from tatai.web.handlers.worktree import dispatch_ready_worktree_auto_merges
+                    if outcome == 'completed' and not (turn_read_only or is_worktree_conflict):
+                        deploy_queue.ensure_completed_turn_armed(board, root_session_id, request_id=req_id)
                     dispatch_ready_worktree_auto_merges(board)
                 except Exception:
                     _LOG.exception('Unable to dispatch automatic Worktree merge for %s', root_session_id)

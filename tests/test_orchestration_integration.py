@@ -407,19 +407,19 @@ class OrchestrationIntegrationTests(unittest.TestCase):
                 gate = bridge.check_auto_merge_delivery_gate(self.sid)
                 self.assertTrue(gate[0], (gate, state.get('async_review_state')))
 
-    def test_manual_deploy_override_while_auto_delivery_blocked(self):
+    def test_deploy_handoff_never_blocked_by_async_review_gate(self):
         record = dict(session_id='record', repo_root=str(self.workspace), host='codex',
                       meta={'bound_session_id': self.sid})
         class Store:
+            meta = {}
             def update_worktree_meta(inner, sid, meta):
                 inner.meta = meta
             def get_worktree(inner, sid):
                 return None
         store = Store()
-        with patch.object(bridge, 'check_auto_merge_delivery_gate', return_value=(False, 'pending review')):
+        with patch.object(bridge, 'check_auto_merge_delivery_gate', side_effect=AssertionError('must not gate deploy')):
             self.assertIsNone(worktree_handlers._queue_deploy_handoff(self.board, store, record))
-            self.assertEqual(store.meta['orchestration_delivery_blocker'], 'pending review')
-            store.meta = {}
+            self.assertEqual(store.meta, {})
             self.assertIsNone(worktree_handlers._queue_deploy_handoff(self.board, store, record, manual=True))
             self.assertEqual(store.meta, {})
 
@@ -458,11 +458,13 @@ class OrchestrationIntegrationTests(unittest.TestCase):
             store.update_run(self.run_id, status=RunStatus.COMPLETED,
                              delivery_state=DeliveryState.VERIFIED_DELIVERABLE)
             store.add_nodes(self.run_id, [TaskNode('finished', status=NodeStatus.COMPLETED)])
+        teams.update_team_state(self.sid, status='idle', last_turn_outcome='completed')
         self.assertTrue(bridge.check_auto_merge_delivery_gate(self.sid)[0])
         for status in ('running', 'queued', 'pending', 'alert'):
             teams.update_team_state(self.sid, async_review_state={'status': status})
             self.assertFalse(bridge.check_auto_merge_delivery_gate(self.sid)[0])
-            self.assertNotEqual(worktree_handlers._classify_auto_merge_turn(self.board, self.sid)[0], 'completed')
+            # Async review is post-hoc alerting only and never prevents a completed turn from entering the deploy queue.
+            self.assertEqual(worktree_handlers._classify_auto_merge_turn(self.board, self.sid)[0], 'completed')
         # ALERT is sticky until a fresh run/verified rework; CLEAN cannot clear a severe alert blindly.
         with closing(self.store()) as store:
             self.assertEqual(store.get_run(self.run_id).delivery_state, DeliveryState.BLOCKED_BY_REVIEW)
@@ -520,13 +522,13 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         self.assertEqual(state['status'], 'paused_checkpoint')
         self.assertEqual(state['checkpoint']['kind'], 'recovery_human_verify')
 
-    def test_turn_classifier_preserves_running_before_delivery_gate(self):
+    def test_turn_classifier_never_blocks_completed_turn_on_async_review_gate(self):
         teams.update_team_state(self.sid, status='running')
-        with patch.object(bridge, 'check_auto_merge_delivery_gate', side_effect=AssertionError('too early')):
+        with patch.object(bridge, 'check_auto_merge_delivery_gate', side_effect=AssertionError('must not gate')):
             self.assertEqual(worktree_handlers._classify_auto_merge_turn(self.board, self.sid)[0], 'running')
         teams.update_team_state(self.sid, status='idle', last_turn_outcome='completed')
-        with patch.object(bridge, 'check_auto_merge_delivery_gate', return_value=(False, 'pending')):
-            self.assertEqual(worktree_handlers._classify_auto_merge_turn(self.board, self.sid)[0], 'waiting_input')
+        with patch.object(bridge, 'check_auto_merge_delivery_gate', side_effect=AssertionError('must not gate')):
+            self.assertEqual(worktree_handlers._classify_auto_merge_turn(self.board, self.sid)[0], 'completed')
             self.assertEqual(worktree_handlers._classify_auto_merge_turn(
                 self.board, self.sid, check_delivery=False)[0], 'completed')
 
