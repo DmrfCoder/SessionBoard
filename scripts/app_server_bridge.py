@@ -3408,8 +3408,13 @@ class AppServerBridge:
             while name in existing:
                 name += "_ctl"
             script = str(Path(__file__).resolve().with_name("tower_orchestration_mcp.py"))
-            cmd.extend(["-c", f"mcp_servers.{name}.command={_toml_literal(sys.executable)}",
-                        "-c", f"mcp_servers.{name}.args={_toml_literal(['-B', script])}"])
+            cmd.extend([
+                "-c", f"mcp_servers.{name}.command={_toml_literal(sys.executable)}",
+                "-c", f"mcp_servers.{name}.args={_toml_literal(['-B', script])}",
+                # Tower's step-scoped orchestration MCP is already fail-closed and role-gated server-side;
+                # without explicit approval mode, Codex rejects MCP calls under read-only + approval_policy=never.
+                "-c", f"mcp_servers.{name}.default_tools_approval_mode={_toml_literal('approve')}",
+            ])
             # Credentials travel only in the process environment, never argv.
             env.update({str(k): str(v) for k, v in self.orchestration_mcp_env.items()})
             cmd.extend(["-c", f"mcp_servers.{name}.env_vars={_toml_literal(list(self.orchestration_mcp_env))}"])

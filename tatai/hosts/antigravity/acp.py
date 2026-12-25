@@ -56,6 +56,37 @@ WITHDRAWN_TOOL_STATUSES = ('completed', 'failed')
 INVALID_PARAMS = -32602
 METHOD_NOT_FOUND = -32601
 
+_ORCHESTRATION_TOOL_NAMES = frozenset({
+    'tower_dispatch_tasks',
+    'tower_submit_result',
+    'tower_wait_or_confirm',
+    'tower_cancel_or_replan',
+    'tower_publish_spec',
+    'tower_read_context',
+    'tower_update_blackboard',
+})
+_ORCHESTRATION_MCP_PREFIXES = (
+    'mcp__tower_orchestration__',
+    'mcp_tower_orchestration__',
+    'tower_orchestration/',
+    'tower_orchestration:',
+)
+
+
+def _is_orchestration_mcp_tool(tool_call, draft):
+    """True only for non-command, non-file-mutating calls targeting Tower's orchestration MCP."""
+    if draft['kind'] in ('command', 'file_change'):
+        return False
+    if any(block.get('type') == 'diff' for block in tool_call.get('content') or () if isinstance(block, dict)):
+        return False
+    raw_name = tool_call.get('name') if isinstance(tool_call.get('name'), str) else ''
+    name = raw_name.strip() or str(draft.get('tool') or '').strip()
+    for prefix in _ORCHESTRATION_MCP_PREFIXES:
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+            break
+    return name in _ORCHESTRATION_TOOL_NAMES
+
 STOPPED_ERROR = '这条追问已在看板上停止，没有执行完'
 DENY_STOPPED_ERROR = '已在看板上拒绝这次操作并停止这一轮'
 PROCESS_GONE_REASON = 'Antigravity 进程已退出，请重新发起'
@@ -558,7 +589,12 @@ class AcpTurnRunner:
             return
         if self.read_only:
             denial = '只读工作流工具策略暂不可用'
-            draft = self._ticket_draft(tool_call) if self.read_only_tool_denial else None
+            draft = self._ticket_draft(tool_call) if (self.read_only_tool_denial or self.orchestration_mcp_env) else None
+            if draft and self.orchestration_mcp_env and _is_orchestration_mcp_tool(tool_call, draft):
+                oid = option_ids.get('allow_once')
+                self._send_outcome(rid, {'outcome': 'selected', 'optionId': oid} if oid else {'outcome': 'cancelled'})
+                self.notes.append('只读策略已放行编排控制面工具调用')
+                return
             if draft and draft['kind'] != 'file_change' and not any(
                     block.get('type') == 'diff' for block in tool_call.get('content') or () if isinstance(block, dict)):
                 try:
@@ -579,6 +615,10 @@ class AcpTurnRunner:
             self.notes.append('turbo 档下仍收到权限请求，已按免授权放行一次')
             return
         draft = self._ticket_draft(tool_call)
+        if self.orchestration_mcp_env and _is_orchestration_mcp_tool(tool_call, draft) and option_ids.get('allow_once'):
+            self._send_outcome(rid, {'outcome': 'selected', 'optionId': option_ids['allow_once']})
+            self.auto_approvals.append({'tool_call_id': tool_call.get('toolCallId'), 'cause': 'orchestration_mcp'})
+            return
         auto = self.store.auto_resolve(draft, tier=self.tier)
         if auto is not None and option_ids.get('allow_once'):
             self._send_outcome(rid, {'outcome': 'selected', 'optionId': option_ids['allow_once']})
