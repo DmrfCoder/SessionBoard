@@ -2886,10 +2886,12 @@ def get_teams_catalog(self, path, match):
     self.handle_get_teams_catalog()
 
 
-def _effectiveness_schedule_status(runtime_root):
+def _effectiveness_schedule_status(runtime_root, data_dir=None):
     from tatai.core.orchestration import effectiveness
 
-    recommended = effectiveness.build_recommended_schedule_spec(runtime_root)
+    recommended = effectiveness.build_recommended_schedule_spec(
+        runtime_root, data_dir=paths.DATA_DIR if data_dir is None else data_dir,
+    )
     matched = None
     try:
         jobs = schedule_store.list_jobs(job_kind='schedule') or []
@@ -2971,7 +2973,7 @@ def get_teams_effectiveness(self, path, match):
         self.send_json(503, {'ok': False, 'error': str(exc)[:300]})
         return
 
-    report['schedule_status'] = _effectiveness_schedule_status(paths.ASSETS_DIR.parent)
+    report['schedule_status'] = _effectiveness_schedule_status(paths.ASSETS_DIR.parent, data_dir=paths.DATA_DIR)
     self.send_json(200, report)
 
 

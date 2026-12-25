@@ -18,9 +18,9 @@ from tatai.core.orchestration import effectiveness
 
 
 def _resolve_data_dir(explicit: Optional[str]) -> Path:
-    if explicit:
-        return Path(explicit).expanduser()
-    env_dir = os.environ.get("BOARD_DATA_DIR")
+    if explicit and explicit.strip():
+        return Path(explicit.strip()).expanduser()
+    env_dir = (os.environ.get("BOARD_DATA_DIR") or "").strip()
     if env_dir:
         return Path(env_dir).expanduser()
     return Path(paths.DATA_DIR)
