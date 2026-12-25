@@ -359,7 +359,7 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false,forceIncludeArchived
     );
     if(firstSession&&matchMedia('(min-width:761px)').matches){
       const wanted=pathSelection();
-      select(wanted&&tasks.some(x=>x.session_id===wanted)?wanted:firstSession.session_id,true)
+      select(wanted&&tasks.some(x=>x.session_id===wanted)?wanted:firstSession.session_id,true,{explicitView:!!(wanted&&tasks.some(x=>x.session_id===wanted))})
     }else{
       renderList();
       showTask();
@@ -407,7 +407,12 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false,forceIncludeArchived
       if(staleComputer())return;
       showSync();
     }
-    if(!staleComputer()&&!paused())void prefetchConversations(completedChanges);
+    if(!staleComputer()&&!paused()){
+      if(typeof flushPendingViewedSync==='function')flushPendingViewedSync();
+      if(typeof settleStableSelectedViewIntent==='function')settleStableSelectedViewIntent(rawSessions.find(item=>item.session_id===selected));
+      if(typeof syncSelectedViewedState==='function')syncSelectedViewedState();
+      void prefetchConversations(completedChanges)
+    }
   }catch(e){
     const st=sessionsSyncStates.get(sessionsSyncScopeKey());
     if(st&&st.loadingArchived){st.loadingArchived=false;if(typeof renderList==='function')renderList()}

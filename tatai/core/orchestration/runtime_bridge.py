@@ -294,12 +294,12 @@ def controlled_step(function):
                 tier = policy.classify_review_tier(result.get('changed_files', []),
                     explicit_review=team_policy.user_explicitly_requested_code_review(original),
                     auto_merge_or_deploy_planned=bool(cfg.get('auto_merge_or_deploy_planned')))
-                # A preview gate exists only when a real review job has been scheduled.
+                # High-sensitivity/cross-module changes auto-pass unless a review job is active or alerted.
                 review = (teams.get_team_session(sid) or {}).get('state', {}).get('async_review_state') or {}
                 active_review = review.get('status') in ('running', 'queued', 'pending') and (
                     not review.get('turn_seq') or review['turn_seq'] == turn_seq)
-                if tier == 'async_gated_merge' and not active_review:
-                    tier = 'fast_path_exempt'
+                if tier in ('async_gated_merge', 'sync_blocking'):
+                    tier = 'async_gated_merge' if active_review else 'fast_path_exempt'
                 state_machine.advance_run(store, run_id, review_tier=tier)
                 delivery_state = store.get_run(run_id).delivery_state.value
             result['orchestration_run_id'] = run_id
@@ -494,15 +494,14 @@ def evaluate_restart_recovery(root_sid, checkpoint, role_spec, *, probe_fn=None,
                 'decisions': [d.to_dict() for d in decisions]}
 
 
-def _review_bypassed(status): return status in ('cancelled', 'canceled', 'skipped') or str(status or '').startswith('skipped_')
+def _review_bypassed(status): return status in ('cancelled', 'canceled', 'skipped', 'error', 'failed') or str(status or '').startswith('skipped_')
 
 
-def sync_async_review_result(root_sid, state, *, data_dir=None):
-    if not _db_path(data_dir).exists():
-        return
+def sync_async_review_result(root_sid, state, *, data_dir=None, run_id=None):
+    if not _db_path(data_dir).exists(): return
     status = state.get('status')
     with closing(_store(data_dir)) as store, store.transaction():
-        run = _latest_run(store, root_sid)
+        run = store.get_run(run_id) if run_id else _latest_run(store, root_sid)
         if not run or (state.get('turn_seq') and run.meta.get('turn_seq') != state.get('turn_seq')):
             return
         human_resolved = status in ('resolved', 'dismissed')
@@ -510,17 +509,17 @@ def sync_async_review_result(root_sid, state, *, data_dir=None):
             meta = dict(run.meta, async_review_status=status)
             if human_resolved:
                 meta.update(async_review_verdict='CLEAN', review_findings=[], review_human_resolved=True)
-            elif run.meta.get('review_tier') != 'sync_blocking':
+            else:
                 meta.pop('async_review_verdict', None)
                 meta['review_tier'] = 'fast_path_exempt'
-            else:
-                return  # Skipping cannot waive required synchronous review.
             changes = {'meta': meta}
             if run.delivery_state in (DeliveryState.BLOCKED_BY_REVIEW, DeliveryState.PREVIEW_PENDING_REVIEW):
                 changes.update(delivery_state=DeliveryState.IN_PROGRESS, status=RunStatus.RUNNING)
+            elif run.status == RunStatus.AWAITING_ASYNC:
+                changes.update(status=RunStatus.RUNNING)
             store.update_run(run.run_id, **changes)
             state_machine.advance_run(store, run.run_id)
-            if not store.list_nodes(run.run_id) and run.status in (RunStatus.COMPLETED, RunStatus.PAUSED):
+            if not store.list_nodes(run.run_id) and run.status in (RunStatus.COMPLETED, RunStatus.PAUSED, RunStatus.AWAITING_ASYNC):
                 store.update_run(run.run_id, status=RunStatus.COMPLETED, delivery_state=DeliveryState.VERIFIED_DELIVERABLE)
             return
         verdict = ('CLEAN' if status == 'clean' and state.get('verdict') == 'CLEAN'
@@ -534,39 +533,31 @@ def sync_async_review_result(root_sid, state, *, data_dir=None):
             if verdict == 'CLEAN':
                 state_machine.advance_run(store, run.run_id)
         elif status in ('running', 'pending', 'queued'):
-            meta = dict(run.meta, async_review_status=status)
-            if meta.get('review_tier') != 'sync_blocking':
-                meta['review_tier'] = 'async_gated_merge'
-            store.update_run(run.run_id, meta=meta)
-            if run.delivery_state == DeliveryState.VERIFIED_DELIVERABLE:
-                store.update_run(run.run_id, delivery_state=DeliveryState.PREVIEW_PENDING_REVIEW)
+            changes = {'meta': dict(run.meta, async_review_status=status, review_tier='async_gated_merge')}
+            if run.delivery_state == DeliveryState.VERIFIED_DELIVERABLE or run.status == RunStatus.AWAITING_ASYNC:
+                changes.update(status=RunStatus.COMPLETED, delivery_state=DeliveryState.PREVIEW_PENDING_REVIEW)
+            store.update_run(run.run_id, **changes)
 
 
 def settle_review_schedule(root_sid, result):
     from tatai.core import teams
     run_id = result.get('orchestration_run_id')
-    if not run_id:
-        return
+    if not run_id: return
     with closing(_store()) as store:
         run = store.get_run(run_id)
-        if not run or run.meta.get('review_tier') == 'sync_blocking':
-            return
+    if not run: return
     review = (teams.get_team_session(root_sid) or {}).get('state', {}).get('async_review_state') or {}
     if not review or (review.get('turn_seq') and review['turn_seq'] != run.meta.get('turn_seq')):
         review = {'status': 'skipped_not_scheduled'}
-    sync_async_review_result(root_sid, review)
+    sync_async_review_result(root_sid, review, run_id=run_id)
 
 
 def closing_delivery_gate(result):
     run_id = result.get('orchestration_run_id')
-    if not run_id:
-        return True, ''
+    if not run_id: return True, ''
     with closing(_store()) as store:
         run = store.get_run(run_id)
-        if not run:
-            return False, '无法确认编排状态'
-        if run.meta.get('review_tier') == 'sync_blocking' and run.delivery_state != DeliveryState.VERIFIED_DELIVERABLE:
-            return False, '高敏或跨模块改动须取得独立审查 CLEAN，当前尚未通过'
+        if not run: return False, '无法确认编排状态'
         if run.delivery_state in (DeliveryState.BLOCKED_BY_REVIEW, DeliveryState.PAUSED_NEEDS_HUMAN):
             return False, '存在待核验或审查阻塞，尚不可交付'
         return True, ''
@@ -576,7 +567,11 @@ def check_auto_merge_delivery_gate(root_session_id, *, data_dir=None):
     from tatai.core import teams
     try:
         info = teams.get_team_session(root_session_id, data_dir=data_dir) or {}
-        review = (info.get('state') or {}).get('async_review_state') or {}
+        state = info.get('state') or {}
+        review = state.get('async_review_state') or {}
+        current_turn_seq = state.get('turn_start_seq') or 0
+        if review and review.get('turn_seq') and current_turn_seq and review['turn_seq'] != current_turn_seq:
+            review = {}  # Ignore stale async_review_state; unresolved P0/P1 alerts stay enforced via ledger.
         if review and review.get('status') not in ('clean', 'resolved', 'dismissed') and not _review_bypassed(review.get('status')):
             return False, '异步审查未通过，禁止自动合回或部署'
         if review.get('status') not in ('resolved', 'dismissed') and any(f.get('severity') in ('P0', 'P1') and not f.get('resolved')

@@ -456,6 +456,20 @@ def cancel_async_review(root_session_id: str, *, reason: str = 'superseded') -> 
     with _jobs_lock:
         entry = _active_jobs.pop(root_session_id, None)
     if entry is None:
+        try:
+            persisted = ((teams.get_team_session(root_session_id) or {}).get('state') or {}).get('async_review_state')
+            if isinstance(persisted, dict) and persisted.get('status') in {'running', 'queued', 'pending', 'error', 'failed'}:
+                teams.update_team_state(
+                    root_session_id,
+                    async_review_state={
+                        **({k: persisted[k] for k in ('job_id', 'turn_seq') if persisted.get(k) is not None}),
+                        'status': 'cancelled',
+                        'cancel_reason': reason,
+                        'updated_at': time.time(),
+                    },
+                )
+        except Exception:
+            pass
         return False
     entry['stop_event'].set()
     concurrency.notify_all()

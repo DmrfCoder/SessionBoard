@@ -347,16 +347,65 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         entry['meta']['structured_verification']['exit_code'] = 1
         self.assertFalse(team_orchestrator._receipts_have_passing_verification([entry]))
 
-    def test_high_risk_delivery_requires_clean_independent_review(self):
+    def test_high_risk_and_cross_module_delivery_auto_passes_without_human_pause(self):
         result = {'orchestration_run_id': self.run_id}
+        with closing(self.store()) as store:
+            store.add_nodes(self.run_id, [TaskNode('code-1', task_kind='code', status=NodeStatus.COMPLETED)])
+            store.update_run(self.run_id, status=RunStatus.AWAITING_ASYNC,
+                delivery_state=DeliveryState.IN_PROGRESS, meta={'review_tier': 'sync_blocking'})
+        # High-sensitivity / cross-module changes no longer pause for human confirmation.
+        self.assertTrue(bridge.closing_delivery_gate(result)[0])
+        # Settling without a running async review unlocks auto-merge without deadlock.
+        bridge.settle_review_schedule(self.sid, result)
+        self.assertTrue(bridge.check_auto_merge_delivery_gate(self.sid)[0])
+        with closing(self.store()) as store:
+            run = store.get_run(self.run_id)
+            self.assertEqual(run.status, RunStatus.COMPLETED)
+            self.assertEqual(run.delivery_state, DeliveryState.VERIFIED_DELIVERABLE)
+        # Settling while an async review is running still gates auto-merge until CLEAN.
         with closing(self.store()) as store:
             store.update_run(self.run_id, status=RunStatus.AWAITING_ASYNC,
                 delivery_state=DeliveryState.IN_PROGRESS, meta={'review_tier': 'sync_blocking'})
-        self.assertFalse(bridge.closing_delivery_gate(result)[0])
-        with closing(self.store()) as store:
-            store.update_run(self.run_id, status=RunStatus.COMPLETED,
-                delivery_state=DeliveryState.VERIFIED_DELIVERABLE)
+        teams.update_team_state(self.sid, async_review_state={'status': 'running'})
+        bridge.settle_review_schedule(self.sid, result)
         self.assertTrue(bridge.closing_delivery_gate(result)[0])
+        self.assertFalse(bridge.check_auto_merge_delivery_gate(self.sid)[0])
+        teams.update_team_state(self.sid, async_review_state={'status': 'clean', 'verdict': 'CLEAN'})
+        self.assertTrue(bridge.check_auto_merge_delivery_gate(self.sid)[0])
+        # Real P0/P1 review alerts or human-recovery pauses still block closing delivery.
+        for blocked in (DeliveryState.BLOCKED_BY_REVIEW, DeliveryState.PAUSED_NEEDS_HUMAN):
+            with closing(self.store()) as store:
+                store.update_run(self.run_id, status=RunStatus.PAUSED, delivery_state=blocked)
+            self.assertFalse(bridge.closing_delivery_gate(result)[0])
+
+    def test_high_risk_and_cross_module_dynamic_turn_completes_without_checkpoint(self):
+        self.cfg['orchestration_control_enabled'] = True
+        self.cfg['auto_chain'] = False
+        teams.enable_team_session(self.sid, self.cfg)
+        for label, files in [
+            ('high_risk', ['src/auth.py']),
+            ('cross_module', ['src/m%d.py' % i for i in range(6)]),
+        ]:
+            with self.subTest(case=label):
+                def worker(role, full_prompt, instruction):
+                    for rel in files:
+                        target = self.workspace / rel
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text('# ' + label + '\n')
+                    return '已完成改动并通过单测。', self.sid
+                with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
+                    team_orchestrator.start_team_turn(
+                        self.board, self.sid, prompt='完成高敏改动 ' + label, worker_executor=worker,
+                    )
+                    deadline = time.monotonic() + 5
+                    while team_orchestrator.is_team_run_active(self.sid) and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                state = teams.get_team_session(self.sid)['state']
+                self.assertNotEqual(state.get('status'), 'paused_checkpoint', state)
+                self.assertIsNone(state.get('checkpoint'))
+                self.assertEqual(state.get('last_turn_outcome'), 'completed', state)
+                gate = bridge.check_auto_merge_delivery_gate(self.sid)
+                self.assertTrue(gate[0], (gate, state.get('async_review_state')))
 
     def test_manual_deploy_override_while_auto_delivery_blocked(self):
         record = dict(session_id='record', repo_root=str(self.workspace), host='codex',
@@ -678,6 +727,46 @@ class OrchestrationIntegrationTests(unittest.TestCase):
             self.assertFalse(worktree_handlers._observe_integration_turn(
                 self.board, Store(), record, True, {}))
         self.assertIn({'orchestration_delivery_blocker': None}, updates)
+
+    def test_stale_turn_and_error_async_review_never_block_delivery_gate(self):
+        from tatai.core import async_code_review
+        with closing(self.store()) as store:
+            store.add_nodes(self.run_id, [TaskNode('done', status=NodeStatus.COMPLETED)])
+            store.update_run(self.run_id, status=RunStatus.COMPLETED,
+                delivery_state=DeliveryState.VERIFIED_DELIVERABLE, meta={'turn_seq': 200})
+        # Stale error or running async review from an earlier turn must not block the new turn.
+        for stale_status in ('error', 'running', 'queued', 'pending'):
+            teams.update_team_state(self.sid, turn_start_seq=200,
+                async_review_state={'job_id': 'old', 'status': stale_status, 'turn_seq': 100})
+            self.assertTrue(bridge.check_auto_merge_delivery_gate(self.sid)[0], stale_status)
+        # Current-turn reviewer infra error (without P0/P1 findings) unlocks preview instead of deadlocking.
+        for err_status in ('error', 'failed'):
+            with closing(self.store()) as store:
+                store.update_run(self.run_id, status=RunStatus.COMPLETED,
+                    delivery_state=DeliveryState.PREVIEW_PENDING_REVIEW,
+                    meta={'turn_seq': 200, 'review_tier': 'async_gated_merge'})
+            teams.update_team_state(self.sid, turn_start_seq=200,
+                async_review_state={'job_id': 'cur', 'status': err_status, 'turn_seq': 200, 'error': 'exit 1'})
+            self.assertTrue(bridge.check_auto_merge_delivery_gate(self.sid)[0], err_status)
+            with closing(self.store()) as store:
+                self.assertEqual(store.get_run(self.run_id).delivery_state, DeliveryState.VERIFIED_DELIVERABLE)
+        # cancel_async_review cleans stale persisted error/running states even without an in-memory thread.
+        teams.update_team_state(self.sid, async_review_state={'job_id': 'orphan', 'status': 'error', 'turn_seq': 200})
+        self.assertFalse(async_code_review.cancel_async_review(self.sid, reason='superseded_by_followup'))
+        self.assertEqual(teams.get_team_session(self.sid)['state']['async_review_state']['status'], 'cancelled')
+        # Restart reconciliation clears orphaned running async reviews.
+        teams.update_team_state(self.sid, status='idle',
+            async_review_state={'job_id': 'orphan-run', 'status': 'running', 'turn_seq': 200})
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        self.assertEqual(teams.get_team_session(self.sid)['state']['async_review_state']['status'], 'cancelled')
+        # Public worktree payload exposes orchestration_delivery_blocker for UI visibility.
+        rec = {'session_id': self.sid, 'repo_root': str(self.workspace), 'worktree_path': str(self.workspace),
+               'branch_name': 'tower/test', 'base_ref': 'tatai-v1', 'base_commit': 'abc', 'host': 'team',
+               'managed_by_tower': True, 'status': 'active', 'size_bytes': 1, 'file_count': 1,
+               'meta': {'orchestration_delivery_blocker': '异步审查未通过，禁止自动合回或部署'}}
+        pub = worktree_handlers.public_worktree(rec, board=self.board)
+        self.assertEqual(pub['orchestration_delivery_blocker'], '异步审查未通过，禁止自动合回或部署')
 
     def test_cleanup_nonempty_parent_is_safe_and_cancelled_future_guarded(self):
         self.init_git()

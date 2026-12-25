@@ -60,11 +60,26 @@ class ViewedMarkersTests(unittest.TestCase):
         self.assertIs(row['unread'], unread)
         self.assertIs(row['unread_viewed'], viewed)
 
+    def assert_receipt(self, response, *, unread=True, viewed=True, stale=False, activity_at=None):
+        status, result = response
+        self.assertEqual(status, 200)
+        self.assertEqual(set(result), {'ok', 'stale', 'unread', 'unread_viewed',
+                                      'viewed_at', 'activity_at', 'content_stamp'})
+        self.assertIs(result['ok'], True)
+        self.assertIs(result['stale'], stale)
+        self.assertIs(result['unread'], unread)
+        self.assertIs(result['unread_viewed'], viewed)
+        self.assertEqual(result['activity_at'], (self.at if unread else 0)
+                         if activity_at is None else activity_at)
+        self.assertEqual(result['viewed_at'], self.board.viewed_markers.get(SID, 0))
+        self.assertEqual(result['content_stamp'], self.row()['content_stamp'])
+        return result
+
     def test_view_survives_restart_and_new_reply_and_manual_read_have_separate_effects(self):
         self.board.read_markers[SID] = self.at - 1
         self.board.save_observed_sessions()
         self.assert_view(self.row())
-        self.assertEqual(self.post(), (200, {'ok': True}))
+        self.assert_receipt(self.post())
         self.assert_view(self.row(), viewed=True)
         self.assertEqual(self.board.read_markers[SID], self.at - 1)
         self.assertTrue(self.board.sessions[SID]['app_unread'])
@@ -75,7 +90,7 @@ class ViewedMarkersTests(unittest.TestCase):
         self.board.record_rollout_event(SID, 'task_started', self.at + 1, turn_id='new-turn')
         self.board.record_rollout_event(SID, 'task_complete', self.at + 2, turn_id='new-turn')
         self.assert_view(self.row())
-        self.assertEqual(self.post(), (200, {'ok': True}))
+        self.assert_receipt(self.post(), activity_at=self.at + 2)
         self.assert_view(self.row(), viewed=True)
         self.assertEqual(self.post('read'), (200, {'ok': True}))
         self.assert_view(self.row(), unread=False)
@@ -87,7 +102,7 @@ class ViewedMarkersTests(unittest.TestCase):
             self.assertEqual(self.post(body=body), (400, {'error': 'invalid request'}))
         self.assertEqual(self.post(sid=OTHER), (404, {'error': 'task not observed'}))
         self.board.sessions[SID]['app_unread'] = False
-        self.assertEqual(self.post(), (200, {'ok': True}))
+        self.assert_receipt(self.post(), unread=False, viewed=False)
         self.assertEqual(self.board.viewed_markers, {})
 
     def test_completed_team_on_running_host_can_be_viewed_without_marking_read(self):
@@ -100,7 +115,7 @@ class ViewedMarkersTests(unittest.TestCase):
                 patch.object(teams, 'get_team_session', return_value=team_info), \
                 patch.object(teams, 'serialize_team_session', return_value=public):
             self.assert_view(self.row())
-            self.assertEqual(self.post(), (200, {'ok': True}))
+            self.assert_receipt(self.post())
             self.assertEqual(self.board.viewed_markers[SID], self.at)
             self.assert_view(self.row(), viewed=True)
         self.assertEqual(self.board.read_markers[SID], self.at - 1)
@@ -175,9 +190,148 @@ class ViewedMarkersTests(unittest.TestCase):
         sid = worktree_integrator.integrator_session_id(repo)
         self.board.worktree_store.upsert_repo_integrator(repo, sid, title='集成与发布', host='codex')
         self.assert_view(self.row(sid))
-        self.assertEqual(self.post(sid=sid), (200, {'ok': True}))
+        status, result = self.post(sid=sid)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(result), {'ok', 'stale', 'unread', 'unread_viewed',
+                                      'viewed_at', 'activity_at', 'content_stamp'})
+        self.assertIs(result['ok'], True)
+        self.assertIs(result['stale'], False)
+        self.assertIs(result['unread'], True)
+        self.assertIs(result['unread_viewed'], True)
+        self.assertEqual(result['viewed_at'], self.board.viewed_markers[sid])
+        self.assertEqual(result['activity_at'], self.row(sid)['last_activity_at'])
+        self.assertEqual(result['content_stamp'], self.row(sid)['content_stamp'])
         self.assert_view(self.row(sid), viewed=True)
         self.assertEqual(self.board.read_markers, {})
+
+    def test_handoff_with_pending_question_or_approval_uses_list_projection(self):
+        self.board.sessions[SID]['handoff_report_pending'] = True
+        for awaiting in ('question', 'approval'):
+            with self.subTest(awaiting=awaiting):
+                self.board.viewed_markers.clear()
+                questions = {'pending': [{'id': 'choice'}], 'connected': True} if awaiting == 'question' else None
+                tickets = [{'session_id': SID}] if awaiting == 'approval' else []
+                with patch.object(routes, '_find_session_questions', return_value=(SID, questions, None)), \
+                        patch.object(routes, 'board_approvals') as approvals:
+                    approvals.return_value.pending.return_value = tickets
+                    self.assert_view(self.row())
+                    self.assert_receipt(self.post())
+                    self.assert_view(self.row(), viewed=True)
+                    self.assertNotIn('_unread_activity_at', self.row())
+        self.assertEqual(self.board.read_markers, {})
+        self.assertTrue(self.board.sessions[SID]['app_unread'])
+
+    def test_content_stamp_rejects_previous_turn_without_consuming_new_reply(self):
+        old_stamp = self.row()['content_stamp']
+        self.board.record_rollout_event(SID, 'task_started', self.at + 1, turn_id='next')
+        self.board.record_rollout_event(SID, 'task_complete', self.at + 2, turn_id='next')
+        latest = self.row()['content_stamp']
+        self.assertNotEqual(latest, old_stamp)
+        self.assert_receipt(self.post(body=json.dumps({'content_stamp': old_stamp}).encode()),
+                            viewed=False, stale=True, activity_at=self.at + 2)
+        self.assertEqual(self.board.viewed_markers, {})
+        self.assert_view(self.row())
+        self.assert_receipt(self.post(body=json.dumps({'content_stamp': latest}).encode()),
+                            activity_at=self.at + 2)
+        self.assert_view(self.row(), viewed=True)
+
+    def test_running_or_read_session_does_not_write_viewed_marker(self):
+        for changes in ({'status': 'running'}, {'app_unread': False}):
+            with self.subTest(changes=changes):
+                self.board.sessions[SID].update(status='completed', app_unread=True)
+                self.board.sessions[SID].update(changes)
+                with patch.object(storage, 'save_viewed_marker', wraps=storage.save_viewed_marker) as save:
+                    self.assert_receipt(self.post(), unread=False, viewed=False)
+                    save.assert_not_called()
+                self.assertEqual(self.board.viewed_markers, {})
+                self.assertEqual(storage.load_viewed_markers(self.data), {})
+
+    def test_content_stamp_request_validation_and_legacy_empty_values(self):
+        for stamp in (7, [], {}, True):
+            with self.subTest(stamp=stamp):
+                self.assertEqual(self.post(body=json.dumps({'content_stamp': stamp}).encode()),
+                                 (400, {'error': 'invalid request'}))
+        self.assertEqual(self.board.viewed_markers, {})
+        for stamp in (None, ''):
+            self.assert_receipt(self.post(body=json.dumps({'content_stamp': stamp}).encode()))
+
+    def test_deploy_warning_changes_content_stamp_and_requires_new_view(self):
+        repo, checkout = self.data / 'repo', self.data / 'checkout'
+        self.board.sessions[SID]['cwd'] = str(checkout)
+        store = self.board.worktree_store
+        store.create_worktree(
+            SID, repo_root=str(repo), worktree_path=str(checkout), host='codex',
+            branch_name='tower/test', base_ref='main', base_commit='a' * 40,
+            managed_by_tower=True, status='active',
+        )
+        self.assert_receipt(self.post())
+        old_stamp = self.row()['content_stamp']
+        for offset in (1, 2):
+            warning = {'at': self.at + offset, 'message': '需要处理发布交接'}
+            store.update_worktree_meta(SID, {'deploy_handoff_warning': warning})
+            latest = self.row()['content_stamp']
+            self.assertNotEqual(latest, old_stamp)
+            self.assert_view(self.row())
+            self.assert_receipt(self.post(body=json.dumps({'content_stamp': old_stamp}).encode()),
+                                stale=True, viewed=False, activity_at=warning['at'])
+            self.assert_receipt(self.post(body=json.dumps({'content_stamp': latest}).encode()),
+                                activity_at=warning['at'])
+            self.assert_view(self.row(), viewed=True)
+            old_stamp = latest
+        self.assertEqual(self.board.read_markers, {})
+
+    def test_direct_integrator_viewed_contract_matches_board(self):
+        repo = str(self.data / 'repo')
+        sid = worktree_integrator.integrator_session_id(repo)
+        self.board.worktree_store.upsert_repo_integrator(repo, sid, title='集成与发布', host='codex')
+        stamp = self.row(sid)['content_stamp']
+        stale = worktree_integrator.mark_viewed_detail(self.board, sid, expected_stamp='old')
+        self.assertTrue(stale['stale'])
+        self.assertFalse(stale['unread_viewed'])
+        self.assertNotIn(sid, self.board.viewed_markers)
+        detail = worktree_integrator.mark_viewed_detail(self.board, sid, expected_stamp=stamp)
+        self.assertTrue(detail['unread_viewed'])
+        self.assertTrue(worktree_integrator.mark_viewed(self.board, sid))
+        self.assertIsNone(worktree_integrator.mark_viewed_detail(self.board, OTHER))
+
+    def test_nonvisible_observed_session_returns_honest_noop_and_unknown_returns_none(self):
+        with patch.object(routes, '_session_summary_rows', return_value=[]), \
+                patch.object(storage, 'save_viewed_marker') as save:
+            self.assertEqual(routes.project_session_viewed_target(self.board, SID),
+                             {'unread': False, 'activity_at': 0.0, 'content_stamp': None})
+            self.assertEqual(self.board.mark_viewed_detail(SID),
+                             {'ok': True, 'stale': False, 'unread': False, 'unread_viewed': False,
+                              'viewed_at': 0, 'activity_at': 0.0, 'content_stamp': None})
+            self.assertTrue(self.board.mark_viewed(SID))
+            self.assertIsNone(routes.project_session_viewed_target(self.board, OTHER))
+            self.assertFalse(self.board.mark_viewed(OTHER))
+            save.assert_not_called()
+
+    def test_viewed_target_helper_reuses_projection_and_retains_explicit_task_support(self):
+        from tatai.web.handlers import worktree
+
+        target = {'unread': True, 'activity_at': self.at, 'content_stamp': 'current'}
+        with patch.object(routes, 'project_session_viewed_target', return_value=target) as project:
+            self.assertEqual(worktree.viewed_target_activity_at(self.board, SID), self.at)
+            project.assert_called_once_with(self.board, SID)
+        with patch.object(routes, 'project_session_viewed_target', return_value=None):
+            self.assertIsNone(worktree.viewed_target_activity_at(self.board, OTHER))
+        task = dict(self.board.sessions[SID], is_repo_integrator=True)
+        self.assertEqual(worktree.viewed_target_activity_at(self.board, SID, task=task), self.at)
+
+    def test_viewed_repeated_confirmation_is_idempotent_and_zero_activity_does_not_write(self):
+        self.assert_receipt(self.post())
+        sequence = self.board.event_seq
+        self.assert_receipt(self.post())
+        self.assertEqual(self.board.event_seq, sequence)
+        target = {'unread': True, 'activity_at': 0.0, 'content_stamp': 'current'}
+        with patch.object(routes, 'project_session_viewed_target', return_value=target), \
+                patch.object(storage, 'save_viewed_marker') as save:
+            result = self.board.mark_viewed_detail(SID)
+            self.assertFalse(result['unread'])
+            self.assertFalse(result['unread_viewed'])
+            self.assertEqual(result['viewed_at'], self.at)
+            save.assert_not_called()
 
     def test_viewed_route_is_allowed_for_paired_remote_devices(self):
         path = f'/api/sessions/{SID}/viewed'

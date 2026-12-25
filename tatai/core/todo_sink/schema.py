@@ -5,7 +5,7 @@ import json
 import re
 import time
 import unicodedata
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 from uuid import uuid4
 
 from .config import validate_http_url
@@ -14,6 +14,7 @@ SCHEMA_VERSION = 1
 VALID_NODES = frozenset({'mac', 'devbox'})
 VALID_EVENT_TYPES = frozenset({'upsert', 'close', 'fact'})
 VALID_TIERS = frozenset({'action_now', 'watching'})
+VALID_SESSION_STATUSES = frozenset({'running', 'waiting_confirmation', 'watching', 'completed', 'idle'})
 UPSERT_TRIGGER_REASONS = frozenset({
     'waiting_confirmation', 'deploy_blocked', 'deploy_in_progress', 'async_watch', 'session_followup', 'external_watch',
 })
@@ -21,7 +22,7 @@ CLOSE_TRIGGER_REASONS = frozenset({
     'user_replied', 'deploy_settled', 'watch_completed', 'session_archived',
     'user_abandoned', 'superseded', 'l4_or_excluded',
 })
-FACT_TRIGGER_REASONS = frozenset({'session_completed_fact'})
+FACT_TRIGGER_REASONS = frozenset({'session_completed_fact', 'session_progress_fact'})
 TRIGGER_REASONS = UPSERT_TRIGGER_REASONS | CLOSE_TRIGGER_REASONS | FACT_TRIGGER_REASONS
 MAX_BATCH_EVENTS = 50
 MAX_REQUEST_BYTES = 256 * 1024
@@ -43,13 +44,15 @@ _REQUIRED = frozenset({
     'title', 'summary', 'trigger_reason', 'source_url', 'project_name', 'occurred_at',
     'is_l4', 'is_self_meta',
 })
-_OPTIONAL = frozenset({'topic_id', 'entity_anchors', 'mr_urls', 'settings_deploy_urls'})
+_OPTIONAL = frozenset({'topic_id', 'entity_anchors', 'mr_urls', 'settings_deploy_urls', 'uggt_urls', 'session_status'})
 _UPSERT_FIELDS = frozenset({'tier', 'next_action', 'watch_condition'})
 _REDACTED_FIELDS = {'title': 'Excluded session', 'summary': '', 'project_name': 'excluded'}
 _REDACTED_CLOSE_REASON = 'Session excluded from Todo sync'
 _UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.I)
+_UGGT_ID = re.compile(r'agt_[a-zA-Z0-9]+', re.ASCII)
+_BARE_UGGT_ID = re.compile(r'(?<![a-zA-Z0-9_])(agt_[a-f0-9]{16,32})(?![a-zA-Z0-9_])', re.ASCII)
 _ANCHOR_ID = r'[a-z0-9][a-z0-9._-]*'
-_ANCHOR = re.compile(rf'(?<![\w.-])(libra|mr|meego|topic|settings_deploy):({_ANCHOR_ID})', re.I | re.ASCII)
+_ANCHOR = re.compile(rf'(?<![\w.-])(libra|mr|meego|topic|settings_deploy|uggt):({_ANCHOR_ID})', re.I | re.ASCII)
 _URL = re.compile(r"""https?://[^\s<>"'`\[\]{}，。；！？、）】》]+""", re.I)
 _CODEBASE_HOSTS = frozenset({'code.byted.org', 'codebase.byted.org', 'codebase.bytedance.net'})
 _MR_PATH = re.compile(r'/(?:[^/]+/){2,}merge_requests/[0-9]+/?')
@@ -70,7 +73,7 @@ def build_source_url(ui_base_url, session_id, *, sanitized=False):
         raise ValueError('invalid session ID')
     if _UUID.fullmatch(session_id):
         return f'{base}/tasks/{session_id}'
-    return f'{base}/?session={quote(session_id, safe="")}'
+    return f'{base}/?task={quote(session_id, safe="")}'
 
 
 _WATCH_ANCHOR = re.compile(r'(libra|mr|settings_deploy):[0-9]+', re.ASCII)
@@ -133,15 +136,76 @@ def extract_settings_deploy_urls(*texts):
                              for url in _text_urls(text) if _is_settings_deploy_url(url)))
 
 
+def _uggt_task_id(url):
+    if not validate_http_url(url) or '#' in url or '@' in url:
+        return None
+    parts = urlsplit(url)
+    host = (parts.hostname or '').lower()
+    if host != 'uggt.bytedance.net' or parts.path.rstrip('/') != '/workbench':
+        return None
+    if _CREDENTIAL.search(parts.query):
+        return None
+    tasks = parse_qs(parts.query, keep_blank_values=True).get('task')
+    if not tasks or len(tasks) != 1 or not _UGGT_ID.fullmatch(tasks[0]):
+        return None
+    return tasks[0]
+
+
+def _is_uggt_url(url):
+    return _uggt_task_id(url) is not None
+
+
+def extract_uggt_urls(*texts):
+    order = []
+    by_id = {}
+    for text in texts:
+        if not isinstance(text, str):
+            continue
+        occurrences = []
+        url_spans = []
+        for match in _URL.finditer(text):
+            url_spans.append((match.start(), match.end()))
+            url = match.group().rstrip('.,;:!?)')
+            task_id = _uggt_task_id(url)
+            if task_id:
+                occurrences.append((match.start(), 0, task_id, url, True))
+        for match in _BARE_UGGT_ID.finditer(text):
+            if any(start <= match.start() < end for start, end in url_spans):
+                continue
+            task_id = match.group(1)
+            occurrences.append((
+                match.start(),
+                1,
+                task_id,
+                f'http://uggt.bytedance.net/workbench?task={task_id}',
+                False,
+            ))
+        for _, _, task_id, url, is_explicit in sorted(occurrences, key=lambda item: (item[0], item[1])):
+            if task_id not in by_id:
+                order.append(task_id)
+                by_id[task_id] = (url, is_explicit)
+            elif is_explicit and not by_id[task_id][1]:
+                by_id[task_id] = (url, True)
+    return [by_id[task_id][0] for task_id in order]
+
+
 def extract_entity_anchors(*texts, topic_id=None):
     anchors = []
     for text in texts:
         if not isinstance(text, str):
             continue
-        found = [(m.start(), m.group(1).lower() + ':' + m.group(2).rstrip('.'))
-                 for m in _ANCHOR.finditer(text)
-                 if m.group(1).lower() != 'settings_deploy' or m.group(2).isdigit()]
+        found = []
+        for m in _ANCHOR.finditer(text):
+            kind = m.group(1).lower()
+            value = m.group(2).rstrip('.')
+            if kind == 'settings_deploy' and not value.isdigit():
+                continue
+            if kind == 'uggt' and not _UGGT_ID.fullmatch(value):
+                continue
+            found.append((m.start(), f'{kind}:{value}'))
+        url_spans = []
         for match in _URL.finditer(text):
+            url_spans.append((match.start(), match.end()))
             url = match.group().rstrip('.,;:!?)')
             if _is_mr_url(url):
                 found.append((match.start(), 'mr:' + re.search(r'/merge_requests/([0-9]+)', url).group(1)))
@@ -151,6 +215,14 @@ def extract_entity_anchors(*texts, topic_id=None):
                     found.append((match.start(), 'libra:' + flight.group(1)))
             elif _is_settings_deploy_url(url):
                 found.extend((match.start(), 'settings_deploy:' + value) for value in _settings_ids(url))
+            else:
+                task_id = _uggt_task_id(url)
+                if task_id:
+                    found.append((match.start(), f'uggt:{task_id}'))
+        for match in _BARE_UGGT_ID.finditer(text):
+            if any(start <= match.start() < end for start, end in url_spans):
+                continue
+            found.append((match.start(), f'uggt:{match.group(1)}'))
         anchors.extend(value for _, value in sorted(found, key=lambda item: item[0]))
     if isinstance(topic_id, str) and re.fullmatch(_ANCHOR_ID, topic_id, re.I | re.ASCII):
         anchors.append(f'topic:{topic_id}')
@@ -230,7 +302,7 @@ def _common_event(event_type, *, node, session_id, event_seq, trigger_reason, ti
                   summary='', project_name='', source_url=None, ui_base_url=None,
                   event_id=None, occurred_at=None, is_l4=False, is_self_meta=False,
                   topic_id=None, entity_anchors=None, mr_urls=None, settings_deploy_urls=None,
-                  canonical_key=None):
+                  uggt_urls=None, session_status=None, canonical_key=None):
     event = {
         'event_type': event_type, 'node': node, 'session_id': session_id,
         'canonical_key': canonical_key_for(node, session_id) if canonical_key is None else canonical_key, 'event_seq': event_seq,
@@ -245,11 +317,13 @@ def _common_event(event_type, *, node, session_id, event_seq, trigger_reason, ti
     if topic_id is not None:
         event['topic_id'] = topic_id
     for name, values in (('entity_anchors', entity_anchors), ('mr_urls', mr_urls),
-                         ('settings_deploy_urls', settings_deploy_urls)):
+                         ('settings_deploy_urls', settings_deploy_urls), ('uggt_urls', uggt_urls)):
         if values is not None:
             if not isinstance(values, (list, tuple)) or not all(isinstance(v, str) for v in values):
                 raise ValueError(f'invalid {name}')
             event[name] = list(dict.fromkeys(values))
+    if session_status is not None:
+        event['session_status'] = session_status
     if event_type == 'fact':
         if not project_name:
             event.pop('project_name')
@@ -321,7 +395,7 @@ def validate_event(event):
     if (('source_url' in event and not validate_http_url(event['source_url']))
             or type(event['is_l4']) is not bool or type(event['is_self_meta']) is not bool):
         raise ValueError('invalid source or exclusion flags')
-    for name in ('entity_anchors', 'mr_urls', 'settings_deploy_urls'):
+    for name in ('entity_anchors', 'mr_urls', 'settings_deploy_urls', 'uggt_urls'):
         if name in event and (not isinstance(event[name], list)
                               or not all(isinstance(v, str) for v in event[name])):
             raise ValueError('invalid optional list')
@@ -397,13 +471,21 @@ def validate_event(event):
         anchors = event['entity_anchors']
         if not isinstance(anchors, list) or any(
             not isinstance(anchor, str) or not _ANCHOR.fullmatch(anchor)
-            or anchor.split(':', 1)[0] not in ('libra', 'mr', 'meego', 'topic', 'settings_deploy')
-            or (anchor.startswith('settings_deploy:') and not _WATCH_ANCHOR.fullmatch(anchor)) for anchor in anchors
+            or anchor.split(':', 1)[0] not in ('libra', 'mr', 'meego', 'topic', 'settings_deploy', 'uggt')
+            or (anchor.startswith('settings_deploy:') and not _WATCH_ANCHOR.fullmatch(anchor))
+            or (anchor.startswith('uggt:') and not _UGGT_ID.fullmatch(anchor.split(':', 1)[1]))
+            for anchor in anchors
         ):
             raise ValueError('invalid entity anchors')
-    for name, validator in (('mr_urls', _is_mr_url), ('settings_deploy_urls', _is_settings_deploy_url)):
+    for name, validator in (('mr_urls', _is_mr_url), ('settings_deploy_urls', _is_settings_deploy_url),
+                            ('uggt_urls', _is_uggt_url)):
         if name in event and (not isinstance(event[name], list) or not all(validator(url) for url in event[name])):
             raise ValueError('invalid URLs')
+    if 'session_status' in event and (
+        not isinstance(event['session_status'], str)
+        or event['session_status'] not in VALID_SESSION_STATUSES
+    ):
+        raise ValueError('invalid session status')
     return event
 
 

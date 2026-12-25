@@ -2035,7 +2035,7 @@ test('accepted integrator follow-up removes only its optimistic item and refresh
   vm.runInContext(legacy('followups.js'), context);
   await context.sendFollowup(item);
   assert.deepEqual(requests, [{url: '/api/sessions/integrator/followup', method: 'POST', body: {
-    prompt: '排查推送失败', client_request_id: 'current', image_ids: [], model: 'sonnet', effort: 'high',
+    input_origin: 'board', prompt: '排查推送失败', client_request_id: 'current', image_ids: [], model: 'sonnet', effort: 'high',
   }}]);
   assert.deepEqual(optimistic, [retained]);
   assert.deepEqual(refreshed, ['overview', 'timeline']);
@@ -2415,4 +2415,21 @@ test('pre-merge callback omits batch identifiers and an older blocked batch stil
   await detail.findAll(withText('button', '取消自动回调'))[0].fire('click');
   assert.deepEqual(requests.find(request => request.method === 'POST').body, {action: 'cancel'});
   assert.equal(detail.findAll(withText('button', '恢复自动回调'))[0].disabled, false);
+});
+
+test('orchestration_delivery_blocker surfaces as a visible alert and clears when released', () => {
+  const blocker = '存在未解决的 P0/P1 审查告警';
+  const task = {session_id: 'gated', status: 'completed', worktree: {
+    managed_by_tower: true, status: 'active',
+    orchestration_delivery_blocker: blocker,
+  }};
+  const {context, detail} = setup(() => reply({ok: true}), task);
+  context.renderWorktreeDetail(task);
+  const alerts = detail.findAll(matchesClass('worktree-alert'));
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].attributes.role, 'alert');
+  assert.match(alerts[0].textContent, /自动合回\/部署等待放行：存在未解决的 P0\/P1 审查告警/);
+  task.worktree.orchestration_delivery_blocker = null;
+  context.renderWorktreeDetail(task);
+  assert.equal(detail.findAll(matchesClass('worktree-alert')).length, 0);
 });

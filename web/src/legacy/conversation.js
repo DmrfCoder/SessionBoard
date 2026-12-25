@@ -999,6 +999,62 @@ function readMatches(task,entry){
   return !!task&&task.status===entry.status&&(task.content_stamp||null)===entry.stamp
 }
 
+function viewedTaskActivityAt(task){return Number(task?.last_activity_at||task?.updated_at||0)}
+function viewedMatches(task,entry){
+  if(entry.activityAt===undefined)return readMatches(task,entry);
+  const act=viewedTaskActivityAt(task);
+  return readMatches(task,entry)&&(act===entry.activityAt||(entry.activityAt>0&&act>0&&act<=entry.activityAt))
+}
+let selectedViewIntent=null;
+let mobileViewedReconcile=null;
+function clearSelectedViewIntent(){selectedViewIntent=null}
+function setSelectedViewIntent(id,{explicit=false}={}){
+  selectedViewIntent=id?{id,scope:readScope(),generation:selectionGeneration,mode:explicit?'explicit':'passive',
+    pendingInitialView:explicit,staleRetries:0}:null
+}
+function isDetailViewVisible(){
+  return !(typeof isShareGuest==='function'&&isShareGuest())&&!draft&&!!selected&&
+    globalThis.document?.visibilityState!=='hidden'&&
+    (!(typeof isMobileLayout==='function'&&isMobileLayout())||!!$('shell')?.classList?.contains?.('mobile-detail'))
+}
+function isConversationReadyForViewed(task){
+  return !syncFailed&&shownRevision>=0&&(task?.content_stamp?shownStamp===task.content_stamp:
+    !(typeof messagesLoading!=='undefined'&&messagesLoading)&&!(typeof sessionInitialSyncPending!=='undefined'&&sessionInitialSyncPending))
+}
+function selectedViewIntentMatches(id){
+  return !!selectedViewIntent&&selectedViewIntent.id===id&&selectedViewIntent.scope===readScope()&&selectedViewIntent.generation===selectionGeneration
+}
+function hasActiveViewingAuthority(id){
+  return isDetailViewVisible()&&((typeof isMobileLayout==='function'&&isMobileLayout())||
+    (selectedViewIntentMatches(id)&&selectedViewIntent.pendingInitialView))
+}
+function settleSelectedViewIntent(id,scope=readScope(),generation=typeof selectionGeneration==='number'?selectionGeneration:null){
+  if(selectedViewIntent&&selectedViewIntent.id===id&&selectedViewIntent.scope===scope&&selectedViewIntent.generation===generation){
+    selectedViewIntent.pendingInitialView=false;selectedViewIntent.staleRetries=0
+  }
+}
+function settleStableSelectedViewIntent(task){
+  if((typeof isMobileLayout==='function'&&isMobileLayout())||(typeof tasksHydratedFromCache!=='undefined'&&tasksHydratedFromCache))return;
+  if(task&&(!task.unread||task.unread_viewed)&&typeof taskNeedsLiveMessageSync==='function'&&
+    !taskNeedsLiveMessageSync(task)&&isConversationReadyForViewed(task))settleSelectedViewIntent(selected)
+}
+function syncSelectedViewedState(){
+  if(!isDetailViewVisible()||!hasActiveViewingAuthority(selected))return;
+  const task=tasks.find(item=>item.session_id===selected);
+  if(task?.unread&&!task.unread_viewed&&isConversationReadyForViewed(task))void markViewed(selected)
+}
+function activateConversationViewing(){
+  if((typeof isMobileLayout==='function'&&isMobileLayout())||!isDetailViewVisible())return;
+  const task=tasks.find(item=>item.session_id===selected);
+  if(task?.unread&&!task.unread_viewed&&isConversationReadyForViewed(task)){
+    setSelectedViewIntent(selected,{explicit:true});syncSelectedViewedState()
+  }
+}
+if(typeof $==='function'){
+  for(const event of ['pointerdown','wheel','touchstart'])$('conversation')?.addEventListener?.(event,activateConversationViewing,{passive:true});
+  $('prompt')?.addEventListener?.('focus',activateConversationViewing)
+}
+
 function applyMarkedReadStamps(items,scope=readScope(),authoritative=true,startedAt=Date.now()){
   for(const [key,entry] of markedReadStamps){
     if(entry.scope===scope&&entry.settled&&startedAt>=entry.expiresAt)markedReadStamps.delete(key);
@@ -1023,9 +1079,9 @@ function applyMarkedViewedStamps(items,scope=readScope(),authoritative=true,star
     const key=scope+task.session_id;
     const entry=markedViewedStamps.get(key);
     if(!entry)return task;
-    const matches=readMatches(task,entry);
+    const matches=viewedMatches(task,entry);
     if(authoritative&&startedAt>=entry.openedAt&&(
-      !matches||!task.unread||task.unread_viewed||startedAt>=entry.expiresAt
+      !matches||!task.unread||task.unread_viewed||(entry.confirmed&&startedAt>=entry.expiresAt)
     )){
       markedViewedStamps.delete(key);
       return task
@@ -1037,7 +1093,7 @@ function applyMarkedViewedStamps(items,scope=readScope(),authoritative=true,star
 function confirmedViewedSnapshot(task,scope=readScope()){
   if(!task?.unread)return task?.unread_viewed?{...task,unread_viewed:false}:task;
   const entry=markedViewedStamps.get(scope+task.session_id);
-  return entry&&readMatches(task,entry)&&!task.unread_viewed?{...task,unread_viewed:true}:task
+  return entry&&viewedMatches(task,entry)&&!task.unread_viewed?{...task,unread_viewed:true}:task
 }
 
 function confirmedReadSnapshot(task,scope=readScope()){
@@ -1052,12 +1108,13 @@ function redrawMarkedViews(){
 }
 
 function rememberViewed(task,scope){
-  const entry={stamp:task.content_stamp||null,status:task.status,openedAt:Date.now(),expiresAt:Infinity};
+  const entry={scope,id:task.session_id,stamp:task.content_stamp||null,status:task.status,activityAt:viewedTaskActivityAt(task),
+    openedAt:Date.now(),expiresAt:Infinity,confirmed:false,needsSync:true};
   markedViewedStamps.set(scope+task.session_id,entry);
   task.unread_viewed=true;
   if(typeof updateComputerSnapshotTask==='function'){
     updateComputerSnapshotTask(scope,task.session_id,item=>{
-      if(item.unread&&readMatches(item,entry))item.unread_viewed=true
+      if(item.unread&&viewedMatches(item,entry))item.unread_viewed=true
     })
   }
   if(typeof saveSessionListSnapshot==='function')saveSessionListSnapshot();
@@ -1081,7 +1138,10 @@ function syncScopedSessionReads(){
       const task=tasks.find(item=>item.session_id===data.id);
       const key=data.scope+data.id;
       if(data.kind==='viewed'){
-        if(readMatches(task,data)&&task.unread&&!task.unread_viewed)rememberViewed(task,data.scope);
+        if(viewedMatches(task,data)&&task.unread&&!task.unread_viewed){
+          const entry=rememberViewed(task,data.scope);
+          entry.confirmed=true;entry.needsSync=false;entry.expiresAt=Date.now()+READ_SETTLE_MS
+        }
         return
       }
       if(readMatches(task,data)&&task.unread&&!markedReadStamps.has(key)){
@@ -1099,24 +1159,86 @@ function syncScopedSessionReads(){
   return scopedReadChannel
 }
 
-async function markViewed(id){
+function revokeViewedEntry(key,entry){
+  if(markedViewedStamps.get(key)!==entry)return;
+  markedViewedStamps.delete(key);
+  if(entry.scope===readScope()){
+    const task=tasks.find(item=>item.session_id===entry.id);
+    if(viewedMatches(task,entry))task.unread_viewed=false
+  }
+  if(typeof updateComputerSnapshotTask==='function')updateComputerSnapshotTask(entry.scope,entry.id,item=>{
+    if(viewedMatches(item,entry))item.unread_viewed=false
+  });
+  if(typeof saveSessionListSnapshot==='function')saveSessionListSnapshot();
+  if(entry.scope===readScope())redrawMarkedViews()
+}
+async function markViewed(id,{retry=false}={}){
   if(typeof isShareGuest==='function'&&isShareGuest())return;
-  const task=tasks.find(item=>item.session_id===id);
-  if(!task?.unread||task.unread_viewed)return;
-  const scope=readScope(),key=scope+id;
+  const task=tasks.find(item=>item.session_id===id),scope=readScope(),key=scope+id;
+  const generation=typeof selectionGeneration==='number'?selectionGeneration:null;
+  let entry=markedViewedStamps.get(key);
+  if(!task?.unread||(!retry&&task.unread_viewed))return;
   const pending=viewingIds.get(key);
-  if(pending&&readMatches(task,pending))return;
-  const entry=rememberViewed(task,scope);
+  if(pending&&viewedMatches(task,pending))return;
+  if(retry){if(!entry?.needsSync||!viewedMatches(task,entry))return}
+  else entry=rememberViewed(task,scope);
   viewingIds.set(key,entry);
-  try{syncScopedSessionReads()?.postMessage({kind:'viewed',scope,id,stamp:entry.stamp,status:entry.status})}catch(e){}
+  let reconcile=false;
   try{
     const response=await fetch('/api/sessions/'+id+'/viewed',{
-      method:'POST',headers:{'Content-Type':'application/json'},body:'{}',signal:globalThis.AbortSignal?.timeout?.(20000)
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:entry.stamp?JSON.stringify({content_stamp:entry.stamp}):'{}',signal:globalThis.AbortSignal?.timeout?.(20000)
     });
-    if(response?.ok)entry.expiresAt=Date.now()+READ_SETTLE_MS;
-    // Older peers and temporary failures retain the local viewed state for this turn.
-  }catch(e){}finally{
-    if(viewingIds.get(key)===entry)viewingIds.delete(key)
+    if(response?.status===404){
+      entry.needsSync=false;entry.legacyUnsupported=true;entry.expiresAt=Infinity;
+      settleSelectedViewIntent(id,scope,generation);return
+    }
+    if(!response?.ok)throw Error('HTTP '+response?.status);
+    let data={};
+    if(typeof response.text==='function'){
+      const body=await response.text();
+      try{data=JSON.parse(body)}catch(e){/* Legacy peers may return an empty or non-JSON 200. */}
+    }else if(typeof response.json==='function'){
+      try{data=await response.json()}catch(e){/* Legacy empty 200 response. */}
+    }
+    if(data?.unread_viewed===false){
+      revokeViewedEntry(key,entry);
+      if(data.stale===true&&scope===readScope()&&selected===id&&generation===selectionGeneration&&isDetailViewVisible()){
+        let intent=selectedViewIntentMatches(id)?selectedViewIntent:null;
+        if(typeof isMobileLayout==='function'&&isMobileLayout()){
+          if(!mobileViewedReconcile||mobileViewedReconcile.scope!==scope||mobileViewedReconcile.id!==id||mobileViewedReconcile.generation!==generation){
+            mobileViewedReconcile={scope,id,generation,staleRetries:0}
+          }
+          intent=mobileViewedReconcile
+        }
+        if(intent&&intent.staleRetries<2){intent.staleRetries++;reconcile=true}
+      }
+      return
+    }
+    entry.confirmed=true;entry.needsSync=false;entry.expiresAt=Date.now()+READ_SETTLE_MS;
+    // Broadcast only confirmed state; a failed optimistic view must not leak to another tab.
+    try{syncScopedSessionReads()?.postMessage({kind:'viewed',scope,id,stamp:entry.stamp,status:entry.status,activityAt:entry.activityAt})}catch(e){}
+    settleSelectedViewIntent(id,scope,generation)
+  }catch(e){entry.needsSync=true;entry.confirmed=false;entry.expiresAt=Infinity}
+  finally{
+    if(viewingIds.get(key)===entry)viewingIds.delete(key);
+    if(reconcile){
+      void (async()=>{
+        if(typeof refresh==='function')await refresh();
+        if(scope!==readScope()||selected!==id||generation!==selectionGeneration)return;
+        if(typeof refreshMessages==='function')await refreshMessages();
+        syncSelectedViewedState()
+      })().catch(()=>{})
+    }
+  }
+}
+function flushPendingViewedSync(){
+  const scope=readScope();
+  for(const [key,entry] of markedViewedStamps){
+    if(entry.scope!==scope||!entry.needsSync)continue;
+    const task=tasks.find(item=>item.session_id===entry.id);
+    if(!task||!task.unread||!viewedMatches(task,entry)){revokeViewedEntry(key,entry);continue}
+    void markViewed(entry.id,{retry:true})
   }
 }
 
@@ -1153,7 +1275,7 @@ function markRead(id,{quiet=false,redraw=true}={}){
       return true
     }catch(error){
       markedReadStamps.delete(key);
-      if(previousViewed&&readMatches(task,previousViewed)&&!markedViewedStamps.has(key)){
+      if(previousViewed&&viewedMatches(task,previousViewed)&&!markedViewedStamps.has(key)){
         markedViewedStamps.set(key,previousViewed)
       }
       if(scope===readScope()){

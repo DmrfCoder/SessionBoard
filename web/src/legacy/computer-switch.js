@@ -621,6 +621,7 @@ function handleComputerSwitched(detail){
   if(typeof renderDraftDock==='function')renderDraftDock();
 
   // Isolate per-computer DOM node caches so previous computer's bubbles/blob URLs never bleed over.
+  if(typeof clearSelectedViewIntent==='function')clearSelectedViewIntent();
   selectionGeneration++;
   if(typeof cancelConversationLoading==='function')cancelConversationLoading();
   messageNodes.clear();
@@ -682,6 +683,7 @@ function handleComputerSwitched(detail){
     if(totalEl)totalEl.textContent=String(ordinary.length);
     if(runEl)runEl.textContent=String(ordinary.filter(x=>x.status==='running'||x.status==='launching'||x.is_draft_creating).length);
     selected=null;
+    if(typeof clearSelectedViewIntent==='function')clearSelectedViewIntent();
     listSignature='';
     renderList();
     if(list&&snap?.listScrollTop)list.scrollTop=snap.listScrollTop;
@@ -690,9 +692,9 @@ function handleComputerSwitched(detail){
     const wanted=liveMirror?primaryBackgroundTask({tasks:realTasks,selected:snap.selected})?.session_id
       :restoredSelection?.session_id||realTasks.find(task=>!task.board_archived)?.session_id||realTasks[0]?.session_id;
     if(targetSessionId){
-      select(targetSessionId,true,{skipNetworkIfFresh:liveMirror});
+      select(targetSessionId,true,{skipNetworkIfFresh:liveMirror,explicitView:true});
     }else if(wanted&&matchMedia('(min-width:761px)').matches){
-      select(wanted,false,{skipNetworkIfFresh:true});
+      select(wanted,false,{skipNetworkIfFresh:true,explicitView:false});
     }else{
       select(null,false);
     }
@@ -719,9 +721,10 @@ function handleComputerSwitched(detail){
       searchToggle.setAttribute('aria-expanded','false');
       searchToggle.classList?.remove?.('is-open','has-query');
     }
+    if(typeof clearSelectedViewIntent==='function')clearSelectedViewIntent();
     const targetName=detail.next?.name||'远程电脑';
     if(targetSessionId){
-      select(targetSessionId,true);
+      select(targetSessionId,true,{explicitView:true});
       if(typeof loadingListNode==='function')list.replaceChildren(loadingListNode('正在连接「'+targetName+'」…'));
       else renderComputerLoadingSkeleton();
     }else{

@@ -47,7 +47,7 @@ if(hasRemotePeerBoot){
     }
     hydrateInitialBoardCache();
     const fallbackId=typeof defaultLocalInitialSelection==='function'?defaultLocalInitialSelection():null;
-    if(fallbackId&&!selected&&!draft)select(fallbackId,true);
+    if(fallbackId&&!selected&&!draft)select(fallbackId,true,{explicitView:false});
     else if(!selected&&!draft)select(null,false);
     const initialRefreshJob=Promise.resolve(refresh());
     schedulePoll();

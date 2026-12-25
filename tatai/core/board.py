@@ -1651,9 +1651,35 @@ class Board(ThreadingHTTPServer):
         return True
 
     def mark_viewed(self, session_id):
-        from tatai.web.handlers.worktree import viewed_target_activity_at
+        return self.mark_viewed_detail(session_id) is not None
 
-        return self._save_viewed_activity(session_id, viewed_target_activity_at(self, session_id))
+    def mark_viewed_detail(self, session_id, *, expected_stamp=None):
+        from tatai.web.routes import project_session_viewed_target
+
+        target = project_session_viewed_target(self, session_id)
+        if target is None:
+            return None
+        with self.lock:
+            old_viewed = self.viewed_markers.get(session_id, 0)
+        activity_at = target['activity_at']
+        stale = bool(expected_stamp and target['content_stamp']
+                     and expected_stamp != target['content_stamp'])
+        final_viewed = old_viewed
+        if not stale and target['unread'] and activity_at > 0:
+            persisted = storage.save_viewed_marker(paths.DATA_DIR, session_id, activity_at)
+            with self.lock:
+                previous = self.viewed_markers.get(session_id, 0)
+                final_viewed = max(previous, persisted)
+                changed = final_viewed > previous
+                if changed:
+                    self.viewed_markers[session_id] = final_viewed
+            if changed:
+                self.bump_event_seq()
+        unread = target['unread'] if stale else bool(target['unread'] and activity_at > 0)
+        return {'ok': True, 'stale': stale, 'unread': unread,
+                'unread_viewed': bool(unread and activity_at > 0 and final_viewed >= activity_at),
+                'viewed_at': final_viewed, 'activity_at': activity_at if unread else 0.0,
+                'content_stamp': target['content_stamp']}
 
     def _save_viewed_activity(self, session_id, activity_at):
         if activity_at is None:

@@ -166,13 +166,13 @@ class TodoSinkBoardWiringTest(unittest.TestCase):
                             self.assertEqual((e['event_type'], e['trigger_reason']), ('close', 'l4_or_excluded'))
                             self.assertIs(e['is_l4'], False)
                             self.assertNotIn('Business', json.dumps(e))
-                            for key in ('topic_id', 'entity_anchors', 'mr_urls', 'settings_deploy_urls', 'artifacts'):
+                            for key in ('topic_id', 'entity_anchors', 'mr_urls', 'settings_deploy_urls',
+                                        'uggt_urls', 'session_status', 'artifacts'):
                                 self.assertNotIn(key, e)
                         self.assertFalse(fixture.service.store.has_pushed_fact('mac', 's'))
                         self.assertFalse(fixture.service.store.get_session_state('tower_watch:libra:6120665')['pushed_active'])
                 finally:
                     fixture.doCleanups()
-
 
     def test_l4_and_push_metadata_do_not_trigger_exclusion_wiring(self):
         for fields in ({'is_l4': True}, {'cwd': '/project/Push_Android2'}):
@@ -185,5 +185,93 @@ class TodoSinkBoardWiringTest(unittest.TestCase):
                     fixture.step()
                     self.assertEqual(fixture.sent[-1]['trigger_reason'], 'waiting_confirmation')
                     self.assertFalse(any(e['trigger_reason'] == 'l4_or_excluded' for e in fixture.sent))
+                finally:
+                    fixture.doCleanups()
+
+    def test_bridge_workspace_wiring_emits_plan_a_remote_live_fact_and_privacy_still_closes(self):
+        tid = 'agt_0123456789abcdef'
+        uggt_url = f'http://uggt.bytedance.net/workbench?task={tid}'
+        uuid_sid = '12345678-1234-5678-1234-567812345678'
+        cases = (
+            (
+                'tower_agent_workspace',
+                uuid_sid,
+                {
+                    'status': 'completed',
+                    'cwd': '/code/PersonalAI/tower_agent_workspace/task-1',
+                    'project_root': '/code/PersonalAI',
+                    'project_name': 'PersonalAI',
+                    'title': '知微通知分析',
+                },
+                f'https://jofun.net/tower/xuefanggang/tasks/{uuid_sid}',
+                'session_completed_fact',
+                'completed',
+                f'知微分析单 {tid} 排查结论已输出并完成修复；请合并 Codebase MR 42；已启动实验6120665',
+            ),
+            (
+                'feishu_group',
+                'feishu-s1',
+                {
+                    'status': 'running',
+                    'topic_meta': {'source_kind': 'feishu_group'},
+                    'title': '飞书群排查进展',
+                },
+                'https://jofun.net/tower/xuefanggang/?task=feishu-s1',
+                'session_progress_fact',
+                'running',
+                f'正在排查知微单 {tid}，已定位到厂商通知折叠根因',
+            ),
+        )
+        for label, sid, fields, expected_url, expected_trigger, expected_status, assistant_text in cases:
+            with self.subTest(label=label):
+                fixture = sink_test.TodoSinkTest()
+                fixture.setUp()
+                try:
+                    (fixture.directory / 'remote-settings.json').write_text(json.dumps({
+                        'enabled': True,
+                        'relay_url': 'https://jofun.net/tower',
+                        'custom_slug': 'xuefanggang',
+                        'access_pin': 'wiring-pin-secret',
+                    }), encoding='utf-8')
+                    fixture.row(sid, **fields)
+                    recent = (assistant_text, '请跟进排查', fixture.now, fixture.now, ('请跟进排查',))
+                    with patch('tatai.core.todo_sink.evaluator._read_recent_messages', return_value=recent):
+                        fixture.service.notify_session_changed(sid, reason=expected_status)
+                        fixture.step()
+
+                    self.assertFalse(any(e['trigger_reason'] == 'l4_or_excluded' for e in fixture.sent))
+                    self.assertFalse(any(e['trigger_reason'] == 'session_followup' for e in fixture.sent))
+                    facts = [e for e in fixture.sent if e['event_type'] == 'fact']
+                    self.assertEqual(len(facts), 1)
+                    fact = facts[0]
+                    self.assertEqual(fact['trigger_reason'], expected_trigger)
+                    self.assertEqual(fact['session_status'], expected_status)
+                    self.assertEqual(fact['source_url'], expected_url)
+                    self.assertEqual(fact['uggt_urls'], [uggt_url])
+                    self.assertIn(f'uggt:{tid}', fact['entity_anchors'])
+                    self.assertNotIn('wiring-pin-secret', json.dumps(fact))
+                    self.assertTrue(fixture.service.store.has_pushed_fact('mac', sid))
+
+                    # Privacy exclusion still redacts, closes pushed objects, and clears fact state
+                    before = len(fixture.sent)
+                    fixture.board.sessions[sid]['privacy_excluded'] = True
+                    with patch('tatai.core.todo_sink.evaluator.read_transcript') as transcript:
+                        fixture.service.notify_session_changed(sid, reason='completed')
+                        fixture.step(1)
+                        transcript.assert_not_called()
+                    closes = fixture.sent[before:]
+                    self.assertTrue(closes)
+                    for close_event in closes:
+                        self.assertEqual((close_event['event_type'], close_event['trigger_reason']),
+                                         ('close', 'l4_or_excluded'))
+                        self.assertEqual(close_event['source_url'], 'https://jofun.net/tower/xuefanggang/')
+                        for forbidden in ('topic_id', 'entity_anchors', 'mr_urls', 'settings_deploy_urls',
+                                          'uggt_urls', 'session_status', 'artifacts'):
+                            self.assertNotIn(forbidden, close_event)
+                    self.assertFalse(fixture.service.store.has_pushed_fact('mac', sid))
+                    if label == 'tower_agent_workspace':
+                        self.assertFalse(
+                            fixture.service.store.get_session_state('tower_watch:libra:6120665')['pushed_active']
+                        )
                 finally:
                     fixture.doCleanups()

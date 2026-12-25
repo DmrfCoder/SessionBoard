@@ -2976,6 +2976,8 @@ def validate_team_config(raw):
         **({'auto_chain': raw.get('auto_chain') is not False} if 'auto_chain' in raw else {}),
         **({'orchestration_cow_enabled': bool(raw.get('orchestration_cow_enabled'))}
            if 'orchestration_cow_enabled' in raw else {}),
+        **({'orchestration_control_enabled': bool(raw.get('orchestration_control_enabled'))}
+           if 'orchestration_control_enabled' in raw else {}),
         'final_gate': normalize_final_gate(raw.get('final_gate')),
         **({'proposal_review': {
             key: value for key, value in raw['proposal_review'].items()

@@ -1074,6 +1074,12 @@ def reconcile_interrupted_team_sessions(board):
         info = teams.get_team_session(root_sid)
         cfg = (info or {}).get('config') or {}
         st = (info or {}).get('state') or {}
+        async_rev = st.get('async_review_state')
+        if isinstance(async_rev, dict) and async_rev.get('status') in {'running', 'queued', 'pending'}:
+            from tatai.core import async_code_review
+            if not async_code_review.is_async_review_active(root_sid):
+                async_code_review.cancel_async_review(root_sid, reason='service_restart')
+                st = (teams.get_team_session(root_sid) or {}).get('state') or st
         if st.get('manual_stop_active') and st.get('status') != 'stopped' and (
             st.get('last_turn_outcome') == 'stopped' or st.get('status') in {'running', 'paused_checkpoint'}
         ):
@@ -3895,7 +3901,7 @@ def _launch_or_resume_codex_worker(
             thread_name=codex_worker_title,
             team_root_session_id=root_sid,
             team_role_id=role['id'],
-            team_role_mention=role['mention'],
+            team_role_mention=role.get('mention') or role['id'],
             enable_browser_mcp=enable_browser_mcp,
             **channel_options,
         )
@@ -13309,7 +13315,9 @@ def _run_dynamic_flow(
                     checkpoint = dict(checkpoint_progress(), kind='orchestration_review_required',
                         checkpoint_id=uuid.uuid4().hex[:12], reason=delivery_reason,
                         pending_instruction='请完成独立审查并修复阻塞项后再次提交结构化回执',
-                        dynamic_resume_role_id=current_role['id'])
+                        dynamic_resume_role_id=current_role['id'],
+                        next_role_id=current_role['id'],
+                        next_role_mention=current_role.get('mention') or '')
                     return _record_dynamic_pause_checkpoint(board, root_sid, checkpoint,
                         role_id=current_role['id'], ledger_text=delivery_reason)
                 if res['seq'] is not None:

@@ -11,6 +11,8 @@ import stat
 import unicodedata
 from urllib.parse import urlsplit
 
+from tatai import paths
+
 DEFAULT_CONFIG_PATH = Path('~/.config/personalai/tower_todo_sink.json')
 CONFIG_ENV_VAR = 'TOWER_TODO_SINK_CONFIG'
 PRIVACY_BLACKLIST_ENV_VAR = 'TOWER_TODO_PRIVACY_BLACKLIST'
@@ -23,6 +25,7 @@ MAX_HTTP_TIMEOUT_SECONDS = 5.0
 _BLACKLIST_KEYS = ('excluded_paths', 'excluded_projects', 'excluded_topics', 'excluded_session_ids')
 _HOST_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', re.I | re.ASCII)
 _ENCODED_UNSAFE = re.compile(r'%(?:0[0-9a-f]|1[0-9a-f]|7f|5c)', re.I)
+_REMOTE_SLUG = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', re.ASCII)
 _STAT_ERROR = object()
 _TOKEN_HEADER = re.compile(r'(?i)x-focus-ingest-token\s*[:=]\s*[^\r\n]*')
 
@@ -39,13 +42,13 @@ class TodoSinkConfig:
     disabled_reason: str = ''
 
 
-def _read_private_file(path, *, max_bytes=65536):
+def _read_owned_file(path, *, max_bytes=65536, require_private=True):
     # NONBLOCK lets us reject FIFOs at fstat without waiting for a writer.
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as stream:
         info = os.fstat(stream.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_mode & 0o077):
+                or (require_private and info.st_mode & 0o077)):
             raise PermissionError('unsafe_private_file')
         if info.st_size > max_bytes:
             raise ValueError('private_file_too_large')
@@ -53,6 +56,101 @@ def _read_private_file(path, *, max_bytes=65536):
         if len(data) > max_bytes:
             raise ValueError('private_file_too_large')
     return data.decode('utf-8')
+
+
+def _read_private_file(path, *, max_bytes=65536):
+    return _read_owned_file(path, max_bytes=max_bytes, require_private=True)
+
+
+def _is_loopback_url(url):
+    if not isinstance(url, str) or not url.strip():
+        return True
+    try:
+        host = (urlsplit(url).hostname or '').rstrip('.').lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host in ('localhost', '127.0.0.1', '::1'):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _remote_settings_candidates(*, env, data_dir=None):
+    candidates = []
+    seen = set()
+
+    def _add(base):
+        if base is None:
+            return
+        try:
+            candidate = (Path(base).expanduser() / 'remote-settings.json').absolute()
+        except (OSError, ValueError, TypeError, RuntimeError):
+            return
+        key = str(candidate)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(candidate)
+
+    has_data_dir = data_dir is not None and bool(str(data_dir).strip())
+    if has_data_dir:
+        _add(data_dir)
+
+    board_data_dir = env.get('BOARD_DATA_DIR')
+    has_board_data_dir = isinstance(board_data_dir, str) and bool(board_data_dir.strip())
+    if has_board_data_dir:
+        _add(board_data_dir.strip())
+
+    proc_home = os.environ.get('HOME')
+    env_home = env.get('HOME')
+    home_overridden = bool(env_home) and env_home != proc_home
+    if not has_data_dir and not has_board_data_dir and not home_overridden:
+        _add(paths.DATA_DIR)
+
+    home = env_home or proc_home
+    if isinstance(home, str) and home.strip():
+        home_path = Path(home)
+        _add(home_path / 'Library' / 'Application Support' / 'Tower')
+        _add(home_path / '.tower-devbox')
+
+    return tuple(candidates)
+
+
+def _remote_ui_base_url_from_settings(raw):
+    if not isinstance(raw, dict) or raw.get('enabled') is not True:
+        return None
+    relay_url = raw.get('relay_url')
+    custom_slug = raw.get('custom_slug')
+    if not isinstance(relay_url, str) or not isinstance(custom_slug, str):
+        return None
+    relay_url = relay_url.strip()
+    custom_slug = custom_slug.strip()
+    if relay_url.lower().startswith('wss://'):
+        relay_url = 'https://' + relay_url[6:]
+    elif relay_url.lower().startswith('ws://'):
+        relay_url = 'http://' + relay_url[5:]
+    relay_url = relay_url.rstrip('/')
+    if relay_url.endswith('/v1/agent'):
+        relay_url = relay_url[:-len('/v1/agent')].rstrip('/')
+    if not validate_http_url(relay_url) or '?' in relay_url or '#' in relay_url:
+        return None
+    if not _REMOTE_SLUG.fullmatch(custom_slug):
+        return None
+    resolved = f'{relay_url}/{custom_slug}'
+    if not validate_http_url(resolved) or '?' in resolved or '#' in resolved:
+        return None
+    return resolved
+
+
+def _read_remote_settings(path):
+    try:
+        raw = json.loads(_read_owned_file(path, max_bytes=65536, require_private=False))
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return None
+    return _remote_ui_base_url_from_settings(raw)
 
 
 def validate_http_url(url):
@@ -160,7 +258,10 @@ def _sink_config_settings(path, file_key, uid, home, default_port):
         config.disabled_reason = 'invalid_node'
         return config, {}
     endpoint = data.get('endpoint', DEFAULT_ENDPOINTS[node])
-    ui_base_url = data.get('ui_base_url', f'http://127.0.0.1:{default_port}')
+    if 'ui_base_url' not in data or data['ui_base_url'] == '':
+        ui_base_url = f'http://127.0.0.1:{default_port}'
+    else:
+        ui_base_url = data['ui_base_url']
     if not validate_http_url(endpoint) or '#' in endpoint:
         config.disabled_reason = 'invalid_endpoint'
         return config, {}
@@ -182,17 +283,26 @@ def _sink_config_settings(path, file_key, uid, home, default_port):
 
 @lru_cache(maxsize=32)
 def _sink_config_with_dependencies(path, file_key, uid, home, default_port, env_signature,
-                                   token_key, blacklist_key):
+                                   token_key, blacklist_key, remote_keys):
     config, data = _sink_config_settings(path, file_key, uid, home, default_port)
     _, reason = load_ingest_token(config.token_path)
     if reason:
         return TodoSinkConfig(disabled_reason=reason)
-    return replace(config, enabled=True, privacy_blacklist=load_privacy_blacklist(
+    ui_base_url = config.ui_base_url
+    if _is_loopback_url(ui_base_url):
+        for remote_path_str, remote_key in remote_keys:
+            if remote_key is None:
+                continue
+            resolved = _read_remote_settings(Path(remote_path_str))
+            if resolved:
+                ui_base_url = resolved
+                break
+    return replace(config, enabled=True, ui_base_url=ui_base_url, privacy_blacklist=load_privacy_blacklist(
         data, env=dict(env_signature),
     ))
 
 
-def load_sink_config(config_path=None, *, env=None, default_port=50544):
+def load_sink_config(config_path=None, *, env=None, default_port=50544, data_dir=None):
     env = os.environ if env is None else env
     raw_path = config_path if config_path is not None else (env.get(CONFIG_ENV_VAR) or DEFAULT_CONFIG_PATH)
     display_path = ''
@@ -214,10 +324,15 @@ def load_sink_config(config_path=None, *, env=None, default_port=50544):
             blacklist_key = _config_file_key(Path(blacklist_path or DEFAULT_PRIVACY_BLACKLIST_PATH).expanduser())
         except (ValueError, TypeError, RuntimeError):
             blacklist_key = _STAT_ERROR
+        remote_keys = ()
+        if _is_loopback_url(config.ui_base_url):
+            remote_candidates = _remote_settings_candidates(env=env, data_dir=data_dir)
+            remote_keys = tuple((str(candidate), _config_file_key(candidate)) for candidate in remote_candidates)
+        has_remote_stat_error = any(rkey is _STAT_ERROR for _, rkey in remote_keys)
         load = _sink_config_with_dependencies
-        if token_key is _STAT_ERROR or blacklist_key is _STAT_ERROR:
+        if token_key is _STAT_ERROR or blacklist_key is _STAT_ERROR or has_remote_stat_error:
             load = load.__wrapped__
-        config = load(path, key, uid, home, default_port, env_signature, token_key, blacklist_key)
+        config = load(path, key, uid, home, default_port, env_signature, token_key, blacklist_key, remote_keys)
         return replace(config, config_path=str(display_path),
                        privacy_blacklist={name: list(values) for name, values in config.privacy_blacklist.items()})
     except FileNotFoundError:

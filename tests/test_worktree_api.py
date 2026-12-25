@@ -60,7 +60,7 @@ class WorktreeAPITests(GitWorktreeFixture):
         with patch.object(db, 'is_schema_initialized', return_value=False):
             with db.open_db(data_dir=self.data) as conn:
                 check(conn)
-                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 5)
+                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], db.SCHEMA_VERSION)
 
     def setUp(self):
         super().setUp()
@@ -1495,15 +1495,16 @@ class WorktreeAPITests(GitWorktreeFixture):
         engine = schedule_engine.ScheduleEngine(self.board, session_launcher=lambda _board: SimpleNamespace())
         launch = Mock(reservation_id='scheduled-checkout')
         launch.run.return_value = 201, {'threadId': 'scheduled-session'}
+        entry = SimpleNamespace(job={'id': 'scheduled-job', 'name': '定时修改'})
         with patch.object(schedule_engine, 'WorktreeLaunch', return_value=launch) as factory, \
                 patch.object(schedule_engine.turn_triggers, 'record_turn_trigger'), \
                 patch.object(schedule_engine.hook_protocol, 'register_dispatch_intent'), \
                 patch.object(engine, '_metadata'), patch.object(engine, '_attach_new_turn') as attach:
-            engine._launch_session({}, {
+            engine._launch_session(entry, {
                 'host': 'codex', 'cwd': str(self.repo), 'worktree_mode': 'worktree', 'worktree_auto_deploy': False,
             }, '定时修改', time.monotonic() + 5, {}, '定时修改')
         self.assertIs(factory.call_args.args[1]['worktree_auto_deploy'], False)
-        attach.assert_called_once_with({}, 'scheduled-session')
+        attach.assert_called_once_with(entry, 'scheduled-session')
 
     def test_auto_deploy_requires_a_normal_handoff_and_accepts_an_undeployed_target(self):
         options = (

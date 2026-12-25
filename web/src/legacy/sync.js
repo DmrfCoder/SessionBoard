@@ -96,7 +96,8 @@ function finishCachedMessageSync(){
   if(typeof messagesLoading!=='undefined')messagesLoading=false;
   if(typeof sessionInitialSyncPending!=='undefined')sessionInitialSyncPending=false;
   lastMessagesAt=Date.now();
-  showSync()
+  showSync();
+  if(typeof syncSelectedViewedState==='function')syncSelectedViewedState()
 }
 
 const CONVERSATION_TAIL_SIZE=40,CONVERSATION_MAX_DELTA=80,CONVERSATION_OLDER_PAGE_SIZE=40;
@@ -300,6 +301,7 @@ async function loadMessages(){
         showSync();
         if(outboxChanged||pruned||metricsChanged||followupRunChanged||queuedChanged)renderConversation();
         if(('followup' in data||metricsChanged||queuedChanged)&&typeof showTask==='function')showTask();
+        if(typeof syncSelectedViewedState==='function')syncSelectedViewedState();
         return
       }
       shownRevision=data.revision;
@@ -310,7 +312,8 @@ async function loadMessages(){
       pruneOptimisticForSelected(id);
       showSync();
       renderConversation(windowReset?{windowReset:true}:undefined);
-      if(typeof showTask==='function')showTask()
+      if(typeof showTask==='function')showTask();
+      if(typeof syncSelectedViewedState==='function')syncSelectedViewedState()
     }catch(renderErr){
       if(typeof console!=='undefined'&&typeof console.error==='function')console.error('render after message sync failed:',renderErr);
       showSync();
