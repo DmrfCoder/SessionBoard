@@ -32,6 +32,7 @@ class _IsolatedGovernanceTestCase(unittest.TestCase):
         self.data.mkdir(parents=True)
         self.workspace.mkdir(parents=True)
         self.patches = [
+            patch.object(app_server_bridge, '_read_aiden_gw_config', return_value=None),
             patch.object(paths, 'DATA_DIR', self.data),
             patch.object(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json'),
             patch.object(paths, 'ARCHIVED_FILE', self.data / 'archived.json'),
@@ -76,7 +77,20 @@ class TieredDevV11MigrationTests(_IsolatedGovernanceTestCase):
         self.assertEqual(cur_role['effort'], 'medium')
 
         shipped = teams.load_default_team_catalog()
-        self.assertEqual(shipped['presets'][0], current)
+        # The bundled private ladder intentionally prefers Aiden for workers;
+        # the migration factory remains the original official-channel baseline.
+        expected = json.loads(json.dumps(current))
+        for role in expected['roles']:
+            if role['id'] in {'2-1', '1-2', 'operator', 'qa'}:
+                local_model = 'gpt-6.1-terra' if role['id'] == 'operator' else 'gpt-6.2-sol'
+                role.update(model='aiden_gw/' + ('gpt-6.1-terra' if role['id'] == 'operator' else 'gpt-6.1-sol'),
+                            model_provider='aiden_gw', codex_profile='',
+                            fallback_channels=[dict(model=local_model, model_provider='', codex_profile='', effort='medium')])
+        for role in expected['roles']:
+            if role['id'] in {'2-1', '1-2'}:
+                role['prompt'] += ('远程 SSH、查库或读日志须合并为 1–2 次批量脚本一次拉齐，'
+                                   '严禁逐条发零散命令或用终端做时间换算。')
+        self.assertEqual(shipped['presets'][0], expected)
 
     def test_seed_tiered_dev_v11_non_destructively_migrates_only_factory_codex_high(self):
         cases = (
@@ -531,6 +545,52 @@ class ParallelFanoutBalanceAndStragglerTests(_IsolatedGovernanceTestCase):
             self.assertEqual(bm.get('batch_min_ms'), 20_000)
             self.assertEqual(bm.get('batch_max_ms'), 170_000)
             self.assertTrue(bm.get('batch_straggler_alert'))
+
+
+class AidenRecoveryEntryTests(_IsolatedGovernanceTestCase):
+    def test_checkpoint_resume_and_design_reply_reconcile_before_execution(self):
+        class ReachedRecovery(Exception):
+            pass
+        for resume, kind in ((True, 'harness_unavailable'), (False, 'design_confirm')):
+            with self.subTest(resume=resume):
+                sid = 'aiden-entry-' + kind
+                teams.enable_team_session(sid, self.cfg, virtual_root=True)
+                teams.update_team_state(sid, status='paused_checkpoint',
+                    checkpoint=dict(kind=kind, checkpoint_id='cp', design_coordinator_role_id='3-1'))
+                try:
+                    with patch.object(team_orchestrator, '_cancel_async_code_review'), \
+                         patch.object(teams, 'classify_design_confirm_reply', return_value='approve') as classify, \
+                         patch.object(team_orchestrator, '_reconcile_session_aiden_recovery_for_new_turn',
+                                      side_effect=ReachedRecovery) as reconcile:
+                        with self.assertRaises(ReachedRecovery):
+                            team_orchestrator.start_team_turn(self.board, sid, resume_checkpoint=resume,
+                                                              prompt='' if resume else '同意方案')
+                        reconcile.assert_called_once_with(sid)
+                        if not resume:
+                            classify.assert_called_once()
+                finally:
+                    with team_orchestrator._active_runs_lock:
+                        team_orchestrator._active_stop_events.pop(sid, None)
+                        team_orchestrator._active_runs.pop(sid, None)
+
+    def test_startup_recovers_stale_locks_and_skips_active_session(self):
+        for sid in ('stale', 'active'):
+            teams.enable_team_session(sid, self.cfg, virtual_root=True)
+            teams.update_team_state(sid, status='idle', aiden_degraded_channels=['aiden_codex'],
+                aiden_degraded_models=['aiden_gw/gpt-6.1-sol'], aiden_degraded_reason='offline',
+                aiden_degraded_channel_at={'aiden_codex': 100.0},
+                aiden_degraded_model_at={'aiden_gw/gpt-6.1-sol': 100.0})
+        with patch.object(team_orchestrator, 'is_team_run_active', side_effect=lambda sid: sid == 'active'), \
+             patch.object(app_server_bridge, 'get_aiden_last_recovery_at', return_value=0.0), \
+             patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://gateway.test'), \
+             patch.object(app_server_bridge, 'resolve_aiden_model_availability', return_value={'available': True}) as probe, \
+             patch.object(app_server_bridge, 'record_aiden_recovery'), \
+             patch.object(team_orchestrator, 'persist_observed') as persist:
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        probe.assert_called_once_with('aiden_gw/gpt-6.1-sol', ensure_running=False)
+        self.assertEqual(teams.get_team_session('stale')['state']['aiden_degraded_channels'], [])
+        self.assertEqual(teams.get_team_session('active')['state']['aiden_degraded_channels'], ['aiden_codex'])
+        persist.assert_called_once_with(self.board)
 
 
 class AidenDegradationVisibilityAndPreflightNoticeTests(_IsolatedGovernanceTestCase):
