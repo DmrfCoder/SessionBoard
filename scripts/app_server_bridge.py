@@ -192,6 +192,23 @@ def _acquire_bridge_slot(bridge, *, pool="worker"):
     bridge._resolved_provider = provider
     lane = concurrency.normalize_lane(getattr(bridge, "lane", None), default=concurrency.LANE_WORKER)
     timeout_secs = BRIDGE_SLOT_WAIT_TIMEOUT
+    queued_notice = None
+    previous_phase = None
+    team_sid = getattr(bridge, "team_root_session_id", None)
+
+    def on_wait(stats):
+        nonlocal queued_notice, previous_phase
+        queued_notice = (
+            f"排队等待 Codex 并发槽位（当前在途 {stats['active_total']}/{stats['limit_total']}，"
+            f"排队 {stats['queued']}）…"
+        )
+        # Use existing visible follow-up state rather than inventing an ignored progress field.
+        if team_sid:
+            from tatai.core import teams
+            previous_phase = ((teams.get_team_session(team_sid) or {}).get('state') or {}).get('phase_label')
+            teams.update_team_state(team_sid, phase_label=queued_notice)
+        bridge.changed(status="waiting_session", notice=queued_notice)
+
     try:
         lease = concurrency.acquire_codex_bridge_slot(
             lane=lane,
@@ -200,12 +217,24 @@ def _acquire_bridge_slot(bridge, *, pool="worker"):
             timeout=timeout_secs,
             progress_aware=True,
             activity_probe=_latest_active_bridge_activity,
+            on_wait=on_wait,
         )
     except concurrency.SlotCancelledError as exc:
         bridge._stopped_by_user = True
         raise BridgeError(STOPPED_ERROR) from exc
     except concurrency.SlotTimeoutError as exc:
         raise BridgeError(str(exc) or f"Codex 并发已满，排队等待超过 {timeout_secs:g} 秒") from exc
+    if queued_notice is not None:
+        try:
+            if team_sid:
+                from tatai.core import teams
+                state = ((teams.get_team_session(team_sid) or {}).get('state') or {})
+                if state.get('phase_label') == queued_notice:
+                    teams.update_team_state(team_sid, phase_label=previous_phase)
+            bridge.changed(status="running", notice=None)
+        except Exception:
+            # Progress rendering must never lose a successfully acquired lease.
+            pass
     with _bridge_slots:
         bridge._slot_lease = lease
         _active_bridges[bridge] = None

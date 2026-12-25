@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import runpy
 import shutil
 import sqlite3
 import stat
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -62,6 +64,28 @@ class IdentitySwitchRehearsalTests(unittest.TestCase):
         report = rename_switch.verify_identity_alignment(ROOT, expected_profile='legacy')
         self.assertTrue(report['ok'])
         self.assertEqual(report['profile'], 'legacy')
+
+    def test_tower_mcp_shim_brand_switch_respects_default_and_env_and_reverts(self):
+        legacy = 'plugins/session-board-antigravity/scripts/tower_mcp_shim.py'
+        self.assertIn(legacy, rename_switch._PLUGIN_HOOK_CLIENT_PATHS)
+        result = rename_switch.apply_identity_profile(self.repo_copy, profile='tower')
+        self.assertEqual(result['alignment']['profile'], 'tower')
+        shim_path = self.repo_copy / 'plugins/tower-antigravity/scripts/tower_mcp_shim.py'
+        source = shim_path.read_text(encoding='utf-8')
+        self.assertIn("DATA = Path.home() / 'Library/Application Support/Tower'", source)
+        self.assertIn("DATA_DIR_ENV = 'TOWER_DATA_DIR'", source)
+        home = self.tmp / 'isolated-home'
+        legacy_data = home / '.codex/session-board-ui'
+        legacy_data.mkdir(parents=True)
+        (legacy_data / 'runtime-location.json').write_text('{}', encoding='utf-8')
+        with patch.dict(os.environ, {'HOME': str(home)}, clear=True):
+            shim = runpy.run_path(str(shim_path))
+            self.assertEqual(shim['data_dir'](), home / 'Library/Application Support/Tower')
+            explicit = self.tmp / 'explicit-data'
+            with patch.dict(os.environ, {'TOWER_DATA_DIR': str(explicit)}):
+                self.assertEqual(shim['data_dir'](), explicit)
+        rename_switch.apply_identity_profile(self.repo_copy, profile='legacy')
+        self.assertEqual((self.repo_copy / legacy).read_bytes(), self.originals[legacy])
 
     def test_read_session_skill_is_identical_across_plugins_and_staged_for_tower(self):
         relative = 'scripts/read_session.py'
@@ -222,6 +246,11 @@ class IdentitySwitchRehearsalTests(unittest.TestCase):
                     self.assertIn("DEFAULT_DATA_DIR = 'Library/Application Support/Tatai'", text)
                     self.assertIn('.codex/session-board-ui', text)
                     self.assertIn('BOARD_DATA_DIR', text)
+                    continue
+                if rel == 'scripts/tower_mcp_shim.py':
+                    self.assertIn("DATA = Path.home() / 'Library/Application Support/Tatai'", text)
+                    self.assertIn("DATA_DIR_ENV = 'TATAI_DATA_DIR'", text)
+                    self.assertIn("env['BOARD_DATA_DIR'] = str(data)", text)
                     continue
                 self.assertNotIn('.codex/session-board-ui', text, str(p))
                 self.assertNotIn('BOARD_DATA_DIR', text, str(p))

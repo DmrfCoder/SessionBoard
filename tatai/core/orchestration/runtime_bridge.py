@@ -21,7 +21,25 @@ def _store(data_dir=None): return OrchestrationStore(_db_path(data_dir))
 def _latest_run(store, root_sid):
     row = store._db.execute('SELECT run_id FROM orch_runs WHERE root_session_id=? ORDER BY created_at DESC LIMIT 1', (root_sid,)).fetchone()
     return store.get_run(row[0]) if row else None
-
+def _cancel_stale_runs(store, root_sid, keep_run_id, reason):
+    rows = store._db.execute("SELECT run_id FROM orch_runs WHERE root_session_id=? AND status IN ('planning', 'running')", (root_sid,)).fetchall()
+    cancelled = []
+    for row in rows:
+        if (run_id := row[0]) == keep_run_id:
+            continue
+        meta = dict(store.get_run(run_id).meta)
+        meta.update({'superseded_by': keep_run_id} if keep_run_id else {'superseded_reason': reason})
+        store.update_run(run_id, status=RunStatus.CANCELED, meta=meta)
+        for node in store.list_nodes(run_id):
+            if node.status in (NodeStatus.RUNNING, NodeStatus.PENDING):
+                store.update_node(node.node_id, status=NodeStatus.CANCELED)
+        cancelled.append(run_id)
+    return cancelled
+def cancel_stale_runs(root_sid, *, keep_run_id=None, reason='superseded', data_dir=None):
+    if not _db_path(data_dir).exists():
+        return []
+    with _lock, closing(_store(data_dir)) as store, store.transaction():
+        return _cancel_stale_runs(store, root_sid, keep_run_id, reason)
 def begin_step_control_session(root_sid, role_id, *, is_coordinator, node_id=None,
                                board_url=None, token_file=None, run_id=None, conversation_ids=None):
     with _lock, closing(_store()) as store:
@@ -56,7 +74,6 @@ def control_tools(step_token, *, data_dir=None):
             raise PermissionError('Step token missing, expired or revoked')
         return {'tools': control_mcp.tools_for_context(is_team_session=True, is_coordinator=context['is_coordinator'])}
 
-
 def _translate(name, arguments, context):
     payload = dict(arguments)
     kind = name.removeprefix('tower_') if hasattr(name, 'removeprefix') else name[6:]
@@ -87,7 +104,6 @@ def _translate(name, arguments, context):
     return ControlIntent(kind, payload, run_id=context['run_id'], node_id=context['node_id'] or '',
                          role_id=context['role_id'], step_token=context['token'])
 
-
 def _invoke_context_tool(store, name, arguments, context):
     run = store.get_run(context['run_id'])
     if not run:
@@ -101,7 +117,6 @@ def _invoke_context_tool(store, name, arguments, context):
     store.append_event(context['run_id'], 'blackboard_updated',
         {'version': bb['version'], 'keys': sorted(arguments.keys()), 'updated_by': context['role_id']}, context['node_id'] or '')
     return {'ok': True, 'run_id': context['run_id'], 'version': bb['version'], 'blackboard': bb}
-
 
 def invoke_control(step_token, name, arguments, *, data_dir=None):
     with closing(_store(data_dir)) as store:
@@ -135,11 +150,9 @@ def invoke_control(step_token, name, arguments, *, data_dir=None):
         except (ValueError, KeyError, TypeError) as exc:
             return {'ok': False, 'validation_errors': [{'path': 'arguments', 'message': str(exc)}]}
 
-
 def record_handoff_pack(root_sid, *, data_dir=None, **kwargs):
     with _lock, closing(_store(data_dir)) as store:
         return context_store.write_handoff_pack(store, root_sid, artifacts_root=Path(data_dir or paths.DATA_DIR) / 'orchestration_artifacts', **kwargs)
-
 
 def get_blackboard_context(root_sid, *, data_dir=None):
     if not _db_path(data_dir).exists():
@@ -148,7 +161,6 @@ def get_blackboard_context(root_sid, *, data_dir=None):
         bb = context_store.get_blackboard(store, root_sid)
     return {'version': int(bb.get('version') or 0), 'text': context_store.format_blackboard_prompt(bb), 'blackboard': bb}
 
-
 def _first_int(mapping, *keys, default=0):
     if isinstance(mapping, dict):
         for key in keys:
@@ -156,8 +168,6 @@ def _first_int(mapping, *keys, default=0):
             if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
                 return int(val)
     return default
-
-
 def _extract_node_telemetry(result, role, started_at, finished_at):
     res = result if isinstance(result, dict) else {}
     meta = res.get('reply_meta') if isinstance(res.get('reply_meta'), dict) else {}
@@ -166,19 +176,19 @@ def _extract_node_telemetry(result, role, started_at, finished_at):
              else meta.get('usage') if isinstance(meta.get('usage'), dict)
              else res.get('usage') if isinstance(res.get('usage'), dict) else tm)
     dur = _first_int(tm, 'duration_ms', default=_first_int(meta, 'duration_ms', default=max(0, int(round((finished_at - started_at) * 1000)))))
+    raw_in = _first_int(usage, 'input_tokens', 'prompt_tokens', 'input')
+    cached_in = _first_int(usage, 'cached_input_tokens', 'cache_read_input_tokens', 'cached_tokens', 'cache_read_tokens')
+    total_in = raw_in + cached_in if 'cache_read_tokens' in usage or raw_in < cached_in else raw_in
     return {'started_at': float(started_at), 'finished_at': float(finished_at), 'duration_ms': int(dur),
-            'input_tokens': _first_int(usage, 'input_tokens', 'prompt_tokens', 'input'),
-            'cached_input_tokens': _first_int(usage, 'cached_input_tokens', 'cache_read_input_tokens', 'cached_tokens', 'cache_read_tokens'),
+            'input_tokens': total_in,
+            'cached_input_tokens': cached_in,
             'output_tokens': _first_int(usage, 'output_tokens', 'completion_tokens', 'output'),
             'model': str(meta.get('effective_model') or meta.get('model') or res.get('model') or role.get('model') or ''),
             'host': str(meta.get('host') or res.get('host') or role.get('host') or ''),
             'attempt': max(1, _first_int(meta, 'attempt', default=_first_int(res, 'attempt', default=1))),
             'rotation_reason': str(meta.get('rotation_reason') or res.get('rotation_reason') or ''),
             'handoff_id': str(meta.get('handoff_id') or res.get('handoff_id') or role.get('_orch_handoff_id') or '')}
-
-
 def current_control_env(): return dict(getattr(_local, 'env', {}))
-
 
 def call_with_control(function, *args, **kwargs):
     env = current_control_env()
@@ -186,7 +196,6 @@ def call_with_control(function, *args, **kwargs):
     if env and ('orchestration_mcp_env' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())):
         kwargs['orchestration_mcp_env'] = env
     return function(*args, **kwargs)
-
 
 def _resolve_control_channel(intents, result, used_desktop):
     if intents:
@@ -196,7 +205,6 @@ def _resolve_control_channel(intents, result, used_desktop):
     legacy_keys = ('delegations', 'verdict', 'step_status', 'async_handoff', 'probe_directive', 'design_confirm_requested')
     return 'legacy_tags' if (any(res.get(k) for k in legacy_keys) or meta.get('step_status') or meta.get('verdict')) else 'none'
 
-
 def finish_current_step():
     env = current_control_env()
     if not env: return []
@@ -205,7 +213,6 @@ def finish_current_step():
         _local.used_desktop_mcp = desktop_auth.used_desktop_mcp(token)
         _local.intents = finish_step_control_session(token, env['TOWER_TEAM_RUN_ID'])
     return _local.intents
-
 
 def _step_conversation_ids(board, sid, role, bound, team_info, *, is_coordinator=False):
     sessions = getattr(board, 'sessions', None) or {}
@@ -219,7 +226,6 @@ def _step_conversation_ids(board, sid, role, bound, team_info, *, is_coordinator
                if isinstance(k, str) and isinstance((t := sessions.get(k)), dict) and t.get('native_session_id'))
     excluded = set() if is_coordinator else {x.strip() for x in (sid, root_native) if isinstance(x, str) and x.strip()}
     return [x for x in ids if isinstance(x, str) and x.strip() and x.strip() not in excluded]
-
 
 def controlled_step(function):
     @wraps(function)
@@ -243,8 +249,9 @@ def controlled_step(function):
         team_info = teams.get_team_session(sid) or {}
         turn_seq = bound.get('turn_start_seq') or team_info.get('state', {}).get('turn_start_seq', 0)
         started_at = time.time()
-        with _lock, closing(_store()) as store:
+        with _lock, closing(_store()) as store, store.transaction():
             if not store.get_run(run_id):
+                _cancel_stale_runs(store, sid, run_id, 'superseded')
                 store.create_run(RunRecord(run_id, sid, coordinator_role=role['id'] if coordinator else '',
                     meta={'turn_seq': turn_seq}))
             if not store.get_node(node_id):
@@ -313,7 +320,6 @@ def controlled_step(function):
                 _local.__dict__.update(previous)
     return execute
 
-
 def project_control_intents(intents, cfg):
     from tatai.core import teams
     roles = teams.active_roles(cfg)
@@ -369,7 +375,6 @@ def project_control_intents(intents, cfg):
                 out['async_handoff'] = {'watch_id': payload['watch_id'], 'summary': payload['summary']}
     return out
 
-
 def pending_control_delegations(cfg):
     env = current_control_env()
     if not env:
@@ -378,7 +383,6 @@ def pending_control_delegations(cfg):
         events = [ControlIntent.from_dict(e.payload) for e in store.list_events(env['TOWER_TEAM_RUN_ID'])
                   if e.event_kind == 'control_intent' and e.payload.get('kind') == 'dispatch']
     return project_control_intents(events, cfg)['delegations']
-
 
 def _ensure_dag_nodes(store, run_id, nodes_spec):
     if not store.get_run(run_id):
@@ -394,7 +398,6 @@ def _ensure_dag_nodes(store, run_id, nodes_spec):
     if to_add:
         store.add_nodes(run_id, to_add)
 
-
 def execute_structured_dag(run_id, nodes_spec, executor_fn, *, workspace_cwd='',
                            enable_cow_parallel_write=True, max_workers=4, cancel_event=None, data_dir=None):
     with closing(_store(data_dir)) as store:
@@ -404,7 +407,6 @@ def execute_structured_dag(run_id, nodes_spec, executor_fn, *, workspace_cwd='',
         return {'ok': not res.failed_node_ids and (res.integration is None or res.integration.ok), 'run_id': run_id,
                 'completed_node_ids': list(res.completed_node_ids), 'failed_node_ids': list(res.failed_node_ids),
                 'canceled_node_ids': list(res.canceled_node_ids), 'results': dict(res.results), 'integration': res.integration}
-
 
 def prepare_parallel_write_slices(cwd, batch, *, root_session_id='', slices_root=None):
     plan = cow_worktree.plan_write_execution(cwd, len(batch))
@@ -424,7 +426,6 @@ def prepare_parallel_write_slices(cwd, batch, *, root_session_id='', slices_root
         finalize_parallel_write_slices(plan, apply=False)
         raise
 
-
 def finalize_parallel_write_slices(plan, *, apply=True):
     baseline = plan.get('baseline')
     if not baseline:
@@ -440,7 +441,6 @@ def finalize_parallel_write_slices(plan, *, apply=True):
         if plan.get('owned_root'):
             with suppress(OSError):
                 Path(plan['slices_root']).rmdir()
-
 
 def classify_checkpoint_side_effect(checkpoint, role_spec):
     explicit = checkpoint.get('side_effect_class') or role_spec.get('side_effect_class')

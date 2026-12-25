@@ -88,7 +88,8 @@ class DesktopBoardTransport:
 
     def __init__(self, environ=None):
         self.env = dict(os.environ if environ is None else environ)
-        self.data_dir = Path(self.env.get('BOARD_DATA_DIR') or (Path.home() / '.codex/session-board-ui'))
+        self.data_dir = Path(self.env.get('BOARD_DATA_DIR') or self.env.get('TOWER_DATA_DIR')
+                             or self.env.get('TATAI_DATA_DIR') or (Path.home() / '.codex/session-board-ui'))
         self.url = _validate_local_origin(self._resolve_url())
         self.opener = build_opener(ProxyHandler({}), _NoRedirect())
 

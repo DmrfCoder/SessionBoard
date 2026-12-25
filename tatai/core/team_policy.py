@@ -993,3 +993,13 @@ def decide_auto_chain_next(
         }
 
     return None
+
+
+def is_light_readonly_inquiry(user_text):
+    """Conservatively identify short status questions, never implementation requests."""
+    text = re.sub(r'\s+', ' ', str(user_text or '')).strip()
+    if not text or len(text) > 140:
+        return False
+    if re.search(r'修改|改动|编码|代码编写|重构|设计|方案|部署|安装|修复|优化|实现|画图|画个|建表|删除|执行|提交|发布|增加|添加|调整|开发|并发.*修|implement|refactor|deploy|install|fix|optimi[sz]e|design|write|delete|create|update', text, re.I):
+        return False
+    return bool(re.search(r'[？?]|是吧|吗|什么原因|现状|支持|是否|有没有|是不是|正常|怎么回事', text))

@@ -253,6 +253,7 @@ _PLUGIN_HOOK_CLIENT_PATHS = (
     'plugins/session-board-claude/scripts/claude_hook_client.py',
     'plugins/session-board-claude/scripts/run-python.sh',
     'plugins/session-board-antigravity/scripts/antigravity_hook_client.py',
+    'plugins/session-board-antigravity/scripts/tower_mcp_shim.py',
     'plugins/session-board-antigravity/scripts/run-python.sh',
     'plugins/session-board-antigravity/sidecars/app_bridge/bridge_client.py',
 )
@@ -303,6 +304,7 @@ def _plugin_dir_specs_for_target(target_spec):
             'target_dir': target_spec['ANTIGRAVITY_PLUGIN'],
             'client_files': (
                 'scripts/antigravity_hook_client.py',
+                'scripts/tower_mcp_shim.py',
                 'scripts/run-python.sh',
                 _READ_SESSION_SCRIPT,
                 _TOWER_SCHEDULE_SCRIPT,
@@ -571,6 +573,15 @@ def _rewrite_plugin_client_text(source, profile, *, from_spec=None):
 
 
 def _rewrite_runtime_helper(path, source, profile, from_spec):
+    if path == 'scripts/tower_mcp_shim.py':
+        # Compatibility aliases/fallback paths are not branding tokens. Rewriting
+        # them globally would drop BOARD_DATA_DIR injection and break reversibility.
+        spec = IDENTITY_PROFILES[profile]
+        data_dir = f"{spec['DATA_DIR_PARENT']}/{spec['DATA_DIR_NAME']}"
+        source = re.sub(r"^DATA = Path\.home\(\) / '[^']*'$",
+                        f"DATA = Path.home() / {data_dir!r}", source, flags=re.MULTILINE)
+        return re.sub(r"^DATA_DIR_ENV = '[^']*'$",
+                      f"DATA_DIR_ENV = {spec['ENV_DATA_DIR']!r}", source, flags=re.MULTILINE)
     if path in (_READ_SESSION_SCRIPT, _TOWER_SCHEDULE_SCRIPT):
         # This client probes all identities. Only change its preferred profile directory.
         spec = IDENTITY_PROFILES[profile]

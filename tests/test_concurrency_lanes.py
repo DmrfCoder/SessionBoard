@@ -17,6 +17,95 @@ from tatai.hosts.antigravity import acp as agy_acp
 
 
 class ConcurrencyLaneLimiterTests(unittest.TestCase):
+    def test_wait_callback_once_outside_lock_and_exception_safe(self):
+        lim = concurrency.ConcurrencyLaneLimiter('callback', limit_total=2, priority_reserve=1)
+        first = lim.acquire('worker')
+        ready = threading.Event()
+        release_callback = threading.Event()
+        stats_seen, acquired = [], []
+
+        def callback(stats):
+            stats_seen.append(stats)
+            ready.set()
+            release_callback.wait(2)
+            raise RuntimeError('UI callback failure')
+
+        def waiter():
+            acquired.append(lim.acquire('worker', timeout=2, on_wait=callback))
+
+        thread = threading.Thread(target=waiter)
+        thread.start()
+        try:
+            self.assertTrue(ready.wait(1))
+            # Another thread must be able to acquire the lock while the UI callback is blocked.
+            released = threading.Event()
+            releaser = threading.Thread(target=lambda: (first.release(), released.set()))
+            releaser.start()
+            self.assertTrue(released.wait(1))
+            releaser.join(1)
+        finally:
+            release_callback.set()
+            thread.join(3)
+            first.release()
+            for lease in acquired:
+                lease.release()
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(acquired), 1)
+        self.assertEqual(len(stats_seen), 1)
+        self.assertEqual(stats_seen[0]['queued'], 1)
+        self.assertEqual(lim.stats()['queued'], 0)
+
+    def test_immediate_acquire_does_not_notify_wait(self):
+        lim = concurrency.ConcurrencyLaneLimiter('callback', limit_total=2)
+        seen = []
+        with lim.acquire(on_wait=seen.append):
+            self.assertEqual(seen, [])
+
+    def test_codex_bridge_slot_forwards_wait_callback(self):
+        from unittest.mock import Mock
+        limiter = Mock()
+        callback = Mock()
+        with patch.object(concurrency, '_CODEX_BRIDGE_LIMITER', limiter):
+            concurrency.acquire_codex_bridge_slot(lane='priority', on_wait=callback)
+        self.assertIs(limiter.acquire.call_args.kwargs['on_wait'], callback)
+        self.assertEqual(limiter.acquire.call_args.kwargs['lane'], 'priority')
+
+    def test_bridge_queue_update_visible_and_cleared_after_admission(self):
+        from unittest.mock import Mock
+        bridge = Mock(lane='priority', team_root_session_id=None)
+        bridge.interrupt_requested = threading.Event()
+        bridge.slot_acquired = threading.Event()
+        lease = Mock()
+        def acquire(**kwargs):
+            self.assertEqual(kwargs['lane'], 'priority')
+            kwargs['on_wait']({'active_total': 12, 'limit_total': 12, 'queued': 3})
+            return lease
+        with patch.object(app_server_bridge, '_resolve_bridge_provider_lightweight', return_value=None), \
+                patch.object(concurrency, 'acquire_codex_bridge_slot', side_effect=acquire):
+            app_server_bridge._acquire_bridge_slot(bridge)
+        self.addCleanup(lambda: app_server_bridge._active_bridges.pop(bridge, None))
+        first, last = bridge.changed.call_args_list
+        self.assertEqual(first.kwargs['status'], 'waiting_session')
+        self.assertIn('当前在途 12/12，排队 3', first.kwargs['notice'])
+        self.assertEqual(last.kwargs, {'status': 'running', 'notice': None})
+        self.assertTrue(bridge.slot_acquired.is_set())
+
+    def test_wait_callback_supports_nonrecursive_condition(self):
+        lim = concurrency.ConcurrencyLaneLimiter('plain_lock', limit_total=2, priority_reserve=1,
+                                                condition=threading.Condition(threading.Lock()))
+        first = lim.acquire('worker')
+        self.addCleanup(first.release)
+        ready, acquired = threading.Event(), []
+        thread = threading.Thread(target=lambda: acquired.append(lim.acquire('worker', timeout=2, on_wait=lambda _: ready.set())),
+                                  daemon=True)
+        thread.start()
+        self.assertTrue(ready.wait(1))
+        first.release()
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(acquired), 1)
+        acquired[0].release()
+
     def test_worker_saturation_never_blocks_priority_reserved_slots(self):
         lim = concurrency.ConcurrencyLaneLimiter(
             'test_pool', limit_total=6, limit_worker=4, priority_reserve=2,

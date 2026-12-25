@@ -1119,6 +1119,10 @@ def reconcile_interrupted_team_sessions(board):
                         event='team_turn_paused', stale_only=True)
                     reconciled += 1
                     continue
+        # Preserve unresolved external receipts until the recovery gate has inspected them.
+        cancel_stale = getattr(runtime_bridge, 'cancel_stale_runs', None)
+        if callable(cancel_stale) and recovery_cp.get('kind') != 'recovery_human_verify':
+            cancel_stale(root_sid, reason='service_restart')
         internal_conflict = st.get('active_internal_worktree_task') == 'resolve_conflict'
         if st.get('status') == 'paused_checkpoint' and isinstance(st.get('checkpoint'), dict):
             cp = st['checkpoint']
@@ -3808,6 +3812,7 @@ def _launch_or_resume_codex_worker(
     dispatch_intent=None,
     team_cfg=None,
     on_before_turn_start=None,
+    is_coordinator=False,
 ):
     bind_role_id = binding_role_id or role['id']
     read_only = role.get('permission_mode') == 'read_only' or bool(role.get('coordinator_delegate_only'))
@@ -3959,6 +3964,7 @@ def _launch_or_resume_codex_worker(
             paths.DATA_DIR / 'companion.log',
             model=model,
             effort=effort,
+            lane='priority' if is_coordinator else 'worker',
             start_params=start_params,
             cwd=cwd,
             read_only=read_only,
@@ -4067,6 +4073,7 @@ def _launch_or_resume_codex_worker(
             clean_prompt=clean_prompt,
             cwd=cwd,
             effort=effort,
+            lane='priority' if is_coordinator else 'worker',
             image_paths=image_paths or [],
             model=model,
             prompt=prompt_with_imgs,
@@ -7067,6 +7074,22 @@ def _retire_replaced_codex_worker(
         return False
 
 
+def _prepare_light_inquiry_step(role, instruction, codex_options, *, user_goal, entry_id,
+                                initial_user_step, is_coordinator, effort_override=None,
+                                design_confirm_mode=False):
+    if (initial_user_step and is_coordinator and role['id'] == entry_id == '2-2'
+            and not role.get('_is_rework_step') and not design_confirm_mode
+            and not effort_override and not role.get('effective_effort_override')
+            and team_policy.is_light_readonly_inquiry(user_goal)
+            and role.get('effort') == 'high'):
+        role = apply_step_effort_override(role, 'medium')
+        if codex_options is not None:
+            codex_options = (codex_options[0], 'medium')
+        instruction += ('\n【轻问答快查】本轮为简短现状确认，优先 2–3 次聚焦只读核查命中关键事实后直接给结论，'
+                        '避免过度深挖无关文件。')
+    return role, instruction, codex_options
+
+
 @runtime_bridge.controlled_step
 def _execute_role_attempt(
     board,
@@ -7145,6 +7168,11 @@ def _execute_role_attempt(
     is_coordinator = (
         team_cfg.get('mode') != 'pipeline' and (dynamic_controller or allow_delegation)
         and (role['id'] in {coord_id, entry_id} or (dynamic_controller and role.get('can_delegate')))
+    )
+    role, instruction_text, codex_options = _prepare_light_inquiry_step(
+        role, instruction_text, codex_options, user_goal=user_goal, entry_id=entry_id,
+        initial_user_step=initial_user_step, is_coordinator=is_coordinator,
+        effort_override=effort_override, design_confirm_mode=design_confirm_mode,
     )
     company_only = teams.is_company_only_team(team_cfg)
     is_workflow_actor = coordinated_workflow and is_coordinator and not company_only
@@ -7854,6 +7882,7 @@ def _execute_role_attempt(
                     harness_override=harness_override, codex_options=codex_options,
                     **({'team_cfg': team_cfg} if company_only else {}),
                     binding_role_id=binding_role_id, dispatch_intent=dispatch_intent,
+                    is_coordinator=is_coordinator,
                     **before_turn_kw,
                 )
             elif host == 'claude':
