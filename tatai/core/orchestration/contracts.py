@@ -41,6 +41,8 @@ class RunStatus(str, Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     PAUSED = "paused"
+    CANCELED = "canceled"
+    CANCELLED = "canceled"
 
 
 class DeliveryState(str, Enum):

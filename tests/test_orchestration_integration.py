@@ -61,6 +61,45 @@ class OrchestrationIntegrationTests(unittest.TestCase):
     def invoke(self, name, arguments, token=None):
         return bridge.invoke_control(token or self.token, name, arguments)
 
+    def test_new_controlled_run_cancels_orphans_and_normalizes_tokens(self):
+        self.assertIs(RunStatus.CANCELLED, RunStatus.CANCELED)
+        self.assertEqual(RunStatus.CANCELED.value, NodeStatus.CANCELED.value)
+        with closing(self.store()) as store:
+            store.update_run(self.run_id, meta={'original': True})
+            store.add_nodes(self.run_id, [TaskNode('pending'), TaskNode('running', status=NodeStatus.RUNNING),
+                                          TaskNode('done', status=NodeStatus.COMPLETED)])
+            store.create_run(RunRecord('other', 'another-session'))
+            store.create_run(RunRecord('running-old', self.sid, status=RunStatus.RUNNING))
+            store.create_run(RunRecord('completed-old', self.sid, status=RunStatus.COMPLETED))
+
+        @bridge.controlled_step
+        def fake(board, root_sid, team_cfg, role, root_req_id=None):
+            return {'clean_reply': 'ok', 'reply_meta': {'turn_metrics': {
+                'input_tokens': 1000, 'cache_read_tokens': 200, 'output_tokens': 10, 'duration_ms': 123}}}
+
+        result = fake(self.board, self.sid, self.cfg, dict(id='coder', action_mode='code'), root_req_id='new')
+        new_id = result['orchestration_run_id']
+        with closing(self.store()) as store:
+            old = store.get_run(self.run_id)
+            self.assertEqual(old.status, RunStatus.CANCELED)
+            self.assertEqual(old.meta, {'original': True, 'superseded_by': new_id})
+            self.assertEqual(store.get_run('running-old').status, RunStatus.CANCELED)
+            self.assertEqual(store.get_run('other').status, RunStatus.PLANNING)
+            self.assertEqual(store.get_run('completed-old').status, RunStatus.COMPLETED)
+            self.assertEqual([store.get_node(n).status for n in ('pending', 'running', 'done')],
+                             [NodeStatus.CANCELED, NodeStatus.CANCELED, NodeStatus.COMPLETED])
+            node = store.list_nodes(new_id)[0]
+            self.assertEqual((node.input_tokens, node.cached_input_tokens, node.duration_ms), (1200, 200, 123))
+        self.assertEqual(bridge.cancel_stale_runs(self.sid, keep_run_id=new_id), [])
+        for raw, cache, expected in ((1000, 900, 1000), (100, 900, 1000)):
+            tele = bridge._extract_node_telemetry({'usage': {'input_tokens': raw, 'cached_input_tokens': cache}}, {}, 1, 2)
+            self.assertEqual(tele['input_tokens'], expected)
+        with closing(self.store()) as store:
+            store.create_run(RunRecord('restart-orphan', self.sid))
+        self.assertEqual(bridge.cancel_stale_runs(self.sid, reason='restart'), ['restart-orphan'])
+        with closing(self.store()) as store:
+            self.assertEqual(store.get_run('restart-orphan').meta['superseded_reason'], 'restart')
+
     def test_http_routes_local_board_and_scoped_credentials(self):
         thread = threading.Thread(target=self.board.serve_forever, daemon=True)
         thread.start()

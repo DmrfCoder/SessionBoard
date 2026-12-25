@@ -140,6 +140,54 @@ class EffectivenessKernelTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.now = 1750000000.0
 
+    def test_superseded_runs_clean_verdict_and_historical_split_tokens(self):
+        from tatai.core.orchestration import trace
+        from contextlib import closing
+        with closing(OrchestrationStore(self.root / 'orchestration.sqlite3')) as store:
+            _seed_healthy_run(store, 'healthy', SID_A, self.now - 100, in_tok=100, cached_tok=900, verdict='CLEAN')
+            for idx, (status, meta) in enumerate((
+                (RunStatus.CANCELED, {}), (RunStatus.PLANNING, {'superseded_by': 'healthy'}),
+                (RunStatus.RUNNING, {'superseded_reason': 'restart'}))):
+                store.create_run(RunRecord(f'orphan-{idx}', SID_A, status=status, meta=meta, created_at=self.now - 50))
+            legacy_cancelled = dict(run_id='legacy-cancelled', root_session_id=SID_A, status='cancelled', meta_json='{}')
+            self.assertTrue(effectiveness._is_superseded_run(legacy_cancelled))
+            rendered = trace.build_session_trace(store, SID_A)
+            healthy = next(run for run in rendered['runs'] if run['run_id'] == 'healthy')
+            self.assertEqual(healthy['summary']['total_input_tokens'], 2000)
+            self.assertEqual(healthy['summary']['cache_hit_ratio'], 0.9)
+            self.assertEqual(healthy['spans'][0]['input_tokens'], 1000)
+        current = effectiveness.build_effectiveness_report(self.root, now=self.now)['current']
+        self.assertEqual(current['run_count'], 1)
+        self.assertEqual(current['first_pass_ratio'], 1.0)
+        self.assertEqual(current['review_pass_ratio'], 1.0)
+        self.assertEqual(current['input_tokens'], 2000)
+        self.assertEqual(current['cached_input_tokens'], 1800)
+        self.assertEqual(current['fresh_input_tokens'], 200)
+        self.assertEqual(current['cache_hit_ratio'], 0.9)
+
+    def test_legacy_user_boundaries_and_turn_metrics(self):
+        base_t = self.now - 10 * 86400
+        tm = {'duration_ms': 1200, 'input_tokens': 1000, 'cache_read_tokens': 200, 'output_tokens': 10}
+        _seed_legacy_teams_db(self.root / 'teams.sqlite3', [
+            (SID_A, 'dev', {'request_id': 'same', 'turn_metrics': tm, 'verdict': 'CLEAN'}, base_t + 1),
+            (SID_A, 'dev', {'request_id': 'same', 'turn_metrics': dict(tm, input_tokens=100, cache_read_tokens=900)}, base_t + 11),
+        ])
+        with sqlite3.connect(self.root / 'teams.sqlite3') as conn:
+            for ts in (base_t, base_t + 10):
+                conn.execute("INSERT INTO team_ledger(root_session_id, entry_kind, created_at) VALUES (?, 'user', ?)", (SID_A, ts))
+        baseline = effectiveness.build_effectiveness_report(self.root, now=self.now)['baseline']
+        self.assertEqual(baseline['run_count'], 2)
+        self.assertEqual(baseline['node_count'], 2)
+        self.assertEqual(baseline['duration_p50_ms'], 1200)
+        self.assertEqual(baseline['review_pass_ratio'], 1.0)
+        self.assertEqual(baseline['input_tokens'], 2200)
+        self.assertEqual(baseline['cached_input_tokens'], 1100)
+        self.assertEqual(baseline['fresh_input_tokens'], 1100)
+        self.assertEqual(baseline['cache_hit_ratio'], 0.5)
+        self.assertEqual(effectiveness._extract_ledger_tokens({'input_tokens': 100, 'cached_input_tokens': 900}), (1000, 900, 0))
+        self.assertEqual(effectiveness._extract_ledger_tokens({'input_tokens': 1000, 'cached_input_tokens': 900}), (1000, 900, 0))
+        self.assertEqual(effectiveness._extract_ledger_tokens({'turn_metrics': {'duration_ms': 1200}, 'usage': {'input_tokens': 1000, 'cached_input_tokens': 900}}), (1000, 900, 0))
+
     def test_empty_dir_and_small_sample_mark_insufficient(self):
         report = effectiveness.build_effectiveness_report(self.root, window_days=7, now=self.now)
         self.assertTrue(report['ok'])
