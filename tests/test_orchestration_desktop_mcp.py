@@ -1,6 +1,7 @@
 """End-to-end tests for P1-2 Antigravity desktop native MCP control protocol and PreToolUse ticket auth."""
 from contextlib import closing
 import http.client
+import runpy
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,8 @@ import cli_continuations
 import confirmation_gate
 import session_hosts
 from tatai import paths
+from tatai.install import rename_switch
+from tower_orchestration_mcp import DesktopBoardTransport
 from tatai.core import board as core_board
 from tatai.core.orchestration import context_store, desktop_auth, runtime_bridge
 from tatai.core.orchestration.store import OrchestrationStore
@@ -330,6 +333,81 @@ class DesktopMCPProtocolTests(unittest.TestCase):
         })
         self.assertEqual(after_finish.get('decision'), 'deny', after_finish)
         self.assertIsNone(desktop_auth.consume_call_ticket(unconsumed_ticket, expected_action='read_context'))
+
+    def test_shim_data_directory_priority_and_isolation(self):
+        with patch.dict(os.environ, {'HOME': str(self.home)}, clear=True):
+            shim = runpy.run_path(str(SHIM_SCRIPT))
+            select = shim['data_dir']
+            tower = self.home / 'Library/Application Support/Tower'
+            tower.mkdir(parents=True)
+            (tower / 'runtime-location.json').write_text('{}', encoding='utf-8')
+            self.assertEqual(select(), tower)
+            for name in ('BOARD_DATA_DIR', 'TOWER_DATA_DIR', 'TATAI_DATA_DIR'):
+                with self.subTest(name=name), patch.dict(os.environ, {name: str(self.data)}):
+                    self.assertEqual(select(), self.data)
+            with patch.dict(os.environ, {'BOARD_DATA_DIR': str(self.data),
+                                         'TOWER_DATA_DIR': str(tower)}):
+                self.assertEqual(select(), self.data)
+            select.__globals__['DATA'] = self.root / 'patched-data'
+            self.assertEqual(select(), self.root / 'patched-data')
+            with patch.dict(os.environ, {'BOARD_DATA_DIR': str(tower)}):
+                self.assertEqual(select(), self.root / 'patched-data')
+
+    def test_transport_data_directory_aliases_preserve_local_origin(self):
+        for name in ('BOARD_DATA_DIR', 'TOWER_DATA_DIR', 'TATAI_DATA_DIR'):
+            with self.subTest(name=name):
+                transport = DesktopBoardTransport({name: str(self.data)})
+                self.assertEqual(transport.data_dir, self.data)
+                self.assertEqual(transport.url, self.origin)
+                self.assertEqual(transport._read_board_token(), self.board.token)
+        transport = DesktopBoardTransport({'BOARD_DATA_DIR': str(self.data),
+                                           'TOWER_DATA_DIR': str(self.root / 'wrong'),
+                                           'TATAI_DATA_DIR': str(self.root / 'wrong2')})
+        self.assertEqual(transport.data_dir, self.data)
+        transport = DesktopBoardTransport({'TOWER_DATA_DIR': str(self.data),
+                                           'TATAI_DATA_DIR': str(self.root / 'wrong')})
+        self.assertEqual(transport.data_dir, self.data)
+        with self.assertRaises(ValueError):
+            DesktopBoardTransport({'TOWER_DATA_DIR': str(self.data),
+                                   'TOWER_BOARD_URL': 'https://example.com'})
+
+    def test_branded_shim_execs_installed_runtime_and_exports_data_env(self):
+        source = rename_switch._rewrite_runtime_helper(
+            'scripts/tower_mcp_shim.py', SHIM_SCRIPT.read_text(encoding='utf-8'),
+            'tower', rename_switch.LEGACY_IDENTITY)
+        branded = self.root / 'tower_mcp_shim.py'
+        branded.write_text(source, encoding='utf-8')
+        release = self.data / 'runtime/releases/test-release'
+        (release / 'scripts').mkdir(parents=True)
+        shutil.copy2(MCP_SCRIPT, release / 'scripts/tower_orchestration_mcp.py')
+        (self.data / 'runtime-location.json').write_text(
+            json.dumps({'root': str(release)}), encoding='utf-8')
+        with patch.dict(os.environ, {'HOME': str(self.home), 'TOWER_DATA_DIR': str(self.data)}, clear=True):
+            shim = runpy.run_path(str(branded))
+            self.assertEqual(shim['DATA'], self.home / 'Library/Application Support/Tower')
+            self.assertEqual(shim['DATA_DIR_ENV'], 'TOWER_DATA_DIR')
+            self.assertEqual(shim['data_dir'](), self.data)
+            self.assertEqual(shim['resolve_runtime_mcp'](self.data),
+                             (release.resolve(), release.resolve() / 'scripts/tower_orchestration_mcp.py'))
+            with patch.object(os, 'execve') as execute:
+                shim['main']()
+            executable, args, env = execute.call_args.args
+            self.assertEqual(executable, sys.executable)
+            self.assertEqual(args[-1], '--desktop-plugin')
+            self.assertEqual(env['TOWER_DATA_DIR'], str(self.data))
+            self.assertEqual(env['BOARD_DATA_DIR'], str(self.data))
+        # Only the isolated release/data tree is used; imports come from this worktree.
+        proc = subprocess.Popen(
+            [sys.executable, '-B', str(branded)], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**os.environ, 'HOME': str(self.home), 'BOARD_DATA_DIR': '',
+                 'TOWER_DATA_DIR': str(self.data), 'PYTHONPATH': str(ROOT),
+                 'PYTHONDONTWRITEBYTECODE': '1'})
+        self.addCleanup(self._close_proc, proc)
+        tools = _mcp_exchange(proc, {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'})
+        self.assertEqual([tool['name'] for tool in tools['result']['tools']], ['tower_team_control'])
+        (self.data / 'service-disabled.json').write_text('{}', encoding='utf-8')
+        self.assertIsNone(shim['resolve_runtime_mcp'](self.data))
 
     def test_plugin_manifest_mcp_config_shim_and_state_probe(self):
         manifest = json.loads((PLUGIN_SOURCE / 'plugin.json').read_text(encoding='utf-8'))

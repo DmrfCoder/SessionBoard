@@ -16,6 +16,7 @@ every change. Only metadata is written; ``detail`` (diffs, raw input),
 from dataclasses import dataclass, field
 import errno
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -359,6 +360,75 @@ class ApprovalStore:
         self._persist()
         self._emit([event])
         return DecideResult(True, OK, snapshot, delivered)
+
+    def sync_business_decision(self, ticket_id, decision, *, decided_by, expected_session_id,
+                               expected_metadata, reason=""):
+        """Synchronize an external terminal decision for a business ticket with strict binding checks.
+
+        Only business tickets are allowed. Requires an exact match on expected_session_id and
+        all REQUIRED_BUSINESS_METADATA_KEYS in expected_metadata. Preserves atomic
+        first-writer-wins semantics across concurrent local/remote/external decisions.
+        """
+        now = self.clock()
+        expired = None
+        with self._lock:
+            ticket = self._tickets.get(ticket_id)
+            if ticket is None:
+                return DecideResult(False, NOT_FOUND)
+            if not ticket.is_business:
+                return DecideResult(False, FORBIDDEN, ticket.to_dict())
+            if not isinstance(expected_session_id, str) or expected_session_id != ticket.session_id:
+                return DecideResult(False, SESSION_MISMATCH, ticket.to_dict())
+            if (not isinstance(expected_metadata, dict)
+                    or any(k not in expected_metadata for k in model.REQUIRED_BUSINESS_METADATA_KEYS)):
+                return DecideResult(False, BINDING_MISMATCH, ticket.to_dict())
+            try:
+                model.validate_business_binding(ticket.metadata, expected_metadata=expected_metadata)
+            except ValueError:
+                return DecideResult(False, BINDING_MISMATCH, ticket.to_dict())
+            if not ticket.pending:
+                return DecideResult(False, _final_code(ticket.state), ticket.to_dict())
+            if ticket.expires_at is not None and now >= ticket.expires_at:
+                expired = self._expire_locked(ticket, now)
+            elif decision not in (model.APPROVE, model.REJECT, "cancel"):
+                return DecideResult(False, INVALID, ticket.to_dict())
+            elif not isinstance(decided_by, dict) or decided_by.get("via") not in model.VIAS:
+                return DecideResult(False, INVALID, ticket.to_dict())
+            else:
+                raw_at = decided_by.get("at")
+                if raw_at is not None and (isinstance(raw_at, bool) or not isinstance(raw_at, (int, float))
+                                           or not math.isfinite(raw_at) or raw_at <= 0):
+                    return DecideResult(False, INVALID, ticket.to_dict())
+                cleaned_by = model.clean_decided_by(decided_by, now)
+                if decision == model.APPROVE:
+                    ticket.state = model.APPROVED
+                    ticket.decision = model.APPROVE
+                elif decision == model.REJECT:
+                    ticket.state = model.DENIED
+                    ticket.decision = model.REJECT
+                else:
+                    ticket.state = model.CANCELLED
+                    ticket.decision = None
+                ticket.state_reason = model.clean_line(reason, model.LIMITS["reason"]) if reason else ""
+                ticket.message = ""
+                ticket.decided_by = cleaned_by
+                ticket.updated_at = now
+                ticket.delivery = "recorded"
+                self._callbacks.pop(ticket.id, None)
+                event = self._event(EVENT_UPDATED, ticket)
+                snapshot = ticket.to_dict()
+                self._changed.notify_all()
+        if expired is not None:
+            self._deliver(*expired)
+            with self._lock:
+                event = self._event(EVENT_UPDATED, self._tickets[ticket_id])
+                snapshot = self._tickets[ticket_id].to_dict()
+            self._persist()
+            self._emit([event])
+            return DecideResult(False, EXPIRED_CODE, snapshot)
+        self._persist()
+        self._emit([event])
+        return DecideResult(True, OK, snapshot, True)
 
     def _deliver(self, ticket_id, callback, resolution):
         if callback is None:

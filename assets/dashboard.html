@@ -1855,12 +1855,30 @@ details.approval-card.is-terminal{background:var(--bg-canvas);border-color:var(-
   .permission-option-list{grid-template-columns:1fr}
   .composer-toolbar-controls{margin-left:0}
   .permission-pill{font-size:11px;padding:2px 8px}
+  .approval-preview-item{grid-template-columns:1fr;gap:2px}
 }
 @media(prefers-reduced-motion:reduce){
   .approval-btn,.permission-pill,.permission-pill .chevron,.permission-option{transition:none}
 }
 
 .approval-card.is-business{border-color:var(--accent,#6366f1)}
+.approval-business-preview{display:flex;flex-direction:column;gap:9px;margin:6px 0 4px}
+.approval-preview-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.approval-preview-action-badge{display:inline-flex;align-items:center;border-radius:6px;padding:2px 8px;font-size:11.5px;font-weight:700;background:#EEF2FF;color:#4338CA;border:1px solid #C7D2FE;white-space:nowrap;flex:none}
+.approval-preview-target{font-size:13px;font-weight:650;color:var(--text-primary);line-height:1.45;overflow-wrap:anywhere}
+.approval-preview-quote{margin:0;padding:10px 12px;border-left:3px solid #6366F1;border-radius:0 8px 8px 0;background:#F8FAFC;color:var(--text-primary);font-size:13px;line-height:1.6;white-space:pre-wrap;word-break:break-word}
+.approval-preview-items{display:grid;gap:6px;padding:9px 11px;border:1px solid var(--border-subtle);border-radius:8px;background:var(--bg-canvas)}
+.approval-preview-item{display:grid;grid-template-columns:minmax(72px,132px) minmax(0,1fr);gap:8px;align-items:baseline;font-size:12.5px;line-height:1.5}
+.approval-preview-item-label{color:var(--text-secondary);font-weight:620;overflow-wrap:anywhere}
+.approval-preview-item-value{color:var(--text-primary);white-space:pre-wrap;overflow-wrap:anywhere}
+.approval-preview-link-row{display:flex;align-items:center}
+.approval-preview-link{display:inline-flex;align-items:center;gap:4px;font-size:12.5px;font-weight:620;color:#2563EB;text-decoration:none;border-bottom:1px solid rgba(37,99,235,.35)}
+.approval-preview-link:hover{color:#1D4ED8;border-bottom-color:#1D4ED8}
+.approval-preview-risk{padding:7px 10px;border-radius:8px;border:1px solid #FDE68A;background:#FFFBEB;color:#92400E;font-size:12px;line-height:1.5;white-space:pre-wrap}
+.approval-tech-details{margin-top:10px;padding-top:8px;border-top:1px dashed var(--border-subtle)}
+.approval-tech-details-summary{cursor:pointer;font-size:11.5px;font-weight:600;color:var(--text-tertiary);user-select:none}
+.approval-tech-details-summary:hover{color:var(--text-secondary)}
+.approval-tech-details .approval-business-binding{margin:8px 0 0;background:var(--bg-canvas)}
 .approval-business-binding{display:grid;gap:6px;padding:10px 12px;border:1px solid var(--border,#e5e7eb);border-radius:8px;margin:10px 0}
 .approval-business-binding-row{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;min-width:0}
 .approval-business-binding-label{font-size:12px;color:var(--muted,#6b7280)}
@@ -5834,12 +5852,44 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     const key = TIERS.includes(tier) ? tier : "ask";
     return t(`permissions.descriptions.${key}`, void 0, "");
   }
-  function viaLabel(decidedBy, t) {
+  function viaLabel(decidedBy, t, ticket = null) {
     const via = decidedBy?.via;
-    if (via === "local" || via === "remote" || via === "feishu" || via === "system") {
+    if (via === "system") {
+      if (ticket && ticket.state !== "expired") {
+        return t("approvals.via.system_sync", void 0, "系统同步");
+      }
+      return t("approvals.via.system", void 0, "系统超时");
+    }
+    if (via === "local" || via === "remote" || via === "feishu") {
       return t(`approvals.via.${via}`, void 0, via);
     }
     return t("approvals.via.unknown", void 0, "其他端");
+  }
+  function viaBadgeLabel(decidedBy, t, ticket = null) {
+    const via = decidedBy?.via;
+    if (via === "feishu") {
+      if (ticket?.state === "denied") return t("approvals.viaBadge.feishu_denied", void 0, "经飞书拒绝");
+      if (ticket?.state === "cancelled") return t("approvals.viaBadge.feishu_cancelled", void 0, "经飞书取消");
+      return t("approvals.viaBadge.feishu", void 0, "经飞书确认");
+    }
+    if (via === "system") {
+      if (ticket?.state === "expired") return t("approvals.viaBadge.system_expired", void 0, "系统超时");
+      return t("approvals.viaBadge.system", void 0, "经系统同步");
+    }
+    if (via === "local") return t("approvals.viaBadge.local", void 0, "本机");
+    if (via === "remote") return t("approvals.viaBadge.remote", void 0, "远程设备");
+    return t("approvals.viaBadge.unknown", void 0, "其他端");
+  }
+  function safeHttpUrl(raw) {
+    if (typeof raw !== "string") return "";
+    const trimmed = raw.trim();
+    if (!trimmed) return "";
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : "";
+    } catch {
+      return "";
+    }
   }
   function outcomeKeyForTicket(ticket) {
     if (!ticket) return "cancelled";
@@ -6176,6 +6226,87 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       }
       return block;
     }
+    function buildBusinessPreviewBlock(ticket) {
+      const preview = ticket.metadata?.preview;
+      if (!preview || typeof preview !== "object" || Array.isArray(preview)) return null;
+      const box = makeEl(doc2, "div", "approval-business-preview");
+      const actionLabel = typeof preview.action_label === "string" ? preview.action_label.trim() : "";
+      const targetText = typeof preview.target === "string" ? preview.target.trim() : "";
+      if (actionLabel || targetText) {
+        const headRow = makeEl(doc2, "div", "approval-preview-head");
+        if (actionLabel) headRow.append(makeEl(doc2, "span", "approval-preview-action-badge", actionLabel));
+        if (targetText) headRow.append(makeEl(doc2, "span", "approval-preview-target", targetText));
+        box.append(headRow);
+      }
+      const messageText = typeof preview.message_text === "string" ? preview.message_text : "";
+      if (messageText.trim()) {
+        box.append(makeEl(doc2, "blockquote", "approval-preview-quote", messageText));
+      }
+      if (Array.isArray(preview.items) && preview.items.length) {
+        const entries = [];
+        for (const item of preview.items) {
+          if (entries.length >= 10) break;
+          if (!item || typeof item !== "object") continue;
+          const label = item.label === null || item.label === void 0 ? "" : String(item.label).trim();
+          const value = item.value === null || item.value === void 0 ? "" : String(item.value).trim();
+          if (!label && !value) continue;
+          entries.push({ label, value });
+        }
+        if (entries.length) {
+          const table = makeEl(doc2, "div", "approval-preview-items");
+          for (const entry of entries) {
+            const row = makeEl(doc2, "div", "approval-preview-item");
+            row.append(makeEl(doc2, "span", "approval-preview-item-label", entry.label));
+            row.append(makeEl(doc2, "span", "approval-preview-item-value", entry.value));
+            table.append(row);
+          }
+          box.append(table);
+        }
+      }
+      const safeUrl2 = safeHttpUrl(preview.url);
+      if (safeUrl2) {
+        const urlLabel = typeof preview.url_label === "string" && preview.url_label.trim() ? preview.url_label.trim() : t("approvals.viewDetailLink", void 0, "查看详情");
+        const linkRow = makeEl(doc2, "div", "approval-preview-link-row");
+        const link = makeEl(doc2, "a", "approval-preview-link", urlLabel);
+        link.href = safeUrl2;
+        link.setAttribute("href", safeUrl2);
+        link.target = "_blank";
+        link.setAttribute("target", "_blank");
+        link.rel = "noopener noreferrer";
+        link.setAttribute("rel", "noopener noreferrer");
+        linkRow.append(link);
+        box.append(linkRow);
+      }
+      const riskNote = typeof preview.risk_note === "string" ? preview.risk_note.trim() : "";
+      if (riskNote) {
+        const riskEl = makeEl(doc2, "div", "approval-preview-risk", riskNote);
+        riskEl.setAttribute("role", "note");
+        box.append(riskEl);
+      }
+      return box.children.length ? box : null;
+    }
+    function buildBusinessMainContent(ticket) {
+      const previewEl = buildBusinessPreviewBlock(ticket);
+      if (previewEl) return previewEl;
+      if (ticket.summary) return makeEl(doc2, "p", "approval-summary", ticket.summary);
+      return null;
+    }
+    function buildBusinessTechDetails(ticket) {
+      const bindingBlock = buildBusinessBindingBlock(ticket);
+      if (!bindingBlock.children.length) return null;
+      const rawCode = ticket.metadata?.action_code;
+      const codeStr = rawCode !== void 0 && rawCode !== null ? String(rawCode).trim() : "";
+      const rawRev = ticket.metadata?.revision;
+      const revText = rawRev !== void 0 && rawRev !== null ? String(rawRev).trim() : "";
+      const revStr = revText ? /^v/i.test(revText) ? revText : `v${revText}` : "";
+      const tag = codeStr && revStr ? `#${codeStr}-${revStr}` : codeStr ? `#${codeStr}` : revStr;
+      const summaryText = tag ? t("approvals.techDetailsSummaryTag", { tag }, `技术详情（${tag}）`) : t("approvals.techDetailsSummary", void 0, "技术详情");
+      const details = makeEl(doc2, "details", "approval-tech-details");
+      details.open = false;
+      details.append(makeEl(doc2, "summary", "approval-tech-details-summary", summaryText));
+      details.append(bindingBlock);
+      return details;
+    }
     function buildPendingCard(ticket, permissionsSnapshot) {
       const business = isBusinessTicket(ticket);
       const card = makeEl(doc2, "article", "approval-card is-pending" + (business ? " is-business" : ""));
@@ -6202,8 +6333,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       card.append(head);
       card.append(makeEl(doc2, "h4", "approval-title", ticket.title || ticket.tool || t("approvals.defaultTitle", void 0, "权限请求")));
       if (business) {
-        if (ticket.summary) card.append(makeEl(doc2, "p", "approval-summary", ticket.summary));
-        card.append(buildBusinessBindingBlock(ticket));
+        const mainContent = buildBusinessMainContent(ticket);
+        if (mainContent) card.append(mainContent);
       } else {
         const body = buildDetailContent(ticket);
         if (body.children.length) card.append(body);
@@ -6232,7 +6363,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       for (const action of actions) {
         const external = isExternalTicket(ticket);
         const option = externalOptionMeta(ticket, action);
-        const externalClass = { "primary": "is-primary", "danger": "is-danger", "danger-outline": "is-danger-outline", "secondary": "is-secondary" }[option.style] || (/confirm|approve/i.test(action) ? "is-primary" : /cancel|reject|deny/i.test(action) ? "is-danger-outline" : "is-secondary");
+        const externalClass = { "primary": "is-primary", "danger": "is-danger", "danger-outline": "is-danger-outline", "secondary": "is-secondary", "ghost": "is-ghost" }[option.style] || (/confirm|approve/i.test(action) ? "is-primary" : /cancel|reject|deny/i.test(action) ? "is-danger-outline" : "is-secondary");
         const btn = makeEl(
           doc2,
           "button",
@@ -6263,6 +6394,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         actionsBar.append(btn);
       }
       card.append(actionsBar);
+      if (business) {
+        const techDetails = buildBusinessTechDetails(ticket);
+        if (techDetails) card.append(techDetails);
+      }
       if (!isExternalTicket(ticket) && actions.includes("deny_with_message") && denyFormOpenIds.has(ticket.id)) {
         const form = makeEl(doc2, "form", "approval-deny-form");
         form.dataset.ticketId = ticket.id;
@@ -6375,7 +6510,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const baseOutcomeText = t(`approvals.outcomes.${outcomeKey}`, void 0, outcomeKey);
       const chosenLabel = ticket.state === "decided" && ticket.decision ? externalOptionMeta(ticket, ticket.decision).label : "";
       const outcomeText = chosenLabel ? `${baseOutcomeText} · ${chosenLabel}` : baseOutcomeText;
-      const viaText = ticket.decided_by ? viaLabel(ticket.decided_by, t) : "";
+      const viaText = ticket.decided_by ? viaBadgeLabel(ticket.decided_by, t, ticket) : "";
       const deliveryFailed = !isBusinessTicket(ticket) && typeof ticket.delivery === "string" && ticket.delivery.startsWith("failed");
       const summary = makeEl(doc2, "summary", "approval-terminal-summary");
       summary.append(makeEl(doc2, "span", `approval-status-pill is-${state}`, outcomeText));
@@ -6427,8 +6562,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       }
       body.append(resMeta);
       if (business) {
-        if (ticket.summary) body.append(makeEl(doc2, "p", "approval-summary", ticket.summary));
-        body.append(buildBusinessBindingBlock(ticket));
+        const mainContent = buildBusinessMainContent(ticket);
+        if (mainContent) body.append(mainContent);
+        const techDetails = buildBusinessTechDetails(ticket);
+        if (techDetails) body.append(techDetails);
       } else {
         const detailContent = buildDetailContent(ticket);
         if (detailContent.children.length) body.append(detailContent);
@@ -7461,7 +7598,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         }
         return t("approvals.conflictClosed", void 0, "该审批已被宿主撤回或取消，已自动同步最新状态");
       }
-      const via = viaLabel(ticket?.decided_by, t);
+      const via = viaLabel(ticket?.decided_by, t, ticket);
       return t("approvals.conflictAlreadyDecided", { via }, `该审批已被${via}处理，已自动同步最新结果`);
     }
     async function decideTicket(ticketId, decision, message = null, sessionHint = null) {
@@ -12165,6 +12302,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       decisionLabelPrefix: "结果：{decision}",
       messageLabelPrefix: "附带说明：{message}",
       reasonLabelPrefix: "状态说明：{reason}",
+      techDetailsSummary: "技术详情",
+      techDetailsSummaryTag: "技术详情（{tag}）",
+      viewDetailLink: "查看详情",
       kinds: {
         business_action: "业务授权",
         command: "命令执行",
@@ -12211,6 +12351,17 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         remote: "远程设备",
         feishu: "飞书",
         system: "系统超时",
+        system_sync: "系统同步",
+        unknown: "其他端"
+      },
+      viaBadge: {
+        local: "本机",
+        remote: "远程设备",
+        feishu: "经飞书确认",
+        feishu_denied: "经飞书拒绝",
+        feishu_cancelled: "经飞书取消",
+        system: "经系统同步",
+        system_expired: "系统超时",
         unknown: "其他端"
       }
     },
@@ -12327,9 +12478,23 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       businessRevision: "Revision",
       businessDraftId: "Draft ID",
       businessPayloadSha256: "Payload fingerprint",
+      techDetailsSummary: "Technical details",
+      techDetailsSummaryTag: "Technical details ({tag})",
+      viewDetailLink: "View details",
       kinds: { business_action: "Business authorization", external: "External confirmation" },
       actions: { approve: "Confirm execution", reject: "Do not execute yet" },
-      outcomes: { business_approved: "Execution authorized", business_rejected: "Not authorized", decided: "Decided" }
+      outcomes: { business_approved: "Execution authorized", business_rejected: "Not authorized", decided: "Decided" },
+      via: { local: "Local", remote: "Remote device", feishu: "Feishu", system: "Timed out", system_sync: "System sync", unknown: "Other" },
+      viaBadge: {
+        local: "Local",
+        remote: "Remote device",
+        feishu: "Confirmed via Feishu",
+        feishu_denied: "Rejected via Feishu",
+        feishu_cancelled: "Cancelled via Feishu",
+        system: "Synced by system",
+        system_expired: "Timed out",
+        unknown: "Other"
+      }
     },
     common: {
       copied: "Copied",

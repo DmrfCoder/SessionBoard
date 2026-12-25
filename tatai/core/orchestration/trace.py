@@ -42,8 +42,8 @@ def _clip_summary(text: Any) -> str:
 def _cache_ratio(cached_tokens: int, input_tokens: int) -> float:
     if input_tokens <= 0 or cached_tokens <= 0:
         return 0.0
-    bounded = min(cached_tokens, input_tokens)
-    return round(bounded / input_tokens, 4)
+    total = input_tokens + cached_tokens if cached_tokens > input_tokens else input_tokens
+    return round(cached_tokens / total, 4)
 
 
 def _extract_telemetry(node) -> Dict[str, Any]:
@@ -79,6 +79,9 @@ def _extract_telemetry(node) -> Dict[str, Any]:
     cached_input_tokens = max(0, _to_int(node.cached_input_tokens, 0))
     if cached_input_tokens <= 0:
         cached_input_tokens = max(0, _to_int(tele.get("cached_input_tokens"), 0))
+
+    if cached_input_tokens > input_tokens:
+        input_tokens += cached_input_tokens
 
     output_tokens = max(0, _to_int(node.output_tokens, 0))
     if output_tokens <= 0:

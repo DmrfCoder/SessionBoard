@@ -263,6 +263,7 @@ class ConcurrencyLaneLimiter:
         progress_aware: bool = False,
         activity_probe: Callable[[], float | None] | None = None,
         max_total_wait: float | None = 3600.0,
+        on_wait: Callable[[dict[str, Any]], None] | None = None,
         extra_limiters: tuple[ConcurrencyLaneLimiter, ...] = (),
     ) -> SlotLease:
         lane_name = normalize_lane(lane)
@@ -330,6 +331,17 @@ class ConcurrencyLaneLimiter:
                 for extra in extras:
                     extra._queued_worker += 1
             try:
+                if callable(on_wait):
+                    wait_stats = self._stats_locked()
+                    # UI callbacks may take other locks; never call them under the pool lock.
+                    self._cond.release()
+                    try:
+                        try:
+                            on_wait(wait_stats)
+                        except Exception:
+                            pass
+                    finally:
+                        self._cond.acquire()
                 while True:
                     if cancel_ev is not None and cancel_ev.is_set():
                         wait_ms = (time.monotonic() - started) * 1000.0
@@ -441,22 +453,25 @@ class ConcurrencyLaneLimiter:
 
     def stats(self) -> dict[str, Any]:
         with self._cond:
-            limit_total, limit_worker = self._limits_locked()
-            return {
-                'active_worker': self._active_worker,
-                'active_priority': self._active_priority,
-                'active_total': self._active_worker + self._active_priority,
-                'queued': self._queued_worker + self._queued_priority,
-                'queued_worker': self._queued_worker,
-                'queued_priority': self._queued_priority,
-                'limit_worker': limit_worker,
-                'limit_total': limit_total,
-                'total_acquired': self._total_acquired,
-                'total_wait_ms': round(self._total_wait_ms, 2),
-                'max_wait_ms': round(self._max_wait_ms, 2),
-                'total_timeouts': self._total_timeouts,
-                'total_cancelled': self._total_cancelled,
-            }
+            return self._stats_locked()
+
+    def _stats_locked(self) -> dict[str, Any]:
+        limit_total, limit_worker = self._limits_locked()
+        return {
+            'active_worker': self._active_worker,
+            'active_priority': self._active_priority,
+            'active_total': self._active_worker + self._active_priority,
+            'queued': self._queued_worker + self._queued_priority,
+            'queued_worker': self._queued_worker,
+            'queued_priority': self._queued_priority,
+            'limit_worker': limit_worker,
+            'limit_total': limit_total,
+            'total_acquired': self._total_acquired,
+            'total_wait_ms': round(self._total_wait_ms, 2),
+            'max_wait_ms': round(self._max_wait_ms, 2),
+            'total_timeouts': self._total_timeouts,
+            'total_cancelled': self._total_cancelled,
+        }
 
     def reset_stats(self) -> None:
         with self._cond:
@@ -731,11 +746,24 @@ class _SystemResourceController:
             avail_gb = cur_sample.get('mem_available_gb')
             rate_limited = now < self._rate_limit_until
 
-            if mem_pressure == 'critical' or (avail_gb is not None and avail_gb < 1.5) or load_ratio >= 1.15:
+            abundant = mem_pressure == 'normal' and (avail_gb is None or avail_gb >= 6.0)
+            if mem_pressure == 'critical' or (avail_gb is not None and avail_gb < 1.5):
                 next_lim = floor
                 self._idle_streak = 0
                 self._mode = 'throttled_critical'
-            elif mem_pressure == 'warn' or (avail_gb is not None and avail_gb < 3.0) or load_ratio >= 0.85:
+            elif mem_pressure == 'warn' or (avail_gb is not None and avail_gb < 3.0):
+                next_lim = floor if load_ratio >= 1.5 else max(floor, ceiling // 2)
+                self._idle_streak = 0
+                self._mode = 'throttled_critical' if load_ratio >= 1.5 else 'throttled_pressure'
+            elif abundant and load_ratio >= 1.5:
+                next_lim = max(floor, ceiling // 2) if load_ratio >= 2.5 else max(floor, int(round(ceiling * 0.75)))
+                self._idle_streak = 0
+                self._mode = 'throttled_pressure' if load_ratio >= 2.5 else 'throttled_load'
+            elif not abundant and load_ratio >= 1.15:
+                next_lim = floor
+                self._idle_streak = 0
+                self._mode = 'throttled_critical'
+            elif not abundant and load_ratio >= 0.85:
                 next_lim = max(floor, ceiling // 2)
                 self._idle_streak = 0
                 self._mode = 'throttled_pressure'
@@ -1131,6 +1159,7 @@ def acquire_codex_bridge_slot(
     progress_aware: bool = False,
     activity_probe: Callable[[], float | None] | None = None,
     max_total_wait: float | None = 3600.0,
+    on_wait: Callable[[dict[str, Any]], None] | None = None,
 ) -> SlotLease:
     """Atomically acquire both the local Codex bridge slot and the upstream provider bucket slot."""
     bucket_limiter = codex_provider_limiter(provider)
@@ -1143,6 +1172,7 @@ def acquire_codex_bridge_slot(
         activity_probe=activity_probe,
         max_total_wait=max_total_wait,
         extra_limiters=(bucket_limiter,),
+        on_wait=on_wait,
     )
 
 

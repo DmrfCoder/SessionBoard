@@ -1370,3 +1370,157 @@ test('external recorded optimistic response falls back to decided without a host
   assert.doesNotMatch(stream.textContent, /未送达宿主|未能送达宿主|宿主连接已断开/);
   ctrl.dispose();
 });
+
+test('business card renders metadata.preview with anti-XSS, strict URL protocol filtering, max 10 items, folded tech details, and paired options', async () => {
+  const {approvalsMod, i18nMod} = await loadModules();
+  const {doc, stream} = makeFakeDoc();
+  const renderer = approvalsMod.createApprovalCardsRenderer({doc, i18n: i18nMod.createI18n()});
+
+  const manyItems = Array.from({length: 13}, (_, idx) => ({
+    label: `字段${idx + 1}`,
+    value: idx === 0 ? '<img src=x onerror=alert(1)>变更值' : `值${idx + 1}`,
+  }));
+  const ticket = businessTicket({
+    title: '向项目群发送周报',
+    summary: 'fallback summary should not override preview',
+    metadata: {
+      action_code: 'A1',
+      revision: 1,
+      draft_id: 'draft-preview-1',
+      payload_sha256: 'd'.repeat(64),
+      preview: {
+        action_label: '发送飞书消息',
+        target: '研发周报群 <script>alert(1)</script>',
+        message_text: '第一行：本周进展\n第二行：<b>下周计划</b>',
+        items: manyItems,
+        url: 'https://example.com/docs/report?id=42',
+        url_label: '查看草稿原文',
+        risk_note: '确认后将立即发送给群内 28 名成员',
+      },
+    },
+    options: [
+      {id: 'approve', label: '确认发送', style: 'primary'},
+      {id: 'reject', label: '暂不发送', style: 'secondary'},
+    ],
+    actions: ['approve', 'reject'],
+  });
+
+  renderer.render(stream, [ticket]);
+  const card = stream.querySelector('.approval-card.is-business.is-pending');
+  assert.ok(card);
+  assert.equal(card.querySelector('.approval-preview-action-badge').textContent, '发送飞书消息');
+  assert.equal(card.querySelector('.approval-preview-target').textContent, '研发周报群 <script>alert(1)</script>');
+  const quote = card.querySelector('blockquote.approval-preview-quote');
+  assert.ok(quote);
+  assert.equal(quote.textContent, '第一行：本周进展\n第二行：<b>下周计划</b>');
+  assert.equal(card.querySelector('script'), null, 'XSS payload must never become an element');
+  assert.equal(card.querySelector('img'), null, 'XSS img payload must never become an element');
+
+  const items = card.querySelectorAll('.approval-preview-item');
+  assert.equal(items.length, 10, 'preview.items must be capped at 10 entries');
+  assert.equal(items[0].querySelector('.approval-preview-item-label').textContent, '字段1');
+  assert.equal(items[0].querySelector('.approval-preview-item-value').textContent, '<img src=x onerror=alert(1)>变更值');
+
+  const link = card.querySelector('a.approval-preview-link');
+  assert.ok(link);
+  assert.equal(link.href, 'https://example.com/docs/report?id=42');
+  assert.equal(link.getAttribute('target'), '_blank');
+  assert.equal(link.getAttribute('rel'), 'noopener noreferrer');
+  assert.equal(link.textContent, '查看草稿原文');
+
+  assert.equal(card.querySelector('.approval-preview-risk').textContent, '确认后将立即发送给群内 28 名成员');
+  assert.equal(card.querySelector('.approval-summary'), null, 'preview takes precedence over raw summary');
+
+  // Technical binding fields are collapsed inside details.approval-tech-details by default
+  const tech = card.querySelector('details.approval-tech-details');
+  assert.ok(tech);
+  assert.equal(tech.open, false, 'technical details must be collapsed by default');
+  assert.equal(tech.querySelector('summary').textContent, '技术详情（#A1-v1）');
+  assert.ok(tech.querySelector('.approval-business-binding'));
+
+  // Action buttons respect option label & style
+  const buttons = card.querySelectorAll('.approval-card-actions .approval-btn');
+  assert.deepEqual(buttons.map(b => b.textContent), ['确认发送', '暂不发送']);
+  assert.ok(buttons[0].classList.contains('is-primary'));
+  assert.ok(buttons[1].classList.contains('is-secondary'));
+
+  // Illegal URL protocols must be strictly blocked; default url_label falls back to 查看详情
+  for (const badUrl of ['javascript:alert(1)', 'data:text/html,<script>alert(1)</script>', 'vbscript:msgbox(1)', 'file:///etc/passwd', '//evil.example/x']) {
+    renderer.render(stream, [businessTicket({
+      metadata: {...ticket.metadata, preview: {action_label: '链接测试', url: badUrl, url_label: '点我'}},
+    })]);
+    assert.equal(stream.querySelector('a.approval-preview-link'), null, `must reject unsafe URL protocol: ${badUrl}`);
+  }
+  renderer.render(stream, [businessTicket({
+    metadata: {...ticket.metadata, preview: {action_label: '链接测试', url: 'http://example.org/a'}},
+  })]);
+  const defaultLink = stream.querySelector('a.approval-preview-link');
+  assert.ok(defaultLink);
+  assert.equal(defaultLink.textContent, '查看详情');
+  assert.equal(defaultLink.href, 'http://example.org/a');
+
+  // Without metadata.preview, summary renders as pre-wrap paragraph and tech details still fold by default
+  renderer.render(stream, [businessTicket({summary: '第一行摘要\n第二行摘要'})]);
+  assert.equal(stream.querySelector('.approval-summary').textContent, '第一行摘要\n第二行摘要');
+  assert.equal(stream.querySelector('details.approval-tech-details').open, false);
+  const cssSrc = fs.readFileSync(path.join(ROOT, 'web/src/styles/approvals.css'), 'utf8');
+  assert.match(cssSrc, /\.approval-preview-quote\{[^}]*white-space:pre-wrap/);
+  assert.match(cssSrc, /\.approval-summary\{[^}]*white-space:pre-wrap/);
+});
+
+test('terminal business cards show feishu/system sync sources cleanly and remove action buttons immediately', async () => {
+  const {approvalsMod, i18nMod} = await loadModules();
+  const {doc, stream} = makeFakeDoc();
+  let currentTickets = [businessTicket({
+    metadata: {
+      action_code: 'A1', revision: 1, draft_id: 'draft-sync-ui', payload_sha256: 'e'.repeat(64),
+      preview: {action_label: '发送邮件', target: '合作方', message_text: '请查收附件'},
+    },
+  })];
+  const ctrl = approvalsMod.createApprovals({
+    document: doc,
+    i18n: i18nMod.createI18n(),
+    net: {
+      async request(url) {
+        if (url.startsWith('/api/approvals?')) return makeResponse(200, {approvals: currentTickets, count: currentTickets.length});
+        throw new Error(`unexpected request ${url}`);
+      },
+    },
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+  });
+
+  await ctrl.selectSession(currentTickets[0].session_id, {session_id: currentTickets[0].session_id, status: 'running', pending_approvals: 1});
+  assert.equal(stream.querySelectorAll('.approval-card.is-pending .approval-btn').length, 2);
+
+  // External sync via Feishu transitions ticket to approved -> buttons removed, folded strip shows 经飞书确认
+  currentTickets = [{
+    ...currentTickets[0],
+    state: 'approved',
+    decision: 'approve',
+    actions: [],
+    decided_by: {via: 'feishu', principal: 'ou_feishu_user', at: 1700000200},
+  }];
+  await ctrl.syncSession({session_id: currentTickets[0].session_id, status: 'running', pending_approvals: 0}, {hadEvent: true});
+  assert.equal(stream.querySelectorAll('.approval-btn').length, 0, 'terminal card must remove all action buttons');
+  const feishuTerminal = stream.querySelector('details.approval-card.is-terminal');
+  assert.ok(feishuTerminal);
+  assert.match(feishuTerminal.querySelector('.approval-via-pill').textContent, /经飞书确认.*ou_feishu_user/);
+  assert.equal(feishuTerminal.querySelector('details.approval-tech-details').open, false);
+
+  // External sync via system cancel -> folded strip shows 经系统同步 and state_reason
+  currentTickets = [{
+    ...currentTickets[0],
+    state: 'cancelled',
+    decision: null,
+    state_reason: '外部草稿已撤回',
+    actions: [],
+    decided_by: {via: 'system', principal: 'sync_daemon', at: 1700000300},
+  }];
+  await ctrl.refreshSessionApprovals(currentTickets[0].session_id, {force: true});
+  assert.equal(stream.querySelectorAll('.approval-btn').length, 0);
+  const sysTerminal = stream.querySelector('details.approval-card.is-terminal');
+  assert.match(sysTerminal.querySelector('.approval-via-pill').textContent, /经系统同步.*sync_daemon/);
+  assert.match(sysTerminal.textContent, /外部草稿已撤回/);
+  ctrl.dispose();
+});

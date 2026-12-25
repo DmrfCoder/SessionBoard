@@ -22,6 +22,7 @@ _GOLDEN_LATEST_FILE = "golden_latest.json"
 _EFFECTIVENESS_LATEST_FILE = "effectiveness_latest.json"
 _CONTROL_CHANNELS = ("desktop_mcp", "cli_mcp", "legacy_tags", "none")
 _FAILED_NODE_STATUSES = frozenset({"failed", "cancelled", "canceled", "timeout"})
+_PASS_VERDICTS = frozenset({"PASS", "CLEAN"})
 _ALERT_VERDICTS = frozenset({"ALERT", "REVISE"})
 _LEGACY_RUN_GAP_SECONDS = 1800.0
 _NODE_OPTIONAL_COLS = (
@@ -30,8 +31,6 @@ _NODE_OPTIONAL_COLS = (
     ("input_tokens", "0"), ("cached_input_tokens", "0"), ("output_tokens", "0"), ("attempt", "1"),
     ("rotation_reason", "''"), ("handoff_id", "''"), ("control_channel", "''"),
 )
-
-
 def _to_float(value: Any, default: float = 0.0) -> float:
     if isinstance(value, bool) or value is None:
         return default
@@ -40,7 +39,6 @@ def _to_float(value: Any, default: float = 0.0) -> float:
         return parsed if math.isfinite(parsed) else default
     except (TypeError, ValueError):
         return default
-
 def _to_int(value: Any, default: int = 0) -> int:
     if isinstance(value, bool) or value is None:
         return default
@@ -48,7 +46,6 @@ def _to_int(value: Any, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
-
 def _json_obj(raw: Any, kind: type) -> Any:
     if isinstance(raw, kind):
         return raw
@@ -59,10 +56,8 @@ def _json_obj(raw: Any, kind: type) -> Any:
         return parsed if isinstance(parsed, kind) else kind()
     except (TypeError, ValueError):
         return kind()
-
 def _round_opt(value: Optional[float], digits: int = 4) -> Optional[float]:
     return round(value, digits) if (value is not None and math.isfinite(value)) else None
-
 def _percentile(values: Sequence[float], q: float) -> Optional[int]:
     if not values:
         return None
@@ -73,7 +68,6 @@ def _percentile(values: Sequence[float], q: float) -> Optional[int]:
         return int(round(ordered[low]))
     weight = pos - low
     return int(round(ordered[low] * (1.0 - weight) + ordered[high] * weight))
-
 def _open_readonly_db(db_path: Path) -> Optional[sqlite3.Connection]:
     if not db_path.is_file():
         return None
@@ -107,11 +101,10 @@ def _build_window_stats(
         "node_failure_ratio": _round_opt(failed_nodes / total_nodes, 4) if total_nodes > 0 else None,
         "input_tokens": total_in, "cached_input_tokens": total_cached,
         "fresh_input_tokens": fresh_in, "output_tokens": total_out,
-        "cache_hit_ratio": _round_opt(min(total_cached, total_in) / total_in, 4) if total_in > 0 else None,
+        "cache_hit_ratio": _round_opt(total_cached / total_in, 4) if total_in > 0 else None,
         "avg_fresh_input_per_node": _round_opt(fresh_in / total_nodes, 1) if (total_nodes > 0 and total_in > 0) else None,
         "source": source,
     }
-
 
 def _empty_window_stats(source: str = "empty") -> Dict[str, Any]:
     return {
@@ -121,7 +114,6 @@ def _empty_window_stats(source: str = "empty") -> Dict[str, Any]:
         "fresh_input_tokens": 0, "output_tokens": 0, "cache_hit_ratio": None, "avg_fresh_input_per_node": None,
         "source": source,
     }
-
 
 def _compute_parallel_peak(intervals: Sequence[Tuple[int, int]]) -> int:
     events = [ev for s, d in intervals if d > 0 for ev in ((s, 1), (s + d, -1))]
@@ -133,7 +125,6 @@ def _compute_parallel_peak(intervals: Sequence[Tuple[int, int]]) -> int:
         active += delta
         peak = max(peak, active)
     return max(1, peak)
-
 
 def _extract_node_record(row: sqlite3.Row) -> Dict[str, Any]:
     receipt = _json_obj(row["receipt_json"], dict)
@@ -161,7 +152,7 @@ def _extract_node_record(row: sqlite3.Row) -> Dict[str, Any]:
         "task_kind": str(row["task_kind"] or ""), "status": str(row["status"] or ""),
         "session_mode": str(row["session_mode"] or "auto"),
         "started_at": started_at, "finished_at": finished_at, "duration_ms": duration_ms,
-        "input_tokens": in_tok, "cached_input_tokens": min(cached_tok, in_tok) if in_tok > 0 else cached_tok,
+        "input_tokens": in_tok + cached_tok if cached_tok > in_tok else in_tok, "cached_input_tokens": cached_tok,
         "output_tokens": out_tok, "attempt": attempt,
         "rotation_reason": str(row["rotation_reason"] or "") or str(tele.get("rotation_reason") or ""),
         "handoff_id": str(row["handoff_id"] or "") or str(tele.get("handoff_id") or ""),
@@ -224,6 +215,10 @@ def _query_orch_runs_and_nodes(
             nodes_by_run.setdefault(rec["run_id"], []).append(rec)
     return runs, nodes_by_run
 
+def _is_superseded_run(run) -> bool:
+    meta = _json_obj(run["meta_json"], dict)
+    return str(run["status"] or "").lower() in {"canceled", "cancelled"} or any(
+        key in meta for key in ("superseded_by", "superseded_reason"))
 
 def _aggregate_orch_window(
     runs: Sequence[sqlite3.Row], nodes_by_run: Dict[str, List[Dict[str, Any]]],
@@ -233,6 +228,7 @@ def _aggregate_orch_window(
         "session_ids": set(), "control_channel_counts": {k: 0 for k in _CONTROL_CHANNELS},
         "task_isolation_rotation_count": 0, "intra_turn_reuse_count": 0,
     }
+    runs = [run for run in runs if not _is_superseded_run(run)]
     if not runs:
         return _empty_window_stats("empty"), empty_aux
 
@@ -271,9 +267,9 @@ def _aggregate_orch_window(
             attempt_reworks += max(0, node["attempt"] - 1)
             verdict = node["verdict"]
             alert_verdicts += int(verdict in _ALERT_VERDICTS)
-            if node["task_kind"] == "review" or verdict in ("PASS", "REVISE", "ALERT"):
+            if node["task_kind"] == "review" or verdict in (_PASS_VERDICTS | _ALERT_VERDICTS):
                 review_total += 1
-                review_pass += int(verdict == "PASS")
+                review_pass += int(verdict in _PASS_VERDICTS)
             failed_nodes += int(node["status"] in _FAILED_NODE_STATUSES)
             if node["handoff_id"]:
                 handoff_run_ids.add(run_id)
@@ -314,16 +310,18 @@ def _aggregate_orch_window(
     }
     return stats, aux
 
-
 def _extract_ledger_tokens(meta: Dict[str, Any]) -> Tuple[int, int, int]:
-    usage = meta.get("usage") if isinstance(meta.get("usage"), dict) else {}
-    if not usage and isinstance(meta.get("token_usage"), dict):
-        usage = meta["token_usage"]
-    in_tok = max(0, _to_int(meta.get("input_tokens"), 0) or _to_int(usage.get("input_tokens"), 0) or _to_int(usage.get("prompt_tokens"), 0))
-    cached_tok = max(0, _to_int(meta.get("cached_input_tokens"), 0) or _to_int(usage.get("cached_input_tokens"), 0) or _to_int(usage.get("cache_read_input_tokens"), 0))
-    out_tok = max(0, _to_int(meta.get("output_tokens"), 0) or _to_int(usage.get("output_tokens"), 0) or _to_int(usage.get("completion_tokens"), 0))
-    return in_tok, (min(cached_tok, in_tok) if in_tok > 0 else cached_tok), out_tok
-
+    tm = meta.get("turn_metrics") if isinstance(meta.get("turn_metrics"), dict) else {}
+    usage = next((value for value in (tm.get("usage"), tm, meta.get("usage"), meta.get("token_usage"))
+                  if isinstance(value, dict) and any(k in value for k in ("input_tokens", "prompt_tokens", "cached_input_tokens", "cache_read_tokens"))), {})
+    def token(*keys):
+        return next((max(0, _to_int(source.get(key), 0)) for source in (meta, usage)
+                     for key in keys if source.get(key) is not None), 0)
+    in_tok = token("input_tokens", "prompt_tokens")
+    cached_tok = token("cached_input_tokens", "cache_read_input_tokens", "cache_read_tokens")
+    out_tok = token("output_tokens", "completion_tokens")
+    total_in = in_tok + cached_tok if "cache_read_tokens" in usage or "cache_read_tokens" in meta or cached_tok > in_tok else in_tok
+    return total_in, cached_tok, out_tok
 
 def _aggregate_legacy_ledger(
     teams_conn: Optional[sqlite3.Connection], start_ts: float, end_ts: float, *, allowed_sids: Optional[set[str]],
@@ -332,8 +330,8 @@ def _aggregate_legacy_ledger(
         return _empty_window_stats("empty")
     try:
         rows = teams_conn.execute(
-            "SELECT seq, root_session_id, meta_json, created_at FROM team_ledger "
-            "WHERE entry_kind = 'role_reply' AND created_at >= ? AND created_at < ? "
+            "SELECT seq, root_session_id, entry_kind, meta_json, created_at FROM team_ledger "
+            "WHERE entry_kind IN ('user', 'role_reply') AND created_at >= ? AND created_at < ? "
             "ORDER BY root_session_id ASC, created_at ASC, seq ASC",
             (start_ts, end_ts),
         ).fetchall()
@@ -346,17 +344,25 @@ def _aggregate_legacy_ledger(
 
     groups: Dict[str, List[Tuple[float, Dict[str, Any]]]] = {}
     last_by_sid: Dict[str, Tuple[float, str]] = {}
+    user_sids = {str(r["root_session_id"] or "") for r in filtered if r["entry_kind"] == "user"}
+    turns = {}
     for row in filtered:
         sid, created, meta = str(row["root_session_id"] or ""), _to_float(row["created_at"], 0.0), _json_obj(row["meta_json"], dict)
         explicit = str(meta.get("run_id") or meta.get("request_id") or meta.get("turn_id") or "").strip()
-        if explicit:
+        if row["entry_kind"] == "user":
+            turns[sid] = f"{sid}::user-{row['seq']}"
+            continue
+        if sid in user_sids:
+            gkey = turns.get(sid, f"{sid}::before-first-user")
+        elif explicit:
             gkey = f"{sid}::{explicit}"
         else:
             prev = last_by_sid.get(sid)
             gkey = prev[1] if (prev is not None and (created - prev[0]) <= _LEGACY_RUN_GAP_SECONDS) else f"{sid}::seq-{row['seq']}"
             last_by_sid[sid] = (created, gkey)
         groups.setdefault(gkey, []).append((created, meta))
-
+    if not groups:
+        return _empty_window_stats("empty")
     durations: List[float] = []
     reworks: List[int] = []
     first_passes = total_nodes = failed_nodes = review_total = review_pass = 0
@@ -369,7 +375,8 @@ def _aggregate_legacy_ledger(
         run_failed = False
         timestamps = [ts for ts, _ in items if ts > 0.0]
         for _, meta in items:
-            run_dur += max(0, _to_int(meta.get("duration_ms"), 0) or _to_int(meta.get("elapsed_ms"), 0) or _to_int(meta.get("latency_ms"), 0))
+            tm = meta.get("turn_metrics") if isinstance(meta.get("turn_metrics"), dict) else {}
+            run_dur += max(0, _to_int(tm.get("duration_ms"), 0) or _to_int(meta.get("duration_ms"), 0) or _to_int(meta.get("elapsed_ms"), 0) or _to_int(meta.get("latency_ms"), 0))
             in_tok, cached_tok, out_tok = _extract_ledger_tokens(meta)
             total_in += in_tok
             total_cached += cached_tok
@@ -377,9 +384,9 @@ def _aggregate_legacy_ledger(
             attempt = max(1, _to_int(meta.get("attempt"), 1))
             verdict = str(meta.get("verdict") or meta.get("review_verdict") or "").upper()
             run_rework += 1 if verdict in _ALERT_VERDICTS else max(0, attempt - 1)
-            if meta.get("review_gate") or meta.get("action_mode") == "review" or verdict in ("PASS", "REVISE", "ALERT"):
+            if meta.get("review_gate") or meta.get("action_mode") == "review" or verdict in (_PASS_VERDICTS | _ALERT_VERDICTS):
                 review_total += 1
-                review_pass += int(verdict == "PASS")
+                review_pass += int(verdict in _PASS_VERDICTS)
             if str(meta.get("step_status") or "").lower() in _FAILED_NODE_STATUSES or meta.get("error"):
                 failed_nodes += 1
                 run_failed = True
@@ -395,7 +402,6 @@ def _aggregate_legacy_ledger(
         1.0, 0.0, first_passes, reworks, review_pass, review_total,
         failed_nodes, total_in, total_cached, total_out,
     )
-
 
 def _compute_deltas(baseline: Dict[str, Any], current: Dict[str, Any]) -> Dict[str, Optional[float]]:
     def _pct(cur_val: Any, base_val: Any) -> Optional[float]:
@@ -414,7 +420,6 @@ def _compute_deltas(baseline: Dict[str, Any], current: Dict[str, Any]) -> Dict[s
         "avg_rework_count_delta": _diff(current.get("avg_rework_count"), baseline.get("avg_rework_count"), 3),
         "avg_parallel_peak_delta": _diff(current.get("avg_parallel_peak"), baseline.get("avg_parallel_peak"), 3),
     }
-
 
 def _compute_feature_adoption(
     orch_conn: Optional[sqlite3.Connection], current_runs: Sequence[sqlite3.Row], aux: Dict[str, Any],
@@ -458,7 +463,6 @@ def _compute_feature_adoption(
         "task_isolation_rotation_count": int(aux.get("task_isolation_rotation_count", 0)),
         "intra_turn_reuse_count": int(aux.get("intra_turn_reuse_count", 0)),
     }
-
 
 def _alert(severity: str, code: str, title: str, detail: str, suggestion: str) -> Dict[str, str]:
     return {"severity": severity, "code": code, "title": title, "detail": detail, "suggestion": suggestion}
@@ -514,7 +518,6 @@ def _evaluate_alerts(
     grade = "red" if any(a["severity"] == "red" for a in alerts) else ("yellow" if alerts else "green")
     return True, grade, alerts
 
-
 def load_golden_baseline(data_dir: os.PathLike[str] | str) -> Dict[str, Any]:
     path = Path(data_dir) / _BASELINE_SUBDIR / _GOLDEN_LATEST_FILE
     try:
@@ -548,6 +551,7 @@ def build_effectiveness_report(
         if orch_conn is not None:
             b_runs, b_nodes = _query_orch_runs_and_nodes(orch_conn, base_start, base_end, inclusive_end=False, preset=clean_preset, allowed_sids=allowed_sids)
             cur_runs, c_nodes = _query_orch_runs_and_nodes(orch_conn, cur_start, cur_end, inclusive_end=True, preset=clean_preset, allowed_sids=allowed_sids)
+            cur_runs = [run for run in cur_runs if not _is_superseded_run(run)]
             baseline, _ = _aggregate_orch_window(b_runs, b_nodes)
             current, cur_aux = _aggregate_orch_window(cur_runs, c_nodes)
         else:
@@ -569,7 +573,6 @@ def build_effectiveness_report(
         "feature_adoption": adoption, "alerts": alerts, "golden_baseline": load_golden_baseline(base_dir),
     }
 
-
 def save_snapshot(report: Dict[str, Any], *, data_dir: os.PathLike[str] | str) -> str:
     out_dir = Path(data_dir) / _BASELINE_SUBDIR
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -586,7 +589,6 @@ def save_snapshot(report: Dict[str, Any], *, data_dir: os.PathLike[str] | str) -
         except OSError: pass
         raise
     return str(target)
-
 
 def render_chinese_summary(report: Dict[str, Any], *, only_alert: bool = False) -> str:
     grade = str(report.get("overall_grade") or "insufficient_sample")
@@ -611,7 +613,6 @@ def render_chinese_summary(report: Dict[str, Any], *, only_alert: bool = False) 
             tag = "红灯" if item.get("severity") == "red" else "黄灯"
             lines.append(f"- [{tag}] {item.get('title', '')}：{item.get('detail', '')} 建议：{item.get('suggestion', '')}")
     return "\n".join(lines)
-
 
 def build_recommended_schedule_spec(runtime_root: os.PathLike[str] | str, *, data_dir: Optional[os.PathLike[str] | str] = None) -> Dict[str, Any]:
     fallback_root = str(Path(runtime_root).resolve())

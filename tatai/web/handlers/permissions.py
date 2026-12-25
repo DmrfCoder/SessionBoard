@@ -7,8 +7,10 @@ Endpoints:
 - ``GET /api/approvals``: list tickets (`?session_id=&state=`), each annotated with `actions` for the calling principal.
 - ``GET /api/approvals/<ticket_id>``: full snapshot of one ticket including in-memory `detail` and `actions`.
 - ``POST /api/approvals/<ticket_id>/decide``: decide a pending ticket with principal audit and strict HTTP status mapping.
+- ``POST /api/approvals/<ticket_id>/sync``: synchronize an external terminal decision for a bound business ticket.
 """
 import json
+import math
 from urllib.parse import parse_qs, urlsplit
 
 from tatai.core import human_inputs
@@ -364,6 +366,132 @@ class PermissionHandlers:
                 'code': result.code,
                 'error': result.code,
                 'message': _DECIDE_MESSAGES.get(result.code, '无法处理该审批决定'),
+                'ticket': ticket,
+            })
+
+    def handle_post_approval_sync(self, ticket_id):
+        principal = self.current_principal()
+        if principal.authenticated is not True:
+            self.send_json(401, {
+                'ok': False,
+                'code': 'unauthenticated',
+                'error': 'unauthenticated',
+                'message': '业务票据外部终态同步需要已鉴权身份',
+            })
+            return
+        if principal.kind not in {'local_tool', 'remote_device'}:
+            self.send_json(403, {
+                'ok': False,
+                'code': 'forbidden',
+                'error': 'forbidden',
+                'message': '业务票据外部终态同步仅允许已鉴权的本机工具或配对设备调用',
+            })
+            return
+        try:
+            payload = self.read_browser_json(8192)
+            if not isinstance(payload, dict):
+                raise ValueError('请求体必须为 JSON 对象')
+            session_id = payload.get('session_id')
+            if not isinstance(session_id, str) or not session_id.strip():
+                raise ValueError('session_id 为必填字符串')
+            session_id = session_id.strip().lower()
+            raw_metadata = payload.get('metadata')
+            if not isinstance(raw_metadata, dict):
+                raise ValueError('metadata 必须为包含完整绑定四元组的 JSON 对象')
+            expected_metadata = dict(raw_metadata)
+            for key in model.REQUIRED_BUSINESS_METADATA_KEYS:
+                if key in payload:
+                    if key in expected_metadata and (
+                        type(payload[key]) is not type(expected_metadata[key])
+                        or payload[key] != expected_metadata[key]
+                    ):
+                        raise ValueError('动作绑定字段冲突')
+                    expected_metadata[key] = payload[key]
+                if key not in expected_metadata:
+                    raise ValueError(f'缺少必填业务绑定字段：{key}')
+            decision = payload.get('decision')
+            if not isinstance(decision, str) or decision not in (model.APPROVE, model.REJECT, 'cancel'):
+                raise ValueError('decision 必须为 approve、reject 或 cancel')
+            reason = payload.get('reason', '')
+            if reason is None:
+                reason = ''
+            if not isinstance(reason, str):
+                raise ValueError('reason 必须为字符串')
+            raw_decided_by = payload.get('decided_by')
+            if raw_decided_by is not None and not isinstance(raw_decided_by, dict):
+                raise ValueError('decided_by 必须为 JSON 对象')
+            raw_decided_by = dict(raw_decided_by or {})
+            base_by = self._principal_decided_by()
+            via = payload.get('via')
+            if via is not None and 'via' in raw_decided_by and raw_decided_by['via'] != via:
+                raise ValueError('via 字段冲突')
+            if via is None:
+                via = raw_decided_by.get('via', base_by['via'])
+            if not isinstance(via, str) or via not in model.VIAS:
+                raise ValueError('via 必须为 feishu、system、local 或 remote')
+            actor_principal = payload.get('principal')
+            if actor_principal is not None and not isinstance(actor_principal, str):
+                raise ValueError('principal 必须为字符串')
+            if actor_principal is None:
+                nested_principal = raw_decided_by.get('principal')
+                if nested_principal is not None and not isinstance(nested_principal, str):
+                    raise ValueError('decided_by.principal 必须为字符串')
+                actor_principal = nested_principal
+            actor_device = payload.get('device_id')
+            if actor_device is not None and not isinstance(actor_device, str):
+                raise ValueError('device_id 必须为字符串')
+            if actor_device is None:
+                nested_device = raw_decided_by.get('device_id')
+                if nested_device is not None and not isinstance(nested_device, str):
+                    raise ValueError('decided_by.device_id 必须为字符串')
+                actor_device = nested_device
+            decided_by = {
+                'via': via,
+                'principal': (actor_principal.strip() if isinstance(actor_principal, str) and actor_principal.strip()
+                              else base_by['principal']),
+                'device_id': (actor_device.strip() if isinstance(actor_device, str) and actor_device.strip()
+                              else base_by['device_id']),
+            }
+            if 'at' in raw_decided_by and raw_decided_by['at'] is not None:
+                at_val = raw_decided_by['at']
+                if isinstance(at_val, bool) or not isinstance(at_val, (int, float)) or not math.isfinite(at_val) or at_val <= 0:
+                    raise ValueError('decided_by.at 必须为正数时间戳')
+                decided_by['at'] = float(at_val)
+        except PermissionError:
+            self.send_json(403, {'error': 'origin', 'message': '请求来源不被允许'})
+            return
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {'error': 'invalid_request', 'message': str(exc)[:200]})
+            return
+
+        store = board_approvals(self.server)
+        result = store.sync_business_decision(
+            ticket_id,
+            decision,
+            decided_by=decided_by,
+            expected_session_id=session_id,
+            expected_metadata=expected_metadata,
+            reason=reason,
+        )
+        status = _DECIDE_HTTP_STATUS.get(result.code, 400)
+        ticket = dict(result.ticket) if isinstance(result.ticket, dict) else None
+        if ticket is not None:
+            ticket['actions'] = store.options_for(ticket_id, self._principal_decided_by())
+        if result.ok or result.code == approval_store.EXPIRED_CODE:
+            _bump_board_events(self.server)
+        if result.ok:
+            self.send_json(status, {
+                'ok': True,
+                'code': result.code,
+                'delivered': result.delivered,
+                'ticket': ticket,
+            })
+        else:
+            self.send_json(status, {
+                'ok': False,
+                'code': result.code,
+                'error': result.code,
+                'message': _DECIDE_MESSAGES.get(result.code, '无法同步该审批决定'),
                 'ticket': ticket,
             })
 

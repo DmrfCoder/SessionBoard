@@ -4,6 +4,7 @@ import time
 from functools import partial
 
 from app_server_bridge import AppServerBridge
+from tatai.core import concurrency
 import cli_continuations
 import followup_outbox
 
@@ -20,7 +21,7 @@ from tatai.hosts.codex.transcript import _find_codex_rollout, _sync_codex_file_e
 def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image_paths, model, prompt,
                           read_only, request_id, stage, guest_tool_policy=None, workflow_read_only=False,
                           internal_worktree_task=None, restart_recovery_attempts=None, restart_parent_request_id=None,
-                          model_provider=None, codex_profile=None, enable_browser_mcp=False, orchestration_mcp_env=None):
+                          model_provider=None, codex_profile=None, enable_browser_mcp=False, orchestration_mcp_env=None, lane=concurrency.LANE_WORKER):
     """Start a board follow-up turn through Codex App Server."""
     channel_options = {key: value for key, value in (
         ('model_provider', model_provider), ('codex_profile', codex_profile),
@@ -114,6 +115,7 @@ def launch_codex_followup(board, session_id, *, clean_prompt, cwd, effort, image
         paths.DATA_DIR / 'companion.log',
         model=model,
         effort=effort,
+        lane=lane,
         root_session_id=session_id,
         read_only=effective_read_only,
         cwd=cwd,

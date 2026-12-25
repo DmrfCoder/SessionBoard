@@ -11,8 +11,26 @@ from pathlib import Path
 import sys
 
 
+DATA = Path.home() / '.codex/session-board-ui'
+DATA_DIR_ENV = 'BOARD_DATA_DIR'
+_INITIAL_DATA = DATA
+
+
 def data_dir():
-    return Path(os.environ.get('BOARD_DATA_DIR') or (Path.home() / '.codex/session-board-ui'))
+    if DATA != _INITIAL_DATA:
+        return Path(DATA)
+    for name in (DATA_DIR_ENV, 'TOWER_DATA_DIR', 'TATAI_DATA_DIR', 'BOARD_DATA_DIR'):
+        value = os.environ.get(name)
+        if value:
+            return Path(value)
+    # Only the unmodified legacy default may discover the current Tower install.
+    # Explicit overrides and branded defaults must never escape their data directory.
+    legacy = Path.home() / '.codex' / 'session-board-ui'
+    tower = Path.home() / 'Library' / 'Application Support' / 'Tower'
+    if DATA == legacy and not (DATA / 'runtime-location.json').is_file():
+        if (tower / 'runtime-location.json').is_file():
+            return tower
+    return DATA
 
 
 def resolve_runtime_mcp(data):
@@ -91,6 +109,7 @@ def main():
     _root, target = resolved
     env = dict(os.environ)
     env['BOARD_DATA_DIR'] = str(data)
+    env[DATA_DIR_ENV] = str(data)
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     os.execve(sys.executable, [sys.executable, '-B', str(target), '--desktop-plugin'], env)
 

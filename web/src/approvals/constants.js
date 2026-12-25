@@ -204,12 +204,46 @@ export function tierDescription(tier, permissionsSnapshot, t) {
   return t(`permissions.descriptions.${key}`, undefined, '');
 }
 
-export function viaLabel(decidedBy, t) {
+export function viaLabel(decidedBy, t, ticket = null) {
   const via = decidedBy?.via;
-  if (via === 'local' || via === 'remote' || via === 'feishu' || via === 'system') {
+  if (via === 'system') {
+    if (ticket && ticket.state !== 'expired') {
+      return t('approvals.via.system_sync', undefined, '系统同步');
+    }
+    return t('approvals.via.system', undefined, '系统超时');
+  }
+  if (via === 'local' || via === 'remote' || via === 'feishu') {
     return t(`approvals.via.${via}`, undefined, via);
   }
   return t('approvals.via.unknown', undefined, '其他端');
+}
+
+export function viaBadgeLabel(decidedBy, t, ticket = null) {
+  const via = decidedBy?.via;
+  if (via === 'feishu') {
+    if (ticket?.state === 'denied') return t('approvals.viaBadge.feishu_denied', undefined, '经飞书拒绝');
+    if (ticket?.state === 'cancelled') return t('approvals.viaBadge.feishu_cancelled', undefined, '经飞书取消');
+    return t('approvals.viaBadge.feishu', undefined, '经飞书确认');
+  }
+  if (via === 'system') {
+    if (ticket?.state === 'expired') return t('approvals.viaBadge.system_expired', undefined, '系统超时');
+    return t('approvals.viaBadge.system', undefined, '经系统同步');
+  }
+  if (via === 'local') return t('approvals.viaBadge.local', undefined, '本机');
+  if (via === 'remote') return t('approvals.viaBadge.remote', undefined, '远程设备');
+  return t('approvals.viaBadge.unknown', undefined, '其他端');
+}
+
+export function safeHttpUrl(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : '';
+  } catch {
+    return '';
+  }
 }
 
 export function outcomeKeyForTicket(ticket) {

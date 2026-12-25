@@ -72,6 +72,92 @@ class TeamRestartAutoResumeTests(unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
+    def test_light_readonly_inquiry_positive_and_negative_cases(self):
+        from tatai.core import team_policy
+        for text in ['权益监控是不是还没打通真机巡检', '当前支持真机巡检吗？', '今天运行正常吗', '现状如何', '什么原因？']:
+            self.assertTrue(team_policy.is_light_readonly_inquiry(text), text)
+        for text in ['', '请修复这个问题好吗？', '设计一个方案？', '部署了吗？', '帮我画个编队图',
+                     '优化现状如何？', '实现真机巡检支持', '请写代码', 'a' * 141 + '?', '开始吧']:
+            self.assertFalse(team_policy.is_light_readonly_inquiry(text), text)
+
+    def test_light_frontline_downgrades_only_initial_status_inquiry(self):
+        role = {'id': '2-2', 'host': 'codex', 'model': 'gpt-6.1', 'effort': 'high'}
+        options = dict(user_goal='当前支持真机巡检吗？', entry_id='2-2', initial_user_step=True,
+                       is_coordinator=True)
+        updated, prompt, codex = team_orchestrator._prepare_light_inquiry_step(role, '询问', ('gpt-6.1', 'high'), **options)
+        self.assertEqual(updated['effort'], 'medium')
+        self.assertEqual(codex, ('gpt-6.1', 'medium'))
+        self.assertIn('【轻问答快查】', prompt)
+        self.assertEqual(role['effort'], 'high')
+        for override in [dict(initial_user_step=False), dict(is_coordinator=False), dict(effort_override='high'),
+                         dict(design_confirm_mode=True), dict(user_goal='请修复真机巡检')]:
+            actual, prompt, _ = team_orchestrator._prepare_light_inquiry_step(role, '询问', None, **{**options, **override})
+            self.assertEqual(actual['effort'], 'high')
+            self.assertNotIn('轻问答快查', prompt)
+        rework = dict(role, _is_rework_step=True)
+        actual, _, _ = team_orchestrator._prepare_light_inquiry_step(rework, '询问', None, **options)
+        self.assertEqual(actual['effort'], 'high')
+
+    def test_restart_cancels_stale_runs_only_for_inactive_sessions(self):
+        sid = str(uuid.uuid4())
+        self._seed_session(sid, self._make_dynamic_cfg())
+        teams.update_team_state(sid, status='idle')
+        with patch.object(team_orchestrator.runtime_bridge, 'cancel_stale_runs') as cancel, \
+                patch.object(team_orchestrator, 'is_team_run_active', return_value=False):
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        cancel.assert_called_once_with(sid, reason='service_restart')
+        with patch.object(team_orchestrator.runtime_bridge, 'cancel_stale_runs') as cancel, \
+                patch.object(team_orchestrator, 'is_team_run_active', return_value=True):
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        cancel.assert_not_called()
+
+    def test_initial_frontline_light_inquiry_reaches_executor_downgraded(self):
+        cfg = self._make_dynamic_cfg()
+        cfg.update(entry_role='2-2', coordinator_role='2-2')
+        cfg['roles'][0].update(id='2-2', mention='2-2', effort='high', model='gpt-6.1')
+        sid = str(uuid.uuid4())
+        self._seed_session(sid, cfg)
+        seen = []
+        def executor(role, full_prompt, instruction):
+            seen.append((role['effort'], instruction))
+            return '当前尚未支持真机巡检。', sid
+        team_orchestrator.start_team_turn(self.board, sid, prompt='目前支持真机巡检吗？', worker_executor=executor)
+        self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        self.assertTrue(seen)
+        self.assertEqual(seen[0][0], 'medium')
+        self.assertIn('【轻问答快查】', seen[0][1])
+
+    def test_restart_preserves_unknown_external_receipt_before_stale_cleanup(self):
+        sid = str(uuid.uuid4())
+        self._seed_session(sid, self._make_dynamic_cfg())
+        cp = dict(dynamic_resume_role_id='coder', pending_instruction='核验已有回执', updated_at=time.time())
+        teams.update_team_state(sid, status='running', active_role_id='coder', inflight_checkpoint=cp)
+        with patch.object(team_orchestrator.runtime_bridge, 'needs_external_recovery', return_value=True), \
+                patch.object(team_orchestrator.runtime_bridge, 'evaluate_restart_recovery',
+                             return_value={'safe_to_resume': False, 'reason': '外部回执未知'}), \
+                patch.object(team_orchestrator.runtime_bridge, 'cancel_stale_runs') as cancel:
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        cancel.assert_not_called()
+        self.assertEqual(teams.get_team_session(sid)['state']['checkpoint']['kind'], 'recovery_human_verify')
+
+    def test_codex_priority_lane_contract_at_all_launch_boundaries(self):
+        import ast
+        import inspect
+        from tatai.hosts.codex import turns
+        self.assertEqual(inspect.signature(turns.launch_codex_followup).parameters['lane'].default, 'worker')
+        tree = ast.parse(inspect.getsource(team_orchestrator._launch_or_resume_codex_worker))
+        lane_calls = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and any(kw.arg == 'lane' for kw in node.keywords):
+                lane = next(kw.value for kw in node.keywords if kw.arg == 'lane')
+                for coordinator, expected in [(True, 'priority'), (False, 'worker')]:
+                    self.assertEqual(eval(compile(ast.Expression(lane), '<lane>', 'eval'), {'is_coordinator': coordinator}), expected)
+                lane_calls.append(node)
+        self.assertEqual(len(lane_calls), 2)
+        caller = inspect.getsource(team_orchestrator._execute_role_attempt)
+        self.assertIn('is_coordinator=is_coordinator,', caller)
+        self.assertIn('lane=lane,', inspect.getsource(turns.launch_codex_followup))
+
     def _make_dynamic_cfg(self, *, auto_resume=True, coder_harness='cli'):
         return teams.validate_team_config({
             'id': 'restart-test-team',

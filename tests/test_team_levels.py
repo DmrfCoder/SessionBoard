@@ -1074,7 +1074,11 @@ class TeamLevelTests(unittest.TestCase):
             gate.assert_called_once()
             self.assertEqual(gate.call_args.args[0]['host'], 'codex')
 
-        self.assertEqual(calls, [('2-2', '参数是什么？'), ('3-1', '请解释接口'), ('2-2', '修复局部参数')])
+        self.assertEqual(
+            [(rid, text.splitlines()[0]) for rid, text in calls],
+            [('2-2', '参数是什么？'), ('3-1', '请解释接口'), ('2-2', '修复局部参数')],
+        )
+        self.assertIn('【轻问答快查】', calls[0][1])
         entries = teams.list_ledger_entries(self.sid)
         self.assertFalse(any(e['entry_kind'] == 'handoff' for e in entries))
         replies = [e for e in entries if e['entry_kind'] == 'role_reply']

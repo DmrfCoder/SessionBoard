@@ -21,7 +21,25 @@ def _store(data_dir=None): return OrchestrationStore(_db_path(data_dir))
 def _latest_run(store, root_sid):
     row = store._db.execute('SELECT run_id FROM orch_runs WHERE root_session_id=? ORDER BY created_at DESC LIMIT 1', (root_sid,)).fetchone()
     return store.get_run(row[0]) if row else None
-
+def _cancel_stale_runs(store, root_sid, keep_run_id, reason):
+    rows = store._db.execute("SELECT run_id FROM orch_runs WHERE root_session_id=? AND status IN ('planning', 'running')", (root_sid,)).fetchall()
+    cancelled = []
+    for row in rows:
+        if (run_id := row[0]) == keep_run_id:
+            continue
+        meta = dict(store.get_run(run_id).meta)
+        meta.update({'superseded_by': keep_run_id} if keep_run_id else {'superseded_reason': reason})
+        store.update_run(run_id, status=RunStatus.CANCELED, meta=meta)
+        for node in store.list_nodes(run_id):
+            if node.status in (NodeStatus.RUNNING, NodeStatus.PENDING):
+                store.update_node(node.node_id, status=NodeStatus.CANCELED)
+        cancelled.append(run_id)
+    return cancelled
+def cancel_stale_runs(root_sid, *, keep_run_id=None, reason='superseded', data_dir=None):
+    if not _db_path(data_dir).exists():
+        return []
+    with _lock, closing(_store(data_dir)) as store, store.transaction():
+        return _cancel_stale_runs(store, root_sid, keep_run_id, reason)
 def begin_step_control_session(root_sid, role_id, *, is_coordinator, node_id=None,
                                board_url=None, token_file=None, run_id=None, conversation_ids=None):
     with _lock, closing(_store()) as store:
@@ -48,14 +66,11 @@ def finish_step_control_session(step_token, run_id):
         store.revoke_step_token(step_token)
         return [ControlIntent.from_dict(e.payload) for e in store.list_events(run_id)
                 if e.event_kind == 'control_intent' and e.payload.get('step_token') == step_token]
-
 def control_tools(step_token, *, data_dir=None):
     with closing(_store(data_dir)) as store:
         context = store.validate_step_token(step_token)
-        if not context:
-            raise PermissionError('Step token missing, expired or revoked')
+        if not context: raise PermissionError('Step token missing, expired or revoked')
         return {'tools': control_mcp.tools_for_context(is_team_session=True, is_coordinator=context['is_coordinator'])}
-
 def _translate(name, arguments, context):
     payload = dict(arguments)
     kind = name.removeprefix('tower_') if hasattr(name, 'removeprefix') else name[6:]
@@ -85,11 +100,9 @@ def _translate(name, arguments, context):
         payload = {'spec': dict(arguments)}
     return ControlIntent(kind, payload, run_id=context['run_id'], node_id=context['node_id'] or '',
                          role_id=context['role_id'], step_token=context['token'])
-
 def _invoke_context_tool(store, name, arguments, context):
     run = store.get_run(context['run_id'])
-    if not run:
-        raise PermissionError('Run not found for step token')
+    if not run: raise PermissionError('Run not found for step token')
     if name == 'tower_read_context':
         data = context_store.read_context(store, run.root_session_id, kind=arguments['kind'],
             handoff_id=arguments.get('handoff_id', ''), node_id=arguments.get('node_id', ''),
@@ -99,18 +112,15 @@ def _invoke_context_tool(store, name, arguments, context):
     store.append_event(context['run_id'], 'blackboard_updated',
         {'version': bb['version'], 'keys': sorted(arguments.keys()), 'updated_by': context['role_id']}, context['node_id'] or '')
     return {'ok': True, 'run_id': context['run_id'], 'version': bb['version'], 'blackboard': bb}
-
 def invoke_control(step_token, name, arguments, *, data_dir=None):
     with closing(_store(data_dir)) as store:
         try:
             with store.transaction():
                 context = store.validate_step_token(step_token)
-                if not context:
-                    raise PermissionError('Step token missing, expired or revoked')
+                if not context: raise PermissionError('Step token missing, expired or revoked')
                 valid, result = control_mcp.validate_tool_call(name, arguments,
                     is_team_session=True, is_coordinator=context['is_coordinator'])
-                if not valid:
-                    return result
+                if not valid: return result
                 if name in ('tower_read_context', 'tower_update_blackboard'):
                     return _invoke_context_tool(store, name, arguments, context)
                 intent = _translate(name, arguments, context)
@@ -131,18 +141,14 @@ def invoke_control(step_token, name, arguments, *, data_dir=None):
                         'delivery_state': outcome.delivery_state.value}
         except (ValueError, KeyError, TypeError) as exc:
             return {'ok': False, 'validation_errors': [{'path': 'arguments', 'message': str(exc)}]}
-
 def record_handoff_pack(root_sid, *, data_dir=None, **kwargs):
     with _lock, closing(_store(data_dir)) as store:
         return context_store.write_handoff_pack(store, root_sid, artifacts_root=Path(data_dir or paths.DATA_DIR) / 'orchestration_artifacts', **kwargs)
-
 def get_blackboard_context(root_sid, *, data_dir=None):
-    if not _db_path(data_dir).exists():
-        return {'version': 0, 'text': '', 'blackboard': None}
+    if not _db_path(data_dir).exists(): return {'version': 0, 'text': '', 'blackboard': None}
     with closing(_store(data_dir)) as store:
         bb = context_store.get_blackboard(store, root_sid)
     return {'version': int(bb.get('version') or 0), 'text': context_store.format_blackboard_prompt(bb), 'blackboard': bb}
-
 def _first_int(mapping, *keys, default=0):
     if isinstance(mapping, dict):
         for key in keys:
@@ -150,7 +156,6 @@ def _first_int(mapping, *keys, default=0):
             if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
                 return int(val)
     return default
-
 def _extract_node_telemetry(result, role, started_at, finished_at):
     res = result if isinstance(result, dict) else {}
     meta = res.get('reply_meta') if isinstance(res.get('reply_meta'), dict) else {}
@@ -159,33 +164,31 @@ def _extract_node_telemetry(result, role, started_at, finished_at):
              else meta.get('usage') if isinstance(meta.get('usage'), dict)
              else res.get('usage') if isinstance(res.get('usage'), dict) else tm)
     dur = _first_int(tm, 'duration_ms', default=_first_int(meta, 'duration_ms', default=max(0, int(round((finished_at - started_at) * 1000)))))
+    raw_in = _first_int(usage, 'input_tokens', 'prompt_tokens', 'input')
+    cached_in = _first_int(usage, 'cached_input_tokens', 'cache_read_input_tokens', 'cached_tokens', 'cache_read_tokens')
+    total_in = raw_in + cached_in if 'cache_read_tokens' in usage or raw_in < cached_in else raw_in
     return {'started_at': float(started_at), 'finished_at': float(finished_at), 'duration_ms': int(dur),
-            'input_tokens': _first_int(usage, 'input_tokens', 'prompt_tokens', 'input'),
-            'cached_input_tokens': _first_int(usage, 'cached_input_tokens', 'cache_read_input_tokens', 'cached_tokens', 'cache_read_tokens'),
+            'input_tokens': total_in,
+            'cached_input_tokens': cached_in,
             'output_tokens': _first_int(usage, 'output_tokens', 'completion_tokens', 'output'),
             'model': str(meta.get('effective_model') or meta.get('model') or res.get('model') or role.get('model') or ''),
             'host': str(meta.get('host') or res.get('host') or role.get('host') or ''),
             'attempt': max(1, _first_int(meta, 'attempt', default=_first_int(res, 'attempt', default=1))),
             'rotation_reason': str(meta.get('rotation_reason') or res.get('rotation_reason') or ''),
             'handoff_id': str(meta.get('handoff_id') or res.get('handoff_id') or role.get('_orch_handoff_id') or '')}
-
 def current_control_env(): return dict(getattr(_local, 'env', {}))
-
 def call_with_control(function, *args, **kwargs):
     env = current_control_env()
     params = inspect.signature(function).parameters
     if env and ('orchestration_mcp_env' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())):
         kwargs['orchestration_mcp_env'] = env
     return function(*args, **kwargs)
-
 def _resolve_control_channel(intents, result, used_desktop):
-    if intents:
-        return 'desktop_mcp' if used_desktop else 'cli_mcp'
+    if intents: return 'desktop_mcp' if used_desktop else 'cli_mcp'
     res = result if isinstance(result, dict) else {}
     meta = res.get('reply_meta') if isinstance(res.get('reply_meta'), dict) else {}
     legacy_keys = ('delegations', 'verdict', 'step_status', 'async_handoff', 'probe_directive', 'design_confirm_requested')
     return 'legacy_tags' if (any(res.get(k) for k in legacy_keys) or meta.get('step_status') or meta.get('verdict')) else 'none'
-
 def finish_current_step():
     env = current_control_env()
     if not env: return []
@@ -230,8 +233,9 @@ def controlled_step(function):
         team_info = teams.get_team_session(sid) or {}
         turn_seq = bound.get('turn_start_seq') or team_info.get('state', {}).get('turn_start_seq', 0)
         started_at = time.time()
-        with _lock, closing(_store()) as store:
+        with _lock, closing(_store()) as store, store.transaction():
             if not store.get_run(run_id):
+                _cancel_stale_runs(store, sid, run_id, 'superseded')
                 store.create_run(RunRecord(run_id, sid, coordinator_role=role['id'] if coordinator else '',
                     meta={'turn_seq': turn_seq}))
             if not store.get_node(node_id):

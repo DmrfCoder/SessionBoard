@@ -587,3 +587,17 @@ def proxy_node_approval_decide(server, node_alias, ticket_id, raw_payload, *, ti
         raise ValueError('invalid decision payload')
     return _proxy_node_json(server, node_alias, 'POST', '/api/approvals/' + ticket_id + '/decide',
                             payload=raw_payload, timeout=timeout, data_dir=data_dir)
+
+
+def proxy_node_approval_sync(server, node_alias, ticket_id, raw_payload, *, timeout=15.0, data_dir=None):
+    if not isinstance(ticket_id, str) or not re.fullmatch(r'apr_[0-9a-f]{32}', ticket_id):
+        raise ValueError('invalid ticket id')
+    if not isinstance(raw_payload, dict):
+        raise ValueError('invalid sync payload')
+    sid = raw_payload.get('session_id')
+    if not isinstance(sid, str) or not UUID_RE.fullmatch(sid.lower()):
+        raise ValueError('invalid session id')
+    payload = dict(raw_payload)
+    payload['session_id'] = sid = sid.lower()
+    return _proxy_node_json(server, node_alias, 'POST', '/api/approvals/' + ticket_id + '/sync',
+                            payload=payload, session_id=sid, timeout=timeout, data_dir=data_dir)

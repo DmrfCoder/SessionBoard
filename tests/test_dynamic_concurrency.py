@@ -12,6 +12,30 @@ from tatai.core import concurrency
 
 
 class DynamicConcurrencyTests(unittest.TestCase):
+    def test_abundant_memory_load_staircase(self):
+        for load, expected, mode in [(1.15, 12, 'steady'), (1.5, 9, 'throttled_load'),
+                                     (2.49, 9, 'throttled_load'), (2.5, 6, 'throttled_pressure')]:
+            with self.subTest(load=load):
+                ctrl = concurrency._SystemResourceController(sampler=lambda: {
+                    'load_ratio': load, 'mem_pressure': 'normal', 'mem_available_gb': 20.7})
+                self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), expected)
+                self.assertEqual(ctrl._mode, mode)
+
+    def test_memory_protection_still_overrides_load(self):
+        for pressure, available, load, expected in [('critical', 20, 0, 4), ('normal', 1.4, 0, 4),
+                ('warn', 20, 1.5, 4), ('normal', 2.5, 1.5, 4), ('warn', 20, 1.4, 6)]:
+            with self.subTest(pressure=pressure, available=available, load=load):
+                ctrl = concurrency._SystemResourceController(sampler=lambda: {
+                    'load_ratio': load, 'mem_pressure': pressure, 'mem_available_gb': available})
+                self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), expected)
+
+    def test_abundant_memory_does_not_disable_provider_backoff(self):
+        ctrl = concurrency._SystemResourceController(sampler=lambda: {
+            'load_ratio': 1.15, 'mem_pressure': 'normal', 'mem_available_gb': None})
+        ctrl._rate_limit_until = time.monotonic() + 30
+        self.assertEqual(ctrl.effective_codex_limit(12, dynamic_enabled=True, force_sample=True), 10)
+        self.assertEqual(ctrl._mode, 'backoff_429')
+
     def test_default_codex_ceiling_is_12_and_persists_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)
