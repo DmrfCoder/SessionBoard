@@ -306,8 +306,7 @@ def controlled_step(function):
 
 def project_control_intents(intents, cfg):
     from tatai.core import teams
-    roles = teams.active_roles(cfg)
-    auto_roles = teams.delegatable_roles(cfg)
+    roles, auto_roles = teams.active_roles(cfg), teams.delegatable_roles(cfg)
     out = dict(delegations=[], dag_nodes=[], has_dependencies=False, delegation_diagnostics=[],
                cancel_tasks=[], spec_text='', design_confirm_requested=False, design_confirm_summary='',
                step_status=None, step_progress='', verdict=None, verdict_reason='', async_handoff=None, probe_directive=None)
@@ -321,16 +320,13 @@ def project_control_intents(intents, cfg):
                 nid = payload['task_nodes'][tid]
                 deps = [payload['task_nodes'].get(d, d) for d in task.get('depends_on', [])]
                 smode = task.get('session_mode') or 'auto'
-                if deps:
-                    out['has_dependencies'] = True
+                out['has_dependencies'] = out['has_dependencies'] or bool(deps)
                 target = next((r for r in roles if task.get('target_role') in
                                (r['id'], r.get('mention'), '@' + r.get('mention', ''), r.get('name'), '@' + r.get('name', ''))), None)
                 if teams.is_manual_only_role(target):
-                    out['delegation_diagnostics'].append({
-                        'reason': f'角色 @{target["mention"]} 仅限用户手动 @ 触发，禁止自动派单'})
+                    out['delegation_diagnostics'].append({'reason': f'角色 @{target["mention"]} 仅限用户手动 @ 触发，禁止自动派单'})
                     continue
-                target = target or next((r for r in auto_roles
-                                         if r.get('action_mode') == task['task_kind']), None)
+                target = target or next((r for r in auto_roles if r.get('action_mode') == task['task_kind']), None)
                 if target is None:
                     out['delegation_diagnostics'].append({'reason': 'No capable role for structured task'})
                     continue
