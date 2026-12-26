@@ -42,13 +42,16 @@ VALID_HOSTS = ('codex', 'claude', 'antigravity')
 VALID_HARNESS = ('auto', 'app', 'cli')
 VALID_PERMISSION_MODES = ('read_only', 'standard', 'write')
 VALID_TEAM_MODES = ('dynamic', 'pipeline')
-COMPACT_PROMPT_RULES_VERSION = '3'
+COMPACT_PROMPT_RULES_VERSION = '4'
 COMPACT_VISUAL_RULES_VERSION = '1'
 _COMPACT_SCHEDULE_WATCH_RULE = (
     '定时/巡检用 tower-schedule 回传 job_id，禁自建 launchd/crontab；超过 3 分钟长作业先用 '
     'tower-schedule watch 注册，再通过结构化等待工具提交 watch_id 让出回合。'
 )
 OUTER_COMPACT_RULES_CHAR_BUDGET = 750
+_COMPACT_FRONTLINE_BOUNDARY_RULE = (
+    '一线边界：纯提问只答禁擅改；仅直办轻问答、只读查证与单模块小修；凡新方案、架构/机制重构、跨模块或多路编码，严禁自出方案，轻查取证后直接派单升级架构总控。'
+)
 _COMPACT_DESIGN_CONFIRM_RULE = (
     '方案边界：纯提问/探讨先答禁擅改部署；明确指令直推验收；扩范围、高危或多方案取舍用结构化确认工具暂停。'
 )
@@ -70,13 +73,15 @@ _COMPACT_NON_INTERACTIVE_WORKFLOW_RULE = (
 
 
 def compact_static_rules_for_role(role_spec, *, rules_injected, is_coordinator=False,
-                                  is_review_step=False, action='', design_confirm_mode=False,
+                                  is_first_line=False, is_review_step=False, action='', design_confirm_mode=False,
                                   interactive_binding=False):
     """Outer model judgement rules only; task evidence and editable roles stay separate."""
     if not rules_injected:
         return []
     rules = []
-    if is_coordinator:
+    if is_coordinator and is_first_line:
+        rules.append(_COMPACT_FRONTLINE_BOUNDARY_RULE)
+    elif is_coordinator:
         if not design_confirm_mode:
             rules.append(_COMPACT_DESIGN_CONFIRM_RULE)
         rules.append(_COMPACT_COORD_GOVERNANCE_RULE)
@@ -6037,8 +6042,8 @@ def latest_visible_role_reply_text(root_session_id, *, before_seq=None, data_dir
             return ''
 
 
-def latest_turn_spec(root_session_id, *, after_seq=0, data_dir=None) -> str:
-    """Return the latest `spec` ledger entry's stripped text at or after `after_seq`, or `''`."""
+def latest_turn_spec(root_session_id, *, after_seq=0, strict_after=False, exclude_role_id=None, data_dir=None) -> str:
+    """Read the latest spec, optionally strictly unread and authored by another role."""
     if not isinstance(root_session_id, str) or not root_session_id:
         return ''
     with _lock:
@@ -6053,8 +6058,11 @@ def latest_turn_spec(root_session_id, *, after_seq=0, data_dir=None) -> str:
             sql = "SELECT text FROM team_ledger WHERE root_session_id=? AND entry_kind='spec'"
             params = [root_session_id]
             if isinstance(after_seq, int) and not isinstance(after_seq, bool) and after_seq > 0:
-                sql += ' AND seq>=?'
+                sql += ' AND seq>?' if strict_after else ' AND seq>=?'
                 params.append(after_seq)
+            if exclude_role_id:
+                sql += ' AND (role_id IS NULL OR role_id!=?)'
+                params.append(exclude_role_id)
             sql += ' ORDER BY seq DESC LIMIT 1'
             row = conn.execute(sql, params).fetchone()
             return (row['text'] or '').strip() if row else ''
@@ -7771,6 +7779,7 @@ def build_worker_prompt_with_delta(
         )
         outer_rules = compact_static_rules_for_role(
             role_spec, rules_injected=context['rules_injected'], is_coordinator=is_coordinator,
+            is_first_line=is_first_line,
             is_review_step=is_review_step, action=action, design_confirm_mode=design_confirm_mode,
             interactive_binding=interactive_binding)
         if inject_visual:

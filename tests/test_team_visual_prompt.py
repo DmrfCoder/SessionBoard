@@ -170,9 +170,9 @@ class TeamVisualPromptTests(unittest.TestCase):
     def test_role_micro_rules_are_precisely_isolated(self):
         rules = (teams._COMPACT_DESIGN_CONFIRM_RULE, teams._COMPACT_COORD_GOVERNANCE_RULE,
                  teams._COMPACT_REVIEW_FOCUS_RULE, teams._COMPACT_WORKER_VERIFY_LOG_RULE,
-                 teams._COMPACT_OPERATOR_FALLBACK_RULE)
+                 teams._COMPACT_OPERATOR_FALLBACK_RULE, teams._COMPACT_FRONTLINE_BOUNDARY_RULE)
         cases = [('3-1', dict(is_coordinator=True), {0, 1}),
-                 ('2-2', dict(is_coordinator=True), {0, 1}),
+                 ('2-2', dict(is_coordinator=True), {5}),
                  ('2-2', dict(action_mode='review', user_input=False), {2}),
                  ('2-1', dict(action_mode='code', user_input=False), {3}),
                  ('1-2', dict(action_mode='ops', user_input=False), {3}),
@@ -224,18 +224,22 @@ class TeamVisualPromptTests(unittest.TestCase):
                                            prior_review_findings=prior, user_input=False)
             self.assertNotIn('上轮审查发现：', prompt)
 
-    def test_v2_hot_session_upgrades_once_then_returns_to_zero(self):
-        state = self._compact_state(last_injected_rules_version='2',
+    def test_v3_hot_session_upgrades_once_then_returns_to_zero(self):
+        state = self._compact_state(last_injected_rules_version='3',
                                     last_injected_visual_version=teams.COMPACT_VISUAL_RULES_VERSION)
-        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '3')
-        prompt, state = self._micro_prompt('3-1', state=state, is_coordinator=True)
-        self.assertIn(teams._COMPACT_DESIGN_CONFIRM_RULE, prompt)
-        self.assertGreater(state['outer_rules_chars'], 0)
-        self.assertEqual(state['last_injected_rules_version'], teams.COMPACT_PROMPT_RULES_VERSION)
-        hot, state = self._micro_prompt('3-1', state=state, is_coordinator=True)
-        self.assertEqual(state['static_rules'], '')
-        self.assertEqual(state['outer_rules_chars'], 0)
-        self.assertNotIn(teams._COMPACT_DESIGN_CONFIRM_RULE, hot)
+        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '4')
+        for role_id, rule in (('3-1', teams._COMPACT_DESIGN_CONFIRM_RULE),
+                              ('2-2', teams._COMPACT_FRONTLINE_BOUNDARY_RULE)):
+            with self.subTest(role=role_id):
+                upgraded = dict(state)
+                prompt, upgraded = self._micro_prompt(role_id, state=upgraded, is_coordinator=True)
+                self.assertIn(rule, prompt)
+                self.assertGreater(upgraded['outer_rules_chars'], 0)
+                self.assertEqual(upgraded['last_injected_rules_version'], teams.COMPACT_PROMPT_RULES_VERSION)
+                hot, upgraded = self._micro_prompt(role_id, state=upgraded, is_coordinator=True)
+                self.assertEqual(upgraded['static_rules'], '')
+                self.assertEqual(upgraded['outer_rules_chars'], 0)
+                self.assertNotIn(rule, hot)
 
     def test_latest_user_instruction_is_once_at_tail_with_goal_ledger(self):
         ledger = {'items': [{'kind': 'north_star'}], 'pending_messages': []}

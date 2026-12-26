@@ -16,6 +16,144 @@ class FrontlineAutoEscalationTests(TeamTurnSandbox, unittest.TestCase):
         super().setUp()
         self.enterContext(patch.dict(os.environ, TOWER_PROPOSAL_REVIEW_ENABLED='0'))
 
+    def test_explicit_design_entry_sticks_until_manual_frontline_reset(self):
+        requests = ('制定机制改造方案。', '设计一套架构设计。', '彻底重构当前机制。',
+                    '跨模块改造。', '并行开发。', 'Draft an architecture proposal.',
+                    'Please refactor this subsystem.', '按第一性原理设计治本方案。')
+        for prompt in requests:
+            with self.subTest(prompt=prompt):
+                self.run_turn(prompt, ['3-1'], initial_role='3-1')
+                self.check_public_default('3-1', '3-1')
+                self.run_turn('请解释第一个参数。', ['3-1'], initial_role='3-1')
+                self.run_turn('@2-2 解释方案细节。', ['2-2'], initial_role='2-2')
+                self.check_public_default('2-2')
+                self.run_turn('参数是什么？', ['2-2'], initial_role='2-2')
+
+    def test_direct_entry_excludes_questions_small_fixes_and_existing_short_requests(self):
+        requests = (
+            '', '当前这套架构是怎么流转的？', '这个重构方案有哪些问题？',
+            '当前架构设计合理吗？', '架构设计', '昨晚的重构改了哪些文件？',
+            '这个机制为什么会这样？', '这个改法会不会导致昨晚的重构劣化',
+            '复盘下昨天重构丢了什么', '参数是什么？', '修复一行文案',
+            '调整样式并补单测', '请实现统一双端契约', '复杂需求',
+            '请实施这个复杂需求', '修复接口', '复盘并处理预审与续跑边界。',
+            '评估机制改造。', '检查机制是否需要改造。', '完成机制预审并验收。',
+            'Why redesign this architecture?', 'How does this refactor work?',
+            'What is the architecture plan?', '```text\n制定机制改造方案\n```',
+        )
+        for prompt in requests:
+            with self.subTest(prompt=prompt):
+                self.assertFalse(orchestrator.team_policy.should_direct_route_to_architect(prompt))
+                if prompt:
+                    self.run_turn(prompt, ['2-2'], initial_role='2-2')
+                    self.check_public_default('2-2')
+        for options in ({'turn_read_only': True}, {'user_meta': {'internal_worktree_task': 'resolve_conflict'}}):
+            self.run_turn('制定机制改造方案。', ['2-2'], initial_role='2-2', **options)
+        self.run_turn('@2-2 制定机制改造方案。', ['2-2'], initial_role='2-2')
+        self.check_public_default('2-2')
+        self.assertTrue(orchestrator.team_policy.should_direct_route_to_architect(
+            '```text\n旧参考\n```\n请制定机制改造方案。'))
+
+    def test_structured_design_confirmation_escalates_only_frontline(self):
+        bridge = orchestrator.runtime_bridge
+        teams.update_team_session_config(self.sid, dict(self.cfg, orchestration_control_enabled=True))
+        def worker(role, prompt, instruction):
+            if role['id'] == '2-2':
+                env = bridge.current_control_env()
+                result = bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_wait_or_confirm',
+                    dict(kind='design_confirm', summary='请确认方案', options=['A', 'B']))
+                self.assertTrue(result['ok'], result)
+                return '等待确认。', None
+            self.assertEqual(role['permission_mode'], 'read_only')
+            return '架构师完成方案。', None
+        self.run_turn('检查一下当前机制边界。', ['2-2', '3-1'], executor=worker)
+        self.assert_automatic_handoff('frontline_design_confirm')
+        def architect(role, prompt, instruction):
+            env = bridge.current_control_env()
+            result = bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_wait_or_confirm',
+                dict(kind='design_confirm', summary='架构方案确认', options=['A', 'B']))
+            self.assertTrue(result['ok'], result)
+            return '等待确认。', None
+        self.run_turn('请给出取舍。', ['3-1'], executor=architect, expected_outcome='paused_checkpoint')
+        self.assertEqual(self.state()['checkpoint']['kind'], 'design_confirm')
+
+    def test_structured_escalation_and_design_confirmation_handoff_together(self):
+        bridge = orchestrator.runtime_bridge
+        teams.update_team_session_config(self.sid, dict(self.cfg, orchestration_control_enabled=True))
+        def worker(role, prompt, instruction):
+            if role['id'] == '2-2':
+                env = bridge.current_control_env()
+                token = env['TOWER_TEAM_STEP_TOKEN']
+                result = bridge.invoke_control(token, 'tower_dispatch_tasks', {'tasks': [dict(
+                    target_role='3-1', task_kind='plan', side_effect_class='read_only_idempotent',
+                    brief='请架构总控接手制定方案')]})
+                self.assertTrue(result['ok'], result)
+                result = bridge.invoke_control(token, 'tower_wait_or_confirm', dict(
+                    kind='design_confirm', summary='请确认方案取舍', options=['A', 'B']))
+                self.assertTrue(result['ok'], result)
+                return '升级架构总控并提交方案确认。', None
+            self.assertEqual(role['id'], '3-1')
+            self.assertEqual(role['permission_mode'], 'read_only')
+            checkpoint = self.state()['inflight_checkpoint']
+            self.assertTrue(checkpoint['design_confirmation_required'])
+            self.assertEqual(checkpoint['dynamic_resume_role_id'], '3-1')
+            return '架构方案已完成。', None
+        self.run_turn('检查一下当前机制边界。', ['2-2', '3-1'], executor=worker)
+        self.check_public_default('3-1', '3-1')
+        # The DAG projector suppresses ready nodes after a wait. Retain the accepted
+        # dispatch at the projection seam to exercise the explicit-escalation branch.
+        project = bridge.project_control_intents
+        def project_with_accepted_dispatch(intents, cfg):
+            result = project(intents, cfg)
+            if result['design_confirm_requested'] and not result['delegations']:
+                result['delegations'] = [node['delegation'] for node in result['dag_nodes']]
+            return result
+        with patch.object(bridge, 'project_control_intents', side_effect=project_with_accepted_dispatch):
+            self.run_turn('@2-2 检查一下当前机制边界。', ['2-2', '3-1'], executor=worker)
+        self.check_public_default('3-1', '3-1')
+        handoff = next(e for e in reversed(teams.list_ledger_entries(self.sid)) if e['entry_kind'] == 'handoff')
+        self.assertEqual(handoff['role_id'], '2-2')
+        self.assertTrue(handoff['meta']['escalated'])
+        self.assertNotIn('auto_escalated', handoff['meta'])
+
+    def test_cross_controller_spec_is_unread_once_and_not_echoed_to_author(self):
+        cfg = dict(self.cfg, orchestration_control_enabled=True,
+                   roles=[dict(r, host='codex', harness='cli', model='gpt-6.1-sol') for r in self.cfg['roles']])
+        teams.update_team_session_config(self.sid, cfg)
+        workers = {'2-2': 'frontline-spec-worker', '3-1': 'architect-spec-worker'}
+        def warm(role, prompt, instruction):
+            self.assertNotIn('未读契约内容', prompt)
+            return '已答复。', workers[role['id']]
+        self.run_turn('先解释参数。', ['2-2'], executor=warm)
+        def publish(role, prompt, instruction):
+            self.assertNotIn('未读契约内容', prompt)
+            return '<tower-spec>未读契约内容：保留现有边界</tower-spec>方案已发布。', workers['3-1']
+        self.run_turn('@3-1 说明细节。', ['3-1'], executor=publish)
+        spec = next(e for e in teams.list_ledger_entries(self.sid) if e['entry_kind'] == 'spec')
+        self.assertEqual(teams.latest_turn_spec(self.sid, after_seq=spec['seq']), spec['text'])
+        self.assertEqual(teams.latest_turn_spec(self.sid, after_seq=spec['seq'], strict_after=True), '')
+        self.assertEqual(teams.latest_turn_spec(self.sid, exclude_role_id='3-1'), '')
+        self.run_turn('解释参数。', ['3-1'], executor=warm)
+        captured = []
+        build = teams.build_worker_prompt_with_delta
+        def record(*args, **kwargs):
+            result = build(*args, **kwargs)
+            captured.append((kwargs.get('turn_spec'), dict(kwargs.get('lifecycle_state') or {})))
+            return result
+        def receive(role, prompt, instruction):
+            self.assertIn('未读契约内容', prompt)
+            return '已理解契约。', workers['2-2']
+        with patch.object(teams, 'build_worker_prompt_with_delta', side_effect=record):
+            self.run_turn('@2-2 解释方案细节。', ['2-2'], executor=receive)
+            self.run_turn('继续解释参数。', ['2-2'], executor=lambda role, prompt, instruction:
+                          ('已答复。', workers['2-2']))
+        self.assertIn('未读契约内容', captured[0][0])
+        self.assertIn('未读契约内容', captured[0][1]['incremental_context'])
+        self.assertFalse(captured[1][0])
+        self.assertNotIn('未读契约内容', captured[1][1]['incremental_context'])
+        self.assertEqual(captured[1][1]['static_rules'], '')
+        self.assertEqual(captured[1][1]['outer_rules_chars'], 0)
+
     def test_architect_feedback_distinguishes_implementation_research_and_failures(self):
         cases = (
             ('code', 'README.md', '已更新文档。', None),
@@ -286,7 +424,7 @@ class FrontlineAutoEscalationTests(TeamTurnSandbox, unittest.TestCase):
             self.assertEqual(role['permission_mode'], 'read_only')
             return '我已从第一性原理定出方案，下面是两项取舍。', None
 
-        self.run_turn('定一下机制改造方案。', ['2-2', '3-1'], executor=worker)
+        self.run_turn('检查一下当前机制边界。', ['2-2', '3-1'], executor=worker)
         self.assert_automatic_handoff('frontline_design_confirm')
         self.assertTrue(self.state()['last_turn_was_proposal'])
         self.run_turn('1、2都采纳', ['3-1'], initial_role='3-1')

@@ -7537,6 +7537,9 @@ def _execute_role_attempt(
         )
     ):
         turn_spec = teams.latest_turn_spec(root_sid, after_seq=effective_turn_start_seq)
+    if is_coordinator and not turn_spec:
+        turn_spec = teams.latest_turn_spec(
+            root_sid, after_seq=cursor_seq, strict_after=True, exclude_role_id=role['id'])
     review_prompt_kw = {}
     if _accepts_kwarg(teams.build_worker_prompt_with_delta, 'review_round'):
         review_prompt_kw['review_round'] = review_round
@@ -13034,7 +13037,13 @@ def _run_dynamic_flow(
             track_step_writer(current_role, res)
             structured_wait = next((i for i in res.get('control_intents') or []
                                     if i['kind'] == 'wait_or_confirm'), None)
-            if structured_wait and structured_wait['payload']['kind'] == 'design_confirm':
+            is_frontline_escalatable = bool(
+                effective_allow_escalation and entry_id != coord_id and current_role['id'] == entry_id
+                and not initial_state.get('turn_read_only')
+                and initial_state.get('active_internal_worktree_task') != 'resolve_conflict'
+            )
+            if (not is_frontline_escalatable and structured_wait
+                    and structured_wait['payload']['kind'] == 'design_confirm'):
                 checkpoint = dict(checkpoint_progress(), kind='design_confirm',
                     checkpoint_id=uuid.uuid4().hex[:12],
                     reason=structured_wait['payload']['summary'],
@@ -13077,12 +13086,7 @@ def _run_dynamic_flow(
                 for item in (res['delegations'] or [])
             ]
             auto_escalation_reason = ''
-            if (
-                effective_allow_escalation and entry_id != coord_id and current_role['id'] == entry_id
-                and not initial_state.get('turn_read_only')
-                and initial_state.get('active_internal_worktree_task') != 'resolve_conflict'
-                and not any(item[7].get('escalate') for item in delegations)
-            ):
+            if is_frontline_escalatable and not any(item[7].get('escalate') for item in delegations):
                 mutating_delegations = []
                 for target, brief, _, _, _, _, parallel_meta, routing in delegations:
                     if _is_mutating_delegation(target, routing, brief):
@@ -15191,7 +15195,8 @@ def _dynamic_turn_default_role_id(cfg, state, *, internal_repair=False, require_
 
 
 def _resolve_dynamic_turn_entry(cfg, state, *, cur_roles=None, system_trigger=None,
-                                internal_repair=False, require_controller=False) -> tuple[str, bool]:
+                                internal_repair=False, require_controller=False,
+                                user_prompt='', allow_direct_architect_route=False) -> tuple[str, bool]:
     coord_id, entry_id = teams.coordinator_role_id(cfg), teams.entry_role_id(cfg)
     roles = teams.active_roles(cfg) if cur_roles is None else cur_roles
     controllers = [r['id'] for r in roles if r.get('enabled', True)
@@ -15218,6 +15223,10 @@ def _resolve_dynamic_turn_entry(cfg, state, *, cur_roles=None, system_trigger=No
         if not controllers:
             raise RuntimeError('当前编队没有可用的主控角色')
         role_id = coord_id if coord_id in controllers else controllers[0]
+    if (allow_direct_architect_route and not internal_repair and not require_controller
+            and coord_id != entry_id and role_id == entry_id and coord_id in controllers
+            and team_policy.should_direct_route_to_architect(user_prompt)):
+        return coord_id, True
     return role_id, role_id == coord_id and coord_id != entry_id
 
 
@@ -15512,6 +15521,9 @@ def start_team_turn(
                              if req_id.startswith('workflow_') else _resolve_dynamic_turn_entry(
                                  initial_cfg, state, system_trigger=system_trigger,
                                  internal_repair=internal_repair, require_controller=require_controller,
+                                 user_prompt=editable_prompt(user_text),
+                                 allow_direct_architect_route=bool(allow_user_mention and not is_internal_turn
+                                                                  and not mentioned and not turn_read_only),
                              ))
         if (resume_checkpoint or design_reply_intent == 'approve') and isinstance(checkpoint, dict):
             initial_inflight = dict(checkpoint, updated_at=now, **fresh_design_state)
@@ -15549,6 +15561,11 @@ def start_team_turn(
                          'workflow_actor_sid': checkpoint.get('workflow_actor_sid') if resume_checkpoint else workflow_actor_sid,
                          'active_internal_worktree_task': worktree_task if is_post_deploy_report else
                          ('resolve_conflict' if is_worktree_conflict else None)}
+        if (dynamic_entry is not None and dynamic_entry[1]
+                and dynamic_entry[0] == teams.coordinator_role_id(initial_cfg)
+                and not is_internal_turn and not req_id.startswith('workflow_')
+                and not mentioned and not state.get('sticky_role_id')):
+            state_updates['sticky_role_id'] = dynamic_entry[0]
         if explicit_mentioned_role is not None and team_cfg.get('mode') != 'pipeline':
             role_id = explicit_mentioned_role['id']
             state_updates['sticky_role_id'] = None if role_id == teams.entry_role_id(team_cfg) else role_id
@@ -16209,6 +16226,9 @@ def start_team_turn(
                         entry_id, entry_escalated = _resolve_dynamic_turn_entry(
                             cfg, state, cur_roles=cur_roles, system_trigger=system_trigger,
                             internal_repair=internal_repair, require_controller=require_controller,
+                            user_prompt=editable_prompt(user_text),
+                            allow_direct_architect_route=bool(allow_user_mention and not is_internal_turn
+                                                             and not mentioned and not turn_read_only),
                         )
                     pinned_id = teams.sticky_role_id(cfg, st)
                     entry = next((r for r in cur_roles if r['id'] == entry_id), cur_roles[0])
