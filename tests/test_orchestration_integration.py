@@ -175,6 +175,200 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         self.assertGreaterEqual(len(handoffs), 2)
         self.assertTrue(teams.get_team_session(self.sid)['state'].get('recent_review_history'))
 
+    def test_dag_revise_auto_reworks_then_incrementally_reviews_without_coordinator(self):
+        self.init_git()
+        cfg = dict(self.cfg, entry_role='researcher', auto_chain=True, sync_auto_review=True,
+                   orchestration_control_enabled=True)
+        teams.enable_team_session(self.sid, cfg)
+        events, review_contexts = [], []
+        lead_count, review_count = 0, 0
+        execute = team_orchestrator._execute_role_step
+        def spy(*args, **kwargs):
+            if args[3].get('action_mode') == 'review':
+                review_contexts.append(kwargs)
+            return execute(*args, **kwargs)
+        def worker(role, full_prompt, instruction):
+            nonlocal lead_count, review_count
+            mode = role.get('action_mode') or role['id']
+            events.append((role['id'], mode))
+            env = bridge.current_control_env()
+            if role['id'] == 'lead':
+                lead_count += 1
+                if lead_count == 1:
+                    tasks = [self.task(id='code', scope_paths=['tatai/service.py']),
+                        dict(id='review', task_kind='review', side_effect_class='read_only_idempotent',
+                             brief='review', target_role='reviewer', depends_on=['code'],
+                             scope_paths=['tatai/service.py'])]
+                    self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_dispatch_tasks',
+                                                        {'tasks': tasks})['ok'])
+                return '完成', self.sid
+            if mode == 'review':
+                review_count += 1
+                verdict = 'REVISE' if review_count == 1 else 'PASS'
+                summary = '修复 service 边界检查' if verdict == 'REVISE' else '增量审查通过'
+                self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_submit_result',
+                    dict(status='ok', summary=summary, verdict=verdict))['ok'])
+                return summary, 'worker-review'
+            target = self.workspace / 'tatai/service.py'
+            target.parent.mkdir(exist_ok=True)
+            target.write_text('fixed = ' + str(review_count > 0) + '\n')
+            self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_submit_result',
+                dict(status='ok', summary='完成定向修改', verification={
+                    'command': 'unit', 'exit_code': 0, 'passed_count': 1}))['ok'])
+            return '完成定向修改', 'worker-code'
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None), \
+             patch.object(team_orchestrator, '_execute_role_step', side_effect=spy):
+            team_orchestrator.start_team_turn(self.board, self.sid, prompt='@lead 实现并独立代码审查', worker_executor=worker)
+            deadline = time.monotonic() + 15
+            while team_orchestrator.is_team_run_active(self.sid) and time.monotonic() < deadline:
+                time.sleep(0.02)
+        self.assertFalse(team_orchestrator.is_team_run_active(self.sid))
+        self.assertEqual([rid for rid, _ in events], ['lead', 'coder', 'reviewer', 'coder', 'reviewer', 'lead'],
+                         teams.get_team_session(self.sid)['state'])
+        self.assertEqual(review_count, 2)
+        self.assertEqual(review_contexts[1]['review_round'], 2)
+        self.assertTrue(review_contexts[1]['review_warm_reuse'])
+        self.assertIn('修复 service 边界检查', review_contexts[1]['prior_review_findings'])
+        handoffs = [e['meta'] for e in teams.list_ledger_entries(self.sid) if e['entry_kind'] == 'handoff']
+        self.assertTrue(any(m.get('auto_chained_from') == 'review_revise' for m in handoffs))
+        self.assertTrue(any(m.get('auto_chained_from') == 'code_wave' for m in handoffs))
+
+    def test_dynamic_all_green_summary_downgrades_but_any_revise_keeps_high(self):
+        self.init_git()
+        for bad_status in (None, 'blocked', 'REVISE'):
+            with self.subTest(bad_status=bad_status):
+                sid = self.sid + '-' + str(bad_status)
+                cfg = dict(self.cfg, auto_chain=False, orchestration_control_enabled=True)
+                cfg['roles'] = [dict(r, host='codex', effort='high') if r['id'] == 'lead' else dict(r)
+                                for r in self.cfg['roles']]
+                teams.enable_team_session(sid, cfg)
+                self.board.sessions[sid] = dict(self.board.sessions[self.sid], session_id=sid)
+                efforts = []
+                def worker(role, full_prompt, instruction):
+                    env = bridge.current_control_env()
+                    if role['id'] == 'lead':
+                        efforts.append(role['effort'])
+                        if len(efforts) == 1:
+                            self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_dispatch_tasks',
+                                {'tasks': [self.task(id='code', scope_paths=['tatai/service.py']),
+                                    dict(id='review', task_kind='review', side_effect_class='read_only_idempotent',
+                                         target_role='reviewer', brief='独立审查', depends_on=['code'])]})['ok'])
+                        return '已完成', sid
+                    if role['id'] == 'coder':
+                        target = self.workspace / 'tatai/service.py'
+                        target.parent.mkdir(exist_ok=True)
+                        target.write_text('value = ' + str(bad_status) + '\n')
+                        arguments = dict(status='blocked' if bad_status == 'blocked' else 'ok', summary='写码完成')
+                    else:
+                        arguments = dict(status='ok', summary='独立审查完成',
+                                         verdict='REVISE' if bad_status == 'REVISE' else 'PASS')
+                    self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_submit_result', arguments)['ok'])
+                    return arguments['summary'], 'worker-' + role['id']
+                with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
+                    team_orchestrator.start_team_turn(self.board, sid, prompt='完成局部实现并独立审查', worker_executor=worker)
+                    deadline = time.monotonic() + 8
+                    while team_orchestrator.is_team_run_active(sid) and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                self.assertFalse(team_orchestrator.is_team_run_active(sid))
+                self.assertEqual(efforts, ['high', 'medium' if bad_status is None else 'high'],
+                                 teams.get_team_session(sid)['state'])
+
+    def test_dynamic_research_or_ops_preflight_cannot_downgrade_writable_or_proposal_turn(self):
+        for action, read_only, prompt, expected in (
+            ('research', False, '先摸底再实现需求', 'high'),
+            ('ops', False, '先诊断再修复', 'high'),
+            ('research', False, '制定跨模块重构方案', 'high'),
+            ('research', True, '制定跨模块重构方案', 'high'),
+            ('research', True, '只读核查当前状态', 'medium'),
+        ):
+            with self.subTest(action=action, read_only=read_only, prompt=prompt):
+                sid = self.sid + '-' + action + '-' + str(read_only) + '-' + expected
+                cfg = dict(self.cfg, auto_chain=False, orchestration_control_enabled=True)
+                cfg['roles'] = [dict(r, host='codex', effort='high') if r['id'] == 'lead' else dict(r)
+                                for r in self.cfg['roles']]
+                teams.enable_team_session(sid, cfg)
+                self.board.sessions[sid] = dict(self.board.sessions[self.sid], session_id=sid)
+                efforts = []
+                def worker(role, full_prompt, instruction):
+                    env = bridge.current_control_env()
+                    if role['id'] == 'lead':
+                        efforts.append(role['effort'])
+                        if len(efforts) == 1:
+                            self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_dispatch_tasks',
+                                {'tasks': [dict(task_kind=action, side_effect_class='read_only_idempotent',
+                                                target_role='researcher' if action == 'research' else 'ops',
+                                                brief='只读摸底')]})['ok'])
+                        return '已完成', sid
+                    self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_submit_result',
+                                                         dict(status='ok', summary='摸底完成'))['ok'])
+                    return '摸底完成', 'preflight-worker'
+                with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
+                    team_orchestrator.start_team_turn(self.board, sid, prompt=prompt, turn_read_only=read_only,
+                                                       worker_executor=worker)
+                    deadline = time.monotonic() + 8
+                    while team_orchestrator.is_team_run_active(sid) and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                self.assertFalse(team_orchestrator.is_team_run_active(sid))
+                self.assertEqual(efforts, ['high', expected], teams.get_team_session(sid)['state'])
+
+    def test_dag_ops_stop_uses_workspace_failures_across_new_slices_and_roles(self):
+        self.init_git()
+        cfg = dict(self.cfg, auto_chain=False, orchestration_control_enabled=True)
+        teams.enable_team_session(self.sid, cfg)
+        tracker = team_orchestrator._ConvergenceTracker(3)
+        for rid, label in [('qa', 'old-a'), ('ops', 'old-b')]:
+            tracker.observe_wave([(dict(id=rid, action_mode='ops', permission_mode='standard'), '检查',
+                                   {'slice': label}, {'clean_reply': '环境阻塞',
+                                    'reply_meta': {'step_status': 'blocked'}, 'changed_files': []})], 0)
+        lead = next(r for r in cfg['roles'] if r['id'] == 'lead')
+        turn = teams.append_ledger_entry(self.sid, 'user', '继续验证')
+        calls = []
+        def worker(role, full_prompt, instruction):
+            calls.append(role['id'])
+            if role['id'] == 'lead' and len(calls) == 1:
+                env = bridge.current_control_env()
+                self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_dispatch_tasks',
+                    {'tasks': [dict(id='research', task_kind='research', side_effect_class='read_only_idempotent',
+                                    target_role='researcher', brief='摸底'),
+                               dict(id='renamed-ops', task_kind='ops', side_effect_class='read_only_idempotent',
+                                    target_role='operator', brief='重新回归', depends_on=['research'])]})['ok'])
+            return '完成', 'worker-' + role['id']
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
+            status = team_orchestrator._run_dynamic_flow(self.board, self.sid, cfg, lead, '继续验证',
+                turn_start_seq=turn, worker_executor=worker, resume_frame={
+                    'convergence_state': tracker.checkpoint_state()})
+        self.assertEqual(status, 'completed')
+        self.assertEqual(calls, ['lead', 'researcher', 'lead'])
+        self.assertTrue(any((e.get('meta') or {}).get('redundant_ops_retry_blocked')
+                            for e in teams.list_ledger_entries(self.sid)))
+
+    def test_workspace_ops_stop_reset_by_real_change_after_checkpoint(self):
+        self.init_git()
+        cfg = dict(self.cfg, auto_chain=False, orchestration_control_enabled=True)
+        teams.enable_team_session(self.sid, cfg)
+        tracker = team_orchestrator._ConvergenceTracker(3)
+        tracker.workspace_unchanged_ops_failures = 2
+        tracker.workspace_ops_baseline = team_orchestrator._goal_tree_fingerprint(
+            str(self.workspace), self.git('rev-parse', 'HEAD').decode().strip())
+        checkpoint = json.loads(json.dumps(tracker.checkpoint_state()))
+        (self.workspace / 'same').write_text('changed after checkpoint\n')
+        turn = teams.append_ledger_entry(self.sid, 'user', '改动后再验证')
+        calls = []
+        def worker(role, full_prompt, instruction):
+            calls.append(role['id'])
+            if role['id'] == 'lead' and len(calls) == 1:
+                env = bridge.current_control_env()
+                self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_dispatch_tasks',
+                    {'tasks': [dict(task_kind='ops', side_effect_class='read_only_idempotent',
+                                    target_role='ops', brief='定向验证')]})['ok'])
+            return '验证通过', 'worker-' + role['id']
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
+            status = team_orchestrator._run_dynamic_flow(self.board, self.sid, cfg,
+                next(r for r in cfg['roles'] if r['id'] == 'lead'), '改动后再验证',
+                turn_start_seq=turn, worker_executor=worker, resume_frame={'convergence_state': checkpoint})
+        self.assertEqual(status, 'completed')
+        self.assertEqual(calls, ['lead', 'ops', 'lead'])
+
     def test_new_controlled_run_cancels_orphans_and_normalizes_tokens(self):
         self.assertIs(RunStatus.CANCELLED, RunStatus.CANCELED)
         self.assertEqual(RunStatus.CANCELED.value, NodeStatus.CANCELED.value)

@@ -1,11 +1,13 @@
 """Local contracts for the independent MCP and policy slice."""
 import ast
+from contextlib import closing
 import importlib.util
 import io
 import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -14,6 +16,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from tatai.core.orchestration.control_mcp import (
     ORCHESTRATION_TOOLS, OrchestrationMCPServer, tools_for_context, validate_tool_call)
+from tatai.core.orchestration import runtime_bridge as bridge
+from tatai.core.orchestration.contracts import NodeStatus, RunRecord, TaskNode
+from tatai.core.orchestration.store import OrchestrationStore
 from tatai.core.orchestration.policy import (
     COLD_RULES_CHAR_BUDGET, build_lifecycle_context, classify_entry_route,
     classify_review_tier, delivery_gate, should_promote_mid_run)
@@ -50,6 +55,48 @@ class MCPTests(unittest.TestCase):
     def validate(self, name, arguments, **extra):
         return validate_tool_call(name, arguments, is_team_session=True,
                                   is_coordinator=name != 'tower_submit_result', **extra)
+
+    def test_nonreview_tasks_cannot_submit_verdict(self):
+        for kind in ('code', 'ops', 'research', 'plan', 'integrate'):
+            for status in ('ok', 'failed', 'blocked', 'waiting'):
+                for verdict in ('PASS', 'REVISE'):
+                    with self.subTest(kind=kind, status=status, verdict=verdict):
+                        valid, payload = self.validate('tower_submit_result',
+                            dict(status=status, summary='done', verdict=verdict), task_kind=kind)
+                        self.assertFalse(valid)
+                        self.assertEqual(payload['error'], 'validation_failed')
+                        self.assertEqual(payload['validation_errors'], [{
+                            'path': 'arguments.verdict',
+                            'message': 'Only review tasks may submit a verdict'}])
+            self.assertTrue(self.validate('tower_submit_result',
+                dict(status='ok', summary='done'), task_kind=kind)[0])
+
+    def test_successful_review_requires_verdict(self):
+        valid, payload = self.validate('tower_submit_result',
+            dict(status='ok', summary='done'), task_kind='review')
+        self.assertFalse(valid)
+        self.assertEqual(payload['validation_errors'], [{
+            'path': 'arguments.verdict',
+            'message': 'Review completion requires verdict (PASS or REVISE)'}])
+        for verdict in ('PASS', 'REVISE'):
+            self.assertTrue(self.validate('tower_submit_result',
+                dict(status='ok', summary='done', verdict=verdict), task_kind='review')[0])
+        for status in ('failed', 'blocked', 'waiting'):
+            self.assertTrue(self.validate('tower_submit_result',
+                dict(status=status, summary='incomplete'), task_kind='review')[0])
+        for verdict in ('', None, 'CLEAN', 'unknown'):
+            self.assertFalse(self.validate('tower_submit_result',
+                dict(status='ok', summary='done', verdict=verdict), task_kind='review')[0])
+
+    def test_empty_task_kind_keeps_legacy_validation(self):
+        for extra in ({}, {'task_kind': ''}):
+            self.assertTrue(self.validate('tower_submit_result',
+                dict(status='ok', summary='done'), **extra)[0])
+            self.assertTrue(self.validate('tower_submit_result',
+                dict(status='ok', summary='done', verdict='PASS'), **extra)[0])
+        schema = next(t for t in ORCHESTRATION_TOOLS if t['name'] == 'tower_submit_result')
+        self.assertIn('review tasks only',
+                      schema['inputSchema']['properties']['verdict']['description'].lower())
 
     def test_dispatch_extended_fields_and_strict_booleans(self):
         fields = dict(effort='high', effort_reason='complex', level='3',
@@ -267,6 +314,71 @@ class MCPTests(unittest.TestCase):
         for url in ('https://example.com', 'http://example.com', 'http://user@localhost', 'http://localhost/path'):
             with self.assertRaises(ValueError):
                 entry.BoardTransport({'TOWER_BOARD_URL': url})
+
+
+class SubmissionTaskScopeTests(unittest.TestCase):
+    def invoke_submission(self, task_kind, **arguments):
+        with tempfile.TemporaryDirectory(prefix='tower-verdict-scope-') as tmp:
+            db = Path(tmp) / 'orchestration.sqlite3'
+            with closing(OrchestrationStore(db)) as store:
+                store.create_run(RunRecord('run', 'root', coordinator_role='lead'))
+                store.add_nodes('run', [TaskNode('worker', role_id='worker', task_kind=task_kind,
+                                                status=NodeStatus.RUNNING)])
+                token = store.issue_step_token('run', node_id='worker', role_id='worker')
+                before_node = store.get_node('worker').to_dict()
+                before_run = store.get_run('run').to_dict()
+                before_events = [e.to_dict() for e in store.list_events('run')]
+            result = bridge.invoke_control(token, 'tower_submit_result',
+                dict(summary='result', **arguments), data_dir=tmp)
+            with closing(OrchestrationStore(db)) as store:
+                node = store.get_node('worker')
+                if not result['ok']:
+                    self.assertEqual(node.to_dict(), before_node)
+                    self.assertEqual(store.get_run('run').to_dict(), before_run)
+                    self.assertEqual([e.to_dict() for e in store.list_events('run')], before_events)
+            return result, node
+
+    def test_invoke_control_rejects_nonreview_verdict_without_mutation(self):
+        for kind in ('code', 'ops', 'research', 'plan', 'integrate'):
+            for verdict in ('PASS', 'REVISE'):
+                for status in ('ok', 'failed', 'waiting'):
+                    with self.subTest(kind=kind, verdict=verdict, status=status):
+                        result, _ = self.invoke_submission(kind, status=status, verdict=verdict)
+                        self.assertFalse(result['ok'])
+                        self.assertEqual(result['error'], 'validation_failed')
+                        self.assertEqual(result['validation_errors'], [{
+                            'path': 'arguments.verdict',
+                            'message': 'Only review tasks may submit a verdict'}])
+
+    def test_invoke_control_requires_successful_review_verdict(self):
+        result, _ = self.invoke_submission('review', status='ok')
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['validation_errors'], [{
+            'path': 'arguments.verdict',
+            'message': 'Review completion requires verdict (PASS or REVISE)'}])
+        for verdict, stored in (('PASS', 'CLEAN'), ('REVISE', 'ALERT')):
+            with self.subTest(verdict=verdict):
+                result, node = self.invoke_submission('review', status='ok', verdict=verdict)
+                self.assertTrue(result['ok'], result)
+                self.assertEqual(node.status, NodeStatus.COMPLETED)
+                self.assertEqual(node.receipt.verdict, stored)
+
+    def test_invoke_control_allows_failed_or_pending_review_without_verdict(self):
+        for status, stored in (('failed', NodeStatus.FAILED), ('blocked', NodeStatus.FAILED),
+                               ('waiting', NodeStatus.RUNNING)):
+            with self.subTest(status=status):
+                result, node = self.invoke_submission('review', status=status)
+                self.assertTrue(result['ok'], result)
+                self.assertEqual(node.status, stored)
+                self.assertEqual(node.receipt.verdict, '')
+
+    def test_invoke_control_allows_nonreview_completion_without_verdict(self):
+        for kind in ('code', 'ops', 'research', 'plan', 'integrate'):
+            with self.subTest(kind=kind):
+                result, node = self.invoke_submission(kind, status='ok')
+                self.assertTrue(result['ok'], result)
+                self.assertEqual(node.status, NodeStatus.COMPLETED)
+                self.assertEqual(node.receipt.verdict, '')
 
 
 class PolicyTests(unittest.TestCase):

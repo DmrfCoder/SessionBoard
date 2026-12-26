@@ -502,7 +502,8 @@ def _analyze_turn(turn: dict[str, Any]) -> dict[str, Any]:
     is_pure_query_misfire = is_direct_2_2 and len(unique_files) == 0 and len(gates) > 0
 
     has_review_pass = any(
-        str(r['meta'].get('verdict') or '').strip().upper() in REVIEW_PASS_VERDICTS
+        _is_review_reply(r['meta'])
+        and str(r['meta'].get('verdict') or '').strip().upper() in REVIEW_PASS_VERDICTS
         for r in replies
     )
     has_gate_reject = any(
@@ -581,7 +582,8 @@ def _analyze_turn(turn: dict[str, Any]) -> dict[str, Any]:
 def _is_review_reply(meta: dict[str, Any]) -> bool:
     action_mode = str(meta.get('action_mode') or '').strip().lower()
     verdict = str(meta.get('verdict') or '').strip().upper()
-    return action_mode == 'review' or verdict in (REVIEW_PASS_VERDICTS | REVIEW_REVISE_VERDICTS)
+    review_tier = str(meta.get('review_tier') or '').strip().lower()
+    return action_mode == 'review' or (not action_mode and bool(verdict or review_tier))
 
 
 def _compute_turn_speed_stats(turn: dict[str, Any], info: dict[str, Any]) -> dict[str, Any]:
@@ -1257,12 +1259,12 @@ def evaluate_window(
                     disjoint_code_rotations_count += 1
 
             verdict = str(meta.get('verdict') or '').strip().upper()
-            if verdict in REVIEW_PASS_VERDICTS:
+            is_review_step = _is_review_reply(meta)
+            if is_review_step and verdict in REVIEW_PASS_VERDICTS:
                 review_pass_count += 1
-            elif verdict in REVIEW_REVISE_VERDICTS:
+            elif is_review_step and verdict in REVIEW_REVISE_VERDICTS:
                 review_revise_count += 1
 
-            is_review_step = action_mode == 'review' or verdict in (REVIEW_PASS_VERDICTS | REVIEW_REVISE_VERDICTS)
             review_tier = str(meta.get('review_tier') or '').strip().lower()
             is_eligible_offload = (
                 action_mode in ('research', 'ops')
@@ -1323,7 +1325,7 @@ def evaluate_window(
                 ag_cr += metrics['cache_read_tokens']
                 ag_cw += metrics['cache_write_tokens']
 
-            if not in_rework and verdict in REVIEW_REVISE_VERDICTS:
+            if not in_rework and is_review_step and verdict in REVIEW_REVISE_VERDICTS:
                 in_rework = True
 
         t_bucket = tier_acc[info['turn_tier']]

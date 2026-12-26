@@ -120,6 +120,91 @@ class ReconstructionHealthTests(unittest.TestCase):
         self.assertIn('重构对照指标', health.render_markdown(report))
         self.assertIn('reconstruction_health', json.dumps(report))
 
+    def test_review_detection_respects_explicit_action_and_legacy_metadata(self):
+        for mode in ('code', 'ops', 'research', 'plan', 'integrate', ' CODE '):
+            for meta in ({'verdict': 'REVISE'}, {'verdict': 'PASS', 'review_tier': 'deep'},
+                         {'review_tier': 'light'}):
+                with self.subTest(mode=mode, meta=meta):
+                    self.assertFalse(health._is_review_reply(dict(meta, action_mode=mode)))
+        for meta in ({'action_mode': 'review'}, {'action_mode': ' REVIEW '},
+                     {'verdict': 'PASS'}, {'verdict': 'REVISE'}, {'review_tier': 'deep'},
+                     {'action_mode': '', 'review_tier': 'light'}):
+            self.assertTrue(health._is_review_reply(meta), meta)
+        self.assertFalse(health._is_review_reply({}))
+        self.assertFalse(health._is_review_reply({'action_mode': ' ', 'verdict': ' ', 'review_tier': ''}))
+
+    def test_nonreview_verdicts_do_not_pollute_review_cost_or_rework(self):
+        self.entry('user', 1, '实现并验收')
+        self.b.add_entry('s', 'role_reply', created_at=2, role_id='1-2', meta={
+            'action_mode': 'code', 'verdict': 'REVISE', 'changed_files': ['src/basic.py'],
+            'model': 'gpt-6.1-sol', 'turn_metrics': {'duration_ms': 1000, 'input_tokens': 100}})
+        self.entry('role_reply', 3, action_mode='ops', verdict='REVISE',
+                   turn_metrics={'duration_ms': 9000, 'input_tokens': 900})
+        self.entry('role_reply', 4, action_mode='research', verdict='REVISE', review_tier='deep',
+                   turn_metrics={'duration_ms': 8000, 'input_tokens': 800})
+        self.entry('role_reply', 5, action_mode='plan', verdict='REVISE', review_tier='light',
+                   turn_metrics={'duration_ms': 7000, 'input_tokens': 700})
+        self.entry('role_reply', 6, action_mode='review', verdict='PASS', review_tier='standard',
+                   turn_metrics={'duration_ms': 2000, 'input_tokens': 20})
+        summary = self.evaluate()
+        self.assertEqual(summary['counts']['reviews'], 1)
+        self.assertEqual(summary['counts']['review_pass'], 1)
+        self.assertEqual(summary['counts']['review_revise'], 0)
+        efficiency = summary['layer2_efficiency']
+        self.assertEqual(efficiency['review_revise_rate'], 0)
+        self.assertEqual(efficiency['review_avg_uncached_tokens'], 20)
+        self.assertEqual(efficiency['rework_token_share'], 0)
+        self.assertEqual(efficiency['rework_duration_share'], 0)
+        choreography = summary['choreography_health']
+        self.assertEqual(choreography['review_uncached_tokens'], 20)
+        self.assertEqual(choreography['review_to_code_uncached_ratio'], .2)
+        tiers = choreography['review_tier_distribution']
+        self.assertEqual(tiers['standard']['steps'], 1)
+        self.assertEqual(tiers['standard']['avg_duration_sec'], 2)
+        for tier in ('unknown', 'deep', 'light'):
+            self.assertEqual(tiers[tier]['steps'], 0)
+        bucket = summary['model_comparison']['buckets']['gpt-6.1-sol']
+        self.assertEqual(bucket['code_1_2_steps'], 1)
+        self.assertEqual(bucket['code_1_2_revise_steps'], 0)
+
+    def test_false_pass_not_counted_and_no_review_ratio_when_only_nonreview(self):
+        self.entry('user', 1, '实现')
+        self.reply(2, verdict='PASS')
+        self.entry('role_reply', 3, action_mode='ops', verdict='REVISE',
+                   turn_metrics={'duration_ms': 5000, 'input_tokens': 500})
+        self.entry('gate', 4, gate_verdict='REJECT')
+        summary = self.evaluate()
+        self.assertEqual(summary['counts']['reviews'], 0)
+        self.assertEqual(summary['counts']['review_pass'], 0)
+        self.assertEqual(summary['counts']['review_revise'], 0)
+        self.assertIsNone(summary['layer2_efficiency']['review_revise_rate'])
+        self.assertIsNone(summary['layer2_efficiency']['review_avg_uncached_tokens'])
+        self.assertEqual(summary['choreography_health']['review_to_code_uncached_ratio'], 0)
+        self.assertEqual(summary['layer3_guardrails']['review_pass_turns'], 0)
+        self.assertEqual(summary['layer3_guardrails']['post_review_gate_reject_turns'], 0)
+
+    def test_legacy_reviews_remain_counted_with_verdict_or_tier(self):
+        self.entry('user', 1, '实现')
+        self.reply(2)
+        self.entry('role_reply', 3, verdict='REVISE',
+                   turn_metrics={'duration_ms': 1000, 'input_tokens': 10})
+        self.entry('role_reply', 4, verdict='PASS', review_tier='light',
+                   turn_metrics={'duration_ms': 2000, 'input_tokens': 20})
+        self.entry('role_reply', 5, review_tier='deep',
+                   turn_metrics={'duration_ms': 3000, 'input_tokens': 30})
+        self.entry('role_reply', 6, action_mode='review',
+                   turn_metrics={'duration_ms': 4000, 'input_tokens': 40})
+        summary = self.evaluate()
+        self.assertEqual(summary['counts']['reviews'], 4)
+        self.assertEqual(summary['counts']['review_pass'], 1)
+        self.assertEqual(summary['counts']['review_revise'], 1)
+        self.assertEqual(summary['layer2_efficiency']['review_revise_rate'], .5)
+        self.assertEqual(summary['layer2_efficiency']['review_avg_uncached_tokens'], 25)
+        tiers = summary['choreography_health']['review_tier_distribution']
+        self.assertEqual(tiers['unknown']['steps'], 2)
+        self.assertEqual(tiers['light']['steps'], 1)
+        self.assertEqual(tiers['deep']['steps'], 1)
+
     def test_rollout_boundaries_missing_and_nested_summaries(self):
         base = {'end_to_end_with_rework_ms': 100, 'gemini_scarce': 100, 'defect_escape_rate': .1}
         boundary = {'end_to_end_with_rework_ms': 105, 'gemini_scarce': 105, 'defect_escape_rate': .11}

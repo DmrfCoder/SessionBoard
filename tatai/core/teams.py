@@ -42,7 +42,7 @@ VALID_HOSTS = ('codex', 'claude', 'antigravity')
 VALID_HARNESS = ('auto', 'app', 'cli')
 VALID_PERMISSION_MODES = ('read_only', 'standard', 'write')
 VALID_TEAM_MODES = ('dynamic', 'pipeline')
-COMPACT_PROMPT_RULES_VERSION = '4'
+COMPACT_PROMPT_RULES_VERSION = '5'
 COMPACT_VISUAL_RULES_VERSION = '1'
 _COMPACT_SCHEDULE_WATCH_RULE = (
     '定时/巡检用 tower-schedule 回传 job_id，禁自建 launchd/crontab；超过 3 分钟长作业先用 '
@@ -56,13 +56,16 @@ _COMPACT_DESIGN_CONFIRM_RULE = (
     '方案边界：纯提问/探讨先答禁擅改部署；明确指令直推验收；扩范围、高危或多方案取舍用结构化确认工具暂停。'
 )
 _COMPACT_COORD_GOVERNANCE_RULE = (
-    '梯队红线：第一性原理治本禁补丁掩盖；常规单测/小改/运维交低阶角色；部署、浏览器与真机验收须凭专职原始回执与截图收口。'
+    '梯队红线：第一性原理治本禁补丁掩盖；常规单测/小改/运维交低阶；摸底合并为 1–2 次批量只读，大范围派低阶并发；'
+    '跨 ≥2 独立边界或 >4 核心文件拆 2–3 个轻重均衡小片并发，契约前置字段省略与匹配边界；'
+    '部署、浏览器与真机验收凭专职原始回执与截图收口。'
 )
 _COMPACT_REVIEW_FOCUS_RULE = (
     '审查收敛：仅锚定差异包与工单边界，禁读无关大文件或外部技能文档；复审只验上轮阻塞项是否闭合严禁发散；PASS 极简确认，REVISE 只列实锤阻塞项。'
 )
 _COMPACT_WORKER_VERIFY_LOG_RULE = (
-    '验证与日志：按工单验证档位最小跑测（禁小改跑全量）；测试用摘要参数，长日志与真机 logcat 先写临时文件再抽关键片段。'
+    '验证与日志：同类读查与改码合并批量完成，避免单文件碎步多轮往返；按工单档位最小跑测（禁小改跑全量）；'
+    '测试用摘要参数，长日志与真机 logcat 先写临时文件再抽关键片段。'
 )
 _COMPACT_OPERATOR_FALLBACK_RULE = (
     '浏览器兜底：优先内置浏览器，异常时自动降级独立临时目录无头浏览器完成校验与截图落盘，不得直接放弃。'
