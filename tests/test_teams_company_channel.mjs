@@ -440,3 +440,22 @@ test('openSessionTeamModal preserves channel_policy on edit and removes it when 
   assert.equal(submitted[1].team.id, 'tiered-dev');
   assert.equal('channel_policy' in submitted[1].team, false);
 });
+
+test('operator personal App exemption is explicit, risk-labelled, clone-isolated and removable', async t => {
+  const {root, field, save} = await mount(t, {profiles: [], providers: []}, true, {id: 'operator', host: 'codex', harness: 'app', model: 'gpt-6.1-terra', model_provider: '', codex_profile: ''});
+  assert.equal(field('allow_operator_personal_app').checked, false);
+  assert.ok(root.textContent.includes('屏幕截图'));
+  assert.ok(root.textContent.includes('数据出境风险'));
+  field('allow_operator_personal_app').checked = true;
+  field('allow_operator_personal_app').fire('change');
+  assert.equal((await save()).presets[0].channel_policy.allow_operator_personal_app, true);
+  root.find(n => n.dataset.action === 'clone-team-preset').fire('click');
+  field('allow_operator_personal_app').checked = false;
+  field('allow_operator_personal_app').fire('change');
+  const data = await save();
+  assert.equal(data.presets[0].channel_policy.allow_operator_personal_app, true);
+  assert.equal(data.presets[1].channel_policy.allow_operator_personal_app, undefined);
+  field('company_only').checked = false;
+  field('company_only').fire('change');
+  assert.equal(field('allow_operator_personal_app'), undefined);
+});

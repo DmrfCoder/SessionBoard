@@ -319,7 +319,7 @@
           "color": "#059669",
           "host": "codex",
           "harness": "app",
-          "model": "aiden_gw/gpt-6.1-terra",
+          "model": "gpt-6.1-terra",
           "effort": "medium",
           "level": "1-2",
           "permission_mode": "standard",
@@ -331,12 +331,12 @@
           "enabled": true,
           "optional": false,
           "prompt": "负责 macOS 桌面应用与 Web 浏览器操作、点击、填表和终态截图，截图保存到工作区 .ui-audit/。Web 页面优先用内置浏览器，严禁干扰用户系统浏览器；若内置浏览器不可用，降级用独立临时目录无头浏览器完成核验并保存截图。回报操作步骤、实际现象和截图路径。严禁修改业务源码，手机真机和服务端日志排障由对应角色处理。",
-          "model_provider": "aiden_gw",
+          "model_provider": "",
           "codex_profile": "",
           "fallback_channels": [
             {
-              "model": "gpt-6.1-terra",
-              "model_provider": "",
+              "model": "aiden_gw/gpt-6.1-terra",
+              "model_provider": "aiden_gw",
               "codex_profile": "",
               "effort": "medium"
             }
@@ -724,8 +724,8 @@
           "name": "电脑操作员",
           "color": "#059669",
           "host": "codex",
-          "harness": "cli",
-          "model": "aiden_gw/gpt-6.1-terra",
+          "harness": "app",
+          "model": "gpt-6.1-terra",
           "effort": "medium",
           "level": "1-2",
           "permission_mode": "standard",
@@ -736,10 +736,16 @@
           "pause_after": false,
           "enabled": true,
           "optional": false,
-          "prompt": "负责 macOS 桌面应用与 Web 浏览器操作、点击、填表和终态截图，截图保存到工作区 .ui-audit/。命令行模式下，需复用用户已登录 Mac Chrome 时使用 chrome_devtools，零干扰页面验收与截图使用 chrome_isolated（截图存工作区 .ui-audit/），严禁调用桌面端 node_repl；若报 DevToolsActivePort 缺失，清晰告知用户开启 Chrome 远程调试。回报操作步骤、实际现象和截图路径。严禁修改业务源码，手机真机和服务端日志排障由对应角色处理。",
-          "model_provider": "aiden_gw",
+          "prompt": "电脑操作员支持双模式：主用个人 Codex 桌面 App，优先使用内置浏览器与桌面操控能力；App 离线或个人额度不足时自动降级到公司 CLI。CLI 模式必须使用 chrome_devtools / chrome_isolated 完成网页操作与截图，严禁使用 node_repl 操作浏览器；需要复用登录态时通过 DevToolsActivePort 连接已授权的浏览器，公开页面优先隔离浏览器。审查截图与证据保存到 .ui-audit/，外部写操作中途失败必须先核验真实回执，禁止盲目重做。回报操作步骤、实际现象和截图路径。严禁修改业务源码，手机真机和服务端日志排障由对应角色处理。",
+          "model_provider": "",
           "codex_profile": "",
           "fallback_channels": [
+            {
+              "model": "aiden_gw/gpt-6.1-terra",
+              "model_provider": "aiden_gw",
+              "codex_profile": "",
+              "effort": "medium"
+            },
             {
               "model": "gpt-6.2-sol",
               "model_provider": "",
@@ -788,7 +794,8 @@
         "allowed_profiles": [
           "ark-coding-plan"
         ],
-        "on_unavailable": "pause"
+        "on_unavailable": "pause",
+        "allow_operator_personal_app": true
       }
     }
   ]

@@ -454,3 +454,33 @@ class CompanyChannelGateTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CompanyOperatorExemptionGateTests(CompanyChannelGateTests):
+    def test_operator_exemption_never_leaks_into_background_channels(self):
+        operator = next(r for r in self.company['roles'] if r['id'] == 'operator')
+        cfg = dict(self.company, roles=[operator])
+        self.assertTrue(teams.is_company_operator_app_exempt(cfg, operator))
+        for target in (
+            final_gate.resolve_gate_target(cfg, ''),
+            async_code_review.resolve_async_review_target(cfg, ''),
+            proposal_review.resolve_proposal_review_target(cfg, '', coordinator_model='gpt-6.1-terra', coordinator_host='codex'),
+            goal_ledger.resolve_distill_target(cfg, ''),
+        ):
+            with self.subTest(target=target):
+                self.assertIsNotNone(target)
+                for candidate in (target, *target.get('fallback_targets', [])):
+                    if candidate.get('company_channel_unavailable'):
+                        self.assertEqual(candidate.get('model') or '', '')
+                    else:
+                        self.assertTrue(teams.is_allowed_company_target(cfg, host=candidate.get('host'),
+                            model=candidate.get('model') or '', model_provider=candidate.get('model_provider') or '',
+                            codex_profile=candidate.get('codex_profile') or '')[0])
+                        self.assertNotEqual(candidate.get('harness'), 'app')
+                        self.assertNotEqual((candidate.get('model'), candidate.get('model_provider') or '', candidate.get('codex_profile') or ''),
+                                            ('gpt-6.1-terra', '', ''))
+
+
+for _name in list(CompanyChannelGateTests.__dict__):
+    if _name.startswith('test_') and _name not in CompanyOperatorExemptionGateTests.__dict__:
+        setattr(CompanyOperatorExemptionGateTests, _name, None)
