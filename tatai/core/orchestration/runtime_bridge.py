@@ -118,8 +118,12 @@ def invoke_control(step_token, name, arguments, *, data_dir=None):
             with store.transaction():
                 context = store.validate_step_token(step_token)
                 if not context: raise PermissionError('Step token missing, expired or revoked')
+                task_kind = ''
+                if not context['is_coordinator'] and context.get('node_id'):
+                    node = store.get_node(context['node_id'])
+                    task_kind = node.task_kind.value if node else ''
                 valid, result = control_mcp.validate_tool_call(name, arguments,
-                    is_team_session=True, is_coordinator=context['is_coordinator'])
+                    is_team_session=True, is_coordinator=context['is_coordinator'], task_kind=task_kind)
                 if not valid: return result
                 if name in ('tower_read_context', 'tower_update_blackboard'):
                     return _invoke_context_tool(store, name, arguments, context)

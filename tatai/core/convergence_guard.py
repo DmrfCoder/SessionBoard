@@ -624,6 +624,9 @@ class ConvergenceTracker:
     def __init__(self, limit, passed_acceptance_count=0, *, resume_state=None):
         self.limit = limit
         state = resume_state or {}
+        self.workspace_unchanged_ops_failures = _safe_nonneg_int(state.get(
+            'workspace_unchanged_ops_failures'))
+        self.workspace_ops_baseline = state.get('workspace_ops_baseline')
         self.role_stall_counts = dict(state.get('role_stall_counts') or {})
         self.role_wait_stall_counts = dict(state.get('role_wait_stall_counts') or {})
         self.role_last_step = copy.deepcopy(state.get('role_last_step') or {})
@@ -784,6 +787,10 @@ class ConvergenceTracker:
             'role_traces': self._recent(self.role_traces, _MAX_TRACKED_ROLES),
             'rework_trace': bucket.get('trace', []),
         }
+        if self.workspace_unchanged_ops_failures:
+            state['workspace_unchanged_ops_failures'] = self.workspace_unchanged_ops_failures
+        if self.workspace_ops_baseline is not None:
+            state['workspace_ops_baseline'] = self.workspace_ops_baseline
         if self.unit_states:
             state['unit_states'] = {
                 rid: self._recent(units, _MAX_UNITS_PER_ROLE)
@@ -934,6 +941,7 @@ class ConvergenceTracker:
 
     def observe_coordinator_progress(self, role, result, passed_acceptance_count):
         """Record progress during coordination without counting it as a delegation wave."""
+        self._observe_workspace_ops([(role, result)])
         meta = result.get('reply_meta') or {}
         if self._acceptance_advanced(passed_acceptance_count):
             self._clear_stalls()
@@ -1118,8 +1126,34 @@ class ConvergenceTracker:
             'soft_nudged': bool(same and previous.get('soft_nudged')),
         }
 
+    def _observe_workspace_ops(self, steps):
+        """Repository changes or successful ops end the workspace-wide failure episode."""
+        if any(step_changed_files(result) or _commit_deltas(result) for _, result in steps):
+            self.workspace_unchanged_ops_failures = 0
+            self.workspace_ops_baseline = None
+            return
+        failures = 0
+        succeeded = False
+        for role, result in steps:
+            meta = result.get('reply_meta') or {}
+            mode = teams.normalize_action_mode(meta.get('action_mode') or role.get('action_mode'))
+            if mode != 'ops':
+                continue
+            status, _ = step_status_and_progress(result.get('clean_reply') or '', meta)
+            if status in {'failed', 'blocked'} or step_has_stall_signal(result):
+                failures += 1
+            elif (status != 'waiting' and str(meta.get('step_status') or '').lower()
+                  not in {'canceled', 'cancelled'} and not meta.get('canceled_by_coordinator')):
+                succeeded = True
+        self.workspace_unchanged_ops_failures = (
+            0 if succeeded else self.workspace_unchanged_ops_failures + failures
+        )
+        if succeeded:
+            self.workspace_ops_baseline = None
+
     def observe_wave(self, steps, passed_acceptance_count) -> bool:
         """Record completed delegation steps and report whether their wave advanced."""
+        self._observe_workspace_ops([(role, result) for role, _, _, result in steps])
         acceptance_advanced = self._acceptance_advanced(passed_acceptance_count)
         if not steps:
             if acceptance_advanced:
@@ -1324,12 +1358,9 @@ class ConvergenceTracker:
         )
 
     def should_block_redundant_ops_retry(self, role, *, action_mode=None):
-        """Compatibility entry for a one-time nudge after two unchanged failed ops runs."""
-        rid = role['id']
-        if teams.normalize_action_mode(action_mode) != 'ops' or rid in self.redundant_ops_nudge_roles:
-            return False
-        _, unit = self._find_unit(rid, None, [], dispatch=True)
-        return self._redundant_ops(unit) and not unit.get('soft_nudged')
+        """Hard stop after two unchanged ops failures, independent of role/slice/nudges."""
+        return (teams.normalize_action_mode(action_mode) == 'ops'
+                and self.workspace_unchanged_ops_failures >= 2)
 
     def mark_redundant_ops_nudged(self, role_id):
         if role_id:
@@ -1340,22 +1371,15 @@ class ConvergenceTracker:
         label, paths = self._work_range(slice_label, scope_paths)
         key, unit = self._find_unit(role['id'], label, paths, dispatch=True)
         mode = teams.normalize_action_mode(action_mode if action_mode is not None else role.get('action_mode'))
-        redundant_ops = (
-            mode == 'ops' and self._redundant_ops(unit) and unit['stall_count'] == 2 and not unit.get('soft_nudged')
-            and ((label or paths) or role['id'] not in self.redundant_ops_nudge_roles)
-        )
-        stalls = tuple(self._dispatch_stalls(role, slice_label, scope_paths, mode, brief))
-        if self.limit > 0 and any(
-            count >= self.limit and not (redundant_ops and state is unit and count == self.limit == 2)
-            for _, count, _, state, _ in stalls
-        ):
-            return None
-        if redundant_ops:
+        if mode == 'ops' and self.workspace_unchanged_ops_failures >= 2:
             return {
-                'stall_kind': 'role_stall', 'stall_count': unit['stall_count'], 'work_unit_key': key,
-                'reason': '连续两轮 ops 失败且工作区无变化，请按日志派发定向修复或确认外部依赖。',
-                'redundant_ops_retry': True,
+                'stall_kind': 'role_stall', 'stall_count': self.workspace_unchanged_ops_failures,
+                'work_unit_key': key, 'redundant_ops_retry': True,
+                'reason': '工作区连续两轮 ops 失败且无文件或提交变化；请披露外部阻塞或先改码再测。',
             }
+        stalls = tuple(self._dispatch_stalls(role, slice_label, scope_paths, mode, brief))
+        if self.limit > 0 and any(count >= self.limit for _, count, _, _, _ in stalls):
+            return None
         if self.limit < 3:
             return None
         for kind, count, _, state, key in stalls:

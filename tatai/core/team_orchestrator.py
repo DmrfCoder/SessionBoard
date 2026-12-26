@@ -6906,6 +6906,9 @@ def _coordinator_last_step_cold_miss(
             if entry.get('entry_kind') != 'role_reply' or entry.get('role_id') != role_id:
                 continue
             meta = entry.get('meta') or {}
+            if (meta.get('worker_session_id') and ws.get('session_id')
+                    and meta['worker_session_id'] != ws['session_id']):
+                continue
             if meta.get('is_coordinator') is False:
                 continue
             if meta.get('is_coordinator') is None and (
@@ -7090,6 +7093,49 @@ def _prepare_light_inquiry_step(role, instruction, codex_options, *, user_goal, 
     return role, instruction, codex_options
 
 
+def _resolve_coordinator_whitelist_effort(role, codex_options, *, is_coordinator,
+                                          is_post_deploy_report=False, all_green_closing=False,
+                                          effort_override=None):
+    """Lower only certified report/closing steps; never mutate the configured role."""
+    if (is_coordinator and not effort_override and not role.get('effective_effort_override')
+            and role.get('effort') in {'xhigh', 'max', 'high'}
+            and (is_post_deploy_report or all_green_closing)):
+        role = apply_step_effort_override(role, 'medium')
+        if codex_options is not None:
+            codex_options = (codex_options[0], role.get('effort'))
+    return role, codex_options
+
+
+def _coordinator_closing_is_all_green(receipts, roles, written_files, *, disqualified=False,
+                                      turn_read_only=False, has_proposal_request=False):
+    """Require clean receipts, no exceptions, and independent review for production writes."""
+    if disqualified or has_proposal_request or not receipts:
+        return False
+    for entry in receipts:
+        meta = entry.get('meta') or {}
+        status, _ = _step_status_and_progress(entry.get('text') or '', meta)
+        if (str(meta.get('step_status') or '').lower() in {'canceled', 'cancelled'}
+                or status in {'failed', 'blocked', 'waiting'}
+                or meta.get('worker_error') or not (entry.get('text') or '').strip()
+                or str(meta.get('verdict') or '').upper() in {'REVISE', 'FAIL', 'REJECT'}
+                or meta.get('canceled_by_coordinator') or meta.get('merge_conflicts')
+                or meta.get('redundant_ops_retry_blocked') or meta.get('self_review_blocked')):
+            return False
+        receipt_role = roles.get(entry.get('role_id')) or {}
+        if str(meta.get('action_mode') or '').lower() in {'plan', 'escalate'}:
+            return False
+        if (teams.normalize_action_mode(meta.get('action_mode')) == 'review'
+                or meta.get('review_gate') or receipt_role.get('review_gate')):
+            if str(meta.get('verdict') or '').upper() != 'PASS':
+                return False
+    if _receipts_have_failure_signal(receipts):
+        return False
+    if not written_files:
+        return bool(turn_read_only or _receipts_have_clean_independent_review(receipts, roles))
+    return (all(_is_low_risk_asset_path(path) for path in written_files)
+            or _receipts_have_clean_independent_review(receipts, roles))
+
+
 @runtime_bridge.controlled_step
 def _execute_role_attempt(
     board,
@@ -7154,6 +7200,7 @@ def _execute_role_attempt(
     initial_user_step=False,
     probe_followup_prompts=(),
     human_dispatch=None,
+    all_green_closing=False,
 ):
     """Run one role turn, sync delta context, capture reply + changed files, and commit to ledger."""
     _check_step_cancellation(stop_event, cancel_event)
@@ -7173,6 +7220,13 @@ def _execute_role_attempt(
         role, instruction_text, codex_options, user_goal=user_goal, entry_id=entry_id,
         initial_user_step=initial_user_step, is_coordinator=is_coordinator,
         effort_override=effort_override, design_confirm_mode=design_confirm_mode,
+    )
+    role, codex_options = _resolve_coordinator_whitelist_effort(
+        role, codex_options, is_coordinator=is_coordinator,
+        is_post_deploy_report=bool(turn_read_only and state.get('active_internal_worktree_task') == 'post_deploy_report'),
+        all_green_closing=bool(all_green_closing and not initial_user_step and not design_confirm_mode
+                               and role.get('action_mode') != 'escalate'),
+        effort_override=effort_override,
     )
     company_only = teams.is_company_only_team(team_cfg)
     is_workflow_actor = coordinated_workflow and is_coordinator and not company_only
@@ -7411,7 +7465,8 @@ def _execute_role_attempt(
         compaction_cnt = _safe_nonneg_int(wsession.get('compaction_count'))
         ctx_window = _resolve_worker_context_window(wsession, role, context_tokens=ctx_tokens)
         fallback_ctx_tokens, suffered_cold_miss = _coordinator_last_step_cold_miss(
-            wsession, root_sid, role['id'], turn_start_seq, context_window=ctx_window,
+            wsession, root_sid, role['id'],
+            0 if is_new_turn else turn_start_seq, context_window=ctx_window,
         )
         eff_ctx_tokens = max(ctx_tokens, fallback_ctx_tokens)
         if is_new_turn:
@@ -7419,6 +7474,10 @@ def _execute_role_attempt(
                 existing_worker = None
                 session_rotated = True
                 rotation_reason = 'coordinator_new_turn_high_context'
+            elif suffered_cold_miss:
+                existing_worker = None
+                session_rotated = True
+                rotation_reason = 'coordinator_new_turn_cache_miss'
             elif compaction_cnt >= COORDINATOR_MAX_COMPACTIONS:
                 existing_worker = None
                 session_rotated = True
@@ -12181,6 +12240,8 @@ def _run_dynamic_flow(
     if restart_context:
         instruction_text = instruction_text.removesuffix(restart_context)
     current_prompt = instruction_text
+    all_green_closing = False
+    closing_disqualified = bool(frame)
     first_step = not total_hops and (frame or {}).get('blocked_role') is None
     step_harness_override = harness_override
     pending_coordinator_summary = bool((frame or {}).get('pending_coordinator_summary'))
@@ -12332,7 +12393,11 @@ def _run_dynamic_flow(
     pre_gate_budget_baseline = None
 
     def observe_completed_wave(steps):
-        nonlocal budget_hops, wave_budget_charged, pre_gate_budget_baseline
+        nonlocal budget_hops, wave_budget_charged, pre_gate_budget_baseline, closing_disqualified
+        if any(item['worker_error'] or item['blocked_or_waiting'] or item['has_failure_signal']
+               or str(item.get('verdict') or '').upper() in {'REVISE', 'FAIL', 'REJECT'}
+               for item in _build_auto_chain_wave_payload(steps)):
+            closing_disqualified = True
         if steps:
             if any(_step_changed_files(result) or result.get('commit_deltas') for _, _, _, result, _ in steps):
                 head = _git_head_sha(gate_cwd)
@@ -12366,6 +12431,7 @@ def _run_dynamic_flow(
         ]
         accepted = sync_stage_acceptance()
         wave_productive = tracker.observe_wave(numbered_steps, accepted)
+        _refresh_ops_workspace_guard()
         if steps and pre_gate_budget_baseline is not None:
             # Compare automatic rework with the previous receipts for budget purposes.
             # The live convergence window and any user-resumed checkpoint start fresh.
@@ -12383,6 +12449,21 @@ def _run_dynamic_flow(
     checkout = bound_worktree(board, root_sid)
     if checkout and checkout['managed_by_tower']:
         gate_cwd = checkout['worktree_path']
+
+    def _refresh_ops_workspace_guard():
+        if tracker.workspace_unchanged_ops_failures < 2:
+            tracker.workspace_ops_baseline = None
+            return
+        head = _git_head_sha(gate_cwd)
+        snapshot = (_goal_tree_fingerprint(gate_cwd, head) if head else
+                    json.dumps(_snapshot_workspace_files(gate_cwd), sort_keys=True))
+        if tracker.workspace_ops_baseline is not None and snapshot != tracker.workspace_ops_baseline:
+            tracker.workspace_unchanged_ops_failures = 0
+            tracker.workspace_ops_baseline = None
+        else:
+            tracker.workspace_ops_baseline = snapshot
+
+    _refresh_ops_workspace_guard()
     turn_start_head = (frame or {}).get('turn_start_head') or _git_head_sha(gate_cwd)
     proposal_user_text = turn_user_text or instruction_text
     if not initial_state.get('turn_internal_input'):
@@ -13015,6 +13096,9 @@ def _run_dynamic_flow(
                     resume_attach=coord_attach,
                     inflight_attach_key=_worker_attach_key(current_role['id']),
                     design_confirm_mode=coordinator_design_confirm_mode,
+                    all_green_closing=bool(all_green_closing and closing_step and not first_step
+                                           and not pending_escalation_takeover and not gate_rejects
+                                           and not coordinator_design_confirm_mode),
                 )
             except _HarnessUnavailablePause as pause:
                 return _record_harness_pause_checkpoint(
@@ -13030,6 +13114,7 @@ def _run_dynamic_flow(
                     user_goal=user_goal,
                     role_mandates=role_mandates,
                 )
+            all_green_closing = False
             step_mid_turn_prompts = [*consumed_probe_mid_turn_prompts, *(res.get('mid_turn_injected_prompts') or ())]
             _accumulate_stage_usage([res], coord_t0)
             pending_escalation_takeover = False
@@ -13080,7 +13165,13 @@ def _run_dynamic_flow(
                     '请勿把内部交棒说明写入用户回复。'
                 )
                 continue
+            if (_receipts_have_failure_signal([{'text': res.get('clean_reply') or '',
+                                                'meta': res.get('reply_meta') or {}}])
+                    or res.get('probe_error') or res.get('blocked_escalations')
+                    or res.get('cancel_tasks') or parse_diagnostics):
+                closing_disqualified = True
             tracker.observe_coordinator_progress(exec_role, res, sync_stage_acceptance())
+            _refresh_ops_workspace_guard()
             delegations = [
                 _normalize_delegation_tuple(item, include_routing=True)
                 for item in (res['delegations'] or [])
@@ -13777,6 +13868,12 @@ def _run_dynamic_flow(
         wave_nudges = set()
 
         def _dispatch_guard(idx, role):
+            _refresh_ops_workspace_guard()
+            if tracker.should_block_redundant_ops_retry(role, action_mode=role.get('action_mode')):
+                nudge = tracker.should_soft_nudge(role, action_mode='ops')
+                if role['id'] in tracker.redundant_ops_nudge_roles:
+                    return False, None, ('role_stall', tracker.workspace_unchanged_ops_failures, nudge['reason'])
+                return False, nudge, None
             if idx in prelogged_indices:
                 return False, None, None
             _, brief, _, _, _, _, parallel, routing = delegations[idx]
@@ -13911,6 +14008,31 @@ def _run_dynamic_flow(
                     'side_effect_class': item[0].get('side_effect_class'),
                 }, state_lock=state_lock, preserve_attaches=True)
 
+            def _block_dag_ops_retry(node, step_role, d_brief, d_pmeta, tid):
+                with state_lock:
+                    _refresh_ops_workspace_guard()
+                    if tracker.should_block_redundant_ops_retry(step_role, action_mode=step_role.get('action_mode')):
+                        nudge = tracker.should_soft_nudge(step_role, action_mode='ops')
+                        sub_res = {
+                            'clean_reply': nudge['reason'], 'raw_reply': nudge['reason'], 'changed_files': [],
+                            'reply_meta': dict(step_status='blocked', action_mode='ops',
+                                               permission_mode=step_role.get('permission_mode'),
+                                               redundant_ops_retry_blocked=True),
+                        }
+                        _commit_role_reply(board, root_sid, step_role, sub_res)
+                        dag_sub_results[node.node_id] = (step_role, d_brief, d_pmeta, tid, sub_res)
+                        feedback_blocks.append(_format_delegation_feedback(step_role, sub_res, slice_label=tid))
+                        teams.append_ledger_entry(root_sid, 'handoff', nudge['reason'], role_id=current_role['id'],
+                            meta={'redundant_ops_retry_blocked': True, 'to_role_id': step_role['id']})
+                        failed_deps = {node.node_id}
+                        for spec in ordered_specs:
+                            if failed_deps.intersection(spec['deps']):
+                                failed_deps.add(spec['node_id'])
+                                dag_canceled.add(spec['node_id'])
+                        _checkpoint_dag()
+                        return {'status': 'failed', 'summary': nudge['reason']}
+                return None
+
             def _run_dag_node(node, *, cwd=None):
                 tid, d_item = dag_item_map[node.node_id]
                 d_target, d_brief, d_fallback, d_effort, d_fresh, d_verify, d_pmeta, d_rmeta = d_item
@@ -13920,6 +14042,9 @@ def _run_dynamic_flow(
                 if cwd and cwd != gate_cwd:
                     step_role['_orch_cwd'] = cwd
                 d_smode = d_rmeta.get('session_mode') or d_pmeta.get('session_mode')
+                blocked_result = _block_dag_ops_retry(node, step_role, d_brief, d_pmeta, tid)
+                if blocked_result is not None:
+                    return blocked_result
                 with state_lock:
                     step_role, step_options = _prepare_dynamic_step_role(board, step_role, d_effort, worker_executor)
                     rev_ctx = _prepare_review_step_context(
@@ -14041,6 +14166,17 @@ def _run_dynamic_flow(
             with state_lock:
                 _checkpoint_dag()
             pos = len(delegations)
+            if dag_canceled or (integration is not None and not getattr(integration, 'ok', True)):
+                closing_disqualified = True
+            else:
+                # Feed only terminal DAG nodes into the same bounded auto-chain used by ordinary waves.
+                nonterminal = {dep for spec in nodes_spec for dep in spec['deps']}
+                last_wave_steps = [
+                    (step_role, d_brief, d_pmeta, sub_res, {})
+                    for nid, (step_role, d_brief, d_pmeta, _, sub_res) in dag_sub_results.items()
+                    if nid not in nonterminal
+                ]
+                _maybe_append_auto_chain()
 
         while pos < len(delegations):
             last_wave_steps = []
@@ -14161,6 +14297,7 @@ def _run_dynamic_flow(
                     total_hops += 1
                     budget_hops += 1
                     teams.update_team_state(root_sid, hop_count=total_hops, budget_hop_count=budget_hops)
+                closing_disqualified = True
                 feedback = (
                     f"已阻止 @{routed_role['mention']} 审查自己在本轮的改动。"
                     '请将代码审查转交给本轮未参与写入的异构角色复核。'
@@ -14180,6 +14317,7 @@ def _run_dynamic_flow(
             convergence_scope = {'slice_label': parallel_meta.get('slice'), 'scope_paths': parallel_meta.get('scope')}
             repeated_nudge, nudge, convergence_pause = _dispatch_guard(pos, routed_role)
             if repeated_nudge:
+                closing_disqualified = True
                 feedback_blocks.append(
                     f"已跳过同一波次内重复派发给 @{routed_role['mention']} 的工单「{brief[:120]}」。"
                     '请先处理本波的纠偏反馈。'
@@ -14187,6 +14325,7 @@ def _run_dynamic_flow(
                 pos += 1
                 continue
             if nudge:
+                closing_disqualified = True
                 redundant_ops = nudge.get('redundant_ops_retry')
                 tracker.mark_soft_nudged(routed_role['id'], **convergence_scope, nudge=nudge)
                 wave_nudges.add(tracker.wave_nudge_key(routed_role, nudge['stall_kind'], nudge['work_unit_key']))
@@ -14402,7 +14541,8 @@ def _run_dynamic_flow(
             existing_delegation_count = len(delegations)
 
             def respond(spec):
-                nonlocal original_checkpoint
+                nonlocal original_checkpoint, closing_disqualified
+                closing_disqualified = True
                 if original_checkpoint is None:
                     state = (teams.get_team_session(root_sid) or {}).get('state') or {}
                     original_checkpoint = state.get('inflight_checkpoint')
@@ -14413,8 +14553,9 @@ def _run_dynamic_flow(
                     )
 
             def record_canceled(handle, changes=None):
-                nonlocal last_executed_role
+                nonlocal last_executed_role, closing_disqualified
                 last_executed_role = handle.role
+                closing_disqualified = True
                 note = _canceled_subtask_feedback(handle)
                 feedback_blocks.append(note)
                 changes = changes or {}
@@ -14914,6 +15055,7 @@ def _run_dynamic_flow(
                         for h in handles)
                     integration = runtime_bridge.finalize_parallel_write_slices(write_plan, apply=apply_slices)
                     if not integration['ok']:
+                        closing_disqualified = True
                         feedback_blocks.append('并行写合龙冲突（主工作区未落盘）：' +
                                                json.dumps(integration, ensure_ascii=False))
 
@@ -15128,6 +15270,7 @@ def _run_dynamic_flow(
             _maybe_append_auto_chain()
 
         if unanswered_followups:
+            closing_disqualified = True
             feedback_blocks.append('待回复的用户中途追问\n' + '\n\n'.join(unanswered_followups))
             unanswered_followups.clear()
         if not feedback_blocks:
@@ -15146,6 +15289,21 @@ def _run_dynamic_flow(
             )
             board.bump_event_seq()
         pending_coordinator_summary = True
+        closing_disqualified |= any(
+            (entry.get('meta') or {}).get(key)
+            for entry in teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)
+            for key in ('parallel_merge_conflict', 'parallel_apply_failed', 'self_review_blocked',
+                        'canceled_by_coordinator', 'redundant_ops_retry_blocked')
+        )
+        all_green_closing = _coordinator_closing_is_all_green(
+            _turn_receipt_entries(root_sid, turn_start_seq, current_role['id']), roles_by_id, turn_written_files,
+            turn_read_only=bool(initial_state.get('turn_read_only')),
+            has_proposal_request=proposal_review.has_proposal_request_signal(proposal_user_text),
+            disqualified=bool(closing_disqualified or gate_rejects or unanswered_followups
+                              or proposal_review_rejects or delegation_parse_rejects
+                              or unresolved_delegation_diagnostics or async_handoff_rejects
+                              or initial_state.get('active_internal_worktree_task') == 'resolve_conflict'),
+        )
         if budget_hops >= hop_budget:
             closing_hint = (
                 "\n\n（注意：本轮非产出/返修波次预算已用尽。若上述全部执行与验收结果已满足用户目标，请直接输出清晰、完整的最终总结与遗留说明；"

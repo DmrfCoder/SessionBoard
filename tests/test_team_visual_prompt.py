@@ -175,7 +175,9 @@ class TeamVisualPromptTests(unittest.TestCase):
                  ('2-2', dict(is_coordinator=True), {5}),
                  ('2-2', dict(action_mode='review', user_input=False), {2}),
                  ('2-1', dict(action_mode='code', user_input=False), {3}),
+                 ('1-2', dict(action_mode='code', user_input=False), {3}),
                  ('1-2', dict(action_mode='ops', user_input=False), {3}),
+                 ('1-2', dict(action_mode='research', user_input=False), set()),
                  ('qa', dict(user_input=False), {3}),
                  ('operator', dict(user_input=False), {4})]
         for role_id, options, expected in cases:
@@ -188,6 +190,33 @@ class TeamVisualPromptTests(unittest.TestCase):
                 for rule in rules:
                     self.assertNotIn(rule, hot)
                 self.assertEqual(state['outer_rules_chars'], 0)
+
+    def test_batch_and_balanced_split_micro_rules_preserve_governance(self):
+        coord = teams._COMPACT_COORD_GOVERNANCE_RULE
+        worker = teams._COMPACT_WORKER_VERIFY_LOG_RULE
+        for token in ('第一性原理治本禁补丁掩盖', '常规单测/小改/运维交低阶',
+                      '摸底合并为 1–2 次批量只读', '大范围派低阶并发',
+                      '跨 ≥2 独立边界或 >4 核心文件', '2–3 个轻重均衡小片并发',
+                      '契约前置字段省略与匹配边界', '专职原始回执与截图收口'):
+            self.assertIn(token, coord)
+        for token in ('同类读查与改码合并批量完成', '避免单文件碎步多轮往返',
+                      '最小跑测（禁小改跑全量）', '测试用摘要参数',
+                      '长日志与真机 logcat 先写临时文件再抽关键片段'):
+            self.assertIn(token, worker)
+        self.assertNotIn('<tower-', coord + worker)
+        for role_id, options, receives_coord, receives_worker in (
+            ('3-1', dict(is_coordinator=True), True, False),
+            ('2-2', dict(is_coordinator=True), False, False),
+            ('2-2', dict(action_mode='review', user_input=False), False, False),
+            ('2-1', dict(action_mode='code', user_input=False), False, True),
+            ('1-2', dict(action_mode='code', user_input=False), False, True),
+            ('1-2', dict(action_mode='research', user_input=False), False, False),
+        ):
+            with self.subTest(role=role_id, options=options):
+                prompt, _ = self._micro_prompt(role_id, **options)
+                self.assertEqual('摸底合并为 1–2 次批量只读' in prompt, receives_coord)
+                self.assertEqual('2–3 个轻重均衡小片并发' in prompt, receives_coord)
+                self.assertEqual('同类读查与改码合并批量完成' in prompt, receives_worker)
 
     def test_design_confirm_and_interactive_binding_skip_redundant_rules(self):
         prompt, _ = self._micro_prompt('3-1', is_coordinator=True, design_confirm_mode=True)
@@ -224,19 +253,24 @@ class TeamVisualPromptTests(unittest.TestCase):
                                            prior_review_findings=prior, user_input=False)
             self.assertNotIn('上轮审查发现：', prompt)
 
-    def test_v3_hot_session_upgrades_once_then_returns_to_zero(self):
-        state = self._compact_state(last_injected_rules_version='3',
-                                    last_injected_visual_version=teams.COMPACT_VISUAL_RULES_VERSION)
-        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '4')
-        for role_id, rule in (('3-1', teams._COMPACT_DESIGN_CONFIRM_RULE),
-                              ('2-2', teams._COMPACT_FRONTLINE_BOUNDARY_RULE)):
-            with self.subTest(role=role_id):
-                upgraded = dict(state)
-                prompt, upgraded = self._micro_prompt(role_id, state=upgraded, is_coordinator=True)
+    def test_prior_hot_sessions_upgrade_to_v5_once_then_return_to_zero(self):
+        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '5')
+        for old_version, role_id, rule, options in (
+            (version, role_id, rule, options) for version in ('3', '4')
+            for role_id, rule, options in (
+                ('3-1', teams._COMPACT_DESIGN_CONFIRM_RULE, dict(is_coordinator=True)),
+                ('3-1', teams._COMPACT_COORD_GOVERNANCE_RULE, dict(is_coordinator=True)),
+                ('2-2', teams._COMPACT_FRONTLINE_BOUNDARY_RULE, dict(is_coordinator=True)),
+                ('2-1', teams._COMPACT_WORKER_VERIFY_LOG_RULE, dict(action_mode='code', user_input=False)))
+        ):
+            with self.subTest(role=role_id, old_version=old_version):
+                upgraded = self._compact_state(last_injected_rules_version=old_version,
+                                               last_injected_visual_version=teams.COMPACT_VISUAL_RULES_VERSION)
+                prompt, upgraded = self._micro_prompt(role_id, state=upgraded, **options)
                 self.assertIn(rule, prompt)
                 self.assertGreater(upgraded['outer_rules_chars'], 0)
                 self.assertEqual(upgraded['last_injected_rules_version'], teams.COMPACT_PROMPT_RULES_VERSION)
-                hot, upgraded = self._micro_prompt(role_id, state=upgraded, is_coordinator=True)
+                hot, upgraded = self._micro_prompt(role_id, state=upgraded, **options)
                 self.assertEqual(upgraded['static_rules'], '')
                 self.assertEqual(upgraded['outer_rules_chars'], 0)
                 self.assertNotIn(rule, hot)

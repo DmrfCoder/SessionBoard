@@ -213,6 +213,55 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         )
         self.assertEqual(res_miss['reply_meta'].get('rotation_reason'), 'coordinator_intra_turn_cache_miss')
 
+    def test_new_turn_empirical_cold_miss_uses_previous_turn_and_preserves_contract(self):
+        for ledger_fallback in (False, True):
+            with self.subTest(ledger_fallback=ledger_fallback):
+                sid = 'new-turn-cold-' + str(ledger_fallback)
+                cfg, role = self._setup_coord(sid, cursor_seq=0, ctx_tokens=240_000,
+                    last_turn_usage=None if ledger_fallback else {
+                        'input_tokens': 240_000, 'cache_read_tokens': 10_000})
+                old = teams.append_ledger_entry(sid, 'user', '上一轮')
+                reply = teams.append_ledger_entry(sid, 'role_reply', '上一轮结果', role_id='3-1', meta={
+                    'is_coordinator': True, 'worker_session_id': 'coord-worker-1',
+                    'turn_metrics': {'input_tokens': 240_000, 'cache_read_tokens': 10_000}})
+                teams.advance_worker_cursor(sid, '3-1', reply)
+                turn = teams.append_ledger_entry(sid, 'user', '新一轮')
+                teams.append_ledger_entry(sid, 'spec', '保留本轮契约', role_id='3-1')
+                specs = []
+                builder = teams.build_worker_prompt_with_delta
+                def capture(*args, **kwargs):
+                    specs.append(kwargs.get('turn_spec'))
+                    return builder(*args, **kwargs)
+                with patch.object(teams, 'build_worker_prompt_with_delta', side_effect=capture):
+                    result = team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '继续',
+                        allow_delegation=True, dynamic_controller=True, turn_start_seq=turn,
+                        worker_executor=lambda *_: ('ok', 'new-turn-fresh'), stop_event=Event())
+                self.assertEqual(result['reply_meta']['rotation_reason'], 'coordinator_new_turn_cache_miss')
+                self.assertEqual(specs, ['保留本轮契约'])
+
+    def test_cold_miss_fallback_does_not_reuse_replaced_worker_receipt(self):
+        sid = 'cold-stale-worker'
+        cfg, role = self._setup_coord(sid, worker_sid='replacement-worker', ctx_tokens=100_000)
+        teams.append_ledger_entry(sid, 'role_reply', '旧会话', role_id='3-1', meta={
+            'is_coordinator': True, 'worker_session_id': 'retired-worker',
+            'turn_metrics': {'input_tokens': 300_000, 'cache_read_tokens': 0}})
+        fallback, cold = team_orchestrator._coordinator_last_step_cold_miss(
+            self.board.sessions['replacement-worker'], sid, '3-1', 0, context_window=512_000)
+        self.assertFalse(cold)
+        self.assertEqual(fallback, 0)
+
+    def test_new_turn_long_idle_warm_cache_is_not_rotated(self):
+        sid = 'new-turn-long-idle'
+        cfg, role = self._setup_coord(sid, cursor_seq=0, ctx_tokens=240_000, idle_age=7200,
+            last_turn_usage={'input_tokens': 5_000, 'cache_read_tokens': 235_000})
+        old = teams.append_ledger_entry(sid, 'user', '上一轮')
+        teams.advance_worker_cursor(sid, '3-1', old)
+        turn = teams.append_ledger_entry(sid, 'user', '新一轮')
+        result = team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '继续',
+            allow_delegation=True, dynamic_controller=True, turn_start_seq=turn,
+            worker_executor=lambda *_: ('ok', 'coord-worker-1'), stop_event=Event())
+        self.assertFalse(result['reply_meta'].get('session_rotated'))
+
     def test_intra_turn_no_rotation_when_small_context_or_warm_cache_and_fallback_guard(self):
         # 1. Small context + warm cache hit -> NO rotation, and turn_spec NOT re-injected
         root_warm = 'intra-warm-ok'
@@ -277,6 +326,115 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         )
         self.assertEqual(fallback_zero_cr, 190_000)
         self.assertTrue(suffered_zero_cr)
+
+
+class CoordinatorWhitelistEffortTests(_IsolatedHealthTestCase):
+    def test_pure_whitelist_and_explicit_overrides_are_non_mutating(self):
+        resolve = team_orchestrator._resolve_coordinator_whitelist_effort
+        for effort in ('xhigh', 'max', 'high'):
+            role = dict(id='3-1', host='codex', effort=effort)
+            for flag in ('is_post_deploy_report', 'all_green_closing'):
+                actual, options = resolve(role, ('model', effort), is_coordinator=True, **{flag: True})
+                self.assertEqual(actual['effort'], 'medium')
+                self.assertEqual(options, ('model', 'medium'))
+                self.assertEqual(role['effort'], effort)
+        for extra in ({}, {'is_coordinator': False, 'all_green_closing': True},
+                      {'all_green_closing': True, 'effort_override': 'high'}):
+            actual, options = resolve(role, ('model', effort), **dict({'is_coordinator': True}, **extra))
+            self.assertEqual(actual['effort'], effort)
+            self.assertEqual(options[1], effort)
+        role['effective_effort_override'] = 'max'
+        actual, _ = resolve(role, None, is_coordinator=True, all_green_closing=True)
+        self.assertEqual(actual['effort'], effort)
+
+    def test_whitelist_reuses_host_validation_and_preserves_unsupported_effort(self):
+        resolve = team_orchestrator._resolve_coordinator_whitelist_effort
+        for host, model, expected in (
+            ('claude', 'claude-opus-4', 'medium'),
+            ('claude', 'unsupported-model', 'high'),
+            ('antigravity', 'custom-private-model', 'high'),
+            ('antigravity', 'gemini-4-neon-high', 'medium'),
+        ):
+            with self.subTest(host=host, model=model):
+                role = dict(id='3-1', host=host, model=model, effort='high')
+                actual, options = resolve(role, (model, 'high'), is_coordinator=True, all_green_closing=True)
+                self.assertEqual(actual['effort'], expected)
+                self.assertEqual(options, (model, expected))
+                self.assertEqual(role, dict(id='3-1', host=host, model=model, effort='high'))
+                if host == 'antigravity':
+                    self.assertEqual(actual['model'], model if expected == 'high' else 'gemini-4-neon-medium')
+        role = dict(id='3-1', host='claude', model='claude-opus-4', effort='high')
+        with patch.object(team_orchestrator.cli_turn_runner, 'validate_model_effort',
+                          side_effect=ValueError('medium unsupported')) as validate:
+            actual, options = resolve(role, ('model', 'high'), is_coordinator=True, is_post_deploy_report=True)
+        validate.assert_called_once_with('claude', 'claude-opus-4', 'medium')
+        self.assertEqual(actual, role)
+        self.assertEqual(options, ('model', 'high'))
+
+    def test_no_write_closing_requires_explicit_readonly_or_independent_review(self):
+        certify = team_orchestrator._coordinator_closing_is_all_green
+        roles = {'researcher': {'id': 'researcher', 'permission_mode': 'read_only'},
+                 'reviewer': {'id': 'reviewer', 'permission_mode': 'read_only', 'review_gate': True}}
+        review = dict(seq=2, role_id='reviewer', text='通过', meta={
+            'permission_mode': 'read_only', 'action_mode': 'review', 'verdict': 'PASS', 'step_status': 'ok'})
+        for action in ('research', 'ops'):
+            receipt = dict(seq=1, role_id='researcher', text='摸底完成', meta={
+                'permission_mode': 'read_only', 'action_mode': action, 'step_status': 'ok'})
+            with self.subTest(action=action):
+                self.assertFalse(certify([receipt], roles, []))
+                self.assertTrue(certify([receipt], roles, [], turn_read_only=True))
+                self.assertTrue(certify([receipt, review], roles, []))
+                for written_files, extra in (([], {}), ([], {'turn_read_only': True}),
+                                             (['src/a.py'], {}), (['tests/test_a.py'], {})):
+                    self.assertFalse(certify([receipt, review], roles, written_files,
+                                             has_proposal_request=True, **extra))
+
+    def test_all_green_certificate_rejects_every_exception_and_unreviewed_production(self):
+        certify = team_orchestrator._coordinator_closing_is_all_green
+        roles = {'coder': {'id': 'coder', 'permission_mode': 'write'},
+                 'reviewer': {'id': 'reviewer', 'permission_mode': 'read_only', 'review_gate': True}}
+        write = dict(seq=1, role_id='coder', text='完成', meta={
+            'permission_mode': 'write', 'action_mode': 'code', 'changed_files': ['src/a.py'], 'step_status': 'ok'})
+        review = dict(seq=2, role_id='reviewer', text='通过', meta={
+            'permission_mode': 'read_only', 'action_mode': 'review', 'verdict': 'PASS', 'step_status': 'ok'})
+        self.assertTrue(certify([write, review], roles, ['src/a.py']))
+        self.assertFalse(certify([write], roles, ['src/a.py']))
+        self.assertTrue(certify([write], roles, ['tests/test_a.py']))
+        self.assertFalse(certify([write, review], roles, ['src/a.py'], disqualified=True))
+        self.assertFalse(certify([], roles, []))
+        for meta in ({'step_status': 'failed'}, {'step_status': 'blocked'}, {'step_status': 'waiting'},
+                     {'step_status': 'canceled'}, {'worker_error': 'error'}, {'verdict': 'REVISE'},
+                     {'redundant_ops_retry_blocked': True}, {'self_review_blocked': True},
+                     {'verdict': ''}, {'action_mode': 'plan'}, {'action_mode': 'escalate'},
+                     {'canceled_by_coordinator': True}, {'merge_conflicts': ['a']}):
+            with self.subTest(meta=meta):
+                bad = dict(review, meta=dict(review['meta'], **meta))
+                self.assertFalse(certify([write, bad], roles, ['src/a.py']))
+
+    def test_post_deploy_report_integration_and_initial_design_stay_high(self):
+        sid = 'whitelist-report'
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        teams.enable_team_session(sid, cfg, virtual_root=True)
+        role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+        role = dict(role, host='codex', effort='high')
+        self.board.sessions[sid] = dict(session_id=sid, provider='codex', cwd=str(self.workspace))
+        observed = []
+        def worker(role, *_):
+            observed.append(role['effort'])
+            return '完成', 'report-worker'
+        for state, extra, expected in (
+            ({'turn_read_only': True, 'active_internal_worktree_task': 'post_deploy_report'}, {}, 'medium'),
+            ({'turn_read_only': False, 'active_internal_worktree_task': None}, {}, 'high'),
+            ({}, {'all_green_closing': True, 'initial_user_step': True}, 'high'),
+            ({}, {'all_green_closing': True, 'design_confirm_mode': True}, 'high'),
+            ({}, {'all_green_closing': True, 'effort_override': 'high'}, 'high'),
+        ):
+            teams.update_team_state(sid, **state)
+            result = team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '结果',
+                allow_delegation=True, dynamic_controller=True, worker_executor=worker,
+                codex_options=('model', 'high'), stop_event=Event(), **extra)
+            self.assertEqual(observed[-1], expected)
+            self.assertEqual(result['reply_meta']['effective_effort'], expected)
 
 
 class DiffBudgetReviewShardingWiringTests(_IsolatedHealthTestCase):
@@ -995,13 +1153,13 @@ class Wave2SliceBGuardrailTests(_IsolatedHealthTestCase):
         self.assertFalse(tracker.should_block_redundant_ops_retry(ops_role, action_mode='code'))
         self.assertFalse(tracker.should_block_redundant_ops_retry(ops_role, action_mode=None))
 
-        # Mark nudged -> serializes in checkpoint, blocks only once per stall cycle
+        # Mark nudged -> workspace-wide hard stop survives nudges and checkpoint
         tracker.mark_redundant_ops_nudged('1-2')
-        self.assertFalse(tracker.should_block_redundant_ops_retry(ops_role, action_mode='ops'))
+        self.assertTrue(tracker.should_block_redundant_ops_retry(ops_role, action_mode='ops'))
         saved = json.loads(json.dumps(tracker.checkpoint_state()))
         self.assertEqual(saved['redundant_ops_nudge_roles'], ['1-2'])
         restored = team_orchestrator._ConvergenceTracker(2, resume_state=saved)
-        self.assertFalse(restored.should_block_redundant_ops_retry(ops_role, action_mode='ops'))
+        self.assertTrue(restored.should_block_redundant_ops_retry(ops_role, action_mode='ops'))
 
         # Another role changing files clears redundant_ops_nudge_roles + stall counts
         restored.observe_wave([(coder_role, '修复源码', {}, {'clean_reply': '已修复', 'changed_files': ['src/app.py']})], 0)
@@ -1016,6 +1174,53 @@ class Wave2SliceBGuardrailTests(_IsolatedHealthTestCase):
         tracker2.mark_redundant_ops_nudged('1-2')
         tracker2.observe_wave([(ops_role, '跑回归', {}, {'clean_reply': '10 passed', 'changed_files': []})], 0)
         self.assertEqual(tracker2.redundant_ops_nudge_roles, set())
+
+    def test_workspace_ops_failure_stop_survives_renaming_roles_resume_and_resets(self):
+        tracker = team_orchestrator._ConvergenceTracker(0)
+        one = dict(id='1-2', action_mode='ops', permission_mode='standard')
+        two = dict(id='2-1', action_mode='ops', permission_mode='standard')
+        blocked = {'clean_reply': '环境故障', 'changed_files': [], 'reply_meta': {'step_status': 'blocked'}}
+        tracker.observe_wave([(one, '第一次', {'slice': 'a'}, blocked)], 0)
+        tracker.observe_wave([(two, '第二次', {'slice': 'b'}, blocked)], 0)
+        tracker.mark_redundant_ops_nudged('1-2')
+        checkpoint = json.loads(json.dumps(tracker.checkpoint_state()))
+        tracker = team_orchestrator._ConvergenceTracker(0, resume_state=checkpoint)
+        self.assertEqual(tracker.workspace_unchanged_ops_failures, 2)
+        for rid in ('1-2', '2-1', 'operator'):
+            role = dict(one, id=rid)
+            self.assertTrue(tracker.should_block_redundant_ops_retry(role, action_mode='ops'))
+            self.assertTrue(tracker.should_soft_nudge(role, action_mode='ops', slice_label='renamed',
+                scope_paths=['unrelated'])['redundant_ops_retry'])
+        tracker.observe_wave([(two, '成功', {}, {'clean_reply': '成功', 'reply_meta': {'step_status': 'ok'}})], 0)
+        self.assertEqual(tracker.workspace_unchanged_ops_failures, 0)
+        for mutation in ({'changed_files': ['a.py']}, {'commit_deltas': [{'sha': 'abc'}]}):
+            tracker.workspace_unchanged_ops_failures = 2
+            tracker.observe_coordinator_progress(dict(id='3-1', permission_mode='read_only'), mutation, 0)
+            self.assertEqual(tracker.workspace_unchanged_ops_failures, 0)
+
+    def test_dynamic_ops_third_retry_is_blocked_after_slice_and_role_switch(self):
+        sid = 'ops-renamed-role-switch'
+        cfg, roles = self._init_tiered_session(sid)
+        cfg['final_gate']['enabled'] = False
+        teams.enable_team_session(sid, cfg, virtual_root=True)
+        turn = teams.append_ledger_entry(sid, 'user', '执行验证')
+        calls, coord_calls = [], []
+        def worker(role, _prompt, instruction):
+            if role['id'] == '3-1':
+                coord_calls.append(role['effort'])
+                if '已拦截无源码改动' in instruction:
+                    return '外部环境阻塞，已停止重试。', 'coord'
+                target = ('1-2', '2-1', 'operator')[min(len(calls), 2)]
+                return f'<tower-delegate to="{target}" mode="ops" slice="new-{len(calls)}">环境验证</tower-delegate>', 'coord'
+            calls.append(role['id'])
+            return '1 failed', 'ops'
+        status = team_orchestrator._run_dynamic_flow(self.board, sid, cfg, roles['3-1'], '执行验证',
+            turn_start_seq=turn, worker_executor=worker, resume_frame={})
+        self.assertEqual(status, 'completed')
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(any((e.get('meta') or {}).get('redundant_ops_retry_blocked')
+                            for e in teams.list_ledger_entries(sid)))
+        self.assertNotIn('medium', coord_calls)
 
     def test_dynamic_flow_intercepts_3rd_redundant_ops_retry_and_falls_back_to_pause_if_ignored(self):
         # 1. Intercepted on 3rd attempt -> coordinator fixes code -> 4th ops passes cleanly

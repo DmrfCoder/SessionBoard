@@ -46,7 +46,8 @@ ORCHESTRATION_TOOLS = [
         'verification': _object({'command': _string(), 'exit_code': {'type': 'integer'},
                                  'passed_count': {'type': 'integer', 'minimum': 0},
                                  'failed_count': {'type': 'integer', 'minimum': 0}}, ''),
-        'evidence_refs': _array(), 'progress': _string(), 'verdict': _string('PASS|REVISE'),
+        'evidence_refs': _array(), 'progress': _string(),
+        'verdict': dict(_string('PASS|REVISE'), description='Review tasks only; required for successful review completion.'),
     }, 'status summary')),
     _tool('tower_wait_or_confirm', 'Register a watch, probe or design confirmation without waiting.',
           _object({'kind': _string('async_watch|probe|design_confirm'), 'summary': _string(),
@@ -152,7 +153,7 @@ def _dispatch_errors(tasks):
     return errors
 
 
-def validate_tool_call(name, arguments, *, is_team_session, is_coordinator):
+def validate_tool_call(name, arguments, *, is_team_session, is_coordinator, task_kind=''):
     allowed = {tool['name']: tool for tool in tools_for_context(
         is_team_session=is_team_session, is_coordinator=is_coordinator)}
     if not isinstance(name, str) or name not in allowed:
@@ -162,6 +163,13 @@ def validate_tool_call(name, arguments, *, is_team_session, is_coordinator):
     _validate(allowed[name]['inputSchema'], arguments, 'arguments', errors)
     if not errors and name == 'tower_dispatch_tasks':
         errors.extend(_dispatch_errors(arguments['tasks']))
+    elif not errors and name == 'tower_submit_result' and task_kind:
+        if task_kind == 'review' and arguments['status'] == 'ok' and 'verdict' not in arguments:
+            errors.append({'path': 'arguments.verdict',
+                           'message': 'Review completion requires verdict (PASS or REVISE)'})
+        elif task_kind != 'review' and 'verdict' in arguments:
+            errors.append({'path': 'arguments.verdict',
+                           'message': 'Only review tasks may submit a verdict'})
     elif not errors and name == 'tower_wait_or_confirm':
         required = {'probe': 'probe_command', 'async_watch': 'watch_id'}.get(arguments['kind'])
         if required and not str(arguments.get(required) or '').strip():

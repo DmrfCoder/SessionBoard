@@ -97,6 +97,7 @@ class ArchitectureGuards(unittest.TestCase):
             compaction_count=2, last_injected_compaction_count=2)['static_rules'], '')
 
     def test_outer_compact_prompt_budget_and_hot_zero_overhead(self):
+        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '5')
         config = teams.tiered_dev_preset()
         cases = [('3-1', dict(is_coordinator=True)), ('2-2', dict(is_coordinator=True)),
                  ('2-2', dict(action_mode='review')), ('2-1', dict(action_mode='code')),
@@ -129,11 +130,16 @@ class ArchitectureGuards(unittest.TestCase):
                     self.assertEqual(state['outer_rules_chars'], sum(map(len, rules)))
                     self.assertNotIn('<tower-', ''.join(rules))
                     self.assertTrue(all(rule in prompt for rule in rules))
+                    self.assertEqual('摸底合并为 1–2 次批量只读' in prompt, role_id == '3-1')
+                    self.assertEqual('2–3 个轻重均衡小片并发' in prompt, role_id == '3-1')
+                    self.assertEqual('同类读查与改码合并批量完成' in prompt,
+                                     role_id in ('2-1', '1-2', 'qa'))
                     state['is_cold_session'] = False
-                    teams.build_worker_prompt_with_delta(
+                    hot, _ = teams.build_worker_prompt_with_delta(
                         'outer-guard', config, role, 'task', lifecycle_state=state, **options)
                     self.assertEqual(state['static_rules'], '')
                     self.assertEqual(state['outer_rules_chars'], 0)
+                    self.assertTrue(all(rule not in hot for rule in rules))
 
     def test_health_gate_each_dimension_blocks(self):
         base = {'end_to_end_with_rework_ms': 100, 'gemini_scarce': 100, 'defect_escape_rate': .1}
