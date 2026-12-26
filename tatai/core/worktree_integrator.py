@@ -805,6 +805,47 @@ def _is_implicit_source(source):
     return bool(source.get('implicit') or (source.get('request') or {}).get('source') == _IMPLICIT_SOURCE)
 
 
+# Project deploy scripts cover routine service deploys; App beta distribution needs a model-driven session.
+_APP_DISTRIBUTION_RE = re.compile(
+    r'testflight|app\s*store\s*connect|xcodebuild|xcarchive|\bipa\b|内测包|发内测|内测分发', re.IGNORECASE,
+)
+_APP_DISTRIBUTION_NEGATION_RE = re.compile(r'(?:不|无需|不用|无须|别|勿|免|跳过)[^，。；,;\n]{0,6}$')
+
+
+def _mentions_app_distribution(text):
+    text = str(text or '')
+    return any(
+        not _APP_DISTRIBUTION_NEGATION_RE.search(text[max(0, match.start() - 8):match.start()])
+        for match in _APP_DISTRIBUTION_RE.finditer(text)
+    )
+
+
+def _requires_model_deploy(batch):
+    """True when an explicit deploy request asks for App beta distribution beyond the deploy script."""
+    for source in batch.get('sources') or ():
+        if _is_implicit_source(source):
+            continue
+        intent = source.get('request') or {}
+        if _mentions_app_distribution(intent.get('deploy_prompt') or intent.get('deploy_summary')):
+            return True
+    return False
+
+
+def app_distribution_pending(integrator, commit, summary):
+    """True when ``summary`` asks for App distribution that no successful batch of ``commit`` has done yet.
+
+    A commit counts as deployed once its service deploy succeeds; an App beta build of the same
+    commit is a separate delivery and must not be refused as a redeploy.
+    """
+    if not commit or not _mentions_app_distribution(summary):
+        return False
+    for batch in ((integrator or {}).get('meta') or {}).get('batches') or ():
+        if (batch.get('kind', 'deploy') == 'deploy' and batch.get('deployed_commit') == commit
+                and _requires_model_deploy(batch)):
+            return False
+    return True
+
+
 def _is_ancestor_safe(root, ancestor, descendant):
     if not ancestor or not descendant:
         return False
@@ -1109,7 +1150,16 @@ def _batch_request(row, batch, manual, *, launch_request=None):
     if any(source.get('continue_after_deploy') for source in explicit_sources):
         footer += ('\n本批完成后 Tower 会自动将结果回传并唤醒原隔离会话继续后续验收或迭代。'
                    '本部署会话只需完成主干部署与基础健康核验并简短回报生效提交、关键状态与产物路径。')
-    if _resolve_project_deploy_script(root) is None and os.environ.get('TOWER_DISABLE_DEPLOY_SCRIPT') != '1':
+    project_script = _resolve_project_deploy_script(root)
+    if project_script is not None and _requires_model_deploy(batch):
+        rel_script = os.path.relpath(project_script, Path(root).resolve())
+        footer += (
+            f'\n【App 内测分发】本批部署要求包含 App 内测分发（如 TestFlight 打包上传），项目部署脚本 `{rel_script}` 不覆盖此步骤，'
+            f'因此改由本会话执行：先运行 `{rel_script}` 完成其负责的常规部署与健康核验，'
+            '再按主仓项目规则（AGENTS.md、CLAUDE.md 等）基于目标提交完成打包、签名核验、上传与发布读回，'
+            '构建号取已上传最大值加一。不要修改或替换部署脚本；完成后回报构建号与发布状态。'
+        )
+    if project_script is None and os.environ.get('TOWER_DISABLE_DEPLOY_SCRIPT') != '1':
         footer += (
             '\n【自动沉淀部署脚本】当前仓库尚未配置 `.tower/deploy.sh`。'
             '本次部署与基础健康核验全部通过后，请顺手在主仓根目录生成可执行的 `.tower/deploy.sh`（`chmod +x`），'
@@ -1636,7 +1686,8 @@ def _run_batch(board, root, batch, request):
                 return
         checkout = {**batch, 'repo_root': root}
         check_launch(board, checkout)
-        if not _is_troubleshoot(batch) and not batch.get('skip_deploy_script'):
+        if (not _is_troubleshoot(batch) and not batch.get('skip_deploy_script')
+                and not _requires_model_deploy(batch)):
             script_path = _resolve_project_deploy_script(root)
             if script_path is not None:
                 script_outcome = _run_project_deploy_script(board, root, batch, script_path, allow_fallback=True)

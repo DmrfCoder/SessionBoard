@@ -205,6 +205,7 @@ def launch_antigravity_followup(board, session_id, *, clean_prompt, cwd, effort,
             on_change=on_change,
             on_session_id=_on_agy_session,
             on_complete=_on_agy_complete,
+            on_spawn=partial(cli_restart_resume.record_inflight_cli_process, board, session_id, request_id),
         )
     else:
         perms = board_permissions(board)
