@@ -978,6 +978,233 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
                 self.assertEqual(res['state'], 'verified_resume')
 
 
+    def _compliance_error(self):
+        error = RuntimeError('HTTP 409 Conflict 隐私合规 l4_lark_doc '
+                             'https://demo.feishu.cn/wiki/FakeSensitiveToken12345 '
+                             'https://code.byted.org/demo/private-repo')
+        orchestrator._attach_failed_worker_context(error, 'dirty-worker', 4, '')
+        return error
+
+    def _compliance_diagnosis(self, verdict='removable'):
+        return dict(ok=True, verdict=verdict, trigger_summary='群聊误混入敏感材料',
+                    excluded_refs=['https://demo.feishu.cn/wiki/FakeSensitiveToken12345',
+                                   'https://code.byted.org/demo/private-repo', 'private-file.txt'],
+                    excluded_labels=['群聊材料'], clean_resume_summary='已完成非敏感分析',
+                    handoff_prefix='已剔除群聊材料，干净进展：已完成非敏感分析',
+                    user_question='这份材料是刚需，是否跳过或替换？')
+
+    def test_compliance_removable_retries_same_model_once_before_any_fallback(self):
+        for role_id in ('3-1', '1-2'):
+            with (self.subTest(role=role_id),
+                  patch.object(orchestrator, '_execute_role_attempt',
+                               side_effect=[self._compliance_error(), {'reply': '恢复成功'}]) as attempt,
+                  patch.object(orchestrator, '_classify_company_fallback_progress', return_value={
+                      'state': 'verified_resume', 'handoff_prefix': '已编辑 private-file.txt，不要重复修改'}),
+                  patch.object(orchestrator.compliance_sanitizer, 'diagnose_and_sanitize_compliance_block',
+                               return_value=self._compliance_diagnosis()) as diagnose,
+                  patch.object(orchestrator.app_server_bridge, 'mark_aiden_model_exhausted') as cooldown,
+                  patch.object(teams, 'append_ledger_entry') as ledger):
+                self.board.sessions['dirty-worker'] = {}
+                instruction = ('继续 https://demo.feishu.cn/wiki/FakeSensitiveToken12345 '
+                               'https://code.byted.org/demo/private-repo private-file.txt')
+                result = orchestrator._execute_role_step(self.board, 'root', self.cfg,
+                                                        self.roles[role_id], instruction)
+            self.assertEqual(result['reply'], '恢复成功')
+            self.assertEqual(attempt.call_count, 2)
+            first, second = attempt.call_args_list
+            self.assertEqual(first.args[3]['model'], second.args[3]['model'])
+            self.assertEqual(second.kwargs['force_rotate_reason'], 'compliance_policy_reset')
+            self.assertIsNone(second.kwargs['resume_attach'])
+            self.assertIn('已剔除群聊材料', second.args[4])
+            self.assertIn('不要重复修改', second.args[4])
+            self.assertNotIn('private-file.txt', second.args[4])
+            self.assertNotIn('FakeSensitiveToken12345', second.args[4])
+            diagnose.assert_called_once()
+            self.assertIn('FakeSensitiveToken12345', diagnose.call_args.kwargs['raw_error'])
+            cooldown.assert_not_called()
+            self.assertEqual(ledger.call_args.kwargs['meta']['kind'], 'compliance_sanitize_retry')
+            self.assertNotIn('FakeSensitiveToken12345', self.board.sessions['dirty-worker']['last_error'])
+            self.assertIn('409', self.board.sessions['dirty-worker']['last_error'])
+
+    def test_compliance_required_pauses_and_checkpoint_never_polls(self):
+        diagnosis = self._compliance_diagnosis('required')
+        diagnosis['trigger_summary'] = '任务刚需 https://demo.feishu.cn/wiki/FakeSensitiveToken12345'
+        diagnosis['user_question'] += ' https://code.byted.org/demo/private-repo'
+        with (patch.object(orchestrator, '_execute_role_attempt', side_effect=self._compliance_error()) as attempt,
+              patch.object(orchestrator.compliance_sanitizer, 'diagnose_and_sanitize_compliance_block',
+                           return_value=diagnosis) as diagnose,
+              patch.object(teams, 'append_ledger_entry') as ledger,
+              patch.object(orchestrator.app_server_bridge, 'mark_aiden_model_exhausted') as cooldown,
+              self.assertRaises(orchestrator._HarnessUnavailablePause) as caught):
+            self.execute(self.roles['3-1'])
+        pause = caught.exception
+        attempt.assert_called_once()
+        diagnose.assert_called_once()
+        cooldown.assert_not_called()
+        self.assertEqual(pause.recovery_mode, 'manual')
+        self.assertEqual(pause.pause_title, '隐私合规拦截 · 需确认处理意见')
+        self.assertIn('@deepseek', pause.resume_hint)
+        self.assertIn('是否跳过或替换', pause.resume_hint)
+        self.assertNotIn('FakeSensitiveToken12345', pause.reason)
+        self.assertNotIn('code.byted.org', pause.resume_hint)
+        self.assertEqual(ledger.call_args.kwargs['meta']['kind'], 'compliance_required_pause')
+        with (patch.object(teams, 'update_team_state') as save,
+              patch.object(teams, 'list_ledger_entries', return_value=[]),
+              patch.object(teams, 'append_ledger_entry')):
+            outcome = orchestrator._record_harness_pause_checkpoint(self.board, 'root', pause)
+        cp = save.call_args.kwargs['checkpoint']
+        self.assertEqual(cp['company_recovery_mode'], 'manual')
+        self.assertEqual(cp['company_retry_after'], cp['company_failure_at'])
+        self.assertFalse(orchestrator._is_auto_resumable({'status': outcome, 'checkpoint': cp}, time.time()))
+        with patch.object(teams, 'get_team_session', return_value={'config': self.cfg}), \
+                patch.object(orchestrator, '_company_channel_target') as probe:
+            self.assertFalse(orchestrator._company_pause_ready('root', cp, time.time(), board=self.board))
+        probe.assert_not_called()
+
+    def test_compliance_repeat_409_is_single_shot_manual_circuit_breaker(self):
+        with (patch.object(orchestrator, '_execute_role_attempt', side_effect=self._compliance_error()) as attempt,
+              patch.object(orchestrator.compliance_sanitizer, 'diagnose_and_sanitize_compliance_block',
+                           return_value=self._compliance_diagnosis()) as diagnose,
+              patch.object(teams, 'append_ledger_entry'),
+              patch.object(orchestrator.app_server_bridge, 'mark_aiden_model_exhausted') as cooldown,
+              self.assertRaises(orchestrator._HarnessUnavailablePause) as caught):
+            self.execute(self.roles['1-2'])
+        self.assertEqual(attempt.call_count, 2)
+        diagnose.assert_called_once()
+        cooldown.assert_not_called()
+        self.assertEqual(caught.exception.recovery_mode, 'manual')
+        self.assertIn('需确认', caught.exception.pause_title)
+        self.assertNotIn('FakeSensitiveToken12345', str(caught.exception))
+
+    def test_compliance_uncertain_and_deepseek_unavailable_fail_safe(self):
+        for result in (self._compliance_diagnosis('uncertain'),
+                       {'ok': False, 'verdict': 'uncertain', 'error': 'DeepSeek 暂不可用'}):
+            with (self.subTest(result=result),
+                  patch.object(orchestrator, '_execute_role_attempt', side_effect=self._compliance_error()) as attempt,
+                  patch.object(orchestrator.compliance_sanitizer, 'diagnose_and_sanitize_compliance_block',
+                               return_value=result) as diagnose,
+                  patch.object(orchestrator.app_server_bridge, 'mark_aiden_model_exhausted') as cooldown,
+                  self.assertRaises(orchestrator._HarnessUnavailablePause) as caught):
+                self.execute(self.roles['1-2'])
+            attempt.assert_called_once()
+            diagnose.assert_called_once()
+            cooldown.assert_not_called()
+            self.assertEqual(caught.exception.recovery_mode, 'manual')
+            self.assertIn('已暂停', caught.exception.pause_title)
+
+    def test_compliance_first_party_workflow_and_ambiguous_write_do_not_retry(self):
+        for case in ('deepseek', 'ark', 'workflow', 'ambiguous'):
+            role = self.roles['3-1']
+            kwargs = {}
+            progress = {'state': 'clean'}
+            if case == 'deepseek':
+                role = self.roles['deepseek']
+            elif case == 'ark':
+                role = dict(orchestrator._company_role_candidates(self.cfg, self.roles['1-2'])[1])
+                role.pop('fallback_channels', None)
+            elif case == 'workflow':
+                role = self.roles[teams.coordinator_role_id(self.cfg)]
+                kwargs['root_req_id'] = 'workflow_test'
+            else:
+                progress['state'] = 'ambiguous_external_write'
+            with (self.subTest(case=case),
+                  patch.object(orchestrator, '_execute_role_attempt', side_effect=self._compliance_error()) as attempt,
+                  patch.object(orchestrator, '_classify_company_fallback_progress', return_value=progress),
+                  patch.object(orchestrator.compliance_sanitizer, 'diagnose_and_sanitize_compliance_block') as diagnose,
+                  patch.object(orchestrator.app_server_bridge, 'mark_aiden_model_exhausted') as cooldown,
+                  self.assertRaises(orchestrator._HarnessUnavailablePause) as caught):
+                self.execute(role, **kwargs)
+            attempt.assert_called_once()
+            diagnose.assert_not_called()
+            cooldown.assert_not_called()
+            self.assertEqual(caught.exception.recovery_mode, 'manual')
+            self.assertIn('需确认', caught.exception.pause_title)
+
+    def test_compliance_fallback_classifier_never_treats_409_as_channel_failure(self):
+        error = self._compliance_error()
+        self.assertFalse(orchestrator._is_company_fallback_eligible_error(
+            error, str(error) + ' timeout quota exceeded', {'model_provider': 'aiden_gw'}))
+        self.assertTrue(orchestrator._is_non_recoverable_aiden_policy_reason(error))
+        self.assertFalse(orchestrator._is_non_recoverable_aiden_policy_reason('本地业务 409 Conflict'))
+
+    def _run_compliance_fake_attempt(self, existing_worker, executor, **options):
+        role = dict(self.roles['qa'], harness='cli')
+        binding = orchestrator._resolve_codex_bucket_binding('qa', role, '', {},
+                                                           is_coordinator=False, is_workflow_actor=False)
+        with (patch.object(teams, 'get_team_session', return_value={
+                  'config': self.cfg,
+                  'state': {'status': 'running', 'last_user_prompt': '验证', 'turn_read_only': True},
+                  'workers': {binding: existing_worker} if existing_worker else {}}),
+              patch.object(teams, 'build_worker_prompt_with_delta', return_value=(
+                  '共享摘要 https://demo.feishu.cn/wiki/FakeSensitiveToken12345 private-file.txt', 0)) as prompt,
+              patch.object(teams, 'bind_worker_session'), patch.object(teams, 'update_team_state'),
+              patch.object(teams, 'append_ledger_entry'), patch.object(teams, 'advance_worker_cursor'),
+              patch.object(teams, 'latest_turn_spec', return_value=''),
+              patch.object(orchestrator, '_wait_workspace_accessible'),
+              patch.object(orchestrator, '_record_worker_hook_diagnostics'),
+              patch.object(orchestrator, '_retire_replaced_codex_worker'),
+              patch('tatai.web.handlers.worktree.bound_worktree', return_value=None)):
+            result = orchestrator._execute_role_attempt(self.board, 'root', self.cfg, role, '继续',
+                worker_executor=executor, harness_override='cli', allow_cli_fallback=False, **options)
+        return result, prompt
+
+    def test_compliance_manual_continue_rotates_dirty_thread_including_root_binding(self):
+        for wsid in ('dirty-worker', 'root'):
+            for source in ('last_error', 'followup', 'forced', 'rollout'):
+                with self.subTest(wsid=wsid, source=source):
+                    self.board.sessions.clear()
+                    self.board.followups.clear()
+                    self.board.sessions[wsid] = {'status': 'failed'}
+                    if source == 'last_error':
+                        self.board.sessions[wsid]['last_error'] = str(self._compliance_error())
+                    elif source == 'followup':
+                        self.board.followups[wsid] = {'error': str(self._compliance_error())}
+                    worker = dict(worker_session_id=wsid, native_session_id=wsid, provider='codex',
+                                  cursor_seq=42, app_model=self.roles['qa']['model'])
+                    captured = []
+
+                    def executor(role, full_prompt, instruction):
+                        captured.append(full_prompt)
+                        return '恢复成功', 'fresh-worker'
+
+                    with patch.object(orchestrator, '_read_codex_rollout_last_error', return_value=(
+                            str(self._compliance_error()) if source == 'rollout' else '')):
+                        result, prompt = self._run_compliance_fake_attempt(worker, executor,
+                            **({'force_rotate_reason': 'compliance_policy_reset',
+                                'compliance_excluded_refs': ['private-file.txt']} if source == 'forced' else {}))
+                    self.assertEqual(result['reply_meta']['rotation_reason'], 'compliance_policy_reset')
+                    self.assertTrue(result['reply_meta']['session_rotated'])
+                    self.assertEqual(prompt.call_args.kwargs['cursor_seq'], 0)
+                    self.assertFalse(prompt.call_args.kwargs['is_root_worker'])
+                    self.assertNotIn('FakeSensitiveToken12345', captured[0])
+                    if source == 'forced':
+                        self.assertNotIn('private-file.txt', captured[0])
+
+    def test_compliance_rollout_and_empty_reply_are_redacted_before_display(self):
+        raw = str(self._compliance_error())
+        rollout = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'rollout.jsonl'
+        for error in (raw, {'message': raw, 'http_status': 409}):
+            rollout.write_text(json.dumps({'type': 'event_msg', 'payload': {
+                'type': 'task_complete', 'error': error}}) + '\n', encoding='utf-8')
+            self.board.sessions['dirty-worker'] = {'status': 'failed'}
+            self.board.followups.clear()
+            with patch('tatai.hosts.codex.transcript._find_codex_rollout', return_value=str(rollout)):
+                safe = orchestrator._read_codex_rollout_last_error(self.board, 'dirty-worker')
+                self.assertNotIn('FakeSensitiveToken12345', safe)
+                self.assertIn('409', safe)
+                safe = orchestrator._resolve_worker_empty_reply_error(self.board, 'dirty-worker', 'codex')
+            self.assertEqual(self.board.sessions['dirty-worker']['last_error'], safe)
+        self.board.sessions['fresh-worker'] = {'last_error': raw}
+        self.board.followups['fresh-worker'] = {'error': raw}
+        with self.assertRaises(RuntimeError) as caught:
+            self._run_compliance_fake_attempt(None, lambda *args: ('', 'fresh-worker'))
+        self.assertNotIn('FakeSensitiveToken12345', str(caught.exception))
+        self.assertNotIn('code.byted.org', str(caught.exception))
+        self.assertEqual(caught.exception._raw_compliance_error, raw)
+        self.assertNotIn('FakeSensitiveToken12345', self.board.sessions['fresh-worker']['last_error'])
+        self.assertNotIn('FakeSensitiveToken12345', self.board.followups['fresh-worker']['error'])
+
+
 class CodexCompanyRestartTests(unittest.TestCase):
     def test_restart_reloads_and_dispatches_the_persisted_codex_channel(self):
         from tests import test_cli_restart_auto_resume

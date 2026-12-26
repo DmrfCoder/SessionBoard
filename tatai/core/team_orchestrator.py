@@ -43,7 +43,7 @@ import session_hosts
 
 from tatai import identity, paths
 from tatai.core.orchestration import runtime_bridge
-from tatai.core import archive_bridge, final_gate, final_gate_evidence, goal_anchor, goal_ledger, hook_bridge, probe_wait, proposal_review, review_guard, schedule_store, step_state_sensor, team_policy, teams
+from tatai.core import archive_bridge, compliance_sanitizer, final_gate, final_gate_evidence, goal_anchor, goal_ledger, hook_bridge, probe_wait, proposal_review, review_guard, schedule_store, step_state_sensor, team_policy, teams
 from tatai.core.convergence_guard import (
     ConvergenceTracker as _ConvergenceTracker,
     _BENIGN_FAILURE_PHRASE_RE,
@@ -2839,8 +2839,8 @@ def _mark_session_aiden_degraded(root_sid, *, channel=None, model=None, reason=N
 
 def _is_non_recoverable_aiden_policy_reason(reason):
     """Gateway liveness cannot establish recovery from a policy rejection."""
-    text = str(reason or '').lower()
-    return any(marker in text for marker in ('409', '隐私合规', 'privacy', 'compliance'))
+    return (compliance_sanitizer.is_privacy_compliance_error(reason)
+            or str(reason or '').strip().lower() in {'privacy rejection', 'compliance'})
 
 
 def _reconcile_session_aiden_recovery_for_new_turn(root_sid):
@@ -3340,6 +3340,8 @@ _CHROME_DEVTOOLS_READONLY_TOOL_RE = re.compile(
 
 
 def _is_company_fallback_eligible_error(exc, safe_error, channel):
+    if compliance_sanitizer.is_privacy_compliance_error(getattr(exc, '_raw_compliance_error', exc)):
+        return False
     if isinstance(exc, _ReadonlyCodexFailover):
         return False
     if _is_thread_safety_policy_error(exc) or app_server_bridge.is_payload_or_context_overflow_error(exc):
@@ -6136,7 +6138,7 @@ def _is_thread_safety_policy_error(exc_or_text):
     return bool(text and _THREAD_SAFETY_POLICY_ERROR_RE.search(text))
 
 
-def _read_codex_rollout_last_error(board, worker_sid):
+def _read_codex_rollout_last_error(board, worker_sid, *, _raw=False):
     """Inspect the tail of a Codex rollout file for an error on the latest completed/aborted turn."""
     if not worker_sid:
         return ''
@@ -6180,7 +6182,7 @@ def _read_codex_rollout_last_error(board, worker_sid):
                 return ''
             continue
         if isinstance(raw_err, str):
-            return raw_err.strip()[:300]
+            return raw_err.strip() if _raw else compliance_sanitizer.redact_compliance_error(raw_err.strip())[:300]
         if isinstance(raw_err, dict):
             msg, code_str, http_status = app_server_bridge._extract_codex_error_details(raw_err)
             if not msg and not code_str and http_status is None:
@@ -6194,7 +6196,8 @@ def _read_codex_rollout_last_error(board, worker_sid):
                 parts.append(f'HTTP {http_status}')
             if code_str and code_str.lower() != 'other' and code_str not in msg:
                 parts.append(f'({code_str})')
-            return ' '.join(parts).strip()[:300]
+            text = ' '.join(parts).strip()
+            return text if _raw else compliance_sanitizer.redact_compliance_error(text)[:300]
         return ''
     return ''
 
@@ -6202,7 +6205,7 @@ def _read_codex_rollout_last_error(board, worker_sid):
 _STALE_ANTIGRAVITY_UNDELIVERED_MARKER = 'Antigravity 原会话底层转录已过期或消息未投递'
 
 
-def _resolve_worker_empty_reply_error(board, worker_sid, host):
+def _resolve_worker_empty_reply_error(board, worker_sid, host, *, _raw=False):
     """Recover the underlying host error when a worker finishes with an empty reply."""
     if not worker_sid:
         return ''
@@ -6212,12 +6215,12 @@ def _resolve_worker_empty_reply_error(board, worker_sid, host):
         if not f_err:
             f_err = str(wtask.get('last_error') or '').strip()
     if not f_err and host == 'codex':
-        f_err = _read_codex_rollout_last_error(board, worker_sid)
+        f_err = _read_codex_rollout_last_error(board, worker_sid, _raw=_raw)
         if f_err:
             with board.lock:
                 task = (getattr(board, 'sessions', None) or {}).get(worker_sid)
                 if isinstance(task, dict) and not task.get('last_error'):
-                    task['last_error'] = f_err[:300]
+                    task['last_error'] = compliance_sanitizer.redact_compliance_error(f_err)[:300]
     elif not f_err and host == 'antigravity':
         native_id = str(wtask.get('native_session_id') or '').strip()
         if (
@@ -6231,7 +6234,16 @@ def _resolve_worker_empty_reply_error(board, worker_sid, host):
                 task = (getattr(board, 'sessions', None) or {}).get(worker_sid)
                 if isinstance(task, dict) and not task.get('last_error'):
                     task['last_error'] = f_err[:300]
-    return f_err
+    safe_error = compliance_sanitizer.redact_compliance_error(f_err)
+    if safe_error != f_err:
+        with board.lock:
+            task = board.sessions.get(worker_sid)
+            if isinstance(task, dict):
+                task['last_error'] = safe_error[:300]
+            followup = board.followups.get(worker_sid)
+            if isinstance(followup, dict) and followup.get('error'):
+                followup['error'] = safe_error
+    return f_err if _raw else safe_error
 
 
 def _fresh_worker_had_progress(board, worker_sid):
@@ -6381,6 +6393,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
             return None
 
         current_instruction = instruction_text
+        compliance_sanitized_retried = False
         cand_idx = 0
         while cand_idx < len(candidates):
             stop_event = kwargs.get('stop_event')
@@ -6451,8 +6464,64 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                     _check_step_cancellation(stop_event, step_kwargs.get('cancel_event'))
                     if isinstance(exc, InterruptedError):
                         raise
-                    safe_error = app_server_bridge.redact_codex_error(str(exc))
+                    raw_error = getattr(exc, '_raw_compliance_error', str(exc))
+                    safe_error = app_server_bridge.redact_codex_error(compliance_sanitizer.redact_compliance_error(raw_error))
                     detail = ' '.join(safe_error.split())[:120]
+                    if compliance_sanitizer.is_privacy_compliance_error(raw_error):
+                        failed_wsid = getattr(exc, '_failed_worker_sid', None)
+                        baseline = getattr(exc, '_failed_baseline_count', 0)
+                        failed_cwd = getattr(exc, '_failed_cwd', '') or step_kwargs.get('cwd') or ''
+                        with board.lock:
+                            failed_session = board.sessions.get(failed_wsid)
+                            if isinstance(failed_session, dict):
+                                failed_session['last_error'] = safe_error[:300]
+                        progress = _classify_company_fallback_progress(
+                            board, failed_wsid, baseline, exec_role, failed_cwd,
+                        )
+                        hint = '请直接回复跳过或替换材料的方案，或 @deepseek 改用公司一方合规模型处理。'
+                        if progress['state'] == 'ambiguous_external_write':
+                            raise _company_pause(team_cfg, exec_role,
+                                '隐私合规拦截；前序存在在途或外部写操作，请先核验真实回执，禁止自动重跑',
+                                recovery_mode='manual', pause_title='隐私合规拦截 · 需确认处理意见',
+                                resume_hint='请先核对外部操作的真实结果，再确认如何继续。') from None
+                        diagnosis = {}
+                        if (not compliance_sanitized_retried and not workflow_actor
+                                and not compliance_sanitizer.is_first_party_compliance_channel(channel)):
+                            compliance_sanitized_retried = True
+                            diagnosis = compliance_sanitizer.diagnose_and_sanitize_compliance_block(
+                                board, team_cfg, cwd=failed_cwd, worker_sid=failed_wsid,
+                                baseline_count=baseline, raw_error=raw_error,
+                                instruction_text=current_instruction, role_name=exec_role.get('name') or '',
+                            )
+                            _check_step_cancellation(stop_event, step_kwargs.get('cancel_event'))
+                        refs = diagnosis.get('excluded_refs') or ()
+                        clean = lambda text: app_server_bridge.redact_codex_error(
+                            compliance_sanitizer.redact_compliance_refs(text, excluded_refs=refs))
+                        verdict = diagnosis.get('verdict') if diagnosis.get('ok') else 'uncertain'
+                        if verdict in {'removable', 'required'}:
+                            note = clean(f"@{exec_role.get('mention') or exec_role['id']} 隐私合规诊断："
+                                         f"{diagnosis.get('trigger_summary') or '敏感引用已隔离'}。"
+                                         + ('已清理并换新线程重试一次。' if verdict == 'removable' else '任务刚需材料，已暂停询问处理意见。'))
+                            try:
+                                teams.append_ledger_entry(root_sid, 'system', note, role_id=exec_role.get('id'),
+                                    meta={'kind': 'compliance_sanitize_retry' if verdict == 'removable' else 'compliance_required_pause',
+                                          'reason': clean(diagnosis.get('trigger_summary') or '')})
+                                board.bump_event_seq()
+                            except Exception:
+                                _LOG.warning('Unable to record compliance diagnosis for role %s', exec_role.get('id'))
+                        if verdict == 'removable':
+                            current_instruction = clean(f"{diagnosis['handoff_prefix']}\n\n{current_instruction}")
+                            if progress['state'] == 'verified_resume' and progress.get('handoff_prefix'):
+                                current_instruction = clean(f"{progress['handoff_prefix']}\n\n{current_instruction}")
+                            step_kwargs.update(force_rotate_reason='compliance_policy_reset', resume_attach=None,
+                                               compliance_excluded_refs=refs)
+                            continue
+                        reason = clean(diagnosis.get('trigger_summary') or diagnosis.get('error')
+                                       or '隐私合规拦截，线程已隔离；无法安全清理或清理重跑后仍被拦截')
+                        hint = clean(f"{diagnosis.get('user_question') or ''} {hint}").strip()
+                        raise _company_pause(team_cfg, exec_role, reason, recovery_mode='manual',
+                            pause_title=('隐私合规拦截 · 已暂停' if diagnosis and verdict == 'uncertain'
+                                         else '隐私合规拦截 · 需确认处理意见'), resume_hint=hint) from None
                     if app_server_bridge.is_payload_or_context_overflow_error(exc):
                         if (
                             not overflow_fresh_retried
@@ -7294,6 +7363,7 @@ def _execute_role_attempt(
     force_fresh=False,
     session_mode=None,
     force_rotate_reason=None,
+    compliance_excluded_refs=(),
     direct_user_target=False,
     parallel_group=False,
     defer_commit=False,
@@ -7480,14 +7550,17 @@ def _execute_role_attempt(
         )
     can_rotate = not (is_coordinator or is_root_worker)
     if (
-        existing_worker is not None and not is_workflow_actor and not is_root_worker
+        existing_worker is not None and not is_workflow_actor
+        and (not is_root_worker or force_rotate_reason == 'compliance_policy_reset')
         and force_rotate_reason
     ):
         existing_worker = None
         session_rotated = True
         rotation_reason = force_rotate_reason
+        if rotation_reason == 'compliance_policy_reset':
+            is_root_worker = False
     elif (
-        existing_worker is not None and not is_workflow_actor and not is_root_worker
+        existing_worker is not None and not is_workflow_actor
     ):
         wsid = existing_worker['worker_session_id']
         with board.lock:
@@ -7502,11 +7575,16 @@ def _execute_role_attempt(
             and (not wsession or wstatus != 'completed')
         ):
             prev_last_error = _read_codex_rollout_last_error(board, wsid)
-        if _is_thread_safety_policy_error(prev_last_error):
+        if compliance_sanitizer.is_privacy_compliance_error(prev_last_error):
+            existing_worker = None
+            is_root_worker = False
+            session_rotated = True
+            rotation_reason = 'compliance_policy_reset'
+        elif not is_root_worker and _is_thread_safety_policy_error(prev_last_error):
             existing_worker = None
             session_rotated = True
             rotation_reason = 'safety_policy_reset'
-        elif app_server_bridge.is_payload_or_context_overflow_error(prev_last_error):
+        elif not is_root_worker and app_server_bridge.is_payload_or_context_overflow_error(prev_last_error):
             existing_worker = None
             session_rotated = True
             rotation_reason = 'payload_overflow_reset'
@@ -7819,6 +7897,10 @@ def _execute_role_attempt(
     full_prompt = worktree_deploy_prompt(
         full_prompt, checkout, board=board, allow_auto_merge=allow_auto_deploy, allow_auto_deploy=allow_auto_deploy,
     )
+    if rotation_reason == 'compliance_policy_reset' or compliance_excluded_refs:
+        # Shared ledger/delta context must not reintroduce the retired thread's references.
+        full_prompt = compliance_sanitizer.redact_compliance_refs(full_prompt, excluded_refs=compliance_excluded_refs)
+        instruction_text = compliance_sanitizer.redact_compliance_refs(instruction_text, excluded_refs=compliance_excluded_refs)
     if is_coordinator:
         ledger = goal_ledger.get_session_ledger(root_sid)
         progress = ledger['north_star_progress_turns']
@@ -8266,12 +8348,15 @@ def _execute_role_attempt(
     if truncated:
         _LOG.warning("Discarded a replayed host envelope in team %s role %s", root_sid, role['id'])
     if not canceled and not raw_reply.strip():
-        f_err = _resolve_worker_empty_reply_error(board, worker_sid, host)
+        raw_error = _resolve_worker_empty_reply_error(board, worker_sid, host, _raw=True)
+        f_err = compliance_sanitizer.redact_compliance_error(raw_error)
         detail = f'（底层错误：{f_err}）' if f_err else ''
         err = RuntimeError(
             f"角色「{role['name']}」（@{role['mention']}）执行结束但未返回任何有效内容{detail}，协同流程已终止，请重试或检查该宿主日志。"
         )
         _attach_failed_worker_context(err, worker_sid, baseline_count, cwd)
+        if compliance_sanitizer.is_privacy_compliance_error(raw_error):
+            err._raw_compliance_error = raw_error
         if (
             not is_reused_worker and not attached
             and app_server_bridge.is_payload_or_context_overflow_error(f_err or err)

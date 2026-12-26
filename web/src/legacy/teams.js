@@ -2242,19 +2242,21 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
     divider.append(label);
     return divider;
   }
-  if (tm.kind === 'company_channel_fallback' || tm.kind === 'payload_overflow_fresh_retry') {
+  if (tm.kind === 'company_channel_fallback' || tm.kind === 'payload_overflow_fresh_retry' || tm.kind === 'compliance_sanitize_retry') {
     const row = document.createElement('div');
     row.className = 'team-mode-divider';
     row.dataset.noticeKind = tm.kind;
     const label = document.createElement('strong');
-    label.textContent = tm.kind === 'company_channel_fallback' ? '公司渠道自动降级' : '请求超限 · 同渠道换新重试';
+    label.textContent = tm.kind === 'company_channel_fallback' ? '公司渠道自动降级'
+      : tm.kind === 'compliance_sanitize_retry' ? '合规清理 · 换新重试' : '请求超限 · 同渠道换新重试';
     const summary = document.createElement('span');
     const reset = Number(tm.reset_at);
     const resetDate = new Date(reset < 1e12 ? reset * 1000 : reset);
     const recovery = reset > 0 && Number.isFinite(resetDate.getTime()) ? ` · 预计回切 ${resetDate.toLocaleString()}` : '';
     summary.textContent = tm.kind === 'company_channel_fallback'
       ? ` ${tm.from_model || '主通道'} → ${tm.to_model || '备用通道'}${recovery}${item.text ? ` · ${item.text}` : ''}`
-      : ` ${item.text || tm.reason || '使用干净新线程继续本步'}`;
+      : ` ${item.text || tm.reason || (tm.kind === 'compliance_sanitize_retry'
+        ? '已由一方合规模型清理敏感引用并换新线程继续' : '使用干净新线程继续本步')}`;
     row.append(label, summary);
     return row;
   }
