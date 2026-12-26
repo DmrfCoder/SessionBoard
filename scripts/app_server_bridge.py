@@ -975,7 +975,7 @@ def aiden_gateway_models(existing_ids=()):
         out.append({
             "id": mid,
             "name": f"{display} (Aiden)",
-            "efforts": ["low", "medium", "high", "xhigh"],
+            "efforts": ["low", "medium", "high", "xhigh", "max"],
             "default_effort": item.get("reasoning_effort") or "high",
             "model_provider": "aiden_gw",
         })

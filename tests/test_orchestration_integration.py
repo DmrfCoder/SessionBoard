@@ -61,6 +61,18 @@ class OrchestrationIntegrationTests(unittest.TestCase):
     def invoke(self, name, arguments, token=None):
         return bridge.invoke_control(token or self.token, name, arguments)
 
+    def test_structured_dispatch_cannot_invoke_manual_only_role(self):
+        manual = next(p for p in teams.default_seed_presets() if p['id'] == 'tiered-dev-company')['roles'][-1]
+        cfg = dict(self.cfg, roles=[*self.cfg['roles'], manual])
+        result = self.invoke('tower_dispatch_tasks', {'tasks': [self.task() | dict(target_role='deepseek')]})
+        self.assertTrue(result['ok'], result)
+        intents = bridge.finish_step_control_session(self.token, self.run_id)
+        output = bridge.project_control_intents(intents, cfg)
+        self.assertEqual(output['delegations'], [])
+        self.assertEqual(output['dag_nodes'], [])
+        self.assertEqual(output['delegation_diagnostics'], [
+            {'reason': '角色 @deepseek 仅限用户手动 @ 触发，禁止自动派单'}])
+
     def test_extended_dispatch_projection_and_probe_defaults(self):
         self.assertTrue(self.invoke('tower_dispatch_tasks', {'tasks': [self.task(
             effort='high', effort_reason='complex', level='L3-1', fallback_cli=True,

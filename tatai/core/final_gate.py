@@ -228,7 +228,7 @@ def _iter_company_role_candidates(
     candidates = []
     seen = set()
     for role in teams.active_roles(team_cfg):
-        if not role.get('enabled', True):
+        if not role.get('enabled', True) or teams.is_manual_only_role(role):
             continue
         host = role.get('host')
         for channel in teams.role_company_channel_targets(role):

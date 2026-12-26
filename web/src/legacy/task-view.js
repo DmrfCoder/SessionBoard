@@ -127,10 +127,87 @@ function renderDetailDispatchSource(task){
   el.textContent='';el.appendChild(chip);el.dataset.sig=sig;el.hidden=false
 }
 
+const TOPIC_URL_SENSITIVE_KEYS=['token','secret','password','credential','signature'];
+
+function safeTopicSourceUrl(raw){
+  if(typeof raw!=='string')return null;
+  if(!raw||raw.length>1000)return null;
+  if(/[\s\x00-\x1f\x7f-\x9f]/.test(raw))return null;
+  try{
+    const url=new URL(raw);
+    if((url.protocol!=='http:'&&url.protocol!=='https:')||!url.hostname)return null;
+    if(url.username||url.password)return null;
+    for(const key of url.searchParams.keys()){
+      const lower=String(key||'').toLowerCase();
+      if(TOPIC_URL_SENSITIVE_KEYS.some(word=>lower.includes(word)))return null
+    }
+    if(url.hash&&url.hash.includes('=')){
+      const fragParams=new URLSearchParams(url.hash.replace(/^#[?#]?/,''));
+      for(const key of fragParams.keys()){
+        const lower=String(key||'').toLowerCase();
+        if(TOPIC_URL_SENSITIVE_KEYS.some(word=>lower.includes(word)))return null
+      }
+    }
+    return raw
+  }catch(e){return null}
+}
+
+function detailTopicMetricsText(task){
+  if(!task)return '';
+  const bits=[];
+  if(typeof compactRowContextAlert==='function'){
+    const alert=compactRowContextAlert(task);
+    if(alert){
+      const short=typeof contextTokensShort==='function'?contextTokensShort(alert.tokens):Math.round(alert.tokens/1000)+'K';
+      bits.push('上下文 '+short+(alert.coldCache?' · 已冷':''))
+    }
+  }
+  if(Number.isFinite(task.last_turn_tokens)){
+    bits.push(typeof compactTokens==='function'?compactTokens(task.last_turn_tokens):String(task.last_turn_tokens)+' tok')
+  }
+  if(Number.isFinite(task.last_turn_duration_ms)){
+    bits.push(typeof durationText==='function'?durationText(task.last_turn_duration_ms):Math.max(1,Math.round(task.last_turn_duration_ms/1000))+'s')
+  }
+  return bits.join(' · ')
+}
+
+function groupSiblingSessions(task){
+  const gid=String(task?.group_id||'').trim();
+  if(!gid||typeof tasks==='undefined'||!Array.isArray(tasks))return [];
+  return tasks
+    .filter(item=>item&&!item.board_archived&&item.is_repo_integrator!==true&&String(item.group_id||'').trim()===gid)
+    .sort((a,b)=>{
+      const pa=typeof isGroupTaskPending==='function'&&isGroupTaskPending(a)?1:0;
+      const pb=typeof isGroupTaskPending==='function'&&isGroupTaskPending(b)?1:0;
+      if(pa!==pb)return pb-pa;
+      const ra=typeof isGroupTaskRunning==='function'&&isGroupTaskRunning(a)?1:0;
+      const rb=typeof isGroupTaskRunning==='function'&&isGroupTaskRunning(b)?1:0;
+      if(ra!==rb)return rb-ra;
+      const ta=typeof promptTime==='function'?promptTime(a):Number(a.updated_at||a.last_activity_at||0);
+      const tb=typeof promptTime==='function'?promptTime(b):Number(b.updated_at||b.last_activity_at||0);
+      return tb-ta||String(a.session_id||'').localeCompare(String(b.session_id||''))
+    })
+}
+
+function openNewGroupTopic(task){
+  if(!task||typeof openNewTask!=='function')return;
+  const host=task.team?.enabled?'team':(task.provider||'codex');
+  const root=String(task.cwd||task.project_root||'').trim();
+  const cleanGName=typeof safeCleanGroupName==='function'?safeCleanGroupName(task.group_name,task.group_id):(task.group_name||task.group_id||'');
+  const safeUrl=safeTopicSourceUrl(task.source_url);
+  const topicMeta={};
+  if(task.group_id)topicMeta.group_id=task.group_id;
+  if(cleanGName)topicMeta.group_name=cleanGName;
+  if(task.source_kind)topicMeta.source_kind=task.source_kind;
+  if(safeUrl)topicMeta.source_url=safeUrl;
+  openNewTask({host,root,topicMeta:Object.keys(topicMeta).length?topicMeta:null})
+}
+
 function renderDetailTopicBar(task){
   const bar=typeof $==='function'?$('detail-topic-bar'):null;
   if(!bar)return;
-  const hasTopic=!!(task&&(task.group_id||task.group_name||task.topic_key||task.topic_title||task.source_kind||task.summary_one_liner));
+  const safeUrl=task?safeTopicSourceUrl(task.source_url):null;
+  const hasTopic=!!(task&&(task.group_id||task.group_name||task.topic_key||task.topic_title||task.source_kind||task.summary_one_liner||safeUrl));
   if(!hasTopic){
     if(!bar.hidden||bar.dataset.sig){
       bar.hidden=true;
@@ -139,10 +216,38 @@ function renderDetailTopicBar(task){
     }
     return
   }
-  const sig=JSON.stringify([task.session_id,task.group_id||'',task.group_name||'',task.topic_key||'',task.topic_title||'',task.source_kind||'',task.summary_one_liner||'']);
+  const guest=typeof isShareGuest==='function'&&isShareGuest();
+  const cleanGName=(task.group_id||task.group_name)
+    ?(typeof safeCleanGroupName==='function'?safeCleanGroupName(task.group_name,task.group_id):String(task.group_name||task.group_id||'').trim())
+    :'';
+  const cleanTitle=(typeof safeCleanTopicTitle==='function'?safeCleanTopicTitle(task,cleanGName):(task.topic_title||task.topic_key||task.title||''));
+  const metricsText=detailTopicMetricsText(task);
+  const siblings=groupSiblingSessions(task);
+  const sibSig=siblings.map(s=>[
+    s.session_id,
+    typeof safeCleanTopicTitle==='function'?safeCleanTopicTitle(s,cleanGName):(s.topic_title||s.title||''),
+    typeof groupTaskAttentionState==='function'?groupTaskAttentionState(s):(s.status||''),
+  ]);
+  const sig=JSON.stringify([
+    task.session_id,task.group_id||'',cleanGName,task.topic_key||'',cleanTitle,
+    task.source_kind||'',task.summary_one_liner||'',safeUrl||'',metricsText,guest?1:0,sibSig,
+  ]);
   if(bar.dataset.sig===sig)return;
-  const items=[];
-  if(task.group_id||task.group_name){
+
+  const mainRow=document.createElement('div');
+  mainRow.className='detail-topic-main';
+
+  const breadcrumb=document.createElement('div');
+  breadcrumb.className='detail-topic-breadcrumb';
+  const crumbs=[];
+  const srcLabel=typeof taskSourceKindLabel==='function'?taskSourceKindLabel(task.source_kind):'';
+  if(srcLabel){
+    const src=document.createElement('span');
+    src.className='detail-topic-source';
+    src.textContent=srcLabel;
+    crumbs.push(src)
+  }
+  if(cleanGName){
     const gbtn=document.createElement(task.group_id?'button':'span');
     gbtn.className='detail-topic-group';
     if(task.group_id){
@@ -150,46 +255,124 @@ function renderDetailTopicBar(task){
       gbtn.title='切换到该群的话题列表（'+task.group_id+'）';
       gbtn.addEventListener('click',()=>{if(typeof jumpToGroup==='function')jumpToGroup(task.group_id)})
     }
-    gbtn.textContent=task.group_name||task.group_id;
-    items.push(gbtn)
+    gbtn.textContent=cleanGName;
+    crumbs.push(gbtn)
   }
-  const srcLabel=typeof taskSourceKindLabel==='function'?taskSourceKindLabel(task.source_kind):'';
-  if(srcLabel){
-    const src=document.createElement('span');
-    src.className='detail-topic-source';
-    src.textContent=srcLabel;
-    items.push(src)
-  }
-  if(task.topic_title||task.topic_key){
+  if(cleanTitle||task.topic_key){
     const topic=document.createElement('span');
     topic.className='detail-topic-title';
-    topic.textContent=task.topic_title||task.topic_key;
+    topic.textContent=cleanTitle||task.topic_key;
     if(task.topic_key)topic.title='topic_key: '+task.topic_key;
-    items.push(topic)
+    else topic.title=cleanTitle;
+    crumbs.push(topic)
   }
-  if(task.summary_one_liner){
-    const sum=document.createElement('span');
-    sum.className='detail-topic-summary';
-    sum.textContent=task.summary_one_liner;
-    sum.title=task.summary_one_liner;
-    items.push(sum)
+  crumbs.forEach((node,idx)=>{
+    if(idx>0){
+      const sep=document.createElement('span');
+      sep.className='detail-topic-crumb-sep';
+      sep.setAttribute('aria-hidden','true');
+      sep.textContent='›';
+      breadcrumb.append(sep)
+    }
+    breadcrumb.append(node)
+  });
+
+  const actions=document.createElement('div');
+  actions.className='detail-topic-actions';
+  if(metricsText){
+    const metrics=document.createElement('span');
+    metrics.className='detail-topic-metrics';
+    metrics.textContent=metricsText;
+    metrics.title=metricsText;
+    actions.append(metrics)
+  }
+  if(safeUrl){
+    const link=document.createElement('a');
+    link.className='detail-topic-source-link';
+    link.href=safeUrl;
+    link.target='_blank';
+    link.rel='noopener noreferrer';
+    link.textContent=typeof uiText==='function'?uiText('sidebar.openSourceUrl','↗ 打开原对话'):'↗ 打开原对话';
+    link.title=safeUrl;
+    actions.append(link)
+  }
+  if(!guest&&task.group_id){
+    const newBtn=document.createElement('button');
+    newBtn.type='button';
+    newBtn.className='detail-topic-new-btn';
+    newBtn.textContent=typeof uiText==='function'?uiText('sidebar.newGroupTopic','＋ 本群新话题'):'＋ 本群新话题';
+    newBtn.title='在「'+(cleanGName||task.group_id)+'」下新建话题会话';
+    newBtn.addEventListener('click',()=>openNewGroupTopic(task));
+    actions.append(newBtn)
   }
   if(task.session_id){
     const copyBtn=document.createElement('button');
     copyBtn.type='button';
     copyBtn.id='detail-topic-copy-id';
     copyBtn.className='detail-topic-copy-id';
-    copyBtn.textContent='复制 session_id';
+    const copyLabel=typeof uiText==='function'?uiText('sidebar.copySessionId','复制 ID'):'复制 ID';
+    const copiedLabel=typeof uiText==='function'?uiText('sidebar.copiedSessionId','已复制 ID'):'已复制 ID';
+    copyBtn.textContent=copyLabel;
     copyBtn.title='复制完整会话 ID：'+task.session_id;
     copyBtn.addEventListener('click',async()=>{
       const ok=typeof copyText==='function'?await copyText(task.session_id):false;
-      copyBtn.textContent=ok?'已复制 ID':'复制失败';
+      copyBtn.textContent=ok?copiedLabel:'复制失败';
       clearTimeout(copyBtn.resetTimer);
-      copyBtn.resetTimer=setTimeout(()=>{copyBtn.textContent='复制 session_id'},900)
+      copyBtn.resetTimer=setTimeout(()=>{copyBtn.textContent=copyLabel},900)
     });
-    items.push(copyBtn)
+    actions.append(copyBtn)
   }
-  bar.replaceChildren(...items);
+
+  mainRow.append(breadcrumb,actions);
+  const rows=[mainRow];
+
+  if(task.summary_one_liner){
+    const sum=document.createElement('div');
+    sum.className='detail-topic-summary';
+    sum.textContent=task.summary_one_liner;
+    sum.title=task.summary_one_liner;
+    rows.push(sum)
+  }
+
+  if(siblings.length>=2){
+    const switcher=document.createElement('div');
+    switcher.className='detail-topic-switcher';
+    switcher.setAttribute('role','navigation');
+    switcher.setAttribute('aria-label',typeof uiText==='function'?uiText('sidebar.groupSiblingTopics','本群话题'):'本群话题');
+    const swLabel=document.createElement('span');
+    swLabel.className='detail-topic-switcher-label';
+    swLabel.textContent=typeof uiText==='function'?uiText('sidebar.groupSiblingTopics','本群话题'):'本群话题';
+    const swList=document.createElement('div');
+    swList.className='detail-topic-switcher-list';
+    for(const sib of siblings){
+      const isActive=sib.session_id===task.session_id;
+      const st=typeof groupTaskAttentionState==='function'?groupTaskAttentionState(sib):(sib.status==='running'?'running':sib.unread?'unread':'done');
+      const pill=document.createElement('button');
+      pill.type='button';
+      pill.className='detail-topic-pill'+(isActive?' is-active':'')+(st==='pending'?' is-pending':st==='running'?' is-running':st==='unread'?' is-unread':'');
+      pill.dataset.sessionId=sib.session_id;
+      if(isActive)pill.setAttribute('aria-current','true');
+      const dot=document.createElement('span');
+      dot.className='detail-topic-pill-dot is-'+st;
+      dot.setAttribute('aria-hidden','true');
+      const textEl=document.createElement('span');
+      textEl.className='detail-topic-pill-text';
+      const sibTitle=typeof safeCleanTopicTitle==='function'?safeCleanTopicTitle(sib,cleanGName):(sib.topic_title||sib.title||sib.session_id.slice(0,8));
+      textEl.textContent=sibTitle;
+      pill.title=sibTitle;
+      pill.append(dot,textEl);
+      pill.addEventListener('click',()=>{
+        if(sib.session_id===task.session_id)return;
+        if(typeof navigateToTask==='function')navigateToTask(sib.session_id,true);
+        else if(typeof select==='function')select(sib.session_id,true)
+      });
+      swList.append(pill)
+    }
+    switcher.append(swLabel,swList);
+    rows.push(switcher)
+  }
+
+  bar.replaceChildren(...rows);
   bar.dataset.sig=sig;
   bar.hidden=false
 }

@@ -327,7 +327,9 @@ function startDraft(preset,pendingDraft=null){
         team:!hostChanged&&saved?.team?JSON.parse(JSON.stringify(saved.team)):null,
         teamDetailsExpanded:false,teamCustomized:!hostChanged&&!!saved?.teamCustomized,refCount:saved?.refCount||0,
         worktree:(!saved||hasWorktreeOverride)?worktree||null:null,
-        savedWorktree:saved&&!hasWorktreeOverride?saved:null,sending:false,error:''
+        savedWorktree:saved&&!hasWorktreeOverride?saved:null,
+        topicMeta:preset?.topicMeta&&typeof preset.topicMeta==='object'?{...preset.topicMeta}:null,
+        sending:false,error:''
       };
       if(worktree&&!draft.worktree&&typeof disposeWorktreeChoice==='function')disposeWorktreeChoice(worktree);
       $('prompt').value=promptDrafts.load('new:'+root);
@@ -554,6 +556,11 @@ async function sendDraft(){
     if(!stillCurrent())throw Error('电脑已切换，请切回原电脑重试创建');
     const target=draftTarget(d);
     const body={...target,prompt:text,host:d.host,draftId:d.id,image_ids:imageIds};
+    if(d.topicMeta&&typeof d.topicMeta==='object'){
+      for(const field of ['group_id','group_name','source_kind','source_url']){
+        if(typeof d.topicMeta[field]==='string'&&d.topicMeta[field].trim())body[field]=d.topicMeta[field].trim()
+      }
+    }
     if(refs.length)body.referenced_sessions=refs.map(ref=>({session_id:ref.session_id}));
     if(d.host==='team'&&d.team){body.team=d.team;if(typeof rememberLastTeamPresetId==='function')rememberLastTeamPresetId(d.team.id)}
     if(d.host==='codex'||d.host==='claude'||(d.host==='antigravity'&&antigravityUsesCli())){

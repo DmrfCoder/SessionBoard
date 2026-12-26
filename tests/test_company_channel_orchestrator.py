@@ -13,6 +13,8 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from tatai.core import team_orchestrator as orchestrator, teams
+from app_server_bridge import BridgeError
+from app_native_bridge import NativeUnavailable
 
 
 class CompanyChannelOrchestratorTests(unittest.TestCase):
@@ -35,6 +37,7 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
             lock=threading.RLock(), sessions={}, followups={}, bump_event_seq=Mock(), update_followup=Mock(),
         )
         self.enterContext(patch.object(orchestrator, '_is_codex_cli_available', return_value=True))
+        self.enterContext(patch.object(orchestrator.app_server_bridge, 'resolve_aiden_model_availability', return_value={'available': True}))
         self.gateway = self.enterContext(patch.object(
             orchestrator.app_server_bridge, 'resolve_aiden_gemini_route', return_value={'available': True},
         ))
@@ -52,6 +55,22 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
     def execute(self, role, **kwargs):
         return orchestrator._execute_role_step(self.board, 'root', self.cfg, role, '验证', **kwargs)
 
+    def test_manual_company_role_keeps_max_and_never_gets_personal_app_exemption(self):
+        role = self.roles['deepseek']
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                self.assertEqual(orchestrator._normalize_codex_model_effort(
+                    self.board, role['model'], role['effort'], role=role if explicit else None),
+                    (role['model'], 'max'))
+        with patch.object(orchestrator, '_execute_role_attempt') as attempt:
+            self.execute(dict(role, harness='app'), harness_override='app')
+            executed = attempt.call_args.args[3]
+            self.assertEqual((executed['host'], executed['harness'], executed['model'], executed['model_provider'],
+                              executed['effort']), ('codex', 'cli', role['model'], 'aiden_gw', 'max'))
+            self.assertEqual(attempt.call_args.kwargs['harness_override'], 'cli')
+            self.assertTrue(executed['manual_only'])
+            self.assertNotIn('fallback_channels', executed)
+
     def test_role_channels_pass_to_execution_and_operator_forces_cli(self):
         expected_models = {
             '3-1': 'aiden_gw/gemini-4-neon',
@@ -59,15 +78,17 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
             '2-1': 'aiden_gw/gpt-6.1-sol',
             '1-2': 'aiden_gw/gpt-6.1-sol',
             'qa': 'aiden_gw/gpt-6.1-sol',
-            'operator': 'aiden_gw/gpt-6.1-terra',
+            'operator': 'gpt-6.1-terra',
         }
         for role_id, expected_model in expected_models.items():
-            with self.subTest(role=role_id), patch.object(orchestrator, '_execute_role_attempt') as attempt:
+            with (self.subTest(role=role_id), patch.object(orchestrator, '_execute_role_attempt') as attempt,
+                  patch.object(orchestrator, '_company_personal_app_preflight', return_value=(
+                      {'model_provider': 'codex_app', 'codex_profile': '', 'wire_model': expected_model}, '', None))):
                 self.execute(dict(self.roles[role_id], harness='app'), harness_override='app')
                 role = attempt.call_args.args[3]
-                self.assertEqual((role['host'], role['harness']), ('codex', 'cli'))
-                self.assertEqual(attempt.call_args.kwargs['harness_override'], 'cli')
-                self.assertEqual(role['model_provider'], 'aiden_gw')
+                self.assertEqual((role['host'], role['harness']), ('codex', 'app' if role_id == 'operator' else 'cli'))
+                self.assertEqual(attempt.call_args.kwargs['harness_override'], role['harness'])
+                self.assertEqual(role['model_provider'], '' if role_id == 'operator' else 'aiden_gw')
                 self.assertEqual(role['model'], expected_model)
 
     def test_worker_bridge_uses_profile_for_creation_and_followup(self):
@@ -75,9 +96,10 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         ark_fallback_role = orchestrator._company_role_candidates(self.cfg, self.roles['2-1'])[1]
         cases = [
             ('3-1', dict(self.roles['3-1'], harness='app'), 'aiden_gw', None),
+            ('deepseek', dict(self.roles['deepseek'], harness='app'), 'aiden_gw', None),
             ('2-2', dict(self.roles['2-2'], harness='app'), 'aiden_gw', None),
             ('2-1', dict(self.roles['2-1'], harness='app'), 'aiden_gw', None),
-            ('operator', dict(self.roles['operator'], harness='app'), 'aiden_gw', None),
+            ('operator-cli-fallback', orchestrator._company_role_candidates(self.cfg, self.roles['operator'])[1], 'aiden_gw', None),
             ('2-1-ark-fallback', dict(ark_fallback_role, harness='app'), None, ('ark-coding-plan', 'gpt-6.2-sol')),
         ]
         for label, role, expect_provider, expect_ark in cases:
@@ -107,6 +129,9 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
                     opts = launch.call_args.kwargs
                     if expect_provider:
                         self.assertEqual(opts['model_provider'], expect_provider)
+                        if label == 'deepseek':
+                            self.assertEqual(opts['model'], 'aiden_gw/ark-deepseek-v4.1-flash-1214')
+                            self.assertEqual(opts['effort'], 'max')
                     else:
                         self.assertEqual((opts['codex_profile'], opts['model']), expect_ark)
 
@@ -202,7 +227,7 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
             ready = orchestrator._poll_native_resume(self.board, {'root': cp}, set())
             self.assertTrue(ready)
             orchestrator._poll_native_resume(self.board, {'root': cp}, ready)
-            self.assertEqual(start.call_args.kwargs['harness_override'], 'cli')
+            self.assertIsNone(start.call_args.kwargs['harness_override'])
             desktop.assert_not_called()
 
     def test_company_research_and_worker_bucket_isolation(self):
@@ -574,7 +599,7 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         self.assertEqual(res, expected)
         self.assertEqual(attempt.call_count, 2)
         second_instr = attempt.call_args_list[1].args[4]
-        self.assertIn('【公司渠道降级续跑交接】前序 Aiden 通道已执行以下已确认动作，请先核对当前工作区与文件最新状态，切勿重复已落地改动，仅补齐未完成项。', second_instr)
+        self.assertIn('【公司渠道降级续跑交接】前序通道已执行以下已确认动作，请先核对当前工作区与文件最新状态，切勿重复已落地改动，仅补齐未完成项。', second_instr)
         self.assertIn('edit_file: tatai/core/team_orchestrator.py', second_instr)
         self.assertIn('M tatai/core/team_orchestrator.py', second_instr)
         self.assertIn('验证', second_instr)
@@ -837,7 +862,7 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
 
                 # Create new worker thread
                 sid, _, harness = orchestrator._launch_or_resume_codex_worker(
-                    self.board, 'root', self.roles['operator'], '', '打开控制台', '打开控制台', [], None,
+                    self.board, 'root', orchestrator._company_role_candidates(self.cfg, self.roles['operator'])[1], '', '打开控制台', '打开控制台', [], None,
                     team_cfg=self.cfg, harness_override='cli',
                 )
                 self.assertEqual((sid, harness), (worker_sid, 'cli'))
@@ -848,7 +873,7 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
 
                 # Resume existing worker thread
                 sid2, _, harness2 = orchestrator._launch_or_resume_codex_worker(
-                    self.board, 'root', self.roles['operator'], '', '继续点击', '继续点击', [],
+                    self.board, 'root', orchestrator._company_role_candidates(self.cfg, self.roles['operator'])[1], '', '继续点击', '继续点击', [],
                     {'worker_session_id': worker_sid},
                     team_cfg=self.cfg, harness_override='cli',
                 )
@@ -974,3 +999,227 @@ class CodexCompanyRestartTests(unittest.TestCase):
         self.assertEqual(bridge.call_args.kwargs['model'], '')
         replayed = fixture.saved()[sid]
         self.assertEqual({key: replayed[key] for key in options}, options)
+
+
+class OperatorPersonalAppOrchestratorTests(CompanyChannelOrchestratorTests):
+    # Reuse fake provider configuration, but do not re-run inherited tests.
+    def test_app_preflight_order_and_recovery(self):
+        role = self.roles['operator']
+        with (patch.object(orchestrator, 'host_quota_exhausted', return_value=False),
+              patch.object(orchestrator, 'codex_app_runs_unattended', return_value=True) as unattended,
+              patch.object(orchestrator, 'check_native_harness_ready', return_value=(True, 'ready', {})) as ready):
+            channel, error, reset = orchestrator._company_personal_app_preflight(self.board, role)
+            self.assertEqual((channel['model_provider'], error, reset), ('codex_app', '', None))
+            with patch.object(orchestrator, 'host_quota_exhausted', return_value=True):
+                self.assertIn('额度', orchestrator._company_personal_app_preflight(self.board, role)[1])
+            unattended.return_value = False
+            self.assertIn('免审批', orchestrator._company_personal_app_preflight(self.board, role)[1])
+            unattended.return_value = True
+            ready.return_value = (False, 'offline', {})
+            self.assertIn('离线', orchestrator._company_personal_app_preflight(self.board, role)[1])
+            with patch.object(teams, 'get_team_session', return_value={'config': self.cfg}):
+                ready.return_value = (True, 'ready', {})
+                self.assertTrue(orchestrator._company_pause_ready('root', {'blocked_role_id': 'operator'}, time.time(), board=self.board))
+                self.assertFalse(orchestrator._company_pause_ready('root', {'blocked_role_id': 'operator', 'company_recovery_mode': 'manual'}, time.time(), board=self.board))
+
+    def test_app_direct_and_company_fallback_preflight(self):
+        app_channel = {'model_provider': 'codex_app', 'codex_profile': '', 'wire_model': 'gpt-6.1-terra'}
+        for reason in ('', 'Codex App 离线', 'Codex App 未配置免审批完全访问', '个人 Codex 额度已耗尽'):
+            for aiden_cooling in (False, True):
+                with (self.subTest(reason=reason, cooling=aiden_cooling),
+                      patch.object(orchestrator, '_company_personal_app_preflight', return_value=(app_channel, reason, None)),
+                      patch.object(orchestrator.app_server_bridge, 'is_aiden_model_in_cooldown', return_value=aiden_cooling),
+                      patch.object(orchestrator, '_record_company_channel_fallback') as ledger,
+                      patch.object(orchestrator, '_execute_role_step_once', return_value='ok') as run):
+                    self.assertEqual(self.execute(self.roles['operator'], resume_attach={'worker_sid': 'app-old'}), 'ok')
+                    role, options = run.call_args.args[3], run.call_args.kwargs
+                    self.assertEqual(role['harness'], 'app' if not reason else 'cli')
+                    self.assertFalse(options['allow_cli_fallback'])
+                    if not reason:
+                        self.assertEqual(role['model_provider'], '')
+                        ledger.assert_not_called()
+                    else:
+                        self.assertIsNone(options['resume_attach'])
+                        self.assertEqual(role['codex_profile'], 'ark-coding-plan' if aiden_cooling else '')
+                        ledger.assert_called_once()
+        with (patch.object(orchestrator, '_company_personal_app_preflight') as preflight,
+              patch.object(orchestrator, '_execute_role_step_once', return_value='ok') as run):
+            self.execute(self.roles['operator'], harness_override='cli')
+            preflight.assert_not_called()
+            self.assertEqual(run.call_args.args[3]['model_provider'], 'aiden_gw')
+
+    def test_runtime_fallback_progress_and_quota(self):
+        channel = {'model_provider': 'codex_app', 'codex_profile': '', 'wire_model': 'gpt-6.1-terra'}
+        clean = dict(state='clean', actions=[], handoff_prefix='', ambiguous_detail='')
+        for error in (BridgeError('app disconnected'),
+                      NativeUnavailable('本机伴随连接尚未就绪，消息未发送，等待自动重连'),
+                      RuntimeError('无法核对 Codex App 原会话状态，消息未发送；等待原会话连接'),
+                      RuntimeError('等待 Codex App 伴随连接，消息未发送'),
+                      RuntimeError('当前角色长时间无响应（已超时）'),
+                      RuntimeError('当前角色执行超时'),
+                      orchestrator._HarnessUnavailablePause(
+                role=self.roles['operator'], host='codex', reason='App offline'), RuntimeError('usage limit reached')):
+            with (self.subTest(error=error), patch.object(orchestrator, '_company_personal_app_preflight', return_value=(channel, '', None)),
+                  patch.object(orchestrator, '_classify_company_fallback_progress', return_value=clean),
+                  patch.object(orchestrator, 'mark_host_quota_exhausted', return_value=time.time()+3600) as quota,
+                  patch.object(orchestrator, '_record_company_channel_fallback'),
+                  patch.object(orchestrator, '_execute_role_step_once', side_effect=[error, 'ok']) as run):
+                self.assertEqual(self.execute(self.roles['operator']), 'ok')
+                self.assertEqual([c.args[3]['harness'] for c in run.call_args_list], ['app', 'cli'])
+                self.assertEqual(run.call_args.args[3]['model_provider'], 'aiden_gw')
+                if 'usage' in str(error):
+                    quota.assert_called_once()
+        verified = dict(clean, state='verified_resume', handoff_prefix='已核验只读动作')
+        with (patch.object(orchestrator, '_company_personal_app_preflight', return_value=(channel, '', None)),
+              patch.object(orchestrator, '_classify_company_fallback_progress', side_effect=[verified, clean]),
+              patch.object(orchestrator, '_record_company_channel_fallback'),
+              patch.object(orchestrator, '_execute_role_step_once', side_effect=[BridgeError('offline'), RuntimeError('HTTP 503 bad gateway'), 'ok']) as run):
+            self.assertEqual(self.execute(self.roles['operator']), 'ok')
+            self.assertEqual(run.call_args.args[3]['codex_profile'], 'ark-coding-plan')
+            self.assertIn('已核验只读动作', run.call_args.args[4])
+        with (patch.object(orchestrator, '_company_personal_app_preflight', return_value=(channel, '', None)),
+              patch.object(orchestrator, '_classify_company_fallback_progress', return_value=dict(clean, state='ambiguous_external_write')),
+              patch.object(orchestrator, '_execute_role_step_once', side_effect=BridgeError('offline')) as run):
+            with self.assertRaises(orchestrator._HarnessUnavailablePause) as caught:
+                self.execute(self.roles['operator'])
+            self.assertEqual(caught.exception.recovery_mode, 'manual')
+            run.assert_called_once()
+
+    def test_all_preflight_channels_fail_then_app_restores(self):
+        channel = {'model_provider': 'codex_app', 'codex_profile': '', 'wire_model': 'gpt-6.1-terra'}
+        with (patch.object(orchestrator, '_company_personal_app_preflight', return_value=(channel, 'offline', None)) as app,
+              patch.object(orchestrator, '_company_channel_target', return_value=({}, 'CLI missing')),
+              patch.object(orchestrator, '_execute_role_step_once') as run,
+              patch.object(teams, 'get_team_session', return_value={'config': self.cfg})):
+            with self.assertRaises(orchestrator._HarnessUnavailablePause) as caught:
+                self.execute(self.roles['operator'])
+            self.assertEqual(caught.exception.pause_kind, 'company_channel')
+            self.assertFalse(caught.exception.can_fallback_cli)
+            run.assert_not_called()
+            cp = {'blocked_role_id': 'operator', 'company_recovery_mode': 'preflight'}
+            self.assertFalse(orchestrator._company_pause_ready('root', cp, time.time(), board=self.board))
+            app.return_value = channel, '', None
+            self.assertTrue(orchestrator._company_pause_ready('root', cp, time.time(), board=self.board))
+
+    def test_worker_cannot_launch_personal_cli_even_with_override(self):
+        for override in ('cli', 'app'):
+            with (self.subTest(override=override), patch.object(orchestrator, 'codex_app_runs_unattended', return_value=False),
+                  patch.object(orchestrator, 'AppServerBridge') as cli):
+                with self.assertRaises(orchestrator._HarnessUnavailablePause) as caught:
+                    orchestrator._launch_or_resume_codex_worker(self.board, 'root', self.roles['operator'], '', '任务', '任务', [], None,
+                                                               team_cfg=self.cfg, harness_override=override)
+                self.assertFalse(caught.exception.can_fallback_cli)
+                cli.assert_not_called()
+        app_binding = orchestrator._resolve_codex_bucket_binding('operator', self.roles['operator'], 'gpt-6.1-terra', {}, is_coordinator=False, is_workflow_actor=False)
+        aiden = orchestrator._company_role_candidates(self.cfg, self.roles['operator'])[1]
+        cli_binding = orchestrator._resolve_codex_bucket_binding('operator', aiden, aiden['model'], {}, is_coordinator=False, is_workflow_actor=False)
+        self.assertNotEqual(app_binding, cli_binding)
+
+    def test_app_worker_no_cli_browser_mcp(self):
+        with (patch.object(orchestrator, 'codex_app_runs_unattended', return_value=True),
+              patch.object(orchestrator, 'check_native_harness_ready', return_value=(True, 'ready', {})),
+              patch.object(orchestrator, '_normalize_codex_model_effort', return_value=('gpt-6.1-terra', 'medium')),
+              patch.object(orchestrator, 'start_named_thread', return_value={'id': '01234567-0123-4123-8123-012345678901', 'path': ''}),
+              patch.object(orchestrator, 'AppNativeBridge') as app,
+              patch.object(orchestrator, 'AppServerBridge') as cli,
+              patch.object(orchestrator.app_server_bridge, 'resolve_chrome_devtools_mcp') as browser,
+              patch.object(teams, 'bind_worker_session'), patch.object(orchestrator, 'register_followup_intent')):
+            self.board.rollout_paths = {}
+            result = orchestrator._launch_or_resume_codex_worker(self.board, 'root', self.roles['operator'], '', '任务', '任务', [], None,
+                                                               team_cfg=self.cfg, harness_override='app')
+            self.assertEqual(result[2], 'app')
+            app.assert_called_once()
+            cli.assert_not_called()
+            browser.assert_not_called()
+            self.assertNotIn('<tower-cli-browser-tools>', app.call_args.args[1])
+
+    def test_private_app_offline_and_quota_use_aiden_cli(self):
+        cfg = next(p for p in teams.load_default_team_catalog()['presets'] if p['id'] == 'tiered-dev')
+        role = next(r for r in cfg['roles'] if r['id'] == 'operator')
+        for exhausted in (False, True):
+            with (self.subTest(quota=exhausted), patch.object(orchestrator, 'host_quota_exhausted', return_value=exhausted),
+                  patch.object(orchestrator.app_server_bridge, 'resolve_aiden_model_availability', return_value={'available': True}),
+                  patch.object(orchestrator, '_classify_company_fallback_progress', return_value={'state': 'clean'}),
+                  patch.object(orchestrator, '_record_personal_app_cli_fallback'),
+                  patch.object(orchestrator, '_execute_role_step_once', side_effect=(['ok'] if exhausted else [
+                      orchestrator._HarnessUnavailablePause(role=role, host='codex', reason='offline'), 'ok'])) as run):
+                self.assertEqual(orchestrator._execute_role_step(self.board, 'root', cfg, role, '任务'), 'ok')
+                self.assertEqual(run.call_args.args[3]['model_provider'], 'aiden_gw')
+                self.assertEqual(run.call_args.kwargs['harness_override'], 'cli')
+                self.assertEqual(orchestrator._required_native_hosts_for_checkpoint(cfg, {'dynamic_resume_role_id': 'operator'}), [])
+        with (patch.object(orchestrator.app_server_bridge, 'resolve_aiden_model_availability', return_value={'available': True}),
+              patch.object(orchestrator, '_classify_company_fallback_progress', return_value={'state': 'clean'}),
+              patch.object(orchestrator, 'mark_host_quota_exhausted') as mark,
+              patch.object(orchestrator, '_record_personal_app_cli_fallback'),
+              patch.object(orchestrator, '_execute_role_step_once', side_effect=[RuntimeError('usage limit reached'), 'ok']) as run):
+            self.assertEqual(orchestrator._execute_role_step(self.board, 'root', cfg, role, '任务'), 'ok')
+            mark.assert_called_once()
+            self.assertEqual(run.call_args.args[3]['harness'], 'cli')
+
+
+    def test_app_transcript_unknown_and_computer_writes_pause(self):
+        role = self.roles['operator']
+        for transcript in ({}, {'messages': [{'type': 'tool_call', 'name': 'mcp__cua_repl__js',
+                                             'arguments': {'code': 'await tab.click()'}, 'output': 'ok'}]}):
+            with self.subTest(transcript=transcript), patch.object(orchestrator, 'read_raw_host_transcript', return_value=transcript):
+                self.assertEqual(orchestrator._classify_company_fallback_progress(self.board, 'app-worker', 0, role, '')['state'],
+                                 'ambiguous_external_write')
+        with patch.object(orchestrator, 'read_raw_host_transcript', side_effect=OSError('missing')):
+            self.assertEqual(orchestrator._classify_company_fallback_progress(self.board, 'app-worker', 0, role, '')['state'],
+                             'ambiguous_external_write')
+        orchestrator._quota_exhausted_until['codex'] = time.time() + 3600
+        self.addCleanup(orchestrator._quota_exhausted_until.pop, 'codex', None)
+        with patch.object(orchestrator.app_server_bridge, 'clear_aiden_model_cooldown', return_value=False):
+            self.assertTrue(orchestrator._clear_company_checkpoint_aiden_cooldown(self.cfg, {'blocked_role_id': 'operator'}))
+            self.assertFalse(orchestrator.host_quota_exhausted('codex'))
+
+    def test_manual_private_and_last_cli_state_c_never_auto_resume(self):
+        cfg = next(p for p in teams.load_default_team_catalog()['presets'] if p['id'] == 'tiered-dev')
+        role = next(r for r in cfg['roles'] if r['id'] == 'operator')
+        pause = orchestrator._HarnessUnavailablePause(role=role, host='codex', reason='外部写待核验',
+                                                      can_fallback_cli=False, recovery_mode='manual')
+        with (patch.object(teams, 'update_team_state') as save, patch.object(teams, 'list_ledger_entries', return_value=[]),
+              patch.object(teams, 'append_ledger_entry'), patch.object(orchestrator, 'start_team_turn') as start):
+            orchestrator._record_harness_pause_checkpoint(self.board, 'root', pause)
+            cp = save.call_args.kwargs['checkpoint']
+            self.assertEqual(cp['recovery_mode'], 'manual')
+            self.assertFalse(orchestrator._is_auto_resumable({'status': 'paused_checkpoint', 'checkpoint': cp}, time.time()))
+            self.assertEqual(orchestrator._poll_native_resume(self.board, {'root': cp}, set()), set())
+            start.assert_not_called()
+        ark = dict(orchestrator._company_role_candidates(self.cfg, self.roles['operator'])[2], fallback_channels=[])
+        with (patch.object(orchestrator, '_classify_company_fallback_progress', return_value={'state': 'ambiguous_external_write'}),
+              patch.object(orchestrator, '_execute_role_step_once', side_effect=RuntimeError('HTTP 503 bad gateway'))):
+            with self.assertRaises(orchestrator._HarnessUnavailablePause) as caught:
+                self.execute(ark)
+            self.assertEqual(caught.exception.recovery_mode, 'manual')
+        with (patch.object(teams, 'get_team_session', return_value={'config': self.cfg}),
+              patch.object(orchestrator, '_company_personal_app_preflight', return_value=({}, '', None))):
+            self.assertFalse(orchestrator._company_pause_ready('root', {'blocked_role_id': 'operator',
+                'company_recovery_mode': caught.exception.recovery_mode}, time.time(), board=self.board))
+
+
+    def test_unknown_app_delivery_does_not_replay_even_with_empty_transcript(self):
+        app_channel = {'model_provider': 'codex_app', 'codex_profile': '', 'wire_model': 'gpt-6.1-terra'}
+        private = next(p for p in teams.load_default_team_catalog()['presets'] if p['id'] == 'tiered-dev')
+        for cfg in (self.cfg, private):
+            role = next(r for r in cfg['roles'] if r['id'] == 'operator')
+            for message in ('伴随进程响应超时；消息是否送达尚无法确认，请先在 Codex App 检查',
+                            '伴随进程连接失败或回执无效；请在 Codex App 检查消息是否送达',
+                            'HTTP 503 gateway timeout；消息是否送达请在 Codex App 检查，避免重复发送',
+                            'Codex App 已接收请求，但尚未看到对应回合；请在 App 中检查，避免重复发送',
+                            '原会话记录已截断，无法安全核对本轮状态；未重新发送'):
+                with (self.subTest(cfg=cfg['id'], error=message),
+                      patch.object(orchestrator, '_company_personal_app_preflight', return_value=(app_channel, '', None)),
+                      patch.object(orchestrator, 'read_raw_host_transcript', return_value={'messages': []}),
+                      patch.object(orchestrator, '_execute_role_step_once', side_effect=RuntimeError(message)) as run):
+                    with self.assertRaises(orchestrator._HarnessUnavailablePause) as caught:
+                        orchestrator._execute_role_step(self.board, 'root', cfg, role, '任务')
+                    self.assertEqual(caught.exception.recovery_mode, 'manual')
+                    run.assert_called_once()
+
+
+
+# TestCase inheritance is only for the fake setup helpers, not duplicate regressions.
+for _name in list(CompanyChannelOrchestratorTests.__dict__):
+    if _name.startswith('test_') and _name not in OperatorPersonalAppOrchestratorTests.__dict__:
+        setattr(OperatorPersonalAppOrchestratorTests, _name, None)

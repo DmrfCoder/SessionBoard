@@ -1,14 +1,108 @@
 // The task list: search, multi-dimensional filters, pinning, explicit archived view, recent, project modes, and mobile swipe.
 
-const listModeKey='board-list-mode',collapsedProjectsKey='board-collapsed-projects',collapsedGroupsKey='board-collapsed-groups',selectedGroupKey='board-selected-group';
-let listMode='recent',collapsedProjects=new Set(),collapsedGroups=new Set(),selectedGroupId='',activeSwipeWrap=null;
+const listModeKey='board-list-mode',listModeByNodeKey='board-list-mode-by-node',collapsedProjectsKey='board-collapsed-projects',collapsedGroupsKey='board-collapsed-groups',groupExpandOverridesKey='board-group-expand-overrides',selectedGroupKey='board-selected-group';
+let listMode='recent',listModeIsAuto=false,groupQuickFilter='all',collapsedProjects=new Set(),collapsedGroups=new Set(),groupExpandOverrides=new Map(),selectedGroupId='',activeSwipeWrap=null;
 let rowTitleEditSessionId=null,rowTitleEditDraft='',rowTitleEditError='',rowTitleEditRequestId=0;
 let restoredRowTitleInput=null;
 
+function normalizeListModeNodeId(nodeId){
+  const raw=String(nodeId||'').trim();
+  return raw||'local'
+}
+
+function currentListModeNodeId(){
+  const id=typeof currentActiveComputerId==='function'?currentActiveComputerId():'';
+  return normalizeListModeNodeId(id)
+}
+
+function readNodeListModeMap(){
+  try{
+    const raw=JSON.parse(localStorage.getItem(listModeByNodeKey)||'{}');
+    if(raw&&typeof raw==='object'&&!Array.isArray(raw))return raw
+  }catch(e){}
+  return {}
+}
+
+function writeNodeListMode(nodeId,mode){
+  const id=normalizeListModeNodeId(nodeId);
+  const valid=['recent','project','group'].includes(mode)?mode:'recent';
+  try{
+    const map=readNodeListModeMap();
+    map[id]=valid;
+    localStorage.setItem(listModeByNodeKey,JSON.stringify(map));
+    if(id==='local')localStorage.setItem(listModeKey,valid)
+  }catch(e){}
+}
+
+function getExplicitNodeListMode(nodeId=currentListModeNodeId()){
+  const id=normalizeListModeNodeId(nodeId);
+  const map=readNodeListModeMap();
+  if(['recent','project','group'].includes(map[id]))return map[id];
+  if(id==='local'){
+    try{
+      const legacy=localStorage.getItem(listModeKey);
+      if(['recent','project','group'].includes(legacy))return legacy
+    }catch(e){}
+  }
+  return ''
+}
+
+function isGroupMetaTask(task){
+  if(!task)return false;
+  const gid=String(task.group_id||'').trim();
+  const sk=String(task.source_kind||'').trim().toLowerCase();
+  return Boolean(gid||(sk&&sk!=='manual'))
+}
+
+function shouldAutoGroupListMode(items){
+  const active=(Array.isArray(items)?items:[]).filter(t=>t&&t.is_repo_integrator!==true&&!t.board_archived);
+  if(active.length<2)return false;
+  const grouped=active.filter(isGroupMetaTask).length;
+  return grouped>=2&&(grouped/active.length)>=0.4
+}
+
+function restoreNodeListMode(nodeId,items=[],options={}){
+  const explicit=getExplicitNodeListMode(nodeId);
+  if(explicit){
+    listMode=explicit;
+    listModeIsAuto=false
+  }else if(shouldAutoGroupListMode(items)){
+    listMode='group';
+    listModeIsAuto=true
+  }else{
+    listMode='recent';
+    listModeIsAuto=true
+  }
+  if(Object.prototype.hasOwnProperty.call(options,'selectedGroupId'))selectedGroupId=String(options.selectedGroupId||'').trim();
+  else selectedGroupId='';
+  if(Object.prototype.hasOwnProperty.call(options,'groupQuickFilter')){
+    groupQuickFilter=['all','pending','running','unread'].includes(options.groupQuickFilter)?options.groupQuickFilter:'all'
+  }else groupQuickFilter='all';
+  return listMode
+}
+
+function maybeAutoSelectGroupMode(items){
+  const nodeId=currentListModeNodeId();
+  if(getExplicitNodeListMode(nodeId))return;
+  if(listMode==='recent'&&shouldAutoGroupListMode(items)){
+    listMode='group';
+    listModeIsAuto=true
+  }else if(listModeIsAuto&&listMode==='group'&&items.length>0&&!shouldAutoGroupListMode(items)){
+    listMode='recent'
+  }
+}
+
 try{
-  listMode=['recent','project','group'].includes(localStorage.getItem(listModeKey))?localStorage.getItem(listModeKey):'recent';
+  const initialExplicit=getExplicitNodeListMode('local');
+  if(initialExplicit){listMode=initialExplicit;listModeIsAuto=false}
   collapsedProjects=new Set(JSON.parse(localStorage.getItem(collapsedProjectsKey)||'[]'));
   collapsedGroups=new Set(JSON.parse(localStorage.getItem(collapsedGroupsKey)||'[]'));
+  const rawOverrides=JSON.parse(localStorage.getItem(groupExpandOverridesKey)||'{}');
+  if(rawOverrides&&typeof rawOverrides==='object'&&!Array.isArray(rawOverrides)){
+    for(const [k,v] of Object.entries(rawOverrides)){
+      if(typeof v==='boolean')groupExpandOverrides.set(k,v)
+    }
+  }
   selectedGroupId=String(localStorage.getItem(selectedGroupKey)||'').trim()
 }catch(e){}
 
@@ -160,7 +254,20 @@ function rowTitleEditorNode(task){
 function setListMode(mode){
   cancelRowTitleEdit(false);
   listMode=['recent','project','group'].includes(mode)?mode:'recent';
-  try{localStorage.setItem(listModeKey,listMode)}catch(e){}
+  listModeIsAuto=false;
+  writeNodeListMode(currentListModeNodeId(),listMode);
+  listSignature='';
+  renderList()
+}
+
+function setGroupQuickFilter(next){
+  cancelRowTitleEdit(false);
+  const valid=['all','pending','running','unread'].includes(next)?next:'all';
+  const target=(groupQuickFilter===valid&&valid!=='all')?'all':valid;
+  groupQuickFilter=target;
+  statusFilter=(target==='pending'||target==='running')?target:'all';
+  showArchived=false;
+  if(typeof persistStatusFilter==='function')persistStatusFilter();
   listSignature='';
   renderList()
 }
@@ -169,12 +276,76 @@ function taskGroupId(task){
   return String(task?.group_id||'').trim()
 }
 
+function safeCleanGroupName(rawName,fallbackId=''){
+  if(typeof cleanGroupName==='function')return cleanGroupName(rawName,fallbackId);
+  const cleaned=String(rawName||'').replace(/\s+/g,' ').trim().replace(/[,，、\s]+$/g,'').trim();
+  if(cleaned)return cleaned;
+  const fid=String(fallbackId||'').trim();
+  return fid||uiText('sidebar.ungrouped','未分组')
+}
+
+function safeCleanTopicTitle(task,groupNameOverride=''){
+  if(typeof cleanTopicTitle==='function')return cleanTopicTitle(task,groupNameOverride);
+  const rawGroup=String(groupNameOverride||task?.group_name||'').replace(/\s+/g,' ').trim();
+  const cleanedGroup=rawGroup?safeCleanGroupName(rawGroup,''):'';
+  const custom=typeof task?.custom_title==='string'?task.custom_title.trim():'';
+  const base=custom||String(task?.topic_title||task?.auto_title||task?.title||'').replace(/\s+/g,' ').trim();
+  if(!base)return cleanTaskTitle(task);
+  let title=base;
+  const candidates=[];
+  if(cleanedGroup)candidates.push(cleanedGroup);
+  if(rawGroup&&rawGroup!==cleanedGroup)candidates.push(rawGroup);
+  for(const g of candidates){
+    const esc=g.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+    const bracketRe=new RegExp('^(?:【|\\[)\\s*'+esc+'[,，、\\s]*\\s*(?:】|\\])\\s*(?:[·•:\\-—：/]+\\s*)?','u');
+    if(bracketRe.test(title)){
+      const rest=title.replace(bracketRe,'').trim();
+      if(rest){title=rest;break}
+    }
+    const sepRe=new RegExp('^'+esc+'[,，、]*\\s*(?:[·•]|\\s+-\\s+|[-—:：/])\\s*','u');
+    if(sepRe.test(title)){
+      const rest=title.replace(sepRe,'').trim();
+      if(rest){title=rest;break}
+    }
+  }
+  const trimmed=title.replace(/^[,，·•\-—:：\s]+/,'').trim();
+  return trimmed||base
+}
+
 function taskGroupName(task){
-  return String(task?.group_name||task?.group_id||'').trim()||uiText('sidebar.ungrouped','未分组')
+  return safeCleanGroupName(task?.group_name,task?.group_id)
 }
 
 function taskSourceKindLabel(kind){
   return ({feishu_group:'飞书群',feishu_dm:'飞书私聊',manual:'手动'})[String(kind||'').trim()]||''
+}
+
+function isGroupTaskPending(task){
+  if(!task||task.board_archived)return false;
+  return Boolean(
+    isTaskPending(task)
+    ||Number(task.pending_approvals||0)>0
+    ||task.needs_approval
+    ||Boolean(task.awaiting)
+    ||Boolean(task.pending_questions?.length)
+    ||Boolean(task.needs_input)
+  )
+}
+
+function isGroupTaskRunning(task){
+  if(!task||task.board_archived||isGroupTaskPending(task))return false;
+  return isRunningListTask(task)
+}
+
+function taskUnreadFlag(task){
+  return typeof hasUnreadDot==='function'?hasUnreadDot(task):Boolean(task?.unread&&!task?.unread_viewed)
+}
+
+function groupTaskAttentionState(task){
+  if(isGroupTaskPending(task))return 'pending';
+  if(isGroupTaskRunning(task))return 'running';
+  if(taskUnreadFlag(task))return 'unread';
+  return 'done'
 }
 
 function setGroupFilter(nextGroupId){
@@ -185,10 +356,20 @@ function setGroupFilter(nextGroupId){
   renderList()
 }
 
-function toggleGroup(key){
+function persistGroupExpandState(){
+  try{
+    localStorage.setItem(collapsedGroupsKey,JSON.stringify([...collapsedGroups]));
+    localStorage.setItem(groupExpandOverridesKey,JSON.stringify(Object.fromEntries(groupExpandOverrides)))
+  }catch(e){}
+}
+
+function toggleGroup(key,currentlyExpanded){
   cancelRowTitleEdit(false);
-  collapsedGroups.has(key)?collapsedGroups.delete(key):collapsedGroups.add(key);
-  try{localStorage.setItem(collapsedGroupsKey,JSON.stringify([...collapsedGroups]))}catch(e){}
+  const nextExpanded=typeof currentlyExpanded==='boolean'?!currentlyExpanded:collapsedGroups.has(key);
+  groupExpandOverrides.set(key,nextExpanded);
+  if(nextExpanded)collapsedGroups.delete(key);
+  else collapsedGroups.add(key);
+  persistGroupExpandState();
   listSignature='';
   renderList()
 }
@@ -196,9 +377,11 @@ function toggleGroup(key){
 function jumpToGroup(groupId){
   cancelRowTitleEdit(false);
   listMode='group';
+  listModeIsAuto=false;
   selectedGroupId=String(groupId||'').trim();
+  groupQuickFilter='all';
+  writeNodeListMode(currentListModeNodeId(),'group');
   try{
-    localStorage.setItem(listModeKey,'group');
     localStorage.setItem(selectedGroupKey,selectedGroupId)
   }catch(e){}
   listSignature='';
@@ -441,6 +624,7 @@ function setStatusFilter(next){
   const enteringArchived=chosen==='archived'&&statusFilter!=='archived';
   statusFilter=chosen;
   showArchived=chosen==='archived';
+  groupQuickFilter=(chosen==='pending'||chosen==='running')?chosen:'all';
   persistStatusFilter();
   if(enteringArchived&&typeof requestArchivedSessionsLoad==='function'){
     requestArchivedSessionsLoad()
@@ -801,13 +985,601 @@ function listRows(){
   if(labelEl){
     labelEl.textContent=statusFilter==='archived'
       ?uiText('sidebar.archivedView','已归档会话')
-      :{recent:uiText('sidebar.recentTasks','最近任务'),project:uiText('sidebar.byProject','按项目'),group:uiText('sidebar.byGroup','按群话题')}[listMode]
+      :{recent:uiText('sidebar.recentTasks','最近任务'),project:uiText('sidebar.byProject','按项目'),group:uiText('sidebar.byGroup','按群聊')}[listMode]
   }
   const readingRecent=statusFilter==='running'&&readAllPendingScopes.has(archiveScope());
   const rows=recentFinished.length||readingRecent?[recentFinishedSection(recentFinished)]:[];
   if(!contentSearchHits.size)return rows.concat(groupedListRows(shown));
   const messageOnly=task=>contentSearchHits.has(task.session_id)&&!matchesTaskSearch(task,taskSearchQuery);
   return rows.concat(groupedListRows(shown.filter(task=>!messageOnly(task))),groupedListRows(shown.filter(messageOnly)));
+}
+
+function createPinGlyph(){
+  if(typeof document.createElementNS==='function'){
+    const ns='http://www.w3.org/2000/svg';
+    const svg=document.createElementNS(ns,'svg');
+    svg.setAttribute('viewBox','0 0 16 16');
+    svg.setAttribute('aria-hidden','true');
+    const path=document.createElementNS(ns,'path');
+    path.setAttribute('d','M9.8 2.2 13.8 6.2 12.6 7.4 11.4 6.7 8.8 9.3 9.4 11.3 8.3 12.4 5.9 10 3 12.9 2.1 12 5 9.1 2.6 6.7 3.7 5.6 5.7 6.2 8.3 3.6 7.6 2.4z');
+    path.setAttribute('fill','currentColor');
+    svg.append(path);
+    return svg
+  }
+  const fallback=document.createElement('span');
+  fallback.setAttribute('aria-hidden','true');
+  fallback.textContent='置顶';
+  return fallback
+}
+
+function isMemberListGroupName(name){
+  const s=String(name||'').trim();
+  if(!s)return false;
+  if(/等\s*\d+\s*人/u.test(s))return true;
+  const parts=s.split(/[,，、]+/).map(p=>p.trim()).filter(Boolean);
+  return parts.length>=2&&parts.every(p=>p.length<=16)
+}
+
+function chatAvatarVariant(name,sourceKind){
+  if(sourceKind==='feishu_dm')return 'dm';
+  if(isMemberListGroupName(name))return 'small';
+  return 'group'
+}
+
+function createChatAvatarIcon(variant){
+  const ns='http://www.w3.org/2000/svg';
+  if(typeof document.createElementNS!=='function'){
+    const fallback=document.createElement('span');
+    fallback.className='chat-avatar-icon';
+    fallback.textContent=variant==='dm'?'私':'群';
+    return fallback
+  }
+  const svg=document.createElementNS(ns,'svg');
+  svg.setAttribute('class','chat-avatar-icon');
+  svg.setAttribute('viewBox','0 0 20 20');
+  svg.setAttribute('fill','none');
+  svg.setAttribute('stroke','currentColor');
+  svg.setAttribute('stroke-width','1.65');
+  svg.setAttribute('stroke-linecap','round');
+  svg.setAttribute('stroke-linejoin','round');
+  svg.setAttribute('aria-hidden','true');
+  const add=(tag,attrs)=>{
+    const el=document.createElementNS(ns,tag);
+    for(const [k,v] of Object.entries(attrs))el.setAttribute(k,String(v));
+    svg.append(el)
+  };
+  if(variant==='dm'){
+    add('path',{d:'M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v5a2.5 2.5 0 0 1-2.5 2.5H9l-3.1 2.3a.5.5 0 0 1-.9-.4V13h-.5A2.5 2.5 0 0 1 4 10.5v-5z'});
+    add('path',{d:'M7.5 7.4h5'});
+    add('path',{d:'M7.5 10h3.2'})
+  }else if(variant==='small'){
+    add('circle',{cx:'10',cy:'6.6',r:'2.15'});
+    add('path',{d:'M6.2 15.2a3.8 3.8 0 0 1 7.6 0'});
+    add('circle',{cx:'4.6',cy:'8.2',r:'1.5'});
+    add('path',{d:'M2.3 14.8a2.5 2.5 0 0 1 2.6-2.3'});
+    add('circle',{cx:'15.4',cy:'8.2',r:'1.5'});
+    add('path',{d:'M17.7 14.8a2.5 2.5 0 0 0-2.6-2.3'})
+  }else{
+    add('circle',{cx:'7.6',cy:'7',r:'2.4'});
+    add('path',{d:'M3.1 15.4a4.5 4.5 0 0 1 9 0'});
+    add('circle',{cx:'13.6',cy:'7.5',r:'1.9'});
+    add('path',{d:'M13.2 15.4h3.7a3.3 3.3 0 0 0-3.1-3.3'})
+  }
+  return svg
+}
+
+function createChatAvatar(name,sourceKind,state){
+  const variant=chatAvatarVariant(name,sourceKind);
+  const wrap=document.createElement('span');
+  wrap.className='chat-avatar chat-avatar-'+variant+(state==='pending'?' is-pending':'');
+  wrap.dataset.avatarVariant=variant;
+  wrap.setAttribute('aria-hidden','true');
+  wrap.append(createChatAvatarIcon(variant));
+  if(state==='pending'||state==='running'||state==='unread'){
+    const dot=document.createElement('span');
+    dot.className='chat-avatar-dot is-'+state;
+    wrap.append(dot)
+  }
+  return wrap
+}
+
+function isRedundantSummaryForTitle(summary,pureTitle){
+  if(!summary||!pureTitle)return true;
+  if(summary===pureTitle)return true;
+  const cleanedSummary=typeof fallbackTopicTitleFromSummary==='function'?fallbackTopicTitleFromSummary(summary):summary;
+  if(cleanedSummary&&cleanedSummary===pureTitle)return true;
+  if(summary.includes(pureTitle)&&summary.length-pureTitle.length<=36)return true;
+  return false
+}
+
+function buildGroupRowActionsAndTray(wrap,task,{inRecentFinished=false}={}){
+  const tray=document.createElement('div');
+  tray.className='task-swipe-tray';
+  tray.setAttribute('aria-hidden','true');
+  const canMarkRead=Boolean(task.unread||inRecentFinished);
+  const readTitle=inRecentFinished
+    ?uiText('sidebar.markRecentFinishedReadTitle','标为已读并从「刚完成」移除')
+    :uiText('sidebar.markReadTitle','标为已读');
+  const onRead=event=>{
+    event.preventDefault();
+    event.stopPropagation();
+    closeSwipeRow(wrap);
+    if(inRecentFinished||runningRecentFinished.has(task.session_id))dismissRunningRecentFinished(task.session_id);
+    else if(typeof markRead==='function')markRead(task.session_id)
+  };
+  let trayCount=0;
+  if(canMarkRead){
+    const sRead=document.createElement('button');
+    sRead.type='button';
+    sRead.className='swipe-act swipe-read';
+    sRead.textContent='已读';
+    sRead.title=readTitle;
+    sRead.addEventListener('click',onRead);
+    tray.append(sRead);
+    trayCount++
+  }
+  const sRename=document.createElement('button');
+  sRename.type='button';
+  sRename.className='swipe-act swipe-rename';
+  sRename.textContent=uiText('sidebar.rename','改名');
+  sRename.addEventListener('click',event=>{
+    event.preventDefault();
+    event.stopPropagation();
+    closeSwipeRow(wrap);
+    startRowTitleEdit(task.session_id)
+  });
+  tray.append(sRename);
+  trayCount++;
+  const sArch=document.createElement('button');
+  sArch.type='button';
+  sArch.className='swipe-act swipe-archive';
+  sArch.textContent=task.board_archived?'恢复':'归档';
+  sArch.addEventListener('click',event=>{
+    event.preventDefault();
+    event.stopPropagation();
+    closeSwipeRow(wrap);
+    if(typeof setArchived==='function')setArchived(task.session_id,!task.board_archived,sArch)
+  });
+  tray.append(sArch);
+  trayCount++;
+  wrap.dataset.trayCount=String(trayCount);
+
+  const actions=document.createElement('span');
+  actions.className='row-actions chat-row-actions';
+  if(canMarkRead){
+    const read=document.createElement('button');
+    read.type='button';
+    read.className='mark-read';
+    read.textContent='已读';
+    read.title=readTitle;
+    read.addEventListener('click',onRead);
+    actions.append(read)
+  }
+  const pinSupported=typeof Tatai==='undefined'||!Tatai.capabilities||Tatai.capabilities.get().pin!==false;
+  if(pinSupported){
+    const pin=document.createElement('button');
+    pin.type='button';
+    pin.disabled=sessionMutationBusy(pendingPinOverrides,task.session_id);
+    pin.className='row-pin'+(task.pinned?' is-pinned':'')+(pin.disabled?' is-action-busy':'');
+    pin.setAttribute('aria-busy',String(pin.disabled));
+    pin.setAttribute('aria-pressed',String(!!task.pinned));
+    pin.title=task.pinned?uiText('sidebar.unpinTitle','取消置顶此会话'):uiText('sidebar.pinTitle','置顶此会话到列表顶部');
+    pin.setAttribute('aria-label',task.pinned?uiText('sidebar.unpin','取消置顶'):uiText('sidebar.pin','置顶'));
+    pin.append(createPinGlyph());
+    pin.addEventListener('click',event=>{
+      event.preventDefault();
+      event.stopPropagation();
+      if(typeof setPinned==='function')setPinned(task.session_id,!task.pinned)
+    });
+    actions.append(pin)
+  }
+  const rename=document.createElement('button');
+  rename.type='button';
+  rename.disabled=sessionMutationBusy(pendingTitleOverrides,task.session_id);
+  rename.className='row-rename'+(rename.disabled?' is-action-busy':'');
+  rename.textContent=uiText('sidebar.rename','改名');
+  rename.title=uiText('sidebar.renameTitle','重命名此会话');
+  rename.addEventListener('click',event=>{
+    event.preventDefault();
+    event.stopPropagation();
+    startRowTitleEdit(task.session_id)
+  });
+  actions.append(rename);
+  const archive=document.createElement('button');
+  archive.type='button';
+  archive.className='row-archive'+(task.board_archived?' row-restore':'');
+  archive.textContent=task.board_archived?'恢复':'归档';
+  archive.title=task.board_archived?uiText('sidebar.unarchiveTitle','放回会话列表'):uiText('sidebar.archiveTitle','只在看板里隐藏，不影响原会话；之后完成新一轮时会自动回到列表');
+  archive.addEventListener('click',event=>{
+    event.preventDefault();
+    event.stopPropagation();
+    if(typeof setArchived==='function')setArchived(task.session_id,!task.board_archived,archive)
+  });
+  actions.append(archive);
+  return {tray,actions}
+}
+
+function attachChatTaskRowNavigation(a,task){
+  const creating=!!task.is_draft_creating;
+  if(creating){
+    a.addEventListener('click',event=>{
+      event.preventDefault();
+      if(typeof navigateToPendingDraft==='function')navigateToPendingDraft(task.draft_id)
+    });
+    return
+  }
+  if(typeof prefetchSessionIntent==='function'){
+    a.addEventListener('pointerdown',event=>{
+      if(event.button===0&&event.isPrimary!==false&&!(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey))prefetchSessionIntent(task.session_id)
+    });
+    a.addEventListener('mouseenter',event=>{
+      if(event.pointerType!=='touch'&&!event.sourceCapabilities?.firesTouchEvents&&matchMedia('(any-hover:hover)').matches)prefetchSessionIntent(task.session_id)
+    });
+  }
+  a.addEventListener('click',event=>{
+    if(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
+    if(Number(a.dataset.swipeSuppressUntil||0)>Date.now()){event.preventDefault();return}
+    const wrap=a.parentNode;
+    if(wrap?.classList?.contains?.('swiped')){
+      event.preventDefault();
+      closeSwipeRow(wrap);
+      return
+    }
+    event.preventDefault();
+    if(typeof navigateToTask==='function')navigateToTask(task.session_id,true);
+    else if(typeof select==='function')select(task.session_id,true)
+  })
+}
+
+function formatGroupRowTime(task){
+  const ts=typeof activityTime==='function'?activityTime(task):Number(task?.last_activity_at||task?.updated_at||task?.created_at||0);
+  return ts>0?listTime(ts):''
+}
+
+function singleGroupChatCard(group){
+  const task=group.items[0];
+  if(rowTitleEditSessionId===task.session_id&&!task.is_draft_creating)return rowTitleEditorNode(task);
+  const creating=!!task.is_draft_creating;
+  const active=creating?typeof draft!=='undefined'&&draft?.id===task.draft_id:task.session_id===selected;
+  const state=groupTaskAttentionState(task);
+  const wrap=document.createElement('div');
+  wrap.className='task-swipe chat-single-wrap'+(active?' has-selected':'');
+  wrap.dataset.sessionId=task.session_id;
+  wrap.dataset.groupId=group.gid;
+
+  const {tray,actions}=buildGroupRowActionsAndTray(wrap,task);
+
+  const a=document.createElement('a');
+  a.className='task chat-card chat-single-card has-group-meta'
+    +(active?' selected':'')
+    +(taskUnreadFlag(task)?' unread':'')
+    +(task.board_archived?' archived':'')
+    +(task.pinned?' pinned':'')
+    +(state==='pending'?' is-pending':state==='running'?' is-running':'');
+  a.href=creating
+    ?(typeof boardListUrl==='function'?boardListUrl():boardPath('/'))
+    :(typeof boardTaskUrl==='function'?boardTaskUrl(task.session_id):boardPath('/?task='+encodeURIComponent(task.session_id)));
+  a.dataset.sessionId=task.session_id;
+  a.dataset.groupId=group.gid;
+  a.setAttribute('aria-current',active?'true':'false');
+
+  const avatar=createChatAvatar(group.name,task.source_kind||group.sourceKind,state);
+  const body=document.createElement('div');
+  body.className='chat-card-body';
+
+  const line1=document.createElement('div');
+  line1.className='chat-card-line1';
+  const nameEl=document.createElement('span');
+  nameEl.className='chat-group-name';
+  nameEl.textContent=group.name;
+  nameEl.title=group.name;
+  line1.append(nameEl);
+  if((task.source_kind||group.sourceKind)==='feishu_dm'){
+    const dmTag=document.createElement('span');
+    dmTag.className='chat-kind-tag';
+    dmTag.textContent='私聊';
+    line1.append(dmTag)
+  }
+  const right=document.createElement('span');
+  right.className='chat-card-right';
+  const timeEl=document.createElement('span');
+  timeEl.className='task-time chat-time';
+  timeEl.textContent=formatGroupRowTime(task);
+  right.append(timeEl);
+  line1.append(right);
+
+  const line2=document.createElement('div');
+  line2.className='chat-card-line2';
+  const pureTitle=safeCleanTopicTitle(task,group.name);
+  const topicEl=document.createElement('span');
+  topicEl.className='chat-topic-title task-title';
+  topicEl.textContent=pureTitle;
+  topicEl.title=pureTitle;
+  line2.append(topicEl);
+  const summary=String(task.summary_one_liner||'').trim();
+  if(summary&&!isRedundantSummaryForTitle(summary,pureTitle)){
+    const sep=document.createElement('span');
+    sep.className='chat-summary-sep';
+    sep.setAttribute('aria-hidden','true');
+    sep.textContent='·';
+    const sumEl=document.createElement('span');
+    sumEl.className='chat-topic-summary task-topic-summary-text';
+    sumEl.textContent=summary;
+    sumEl.title=summary;
+    line2.append(sep,sumEl)
+  }
+  if(state==='pending'||state==='running'||state==='unread'){
+    const line2Right=document.createElement('span');
+    line2Right.className='chat-line2-right';
+    if(state==='pending'){
+      const pill=document.createElement('span');
+      pill.className='chat-status-pill is-pending';
+      const pCount=Number(task.pending_approvals||0);
+      pill.textContent=uiText('sidebar.groupQuickPending','待确认')+(pCount>0?' '+pCount:'');
+      line2Right.append(pill)
+    }else if(state==='running'){
+      const pill=document.createElement('span');
+      pill.className='chat-status-pill is-running';
+      pill.textContent=uiText('sidebar.groupQuickRunning','进行中');
+      line2Right.append(pill)
+    }else if(state==='unread'){
+      const uDot=document.createElement('span');
+      uDot.className='chat-unread-dot';
+      uDot.setAttribute('aria-label',uiText('sidebar.groupQuickUnread','未读'));
+      line2Right.append(uDot)
+    }
+    line2.append(line2Right)
+  }
+  body.append(line1,line2);
+  const hit=contentSearchHits.get(task.session_id);
+  if(typeof hit?.snippet==='string'&&hit.snippet&&typeof taskSearchSnippet==='function'){
+    body.append(taskSearchSnippet(hit,taskSearchQuery))
+  }
+  a.append(avatar,body);
+  if(!creating)a.append(actions);
+  attachChatTaskRowNavigation(a,task);
+  attachRowSwipe(wrap,a,tray);
+  wrap.append(tray,a);
+  return wrap
+}
+
+function chatSubtopicRow(task,groupName){
+  if(rowTitleEditSessionId===task.session_id&&!task.is_draft_creating)return rowTitleEditorNode(task);
+  const creating=!!task.is_draft_creating;
+  const active=creating?typeof draft!=='undefined'&&draft?.id===task.draft_id:task.session_id===selected;
+  const state=groupTaskAttentionState(task);
+  const wrap=document.createElement('div');
+  wrap.className='task-swipe in-topic-group chat-subtopic-wrap'+(active?' has-selected':'');
+  wrap.dataset.sessionId=task.session_id;
+  wrap.dataset.groupId=taskGroupId(task);
+
+  const {tray,actions}=buildGroupRowActionsAndTray(wrap,task);
+
+  const a=document.createElement('a');
+  a.className='task chat-subtopic-row has-group-meta'
+    +(active?' selected':'')
+    +(taskUnreadFlag(task)?' unread':'')
+    +(task.board_archived?' archived':'')
+    +(task.pinned?' pinned':'')
+    +(state==='pending'?' is-pending':state==='running'?' is-running':'');
+  a.href=creating
+    ?(typeof boardListUrl==='function'?boardListUrl():boardPath('/'))
+    :(typeof boardTaskUrl==='function'?boardTaskUrl(task.session_id):boardPath('/?task='+encodeURIComponent(task.session_id)));
+  a.dataset.sessionId=task.session_id;
+  a.setAttribute('aria-current',active?'true':'false');
+
+  const main=document.createElement('div');
+  main.className='chat-subtopic-main';
+  const dot=document.createElement('span');
+  dot.className='chat-subtopic-dot is-'+state;
+  dot.setAttribute('aria-hidden','true');
+  const pureTitle=safeCleanTopicTitle(task,groupName);
+  const titleEl=document.createElement('span');
+  titleEl.className='chat-subtopic-title task-title';
+  titleEl.textContent=pureTitle;
+  titleEl.title=pureTitle;
+  main.append(dot,titleEl);
+  if(state==='pending'){
+    const tag=document.createElement('span');
+    tag.className='chat-subtopic-state is-pending';
+    const pCount=Number(task.pending_approvals||0);
+    tag.textContent=uiText('sidebar.groupQuickPending','待确认')+(pCount>1?' '+pCount:'');
+    main.append(tag)
+  }else if(state==='running'){
+    const tag=document.createElement('span');
+    tag.className='chat-subtopic-state is-running';
+    tag.textContent=uiText('sidebar.groupQuickRunning','进行中');
+    main.append(tag)
+  }
+  const timeEl=document.createElement('span');
+  timeEl.className='task-time chat-subtopic-time';
+  timeEl.textContent=formatGroupRowTime(task);
+  main.append(timeEl);
+  a.append(main);
+  const hit=contentSearchHits.get(task.session_id);
+  if(typeof hit?.snippet==='string'&&hit.snippet&&typeof taskSearchSnippet==='function'){
+    a.append(taskSearchSnippet(hit,taskSearchQuery))
+  }
+  if(!creating)a.append(actions);
+  attachChatTaskRowNavigation(a,task);
+  attachRowSwipe(wrap,a,tray);
+  wrap.append(tray,a);
+  return wrap
+}
+
+function isMultiGroupAutoExpanded(group){
+  if(selectedGroupId&&selectedGroupId===group.gid)return true;
+  if(taskSearchQuery.trim())return true;
+  return group.items.some(task=>
+    isGroupTaskPending(task)
+    ||isGroupTaskRunning(task)
+    ||Boolean(task.unread)
+    ||task.session_id===selected
+    ||Boolean(task.is_draft_creating)
+    ||task.session_id===rowTitleEditSessionId
+  )
+}
+
+function isMultiGroupExpanded(group){
+  if(selectedGroupId&&selectedGroupId===group.gid)return true;
+  if(taskSearchQuery.trim())return true;
+  if(group.items.some(task=>task.is_draft_creating||task.session_id===rowTitleEditSessionId))return true;
+  if(groupExpandOverrides.has(group.key))return Boolean(groupExpandOverrides.get(group.key));
+  if(collapsedGroups.has(group.key))return false;
+  return isMultiGroupAutoExpanded(group)
+}
+
+function multiGroupChatSection(group){
+  const expanded=isMultiGroupExpanded(group);
+  const section=document.createElement('section');
+  section.className='topic-group chat-multi-group'+(expanded?' is-expanded':' collapsed')+(group.hasPending?' is-pending':group.hasRunning?' is-running':'');
+  section.dataset.groupId=group.gid;
+
+  const head=document.createElement('button');
+  head.type='button';
+  head.className='chat-group-head';
+  head.setAttribute('aria-expanded',String(expanded));
+  head.title=expanded?uiText('sidebar.collapseGroupTopics','收起子话题'):uiText('sidebar.expandGroupTopics','展开子话题');
+  head.addEventListener('click',()=>toggleGroup(group.key,expanded));
+
+  const groupState=group.hasPending?'pending':group.hasRunning?'running':group.unreadCount>0?'unread':'done';
+  const avatar=createChatAvatar(group.name,group.sourceKind,groupState);
+  const body=document.createElement('div');
+  body.className='chat-card-body';
+
+  const line1=document.createElement('div');
+  line1.className='chat-card-line1';
+  const nameEl=document.createElement('span');
+  nameEl.className='chat-group-name';
+  nameEl.textContent=group.name;
+  nameEl.title=group.name;
+  line1.append(nameEl);
+  if(group.sourceKind==='feishu_dm'){
+    const dmTag=document.createElement('span');
+    dmTag.className='chat-kind-tag';
+    dmTag.textContent='私聊';
+    line1.append(dmTag)
+  }
+
+  const latestTask=group.latestTask||group.items[0];
+  const buildGroupBadges=container=>{
+    if(group.pendingCount>0){
+      const pill=document.createElement('span');
+      pill.className='chat-status-pill is-pending';
+      pill.textContent=uiText('sidebar.groupQuickPending','待确认')+' '+group.pendingCount;
+      container.append(pill)
+    }else if(group.runningCount>0){
+      const pill=document.createElement('span');
+      pill.className='chat-status-pill is-running';
+      pill.textContent=uiText('sidebar.groupQuickRunning','进行中')+(group.runningCount>1?' '+group.runningCount:'');
+      container.append(pill)
+    }else if(group.unreadCount>0){
+      const badge=document.createElement('span');
+      badge.className='chat-unread-badge';
+      badge.textContent=String(group.unreadCount);
+      badge.setAttribute('aria-label',uiText('sidebar.unreadCount','{count} 未读',{count:group.unreadCount}));
+      container.append(badge)
+    }
+    const countPill=document.createElement('span');
+    countPill.className='chat-topic-count-pill';
+    countPill.textContent=uiText('sidebar.topicCount','{count} 话题',{count:group.items.length})+(expanded?' ▾':' ▸');
+    container.append(countPill)
+  };
+
+  const right=document.createElement('span');
+  right.className='chat-card-right';
+  if(expanded)buildGroupBadges(right);
+  const timeEl=document.createElement('span');
+  timeEl.className='task-time chat-time';
+  timeEl.textContent=formatGroupRowTime(latestTask);
+  right.append(timeEl);
+  line1.append(right);
+  body.append(line1);
+
+  if(!expanded){
+    const line2=document.createElement('div');
+    line2.className='chat-card-line2';
+    const previewTitle=safeCleanTopicTitle(latestTask,group.name);
+    const previewEl=document.createElement('span');
+    previewEl.className='chat-latest-preview';
+    const latestSummary=String(latestTask?.summary_one_liner||'').trim();
+    previewEl.textContent=latestSummary&&!isRedundantSummaryForTitle(latestSummary,previewTitle)?(previewTitle+' · '+latestSummary):previewTitle;
+    previewEl.title=previewEl.textContent;
+    const line2Right=document.createElement('span');
+    line2Right.className='chat-line2-right';
+    buildGroupBadges(line2Right);
+    line2.append(previewEl,line2Right);
+    body.append(line2)
+  }
+  head.append(avatar,body);
+  section.append(head);
+
+  if(expanded){
+    const tree=document.createElement('div');
+    tree.className='chat-subtopics';
+    for(const task of group.items)tree.append(chatSubtopicRow(task,group.name));
+    section.append(tree)
+  }
+  return section
+}
+
+function buildGroupSectionWrapper(sectionClass,titleText,groups){
+  const section=document.createElement('section');
+  section.className='group-section '+sectionClass;
+  const head=document.createElement('div');
+  head.className='group-section-head';
+  const label=document.createElement('span');
+  label.className='group-section-title';
+  label.textContent=titleText;
+  const count=document.createElement('span');
+  count.className='group-section-count';
+  count.textContent=String(groups.length);
+  head.append(label,count);
+  section.append(head);
+  for(const group of groups){
+    section.append(group.items.length===1?singleGroupChatCard(group):multiGroupChatSection(group))
+  }
+  return section
+}
+
+function ungroupedChatSection(items){
+  const key='__ungrouped__';
+  const forceExpanded=Boolean(taskSearchQuery.trim())||items.some(task=>task.is_draft_creating||task.session_id===rowTitleEditSessionId);
+  const expanded=forceExpanded||(groupExpandOverrides.has(key)?Boolean(groupExpandOverrides.get(key)):!collapsedGroups.has(key));
+  const section=document.createElement('section');
+  section.className='project-group topic-group topic-group-ungrouped'+(expanded?'':' collapsed');
+  section.dataset.groupId='';
+  const head=document.createElement('button');
+  head.type='button';
+  head.className='project-head';
+  head.setAttribute('aria-expanded',String(expanded));
+  const chevron=document.createElement('span');
+  chevron.className='project-chevron';
+  chevron.setAttribute('aria-hidden','true');
+  chevron.textContent='›';
+  const label=document.createElement('span');
+  label.className='project-name';
+  label.textContent=uiText('sidebar.otherLocalSessions','其他 / 本地会话');
+  const count=document.createElement('span');
+  count.className='project-count';
+  count.textContent=String(items.length);
+  head.append(chevron,label,count);
+  head.addEventListener('click',()=>toggleGroup(key,expanded));
+  const headRow=document.createElement('div');
+  headRow.className='project-head-row';
+  headRow.append(head);
+  section.append(headRow);
+  if(expanded){
+    const children=document.createElement('div');
+    children.className='project-children';
+    for(const task of items){
+      const row=listRow(task);
+      row.classList.add('in-project','in-topic-group');
+      children.append(row)
+    }
+    section.append(children)
+  }
+  return section
 }
 
 function groupedListRows(shown){
@@ -818,89 +1590,50 @@ function groupedListRows(shown){
   if(pinned.length)nodes.push(pinnedSection(pinned));
   if(listMode==='group'){
     const byGroup=new Map();
+    const ungrouped=[];
     for(const task of regular){
       const gid=taskGroupId(task);
+      if(!gid){ungrouped.push(task);continue}
       if(!byGroup.has(gid))byGroup.set(gid,[]);
       byGroup.get(gid).push(task)
     }
-    const orderedGroups=[...byGroup.entries()].map(([gid,items])=>{
-      const sortedItems=[...items].sort((a,b)=>promptTime(b)-promptTime(a)||a.session_id.localeCompare(b.session_id));
-      const name=gid?(sortedItems.find(x=>x.group_name)?.group_name||gid):uiText('sidebar.ungrouped','未分组');
-      const latest=sortedItems.length?promptTime(sortedItems[0]):0;
-      return {gid,name,items:sortedItems,latest}
-    }).sort((a,b)=>{
-      if(!a.gid!==!b.gid)return a.gid?-1:1;
-      return b.latest-a.latest||a.name.localeCompare(b.name,'zh-CN')
+    const groups=[...byGroup.entries()].map(([gid,items])=>{
+      const byLatest=[...items].sort((a,b)=>promptTime(b)-promptTime(a)||a.session_id.localeCompare(b.session_id));
+      const sortedItems=[...items].sort((a,b)=>
+        (isGroupTaskPending(b)?1:0)-(isGroupTaskPending(a)?1:0)
+        ||(isGroupTaskRunning(b)?1:0)-(isGroupTaskRunning(a)?1:0)
+        ||promptTime(b)-promptTime(a)
+        ||a.session_id.localeCompare(b.session_id)
+      );
+      const rawName=byLatest.find(x=>x.group_name)?.group_name||'';
+      const name=safeCleanGroupName(rawName,gid);
+      const sourceKind=byLatest.find(x=>x.source_kind)?.source_kind||'';
+      const latestTask=byLatest[0];
+      const latest=latestTask?promptTime(latestTask):0;
+      const pendingCount=items.filter(isGroupTaskPending).length;
+      const runningCount=items.filter(isGroupTaskRunning).length;
+      const unreadCount=items.filter(task=>task.is_repo_integrator!==true&&task.unread).length;
+      return {
+        key:gid,gid,name,sourceKind,items:sortedItems,latestTask,latest,
+        pendingCount,runningCount,unreadCount,
+        hasPending:pendingCount>0,hasRunning:runningCount>0
+      }
     });
-    for(const {gid,name,items} of orderedGroups){
-      const key=gid||'__ungrouped__';
-      const collapsed=collapsedGroups.has(key)&&!selectedGroupId
-        &&!items.some(task=>task.is_draft_creating||task.session_id===rowTitleEditSessionId)&&!taskSearchQuery.trim();
-      const group=document.createElement('section');
-      group.className='project-group topic-group'+(collapsed?' collapsed':'');
-      group.dataset.groupId=gid;
-      const head=document.createElement('button');
-      head.type='button';
-      head.className='project-head';
-      head.setAttribute('aria-expanded',String(!collapsed));
-      head.title=collapsed?'展开群话题':'折叠群话题';
-      const chevron=document.createElement('span');
-      chevron.className='project-chevron';
-      chevron.setAttribute('aria-hidden','true');
-      chevron.textContent='›';
-      const label=document.createElement('span');
-      label.className='project-name';
-      label.textContent=name;
-      const count=document.createElement('span');
-      count.className='project-count';
-      const running=items.filter(task=>!task.board_archived&&isRunningListTask(task)).length;
-      const unread=items.filter(task=>task.is_repo_integrator!==true&&task.unread).length;
-      count.textContent=items.length+(running?' · '+running+' 运行':'');
-      head.append(chevron,label);
-      if(unread){
-        const badge=document.createElement('span');
-        badge.className='project-unread';
-        badge.textContent=uiText('sidebar.unreadCount','{count} 未读',{count:unread});
-        head.append(badge)
-      }
-      head.append(count);
-      head.addEventListener('click',()=>toggleGroup(key));
-      const headRow=document.createElement('div');
-      headRow.className='project-head-row';
-      headRow.append(head);
-      group.append(headRow);
-      if(!collapsed){
-        const children=document.createElement('div');
-        children.className='project-children';
-        for(const task of items){
-          const row=listRow(task);
-          row.classList.add('in-project','in-topic-group');
-          const titleEl=row.querySelector('.task-title');
-          if(titleEl&&task.topic_title)titleEl.textContent=task.topic_title;
-          if(task.summary_one_liner||task.source_kind){
-            const summaryEl=document.createElement('div');
-            summaryEl.className='task-topic-summary';
-            const srcLabel=taskSourceKindLabel(task.source_kind);
-            if(srcLabel){
-              const tag=document.createElement('span');
-              tag.className='task-source-tag';
-              tag.textContent=srcLabel;
-              summaryEl.append(tag)
-            }
-            if(task.summary_one_liner){
-              const txt=document.createElement('span');
-              txt.className='task-topic-summary-text';
-              txt.textContent=task.summary_one_liner;
-              summaryEl.append(txt)
-            }
-            const anchor=row.querySelector('a.task')||row;
-            anchor.append(summaryEl)
-          }
-          children.append(row)
-        }
-        group.append(children)
-      }
-      nodes.push(group)
+    const attentionGroups=groups
+      .filter(g=>g.hasPending||g.hasRunning)
+      .sort((a,b)=>(b.hasPending?1:0)-(a.hasPending?1:0)||b.latest-a.latest||a.name.localeCompare(b.name,'zh-CN'));
+    const chatGroups=groups
+      .filter(g=>!g.hasPending&&!g.hasRunning)
+      .sort((a,b)=>b.latest-a.latest||a.name.localeCompare(b.name,'zh-CN'));
+    if(attentionGroups.length){
+      nodes.push(buildGroupSectionWrapper('group-section-attention',uiText('sidebar.attentionSection','需关注 · 优先处理'),attentionGroups))
+    }
+    if(chatGroups.length){
+      nodes.push(buildGroupSectionWrapper('group-section-chats',uiText('sidebar.chatsSection','群聊与私聊会话'),chatGroups))
+    }
+    if(ungrouped.length){
+      const sortedUngrouped=[...ungrouped].sort((a,b)=>promptTime(b)-promptTime(a)||a.session_id.localeCompare(b.session_id));
+      nodes.push(ungroupedChatSection(sortedUngrouped))
     }
     return nodes
   }
@@ -1156,7 +1889,13 @@ function unarchivedPool(){
 }
 
 function matchesStatusFilter(task){
-  if(statusFilter==='all'||statusFilter==='archived')return true;
+  if(statusFilter==='archived')return true;
+  if(listMode==='group'&&groupQuickFilter!=='all'){
+    if(groupQuickFilter==='pending')return isGroupTaskPending(task);
+    if(groupQuickFilter==='running')return isGroupTaskRunning(task);
+    if(groupQuickFilter==='unread')return Boolean(task?.unread);
+  }
+  if(statusFilter==='all')return true;
   if(statusFilter==='running')return isRunningListTask(task);
   if(statusFilter==='pending')return isTaskPending(task);
   return true
@@ -1177,7 +1916,8 @@ function filteredTaskPool(pool=unarchivedPool()){
 
 function visibleTasks(){
   const pool=unarchivedPool();
-  return filteredTaskPool(statusFilter==='pending'?pool.concat(pendingIntegratorTasks()):pool).filter(matchesStatusFilter);
+  const includePendingIntegrators=statusFilter==='pending'||(listMode==='group'&&groupQuickFilter==='pending');
+  return filteredTaskPool(includePendingIntegrators?pool.concat(pendingIntegratorTasks()):pool).filter(matchesStatusFilter);
 }
 
 const pendingPinOverrides=new Map(),pendingTitleOverrides=new Map();
@@ -1620,85 +2360,101 @@ function listTools(){
   statusBar.className='status-filters';
   statusBar.setAttribute('role','group');
   statusBar.setAttribute('aria-label',uiText('filters.statusAria','按状态筛选'));
-  for(const [key,labelKey,fallback] of [
-    ['all','filters.statusAll','全部'],
-    ['running','filters.statusRunning','运行中'],
-    ['pending','filters.statusPending','待处理'],
-    ['archived','filters.statusArchived','已归档']
-  ]){
-    const b=document.createElement('button');
-    b.type='button';
-    b.className='status-filter'+(key==='pending'&&statusCounts.pending?' has-attention':'')+(key==='archived'?' status-filter-archived':'');
-    b.dataset.status=key;
-    b.setAttribute('aria-pressed',String(statusFilter===key));
-    b.append(document.createTextNode(uiText(labelKey,fallback)));
-    const count=statusCounts[key];
-    if(key==='archived'||(key!=='all'&&count>0)){
-      const badge=document.createElement('span');
-      badge.className='filter-count';
-      badge.textContent=String(count);
-      b.append(badge)
+  if(listMode==='group'&&statusFilter!=='archived'){
+    const quickBar=document.createElement('div');
+    quickBar.className='group-quick-filters';
+    quickBar.id='group-quick-filters';
+    quickBar.setAttribute('role','group');
+    quickBar.setAttribute('aria-label',uiText('filters.statusAria','按状态筛选'));
+    const quickCounts={
+      all:activeByHost.length,
+      pending:activeByHost.filter(isGroupTaskPending).length+pendingIntegratorsByHost.length,
+      running:activeByHost.filter(isGroupTaskRunning).length,
+      unread:activeByHost.filter(t=>Boolean(t.unread)).length,
+    };
+    for(const [key,labelKey,fallback] of [
+      ['all','sidebar.groupQuickAll','全部'],
+      ['pending','sidebar.groupQuickPending','待确认'],
+      ['running','sidebar.groupQuickRunning','进行中'],
+      ['unread','sidebar.groupQuickUnread','未读'],
+    ]){
+      const b=document.createElement('button');
+      b.type='button';
+      b.className='group-quick-filter'+(key==='pending'&&quickCounts.pending?' has-attention':'');
+      b.dataset.quickFilter=key;
+      b.dataset.status=key;
+      b.setAttribute('aria-pressed',String(groupQuickFilter===key));
+      b.append(document.createTextNode(uiText(labelKey,fallback)));
+      const count=quickCounts[key];
+      if(key==='all'||count>0){
+        const c=document.createElement('span');
+        c.className='filter-count';
+        c.textContent=String(count);
+        b.append(c)
+      }
+      b.addEventListener('click',()=>setGroupQuickFilter(key));
+      quickBar.append(b)
     }
-    if(key==='running'&&statusCounts.unread>0){
-      const badge=document.createElement('span');
-      badge.className='filter-unread-count';
-      badge.textContent=String(statusCounts.unread);
-      b.append(badge);
-      b.title=uiText('filters.runningWithUnread','运行中 {running} · 刚完成未读 {unread}',statusCounts);
-      b.setAttribute('aria-label',b.title);
+    statusBar.replaceChildren(quickBar);
+    statusBar.className='group-quick-filters-wrap'
+  }else{
+    for(const [key,labelKey,fallback] of [
+      ['all','filters.statusAll','全部'],
+      ['running','filters.statusRunning','运行中'],
+      ['pending','filters.statusPending','待处理'],
+      ['archived','filters.statusArchived','已归档']
+    ]){
+      const b=document.createElement('button');
+      b.type='button';
+      b.className='status-filter'+(key==='pending'&&statusCounts.pending?' has-attention':'')+(key==='archived'?' status-filter-archived':'');
+      b.dataset.status=key;
+      b.setAttribute('aria-pressed',String(statusFilter===key));
+      b.append(document.createTextNode(uiText(labelKey,fallback)));
+      const count=statusCounts[key];
+      if(key==='archived'||(key!=='all'&&count>0)){
+        const badge=document.createElement('span');
+        badge.className='filter-count';
+        badge.textContent=String(count);
+        b.append(badge)
+      }
+      if(key==='running'&&statusCounts.unread>0){
+        const badge=document.createElement('span');
+        badge.className='filter-unread-count';
+        badge.textContent=String(statusCounts.unread);
+        b.append(badge);
+        b.title=uiText('filters.runningWithUnread','运行中 {running} · 刚完成未读 {unread}',statusCounts);
+        b.setAttribute('aria-label',b.title);
+      }
+      b.addEventListener('click',()=>{
+        setStatusFilter(statusFilter===key&&key!=='all'?'all':key)
+      });
+      statusBar.append(b)
     }
-    b.addEventListener('click',()=>{
-      setStatusFilter(statusFilter===key&&key!=='all'?'all':key)
-    });
-    statusBar.append(b)
   }
   const archivedBanner=statusFilter==='archived'?[Object.assign(document.createElement('div'),{className:'archived-banner',textContent:uiText('sidebar.archivedHint','已归档会话仅在看板隐藏，点击「恢复」可立即放回列表')})]:[];
   const notice=listNotice?[Object.assign(document.createElement('div'),{className:'list-notice',textContent:listNotice,role:'alert'})]:[];
   const groupNodes=[];
   if(listMode==='group'){
-    const groupMap=new Map();
+    const activeGroupNames=new Map();
     for(const task of pool){
       const gid=taskGroupId(task);
       if(!gid)continue;
-      const prev=groupMap.get(gid)||{gid,name:task.group_name||gid,count:0,unread:0,latest:0};
-      prev.count++;
-      if(task.unread)prev.unread++;
-      const pt=promptTime(task);
-      if(pt>=prev.latest){prev.latest=pt;if(task.group_name)prev.name=task.group_name}
-      groupMap.set(gid,prev)
+      if(!activeGroupNames.has(gid)||task.group_name)activeGroupNames.set(gid,safeCleanGroupName(task.group_name,gid))
     }
-    const groups=[...groupMap.values()].sort((a,b)=>b.latest-a.latest||a.name.localeCompare(b.name,'zh-CN'));
-    if(selectedGroupId&&!groupMap.has(selectedGroupId))selectedGroupId='';
-    if(groups.length){
-      const gbar=document.createElement('div');
-      gbar.className='group-filters';
-      gbar.id='group-filters';
-      gbar.setAttribute('role','group');
-      gbar.setAttribute('aria-label',uiText('sidebar.byGroup','按群筛选'));
-      const allBtn=document.createElement('button');
-      allBtn.type='button';
-      allBtn.className='group-filter';
-      allBtn.dataset.groupId='';
-      allBtn.setAttribute('aria-pressed',String(!selectedGroupId));
-      allBtn.textContent=uiText('sidebar.allGroups','全部群');
-      allBtn.addEventListener('click',()=>setGroupFilter(''));
-      gbar.append(allBtn);
-      for(const g of groups){
-        const b=document.createElement('button');
-        b.type='button';
-        b.className='group-filter'+(g.unread?' has-unread':'');
-        b.dataset.groupId=g.gid;
-        b.setAttribute('aria-pressed',String(selectedGroupId===g.gid));
-        b.title=g.name+' ('+g.gid+')';
-        b.append(document.createTextNode(g.name));
-        const c=document.createElement('span');
-        c.className='filter-count';
-        c.textContent=String(g.count);
-        b.append(c);
-        b.addEventListener('click',()=>setGroupFilter(selectedGroupId===g.gid?'':g.gid));
-        gbar.append(b)
-      }
-      groupNodes.push(gbar)
+    if(selectedGroupId&&!activeGroupNames.has(selectedGroupId))selectedGroupId='';
+    if(selectedGroupId){
+      const chipBar=document.createElement('div');
+      chipBar.className='group-active-filter-bar';
+      const label=document.createElement('span');
+      label.className='group-active-filter-name';
+      label.textContent=activeGroupNames.get(selectedGroupId)||selectedGroupId;
+      const clearBtn=document.createElement('button');
+      clearBtn.type='button';
+      clearBtn.className='group-active-filter-clear';
+      clearBtn.textContent=uiText('sidebar.clearGroupFilter','查看全部群');
+      clearBtn.addEventListener('click',()=>setGroupFilter(''));
+      chipBar.append(label,clearBtn);
+      groupNodes.push(chipBar)
     }
   }
   return [...hostNodes,statusBar,...groupNodes,...archivedBanner,...notice];
@@ -1801,6 +2557,7 @@ function renderList(restoring=false,force=false){
   if(!force&&isRowTitleEditMounted())return;
   syncRunningRecentFinished();
   const ordinary=ordinaryListTasks();
+  maybeAutoSelectGroupMode(ordinary);
   const pendingIntegrators=pendingIntegratorTasks();
   const excludedArchivedAll=typeof serverExcludedArchivedCount==='function'?serverExcludedArchivedCount('all'):0;
   const excludedArchivedByHost=typeof serverExcludedArchivedCount==='function'?serverExcludedArchivedCount(hostFilter):0;
@@ -1812,7 +2569,8 @@ function renderList(restoring=false,force=false){
     const hit=contentSearchHits.get(task.session_id);
     return [task.session_id,hit.snippet,hit.match_count]
   })]);
-  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+selectedGroupId+'#'+hostFilter+'#'+statusFilter+'#'+recentKey+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+[...collapsedGroups].join(',')+'#'+ordinary.map(x=>[x.session_id,x.is_draft_creating?1:0,x.provider,x.project_name,x.project_root,x.title,x.custom_title||'',x.group_id||'',x.group_name||'',x.topic_key||'',x.topic_title||'',x.source_kind||'',x.summary_one_liner||'',x.cwd,x.status,hasActiveAsyncWatch(x),isRunningListTask(x),typeof taskWatchBadge==='function'?JSON.stringify(taskWatchBadge(x)):'',typeof taskDeployCallbackBadge==='function'?JSON.stringify(taskDeployCallbackBadge(x)):'',x.handoff_report_pending===true?(x.deploy_callback||x.worktree?.deploy_callback)?.batch_seq??true:false,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.pending_questions?.length,x.needs_input,x.standby_until||0,x.unread,x.unread_viewed?1:0,x.last_activity_at||x.updated_at||x.created_at,x.prompt_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof worktreeRowSignature==='function'?worktreeRowSignature(x):'',typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)+':'+(x.team.final_gate_state?.status||'')):''].join(':')).join('|')+'@'+(ordinary.some(task=>task.session_id===selected)?selected:'')+'#'+(typeof draft==='undefined'?'':draft?.id||'')+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'')+'#'+excludedArchivedAll+':'+excludedArchivedByHost+':'+(archivedLoadingNow?1:0);
+  const expandSig=[...groupExpandOverrides.entries()].map(([k,v])=>k+'='+(v?1:0)).sort().join(',');
+  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+groupQuickFilter+'#'+selectedGroupId+'#'+hostFilter+'#'+statusFilter+'#'+recentKey+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+[...collapsedGroups].join(',')+'#'+expandSig+'#'+ordinary.map(x=>[x.session_id,x.is_draft_creating?1:0,x.provider,x.project_name,x.project_root,x.title,x.custom_title||'',x.group_id||'',x.group_name||'',x.topic_key||'',x.topic_title||'',x.source_kind||'',x.summary_one_liner||'',x.source_url||'',x.cwd,x.status,hasActiveAsyncWatch(x),isRunningListTask(x),typeof taskWatchBadge==='function'?JSON.stringify(taskWatchBadge(x)):'',typeof taskDeployCallbackBadge==='function'?JSON.stringify(taskDeployCallbackBadge(x)):'',x.handoff_report_pending===true?(x.deploy_callback||x.worktree?.deploy_callback)?.batch_seq??true:false,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.pending_questions?.length,x.needs_input,x.standby_until||0,x.unread,x.unread_viewed?1:0,x.last_activity_at||x.updated_at||x.created_at,x.prompt_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof worktreeRowSignature==='function'?worktreeRowSignature(x):'',typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)+':'+(x.team.final_gate_state?.status||'')):''].join(':')).join('|')+'@'+(ordinary.some(task=>task.session_id===selected)?selected:'')+'#'+(typeof draft==='undefined'?'':draft?.id||'')+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'')+'#'+excludedArchivedAll+':'+excludedArchivedByHost+':'+(archivedLoadingNow?1:0);
   const pendingSignature=JSON.stringify([pendingIntegrators.map(task=>[
     task.session_id,task.provider,task.project_name,task.project_root,taskGroupId(task),task.group_name,
     task.status,task.needs_approval,task.pending_approvals,task.awaiting,task.pending_questions?.length,

@@ -1239,7 +1239,11 @@ if __name__ == '__main__':
 class ExplicitAidenRoleTests(_IsolatedAidenTestCase):
     def role(self, rid):
         preset = next(p for p in teams.load_default_team_catalog()['presets'] if p['id'] == 'tiered-dev')
-        return preset, next(r for r in preset['roles'] if r['id'] == rid)
+        role = next(r for r in preset['roles'] if r['id'] == rid)
+        if rid == 'operator':
+            role = dict(role, model='aiden_gw/gpt-6.1-terra', model_provider='aiden_gw',
+                        fallback_channels=[dict(model='gpt-6.1-terra', model_provider='', codex_profile='', effort='medium')])
+        return preset, role
 
     def test_preflight_all_execution_roles_and_official_harness(self):
         for rid in ('2-1', '1-2', 'operator', 'qa'):

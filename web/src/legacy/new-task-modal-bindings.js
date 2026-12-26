@@ -6,7 +6,8 @@ function closeNewTaskPicker(){
   $('new-task-modal').hidden=true;
   folderRequest++;
   if(typeof disposeWorktreeChoice==='function')disposeWorktreeChoice(newTaskWorktree);
-  newTaskWorktree=null
+  newTaskWorktree=null;
+  if(typeof newTaskTopicMeta!=='undefined')newTaskTopicMeta=null
 }
 
 $('cancel-new-task').addEventListener('click',closeNewTaskPicker);
@@ -30,6 +31,7 @@ $('create-new-task').addEventListener('click',()=>{
   }
   const worktree=newTaskWorktree;
   newTaskWorktree=null;
+  const topicMeta=typeof newTaskTopicMeta!=='undefined'&&newTaskTopicMeta?{...newTaskTopicMeta}:null;
   closeNewTaskPicker();
-  navigateToDraft({...preset,host:newTaskHost,worktree})
+  navigateToDraft({...preset,host:newTaskHost,worktree,topicMeta})
 });

@@ -42,13 +42,16 @@ VALID_HOSTS = ('codex', 'claude', 'antigravity')
 VALID_HARNESS = ('auto', 'app', 'cli')
 VALID_PERMISSION_MODES = ('read_only', 'standard', 'write')
 VALID_TEAM_MODES = ('dynamic', 'pipeline')
-COMPACT_PROMPT_RULES_VERSION = '3'
+COMPACT_PROMPT_RULES_VERSION = '4'
 COMPACT_VISUAL_RULES_VERSION = '1'
 _COMPACT_SCHEDULE_WATCH_RULE = (
     '定时/巡检用 tower-schedule 回传 job_id，禁自建 launchd/crontab；超过 3 分钟长作业先用 '
     'tower-schedule watch 注册，再通过结构化等待工具提交 watch_id 让出回合。'
 )
 OUTER_COMPACT_RULES_CHAR_BUDGET = 750
+_COMPACT_FRONTLINE_BOUNDARY_RULE = (
+    '一线边界：纯提问只答禁擅改；仅直办轻问答、只读查证与单模块小修；凡新方案、架构/机制重构、跨模块或多路编码，严禁自出方案，轻查取证后直接派单升级架构总控。'
+)
 _COMPACT_DESIGN_CONFIRM_RULE = (
     '方案边界：纯提问/探讨先答禁擅改部署；明确指令直推验收；扩范围、高危或多方案取舍用结构化确认工具暂停。'
 )
@@ -70,13 +73,15 @@ _COMPACT_NON_INTERACTIVE_WORKFLOW_RULE = (
 
 
 def compact_static_rules_for_role(role_spec, *, rules_injected, is_coordinator=False,
-                                  is_review_step=False, action='', design_confirm_mode=False,
+                                  is_first_line=False, is_review_step=False, action='', design_confirm_mode=False,
                                   interactive_binding=False):
     """Outer model judgement rules only; task evidence and editable roles stay separate."""
     if not rules_injected:
         return []
     rules = []
-    if is_coordinator:
+    if is_coordinator and is_first_line:
+        rules.append(_COMPACT_FRONTLINE_BOUNDARY_RULE)
+    elif is_coordinator:
         if not design_confirm_mode:
             rules.append(_COMPACT_DESIGN_CONFIRM_RULE)
         rules.append(_COMPACT_COORD_GOVERNANCE_RULE)
@@ -1619,8 +1624,10 @@ _COMPANY_PRESET_MARKER = 'seed_tiered_dev_company_v1'
 _TRIO_PRESET_MARKER = 'seed_tiered_dev_trio_v1'
 _CLAUDE_V2_PRESET_MARKER = 'seed_tiered_dev_claude_v2'
 _TIERED_DEV_AIDEN_EXEC_MARKER = 'seed_tiered_dev_aiden_exec_v1'
+_OPERATOR_PERSONAL_APP_MARKER = 'seed_operator_personal_app_v1'
+_COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER = 'seed_company_deepseek_manual_v1'
 _CURRENT_SEED_MARKERS = _REQUIRED_SEED_MARKERS | {
-    _COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER,
+    _COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER, _OPERATOR_PERSONAL_APP_MARKER, _COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER,
 }
 
 
@@ -1886,6 +1893,85 @@ def _seed_tiered_dev_aiden_exec(conn, now):
     conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES(?, '1')", (_TIERED_DEV_AIDEN_EXEC_MARKER,))
 
 
+_OPERATOR_COMPANY_CLI_FACTORY_PROMPT = '负责 macOS 桌面应用与 Web 浏览器操作、点击、填表和终态截图，截图保存到工作区 .ui-audit/。命令行模式下，需复用用户已登录 Mac Chrome 时使用 chrome_devtools，零干扰页面验收与截图使用 chrome_isolated（截图存工作区 .ui-audit/），严禁调用桌面端 node_repl；若报 DevToolsActivePort 缺失，清晰告知用户开启 Chrome 远程调试。回报操作步骤、实际现象和截图路径。严禁修改业务源码，手机真机和服务端日志排障由对应角色处理。'
+
+
+def _seed_operator_personal_app(conn, now):
+    """Upgrade only known operator channels; never rewrite session history or custom roles."""
+    catalog = load_default_team_catalog()
+    factory_company = next(p for p in catalog['presets'] if p['id'] == 'tiered-dev-company')
+    factory_prompt = next(r['prompt'] for r in factory_company['roles'] if r['id'] == 'operator')
+    aiden = dict(model='aiden_gw/gpt-6.1-terra', model_provider='aiden_gw', codex_profile='', effort='medium')
+    for preset_id in ('tiered-dev-company', 'tiered-dev'):
+        row = conn.execute('SELECT spec_json FROM team_presets WHERE preset_id=?', (preset_id,)).fetchone()
+        if not row:
+            continue
+        try:
+            preset = json.loads(row[0])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(preset, dict):
+            continue
+        roles = preset.get('roles')
+        if not isinstance(roles, list):
+            continue
+        role = next((r for r in roles if isinstance(r, dict) and r.get('id') == 'operator' and r.get('host') == 'codex'), None)
+        changed = False
+        if preset_id == 'tiered-dev-company':
+            policy = preset.get('channel_policy')
+            if not isinstance(policy, dict) or policy.get('mode') != 'company_only' or 'allow_operator_personal_app' in policy:
+                continue
+            policy['allow_operator_personal_app'] = True
+            changed = True
+            if role and (role.get('harness') != 'app' or role.get('model_provider') or role.get('codex_profile')
+                         or str(role.get('model') or '').startswith('aiden_gw/')):
+                targets = [t for t in role_company_channel_targets(role)
+                           if t['model_provider'] or t['codex_profile'] or t['model'].startswith('aiden_gw/')]
+                role.update(harness='app', model='gpt-6.1-terra', model_provider='', codex_profile='',
+                            effort=role.get('effort') or 'medium', fallback_channels=targets[:4])
+                if role.get('prompt') == _OPERATOR_COMPANY_CLI_FACTORY_PROMPT:
+                    role['prompt'] = factory_prompt
+        elif role:
+            old_aiden = (role.get('model') == aiden['model'] and role.get('model_provider') == 'aiden_gw'
+                         and not role.get('codex_profile'))
+            old_local = (role.get('model') == 'gpt-6.1-terra' and not any(role.get(k) for k in
+                         ('model_provider', 'codex_profile', 'fallback_channels')))
+            if old_aiden or old_local:
+                extras = [t for t in role_company_channel_targets(role)[1:]
+                          if t['model_provider'] and (t['model'], t['model_provider'], t['codex_profile']) !=
+                          (aiden['model'], 'aiden_gw', '')]
+                role.update(harness='app', model='gpt-6.1-terra', model_provider='', codex_profile='',
+                            fallback_channels=[dict(aiden, effort=role.get('effort') or 'medium'), *extras][:4])
+                changed = True
+        if changed:
+            conn.execute('UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id=?',
+                         (json.dumps(preset, ensure_ascii=False), now, preset_id))
+    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES(?, '1')", (_OPERATOR_PERSONAL_APP_MARKER,))
+
+
+def _seed_company_deepseek_manual(conn, now):
+    """Append the manual company role without rewriting existing configuration or sessions."""
+    row = conn.execute("SELECT spec_json FROM team_presets WHERE preset_id='tiered-dev-company'").fetchone()
+    if row is not None:
+        try:
+            preset = json.loads(row['spec_json'])
+        except (ValueError, TypeError):
+            preset = None
+        if isinstance(preset, dict):
+            policy = preset.get('channel_policy')
+            roles = preset.get('roles')
+            if (isinstance(policy, dict) and policy.get('mode') == 'company_only'
+                    and isinstance(roles, list) and not any(
+                        isinstance(role, dict) and (role.get('id') == 'deepseek' or role.get('mention') == 'deepseek')
+                        for role in roles)):
+                factory = next(p for p in load_default_team_catalog()['presets'] if p['id'] == 'tiered-dev-company')
+                role = next(r for r in factory['roles'] if r['id'] == 'deepseek')
+                roles.append(copy.deepcopy(role))
+                conn.execute("UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id='tiered-dev-company'",
+                             (json.dumps(preset, ensure_ascii=False), now))
+    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES(?, '1')", (_COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER,))
+
+
 def _write_seed_catalog(conn, now):
     catalog = load_default_team_catalog()
     conn.executemany(
@@ -1900,7 +1986,7 @@ def _write_seed_catalog(conn, now):
     )
     conn.executemany(
         "INSERT OR REPLACE INTO team_meta(key, value) VALUES(?, '1')",
-        [(version,) for version in sorted(_SEED_CATALOG_MARKERS | {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER})],
+        [(version,) for version in sorted(_SEED_CATALOG_MARKERS | {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER, _OPERATOR_PERSONAL_APP_MARKER, _COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER})],
     )
 
 
@@ -1915,7 +2001,7 @@ def ensure_seeded(data_dir=None):
             conn.execute('BEGIN IMMEDIATE')
             with conn:
                 applied = _applied_seed_markers(conn)
-                if not {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER} <= initial_markers and (
+                if not {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER, _OPERATOR_PERSONAL_APP_MARKER, _COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER} <= initial_markers and (
                     'seed_v1' in applied
                     or conn.execute('SELECT 1 FROM team_presets LIMIT 1').fetchone()
                     or conn.execute('SELECT 1 FROM team_roles LIMIT 1').fetchone()
@@ -1929,6 +2015,10 @@ def ensure_seeded(data_dir=None):
                         _seed_tiered_dev_claude_v2(conn, now)
                     if _TIERED_DEV_AIDEN_EXEC_MARKER not in applied:
                         _seed_tiered_dev_aiden_exec(conn, now)
+                    if _OPERATOR_PERSONAL_APP_MARKER not in applied:
+                        _seed_operator_personal_app(conn, now)
+                    if _COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER not in applied:
+                        _seed_company_deepseek_manual(conn, now)
                     _invalidate_cache(clear_detail_cache=False)
                     return
                 if 'seed_v1' not in applied:
@@ -2069,6 +2159,10 @@ def ensure_seeded(data_dir=None):
                     conn.execute(
                         "INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_stage_budget_soft_notice_v1', '1')"
                     )
+                if _OPERATOR_PERSONAL_APP_MARKER not in _applied_seed_markers(conn):
+                    _seed_operator_personal_app(conn, now)
+                if _COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER not in _applied_seed_markers(conn):
+                    _seed_company_deepseek_manual(conn, now)
         finally:
             conn.close()
         # The new revision invalidates detail reads without evicting their cache
@@ -2741,6 +2835,11 @@ def validate_role_spec(raw):
         'optional': bool(raw.get('optional', False)),
         'prompt': prompt,
     }
+    manual_only = raw.get('manual_only')
+    if manual_only is not None and not isinstance(manual_only, bool):
+        raise ValueError('仅手动 @ 触发配置需为布尔值')
+    if manual_only is True:
+        spec['manual_only'] = True
     if fallback_channels:
         spec['fallback_channels'] = fallback_channels
     return spec
@@ -2797,6 +2896,14 @@ def active_roles(team_config):
     roles = (team_config or {}).get('roles') or []
     enabled = [r for r in roles if r.get('enabled', True)]
     return enabled or list(roles)
+
+
+def is_manual_only_role(role):
+    return isinstance(role, Mapping) and bool(role.get('manual_only'))
+
+
+def delegatable_roles(team_config):
+    return [role for role in active_roles(team_config) if not is_manual_only_role(role)]
 
 
 def active_operator_role(team_config):
@@ -2878,6 +2985,11 @@ def normalize_channel_policy(raw):
     if on_unavailable not in ('pause', 'fallback'):
         raise ValueError('不支持的渠道不可用处理方式')
     policy = {'mode': mode, 'on_unavailable': on_unavailable}
+    allow_app = raw.get('allow_operator_personal_app')
+    if allow_app is not None and not isinstance(allow_app, bool):
+        raise ValueError('仅电脑操作员允许个人桌面 App 配置需为布尔值')
+    if mode == 'company_only' and allow_app is True:
+        policy['allow_operator_personal_app'] = True
     for key, label in (('allowed_providers', '允许的服务商'), ('allowed_profiles', '允许的档案')):
         values = raw.get(key, [])
         if not isinstance(values, list):
@@ -2899,6 +3011,34 @@ def is_company_only_team(team_cfg):
 
 def company_channel_on_unavailable(team_cfg):
     return team_channel_policy(team_cfg)['on_unavailable']
+
+
+def is_operator_role(role):
+    return isinstance(role, Mapping) and base_role_id(str(role.get('id') or '').strip()) in _OPERATOR_ROLE_IDS
+
+
+def allows_operator_personal_app(team_cfg):
+    policy = team_channel_policy(team_cfg)
+    return policy['mode'] == 'company_only' and bool(policy.get('allow_operator_personal_app'))
+
+
+def is_company_operator_app_exempt(team_cfg, role, *, harness_override=None, action_mode=None):
+    if not allows_operator_personal_app(team_cfg) or not is_operator_role(role):
+        return False
+    if role.get('host') != 'codex' or role.get('permission_mode') == 'read_only' or role.get('coordinator_delegate_only'):
+        return False
+    if str(action_mode or role.get('action_mode') or '').strip().lower() in {'research', 'review'}:
+        return False
+    if str(harness_override or role.get('harness') or 'auto').strip().lower() != 'app':
+        return False
+    model = str(role.get('model') or '').strip()
+    if any(part.startswith('team-gpt-') for part in model.lower().split('/')):
+        return False
+    if str(role.get('model_provider') or '').strip() or str(role.get('codex_profile') or '').strip():
+        return False
+    policy = team_channel_policy(team_cfg)
+    prefix, separator, _ = model.partition('/')
+    return not (separator and prefix in (*policy['allowed_providers'], 'aiden_gw', 'openai'))
 
 
 def is_allowed_company_target(team_cfg, *, host, model='', model_provider='', codex_profile='', profile_provider=''):
@@ -2980,6 +3120,7 @@ def validate_team_config(raw):
     if not any(r.get('enabled', True) for r in roles):
         roles[0]['enabled'] = True
     enabled_roles = [r for r in roles if r.get('enabled', True)]
+    auto_enabled = [r for r in enabled_roles if not is_manual_only_role(r)] or enabled_roles
     coord = str(raw.get('coordinator_role') or '').strip().lstrip('@')
     valid_mentions = {r['mention']: r['mention'] for r in enabled_roles}
     valid_ids = {r['id']: r['mention'] for r in enabled_roles}
@@ -2988,10 +3129,12 @@ def validate_team_config(raw):
     elif coord in valid_ids:
         coordinator_role = valid_ids[coord]
     else:
-        delegator = next((r['mention'] for r in enabled_roles if r.get('can_delegate')), None)
-        coordinator_role = delegator or enabled_roles[0]['mention']
+        delegator = next((r['mention'] for r in auto_enabled if r.get('can_delegate')), None)
+        coordinator_role = delegator or auto_enabled[0]['mention']
     entry = str(raw.get('entry_role') or '').strip().lstrip('@')
-    entry_role = valid_mentions.get(entry) or valid_ids.get(entry) or coordinator_role
+    entry_role = valid_mentions.get(entry) or valid_ids.get(entry) or (
+        coordinator_role if any(r['mention'] == coordinator_role for r in auto_enabled) else auto_enabled[0]['mention']
+    )
     try:
         max_hops = max(1, min(40, int(raw.get('max_hops', 12))))
     except (TypeError, ValueError):
@@ -3420,7 +3563,7 @@ def sticky_role_id(config, state=None):
     if role_id == entry_role_id(cfg):
         return None
     return next((r['id'] for r in cfg.get('roles') or []
-                 if r['id'] == role_id and r.get('enabled', True)), None)
+                 if r['id'] == role_id and r.get('enabled', True) and not is_manual_only_role(r)), None)
 
 
 def resolve_default_role_id(config, state=None):
@@ -3432,7 +3575,8 @@ def resolve_default_role_id(config, state=None):
     proposal_key = current_state.get('last_design_coordinator_role_id')
     if proposal_key and cfg.get('mode') != 'pipeline' and current_state.get('last_turn_was_proposal'):
         proposal_role = _role_id_for_key(cfg, proposal_key)
-        if any(r['id'] == proposal_role and r.get('enabled', True) for r in cfg.get('roles') or ()):
+        if any(r['id'] == proposal_role and r.get('enabled', True) and not is_manual_only_role(r)
+               for r in cfg.get('roles') or ()):
             return proposal_role
     return entry_role_id(cfg)
 
@@ -3443,7 +3587,7 @@ def resolve_active_controller_state(config, state) -> tuple[str | None, bool]:
         return None, False
     coord_id, entry_id = coordinator_role_id(config), entry_role_id(config)
     controllers = [
-        role['id'] for role in active_roles(config)
+        role['id'] for role in delegatable_roles(config)
         if role.get('enabled', True) and (role['id'] in (coord_id, entry_id) or role.get('can_delegate'))
     ]
     if not controllers:
@@ -4908,6 +5052,8 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
             'enabled': role.get('enabled', True),
             'optional': role.get('optional', False),
         }
+        if is_manual_only_role(role):
+            public_role['manual_only'] = True
         if not slim:
             public_role.update(
                 harness=role['harness'],
@@ -5514,7 +5660,7 @@ def base_role_id(role_key):
 
 def is_channel_bucket_suffix(part):
     """Channel isolation is not a delegated action slot."""
-    return isinstance(part, str) and (part == 'aiden' or part.startswith('codex:'))
+    return isinstance(part, str) and (part in {'aiden', 'codex-app'} or part.startswith('codex:'))
 
 
 def role_key_subslot_tokens(role_key):
@@ -6037,8 +6183,8 @@ def latest_visible_role_reply_text(root_session_id, *, before_seq=None, data_dir
             return ''
 
 
-def latest_turn_spec(root_session_id, *, after_seq=0, data_dir=None) -> str:
-    """Return the latest `spec` ledger entry's stripped text at or after `after_seq`, or `''`."""
+def latest_turn_spec(root_session_id, *, after_seq=0, strict_after=False, exclude_role_id=None, data_dir=None) -> str:
+    """Read the latest spec, optionally strictly unread and authored by another role."""
     if not isinstance(root_session_id, str) or not root_session_id:
         return ''
     with _lock:
@@ -6053,8 +6199,11 @@ def latest_turn_spec(root_session_id, *, after_seq=0, data_dir=None) -> str:
             sql = "SELECT text FROM team_ledger WHERE root_session_id=? AND entry_kind='spec'"
             params = [root_session_id]
             if isinstance(after_seq, int) and not isinstance(after_seq, bool) and after_seq > 0:
-                sql += ' AND seq>=?'
+                sql += ' AND seq>?' if strict_after else ' AND seq>=?'
                 params.append(after_seq)
+            if exclude_role_id:
+                sql += ' AND (role_id IS NULL OR role_id!=?)'
+                params.append(exclude_role_id)
             sql += ' ORDER BY seq DESC LIMIT 1'
             row = conn.execute(sql, params).fetchone()
             return (row['text'] or '').strip() if row else ''
@@ -6948,6 +7097,10 @@ def parse_delegations_with_diagnostics(
             reason = f'目标角色 @{name} 不在当前名册' if name else '派单缺少目标角色 to'
             diagnostics.append({'code': 'invalid_role', 'line': line, 'reason': reason})
             continue
+        if is_manual_only_role(target):
+            diagnostics.append({'code': 'manual_only_role', 'line': line,
+                                'reason': f'角色 @{target["mention"]} 仅限用户手动 @ 触发，禁止自动委派'})
+            continue
         parts, pos = [], opening.end()
         for marker in nested_spec_tags.get(opening, ()):
             parts.append(control[pos:marker.start()])
@@ -7092,25 +7245,27 @@ def _role_match_patterns(roles):
         host_counts[h] = host_counts.get(h, 0) + 1
     patterns = []
     for r in roles or []:
+        manual_only = is_manual_only_role(r)
         tokens = set()
         for field in (r.get('mention'), r.get('id'), r.get('name')):
             tok = str(field or '').strip().lstrip('@')
             if tok:
                 tokens.add(tok)
         host = r.get('host') or ''
-        if host_counts.get(host, 0) == 1:
+        if not manual_only and host_counts.get(host, 0) == 1:
             for alias in _HOST_ALIASES.get(host, ()):
                 tokens.add(alias)
         model_low = str(r.get('model') or '').lower()
-        for alias in _HOST_ALIASES.get(host, ()):
+        for alias in (() if manual_only else _HOST_ALIASES.get(host, ())):
             if alias in model_low and sum(1 for other in roles if alias in str(other.get('model') or '').lower()) == 1:
                 tokens.add(alias)
         regexes = []
+        prefix = r'[@＠]' if manual_only else r'@?'
         for tok in sorted(tokens, key=len, reverse=True):
             if re.fullmatch(r'[A-Za-z0-9_-]+', tok):
-                regexes.append(re.compile(r'(?<![A-Za-z0-9_-])@?' + re.escape(tok) + r'(?![A-Za-z0-9_-])', re.IGNORECASE))
+                regexes.append(re.compile(r'(?<![A-Za-z0-9_-])' + prefix + re.escape(tok) + r'(?![A-Za-z0-9_-])', re.IGNORECASE))
             else:
-                regexes.append(re.compile(r'@?' + re.escape(tok), re.IGNORECASE))
+                regexes.append(re.compile(prefix + re.escape(tok), re.IGNORECASE))
         patterns.append((r, regexes))
     return patterns
 
@@ -7223,7 +7378,8 @@ def parse_prompt_role_assignments(prompt, roles):
                     'phase_label': '复验闭环门禁',
                 })
     else:
-        for idx, r in enumerate(roles):
+        auto_roles = [r for r in roles if not is_manual_only_role(r)] or roles
+        for idx, r in enumerate(auto_roles):
             is_gate = bool(r.get('review_gate')) and idx > 0
             stage_plan.append({
                 'role_id': r['id'],
@@ -7688,7 +7844,7 @@ def build_worker_prompt_with_delta(
 ):
     """Assemble the hidden `<tower-team-context>` delta block + current task instruction."""
     roles = active_roles(team_config)
-    other_roles = [r for r in roles if r['id'] != role_spec['id']]
+    other_roles = [r for r in roles if r['id'] != role_spec['id'] and not is_manual_only_role(r)]
     coord_id = coordinator_role_id(team_config)
     entry_id = entry_role_id(team_config)
     is_first_line = is_coordinator and role_spec['id'] == entry_id and entry_id != coord_id
@@ -7706,7 +7862,7 @@ def build_worker_prompt_with_delta(
         + (f" · {r['level']}" if normalize_role_level(r.get('level')) else '')
         + '）'
         + ('' if is_tiered_coord else f"：{(r.get('prompt') or '')[:roster_prompt_limit]}")
-        for r in roles
+        for r in roles if not is_manual_only_role(r) or r['id'] == role_spec['id']
     ]
     unseen = list_ledger_entries(root_session_id, after_seq=cursor_seq, data_dir=data_dir)
     delta_block = _summarize_delta_entries(unseen, exclude_role_id=role_spec['id'] if cursor_seq > 0 else None)
@@ -7771,6 +7927,7 @@ def build_worker_prompt_with_delta(
         )
         outer_rules = compact_static_rules_for_role(
             role_spec, rules_injected=context['rules_injected'], is_coordinator=is_coordinator,
+            is_first_line=is_first_line,
             is_review_step=is_review_step, action=action, design_confirm_mode=design_confirm_mode,
             interactive_binding=interactive_binding)
         if inject_visual:
@@ -7788,7 +7945,8 @@ def build_worker_prompt_with_delta(
         has_ledger = bool(ledger and (ledger['items'] or ledger['pending_messages']))
         mandates = role_mandates if isinstance(role_mandates, dict) else {}
         mandate_lines = [f"- @{r['mention']}：{mandates[r['id']]}" for r in roles
-                         if isinstance(mandates.get(r['id']), str) and mandates[r['id']].strip()]
+                         if (not is_manual_only_role(r) or r['id'] == role_spec['id'])
+                         and isinstance(mandates.get(r['id']), str) and mandates[r['id']].strip()]
         metadata = dict(v=1, root_session_id=root_session_id, role_id=role_spec['id'],
                         role_mention=role_spec.get('mention'), role_name=role_spec.get('name'),
                         team_mode=team_config.get('mode'), harness=compact_harness,

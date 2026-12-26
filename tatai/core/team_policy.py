@@ -65,6 +65,39 @@ _NON_CODE_ACTION_MODES = frozenset({'review', 'research', 'ops', 'plan'})
 _DEFAULT_REVIEWER_IDS = ('2-2', 'code-reviewer', 'reviewer', '3-1')
 
 
+def should_direct_route_to_architect(prompt: Any) -> bool:
+    """Conservatively route explicit design actions, never infer plans from replies."""
+    text = re.sub(r'```[^\n]*\n.*?```|~~~[^\n]*\n.*?~~~', '', str(prompt or ''), flags=re.S)
+    text = re.sub(r'(?m)^\s*(?:```|~~~)[^\n]*$', '', text)
+    text = re.sub(r'\s+', ' ', text).strip().lower()
+    if not text:
+        return False
+    # Fact-finding, retrospection and evaluation are not authorization to design.
+    if re.search(r'复盘|解释|哪些|为什么|怎么流转|是什么|是否|会不会|评估|能否|有没有|是不是|[吗么][？?]?$', text):
+        return False
+    if re.search(r'\b(?:why|how|what)\b.*[?？]|^\s*(?:why|how|what)\b', text):
+        return False
+    systemic = re.search(
+        r'(?:彻底|整体|全面|系统性?|跨模块|多模块|重新|底层|机制|架构)(?:地|的)?'
+        r'(?:重构|改造|重写|重新设计|治理)|并行开发', text)
+    if not systemic and re.search(r'单点小修|修复一行|文案|样式|单测', text):
+        return False
+    if re.search(r'(?:当前|现有|现在|昨晚|昨天).*?(?:怎样|如何|哪些|什么|有没有|是否|怎么样)|'
+                 r'(?:方案|架构|重构|机制).*(?:如何运作|怎么工作|如何流转)', text):
+        return False
+    return bool(systemic or re.search(
+        r'(?:制定|设计|拟定|起草|定一下|定个|出|给我|给个|写|梳理|规划|做)'
+        r'[^。！？]{0,14}(?:方案|架构设计|蓝图|改造计划|技术规划)|'
+        r'(?:优化|改造|治理|实施|技术|闭环|架构|重构|整体|系统|接入)方案|'
+        r'方案[^。！？]{0,8}(?:review|评审|给我看|确认)|'
+        r'(?:重构|重新设计)(?:一下|下|这个|当前|这套|整个|现有)|'
+        r'(?:制定|设计|实施|执行|落地|治本|改造|重构).*第一性原理|'
+        r'第一性原理.*(?:制定|设计|实施|执行|落地|治本|改造|重构)|'
+        r'\b(?:design|propose|draft|write|create)\b[^.!?]{0,60}'
+        r'\b(?:proposal|architecture|redesign|plan)\b|'
+        r'^(?:please\s+)?(?:refactor|redesign)\b', text))
+
+
 def model_family(model: Any, host: Any = '', *, codex_profile: str = '', model_provider: str = '') -> str:
     """Classify known models and keep virtual routes or custom defaults unknown."""
     m = str(model or '').strip().lower()
@@ -569,6 +602,9 @@ def resolve_step_route(
     model_provider = routed.get('model_provider') or ''
     codex_profile = routed.get('codex_profile') or ''
     if locked_team is not None:
+        if teams.is_company_operator_app_exempt(locked_team, routed, action_mode=action_mode):
+            routed.pop('company_channel_unavailable', None)
+            return routed
         error = _company_target_error(
             locked_team, host=routed.get('host'), model=routed.get('model') or '',
             model_provider=model_provider, codex_profile=codex_profile, profile_provider=profile_provider,

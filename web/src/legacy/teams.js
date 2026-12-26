@@ -104,7 +104,7 @@ const SESSION_TEAM_DETAIL_FIELDS = [
   'max_hops', 'max_revisions', 'max_role_cycles', 'stage_budget_minutes',
   'stage_budget_uncached_tokens', 'auto_resume_on_restart',
 ];
-const SESSION_TEAM_ROLE_FIELDS = ['id', 'mention', 'name', 'color', 'host', 'model', 'level', 'enabled', 'optional'];
+const SESSION_TEAM_ROLE_FIELDS = ['id', 'mention', 'name', 'color', 'host', 'model', 'level', 'enabled', 'optional', 'manual_only'];
 const SESSION_TEAM_GATE_FIELDS = ['status', 'round', 'max_rejections', 'accepted_at', 'stagnation_stop_loss'];
 let sessionTeamDetailRequest = null;
 let pendingSessionTeamModal = null;
@@ -176,7 +176,10 @@ function mergeSessionTeamDetail(task, detail) {
     }
     merged.roles = roles.map(role => {
       const saved = fullRoles.get(role.id);
-      return saved ? {...saved, ...teamDetailListFields(role, SESSION_TEAM_ROLE_FIELDS)} : role;
+      if (!saved) return role;
+      const mergedRole = {...saved, ...teamDetailListFields(role, SESSION_TEAM_ROLE_FIELDS)};
+      if (!Object.hasOwn(role, 'manual_only') || !role.manual_only) delete mergedRole.manual_only;
+      return mergedRole;
     });
     const gate = team.final_gate_state;
     const fullGate = full.final_gate_state;
@@ -3170,6 +3173,14 @@ function renderTeamMentionBar(task) {
     if (r.host) chip.append(hostIcon(r.host));
     chip.append(document.createTextNode(`@${mention} ${name}`));
     appendTeamLevelBadge(chip, r.level);
+    if (r.manual_only) {
+      const badge = document.createElement('span');
+      badge.className = 'team-mention-default-badge';
+      badge.dataset.manualOnly = 'true';
+      badge.textContent = '手动@';
+      chip.append(badge);
+      chip.title += '\n仅限用户手动 @ 触发，平时不会自动调度';
+    }
     if (r === defaultRole) {
       chip.dataset.defaultTarget = 'true';
       if (stickyRole) chip.dataset.stickyTarget = 'true';

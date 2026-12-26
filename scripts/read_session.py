@@ -92,7 +92,7 @@ def session_metadata(session_id, task, state, *, has_history, converted=False,
                            if isinstance(x, (int, float))), default=None),
         'resolved_from': resolved_from,
     }
-    for key in ('group_id', 'group_name', 'topic_key', 'topic_title', 'source_kind', 'summary_one_liner'):
+    for key in ('group_id', 'group_name', 'topic_key', 'topic_title', 'source_kind', 'summary_one_liner', 'source_url'):
         if task.get(key):
             meta[key] = task[key]
     return meta
@@ -361,7 +361,7 @@ def observed_metadata(directory, session_id):
             topics = json_object(topics_path.read_text(encoding='utf-8'))
             entry = topics.get(session_id)
             if isinstance(entry, dict):
-                for key in ('group_id', 'group_name', 'topic_key', 'topic_title', 'source_kind', 'summary_one_liner'):
+                for key in ('group_id', 'group_name', 'topic_key', 'topic_title', 'source_kind', 'summary_one_liner', 'source_url'):
                     if isinstance(entry.get(key), str) and entry[key]:
                         meta[key] = entry[key]
         except OSError:

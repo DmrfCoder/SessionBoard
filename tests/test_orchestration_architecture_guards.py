@@ -119,6 +119,7 @@ class ArchitectureGuards(unittest.TestCase):
                     # Transport envelopes and role/task payloads are not static rules.
                     rules = teams.compact_static_rules_for_role(
                         role, rules_injected=True, is_coordinator=options.get('is_coordinator', False),
+                        is_first_line=role_id == '2-2',
                         is_review_step=options.get('action_mode') == 'review',
                         action=options.get('action_mode', ''))
                     if state['visual_guidance_injected']:

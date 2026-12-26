@@ -229,6 +229,98 @@ class GroupTopicMetadataTests(unittest.TestCase):
         self.assertTrue(remote_routes.check_request('POST', f'/api/sessions/{SID_1}/topic', json_headers, 120, {}).allowed)
         self.assertTrue(remote_routes.check_request('PUT', f'/api/sessions/{SID_1}/topic', json_headers, 120, {}).allowed)
 
+    def test_source_url_validation_persistence_and_passthrough(self):
+        valid_url = 'https://applink.feishu.cn/client/chat/open?openChatId=oc_dev_group_1&tab=chat'
+        st, res = self.call('POST', f'/api/sessions/{SID_1}/topic', {
+            'group_id': 'oc_dev_group_1',
+            'group_name': '研发值班群',
+            'topic_title': '外链验证',
+            'source_kind': 'feishu_group',
+            'source_url': valid_url,
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(res['topic']['source_url'], valid_url)
+
+        # List & detail snapshot expose source_url, while sessions without it stay clean.
+        st, listed = self.call('GET', '/api/sessions')
+        self.assertEqual(st, 200)
+        by_id = {row['session_id']: row for row in listed['sessions']}
+        self.assertEqual(by_id[SID_1]['source_url'], valid_url)
+        self.assertNotIn('source_url', by_id[SID_3])
+
+        st, msg_payload = self.call('GET', f'/api/sessions/{SID_1}/messages?include_meta=1')
+        self.assertEqual(st, 200)
+        self.assertEqual(msg_payload['session_meta']['source_url'], valid_url)
+
+        # Persists cleanly across disk reload.
+        self.board.session_topics = None
+        reloaded = session_handlers.load_session_topics(self.board)
+        self.assertEqual(reloaded[SID_1]['source_url'], valid_url)
+
+        # Rejects invalid protocols, whitespace/control chars, oversize URLs, credentials and sensitive params.
+        invalid_urls = [
+            'javascript:alert(1)',
+            'data:text/html,<script>alert(1)</script>',
+            'file:///etc/passwd',
+            'ftp://example.com/chat',
+            'https://example.com/chat with space',
+            'https://example.com/chat\nnewline',
+            'https://example.com/chat\x00null',
+            'https://user:pass@example.com/chat',
+            'https://example.com/' + ('a' * 990),
+            'https://example.com/chat?access_token=abc',
+            'https://example.com/chat?app_secret=xyz',
+            'https://example.com/chat?password=123',
+            'https://example.com/chat?credential=abc',
+            'https://example.com/chat?x-signature=deadbeef',
+            'https://example.com/chat#token=leaked',
+            12345,
+        ]
+        for bad in invalid_urls:
+            st, _ = self.call('POST', f'/api/sessions/{SID_1}/topic', {'source_url': bad})
+            self.assertEqual(st, 400, f'expected 400 for {bad!r}')
+
+        # POST /api/threads rejects invalid source_url and persists valid http/https source_url.
+        st, _ = self.call('POST', '/api/threads', {
+            'host': 'claude',
+            'folderPath': str(self.work),
+            'prompt': '非法链接拦截',
+            'source_url': 'javascript:void(0)',
+        })
+        self.assertEqual(st, 400)
+
+        http_url = 'http://feishu.internal/chat/oc_ops_88'
+        with patch.object(cli_turn_runner, 'build_claude_command', return_value=['/bin/claude', '-p', '--', 'hi']), \
+                patch.object(cli_turn_runner, 'CliTurnRunner') as runner, \
+                patch.object(claude_launch, 'ensure_trusted_folder'):
+            st, created = self.call('POST', '/api/threads', {
+                'host': 'claude',
+                'folderPath': str(self.work),
+                'prompt': '检查集群外链',
+                'group_id': 'oc_ops_88',
+                'group_name': '集群巡检群',
+                'source_kind': 'feishu_group',
+                'source_url': http_url,
+            })
+        self.assertEqual(st, 201)
+        runner.return_value.start.assert_called_once()
+        self.assertEqual(created['session']['source_url'], http_url)
+
+        # Explicit empty string clears source_url without breaking other topic fields.
+        st, cleared = self.call('PUT', f'/api/sessions/{SID_1}/topic', {'source_url': ''})
+        self.assertEqual(st, 200)
+        self.assertIsNone(cleared['topic']['source_url'])
+        self.assertEqual(cleared['topic']['group_id'], 'oc_dev_group_1')
+
+        # Corrupt persisted source_url on disk is ignored safely on reload.
+        topics_file = self.data / session_handlers.SESSION_TOPICS_FILENAME
+        raw = json.loads(topics_file.read_text(encoding='utf-8'))
+        raw[SID_1]['source_url'] = 'https://example.com/bad?token=secret'
+        topics_file.write_text(json.dumps(raw), encoding='utf-8')
+        self.board.session_topics = None
+        cleaned = session_handlers.load_session_topics(self.board)
+        self.assertNotIn('source_url', cleaned[SID_1])
+
 
 if __name__ == '__main__':
     unittest.main()
