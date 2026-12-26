@@ -526,3 +526,43 @@ test('operator personal App exemption is explicit, risk-labelled, clone-isolated
   field('company_only').fire('change');
   assert.equal(field('allow_operator_personal_app'), undefined);
 });
+
+
+test('compliance sanitize retry renders a safe single-line divider with summary precedence', () => {
+  const scope = vm.createContext({document: {createElement: tag => new Element(tag)}, tasks: []});
+  vm.runInContext(frontend.legacy('teams.js'), scope);
+  for (const [text, reason, expected] of [
+    ['<img src=x onerror=alert(1)>已清理', '次要原因', '<img src=x onerror=alert(1)>已清理'],
+    ['', '已剔除无关引用', '已剔除无关引用'],
+    ['', '', '已由一方合规模型清理敏感引用并换新线程继续'],
+  ]) {
+    const row = scope.renderTeamEventCard({text, team_meta: {kind: 'compliance_sanitize_retry', reason}}, 's');
+    assert.equal(row.className, 'team-mode-divider');
+    assert.equal(row.dataset.noticeKind, 'compliance_sanitize_retry');
+    assert.deepEqual(row.children.map(n => n.tagName), ['STRONG', 'SPAN']);
+    assert.equal(row.children[0].textContent, '合规清理 · 换新重试');
+    assert.equal(row.children[1].textContent, ` ${expected}`);
+    assert.equal(row.children[1].children.length, 0);
+  }
+});
+
+test('privacy compliance manual pause shows title and hint without automatic retry countdown', () => {
+  const title = '隐私合规拦截 · 需确认处理意见';
+  const hint = '该材料为任务刚需，请确认是否使用一方模型继续。';
+  const checkpoint = {kind: 'company_channel', checkpoint_id: 'privacy-manual',
+    pause_title: title, resume_hint: hint, recovery_mode: 'manual', reason: '任务需要敏感材料',
+    auto_resume_until: Date.now() / 1000 + 60};
+  const task = {session_id: 'privacy-team', team: {enabled: true, status: 'paused_checkpoint', checkpoint}};
+  const scope = vm.createContext({document: {createElement: tag => new Element(tag)}, tasks: [task],
+    setTimeout: () => assert.fail('manual pause must not schedule automatic recovery')});
+  vm.runInContext(frontend.legacy('teams.js'), scope);
+  const event = {team_meta: {...checkpoint, kind: 'checkpoint', checkpoint_kind: 'company_channel'}};
+  const card = scope.renderTeamEventCard(event, task.session_id);
+  assert.equal(card.find(n => n.className === 'team-checkpoint-title').textContent, title);
+  assert.ok(card.textContent.includes(hint));
+  assert.equal(card.find(n => n.className === 'team-checkpoint-auto-resume'), undefined);
+  assert.doesNotMatch(card.textContent, /倒计时|自动重试|自动继续|正在检测/);
+  assert.equal(scope.teamStateSummaryText(task), `${title}。${hint}`);
+  assert.equal(scope.buildTeamFlowModel(task, [event]).headline, title);
+  assert.deepEqual(card.find(n => n.className === 'team-checkpoint-actions').children.map(n => n.textContent), ['重试继续']);
+});

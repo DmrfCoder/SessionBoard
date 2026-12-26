@@ -96,7 +96,6 @@ class SafetyPolicyRecoveryTests(unittest.TestCase):
 
         with (
             patch.object(orch, '_execute_role_step_once', side_effect=fake_once),
-            patch.object(orch, '_apply_aiden_gemini_override', side_effect=lambda r, **_kw: r),
             patch.object(orch, 'host_quota_exhausted', return_value=False),
             patch.object(orch, '_get_session_aiden_degradation', return_value=(set(), set())),
             patch.object(orch.teams, 'append_ledger_entry', side_effect=lambda *a, **kw: ledger.append((a, kw))),
@@ -125,7 +124,6 @@ class SafetyPolicyRecoveryTests(unittest.TestCase):
 
         with (
             patch.object(orch, '_execute_role_step_once', side_effect=fake_once),
-            patch.object(orch, '_apply_aiden_gemini_override', side_effect=lambda r, **_kw: r),
             patch.object(orch, 'host_quota_exhausted', return_value=False),
             patch.object(orch, 'mark_host_quota_exhausted') as mark_quota,
             patch.object(orch, '_get_session_aiden_degradation', return_value=(set(), set())),
@@ -213,7 +211,6 @@ class SafetyPolicyRecoveryTests(unittest.TestCase):
 
         with (
             patch.object(orch, '_execute_role_step_once', side_effect=fake_once),
-            patch.object(orch, '_apply_aiden_gemini_override', side_effect=lambda r, **_kw: r),
             patch.object(orch, 'host_quota_exhausted', return_value=False),
             patch.object(orch, '_get_session_aiden_degradation', return_value=(set(), set())),
             patch.object(orch.teams, 'append_ledger_entry', side_effect=lambda *a, **kw: ledger.append((a, kw))),
