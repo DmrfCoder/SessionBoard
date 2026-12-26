@@ -183,6 +183,73 @@ test('ordinary team hides fallback editor', async t => {
   assert.equal(root.find(n => n.dataset.section === 'role-fallback-channels'), undefined);
 });
 
+test('manual-only role switch saves true, renders badge and removes the key when disabled', async t => {
+  const {root, roleField, save, original} = await mount(t, undefined);
+  const badge = () => root.find(n => n.dataset.roleBadge === 'manual_only');
+  assert.equal(roleField('manual_only').checked, false);
+  assert.equal(Object.hasOwn((await save()).presets[0].roles[0], 'manual_only'), false);
+  assert.equal(badge(), undefined);
+  assert.match(root.textContent, /仅手动 @ 触发（平时不自动调度，主控与后台审查不可委派）/);
+  roleField('manual_only').checked = true;
+  roleField('manual_only').fire('change');
+  assert.equal(roleField('manual_only').checked, true);
+  assert.equal((await save()).presets[0].roles[0].manual_only, true);
+  assert.equal(badge().textContent, '仅手动 @');
+  assert.equal(original.roles[0].manual_only, undefined);
+  roleField('manual_only').checked = false;
+  roleField('manual_only').fire('change');
+  assert.equal(roleField('manual_only').checked, false);
+  assert.equal(Object.hasOwn((await save()).presets[0].roles[0], 'manual_only'), false);
+  assert.equal(badge(), undefined);
+});
+
+test('manual-only role loaded in settings starts checked with a badge', async t => {
+  const {root, roleField, save} = await mount(t, undefined, false, {manual_only: true});
+  assert.equal(roleField('manual_only').checked, true);
+  assert.equal(root.find(n => n.dataset.roleBadge === 'manual_only').textContent, '仅手动 @');
+  assert.equal((await save()).presets[0].roles[0].manual_only, true);
+});
+
+test('mergeSessionTeamDetail propagates and clears manual_only without stale flags', () => {
+  const scope = vm.createContext({document: {createElement: tag => new Element(tag)}, tasks: []});
+  vm.runInContext(frontend.legacy('teams.js'), scope);
+  const role = {id: 'deepseek', mention: 'deepseek', name: '公司合规模型'};
+  const merge = (task, listRole, fullRole) => {
+    task.team.roles = [listRole];
+    task.team.slim = true;
+    scope.mergeSessionTeamDetail(task, {
+      stamp: {content: 'v1'},
+      team: {enabled: true, slim: false, roles: [{...fullRole, prompt: 'p'}]},
+    });
+    return task.team.roles[0];
+  };
+  const task = {content_stamp: 'v1', team: {enabled: true, slim: true, roles: [role]}};
+  assert.equal(merge(task, {...role, manual_only: true}, role).manual_only, true);
+  assert.equal(Object.hasOwn(merge(task, role, {...role, manual_only: true}), 'manual_only'), false);
+  assert.equal(Object.hasOwn(merge(task, {...role, manual_only: false}, {...role, manual_only: true}), 'manual_only'), false);
+  assert.equal(Object.hasOwn(merge(task, role, role), 'manual_only'), false);
+  assert.equal(Object.hasOwn(merge(task, role, {...role, manual_only: false}), 'manual_only'), false);
+});
+
+test('mention bar keeps manual-only roles visible with a badge and explanation', () => {
+  const bar = new Element('div');
+  const scope = vm.createContext({
+    document: {createElement: tag => new Element(tag), createTextNode: text => Object.assign(new Element('text'), {text})},
+    tasks: [],
+    $: id => id === 'team-mention-menu' ? bar : id === 'composer-card' ? new Element('div') : null,
+  });
+  vm.runInContext(frontend.legacy('teams.js'), scope);
+  const role = {id: 'deepseek', mention: 'deepseek', name: '公司合规模型', manual_only: true};
+  scope.renderTeamMentionBar({team: {enabled: true, mode: 'dynamic', roles: [role]}});
+  const chip = bar.find(n => n.className === 'team-mention-item');
+  assert.ok(chip);
+  assert.equal(chip.find(n => n.dataset.manualOnly === 'true').textContent, '手动@');
+  assert.match(chip.title, /\n仅限用户手动 @ 触发，平时不会自动调度/);
+  scope.renderTeamMentionBar({team: {enabled: true, mode: 'dynamic', roles: [{...role, manual_only: false}]}});
+  assert.equal(bar.find(n => n.dataset.manualOnly === 'true'), undefined);
+  assert.doesNotMatch(bar.find(n => n.className === 'team-mention-item').title, /仅限用户手动/);
+});
+
 test('fallback ledger and overflow retry render safe compact summaries', () => {
   const scope = vm.createContext({document: {createElement: tag => new Element(tag)}, tasks: []});
   vm.runInContext(frontend.legacy('teams.js'), scope);

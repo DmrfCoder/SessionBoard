@@ -3674,7 +3674,7 @@ def _normalize_codex_model_effort(board, model, effort, *, role=None, model_prov
     explicit_provider, wire_model = app_server_bridge.parse_model_spec(model)
     if explicit_provider == app_server_bridge.AIDEN_GW_PROVIDER and wire_model:
         model = f"{app_server_bridge.AIDEN_GW_PROVIDER}/{wire_model}"
-        if not effort or effort not in {'low', 'medium', 'high', 'xhigh'}:
+        if not effort or effort not in {'low', 'medium', 'high', 'xhigh', 'max'}:
             effort = 'medium'
         return model, effort
     try:
@@ -6064,7 +6064,7 @@ def _quota_fallback_role(team_cfg, role, now=None, *, excluded_hosts=()):
     origin = role.get('quota_fallback_from') or role.get('host')
     twins = [
         r for r in (team_cfg.get('roles') or [])
-        if r.get('id') != role.get('id') and r.get('host') != origin
+        if not teams.is_manual_only_role(r) and r.get('id') != role.get('id') and r.get('host') != origin
         and role.get('level') and r.get('level') == role.get('level')
     ]
     twins.sort(key=lambda r: (not str(r.get('id') or '').startswith(f"{role.get('id')}-"), not r.get('enabled')))
@@ -9138,7 +9138,7 @@ def dismiss_design_checkpoint(board, root_sid, checkpoint_id=None):
             {'sticky_role_id': coord_rid}
             if cfg.get('mode') != 'pipeline' and not cp.get('workflow_turn_id')
             and coord_rid != teams.entry_role_id(cfg)
-            and any(r['id'] == coord_rid and r.get('enabled', True) for r in teams.active_roles(cfg))
+            and any(r['id'] == coord_rid and r.get('enabled', True) for r in teams.delegatable_roles(cfg))
             else {}
         )
         teams.update_team_state(
@@ -9190,7 +9190,8 @@ def _resolve_stage_plan(roles, stage_plan=None):
                 'phase_label': str(item.get('phase_label') or ''),
             })
     if not resolved:
-        for idx, r in enumerate(roles):
+        auto_roles = [r for r in roles if not teams.is_manual_only_role(r)] or roles
+        for idx, r in enumerate(auto_roles):
             is_gate = bool(r.get('review_gate')) and idx > 0
             resolved.append({
                 'role': r,
@@ -10365,7 +10366,7 @@ def _entry_coordinator_missing_review_bounce(
     else:
         alt_reviewer = next(
             (
-                r for r in teams.active_roles(team_cfg)
+                r for r in teams.delegatable_roles(team_cfg)
                 if r['id'] not in writers and r['id'] != coord_id and r.get('enabled', True)
                 and r['id'] in {'reviewer', 'code-reviewer', '1-2', '2-1'}
             ),
@@ -10495,7 +10496,8 @@ def _coordinator_missing_verification_bounce(
     ops_role = next(
         (
             r for r in (roles.get(cid) for cid in ('1-2', 'ops', 'qa', 'operator'))
-            if r is not None and r.get('enabled', True) and r['id'] != current_role['id']
+            if r is not None and not teams.is_manual_only_role(r)
+            and r.get('enabled', True) and r['id'] != current_role['id']
         ),
         None,
     )
@@ -11239,7 +11241,7 @@ def _route_dynamic_delegation(
         and team_cfg
     ):
         demoted_role = next(
-            (r for r in teams.active_roles(team_cfg) if r['id'] == '1-2' and r.get('enabled', True)),
+            (r for r in teams.delegatable_roles(team_cfg) if r['id'] == '1-2' and r.get('enabled', True)),
             None,
         )
         if demoted_role is not None:
@@ -11256,7 +11258,7 @@ def _route_dynamic_delegation(
         and '1-2' not in (batch_write_role_ids or ())
     ):
         review_role = next(
-            (r for r in teams.active_roles(team_cfg) if r['id'] == '2-2' and r.get('enabled', True)),
+            (r for r in teams.delegatable_roles(team_cfg) if r['id'] == '2-2' and r.get('enabled', True)),
             None,
         )
         if review_role is not None:
@@ -11287,7 +11289,7 @@ def _route_dynamic_delegation(
                 reason = 'micro_revision'
             if reason is not None:
                 demoted_role = next(
-                    (r for r in teams.active_roles(team_cfg) if r['id'] == '1-2' and r.get('enabled', True)),
+                    (r for r in teams.delegatable_roles(team_cfg) if r['id'] == '1-2' and r.get('enabled', True)),
                     None,
                 )
                 if demoted_role is not None:
@@ -13115,7 +13117,8 @@ def _run_dynamic_flow(
             architect_feedback.clear()
             pending_coordinator_summary = False
             wave_budget_charged = False
-            can_del = bool(current_role.get('can_delegate')) and len(roles_by_id) > 1
+            can_del = (bool(current_role.get('can_delegate')) and not teams.is_manual_only_role(current_role)
+                       and len(roles_by_id) > 1)
             active_override = step_harness_override
             step_harness_override = None
             design_gate_active = bool(
@@ -13131,7 +13134,8 @@ def _run_dynamic_flow(
                 )
             )
             has_downward_writer = any(
-                r.get('id') != current_role['id'] and r.get('permission_mode') == 'write'
+                r.get('id') != current_role['id'] and not teams.is_manual_only_role(r)
+                and r.get('permission_mode') == 'write'
                 for r in roles_by_id.values()
             )
             coordinator_delegate_only = bool(
@@ -13580,7 +13584,8 @@ def _run_dynamic_flow(
                         last_turn_was_proposal=True,
                         last_design_coordinator_role_id=current_role['id'],
                         **({'sticky_role_id': current_role['id']}
-                           if current_role['id'] != entry_id and team_cfg.get('mode') != 'pipeline'
+                           if current_role['id'] != entry_id and not teams.is_manual_only_role(current_role)
+                           and team_cfg.get('mode') != 'pipeline'
                            and not (coordinated_workflow or preserve_sticky_role) else {}),
                     )
                     return 'completed'
@@ -13720,7 +13725,8 @@ def _run_dynamic_flow(
                     )),
                 )
                 if (not (coordinated_workflow or preserve_sticky_role)
-                        and team_cfg.get('mode') != 'pipeline' and target['id'] != entry_id):
+                        and team_cfg.get('mode') != 'pipeline' and target['id'] != entry_id
+                        and not teams.is_manual_only_role(target)):
                     teams.update_team_state(root_sid, sticky_role_id=target['id'])
                 escalation_prompt = (
                     f"一线角色 @{current_role['mention']} 已将本轮升级给你。请接管本轮统筹、执行和验收直至交付。\n"
@@ -13897,7 +13903,7 @@ def _run_dynamic_flow(
                 'team_cfg': team_cfg,
                 'current_role': current_role,
                 'write_role_ids': write_role_ids,
-                'roles': roles_by_id,
+                'roles': {rid: r for rid, r in roles_by_id.items() if not teams.is_manual_only_role(r)},
                 'auto_rework_count': auto_rework_count,
                 'max_auto_rework': 1,
                 'has_remaining_delegations': False,
@@ -13910,7 +13916,8 @@ def _run_dynamic_flow(
             if _accepts_kwarg(team_policy.decide_auto_chain_next, 'explicit_code_review_requested'):
                 chain_kwargs['explicit_code_review_requested'] = explicit_review_requested
             next_chain = team_policy.decide_auto_chain_next(**chain_kwargs)
-            if next_chain is None or not roles_by_id.get(next_chain['target_role_id']):
+            if (next_chain is None or not roles_by_id.get(next_chain['target_role_id'])
+                    or teams.is_manual_only_role(roles_by_id[next_chain['target_role_id']])):
                 return
             synth_item = (
                 roles_by_id[next_chain['target_role_id']],
@@ -15371,7 +15378,7 @@ def _resolve_dynamic_turn_entry(cfg, state, *, cur_roles=None, system_trigger=No
                                 internal_repair=False, require_controller=False) -> tuple[str, bool]:
     coord_id, entry_id = teams.coordinator_role_id(cfg), teams.entry_role_id(cfg)
     roles = teams.active_roles(cfg) if cur_roles is None else cur_roles
-    controllers = [r['id'] for r in roles if r.get('enabled', True)
+    controllers = [r['id'] for r in roles if r.get('enabled', True) and not teams.is_manual_only_role(r)
                    and (r['id'] in {coord_id, entry_id} or r.get('can_delegate'))]
     if isinstance(system_trigger, dict) and system_trigger.get('kind') == 'async_watch':
         saved = system_trigger
@@ -15726,7 +15733,8 @@ def start_team_turn(
                          'workflow_actor_sid': checkpoint.get('workflow_actor_sid') if resume_checkpoint else workflow_actor_sid,
                          'active_internal_worktree_task': worktree_task if is_post_deploy_report else
                          ('resolve_conflict' if is_worktree_conflict else None)}
-        if explicit_mentioned_role is not None and team_cfg.get('mode') != 'pipeline':
+        if (explicit_mentioned_role is not None and not teams.is_manual_only_role(explicit_mentioned_role)
+                and team_cfg.get('mode') != 'pipeline'):
             role_id = explicit_mentioned_role['id']
             state_updates['sticky_role_id'] = None if role_id == teams.entry_role_id(team_cfg) else role_id
         state_updates['post_stop_turn'] = 'followup' if post_stop_human_turn else None

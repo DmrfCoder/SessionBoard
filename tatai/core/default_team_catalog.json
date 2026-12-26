@@ -783,6 +783,29 @@
               "effort": "medium"
             }
           ]
+        },
+        {
+          "id": "deepseek",
+          "mention": "deepseek",
+          "name": "公司合规模型",
+          "color": "#d97706",
+          "host": "codex",
+          "harness": "cli",
+          "model": "aiden_gw/ark-deepseek-v4.1-flash-1214",
+          "model_provider": "aiden_gw",
+          "codex_profile": "",
+          "effort": "max",
+          "level": "",
+          "permission_mode": "write",
+          "archive_mode": "auto",
+          "session_policy": "auto",
+          "can_delegate": false,
+          "review_gate": false,
+          "pause_after": false,
+          "enabled": true,
+          "optional": false,
+          "manual_only": true,
+          "prompt": "公司合规模型（M4，仅限用户手动 @ 触发）。在公司渠道内独立响应用户直接点名的分析、问答、研发或排查任务，不主动发起委派，平时不参与编队自动调度。"
         }
       ],
       "channel_policy": {

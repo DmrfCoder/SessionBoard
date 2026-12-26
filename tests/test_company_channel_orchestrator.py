@@ -55,6 +55,22 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
     def execute(self, role, **kwargs):
         return orchestrator._execute_role_step(self.board, 'root', self.cfg, role, '验证', **kwargs)
 
+    def test_manual_company_role_keeps_max_and_never_gets_personal_app_exemption(self):
+        role = self.roles['deepseek']
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                self.assertEqual(orchestrator._normalize_codex_model_effort(
+                    self.board, role['model'], role['effort'], role=role if explicit else None),
+                    (role['model'], 'max'))
+        with patch.object(orchestrator, '_execute_role_attempt') as attempt:
+            self.execute(dict(role, harness='app'), harness_override='app')
+            executed = attempt.call_args.args[3]
+            self.assertEqual((executed['host'], executed['harness'], executed['model'], executed['model_provider'],
+                              executed['effort']), ('codex', 'cli', role['model'], 'aiden_gw', 'max'))
+            self.assertEqual(attempt.call_args.kwargs['harness_override'], 'cli')
+            self.assertTrue(executed['manual_only'])
+            self.assertNotIn('fallback_channels', executed)
+
     def test_role_channels_pass_to_execution_and_operator_forces_cli(self):
         expected_models = {
             '3-1': 'aiden_gw/gemini-4-neon',
@@ -80,6 +96,7 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         ark_fallback_role = orchestrator._company_role_candidates(self.cfg, self.roles['2-1'])[1]
         cases = [
             ('3-1', dict(self.roles['3-1'], harness='app'), 'aiden_gw', None),
+            ('deepseek', dict(self.roles['deepseek'], harness='app'), 'aiden_gw', None),
             ('2-2', dict(self.roles['2-2'], harness='app'), 'aiden_gw', None),
             ('2-1', dict(self.roles['2-1'], harness='app'), 'aiden_gw', None),
             ('operator-cli-fallback', orchestrator._company_role_candidates(self.cfg, self.roles['operator'])[1], 'aiden_gw', None),
@@ -112,6 +129,9 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
                     opts = launch.call_args.kwargs
                     if expect_provider:
                         self.assertEqual(opts['model_provider'], expect_provider)
+                        if label == 'deepseek':
+                            self.assertEqual(opts['model'], 'aiden_gw/ark-deepseek-v4.1-flash-1214')
+                            self.assertEqual(opts['effort'], 'max')
                     else:
                         self.assertEqual((opts['codex_profile'], opts['model']), expect_ark)
 

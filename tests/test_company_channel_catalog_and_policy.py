@@ -39,8 +39,8 @@ class CompanyChannelTests(unittest.TestCase):
             {k: v for k, v in self.original.items() if k not in team_changes},
             {k: v for k, v in self.company.items() if k not in team_changes},
         )
-        self.assertEqual(len(self.original['roles']), len(self.company['roles']))
-        self.assertEqual([r['id'] for r in self.company['roles']], ['3-1', '2-2', '2-1', '1-2', 'operator', 'qa'])
+        self.assertEqual(len(self.original['roles']) + 1, len(self.company['roles']))
+        self.assertEqual([r['id'] for r in self.company['roles']], ['3-1', '2-2', '2-1', '1-2', 'operator', 'qa', 'deepseek'])
         for original, company in zip(self.original['roles'], self.company['roles']):
             with self.subTest(role=original['id']):
                 ignored = role_changes | ({'prompt'} if original['id'] == 'operator' else set())
@@ -75,6 +75,20 @@ class CompanyChannelTests(unittest.TestCase):
                         ),
                         (True, ''),
                     )
+        deepseek = self.company['roles'][-1]
+        self.assertEqual(deepseek, dict(
+            id='deepseek', mention='deepseek', name='公司合规模型', color='#d97706', host='codex',
+            harness='cli', model='aiden_gw/ark-deepseek-v4.1-flash-1214', model_provider='aiden_gw',
+            codex_profile='', effort='max', level='', permission_mode='write', archive_mode='auto',
+            session_policy='auto', can_delegate=False, review_gate=False, pause_after=False,
+            enabled=True, optional=False, manual_only=True,
+            prompt='公司合规模型（M4，仅限用户手动 @ 触发）。在公司渠道内独立响应用户直接点名的分析、问答、研发或排查任务，不主动发起委派，平时不参与编队自动调度。',
+        ))
+        self.assertNotIn('fallback_channels', deepseek)
+        self.assertEqual(teams.is_allowed_company_target(
+            self.company, host=deepseek['host'], model=deepseek['model'],
+            model_provider=deepseek['model_provider'], codex_profile=deepseek['codex_profile']), (True, ''))
+        self.assertFalse(teams.is_company_operator_app_exempt(self.company, dict(deepseek, harness='app')))
         self.assertEqual(self.company['final_gate'],
                          dict(enabled=True, host='codex', harness='cli', model='', effort='low', max_rejections=1))
         self.assertEqual(self.company['research_route'],
@@ -684,3 +698,92 @@ class OperatorPersonalAppPolicyTests(unittest.TestCase):
                         self.assertEqual(new_op['fallback_channels'][1]['model_provider'], 'custom-provider')
                 else:
                     self.assertEqual(new_op, original)
+
+
+class ManualOnlySchemaAndMigrationTests(unittest.TestCase):
+    def setUp(self):
+        self.company = next(p for p in teams.default_seed_presets() if p['id'] == 'tiered-dev-company')
+        self.manual = self.company['roles'][-1]
+        self.addCleanup(teams._invalidate_cache)
+
+    def test_schema_boolean_validation_and_round_trip(self):
+        self.assertEqual(teams.validate_role_spec(self.manual), self.manual)
+        for value in (None, False):
+            with self.subTest(value=value):
+                role = teams.validate_role_spec(dict(self.manual, manual_only=value))
+                self.assertNotIn('manual_only', role)
+        raw = dict(self.manual)
+        raw.pop('manual_only')
+        self.assertEqual(teams.validate_role_spec(raw), raw)
+        for value in ('true', 'false', 0, 1, [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, '仅手动 @ 触发配置需为布尔值'):
+                teams.validate_role_spec(dict(self.manual, manual_only=value))
+        self.assertEqual(teams.validate_team_config(self.company), self.company)
+        self.assertFalse(teams.is_manual_only_role(None))
+        self.assertTrue(teams.is_manual_only_role(self.manual))
+
+    def test_default_controller_and_entry_prefer_automatic_roles(self):
+        automatic = self.company['roles'][1]
+        cfg = teams.validate_team_config(dict(self.company, roles=[dict(self.manual, can_delegate=True), automatic],
+                                             coordinator_role='', entry_role=''))
+        self.assertEqual((cfg['coordinator_role'], cfg['entry_role']), (automatic['mention'], automatic['mention']))
+        cfg = teams.validate_team_config(dict(cfg, coordinator_role='deepseek', entry_role=''))
+        self.assertEqual(cfg['entry_role'], automatic['mention'])
+        cfg = teams.validate_team_config(dict(cfg, roles=[self.manual], coordinator_role='', entry_role=''))
+        self.assertEqual((cfg['coordinator_role'], cfg['entry_role']), ('deepseek', 'deepseek'))
+
+    def test_additive_migration_is_idempotent_and_preserves_custom_data_and_sessions(self):
+        with tempfile.TemporaryDirectory() as data:
+            data = Path(data)
+            teams.ensure_seeded(data)
+            custom = json.loads(json.dumps(self.company))
+            custom['roles'] = custom['roles'][:-1]
+            custom['roles'][0].update(prompt='我的提示词', codex_profile='ark-connector')
+            custom['roles'].append(dict(custom['roles'][0], id='custom', mention='custom', name='自定义'))
+            custom['channel_policy']['allowed_codex_profiles'] = ['ark-connector']
+            custom['custom_metadata'] = {'preserve': True}
+            teams.enable_team_session('historical', custom, data_dir=data)
+            with closing(teams._open_db(data, write=True)) as db, db:
+                db.execute('DELETE FROM team_meta WHERE key IN (?,?)',
+                           (teams._COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER, 'seed_tiered_dev_research_role_v1'))
+                db.execute("UPDATE team_presets SET spec_json=? WHERE preset_id='tiered-dev-company'",
+                           (json.dumps(custom, ensure_ascii=False),))
+                sessions_before = [tuple(r) for r in db.execute('SELECT * FROM team_sessions')]
+                others_before = [tuple(r) for r in db.execute("SELECT * FROM team_presets WHERE preset_id!='tiered-dev-company'")]
+                roles_before = [tuple(r) for r in db.execute('SELECT * FROM team_roles')]
+            teams.ensure_seeded(data)
+            with closing(teams._open_db(data, write=True)) as db, db:
+                row = db.execute("SELECT * FROM team_presets WHERE preset_id='tiered-dev-company'").fetchone()
+                after = json.loads(row['spec_json'])
+                self.assertEqual(after, dict(custom, roles=[*custom['roles'], self.manual]))
+                self.assertEqual([tuple(r) for r in db.execute('SELECT * FROM team_sessions')], sessions_before)
+                self.assertEqual([tuple(r) for r in db.execute("SELECT * FROM team_presets WHERE preset_id!='tiered-dev-company'")], others_before)
+                self.assertEqual([tuple(r) for r in db.execute('SELECT * FROM team_roles')], roles_before)
+                self.assertIn(teams._COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER, teams._applied_seed_markers(db))
+                self.assertNotIn('seed_tiered_dev_research_role_v1', teams._applied_seed_markers(db))
+                before = tuple(row)
+                db.execute('DELETE FROM team_meta WHERE key=?', (teams._COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER,))
+            teams.ensure_seeded(data)
+            teams.ensure_seeded(data)
+            with closing(teams._open_db(data)) as db:
+                self.assertEqual(tuple(db.execute("SELECT * FROM team_presets WHERE preset_id='tiered-dev-company'").fetchone()), before)
+                self.assertEqual([tuple(r) for r in db.execute('SELECT * FROM team_sessions')], sessions_before)
+
+    def test_existing_id_or_mention_and_non_company_rows_remain_byte_identical(self):
+        cases = [dict(self.company, channel_policy={'mode': 'any'}),
+                 dict(self.company, roles=[dict(self.manual, mention='custom')]),
+                 dict(self.company, roles=[dict(self.manual, id='custom')])]
+        for preset in cases:
+            with self.subTest(preset=preset), tempfile.TemporaryDirectory() as data:
+                data = Path(data)
+                teams.ensure_seeded(data)
+                with closing(teams._open_db(data, write=True)) as db, db:
+                    db.execute("UPDATE team_presets SET spec_json=?, updated_at=1 WHERE preset_id='tiered-dev-company'",
+                               (json.dumps(preset, ensure_ascii=False, indent=3),))
+                    before = tuple(db.execute("SELECT * FROM team_presets WHERE preset_id='tiered-dev-company'").fetchone())
+                    teams._seed_company_deepseek_manual(db, 5)
+                    self.assertEqual(tuple(db.execute("SELECT * FROM team_presets WHERE preset_id='tiered-dev-company'").fetchone()), before)
+        with tempfile.TemporaryDirectory() as data, closing(teams._open_db(Path(data), write=True)) as db, db:
+            teams._seed_company_deepseek_manual(db, 5)
+            self.assertIsNone(db.execute("SELECT 1 FROM team_presets WHERE preset_id='tiered-dev-company'").fetchone())
+            self.assertIn(teams._COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER, teams._applied_seed_markers(db))

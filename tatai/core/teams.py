@@ -1620,8 +1620,9 @@ _TRIO_PRESET_MARKER = 'seed_tiered_dev_trio_v1'
 _CLAUDE_V2_PRESET_MARKER = 'seed_tiered_dev_claude_v2'
 _TIERED_DEV_AIDEN_EXEC_MARKER = 'seed_tiered_dev_aiden_exec_v1'
 _OPERATOR_PERSONAL_APP_MARKER = 'seed_operator_personal_app_v1'
+_COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER = 'seed_company_deepseek_manual_v1'
 _CURRENT_SEED_MARKERS = _REQUIRED_SEED_MARKERS | {
-    _COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER, _OPERATOR_PERSONAL_APP_MARKER,
+    _COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER, _OPERATOR_PERSONAL_APP_MARKER, _COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER,
 }
 
 
@@ -1943,6 +1944,29 @@ def _seed_operator_personal_app(conn, now):
     conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES(?, '1')", (_OPERATOR_PERSONAL_APP_MARKER,))
 
 
+def _seed_company_deepseek_manual(conn, now):
+    """Append the manual company role without rewriting existing configuration or sessions."""
+    row = conn.execute("SELECT spec_json FROM team_presets WHERE preset_id='tiered-dev-company'").fetchone()
+    if row is not None:
+        try:
+            preset = json.loads(row['spec_json'])
+        except (ValueError, TypeError):
+            preset = None
+        if isinstance(preset, dict):
+            policy = preset.get('channel_policy')
+            roles = preset.get('roles')
+            if (isinstance(policy, dict) and policy.get('mode') == 'company_only'
+                    and isinstance(roles, list) and not any(
+                        isinstance(role, dict) and (role.get('id') == 'deepseek' or role.get('mention') == 'deepseek')
+                        for role in roles)):
+                factory = next(p for p in load_default_team_catalog()['presets'] if p['id'] == 'tiered-dev-company')
+                role = next(r for r in factory['roles'] if r['id'] == 'deepseek')
+                roles.append(copy.deepcopy(role))
+                conn.execute("UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id='tiered-dev-company'",
+                             (json.dumps(preset, ensure_ascii=False), now))
+    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES(?, '1')", (_COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER,))
+
+
 def _write_seed_catalog(conn, now):
     catalog = load_default_team_catalog()
     conn.executemany(
@@ -1957,7 +1981,7 @@ def _write_seed_catalog(conn, now):
     )
     conn.executemany(
         "INSERT OR REPLACE INTO team_meta(key, value) VALUES(?, '1')",
-        [(version,) for version in sorted(_SEED_CATALOG_MARKERS | {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER, _OPERATOR_PERSONAL_APP_MARKER})],
+        [(version,) for version in sorted(_SEED_CATALOG_MARKERS | {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER, _OPERATOR_PERSONAL_APP_MARKER, _COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER})],
     )
 
 
@@ -1972,7 +1996,7 @@ def ensure_seeded(data_dir=None):
             conn.execute('BEGIN IMMEDIATE')
             with conn:
                 applied = _applied_seed_markers(conn)
-                if not {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER, _OPERATOR_PERSONAL_APP_MARKER} <= initial_markers and (
+                if not {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER, _OPERATOR_PERSONAL_APP_MARKER, _COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER} <= initial_markers and (
                     'seed_v1' in applied
                     or conn.execute('SELECT 1 FROM team_presets LIMIT 1').fetchone()
                     or conn.execute('SELECT 1 FROM team_roles LIMIT 1').fetchone()
@@ -1988,6 +2012,8 @@ def ensure_seeded(data_dir=None):
                         _seed_tiered_dev_aiden_exec(conn, now)
                     if _OPERATOR_PERSONAL_APP_MARKER not in applied:
                         _seed_operator_personal_app(conn, now)
+                    if _COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER not in applied:
+                        _seed_company_deepseek_manual(conn, now)
                     _invalidate_cache(clear_detail_cache=False)
                     return
                 if 'seed_v1' not in applied:
@@ -2130,6 +2156,8 @@ def ensure_seeded(data_dir=None):
                     )
                 if _OPERATOR_PERSONAL_APP_MARKER not in _applied_seed_markers(conn):
                     _seed_operator_personal_app(conn, now)
+                if _COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER not in _applied_seed_markers(conn):
+                    _seed_company_deepseek_manual(conn, now)
         finally:
             conn.close()
         # The new revision invalidates detail reads without evicting their cache
@@ -2802,6 +2830,11 @@ def validate_role_spec(raw):
         'optional': bool(raw.get('optional', False)),
         'prompt': prompt,
     }
+    manual_only = raw.get('manual_only')
+    if manual_only is not None and not isinstance(manual_only, bool):
+        raise ValueError('仅手动 @ 触发配置需为布尔值')
+    if manual_only is True:
+        spec['manual_only'] = True
     if fallback_channels:
         spec['fallback_channels'] = fallback_channels
     return spec
@@ -2858,6 +2891,14 @@ def active_roles(team_config):
     roles = (team_config or {}).get('roles') or []
     enabled = [r for r in roles if r.get('enabled', True)]
     return enabled or list(roles)
+
+
+def is_manual_only_role(role):
+    return isinstance(role, Mapping) and bool(role.get('manual_only'))
+
+
+def delegatable_roles(team_config):
+    return [role for role in active_roles(team_config) if not is_manual_only_role(role)]
 
 
 def active_operator_role(team_config):
@@ -3074,6 +3115,7 @@ def validate_team_config(raw):
     if not any(r.get('enabled', True) for r in roles):
         roles[0]['enabled'] = True
     enabled_roles = [r for r in roles if r.get('enabled', True)]
+    auto_enabled = [r for r in enabled_roles if not is_manual_only_role(r)] or enabled_roles
     coord = str(raw.get('coordinator_role') or '').strip().lstrip('@')
     valid_mentions = {r['mention']: r['mention'] for r in enabled_roles}
     valid_ids = {r['id']: r['mention'] for r in enabled_roles}
@@ -3082,10 +3124,12 @@ def validate_team_config(raw):
     elif coord in valid_ids:
         coordinator_role = valid_ids[coord]
     else:
-        delegator = next((r['mention'] for r in enabled_roles if r.get('can_delegate')), None)
-        coordinator_role = delegator or enabled_roles[0]['mention']
+        delegator = next((r['mention'] for r in auto_enabled if r.get('can_delegate')), None)
+        coordinator_role = delegator or auto_enabled[0]['mention']
     entry = str(raw.get('entry_role') or '').strip().lstrip('@')
-    entry_role = valid_mentions.get(entry) or valid_ids.get(entry) or coordinator_role
+    entry_role = valid_mentions.get(entry) or valid_ids.get(entry) or (
+        coordinator_role if any(r['mention'] == coordinator_role for r in auto_enabled) else auto_enabled[0]['mention']
+    )
     try:
         max_hops = max(1, min(40, int(raw.get('max_hops', 12))))
     except (TypeError, ValueError):
@@ -3514,7 +3558,7 @@ def sticky_role_id(config, state=None):
     if role_id == entry_role_id(cfg):
         return None
     return next((r['id'] for r in cfg.get('roles') or []
-                 if r['id'] == role_id and r.get('enabled', True)), None)
+                 if r['id'] == role_id and r.get('enabled', True) and not is_manual_only_role(r)), None)
 
 
 def resolve_default_role_id(config, state=None):
@@ -3526,7 +3570,8 @@ def resolve_default_role_id(config, state=None):
     proposal_key = current_state.get('last_design_coordinator_role_id')
     if proposal_key and cfg.get('mode') != 'pipeline' and current_state.get('last_turn_was_proposal'):
         proposal_role = _role_id_for_key(cfg, proposal_key)
-        if any(r['id'] == proposal_role and r.get('enabled', True) for r in cfg.get('roles') or ()):
+        if any(r['id'] == proposal_role and r.get('enabled', True) and not is_manual_only_role(r)
+               for r in cfg.get('roles') or ()):
             return proposal_role
     return entry_role_id(cfg)
 
@@ -3537,7 +3582,7 @@ def resolve_active_controller_state(config, state) -> tuple[str | None, bool]:
         return None, False
     coord_id, entry_id = coordinator_role_id(config), entry_role_id(config)
     controllers = [
-        role['id'] for role in active_roles(config)
+        role['id'] for role in delegatable_roles(config)
         if role.get('enabled', True) and (role['id'] in (coord_id, entry_id) or role.get('can_delegate'))
     ]
     if not controllers:
@@ -5002,6 +5047,8 @@ def serialize_team_session(info, data_dir=None, *, slim=False):
             'enabled': role.get('enabled', True),
             'optional': role.get('optional', False),
         }
+        if is_manual_only_role(role):
+            public_role['manual_only'] = True
         if not slim:
             public_role.update(
                 harness=role['harness'],
@@ -7042,6 +7089,10 @@ def parse_delegations_with_diagnostics(
             reason = f'目标角色 @{name} 不在当前名册' if name else '派单缺少目标角色 to'
             diagnostics.append({'code': 'invalid_role', 'line': line, 'reason': reason})
             continue
+        if is_manual_only_role(target):
+            diagnostics.append({'code': 'manual_only_role', 'line': line,
+                                'reason': f'角色 @{target["mention"]} 仅限用户手动 @ 触发，禁止自动委派'})
+            continue
         parts, pos = [], opening.end()
         for marker in nested_spec_tags.get(opening, ()):
             parts.append(control[pos:marker.start()])
@@ -7186,25 +7237,27 @@ def _role_match_patterns(roles):
         host_counts[h] = host_counts.get(h, 0) + 1
     patterns = []
     for r in roles or []:
+        manual_only = is_manual_only_role(r)
         tokens = set()
         for field in (r.get('mention'), r.get('id'), r.get('name')):
             tok = str(field or '').strip().lstrip('@')
             if tok:
                 tokens.add(tok)
         host = r.get('host') or ''
-        if host_counts.get(host, 0) == 1:
+        if not manual_only and host_counts.get(host, 0) == 1:
             for alias in _HOST_ALIASES.get(host, ()):
                 tokens.add(alias)
         model_low = str(r.get('model') or '').lower()
-        for alias in _HOST_ALIASES.get(host, ()):
+        for alias in (() if manual_only else _HOST_ALIASES.get(host, ())):
             if alias in model_low and sum(1 for other in roles if alias in str(other.get('model') or '').lower()) == 1:
                 tokens.add(alias)
         regexes = []
+        prefix = r'[@＠]' if manual_only else r'@?'
         for tok in sorted(tokens, key=len, reverse=True):
             if re.fullmatch(r'[A-Za-z0-9_-]+', tok):
-                regexes.append(re.compile(r'(?<![A-Za-z0-9_-])@?' + re.escape(tok) + r'(?![A-Za-z0-9_-])', re.IGNORECASE))
+                regexes.append(re.compile(r'(?<![A-Za-z0-9_-])' + prefix + re.escape(tok) + r'(?![A-Za-z0-9_-])', re.IGNORECASE))
             else:
-                regexes.append(re.compile(r'@?' + re.escape(tok), re.IGNORECASE))
+                regexes.append(re.compile(prefix + re.escape(tok), re.IGNORECASE))
         patterns.append((r, regexes))
     return patterns
 
@@ -7317,7 +7370,8 @@ def parse_prompt_role_assignments(prompt, roles):
                     'phase_label': '复验闭环门禁',
                 })
     else:
-        for idx, r in enumerate(roles):
+        auto_roles = [r for r in roles if not is_manual_only_role(r)] or roles
+        for idx, r in enumerate(auto_roles):
             is_gate = bool(r.get('review_gate')) and idx > 0
             stage_plan.append({
                 'role_id': r['id'],
@@ -7782,7 +7836,7 @@ def build_worker_prompt_with_delta(
 ):
     """Assemble the hidden `<tower-team-context>` delta block + current task instruction."""
     roles = active_roles(team_config)
-    other_roles = [r for r in roles if r['id'] != role_spec['id']]
+    other_roles = [r for r in roles if r['id'] != role_spec['id'] and not is_manual_only_role(r)]
     coord_id = coordinator_role_id(team_config)
     entry_id = entry_role_id(team_config)
     is_first_line = is_coordinator and role_spec['id'] == entry_id and entry_id != coord_id
@@ -7800,7 +7854,7 @@ def build_worker_prompt_with_delta(
         + (f" · {r['level']}" if normalize_role_level(r.get('level')) else '')
         + '）'
         + ('' if is_tiered_coord else f"：{(r.get('prompt') or '')[:roster_prompt_limit]}")
-        for r in roles
+        for r in roles if not is_manual_only_role(r) or r['id'] == role_spec['id']
     ]
     unseen = list_ledger_entries(root_session_id, after_seq=cursor_seq, data_dir=data_dir)
     delta_block = _summarize_delta_entries(unseen, exclude_role_id=role_spec['id'] if cursor_seq > 0 else None)
@@ -7882,7 +7936,8 @@ def build_worker_prompt_with_delta(
         has_ledger = bool(ledger and (ledger['items'] or ledger['pending_messages']))
         mandates = role_mandates if isinstance(role_mandates, dict) else {}
         mandate_lines = [f"- @{r['mention']}：{mandates[r['id']]}" for r in roles
-                         if isinstance(mandates.get(r['id']), str) and mandates[r['id']].strip()]
+                         if (not is_manual_only_role(r) or r['id'] == role_spec['id'])
+                         and isinstance(mandates.get(r['id']), str) and mandates[r['id']].strip()]
         metadata = dict(v=1, root_session_id=root_session_id, role_id=role_spec['id'],
                         role_mention=role_spec.get('mention'), role_name=role_spec.get('name'),
                         team_mode=team_config.get('mode'), harness=compact_harness,

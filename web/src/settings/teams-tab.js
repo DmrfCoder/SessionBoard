@@ -476,6 +476,9 @@ export function createTeamsTab({net, doc, isRelay = false, onNotify}) {
         mentionChip,
         levelBadge,
         disabledBadge,
+        role.manual_only === true
+          ? el(doc, 'span', {className: 'tm-disabled-chip', dataset: {roleBadge: 'manual_only'}}, '仅手动 @')
+          : null,
       ),
       el(
         doc,
@@ -808,6 +811,25 @@ export function createTeamsTab({net, doc, isRelay = false, onNotify}) {
           },
         }),
         '启用此角色（关闭时本编队不调度该角色）',
+      ),
+      el(
+        doc,
+        'label',
+        {className: 'tm-check'},
+        el(doc, 'input', {
+          type: 'checkbox',
+          dataset: {roleField: 'manual_only'},
+          checked: role.manual_only === true,
+          on: {
+            change: (e) => {
+              if (e.target.checked) role.manual_only = true;
+              else delete role.manual_only;
+              dirty = true;
+              render();
+            },
+          },
+        }),
+        '仅手动 @ 触发（平时不自动调度，主控与后台审查不可委派）',
       ),
       el(
         doc,

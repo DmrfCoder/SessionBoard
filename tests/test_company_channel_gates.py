@@ -39,6 +39,22 @@ class CompanyChannelGateTests(unittest.TestCase):
             'fallback_channels': [],
         }
 
+    def test_manual_only_role_is_excluded_from_all_company_background_candidates(self):
+        manual = next(r for r in self.company['roles'] if r['id'] == 'deepseek')
+        for cfg in (dict(self.company, roles=[manual]), self.company):
+            with self.subTest(roles=len(cfg['roles'])):
+                candidates = final_gate._iter_company_role_candidates(cfg, effort='medium')
+                self.assertNotIn(manual['model'], [r['model'] for r in candidates])
+        only_manual = dict(self.company, roles=[manual])
+        self.assertEqual(final_gate._iter_company_role_candidates(only_manual, effort='medium'), [])
+        self.assertIsNone(async_code_review.select_reviewer_target('', team_cfg=only_manual))
+        target = final_gate.resolve_gate_target(only_manual, '')
+        self.assertTrue(target['company_channel_unavailable'])
+        self.assertNotEqual(target['model'], manual['model'])
+        for resolve in (proposal_review.resolve_proposal_review_target, goal_ledger.resolve_distill_target):
+            target = resolve(only_manual, '')
+            self.assertNotEqual((target or {}).get('model'), manual['model'])
+
     def test_command_profile_default_and_explicit_provider(self):
         # When Aiden is degraded/in cooldown, gate resolves directly to the Ark profile fallback.
         ark_target = final_gate.resolve_gate_target(self.company, '', session_aiden_degraded=True)
