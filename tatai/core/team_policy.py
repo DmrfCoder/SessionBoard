@@ -569,6 +569,9 @@ def resolve_step_route(
     model_provider = routed.get('model_provider') or ''
     codex_profile = routed.get('codex_profile') or ''
     if locked_team is not None:
+        if teams.is_company_operator_app_exempt(locked_team, routed, action_mode=action_mode):
+            routed.pop('company_channel_unavailable', None)
+            return routed
         error = _company_target_error(
             locked_team, host=routed.get('host'), model=routed.get('model') or '',
             model_provider=model_provider, codex_profile=codex_profile, profile_provider=profile_provider,

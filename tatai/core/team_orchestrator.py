@@ -32,7 +32,7 @@ import antigravity_app_sidecar
 import antigravity_followups as antigravity_queue
 import antigravity_launch
 from app_controls import interrupt_app_turn
-from app_native_bridge import AppNativeBridge, relay_health
+from app_native_bridge import AppNativeBridge, NativeBusy, NativeUnavailable, relay_health
 import app_server_bridge
 from app_server_bridge import AppServerBridge, BridgeError, query_app_server, resolve_codex_cli, start_named_thread
 import claude_launch
@@ -631,6 +631,8 @@ def _is_auto_resumable(state, now):
         return False
     kind = cp.get('kind')
     if kind == 'harness_unavailable':
+        if cp.get('recovery_mode') == 'manual':
+            return False
         return cp.get('blocked_host') in NATIVE_HARNESS_HOSTS
     if kind == 'company_channel':
         return cp.get('company_recovery_mode') in {'preflight', 'aiden', 'same_channel'}
@@ -667,6 +669,8 @@ def _required_native_hosts_for_checkpoint(cfg, cp, *, root_req_id=None, root_sid
         host = role.get('host')
         harness = (role.get('harness') or 'auto').strip().lower()
         if host == 'codex' and harness == 'app':
+            if _personal_codex_cli_candidate(role) is not None:
+                continue
             # Explicit Aiden roles execute through CLI while their personal fallback stays native.
             if not teams.is_company_only_team(cfg) and role.get('fallback_channels') and (
                 role.get('model_provider') == 'aiden_gw'
@@ -876,6 +880,8 @@ def _poll_native_resume(board, candidates, previously_ready):
     health = {}
     now = time.time()
     for sid, cp in candidates.items():
+        if cp.get('recovery_mode') == 'manual' or cp.get('company_recovery_mode') == 'manual':
+            continue
         if is_team_run_active(sid):
             continue
         kind = cp.get('kind')
@@ -945,7 +951,7 @@ def _poll_native_resume(board, candidates, previously_ready):
         company_pause = kind == 'company_channel'
         if company_pause:
             try:
-                company_ready = _company_pause_ready(sid, cp, now)
+                company_ready = _company_pause_ready(sid, cp, now, board=board)
             except (BridgeError, OSError, ValueError):
                 company_ready = False
             if not company_ready:
@@ -964,7 +970,7 @@ def _poll_native_resume(board, candidates, previously_ready):
         try:
             start_team_turn(
                 board, sid, resume_checkpoint=True, expected_checkpoint_id=cp['checkpoint_id'],
-                auto_resume_until=cp['auto_resume_until'], harness_override='cli' if company_pause else 'app',
+                auto_resume_until=cp['auto_resume_until'], harness_override=None if company_pause else 'app',
             )
         except TeamBusyError:
             # A manual action, expiry or a newer checkpoint won the race.
@@ -3089,6 +3095,7 @@ def _company_role_candidates(team_cfg, role):
         cand['codex_profile'] = target.get('codex_profile') or ''
         cand['effort'] = target.get('effort') or ''
         if idx > 0:
+            cand['harness'] = 'cli'
             cand.pop('company_channel_unavailable', None)
         candidates.append(cand)
     return candidates
@@ -3137,6 +3144,9 @@ def _clear_company_checkpoint_aiden_cooldown(team_cfg, checkpoint):
     if role is None:
         return False
     cleared = False
+    if teams.is_company_operator_app_exempt(team_cfg, role):
+        with _quota_lock:
+            cleared = _quota_exhausted_until.pop('codex', None) is not None
     for target in teams.role_company_channel_targets(role):
         if not isinstance(target, dict):
             continue
@@ -3192,7 +3202,35 @@ def _company_channel_target(team_cfg, role, *, ensure_running=False):
                 return channel, base_msg
         elif app_server_bridge.is_aiden_model_in_cooldown(wire_model):
             return channel, 'Aiden 模型正在冷却' + _format_company_cooldown_suffix(wire_model)
+        elif teams.is_operator_role(role):
+            route = app_server_bridge.resolve_aiden_model_availability(f'aiden_gw/{wire_model}', ensure_running=ensure_running)
+            if not route.get('available'):
+                return channel, _AIDEN_COMPANY_UNAVAILABLE.get(route.get('reason'), 'Aiden 网关暂不可用')
     return channel, ''
+
+
+def _company_personal_app_preflight(board, role):
+    channel = {'model_provider': 'codex_app', 'codex_profile': '',
+               'wire_model': role.get('model') or 'gpt-6.1-terra'}
+    if role.get('company_channel_unavailable'):
+        return channel, role['company_channel_unavailable'], None
+    if host_quota_exhausted('codex'):
+        with _quota_lock:
+            reset_at = _quota_exhausted_until.get('codex')
+        suffix = datetime.fromtimestamp(reset_at).strftime('%m-%d %H:%M') if reset_at else ''
+        return channel, '个人 Codex 额度已耗尽' + (f'（预计 {suffix} 恢复）' if suffix else ''), reset_at
+    if not codex_app_runs_unattended():
+        return channel, 'Codex App 未配置免审批完全访问', None
+    ready, _, _ = check_native_harness_ready(board, 'codex')
+    return channel, '' if ready else 'Codex App 离线或原生中继未连接', None
+
+
+def _aiden_company_preflight_unavailable(channel, error):
+    return channel.get('model_provider') == 'aiden_gw' and bool(error) and (
+        error.startswith('Aiden 模型正在冷却')
+        or any(error.startswith(reason) for reason in _AIDEN_COMPANY_UNAVAILABLE.values())
+        or error.startswith('Aiden 网关暂不可用')
+    )
 
 
 def _company_pause(team_cfg, role, reason, *, recovery_mode='preflight', pause_title=None, resume_hint=None):
@@ -3210,9 +3248,9 @@ def _company_channel_key(channel):
     return channel['model_provider'], channel['codex_profile'], channel['wire_model']
 
 
-def _company_pause_ready(sid, checkpoint, now):
+def _company_pause_ready(sid, checkpoint, now, board=None):
     cfg = (teams.get_team_session(sid) or {}).get('config') or {}
-    if not teams.is_company_only_team(cfg):
+    if not teams.is_company_only_team(cfg) or checkpoint.get('company_recovery_mode') == 'manual':
         return False
     role = next((r for r in teams.active_roles(cfg) if r['id'] == checkpoint.get('blocked_role_id')), None)
     if role is None or now < (checkpoint.get('company_retry_after') or 0):
@@ -3221,6 +3259,11 @@ def _company_pause_ready(sid, checkpoint, now):
     failure_at = checkpoint.get('company_failure_at') or 0
     candidates = _company_role_candidates(cfg, role)
     for idx, cand in enumerate(candidates):
+        if idx == 0 and teams.is_company_operator_app_exempt(cfg, cand):
+            channel, error, _ = _company_personal_app_preflight(board, cand)
+            if not error:
+                return True
+            continue
         channel, error = _company_channel_target(cfg, cand)
         if error:
             continue
@@ -3233,6 +3276,19 @@ def _company_pause_ready(sid, checkpoint, now):
     return False
 
 
+_CODEX_APP_DELIVERY_UNKNOWN_RE = re.compile(
+    r'消息是否送达|尚未看到对应回合|无法确认原任务是否完成|'
+    r'原会话记录已(?:替换|截断)|持续无法读取原会话记录',
+)
+
+
+_CODEX_APP_DISCONNECTED_RE = re.compile(
+    r'Codex App.*(?:离线|未连接|断连|连接持续不可用|disconnected|offline)|原生(?:中继|通道|桥接).*(?:未连接|断开|超时)|'
+    r'当前角色(?:长时间无响应（已超时）|执行超时)|'
+    r'伴随进程(?:响应超时|连接失败)|本机伴随连接尚未就绪|等待 Codex App 伴随连接|'
+    r'无法核对 Codex App 原会话状态.*消息未发送|'
+    r'(?:bridge|app).*(?:disconnected|not connected|offline)', re.IGNORECASE,
+)
 _COMPANY_TIMEOUT_OR_GATEWAY_ERROR_RE = re.compile(
     r'timed?\s*out|timeout|bad\s+gateway|service\s+unavailable|gateway\s+timeout|'
     r'\b(?:502|503|504)\b|connection\s+(?:reset|refused|closed|aborted)|'
@@ -3386,6 +3442,9 @@ def _is_external_write_tool(name, kind, args_dict, summary):
         return _is_external_write_command(cmd)
     if low_kind in {'read', 'search', 'edit'} or short_name in _LOCAL_SAFE_TOOL_NAMES:
         return False
+    if 'cua_repl' in low_name or 'computer' in low_name:
+        # Desktop JS is opaque: a completed call can still have clicked an external write.
+        return True
     if 'chrome_isolated' in low_name:
         return False
     if 'chrome_devtools' in low_name:
@@ -3434,7 +3493,11 @@ def _classify_company_fallback_progress(board, worker_sid, baseline_count, role,
     try:
         transcript = read_raw_host_transcript(board, worker_sid) or {}
     except Exception:
+        if role.get('harness') == 'app':
+            return dict(empty, state='ambiguous_external_write', ambiguous_detail='无法核验桌面 App 进展')
         return empty
+    if role.get('harness') == 'app' and 'messages' not in transcript:
+        return dict(empty, state='ambiguous_external_write', ambiguous_detail='缺少桌面 App 工具回执')
     messages = [
         m for m in ((transcript.get('messages') or [])[max(0, int(baseline_count or 0)):])
         if isinstance(m, dict)
@@ -3563,7 +3626,7 @@ def _classify_company_fallback_progress(board, worker_sid, baseline_count, role,
     git_summary = _read_lightweight_git_status(cwd)
     action_lines = '\n'.join(f'- {item}' for item in actions[:12])
     prefix_parts = [
-        '【公司渠道降级续跑交接】前序 Aiden 通道已执行以下已确认动作，请先核对当前工作区与文件最新状态，切勿重复已落地改动，仅补齐未完成项。',
+        '【公司渠道降级续跑交接】前序通道已执行以下已确认动作，请先核对当前工作区与文件最新状态，切勿重复已落地改动，仅补齐未完成项。',
         f'已执行动作：\n{action_lines}',
     ]
     if git_summary:
@@ -3821,8 +3884,12 @@ def _launch_or_resume_codex_worker(
     )
     channel_options = _codex_channel_options(role)
     effective_harness = harness_override or role.get('harness') or 'auto'
-    want_app = effective_harness == 'app' and not (
-        teams.is_company_only_team(team_cfg) or _custom_codex_channel(role, model)
+    company_only_team = teams.is_company_only_team(team_cfg)
+    company_operator_app = company_only_team and teams.is_company_operator_app_exempt(
+        team_cfg, role, harness_override=harness_override,
+    )
+    want_app = effective_harness == 'app' and not _custom_codex_channel(role, model) and (
+        not company_only_team or company_operator_app
     )
     if want_app and (
         app_server_bridge.parse_model_spec(model)[0] == app_server_bridge.AIDEN_GW_PROVIDER
@@ -3830,7 +3897,14 @@ def _launch_or_resume_codex_worker(
     ):
         want_app = False
     app_ready = False
-    if want_app and not codex_app_runs_unattended() and resolve_codex_cli():
+    if want_app and not codex_app_runs_unattended():
+        if company_operator_app:
+            raise _HarnessUnavailablePause(
+                role=role, host='codex', reason='Codex App 未配置免审批完全访问', can_fallback_cli=False,
+            )
+        if role.get('fallback_channels') or not resolve_codex_cli():
+            raise _HarnessUnavailablePause(role=role, host='codex', reason='Codex App 未配置免审批完全访问',
+                                           can_fallback_cli=False)
         # The desktop App would stop at its first sandboxed command for an approval the board cannot
         # see, then time out with no output. Run the step approval-free on the Codex CLI instead.
         _LOG.warning('Codex App does not run unattended (config.toml approval_policy/sandbox_mode); '
@@ -3848,10 +3922,15 @@ def _launch_or_resume_codex_worker(
                     f"角色「{role['name']}」（@{role['mention']}）指定了 Codex 桌面原生通道"
                     "（用于 Computer Use 实机操作与桌面浏览器审查），但当前本机 Codex App 原生中继未连接。"
                 ),
-                can_fallback_cli=bool(resolve_codex_cli()),
+                can_fallback_cli=not company_only_team and bool(resolve_codex_cli()),
             )
 
-    enable_browser_mcp = (not app_ready) and (not read_only) and (role.get('id') in teams._OPERATOR_ROLE_IDS)
+    if company_only_team and not app_ready:
+        channel, error = _company_channel_target(team_cfg, dict(role, model=model or role.get("model") or ""))
+        if error:
+            raise _company_pause(team_cfg, role, error)
+
+    enable_browser_mcp = (not app_ready) and (not read_only) and teams.is_operator_role(role)
     if enable_browser_mcp:
         resolver = getattr(app_server_bridge, 'resolve_chrome_devtools_mcp', None)
         has_mcp = bool(resolver()) if callable(resolver) else False
@@ -6214,6 +6293,46 @@ def _record_explicit_aiden_fallback(board, root_sid, role, from_model, reason):
         _LOG.exception('Unable to record explicit Aiden role fallback')
 
 
+def _personal_codex_cli_candidate(role):
+    """Pick an explicitly configured, ready CLI channel without changing the role's identity."""
+    if role.get('host') != 'codex' or role.get('model_provider') or role.get('codex_profile') or '/' in str(role.get('model') or ''):
+        return None
+    if not role.get('fallback_channels') or not _is_codex_cli_available():
+        return None
+    for target in teams.role_company_channel_targets(role)[1:]:
+        provider = target.get('model_provider') or app_server_bridge.parse_model_spec(target['model'])[0]
+        if provider == 'aiden_gw':
+            try:
+                available = app_server_bridge.resolve_aiden_model_availability(target['model'])
+            except (BridgeError, OSError, ValueError):
+                continue
+            if not available.get('available'):
+                continue
+        elif not provider and not target.get('codex_profile'):
+            continue
+        else:
+            try:
+                channel = app_server_bridge.resolve_codex_launch_channel(model=target['model'],
+                    model_provider=target['model_provider'], codex_profile=target['codex_profile'])
+            except (BridgeError, OSError, ValueError):
+                continue
+            if not channel.get('provider_info') or (target['codex_profile'] and not channel.get('profile_info')):
+                continue
+        return dict(role, **target, harness='cli')
+    return None
+
+
+def _record_personal_app_cli_fallback(board, root_sid, role, fallback, reason):
+    try:
+        teams.append_ledger_entry(root_sid, 'system',
+            f"@{role.get('mention') or role['id']} 个人 Codex App 暂不可用，本步改用 {fallback['model']} CLI 备用通道。",
+            role_id=role['id'], meta={'kind': 'personal_app_cli_fallback', 'from_model': role.get('model'),
+                                    'to_model': fallback['model'], 'reason': str(reason)[:160]})
+        board.bump_event_seq()
+    except Exception:
+        _LOG.exception('Unable to record personal App CLI fallback for %s', root_sid)
+
+
 def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwargs):
     """Run one role step, moving it to another host when its host's subscription quota is used up."""
     _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
@@ -6256,7 +6375,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                 ch, err = _company_channel_target(team_cfg, cand, ensure_running=True)
                 if not err and not cand.get('company_channel_unavailable'):
                     return idx, cand, ch
-                if ch.get('model_provider') == 'aiden_gw' and err.startswith('Aiden 模型正在冷却'):
+                if _aiden_company_preflight_unavailable(ch, err):
                     continue
                 return None
             return None
@@ -6267,19 +6386,31 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
             stop_event = kwargs.get('stop_event')
             _check_step_cancellation(stop_event, kwargs.get('cancel_event'))
             cand_role = candidates[cand_idx]
-            channel, error = _company_channel_target(team_cfg, cand_role, ensure_running=True)
+            primary_app = cand_idx == 0 and teams.is_company_operator_app_exempt(team_cfg, cand_role)
+            app_exempt = primary_app and teams.is_company_operator_app_exempt(
+                team_cfg, cand_role, harness_override=kwargs.get('harness_override'),
+            )
+            reset_at = None
+            if app_exempt:
+                channel, error, reset_at = _company_personal_app_preflight(board, cand_role)
+            elif primary_app and kwargs.get('harness_override') == 'cli':
+                channel = {'model_provider': 'codex_app', 'codex_profile': '',
+                           'wire_model': cand_role.get('model') or 'gpt-6.1-terra'}
+                error = '本步显式选择公司 CLI 备用通道'
+            else:
+                channel, error = _company_channel_target(team_cfg, cand_role, ensure_running=True)
             if error or cand_role.get('company_channel_unavailable'):
                 if (
-                    channel.get('model_provider') == 'aiden_gw'
-                    and error.startswith('Aiden 模型正在冷却')
+                    (primary_app or _aiden_company_preflight_unavailable(channel, error))
                     and not workflow_actor
                     and not (stop_event is not None and stop_event.is_set())
                 ):
                     nxt = _find_next_valid_company_candidate(cand_idx + 1)
                     if nxt is not None:
                         _check_company_stage_budget(cand_role)
-                        cd_info = app_server_bridge.get_aiden_model_cooldown_info(channel.get('wire_model') or '')
-                        reset_at = cd_info.get('until') if isinstance(cd_info, dict) else None
+                        cd_info = (app_server_bridge.get_aiden_model_cooldown_info(channel.get('wire_model') or '')
+                                   if channel.get('model_provider') == 'aiden_gw' else {})
+                        reset_at = reset_at or (cd_info.get('until') if isinstance(cd_info, dict) else None)
                         cd_reason = (cd_info.get('reason') if isinstance(cd_info, dict) else '') or error
                         _record_company_channel_fallback(
                             board,
@@ -6288,7 +6419,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                             from_channel=channel,
                             to_channel=nxt[2],
                             reset_at=reset_at,
-                            handoff_state='preflight_cooldown',
+                            handoff_state='preflight_app' if primary_app else 'preflight_cooldown',
                             reason=cd_reason,
                         )
                         kwargs.update(resume_attach=None, force_rotate_reason=None)
@@ -6297,8 +6428,12 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                 raise _company_pause(team_cfg, cand_role, error or cand_role['company_channel_unavailable'])
 
             _check_company_stage_budget(cand_role)
-            exec_role = dict(cand_role, harness='cli', model_provider=channel['model_provider'])
-            step_kwargs = dict(kwargs, harness_override='cli', allow_cli_fallback=False, codex_options=None)
+            exec_role = dict(cand_role, harness='app' if app_exempt else 'cli',
+                             model_provider='' if app_exempt else channel['model_provider'])
+            if app_exempt:
+                exec_role['codex_profile'] = ''
+            step_kwargs = dict(kwargs, harness_override='app' if app_exempt else 'cli',
+                               allow_cli_fallback=False, codex_options=None)
             overflow_fresh_retried = False
             switched_to_next = False
             while True:
@@ -6312,7 +6447,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                     if channel.get('model_provider') == 'aiden_gw' and channel.get('wire_model'):
                         app_server_bridge.record_aiden_recovery(model=channel['wire_model'], reason='success')
                     return result
-                except (RuntimeError, BridgeError, OSError, _ReadonlyCodexFailover) as exc:
+                except (RuntimeError, BridgeError, OSError, _HarnessUnavailablePause, _ReadonlyCodexFailover) as exc:
                     _check_step_cancellation(stop_event, step_kwargs.get('cancel_event'))
                     if isinstance(exc, InterruptedError):
                         raise
@@ -6375,7 +6510,31 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                             resume_hint='请核对任务内容后，点击「重试继续」或发送新指令。',
                         ) from None
 
+                    if app_exempt and _CODEX_APP_DELIVERY_UNKNOWN_RE.search(safe_error):
+                        raise _company_pause(team_cfg, exec_role,
+                            '桌面 App 请求送达或执行结果未知，请先核验真实回执，已停止自动切换',
+                            recovery_mode='manual', pause_title='通道中途受阻 · 待核对后继续') from None
+
+                    personal_reset_at = None
+                    if app_exempt and (is_quota_exhausted_error(safe_error) or app_server_bridge.is_model_queue_or_quota_error(safe_error)):
+                        personal_reset_at = mark_host_quota_exhausted('codex', safe_error)
                     fallback_eligible = _is_company_fallback_eligible_error(exc, safe_error, channel)
+                    if app_exempt and not isinstance(exc, _ReadonlyCodexFailover):
+                        fallback_eligible = fallback_eligible or isinstance(exc, (_HarnessUnavailablePause, BridgeError)) or (
+                            isinstance(exc, NativeUnavailable) and not isinstance(exc, NativeBusy)
+                        ) or bool(
+                            _CODEX_APP_DISCONNECTED_RE.search(safe_error)
+                        )
+                    if fallback_eligible:
+                        fallback_progress = _classify_company_fallback_progress(
+                            board, getattr(exc, '_failed_worker_sid', None),
+                            getattr(exc, '_failed_baseline_count', 0), exec_role,
+                            getattr(exc, '_failed_cwd', '') or step_kwargs.get('cwd') or '',
+                        )
+                        if fallback_progress['state'] == 'ambiguous_external_write':
+                            raise _company_pause(team_cfg, exec_role,
+                                '前序通道存在在途或外部写操作，请先核验真实回执，已停止自动切换',
+                                recovery_mode='manual', pause_title='通道中途受阻 · 待核对后继续') from None
                     if (
                         fallback_eligible
                         and not workflow_actor
@@ -6384,7 +6543,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                         nxt = _find_next_valid_company_candidate(cand_idx + 1)
                         if nxt is not None:
                             _check_company_stage_budget(exec_role)
-                            until_ts = None
+                            until_ts = personal_reset_at
                             if channel.get('model_provider') == 'aiden_gw' and channel.get('wire_model'):
                                 is_timeout_exc = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
                                 until_ts, _ = app_server_bridge.mark_aiden_model_exhausted(
@@ -6394,36 +6553,9 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                                 )
                                 if not until_ts or until_ts <= 0:
                                     until_ts = None
-                            progress = _classify_company_fallback_progress(
-                                board,
-                                getattr(exc, '_failed_worker_sid', None),
-                                getattr(exc, '_failed_baseline_count', 0),
-                                exec_role,
-                                getattr(exc, '_failed_cwd', '') or step_kwargs.get('cwd') or '',
-                            )
-                            if progress['state'] == 'ambiguous_external_write':
-                                _LOG.warning(
-                                    'Company fallback blocked for role %s due to ambiguous/external side effect: %s',
-                                    exec_role.get('id'), progress['ambiguous_detail'],
-                                )
-                                actions_text = '；'.join(progress['actions'][:5])
-                                ambig = progress['ambiguous_detail'] or '存在在途未返回工具或外部写操作'
-                                pause_reason = (
-                                    f'前序通道执行中途失败且{ambig}，为避免重复外部写入已停止自动切换'
-                                    + (f'（已观察动作：{actions_text}）' if actions_text else '')
-                                )
-                                raise _company_pause(
-                                    team_cfg,
-                                    exec_role,
-                                    pause_reason,
-                                    recovery_mode='manual',
-                                    pause_title='通道中途受阻 · 待核对后继续',
-                                    resume_hint='请先核对外部系统与工作区最新状态，确认无重复写入风险后点击「重试继续」或发送新指令。',
-                                ) from None
+                            progress = fallback_progress
                             if progress['state'] == 'verified_resume' and progress.get('handoff_prefix'):
-                                current_instruction = f"{progress['handoff_prefix']}\n\n{instruction_text}"
-                            else:
-                                current_instruction = instruction_text
+                                current_instruction = f"{progress['handoff_prefix']}\n\n{current_instruction}"
                             _record_company_channel_fallback(
                                 board,
                                 root_sid,
@@ -6439,7 +6571,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                             switched_to_next = True
                             break
 
-                    recovery = 'same_channel'
+                    recovery = 'preflight' if app_exempt and fallback_eligible else 'same_channel'
                     _LOG.warning('公司 Codex 角色 %s 执行失败：%s', exec_role.get('id'), detail)
                     reason = (
                         f'公司 Codex 执行失败（{detail}），请检查档案和服务状态后重试'
@@ -6487,10 +6619,16 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
         and not (role.get('host') == 'codex' and role.get('model_provider') == 'aiden_gw')
         and host_quota_exhausted(role.get('host'))
     ):
-        role = _quota_fallback_role(team_cfg, role)
+        cli_fallback = _personal_codex_cli_candidate(role)
+        if cli_fallback is not None:
+            _record_personal_app_cli_fallback(board, root_sid, role, cli_fallback, '个人 Codex 额度已耗尽')
+            role = cli_fallback
+            kwargs.update(harness_override='cli', codex_options=None, resume_attach=None, force_rotate_reason=None)
+        else:
+            role = _quota_fallback_role(team_cfg, role)
+            kwargs.update(harness_override=None, codex_options=None)
         if role is None:
             raise RuntimeError('编队备用宿主的订阅额度均已耗尽')
-        kwargs.update(harness_override=None, codex_options=None)
     attempts = 0
     unavailable_hosts = set()
     _, session_degraded_models = _get_session_aiden_degradation(root_sid)
@@ -6516,7 +6654,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                     channel='aiden_codex', model=role.get('model'), reason='success',
                 )
             return result
-        except (RuntimeError, BridgeError, OSError) as exc:
+        except (RuntimeError, BridgeError, OSError, _HarnessUnavailablePause) as exc:
             stop_event = kwargs.get('stop_event')
             _check_step_cancellation(stop_event, kwargs.get('cancel_event'))
             if isinstance(exc, InterruptedError):
@@ -6560,6 +6698,36 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                     if detail else
                     f"@{role.get('mention') or role['id']} 请求体或上下文超限，请精简本步输入或减少单次大图后重试。"
                 ) from None
+            if role.get('host') == 'codex' and role.get('harness') == 'app' and _CODEX_APP_DELIVERY_UNKNOWN_RE.search(str(exc)):
+                raise _HarnessUnavailablePause(role=role, host='codex',
+                    reason='桌面 App 请求送达或执行结果未知，请先核验真实回执后手动重试',
+                    can_fallback_cli=False, recovery_mode='manual') from None
+            personal_app_failure = (
+                isinstance(exc, _HarnessUnavailablePause) or isinstance(exc, BridgeError)
+                or (isinstance(exc, NativeUnavailable) and not isinstance(exc, NativeBusy))
+                or is_quota_exhausted_error(exc) or bool(_CODEX_APP_DISCONNECTED_RE.search(str(exc)))
+            )
+            if personal_app_failure and not workflow_actor and role.get('host') == 'codex' and not role.get('model_provider') and not role.get('codex_profile'):
+                if is_quota_exhausted_error(exc):
+                    mark_host_quota_exhausted('codex', str(exc))
+                cli_fallback = _personal_codex_cli_candidate(role)
+                if cli_fallback is not None:
+                    progress = _classify_company_fallback_progress(
+                        board, getattr(exc, '_failed_worker_sid', None),
+                        getattr(exc, '_failed_baseline_count', 0), role,
+                        getattr(exc, '_failed_cwd', '') or kwargs.get('cwd') or '',
+                    )
+                    if progress['state'] == 'ambiguous_external_write':
+                        raise _HarnessUnavailablePause(role=role, host='codex',
+                            reason='通道中途受阻，存在在途或外部写操作，请先核验真实回执后手动重试',
+                            can_fallback_cli=False, recovery_mode='manual') from None
+                    if progress.get('handoff_prefix'):
+                        instruction_text = f"{progress['handoff_prefix']}\n\n{instruction_text}"
+                    _record_personal_app_cli_fallback(board, root_sid, role, cli_fallback,
+                        app_server_bridge.redact_codex_error(str(exc)))
+                    role = cli_fallback
+                    kwargs.update(harness_override='cli', codex_options=None, resume_attach=None, force_rotate_reason=None)
+                    continue
             if role.get('aiden_gemini_origin_host'):
                 role = _fallback_aiden_gemini_role(board, root_sid, role, str(exc))
                 kwargs.update(harness_override=native_harness_override, codex_options=None, resume_attach=None)
@@ -6995,6 +7163,10 @@ def _is_aiden_codex_model(app_model):
 def _resolve_codex_bucket_binding(base_binding, role, effective_model, workers, *, is_coordinator, is_workflow_actor):
     """Keep up to 2 warm slots (official vs Aiden) for multi-model Codex workers like `@1-2`."""
     if (role or {}).get('host') == 'codex':
+        if (not is_coordinator and not is_workflow_actor and teams.is_operator_role(role)
+                and role.get('harness') == 'app' and not _is_aiden_codex_model(effective_model)
+                and not _custom_codex_channel(role, effective_model)):
+            return f'{base_binding}#codex-app'
         channel = _custom_codex_channel(role, effective_model)
         if channel:
             provider, profile = channel
@@ -7448,7 +7620,10 @@ def _execute_role_attempt(
             session_rotated = True
             rotation_reason = 'worker_missing_from_board'
     cursor_seq = (existing_worker or {}).get('cursor_seq', 0)
-    planned_harness = 'cli' if company_only or codex_channel else (harness_override or role.get('harness') or 'auto')
+    company_operator_app = company_only and teams.is_company_operator_app_exempt(
+        team_cfg, role, harness_override=harness_override,
+    )
+    planned_harness = 'cli' if (company_only and not company_operator_app) or codex_channel else (harness_override or role.get('harness') or 'auto')
     harness_notice = READONLY_CODEX_FAILOVER_NOTICE if role.get('failover_from_host') else ''
     host = role['host']
     app_model = (existing_worker or {}).get('app_model')
@@ -7475,7 +7650,8 @@ def _execute_role_attempt(
                 existing_worker = None
                 cursor_seq = 0
                 override_app_model = False
-    if allow_cli_fallback and not harness_override and host in NATIVE_HARNESS_HOSTS:
+    if (allow_cli_fallback and not company_operator_app and not (host == 'codex' and role.get('fallback_channels'))
+            and not harness_override and host in NATIVE_HARNESS_HOSTS):
         sidecar_needed = False
         if host == 'antigravity' and override_app_model and existing_worker:
             with board.lock:
@@ -8678,6 +8854,7 @@ def _record_harness_pause_checkpoint(
            if company_pause else {'blocked_role_mention': pause.role['mention']}),
         'blocked_host': pause.host,
         'reason': pause.reason,
+        **({'recovery_mode': 'manual'} if pause.recovery_mode == 'manual' and not company_pause else {}),
         'can_fallback_cli': bool(pause.can_fallback_cli) and not company_pause,
         **({
             'company_recovery_mode': pause.recovery_mode,

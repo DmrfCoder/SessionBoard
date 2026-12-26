@@ -86,6 +86,9 @@ class TieredDevV11MigrationTests(_IsolatedGovernanceTestCase):
                 role.update(model='aiden_gw/' + ('gpt-6.1-terra' if role['id'] == 'operator' else 'gpt-6.1-sol'),
                             model_provider='aiden_gw', codex_profile='',
                             fallback_channels=[dict(model=local_model, model_provider='', codex_profile='', effort='medium')])
+        operator = next(r for r in expected['roles'] if r['id'] == 'operator')
+        operator.update(model='gpt-6.1-terra', model_provider='', codex_profile='',
+                        fallback_channels=[dict(model='aiden_gw/gpt-6.1-terra', model_provider='aiden_gw', codex_profile='', effort='medium')])
         for role in expected['roles']:
             if role['id'] in {'2-1', '1-2'}:
                 role['prompt'] += ('远程 SSH、查库或读日志须合并为 1–2 次批量脚本一次拉齐，'

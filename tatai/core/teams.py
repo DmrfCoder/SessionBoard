@@ -1619,8 +1619,9 @@ _COMPANY_PRESET_MARKER = 'seed_tiered_dev_company_v1'
 _TRIO_PRESET_MARKER = 'seed_tiered_dev_trio_v1'
 _CLAUDE_V2_PRESET_MARKER = 'seed_tiered_dev_claude_v2'
 _TIERED_DEV_AIDEN_EXEC_MARKER = 'seed_tiered_dev_aiden_exec_v1'
+_OPERATOR_PERSONAL_APP_MARKER = 'seed_operator_personal_app_v1'
 _CURRENT_SEED_MARKERS = _REQUIRED_SEED_MARKERS | {
-    _COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER,
+    _COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER, _OPERATOR_PERSONAL_APP_MARKER,
 }
 
 
@@ -1886,6 +1887,62 @@ def _seed_tiered_dev_aiden_exec(conn, now):
     conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES(?, '1')", (_TIERED_DEV_AIDEN_EXEC_MARKER,))
 
 
+_OPERATOR_COMPANY_CLI_FACTORY_PROMPT = '负责 macOS 桌面应用与 Web 浏览器操作、点击、填表和终态截图，截图保存到工作区 .ui-audit/。命令行模式下，需复用用户已登录 Mac Chrome 时使用 chrome_devtools，零干扰页面验收与截图使用 chrome_isolated（截图存工作区 .ui-audit/），严禁调用桌面端 node_repl；若报 DevToolsActivePort 缺失，清晰告知用户开启 Chrome 远程调试。回报操作步骤、实际现象和截图路径。严禁修改业务源码，手机真机和服务端日志排障由对应角色处理。'
+
+
+def _seed_operator_personal_app(conn, now):
+    """Upgrade only known operator channels; never rewrite session history or custom roles."""
+    catalog = load_default_team_catalog()
+    factory_company = next(p for p in catalog['presets'] if p['id'] == 'tiered-dev-company')
+    factory_prompt = next(r['prompt'] for r in factory_company['roles'] if r['id'] == 'operator')
+    aiden = dict(model='aiden_gw/gpt-6.1-terra', model_provider='aiden_gw', codex_profile='', effort='medium')
+    for preset_id in ('tiered-dev-company', 'tiered-dev'):
+        row = conn.execute('SELECT spec_json FROM team_presets WHERE preset_id=?', (preset_id,)).fetchone()
+        if not row:
+            continue
+        try:
+            preset = json.loads(row[0])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(preset, dict):
+            continue
+        roles = preset.get('roles')
+        if not isinstance(roles, list):
+            continue
+        role = next((r for r in roles if isinstance(r, dict) and r.get('id') == 'operator' and r.get('host') == 'codex'), None)
+        changed = False
+        if preset_id == 'tiered-dev-company':
+            policy = preset.get('channel_policy')
+            if not isinstance(policy, dict) or policy.get('mode') != 'company_only' or 'allow_operator_personal_app' in policy:
+                continue
+            policy['allow_operator_personal_app'] = True
+            changed = True
+            if role and (role.get('harness') != 'app' or role.get('model_provider') or role.get('codex_profile')
+                         or str(role.get('model') or '').startswith('aiden_gw/')):
+                targets = [t for t in role_company_channel_targets(role)
+                           if t['model_provider'] or t['codex_profile'] or t['model'].startswith('aiden_gw/')]
+                role.update(harness='app', model='gpt-6.1-terra', model_provider='', codex_profile='',
+                            effort=role.get('effort') or 'medium', fallback_channels=targets[:4])
+                if role.get('prompt') == _OPERATOR_COMPANY_CLI_FACTORY_PROMPT:
+                    role['prompt'] = factory_prompt
+        elif role:
+            old_aiden = (role.get('model') == aiden['model'] and role.get('model_provider') == 'aiden_gw'
+                         and not role.get('codex_profile'))
+            old_local = (role.get('model') == 'gpt-6.1-terra' and not any(role.get(k) for k in
+                         ('model_provider', 'codex_profile', 'fallback_channels')))
+            if old_aiden or old_local:
+                extras = [t for t in role_company_channel_targets(role)[1:]
+                          if t['model_provider'] and (t['model'], t['model_provider'], t['codex_profile']) !=
+                          (aiden['model'], 'aiden_gw', '')]
+                role.update(harness='app', model='gpt-6.1-terra', model_provider='', codex_profile='',
+                            fallback_channels=[dict(aiden, effort=role.get('effort') or 'medium'), *extras][:4])
+                changed = True
+        if changed:
+            conn.execute('UPDATE team_presets SET spec_json=?, updated_at=? WHERE preset_id=?',
+                         (json.dumps(preset, ensure_ascii=False), now, preset_id))
+    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES(?, '1')", (_OPERATOR_PERSONAL_APP_MARKER,))
+
+
 def _write_seed_catalog(conn, now):
     catalog = load_default_team_catalog()
     conn.executemany(
@@ -1900,7 +1957,7 @@ def _write_seed_catalog(conn, now):
     )
     conn.executemany(
         "INSERT OR REPLACE INTO team_meta(key, value) VALUES(?, '1')",
-        [(version,) for version in sorted(_SEED_CATALOG_MARKERS | {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER})],
+        [(version,) for version in sorted(_SEED_CATALOG_MARKERS | {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER, _OPERATOR_PERSONAL_APP_MARKER})],
     )
 
 
@@ -1915,7 +1972,7 @@ def ensure_seeded(data_dir=None):
             conn.execute('BEGIN IMMEDIATE')
             with conn:
                 applied = _applied_seed_markers(conn)
-                if not {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER} <= initial_markers and (
+                if not {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER, _OPERATOR_PERSONAL_APP_MARKER} <= initial_markers and (
                     'seed_v1' in applied
                     or conn.execute('SELECT 1 FROM team_presets LIMIT 1').fetchone()
                     or conn.execute('SELECT 1 FROM team_roles LIMIT 1').fetchone()
@@ -1929,6 +1986,8 @@ def ensure_seeded(data_dir=None):
                         _seed_tiered_dev_claude_v2(conn, now)
                     if _TIERED_DEV_AIDEN_EXEC_MARKER not in applied:
                         _seed_tiered_dev_aiden_exec(conn, now)
+                    if _OPERATOR_PERSONAL_APP_MARKER not in applied:
+                        _seed_operator_personal_app(conn, now)
                     _invalidate_cache(clear_detail_cache=False)
                     return
                 if 'seed_v1' not in applied:
@@ -2069,6 +2128,8 @@ def ensure_seeded(data_dir=None):
                     conn.execute(
                         "INSERT OR IGNORE INTO team_meta(key, value) VALUES('seed_stage_budget_soft_notice_v1', '1')"
                     )
+                if _OPERATOR_PERSONAL_APP_MARKER not in _applied_seed_markers(conn):
+                    _seed_operator_personal_app(conn, now)
         finally:
             conn.close()
         # The new revision invalidates detail reads without evicting their cache
@@ -2878,6 +2939,11 @@ def normalize_channel_policy(raw):
     if on_unavailable not in ('pause', 'fallback'):
         raise ValueError('不支持的渠道不可用处理方式')
     policy = {'mode': mode, 'on_unavailable': on_unavailable}
+    allow_app = raw.get('allow_operator_personal_app')
+    if allow_app is not None and not isinstance(allow_app, bool):
+        raise ValueError('仅电脑操作员允许个人桌面 App 配置需为布尔值')
+    if mode == 'company_only' and allow_app is True:
+        policy['allow_operator_personal_app'] = True
     for key, label in (('allowed_providers', '允许的服务商'), ('allowed_profiles', '允许的档案')):
         values = raw.get(key, [])
         if not isinstance(values, list):
@@ -2899,6 +2965,34 @@ def is_company_only_team(team_cfg):
 
 def company_channel_on_unavailable(team_cfg):
     return team_channel_policy(team_cfg)['on_unavailable']
+
+
+def is_operator_role(role):
+    return isinstance(role, Mapping) and base_role_id(str(role.get('id') or '').strip()) in _OPERATOR_ROLE_IDS
+
+
+def allows_operator_personal_app(team_cfg):
+    policy = team_channel_policy(team_cfg)
+    return policy['mode'] == 'company_only' and bool(policy.get('allow_operator_personal_app'))
+
+
+def is_company_operator_app_exempt(team_cfg, role, *, harness_override=None, action_mode=None):
+    if not allows_operator_personal_app(team_cfg) or not is_operator_role(role):
+        return False
+    if role.get('host') != 'codex' or role.get('permission_mode') == 'read_only' or role.get('coordinator_delegate_only'):
+        return False
+    if str(action_mode or role.get('action_mode') or '').strip().lower() in {'research', 'review'}:
+        return False
+    if str(harness_override or role.get('harness') or 'auto').strip().lower() != 'app':
+        return False
+    model = str(role.get('model') or '').strip()
+    if any(part.startswith('team-gpt-') for part in model.lower().split('/')):
+        return False
+    if str(role.get('model_provider') or '').strip() or str(role.get('codex_profile') or '').strip():
+        return False
+    policy = team_channel_policy(team_cfg)
+    prefix, separator, _ = model.partition('/')
+    return not (separator and prefix in (*policy['allowed_providers'], 'aiden_gw', 'openai'))
 
 
 def is_allowed_company_target(team_cfg, *, host, model='', model_provider='', codex_profile='', profile_provider=''):
@@ -5514,7 +5608,7 @@ def base_role_id(role_key):
 
 def is_channel_bucket_suffix(part):
     """Channel isolation is not a delegated action slot."""
-    return isinstance(part, str) and (part == 'aiden' or part.startswith('codex:'))
+    return isinstance(part, str) and (part in {'aiden', 'codex-app'} or part.startswith('codex:'))
 
 
 def role_key_subslot_tokens(role_key):

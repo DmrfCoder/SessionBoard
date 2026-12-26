@@ -377,7 +377,7 @@ class TeamLevelTests(unittest.TestCase):
             '2-2': ('antigravity', 'auto', 'gemini-4-neon-high', 'high', 'write', '#7c3aed'),
             '2-1': ('codex', 'cli', 'aiden_gw/gpt-6.1-sol', 'medium', 'write', '#0f766e'),
             '1-2': ('codex', 'cli', 'aiden_gw/gpt-6.1-sol', 'medium', 'write', '#0284c7'),
-            'operator': ('codex', 'app', 'aiden_gw/gpt-6.1-terra', 'medium', 'standard', '#059669'),
+            'operator': ('codex', 'app', 'gpt-6.1-terra', 'medium', 'standard', '#059669'),
             'qa': ('codex', 'cli', 'aiden_gw/gpt-6.1-sol', 'medium', 'standard', '#16a34a'),
         }
         fields = ('host', 'harness', 'model', 'effort', 'permission_mode', 'color')

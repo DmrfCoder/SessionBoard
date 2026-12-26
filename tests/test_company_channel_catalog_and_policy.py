@@ -31,7 +31,7 @@ class CompanyChannelTests(unittest.TestCase):
             '2-2': ('aiden_gw/gemini-4-neon', 'aiden_gw', '', 'high', None),
             '2-1': ('aiden_gw/gpt-6.1-sol', 'aiden_gw', '', 'medium', ark_fallback),
             '1-2': ('aiden_gw/gpt-6.1-sol', 'aiden_gw', '', 'medium', ark_fallback),
-            'operator': ('aiden_gw/gpt-6.1-terra', 'aiden_gw', '', 'medium', ark_fallback),
+            'operator': ('gpt-6.1-terra', '', '', 'medium', [dict(model='aiden_gw/gpt-6.1-terra', model_provider='aiden_gw', codex_profile='', effort='medium'), *ark_fallback]),
             'qa': ('aiden_gw/gpt-6.1-sol', 'aiden_gw', '', 'medium', ark_fallback),
         }
         batch_rule = '远程 SSH、查库或读日志须合并为 1–2 次批量脚本一次拉齐，严禁逐条发零散命令或用终端做时间换算。'
@@ -51,7 +51,7 @@ class CompanyChannelTests(unittest.TestCase):
                 if original['id'] == 'operator':
                     for token in ('chrome_devtools', 'chrome_isolated', 'node_repl', 'DevToolsActivePort', '.ui-audit/'):
                         self.assertIn(token, company['prompt'])
-                self.assertEqual((company['host'], company['harness']), ('codex', 'cli'))
+                self.assertEqual((company['host'], company['harness']), ('codex', 'app' if company['id'] == 'operator' else 'cli'))
                 exp_model, exp_provider, exp_profile, exp_effort, exp_fallbacks = expected_channels[original['id']]
                 self.assertEqual(
                     (company['model'], company['model_provider'], company['codex_profile'], company['effort']),
@@ -64,7 +64,7 @@ class CompanyChannelTests(unittest.TestCase):
                 if original['id'] in ('2-1', '1-2'):
                     self.assertIn(batch_rule, original['prompt'])
                     self.assertIn(batch_rule, company['prompt'])
-                for target in teams.role_company_channel_targets(company):
+                for target in teams.role_company_channel_targets(company)[1 if company['id'] == 'operator' else 0:]:
                     self.assertEqual(
                         teams.is_allowed_company_target(
                             self.company,
@@ -564,3 +564,123 @@ class CompanyChannelTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class OperatorPersonalAppPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = next(p for p in teams.load_default_team_catalog()['presets'] if p['id'] == 'tiered-dev-company')
+        self.role = next(r for r in self.cfg['roles'] if r['id'] == 'operator')
+
+    def test_schema_boolean_roundtrip_and_omission(self):
+        for mode in ('default', 'company_only'):
+            for value in (None, False, True):
+                policy = teams.normalize_channel_policy(dict(mode=mode, allow_operator_personal_app=value))
+                self.assertEqual(policy.get('allow_operator_personal_app'), True if mode == 'company_only' and value is True else None)
+                self.assertEqual(teams.normalize_channel_policy(policy), policy)
+            for value in (0, 1, 'true', [], {}):
+                with self.subTest(mode=mode, value=value), self.assertRaisesRegex(ValueError, '仅电脑操作员允许个人桌面 App 配置需为布尔值'):
+                    teams.normalize_channel_policy(dict(mode=mode, allow_operator_personal_app=value))
+        self.assertTrue(teams.validate_team_config(self.cfg)['channel_policy']['allow_operator_personal_app'])
+
+    def test_single_source_and_absolute_company_target_lock(self):
+        self.assertTrue(teams.is_company_operator_app_exempt(self.cfg, self.role))
+        self.assertFalse(teams.is_company_operator_app_exempt(self.cfg, self.role, harness_override='cli'))
+        for action in ('research', 'review'):
+            self.assertFalse(teams.is_company_operator_app_exempt(self.cfg, self.role, action_mode=action))
+        disabled = dict(self.cfg, channel_policy=dict(self.cfg['channel_policy'], allow_operator_personal_app=False))
+        self.assertFalse(teams.is_company_operator_app_exempt(disabled, self.role))
+        invalid = [dict(self.role, id=rid) for rid in ('3-1', '2-2', '2-1', '1-2', 'qa', 'custom')]
+        invalid += [dict(self.role, **change) for change in (
+            {'permission_mode': 'read_only'}, {'coordinator_delegate_only': True},
+            {'action_mode': 'research'}, {'action_mode': 'review'}, {'harness': 'cli'},
+            {'model': 'team-gpt-6.1'}, {'model': 'x/team-gpt-6.1'}, {'model': 'openai/gpt-6.1-terra'},
+            {'model': 'aiden_gw/gpt-6.1-terra'}, {'model': 'volcengine-coding-plan/gpt-6.2-sol'},
+            {'model_provider': 'openai'}, {'codex_profile': 'ark-coding-plan'}, {'host': 'claude'},
+        )]
+        for role in invalid:
+            with self.subTest(role=role):
+                self.assertFalse(teams.is_company_operator_app_exempt(self.cfg, role))
+        self.assertTrue(teams.is_company_operator_app_exempt(self.cfg, dict(self.role, id='operator#parallel:1')))
+        self.assertFalse(teams.is_allowed_company_target(self.cfg, host='codex', model=self.role['model'])[0])
+        routed = team_policy.resolve_step_route(dict(self.role, company_channel_unavailable='stale'), action_mode='ops', team_cfg=self.cfg)
+        self.assertEqual(routed['harness'], 'app')
+        self.assertEqual(routed['model'], 'gpt-6.1-terra')
+        self.assertNotIn('company_channel_unavailable', routed)
+        for role in invalid:
+            if not role.get('model_provider') and not role.get('codex_profile') and not role['model'].startswith(('aiden_gw/', 'volcengine-coding-plan/')):
+                routed = team_policy.resolve_step_route(role, action_mode=role.get('action_mode') or 'ops', team_cfg=self.cfg)
+                self.assertIn('company_channel_unavailable', routed)
+
+    def test_migration_is_additive_idempotent_and_preserves_history(self):
+        for profile in ('ark-connector', 'ark-coding-plan'):
+            for custom_prompt, disabled in ((False, False), (True, False), (True, True)):
+                with self.subTest(profile=profile, prompt=custom_prompt, disabled=disabled), tempfile.TemporaryDirectory() as data:
+                    data = Path(data)
+                    teams.ensure_seeded(data)
+                    old = copy.deepcopy(self.cfg)
+                    old['channel_policy']['allowed_profiles'] = [profile]
+                    old['channel_policy']['allowed_providers'] = ['aiden_gw', 'custom-ark']
+                    old['channel_policy'].pop('allow_operator_personal_app')
+                    if disabled:
+                        old['channel_policy']['allow_operator_personal_app'] = False
+                    op = next(r for r in old['roles'] if r['id'] == 'operator')
+                    op.update(harness='cli', model='aiden_gw/gpt-6.1-terra', model_provider='aiden_gw',
+                              fallback_channels=[dict(model='custom-ark-model', codex_profile=profile, model_provider='', effort='medium')],
+                              prompt='用户指引' if custom_prompt else teams._OPERATOR_COMPANY_CLI_FACTORY_PROMPT)
+                    with closing(teams._open_db(data, write=True)) as db, db:
+                        db.execute('UPDATE team_presets SET spec_json=? WHERE preset_id=?', (json.dumps(old), old['id']))
+                        db.execute('DELETE FROM team_meta WHERE key=?', (teams._OPERATOR_PERSONAL_APP_MARKER,))
+                        before_history = [tuple(r) for r in db.execute('SELECT * FROM team_sessions')]
+                        others = [tuple(r) for r in db.execute("SELECT * FROM team_presets WHERE preset_id != 'tiered-dev-company'")]
+                    teams.ensure_seeded(data)
+                    with closing(teams._open_db(data, write=True)) as db, db:
+                        migrated = json.loads(db.execute('SELECT spec_json FROM team_presets WHERE preset_id=?', (old['id'],)).fetchone()[0])
+                        new_op = next(r for r in migrated['roles'] if r['id'] == 'operator')
+                        if disabled:
+                            self.assertEqual(migrated, old)
+                        else:
+                            self.assertTrue(migrated['channel_policy']['allow_operator_personal_app'])
+                            self.assertEqual(new_op['harness'], 'app')
+                            self.assertEqual(new_op['fallback_channels'], teams.role_company_channel_targets(op))
+                            self.assertEqual(new_op['fallback_channels'][1]['codex_profile'], profile)
+                            self.assertEqual(new_op['prompt'], '用户指引' if custom_prompt else self.role['prompt'])
+                        for key in ('allowed_profiles', 'allowed_providers'):
+                            self.assertEqual(migrated['channel_policy'][key], old['channel_policy'][key])
+                        self.assertEqual([r for r in migrated['roles'] if r['id'] != 'operator'], [r for r in old['roles'] if r['id'] != 'operator'])
+                        self.assertEqual([tuple(r) for r in db.execute('SELECT * FROM team_sessions')], before_history)
+                        self.assertEqual([tuple(r) for r in db.execute("SELECT * FROM team_presets WHERE preset_id != 'tiered-dev-company'")], others)
+                        first_rows = [tuple(r) for r in db.execute('SELECT * FROM team_presets')]
+                        db.execute('DELETE FROM team_meta WHERE key=?', (teams._OPERATOR_PERSONAL_APP_MARKER,))
+                    teams.ensure_seeded(data)
+                    with closing(teams._open_db(data)) as db:
+                        self.assertEqual([tuple(r) for r in db.execute('SELECT * FROM team_presets')], first_rows)
+
+    def test_private_migration_preserves_custom_channels_and_prompts(self):
+        for model, provider, profile, fallbacks in (
+            ('aiden_gw/gpt-6.1-terra', 'aiden_gw', '', [dict(model='gpt-6.1-terra'), dict(model='custom', model_provider='custom-provider')]),
+            ('gpt-6.1-terra', '', '', []),
+            ('my-model', '', '', []), ('gpt-6.1-terra', 'my-provider', '', []),
+        ):
+            with self.subTest(model=model, provider=provider), tempfile.TemporaryDirectory() as data:
+                data = Path(data)
+                teams.ensure_seeded(data)
+                preset = next(p for p in teams.load_default_team_catalog()['presets'] if p['id'] == 'tiered-dev')
+                op = next(r for r in preset['roles'] if r['id'] == 'operator')
+                op.update(model=model, model_provider=provider, codex_profile=profile, fallback_channels=fallbacks, prompt='自定义提示词')
+                original = copy.deepcopy(op)
+                with closing(teams._open_db(data, write=True)) as db, db:
+                    db.execute('UPDATE team_presets SET spec_json=? WHERE preset_id=?', (json.dumps(preset), preset['id']))
+                    db.execute('DELETE FROM team_meta WHERE key=?', (teams._OPERATOR_PERSONAL_APP_MARKER,))
+                teams.ensure_seeded(data)
+                with closing(teams._open_db(data)) as db:
+                    new = json.loads(db.execute('SELECT spec_json FROM team_presets WHERE preset_id=?', (preset['id'],)).fetchone()[0])
+                new_op = next(r for r in new['roles'] if r['id'] == 'operator')
+                self.assertEqual(new_op['prompt'], original['prompt'])
+                if model in ('aiden_gw/gpt-6.1-terra', 'gpt-6.1-terra') and provider in ('', 'aiden_gw'):
+                    self.assertEqual(new_op['model'], 'gpt-6.1-terra')
+                    self.assertEqual(new_op['model_provider'], '')
+                    self.assertEqual(new_op['fallback_channels'][0]['model'], 'aiden_gw/gpt-6.1-terra')
+                    if provider == 'aiden_gw':
+                        self.assertEqual(new_op['fallback_channels'][1]['model_provider'], 'custom-provider')
+                else:
+                    self.assertEqual(new_op, original)

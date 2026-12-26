@@ -385,6 +385,16 @@ export function createTeamsTab({net, doc, isRelay = false, onNotify}) {
         }},
       }), '公司渠道锁定'));
     if (!locked) return section;
+    section.append(el(doc, 'label', {}, el(doc, 'input', {
+      type: 'checkbox', checked: team.channel_policy.allow_operator_personal_app === true,
+      dataset: {teamField: 'allow_operator_personal_app'}, on: {change: (e) => {
+        if (e.target.checked) team.channel_policy.allow_operator_personal_app = true;
+        else delete team.channel_policy.allow_operator_personal_app;
+        dirty = true; render();
+      }},
+    }), '仅电脑操作员允许个人 Codex 桌面 App'));
+    section.append(el(doc, 'p', {className: 'cn-muted'},
+      '开启后，仅 @operator 可使用个人 Codex 账号的桌面操控与内置浏览器；其任务指令、屏幕截图和网页内容会经由个人账号，存在公司数据出境风险。其他角色及后台审查仍严格使用公司渠道。App 离线或个人额度耗尽时，按序降级至备用公司 CLI 通道。'));
     section.append(el(doc, 'label', {className: 'tm-field'},
       el(doc, 'span', {className: 'tm-field-label'}, '不可用时处理'),
       makeSelect(doc, [['pause', '暂停等待恢复']], 'pause', () => {
