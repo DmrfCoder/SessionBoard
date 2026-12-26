@@ -95,8 +95,18 @@ _DEPLOY_HANDOFF_DISPOSITION_GUIDANCE = (
     '若该提交已成功部署，请求会被拒绝并写明原因。重新部署同一提交须由用户明确下令。'
     'Tower 会告知每个部署交接标签的执行或拒绝结果。收到拒绝后不要等待部署回执。'
 )
-MERGE_ONLY_HANDOFF_GUIDANCE = _PREVIOUS_AUTONOMOUS_MERGE_HANDOFF_GUIDANCE + _DEPLOY_HANDOFF_DISPOSITION_GUIDANCE
-AUTO_DEPLOY_HANDOFF_GUIDANCE = _PREVIOUS_AUTONOMOUS_DEPLOY_HANDOFF_GUIDANCE + _DEPLOY_HANDOFF_DISPOSITION_GUIDANCE
+_APP_DISTRIBUTION_HANDOFF_GUIDANCE = (
+    'App 内测分发（如 TestFlight 打包上传）同属基于当前代码仓的发包：完成隔离区修改与验证后，'
+    '同样经部署交接标签交给 Tower 在合回后的主干执行，并在标签摘要写明发布目标（如「构建并上传 TestFlight 内测」）。'
+    '不要让用户回主仓手动下令。项目规则文件（AGENTS.md、CLAUDE.md 等）中用户已给出的长期发布授权'
+    '（如「改完自动发 TestFlight」）视同本轮明确授权；正式提审等仍按项目规则逐次确认。'
+)
+_PREVIOUS_MERGE_ONLY_HANDOFF_GUIDANCE = _PREVIOUS_AUTONOMOUS_MERGE_HANDOFF_GUIDANCE + _DEPLOY_HANDOFF_DISPOSITION_GUIDANCE
+_PREVIOUS_AUTO_DISPOSITION_HANDOFF_GUIDANCE = (
+    _PREVIOUS_AUTONOMOUS_DEPLOY_HANDOFF_GUIDANCE + _DEPLOY_HANDOFF_DISPOSITION_GUIDANCE
+)
+MERGE_ONLY_HANDOFF_GUIDANCE = _PREVIOUS_MERGE_ONLY_HANDOFF_GUIDANCE + _APP_DISTRIBUTION_HANDOFF_GUIDANCE
+AUTO_DEPLOY_HANDOFF_GUIDANCE = _PREVIOUS_AUTO_DISPOSITION_HANDOFF_GUIDANCE + _APP_DISTRIBUTION_HANDOFF_GUIDANCE
 HOLD_ONLY_HANDOFF_GUIDANCE = (
     '本会话未开启自动合回。改动完成后留在隔离分支，由用户手动合并或在后续回合处理。'
     f'不要添加 <{MERGE_HANDOFF_TAG} /> 或部署交接标签。'
@@ -118,6 +128,9 @@ WORKTREE_DEPLOY_NOTICES = (
 )
 DEPLOY_HANDOFF_GUIDANCES = (
     MERGE_ONLY_HANDOFF_GUIDANCE, AUTO_DEPLOY_HANDOFF_GUIDANCE, HOLD_ONLY_HANDOFF_GUIDANCE,
+    _PREVIOUS_MERGE_ONLY_HANDOFF_GUIDANCE + _CONTEXT_DEPLOY_RECEIPT_GUIDANCE,
+    _PREVIOUS_AUTO_DISPOSITION_HANDOFF_GUIDANCE + _CONTEXT_DEPLOY_RECEIPT_GUIDANCE,
+    _PREVIOUS_MERGE_ONLY_HANDOFF_GUIDANCE, _PREVIOUS_AUTO_DISPOSITION_HANDOFF_GUIDANCE,
     _PREVIOUS_AUTONOMOUS_MERGE_HANDOFF_GUIDANCE + _CONTEXT_DEPLOY_RECEIPT_GUIDANCE,
     _PREVIOUS_AUTONOMOUS_DEPLOY_HANDOFF_GUIDANCE + _CONTEXT_DEPLOY_RECEIPT_GUIDANCE,
     _PREVIOUS_AUTONOMOUS_MERGE_HANDOFF_GUIDANCE, _PREVIOUS_AUTONOMOUS_DEPLOY_HANDOFF_GUIDANCE,
@@ -351,6 +364,27 @@ def detect_worktree_post_deploy_continue(prompt):
     return bool(_post_deploy_continue_sentence(_worktree_deploy_prose(prompt)))
 
 
+_APP_DISTRIBUTION_TARGET = r'(?:testflight|内测包|内测版)'
+_APP_DISTRIBUTION_REQUEST = re.compile(
+    rf'(?:发|上传|提交|打包|打(?!开|听|算|印|扰)|推送|送测)[^。！？!?\n]{{0,20}}?{_APP_DISTRIBUTION_TARGET}'
+    rf'|{_APP_DISTRIBUTION_TARGET}[^。！？!?\n]{{0,12}}?(?:上传|发布|提交|分发)'
+    rf'|\b(?:upload|ship|push|submit|send|publish|release|distribute)\b[^.!?\n]{{0,30}}?testflight',
+    re.IGNORECASE,
+)
+_APP_DISTRIBUTION_NEGATION = re.compile(
+    r'(?:不|别|勿|暂不|先不|不要|无需|不用|不必|\b(?:do not|don[’\']t|never|no need to|skip|without))\s*$',
+    re.IGNORECASE,
+)
+
+
+def _app_distribution_request(sentence):
+    """Recognize requests such as 「发 TestFlight」 that ship an App beta build."""
+    return any(
+        not _APP_DISTRIBUTION_NEGATION.search(sentence[max(0, match.start() - 12):match.start()])
+        for match in _APP_DISTRIBUTION_REQUEST.finditer(sentence)
+    )
+
+
 def detect_worktree_deploy_intent(prompt):
     """Recognize explicit requests to execute deployment, publication, or app installation."""
     prose = _worktree_deploy_prose(prompt)
@@ -375,6 +409,9 @@ def detect_worktree_deploy_intent(prompt):
                 continue
             if action in {'安装', 'install', 'reinstall'} and not _APP_INSTALL_TARGET.search(tail):
                 continue
+            return {'requested': True, 'deploy_summary': sentence.strip()[:1200],
+                    'continue_after_deploy': bool(continuation)}
+        if _app_distribution_request(sentence):
             return {'requested': True, 'deploy_summary': sentence.strip()[:1200],
                     'continue_after_deploy': bool(continuation)}
     if continuation:

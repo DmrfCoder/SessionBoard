@@ -2646,7 +2646,7 @@ def _has_explicit_deploy_intent(deferred, turn_at):
                 and deferred.get('turn_at') == turn_at)
 
 
-def _decide_deploy_handoff(record, deferred, *, store, no_changes, target_commit, enabled, explicit):
+def _decide_deploy_handoff(record, deferred, *, store, no_changes, target_commit, enabled, explicit, summary=None):
     """Return (reason, message) on refusal, or (None, None) on admission."""
     meta = record['meta']
     reason = None
@@ -2658,7 +2658,9 @@ def _decide_deploy_handoff(record, deferred, *, store, no_changes, target_commit
         reason = 'auto_deploy_disabled'
     elif not explicit and no_changes and target_commit:
         integrator = store.get_repo_integrator(record['repo_root']) or {}
-        if target_commit == integrator.get('last_deployed_commit'):
+        if (target_commit == integrator.get('last_deployed_commit')
+                and not worktree_integrator.app_distribution_pending(
+                    integrator, target_commit, summary or (deferred or {}).get('deploy_summary'))):
             reason = 'already_deployed'
     return reason, _SKIPPED_DEPLOY_HANDOFF_WARNINGS.get(reason)
 
@@ -2719,6 +2721,7 @@ def is_authorized_deploy_continue_handoff(board, sid, draft_text, *, checkout=No
         reason, _ = _decide_deploy_handoff(
             checkout, deferred, store=store, no_changes=bool(inspection and inspection.get('no_changes')),
             target_commit=(inspection or {}).get('merged_commit'), enabled=enabled, explicit=explicit,
+            summary=decision['summary'],
         )
         return reason is None
     except Exception:
@@ -2750,6 +2753,7 @@ def _record_agent_deploy_handoff(board, sid, store, record, result, *, parsed=No
             reason, warning = _decide_deploy_handoff(
                 current, deferred, store=store, no_changes=result.get('reason') == 'no_changes',
                 target_commit=result.get('merged_commit'), enabled=enabled, explicit=explicit,
+                summary=summary,
             )
         else:
             reason = parsed['rejected_reason']
