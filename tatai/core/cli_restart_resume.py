@@ -1,7 +1,11 @@
 """Durable checkpoints for individual Tower-managed CLI follow-ups."""
 import logging
+import os
 from pathlib import Path
+import signal
 import sqlite3
+import subprocess
+import threading
 import time
 import uuid
 
@@ -18,6 +22,10 @@ CLI_RESTART_RESUME_DELAY = 4.0
 CLI_RESTART_RESUME_MAX_AGE = 1800.0
 CLI_RESTART_RESUME_MAX_ATTEMPTS = 3
 CLI_RESTART_RECOVERY_WINDOW = 600.0
+# A CLI started before the restart runs in its own session and outlives Tower. Wait for it to finish
+# its turn instead of resuming beside it; stop it only after this long or once the turn is abandoned.
+CLI_RESTART_PREVIOUS_WAIT_MAX = 900.0
+CLI_RESTART_PREVIOUS_TERM_GRACE = 10.0
 _PROVIDERS = {'claude', 'codex', 'antigravity'}
 _ACTIVE = {'starting', 'running', 'launching', 'waiting_relay', 'waiting_session', 'needs_approval'}
 _LOG = logging.getLogger(__name__)
@@ -33,6 +41,59 @@ def board_boot_token(board) -> str:
         if not getattr(board, '_boot_token', None):
             board._boot_token = uuid.uuid4().hex
         return board._boot_token
+
+
+def _process_identity(pid):
+    """Return the start time of ``pid`` so a recycled pid is not mistaken for the original CLI."""
+    try:
+        result = subprocess.run(['ps', '-o', 'lstart=', '-p', str(int(pid))],
+                                capture_output=True, text=True, timeout=5)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() or None
+
+
+def previous_cli_process_alive(entry) -> bool:
+    """True while the CLI process recorded in ``entry`` is still the same running process."""
+    pid, identity = entry.get('cli_pid'), entry.get('cli_pid_started')
+    if not isinstance(pid, int) or pid <= 0 or not identity:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return _process_identity(pid) == identity
+
+
+def _terminate_previous_cli_process(entry) -> bool:
+    if not previous_cli_process_alive(entry):
+        return False
+    pid = entry['cli_pid']
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return False
+    _LOG.warning('Stopped CLI process %s left running by a previous Tower boot', pid)
+
+    def escalate():
+        time.sleep(CLI_RESTART_PREVIOUS_TERM_GRACE)
+        if previous_cli_process_alive(entry):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    threading.Thread(target=escalate, daemon=True, name='cli-restart-previous-kill').start()
+    return True
+
+
+def _reap_previous_cli_process(entry):
+    """Stop an abandoned turn's surviving CLI without blocking the caller."""
+    if entry.get('cli_pid'):
+        threading.Thread(target=_terminate_previous_cli_process, args=(dict(entry),), daemon=True,
+                         name='cli-restart-previous-reap').start()
 
 
 def _pending(board):
@@ -131,6 +192,18 @@ def record_inflight_cli_turn(board, session_id, entry):
         _pending(board).pop(session_id, None)
 
 
+def record_inflight_cli_process(board, session_id, request_id, pid):
+    """Remember the CLI pid of a checkpointed turn; the runner calls this right after spawning."""
+    identity = _process_identity(pid)
+    if not identity:
+        return
+    with board.lock:
+        saved = _checkpoints(board)
+        entry = saved.get(session_id)
+        if entry and entry.get('request_id') == request_id:
+            _save(board, {**saved, session_id: dict(entry, cli_pid=pid, cli_pid_started=identity)})
+
+
 def update_inflight_cli_turn_id(board, session_id, request_id, turn_id):
     with board.lock:
         saved = _checkpoints(board)
@@ -165,8 +238,10 @@ def stop_pending_cli_restart_resume(board, session_id):
         state = board.followups.get(session_id) or {}
         if state.get('status') in _ACTIVE and state.get('client_request_id') != pending.get('resume_request_id'):
             clear_inflight_cli_turn(board, session_id, request_id=pending['request_id'])
+            _reap_previous_cli_process(pending)
             return False
         clear_inflight_cli_turn(board, session_id)
+        _reap_previous_cli_process(pending)
         _settle_task(task, 'board_stopped', time.time(), force=True)
         if pending.get('resume_request_id') and state.get('client_request_id') == pending['resume_request_id']:
             board.followups.pop(session_id)
@@ -252,6 +327,7 @@ def _retire_outbox(sid, request_id):
 
 
 def _discard(board, sid, entry, *, finished=False, error=None):
+    _reap_previous_cli_process(entry)
     if error:
         followup_outbox.sync_from_followup(sid, entry['request_id'], status='failed', error=error)
     elif finished:
@@ -305,6 +381,8 @@ def reconcile_interrupted_cli_turns(board) -> int:
             finished = _transcript_already_finished(board, sid, entry)
         except (OSError, sqlite3.Error):
             finished = False  # The due check will retry the read before sending.
+        if finished and previous_cli_process_alive(entry):
+            finished = False  # The surviving CLI is mid-turn; wait for it in the due check.
         with board.lock:
             if _checkpoints(board).get(sid) is not entry or sid in _pending(board):
                 continue
@@ -421,6 +499,32 @@ def _launch_channel_bound_codex_restart(board, sid, spec):
         )
 
 
+def _wait_for_previous_cli(board, sid, entry) -> bool:
+    """Defer the resume while the CLI started before the restart is still running.
+
+    Its stdout no longer reaches Tower, but it keeps working and writing the host transcript.
+    Resuming beside it would run the same turn twice in the same workspace.
+    """
+    if not previous_cli_process_alive(entry):
+        return False
+    now = time.time()
+    with board.lock:
+        if _pending(board).get(sid) is not entry:
+            return True
+        since = entry.setdefault('previous_cli_wait_since', now)
+        started = entry.get('started_at') if isinstance(entry.get('started_at'), (int, float)) else now
+        deadline = min(since + CLI_RESTART_PREVIOUS_WAIT_MAX,
+                       started + CLI_RESTART_RESUME_MAX_AGE - 2 * CLI_RESTART_PREVIOUS_TERM_GRACE)
+        if now < deadline:
+            entry['resume_at'] = now + CLI_RESTART_RESUME_DELAY
+            if task := board.sessions.get(sid):
+                task['last_event'] = 'restart_resuming'
+            return True
+        entry['resume_at'] = now + CLI_RESTART_PREVIOUS_TERM_GRACE + CLI_RESTART_RESUME_DELAY
+    _terminate_previous_cli_process(entry)
+    return True
+
+
 def dispatch_due_cli_restart_resumes(board) -> int:
     from tatai.core import dispatch, team_orchestrator
 
@@ -435,6 +539,8 @@ def dispatch_due_cli_restart_resumes(board) -> int:
             if _expired(entry, now):
                 _discard(board, sid, entry, error='重启续跑已超过时限，请重新发送。')
                 continue
+        if _wait_for_previous_cli(board, sid, entry):
+            continue
         try:
             messages = _messages(board, sid)
         except (OSError, sqlite3.Error):

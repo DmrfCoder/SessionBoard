@@ -171,6 +171,7 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         data_dir=paths.DATA_DIR,
         on_change=partial(board.update_followup, _cli_request_id=request_id),
         on_complete=_on_claude_complete,
+        on_spawn=partial(cli_restart_resume.record_inflight_cli_process, board, session_id, request_id),
         prompt=effective_prompt if use_stdio else None,
         permission_tier=tier,
         stdio_control=use_stdio,

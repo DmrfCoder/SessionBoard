@@ -743,6 +743,7 @@ class CliTurnRunner:
         on_change=None,
         on_session_id=None,
         on_complete=None,
+        on_spawn=None,
         popen=None,
         prompt=None,
         permission_tier=None,
@@ -777,6 +778,8 @@ class CliTurnRunner:
         self.on_change = on_change or (lambda *a, **k: None)
         self.on_session_id = on_session_id
         self.on_complete = on_complete
+        # Called with the CLI pid so a restarted Tower can find a turn that outlived it.
+        self.on_spawn = on_spawn
         self._popen = popen or subprocess.Popen
 
         self.prompt = prompt.strip() if isinstance(prompt, str) and prompt.strip() else None
@@ -1282,6 +1285,11 @@ class CliTurnRunner:
                 bufsize=1,
                 start_new_session=True,
             )
+            if self.on_spawn is not None:
+                try:
+                    self.on_spawn(self.process.pid)
+                except Exception:
+                    pass
             if self.stop_requested.is_set():
                 if self.stdio_control:
                     self._close_stdin()

@@ -302,6 +302,92 @@ class CliRestartResumeTests(unittest.TestCase):
         self.assertEqual(self.board.sessions[sid]['last_event'], 'board_stopped')
         self.assertNotIn(sid, self.saved())
 
+    def surviving_cli(self, sid):
+        """Start a process that outlives the reboot like a CLI spawned in its own session."""
+        import subprocess
+        proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
+        self.addCleanup(lambda: proc.poll() is None and (proc.kill(), proc.wait()))
+        resume.record_inflight_cli_process(self.board, sid, self.saved()[sid]['request_id'], proc.pid)
+        self.assertEqual(self.saved()[sid]['cli_pid'], proc.pid)
+        return proc
+
+    def dispatch_at(self, offset):
+        with patch.object(resume.time, 'time', return_value=time.time() + offset):
+            return resume.dispatch_due_cli_restart_resumes(self.board)
+
+    def test_restart_waits_for_surviving_cli_instead_of_running_beside_it(self):
+        sid = self.add_session()
+        self.checkpoint(sid)
+        proc = self.surviving_cli(sid)
+        # The surviving CLI already wrote a reply, but it is still mid-turn.
+        self.messages[sid] = [{'role': 'user', 'text': '继续修改'},
+                              {'role': 'assistant', 'text': '先装好再核验', 'phase': 'final_answer'}]
+        self.assertEqual(self.reboot(), 1)
+        with patch.object(dispatch, 'launch_cli_followup_spec') as launch:
+            self.assertEqual(self.dispatch_due(), 0)
+            launch.assert_not_called()
+            self.assertTrue(resume.has_pending_cli_restart_resume(self.board, sid))
+            self.assertIsNone(proc.poll(), 'waiting must not stop the surviving CLI')
+            # It finishes its own turn; Tower adopts that result and never replays it.
+            self.messages[sid].append({'role': 'assistant', 'text': '核验完成', 'phase': 'final_answer'})
+            proc.terminate()
+            proc.wait(timeout=5)
+            self.assertEqual(self.dispatch_at(2 * resume.CLI_RESTART_RESUME_DELAY + 2), 0)
+            launch.assert_not_called()
+        self.assertNotIn(sid, self.saved())
+        self.assertEqual(self.board.sessions[sid]['last_event'], 'restart_completed')
+
+    def test_surviving_cli_is_stopped_after_wait_limit_then_resumed(self):
+        sid = self.add_session()
+        self.checkpoint(sid)
+        proc = self.surviving_cli(sid)
+        self.messages[sid] = [{'role': 'user', 'text': '继续修改'}]
+        self.assertEqual(self.reboot(), 1)
+        self.enterContext(patch.object(resume, 'CLI_RESTART_PREVIOUS_WAIT_MAX', 0.0))
+        self.enterContext(patch.object(resume, 'CLI_RESTART_PREVIOUS_TERM_GRACE', 0.2))
+        with patch.object(dispatch, 'launch_cli_followup_spec') as launch:
+            self.assertEqual(self.dispatch_due(), 0)
+            launch.assert_not_called()
+            self.assertIsNotNone(proc.wait(timeout=5), 'the surviving CLI must be stopped')
+            self.assertEqual(self.dispatch_at(resume.CLI_RESTART_RESUME_DELAY + 30), 1)
+            launch.assert_called_once()
+
+    def test_abandoning_a_restart_stops_the_surviving_cli(self):
+        for abandon in ('stop', 'expire'):
+            with self.subTest(abandon=abandon):
+                sid = self.add_session()
+                self.checkpoint(sid)
+                proc = self.surviving_cli(sid)
+                self.messages[sid] = [{'role': 'user', 'text': '继续修改'}]
+                if abandon == 'stop':
+                    self.assertEqual(self.reboot(), 1)
+                    self.assertTrue(resume.stop_pending_cli_restart_resume(self.board, sid))
+                else:
+                    with patch.object(resume, 'CLI_RESTART_RESUME_MAX_AGE', -1.0):
+                        self.assertEqual(self.reboot(), 0)
+                self.assertIsNotNone(proc.wait(timeout=5))
+                self.assertNotIn(sid, self.saved())
+
+    def test_recycled_pid_is_not_mistaken_for_the_previous_cli(self):
+        import os
+        entry = {'cli_pid': os.getpid(), 'cli_pid_started': 'Thu Jan  1 00:00:00 1970'}
+        self.assertFalse(resume.previous_cli_process_alive(entry))
+        self.assertFalse(resume.previous_cli_process_alive({'cli_pid': os.getpid()}))
+        entry['cli_pid_started'] = resume._process_identity(os.getpid())
+        self.assertTrue(resume.previous_cli_process_alive(entry))
+
+    def test_claude_runner_reports_its_pid_to_the_checkpoint(self):
+        sid = self.add_session()
+        factory = self.enterContext(patch.object(claude.cli_turn_runner, 'CliTurnRunner'))
+        dispatch.launch_cli_followup_spec(self.board, sid, {
+            'provider': 'claude', 'request_id': 'request_pid', 'prompt': '继续', 'clean_prompt': '继续',
+            'cwd': str(self.directory), 'image_paths': [],
+        })
+        on_spawn = factory.call_args.kwargs['on_spawn']
+        on_spawn(__import__('os').getpid())
+        self.assertEqual(self.saved()[sid]['cli_pid'], __import__('os').getpid())
+        self.assertTrue(self.saved()[sid]['cli_pid_started'])
+
     def test_orphan_cleanup_skips_pending_checkpoint(self):
         started = claude.SERVER_BOOTED_AT - 30
         pending = self.add_session(turn_id='claude-cli-pending', turn_started_at=started)
