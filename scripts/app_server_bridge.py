@@ -304,20 +304,9 @@ def redact_codex_error(message, *, secrets=()):
 
 def _redact_compliance_error_links(message):
     """Strip privacy references without altering ordinary host error codes."""
-    privacy = re.search(r'隐私合规|l4_lark_doc|l4_repo|privacy[ _-]+compliance|方舟[^\n]*一方模型|切换[^\n]*一方模型', message, re.I)
-    conflict = re.search(r'\b409\b', message) and re.search(r'conflict|privacy|compliance|隐私|合规|l4|方舟|一方|sensitive|policy', message, re.I)
-    local_conflict = re.search(r'本地|业务|订单|库存|版本冲突|duplicate|already exists|optimistic|order|inventory|business|local|version conflict', message, re.I)
-    policy = re.search(r'privacy|compliance|隐私|合规|l4|方舟|一方|sensitive|policy', message, re.I)
-    non_409 = re.search(r'\b(?:400|404|500)\b', message) and not re.search(r'\b409\b', message)
-    if not non_409 and (privacy or (conflict and (not local_conflict or policy))):
-        doc_pattern = r'https?://(?:[\w-]+\.)*(?:feishu\.cn|larkoffice\.com|larksuite\.com)/(?:wiki|docx|docs|sheets|base|drive|file|minutes|slides)(?:[/#?][^\s<>"\'`，。；、）\]]*)?'
-        tokens = {token for url in re.findall(doc_pattern, message, re.I)
-                  for token in re.findall(r'(?<=[/=#?])[A-Za-z0-9_-]{12,}', url)}
-        message = re.sub(doc_pattern, '[敏感文档链接已脱敏]', message, flags=re.I)
-        message = re.sub(r'(?:https?://(?:[\w-]+\.)*(?:code\.byted\.org|gitlab(?:\.[\w-]+)+|github\.com)(?:/[^\s<>"\'`，。；、）\]]*)?|git@[^\s<>"\'`：:]+:[^\s<>"\'`，。；、）\]]+)', '[敏感仓链接已脱敏]', message, flags=re.I)
-        for token in sorted(tokens, key=len, reverse=True):
-            message = message.replace(token, '[已剔除敏感引用]')
-    return message
+    # Import lazily to avoid the final_gate / bridge module initialization cycle.
+    from tatai.core.compliance_sanitizer import redact_compliance_error
+    return redact_compliance_error(message)
 
 
 def _read_launch_toml(path, *, optional=False):

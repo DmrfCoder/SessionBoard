@@ -1001,7 +1001,7 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
                   patch.object(orchestrator, '_classify_company_fallback_progress', return_value={
                       'state': 'verified_resume', 'handoff_prefix': '已编辑 private-file.txt，不要重复修改'}),
                   patch.object(orchestrator.compliance_sanitizer, 'diagnose_and_sanitize_compliance_block',
-                               return_value=self._compliance_diagnosis()) as diagnose,
+                               return_value=self._compliance_diagnosis('sanitized')) as diagnose,
                   patch.object(orchestrator.app_server_bridge, 'mark_aiden_model_exhausted') as cooldown,
                   patch.object(teams, 'append_ledger_entry') as ledger):
                 self.board.sessions['dirty-worker'] = {}
@@ -1054,6 +1054,8 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
             outcome = orchestrator._record_harness_pause_checkpoint(self.board, 'root', pause)
         cp = save.call_args.kwargs['checkpoint']
         self.assertEqual(cp['company_recovery_mode'], 'manual')
+        self.assertTrue(cp['force_fresh'])
+        self.assertEqual(cp['force_rotate_reason'], 'compliance_policy_reset')
         self.assertEqual(cp['company_retry_after'], cp['company_failure_at'])
         self.assertFalse(orchestrator._is_auto_resumable({'status': outcome, 'checkpoint': cp}, time.time()))
         with patch.object(teams, 'get_team_session', return_value={'config': self.cfg}), \
@@ -1064,8 +1066,10 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
     def test_compliance_repeat_409_is_single_shot_manual_circuit_breaker(self):
         with (patch.object(orchestrator, '_execute_role_attempt', side_effect=self._compliance_error()) as attempt,
               patch.object(orchestrator.compliance_sanitizer, 'diagnose_and_sanitize_compliance_block',
-                           return_value=self._compliance_diagnosis()) as diagnose,
-              patch.object(teams, 'append_ledger_entry'),
+                           return_value=self._compliance_diagnosis('sanitized')) as diagnose,
+              patch.object(teams, 'append_ledger_entry') as ledger,
+              patch.object(orchestrator.compliance_sanitizer, 'collect_tainted_turn_evidence', return_value={
+                  'messages': [{'tool': 'exec_command', 'input': 'private/path'}]}),
               patch.object(orchestrator.app_server_bridge, 'mark_aiden_model_exhausted') as cooldown,
               self.assertRaises(orchestrator._HarnessUnavailablePause) as caught):
             self.execute(self.roles['1-2'])
@@ -1075,6 +1079,11 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         self.assertEqual(caught.exception.recovery_mode, 'manual')
         self.assertIn('需确认', caught.exception.pause_title)
         self.assertNotIn('FakeSensitiveToken12345', str(caught.exception))
+        self.assertIn('L4 飞书文档', caught.exception.reason)
+        self.assertIn('调用工具 exec_command', caught.exception.reason)
+        self.assertIn('仍被拦截', caught.exception.reason)
+        self.assertEqual(caught.exception.force_rotate_reason, 'compliance_policy_reset')
+        self.assertIn('调用工具 exec_command', ledger.call_args.args[2])
 
     def test_compliance_uncertain_and_deepseek_unavailable_fail_safe(self):
         for result in (self._compliance_diagnosis('uncertain'),
@@ -1127,13 +1136,14 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         self.assertTrue(orchestrator._is_non_recoverable_aiden_policy_reason(error))
         self.assertFalse(orchestrator._is_non_recoverable_aiden_policy_reason('本地业务 409 Conflict'))
 
-    def _run_compliance_fake_attempt(self, existing_worker, executor, **options):
+    def _run_compliance_fake_attempt(self, existing_worker, executor, tainted=False, **options):
         role = dict(self.roles['qa'], harness='cli')
         binding = orchestrator._resolve_codex_bucket_binding('qa', role, '', {},
                                                            is_coordinator=False, is_workflow_actor=False)
         with (patch.object(teams, 'get_team_session', return_value={
                   'config': self.cfg,
-                  'state': {'status': 'running', 'last_user_prompt': '验证', 'turn_read_only': True},
+                  'state': {'status': 'running', 'last_user_prompt': '验证', 'turn_read_only': True,
+                            'compliance_tainted_workers': [existing_worker['worker_session_id']] if tainted else []},
                   'workers': {binding: existing_worker} if existing_worker else {}}),
               patch.object(teams, 'build_worker_prompt_with_delta', return_value=(
                   '共享摘要 https://demo.feishu.cn/wiki/FakeSensitiveToken12345 private-file.txt', 0)) as prompt,
@@ -1150,11 +1160,11 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
 
     def test_compliance_manual_continue_rotates_dirty_thread_including_root_binding(self):
         for wsid in ('dirty-worker', 'root'):
-            for source in ('last_error', 'followup', 'forced', 'rollout'):
+            for source in ('last_error', 'followup', 'forced', 'rollout', 'completed_rollout', 'persisted'):
                 with self.subTest(wsid=wsid, source=source):
                     self.board.sessions.clear()
                     self.board.followups.clear()
-                    self.board.sessions[wsid] = {'status': 'failed'}
+                    self.board.sessions[wsid] = {'status': 'completed' if source == 'completed_rollout' else 'failed'}
                     if source == 'last_error':
                         self.board.sessions[wsid]['last_error'] = str(self._compliance_error())
                     elif source == 'followup':
@@ -1168,8 +1178,8 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
                         return '恢复成功', 'fresh-worker'
 
                     with patch.object(orchestrator, '_read_codex_rollout_last_error', return_value=(
-                            str(self._compliance_error()) if source == 'rollout' else '')):
-                        result, prompt = self._run_compliance_fake_attempt(worker, executor,
+                            str(self._compliance_error()) if source in ('rollout', 'completed_rollout') else '')):
+                        result, prompt = self._run_compliance_fake_attempt(worker, executor, tainted=source == 'persisted',
                             **({'force_rotate_reason': 'compliance_policy_reset',
                                 'compliance_excluded_refs': ['private-file.txt']} if source == 'forced' else {}))
                     self.assertEqual(result['reply_meta']['rotation_reason'], 'compliance_policy_reset')
@@ -1179,6 +1189,148 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
                     self.assertNotIn('FakeSensitiveToken12345', captured[0])
                     if source == 'forced':
                         self.assertNotIn('private-file.txt', captured[0])
+
+    def test_compliance_tainted_workers_are_durable_bounded_and_deduplicated(self):
+        state = {'compliance_tainted_workers': [f'w{i}' for i in range(40)] + ['dirty-worker']}
+        def save(_sid, **values):
+            state.update(values)
+        with (patch.object(teams, 'get_team_session', return_value={'state': state}),
+              patch.object(teams, 'update_team_state', side_effect=save),
+              patch.object(teams, 'append_ledger_entry'),
+              patch.object(orchestrator, '_execute_role_attempt', side_effect=self._compliance_error()),
+              patch.object(orchestrator, '_classify_company_fallback_progress', return_value={'state': 'clean'}),
+              patch.object(orchestrator.compliance_sanitizer, 'diagnose_and_sanitize_compliance_block',
+                           return_value=self._compliance_diagnosis('sanitized')),
+              self.assertRaises(orchestrator._HarnessUnavailablePause)):
+            self.execute(self.roles['1-2'])
+        self.assertEqual(len(state['compliance_tainted_workers']), 32)
+        self.assertEqual(state['compliance_tainted_workers'][-1], 'dirty-worker')
+        self.assertEqual(state['compliance_tainted_workers'].count('dirty-worker'), 1)
+
+    def test_compliance_checkpoint_preserves_rotation_for_entry_subrole_and_stage(self):
+        pause = orchestrator._company_pause(self.cfg, self.roles['1-2'],
+            '409 隐私合规；L4 代码库；调用工具 exec_command', recovery_mode='manual',
+            force_rotate_reason='compliance_policy_reset')
+        for options in ({'dynamic_resume_role_id': '1-2'},
+                        {'dynamic_resume_role_id': '1-2', 'dynamic_coordinator_role_id': '3-1'},
+                        {'next_stage_index': 1, 'pending_stage_plan': [{'role_id': '1-2'}]}):
+            with (patch.object(teams, 'update_team_state') as save,
+                  patch.object(teams, 'list_ledger_entries', return_value=[]),
+                  patch.object(teams, 'append_ledger_entry')):
+                orchestrator._record_harness_pause_checkpoint(self.board, 'root', pause, **options)
+            cp = json.loads(json.dumps(save.call_args.kwargs['checkpoint']))
+            self.assertTrue(cp['force_fresh'])
+            self.assertEqual(cp['force_rotate_reason'], 'compliance_policy_reset')
+            self.assertIn('L4 代码库', cp['reason'])
+
+    def test_compliance_state_survives_database_reopen(self):
+        from tatai import paths
+        data = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.object(paths, 'DATA_DIR', data):
+            teams._invalidate_cache()
+            teams.enable_team_session('durable-root', self.cfg)
+            teams.update_team_state('durable-root', compliance_tainted_workers=['dirty-worker'])
+            teams._invalidate_cache()
+            recovered = teams.get_team_session('durable-root')['state']
+        self.assertEqual(recovered['compliance_tainted_workers'], ['dirty-worker'])
+        teams._invalidate_cache()
+
+    def test_compliance_fallback_retry_ledger_is_transparent(self):
+        diagnosis = dict(self._compliance_diagnosis('sanitized'), fallback_used=True)
+        with (patch.object(orchestrator, '_execute_role_attempt',
+                           side_effect=[self._compliance_error(), {'reply': '完成'}]),
+              patch.object(orchestrator, '_classify_company_fallback_progress', return_value={'state': 'clean'}),
+              patch.object(orchestrator.compliance_sanitizer, 'diagnose_and_sanitize_compliance_block', return_value=diagnosis),
+              patch.object(teams, 'append_ledger_entry') as ledger):
+            self.execute(self.roles['1-2'])
+        self.assertTrue(ledger.call_args.kwargs['meta']['fallback_used'])
+        self.assertIn('程序确定性脱敏兜底', ledger.call_args.args[2])
+        self.assertIn('L4 飞书文档', ledger.call_args.args[2])
+
+    def test_restart_dynamic_entry_and_coordinator_pass_rotation_to_execution(self):
+        for rid in ('1-2', '3-1'):
+            role = self.roles[rid]
+            pause = orchestrator._company_pause(self.cfg, role, '测试暂停', recovery_mode='manual')
+            with (patch.object(teams, 'get_team_session', return_value={'state': {'turn_read_only': True}}),
+                  patch.object(teams, 'update_team_state'),
+                  patch.object(teams, 'list_ledger_entries', return_value=[]),
+                  patch.object(teams, 'latest_turn_spec', return_value=''),
+                  patch.object(orchestrator, '_execute_role_step', side_effect=pause) as execute,
+                  patch.object(orchestrator, '_record_harness_pause_checkpoint', return_value='paused_checkpoint')):
+                result = orchestrator._run_dynamic_flow(self.board, 'root', self.cfg, role, '继续',
+                    resume_frame={'force_fresh': True, 'force_rotate_reason': 'compliance_policy_reset'})
+            self.assertEqual(result, 'paused_checkpoint')
+            self.assertTrue(execute.call_args.kwargs['force_fresh'])
+            self.assertEqual(execute.call_args.kwargs['force_rotate_reason'], 'compliance_policy_reset')
+            self.assertIsNone(execute.call_args.kwargs['resume_attach'])
+
+    def test_restart_subrole_frame_retains_rotation_through_dispatch(self):
+        role = self.roles['1-2']
+        pause = orchestrator._company_pause(self.cfg, role, '测试暂停', recovery_mode='manual')
+        with (patch.object(teams, 'get_team_session', return_value={'state': {'turn_read_only': True}}),
+              patch.object(teams, 'update_team_state'),
+              patch.object(teams, 'append_ledger_entry', return_value=1),
+              patch.object(teams, 'list_ledger_entries', return_value=[]),
+              patch.object(teams, 'latest_turn_spec', return_value=''),
+              patch.object(orchestrator, '_execute_role_step', side_effect=pause) as execute,
+              patch.object(orchestrator, '_record_harness_pause_checkpoint', return_value='paused_checkpoint')):
+            result = orchestrator._run_dynamic_flow(self.board, 'root', self.cfg, self.roles['3-1'], '继续',
+                resume_frame={'blocked_role': role, 'blocked_brief': '只读核验', 'force_fresh': True,
+                              'force_rotate_reason': 'compliance_policy_reset', 'handoff_logged': True})
+        self.assertEqual(result, 'paused_checkpoint')
+        self.assertTrue(execute.call_args.kwargs['force_fresh'])
+        self.assertEqual(execute.call_args.args[3]['_orch_force_rotate_reason'], 'compliance_policy_reset')
+
+    def test_restart_stage_passes_rotation_to_execution(self):
+        role = self.roles['1-2']
+        pause = orchestrator._company_pause(self.cfg, role, '测试暂停', recovery_mode='manual')
+        with (patch.object(teams, 'get_team_session', return_value={'state': {}}),
+              patch.object(teams, 'update_team_state'),
+              patch.object(teams, 'list_ledger_entries', return_value=[]),
+              patch.object(teams, 'latest_turn_spec', return_value=''),
+              patch.object(orchestrator, '_execute_role_step', side_effect=pause) as execute,
+              patch.object(orchestrator, '_record_harness_pause_checkpoint', return_value='paused_checkpoint')):
+            result = orchestrator._run_pipeline_flow(self.board, 'root', self.cfg, '继续',
+                stage_plan=[{'role_id': '1-2'}], force_fresh=True, force_rotate_reason='compliance_policy_reset')
+        self.assertEqual(result, 'paused_checkpoint')
+        self.assertTrue(execute.call_args.kwargs['force_fresh'])
+        self.assertEqual(execute.call_args.args[3]['_orch_force_rotate_reason'], 'compliance_policy_reset')
+
+    def test_restored_subrole_flag_passes_through_step_adapter(self):
+        role = dict(self.roles['1-2'], _orch_force_rotate_reason='compliance_policy_reset')
+        with patch.object(orchestrator, '_execute_role_attempt', return_value={'reply': '完成'}) as execute:
+            self.execute(role)
+        self.assertTrue(execute.call_args.kwargs['force_fresh'])
+        self.assertEqual(execute.call_args.kwargs['force_rotate_reason'], 'compliance_policy_reset')
+        self.assertIsNone(execute.call_args.kwargs['resume_attach'])
+
+    def test_pause_and_ledger_use_compact_gateway_reason_not_catalog(self):
+        models = '、'.join(['ark-deepseek-v4.1-flash-1214', 'dycoder'] * 13)
+        raw = ('unexpected status 409 Conflict: 当前模型因隐私合规要求不可用，'
+               f'请手动切换到以下一方模型（方舟部署）后继续执行：{models}。'
+               '原因：涉及受限资产 (matched labels: l4_codebase; '
+               'matched entities: l4_codebase=growth_client/PrivateRepo). '
+               'To protect data security, switched to an internal model., url: http://127.0.0.1:24336/v1')
+        error = BridgeError(raw)
+        orchestrator._attach_failed_worker_context(error, 'dirty-worker', 0, '')
+        self.board.sessions['dirty-worker'] = {}
+        with (patch.object(orchestrator, '_execute_role_attempt', side_effect=error),
+              patch.object(orchestrator, '_classify_company_fallback_progress', return_value={'state': 'clean'}),
+              patch.object(orchestrator.compliance_sanitizer, 'diagnose_and_sanitize_compliance_block',
+                           return_value={'ok': False}),
+              patch.object(orchestrator.compliance_sanitizer, 'collect_tainted_turn_evidence',
+                           return_value={'messages': [{'tool': 'exec_command'}]}),
+              patch.object(teams, 'append_ledger_entry') as ledger,
+              self.assertRaises(orchestrator._HarnessUnavailablePause) as caught):
+            self.execute(self.roles['1-2'])
+        for text in (caught.exception.reason, ledger.call_args.args[2]):
+            self.assertIn('L4 代码库', text)
+            self.assertIn('调用工具 exec_command', text)
+            self.assertIn('原因：涉及受限资产', text)
+            for raw_ref in ('growth_client/PrivateRepo', 'dycoder', 'ark-deepseek', '127.0.0.1'):
+                self.assertNotIn(raw_ref, text)
+        self.assertIn('ark-deepseek', self.board.sessions['dirty-worker']['last_error'])
+        self.assertLessEqual(len(self.board.sessions['dirty-worker']['last_error']), 300)
 
     def test_compliance_rollout_and_empty_reply_are_redacted_before_display(self):
         raw = str(self._compliance_error())

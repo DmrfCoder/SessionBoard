@@ -1077,7 +1077,13 @@ def run_readonly_structured_call(
                 timeout=timeout,
                 stop_event=stop_event,
             )
-        return json.loads(output.read_text(encoding='utf-8')) if output else _claude_result(stdout)
+        if output:
+            raw_text = output.read_text(encoding='utf-8')
+            try:
+                return json.loads(raw_text)
+            except ValueError:
+                return _extract_json_object(raw_text)
+        return _claude_result(stdout)
 
 
 def _resolve_timeout_fallback(target, *, cwd='', coordinator_host=None, team_cfg=None):
