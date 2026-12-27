@@ -381,6 +381,7 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
                     stats['turn_started_at'] = when
                     stats.pop('current_turn_tokens', None)
                     stats.pop('current_turn_usage', None)
+                    stats.pop('turn_first_call_usage', None)
                 elif event == 'token_count':
                     update_codex_context_stats(stats, record, when)
                     usage = (payload.get('info') or {}).get('total_token_usage') or {}
@@ -393,6 +394,16 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
                             stats['current_turn_tokens'] = max(0, total - stats['turn_baseline_tokens'])
                             delta_u = subtract_usage(usage, stats.get('turn_baseline_usage'), codex_style=True)
                             if delta_u is not None:
+                                if stats.get('turn_first_call_usage') is None and sum(
+                                    delta_u.get(key, 0) for key in ('input_tokens', 'cache_read_tokens', 'cache_write_tokens')
+                                ) > 0:
+                                    stats['turn_first_call_usage'] = {
+                                        'first_call_input_tokens': delta_u['input_tokens'],
+                                        'first_call_cache_read_tokens': delta_u['cache_read_tokens'],
+                                    }
+                                    if delta_u['cache_write_tokens'] > 0:
+                                        stats['turn_first_call_usage']['first_call_cache_write_tokens'] = delta_u['cache_write_tokens']
+                                delta_u.update(stats.get('turn_first_call_usage') or {})
                                 stats['current_turn_usage'] = delta_u
                 elif event in {'task_complete', 'turn_aborted'}:
                     duration = payload.get('duration_ms')
@@ -417,6 +428,7 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
                         stats['last_error'] = err_text
                     elif event == 'task_complete':
                         stats['last_error'] = None
+                    stats.pop('turn_first_call_usage', None)
                     stats.pop('turn_baseline_tokens', None)
                     stats.pop('turn_baseline_usage', None)
                     stats.pop('turn_started_at', None)

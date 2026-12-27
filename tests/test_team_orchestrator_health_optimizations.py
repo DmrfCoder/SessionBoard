@@ -59,6 +59,89 @@ class _IsolatedHealthTestCase(unittest.TestCase):
         self.tmp.cleanup()
 
 
+class FirstCallLedgerMetricsTests(_IsolatedHealthTestCase):
+    def _extract(self, messages, mem_usage=None, **kwargs):
+        sid = 'first-call-metrics-worker'
+        self.board.sessions[sid] = {'session_id': sid, 'last_turn_usage': mem_usage}
+        with patch.object(team_orchestrator, 'read_raw_host_transcript', return_value={'messages': messages}):
+            return team_orchestrator._extract_step_turn_metrics(
+                self.board, sid, duration_ms=17, allow_flush_wait=False, **kwargs)
+
+    def test_transcript_single_message_keeps_first_call_and_ignores_baseline(self):
+        first = dict(first_call_input_tokens=300_000, first_call_cache_read_tokens=0,
+                     first_call_cache_write_tokens=12_000)
+        usage = dict(tokens=620_000, input_tokens=305_000, cache_read_tokens=300_000,
+                     cache_write_tokens=12_000, output_tokens=3_000, reasoning_tokens=100, **first)
+        messages = [{'role': 'assistant', 'turn_metrics': dict(tokens=999, first_call_input_tokens=999)},
+                    {'role': 'assistant', 'turn_metrics': usage}]
+        actual = self._extract(messages, baseline_count=1)
+        self.assertEqual(actual, dict(duration_ms=17, **usage))
+
+    def test_transcript_merge_latches_first_observed_request_not_sum_or_last(self):
+        first = dict(tokens=301_000, input_tokens=300_000, cache_read_tokens=0, output_tokens=1_000,
+                     first_call_input_tokens=300_000, first_call_cache_read_tokens=0)
+        second = dict(tokens=307_000, input_tokens=5_000, cache_read_tokens=300_000, output_tokens=2_000,
+                      first_call_input_tokens=5_000, first_call_cache_read_tokens=300_000,
+                      first_call_cache_write_tokens=7)
+        actual = self._extract([{'role': 'assistant', 'turn_metrics': first},
+                                {'role': 'assistant', 'turn_metrics': second}])
+        self.assertEqual(actual, dict(duration_ms=17, tokens=608_000, input_tokens=305_000,
+            cache_read_tokens=300_000, output_tokens=3_000,
+            first_call_input_tokens=300_000, first_call_cache_read_tokens=0))
+
+    def test_merge_skips_unobserved_entries_but_zero_observation_latches(self):
+        for first_fields in ({'first_call_input_tokens': 0, 'first_call_cache_read_tokens': 0},
+                             {'first_call_cache_read_tokens': 0}, {'first_call_cache_write_tokens': 3}):
+            with self.subTest(first_fields=first_fields):
+                messages = [{'role': 'assistant', 'turn_metrics': {'tokens': 10}},
+                            {'role': 'assistant', 'turn_metrics': dict(tokens=20, **first_fields)},
+                            {'role': 'assistant', 'turn_metrics': dict(tokens=30,
+                                first_call_input_tokens=300_000, first_call_cache_read_tokens=0)}]
+                self.assertEqual(self._extract(messages), dict(duration_ms=17, tokens=60, **first_fields))
+
+    def test_memory_fallback_keeps_all_first_call_fields_and_total_alias(self):
+        usage = dict(input_tokens=305_000, cache_read_tokens=300_000, cache_write_tokens=12_000,
+                     output_tokens=3_000, first_call_input_tokens=300_000,
+                     first_call_cache_read_tokens=0, first_call_cache_write_tokens=12_000)
+        for total_key in ('tokens', 'total_tokens'):
+            with self.subTest(total_key=total_key):
+                actual = self._extract([], dict(usage, **{total_key: 620_000}))
+                self.assertEqual(actual, dict(duration_ms=17, tokens=620_000, **usage))
+
+    def test_legacy_and_invalid_fields_do_not_change_old_structure(self):
+        legacy = dict(tokens=11, input_tokens=7, cache_read_tokens=2, cache_write_tokens=0, output_tokens=2)
+        for fields in ({}, dict(first_call_input_tokens=True, first_call_cache_read_tokens=-1,
+                               first_call_cache_write_tokens=0),
+                       dict(first_call_input_tokens='7', first_call_cache_read_tokens=2.0,
+                            first_call_cache_write_tokens=-3)):
+            with self.subTest(fields=fields):
+                usage = dict(legacy, **fields)
+                for actual in (self._extract([{'role': 'assistant', 'turn_metrics': usage}]),
+                               self._extract([], usage),
+                               self._extract([{'role': 'assistant', 'turn_metrics': usage},
+                                              {'role': 'assistant', 'turn_metrics': usage}])):
+                    self.assertFalse(any(k.startswith('first_call_') for k in actual))
+                self.assertEqual(self._extract([], usage), dict(duration_ms=17, **legacy))
+        self.assertEqual(self._extract([], None), {'duration_ms': 17})
+
+    def test_transcript_usage_fallback_also_preserves_first_call(self):
+        messages = [{'role': 'user', 'text': 'one'},
+                    {'role': 'assistant', 'usage': dict(tokens=30, input_tokens=30,
+                        first_call_input_tokens=30, first_call_cache_read_tokens=0)},
+                    {'role': 'user', 'text': 'two'},
+                    {'role': 'assistant', 'usage': dict(tokens=40, input_tokens=4, cache_read_tokens=36,
+                        first_call_input_tokens=4, first_call_cache_read_tokens=36)}]
+        self.assertEqual(self._extract(messages), dict(duration_ms=17, tokens=70, input_tokens=34,
+            cache_read_tokens=36, first_call_input_tokens=30, first_call_cache_read_tokens=0))
+
+    def test_stale_memory_observation_does_not_bypass_existing_usage_guard(self):
+        usage = dict(tokens=300_000, input_tokens=300_000,
+                     first_call_input_tokens=300_000, first_call_cache_read_tokens=0)
+        actual = self._extract([], usage, is_reused_worker=True,
+                               pre_usage_sig=team_orchestrator._usage_signature(usage))
+        self.assertEqual(actual, {'duration_ms': 17})
+
+
 class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
     def _setup_coord(
         self,
@@ -110,6 +193,9 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_ROTATE_CONTEXT_RATIO, 0.78)
         self.assertEqual(team_orchestrator.COORDINATOR_COLD_MISS_MIN_RATIO, 0.45)
         self.assertEqual(team_orchestrator.COORDINATOR_COLD_MISS_MAX_CACHE_RATIO, 0.25)
+        self.assertEqual(team_orchestrator.COORDINATOR_SETTLED_BOUNDARY_WORKING_SET_TOKENS, 200_000)
+        self.assertEqual(team_orchestrator.COORDINATOR_NEW_TURN_MAX_WORKING_SET_TOKENS, 320_000)
+        self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_MAX_WORKING_SET_TOKENS, 500_000)
 
     def test_intra_turn_rotates_on_cold_cache_and_preserves_turn_spec(self):
         # P3: Waiting >10m at 210k (< 78% of 512k) MUST NOT rotate on idle time alone;
@@ -165,7 +251,7 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         self.assertTrue(latest_coord['meta'].get('session_rotated'))
         self.assertEqual(latest_coord['meta'].get('rotation_reason'), 'coordinator_intra_turn_high_context')
 
-    def test_intra_turn_rotates_on_hard_context_and_empirical_cold_miss(self):
+    def test_intra_turn_hard_ceiling_rotates_but_cold_miss_preserves_rebuilt_cache(self):
         # 1. Hard context (>= 78% of 512k = 399,360) even when warm (idle_age = 30s)
         root_hard = 'intra-hard-ctx'
         cfg, coord_role = self._setup_coord(
@@ -211,7 +297,96 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
             worker_executor=lambda _r, _p, _i: ('ok', 'coord-fresh-miss'),
             stop_event=Event(),
         )
-        self.assertEqual(res_miss['reply_meta'].get('rotation_reason'), 'coordinator_intra_turn_cache_miss')
+        # A cold first call has already rebuilt the cache: do not discard it mid-batch.
+        self.assertFalse(res_miss['reply_meta'].get('session_rotated'))
+        self.assertIsNone(res_miss['reply_meta'].get('rotation_reason'))
+
+    def test_million_window_natural_boundary_caps_and_effort_after_rotation(self):
+        for task, new_turn, context, settled, reason, expected_effort in (
+            ('post_deploy_report', False, 200_000, False, 'coordinator_settled_boundary_working_set', 'medium'),
+            ('post_deploy_report', False, 199_999, False, None, 'xhigh'),
+            ('', True, 300_000, True, 'coordinator_settled_boundary_working_set', 'xhigh'),
+            ('', True, 320_000, False, 'coordinator_new_turn_high_context', 'xhigh'),
+            ('', True, 319_999, False, None, 'xhigh'),
+            ('', False, 499_999, False, None, 'xhigh'),
+            ('', False, 500_000, False, 'coordinator_intra_turn_high_context', 'xhigh'),
+        ):
+            with self.subTest(task=task, new_turn=new_turn, context=context, settled=settled):
+                sid = 'working-set-' + str(context) + task + str(new_turn)
+                cfg, role = self._setup_coord(sid, cursor_seq=0, ctx_tokens=context,
+                    last_turn_usage={'input_tokens': 250_000, 'cache_read_tokens': 500_000})
+                role = dict(role, host='codex', model='aiden_gw/gemini-4-neon', effort='xhigh')
+                self.board.sessions['coord-worker-1'].update(provider='codex', context_window=1_000_000)
+                teams.bind_worker_session(sid, '3-1', 'coord-worker-1', 'codex', 'coord-worker-1',
+                                          app_model=role['model'])
+                old = teams.append_ledger_entry(sid, 'user', '旧批次')
+                teams.advance_worker_cursor(sid, '3-1', old)
+                if settled:
+                    teams.append_ledger_entry(sid, 'system_trigger', '发布终态回执 settled')
+                turn = teams.append_ledger_entry(sid, 'user', '继续') if new_turn else old
+                teams.update_team_state(sid, turn_read_only=bool(task), active_internal_worktree_task=task)
+                efforts = []
+                def worker(r, *_):
+                    efforts.append(r['effort'])
+                    return 'ok', 'coord-after-boundary'
+                result = team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '继续',
+                    allow_delegation=True, dynamic_controller=True, turn_start_seq=turn,
+                    worker_executor=worker, stop_event=Event())
+                self.assertEqual(result['reply_meta'].get('rotation_reason'), reason)
+                self.assertEqual(efforts, [expected_effort])
+                self.assertEqual(result['reply_meta']['effective_effort'], expected_effort)
+
+    def test_settled_boundary_requires_unread_system_receipt(self):
+        sid = 'settled-receipt'
+        self._setup_coord(sid)
+        old = teams.append_ledger_entry(sid, 'system_trigger', 'settled')
+        teams.append_ledger_entry(sid, 'role_reply', '发布终态回执 settled', role_id='3-1')
+        self.assertFalse(team_orchestrator._has_settled_deploy_boundary_since(sid, old, {}))
+        teams.append_ledger_entry(sid, 'system_trigger', 'done', meta={'worktree_deploy_settled': True})
+        self.assertTrue(team_orchestrator._has_settled_deploy_boundary_since(sid, old, {}))
+        self.assertTrue(team_orchestrator._has_settled_deploy_boundary_since(
+            sid, 999, {'active_internal_worktree_task': 'post_deploy_report'}))
+
+    def test_first_call_metrics_override_masked_totals_and_fall_back_for_legacy(self):
+        for first, window, expected in (
+            ({'first_call_input_tokens': 250_000, 'first_call_cache_read_tokens': 0}, 1_000_000, True),
+            ({'first_call_input_tokens': 90_000, 'first_call_cache_read_tokens': 0}, 200_000, True),
+            ({'first_call_input_tokens': 199_999, 'first_call_cache_read_tokens': 0}, 1_000_000, False),
+            ({'first_call_input_tokens': 0, 'first_call_cache_read_tokens': 250_000}, 1_000_000, False),
+            ({'first_call_input_tokens': 0, 'first_call_cache_read_tokens': 0}, 1_000_000, False),
+            ({'first_call_cache_write_tokens': 250_000}, 1_000_000, True),
+            ({'first_call_input_tokens': -1, 'first_call_cache_read_tokens': '0'}, 1_000_000, False),
+            ({'first_call_input_tokens': True}, 1_000_000, False),
+            ({}, 1_000_000, False),
+        ):
+            with self.subTest(first=first, window=window):
+                usage = dict(input_tokens=250_000, cache_read_tokens=500_000, **first)
+                _, cold = team_orchestrator._coordinator_last_step_cold_miss(
+                    {'last_turn_usage': usage}, 'unused', '3-1', 0, context_window=window)
+                self.assertEqual(cold, expected)
+        sid = 'first-call-ledger'
+        self._setup_coord(sid)
+        teams.append_ledger_entry(sid, 'role_reply', 'done', role_id='3-1', meta={
+            'is_coordinator': True, 'turn_metrics': dict(input_tokens=250_000, cache_read_tokens=500_000,
+                first_call_input_tokens=250_000, first_call_cache_read_tokens=0)})
+        fallback, cold = team_orchestrator._coordinator_last_step_cold_miss({}, sid, '3-1', 0,
+                                                                        context_window=1_000_000)
+        self.assertEqual((fallback, cold), (250_000, True))
+
+    def test_rebuilt_first_call_cache_is_kept_intra_turn_but_rotated_at_next_turn(self):
+        for new_turn, reason in ((False, None), (True, 'coordinator_new_turn_cache_miss')):
+            sid = 'masked-first-call-' + str(new_turn)
+            cfg, role = self._setup_coord(sid, cursor_seq=0, ctx_tokens=250_000, last_turn_usage={
+                'input_tokens': 250_000, 'cache_read_tokens': 500_000,
+                'first_call_input_tokens': 250_000, 'first_call_cache_read_tokens': 0})
+            self.board.sessions['coord-worker-1']['context_window'] = 1_000_000
+            old = teams.append_ledger_entry(sid, 'user', '旧批次')
+            teams.advance_worker_cursor(sid, '3-1', old)
+            turn = teams.append_ledger_entry(sid, 'user', '新批次') if new_turn else old
+            result = team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '继续',
+                allow_delegation=True, dynamic_controller=True, turn_start_seq=turn,
+                worker_executor=lambda *_: ('ok', 'coord-first-call'), stop_event=Event())
+            self.assertEqual(result['reply_meta'].get('rotation_reason'), reason)
 
     def test_new_turn_empirical_cold_miss_uses_previous_turn_and_preserves_contract(self):
         for ledger_fallback in (False, True):
@@ -329,6 +504,53 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
 
 
 class CoordinatorWhitelistEffortTests(_IsolatedHealthTestCase):
+    def test_warm_cache_key_preservation_for_both_whitelists(self):
+        for model, warm, expected in (
+            ('aiden_gw/gemini-4-neon', True, 'xhigh'),
+            ('aiden_gw/gemini-4-neon', False, 'medium'),
+            ('gpt-6.1-sol', True, 'medium'),
+        ):
+            for flag in ('is_post_deploy_report', 'all_green_closing'):
+                with self.subTest(model=model, warm=warm, flag=flag):
+                    role = dict(id='3-1', host='codex', model=model, effort='xhigh')
+                    actual, options = team_orchestrator._resolve_coordinator_whitelist_effort(
+                        role, (model, 'xhigh'), is_coordinator=True, reusing_warm_session=warm, **{flag: True})
+                    self.assertEqual(actual['effort'], expected)
+                    self.assertEqual(options, (model, expected))
+                    self.assertEqual(role['effort'], 'xhigh')
+        for host, model in (('claude', 'claude-opus-4'), ('antigravity', 'gemini-4-neon-high')):
+            for flag in ('is_post_deploy_report', 'all_green_closing'):
+                role = dict(id='3-1', host=host, model=model, effort='high')
+                actual, options = team_orchestrator._resolve_coordinator_whitelist_effort(
+                    role, (model, 'high'), is_coordinator=True, reusing_warm_session=True, **{flag: True})
+                self.assertEqual(actual, role)
+                self.assertEqual(options, (model, 'high'))
+
+    def test_whitelist_runs_after_missing_worker_registration_reset(self):
+        cfg = teams.validate_team_config(teams.daily_dev_preset())
+        sid = 'missing-worker-whitelist'
+        teams.enable_team_session(sid, cfg, virtual_root=True)
+        role = dict(next(r for r in cfg['roles'] if r['id'] == 'lead'),
+                    host='codex', model='aiden_gw/gemini-4-neon', effort='xhigh', harness='cli')
+        self.board.sessions[sid] = dict(session_id=sid, provider='codex', cwd=str(self.workspace))
+        teams.bind_worker_session(sid, 'lead', 'missing', 'codex', 'missing', app_model=role['model'])
+        teams.update_team_state(sid, turn_read_only=True, active_internal_worktree_task='post_deploy_report')
+        # Stop at the whitelist boundary: the live registration path has already rejected reuse.
+        resolver = team_orchestrator._resolve_coordinator_whitelist_effort
+        captured = []
+        def resolve(*args, **kwargs):
+            result = resolver(*args, **kwargs)
+            captured.append((kwargs['reusing_warm_session'], result[0]['effort']))
+            raise RuntimeError('whitelist boundary reached')
+        with patch.object(team_orchestrator, '_ensure_existing_worker_registered', return_value=None) as register, \
+             patch.object(team_orchestrator, '_read_codex_rollout_last_error', return_value=''), \
+             patch.object(team_orchestrator, '_resolve_coordinator_whitelist_effort', side_effect=resolve):
+            with self.assertRaisesRegex(RuntimeError, 'whitelist boundary reached'):
+                team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '汇报',
+                    allow_delegation=True, dynamic_controller=True, stop_event=Event())
+        register.assert_called_once()
+        self.assertEqual(captured, [(False, 'medium')])
+
     def test_pure_whitelist_and_explicit_overrides_are_non_mutating(self):
         resolve = team_orchestrator._resolve_coordinator_whitelist_effort
         for effort in ('xhigh', 'max', 'high'):

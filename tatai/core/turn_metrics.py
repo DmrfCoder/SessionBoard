@@ -137,6 +137,13 @@ def merge_usage_list(usages):
         'output_tokens': out,
         'steps': len(valid),
     }
+    first = next((u for u in valid if sum(
+        int(u.get(key) or 0) for key in ('input_tokens', 'cache_read_tokens', 'cache_write_tokens')
+    ) > 0), valid[0])
+    merged['first_call_input_tokens'] = int(first.get('input_tokens') or 0)
+    merged['first_call_cache_read_tokens'] = int(first.get('cache_read_tokens') or 0)
+    if int(first.get('cache_write_tokens') or 0) > 0:
+        merged['first_call_cache_write_tokens'] = int(first['cache_write_tokens'])
     if reason > 0:
         merged['reasoning_tokens'] = reason
     return merged
@@ -156,6 +163,11 @@ def _build_turn_metrics_dict(duration_ms=None, usage=None, *, started_at=None, a
             metrics['reasoning_tokens'] = int(usage['reasoning_tokens'])
         if int(usage.get('steps') or 0) > 0:
             metrics['steps'] = int(usage['steps'])
+    if isinstance(usage, dict):
+        for key in ('first_call_input_tokens', 'first_call_cache_read_tokens', 'first_call_cache_write_tokens'):
+            value = _nonneg_int(usage.get(key))
+            if value is not None:
+                metrics[key] = value
     if isinstance(started_at, (int, float)) and not isinstance(started_at, bool) and started_at > 0:
         metrics['started_at'] = float(started_at)
     if active:

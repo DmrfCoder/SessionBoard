@@ -120,6 +120,83 @@ class ReconstructionHealthTests(unittest.TestCase):
         self.assertIn('重构对照指标', health.render_markdown(report))
         self.assertIn('reconstruction_health', json.dumps(report))
 
+    def add_code(self, end, duration, role='1-2', **meta):
+        self.b.add_entry('s', 'role_reply', created_at=end, role_id=role, meta={
+            'action_mode': 'code', 'changed_files': ['src/basic.py'],
+            'turn_metrics': {'duration_ms': duration}, **meta})
+
+    def test_cross_role_overlapping_execution_with_distant_finishes(self):
+        self.entry('user', 1, '并发编码')
+        self.add_code(42, 32_000)
+        self.entry('handoff', 43, parallel_batch_id='handoff-only')
+        self.add_code(588, 578_000, role='2-1')
+        speed = self.evaluate(end=600)['speed_health']
+        self.assertEqual(speed['parallel_coding_waves'], 1)
+        self.assertAlmostEqual(speed['straggler_ratio_median'], 578 / 32)
+
+    def test_sequential_code_and_rework_do_not_form_parallel_wave(self):
+        self.entry('user', 1, '编码返工')
+        self.add_code(42, 32_000)
+        self.add_code(620, 578_000)
+        self.assertEqual(self.evaluate(end=700)['speed_health']['parallel_coding_waves'], 0)
+
+    def test_parallel_batch_conflict_cannot_be_bridged_by_unlabelled_step(self):
+        self.entry('user', 1, '并发编码')
+        self.add_code(42, 32_000, parallel_batch_id='a')
+        self.add_code(45, 35_000)
+        self.add_code(588, 578_000, role='2-1', parallel_batch_id='b')
+        speed = self.evaluate(end=600)['speed_health']
+        self.assertEqual(speed['parallel_coding_waves'], 1)
+        self.assertAlmostEqual(speed['straggler_ratio_median'], 35 / 32)
+
+    def test_explicit_started_at_prevents_false_duration_overlap(self):
+        self.entry('user', 1, '编码返工')
+        self.add_code(42, 32_000)
+        self.add_code(588, 578_000, role='2-1',
+                      turn_metrics={'duration_ms': 578_000, 'started_at': 42})
+        self.assertEqual(self.evaluate(end=600)['speed_health']['parallel_coding_waves'], 0)
+
+    def test_review_breaks_overlapping_code_wave(self):
+        self.entry('user', 1, '编码审查')
+        self.add_code(42, 32_000)
+        self.entry('role_reply', 43, action_mode='review')
+        self.add_code(588, 578_000, role='2-1')
+        self.assertEqual(self.evaluate(end=600)['speed_health']['parallel_coding_waves'], 0)
+
+    def test_same_batch_and_unlabelled_close_finish_remain_compatible(self):
+        self.entry('user', 1, '同批编码')
+        self.add_code(10, 1000, parallel_batch_id='a')
+        self.add_code(20, 1000, role='2-1', parallel_batch_id='a')
+        self.entry('role_reply', 21, action_mode='ops')
+        self.add_code(30, 1000)
+        self.add_code(32, 1000, role='2-1')
+        self.assertEqual(self.evaluate()['speed_health']['parallel_coding_waves'], 2)
+
+    def test_first_call_cold_miss_not_hidden_by_aggregate_cache_hit(self):
+        self.entry('user', 1, '编码')
+        self.entry('role_reply', 2, action_mode='code', turn_metrics={
+            'duration_ms': 1000, 'input_tokens': 400_000, 'cache_read_tokens': 400_000,
+            'first_call_input_tokens': 400_000, 'first_call_cache_read_tokens': 0})
+        summary = self.evaluate()
+        self.assertEqual(summary['layer2_efficiency']['first_call_cold_miss_steps'], 1)
+        report = health.run_evaluation(db_path=str(self.db), current_start_str='0', current_end_str='100',
+                                      baseline_hours=0)
+        self.assertIn('首请求冷失效观测: 1 步', health.render_markdown(report))
+
+    def test_first_call_observation_requires_both_fields_and_strict_thresholds(self):
+        self.entry('user', 1, '编码')
+        cases = [
+            {}, {'first_call_input_tokens': 400_000}, {'first_call_cache_read_tokens': 0},
+            {'first_call_input_tokens': 99_999, 'first_call_cache_read_tokens': 0},
+            {'first_call_input_tokens': 300_000, 'first_call_cache_read_tokens': 100_000},
+            {'first_call_input_tokens': None, 'first_call_cache_read_tokens': None},
+            {'first_call_input_tokens': 100_000, 'first_call_cache_read_tokens': 0},
+        ]
+        for ts, tm in enumerate(cases, 2):
+            self.entry('role_reply', ts, action_mode='code', turn_metrics=tm)
+        self.assertEqual(self.evaluate()['layer2_efficiency']['first_call_cold_miss_steps'], 1)
+        self.assertNotIn('first_call_input_tokens', health.extract_reply_metrics({}))
+
     def test_review_detection_respects_explicit_action_and_legacy_metadata(self):
         for mode in ('code', 'ops', 'research', 'plan', 'integrate', ' CODE '):
             for meta in ({'verdict': 'REVISE'}, {'verdict': 'PASS', 'review_tier': 'deep'},

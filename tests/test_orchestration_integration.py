@@ -239,7 +239,7 @@ class OrchestrationIntegrationTests(unittest.TestCase):
             with self.subTest(bad_status=bad_status):
                 sid = self.sid + '-' + str(bad_status)
                 cfg = dict(self.cfg, auto_chain=False, orchestration_control_enabled=True)
-                cfg['roles'] = [dict(r, host='codex', effort='high') if r['id'] == 'lead' else dict(r)
+                cfg['roles'] = [dict(r, host='codex', model='gpt-6.1-sol', effort='high') if r['id'] == 'lead' else dict(r)
                                 for r in self.cfg['roles']]
                 teams.enable_team_session(sid, cfg)
                 self.board.sessions[sid] = dict(self.board.sessions[self.sid], session_id=sid)
@@ -273,6 +273,144 @@ class OrchestrationIntegrationTests(unittest.TestCase):
                 self.assertEqual(efforts, ['high', 'medium' if bad_status is None else 'high'],
                                  teams.get_team_session(sid)['state'])
 
+    def test_hot_gemini_all_green_closing_keeps_effort_while_codex_can_lower(self):
+        for model, expected in (('aiden_gw/gemini-4-neon', 'xhigh'), ('gpt-6.1-sol', 'medium')):
+            with self.subTest(model=model):
+                sid = self.sid + model.replace('/', '-')
+                cfg = dict(self.cfg, auto_chain=False, orchestration_control_enabled=True)
+                cfg['roles'] = [dict(r, host='codex', model=model, effort='xhigh') if r['id'] == 'lead' else dict(r)
+                                for r in self.cfg['roles']]
+                teams.enable_team_session(sid, cfg, virtual_root=True)
+                self.board.sessions[sid] = dict(self.board.sessions[self.sid], session_id=sid)
+                efforts = []
+                def worker(role, *_):
+                    env = bridge.current_control_env()
+                    if role['id'] == 'lead':
+                        efforts.append(role['effort'])
+                        if len(efforts) == 1:
+                            self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_dispatch_tasks',
+                                {'tasks': [dict(task_kind='research', side_effect_class='read_only_idempotent',
+                                    target_role='researcher', brief='只读查询')]})['ok'])
+                        return '已完成', 'hot-lead'
+                    self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_submit_result',
+                        dict(status='ok', summary='核查完成'))['ok'])
+                    return '核查完成', 'research-worker'
+                lead = next(r for r in cfg['roles'] if r['id'] == 'lead')
+                turn = teams.append_ledger_entry(sid, 'user', '只读核查当前状态')
+                teams.update_team_state(sid, turn_read_only=True)
+                with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
+                    status = team_orchestrator._run_dynamic_flow(self.board, sid, cfg, lead, '只读核查当前状态',
+                        turn_start_seq=turn, worker_executor=worker, resume_frame={})
+                self.assertEqual(status, 'completed')
+                self.assertEqual(efforts, ['xhigh', expected])
+
+    def test_auto_merge_review_authorization_reuses_worktree_permissions(self):
+        resolve = team_orchestrator._session_plans_auto_merge_or_deploy
+        for state in ({'turn_read_only': True}, {'active_internal_worktree_task': 'post_deploy_report'}):
+            with patch.object(worktree_handlers, 'bound_worktree') as lookup:
+                self.assertFalse(resolve(self.board, self.sid, state, {'auto_merge_or_deploy_planned': True}))
+                lookup.assert_not_called()
+        for record, permissions, expected in (
+            (None, (True, True), False),
+            ({'managed_by_tower': False}, (True, True), False),
+            ({'managed_by_tower': True}, (False, False), False),
+            ({'managed_by_tower': True}, (True, False), True),
+            ({'managed_by_tower': True}, (False, True), True),
+        ):
+            with self.subTest(record=record, permissions=permissions), \
+                 patch.object(worktree_handlers, 'bound_worktree', return_value=record), \
+                 patch.object(worktree_handlers, '_worktree_prompt_permissions', return_value=permissions) as perm:
+                self.assertEqual(resolve(self.board, self.sid, {}, self.cfg), expected)
+                if record and record['managed_by_tower']:
+                    perm.assert_called_once_with(self.board, record, None, True, True)
+                else:
+                    perm.assert_not_called()
+        with patch.object(worktree_handlers, 'bound_worktree', side_effect=RuntimeError('unavailable')):
+            self.assertFalse(resolve(self.board, self.sid, {}, self.cfg))
+            self.assertTrue(resolve(self.board, self.sid, {}, {'auto_merge_or_deploy_planned': True}))
+
+    def test_auto_merge_small_production_write_chains_review_before_waking_coordinator(self):
+        self.init_git()
+        cfg = dict(self.cfg, entry_role='researcher', auto_chain=True,
+                   orchestration_control_enabled=True, auto_merge_or_deploy_planned=True)
+        teams.enable_team_session(self.sid, cfg)
+        events = []
+        def worker(role, *_):
+            events.append(role['id'])
+            env = bridge.current_control_env()
+            if role['id'] == 'lead':
+                if events == ['lead']:
+                    self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_dispatch_tasks',
+                        {'tasks': [self.task(scope_paths=['tatai/service.py'])]})['ok'])
+                return '完成', self.sid
+            if role.get('action_mode') == 'review':
+                self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_submit_result',
+                    dict(status='ok', summary='独立审查通过', verdict='PASS'))['ok'])
+                return '独立审查通过', 'worker-review'
+            target = self.workspace / 'tatai/service.py'
+            target.parent.mkdir(exist_ok=True)
+            target.write_text('fixed = True\n')
+            self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_submit_result',
+                dict(status='ok', summary='改动完成', verification={
+                    'command': 'unit', 'exit_code': 0, 'passed_count': 1}))['ok'])
+            return '改动完成', 'worker-code'
+        lead = next(r for r in cfg['roles'] if r['id'] == 'lead')
+        turn = teams.append_ledger_entry(self.sid, 'user', '实现小功能')
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
+            status = team_orchestrator._run_dynamic_flow(self.board, self.sid, cfg, lead, '实现小功能',
+                turn_start_seq=turn, worker_executor=worker, resume_frame={})
+        self.assertEqual(status, 'completed')
+        self.assertEqual(events, ['lead', 'coder', 'reviewer', 'lead'])
+        self.assertTrue(any((e.get('meta') or {}).get('auto_chained_from') == 'code_wave'
+                            for e in teams.list_ledger_entries(self.sid)))
+
+    def test_dag_cross_role_coders_share_parallel_batch_in_handoffs_and_replies(self):
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        cfg.update(auto_chain=False, orchestration_control_enabled=True)
+        cfg['final_gate']['enabled'] = False
+        teams.enable_team_session(self.sid, cfg, virtual_root=True)
+        calls = []
+        def worker(role, *_):
+            env = bridge.current_control_env()
+            if role['id'] == '3-1':
+                calls.append('coord')
+                if len(calls) == 1:
+                    tasks = [dict(id='a', task_kind='code', side_effect_class='local_isolated_write',
+                                  target_role='2-1', brief='分片 A', scope_paths=['tatai/a.py']),
+                             dict(id='b', task_kind='code', side_effect_class='local_isolated_write',
+                                  target_role='1-2', brief='分片 B', scope_paths=['tatai/b.py']),
+                             dict(id='after', task_kind='research', side_effect_class='read_only_idempotent',
+                                  target_role='1-2', brief='只读核查', depends_on=['a'])]
+                    self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_dispatch_tasks',
+                                                         {'tasks': tasks})['ok'])
+                return '完成', 'coord-cross-role'
+            self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_submit_result',
+                dict(status='ok', summary='分片完成'))['ok'])
+            return '分片完成', 'worker-' + role['id']
+        lead = next(r for r in cfg['roles'] if r['id'] == '3-1')
+        turn = teams.append_ledger_entry(self.sid, 'user', '执行依赖链')
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
+            status = team_orchestrator._run_dynamic_flow(self.board, self.sid, cfg, lead, '执行依赖链',
+                turn_start_seq=turn, worker_executor=worker, resume_frame={})
+        self.assertEqual(status, 'completed')
+        entries = teams.list_ledger_entries(self.sid)
+        coding = [e for e in entries if e['entry_kind'] == 'role_reply'
+                  and (e.get('meta') or {}).get('action_mode') == 'code']
+        self.assertEqual({e['role_id'] for e in coding}, {'2-1', '1-2'})
+        batches = {e['meta'].get('parallel_batch_id') for e in coding}
+        self.assertEqual(len(batches), 1)
+        batch = next(iter(batches))
+        self.assertTrue(batch.startswith('dag:'))
+        self.assertTrue(all(e['meta']['parallel_size'] == 2 for e in coding))
+        handoffs = [e for e in entries if e['entry_kind'] == 'handoff'
+                    and (e.get('meta') or {}).get('parallel_batch_id') == batch]
+        self.assertEqual(len(handoffs), 2)
+        self.assertTrue(all(e['meta']['parallel_size'] == 2 for e in handoffs))
+        research = [e for e in entries if e['entry_kind'] == 'role_reply'
+                    and (e.get('meta') or {}).get('action_mode') == 'research']
+        self.assertEqual(len(research), 1)
+        self.assertNotIn('parallel_batch_id', research[0]['meta'])
+
     def test_dynamic_research_or_ops_preflight_cannot_downgrade_writable_or_proposal_turn(self):
         for action, read_only, prompt, expected in (
             ('research', False, '先摸底再实现需求', 'high'),
@@ -284,7 +422,7 @@ class OrchestrationIntegrationTests(unittest.TestCase):
             with self.subTest(action=action, read_only=read_only, prompt=prompt):
                 sid = self.sid + '-' + action + '-' + str(read_only) + '-' + expected
                 cfg = dict(self.cfg, auto_chain=False, orchestration_control_enabled=True)
-                cfg['roles'] = [dict(r, host='codex', effort='high') if r['id'] == 'lead' else dict(r)
+                cfg['roles'] = [dict(r, host='codex', model='gpt-6.1-sol', effort='high') if r['id'] == 'lead' else dict(r)
                                 for r in self.cfg['roles']]
                 teams.enable_team_session(sid, cfg)
                 self.board.sessions[sid] = dict(self.board.sessions[self.sid], session_id=sid)

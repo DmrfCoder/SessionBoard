@@ -4,6 +4,8 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -29,6 +31,81 @@ def _write_jsonl(path, records):
 
 
 class CodexTranscriptPhaseTests(unittest.TestCase):
+    def test_first_call_cold_usage_survives_incremental_updates_and_turn_reset(self):
+        from tatai.hosts.codex.watch import poll_rollouts_once
+
+        def event(kind, **extra):
+            return {'timestamp': '2026-12-01T12:21:00Z', 'type': 'event_msg',
+                    'payload': {'type': kind, **extra}}
+
+        def tokens(inp, cached, out=10):
+            return event('token_count', info={'total_token_usage': {
+                'input_tokens': inp, 'cached_input_tokens': cached,
+                'output_tokens': out, 'total_tokens': inp + out,
+            }})
+
+        def message(role, text):
+            return {'timestamp': '2026-12-01T12:21:00Z', 'type': 'response_item',
+                    'payload': {'type': 'message', 'role': role,
+                                'content': [{'type': 'output_text' if role == 'assistant' else 'input_text',
+                                             'text': text}]}}
+
+        with tempfile.TemporaryDirectory() as folder:
+            rollout = Path(folder) / 'rollout.jsonl'
+            sid = 'first-call-test'
+            board = _DummyBoard(sid, rollout, status='running')
+            records = [event('task_started'), message('user', '第一问'), tokens(0, 0, 0),
+                       tokens(400000, 0), message('assistant', '第一答')]
+            _write_jsonl(rollout, records)
+            first = _read_codex_transcript(board, sid)['current_turn_metrics']
+            self.assertEqual(first['first_call_input_tokens'], 400000)
+            records.extend([tokens(800000, 400000, 20), event('task_complete')])
+            _write_jsonl(rollout, records)
+            board.sessions[sid]['status'] = 'idle'
+            tr = _read_codex_transcript(board, sid)
+            metric = next(m['turn_metrics'] for m in tr['messages'] if m.get('phase') == 'final_answer')
+            self.assertEqual(metric['tokens'], 800020)
+            self.assertEqual(metric['input_tokens'], 400000)
+            self.assertEqual(metric['cache_read_tokens'], 400000)
+            self.assertEqual(metric['first_call_input_tokens'], 400000)
+            self.assertEqual(metric['first_call_cache_read_tokens'], 0)
+            self.assertNotIn('first_call_cache_write_tokens', metric)
+            records.extend([event('task_started'), message('user', '第二问'),
+                            tokens(900000, 500000, 30), message('assistant', '第二答'),
+                            event('turn_aborted')])
+            _write_jsonl(rollout, records)
+            second = _read_codex_transcript(board, sid)['current_turn_metrics']
+            self.assertEqual(second['first_call_input_tokens'], 0)
+            self.assertEqual(second['first_call_cache_read_tokens'], 100000)
+
+            # Exercise the watcher against the same multi-turn events, without background services.
+            watch_board = SimpleNamespace(
+                lock=threading.RLock(), sessions={}, rollout_paths={}, excluded_sessions=set(),
+                observed_since=float('inf'),
+                _codex_watch_state={'offsets': {}, 'active_turns': {}, 'stats_by_session': {}, 'active': False},
+            )
+            with patch('tatai.hosts.codex.watch._collect_rollout_candidates',
+                       return_value=[(0, 0, rollout, rollout.stat(), sid)]), \
+                 patch('tatai.hosts.codex.watch.cli_continuations.root_for_child', return_value='root'), \
+                 patch('tatai.hosts.codex.watch.sync_codex_app_unread'), \
+                 patch('tatai.hosts.codex.watch.persist_observed'):
+                _write_jsonl(rollout, records[:5])
+                poll_rollouts_once(watch_board)
+                stats = watch_board._codex_watch_state['stats_by_session'][sid]
+                self.assertEqual(stats['current_turn_usage']['first_call_input_tokens'], 400000)
+                _write_jsonl(rollout, records[:7])
+                poll_rollouts_once(watch_board)
+                self.assertEqual(stats['last_turn_usage']['total_tokens'], 800020)
+                self.assertEqual(stats['last_turn_usage']['first_call_input_tokens'], 400000)
+                self.assertEqual(stats['last_turn_usage']['first_call_cache_read_tokens'], 0)
+                self.assertNotIn('turn_first_call_usage', stats)
+                _write_jsonl(rollout, records)
+                poll_rollouts_once(watch_board)
+            stats = watch_board._codex_watch_state['stats_by_session'][sid]
+            self.assertEqual(stats['last_turn_usage']['first_call_input_tokens'], 0)
+            self.assertEqual(stats['last_turn_usage']['first_call_cache_read_tokens'], 100000)
+            self.assertNotIn('turn_first_call_usage', stats)
+
     def test_leading_request_survives_user_and_delegation_formatting(self):
         request_id = 'schedule_run_xxx'
         prompt = f'<session-board-request>{request_id}</session-board-request>\n继续检查任务'
