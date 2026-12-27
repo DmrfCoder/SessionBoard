@@ -241,7 +241,7 @@ class _HarnessUnavailablePause(Exception):
 
     def __init__(self, *, role, host, reason, can_fallback_cli=True, requires_sidecar=False,
                  pause_kind='harness_unavailable', recovery_mode='preflight',
-                 pause_title=None, resume_hint=None):
+                 pause_title=None, resume_hint=None, force_rotate_reason=None):
         super().__init__(reason)
         self.role = role
         self.host = host
@@ -252,6 +252,7 @@ class _HarnessUnavailablePause(Exception):
         self.recovery_mode = recovery_mode
         self.pause_title = pause_title
         self.resume_hint = resume_hint
+        self.force_rotate_reason = force_rotate_reason
 
 
 class _ReadonlyCodexFailover(Exception):
@@ -3233,14 +3234,14 @@ def _aiden_company_preflight_unavailable(channel, error):
     )
 
 
-def _company_pause(team_cfg, role, reason, *, recovery_mode='preflight', pause_title=None, resume_hint=None):
+def _company_pause(team_cfg, role, reason, *, recovery_mode='preflight', pause_title=None, resume_hint=None, force_rotate_reason=None):
     message = f"@{role.get('mention') or role['id']} 的公司渠道已暂停。{reason}。"
     if teams.company_channel_on_unavailable(team_cfg) != 'pause':
         raise RuntimeError(message)
     return _HarnessUnavailablePause(
         role=role, host='codex', reason=message, can_fallback_cli=False,
         pause_kind='company_channel', recovery_mode=recovery_mode,
-        pause_title=pause_title, resume_hint=resume_hint,
+        pause_title=pause_title, resume_hint=resume_hint, force_rotate_reason=force_rotate_reason,
     )
 
 
@@ -6347,6 +6348,8 @@ def _record_personal_app_cli_fallback(board, root_sid, role, fallback, reason):
 
 def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwargs):
     """Run one role step, moving it to another host when its host's subscription quota is used up."""
+    if role.get('_orch_force_rotate_reason'):
+        kwargs.update(force_rotate_reason=role['_orch_force_rotate_reason'], force_fresh=True, resume_attach=None)
     _check_step_cancellation(kwargs.get('stop_event'), kwargs.get('cancel_event'))
     workflow_actor = bool(
         str(kwargs.get('root_req_id') or '').startswith('workflow_')
@@ -6475,17 +6478,22 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                             failed_session = board.sessions.get(failed_wsid)
                             if isinstance(failed_session, dict):
                                 failed_session['last_error'] = safe_error[:300]
+                            if failed_wsid:
+                                state = ((teams.get_team_session(root_sid) or {}).get('state') or {})
+                                tainted = list(dict.fromkeys(v for v in state.get('compliance_tainted_workers', [])
+                                           if isinstance(v, str) and v != failed_wsid))
+                                teams.update_team_state(root_sid, compliance_tainted_workers=[*tainted, failed_wsid][-32:])
                         progress = _classify_company_fallback_progress(
                             board, failed_wsid, baseline, exec_role, failed_cwd,
                         )
-                        hint = '请直接回复跳过或替换材料的方案，或 @deepseek 改用公司一方合规模型处理。'
-                        if progress['state'] == 'ambiguous_external_write':
-                            raise _company_pause(team_cfg, exec_role,
-                                '隐私合规拦截；前序存在在途或外部写操作，请先核验真实回执，禁止自动重跑',
-                                recovery_mode='manual', pause_title='隐私合规拦截 · 需确认处理意见',
-                                resume_hint='请先核对外部操作的真实结果，再确认如何继续。') from None
+                        details = compliance_sanitizer.extract_compliance_error_details(raw_error)
+                        evidence = compliance_sanitizer.collect_tainted_turn_evidence(
+                            board, failed_wsid, baseline, raw_error, current_instruction)
+                        action = compliance_sanitizer.summarize_tainted_action(evidence)
+                        hint = '请直接回复跳过或替换材料的方案，补充脱敏信息，或 @deepseek 改用公司一方合规模型处理。'
                         diagnosis = {}
-                        if (not compliance_sanitized_retried and not workflow_actor
+                        ambiguous = progress['state'] == 'ambiguous_external_write'
+                        if (not ambiguous and not compliance_sanitized_retried and not workflow_actor
                                 and not compliance_sanitizer.is_first_party_compliance_channel(channel)):
                             compliance_sanitized_retried = True
                             diagnosis = compliance_sanitizer.diagnose_and_sanitize_compliance_block(
@@ -6494,34 +6502,48 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                                 instruction_text=current_instruction, role_name=exec_role.get('name') or '',
                             )
                             _check_step_cancellation(stop_event, step_kwargs.get('cancel_event'))
-                        refs = diagnosis.get('excluded_refs') or ()
+                        refs = list(dict.fromkeys([*details['extracted_refs'], *(diagnosis.get('excluded_refs') or ())]))
                         clean = lambda text: app_server_bridge.redact_codex_error(
                             compliance_sanitizer.redact_compliance_refs(text, excluded_refs=refs))
                         verdict = diagnosis.get('verdict') if diagnosis.get('ok') else 'uncertain'
-                        if verdict in {'removable', 'required'}:
-                            note = clean(f"@{exec_role.get('mention') or exec_role['id']} 隐私合规诊断："
-                                         f"{diagnosis.get('trigger_summary') or '敏感引用已隔离'}。"
-                                         + ('已清理并换新线程重试一次。' if verdict == 'removable' else '任务刚需材料，已暂停询问处理意见。'))
-                            try:
-                                teams.append_ledger_entry(root_sid, 'system', note, role_id=exec_role.get('id'),
-                                    meta={'kind': 'compliance_sanitize_retry' if verdict == 'removable' else 'compliance_required_pause',
-                                          'reason': clean(diagnosis.get('trigger_summary') or '')})
-                                board.bump_event_seq()
-                            except Exception:
-                                _LOG.warning('Unable to record compliance diagnosis for role %s', exec_role.get('id'))
-                        if verdict == 'removable':
+                        labels = '、'.join(details['excluded_labels'])
+                        compact_error = compliance_sanitizer.summarize_compliance_error(raw_error, excluded_refs=refs)
+                        context = clean(f'409 隐私合规拦截；受限资产：{labels}；触发前动作：{action}；{compact_error}')
+                        retry = verdict in {'sanitized', 'removable'}
+                        if retry:
+                            reason = '已脱敏移除并换干净线程重试一次'
+                            if diagnosis.get('fallback_used'):
+                                reason += '（清污调用未完成，程序确定性脱敏兜底）'
+                        elif ambiguous:
+                            reason = '前序存在在途或外部写操作，请先核验真实回执，禁止自动重跑'
+                            hint = '请先核对外部操作的真实结果，再确认如何继续。'
+                        elif verdict == 'required':
+                            reason = '受限材料需要用户确认处理意见'
+                        elif compliance_sanitized_retried and not diagnosis:
+                            reason = '脱敏换新重跑后仍被拦截，已停止自动重试'
+                        else:
+                            reason = '当前通道无法自动脱敏换新，已暂停等待处理意见'
+                        note = clean(f"@{exec_role.get('mention') or exec_role['id']} {context}；{reason}")
+                        try:
+                            teams.append_ledger_entry(root_sid, 'system', note, role_id=exec_role.get('id'),
+                                meta={'kind': 'compliance_sanitize_retry' if retry else 'compliance_required_pause',
+                                      'reason': clean(f'{context}；{reason}'),
+                                      'fallback_used': bool(diagnosis.get('fallback_used'))})
+                            board.bump_event_seq()
+                        except Exception:
+                            _LOG.warning('Unable to record compliance recovery for role %s', exec_role.get('id'))
+                        if retry:
                             current_instruction = clean(f"{diagnosis['handoff_prefix']}\n\n{current_instruction}")
                             if progress['state'] == 'verified_resume' and progress.get('handoff_prefix'):
                                 current_instruction = clean(f"{progress['handoff_prefix']}\n\n{current_instruction}")
-                            step_kwargs.update(force_rotate_reason='compliance_policy_reset', resume_attach=None,
+                            step_kwargs.update(force_fresh=True, force_rotate_reason='compliance_policy_reset', resume_attach=None,
                                                compliance_excluded_refs=refs)
                             continue
-                        reason = clean(diagnosis.get('trigger_summary') or diagnosis.get('error')
-                                       or '隐私合规拦截，线程已隔离；无法安全清理或清理重跑后仍被拦截')
                         hint = clean(f"{diagnosis.get('user_question') or ''} {hint}").strip()
-                        raise _company_pause(team_cfg, exec_role, reason, recovery_mode='manual',
+                        raise _company_pause(team_cfg, exec_role, clean(f'{context}；{reason}'), recovery_mode='manual',
                             pause_title=('隐私合规拦截 · 已暂停' if diagnosis and verdict == 'uncertain'
-                                         else '隐私合规拦截 · 需确认处理意见'), resume_hint=hint) from None
+                                         else '隐私合规拦截 · 需确认处理意见'), resume_hint=hint,
+                            force_rotate_reason='compliance_policy_reset') from None
                     if app_server_bridge.is_payload_or_context_overflow_error(exc):
                         if (
                             not overflow_fresh_retried
@@ -7535,6 +7557,10 @@ def _execute_role_attempt(
         if run is not None:
             with run.lock:
                 canceled_worker_reset = existing_worker.get('worker_session_id') in run.canceled_worker_sids
+    if existing_worker and existing_worker.get('worker_session_id') in state.get('compliance_tainted_workers', []):
+        force_rotate_reason = 'compliance_policy_reset'
+        force_fresh = True
+    force_rotate_reason = force_rotate_reason or role.get('_orch_force_rotate_reason')
     norm_session_mode = teams.normalize_session_mode(session_mode or role.get('_orch_session_mode'))
     explicit_fresh = bool(norm_session_mode == 'fresh' or (force_fresh and norm_session_mode != 'continue'))
     effective_force_fresh = bool(canceled_worker_reset or explicit_fresh)
@@ -7572,7 +7598,6 @@ def _execute_role_attempt(
         if (
             not prev_last_error
             and role.get('host') == 'codex'
-            and (not wsession or wstatus != 'completed')
         ):
             prev_last_error = _read_codex_rollout_last_error(board, wsid)
         if compliance_sanitizer.is_privacy_compliance_error(prev_last_error):
@@ -8977,7 +9002,8 @@ def _record_harness_pause_checkpoint(
         **(_role_routing_metadata(pause.role) if pause.role.get('action_mode') == 'escalate' else {}),
         'allow_cli_fallback': bool(allow_cli_fallback) and not company_pause,
         'effort_override': effort_override,
-        **({'force_fresh': True} if force_fresh else {}),
+        **({'force_fresh': True} if force_fresh or getattr(pause, 'force_rotate_reason', None) else {}),
+        **({'force_rotate_reason': pause.force_rotate_reason} if getattr(pause, 'force_rotate_reason', None) else {}),
         **({'verify_mode': verify_mode} if verify_mode else {}),
         **({'slice': p_meta['slice']} if p_meta.get('slice') else {}),
         **({'scope': list(p_meta['scope'])} if p_meta.get('scope') else {}),
@@ -9309,6 +9335,8 @@ def _run_pipeline_flow(
     stop_event=None,
     worker_executor=None,
     resume_worker_attaches=None,
+    force_rotate_reason=None,
+    force_fresh=False,
 ):
     roles = teams.active_roles(team_cfg)
     plan = _resolve_stage_plan(roles, stage_plan)
@@ -9337,6 +9365,9 @@ def _run_pipeline_flow(
     while idx < len(plan):
         stage = plan[idx]
         role = stage['role']
+        if force_rotate_reason:
+            role = dict(role, _orch_force_rotate_reason=force_rotate_reason)
+            force_rotate_reason = None
         is_gate = bool(stage['review_gate']) and idx > 0
         guard_final_stage = idx == len(plan) - 1 and not allow_mermaid
         phase_label = stage['phase_label']
@@ -9381,6 +9412,7 @@ def _run_pipeline_flow(
                 defer_commit=guard_final_stage,
                 verify_mode=p_verify,
                 verify_source=p_verify_source,
+                force_fresh=bool(force_fresh and first_step),
                 resume_attach=step_attach,
                 inflight_attach_key=_worker_attach_key(role['id']),
             )
@@ -12415,6 +12447,8 @@ def _run_dynamic_flow(
     except (TypeError, ValueError):
         role_cycle_limit = CONVERGENCE_ROLE_CYCLE_LIMIT
     frame = dict(resume_frame) if isinstance(resume_frame, dict) else None
+    coordinator_rotate_reason = (frame or {}).get('force_rotate_reason') if not (frame or {}).get('blocked_role') else None
+    coordinator_force_fresh = (frame or {}).get('force_fresh') is True if not (frame or {}).get('blocked_role') else False
     resume_worker_attaches = dict((frame or {}).get('worker_attaches') or {})
     total_hops = int((frame or {}).get('hops') or 0)
     budget_hops = int((frame or {}).get('budget_hops', total_hops))
@@ -12851,6 +12885,10 @@ def _run_dynamic_flow(
         )
 
     def execute_coordinator(role, prompt, *, during_workers=False, **options):
+        nonlocal coordinator_rotate_reason, coordinator_force_fresh
+        if coordinator_rotate_reason or coordinator_force_fresh:
+            options.update(force_rotate_reason=coordinator_rotate_reason, force_fresh=coordinator_force_fresh, resume_attach=None)
+            coordinator_rotate_reason, coordinator_force_fresh = None, False
         guard = _MidTurnInjectionGuard()
         is_controller = role['id'] in {coord_id, entry_id} or bool(role.get('can_delegate'))
 
@@ -13179,6 +13217,9 @@ def _run_dynamic_flow(
             team_cfg, current_role, is_coordinator=True, effective_level=current_role.get('effective_level'),
         )
         if resumed_batch:
+            if frame.get('force_rotate_reason'):
+                frame['blocked_role'] = dict(frame['blocked_role'],
+                    _orch_force_rotate_reason=frame['force_rotate_reason'])
             # Resuming mid-delegation batch: run the previously blocked sub-worker and any
             # remaining sibling delegations, then hand all collected feedback back to current_role.
             delegations = [(
@@ -13945,7 +13986,7 @@ def _run_dynamic_flow(
                 turn_written_files=written_snapshot,
                 cwd=gate_cwd,
             )
-            return _route_dynamic_delegation(
+            routed = _route_dynamic_delegation(
                 item,
                 coord_id,
                 entry_id,
@@ -13961,6 +14002,10 @@ def _run_dynamic_flow(
                 batch_write_role_ids=batch_write_role_ids,
                 root_sid=root_sid,
             )
+
+            if item[0].get('_orch_force_rotate_reason'):
+                routed = dict(routed, _orch_force_rotate_reason=item[0]['_orch_force_rotate_reason'])
+            return routed
 
         last_executed_role = None
         auto_rework_count = 0
@@ -16263,6 +16308,8 @@ def start_team_turn(
                     # A prelogged legacy wave already used one budget unit at dispatch.
                     legacy_wave_charged = 'dynamic_budget_hops' not in cp and saved_hops > 0 and handoff_logged
                     resume_frame = {
+                        'force_rotate_reason': cp.get('force_rotate_reason'),
+                        'force_fresh': cp.get('force_fresh') is True,
                         'hops': saved_hops,
                         **({'restart_context': restart_context} if restart_context else {}),
                         'budget_hops': saved_budget_hops,
@@ -16308,7 +16355,7 @@ def start_team_turn(
                                     if item.get('handoff_logged') is True:
                                         prelogged_rem.append(len(rem_dels))
                             resume_frame.update({
-                                'blocked_role': dyn_role,
+                                'blocked_role': dict(dyn_role, _orch_force_rotate_reason=cp.get('force_rotate_reason')),
                                 'blocked_brief': resume_prompt,
                                 'allow_cli_fallback': cp.get('allow_cli_fallback') is True,
                                 'effort_override': teams.normalize_delegate_effort(cp.get('effort_override')),
@@ -16357,6 +16404,8 @@ def start_team_turn(
                         cfg,
                         resume_prompt,
                         start_idx=next_idx,
+                        force_rotate_reason=cp.get('force_rotate_reason'),
+                        force_fresh=cp.get('force_fresh') is True,
                         stage_plan=cp.get('pending_stage_plan') or None,
                         user_goal=saved_goal,
                         turn_start_seq=turn_start_seq,
