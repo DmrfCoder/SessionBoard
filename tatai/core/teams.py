@@ -38,6 +38,19 @@ from tatai.storage.wal_keeper import (
     mark_schema_initialized,
 )
 
+
+def effort_change_preserves_prefix_cache(host: str, model: str = '') -> bool:
+    """Declare channels whose effort changes preserve an existing prefix cache."""
+    host = (host or '').strip().lower()
+    model = (model or '').strip().lower()
+    if host in {'claude', 'antigravity'} or any(
+        family in model for family in ('gemini', 'claude', 'deepseek', 'qwen', 'kimi', 'glm')
+    ):
+        return False
+    model_name = model.rsplit('/', 1)[-1]
+    return host == 'codex' or model_name.startswith(('gpt-', 'o1', 'o3', 'o4', 'codex'))
+
+
 VALID_HOSTS = ('codex', 'claude', 'antigravity')
 VALID_HARNESS = ('auto', 'app', 'cli')
 VALID_PERMISSION_MODES = ('read_only', 'standard', 'write')

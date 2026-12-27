@@ -17,7 +17,8 @@ import antigravity_sessions
 import claude_sessions
 import session_hosts
 from tatai import paths
-from tatai.core.turn_metrics import attach_turn_metrics, normalize_usage, subtract_usage
+from tatai.core.turn_metrics import attach_turn_metrics, merge_usage_list, normalize_usage, subtract_usage
+from tatai.core import teams
 from tatai.hosts.antigravity.transcript import read_antigravity_transcript
 from tatai.hosts.claude.transcript import read_claude_transcript
 from tatai.hosts.codex.transcript import _read_codex_transcript
@@ -43,6 +44,59 @@ def _make_board(session_id, provider, **extra):
 
 
 class TurnMetricsUnitTests(unittest.TestCase):
+    def test_prefix_cache_channel_capabilities(self):
+        cases = [
+            ('codex', '', True), (' CODEX ', ' GPT-6.1-SOL ', True),
+            ('codex', 'aiden_gw/gpt-6.1-sol', True),
+            ('codex', 'aiden_gw/gemini-4-neon', False),
+            ('claude', 'gpt-6.1', False), ('antigravity', 'gpt-6.1', False),
+            ('unknown', '', False), ('unknown', 'unknown', False),
+            ('unknown', 'aiden_gw/o3', True), ('unknown', 'o4-mini', True),
+            ('unknown', 'o1', True), ('unknown', 'codex-model', True),
+        ]
+        cases.extend(('codex', family, False) for family in ('claude', 'deepseek', 'qwen', 'kimi', 'glm'))
+        for host, model, expected in cases:
+            with self.subTest(host=host, model=model):
+                self.assertIs(teams.effort_change_preserves_prefix_cache(host, model), expected)
+
+    def test_merge_usage_latches_first_input_call_and_keeps_totals(self):
+        output_only = normalize_usage(output_tokens=10)
+        cold = normalize_usage(input_tokens=400000, output_tokens=20)
+        hot = normalize_usage(cache_read_tokens=400000, output_tokens=30)
+        merged = merge_usage_list([None, output_only, cold, hot])
+        self.assertEqual(merged['total_tokens'], 800060)
+        self.assertEqual(merged['input_tokens'], 400000)
+        self.assertEqual(merged['cache_read_tokens'], 400000)
+        self.assertEqual(merged['steps'], 3)
+        self.assertEqual(merged['first_call_input_tokens'], 400000)
+        self.assertEqual(merged['first_call_cache_read_tokens'], 0)
+        self.assertNotIn('first_call_cache_write_tokens', merged)
+        written = merge_usage_list([normalize_usage(cache_write_tokens=50)])
+        self.assertEqual(written['first_call_cache_write_tokens'], 50)
+        cached = merge_usage_list([normalize_usage(cache_read_tokens=50)])
+        self.assertEqual(cached['first_call_input_tokens'], 0)
+        self.assertEqual(cached['first_call_cache_read_tokens'], 50)
+        fallback = merge_usage_list([output_only])
+        self.assertEqual(fallback['first_call_input_tokens'], 0)
+        self.assertEqual(fallback['first_call_cache_read_tokens'], 0)
+        self.assertIsNone(merge_usage_list([None, {}]))
+
+    def test_attach_optional_first_call_fields_and_legacy_shape(self):
+        usage = normalize_usage(input_tokens=100, output_tokens=20)
+        expected = dict(tokens=120, input_tokens=100, cache_read_tokens=0,
+                        cache_write_tokens=0, output_tokens=20)
+        cur, _ = attach_turn_metrics([{'role': 'assistant', 'text': 'done'}], fallback_last_usage=usage)
+        self.assertEqual(cur, expected)
+        first = dict(first_call_input_tokens=100, first_call_cache_read_tokens=0,
+                     first_call_cache_write_tokens=10)
+        cur, _ = attach_turn_metrics([{'role': 'assistant', 'text': 'done'}], fallback_last_usage={**usage, **first})
+        self.assertEqual(cur, {**expected, **first})
+        cur, _ = attach_turn_metrics([{'role': 'assistant', 'text': 'done'}], fallback_last_usage={
+            **usage, 'first_call_input_tokens': -1, 'first_call_cache_read_tokens': True,
+            'first_call_cache_write_tokens': '10',
+        })
+        self.assertEqual(cur, expected)
+
     def test_normalize_and_subtract_usage_codex_vs_anthropic_style(self):
         # Codex: input_tokens already includes cached_input_tokens
         delta = subtract_usage(

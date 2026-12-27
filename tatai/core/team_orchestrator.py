@@ -214,6 +214,9 @@ AUTO_REVIEW_SHARD_CAP = 2  # Never exceed MAX_PARALLEL_NONWRITE_BATCH
 INTRA_TURN_ROTATE_CONTEXT_RATIO = 0.78
 COORDINATOR_NEW_TURN_ROTATE_CONTEXT_RATIO = 0.78
 COORDINATOR_INTRA_TURN_ROTATE_CONTEXT_RATIO = 0.78
+COORDINATOR_SETTLED_BOUNDARY_WORKING_SET_TOKENS = 200_000
+COORDINATOR_NEW_TURN_MAX_WORKING_SET_TOKENS = 320_000
+COORDINATOR_INTRA_TURN_MAX_WORKING_SET_TOKENS = 500_000
 DEFAULT_FALLBACK_CONTEXT_WINDOW = 200_000
 WORKER_COLD_CACHE_TTL_SECS = 600.0  # 10m KV cache expiry threshold for non-coordinator workers
 WORKER_COLD_ROTATE_MIN_TOKENS = 180_000
@@ -5551,6 +5554,16 @@ def _sigs_match_stale(cand_sig, pre_sig):
     return False
 
 
+def _first_call_token_usage(usage):
+    """Copy optional first-request observations without inventing legacy fields."""
+    observed = {}
+    for key in ('first_call_input_tokens', 'first_call_cache_read_tokens', 'first_call_cache_write_tokens'):
+        value = usage.get(key)
+        if _is_nonneg_int(value) and (key != 'first_call_cache_write_tokens' or value > 0):
+            observed[key] = value
+    return observed
+
+
 def _extract_msg_token_usage(msg, field):
     if not isinstance(msg, dict) or msg.get('role') != 'assistant':
         return None
@@ -5566,6 +5579,7 @@ def _extract_msg_token_usage(msg, field):
             out[k] = int(src[k])
     if _is_nonneg_int(src.get('reasoning_tokens')) and int(src['reasoning_tokens']) > 0:
         out['reasoning_tokens'] = int(src['reasoning_tokens'])
+    out.update(_first_call_token_usage(src))
     return out
 
 
@@ -5582,6 +5596,11 @@ def _sum_token_usage_entries(entries):
     reason_sum = sum(int(e.get('reasoning_tokens') or 0) for e in valid)
     if reason_sum > 0:
         merged['reasoning_tokens'] = reason_sum
+    for entry in valid:
+        first_call = _first_call_token_usage(entry)
+        if first_call:
+            merged.update(first_call)
+            break
     return merged
 
 
@@ -5690,6 +5709,7 @@ def _extract_step_turn_metrics(
                 metrics['output_tokens'] = int(mem_usage['output_tokens']) if _is_nonneg_int(mem_usage.get('output_tokens')) else 0
                 if _is_nonneg_int(mem_usage.get('reasoning_tokens')) and int(mem_usage['reasoning_tokens']) > 0:
                     metrics['reasoning_tokens'] = int(mem_usage['reasoning_tokens'])
+                metrics.update(_first_call_token_usage(mem_usage))
                 return metrics
         if _is_nonneg_int(mem_tok):
             metrics['tokens'] = int(mem_tok)
@@ -6892,10 +6912,16 @@ def _coordinator_last_step_cold_miss(
     ws = wsession if isinstance(wsession, dict) else {}
     ctx_tokens = _safe_nonneg_int(ws.get('context_tokens'))
     usage = ws.get('last_turn_usage')
-    if not isinstance(usage, dict) or not any(
+    first_call_keys = ('first_call_input_tokens', 'first_call_cache_read_tokens', 'first_call_cache_write_tokens')
+    def has_first_call(data):
+        return isinstance(data, dict) and any(
+            isinstance(data.get(k), int) and not isinstance(data[k], bool) and data[k] >= 0
+            for k in first_call_keys
+        )
+    if not has_first_call(usage) and (not isinstance(usage, dict) or not any(
         _safe_nonneg_int(usage.get(k)) > 0
         for k in ('input_tokens', 'cache_read_tokens', 'cache_write_tokens', 'output_tokens', 'tokens', 'total_tokens')
-    ):
+    )):
         usage = None
         after = (
             turn_start_seq
@@ -6922,21 +6948,56 @@ def _coordinator_last_step_cold_miss(
                 break
     if not isinstance(usage, dict):
         return (0, False)
-    input_tokens = _safe_nonneg_int(usage.get('input_tokens'))
-    cache_write = _safe_nonneg_int(usage.get('cache_write_tokens'))
-    cache_read = _safe_nonneg_int(usage.get('cache_read_tokens'))
+    prefix = 'first_call_' if has_first_call(usage) else ''
+    input_tokens = _safe_nonneg_int(usage.get(prefix + 'input_tokens'))
+    cache_write = _safe_nonneg_int(usage.get(prefix + 'cache_write_tokens'))
+    cache_read = _safe_nonneg_int(usage.get(prefix + 'cache_read_tokens'))
     uncached = input_tokens + cache_write
     # When context_tokens is not populated (0), uncached input+cache_write is a safe lower bound
     # on cold-recomputed prompt context without inflating from summed multi-tool cache_read_tokens.
     fallback_ctx_tokens = uncached if ctx_tokens == 0 else 0
     total_prompt = uncached + cache_read
     eff_window = context_window if context_window > 0 else DEFAULT_FALLBACK_CONTEXT_WINDOW
-    cold_miss_min = int(eff_window * COORDINATOR_COLD_MISS_MIN_RATIO)
+    cold_miss_min = min(int(eff_window * COORDINATOR_COLD_MISS_MIN_RATIO),
+                        COORDINATOR_SETTLED_BOUNDARY_WORKING_SET_TOKENS)
     suffered_cold_miss = (
         uncached >= cold_miss_min
         and (cache_read / max(total_prompt, 1)) < COORDINATOR_COLD_MISS_MAX_CACHE_RATIO
     )
     return (fallback_ctx_tokens, suffered_cold_miss)
+
+
+def _has_settled_deploy_boundary_since(root_sid, cursor_seq, state) -> bool:
+    """Recognize a settled batch only from the internal task or its system receipt."""
+    if state.get('active_internal_worktree_task') == 'post_deploy_report':
+        return True
+    for entry in teams.list_ledger_entries(root_sid, after_seq=cursor_seq):
+        if entry.get('entry_kind') != 'system_trigger':
+            continue
+        text = entry.get('text') or ''
+        if ('settled' in text or '发布终态回执' in text
+                or (entry.get('meta') or {}).get('worktree_deploy_settled')):
+            return True
+    return False
+
+
+def _session_plans_auto_merge_or_deploy(board, root_sid, state, team_cfg) -> bool:
+    """Reuse the worktree authorization truth; do not infer intent from task prose."""
+    if state.get('turn_read_only') or state.get('active_internal_worktree_task'):
+        return False
+    if team_cfg.get('auto_merge_or_deploy_planned') is True:
+        return True
+    try:
+        from tatai.web.handlers import worktree as worktree_handlers
+        record = worktree_handlers.bound_worktree(board, root_sid)
+        if record and record.get('managed_by_tower'):
+            use_auto_merge, use_auto_deploy = worktree_handlers._worktree_prompt_permissions(
+                board, record, None, True, True,
+            )
+            return bool(use_auto_merge or use_auto_deploy)
+    except Exception:
+        _LOG.debug('Failed to resolve worktree review authorization for %s', root_sid, exc_info=True)
+    return False
 
 
 def _previous_worker_code_scope_files(root_sid, role_id, turn_start_seq) -> set[str]:
@@ -7095,8 +7156,11 @@ def _prepare_light_inquiry_step(role, instruction, codex_options, *, user_goal, 
 
 def _resolve_coordinator_whitelist_effort(role, codex_options, *, is_coordinator,
                                           is_post_deploy_report=False, all_green_closing=False,
-                                          effort_override=None):
+                                          effort_override=None, reusing_warm_session=False):
     """Lower only certified report/closing steps; never mutate the configured role."""
+    if reusing_warm_session and not teams.effort_change_preserves_prefix_cache(
+            role.get('host') or '', role.get('model') or ''):
+        return role, codex_options
     if (is_coordinator and not effort_override and not role.get('effective_effort_override')
             and role.get('effort') in {'xhigh', 'max', 'high'}
             and (is_post_deploy_report or all_green_closing)):
@@ -7220,13 +7284,6 @@ def _execute_role_attempt(
         role, instruction_text, codex_options, user_goal=user_goal, entry_id=entry_id,
         initial_user_step=initial_user_step, is_coordinator=is_coordinator,
         effort_override=effort_override, design_confirm_mode=design_confirm_mode,
-    )
-    role, codex_options = _resolve_coordinator_whitelist_effort(
-        role, codex_options, is_coordinator=is_coordinator,
-        is_post_deploy_report=bool(turn_read_only and state.get('active_internal_worktree_task') == 'post_deploy_report'),
-        all_green_closing=bool(all_green_closing and not initial_user_step and not design_confirm_mode
-                               and role.get('action_mode') != 'escalate'),
-        effort_override=effort_override,
     )
     company_only = teams.is_company_only_team(team_cfg)
     is_workflow_actor = coordinated_workflow and is_coordinator and not company_only
@@ -7469,12 +7526,23 @@ def _execute_role_attempt(
             0 if is_new_turn else turn_start_seq, context_window=ctx_window,
         )
         eff_ctx_tokens = max(ctx_tokens, fallback_ctx_tokens)
-        if is_new_turn:
-            if ctx_window > 0 and eff_ctx_tokens >= int(ctx_window * COORDINATOR_NEW_TURN_ROTATE_CONTEXT_RATIO):
+        new_turn_cap = min(int(ctx_window * COORDINATOR_NEW_TURN_ROTATE_CONTEXT_RATIO),
+                           COORDINATOR_NEW_TURN_MAX_WORKING_SET_TOKENS)
+        intra_turn_cap = min(int(ctx_window * COORDINATOR_INTRA_TURN_ROTATE_CONTEXT_RATIO),
+                             COORDINATOR_INTRA_TURN_MAX_WORKING_SET_TOKENS)
+        settled_cap = min(new_turn_cap, COORDINATOR_SETTLED_BOUNDARY_WORKING_SET_TOKENS)
+        if is_new_turn or state.get('active_internal_worktree_task') == 'post_deploy_report':
+            if (ctx_window > 0 and eff_ctx_tokens >= settled_cap
+                    and _has_settled_deploy_boundary_since(
+                        root_sid, _safe_nonneg_int(existing_worker.get('cursor_seq')), state)):
+                existing_worker = None
+                session_rotated = True
+                rotation_reason = 'coordinator_settled_boundary_working_set'
+            elif is_new_turn and ctx_window > 0 and eff_ctx_tokens >= new_turn_cap:
                 existing_worker = None
                 session_rotated = True
                 rotation_reason = 'coordinator_new_turn_high_context'
-            elif suffered_cold_miss:
+            elif is_new_turn and suffered_cold_miss:
                 existing_worker = None
                 session_rotated = True
                 rotation_reason = 'coordinator_new_turn_cache_miss'
@@ -7483,14 +7551,11 @@ def _execute_role_attempt(
                 session_rotated = True
                 rotation_reason = 'coordinator_compaction_limit'
         else:
-            if ctx_window > 0 and eff_ctx_tokens >= int(ctx_window * COORDINATOR_INTRA_TURN_ROTATE_CONTEXT_RATIO):
+            # The last cold request has already paid to rebuild KV; keep it hot within this batch.
+            if ctx_window > 0 and eff_ctx_tokens >= intra_turn_cap:
                 existing_worker = None
                 session_rotated = True
                 rotation_reason = 'coordinator_intra_turn_high_context'
-            elif suffered_cold_miss:
-                existing_worker = None
-                session_rotated = True
-                rotation_reason = 'coordinator_intra_turn_cache_miss'
             elif compaction_cnt >= COORDINATOR_MAX_COMPACTIONS:
                 existing_worker = None
                 session_rotated = True
@@ -7506,6 +7571,15 @@ def _execute_role_attempt(
             existing_worker = None
             session_rotated = True
             rotation_reason = 'worker_missing_from_board'
+    role, codex_options = _resolve_coordinator_whitelist_effort(
+        role, codex_options, is_coordinator=is_coordinator,
+        is_post_deploy_report=bool(turn_read_only and state.get('active_internal_worktree_task') == 'post_deploy_report'),
+        all_green_closing=bool(all_green_closing and not initial_user_step and not design_confirm_mode
+                               and role.get('action_mode') != 'escalate'),
+        effort_override=effort_override,
+        reusing_warm_session=bool(existing_worker is not None and not session_rotated and not force_fresh),
+    )
+    effective_model, effective_effort = codex_options or (role['model'], role['effort'])
     cursor_seq = (existing_worker or {}).get('cursor_seq', 0)
     planned_harness = 'cli' if company_only or codex_channel else (harness_override or role.get('harness') or 'auto')
     harness_notice = READONLY_CODEX_FAILOVER_NOTICE if role.get('failover_from_host') else ''
@@ -13808,7 +13882,9 @@ def _run_dynamic_flow(
             )
             control_active = (not callable(worker_executor) or team_cfg.get('orchestration_control_enabled'))
             if control_active and runtime_bridge.policy.classify_review_tier(
-                    list(turn_written_files), explicit_review=explicit_review_requested) == 'sync_blocking':
+                    list(turn_written_files), explicit_review=explicit_review_requested,
+                    auto_merge_or_deploy_planned=_session_plans_auto_merge_or_deploy(
+                        board, root_sid, initial_state, team_cfg)) == 'sync_blocking':
                 explicit_review_requested = True
             chain_kwargs = {
                 'wave_steps': _build_auto_chain_wave_payload(completed_wave),
@@ -13961,6 +14037,16 @@ def _run_dynamic_flow(
                         'session_mode': smode,
                     })
 
+            dag_batch_id = uuid.uuid4().hex
+            dep_groups = {}
+            for spec in nodes_spec:
+                dep_groups.setdefault(frozenset(spec['deps']), []).append(spec['node_id'])
+            dag_parallel_meta = {
+                nid: (f'dag:{dag_batch_id}:{idx}', len(group))
+                for idx, group in enumerate(dep_groups.values()) if len(group) >= 2
+                for nid in group
+            }
+
             # Topological checkpoint order also supports the sequential legacy recovery path.
             ordered_specs, pending_specs = [], list(nodes_spec)
             while pending_specs:
@@ -14042,6 +14128,7 @@ def _run_dynamic_flow(
                 if cwd and cwd != gate_cwd:
                     step_role['_orch_cwd'] = cwd
                 d_smode = d_rmeta.get('session_mode') or d_pmeta.get('session_mode')
+                parallel_batch_id, parallel_size = dag_parallel_meta.get(node.node_id, (None, None))
                 blocked_result = _block_dag_ops_retry(node, step_role, d_brief, d_pmeta, tid)
                 if blocked_result is not None:
                     return blocked_result
@@ -14058,6 +14145,7 @@ def _run_dynamic_flow(
                     teams.append_ledger_entry(root_sid, 'handoff', d_brief[:280], role_id=current_role['id'],
                         meta=_build_handoff_meta(current_role, step_role, step_role,
                             changed_files=res_changed_files, effort_override=d_effort, force_fresh=d_fresh, verify_mode=d_verify,
+                            parallel_batch_id=parallel_batch_id, parallel_size=parallel_size,
                             slice_label=d_pmeta.get('slice') or tid, scope_paths=d_pmeta.get('scope') or []))
                     board.bump_event_seq()
                     dag_running.add(node.node_id)
@@ -14092,6 +14180,8 @@ def _run_dynamic_flow(
                     force_fresh=bool(d_fresh or (cwd and cwd != gate_cwd)),
                     session_mode=d_smode,
                     parallel_group=True,
+                    parallel_batch_id=parallel_batch_id,
+                    parallel_size=parallel_size,
                     defer_commit=True,
                     state_lock=state_lock,
                     verify_mode=d_verify,

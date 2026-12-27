@@ -323,7 +323,7 @@ def _sync_codex_file_entry(board, cache_key, path):
             'path': path, 'offset': 0, 'items': [], 'file_source': None,
             'turn_source': None, 'originator': None, 'source': None, 'gen': 1,
             'total_usage': None, 'turn_baseline': None, 'turn_started_at': None,
-            'turn_usage': None, 'turn_duration_ms': None, 'turn_last_asst_idx': None,
+            'turn_usage': None, 'turn_first_call_usage': None, 'turn_duration_ms': None, 'turn_last_asst_idx': None,
             'model': None, 'context_tokens': None, 'context_limit': None,
             'compaction_count': 0, 'last_compaction_at': None, '_context_limit_from_info': False,
         }
@@ -338,7 +338,7 @@ def _sync_codex_file_entry(board, cache_key, path):
         entry.update(
             offset=0, items=[], file_source=None, turn_source=None,
             originator=None, source=None, total_usage=None,
-            turn_baseline=None, turn_started_at=None, turn_usage=None,
+            turn_baseline=None, turn_started_at=None, turn_usage=None, turn_first_call_usage=None,
             turn_duration_ms=None, turn_last_asst_idx=None,
             model=None, context_tokens=None, context_limit=None,
             compaction_count=0, last_compaction_at=None, _context_limit_from_info=False,
@@ -382,6 +382,7 @@ def _sync_codex_file_entry(board, cache_key, path):
                     entry['turn_baseline'] = dict(entry['total_usage']) if isinstance(entry.get('total_usage'), dict) else {}
                     entry['turn_started_at'] = when
                     entry['turn_usage'] = None
+                    entry['turn_first_call_usage'] = None
                     entry['turn_duration_ms'] = None
                     entry['turn_last_asst_idx'] = None
                 elif ev_type == 'token_count':
@@ -391,6 +392,16 @@ def _sync_codex_file_entry(board, cache_key, path):
                         if entry.get('turn_baseline') is not None:
                             delta_u = subtract_usage(total_u, entry['turn_baseline'], codex_style=True)
                             if delta_u is not None:
+                                if entry.get('turn_first_call_usage') is None and sum(
+                                    delta_u.get(key, 0) for key in ('input_tokens', 'cache_read_tokens', 'cache_write_tokens')
+                                ) > 0:
+                                    entry['turn_first_call_usage'] = {
+                                        'first_call_input_tokens': delta_u['input_tokens'],
+                                        'first_call_cache_read_tokens': delta_u['cache_read_tokens'],
+                                    }
+                                    if delta_u['cache_write_tokens'] > 0:
+                                        entry['turn_first_call_usage']['first_call_cache_write_tokens'] = delta_u['cache_write_tokens']
+                                delta_u.update(entry.get('turn_first_call_usage') or {})
                                 entry['turn_usage'] = delta_u
                                 asst_idx = entry.get('turn_last_asst_idx')
                                 if isinstance(asst_idx, int) and 0 <= asst_idx < len(entry['items']):
@@ -426,6 +437,7 @@ def _sync_codex_file_entry(board, cache_key, path):
                                 and (last_item.get('text') or last_item.get('raw_images'))
                             ):
                                 last_item['phase'] = 'final_answer'
+                    entry['turn_first_call_usage'] = None
                 continue
             if kind != 'response_item':
                 continue

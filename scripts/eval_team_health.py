@@ -321,7 +321,7 @@ def extract_reply_metrics(meta: dict[str, Any]) -> dict[str, float]:
     else:
         uncached_tokens = input_tokens + cache_write_tokens + output_tokens
 
-    return {
+    metrics = {
         'duration_ms': duration_ms,
         'human_wait_ms': human_wait_ms,
         'raw_duration_ms': raw_duration_ms,
@@ -332,6 +332,10 @@ def extract_reply_metrics(meta: dict[str, Any]) -> dict[str, float]:
         'total_tokens': total_tokens,
         'uncached_tokens': uncached_tokens,
     }
+    for key in ('first_call_input_tokens', 'first_call_cache_read_tokens'):
+        if tm.get(key) is not None:
+            metrics[key] = _nonneg_num(tm[key])
+    return metrics
 
 
 def has_defect_signal(user_text: str) -> bool:
@@ -599,11 +603,11 @@ def _compute_turn_speed_stats(turn: dict[str, Any], info: dict[str, Any]) -> dic
     auto_chained_steps = 0
 
     parallel_wave_ratios: list[float] = []
-    current_wave: list[tuple[dict[str, Any], float, str | None]] = []
+    current_wave: list[tuple[dict[str, Any], float, str | None, float, float]] = []
 
     def _flush_wave() -> None:
         if len(current_wave) >= 2:
-            durs_sec = [max(1.0, d_ms / 1000.0) for _, d_ms, _ in current_wave]
+            durs_sec = [max(1.0, item[1] / 1000.0) for item in current_wave]
             parallel_wave_ratios.append(max(durs_sec) / min(durs_sec))
         current_wave.clear()
 
@@ -649,22 +653,34 @@ def _compute_turn_speed_stats(turn: dict[str, Any], info: dict[str, Any]) -> dic
 
         if action_mode == 'code' and dur > 0.0:
             bid = str(meta.get('parallel_batch_id') or '').strip() or None
+            end_ts = float(entry['created_at'])
+            start_ts = end_ts - dur / 1000.0
+            tm = meta.get('turn_metrics')
+            reported_start = _nonneg_num(tm.get('started_at')) if isinstance(tm, dict) else 0.0
+            if 0.0 < reported_start <= end_ts:
+                start_ts = reported_start
+            item = (entry, dur, bid, start_ts, end_ts)
             if not current_wave:
-                current_wave.append((entry, dur, bid))
+                current_wave.append(item)
             else:
-                prev_entry = current_wave[-1][0]
-                wave_bid = current_wave[0][2]
-                same_batch = bool(wave_bid and bid and wave_bid == bid)
+                prev_bid = current_wave[-1][2]
+                wave_bids = {step[2] for step in current_wave if step[2]}
+                conflicting_batch = bool(bid and wave_bids and bid not in wave_bids)
+                same_batch = bool(bid and bid in wave_bids)
                 close_finish = (
-                    wave_bid is None
+                    prev_bid is None
                     and bid is None
-                    and abs(entry['created_at'] - prev_entry['created_at']) <= 2.0
+                    and abs(end_ts - current_wave[-1][4]) <= 2.0
                 )
-                if same_batch or close_finish:
-                    current_wave.append((entry, dur, bid))
+                execution_overlap = (
+                    start_ts < max(step[4] for step in current_wave) - 1.0
+                    and end_ts > min(step[3] for step in current_wave) + 1.0
+                )
+                if not conflicting_batch and (same_batch or close_finish or execution_overlap):
+                    current_wave.append(item)
                 else:
                     _flush_wave()
-                    current_wave.append((entry, dur, bid))
+                    current_wave.append(item)
         else:
             _flush_wave()
 
@@ -949,6 +965,7 @@ def evaluate_window(
 
     direct_2_2_turns = 0
     total_role_replies = 0
+    first_call_cold_miss_steps = 0
 
     wall_min_per_file_vals: list[float] = []
     uncached_per_file_vals: list[float] = []
@@ -1165,6 +1182,11 @@ def evaluate_window(
                 if _has_model_metadata(meta):
                     non_coord_with_model_count += 1
             metrics = extract_reply_metrics(meta)
+            if 'first_call_input_tokens' in metrics and 'first_call_cache_read_tokens' in metrics:
+                first_input = metrics['first_call_input_tokens']
+                first_read = metrics['first_call_cache_read_tokens']
+                if first_input >= 100_000 and first_read / (first_input + first_read) < 0.25:
+                    first_call_cold_miss_steps += 1
             dur = info['reply_net_durations'].get(id(entry), metrics['duration_ms'])
             unc = metrics['uncached_tokens']
 
@@ -1367,6 +1389,7 @@ def evaluate_window(
         'first_review_avg_uncached_tokens': statistics.mean(first_review_uncached) if first_review_uncached else None,
         'warm_rereview_avg_uncached_tokens': statistics.mean(warm_rereview_uncached) if warm_rereview_uncached else None,
         'antigravity_cache_hit_rate': _safe_div(ag_cr, ag_in + ag_cr + ag_cw),
+        'first_call_cold_miss_steps': first_call_cold_miss_steps,
         'escalated_median_wall_min': statistics.median(escalated_wall_mins) if escalated_wall_mins else None,
         'escalated_p90_wall_min': _percentile(escalated_wall_mins, 90.0),
         'escalated_mean_uncached_tokens': statistics.mean(escalated_uncached) if escalated_uncached else None,
@@ -1920,6 +1943,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"独立切片编码轮换 (`disjoint_code_slice_fresh`) {l2.get('disjoint_code_rotations_count', 0)} 次 | "
         f"第 2+ 轮 Review 仍 REVISE (`review_round>=2`) {l2['review_round_ge2_revise_count']} 次"
     )
+    if l2.get('first_call_cold_miss_steps', 0) > 0:
+        lines.append(f"\n> ℹ️ 首请求冷失效观测: {l2['first_call_cold_miss_steps']} 步（参考观测）")
     lines.append(
         f"\n> ℹ️ 审查治理与回执元数据: 自动分片审查 (`auto_sharded_review`) {l2['auto_review_sharded_count']} 次 | "
         f"缺独立审查拦截 (`missing_independent_review_guard`) {l2['missing_review_guard_count']} 次 | "
