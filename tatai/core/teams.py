@@ -3022,14 +3022,10 @@ def allows_operator_personal_app(team_cfg):
     return policy['mode'] == 'company_only' and bool(policy.get('allow_operator_personal_app'))
 
 
-def is_company_operator_app_exempt(team_cfg, role, *, harness_override=None, action_mode=None):
-    if not allows_operator_personal_app(team_cfg) or not is_operator_role(role):
-        return False
-    if role.get('host') != 'codex' or role.get('permission_mode') == 'read_only' or role.get('coordinator_delegate_only'):
-        return False
-    if str(action_mode or role.get('action_mode') or '').strip().lower() in {'research', 'review'}:
-        return False
-    if str(harness_override or role.get('harness') or 'auto').strip().lower() != 'app':
+def is_operator_personal_app_channel(team_cfg, role):
+    """Identify the personal desktop primary independently of this step's authorization."""
+    if (not is_operator_role(role) or role.get('host') != 'codex'
+            or str(role.get('harness') or 'auto').strip().lower() != 'app'):
         return False
     model = str(role.get('model') or '').strip()
     if any(part.startswith('team-gpt-') for part in model.lower().split('/')):
@@ -3039,6 +3035,17 @@ def is_company_operator_app_exempt(team_cfg, role, *, harness_override=None, act
     policy = team_channel_policy(team_cfg)
     prefix, separator, _ = model.partition('/')
     return not (separator and prefix in (*policy['allowed_providers'], 'aiden_gw', 'openai'))
+
+
+def is_company_operator_app_exempt(team_cfg, role, *, harness_override=None, action_mode=None):
+    if not allows_operator_personal_app(team_cfg) or not is_operator_personal_app_channel(team_cfg, role):
+        return False
+    if (role.get('permission_mode') == 'read_only' or role.get('coordinator_delegate_only')
+            or role.get('review_gate') or role.get('workflow_read_only')):
+        return False
+    if str(action_mode or role.get('action_mode') or '').strip().lower() in {'review', 'plan'}:
+        return False
+    return str(harness_override or role.get('harness') or 'auto').strip().lower() == 'app'
 
 
 def is_allowed_company_target(team_cfg, *, host, model='', model_provider='', codex_profile='', profile_provider=''):
@@ -7855,6 +7862,11 @@ def build_worker_prompt_with_delta(
     downward_roles = [r for r in other_roles if not is_first_line or r['id'] != coord_id]
     role_level = normalize_role_level(effective_level) or normalize_role_level(role_spec.get('level'))
     action = normalize_action_mode(action_mode)
+    operator_research_note = (
+        '本步为网页/桌面只读核查：只查不改，禁止提交变更、修改配置或改动本地文件。'
+        if action == 'research' and is_operator_role(role_spec)
+        and role_spec.get('permission_mode') != 'read_only' else ''
+    )
     roster_prompt_limit = 25 if is_coordinator else 90
     roster_lines = [
         f"- @{r['mention']}（{r['name']} · {HOST_HARNESS_HINTS.get(r['host'], {}).get('label', r['host'])}"
@@ -7963,7 +7975,7 @@ def build_worker_prompt_with_delta(
                         str(r.get('prompt') or '')[:60] for r in other_roles))
                         if is_coordinator and context['rules_injected'] else '',
                    goal_ledger.format_prompt_block(ledger) if is_coordinator else '',
-                   parallel_scope_note or '', review_diff_context or '',
+                   parallel_scope_note or '', review_diff_context or '', operator_research_note,
                    manual_stop_notice or '',
                    '本轮只读：主控及所有受委派角色禁止写入。' if turn_read_only else '',
                    '本步只读规划：方案确认前禁止写入，需确认时提交结构化确认。' if design_confirm_mode else '',
@@ -8488,6 +8500,8 @@ def build_worker_prompt_with_delta(
             "外部长任务使用 tower-schedule watch。执行角色注册后将 job_id、外部任务 ID 和当前状态回传主控。"
         )
 
+    if operator_research_note:
+        parts.append(operator_research_note)
     header = TEAM_CONTEXT_OPEN + '\n\n'.join(parts) + TEAM_CONTEXT_CLOSE
     instruction = instruction_text.strip()
     if has_ledger:

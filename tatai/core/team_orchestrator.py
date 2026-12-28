@@ -6382,7 +6382,17 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                     resume_hint='请确认是否继续推进，或点击「重试继续」/ 调整阶段预算后重启。',
                 )
 
+        turn_boundary_unknown = False
+        if teams.is_operator_personal_app_channel(team_cfg, role):
+            try:
+                turn_read_only = bool(((teams.get_team_session(root_sid) or {}).get('state') or {}).get('turn_read_only'))
+            except Exception:
+                turn_boundary_unknown = True
+            else:
+                if turn_read_only:
+                    role = dict(role, permission_mode='read_only')
         candidates = _company_role_candidates(team_cfg, role)
+        candidate_errors = []
 
         def _find_next_valid_company_candidate(start_idx):
             for idx in range(start_idx, len(candidates)):
@@ -6390,9 +6400,10 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                 ch, err = _company_channel_target(team_cfg, cand, ensure_running=True)
                 if not err and not cand.get('company_channel_unavailable'):
                     return idx, cand, ch
-                if _aiden_company_preflight_unavailable(ch, err):
-                    continue
-                return None
+                candidate_errors.append(err or cand.get('company_channel_unavailable') or '备用通道不可用')
+                if (not teams.is_operator_personal_app_channel(team_cfg, role)
+                        and not _aiden_company_preflight_unavailable(ch, err)):
+                    return None
             return None
 
         current_instruction = instruction_text
@@ -6402,23 +6413,28 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
             stop_event = kwargs.get('stop_event')
             _check_step_cancellation(stop_event, kwargs.get('cancel_event'))
             cand_role = candidates[cand_idx]
-            primary_app = cand_idx == 0 and teams.is_company_operator_app_exempt(team_cfg, cand_role)
-            app_exempt = primary_app and teams.is_company_operator_app_exempt(
+            primary_app = cand_idx == 0 and teams.is_operator_personal_app_channel(team_cfg, cand_role)
+            app_exempt = primary_app and not turn_boundary_unknown and teams.is_company_operator_app_exempt(
                 team_cfg, cand_role, harness_override=kwargs.get('harness_override'),
             )
             reset_at = None
             if app_exempt:
                 channel, error, reset_at = _company_personal_app_preflight(board, cand_role)
-            elif primary_app and kwargs.get('harness_override') == 'cli':
+            elif primary_app:
                 channel = {'model_provider': 'codex_app', 'codex_profile': '',
                            'wire_model': cand_role.get('model') or 'gpt-6.1-terra'}
-                error = '本步显式选择公司 CLI 备用通道'
+                if kwargs.get('harness_override') == 'cli':
+                    error = '本步显式选择公司 CLI 备用通道'
+                elif not teams.allows_operator_personal_app(team_cfg):
+                    error = '未开启电脑操作员个人桌面 App 豁免'
+                else:
+                    error = '当前步骤不允许个人桌面 App'
             else:
                 channel, error = _company_channel_target(team_cfg, cand_role, ensure_running=True)
             if error or cand_role.get('company_channel_unavailable'):
                 if (
                     (primary_app or _aiden_company_preflight_unavailable(channel, error))
-                    and not workflow_actor
+                    and (primary_app or not workflow_actor)
                     and not (stop_event is not None and stop_event.is_set())
                 ):
                     nxt = _find_next_valid_company_candidate(cand_idx + 1)
@@ -6441,6 +6457,10 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                         kwargs.update(resume_attach=None, force_rotate_reason=None)
                         cand_idx = nxt[0]
                         continue
+                if primary_app and not (stop_event is not None and stop_event.is_set()):
+                    detail = candidate_errors[0] if candidate_errors else '未配置可用公司 CLI 备用通道'
+                    detail = detail.replace('请指定允许的公司档案或服务商', '备用通道未配置有效公司渠道')
+                    error = f'{error}；公司 CLI 备用通道不可用：{detail}'
                 raise _company_pause(team_cfg, cand_role, error or cand_role['company_channel_unavailable'])
 
             _check_company_stage_budget(cand_role)
@@ -10976,10 +10996,13 @@ def _apply_level_and_mode_routing(
 
     if action == 'research':
         # Research keeps the role's configured host/model/effort (what the settings panel shows is what runs);
-        # per-turn read-only sandbox/hooks isolate the research turn without polluting subsequent write turns,
+        # Standard operator research uses an explicit no-write instruction so App and browser MCP stay usable;
+        # other roles and statically read-only operators retain the read-only sandbox/hooks.
         # so non-coordinator roles reuse their persistent slot (and KV cache) unless custom routing changes
         # host or model. Coordinator self-research is still isolated to `<id>#research` in `_run_team_role_step`.
-        role.update(permission_mode='read_only', archive_mode='read_only',
+        permission = ('standard' if teams.is_operator_role(role)
+                      and role.get('permission_mode') != 'read_only' else 'read_only')
+        role.update(permission_mode=permission, archive_mode='read_only',
                     session_policy='reuse_within_turn', phase_label='只读调研')
         route = _normalize_research_route((team_cfg or {}).get('research_route'), team_cfg=team_cfg)
         if route['mode'] == 'custom':

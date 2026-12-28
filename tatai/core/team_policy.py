@@ -605,12 +605,29 @@ def resolve_step_route(
         if teams.is_company_operator_app_exempt(locked_team, routed, action_mode=action_mode):
             routed.pop('company_channel_unavailable', None)
             return routed
-        error = _company_target_error(
-            locked_team, host=routed.get('host'), model=routed.get('model') or '',
-            model_provider=model_provider, codex_profile=codex_profile, profile_provider=profile_provider,
-            codex_cli_available=codex_cli_available, session_degraded=session_degraded,
-            exclude_models=exclude_models or (),
-        )
+        if teams.is_operator_personal_app_channel(locked_team, routed):
+            fallback_targets = teams.role_company_channel_targets(routed)[1:]
+            first_error = ''
+            for idx, target in enumerate(fallback_targets):
+                fallback_error = _company_target_error(
+                    locked_team, host='codex', model=target['model'],
+                    model_provider=target['model_provider'], codex_profile=target['codex_profile'],
+                    codex_cli_available=codex_cli_available, session_degraded=session_degraded,
+                    exclude_models=exclude_models or (),
+                )
+                if not fallback_error:
+                    routed.update(target, harness='cli', fallback_channels=fallback_targets[idx + 1:])
+                    routed.pop('company_channel_unavailable', None)
+                    return routed
+                first_error = first_error or fallback_error
+            error = first_error or '当前步骤不允许个人桌面 App，未配置可用公司 CLI 备用通道'
+        else:
+            error = _company_target_error(
+                locked_team, host=routed.get('host'), model=routed.get('model') or '',
+                model_provider=model_provider, codex_profile=codex_profile, profile_provider=profile_provider,
+                codex_cli_available=codex_cli_available, session_degraded=session_degraded,
+                exclude_models=exclude_models or (),
+            )
         if error:
             routed.update(model='', model_provider='', codex_profile='', company_channel_unavailable=error)
         else:
