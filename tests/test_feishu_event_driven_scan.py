@@ -510,7 +510,7 @@ class FeishuEventDrivenScanTests(unittest.TestCase):
             for col in el.get('columns', [])
             for btn in col.get('elements', []) if btn.get('tag') == 'button'
         ]
-        primary_btn = next(b for b in buttons if b['text']['content'] == '确认方案并开始编码')
+        primary_btn = next(b for b in buttons if b['text']['content'] == '确认继续执行')
         cb_val = next(beh['value'] for beh in primary_btn['behaviors'] if beh.get('type') == 'callback')
         self.assertEqual(cards.parse_action(cb_val), ('confirmation', card_data['request_id'], 'resume_checkpoint'))
 
