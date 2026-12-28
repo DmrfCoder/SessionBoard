@@ -1,3 +1,4 @@
+import {createIdbVideoStore} from './videos.js';
 import {createVideoCache} from './transport.js';
 import {observeBlobUpload} from '../relay/client.js';
 // The relay transport: the same interface as the direct transport (transport.js), carried end-to-end
@@ -294,6 +295,17 @@ export async function loadRelayVideo({request, videos, path, opts}) {
   if (opts?.signal?.aborted) throw abortError(opts.signal);
   const hit = videos.peek(path);
   if (hit) return hit;
+  if (videos.disposed) throw new Error('视频缓存已释放');
+  if (videos.loadPersisted) {
+    const cached = await videos.loadPersisted(path);
+    if (opts?.signal?.aborted) throw abortError(opts.signal);
+    if (videos.disposed) throw new Error('视频缓存已释放');
+    if (cached?.size > 0 && cached.size <= 64 * 1024 * 1024) {
+      const url = videos.seed(path, cached, {persist: false});
+      if (!url) throw new Error('视频缓存已释放');
+      return url;
+    }
+  }
   let response;
   try {
     response = await request(path, {headers: {accept: 'video/*'}, priority: 'normal',
@@ -320,8 +332,8 @@ export async function loadRelayVideo({request, videos, path, opts}) {
   return url;
 }
 
-export function createRelayTransport({connection, images = null, document = globalThis.document} = {}) {
-  const videos = createVideoCache();
+export function createRelayTransport({connection, images = null, videoStore = undefined, videos = null, document = globalThis.document} = {}) {
+  const videoCache = videos ?? createVideoCache({store: videoStore === undefined ? createIdbVideoStore() : videoStore});
   const etagCache = createEtagCache(connection);
   const unsubscribe = connection.subscribe?.(etagCache.sync);
   const request = (path, init) => relayFetch(connection, path, init, etagCache);
@@ -335,8 +347,8 @@ export function createRelayTransport({connection, images = null, document = glob
     name: 'relay',
     connection,
     images: cache,
-    videos,
-    loadVideo: (path, opts) => loadRelayVideo({request, videos, path, opts}),
+    videos: videoCache,
+    loadVideo: (path, opts) => loadRelayVideo({request, videos: videoCache, path, opts}),
     request,
     upload: (path, body, type, opts) => request(path, {method: 'POST', headers: {'Content-Type': type}, body,
       signal: opts?.signal, onUploadProgress: opts?.onProgress}),
@@ -347,7 +359,7 @@ export function createRelayTransport({connection, images = null, document = glob
       unsubscribe?.();
       etagCache.dispose();
       cache.dispose();
-      videos.dispose();
+      videoCache.dispose();
     },
   };
 }

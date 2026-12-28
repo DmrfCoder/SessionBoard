@@ -462,3 +462,166 @@ test('video gallery carries decoded poster and mobile readiness hides loading wi
   for(const callback of ['onloadedmetadata','onloadeddata','oncanplay'])assert.equal(video[callback],null);
   assert.equal(video.poster,undefined);
 });
+
+// Transactional multi-store IDB fake: request callbacks can enqueue more requests before commit.
+class FakeVideoIndexedDB {
+  constructor() { this.stores=new Map();this.scans=[];this.reads=[];this.writes=[];this.failWrites=0; }
+  open() {
+    const req={};setImmediate(()=>{
+      if(this.disabled){req.error=Error('disabled');req.onerror?.();return}
+      req.result={objectStoreNames:{contains:n=>this.stores.has(n)},createObjectStore:n=>this.stores.set(n,new Map()),close(){},
+        transaction:(names,mode)=>this.transaction(names,mode)};
+      req.onupgradeneeded?.();req.onsuccess?.();
+    });return req;
+  }
+  transaction(names,mode) {
+    const namesList=Array.isArray(names)?names:[names];
+    const data=new Map(namesList.map(n=>[n,new Map(this.stores.get(n))]));
+    const tx={pending:0,ended:false,objectStore:n=>{
+      assert.ok(data.has(n));const records=data.get(n);
+      const request=work=>{
+        const req={};tx.pending++;setImmediate(()=>{
+          if(tx.ended)return;
+          try{req.result=work();req.onsuccess?.()}catch(error){req.error=tx.error=error;tx.ended=true;req.onerror?.();tx.onerror?.();tx.onabort?.();return}
+          tx.pending--;finish();
+        });return req;
+      };
+      return {get:key=>request(()=>{this.reads.push(n);return structuredClone(records.get(key))}),
+        put:(value,key)=>request(()=>{
+          this.writes.push(n);
+          if(this.failWrites>0){this.failWrites--;throw Object.assign(Error('quota'),{name:'QuotaExceededError'})}
+          records.set(key,structuredClone(value));return key;
+        }),delete:key=>request(()=>records.delete(key)),
+        openCursor:()=>{
+          this.scans.push(n);let items;const req={};let i=0;
+          const step=()=>{tx.pending++;setImmediate(()=>{
+            if(tx.ended)return;
+            items??=[...records];const item=items[i++];req.result=item?{key:item[0],value:structuredClone(item[1]),continue:step}:null;
+            req.onsuccess?.();tx.pending--;finish();
+          })};step();return req;
+        }};
+    },abort(){tx.ended=true;tx.onabort?.()}};
+    const finish=()=>{setImmediate(()=>{
+      if(tx.ended||tx.pending)return;tx.ended=true;
+      if(mode==='readwrite')for(const [n,records]of data)this.stores.set(n,records);
+      tx.oncomplete?.();
+    })};finish();return tx;
+  }
+}
+const videoPath=n=>'/api/sessions/12345678-1234-1234-1234-123456789abc/uploads/'+String(n).padStart(24,'a')+'.mp4';
+const flushVideo=async()=>{for(let i=0;i<30;i++)await tick()};
+
+test('video persistent whitelist is exact; unavailable, disabled and corrupt IDB degrade quietly',async()=>{
+  const {createIdbVideoStore,isPersistableVideoPath}=await import('../web/src/net/index.js');
+  const p=videoPath(1);
+  for(const ext of ['mp4','mov','webm','m4v'])assert.equal(isPersistableVideoPath(p.replace(/mp4$/,ext)),true);
+  for(const bad of [p+'?x',p+'\n',p.replace('sessions','drafts'),p.replace('.mp4','.jpg'),p.replace('uploads/','uploads/x'),p.toUpperCase()])assert.equal(isPersistableVideoPath(bad),false);
+  assert.equal(createIdbVideoStore({indexedDB:null}),null);
+  const idb=new FakeVideoIndexedDB(),store=createIdbVideoStore({indexedDB:idb,maxItemBytes:8,maxBytes:10});
+  await store.put(p.replace('sessions','drafts'),new Blob(['v']));assert.equal(idb.stores.size,0);
+  await store.put(p,new Blob(['123456789']));assert.equal(idb.stores.size,0);
+  await store.put(p,new Blob(['ok']));
+  assert.ok(idb.stores.get('blobs').get(p) instanceof Uint8Array);
+  idb.stores.get('meta').set(p,{size:99});assert.equal(await store.get(p),null);
+  idb.stores.get('blobs').set(p,'corrupt');assert.equal(await store.get(p),null);
+  await store.delete(p);assert.equal(idb.stores.get('meta').has(p),false);
+  idb.disabled=true;const disabled=createIdbVideoStore({indexedDB:idb,dbName:'disabled'});
+  assert.equal(await disabled.get(p),null);await disabled.put(p,new Blob(['v']));await disabled.delete(p);
+});
+
+test('dual-store video LRU honors count/bytes, refreshes hot metadata without rewriting bytes or scanning blobs',async()=>{
+  const {createIdbVideoStore}=await import('../web/src/net/videos.js');let time=0;
+  const idb=new FakeVideoIndexedDB(),store=createIdbVideoStore({indexedDB:idb,maxEntries:2,maxBytes:6,now:()=>++time});
+  const a=videoPath(1),b=videoPath(2),c=videoPath(3),d=videoPath(4);
+  await store.put(a,new Blob(['aa']));await store.put(b,new Blob(['bb']));
+  idb.writes=[];assert.equal(await (await store.get(a)).text(),'aa');assert.deepEqual(idb.writes,['meta']);
+  idb.reads=[];await store.put(c,new Blob(['cc']));assert.equal(await store.get(b),null);
+  assert.deepEqual(idb.scans,['meta','meta','meta']);
+  assert.equal(idb.reads.filter(n=>n==='blobs').length,1); // Only the explicit get(b), never the eviction scan.
+  await store.put(d,new Blob(['12345']));assert.equal(idb.stores.get('meta').size,1);
+  assert.equal(idb.stores.get('meta').has(d),true);assert.equal(idb.stores.get('blobs').size,1);
+});
+
+test('quota failure frees oldest records, retries once, persistent failure never rejects',async()=>{
+  const {createIdbVideoStore}=await import('../web/src/net/videos.js');
+  const idb=new FakeVideoIndexedDB(),store=createIdbVideoStore({indexedDB:idb});
+  await store.put(videoPath(1),new Blob(['old']));idb.failWrites=1;
+  await store.put(videoPath(2),new Blob(['new']));assert.equal(await store.get(videoPath(1)),null);
+  assert.equal(await (await store.get(videoPath(2))).text(),'new');
+  idb.failWrites=10;await store.put(videoPath(3),new Blob(['fail']));assert.equal(idb.failWrites,8);
+  assert.equal(await store.get(videoPath(3)),null);
+});
+
+test('uploaded and remotely downloaded videos survive fresh transports with zero remote requests',async()=>{
+  const {createIdbVideoStore}=await import('../web/src/net/videos.js');
+  const {createRelayTransport}=await import('../web/src/net/relay.js');
+  const {createNet}=await import('../web/src/net/transport.js');
+  const idb=new FakeVideoIndexedDB();let calls=0;
+  const client={version:2,request:async()=>{calls++;return {status:200,headers:[['content-type','video/mp4']],body:[new Uint8Array([1,2,3])]}}};
+  const connection={client,status:{state:'connected',maxStreams:4},whenConnected:async()=>client};
+  const fresh=()=>createRelayTransport({connection,images:{dispose(){}},videoStore:createIdbVideoStore({indexedDB:idb})});
+  const a=fresh(),net=createNet(a),blob=new Blob(['local'],{type:'video/mp4'});
+  net.seedVideo(videoPath(1),blob);net.seedVideo(videoPath(1),blob);await flushVideo();
+  assert.equal(idb.writes.filter(n=>n==='blobs').length,1);
+  a.dispose();assert.equal(idb.stores.get('blobs').size,1);
+  const b=fresh();assert.match(await b.loadVideo(videoPath(1)),/^blob:/);assert.equal(calls,0);
+  await b.loadVideo(videoPath(2));assert.equal(calls,1);await flushVideo();b.dispose();
+  const c=fresh();assert.match(await c.loadVideo(videoPath(2)),/^blob:/);assert.equal(calls,1);
+  createNet(c).evictVideo(videoPath(2));assert.equal(c.videos.peek(videoPath(2)),null);await flushVideo();
+  assert.equal(idb.stores.get('blobs').has(videoPath(2)),false);c.dispose();
+});
+
+test('persisted read abort/dispose races never allocate URLs or request remotely; store failures fall back',async()=>{
+  const {createVideoCache}=await import('../web/src/net/transport.js');
+  const {loadRelayVideo}=await import('../web/src/net/relay.js');
+  for(const action of ['abort','dispose']){
+    let finish,urls=0;const cache=createVideoCache({store:{get:()=>new Promise(r=>finish=r)},urlApi:{createObjectURL:()=>{urls++;return 'blob:v'},revokeObjectURL(){}}});
+    const controller=new AbortController();const pending=loadRelayVideo({videos:cache,path:videoPath(1),opts:{signal:controller.signal},request:()=>assert.fail('no remote request')});
+    if(action==='abort')controller.abort();else cache.dispose();finish(new Blob(['v']));
+    await assert.rejects(pending,action==='abort'?{name:'AbortError'}:/视频缓存已释放/);assert.equal(urls,0);cache.dispose();
+  }
+  const cache=createVideoCache({store:{get(){throw Error('read')},put(){throw Error('quota')},delete(){throw Error('delete')}}});
+  let calls=0;assert.match(await loadRelayVideo({videos:cache,path:videoPath(1),request:async()=>{calls++;return {ok:true,blob:async()=>new Blob(['v'])}}}),/^blob:/);
+  assert.equal(calls,1);cache.evict(videoPath(1));cache.dispose();
+});
+
+test('share transport and direct are memory-only; sequential followup seeds media with image fallback',async()=>{
+  const {createRelayTransport}=await import('../web/src/net/relay.js');
+  const {createDirectTransport}=await import('../web/src/net/direct.js');
+  const old=global.indexedDB;let opens=0;global.indexedDB={open(){opens++;throw Error('must not persist')}};
+  try{
+    const connection={status:{state:'connected'}};
+    const share=createRelayTransport({connection,videoStore:null,images:{dispose(){}}});
+    const direct=createDirectTransport({fetch(){}});
+    for(const transport of [share,direct]){transport.videos.seed(videoPath(1),new Blob(['v']));assert.equal(await transport.videos.loadPersisted(videoPath(1)),null);transport.dispose()}
+    assert.equal(opens,0);
+  }finally{global.indexedDB=old}
+  assert.match(read('shell.js'),/videoStore: isShareRoute \? null : undefined/);
+  assert.match(read('legacy/followups.js'),/if\(typeof seedLocalUploadedMedia==='function'\)seedLocalUploadedMedia\(url,photo.file\);\s*else seedLocalUploadedImage\(url,photo.file\)/);
+});
+
+
+test('memory LRU and disposal retain disk bytes; explicit eviction deletes disk-only entries',async()=>{
+  const {createIdbVideoStore}=await import('../web/src/net/videos.js');
+  const {createVideoCache}=await import('../web/src/net/transport.js');
+  const idb=new FakeVideoIndexedDB(),store=createIdbVideoStore({indexedDB:idb}),cache=createVideoCache({store});
+  for(let n=1;n<=4;n++){cache.seed(videoPath(n),new Blob([String(n)]));await flushVideo()}
+  assert.equal(cache.peek(videoPath(1)),null);assert.equal(idb.stores.get('blobs').size,4);
+  assert.equal(cache.evict(videoPath(1)),false);await flushVideo();
+  assert.equal(await store.get(videoPath(1)),null);cache.dispose();
+  assert.equal(idb.stores.get('blobs').size,3);
+});
+
+test('persisted reads update metadata best-effort; injected video caches suppress default IDB creation',async()=>{
+  const {createIdbVideoStore}=await import('../web/src/net/videos.js');
+  const {createRelayTransport}=await import('../web/src/net/relay.js');
+  const idb=new FakeVideoIndexedDB(),store=createIdbVideoStore({indexedDB:idb});
+  await store.put(videoPath(1),new Blob(['v']));idb.failWrites=1;
+  assert.equal(await (await store.get(videoPath(1))).text(),'v');
+  const old=global.indexedDB;global.indexedDB={open(){assert.fail('injected videos must not open IDB')}};
+  const videos={peek:()=> 'blob:mock',dispose(){}};
+  try{
+    const relay=createRelayTransport({connection:{status:{}},videos,images:{dispose(){}}});
+    assert.equal(relay.videos,videos);assert.equal(await relay.loadVideo(videoPath(1)),'blob:mock');relay.dispose();
+  }finally{global.indexedDB=old}
+});

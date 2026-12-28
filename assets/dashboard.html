@@ -8055,6 +8055,12 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     };
   }
 
+  // web/src/net/videos.js
+  var VIDEO_PATH = /^\/api\/sessions\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/uploads\/[A-Za-z0-9_-]{24}\.(?:mp4|mov|webm|m4v)$/;
+  function isPersistableVideoPath(path) {
+    return typeof path === "string" && VIDEO_PATH.test(path);
+  }
+
   // web/src/net/transport.js
   var isThenable = (value) => value !== null && typeof value === "object" && typeof value.then === "function";
   function createNet(initial) {
@@ -8104,10 +8110,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       }
     };
   }
-  function createVideoCache({ urlApi = globalThis.URL, maxEntries = 3, maxBytes = 128 * 1024 * 1024 } = {}) {
+  function createVideoCache({ urlApi = globalThis.URL, maxEntries = 3, maxBytes = 128 * 1024 * 1024, store = null } = {}) {
     const entries = /* @__PURE__ */ new Map();
     let size = 0, disposed = false;
-    const evict = (path) => {
+    const remove = (path) => {
       const entry = entries.get(path);
       if (!entry) return false;
       entries.delete(path);
@@ -8123,7 +8129,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         entries.set(path, entry);
         return entry.url;
       },
-      seed(path, blob) {
+      seed(path, blob, { persist = true } = {}) {
         if (disposed || !blob || !blob.size || blob.size > maxBytes) return null;
         const existing = entries.get(path);
         if (existing?.blob === blob) {
@@ -8131,17 +8137,43 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           entries.set(path, existing);
           return existing.url;
         }
-        evict(path);
+        remove(path);
         const url = urlApi.createObjectURL(blob);
         entries.set(path, { url, size: blob.size, blob });
         size += blob.size;
-        while (entries.size > maxEntries || size > maxBytes) evict(entries.keys().next().value);
+        while (entries.size > maxEntries || size > maxBytes) remove(entries.keys().next().value);
+        if (persist && store && isPersistableVideoPath(path)) {
+          try {
+            Promise.resolve(store.put(path, blob)).catch(() => {
+            });
+          } catch {
+          }
+        }
         return url;
       },
-      evict,
+      get disposed() {
+        return disposed;
+      },
+      async loadPersisted(path) {
+        if (disposed || !store || !isPersistableVideoPath(path)) return null;
+        try {
+          return await store.get(path);
+        } catch {
+          return null;
+        }
+      },
+      evict(path) {
+        const removed = remove(path);
+        try {
+          if (store?.delete) Promise.resolve(store.delete(path)).catch(() => {
+          });
+        } catch {
+        }
+        return removed;
+      },
       dispose() {
         disposed = true;
-        for (const path of entries.keys()) evict(path);
+        for (const path of entries.keys()) remove(path);
       }
     };
   }
@@ -46885,9 +46917,10 @@ async function sendFollowup(item){
         const uploaded=await upload(photo);
         const result=await readJson(uploaded);
         if(!uploaded.ok)throw Error(uploadProblem(uploaded.status,result));
-        if(typeof seedLocalUploadedImage==='function'&&result.image_id){
+        if((typeof seedLocalUploadedMedia==='function'||typeof seedLocalUploadedImage==='function')&&result.image_id){
           const url=(typeof result.url==='string'&&result.url.startsWith('/api/'))?result.url:(typeof sessionUploadImagePath==='function'?sessionUploadImagePath(id,result.image_id):'');
-          seedLocalUploadedImage(url,photo.file)
+          if(typeof seedLocalUploadedMedia==='function')seedLocalUploadedMedia(url,photo.file);
+          else seedLocalUploadedImage(url,photo.file)
         }
         item.imageIds.push(result.image_id)
       }
