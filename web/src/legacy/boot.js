@@ -15,7 +15,10 @@ function hydrateInitialBoardCache(){
   const totalEl=$('total'),runEl=$('running');
   const ordinary=tasks.filter(task=>task.is_repo_integrator!==true);
   if(totalEl)totalEl.textContent=String(ordinary.length);
-  if(runEl)runEl.textContent=String(ordinary.filter(x=>x.status==='running').length);
+  if(runEl)runEl.textContent=String(ordinary.filter(x=>!x.board_archived&&(
+    typeof isRunningListTask==='function'?isRunningListTask(x)
+      :x.status==='running'||x.status==='launching'||x.is_draft_creating
+  )).length);
 }
 
 $('approve').addEventListener('click',()=>decide('accept'));

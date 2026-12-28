@@ -689,16 +689,21 @@ function handleComputerSwitched(detail){
     const totalEl=$('total'),runEl=$('running');
     const ordinary=tasks.filter(task=>task.is_repo_integrator!==true);
     if(totalEl)totalEl.textContent=String(ordinary.length);
-    if(runEl)runEl.textContent=String(ordinary.filter(x=>x.status==='running'||x.status==='launching'||x.is_draft_creating).length);
+    if(runEl)runEl.textContent=String(ordinary.filter(x=>!x.board_archived&&(
+      typeof isRunningListTask==='function'?isRunningListTask(x)
+        :x.status==='running'||x.status==='launching'||x.is_draft_creating
+    )).length);
     selected=null;
     if(typeof clearSelectedViewIntent==='function')clearSelectedViewIntent();
     listSignature='';
     renderList();
     if(list&&snap?.listScrollTop)list.scrollTop=snap.listScrollTop;
     const realTasks=tasks.filter(task=>!task.is_draft_creating);
+    const ordinaryTasks=realTasks.filter(task=>task.is_repo_integrator!==true);
     const restoredSelection=realTasks.find(task=>task.session_id===snap?.selected);
     const wanted=liveMirror?primaryBackgroundTask({tasks:realTasks,selected:snap.selected})?.session_id
-      :restoredSelection?.session_id||realTasks.find(task=>!task.board_archived)?.session_id||realTasks[0]?.session_id;
+      :restoredSelection?.session_id||ordinaryTasks.find(task=>!task.board_archived)?.session_id
+        ||ordinaryTasks[0]?.session_id||realTasks[0]?.session_id;
     if(targetSessionId){
       select(targetSessionId,true,{skipNetworkIfFresh:liveMirror,explicitView:true});
     }else if(wanted&&matchMedia('(min-width:761px)').matches){

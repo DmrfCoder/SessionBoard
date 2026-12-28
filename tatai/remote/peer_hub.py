@@ -293,12 +293,13 @@ def _session_hash(row):
 def _session_metrics(row):
     if row.get('board_archived'):
         return (0, 0, 0, 0, 0)
+    from tatai.core import teams
     from tatai.web.handlers import worktree
 
     team = row.get('team') or {}
     needs_ruling = (team.get('enabled') and team.get('status') != 'running'
                     and (team.get('final_gate_state') or {}).get('status') == 'fuse_warning')
-    needs_input = row.get('needs_input') or team.get('checkpoint')
+    needs_input = row.get('needs_input') or teams.checkpoint_requires_human(team.get('checkpoint'))
     pending = bool(needs_ruling or row.get('needs_approval') or int(row.get('pending_approvals') or 0) > 0
                    or row.get('awaiting') == 'question' or (row.get('status') == 'running' and needs_input))
     running = not pending and bool(row.get('status') in ('running', 'launching') or row.get('is_draft_creating')

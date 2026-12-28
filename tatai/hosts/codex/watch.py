@@ -18,7 +18,7 @@ import followup_outbox
 import project_groups
 
 from tatai import paths
-from tatai.core import schedule_store
+from tatai.core import schedule_store, teams
 from tatai.core.ids import SESSION_ID_RE
 from tatai.core.observed import persist_observed
 from tatai.core.prompts import clean_automatic_title
@@ -573,7 +573,7 @@ def sync_codex_app_unread(board, state=None):
             attention_team = task.get('team') or {}
             needs_human = (task.get('last_error') or task.get('needs_input') or task.get('needs_approval')
                            or int(task.get('pending_approvals') or 0) > 0 or task.get('awaiting')
-                           or attention_team.get('checkpoint')
+                           or teams.checkpoint_requires_human(attention_team.get('checkpoint'))
                            or (attention_team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
                            or task.get('_conflict_alert_unread') or task.get('_deploy_terminal_notice_unread'))
             if not needs_human and (
