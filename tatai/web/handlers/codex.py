@@ -346,7 +346,6 @@ class CodexHandlers:
                 validate_hook_runner_claims(self.server, 'codex', event)
             output = board_hook_dispatch.dispatch(event, board=self.server)
             if event['hook_event_name'] == 'PreToolUse' and event.get('provider') != 'trae':
-                import cli_continuations
                 sid = event['session_id']
                 root = event.get('root_session_id') or cli_continuations.root_for_child(sid, 'codex') or sid
                 denial = check_worktree_deploy_guard(
@@ -359,6 +358,54 @@ class CodexHandlers:
                     }}})
                     return
             policy = hook_bridge.request_policy(self.server, event)
+            if (event.get('provider') != 'trae' and event['hook_event_name'] in {'PreToolUse', 'Stop'}
+                    and (policy.get('block') or policy.get('stop_reason'))
+                    and not any(event.get(flag) for flag in (
+                        'subagent', 'agent_id', 'ephemeral', 'temporary', 'isolated_background',
+                        'cli_runner', 'is_child_continuation', 'async_rewake',
+                    )) and event.get('thread_source') != 'subagent'
+                    and not (isinstance(event.get('source'), dict) and 'subagent' in event['source'])):
+                sid = event['session_id']
+                child_root = cli_continuations.root_for_child(sid, 'codex')
+                if child_root is None:
+                    root = event.get('root_board_sid') or event.get('root_session_id') or sid
+                    with self.server.lock:
+                        task = dict(self.server.sessions.get(root) or {})
+                    if not any(task.get(flag) for flag in ('ephemeral', 'temporary', 'is_team_worker', 'cli_runner')):
+                        tpath = event.get('transcript_path') or task.get('transcript_path') or task.get('path')
+                        receipt = hook_protocol.extract_codex_verified_answer_from_transcript(
+                            tpath, turn_id=event.get('turn_id'),
+                        )
+                        tracker = hook_protocol.desktop_question_tracker(self.server)
+                        key = ('codex', root)
+                        aliases = []
+                        if receipt:
+                            content_fp = hook_protocol.question_reply_content_fingerprint(
+                                receipt['questions'], receipt['answers'],
+                                turn_id=receipt['turn_id'] or event.get('turn_id'),
+                            )
+                            aliases = [(receipt['turn_id'], receipt['question_id']),
+                                       ('content', content_fp) if content_fp else None]
+                        if receipt and tracker.reserve_report_any(key, aliases) is not None:
+                            try:
+                                result = hook_bridge.notify_question_answered(
+                                    self.server, root, dict(receipt, id=receipt['question_id']), receipt['answers'],
+                                    provider='codex', delivery_channel='desktop_native', source='desktop_native',
+                                    native_session_id=event.get('native_session_id') or sid,
+                                    cwd=event.get('cwd'), transcript_path=tpath,
+                                    is_child_continuation=False, cli_runner=False,
+                                )
+                                if not result.get('_question_answered_delivery_failed'):
+                                    tracker.mark_reported_all(key, aliases)
+                                    tracker.clear_pending(key)
+                                    policy = hook_bridge.request_policy(self.server, event)
+                                    if result.get('context'):
+                                        policy = dict(policy)
+                                        policy['context'] = '\n\n'.join(dict.fromkeys(
+                                            value for value in (result['context'], policy.get('context')) if value
+                                        ))
+                            finally:
+                                tracker.release_report_all(key, aliases)
             output = hook_bridge.merge_output(event, output, policy)
             if event['hook_event_name'] == 'PreToolUse' and event.get('provider') != 'trae':
                 observe_main_deploy_hook(self.server, root, event, output)

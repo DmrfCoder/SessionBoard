@@ -414,3 +414,184 @@ class NonHumanOriginTest(unittest.TestCase):
             self.assertNotEqual(result['source'], 'board')
             self.assertFalse(result['provenance_verified'])
             self.assertEqual(result['resolution'], 'tower_unwrap')
+
+
+class DesktopQuestionProtocolTests(unittest.TestCase):
+    def test_content_fingerprint_ignores_options_ids_and_recommended_markers(self):
+        fingerprint = protocol.question_reply_content_fingerprint
+        expected = fingerprint([QUESTION], {'q0': '方案 A'}, turn_id='turn')
+        self.assertEqual(len(expected), 24)
+        for answer in ('(Recommended)  方案   A', '（推荐）方案 A', '方案 A (Recommended)'):
+            self.assertEqual(expected, fingerprint(
+                [{'id': 'rollout', 'question': QUESTION['question']}],
+                {QUESTION['question']: answer}, turn_id='turn'))
+        self.assertNotEqual(expected, fingerprint([QUESTION], {'q0': '方案 A'}, turn_id='next'))
+        self.assertNotEqual(expected, fingerprint([QUESTION], {'q0': '方案 B'}, turn_id='turn'))
+        self.assertEqual(fingerprint([QUESTION], {'q0': ['方案 B', '方案 A']}),
+                         fingerprint([QUESTION], {'q0': ['方案 A', '方案 B', '方案 A']}))
+        self.assertEqual(expected, fingerprint([QUESTION], {'q0': {'custom': '方案 A'}}, turn_id='turn'))
+        for answers in ({}, {'q0': ''}, {'q0': '（推荐）'}, {'other': '方案 A'}, None):
+            self.assertIsNone(fingerprint([QUESTION], answers))
+
+    def test_tracker_atomic_alias_reservation_and_release(self):
+        tracker = protocol.DesktopQuestionTracker()
+        key = ('codex', SID)
+        shared = ('content', 'fingerprint')
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda i: tracker.reserve_report_any(
+                key, [None, ('turn', str(i)), shared, shared]), range(8)))
+        winners = [aliases for aliases in results if aliases is not None]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(len(winners[0]), 2)
+        # A failed overlapping reservation must not reserve its other alias.
+        self.assertEqual(tracker.reserve_report_any(key, ['unrelated']), ['unrelated'])
+        tracker.release_report_all(key, winners[0] + ['unrelated', None])
+        aliases = [('turn', '42'), shared]
+        self.assertEqual(tracker.reserve_report_any(key, aliases), aliases)
+        tracker.mark_reported_all(key, aliases + [None])
+        tracker.release_report_all(key, aliases)
+        self.assertIsNone(tracker.reserve_report_any(key, [('turn', 'exec-1'), shared]))
+        self.assertTrue(all(tracker.is_reported(key, alias) for alias in aliases))
+        self.assertEqual(tracker.reserve_report_any(('claude', SID), aliases), aliases)
+        self.assertIsNone(tracker.reserve_report_any(key, [('turn', '42')]))
+
+    def test_tracker_alias_marking_lru_and_no_partial_reservation(self):
+        tracker = protocol.DesktopQuestionTracker(capacity=2)
+        key = ('codex', SID)
+        tracker.mark_reported_all(key, ['one', 'two', None, 'one'])
+        tracker.mark_reported_all(key, ['three'])
+        self.assertFalse(tracker.is_reported(key, 'two'))
+        self.assertIsNone(tracker.reserve_report_any(key, ['new', 'one']))
+        self.assertEqual(tracker.reserve_report_any(key, ['new', None, 'new']), ['new'])
+
+    questions = [QUESTION, {'question': '补充说明？', 'options': []}]
+
+    def test_antigravity_multiline_timestamp_and_containers(self):
+        text = 'Created At: 12:00\nA1: 方案 A\nA2： 自定义第一行\n第二行\nCompleted At: 12:01'
+        for response in (text, {'text': text}, {'content': [{'text': text}]},
+                         {'output': {'result': text}}):
+            with self.subTest(response=response):
+                questions, answers = protocol.parse_antigravity_question_response(response, self.questions)
+                self.assertEqual(answers, {'q0': '方案 A', 'q1': '自定义第一行\n第二行'})
+                self.assertEqual(questions[1]['id'], 'q1')
+                self.assertNotIn('id', self.questions[1])
+        for response in ({'answers': {'q0': ['方案 A']}, 'questions': [QUESTION]},
+                         {'answers': ['方案 A']}, {'answers': [{'answer': '方案 A'}]}):
+            self.assertIsNotNone(protocol.parse_antigravity_question_response(response, [QUESTION]))
+
+    def test_antigravity_rejects_board_denials_errors_and_empty(self):
+        for text in ('用户在会话看板已回答', 'tool call denied', 'Encountered error', '', 'A1:  '):
+            self.assertIsNone(protocol.parse_antigravity_question_response(text, [QUESTION]))
+        for response in ({'error': 'failed', 'answers': {'q0': '方案 A'}},
+                         {'isError': True, 'text': 'A1: 方案 A'},
+                         {'answers': {'q0': '用户在会话看板已回答'}}, None):
+            self.assertIsNone(protocol.parse_antigravity_question_response(response, [QUESTION]))
+
+    def test_claude_structured_and_string_summary(self):
+        for response in ({'questions': [QUESTION], 'answers': {QUESTION['question']: '方案 B'}},
+                         {'content': {'answers': {'q0': ['方案 B']}}},
+                         'User has answered your questions: "采用哪种方案？"="方案 B". You can continue.'):
+            parsed = protocol.parse_claude_question_response(response, [QUESTION])
+            self.assertEqual(protocol.build_question_reply('g', *parsed, 'desktop_native')['answers'][0]['answer'],
+                             ['方案 B'])
+        questions, answers = protocol.parse_claude_question_response(
+            'User has answered your questions: "Q\\\"?"="A\\nB"')
+        self.assertEqual(questions[0]['question'], 'Q"?')
+        self.assertEqual(answers, {'q0': 'A\nB'})
+        for response in ('Q=A', 'User has answered your questions: "Q"=""', None, {'answers': {}}):
+            self.assertIsNone(protocol.parse_claude_question_response(response, [QUESTION]))
+
+    def reply_prompt(self, items=None):
+        return '<send_user_message_question_reply>\n' + json.dumps(items if items is not None else [
+            {'questionItemId': 'item-1', 'question': QUESTION['question'], 'answer': '方案 A'},
+        ], ensure_ascii=False) + '\n</send_user_message_question_reply>'
+
+    def test_codex_native_reply_stable_id_and_strict_envelope(self):
+        reply = protocol.parse_codex_question_reply_prompt(self.reply_prompt())
+        self.assertEqual((reply['question_id'], reply['delivery_channel'], reply['source']),
+                         ('item-1', 'desktop_native', 'desktop_native'))
+        fallback = self.reply_prompt([{'question': 'Q', 'answer': '自定义'}])
+        self.assertEqual(protocol.parse_codex_question_reply_prompt(fallback),
+                         protocol.parse_codex_question_reply_prompt(fallback))
+        for raw in (None, '', self.reply_prompt([]), self.reply_prompt([{'question': 'Q', 'answer': ''}]),
+                    self.reply_prompt([{'answer': 'A'}]), 'example\n' + fallback,
+                    '<send_user_message_question_reply>{}</send_user_message_question_reply>',
+                    '<send_user_message_question_reply>oops</send_user_message_question_reply>'):
+            self.assertIsNone(protocol.parse_codex_question_reply_prompt(raw))
+
+    def test_codex_native_reply_does_not_override_board_or_automation(self):
+        board = SimpleNamespace()
+        raw = self.reply_prompt()
+        for source in (None, 'desktop_native'):
+            event = dict(provider='codex', session_id=SID, source=source)
+            user, intent = protocol.resolve_user_input(board, event, host_root=SID, raw_prompt_text=raw)
+            self.assertEqual((user['kind'], user['source'], user['resolution'], user['text']),
+                             ('question_answer', 'desktop_native', 'host_native', ''))
+            self.assertIsNone(intent)
+        protocol.register_dispatch_intent(board, session_id=SID, request_id=REQUEST_ID, provider='codex',
+                                          raw_text='board receipt', delivered_prompt=raw,
+                                          input_kind='question_answer', source='board')
+        user, intent = protocol.resolve_user_input(
+            board, dict(provider='codex', session_id=SID, request_id=REQUEST_ID), host_root=SID, raw_prompt_text=raw)
+        self.assertEqual((user['source'], user['text']), ('board', 'board receipt'))
+        self.assertIsNotNone(intent)
+        for origin in ('bridge_api', 'workflow', 'team', 'scheduled'):
+            user, _ = protocol.resolve_user_input(board, {'input_origin': origin}, host_root=SID, raw_prompt_text=raw)
+            self.assertNotEqual(user['kind'], 'question_answer')
+            self.assertNotEqual(user['source'], 'desktop_native')
+
+    def test_tracker_pending_is_scoped_copied_and_bounded(self):
+        tracker = protocol.DesktopQuestionTracker(capacity=2, ttl=5)
+        key = ('codex', SID)
+        with patch.object(protocol, 'monotonic', return_value=100):
+            tracker.remember_pending(key, self.questions, tool_use_id='tool-1', turn_id='turn', step_index=2)
+            pending = tracker.get_pending(key)
+            self.assertEqual((pending['tool_use_id'], pending['turn_id'], pending['step_index']), ('tool-1', 'turn', 2))
+            pending['questions'].clear()
+            self.assertEqual(len(tracker.get_pending(key)['questions']), 2)
+            tracker.remember_pending(('claude', SID), [QUESTION])
+            tracker.remember_pending(('antigravity', SID), [QUESTION])
+            self.assertIsNone(tracker.get_pending(key))
+            tracker.clear_pending(('claude', SID))
+            self.assertIsNone(tracker.get_pending(('claude', SID)))
+        with patch.object(protocol, 'monotonic', return_value=105):
+            self.assertIsNone(tracker.get_pending(('antigravity', SID)))
+
+    def test_tracker_context_is_once_ttl_and_same_turn_only(self):
+        tracker = protocol.DesktopQuestionTracker(capacity=2)
+        key = ('antigravity', SID)
+        with patch.object(protocol, 'monotonic', return_value=100):
+            tracker.stash_context(key, '档案背景', turn_id='one', ttl=5)
+            self.assertEqual(tracker.consume_context(key, turn_id='one'), '档案背景')
+            self.assertIsNone(tracker.consume_context(key, turn_id='one'))
+            tracker.stash_context(key, '档案背景', turn_id='one', ttl=5)
+            self.assertIsNone(tracker.consume_context(key, turn_id='two'))
+            self.assertIsNone(tracker.consume_context(key, turn_id='one'))
+            tracker.stash_context(key, '档案背景', ttl=5)
+        with patch.object(protocol, 'monotonic', return_value=105):
+            self.assertIsNone(tracker.consume_context(key))
+        tracker.stash_context(key, 'new')
+        tracker.clear_context(key)
+        self.assertIsNone(tracker.consume_context(key))
+
+    def test_tracker_reported_lru_and_concurrent_reservation(self):
+        tracker = protocol.DesktopQuestionTracker(capacity=2)
+        key = ('codex', SID)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            winners = list(pool.map(lambda _: tracker.reserve_report(key, 'one'), range(8)))
+        self.assertEqual(sum(winners), 1)
+        tracker.release_report(key, 'one')
+        self.assertTrue(tracker.reserve_report(key, 'one'))
+        tracker.mark_reported(key, 'one')
+        tracker.release_report(key, 'one')
+        self.assertTrue(tracker.is_reported(key, 'one'))
+        self.assertFalse(tracker.reserve_report(key, 'one'))
+        tracker.mark_reported(key, 'two')
+        self.assertTrue(tracker.is_reported(key, 'one'))
+        tracker.mark_reported(key, 'three')
+        self.assertFalse(tracker.is_reported(key, 'two'))
+        self.assertFalse(tracker.is_reported(('claude', SID), 'one'))
+        board = SimpleNamespace()
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            instances = list(pool.map(lambda _: protocol.desktop_question_tracker(board), range(8)))
+        self.assertTrue(all(instance is instances[0] for instance in instances))

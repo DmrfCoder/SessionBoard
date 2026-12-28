@@ -145,6 +145,7 @@ _annotation_cache = OrderedDict()
 _ANNOTATION_CACHE_MAX = 2048
 _unarchived_bg_ids = OrderedDict()
 _desktop_question_cache = OrderedDict()
+_answered_desktop_question_cache = OrderedDict()
 _DESKTOP_QUESTION_CACHE_MAX = 1024
 _background_task_cache = OrderedDict()
 _BACKGROUND_TASK_CACHE_MAX = 2048
@@ -4456,6 +4457,65 @@ def pending_desktop_question(path):
 
     with _lock:
         _lru_set(_desktop_question_cache, cache_key, (stamp, copy.deepcopy(result) if result is not None else None), _DESKTOP_QUESTION_CACHE_MAX)
+    return result
+
+
+def latest_answered_desktop_question(path):
+    """Pair the latest successful native answer with its planner in the current user turn."""
+    from tatai.core import hook_protocol
+
+    chosen = preferred_transcript(path)
+    if chosen is None:
+        return None
+    try:
+        resolved = chosen.resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    cache_key = str(resolved)
+    stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+    with _lock:
+        hit, cached = _lru_get(_answered_desktop_question_cache, cache_key)
+        if hit and cached[0] == stamp:
+            return copy.deepcopy(cached[1])
+
+    result = None
+    for window in (64 * 1024, 512 * 1024, 4 * 1024 * 1024):
+        records, offset, _size = _read_tail_records(resolved, tail_bytes=window)
+        boundary = next((i for i in range(len(records) - 1, -1, -1)
+                         if records[i].get('type') == 'USER_INPUT'), None)
+        if boundary is None:
+            if offset == 0:
+                break
+            continue
+        for i in range(len(records) - 1, boundary, -1):
+            record = records[i]
+            content = record.get('content')
+            if (record.get('type') != 'GENERIC' or record.get('status') != 'DONE'
+                    or record.get('error') or not isinstance(content, str)
+                    or not re.search(r'(?m)^\s*A[1-9]\d*[:：]', content)
+                    or re.search(r'(?im)^\s*ERROR\b', content)):
+                continue
+            planner = next((r for r in reversed(records[boundary + 1:i])
+                            if r.get('type') == 'PLANNER_RESPONSE'), None)
+            if not planner or planner.get('status') == 'ERROR' or planner.get('error'):
+                continue
+            for call in planner.get('tool_calls') or []:
+                if not isinstance(call, dict) or call.get('name') != 'ask_question':
+                    continue
+                args = call.get('args')
+                questions = _parse_ask_question_list(args.get('questions')) if isinstance(args, dict) else []
+                parsed = hook_protocol.parse_antigravity_question_response(content, questions)
+                if parsed and type(record.get('step_index')) is int and type(planner.get('step_index')) is int:
+                    result = {'step_index': record['step_index'], 'planner_step_index': planner['step_index'],
+                              'questions': parsed[0], 'answers': parsed[1]}
+                    break
+            if result is not None:
+                break
+        break
+    with _lock:
+        _lru_set(_answered_desktop_question_cache, cache_key, (stamp, copy.deepcopy(result)),
+                 _DESKTOP_QUESTION_CACHE_MAX)
     return result
 
 
