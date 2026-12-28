@@ -5,12 +5,15 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import Mock, patch
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.error import HTTPError, URLError
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -231,9 +234,89 @@ class MCPTests(unittest.TestCase):
         def broken(*args):
             raise RuntimeError('secret-token')
         server.tools_provider = broken
-        self.assertEqual([], server.handle(request('tools/list'))['result']['tools'])
+        result = server.handle(request('tools/list'))
+        self.assertEqual({'jsonrpc': '2.0', 'id': 1, 'error': {
+            'code': -32001, 'message': 'transport_unavailable'}}, result)
+        self.assertNotIn('result', result)
+        self.assertNotIn('secret-token', json.dumps(result))
         result = server.handle(request('tools/call', {'name': 'tower_dispatch_tasks'}))
         self.assertNotIn('secret-token', json.dumps(result))
+        self.assertTrue(result['result']['isError'])
+
+    def test_tools_transient_retries_recover_with_bounded_backoff(self):
+        errors = (URLError('starting'), OSError('starting'), TimeoutError('starting'),
+                  *(HTTPError('http://127.0.0.1', code, 'starting', {}, None)
+                    for code in (502, 503, 504)))
+        for error in errors:
+            with self.subTest(error=type(error).__name__, code=getattr(error, 'code', None)):
+                sleep = Mock()
+                transport = entry.BoardTransport({}, sleep_fn=sleep)
+                with patch.object(transport, 'request', side_effect=[error, error, error, {'tools': []}]) as call:
+                    self.assertEqual({'tools': []}, transport.tools())
+                self.assertEqual(4, call.call_count)
+                self.assertEqual([0.25, 0.5, 1.0], [c.args[0] for c in sleep.call_args_list])
+                self.assertTrue(all(c.args == ('tools',) and c.kwargs == {'timeout': 2.5}
+                                    for c in call.call_args_list))
+
+    def test_tools_authentication_failures_never_retry(self):
+        errors = [PermissionError('secret-token')]
+        errors.extend(HTTPError('http://127.0.0.1', code, 'secret-token', {}, None)
+                      for code in (400, 401, 403, 404))
+        for error in errors:
+            with self.subTest(error=type(error).__name__, code=getattr(error, 'code', None)):
+                sleep = Mock()
+                transport = entry.BoardTransport({}, sleep_fn=sleep)
+                with patch.object(transport, 'request', side_effect=error) as call:
+                    with self.assertRaises(type(error)) as raised:
+                        transport.tools()
+                self.assertIs(error, raised.exception)
+                self.assertEqual(1, call.call_count)
+                sleep.assert_not_called()
+
+    def test_tools_unreachable_local_port_exhausts_and_fails_closed(self):
+        # A bound, non-listening socket reserves an ephemeral port without a startup race.
+        with closing(socket.socket()) as reserved:
+            reserved.bind(('127.0.0.1', 0))
+            sleep = Mock()
+            transport = entry.BoardTransport({
+                'TOWER_BOARD_URL': 'http://127.0.0.1:%s' % reserved.getsockname()[1],
+                'TOWER_BOARD_TOKEN': 'secret-token', 'TOWER_TEAM_STEP_TOKEN': 'secret-step'},
+                sleep_fn=sleep)
+            with patch.object(transport.opener, 'open', wraps=transport.opener.open) as call:
+                with self.assertRaises(URLError):
+                    transport.tools()
+                self.assertEqual(4, call.call_count)
+                self.assertTrue(all(c.kwargs == {'timeout': 2.5} for c in call.call_args_list))
+            self.assertEqual([0.25, 0.5, 1.0], [c.args[0] for c in sleep.call_args_list])
+            sleep.reset_mock()
+            server = OrchestrationMCPServer(transport.invoke, step_token=transport.step_token,
+                is_coordinator=True, tools_provider=transport.tools)
+            result = server.handle(request('tools/list', request_id=7))
+            self.assertEqual({'jsonrpc': '2.0', 'id': 7, 'error': {
+                'code': -32001, 'message': 'transport_unavailable'}}, result)
+            self.assertNotIn('secret', json.dumps(result))
+            self.assertEqual(3, sleep.call_count)
+
+    def test_tools_retry_options_and_invoke_timeout_without_retry(self):
+        sleep = Mock()
+        transport = entry.BoardTransport({'TOWER_BOARD_TOKEN': 'board',
+            'TOWER_TEAM_STEP_TOKEN': 'step'}, tools_max_attempts=2,
+            tools_retry_delays=(0.1,), tools_timeout=0.2, sleep_fn=sleep)
+        error = OSError('unavailable')
+        with patch.object(transport.opener, 'open', side_effect=error) as call:
+            with self.assertRaises(OSError) as raised:
+                transport.tools()
+            self.assertIs(error, raised.exception)
+            self.assertEqual(2, call.call_count)
+            self.assertTrue(all(c.kwargs == {'timeout': 0.2} for c in call.call_args_list))
+            sleep.assert_called_once_with(0.1)
+            call.reset_mock()
+            sleep.reset_mock()
+            with self.assertRaises(OSError):
+                transport.invoke('tower_read_context', {'kind': 'blackboard'})
+            self.assertEqual(1, call.call_count)
+            self.assertEqual({'timeout': 10}, call.call_args.kwargs)
+            sleep.assert_not_called()
 
     def test_wire_formats_and_errors(self):
         server = OrchestrationMCPServer(lambda *a: {'ok': True}, step_token='x', is_coordinator=True)

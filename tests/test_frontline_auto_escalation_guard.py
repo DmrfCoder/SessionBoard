@@ -16,43 +16,64 @@ class FrontlineAutoEscalationTests(TeamTurnSandbox, unittest.TestCase):
         super().setUp()
         self.enterContext(patch.dict(os.environ, TOWER_PROPOSAL_REVIEW_ENABLED='0'))
 
-    def test_explicit_design_entry_sticks_until_manual_frontline_reset(self):
-        requests = ('制定机制改造方案。', '设计一套架构设计。', '彻底重构当前机制。',
-                    '跨模块改造。', '并行开发。', 'Draft an architecture proposal.',
-                    'Please refactor this subsystem.', '按第一性原理设计治本方案。')
-        for prompt in requests:
+    def test_zero_keyword_entry_and_explicit_sticky_reset(self):
+        for prompt in ('制定机制改造方案。', '设计一套架构设计。', '彻底重构当前机制。',
+                       '跨模块改造。', '并行开发。', 'Draft an architecture proposal.',
+                       'Please refactor this subsystem.', '按第一性原理设计治本方案。',
+                       '筛选哪些是人触发的、哪些是 AI 发起的，调研方案给我review。',
+                       '当前这套架构是怎么流转的？', '```text\n制定机制改造方案\n```'):
             with self.subTest(prompt=prompt):
-                self.run_turn(prompt, ['3-1'], initial_role='3-1')
-                self.check_public_default('3-1', '3-1')
-                self.run_turn('请解释第一个参数。', ['3-1'], initial_role='3-1')
-                self.run_turn('@2-2 解释方案细节。', ['2-2'], initial_role='2-2')
+                self.run_turn(prompt, ['2-2'], initial_role='2-2')
                 self.check_public_default('2-2')
-                self.run_turn('参数是什么？', ['2-2'], initial_role='2-2')
-
-    def test_direct_entry_excludes_questions_small_fixes_and_existing_short_requests(self):
-        requests = (
-            '', '当前这套架构是怎么流转的？', '这个重构方案有哪些问题？',
-            '当前架构设计合理吗？', '架构设计', '昨晚的重构改了哪些文件？',
-            '这个机制为什么会这样？', '这个改法会不会导致昨晚的重构劣化',
-            '复盘下昨天重构丢了什么', '参数是什么？', '修复一行文案',
-            '调整样式并补单测', '请实现统一双端契约', '复杂需求',
-            '请实施这个复杂需求', '修复接口', '复盘并处理预审与续跑边界。',
-            '评估机制改造。', '检查机制是否需要改造。', '完成机制预审并验收。',
-            'Why redesign this architecture?', 'How does this refactor work?',
-            'What is the architecture plan?', '```text\n制定机制改造方案\n```',
-        )
-        for prompt in requests:
-            with self.subTest(prompt=prompt):
-                self.assertFalse(orchestrator.team_policy.should_direct_route_to_architect(prompt))
-                if prompt:
-                    self.run_turn(prompt, ['2-2'], initial_role='2-2')
-                    self.check_public_default('2-2')
-        for options in ({'turn_read_only': True}, {'user_meta': {'internal_worktree_task': 'resolve_conflict'}}):
-            self.run_turn('制定机制改造方案。', ['2-2'], initial_role='2-2', **options)
-        self.run_turn('@2-2 制定机制改造方案。', ['2-2'], initial_role='2-2')
+                self.assertEqual(orchestrator._resolve_dynamic_turn_entry(
+                    self.cfg, {}, user_prompt=prompt, allow_direct_architect_route=True), ('2-2', False))
+        self.run_turn('@3-1 制定机制改造方案。', ['3-1'], initial_role='3-1')
+        self.check_public_default('3-1', '3-1')
+        self.run_turn('有哪些取舍？', ['3-1'], initial_role='3-1')
+        self.run_turn('@2-2 解释方案细节。', ['2-2'], initial_role='2-2')
         self.check_public_default('2-2')
-        self.assertTrue(orchestrator.team_policy.should_direct_route_to_architect(
-            '```text\n旧参考\n```\n请制定机制改造方案。'))
+        self.run_turn('制定机制改造方案。', ['2-2'], initial_role='2-2')
+
+    def test_direct_writes_intercept_draft_and_handoff_actual_files(self):
+        cases = (
+            (['src/a.py', 'src/b.py', 'src/c.py', 'src/d.py'], 'frontline_scope_exceeds_small_fix'),
+            (['frontend/view.ts', 'internal/handler.py'], 'frontline_cross_subsystem_code'),
+            (['src/auth.py'], 'frontline_high_risk_code'),
+        )
+        for index, (changed, reason) in enumerate(cases):
+            with self.subTest(reason=reason):
+                def worker(role, prompt, instruction):
+                    if role['id'] == '2-2':
+                        for name in changed:
+                            path = self.workspace / name
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                            path.write_text(f'value = {index}\n')
+                        return '一线拟稿：改动已完成。', None
+                    self.assertIn('请先核查现有改动', instruction)
+                    for name in changed:
+                        self.assertIn(name, instruction)
+                    return '架构师已核查。', None
+                replies = self.run_turn('@2-2 修复当前问题。', ['2-2', '3-1'], executor=worker)
+                self.assertEqual([e['role_id'] for e in replies], ['3-1'])
+                self.assert_automatic_handoff(reason)
+                handoff = next(e for e in reversed(teams.list_ledger_entries(self.sid))
+                               if e['entry_kind'] == 'handoff')
+                self.assertTrue(set(changed).issubset(handoff['meta']['changed_files']))
+                self.run_turn('继续说明取舍。', ['3-1'], initial_role='3-1')
+
+    def test_small_direct_writes_and_assets_keep_frontline_fast_path(self):
+        for changed in (['src/a.py', 'src/b.py', 'src/c.py'],
+                        ['docs/guide.md', 'tests/test_app.py', 'frontend/view.test.ts']):
+            with self.subTest(changed=changed):
+                def worker(role, prompt, instruction):
+                    for name in changed:
+                        path = self.workspace / name
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text('updated\n')
+                    return '局部修复完成。', None
+                replies = self.run_turn('修复当前小问题。', ['2-2'], executor=worker)
+                self.assertEqual([e['role_id'] for e in replies], ['2-2'])
+                self.check_public_default('2-2')
 
     def test_structured_design_confirmation_escalates_only_frontline(self):
         bridge = orchestrator.runtime_bridge

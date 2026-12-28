@@ -1,3 +1,6 @@
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.error import HTTPError, URLError
+from unittest.mock import Mock
 import sys
 import tempfile
 import threading
@@ -71,6 +74,145 @@ class TeamRestartAutoResumeTests(unittest.TestCase):
         for p in reversed(self._patches):
             p.stop()
         self.tmp.cleanup()
+
+    def test_control_plane_event_blocks_restart_until_ready_idempotently(self):
+        sid = self._seed_created_session()
+        cp = self._seed_restart_pause(sid)
+        self.board._http_serving = threading.Event()
+        self.assertFalse(team_orchestrator._probe_local_control_plane_ready(self.board))
+        with patch.object(team_orchestrator, 'start_team_turn') as start:
+            team_orchestrator._poll_native_resume(self.board, {sid: cp}, set())
+            waiting = teams.get_team_session(sid)['state']['checkpoint']
+            self.assertTrue(waiting['control_plane_blocked'])
+            self.assertIn('等待本地编排控制面就绪', waiting['reason'])
+            seq = self.board.event_seq
+            team_orchestrator._poll_native_resume(self.board, {sid: waiting}, set())
+            self.assertEqual(seq, self.board.event_seq)
+            start.assert_not_called()
+            self.board._http_serving.set()
+            team_orchestrator._poll_native_resume(self.board, {sid: waiting}, set())
+            start.assert_called_once()
+        self.assertTrue(team_orchestrator._probe_local_control_plane_ready(self.board))
+        del self.board._http_serving
+        self.assertTrue(team_orchestrator._probe_local_control_plane_ready(self.board))
+        self.board._http_serving = Mock()
+        self.assertTrue(team_orchestrator._probe_local_control_plane_ready(self.board))
+
+    def test_control_plane_ready_budget_expires_before_general_resume_window(self):
+        sid = self._seed_created_session()
+        cp = self._seed_restart_pause(sid)
+        now = time.time()
+        cp.update(paused_at=now - team_orchestrator.RESTART_CONTROL_PLANE_READY_TIMEOUT,
+                  auto_resume_until=now + 1800)
+        teams.update_team_state(sid, checkpoint=cp)
+        self.board._http_serving = threading.Event()
+        with patch.object(team_orchestrator, 'start_team_turn') as start, \
+                patch.object(team_orchestrator.time, 'time', return_value=now):
+            team_orchestrator._poll_native_resume(self.board, {sid: cp}, set())
+        start.assert_not_called()
+        self._assert_settled(sid, 'failed', '本地编排控制面未能就绪')
+
+    def test_control_plane_wait_never_extends_auto_resume_deadline(self):
+        sid = self._seed_created_session()
+        cp = self._seed_restart_pause(sid)
+        now = time.time()
+        cp.update(paused_at=now, auto_resume_until=now, control_plane_blocked=True)
+        teams.update_team_state(sid, checkpoint=cp)
+        self.board._http_serving = threading.Event()
+        with patch.object(team_orchestrator, 'start_team_turn') as start, \
+                patch.object(team_orchestrator.time, 'time', return_value=now):
+            team_orchestrator._poll_native_resume(self.board, {sid: cp}, set())
+        start.assert_not_called()
+        self._assert_settled(sid, 'failed', '本地编排控制面未能就绪')
+
+    def _bare_http_board(self, handler):
+        board = Board.__new__(Board)
+        board._http_serving = threading.Event()
+        board.token = 'isolated-test-token'
+        HTTPServer.__init__(board, ('127.0.0.1', 0), handler)
+        self.addCleanup(HTTPServer.server_close, board)
+        return board
+
+    def test_real_http_control_plane_ready_before_during_and_after_serving(self):
+        seen = []
+        accepted = threading.Event()
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get('X-Board-Token')))
+                self.send_response(403)
+                self.end_headers()
+                accepted.set()
+            def log_message(self, *args):
+                pass
+        board = self._bare_http_board(Handler)
+        self.assertFalse(board.is_http_serving())
+        with patch.object(team_orchestrator, 'build_opener') as opener:
+            self.assertFalse(team_orchestrator._probe_local_control_plane_ready(board))
+        opener.assert_not_called()
+        worker = threading.Thread(target=board.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(board._http_serving.wait(1))
+            self.assertTrue(team_orchestrator._probe_local_control_plane_ready(board))
+            self.assertTrue(accepted.is_set())
+            self.assertEqual(seen, [('/internal/team/control/tools', 'isolated-test-token')])
+        finally:
+            board.shutdown()
+            worker.join(2)
+        self.assertFalse(board.is_http_serving())
+        self.assertFalse(team_orchestrator._probe_local_control_plane_ready(board))
+
+    def test_control_plane_probe_status_failures_and_redirect_guard(self):
+        board = self._bare_http_board(BaseHTTPRequestHandler)
+        board._http_serving.set()
+        opener = Mock()
+        for code in (401, 403, 404, 502, 503, 504, 302):
+            with self.subTest(code=code), patch.object(team_orchestrator, 'build_opener', return_value=opener) as build:
+                opener.open.side_effect = HTTPError('http://127.0.0.1', code, 'test', {}, None)
+                self.assertEqual(team_orchestrator._probe_local_control_plane_ready(board), code < 500 and code >= 400)
+                proxy, redirects = build.call_args.args
+                self.assertEqual(proxy.proxies, {})
+                self.assertIsNone(redirects.redirect_request(None, None, 302, '', {}, 'https://example.test'))
+                self.assertEqual(opener.open.call_args.kwargs['timeout'], 1.5)
+        opener.open.side_effect = None
+        response = Mock()
+        for code in (200, 204, 500):
+            response.status = code
+            opener.open.return_value = closing(response)
+            with patch.object(team_orchestrator, 'build_opener', return_value=opener):
+                self.assertEqual(team_orchestrator._probe_local_control_plane_ready(board), code < 300)
+        for error in (URLError('unreachable'), TimeoutError('timeout'), OSError('offline')):
+            opener.open.side_effect = error
+            with patch.object(team_orchestrator, 'build_opener', return_value=opener):
+                self.assertFalse(team_orchestrator._probe_local_control_plane_ready(board, timeout=0.05))
+
+    def test_board_serving_event_clears_on_exception(self):
+        board = self._bare_http_board(BaseHTTPRequestHandler)
+        def fail(*args, **kwargs):
+            self.assertTrue(board.is_http_serving())
+            raise RuntimeError('test stop')
+        with patch.object(HTTPServer, 'serve_forever', side_effect=fail), self.assertRaisesRegex(RuntimeError, 'test stop'):
+            board.serve_forever()
+        self.assertFalse(board.is_http_serving())
+
+    def test_control_plane_unready_refuses_real_cli_worker(self):
+        for host in ('codex', 'claude', 'antigravity'):
+            with self.subTest(host=host):
+                cfg = self._make_dynamic_cfg()
+                role = dict(cfg['roles'][0], host=host, harness='cli')
+                cfg = dict(cfg, roles=[role, *cfg['roles'][1:]])
+                sid = self._seed_created_session()
+                teams.update_team_session_config(sid, cfg)
+                self.board._http_serving = threading.Event()
+                with patch.object(bridge, 'current_control_env', return_value={'TOWER_TEAM_STEP_TOKEN': 'test'}), \
+                        patch.object(bridge, 'finish_current_step'), \
+                        patch.object(team_orchestrator, '_normalize_codex_model_effort', return_value=('gpt-6.1', 'high')), \
+                        patch.object(team_orchestrator, '_launch_or_resume_codex_worker') as launch, \
+                        patch.object(team_orchestrator, '_launch_or_resume_claude_worker') as resume, \
+                        self.assertRaisesRegex(RuntimeError, '本地编排控制面未就绪'):
+                    team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '继续执行')
+                launch.assert_not_called()
+                resume.assert_not_called()
 
     def test_light_readonly_inquiry_positive_and_negative_cases(self):
         from tatai.core import team_policy

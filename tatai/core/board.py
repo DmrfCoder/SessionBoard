@@ -772,7 +772,18 @@ class Board(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
 
+    def is_http_serving(self) -> bool:
+        return self._http_serving.is_set()
+
+    def serve_forever(self, poll_interval=0.5):
+        self._http_serving.set()
+        try:
+            super().serve_forever(poll_interval=poll_interval)
+        finally:
+            self._http_serving.clear()
+
     def __init__(self, address, handler):
+        self._http_serving = threading.Event()
         super().__init__(address, handler)
         self._client_disconnect_count = 0
         self._client_disconnect_lock = threading.Lock()

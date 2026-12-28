@@ -13,6 +13,7 @@ from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from http.server import HTTPServer
 import hashlib
 import inspect
 import json
@@ -27,6 +28,9 @@ import sys
 import threading
 import time
 import uuid
+from threading import Event as _ThreadEvent
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 import antigravity_app_sidecar
 import antigravity_followups as antigravity_queue
@@ -144,6 +148,7 @@ _PROBE_OPEN_SCAN_RE = re.compile(
 WORKER_STEP_TIMEOUT = 7200.0  # 2h hard ceiling for actively progressing coding/testing steps
 WORKER_IDLE_TIMEOUT = 1800.0  # 30m inactivity/stall timeout when zero activity heartbeats arrive
 NATIVE_AUTO_RESUME_WINDOW = 1800
+RESTART_CONTROL_PLANE_READY_TIMEOUT = 120.0
 NATIVE_AUTO_RESUME_INTERVAL = 3.0
 NATIVE_HARNESS_HOSTS = frozenset({'codex', 'antigravity'})
 RESTART_AUTO_RESUME_DELAY = 4.0
@@ -828,9 +833,14 @@ def _fail_interrupted_team_session(board, sid, reason, *, expected_checkpoint=No
             current = state.get('checkpoint') or {}
             if (state.get('status') != 'paused_checkpoint' or not isinstance(current, dict)
                     or current.get('kind') != 'service_restart'
-                    or current.get('checkpoint_id') != expected_checkpoint.get('checkpoint_id')
-                    or (expired and _is_auto_resumable(state, time.time()))):
+                    or current.get('checkpoint_id') != expected_checkpoint.get('checkpoint_id')):
                 return False
+            if expired and _is_auto_resumable(state, time.time()):
+                now = time.time()
+                ready_deadline = min(float(current['auto_resume_until']),
+                                     float(current.get('paused_at') or now) + RESTART_CONTROL_PLANE_READY_TIMEOUT)
+                if not expected_checkpoint.get('control_plane_blocked') or now < ready_deadline:
+                    return False
         request_id = (expected_checkpoint or {}).get('workflow_turn_id') or state.get('turn_id')
         internal_conflict = state.get('active_internal_worktree_task') == 'resolve_conflict'
         teams.update_team_state(
@@ -857,8 +867,40 @@ def _fail_interrupted_team_session(board, sid, reason, *, expected_checkpoint=No
     return True
 
 
+class _NoControlPlaneRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _probe_local_control_plane_ready(board, *, timeout=1.5) -> bool:
+    """Confirm local HTTP acceptance without proxies or redirected token requests."""
+    serving = getattr(board, '_http_serving', None)
+    if isinstance(serving, _ThreadEvent) and not serving.is_set():
+        return False
+    if not isinstance(board, HTTPServer):
+        return True
+    headers = {}
+    token = getattr(board, 'token', None)
+    if token:
+        headers['X-Board-Token'] = token
+    request = Request(f'http://127.0.0.1:{board.server_port}/internal/team/control/tools', headers=headers)
+    opener = build_opener(ProxyHandler({}), _NoControlPlaneRedirect())
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return 200 <= response.status < 300 or 400 <= response.status < 500
+    except HTTPError as exc:
+        try:
+            return 200 <= exc.code < 300 or 400 <= exc.code < 500
+        finally:
+            exc.close()
+    except (URLError, OSError, TimeoutError):
+        return False
+
+
 def _expire_service_restart(board, sid, checkpoint):
-    if checkpoint.get('workspace_blocked'):
+    if checkpoint.get('control_plane_blocked'):
+        detail = '本地编排控制面未能就绪'
+    elif checkpoint.get('workspace_blocked'):
         detail = '工作目录仍不可访问'
     elif checkpoint.get('required_hosts'):
         detail = '所需宿主通道未能就绪'
@@ -891,9 +933,28 @@ def _poll_native_resume(board, candidates, previously_ready):
             continue
         kind = cp.get('kind')
         if kind == 'service_restart':
+            control_plane_ready = _probe_local_control_plane_ready(board)
             if not _is_auto_resumable({'status': 'paused_checkpoint', 'checkpoint': cp}, now):
-                if _expire_service_restart(board, sid, cp):
+                if _expire_service_restart(board, sid, cp if control_plane_ready else dict(cp, control_plane_blocked=True)):
                     _publish_team_settlement(board)
+                continue
+            if not control_plane_ready:
+                ready_deadline = min(float(cp['auto_resume_until']),
+                                     float(cp.get('paused_at') or now) + RESTART_CONTROL_PLANE_READY_TIMEOUT)
+                if now >= ready_deadline:
+                    if _expire_service_restart(board, sid, dict(cp, control_plane_blocked=True)):
+                        _publish_team_settlement(board)
+                else:
+                    hint = 'Tower 服务已重启，正在等待本地编排控制面就绪后自动续跑…'
+                    if not cp.get('control_plane_blocked') or cp.get('reason') != hint:
+                        with board.lock:
+                            state = (teams.get_team_session(sid) or {}).get('state') or {}
+                            if (state.get('status') == 'paused_checkpoint' and state.get('checkpoint') == cp
+                                    and not is_team_run_active(sid)):
+                                teams.update_team_state(sid, checkpoint=dict(
+                                    cp, paused_at=cp.get('paused_at') or now,
+                                    control_plane_blocked=True, reason=hint))
+                                board.bump_event_seq()
                 continue
             resume_at = cp.get('auto_resume_at')
             if isinstance(resume_at, (int, float)) and math.isfinite(resume_at) and now < resume_at:
@@ -8498,6 +8559,10 @@ def _execute_role_attempt(
                         att_native_id or (existing_worker or {}).get('native_session_id') or worker_sid,
                         app_model=resume_attach.get('app_model'),
                     )
+        if (not attached and not callable(worker_executor) and runtime_bridge.current_control_env()
+                and host in ('codex', 'claude', 'antigravity') and planned_harness == 'cli'
+                and not _probe_local_control_plane_ready(board)):
+            raise RuntimeError('Tower 本地编排控制面未就绪，已中止当前步骤以避免静默丢失编排工具。请稍后重试。')
         if attached:
             pass
         elif callable(worker_executor):
@@ -13838,6 +13903,15 @@ def _run_dynamic_flow(
             _accumulate_stage_usage([res], coord_t0)
             pending_escalation_takeover = False
             first_step = False
+            prior_written_snapshot = set(turn_written_files)
+            step_meta = res['reply_meta']
+            step_direct_written = set()
+            if not initial_state.get('turn_read_only') and step_meta.get('permission_mode') in {'write', 'standard'}:
+                direct_changes = _without_ephemeral_doc_fetch_changes(
+                    _step_changed_files(res, scoped=True), step_meta.get('tracked_doc_fetch_paths') or ())
+                step_direct_written = set(_normalize_review_rel_paths([
+                    p.removesuffix(_DELETION_SUFFIX) if isinstance(p, str) else p for p in direct_changes
+                ], cwd=gate_cwd))
             track_step_writer(current_role, res)
             structured_wait = next((i for i in res.get('control_intents') or []
                                     if i['kind'] == 'wait_or_confirm'), None)
@@ -13910,7 +13984,8 @@ def _run_dynamic_flow(
                     has_spec=bool(res.get('spec_text')),
                     design_confirm_requested=bool(res.get('design_confirm_requested')),
                     mutating_delegations=mutating_delegations,
-                    prior_written_files=turn_written_files,
+                    prior_written_files=prior_written_snapshot,
+                    direct_written_files=step_direct_written,
                     gate_rejects=gate_rejects,
                 )
                 if escalate:
@@ -14382,6 +14457,11 @@ def _run_dynamic_flow(
                         '\n以上是待核实的交接材料。'
                         + (f'\n被拦截的草案摘要：\n{draft[:1000]}' if draft else '')
                         + (f'\n被拦截的拟派工单：\n{orders}' if orders else '')
+                    )
+                if auto_escalation_reason and step_direct_written:
+                    escalation_prompt += (
+                        '\n一线已直接修改以下文件，终端草稿暂缓发布。请先核查现有改动，再统筹重构、补齐验证与独立审查：\n'
+                        + '\n'.join(f'- {path}' for path in sorted(step_direct_written))
                     )
                 if not initial_state.get('turn_read_only') and teams.is_architect_coordinator(
                     team_cfg, target, is_coordinator=True, effective_level=target.get('effective_level'),
@@ -16158,10 +16238,6 @@ def _resolve_dynamic_turn_entry(cfg, state, *, cur_roles=None, system_trigger=No
         if not controllers:
             raise RuntimeError('当前编队没有可用的主控角色')
         role_id = coord_id if coord_id in controllers else controllers[0]
-    if (allow_direct_architect_route and not internal_repair and not require_controller
-            and coord_id != entry_id and role_id == entry_id and coord_id in controllers
-            and team_policy.should_direct_route_to_architect(user_prompt)):
-        return coord_id, True
     return role_id, role_id == coord_id and coord_id != entry_id
 
 
