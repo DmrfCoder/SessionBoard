@@ -24,6 +24,8 @@
 // Everything that touches the outside world is injected (WebSocket, timers, clock, randomness, the key
 // store and the client factory), so tests drive it with fakes or a loopback relay.
 
+import { BrokerSubscriber } from './broker.js';
+import { b64urlDecode } from '../relay/bytes.js';
 import { ErrorCode } from '../relay/constants.js';
 import { RelayClient } from '../relay/client.js';
 import { cryptoAvailable } from '../relay/crypto.js';
@@ -123,6 +125,9 @@ export class RelayConnection {
   start(agentId) {
     if (this.#status.terminal) return;
     this.#agentId = agentId;
+    this.broker?.close();
+    try { this.broker = new BrokerSubscriber({agentId: typeof agentId === 'string' ? b64urlDecode(agentId, 32) : agentId}); }
+    catch { this.broker = null; }
     if (!this.#available()) {
       this.stop('crypto');
       return;
@@ -132,6 +137,7 @@ export class RelayConnection {
 
   stop(reason = 'stopped') {
     this.#wake.reset();
+    this.broker?.close();
     this.#discardLink('localStop');
     this.#set({state: 'stopped', reason, retryAt: null, recovering: false, recoveryUntil: null});
   }
@@ -181,6 +187,7 @@ export class RelayConnection {
     const client = this.#client;
     const socket = this.#socket;
     this.#client = this.#socket = null;
+    this.broker?.reattachClient(null);
     if (client) client.close(ErrorCode.SHUTDOWN).catch(() => {});
     try { socket?.close(); } catch { /* already closed */ }
   }
@@ -249,6 +256,8 @@ export class RelayConnection {
         timers: this.#timers,
         onClient: (made, socket) => {
           this.#client = made;
+          this.broker?.reattachClient(made);
+          for (const topic of ['board:summary', 'board:sessions', 'board:approvals']) this.broker?.subscribe(topic).catch(() => {});
           this.#socket = socket;
           made.onclose = (code, info) => this.#ended(generation, made, code, info?.authenticated ?? false, true);
         },
@@ -305,7 +314,7 @@ export class RelayConnection {
     if (generation !== this.#generation) return;
     this.#generation++;
     this.#stopTicks();
-    if (this.#client === client) this.#client = null;
+    if (this.#client === client) { this.#client = null; this.broker?.reattachClient(null); }
     try { this.#socket?.close(); } catch { /* closed */ }
     this.#socket = null;
     const reason = classifyClose(code, {authenticated, opened});

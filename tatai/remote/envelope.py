@@ -12,7 +12,9 @@ from .constants import (ENVELOPE_VERSION, EnvelopeType, ErrorCode, ID_SIZE, MAX_
 from .errors import RelayProtocolError
 from .ids import agent_id_for
 from .sig import ecdsa_verify
-from .wire import Reader, u8, u16, u32
+from .wire import Reader, u8, u16, u32, u64
+from .constants import (BROKER_CHANNEL_ID_SIZE, BROKER_TOPIC_ID_SIZE, MAX_BROKER_CHUNK_BYTES,
+                        MAX_BROKER_DEMAND_TOPICS, BrokerKind, BrokerSubFlags, BrokerGrantFlags)
 
 _HOST = re.compile(r'[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?')
 _SLUG = re.compile(r'[a-z0-9][a-z0-9_-]{1,31}')
@@ -32,7 +34,9 @@ def normalize_slug(slug):
 
 class Envelope:
     __slots__ = ('type', 'conn_id', 'payload', 'nonce', 'agent_public', 'signature', 'agent_id', 'code',
-                 'max_clients', 'max_devices', 'max_envelope', 'daily_quota_mib', 'slug')
+                 'max_clients', 'max_devices', 'max_envelope', 'daily_quota_mib', 'slug', 'flags',
+                 'max_object_bytes', 'max_agent_cache_bytes', 'channel_id', 'topic_id', 'seq', 'key_epoch',
+                 'kind', 'chunk_idx', 'chunk_cnt', 'subscriber_count', 'topic_ids', 'since_seq', 'latest_seq', 'status')
 
     def __init__(self, type_, **fields):
         self.type = type_
@@ -168,6 +172,8 @@ def parse_envelope(data):
         envelope = Envelope(type_)
     elif type_ == EnvelopeType.CLIENT_SLUG_OPENED:
         envelope = Envelope(type_, agent_id=reader.take(ID_SIZE))
+    elif type_ in _BROKER_TYPES:
+        envelope = _parse_broker(type_, reader)
     else:
         raise RelayProtocolError(ErrorCode.PROTOCOL_ERROR, 'unknown envelope type')
     reader.end()
@@ -206,3 +212,136 @@ def verify_relay_auth(relay_host, nonce, agent_public, signature):
     if not valid:
         raise RelayProtocolError(ErrorCode.AGENT_AUTH_FAILED, 'relay challenge signature invalid')
     return agent_id
+
+
+_BROKER_TYPES = frozenset((EnvelopeType.BROKER_CAP, EnvelopeType.BROKER_GRANT, EnvelopeType.BROKER_PUB,
+                          EnvelopeType.BROKER_PURGE, EnvelopeType.BROKER_DEMAND, EnvelopeType.BROKER_PULL,
+                          EnvelopeType.BROKER_PULL_ERR, EnvelopeType.CLIENT_BROKER_SUB,
+                          EnvelopeType.CLIENT_BROKER_DATA, EnvelopeType.CLIENT_BROKER_SYNC))
+
+
+def _broker_id(value, size=16):
+    raw = bytes(value)
+    if len(raw) != size:
+        raise ValueError('broker identifier size')
+    return raw
+
+
+def _broker_flags(flags, allowed):
+    if not flags or flags & ~allowed:
+        raise ValueError('invalid broker flags')
+
+
+def _broker_chunk(kind, chunk_idx, chunk_cnt, payload):
+    if kind not in (BrokerKind.SNAPSHOT, BrokerKind.DELTA, BrokerKind.CACHE_OBJ):
+        raise ValueError('invalid broker kind')
+    if not 1 <= chunk_cnt <= 65535 or not 0 <= chunk_idx < chunk_cnt:
+        raise ValueError('invalid broker chunk index/count')
+    if len(payload) > MAX_BROKER_CHUNK_BYTES:
+        raise ValueError('broker chunk too large')
+
+
+def encode_broker_cap(flags, max_object_bytes, max_agent_cache_bytes):
+    return _head(EnvelopeType.BROKER_CAP) + u32(flags) + u32(max_object_bytes) + u32(max_agent_cache_bytes)
+
+
+def encode_broker_grant(conn_id, channel_id, flags=BrokerGrantFlags.READ):
+    _broker_flags(flags, BrokerGrantFlags.READ | BrokerGrantFlags.REVOKE)
+    if flags == (BrokerGrantFlags.READ | BrokerGrantFlags.REVOKE):
+        raise ValueError('conflicting grant flags')
+    return _head(EnvelopeType.BROKER_GRANT) + u32(conn_id) + _broker_id(channel_id) + u8(flags)
+
+
+def encode_broker_pub(channel_id, topic_id, seq, key_epoch, kind, chunk_idx, chunk_cnt, payload,
+                      type_=EnvelopeType.BROKER_PUB):
+    if type_ not in (EnvelopeType.BROKER_PUB, EnvelopeType.CLIENT_BROKER_DATA):
+        raise ValueError('invalid broker publication type')
+    payload = bytes(payload)
+    _broker_chunk(kind, chunk_idx, chunk_cnt, payload)
+    out = (_head(type_) + _broker_id(channel_id) + _broker_id(topic_id) + u64(seq) + u64(key_epoch)
+           + u8(kind) + u16(chunk_idx) + u16(chunk_cnt) + payload)
+    if len(out) > MAX_ENVELOPE_SIZE:
+        raise ValueError('envelope too large')
+    return out
+
+
+def encode_client_broker_data(channel_id, topic_id, seq, key_epoch, kind, chunk_idx, chunk_cnt, payload):
+    return encode_broker_pub(channel_id, topic_id, seq, key_epoch, kind, chunk_idx, chunk_cnt, payload,
+                             EnvelopeType.CLIENT_BROKER_DATA)
+
+
+def _broker_topic_head(type_, channel_id, topic_id):
+    return _head(type_) + _broker_id(channel_id) + _broker_id(topic_id)
+
+
+def encode_broker_purge(channel_id, topic_id=bytes(16)):
+    return _broker_topic_head(EnvelopeType.BROKER_PURGE, channel_id, topic_id)
+
+
+def encode_broker_pull(channel_id, topic_id):
+    return _broker_topic_head(EnvelopeType.BROKER_PULL, channel_id, topic_id)
+
+
+def encode_broker_pull_err(channel_id, topic_id, code):
+    return _broker_topic_head(EnvelopeType.BROKER_PULL_ERR, channel_id, topic_id) + u16(code)
+
+
+def encode_broker_demand(channel_id, subscriber_count, topic_ids):
+    topics = tuple(_broker_id(topic) for topic in topic_ids)
+    if len(topics) > MAX_BROKER_DEMAND_TOPICS or len(set(topics)) != len(topics):
+        raise ValueError('invalid broker demand topics')
+    return (_head(EnvelopeType.BROKER_DEMAND) + _broker_id(channel_id) + u16(subscriber_count)
+            + u16(len(topics)) + b''.join(topics))
+
+
+def encode_client_broker_sub(channel_id, topic_id, since_seq=0, flags=BrokerSubFlags.SUBSCRIBE):
+    _broker_flags(flags, BrokerSubFlags.SUBSCRIBE | BrokerSubFlags.UNSUBSCRIBE | BrokerSubFlags.FETCH_ONCE)
+    if flags & BrokerSubFlags.UNSUBSCRIBE and flags != BrokerSubFlags.UNSUBSCRIBE:
+        raise ValueError('conflicting subscription flags')
+    return (_broker_topic_head(EnvelopeType.CLIENT_BROKER_SUB, channel_id, topic_id)
+            + u64(since_seq) + u8(flags))
+
+
+def encode_client_broker_sync(channel_id, topic_id, latest_seq, status):
+    return (_broker_topic_head(EnvelopeType.CLIENT_BROKER_SYNC, channel_id, topic_id)
+            + u64(latest_seq) + u16(status))
+
+
+def _parse_broker(type_, reader):
+    fields = {}
+    try:
+        if type_ == EnvelopeType.BROKER_CAP:
+            fields.update(flags=reader.u32(), max_object_bytes=reader.u32(), max_agent_cache_bytes=reader.u32())
+        elif type_ == EnvelopeType.BROKER_GRANT:
+            fields.update(conn_id=reader.u32(), channel_id=reader.take(BROKER_CHANNEL_ID_SIZE), flags=reader.u8())
+            _broker_flags(fields['flags'], BrokerGrantFlags.READ | BrokerGrantFlags.REVOKE)
+            if fields['flags'] == 3:
+                raise ValueError('conflicting grant flags')
+        else:
+            fields['channel_id'] = reader.take(BROKER_CHANNEL_ID_SIZE)
+            if type_ == EnvelopeType.BROKER_DEMAND:
+                fields['subscriber_count'] = reader.u16()
+                count = reader.u16()
+                if count > MAX_BROKER_DEMAND_TOPICS:
+                    raise ValueError('too many broker demand topics')
+                fields['topic_ids'] = tuple(reader.take(BROKER_TOPIC_ID_SIZE) for _ in range(count))
+                if len(set(fields['topic_ids'])) != count:
+                    raise ValueError('duplicate demand topic')
+            else:
+                fields['topic_id'] = reader.take(BROKER_TOPIC_ID_SIZE)
+                if type_ in (EnvelopeType.BROKER_PUB, EnvelopeType.CLIENT_BROKER_DATA):
+                    fields.update(seq=reader.u64(), key_epoch=reader.u64(), kind=reader.u8(),
+                                  chunk_idx=reader.u16(), chunk_cnt=reader.u16(), payload=reader.rest())
+                    _broker_chunk(fields['kind'], fields['chunk_idx'], fields['chunk_cnt'], fields['payload'])
+                elif type_ == EnvelopeType.BROKER_PULL_ERR:
+                    fields['code'] = reader.u16()
+                elif type_ == EnvelopeType.CLIENT_BROKER_SUB:
+                    fields.update(since_seq=reader.u64(), flags=reader.u8())
+                    _broker_flags(fields['flags'], 7)
+                    if fields['flags'] & BrokerSubFlags.UNSUBSCRIBE and fields['flags'] != BrokerSubFlags.UNSUBSCRIBE:
+                        raise ValueError('conflicting subscription flags')
+                elif type_ == EnvelopeType.CLIENT_BROKER_SYNC:
+                    fields.update(latest_seq=reader.u64(), status=reader.u16())
+    except ValueError as exc:
+        raise RelayProtocolError(ErrorCode.PROTOCOL_ERROR, str(exc)) from None
+    return Envelope(type_, **fields)

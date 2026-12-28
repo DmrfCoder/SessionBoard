@@ -152,6 +152,7 @@ class RelayService:
         self._local_server = local_server
         self._identity_store = None
         self._forwarder = None
+        self._broker_publisher = None
         self._endpoint = None
         self._sessions = {}                   # conn_id -> device_id (connector thread)
         self._share_sessions = {}             # conn_id -> share_id_str (connector thread)
@@ -219,6 +220,15 @@ class RelayService:
                                    status=self.status_object, ssl_context=config.ssl_context,
                                    use_system_proxy=config.use_system_proxy, monotonic=self._monotonic,
                                    clock=self._clock, on_flushed=self._forwarder.update_backpressure, **extra)
+            if self._local_server is not None:
+                from .broker_publisher import BrokerPublisher
+                try:
+                    self._broker_publisher = BrokerPublisher(self._connector, self._local_server,
+                        config.data_dir, config.connector_token, call=self._call)
+                    self._broker_publisher.start()
+                except (StorageError, ValueError, AttributeError) as exc:
+                    LOG.warning('broker publisher unavailable: %s', type(exc).__name__)
+                    self._broker_publisher = None
             self.status_object.update(reason=None, message=None)
             self._link.start()
             LOG.info('relay connector started')
@@ -235,6 +245,9 @@ class RelayService:
 
     def stop(self):
         with self._lock:
+            publisher, self._broker_publisher = self._broker_publisher, None
+            if publisher is not None:
+                publisher.stop()
             link, self._link = self._link, None
             if link is None:
                 return
@@ -298,6 +311,8 @@ class RelayService:
                             RemoteStreamCancelled, SessionOpened, ShareSessionOpened, SlugRegistered)
         forwarder = self._forwarder
         for event in events:
+            if self._broker_publisher is not None:
+                self._broker_publisher.on_event(event)
             if isinstance(event, RemoteRequest):
                 forwarder.on_request(event)
             elif isinstance(event, RemoteRequestData):
@@ -376,9 +391,11 @@ class RelayService:
 
     def forward_metrics(self):
         forwarder = self._forwarder
-        if forwarder is None:
-            return {'in_process': 0, 'loopback': 0, 'pool_workers': 0, 'routes': {}}
-        return forwarder.route_metrics()
+        result = (forwarder.route_metrics() if forwarder is not None else
+                  {'in_process': 0, 'loopback': 0, 'pool_workers': 0, 'routes': {}})
+        if self._broker_publisher is not None:
+            result['broker'] = self._broker_publisher.metrics()
+        return result
 
     def status(self):
         """Health-panel snapshot: state, reason, message, last_error, since, retry_in, relay_limits, ... plus the
@@ -487,6 +504,8 @@ class RelayService:
 
         def run():
             removed = self._connector.revoke_device(device)
+            if removed and self._broker_publisher is not None:
+                self._broker_publisher.rotate_owner()
             self._drain()
             return removed
         return self._call(run)
@@ -495,6 +514,8 @@ class RelayService:
         """Revoke a share link and disconnect every live guest connection immediately."""
         def run():
             revoked = self._connector.revoke_share(share_id)
+            if revoked and self._broker_publisher is not None:
+                self._broker_publisher.rotate_share(share_id)
             self._drain()
             return revoked
         return self._call(run)
@@ -533,6 +554,8 @@ class RelayService:
                                              access_pin=self.config.access_pin,
                                              share_store=self._share_store,
                                              wall_clock=self._clock)
+            if self._broker_publisher is not None:
+                self._broker_publisher.replace_connector(self._connector)
             if old_link_ready:
                 # The socket was authenticated as the old identity: drop it and dial again as the new one.
                 old.link_closed()

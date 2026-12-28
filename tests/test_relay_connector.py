@@ -1825,7 +1825,7 @@ class ConnectorFlowTest(unittest.TestCase):
         self.h.local.summary = {'message': 'a' * 2048}
         device, identity, agent_key = self.paired_session()
         st, headers, zipped = device.request('GET', '/api/summary', [('accept-encoding', 'gzip, identity;q=0.5')])
-        self.assertEqual((device.session.version, st, headers['content-encoding']), (2, 200, 'gzip'))
+        self.assertEqual((device.session.version >= 2, st, headers['content-encoding']), (True, 200, 'gzip'))
         self.assertEqual(json.loads(gzip.decompress(zipped)), self.h.local.summary)
         tag = headers['etag']
         st, headers, body = device.request('GET', '/api/summary', [('if-none-match', tag), ('accept-encoding', 'gzip')])

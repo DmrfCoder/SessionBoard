@@ -24,7 +24,7 @@ const utf8 = (value) => new TextEncoder().encode(value);
 test('media limits preserve protocol versions and header contracts', () => {
   assert.equal(R.MAX_REQUEST_BODY, 64 * 1024 * 1024);
   assert.equal(R.MAX_RESPONSE_BODY, 64 * 1024 * 1024);
-  assert.deepEqual(R.SUPPORTED_VERSIONS, [2, 1]);
+  assert.deepEqual(R.SUPPORTED_VERSIONS, [3, 2, 1]);
   assert.deepEqual(R.REQUEST_HEADERS_V1, ['accept', 'content-type', 'last-event-id']);
   assert.deepEqual(R.REQUEST_HEADERS_V2, [...R.REQUEST_HEADERS_V1, 'accept-encoding', 'if-none-match']);
   assert.deepEqual(R.RESPONSE_HEADERS_V1, ['cache-control', 'content-length', 'content-type', 'retry-after']);
@@ -414,17 +414,17 @@ test('handshake: tampering, downgrade and bad keys are detected', async () => {
   await rejectsWith(jsHandshake({ mitm: { auth: flip(10) } }), ErrorCode.HANDSHAKE_FAILED);
   const flipEphemeralTag = (bytes) => flip(3 + R.parseHello(bytes, InnerType.HELLO).versions.length + R.ID_SIZE)(bytes);
   await rejectsWith(jsHandshake({ mitm: { hello: flipEphemeralTag } }), ErrorCode.BAD_KEY);
-  const strip = (bytes) => R.concat(bytes.slice(0, 2), Uint8Array.of(1, 1), bytes.slice(5));
+  const strip = (bytes) => R.concat(bytes.slice(0, 2), Uint8Array.of(1, 1), bytes.slice(3 + R.parseHello(bytes, InnerType.HELLO).versions.length));
   await rejectsWith(jsHandshake({ mitm: { hello: strip } }), ErrorCode.UNSUPPORTED_VERSION);
   await rejectsWith(jsHandshake({ agentVersions: [1], mitm: { hello: strip } }), ErrorCode.HANDSHAKE_FAILED);
   await rejectsWith(jsHandshake({ versions: [99] }), ErrorCode.UNSUPPORTED_VERSION);
   assert.throws(() => R.checkSelectedVersion(1, [2, 1], [2, 1]), (err) => err.code === ErrorCode.UNSUPPORTED_VERSION);
 });
 
-test('handshake: peers prefer v2 and fall back to v1 in both directions', async () => {
+test('handshake: peers prefer v3 and fall back to v2/v1 in both directions', async () => {
   assert.equal(R.PROTOCOL_VERSION, 1);
-  assert.deepEqual(R.SUPPORTED_VERSIONS, [2, 1]);
-  for (const [options, version] of [[{}, 2], [{ versions: [1] }, 1], [{ agentVersions: [1] }, 1]]) {
+  assert.deepEqual(R.SUPPORTED_VERSIONS, [3, 2, 1]);
+  for (const [options, version] of [[{}, 3], [{ versions: [2, 1] }, 2], [{ agentVersions: [2, 1] }, 2], [{ versions: [1] }, 1], [{ agentVersions: [1] }, 1]]) {
     const { result, deviceHs } = await jsHandshake(options);
     assert.equal(result.version, version);
     assert.equal(deviceHs.result.version, version);
@@ -931,7 +931,7 @@ test('interop: JS device <-> Python agent through a byte-forwarding relay', { ti
   assert.equal((await store.get(record.agentId)).devicePrivateKey.extractable, false);
   const accepted = await client.connect(record.agentId);
   assert.equal(accepted.agentName, 'Interop Mac');
-  assert.equal(client.version, 2);
+  assert.equal(client.version, 3);
   const opened = await agent.event('session');
   assert.equal(opened.device_id, paired.device_id);
 

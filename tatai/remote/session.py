@@ -12,7 +12,7 @@ from .constants import (CONNECTION_WINDOW, ErrorCode, EVENT_STREAM_TYPE, HEARTBE
                         InnerType, MAX_CONCURRENT_STREAMS, MAX_DATA_CHUNK, MAX_INNER_MESSAGE_SIZE, MAX_PENDING_SEND,
                         MAX_RECORD_PLAINTEXT, MAX_RECORDS_PER_DIRECTION, MAX_REQUEST_BODY, MAX_RESPONSE_BODY,
                         MAX_SESSION_SECONDS, MAX_STREAM_ID, MAX_WINDOW, MuxType, RECORD_HEADER_SIZE, STREAM_WINDOW,
-                        TAG_SIZE)
+                        TAG_SIZE, BrokerGrantFlags)
 from .errors import RelayProtocolError
 from .schedule import nonce_for
 
@@ -25,6 +25,17 @@ class Accepted:
         self.max_streams = max_streams
         self.heartbeat = heartbeat
         self.agent_time_ms = agent_time_ms
+
+
+class ChannelKeyReceived:
+    __slots__ = ('scope', 'channel_id', 'key_epoch', 'channel_key', 'flags')
+
+    def __init__(self, scope, channel_id, key_epoch, channel_key, flags):
+        self.scope = scope
+        self.channel_id = channel_id
+        self.key_epoch = key_epoch
+        self.channel_key = channel_key
+        self.flags = flags
 
 
 class RequestReceived:
@@ -353,6 +364,13 @@ class SecureSession:
         self._control_queue.append(frame)
         return stream_id
 
+    def send_channel_key(self, scope, channel_id, key_epoch, channel_key, flags=BrokerGrantFlags.READ):
+        self._require_open()
+        if self.role != 'agent' or self.version < 3:
+            raise ValueError('channel keys are agent-to-device v3 only')
+        self._control_queue.append(mux.encode_channel_key(scope, channel_id, key_epoch, channel_key,
+                                                        flags, self.version))
+
     def send_response(self, stream_id, status, headers=(), end_stream=False):
         self._require_open()
         stream = self._stream(stream_id)
@@ -517,6 +535,10 @@ class SecureSession:
             return []
         if kind == MuxType.PONG:
             return [PongReceived(frame.payload)]
+        if kind == MuxType.CHANNEL_KEY:
+            if self.role != 'device' or self.version < 3:
+                raise _error(ErrorCode.UNEXPECTED_MESSAGE, 'channel key direction/version')
+            return [ChannelKeyReceived(frame.scope, frame.channel_id, frame.key_epoch, frame.channel_key, frame.flags)]
         if kind == MuxType.WINDOW:
             return self._on_window(frame)
         if kind == MuxType.REQUEST:

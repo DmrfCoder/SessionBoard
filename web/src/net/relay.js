@@ -14,8 +14,8 @@ import {observeBlobUpload} from '../relay/client.js';
 // - image(): bytes over the relay, handed out as blob: URLs by an ImageCache (images.js).
 // Streams per session are limited to what the computer announced in ACCEPT (streams.js).
 
-import { MAX_RESPONSE_BODY, REQUEST_HEADERS_V2 } from '../relay/constants.js';
-import { RelayEventSource } from './events.js';
+import { BrokerScope, MAX_RESPONSE_BODY, REQUEST_HEADERS_V2 } from '../relay/constants.js';
+import { RelayEventSource, dispatchRelayEvent } from './events.js';
 import { ImageCache, createIdbImageStore } from './images.js';
 import { RelayFetchResponse, RelayHeaders, abortError, networkError } from './response.js';
 import { openStream } from './streams.js';
@@ -211,10 +211,152 @@ function createEtagCache(connection, {maxEntries = 64, maxBytes = 8 * 1024 * 102
   };
 }
 
+// Only canonical JSON reads can use the mirror; writes, searches and historical windows stay E2EE.
+function brokerRoute(path, broker) {
+  const url = new URL(path, 'https://board.invalid');
+  const params = url.searchParams, clean = url.pathname;
+  const only = (keys) => [...params.keys()].every((key) => keys.includes(key));
+  if (broker.hasGrant(BrokerScope.OWNER)) {
+    if (clean === '/api/summary' && only([])) return {topic: 'board:summary'};
+    if (clean === '/api/sessions' && only(['detail', 'include_archived', 'since_rev'])
+      && (!params.has('detail') || params.get('detail') === 'slim')
+      && (!params.has('include_archived') || params.get('include_archived') === '0')) return {topic: 'board:sessions'};
+    if (clean === '/api/approvals' && only(['state']) && (!params.has('state') || params.get('state') === 'pending')) return {topic: 'board:approvals'};
+  }
+  if (broker.hasGrant(BrokerScope.SHARE)) {
+    const direct = /^\/api\/share\/(session|messages|meta|questions|followup|confirmation)$/.exec(clean);
+    if (direct && only(direct[1] === 'messages' ? ['include_meta', 'tail', 'since', 'rev', 'stamp', 'pv', 'ws', 'max_delta', 'tail_fallback'] : [])) {
+      const leaf = direct[1];
+      return {topic: `share:${['questions', 'followup', 'confirmation'].includes(leaf) ? 'meta' : leaf}`,
+        field: ['questions', 'followup', 'confirmation'].includes(leaf) ? leaf : null, messages: leaf === 'messages'};
+    }
+  }
+  const match = /^\/api\/sessions\/([^/]+)\/(messages|questions|followup|confirmation)$/.exec(clean);
+  if (!match) return null;
+  let sid;
+  try { sid = decodeURIComponent(match[1]); } catch { return null; }
+  if (!sid || sid.includes(':') || sid.includes('/')) return null;
+  const leaf = match[2];
+  if (!only(leaf === 'messages' ? ['include_meta', 'tail', 'since', 'rev', 'stamp', 'pv', 'ws', 'max_delta', 'tail_fallback'] : [])) return null;
+  if (broker.hasGrant(BrokerScope.OWNER)) return {topic: `session:${sid}:${leaf === 'messages' ? 'messages' : 'meta'}`,
+    sid, field: leaf === 'messages' ? null : leaf, messages: leaf === 'messages'};
+  if (broker.hasGrant(BrokerScope.SHARE)) return {topic: leaf === 'messages' ? 'share:messages' : 'share:meta',
+    shareSid: sid, field: leaf === 'messages' ? null : leaf, messages: leaf === 'messages'};
+  return null;
+}
+
+function abortable(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError(signal));
+  return new Promise((resolve, reject) => {
+    const aborted = () => { cleanup(); reject(abortError(signal)); };
+    const cleanup = () => signal.removeEventListener('abort', aborted);
+    signal.addEventListener('abort', aborted, {once: true});
+    promise.then((value) => { cleanup(); resolve(value); }, (err) => { cleanup(); reject(err); });
+  });
+}
+async function brokerRead(connection, path, signal) {
+  const broker = connection.broker;
+  if (!broker?.hasGrant() || connection.status?.terminal) return null;
+  const route = brokerRoute(path, broker);
+  if (!route) return null;
+  const read = async (topic) => broker.isTopicLive(topic) && broker.getCachedJson(topic) !== undefined
+    ? broker.getCachedJson(topic) : broker.fetchOnce(topic);
+  if (route.shareSid) {
+    const data = await abortable(read('share:session'), signal);
+    const sid = data?.session?.session_id ?? data?.session_id;
+    if (sid !== route.shareSid) return null; // Never map a different session onto a shared plaintext mirror.
+  }
+  if (route.sid && route.messages) await abortable(broker.watchSession(route.sid), signal);
+  const data = await abortable(read(route.topic), signal);
+  if (signal?.aborted) throw abortError(signal);
+  // A revoke/reconnect while waiting must not return stale plaintext.
+  const scope = route.topic.startsWith('share:') ? BrokerScope.SHARE : BrokerScope.OWNER;
+  if (connection.broker !== broker || !broker.hasGrant(scope) || !broker.isTopicLive(route.topic)) return null;
+  let json = route.field ? data?.[route.field] : data;
+  if (json === undefined || json === null) return null;
+  if (route.messages && !Array.isArray(json)) json = {...json, delta: false, unchanged: false, window_reset: true};
+  return new RelayFetchResponse({status: 200, headers: [['content-type', 'application/json;charset=utf-8']]},
+    {url: path, body: Promise.resolve(textEncoder.encode(JSON.stringify(json)))});
+}
+
+// An EventSource-compatible adapter that can switch after a late CHANNEL_KEY and across reconnects.
+// A v3 ACCEPT alone is not capability: old relays/sources still fall back after a short grant grace.
+class BrokerEventSource {
+  CONNECTING = 0; OPEN = 1; CLOSED = 2; readyState = 0;
+  onopen = null; onmessage = null; onerror = null; withCredentials = false;
+  #connection; #listeners = new Map(); #detach = null; #unsubscribe = null; #broker = null;
+  #fallback = null; #timer = null; #seq = 0; #generation = 0;
+  constructor(path, connection) {
+    this.url = path; this.#connection = connection;
+    this.#unsubscribe = connection.subscribe?.(() => this.#refresh());
+    this.#refresh();
+  }
+  addEventListener(type, fn) {
+    if (!this.#listeners.has(type)) this.#listeners.set(type, new Set());
+    this.#listeners.get(type).add(fn);
+  }
+  removeEventListener(type, fn) { this.#listeners.get(type)?.delete(fn); }
+  #emit(type, fields = {}) { dispatchRelayEvent(this, this.#listeners, {type, ...fields}); }
+  #refresh() {
+    if (this.readyState === 2) return;
+    const connection = this.#connection, broker = connection.broker;
+    if (broker !== this.#broker) {
+      this.#detach?.(); this.#broker = broker;
+      this.#detach = broker?.addUpdateListener((event) => {
+        if (event.type === 'grant') { this.#refresh(); return; }
+        if (!broker.hasGrant() || connection.status?.state !== 'connected') return;
+        this.#activate();
+        const seq = ++this.#seq;
+        // Emit the legacy hint before its matching notification token; distinct topics need one sequence.
+        this.#emit('delta', {data: JSON.stringify({seq, sids: event.changedSids?.length || event.topic === 'board:sessions' ? event.changedSids : null})});
+        this.#emit('message', {data: `broker.${connection.status?.session ?? 0}.${seq}`, lastEventId: String(seq)});
+      });
+    }
+    if (connection.status?.terminal) {
+      this.#fallback?.close(); this.#fallback = null;
+      clearTimeout(this.#timer); this.#timer = null;
+      this.readyState = 2; this.#detach?.(); this.#unsubscribe?.(); this.#emit('error'); return;
+    }
+    if (connection.status?.state === 'connected' && broker?.hasGrant()) { this.#activate(); return; }
+    if (this.#fallback) return;
+    if (this.readyState === 1) { this.readyState = 0; this.#emit('error'); }
+    if (connection.status?.state === 'connected' && (connection.status.protocolVersion ?? connection.client?.version ?? 1) >= 3) {
+      if (!this.#timer) this.#timer = setTimeout(() => { this.#timer = null; if (this.readyState !== 2 && !this.#broker?.hasGrant()) this.#useFallback(); }, 250);
+    } else if (connection.status?.state === 'connected' || !connection.subscribe) this.#useFallback();
+  }
+  #activate() {
+    clearTimeout(this.#timer); this.#timer = null;
+    this.#fallback?.close(); this.#fallback = null;
+    if (this.readyState === 1) return;
+    this.readyState = 1;
+    const generation = this.#generation;
+    queueMicrotask(() => { if (generation === this.#generation && this.readyState === 1) this.#emit('open'); });
+  }
+  #useFallback() {
+    if (this.#fallback || this.readyState === 2) return;
+    const source = this.#fallback = new RelayEventSource(this.url, {connection: this.#connection});
+    for (const type of ['open', 'error', 'message', 'delta', 'ping']) source.addEventListener(type, (event) => {
+      if (this.#fallback !== source || this.readyState === 2) return;
+      this.readyState = source.readyState;
+      this.#emit(type, {data: event.data, lastEventId: event.lastEventId});
+    });
+  }
+  close() {
+    if (this.readyState === 2) return;
+    this.readyState = 2; this.#generation++;
+    clearTimeout(this.#timer); this.#fallback?.close(); this.#detach?.(); this.#unsubscribe?.();
+  }
+}
+
 export async function relayFetch(connection, path, init = {}, etagCache = null) {
   const signal = init?.signal ?? null;
   if (signal?.aborted) throw abortError(signal);
   const parts = requestParts(path, init);
+  if (parts.method === 'GET') {
+    try { const cached = await brokerRead(connection, path, signal); if (cached) return cached; }
+    catch { if (signal?.aborted) throw abortError(signal); /* cold miss/failure retains the E2EE fallback */ }
+  }
   // Separate observer identity for concurrent uploads of the same local File (slice is zero-copy).
   if (typeof init?.onUploadProgress === 'function' && parts.body instanceof Blob) parts.body = parts.body.slice(0, parts.body.size, parts.body.type);
   const requestHeaders = new Map(parts.headers);
@@ -353,7 +495,7 @@ export function createRelayTransport({connection, images = null, videoStore = un
     upload: (path, body, type, opts) => request(path, {method: 'POST', headers: {'Content-Type': type}, body,
       signal: opts?.signal, onUploadProgress: opts?.onProgress}),
     canStream: () => !connection.status.terminal,
-    events: (path) => new RelayEventSource(path, {connection}),
+    events: (path) => path === '/api/events' ? new BrokerEventSource(path, connection) : new RelayEventSource(path, {connection}),
     image: (path) => cache.get(path),
     dispose() {
       unsubscribe?.();

@@ -56,7 +56,7 @@ class MediaProtocolConstantsTest(unittest.TestCase):
         from tatai.remote import constants as c
         self.assertEqual(c.MAX_REQUEST_BODY, 64 * 1024 * 1024)
         self.assertEqual(c.MAX_RESPONSE_BODY, 64 * 1024 * 1024)
-        self.assertEqual(c.SUPPORTED_VERSIONS, (2, 1))
+        self.assertEqual(c.SUPPORTED_VERSIONS, (3, 2, 1))
         self.assertEqual(c.REQUEST_HEADERS_V1, ('accept', 'content-type', 'last-event-id'))
         self.assertEqual(c.REQUEST_HEADERS_V2, c.REQUEST_HEADERS_V1 + ('accept-encoding', 'if-none-match'))
         self.assertEqual(c.RESPONSE_HEADERS_V1, ('cache-control', 'content-length', 'content-type', 'retry-after'))
@@ -560,7 +560,7 @@ class HandshakeTest(unittest.TestCase):
 
     def test_handshake_opens_a_session_bound_to_the_device(self):
         conn_id, session = connect(self.relay, self.device, self.agent_public)
-        self.assertEqual(session.version, 2)
+        self.assertEqual(session.version, 3)
         opened = [e for e in session.handshake_events if isinstance(e, SessionOpened)]
         self.assertEqual(len(opened), 1)
         self.assertEqual(opened[0].device_id, crypto.sha256(b'tatai-relay-v1 device-id\x00' + self.device.public_raw))
@@ -568,6 +568,13 @@ class HandshakeTest(unittest.TestCase):
         self.assertIsInstance(session.accept_events[0], Accepted)
         self.assertEqual(session.accept_events[0].agent_name, 'MacBook Pro')
         self.assertEqual(self.relay.connector.device_of(conn_id), opened[0].device_id)
+
+    def test_explicit_v2_and_v1_still_negotiate(self):
+        for offered, expected in (((2, 1), 2), ((1,), 1)):
+            with self.subTest(version=expected):
+                _, session = connect(self.relay, self.device, self.agent_public, versions=offered)
+                self.assertEqual(session.version, expected)
+                self.assertIsInstance(session.accept_events[0], Accepted)
 
     def test_unknown_device_gets_an_authenticated_rejection(self):
         conn_id, session = connect(self.relay, Identity.generate(), self.agent_public)
@@ -621,9 +628,9 @@ class HandshakeTest(unittest.TestCase):
 
     def test_stripping_an_offered_version_is_detected(self):
         """Downgrade: the relay removes the device's preferred version from HELLO."""
-        flow = self._hello_flow(versions=(3, 1))
+        flow = self._hello_flow(versions=(4, 1))
         hello = flow.start()
-        self.assertEqual(hello[2:5], bytes([2, 3, 1]))
+        self.assertEqual(hello[2:5], bytes([2, 4, 1]))
         stripped = hello[:2] + bytes([1, 1]) + hello[5:]
         _, replies, _ = self.relay.send(self.relay.open(), stripped)
         self.assertEqual(replies[0][0], 1)
@@ -652,7 +659,7 @@ class HandshakeTest(unittest.TestCase):
         stream_id = session.open_request('GET', '/api/sessions', request)
         event, = pump(self.relay, conn_id, session)
         self.assertIsInstance(event, RemoteRequest)
-        self.assertEqual((event.version, event.headers), (2, request))
+        self.assertEqual((event.version, event.headers), (3, request))
         self.relay.connector.respond(conn_id, stream_id, 200, response, end_stream=True)
         events, _ = deliver_to_device(self.relay, conn_id, session)
         self.assertEqual(events[0].headers, response)

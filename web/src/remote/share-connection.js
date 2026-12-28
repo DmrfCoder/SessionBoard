@@ -3,10 +3,11 @@
 // so createRelayTransport({connection, document}) works transparently without storing any
 // persistent device key.
 
+import { BrokerSubscriber } from './broker.js';
 import { ErrorCode } from '../relay/constants.js';
 import { RelayClient } from '../relay/client.js';
 import { cryptoAvailable } from '../relay/crypto.js';
-import { SharePasscodeRequired } from '../relay/share_auth.js';
+import { parseShareLink, SharePasscodeRequired } from '../relay/share_auth.js';
 import { backoffDelay, classifyClose, FAST_FAIL } from './connection.js';
 import { LinkUnreachable, openLink } from './link.js';
 import {
@@ -53,6 +54,7 @@ export class ShareRelayConnection {
   }) {
     this.#url = url;
     this.#link = link;
+    try { this.broker = new BrokerSubscriber({agentId: (typeof link === 'string' ? parseShareLink(link) : link).agentId}); } catch { this.broker = null; }
     this.#passcode = passcode || '';
     this.#nickname = nickname || '';
     this.#WebSocket = WebSocket;
@@ -108,6 +110,7 @@ export class ShareRelayConnection {
 
   stop(reason = 'stopped', extra = {}) {
     this.#wake.reset();
+    this.broker?.close();
     this.#discardLink('localStop');
     this.#set({state: 'stopped', reason, retryAt: null, recovering: false, recoveryUntil: null, ...extra});
   }
@@ -154,6 +157,7 @@ export class ShareRelayConnection {
     const client = this.#client;
     const socket = this.#socket;
     this.#client = this.#socket = null;
+    this.broker?.reattachClient(null);
     if (client) client.close(ErrorCode.SHUTDOWN).catch(() => {});
     try { socket?.close(); } catch { /* already closed */ }
   }
@@ -205,6 +209,8 @@ export class ShareRelayConnection {
         makeClient: this.#makeClient,
         onClient: (made, socket) => {
           this.#client = made;
+          this.broker?.reattachClient(made);
+          for (const topic of ['share:session', 'share:messages', 'share:meta']) this.broker?.subscribe(topic).catch(() => {});
           this.#socket = socket;
           made.onclose = (code, info) => this.#ended(generation, made, code, info?.authenticated ?? false, true);
         },
@@ -274,7 +280,7 @@ export class ShareRelayConnection {
     if (generation !== this.#generation) return;
     this.#generation++;
     this.#stopTicks();
-    if (this.#client === client) this.#client = null;
+    if (this.#client === client) { this.#client = null; this.broker?.reattachClient(null); }
     try { this.#socket?.close(); } catch { /* closed */ }
     this.#socket = null;
     const reason = classifyShareClose(code, { authenticated, opened });

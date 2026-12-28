@@ -101,6 +101,11 @@ async function syncHiddenSummary(){
 }
 
 const REMOTE_BACKGROUND_REFRESH_MS=1200;
+// Keep list/approval events flowing; only a matching completed conversation read is quiet.
+function remoteMessageReadIsRecent(read,id,stamp,epoch,generation){
+  return !!(read&&stamp&&read.id===id&&read.stamp===stamp&&read.epoch===epoch
+    &&read.generation===generation&&Date.now()-read.at>=0&&Date.now()-read.at<1500)
+}
 let kickFast=false;
 
 function remoteBackgroundDelay(epoch){

@@ -1,0 +1,654 @@
+"""Isolated source publishing: real crypto, source protocol and CQRS read contracts."""
+import asyncio
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from tatai.remote import broker_crypto as bc, envelope
+from tatai.remote.agent import (AgentConnector, BrokerReady, BrokerDemandChanged, BrokerPullRequested,
+                                DeviceRecord, MemoryDeviceRegistry, SessionOpened, ShareSessionOpened)
+from tatai.remote.broker_publisher import BrokerPublisher, BrokerKeyStore
+from tatai.remote.constants import BrokerKind as K, BrokerScope, BrokerStatus, EnvelopeType as E, ErrorCode
+from tatai.remote.keys import Identity
+from tatai.remote.schedule import DirectionKeys, TrafficKeys
+from tatai.remote.session import SecureSession, ChannelKeyReceived
+from tatai.remote.share_store import ShareScope
+from tatai.remote.storage import StorageError
+
+SID = '0f8fad5b-d9cb-469f-a165-70867728950e'
+SID2 = '0f8fad5b-d9cb-469f-a165-70867728950f'
+A = b'a' * 32
+
+
+class KeyStoreTest(unittest.TestCase):
+    def test_private_atomic_persistence_and_independent_rotation(self):
+        with tempfile.TemporaryDirectory() as home:
+            store = BrokerKeyStore(home)
+            owner, share = store.get(), store.get('share:test')
+            self.assertEqual(os.stat(store.path).st_mode & 0o777, 0o600)
+            rotated = store.rotate()
+            self.assertEqual(rotated.key_epoch, owner.key_epoch + 1)
+            self.assertNotEqual(rotated.channel_key, owner.channel_key)
+            again = BrokerKeyStore(home)
+            self.assertEqual(again.get(), rotated)
+            self.assertEqual(again.get('share:test'), share)
+            self.assertFalse(list(Path(home, 'relay').glob('*.tmp')))
+
+    def test_bad_or_unsafe_file_refused(self):
+        with tempfile.TemporaryDirectory() as home:
+            store = BrokerKeyStore(home)
+            store.get()
+            Path(store.path).write_text('{"format":99}')
+            with self.assertRaises(StorageError):
+                BrokerKeyStore(home)
+            os.chmod(store.path, 0o644)
+            with self.assertRaises(StorageError):
+                BrokerKeyStore(home)
+
+    def test_failed_rotation_does_not_advertise_new_key(self):
+        with tempfile.TemporaryDirectory() as home:
+            store = BrokerKeyStore(home)
+            old = store.get()
+            with patch('tatai.remote.broker_publisher.write_private_file', side_effect=StorageError('failure', home)):
+                with self.assertRaises(StorageError):
+                    store.rotate()
+            self.assertEqual(store.get(), old)
+
+
+class Source:
+    agent_id = A
+    broker_enabled = True
+    link_state = 'ready'
+    def __init__(self):
+        self.sent = []
+        self.grants = []
+        self.channel_keys = []
+        self.purges = []
+        self.errors = []
+        self.owners = {1, 2, 3, 4, 5}
+        self.shares = {}
+    def active_owner_conn_ids(self):
+        return tuple(self.owners)
+    def active_share_conn_ids(self, share_id=None):
+        return tuple(i for i, s in self.shares.items() if share_id is None or s.share_id == share_id)
+    def grant_broker_channel(self, cid, channel):
+        self.grants.append((cid, channel))
+        return True
+    def send_channel_key(self, *args):
+        self.channel_keys.append(args)
+    def send_broker_pub(self, *args):
+        self.sent.append(args)
+        return True
+    def send_broker_purge(self, *args):
+        self.purges.append(args)
+    def send_broker_pull_err(self, *args):
+        self.errors.append(args)
+
+
+class Board:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.sessions = {SID: {'session_id': SID}, SID2: {'session_id': SID2}}
+        self.events = threading.Condition()
+        self.event_seq = 0
+        self.listeners = set()
+    def register_event_listener(self, cb):
+        self.listeners.add(cb)
+    def unregister_event_listener(self, cb):
+        self.listeners.discard(cb)
+
+
+class PublisherTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.source, self.board = Source(), Board()
+        self.source.owners.clear()
+        self.reads = Counter()
+        self.payloads = {'board:sessions': {'sessions': [
+            {'session_id': SID, 'status': 'running'}, {'session_id': SID2, 'status': 'idle'}],
+            'sessions_rev': '1', 'board_seq': 0}, 'board:summary': {'count': 2},
+            'board:approvals': {'approvals': []},
+            'share:session': {'session': {'session_id': SID}},
+            'share:messages': {'messages': []}, 'share:meta': {'session_id': SID}}
+        self.stamps = Counter()
+        self.publisher = BrokerPublisher(self.source, self.board, self.temp.name, 'token',
+                                          reader=self.read, stamp_reader=lambda t, s: self.stamps[t])
+        self.publisher.on_event(BrokerReady(True))
+        self.source.owners.update({1, 2, 3, 4, 5})
+        for cid in self.source.owners:
+            self.publisher.on_event(SessionOpened(cid, b'd' * 32, 3))
+        self.channel = self.publisher._channels[bc.owner_channel_id(A)]
+        self.publisher._refresh_index()
+
+    def read(self, topic, scope):
+        self.reads[topic] += 1
+        return self.payloads.get(topic, {'messages': []} if topic.endswith(':messages') else {'session_id': SID})
+
+    def demand(self, topic, count=5, channel=None):
+        channel = channel or self.channel
+        tid = bc.topic_id_for(channel.key.channel_key, topic)
+        self.publisher.on_event(BrokerDemandChanged(channel.id, count, [tid] if count else []))
+        return tid
+
+    def decode(self, publication, key=None):
+        cid, tid, seq, epoch, kind, blob = publication
+        key = key or self.publisher._channels[cid].key.channel_key
+        return json.loads(bc.open_broker_blob(key, A, cid, tid, epoch, seq, kind, blob))
+
+    def test_five_consumers_one_ciphertext_and_no_read_without_demand(self):
+        self.publisher.flush_once()
+        self.assertFalse(self.source.sent)
+        self.assertFalse(self.reads)
+        self.demand('board:summary')
+        self.publisher.flush_once()
+        self.assertEqual(len(self.source.sent), 1)
+        self.assertEqual(self.decode(self.source.sent[0]), {'count': 2})
+        self.demand('board:summary', 20)
+        self.publisher.flush_once()
+        self.assertEqual(len(self.source.sent), 1)
+        self.assertEqual(self.reads['board:summary'], 1)
+        self.demand('board:summary', 0)
+        self.publisher.board_changed()
+        self.publisher.flush_once()
+        self.assertEqual(len(self.source.sent), 1)
+        self.assertTrue(self.publisher.metrics()['sleeping'])
+
+    def test_board_list_true_delta_and_full_checkpoint(self):
+        self.demand('board:sessions')
+        self.publisher.flush_once()
+        self.source.sent.clear()
+        payload = self.payloads['board:sessions']
+        payload['sessions_rev'] = '2'
+        payload['sessions'][0]['title'] = 'new'
+        self.publisher.board_changed()
+        self.publisher.flush_once()
+        published = next(m for m in self.source.sent if m[1] == bc.topic_id_for(self.channel.key.channel_key, 'board:sessions'))
+        self.assertEqual(published[4], K.DELTA)
+        data = self.decode(published)
+        self.assertEqual(data['base_rev'], '1')
+        self.assertEqual(data['rev'], '2')
+        self.assertEqual(len(data['upserts']), 1)
+        self.assertEqual(data['order'], [SID, SID2])
+        topic = self.publisher._index[self.channel.id, published[1]][1]
+        topic.deltas = 63
+        payload['sessions_rev'] = '3'
+        self.publisher.board_changed()
+        self.publisher.flush_once()
+        published = next(m for m in reversed(self.source.sent) if m[1] == topic.id)
+        self.assertEqual(published[4], K.SNAPSHOT)
+
+    def test_append_only_delta_and_content_stamp_suppresses_repeat_reads(self):
+        name = 'session:' + SID + ':messages'
+        self.payloads[name] = {'messages': [{'role': 'user', 'text': 'one'}], 'stamp': '1'}
+        self.demand(name)
+        self.publisher.flush_once()
+        for _ in range(10):
+            self.publisher.board_changed()
+            self.publisher.flush_once()
+        self.assertEqual(self.reads[name], 1)
+        self.payloads[name]['messages'].append({'role': 'assistant', 'text': 'two'})
+        self.payloads[name]['stamp'] = '2'
+        self.stamps[name] += 1
+        self.publisher.board_changed()
+        self.publisher.flush_once()
+        self.assertEqual(self.source.sent[-1][4], K.DELTA)
+        data = self.decode(self.source.sent[-1])
+        self.assertEqual(data['base_count'], 1)
+        self.assertEqual(len(data['append']), 1)
+        self.payloads[name]['messages'][0]['text'] = 'edit'
+        self.stamps[name] += 1
+        self.publisher.board_changed()
+        self.publisher.flush_once()
+        self.assertEqual(self.source.sent[-1][4], K.SNAPSHOT)
+
+    def test_hot_prewarm_bounded_to_twelve_and_sleep_stops_work(self):
+        rows = [{'session_id': '00000000-0000-0000-0000-%012d' % i, 'status': 'running'} for i in range(25)]
+        self.board.sessions = {row['session_id']: row for row in rows}
+        self.payloads['board:sessions']['sessions'] = rows
+        self.demand('board:sessions')
+        self.publisher.flush_once()
+        self.assertEqual(self.publisher.metrics()['hot_sessions'], 12)
+        self.assertEqual(sum(n for topic, n in self.reads.items() if topic.endswith(':messages')), 12)
+        self.demand('board:sessions', 0)
+        reads = sum(self.reads.values())
+        self.publisher.flush_once()
+        self.assertEqual(sum(self.reads.values()), reads)
+
+    def test_cold_pull_singleflight_forces_snapshot_and_rejects_unknown(self):
+        name = 'session:' + SID + ':messages'
+        tid = bc.topic_id_for(self.channel.key.channel_key, name)
+        for _ in range(5):
+            self.publisher.on_event(BrokerPullRequested(self.channel.id, tid))
+        self.publisher.flush_once()
+        self.assertEqual(self.reads[name], 1)
+        self.assertEqual(self.source.sent[-1][4], K.SNAPSHOT)
+        self.publisher.on_event(BrokerPullRequested(self.channel.id, b'?' * 16))
+        self.publisher.flush_once()
+        self.assertEqual(self.source.errors[-1][-1], BrokerStatus.FORBIDDEN)
+
+    def test_share_isolation_rotation_and_broadcast_to_remaining_owners(self):
+        scope = ShareScope(b's' * 16, SID, 'view', 'readonly', 'guest')
+        self.source.shares[6] = scope
+        self.publisher.on_event(ShareSessionOpened(6, scope, 3))
+        share = self.publisher._channels[bc.share_channel_id(A, scope.share_id)]
+        wrong = bc.topic_id_for(share.key.channel_key, 'session:' + SID2 + ':messages')
+        self.publisher.on_event(BrokerPullRequested(share.id, wrong))
+        self.publisher.flush_once()
+        self.assertEqual(self.source.errors[-1], (share.id, wrong, 403))
+        self.demand('share:messages', 1, share)
+        self.publisher.flush_once()
+        self.assertEqual(self.decode(self.source.sent[-1]), {'messages': []})
+        old = self.channel.key
+        self.source.owners.remove(1)
+        before = len(self.source.channel_keys)
+        self.publisher.rotate_owner()
+        self.assertEqual(len(self.source.channel_keys) - before, 4)
+        self.assertNotEqual(self.channel.key.channel_key, old.channel_key)
+        self.assertEqual(share.key.key_epoch, 2)
+        self.assertIn((self.channel.id,), self.source.purges)
+        self.assertFalse(self.channel.demanded)
+        self.publisher.rotate_share(scope.share_id_str)
+        self.assertNotIn(share.id, self.publisher._channels)
+
+    def test_old_protocol_not_granted_and_reconnect_advances_epoch(self):
+        before = len(self.source.grants)
+        self.publisher.on_event(SessionOpened(8, b'x' * 32, 2))
+        self.assertEqual(len(self.source.grants), before)
+        self.demand('board:summary')
+        self.publisher.flush_once()
+        old = self.channel.key.key_epoch
+        # Ready can arrive after a new relay dial; the fake has no live sessions to replay.
+        self.source.owners.clear()
+        self.publisher.on_event(BrokerReady(True))
+        self.assertGreater(self.channel.key.key_epoch, old)
+        self.assertFalse(self.channel.demanded)
+        self.assertTrue(self.publisher.metrics()['sleeping'])
+
+    def test_rotation_during_read_discards_old_generation(self):
+        self.demand('board:summary')
+        old_read = self.publisher._reader
+        def read(topic, scope):
+            self.publisher.rotate_owner()
+            return old_read(topic, scope)
+        self.publisher._reader = read
+        self.publisher.flush_once()
+        self.assertFalse(self.source.sent)
+
+    def test_last_unsubscribe_cancels_queued_cold_read(self):
+        tid = self.demand('board:summary')
+        self.publisher.on_event(BrokerPullRequested(self.channel.id, tid))
+        self.demand('board:summary', 0)
+        self.publisher.flush_once()
+        self.assertFalse(self.source.sent)
+        self.assertFalse(self.reads)
+        self.assertEqual(self.publisher.metrics()['pending_pulls'], 0)
+
+    def test_precise_event_indexes_new_session_and_removes_deleted_session(self):
+        third = '0f8fad5b-d9cb-469f-a165-708677289510'
+        self.board.sessions[third] = {'session_id': third}
+        self.publisher.board_changed({third})
+        self.publisher.flush_once()
+        pair = (self.channel.id, bc.topic_id_for(self.channel.key.channel_key, 'session:' + third + ':messages'))
+        self.assertIn(pair, self.publisher._index)
+        del self.board.sessions[third]
+        self.publisher.board_changed({third})
+        self.publisher.flush_once()
+        self.assertNotIn(pair, self.publisher._index)
+
+    def test_failed_rotation_freezes_future_publishing(self):
+        self.demand('board:summary')
+        self.publisher.flush_once()
+        before = len(self.source.sent)
+        with patch.object(self.publisher.keys, 'rotate', side_effect=StorageError('failed', self.temp.name)):
+            with self.assertRaises(StorageError):
+                self.publisher.rotate_owner()
+        self.payloads['board:summary']['count'] = 3
+        self.publisher.board_changed()
+        self.publisher.flush_once()
+        self.assertEqual(len(self.source.sent), before)
+        self.assertFalse(self.publisher.metrics()['ready'])
+
+    def test_identity_reset_fences_old_pending_work(self):
+        self.demand('board:summary')
+        self.publisher.flush_once()
+        new_source = Source()
+        new_source.agent_id = b'n' * 32
+        self.publisher.replace_connector(new_source)
+        self.assertFalse(self.publisher._index)
+        self.assertFalse(self.publisher._ready)
+        self.assertEqual(self.publisher.metrics()['baseline_bytes'], 0)
+        new_source.owners.clear()
+        self.publisher.on_event(BrokerReady(True))
+        new_source.owners.add(1)
+        self.publisher.on_event(SessionOpened(1, b'd' * 32, 3))
+        self.assertIn(bc.owner_channel_id(new_source.agent_id), self.publisher._channels)
+        self.assertNotIn(self.channel.id, self.publisher._channels)
+
+    def test_online_idle_worker_does_not_scan_or_publish_for_seven_tenths(self):
+        name = 'session:' + SID + ':messages'
+        self.demand(name)
+        self.publisher.flush_once()
+        reads, sent = sum(self.reads.values()), len(self.source.sent)
+        with patch.object(self.publisher, 'flush_once', wraps=self.publisher.flush_once) as flush:
+            with patch.object(self.publisher, '_stamp', wraps=self.publisher._stamp) as stamp:
+                self.publisher.start()
+                try:
+                    # Wait longer than two former 250ms polling intervals, with a real live subscriber.
+                    self.assertFalse(threading.Event().wait(0.7))
+                    self.assertEqual(flush.call_count, 0)
+                    self.assertEqual(stamp.call_count, 0)
+                    self.assertEqual(sum(self.reads.values()), reads)
+                    self.assertEqual(len(self.source.sent), sent)
+                    woke = threading.Event()
+                    original = self.publisher.flush_once
+                    def run():
+                        original()
+                        woke.set()
+                    self.publisher.flush_once = run
+                    self.publisher.board_changed({SID})
+                    self.assertTrue(woke.wait(2))
+                finally:
+                    self.publisher.stop()
+
+    def test_lru_eviction_preserves_fingerprints_without_snapshot_ping_pong(self):
+        names = ['session:' + ('00000000-0000-0000-0000-%012d' % i) + ':messages' for i in range(6)]
+        for name in names:
+            sid = name.split(':')[1]
+            self.board.sessions[sid] = {'session_id': sid}
+            self.payloads[name] = {'messages': [{'text': 'x' * (3 * 1024 * 1024)}]}
+        self.publisher.board_changed()
+        self.publisher._refresh_index()
+        tids = [bc.topic_id_for(self.channel.key.channel_key, name) for name in names]
+        self.publisher.on_event(BrokerDemandChanged(self.channel.id, 5, tids))
+        self.publisher.flush_once()
+        topics = [self.publisher._index[self.channel.id, tid][1] for tid in tids]
+        self.assertTrue(any(topic.snapshot is None for topic in topics))
+        self.assertTrue(all(topic.stamp == 0 and len(topic.payload_hash) == 32 for topic in topics))
+        self.assertLessEqual(self.publisher.metrics()['baseline_bytes'], 16 * 1024 * 1024)
+        reads, sent = sum(self.reads.values()), len(self.source.sent)
+        for _ in range(3):
+            self.publisher.board_changed()
+            self.publisher.flush_once()
+        self.assertEqual(sum(self.reads.values()), reads)
+        self.assertEqual(len(self.source.sent), sent)
+        # Even without a usable stamp, identical payload hashes prohibit encryption/republication.
+        self.publisher._stamp_reader = lambda *args: None
+        with patch('tatai.remote.broker_publisher.bc.seal_broker_blob', side_effect=AssertionError('unchanged encrypted')):
+            self.publisher.board_changed()
+            self.publisher.flush_once()
+        self.assertEqual(len(self.source.sent), sent)
+        pair = (self.channel.id, tids[0])
+        self.publisher.on_event(BrokerPullRequested(*pair))
+        self.publisher.flush_once()  # Force recovery still returns a complete snapshot despite matching hash.
+        self.assertEqual(len(self.source.sent), sent + 1)
+        self.assertEqual(self.source.sent[-1][4], K.SNAPSHOT)
+        self.publisher._drop_baseline(self.channel, topics[0])
+        self.assertIsNone(topics[0].payload_hash)
+        self.assertIsNone(topics[0].stamp)
+
+    def test_worker_and_listener_lifecycle(self):
+        self.publisher.start()
+        self.assertEqual(len(self.board.listeners), 1)
+        self.publisher.stop()
+        self.assertFalse(self.board.listeners)
+
+
+class SourceProtocolTest(unittest.TestCase):
+    def setUp(self):
+        identity = Identity.generate()
+        self.agent = AgentConnector(identity, MemoryDeviceRegistry(), 'localhost', 'Mac')
+        self.agent.link_state = 'ready'
+    def test_cap_demand_pull_and_redial_fallback(self):
+        events = self.agent.receive(envelope.encode_broker_cap(1, 4194304, 16777216), 0)
+        self.assertIsInstance(events[0], BrokerReady)
+        events = self.agent.receive(envelope.encode_broker_demand(b'c' * 16, 5, (b't' * 16,)), 0)
+        self.assertEqual(events[0].subscriber_count, 5)
+        self.assertIsInstance(self.agent.receive(envelope.encode_broker_pull(b'c' * 16, b't' * 16), 0)[0], BrokerPullRequested)
+        self.agent.link_closed()
+        self.assertFalse(self.agent.broker_enabled)
+        self.assertFalse(self.agent.send_broker_pub(b'c' * 16, b't' * 16, 1, 1, 1, b'x'))
+    def test_channel_key_default_and_publication_auto_chunks(self):
+        self.agent.broker_enabled = True
+        keys = TrafficKeys(DirectionKeys(b'k' * 32, bytes(12)), DirectionKeys(b'k' * 32, bytes(12)))
+        agent = SecureSession('agent', keys, 3, 0)
+        peer = SecureSession('device', keys, 3, 0)
+        agent.accept('Mac', 0)
+        peer.receive(agent.data_to_send()[0], 0)
+        self.agent._conns[1] = SimpleNamespace(id=1, session=agent, device_id=b'd' * 32, share_scope=None)
+        self.assertTrue(self.agent.grant_broker_channel(1, b'c' * 16))
+        self.assertTrue(self.agent.send_channel_key(1, 1, b'c' * 16, 1, b'k' * 32))
+        frame = peer.receive(agent.data_to_send()[0], 0)[0]
+        self.assertIsInstance(frame, ChannelKeyReceived)
+        self.assertEqual(frame.flags, 1)
+        self.agent.send_broker_pub(b'c' * 16, b't' * 16, 1, 1, 1, b'x' * 40000)
+        pubs = [envelope.parse_envelope(raw) for raw in self.agent._out]
+        self.assertEqual([p.chunk_idx for p in pubs if p.type == E.BROKER_PUB], [0, 1, 2])
+    def test_legacy_source_ignores_broker_application_calls(self):
+        self.assertFalse(self.agent.grant_broker_channel(1, b'c' * 16))
+        self.assertFalse(self.agent.send_channel_key(1, 1, b'c' * 16, 1, b'k' * 32))
+
+
+class BoardNotificationTest(unittest.TestCase):
+    def test_slow_listener_does_not_block_mutation_and_can_unregister(self):
+        from tatai.core.board import Board as RealBoard
+        board = RealBoard.__new__(RealBoard)
+        board.events = threading.Condition()
+        board.event_seq = 0
+        entered, release, done = threading.Event(), threading.Event(), threading.Event()
+        def cb(sids):
+            entered.set()
+            release.wait(2)
+            done.set()
+        board.register_event_listener(cb)
+        try:
+            board.bump_event_seq(changed_sids={SID}, wake_watcher=False)
+            self.assertTrue(entered.wait(2))
+            board.bump_event_seq(changed_sids={SID2}, wake_watcher=False)
+            self.assertEqual(board.event_seq, 2)
+            self.assertFalse(done.is_set())
+        finally:
+            board.unregister_event_listener(cb)
+            release.set()
+            board._event_listener_thread.join(2)
+
+
+class TopicReadContractTest(unittest.TestCase):
+    def test_real_inprocess_auth_and_routing_not_mocked_dispatch(self):
+        from tatai.web.routes import broker_topic_snapshot
+        from tatai.web.handler import GET_ROUTES
+        from tatai.web import handler
+        board = Board()
+        board.token = 'test-board-token'
+        board.connector_token = 'test-connector-token'
+        board.auth = SimpleNamespace(enforce=True)
+        board.server_port = 38573
+        scope = ShareScope(b's' * 16, SID, 'view', 'readonly', 'guest')
+        board.share_store = lambda: SimpleNamespace(get_active_by_id_str=lambda _: scope)
+        def send(h, path, match):
+            p = h.current_principal()
+            h.send_json(200, {'messages': [], 'session': {'session_id': SID},
+                             'kind': p.kind, 'scope': p.share_session_id})
+        routes = [(lambda path: path == '/api/summary', send),
+                  (lambda path: path == '/api/share/session', send),
+                  (lambda path: path == '/api/sessions/' + SID + '/messages', send)]
+        with patch.object(handler, 'GET_ROUTES', routes):
+            own = broker_topic_snapshot(board, 'board:summary', board.connector_token, device_id=b'd' * 32)
+            shared = broker_topic_snapshot(board, 'share:messages', board.connector_token, share_scope=scope)
+            self.assertEqual(own['kind'], 'remote_device')
+            self.assertEqual(shared['kind'], 'share_guest')
+            self.assertEqual(shared['scope'], SID)
+            with self.assertRaises(LookupError):
+                broker_topic_snapshot(board, 'board:summary', 'wrong-token', device_id=b'd' * 32)
+
+    def test_meta_preserves_real_followup_route_wrapper_for_idle_and_inflight(self):
+        from tatai.web.routes import broker_topic_snapshot, get_followup
+        from tatai.web.inprocess import dispatch_inprocess
+        from tatai.web import handler
+        board = Board()
+        board.token, board.connector_token = 'test-board-token', 'test-connector-token'
+        board.auth = SimpleNamespace(enforce=True)
+        board.server_port = 38573
+        def other(h, path, match):
+            h.send_json(200, {'enabled': False})
+        import re
+        base = '/api/sessions/' + SID
+        routes = [(lambda path: re.fullmatch('/api/sessions/([^/]+)/followup', path), get_followup),
+                  (lambda path: path in {base + '/questions', base + '/confirmation', base + '/team'}, other)]
+        queued = [{'text': 'queued'}]
+        outbox = [{'id': 'pending'}]
+        for public in (None, {'status': 'running', 'queued_messages': queued}):
+            with self.subTest(public=public), patch.object(handler, 'GET_ROUTES', routes), \
+                 patch.object(handler.Handler, '_session_followup_payload', return_value=(public, outbox, True)), \
+                 patch.object(handler.Handler, '_public_queued_messages', return_value=queued):
+                data = broker_topic_snapshot(board, 'session:' + SID + ':meta', board.connector_token,
+                                             device_id=b'd' * 32)
+                expected = {'followup': public, 'queued_messages': queued, 'outbox': outbox}
+                self.assertEqual(data['followup'], expected)
+                response = dispatch_inprocess(board, 'GET', base + '/followup',
+                    [('Host', '127.0.0.1'), ('X-Tatai-Principal', 'remote-device'),
+                     ('X-Tatai-Device-Id', __import__('tatai.remote.wire', fromlist=['b64url_encode']).b64url_encode(b'd' * 32)),
+                     ('X-Tatai-Connector-Token', board.connector_token)], b'')
+                self.assertEqual(response.status, 200)
+                self.assertEqual(data['followup'], json.loads(response.body))
+
+    def test_topic_routes_use_correct_principal_and_exact_payload(self):
+        from tatai.web.routes import broker_topic_snapshot
+        from tatai.web.inprocess import InProcessResponse
+        from http.client import HTTPMessage
+        board, calls = Board(), []
+        def dispatch(server, method, target, headers, body, **kw):
+            calls.append((target, dict(headers)))
+            result = {'sessions': [{'session_id': SID}], 'sessions_rev': '1'} if target.startswith('/api/sessions?') else {'messages': [], 'followup': {}}
+            return InProcessResponse(200, HTTPMessage(), json.dumps(result).encode())
+        with patch('tatai.web.inprocess.dispatch_inprocess', side_effect=dispatch):
+            result = broker_topic_snapshot(board, 'board:sessions', 'token', device_id=b'd' * 32)
+            self.assertEqual(result['rev'], result['sessions_rev'])
+            self.assertEqual(result['board_seq'], 0)
+            broker_topic_snapshot(board, 'session:' + SID + ':messages', 'token', device_id=b'd' * 32)
+            self.assertTrue(calls[-1][0].endswith('?include_meta=1'))
+            scope = ShareScope(b's' * 16, SID, 'view', 'readonly', 'guest')
+            broker_topic_snapshot(board, 'share:meta', 'token', share_scope=scope)
+            for target, headers in calls[2:]:
+                self.assertEqual(headers['X-Tatai-Principal'], 'share-guest')
+                self.assertNotIn('X-Tatai-Device-Id', headers)
+                self.assertNotIn(SID2, target)
+            before = len(calls)
+            with self.assertRaises(PermissionError):
+                broker_topic_snapshot(board, 'board:sessions', 'token', share_scope=scope)
+            self.assertEqual(len(calls), before)
+
+
+
+class EndToEndSourceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_one_real_source_socket_five_authenticated_consumers_and_cached_replay(self):
+        from websockets.asyncio.client import connect
+        from tatai.remote.relay_server import RelayServer
+        from tatai.remote.handshake import DeviceHandshake
+        from tatai.remote.keys import SystemRandomness
+        from tatai.remote.schedule import device_id_for
+        relay = RelayServer(listen_port=0, relay_hosts=('localhost',))
+        await relay.start()
+        self.addAsyncCleanup(relay.stop)
+        registry = MemoryDeviceRegistry()
+        identity = Identity.generate()
+        source = AgentConnector(identity, registry, 'localhost', 'Mac')
+        devices = [Identity.generate() for _ in range(5)]
+        for device in devices:
+            registry.add(DeviceRecord(device_id_for(device.public_raw), device.public_raw, 'browser', 0))
+        with tempfile.TemporaryDirectory() as home:
+            board, reads = Board(), Counter()
+            def read(topic, scope):
+                reads[topic] += 1
+                return {'count': 2}
+            publisher = BrokerPublisher(source, board, home, 'token', reader=read)
+            base = 'ws://127.0.0.1:%d/v1/' % relay.bound_port
+            async with connect(base + 'agent', additional_headers={'X-Tower-Broker': '1'}) as wire:
+                source.link_opened()
+                source.receive(await wire.recv(), 0)
+                for raw in source.data_to_send():
+                    await wire.send(raw)
+                source.receive(await wire.recv(), 0)
+                for event in source.receive(await wire.recv(), 0):
+                    publisher.on_event(event)
+                async def source_recv():
+                    events = source.receive(await asyncio.wait_for(wire.recv(), 3), 0)
+                    for event in events:
+                        publisher.on_event(event)
+                    for raw in source.data_to_send():
+                        await wire.send(raw)
+                    return events
+                async def barrier():
+                    await wire.send(envelope.encode_ping(E.PING, bytes(8)))
+                    while True:
+                        raw = await asyncio.wait_for(wire.recv(), 3)
+                        if envelope.parse_envelope(raw).type == E.PONG:
+                            return
+                        for event in source.receive(raw, 0):
+                            publisher.on_event(event)
+                        for outgoing in source.data_to_send():
+                            await wire.send(outgoing)
+                clients, grants = [], []
+                try:
+                    for device in devices:
+                        client = await connect(base + 'client')
+                        clients.append(client)
+                        await client.send(envelope.encode_client_open(source.agent_id))
+                        await source_recv()  # CONN_OPEN
+                        opened = envelope.parse_envelope(await client.recv())
+                        flow = DeviceHandshake(source.agent_id, identity.public_raw, device, SystemRandomness())
+                        await client.send(envelope.encode_client_data(flow.start()))
+                        await source_recv()
+                        reply = envelope.parse_envelope(await client.recv())
+                        await client.send(envelope.encode_client_data(flow.receive_reply(reply.payload)))
+                        await source_recv()
+                        session = SecureSession('device', flow.result.keys, flow.result.version, 0)
+                        session.receive(envelope.parse_envelope(await client.recv()).payload, 0)
+                        event = session.receive(envelope.parse_envelope(await client.recv()).payload, 0)[0]
+                        self.assertIsInstance(event, ChannelKeyReceived)
+                        grants.append(event)
+                    await barrier()  # grants applied before subscribe
+                    self.assertFalse(reads)
+                    grant = grants[0]
+                    tid = bc.topic_id_for(grant.channel_key, 'board:summary')
+                    for client in clients:
+                        await client.send(envelope.encode_client_broker_sub(grant.channel_id, tid))
+                    # Each new subscriber count emits demand; only the first miss emits pull.
+                    while publisher.metrics()['pending_pulls'] == 0:
+                        await source_recv()
+                    await barrier()  # drain all simultaneous demands without publishing per consumer
+                    publisher.flush_once()
+                    for raw in source.data_to_send():
+                        await wire.send(raw)
+                    data = []
+                    for client in clients:
+                        obj = envelope.parse_envelope(await asyncio.wait_for(client.recv(), 3))
+                        sync = envelope.parse_envelope(await asyncio.wait_for(client.recv(), 3))
+                        self.assertEqual((obj.type, sync.status), (E.CLIENT_BROKER_DATA, 200))
+                        data.append(obj.payload)
+                        self.assertEqual(json.loads(bc.open_broker_blob(grant.channel_key, source.agent_id,
+                            obj.channel_id, obj.topic_id, obj.key_epoch, obj.seq, obj.kind, obj.payload)), {'count': 2})
+                    self.assertEqual(len(set(data)), 1)
+                    self.assertEqual((reads['board:summary'], publisher.metrics()['publications']), (1, 1))
+                    # Repeated cloud reads never touch source data; seq cursor gives no-data up-to-date.
+                    await clients[0].send(envelope.encode_client_broker_sub(grant.channel_id, tid, 1, 4))
+                    sync = envelope.parse_envelope(await asyncio.wait_for(clients[0].recv(), 3))
+                    self.assertEqual(sync.status, 0)
+                    self.assertEqual(reads['board:summary'], 1)
+                finally:
+                    for client in clients:
+                        await client.close()
+
+
+if __name__ == '__main__':
+    unittest.main()

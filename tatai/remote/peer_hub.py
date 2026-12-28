@@ -24,9 +24,11 @@ import time
 from urllib.parse import parse_qs, urlsplit
 import zlib
 
-from . import envelope
+from . import envelope, broker_crypto
 from .backend import available as crypto_available
 from .constants import (
+    BrokerGrantFlags, BrokerKind, BrokerScope, BrokerSubFlags, BrokerStatus,
+    MAX_BROKER_OBJECT_BYTES,
     EnvelopeType,
     ErrorCode,
     ID_SIZE,
@@ -44,6 +46,7 @@ from .keys import Identity, SystemRandomness
 from .link import RelayEndpoint, _websockets, verified_context, websockets_available
 from .session import (
     Accepted,
+    ChannelKeyReceived,
     DataReceived,
     PongReceived,
     ResponseReceived,
@@ -436,6 +439,11 @@ class _PeerWorker:
         self._mirror_write_epoch = 0
         self._connected_event = None
         self._window_event = None
+        self._broker_grant = None
+        self._broker_topics = OrderedDict()
+        self._broker_fetches = {}
+        self._broker_ready = asyncio.Event()
+
 
     def snapshot(self):
         with self._lock:
@@ -660,6 +668,7 @@ class _PeerWorker:
                 LOG.debug('peer %s connection error: %s', self.agent_id_str[:8], exc)
                 reason = 'unreachable'
             finally:
+                self._reset_broker()
                 self._session = None
                 self._ws = None
                 self._etag_cache.clear()
@@ -753,6 +762,7 @@ class _PeerWorker:
             self._set_state('connected', None)
             self._connected_event.set()
             await self._flush_session()
+            await self._broker_keys(events)
 
             self._sync_mirror_task()
 
@@ -773,8 +783,11 @@ class _PeerWorker:
                         if authenticated and env.code in (ErrorCode.REVOKED, ErrorCode.DEVICE_NOT_RECOGNIZED):
                             return 'revoked', connected_ok
                         return 'interrupted', connected_ok
+                    elif env.type in (EnvelopeType.CLIENT_BROKER_DATA, EnvelopeType.CLIENT_BROKER_SYNC):
+                        await self._broker_receive(env)
                     elif env.type == EnvelopeType.CLIENT_DATA:
                         evs = session.receive(env.payload, time.monotonic())
+                        await self._broker_keys(evs)
                         should_stop, close_reason = self._handle_session_events(evs, session)
                         await self._flush_session()
                         if self._window_event is not None:
@@ -911,6 +924,208 @@ class _PeerWorker:
                             pass
         return False, None
 
+    def _reset_broker(self):
+        with self._lock:
+            self._broker_grant = None
+            self._broker_topics.clear()
+            self._broker_ready.clear()
+            self._sessions_mirror = None
+            self._rev_history.clear()
+        for future in self._broker_fetches.values():
+            if not future.done():
+                future.set_result(None)
+        self._broker_fetches.clear()
+
+    async def _broker_keys(self, events):
+        for ev in events:
+            if not isinstance(ev, ChannelKeyReceived) or ev.scope != BrokerScope.OWNER:
+                continue
+            if ev.flags not in (BrokerGrantFlags.READ, BrokerGrantFlags.REVOKE):
+                raise RelayProtocolError(ErrorCode.PROTOCOL_ERROR, 'invalid channel flags')
+            old = self._broker_grant
+            if old and ev.key_epoch < old.key_epoch:
+                continue
+            if old and ev.flags == BrokerGrantFlags.READ and (old.channel_id, old.key_epoch, old.channel_key) == (ev.channel_id, ev.key_epoch, ev.channel_key):
+                continue
+            if old:
+                for state in self._broker_topics.values():
+                    if state['subscribed']:
+                        try:
+                            await self._ws.send(envelope.encode_client_broker_sub(
+                                old.channel_id, state['id'], 0, BrokerSubFlags.UNSUBSCRIBE))
+                        except Exception:
+                            pass
+            self._reset_broker()
+            self._set_mirror_live(False)
+            if ev.flags == BrokerGrantFlags.REVOKE:
+                continue
+            self._broker_grant = ev
+            self._broker_ready.set()
+            self._cancel_mirror_tasks()
+            if self._mirror_enabled:
+                for topic in ('board:summary', 'board:sessions'):
+                    await self._broker_sub(topic, BrokerSubFlags.SUBSCRIBE)
+
+    async def _broker_sub(self, topic, flags, *, reset=False):
+        grant = self._broker_grant
+        if grant is None:
+            return
+        state = self._broker_topics.get(topic)
+        if state is None:
+            if len(self._broker_topics) >= 32:
+                victim = next((name for name, item in self._broker_topics.items()
+                               if not item['subscribed'] and name not in self._broker_fetches), None)
+                if victim is None:
+                    raise PeerError('远程缓存已满', status=503)
+                self._broker_topics.pop(victim)
+            state = {'id': broker_crypto.topic_id_for(grant.channel_key, topic),
+                     'seq': 0, 'doc': None, 'chunks': {}, 'subscribed': False}
+            self._broker_topics[topic] = state
+        if flags == BrokerSubFlags.SUBSCRIBE and state['subscribed'] and not reset:
+            return
+        await self._ws.send(envelope.encode_client_broker_sub(
+            grant.channel_id, state['id'], 0 if reset else state['seq'], flags))
+        if flags != BrokerSubFlags.FETCH_ONCE:
+            state['subscribed'] = flags == BrokerSubFlags.SUBSCRIBE
+
+    @staticmethod
+    def _broker_path(path):
+        parsed = urlsplit(path)
+        params = parse_qs(parsed.query, keep_blank_values=True)
+        if parsed.path == '/api/summary' and not params:
+            return 'board:summary'
+        if parsed.path == '/api/sessions':
+            if (params.keys() - {'detail', 'include_archived', 'since_rev'}
+                    or params.get('include_archived') not in (['0'], ['false'], ['no'])
+                    or params.get('detail', ['slim']) != ['slim']):
+                return None
+            return 'board:sessions'
+        match = re.fullmatch(r'/api/sessions/([a-zA-Z0-9-]+)/messages', parsed.path)
+        if match and not (params.keys() - {'include_meta'}) and params.get('include_meta', ['1']) == ['1']:
+            return 'session:' + match[1] + ':messages'
+        match = re.fullmatch(r'/api/sessions/([a-zA-Z0-9-]+)/meta', parsed.path)
+        if match and not params:
+            return 'session:' + match[1] + ':meta'
+        return None
+
+    async def _broker_get(self, topic, timeout):
+        state = self._broker_topics.get(topic)
+        if state and state['doc'] is not None and state['subscribed']:
+            with self._lock:
+                return state['doc']
+        future = self._broker_fetches.get(topic)
+        if future is None:
+            future = asyncio.get_running_loop().create_future()
+            self._broker_fetches[topic] = future
+            try:
+                await self._broker_sub(topic, BrokerSubFlags.SUBSCRIBE if self._viewer_active else BrokerSubFlags.FETCH_ONCE)
+            except BaseException:
+                self._broker_fetches.pop(topic, None)
+                future.cancel()
+                raise
+            def expire():
+                if not future.done():
+                    future.set_result(None)
+            timer = asyncio.get_running_loop().call_later(timeout, expire)
+            def finished(done):
+                timer.cancel()
+                if self._broker_fetches.get(topic) is done:
+                    self._broker_fetches.pop(topic, None)
+            future.add_done_callback(finished)
+        try:
+            return await asyncio.wait_for(asyncio.shield(future), timeout)
+        finally:
+            if future.done() and self._broker_fetches.get(topic) is future:
+                self._broker_fetches.pop(topic, None)
+
+    async def _broker_receive(self, env):
+        grant = self._broker_grant
+        if grant is None or env.channel_id != grant.channel_id:
+            return
+        found = next(((name, item) for name, item in self._broker_topics.items()
+                      if item['id'] == env.topic_id), None)
+        if found is None:
+            return
+        topic, state = found
+        future = self._broker_fetches.get(topic)
+        if env.type == EnvelopeType.CLIENT_BROKER_SYNC:
+            if future and not future.done():
+                if env.status == BrokerStatus.UP_TO_DATE and state['doc'] is not None:
+                    future.set_result(state['doc'])
+                elif env.status not in (BrokerStatus.SENT, BrokerStatus.UP_TO_DATE):
+                    future.set_result(None)
+            return
+        if env.key_epoch != grant.key_epoch or (state['doc'] is not None and env.seq <= state['seq']):
+            return
+        signature = (env.seq, env.kind, env.chunk_cnt)
+        if state.get('assembly') != signature:
+            state['assembly'] = signature
+            state['chunks'] = {}
+        chunks = state['chunks']
+        if env.chunk_idx in chunks:
+            if chunks[env.chunk_idx] != env.payload:
+                raise RelayProtocolError(ErrorCode.PROTOCOL_ERROR, 'conflicting broker chunk')
+            return
+        if sum(map(len, chunks.values())) + len(env.payload) > MAX_BROKER_OBJECT_BYTES:
+            raise RelayProtocolError(ErrorCode.MESSAGE_TOO_LARGE, 'broker object too large')
+        chunks[env.chunk_idx] = env.payload
+        if len(chunks) != env.chunk_cnt:
+            return
+        blob = broker_crypto.reassemble_broker_chunks(chunks[i] for i in range(env.chunk_cnt))
+        state['chunks'] = {}
+        state['assembly'] = None
+        try:
+            doc = json.loads(broker_crypto.open_broker_blob(grant.channel_key, self.agent_id,
+                grant.channel_id, env.topic_id, env.key_epoch, env.seq, env.kind, blob))
+            if not isinstance(doc, dict):
+                raise ValueError('invalid broker payload')
+            if env.kind == BrokerKind.DELTA:
+                prior = state['doc']
+                if prior is None or env.seq != state['seq'] + 1:
+                    raise ValueError('missing broker baseline')
+                if topic == 'board:sessions':
+                    if doc.get('base_rev') != prior.get('rev', prior.get('sessions_rev')):
+                        raise ValueError('invalid list baseline')
+                    rows = _indexed_rows(prior['sessions'])
+                    for sid in doc.get('removed', []):
+                        rows.pop(sid, None)
+                    rows.update(_indexed_rows(doc['upserts']))
+                    order = doc.get('order', list(rows))
+                    if len(order) != len(rows) or set(order) != set(rows):
+                        raise ValueError('invalid broker order')
+                    doc = {**prior, **doc, 'sessions': [rows[sid] for sid in order]}
+                elif topic.endswith(':messages'):
+                    if doc.get('base_count') != len(prior['messages']):
+                        raise ValueError('invalid message baseline')
+                    doc = {**prior, **doc, 'messages': prior['messages'] + doc['append']}
+                else:
+                    raise ValueError('unsupported broker delta')
+                for field in ('delta', 'base_rev', 'base_count', 'append', 'upserts', 'removed', 'order'):
+                    doc.pop(field, None)
+            mirror = _normalize_mirror(doc, None, bare=False) if topic == 'board:sessions' else None
+        except (ValueError, KeyError, TypeError):
+            await self._broker_sub(topic, BrokerSubFlags.SUBSCRIBE if state['subscribed'] else BrokerSubFlags.FETCH_ONCE, reset=True)
+            return
+        with self._lock:
+            state['doc'], state['seq'] = doc, env.seq
+            if mirror is not None:
+                self.last_sync_at = time.time()
+                mirror.update(dirty=False, synced_at=self.last_sync_at, synced_monotonic=time.monotonic(),
+                              remote_path=ACTIVE_SESSIONS_PATH, remote_etag=None)
+                self._sessions_mirror = mirror
+                self._mirror_rev += 1
+                if mirror['remote_rev']:
+                    self._rev_history[mirror['remote_rev']] = (mirror['order'], mirror['hashes'])
+                    if len(self._rev_history) > MIRROR_REV_HISTORY:
+                        self._rev_history.popitem(last=False)
+                self.metrics = dict(zip(('total', 'running', 'unread', 'pending', 'attention'), mirror['metrics']))
+        if topic == 'board:summary':
+            self._ingest_summary_metrics(_sessions_json(doc))
+        if future and not future.done():
+            future.set_result(doc)
+        self._set_mirror_live(True)
+        self._notify_change()
+
     @staticmethod
     def _append_response_data(st, data, end_stream):
         remaining = MAX_RESPONSE_BODY - len(st.body)
@@ -969,6 +1184,27 @@ class _PeerWorker:
         self._notify_change()
 
     async def _mirror_loop(self, session):
+        if session.version >= 3:
+            try:
+                await asyncio.wait_for(self._broker_ready.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
+        if self._broker_grant is not None:
+            grant = self._broker_grant
+            for topic in ('board:summary', 'board:sessions'):
+                await self._broker_sub(topic, BrokerSubFlags.SUBSCRIBE)
+            try:
+                await asyncio.Future()
+            finally:
+                if self._broker_grant is grant and self._ws is not None:
+                    for topic, state in list(self._broker_topics.items()):
+                        if not state['subscribed']:
+                            continue
+                        try:
+                            await self._broker_sub(topic, BrokerSubFlags.UNSUBSCRIBE)
+                        except Exception:
+                            pass
+            return
         self._invalidate_mirror()
         self._mirror_wake.set()
         refresh = asyncio.create_task(self._refresh_mirror_loop(session))
@@ -1209,6 +1445,23 @@ class _PeerWorker:
             self._invalidate_mirror()
         try:
             session = await self._ensure_connected(timeout=min(8.0, timeout))
+            topic = self._broker_path(path_with_query) if method == 'GET' and not body else None
+            if topic and self._broker_grant is not None:
+                doc = await self._broker_get(topic, timeout)
+                if doc is not None:
+                    parsed = urlsplit(path_with_query)
+                    params = parse_qs(parsed.query)
+                    if topic == 'board:sessions' and params.get('since_rev'):
+                        response = self._local_mirror_response(self._sessions_mirror, 'active',
+                                                               params['since_rev'][0], headers)
+                        if response is not None:
+                            return response
+                    response, tag = _encoded_mirror(doc)
+                    from tatai.web.handler import _etag_matches
+                    request_tag = next((v for k, v in headers if k.lower() == 'if-none-match'), None)
+                    out_headers = (('content-type', 'application/json'), ('etag', tag),
+                                   ('x-tower-broker', 'hit'), ('cache-control', 'no-store'))
+                    return (304, out_headers, b'') if _etag_matches(request_tag, tag) else (200, out_headers, response)
             query = _mirror_query(path_with_query) if method == 'GET' and not body and self._viewer_active else None
             if query is not None:
                 kind, client_rev = query
@@ -1233,6 +1486,12 @@ class _PeerWorker:
                 self._invalidate_mirror()
                 if not self._mirror_writes:
                     self._writes_finished.set()
+                if self._broker_grant is not None:
+                    for topic, state in list(self._broker_topics.items()):
+                        state['doc'] = None
+                        state['seq'] = 0
+                        if state['subscribed']:
+                            await self._broker_sub(topic, BrokerSubFlags.SUBSCRIBE, reset=True)
                 if self._mirror_enabled:
                     self._mirror_wake.set()
             self._end_demand()

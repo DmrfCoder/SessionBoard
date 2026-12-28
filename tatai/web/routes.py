@@ -3745,3 +3745,73 @@ def post_concurrency_settings_route(self, path, match):
 GET_ROUTES.insert(0, (lambda path: path == '/api/runtime-metrics', get_runtime_metrics))
 GET_ROUTES.insert(0, (lambda path: path == '/api/concurrency/settings', get_concurrency_settings_route))
 POST_ROUTES.insert(0, (lambda path: path == '/api/concurrency/settings', post_concurrency_settings_route))
+
+
+def broker_topic_snapshot(server, topic, connector_token, *, device_id=None, share_scope=None):
+    """Finite Broker reads reuse the HTTP auth/routing/serialization contracts, without sockets.
+
+    A share channel is never dispatched as owner, including its metadata subrequests.
+    """
+    from tatai.remote.constants import MAX_BROKER_OBJECT_BYTES
+    from tatai.remote.share_store import UUID_RE
+    from tatai.remote.wire import b64url_encode
+    from tatai.web.inprocess import dispatch_inprocess
+
+    if share_scope is not None:
+        if topic not in {'share:session', 'share:messages', 'share:meta'}:
+            raise PermissionError('share topic forbidden')
+        sid = share_scope.session_id
+        headers = [('X-Tatai-Principal', 'share-guest'),
+                   ('X-Tatai-Share-Id', share_scope.share_id_str),
+                   ('X-Tatai-Guest-Name', b64url_encode('访客'.encode())),
+                   ('X-Tatai-Connector-Token', connector_token)]
+    else:
+        if device_id is None:
+            raise PermissionError('owner device required')
+        headers = [('X-Tatai-Principal', 'remote-device'),
+                   ('X-Tatai-Device-Id', b64url_encode(device_id)),
+                   ('X-Tatai-Connector-Token', connector_token)]
+        sid = None
+        if topic.startswith('session:'):
+            parts = topic.split(':')
+            if len(parts) != 3 or not UUID_RE.fullmatch(parts[1]) or parts[2] not in {'messages', 'meta'}:
+                raise PermissionError('invalid session topic')
+            sid = parts[1]
+        elif topic not in {'board:summary', 'board:sessions', 'board:approvals'}:
+            raise PermissionError('owner topic forbidden')
+
+    headers.insert(0, ('Host', paths.HOST))
+
+    def read(target, optional=False):
+        response = dispatch_inprocess(server, 'GET', target, headers, b'',
+                                      max_response_bytes=MAX_BROKER_OBJECT_BYTES)
+        if response.status != 200:
+            if optional and response.status in {403, 404}:
+                return None
+            raise LookupError(response.status)
+        return json.loads(response.body)
+
+    if topic == 'board:summary':
+        return read('/api/summary')
+    if topic == 'board:sessions':
+        result = read('/api/sessions?detail=slim&include_archived=0')
+        # Some older HTTP serializers omit the revision on non-fast paths.
+        result['sessions_rev'] = result.get('sessions_rev') or sha256(
+            json.dumps(result.get('sessions', []), sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:24]
+        result['rev'] = result['sessions_rev']
+        result['board_seq'] = getattr(server, 'event_seq', 0)
+        return result
+    if topic == 'board:approvals':
+        return read('/api/approvals?state=pending')
+    if topic == 'share:session':
+        return read('/api/share/session')
+    if topic.endswith(':messages'):
+        suffix = '' if share_scope else '?include_meta=1'
+        return read('/api/sessions/' + sid + '/messages' + suffix)
+    base = '/api/sessions/' + sid
+    followup = read(base + '/followup')
+    return {'session_id': sid, 'questions': read(base + '/questions'),
+            'followup': followup,
+            'confirmation': None if share_scope else read(base + '/confirmation', optional=True),
+            'team': (read('/api/share/session').get('session', {}).get('team') if share_scope
+                     else read(base + '/team', optional=True))}

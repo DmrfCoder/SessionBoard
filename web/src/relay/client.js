@@ -2,10 +2,10 @@
 // encrypted session. Network-agnostic: the caller supplies `link` ({ send(bytes), close(code) }) and feeds
 // every incoming WebSocket message to `receive(bytes)`; `linkClosed(code)` reports a closed socket.
 
-import { CLIENT_LINK_PING_SECONDS, EnvelopeType, ErrorCode, HEARTBEAT_SECONDS, InnerType, SUPPORTED_VERSIONS } from './constants.js';
-import { b64urlDecode, b64urlEncode, concat, toBytes } from './bytes.js';
+import { BrokerGrantFlags, BrokerSubFlags, CLIENT_LINK_PING_SECONDS, EnvelopeType, ErrorCode, HEARTBEAT_SECONDS, InnerType, SUPPORTED_VERSIONS } from './constants.js';
+import { b64urlDecode, b64urlEncode, concat, toBytes, toHex } from './bytes.js';
 import { constantTimeEqual, generateIdentity, identityFromKeys, systemRandomness } from './crypto.js';
-import { encodeClientData, encodeClientOpen, encodeClientOpenSlug, encodePing, parseEnvelope } from './envelope.js';
+import { encodeClientBrokerSub, encodeClientData, encodeClientOpen, encodeClientOpenSlug, encodePing, parseEnvelope } from './envelope.js';
 import { RelayProtocolError } from './errors.js';
 import { DeviceHandshake } from './handshake.js';
 import { parseAlert, peekType } from './messages.js';
@@ -182,9 +182,10 @@ export class RelayClient {
   #inbox = []; #waiters = []; #opened = null; #accept = null;
   #session = null; #streams = new Map(); #linkClosed = false; #lastLinkSend = 0; #linkPings = 0n; #progress = [];
 
+  #brokerChannels = new Map(); #brokerEpochs = new Map(); #channelKeyWork = [];
   #lastPeerFrameAt = -Infinity; #probe = null;
 
-  constructor({ link, store, randomness = systemRandomness, versions = SUPPORTED_VERSIONS, clock = () => Date.now() / 1000 }) {
+  constructor({ link, store, randomness = systemRandomness, versions = SUPPORTED_VERSIONS, clock = () => Date.now() / 1000, onChannelKey = null, onBrokerEnvelope = null }) {
     this.#link = link;
     this.#store = store;
     this.#randomness = randomness;
@@ -193,6 +194,8 @@ export class RelayClient {
     this.phase = 'idle';
     this.closeCode = null;
     this.onclose = null;
+    this.onChannelKey = onChannelKey;
+    this.onBrokerEnvelope = onBrokerEnvelope;
   }
 
   get version() { return this.#session?.version ?? 1; }
@@ -237,6 +240,14 @@ export class RelayClient {
         return;
       case EnvelopeType.PONG:
         return;
+      case EnvelopeType.CLIENT_BROKER_DATA:
+      case EnvelopeType.CLIENT_BROKER_SYNC: {
+        const grant = this.#brokerChannels.get(toHex(envelope.channelId));
+        if (this.phase !== 'session' || this.version < 3 || !grant) throw new RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'unauthorized broker envelope');
+        if (envelope.keyEpoch !== undefined && envelope.keyEpoch !== grant.keyEpoch) return;
+        await this.onBrokerEnvelope?.(envelope);
+        return;
+      }
       case EnvelopeType.CLIENT_DATA:
         await this.#onInner(envelope.payload);
         return;
@@ -264,6 +275,7 @@ export class RelayClient {
     }
     await this.#flush();
     this.#dispatch(events);
+    await Promise.all(this.#channelKeyWork.splice(0));
     this.#wakeProgress();
   }
 
@@ -292,6 +304,9 @@ export class RelayClient {
     this.#opened = this.#accept = null;
     for (const stream of this.#streams.values()) stream.fail(err);
     this.#streams.clear();
+    for (const grant of this.#brokerChannels.values()) grant.channelKey.fill(0);
+    this.#brokerChannels.clear();
+    this.#brokerEpochs.clear();
     this.#wakeProgress();
     if (!this.#linkClosed) {
       this.#linkClosed = true;
@@ -332,6 +347,18 @@ export class RelayClient {
       if (event.type === 'accepted') {
         this.#accept?.resolve({ agentName: event.agentName, maxStreams: event.maxStreams, heartbeat: event.heartbeat, agentTimeMs: event.agentTimeMs });
         this.#accept = null;
+      } else if (event.type === 'channelKey') {
+        const id = toHex(event.channelId), previous = this.#brokerChannels.get(id), latest = this.#brokerEpochs.get(id);
+        if (latest && (event.keyEpoch < latest.keyEpoch || (latest.revoked && event.keyEpoch === latest.keyEpoch))) continue;
+        if (previous && (previous.scope !== event.scope || (!(event.flags & BrokerGrantFlags.REVOKE) && event.keyEpoch === previous.keyEpoch && !constantTimeEqual(previous.channelKey, event.channelKey)))) {
+          throw new RelayProtocolError(ErrorCode.PROTOCOL_ERROR, 'inconsistent broker channel key');
+        }
+        this.#brokerEpochs.set(id, { keyEpoch: event.keyEpoch, revoked: Boolean(event.flags & BrokerGrantFlags.REVOKE) });
+        previous?.channelKey.fill(0);
+        if (event.flags & BrokerGrantFlags.REVOKE) this.#brokerChannels.delete(id);
+        else this.#brokerChannels.set(id, { keyEpoch: event.keyEpoch, channelKey: event.channelKey.slice(), scope: event.scope });
+        // Callback work is sequenced before processing the next outer envelope.
+        this.#channelKeyWork.push(Promise.resolve(this.onChannelKey?.(event)));
       } else if (event.type === 'response') {
         this.#streams.get(event.streamId)?.onResponse(event);
         if (event.endStream) this.#streams.delete(event.streamId);
@@ -358,6 +385,13 @@ export class RelayClient {
   }
 
   // ----- public API ---------------------------------------------------------------------------------------
+
+  sendBrokerSub(channelId, topicId, sinceSeq = 0n, flags = BrokerSubFlags.SUBSCRIBE) {
+    if (this.phase !== 'session' || this.version < 3 || this.#linkClosed || !this.#brokerChannels.has(toHex(channelId))) {
+      throw new RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'broker channel not authorized');
+    }
+    this.#send(encodeClientBrokerSub(channelId, topicId, sinceSeq, flags));
+  }
 
   async open(agentId) {
     if (this.phase !== 'idle') throw new TypeError('link already opened');

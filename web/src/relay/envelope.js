@@ -1,10 +1,11 @@
 // The relay-visible outer envelope and the agent's signed relay challenge (mirrors tatai/remote/envelope.py).
 
 import {
+  BrokerKind, BrokerSubFlags, BROKER_CHANNEL_ID_SIZE, BROKER_TOPIC_ID_SIZE, MAX_BROKER_CHUNK_BYTES, MAX_BROKER_DEMAND_TOPICS,
   ENVELOPE_VERSION, EnvelopeType, ErrorCode, ID_SIZE, MAX_ENVELOPE_SIZE, MAX_SLUG_BYTES, MIN_SLUG_BYTES,
   NONCE_SIZE, PING_SIZE, PUBLIC_KEY_SIZE, RELAY_AUTH_LABEL, RESERVED_SLUGS, SIGNATURE_SIZE,
 } from './constants.js';
-import { Reader, asciiBytes, concat, toBytes, u8, u16, u32 } from './bytes.js';
+import { Reader, asciiBytes, concat, toBytes, u8, u16, u32, u64 } from './bytes.js';
 import { ecdsaVerify } from './crypto.js';
 import { RelayProtocolError } from './errors.js';
 import { agentIdFor } from './schedule.js';
@@ -97,6 +98,31 @@ export function parseEnvelope(data) {
     case EnvelopeType.CLIENT_OPEN_SLUG: envelope = { type, slug: readSlug(reader) }; break;
     case EnvelopeType.CLIENT_OPENED: envelope = { type }; break;
     case EnvelopeType.CLIENT_SLUG_OPENED: envelope = { type, agentId: reader.take(ID_SIZE) }; break;
+    case EnvelopeType.BROKER_CAP:
+      envelope = { type, flags: reader.u32(), maxObjectBytes: reader.u32(), maxAgentCacheBytes: reader.u32() }; break;
+    case EnvelopeType.BROKER_GRANT:
+      envelope = { type, connId: reader.u32(), channelId: reader.take(16), flags: reader.u8() };
+      if (![1, 2].includes(envelope.flags)) throw brokerError('invalid grant flags'); break;
+    case EnvelopeType.BROKER_PUB:
+    case EnvelopeType.CLIENT_BROKER_DATA:
+      envelope = { type, channelId: reader.take(16), topicId: reader.take(16), seq: reader.u64(), keyEpoch: reader.u64(),
+        kind: reader.u8(), chunkIdx: reader.u16(), chunkCnt: reader.u16(), payload: reader.rest() };
+      checkChunk(envelope.kind, envelope.chunkIdx, envelope.chunkCnt, envelope.payload); break;
+    case EnvelopeType.BROKER_PURGE:
+    case EnvelopeType.BROKER_PULL:
+      envelope = { type, channelId: reader.take(16), topicId: reader.take(16) }; break;
+    case EnvelopeType.BROKER_DEMAND: {
+      const channelId = reader.take(16), subscriberCount = reader.u16(), topicCount = reader.u16();
+      if (topicCount > MAX_BROKER_DEMAND_TOPICS) throw brokerError('too many demand topics');
+      envelope = { type, channelId, subscriberCount, topicIds: Array.from({ length: topicCount }, () => reader.take(16)) }; break;
+    }
+    case EnvelopeType.BROKER_PULL_ERR:
+      envelope = { type, channelId: reader.take(16), topicId: reader.take(16), code: reader.u16() }; break;
+    case EnvelopeType.CLIENT_BROKER_SUB:
+      envelope = { type, channelId: reader.take(16), topicId: reader.take(16), sinceSeq: reader.u64(), flags: reader.u8() };
+      checkSubFlags(envelope.flags); break;
+    case EnvelopeType.CLIENT_BROKER_SYNC:
+      envelope = { type, channelId: reader.take(16), topicId: reader.take(16), latestSeq: reader.u64(), status: reader.u16() }; break;
     default: throw new RelayProtocolError(ErrorCode.PROTOCOL_ERROR, 'unknown envelope type');
   }
   reader.end();
@@ -133,3 +159,59 @@ export async function verifyRelayAuth(relayHost, nonce, agentPublic, signature) 
   if (!valid) throw new RelayProtocolError(ErrorCode.AGENT_AUTH_FAILED, 'relay challenge signature invalid');
   return agentId;
 }
+
+const brokerError = (detail) => new RelayProtocolError(ErrorCode.PROTOCOL_ERROR, detail);
+const fixedId = (value, size) => {
+  const bytes = toBytes(value);
+  if (bytes.length !== size) throw brokerError('invalid broker identifier');
+  return bytes;
+};
+const channel = (value) => fixedId(value, BROKER_CHANNEL_ID_SIZE);
+const topic = (value) => fixedId(value, BROKER_TOPIC_ID_SIZE);
+const uint64 = (value) => {
+  if (typeof value !== 'bigint' && !Number.isSafeInteger(value)) throw brokerError('unsafe broker sequence');
+  return u64(value);
+};
+function checkBits(flags, mask) {
+  if (!Number.isInteger(flags) || flags <= 0 || (flags & ~mask)) throw brokerError('invalid broker flags');
+}
+function checkSubFlags(flags) {
+  checkBits(flags, 7);
+  if ((flags & BrokerSubFlags.UNSUBSCRIBE) && flags !== BrokerSubFlags.UNSUBSCRIBE) throw brokerError('conflicting subscription flags');
+}
+function checkChunk(kind, idx, cnt, payload) {
+  if (!Object.values(BrokerKind).includes(kind)) throw brokerError('invalid broker kind');
+  if (!Number.isInteger(cnt) || cnt < 1 || cnt > 65535 || !Number.isInteger(idx) || idx < 0 || idx >= cnt) throw brokerError('invalid broker chunk');
+  if (toBytes(payload).length > MAX_BROKER_CHUNK_BYTES) throw new RelayProtocolError(ErrorCode.MESSAGE_TOO_LARGE, 'broker chunk too large');
+}
+function brokerEnvelope(type, ...parts) {
+  const bytes = concat(head(type), ...parts);
+  if (bytes.length > MAX_ENVELOPE_SIZE) throw new RelayProtocolError(ErrorCode.MESSAGE_TOO_LARGE, 'envelope too large');
+  return bytes;
+}
+export const encodeBrokerCap = (flags, maxObjectBytes, maxAgentCacheBytes) =>
+  brokerEnvelope(EnvelopeType.BROKER_CAP, u32(flags), u32(maxObjectBytes), u32(maxAgentCacheBytes));
+export function encodeBrokerGrant(connId, channelId, flags) {
+  if (![1, 2].includes(flags)) throw brokerError('invalid grant flags');
+  return brokerEnvelope(EnvelopeType.BROKER_GRANT, u32(connId), channel(channelId), u8(flags));
+}
+function encodeBrokerChunk(type, channelId, topicId, seq, keyEpoch, kind, chunkIdx, chunkCnt, payload) {
+  checkChunk(kind, chunkIdx, chunkCnt, payload);
+  return brokerEnvelope(type, channel(channelId), topic(topicId), uint64(seq), uint64(keyEpoch), u8(kind), u16(chunkIdx), u16(chunkCnt), payload);
+}
+export const encodeBrokerPub = (...args) => encodeBrokerChunk(EnvelopeType.BROKER_PUB, ...args);
+export const encodeClientBrokerData = (...args) => encodeBrokerChunk(EnvelopeType.CLIENT_BROKER_DATA, ...args);
+export const encodeBrokerPurge = (channelId, topicId = new Uint8Array(16)) => brokerEnvelope(EnvelopeType.BROKER_PURGE, channel(channelId), topic(topicId));
+export function encodeBrokerDemand(channelId, subscriberCount, topicIds) {
+  const ids = Array.from(topicIds, topic);
+  if (ids.length > MAX_BROKER_DEMAND_TOPICS) throw brokerError('too many demand topics');
+  return brokerEnvelope(EnvelopeType.BROKER_DEMAND, channel(channelId), u16(subscriberCount), u16(ids.length), ...ids);
+}
+export const encodeBrokerPull = (channelId, topicId) => brokerEnvelope(EnvelopeType.BROKER_PULL, channel(channelId), topic(topicId));
+export const encodeBrokerPullErr = (channelId, topicId, code) => brokerEnvelope(EnvelopeType.BROKER_PULL_ERR, channel(channelId), topic(topicId), u16(code));
+export function encodeClientBrokerSub(channelId, topicId, sinceSeq = 0n, flags = BrokerSubFlags.SUBSCRIBE) {
+  checkSubFlags(flags);
+  return brokerEnvelope(EnvelopeType.CLIENT_BROKER_SUB, channel(channelId), topic(topicId), uint64(sinceSeq), u8(flags));
+}
+export const encodeClientBrokerSync = (channelId, topicId, latestSeq, status) =>
+  brokerEnvelope(EnvelopeType.CLIENT_BROKER_SYNC, channel(channelId), topic(topicId), uint64(latestSeq), u16(status));
