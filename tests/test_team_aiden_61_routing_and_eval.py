@@ -1102,10 +1102,10 @@ class EvalTeamHealthThreePoolAndChoreographyTests(unittest.TestCase):
             'turn_metrics': {'duration_ms': 90_000, 'input_tokens': 3000},
         }, ts=base_ts + 210)
         add('role_reply', role_id='1-2', meta={
-            'action_mode': 'ops', 'turn_metrics': {'duration_ms': 10_000, 'input_tokens': 500},
+            'action_mode': 'ops', 'step_status': 'failed', 'turn_metrics': {'duration_ms': 10_000, 'input_tokens': 500},
         }, ts=base_ts + 220)
         add('role_reply', role_id='1-2', meta={
-            'action_mode': 'ops', 'turn_metrics': {'duration_ms': 10_000, 'input_tokens': 500},
+            'action_mode': 'ops', 'step_status': 'failed', 'turn_metrics': {'duration_ms': 10_000, 'input_tokens': 500},
         }, ts=base_ts + 230)
         add('role_reply', role_id='2-2', meta={
             'action_mode': 'review', 'verdict': 'PASS',
@@ -1178,6 +1178,7 @@ class EvalTeamHealthThreePoolAndChoreographyTests(unittest.TestCase):
         add('role_reply', role_id='3-1', meta={
             'is_coordinator': True, 'turn_metrics': {'duration_ms': 15_000, 'input_tokens': 400},
         }, ts=cur_ts + 321.5)
+        add('role_reply', role_id='1-2', meta={'action_mode': 'ops', 'step_status': 'failed'}, ts=cur_ts + 321.8)
         add('handoff', role_id='3-1', meta={'redundant_ops_retry_blocked': True, 'to_mention': '1-2'}, ts=cur_ts + 322.0)
         add('handoff', role_id='3-1', meta={'redundant_ops_retry_blocked': False, 'to_mention': '1-2'}, ts=cur_ts + 322.5)
         add('role_reply', role_id='1-2', meta={
@@ -1243,6 +1244,9 @@ class ExplicitAidenRoleTests(_IsolatedAidenTestCase):
         if rid == 'operator':
             role = dict(role, model='aiden_gw/gpt-6.1-terra', model_provider='aiden_gw',
                         fallback_channels=[dict(model='gpt-6.1-terra', model_provider='', codex_profile='', effort='medium')])
+        else:
+            role = dict(role, fallback_channels=[dict(model='gpt-6.2-sol', model_provider='',
+                        codex_profile='', effort='medium')])
         return preset, role
 
     def test_preflight_all_execution_roles_and_official_harness(self):
@@ -1355,3 +1359,37 @@ class ExplicitAidenRoleTests(_IsolatedAidenTestCase):
             route['available'] = False
             route['reason'] = 'no_aiden_gw'
             self.assertEqual(team_orchestrator._required_native_hosts_for_checkpoint(cfg, {}, root_sid='custom'), ['codex'])
+
+
+class ExplicitAiuFallbackTests(_IsolatedAidenTestCase):
+    def test_aiden_internal_preflight_and_runtime_fallback_do_not_lock_whole_channel(self):
+        for runtime in (False, True):
+            with self.subTest(runtime=runtime):
+                cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'tiered-dev')
+                role = next(r for r in cfg['roles'] if r['id'] == '2-1')
+                sid = 'aiu-fallback-' + str(runtime)
+                teams.enable_team_session(sid, cfg, virtual_root=True)
+                app_server_bridge.clear_aiden_model_cooldowns()
+                def availability(model, **kwargs):
+                    available = (runtime and model not in (kwargs.get('exclude_models') or ())) or model == 'aiden_gw/aiu-gpt-6.1-sol'
+                    return dict(available=available, reason='available' if available else 'low_quota',
+                                model=model, wire_model=model.removeprefix('aiden_gw/'))
+                with patch.object(app_server_bridge, 'resolve_aiden_model_availability', side_effect=availability), \
+                     patch.object(teams, 'append_ledger_entry'), \
+                     patch.object(team_orchestrator, '_execute_role_step_once',
+                        side_effect=[RuntimeError('429 quota exceeded'), 'ok'] if runtime else ['ok']) as run:
+                    self.assertEqual(team_orchestrator._execute_role_step(self.board, sid, cfg, role, '任务'), 'ok')
+                effective = run.call_args.args[3]
+                self.assertEqual(effective['model'], 'aiden_gw/aiu-gpt-6.1-sol')
+                self.assertEqual(effective['aiden_route_tier'], 'aiden_fallback')
+                self.assertEqual(effective['aiden_fallback_from'], role['model'])
+                channels, models = team_orchestrator._get_session_aiden_degradation(sid)
+                self.assertNotIn('aiden_codex', channels)
+                if runtime:
+                    self.assertIn(role['model'], models)
+                # Next step uses AIU rather than skipping the whole Aiden channel.
+                with patch.object(app_server_bridge, 'resolve_aiden_model_availability', side_effect=availability), \
+                     patch.object(teams, 'append_ledger_entry'), \
+                     patch.object(team_orchestrator, '_execute_role_step_once', return_value='next') as again:
+                    self.assertEqual(team_orchestrator._execute_role_step(self.board, sid, cfg, role, '下一步'), 'next')
+                    self.assertEqual(again.call_args.args[3]['model'], 'aiden_gw/aiu-gpt-6.1-sol')

@@ -443,7 +443,7 @@ def _read_codex_channel_toml(path):
     # text inside a multiline string as a configuration section.
     data = {section: {} for section in _CHANNEL_SECTIONS}
     target = data
-    keys = _PROFILE_KEYS
+    keys = (*_PROFILE_KEYS, "name")
     for line in source.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
@@ -458,7 +458,7 @@ def _read_codex_channel_toml(path):
                 name = next(name for name in names if name is not None)
                 if CHANNEL_NAME_RE.fullmatch(name):
                     target = data[section].setdefault(name, {})
-                    keys = _PROVIDER_KEYS if section == "model_providers" else _PROFILE_KEYS
+                    keys = (*_PROVIDER_KEYS, "name") if section == "model_providers" else (*_PROFILE_KEYS, "name")
         elif target is not None:
             assignment = _CHANNEL_VALUE_RE.fullmatch(line)
             if assignment and assignment[1] in keys:
@@ -527,15 +527,52 @@ def _profile_providers(data, global_providers):
     }
 
 
+def is_agentplan_model(model_or_item):
+    """Recognize disabled Plan models without changing lexical model parsing."""
+    if isinstance(model_or_item, dict):
+        if any(str(model_or_item.get(key) or "").strip().lower() == "plan"
+               for key in ("source", "owned_by")):
+            return True
+        model_or_item = model_or_item.get("id", "")
+    model = str(model_or_item or "").strip().lower()
+    return any(part.strip() == "agentplan" for part in model.split("/")[:-1])
+
+
+def is_agentplan_channel(channel_id="", *, name="", model_provider=""):
+    """Recognize Plan channel labels, including normalized human-readable names."""
+    return any("agentplan" in value or "agent-plan" in value or value == "ark-connector" for value in (
+        re.sub(r"[_\s]+", "-", str(item or "").strip().lower())
+        for item in (channel_id, name, model_provider)
+    ))
+
+
 def _read_codex_channels(codex_home):
     home = _codex_home(codex_home)
     main = _read_codex_channel_toml(home / "config.toml") or {}
-    providers = _provider_metadata(main, "config")
+
+    def blocked_providers(data):
+        section = data.get("model_providers") or {}
+        if not isinstance(section, dict):
+            return set()
+        return {pid for pid, info in section.items()
+                if isinstance(info, dict) and is_agentplan_channel(pid, name=info.get("name"))}
+
+    blocked = blocked_providers(main)
+    providers = {pid: info for pid, info in _provider_metadata(main, "config").items()
+                 if pid not in blocked}
+
+    def allowed_profile(name, settings, denied):
+        return (_channel_name(name) and isinstance(settings, dict)
+                and not is_agentplan_channel(name, name=settings.get("name"),
+                                             model_provider=settings.get("model_provider"))
+                and settings.get("model_provider") not in denied
+                and not is_agentplan_model(settings.get("model")))
+
     embedded = main.get("profiles")
     profiles = {
         name: _profile_metadata(name, settings, "config", providers)
         for name, settings in embedded.items()
-        if _channel_name(name) and isinstance(settings, dict)
+        if allowed_profile(name, settings, blocked)
     } if isinstance(embedded, dict) else {}
     scoped_providers = {}
     for path in sorted(home.glob("*.config.toml")):
@@ -545,9 +582,14 @@ def _read_codex_channels(codex_home):
         data = _read_codex_channel_toml(path)
         if data is None:
             continue
-        scoped = _profile_providers(data, providers)
+        denied = blocked | blocked_providers(data)
+        scoped = {pid: info for pid, info in _profile_providers(data, providers).items()
+                  if pid not in denied}
         scoped_providers[name] = scoped
-        profiles[name] = _profile_metadata(name, data, "file", {**providers, **scoped})
+        if allowed_profile(name, data, denied):
+            profiles[name] = _profile_metadata(name, data, "file", {**providers, **scoped})
+        else:
+            profiles.pop(name, None)
     return profiles, providers, scoped_providers
 
 
@@ -697,7 +739,9 @@ AIDEN_GW_PROVIDER = "aiden_gw"
 ABUNDANT_POOL_PROVIDERS = (AIDEN_GW_PROVIDER,)
 AIDEN_GEMINI_MODEL = f"{AIDEN_GW_PROVIDER}/{AIDEN_NEON_MODEL}"
 AIDEN_61_PRIMARY_MODEL = "aiden_gw/gpt-6.1-sol"
-AIDEN_61_FALLBACK_MODEL = "aiden_gw/team-gpt-6.1"
+AIDEN_61_AIU_FALLBACK_MODEL = "aiden_gw/aiu-gpt-6.1-sol"
+AIDEN_61_FALLBACK_MODEL = AIDEN_61_AIU_FALLBACK_MODEL
+AIDEN_61_FALLBACK_MODELS = (AIDEN_61_AIU_FALLBACK_MODEL, "aiden_gw/team-gpt-6.1")
 AIDEN_61_MIN_QUOTA_PERCENT = 2.0
 AIDEN_61_COOLDOWN_SECS = 600.0
 _AIDEN_ROUTE_LOCK = threading.Lock()
@@ -965,8 +1009,9 @@ def aiden_gateway_models(existing_ids=()):
         if not raw_items:
             raw_items = [{"id": "gemini-4-neon", "display_name": "gemini-4-neon", "reasoning_effort": "high"}]
         _AIDEN_MODEL_CACHE["ts"] = now
-        _AIDEN_MODEL_CACHE["models"] = raw_items
-        _AIDEN_MODEL_CACHE["ids"] = {x["id"] for x in raw_items if x.get("id")}
+    raw_items = [item for item in raw_items if not is_agentplan_model(item)]
+    _AIDEN_MODEL_CACHE["models"] = raw_items
+    _AIDEN_MODEL_CACHE["ids"] = {x["id"] for x in raw_items if x.get("id")}
 
     official = set(existing_ids or ())
     ordered = sorted(
@@ -1006,7 +1051,9 @@ def parse_model_spec(model_spec, *, known_providers=None):
 def resolve_model_provider(model_id, *, codex_home=None):
     """Return `'aiden_gw'` when `model_id` should route through the optional Aiden Gateway."""
     explicit_provider, wire_model = parse_model_spec(model_id, known_providers=())
-    if not wire_model:
+    prefix, separator, _ = str(model_id or "").partition("/")
+    if (not wire_model or is_agentplan_model(wire_model) or is_agentplan_model(model_id)
+            or (separator and is_agentplan_channel(prefix))):
         return None
     base_url = (
         _read_aiden_gw_config() if codex_home is None
@@ -1034,6 +1081,10 @@ def resolve_model_provider_and_wire_model(model_id):
 def resolve_codex_launch_channel(*, model=None, model_provider=None, codex_profile=None, codex_home=None) -> dict:
     profile = codex_profile or ""
     provider = model_provider or ""
+    prefix, separator, _ = str(model or "").partition("/")
+    if (is_agentplan_model(model) or is_agentplan_channel(profile, model_provider=provider)
+            or (separator and is_agentplan_channel(prefix))):
+        raise BridgeError("Agent Plan 渠道已停用")
     for value, label in ((profile, "配置档案"), (provider, "模型服务商")):
         if value and not _channel_name(value):
             raise BridgeError(f"Codex {label}名称无效")
@@ -1083,6 +1134,7 @@ def aiden_gateway_raw_model_ids(force=False):
                 item["id"].strip()
                 for item in rows
                 if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
+                and not is_agentplan_model(item)
             )
     except Exception:
         ids = frozenset()
@@ -1161,13 +1213,16 @@ _AIDEN_LAST_RECOVERY_AT = {"channels": {}, "models": {}}
 
 def aiden_channel_for_model(model_spec):
     """Map an Aiden model spec or wire name to `'aiden_gemini'` or `'aiden_codex'`, else `None`."""
+    prefix, separator, _ = str(model_spec or "").partition("/")
+    if is_agentplan_model(model_spec) or (separator and is_agentplan_channel(prefix)):
+        return None
     prov, wire = parse_model_spec(model_spec)
     low = (wire or str(model_spec or "")).strip().lower()
     if not low:
         return None
     if low in {AIDEN_NEON_MODEL, AIDEN_GEMINI_MODEL} or low.startswith("gemini-"):
         return "aiden_gemini"
-    if prov == AIDEN_GW_PROVIDER or low in {"gpt-6.1-sol", "team-gpt-6.1"} or low.startswith("team-gpt-"):
+    if prov == AIDEN_GW_PROVIDER or low in {"gpt-6.1-sol", "team-gpt-6.1"} or low.startswith(("team-gpt-", "aiu-gpt-")):
         return "aiden_codex"
     return None
 
@@ -1573,10 +1628,14 @@ def _ensure_aiden_gateway_singleflight(base_url, *, cooldown_secs=AIDEN_GATEWAY_
 
 def resolve_aiden_model_availability(model_spec, *, exclude_models=(), ensure_running=True):
     """Preflight any explicit Aiden model without choosing an implicit fallback."""
-    provider, wire = parse_model_spec(model_spec)
+    provider, wire = parse_model_spec(model_spec, known_providers=())
     wire = wire or str(model_spec or '').strip()
     spec = f'{AIDEN_GW_PROVIDER}/{wire}'
     route = dict(available=False, model=spec, wire_model=wire, provider=AIDEN_GW_PROVIDER)
+    prefix, separator, _ = str(model_spec or "").partition("/")
+    if (is_agentplan_model(model_spec) or is_agentplan_model(wire)
+            or (separator and is_agentplan_channel(prefix))):
+        return dict(route, reason='agentplan_disabled')
     base_url = _read_aiden_gw_config()
     if not base_url:
         return dict(route, reason='no_aiden_gw')
@@ -1700,24 +1759,32 @@ def resolve_aiden_61_route(*, exclude_models=(), official_model="gpt-6.2-sol", e
             "reason": "aiden_primary_available",
         }
 
-    fallback_ok, fallback_reason = _check_candidate(AIDEN_61_FALLBACK_MODEL, "team-gpt-6.1")
-    if fallback_ok:
-        return {
-            "model": AIDEN_61_FALLBACK_MODEL,
-            "wire_model": "team-gpt-6.1",
-            "provider": AIDEN_GW_PROVIDER,
-            "tier": "aiden_fallback",
-            "fallback_from": AIDEN_61_PRIMARY_MODEL,
-            "reason": f"primary_{primary_reason}",
-        }
-
+    fallback_reasons = []
+    last_present_fallback = None
+    for fallback_spec in AIDEN_61_FALLBACK_MODELS:
+        wire = parse_model_spec(fallback_spec, known_providers=())[1]
+        fallback_ok, fallback_reason = _check_candidate(fallback_spec, wire)
+        if wire in available:
+            last_present_fallback = fallback_spec
+            fallback_reasons.append(fallback_reason)
+        if fallback_ok:
+            return {
+                "model": fallback_spec,
+                "wire_model": wire,
+                "provider": AIDEN_GW_PROVIDER,
+                "tier": "aiden_fallback",
+                "fallback_from": AIDEN_61_PRIMARY_MODEL,
+                "reason": f"primary_{primary_reason}",
+            }
+    if not fallback_reasons:
+        fallback_reasons.append("model_missing")
     return {
         "model": official_model,
         "wire_model": official_model,
         "provider": None,
         "tier": "official",
-        "fallback_from": AIDEN_61_FALLBACK_MODEL if "team-gpt-6.1" in available else AIDEN_61_PRIMARY_MODEL,
-        "reason": f"aiden_all_unavailable:{primary_reason},{fallback_reason}",
+        "fallback_from": last_present_fallback or AIDEN_61_PRIMARY_MODEL,
+        "reason": "aiden_all_unavailable:" + ",".join([primary_reason, *fallback_reasons]),
     }
 
 
@@ -1764,7 +1831,8 @@ def aiden_gateway_runtime_status():
         and online
         and (
             _model_ready(AIDEN_61_PRIMARY_MODEL, "gpt-6.1-sol")
-            or _model_ready(AIDEN_61_FALLBACK_MODEL, "team-gpt-6.1")
+            or any(_model_ready(spec, parse_model_spec(spec, known_providers=())[1])
+                   for spec in AIDEN_61_FALLBACK_MODELS)
         )
     )
     return {

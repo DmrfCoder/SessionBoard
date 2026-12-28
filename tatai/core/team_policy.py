@@ -59,7 +59,7 @@ _LOW_RISK_TEST_CASE_SUFFIXES = ('Test.java', 'Test.kt', 'Tests.swift')
 
 _ABUNDANT_BARE_MODEL_PREFIXES = ('team-gpt-', 'doubao-', 'ark-', 'dycoder', 'aiu-')
 _CODEX_OFFICIAL_MODEL_PREFIXES = ('gpt-', 'o1', 'o3', 'o4', 'codex-')
-_CODEX_FAMILY_MODEL_PREFIXES = ('gpt-', 'team-gpt-', 'codex-', 'o1', 'o3', 'o4')
+_CODEX_FAMILY_MODEL_PREFIXES = ('gpt-', 'team-gpt-', 'aiu-gpt-', 'codex-', 'o1', 'o3', 'o4')
 _CLAUDE_FAMILY_MODEL_PREFIXES = ('opus', 'sonnet', 'haiku')
 _NON_CODE_ACTION_MODES = frozenset({'review', 'research', 'ops', 'plan'})
 _DEFAULT_REVIEWER_IDS = ('2-2', 'code-reviewer', 'reviewer', '3-1')
@@ -454,6 +454,13 @@ def resolve_abundant_route(
     team_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve the active abundant-pool route (`aiden_gw` / future pools) with clean fallback metadata."""
+    if teams._agentplan_target_disabled(model=model, model_provider=model_provider,
+                                       codex_profile=codex_profile, profile_provider=profile_provider) or (
+        teams._agentplan_target_disabled(model=official_model)
+    ):
+        return dict(use_abundant=False, model='', provider=None, codex_profile='', tier='unavailable',
+                    fallback_from=None, unavailable_reason=teams._AGENTPLAN_DISABLED_REASON,
+                    reason='agentplan_disabled')
     locked_team = _locked_team(team_cfg, company_only)
     if locked_team is not None or _uses_custom_codex_channel(codex_profile, model_provider):
         error = _company_target_error(
@@ -516,6 +523,12 @@ def resolve_abundant_route(
 
     provider = route.get('provider')
     model = str(route.get('model') or '').strip()
+    if teams._agentplan_target_disabled(model=model, model_provider=provider,
+                                       codex_profile=route.get('codex_profile'),
+                                       profile_provider=route.get('profile_provider')):
+        return dict(use_abundant=False, model='', provider=None, codex_profile='', tier='unavailable',
+                    fallback_from=None, unavailable_reason=teams._AGENTPLAN_DISABLED_REASON,
+                    reason='agentplan_disabled')
     if provider in ABUNDANT_POOL_PROVIDERS and model:
         return {
             'use_abundant': True,
@@ -584,6 +597,11 @@ def resolve_step_route(
 ) -> dict[str, Any]:
     """Pure unified 3-pool route resolver for research, review, ops, code, and rework steps."""
     routed = dict(role or {})
+    if teams._agentplan_target_disabled(model=routed.get('model'), model_provider=routed.get('model_provider'),
+                                       codex_profile=routed.get('codex_profile'), profile_provider=profile_provider):
+        routed.update(model='', model_provider='', codex_profile='',
+                      company_channel_unavailable=teams._AGENTPLAN_DISABLED_REASON)
+        return routed
     locked_team = _locked_team(team_cfg, company_only)
     model_provider = routed.get('model_provider') or ''
     codex_profile = routed.get('codex_profile') or ''
@@ -754,6 +772,9 @@ def resolve_gate_abundant_override(
     codex_cli_available: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     """Resolve optional abundant-pool model override and telemetry metadata for final_gate."""
+    if teams._agentplan_target_disabled(model=explicit_model or default_model, model_provider=model_provider,
+                                       codex_profile=codex_profile, profile_provider=profile_provider):
+        return '', {'company_channel_unavailable': teams._AGENTPLAN_DISABLED_REASON}
     locked_team = _locked_team(team_cfg, company_only)
     if locked_team is not None:
         error = _company_target_error(

@@ -146,7 +146,7 @@ class TeamDefaultCatalogTests(unittest.TestCase):
         self.assertEqual(markers, dict.fromkeys(
             {'seed_v1', teams._COMPANY_PRESET_MARKER, teams._TRIO_PRESET_MARKER,
              teams._CLAUDE_V2_PRESET_MARKER, teams._TIERED_DEV_AIDEN_EXEC_MARKER, teams._OPERATOR_PERSONAL_APP_MARKER,
-             teams._COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER}, '1'))
+             teams._COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER, teams._AIDEN_ONLY_AIU_FALLBACK_MARKER}, '1'))
 
     def test_shipped_catalog_is_sanitized(self):
         body = CATALOG_PATH.read_text(encoding='utf-8')
@@ -290,3 +290,132 @@ class TieredAidenExecMigrationTests(unittest.TestCase):
             teams._invalidate_cache()
             teams.ensure_seeded(data)
             self.assertEqual(next(p for p in teams.load_catalog(data)['presets'] if p['id'] == 'tiered-dev'), before)
+
+
+class AidenOnlyMigrationTests(unittest.TestCase):
+    def test_presets_and_live_session_snapshots_upgrade_idempotently_without_prompt_changes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp)
+            teams.ensure_seeded(data)
+            catalog = teams.load_catalog(data)
+            company = copy.deepcopy(next(p for p in catalog['presets'] if p['id'] == 'tiered-dev-company'))
+            private = copy.deepcopy(next(p for p in catalog['presets'] if p['id'] == 'tiered-dev'))
+            company['channel_policy'].update(allowed_providers=['aiden_gw', 'arkcli-agent-plan',
+                'volcengine-coding-plan'], allowed_profiles=['ark-connector', 'ark-coding-plan'])
+            bad = dict(model='agentplan/gpt-6.2-sol', model_provider='arkcli-agent-plan',
+                       codex_profile='ark-connector', effort='medium')
+            for cfg in (company, private):
+                for r in cfg['roles']:
+                    r['prompt'] = '保留职责 ' + r['id']
+                    if r['id'] in {'2-1', '1-2', 'qa'}:
+                        r['fallback_channels'] = [bad.copy(), dict(model='aiden_gw/team-gpt-6.1',
+                            model_provider='aiden_gw', codex_profile='', effort='medium'),
+                            dict(model='gpt-6.2-sol', model_provider='', codex_profile='', effort='medium')]
+                    elif r['id'] == 'operator':
+                        r['fallback_channels'] = [dict(model='aiden_gw/gpt-6.1-terra', model_provider='aiden_gw',
+                            codex_profile='', effort='medium'), bad.copy()]
+            next(r for r in company['roles'] if r['id'] == '1-2').update(bad)
+            company['_session_overrides'] = {'roles': {'1-2': {**bad, 'fallback_channels': [bad.copy()]}}}
+            custom = {'id': 'custom', 'roles': [dict(id='custom', host='codex', model='company-code',
+                model_provider='custom-company', codex_profile='custom-profile', prompt='自定义职责')]}
+            with closing(teams._open_db(data, write=True)) as db, db:
+                for cfg in (company, private):
+                    db.execute('UPDATE team_presets SET spec_json=? WHERE preset_id=?', (json.dumps(cfg), cfg['id']))
+                    db.execute('INSERT INTO team_sessions VALUES(?,?,?,?)',
+                               ('live-'+cfg['id'], json.dumps(cfg), '{"status":"running"}', 1))
+                db.execute('INSERT INTO team_sessions VALUES(?,?,?,?)', ('custom', json.dumps(custom), '{}', 1))
+                db.execute('DELETE FROM team_meta WHERE key=?', (teams._AIDEN_ONLY_AIU_FALLBACK_MARKER,))
+            teams._invalidate_cache()
+            teams.ensure_seeded(data)
+            with closing(teams._open_db(data)) as db:
+                migrated = {r['preset_id']: json.loads(r['spec_json']) for r in db.execute('SELECT * FROM team_presets')}
+                sessions = {r['root_session_id']: json.loads(r['config_json']) for r in db.execute('SELECT * FROM team_sessions')}
+                first = [tuple(r) for r in db.execute('SELECT * FROM team_sessions')]
+                self.assertEqual(sessions['custom'], custom)
+                for before in (company, private):
+                    cfg = migrated[before['id']]
+                    self.assertEqual(sessions['live-'+before['id']], cfg)
+                    self.assertEqual([r['prompt'] for r in cfg['roles']], [r['prompt'] for r in before['roles']])
+                    for role in cfg['roles']:
+                        self.assertFalse(teams._is_agentplan_model(role.get('model')))
+                        for fallback in role.get('fallback_channels', []):
+                            self.assertFalse(teams._agentplan_target_disabled(**fallback_without_effort(fallback)))
+                            self.assertNotEqual(fallback.get('codex_profile'), 'ark-connector')
+                        if role['id'] in {'2-1', '1-2', 'qa', 'operator'}:
+                            self.assertIn('aiden_gw/aiu-gpt-6.1-sol', [t['model'] for t in role['fallback_channels']])
+                            self.assertLessEqual(len(role['fallback_channels']), 4)
+                    if before['id'] == 'tiered-dev-company':
+                        self.assertEqual(cfg['channel_policy']['allowed_providers'], ['aiden_gw'])
+                        self.assertEqual(cfg['channel_policy']['allowed_profiles'], [])
+                        self.assertTrue(cfg['channel_policy']['allow_operator_personal_app'])
+                        self.assertEqual(cfg['_session_overrides']['roles']['1-2']['model'], 'aiden_gw/gpt-6.1-sol')
+                self.assertEqual(json.loads(db.execute('SELECT state_json FROM team_sessions WHERE root_session_id=?',
+                    ('live-tiered-dev-company',)).fetchone()[0]), {'status': 'running'})
+            teams.ensure_seeded(data)
+            with closing(teams._open_db(data)) as db:
+                self.assertEqual([tuple(r) for r in db.execute('SELECT * FROM team_sessions')], first)
+            with closing(teams._open_db(data, write=True)) as db, db:
+                statements = []
+                db.set_trace_callback(statements.append)
+                teams._seed_aiden_only_aiu_fallback(db, 99)
+                self.assertFalse(any(s.startswith('UPDATE team_') for s in statements))
+            # The cleaner itself is independently idempotent even if the seed marker is replayed.
+            for cfg in migrated.values():
+                self.assertEqual(teams._clean_aiden_only_config(cfg), cfg)
+
+    def test_upgrade_inserts_before_official_and_retains_custom_non_plan_roles(self):
+        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'tiered-dev')
+        original = copy.deepcopy(cfg)
+        for role in cfg['roles']:
+            if role['id'] in {'2-1','1-2','qa'}:
+                role['fallback_channels'] = [dict(model='gpt-6.2-sol', model_provider='', codex_profile='', effort='medium')]
+        upgraded = teams._clean_aiden_only_config(cfg)
+        for role in upgraded['roles']:
+            if role['id'] in {'2-1','1-2','qa'}:
+                self.assertEqual([t['model'] for t in role['fallback_channels']],
+                                 ['aiden_gw/aiu-gpt-6.1-sol', 'gpt-6.2-sol'])
+        self.assertEqual([r['prompt'] for r in upgraded['roles']], [r['prompt'] for r in original['roles']])
+
+    def test_migration_keeps_both_operator_fallbacks_and_is_idempotent_at_limit(self):
+        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'tiered-dev-company')
+        role = next(r for r in cfg['roles'] if r['id'] == 'operator')
+        extra = [dict(model='company-'+str(i), model_provider='custom-company',
+                      codex_profile='custom-profile', effort='high') for i in range(3)]
+        terra = dict(model='aiden_gw/gpt-6.1-terra', model_provider='aiden_gw', codex_profile='', effort='high')
+        for fallbacks in ([*extra, terra], [extra[0], extra[0], terra, terra]):
+            with self.subTest(fallbacks=fallbacks):
+                role['fallback_channels'] = fallbacks
+                upgraded = teams._clean_aiden_only_config(cfg)
+                self.assertEqual(teams._clean_aiden_only_config(upgraded), upgraded)
+                models = next(r for r in upgraded['roles'] if r['id'] == 'operator')['fallback_channels']
+                models = [t['model'] for t in models]
+                self.assertLessEqual(len(models), 4)
+                self.assertEqual(models[models.index(terra['model'])+1], 'aiden_gw/aiu-gpt-6.1-sol')
+                self.assertEqual(len(models), len(set(models)))
+
+    def test_custom_session_plan_targets_are_cleaned_without_touching_safe_custom_roles(self):
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp)
+            teams.ensure_seeded(data)
+            safe = dict(id='custom', host='codex', model='company-code', model_provider='custom-company',
+                        codex_profile='custom-profile', prompt='保留自定义职责')
+            bad = dict(model='aiden_gw/agentplan/gpt-6.1-sol', model_provider='arkcli-agent-plan',
+                       codex_profile='ark-connector', effort='high')
+            cfg = dict(id='custom-team', roles=[dict(safe, fallback_channels=[bad]), dict(safe, id='plan', **bad),
+                                              dict(safe, id='prefix', model='arkcli-agent-plan/gpt-6.1-sol')])
+            with closing(teams._open_db(data, write=True)) as db, db:
+                db.execute('INSERT INTO team_sessions VALUES(?,?,?,?)', ('custom-plan', json.dumps(cfg), '{}', 1))
+                db.execute('DELETE FROM team_meta WHERE key=?', (teams._AIDEN_ONLY_AIU_FALLBACK_MARKER,))
+            teams.ensure_seeded(data)
+            with closing(teams._open_db(data)) as db:
+                migrated = json.loads(db.execute('SELECT config_json FROM team_sessions WHERE root_session_id=?',
+                                                 ('custom-plan',)).fetchone()[0])
+            self.assertEqual(migrated['roles'][0], dict(safe, fallback_channels=[]))
+            self.assertEqual(migrated['roles'][1]['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertEqual(migrated['roles'][1]['prompt'], safe['prompt'])
+            self.assertEqual(migrated['roles'][2]['model'], 'aiden_gw/gpt-6.1-sol')
+            self.assertEqual(cfg['roles'][1]['model'], bad['model'])
+
+
+def fallback_without_effort(target):
+    return {key: target.get(key, '') for key in ('model', 'model_provider', 'codex_profile')}

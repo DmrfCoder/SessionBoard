@@ -1658,8 +1658,9 @@ _CLAUDE_V2_PRESET_MARKER = 'seed_tiered_dev_claude_v2'
 _TIERED_DEV_AIDEN_EXEC_MARKER = 'seed_tiered_dev_aiden_exec_v1'
 _OPERATOR_PERSONAL_APP_MARKER = 'seed_operator_personal_app_v1'
 _COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER = 'seed_company_deepseek_manual_v1'
+_AIDEN_ONLY_AIU_FALLBACK_MARKER = 'seed_aiden_only_aiu_fallback_v1'
 _CURRENT_SEED_MARKERS = _REQUIRED_SEED_MARKERS | {
-    _COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER, _OPERATOR_PERSONAL_APP_MARKER, _COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER,
+    _COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER, _OPERATOR_PERSONAL_APP_MARKER, _COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER, _AIDEN_ONLY_AIU_FALLBACK_MARKER,
 }
 
 
@@ -2004,6 +2005,131 @@ def _seed_company_deepseek_manual(conn, now):
     conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES(?, '1')", (_COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER,))
 
 
+def _clean_aiden_only_config(config, *, preset_id=''):
+    """Pure channel upgrade, preserving every prompt and unrelated customization."""
+    if not isinstance(config, dict):
+        return config
+    cleaned = copy.deepcopy(config)
+    pid = config.get('id') or preset_id
+    company = pid == 'tiered-dev-company'
+    ladder = pid in {'tiered-dev', 'tiered-dev-company'}
+    legacy_names = {'ark-connector', 'ark-coding-plan', 'arkcli-agent-plan', 'volcengine-coding-plan'}
+
+    def legacy_target(target):
+        return isinstance(target, dict) and (
+            _agentplan_target_disabled(**{k: target.get(k) for k in ('model', 'model_provider', 'codex_profile')}) or any(
+                _is_agentplan_channel_name(target.get(key)) or str(target.get(key) or '').lower() in legacy_names
+                for key in ('model_provider', 'codex_profile')
+            )
+        )
+
+    def clean_policy(policy):
+        if not isinstance(policy, dict):
+            return
+        for key in ('allowed_providers', 'allowed_profiles', 'allowed_codex_profiles'):
+            if isinstance(policy.get(key), list):
+                policy[key] = [v for v in policy[key] if not _is_agentplan_channel_name(v)
+                               and str(v).lower() not in legacy_names]
+        if company:
+            providers = policy.setdefault('allowed_providers', [])
+            if 'aiden_gw' not in providers:
+                providers.append('aiden_gw')
+
+    clean_policy(cleaned.get('channel_policy'))
+    factory = next((p for p in load_default_team_catalog()['presets'] if p['id'] == pid), {})
+    factory_roles = {r['id']: r for r in factory.get('roles', [])}
+    roles = cleaned.get('roles')
+    roles = roles if isinstance(roles, list) else []
+    for role in roles:
+        if not isinstance(role, dict):
+            continue
+        rid = role.get('id')
+        if legacy_target(role):
+            original = factory_roles.get(rid, {'model': 'aiden_gw/gpt-6.1-sol', 'model_provider': 'aiden_gw',
+                                                'codex_profile': '', 'host': 'codex', 'harness': 'cli'})
+            for key in ('model', 'model_provider', 'codex_profile', 'host', 'harness'):
+                role[key] = original.get(key, '')
+        if isinstance(role.get('fallback_channels'), list):
+            role['fallback_channels'] = [t for t in role['fallback_channels'] if isinstance(t, dict) and not legacy_target(t)
+                and not (company and any(part.startswith('team-gpt-')
+                                        for part in str(t.get('model') or '').lower().split('/')))]
+        if not ladder or role.get('host') != 'codex':
+            continue
+        fallbacks = role.get('fallback_channels', [])
+        if not isinstance(fallbacks, list):
+            continue
+        model = 'aiden_gw/aiu-gpt-6.1-sol'
+        execution = rid in {'2-1', '1-2', 'qa'} and role.get('model') == 'aiden_gw/gpt-6.1-sol'
+        terra_index = next((i for i, t in enumerate(fallbacks)
+                            if t.get('model') == 'aiden_gw/gpt-6.1-terra'), None)
+        operator = rid == 'operator' and (company or terra_index is not None)
+        if not execution and not operator:
+            continue
+        effort = role.get('effort') or 'medium'
+        def target(m):
+            return dict(model=m, model_provider='aiden_gw', codex_profile='', effort=effort)
+        if operator and terra_index is None:
+            fallbacks = [target('aiden_gw/gpt-6.1-terra'), *fallbacks]
+        seen = set()
+        unique = []
+        for item in fallbacks:
+            key = tuple(item.get(k) or '' for k in ('model', 'model_provider', 'codex_profile'))
+            if key not in seen:
+                unique.append(item)
+                seen.add(key)
+        fallbacks = unique
+        # Reinsert the mandatory fallback in order, retaining customized non-Plan targets.
+        aiu = next((t for t in fallbacks if t.get('model') == model), target(model))
+        fallbacks = [t for t in fallbacks if t.get('model') != model]
+        if operator:
+            terra_index = next(i for i, t in enumerate(fallbacks) if t.get('model') == 'aiden_gw/gpt-6.1-terra')
+            # Both required channels must survive the four-target limit, in this order.
+            if terra_index > 2:
+                fallbacks.insert(2, fallbacks.pop(terra_index))
+                terra_index = 2
+            index = terra_index + 1
+        else:
+            index = next((i for i, t in enumerate(fallbacks) if t.get('model') == 'gpt-6.2-sol'), 0)
+        index = min(index, 3)
+        fallbacks.insert(index, aiu)
+        role['fallback_channels'] = fallbacks[:4]
+    for key in ('final_gate', 'research_route'):
+        channel = cleaned.get(key)
+        if legacy_target(channel):
+            channel.update(model='', model_provider='', codex_profile='', host='codex', harness='cli')
+    overrides = cleaned.get('_session_overrides')
+    if isinstance(overrides, dict):
+        clean_policy(overrides.get('channel_policy'))
+        by_id = {r.get('id'): r for r in roles if isinstance(r, dict)}
+        for rid, changes in (overrides.get('roles') or {}).items():
+            if not isinstance(changes, dict):
+                continue
+            combined = dict(by_id.get(rid, {}), **changes, id=rid)
+            upgraded = _clean_aiden_only_config({'id': pid, 'roles': [combined]})['roles'][0]
+            for key in ('model', 'model_provider', 'codex_profile', 'host', 'harness', 'fallback_channels'):
+                if key in upgraded and (key in changes or upgraded.get(key) != combined.get(key)):
+                    changes[key] = upgraded[key]
+        for key in ('final_gate', 'research_route'):
+            if legacy_target(overrides.get(key)):
+                overrides[key].update(model='', model_provider='', codex_profile='', host='codex', harness='cli')
+    return cleaned
+
+
+def _seed_aiden_only_aiu_fallback(conn, now):
+    for table, id_key, json_key in (('team_presets', 'preset_id', 'spec_json'),
+                                    ('team_sessions', 'root_session_id', 'config_json')):
+        for row in conn.execute(f'SELECT {id_key}, {json_key} FROM {table}').fetchall():
+            try:
+                config = json.loads(row[json_key])
+            except (TypeError, ValueError):
+                continue
+            upgraded = _clean_aiden_only_config(config, preset_id=row[id_key] if table == 'team_presets' else '')
+            if upgraded != config:
+                conn.execute(f'UPDATE {table} SET {json_key}=?, updated_at=? WHERE {id_key}=?',
+                             (json.dumps(upgraded, ensure_ascii=False), now, row[id_key]))
+    conn.execute("INSERT OR IGNORE INTO team_meta(key, value) VALUES(?, '1')", (_AIDEN_ONLY_AIU_FALLBACK_MARKER,))
+
+
 def _write_seed_catalog(conn, now):
     catalog = load_default_team_catalog()
     conn.executemany(
@@ -2018,7 +2144,7 @@ def _write_seed_catalog(conn, now):
     )
     conn.executemany(
         "INSERT OR REPLACE INTO team_meta(key, value) VALUES(?, '1')",
-        [(version,) for version in sorted(_SEED_CATALOG_MARKERS | {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER, _OPERATOR_PERSONAL_APP_MARKER, _COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER})],
+        [(version,) for version in sorted(_SEED_CATALOG_MARKERS | {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER, _OPERATOR_PERSONAL_APP_MARKER, _COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER, _AIDEN_ONLY_AIU_FALLBACK_MARKER})],
     )
 
 
@@ -2033,7 +2159,7 @@ def ensure_seeded(data_dir=None):
             conn.execute('BEGIN IMMEDIATE')
             with conn:
                 applied = _applied_seed_markers(conn)
-                if not {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER, _OPERATOR_PERSONAL_APP_MARKER, _COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER} <= initial_markers and (
+                if not {_COMPANY_PRESET_MARKER, _TRIO_PRESET_MARKER, _CLAUDE_V2_PRESET_MARKER, _TIERED_DEV_AIDEN_EXEC_MARKER, _OPERATOR_PERSONAL_APP_MARKER, _COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER, _AIDEN_ONLY_AIU_FALLBACK_MARKER} <= initial_markers and (
                     'seed_v1' in applied
                     or conn.execute('SELECT 1 FROM team_presets LIMIT 1').fetchone()
                     or conn.execute('SELECT 1 FROM team_roles LIMIT 1').fetchone()
@@ -2051,10 +2177,13 @@ def ensure_seeded(data_dir=None):
                         _seed_operator_personal_app(conn, now)
                     if _COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER not in applied:
                         _seed_company_deepseek_manual(conn, now)
+                    if _AIDEN_ONLY_AIU_FALLBACK_MARKER not in applied:
+                        _seed_aiden_only_aiu_fallback(conn, now)
                     _invalidate_cache(clear_detail_cache=False)
                     return
                 if 'seed_v1' not in applied:
                     _write_seed_catalog(conn, now)
+                    _seed_aiden_only_aiu_fallback(conn, now)
                     # The catalog already contains the intended defaults. Legacy
                     # migrations must not rewrite them, even on this first call.
                     applied |= _SEED_CATALOG_MARKERS
@@ -3070,7 +3199,8 @@ def is_operator_personal_app_channel(team_cfg, role):
         return False
     policy = team_channel_policy(team_cfg)
     prefix, separator, _ = model.partition('/')
-    return not (separator and prefix in (*policy['allowed_providers'], 'aiden_gw', 'openai'))
+    return not (_is_agentplan_model(model) or (separator and prefix in (
+        *policy['allowed_providers'], 'aiden_gw', 'openai', 'volcengine-coding-plan', 'arkcli-agent-plan')))
 
 
 def is_company_operator_app_exempt(team_cfg, role, *, harness_override=None, action_mode=None):
@@ -3084,10 +3214,34 @@ def is_company_operator_app_exempt(team_cfg, role, *, harness_override=None, act
     return str(harness_override or role.get('harness') or 'auto').strip().lower() == 'app'
 
 
+def _is_agentplan_model(model):
+    value = str(model or '').strip().lower()
+    return value.startswith('agentplan/') or '/agentplan/' in value
+
+
+def _is_agentplan_channel_name(value):
+    value = re.sub(r'[_\s]+', '-', str(value or '').strip().lower())
+    return 'agentplan' in value or 'agent-plan' in value or value == 'ark-connector'
+
+
+def _agentplan_target_disabled(*, model='', model_provider='', codex_profile='', profile_provider=''):
+    prefix, separator, _ = str(model or '').partition('/')
+    return _is_agentplan_model(model) or any(
+        _is_agentplan_channel_name(value)
+        for value in (model_provider, codex_profile, profile_provider, prefix if separator else '')
+    )
+
+
+_AGENTPLAN_DISABLED_REASON = '已停用 Agent Plan 渠道模型，请改用 Aiden 渠道'
+
+
 def is_allowed_company_target(team_cfg, *, host, model='', model_provider='', codex_profile='', profile_provider=''):
     policy = team_channel_policy(team_cfg)
     if policy['mode'] != 'company_only':
         return True, ''
+    if _agentplan_target_disabled(model=model, model_provider=model_provider,
+                                  codex_profile=codex_profile, profile_provider=profile_provider):
+        return False, _AGENTPLAN_DISABLED_REASON
     if host != 'codex':
         return False, '公司渠道仅允许使用 Codex 命令行'
     if any(part.startswith('team-gpt-') for part in str(model or '').strip().lower().split('/')):

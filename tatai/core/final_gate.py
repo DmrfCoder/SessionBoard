@@ -146,6 +146,8 @@ def _validate_company_review_target(target, team_cfg):
     fields = {
         key: target.get(key) or '' for key in ('host', 'model', 'model_provider', 'codex_profile')
     }
+    if teams._agentplan_target_disabled(**{k: fields[k] for k in ('model', 'model_provider', 'codex_profile')}):
+        raise RuntimeError(teams._AGENTPLAN_DISABLED_REASON)
     allowed, reason = teams.is_allowed_company_target(team_cfg, **fields)
     if not allowed:
         raise RuntimeError(reason)
@@ -160,6 +162,9 @@ def _validate_company_review_target(target, team_cfg):
         raise RuntimeError('无法确认公司审查渠道使用的模型')
     if provider != profile_provider:
         fields['model_provider'] = provider
+    if teams._agentplan_target_disabled(profile_provider=profile_provider,
+                                       **{k: fields[k] for k in ('model', 'model_provider', 'codex_profile')}):
+        raise RuntimeError(teams._AGENTPLAN_DISABLED_REASON)
     allowed, reason = teams.is_allowed_company_target(team_cfg, profile_provider=profile_provider, **fields)
     if not allowed:
         raise RuntimeError(reason)
@@ -902,6 +907,9 @@ def _supported_codex_features(codex_bin, *, cwd=None):
 
 
 def _gate_command(target, cwd, temp, prompt, *, output_schema=None):
+    if teams._agentplan_target_disabled(model=target.get('model'), model_provider=target.get('model_provider'),
+                                       codex_profile=target.get('codex_profile')):
+        raise RuntimeError(teams._AGENTPLAN_DISABLED_REASON)
     schema_obj = OUTPUT_SCHEMA if output_schema is None else output_schema
     host, model, effort = (target[key] for key in ('host', 'model', 'effort'))
     company_cfg = _company_review_config(target)
@@ -1150,6 +1158,9 @@ def run_readonly_structured_call(
     app_reuse_key=None,
 ) -> dict:
     """Invoke a headless read-only structured JSON call on codex, claude, or antigravity app."""
+    if teams._agentplan_target_disabled(model=target.get('model'), model_provider=target.get('model_provider'),
+                                       codex_profile=target.get('codex_profile')):
+        raise RuntimeError(teams._AGENTPLAN_DISABLED_REASON)
     if stop_event is not None and stop_event.is_set():
         raise InterruptedError('协同任务已停止')
     company_cfg = _company_review_config(target, team_cfg)
