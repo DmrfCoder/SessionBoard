@@ -8,6 +8,7 @@ import re
 import unicodedata
 
 from tatai.core import compliance_sanitizer, final_gate, teams
+from tatai.core.orchestration import cow_worktree
 from tatai.core.write_attribution import _DELETION_SUFFIX, _relative_path
 
 
@@ -62,8 +63,9 @@ _PASSING_VERIFICATION_RE = re.compile(
 
 def _without_ephemeral_doc_fetch_changes(changed, tracked=()):
     return [
-        path for path in changed if not final_gate.is_ephemeral_doc_fetch_artifact(path)
-        or final_gate._changed_path(path) in tracked
+        path for path in changed if not cow_worktree.is_ephemeral_cow_slice_path(path)
+        and (not final_gate.is_ephemeral_doc_fetch_artifact(path)
+             or final_gate._changed_path(path) in tracked)
     ]
 
 def normalize_review_rel_paths(paths, cwd=None) -> list[str]:
@@ -155,6 +157,7 @@ def step_changed_files(result, *, scoped=False):
         for path in delta.get('files') or ():
             if isinstance(path, str) and path:
                 files.append(os.path.join(worktree, path) if worktree else path)
+    files = [path for path in files if not cow_worktree.is_ephemeral_cow_slice_path(path)]
     return list(dict.fromkeys(_without_ephemeral_doc_fetch_changes(files, tracked)))
 
 

@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from tatai.core.orchestration.cow_worktree import (
+    COW_SLICE_MARKER, is_cow_slice_worktree, is_ephemeral_cow_slice_path,
     capture_anonymous_baseline, capture_slice_result, cleanup_slices, IsolatedSlice,
     integrate_slices, is_git_workspace, plan_write_execution,
     spawn_isolated_slice,
@@ -200,6 +201,78 @@ class CowWorktreeTests(unittest.TestCase):
         result = capture_slice_result(item)
         result.changed_files.clear()
         self.assertEqual(integrate_slices(baseline, [result]).merged_files, ['new.txt'])
+
+    def test_slice_marker_is_admin_only_and_removed_with_checkout(self):
+        baseline = capture_anonymous_baseline(str(self.root))
+        before = self.state()
+        item = self.slices(baseline, 1)[0]
+        target = Path(item.slice_dir)
+        marker = Path(item.git_dir) / COW_SLICE_MARKER
+        self.assertEqual(marker.read_text(encoding='utf-8'), '1\n')
+        self.assertFalse((target / COW_SLICE_MARKER).exists())
+        self.assertFalse(is_ephemeral_cow_slice_path(str(target)))
+        self.assertTrue(is_cow_slice_worktree(str(target)))
+        self.assertEqual(self.git('status', '--porcelain', cwd=target), b'')
+        result = capture_slice_result(item)
+        self.assertEqual(result.result_tree, baseline.baseline_tree)
+        self.assertEqual(result.changed_files, [])
+        self.assertEqual(integrate_slices(baseline, [result]).merged_files, [])
+        self.assertEqual(before, self.state())
+        cleanup_slices(baseline, [item])
+        self.assertFalse(marker.exists())
+        self.assertFalse(target.exists())
+
+    def test_ephemeral_slice_paths_in_readonly_sandbox_without_writable_temp(self):
+        with mock.patch.object(tempfile, 'gettempdir', side_effect=FileNotFoundError(
+            'No usable temporary directory found',
+        )), mock.patch.dict(os.environ, {'TMPDIR': '/sandbox/readonly-temp'}):
+            for path in (
+                '/private/var/folders/ab/session/T/tower-dag-cow-abc/slice-0/x.py',
+                '/sandbox/readonly-temp/tower-parallel-xyz/slice-1/y.py',
+                '/tmp/tower-dag-cow-abc/slice-0/x.py',
+            ):
+                with self.subTest(path=path):
+                    self.assertTrue(is_ephemeral_cow_slice_path(path))
+            for path in ('/Users/me/project/x.py', '/sandbox/readonly-temp/project/y.py',
+                         '/Users/me/tower-parallel-xyz/slice-1/y.py'):
+                with self.subTest(path=path):
+                    self.assertFalse(is_ephemeral_cow_slice_path(path))
+
+    def test_ephemeral_slice_paths_require_temp_ancestor_and_immediate_slice(self):
+        roots = [tempfile.gettempdir(), os.path.realpath(tempfile.gettempdir()),
+                 '/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp',
+                 '/var/folders/ab/session/T', '/private/var/folders/ab/session/T']
+        for root in roots:
+            for prefix in ('tower-dag-cow-', 'tower-parallel-'):
+                base = root + '/' + prefix + 'run/slice-0'
+                for suffix in ('', '/src/real.py', ' (已删除/还原)', '/gone.py (已删除/还原)'):
+                    with self.subTest(path=base + suffix):
+                        self.assertTrue(is_ephemeral_cow_slice_path(base + suffix))
+                        self.assertTrue(is_cow_slice_worktree(base + suffix))
+        for path in ('', 'tower-dag-cow-run/slice-0/a.py',
+                     '/Users/me/tower-dag-cow-run/slice-0/a.py',
+                     '/tmp/user/tower-dag-cow-run/slice-0/a.py',
+                     '/tmp/tower-dag-cow-/slice-0', '/tmp/tower-parallel-run/slice-',
+                     '/tmp/tower-dag-cow-run/other/slice-0',
+                     '/tmp/tower-dag-cow-run', '/tmp/normal/slice-0',
+                     '/var/folders/ab/session/not-T/tower-dag-cow-run/slice-0'):
+            with self.subTest(path=path):
+                self.assertFalse(is_ephemeral_cow_slice_path(path))
+
+    def test_marker_relative_gitdir_and_malformed_git_files(self):
+        root = Path(self.temp.name) / 'plain-checkout'
+        root.mkdir()
+        admin = root.parent / 'admin'
+        admin.mkdir()
+        (admin / COW_SLICE_MARKER).write_text('1\n')
+        (root / '.git').write_text('gitdir: ../admin\n')
+        self.assertTrue(is_cow_slice_worktree(str(root)))
+        for content in ('not a gitdir\n', 'gitdir: \n', 'gitdir: missing\n',
+                        'gitdir: bad\x00path\n'):
+            (root / '.git').write_text(content)
+            self.assertFalse(is_cow_slice_worktree(str(root)))
+        (root / '.git').write_bytes(b'\xff')
+        self.assertFalse(is_cow_slice_worktree(str(root)))
 
     def test_empty_repo_and_nested_workspace_detection(self):
         empty = Path(self.temp.name) / 'empty'

@@ -55,6 +55,66 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
     def execute(self, role, **kwargs):
         return orchestrator._execute_role_step(self.board, 'root', self.cfg, role, '验证', **kwargs)
 
+    def test_local_gate_error_classification_reaches_gate_card(self):
+        from tatai import paths
+        from tatai.web.handlers import worktree
+
+        data = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.object(paths, 'DATA_DIR', data):
+            teams._invalidate_cache()
+            self.addCleanup(teams._invalidate_cache)
+            teams.enable_team_session('gate-root', self.cfg)
+            target = dict(host='codex', model='test', effort='low')
+            local_error = orchestrator.final_gate._review_error('输入超限', channel_error=False)
+            with (patch.object(worktree, 'bound_worktree', return_value=None),
+                  patch.object(orchestrator.final_gate, 'resolve_gate_target', return_value=target),
+                  patch.object(orchestrator.final_gate, 'evaluate', return_value=local_error),
+                  patch.object(orchestrator, '_snapshot_workspace_files', return_value={})):
+                audit = orchestrator._audit_closing_reply(
+                    self.board, 'gate-root', self.cfg, self.roles['3-1'],
+                    {'clean_reply': '已修复并验证', 'reply_meta': {}},
+                    teams.normalize_final_gate(self.cfg.get('final_gate')), '',
+                    user_goal='修复并验证', turn_user_text='修复并验证', turn_start_seq=0,
+                    initial_workspace={}, round_number=1, stop_event=None)
+            self.assertEqual(audit['gate_verdict'], 'ERROR')
+            self.assertIs(audit['channel_error'], False)
+            gate = next(entry for entry in teams.list_ledger_entries('gate-root') if entry['entry_kind'] == 'gate')
+            self.assertEqual(gate['text'], '自动复核暂不可用')
+            self.assertIs(gate['meta']['channel_error'], False)
+
+    def test_closing_gate_local_error_commits_but_channel_error_pauses(self):
+        for classification in (False, True, None):
+            audit = {'gate_verdict': 'ERROR', 'summary': '自动复核暂未取得裁决。', 'error': '复核错误'}
+            if classification is not None:
+                audit['channel_error'] = classification
+            reply = {'seq': None, 'clean_reply': '已修复并验证', 'raw_reply': '已修复并验证',
+                     'reply_meta': {'permission_mode': 'read_only'}, 'delegations': [], 'changed_files': [], 'verdict_reason': ''}
+            with (self.subTest(channel_error=classification),
+                  patch.object(teams, 'get_team_session', return_value={'state': {}}),
+                  patch.object(teams, 'update_team_state'),
+                  patch.object(teams, 'list_ledger_entries', return_value=[]),
+                  patch.object(teams, 'list_acceptance_items', return_value=[]),
+                  patch.object(teams, 'latest_turn_spec', return_value=''),
+                  patch.object(teams, 'append_ledger_entry', return_value=1),
+                  patch.object(orchestrator, '_save_inflight_checkpoint'),
+                  patch.object(orchestrator, '_snapshot_workspace_files', return_value={}),
+                  patch.object(orchestrator, '_execute_role_step', return_value=reply),
+                  patch.object(orchestrator, '_maybe_schedule_async_code_review', return_value=None),
+                  patch.object(orchestrator, '_audit_closing_reply', return_value=audit) as review,
+                  patch.object(orchestrator, '_commit_role_reply') as commit,
+                  patch.object(orchestrator, '_record_harness_pause_checkpoint', return_value='paused_checkpoint') as pause):
+                result = orchestrator._run_dynamic_flow(self.board, 'root', self.cfg, self.roles['3-1'],
+                                                       '修复并验证', user_goal='修复并验证')
+            review.assert_called_once()
+            if classification is False:
+                self.assertEqual(result, 'completed')
+                pause.assert_not_called()
+                self.assertEqual(commit.call_args.kwargs['gate_meta'], audit)
+            else:
+                self.assertEqual(result, 'paused_checkpoint')
+                commit.assert_not_called()
+                self.assertEqual(pause.call_args.args[2].pause_kind, 'company_channel')
+
     def test_manual_company_role_keeps_max_and_never_gets_personal_app_exemption(self):
         role = self.roles['deepseek']
         for explicit in (False, True):

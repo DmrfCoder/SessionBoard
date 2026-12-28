@@ -10787,7 +10787,7 @@ def _audit_closing_reply(
     audit_meta['gate_verdict'] = verdict
     audit_meta.update({
         key: audit[key]
-        for key in ('summary', 'hard_issues', 'advisory_notes', 'advisory_only', 'error')
+        for key in ('summary', 'hard_issues', 'advisory_notes', 'advisory_only', 'error', 'channel_error')
         if key in audit
     })
     if verdict == 'REJECT':
@@ -14267,7 +14267,8 @@ def _run_dynamic_flow(
                     initial_workspace=initial_workspace, round_number=gate_rejects + 1,
                     stop_event=stop_event, turn_start_head=turn_start_head,
                 ) if gate_enabled else None
-                if audit and audit['gate_verdict'] == 'ERROR' and teams.is_company_only_team(team_cfg):
+                if (audit and audit['gate_verdict'] == 'ERROR' and teams.is_company_only_team(team_cfg)
+                        and audit.get('channel_error', True) is True):
                     return pause_closing_review('自动复核')
                 if not audit or audit['gate_verdict'] != 'REJECT':
                     _commit_role_reply(
