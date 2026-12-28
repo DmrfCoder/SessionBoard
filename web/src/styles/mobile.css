@@ -371,3 +371,13 @@
   .preview-ppt-thumb{width:96px;padding:5px}
 }
 @media(prefers-reduced-motion:reduce){.settings-toggle .chevron,.chip,.settings-toggle,.task{transition:none}}
+
+@media(max-width:760px){
+  #messages .attachment.attachment-video{grid-column:span 2}
+  #messages .attachments:has(.attachment-video){min-width:min(170px,100%);grid-template-columns:repeat(auto-fill,minmax(72px,82px))}
+  #messages .attachments .attachment-video .attachment-video-cover img{height:100%}
+  .lightbox.is-video{padding:56px 8px calc(64px + env(safe-area-inset-bottom))}
+  .lightbox-video-stage{width:100%;max-height:100%}
+  .pending-photo.is-video{min-width:76px;min-height:76px}
+  .pending-photo.is-video button{min-width:28px;min-height:28px}
+}

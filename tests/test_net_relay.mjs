@@ -832,7 +832,7 @@ test('relay transport end to end: responses, abort, uploads, event streams, imag
   });
 
   await t.test('an 8 MiB upload is streamed in slices under flow control', async () => {
-    const bytes = new Uint8Array(R.MAX_REQUEST_BODY);
+    const bytes = new Uint8Array(8 * 1024 * 1024);
     for (let i = 0; i < bytes.length; i += 65536) crypto.getRandomValues(bytes.subarray(i, i + 65536));
     let read = 0;
     class CountingBlob extends Blob {

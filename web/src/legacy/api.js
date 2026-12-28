@@ -26,7 +26,8 @@ async function readJson(response){
 
 function responseProblem(status){
   if(status===403)return '外网网关拒绝了这个请求（403），服务器上的网关可能需要更新';
-  if(status===413)return '内容太大，外网网关没有接收（413）';
+  if(status===413)return '附件过大或远程电脑端仍是旧版，请升级电脑端 Tower 后重试（413）';
+  if(status===415)return '不支持这个附件格式，请选择图片或 MP4、MOV、WebM、M4V 视频（415）';
   if(status===502||status===503||status===504)return '暂时连不上这台 Mac 上的看板，请稍后重试';
   return status>=200&&status<300?'看板返回了无法识别的内容，请刷新后重试':'请求失败（HTTP '+status+'），请稍后重试'
 }
@@ -64,7 +65,10 @@ async function uploadPhotosConcurrently(photos,existingIds,uploadFn,concurrency=
           const path=(typeof returnedUrl==='string'&&returnedUrl.startsWith('/api/'))
             ?returnedUrl
             :(targetCtx?.sessionId&&typeof sessionUploadImagePath==='function'?sessionUploadImagePath(targetCtx.sessionId,imageId):'');
-          if(path)seedLocalUploadedImage(path,blob,photo?._uploadTransport||uploadTransport)
+          if(path){
+            const seed=typeof seedLocalUploadedMedia==='function'?seedLocalUploadedMedia:seedLocalUploadedImage;
+            seed(path,blob,photo?._uploadTransport||uploadTransport)
+          }
         };
         const pre=photo?.preUpload;
         if(matchesTarget(pre)){
@@ -82,24 +86,34 @@ async function uploadPhotosConcurrently(photos,existingIds,uploadFn,concurrency=
             }
           }
         }
+        if(matchesTarget(pre)&&pre.error){
+          const msg=pre.error,status=pre.status||0;
+          pre.error='';
+          pre.status=0;
+          if(status===413||status===415||/（413）|（415）/.test(msg))throw Error(msg)
+        }
         let uploadPhoto=photo;
-        if(typeof compressImageForUpload==='function'&&photo?.file){
+        if(typeof compressImageForUpload==='function'&&photo?.file&&!(typeof isVideoMedia==='function'&&isVideoMedia(photo))){
           const prepared=await compressImageForUpload(photo.file,photo.type);
           if(prepared&&prepared.file&&prepared.file!==photo.file){
             uploadPhoto={...photo,file:prepared.file,type:prepared.type||photo.type}
           }
         }
-        const uploaded=await uploadFn(uploadPhoto);
+        const perform=()=>uploadFn(uploadPhoto,{onProgress:progress=>{if(typeof updatePhotoUploadProgress==='function')updatePhotoUploadProgress(photo,progress)}});
+        const uploaded=typeof isVideoMedia==='function'&&isVideoMedia(photo)?await withVideoUploadSlot(perform):await perform();
         const result=await readJson(uploaded);
-        if(!uploaded.ok)throw Error(result.error||'图片上传失败');
+        if(!uploaded.ok)throw Error(uploadProblem(uploaded.status,result));
+        if(!result.image_id)throw Error('附件上传失败：未返回附件编号');
         if(photo){
           photo._uploadedBlob=uploadPhoto.file;
           photo._uploadedType=uploadPhoto.type;
           photo._uploadTransport=uploadTransport
         }
         seedSessionUrl(result.image_id,result.url,uploadPhoto.file);
+        if(photo&&result.poster_url&&targetCtx?.sessionId)photo.serverPosterUrl=result.poster_url;
         results[slot]=result.image_id
       }catch(err){
+        if(/MESSAGE_TOO_LARGE|size limit|body too large/i.test(String(err?.message||'')+' '+String(err?.cause?.message||'')))err=Error(responseProblem(413));
         if(!firstError)firstError=err;
         return
       }
@@ -109,4 +123,10 @@ async function uploadPhotosConcurrently(photos,existingIds,uploadFn,concurrency=
   for(let i=0;i<total&&results[i];i++)existingIds.push(results[i]);
   if(firstError)throw firstError;
   return existingIds
+}
+
+function uploadProblem(status,result){
+  if(status===413||String(result?.error||'').includes('MESSAGE_TOO_LARGE'))return responseProblem(413);
+  if(status===415)return responseProblem(415);
+  return result?.error||'附件上传失败'
 }

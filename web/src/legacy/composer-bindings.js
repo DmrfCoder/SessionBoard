@@ -22,7 +22,7 @@ $('photo-input').addEventListener('change',event=>{
 $('prompt').addEventListener('paste',event=>{
   const data=event.clipboardData;
   if(!data||!(selected||draft))return;
-  const files=[...data.items].filter(item=>item.kind==='file'&&item.type.startsWith('image/')).map(item=>item.getAsFile()).filter(Boolean);
+  const files=[...data.items].filter(item=>item.kind==='file'&&(item.type.startsWith('image/')||item.type.startsWith('video/'))).map(item=>item.getAsFile()).filter(Boolean);
   if(!files.length)return;
   if(!data.types.includes('text/plain'))event.preventDefault();
   addPhotos(files.map((file,index)=>file.name&&file.name!=='image.png'?file:new File([file],'粘贴图片-'+(pendingPhotos.length+index+1)+'.'+(file.type.split('/')[1]||'png'),{type:file.type})))

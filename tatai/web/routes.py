@@ -46,7 +46,7 @@ from tatai import identity, paths, storage
 from tatai.storage.wal_keeper import db_and_wal_signature
 from tatai.core import archive_bridge, goal_ledger, hook_protocol, runtime_updater, schedule_store, worktree_integrator
 from tatai.core.approvals.policy import HOST as TIER_HOST, TURBO as TIER_TURBO
-from tatai.core.board import board_archived
+from tatai.core.board import board_archived, CLIENT_DISCONNECT_ERRORS
 from tatai.core.dispatch import terminal_resume_command
 from tatai.core.events import _worktree_snapshot, board_signature, cached_host_stamp_probe, content_stamp
 from tatai.core.followup_state import _is_cli_runner, single_model_task_view
@@ -63,7 +63,7 @@ from tatai.core.transcripts import (
     cached_transcript_snapshot, read_transcript, read_transcript_image,
     transcript_since, transcript_tail_window, transcript_before_page, transcript_window_since,
 )
-from tatai.core.uploads import UPLOADED_IMAGE_PATH_RE, uploaded_image_path
+from tatai.core.uploads import UPLOADED_SERVABLE_PATH_RE, uploaded_servable_path, is_video_id, media_content_type
 from tatai.core.workspace import chat_folder
 from tatai.hosts.antigravity.app import (
     antigravity_desktop_bridge_ready, antigravity_mid_turn_bridge_ready, schedule_unhide_background_conversation,
@@ -2332,12 +2332,65 @@ def get_uploaded_image(self, path, match):
         self.send_error(404)
         return
     try:
-        image_path = uploaded_image_path(session_id, image_id)
-        image = image_path.read_bytes()
+        image_path = uploaded_servable_path(session_id, image_id)
+        if is_video_id(image_id):
+            video_file = image_path.open('rb')
+        else:
+            image = image_path.read_bytes()
     except (OSError, ValueError):
         self.send_error(404)
         return
-    content_type = {'jpg': 'image/jpeg', 'png': 'image/png', 'webp': 'image/webp', 'gif': 'image/gif'}[image_id.rsplit('.', 1)[1]]
+    content_type = media_content_type(image_id)
+    if is_video_id(image_id):
+        with video_file:
+            total = os.fstat(video_file.fileno()).st_size
+            start, end, status = 0, total - 1, 200
+            raw_range = self.headers.get('Range')
+            if raw_range is not None:
+                try:
+                    range_match = re.fullmatch(r'bytes=([0-9]*)-([0-9]*)', raw_range.strip())
+                    if range_match is None or not any(range_match.groups()) or total == 0:
+                        raise ValueError('range')
+                    first, last = range_match.groups()
+                    if first:
+                        start = int(first)
+                        end = min(int(last), total - 1) if last else total - 1
+                        if start >= total or end < start:
+                            raise ValueError('range')
+                    else:
+                        suffix = int(last)
+                        if suffix <= 0:
+                            raise ValueError('range')
+                        start = max(0, total - suffix)
+                    status = 206
+                except ValueError:
+                    status = 416
+            size = max(0, end - start + 1) if status != 416 else 0
+            try:
+                self.send_response(status)
+                self.send_header('Accept-Ranges', 'bytes')
+                self.send_header('Cache-Control', 'private, max-age=31536000, immutable')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.send_header('Content-Type', content_type)
+                self.send_header('Content-Length', str(size))
+                if status == 206:
+                    self.send_header('Content-Range', f'bytes {start}-{end}/{total}')
+                elif status == 416:
+                    self.send_header('Content-Range', f'bytes */{total}')
+                self.end_headers()
+                if self.command == 'HEAD' or status == 416:
+                    return
+                video_file.seek(start)
+                while size:
+                    chunk = video_file.read(min(64 * 1024, size))
+                    if not chunk:
+                        self.close_connection = True
+                        break
+                    self.wfile.write(chunk)
+                    size -= len(chunk)
+            except CLIENT_DISCONNECT_ERRORS:
+                self._close_after_disconnect()
+        return
     from tatai.core.image_preview import maybe_optimize_remote_image
     is_remote = self.current_principal().kind in {'remote_device', 'share_guest'}
     out_data, out_type = maybe_optimize_remote_image(image, content_type, remote=is_remote)
@@ -3465,7 +3518,7 @@ GET_ROUTES = [
     (lambda path: NODE_MESSAGES_RE.fullmatch(path), get_node_messages),
     (lambda path: ARCHIVE_BINDING_PATH_RE.fullmatch(path), get_archive_binding),
     (lambda path: IMAGE_PATH_RE.fullmatch(path), get_transcript_image),
-    (lambda path: UPLOADED_IMAGE_PATH_RE.fullmatch(path), get_uploaded_image),
+    (lambda path: UPLOADED_SERVABLE_PATH_RE.fullmatch(path), get_uploaded_image),
     (lambda path: FOLLOWUP_PATH_RE.fullmatch(path), get_followup),
     (lambda path: QUESTIONS_PATH_RE.fullmatch(path), get_questions),
     (lambda path: FILE_PREVIEW_PATH_RE.fullmatch(path), get_file_preview),

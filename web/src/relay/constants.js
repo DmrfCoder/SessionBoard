@@ -75,8 +75,8 @@ export const CONNECTION_WINDOW = 1024 * 1024;
 export const MAX_WINDOW = 0x7fffffff;
 export const MAX_PENDING_SEND = 16 * 1024 * 1024;
 
-export const MAX_REQUEST_BODY = 8 * 1024 * 1024;
-export const MAX_RESPONSE_BODY = 32 * 1024 * 1024;
+export const MAX_REQUEST_BODY = 64 * 1024 * 1024;
+export const MAX_RESPONSE_BODY = 64 * 1024 * 1024;
 export const MAX_PATH_BYTES = 2048;
 export const MAX_HEADERS = 8;
 export const MAX_HEADER_NAME = 32;

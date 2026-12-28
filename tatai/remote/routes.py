@@ -46,6 +46,8 @@ _DOT_SEGMENT = re.compile('(^|/)\\.{1,2}(/|$)')
 NO_BODY = None
 JSON = 'json'
 IMAGE = 'image'
+MEDIA = 'media'
+VIDEO_TYPES = frozenset({'video/mp4', 'video/quicktime', 'video/webm', 'video/x-m4v', 'video/m4v'})
 IMAGE_TYPES = frozenset({'image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/heic', 'image/heif'})
 
 # Remote capability switches (11.5).
@@ -274,7 +276,7 @@ ROUTES = (
     ]),
     Route('GET', S + '/archive-binding', note='会话绑定的外部问题档案信息'),
     Route('GET', S + '/images/' + NUMBER + '/' + NUMBER),
-    Route('GET', S + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)'),
+    Route('GET', S + '/uploads/[A-Za-z0-9_-]{24}\\.(?:jpg|png|webp|gif|mp4|mov|webm|m4v|poster\\.jpg)'),
     Route('GET', S + '/file', params=[Param('path', _file_ref), Param('base', _preview_base_path)],
           note='会话内文件预览'),
     Route('GET', S + '/file-raw',
@@ -331,8 +333,8 @@ ROUTES = (
     Route('POST', S + '/topic', body=JSON, max_body=4 * KIB, note='更新会话群组与话题元数据'),
     Route('POST', S + '/team', body=JSON, max_body=256 * KIB, note='会话开启或调整多 Agent 协同编队'),
     Route('POST', S + '/goals', body=JSON, max_body=256 * KIB, note='单会话统一目标账本编辑与归档'),
-    Route('POST', S + '/uploads', body=IMAGE, max_body=8 * MIB),
-    Route('POST', '/api/drafts/' + UUID + '/uploads', body=IMAGE, max_body=8 * MIB),
+    Route('POST', S + '/uploads', body=MEDIA, max_body=64 * MIB),
+    Route('POST', '/api/drafts/' + UUID + '/uploads', body=MEDIA, max_body=64 * MIB),
     # ---- PUT ----
     Route('PUT', '/api/permissions', body=JSON, max_body=16 * KIB, capability=GLOBAL_SETTINGS,
           note='修改全局权限档位与远程上限（受 remote.allow_global_settings 门控）'),
@@ -450,7 +452,15 @@ def check_request(method, target, headers, body_length, capabilities, routes=ROU
         return _deny(415, 'content_type', route)
     if route.body == IMAGE and content_type not in IMAGE_TYPES:
         return _deny(415, 'content_type', route)
-    if body_length > route.max_body:
+    max_body = route.max_body
+    if route.body == MEDIA:
+        if content_type in IMAGE_TYPES:
+            max_body = 8 * MIB
+        elif content_type in VIDEO_TYPES:
+            max_body = 64 * MIB
+        else:
+            return _deny(415, 'content_type', route)
+    if body_length > max_body:
         return _deny(413, 'too_large', route)
     return Decision(True, 0, 'ok', route)
 
@@ -472,12 +482,12 @@ def share_routes_for(session_id, mode):
         Route('GET', prefix + '/followup'),
         Route('GET', prefix + '/questions'),
         Route('GET', prefix + '/images/' + NUMBER + '/' + NUMBER),
-        Route('GET', prefix + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)'),
+        Route('GET', prefix + '/uploads/[A-Za-z0-9_-]{24}\\.(?:jpg|png|webp|gif|mp4|mov|webm|m4v|poster\\.jpg)'),
     ]
     if mode == 'chat':
         allowed.extend([
             Route('POST', prefix + '/followup', body=JSON, max_body=256 * KIB),
-            Route('POST', prefix + '/uploads', body=IMAGE, max_body=8 * MIB),
+            Route('POST', prefix + '/uploads', body=MEDIA, max_body=64 * MIB),
             Route('POST', prefix + '/questions', body=JSON, max_body=32 * KIB),
         ])
     return tuple(allowed)

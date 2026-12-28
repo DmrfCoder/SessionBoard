@@ -494,7 +494,7 @@ def launch_codex_main_readonly(launch):
     from tatai.core.ids import UUID_TEXT
     from tatai.core.permissions import board_approvals, board_permissions
     from tatai.core.prompts import image_prompt
-    from tatai.core.uploads import adopt_draft_images
+    from tatai.core.uploads import adopt_draft_images, is_video_id
     from tatai.hosts.codex.projects import codex_project_for
     from tatai.web.handlers import codex
     from tatai.web.handlers.worktree import WorktreeRequestError, main_readonly_prompt
@@ -544,7 +544,7 @@ def launch_codex_main_readonly(launch):
         raise WorktreeRequestError('请选择已有的 Git 主仓目录')
     images = launch.images(payload)
     prompt = prompt.strip()
-    title = prompt[:120] or ('查看图片' if images else '未命名任务')
+    title = prompt[:120] or (('查看视频' if all(is_video_id(Path(p).name) for p in images) else '查看图片') if images else '未命名任务')
     root = launch.prepare(root, 'codex', title)
     if payload.get('folderPath') is not None:
         project_id = codex_project_for(root)

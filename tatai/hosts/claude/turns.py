@@ -10,6 +10,7 @@ import cli_turn_runner
 from confirmation_gate import bind_board_turn
 import followup_outbox
 
+from tatai.core.uploads import readable_upload_paths
 from tatai import paths
 from tatai.core import cli_restart_resume
 from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
@@ -116,7 +117,7 @@ def launch_claude_followup(board, session_id, *, clean_prompt, cwd, effort, imag
         model=model,
         effort=effort,
         read_only=effective_read_only,
-        readable=image_paths,
+        readable=readable_upload_paths(image_paths),
         upload_dirs=[paths.UPLOADS_DIR / session_id],
         usage_path=paths.CLAUDE_USAGE_PATH,
         permission_tier=tier,

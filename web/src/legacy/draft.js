@@ -180,7 +180,7 @@ function discardOpenDraft(draftId){
   if(active){
     if(draft.sending||draft.discarded)return;
     draft.discarded=true;
-    for(const photo of pendingPhotos)photo._removed=true;
+    for(const photo of pendingPhotos){photo._removed=true;photo.preUpload?.controller?.abort();photo._cancelPreview?.()}
     openDraftPhotoStorage?.stash?.(draft.scope+'new:'+draft.root,pendingPhotos)
   }
   removeOpenDraft({...item,scope:pendingNewSessionScope()});
@@ -450,7 +450,7 @@ function renderDraftIntro(){
   }
   const note=document.createElement('p');
   note.className='draft-note';
-  note.textContent=draft.host==='team'?'选定上方协同编队并在下方输入任务目标，各专职角色将通过中央上下文账本与同一本地工作区自动接力完成（左侧列表仅占一条）。':draft.host==='claude'?'看板新建的 Claude 会话运行于 Claude Code 命令行端，可在看板或终端继续。在下方输入第一条消息，可以添加或直接粘贴图片。':draft.host==='antigravity'&&!antigravityUsesCli()?'在下方输入第一条消息，可以添加或直接粘贴图片，发送后通过官方 Sidecar (agentapi) 直接在 Antigravity 桌面端创建原会话并开始执行（可在右上角选择初始模型）。':'在下方输入第一条消息，可以添加或直接粘贴图片，发送后将按当前端权限档位通过本机 CLI 创建会话并开始执行。';
+  note.textContent=draft.host==='team'?'选定上方协同编队并在下方输入任务目标，各专职角色将通过中央上下文账本与同一本地工作区自动接力完成（左侧列表仅占一条）。':draft.host==='claude'?'看板新建的 Claude 会话运行于 Claude Code 命令行端，可在看板或终端继续。在下方输入第一条消息，可以添加或直接粘贴照片、视频。':draft.host==='antigravity'&&!antigravityUsesCli()?'在下方输入第一条消息，可以添加或直接粘贴照片、视频，发送后通过官方 Sidecar (agentapi) 直接在 Antigravity 桌面端创建原会话并开始执行（可在右上角选择初始模型）。':'在下方输入第一条消息，可以添加或直接粘贴照片、视频，发送后将按当前端权限档位通过本机 CLI 创建会话并开始执行。';
   if(draft.host==='trae')note.textContent='请在 TRAE IDE 中打开工作区并新建会话。看板可查看已有的 TRAE Worktree。';
   box.append(title,path,hosts,options,note);
   const permHint=typeof Tatai!=='undefined'&&Tatai.approvals&&typeof Tatai.approvals.getDraftPermissionHint==='function'?Tatai.approvals.getDraftPermissionHint(draft,{antigravityUsesCli:antigravityUsesCli()}):'';
@@ -535,12 +535,18 @@ async function sendDraft(){
     if(!stillCurrent())throw Error('电脑已切换，请切回原电脑重试创建');
     if(!launch)throw Error('');
     const {photos,imageIds}=item;
-    if(photos.length)photoProgressTimer=setTimeout(()=>progress('正在上传图片…'),200);
+    if(photos.length)photoProgressTimer=setTimeout(()=>progress(photos.some(p=>p.kind==='video')?'正在上传视频…':'正在上传附件…'),200);
     const activeCompId=(typeof Tatai!=='undefined'&&typeof Tatai.computers?.activeId==='function')?(Tatai.computers.activeId()||''):'';
     const uploadTarget={targetKey:'draft:'+d.id,compId:activeCompId};
-    const upload=photo=>{
+    const upload=(photo,opts)=>{
       if(!stillCurrent())throw Error('电脑已切换，请切回原电脑重试创建');
-      return Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type)
+      return Tatai.net.upload('/api/drafts/'+d.id+'/uploads',photo.file,photo.type,{...opts,onProgress:event=>{
+        opts?.onProgress?.(event);
+        const now=Date.now();
+        if(photo.kind==='video'&&now-(item._uploadProgressAt||0)>200){
+          item._uploadProgressAt=now;progress('正在上传视频…'+(event.total>0?' '+Math.min(100,Math.round(event.loaded*100/event.total))+'%':''))
+        }
+      }})
     };
     if(typeof uploadPhotosConcurrently==='function'){
       await uploadPhotosConcurrently(photos,imageIds,upload,4,uploadTarget)
@@ -548,7 +554,7 @@ async function sendDraft(){
       for(const photo of photos){
         const uploaded=await upload(photo);
         const result=await readJson(uploaded);
-        if(!uploaded.ok)throw Error(result.error||'图片上传失败');
+        if(!uploaded.ok)throw Error(uploadProblem(uploaded.status,result));
         imageIds.push(result.image_id)
       }
     }
@@ -591,7 +597,7 @@ async function sendDraft(){
         if(blob){
           draftBlobs.push(blob);
           if(i<imageIds.length&&typeof seedLocalUploadedImage==='function'&&typeof sessionUploadImagePath==='function'){
-            seedLocalUploadedImage(sessionUploadImagePath(data.threadId,imageIds[i]),blob,p?._uploadTransport||null)
+            (typeof seedLocalUploadedMedia==='function'?seedLocalUploadedMedia:seedLocalUploadedImage)(sessionUploadImagePath(data.threadId,imageIds[i]),blob,p?._uploadTransport||null)
           }
         }
       }

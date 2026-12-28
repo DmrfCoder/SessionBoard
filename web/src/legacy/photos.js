@@ -9,6 +9,118 @@ const pendingPhotoTiles=new WeakMap();
 const recentDraftPhotoBlobs=new Map();
 const recentSessionPhotoBlobs=new Map();
 
+// Photos and videos share the existing attachment contract; only image bytes may reach IDB.
+function normalizedMediaType(file){
+  const raw=String(file?.type||'').split(';',1)[0].trim().toLowerCase();
+  if(raw&&raw!=='application/octet-stream')return raw;
+  const ext=String(file?.name||'').split('.').pop().toLowerCase();
+  return {jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',webp:'image/webp',gif:'image/gif',
+    heic:'image/heic',heif:'image/heif',mp4:'video/mp4',mov:'video/quicktime',webm:'video/webm',m4v:'video/x-m4v'}[ext]||raw
+}
+
+function isVideoMedia(item){
+  return item?.kind==='video'||String(item?.type||item?.file?.type||'').startsWith('video/')||/\.(?:mp4|mov|webm|m4v)(?:[?#]|$)/i.test(item?.url||item?.file?.name||'')
+}
+
+function mediaDurationLabel(duration){
+  const seconds=Math.max(0,Math.round(Number(duration)||0));
+  return Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')
+}
+
+function seedLocalUploadedMedia(path,blob,transportOverride=null){
+  if(isVideoMedia({url:path,type:blob?.type})){
+    if(!path?.startsWith('/api/'))return null;
+    try{
+      if(transportOverride?.videos?.seed)return transportOverride.videos.seed(path,blob);
+      return Tatai.net?.seedVideo?.(path,blob)||null
+    }catch(e){return null}
+  }
+  return seedLocalUploadedImage(path,blob,transportOverride)
+}
+
+function updatePhotoUploadProgress(photo,{loaded,total}){
+  if(photo._removed)return;
+  photo.uploadPercent=total>0?Math.min(100,Math.round(loaded*100/total)):null;
+  const tile=pendingPhotoTiles.get(photo);
+  const bar=tile?.querySelector?.('progress'),label=tile?.querySelector?.('.pending-photo-progress-label');
+  if(bar){if(photo.uploadPercent===null)bar.removeAttribute('value');else bar.value=photo.uploadPercent}
+  if(label)label.textContent=photo.uploadPercent===null?'正在上传…':photo.uploadPercent+'%';
+  photo.onProgress?.({loaded,total})
+}
+
+let videoUploadActive=false;
+const videoUploadWaiters=[];
+async function withVideoUploadSlot(task){
+  if(videoUploadActive)await new Promise(resolve=>videoUploadWaiters.push(resolve));
+  else videoUploadActive=true;
+  try{return await task()}finally{
+    const next=videoUploadWaiters.shift();
+    if(next)next();else videoUploadActive=false
+  }
+}
+
+// Local extraction is best-effort and bounded. Never load a video from the timeline here.
+let pendingVideoPreviewQueue=Promise.resolve();
+function extractPendingVideoPreview(photo){
+  const task=pendingVideoPreviewQueue.then(()=>photo._removed?null:extractPendingVideoPreviewNow(photo));
+  pendingVideoPreviewQueue=task.catch(()=>{});
+  return task
+}
+
+function extractPendingVideoPreviewNow(photo){
+  if(!isVideoMedia(photo))return Promise.resolve();
+  return new Promise(resolve=>{
+    const video=document.createElement('video');
+    video.preload='metadata';video.muted=true;video.playsInline=true;
+    let done=false,timer;
+    const finish=blob=>{
+      if(done)return;done=true;clearTimeout(timer);
+      video.onloadedmetadata=null;video.onloadeddata=null;video.onseeked=null;video.onerror=null;
+      try{video.pause();video.removeAttribute('src');video.load()}catch(e){}
+      if(blob&&!photo._removed){if(photo.posterUrl)URL.revokeObjectURL(photo.posterUrl);photo.posterBlob=blob;photo.posterUrl=URL.createObjectURL(blob)}
+      if(!photo._removed)renderPendingPhotos();
+      resolve()
+    };
+    photo._cancelPreview=()=>finish();
+    const capture=()=>{
+      if(done||video.seeking||video.readyState<2||!(video.videoWidth>0)||!(video.videoHeight>0))return;
+      try{
+        const canvas=document.createElement('canvas'),scale=Math.min(1,480/Math.max(video.videoWidth,video.videoHeight));
+        canvas.width=Math.round(video.videoWidth*scale);canvas.height=Math.round(video.videoHeight*scale);
+        const ctx=canvas.getContext('2d');if(!ctx){finish();return}
+        ctx.drawImage(video,0,0,canvas.width,canvas.height);
+        if(typeof ctx.getImageData==='function'){
+          const pixels=ctx.getImageData(0,0,canvas.width,canvas.height).data;
+          let nonBlack=false;
+          for(let i=0;i<pixels.length;i+=4){if(pixels[i]>0||pixels[i+1]>0||pixels[i+2]>0){nonBlack=true;break}}
+          if(!nonBlack){finish();return}
+        }
+        canvas.toBlob(blob=>finish(blob),'image/jpeg',0.75)
+      }catch(e){finish()}
+    };
+    timer=setTimeout(()=>finish(),5000);
+    video.onloadedmetadata=()=>{
+      if(Number.isFinite(video.duration))photo.duration=video.duration;
+      renderPendingPhotos();
+      const seekTarget=Math.min(0.1,video.duration/2||0);
+      if(seekTarget>0){
+        video.onloadeddata=null;video.onseeked=capture;
+        try{video.currentTime=seekTarget}catch(e){video.onseeked=null;video.onloadeddata=capture;capture()}
+      }else{video.onseeked=null;video.onloadeddata=capture;capture()}
+    };
+    video.onerror=()=>finish();
+    video.src=photo.url
+  })
+}
+
+function releasePendingMedia(photo){
+  photo._removed=true;
+  photo.preUpload?.controller?.abort();
+  photo._cancelPreview?.();
+  URL.revokeObjectURL(photo.url);
+  if(photo.posterUrl)URL.revokeObjectURL(photo.posterUrl)
+}
+
 function rememberSessionLocalPhotos(sessionId,item){
   if(!sessionId||!item||!Array.isArray(item.photos)||!item.photos.length)return;
   const blobs=item.photos.map(p=>p?._uploadedBlob||p?.file||null);
@@ -60,7 +172,7 @@ function sessionUploadImagePath(sessionId,imageId){
 }
 
 function seedLocalUploadedImage(path,blob,transportOverride=null){
-  if(!path||typeof path!=='string'||!path.startsWith('/api/')||!blob)return null;
+  if(!path||typeof path!=='string'||!path.startsWith('/api/')||!blob||isVideoMedia({url:path,type:blob.type}))return null;
   try{
     if(transportOverride?.images?.seed)return transportOverride.images.seed(path,blob);
     if(typeof Tatai!=='undefined'&&typeof Tatai.net?.seedImage==='function'){
@@ -95,7 +207,7 @@ function applyDraftPhotoBlobsForSession(sessionId,msgs){
   const matched=msgs.find(m=>m?.role==='user'&&Array.isArray(m.images)&&m.images.length===entry.blobs.length&&(!entry.text||m.text===entry.text||String(m.text||'').includes(entry.text)));
   if(!matched)return false;
   for(let i=0;i<entry.blobs.length;i++){
-    seedLocalUploadedImage(matched.images[i]?.url,entry.blobs[i],entry.transport)
+    seedLocalUploadedMedia(matched.images[i]?.url,entry.blobs[i],entry.transport)
   }
   recentDraftPhotoBlobs.delete(sessionId);
   return true
@@ -124,7 +236,7 @@ function seedMatchedServerMessageImages(item,msgs){
     const photo=item.photos[i];
     const blob=photo?._uploadedBlob||photo?.file||null;
     const url=matched.images[i]?.url;
-    if(url&&blob&&seedLocalUploadedImage(url,blob,photo?._uploadTransport||null))seeded=true
+    if(url&&blob&&seedLocalUploadedMedia(url,blob,photo?._uploadTransport||null))seeded=true
   }
   return seeded
 }
@@ -225,40 +337,52 @@ function startPhotoPreUpload(photo){
   if(!target)return null;
   const cur=photo.preUpload;
   if(cur&&cur.targetKey===target.targetKey&&cur.compId===target.compId&&(cur.imageId||cur.inFlight))return cur.promise||null;
-  const state={targetKey:target.targetKey,compId:target.compId,inFlight:true,imageId:null,url:'',promise:null};
+  cur?.controller?.abort();
+  const state={targetKey:target.targetKey,compId:target.compId,inFlight:true,imageId:null,url:'',promise:null,controller:new AbortController()};
   photo.preUpload=state;
   pendingPhotoTiles.get(photo)?.classList?.add?.('is-uploading');
   const task=(async()=>{
     await acquirePreUploadSlot();
     try{
       if(photo._removed)return null;
-      const prepared=await compressImageForUpload(photo.file,photo.type);
+      const prepared=isVideoMedia(photo)?{file:photo.file,type:photo.type}:await compressImageForUpload(photo.file,photo.type);
       if(photo._removed)return null;
       const curComp=(typeof Tatai!=='undefined'&&typeof Tatai.computers?.activeId==='function')?(Tatai.computers.activeId()||''):'';
       if(curComp!==target.compId)return null;
       const uploadTransport=typeof Tatai!=='undefined'?Tatai.net?.transport:null;
       const uploadType=prepared.type||photo.type;
-      const res=target.kind==='draft'
-        ?await Tatai.net.upload('/api/drafts/'+target.id+'/uploads',prepared.file,uploadType)
-        :await Tatai.net.upload('/api/sessions/'+target.id+'/uploads',prepared.file,uploadType);
-      const data=await readJson(res);
-      if(!res.ok||!data?.image_id)return null;
+      const upload=()=>{
+        if(photo._removed||state.controller.signal.aborted)return null;
+        const path=target.kind==='draft'?'/api/drafts/'+target.id+'/uploads':'/api/sessions/'+target.id+'/uploads';
+        return Tatai.net.upload(path,prepared.file,uploadType,{signal:state.controller.signal,onProgress:progress=>updatePhotoUploadProgress(photo,progress)})
+      };
+      const res=isVideoMedia(photo)?await withVideoUploadSlot(upload):await upload();
+      if(!res)return null;
+      const data=await readJson(res).catch(error=>{if(!res.ok)return {};throw error});
+      if(!res.ok||!data?.image_id){state.error=uploadProblem(res.status,data);state.status=res.status;
+        if(currentPhotoDraftKey()===(target.kind==='session'?target.id:'new:'+(draft?.root||'')))$('photo-error').textContent=state.error;
+        return null;}
+      if(photo._removed||photo.preUpload!==state)return null;
+      state.meta=data;
       state.imageId=data.image_id;
+      if(target.kind==='session'&&data.poster_url)photo.serverPosterUrl=data.poster_url;
+      photo.uploadPercent=100;
+      if(!photo.duration&&data.duration)photo.duration=data.duration;
       state.url=typeof data.url==='string'?data.url:'';
       photo._uploadedBlob=prepared.file;
       photo._uploadedType=uploadType;
       photo._uploadTransport=uploadTransport;
-      if(target.kind==='session'){
-        const sessionUploadUrl=state.url&&state.url.startsWith('/api/')?state.url:sessionUploadImagePath(target.id,data.image_id);
-        seedLocalUploadedImage(sessionUploadUrl,prepared.file,uploadTransport)
-      }
+      const uploadUrl=state.url&&state.url.startsWith('/api/')?state.url:
+        (target.kind==='session'?sessionUploadImagePath(target.id,data.image_id):'/api/drafts/'+target.id+'/uploads/'+data.image_id);
+      seedLocalUploadedMedia(uploadUrl,prepared.file,uploadTransport);
       return data.image_id
     }catch(e){
       return null
     }finally{
       releasePreUploadSlot();
       state.inFlight=false;
-      pendingPhotoTiles.get(photo)?.classList?.remove?.('is-uploading')
+      if(photo.preUpload===state){pendingPhotoTiles.get(photo)?.classList?.remove?.('is-uploading');
+        if(!photo._removed)renderPendingPhotos()}
     }
   })();
   state.promise=task;
@@ -270,24 +394,44 @@ function renderPendingPhotos(){
   container.hidden=!pendingPhotos.length;
   container.replaceChildren(...pendingPhotos.map((photo,index)=>{
     const tile=document.createElement('div');
-    tile.className='pending-photo'+(photo.preUpload?.inFlight?' is-uploading':'');
+    tile.className='pending-photo'+(isVideoMedia(photo)?' is-video':'')+(photo.preUpload?.inFlight?' is-uploading':'');
     pendingPhotoTiles.set(photo,tile);
     const image=document.createElement('img');
-    image.src=photo.url;
+    const poster=photo.serverPosterUrl||photo.posterUrl;
+    if(!isVideoMedia(photo))image.src=photo.url;
+    else if(poster){
+      if(photo.serverPosterUrl&&typeof attachManagedImage==='function')attachManagedImage(image,tile,poster);
+      else image.src=poster
+    }else image.hidden=true;
     image.alt=photo.file.name;
     const remove=document.createElement('button');
     remove.type='button';
     remove.textContent='×';
-    remove.setAttribute('aria-label','移除图片 '+(index+1));
-    remove.addEventListener('click',()=>{
-      photo._removed=true;
-      URL.revokeObjectURL(photo.url);
+    remove.setAttribute('aria-label','移除附件 '+(index+1));
+    remove.addEventListener('click',event=>{
+      event.stopPropagation();
+      releasePendingMedia(photo);
       const idx=pendingPhotos.indexOf(photo);
       if(idx>=0)pendingPhotos.splice(idx,1);
       if(typeof photoDrafts!=='undefined'&&photoDrafts)photoDrafts.persist(currentPhotoDraftKey(),pendingPhotos);
       renderPendingPhotos()
     });
     tile.append(image,remove);
+    if(isVideoMedia(photo)){
+      const play=document.createElement('span');play.className='pending-video-play';play.textContent='▶';
+      const duration=document.createElement('span');duration.className='pending-video-duration';
+      duration.textContent=photo.duration?mediaDurationLabel(photo.duration):'视频';tile.append(play,duration);
+      tile.tabIndex=0;tile.setAttribute('role','button');tile.setAttribute('aria-label','预览视频 '+photo.file.name);
+      const preview=()=>{const gallery=pendingPhotos.map(p=>({src:p.url,alt:p.file.name,...(isVideoMedia(p)?{kind:'video'}:{})}));openLightbox(photo.url,photo.file.name,gallery,pendingPhotos.indexOf(photo))};
+      tile.addEventListener('click',preview);
+      tile.addEventListener('keydown',event=>{if(event.target===tile&&(event.key==='Enter'||event.key===' ')){event.preventDefault();preview()}})
+    }
+    if(photo.preUpload?.inFlight){
+      const bar=document.createElement('progress');bar.className='pending-photo-progress';bar.max=100;
+      if(photo.uploadPercent!==null)bar.value=photo.uploadPercent||0;
+      const label=document.createElement('span');label.className='pending-photo-progress-label';
+      label.textContent=photo.uploadPercent===null?'正在上传…':(photo.uploadPercent||0)+'%';tile.append(bar,label)
+    }
     return tile
   }));
   if(typeof selected!=='undefined'&&selected&&typeof tasks!=='undefined'&&Array.isArray(tasks)&&typeof renderComposer==='function'){
@@ -300,8 +444,7 @@ function renderPendingPhotos(){
 
 function clearPendingPhotos(){
   for(const photo of pendingPhotos){
-    photo._removed=true;
-    URL.revokeObjectURL(photo.url)
+    releasePendingMedia(photo)
   }
   pendingPhotos=[];
   if(typeof photoDrafts!=='undefined'&&photoDrafts)photoDrafts.clear(currentPhotoDraftKey(),{revoke:false});
@@ -338,21 +481,24 @@ function addPhotos(files){
   const fresh=[];
   for(const file of files){
     if(pendingPhotos.length>=MAX_PENDING_PHOTOS){
-      $('photo-error').textContent=typeof uiText==='function'?uiText('composer.maxPhotos','每次最多选择 8 张图片'):'每次最多选择 8 张图片';
+      const hasVideo=pendingPhotos.some(isVideoMedia)||isVideoMedia({file});
+      $('photo-error').textContent=typeof uiText==='function'?uiText(hasVideo?'composer.maxAttachments':'composer.maxPhotos',hasVideo?'每次最多选择 8 个附件':'每次最多选择 8 张图片'):(hasVideo?'每次最多选择 8 个附件':'每次最多选择 8 张图片');
       break
     }
-    const type=file.type||(/\.heic$/i.test(file.name)?'image/heic':/\.heif$/i.test(file.name)?'image/heif':'');
-    if(!['image/jpeg','image/png','image/webp','image/gif','image/heic','image/heif'].includes(type)){
-      $('photo-error').textContent='请选 JPEG、PNG、WebP、GIF 或 HEIC 图片';
+    const type=normalizedMediaType(file);
+    const video=['video/mp4','video/quicktime','video/webm','video/x-m4v','video/m4v'].includes(type);
+    if(!video&&!['image/jpeg','image/png','image/webp','image/gif','image/heic','image/heif'].includes(type)){
+      $('photo-error').textContent='请选择 JPEG、PNG、WebP、GIF、HEIC 图片或 MP4、MOV、WebM、M4V 视频';
       continue
     }
-    if(file.size>8*1024*1024){$('photo-error').textContent='单张图片不能超过 8 MB';continue}
-    const photo={file,type,url:URL.createObjectURL(file)};
+    if(file.size>(video?64:8)*1024*1024){$('photo-error').textContent=video?'单个视频不能超过 64 MB':'单张图片不能超过 8 MB';continue}
+    if(!file.size){$('photo-error').textContent='不能上传空文件';continue}
+    const photo={file,type,url:URL.createObjectURL(file),...(video?{kind:'video'}:{})};
     pendingPhotos.push(photo);
     fresh.push(photo);
     added=true
   }
-  for(const p of fresh)startPhotoPreUpload(p);
+  for(const p of fresh){startPhotoPreUpload(p);if(isVideoMedia(p))extractPendingVideoPreview(p)}
   renderPendingPhotos();
   if(added&&typeof photoDrafts!=='undefined'&&photoDrafts)photoDrafts.persist(currentPhotoDraftKey(),pendingPhotos)
 }

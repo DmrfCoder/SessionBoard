@@ -281,7 +281,7 @@ test('mobile styling uses scoped, higher-specificity fold rules and CSP-compatib
   assert.match(css, /#form\{\s*display:grid;grid-template-columns:auto auto minmax\(0,1fr\) auto auto/);
   assert.match(css, /\.keyboard-open #composer-area:not\(\.mobile-composer-tools-open\) #form\{\s*grid-template-columns:auto minmax\(0,1fr\) auto/);
   const photoButton = /<button\b[^>]*\bid="photo-picker"[^>]*>[\s\S]*?<\/button>/.exec(page())?.[0];
-  assert.match(photoButton, /aria-label="从相册选择图片" title="添加图片"><svg width="17" height="17"/);
+  assert.match(photoButton, /aria-label="从相册选择照片或视频" title="添加照片或视频"><svg width="17" height="17"/);
   assert.doesNotMatch(photoButton, /＋|\s(?:style|onclick)=/i);
   assert.match(css, /#composer-area:not\(\.mobile-composer-tools-open\) \.composer-toolbar:has\(\.followup-state\.error,#retry-turn-btn:not\(\[hidden\]\),#reopen-question-btn:not\(\[hidden\]\)\)\{\s+display:flex!important/);
   assert.match(css, /#shell\.mobile-detail\.mobile-composer-collapsed #composer-area \.composer-inner\{display:none\}/);

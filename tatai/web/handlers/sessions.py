@@ -10,6 +10,7 @@ import secrets
 import stat
 import subprocess
 import threading
+import tempfile
 import time
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
@@ -22,7 +23,9 @@ import followup_outbox
 from tatai import paths
 from tatai.core.outbox import _synthetic_followup_id
 from tatai.core.session_search import search_sessions
-from tatai.core.uploads import IMAGE_FORMATS, MAX_IMAGE_BYTES, MAX_MESSAGE_IMAGES, prune_drafts
+from tatai.core.uploads import (IMAGE_FORMATS, VIDEO_FORMATS, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES,
+                                MAX_MESSAGE_IMAGES, UPLOADED_MEDIA_PATH_RE, prune_drafts)
+from tatai.core.video_media import process_uploaded_video
 from tatai.core.workspace import chat_folder
 from tatai.remote.envelope import normalize_slug
 from tatai.remote.link import RelayEndpoint
@@ -813,53 +816,82 @@ class SessionHandlers:
         if not self.valid_write_origin():
             self.send_json(403, {'error': '来源无效'})
             return
-        content_type = self.headers.get('Content-Type', '').split(';', 1)[0]
-        image_format = IMAGE_FORMATS.get(content_type)
-        if image_format is None:
-            self.send_json(415, {'error': '请选择 JPEG、PNG、WebP、GIF 或 HEIC 图片'})
+        content_type = self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower()
+        media_format = IMAGE_FORMATS.get(content_type) or VIDEO_FORMATS.get(content_type)
+        video = content_type in VIDEO_FORMATS
+        if media_format is None:
+            self.close_connection = True
+            self.send_json(415, {'error': '请选择 JPEG、PNG、WebP、GIF、HEIC 图片或 MP4、MOV、WebM、M4V 视频'})
             return
         try:
             length = int(self.headers.get('Content-Length', '0'))
         except ValueError:
             length = 0
-        if not 0 < length <= MAX_IMAGE_BYTES:
-            self.send_json(413, {'error': '单张图片不能超过 8 MB'})
-            return
-        image = self.rfile.read(length)
-        (extension, valid) = image_format
-        if len(image) != length or not valid(image):
-            self.send_json(400, {'error': '图片内容无效'})
+        limit = MAX_VIDEO_BYTES if video else MAX_IMAGE_BYTES
+        if not 0 < length <= limit:
+            self.close_connection = True
+            self.send_json(413, {'error': '单个视频不能超过 64 MB' if video else '单张图片不能超过 8 MB'})
             return
         if draft:
             prune_drafts()
         directory = (paths.DRAFTS_DIR if draft else paths.UPLOADS_DIR) / session_id
-        directory.mkdir(mode=448, parents=True, exist_ok=True)
-        if draft and len(list(directory.iterdir())) >= MAX_MESSAGE_IMAGES * 2:
-            self.send_json(413, {'error': f'一次最多附 {MAX_MESSAGE_IMAGES} 张图片'})
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if draft and sum(bool(UPLOADED_MEDIA_PATH_RE.fullmatch(
+                f'/api/sessions/{session_id}/uploads/{item.name}')) for item in directory.iterdir()) >= MAX_MESSAGE_IMAGES * 2:
+            self.close_connection = True
+            self.send_json(413, {'error': (f'一次最多附 {MAX_MESSAGE_IMAGES} 个图片或视频' if video else f'一次最多附 {MAX_MESSAGE_IMAGES} 张图片')})
             return
+        extension, valid = media_format
         image_id = secrets.token_urlsafe(18) + '.' + ('jpg' if extension == 'heic' else extension)
         image_path = directory / image_id
-        if extension == 'heic':
-            original = image_path.with_suffix('.heic')
-            try:
-                with original.open('xb') as output:
-                    os.chmod(original, 384)
-                    output.write(image)
-                subprocess.run(['/usr/bin/sips', '-s', 'format', 'jpeg', str(original), '--out', str(image_path)], check=True, capture_output=True, timeout=30)
-                os.chmod(image_path, 384)
-                if image_path.stat().st_size > MAX_IMAGE_BYTES or not image_path.read_bytes().startswith(b'\xff\xd8\xff'):
-                    raise ValueError('converted image invalid')
-            except (OSError, subprocess.SubprocessError, ValueError):
-                image_path.unlink(missing_ok=True)
-                self.send_json(400, {'error': 'HEIC 图片转换失败，请改用 JPEG'})
-                return
-            finally:
-                original.unlink(missing_ok=True)
-        else:
-            with image_path.open('xb') as output:
-                os.chmod(image_path, 384)
-                output.write(image)
-        self.send_json(201, {'image_id': image_id, 'url': f'/api/sessions/{session_id}/uploads/{image_id}'})
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as output:
+                temp_path = Path(output.name)
+                os.chmod(temp_path, 0o600)
+                remaining = length
+                prefix = bytearray()
+                validated = False
+                while remaining:
+                    chunk = self.rfile.read(min(64 * 1024 if validated else 4096 - len(prefix), remaining))
+                    if not chunk:
+                        raise ValueError('incomplete media')
+                    remaining -= len(chunk)
+                    if not validated:
+                        prefix.extend(chunk[:4096 - len(prefix)])
+                        if len(prefix) >= 4096 or remaining == 0:
+                            if not valid(bytes(prefix)):
+                                raise ValueError('invalid media')
+                            validated = True
+                    output.write(chunk)
+            if extension == 'heic':
+                subprocess.run(['/usr/bin/sips', '-s', 'format', 'jpeg', str(temp_path), '--out', str(image_path)],
+                               check=True, capture_output=True, timeout=30)
+                os.chmod(image_path, 0o600)
+                with image_path.open('rb') as converted:
+                    if image_path.stat().st_size > MAX_IMAGE_BYTES or not converted.read(3).startswith(b'\xff\xd8\xff'):
+                        raise ValueError('converted image invalid')
+            else:
+                os.replace(temp_path, image_path)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            image_path.unlink(missing_ok=True)
+            self.close_connection = True
+            error = 'HEIC 图片转换失败，请改用 JPEG' if extension == 'heic' else ('视频内容无效' if video else '图片内容无效')
+            self.send_json(400, {'error': error})
+            return
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+        response = {'image_id': image_id, 'url': f'/api/sessions/{session_id}/uploads/{image_id}',
+                    'kind': 'video' if video else 'image', 'size': length}
+        if video:
+            meta = process_uploaded_video(image_path)
+            if image_path.with_suffix('.poster.jpg').is_file():
+                response['poster_url'] = f'/api/sessions/{session_id}/uploads/{image_path.stem}.poster.jpg'
+            for key in ('duration', 'width', 'height'):
+                if key in meta:
+                    response[key] = meta[key]
+        self.send_json(201, response)
 
     def handle_read(self, session_id):
         try:

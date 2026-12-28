@@ -1241,9 +1241,9 @@ class WhitelistTest(unittest.TestCase):
 
     def test_row_get_uploads(self):
         name = 'Ab3_-' * 4 + 'Zz09'
-        for ext in ('jpg', 'png', 'webp', 'gif'):
+        for ext in ('jpg', 'png', 'webp', 'gif', 'mp4', 'mov', 'webm', 'm4v', 'poster.jpg'):
             self.assertOnly('GET', '%s/uploads/%s.%s' % (S, name, ext))
-        for bad in (name + '.svg', name[:-1] + '.png', name + 'x.png', name[:-1] + '!.png'):
+        for bad in (name + '.meta.json', name + '.frames.jpg', name + '.posterXjpg', name + '.svg', name[:-1] + '.png', name + 'x.png', name[:-1] + '!.png'):
             self.assertEqual(decide('GET', '%s/uploads/%s' % (S, bad)), 403, bad)
 
     def test_row_get_followup_questions_confirmation(self):
@@ -1289,11 +1289,38 @@ class WhitelistTest(unittest.TestCase):
             self.assertEqual(decide('POST', S + suffix, 'application/json', 1025), 413, suffix)
             self.assertEqual(decide('POST', S + suffix, 'text/json', 2), 415, suffix)
 
+    def test_peer_upload_proxy_has_extended_timeout(self):
+        from tatai.web.handlers.peers import PeerHandlers
+        from types import SimpleNamespace
+        cases = [
+                ('POST', S + '/uploads', 180.0), ('GET', S + '/messages', 25.0),
+                ('POST', '/api/extensions/panels/demo/rpc', 120.0)]
+        media_path = S + '/uploads/' + 'a' * 24
+        cases.extend(('GET', media_path + '.' + ext, 180.0) for ext in ('mp4', 'mov', 'webm', 'm4v'))
+        cases.extend(('GET', media_path + '.' + ext, 25.0) for ext in ('png', 'poster.jpg'))
+        for method, path, timeout in cases:
+            with self.subTest(method=method, path=path):
+                handler = mock.Mock()
+                handler.path = path
+                handler.headers = {'Content-Length': '0'}
+                handler.current_principal.return_value = SimpleNamespace(authenticated=True, kind='browser')
+                hub = handler.server.peer_hub.return_value
+                hub.proxy_http.return_value = (200, [], b'')
+                PeerHandlers.handle_peer_proxy(handler, method, 'node', path)
+                self.assertEqual(hub.proxy_http.call_args.kwargs['timeout'], timeout)
+
     def test_row_post_uploads(self):
         for target in (S + '/uploads', '/api/drafts/%s/uploads' % SID):
             for kind in ('jpeg', 'png', 'webp', 'gif', 'heic', 'heif'):
                 self.assertEqual(decide('POST', target, 'image/' + kind, 8 * 1024 * 1024), 200, (target, kind))
-            self.assertEqual(decide('POST', target, 'image/png', 8 * 1024 * 1024 + 1), 413)
+            for kind in routes.IMAGE_TYPES:
+                self.assertEqual(decide('POST', target, kind, 8 * 1024 * 1024 + 1), 413)
+            for kind in routes.VIDEO_TYPES:
+                self.assertEqual(decide('POST', target, kind, 64 * 1024 * 1024), 200)
+                self.assertEqual(decide('POST', target, kind + '; charset=binary', 64 * 1024 * 1024), 200)
+                self.assertEqual(decide('POST', target, kind, 64 * 1024 * 1024 + 1), 413)
+            for kind in ('video/avi', 'application/octet-stream', 'image/svg+xml'):
+                self.assertEqual(decide('POST', target, kind, 1), 415)
             for bad in ('image/svg+xml', 'application/json', None):
                 self.assertEqual(decide('POST', target, bad, 10), 415, bad)
             self.assertEqual(decide('PUT', target, 'image/png', 10), 403)
@@ -1424,7 +1451,7 @@ class WhitelistTest(unittest.TestCase):
             ('GET', s + '/messages', ('before', 'final_only', 'include_meta', 'limit', 'max_delta', 'pv', 'resolve_alias', 'rev', 'since', 'stamp', 'tail', 'tail_fallback', 'ws'), None, 0, None),
             ('GET', s + '/archive-binding', (), None, 0, None),
             ('GET', s + '/images/[0-9]+/[0-9]+', (), None, 0, None),
-            ('GET', s + '/uploads/[A-Za-z0-9_-]{24}\\.(jpg|png|webp|gif)', (), None, 0, None),
+            ('GET', s + '/uploads/[A-Za-z0-9_-]{24}\\.(?:jpg|png|webp|gif|mp4|mov|webm|m4v|poster\\.jpg)', (), None, 0, None),
             ('GET', s + '/file', ('base', 'path'), None, 0, None),
             ('GET', s + '/file-raw', ('base', 'download', 'path'), None, 0, None),
             ('GET', s + '/followup', (), None, 0, None), ('GET', s + '/questions', (), None, 0, None),
@@ -1469,8 +1496,8 @@ class WhitelistTest(unittest.TestCase):
             ('POST', s + '/topic', (), j, 4 * k, None),
             ('POST', s + '/team', (), j, 256 * k, None),
             ('POST', s + '/goals', (), j, 256 * k, None),
-            ('POST', s + '/uploads', (), 'image', 8 * m, None),
-            ('POST', '/api/drafts/' + u + '/uploads', (), 'image', 8 * m, None),
+            ('POST', s + '/uploads', (), 'media', 64 * m, None),
+            ('POST', '/api/drafts/' + u + '/uploads', (), 'media', 64 * m, None),
             ('PUT', '/api/permissions', (), j, 16 * k, routes.GLOBAL_SETTINGS),
             ('PUT', '/api/feishu/settings', (), j, 16 * k, None),
             ('PUT', '/api/teams/catalog', (), j, 256 * k, None),

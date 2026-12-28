@@ -1,3 +1,5 @@
+import {createVideoCache} from './transport.js';
+import {observeBlobUpload} from '../relay/client.js';
 // The relay transport: the same interface as the direct transport (transport.js), carried end-to-end
 // encrypted through the relay by a RelayConnection (web/src/remote/connection.js).
 //
@@ -78,11 +80,15 @@ export function requestParts(path, init = {}) {
   return {method, headers, body};
 }
 
-async function drain(inner, release) {
+async function drain(inner, release, onDownloadProgress) {
   const chunks = [];
   let size = 0;
   try {
-    for await (const chunk of inner.body) { chunks.push(chunk); size += chunk.length; }
+    const total = Number(new RelayHeaders(inner.headers).get('content-length')) || 0;
+    for await (const chunk of inner.body) {
+      chunks.push(chunk); size += chunk.length;
+      try { onDownloadProgress?.({loaded: size, total}); } catch {}
+    }
   } finally {
     release();
   }
@@ -208,6 +214,8 @@ export async function relayFetch(connection, path, init = {}, etagCache = null) 
   const signal = init?.signal ?? null;
   if (signal?.aborted) throw abortError(signal);
   const parts = requestParts(path, init);
+  // Separate observer identity for concurrent uploads of the same local File (slice is zero-copy).
+  if (typeof init?.onUploadProgress === 'function' && parts.body instanceof Blob) parts.body = parts.body.slice(0, parts.body.size, parts.body.type);
   const requestHeaders = new Map(parts.headers);
   const cacheKey = parts.method === 'GET' && etagCache
     ? JSON.stringify([path, requestHeaders.get('accept') ?? ''])
@@ -238,9 +246,11 @@ export async function relayFetch(connection, path, init = {}, etagCache = null) 
   };
   const priority = init?.priority ?? inferRelayPriority(parts.method, path);
   let opened;
+  const stopObserving = observeBlobUpload(parts.body, init?.onUploadProgress);
   try {
     opened = await openStream(streamConnection, {...parts, path, signal, prepareHeaders, priority});
   } catch (err) {
+    stopObserving();
     if (signal?.aborted) throw abortError(signal);
     throw networkError(err);
   }
@@ -265,7 +275,7 @@ export async function relayFetch(connection, path, init = {}, etagCache = null) 
 
   const store = lease && response.status === 200 && etag
     && /^application\/json\s*(?:;|$)/i.test(headers.get('content-type') ?? '');
-  const body = drain(response, release).then(async (bytes) => {
+  const body = drain(response, () => { release(); stopObserving(); }, init?.onDownloadProgress).then(async (bytes) => {
     // Pin the body whose ETag was sent, even if another request replaced it during revalidation.
     if (revalidated) return cacheEntry.bytes.slice();
     if (gzipped) bytes = await gunzipBytes(bytes);
@@ -281,6 +291,7 @@ export async function relayFetch(connection, path, init = {}, etagCache = null) 
 }
 
 export function createRelayTransport({connection, images = null, document = globalThis.document} = {}) {
+  const videos = createVideoCache();
   const etagCache = createEtagCache(connection);
   const unsubscribe = connection.subscribe?.(etagCache.sync);
   const request = (path, init) => relayFetch(connection, path, init, etagCache);
@@ -294,8 +305,39 @@ export function createRelayTransport({connection, images = null, document = glob
     name: 'relay',
     connection,
     images: cache,
+    videos,
+    async loadVideo(path, opts) {
+      if (opts?.signal?.aborted) throw abortError(opts.signal);
+      const hit = videos.peek(path);
+      if (hit) return hit;
+      let response;
+      try {
+        response = await request(path, {headers: {accept: 'video/*'}, priority: 'normal',
+          signal: opts?.signal, onDownloadProgress: opts?.onProgress});
+      } catch (err) {
+        if (/MESSAGE_TOO_LARGE|size limit|body too large/i.test(String(err?.message || '') + ' ' + String(err?.cause?.message || ''))) {
+          throw new Error('远程电脑端暂不支持此视频大小，请升级电脑端 Tower 后重试');
+        }
+        throw err;
+      }
+      if (!response.ok) throw new Error(response.status === 413
+        ? '视频过大，请升级远程电脑端 Tower 后重试（413）' : '视频加载失败（HTTP ' + response.status + '）');
+      let blob;
+      try { blob = await response.blob(); } catch (err) {
+        if (/MESSAGE_TOO_LARGE|size limit|body too large/i.test(String(err?.message || '') + ' ' + String(err?.cause?.message || ''))) {
+          throw new Error('远程电脑端暂不支持此视频大小，请升级电脑端 Tower 后重试');
+        }
+        throw err;
+      }
+      if (opts?.signal?.aborted) throw abortError(opts.signal);
+      if (blob.size > 64 * 1024 * 1024) throw new RangeError('视频不能超过 64 MB');
+      const url = videos.seed(path, blob);
+      if (!url) throw new Error('视频缓存已释放');
+      return url;
+    },
     request,
-    upload: (path, body, type) => request(path, {method: 'POST', headers: {'Content-Type': type}, body}),
+    upload: (path, body, type, opts) => request(path, {method: 'POST', headers: {'Content-Type': type}, body,
+      signal: opts?.signal, onUploadProgress: opts?.onProgress}),
     canStream: () => !connection.status.terminal,
     events: (path) => new RelayEventSource(path, {connection}),
     image: (path) => cache.get(path),
@@ -303,6 +345,7 @@ export function createRelayTransport({connection, images = null, document = glob
       unsubscribe?.();
       etagCache.dispose();
       cache.dispose();
+      videos.dispose();
     },
   };
 }

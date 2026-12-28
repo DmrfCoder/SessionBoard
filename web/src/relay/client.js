@@ -20,6 +20,14 @@ const encoder = new TextEncoder();
 // A Blob body is read in slices and handed to the session only while the stream's queued bytes stay
 // below the high-water mark (specification 8.3: the I/O layer applies backpressure to its data source),
 // so an 8 MiB upload never sits in memory twice.
+// Carries upload observers through the shared stream opener without changing protocol headers.
+const uploadObservers = new WeakMap();
+export function observeBlobUpload(body, callback) {
+  if (!body || typeof body !== 'object' || typeof callback !== 'function') return () => {};
+  uploadObservers.set(body, callback);
+  return () => { if (uploadObservers.get(body) === callback) uploadObservers.delete(body); };
+}
+
 const BLOB_SLICE = 256 * 1024;
 const BLOB_HIGH_WATER = 1024 * 1024;
 const RECENT_PEER_FRAME_SECONDS = 3;
@@ -49,6 +57,7 @@ function closedError(code, authenticated) {
 }
 
 class ResponseStream {
+  #loaded = 0; #total = 0;
   #controls; #chunks = []; #done = false; #error = null; #aborted = false; #wake = null; #resolve; #reject;
 
   constructor(controls) {
@@ -67,6 +76,7 @@ class ResponseStream {
   }
 
   onResponse(event) {
+    this.#total = Number(new Map(event.headers).get('content-length')) || 0;
     if (event.endStream) this.#done = true;
     this.#resolve(new RelayResponse(this, event));
   }
@@ -108,6 +118,8 @@ class ResponseStream {
       if (this.#chunks.length) {
         const chunk = this.#chunks.shift();
         this.#controls.ack(chunk.length);
+        this.#loaded += chunk.length;
+        try { this.#controls.onDownloadProgress?.({loaded: this.#loaded, total: this.#total}); } catch {}
         return { value: chunk, done: false };
       }
       if (this.#done) return { value: undefined, done: true };
@@ -493,13 +505,14 @@ export class RelayClient {
   // fetch-like request. `body` may be a string, bytes or a Blob (at most 8 MiB); a Blob is streamed in
   // slices under flow control. `signal` (an AbortSignal) cancels the stream (CANCEL(cancelled)) and rejects
   // with the signal's reason. Resolves at the response head.
-  async request({ method = 'GET', path, headers = [], body = null, signal = null } = {}) {
+  async request({ method = 'GET', path, headers = [], body = null, signal = null, onUploadProgress = uploadObservers.get(body), onDownloadProgress = null } = {}) {
     if (signal?.aborted) throw abortReason(signal);
     if (this.phase !== 'session' || !this.#session?.isOpen) throw new TypeError('not connected');
     const blob = isBlob(body) ? body : null;
     const bytes = blob ? null : bodyBytes(body);
     const streamId = this.#session.openRequest(method, path, headerList(headers), blob ? blob.size : bytes ? bytes.length : 0);
     const stream = new ResponseStream({
+      onDownloadProgress,
       ack: (size) => {
         try { this.#session.ack(streamId, size); } catch { return; }
         this.#flush().catch(() => {});
@@ -515,11 +528,11 @@ export class RelayClient {
     if (signal) signal.addEventListener('abort', () => stream.abort(abortReason(signal)), { once: true });
     if (bytes?.length) this.#session.sendData(streamId, bytes);
     await this.#flush();
-    if (blob?.size) this.#sendBlob(streamId, stream, blob);
+    if (blob?.size) this.#sendBlob(streamId, stream, blob, onUploadProgress);
     return stream.response;
   }
 
-  async #sendBlob(streamId, stream, blob) {
+  async #sendBlob(streamId, stream, blob, onUploadProgress) {
     const live = () => this.#session?.isOpen && this.#streams.get(streamId) === stream;
     try {
       for (let offset = 0; offset < blob.size;) {
@@ -531,6 +544,7 @@ export class RelayClient {
         this.#session.sendData(streamId, chunk);
         offset = end;
         await this.#flush();
+        try { onUploadProgress?.({loaded: offset, total: blob.size}); } catch {}
       }
       // The response ended before the whole body went out (e.g. an early 413): stop the request direction.
       if (stream.complete && this.#session?.isOpen) {

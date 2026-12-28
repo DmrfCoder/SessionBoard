@@ -6,6 +6,7 @@ import re
 
 import followup_outbox
 
+from tatai.core.uploads import attachment_descriptor
 from tatai.core.prompts import extract_referenced_sessions, public_referenced_sessions, strip_prompt_prefixes
 from tatai.core.transcripts import read_transcript
 
@@ -128,7 +129,7 @@ def build_session_outbox(board, session_id, state_snap=None, *, messages=None, i
                         'text': text,
                         'imageIds': image_ids,
                         'images': [
-                            {'url': f'/api/sessions/{session_id}/uploads/{iid}', 'alt': f'图片 {i + 1}'}
+                            attachment_descriptor(session_id, iid, i + 1)
                             for i, iid in enumerate(image_ids)
                         ],
                         'quote': st.get('quote') if isinstance(st.get('quote'), dict) else None,

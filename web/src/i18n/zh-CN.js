@@ -650,6 +650,10 @@ export const ZH_CN = {
   },
   composer: {
     maxPhotos: '每次最多选择 8 张图片',
+    maxAttachments: '每次最多选择 8 个附件',
+    photoPicker: '从相册选择照片或视频',
+    uploadingVideo: '正在上传视频…',
+    uploadingAttachments: '正在上传附件…',
   },
   hosts: {
     claudeNewSessionNote: '看板新建的 Claude 会话运行于 Claude Code 命令行端，可在看板或终端继续；结构化提问与审批均会在看板展示。',

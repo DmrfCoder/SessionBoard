@@ -13,6 +13,7 @@ import threading
 import time
 
 import session_hosts
+from tatai.core.uploads import attachment_descriptor
 from tatai.core.prompts import public_referenced_sessions
 
 ACTIVE_STATES = {'queued', 'delivered'}
@@ -341,7 +342,7 @@ def format_public(row):
         'text': row.get('display_text') or row['text'] or '',
         'imageIds': image_ids,
         'images': [
-            {'url': f'/api/sessions/{session_id}/uploads/{iid}', 'alt': f'图片 {i + 1}'}
+            attachment_descriptor(session_id, iid, i + 1)
             for i, iid in enumerate(image_ids)
         ],
         'quote': quote,

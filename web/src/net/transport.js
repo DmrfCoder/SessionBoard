@@ -13,8 +13,9 @@
 //     Response-like object (ok, status, headers, text(), json()) once the response head has arrived and
 //     rejects on network failure or abort, as fetch does.
 //
-//   upload(path, body, type) -> Promise<Response>
+//   upload(path, body, type, opts?) -> Promise<Response>
 //     POST of raw bytes (a Blob or File) with Content-Type `type`; resolves like request().
+//     opts.onProgress({loaded, total}) observes upload bytes without changing the wire protocol.
 //
 //   canStream() -> boolean
 //     Whether events() can open a stream here.
@@ -50,7 +51,11 @@ export function createNet(initial) {
     get transport() { return transport; },
     use(next) { transport = next; },
     request: (path, init) => transport.request(path, init),
-    upload: (path, body, type) => transport.upload(path, body, type),
+    upload: (path, body, type, opts) => transport.upload(path, body, type, opts),
+    loadVideo: (path, opts) => transport.loadVideo(path, opts),
+    seedVideo: (path, blob) => transport.videos?.seed(path, blob) ?? null,
+    peekVideo: path => transport.videos?.peek(path) ?? null,
+    evictVideo: path => transport.videos?.evict(path) ?? false,
     canStream: () => transport.canStream(),
     events: path => transport.events(path),
     // Resolve the address of an image and hand it to `apply` (for example url => img.src = url).
@@ -78,5 +83,43 @@ export function createNet(initial) {
     peekImage(path) {
       return transport.images?.peek?.(path) ?? null;
     },
+  };
+}
+
+// Video bytes are intentionally memory-only. Each transport owns a separate bounded LRU.
+export function createVideoCache({urlApi = globalThis.URL, maxEntries = 3, maxBytes = 128 * 1024 * 1024} = {}) {
+  const entries = new Map();
+  let size = 0, disposed = false;
+  const evict = path => {
+    const entry = entries.get(path);
+    if (!entry) return false;
+    entries.delete(path);
+    size -= entry.size;
+    urlApi.revokeObjectURL(entry.url);
+    return true;
+  };
+  return {
+    peek(path) {
+      const entry = entries.get(path);
+      if (!entry) return null;
+      entries.delete(path);
+      entries.set(path, entry);
+      return entry.url;
+    },
+    seed(path, blob) {
+      if (disposed || !blob || !blob.size || blob.size > maxBytes) return null;
+      const existing = entries.get(path);
+      if (existing?.blob === blob) {
+        entries.delete(path); entries.set(path, existing); return existing.url;
+      }
+      evict(path);
+      const url = urlApi.createObjectURL(blob);
+      entries.set(path, {url, size: blob.size, blob});
+      size += blob.size;
+      while (entries.size > maxEntries || size > maxBytes) evict(entries.keys().next().value);
+      return url;
+    },
+    evict,
+    dispose() { disposed = true; for (const path of entries.keys()) evict(path); },
   };
 }

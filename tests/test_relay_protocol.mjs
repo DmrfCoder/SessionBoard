@@ -21,6 +21,16 @@ const T0 = 1000;
 const text = (bytes) => new TextDecoder().decode(bytes);
 const utf8 = (value) => new TextEncoder().encode(value);
 
+test('media limits preserve protocol versions and header contracts', () => {
+  assert.equal(R.MAX_REQUEST_BODY, 64 * 1024 * 1024);
+  assert.equal(R.MAX_RESPONSE_BODY, 64 * 1024 * 1024);
+  assert.deepEqual(R.SUPPORTED_VERSIONS, [2, 1]);
+  assert.deepEqual(R.REQUEST_HEADERS_V1, ['accept', 'content-type', 'last-event-id']);
+  assert.deepEqual(R.REQUEST_HEADERS_V2, [...R.REQUEST_HEADERS_V1, 'accept-encoding', 'if-none-match']);
+  assert.deepEqual(R.RESPONSE_HEADERS_V1, ['cache-control', 'content-length', 'content-type', 'retry-after']);
+  assert.deepEqual(R.RESPONSE_HEADERS_V2, [...R.RESPONSE_HEADERS_V1, 'content-encoding', 'etag']);
+});
+
 // ----- helpers ---------------------------------------------------------------------------------------------
 
 // WebCrypto ECDSA is randomized, so vector signatures are replayed: each recorded signature must verify
@@ -497,7 +507,7 @@ test('session: limits on sizes, streams, windows and record counts', async () =>
   assert.throws(() => R.mux.parseFrame(new Uint8Array(R.MAX_RECORD_PLAINTEXT + 1)), (err) => err.code === ErrorCode.MESSAGE_TOO_LARGE);
 
   // A full 8 MiB upload moves in window-sized rounds.
-  const body = new Uint8Array(R.MAX_REQUEST_BODY).map((_, i) => i & 0xff);
+  const body = new Uint8Array(8 * 1024 * 1024).map((_, i) => i & 0xff);
   const stream = device.openRequest('POST', `/api/drafts/${SID}/uploads`, [['content-type', 'image/png']], body.length);
   device.sendData(stream, body);
   let received = 0;
@@ -960,7 +970,7 @@ test('interop: JS device <-> Python agent through a byte-forwarding relay', { ti
   assert.equal(echo.device, paired.device_id);
 
   // A maximum-size (8 MiB) image upload exercises flow control across the language boundary.
-  const image = new Uint8Array(R.MAX_REQUEST_BODY);
+  const image = new Uint8Array(8 * 1024 * 1024);
   for (let i = 0; i < image.length; i += 65536) crypto.getRandomValues(image.subarray(i, i + 65536));
   const upload = await client.request({ method: 'POST', path: `/api/drafts/${SID}/uploads`, headers: [['content-type', 'image/png']], body: image });
   assert.equal(upload.status, 201);

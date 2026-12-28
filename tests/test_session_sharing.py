@@ -121,6 +121,36 @@ class ShareStoreUnitTest(unittest.TestCase):
 
 
 class ShareRouteIsolationTest(unittest.TestCase):
+    def test_video_uploads_and_reads_keep_single_session_isolation(self):
+        prefix = f'/api/sessions/{SID_1}/uploads'
+        name = 'A' * 24
+        for mode in ('view', 'chat'):
+            scope = ShareScope(b'\x01' * 16, SID_1, mode, 'readonly', '访客')
+            for ext in ('mp4', 'mov', 'webm', 'm4v', 'poster.jpg'):
+                path = f'{prefix}/{name}.{ext}'
+                self.assertTrue(remote_routes.check_share_request('GET', path, [], 0, scope).allowed)
+                self.assertTrue(web_auth.share_path_allowed('GET', path, SID_1, mode))
+                other = path.replace(SID_1, SID_2)
+                self.assertEqual(remote_routes.check_share_request('GET', other, [], 0, scope).status, 403)
+                self.assertFalse(web_auth.share_path_allowed('GET', other, SID_1, mode))
+            for ext in ('meta.json', 'frames.jpg', 'svg', 'posterXjpg'):
+                path = f'{prefix}/{name}.{ext}'
+                self.assertEqual(remote_routes.check_share_request('GET', path, [], 0, scope).status, 403)
+                self.assertFalse(web_auth.share_path_allowed('GET', path, SID_1, mode))
+            for types, limit in ((remote_routes.IMAGE_TYPES, 8 * 1024 * 1024),
+                                 (remote_routes.VIDEO_TYPES, 64 * 1024 * 1024)):
+                for kind in types:
+                    headers = [('content-type', kind)]
+                    self.assertEqual(remote_routes.check_share_request(
+                        'POST', prefix, headers, limit, scope).allowed, mode == 'chat')
+                    self.assertEqual(remote_routes.check_share_request(
+                        'POST', prefix, headers, limit + 1, scope).status, 413 if mode == 'chat' else 403)
+                    self.assertEqual(remote_routes.check_share_request(
+                        'POST', prefix.replace(SID_1, SID_2), headers, 1, scope).status, 403)
+            self.assertEqual(remote_routes.check_share_request(
+                'POST', prefix, [('content-type', 'video/avi')], 1, scope).status,
+                415 if mode == 'chat' else 403)
+
     def test_check_share_request_hard_isolates_single_session(self):
         scope_view = ShareScope(b'\x01' * 16, SID_1, 'view', 'readonly', '小明')
         scope_chat = ShareScope(b'\x02' * 16, SID_1, 'chat', 'readonly', '小红')

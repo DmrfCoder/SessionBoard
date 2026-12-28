@@ -14,7 +14,7 @@
 // Failures are not cached, so the next render tries again.
 
 const API_PATH = /^\/api\//;
-const PERSISTABLE_IMAGE_PATH = /^\/api\/(?:sessions\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/(?:images\/\d+\/\d+|uploads\/[A-Za-z0-9_-]+\.(?:jpg|png|webp|gif))|host-icons\/[a-z0-9_-]+\.png)$/;
+const PERSISTABLE_IMAGE_PATH = /^\/api\/(?:sessions\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/(?:images\/\d+\/\d+|uploads\/[A-Za-z0-9_-]+\.(?:jpg|png|webp|gif|poster\.jpg))|host-icons\/[a-z0-9_-]+\.png)$/;
 const MAX_PERSIST_BYTES = 16 * 1024 * 1024;
 const IDB_STORE = 'images';
 
@@ -97,7 +97,8 @@ export function createIdbImageStore({
       }
     },
     async put(path, blob) {
-      if (typeof path !== 'string' || !path) return;
+      if (!isPersistableImagePath(path)) return;
+      if (blob?.type?.startsWith('video/')) return;
       if (typeof Blob !== 'function' || !(blob instanceof Blob) || blob.size <= 0 || blob.size > MAX_PERSIST_BYTES) return;
       try {
         const buf = await blob.arrayBuffer();
@@ -198,7 +199,7 @@ export class ImageCache {
   // immediately without re-downloading over the network or relay, and persist to IndexedDB.
   seed(path, blob) {
     if (typeof path !== 'string' || !API_PATH.test(path)) return null;
-    if (!blob || typeof blob !== 'object') return null;
+    if (!blob || typeof blob !== 'object' || blob.type?.startsWith('video/') || /\.(?:mp4|mov|webm|m4v)(?:[?#]|$)/i.test(path)) return null;
     const size = typeof blob.size === 'number' ? blob.size : 0;
     if (size <= 0) return null;
     const existing = this.#entries.get(path);
@@ -250,7 +251,7 @@ export class ImageCache {
   get(path) {
     if (typeof path !== 'string') return this.broken();
     if (/^(?:data|blob):/i.test(path)) return path;
-    if (!API_PATH.test(path)) return this.broken();
+    if (!API_PATH.test(path) || /\.(?:mp4|mov|webm|m4v)(?:[?#]|$)/i.test(path)) return this.broken();
     const entry = this.#entries.get(path);
     if (entry) {
       this.#entries.delete(path);

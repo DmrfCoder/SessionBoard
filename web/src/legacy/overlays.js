@@ -55,6 +55,55 @@ function shouldSwallowPopoverClick(event){
 // Images in the conversation and the pending ones open over the page: tap/click to close, pinch or wheel to zoom and drag to pan.
 let lightboxGallery=[],lightboxIndex=0,lightboxSwipeEnabled=false,lightboxSettleTimer=0;
 let lightboxVisual=null;
+let lightboxVideoController=null;
+
+function isLightboxVideo(item){
+  return item?.kind==='video'||/\.(?:mp4|mov|webm|m4v)(?:[?#]|$)/i.test(item?.src||'')
+}
+
+function stopLightboxVideo(){
+  lightboxVideoController?.abort();lightboxVideoController=null;
+  const video=$('lightbox-video');
+  if(video){
+    video.oncanplay=null;video.onerror=null;
+    try{video.pause();video.removeAttribute('src');video.removeAttribute('poster');video.load()}catch(e){}
+  }
+  const stage=$('lightbox-video-stage');if(stage)stage.hidden=true;
+  $('lightbox')?.classList?.remove?.('is-video')
+}
+
+async function showLightboxVideo(item){
+  const controller=new AbortController();lightboxVideoController=controller;
+  const video=$('lightbox-video'),stage=$('lightbox-video-stage'),loading=$('lightbox-video-loading'),error=$('lightbox-video-error');
+  if(!video||!stage)return;
+  stage.hidden=false;
+  $('lightbox').classList.add('is-video');
+  $('lightbox-image').hidden=true;$('lightbox-image').removeAttribute('src');
+  const visual=$('lightbox-visual');if(visual)visual.hidden=true;
+  hideLightboxNeighbors();
+  if(error){error.hidden=true;error.textContent=''}
+  const report=({loaded,total})=>{
+    if(controller.signal.aborted||lightboxVideoController!==controller||!loading)return;
+    loading.hidden=false;loading.textContent=total>0?'正在加载视频… '+Math.min(100,Math.round(loaded*100/total))+'%':'正在加载视频…'
+  };
+  report({loaded:0,total:0});
+  const current=()=>!controller.signal.aborted&&lightboxVideoController===controller;
+  video.oncanplay=()=>{if(current()&&loading)loading.hidden=true};
+  video.onerror=()=>{if(!current())return;if(loading)loading.hidden=true;
+    if(error){error.hidden=false;error.textContent='视频无法播放，请下载原文件或使用支持此格式的浏览器'}
+  };
+  try{
+    const src=!item.src.startsWith('blob:')&&typeof Tatai.net?.loadVideo==='function'?await Tatai.net.loadVideo(item.src,{signal:controller.signal,onProgress:report}):item.src;
+    if(!current())return;
+    video.src=src;
+    // Calling play here keeps playback confined to this explicit user action.
+    try{const playing=video.play();playing?.catch?.(()=>{if(current()&&loading)loading.hidden=true})}catch(e){if(loading)loading.hidden=true}
+  }catch(e){
+    if(!current())return;
+    if(loading)loading.hidden=true;
+    if(error){error.hidden=false;error.textContent=e.message||'视频加载失败，请重试'}
+  }
+}
 let lightboxScale=1,lightboxTx=0,lightboxTy=0,lightboxSuppressClickUntil=0,lightboxSafariGesture=null;
 
 function lightboxSlideStride(){
@@ -75,14 +124,14 @@ function hideLightboxNeighbors(){
 function syncLightboxNeighbors(){
   const prevEl=$('lightbox-prev-img'),nextEl=$('lightbox-next-img');
   if(!prevEl&&!nextEl)return;
-  if(!lightboxSwipeEnabled||lightboxGallery.length<=1||lightboxScale>1.02){
+  if($('lightbox')?.classList?.contains('is-video')||!lightboxSwipeEnabled||lightboxGallery.length<=1||lightboxScale>1.02){
     hideLightboxNeighbors();
     return;
   }
   const stride=lightboxSlideStride();
   if(prevEl){
     const prevItem=lightboxIndex>0?lightboxGallery[lightboxIndex-1]:null;
-    if(prevItem?.src){
+    if(prevItem?.src&&!isLightboxVideo(prevItem)){
       prevEl.src=prevItem.src;
       prevEl.hidden=false;
       if(prevEl.style)prevEl.style.transform='translate3d('+(-stride)+'px,0,0)';
@@ -94,7 +143,7 @@ function syncLightboxNeighbors(){
   }
   if(nextEl){
     const nextItem=lightboxIndex<lightboxGallery.length-1?lightboxGallery[lightboxIndex+1]:null;
-    if(nextItem?.src){
+    if(nextItem?.src&&!isLightboxVideo(nextItem)){
       nextEl.src=nextItem.src;
       nextEl.hidden=false;
       if(nextEl.style)nextEl.style.transform='translate3d('+stride+'px,0,0)';
@@ -178,9 +227,11 @@ function renderLightboxCurrent(){
   const box=$('lightbox'),image=$('lightbox-image');
   if(!box||!image||!lightboxGallery.length)return;
   const cur=lightboxGallery[lightboxIndex]||lightboxGallery[0];
-  image.src=cur.src;
-  image.alt=cur.alt||'图片';
+  stopLightboxVideo();
+  if(isLightboxVideo(cur))box.classList.add('is-video');
   resetLightboxZoom();
+  if(isLightboxVideo(cur))showLightboxVideo(cur);
+  else{image.hidden=false;image.src=cur.src;image.alt=cur.alt||'图片'}
   const multi=lightboxGallery.length>1;
   const prev=$('lightbox-prev'),next=$('lightbox-next'),cap=$('lightbox-caption');
   if(prev)prev.hidden=!multi;
@@ -223,6 +274,7 @@ function openVisualLightbox(rawHtml,title){
   const box=$('lightbox'),stage=$('lightbox-visual'),visual=Tatai.visual;
   if(!stage||!visual)return;
   const wasHidden=box.hidden;
+  stopLightboxVideo();
   unmountVisualLightbox(box);
   const preview={previousLabel:box.getAttribute('aria-label')||'',trigger:document.activeElement};
   lightboxVisual=preview;
@@ -246,8 +298,8 @@ function openVisualLightbox(rawHtml,title){
 function openLightbox(src,alt,gallery=null,index=0,opts=null){
   const box=$('lightbox'),wasHidden=box.hidden;
   unmountVisualLightbox(box);
-  if(Array.isArray(gallery)&&gallery.length>1){
-    lightboxGallery=gallery.map(item=>({src:item.src,alt:item.alt||'图片'}));
+  if(Array.isArray(gallery)&&gallery.length>0){
+    lightboxGallery=gallery.map(item=>({...item,src:item.src,alt:item.alt||'图片'}));
     lightboxIndex=Number.isInteger(index)?Math.max(0,Math.min(lightboxGallery.length-1,index)):0;
   }else{
     lightboxGallery=[{src,alt:alt||'图片'}];
@@ -270,7 +322,7 @@ function stepLightbox(delta,opts=null){
   }
   lightboxIndex=nextIndex;
   renderLightboxCurrent();
-  if(opts?.fromSwipe&&typeof requestAnimationFrame==='function'){
+  if(opts?.fromSwipe&&!isLightboxVideo(lightboxGallery[lightboxIndex])&&typeof requestAnimationFrame==='function'){
     const box=$('lightbox'),image=$('lightbox-image');
     const prevEl=$('lightbox-prev-img'),nextEl=$('lightbox-next-img');
     const stride=lightboxSlideStride();
@@ -307,6 +359,7 @@ function closeLightbox(fromHistory=false){
   const box=$('lightbox');
   if(box.hidden)return;
   box.hidden=true;
+  stopLightboxVideo();
   const trigger=unmountVisualLightbox(box);
   if(trigger?.isConnected)trigger.focus();
   lightboxSuppressClickUntil=0;
@@ -325,36 +378,47 @@ function closeLightbox(fromHistory=false){
   if(!fromHistory&&history.state?.sbLightbox&&history.length>1)history.back()
 }
 
+function attachmentGalleryItems(container){
+  const nodes=[...container.querySelectorAll('a.attachment,img')];
+  const items=[];
+  for(const node of nodes){
+    if(node.dataset?.mediaKind==='video'){
+      items.push({node,src:node.dataset.mediaSrc,alt:node.dataset.mediaAlt||'视频',kind:'video'});continue
+    }
+    if(node.tagName?.toLowerCase()!=='img'||node.closest?.('.host-icon,.is-fallback,.attachment-video'))continue;
+    const src=node.currentSrc||node.src;if(src)items.push({node,src,alt:node.alt||'图片'})
+  }
+  return items
+}
+
 function handleAttachmentLightboxClick(event){
   if(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
   const attachment=event.target?.closest?.('#messages a.attachment');
+  const video=attachment?.dataset?.mediaKind==='video';
   const image=attachment?.querySelector('img')||event.target?.closest?.('#messages img,#pending-photos img');
-  if(!image||image.closest?.('.host-icon')||image.closest?.('.is-fallback'))return;
-  const src=image.currentSrc||image.src;
-  if(!src)return;
-  event.preventDefault();
-  event.stopPropagation();
-  const msg=image.closest?.('.message');
+  if(!video&&(!image||image.closest?.('.host-icon')||image.closest?.('.is-fallback')))return;
+  if(image?.closest?.('.pending-photo.is-video'))return;
+  const src=video?attachment.dataset.mediaSrc:(image.currentSrc||image.src);if(!src)return;
+  event.preventDefault();event.stopPropagation();
+  const msg=(video?attachment:image).closest?.('.message');
   if(msg&&typeof msg.querySelectorAll==='function'){
-    const list=[...msg.querySelectorAll('img')].filter(imgEl=>!imgEl.closest?.('.host-icon')&&!imgEl.closest?.('.is-fallback')&&(imgEl.currentSrc||imgEl.src));
-    if(list.length>1){
-      const gallery=list.map(imgEl=>({src:imgEl.currentSrc||imgEl.src,alt:imgEl.alt||'图片'}));
-      const idx=list.indexOf(image);
-      openLightbox(src,image.alt,gallery,idx>=0?idx:0,{swipe:true});
-      return;
-    }
+    const list=attachmentGalleryItems(msg),idx=list.findIndex(item=>item.node===(video?attachment:image));
+    if(list.length){openLightbox(src,video?attachment.dataset.mediaAlt:image.alt,list,Math.max(0,idx),{swipe:true});return}
   }
-  const pendingWrap=image.closest?.('#pending-photos');
+  const pendingWrap=image?.closest?.('#pending-photos');
+  if(pendingWrap&&typeof pendingPhotos!=='undefined'&&pendingPhotos.length){
+    const gallery=pendingPhotos.map(p=>({src:p.url,alt:p.file.name,...(isVideoMedia(p)?{kind:'video'}:{})}));
+    const idx=pendingPhotos.findIndex(p=>p.url===src);
+    openLightbox(src,image.alt,gallery,Math.max(0,idx),{swipe:true});return
+  }
   if(pendingWrap&&typeof pendingWrap.querySelectorAll==='function'){
-    const list=[...pendingWrap.querySelectorAll('img')].filter(imgEl=>imgEl.currentSrc||imgEl.src);
+    const list=[...pendingWrap.querySelectorAll('img')].filter(imgEl=>!imgEl.closest?.('.is-video')&&(imgEl.currentSrc||imgEl.src));
     if(list.length>1){
       const gallery=list.map((imgEl,i)=>({src:imgEl.currentSrc||imgEl.src,alt:imgEl.alt||('图片 '+(i+1))}));
-      const idx=list.indexOf(image);
-      openLightbox(src,image.alt,gallery,idx>=0?idx:0,{swipe:true});
-      return;
+      const idx=list.indexOf(image);openLightbox(src,image.alt,gallery,idx>=0?idx:0,{swipe:true});return
     }
   }
-  openLightbox(src,image.alt)
+  openLightbox(src,video?attachment.dataset.mediaAlt:image.alt,video?[{src,kind:'video',alt:attachment.dataset.mediaAlt}]:null)
 }
 
 function hasOpenOverlay(){

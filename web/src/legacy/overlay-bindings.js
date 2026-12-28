@@ -22,7 +22,7 @@ function lightboxCenter(){
 
 $('lightbox').addEventListener('click',event=>{
   if(Date.now()<lightboxSuppressClickUntil)return;
-  if(isLightboxControl(event.target)||event.target?.closest?.('#lightbox-visual'))return;
+  if(isLightboxControl(event.target)||event.target?.closest?.('#lightbox-visual,#lightbox-video-stage'))return;
   closeLightbox()
 });
 
@@ -52,8 +52,8 @@ function startLightboxPinch(touches){
 
 $('lightbox')?.addEventListener?.('touchstart',event=>{
   const box=$('lightbox');
-  if(box?.classList?.contains('is-visual'))return;
-  if(!box||box.hidden)return;
+  if(box?.classList?.contains('is-visual')||box?.classList?.contains('is-video'))return;
+  if(!box||box.hidden||box.classList?.contains('is-video'))return;
   const touches=event.touches;
   const count=touches?.length||0;
   if(count===0)return;
@@ -89,7 +89,7 @@ $('lightbox')?.addEventListener?.('touchstart',event=>{
 
 $('lightbox')?.addEventListener?.('touchmove',event=>{
   const box=$('lightbox');
-  if(!box||box.hidden)return;
+  if(!box||box.hidden||box.classList?.contains('is-video'))return;
   const touches=event.touches;
   const count=touches?.length||0;
   if(count>=2){
@@ -247,7 +247,7 @@ $('lightbox')?.addEventListener?.('touchend',event=>finishLightboxTouch(event,fa
 $('lightbox')?.addEventListener?.('touchcancel',event=>finishLightboxTouch(event,true),{passive:true});
 $('lightbox')?.addEventListener?.('gesturestart',event=>{
   const box=$('lightbox');
-  if(box?.classList?.contains('is-visual'))return;
+  if(box?.classList?.contains('is-visual')||box?.classList?.contains('is-video'))return;
   if(!box||box.hidden)return;
   event.preventDefault?.();
   if(lightboxTouch){lightboxSafariGesture=null;return}
@@ -264,7 +264,7 @@ $('lightbox')?.addEventListener?.('gesturestart',event=>{
 
 $('lightbox')?.addEventListener?.('gesturechange',event=>{
   const box=$('lightbox');
-  if(box?.classList?.contains('is-visual'))return;
+  if(box?.classList?.contains('is-visual')||box?.classList?.contains('is-video'))return;
   if(!box||box.hidden)return;
   event.preventDefault?.();
   if(lightboxTouch){lightboxSafariGesture=null;return}
@@ -285,7 +285,7 @@ $('lightbox')?.addEventListener?.('gesturechange',event=>{
 
 $('lightbox')?.addEventListener?.('gestureend',event=>{
   const box=$('lightbox');
-  if(box?.classList?.contains('is-visual'))return;
+  if(box?.classList?.contains('is-visual')||box?.classList?.contains('is-video'))return;
   if(!box||box.hidden){lightboxSafariGesture=null;return}
   event.preventDefault?.();
   const g=lightboxSafariGesture;
@@ -301,7 +301,7 @@ $('lightbox')?.addEventListener?.('gestureend',event=>{
 
 $('lightbox')?.addEventListener?.('wheel',event=>{
   const box=$('lightbox');
-  if(box?.classList?.contains('is-visual'))return;
+  if(box?.classList?.contains('is-visual')||box?.classList?.contains('is-video'))return;
   if(!box||box.hidden)return;
   event.preventDefault?.();
   if(event.ctrlKey&&lightboxSafariGesture)return;
@@ -328,7 +328,7 @@ $('lightbox')?.addEventListener?.('wheel',event=>{
 let lightboxMouseDrag=null;
 $('lightbox')?.addEventListener?.('mousedown',event=>{
   const box=$('lightbox');
-  if(box?.classList?.contains('is-visual'))return;
+  if(box?.classList?.contains('is-visual')||box?.classList?.contains('is-video'))return;
   if(!box||box.hidden)return;
   if((event.button??0)!==0)return;
   if(isLightboxControl(event.target))return;
