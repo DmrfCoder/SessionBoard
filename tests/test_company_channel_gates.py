@@ -475,6 +475,7 @@ if __name__ == '__main__':
 class CompanyOperatorExemptionGateTests(CompanyChannelGateTests):
     def test_operator_exemption_never_leaks_into_background_channels(self):
         operator = next(r for r in self.company['roles'] if r['id'] == 'operator')
+        operator = dict(operator, action_mode='research')
         cfg = dict(self.company, roles=[operator])
         self.assertTrue(teams.is_company_operator_app_exempt(cfg, operator))
         for target in (

@@ -1382,6 +1382,129 @@ class CodexCompanyRestartTests(unittest.TestCase):
 
 class OperatorPersonalAppOrchestratorTests(CompanyChannelOrchestratorTests):
     # Reuse fake provider configuration, but do not re-run inherited tests.
+    def research_role(self):
+        item = (self.roles['operator'], '查网页', None, None, None, None, None, {'action_mode': 'research'})
+        return orchestrator._route_dynamic_delegation(item, '3-1', '3-1', team_cfg=self.cfg)
+
+    def test_turn_state_read_failure_only_blocks_personal_app_without_changing_permissions(self):
+        for role_id in ('2-1', 'operator'):
+            role = dict(self.roles[role_id], permission_mode='write')
+            with (self.subTest(role_id=role_id),
+                  patch.object(teams, 'get_team_session', side_effect=OSError('temporary state read failure')) as state,
+                  patch.object(orchestrator, '_company_personal_app_preflight') as app,
+                  patch.object(orchestrator, '_record_company_channel_fallback') as ledger,
+                  patch.object(orchestrator, '_execute_role_step_once', return_value='ok') as run):
+                self.assertEqual(self.execute(role), 'ok')
+                executed = run.call_args.args[3]
+                self.assertEqual(executed['permission_mode'], 'write')
+                self.assertEqual(executed['harness'], 'cli')
+                self.assertEqual(executed['model_provider'], 'aiden_gw')
+                app.assert_not_called()
+                if role_id == 'operator':
+                    state.assert_called_once_with('root')
+                    ledger.assert_called_once()
+                else:
+                    state.assert_not_called()
+                    ledger.assert_not_called()
+
+    def test_dynamic_research_personal_app_and_offline_cli(self):
+        role = self.research_role()
+        self.assertEqual((role['permission_mode'], role['archive_mode'], role['session_policy'], role['phase_label']),
+                         ('standard', 'read_only', 'reuse_within_turn', '只读调研'))
+        for permission in ('write', 'standard', 'read_only'):
+            routed = orchestrator._apply_level_and_mode_routing(
+                dict(self.roles['operator'], permission_mode=permission), action_mode='research', team_cfg=self.cfg)
+            self.assertEqual(routed['permission_mode'], 'read_only' if permission == 'read_only' else 'standard')
+        for error in ('', 'App offline', '额度耗尽', 'App 未配置免审批完全访问'):
+            with (self.subTest(error=error), patch.object(teams, 'get_team_session', return_value={'state': {}}),
+                  patch.object(orchestrator, '_company_personal_app_preflight', return_value=(
+                      {'model_provider': 'codex_app', 'codex_profile': '', 'wire_model': role['model']}, error, None)),
+                  patch.object(orchestrator, '_record_company_channel_fallback'),
+                  patch.object(orchestrator, '_execute_role_step_once', return_value='ok') as run):
+                self.assertEqual(self.execute(role), 'ok')
+                executed = run.call_args.args[3]
+                self.assertEqual(executed['harness'], 'cli' if error else 'app')
+                self.assertEqual(executed['permission_mode'], 'standard')
+                if error:
+                    self.assertEqual(executed['model_provider'], 'aiden_gw')
+
+    def test_research_cli_worker_retains_browser_mcp(self):
+        role = self.research_role()
+        with (patch.object(teams, 'get_team_session', return_value={'state': {}}),
+              patch.object(orchestrator, '_company_personal_app_preflight', return_value=(
+                  {'model_provider': 'codex_app', 'wire_model': role['model']}, 'App offline', None)),
+              patch.object(orchestrator, '_record_company_channel_fallback'),
+              patch.object(orchestrator, '_execute_role_step_once', return_value='ok') as run):
+            self.execute(role)
+        fallback = run.call_args.args[3]
+        with (patch.object(orchestrator, 'check_native_harness_ready') as desktop,
+              patch.object(orchestrator, 'AppServerBridge') as cli,
+              patch.object(orchestrator.app_server_bridge, 'wait_for_bridge_thread_ready', return_value=True),
+              patch.object(orchestrator.app_server_bridge, 'resolve_chrome_devtools_mcp', return_value={'ready': True}) as browser,
+              patch.object(orchestrator, 'board_permissions'), patch.object(orchestrator, 'board_approvals'),
+              patch.object(orchestrator, 'read_raw_host_transcript', return_value={}),
+              patch.object(orchestrator, 'register_followup_intent'),
+              patch.object(teams, 'bind_worker_session')):
+            cli.return_value.task_id = '01234567-0123-4123-8123-012345678901'
+            cli.return_value.start_error = None
+            orchestrator._launch_or_resume_codex_worker(self.board, 'root', fallback, '',
+                '只查不改', '查网页', [], None, team_cfg=self.cfg, harness_override='cli')
+            desktop.assert_not_called()
+            browser.assert_called_once()
+            self.assertTrue(cli.call_args.kwargs['enable_browser_mcp'])
+
+    def test_blocked_app_goes_directly_to_company_cli_including_workflow(self):
+        for changes, turn_read_only, disabled, override in (
+            ({'action_mode': 'review'}, False, False, None),
+            ({'action_mode': 'plan'}, False, False, None),
+            ({'permission_mode': 'read_only'}, False, False, None),
+            ({'coordinator_delegate_only': True}, False, False, None),
+            ({'review_gate': True}, False, False, None),
+            ({'workflow_read_only': True}, False, False, None),
+            ({}, True, False, None), ({}, False, True, None), ({}, False, False, 'cli'),
+        ):
+            for workflow, cooling in ((False, False), (True, True)):
+                cfg = dict(self.cfg, channel_policy=dict(self.cfg['channel_policy'],
+                    allow_operator_personal_app=not disabled))
+                if workflow:
+                    cfg['coordinator_role_id'] = 'operator'
+                    cfg['entry_role_id'] = 'operator'
+                role = dict(self.roles['operator'], **changes)
+                with (self.subTest(changes=changes, turn=turn_read_only, disabled=disabled, workflow=workflow),
+                      patch.object(teams, 'coordinator_role_id', return_value='operator' if workflow else '3-1'),
+                      patch.object(teams, 'get_team_session', return_value={'state': {'turn_read_only': turn_read_only}}),
+                      patch.object(orchestrator, '_company_personal_app_preflight') as app,
+                      patch.object(orchestrator, '_record_company_channel_fallback') as ledger,
+                      patch.object(orchestrator.app_server_bridge, 'resolve_aiden_model_availability',
+                                   return_value={'available': not cooling, 'reason': 'cooldown' if cooling else ''}),
+                      patch.object(orchestrator, '_execute_role_step_once', return_value='ok') as run):
+                    self.assertEqual(orchestrator._execute_role_step(self.board, 'root', cfg, role, '查网页',
+                        harness_override=override, root_req_id='workflow_test' if workflow else 'test'), 'ok')
+                    app.assert_not_called()
+                    executed = run.call_args.args[3]
+                    self.assertEqual(executed['harness'], 'cli')
+                    self.assertEqual(executed['codex_profile'], 'ark-coding-plan' if cooling else '')
+                    if turn_read_only:
+                        self.assertEqual(executed['permission_mode'], 'read_only')
+                    ledger.assert_called_once()
+
+    def test_blocked_app_without_valid_fallback_has_clear_pause(self):
+        for fallbacks in ([], [{'model': 'openai/gpt-6.1', 'model_provider': 'openai'}],
+                          self.roles['operator']['fallback_channels']):
+            role = dict(self.roles['operator'], action_mode='review', fallback_channels=fallbacks)
+            with (self.subTest(fallbacks=fallbacks), patch.object(teams, 'get_team_session', return_value={'state': {}}),
+                  patch.object(orchestrator, '_company_personal_app_preflight') as app,
+                  patch.object(orchestrator, '_company_channel_target', return_value=({}, 'CLI missing')) as target,
+                  patch.object(orchestrator, '_execute_role_step_once') as run):
+                with self.assertRaises(orchestrator._HarnessUnavailablePause) as caught:
+                    self.execute(role)
+                app.assert_not_called()
+                run.assert_not_called()
+                self.assertIn('公司 CLI 备用通道', str(caught.exception))
+                self.assertNotIn('请指定允许的公司档案或服务商', str(caught.exception))
+                for call in target.call_args_list:
+                    self.assertFalse(teams.is_operator_personal_app_channel(self.cfg, call.args[1]))
+
     def test_app_preflight_order_and_recovery(self):
         role = self.roles['operator']
         with (patch.object(orchestrator, 'host_quota_exhausted', return_value=False),

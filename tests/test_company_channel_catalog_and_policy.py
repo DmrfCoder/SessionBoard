@@ -6,7 +6,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
@@ -585,6 +585,49 @@ class OperatorPersonalAppPolicyTests(unittest.TestCase):
         self.cfg = next(p for p in teams.load_default_team_catalog()['presets'] if p['id'] == 'tiered-dev-company')
         self.role = next(r for r in self.cfg['roles'] if r['id'] == 'operator')
 
+    def test_research_identity_and_blocked_step_fallback_matrix(self):
+        self.assertTrue(teams.is_operator_personal_app_channel(self.cfg, self.role))
+        self.assertTrue(teams.is_company_operator_app_exempt(self.cfg, self.role, action_mode='research'))
+        routed = team_policy.resolve_step_route(self.role, action_mode='research', team_cfg=self.cfg)
+        self.assertEqual(routed['harness'], 'app')
+        cases = [('review', {}), ('plan', {}), ('research', {'permission_mode': 'read_only'}),
+                 ('research', {'coordinator_delegate_only': True}), ('research', {'review_gate': True}),
+                 ('research', {'workflow_read_only': True}), ('research', {})]
+        for action, changes in cases:
+            cfg = self.cfg if changes or action != 'research' else dict(
+                self.cfg, channel_policy=dict(self.cfg['channel_policy'], allow_operator_personal_app=False))
+            role = dict(self.role, **changes)
+            with self.subTest(action=action, changes=changes):
+                self.assertTrue(teams.is_operator_personal_app_channel(cfg, role))
+                self.assertFalse(teams.is_company_operator_app_exempt(cfg, role, action_mode=action))
+                routed = team_policy.resolve_step_route(role, action_mode=action, team_cfg=cfg)
+                self.assertNotIn('company_channel_unavailable', routed)
+                self.assertEqual((routed['harness'], routed['model_provider']), ('cli', 'aiden_gw'))
+                self.assertEqual(routed['fallback_channels'][0]['codex_profile'], 'ark-coding-plan')
+        routed = team_policy.resolve_step_route(self.role, action_mode='review', team_cfg=self.cfg,
+                                               session_degraded=True)
+        self.assertEqual(routed['codex_profile'], 'ark-coding-plan')
+        self.assertEqual(routed['fallback_channels'], [])
+        routed = team_policy.resolve_step_route(dict(self.role, fallback_channels=[]),
+                                               action_mode='review', team_cfg=self.cfg)
+        self.assertTrue(routed['company_channel_unavailable'])
+        for changes in ({'id': '2-1'}, {'model': 'team-gpt-6.1'}, {'model': 'openai/gpt-6.1'},
+                        {'model_provider': 'openai'}, {'host': 'claude'}, {'harness': 'cli'}):
+            with self.subTest(changes=changes):
+                role = dict(self.role, **changes)
+                self.assertFalse(teams.is_operator_personal_app_channel(self.cfg, role))
+                routed = team_policy.resolve_step_route(role, action_mode='research', team_cfg=self.cfg)
+                self.assertTrue(routed['company_channel_unavailable'])
+
+    def test_operator_research_prompt_both_paths(self):
+        for lifecycle in (None, dict(enabled=True, blackboard_text='', blackboard_version=0,
+                                     is_cold_session=False)):
+            with self.subTest(lifecycle=lifecycle):
+                with patch.object(teams, 'list_ledger_entries', return_value=[]):
+                    prompt, _ = teams.build_worker_prompt_with_delta(
+                        'root', self.cfg, self.role, '查网页', action_mode='research', lifecycle_state=lifecycle)
+                self.assertIn('只查不改，禁止提交变更、修改配置或改动本地文件', prompt)
+
     def test_schema_boolean_roundtrip_and_omission(self):
         for mode in ('default', 'company_only'):
             for value in (None, False, True):
@@ -599,14 +642,15 @@ class OperatorPersonalAppPolicyTests(unittest.TestCase):
     def test_single_source_and_absolute_company_target_lock(self):
         self.assertTrue(teams.is_company_operator_app_exempt(self.cfg, self.role))
         self.assertFalse(teams.is_company_operator_app_exempt(self.cfg, self.role, harness_override='cli'))
-        for action in ('research', 'review'):
+        for action in ('review', 'plan'):
             self.assertFalse(teams.is_company_operator_app_exempt(self.cfg, self.role, action_mode=action))
         disabled = dict(self.cfg, channel_policy=dict(self.cfg['channel_policy'], allow_operator_personal_app=False))
         self.assertFalse(teams.is_company_operator_app_exempt(disabled, self.role))
         invalid = [dict(self.role, id=rid) for rid in ('3-1', '2-2', '2-1', '1-2', 'qa', 'custom')]
         invalid += [dict(self.role, **change) for change in (
             {'permission_mode': 'read_only'}, {'coordinator_delegate_only': True},
-            {'action_mode': 'research'}, {'action_mode': 'review'}, {'harness': 'cli'},
+            {'action_mode': 'plan'}, {'action_mode': 'review'}, {'harness': 'cli'},
+            {'review_gate': True}, {'workflow_read_only': True},
             {'model': 'team-gpt-6.1'}, {'model': 'x/team-gpt-6.1'}, {'model': 'openai/gpt-6.1-terra'},
             {'model': 'aiden_gw/gpt-6.1-terra'}, {'model': 'volcengine-coding-plan/gpt-6.2-sol'},
             {'model_provider': 'openai'}, {'codex_profile': 'ark-coding-plan'}, {'host': 'claude'},
@@ -623,7 +667,11 @@ class OperatorPersonalAppPolicyTests(unittest.TestCase):
         for role in invalid:
             if not role.get('model_provider') and not role.get('codex_profile') and not role['model'].startswith(('aiden_gw/', 'volcengine-coding-plan/')):
                 routed = team_policy.resolve_step_route(role, action_mode=role.get('action_mode') or 'ops', team_cfg=self.cfg)
-                self.assertIn('company_channel_unavailable', routed)
+                if teams.is_operator_personal_app_channel(self.cfg, role):
+                    self.assertNotIn('company_channel_unavailable', routed)
+                    self.assertEqual(routed['harness'], 'cli')
+                else:
+                    self.assertIn('company_channel_unavailable', routed)
 
     def test_migration_is_additive_idempotent_and_preserves_history(self):
         for profile in ('ark-connector', 'ark-coding-plan'):
