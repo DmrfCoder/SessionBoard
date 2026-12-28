@@ -4563,6 +4563,13 @@ textarea.team-acceptance-input{resize:vertical}
 .async-watch-tag[data-tone="dispatch-session"]{color:#637087;background:#f1f4f8;border-color:#e1e6ed}
 .async-watch-tag[data-tone="dispatch-schedule"]{color:#7b6c49;background:#f8f4e9;border-color:#ebe3cf}
 .async-watch-tag[data-tone="dispatch-api"]{color:#6d737c;background:#f3f4f5;border-color:#e4e6e9}
+
+.schedules-card[data-tone="error"] {
+  border-inline-start: 3px solid var(--status-err);
+  background: color-mix(in srgb, var(--status-err) 5%, var(--bg-surface));
+}
+.async-watch-callback { display: grid; gap: 4px; overflow-wrap: anywhere }
+.async-watch-callback p { margin: 0 }
 .cap-sync-dialog.cn-modal {
   position: fixed;
   inset: 0;
@@ -12180,6 +12187,15 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       waterfallChannelLegacyTags: "标签回退"
     },
     schedules: {
+      callback_pending: "回调待处理",
+      redeliver: "一键重投",
+      confirmUnarchiveRedeliver: "确认解归档并重投",
+      confirmRestoreRedeliver: "确认恢复目录并重投",
+      confirmBothRedeliver: "确认解归档、恢复目录并重投",
+      transfer: "转交新会话",
+      callbackQueued: "回调排队重试中",
+      callbackAttempts: "投递 {count}/{max} 次",
+      feishuUnconfigured: "飞书未配置；结果已保留在看板",
       limit_expired: "已达上限·待续期",
       limit_wakeups: "唤醒用尽·待续期",
       limit_stalled: "连续无进展·已熔断",
@@ -12915,6 +12931,15 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       waterfallChannelLegacyTags: "Tag Fallback"
     },
     schedules: {
+      callback_pending: "Callback pending",
+      redeliver: "Redeliver",
+      confirmUnarchiveRedeliver: "Confirm unarchive and redeliver",
+      confirmRestoreRedeliver: "Confirm restore folder and redeliver",
+      confirmBothRedeliver: "Confirm unarchive, restore folder and redeliver",
+      transfer: "Transfer to new session",
+      callbackQueued: "Callback queued for retry",
+      callbackAttempts: "Delivery attempts {count}/{max}",
+      feishuUnconfigured: "Feishu not configured; result is retained on the board",
       limit_expired: "Limit reached · extend to continue",
       limit_wakeups: "Wakeups exhausted · extend to continue",
       limit_stalled: "No progress · stopped",
@@ -24670,7 +24695,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
 
   // web/src/schedules/index.js
   var API2 = "/api/schedules";
-  var STATES = ["active", "paused", "paused_error", "completed"];
+  var STATES = ["active", "paused", "paused_error", "callback_pending", "completed"];
   var TARGETS = ["session_followup", "new_session", "script_check"];
   var KINDS2 = ["once", "cron", "interval"];
   var HOSTS2 = ["codex", "claude", "antigravity"];
@@ -24772,7 +24797,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const button = doc2.getElementById("open-schedules");
       const badge2 = doc2.getElementById("schedules-badge");
       if (!button || !badge2) return;
-      const errors = Number(summary?.paused_error) || 0;
+      const errors = (Number(summary?.paused_error) || 0) + (Number(summary?.callback_pending) || 0);
       const active = Number(summary?.active) || 0;
       const watching = Number(summary?.watching) || 0;
       const count2 = errors || Math.max(active, watching);
@@ -24815,8 +24840,28 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       title: title2,
       dataset: { tone }
     });
+    const callbackTone = (watch) => watch.status !== "callback_pending" ? "" : watch.pending_callback?.status === "dead_letter" || watch.pending_callback?.wait_reason === "checkpoint_blocked" ? "error" : "warning";
+    const redeliverData = (watch) => ({
+      ...watch.pending_callback?.needs_confirm_unarchive ? { allow_unarchive: true } : {},
+      ...watch.pending_callback?.needs_confirm_restore_worktree ? { allow_restore_worktree: true } : {}
+    });
+    const redeliverLabel = (watch) => watch.pending_callback?.needs_confirm_unarchive ? watch.pending_callback?.needs_confirm_restore_worktree ? "confirmBothRedeliver" : "confirmUnarchiveRedeliver" : watch.pending_callback?.needs_confirm_restore_worktree ? "confirmRestoreRedeliver" : "redeliver";
+    function callbackDetails(watch) {
+      if (watch.status !== "callback_pending") return null;
+      const callback = watch.pending_callback || {};
+      return node(
+        "div",
+        { className: "async-watch-callback", attrs: { role: callbackTone(watch) === "error" ? "alert" : "status" } },
+        callback.excerpt ? node("p", { className: "async-watch-excerpt", text: callback.excerpt }) : null,
+        callback.last_error ? node("p", { className: "async-watch-error", text: callback.last_error }) : null,
+        callback.wait_reason ? muted(callback.wait_reason) : null,
+        muted(t("callbackAttempts", { count: callback.attempt_count ?? 0, max: callback.max_attempts ?? 5 })),
+        ["unconfigured", "not_configured", "not_ready", "disabled", "unavailable"].includes(callback.feishu_notify_status) ? muted(t("feishuUnconfigured")) : null
+      );
+    }
     const limitPauseReason = (watch) => watch.status === "paused" && ["limit_expired", "limit_wakeups", "limit_stalled"].includes(watch.paused_by || watch.watch_meta?.paused_by) ? watch.paused_by || watch.watch_meta?.paused_by : "";
     const watchStatusTag = (watch) => {
+      if (watch.status === "callback_pending") return watchTag(t(callbackTone(watch) === "error" ? "callback_pending" : "callbackQueued"), callbackTone(watch));
       const reason = limitPauseReason(watch);
       return reason ? watchTag(t(reason), "warning") : watchTag(
         watch.status === "paused_error" ? "探针异常" : watch.status === "active" ? "守望中" : "已暂停",
@@ -24901,7 +24946,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         const message = node("p", { className: "async-watch-error", attrs: { role: "alert" } });
         const actions = group();
         const mutationButtons = [];
-        const action = (key, text) => btn(key, async () => {
+        const action = (key, text, data = {}, tone = "secondary") => btn(key, async () => {
           const existing = pendingWatches.get(watch.job_id);
           if (guest() || net2.transport !== transport || !container.contains(actions) || existing && existing.transport === transport) return;
           const pending = { transport };
@@ -24909,7 +24954,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           message.textContent = "";
           for (const button of mutationButtons) button.disabled = true;
           try {
-            await request(`${API2}/${encodeURIComponent(watch.job_id)}/${key}`, { method: "POST" });
+            await request(`${API2}/${encodeURIComponent(watch.job_id)}/${key}`, { method: "POST", data });
             if (net2.transport === transport) {
               await refreshSessions?.();
               void refreshSummary();
@@ -24921,9 +24966,12 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
             if (pendingWatches.get(watch.job_id) === pending) pendingWatches.delete(watch.job_id);
             for (const button of mutationButtons) button.disabled = false;
           }
-        }, limitPaused && key === "extend" ? "primary" : "secondary", { text });
+        }, limitPaused && key === "extend" ? "primary" : tone, { text });
         mutationButtons.push(
-          limitPaused ? action("extend", t("extendContinue")) : active ? action("run-now", "立即复查") : action("resume", "恢复守望"),
+          ...watch.status === "callback_pending" ? [
+            action("redeliver", t(redeliverLabel(watch)), redeliverData(watch), "primary"),
+            action("transfer", t("transfer"), { new_session: true })
+          ] : [limitPaused ? action("extend", t("extendContinue")) : active ? action("run-now", "立即复查") : action("resume", "恢复守望")],
           ...active || errored && watch.can_extend !== false ? [action("extend", t("extend"))] : [],
           action("delete", limitPaused ? t("endWatch") : "取消守望")
         );
@@ -24937,7 +24985,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         );
         return node(
           "article",
-          { className: "detail-watch-card", dataset: { tone: limitPaused ? "warning" : errored ? "error" : "" } },
+          { className: "detail-watch-card", dataset: { tone: callbackTone(watch) || (limitPaused ? "warning" : errored ? "error" : "") } },
           group(
             node("strong", { text: watch.name }),
             watchTag(watch.mode === "observe" ? "状态观测" : watch.mode === "session" ? "会话守望" : watch.mode === "predicate" ? "条件守望" : "定时复查"),
@@ -24945,6 +24993,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
             watch.stage ? watchTag(watch.stage) : null
           ),
           watchDetails(watch, deadlines, watch.chain_wakeups ?? watch.wakeup_count ?? 0, { showCadence: true }),
+          callbackDetails(watch),
           actions,
           message
         );
@@ -25183,7 +25232,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const watch = job.job_kind === "async_watch";
       const limitPaused = watch && Boolean(limitPauseReason(job));
       const path = `${API2}/${encodeURIComponent(job.job_id)}`;
-      const action = (key, after = showList, tone = "secondary", label = key) => btn(label, (event) => mutate(v, event.currentTarget, `${path}/${key}`, "POST", {}, () => {
+      const action = (key, after = showList, tone = "secondary", label = key, data = {}) => btn(label, (event) => mutate(v, event.currentTarget, `${path}/${key}`, "POST", data, () => {
         void refreshSummary();
         return after();
       }), tone);
@@ -25206,11 +25255,11 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const schedule = job.schedule_kind === "cron" ? `${job.cron_expr} · ${job.timezone}` : job.schedule_kind === "interval" ? compactInterval(job.interval_seconds) : titledTime(job.run_at, job.timezone);
       return node(
         "article",
-        { className: "schedules-card", dataset: { jobId: job.job_id, tone: limitPaused ? "warning" : "" } },
+        { className: "schedules-card", dataset: { jobId: job.job_id, tone: callbackTone(job) || (limitPaused ? "warning" : "") } },
         node("h3", { text: job.name }),
         group(
           watchTag(watch ? "异步守望" : "定时任务", watch ? "watching" : void 0),
-          limitPaused ? watchStatusTag(job) : tag(job.status),
+          limitPaused || job.status === "callback_pending" ? watchStatusTag(job) : tag(job.status),
           tag(job.target_kind),
           job.watch_meta?.stage ? watchTag(job.watch_meta.stage) : null,
           watch && job.root_run_id ? watchTag(
@@ -25220,6 +25269,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           ) : null
         ),
         watch ? watchDetails(job, deadlines, budget) : null,
+        callbackDetails(job),
         muted(`${t(job.schedule_kind)} · ${schedule}`),
         node(
           "p",
@@ -25239,7 +25289,11 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         job.last_error ? node("p", { className: "schedules-error", text: job.last_error }) : null,
         group(
           !watch || job.status === "active" ? action("run-now", () => showRuns(job), "secondary", watch ? "watchRunNow" : "runNow") : null,
-          limitPaused ? action("extend", showList, "primary", "extendContinue") : job.status !== "completed" ? job.status === "active" ? action("pause") : action("resume", showList, "secondary", watch ? "watchResume" : "resume") : null,
+          ...job.status === "callback_pending" ? [
+            action("redeliver", showList, "primary", redeliverLabel(job), redeliverData(job)),
+            action("transfer", showList, "secondary", "transfer", { new_session: true })
+          ] : [],
+          job.status === "callback_pending" ? action("pause") : limitPaused ? action("extend", showList, "primary", "extendContinue") : job.status !== "completed" ? job.status === "active" ? action("pause") : action("resume", showList, "secondary", watch ? "watchResume" : "resume") : null,
           watch && (job.status === "active" || job.status === "paused_error" && job.can_extend !== false) ? action("extend") : null,
           !watch ? btn("edit", () => showEditor({ jobId: job.job_id })) : null,
           watch && job.root_run_id && (limitPaused || job.root_run_id !== rootRunId) ? btn("chain", () => open({ rootRunId: job.root_run_id, jobKind: "async_watch" }), "secondary", { text: "查看链路" }) : null,
@@ -36038,6 +36092,11 @@ function taskDispatchBadge(task){
 
 function taskWatchBadge(task){
   const watches=task.async_watches||[];
+  const callbacks=watches.filter(watch=>watch.status==='callback_pending');
+  if(callbacks.length){
+    const blocked=callbacks.some(watch=>watch.pending_callback?.status==='dead_letter'||watch.pending_callback?.wait_reason==='checkpoint_blocked');
+    return {label:blocked?'回调待处理':'回调排队中',tone:blocked?'error':'warning',title:callbacks.map(watch=>watch.pending_callback?.last_error||watch.pending_callback?.excerpt||'回调排队重试中').join(' · ')}
+  }
   const active=watches.filter(watch=>watch.status==='active');
   if(!active.length){
     return watches.some(watch=>['paused','paused_error'].includes(watch.status))
