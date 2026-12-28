@@ -112,23 +112,20 @@ macos/scripts/build-release-dmg.sh \
 cloud_host='root@47.113.223.247'
 cloud_root='/srv/tower/root/tower'
 shell_dir='build/shell-tower'
-nginx_local='deploy/jofun-tower.conf'
 ssh_options=(-o BatchMode=yes -o ConnectTimeout=15 -o ConnectionAttempts=1 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
 verify_args=(--base-url "$cloud_url" --timeout 60)
 
-if [ "${TOWER_DEPLOY_SKIP_CLOUD:-0}" != 1 ]; then
-    echo "deploy: 构建 /tower 云端网页"
-    rm -rf build/shell-tower
-    node web/build.mjs --shell --base-path /tower --out "$shell_dir"
-
-    local_nginx_hash="$(shasum -a 256 "$nginx_local" | cut -d ' ' -f 1)"
+sync_nginx_snippet() {
+    local local_file="$1" remote_target="$2"
+    local local_nginx_hash remote_nginx_hash
+    local_nginx_hash="$(shasum -a 256 "$local_file" | cut -d ' ' -f 1)"
     remote_nginx_hash="$(ssh "${ssh_options[@]}" "$cloud_host" \
-        'if [ -f /etc/nginx/snippets/jofun-tower.conf ]; then sha256sum /etc/nginx/snippets/jofun-tower.conf; fi')"
+        "if [ -f '$remote_target' ]; then sha256sum '$remote_target'; fi")"
     if [ "$local_nginx_hash" != "${remote_nginx_hash%% *}" ]; then
         echo "deploy: 同步并校验云端 Nginx 配置"
         ssh "${ssh_options[@]}" "$cloud_host" '
             set -eu
-            target=/etc/nginx/snippets/jofun-tower.conf
+            target='"'"$remote_target"'"'
             staging=$(mktemp -d "${target}.XXXXXX")
             cleanup() { rm -rf "$staging"; }
             trap cleanup EXIT
@@ -143,8 +140,17 @@ if [ "${TOWER_DEPLOY_SKIP_CLOUD:-0}" != 1 ]; then
                 rm -f "$target"
             fi
             exit 1
-        ' < "$nginx_local"
+        ' < "$local_file"
     fi
+}
+
+if [ "${TOWER_DEPLOY_SKIP_CLOUD:-0}" != 1 ]; then
+    echo "deploy: 构建 /tower 云端网页"
+    rm -rf build/shell-tower
+    node web/build.mjs --shell --base-path /tower --out "$shell_dir"
+
+    sync_nginx_snippet deploy/tower-security-headers.conf /etc/nginx/snippets/tower-security-headers.conf
+    sync_nginx_snippet deploy/jofun-tower.conf /etc/nginx/snippets/jofun-tower.conf
 
     echo "deploy: 同步云端网页并保留 releases"
     rsync -az --delete --exclude '/releases/' --chmod=F0644,D0755 --timeout=60 -e "ssh ${ssh_options[*]}" \

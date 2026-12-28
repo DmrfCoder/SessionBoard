@@ -2,9 +2,9 @@
 // requests to that owner and subscribe to its event streams through BroadcastChannel.
 import {dispatchRelayEvent, RelayEventSource} from '../net/events.js';
 import {ImageCache, createIdbImageStore} from '../net/images.js';
-import {createRelayTransport, requestParts} from '../net/relay.js';
+import {createRelayTransport, loadRelayVideo, requestParts} from '../net/relay.js';
 import {RelayFetchResponse, abortError, networkError} from '../net/response.js';
-import {CLOSED, CONNECTING, OPEN} from '../net/transport.js';
+import {CLOSED, CONNECTING, OPEN, createVideoCache} from '../net/transport.js';
 import {RelayConnection} from './connection.js';
 import {isTransientDisconnect} from './recovery.js';
 
@@ -305,7 +305,7 @@ export function createTabRelay({
   async function runOperation(entry, {operation, path, parts, options}, signal, onHead) {
     if (operation === 'resume') return entry.connection.resume(options);
     const response = operation === 'upload'
-      ? await entry.transport.upload(path, parts.body, new Map(parts.headers).get('content-type') ?? '')
+      ? await entry.transport.upload(path, parts.body, new Map(parts.headers).get('content-type') ?? '', {signal})
       : await entry.transport.request(path, {...parts, signal});
     onHead({status: response.status, headers: [...response.headers]});
     return new Uint8Array(await response.arrayBuffer());
@@ -372,7 +372,7 @@ export function createTabRelay({
       });
       if (peer.rpcs.get(id) === rpc) send('rpc-result', {id, result}, peer.id);
     } catch (error) {
-      if (peer.rpcs.get(id) === rpc) send('rpc-result', {id, error: String(error.message || error)}, peer.id);
+      if (peer.rpcs.get(id) === rpc) send('rpc-result', {id, error: String(error.message || error) + (error.cause?.message ? ': ' + error.cause.message : '')}, peer.id);
     } finally {
       if (peer.rpcs.get(id) === rpc) peer.rpcs.delete(id);
     }
@@ -696,6 +696,8 @@ export function createTabRelay({
   }
 
   function createManagedRelay() {
+    const videos = createVideoCache();
+    const mediaTimeoutMs = rpcTimeoutMs >= 30000 ? 180000 : rpcTimeoutMs;
     const item = {
       agentId: null, active: false, status: IDLE, session: 0, binding: 0,
       instance: null, rawSession: null, listeners: new Set(), streams: new Set(),
@@ -811,7 +813,7 @@ export function createTabRelay({
       const binding = item.binding;
       parts.body = await bodyBytes(parts.body);
       if (binding !== item.binding) throw networkError();
-      return rpc(item, {operation: 'request', path, parts}, init?.signal);
+      return rpc(item, {operation: 'request', path, parts}, init?.signal, init?.timeoutMs);
     }
 
     const images = new ImageCache({
@@ -819,16 +821,20 @@ export function createTabRelay({
       document: doc, store: createIdbImageStore(),
     });
     const transport = {
-      name: 'relay', connection, images, request,
-      async upload(path, body, type) {
+      name: 'relay', connection, images, videos, request,
+      loadVideo: (path, opts) => loadRelayVideo({
+        request: (p, init) => request(p, {...init, timeoutMs: mediaTimeoutMs}), videos, path, opts,
+      }),
+      async upload(path, body, type, opts) {
+        if (opts?.signal?.aborted) throw abortError(opts.signal);
         if (!item.active) throw networkError();
         const entry = ownsRelay() && agents.get(item.agentId);
-        if (entry) return entry.transport.upload(path, body, type);
+        if (entry) return entry.transport.upload(path, body, type, opts);
         const parts = requestParts(path, {method: 'POST', headers: {'content-type': type}, body});
         const binding = item.binding;
         parts.body = await bodyBytes(parts.body);
         if (binding !== item.binding) throw networkError();
-        return rpc(item, {operation: 'upload', path, parts});
+        return rpc(item, {operation: 'upload', path, parts}, opts?.signal, mediaTimeoutMs);
       },
       canStream: () => !connection.status.terminal,
       events(path) {
@@ -854,6 +860,7 @@ export function createTabRelay({
         if (!item.status.terminal) connection.stop('disposed');
         item.listeners.clear();
         images.dispose();
+        videos.dispose();
       },
     };
     item.dispose = transport.dispose;

@@ -11,6 +11,27 @@ LEGACY_SANDBOX = r'~ ^/tower/(?:.+/)?visual-sandbox\.html$'
 
 
 class DeployNginxConfigTest(unittest.TestCase):
+    def test_managed_security_headers_match_shell_csp(self):
+        root = CONFIG.parent.parent
+        source = (CONFIG.parent / 'tower-security-headers.conf').read_text()
+        headers = dict(re.findall(r'^add_header ([\w-]+) "([^"]+)" always;$', source, re.M))
+        self.assertEqual(len(source.splitlines()), 8)
+        csp = headers.pop('Content-Security-Policy')
+        self.assertEqual(headers, {
+            'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+            'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
+            'Referrer-Policy': 'no-referrer', 'Cross-Origin-Opener-Policy': 'same-origin',
+            'Cross-Origin-Resource-Policy': 'same-origin',
+            'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+        })
+        self.assertIn("media-src 'self' blob:", csp)
+        build = (root / 'web' / 'build.mjs').read_text()
+        shell = re.search(r'export const SHELL_CSP = \[(.*?)\]\.join', build, re.S).group(1)
+        directives = re.findall(r'"([^"]+)"', shell)
+        self.assertEqual(csp.split('; '),
+                         [d.replace('<relay-host>', 'jofun.net') for d in directives]
+                         + ['upgrade-insecure-requests'])
+
     @classmethod
     def setUpClass(cls):
         cls.locations = dict(re.findall(r'^location (.+?) \{\n(.*?)^\}', CONFIG.read_text(), re.M | re.S))

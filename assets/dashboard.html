@@ -51742,7 +51742,7 @@ function stopLightboxVideo(){
   lightboxVideoController?.abort();lightboxVideoController=null;
   const video=$('lightbox-video');
   if(video){
-    video.oncanplay=null;video.onerror=null;
+    video.onloadedmetadata=null;video.onloadeddata=null;video.oncanplay=null;video.onerror=null;
     try{video.pause();video.removeAttribute('src');video.removeAttribute('poster');video.load()}catch(e){}
   }
   const stage=$('lightbox-video-stage');if(stage)stage.hidden=true;
@@ -51753,6 +51753,7 @@ async function showLightboxVideo(item){
   const controller=new AbortController();lightboxVideoController=controller;
   const video=$('lightbox-video'),stage=$('lightbox-video-stage'),loading=$('lightbox-video-loading'),error=$('lightbox-video-error');
   if(!video||!stage)return;
+  if(item.poster)video.poster=item.poster;
   stage.hidden=false;
   $('lightbox').classList.add('is-video');
   $('lightbox-image').hidden=true;$('lightbox-image').removeAttribute('src');
@@ -51765,7 +51766,7 @@ async function showLightboxVideo(item){
   };
   report({loaded:0,total:0});
   const current=()=>!controller.signal.aborted&&lightboxVideoController===controller;
-  video.oncanplay=()=>{if(current()&&loading)loading.hidden=true};
+  video.onloadedmetadata=video.onloadeddata=video.oncanplay=()=>{if(current()&&loading)loading.hidden=true};
   video.onerror=()=>{if(!current())return;if(loading)loading.hidden=true;
     if(error){error.hidden=false;error.textContent='视频无法播放，请下载原文件或使用支持此格式的浏览器'}
   };
@@ -52060,7 +52061,8 @@ function attachmentGalleryItems(container){
   const items=[];
   for(const node of nodes){
     if(node.dataset?.mediaKind==='video'){
-      items.push({node,src:node.dataset.mediaSrc,alt:node.dataset.mediaAlt||'视频',kind:'video'});continue
+      const image=node.querySelector('img'),poster=image?.currentSrc||image?.src;
+      items.push({node,src:node.dataset.mediaSrc,alt:node.dataset.mediaAlt||'视频',kind:'video',poster});continue
     }
     if(node.tagName?.toLowerCase()!=='img'||node.closest?.('.host-icon,.is-fallback,.attachment-video'))continue;
     const src=node.currentSrc||node.src;if(src)items.push({node,src,alt:node.alt||'图片'})

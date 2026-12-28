@@ -57,6 +57,25 @@ def get(url, timeout, *, limit=None, headers_only=False):
         return body, response.headers, response.url
 
 
+def verify_shell_csp(headers):
+    policies = headers.get_all('Content-Security-Policy', [])
+    if not policies:
+        raise VerificationError('首页缺少 Content-Security-Policy')
+    # Multiple enforced policies intersect; each must allow video playback.
+    for header in policies:
+        for policy in header.split(','):
+            directives = {}
+            for directive in policy.split(';'):
+                fields = directive.strip().split()
+                if fields:
+                    directives.setdefault(fields[0].lower(), fields[1:])
+            for name in ('default-src', 'object-src'):
+                if directives.get(name) != ["'none'"]:
+                    raise VerificationError(f"首页 CSP 要求 {name} 'none'")
+            if not {"'self'", 'blob:'}.issubset(directives.get('media-src', [])):
+                raise VerificationError("首页 CSP 缺少 media-src 'self' blob:")
+
+
 def verify_sandbox(url, timeout):
     _, headers, _ = get(url, timeout, headers_only=True)
     if any(value.strip().upper() == 'DENY'
@@ -157,7 +176,8 @@ def verify_browser(url, sandbox_url, timeout, screenshot):
 
 
 def verify_shell(base_url, timeout, *, shell_dir=None, screenshot=None, skip_browser=False):
-    index, _, page_url = get(base_url, timeout)
+    index, headers, page_url = get(base_url, timeout)
+    verify_shell_csp(headers)
     if shell_dir is not None:
         for name in SHELL_FILES:
             remote = index if name == 'index.html' else get(urljoin(page_url, name), timeout)[0]
