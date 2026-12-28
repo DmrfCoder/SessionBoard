@@ -440,7 +440,7 @@ def _launch_channel_bound_codex_restart(board, sid, spec):
     from tatai.core import dispatch, hook_protocol
     from tatai.hosts.codex.turns import launch_codex_followup
     from tatai.web.handlers.worktree import (
-        arm_worktree_auto_merge, bound_worktree, main_readonly_prompt, main_readonly_root,
+        arm_worktree_auto_merge, bound_worktree, is_operator_worktree_exempt, main_readonly_prompt, main_readonly_root,
         restore_cleaned_worktree_cwd, worktree_deploy_prompt, worktree_gc_admission,
     )
 
@@ -455,7 +455,11 @@ def _launch_channel_bound_codex_restart(board, sid, spec):
         replay = spec['_restart_replay']
         task_kind = spec.get('internal_worktree_task')
         continuation = task_kind == 'post_deploy_continue'
-        readonly_root = main_readonly_root(board, sid, task.get('native_session_id'))
+        operator_exempt = is_operator_worktree_exempt(
+            board, sid, native_id=task.get('native_session_id'),
+            role_id=spec.get('team_role_id') or task.get('team_role_id'),
+        )
+        readonly_root = None if operator_exempt else main_readonly_root(board, sid, task.get('native_session_id'))
         read_only = bool(readonly_root or spec.get('read_only') or spec.get('workflow_read_only')
                          or spec.get('guest_tool_policy') == 'readonly')
         internal = read_only or bool(task_kind and not continuation)
@@ -471,7 +475,8 @@ def _launch_channel_bound_codex_restart(board, sid, spec):
             if readonly_root:
                 prompt = main_readonly_prompt(prompt)
             allow_auto_deploy = not (internal or task.get('is_team_worker') or teams.root_for_worker_session(sid))
-            prompt = worktree_deploy_prompt(prompt, record, board=board, allow_auto_deploy=allow_auto_deploy)
+            prompt = worktree_deploy_prompt(prompt, record, board=board, allow_auto_deploy=allow_auto_deploy,
+                                            session_id=sid, role_id=spec.get('team_role_id') or task.get('team_role_id'))
         with board.lock:
             parent = _checkpoints(board).get(sid) or {}
             state = board.followups.get(sid) or {}

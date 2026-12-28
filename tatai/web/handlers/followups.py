@@ -960,6 +960,7 @@ class FollowupHandlers:
                         or teams.root_for_worker_session(session_id))
             send_prompt = antigravity_queue.delivery_text(antigravity_worktree_prompt(
                 req_prompt, record, board=self.server, allow_auto_deploy=not (restating or readonly),
+                session_id=session_id, role_id=task.get('team_role_id'),
             ), req_id)
 
         with self.server.lock:
@@ -1496,7 +1497,8 @@ class FollowupHandlers:
                                 or task.get('is_team_worker') or teams.root_for_worker_session(session_id))
                 sidecar_envelope = antigravity_queue.delivery_text(
                     antigravity_worktree_prompt(request_prompt, record, board=self.server,
-                                               allow_auto_deploy=not internal), request_id,
+                                               allow_auto_deploy=not internal, session_id=session_id,
+                                               role_id=task.get('team_role_id')), request_id,
                 )
                 spec = {
                     'provider': 'antigravity',

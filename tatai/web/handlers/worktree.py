@@ -1,4 +1,5 @@
 """Worktree HTTP endpoints and session admission shared by the host launchers."""
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 import logging
@@ -976,6 +977,60 @@ def _checkout_for(task, by_id, by_path, data_dir, *, external=True, external_cac
     return record
 
 
+def is_operator_worktree_exempt(board, *session_ids, launch_id=None, native_id=None, role_id=None):
+    """Resolve the worker's own identity, never the shared coordinator's active role."""
+    def explicit_role(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    def role_from(value, *, followup=False):
+        if not isinstance(value, Mapping):
+            return None
+        rid = value.get('team_role_id')
+        if explicit_role(rid):
+            return rid
+        meta = value.get('team_meta' if followup else 'team_role_spec')
+        return meta.get('role_id' if followup else 'id') if isinstance(meta, Mapping) else None
+
+    if explicit_role(role_id):
+        return teams.is_operator_role_id(role_id)
+    lock = getattr(board, 'lock', None)
+    if launch_id and board is not None:
+        with lock if lock is not None else nullcontext():
+            rid = role_from(antigravity_launches(board).get(launch_id))
+            if explicit_role(rid):
+                return teams.is_operator_role_id(rid)
+    candidates = []
+    for sid in (native_id, *session_ids):
+        if not isinstance(sid, str) or not sid:
+            continue
+        ids = [sid]
+        if session_hosts.ANTIGRAVITY_ID.fullmatch(sid):
+            ids.append(session_hosts.canonical('antigravity', sid))
+        for cid in ids:
+            if cid not in candidates:
+                candidates.append(cid)
+    if board is not None:
+        with lock if lock is not None else nullcontext():
+            sessions = getattr(board, 'sessions', None) or {}
+            followups = getattr(board, 'followups', None) or {}
+            for cid in candidates:
+                task = sessions.get(cid) or {}
+                rid = task.get('team_role_id') if isinstance(task, Mapping) else None
+                if not explicit_role(rid):
+                    rid = role_from(followups.get(cid), followup=True)
+                if explicit_role(rid):
+                    return teams.is_operator_role_id(rid)
+    for cid in candidates:
+        origin = teams.resolve_worker_session_origin(cid)
+        if not origin and board is not None:
+            data_dir = getattr(worktree_store(board), 'data_dir', None)
+            if data_dir is not None:
+                origin = teams.resolve_worker_session_origin(cid, data_dir=data_dir)
+        if origin:
+            return teams.is_operator_role_id(origin.get('role_id'))
+    return False
+
+
 def bound_worktree(board, *session_ids, launch_id=None, native_id=None, include_inactive=False):
     """Resolve a checkout through board, launch or hidden team worker identity."""
     ids = [sid for sid in session_ids if sid]
@@ -1066,6 +1121,8 @@ def bound_worktree(board, *session_ids, launch_id=None, native_id=None, include_
 
 def check_worktree_deploy_guard(board, sid, tool_name, tool_input, *, launch_id=None, native_id=None,
                                 related_session_ids=()):
+    if is_operator_worktree_exempt(board, sid, *related_session_ids, launch_id=launch_id, native_id=native_id):
+        return None
     # The Codex hook uses this shared Worktree admission check as well.
     denial = check_main_readonly_guard(board, tool_name, tool_input, sid, native_id, launch_id, *related_session_ids)
     if denial:
@@ -1138,6 +1195,8 @@ def _newer_deploy_turn(board, sid, at):
 
 def record_main_deploy_activity(board, sid, tool_name, tool_input, *, launch_id=None, native_id=None):
     """Observe a deployment tool call without enforcing the isolation policy on main."""
+    if is_operator_worktree_exempt(board, sid, launch_id=launch_id, native_id=native_id):
+        return False
     if worktree_guard._normalize_key(tool_name) not in worktree_guard._SHELL_TOOLS:
         return False
     at = time.time()
@@ -1235,7 +1294,10 @@ def _insert_worktree_deploy_prompt(prompt, record, use_auto_merge, use_auto_depl
     return prompt
 
 
-def worktree_deploy_prompt(prompt, record, *, board=None, store=None, allow_auto_merge=None, allow_auto_deploy=True):
+def worktree_deploy_prompt(prompt, record, *, board=None, store=None, allow_auto_merge=None, allow_auto_deploy=True,
+                            session_id=None, role_id=None):
+    if is_operator_worktree_exempt(board, session_id, role_id=role_id):
+        return prompt
     permissions = _worktree_prompt_permissions(board, record, store, allow_auto_merge, allow_auto_deploy)
     return _insert_worktree_deploy_prompt(prompt, record, *permissions)
 
@@ -4812,7 +4874,10 @@ def post_session_worktree(handler, path, match):
     _send(handler, action)
 
 
-def antigravity_worktree_prompt(prompt, record, *, board=None, store=None, allow_auto_merge=None, allow_auto_deploy=True):
+def antigravity_worktree_prompt(prompt, record, *, board=None, store=None, allow_auto_merge=None, allow_auto_deploy=True,
+                            session_id=None, role_id=None):
+    if is_operator_worktree_exempt(board, session_id, role_id=role_id):
+        return prompt
     if not record:
         return prompt
     use_auto_merge, use_auto_deploy = _worktree_prompt_permissions(

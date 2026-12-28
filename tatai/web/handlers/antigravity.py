@@ -75,7 +75,8 @@ from tatai.web.handlers import worktree
 from tatai.web.handlers.worktree import (
     WorktreeRequestError, antigravity_worktree_prompt, bound_worktree, check_worktree_deploy_guard,
     deploy_parent_for_session,
-    finish_antigravity_launch, main_readonly_prompt, main_readonly_root, observe_main_deploy_hook, worktree_deploy_prompt,
+    finish_antigravity_launch, is_operator_worktree_exempt, main_readonly_prompt, main_readonly_root,
+    observe_main_deploy_hook, worktree_deploy_prompt,
     recover_antigravity_launch,
 )
 from tatai.web.limits import MAX_PROMPT_CHARS
@@ -1593,6 +1594,11 @@ class AntigravityHandlers:
         if event['hook_event_name'] != 'PreToolUse':
             return None
         root = event.get('root_session_id') or next((sid for sid in session_ids if sid), None) or event['session_id']
+        if is_operator_worktree_exempt(
+            self.server, root, *session_ids, event.get('session_id'), event.get('root_board_sid'),
+            launch_id=event.get('launch_id'), native_id=event.get('native_session_id'),
+        ):
+            return None
         diagnostic = event.get('_worktree_overwrite_diagnostic')
         if diagnostic is not None:
             event['_worktree_overwrite_audit'] = {
