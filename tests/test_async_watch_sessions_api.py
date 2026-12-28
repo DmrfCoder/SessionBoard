@@ -55,7 +55,7 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
             'job_id name status mode summary external_ids stage root_run_id check_count wakeup_count '
             'chain_wakeups max_wakeups interval_seconds next_run_at expires_at chain_expires_at stalled_wakeups '
             'can_extend default_extend_seconds last_check_at last_check_excerpt paused_reason paused_by last_error '
-            'consecutive_failures'
+            'consecutive_failures stagnant_last_verdict'
         ).split()))
         self.assertEqual((watch['job_id'], watch['status'], watch['mode'], watch['check_count']),
                          (job['job_id'], 'active', 'relay', 1))
@@ -101,6 +101,32 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
         empty = routes._serialize_session_watch({})
         self.assertIsNone(empty['last_error'])
         self.assertEqual(empty['consecutive_failures'], 0)
+
+    def test_callback_pending_is_exposed_and_never_hidden_by_active_watch(self):
+        job = self.watch()
+        pending = dict(job, status='callback_pending', pending_callback={
+            'event_id': 'wevt_0123456789abcdef', 'status': 'dead_letter', 'wait_reason': 'checkpoint_blocked',
+            'last_error': '等待人工放行', 'excerpt': '审批已完成，等待下发', 'attempt_count': 2, 'max_attempts': 5,
+            'needs_confirm_unarchive': False, 'needs_confirm_restore_worktree': True,
+            'feishu_notify_status': 'unconfigured',
+        })
+        self.session['app_unread'] = True
+        with patch.object(schedule_store, 'list_watches_by_session', return_value={SID: [job, pending]}):
+            _, _, rows = self.sessions()
+            row = next(row for row in rows if row['session_id'] == SID)
+            self.assertTrue(row['unread'])
+            callback = row['async_watches'][1]['pending_callback']
+            for key, value in pending['pending_callback'].items():
+                self.assertEqual(callback[key], value)
+            self.assertFalse(row['async_watches'][1]['can_extend'])
+            with patch.object(summary.codex_app, 'relay_connected', return_value=False), \
+                 patch.object(summary, 'direct_bridge_available', return_value=False), \
+                 patch.object(summary.runtime_updater, 'board_runtime_updater') as updater:
+                updater.return_value.summary_block.return_value = {}
+                view = summary.build_summary(self.server)
+                self.assertEqual(view['attention_count'], 1)
+                self.assertEqual(view['unread_count'], 1)
+                self.assertEqual(view['active_running_count'], 0)
 
     def test_share_guest_never_queries_or_exposes_watches(self):
         self.watch()
@@ -241,7 +267,7 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
             self.assertEqual(summary.build_summary(self.server)['schedules']['watching'], 1)
             with patch.object(schedule_store, 'summary_counts', side_effect=OSError('missing storage')):
                 self.assertEqual(summary.build_summary(self.server)['schedules'],
-                                 {'active': 0, 'paused': 0, 'paused_error': 0, 'running': 0})
+                                 {'active': 0, 'paused': 0, 'paused_error': 0, 'callback_pending': 0, 'running': 0})
 
     def test_observe_mode_and_latest_observation_in_sessions(self):
         job = self.watch(target_kind='script_check', schedule_kind='interval', delay_seconds=None,

@@ -1528,15 +1528,15 @@ class FeishuService:
 
     def send_schedule_notice(self, job, run, *, auto_paused=False, quiet_silent=False, target_url=None) -> str:
         """Send a schedule result without allowing notification failures to stop the scheduler."""
-        if run.get('notify_status') == 'suppressed_handoff':
-            return 'suppressed_handoff'
+        if run.get('notify_status') in ('suppressed_handoff', 'suppressed_acked'):
+            return run['notify_status']
         if quiet_silent:
             return 'suppressed_quiet'
         try:
             policy = job.get('notify_policy', 'always')
             status = run.get('status')
-            paused = bool(auto_paused) or status == 'auto_paused'
-            error_result = status in ('failed', 'missed') or run.get('watch_trigger') == 'expired'
+            paused = bool(auto_paused) or status in ('auto_paused', 'callback_dead_letter')
+            error_result = status in ('failed', 'missed', 'callback_dead_letter') or run.get('watch_trigger') == 'expired'
             if policy == 'never':
                 return 'skipped'
             if not paused:
@@ -1567,7 +1567,8 @@ class FeishuService:
                         session_id=sid, auto_paused=paused,
                         url=target_url if target_url is not None else
                         session_url(self.board, sid) if sid else board_home_url(self.board, allow_loopback=True))
-            channel.deliver(Notice('schedule', data), idempotency_key='sched:%s' % run['run_id'])
+            channel.deliver(Notice('schedule', data), idempotency_key=('watch-dead-letter:%s' % run['callback_event_id']
+                                                         if run.get('callback_event_id') else 'sched:%s' % run['run_id']))
             return 'sent'
         except Exception as exc:
             reason = re.sub(r'(?i)(access_token|app_secret|refresh_token)([\"\']?\s*[:=]\s*[\"\']?)[^\s\"\',}]+',

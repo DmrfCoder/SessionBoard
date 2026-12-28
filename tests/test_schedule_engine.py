@@ -787,6 +787,7 @@ class ScheduleEngineTests(unittest.TestCase):
         _, context = self.observe_context()
         self.assertEqual((context['watch_trigger'], context['observe_state'], context['observe_verdict']),
                          ('probe_error', 'error_parse', 'probe_error'))
+        self.settled(third)
         job = store.get_job(jid)
         self.assertEqual((job['status'], job['consecutive_failures'], job['watch_meta']['observe_judge_calls']),
                          ('paused_error', 3, 1))
@@ -800,14 +801,16 @@ class ScheduleEngineTests(unittest.TestCase):
         self.board.read_markers = {'s-1': self.wall - 15}
         self.use_patch(paths, 'READ_MARKERS_FILE', self.data / 'read-markers.json')
         first = self.job(job_kind='async_watch', max_wakeups=1)
-        job = self.predicate('raise RuntimeError("用尽唤醒额度后不执行探针")', root_run_id=first['root_run_id'])
+        job = self.predicate('raise SystemExit(1)', root_run_id=first['root_run_id'])
         jid = job['job_id']
         self.assertIsNotNone(store.consume_watch_wakeup(first['job_id'], now=self.wall))
         with (patch.object(engine_mod, 'persist_observed') as persist,
-              patch.object(self.engine, '_run_script') as script):
+              patch.object(self.engine, '_run_script', return_value={
+                  'status': 'succeeded', 'exit_code': 1, 'stdout_tail': '', 'stderr_tail': '',
+                  'error': None, 'triggered_condition': False}) as script):
             result = self.settled(self.engine.trigger_now(jid))
             persist.assert_called_once_with(self.board)
-            script.assert_not_called()
+            script.assert_called_once()
         self.assertEqual((result['status'], result['request_id']), ('skipped', None))
         self.assertEqual(store.get_job(jid)['watch_meta']['paused_by'], 'limit_wakeups')
         self.assertEqual(self.dispatched, [])
@@ -824,9 +827,17 @@ class ScheduleEngineTests(unittest.TestCase):
                 job = self.predicate('raise RuntimeError("探针失效")', max_consecutive_failures=1)
                 other = self.job(job_kind='async_watch') if another_watch else None
                 with patch.object(self.engine, 'followup_dispatcher', side_effect=RuntimeError('唤醒分发失败')):
-                    result = self.settled(self.engine.trigger_now(job['job_id']))
-                self.assertEqual(result['status'], 'failed')
-                self.assertEqual(store.get_job(job['job_id'])['status'], 'paused_error')
+                    run = self.engine.trigger_now(job['job_id'])
+                    self.until(lambda: (store.get_job(job['job_id']).get('pending_callback') or {}).get('attempt_count') == 1)
+                    for delay in (10, 30, 120, 300):
+                        self.until(lambda: run['run_id'] not in self.engine._executions)
+                        self.wall += delay
+                        self.engine.tick_once(bypass_wake_delay=True)
+                        target_count = {10: 2, 30: 3, 120: 4, 300: 5}[delay]
+                        self.until(lambda: store.get_job(job['job_id'])['pending_callback']['attempt_count'] == target_count)
+                    self.until(lambda: store.get_job(job['job_id'])['pending_callback']['status'] == 'dead_letter')
+                self.assertEqual(store.get_run(run['run_id'])['status'], 'running')
+                self.assertEqual(store.get_job(job['job_id'])['status'], 'callback_pending')
                 self.assertTrue(self.board.sessions['s-1']['app_unread'])
                 store.delete_job(job['job_id'])
                 if other:
@@ -916,7 +927,7 @@ class ScheduleEngineTests(unittest.TestCase):
                          ('active', 0, None))
         self.assertEqual(self.dispatched, [])
 
-    def test_watch_predicate_records_checks_then_completes_before_dispatch(self):
+    def test_watch_predicate_records_checks_then_completes_on_ack(self):
         self.session()
         job = self.predicate('print("尚未出数")\nraise SystemExit(1)\n')
         jid = job['job_id']
@@ -928,6 +939,7 @@ class ScheduleEngineTests(unittest.TestCase):
         store.write_managed_script(jid, 'py', 'import os\nprint("出数", os.environ["TOWER_SCHEDULE_PARENT_RUN_ID"])\n')
         second = self.engine.trigger_now(jid)
         self.assertTrue(self.dispatch_event.wait(2))
+        self.settled(second)
         finished = store.get_job(jid)
         self.assertEqual((finished['status'], finished['enabled'], finished['next_run_at'], finished['wakeup_count']),
                          ('completed', False, None, 1))
@@ -1010,6 +1022,7 @@ class ScheduleEngineTests(unittest.TestCase):
         self.assertIn('禁止自行续挂', instructions)
         self.assertIn('兜底报告', instructions)
         self.assertEqual(context['paused_by'], 'limit_expired')
+        self.settled(run)
         self.assertEqual(store.get_job(job['job_id'])['status'], 'paused')
         self.complete()
         self.assertEqual(self.settled(run)['watch_trigger'], 'expired')
@@ -1028,6 +1041,7 @@ class ScheduleEngineTests(unittest.TestCase):
         self.assertEqual((context['watch_trigger'], context['stage_expired']), ('stage_expired', True))
         self.assertEqual((context['chain_expires_at'], context['stalled_wakeups'], context['remaining_wakeups']),
                          (initial + 28800, 0, 7))
+        self.settled(run)
         self.assertEqual(store.get_job(job['job_id'])['status'], 'completed')
         self.complete()
         self.assertEqual(self.settled(run)['watch_trigger'], 'stage_expired')
@@ -1043,8 +1057,7 @@ class ScheduleEngineTests(unittest.TestCase):
                 queued = self.until(lambda: (run := store.get_run(rid))['target_session_id'] and run)
                 self.assertIsNone(queued['request_id'])
                 self.assertEqual(queued['watch_trigger'], 'probe_error' if action == 'session' else 'ready')
-                with self.engine._lock:
-                    future = self.engine._executions[rid].future
+                self.until(lambda: store.get_job(jid)['pending_callback']['wait_reason'] == 'session_busy')
 
                 if action == 'delete':
                     self.assertTrue(store.delete_job(jid))
@@ -1059,7 +1072,7 @@ class ScheduleEngineTests(unittest.TestCase):
                         self.engine.cancel_pending_job_runs(jid)
 
                 self.session()
-                future.result(timeout=2)
+                self.engine.tick_once()
                 self.assertEqual(store.watch_chain_state(job['root_run_id'])['remaining_wakeups'], 1)
                 self.assertEqual(self.dispatched, [])
                 self.assertEqual(self.board.notices, [])
@@ -1077,9 +1090,12 @@ class ScheduleEngineTests(unittest.TestCase):
         self.session()
         job = self.predicate('print("就绪")')
         jid = job['job_id']
-        with patch.object(self.engine, '_restore_worktree', side_effect=lambda *_: store.pause_job(jid)) as restore:
+        original = self.engine._reserve_followup
+        def pause_before_reservation(entry, sid, rid):
+            store.pause_job(jid)
+            return original(entry, sid, rid)
+        with patch.object(self.engine, '_reserve_followup', side_effect=pause_before_reservation):
             result = self.settled(self.engine.trigger_now(jid))
-            restore.assert_called_once()
         self.assertEqual((result['status'], result['notify_status'], result['request_id']),
                          ('skipped', 'suppressed_canceled', None))
         self.assertEqual(store.watch_chain_state(job['root_run_id'])['wakeup_count'], 0)
@@ -1152,8 +1168,9 @@ class ScheduleEngineTests(unittest.TestCase):
         job = self.job(job_kind='async_watch')
 
         def cancel_before_start(_board, *, request_id, **_fields):
-            rid = request_id.removeprefix('schedule_')
-            self.engine._executions[rid].cancel.set()
+            for entry in self.engine._executions.values():
+                if entry.run.get('request_id') == request_id:
+                    entry.cancel.set()
 
         with (patch.object(engine_mod.hook_protocol, 'register_dispatch_intent', side_effect=cancel_before_start),
               patch.object(engine_mod.team_orchestrator, 'start_team_turn') as start,
@@ -1187,7 +1204,7 @@ class ScheduleEngineTests(unittest.TestCase):
         self.assertTrue(self.dispatch_event.wait(2))
         watch = self.predicate('print("就绪")\n')
         watch_run = engine.trigger_now(watch['job_id'])
-        self.until(lambda: store.get_job(watch['job_id'])['status'] == 'completed')
+        self.until(lambda: store.get_job(watch['job_id'])['status'] == 'callback_pending')
         independent = engine.trigger_now(self.script_job()['job_id'])
         self.assertEqual(self.settled(independent)['status'], 'succeeded')
         self.assertEqual(len(self.dispatched), 1)

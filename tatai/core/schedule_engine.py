@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime
 from html import escape
+import inspect
 import json
 import logging
 import os
@@ -366,6 +367,7 @@ class ScheduleEngine:
         self._executions = {}
         self._last_clock = (self.clock(), self.monotonic())
         self._resume_at = None
+        self._idle_sessions = set()
 
     def start(self):
         with self._lock:
@@ -402,9 +404,10 @@ class ScheduleEngine:
     def _loop(self):
         try:
             with self._tick_lock:
+                self._recover_callback_outbox()
                 for run in schedule_store.list_running_runs():
                     job = schedule_store.get_job(run['job_id'])
-                    if job:
+                    if job and job['status'] != 'callback_pending':
                         self._submit(job, run, recover=True)
         except Exception as exc:
             _LOG.error('Schedule recovery failed (%s)', type(exc).__name__)
@@ -432,6 +435,14 @@ class ScheduleEngine:
                     self._resume_at = None
                 elif not bypass_wake_delay:
                     return []
+            with self._lock:
+                idle_sessions = tuple(self._idle_sessions)
+                self._idle_sessions.clear()
+            for sid in idle_sessions:
+                for event in schedule_store.claim_due_callback_events(wall, session_id=sid):
+                    self._submit_callback_event(event)
+            for event in schedule_store.claim_due_callback_events(wall):
+                self._submit_callback_event(event)
             claimed, recorded = schedule_store.claim_due_jobs(wall)
             for job, run in claimed:
                 self._submit(job, run)
@@ -469,7 +480,7 @@ class ScheduleEngine:
             job = schedule_store.get_job(run['job_id'])
             if job is None:
                 raise schedule_store.ScheduleValidationError('定时任务不存在', status=404)
-        if execution is None and run.get('target_session_id'):
+        if execution is None and run.get('target_session_id') and job['job_kind'] != 'async_watch':
             self._interrupt(run['target_session_id'], run.get('request_id'))
         return self._finish(job, run, 'canceled', error='已取消定时运行')
 
@@ -571,11 +582,16 @@ class ScheduleEngine:
                 self._finish(job, run, 'failed', error=str(exc)[:_SUMMARY_CHARS])
         except Exception as exc:
             _LOG.warning('Schedule run %s failed (%s)', run['run_id'], type(exc).__name__)
-            self._finish(job, run, 'failed', error=str(exc)[:_SUMMARY_CHARS] or '定时任务执行失败')
+            eid = getattr(entry, 'callback_event_id', None)
+            event = schedule_store.get_callback_event(eid) if eid else None
+            if event and event['status'] == 'delivering':
+                self._retry_callback(entry, event, str(exc)[:_SUMMARY_CHARS] or '回调暂不可用')
+            else:
+                self._finish(job, run, 'failed', error=str(exc)[:_SUMMARY_CHARS] or '定时任务执行失败')
 
     def _finish_canceled(self, entry):
         job, run = entry.job, entry.run
-        if entry.active_sid:
+        if entry.active_sid and job['job_kind'] != 'async_watch':
             self._interrupt(entry.active_sid, run.get('request_id'))
         if job['job_kind'] == 'async_watch' and not entry.active_sid and not run.get('request_id'):
             current = schedule_store.get_run(run['run_id'])
@@ -609,7 +625,7 @@ class ScheduleEngine:
                     return
                 entry.job = job = current_job
                 chain = schedule_store.watch_chain_state(job['root_run_id'])
-                if self._watch_now(entry) >= job['expires_at'] or chain['remaining_wakeups'] <= 0:
+                if self._watch_now(entry) >= job['expires_at'] or (chain['remaining_wakeups'] <= 0 and job['target_kind'] != 'script_check'):
                     self._wake_watch(entry, 'expired')
                 elif job['target_kind'] == 'script_check':
                     self._script(entry)
@@ -618,6 +634,8 @@ class ScheduleEngine:
                 else:
                     self._wake_watch(entry, 'relay')
                 return
+        if job['job_kind'] == 'async_watch':
+            return  # acked watches do not await or interrupt business execution
         if recover:
             self._recover(entry)
         elif job['target_kind'] == 'script_check':
@@ -642,7 +660,7 @@ class ScheduleEngine:
             if exc.status == 404:
                 return run
             raise
-        if settled.get('notify_status') == 'suppressed_handoff':
+        if settled.get('notify_status') in ('suppressed_handoff', 'suppressed_acked'):
             self._bump()
         if (job['job_kind'] == 'async_watch' and not (delivered_reply or handed_off or canceled)
                 and settled['status'] in {'failed', 'skipped'} and settled.get('notify_status') is None):
@@ -796,7 +814,12 @@ class ScheduleEngine:
     def _reserve_followup(self, entry, sid, request_id):
         with self._lock:
             self._check(entry)
-            if entry.job['job_kind'] == 'async_watch':
+            if getattr(entry, 'callback_event_id', None):
+                event = schedule_store.get_callback_event(entry.callback_event_id)
+                if not event or event['status'] != 'delivering':
+                    raise _Canceled
+                self._metadata(entry, target_session_id=sid, request_id=request_id)
+            elif entry.job['job_kind'] == 'async_watch':
                 run = schedule_store.claim_watch_wakeup(entry.run['run_id'],
                                                          target_session_id=sid, request_id=request_id)
                 if run is None:
@@ -890,8 +913,14 @@ class ScheduleEngine:
                 # The schedule run owns cancellation and recovery. A browser outbox
                 # receipt would independently render a pending human message.
                 board.record_followup_request(sid, request_id)
-                launch = dispatch.dispatch_antigravity_sidecar_followup if sidecar else dispatch.launch_cli_followup_spec
-                launch(board, sid, spec)
+                if getattr(entry, 'callback_event_id', None) and not sidecar:
+                    # We already hold GC admission and checked/explicitly restored cleaned resources.
+                    # The generic wrapper unconditionally restores worktrees and must not run for watches.
+                    with dispatch._preserve_outbox_suppression(board, sid, spec):
+                        dispatch._launch_cli_followup_spec(board, sid, spec)
+                else:
+                    launch = dispatch.dispatch_antigravity_sidecar_followup if sidecar else dispatch.launch_cli_followup_spec
+                    launch(board, sid, spec)
         except Exception:
             with board.lock:
                 if board.followups.get(sid) is reservation and reservation.get('_schedule_admission'):
@@ -926,6 +955,10 @@ class ScheduleEngine:
             payload.update(team_id=team_id, presetId=team_id, team=selected)
         launch = WorktreeLaunch(self.board, payload)
         launch_id = launch.reservation_id
+        if getattr(entry, 'callback_event_id', None):
+            schedule_store.update_callback_payload(entry.callback_event_id, {
+                'new_session_launch_id': launch_id, 'new_session_launch_started_at': self.clock(),
+            })
         request_id = 'launch_' + launch_id
         data_dir = getattr(self.board, 'data_dir', None)
         turn_triggers.record_turn_trigger('', request_id, system_trigger, data_dir=data_dir)
@@ -960,6 +993,10 @@ class ScheduleEngine:
             raise _TurnFailed(str(body.get('error') or '定时任务新建会话失败'))
         sid = body.get('threadId') or body.get('session_id')
         if not sid and (body.get('pending') or body.get('launchId')):
+            if getattr(entry, 'callback_event_id', None):
+                schedule_store.update_callback_payload(entry.callback_event_id, {
+                    'new_session_launch_id': body.get('launchId') or launch_id})
+                return False
             sid = self._wait_launch(entry, body.get('launchId') or launch_id, deadline)
         if not sid:
             raise _TurnFailed('新建会话未返回会话 ID')
@@ -1208,9 +1245,11 @@ class ScheduleEngine:
             if result['status'] == 'observed':
                 cwd = config.get('cwd') or _watch_session_cwd(self.board, job['created_by_session_id'])
                 try:
-                    transition = watch_observer.evaluate_observation_transition(
-                        job, observation, judge_fn=self.observation_judge, cwd=cwd, stop_event=entry.cancel,
-                    )
+                    observer = watch_observer.evaluate_observation_transition
+                    kwargs = dict(judge_fn=self.observation_judge, cwd=cwd, stop_event=entry.cancel)
+                    if 'now' in inspect.signature(observer).parameters:
+                        kwargs['now'] = self._watch_now(entry)
+                    transition = observer(job, observation, **kwargs)
                 except InterruptedError:
                     self._check(entry)
                     raise
@@ -1230,6 +1269,9 @@ class ScheduleEngine:
                 observation_summary = _summary('观测状态：' + observation['state_label'] + '\n' + transition['reason'])
 
             failed = result['status'] == 'failed'
+            transient_probe = failed and getattr(watch_observer, 'is_transient_probe_error',
+                lambda *a, **k: False)(result['exit_code'], stdout_tail=result['stdout_tail'],
+                                      stderr_tail=result['stderr_tail'], error=result['error'] or '')
             output = (result['stdout_tail'], result['stderr_tail'])
             if failed:
                 exit_code = result['exit_code'] if result['exit_code'] is not None else '未取得'
@@ -1239,6 +1281,10 @@ class ScheduleEngine:
             current = self._record_check(entry, excerpt, meta_updates=meta_updates)
             now = self._watch_now(entry)
             expired = current and now >= current['expires_at']
+            if current and not failed and schedule_store.watch_chain_state(current['root_run_id'])['remaining_wakeups'] <= 0:
+                self._metadata(entry, **{key: result[key] for key in ('exit_code', 'stdout_tail', 'stderr_tail')})
+                self._wake_watch(entry, 'expired', from_script=True)
+                return
             if (result['status'] == 'succeeded' and not expired and current
                     and watch_observer.should_check_stagnant(current, now=now)):
                 cwd = config.get('cwd') or _watch_session_cwd(self.board, job['created_by_session_id'])
@@ -1264,6 +1310,8 @@ class ScheduleEngine:
                     if updated_current is not None:
                         current = updated_current
                     self._bump()
+                if current:
+                    entry.job = current
                 if stagnant['action'] == 'wake':
                     result.update(status='triggered', triggered_condition=True)
                     observation_summary = _summary('空转复核唤醒：' + stagnant['reason'])
@@ -1275,7 +1323,8 @@ class ScheduleEngine:
                 self._wake_watch(entry, 'expired' if expired else 'ready', from_script=True)
                 return
             if (failed and current and current['status'] == 'active'
-                    and current['consecutive_failures'] + 1 >= current['max_consecutive_failures']):
+                    and current['consecutive_failures'] + 1 >= (max(current['max_consecutive_failures'], 6)
+                                                             if transient_probe else current['max_consecutive_failures'])):
                 self._metadata(entry, exit_code=result['exit_code'], stdout_tail=result['stdout_tail'],
                                stderr_tail=result['stderr_tail'], error=result['error'])
                 self._wake_watch(entry, 'probe_error', from_script=True, final_error=result['error'],
@@ -1286,6 +1335,14 @@ class ScheduleEngine:
                            stdout_tail=result['stdout_tail'], stderr_tail=result['stderr_tail'])
             self._queue_callback(entry, self._script_escalation)
             return
+        if job['job_kind'] == 'async_watch' and transient_probe and current and current['status'] == 'active':
+            interval = job.get('interval_seconds') or 30
+            failures = current['consecutive_failures'] + 1
+            delay = min(interval * (2 ** min(failures, 4)), 600)
+            schedule_store.defer_transient_watch_probe(job['job_id'], next_run_at=self._watch_now(entry) + delay,
+                                                       now=self._watch_now(entry))
+        if job['job_kind'] == 'async_watch' and transient_probe and current:
+            result['effective_failure_threshold'] = max(current['max_consecutive_failures'], 6)
         self._finish(job, run, result.pop('status'), **result)
 
     def _session_watch(self, entry):
@@ -1345,44 +1402,54 @@ class ScheduleEngine:
     def _record_check(self, entry, excerpt, *, meta_updates=None):
         job = schedule_store.record_watch_check(entry.job['job_id'], checked_at=self._watch_now(entry),
                                                 excerpt=excerpt, meta_updates=meta_updates)
+        if job:
+            entry.job = job
         self._bump()
         return job
 
     def _wake_watch(self, entry, trigger, *, from_script=False, final_error=None, terminal_status='completed'):
         self._check(entry)
+        target = schedule_store._followup_config(entry.job)
+        sid = target.get('session_id') or entry.job.get('created_by_session_id')
+        chain = schedule_store.watch_chain_state(entry.job['root_run_id'])
         now = self._watch_now(entry)
-        spent = schedule_store.consume_watch_wakeup(
-            entry.job['job_id'], now=now, run_id=entry.run['run_id'], trigger=trigger,
-            final_error=final_error, terminal_status=terminal_status,
+        if now >= entry.job['expires_at'] or now >= chain['expires_at']:
+            trigger = 'expired' if now >= chain['expires_at'] or chain['remaining_wakeups'] <= 1 else 'stage_expired'
+            terminal_status, final_error = 'completed', None
+        entry.run.update(watch_trigger=trigger, error=final_error)
+        body = self._build_watch_callback_payload(entry)
+        pending = schedule_store.enqueue_watch_callback(
+            entry.job['job_id'], run_id=entry.run['run_id'], trigger=trigger, target_session_id=sid,
+            payload=body, now=now, final_error=final_error, terminal_status=terminal_status,
         )
-        if spent is None:
-            if trigger == 'probe_error':
-                self._finish(entry.job, entry.run, 'failed', error=final_error)
-            else:
-                self._finish(entry.job, entry.run, 'skipped', summary='异步守望已暂停、注销、续期或用尽唤醒预算')
+        if pending is None:
+            self._finish(entry.job, entry.run, 'failed' if trigger == 'probe_error' else 'skipped',
+                         error=final_error, summary='异步守望已暂停、注销、续期或用尽唤醒预算')
             return
-        entry.job = spent
-        sid = schedule_store._followup_config(spent).get('session_id') or spent.get('created_by_session_id')
-        if sid:
-            _notify_todo_sink(self.board, 'notify_watch_changed', sid, job_id=spent['job_id'],
-                              status=spent['status'], event_kind='wakeup')
-        trigger = spent['watch_trigger']
-        entry.run.update(watch_trigger=trigger, triggered_condition=trigger != 'probe_error')
+        entry.job, event = pending
+        entry.run.update(watch_trigger=event['trigger'], triggered_condition=event['trigger'] != 'probe_error',
+                         error=event['payload'].get('final_error'))
         self._bump()
-        if from_script:
-            self._queue_callback(entry, self._watch_callback)
-        else:
-            self._watch_callback(entry)
+        _notify_todo_sink(self.board, 'notify_watch_changed', sid, job_id=entry.job['job_id'],
+                          status='callback_pending', event_kind='wakeup')
+        event = schedule_store.claim_callback_event(event['event_id'], now=self._watch_now(entry))
+        if event:
+            if from_script:
+                entry.callback_event_id = event['event_id']
+                self._queue_callback(entry, lambda item: self._deliver_callback_event(item, event))
+            else:
+                self._deliver_callback_event(entry, event)
 
-    def _watch_callback(self, entry):
+    def _build_watch_callback_payload(self, entry):
         job, run = entry.job, entry.run
         meta = job['watch_meta']
         target = dict(schedule_store._followup_config(job))
         base_prompt = target['prompt']
         chain = schedule_store.watch_chain_state(job['root_run_id'])
-        remaining = chain['remaining_wakeups']
+        remaining = max(0, chain['remaining_wakeups'] - int(job['status'] in ('active', 'callback_pending')))
         stage_expired = run['watch_trigger'] == 'stage_expired'
         parked = schedule_store.is_watch_parked(job)
+        budget_parked = remaining <= 0 or self._watch_now(entry) >= chain['expires_at']
         context = {key: meta[key] for key in ('external_ids', 'artifact_paths', 'next_action', 'stage', 'summary')}
         context.update(root_run_id=job['root_run_id'], remaining_wakeups=remaining,
                        expires_at=job['expires_at'], watch_trigger=run['watch_trigger'],
@@ -1420,7 +1487,9 @@ class ScheduleEngine:
             context.update(paused_by=meta['paused_by'], paused_reason=meta['paused_reason'])
             instructions += ('当前守望已停靠。' + meta['paused_reason'] +
                              '。禁止自行续挂，请核对外部作业状态并向用户提交兜底报告。')
-        elif remaining <= 0 or self._watch_now(entry) >= chain['expires_at']:
+        elif budget_parked:
+            reason = 'limit_expired' if self._watch_now(entry) >= chain['expires_at'] else 'limit_wakeups'
+            context.update(paused_by=reason, paused_reason=schedule_store._WATCH_LIMIT_REASONS[reason])
             instructions += '整链预算已用尽，禁止自行续挂，请核对外部作业状态并向用户提交兜底报告。'
         elif stage_expired:
             instructions += ('本阶段等待已到期，整链仍有余量。请核查外部作业状态。若已进入新阶段，可续挂获取新的单段等待窗口。'
@@ -1433,14 +1502,416 @@ class ScheduleEngine:
         trigger = turn_triggers.build_async_watch_trigger(
             job, run, prompt=base_prompt, context=context, remaining_wakeups=remaining,
         )
-        result = self._session(
-            entry, 'session_followup', target, depth, system_trigger=trigger, display_prompt=base_prompt,
-        )
-        if result['status'] == 'skipped':
-            current = schedule_store.get_run(run['run_id'])
-            if not current or current['status'] != 'running':
+        return {
+            'target_config': target, 'prompt': _marked_prompt(job, run, depth, target['prompt']),
+            'display_prompt': base_prompt, 'context': context, 'excerpt': meta['last_check_excerpt'],
+            'stdout_tail': run.get('stdout_tail'), 'stderr_tail': run.get('stderr_tail'), 'depth': depth,
+            'system_trigger': trigger,
+        }
+
+    def _watch_callback(self, entry):
+        # Legacy pre-outbox callers retain their synchronous method entry, but never wait for execution.
+        event = next((e for e in schedule_store.list_callback_events() if e['run_id'] == entry.run['run_id']), None)
+        if event is None:
+            self._legacy_watch_callback(entry)
+            return
+        if event['status'] == 'pending':
+            event = schedule_store.claim_callback_event(event['event_id'], now=self._watch_now(entry))
+        if event and event['status'] == 'delivering':
+            self._deliver_callback_event(entry, event)
+
+    def _legacy_watch_callback(self, entry):
+        payload = self._build_watch_callback_payload(entry)
+        pending = schedule_store.adopt_legacy_watch_callback(
+            entry.job['job_id'], run_id=entry.run['run_id'],
+            target_session_id=payload['target_config'].get('session_id') or entry.job['created_by_session_id'],
+            payload=payload, now=self._watch_now(entry))
+        if pending:
+            entry.job, event = pending
+            event = schedule_store.claim_callback_event(event['event_id'], now=self._watch_now(entry))
+            if event:
+                self._deliver_callback_event(entry, event)
+
+    def notify_session_idle(self, session_id):
+        if session_id:
+            with self._lock:
+                self._idle_sessions.add(session_id)
+        self._wake.set()
+
+    def redeliver_watch_callback(self, job_id, *, allow_unarchive=False, allow_restore_worktree=False):
+        job, event = schedule_store.rearm_watch_callback(
+            job_id, allow_unarchive=allow_unarchive, allow_restore_worktree=allow_restore_worktree, now=self.clock())
+        claimed = schedule_store.claim_callback_event(event['event_id'], now=self.clock())
+        if claimed:
+            self._submit_callback_event(claimed)
+        self._wake.set()
+        self._bump()
+        return schedule_store.get_job(job_id)
+
+    def transfer_watch_callback(self, job_id, *, target_session_id=None, new_session=False, host=None, cwd=None):
+        if type(new_session) is not bool or bool(target_session_id) == bool(new_session):
+            raise schedule_store.ScheduleValidationError('请选择已有目标会话或新建会话')
+        if target_session_id and (host is not None or cwd is not None):
+            raise schedule_store.ScheduleValidationError('已有会话转交不可指定宿主或目录')
+        config = None
+        if new_session:
+            job = schedule_store.get_job(job_id)
+            if not job:
+                raise schedule_store.ScheduleValidationError('定时任务不存在', status=404)
+            event = next((e for e in schedule_store.list_callback_events() if e['job_id'] == job_id
+                          and e['status'] in ('pending', 'dead_letter')), None)
+            target = (event or {}).get('target_session_id') or job.get('created_by_session_id')
+            resolved, _ = self._resolve_callback_target(target)
+            ids = list(dict.fromkeys([resolved, job.get('created_by_session_id')]))
+            with self.board.lock:
+                originals = [dict(self.board.sessions.get(sid) or {}) for sid in ids]
+            provider = next((row.get('provider') for row in originals
+                             if row.get('provider') in ('codex', 'claude', 'antigravity')), 'codex')
+            candidates = [row.get('cwd') for row in originals]
+            if cwd is None:
+                for sid, row in zip(ids, originals):
+                    record = bound_worktree(self.board, sid, native_id=row.get('native_session_id'), include_inactive=True) or {}
+                    candidates.extend([record.get('worktree_path'), record.get('repo_root')])
+                for sid in ids:
+                    record = teams.get_team_session(sid, data_dir=getattr(self.board, 'data_dir', None), allow_migration=False) or {}
+                    state, cfg = record.get('state') or {}, record.get('config') or {}
+                    candidates.extend([state.get('cwd'), state.get('project_dir'), cfg.get('cwd')])
+                candidates.append(job['target_config'].get('cwd'))
+                cwd = next((p for p in candidates if isinstance(p, str) and Path(p).is_absolute() and Path(p).is_dir()), '')
+            # Explicit transfer remains subject to launch permissions and workspace validation.
+            config = schedule_store._target_config('new_session', {
+                'host': provider if host is None else host,
+                'cwd': cwd, 'prompt': schedule_store._followup_config(job)['prompt'],
+            })
+        else:
+            schedule_store._session_id(target_session_id, 'target_session_id')
+            if target_session_id not in self.board.sessions and not teams.is_team_session(target_session_id):
+                raise schedule_store.ScheduleValidationError('目标会话不存在', status=404)
+        job, event = schedule_store.transfer_watch_callback_target(
+            job_id, target_session_id=target_session_id, new_session_config=config, now=self.clock())
+        claimed = schedule_store.claim_callback_event(event['event_id'], now=self.clock())
+        if claimed:
+            self._submit_callback_event(claimed)
+        self._wake.set()
+        self._bump()
+        return schedule_store.get_job(job_id)
+
+    def verify_alternate_channel_ready(self, session_id, host=None):
+        # Availability alone cannot prove equivalent permissions or same-session idempotency.
+        return False, '备用通道未同时验证可用性、等价权限及同会话幂等接单，禁止自动切换'
+
+    def _submit_callback_event(self, event):
+        job = schedule_store.get_job(event['job_id'])
+        run = schedule_store.get_run(event['run_id'])
+        if not job or not run:
+            schedule_store.dead_letter_watch_callback(event['event_id'], wait_reason='permanent_unreachable',
+                                                     error='回调关联任务或运行记录不存在', now=self.clock())
+            return
+        with self._lock:
+            if self._stopping.is_set():
+                schedule_store.defer_watch_callback(event['event_id'], wait_reason='service_restart',
+                    next_attempt_at=self.clock(), increment_attempt=False, now=self.clock())
                 return
-        self._finish(job, run, result.pop('status'), **result)
+            prior = self._executions.get(run['run_id'])
+            if prior and prior.future and not prior.future.done():
+                schedule_store.defer_watch_callback(event['event_id'], wait_reason='session_busy',
+                    next_attempt_at=self.clock() + 15, increment_attempt=False, now=self.clock())
+                return
+            entry = _Execution(job, run)
+            entry.callback_event_id = event['event_id']
+            self._executions[run['run_id']] = entry
+            self._enqueue(entry, self._run_execution, self._deliver_callback_event, event)
+
+    def _recover_callback_outbox(self):
+        # Dispatch intent is NOT a receipt: turn_triggers are recorded before sending.
+        # Only explicitly persisted receipt IDs, or an actual transcript turn, can ack recovery.
+        for event in schedule_store.list_callback_events():
+            if event['status'] != 'delivering':
+                continue
+            if event['payload'].get('new_session_launch_id'):
+                self._recover_callback_launch(event)
+                continue
+            rid = event.get('delivered_request_id')
+            sid = event.get('delivered_session_id') or event['target_session_id']
+            run = schedule_store.get_run(event['run_id'])
+            accepted = False
+            if rid:
+                accepted = rid in turn_triggers.load_session_triggers(sid, [rid], data_dir=getattr(self.board, 'data_dir', None))
+            if not accepted and run and run.get('request_id'):
+                accepted = self._transcript_result(sid, run)[0]
+                if accepted:
+                    rid = run['request_id']
+            if accepted:
+                schedule_store.ack_watch_callback(event['event_id'], target_session_id=sid, request_id=rid, now=self.clock())
+            elif run and run.get('request_id'):
+                # A process died after reserving the request. The outcome is unknown; never blindly resend.
+                job = schedule_store.get_job(event['job_id'])
+                if job:
+                    self._dead_letter_callback(job, event, 'delivery_unknown', '接单结果未明，请核验原会话后重投或转交')
+        schedule_store.reset_inflight_callback_events(now=self.clock())
+        # Republish board-first alerts even if the previous process died between DB transition and projection.
+        for event in schedule_store.list_callback_events(status='dead_letter'):
+            job = schedule_store.get_job(event['job_id'])
+            if job:
+                self._mark_callback_unread(job, event)
+
+    def _recover_callback_launch(self, event):
+        body = event['payload']
+        launch_id = body['new_session_launch_id']
+        sid, state = self._find_launch(launch_id)
+        runner = state.get('runner')
+        error = state.get('error') or getattr(runner, 'stream_error', None)
+        if sid:
+            schedule_store.set_callback_target(event['event_id'], sid)
+            schedule_store.ack_watch_callback(event['event_id'], target_session_id=sid,
+                                              request_id='launch_' + launch_id, now=self.clock())
+        elif state and not error and self.clock() - body.get('new_session_launch_started_at', 0) < 300:
+            schedule_store.defer_watch_callback(event['event_id'], wait_reason='new_session_starting',
+                next_attempt_at=self.clock() + 15, increment_attempt=False, now=self.clock())
+        else:
+            job = schedule_store.get_job(event['job_id'])
+            if job:
+                self._dead_letter_callback(job, event, 'delivery_unknown',
+                    str(error or '新会话启动结果未明，请核验后转交'))
+
+    def _callback_resource_guards(self, entry, event, sid, task):
+        body = event['payload']
+        with self.board.lock:
+            archived = sid in (getattr(self.board, 'archived_sessions', {}) or {})
+        if (task.get('provider') or 'codex') == 'codex' and not body.get('allow_unarchive'):
+            from tatai.hosts.codex.app import _is_archived_rollout, _ARCHIVED_CODEX_THREADS
+            import cli_continuations
+            native = (cli_continuations.get(sid) or {}).get('active_cli_id') or task.get('native_session_id') or sid
+            archived = archived or native in _ARCHIVED_CODEX_THREADS or _is_archived_rollout(native)
+        record = bound_worktree(self.board, sid, native_id=task.get('native_session_id'), include_inactive=True)
+        cleaned = bool(record and record.get('managed_by_tower') and record.get('status') == 'cleaned'
+                       and not Path(record['worktree_path']).exists())
+        flags = dict(needs_confirm_unarchive=bool(archived and not body.get('allow_unarchive')),
+                     needs_confirm_restore_worktree=bool(cleaned and not body.get('allow_restore_worktree')))
+        if any(flags.values()):
+            schedule_store.update_callback_payload(event['event_id'], flags)
+            reason = 'archived_needs_confirm' if flags['needs_confirm_unarchive'] else 'worktree_cleaned_needs_confirm'
+            errors = []
+            if flags['needs_confirm_unarchive']:
+                errors.append('目标会话或宿主线程已归档，需要确认后恢复')
+            if flags['needs_confirm_restore_worktree']:
+                errors.append('托管工作区已回收，需要确认后恢复')
+            self._dead_letter_callback(entry.job, event, reason, '；'.join(errors))
+            return False, archived, record
+        return True, archived, record
+
+    def _resolve_callback_target(self, sid):
+        team = teams.is_team_session(sid)
+        if not team:
+            owner = teams.root_for_worker_session(sid)
+            if owner and teams.is_team_session(owner):
+                sid, team = owner, True
+        if not team:
+            sid = teams.resolve_single_model_target(sid) or sid
+        if team and sid not in self.board.sessions:
+            record = teams.get_team_session(sid, data_dir=getattr(self.board, 'data_dir', None), allow_migration=False)
+            if record:
+                state, cfg = record.get('state') or {}, record.get('config') or {}
+                with self.board.lock:
+                    self.board.sessions.setdefault(sid, {
+                        'session_id': sid, 'is_team_root': True, 'provider': 'team',
+                        'status': 'running' if state.get('status') == 'running' else 'completed',
+                        'cwd': state.get('cwd') or state.get('project_dir') or cfg.get('cwd') or '',
+                        'title': cfg.get('name') or '协同会话', 'updated_at': record.get('updated_at') or self.clock(),
+                    })
+        return sid, team
+
+    def _mark_callback_unread(self, job, event):
+        with self.board.lock:
+            # Running sessions must also show pending callbacks; do not suppress the fallback.
+            for sid in {event['target_session_id'], job.get('created_by_session_id')}:
+                if not sid:
+                    continue
+                task = self.board.sessions.get(sid)
+                if task is None:
+                    task = self.board.sessions.setdefault(sid, {
+                        'session_id': sid, 'provider': 'unknown', 'status': 'completed', 'title': '回调待处理',
+                    })
+                task.update(app_unread=True, updated_at=max(task.get('updated_at') or 0, self.clock()),
+                            last_activity_at=max(task.get('last_activity_at') or 0, self.clock()))
+        persist_observed(self.board)
+        self._bump()
+
+    def _dead_letter_callback(self, job, event, reason, error):
+        result = schedule_store.dead_letter_watch_callback(event['event_id'], wait_reason=reason,
+                                                           error=error, now=self.clock())
+        if not result:
+            return
+        self._mark_callback_unread(job, result)
+        status = 'disabled'
+        if result['payload'].get('feishu_notify_status') is None:
+            try:
+                factory = getattr(self.board, 'feishu_service', None)
+                service = factory() if callable(factory) else None
+                send = getattr(service, 'send_schedule_notice', None)
+                if callable(send):
+                    run = schedule_store.get_run(event['run_id']) or {}
+                    run = dict(run, status='callback_dead_letter', notify_status=None,
+                               error=error, summary=result['payload'].get('excerpt') or '',
+                               target_session_id=result['target_session_id'], callback_event_id=result['event_id'])
+                    quiet = job.get('quiet_hours')
+                    silent = bool(quiet and quiet['action'] == 'silent' and schedule_cron.is_in_quiet_hours(
+                        self.clock(), quiet, job.get('timezone')))
+                    status = send(job, run, auto_paused=True, quiet_silent=silent)
+            except Exception:
+                status = 'failed'
+            schedule_store.update_callback_payload(event['event_id'], {'feishu_notify_status': status})
+        self._bump()
+
+    def _retry_callback(self, entry, event, error, *, reason='channel_unavailable'):
+        attempts = event['attempt_count'] + 1
+        if attempts >= event['max_attempts']:
+            schedule_store.defer_watch_callback(event['event_id'], wait_reason=reason, next_attempt_at=None,
+                                                error=error, now=self.clock())
+            self._dead_letter_callback(entry.job, event, 'retry_exhausted', error)
+        else:
+            delay = (10, 30, 120, 300)[min(attempts - 1, 3)]
+            schedule_store.defer_watch_callback(event['event_id'], wait_reason=reason,
+                next_attempt_at=self.clock() + delay, error=error, now=self.clock())
+            self._bump()
+
+    def _deliver_callback_event(self, entry, event):
+        self._check(entry)
+        current = schedule_store.get_callback_event(event['event_id'])
+        if not current or current['status'] != 'delivering':
+            return
+        event = current
+        body = event['payload']
+        entry.callback_event_id = event['event_id']
+        rid = 'watch_' + event['event_id']
+        sid, team = self._resolve_callback_target(event['target_session_id'])
+        schedule_store.set_callback_target(event['event_id'], sid)
+        event['target_session_id'] = sid
+        entry.run.update(watch_trigger=event['trigger'], error=body.get('final_error'))
+        self._metadata(entry, target_session_id=sid)
+        try:
+            if body.get('new_session_config'):
+                # Explicit new-session transfer uses the normal validated launcher, but not _await_turn.
+                config = dict(body['new_session_config'], prompt=body['prompt'])
+                launch_id = body.get('new_session_launch_id')
+                if launch_id:
+                    sid, state = self._find_launch(launch_id)
+                    if not sid:
+                        self._recover_callback_launch(event)
+                        return
+                    self._metadata(entry, request_id='launch_' + launch_id)
+                    self._attach_new_turn(entry, sid)
+                else:
+                    launched = self._launch_session(entry, config, body['prompt'], self.monotonic() + 30,
+                                                    body['system_trigger'], body['display_prompt'])
+                    if launched is False:
+                        schedule_store.defer_watch_callback(event['event_id'], wait_reason='new_session_starting',
+                            next_attempt_at=self.clock() + 15, increment_attempt=False, now=self.clock())
+                        self._bump()
+                        return
+                sid, rid = entry.run['target_session_id'], entry.run['request_id']
+                schedule_store.set_callback_target(event['event_id'], sid)
+            else:
+                with self.board.lock:
+                    task = dict(self.board.sessions.get(sid) or {})
+                    archived = sid in (getattr(self.board, 'archived_sessions', {}) or {})
+                allowed, archived, record = self._callback_resource_guards(entry, event, sid, task)
+                if not allowed:
+                    return
+                if not task or task.get('provider') in ('trae', 'unknown'):
+                    self._dead_letter_callback(entry.job, event, 'permanent_unreachable', '目标会话不存在或不支持主动追问')
+                    return
+                provider = task.get('provider') or 'codex'
+                admission = team_orchestrator.team_admission_state(sid) if team else 'not_team'
+                with self.board.lock:
+                    pending_turn = dict(self.board.followups.get(sid) or {})
+                human_input = (any(task.get(key) for key in ('needs_input', 'desktop_awaiting_question', 'confirmation_pending'))
+                               or pending_turn.get('confirmation_pending') or pending_turn.get('status') == 'needs_approval')
+                if admission == 'paused_checkpoint' or human_input:
+                    self._dead_letter_callback(entry.job, event, 'checkpoint_blocked', '目标会话停在人工检查点或等待确认')
+                    return
+                if admission == 'disabled':
+                    self._dead_letter_callback(entry.job, event, 'permanent_unreachable', '目标编队已停用')
+                    return
+                if admission == 'stale_running':
+                    self._retry_callback(entry, event, '编队运行记录过期，未发现活跃执行器')
+                    return
+                with self.board.lock:
+                    busy = session_busy(self.board, sid)
+                if busy or admission == 'running' or (team and team_orchestrator.is_team_run_active(sid)):
+                    schedule_store.defer_watch_callback(event['event_id'], wait_reason='session_busy',
+                        next_attempt_at=self.clock() + 15, increment_attempt=False, now=self.clock())
+                    self._bump()
+                    return
+                with worktree_gc_admission(self.board, sid):
+                    latest = schedule_store.get_callback_event(event['event_id'])
+                    if not latest or latest['status'] != 'delivering':
+                        return
+                    # Recheck BOTH resource guards under GC admission, including the native Codex thread.
+                    allowed, archived, record = self._callback_resource_guards(entry, event, sid, task)
+                    if not allowed:
+                        return
+                    if (record and record.get('managed_by_tower') and record.get('status') == 'cleaned'
+                            and not Path(record['worktree_path']).exists()):
+                        if not restore_cleaned_worktree_cwd(self.board, sid, record=record):
+                            raise _TurnFailed('恢复工作目录失败')
+                    if archived and body.get('allow_unarchive'):
+                        unarchive = getattr(self.board, 'set_archived', None)
+                        if callable(unarchive):
+                            unarchive(sid, False)
+                        else:
+                            with self.board.lock:
+                                self.board.archived_sessions.pop(sid, None)
+                            persist_observed(self.board)
+                    cfg = dict(body['target_config'], session_id=sid)
+                    accepted = (self._start_team(entry, sid, body['prompt'], rid, body['system_trigger'], body['display_prompt'])
+                                if team else self._start_host(entry, sid, provider, cfg, body['prompt'], rid,
+                                                            body['system_trigger'], body['display_prompt']))
+                    if not accepted:
+                        state = team_orchestrator.team_admission_state(sid) if team else 'not_team'
+                        if state == 'paused_checkpoint':
+                            self._dead_letter_callback(entry.job, event, 'checkpoint_blocked', '目标编队进入人工检查点')
+                            return
+                        if state == 'stale_running' or (team and state == 'idle'):
+                            self._retry_callback(entry, event, '编队暂未接受回调')
+                            return
+                        schedule_store.defer_watch_callback(event['event_id'], wait_reason='session_busy',
+                            next_attempt_at=self.clock() + 15, increment_attempt=False, now=self.clock())
+                        self._bump()
+                        return
+                    rid = entry.run.get('request_id') or rid
+            # This ack ends scheduler ownership. The business turn can run for hours without being killed.
+            schedule_store.ack_watch_callback(event['event_id'], target_session_id=sid, request_id=rid, now=self.clock())
+            entry.run.update(schedule_store.get_run(event['run_id']) or {})
+            self._bump()
+        except _Canceled:
+            if not entry.active_sid:
+                schedule_store.cancel_job_callbacks(entry.job['job_id'], reason='canceled', now=self.clock())
+            raise
+        except _Stopped:
+            # Never interrupt an already admitted watch business turn.
+            latest = schedule_store.get_callback_event(event['event_id']) or event
+            if latest['payload'].get('new_session_launch_id'):
+                self._recover_callback_launch(latest)
+            elif entry.run.get('request_id'):
+                self._dead_letter_callback(entry.job, event, 'delivery_unknown', '调度中断，接单结果需要核验')
+            else:
+                schedule_store.defer_watch_callback(event['event_id'], wait_reason='service_restart',
+                    next_attempt_at=self.clock(), increment_attempt=False, now=self.clock())
+            raise
+        except Exception as exc:
+            error = str(exc)[:_SUMMARY_CHARS] or '回调通道不可用'
+            # Synchronous dispatch failures did not ack; clear the reservation for a safe retry of this same event.
+            entry.active_sid = ''
+            if entry.run.get('request_id'):
+                self._metadata(entry, request_id=None)
+            if 'archived' in error.lower() and not body.get('allow_unarchive'):
+                self._dead_letter_callback(entry.job, event, 'archived_needs_confirm', error)
+            elif body.get('new_session_config') and (schedule_store.get_callback_event(event['event_id']) or {}).get('payload', {}).get('new_session_launch_id'):
+                self._dead_letter_callback(entry.job, event, 'delivery_unknown', error)
+            else:
+                self.verify_alternate_channel_ready(sid)
+                self._retry_callback(entry, event, error)
 
     def _run_script(self, entry, config):
         job_id = entry.job['job_id']

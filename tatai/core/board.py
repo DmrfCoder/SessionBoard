@@ -1918,6 +1918,7 @@ class Board(ThreadingHTTPServer):
         if ignored_removed:
             return
         if event in {'task_complete', 'turn_aborted'}:
+            self.notify_scheduler_session_idle(session_id)
             if not is_deploy_report:
                 wake_worktree_waiters(self)
             if not (waiting_for_deploy or waiting_for_watch or repeated_completion) and not team_orchestrator.is_team_run_active(session_id):
@@ -2107,6 +2108,8 @@ class Board(ThreadingHTTPServer):
                 )
             except (sqlite3.Error, OSError):
                 pass
+        if status in {'completed', 'failed', 'canceled'}:
+            self.notify_scheduler_session_idle(session_id)
         if dispatch_queued_next:
             threading.Thread(target=dispatch_ready_cli_followups, args=(self,), daemon=True).start()
         if stats_path:
@@ -2646,6 +2649,16 @@ class Board(ThreadingHTTPServer):
 
     # The permission hook uses this view without starting or creating a scheduler.
     schedule_engine = scheduler
+
+    def notify_scheduler_session_idle(self, sid):
+        """Signal a started scheduler only; a host hook must never create the scheduler."""
+        engine = getattr(self, '_scheduler', None)
+        notify = getattr(engine, 'notify_session_idle', None)
+        if callable(notify):
+            try:
+                notify(sid)
+            except Exception:
+                pass
 
     def scheduler_engine(self):
         with self._scheduler_lock:
