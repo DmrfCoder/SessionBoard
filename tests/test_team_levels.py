@@ -59,7 +59,7 @@ class FrontlineEscalationPolicyTests(unittest.TestCase):
             ('2-1#batch:1', '', ['tatai/core/team_orchestrator.py'], [], expected),
             ('coder', '', [], ['src/authn.py'], expected),
             ('custom', '2-1', ['src/main.py'], ['src/StateMachine.kt'], expected),
-            ('1-2', '1-2', ['tatai/core/team_orchestrator.py'], [], ''),
+            ('1-2', '1-2', ['tatai/core/team_orchestrator.py'], [], 'frontline_high_risk_code'),
             ('2-1', '2-1', ['src/author.py'], [], ''),
         ):
             with self.subTest(role_id=role_id, scope=scope, prior=prior):
@@ -70,6 +70,38 @@ class FrontlineEscalationPolicyTests(unittest.TestCase):
                     prior_written_files=prior,
                 )
                 self.assertEqual((escalate, code, bool(detail)), (bool(reason), reason, bool(reason)))
+
+    def test_production_subsystems_ignore_assets_and_root_files(self):
+        self.assertEqual(team_policy.extract_code_subsystems([
+            './frontend/view.ts', 'internal/handler.py', 'packages/client/src/main.ts',
+            'packages/server/src/main.ts', 'apps/mobile/main.kt', 'services/api/main.go',
+            'modules/core/main.rs', 'crates/tool/main.rs', 'root.py', 'README.md',
+            'tests/test_auth.py', 'frontend/style.css', 'frontend/view.test.ts',
+        ]), {'frontend', 'internal', 'packages/client', 'packages/server', 'apps/mobile',
+             'services/api', 'modules/core', 'crates/tool'})
+        self.assertEqual(team_policy.extract_code_subsystems(['a.py', 'b.py', 'docs/a.md']), set())
+        self.assertEqual(team_policy.extract_code_subsystems(['SRC/a.py', 'src/deep/b.py']), {'src'})
+
+    def test_direct_write_objective_guard_and_precedence(self):
+        cases = (
+            (dict(direct_written_files=['src/a.py', 'src/b.py', 'src/c.py']), ''),
+            (dict(direct_written_files=['a.py', 'b.py', 'c.py', 'd.py']), 'frontline_scope_exceeds_small_fix'),
+            (dict(direct_written_files=['frontend/view.ts', 'internal/handler.py']), 'frontline_cross_subsystem_code'),
+            (dict(direct_written_files=['packages/a/main.ts', 'packages/b/main.ts']), 'frontline_cross_subsystem_code'),
+            (dict(prior_written_files=['frontend/view.ts'], direct_written_files=['internal/handler.py']),
+             'frontline_cross_subsystem_code'),
+            (dict(direct_written_files=['src/auth.py']), 'frontline_high_risk_code'),
+            (dict(direct_written_files=['tatai/core/team_orchestrator.py']), 'frontline_high_risk_code'),
+            (dict(direct_written_files=['docs/a.md', 'tests/test_auth.py'], gate_rejects=1), ''),
+            (dict(prior_written_files=['src/auth.py'], direct_written_files=['docs/a.md'], gate_rejects=1), ''),
+            (dict(direct_written_files=['src/a.py'], gate_rejects=1), 'frontline_post_gate_reject_rework'),
+            (dict(direct_written_files=['src/auth.py'], mutating_delegations=[dict(
+                role_id='2-1', action_mode='code', scope_paths=['src/a.py'])]), 'frontline_high_risk_code'),
+        )
+        for signals, reason in cases:
+            with self.subTest(signals=signals):
+                result = team_policy.should_auto_escalate_frontline_step(**signals)
+                self.assertEqual(result[:2], (bool(reason), reason))
 
 
 class TeamLevelTests(unittest.TestCase):
@@ -997,7 +1029,9 @@ class TeamLevelTests(unittest.TestCase):
                 orchestrator._execute_role_step(board, self.sid, self.cfg, step_role, '核验')
                 self.assertEqual(launch.call_args.args[7]['worker_session_id'], worker_sid)
                 self.assertTrue(launch.call_args.kwargs['override_app_model'])
-                self.assertEqual(launch.call_args.args[2]['model'], f'gemini-4-neon-{effort}')
+                # Routing still requests the level's effort; a hot App session must not
+                # discard its prefix by downgrading after the preceding xhigh step.
+                self.assertEqual(launch.call_args.args[2]['model'], 'gemini-4-neon-xhigh')
 
     def test_prompt_injects_discipline_and_coordinator_protocol(self):
         for level, role_id in (('1-2', 'qa'), ('2-1', '2-1'), ('2-2', '2-2'), ('3-1', '3-1')):

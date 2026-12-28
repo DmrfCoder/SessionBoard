@@ -65,39 +65,6 @@ _NON_CODE_ACTION_MODES = frozenset({'review', 'research', 'ops', 'plan'})
 _DEFAULT_REVIEWER_IDS = ('2-2', 'code-reviewer', 'reviewer', '3-1')
 
 
-def should_direct_route_to_architect(prompt: Any) -> bool:
-    """Conservatively route explicit design actions, never infer plans from replies."""
-    text = re.sub(r'```[^\n]*\n.*?```|~~~[^\n]*\n.*?~~~', '', str(prompt or ''), flags=re.S)
-    text = re.sub(r'(?m)^\s*(?:```|~~~)[^\n]*$', '', text)
-    text = re.sub(r'\s+', ' ', text).strip().lower()
-    if not text:
-        return False
-    # Fact-finding, retrospection and evaluation are not authorization to design.
-    if re.search(r'复盘|解释|哪些|为什么|怎么流转|是什么|是否|会不会|评估|能否|有没有|是不是|[吗么][？?]?$', text):
-        return False
-    if re.search(r'\b(?:why|how|what)\b.*[?？]|^\s*(?:why|how|what)\b', text):
-        return False
-    systemic = re.search(
-        r'(?:彻底|整体|全面|系统性?|跨模块|多模块|重新|底层|机制|架构)(?:地|的)?'
-        r'(?:重构|改造|重写|重新设计|治理)|并行开发', text)
-    if not systemic and re.search(r'单点小修|修复一行|文案|样式|单测', text):
-        return False
-    if re.search(r'(?:当前|现有|现在|昨晚|昨天).*?(?:怎样|如何|哪些|什么|有没有|是否|怎么样)|'
-                 r'(?:方案|架构|重构|机制).*(?:如何运作|怎么工作|如何流转)', text):
-        return False
-    return bool(systemic or re.search(
-        r'(?:制定|设计|拟定|起草|定一下|定个|出|给我|给个|写|梳理|规划|做)'
-        r'[^。！？]{0,14}(?:方案|架构设计|蓝图|改造计划|技术规划)|'
-        r'(?:优化|改造|治理|实施|技术|闭环|架构|重构|整体|系统|接入)方案|'
-        r'方案[^。！？]{0,8}(?:review|评审|给我看|确认)|'
-        r'(?:重构|重新设计)(?:一下|下|这个|当前|这套|整个|现有)|'
-        r'(?:制定|设计|实施|执行|落地|治本|改造|重构).*第一性原理|'
-        r'第一性原理.*(?:制定|设计|实施|执行|落地|治本|改造|重构)|'
-        r'\b(?:design|propose|draft|write|create)\b[^.!?]{0,60}'
-        r'\b(?:proposal|architecture|redesign|plan)\b|'
-        r'^(?:please\s+)?(?:refactor|redesign)\b', text))
-
-
 def model_family(model: Any, host: Any = '', *, codex_profile: str = '', model_provider: str = '') -> str:
     """Classify known models and keep virtual routes or custom defaults unknown."""
     m = str(model or '').strip().lower()
@@ -337,47 +304,66 @@ def real_code_files_for_async_review(changed_files: Any) -> list[str]:
     return out
 
 
+def extract_code_subsystems(paths) -> set[str]:
+    """Count independent production-code roots, not root files or low-risk assets."""
+    containers = {'packages', 'apps', 'services', 'modules', 'crates'}
+    subsystems = set()
+    for path in real_code_files_for_async_review(paths):
+        parts = path.lower().split('/')
+        if len(parts) >= 2:
+            subsystems.add('/'.join(parts[:2]) if parts[0] in containers and len(parts) >= 3 else parts[0])
+    return subsystems
+
+
 def should_auto_escalate_frontline_step(
     *,
     has_spec=False,
     design_confirm_requested=False,
     mutating_delegations=(),
     prior_written_files=(),
+    direct_written_files=(),
     gate_rejects=0,
 ) -> tuple[bool, str, str]:
-    """Decide from structured step signals and already-filtered mutating delegations."""
+    """Decide from structured signals and objective planned/actual repository changes."""
     if has_spec:
         return (True, 'frontline_spec_authored', '一线已提交施工蓝图，由架构总控重新定方案。')
     if design_confirm_requested:
         return (True, 'frontline_design_confirm', '一线发起方案确认，由架构总控接手。')
 
     code_delegations = [d for d in mutating_delegations if d.get('action_mode') != 'ops']
-    if not code_delegations:
+    direct_paths = tuple(direct_written_files or ())
+    direct_real = real_code_files_for_async_review(direct_paths)
+    if not code_delegations and not direct_real:
         return (False, '', '')
     scopes = [d.get('scope_paths') or () for d in code_delegations]
     prior_paths = tuple(prior_written_files or ())
     prior_real = real_code_files_for_async_review(prior_paths)
-    if not prior_real and all(
+    if code_delegations and not direct_real and not prior_real and all(
         is_pure_low_risk_asset_changes(scope, allow_svg_and_readme=True) for scope in scopes
     ):
         return (False, '', '')
 
     if gate_rejects >= 1:
-        return (True, 'frontline_post_gate_reject_rework', '验收门禁打回后再次发起编码，由架构总控负责返修。')
+        return (True, 'frontline_post_gate_reject_rework', '验收门禁打回后再次编码，由架构总控负责返修。')
     if len(code_delegations) >= 2:
         return (True, 'frontline_multi_slice_code', '本波有多路编码委派，超出一线局部小修边界。')
 
-    scope = scopes[0]
-    real_files = set(prior_real).union(real_code_files_for_async_review(scope))
+    scope = scopes[0] if scopes else ()
+    real_files = set(prior_real).union(direct_real, real_code_files_for_async_review(scope))
     if len(real_files) > FRONTLINE_SMALL_FIX_MAX_FILES:
         return (True, 'frontline_scope_exceeds_small_fix',
                 f'本轮累计与拟改源码共 {len(real_files)} 个文件，超出一线小修上限 {FRONTLINE_SMALL_FIX_MAX_FILES}。')
+    if len(extract_code_subsystems(real_files)) >= 2:
+        return (True, 'frontline_cross_subsystem_code', '源码改动跨多个独立子系统，由架构总控统筹。')
 
-    delegation = code_delegations[0]
-    if teams.base_role_id(delegation.get('role_id')) in {'2-1', 'coder'} or delegation.get('role_level') == '2-1':
-        paths = (*prior_paths, *scope)
-        if has_high_risk_changed_files(paths) or has_sensitive_changes(paths):
+    all_paths = (*prior_paths, *direct_paths, *scope)
+    if has_high_risk_changed_files(all_paths) or has_sensitive_changes(all_paths):
+        delegation = code_delegations[0] if code_delegations else {}
+        direct_high_risk = has_high_risk_changed_files(direct_paths) or has_sensitive_changes(direct_paths)
+        if not direct_high_risk and (teams.base_role_id(delegation.get('role_id')) in {'2-1', 'coder'}
+                                    or delegation.get('role_level') == '2-1'):
             return (True, 'frontline_senior_high_risk_code', '主力研发编码涉及高敏路径，由架构总控定方案。')
+        return (True, 'frontline_high_risk_code', '一线直接写入或拟派编码涉及高敏路径，由架构总控定方案。')
     return (False, '', '')
 
 

@@ -251,7 +251,7 @@ class OrchestrationMCPServer:
             except Exception:
                 # Never expose credentials or backend exception strings on the model channel.
                 if method == 'tools/list':
-                    result = {'tools': []}
+                    return self._error(request_id, -32001, 'transport_unavailable')
                 else:
                     result = {'content': [{'type': 'text', 'text': '{"ok":false,"error":"transport_unavailable"}'}],
                               'isError': True}

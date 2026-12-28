@@ -4,7 +4,8 @@ import json
 import os
 from pathlib import Path
 import sys
-from urllib.error import HTTPError
+import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler
 
@@ -53,7 +54,9 @@ def _validate_local_origin(raw_url):
 
 
 class BoardTransport:
-    def __init__(self, environ=None):
+    def __init__(self, environ=None, *, tools_max_attempts=4,
+                 tools_retry_delays=(0.25, 0.5, 1.0), tools_timeout=2.5,
+                 sleep_fn=time.sleep):
         env = os.environ if environ is None else environ
         self.url = _validate_local_origin(env.get('TOWER_BOARD_URL', 'http://127.0.0.1:8765'))
         self.board_token = env.get('TOWER_BOARD_TOKEN', '').strip()
@@ -64,8 +67,12 @@ class BoardTransport:
                 self.board_token = ''
         self.step_token = env.get('TOWER_TEAM_STEP_TOKEN', '').strip()
         self.opener = build_opener(ProxyHandler({}), _NoRedirect())
+        self.tools_max_attempts = max(1, min(4, int(tools_max_attempts)))
+        self.tools_retry_delays = tuple(tools_retry_delays)
+        self.tools_timeout = tools_timeout
+        self.sleep_fn = sleep_fn
 
-    def request(self, path, payload=None):
+    def request(self, path, payload=None, timeout=10):
         if not self.board_token or not self.step_token:
             raise PermissionError('Missing board or step credentials')
         data = None if payload is None else json.dumps(payload).encode('utf-8')
@@ -73,11 +80,23 @@ class BoardTransport:
                           headers={'X-Board-Token': self.board_token,
                                    'X-Tower-Step-Token': self.step_token,
                                    'Content-Type': 'application/json'})
-        with self.opener.open(request, timeout=10) as response:
+        with self.opener.open(request, timeout=timeout) as response:
             return json.loads(response.read(4 * 1024 * 1024))
 
     def tools(self):
-        return self.request('tools')
+        for attempt in range(self.tools_max_attempts):
+            try:
+                return self.request('tools', timeout=self.tools_timeout)
+            except PermissionError:
+                raise
+            except HTTPError as exc:
+                if exc.code not in (502, 503, 504) or attempt + 1 == self.tools_max_attempts:
+                    raise
+            except (URLError, OSError):
+                if attempt + 1 == self.tools_max_attempts:
+                    raise
+            delays = self.tools_retry_delays
+            self.sleep_fn(delays[min(attempt, len(delays) - 1)] if delays else 0)
 
     def invoke(self, name, arguments):
         return self.request('invoke', {'name': name, 'arguments': arguments})
