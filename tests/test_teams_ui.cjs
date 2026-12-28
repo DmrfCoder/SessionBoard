@@ -3907,6 +3907,56 @@ test('service restart recovery appears only for the current paused checkpoint', 
     assert.equal(collectByClass(card, 'team-checkpoint-trace').length, 0);
   }
 
+  const contextFields = {
+    coordinator_summary: '两边数据尚未核齐 <img src=x onerror=alert(1)> & "说明"\n先保持现状',
+    pending_action_summary: '只读核对 <script>alert(1)</script> & 记录差异',
+  };
+  const contextCheckpoint = {...traceCheckpoint, ...contextFields};
+  sandbox.tasks = [{...convergenceTask, team: {...convergenceTask.team, checkpoint: contextCheckpoint}}];
+  const assertContext = (card, expected = contextFields) => {
+    assert.equal(collectByClass(card, 'team-checkpoint-context-title')[0].textContent, '主控当前说明');
+    const body = collectByClass(card, 'team-checkpoint-context-body')[0];
+    const nextAction = collectByClass(card, 'team-checkpoint-next-action')[0];
+    assert.equal(body.textContent, expected.coordinator_summary);
+    assert.equal(nextAction.textContent, `点击下方按钮将继续执行：${expected.pending_action_summary}`);
+    assert.equal(body.children.length, 0);
+    assert.equal(nextAction.children.length, 0);
+    assert.equal(body.innerHTML, undefined);
+    assert.equal(nextAction.innerHTML, undefined);
+    assert.equal(findElement(card, (node) => ['IMG', 'SCRIPT'].includes(node.tagName)), undefined);
+    const context = collectByClass(card, 'team-checkpoint-context')[0];
+    const textWrap = collectByClass(card, 'team-checkpoint-body')[0];
+    assert.equal(textWrap.children[2], context); // Immediately after title and detail
+    assert.ok(textWrap.children.indexOf(collectByClass(card, 'team-checkpoint-trace')[0])
+      < textWrap.children.indexOf(nextAction));
+  };
+  // Event-owned fields and matching active checkpoint fallback render identically.
+  assertContext(renderTraceCard({...traceMeta, ...contextFields, stall_trace: stallTrace}));
+  assertContext(renderTraceCard(traceMeta));
+  const ownFields = {coordinator_summary: '当前卡片说明', pending_action_summary: '当前卡片动作'};
+  assertContext(renderTraceCard({...traceMeta, ...ownFields}), ownFields);
+  const assertNoContext = (card) => {
+    assert.equal(collectByClass(card, 'team-checkpoint-context').length, 0);
+    assert.equal(collectByClass(card, 'team-checkpoint-next-action').length, 0);
+  };
+  for (const checkpointId of ['prior', undefined, '']) {
+    assertNoContext(renderTraceCard({...traceMeta, checkpoint_id: checkpointId}));
+  }
+  for (const value of ['', '   ']) {
+    // Explicit empty event text must not be replaced with active checkpoint text.
+    assertNoContext(renderTraceCard({...traceMeta, coordinator_summary: value, pending_action_summary: value}));
+  }
+  for (const checkpoint of [
+    {...contextCheckpoint, checkpoint_id: undefined},
+    {...contextCheckpoint, kind: 'hop_limit_guard'},
+  ]) {
+    sandbox.tasks = [{...convergenceTask, team: {...convergenceTask.team, checkpoint}}];
+    assertNoContext(renderTraceCard({...traceMeta, checkpoint_id: checkpoint.checkpoint_id}));
+  }
+  // A past/non-current pause must not inherit otherwise matching active context.
+  sandbox.tasks = [{...convergenceTask, team: {...convergenceTask.team, status: 'running', checkpoint: contextCheckpoint}}];
+  assertNoContext(renderTraceCard(traceMeta));
+
   const legacyConvergenceTask = {
     ...convergenceTask,
     team: {...convergenceTask.team, checkpoint: {kind: 'convergence_guard'}},

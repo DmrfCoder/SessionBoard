@@ -395,3 +395,133 @@ class ConvergenceTrackerTests(unittest.TestCase):
         self.assertIsNone(self.tracker.should_soft_nudge(CODER, slice_label='core'))
         self.assertFalse(self.observe(step(CODER, '已处理', slice_label='core')))
         self.assertEqual(self.tracker.should_pause(CODER, slice_label='core')[:2], ('role_stall', 3))
+
+
+class WorkspaceOpsEpisodeTests(unittest.TestCase):
+    def test_progressive_external_exempts_only_generic_unit_stalls_and_keeps_sparse_state(self):
+        tracker = guard.ConvergenceTracker(3)
+        for reason in ('新机缺少增量包', '老机连接超时'):
+            tracker.observe_wave([step(OPS, reason, meta={'step_status': 'blocked'})], 0)
+        unit = tracker.unit_states[OPS['id']]['default']
+        unit['stall_count'] = 3
+        self.assertIsNone(tracker.should_soft_nudge(OPS, action_mode='ops'))
+        self.assertIsNone(tracker.should_pause(OPS, action_mode='ops'))
+        for kind in ('environment', 'wait', 'rework'):
+            with self.subTest(kind=kind):
+                current = round_trip(tracker)
+                if kind == 'environment':
+                    current.env_blocker_states[OPS['id']] = {
+                        'streak': 2, 'signature': {'label': '同一远端权限不足'}, 'trace': []}
+                    expected = 'role_stall'
+                elif kind == 'wait':
+                    current.unit_states[OPS['id']]['default']['wait_stall_count'] = 2
+                    expected = 'external_wait_stall'
+                else:
+                    current.rework_buckets['default'] = {
+                        'key': 'default', 'slice': None, 'files': [], 'streak': 2,
+                        'last_revise_mention': REVIEW['mention'], 'trace': []}
+                    expected = 'rework_loop'
+                role = dict(OPS, permission_mode='write')
+                nudge = current.should_soft_nudge(role, action_mode='ops')
+                self.assertEqual(nudge['stall_kind'], expected)
+                current.mark_soft_nudged(role['id'], nudge=nudge)
+                self.assertEqual(current.should_pause(role, action_mode='ops', after_soft_nudge=True)[0], expected)
+                if kind == 'environment':
+                    current.env_blocker_states[OPS['id']]['streak'] = 3
+                elif kind == 'wait':
+                    current.unit_states[OPS['id']]['default']['wait_stall_count'] = 3
+                else:
+                    current.rework_buckets['default']['streak'] = 3
+                self.assertIsNone(current.should_soft_nudge(role, action_mode='ops'))
+                self.assertEqual(current.should_pause(role, action_mode='ops')[0], expected)
+        tracker.probe_states[OPS['id']] = {'stall_count': 3, 'trace': []}
+        self.assertEqual(tracker.should_pause(OPS, action_mode='ops')[0], 'external_wait_stall')
+        self.assertEqual(tracker.stall_trace_for(QA, 'external_wait_stall'), [])
+        self.assertEqual(tracker.stall_trace_for(OPS, 'external_wait_stall'), [])
+        self.assertEqual(tracker.stall_trace_for(OPS, 'rework_loop'), [])
+        self.assertTrue(tracker.stall_trace_for(QA, 'role_stall'))
+        clean = round_trip(guard.ConvergenceTracker(3)).checkpoint_state()
+        for key in ('workspace_ops_trace', 'workspace_ops_last_signature',
+                    'workspace_ops_external_only', 'external_ops_blocker_streak'):
+            self.assertNotIn(key, clean)
+        tracker.reset_workspace_ops()
+        restored = round_trip(tracker)
+        self.assertEqual(restored.workspace_unchanged_ops_failures, 0)
+        self.assertEqual(restored.workspace_ops_trace, [])
+
+    def test_parallel_failures_count_once_and_repeated_failures_stop(self):
+        tracker = guard.ConvergenceTracker(3)
+        wave = [step(OPS, '1 failed'), step(QA, '2 failed')]
+        tracker.observe_wave(wave, 0)
+        self.assertEqual(tracker.workspace_unchanged_ops_failures, 1)
+        self.assertFalse(tracker.should_block_redundant_ops_retry(QA, action_mode='ops'))
+        tracker.observe_wave(wave, 0)
+        self.assertEqual(tracker.workspace_unchanged_ops_failures, 2)
+        tracker = round_trip(tracker)
+        self.assertTrue(tracker.should_block_redundant_ops_retry(QA, action_mode='ops'))
+        self.assertIn('验证均未通过', tracker.should_soft_nudge(QA, action_mode='ops')['reason'])
+        self.assertEqual(len(tracker.stall_trace_for(dict(QA, id='another'), 'role_stall')), 4)
+
+    def test_distinct_external_blockers_progress_until_safety_limit(self):
+        tracker = guard.ConvergenceTracker(2)
+        for index, reason in enumerate(('新机缺少增量包', '老机连接超时', 'DNS记录尚未同步', '存储桶权限未开通'), 1):
+            tracker.observe_wave([step(OPS, reason, meta={'step_status': 'blocked'})], 0)
+            tracker = round_trip(tracker)
+            self.assertEqual(tracker.workspace_unchanged_ops_failures, 1)
+            self.assertEqual(tracker.external_ops_blocker_streak, index)
+            if index < 4:
+                self.assertFalse(tracker.should_block_redundant_ops_retry(OPS, action_mode='ops'))
+                self.assertIsNone(tracker.should_soft_nudge(OPS, action_mode='ops'))
+                self.assertIsNone(tracker.should_pause(OPS, action_mode='ops'))
+        nudge = tracker.should_soft_nudge(QA, action_mode='ops')
+        self.assertTrue(nudge['external_ops_blocker'])
+        self.assertIn('连续 4 轮', nudge['reason'])
+        self.assertNotIn('ops', nudge['reason'])
+        self.assertNotIn('先改码再测', nudge['reason'])
+        self.assertIn('存储桶', nudge['reason'])
+        self.assertEqual(len(tracker.stall_trace_for(QA, 'role_stall')), 4)
+        unlimited = guard.ConvergenceTracker(0, resume_state=tracker.checkpoint_state())
+        self.assertFalse(unlimited.should_block_redundant_ops_retry(QA, action_mode='ops'))
+
+    def test_same_external_blocker_or_local_failure_still_stops_in_two_waves(self):
+        for reason in ('环境故障', '环境阻塞', '新机缺少增量包', '1 failed', '编译失败', 'build failed', 'compilation error'):
+            with self.subTest(reason=reason):
+                tracker = guard.ConvergenceTracker(3)
+                for role in (OPS, QA):
+                    tracker.observe_wave([step(role, reason, meta={'step_status': 'blocked'})], 0)
+                self.assertEqual(tracker.workspace_unchanged_ops_failures, 2)
+                self.assertTrue(tracker.should_block_redundant_ops_retry(QA, action_mode='ops'))
+        tracker = guard.ConvergenceTracker(2)
+        for reason in ('编译失败：类型不符', '编译失败：缺少依赖'):
+            tracker.observe_wave([step(OPS, reason, meta={'step_status': 'blocked'})], 0)
+        self.assertFalse(tracker.workspace_ops_external_only)
+        self.assertEqual(tracker.workspace_unchanged_ops_failures, 2)
+        for reason in ('build failed: missing package', 'build failed: syntax error'):
+            tracker.observe_wave([step(OPS, reason, meta={'step_status': 'blocked'})], 0)
+        self.assertFalse(tracker.workspace_ops_external_only)
+        self.assertEqual(tracker.workspace_unchanged_ops_failures, 4)
+
+    def test_mixed_parallel_wave_cannot_hide_a_repeated_external_blocker(self):
+        tracker = guard.ConvergenceTracker(3)
+        tracker.observe_wave([step(OPS, '新机缺少增量包', meta={'step_status': 'blocked'})], 0)
+        tracker.observe_wave([step(OPS, 'DNS记录尚未同步', meta={'step_status': 'blocked'}),
+                              step(QA, '新机缺少增量包', meta={'step_status': 'blocked'})], 0)
+        self.assertEqual(tracker.workspace_unchanged_ops_failures, 2)
+
+    def test_trace_is_redacted_bounded_and_episode_clears_on_success_or_change(self):
+        sensitive = 'https://' + 'example.feishu.cn/wiki/' + 'SyntheticPrivateDocument123'
+        tracker = guard.ConvergenceTracker(0)
+        for index in range(7):
+            tracker.observe_wave([step(OPS, f'外部卡点{index}：{sensitive}', meta={'step_status': 'blocked'})], 0)
+        self.assertEqual(len(tracker.workspace_ops_trace), 5)
+        self.assertNotIn(sensitive, json.dumps(tracker.workspace_ops_trace))
+        self.assertNotIn(sensitive, json.dumps(tracker.workspace_ops_last_signature))
+        for result in ({'clean_reply': '完成', 'reply_meta': {'step_status': 'ok'}},
+                       {'changed_files': ['test.py']}, {'commit_deltas': [{'sha': 'synthetic'}]}):
+            resumed = guard.ConvergenceTracker(3, resume_state=tracker.checkpoint_state())
+            resumed.observe_wave([(QA, '执行', {}, result)], 0)
+            self.assertEqual(resumed.workspace_unchanged_ops_failures, 0)
+            self.assertEqual(resumed.external_ops_blocker_streak, 0)
+            self.assertEqual(resumed.workspace_ops_trace, [])
+            self.assertEqual(resumed.workspace_ops_last_signature, {})
+            self.assertFalse(resumed.workspace_ops_external_only)

@@ -8794,8 +8794,6 @@ def _execute_role_attempt(
             )
             if allow_delegation or (dynamic_controller and is_coordinator) else ([], [])
         )
-    if not delegations and runtime_bridge.current_control_env() and is_coordinator:
-        delegations = runtime_bridge.pending_control_delegations(team_cfg)
     blocked_escalations = []
     if delegations and team_cfg.get('mode') != 'pipeline':
         # Choose the controller transfer before committing the reply so only the
@@ -8813,10 +8811,21 @@ def _execute_role_attempt(
                 target_id = item[0]['id']
                 if item[7].get('escalate') or (entry_id != coord_id and role['id'] == entry_id and target_id == coord_id):
                     blocked_escalations.append(target_id)
+                    env = runtime_bridge.current_control_env() or {}
+                    runtime_bridge.cancel_dispatch_nodes(env.get('TOWER_TEAM_RUN_ID'),
+                        [item[0].get('_orch_node_id')], reason='blocked_escalation')
                 elif allow_delegation:
                     allowed.append(item)
+                else:
+                    env = runtime_bridge.current_control_env() or {}
+                    runtime_bridge.cancel_dispatch_nodes(env.get('TOWER_TEAM_RUN_ID'),
+                        [item[0].get('_orch_node_id')], reason='delegation_disabled')
             delegations = allowed
     elif delegations:
+        env = runtime_bridge.current_control_env() or {}
+        runtime_bridge.cancel_dispatch_nodes(env.get('TOWER_TEAM_RUN_ID'),
+            [item[0].get('_orch_node_id') for item in delegations if item[7].get('escalate')],
+            reason='blocked_escalation')
         delegations = [item for item in delegations if not item[7].get('escalate')]
     frontline = entry_id != coord_id and role['id'] == entry_id and effective_allow_escalation
     deferred_spec_seq = None
@@ -9377,6 +9386,26 @@ def _hop_limit_reason(total_hops, budget_hops, hop_budget, pending_count, target
     return f'{usage}，{pending}。请确认是否继续追加下一段预算。'
 
 
+def _guard_display_summary(text, limit, *, action=False):
+    text = re.sub(r'<(tower-[\w-]+)\b[^>]*(?<!/)>.*?</\1\s*>', '', str(text or ''), flags=re.S | re.I)
+    text = re.sub(r'</?tower-[\w-]+\b[^>]*>', '', text, flags=re.I)
+    text = teams.clean_display_reply(text).strip()
+    if action:
+        text = re.sub(r'^(?:\s*【[^】]*】\s*)+', '', text)
+        text = re.split(r'[\n。！？]', text, maxsplit=1)[0]
+    return ' '.join(compliance_sanitizer.redact_compliance_refs(text).split())[:limit]
+
+
+def _redact_guard_values(value):
+    if isinstance(value, str):
+        return compliance_sanitizer.redact_compliance_refs(value)
+    if isinstance(value, dict):
+        return {key: _redact_guard_values(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_guard_values(item) for item in value]
+    return value
+
+
 def _build_dynamic_guard_checkpoint(
     *,
     kind,
@@ -9413,10 +9442,22 @@ def _build_dynamic_guard_checkpoint(
     dynamic_review_history=None,
     turn_start_head=None,
     extra_fields=None,
+    coordinator_summary='',
 ):
     """Build checkpoint metadata for `hop_limit_guard` and `convergence_guard` pauses."""
     p_meta = _normalize_parallel_meta(parallel_meta)
-    return {
+    context = {}
+    if kind == 'convergence_guard':
+        stall_trace = _redact_guard_values(stall_trace or [{
+            'role_id': target_role['id'], 'role_mention': target_role['mention'],
+            'outcome': 'fail', 'summary': reason, 'round': stall_count or 1}])
+        context = {
+            'coordinator_summary': (_guard_display_summary(coordinator_summary, 320)
+                or _guard_display_summary(stall_trace[-1]['summary'], 320)),
+            'pending_action_summary': _guard_display_summary(pending_instruction, 140, action=True)
+                or '按原计划再执行当前待办步骤',
+        }
+    checkpoint = {
         'checkpoint_id': uuid.uuid4().hex[:12],
         'kind': kind,
         'next_stage_index': 0,
@@ -9466,11 +9507,16 @@ def _build_dynamic_guard_checkpoint(
         **({'routing_meta': routing_meta} if routing_meta else {}),
         'user_goal': user_goal,
         'role_mandates': role_mandates or {},
+        **context,
     }
+    return _redact_guard_values(checkpoint) if kind == 'convergence_guard' else checkpoint
 
 
 def _record_dynamic_pause_checkpoint(board, root_sid, checkpoint, *, role_id, ledger_text):
     """Persist a dynamic guard checkpoint (`hop_limit_guard` / `convergence_guard`) and pause turn."""
+    if checkpoint.get('kind') == 'convergence_guard':
+        ledger_text = checkpoint['reason'] + ('\n想按原计划再试这一步可点击下方按钮；'
+            '想换方案、跳过或直接拍板，请在下方输入框直接回复。')
     teams.append_ledger_entry(
         root_sid,
         'checkpoint',
@@ -12987,15 +13033,14 @@ def _run_dynamic_flow(
         gate_cwd = checkout['worktree_path']
 
     def _refresh_ops_workspace_guard():
-        if tracker.workspace_unchanged_ops_failures < 2:
+        if not (tracker.workspace_unchanged_ops_failures or tracker.external_ops_blocker_streak):
             tracker.workspace_ops_baseline = None
             return
         head = _git_head_sha(gate_cwd)
         snapshot = (_goal_tree_fingerprint(gate_cwd, head) if head else
                     json.dumps(_snapshot_workspace_files(gate_cwd), sort_keys=True))
         if tracker.workspace_ops_baseline is not None and snapshot != tracker.workspace_ops_baseline:
-            tracker.workspace_unchanged_ops_failures = 0
-            tracker.workspace_ops_baseline = None
+            tracker.reset_workspace_ops()
         else:
             tracker.workspace_ops_baseline = snapshot
 
@@ -13944,6 +13989,7 @@ def _run_dynamic_flow(
                                 )
                                 checkpoint = _build_dynamic_guard_checkpoint(
                                     kind='convergence_guard', stall_kind='external_wait_stall',
+                                    coordinator_summary=res.get('clean_reply') or '',
                                     target_role=current_role, reason=pause_reason,
                                     stall_count=count, stall_limit=tracker.limit,
                                     stall_trace=tracker.stall_trace_for(current_role, 'external_wait_stall'),
@@ -14332,6 +14378,8 @@ def _run_dynamic_flow(
                 root_sid=root_sid,
             )
 
+            routed.update({key: item[0][key] for key in
+                ('_orch_node_id', 'side_effect_class', '_orch_session_mode') if key in item[0]})
             if item[0].get('_orch_force_rotate_reason'):
                 routed = dict(routed, _orch_force_rotate_reason=item[0]['_orch_force_rotate_reason'])
             return routed
@@ -14421,12 +14469,17 @@ def _run_dynamic_flow(
         initial_delegation_count = len(delegations)
         wave_nudges = set()
 
+        orch_run_id = (res.get('orchestration_run_id') if isinstance(res, dict) else None)
+
+        def _cancel_dispatch(target, reason):
+            runtime_bridge.cancel_dispatch_nodes(orch_run_id, [target.get('_orch_node_id')], reason=reason)
+
         def _dispatch_guard(idx, role):
             _refresh_ops_workspace_guard()
-            if tracker.should_block_redundant_ops_retry(role, action_mode=role.get('action_mode')):
+            if role.get('action_mode') == 'ops' and tracker.workspace_ops_blocked():
                 nudge = tracker.should_soft_nudge(role, action_mode='ops')
                 if role['id'] in tracker.redundant_ops_nudge_roles:
-                    return False, None, ('role_stall', tracker.workspace_unchanged_ops_failures, nudge['reason'])
+                    return False, None, ('role_stall', nudge['stall_count'], nudge['reason'])
                 return False, nudge, None
             if idx in prelogged_indices:
                 return False, None, None
@@ -14537,6 +14590,20 @@ def _run_dynamic_flow(
             dag_sub_results = {}
             dag_canceled = set()
             dag_running = set()
+            dag_observed_groups = set()
+            dag_review_contexts = {}
+
+            def _observe_dag_groups():
+                for deps, group in dep_groups.items():
+                    if deps in dag_observed_groups or not set(group) <= (dag_sub_results.keys() | dag_canceled):
+                        continue
+                    dag_observed_groups.add(deps)
+                    completed = [(*dag_sub_results[nid][:3], dag_sub_results[nid][4], dag_review_contexts[nid])
+                        for nid in group if nid in dag_sub_results
+                        and not (dag_sub_results[nid][4].get('reply_meta') or {}).get('redundant_ops_retry_blocked')]
+                    if completed:
+                        observe_completed_wave(completed)
+
             wave_start_passed = passed_acceptance_count()
             wave_budget_charged = False
             base_hop = total_hops
@@ -14575,10 +14642,11 @@ def _run_dynamic_flow(
             def _block_dag_ops_retry(node, step_role, d_brief, d_pmeta, tid):
                 with state_lock:
                     _refresh_ops_workspace_guard()
-                    if tracker.should_block_redundant_ops_retry(step_role, action_mode=step_role.get('action_mode')):
+                    if step_role.get('action_mode') == 'ops' and tracker.workspace_ops_blocked():
                         nudge = tracker.should_soft_nudge(step_role, action_mode='ops')
                         sub_res = {
                             'clean_reply': nudge['reason'], 'raw_reply': nudge['reason'], 'changed_files': [],
+                            'verdict': None, 'verdict_reason': '',
                             'reply_meta': dict(step_status='blocked', action_mode='ops',
                                                permission_mode=step_role.get('permission_mode'),
                                                redundant_ops_retry_blocked=True),
@@ -14593,8 +14661,9 @@ def _run_dynamic_flow(
                             if failed_deps.intersection(spec['deps']):
                                 failed_deps.add(spec['node_id'])
                                 dag_canceled.add(spec['node_id'])
+                        runtime_bridge.cancel_dispatch_nodes(dag_run_id, list(failed_deps), reason='redundant_ops_retry_blocked')
                         _checkpoint_dag()
-                        return {'status': 'failed', 'summary': nudge['reason']}
+                        return {'status': 'canceled', 'summary': nudge['reason']}
                 return None
 
             def _run_dag_node(node, *, cwd=None):
@@ -14677,8 +14746,8 @@ def _run_dynamic_flow(
                         reviewed_files=rev_ctx.get('reviewed_files'), cwd=cwd or gate_cwd)
                     if rev_ctx['rkey'] is not None:
                         _persist_recent_review_history(root_sid, review_history)
-                    observe_completed_wave([(step_role, d_brief, d_pmeta, sub_res, rev_ctx)])
                     dag_sub_results[node.node_id] = (step_role, d_brief, d_pmeta, tid, sub_res)
+                    dag_review_contexts[node.node_id] = rev_ctx
                     dag_running.discard(node.node_id)
                     if st in ('failed', 'blocked'):
                         failed_deps = {node.node_id}
@@ -14686,6 +14755,7 @@ def _run_dynamic_flow(
                             if failed_deps.intersection(spec['deps']):
                                 failed_deps.add(spec['node_id'])
                                 dag_canceled.add(spec['node_id'])
+                    _observe_dag_groups()
                     feedback_blocks.append(_format_delegation_feedback(
                         step_role, sub_res, slice_label=d_pmeta.get('slice') or tid))
                     _checkpoint_dag()
@@ -14727,6 +14797,7 @@ def _run_dynamic_flow(
                     last_executed_role = step_role
                     role_total_calls[step_role['id']] = role_total_calls.get(step_role['id'], 0) + 1
             dag_canceled.update(dag_outcome.get('canceled_node_ids') or ())
+            _observe_dag_groups()
             if dag_canceled:
                 canceled_labels = [dag_item_map[s['node_id']][0] for s in ordered_specs if s['node_id'] in dag_canceled]
                 if canceled_labels:
@@ -14742,7 +14813,7 @@ def _run_dynamic_flow(
                 last_wave_steps = [
                     (step_role, d_brief, d_pmeta, sub_res, {})
                     for nid, (step_role, d_brief, d_pmeta, _, sub_res) in dag_sub_results.items()
-                    if nid not in nonterminal
+                    if nid not in nonterminal and not (sub_res.get('reply_meta') or {}).get('redundant_ops_retry_blocked')
                 ]
                 _maybe_append_auto_chain()
 
@@ -14878,6 +14949,7 @@ def _run_dynamic_flow(
                     root_sid, 'handoff', feedback, role_id=current_role['id'],
                     meta=dict(meta, self_review_blocked=True),
                 )
+                _cancel_dispatch(target_role, 'self_review_blocked')
                 board.bump_event_seq()
                 feedback_blocks.append(feedback)
                 pos += 1
@@ -14885,6 +14957,7 @@ def _run_dynamic_flow(
             convergence_scope = {'slice_label': parallel_meta.get('slice'), 'scope_paths': parallel_meta.get('scope')}
             repeated_nudge, nudge, convergence_pause = _dispatch_guard(pos, routed_role)
             if repeated_nudge:
+                _cancel_dispatch(target_role, 'repeated_nudge')
                 closing_disqualified = True
                 feedback_blocks.append(
                     f"已跳过同一波次内重复派发给 @{routed_role['mention']} 的工单「{brief[:120]}」。"
@@ -14893,6 +14966,7 @@ def _run_dynamic_flow(
                 pos += 1
                 continue
             if nudge:
+                _cancel_dispatch(target_role, 'soft_nudge')
                 closing_disqualified = True
                 redundant_ops = nudge.get('redundant_ops_retry')
                 tracker.mark_soft_nudged(routed_role['id'], **convergence_scope, nudge=nudge)
@@ -14903,7 +14977,11 @@ def _run_dynamic_flow(
                     total_hops += 1
                     budget_hops += 1
                     teams.update_team_state(root_sid, hop_count=total_hops, budget_hop_count=budget_hops)
-                if redundant_ops:
+                if redundant_ops and nudge.get('external_ops_blocker'):
+                    feedback = (nudge['reason'] + '请先说明外部卡点，改用可核验的新证据推进，'
+                                '或请用户选择换方案、跳过还是继续；无需修改本地代码。')
+                    nudge_meta = {'redundant_ops_retry_blocked': True, 'external_ops_blocker': True}
+                elif redundant_ops:
                     feedback = (
                         f"已拦截无源码改动的重复只读回归（@{routed_role['mention']} 已在相同工作区连续执行 2 轮 ops 仍未通过）。"
                         '严禁继续空转重跑赌运气；请立即按失败日志派发一次性代码/测试修复工单，或向用户说明明确外部阻塞。'
@@ -14958,6 +15036,7 @@ def _run_dynamic_flow(
                     stall_count=stall_count,
                     stall_limit=role_cycle_limit,
                     stall_kind=stall_kind,
+                    coordinator_summary=(res.get('clean_reply') or '') if isinstance(res, dict) else '',
                     stall_trace=tracker.stall_trace_for(routed_role, stall_kind, **convergence_scope),
                     convergence_state=tracker.checkpoint_state(),
                     escalated_to_coordinator=escalated_to_coordinator,

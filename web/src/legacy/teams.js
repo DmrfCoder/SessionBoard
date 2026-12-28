@@ -2398,8 +2398,25 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
           ? '返修闭环连续多轮未收敛，已自动暂停。'
           : '当前环节连续多轮未产生实质新进展，为避免空转消耗额度已自动暂停。');
       textWrap.append(title, detail);
-      const activeTrace = isCurrentPause && activeCp?.kind === cpKind && Boolean(tm.checkpoint_id) && tm.checkpoint_id === activeCp.checkpoint_id
-        ? activeCp.stall_trace : null;
+      const matchingActiveCp = isCurrentPause && activeCp?.kind === cpKind && Boolean(tm.checkpoint_id) && tm.checkpoint_id === activeCp.checkpoint_id
+        ? activeCp : null;
+      const coordinatorSummary = typeof tm.coordinator_summary === 'string'
+        ? tm.coordinator_summary : matchingActiveCp?.coordinator_summary;
+      const pendingActionSummary = typeof tm.pending_action_summary === 'string'
+        ? tm.pending_action_summary : matchingActiveCp?.pending_action_summary;
+      if (typeof coordinatorSummary === 'string' && coordinatorSummary.trim()) {
+        const context = document.createElement('div');
+        context.className = 'team-checkpoint-context';
+        const label = document.createElement('div');
+        label.className = 'team-checkpoint-context-title';
+        label.textContent = '主控当前说明';
+        const body = document.createElement('div');
+        body.className = 'team-checkpoint-context-body';
+        body.textContent = coordinatorSummary;
+        context.append(label, body);
+        textWrap.append(context);
+      }
+      const activeTrace = matchingActiveCp?.stall_trace;
       const trace = Array.isArray(tm.stall_trace) ? tm.stall_trace : activeTrace;
       if (Array.isArray(trace)) {
         const outcomes = new Map([
@@ -2433,6 +2450,12 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
           section.append(label, list);
           textWrap.append(section);
         }
+      }
+      if (typeof pendingActionSummary === 'string' && pendingActionSummary.trim()) {
+        const nextAction = document.createElement('div');
+        nextAction.className = 'team-checkpoint-next-action';
+        nextAction.textContent = `点击下方按钮将继续执行：${pendingActionSummary}`;
+        textWrap.append(nextAction);
       }
     } else if (isHopLimitPause) {
       const ratio = formatTeamHopLimitRatio(tm);

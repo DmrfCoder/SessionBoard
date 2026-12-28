@@ -259,6 +259,10 @@ details.team-handoff-card>.team-handoff-head .team-step-chev{margin-left:auto}
 .team-checkpoint-card.is-warning{background:#FFFBEB;border-color:#FCD34D;color:#92400E}
 .team-checkpoint-body{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1 1 240px;line-height:1.5;white-space:pre-line}
 .team-checkpoint-title{font-weight:700;font-size:13px}
+.team-checkpoint-context{margin-top:4px;padding:6px 8px;border:1px solid #FDE68A;border-radius:6px;background:#FEF3C7;min-width:0;max-width:100%;box-sizing:border-box}
+.team-checkpoint-context-title{font-size:12px;font-weight:600;color:#92400E}
+.team-checkpoint-context-body{margin-top:2px;white-space:pre-wrap;overflow-wrap:anywhere;min-width:0}
+.team-checkpoint-next-action{margin-top:4px;padding:5px 8px;border-left:2px solid #FBBF24;background:#FEF3C7;color:#92400E;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;min-width:0;max-width:100%;box-sizing:border-box}
 .team-checkpoint-trace{margin-top:4px;padding-top:6px;border-top:1px solid #FCD34D;white-space:normal}
 .team-checkpoint-trace-title{font-weight:600}
 .team-checkpoint-trace-list{display:grid;gap:3px;min-width:0;margin:4px 0 0;padding:0;list-style:none}

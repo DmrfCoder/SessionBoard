@@ -307,7 +307,6 @@ def controlled_step(function):
                 _local.__dict__.clear()
                 _local.__dict__.update(previous)
     return execute
-
 def project_control_intents(intents, cfg):
     from tatai.core import teams
     roles, auto_roles = teams.active_roles(cfg), teams.delegatable_roles(cfg)
@@ -329,10 +328,12 @@ def project_control_intents(intents, cfg):
                                (r['id'], r.get('mention'), '@' + r.get('mention', ''), r.get('name'), '@' + r.get('name', ''))), None)
                 if teams.is_manual_only_role(target):
                     out['delegation_diagnostics'].append({'reason': f'角色 @{target["mention"]} 仅限用户手动 @ 触发，禁止自动派单'})
+                    cancel_dispatch_nodes(intent.run_id, [nid], reason='manual_only')
                     continue
                 target = target or next((r for r in auto_roles if r.get('action_mode') == task['task_kind']), None)
                 if target is None:
                     out['delegation_diagnostics'].append({'reason': 'No capable role for structured task'})
+                    cancel_dispatch_nodes(intent.run_id, [nid], reason='no_capable_role')
                     continue
                 target = dict(target, _orch_node_id=nid, action_mode=task['task_kind'],
                               side_effect_class=task['side_effect_class'], _orch_session_mode=smode)
@@ -376,16 +377,21 @@ def project_control_intents(intents, cfg):
             elif payload.get('watch_id'):
                 out['async_handoff'] = {'watch_id': payload['watch_id'], 'summary': payload['summary']}
     return out
-
-def pending_control_delegations(cfg):
-    env = current_control_env()
-    if not env:
+def cancel_dispatch_nodes(run_id, node_ids, *, reason='', data_dir=None):
+    if not run_id or not node_ids or not _db_path(data_dir).exists():
         return []
-    with closing(_store()) as store:
-        events = [ControlIntent.from_dict(e.payload) for e in store.list_events(env['TOWER_TEAM_RUN_ID'])
-                  if e.event_kind == 'control_intent' and e.payload.get('kind') == 'dispatch']
-    return project_control_intents(events, cfg)['delegations']
-
+    with _lock, closing(_store(data_dir)) as store, store.transaction():
+        if not store.get_run(run_id):
+            return []
+        pending = {n.node_id: n for n in store.list_nodes(run_id) if n.status == NodeStatus.PENDING}
+        canceled = set(node_ids) & pending.keys()
+        while additions := {nid for nid, n in pending.items() if set(n.deps) & canceled} - canceled:
+            canceled.update(additions)
+        for nid in pending.keys() & canceled:
+            store.update_node(nid, status=NodeStatus.CANCELED, error=reason)
+            store.append_event(run_id, 'node_canceled', {'reason': reason}, nid)
+        state_machine.advance_run(store, run_id)
+        return [nid for nid in pending if nid in canceled]
 def _ensure_dag_nodes(store, run_id, nodes_spec):
     if not store.get_run(run_id):
         store.create_run(RunRecord(run_id, run_id.split(':', 1)[0]))
@@ -399,7 +405,6 @@ def _ensure_dag_nodes(store, run_id, nodes_spec):
         for spec in (nodes_spec or ()) if (spec.node_id if isinstance(spec, TaskNode) else spec['node_id']) not in existing]
     if to_add:
         store.add_nodes(run_id, to_add)
-
 def execute_structured_dag(run_id, nodes_spec, executor_fn, *, workspace_cwd='',
                            enable_cow_parallel_write=True, max_workers=4, cancel_event=None, data_dir=None):
     with closing(_store(data_dir)) as store:
@@ -409,7 +414,6 @@ def execute_structured_dag(run_id, nodes_spec, executor_fn, *, workspace_cwd='',
         return {'ok': not res.failed_node_ids and (res.integration is None or res.integration.ok), 'run_id': run_id,
                 'completed_node_ids': list(res.completed_node_ids), 'failed_node_ids': list(res.failed_node_ids),
                 'canceled_node_ids': list(res.canceled_node_ids), 'results': dict(res.results), 'integration': res.integration}
-
 def prepare_parallel_write_slices(cwd, batch, *, root_session_id='', slices_root=None):
     plan = cow_worktree.plan_write_execution(cwd, len(batch))
     plan.update(slices=[], baseline=None, cwds=[cwd] * len(batch))
@@ -427,7 +431,6 @@ def prepare_parallel_write_slices(cwd, batch, *, root_session_id='', slices_root
     except BaseException:
         finalize_parallel_write_slices(plan, apply=False)
         raise
-
 def finalize_parallel_write_slices(plan, *, apply=True):
     baseline = plan.get('baseline')
     if not baseline:
@@ -443,7 +446,6 @@ def finalize_parallel_write_slices(plan, *, apply=True):
         if plan.get('owned_root'):
             with suppress(OSError):
                 Path(plan['slices_root']).rmdir()
-
 def classify_checkpoint_side_effect(checkpoint, role_spec):
     explicit = checkpoint.get('side_effect_class') or role_spec.get('side_effect_class')
     if explicit == SideEffectClass.EXTERNAL_SIDE_EFFECT.value:
@@ -456,7 +458,6 @@ def classify_checkpoint_side_effect(checkpoint, role_spec):
         return SideEffectClass.EXTERNAL_SIDE_EFFECT
     return (SideEffectClass.LOCAL_ISOLATED_WRITE if role_spec.get('permission_mode') == 'write'
             else SideEffectClass.READ_ONLY_IDEMPOTENT)
-
 def needs_external_recovery(root_sid, checkpoint, role_spec):
     if classify_checkpoint_side_effect(checkpoint, role_spec) == SideEffectClass.EXTERNAL_SIDE_EFFECT:
         return True
@@ -466,7 +467,6 @@ def needs_external_recovery(root_sid, checkpoint, role_spec):
         run = _latest_run(store, root_sid)
         return bool(run and any(n.side_effect_class == SideEffectClass.EXTERNAL_SIDE_EFFECT
             and n.status in (NodeStatus.RUNNING, NodeStatus.INTEGRATING) for n in store.list_nodes(run.run_id)))
-
 def clear_human_recovery_pause(root_sid, *, data_dir=None):
     """Release only the latest run's human-recovery lock after explicit continuation."""
     if not _db_path(data_dir).exists(): return
@@ -481,7 +481,6 @@ def clear_human_recovery_pause(root_sid, *, data_dir=None):
         if run.delivery_state == DeliveryState.PAUSED_NEEDS_HUMAN:
             changes['delivery_state'] = DeliveryState.IN_PROGRESS
         store.update_run(run.run_id, **changes)
-
 def evaluate_restart_recovery(root_sid, checkpoint, role_spec, *, probe_fn=None, data_dir=None):
     with closing(_store(data_dir)) as store:
         run = _latest_run(store, root_sid)
@@ -504,9 +503,7 @@ def evaluate_restart_recovery(root_sid, checkpoint, role_spec, *, probe_fn=None,
         paused = any(d.action == RecoveryAction.PAUSE_FOR_HUMAN for d in decisions)
         return {'safe_to_resume': not paused, 'reason': '外部操作结果不明，必须先人工核验真实回执' if paused else '',
                 'decisions': [d.to_dict() for d in decisions]}
-
 def _review_bypassed(status): return status in ('cancelled', 'canceled', 'skipped', 'error', 'failed') or str(status or '').startswith('skipped_')
-
 def sync_async_review_result(root_sid, state, *, data_dir=None, run_id=None):
     if not _db_path(data_dir).exists(): return
     status = state.get('status')
@@ -547,7 +544,6 @@ def sync_async_review_result(root_sid, state, *, data_dir=None, run_id=None):
             if run.delivery_state == DeliveryState.VERIFIED_DELIVERABLE or run.status == RunStatus.AWAITING_ASYNC:
                 changes.update(status=RunStatus.COMPLETED, delivery_state=DeliveryState.PREVIEW_PENDING_REVIEW)
             store.update_run(run.run_id, **changes)
-
 def settle_review_schedule(root_sid, result):
     from tatai.core import teams
     run_id = result.get('orchestration_run_id')
@@ -559,7 +555,6 @@ def settle_review_schedule(root_sid, result):
     if not review or (review.get('turn_seq') and review['turn_seq'] != run.meta.get('turn_seq')):
         review = {'status': 'skipped_not_scheduled'}
     sync_async_review_result(root_sid, review, run_id=run_id)
-
 def closing_delivery_gate(result):
     run_id = result.get('orchestration_run_id')
     if not run_id: return True, ''
@@ -569,7 +564,6 @@ def closing_delivery_gate(result):
         if run.delivery_state in (DeliveryState.BLOCKED_BY_REVIEW, DeliveryState.PAUSED_NEEDS_HUMAN):
             return False, '存在待核验或审查阻塞，尚不可交付'
         return True, ''
-
 def check_auto_merge_delivery_gate(root_session_id, *, data_dir=None):
     from tatai.core import teams
     try:

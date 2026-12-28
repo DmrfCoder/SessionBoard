@@ -61,6 +61,162 @@ class OrchestrationIntegrationTests(unittest.TestCase):
     def invoke(self, name, arguments, token=None):
         return bridge.invoke_control(token or self.token, name, arguments)
 
+    def test_cancel_pending_dispatch_and_transitive_dependents_is_run_scoped(self):
+        with closing(self.store()) as store:
+            store.add_nodes(self.run_id, [TaskNode('blocked'), TaskNode('child', deps=['blocked']),
+                TaskNode('grandchild', deps=['child']), TaskNode('running', deps=['blocked'], status=NodeStatus.RUNNING),
+                TaskNode('done', status=NodeStatus.COMPLETED), TaskNode('independent')])
+            store.create_run(RunRecord('other', 'other'))
+            store.add_nodes('other', [TaskNode('foreign')])
+        canceled = bridge.cancel_dispatch_nodes(self.run_id, ['blocked', 'foreign', 'running', 'done'], reason='soft_nudge')
+        self.assertEqual(canceled, ['blocked', 'child', 'grandchild'])
+        self.assertEqual(bridge.cancel_dispatch_nodes(self.run_id, ['blocked']), [])
+        with closing(self.store()) as store:
+            for nid in canceled:
+                self.assertEqual(store.get_node(nid).status, NodeStatus.CANCELED)
+            self.assertEqual(store.get_node('foreign').status, NodeStatus.PENDING)
+            self.assertEqual(store.get_node('running').status, NodeStatus.RUNNING)
+            self.assertEqual(store.get_node('done').status, NodeStatus.COMPLETED)
+            self.assertEqual(store.get_node('independent').status, NodeStatus.PENDING)
+
+    def test_mcp_soft_nudge_cancels_dispatch_and_next_coordinator_final_is_not_replayed(self):
+        cfg = dict(self.cfg, auto_chain=False, orchestration_control_enabled=True)
+        teams.enable_team_session(self.sid, cfg)
+        tracker = team_orchestrator._ConvergenceTracker(3)
+        for _ in range(2):
+            tracker.observe_wave([(dict(id='ops', action_mode='ops'), '验证', {},
+                                   {'clean_reply': '1 failed'})], 0)
+        turn = teams.append_ledger_entry(self.sid, 'user', '给出当前结论')
+        calls = []
+        final = '当前卡在验证失败。请选择修复或跳过。'
+        def worker(role, full_prompt, instruction):
+            calls.append(role['id'])
+            self.assertEqual(role['id'], 'lead')
+            if len(calls) == 1:
+                env = bridge.current_control_env()
+                self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_dispatch_tasks',
+                    {'tasks': [dict(task_kind='ops', side_effect_class='read_only_idempotent',
+                                    target_role='ops', brief='再次验证')]})['ok'])
+                return '安排验证', 'coordinator'
+            return final, 'coordinator'
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
+            status = team_orchestrator._run_dynamic_flow(self.board, self.sid, cfg,
+                next(r for r in cfg['roles'] if r['id'] == 'lead'), '给出当前结论',
+                turn_start_seq=turn, worker_executor=worker, resume_frame={'convergence_state': tracker.checkpoint_state()})
+        self.assertEqual(status, 'completed')
+        self.assertEqual(calls, ['lead', 'lead'])
+        entries = teams.list_ledger_entries(self.sid)
+        reply = next(e for e in reversed(entries) if e['entry_kind'] == 'role_reply')
+        self.assertEqual(reply['text'], final)
+        self.assertIs(reply['meta']['is_intermediate'], False)
+        self.assertFalse(any(e['entry_kind'] == 'checkpoint' for e in entries))
+        with closing(self.store()) as store:
+            nodes = store._db.execute("SELECT status FROM orch_nodes WHERE role_id='ops'").fetchall()
+            self.assertTrue(nodes)
+            self.assertTrue(all(row[0] == NodeStatus.CANCELED.value for row in nodes))
+
+    def test_dag_parallel_ops_failures_are_observed_as_one_wave(self):
+        cfg = dict(self.cfg, auto_chain=False, orchestration_control_enabled=True)
+        teams.enable_team_session(self.sid, cfg)
+        turn = teams.append_ledger_entry(self.sid, 'user', '并行核查')
+        calls, observations = [], []
+        original = team_orchestrator._ConvergenceTracker.observe_wave
+        def observe(tracker, steps, accepted):
+            result = original(tracker, steps, accepted)
+            if steps:
+                observations.append((len(steps), tracker.workspace_unchanged_ops_failures))
+            return result
+        def worker(role, full_prompt, instruction):
+            calls.append(role['id'])
+            env = bridge.current_control_env()
+            if role['id'] == 'lead':
+                if calls.count('lead') == 1:
+                    self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_dispatch_tasks',
+                        {'tasks': [dict(id=tid, task_kind='ops', side_effect_class='read_only_idempotent',
+                                        target_role='ops', brief='定向验证') for tid in ('first', 'second')] +
+                                  [dict(id='after', task_kind='research', side_effect_class='read_only_idempotent',
+                                        target_role='researcher', brief='整理结论', depends_on=['first', 'second'])]})['ok'])
+                return '已经停手，等待选择修复或跳过。', 'coordinator'
+            self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_submit_result',
+                                                 dict(status='failed', summary='1 failed'))['ok'])
+            return '1 failed', 'worker-' + env['TOWER_TEAM_NODE_ID']
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None), \
+                patch.object(team_orchestrator._ConvergenceTracker, 'observe_wave', observe):
+            status = team_orchestrator._run_dynamic_flow(self.board, self.sid, cfg,
+                next(r for r in cfg['roles'] if r['id'] == 'lead'), '并行核查',
+                turn_start_seq=turn, worker_executor=worker, resume_frame={})
+        self.assertEqual(status, 'completed')
+        self.assertEqual(calls.count('ops'), 2)
+        self.assertNotIn('researcher', calls)
+        self.assertIn((2, 1), observations)
+        self.assertFalse(any(count > 1 for _, count in observations))
+
+    def test_external_ops_pause_has_real_context_and_keeps_pending_resume_node(self):
+        cfg = dict(self.cfg, auto_chain=False, orchestration_control_enabled=True)
+        teams.enable_team_session(self.sid, cfg)
+        turn = teams.append_ledger_entry(self.sid, 'user', '核查远端迁移')
+        calls, coordinator_calls = [], []
+        sensitive = 'https://' + 'example.feishu.cn/wiki/' + 'SyntheticPrivateDocument123'
+        def worker(role, full_prompt, instruction):
+            calls.append(role['id'])
+            env = bridge.current_control_env()
+            if role['id'] == 'lead':
+                coordinator_calls.append(instruction)
+                self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_dispatch_tasks',
+                    {'tasks': [dict(task_kind='ops', side_effect_class='read_only_idempotent',
+                                    target_role='ops', brief='【只查不改】确认新机增量包是否就绪。再核查权限')]})['ok'])
+                return '当前等待新机增量包，需要决定继续核查还是跳过。 ' + sensitive, 'coordinator'
+            self.assertTrue(bridge.invoke_control(env['TOWER_TEAM_STEP_TOKEN'], 'tower_submit_result',
+                dict(status='blocked', summary='新机增量包尚未就绪 ' + sensitive))['ok'])
+            return '新机增量包尚未就绪 ' + sensitive, 'external-worker'
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
+            status = team_orchestrator._run_dynamic_flow(self.board, self.sid, cfg,
+                next(r for r in cfg['roles'] if r['id'] == 'lead'), '核查远端迁移',
+                turn_start_seq=turn, worker_executor=worker, resume_frame={})
+        self.assertEqual(status, 'paused_checkpoint')
+        self.assertEqual(calls.count('ops'), 2)
+        cp = teams.public_session_info(self.sid, data_dir=self.data)['checkpoint']
+        self.assertEqual(cp['kind'], 'convergence_guard')
+        self.assertIn('外部阻塞', cp['reason'])
+        self.assertNotIn('ops', cp['reason'])
+        self.assertNotIn('先改码再测', cp['reason'])
+        self.assertIn('需要决定', cp['coordinator_summary'])
+        self.assertEqual(cp['pending_action_summary'], '确认新机增量包是否就绪')
+        self.assertEqual(len(cp['stall_trace']), 2)
+        self.assertNotIn(sensitive, json.dumps(cp))
+        self.assertTrue(any('无需修改本地代码' in prompt for prompt in coordinator_calls))
+        with closing(self.store()) as store:
+            rows = store._db.execute("SELECT status FROM orch_nodes WHERE role_id='ops'").fetchall()
+            self.assertEqual(sum(row[0] == NodeStatus.PENDING.value for row in rows), 1)
+            self.assertEqual(sum(row[0] == NodeStatus.CANCELED.value for row in rows), 1)
+
+    def test_convergence_checkpoint_context_is_plain_bounded_and_redacted(self):
+        sensitive = 'https://' + 'example.feishu.cn/wiki/' + 'SyntheticPrivateDocument123'
+        cp = team_orchestrator._build_dynamic_guard_checkpoint(
+            kind='convergence_guard', target_role=dict(id='ops', name='核查', mention='ops'),
+            reason='外部核查无法继续：' + sensitive,
+            pending_instruction='【执行纪律】\n【先只查不改】核查新机的增量包 ' + sensitive + '。然后确认切流',
+            coordinator_role_id='lead', total_hops=3, budget_hops=2, hop_budget=8,
+            coordinator_summary='<tower-delegate to="ops">内部派单</tower-delegate>当前等待核查。\n\n' + sensitive + '很长说明' * 150,
+            stall_trace=[dict(round=2, role_id='ops', role_mention='ops', outcome='fail', summary='未获授权：' + sensitive)])
+        self.assertLessEqual(len(cp['coordinator_summary']), 320)
+        self.assertLessEqual(len(cp['pending_action_summary']), 140)
+        self.assertIn('核查新机的增量包', cp['pending_action_summary'])
+        self.assertNotIn('执行纪律', cp['pending_action_summary'])
+        self.assertNotIn('内部派单', cp['coordinator_summary'])
+        self.assertNotIn(sensitive, json.dumps(cp))
+        self.assertTrue(cp['stall_trace'])
+        with patch.object(teams, 'append_ledger_entry') as append, patch.object(teams, 'update_team_state'), \
+                patch.object(team_orchestrator, 'persist_observed'):
+            team_orchestrator._record_dynamic_pause_checkpoint(self.board, self.sid, cp, role_id='ops', ledger_text='旧说明')
+        self.assertIn('想换方案、跳过或直接拍板', append.call_args.args[2])
+        fallback = team_orchestrator._build_dynamic_guard_checkpoint(
+            kind='convergence_guard', target_role=dict(id='ops', name='核查', mention='ops'),
+            reason='等待远端授权', pending_instruction='确认远端权限', coordinator_role_id='lead',
+            total_hops=2, budget_hops=1, hop_budget=8)
+        self.assertEqual(fallback['coordinator_summary'], '等待远端授权')
+        self.assertTrue(fallback['stall_trace'])
+
     def test_structured_dispatch_cannot_invoke_manual_only_role(self):
         manual = next(p for p in teams.default_seed_presets() if p['id'] == 'tiered-dev-company')['roles'][-1]
         cfg = dict(self.cfg, roles=[*self.cfg['roles'], manual])
@@ -72,6 +228,8 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         self.assertEqual(output['dag_nodes'], [])
         self.assertEqual(output['delegation_diagnostics'], [
             {'reason': '角色 @deepseek 仅限用户手动 @ 触发，禁止自动派单'}])
+        with closing(self.store()) as store:
+            self.assertTrue(all(n.status == NodeStatus.CANCELED for n in store.list_nodes(self.run_id)))
 
     def test_extended_dispatch_projection_and_probe_defaults(self):
         self.assertTrue(self.invoke('tower_dispatch_tasks', {'tasks': [self.task(
@@ -479,6 +637,10 @@ class OrchestrationIntegrationTests(unittest.TestCase):
         self.assertEqual(calls, ['lead', 'researcher', 'lead'])
         self.assertTrue(any((e.get('meta') or {}).get('redundant_ops_retry_blocked')
                             for e in teams.list_ledger_entries(self.sid)))
+        with closing(self.store()) as store:
+            rows = store._db.execute("SELECT status FROM orch_nodes WHERE role_id='operator'").fetchall()
+            self.assertTrue(rows)
+            self.assertTrue(all(row[0] == NodeStatus.CANCELED.value for row in rows), [tuple(row) for row in rows])
 
     def test_workspace_ops_stop_reset_by_real_change_after_checkpoint(self):
         self.init_git()

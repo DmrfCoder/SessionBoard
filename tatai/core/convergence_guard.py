@@ -7,7 +7,7 @@ import os
 import re
 import unicodedata
 
-from tatai.core import final_gate, teams
+from tatai.core import compliance_sanitizer, final_gate, teams
 from tatai.core.write_attribution import _DELETION_SUFFIX, _relative_path
 
 
@@ -375,7 +375,8 @@ def stall_trace_entry(round_number, role, outcome, result, *, changed_files=(), 
         )
     return {
         'round': round_number, 'role_id': role['id'], 'role_mention': role.get('mention') or role['id'],
-        'outcome': outcome, 'summary': summary if len(summary) <= 88 else summary[:87] + '…',
+        'outcome': outcome, 'summary': compliance_sanitizer.redact_compliance_refs(
+            summary if len(summary) <= 88 else summary[:87] + '…'),
     }
 
 def _safe_nonneg_int(value):
@@ -627,6 +628,11 @@ class ConvergenceTracker:
         self.workspace_unchanged_ops_failures = _safe_nonneg_int(state.get(
             'workspace_unchanged_ops_failures'))
         self.workspace_ops_baseline = state.get('workspace_ops_baseline')
+        self.workspace_ops_trace = [self._redact_workspace_trace(entry) for entry in
+                                    (state.get('workspace_ops_trace') or [])[-_STALL_TRACE_LIMIT:]]
+        self.workspace_ops_last_signature = copy.deepcopy(state.get('workspace_ops_last_signature') or {})
+        self.workspace_ops_external_only = state.get('workspace_ops_external_only') is True
+        self.external_ops_blocker_streak = _safe_nonneg_int(state.get('external_ops_blocker_streak'))
         self.role_stall_counts = dict(state.get('role_stall_counts') or {})
         self.role_wait_stall_counts = dict(state.get('role_wait_stall_counts') or {})
         self.role_last_step = copy.deepcopy(state.get('role_last_step') or {})
@@ -653,6 +659,15 @@ class ConvergenceTracker:
         self.unit_states = copy.deepcopy(state.get('unit_states') or {})
         self.env_blocker_states = copy.deepcopy(state.get('env_blocker_states') or {})
         self.probe_states = copy.deepcopy(state.get('probe_states') or {})
+        self.implicit_ops_nudge_roles = set(state.get('implicit_ops_nudge_roles') or ())
+        self._implicit_ops_nudge_candidates = set()
+        if ('workspace_unchanged_ops_failures' not in state and 'unit_states' not in state
+                and not any(key in state for key in ('workspace_ops_trace', 'workspace_ops_last_signature',
+                    'workspace_ops_external_only', 'external_ops_blocker_streak'))):
+            self.workspace_unchanged_ops_failures = max((
+                self.role_stall_counts.get(rid, 0) for rid, unit in self.role_last_step.items()
+                if unit.get('action_mode') == 'ops' and unit.get('had_failure')
+                and not unit.get('changed_files')), default=0)
 
     @staticmethod
     def _copy_rework_bucket(bucket):
@@ -791,6 +806,10 @@ class ConvergenceTracker:
             state['workspace_unchanged_ops_failures'] = self.workspace_unchanged_ops_failures
         if self.workspace_ops_baseline is not None:
             state['workspace_ops_baseline'] = self.workspace_ops_baseline
+        for key in ('workspace_ops_trace', 'workspace_ops_last_signature',
+                    'workspace_ops_external_only', 'external_ops_blocker_streak'):
+            if value := getattr(self, key):
+                state[key] = value
         if self.unit_states:
             state['unit_states'] = {
                 rid: self._recent(units, _MAX_UNITS_PER_ROLE)
@@ -802,6 +821,8 @@ class ConvergenceTracker:
             state['probe_states'] = self._recent(self.probe_states, _MAX_TRACKED_ROLES)
         if self.redundant_ops_nudge_roles:
             state['redundant_ops_nudge_roles'] = sorted(self.redundant_ops_nudge_roles)[-_MAX_TRACKED_ROLES:]
+        if self.implicit_ops_nudge_roles:
+            state['implicit_ops_nudge_roles'] = sorted(self.implicit_ops_nudge_roles)
         return copy.deepcopy(state)
 
     @staticmethod
@@ -1126,30 +1147,99 @@ class ConvergenceTracker:
             'soft_nudged': bool(same and previous.get('soft_nudged')),
         }
 
+    @staticmethod
+    def _redact_workspace_trace(entry):
+        return {key: compliance_sanitizer.redact_compliance_refs(value) if isinstance(value, str) else value
+                for key, value in entry.items()}
+
+    def reset_workspace_ops(self):
+        self.workspace_unchanged_ops_failures = 0
+        self.workspace_ops_baseline = None
+        self.workspace_ops_trace = []
+        self.workspace_ops_last_signature = {}
+        self.workspace_ops_external_only = False
+        self.external_ops_blocker_streak = 0
+        self.implicit_ops_nudge_roles.clear()
+        self._implicit_ops_nudge_candidates.clear()
+
+    @staticmethod
+    def _external_ops_failure(result, status, signature):
+        meta = result.get('reply_meta') or {}
+        text = _receipt_text(result)
+        local_failure = signature['category'] == 'test_assertion' or re.search(
+            r'\b[1-9]\d*\s+(?:failed|failures?|errors?)\b|AssertionError|'
+            r'(?:测试|单测|回归|编译|构建).{0,12}(?:失败|报错|未通过)|'
+            r'\b(?:build|compil(?:e|ation)|pytest|unittest|tests?).{0,20}\b(?:failed|failure|error)\b', text, re.I)
+        return not local_failure and (
+            status == 'blocked' or meta.get('side_effect_class', result.get('side_effect_class')) == 'external_side_effect'
+            or signature['category'] in {'env_blocked', 'timeout'}
+        )
+
     def _observe_workspace_ops(self, steps):
-        """Repository changes or successful ops end the workspace-wide failure episode."""
+        """One wave is one observation; distinct external blockers are new facts."""
         if any(step_changed_files(result) or _commit_deltas(result) for _, result in steps):
-            self.workspace_unchanged_ops_failures = 0
-            self.workspace_ops_baseline = None
+            self.reset_workspace_ops()
             return
-        failures = 0
-        succeeded = False
+        failed = []
         for role, result in steps:
             meta = result.get('reply_meta') or {}
-            mode = teams.normalize_action_mode(meta.get('action_mode') or role.get('action_mode'))
-            if mode != 'ops':
+            if teams.normalize_action_mode(meta.get('action_mode') or role.get('action_mode')) != 'ops':
                 continue
             status, _ = step_status_and_progress(result.get('clean_reply') or '', meta)
             if status in {'failed', 'blocked'} or step_has_stall_signal(result):
-                failures += 1
-            elif (status != 'waiting' and str(meta.get('step_status') or '').lower()
-                  not in {'canceled', 'cancelled'} and not meta.get('canceled_by_coordinator')):
-                succeeded = True
+                signature = extract_failure_signature(result, status=status)
+                external = self._external_ops_failure(
+                    dict(result, side_effect_class=result.get('side_effect_class') or role.get('side_effect_class')),
+                    status, signature)
+                # A meaningful external fact must not collapse to the generic empty key.
+                if external and signature['category'] == 'generic_fail' and signature['label'] not in {
+                    '', '环境故障', '环境阻塞', '外部环境阻塞'}:
+                    signature = dict(signature, key=_signature_key(signature['label']))
+                signature = {key: compliance_sanitizer.redact_compliance_refs(value)
+                             if isinstance(value, str) else value for key, value in signature.items()}
+                failed.append((role, result, signature, external))
+            elif status != 'waiting' and str(meta.get('step_status') or '').lower() not in {
+                    'canceled', 'cancelled'} and not meta.get('canceled_by_coordinator'):
+                self.reset_workspace_ops()
+                return
+        if not failed:
+            return
+        external_only = all(item[3] for item in failed)
+        previous = self.workspace_ops_last_signature
+        # A repeated blocker anywhere in a parallel wave must not be hidden by another new one.
+        repeated = next((item for item in failed if failure_signatures_match(previous, item[2])), None)
+        current = (repeated or next((item for item in failed if not item[3]), failed[0]))[2]
+        progressive = (self.workspace_ops_external_only and external_only and previous
+                       and not repeated and self.workspace_unchanged_ops_failures < 2)
         self.workspace_unchanged_ops_failures = (
-            0 if succeeded else self.workspace_unchanged_ops_failures + failures
-        )
-        if succeeded:
-            self.workspace_ops_baseline = None
+            1 if progressive else self.workspace_unchanged_ops_failures + 1)
+        self.external_ops_blocker_streak = (
+            self.external_ops_blocker_streak + 1 if external_only else 0)
+        self.workspace_ops_external_only = external_only
+        self.workspace_ops_last_signature = {
+            key: compliance_sanitizer.redact_compliance_refs(value) if isinstance(value, str) else value
+            for key, value in current.items()}
+        for role, result, _, _ in failed:
+            entry = stall_trace_entry(self._round_number(), role, 'fail', result)
+            self._append_trace(self.workspace_ops_trace, self._redact_workspace_trace(entry))
+
+    def workspace_ops_blocked(self):
+        return self.workspace_unchanged_ops_failures >= 2 or (
+            self.workspace_ops_external_only and self.limit > 0
+            and self.external_ops_blocker_streak >= max(self.limit, 4))
+
+    def workspace_ops_reason(self):
+        count = (self.external_ops_blocker_streak if self.workspace_ops_external_only
+                 else self.workspace_unchanged_ops_failures)
+        if self.workspace_ops_external_only:
+            reason = (f'连续 {count} 轮运维/核查均遇到外部阻塞未能继续（无需改动本地代码），'
+                      '已暂停等待你决定下一步怎么处理。')
+            if self.workspace_ops_trace:
+                reason += '最近卡在：' + self.workspace_ops_trace[-1]['summary']
+        else:
+            reason = (f'连续 {count} 轮验证均未通过且代码尚未修改，为避免原地空转已自动暂停；'
+                      '请先修复问题，或直接回复说明外部阻塞。')
+        return compliance_sanitizer.redact_compliance_refs(reason)
 
     def observe_wave(self, steps, passed_acceptance_count) -> bool:
         """Record completed delegation steps and report whether their wave advanced."""
@@ -1357,27 +1447,46 @@ class ConvergenceTracker:
             and unit.get('stall_count', 0) >= 2
         )
 
-    def should_block_redundant_ops_retry(self, role, *, action_mode=None):
+    def should_block_redundant_ops_retry(self, role, *, action_mode=''):
         """Hard stop after two unchanged ops failures, independent of role/slice/nudges."""
-        return (teams.normalize_action_mode(action_mode) == 'ops'
-                and self.workspace_unchanged_ops_failures >= 2)
+        if role['id'] in self.implicit_ops_nudge_roles:
+            return False
+        if action_mode == '':
+            _, unit = self._find_unit(role['id'], None, [], dispatch=True)
+            return role['id'] not in self.redundant_ops_nudge_roles and (
+                self.workspace_ops_blocked() or self._redundant_ops(unit))
+        return teams.normalize_action_mode(action_mode) == 'ops' and self.workspace_ops_blocked()
 
     def mark_redundant_ops_nudged(self, role_id):
         if role_id:
             self.redundant_ops_nudge_roles.add(str(role_id))
+            if role_id in self._implicit_ops_nudge_candidates:
+                self.implicit_ops_nudge_roles.add(str(role_id))
 
     def should_soft_nudge(self, role, *, action_mode=None, slice_label=None, scope_paths=None, brief=''):
         """Ask the coordinator to change strategy once before the hard pause threshold."""
         label, paths = self._work_range(slice_label, scope_paths)
         key, unit = self._find_unit(role['id'], label, paths, dispatch=True)
         mode = teams.normalize_action_mode(action_mode if action_mode is not None else role.get('action_mode'))
-        if mode == 'ops' and self.workspace_unchanged_ops_failures >= 2:
+        progressive_external = (mode == 'ops' and self.workspace_ops_external_only
+                                and self.workspace_unchanged_ops_failures == 1)
+        if (mode == 'ops' and self.workspace_ops_blocked()
+                and action_mode is not None):
             return {
-                'stall_kind': 'role_stall', 'stall_count': self.workspace_unchanged_ops_failures,
+                'stall_kind': 'role_stall', 'stall_count': (self.external_ops_blocker_streak
+                    if self.workspace_ops_external_only else self.workspace_unchanged_ops_failures),
                 'work_unit_key': key, 'redundant_ops_retry': True,
-                'reason': '工作区连续两轮 ops 失败且无文件或提交变化；请披露外部阻塞或先改码再测。',
+                'reason': self.workspace_ops_reason(), 'external_ops_blocker': self.workspace_ops_external_only,
             }
-        stalls = tuple(self._dispatch_stalls(role, slice_label, scope_paths, mode, brief))
+        if (action_mode is None and mode == 'ops' and self._redundant_ops(unit)
+                and not progressive_external and not unit.get('soft_nudged')
+                and role['id'] not in self.redundant_ops_nudge_roles):
+            # Compatibility-only callers omit action_mode; runtime dispatch always supplies it.
+            self._implicit_ops_nudge_candidates.add(role['id'])
+            return {'stall_kind': 'role_stall', 'stall_count': unit['stall_count'],
+                    'work_unit_key': key, 'redundant_ops_retry': True, 'reason': self.workspace_ops_reason()}
+        stalls = tuple(item for item in self._dispatch_stalls(role, slice_label, scope_paths, mode, brief)
+                       if not (progressive_external and item[0] == 'role_stall' and item[3] is unit))
         if self.limit > 0 and any(count >= self.limit for _, count, _, _, _ in stalls):
             return None
         if self.limit < 3:
@@ -1418,6 +1527,8 @@ class ConvergenceTracker:
             self.role_last_step.setdefault(rid, {}).setdefault('work_unit_key', key)
             if self._redundant_ops(unit):
                 self.redundant_ops_nudge_roles.add(rid)
+                if nudge is None:
+                    self.implicit_ops_nudge_roles.add(rid)
         blocker = self.env_blocker_states.get(rid)
         if (blocker and blocker['streak'] >= max(2, self.limit - 1)
                 and (not nudge or (kind == 'role_stall' and target is None))):
@@ -1434,7 +1545,17 @@ class ConvergenceTracker:
                      after_soft_nudge=False):
         if self.limit <= 0:
             return None
+        mode = teams.normalize_action_mode(action_mode if action_mode is not None else role.get('action_mode'))
+        if mode == 'ops' and self.workspace_ops_external_only:
+            if self.workspace_ops_blocked():
+                return 'role_stall', self.external_ops_blocker_streak, self.workspace_ops_reason()
+        progressive_external = (mode == 'ops' and self.workspace_ops_external_only
+                                and self.workspace_unchanged_ops_failures == 1)
+        label, paths = self._work_range(slice_label, scope_paths)
+        _, unit = self._find_unit(role['id'], label, paths, dispatch=True)
         for kind, count, reason, state, key in self._dispatch_stalls(role, slice_label, scope_paths, action_mode, brief):
+            if progressive_external and kind == 'role_stall' and state is unit:
+                continue
             if count >= self.limit:
                 return kind, count, reason
             if after_soft_nudge and count == self.limit - 1 and self.limit >= 3 and state.get('soft_nudged'):
@@ -1448,8 +1569,10 @@ class ConvergenceTracker:
         return None
 
     def stall_trace_for(self, role, stall_kind, *, slice_label=None, scope_paths=None):
+        if stall_kind == 'role_stall' and self.workspace_ops_blocked() and self.workspace_ops_trace:
+            return list(self.workspace_ops_trace)
         if stall_kind == 'rework_loop':
-            return list(self._strongest_rework_bucket(slice_label, scope_paths).get('trace', ()))
+            return list(self._strongest_rework_bucket(slice_label, scope_paths).get('trace') or ())
         rid = role['id']
         if stall_kind == 'role_stall':
             blocker = self.env_blocker_states.get(rid, {})
@@ -1457,19 +1580,20 @@ class ConvergenceTracker:
                 blocker.get('streak', 0) >= self.limit
                 or (blocker.get('soft_nudged') and blocker.get('streak') == self.limit - 1)
             ):
-                return list(blocker['trace'])
+                return list(blocker.get('trace') or self.workspace_ops_trace)
             if not (slice_label or scope_paths):
-                return list(self.role_traces.get(rid, ()))
+                return list(self.role_traces.get(rid) or self.workspace_ops_trace)
         if stall_kind == 'external_wait_stall' and not (slice_label or scope_paths):
             probe = self.probe_states.get(rid)
             if probe and (
                 probe['stall_count'] >= self.limit > 0
                 or (self.limit >= 3 and probe.get('soft_nudged') and probe['stall_count'] == self.limit - 1)
             ):
-                return list(probe['trace'])
+                return list(probe.get('trace') or ())
         label, paths = self._work_range(slice_label, scope_paths)
         _, unit = self._find_unit(rid, label, paths, dispatch=True)
-        return list(unit.get('trace') or (() if label or paths else self.role_traces.get(rid, ())))
+        trace = unit.get('trace') or (() if label or paths else self.role_traces.get(rid, ()))
+        return list(trace or (self.workspace_ops_trace if stall_kind == 'role_stall' else ()))
 
 
 def _unit_scopes_overlap(left, right):
