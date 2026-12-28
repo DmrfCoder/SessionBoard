@@ -317,6 +317,13 @@ export const EN_US = {
     autonomousCycleSchedule: 'Scheduled runs · {count}',
     autonomousCycleRework: 'Rework · {count}',
   },
+  composer: {
+    maxPhotos: 'Choose up to 8 photos',
+    maxAttachments: 'Choose up to 8 attachments',
+    photoPicker: 'Choose photos or videos from your library',
+    uploadingVideo: 'Uploading video…',
+    uploadingAttachments: 'Uploading attachments…',
+  },
   codeBlock: {
     htmlVisualTitle: 'Interactive HTML diagram',
     htmlVisualFailed: 'Could not load interactive diagram',

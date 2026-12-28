@@ -83,6 +83,7 @@ test('the CSP is strict and matches specification 16.10', () => {
   assert.deepEqual(directives['script-src'], ["'self'"]);
   assert.deepEqual(directives['style-src'], ["'self'"]);
   assert.deepEqual(directives['img-src'], ["'self'", 'blob:', 'data:']);
+  assert.deepEqual(directives['media-src'], ["'self'", 'blob:']);
   assert.deepEqual(directives['frame-src'], ["'self'", 'blob:']);
   assert.deepEqual(directives['connect-src'], ["'self'", 'wss://<relay-host>']);
   for (const name of ['frame-ancestors', 'object-src', 'base-uri', 'form-action']) assert.deepEqual(directives[name], ["'none'"], name);

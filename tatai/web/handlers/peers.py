@@ -15,6 +15,7 @@ from urllib.parse import parse_qs
 
 from tatai.core import nodes as cross_nodes, schedule_store, teams
 from tatai.core.board import board_archived
+from tatai.core.uploads import UPLOADED_SERVABLE_PATH_RE, is_video_id
 from tatai.remote.constants import MAX_REQUEST_BODY, REQUEST_HEADERS
 from tatai.core.board import VIEWER_ID_RE
 from tatai.remote.peer_hub import PeerError
@@ -360,7 +361,9 @@ class PeerHandlers:
                 fwd_headers.append((hname, val))
 
         try:
-            proxy_timeout = 60.0 if inner_path.endswith('/uploads') else 25.0
+            uploaded_media = UPLOADED_SERVABLE_PATH_RE.fullmatch(inner_path) if method == 'GET' else None
+            is_video_download = uploaded_media is not None and is_video_id(uploaded_media.group(2))
+            proxy_timeout = 180.0 if inner_path.endswith('/uploads') or is_video_download else 25.0
             if method == 'POST' and PANEL_RPC_RE.fullmatch(inner_path):
                 proxy_timeout = 120.0
             status, resp_headers, resp_body = hub.proxy_http(

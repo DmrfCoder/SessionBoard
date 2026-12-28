@@ -36,7 +36,7 @@ from tatai.core.permissions import board_approvals, board_permissions
 from tatai.core.runner_identity import validate_hook_runner_claims
 from tatai.core.prompts import with_reply_style, with_visual_guidance, append_referenced_sessions_prompt, clean_automatic_title, editable_prompt, image_prompt
 from tatai.core.session_refs import SessionRefError, build_referenced_sessions_context, resolve_launch_references
-from tatai.core.uploads import adopt_draft_images, claude_can_read_upload, draft_images
+from tatai.core.uploads import adopt_draft_images, claude_can_read_upload, draft_images, readable_upload_paths, is_video_id
 from tatai.core.workspace import chat_folder
 from tatai.hosts.claude.hooks import claude_stop_output, claude_unanswered_output, mark_claude_stopped
 from tatai.hosts.claude.state import claude_prefs, claude_stops, claude_waits
@@ -242,7 +242,7 @@ class ClaudeHandlers:
                     respond(400, {'error': '请选择个人目录下的项目'})
                     return
                 trust_now = True
-        title = (prompt or '查看图片').splitlines()[0][:120]
+        title = (prompt or ('查看视频' if images and all(is_video_id(p.name) for p in images) else '查看图片')).splitlines()[0][:120]
         project_name = Path(root).name if root else '本地任务'
         if launch:
             root = launch.prepare(root, 'claude', title, channel='cli', uses_claude=True,
@@ -296,7 +296,7 @@ class ClaudeHandlers:
                 title=title[:80],
                 model=model,
                 effort=effort,
-                readable=paths,
+                readable=readable_upload_paths(paths),
                 upload_dirs=[tatai.paths.UPLOADS_DIR / session_id],
                 usage_path=tatai.paths.CLAUDE_USAGE_PATH,
                 permission_tier=tier,

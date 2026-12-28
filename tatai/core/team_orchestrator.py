@@ -71,6 +71,7 @@ from tatai.core.approvals.policy import ASK as TIER_ASK, TURBO as TIER_TURBO
 from tatai.core.ids import SESSION_ID_RE, UUID_TEXT
 from tatai.core.observed import persist_observed
 from tatai.core.permissions import board_approvals, board_permissions
+from tatai.core.uploads import readable_upload_paths, attachment_descriptor, is_video_id
 from tatai.core.prompts import (
     editable_prompt, extract_referenced_sessions, image_prompt, public_referenced_sessions,
     strip_prompt_prefixes, with_reply_language,
@@ -4375,7 +4376,7 @@ def _launch_or_resume_claude_worker(
             model=model,
             effort=effort,
             read_only=read_only,
-            readable=image_paths or [],
+            readable=readable_upload_paths(image_paths),
             upload_dirs=[paths.UPLOADS_DIR / root_sid],
             usage_path=paths.CLAUDE_USAGE_PATH,
             permission_tier=tier,
@@ -17800,8 +17801,9 @@ def _format_team_ledger(root_session_id, entries, team_cfg, include_question_car
                 continue
             if img_ids:
                 msg['images'] = [
-                    {'url': f'/api/sessions/{root_session_id}/uploads/{iid}', 'alt': iid}
-                    for iid in img_ids
+                    (attachment_descriptor(root_session_id, iid, i + 1) if is_video_id(iid)
+                     else {'url': f'/api/sessions/{root_session_id}/uploads/{iid}', 'alt': iid})
+                    for i, iid in enumerate(img_ids)
                     if isinstance(iid, str) and iid
                 ]
             messages.append(msg)

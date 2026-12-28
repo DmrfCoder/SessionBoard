@@ -1,3 +1,31 @@
+// Video cards load only a small poster. Original bytes are fetched by the lightbox on demand.
+function videoAttachmentNode(media){
+  const link=document.createElement('a');
+  link.className='attachment attachment-video';link.href=media.url;
+  link.dataset.mediaKind='video';link.dataset.mediaSrc=media.url;link.dataset.mediaAlt=media.alt||'视频';
+  if(media.poster_url)link.dataset.posterUrl=media.poster_url;
+  link.setAttribute('aria-label','播放视频 '+(media.alt||''));
+  const cover=document.createElement('div');cover.className='attachment-video-cover';
+  if(media.poster_url){
+    const poster=document.createElement('img');poster.alt='';poster.decoding='async';poster.loading='lazy';
+    attachManagedImage(poster,link,media.poster_url);cover.append(poster)
+  }
+  const play=document.createElement('span');play.className='attachment-video-play';play.textContent='▶';
+  play.setAttribute('aria-hidden','true');cover.append(play);
+  const badges=document.createElement('span');badges.className='attachment-video-badges';
+  const labels=[];
+  if(media.duration)labels.push(typeof mediaDurationLabel==='function'?mediaDurationLabel(media.duration):Math.round(media.duration)+'s');
+  if(media.size>0)labels.push(media.size>=1024*1024?(media.size/1024/1024).toFixed(1)+' MB':
+    media.size>=1024?Math.ceil(media.size/1024)+' KB':media.size+' B');
+  badges.textContent=labels.join(' · ')||'视频';cover.append(badges);
+  const caption=document.createElement('span');caption.className='attachment-video-caption';caption.textContent=media.alt||'视频';
+  link.append(cover,caption);return link
+}
+
+function isVideoAttachment(media){
+  return media?.kind==='video'||/\.(?:mp4|mov|webm|m4v)(?:[?#]|$)/i.test(media?.url||'')
+}
+
 // Message bubbles, unified tool-step lists, collapsible long outputs, and copy/quote buttons.
 
 const CODE_FOLD_LINES=28,PROCESS_FOLD_LINES=28,TOOL_STEPS_PREVIEW=4;
@@ -1145,6 +1173,7 @@ function messageNode(item,msgKey='',renderContext=null){
       const attachments=document.createElement('div');
       attachments.className='attachments';
       for(const image of item.images){
+        if(isVideoAttachment(image)){attachments.append(videoAttachmentNode(image));continue}
         const link=document.createElement('a');
         link.className='attachment';
         link.target='_blank';
@@ -1289,6 +1318,7 @@ function messageNode(item,msgKey='',renderContext=null){
     const attachments=document.createElement('div');
     attachments.className='attachments';
     for(const image of item.images){
+        if(isVideoAttachment(image)){attachments.append(videoAttachmentNode(image));continue}
       const link=document.createElement('a');
       link.className='attachment';
       link.target='_blank';

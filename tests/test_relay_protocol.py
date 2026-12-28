@@ -51,6 +51,18 @@ SID = '01a13323-1f19-7ec2-af68-1fe2ce0cd6ae'
 T0 = 1000.0
 
 
+class MediaProtocolConstantsTest(unittest.TestCase):
+    def test_media_limits_preserve_version_and_header_contract(self):
+        from tatai.remote import constants as c
+        self.assertEqual(c.MAX_REQUEST_BODY, 64 * 1024 * 1024)
+        self.assertEqual(c.MAX_RESPONSE_BODY, 64 * 1024 * 1024)
+        self.assertEqual(c.SUPPORTED_VERSIONS, (2, 1))
+        self.assertEqual(c.REQUEST_HEADERS_V1, ('accept', 'content-type', 'last-event-id'))
+        self.assertEqual(c.REQUEST_HEADERS_V2, c.REQUEST_HEADERS_V1 + ('accept-encoding', 'if-none-match'))
+        self.assertEqual(c.RESPONSE_HEADERS_V1, ('cache-control', 'content-length', 'content-type', 'retry-after'))
+        self.assertEqual(c.RESPONSE_HEADERS_V2, c.RESPONSE_HEADERS_V1 + ('content-encoding', 'etag'))
+
+
 class FakeRelay:
     """Forwards bytes between in-process device objects and an AgentConnector, like the real relay would."""
 
@@ -781,7 +793,7 @@ class SessionTest(unittest.TestCase):
 
     def test_eight_megabyte_upload_respects_flow_control(self):
         agent, device = session_pair()
-        body = os.urandom(MAX_REQUEST_BODY)
+        body = os.urandom(8 * 1024 * 1024)
         stream = device.open_request('POST', '/api/drafts/%s/uploads' % SID, [('content-type', 'image/png')], len(body))
         device.send_data(stream, body)
         received = bytearray()

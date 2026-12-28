@@ -83,7 +83,7 @@ export async function build({src = SRC} = {}) {
 // Building twice gives identical bytes.
 
 export const SHELL_CSP = [
-  "default-src 'none'", "script-src 'self'", "style-src 'self'", "img-src 'self' blob: data:",
+  "default-src 'none'", "script-src 'self'", "style-src 'self'", "img-src 'self' blob: data:", "media-src 'self' blob:",
   "frame-src 'self' blob:", "connect-src 'self' wss://<relay-host>", "manifest-src 'self'", "object-src 'none'", "base-uri 'none'",
   "form-action 'none'", "frame-ancestors 'none'",
 ].join('; ');

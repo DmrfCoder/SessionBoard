@@ -135,7 +135,10 @@ async function dismissOutbox(item){
     const settledMs=12000;
     entry.until=Date.now()+settledMs;
     setTimeout(()=>{if(dismissedOutboxIds.get(key)===entry)dismissedOutboxIds.delete(key)},settledMs)?.unref?.();
-    if(typeof URL!=='undefined')for(const photo of item.photos||[])URL.revokeObjectURL?.(photo.url);
+    if(typeof URL!=='undefined')for(const photo of item.photos||[]){
+      URL.revokeObjectURL?.(photo.url);
+      if(photo.posterUrl)URL.revokeObjectURL?.(photo.posterUrl)
+    }
     if(response&&visible()&&typeof refreshFollowup==='function')void refreshFollowup({force:true})
   }catch(e){
     dismissedOutboxIds.delete(key);
@@ -162,7 +165,7 @@ function optimisticNode(item){
   const state=document.createElement('span');
   state.className='message-send-state'+(['failed','uncertain'].includes(item.state)?' failed':'');
   const queuedForLater=item.state==='queued'&&(item.willQueue===true||(typeof queuedMessages!=='undefined'&&queuedMessages?.some(row=>row?.request_id===item.requestId)));
-  const sendText=item.state==='creating'?(item.progress||'正在创建会话…'):item.state==='sending'?(item.sendingVisible===false?'':(item.uploadingPhotos?'上传图片中…':'发送中…')):item.state==='queued'?(queuedForLater?'已排队':'发送中…'):item.state==='delivered'?'已送达':item.state==='canceled'?(item.stopped?'已停止':'已取消'):item.state==='moved'?'已转到新会话 →':item.state==='uncertain'?'送达结果待核对：'+item.error:item.state==='sent'?'已发送 · 等待同步':item.state==='failed'?'发送失败：'+(item.error||'请重试'):'';
+  const sendText=item.state==='creating'?(item.progress||'正在创建会话…'):item.state==='sending'?(item.sendingVisible===false?'':(item.uploadingPhotos?(item.uploadProgress||(item.photos?.some(photo=>typeof isVideoMedia==='function'&&isVideoMedia(photo))?'正在上传视频…':'正在上传附件…')):'发送中…')):item.state==='queued'?(queuedForLater?'已排队':'发送中…'):item.state==='delivered'?'已送达':item.state==='canceled'?(item.stopped?'已停止':'已取消'):item.state==='moved'?'已转到新会话 →':item.state==='uncertain'?'送达结果待核对：'+item.error:item.state==='sent'?'已发送 · 等待同步':item.state==='failed'?'发送失败：'+(item.error||'请重试'):'';
   state.textContent=systemTrigger?(sendText||uiText('conversation.systemTriggerPending','待发送')):sendText;
   if(systemTrigger){
     section.className='message system-trigger is-pending'+(isMuted?' is-muted':'');
@@ -258,6 +261,11 @@ function optimisticNode(item){
     const attachments=document.createElement('div');
     attachments.className='attachments';
     for(const photo of item.photos){
+      if(typeof isVideoMedia==='function'&&isVideoMedia(photo)&&typeof videoAttachmentNode==='function'){
+        attachments.append(videoAttachmentNode({url:photo.url,kind:'video',alt:photo.file?.name||'视频',
+          poster_url:photo.serverPosterUrl||photo.posterUrl||'',duration:photo.duration,size:photo.file?.size}));
+        continue
+      }
       const image=document.createElement('img');
       image.src=photo.url;
       image.alt=photo.file.name;
@@ -271,6 +279,10 @@ function optimisticNode(item){
     const attachments=document.createElement('div');
     attachments.className='attachments';
     for(const img of item.images){
+      if(typeof isVideoAttachment==='function'&&isVideoAttachment(img)&&typeof videoAttachmentNode==='function'){
+        attachments.append(videoAttachmentNode(img));
+        continue
+      }
       const link=document.createElement('a');
       link.className='attachment';
       link.target='_blank';

@@ -120,7 +120,7 @@ function createPhotoDraftStore(idbStore=null,{URL:urlApi=(typeof URL!=='undefine
   };
   const revokeList=list=>{
     if(!urlApi||typeof urlApi.revokeObjectURL!=='function')return;
-    for(const item of list||[])if(item?.url)try{urlApi.revokeObjectURL(item.url)}catch(e){}
+    for(const item of list||[])for(const url of [item?.url,item?.posterUrl])if(url)try{urlApi.revokeObjectURL(url)}catch(e){}
   };
   const stash=(key,list)=>{
     if(!key)return;
@@ -146,7 +146,7 @@ function createPhotoDraftStore(idbStore=null,{URL:urlApi=(typeof URL!=='undefine
     const raw=rec?.bytes;
     const isBuf=raw instanceof ArrayBuffer||Object.prototype.toString.call(raw)==='[object ArrayBuffer]';
     const len=isBuf?raw.byteLength:(ArrayBuffer.isView(raw)?raw.byteLength:0);
-    if(!len)return null;
+    if(!len||len>8*1024*1024||!String(rec?.type||'image/png').startsWith('image/')||/\.(mp4|mov|webm|m4v)$/i.test(rec?.name||''))return null;
     const type=String(rec?.type||'image/png');
     const name=String(rec?.name||'photo.png');
     let file=null;
@@ -175,6 +175,7 @@ function createPhotoDraftStore(idbStore=null,{URL:urlApi=(typeof URL!=='undefine
       const snapshot=[...list],records=[];
       try{
         for(const item of snapshot){
+          if(item?.kind==='video'||String(item?.type||item?.file?.type||'').startsWith('video/')||/\.(mp4|mov|webm|m4v)$/i.test(item?.file?.name||'')||item?.file?.size>8*1024*1024)continue;
           const bytes=await readBytes(item?.file);
           if(!bytes||!bytes.byteLength)continue;
           records.push({bytes,name:String(item?.file?.name||'photo.png'),type:String(item?.type||item?.file?.type||'image/png')})

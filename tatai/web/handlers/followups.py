@@ -386,7 +386,7 @@ class FollowupHandlers:
             sid, request_id, text, provenance = args
             classification = human_inputs.InputClassification(provenance['input_kind'], provenance['source'],
                                                               provenance['provenance_verified'], provenance['principal'])
-        if not classification.provenance_verified:
+        if not classification.provenance_verified or not isinstance(text, str) or not text.strip():
             return None
         return storage.record_human_input_event(getattr(self.server, 'data_dir', None) or paths.DATA_DIR,
             session_id=sid, request_id=request_id or 'hin_' + uuid.uuid4().hex, source=classification.source,

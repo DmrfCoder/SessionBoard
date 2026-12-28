@@ -6,7 +6,8 @@ import re
 from app_questions import answer_display
 
 from tatai.core import worktree_guard
-from tatai.core.uploads import MAX_MESSAGE_IMAGES, uploaded_image_path
+from tatai.core.uploads import MAX_MESSAGE_IMAGES, uploaded_image_path, is_video_id, attachment_descriptor
+from tatai.core.video_media import read_video_meta
 
 BOARD_IMAGES_MARKER = '\n\n<codex-board-images>\n'
 REPLY_LANGUAGE_NOTE = '\n\n<board-reply-language>请使用与上面用户追问相同的语言回复，过程中的进度说明也一样。</board-reply-language>'
@@ -276,6 +277,30 @@ def with_reply_language(text):
 def image_prompt(question, paths, tool='view_image'):
     if not paths:
         return question
+    if any(is_video_id(Path(path).name) for path in paths):
+        items = []
+        for raw in paths:
+            path = Path(raw)
+            item = {'id': path.name, 'path': str(path)}
+            if is_video_id(path.name):
+                item['kind'] = 'video'
+                meta = read_video_meta(path)
+                for key in ('frame_timestamps', 'duration', 'width', 'height', 'has_audio'):
+                    if key in meta:
+                        item[key] = meta[key]
+                for key, suffix in (('keyframes_path', '.frames.jpg'), ('poster_path', '.poster.jpg')):
+                    companion = path.with_suffix(suffix)
+                    if companion.is_file():
+                        item[key] = str(companion)
+            items.append(item)
+        mixed = any(not is_video_id(Path(path).name) for path in paths)
+        default = '请查看并描述附件图片与视频。' if mixed else '请查看并描述附件视频。'
+        guidance = (f'以下是本轮用户上传的媒体附件。禁止使用 {tool} 等读图工具直接读取视频原文件。'
+                    f'请优先使用 {tool} 读取 keyframes_path 关键帧拼图（或 poster_path 封面），'
+                    '结合 frame_timestamps 理解视频，再按需使用视频分析工具或命令检查原视频 path；'
+                    '若没有关键帧或视频分析能力，请明确说明，勿仅凭文件名猜测内容。'
+                    f'图片附件仍使用 {tool} 读取。\n')
+        return (question or default) + BOARD_IMAGES_MARKER + guidance + json.dumps({'images': items}, ensure_ascii=False) + '\n</codex-board-images>'
     payload = {'images': [{'id': Path(path).name, 'path': str(path)} for path in paths]}
     return (question or '请查看并描述附件图片。') + BOARD_IMAGES_MARKER + f'以下是本轮用户上传的图片。请先使用 {tool} 读取这些本机文件，再回答用户：\n' + json.dumps(payload, ensure_ascii=False) + '\n</codex-board-images>'
 
@@ -355,7 +380,7 @@ def _presented_image_prompt(text):
                         path = Path(item['path'])
                         session_id = path.parent.name
                         if path == uploaded_image_path(session_id, item['id']):
-                            images.append({'url': f"/api/sessions/{session_id}/uploads/{item['id']}", 'alt': f'图片 {len(images) + 1}'})
+                            images.append(attachment_descriptor(session_id, item['id'], len(images) + 1))
                     text = visible
                 except (ValueError, KeyError, TypeError, AttributeError):
                     pass

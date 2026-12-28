@@ -284,9 +284,16 @@ async function sendFollowup(item){
   try{
     if(integrator&&(!item.text?.trim()||item.photos?.length||item.imageIds?.length))throw Error('主仓排查仅支持纯文本指令');
     if(!item.imageIds)item.imageIds=[];
-    const upload=photo=>{
+    const upload=(photo,opts)=>{
       if(!sameComputer())throw Error('电脑已切换，请切回原电脑后重试');
-      return Tatai.net.upload('/api/sessions/'+id+'/uploads',photo.file,photo.type)
+      return Tatai.net.upload('/api/sessions/'+id+'/uploads',photo.file,photo.type,{...opts,onProgress:progress=>{
+        opts?.onProgress?.(progress);
+        if(photo.kind==='video'){
+          item.uploadProgress='正在上传视频…'+(progress.total>0?' '+Math.min(100,Math.round(progress.loaded*100/progress.total))+'%':'');
+          const now=Date.now();
+          if(isVisible()&&now-(item._uploadProgressAt||0)>200){item._uploadProgressAt=now;renderConversation()}
+        }
+      }})
     };
     if(typeof uploadPhotosConcurrently==='function'){
       await uploadPhotosConcurrently(item.photos||[],item.imageIds,upload,4,uploadTarget)
@@ -295,7 +302,7 @@ async function sendFollowup(item){
         const photo=item.photos[i];
         const uploaded=await upload(photo);
         const result=await readJson(uploaded);
-        if(!uploaded.ok)throw Error(result.error||'图片上传失败');
+        if(!uploaded.ok)throw Error(uploadProblem(uploaded.status,result));
         if(typeof seedLocalUploadedImage==='function'&&result.image_id){
           const url=(typeof result.url==='string'&&result.url.startsWith('/api/'))?result.url:(typeof sessionUploadImagePath==='function'?sessionUploadImagePath(id,result.image_id):'');
           seedLocalUploadedImage(url,photo.file)
