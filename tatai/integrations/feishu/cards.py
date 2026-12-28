@@ -870,7 +870,7 @@ def confirmation_card(data):
     if mode == 'checkpoint':
         buttons = [
             _button(
-                '确认方案并开始编码' if is_design_confirm else '确认继续执行',
+                '确认继续执行',
                 'primary_filled',
                 value=action_value('confirmation', request_id, 'resume_checkpoint'),
             ),

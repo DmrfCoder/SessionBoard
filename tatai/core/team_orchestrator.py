@@ -13327,6 +13327,7 @@ def _run_dynamic_flow(
         design_confirmed_by_checkpoint = False
         design_gate_reason = ''
 
+    redundant_design_confirm_count = 0
     probe_rejections = min(_PROBE_REJECTION_LIMIT, _safe_nonneg_int((frame or {}).get('probe_rejections')))
 
     def checkpoint_progress():
@@ -13983,12 +13984,28 @@ def _run_dynamic_flow(
             )
             if (not is_frontline_escalatable and structured_wait
                     and structured_wait['payload']['kind'] == 'design_confirm'):
-                checkpoint = dict(checkpoint_progress(), kind='design_confirm',
-                    checkpoint_id=uuid.uuid4().hex[:12],
-                    reason=structured_wait['payload']['summary'],
-                    pending_instruction=current_prompt, dynamic_resume_role_id=current_role['id'])
-                return _record_dynamic_pause_checkpoint(board, root_sid, checkpoint,
-                    role_id=current_role['id'], ledger_text=checkpoint['reason'])
+                if not design_confirmed_by_checkpoint:
+                    checkpoint = dict(checkpoint_progress(), kind='design_confirm',
+                        checkpoint_id=uuid.uuid4().hex[:12],
+                        reason=structured_wait['payload']['summary'],
+                        summary=structured_wait['payload']['summary'], has_pending_wave=False,
+                        user_goal=user_goal, role_mandates=role_mandates, turn_user_text=turn_user_text,
+                        pending_instruction=current_prompt, dynamic_resume_role_id=current_role['id'])
+                    return _record_dynamic_pause_checkpoint(board, root_sid, checkpoint,
+                        role_id=current_role['id'], ledger_text=checkpoint['reason'])
+                redundant_design_confirm_count += 1
+                teams.append_ledger_entry(root_sid, 'system', '已拦截本轮重复确认请求，继续执行。',
+                    role_id=current_role['id'], meta={'kind': 'redundant_design_confirm_blocked',
+                        'count': redundant_design_confirm_count})
+                board.bump_event_seq()
+                if redundant_design_confirm_count <= 2:
+                    current_prompt = (
+                        '用户本轮已确认放行继续执行，禁止重复发起确认卡片或要求用户复读口令。'
+                        '请直接在授权范围内派发执行或直接汇报真实物理阻塞并收口。'
+                    )
+                    continue
+                # Ignore the repeated wait intent and let the ordinary reply settle.
+
             parse_diagnostics = res.get('delegation_diagnostics') or []
             if res.get('blocked_escalations') and not (
                 res['delegations'] or parse_diagnostics or unresolved_delegation_diagnostics
@@ -16302,6 +16319,25 @@ def _resolve_dynamic_turn_entry(cfg, state, *, cur_roles=None, system_trigger=No
     return role_id, role_id == coord_id and coord_id != entry_id
 
 
+def _format_design_confirm_approval_text(checkpoint, note='') -> tuple[str, str]:
+    """Keep the approved operation, rather than inventing a coding instruction."""
+    def compact(value):
+        return ' '.join(str(value or '').split())
+
+    reason = compact(checkpoint.get('reason'))
+    summary = compact(checkpoint.get('summary'))
+    proposal = compact(checkpoint.get('design_proposal'))
+    default_reason = (not reason or reason in {
+        '请确认方案', '请确认后继续', '等待用户确认方案', '等待用户确认',
+    } or ('已完成只读方案规划，等待你确认后派发编码波次' in reason))
+    confirmed_summary = ((proposal or summary) if default_reason else reason)[:280]
+    note = (note or '').strip()
+    approval_text = f"已确认继续执行：{confirmed_summary or note}" if confirmed_summary or note else '已确认，继续执行'
+    if confirmed_summary and note:
+        approval_text += f"\n用户补充：{note}"
+    return approval_text, confirmed_summary
+
+
 def start_team_turn(
     board,
     root_session_id,
@@ -16683,12 +16719,14 @@ def start_team_turn(
                 runtime_bridge.clear_human_recovery_pause(root_session_id)
                 state_updates['checkpoint'] = None
             teams.update_team_state(root_session_id, **state_updates)
-            if resume_checkpoint and checkpoint.get('kind') == 'design_confirm':
+            if checkpoint.get('kind') == 'design_confirm' and (resume_checkpoint or design_reply_intent == 'approve'):
+                approval_text, confirmed_summary = _format_design_confirm_approval_text(checkpoint, note=clean_text)
                 teams.append_ledger_entry(
                     root_session_id,
                     'user_confirmation',
-                    '已确认方案，开始执行编码',
-                    meta={'kind': 'design_confirm_approved', 'checkpoint_id': checkpoint.get('checkpoint_id')},
+                    approval_text,
+                    meta={'kind': 'design_confirm_approved', 'checkpoint_id': checkpoint.get('checkpoint_id'),
+                          **({'confirmed_summary': confirmed_summary} if confirmed_summary else {})},
                 )
             if enable_stage_bypass:
                 teams.append_ledger_entry(
@@ -17018,6 +17056,12 @@ def start_team_turn(
                 if service_restart:
                     restart_context = _build_service_restart_context(board, root_session_id, cp)
                 saved_goal = teams.strip_async_watch_context(cp.get('user_goal') or st.get('last_user_prompt') or '')
+                approval_text, confirmed_summary = ('', '')
+                if cp.get('kind') == 'design_confirm':
+                    approval_text, confirmed_summary = _format_design_confirm_approval_text(
+                        cp, note='' if design_reply_intent == 'approve' else clean_text)
+                    if confirmed_summary and confirmed_summary not in saved_goal:
+                        saved_goal = f"{saved_goal}\n【用户已确认继续执行】：{confirmed_summary}" if saved_goal else approval_text
                 saved_mandates = cp.get('role_mandates') or {}
                 if cp.get('dynamic_resume_role_id'):
                     base_max_hops = max(1, int(cfg.get('max_hops', 12) or 12))
@@ -17051,6 +17095,11 @@ def start_team_turn(
                     )
                     resume_prompt = (cp.get('pending_instruction') or saved_goal or '请继续执行你的职责任务。') + extra
                     coord_id = cp.get('dynamic_coordinator_role_id')
+                    if approval_text and not coord_id:
+                        resume_prompt += (
+                            f"\n\n用户卡片确认：{approval_text}\n"
+                            '请立即在授权范围内执行闭环，严禁再次弹确认卡或让用户复读口令。'
+                        )
                     start_for_resume = dyn_role
                     pending_takeover = cp.get('pending_escalation_takeover')
                     handoff_logged = bool(cp.get('dynamic_handoff_logged', True))
