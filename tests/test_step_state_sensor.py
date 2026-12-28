@@ -3,13 +3,18 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+
 from tatai import paths
 from tatai.core import step_state_sensor as sensor
+from tatai.core import convergence_guard
+from tatai.core.orchestration import cow_worktree
 
 
 EMPTY_DIFF = {'committed_files': [], 'external_worktree_files': [], 'commit_deltas': []}
@@ -18,7 +23,7 @@ EMPTY_DIFF = {'committed_files': [], 'external_worktree_files': [], 'commit_delt
 class StepStateSensorTests(unittest.TestCase):
     def setUp(self):
         fixture = tempfile.TemporaryDirectory(
-            dir=Path(__file__).resolve().parents[1], prefix='.step-state-sensor-',
+            prefix='tower-step-state-sensor-',
         )
         self.addCleanup(fixture.cleanup)
         self.root = Path(fixture.name).resolve()
@@ -68,6 +73,85 @@ class StepStateSensorTests(unittest.TestCase):
     def worktree(self, path, *, base='HEAD'):
         self.git(self.repo, 'worktree', 'add', '--detach', str(path), base)
         return path
+
+    def test_internal_slices_never_attributed_even_when_explicitly_named(self):
+        normal = self.worktree(self.root / 'user-linked')
+        baseline = cow_worktree.capture_anonymous_baseline(str(self.repo))
+        for kind in ('marked-custom', 'tower-dag-cow-', 'tower-parallel-'):
+            for created_during_step in (False, True):
+                with self.subTest(kind=kind, created_during_step=created_during_step):
+                    if kind == 'marked-custom':
+                        slices_root = self.root / ('custom-' + str(created_during_step))
+                    else:
+                        temp = tempfile.TemporaryDirectory(prefix=kind)
+                        self.addCleanup(temp.cleanup)
+                        slices_root = Path(temp.name).resolve()
+                    target = slices_root / 'slice-0'
+                    inputs = dict(instruction_text=f'检查 {target}', scope_paths=[str(target)])
+                    if created_during_step:
+                        before = sensor.capture_step_repo_state(self.repo, **inputs)
+                    item = cow_worktree.spawn_isolated_slice(
+                        baseline, slices_root=str(slices_root), slice_id='slice-0')
+                    self.addCleanup(cow_worktree.cleanup_slices, baseline, [item])
+                    if kind != 'marked-custom':
+                        (Path(item.git_dir) / cow_worktree.COW_SLICE_MARKER).unlink()
+                    self.write(target, 'prior-dirty.txt', 'before')
+                    if not created_during_step:
+                        before = sensor.capture_step_repo_state(self.repo, **inputs)
+                    self.assertNotIn(str(target), before['linked_worktrees'])
+                    self.assertNotIn(str(target), before['explicit_worktrees'])
+                    self.write(target, 'foreign-commit.txt')
+                    sha = self.commit(target)
+                    self.write(target, 'foreign-dirty.txt')
+                    self.write(normal, 'user-dirty.txt', kind + str(created_during_step))
+                    after, registered = sensor._take_snapshot(
+                        self.repo, [str(target)], [str(target), sha])
+                    self.assertNotIn(str(target), after['linked_worktrees'])
+                    self.assertEqual(registered[str(target)], sha)
+                    self.assertIn(str(normal), after['linked_worktrees'])
+                    changes = sensor.diff_step_repo_state(
+                        self.repo, before, **inputs,
+                        clean_reply=f'在 {target} 已提交 {sha} ({sha[:12]})',
+                        step_started_at=time.time() - 1)
+                    self.assertEqual(changes, {
+                        **EMPTY_DIFF,
+                        'external_worktree_files': [str(normal / 'user-dirty.txt')],
+                    })
+                    # Explicit trajectory edit exclusions must not re-admit a slice.
+                    self.assertEqual(sensor.diff_step_repo_state(
+                        self.repo, before, **inputs, clean_reply=sha,
+                        step_started_at=time.time() - 1, excluded_worktrees=[str(target)],
+                        trajectory={'mode': 'shell_or_unknown',
+                                    'external_edited_paths': [str(target / 'foreign-dirty.txt')]}
+                    ), changes)
+                    cow_worktree.cleanup_slices(baseline, [item])
+
+    def test_persisted_slice_pollution_is_filtered_before_convergence(self):
+        polluted = [
+            '/private/var/folders/q1/history/T/tower-dag-cow-old/slice-0/src/a.py',
+            '/var/folders/q1/history/T/tower-parallel-old/slice-1/gone.py (已删除/还原)',
+            '/tmp/tower-dag-cow-old/slice-2',
+            '/private/tmp/tower-parallel-old/slice-3/fetched.md',
+        ]
+        real = ['src/real.py', str(self.root / 'external' / 'real.txt'),
+                '/Users/person/tower-dag-cow-user/slice-0/real.py']
+        result = {
+            'changed_files': [real[0], polluted[0]],
+            'external_changed_files': [*polluted[1:], *real[1:]],
+            'reply_meta': {'tracked_doc_fetch_paths': polluted,
+                           'scoped_changed_files': [real[0], polluted[0]]},
+            'commit_deltas': [{'sha': 'abc', 'worktree': '/tmp/tower-dag-cow-old/slice-4',
+                               'files': ['committed.py']}],
+        }
+        for scoped in (False, True):
+            self.assertEqual(convergence_guard.step_changed_files(result, scoped=scoped), real)
+        self.assertEqual(convergence_guard._without_ephemeral_doc_fetch_changes(
+            [*polluted, *real], tracked=polluted), real)
+        nested_meta = {'reply_meta': {**result['reply_meta'],
+                                     'changed_files': result['changed_files'],
+                                     'external_changed_files': result['external_changed_files'],
+                                     'commit_deltas': result['commit_deltas']}}
+        self.assertEqual(convergence_guard.step_changed_files(nested_meta), real)
 
     def test_clean_checkout_after_commit_reports_all_new_commit_files(self):
         before = sensor.capture_step_repo_state(self.repo)

@@ -7,6 +7,7 @@ import re
 import subprocess
 
 from tatai import paths
+from tatai.core.orchestration import cow_worktree
 
 
 _GIT_TIMEOUT = 1.5
@@ -184,6 +185,8 @@ def _take_snapshot(cwd, scopes, texts, *, previously_explicit=(), excluded_edits
     eligible = {}
     for worktree, head in worktrees.items():
         if worktree == repo_root:
+            continue
+        if cow_worktree.is_cow_slice_worktree(worktree):
             continue
         if worktree in excluded_edits:
             if not excluded_edits[worktree]:

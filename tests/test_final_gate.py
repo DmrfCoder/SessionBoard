@@ -20,6 +20,86 @@ class FinalGateTests(unittest.TestCase):
     def setUp(self):
         self.cfg = teams.daily_dev_preset()
 
+    def test_large_file_evidence_retains_step_and_counts(self):
+        files = [f'engine/path-{i}.py' for i in range(2500)]
+        prompt = final_gate._build_prompt('修复', [], [
+            {'seq': 1, 'role': 'dev', 'reply': '完成', 'changed_files': files[:1000]},
+        ], [], '已完成', changed_files=files)
+        self.assertLessEqual(len(prompt), final_gate.PROMPT_LIMIT)
+        facts = json.loads(prompt.split('\n\n', 1)[1])['objective_facts']
+        self.assertIn('共 2500 项', str(facts['workspace_status']))
+        self.assertEqual(facts['steps'][0]['seq'], 1)
+        self.assertIn('共 1000 项', str(facts['steps'][0]['changed_files']))
+
+    def test_oversized_payload_compacts_deterministically_without_losing_failures(self):
+        draft = '开头结论' + '内容' * 60000 + '结尾验证'
+        args = ('修复', [], [
+            {'seq': 1, 'role': 'qa', 'step_status': 'failed', 'reply': '失败'},
+            {'seq': 2, 'role': 'dev', 'step_status': 'waiting', 'reply': '等待'},
+        ], {'detail': ['状态' * 5000] * 100}, draft)
+        kwargs = dict(user_confirmations=[{'answer': '确认' * 5000}] * 100,
+                      deploy_receipt={'logs': ['记录' * 5000] * 100}, deploy_settled=True,
+                      worktree_deploy_deferred=True, turn_committed=True, current_tree_sha='tree', latest_write_seq=2)
+        prompt = final_gate._build_prompt(*args, **kwargs)
+        self.assertEqual(prompt, final_gate._build_prompt(*args, **kwargs))
+        self.assertLessEqual(len(prompt), final_gate.PROMPT_LIMIT)
+        payload = json.loads(prompt.split('\n\n', 1)[1])
+        self.assertTrue(payload['final_reply'].startswith('开头结论'))
+        self.assertTrue(payload['final_reply'].endswith('结尾验证'))
+        facts = payload['objective_facts']
+        self.assertEqual(facts['unresolved_structural_failures'], [1])
+        self.assertEqual(facts['unresolved_waiting_steps'], [2])
+        self.assertTrue(facts['worktree_deploy_deferred'])
+        self.assertEqual(facts['workspace_status']['current_tree_sha'], 'tree')
+        self.assertTrue(facts['workspace_status']['turn_committed'])
+
+    def test_emergency_budget_accounts_for_json_escaping(self):
+        draft = '开头' + '\n\"\\' * 40000 + '结尾'
+        with patch.object(final_gate, 'PROMPT_LIMIT', 6000):
+            prompt = final_gate._build_prompt('目标' * 5000, [], [], ['状态' * 300] * 2500, draft,
+                                              changed_files=['a.py'] * 2500)
+        self.assertLessEqual(len(prompt), 6000)
+        payload = json.loads(prompt.split('\n\n', 1)[1])
+        self.assertTrue(payload['final_reply'].startswith('开头'))
+        self.assertTrue(payload['final_reply'].endswith('结尾'))
+        self.assertIn('共 2500 项', str(payload['objective_facts']['workspace_status']))
+
+    def test_impossible_budget_is_local_error_without_model_invocation(self):
+        with patch.object(final_gate, 'PROMPT_LIMIT', 10), patch.object(
+            final_gate, 'run_readonly_structured_call',
+        ) as run, patch.object(final_gate.app_server_bridge, 'mark_aiden_model_exhausted') as mark:
+            with self.assertRaises(final_gate.GatePromptError) as caught:
+                final_gate._build_prompt('修复', [], [], [], '完成')
+            self.assertIsInstance(caught.exception, ValueError)
+            diagnostics = {}
+            result = final_gate.evaluate({'host': 'codex', 'model': 'aiden_gw/test'}, '',
+                                         user_goal='修复', items=[], receipts=[], workspace_status=[], draft='完成',
+                                         diagnostics=diagnostics)
+            self.assertTrue(diagnostics['error_detail_tail'])
+            self.assertIn('自动复核输入超过体积上限', diagnostics['error_detail_tail'])
+            self.assertEqual(result['verdict'], 'ERROR')
+            self.assertIs(result['channel_error'], False)
+            run.assert_not_called()
+            mark.assert_not_called()
+
+    def test_company_prompt_error_populates_diagnostics_without_invocation(self):
+        company = next(cfg for cfg in teams.default_seed_presets() if cfg['id'] == 'tiered-dev-company')
+        diagnostics = {}
+        with patch.object(final_gate, '_validate_company_review_target'), patch.object(
+            final_gate, 'PROMPT_LIMIT', 10,
+        ), patch.object(final_gate, 'run_readonly_structured_call') as run, patch.object(
+            final_gate.app_server_bridge, 'mark_aiden_model_exhausted',
+        ) as mark:
+            result = final_gate.evaluate({'host': 'codex', 'model': 'aiden_gw/test'}, '', team_cfg=company,
+                                         user_goal='修复', items=[], receipts=[], workspace_status=[], draft='完成',
+                                         diagnostics=diagnostics)
+        self.assertEqual(result['verdict'], 'ERROR')
+        self.assertIs(result['channel_error'], False)
+        self.assertTrue(diagnostics['error_detail_tail'])
+        self.assertIn('自动复核输入超过体积上限', diagnostics['error_detail_tail'])
+        run.assert_not_called()
+        mark.assert_not_called()
+
     def test_deploy_handoff_distinguishes_waiting_current_and_old_failure(self):
         context = {
             'worktree_deploy_continue_verified': True, 'changed_files': ['engine.py'],

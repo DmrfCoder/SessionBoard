@@ -31,6 +31,10 @@ _PROCESS_TAIL_LIMIT = 1500
 _OMISSION = '\n…（中间省略）…\n'
 
 
+class GatePromptError(ValueError):
+    pass
+
+
 def _object(properties):
     return {'type': 'object', 'properties': properties, 'required': list(properties), 'additionalProperties': False}
 
@@ -426,16 +430,68 @@ def _clip_head_tail(text, limit):
     return text[:head] + _OMISSION + text[-tail:]
 
 
-def _bounded_steps(steps, unresolved):
-    remaining = STEPS_BUDGET
+def _bound_items(items, max_items, *, item_limit=240):
+    items = list(items)
+    total = len(items)
+    if total <= max_items and all(isinstance(item, str) and len(item) <= item_limit for item in items):
+        return items
+    clipped = [_clip_head_tail(str(item), item_limit) for item in items]
+    if total <= max_items:
+        return clipped
+    kept = max(0, max_items) if max_items > 1 else 0
+    head = kept // 2
+    tail = kept - head
+    marker = f'…（省略 {total - kept} 项，共 {total} 项）'
+    return clipped[:head] + [marker] + (clipped[-tail:] if tail else [])
+
+
+def _bound_json_value(value, *, max_str=1200, max_list=40, max_dict=40, depth=0):
+    if isinstance(value, str):
+        return _clip_head_tail(value, max_str)
+    if not isinstance(value, (list, dict)):
+        return value
+    if depth >= 8:
+        return '…（嵌套内容省略）'
+    def bound(item):
+        return _bound_json_value(item, max_str=max_str, max_list=max_list, max_dict=max_dict, depth=depth + 1)
+    if isinstance(value, list):
+        total = len(value)
+        if total <= max_list:
+            return [bound(item) for item in value]
+        kept = max(0, max_list) if max_list > 1 else 0
+        head = kept // 2
+        tail = kept - head
+        return ([bound(item) for item in value[:head]]
+                + [f'…（省略 {total - kept} 项，共 {total} 项）']
+                + ([bound(item) for item in value[-tail:]] if tail else []))
+    pairs = list(value.items())
+    result = {key: bound(item) for key, item in pairs[:max(0, max_dict)]}
+    if len(pairs) > max_dict:
+        key = '…（省略字段）'
+        while key in result:
+            key += '…'
+        result[key] = f'省略 {len(pairs) - max(0, max_dict)} 项，共 {len(pairs)} 项'
+    return result
+
+
+def _bounded_steps(steps, unresolved, *, budget=STEPS_BUDGET):
+    remaining = budget
     selected = []
     # Preserve unresolved failures first, then keep the most recent execution facts.
     ordered = sorted(steps, key=lambda step: (step['seq'] in unresolved, step['seq']), reverse=True)
     for step in ordered:
         limit = 1200 if step.get('failure') or step.get('step_status') == 'waiting' else 700
         row = {**step, 'reply': _clip_head_tail(step['reply'], limit), 'failure': _clip_head_tail(step['failure'], 500)}
+        for key in ('changed_files', 'scope_paths'):
+            if key in row:
+                row[key] = _bound_items(row[key] or (), 24, item_limit=200)
         row = {key: value for key, value in row.items() if key in {'seq', 'role'} or value not in ('', [], None, False)}
         size = len(json.dumps(row, ensure_ascii=False)) + 2
+        if size > budget and any(len(step.get(key) or ()) > 24 for key in ('changed_files', 'scope_paths')):
+            for key in ('changed_files', 'scope_paths'):
+                if key in row:
+                    row[key] = _bound_items(step.get(key) or (), 6, item_limit=160)
+            size = len(json.dumps(row, ensure_ascii=False)) + 2
         if size <= remaining:
             selected.append(row)
             remaining -= size
@@ -464,10 +520,11 @@ def _build_prompt(
             if isinstance(item, dict) and item.get('status', 'active') == 'active' and item.get('text')
         ],
     }
-    workspace = workspace_status if isinstance(workspace_status, dict) else list(workspace_status or ())[:WORKSPACE_LINES]
+    workspace = (_bound_json_value(workspace_status) if isinstance(workspace_status, dict)
+                 else _bound_items(workspace_status or (), WORKSPACE_LINES))
     if turn_committed or changed_files or current_tree_sha or latest_write_seq:
         workspace = {
-            'status': workspace, 'changed_files': list(changed_files or ()),
+            'status': workspace, 'changed_files': _bound_items(changed_files or (), WORKSPACE_LINES),
             'turn_committed': bool(turn_committed), 'current_tree_sha': current_tree_sha,
             'latest_write_seq': latest_write_seq,
         }
@@ -496,9 +553,92 @@ def _build_prompt(
         '隔离区交接与部署生效是不同状态。按最后改动和版本判断回执，同一代码树继承的回执可以采信。'
         '未消解失败要结合任务范围和回复的披露判断，不能自动视为本次改动导致。'
     )
-    prompt = guidance + '\n\n' + json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+    def serialize():
+        return guidance + '\n\n' + json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+
+    facts = payload['objective_facts']
+
+    workspace_source = workspace_status if isinstance(workspace_status, dict) else list(workspace_status or ())
+    if turn_committed or changed_files or current_tree_sha or latest_write_seq:
+        workspace_source = {
+            'status': workspace_source, 'changed_files': list(changed_files or ()),
+            'turn_committed': bool(turn_committed), 'current_tree_sha': current_tree_sha,
+            'latest_write_seq': latest_write_seq,
+        }
+
+    def tighten_workspace(count, item_limit):
+        status = workspace_source
+        if isinstance(status, dict):
+            # These are objective tree/commit facts, not truncatable prose.
+            preserved = {key: status[key] for key in ('turn_committed', 'current_tree_sha', 'latest_write_seq') if key in status}
+            bounded = _bound_json_value(status, max_str=item_limit, max_list=count, max_dict=count)
+            for key in ('status', 'changed_files'):
+                if key in status:
+                    bounded[key] = (_bound_items(status[key], count, item_limit=item_limit)
+                                    if isinstance(status[key], list) else _bound_json_value(
+                                        status[key], max_str=item_limit, max_list=count, max_dict=count))
+            bounded.update(preserved)
+            facts['workspace_status'] = bounded
+        else:
+            facts['workspace_status'] = _bound_items(status, count, item_limit=item_limit)
+
+    def fit_reply(limit):
+        # JSON escaping also consumes budget; fit serialized length, not raw characters.
+        original = payload['final_reply']
+        low, high = 0, min(len(original), max(0, limit))
+        payload['final_reply'] = ''
+        if len(serialize()) > PROMPT_LIMIT:
+            return
+        while low < high:
+            mid = (low + high + 1) // 2
+            payload['final_reply'] = _clip_head_tail(original, mid)
+            if len(serialize()) <= PROMPT_LIMIT:
+                low = mid
+            else:
+                high = mid - 1
+        payload['final_reply'] = _clip_head_tail(original, low)
+
+    prompt = serialize()
     if len(prompt) > PROMPT_LIMIT:
-        raise ValueError('自动复核输入超过体积上限')
+        for key in ('deploy_settled', 'worktree_context', 'prior_verified_tree_snapshot'):
+            facts[key] = _bound_json_value(facts[key])
+        tighten_workspace(20, 160)
+        request['user_confirmations'] = _bound_json_value(request['user_confirmations'][-12:])
+        request['active_constraints'] = _bound_items(request['active_constraints'], 20)
+        prompt = serialize()
+    if len(prompt) > PROMPT_LIMIT:
+        for key in ('original_goal', 'turn_message'):
+            request[key] = _clip_head_tail(request[key], 4000)
+        fit_reply(PROMPT_LIMIT)
+        prompt = serialize()
+    if len(prompt) > PROMPT_LIMIT:
+        # Deterministic emergency budgets scale with the actual envelope, never time or model.
+        scale = max(0, min(1, PROMPT_LIMIT / max(1, len(prompt))))
+        facts['steps'] = _bounded_steps(steps, set(unresolved) | set(waiting), budget=int(STEPS_BUDGET * scale / 2))
+        tighten_workspace(6, 100)
+        request['user_confirmations'] = _bound_json_value(request['user_confirmations'][-4:], max_str=240, max_list=6, max_dict=6)
+        request['active_constraints'] = _bound_items(request['active_constraints'], 6, item_limit=100)
+        for key in ('deploy_settled', 'worktree_context', 'prior_verified_tree_snapshot'):
+            facts[key] = _bound_json_value(facts[key], max_str=240, max_list=6, max_dict=6)
+        for key in ('original_goal', 'turn_message'):
+            request[key] = _clip_head_tail(request[key], int(4000 * scale / 2))
+        payload['final_reply'] = str(draft or '')
+        fit_reply(PROMPT_LIMIT)
+        prompt = serialize()
+    if len(prompt) > PROMPT_LIMIT:
+        facts['steps'] = _bounded_steps(steps, set(unresolved) | set(waiting), budget=0)
+        tighten_workspace(0, 40)
+        for key in ('deploy_settled', 'worktree_context', 'prior_verified_tree_snapshot'):
+            facts[key] = _bound_json_value(facts[key], max_str=40, max_list=0, max_dict=0)
+        request['user_confirmations'] = _bound_json_value(request['user_confirmations'][-1:], max_str=40, max_list=1, max_dict=1)
+        request['active_constraints'] = _bound_items(request['active_constraints'], 0, item_limit=40)
+        for key in ('original_goal', 'turn_message'):
+            request[key] = _clip_head_tail(request[key], max(0, PROMPT_LIMIT // 20))
+        payload['final_reply'] = str(draft or '')
+        fit_reply(PROMPT_LIMIT)
+        prompt = serialize()
+    if len(prompt) > PROMPT_LIMIT:
+        raise GatePromptError('自动复核输入超过体积上限')
     if prompt_meta is not None:
         prompt_meta.update(guidance_chars=len(guidance), prompt_chars=len(prompt))
     return prompt
@@ -523,8 +663,11 @@ def _normalize_result(value, items=()):
     return apply_non_blocking_separation(value)
 
 
-def _review_error(error):
-    return apply_non_blocking_separation({'verdict': 'ERROR', 'summary': '自动复核暂未取得裁决。', 'error': error})
+def _review_error(error, *, channel_error=True):
+    result = apply_non_blocking_separation({'verdict': 'ERROR', 'summary': '自动复核暂未取得裁决。', 'error': error})
+    if channel_error is False:
+        result['channel_error'] = False
+    return result
 
 
 def _claude_result(stdout):
@@ -1298,6 +1441,9 @@ def evaluate(
                     return run_attempt(cand, effective_timeout, telemetry if attempt == 1 else None)
                 except InterruptedError:
                     raise
+                except GatePromptError as exc:
+                    errors.append(_gate_error_detail(exc, cand, attempt))
+                    return _review_error(str(exc)[:300], channel_error=False)
                 except subprocess.TimeoutExpired as exc:
                     telemetry['timed_out'] = True
                     detail = _gate_error_detail(exc, cand, attempt)
@@ -1332,6 +1478,9 @@ def evaluate(
                 return run_attempt(attempt_target, attempt_timeout, telemetry if attempt == 1 else None)
             except InterruptedError:
                 raise
+            except GatePromptError as exc:
+                errors.append(_gate_error_detail(exc, attempt_target, attempt))
+                return _review_error(str(exc)[:300], channel_error=False)
             except subprocess.TimeoutExpired as exc:
                 telemetry['timed_out'] = True
                 detail = _gate_error_detail(exc, attempt_target, attempt)

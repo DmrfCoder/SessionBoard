@@ -1,5 +1,6 @@
 """Exercise company-channel review and distillation entry points without contacting any model service."""
 import os
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -38,6 +39,37 @@ class CompanyChannelGateTests(unittest.TestCase):
             'codex_profile': 'ark-coding-plan',
             'fallback_channels': [],
         }
+
+    def test_prompt_budget_error_never_exhausts_or_falls_back(self):
+        target = final_gate.resolve_gate_target(self.company, '')
+        self.assertTrue(target.get('fallback_targets'))
+        with patch.object(final_gate, 'PROMPT_LIMIT', 10), patch.object(
+            final_gate, 'run_readonly_structured_call',
+        ) as run, patch.object(final_gate.app_server_bridge, 'mark_aiden_model_exhausted') as mark:
+            diagnostics = {}
+            result = final_gate.evaluate(target, '', user_goal='核对', items=[], receipts=[],
+                                         workspace_status=[], draft='完成', diagnostics=diagnostics)
+            self.assertEqual(result['verdict'], 'ERROR')
+            self.assertIs(result['channel_error'], False)
+            self.assertEqual(diagnostics['attempt_count'], 1)
+            self.assertFalse(diagnostics['fallback_used'])
+            run.assert_not_called()
+            mark.assert_not_called()
+
+    def test_remote_failures_remain_channel_errors(self):
+        target = final_gate.resolve_gate_target(self.company, '')
+        for error in (RuntimeError('渠道故障'), subprocess.TimeoutExpired('codex', 10),
+                      json.JSONDecodeError('bad', 'x', 0), ValueError('门禁输出不符合裁决结构')):
+            with self.subTest(error=type(error).__name__), patch.object(
+                final_gate, 'run_readonly_structured_call', side_effect=error,
+            ), patch.object(final_gate.app_server_bridge, 'mark_aiden_model_exhausted'):
+                result = final_gate.evaluate(target, '', user_goal='核对', items=[], receipts=[],
+                                             workspace_status=[], draft='完成')
+                self.assertEqual(result['verdict'], 'ERROR')
+                self.assertIs(result.get('channel_error', True), True)
+        result = final_gate.evaluate(dict(target, company_channel_unavailable='未配置', fallback_targets=[]), '',
+                                     user_goal='核对', items=[], receipts=[], workspace_status=[], draft='')
+        self.assertIs(result.get('channel_error', True), True)
 
     def test_manual_only_role_is_excluded_from_all_company_background_candidates(self):
         manual = next(r for r in self.company['roles'] if r['id'] == 'deepseek')

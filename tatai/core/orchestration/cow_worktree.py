@@ -16,6 +16,73 @@ import tempfile
 from typing import Iterator
 
 
+COW_SLICE_MARKER = 'tower-cow-slice'
+
+
+def is_ephemeral_cow_slice_path(path: str) -> bool:
+    """Recognize current and persisted legacy internal temporary slice paths."""
+    if not isinstance(path, str):
+        return False
+    path = path.removesuffix(' (已删除/还原)')
+    if not path or not os.path.isabs(path):
+        return False
+    parts = Path(os.path.normpath(path)).parts
+    temp_roots = {'/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp'}
+
+    def add_temp_root(value):
+        if value:
+            try:
+                temp_roots.add(os.path.normpath(value))
+                temp_roots.add(os.path.realpath(value))
+            except OSError:
+                pass
+
+    for value in (os.environ.get('TMPDIR'), os.environ.get('TEMP'),
+                  os.environ.get('TMP'), tempfile.tempdir):
+        add_temp_root(value)
+    try:
+        add_temp_root(tempfile.gettempdir())
+    except OSError:
+        # Read-only sandboxes cannot probe for a writable temporary directory.
+        pass
+    for index, part in enumerate(parts[:-1]):
+        if not any(part.startswith(prefix) and len(part) > len(prefix)
+                   for prefix in ('tower-dag-cow-', 'tower-parallel-')):
+            continue
+        if not parts[index + 1].startswith('slice-') or len(parts[index + 1]) <= len('slice-'):
+            continue
+        ancestor = Path(*parts[:index])
+        mac_parts = ancestor.parts[1:]
+        if mac_parts[:1] == ('private',):
+            mac_parts = mac_parts[1:]
+        if (str(ancestor) in temp_roots or
+                (len(mac_parts) >= 5 and mac_parts[:2] == ('var', 'folders')
+                 and mac_parts[-1] == 'T')):
+            return True
+    return False
+
+
+def is_cow_slice_worktree(worktree_path: str) -> bool:
+    """Identify marked slices anywhere, plus legacy slices in temporary roots."""
+    try:
+        root = Path(worktree_path)
+        git_file = root / '.git'
+        if git_file.is_file():
+            for line in git_file.read_text(encoding='utf-8').splitlines():
+                if line.startswith('gitdir:'):
+                    git_dir = line[len('gitdir:'):].strip()
+                    if git_dir:
+                        admin = Path(git_dir)
+                        if not admin.is_absolute():
+                            admin = root / admin
+                        if (admin / COW_SLICE_MARKER).is_file():
+                            return True
+                    break
+    except (OSError, ValueError):
+        pass
+    return is_ephemeral_cow_slice_path(worktree_path)
+
+
 @dataclass(frozen=True)
 class BaselineSnapshot:
     repo_root: str
@@ -157,6 +224,7 @@ def spawn_isolated_slice(baseline: BaselineSnapshot, *, slices_root: str,
     git_dir = ''
     try:
         git_dir = str(_git_path(target, '--git-dir'))
+        Path(git_dir, COW_SLICE_MARKER).write_text('1\n', encoding='utf-8')
         for name in shared_readonly_dirs:
             name = _relative_path(name)
             source = _safe_destination(repo, name)
