@@ -421,7 +421,7 @@ class BrokerPublisher:
     def _publish(self, channel, topic, generation, force=False):
         from tatai.web.inprocess import ResponseTooLarge
         stamp = self._stamp(channel, topic) if topic.name.endswith(':messages') else self._change_seq
-        if topic.oversized and topic.stamp == stamp:
+        if topic.oversized and stamp is not None and topic.stamp == stamp:
             if force:
                 self._pull_error((channel.id, topic.id), generation, BrokerStatus.NOT_FOUND)
             return

@@ -232,6 +232,36 @@ class PublisherTest(unittest.TestCase):
                     self.publisher.flush_once()
                     self.assertEqual(read.call_count, 2)
 
+    def test_oversized_messages_without_stamp_recover_on_cold_pull(self):
+        from tatai.web.inprocess import ResponseTooLarge
+        name = 'session:' + SID + ':messages'
+        self.publisher._stamp_reader = lambda *args: None
+        payload = {'messages': [{'role': 'user', 'text': 'within budget'}]}
+        for error in (ResponseTooLarge(), bc.BrokerBlobTooLarge('broker ciphertext too large')):
+            with self.subTest(error=type(error).__name__):
+                tid = self.demand(name)
+                topic = self.publisher._index[self.channel.id, tid][1]
+                self.publisher._drop_baseline(self.channel, topic)
+                sent, errors = len(self.source.sent), len(self.source.errors)
+                with patch.object(self.publisher, '_read', side_effect=[error, payload]) as read:
+                    self.publisher.on_event(BrokerPullRequested(self.channel.id, tid))
+                    self.publisher.flush_once()
+                    self.assertEqual(read.call_count, 1)
+                    self.assertTrue(topic.oversized)
+                    self.assertIsNone(topic.stamp)
+                    self.assertEqual(len(self.source.sent), sent)
+                    self.assertEqual(self.source.errors[-1],
+                                     (self.channel.id, tid, BrokerStatus.NOT_FOUND))
+                    self.publisher.on_event(BrokerPullRequested(self.channel.id, tid))
+                    self.publisher.flush_once()
+                    self.assertEqual(read.call_count, 2)
+                    self.assertFalse(topic.oversized)
+                    self.assertIsNone(topic.stamp)
+                    self.assertEqual(len(self.source.errors), errors + 1)
+                    self.assertEqual(len(self.source.sent), sent + 1)
+                    self.assertEqual(self.source.sent[-1][4], K.SNAPSHOT)
+                    self.assertEqual(self.decode(self.source.sent[-1]), payload)
+
     def test_oversized_topics_ignore_unrelated_changes_in_jobs_and_warm(self):
         for leaf in ('messages', 'meta'):
             with self.subTest(leaf=leaf):
