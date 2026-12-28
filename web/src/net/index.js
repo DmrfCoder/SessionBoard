@@ -3,3 +3,4 @@
 export {CONNECTING, OPEN, CLOSED, createNet} from './transport.js';
 export {boardPath, pageBase, createDirectTransport} from './direct.js';
 export {ImageCache, createIdbImageStore, isPersistableImagePath} from './images.js';
+export {createIdbVideoStore, isPersistableVideoPath} from './videos.js';

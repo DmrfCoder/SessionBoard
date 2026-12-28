@@ -793,3 +793,77 @@ test('media RPC extends production timeout but keeps explicit short timeouts', a
     controller.abort(); await rejected;
   }
 });
+
+class FakeVideoIndexedDB {
+  constructor() { this.stores=new Map();this.scans=[];this.reads=[];this.writes=[];this.failWrites=0; }
+  open() {
+    const req={};setImmediate(()=>{
+      if(this.disabled){req.error=Error('disabled');req.onerror?.();return}
+      req.result={objectStoreNames:{contains:n=>this.stores.has(n)},createObjectStore:n=>this.stores.set(n,new Map()),close(){},
+        transaction:(names,mode)=>this.transaction(names,mode)};
+      req.onupgradeneeded?.();req.onsuccess?.();
+    });return req;
+  }
+  transaction(names,mode) {
+    const namesList=Array.isArray(names)?names:[names];
+    const data=new Map(namesList.map(n=>[n,new Map(this.stores.get(n))]));
+    const tx={pending:0,ended:false,objectStore:n=>{
+      assert.ok(data.has(n));const records=data.get(n);
+      const request=work=>{
+        const req={};tx.pending++;setImmediate(()=>{
+          if(tx.ended)return;
+          try{req.result=work();req.onsuccess?.()}catch(error){req.error=tx.error=error;tx.ended=true;req.onerror?.();tx.onerror?.();tx.onabort?.();return}
+          tx.pending--;finish();
+        });return req;
+      };
+      return {get:key=>request(()=>{this.reads.push(n);return structuredClone(records.get(key))}),
+        put:(value,key)=>request(()=>{
+          this.writes.push(n);
+          if(this.failWrites>0){this.failWrites--;throw Object.assign(Error('quota'),{name:'QuotaExceededError'})}
+          records.set(key,structuredClone(value));return key;
+        }),delete:key=>request(()=>records.delete(key)),
+        openCursor:()=>{
+          this.scans.push(n);let items;const req={};let i=0;
+          const step=()=>{tx.pending++;setImmediate(()=>{
+            if(tx.ended)return;
+            items??=[...records];const item=items[i++];req.result=item?{key:item[0],value:structuredClone(item[1]),continue:step}:null;
+            req.onsuccess?.();tx.pending--;finish();
+          })};step();return req;
+        }};
+    },abort(){tx.ended=true;tx.onabort?.()}};
+    const finish=()=>{setImmediate(()=>{
+      if(tx.ended||tx.pending)return;tx.ended=true;
+      if(mode==='readwrite')for(const [n,records]of data)this.stores.set(n,records);
+      tx.oncomplete?.();
+    })};finish();return tx;
+  }
+}
+
+
+test('leader and follower hit persistent video bytes locally, without RPC or remote fetch', async (t) => {
+  const old=globalThis.indexedDB;
+  const idb=new FakeVideoIndexedDB();globalThis.indexedDB=idb;
+  t.after(()=>{globalThis.indexedDB=old});
+  const {createIdbVideoStore}=await import('../web/src/net/videos.js');
+  const path='/api/sessions/12345678-1234-1234-1234-123456789abc/uploads/abcdefghijklmnopqrstuvwx.mp4';
+  await createIdbVideoStore({indexedDB:idb}).put(path,new Blob(['local'],{type:'video/mp4'}));
+  const {tab,requests}=makeFixture(t);
+  const a=tab('A'),b=tab('B');a.connection.start('one');b.connection.start('one');
+  await until(()=>b.connection.status.state==='connected','follower not connected');
+  let rpc=0;
+  for(const page of [a,b]){
+    const send=page.win.BroadcastChannel.prototype.postMessage;
+    page.win.BroadcastChannel.prototype.postMessage=function(message){if(message.type==='rpc')rpc++;return send.call(this,message)};
+  }
+  const count=requests.length;
+  for(const page of [a,b]){
+    const net=createNet(page.transport);
+    assert.match(await net.loadVideo(path),/^blob:/);
+    assert.ok(net.peekVideo(path));
+    page.transport.dispose();
+  }
+  assert.equal(requests.length,count);assert.equal(rpc,0);
+  assert.equal(idb.stores.get('blobs').has(path),true);
+  const source=readFileSync('web/src/remote/tab-relay.js','utf8');
+  assert.match(source,/createTransport\(\{connection, videoStore: null/);
+});

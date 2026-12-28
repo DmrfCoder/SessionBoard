@@ -303,9 +303,10 @@ async function sendFollowup(item){
         const uploaded=await upload(photo);
         const result=await readJson(uploaded);
         if(!uploaded.ok)throw Error(uploadProblem(uploaded.status,result));
-        if(typeof seedLocalUploadedImage==='function'&&result.image_id){
+        if((typeof seedLocalUploadedMedia==='function'||typeof seedLocalUploadedImage==='function')&&result.image_id){
           const url=(typeof result.url==='string'&&result.url.startsWith('/api/'))?result.url:(typeof sessionUploadImagePath==='function'?sessionUploadImagePath(id,result.image_id):'');
-          seedLocalUploadedImage(url,photo.file)
+          if(typeof seedLocalUploadedMedia==='function')seedLocalUploadedMedia(url,photo.file);
+          else seedLocalUploadedImage(url,photo.file)
         }
         item.imageIds.push(result.image_id)
       }

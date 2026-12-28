@@ -1,3 +1,4 @@
+import {isPersistableVideoPath} from './videos.js';
 // The transport: how the page reaches the board's backend. Every request, event stream, image address
 // and upload of the page goes through one (web/README.md, "传输层").
 //
@@ -86,11 +87,11 @@ export function createNet(initial) {
   };
 }
 
-// Video bytes are intentionally memory-only. Each transport owns a separate bounded LRU.
-export function createVideoCache({urlApi = globalThis.URL, maxEntries = 3, maxBytes = 128 * 1024 * 1024} = {}) {
+// Each transport owns a bounded memory LRU; remote owner pages may also persist bytes.
+export function createVideoCache({urlApi = globalThis.URL, maxEntries = 3, maxBytes = 128 * 1024 * 1024, store = null} = {}) {
   const entries = new Map();
   let size = 0, disposed = false;
-  const evict = path => {
+  const remove = path => {
     const entry = entries.get(path);
     if (!entry) return false;
     entries.delete(path);
@@ -106,20 +107,32 @@ export function createVideoCache({urlApi = globalThis.URL, maxEntries = 3, maxBy
       entries.set(path, entry);
       return entry.url;
     },
-    seed(path, blob) {
+    seed(path, blob, {persist = true} = {}) {
       if (disposed || !blob || !blob.size || blob.size > maxBytes) return null;
       const existing = entries.get(path);
       if (existing?.blob === blob) {
         entries.delete(path); entries.set(path, existing); return existing.url;
       }
-      evict(path);
+      remove(path);
       const url = urlApi.createObjectURL(blob);
       entries.set(path, {url, size: blob.size, blob});
       size += blob.size;
-      while (entries.size > maxEntries || size > maxBytes) evict(entries.keys().next().value);
+      while (entries.size > maxEntries || size > maxBytes) remove(entries.keys().next().value);
+      if (persist && store && isPersistableVideoPath(path)) {
+        try { Promise.resolve(store.put(path, blob)).catch(() => {}); } catch {}
+      }
       return url;
     },
-    evict,
-    dispose() { disposed = true; for (const path of entries.keys()) evict(path); },
+    get disposed() { return disposed; },
+    async loadPersisted(path) {
+      if (disposed || !store || !isPersistableVideoPath(path)) return null;
+      try { return await store.get(path); } catch { return null; }
+    },
+    evict(path) {
+      const removed = remove(path);
+      try { if (store?.delete) Promise.resolve(store.delete(path)).catch(() => {}); } catch {}
+      return removed;
+    },
+    dispose() { disposed = true; for (const path of entries.keys()) remove(path); },
   };
 }
