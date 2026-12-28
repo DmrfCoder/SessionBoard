@@ -165,6 +165,28 @@ def _desktop_question_is_current(board, session_id, task, step_index):
     )
 
 
+def _desktop_native_question_event(event):
+    return not any(event.get(key) for key in (
+        'subagent', 'isolated_background', 'isolated_foreign_root', 'ephemeral',
+        'is_child_continuation', 'cli_runner', '_desktop_isolated_background',
+    ))
+
+
+def _desktop_question_turn(event, task):
+    identity = hook_protocol.host_turn_identity(event)
+    return identity or task.get('_desktop_question_turn')
+
+
+def _stash_desktop_question_context(board, root_sid, context, *, turn_id=None):
+    if not isinstance(context, str) or not context.strip():
+        return
+    tracker = hook_protocol.desktop_question_tracker(board)
+    key = ('antigravity', root_sid)
+    previous = tracker.consume_context(key, turn_id=turn_id)
+    contexts = list(dict.fromkeys(value for value in (previous, context) if value))
+    tracker.stash_context(key, '\n\n'.join(contexts), turn_id=turn_id)
+
+
 def _antigravity_board_driven_turn(board, event, root_sid, task):
     if 'board_driven_turn' in event:
         return event['board_driven_turn']
@@ -388,7 +410,13 @@ class AntigravityHandlers:
             return
         resolved = None
         try:
-            hook_bridge.notify_question_answered(
+            if step_index is None:
+                with self.server.lock:
+                    path = (getattr(self.server, 'antigravity_transcripts', {}) or {}).get(session_id)
+                desktop = antigravity_sessions.pending_desktop_question(path) if path else None
+                if desktop and hook_protocol.canonical_question_key(desktop['questions']) == hook_protocol.canonical_question_key(originals):
+                    step_index = desktop['step_index']
+            receipt = hook_bridge.notify_question_answered(
                 self.server, session_id, group, answers, provider='antigravity',
                 delivery_channel='live_ticket', source='board',
             )
@@ -398,6 +426,21 @@ class AntigravityHandlers:
                 if resolved and live is not None and step_index is not None:
                     live['answered_desktop_question_step'] = step_index
                     live.pop('desktop_awaiting_question', None)
+                if resolved:
+                    tracker = hook_protocol.desktop_question_tracker(self.server)
+                    content_fp = hook_protocol.question_reply_content_fingerprint(
+                        originals, answers, turn_id=((live or {}).get('_desktop_question_turn'),
+                                                    (live or {}).get('_desktop_question_epoch', 0)),
+                    )
+                    aliases = [('desktop-native', step_index)] if step_index is not None else []
+                    if content_fp:
+                        aliases.append(('content', content_fp))
+                    tracker.mark_reported_all(('antigravity', session_id), aliases)
+                    tracker.clear_pending(('antigravity', session_id))
+                    _stash_desktop_question_context(
+                        self.server, session_id, (receipt or {}).get('context'),
+                        turn_id=(live or {}).get('_desktop_question_turn'),
+                    )
         except Exception:
             logging.getLogger(__name__).exception('Unable to submit Antigravity answer for %s', session_id)
         finally:
@@ -563,6 +606,18 @@ class AntigravityHandlers:
                 session_id, task, takeover, step_index, request_id, clean_reply, raw_prompt, envelope,
                 use_app=use_app, question_reply=question_reply,
             )
+            tracker = hook_protocol.desktop_question_tracker(self.server)
+            with self.server.lock:
+                live = self.server.sessions.get(session_id) or {}
+                content_fp = hook_protocol.question_reply_content_fingerprint(
+                    pending_q['questions'], answers,
+                    turn_id=(live.get('_desktop_question_turn'), live.get('_desktop_question_epoch', 0)),
+                )
+            aliases = [('desktop-native', step_index)] if step_index is not None else []
+            if content_fp:
+                aliases.append(('content', content_fp))
+            tracker.mark_reported_all(('antigravity', session_id), aliases)
+            tracker.clear_pending(('antigravity', session_id))
         except Exception as exc:
             with self.server.lock:
                 if takeovers.get(session_id) is takeover:
@@ -1648,6 +1703,8 @@ class AntigravityHandlers:
                 raw,
                 gemini_home=antigravity_sessions.GEMINI_HOME,
             )
+            # Preserve the original isolation claim even if legacy activity handling remaps it.
+            event['_desktop_isolated_background'] = bool(event.get('isolated_background'))
             sid = event['session_id']
             if event.get('isolated_foreign_root'):
                 _prefetch_worktree_overwrite_support(event)
@@ -1794,6 +1851,18 @@ class AntigravityHandlers:
                 event['_prefetched_bound_team'] = (prefetched_cands, bound_team_root, bound_team)
             delegation = None
             with self.server.lock:
+                old_task = self.server.sessions.get(root_sid) or {}
+                raw_input = event.get('raw_last_user_input') or ''
+                raw_fp = hook_protocol.prompt_fingerprint(raw_input) if raw_input.strip() else None
+                old_fp = old_task.get('_last_hook_raw_input_fp')
+                old_turn = old_task.get('_desktop_question_turn')
+                host_turn = hook_protocol.host_turn_identity(event)
+                event['_desktop_new_user_turn'] = bool(event['hook_event_name'] == 'PreInvocation' and (
+                    (raw_fp and old_fp and raw_fp != old_fp)
+                    or (host_turn and old_turn and host_turn[0] == old_turn[0] and host_turn != old_turn)
+                    or old_task.get('status') in {'completed', 'failed', 'stopped'}
+                    or (not old_task and raw_fp and event.get('invocation_num') in {None, 1})
+                ))
                 _correlate_antigravity_app_input(self.server, event, root_sid)
                 launches = antigravity_launches(self.server)
                 launch_info = launches.get(launch_id) if launch_id else next(
@@ -1844,6 +1913,9 @@ class AntigravityHandlers:
                 else:
                     hook_bridge.mark_board_stop(self.server, event, antigravity_stops(self.server))
             if takeover_stop:
+                tracker = hook_protocol.desktop_question_tracker(self.server)
+                tracker.clear_pending(('antigravity', root_sid))
+                tracker.clear_context(('antigravity', root_sid))
                 self.send_json(200, {'output': antigravity_queue.allow_stop_output(), 'wait': None,
                                      'session_id': root_sid})
                 return
@@ -1863,6 +1935,7 @@ class AntigravityHandlers:
                             launch_info['delegation_response'] = response
                             launch_info['delegation_notified_sid'] = root_sid
             prefetched_title = self._prefetch_antigravity_title(event)
+            self._prepare_desktop_question_receipt(event, root_sid)
             reservation = None
             questions = []
             tool_input = event.get('tool_input')
@@ -1888,6 +1961,12 @@ class AntigravityHandlers:
                             })
             try:
                 policy = {} if event.get('isolated_background') else hook_bridge.request_policy(self.server, event)
+                if (event['hook_event_name'] == 'PreToolUse' and event.get('tool_name') != 'ask_question'
+                        and _desktop_native_question_event(event)
+                        and (policy.get('block') or policy.get('stop_reason')
+                             or hook_protocol.desktop_question_tracker(self.server).get_pending(('antigravity', root_sid)))):
+                    if self._recover_desktop_question_receipt(event, root_sid):
+                        policy = hook_bridge.request_policy(self.server, event)
                 policy_block = bool(policy.get('block') or (
                     event['hook_event_name'] == 'PreToolUse' and policy.get('stop_reason')
                 ))
@@ -1931,7 +2010,34 @@ class AntigravityHandlers:
                 if pending_pre is not None:
                     output = self._resolve_preinvocation_injection(event, *pending_pre)
                 if wait is None:
+                    if event.get('_desktop_injected_context') == policy.get('context') and policy.get('context'):
+                        policy = {key: value for key, value in policy.items() if key != 'context'}
                     output = hook_bridge.merge_output(event, output, policy)
+                if (event['hook_event_name'] == 'PreToolUse' and questions and wait is None
+                        and _desktop_native_question_event(event) and output
+                        and not hook_bridge._blocked(output, 'PreToolUse')
+                        and output.get('continue') is not False):
+                    with self.server.lock:
+                        task = self.server.sessions.get(root_sid) or {}
+                        turn = _desktop_question_turn(event, task)
+                        step = event.get('step_idx')
+                    if event.get('transcript_path'):
+                        pending = antigravity_sessions.pending_desktop_question(event['transcript_path'])
+                        if (pending and hook_protocol.canonical_question_key(pending['questions'])
+                                == hook_protocol.canonical_question_key(questions)):
+                            step = pending.get('planner_step_index', pending.get('step_index'))
+                            if step is None:
+                                step = event.get('step_idx')
+                    hook_protocol.desktop_question_tracker(self.server).remember_pending(
+                        ('antigravity', root_sid), questions, step_index=step, turn_id=turn,
+                    )
+                elif wait is not None and wait.get('kind') == 'question':
+                    hook_protocol.desktop_question_tracker(self.server).clear_pending(('antigravity', root_sid))
+                if event['hook_event_name'] == 'PreInvocation' and _desktop_native_question_event(event):
+                    with self.server.lock:
+                        task = self.server.sessions.get(root_sid)
+                        if task is not None:
+                            task['_desktop_question_turn'] = hook_protocol.host_turn_identity(event)
             finally:
                 if reservation is not None:
                     inflight.release(root_sid, reservation)
@@ -1985,6 +2091,133 @@ class AntigravityHandlers:
         self.server.followups.pop(sid, None)
         event['subagent'] = True
 
+    def _prepare_desktop_question_receipt(self, event, root_sid):
+        """Deliver outside board.lock; only continuation hooks may recover transcript answers."""
+        if not _desktop_native_question_event(event):
+            return
+        tracker = hook_protocol.desktop_question_tracker(self.server)
+        key = ('antigravity', root_sid)
+        name = event['hook_event_name']
+        if ((name == 'Stop' and event.get('fully_idle', True)) or name == 'Interrupt'
+                or event.get('_desktop_new_user_turn')):
+            with self.server.lock:
+                task = self.server.sessions.get(root_sid)
+                if task is not None:
+                    task['_desktop_question_epoch'] = task.get('_desktop_question_epoch', 0) + 1
+            tracker.clear_pending(key)
+            tracker.clear_context(key)
+            return
+        if name == 'PostToolUse' and event.get('tool_name') == 'ask_question':
+            pending = tracker.get_pending(key) or {}
+            tool_input = event.get('tool_input') or {}
+            questions = antigravity_sessions._parse_ask_question_list(tool_input.get('questions')) or pending.get('questions') or []
+            parsed = hook_protocol.parse_antigravity_question_response(event.get('tool_response'), questions)
+            if parsed:
+                step = None
+                tool_step = event.get('step_idx')
+                path = event.get('transcript_path')
+                question_key = hook_protocol.canonical_question_key(parsed[0])
+                recovered = antigravity_sessions.latest_answered_desktop_question(path) if path else None
+                if (recovered and hook_protocol.canonical_question_key(recovered['questions']) == question_key):
+                    step = recovered.get('planner_step_index')
+                    if recovered.get('step_index') is not None:
+                        tool_step = recovered['step_index']
+                if step is None and path:
+                    recovered_pending = antigravity_sessions.pending_desktop_question(path)
+                    if (recovered_pending and hook_protocol.canonical_question_key(recovered_pending['questions'])
+                            == question_key):
+                        step = recovered_pending.get('planner_step_index', recovered_pending.get('step_index'))
+                if step is None:
+                    step = pending.get('step_index')
+                if step is None:
+                    step = event.get('step_idx')
+                if step is None:
+                    step = question_key
+                self._report_desktop_question_receipt(event, root_sid, {
+                    'planner_step_index': step, 'step_index': tool_step,
+                    'questions': parsed[0], 'answers': parsed[1],
+                })
+                return
+            self._recover_desktop_question_receipt(event, root_sid)
+        elif name == 'PreInvocation':
+            self._recover_desktop_question_receipt(event, root_sid)
+
+    def _recover_desktop_question_receipt(self, event, root_sid):
+        if not _desktop_native_question_event(event) or event.get('_desktop_new_user_turn'):
+            return False
+        with self.server.lock:
+            path = event.get('transcript_path') or (getattr(self.server, 'antigravity_transcripts', {}) or {}).get(root_sid)
+        answer = antigravity_sessions.latest_answered_desktop_question(path) if path else None
+        return bool(answer and self._report_desktop_question_receipt(event, root_sid, answer))
+
+    def _report_desktop_question_receipt(self, event, root_sid, answer):
+        if not _desktop_native_question_event(event):
+            return False
+        tracker = hook_protocol.desktop_question_tracker(self.server)
+        key = ('antigravity', root_sid)
+        planner_step = answer['planner_step_index']
+        tool_step = answer.get('step_index')
+        with self.server.lock:
+            task = self.server.sessions.get(root_sid) or {}
+            if (task.get('answered_desktop_question_step') in {
+                    step for step in (planner_step, tool_step) if step is not None}
+                    or active_antigravity_desktop_takeover(self.server, root_sid)
+                    or antigravity_waits(self.server).pending(root_sid, 'question')):
+                return False
+            turn = _desktop_question_turn(event, task)
+            content_fp = hook_protocol.question_reply_content_fingerprint(
+                answer['questions'], answer['answers'],
+                turn_id=(turn, task.get('_desktop_question_epoch', 0)),
+            )
+            task_identity = tuple(task.get(field) for field in (
+                'native_session_id', '_last_hook_raw_input_fp', '_desktop_question_turn', '_desktop_question_epoch',
+            ))
+        aliases = [('desktop-native', planner_step)]
+        if tool_step is not None and tool_step != planner_step:
+            aliases.append(('desktop-native', tool_step))
+        if content_fp:
+            aliases.append(('content', content_fp))
+        reserved = tracker.reserve_report_any(key, aliases)
+        if not reserved:
+            return False
+        try:
+            question_id = f'desktop-native-{planner_step}'
+            group = antigravity_queue.question_group({'id': question_id, 'detail': {'questions': answer['questions']}})
+            result = hook_bridge.notify_question_answered(
+                self.server, root_sid, group, answer['answers'], provider='antigravity',
+                delivery_channel='desktop_native', source='desktop_native',
+                native_session_id=event.get('native_session_id'), cwd=event.get('cwd'),
+                transcript_path=event.get('transcript_path'),
+                is_child_continuation=bool(event.get('is_child_continuation')), cli_runner=bool(event.get('cli_runner')),
+            ) or {}
+            if result.get('_question_answered_delivery_failed'):
+                return False
+            tracker.mark_reported_all(key, reserved)
+            with self.server.lock:
+                live = self.server.sessions.get(root_sid)
+                if task and live is not None and tuple(live.get(field) for field in (
+                    'native_session_id', '_last_hook_raw_input_fp', '_desktop_question_turn', '_desktop_question_epoch',
+                )) != task_identity:
+                    return True
+                tracker.clear_pending(key)
+                _stash_desktop_question_context(self.server, root_sid, result.get('context'), turn_id=turn)
+                if live is not None:
+                    live['answered_desktop_question_step'] = planner_step
+                    live.pop('desktop_awaiting_question', None)
+                    live['needs_input'] = False
+            svc = getattr(self.server, '_feishu_service', None)
+            if svc is not None:
+                try:
+                    svc.notify_question_answered(root_sid)
+                except Exception:
+                    logging.getLogger(__name__).exception('Unable to clear Antigravity question card for %s', root_sid)
+            return True
+        except Exception:
+            logging.getLogger(__name__).exception('Unable to report Antigravity native question for %s', root_sid)
+            return False
+        finally:
+            tracker.release_report_all(key, reserved)
+
     def _resolve_preinvocation_injection(self, event, sid, root_sid, cli_runner):
         """Append the ledger and any CLI/team delta outside board.lock."""
         if cli_runner:
@@ -1993,7 +2226,15 @@ class AntigravityHandlers:
         delta = cli_continuations.consume_unsynced_for_app(root_sid)
         if not delta:
             delta = _teams.consume_worker_delta_for_desktop_hook(root_sid)
-        contexts = [value for value in (goal_context, (delta or {}).get('system_message')) if value]
+        desktop_context = None
+        if _desktop_native_question_event(event):
+            desktop_context = hook_protocol.desktop_question_tracker(self.server).consume_context(
+                ('antigravity', root_sid), turn_id=_desktop_question_turn(event, {}),
+            )
+            event['_desktop_injected_context'] = desktop_context
+        contexts = list(dict.fromkeys(value for value in (
+            goal_context, (delta or {}).get('system_message'), desktop_context,
+        ) if value))
         if not contexts:
             return {}
         # Antigravity's protobuf scrubber panics on systemMessage.metadata.

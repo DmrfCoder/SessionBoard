@@ -593,6 +593,13 @@ def _payload(board, event, provider, host_root):
         team=team_payload, assistant_output=assistant,
         question_reply=event.get('question_reply') or (intent or {}).get('question_reply'),
     )
+    if (event['hook_event_name'] == 'UserPromptSubmit' and provider == 'codex'
+            and (user_input or {}).get('kind') == 'question_answer'
+            and not event.get('question_reply') and not (intent or {}).get('question_reply')):
+        raw = event.get('protocol_prompt')
+        if not isinstance(raw, str):
+            raw = event.get('prompt')
+        payload['question_reply'] = hook_protocol.parse_codex_question_reply_prompt(raw)
     return payload
 
 
@@ -953,7 +960,8 @@ def _legacy_question_prompt(questions, answers):
 
 
 def notify_question_answered(board, session_id, question_group, cleaned_answers, *, provider=None,
-                             delivery_channel, source='board') -> dict:
+                             delivery_channel, source='board', native_session_id=None, cwd=None,
+                             transcript_path=None, is_child_continuation=None, cli_runner=None) -> dict:
     """Synchronously report a structured question receipt through the policy bridge."""
     if _hook_bridge_disabled() or not session_id or not isinstance(question_group, dict) or not isinstance(cleaned_answers, dict):
         return {}
@@ -968,17 +976,25 @@ def notify_question_answered(board, session_id, question_group, cleaned_answers,
     provider = provider or task.get('provider') or 'codex'
     question_id = answer['question_id']
     host_turn_id = question_group.get('turn_id')
+    tracker = hook_protocol.desktop_question_tracker(board)
+    receipt_key = (provider, session_id)
+    dedupe_id = (host_turn_id, question_id)
+    content_fp = hook_protocol.question_reply_content_fingerprint(questions, cleaned_answers, turn_id=host_turn_id)
+    dedupe_ids = [dedupe_id, ('content', content_fp) if content_fp else None]
     identity = [provider, session_id, host_turn_id, question_id, answer['canonical_key']]
     event = {
         'hook_event_name': _QUESTION_ANSWERED,
         'event_id': hook_protocol.prompt_fingerprint(json.dumps(identity)) if question_id else uuid4().hex,
         'provider': provider,
         'session_id': session_id,
-        'native_session_id': task.get('native_session_id') or session_id,
+        'native_session_id': native_session_id if native_session_id is not None else (task.get('native_session_id') or session_id),
         'source': source,
         'input_kind': 'question_answer',
         'question_reply': answer,
-        'cwd': task.get('cwd'),
+        'cwd': cwd if cwd is not None else task.get('cwd'),
+        'transcript_path': transcript_path if transcript_path is not None else (task.get('transcript_path') or task.get('path')),
+        'is_child_continuation': is_child_continuation if is_child_continuation is not None else task.get('is_child_continuation', False),
+        'cli_runner': cli_runner if cli_runner is not None else task.get('cli_runner', False),
         'turn_id': host_turn_id,
     }
     extensions = archive_bridge.hook_extensions()
@@ -989,6 +1005,7 @@ def notify_question_answered(board, session_id, question_group, cleaned_answers,
         except Exception as exc:
             print(f'[hook-policy] WARNING: QuestionAnswered notification failed '
                   f'session_id={session_id!r} provider={provider} error={type(exc).__name__}', file=sys.stderr)
+            result = {'_question_answered_delivery_failed': True}
     if provider == 'codex' and delivery_channel == 'app_server_sync' and any(
         extension.handles('UserPromptSubmit') and not extension.supports_question_answered() for extension in extensions
     ):
@@ -998,10 +1015,14 @@ def notify_question_answered(board, session_id, question_group, cleaned_answers,
                 legacy_result = request_policy(board, dict(
                     event, hook_event_name='UserPromptSubmit', prompt=prompt, _legacy_question_reply=True,
                 ))
+                if not (legacy_result or {}).get('_question_answered_delivery_failed'):
+                    tracker.mark_reported_all(receipt_key, dedupe_ids)
                 return legacy_result or result
             except Exception as exc:
                 print(f'[hook-policy] WARNING: legacy question notification failed '
                       f'session_id={session_id!r} provider={provider} error={type(exc).__name__}', file=sys.stderr)
+    if not result.get('_question_answered_delivery_failed'):
+        tracker.mark_reported_all(receipt_key, dedupe_ids)
     return result
 
 
@@ -1537,6 +1558,8 @@ def request_policy(board, event, *, require_response=False):
                 guard.tool_progress()
             elif name in {'Stop', 'Interrupt'} and (name == 'Interrupt' or not blocked):
                 guard.finish_turn()
+    if name == _QUESTION_ANSWERED and any(not reply.available for _, reply in evaluated):
+        result['_question_answered_delivery_failed'] = True
     return result
 
 

@@ -16,7 +16,7 @@ PROTOCOL_VERSION = 2
 EVENT_QUESTION_ANSWERED = 'QuestionAnswered'
 VALID_INPUT_KINDS = frozenset({'human', 'question_answer', 'team_internal', 'workflow_internal', 'scheduled', 'system', 'bridge_api', 'external_api', 'share_guest'})
 VALID_DELIVERY_CHANNELS = frozenset({
-    'live_ticket', 'desktop_takeover', 'direct_followup', 'app_server_sync', 'app_server_async', 'codex_app_native',
+    'live_ticket', 'desktop_takeover', 'direct_followup', 'app_server_sync', 'app_server_async', 'codex_app_native', 'desktop_native',
 })
 PROMPT_ENTRY_EVENTS = frozenset({'PreInvocation', 'UserPromptSubmit'})
 _TOOL_RESPONSE_LIMIT = 16 * 1024
@@ -245,7 +245,8 @@ def resolve_user_input(board, event, *, host_root, raw_prompt_text):
     if event.get('hook_event_name') == EVENT_QUESTION_ANSWERED or event.get('_legacy_question_reply'):
         return _input('', 'system' if automated_source else 'question_answer', automated_source or source or 'board',
                       trusted_request_id, 'tower_unwrap'), None
-    if native and not trusted_request_id:
+    if native and not trusted_request_id and (event.get('provider') not in {None, 'codex'}
+                                               or not parse_codex_question_reply_prompt(raw)):
         return _input(raw, 'human', 'desktop_native', None, 'host_native'), None
     text, envelope_id, policy, wrapped = _leading_envelope(raw)
     request_id = trusted_request_id or (envelope_id if not native else None)
@@ -265,6 +266,11 @@ def resolve_user_input(board, event, *, host_root, raw_prompt_text):
         return _input(record['raw_text'], kind, automated_source or record['source'], record['request_id'], resolution,
                       has_images=record['has_images'], quote_present=record['quote_present'],
                       provenance_verified=False if automated_source else record.get('provenance_verified', False)), record
+
+    if (not automated_source and event.get('provider') in {None, 'codex'}
+            and parse_codex_question_reply_prompt(raw) is not None):
+        # The envelope is a receipt, not a new human goal. Keep raw only in the event.
+        return _input('', 'question_answer', 'desktop_native', None, 'host_native'), None
 
     visible = strip_reply_style(strip_visual_guidance(text))
     wrapped = wrapped or visible != text
@@ -458,6 +464,27 @@ def _answer_values(value):
     return [item.strip() for item in values if isinstance(item, str) and item.strip()], custom
 
 
+def question_reply_content_fingerprint(questions, answers, *, turn_id=None) -> str | None:
+    """Same-turn answer identity independent of transport IDs and option metadata."""
+    if not isinstance(answers, dict):
+        return None
+    rows = []
+    for index, question in enumerate(questions or ()):
+        if not isinstance(question, dict):
+            continue
+        text = question.get('question') or ''
+        qid = question.get('id') or f'q{index}'
+        values, _ = _answer_values(answers.get(qid, answers.get(text)))
+        normalized = sorted({key for value in values
+                             if (key := _option_match_key(_option_display_label(value)))})
+        if normalized:
+            rows.append([_question_title(question), normalized])
+    if not rows:
+        return None
+    return sha256(json.dumps([turn_id, rows], ensure_ascii=False, separators=(',', ':'))
+                  .encode('utf-8', errors='surrogatepass')).hexdigest()[:24]
+
+
 def build_question_reply(question_id, questions, answers, delivery_channel, *, source='board'):
     if delivery_channel not in VALID_DELIVERY_CHANNELS:
         raise ValueError(f'invalid delivery channel: {delivery_channel}')
@@ -493,6 +520,342 @@ def build_question_reply(question_id, questions, answers, delivery_channel, *, s
         rows.append(row)
     return dict(question_id=question_id, canonical_key=canonical_question_key(questions),
                 delivery_channel=delivery_channel, source=source, answers=rows)
+
+
+_DESKTOP_REJECTED = re.compile(
+    r'用户在会话看板已回答|用户跳过了提问选项卡片|tool call denied|encountered error', re.IGNORECASE,
+)
+
+
+def _desktop_questions(questions):
+    if isinstance(questions, str):
+        try:
+            questions = json.loads(questions)
+        except ValueError:
+            return []
+    if not isinstance(questions, (list, tuple)):
+        return []
+    return [dict(question, id=question.get('id') or f'q{index}')
+            for index, question in enumerate(questions) if isinstance(question, dict)
+            and isinstance(question.get('question'), str) and question['question'].strip()]
+
+
+def _desktop_answers(questions, raw_answers):
+    answers = {}
+    if not isinstance(raw_answers, (dict, list, tuple)):
+        return None
+    for index, question in enumerate(questions):
+        qid = question['id']
+        if isinstance(raw_answers, dict):
+            value = raw_answers.get(qid, raw_answers.get(question['question']))
+        else:
+            value = raw_answers[index] if index < len(raw_answers) else None
+            if isinstance(value, dict) and 'answer' in value:
+                value = value['answer']
+        values, _ = _answer_values(value)
+        if values and not any(_DESKTOP_REJECTED.search(item) for item in values):
+            answers[qid] = value
+    return (questions, answers) if answers else None
+
+
+def _desktop_response(tool_response, questions):
+    """Unwrap common result containers without executing or evaluating host text."""
+    questions = _desktop_questions(questions)
+    for _ in range(8):
+        if isinstance(tool_response, dict):
+            if tool_response.get('error') or tool_response.get('isError') is True:
+                return None, questions
+            questions = _desktop_questions(tool_response.get('questions')) or questions
+            if any(isinstance(tool_response.get(key), str) and _DESKTOP_REJECTED.search(tool_response[key])
+                   for key in ('text', 'content', 'output', 'result')):
+                return None, questions
+            if 'answers' in tool_response:
+                return tool_response['answers'], questions
+            tool_response = next((tool_response[key] for key in ('text', 'content', 'output', 'result')
+                                  if tool_response.get(key) is not None), None)
+        elif isinstance(tool_response, list) and all(isinstance(item, dict) and 'text' in item
+                                                    for item in tool_response):
+            tool_response = '\n'.join(str(item['text']) for item in tool_response)
+        else:
+            break
+    return tool_response, questions
+
+
+def parse_antigravity_question_response(tool_response, questions=()):
+    """Parse native ask_question answers; never accept a board denial as an answer."""
+    response, questions = _desktop_response(tool_response, questions)
+    if isinstance(response, (dict, list, tuple)):
+        return _desktop_answers(questions, response)
+    if not isinstance(response, str) or _DESKTOP_REJECTED.search(response):
+        return None
+    # Timestamp metadata can surround the result. A numbered answer ends at the next
+    # answer or timestamp line, not the next arbitrary newline in a custom answer.
+    matches = list(re.finditer(r'(?m)^\s*A([1-9]\d*)[:：][ \t]*', response))
+    answers = {}
+    for index, match in enumerate(matches):
+        number = int(match.group(1)) - 1
+        if number >= len(questions):
+            continue
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(response)
+        value = re.split(r'(?m)^\s*(?:Created At|Completed At)[:：].*$', response[match.end():end])[0].strip()
+        if value:
+            answers[questions[number]['id']] = value
+    return _desktop_answers(questions, answers)
+
+
+def parse_claude_question_response(tool_response, questions=()):
+    """Parse structured AskUserQuestion results or Claude's quoted answer summary."""
+    response, questions = _desktop_response(tool_response, questions)
+    if isinstance(response, (dict, list, tuple)):
+        return _desktop_answers(questions, response)
+    if not isinstance(response, str) or _DESKTOP_REJECTED.search(response):
+        return None
+    try:
+        decoded = json.loads(response)
+    except ValueError:
+        decoded = None
+    if isinstance(decoded, dict):
+        return parse_claude_question_response(decoded, questions)
+    if not response.strip().startswith('User has answered your questions:'):
+        return None
+    pairs = {}
+    quoted = r'"(?:\\.|[^"\\])*"'
+    for match in re.finditer('(' + quoted + r')\s*=\s*(' + quoted + ')', response):
+        try:
+            pairs[json.loads(match.group(1))] = json.loads(match.group(2))
+        except ValueError:
+            continue
+    if not questions:
+        questions = _desktop_questions([{'question': title} for title in pairs])
+    return _desktop_answers(questions, pairs)
+
+
+def _desktop_reply_id(questions, answers):
+    material = [canonical_question_key(questions), answers]
+    return prompt_fingerprint(json.dumps(material, ensure_ascii=False, sort_keys=True))[:24]
+
+
+def parse_codex_question_reply_prompt(raw_prompt):
+    """Only accept the complete native reply envelope, never a quoted example."""
+    if not isinstance(raw_prompt, str):
+        return None
+    match = re.fullmatch(r'\s*<send_user_message_question_reply>\s*(.*?)\s*'
+                         r'</send_user_message_question_reply>\s*', raw_prompt, re.DOTALL)
+    if not match:
+        return None
+    try:
+        items = json.loads(match.group(1))
+    except ValueError:
+        return None
+    if not isinstance(items, list) or not items:
+        return None
+    questions, answers = [], {}
+    for index, item in enumerate(items):
+        if not isinstance(item, dict) or not isinstance(item.get('question'), str) or not item['question'].strip():
+            return None
+        qid = item.get('questionItemId') or f'q{index}'
+        if not isinstance(qid, str) or qid in answers:
+            return None
+        values, _ = _answer_values(item.get('answer'))
+        if not values:
+            return None
+        questions.append(dict(item, id=qid))
+        answers[qid] = item['answer']
+    question_id = items[0].get('questionItemId') or _desktop_reply_id(questions, answers)
+    return build_question_reply(question_id, questions, answers, 'desktop_native', source='desktop_native')
+
+
+def extract_codex_verified_answer_from_transcript(transcript_path, *, turn_id=None, tail_bytes=512 * 1024):
+    """Bounded rollout tail read; accept verified answers only inside the current turn."""
+    if not transcript_path or tail_bytes <= 0:
+        return None
+    try:
+        with open(transcript_path, 'rb') as stream:
+            stream.seek(0, 2)
+            size = stream.tell()
+            offset = max(0, size - tail_bytes)
+            stream.seek(offset)
+            raw = stream.read(tail_bytes)
+    except (OSError, TypeError, ValueError):
+        return None
+    if offset:
+        raw = raw.partition(b'\n')[2]
+    current_turn, latest, seen_user = None, None, False
+    for line in raw.decode('utf-8', errors='replace').splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        payload = record.get('payload')
+        if not isinstance(payload, dict):
+            continue
+        is_user = (record.get('type') == 'response_item' and payload.get('type') == 'message'
+                   and payload.get('role') == 'user') or (
+                       record.get('type') == 'event_msg' and payload.get('type') == 'user_message')
+        if is_user:
+            seen_user = True
+            current_turn = payload.get('turn_id') or record.get('turn_id')
+            latest = None
+        if record.get('type') in {'turn_context', 'event_msg'} and (
+                record.get('type') == 'turn_context' or payload.get('type') == 'task_started'):
+            next_turn = payload.get('turn_id') or record.get('turn_id')
+            previous_turn = current_turn or (latest or {}).get('turn_id')
+            if previous_turn and next_turn and previous_turn != next_turn:
+                latest = None
+            current_turn = next_turn
+        if record.get('type') != 'retained_context' or payload.get('type') != 'verified_answer':
+            continue
+        if turn_id is None and not seen_user:
+            continue
+        answer_turn = payload.get('turn_id') or record.get('turn_id') or current_turn
+        if turn_id is not None and answer_turn != turn_id:
+            continue
+        questions = _desktop_questions(payload.get('questions') or (
+            [{'question': payload['question']}] if isinstance(payload.get('question'), str) else []))
+        raw_answers = payload.get('answers')
+        if raw_answers is None and questions and all('answer' in question for question in questions):
+            raw_answers = [question['answer'] for question in questions]
+        if raw_answers is None and 'answer' in payload:
+            raw_answers = [payload['answer']]
+        parsed = _desktop_answers(questions, raw_answers)
+        if parsed:
+            questions, answers = parsed
+            for question in questions:
+                lines = question['question'].splitlines()
+                values, _ = _answer_values(answers.get(question['id']))
+                # Rollout may append the selected option's description to the title.
+                prefixes = ['<answer>', *values]
+                if len(lines) > 1 and any(lines[1].strip().startswith(prefix + colon)
+                                         for prefix in prefixes for colon in (':', '：')):
+                    question['question'] = lines[0]
+            latest = dict(question_id=payload.get('call_id') or record.get('call_id')
+                          or _desktop_reply_id(questions, answers), turn_id=answer_turn,
+                          questions=questions, answers=answers)
+    return latest
+
+
+class DesktopQuestionTracker:
+    """Bounded, thread-safe native question state and one-shot same-turn context."""
+
+    def __init__(self, *, capacity=2048, ttl=600.0):
+        self.capacity = max(1, capacity)
+        self.ttl = ttl
+        self.lock = Lock()
+        self._pending = OrderedDict()
+        self._reported = OrderedDict()
+        self._contexts = OrderedDict()
+        self._reporting = {}
+
+    def _prune(self, records, now):
+        for key, (_, expires) in tuple(records.items()):
+            if now >= expires:
+                records.pop(key, None)
+
+    def _put(self, records, key, value, ttl):
+        now = monotonic()
+        self._prune(records, now)
+        records[key] = (deepcopy(value), now + ttl)
+        records.move_to_end(key)
+        while len(records) > self.capacity:
+            records.popitem(last=False)
+
+    def remember_pending(self, key, questions, *, step_index=None, tool_use_id=None, turn_id=None):
+        with self.lock:
+            self._put(self._pending, key, dict(questions=_desktop_questions(questions), step_index=step_index,
+                                               tool_use_id=tool_use_id, turn_id=turn_id), self.ttl)
+
+    def get_pending(self, key):
+        with self.lock:
+            self._prune(self._pending, monotonic())
+            record = self._pending.get(key)
+            if record:
+                self._pending.move_to_end(key)
+                return deepcopy(record[0])
+            return None
+
+    def clear_pending(self, key):
+        with self.lock:
+            self._pending.pop(key, None)
+
+    def is_reported(self, key, dedupe_id):
+        with self.lock:
+            report_key = (key, dedupe_id)
+            if report_key not in self._reported:
+                return False
+            self._reported.move_to_end(report_key)
+            return True
+
+    def mark_reported(self, key, dedupe_id):
+        with self.lock:
+            self._reported[(key, dedupe_id)] = True
+            self._reported.move_to_end((key, dedupe_id))
+            while len(self._reported) > self.capacity:
+                self._reported.popitem(last=False)
+
+    def reserve_report(self, key, dedupe_id):
+        # Concurrent Hooks must not both pass is_reported before either sends.
+        with self.lock:
+            report_key = (key, dedupe_id)
+            if report_key in self._reported or report_key in self._reporting or len(self._reporting) >= self.capacity:
+                return False
+            self._reporting[report_key] = True
+            return True
+
+    def release_report(self, key, dedupe_id):
+        with self.lock:
+            self._reporting.pop((key, dedupe_id), None)
+
+    def reserve_report_any(self, key, dedupe_ids):
+        aliases = list(dict.fromkeys(alias for alias in dedupe_ids if alias is not None))
+        with self.lock:
+            if any((key, alias) in self._reported or (key, alias) in self._reporting for alias in aliases):
+                return None
+            for alias in aliases:
+                self._reporting[(key, alias)] = True
+            return aliases
+
+    def mark_reported_all(self, key, dedupe_ids):
+        with self.lock:
+            for alias in dedupe_ids:
+                if alias is not None:
+                    self._reported[(key, alias)] = True
+                    self._reported.move_to_end((key, alias))
+            while len(self._reported) > self.capacity:
+                self._reported.popitem(last=False)
+
+    def release_report_all(self, key, dedupe_ids):
+        with self.lock:
+            for alias in dedupe_ids:
+                if alias is not None:
+                    self._reporting.pop((key, alias), None)
+
+    def stash_context(self, key, context, *, turn_id=None, ttl=120.0):
+        with self.lock:
+            if context:
+                self._put(self._contexts, key, dict(context=context, turn_id=turn_id), ttl)
+            else:
+                self._contexts.pop(key, None)
+
+    def consume_context(self, key, *, turn_id=None):
+        with self.lock:
+            self._prune(self._contexts, monotonic())
+            record = self._contexts.pop(key, None)
+            if not record:
+                return None
+            value = record[0]
+            if value['turn_id'] and turn_id and value['turn_id'] != turn_id:
+                return None
+            return deepcopy(value['context'])
+
+    def clear_context(self, key):
+        with self.lock:
+            self._contexts.pop(key, None)
+
+
+def desktop_question_tracker(board):
+    return _board_registry(board, '_hook_desktop_questions', DesktopQuestionTracker)
 
 
 class InFlightQuestionRegistry:

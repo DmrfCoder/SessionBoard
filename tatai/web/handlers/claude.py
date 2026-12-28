@@ -1,6 +1,7 @@
 """HTTP handlers for Claude: new sessions, answers, stop, settings, approvals, follow-ups and the
 Claude plugin's hooks and waits."""
 import json
+import logging
 from tatai.core.dispatch_provenance import set_session_dispatch_source, enrich_dispatch_source
 from pathlib import Path
 import subprocess
@@ -97,6 +98,68 @@ def _claude_hook_questions(event):
     ]
 
 
+def _claude_desktop_answer_from_transcript(event, pending):
+    """Read only the current human turn, bounded to the rollout tail."""
+    path = event.get('transcript_path')
+    if not path:
+        return None
+    try:
+        with Path(path).open('rb') as stream:
+            stream.seek(0, 2)
+            start = max(0, stream.tell() - 512 * 1024)
+            stream.seek(start)
+            if start:
+                stream.readline()  # never parse a partial record
+            lines = stream.read().splitlines()
+    except OSError:
+        return None
+    calls, results = {}, []
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if (not isinstance(record, dict) or record.get('isSidechain') or record.get('isMeta')
+                or record.get('isCompactSummary') or record.get('isVisibleInTranscriptOnly')):
+            continue
+        if record.get('sessionId') not in (None, event.get('native_session_id')):
+            continue
+        message = record.get('message') or {}
+        if not isinstance(message, dict):
+            continue
+        content = message.get('content')
+        blocks = content if isinstance(content, list) else []
+        tool_results = [block for block in blocks if isinstance(block, dict)
+                        and block.get('type') == 'tool_result']
+        result = record.get('toolUseResult')
+        if record.get('type') == 'user' or message.get('role') == 'user':
+            if not tool_results and not isinstance(result, dict) and claude_sessions._person_prompt(record):
+                calls, results = {}, []
+                continue
+            if isinstance(result, dict) and result.get('answers') and not result.get('error'):
+                valid = [block for block in tool_results if not block.get('is_error')]
+                if tool_results and not valid:
+                    continue
+                tool_id = valid[0].get('tool_use_id') if valid else record.get('tool_use_id')
+                results.append((tool_id, result, record.get('uuid')))
+        for block in blocks:
+            if (isinstance(block, dict) and block.get('type') == 'tool_use'
+                    and block.get('name') == 'AskUserQuestion'):
+                calls[block.get('id')] = _claude_hook_questions({
+                    'tool_name': 'AskUserQuestion', 'tool_input': block.get('input'),
+                })
+    for tool_id, response, record_id in reversed(results):
+        if pending and tool_id and pending.get('tool_use_id') not in (None, tool_id):
+            continue
+        questions = calls.get(tool_id) or response.get('questions') or (pending or {}).get('questions') or []
+        parsed = hook_protocol.parse_claude_question_response(
+            hook_protocol.bounded_tool_response(response), questions,
+        )
+        if parsed:
+            return parsed, tool_id or record_id
+    return None
+
+
 def _extract_claude_context_updates(detail):
     """Extract non-empty context watermark fields from `claude_sessions.turn_metrics_summary`."""
     if not isinstance(detail, dict):
@@ -120,6 +183,47 @@ def _extract_claude_context_updates(detail):
 
 class ClaudeHandlers:
     """Claude: new sessions, answers, stop and settings, approvals and follow-ups, and the hooks of the Claude plugin."""
+
+    def _claude_report_desktop_answer(self, event, root_sid, parsed, tool_id=None, pending=None):
+        questions, answers = parsed
+        tracker = hook_protocol.desktop_question_tracker(self.server)
+        key = ('claude', root_sid)
+        turn_id = event.get('turn_id') or event.get('prompt_id') or (pending or {}).get('turn_id')
+        question_id = tool_id or hook_protocol.prompt_fingerprint(json.dumps(
+            [turn_id, hook_protocol.canonical_question_key(questions), answers],
+            ensure_ascii=False, sort_keys=True,
+        ))
+        dedupe_id = (None if tool_id else turn_id, question_id)
+        content_fp = hook_protocol.question_reply_content_fingerprint(
+            questions, answers, turn_id=turn_id,
+        )
+        aliases = [dedupe_id, ('content', content_fp) if content_fp else None]
+        if not tracker.reserve_report_any(key, aliases):
+            return None
+        try:
+            group = {'id': question_id, 'turn_id': turn_id, 'questions': questions}
+            qa_policy = hook_bridge.notify_question_answered(
+                self.server, root_sid, group, answers, provider='claude',
+                delivery_channel='desktop_native', source='desktop_native',
+                native_session_id=event.get('native_session_id'), cwd=event.get('cwd'),
+                transcript_path=event.get('transcript_path'),
+                is_child_continuation=False, cli_runner=False,
+            )
+            if qa_policy.get('_question_answered_delivery_failed'):
+                return None
+            tracker.mark_reported_all(key, aliases)
+            tracker.clear_pending(key)
+            svc = getattr(self.server, '_feishu_service', None)
+            if svc is not None:
+                try:
+                    svc.notify_question_answered(root_sid)
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        'Failed to notify Feishu of Claude desktop question answer',
+                    )
+            return qa_policy
+        finally:
+            tracker.release_report_all(key, aliases)
 
     def handle_claude_answer(self, session_id):
         try:
@@ -599,6 +703,13 @@ class ClaudeHandlers:
                 )
             event['root_board_sid'] = root_sid
             event['is_child_continuation'] = is_child
+            native_desktop = not (event.get('subagent') or event.get('cli_runner') or is_child
+                                  or raw.get('ephemeral') or raw.get('temporary') or raw.get('isolated_background'))
+            tracker = hook_protocol.desktop_question_tracker(self.server) if native_desktop else None
+            tracker_key = ('claude', root_sid)
+            name = event['hook_event_name']
+            if tracker and name in {'Stop', 'StopFailure', 'SessionEnd', 'UserPromptSubmit'}:
+                tracker.clear_pending(tracker_key)
             if event['hook_event_name'] == 'PreToolUse':
                 denial = check_worktree_deploy_guard(
                     self.server, event.get('root_session_id') or root_sid,
@@ -612,6 +723,33 @@ class ClaudeHandlers:
             with self.server.lock:
                 hook_bridge.mark_board_stop(self.server, event, claude_stops(self.server))
             policy = hook_bridge.request_policy(self.server, event)
+            qa_policy = None
+            if tracker and not event.get('board_stopped'):
+                pending = tracker.get_pending(tracker_key)
+                if name == 'PreToolUse' and event.get('tool_name') == 'AskUserQuestion':
+                    questions = _claude_hook_questions(event)
+                    if questions and not (policy.get('block') or policy.get('stop_reason')):
+                        tracker.remember_pending(
+                            tracker_key, questions, tool_use_id=event.get('tool_use_id'),
+                            turn_id=event.get('turn_id') or event.get('prompt_id'),
+                        )
+                elif name == 'PostToolUse' and event.get('tool_name') == 'AskUserQuestion':
+                    tool_id = event.get('tool_use_id')
+                    if pending and tool_id and pending.get('tool_use_id') not in (None, tool_id):
+                        pending = None
+                    questions = _claude_hook_questions(event) or (pending or {}).get('questions') or []
+                    parsed = hook_protocol.parse_claude_question_response(event.get('tool_response'), questions)
+                    if parsed:
+                        qa_policy = self._claude_report_desktop_answer(
+                            event, root_sid, parsed, tool_id or (pending or {}).get('tool_use_id'), pending,
+                        )
+                elif name == 'PreToolUse' and (pending or policy.get('block') or policy.get('stop_reason')):
+                    recovered = _claude_desktop_answer_from_transcript(event, pending)
+                    if recovered:
+                        parsed, tool_id = recovered
+                        qa_policy = self._claude_report_desktop_answer(event, root_sid, parsed, tool_id, pending)
+                        if qa_policy is not None:
+                            policy = hook_bridge.request_policy(self.server, event)
             policy_block = bool(policy.get('block'))
             pretool_block = event['hook_event_name'] == 'PreToolUse' and bool(policy_block or policy.get('stop_reason'))
             soft_question = pretool_block and not policy.get('enforced') and _claude_hook_questions(event)
@@ -626,6 +764,8 @@ class ClaudeHandlers:
                     policy_block = False
                 if wait is None:
                     output = hook_bridge.merge_output(event, output, policy)
+                    if qa_policy:
+                        output = hook_bridge.merge_output(event, output, qa_policy)
                 if policy_block and event['hook_event_name'] == 'Stop':
                     continuing = True
                 post_io = self._record_claude_activity_locked(
