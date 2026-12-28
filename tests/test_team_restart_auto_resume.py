@@ -129,7 +129,7 @@ class TeamRestartAutoResumeTests(unittest.TestCase):
 
     def test_restart_preserves_unknown_external_receipt_before_stale_cleanup(self):
         sid = str(uuid.uuid4())
-        self._seed_session(sid, self._make_dynamic_cfg())
+        self._seed_session(sid, self._make_dynamic_cfg(auto_resume=False))
         cp = dict(dynamic_resume_role_id='coder', pending_instruction='核验已有回执', updated_at=time.time())
         teams.update_team_state(sid, status='running', active_role_id='coder', inflight_checkpoint=cp)
         with patch.object(team_orchestrator.runtime_bridge, 'needs_external_recovery', return_value=True), \
@@ -139,6 +139,184 @@ class TeamRestartAutoResumeTests(unittest.TestCase):
             team_orchestrator.reconcile_interrupted_team_sessions(self.board)
         cancel.assert_not_called()
         self.assertEqual(teams.get_team_session(sid)['state']['checkpoint']['kind'], 'recovery_human_verify')
+
+        reason = teams.get_team_session(sid)['state']['checkpoint']['reason']
+        self.assertIn('已关闭重启自动恢复', reason)
+        self.assertIn('外部操作结果不明', reason)
+
+    def _external_restart(self, *, messages=None, reply='', unreadable=False, auto=True, extra=None):
+        sid = str(uuid.uuid4())
+        self._seed_session(sid, self._make_dynamic_cfg(auto_resume=auto))
+        cp = dict(dynamic_resume_role_id='coder', dynamic_coordinator_role_id='lead',
+                  pending_instruction='继续核验和补齐', updated_at=time.time(), side_effect_class='external_side_effect',
+                  worker_attaches={'coder': {'worker_sid': 'interrupted', 'baseline_count': 0, 'harness': 'cli'}})
+        cp.update(extra or {})
+        teams.update_team_state(sid, status='running', active_role_id='coder', inflight_checkpoint=cp)
+        transcript = {} if unreadable else {'messages': messages or []}
+        with patch.object(bridge, 'needs_external_recovery', return_value=True), \
+             patch.object(team_orchestrator, '_extract_latest_assistant_reply', return_value=reply), \
+             patch.object(team_orchestrator, 'read_raw_host_transcript', return_value=transcript), \
+             patch.object(team_orchestrator, '_ensure_native_resume_watcher'), \
+             patch.object(bridge, 'cancel_stale_runs') as cancel, \
+             patch.object(bridge, 'evaluate_restart_recovery',
+                          side_effect=lambda root, cp, role, probe_fn: {
+                              'safe_to_resume': probe_fn(None) != 'unknown', 'reason': '结果不明'}) as evaluate:
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        return sid, teams.get_team_session(sid)['state'], cancel, evaluate
+
+    def test_external_restart_three_states_and_prompt_hard_constraint(self):
+        cases = [
+            ([{'type': 'function_call', 'name': 'exec_command', 'arguments': {'cmd': 'ls'}, 'output': 'ok'}], '', False, 'not_started'),
+            ([{'type': 'function_call', 'name': 'exec_command', 'arguments': {'cmd': 'ssh host "touch /tmp/result"'}, 'output': 'ok'}], '', False, 'ambiguous'),
+            ([{'type': 'function_call', 'name': 'exec_command', 'arguments': {'cmd': 'ls'}, 'call_id': 'pending'}], '', False, 'ambiguous'),
+            ([], '', True, 'ambiguous'),
+            ([], '已有终稿', True, 'completed'),
+        ]
+        for messages, reply, unreadable, status in cases:
+            with self.subTest(status=status, unreadable=unreadable):
+                sid, st, cancel, evaluate = self._external_restart(messages=messages, reply=reply, unreadable=unreadable)
+                cp = st['checkpoint']
+                self.assertEqual(cp['kind'], 'service_restart')
+                self.assertEqual(cp['external_recovery_verify']['status'], status)
+                self.assertEqual(sum(c.args[0] == sid for c in cancel.call_args_list), 1)
+                evaluate.assert_called_once()
+                seen = []
+                def worker(role, prompt, instruction):
+                    seen.append((role['id'], prompt, instruction))
+                    return ('已完成', sid)
+                with patch.object(team_orchestrator, '_try_attach_inflight_worker', return_value=(None, None, None, None, False)):
+                    team_orchestrator.start_team_turn(self.board, sid, resume_checkpoint=True, worker_executor=worker)
+                    self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+                self.assertTrue(seen)
+                if status == 'ambiguous':
+                    self.assertIn('外部操作先核验再动作', seen[0][1])
+                    self.assertIn('严禁盲目重做', seen[0][2])
+
+    def test_completed_restart_attaches_existing_reply_without_dispatch(self):
+        sid, st, _, _ = self._external_restart(reply='已有终稿')
+        self.assertEqual(st['checkpoint']['external_recovery_verify']['status'], 'completed')
+        with patch.object(team_orchestrator, '_try_attach_inflight_worker',
+                          return_value=('已有终稿', 'interrupted', 0, 'cli', True)) as attach, \
+             patch.object(team_orchestrator, '_extract_latest_assistant_reply', return_value='已有终稿'):
+            from unittest.mock import Mock
+            worker = Mock(return_value=('汇总完成', sid))
+            team_orchestrator.start_team_turn(self.board, sid, resume_checkpoint=True, worker_executor=worker)
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        attach.assert_called()
+        self.assertNotIn('coder', [call.args[0]['id'] for call in worker.call_args_list])
+
+    def test_deploy_restart_context_keeps_deploy_and_external_verify(self):
+        from tatai.core import worktree_integrator
+        cp = {'external_recovery_verify': {'status': 'ambiguous', 'unresolved_actions': ['上传回执待核验']}}
+        with patch.object(worktree_integrator, 'active_deploy_batch_for_session', return_value=('root', {'id': 'batch'})), \
+             patch.object(worktree_integrator, 'build_deploy_restart_resume_context', return_value='部署批次续跑上下文'):
+            context = team_orchestrator._build_service_restart_context(self.board, 'root', cp)
+        self.assertIn('部署批次续跑上下文', context)
+        self.assertIn('【Tower 重启自动续跑 · 外部操作先核验再动作】', context)
+
+    def test_restart_wave_nonfirst_item_receives_verify_and_later_checkpoint_is_clean(self):
+        sid = self._seed_created_session()
+        cp = self._seed_restart_pause(sid)
+        cp.update(pending_instruction='第一路核验', dynamic_handoff_logged=False, slice='one', scope=['a.txt'],
+                  dynamic_remaining_delegations=[{'role_id': 'coder', 'brief': '第二路核验', 'slice': 'two', 'scope': ['b.txt'], 'handoff_logged': False}],
+                  external_recovery_verify={'status': 'ambiguous', 'unresolved_actions': ['上传回执待核验']})
+        teams.update_team_state(sid, checkpoint=cp)
+        seen, snapshots = [], []
+        def worker(role, prompt, instruction):
+            if role['id'] == 'coder':
+                seen.append((prompt, instruction))
+            snapshots.append((teams.get_team_session(sid)['state'].get('inflight_checkpoint') or {}).copy())
+            return '核验完成', 'worker-' + role['id']
+        with patch.object(team_orchestrator, '_try_attach_inflight_worker', return_value=(None, None, None, None, False)):
+            team_orchestrator.start_team_turn(self.board, sid, resume_checkpoint=True, worker_executor=worker)
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+        self.assertEqual(len(seen), 2)
+        for prompt, instruction in seen:
+            self.assertIn('【Tower 重启自动续跑 · 外部操作先核验再动作】', instruction)
+            self.assertIn('外部操作先核验再动作', prompt)
+        self.assertTrue(snapshots)
+        self.assertTrue(all('external_recovery_verify' not in cp for cp in snapshots))
+
+    def test_external_restart_disabled_guardrails_preserve_unknown_runs(self):
+        cases = [(False, {}, '已关闭重启自动恢复'),
+                 (True, {'updated_at': time.time() - 1900}, '时效窗口'),
+                 (True, {'dynamic_resume_role_id': '', 'pending_stage_plan': []}, '缺少可续跑断点')]
+        for auto, extra, reason in cases:
+            with self.subTest(reason=reason):
+                _, st, cancel, _ = self._external_restart(auto=auto, extra=extra, unreadable=True)
+                self.assertEqual(st['checkpoint']['kind'], 'recovery_human_verify')
+                self.assertIn(reason, st['checkpoint']['reason'])
+                self.assertIn('服务重启打断', st['checkpoint']['reason'])
+                cancel.assert_not_called()
+        sid, _, _, _ = self._external_restart(unreadable=True)
+        cp = dict(dynamic_resume_role_id='coder', side_effect_class='external_side_effect', updated_at=time.time(), worker_attaches={'coder': {'worker_sid': 'interrupted'}})
+        teams.update_team_state(sid, status='running', checkpoint=None, inflight_checkpoint=cp,
+                                restart_recovery_attempts=[time.time()] * team_orchestrator.RESTART_AUTO_RESUME_MAX_RETRIES)
+        with patch.object(bridge, 'needs_external_recovery', return_value=True), \
+             patch.object(team_orchestrator, '_extract_latest_assistant_reply', return_value=''), \
+             patch.object(team_orchestrator, 'read_raw_host_transcript', return_value={}), \
+             patch.object(bridge, 'cancel_stale_runs') as cancel:
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        self.assertIn('防循环', teams.get_team_session(sid)['state']['checkpoint']['reason'])
+        cancel.assert_not_called()
+
+    def test_restart_probe_worker_union_handles_redaction_and_limits(self):
+        roles = {'coder': {'name': '开发', 'harness': 'cli'}, 'lead': {'name': '主控'}}
+        cp = {'dynamic_resume_role_id': 'coder', 'worker_attaches': {
+            'coder': {'worker_sid': 'one', 'baseline_count': 2, 'harness': 'app'}}}
+        st = {'active_roles': [{'role_id': 'lead', 'worker_sid': 'two', 'worker_baseline': 3}],
+              'active_worker_sid': 'three'}
+        reasons = ['外部写 [敏感文档链接已脱敏] '
+                   '[敏感仓链接已脱敏] ' + str(i) for i in range(10)]
+        with patch.object(team_orchestrator, '_extract_latest_assistant_reply', return_value='') as extract, \
+             patch.object(team_orchestrator, 'read_raw_host_transcript', return_value={'messages': []}), \
+             patch.object(team_orchestrator, '_classify_company_fallback_progress', return_value={
+                 'state': 'ambiguous_external_write', 'actions': [], 'ambiguous_reasons': reasons}):
+            progress = team_orchestrator._inspect_restart_external_progress(self.board, st, cp, roles)
+        self.assertEqual(extract.call_count, 3)
+        self.assertEqual(extract.call_args_list[0].args[2], 2)
+        self.assertEqual(extract.call_args_list[1].args[2], 3)
+        self.assertEqual(progress['status'], 'ambiguous')
+        context = team_orchestrator._build_external_restart_verify_context(progress)
+        self.assertNotIn('feishu.cn', str(progress) + context)
+        self.assertNotIn('code.byted.org', str(progress) + context)
+        self.assertIn('脱敏', context)
+        self.assertEqual(len(progress['unresolved_actions']), 8)
+        for cp, expected in [({}, 'ambiguous'), ({'external_handle': 'job'}, 'ambiguous'),
+                             ({'dynamic_resume_role_id': 'coder'}, 'not_started')]:
+            result = team_orchestrator._inspect_restart_external_progress(self.board, {}, cp, roles)
+            self.assertEqual(result['status'], expected)
+        self.assertFalse(team_orchestrator._is_resumable_inflight_checkpoint({'pending_stage_plan': 'bad'}))
+        self.assertTrue(team_orchestrator._is_resumable_inflight_checkpoint({'pending_stage_plan': [{}]}))
+
+    def test_external_restart_second_startup_preserves_both_pause_semantics(self):
+        for kind in ('service_restart', 'recovery_human_verify'):
+            sid = self._seed_created_session()
+            cp = dict(self._seed_restart_pause(sid), kind=kind,
+                      external_recovery_verify={'status': 'ambiguous', 'unresolved_actions': ['upload']})
+            teams.update_team_state(sid, checkpoint=cp)
+            with patch.object(bridge, 'needs_external_recovery') as needs, \
+                 patch.object(bridge, 'evaluate_restart_recovery') as evaluate, \
+                 patch.object(bridge, 'cancel_stale_runs') as cancel, \
+                 patch.object(team_orchestrator, '_ensure_native_resume_watcher'):
+                team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+            needs.assert_not_called()
+            evaluate.assert_not_called()
+            self.assertEqual(teams.get_team_session(sid)['state']['checkpoint'], cp)
+            if kind == 'recovery_human_verify':
+                cancel.assert_not_called()
+            teams.disable_team_session(sid)
+
+    def test_manual_stop_with_external_task_never_schedules_restart(self):
+        sid = self._seed_created_session()
+        teams.update_team_state(sid, status='running', manual_stop_active=True,
+                                inflight_checkpoint={'dynamic_resume_role_id': 'coder'})
+        with patch.object(bridge, 'needs_external_recovery') as needs, \
+             patch.object(team_orchestrator, '_ensure_native_resume_watcher') as watcher:
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        needs.assert_not_called()
+        watcher.assert_not_called()
+        self.assertEqual(teams.get_team_session(sid)['state']['status'], 'stopped')
 
     def test_codex_priority_lane_contract_at_all_launch_boundaries(self):
         import ast

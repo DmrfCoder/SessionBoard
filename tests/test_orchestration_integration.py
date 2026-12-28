@@ -795,6 +795,33 @@ class OrchestrationIntegrationTests(unittest.TestCase):
             self.assertEqual(store.get_node('old-paused').status, NodeStatus.PAUSED_NEEDS_HUMAN)
             self.assertEqual(store.get_run(self.run_id).delivery_state, DeliveryState.PAUSED_NEEDS_HUMAN)
 
+    def test_restart_external_resumable_run_cancels_old_human_pause(self):
+        role = teams.active_roles(self.cfg)[0]
+        self.cfg['auto_resume_on_restart'] = True
+        teams.enable_team_session(self.sid, self.cfg)
+        with closing(self.store()) as store:
+            store.update_run(self.run_id, status=RunStatus.RUNNING)
+            store.add_nodes(self.run_id, [TaskNode('restart-external', status=NodeStatus.RUNNING,
+                side_effect_class=SideEffectClass.EXTERNAL_SIDE_EFFECT)])
+        teams.update_team_state(self.sid, status='running', active_role_id=role['id'],
+            inflight_checkpoint={'dynamic_resume_role_id': role['id'], 'updated_at': time.time(),
+                'worker_attaches': {role['id']: {'worker_sid': 'interrupted', 'baseline_count': 0}}})
+        with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None), \
+             patch.object(team_orchestrator, '_extract_latest_assistant_reply', return_value=''), \
+             patch.object(team_orchestrator, 'read_raw_host_transcript', return_value={}), \
+             patch.object(team_orchestrator, '_ensure_native_resume_watcher') as watcher:
+            team_orchestrator.reconcile_interrupted_team_sessions(self.board)
+        state = teams.get_team_session(self.sid)['state']
+        self.assertEqual(state['status'], 'paused_checkpoint')
+        self.assertEqual(state['checkpoint']['kind'], 'service_restart')
+        self.assertEqual(state['checkpoint']['external_recovery_verify']['status'], 'ambiguous')
+        watcher.assert_called_once_with(self.board, [self.sid])
+        with closing(self.store()) as store:
+            run = store.get_run(self.run_id)
+            self.assertEqual(run.status, RunStatus.CANCELED)
+            self.assertNotEqual(run.delivery_state, DeliveryState.PAUSED_NEEDS_HUMAN)
+            self.assertNotEqual(store.get_node('restart-external').status, NodeStatus.PAUSED_NEEDS_HUMAN)
+
     def test_restart_production_stays_paused_for_external_side_effect(self):
         role = teams.active_roles(self.cfg)[0]
         teams.update_team_state(self.sid, status='running', active_role_id=role['id'],

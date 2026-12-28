@@ -1068,6 +1068,120 @@ def _inflight_freshness_ts(root_sid, info, st, inflight):
     return last_ts
 
 
+def _is_resumable_inflight_checkpoint(inflight):
+    return isinstance(inflight, dict) and bool(
+        inflight.get('dynamic_resume_role_id') or
+        isinstance(inflight.get('pending_stage_plan'), list) and inflight['pending_stage_plan'])
+
+
+def _inspect_restart_external_progress(board, st, recovery_cp, roles_by_id, cwd=''):
+    """Probe real worker evidence without issuing any external operation."""
+    workers = {}
+    active = [r for r in st.get('active_roles') or [] if isinstance(r, dict)]
+    has_handle = bool(recovery_cp.get('external_handle') or any(r.get('external_handle') for r in active))
+
+    def add_worker(item, role_id=None):
+        if not isinstance(item, dict):
+            return
+        sid = item.get('worker_sid')
+        if not isinstance(sid, str) or not sid or sid in workers:
+            return
+        rid = item.get('role_id') or role_id or st.get('active_role_id') or recovery_cp.get('dynamic_resume_role_id')
+        role = dict(roles_by_id.get(rid) or {})
+        if item.get('harness'):
+            role['harness'] = item['harness']
+        baseline = item.get('baseline_count', item.get('worker_baseline', 0))
+        workers[sid] = (baseline, role, role.get('name') or rid or '子会话')
+
+    attaches = recovery_cp.get('worker_attaches')
+    if isinstance(attaches, dict):
+        for key, item in attaches.items():
+            # Parallel attach keys may carry a slot suffix; the explicit role wins.
+            rid = key if key in roles_by_id else next(
+                (r.get('role_id') for r in active if r.get('worker_sid') == (item or {}).get('worker_sid')), None
+            ) if isinstance(item, dict) else None
+            add_worker(item, rid)
+    for item in active:
+        add_worker(item)
+    add_worker({'worker_sid': st.get('active_worker_sid'),
+                'worker_baseline': st.get('worker_baseline', 0), 'harness': st.get('active_harness')})
+    unresolved, completed = [], []
+    completed_workers = 0
+    if has_handle:
+        unresolved.append('存在外部任务句柄，需先核验外部真实状态')
+    for sid, (baseline, role, label) in workers.items():
+        try:
+            reply = _extract_latest_assistant_reply(board, sid, baseline, flush_wait=0.0, final_only=True)
+        except Exception:
+            reply = ''
+        if reply:
+            completed_workers += 1
+            completed.append(f'{label}：已产出终稿，续跑时接回已有结果')
+            continue
+        try:
+            transcript = read_raw_host_transcript(board, sid)
+            if not isinstance(transcript, dict) or 'messages' not in transcript:
+                raise ValueError('missing messages')
+            progress = _classify_company_fallback_progress(board, sid, baseline, role, cwd)
+        except Exception:
+            unresolved.append(f'{label}：未能读取到中断前的底层工具明细，无法排除已有外部写入')
+            continue
+        if progress.get('state') == 'ambiguous_external_write':
+            reasons = progress.get('ambiguous_reasons') or [progress.get('ambiguous_detail') or
+                '未能读取到中断前的底层工具明细，无法排除已有外部写入']
+            unresolved.extend(f'{label}：{reason}' for reason in reasons)
+        else:
+            completed.extend(f'{label}：{action}' for action in progress.get('actions') or [])
+    if workers and completed_workers == len(workers):
+        status, detail = 'completed', '全部中断子会话已产出终稿，正在接回已有结果'
+    elif not workers:
+        if has_handle:
+            status, detail = 'ambiguous', '存在外部任务句柄，需先核验外部真实状态'
+        elif _is_resumable_inflight_checkpoint(recovery_cp):
+            status, detail = 'not_started', '中断前尚未启动子会话，未触发外部写操作'
+        else:
+            status, detail = 'ambiguous', '缺少可核验的断点执行记录'
+            unresolved.append(detail)
+    elif not unresolved:
+        status, detail = 'not_started', '中断前仅有可核验的本地或只读动作，未触发外部写操作'
+    else:
+        status, detail = 'ambiguous', '；'.join(unresolved[:8])
+
+    def safe_items(items):
+        return list(dict.fromkeys(' '.join(compliance_sanitizer.redact_compliance_refs(item).split())
+                                 for item in items if item))[:8]
+    return {'status': status, 'unresolved_actions': safe_items(unresolved),
+            'completed_actions': safe_items(completed),
+            'detail': ' '.join(compliance_sanitizer.redact_compliance_refs(detail).split())}
+
+
+def _build_external_restart_verify_context(external_verify):
+    if not isinstance(external_verify, dict) or external_verify.get('status') != 'ambiguous':
+        return ''
+    actions = external_verify.get('unresolved_actions') or [
+        '未能读取到中断前的底层工具明细，无法排除已有外部写入']
+    actions = list(dict.fromkeys(compliance_sanitizer.redact_compliance_refs(a) for a in actions if a))[:8]
+    return '\n'.join([
+        '【Tower 重启自动续跑 · 外部操作先核验再动作】',
+        '服务重启打断了执行；中断现场清单：',
+        *(f'- {a}' for a in actions),
+        '1. 严禁盲目重做外部写操作，先以只读方式核查外部真实状态（对象存储/远端服务/发布单/目标配置/幂等键回执）。',
+        '2. 已落地且核验通过的直接复用跳过，未完成或半成品再补齐。',
+        '3. 若外部状态无法查证或涉及不可逆/不可幂等高危操作，立刻停止写入并向用户汇报现状待确认。',
+    ])
+
+
+def _build_service_restart_context(board, root_session_id, cp):
+    from tatai.core import worktree_integrator
+    root, batch = worktree_integrator.active_deploy_batch_for_session(board, root_session_id)
+    context = (worktree_integrator.build_deploy_restart_resume_context(board, root, batch) if batch else
+        '【Tower 重启自动续跑】本轮此前因 Tower 服务重启中断，请先只读核对当前工作区或外部平台/页面已有进展，'
+        '避免重复已完成改动或重复提交，核实后再继续完成未竟步骤。')
+    verify = _build_external_restart_verify_context(cp.get('external_recovery_verify'))
+    context = '\n\n'.join(part for part in (context, verify) if part)
+    return '\n\n' + compliance_sanitizer.redact_compliance_refs(context) if context else ''
+
+
 def reconcile_interrupted_team_sessions(board):
     """On service startup, schedule auto-resume for live checkpoints or mark stale `running` team sessions failed."""
     reconciled = 0
@@ -1097,8 +1211,37 @@ def reconcile_interrupted_team_sessions(board):
         ):
             # A late worker update can change the live status after the user has stopped the turn.
             st = teams.update_team_state(root_sid, status='stopped') or st
+        inflight = st.get('inflight_checkpoint')
+        auto_enabled = cfg.get('auto_resume_on_restart', True) is not False
+        failure_reason = err_msg
+        can_auto_resume = False
+        recent_attempts = []
+        if st.get('status') == 'running':
+            if not auto_enabled:
+                failure_reason = 'Tower 服务重启导致上一轮多模型协同中断（已关闭重启自动恢复），请点击「重试」继续。'
+            elif not _is_resumable_inflight_checkpoint(inflight):
+                failure_reason = 'Tower 服务重启打断任务，缺少可续跑断点，请手动核验后继续。'
+            else:
+                last_ts = _inflight_freshness_ts(root_sid, info, st, inflight)
+                raw_attempts = st.get('restart_recovery_attempts') or []
+                recent_attempts = [
+                    float(t) for t in raw_attempts
+                    if isinstance(t, (int, float)) and math.isfinite(t) and now - float(t) <= RESTART_RECOVERY_WINDOW
+                ]
+                if last_ts > 0 and (now - last_ts) > RESTART_AUTO_RESUME_MAX_AGE:
+                    failure_reason = 'Tower 服务重启时任务已超过自动恢复时效窗口，请点击「重试」继续。'
+                elif len(recent_attempts) >= RESTART_AUTO_RESUME_MAX_RETRIES:
+                    failure_reason = (
+                        f'Tower 短时间内连续重启已触发防循环保护（已自动恢复 {RESTART_AUTO_RESUME_MAX_RETRIES} 次），'
+                        '请检查后手动点击「重试」继续。'
+                    )
+                else:
+                    can_auto_resume = True
+
+        ext_progress = None
         recovery_cp = st.get('inflight_checkpoint') or st.get('checkpoint') or {}
-        if (isinstance(recovery_cp, dict) and recovery_cp.get('kind') != 'recovery_human_verify'
+        if (isinstance(recovery_cp, dict) and not (st.get('status') == 'paused_checkpoint'
+                and (st.get('checkpoint') or {}).get('kind') in {'service_restart', 'recovery_human_verify'})
                 and st.get('status') in {'running', 'paused_checkpoint'}):
             recovery_roles = {r['id']: r for r in teams.active_roles(cfg)}
             rid = recovery_cp.get('dynamic_resume_role_id') or recovery_cp.get('next_role_id') or st.get('active_role_id')
@@ -1107,10 +1250,22 @@ def reconcile_interrupted_team_sessions(board):
                                      for r in st.get('active_roles') or []]
             recovery_cp = dict(recovery_cp, active_roles=active_recovery_roles)
             if runtime_bridge.needs_external_recovery(root_sid, recovery_cp, recovery_role):
-                recovery = runtime_bridge.evaluate_restart_recovery(root_sid, recovery_cp, recovery_role)
-                if not recovery['safe_to_resume']:
+                ext_progress = _inspect_restart_external_progress(
+                    board, st, recovery_cp, recovery_roles,
+                    cwd=(getattr(board, 'sessions', {}).get(root_sid) or {}).get('cwd') or '')
+                probe_fn = lambda _n: ({'completed': 'completed', 'not_started': 'not_started'}.get(
+                    ext_progress['status'], 'unknown') if _is_resumable_inflight_checkpoint(recovery_cp) else 'unknown')
+                evaluate = runtime_bridge.evaluate_restart_recovery
+                recovery = evaluate(root_sid, recovery_cp, recovery_role,
+                                    **({'probe_fn': probe_fn} if _accepts_kwarg(evaluate, 'probe_fn') else {}))
+                if can_auto_resume and not recovery['safe_to_resume']:
+                    runtime_bridge.clear_human_recovery_pause(root_sid)
+                if not can_auto_resume and not recovery['safe_to_resume']:
+                    reason = compliance_sanitizer.redact_compliance_refs(
+                        f'服务重启打断任务；{failure_reason if st.get("status") == "running" else "当前为人工暂停，不能自动恢复"}'
+                        f' 外部操作结果不明；{ext_progress["detail"]}')
                     resume_role = recovery_role or recovery_roles.get(teams.coordinator_role_id(cfg)) or {}
-                    cp = dict(recovery_cp, kind='recovery_human_verify', reason=recovery['reason'],
+                    cp = dict(recovery_cp, kind='recovery_human_verify', reason=reason, external_recovery_verify=ext_progress,
                               checkpoint_id=uuid.uuid4().hex[:12], paused_at=now,
                               next_role_id=resume_role.get('id'), next_role_name=resume_role.get('name'),
                               next_role_mention=resume_role.get('mention'))
@@ -1120,7 +1275,7 @@ def reconcile_interrupted_team_sessions(board):
                                             inflight_checkpoint=None, turn_id=None, phase_label='待核验外部回执',
                                             active_role_id=None, active_role_name=None, active_role_host=None,
                                             active_worker_sid=None, active_roles=[], active_harness=None)
-                    teams.append_ledger_entry(root_sid, 'checkpoint', recovery['reason'],
+                    teams.append_ledger_entry(root_sid, 'checkpoint', reason,
                                               role_id=resume_role['id'] if resume_role else None, meta=cp)
                     board_changed |= _settle_team_board_session(board, root_sid, now=now,
                         event='team_turn_paused', stale_only=True)
@@ -1183,31 +1338,6 @@ def reconcile_interrupted_team_sessions(board):
                 )
             continue
 
-        inflight = st.get('inflight_checkpoint')
-        auto_enabled = cfg.get('auto_resume_on_restart', True) is not False
-        failure_reason = err_msg
-        can_auto_resume = False
-        recent_attempts = []
-        if isinstance(inflight, dict):
-            if not auto_enabled:
-                failure_reason = 'Tower 服务重启导致上一轮多模型协同中断（已关闭重启自动恢复），请点击「重试」继续。'
-            else:
-                last_ts = _inflight_freshness_ts(root_sid, info, st, inflight)
-                raw_attempts = st.get('restart_recovery_attempts') or []
-                recent_attempts = [
-                    float(t) for t in raw_attempts
-                    if isinstance(t, (int, float)) and math.isfinite(t) and now - float(t) <= RESTART_RECOVERY_WINDOW
-                ]
-                if last_ts > 0 and (now - last_ts) > RESTART_AUTO_RESUME_MAX_AGE:
-                    failure_reason = 'Tower 服务重启时任务已超过自动恢复时效窗口，请点击「重试」继续。'
-                elif len(recent_attempts) >= RESTART_AUTO_RESUME_MAX_RETRIES:
-                    failure_reason = (
-                        f'Tower 短时间内连续重启已触发防循环保护（已自动恢复 {RESTART_AUTO_RESUME_MAX_RETRIES} 次），'
-                        '请检查后手动点击「重试」继续。'
-                    )
-                else:
-                    can_auto_resume = True
-
         if can_auto_resume:
             attempt_no = len(recent_attempts) + 1
             req_hosts = _required_native_hosts_for_checkpoint(cfg, inflight, root_req_id=turn_id, root_sid=root_sid)
@@ -1238,6 +1368,14 @@ def reconcile_interrupted_team_sessions(board):
                     f'（第 {attempt_no}/{RESTART_AUTO_RESUME_MAX_RETRIES} 次自动恢复）…'
                 ),
             })
+            if ext_progress:
+                cp['external_recovery_verify'] = ext_progress
+                progress_reason = {
+                    'completed': '中断前已产出结果，正在接回已有结果，不重复派单',
+                    'not_started': '中断前未触发外部写操作，正在自动从断点续跑',
+                    'ambiguous': '中断前存在可能已发出的外部操作，正在自动唤醒原角色先只读核验外部状态后再继续',
+                }[ext_progress['status']]
+                cp['reason'] = f'Tower 服务重启打断任务；{progress_reason}（第 {attempt_no}/{RESTART_AUTO_RESUME_MAX_RETRIES} 次自动恢复）。'
             if resume_role:
                 cp.setdefault('next_role_id', resume_role['id'])
                 cp.setdefault('next_role_name', resume_role['name'])
@@ -3488,6 +3626,7 @@ def _classify_company_fallback_progress(board, worker_sid, baseline_count, role,
         'state': 'clean',
         'actions': [],
         'ambiguous_detail': '',
+        'ambiguous_reasons': [],
         'git_status_summary': '',
         'handoff_prefix': '',
     }
@@ -3497,10 +3636,10 @@ def _classify_company_fallback_progress(board, worker_sid, baseline_count, role,
         transcript = read_raw_host_transcript(board, worker_sid) or {}
     except Exception:
         if role.get('harness') == 'app':
-            return dict(empty, state='ambiguous_external_write', ambiguous_detail='无法核验桌面 App 进展')
+            return dict(empty, state='ambiguous_external_write', ambiguous_detail='无法核验桌面 App 进展', ambiguous_reasons=['无法核验桌面 App 进展'])
         return empty
     if role.get('harness') == 'app' and 'messages' not in transcript:
-        return dict(empty, state='ambiguous_external_write', ambiguous_detail='缺少桌面 App 工具回执')
+        return dict(empty, state='ambiguous_external_write', ambiguous_detail='缺少桌面 App 工具回执', ambiguous_reasons=['缺少桌面 App 工具回执'])
     messages = [
         m for m in ((transcript.get('messages') or [])[max(0, int(baseline_count or 0)):])
         if isinstance(m, dict)
@@ -3622,6 +3761,7 @@ def _classify_company_fallback_progress(board, worker_sid, baseline_count, role,
             'state': 'ambiguous_external_write',
             'actions': actions[:12],
             'ambiguous_detail': ambiguous_reasons[0],
+            'ambiguous_reasons': list(dict.fromkeys(ambiguous_reasons))[:8],
             'git_status_summary': '',
             'handoff_prefix': '',
         }
@@ -3638,6 +3778,7 @@ def _classify_company_fallback_progress(board, worker_sid, baseline_count, role,
         'state': 'verified_resume',
         'actions': actions[:12],
         'ambiguous_detail': '',
+        'ambiguous_reasons': [],
         'git_status_summary': git_summary,
         'handoff_prefix': '\n'.join(prefix_parts),
     }
@@ -15170,7 +15311,7 @@ def _run_dynamic_flow(
                         root_sid,
                         team_cfg,
                         s_role,
-                        b_brief + (batch_restart_context if b_idx == 0 else ''),
+                        b_brief + (batch_restart_context if b_idx == 0 or '【Tower 重启自动续跑 · 外部操作先核验再动作】' in batch_restart_context else ''),
                         allow_delegation=False,
                         expect_verdict=bool(s_role.get('review_gate')),
                         step_index=base_hop + 1,
@@ -16281,16 +16422,7 @@ def start_team_turn(
                 extra = '' if design_reply_intent == 'approve' else (f"\n\n用户补充说明：{clean_text}" if clean_text else '')
                 restart_context = ''
                 if service_restart:
-                    from tatai.core import worktree_integrator
-
-                    root, batch = worktree_integrator.active_deploy_batch_for_session(board, root_session_id)
-                    context = (
-                        worktree_integrator.build_deploy_restart_resume_context(board, root, batch)
-                        if batch else '【Tower 重启自动续跑】本轮此前因 Tower 服务重启中断，请先只读核对当前工作区或外部平台/页面已有进展，'
-                        '避免重复已完成改动或重复提交，核实后再继续完成未竟步骤。'
-                    )
-                    # The worker attach path consumes the existing result without sending this prompt.
-                    restart_context = f'\n\n{context}' if context else ''
+                    restart_context = _build_service_restart_context(board, root_session_id, cp)
                 saved_goal = teams.strip_async_watch_context(cp.get('user_goal') or st.get('last_user_prompt') or '')
                 saved_mandates = cp.get('role_mandates') or {}
                 if cp.get('dynamic_resume_role_id'):
