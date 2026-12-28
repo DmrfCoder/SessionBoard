@@ -4230,6 +4230,7 @@ def _launch_or_resume_codex_worker(
                     'created_by_board': True,
                     'observed_by_board': True,
                     'is_team_worker': True,
+                    'team_role_id': bind_role_id,
                     'status_pending': False,
                     'origin': 'app',
                     'endpoint': 'codex_app',
@@ -4253,6 +4254,7 @@ def _launch_or_resume_codex_worker(
                 board.followups[worker_sid] = {
                     'provider': 'codex',
                     'internal_team_step': True,
+                    'team_role_id': bind_role_id,
                     'status': 'starting',
                     'error': None,
                     'updated_at': now,
@@ -4315,6 +4317,7 @@ def _launch_or_resume_codex_worker(
                 'created_by_board': True,
                 'observed_by_board': True,
                 'is_team_worker': True,
+                'team_role_id': bind_role_id,
                 'status_pending': False,
                 'origin': 'board',
                 'endpoint': 'codex_cli',
@@ -4322,6 +4325,7 @@ def _launch_or_resume_codex_worker(
             board.followups[worker_sid] = {
                 'provider': 'codex',
                 'internal_team_step': True,
+                'team_role_id': bind_role_id,
                 'status': 'running',
                 'error': None,
                 'updated_at': now,
@@ -4354,12 +4358,14 @@ def _launch_or_resume_codex_worker(
             wtask = board.sessions.get(worker_sid)
             if wtask:
                 wtask.pop('completed_at', None)
-                wtask.update(status='running', worker_status='running', status_pending=False, updated_at=now)
+                wtask.update(status='running', worker_status='running', status_pending=False, updated_at=now,
+                             team_role_id=bind_role_id)
                 if worker_sid != root_sid or not wtask.get('_active_background_turn_kind'):
                     wtask['last_activity_at'] = now
             board.followups[worker_sid] = {
                 'provider': 'codex',
                 'internal_team_step': True,
+                'team_role_id': bind_role_id,
                 'status': 'starting',
                 'error': None,
                 'updated_at': now,
@@ -4376,6 +4382,7 @@ def _launch_or_resume_codex_worker(
         wtask = board.sessions.get(worker_sid)
         if wtask:
             wtask['worker_status'] = 'running'
+            wtask['team_role_id'] = bind_role_id
     prompt_with_imgs = cli_dispatch_prompt(board, 'codex', worker_sid, prompt_with_imgs, req_id)
     register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
     with identity.team_runner_identity(team_root_session_id=root_sid, team_role_id=role['id'],
@@ -4397,6 +4404,10 @@ def _launch_or_resume_codex_worker(
             enable_browser_mcp=enable_browser_mcp,
             **channel_options,
         )
+    with board.lock:
+        followup = board.followups.get(worker_sid)
+        if isinstance(followup, dict):
+            followup['team_role_id'] = bind_role_id
     return worker_sid, baseline_count, 'cli'
 
 
@@ -4520,12 +4531,14 @@ def _launch_or_resume_claude_worker(
                 'created_by_board': True,
                 'observed_by_board': True,
                 'is_team_worker': True,
+                'team_role_id': bind_role_id,
                 'origin': 'board',
                 'endpoint': 'claude_cli',
             }
             board.followups[worker_sid] = {
                 'provider': 'claude',
                 'internal_team_step': True,
+                'team_role_id': bind_role_id,
                 'status': 'running',
                 'error': None,
                 'updated_at': now,
@@ -4543,6 +4556,7 @@ def _launch_or_resume_claude_worker(
         wtask = board.sessions.get(worker_sid)
         if wtask:
             wtask['worker_status'] = 'running'
+            wtask['team_role_id'] = bind_role_id
         wtask_copy = dict(wtask or {})
     native = wtask_copy.get('native_session_id') or (existing_worker or {}).get('native_session_id') or worker_sid
     prompt_with_imgs = cli_dispatch_prompt(board, 'claude', worker_sid, prompt_with_imgs, req_id)
@@ -4568,6 +4582,10 @@ def _launch_or_resume_claude_worker(
             read_only_shell=read_only_shell,
             read_only_shell_denied_message=read_only_shell_denied_message,
         )
+    with board.lock:
+        followup = board.followups.get(worker_sid)
+        if isinstance(followup, dict):
+            followup['team_role_id'] = bind_role_id
     return worker_sid, baseline_count, 'cli'
 
 
@@ -4669,11 +4687,13 @@ def _launch_or_resume_antigravity_worker(
                 )
             prefix = f'请在工作目录 {cwd} 下处理以下任务：\n\n' if cwd else ''
             launch_req_id = 'launch_' + launch_id.replace('-', '')
-            envelope = antigravity_queue.delivery_text(
-                antigravity_worktree_prompt(prefix + prompt_with_imgs, record, board=board,
-                                           allow_auto_merge=allow_auto_deploy,
-                                           allow_auto_deploy=allow_auto_deploy), request_id=launch_req_id,
-            )
+            delivery_prompt = prefix + prompt_with_imgs
+            if not teams.is_operator_role(role):
+                delivery_prompt = antigravity_worktree_prompt(
+                    delivery_prompt, record, board=board, allow_auto_merge=allow_auto_deploy,
+                    allow_auto_deploy=allow_auto_deploy,
+                )
+            envelope = antigravity_queue.delivery_text(delivery_prompt, request_id=launch_req_id)
             excluded_conv_ids = excluded_launch_conv_ids(
                 launch_id=launch_id,
                 root_session_id=root_sid,
@@ -4787,6 +4807,10 @@ def _launch_or_resume_antigravity_worker(
                 bound_task = board.sessions.get(bound_sid)
                 if isinstance(bound_task, dict):
                     bound_task['is_team_worker'] = True
+                    bound_task['team_role_id'] = bind_role_id
+                followup = board.followups.get(bound_sid)
+                if isinstance(followup, dict):
+                    followup['team_role_id'] = bind_role_id
                 safe_conv = conv_id.lower() if isinstance(conv_id, str) and conv_id.lower() not in excluded_conv_ids else None
                 native_id = (bound_task or {}).get('native_session_id') or safe_conv
             teams.bind_worker_session(root_sid, bind_role_id, bound_sid, 'antigravity', native_id, app_model=model)
@@ -4832,12 +4856,14 @@ def _launch_or_resume_antigravity_worker(
                     'created_by_board': True,
                     'observed_by_board': True,
                     'is_team_worker': True,
+                    'team_role_id': bind_role_id,
                     'origin': 'board',
                     'endpoint': 'antigravity_cli',
                 }
                 board.followups[sid] = {
                     'provider': 'antigravity',
                     'internal_team_step': True,
+                    'team_role_id': bind_role_id,
                     'status': 'running',
                     'error': None,
                     'updated_at': now,
@@ -4912,6 +4938,8 @@ def _launch_or_resume_antigravity_worker(
     baseline_count = len(read_raw_host_transcript(board, worker_sid).get('messages') or [])
     with board.lock:
         wtask = board.sessions.get(worker_sid)
+        if wtask:
+            wtask['team_role_id'] = bind_role_id
         wtask_copy = dict(wtask or {})
     app_followup = use_app and wtask_copy.get('endpoint') != 'antigravity_cli'
     app_model = model if app_followup and override_app_model else None
@@ -4928,6 +4956,7 @@ def _launch_or_resume_antigravity_worker(
         wtask = board.sessions.get(worker_sid)
         if wtask:
             wtask['worker_status'] = 'running'
+            wtask['team_role_id'] = bind_role_id
         for launch_info in antigravity_launches(board).values():
             if launch_info.get('session_id') == worker_sid:
                 launch_info.update(
@@ -4953,6 +4982,7 @@ def _launch_or_resume_antigravity_worker(
             'provider': 'antigravity',
             'transport': 'app_sidecar',
             'internal_team_step': True,
+            'team_role_id': bind_role_id,
             'coordinator_auto_deploy': allow_auto_deploy,
             'request_id': req_id,
             'prompt': envelope,
@@ -4991,6 +5021,10 @@ def _launch_or_resume_antigravity_worker(
         )
     if worker_sid != root_sid and native:
         schedule_hide_background_conversation(native, force=True)
+    with board.lock:
+        followup = board.followups.get(worker_sid)
+        if isinstance(followup, dict):
+            followup['team_role_id'] = bind_role_id
     return worker_sid, baseline_count, 'cli'
 
 
@@ -8417,9 +8451,10 @@ def _execute_role_attempt(
         is_coordinator and not turn_read_only and not role.get('workflow_read_only')
         and not state.get('active_internal_worktree_task')
     )
-    full_prompt = worktree_deploy_prompt(
-        full_prompt, checkout, board=board, allow_auto_merge=allow_auto_deploy, allow_auto_deploy=allow_auto_deploy,
-    )
+    if not teams.is_operator_role(role):
+        full_prompt = worktree_deploy_prompt(
+            full_prompt, checkout, board=board, allow_auto_merge=allow_auto_deploy, allow_auto_deploy=allow_auto_deploy,
+        )
     if rotation_reason == 'compliance_policy_reset' or compliance_excluded_refs:
         # Shared ledger/delta context must not reintroduce the retired thread's references.
         full_prompt = compliance_sanitizer.redact_compliance_refs(full_prompt, excluded_refs=compliance_excluded_refs)

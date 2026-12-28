@@ -3031,8 +3031,12 @@ def company_channel_on_unavailable(team_cfg):
     return team_channel_policy(team_cfg)['on_unavailable']
 
 
+def is_operator_role_id(role_id):
+    return isinstance(role_id, str) and bool(role_id.strip()) and base_role_id(role_id.strip()) in _OPERATOR_ROLE_IDS
+
+
 def is_operator_role(role):
-    return isinstance(role, Mapping) and base_role_id(str(role.get('id') or '').strip()) in _OPERATOR_ROLE_IDS
+    return isinstance(role, Mapping) and is_operator_role_id(role.get('id'))
 
 
 def allows_operator_personal_app(team_cfg):
@@ -5037,9 +5041,13 @@ def resolve_worker_session_origin(worker_sid, data_dir=None):
             return None
         try:
             row = conn.execute(
-                'SELECT root_session_id, role_id, updated_at FROM team_workers WHERE worker_session_id=? '
-                'UNION ALL SELECT root_session_id, role_id, updated_at FROM team_worker_history '
-                'WHERE worker_session_id=? ORDER BY updated_at DESC LIMIT 1', (worker_sid, worker_sid),
+                'SELECT root_session_id, role_id, updated_at, '
+                'CASE WHEN worker_session_id=? THEN 0 ELSE 1 END AS match_rank FROM team_workers '
+                'WHERE worker_session_id=? OR native_session_id=? '
+                'UNION ALL SELECT root_session_id, role_id, updated_at, '
+                'CASE WHEN worker_session_id=? THEN 0 ELSE 1 END AS match_rank FROM team_worker_history '
+                'WHERE worker_session_id=? OR native_session_id=? '
+                'ORDER BY match_rank ASC, updated_at DESC LIMIT 1', (worker_sid,) * 6,
             ).fetchone()
             return {'root_session_id': row['root_session_id'], 'role_id': row['role_id']} if row else None
         finally:

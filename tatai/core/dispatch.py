@@ -409,9 +409,11 @@ def dispatch_antigravity_sidecar_followup(board, session_id, spec):
 
 def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
     from tatai.web.handlers.worktree import (
-        antigravity_worktree_prompt, arm_worktree_auto_merge, bound_worktree, main_readonly_prompt, main_readonly_root,
+        antigravity_worktree_prompt, arm_worktree_auto_merge, bound_worktree, is_operator_worktree_exempt,
+        main_readonly_prompt, main_readonly_root,
     )
 
+    operator_exempt = is_operator_worktree_exempt(board, session_id, role_id=spec.get('team_role_id'))
     continuation = spec.get('internal_worktree_task') in turn_triggers.WORKTREE_CONTINUATION_KINDS
     reporting = spec.get('internal_worktree_task') == 'post_deploy_report'
     deploy_restart = spec.get('internal_worktree_task') == 'deploy_restart_resume'
@@ -421,7 +423,7 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
         raise RuntimeError('原会话已无可用的隔离 Worktree')
     _record_system_trigger(board, session_id, spec)
     if not record:
-        if main_readonly_root(board, session_id):
+        if not operator_exempt and main_readonly_root(board, session_id):
             spec = dict(spec, prompt=main_readonly_prompt(spec['prompt']))
         if _automatic_followup(spec) and hook_protocol.extract_leading_request_id(spec['prompt']) != spec['request_id']:
             spec = dict(spec, prompt=antigravity_queue.delivery_text(spec['prompt'], spec['request_id']))
@@ -438,7 +440,8 @@ def _dispatch_antigravity_sidecar_followup(board, session_id, spec):
         spec.get('coordinator_auto_deploy') is True if team_step else not teams.root_for_worker_session(session_id)
     )
     if not reporting and not deploy_restart:
-        raw = antigravity_worktree_prompt(raw, record, board=board, allow_auto_deploy=allow_auto_deploy)
+        raw = antigravity_worktree_prompt(raw, record, board=board, allow_auto_deploy=allow_auto_deploy,
+                                          session_id=session_id, role_id=spec.get('team_role_id'))
     prompt = antigravity_queue.delivery_text(raw, request_id)
     register_followup_intent(board, session_id, spec, prompt)
     if spec.get('team_step_model') is not None or not direct_bridge_available():
@@ -643,9 +646,14 @@ def _launch_cli_followup_spec(board, session_id, spec):
     if not task:
         raise RuntimeError('任务未被看板收录')
     from tatai.web.handlers.worktree import (
-        arm_worktree_auto_merge, bound_worktree, main_readonly_prompt, main_readonly_root, worktree_deploy_prompt,
+        arm_worktree_auto_merge, bound_worktree, is_operator_worktree_exempt,
+        main_readonly_prompt, main_readonly_root, worktree_deploy_prompt,
     )
-    readonly_root = main_readonly_root(board, session_id, task.get('native_session_id'))
+    operator_exempt = is_operator_worktree_exempt(
+        board, session_id, native_id=task.get('native_session_id'),
+        role_id=spec.get('team_role_id') or task.get('team_role_id'),
+    )
+    readonly_root = None if operator_exempt else main_readonly_root(board, session_id, task.get('native_session_id'))
     vet_main_tools = bool(readonly_root and stage != 'restating')
     if readonly_root:
         read_only = True
@@ -666,7 +674,8 @@ def _launch_cli_followup_spec(board, session_id, spec):
             cwd = record['repo_root']
     elif not replay and not deploy_restart:
         allow_auto_deploy = not (internal or task.get('is_team_worker') or teams.root_for_worker_session(session_id))
-        prompt = worktree_deploy_prompt(prompt, record, board=board, allow_auto_deploy=allow_auto_deploy)
+        prompt = worktree_deploy_prompt(prompt, record, board=board, allow_auto_deploy=allow_auto_deploy,
+                                        session_id=session_id, role_id=spec.get('team_role_id') or task.get('team_role_id'))
     native = task.get('native_session_id') or session_id
     if provider in ('claude', 'antigravity'):
         model, effort = sticky_model_effort(provider, task, model, effort)
