@@ -125,6 +125,72 @@ class ReconstructionHealthTests(unittest.TestCase):
             'action_mode': 'code', 'changed_files': ['src/basic.py'],
             'turn_metrics': {'duration_ms': duration}, **meta})
 
+    def test_cache_write_accounting_uses_token_conservation_not_model(self):
+        for model in ('aiden_gw/gpt-6.1-sol', 'claude', 'unknown'):
+            for total_key in ('tokens', 'total_tokens'):
+                for total, expected in ((160, 110), (180, 130), (170, 130),
+                                        (161, 110), (179, 130), (0, 130), (None, 130)):
+                    with self.subTest(model=model, key=total_key, total=total):
+                        tm = {'input_tokens': 100, 'cache_read_tokens': 50,
+                              'cache_write_tokens': 20, 'output_tokens': 10}
+                        if total is not None:
+                            tm[total_key] = total
+                        metrics = health.extract_reply_metrics({'model': model, 'turn_metrics': tm})
+                        self.assertEqual(metrics['uncached_tokens'], expected)
+                        self.assertEqual(metrics['cache_write_tokens'], 20)
+
+    def test_cache_write_accounting_preserves_total_only_and_no_write(self):
+        for tm, expected in (({'tokens': 100, 'cache_read_tokens': 60}, 40),
+                             ({'input_tokens': 100, 'output_tokens': 10, 'tokens': 160}, 110)):
+            self.assertEqual(health.extract_reply_metrics({'turn_metrics': tm})['uncached_tokens'], expected)
+
+    def test_corrected_cache_write_accounting_reaches_report_totals(self):
+        self.entry('user', 1, '运维')
+        self.entry('role_reply', 2, action_mode='ops', model='aiden_gw/gpt-6.1-sol',
+                   turn_metrics={'input_tokens': 100, 'cache_read_tokens': 50,
+                                 'cache_write_tokens': 20, 'output_tokens': 10, 'tokens': 160})
+        self.assertEqual(self.evaluate()['layer1_pyramid']['high_tier_uncached_tokens'], 110)
+
+    def test_successful_ops_and_blocked_safety_gates_are_not_retries(self):
+        self.entry('user', 1, '逐层验收')
+        for ts, status in enumerate(('ok', 'ok', 'ok', 'blocked', 'blocked', 'blocked'), 2):
+            self.entry('role_reply', ts, text='ERROR: 历史失败证据', action_mode='ops',
+                       step_status=status, has_failure_signal=True)
+        self.assertEqual(self.evaluate()['speed_health']['consecutive_unchanged_ops_retries'], 0)
+
+    def test_failed_unchanged_ops_count_adjacent_retries(self):
+        self.entry('user', 1, '重试')
+        for ts in range(2, 6):
+            self.entry('role_reply', ts, action_mode='ops', step_status='failed')
+        self.assertEqual(self.evaluate()['speed_health']['consecutive_unchanged_ops_retries'], 3)
+
+    def test_ops_retry_candidate_requires_failure_evidence(self):
+        candidates = [({'step_status': 'error'}, ''), ({'worker_error': True}, ''),
+                      ({'redundant_ops_retry_blocked': True}, ''),
+                      ({'has_failure_signal': True}, ''), ({}, 'ERROR: verification failed'),
+                      ({}, 'Process exit code: 1'), ({}, '退出码：2')]
+        self.entry('user', 1, '重试')
+        for idx, (meta, text) in enumerate(candidates):
+            self.entry('role_reply', 2 + idx * 2, text=text, action_mode='ops', **meta)
+            self.entry('role_reply', 3 + idx * 2, action_mode='ops', step_status='ok')
+        self.assertEqual(self.evaluate()['speed_health']['consecutive_unchanged_ops_retries'], len(candidates))
+
+    def test_legacy_success_prose_without_failure_evidence_is_not_retry(self):
+        self.entry('user', 1, '验收')
+        for ts in range(2, 5):
+            self.entry('role_reply', ts, text='0 failed, exit code: 0；历史失败已修复', action_mode='ops')
+        self.assertEqual(self.evaluate()['speed_health']['consecutive_unchanged_ops_retries'], 0)
+
+    def test_code_changes_reset_ops_retry_chain(self):
+        self.entry('user', 1, '修复并重试')
+        self.entry('role_reply', 2, action_mode='ops', step_status='failed')
+        self.entry('role_reply', 3, action_mode='code', changed_files=['src/basic.py'])
+        self.entry('role_reply', 4, action_mode='ops', step_status='failed')
+        self.entry('role_reply', 5, action_mode='ops', step_status='failed', changed_files=['src/basic.py'])
+        self.entry('role_reply', 6, action_mode='ops', step_status='failed')
+        self.entry('role_reply', 7, action_mode='ops', step_status='failed')
+        self.assertEqual(self.evaluate()['speed_health']['consecutive_unchanged_ops_retries'], 1)
+
     def test_cross_role_overlapping_execution_with_distant_finishes(self):
         self.entry('user', 1, '并发编码')
         self.add_code(42, 32_000)

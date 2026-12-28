@@ -7388,11 +7388,62 @@ def _coordinator_last_step_cold_miss(
     return (fallback_ctx_tokens, suffered_cold_miss)
 
 
-def _has_settled_deploy_boundary_since(root_sid, cursor_seq, state) -> bool:
-    """Recognize a settled batch only from the internal task or its system receipt."""
-    if state.get('active_internal_worktree_task') == 'post_deploy_report':
+def _worker_session_start_seq(worker, wsession, entries=None):
+    """Recover the session's immutable ledger floor, not its advancing reply cursor."""
+    for record in (wsession, worker):
+        seq = record.get('worker_session_start_seq')
+        if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0:
+            return seq
+    if entries is None:
+        return None
+    wsid = worker.get('worker_session_id')
+    for entry in reversed(entries):
+        meta = entry.get('meta') or {}
+        seq = meta.get('worker_session_start_seq')
+        if (entry.get('entry_kind') == 'role_reply' and wsid
+                and meta.get('worker_session_id') == wsid
+                and isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0):
+            return seq
+    # Older workers have no immutable seq yet; their creation time supplies the floor.
+    created_at = worker.get('created_at')
+    if not created_at and wsid:
+        # Public worker snapshots omit created_at; history retains the true per-session birth.
+        with teams._lock:
+            conn = teams._open_db(write=False)
+            if conn is not None:
+                try:
+                    row = conn.execute(
+                        'SELECT created_at FROM team_worker_history WHERE worker_session_id=?', (wsid,),
+                    ).fetchone()
+                    if row is None:
+                        row = conn.execute(
+                            'SELECT created_at FROM team_workers WHERE worker_session_id=?', (wsid,),
+                        ).fetchone()
+                    created_at = row[0] if row else None
+                finally:
+                    conn.close()
+    created_at = created_at or wsession.get('created_at')
+    created_at = float(created_at) if isinstance(created_at, (int, float)) else _timestamp_epoch(created_at)
+    if created_at:
+        return max((_safe_nonneg_int(e.get('seq')) for e in entries
+                    if float(e.get('created_at') or 0) < created_at), default=0)
+    return None
+
+
+def _has_settled_deploy_boundary_since(root_sid, cursor_seq, state, *, worker=None, wsession=None) -> bool:
+    """Keep settled receipts visible throughout this worker's lifetime, across callbacks."""
+    entries = teams.list_ledger_entries(root_sid)
+    floor = _worker_session_start_seq(worker, wsession or {}, entries) if worker else cursor_seq
+    floor = cursor_seq if floor is None else floor
+    if _safe_nonneg_int(state.get('last_settled_deploy_seq')) > floor:
         return True
-    for entry in teams.list_ledger_entries(root_sid, after_seq=cursor_seq):
+    for entry in entries:
+        if _safe_nonneg_int(entry.get('seq')) <= floor:
+            continue
+        meta = entry.get('meta') or {}
+        if (entry.get('entry_kind') == 'role_reply' and meta.get('is_coordinator')
+                and (meta.get('post_deploy_report') or 'deploy_report_request_id' in meta)):
+            return True
         if entry.get('entry_kind') != 'system_trigger':
             continue
         text = entry.get('text') or ''
@@ -7400,6 +7451,12 @@ def _has_settled_deploy_boundary_since(root_sid, cursor_seq, state) -> bool:
                 or (entry.get('meta') or {}).get('worktree_deploy_settled')):
             return True
     return False
+
+
+def _is_new_user_turn(state, is_new_turn) -> bool:
+    return bool(is_new_turn and not state.get('turn_internal_input')
+                and not state.get('active_internal_worktree_task')
+                and state.get('last_turn_trigger_kind', 'human') in {None, '', 'human'})
 
 
 def _session_plans_auto_merge_or_deploy(board, root_sid, state, team_cfg) -> bool:
@@ -7593,6 +7650,51 @@ def _resolve_coordinator_whitelist_effort(role, codex_options, *, is_coordinator
         if codex_options is not None:
             codex_options = (codex_options[0], role.get('effort'))
     return role, codex_options
+
+
+def _preserve_warm_session_effort(board, root_sid, role, codex_options, existing_worker, *,
+                                  reusing_warm_session):
+    """Protect warm prefixes from cost-only downgrades; quality upgrades always pass."""
+    model, target = codex_options or (role.get('model'), role.get('effort'))
+    if (not reusing_warm_session or not existing_worker or not teams.effort_rank(target)
+            or teams.effort_change_preserves_prefix_cache(role.get('host') or '', model or '')):
+        return role, codex_options, None
+    wsid = existing_worker.get('worker_session_id')
+    with board.lock:
+        wsession = dict(board.sessions.get(wsid) or {})
+    previous = next((record.get('last_effective_effort') for record in (wsession, existing_worker)
+                     if teams.effort_rank(record.get('last_effective_effort'))), None)
+    if previous is None:
+        entries = teams.list_ledger_entries(root_sid)
+        floor = _worker_session_start_seq(existing_worker, wsession, entries)
+        for entry in reversed(entries):
+            if entry.get('entry_kind') != 'role_reply' or entry.get('role_id') != role['id']:
+                continue
+            meta = entry.get('meta') or {}
+            if meta.get('worker_session_id'):
+                if meta['worker_session_id'] != wsid:
+                    continue
+            elif floor is None or _safe_nonneg_int(entry.get('seq')) <= floor:
+                continue
+            previous = meta.get('effective_effort') or meta.get('effort')
+            if teams.effort_rank(previous):
+                break
+            previous = None
+    if previous is None or teams.effort_rank(target) >= teams.effort_rank(previous):
+        return role, codex_options, None
+    preserved = apply_step_effort_override(role, previous)
+    if teams.effort_rank(preserved.get('effort')) != teams.effort_rank(previous):
+        return role, codex_options, None
+    preserved.pop('ops_effort_optimized', None)
+    if role.get('host') == 'antigravity':
+        app_model = existing_worker.get('app_model') or wsession.get('app_model')
+        if app_model and (preserved.get('model') == app_model or
+                compose_agy_model_effort(app_model, target, previous)[0] == model):
+            preserved['model'] = app_model
+            preserved.pop('level_model_override', None)
+    if codex_options is not None:
+        codex_options = (preserved.get('model') if role.get('host') == 'antigravity' else model, previous)
+    return preserved, codex_options, target
 
 
 def _coordinator_closing_is_all_green(receipts, roles, written_files, *, disqualified=False,
@@ -7968,10 +8070,11 @@ def _execute_role_attempt(
         intra_turn_cap = min(int(ctx_window * COORDINATOR_INTRA_TURN_ROTATE_CONTEXT_RATIO),
                              COORDINATOR_INTRA_TURN_MAX_WORKING_SET_TOKENS)
         settled_cap = min(new_turn_cap, COORDINATOR_SETTLED_BOUNDARY_WORKING_SET_TOKENS)
-        if is_new_turn or state.get('active_internal_worktree_task') == 'post_deploy_report':
+        if _is_new_user_turn(state, is_new_turn):
             if (ctx_window > 0 and eff_ctx_tokens >= settled_cap
                     and _has_settled_deploy_boundary_since(
-                        root_sid, _safe_nonneg_int(existing_worker.get('cursor_seq')), state)):
+                        root_sid, _safe_nonneg_int(existing_worker.get('cursor_seq')), state,
+                        worker=existing_worker, wsession=wsession)):
                 existing_worker = None
                 session_rotated = True
                 rotation_reason = 'coordinator_settled_boundary_working_set'
@@ -8008,15 +8111,6 @@ def _execute_role_attempt(
             existing_worker = None
             session_rotated = True
             rotation_reason = 'worker_missing_from_board'
-    role, codex_options = _resolve_coordinator_whitelist_effort(
-        role, codex_options, is_coordinator=is_coordinator,
-        is_post_deploy_report=bool(turn_read_only and state.get('active_internal_worktree_task') == 'post_deploy_report'),
-        all_green_closing=bool(all_green_closing and not initial_user_step and not design_confirm_mode
-                               and role.get('action_mode') != 'escalate'),
-        effort_override=effort_override,
-        reusing_warm_session=bool(existing_worker is not None and not session_rotated and not force_fresh),
-    )
-    effective_model, effective_effort = codex_options or (role['model'], role['effort'])
     cursor_seq = (existing_worker or {}).get('cursor_seq', 0)
     company_operator_app = company_only and teams.is_company_operator_app_exempt(
         team_cfg, role, harness_override=harness_override,
@@ -8024,9 +8118,22 @@ def _execute_role_attempt(
     planned_harness = 'cli' if (company_only and not company_operator_app) or codex_channel else (harness_override or role.get('harness') or 'auto')
     harness_notice = READONLY_CODEX_FAILOVER_NOTICE if role.get('failover_from_host') else ''
     host = role['host']
+    reusing_warm_session = bool(existing_worker is not None and not session_rotated and not force_fresh)
+    role, codex_options = _resolve_coordinator_whitelist_effort(
+        role, codex_options, is_coordinator=is_coordinator,
+        is_post_deploy_report=bool(turn_read_only and state.get('active_internal_worktree_task') == 'post_deploy_report'),
+        all_green_closing=bool(all_green_closing and not initial_user_step and not design_confirm_mode
+                               and role.get('action_mode') != 'escalate'),
+        effort_override=effort_override, reusing_warm_session=reusing_warm_session,
+    )
+    role, codex_options, warm_cache_effort_preserved_from = _preserve_warm_session_effort(
+        board, root_sid, role, codex_options, existing_worker, reusing_warm_session=reusing_warm_session,
+    )
+    effective_model, effective_effort = codex_options or (role['model'], role['effort'])
     app_model = (existing_worker or {}).get('app_model')
     override_app_model = bool(
         host == 'antigravity' and role.get('model')
+        and (not app_model or app_model != role['model'])
         and (effort_override or role.get('level_model_override') or (app_model and app_model != role['model']))
     )
     if (
@@ -8046,6 +8153,8 @@ def _execute_role_attempt(
                 # the external sidecar (`send-message --as-user --model`). Rotate non-root worker
                 # sub-sessions cleanly with full shared-ledger context instead of pausing.
                 existing_worker = None
+                session_rotated = True
+                rotation_reason = 'app_model_switch'
                 cursor_seq = 0
                 override_app_model = False
     if (allow_cli_fallback and not company_operator_app and not (host == 'codex' and role.get('fallback_channels'))
@@ -8084,6 +8193,13 @@ def _execute_role_attempt(
             pre_wtask.get('last_turn_usage'),
             pre_wtask.get('last_turn_tokens'),
         )
+    worker_session_start_seq = (_worker_session_start_seq(existing_worker, pre_wtask)
+                                if is_reused_worker else None)
+    if worker_session_start_seq is None and is_reused_worker:
+        worker_session_start_seq = _worker_session_start_seq(
+            existing_worker, pre_wtask, teams.list_ledger_entries(root_sid))
+    if worker_session_start_seq is None:
+        worker_session_start_seq = int(teams.ledger_stamp(root_sid).split(':')[1])
     original = state.get('last_user_prompt') or ''
     mentioned_prompt = original
     if not state.get('turn_internal_input'):
@@ -8876,6 +8992,9 @@ def _execute_role_attempt(
     step_turn_metrics = {'duration_ms': step_duration_ms}
     if worker_sid:
         with board.lock:
+            wmemory = board.sessions.setdefault(worker_sid, {'session_id': worker_sid})
+            wmemory['last_effective_effort'] = effective_effort or ''
+            wmemory['worker_session_start_seq'] = worker_session_start_seq
             wtask = dict(board.sessions.get(worker_sid) or {})
         if role.get('host') == 'antigravity' and worker_sid != root_sid:
             w_native = wtask.get('native_session_id')
@@ -8940,6 +9059,10 @@ def _execute_role_attempt(
         'permission_mode': role['permission_mode'],
         'effort': effective_effort or '',
         'effective_effort': effective_effort or '',
+        **({'worker_session_id': worker_sid, 'worker_session_start_seq': worker_session_start_seq}
+           if worker_sid else {}),
+        **({'warm_cache_effort_preserved_from': warm_cache_effort_preserved_from}
+           if warm_cache_effort_preserved_from else {}),
         **({'effort_override': effort_override} if effort_override else {}),
         **({'verify_mode': effective_verify} if effective_verify else {}),
         **({'verify_source': effective_verify_source} if effective_verify and effective_verify_source else {}),
@@ -8956,7 +9079,8 @@ def _execute_role_attempt(
         **({'scope_paths': norm_scope_paths} if norm_scope_paths else {}),
         **({'parallel_batch_id': parallel_batch_id, 'parallel_size': parallel_size} if parallel_batch_id is not None else {}),
         'is_intermediate': is_intermediate_reply and not (preserve_active_roles and is_coordinator),
-        **({'deploy_report_request_id': root_req_id} if post_deploy_report else {}),
+        **({'deploy_report_request_id': root_req_id, 'post_deploy_report': True}
+           if post_deploy_report and is_coordinator else {}),
         'is_coordinator': bool(is_coordinator),
         **({'is_mid_turn_reply': True} if preserve_active_roles and is_coordinator else {}),
         **({'delegated_to': delegated_to} if control_intents or '<tower-delegate' in delegation_reply.lower() else {}),
@@ -9115,6 +9239,10 @@ def _commit_role_reply(board, root_sid, role, result, gate_meta=None, *, clear_a
             root_sid, 'spec', result['spec_text'], role_id=role['id'], meta={'turn_start_seq': spec_turn_seq},
         )
     seq = teams.append_ledger_entry(root_sid, 'role_reply', reply, role_id=role['id'], meta=meta)
+    if meta.get('is_coordinator') and (meta.get('post_deploy_report') or 'deploy_report_request_id' in meta):
+        state = (teams.get_team_session(root_sid) or {}).get('state') or {}
+        teams.update_team_state(root_sid, last_settled_deploy_seq=max(
+            seq, _safe_nonneg_int(state.get('last_settled_deploy_seq'))))
     if clear_active_worker:
         teams.update_team_state(
             root_sid, active_worker_sid=None, active_worker_baseline=0, hold_coordinator_draft=False,

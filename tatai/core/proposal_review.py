@@ -40,6 +40,16 @@ _PROPOSAL_SECTION = re.compile(
 _STRUCTURE_LINE = re.compile(
     r'^\s*(?:#{1,6}\s+|[-*+]\s+|[\d一二三四五六七八九十]+[.、)）]\s*|\*\*[^*\n]+\*\*)', re.M,
 )
+_PROPOSAL_ACTIONS = re.compile(
+    r'治本动作|改造项|最小(?:完备)?改动|落地方向|下一批优化'
+    r'|收紧(?:后的)?\s*(?:[\d一二三四五六七八九十]+\s*项\s*)?方案', re.I,
+)
+_PROPOSAL_CONFIRMATION = re.compile(
+    r'确认后(?:我)?(?:再)?(?:落地|实施|推进)|回我[“「\s]*落地|你确认后|拍板即可', re.I,
+)
+_ACTION_LINE = re.compile(
+    r'^\s*(?:#{1,6}\s+)?(?:\*\*)?(?:[-*+]\s+|[\d一二三四五六七八九十]+[.、)）]\s*)', re.M,
+)
 _SMALL_FIX = re.compile(
     r'单点(?:小修|缺陷|修复|问题)|(?:只|仅)(?:需|要)?(?:改|修|修复)(?:这一|这|一)处'
     r'|(?:只|仅)(?:需|要)?(?:改|修)(?:一行|文案|样式|单测)|一行(?:小修|修复|改动)'
@@ -133,6 +143,11 @@ def should_review_proposal(
     # A research receipt by itself never turns the current request into a proposal.
     proposal_intent = bool(teams.is_planning_or_discussion_prompt(turn_user_text) or _PROPOSAL_REQUEST.search(user_request))
     if proposal_intent and _PROPOSAL_SECTION.search(body) and len(_STRUCTURE_LINE.findall(body)) >= 2:
+        return True, 'substantive_proposal'
+    # The architect can enter proposal mode while answering a factual/review turn.
+    # Require an action list AND an invitation to implement, not metrics alone.
+    if ((_PROPOSAL_SECTION.search(body) or _PROPOSAL_ACTIONS.search(body))
+            and _PROPOSAL_CONFIRMATION.search(body) and len(_ACTION_LINE.findall(body)) >= 2):
         return True, 'substantive_proposal'
     return False, 'no_proposal'
 

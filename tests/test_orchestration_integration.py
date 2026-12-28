@@ -462,6 +462,106 @@ class OrchestrationIntegrationTests(unittest.TestCase):
                 self.assertEqual(status, 'completed')
                 self.assertEqual(efforts, ['xhigh', expected])
 
+    def test_warm_role_effort_roundtrip_memory_restart_upgrade_and_fresh(self):
+        for rid, action, model, previous, target in (
+            ('2-2', 'review', 'aiden_gw/gemini-4-neon', 'high', 'medium'),
+            ('1-2', 'ops', 'aiden_gw/gpt-6.1-sol', 'medium', 'low'),
+            ('2-1', 'code', 'aiden_gw/gpt-6.1-sol', 'high', 'medium'),
+            ('coder', 'code', 'gpt-6.1-terra', 'high', 'medium'),
+        ):
+            with self.subTest(role=rid, model=model):
+                sid = self.sid + '-warm-' + rid
+                template = next(r for r in self.cfg['roles'] if r['id'] == 'coder')
+                configured = dict(template, id=rid, mention=rid, host='codex', model=model,
+                    effort=previous, action_mode=action, session_policy='persistent')
+                cfg = dict(self.cfg, roles=[configured, *[r for r in self.cfg['roles'] if r['id'] != 'coder']])
+                teams.enable_team_session(sid, cfg, virtual_root=True)
+                self.board.sessions[sid] = dict(self.board.sessions[self.sid], session_id=sid)
+                wsid = sid + '-worker'
+                observed = []
+                def worker(role, *_):
+                    observed.append(role['effort'])
+                    return '已完成', wsid
+                def execute(role, **kw):
+                    return team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '本步',
+                        worker_executor=worker, worker_binding_role_id=rid, session_mode=kw.pop('session_mode', 'continue'),
+                        stop_event=threading.Event(), **kw)
+                with patch.object(team_orchestrator, 'persist_observed', lambda *a, **k: None):
+                    execute(configured)
+                    self.assertEqual(self.board.sessions[wsid]['last_effective_effort'], previous)
+                    step = dict(configured, effort=target, ops_effort_optimized=target)
+                    result = execute(step, codex_options=(model, target))
+                    expected = target if model == 'gpt-6.1-terra' else previous
+                    self.assertEqual(result['reply_meta']['effective_effort'], expected)
+                    self.assertEqual(observed[-1], expected)
+                    if expected != target:
+                        self.assertEqual(result['reply_meta']['warm_cache_effort_preserved_from'], target)
+                        self.assertNotIn('ops_effort_optimized', result['reply_meta'])
+                    self.board.sessions[wsid].pop('last_effective_effort')
+                    result = execute(step, codex_options=(model, target))
+                    self.assertEqual(result['reply_meta']['effective_effort'], expected)
+                    # Explicit quality upgrade stays reachable even on proxy channels.
+                    result = execute(dict(configured, effort='xhigh'), codex_options=(model, 'xhigh'))
+                    self.assertEqual(result['reply_meta']['effective_effort'], 'xhigh')
+                    self.assertNotIn('warm_cache_effort_preserved_from', result['reply_meta'])
+                    result = execute(step, codex_options=(model, target), session_mode='fresh')
+                    self.assertEqual(result['reply_meta']['effective_effort'], target)
+                    self.assertTrue(result['reply_meta'].get('session_rotated'))
+                saved = next(r for r in teams.get_team_session(sid)['config']['roles'] if r['id'] == rid)
+                self.assertEqual(saved['effort'], previous)
+
+    def test_regular_deploy_report_no_user_entry_roundtrip_closes_boundary_once(self):
+        cfg = dict(self.cfg, auto_chain=False)
+        cfg['roles'] = [dict(r, host='codex', model='aiden_gw/gpt-6.1-sol', effort='high')
+                        if r['id'] == 'lead' else dict(r) for r in cfg['roles']]
+        teams.enable_team_session(self.sid, cfg, virtual_root=True)
+        warm, fresh = 'regular-report-warm', 'regular-report-fresh'
+        model = 'aiden_gw/gpt-6.1-sol'
+        teams.bind_worker_session(self.sid, 'lead', warm, 'codex', warm, app_model=model)
+        self.board.sessions[warm] = dict(session_id=warm, provider='codex', cwd=str(self.workspace),
+            context_tokens=250_000, context_window=1_000_000, last_effective_effort='high')
+        old = teams.append_ledger_entry(self.sid, 'user', '完成本批次部署')
+        teams.advance_worker_cursor(self.sid, 'lead', old)
+        teams.update_team_state(self.sid, last_user_prompt='完成本批次部署')
+        replies = []
+        execute = team_orchestrator._execute_role_attempt
+        def observe(*args, **kwargs):
+            result = execute(*args, **kwargs)
+            replies.append(result)
+            return result
+        returned_sid = [warm]
+        def worker(*_):
+            return '交付完成', returned_sid[0]
+        def run(prompt, **kwargs):
+            team_orchestrator.start_team_turn(self.board, self.sid, prompt=prompt,
+                worker_executor=worker, **kwargs)
+            deadline = time.monotonic() + 8
+            while team_orchestrator.is_team_run_active(self.sid) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(team_orchestrator.is_team_run_active(self.sid))
+            self.assertEqual(teams.get_team_session(self.sid)['state'].get('last_error'), None)
+        with patch.object(team_orchestrator, 'persist_observed'), \
+             patch.object(team_orchestrator, '_execute_role_attempt', side_effect=observe), \
+             patch.object(worktree_handlers, 'finish_post_deploy_report'), \
+             patch.object(worktree_handlers, 'prepare_post_deploy_report_wait', return_value=False):
+            run('发布完成，仅汇报', record_user_entry=False, request_id='regular-report-callback',
+                user_meta={'internal_worktree_task': 'post_deploy_report'})
+            entries = teams.list_ledger_entries(self.sid)
+            self.assertEqual([e['entry_kind'] for e in entries], ['user', 'role_reply'])
+            report = entries[-1]
+            self.assertEqual(report['meta']['deploy_report_request_id'], 'regular-report-callback')
+            self.assertTrue(report['meta']['post_deploy_report'])
+            self.assertFalse(report['meta'].get('session_rotated'))
+            self.assertEqual(teams.get_team_session(self.sid)['state']['last_settled_deploy_seq'], report['seq'])
+            self.assertEqual(replies[-1]['worker_sid'], warm)
+            returned_sid[0] = fresh
+            run('@lead 开始下一批任务')
+            self.assertEqual(replies[-1]['reply_meta'].get('rotation_reason'),
+                'coordinator_settled_boundary_working_set')
+            self.board.sessions[fresh].update(context_tokens=250_000, context_window=1_000_000)
+            run('@lead 继续新批次任务')
+            self.assertFalse(replies[-1]['reply_meta'].get('session_rotated'))
+
     def test_auto_merge_review_authorization_reuses_worktree_permissions(self):
         resolve = team_orchestrator._session_plans_auto_merge_or_deploy
         for state in ({'turn_read_only': True}, {'active_internal_worktree_task': 'post_deploy_report'}):

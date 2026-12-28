@@ -303,7 +303,7 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
 
     def test_million_window_natural_boundary_caps_and_effort_after_rotation(self):
         for task, new_turn, context, settled, reason, expected_effort in (
-            ('post_deploy_report', False, 200_000, False, 'coordinator_settled_boundary_working_set', 'medium'),
+            ('post_deploy_report', False, 200_000, False, None, 'xhigh'),
             ('post_deploy_report', False, 199_999, False, None, 'xhigh'),
             ('', True, 300_000, True, 'coordinator_settled_boundary_working_set', 'xhigh'),
             ('', True, 320_000, False, 'coordinator_new_turn_high_context', 'xhigh'),
@@ -344,8 +344,124 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         self.assertFalse(team_orchestrator._has_settled_deploy_boundary_since(sid, old, {}))
         teams.append_ledger_entry(sid, 'system_trigger', 'done', meta={'worktree_deploy_settled': True})
         self.assertTrue(team_orchestrator._has_settled_deploy_boundary_since(sid, old, {}))
-        self.assertTrue(team_orchestrator._has_settled_deploy_boundary_since(
+        self.assertFalse(team_orchestrator._has_settled_deploy_boundary_since(
             sid, 999, {'active_internal_worktree_task': 'post_deploy_report'}))
+
+    def test_deploy_callbacks_keep_cache_until_real_new_user_turn_without_losing_boundary(self):
+        for context in (200_000, 250_000, 300_000):
+            for read_only in (False, True):
+                with self.subTest(context=context, read_only=read_only):
+                    sid = f'callback-boundary-{context}-{read_only}'
+                    cfg, role = self._setup_coord(sid, cursor_seq=0, ctx_tokens=context)
+                    role = dict(role, host='codex', model='aiden_gw/gpt-6.1-sol', effort='high')
+                    wsid = 'coord-worker-1'
+                    self.board.sessions[wsid].update(provider='codex', context_window=1_000_000,
+                        last_effective_effort='high')
+                    teams.bind_worker_session(sid, role['id'], wsid, 'codex', wsid, app_model=role['model'])
+                    old = teams.append_ledger_entry(sid, 'user', '实施')
+                    teams.advance_worker_cursor(sid, role['id'], old)
+                    settled = teams.append_ledger_entry(sid, 'system_trigger', '部署完成 settled')
+                    teams.update_team_state(sid, turn_read_only=read_only,
+                        active_internal_worktree_task='post_deploy_report', turn_internal_input=True,
+                        last_turn_trigger_kind='worktree_deploy_settled')
+                    result = team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '继续验收',
+                        dynamic_controller=True, turn_start_seq=settled,
+                        worker_executor=lambda *_: ('验收完成', wsid), stop_event=Event())
+                    self.assertFalse(result['reply_meta'].get('session_rotated'))
+                    self.assertGreater(teams.get_team_session(sid)['workers'][role['id']]['cursor_seq'], settled)
+                    # Restart: no memory floor remains; recover it from the real role receipt.
+                    self.board.sessions[wsid].pop('worker_session_start_seq')
+                    turn = teams.append_ledger_entry(sid, 'user', '开始新的任务')
+                    teams.update_team_state(sid, turn_read_only=False, active_internal_worktree_task=None,
+                        turn_internal_input=False, last_turn_trigger_kind='human')
+                    result = team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '新任务',
+                        dynamic_controller=True, turn_start_seq=turn,
+                        worker_executor=lambda *_: ('开始新批次', 'fresh-' + sid), stop_event=Event())
+                    self.assertEqual(result['reply_meta'].get('rotation_reason'),
+                        'coordinator_settled_boundary_working_set')
+                    fresh = result['worker_sid']
+                    self.board.sessions[fresh].update(context_tokens=context, context_window=1_000_000)
+                    self.board.sessions[fresh].pop('worker_session_start_seq')
+                    turn = teams.append_ledger_entry(sid, 'user', '继续当前新批次')
+                    result = team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '继续',
+                        dynamic_controller=True, turn_start_seq=turn,
+                        worker_executor=lambda *_: ('继续完成', fresh), stop_event=Event())
+                    self.assertFalse(result['reply_meta'].get('session_rotated'))
+
+    def test_internal_system_turn_is_not_new_user_boundary(self):
+        sid = 'internal-boundary'
+        cfg, role = self._setup_coord(sid, cursor_seq=0, ctx_tokens=250_000)
+        self.board.sessions['coord-worker-1'].update(context_window=1_000_000)
+        teams.append_ledger_entry(sid, 'system_trigger', 'settled')
+        turn = teams.append_ledger_entry(sid, 'system_trigger', '继续验收')
+        teams.update_team_state(sid, last_turn_trigger_kind='worktree_deploy_settled')
+        result = team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '验收',
+            dynamic_controller=True, turn_start_seq=turn,
+            worker_executor=lambda *_: ('完成', 'coord-worker-1'), stop_event=Event())
+        self.assertFalse(result['reply_meta'].get('session_rotated'))
+
+    def test_report_reply_alone_closes_batch_without_system_trigger_and_survives_restart(self):
+        sid = 'report-only-boundary'
+        cfg, role = self._setup_coord(sid, cursor_seq=0, ctx_tokens=250_000)
+        role = dict(role, host='codex', model='aiden_gw/gpt-6.1-sol', effort='high')
+        wsid = 'coord-worker-1'
+        self.board.sessions[wsid].update(provider='codex', context_window=1_000_000,
+            last_effective_effort='high')
+        teams.bind_worker_session(sid, role['id'], wsid, 'codex', wsid, app_model=role['model'])
+        old = teams.append_ledger_entry(sid, 'user', '完成部署')
+        teams.advance_worker_cursor(sid, role['id'], old)
+        teams.update_team_state(sid, turn_read_only=True, turn_internal_input=True,
+            active_internal_worktree_task='post_deploy_report')
+        report = team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '汇报',
+            dynamic_controller=True, turn_start_seq=old, root_req_id='report-only-callback',
+            worker_executor=lambda *_: ('发布完成', wsid), stop_event=Event())
+        self.assertFalse(report['reply_meta'].get('session_rotated'))
+        self.assertTrue(report['reply_meta']['post_deploy_report'])
+        state = teams.get_team_session(sid)['state']
+        self.assertEqual(state['last_settled_deploy_seq'], report['seq'])
+        entries = teams.list_ledger_entries(sid)
+        self.assertEqual([e['entry_kind'] for e in entries], ['user', 'role_reply'])
+        # Ledger-only recovery also works when an older restart lost the state watermark.
+        worker = teams.get_team_session(sid)['workers'][role['id']]
+        self.assertTrue(team_orchestrator._has_settled_deploy_boundary_since(
+            sid, report['seq'], {}, worker=worker))
+        teams.update_team_state(sid, last_settled_deploy_seq=0, turn_read_only=False,
+            turn_internal_input=False, active_internal_worktree_task=None, last_turn_trigger_kind='human')
+        self.board.sessions[wsid].pop('worker_session_start_seq')
+        turn = teams.append_ledger_entry(sid, 'user', '下一批任务')
+        fresh = 'report-only-fresh'
+        result = team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '新任务',
+            dynamic_controller=True, turn_start_seq=turn,
+            worker_executor=lambda *_: ('开始新任务', fresh), stop_event=Event())
+        self.assertEqual(result['reply_meta'].get('rotation_reason'), 'coordinator_settled_boundary_working_set')
+        self.board.sessions[fresh].update(context_tokens=250_000, context_window=1_000_000)
+        turn = teams.append_ledger_entry(sid, 'user', '继续新批次')
+        result = team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '继续',
+            dynamic_controller=True, turn_start_seq=turn,
+            worker_executor=lambda *_: ('继续完成', fresh), stop_event=Event())
+        self.assertFalse(result['reply_meta'].get('session_rotated'))
+
+    def test_settled_boundary_uses_worker_floor_and_state_watermark_not_cursor(self):
+        sid = 'worker-floor'
+        self._setup_coord(sid)
+        seq = teams.append_ledger_entry(sid, 'system_trigger', 'settled')
+        worker = {'worker_session_id': 'warm', 'worker_session_start_seq': seq - 1}
+        self.assertTrue(team_orchestrator._has_settled_deploy_boundary_since(sid, seq + 10, {}, worker=worker))
+        self.assertTrue(team_orchestrator._has_settled_deploy_boundary_since(
+            sid, seq + 10, {'last_settled_deploy_seq': seq}, worker=worker))
+        worker['worker_session_start_seq'] = seq
+        self.assertFalse(team_orchestrator._has_settled_deploy_boundary_since(
+            sid, seq + 10, {'last_settled_deploy_seq': seq}, worker=worker))
+
+    def test_restart_registration_timestamp_does_not_replace_worker_birth(self):
+        sid = 'restart-worker-birth'
+        self._setup_coord(sid, cursor_seq=0)
+        seq = teams.append_ledger_entry(sid, 'system_trigger', 'settled')
+        teams.advance_worker_cursor(sid, '3-1', seq)
+        worker = teams.get_team_session(sid)['workers']['3-1']
+        self.assertNotIn('created_at', worker)
+        self.assertTrue(team_orchestrator._has_settled_deploy_boundary_since(
+            sid, seq, {}, worker=worker, wsession={'created_at': time.time()}))
 
     def test_first_call_metrics_override_masked_totals_and_fall_back_for_legacy(self):
         for first, window, expected in (
@@ -501,6 +617,159 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         )
         self.assertEqual(fallback_zero_cr, 190_000)
         self.assertTrue(suffered_zero_cr)
+
+
+class WarmSessionEffortTests(_IsolatedHealthTestCase):
+    def test_antigravity_app_main_flow_preserves_downgrade_before_model_switch_and_cli_checks(self):
+        for direct, previous, target, expected, rotated, switch in (
+            (True, 'high', 'medium', 'high', False, False),
+            (False, 'high', 'medium', 'high', False, False),
+            (True, 'medium', 'high', 'high', True, False),
+            (False, 'medium', 'high', 'high', False, True),
+        ):
+            with self.subTest(direct=direct, previous=previous, target=target):
+                sid = f'agy-main-flow-{direct}-{previous}-{target}'
+                cfg = teams.validate_team_config(teams.daily_dev_preset())
+                role = dict(next(r for r in cfg['roles'] if r['id'] == 'coder'),
+                    host='antigravity', harness='app', model=f'gemini-4-neon-{target}',
+                    effort=target, session_policy='persistent', level_model_override=True)
+                teams.enable_team_session(sid, cfg, virtual_root=True)
+                wsid = sid + '-warm'
+                self.board.sessions[sid] = dict(session_id=sid, provider='codex', cwd=str(self.workspace))
+                self.board.sessions[wsid] = dict(session_id=wsid, provider='antigravity', endpoint='app',
+                    cwd=str(self.workspace), last_effective_effort=previous)
+                app_model = f'gemini-4-neon-{previous}'
+                teams.bind_worker_session(sid, role['id'], wsid, 'antigravity', wsid, app_model=app_model)
+                observed = []
+                def launch(_board, _sid, actual, _cwd, _prompt, _clean, _images, existing, **kwargs):
+                    observed.append((actual, existing, kwargs))
+                    self.assertEqual(actual['effort'], expected)
+                    self.assertEqual(kwargs['override_app_model'], switch)
+                    self.assertIsNone(kwargs['harness_override'])
+                    if rotated:
+                        self.assertIsNone(existing)
+                        return sid + '-fresh', 0, 'app'
+                    self.assertEqual(existing['worker_session_id'], wsid)
+                    if target == 'medium':
+                        self.assertEqual(actual['model'], app_model)
+                        self.assertNotIn('level_model_override', actual)
+                    return wsid, 0, 'app'
+                # No native host is launched: verify the real pre-launch execution boundary.
+                with patch.object(team_orchestrator, '_ensure_existing_worker_registered',
+                                  side_effect=lambda *a: a[-1]), \
+                     patch.object(team_orchestrator, 'check_native_harness_ready',
+                                  return_value=(True, '', {'direct': direct, 'sidecar': not direct})), \
+                     patch.object(team_orchestrator.antigravity_launch, 'resolve_agy', return_value='/stub/agy') as cli, \
+                     patch.object(team_orchestrator, '_launch_or_resume_antigravity_worker', side_effect=launch), \
+                     patch.object(team_orchestrator, '_await_worker_reply', return_value='完成'), \
+                     patch.object(team_orchestrator, '_notify_role_delegation'), \
+                     patch.object(team_orchestrator, 'persist_observed'), \
+                     patch.object(team_orchestrator, 'read_raw_host_transcript', return_value={'messages': []}):
+                    result = team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '复审',
+                        effort_override=target, session_mode='continue', stop_event=Event())
+                cli.assert_not_called()
+                self.assertEqual(len(observed), 1)
+                self.assertEqual(bool(result['reply_meta'].get('session_rotated')), rotated)
+                self.assertEqual(result['reply_meta']['actual_harness'], 'app')
+                self.assertEqual(result['reply_meta']['effective_effort'], expected)
+                self.assertEqual(role['model'], f'gemini-4-neon-{target}')
+                if target == 'medium':
+                    self.assertEqual(result['reply_meta']['warm_cache_effort_preserved_from'], target)
+                else:
+                    self.assertNotIn('warm_cache_effort_preserved_from', result['reply_meta'])
+
+    def test_all_roles_preserve_only_downgrades_and_never_mutate_configuration(self):
+        for role_id, model, previous, target, expected in (
+            ('2-2', 'aiden_gw/gemini-4-neon', 'high', 'medium', 'high'),
+            ('2-2', 'aiden_gw/gemini-4-neon', 'high', 'low', 'high'),
+            ('1-2', 'aiden_gw/gpt-6.1-sol', 'medium', 'low', 'medium'),
+            ('2-1', 'aiden_gw/gpt-6.1-sol', 'high', 'medium', 'high'),
+            ('3-1', 'aiden_gw/gpt-6.1-sol', 'xhigh', 'medium', 'xhigh'),
+            ('2-1', 'aiden_gw/gpt-6.1-sol', 'low', 'medium', 'medium'),
+            ('2-2', 'aiden_gw/gemini-4-neon', 'medium', 'high', 'high'),
+            ('1-2', 'gpt-6.1-terra', 'high', 'low', 'low'),
+            ('1-2', 'aiden_gw/gpt-6.1-sol', 'medium', 'medium', 'medium'),
+        ):
+            with self.subTest(role_id=role_id, previous=previous, target=target, model=model):
+                role = dict(id=role_id, host='codex', model=model, effort=target, ops_effort_optimized=target)
+                self.board.sessions['warm'] = dict(last_effective_effort=previous)
+                with patch.object(teams, 'list_ledger_entries') as lookup:
+                    actual, options, preserved = team_orchestrator._preserve_warm_session_effort(
+                        self.board, 'root', role, (model, target), {'worker_session_id': 'warm'},
+                        reusing_warm_session=True)
+                lookup.assert_not_called()
+                self.assertEqual(actual['effort'], expected)
+                self.assertEqual(options, (model, expected))
+                self.assertEqual(preserved, target if expected != target else None)
+                if preserved:
+                    self.assertNotIn('ops_effort_optimized', actual)
+                self.assertEqual(role, dict(id=role_id, host='codex', model=model,
+                    effort=target, ops_effort_optimized=target))
+
+    def test_new_rotated_sessions_unknown_efforts_and_worker_memory(self):
+        role = dict(id='2-1', host='codex', model='aiden_gw/gpt-6.1-sol', effort='medium')
+        worker = dict(worker_session_id='warm', last_effective_effort='high')
+        with patch.object(teams, 'list_ledger_entries') as lookup:
+            for existing, warm in ((worker, False), (None, False)):
+                actual, options, preserved = team_orchestrator._preserve_warm_session_effort(
+                    self.board, 'root', role, None, existing, reusing_warm_session=warm)
+                self.assertEqual((actual, options, preserved), (role, None, None))
+            actual, _, preserved = team_orchestrator._preserve_warm_session_effort(
+                self.board, 'root', role, None, worker, reusing_warm_session=True)
+            self.assertEqual((actual['effort'], preserved), ('high', 'medium'))
+            invalid = dict(role, effort='invalid')
+            self.assertEqual(team_orchestrator._preserve_warm_session_effort(
+                self.board, 'root', invalid, None, worker, reusing_warm_session=True), (invalid, None, None))
+        lookup.assert_not_called()
+
+    def test_restart_fallback_uses_latest_reply_from_this_role_and_worker(self):
+        sid = 'effort-restart'
+        teams.enable_team_session(sid, teams.daily_dev_preset())
+        role = dict(id='2-2', host='codex', model='aiden_gw/gemini-4-neon', effort='low')
+        entries = (
+            ('2-2', {'worker_session_id': 'old', 'effective_effort': 'max'}),
+            ('2-2', {'worker_session_id': 'warm', 'effective_effort': 'high'}),
+            ('2-2', {'worker_session_id': 'warm', 'effective_effort': 'medium'}),
+            ('1-2', {'worker_session_id': 'warm', 'effective_effort': 'max'}),
+            ('2-2', {'worker_session_id': 'other', 'effective_effort': 'max'}),
+        )
+        for rid, meta in entries:
+            teams.append_ledger_entry(sid, 'role_reply', '完成', role_id=rid, meta=meta)
+        actual, options, preserved = team_orchestrator._preserve_warm_session_effort(
+            self.board, sid, role, (role['model'], 'low'), {'worker_session_id': 'warm'},
+            reusing_warm_session=True)
+        self.assertEqual((actual['effort'], options[1], preserved), ('medium', 'medium', 'low'))
+
+    def test_legacy_reply_fallback_respects_worker_creation_floor(self):
+        sid = 'effort-legacy'
+        teams.enable_team_session(sid, teams.daily_dev_preset())
+        role = dict(id='2-1', host='codex', model='aiden_gw/gpt-6.1-sol', effort='low')
+        old = teams.append_ledger_entry(sid, 'role_reply', '旧会话', role_id='2-1', meta={'effort': 'max'})
+        worker = dict(worker_session_id='warm', created_at=time.time())
+        actual, _, preserved = team_orchestrator._preserve_warm_session_effort(
+            self.board, sid, role, None, worker, reusing_warm_session=True)
+        self.assertEqual((actual['effort'], preserved), ('low', None))
+        teams.append_ledger_entry(sid, 'role_reply', '新会话', role_id='2-1', meta={'effort': 'high'})
+        actual, _, preserved = team_orchestrator._preserve_warm_session_effort(
+            self.board, sid, role, None, worker, reusing_warm_session=True)
+        self.assertEqual((actual['effort'], preserved), ('high', 'low'))
+
+    def test_claude_and_antigravity_share_guard_but_upgrades_remain_allowed(self):
+        for host, model in (('claude', 'claude-opus-4'), ('antigravity', 'gemini-4-neon-medium')):
+            with self.subTest(host=host):
+                role = dict(id='2-2', host=host, model=model, effort='medium')
+                self.board.sessions['warm'] = {'last_effective_effort': 'high'}
+                actual, options, preserved = team_orchestrator._preserve_warm_session_effort(
+                    self.board, 'root', role, (model, 'medium'), {'worker_session_id': 'warm'},
+                    reusing_warm_session=True)
+                self.assertEqual((actual['effort'], options[1], preserved), ('high', 'high', 'medium'))
+                if host == 'antigravity':
+                    self.assertEqual((actual['model'], options[0]), ('gemini-4-neon-high', 'gemini-4-neon-high'))
+                self.board.sessions['warm']['last_effective_effort'] = 'low'
+                actual, _, preserved = team_orchestrator._preserve_warm_session_effort(
+                    self.board, 'root', role, None, {'worker_session_id': 'warm'},
+                    reusing_warm_session=True)
+                self.assertEqual((actual['effort'], preserved), ('medium', None))
 
 
 class CoordinatorWhitelistEffortTests(_IsolatedHealthTestCase):
