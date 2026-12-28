@@ -407,6 +407,7 @@ def _summary_row_contribution(board, item, *, child_ids, hidden_team_workers, hi
                               followups, pending_approval_sids, team_summaries, read_markers, active_watch_armed,
                               integrator_runs, integrator_child_rows, callback_attention_sids=frozenset()):
     import observed_sessions
+    from tatai.core import teams
     from tatai.web.handlers import worktree
 
     sid = item.get('session_id')
@@ -469,7 +470,7 @@ def _summary_row_contribution(board, item, *, child_ids, hidden_team_workers, hi
             if status == 'running':
                 status = 'completed'
             needs_ruling = (team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
-        needs_input = needs_input or bool(team.get('checkpoint'))
+        needs_input = needs_input or teams.checkpoint_requires_human(team.get('checkpoint'))
 
     awaiting = item.get('awaiting')
     needs_approval = needs_approval or int(item.get('pending_approvals') or 0) > 0

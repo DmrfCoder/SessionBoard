@@ -139,6 +139,90 @@ function setupDesktopStartup(tasks, {search = '', hydratedSelectedId = null} = {
 const rows = root => root.findAll(child => child.classList.contains('task-swipe')).map(row => row.dataset.sessionId);
 const dockIds = dock => dock.children.map(row => row.dataset.sessionId);
 
+test('v2 cold hydration puts unread completed integrators in the dock on the first frame', () => {
+  const {context, elements, dock, dockList, summary, toggle} = setup([]);
+  vm.runInContext(web('legacy/message-cache.js'), context);
+  // Load the real hydration entry without starting timers, navigation or network requests.
+  vm.runInContext(web('legacy/boot.js').split("$('approve').addEventListener")[0], context);
+  const records=new Map();
+  const storage={getItem:key=>records.get(key),setItem:(key,value)=>records.set(key,value),removeItem:key=>records.delete(key)};
+  context.boardSnapshotCache=context.createBoardSnapshotCache(storage);
+  const entries=[
+    integrator('session-board',{status:'deploying',active_batch:{batch_seq:8,state:'started',job_ids:['a','b']}},
+      {unread:true,project_name:'SessionBoard'}),
+    integrator('personal-ai',{status:'idle',last_deployed_commit:'1234567890'},
+      {unread:true,project_name:'PersonalAI'}),
+    task('ordinary-unread',{unread:true}),
+    task('ordinary-running',{status:'running'}),
+    task('ordinary-launching',{status:'launching'}),
+    task('ordinary-deploy',{worktree_deploy_running:true}),
+    task('archived-running',{status:'running',board_archived:true}),
+  ];
+  context.tasksHydratedFromCache=false;
+  context.boardSnapshotCache.save('',{tasks:entries});
+  assert.equal(context.boardSnapshotCache.load('').tasks.length,entries.length);
+  context.hydrateInitialBoardCache();
+  assert.equal(context.tasksHydratedFromCache,true);
+  assert.equal(elements.total.textContent,'5');
+  assert.equal(elements.running.textContent,'3');
+  context.setListMode('recent');
+  vm.runInContext("statusFilter='running'",context);
+  context.renderList();
+  assert.ok(rows(elements.list).includes('ordinary-unread'),'unread ordinary completion remains in recent finished');
+  assert.ok(!rows(elements.list).some(id=>['session-board','personal-ai'].includes(id)));
+  const recent=elements.list.querySelector('.recent-finished-group');
+  assert.ok(recent);
+  assert.deepEqual(rows(recent),['ordinary-unread']);
+  assert.equal(dock.hidden,false);
+  assert.equal(elements['integrator-dock-count'].textContent,'2');
+  assert.equal(toggle.dataset.tone,'deploying');
+  assert.equal(summary.textContent,'1 个发布中');
+  // Expand for inspection without a refresh or server response.
+  toggle.click();
+  assert.deepEqual(dockIds(dockList),['session-board','personal-ai']);
+  assert.equal(dockList.children[0].querySelector('.integrator-dock-subtitle').textContent,'第 8 批发布中（含 2 笔改动）');
+  assert.equal(dockList.children[1].querySelector('.integrator-dock-subtitle').textContent,'空闲 · 已部署 12345678');
+});
+
+test('computer switching restores the v2 dock and prefers ordinary sessions for missing selections', () => {
+  const entry=integrator('deploy',{status:'deploying',active_batch:{batch_seq:4,state:'started',batch_size:1}});
+  const archived=task('archived',{board_archived:true});
+  const ordinary=task('ordinary');
+  for(const [items,selected,expected] of [
+    [[entry,archived,ordinary],null,'ordinary'],
+    [[entry,archived,ordinary],'missing','ordinary'],
+    [[entry,archived],null,'archived'],
+    [[entry],null,'deploy'],
+    [[entry,ordinary],'deploy','deploy'],
+  ]){
+    const {context,elements,dock}=setup([]);
+    elements.shell=new Element('div');
+    const selections=[];
+    Object.assign(context,{
+      Tatai:{computers:{activeId:()=> 'remote',subscribeSwitch(){}}},
+      promptDrafts:{save(){}},pollTimer:null,kickTimer:null,eventSource:null,
+      messagesAbort:null,messagesBusy:null,messagesAgain:false,refreshBusy:null,refreshAgain:false,
+      staleSince:0,lastSelectedSyncSig:'',lastSelectedRunning:null,selectionGeneration:0,
+      messageNodes:new Map(),confirmationBySession:new Map(),optimisticBySession:new Map(),
+      matchMedia:()=>({matches:true}),connectEvents(){},schedulePoll(){},
+      refresh(){},loadModels(){},loadUsageLimits(){},loadClaudeUsage(){},loadAntigravityUsage(){},
+      select(id){selections.push(id);context.selected=id},
+    });
+    vm.runInContext(web('legacy/message-cache.js')+'\n'+web('legacy/computer-switch.js'),context);
+    const records=new Map();
+    const storage={getItem:key=>records.get(key),setItem:(key,value)=>records.set(key,value),removeItem:key=>records.delete(key)};
+    context.boardSnapshotCache=context.createBoardSnapshotCache(storage);
+    context.boardSnapshotCache.save('pc:remote:',{tasks:items,selected});
+    assert.ok(records.has('tatai.board.tasksCache.v2:pc:remote:'));
+    context.handleComputerSwitched({id:'remote'});
+    assert.deepEqual(selections,[expected]);
+    assert.equal(dock.hidden,false);
+    assert.equal(elements['integrator-dock-count'].textContent,'1');
+    assert.equal(elements['integrator-dock-toggle'].dataset.tone,'deploying');
+    assert.ok(!rows(elements.list).includes('deploy'));
+  }
+});
+
 test('integrators never enter recent, pinned, project, search, status or archived results', () => {
   const active = integrator('integrator', {}, {pinned: true, status: 'running', unread: true, provider: 'claude'});
   const archived = integrator('archived-integrator', {}, {board_archived: true, project_root: '/other', unread: true});

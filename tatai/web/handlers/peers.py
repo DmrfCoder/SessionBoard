@@ -117,7 +117,7 @@ class PeerHandlers:
             if team_idle and status == 'running':
                 status = 'completed'
             needs_ruling = team_idle and (team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
-            needs_input = task.get('needs_input') or team.get('checkpoint')
+            needs_input = task.get('needs_input') or teams.checkpoint_requires_human(team.get('checkpoint'))
             needs_approval = task.get('needs_approval') or int(task.get('pending_approvals') or 0) > 0
             awaiting = task.get('awaiting')
             is_pend = needs_ruling or needs_approval or awaiting == 'question' or (status == 'running' and needs_input)

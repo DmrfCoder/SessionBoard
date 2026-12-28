@@ -481,7 +481,7 @@ def _business_session_needs_human(task, team):
     return bool(
         task.get('needs_input') or task.get('desktop_awaiting_question') or task.get('needs_approval')
         or int(task.get('pending_approvals') or 0) > 0 or task.get('awaiting') or task.get('last_error')
-        or team.get('checkpoint') or (team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
+        or teams.checkpoint_requires_human(team.get('checkpoint')) or (team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
     )
 
 
@@ -544,7 +544,7 @@ def viewed_target_activity_at(board, sid, *, task=None):
             view['team'] = tpub
             if tpub.get('status') != 'running' and view.get('status') == 'running':
                 view['status'] = 'completed'
-            if tpub.get('checkpoint'):
+            if teams.checkpoint_requires_human(tpub.get('checkpoint')):
                 view['needs_input'] = True
         record = bound_worktree(board, sid, include_inactive=True)
         if record and record['managed_by_tower'] and _record_sid(record) == sid:
