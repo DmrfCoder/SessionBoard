@@ -53,6 +53,19 @@ def effort_change_preserves_prefix_cache(host: str, model: str = '') -> bool:
     return host == 'codex' or model_name.startswith(('gpt-', 'o1', 'o3', 'o4', 'codex'))
 
 
+AUTO_RESUME_CHECKPOINT_KINDS = frozenset({'service_restart', 'desktop_question_resume'})
+
+
+def is_auto_resume_checkpoint(checkpoint) -> bool:
+    """Whether a checkpoint is a transient system pause that resumes automatically."""
+    return isinstance(checkpoint, dict) and checkpoint.get('kind') in AUTO_RESUME_CHECKPOINT_KINDS
+
+
+def checkpoint_requires_human(checkpoint) -> bool:
+    """Preserve legacy/manual checkpoints while excluding automatic recovery pauses."""
+    return bool(checkpoint) and not is_auto_resume_checkpoint(checkpoint)
+
+
 VALID_HOSTS = ('codex', 'claude', 'antigravity')
 VALID_HARNESS = ('auto', 'app', 'cli')
 VALID_PERMISSION_MODES = ('read_only', 'standard', 'write')

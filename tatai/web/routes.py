@@ -1031,7 +1031,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                     task.pop('current_turn_tokens', None)
                     task.pop('current_turn_usage', None)
                     task.pop('active_subagents', None)
-                if tpub.get('checkpoint'):
+                if teams.checkpoint_requires_human(tpub.get('checkpoint')):
                     task['needs_input'] = True
                 wsid = tpub.get('active_worker_sid')
                 active_worker_pairs = _team_active_worker_pairs(tpub)
@@ -2552,6 +2552,8 @@ def _find_session_questions(server, sids, sources, *, routing_sid=None):
 
 
 def _apply_session_questions(task, data, deadline, *, include_questions):
+    from tatai.core import teams
+
     groups = (data or {}).get('pending')
     if groups:
         first = groups[0]
@@ -2567,7 +2569,7 @@ def _apply_session_questions(task, data, deadline, *, include_questions):
     elif task.get('status') == 'running' and task.get('desktop_awaiting_question'):
         task.update(awaiting='question', needs_input=True)
     elif task.get('provider') == 'antigravity' and not task.get('is_repo_integrator'):
-        if not (task.get('team') or {}).get('checkpoint'):
+        if not teams.checkpoint_requires_human((task.get('team') or {}).get('checkpoint')):
             task['needs_input'] = False
         task.pop('desktop_awaiting_question', None)
 

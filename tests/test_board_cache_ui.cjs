@@ -4,6 +4,74 @@ const env={setTimeout};vm.createContext(env);
 vm.runInContext(legacy('message-cache.js'),env);
 vm.runInContext(legacy('usage.js'),env);
 
+{
+  const batch={batch_id:'batch',batch_seq:8,kind:'deploy',state:'started',dismissed:false,
+    target_branch:'main',target_commit:'abc',started_at:1,completed_at:2,queued_at:0,
+    job_ids:['a','b'],source_sessions:['large'],error_detail:'private',user_prompt:'private',
+    pre_deploy_sync:{log:'large'},deferred_install:{status:'waiting',log:'large'}};
+  const info={repo_root:'/repo',host:'codex',title:'部署',status:'deploying',active_batch_id:'batch',
+    active_run_session_id:'run',last_deployed_commit:'abc',target_branch:'main',pending:true,
+    pending_kind:'deploy',pending_merge_count:3.9,pending_deploy_count:-2,
+    active_batch:batch,latest_batch:batch,blocked_batch:batch,
+    queue_blocker:{reason:'r'.repeat(100),message:'m'.repeat(300),details:'large'},
+    batches:[batch],events:['large'],latest_troubleshoot_batch:batch,repo_lease:{large:true}};
+  const result=JSON.parse(JSON.stringify(env.slimTaskForCache({session_id:'integrator',
+    is_repo_integrator:true,repo_root:'/repo',project_root:'/project',worktree_deploy_running:true,integrator:info})));
+  assert.equal(result.is_repo_integrator,true);
+  assert.equal(result.repo_root,'/repo');
+  assert.equal(result.project_root,'/project');
+  assert.equal(result.worktree_deploy_running,true);
+  assert.deepEqual(result.integrator,{
+    slim:true,repo_root:'/repo',host:'codex',title:'部署',status:'deploying',active_batch_id:'batch',
+    active_run_session_id:'run',last_deployed_commit:'abc',target_branch:'main',pending:true,
+    pending_kind:'deploy',pending_merge_count:3,pending_deploy_count:0,
+    ...Object.fromEntries(['active_batch','latest_batch','blocked_batch'].map(key=>[key,{
+      batch_id:'batch',batch_seq:8,kind:'deploy',state:'started',dismissed:false,batch_size:2,
+      target_branch:'main',target_commit:'abc',started_at:1,completed_at:2,queued_at:0,
+      deferred_install:{status:'waiting'},
+    }])),queue_blocker:{reason:'r'.repeat(64),message:'m'.repeat(200)},
+  });
+  assert.equal(env.slimIntegratorBatchForCache({source_sessions:['a','b','c']}).batch_size,3);
+  assert.equal(env.slimIntegratorBatchForCache({...batch,batch_size:7}).batch_size,7);
+  assert.equal(Object.hasOwn(env.slimIntegratorBatchForCache({batch_id:'unknown-size'}),'batch_size'),false);
+  assert.equal(env.slimIntegratorBatchForCache({deferred_install:{log:'large'}}).deferred_install,undefined);
+  assert.equal(env.slimIntegratorForCache(null).slim,true);
+  assert.equal(env.slimTaskForCache({session_id:'ordinary',is_repo_integrator:'true'}).is_repo_integrator,undefined);
+
+  const records=new Map();
+  const storage={getItem:key=>records.get(key),setItem:(key,value)=>records.set(key,value),removeItem:key=>records.delete(key)};
+  const cache=env.createBoardSnapshotCache(storage);
+  for(const scope of ['', 'pc:remote:']){
+    const suffix=scope||'local',oldKey='tatai.board.tasksCache.v1:'+suffix,newKey='tatai.board.tasksCache.v2:'+suffix;
+    const dirty=JSON.stringify({tasks:[{session_id:'old-integrator',title:'集成与发布'}]});
+    records.set(oldKey,dirty);
+    assert.equal(cache.load(scope),null,'v1 snapshots must never hydrate');
+    assert.equal(records.has(oldKey),false);
+    assert.equal(records.has(newKey),false,'no title-based migration into v2');
+    records.set(oldKey,dirty);
+    const ordinary=Array.from({length:135},(_,i)=>({session_id:'ordinary-'+i}));
+    const integrators=['one','two','three'].map(session_id=>({session_id,is_repo_integrator:true,integrator:info}));
+    const items=[integrators[0],...ordinary,...integrators.slice(1)];
+    cache.save(scope,{tasks:[null,...items],selected:'ordinary-1'});
+    assert.equal(records.has(oldKey),false);
+    const loaded=cache.load(scope);
+    assert.equal(loaded.tasks.filter(t=>t.is_repo_integrator!==true).length,120);
+    assert.equal(loaded.tasks.filter(t=>t.is_repo_integrator===true).length,3);
+    assert.deepEqual(Array.from(loaded.tasks,t=>t.session_id),items.filter(t=>t.is_repo_integrator===true
+      ||Number(t.session_id.split('-')[1])<120).map(t=>t.session_id),'preserve relative order');
+    assert.equal(loaded.selected,'ordinary-1');
+  }
+  const blocked=env.createBoardSnapshotCache({getItem(){throw Error('blocked')},removeItem(){throw Error('blocked')}});
+  assert.equal(blocked.load(''),null);
+  env.Tatai={net:{isRelay:true},computers:{mode:'remote'}};
+  const oldLocalKey='tatai.board.tasksCache.v1:local';
+  records.set(oldLocalKey,'legacy');
+  assert.equal(cache.load(''),null);
+  assert.equal(records.get(oldLocalKey),'legacy','blocked unscoped loads must not delete local keys');
+  delete env.Tatai;
+  console.log('board snapshot v2 contract ok');
+}
+
 function memoryIndexedDB(){
   const conversations=new Map(),meta=new Map();
   let queue=Promise.resolve();

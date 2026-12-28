@@ -1039,7 +1039,7 @@ test('five connected computers maintain isolated lists, counters, and incrementa
   await settle();
   for (const id of ids.slice(1)) {
     const key = id === 'local' ? 'local' : 'pc:' + id + ':';
-    assert.equal(JSON.parse(stored.get('tatai.board.tasksCache.v1:' + key)).tasks[0].title, id + ':2');
+    assert.equal(JSON.parse(stored.get('tatai.board.tasksCache.v2:' + key)).tasks[0].title, id + ':2');
     assert.equal(scope.messageCache.peekFor(id, 'same').messages.at(-1).text, id + ':2');
     assert.equal(scope.messageCache.peekFor(id, 'same').messages.length, 2);
     assert.equal(scope.messageCache.peekFor(id, 'unread').messages.length, 2);

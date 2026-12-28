@@ -28081,8 +28081,49 @@ function idbConversationStore(){
   }
 }
 
-const BOARD_SNAPSHOT_PREFIX='tatai.board.tasksCache.v1:';
+const LEGACY_BOARD_SNAPSHOT_PREFIX='tatai.board.tasksCache.v1:';
+const BOARD_SNAPSHOT_PREFIX='tatai.board.tasksCache.v2:';
 const BOARD_SNAPSHOT_MAX_TASKS=120;
+
+function slimIntegratorBatchForCache(batch){
+  if(!batch||typeof batch!=='object'||Array.isArray(batch))return null;
+  const clip=(value,limit)=>typeof value==='string'?value.slice(0,limit):'';
+  const out={dismissed:!!batch.dismissed};
+  for(const key of ['batch_id','kind','state','target_branch','target_commit']){
+    if(typeof batch[key]==='string')out[key]=batch[key];
+  }
+  for(const key of ['batch_seq','started_at','completed_at','queued_at']){
+    if(typeof batch[key]==='string'||typeof batch[key]==='number'&&Number.isFinite(batch[key]))out[key]=batch[key];
+  }
+  const size=typeof batch.batch_size==='number'&&Number.isFinite(batch.batch_size)
+    ?batch.batch_size:(batch.job_ids||batch.source_sessions)?.length;
+  if(Number.isFinite(size))out.batch_size=Math.max(0,Math.floor(size));
+  if(batch.deferred_install?.status)out.deferred_install={status:clip(batch.deferred_install.status,32)};
+  return out
+}
+
+function slimIntegratorForCache(info){
+  const out={slim:true};
+  if(!info||typeof info!=='object'||Array.isArray(info))return out;
+  const clip=(value,limit)=>typeof value==='string'?value.slice(0,limit):'';
+  for(const key of ['repo_root','host','title','status','active_batch_id','active_run_session_id',
+    'last_deployed_commit','target_branch','pending_kind']){
+    if(typeof info[key]==='string')out[key]=info[key];
+  }
+  out.pending=!!info.pending;
+  for(const key of ['pending_merge_count','pending_deploy_count']){
+    const count=Number(info[key]);
+    out[key]=Number.isFinite(count)?Math.max(0,Math.floor(count)):0;
+  }
+  for(const key of ['active_batch','latest_batch','blocked_batch']){
+    const batch=slimIntegratorBatchForCache(info[key]);
+    if(batch)out[key]=batch;
+  }
+  if(info.queue_blocker&&typeof info.queue_blocker==='object'&&!Array.isArray(info.queue_blocker)){
+    out.queue_blocker={reason:clip(info.queue_blocker.reason,64),message:clip(info.queue_blocker.message,200)};
+  }
+  return out
+}
 
 function slimTaskForCache(t){
   if(!t||typeof t!=='object'||!t.session_id)return null;
@@ -28101,6 +28142,14 @@ function slimTaskForCache(t){
     updated_at:t.updated_at||0,
     content_stamp:t.content_stamp||'',
   };
+  for(const key of ['project_root','repo_root']){
+    if(typeof t[key]==='string'&&t[key])out[key]=t[key];
+  }
+  if(t.worktree_deploy_running)out.worktree_deploy_running=true;
+  if(t.is_repo_integrator===true){
+    out.is_repo_integrator=true;
+    out.integrator=slimIntegratorForCache(t.integrator);
+  }
   if(t.custom_title)out.custom_title=t.custom_title;
   if(t.status_pending)out.status_pending=t.status_pending;
   if(t.needs_approval)out.needs_approval=true;
@@ -28234,8 +28283,12 @@ function createBoardSnapshotCache(storage){
   const keyFor=scope=>BOARD_SNAPSHOT_PREFIX+(scope||'local');
   const blockedUnscoped=scope=>!scope&&typeof Tatai!=='undefined'&&Tatai.net?.isRelay
     &&Tatai.computers&&Tatai.computers.mode!=='local';
+  function clearLegacy(scope){
+    try{storage?.removeItem(LEGACY_BOARD_SNAPSHOT_PREFIX+(scope||'local'))}catch(e){}
+  }
   function load(scope){
     if(!storage||blockedUnscoped(scope))return null;
+    clearLegacy(scope);
     try{
       const raw=storage.getItem(keyFor(scope));
       if(!raw)return null;
@@ -28260,10 +28313,14 @@ function createBoardSnapshotCache(storage){
     if(!storage||blockedUnscoped(scope)||!Array.isArray(listItems))return;
     try{
       const slim=[];
+      let ordinaryCount=0;
       for(const item of listItems){
+        if(item?.is_repo_integrator!==true&&ordinaryCount>=BOARD_SNAPSHOT_MAX_TASKS)continue;
         const s=slimTaskForCache(item);
-        if(s)slim.push(s);
-        if(slim.length>=BOARD_SNAPSHOT_MAX_TASKS)break
+        if(s){
+          slim.push(s);
+          if(item.is_repo_integrator!==true)ordinaryCount++;
+        }
       }
       const prev=load(scope);
       const nextSelected=selId||(prev?.selected&&slim.some(t=>t.session_id===prev.selected)?prev.selected:null);
@@ -28273,7 +28330,8 @@ function createBoardSnapshotCache(storage){
         selected:nextSelected,
         installedHosts:nextHosts,
         savedAt:Date.now(),
-      }))
+      }));
+      clearLegacy(scope);
     }catch(e){}
   }
   function touchSelected(scope,selId){
@@ -55799,16 +55857,21 @@ function handleComputerSwitched(detail){
     const totalEl=$('total'),runEl=$('running');
     const ordinary=tasks.filter(task=>task.is_repo_integrator!==true);
     if(totalEl)totalEl.textContent=String(ordinary.length);
-    if(runEl)runEl.textContent=String(ordinary.filter(x=>x.status==='running'||x.status==='launching'||x.is_draft_creating).length);
+    if(runEl)runEl.textContent=String(ordinary.filter(x=>!x.board_archived&&(
+      typeof isRunningListTask==='function'?isRunningListTask(x)
+        :x.status==='running'||x.status==='launching'||x.is_draft_creating
+    )).length);
     selected=null;
     if(typeof clearSelectedViewIntent==='function')clearSelectedViewIntent();
     listSignature='';
     renderList();
     if(list&&snap?.listScrollTop)list.scrollTop=snap.listScrollTop;
     const realTasks=tasks.filter(task=>!task.is_draft_creating);
+    const ordinaryTasks=realTasks.filter(task=>task.is_repo_integrator!==true);
     const restoredSelection=realTasks.find(task=>task.session_id===snap?.selected);
     const wanted=liveMirror?primaryBackgroundTask({tasks:realTasks,selected:snap.selected})?.session_id
-      :restoredSelection?.session_id||realTasks.find(task=>!task.board_archived)?.session_id||realTasks[0]?.session_id;
+      :restoredSelection?.session_id||ordinaryTasks.find(task=>!task.board_archived)?.session_id
+        ||ordinaryTasks[0]?.session_id||realTasks[0]?.session_id;
     if(targetSessionId){
       select(targetSessionId,true,{skipNetworkIfFresh:liveMirror,explicitView:true});
     }else if(wanted&&matchMedia('(min-width:761px)').matches){
@@ -55960,7 +56023,10 @@ function hydrateInitialBoardCache(){
   const totalEl=$('total'),runEl=$('running');
   const ordinary=tasks.filter(task=>task.is_repo_integrator!==true);
   if(totalEl)totalEl.textContent=String(ordinary.length);
-  if(runEl)runEl.textContent=String(ordinary.filter(x=>x.status==='running').length);
+  if(runEl)runEl.textContent=String(ordinary.filter(x=>!x.board_archived&&(
+    typeof isRunningListTask==='function'?isRunningListTask(x)
+      :x.status==='running'||x.status==='launching'||x.is_draft_creating
+  )).length);
 }
 
 $('approve').addEventListener('click',()=>decide('accept'));
