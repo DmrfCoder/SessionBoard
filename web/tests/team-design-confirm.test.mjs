@@ -668,8 +668,7 @@ test('teamStateSummaryText, buildTeamFlowModel, and composer placeholder reflect
   const {ctx, $} = createTeamsContext({tasks: [task]});
 
   const summary = ctx.teamStateSummaryText(task);
-  assert.match(summary, /方案待确认/);
-  assert.match(summary, /@2-1/);
+  assert.equal(summary, '方案待确认：点击上方「确认开始」执行，或输入补充意见直达 @2-1。');
 
   const flow = ctx.buildTeamFlowModel(task, []);
   assert.equal(flow.tone, 'paused');
@@ -682,7 +681,7 @@ test('teamStateSummaryText, buildTeamFlowModel, and composer placeholder reflect
   ctx.renderClaudeComposer(task, actionBtn);
   assert.equal(
     $('prompt').placeholder,
-    '方案待确认：点击上方「确认方案并开始编码」，或直接输入修改意见直达 @2-1…',
+    '待确认：点击上方「确认开始」，或直接输入补充意见直达 @2-1…',
   );
 
   // Fallback to @3-1 when design_coordinator_mention is absent
@@ -690,8 +689,29 @@ test('teamStateSummaryText, buildTeamFlowModel, and composer placeholder reflect
   ctx.renderClaudeComposer(fallbackTask, actionBtn);
   assert.equal(
     $('prompt').placeholder,
-    '方案待确认：点击上方「确认方案并开始编码」，或直接输入修改意见直达 @3-1…',
+    '待确认：点击上方「确认开始」，或直接输入补充意见直达 @3-1…',
   );
+});
+
+test('non-coding design_confirm uses continue-execution wording without coding assumptions', () => {
+  const task = makeDesignTask({reason: '', proposal: '', wavePreview: []});
+  assert.equal(task.team.checkpoint.has_pending_wave, false);
+  task.team.checkpoint.reason = '';
+  const {ctx, $} = createTeamsContext({tasks: [task]});
+  const summary = ctx.teamStateSummaryText(task);
+  assert.equal(summary, '待确认：点击上方「确认开始」继续执行，或输入补充意见直达 @3-1。');
+  const flow = ctx.buildTeamFlowModel(task, []);
+  assert.equal(flow.headline, '待确认：等待确认后继续执行');
+  const pausedNode = flow.nodes.find((it) => it.type === 'node' && it.state === 'paused');
+  assert.ok(pausedNode);
+  assert.equal(pausedNode.title, '当前事项待确认，确认后继续执行');
+  ctx.renderClaudeComposer(task, makeEl('button'));
+  assert.equal($('prompt').placeholder, '待确认：点击上方「确认开始」，或直接输入补充意见直达 @3-1…');
+  assert.doesNotMatch([summary, flow.headline, pausedNode.title, $('prompt').placeholder].join('\n'), /开始编码/);
+
+  // A pending execution wave still uses plan wording even without a reason label.
+  const pendingTask = makeDesignTask({reason: ''});
+  assert.equal(ctx.buildTeamFlowModel(pendingTask, []).headline, '方案待确认：等待确认后开始执行');
 });
 
 test('design_confirm uses borderless full-width prose styles without 360px truncation or overflow', () => {

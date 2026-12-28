@@ -3254,7 +3254,9 @@ function teamStateSummaryText(task) {
     }
     if (cp.kind === 'design_confirm') {
       const mention = normalizeTeamMention(cp.design_coordinator_mention || cp.next_role_mention || '3-1');
-      return `方案待确认：请确认上方方案后开始编码，或输入修改意见直达 @${mention} 调整。`;
+      return cp.has_pending_wave
+        ? `方案待确认：点击上方「确认开始」执行，或输入补充意见直达 @${mention}。`
+        : `待确认：点击上方「确认开始」继续执行，或输入补充意见直达 @${mention}。`;
     }
     if (cp.kind === 'hop_limit_guard') {
       const ratio = formatTeamHopLimitRatio(cp);
@@ -4169,7 +4171,7 @@ function buildTeamFlowModel(task, msgs) {
       phase_label: pendingHandoff?.escalate || isTeamEscalation(cp) ? TEAM_ESCALATE_LABEL
         : (teamActionLabel(cp.routing_meta, pausedLevel) || teamActionLabel(cp, pausedLevel)),
       subtext: isRecoveryHumanVerify ? '外部操作待核验' : isParseError ? delegationParseUiText('redelegate') : isCompanyPause ? companyPauseTitle(cp) : isDesignConfirm ? '方案待确认' : isServiceRestart ? '重启恢复中 · 自动续跑' : isHarnessPause ? '等待桌面端/切换 CLI' : isHopLimitPause ? hopLimitSubtext : isConvergencePause ? convergenceSubtext : '等待确认继续',
-      title: isCompanyPause ? `${companyPauseTitle(cp)}。${companyPauseResumeHint(cp)}` : cp.reason || (isDesignConfirm ? '方案待确认，等待确认后开始编码' : '当前阶段已暂停等待确认'),
+      title: isCompanyPause ? `${companyPauseTitle(cp)}。${companyPauseResumeHint(cp)}` : cp.reason || (isDesignConfirm ? '当前事项待确认，确认后继续执行' : '当前阶段已暂停等待确认'),
     });
   }
 
@@ -4291,7 +4293,7 @@ function buildTeamFlowModel(task, msgs) {
       headline = [delegationParseUiText('delegationParseError'), tm.checkpoint.reason].filter(Boolean).join(' · ');
     } else if (cpKind === 'design_confirm') {
       const reasonLabel = tm.checkpoint?.design_gate_reason ? designConfirmReasonLabel(tm.checkpoint.design_gate_reason) : '';
-      headline = reasonLabel ? `方案待确认 · ${reasonLabel}` : '方案待确认：等待确认方案后开始编码';
+      headline = reasonLabel ? `方案待确认 · ${reasonLabel}` : (tm.checkpoint?.has_pending_wave ? '方案待确认：等待确认后开始执行' : '待确认：等待确认后继续执行');
     } else if (cpKind === 'recovery_human_verify') {
       headline = '已暂停：待核验外部操作回执';
     } else if (cpKind === 'service_restart') {
