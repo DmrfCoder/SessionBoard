@@ -43,6 +43,11 @@ DEFECT_SIGNAL_RE = re.compile(
 PURE_QUESTION_PREFIX_RE = re.compile(r'(?:是否|是不是|有没有|会不会|能否|可否|如果)')
 TOWER_TAG_RE = re.compile(r'<tower-[a-z0-9-]+>.*?</tower-[a-z0-9-]+>', re.DOTALL | re.IGNORECASE)
 CLAUSE_SPLIT_RE = re.compile(r'[。！？\n；;?!]+')
+OPS_FAILURE_SIGNAL_RE = re.compile(
+    r'^\s*(?-i:Traceback \(most recent call last\)|FAILED\b|(?:FAIL|ERROR):)'
+    r'|(?:\bexit\s+code|\breturncode|退出码)\s*[:=：]?\s*[`*]*\s*-?[1-9]\d*\b',
+    re.MULTILINE | re.IGNORECASE,
+)
 
 MIN_ESCALATED_SAMPLE = 15
 
@@ -320,6 +325,13 @@ def extract_reply_metrics(meta: dict[str, Any]) -> dict[str, float]:
         uncached_tokens = max(0.0, total_tokens - cache_read_tokens)
     else:
         uncached_tokens = input_tokens + cache_write_tokens + output_tokens
+        # Infer overlapping vs separate cache writes from the reported total,
+        # never from the model name. Ties and missing totals keep legacy accounting.
+        without_write = input_tokens + cache_read_tokens + output_tokens
+        if (total_tokens > 0.0 and cache_write_tokens > 0.0
+                and abs(total_tokens - without_write)
+                < abs(total_tokens - (without_write + cache_write_tokens))):
+            uncached_tokens = input_tokens + output_tokens
 
     metrics = {
         'duration_ms': duration_ms,
@@ -611,7 +623,7 @@ def _compute_turn_speed_stats(turn: dict[str, Any], info: dict[str, Any]) -> dic
             parallel_wave_ratios.append(max(durs_sec) / min(durs_sec))
         current_wave.clear()
 
-    prev_ops_unchanged = False
+    prev_ops_failed_unchanged = False
     for entry in entries:
         ek = entry['entry_kind']
         meta = entry['meta']
@@ -623,12 +635,12 @@ def _compute_turn_speed_stats(turn: dict[str, Any], info: dict[str, Any]) -> dic
             if meta.get('auto_chained_from'):
                 auto_chained_steps += 1
             if any(isinstance(p, str) and p.strip() for p in (meta.get('changed_files') or [])):
-                prev_ops_unchanged = False
+                prev_ops_failed_unchanged = False
             continue
 
         if ek == 'gate':
             _flush_wave()
-            prev_ops_unchanged = False
+            prev_ops_failed_unchanged = False
             gm = extract_reply_metrics(meta)
             g_dur = gm['duration_ms'] if gm['duration_ms'] > 0.0 else _nonneg_num(meta.get('duration_ms'))
             review_test_ms += g_dur
@@ -686,14 +698,23 @@ def _compute_turn_speed_stats(turn: dict[str, Any], info: dict[str, Any]) -> dic
 
         has_own_files = any(isinstance(p, str) and p.strip() for p in (meta.get('changed_files') or []))
         if has_own_files:
-            prev_ops_unchanged = False
+            prev_ops_failed_unchanged = False
         if not is_coord:
             if action_mode == 'ops':
-                if prev_ops_unchanged and not has_own_files:
+                if prev_ops_failed_unchanged and not has_own_files:
                     consecutive_unchanged_ops_retries += 1
-                prev_ops_unchanged = not has_own_files
+                status = str(meta.get('step_status') or '').strip().lower()
+                failure = (
+                    status in {'failed', 'error'}
+                    or bool(meta.get('worker_error') or meta.get('redundant_ops_retry_blocked'))
+                    or (status not in {'ok', 'blocked'} and (
+                        bool(meta.get('has_failure_signal'))
+                        or bool(OPS_FAILURE_SIGNAL_RE.search(str(entry.get('text') or '')))
+                    ))
+                )
+                prev_ops_failed_unchanged = not has_own_files and failure
             else:
-                prev_ops_unchanged = False
+                prev_ops_failed_unchanged = False
 
     _flush_wave()
 

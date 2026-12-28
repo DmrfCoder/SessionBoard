@@ -43,6 +43,8 @@ def effort_change_preserves_prefix_cache(host: str, model: str = '') -> bool:
     """Declare channels whose effort changes preserve an existing prefix cache."""
     host = (host or '').strip().lower()
     model = (model or '').strip().lower()
+    if '/' in model and model.split('/', 1)[0] not in {'openai', 'codex'}:
+        return False
     if host in {'claude', 'antigravity'} or any(
         family in model for family in ('gemini', 'claude', 'deepseek', 'qwen', 'kimi', 'glm')
     ):
@@ -6952,6 +6954,12 @@ _VERIFY_MODE_ALIASES = {
 def normalize_delegate_effort(value):
     effort = value.strip().lower() if isinstance(value, str) else None
     return effort if effort in VALID_DELEGATE_EFFORTS else None
+
+
+def effort_rank(effort) -> int:
+    """Return the shared effort order, with unknown values below valid efforts."""
+    normalized = normalize_delegate_effort(effort)
+    return VALID_DELEGATE_EFFORTS.index(normalized) + 1 if normalized else 0
 
 
 def normalize_verify_mode(value):

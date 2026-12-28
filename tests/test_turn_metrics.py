@@ -47,17 +47,30 @@ class TurnMetricsUnitTests(unittest.TestCase):
     def test_prefix_cache_channel_capabilities(self):
         cases = [
             ('codex', '', True), (' CODEX ', ' GPT-6.1-SOL ', True),
-            ('codex', 'aiden_gw/gpt-6.1-sol', True),
+            ('codex', 'aiden_gw/gpt-6.1-sol', False),
+            ('codex', 'gpt-6.1-terra', True),
+            ('codex', 'openai/gpt-6.1-terra', True),
+            ('codex', 'codex/gpt-6.1-terra', True),
+            ('codex', 'coco_gw/gpt-6.1-sol', False),
+            ('codex', 'ark/gpt-6.1-sol', False),
             ('codex', 'aiden_gw/gemini-4-neon', False),
             ('claude', 'gpt-6.1', False), ('antigravity', 'gpt-6.1', False),
             ('unknown', '', False), ('unknown', 'unknown', False),
-            ('unknown', 'aiden_gw/o3', True), ('unknown', 'o4-mini', True),
+            ('unknown', 'aiden_gw/o3', False), ('unknown', 'o4-mini', True),
             ('unknown', 'o1', True), ('unknown', 'codex-model', True),
         ]
         cases.extend(('codex', family, False) for family in ('claude', 'deepseek', 'qwen', 'kimi', 'glm'))
         for host, model, expected in cases:
             with self.subTest(host=host, model=model):
                 self.assertIs(teams.effort_change_preserves_prefix_cache(host, model), expected)
+
+    def test_effort_rank_is_the_shared_order_and_unknown_is_zero(self):
+        self.assertEqual([teams.effort_rank(value) for value in teams.VALID_DELEGATE_EFFORTS],
+                         [1, 2, 3, 4, 5, 6])
+        self.assertEqual(teams.effort_rank(' HIGH '), 4)
+        for value in (None, '', 'unknown', 4, [], {}):
+            with self.subTest(value=value):
+                self.assertEqual(teams.effort_rank(value), 0)
 
     def test_merge_usage_latches_first_input_call_and_keeps_totals(self):
         output_only = normalize_usage(output_tokens=10)

@@ -108,6 +108,62 @@ class ProposalReviewRoutingTests(unittest.TestCase):
         self.assertEqual(self.gate(turn_user_text='请直接给我一个架构改造方案', draft=draft),
                          (True, 'substantive_proposal'))
 
+    def test_review_can_proactively_offer_actions_with_confirmation(self):
+        drafts = (
+            '### 下一批 4 项治本动作\n'
+            '1. 修正代理网关的缓存能力判定。\n'
+            '2. 将换新收口到用户开启新任务的边界。\n'
+            '3. 将主动提案纳入独立前提质检。\n'
+            '4. 修正健康度统计的重复计量。\n'
+            + FACT_REPORT + '\n你确认后我再落地。',
+            '### 收紧后的 3 项方案\n'
+            '1. 全角色热复用只拦降档，不拦升档。\n'
+            '2. 按真实用户任务边界识别换新，不猜缓存有效时长。\n'
+            '3. 按守恒律校准缓存写入量，保留独立审查深度。\n'
+            + FACT_REPORT + '\n拍板即可。',
+        )
+        for draft in drafts:
+            for request in ('再复盘一次，看看时间和 Token 是否最优', '看看效果', '排查一下原因'):
+                with self.subTest(draft=draft[:30], request=request):
+                    self.assertEqual(self.gate(turn_user_text=request, draft=draft),
+                                     (True, 'substantive_proposal'))
+
+    def test_proactive_proposal_requires_actions_and_confirmation(self):
+        actions = '### 最小改动\n1. 统一能力判定。\n2. 修正任务边界。\n'
+        cases = (
+            FACT_REPORT,
+            '### 当前指标\n1. 缓存命中率提高。\n2. 返工占比下降。\n' + FACT_REPORT,
+            actions + FACT_REPORT,  # Suggestions without implementation invitation.
+            '### 最小改动\n1. 统一能力判定。\n' + FACT_REPORT + '\n确认后落地。',
+            '### 最小改动\n### 原因\n' + FACT_REPORT + '\n确认后落地。',
+        )
+        for draft in cases:
+            with self.subTest(draft=draft[:30]):
+                self.assertEqual(self.gate(turn_user_text='复盘一下效果', draft=draft),
+                                 (False, 'no_proposal'))
+        for cta in ('确认后落地', '回我“落地”', '你确认后', '拍板即可', '确认后我再落地'):
+            with self.subTest(cta=cta):
+                draft = actions + FACT_REPORT + '\n' + cta
+                self.assertEqual(self.gate(turn_user_text='复盘一下效果', draft=draft),
+                                 (True, 'substantive_proposal'))
+
+    def test_proactive_proposal_still_obeys_fast_exits(self):
+        draft = '### 治本动作\n1. 统一能力。\n2. 修正边界。\n' + FACT_REPORT + '\n确认后落地。'
+        cases = (
+            ({'is_architect': False}, 'not_architect'),
+            ({'turn_read_only': True}, 'read_only_turn'),
+            ({'has_code_changes': True}, 'implementation_turn'),
+            ({'turn_committed': True}, 'implementation_turn'),
+            ({'review_cfg': {'enabled': False}}, 'disabled'),
+            ({'round_number': 2}, 'review_limit'),
+            ({'turn_user_text': '只修这一处边界判断'}, 'small_fix'),
+            ({'draft': '### 治本动作\n1. 修正能力。\n2. 修正边界。\n确认后落地。'}, 'short_reply'),
+        )
+        for options, reason in cases:
+            with self.subTest(options=options):
+                self.assertEqual(self.gate(**({'turn_user_text': '复盘效果', 'draft': draft} | options)),
+                                 (False, reason))
+
     def test_real_case_shapes_keep_untagged_designs_and_skip_factual_queries(self):
         cases = (
             (32318, '这种取包失败的我希望系统可以自己闭环解决，先复盘原因。', ORIGINAL_DRAFT, True),
