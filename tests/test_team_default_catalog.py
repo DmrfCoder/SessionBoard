@@ -416,6 +416,26 @@ class AidenOnlyMigrationTests(unittest.TestCase):
             self.assertEqual(migrated['roles'][2]['model'], 'aiden_gw/gpt-6.1-sol')
             self.assertEqual(cfg['roles'][1]['model'], bad['model'])
 
+    def test_clean_aiden_only_config_handles_override_dict_with_id_key(self):
+        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'tiered-dev-company')
+        cfg['_session_overrides'] = {
+            'roles': {
+                '1-2': {
+                    'id': '1-2',
+                    'model': 'aiden_gw/agentplan/gpt-6.1-sol',
+                    'model_provider': 'arkcli-agent-plan',
+                    'codex_profile': 'ark-connector',
+                }
+            }
+        }
+        upgraded = teams._clean_aiden_only_config(cfg)
+        override = upgraded['_session_overrides']['roles']['1-2']
+        self.assertEqual(override['id'], '1-2')
+        self.assertEqual(override['model'], 'aiden_gw/gpt-6.1-sol')
+        self.assertEqual(override['model_provider'], 'aiden_gw')
+        self.assertEqual(override['codex_profile'], '')
+        self.assertEqual(teams._clean_aiden_only_config(upgraded), upgraded)
+
 
 def fallback_without_effort(target):
     return {key: target.get(key, '') for key in ('model', 'model_provider', 'codex_profile')}

@@ -2101,14 +2101,16 @@ def _clean_aiden_only_config(config, *, preset_id=''):
     if isinstance(overrides, dict):
         clean_policy(overrides.get('channel_policy'))
         by_id = {r.get('id'): r for r in roles if isinstance(r, dict)}
-        for rid, changes in (overrides.get('roles') or {}).items():
-            if not isinstance(changes, dict):
-                continue
-            combined = dict(by_id.get(rid, {}), **changes, id=rid)
-            upgraded = _clean_aiden_only_config({'id': pid, 'roles': [combined]})['roles'][0]
-            for key in ('model', 'model_provider', 'codex_profile', 'host', 'harness', 'fallback_channels'):
-                if key in upgraded and (key in changes or upgraded.get(key) != combined.get(key)):
-                    changes[key] = upgraded[key]
+        role_overrides = overrides.get('roles')
+        if isinstance(role_overrides, dict):
+            for rid, changes in role_overrides.items():
+                if not isinstance(changes, dict):
+                    continue
+                combined = {**(by_id.get(rid) or {}), **changes, 'id': rid}
+                upgraded = _clean_aiden_only_config({'id': pid, 'roles': [combined]})['roles'][0]
+                for key in ('model', 'model_provider', 'codex_profile', 'host', 'harness', 'fallback_channels'):
+                    if key in upgraded and (key in changes or upgraded.get(key) != combined.get(key)):
+                        changes[key] = upgraded[key]
         for key in ('final_gate', 'research_route'):
             if legacy_target(overrides.get(key)):
                 overrides[key].update(model='', model_provider='', codex_profile='', host='codex', harness='cli')
