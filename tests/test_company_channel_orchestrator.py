@@ -23,11 +23,11 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {'CODEX_HOME': str(home)}))
         (home / 'config.toml').write_text(
             '[model_providers.aiden_gw]\nbase_url = "http://127.0.0.1:24336/v1"\n'
-            '[model_providers.volcengine-coding-plan]\nbase_url = "https://ark.example/v3"\n',
+            '[model_providers.custom-company]\nbase_url = "https://ark.example/v3"\n',
             encoding='utf-8',
         )
-        (home / 'ark-coding-plan.config.toml').write_text(
-            'model_provider = "volcengine-coding-plan"\nmodel = "ark-code-latest"\n', encoding='utf-8',
+        (home / 'custom-profile.config.toml').write_text(
+            'model_provider = "custom-company"\nmodel = "ark-code-latest"\n', encoding='utf-8',
         )
         catalog = Path(teams.__file__).with_name('default_team_catalog.json')
         self.cfg = next(p for p in json.loads(catalog.read_text(encoding='utf-8'))['presets']
@@ -160,7 +160,7 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
             ('2-2', dict(self.roles['2-2'], harness='app'), 'aiden_gw', None),
             ('2-1', dict(self.roles['2-1'], harness='app'), 'aiden_gw', None),
             ('operator-cli-fallback', orchestrator._company_role_candidates(self.cfg, self.roles['operator'])[1], 'aiden_gw', None),
-            ('2-1-ark-fallback', dict(ark_fallback_role, harness='app'), None, ('ark-coding-plan', 'gpt-6.2-sol')),
+            ('2-1-aiu-fallback', dict(ark_fallback_role, harness='app'), 'aiden_gw', None),
         ]
         for label, role, expect_provider, expect_ark in cases:
             with (
@@ -219,6 +219,7 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
             with self.subTest(role=role['id'], error=error), patch.object(
                 orchestrator, '_execute_role_attempt', side_effect=error,
             ) as attempt:
+                orchestrator.app_server_bridge.clear_aiden_model_cooldowns()
                 with self.assertRaises(orchestrator._HarnessUnavailablePause) as caught:
                     self.execute(role)
                 self.assertFalse(caught.exception.can_fallback_cli)
@@ -306,7 +307,7 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         catalog.available_models.assert_not_called()
         variants = [
             role,
-            dict(role, model_provider='', codex_profile='ark-coding-plan'),
+            dict(role, model_provider='', codex_profile='custom-profile'),
             dict(role, model_provider='', codex_profile='another'),
         ]
         buckets = {orchestrator._resolve_codex_bucket_binding(
@@ -323,7 +324,9 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         b_ark = orchestrator._resolve_codex_bucket_binding(
             '2-1', cands[1], cands[1]['model'], {}, is_coordinator=False, is_workflow_actor=False,
         )
-        self.assertNotEqual(b_aiden, b_ark)
+        # Models on the same provider reuse the bucket; model binding rotates the worker.
+        self.assertEqual(b_aiden, b_ark)
+        self.assertNotEqual(cands[0]['model'], cands[1]['model'])
         self.assertFalse(orchestrator._try_attach_inflight_worker(
             self.board, 'root', role, {'worker_sid': 'old', 'host': 'codex', 'harness': 'app', 'app_model': ''}, None,
         )[-1])
@@ -438,7 +441,7 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         self.assertEqual(ledger.call_args.kwargs['meta']['pause_title'], '安全策略拦截 · 已暂停')
 
     def test_precheck_rotates_existing_worker_on_last_error_followup_or_rollout_413(self):
-        role = dict(self.roles['qa'], harness='cli', model_provider='volcengine-coding-plan')
+        role = dict(self.roles['qa'], harness='cli', model_provider='custom-company')
         old_wsid = 'qa-worker-bloated'
         existing_worker = {
             'worker_session_id': old_wsid,
@@ -571,16 +574,16 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         quota_net.assert_not_called()
         attempt_21.assert_called_once()
         used_role = attempt_21.call_args.args[3]
-        self.assertEqual(used_role['codex_profile'], 'ark-coding-plan')
-        self.assertEqual(used_role['model_provider'], 'volcengine-coding-plan')
-        self.assertEqual(used_role['model'], 'gpt-6.2-sol')
+        self.assertEqual(used_role['codex_profile'], '')
+        self.assertEqual(used_role['model_provider'], 'aiden_gw')
+        self.assertEqual(used_role['model'], 'aiden_gw/aiu-gpt-6.1-sol')
         ledger.assert_called_once()
         meta = ledger.call_args.kwargs['meta']
         self.assertEqual(meta['kind'], 'company_channel_fallback')
         self.assertEqual(meta['handoff_state'], 'preflight_cooldown')
         self.assertEqual(meta['from_model'], 'gpt-6.1-sol')
-        self.assertEqual(meta['to_model'], 'gpt-6.2-sol')
-        self.assertEqual(meta['to_profile'], 'ark-coding-plan')
+        self.assertEqual(meta['to_model'], 'aiu-gpt-6.1-sol')
+        self.assertEqual(meta['to_profile'], '')
         self.assertAlmostEqual(meta['reset_at'], reset_ts, delta=1.0)
 
         # Cooling down gpt-6.1-sol must NOT affect gpt-6.1-terra (@operator)
@@ -614,9 +617,9 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         second_role = attempt.call_args_list[1].args[3]
         second_instr = attempt.call_args_list[1].args[4]
         self.assertEqual(first_role['model_provider'], 'aiden_gw')
-        self.assertEqual(second_role['model_provider'], 'volcengine-coding-plan')
-        self.assertEqual(second_role['codex_profile'], 'ark-coding-plan')
-        self.assertEqual(second_role['model'], 'gpt-6.2-sol')
+        self.assertEqual(second_role['model_provider'], 'aiden_gw')
+        self.assertEqual(second_role['codex_profile'], '')
+        self.assertEqual(second_role['model'], 'aiden_gw/aiu-gpt-6.1-sol')
         self.assertIsNone(attempt.call_args_list[1].kwargs.get('resume_attach'))
         self.assertEqual(second_instr, '验证')
         self.assertTrue(orchestrator.app_server_bridge.is_aiden_model_in_cooldown('gpt-6.1-sol'))
@@ -625,8 +628,8 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
         self.assertEqual(meta['kind'], 'company_channel_fallback')
         self.assertEqual(meta['handoff_state'], 'clean')
         self.assertEqual(meta['from_model'], 'gpt-6.1-sol')
-        self.assertEqual(meta['to_model'], 'gpt-6.2-sol')
-        self.assertEqual(meta['to_profile'], 'ark-coding-plan')
+        self.assertEqual(meta['to_model'], 'aiu-gpt-6.1-sol')
+        self.assertEqual(meta['to_profile'], '')
         self.assertAlmostEqual(meta['reset_at'], reset_ts, delta=1.0)
         self.assertIn('自动回切', ledger.call_args.args[2])
 
@@ -737,7 +740,7 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
             self.execute(self.roles['2-1'])
         self.assertEqual(attempt.call_count, 2)
         self.assertEqual(attempt.call_args_list[0].args[3]['model_provider'], 'aiden_gw')
-        self.assertEqual(attempt.call_args_list[1].args[3]['model_provider'], 'volcengine-coding-plan')
+        self.assertEqual(attempt.call_args_list[1].args[3]['model_provider'], 'aiden_gw')
         self.assertEqual(caught.exception.pause_kind, 'company_channel')
         self.assertFalse(caught.exception.can_fallback_cli)
 
@@ -1169,7 +1172,10 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
             if case == 'deepseek':
                 role = self.roles['deepseek']
             elif case == 'ark':
-                role = dict(orchestrator._company_role_candidates(self.cfg, self.roles['1-2'])[1])
+                self.cfg = dict(self.cfg, channel_policy=dict(self.cfg['channel_policy'],
+                    allowed_providers=['aiden_gw', 'custom-company'], allowed_profiles=['custom-profile']))
+                role = dict(self.roles['1-2'], model='ark-deepseek-v4.1-flash-1214', model_provider='custom-company',
+                            codex_profile='custom-profile')
                 role.pop('fallback_channels', None)
             elif case == 'workflow':
                 role = self.roles[teams.coordinator_role_id(self.cfg)]
@@ -1425,7 +1431,7 @@ class CodexCompanyRestartTests(unittest.TestCase):
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         sid = fixture.add_session('codex')
-        options = {'model_provider': 'volcengine-coding-plan', 'codex_profile': 'ark-coding-plan'}
+        options = {'model_provider': 'custom-company', 'codex_profile': 'custom-profile'}
         fixture.checkpoint(sid, model='', **options)
         before = fixture.saved()[sid]
         self.assertEqual({key: before[key] for key in options}, options)
@@ -1536,14 +1542,15 @@ class OperatorPersonalAppOrchestratorTests(CompanyChannelOrchestratorTests):
                       patch.object(orchestrator, '_company_personal_app_preflight') as app,
                       patch.object(orchestrator, '_record_company_channel_fallback') as ledger,
                       patch.object(orchestrator.app_server_bridge, 'resolve_aiden_model_availability',
-                                   return_value={'available': not cooling, 'reason': 'cooldown' if cooling else ''}),
+                                   side_effect=lambda model, **kw: {'available': not (cooling and 'terra' in model),
+                                        'reason': 'cooldown' if cooling and 'terra' in model else ''}),
                       patch.object(orchestrator, '_execute_role_step_once', return_value='ok') as run):
                     self.assertEqual(orchestrator._execute_role_step(self.board, 'root', cfg, role, '查网页',
                         harness_override=override, root_req_id='workflow_test' if workflow else 'test'), 'ok')
                     app.assert_not_called()
                     executed = run.call_args.args[3]
                     self.assertEqual(executed['harness'], 'cli')
-                    self.assertEqual(executed['codex_profile'], 'ark-coding-plan' if cooling else '')
+                    self.assertEqual(executed['model'], 'aiden_gw/aiu-gpt-6.1-sol' if cooling else 'aiden_gw/gpt-6.1-terra')
                     if turn_read_only:
                         self.assertEqual(executed['permission_mode'], 'read_only')
                     ledger.assert_called_once()
@@ -1590,7 +1597,7 @@ class OperatorPersonalAppOrchestratorTests(CompanyChannelOrchestratorTests):
             for aiden_cooling in (False, True):
                 with (self.subTest(reason=reason, cooling=aiden_cooling),
                       patch.object(orchestrator, '_company_personal_app_preflight', return_value=(app_channel, reason, None)),
-                      patch.object(orchestrator.app_server_bridge, 'is_aiden_model_in_cooldown', return_value=aiden_cooling),
+                      patch.object(orchestrator.app_server_bridge, 'is_aiden_model_in_cooldown', side_effect=lambda m: aiden_cooling and 'terra' in m),
                       patch.object(orchestrator, '_record_company_channel_fallback') as ledger,
                       patch.object(orchestrator, '_execute_role_step_once', return_value='ok') as run):
                     self.assertEqual(self.execute(self.roles['operator'], resume_attach={'worker_sid': 'app-old'}), 'ok')
@@ -1602,7 +1609,7 @@ class OperatorPersonalAppOrchestratorTests(CompanyChannelOrchestratorTests):
                         ledger.assert_not_called()
                     else:
                         self.assertIsNone(options['resume_attach'])
-                        self.assertEqual(role['codex_profile'], 'ark-coding-plan' if aiden_cooling else '')
+                        self.assertEqual(role['model'], 'aiden_gw/aiu-gpt-6.1-sol' if aiden_cooling else 'aiden_gw/gpt-6.1-terra')
                         ledger.assert_called_once()
         with (patch.object(orchestrator, '_company_personal_app_preflight') as preflight,
               patch.object(orchestrator, '_execute_role_step_once', return_value='ok') as run):
@@ -1637,7 +1644,7 @@ class OperatorPersonalAppOrchestratorTests(CompanyChannelOrchestratorTests):
               patch.object(orchestrator, '_record_company_channel_fallback'),
               patch.object(orchestrator, '_execute_role_step_once', side_effect=[BridgeError('offline'), RuntimeError('HTTP 503 bad gateway'), 'ok']) as run):
             self.assertEqual(self.execute(self.roles['operator']), 'ok')
-            self.assertEqual(run.call_args.args[3]['codex_profile'], 'ark-coding-plan')
+            self.assertEqual(run.call_args.args[3]['model'], 'aiden_gw/aiu-gpt-6.1-sol')
             self.assertIn('已核验只读动作', run.call_args.args[4])
         with (patch.object(orchestrator, '_company_personal_app_preflight', return_value=(channel, '', None)),
               patch.object(orchestrator, '_classify_company_fallback_progress', return_value=dict(clean, state='ambiguous_external_write')),
@@ -1785,3 +1792,55 @@ class OperatorPersonalAppOrchestratorTests(CompanyChannelOrchestratorTests):
 for _name in list(CompanyChannelOrchestratorTests.__dict__):
     if _name.startswith('test_') and _name not in OperatorPersonalAppOrchestratorTests.__dict__:
         setattr(OperatorPersonalAppOrchestratorTests, _name, None)
+
+
+class AidenCompanyPreflightTests(CompanyChannelOrchestratorTests):
+    def test_personal_app_cli_candidate_skips_disabled_targets_before_discovery(self):
+        primary = dict(self.roles['operator'], model='gpt-6.1-terra', model_provider='', codex_profile='')
+        legal = dict(model='aiden_gw/aiu-gpt-6.1-sol', model_provider='aiden_gw', codex_profile='')
+        for fields in ({'model': 'aiden_gw/agentplan/gpt-6.1-sol'},
+                       {'model': 'ark-connector/gpt-6.1-sol'},
+                       {'model': 'gpt-6.1-sol', 'model_provider': 'arkcli-agent-plan'},
+                       {'model': 'gpt-6.1-sol', 'codex_profile': 'ark-connector'}):
+            disabled = dict(model='gpt-6.1-sol', model_provider='', codex_profile='')
+            disabled.update(fields)
+            role = dict(primary, fallback_channels=[disabled, legal])
+            with (self.subTest(fields=fields),
+                  patch.object(orchestrator, '_is_codex_cli_available', return_value=True),
+                  patch.object(orchestrator.app_server_bridge, 'resolve_codex_launch_channel') as discover,
+                  patch.object(orchestrator.app_server_bridge, 'resolve_aiden_model_availability',
+                               return_value={'available': True}) as probe):
+                selected = orchestrator._personal_codex_cli_candidate(role)
+                self.assertEqual(selected['model'], legal['model'])
+                self.assertEqual(selected['model_provider'], 'aiden_gw')
+                self.assertEqual(selected['harness'], 'cli')
+                self.assertEqual(selected['id'], primary['id'])
+                probe.assert_called_once_with(legal['model'])
+                discover.assert_not_called()
+
+    def test_non_neon_preflight_failures_switch_to_aiu_without_personal_channel(self):
+        for reason in ('cooldown', 'low_quota', 'model_missing', 'aiden_gw_unavailable',
+                       'no_aiden_gw', 'agentplan_disabled'):
+            with self.subTest(reason=reason):
+                def availability(model, **kwargs):
+                    return {'available': model == 'aiden_gw/aiu-gpt-6.1-sol', 'reason': reason}
+                with patch.object(orchestrator.app_server_bridge, 'resolve_aiden_model_availability',
+                                  side_effect=availability) as probe, \
+                     patch.object(orchestrator, '_execute_role_step_once', return_value='ok') as run, \
+                     patch.object(orchestrator, '_record_company_channel_fallback') as record:
+                    self.assertEqual(self.execute(self.roles['2-1']), 'ok')
+                    self.assertEqual(run.call_args.args[3]['model'], 'aiden_gw/aiu-gpt-6.1-sol')
+                    self.assertEqual(run.call_args.args[3]['model_provider'], 'aiden_gw')
+                    self.assertEqual(probe.call_args.kwargs, {'ensure_running': True})
+                    record.assert_called_once()
+
+    def test_agentplan_is_rejected_before_discovery(self):
+        role = dict(self.roles['2-1'], model='aiden_gw/agentplan/gpt-6.1-sol')
+        with patch.object(orchestrator.app_server_bridge, 'resolve_codex_launch_channel') as discover:
+            _, error = orchestrator._company_channel_target(self.cfg, role)
+        self.assertIn('Agent Plan', error)
+        discover.assert_not_called()
+
+for _name in list(vars(CompanyChannelOrchestratorTests)):
+    if _name.startswith('test_'):
+        setattr(AidenCompanyPreflightTests, _name, None)

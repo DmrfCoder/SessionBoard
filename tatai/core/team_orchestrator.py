@@ -3365,6 +3365,8 @@ def _clear_company_checkpoint_aiden_cooldown(team_cfg, checkpoint):
 def _company_channel_target(team_cfg, role, *, ensure_running=False):
     model = role.get('model') or ''
     options = _codex_channel_options(role)
+    if teams._agentplan_target_disabled(model=model, **options):
+        return {'model_provider': options.get('model_provider') or 'aiden_gw'}, teams._AGENTPLAN_DISABLED_REASON
     try:
         channel = app_server_bridge.resolve_codex_launch_channel(model=model, **options)
     except (BridgeError, OSError, ValueError):
@@ -3406,10 +3408,28 @@ def _company_channel_target(team_cfg, role, *, ensure_running=False):
                 return channel, base_msg
         elif app_server_bridge.is_aiden_model_in_cooldown(wire_model):
             return channel, 'Aiden 模型正在冷却' + _format_company_cooldown_suffix(wire_model)
-        elif teams.is_operator_role(role):
-            route = app_server_bridge.resolve_aiden_model_availability(f'aiden_gw/{wire_model}', ensure_running=ensure_running)
+        else:
+            if teams._is_agentplan_model(wire_model):
+                return channel, teams._AGENTPLAN_DISABLED_REASON
+            try:
+                route = app_server_bridge.resolve_aiden_model_availability(
+                    f'aiden_gw/{wire_model}', ensure_running=ensure_running)
+            except (BridgeError, OSError, ValueError):
+                return channel, 'Aiden 网关暂不可用'
             if not route.get('available'):
-                return channel, _AIDEN_COMPANY_UNAVAILABLE.get(route.get('reason'), 'Aiden 网关暂不可用')
+                reason = route.get('reason')
+                messages = {
+                    'no_aiden_gw': '本机未配置 Aiden 网关',
+                    'aiden_gw_unavailable': 'Aiden 网关暂不可用',
+                    'model_missing': 'Aiden 网关未提供指定模型',
+                    'cooldown': 'Aiden 模型正在冷却',
+                    'low_quota': 'Aiden 模型的 24 小时剩余额度不足',
+                    'agentplan_disabled': teams._AGENTPLAN_DISABLED_REASON,
+                }
+                message = messages.get(reason, 'Aiden 网关暂不可用')
+                if reason == 'cooldown':
+                    message += _format_company_cooldown_suffix(wire_model)
+                return channel, message
     return channel, ''
 
 
@@ -3433,7 +3453,8 @@ def _aiden_company_preflight_unavailable(channel, error):
     return channel.get('model_provider') == 'aiden_gw' and bool(error) and (
         error.startswith('Aiden 模型正在冷却')
         or any(error.startswith(reason) for reason in _AIDEN_COMPANY_UNAVAILABLE.values())
-        or error.startswith('Aiden 网关暂不可用')
+        or error.startswith(('本机未配置 Aiden 网关', 'Aiden 网关暂不可用', 'Aiden 网关未提供指定模型',
+                             'Aiden 模型的 24 小时剩余额度不足', teams._AGENTPLAN_DISABLED_REASON))
     )
 
 
@@ -6493,6 +6514,10 @@ def _resolve_explicit_aiden_role(root_sid, role, targets, start=0):
         target = targets[index]
         provider, wire = app_server_bridge.parse_model_spec(target['model'])
         provider = target.get('model_provider') or provider or ''
+        if teams._agentplan_target_disabled(model=target['model'], model_provider=provider,
+                                           codex_profile=target.get('codex_profile')):
+            reason = 'agentplan_disabled'
+            continue
         selected = dict(role, **target)
         for key in ('aiden_fallback_from', 'aiden_route_tier', 'aiden_unavailable_reason'):
             selected.pop(key, None)
@@ -6503,7 +6528,10 @@ def _resolve_explicit_aiden_role(root_sid, role, targets, start=0):
                 reason = 'session_degraded'
             if not route['available'] or reason == 'session_degraded':
                 continue
-            selected.update(model=route['model'], model_provider='aiden_gw', aiden_route_tier='aiden_primary')
+            selected.update(model=route['model'], model_provider='aiden_gw',
+                            aiden_route_tier='aiden_fallback' if index > 0 else 'aiden_primary')
+            if index > 0:
+                selected['aiden_fallback_from'] = primary_model
         else:
             selected.update(model=wire or target['model'], model_provider=provider,
                             codex_profile=target.get('codex_profile') or '')
@@ -6537,6 +6565,9 @@ def _personal_codex_cli_candidate(role):
         return None
     for target in teams.role_company_channel_targets(role)[1:]:
         provider = target.get('model_provider') or app_server_bridge.parse_model_spec(target['model'])[0]
+        if teams._agentplan_target_disabled(model=target.get('model'), model_provider=provider,
+                                           codex_profile=target.get('codex_profile')):
+            continue
         if provider == 'aiden_gw':
             try:
                 available = app_server_bridge.resolve_aiden_model_availability(target['model'])
@@ -7079,9 +7110,12 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                 app_server_bridge.mark_aiden_model_cooldown(prev_model, reason=str(exc)[:160])
                 excluded_aiden_models.add(prev_model)
                 if explicit_aiden_role:
-                    _mark_session_aiden_degraded(root_sid, channel='aiden_codex', model=prev_model, reason=str(exc)[:160])
+                    _mark_session_aiden_degraded(root_sid, model=prev_model)
                     role, explicit_target_index, _ = _resolve_explicit_aiden_role(
                         root_sid, role, explicit_targets, start=explicit_target_index + 1)
+                    if role.get('model_provider') != 'aiden_gw':
+                        _mark_session_aiden_degraded(root_sid, channel='aiden_codex', model=prev_model,
+                                                    reason=str(exc)[:160])
                     role.update(aiden_fallback_from=prev_model, aiden_route_tier=(
                         'aiden_fallback' if role.get('model_provider') == 'aiden_gw' else 'official'))
                     _record_explicit_aiden_fallback(board, root_sid, role, prev_model, str(exc))

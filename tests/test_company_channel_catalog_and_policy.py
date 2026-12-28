@@ -25,7 +25,7 @@ class CompanyChannelTests(unittest.TestCase):
     def test_company_preset_preserves_role_structure_and_budgets(self):
         team_changes = {'id', 'name', 'roles', 'channel_policy', 'final_gate', 'research_route'}
         role_changes = {'host', 'harness', 'model', 'effort', 'model_provider', 'codex_profile', 'fallback_channels'}
-        ark_fallback = [{'model': 'gpt-6.2-sol', 'model_provider': '', 'codex_profile': 'ark-coding-plan', 'effort': 'medium'}]
+        ark_fallback = [{'model': 'aiden_gw/aiu-gpt-6.1-sol', 'model_provider': 'aiden_gw', 'codex_profile': '', 'effort': 'medium'}]
         expected_channels = {
             '3-1': ('aiden_gw/gemini-4-neon', 'aiden_gw', '', 'xhigh', None),
             '2-2': ('aiden_gw/gemini-4-neon', 'aiden_gw', '', 'high', None),
@@ -354,11 +354,13 @@ class CompanyChannelTests(unittest.TestCase):
             teams.normalize_channel_policy(dict(allowed_profiles=['']))
         for target in (
             dict(model='aiden_gw/gemini-4-neon'),
-            dict(model='agentplan/ark-code-latest', model_provider='volcengine-coding-plan'),
-            dict(codex_profile='ark-coding-plan', profile_provider='volcengine-coding-plan'),
+            dict(model='aiden_gw/aiu-gpt-6.1-sol', model_provider='aiden_gw'),
         ):
             self.assertEqual(teams.is_allowed_company_target(self.company, host='codex', **target), (True, ''))
         for target in (
+            dict(model='agentplan/ark-code-latest', model_provider='aiden_gw'),
+            dict(model='gpt-6.1-sol', model_provider='arkcli-agent-plan'),
+            dict(codex_profile='ark-coding-plan', profile_provider='volcengine-coding-plan'),
             dict(host='antigravity'), dict(host='claude'), {},
             dict(model='gpt-6.2-sol'), dict(model='aiden_gw/team-gpt-6.1'),
             dict(codex_profile='unlisted', model='aiden_gw/gemini-4-neon'),
@@ -490,7 +492,9 @@ class CompanyChannelTests(unittest.TestCase):
         resolve = Mock(side_effect=AssertionError('explicit channels must not query fallback routes'))
         role = next(r for r in self.company['roles'] if r['id'] == '1-2')
         profile_role = dict(role, model='', model_provider='', codex_profile='ark-coding-plan')
-        for policy in ({}, dict(company_only=True, team_cfg=self.company)):
+        custom = dict(self.company, channel_policy=dict(mode='company_only',
+                      allowed_providers=['custom-company'], allowed_profiles=['ark-coding-plan']))
+        for policy in ({}, dict(company_only=True, team_cfg=custom)):
             step = team_policy.resolve_step_route(profile_role, action_mode='code', route_resolver=resolve, **policy)
             self.assertEqual(step, profile_role)
             gate = team_policy.resolve_gate_abundant_override(
@@ -514,9 +518,9 @@ class CompanyChannelTests(unittest.TestCase):
             self.assertEqual(abundant['model'], '')
             self.assertTrue(abundant['unavailable_reason'])
         route = team_policy.resolve_abundant_route(
-            model='agentplan/ark-code-latest', model_provider='volcengine-coding-plan', route_resolver=resolve,
+            model='company-code-latest', model_provider='custom-company', route_resolver=resolve,
         )
-        self.assertEqual((route['model'], route['provider']), ('agentplan/ark-code-latest', 'volcengine-coding-plan'))
+        self.assertEqual((route['model'], route['provider']), ('company-code-latest', 'custom-company'))
         resolve.assert_not_called()
 
     def test_validate_company_session_config_and_full_serialization(self):
@@ -603,11 +607,10 @@ class OperatorPersonalAppPolicyTests(unittest.TestCase):
                 routed = team_policy.resolve_step_route(role, action_mode=action, team_cfg=cfg)
                 self.assertNotIn('company_channel_unavailable', routed)
                 self.assertEqual((routed['harness'], routed['model_provider']), ('cli', 'aiden_gw'))
-                self.assertEqual(routed['fallback_channels'][0]['codex_profile'], 'ark-coding-plan')
+                self.assertEqual(routed['fallback_channels'][0]['model'], 'aiden_gw/aiu-gpt-6.1-sol')
         routed = team_policy.resolve_step_route(self.role, action_mode='review', team_cfg=self.cfg,
                                                session_degraded=True)
-        self.assertEqual(routed['codex_profile'], 'ark-coding-plan')
-        self.assertEqual(routed['fallback_channels'], [])
+        self.assertTrue(routed['company_channel_unavailable'])
         routed = team_policy.resolve_step_route(dict(self.role, fallback_channels=[]),
                                                action_mode='review', team_cfg=self.cfg)
         self.assertTrue(routed['company_channel_unavailable'])
@@ -835,3 +838,75 @@ class ManualOnlySchemaAndMigrationTests(unittest.TestCase):
             teams._seed_company_deepseek_manual(db, 5)
             self.assertIsNone(db.execute("SELECT 1 FROM team_presets WHERE preset_id='tiered-dev-company'").fetchone())
             self.assertIn(teams._COMPANY_DEEPSEEK_MANUAL_ROLE_MARKER, teams._applied_seed_markers(db))
+
+
+class AgentPlanHardBlockTests(unittest.TestCase):
+    def test_all_route_entrypoints_block_agentplan_without_calling_resolvers(self):
+        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'tiered-dev-company')
+        for fields in ({'model': 'agentplan/gpt-6.2-sol'}, {'model': 'aiden_gw/agentplan/gpt-6.1-sol'},
+                       {'model': 'arkcli-agent-plan/gpt-6.1-sol'},
+                       {'model': 'ark-connector/gpt-6.1-sol'},
+                       {'model': 'gpt-6.1-sol', 'codex_profile': 'ark-connector'},
+                       {'model': 'gpt-6.1-sol', 'model_provider': 'ark-connector'},
+                       {'model': 'gpt-6.1-sol', 'model_provider': 'ARKCLI_AGENT_PLAN'},
+                       {'model': 'gpt-6.1-sol', 'model_provider': 'arkcli-agent-plan'},
+                       {'model': 'gpt-6.1-sol', 'codex_profile': 'agentplan-profile'}):
+            with self.subTest(fields=fields):
+                resolve = Mock(side_effect=AssertionError('must reject before discovery'))
+                self.assertFalse(teams.is_allowed_company_target(cfg, host='codex', **fields)[0])
+                self.assertEqual(teams.is_allowed_company_target({}, host='codex', **fields), (True, ''))
+                step = team_policy.resolve_step_route(dict(id='1-2', host='codex', **fields),
+                    action_mode='code', route_resolver=resolve)
+                self.assertIn('Agent Plan', step['company_channel_unavailable'])
+                route = team_policy.resolve_abundant_route(route_resolver=resolve, **fields)
+                self.assertEqual(route['reason'], 'agentplan_disabled')
+                model, options = team_policy.resolve_gate_abundant_override(host='codex', tier='light',
+                    explicit_model=fields.get('model', ''), default_model='gpt-6.2-sol', route_resolver=resolve,
+                    **{k:v for k,v in fields.items() if k != 'model'})
+                self.assertEqual(model, '')
+                self.assertIn('Agent Plan', options['company_channel_unavailable'])
+                resolve.assert_not_called()
+
+    def test_legacy_profile_is_blocked_without_provider_expansion(self):
+        import app_server_bridge
+        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'tiered-dev-company')
+        cfg = dict(cfg, channel_policy=dict(cfg['channel_policy'], allowed_profiles=['ark-connector']))
+        fields = dict(model='gpt-6.1-sol', codex_profile='ark-connector')
+        self.assertEqual(teams.is_allowed_company_target(cfg, host='codex', **fields),
+                         (False, teams._AGENTPLAN_DISABLED_REASON))
+        resolver = Mock(side_effect=AssertionError('must reject before discovery'))
+        step = team_policy.resolve_step_route(dict(id='1-2', host='codex', **fields),
+            action_mode='code', team_cfg=cfg, route_resolver=resolver)
+        self.assertEqual(step['company_channel_unavailable'], teams._AGENTPLAN_DISABLED_REASON)
+        resolver.assert_not_called()
+        with patch.object(app_server_bridge, 'resolve_codex_profile') as profile:
+            with self.assertRaisesRegex(app_server_bridge.BridgeError, 'Agent Plan'):
+                app_server_bridge.resolve_codex_launch_channel(**fields)
+            profile.assert_not_called()
+        for label in ('ark-connector', ' ARK_CONNECTOR ', 'Ark   Agent_Plan', 'agentplan', 'agent-plan'):
+            with self.subTest(label=label):
+                self.assertTrue(app_server_bridge.is_agentplan_channel(label))
+                for key in ('model_provider', 'codex_profile', 'profile_provider'):
+                    self.assertTrue(teams._agentplan_target_disabled(**{key: label}))
+        for label in ('ark-connector-custom', 'custom-profile', 'volcengine-coding-plan', 'ark-coding-plan'):
+            self.assertFalse(app_server_bridge.is_agentplan_channel(label))
+            self.assertFalse(teams._is_agentplan_channel_name(label))
+
+    def test_agentplan_cannot_be_returned_by_resolver_or_official_default(self):
+        for fields in ({'model': 'aiden_gw/agentplan/gpt-6.1-sol', 'provider': 'aiden_gw'},
+                       {'model': 'gpt-6.1-sol', 'provider': 'arkcli-agent-plan'},
+                       {'model': 'gpt-6.1-sol', 'provider': 'aiden_gw', 'codex_profile': 'agent-plan-profile'}):
+            with self.subTest(fields=fields):
+                route = team_policy.resolve_abundant_route(route_resolver=lambda **_: fields)
+                self.assertEqual(route['reason'], 'agentplan_disabled')
+                self.assertEqual(route['model'], '')
+        resolver = Mock()
+        route = team_policy.resolve_abundant_route(official_model='agentplan/gpt-6.2-sol',
+                                                  session_degraded=True, route_resolver=resolver)
+        self.assertEqual(route['reason'], 'agentplan_disabled')
+        resolver.assert_not_called()
+
+    def test_aiu_is_gpt_family_and_heterogeneous_with_neon(self):
+        self.assertEqual(team_policy.model_family('aiden_gw/aiu-gpt-6.1-sol', 'codex'), 'codex')
+        self.assertTrue(team_policy.is_heterogeneous_pair('aiden_gw/aiu-gpt-6.1-sol', 'codex',
+                                                        'aiden_gw/gemini-4-neon', 'codex'))

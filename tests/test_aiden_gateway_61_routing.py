@@ -62,6 +62,84 @@ class ModelSpecAndProviderTests(unittest.TestCase):
             self.assertIsNone(bridge_module.resolve_model_provider("aiden_gw/team-gpt-6.1"))
 
 
+class AgentPlanFilteringTests(unittest.TestCase):
+    def test_identifiers_and_metadata(self):
+        disabled = ["agentplan/gpt-6.2-sol", " AIDEN_GW/AgentPlan/gpt-6.1-sol ",
+                    "volcengine-coding-plan/agentplan/ark-code-latest",
+                    {"id": "custom", "source": " PLAN "},
+                    {"id": "custom", "owned_by": "Plan"},
+                    {"id": "provider/AgentPlan/custom"}]
+        for item in disabled:
+            with self.subTest(item=item):
+                self.assertTrue(bridge_module.is_agentplan_model(item))
+        for item in ["aiu-gpt-6.1-sol", "custom/agentplanet/model", {"id": "custom", "source": "shared"}]:
+            self.assertFalse(bridge_module.is_agentplan_model(item))
+        for spec in [*disabled[:3], "ark-connector/gpt-6.1-sol", "ARKCLI_AGENT_PLAN/gpt-6.1-sol"]:
+            with self.subTest(spec=spec), patch.object(bridge_module, "_read_aiden_gw_config") as config:
+                route = bridge_module.resolve_aiden_model_availability(spec)
+                self.assertFalse(route["available"])
+                self.assertEqual(route["reason"], "agentplan_disabled")
+                self.assertIsNone(bridge_module.resolve_model_provider(spec))
+                self.assertIsNone(bridge_module.aiden_channel_for_model(spec))
+                with self.assertRaisesRegex(bridge_module.BridgeError, "Agent Plan"):
+                    bridge_module.resolve_codex_launch_channel(model=spec)
+                config.assert_not_called()
+
+    def test_live_catalog_fallback_and_cached_catalog_filtering(self):
+        import json
+        rows = [{"id": "aiu-gpt-6.1-sol"}, {"id": "agentplan/gpt-6.2-sol"},
+                {"id": "source-model", "source": " PLAN "},
+                {"id": "owner-model", "owned_by": "Plan"},
+                {"id": "aiden_gw/AgentPlan/nested"}]
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(bridge_module.Path, "home", return_value=Path(tmp)), \
+                patch.object(bridge_module, "_read_aiden_gw_config", return_value="http://gateway.test/v1"), \
+                patch.dict(bridge_module._AIDEN_MODEL_CACHE, ts=0.0, models=[], ids=set()), \
+                patch.dict(bridge_module._AIDEN_RAW_IDS_CACHE, ts=0.0, ttl=0.0, ids=frozenset()):
+            catalog = Path(tmp) / ".aiden/codex-app/model-catalog.json"
+            catalog.parent.mkdir(parents=True)
+            catalog.write_text(json.dumps({"data": rows}))
+            response = MagicMock()
+            response.__enter__.return_value.read.return_value = json.dumps({"data": rows}).encode()
+            for fallback in (False, True):
+                bridge_module._AIDEN_MODEL_CACHE.update(ts=0.0, models=[], ids=set())
+                with patch.object(bridge_module.urllib.request, "urlopen", return_value=response,
+                                  side_effect=OSError("offline") if fallback else None):
+                    models = bridge_module.aiden_gateway_models()
+                self.assertEqual([item["id"] for item in models], ["aiu-gpt-6.1-sol"])
+                self.assertEqual(bridge_module._AIDEN_MODEL_CACHE["ids"], {"aiu-gpt-6.1-sol"})
+            bridge_module._AIDEN_MODEL_CACHE.update(ts=time.time(), models=rows)
+            self.assertEqual([m["id"] for m in bridge_module.aiden_gateway_models()], ["aiu-gpt-6.1-sol"])
+            with patch.object(bridge_module, "_fetch_aiden_json", return_value={"data": rows}):
+                self.assertEqual(bridge_module.aiden_gateway_raw_model_ids(force=True), {"aiu-gpt-6.1-sol"})
+                self.assertEqual(bridge_module.aiden_gateway_raw_model_ids(), {"aiu-gpt-6.1-sol"})
+
+    def test_aiu_fallback_priority_and_readiness(self):
+        with patch.object(bridge_module, "_read_aiden_gw_config", return_value="http://gateway.test/v1"), \
+                patch.object(bridge_module, "aiden_gateway_raw_model_ids", return_value={"gpt-6.1-sol", "aiu-gpt-6.1-sol", "team-gpt-6.1"}), \
+                patch.object(bridge_module, "_aiden_model_quota_available_percent", side_effect=lambda url, wire: 1.0 if wire == "gpt-6.1-sol" else None), \
+                patch.object(bridge_module, "is_aiden_model_in_cooldown", return_value=False):
+            route = bridge_module.resolve_aiden_61_route()
+            self.assertEqual(route["model"], "aiden_gw/aiu-gpt-6.1-sol")
+            self.assertEqual(route["reason"], "primary_low_quota")
+            with patch.object(bridge_module, "is_aiden_model_in_cooldown", side_effect=lambda spec: "gpt-6.1-sol" in spec and "aiu-" not in spec):
+                self.assertEqual(bridge_module.resolve_aiden_61_route()["model"], "aiden_gw/aiu-gpt-6.1-sol")
+            self.assertEqual(bridge_module.resolve_aiden_61_route(exclude_models=("gpt-6.1-sol", "aiu-gpt-6.1-sol", "team-gpt-6.1"))["fallback_from"], "aiden_gw/team-gpt-6.1")
+            with patch.object(bridge_module, "aiden_gateway_raw_model_ids", return_value={"aiu-gpt-6.1-sol"}):
+                self.assertTrue(bridge_module.aiden_gateway_runtime_status()["aiden_61_ready"])
+                self.assertEqual(bridge_module.resolve_aiden_61_route(exclude_models=("aiu-gpt-6.1-sol",))["fallback_from"], "aiden_gw/aiu-gpt-6.1-sol")
+        for spec in ("aiu-gpt-6.1-sol", "aiden_gw/aiu-gpt-6.1-sol", "aiu-gpt-future"):
+            self.assertEqual(bridge_module.aiden_channel_for_model(spec), "aiden_codex")
+
+    def test_aiu_health_statistics(self):
+        import eval_team_health as health
+        self.assertIn("aiu-gpt-6.1-sol", health.TRACKED_MODEL_BUCKETS)
+        for spec in ("aiu-gpt-6.1-sol", "aiden_gw/aiu-gpt-6.1-sol"):
+            self.assertEqual(health._model_family(spec), "gpt")
+            self.assertEqual(health._model_family_bucket(spec), "aiu-gpt-6.1-sol")
+        self.assertEqual(health.classify_quota_pool("aiden_gw/aiu-gpt-6.1-sol"), "aiden_abundant")
+
+
 def _http_404(url):
     err = urllib.error.HTTPError(url, 404, "Not Found", {}, None)
     err.close()

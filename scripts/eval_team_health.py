@@ -154,7 +154,7 @@ def _has_model_metadata(meta: dict[str, Any]) -> bool:
     )
 
 
-TRACKED_MODEL_BUCKETS = ('gpt-6.1-sol', 'team-gpt-6.1', 'gpt-6.2-sol')
+TRACKED_MODEL_BUCKETS = ('gpt-6.1-sol', 'aiu-gpt-6.1-sol', 'team-gpt-6.1', 'gpt-6.2-sol')
 QUOTA_POOL_KEYS = ('gemini_scarce', 'codex_official', 'aiden_abundant', 'claude_other')
 
 _LOW_RISK_DOC_EXTS = ('.md', '.markdown', '.txt', '.rst', '.adoc')
@@ -201,7 +201,7 @@ def _model_family(raw_model: Any, host: Any = None) -> str:
         model = model[len('aiden_gw/'):]
     if model.startswith(('gemini', 'neon', 'carbon')):
         return 'gemini'
-    if model.startswith(('gpt', 'team-gpt', 'o1', 'o3', 'o4', 'codex')):
+    if model.startswith(('gpt', 'aiu-gpt', 'team-gpt', 'o1', 'o3', 'o4', 'codex')):
         return 'gpt'
     if model.startswith(('claude', 'opus', 'sonnet', 'haiku')):
         return 'claude'
@@ -289,6 +289,8 @@ def _model_family_bucket(raw_model: Any) -> str:
     lowered = text.lower()
     if lowered in ('aiden_gw/gpt-6.1-sol', 'gpt-6.1-sol'):
         return 'gpt-6.1-sol'
+    if lowered in ('aiden_gw/aiu-gpt-6.1-sol', 'aiu-gpt-6.1-sol'):
+        return 'aiu-gpt-6.1-sol'
     if lowered in ('aiden_gw/team-gpt-6.1', 'team-gpt-6.1'):
         return 'team-gpt-6.1'
     if lowered == 'gpt-6.2-sol':
@@ -2001,7 +2003,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     buckets = mc.get('buckets') or {}
     has_61_activity = any(
         (buckets.get(b) or {}).get(k, 0) > 0
-        for b in ('gpt-6.1-sol', 'team-gpt-6.1')
+        for b in ('gpt-6.1-sol', 'aiu-gpt-6.1-sol', 'team-gpt-6.1')
         for k in ('code_1_2_steps', 'ops_1_2_steps', 'qa_steps', 'light_gate_total')
     )
     rework_esc = int(mc.get('aiden_61_rework_escalated_count') or 0)

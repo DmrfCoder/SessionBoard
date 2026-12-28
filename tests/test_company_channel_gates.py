@@ -19,15 +19,20 @@ class CompanyChannelGateTests(unittest.TestCase):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, {'CODEX_HOME': str(home)}))
         (home / 'config.toml').write_text(
-            '[model_providers.volcengine-coding-plan]\nbase_url = "https://ark.example.com/v1"\n'
+            '[model_providers.custom-company]\nbase_url = "https://ark.example.com/v1"\n'
             '[model_providers.aiden_gw]\nbase_url = "http://127.0.0.1:24336/v1"\n',
             encoding='utf-8',
         )
-        self.profile = home / 'ark-coding-plan.config.toml'
-        self.profile.write_text('model_provider = "volcengine-coding-plan"\nmodel = "ark-code-latest"\n', encoding='utf-8')
+        self.profile = home / 'custom-profile.config.toml'
+        self.profile.write_text('model_provider = "custom-company"\nmodel = "ark-code-latest"\n', encoding='utf-8')
         self.enterContext(patch.object(final_gate.app_server_bridge, 'resolve_codex_cli', return_value='/mock/codex'))
         self.enterContext(patch.object(final_gate.app_server_bridge, 'is_aiden_model_in_cooldown', return_value=False))
         self.company = next(p for p in teams.default_seed_presets() if p['id'] == 'tiered-dev-company')
+        self.custom_company = dict(self.company, channel_policy=dict(self.company['channel_policy'],
+            allowed_providers=['aiden_gw', 'custom-company'], allowed_profiles=['custom-profile']))
+        self.custom_company['roles'] = [dict(r, fallback_channels=[dict(model='company-code',
+            model_provider='custom-company', codex_profile='custom-profile', effort='medium')])
+            if r['id'] in {'2-1','1-2','qa','operator'} else r for r in self.company['roles']]
         self.aiden_neon = next(r for r in self.company['roles'] if r['id'] == '3-1')
         self.aiden_gpt = next(r for r in self.company['roles'] if r['id'] == '2-1')
         self.ark_role = {
@@ -36,7 +41,7 @@ class CompanyChannelGateTests(unittest.TestCase):
             'mention': 'ark-only',
             'model': '',
             'model_provider': '',
-            'codex_profile': 'ark-coding-plan',
+            'codex_profile': 'custom-profile',
             'fallback_channels': [],
         }
 
@@ -89,25 +94,25 @@ class CompanyChannelGateTests(unittest.TestCase):
 
     def test_command_profile_default_and_explicit_provider(self):
         # When Aiden is degraded/in cooldown, gate resolves directly to the Ark profile fallback.
-        ark_target = final_gate.resolve_gate_target(self.company, '', session_aiden_degraded=True)
-        self.assertEqual(ark_target['codex_profile'], 'ark-coding-plan')
-        self.assertEqual(ark_target['model'], 'gpt-6.2-sol')
+        ark_target = final_gate.resolve_gate_target(self.custom_company, '', session_aiden_degraded=True)
+        self.assertEqual(ark_target['codex_profile'], 'custom-profile')
+        self.assertEqual(ark_target['model'], 'company-code')
         with tempfile.TemporaryDirectory() as temp, patch.object(final_gate, '_supported_codex_features', return_value=None):
             command, _, _ = final_gate._gate_command(ark_target, '', Path(temp), '审核')
-            self.assertEqual(command[:4], ['/mock/codex', '-p', 'ark-coding-plan', 'exec'])
+            self.assertEqual(command[:4], ['/mock/codex', '-p', 'custom-profile', 'exec'])
             self.assertNotIn('--ignore-user-config', command)
-            self.assertEqual(command[command.index('-m') + 1], 'gpt-6.2-sol')
+            self.assertEqual(command[command.index('-m') + 1], 'company-code')
 
             profile_default = dict(ark_target, model='')
             command, _, _ = final_gate._gate_command(profile_default, '', Path(temp), '审核')
-            self.assertEqual(command[:4], ['/mock/codex', '-p', 'ark-coding-plan', 'exec'])
+            self.assertEqual(command[:4], ['/mock/codex', '-p', 'custom-profile', 'exec'])
             self.assertNotIn('-m', command)
 
-            explicit = dict(host='codex', model='agentplan/ark-code-latest', effort='low',
-                            model_provider='volcengine-coding-plan')
+            explicit = dict(host='codex', model='company-code-latest', effort='low',
+                            model_provider='custom-company')
             command, _, _ = final_gate._gate_command(explicit, '', Path(temp), '审核')
-            self.assertIn('model_provider="volcengine-coding-plan"', command)
-            self.assertEqual(command[command.index('-m') + 1], 'agentplan/ark-code-latest')
+            self.assertIn('model_provider="custom-company"', command)
+            self.assertEqual(command[command.index('-m') + 1], 'company-code-latest')
             self.assertNotIn('--ignore-user-config', command)
 
             with self.assertRaisesRegex(RuntimeError, '档案不存在'):
@@ -120,7 +125,7 @@ class CompanyChannelGateTests(unittest.TestCase):
         self.assertEqual((target['host'], target['harness'], target['model'], target['model_provider']),
                          ('codex', 'cli', 'aiden_gw/gemini-4-neon', 'aiden_gw'))
         fallbacks = target.get('fallback_targets') or []
-        self.assertTrue(any(alt.get('codex_profile') == 'ark-coding-plan' for alt in fallbacks))
+        self.assertTrue(any(alt.get('model') == 'aiden_gw/aiu-gpt-6.1-sol' for alt in fallbacks))
         # Aiden candidates come before Ark fallbacks.
         providers = [final_gate._is_aiden_channel_target(item) for item in [target, *fallbacks]]
         self.assertEqual(providers, sorted(providers, reverse=True))
@@ -137,10 +142,10 @@ class CompanyChannelGateTests(unittest.TestCase):
         self.assertIsNone(final_gate._resolve_timeout_fallback(target, coordinator_host='antigravity'))
 
         # Cooldown skips Aiden and selects Ark directly.
-        with patch.object(final_gate.app_server_bridge, 'is_aiden_model_in_cooldown', return_value=True):
+        with patch.object(final_gate.app_server_bridge, 'is_aiden_model_in_cooldown', side_effect=lambda m: m != 'aiden_gw/aiu-gpt-6.1-sol'):
             cooled = final_gate.resolve_gate_target(self.company, '')
-            self.assertEqual(cooled['codex_profile'], 'ark-coding-plan')
-            self.assertEqual(cooled['model'], 'gpt-6.2-sol')
+            self.assertEqual(cooled['codex_profile'], '')
+            self.assertEqual(cooled['model'], 'aiden_gw/aiu-gpt-6.1-sol')
 
         # Runtime failure (timeout or quota) on Aiden marks exhausted and falls back to company Ark.
         pass_verdict = {'verdict': 'PASS', 'summary': 'ok', 'hard_issues': [], 'advisory_notes': []}
@@ -149,7 +154,7 @@ class CompanyChannelGateTests(unittest.TestCase):
 
             def fake_call(cand, *args, **kwargs):
                 attempted.append((cand.get('model'), cand.get('codex_profile')))
-                if final_gate._is_aiden_channel_target(cand):
+                if cand.get('model') != 'aiden_gw/aiu-gpt-6.1-sol':
                     raise error
                 return pass_verdict
 
@@ -164,7 +169,7 @@ class CompanyChannelGateTests(unittest.TestCase):
                     target, '', user_goal='核对', items=[], receipts=[], workspace_status=[], draft='', timeout=10,
                 )
                 self.assertEqual(result['verdict'], 'PASS')
-                self.assertEqual(attempted[-1], ('gpt-6.2-sol', 'ark-coding-plan'))
+                self.assertEqual(attempted[-1], ('aiden_gw/aiu-gpt-6.1-sol', ''))
                 self.assertGreaterEqual(mark_exhausted.call_count, 1)
                 self.assertEqual(mark_exhausted.call_args.kwargs['is_timeout'], isinstance(error, subprocess.TimeoutExpired))
                 abundant.assert_not_called()
@@ -192,9 +197,9 @@ class CompanyChannelGateTests(unittest.TestCase):
         self.assertEqual(result['verdict'], 'ERROR')
 
     def test_structured_call_revalidates_policy_and_profile_default_before_start(self):
-        target = final_gate.resolve_gate_target(self.company, '', session_aiden_degraded=True)
+        target = final_gate.resolve_gate_target(self.custom_company, '', session_aiden_degraded=True)
         self.profile.write_text(
-            'model_provider = "volcengine-coding-plan"\nmodel = "aiden_gw/team-gpt-6.1"\n', encoding='utf-8',
+            'model_provider = "custom-company"\nmodel = "aiden_gw/team-gpt-6.1"\n', encoding='utf-8',
         )
         profile_default_target = dict(target, model='')
         with patch.object(final_gate, '_run_process') as execute:
@@ -202,15 +207,15 @@ class CompanyChannelGateTests(unittest.TestCase):
                 profile_default_target,
                 {'host': 'antigravity'},
                 {'host': 'claude'},
-                {'host': 'codex', 'model': 'gpt-6.2-sol'},
+                {'host': 'codex', 'model': 'company-code'},
                 {'host': 'codex', 'model': 'aiden_gw/team-gpt-6.1', 'model_provider': 'aiden_gw'},
             ):
                 with self.subTest(candidate=candidate), self.assertRaises(RuntimeError):
-                    final_gate.run_readonly_structured_call(candidate, '', '审核', output_schema={}, team_cfg=self.company)
-            self.profile.write_text('model_provider = "volcengine-coding-plan"\n', encoding='utf-8')
+                    final_gate.run_readonly_structured_call(candidate, '', '审核', output_schema={}, team_cfg=self.custom_company)
+            self.profile.write_text('model_provider = "custom-company"\n', encoding='utf-8')
             with self.assertRaisesRegex(RuntimeError, '无法确认'):
                 final_gate.run_readonly_structured_call(
-                    profile_default_target, '', '审核', output_schema={}, team_cfg=self.company,
+                    profile_default_target, '', '审核', output_schema={}, team_cfg=self.custom_company,
                 )
             execute.assert_not_called()
 
@@ -222,7 +227,7 @@ class CompanyChannelGateTests(unittest.TestCase):
         self.assertEqual(target['model'], 'aiden_gw/gemini-4-neon')
         self.assertEqual(target['reviewer_family'], 'gemini')
         self.assertTrue(target['heterogeneous'])
-        self.assertTrue(any(alt.get('codex_profile') == 'ark-coding-plan' for alt in target['fallback_targets']))
+        self.assertTrue(any(alt.get('model') == 'aiden_gw/aiu-gpt-6.1-sol' for alt in target['fallback_targets']))
 
         # Gemini writer -> heterogeneous Aiden GPT first, then heterogeneous Ark, then same-family Aiden Neon.
         target_for_gemini = async_code_review.select_reviewer_target(
@@ -234,8 +239,8 @@ class CompanyChannelGateTests(unittest.TestCase):
             (alt['model'], alt['codex_profile'], alt['heterogeneous'])
             for alt in target_for_gemini['fallback_targets']
         ]
-        self.assertIn(('gpt-6.2-sol', 'ark-coding-plan', True), fallback_bindings)
-        ark_idx = fallback_bindings.index(('gpt-6.2-sol', 'ark-coding-plan', True))
+        self.assertIn(('aiden_gw/aiu-gpt-6.1-sol', '', True), fallback_bindings)
+        ark_idx = fallback_bindings.index(('aiden_gw/aiu-gpt-6.1-sol', '', True))
         neon_idx = fallback_bindings.index(('aiden_gw/gemini-4-neon', '', False))
         self.assertLess(ark_idx, neon_idx)
 
@@ -246,9 +251,9 @@ class CompanyChannelGateTests(unittest.TestCase):
             dict(self.ark_role, host='claude'),
             dict(self.ark_role, codex_profile='', model='gpt-6.2-sol'),
         ]
-        cfg = dict(self.company, roles=[dict(role, model='doubao-seed') if role is self.ark_role else role for role in roles])
+        cfg = dict(self.custom_company, roles=[dict(role, model='doubao-seed') if role is self.ark_role else role for role in roles])
         mixed = async_code_review.select_reviewer_target(team_cfg=cfg, writer_models=[('gemini-4-neon', 'codex')])
-        self.assertEqual(mixed['codex_profile'], 'ark-coding-plan')
+        self.assertEqual(mixed['codex_profile'], 'custom-profile')
         self.assertEqual(mixed['reviewer_family'], 'doubao')
         self.assertTrue(mixed['heterogeneous'])
         self.assertEqual([alt['model'] for alt in mixed['fallback_targets']], ['aiden_gw/gemini-4-neon'])
@@ -270,7 +275,7 @@ class CompanyChannelGateTests(unittest.TestCase):
 
         def fake_call(cand, *args, **kwargs):
             attempted.append((cand.get('model'), cand.get('codex_profile'), kwargs.get('team_cfg')))
-            if final_gate._is_aiden_channel_target(cand):
+            if cand.get('model') != 'aiden_gw/aiu-gpt-6.1-sol':
                 raise RuntimeError('quota exceeded')
             return {'verdict': 'CLEAN', 'findings': []}
 
@@ -287,7 +292,7 @@ class CompanyChannelGateTests(unittest.TestCase):
             self.assertTrue(finished.wait(3))
             self.assertEqual(final_states[-1]['status'], 'clean')
             self.assertEqual(attempted[0][0], 'aiden_gw/gemini-4-neon')
-            self.assertEqual(attempted[-1][:2], ('gpt-6.2-sol', 'ark-coding-plan'))
+            self.assertEqual(attempted[-1][:2], ('aiden_gw/aiu-gpt-6.1-sol', ''))
             self.assertIs(attempted[-1][2], self.company)
             self.assertGreaterEqual(mark_exhausted.call_count, 1)
             self.assertFalse(mark_exhausted.call_args.kwargs['is_timeout'])
@@ -315,7 +320,7 @@ class CompanyChannelGateTests(unittest.TestCase):
 
         def fake_call(cand, *args, **kwargs):
             attempted.append((cand.get('model'), cand.get('codex_profile'), kwargs.get('team_cfg')))
-            if final_gate._is_aiden_channel_target(cand):
+            if cand.get('model') != 'aiden_gw/aiu-gpt-6.1-sol':
                 raise RuntimeError('rate limit 429')
             return {'verdict': 'PASS', 'summary': 'ok', 'issues': []}
 
@@ -325,7 +330,7 @@ class CompanyChannelGateTests(unittest.TestCase):
             result = proposal_review.evaluate_proposal(target, '', turn_user_text='审核')
             self.assertEqual(result['status'], 'passed')
             self.assertEqual(attempted[0][0], 'aiden_gw/gpt-6.1-sol')
-            self.assertEqual(attempted[-1][:2], ('gpt-6.2-sol', 'ark-coding-plan'))
+            self.assertEqual(attempted[-1][:2], ('aiden_gw/aiu-gpt-6.1-sol', ''))
             self.assertEqual(attempted[-1][2]['channel_policy'], self.company['channel_policy'])
             self.assertGreaterEqual(mark_exhausted.call_count, 1)
             self.assertFalse(mark_exhausted.call_args.kwargs['is_timeout'])
@@ -341,7 +346,7 @@ class CompanyChannelGateTests(unittest.TestCase):
 
         def fake_call(cand, *args, **kwargs):
             attempted.append((cand.get('model'), cand.get('codex_profile')))
-            if final_gate._is_aiden_channel_target(cand):
+            if cand.get('model') != 'aiden_gw/aiu-gpt-6.1-sol':
                 raise RuntimeError('quota exceeded')
             return distilled
 
@@ -351,7 +356,7 @@ class CompanyChannelGateTests(unittest.TestCase):
             result = goal_ledger._default_distill(payload, self.company, '')
             self.assertEqual(result, distilled)
             self.assertEqual(attempted[0][0], 'aiden_gw/gemini-4-neon')
-            self.assertEqual(attempted[-1], ('gpt-6.2-sol', 'ark-coding-plan'))
+            self.assertEqual(attempted[-1], ('aiden_gw/aiu-gpt-6.1-sol', ''))
             self.assertGreaterEqual(mark_exhausted.call_count, 1)
             self.assertFalse(mark_exhausted.call_args.kwargs['is_timeout'])
 
@@ -384,7 +389,7 @@ class CompanyChannelGateTests(unittest.TestCase):
 
         def fake_call(cand, *args, **kwargs):
             attempted.append((cand.get('model'), cand.get('codex_profile'), kwargs.get('team_cfg')))
-            if final_gate._is_aiden_channel_target(cand):
+            if cand.get('model') != 'aiden_gw/aiu-gpt-6.1-sol':
                 raise subprocess.TimeoutExpired('codex', 120)
             return {'verdict': 'CLEAN', 'findings': []}
 
@@ -401,7 +406,7 @@ class CompanyChannelGateTests(unittest.TestCase):
             self.assertTrue(finished.wait(3))
             self.assertEqual(final_states[-1]['status'], 'clean')
             self.assertEqual(attempted[0][0], 'aiden_gw/gemini-4-neon')
-            self.assertEqual(attempted[-1][:2], ('gpt-6.2-sol', 'ark-coding-plan'))
+            self.assertEqual(attempted[-1][:2], ('aiden_gw/aiu-gpt-6.1-sol', ''))
             self.assertIs(attempted[-1][2], self.company)
             self.assertGreaterEqual(mark_exhausted.call_count, 1)
             self.assertTrue(mark_exhausted.call_args.kwargs['is_timeout'])
@@ -429,7 +434,7 @@ class CompanyChannelGateTests(unittest.TestCase):
 
         def fake_call(cand, *args, **kwargs):
             attempted.append((cand.get('model'), cand.get('codex_profile'), kwargs.get('team_cfg')))
-            if final_gate._is_aiden_channel_target(cand):
+            if cand.get('model') != 'aiden_gw/aiu-gpt-6.1-sol':
                 raise subprocess.TimeoutExpired('codex', 120)
             return {'verdict': 'PASS', 'summary': 'ok', 'issues': []}
 
@@ -439,7 +444,7 @@ class CompanyChannelGateTests(unittest.TestCase):
             result = proposal_review.evaluate_proposal(target, '', turn_user_text='审核')
             self.assertEqual(result['status'], 'passed')
             self.assertEqual(attempted[0][0], 'aiden_gw/gpt-6.1-sol')
-            self.assertEqual(attempted[-1][:2], ('gpt-6.2-sol', 'ark-coding-plan'))
+            self.assertEqual(attempted[-1][:2], ('aiden_gw/aiu-gpt-6.1-sol', ''))
             self.assertEqual(attempted[-1][2]['channel_policy'], self.company['channel_policy'])
             self.assertGreaterEqual(mark_exhausted.call_count, 1)
             self.assertTrue(mark_exhausted.call_args.kwargs['is_timeout'])
@@ -455,7 +460,7 @@ class CompanyChannelGateTests(unittest.TestCase):
 
         def fake_call(cand, *args, **kwargs):
             attempted.append((cand.get('model'), cand.get('codex_profile')))
-            if final_gate._is_aiden_channel_target(cand):
+            if cand.get('model') != 'aiden_gw/aiu-gpt-6.1-sol':
                 raise subprocess.TimeoutExpired('codex', 120)
             return distilled
 
@@ -465,7 +470,7 @@ class CompanyChannelGateTests(unittest.TestCase):
             result = goal_ledger._default_distill(payload, self.company, '')
             self.assertEqual(result, distilled)
             self.assertEqual(attempted[0][0], 'aiden_gw/gemini-4-neon')
-            self.assertEqual(attempted[-1], ('gpt-6.2-sol', 'ark-coding-plan'))
+            self.assertEqual(attempted[-1], ('aiden_gw/aiu-gpt-6.1-sol', ''))
             self.assertGreaterEqual(mark_exhausted.call_count, 1)
             self.assertTrue(mark_exhausted.call_args.kwargs['is_timeout'])
 
@@ -533,3 +538,57 @@ class CompanyOperatorExemptionGateTests(CompanyChannelGateTests):
 for _name in list(CompanyChannelGateTests.__dict__):
     if _name.startswith('test_') and _name not in CompanyOperatorExemptionGateTests.__dict__:
         setattr(CompanyOperatorExemptionGateTests, _name, None)
+
+
+class AgentPlanCompanyGateTests(CompanyChannelGateTests):
+    def test_non_company_gate_and_structured_calls_reject_agentplan_before_side_effects(self):
+        for fields in ({'model': 'agentplan/gpt-6.1-sol'},
+                       {'model': 'aiden_gw/agentplan/gpt-6.1-sol'},
+                       {'model': 'ark-connector/gpt-6.1-sol'},
+                       {'model_provider': 'arkcli-agent-plan'},
+                       {'model_provider': 'ark-connector'},
+                       {'codex_profile': 'ark-connector'},
+                       {'codex_profile': 'agent-plan-profile'}):
+            for host in ('codex', 'claude', 'antigravity'):
+                target = dict(host=host, model='gpt-6.1-sol', effort='low')
+                target.update(fields)
+                with (self.subTest(fields=fields, host=host),
+                      patch.object(final_gate.app_server_bridge, 'resolve_codex_cli') as cli,
+                      patch.object(final_gate, '_codex_gate_channel') as channel,
+                      patch.object(final_gate.tempfile, 'TemporaryDirectory') as temp,
+                      patch.object(final_gate, '_evaluate_via_antigravity_app') as app):
+                    with self.assertRaisesRegex(RuntimeError, teams._AGENTPLAN_DISABLED_REASON):
+                        final_gate._gate_command(target, '', Path('/unused'), '审核')
+                    for cfg in (None, {}):
+                        with self.assertRaisesRegex(RuntimeError, teams._AGENTPLAN_DISABLED_REASON):
+                            final_gate.run_readonly_structured_call(target, '', '审核',
+                                output_schema=final_gate.OUTPUT_SCHEMA, team_cfg=cfg)
+                    cli.assert_not_called()
+                    channel.assert_not_called()
+                    temp.assert_not_called()
+                    app.assert_not_called()
+
+    def test_agentplan_candidate_never_reaches_background_call(self):
+        for fields in ({'model': 'aiden_gw/agentplan/gpt-6.1-sol', 'model_provider': 'aiden_gw'},
+                       {'model': 'gpt-6.1-sol', 'model_provider': 'arkcli-agent-plan'},
+                       {'model': 'gpt-6.1-sol', 'codex_profile': 'agent-plan-profile'}):
+            role = dict(self.aiden_gpt, fallback_channels=[], **fields)
+            cfg = dict(self.company, roles=[role])
+            with self.subTest(fields=fields), patch.object(final_gate, '_codex_gate_channel') as channel:
+                self.assertEqual(final_gate._iter_company_role_candidates(cfg, effort='medium'), [])
+                self.assertIsNone(async_code_review.select_reviewer_target('', team_cfg=cfg))
+                self.assertTrue(final_gate.resolve_gate_target(cfg, '')['company_channel_unavailable'])
+                channel.assert_not_called()
+
+    def test_aiu_review_is_heterogeneous_with_gemini_writer(self):
+        with patch.object(final_gate.app_server_bridge, 'is_aiden_model_in_cooldown',
+                          side_effect=lambda model: model != 'aiden_gw/aiu-gpt-6.1-sol'):
+            target = async_code_review.select_reviewer_target('', team_cfg=self.company,
+                writer_models=[('aiden_gw/gemini-4-neon', 'codex')])
+        self.assertEqual(target['model'], 'aiden_gw/aiu-gpt-6.1-sol')
+        self.assertEqual(target['reviewer_family'], 'codex')
+        self.assertTrue(target['heterogeneous'])
+
+for _name in list(vars(CompanyChannelGateTests)):
+    if _name.startswith('test_'):
+        setattr(AgentPlanCompanyGateTests, _name, None)

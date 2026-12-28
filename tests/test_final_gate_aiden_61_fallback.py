@@ -106,12 +106,12 @@ class FinalGateAiden61FallbackTests(unittest.TestCase):
                 self.assertIn('--ignore-user-config', cmd_official)
                 self.assertNotIn('model_provider="aiden_gw"', cmd_official)
 
-    def test_evaluate_failover_primary_429_to_team_gpt_61(self):
+    def test_evaluate_failover_primary_429_to_aiu_gpt_61(self):
         cfg = _codex_light_cfg()
         args = dict(user_goal='轻量验证', items=[], receipts=[], workspace_status=[], draft='已完成')
         with patch.object(app_server_bridge, '_read_aiden_gw_config', return_value='http://127.0.0.1:8787/v1'), \
              patch.object(app_server_bridge, 'aiden_gateway_raw_model_ids',
-                          return_value=frozenset({'gpt-6.1-sol', 'team-gpt-6.1'})), \
+                          return_value=frozenset({'gpt-6.1-sol', 'aiu-gpt-6.1-sol', 'team-gpt-6.1'})), \
              patch.object(app_server_bridge, '_aiden_model_quota_available_percent', return_value=80.0), \
              patch.object(app_server_bridge, 'resolve_codex_cli', return_value='/bin/codex'), \
              patch.object(app_server_bridge, '_ensure_aiden_gateway_running', return_value=True), \
@@ -133,9 +133,9 @@ class FinalGateAiden61FallbackTests(unittest.TestCase):
                 result = final_gate.evaluate(target, '', diagnostics=diagnostics, **args)
 
         self.assertEqual(result['verdict'], 'PASS')
-        self.assertEqual(seen_models, [('gpt-6.1-sol', True), ('team-gpt-6.1', True)])
+        self.assertEqual(seen_models, [('gpt-6.1-sol', True), ('aiu-gpt-6.1-sol', True)])
         self.assertTrue(diagnostics['fallback_used'])
-        self.assertEqual(diagnostics['model'], 'aiden_gw/team-gpt-6.1')
+        self.assertEqual(diagnostics['model'], 'aiden_gw/aiu-gpt-6.1-sol')
         self.assertEqual(diagnostics['model_provider'], 'aiden_gw')
         self.assertEqual(diagnostics['aiden_route_tier'], 'aiden_fallback')
         self.assertEqual(diagnostics['aiden_fallback_from'], 'aiden_gw/gpt-6.1-sol')
@@ -231,7 +231,8 @@ class FinalGateAiden61FallbackTests(unittest.TestCase):
 
             def fake_run(cmd, *, cwd, env, prompt, timeout, stop_event):
                 out_path = Path(cmd[cmd.index('-o') + 1])
-                out_path.write_text('not valid json', encoding='utf-8')
+                # Exercise JSONDecodeError rather than the no-object ValueError path.
+                out_path.write_text('{not valid json}', encoding='utf-8')
                 return ''
 
             diagnostics = {}

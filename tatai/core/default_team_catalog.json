@@ -275,6 +275,12 @@
           "codex_profile": "",
           "fallback_channels": [
             {
+              "model": "aiden_gw/aiu-gpt-6.1-sol",
+              "model_provider": "aiden_gw",
+              "codex_profile": "",
+              "effort": "medium"
+            },
+            {
               "model": "gpt-6.2-sol",
               "model_provider": "",
               "codex_profile": "",
@@ -304,6 +310,12 @@
           "model_provider": "aiden_gw",
           "codex_profile": "",
           "fallback_channels": [
+            {
+              "model": "aiden_gw/aiu-gpt-6.1-sol",
+              "model_provider": "aiden_gw",
+              "codex_profile": "",
+              "effort": "medium"
+            },
             {
               "model": "gpt-6.2-sol",
               "model_provider": "",
@@ -339,6 +351,12 @@
               "model_provider": "aiden_gw",
               "codex_profile": "",
               "effort": "medium"
+            },
+            {
+              "model": "aiden_gw/aiu-gpt-6.1-sol",
+              "model_provider": "aiden_gw",
+              "codex_profile": "",
+              "effort": "medium"
             }
           ]
         },
@@ -364,6 +382,12 @@
           "model_provider": "aiden_gw",
           "codex_profile": "",
           "fallback_channels": [
+            {
+              "model": "aiden_gw/aiu-gpt-6.1-sol",
+              "model_provider": "aiden_gw",
+              "codex_profile": "",
+              "effort": "medium"
+            },
             {
               "model": "gpt-6.2-sol",
               "model_provider": "",
@@ -681,9 +705,9 @@
           "codex_profile": "",
           "fallback_channels": [
             {
-              "model": "gpt-6.2-sol",
-              "model_provider": "",
-              "codex_profile": "ark-coding-plan",
+              "model": "aiden_gw/aiu-gpt-6.1-sol",
+              "model_provider": "aiden_gw",
+              "codex_profile": "",
               "effort": "medium"
             }
           ]
@@ -711,9 +735,9 @@
           "codex_profile": "",
           "fallback_channels": [
             {
-              "model": "gpt-6.2-sol",
-              "model_provider": "",
-              "codex_profile": "ark-coding-plan",
+              "model": "aiden_gw/aiu-gpt-6.1-sol",
+              "model_provider": "aiden_gw",
+              "codex_profile": "",
               "effort": "medium"
             }
           ]
@@ -747,9 +771,9 @@
               "effort": "medium"
             },
             {
-              "model": "gpt-6.2-sol",
-              "model_provider": "",
-              "codex_profile": "ark-coding-plan",
+              "model": "aiden_gw/aiu-gpt-6.1-sol",
+              "model_provider": "aiden_gw",
+              "codex_profile": "",
               "effort": "medium"
             }
           ]
@@ -777,9 +801,9 @@
           "codex_profile": "",
           "fallback_channels": [
             {
-              "model": "gpt-6.2-sol",
-              "model_provider": "",
-              "codex_profile": "ark-coding-plan",
+              "model": "aiden_gw/aiu-gpt-6.1-sol",
+              "model_provider": "aiden_gw",
+              "codex_profile": "",
               "effort": "medium"
             }
           ]
@@ -811,12 +835,9 @@
       "channel_policy": {
         "mode": "company_only",
         "allowed_providers": [
-          "aiden_gw",
-          "volcengine-coding-plan"
+          "aiden_gw"
         ],
-        "allowed_profiles": [
-          "ark-coding-plan"
-        ],
+        "allowed_profiles": [],
         "on_unavailable": "pause",
         "allow_operator_personal_app": true
       }

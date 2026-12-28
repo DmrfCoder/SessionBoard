@@ -83,6 +83,37 @@ http_headers = { Authorization = "Bearer fake-auth-header", "X-Trace" = "tower" 
                 self.assertNotIn("fake-", json.dumps(channels))
                 self.assertIsNone(bridge_module.resolve_codex_profile("../outside"))
 
+    def test_agentplan_providers_and_bound_profiles_are_disabled(self):
+        with (self.home / "config.toml").open("a") as stream:
+            stream.write('\n[model_providers.arkcli-agent-plan]\nname = "Ark Agent Plan"\n'
+                         '[model_providers.hidden-plan]\nname = "Ark Agent Plan"\n'
+                         '[profiles.alias]\nmodel_provider = "hidden-plan"\n'
+                         '[profiles.Agent_Plan]\nmodel_provider = "aiden_gw"\n')
+        (self.home / "ark-connector.config.toml").write_text(
+            'model_provider = "arkcli-agent-plan"\nmodel = "gpt-6.1-sol"\n')
+        (self.home / "local-alias.config.toml").write_text(
+            'model_provider = "scoped-hidden"\n[model_providers.scoped-hidden]\nname = "Ark Agent Plan"\n')
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback), patch.object(bridge_module, "tomllib", None if fallback else bridge_module.tomllib):
+                channels = bridge_module.codex_configured_channels()
+                self.assertEqual({p["id"] for p in channels["profiles"]}, {"embedded.profile", "ark-coding-plan"})
+                self.assertEqual({p["id"] for p in channels["providers"]}, {"aiden_gw", "volcengine-coding-plan"})
+                for name in ("ark-connector", "alias", "Agent_Plan", "local-alias"):
+                    self.assertIsNone(bridge_module.resolve_codex_profile(name))
+                for name in ("arkcli-agent-plan", "hidden-plan", "scoped-hidden"):
+                    self.assertIsNone(bridge_module.resolve_codex_provider(name))
+                with self.assertRaisesRegex(bridge_module.BridgeError, "Agent Plan"):
+                    bridge_module.resolve_codex_launch_channel(codex_profile="ark-connector")
+                bridge, _, start, _ = self.run_bridge(codex_profile="ark-connector")
+                self.assertIsNotNone(bridge.start_error)
+                start.assert_not_called()
+                for options in ({"model_provider": "arkcli-agent-plan"}, {"model": "aiden_gw/agentplan/gpt-6.1-sol"}):
+                    with self.assertRaises(bridge_module.BridgeError):
+                        bridge_module.resolve_codex_launch_channel(**options)
+        self.assertTrue(bridge_module.is_agentplan_channel(name=" Ark   Agent_Plan "))
+        self.assertTrue(bridge_module.is_agentplan_channel(" ARK_CONNECTOR "))
+        self.assertFalse(bridge_module.is_agentplan_channel("volcengine-coding-plan"))
+
     def test_parse_provider_prefix_without_splitting_model_namespace(self):
         cases = [
             ("aiden_gw/gemini-4-neon", ("aiden_gw", "gemini-4-neon")),
