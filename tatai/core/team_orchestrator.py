@@ -577,6 +577,32 @@ def is_team_run_active(session_id):
         return session_id in _active_stop_events
 
 
+def team_admission_state(root_session_id):
+    """Read-only admission classification; persisted 'running' alone is not liveness."""
+    record = teams.get_team_session(root_session_id, allow_migration=False)
+    if not record:
+        return 'not_team'
+    state = record.get('state') or {}
+    if state.get('enabled', True) is False:
+        return 'disabled'
+    if state.get('status') == 'paused_checkpoint':
+        return 'paused_checkpoint'
+    if is_team_run_active(root_session_id):
+        return 'running'
+    if state.get('status') == 'running':
+        return 'stale_running'
+    return 'idle'
+
+
+def _notify_scheduler_idle(board, sid):
+    notify = getattr(board, 'notify_scheduler_session_idle', None)
+    if callable(notify):
+        try:
+            notify(sid)
+        except Exception:
+            pass
+
+
 def codex_app_runs_unattended():
     """True when the Codex desktop App will run Tower-created threads without asking for approval.
 
@@ -17261,6 +17287,7 @@ def start_team_turn(
                     if _active_stop_events.get(root_session_id) is stop_event:
                         _active_stop_events.pop(root_session_id, None)
                         _active_runs.pop(root_session_id, None)
+            _notify_scheduler_idle(board, root_session_id)
             board.bump_event_seq()
             notify = getattr(board, '_feishu_service', None)
             if notify is not None and not waiting_for_deploy and not waiting_for_watch:
@@ -17438,6 +17465,7 @@ def _abort_team_start(board, root_session_id, req_id, stop_event, error, *, pres
             if _active_stop_events.get(root_session_id) is stop_event:
                 _active_stop_events.pop(root_session_id, None)
                 _active_runs.pop(root_session_id, None)
+    _notify_scheduler_idle(board, root_session_id)
     if req_id.startswith('workflow_'):
         followup_outbox.sync_from_followup(
             root_session_id, req_id, status='canceled' if stopped else 'failed', error=reason,

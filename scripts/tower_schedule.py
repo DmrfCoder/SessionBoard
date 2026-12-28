@@ -125,7 +125,7 @@ def parser():
     common.add_argument('--format', choices=('text', 'json'), default='text')
     p = argparse.ArgumentParser(description=__doc__, parents=[common])
     subs = p.add_subparsers(dest='command', required=True)
-    for name in ('create', 'watch', 'list', 'get', 'update', 'pause', 'resume', 'delete', 'run-now', 'runs', 'preview', 'extend'):
+    for name in ('create', 'watch', 'list', 'get', 'update', 'pause', 'resume', 'delete', 'run-now', 'runs', 'preview', 'extend', 'redeliver', 'transfer'):
         sub = subs.add_parser(name)
         for action in common._actions:
             if action.dest != 'help':
@@ -133,8 +133,17 @@ def parser():
                 if action.type: kwargs['type'] = action.type
                 if action.choices: kwargs['choices'] = action.choices
                 sub.add_argument(*action.option_strings, **kwargs)
-        if name in ('get', 'update', 'pause', 'resume', 'delete', 'run-now', 'extend'):
+        if name in ('get', 'update', 'pause', 'resume', 'delete', 'run-now', 'extend', 'redeliver', 'transfer'):
             sub.add_argument('job_id')
+        if name == 'redeliver':
+            sub.add_argument('--allow-unarchive', action='store_true')
+            sub.add_argument('--allow-restore-worktree', action='store_true')
+        if name == 'transfer':
+            destination = sub.add_mutually_exclusive_group(required=True)
+            destination.add_argument('--target-session-id')
+            destination.add_argument('--new-session', action='store_true')
+            sub.add_argument('--host')
+            sub.add_argument('--cwd')
         if name == 'extend':
             sub.add_argument('--by', type=duration, default=14400)
             sub.add_argument('--add-wakeups', type=int, default=6)
@@ -163,7 +172,7 @@ def parser():
                 sub.add_argument('--name')
                 sub.add_argument('--target-kind', choices=('session_followup', 'new_session', 'script_check', 'session_watch'))
                 for option in ('session-id', 'prompt', 'host', 'cwd', 'model', 'effort', 'team-id', 'script-type', 'condition', 'pattern'):
-                    sub.add_argument('--' + option)
+                    sub.add_argument('--' + option, **({'help': '外部多阶段工单/审批/查询/构建推荐 observe；exit_zero 仅用于本地确定性文件/进程检查'} if option == 'condition' else {}))
                 sub.add_argument('--script-file')
                 sub.add_argument('--timeout-seconds', type=int)
                 sub.add_argument('--spawn-depth', type=int)
@@ -334,6 +343,21 @@ def command_request(args):
     base = '/api/schedules'
     if cmd in ('create', 'watch', 'update', 'preview'):
         return ('PUT' if cmd == 'update' else 'POST', base + ('/' + job if cmd == 'update' else '/preview' if cmd == 'preview' else ''), payload_for(args))
+    if cmd == 'redeliver':
+        return 'POST', base + '/' + job + '/redeliver', {
+            'allow_unarchive': args.allow_unarchive,
+            'allow_restore_worktree': args.allow_restore_worktree}
+    if cmd == 'transfer':
+        if not args.new_session and (args.host or args.cwd):
+            raise ScheduleError('--host / --cwd 仅用于 --new-session')
+        if args.new_session:
+            data = {'new_session': True}
+            data.update({key: getattr(args, key) for key in ('host', 'cwd') if getattr(args, key)})
+        else:
+            if not args.target_session_id.strip():
+                raise ScheduleError('须提供目标会话 ID')
+            data = {'target_session_id': args.target_session_id}
+        return 'POST', base + '/' + job + '/transfer', data
     if cmd == 'extend':
         if not 300 <= args.by <= 86400:
             raise ScheduleError('extend_seconds 必须为 300–86400 秒')

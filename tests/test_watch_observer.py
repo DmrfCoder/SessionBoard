@@ -222,5 +222,135 @@ class ObservationJudgeTests(unittest.TestCase):
             runner.assert_called_once()
 
 
+class StagnantHardeningTests(unittest.TestCase):
+    def job(self, text='waiting', **meta):
+        return {'job_kind': 'async_watch', 'target_kind': 'script_check',
+                'target_config': {'condition': 'exit_zero'}, 'watch_meta': {
+                    'last_output_hash': observer.output_digest(text), 'unchanged_checks': 12,
+                    'last_change_at': 0, **meta}}
+
+    def evaluate(self, job, text='waiting', now=2000, **reply):
+        judge = Mock(return_value=reply)
+        result = observer.evaluate_stagnant_predicate(job, text, now=now, judge_fn=judge)
+        job['watch_meta'].update(result['meta_updates'])
+        return result, judge
+
+    def test_exports_and_stage_signature(self):
+        self.assertEqual(observer.OBSERVE_JUDGE_TIMEOUT, 60.0)
+        self.assertEqual(observer.OBSERVE_JUDGE_PER_ROUTE_TIMEOUT, 25.0)
+        self.assertEqual(len(observer.STAGNANT_META_KEYS), 10)
+        first = observer.extract_stage_signature('log\n{"stage":"  WAITING  ","status":"ACTIVE","detail":1}')
+        second = observer.extract_stage_signature('{"status":"active","stage":"waiting","detail":99}')
+        self.assertEqual(first, second)
+        self.assertEqual(observer.extract_stage_signature('plain text'), '')
+        self.assertEqual(observer.extract_stage_signature('{"detail":1}'), '')
+        self.assertEqual(observer.extract_stage_signature('{"stages":{"b":"DONE","a":[" Running "]}}'),
+                         '{"stages":{"a":["running"],"b":"done"}}')
+        for key in ('current_stage', 'phase', 'state'):
+            self.assertTrue(observer.extract_stage_signature(json.dumps({key: 'active'})))
+
+    def test_new_digest_resets_quota_and_cooldown(self):
+        job = self.job(stagnant_hash='old', stagnant_judge_calls=3,
+                       stagnant_unavailable_calls=9, stagnant_last_checked_at=1999)
+        self.assertTrue(observer.should_check_stagnant(job, now=2000))
+        result, judge = self.evaluate(job, ok=True, verdict='terminal', reason='已过审')
+        self.assertEqual((result['action'], result['verdict']), ('wake', 'stagnant_terminal'))
+        self.assertEqual(job['watch_meta']['stagnant_judge_calls'], 1)
+        self.assertEqual(job['watch_meta']['stagnant_unavailable_calls'], 0)
+        judge.assert_called_once()
+
+    def test_verified_output_and_valid_quota_skip(self):
+        digest = observer.output_digest('waiting')
+        for fields in ({'stagnant_verified_hashes': [digest]},
+                       {'stagnant_hash': digest, 'stagnant_judge_calls': 3},
+                       {'unchanged_checks': 11}, {'last_change_at': 1900}):
+            job = self.job(**fields)
+            result, judge = self.evaluate(job, ok=True, verdict='running', reason='仍等待')
+            self.assertFalse(result['judge_called'])
+            judge.assert_not_called()
+        job = self.job()
+        result, _ = self.evaluate(job, ok=True, verdict='running', reason='仍等待')
+        self.assertEqual(result['action'], 'wait')
+        self.assertIn(digest, job['watch_meta']['stagnant_verified_hashes'])
+        self.assertFalse(observer.should_check_stagnant(job, now=2400))
+
+    def test_unavailable_does_not_burn_valid_quota_cooldown_and_failsafe(self):
+        for baseline, limit in ((None, 3), ('other', 2)):
+            job = self.job(baseline_output_hash=baseline)
+            for index in range(limit):
+                result, _ = self.evaluate(job, now=2000 + index * 300, ok=False, error='超时')
+                self.assertEqual(job['watch_meta']['stagnant_judge_calls'], 0)
+                self.assertEqual(job['watch_meta']['stagnant_unavailable_calls'], index + 1)
+                self.assertFalse(observer.should_check_stagnant(job, now=2001 + index * 300))
+                self.assertEqual(result['action'], 'wake' if index == limit - 1 else 'wait')
+            self.assertEqual(result['verdict'], 'stagnant_fallback_wake')
+            self.assertIn('失败安全唤醒', result['reason'])
+
+    def test_probe_error_wakes_and_interrupt_propagates(self):
+        result, _ = self.evaluate(self.job(), ok=True, verdict='probe_error', reason='无法解析')
+        self.assertEqual((result['action'], result['verdict']), ('wake', 'stagnant_probe_error'))
+        with self.assertRaises(InterruptedError):
+            observer.evaluate_stagnant_predicate(self.job(), 'waiting', now=2000,
+                                                 judge_fn=Mock(side_effect=InterruptedError()))
+        job = self.job()
+        result = observer.evaluate_stagnant_predicate(job, 'waiting', now=2000,
+                                                      judge_fn=Mock(side_effect=TimeoutError('超时')))
+        self.assertEqual(result['verdict'], 'judge_unavailable')
+
+    def test_frozen_running_detail_rechecks_and_caches(self):
+        observation = observer.extract_observation('{"state":"running","detail":"stuck"}')
+        for verdict, action in (('running', 'wait'), ('terminal', 'wake'), ('probe_error', 'probe_error')):
+            job = self.job(observe_running_states=['running'])
+            judge = Mock(return_value={'ok': True, 'verdict': verdict, 'reason': '复核'})
+            result = observer.evaluate_observation_transition(job, observation, judge_fn=judge, now=2000)
+            self.assertEqual(result['action'], action)
+            self.assertEqual(judge.call_args.args[0]['mode'], 'observe_stagnant_recheck')
+            self.assertEqual(job['watch_meta'].get('observe_judge_calls', 0), 0)
+            if verdict == 'running':
+                job['watch_meta'].update(result['meta_updates'])
+                judge.reset_mock()
+                self.assertFalse(observer.evaluate_observation_transition(
+                    job, observation, judge_fn=judge, now=2400)['judge_called'])
+                judge.assert_not_called()
+
+    def test_frozen_running_unavailable_and_fast_paths(self):
+        observation = observer.extract_observation('{"state":"running","detail":"stuck"}')
+        job = self.job(observe_running_states=['running'])
+        judge = Mock(return_value={'ok': False, 'error': 'offline'})
+        for index in range(3):
+            result = observer.evaluate_observation_transition(job, observation, judge_fn=judge, now=2000 + index * 300)
+            job['watch_meta'].update(result['meta_updates'])
+            if index < 2:
+                self.assertEqual(result['action'], 'wait')
+                self.assertFalse(observer.evaluate_observation_transition(
+                    job, observation, judge_fn=judge, now=2001 + index * 300)['judge_called'])
+        self.assertEqual((result['action'], result['verdict']), ('wake', 'fallback_wake'))
+        for fields in ({'unchanged_checks': 11}, {'last_change_at': 1000},
+                       {'last_change_at': None}, {'stagnant_hash': observer.output_digest(observation['observation_text']),
+                                                 'stagnant_last_checked_at': 1999}):
+            fast_job = self.job(observe_running_states=['running'], **fields)
+            self.assertFalse(observer.evaluate_observation_transition(
+                fast_job, observation, judge_fn=judge, now=2000)['judge_called'])
+        self.assertFalse(observer.evaluate_observation_transition(
+            self.job(observe_running_states=['running']), observation, judge_fn=judge,
+            is_preflight=True, now=2000)['judge_called'])
+
+    def test_route_timeout_not_halved_and_total_deadline_respected(self):
+        targets = [{'host': 'codex', 'model': 'm'}] * 3
+        clock = [0.0]
+        def runner(*args, **kwargs):
+            clock[0] += kwargs['timeout']
+            raise TimeoutError('超时')
+        with patch.object(observer, 'resolve_judge_targets', return_value=targets), patch.object(
+                observer.time, 'monotonic', side_effect=lambda: clock[0]):
+            mocked = Mock(side_effect=runner)
+            observer.judge_observation({}, runner=mocked)
+            self.assertEqual([call.kwargs['timeout'] for call in mocked.call_args_list], [25.0, 25.0, 10.0])
+            clock[0] = 0.0
+            mocked.reset_mock()
+            observer.judge_observation({}, runner=mocked, timeout=2.0)
+            self.assertEqual([call.kwargs['timeout'] for call in mocked.call_args_list], [2.0])
+
+
 if __name__ == '__main__':
     unittest.main()

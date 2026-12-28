@@ -79,6 +79,16 @@ export const EN_US = {
     waterfallChannelLegacyTags: 'Tag Fallback',
   },
   schedules: {
+    callback_pending: 'Callback pending',
+    redeliver: 'Redeliver',
+    confirmUnarchiveRedeliver: 'Confirm unarchive and redeliver',
+    confirmRestoreRedeliver: 'Confirm restore folder and redeliver',
+    confirmBothRedeliver: 'Confirm unarchive, restore folder and redeliver',
+    transfer: 'Transfer to new session',
+    callbackQueued: 'Callback queued for retry',
+    callbackAttempts: 'Delivery attempts {count}/{max}',
+    feishuUnconfigured: 'Feishu not configured; result is retained on the board',
+
     limit_expired: 'Limit reached · extend to continue',
     limit_wakeups: 'Wakeups exhausted · extend to continue',
     limit_stalled: 'No progress · stopped',

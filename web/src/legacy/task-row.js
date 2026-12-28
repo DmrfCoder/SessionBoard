@@ -394,6 +394,11 @@ function taskDispatchBadge(task){
 
 function taskWatchBadge(task){
   const watches=task.async_watches||[];
+  const callbacks=watches.filter(watch=>watch.status==='callback_pending');
+  if(callbacks.length){
+    const blocked=callbacks.some(watch=>watch.pending_callback?.status==='dead_letter'||watch.pending_callback?.wait_reason==='checkpoint_blocked');
+    return {label:blocked?'回调待处理':'回调排队中',tone:blocked?'error':'warning',title:callbacks.map(watch=>watch.pending_callback?.last_error||watch.pending_callback?.excerpt||'回调排队重试中').join(' · ')}
+  }
   const active=watches.filter(watch=>watch.status==='active');
   if(!active.length){
     return watches.some(watch=>['paused','paused_error'].includes(watch.status))

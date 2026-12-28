@@ -279,7 +279,7 @@ class NativeSessionWatchAndMigrationTests(unittest.TestCase):
         self.assertEqual(schedule_store.get_job('sched_aaaaaaaaaaaa')['name'], 'legacy')
         self.assertEqual(schedule_store.get_run('srun_1111111111111111')['status'], 'succeeded')
         with sqlite3.connect(db) as conn:
-            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 4)
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 5)
             self.assertEqual(conn.execute('PRAGMA foreign_key_check').fetchall(), [])
 
     def test_rejects_self_watch(self):
@@ -301,9 +301,10 @@ class NativeSessionWatchAndMigrationTests(unittest.TestCase):
         self.addCleanup(engine.stop)
         captured = []
         self.enterContext(patch.object(
-            engine, '_session',
-            side_effect=lambda entry, kind, config, depth, **kw: (captured.append((kind, config, depth)), {'status': 'succeeded', 'summary': '已核验'})[1],
+            engine, '_start_host',
+            side_effect=lambda entry, sid, provider, config, prompt, *args: (captured.append(('session_followup', dict(config, prompt=prompt), 0)), True)[1],
         ))
+        self.enterContext(patch.object(schedule_engine, 'bound_worktree', return_value=None))
         self.enterContext(patch.object(engine, '_queue_callback', side_effect=lambda entry, cb: cb(entry)))
 
         job = schedule_store.create_job({
@@ -386,9 +387,10 @@ class StagnantPredicateWatchTests(unittest.TestCase):
         self.addCleanup(engine.stop)
         woke = []
         self.enterContext(patch.object(
-            engine, '_session',
-            side_effect=lambda entry, kind, config, depth, **kw: (woke.append(config['prompt']), {'status': 'succeeded', 'summary': '已介入'})[1],
+            engine, '_start_host',
+            side_effect=lambda entry, sid, provider, config, prompt, *args: (woke.append(prompt), True)[1],
         ))
+        self.enterContext(patch.object(schedule_engine, 'bound_worktree', return_value=None))
         self.enterContext(patch.object(engine, '_queue_callback', side_effect=lambda entry, cb: cb(entry)))
 
         payload = '{"status":"idle","total":868,"active_jobs":[],"handoff_busy":true,"trigger":false}'
@@ -412,6 +414,7 @@ class StagnantPredicateWatchTests(unittest.TestCase):
             engine, '_session',
             side_effect=lambda entry, kind, config, depth, **kw: (woke.append(config['prompt']), {'status': 'succeeded'})[1],
         ))
+        self.enterContext(patch.object(schedule_engine, 'bound_worktree', return_value=None))
         self.enterContext(patch.object(engine, '_queue_callback', side_effect=lambda entry, cb: cb(entry)))
 
         job = self._watch_job('RUNNING', now[0])

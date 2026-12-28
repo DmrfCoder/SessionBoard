@@ -55,6 +55,16 @@ export const ZH_CN = {
     waterfallChannelLegacyTags: '标签回退',
   },
   schedules: {
+    callback_pending: '回调待处理',
+    redeliver: '一键重投',
+    confirmUnarchiveRedeliver: '确认解归档并重投',
+    confirmRestoreRedeliver: '确认恢复目录并重投',
+    confirmBothRedeliver: '确认解归档、恢复目录并重投',
+    transfer: '转交新会话',
+    callbackQueued: '回调排队重试中',
+    callbackAttempts: '投递 {count}/{max} 次',
+    feishuUnconfigured: '飞书未配置；结果已保留在看板',
+
     limit_expired: '已达上限·待续期',
     limit_wakeups: '唤醒用尽·待续期',
     limit_stalled: '连续无进展·已熔断',

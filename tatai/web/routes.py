@@ -122,7 +122,7 @@ SESSION_SETTLEMENT_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/settlem
 WORKTREE_POST_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/worktree/(merge-preview|merge|resolve-conflict|skip-integration|integrator-deploy|integrator-troubleshoot|integrator-dismiss-blocker|integrator-cancel-queue|deploy-callback|remove|wait-promote|wait-cancel|settings)$')
 SCHEDULE_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})')
 SCHEDULE_RUNS_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})/runs')
-SCHEDULE_ACTION_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})/(delete|pause|resume|extend|run-now)')
+SCHEDULE_ACTION_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})/(delete|pause|resume|extend|run-now|redeliver|transfer)')
 SCHEDULE_CANCEL_PATH_RE = re.compile(r'/api/schedules/runs/(srun_[0-9a-f]{16})/cancel')
 QUESTIONS_PATH_RE = re.compile('^/api/sessions/([0-9a-f-]{36})/questions$')
 READ_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/read$')
@@ -514,6 +514,12 @@ def _serialize_session_watch(job):
         'job_id', 'name', 'status', 'root_run_id', 'interval_seconds', 'next_run_at', 'expires_at',
         'chain_expires_at',
     )}
+    if job.get('pending_callback'):
+        view['pending_callback'] = {key: job['pending_callback'].get(key) for key in (
+            'event_id', 'status', 'trigger', 'wait_reason', 'last_error', 'excerpt',
+            'attempt_count', 'max_attempts', 'next_attempt_at', 'needs_confirm_unarchive',
+            'needs_confirm_restore_worktree', 'feishu_notify_status',
+        )}
     target_kind = job.get('target_kind')
     target_cfg = job.get('target_config') or {}
     mode = job.get('mode') or (
@@ -770,6 +776,10 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                            default=None)
             if armed_at is not None:
                 active_watch_armed[sid] = armed_at
+    callback_attention_sids = {sid for sid, jobs in (watches or {}).items()
+                               if any(job.get('status') == 'callback_pending' for job in jobs)}
+    for sid in callback_attention_sids:
+        active_watch_armed.pop(sid, None)
     active_watch_sids = set(active_watch_armed)
     watches = watches or {}
     from tatai.core import team_orchestrator
@@ -1108,6 +1118,8 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         task['unread'] = worktree.business_session_unread(
             task, read_markers.get(sid, 0), watch_armed_at=active_watch_armed.get(sid),
         )
+        if sid in callback_attention_sids:
+            task['unread'] = True
         task['unread_viewed'] = worktree.business_session_unread_viewed(
             task, viewed_markers.get(sid, 0), unread=task['unread'],
         )

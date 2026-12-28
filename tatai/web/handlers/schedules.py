@@ -285,6 +285,9 @@ class ScheduleHandlers:
     def get_schedule_jobs(self, path, match):
         with self._schedule_errors():
             params = _query(self.path, 'session_id', 'status', 'job_kind', 'root_run_id')
+            if 'status' in params and params['status'] not in (
+                    'active', 'paused', 'paused_error', 'callback_pending', 'completed'):
+                raise schedule_store.ScheduleValidationError('无效的任务状态')
             self.send_json(200, {
                 'jobs': schedule_store.list_jobs(**params),
                 'summary': schedule_store.summary_counts(),
@@ -356,8 +359,38 @@ class ScheduleHandlers:
     def post_schedule_action(self, path, match):
         with self._schedule_errors():
             job_id, action = match.groups()
-            payload = self._read_schedule_json(_MAX_ACTION_BODY, allow_empty=True)
-            if action == 'pause':
+            payload = self._read_schedule_json(4 * 1024 if action in {'redeliver', 'transfer'} else _MAX_ACTION_BODY,
+                                               allow_empty=True)
+            if action == 'redeliver':
+                if (payload.keys() - {'allow_unarchive', 'allow_restore_worktree'}
+                        or any(type(value) is not bool for value in payload.values())):
+                    raise schedule_store.ScheduleValidationError('重投请求仅接受布尔确认字段')
+                result = self.server.scheduler_engine().redeliver_watch_callback(job_id, **payload)
+                self._schedule_changed()
+                self.send_json(202, {'job': result, 'event': result.get('pending_callback') if isinstance(result, dict) else None})
+                return
+            elif action == 'transfer':
+                if payload.keys() - {'target_session_id', 'new_session', 'host', 'cwd'}:
+                    raise schedule_store.ScheduleValidationError('转交请求包含未知字段')
+                if 'target_session_id' in payload:
+                    if (payload.keys() != {'target_session_id'}
+                            or not isinstance(payload['target_session_id'], str)
+                            or not re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', payload['target_session_id'])):
+                        raise schedule_store.ScheduleValidationError('转交仅接受有效目标会话，不能同时新建')
+                else:
+                    if payload.get('new_session') is not True:
+                        raise schedule_store.ScheduleValidationError('转交必须指定目标会话或 new_session:true')
+                    if 'host' in payload and payload['host'] not in ('codex', 'claude', 'antigravity'):
+                        raise schedule_store.ScheduleValidationError('转交宿主无效')
+                    if 'cwd' in payload and (not isinstance(payload['cwd'], str)
+                            or not payload['cwd'].startswith('/')
+                            or any(ord(c) < 32 or ord(c) == 127 for c in payload['cwd'])):
+                        raise schedule_store.ScheduleValidationError('转交目录必须是绝对路径')
+                result = self.server.scheduler_engine().transfer_watch_callback(job_id, **payload)
+                self._schedule_changed()
+                self.send_json(202, {'job': result, 'event': result.get('pending_callback') if isinstance(result, dict) else None})
+                return
+            elif action == 'pause':
                 reason = payload.get('reason')
                 if payload.keys() - {'reason'} or (reason is not None and not isinstance(reason, str)):
                     raise schedule_store.ScheduleValidationError('暂停请求仅接受文本 reason')
@@ -386,7 +419,12 @@ class ScheduleHandlers:
                 self.send_json(202, {'run': run, 'job': _job_or_404(job_id)})
                 return
             if action in {'pause', 'delete'}:
-                self.server.scheduler_engine().cancel_pending_job_runs(job_id)
+                engine = self.server.scheduler_engine()
+                engine.cancel_pending_job_runs(job_id)
+                # Store pause/delete already cancel durable events; also stop in-flight delivery.
+                cancel = getattr(engine, 'cancel_job_callbacks', None)
+                if callable(cancel):
+                    cancel(job_id)
             if action == 'delete':
                 _notify_watch_job(self.server, job, 'deleted', status='deleted')
             elif action in {'pause', 'resume', 'extend'}:

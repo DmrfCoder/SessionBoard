@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 from types import SimpleNamespace
+from tests.test_schedule_engine import FakeBoard
 import unittest
 from unittest.mock import Mock, patch
 
@@ -14,19 +15,41 @@ from tatai import paths
 from tatai.core import schedule_engine, schedule_store as store
 
 
+class TransientProbeClassifierTests(unittest.TestCase):
+    def test_transport_failures_and_deterministic_precedence(self):
+        from tatai.core.watch_observer import is_transient_probe_error
+        transient = ('Connection timed out', 'banner exchange: timeout', 'Connection reset',
+                     'temporary failure in name resolution', 'TimeoutExpired', '托管脚本执行超时',
+                     'HTTP 429', 'HTTP 502', 'HTTP 503', 'HTTP 504', 'could not resolve host',
+                     'rate-limit reached')
+        deterministic = ('SyntaxError', 'IndentationError', 'NameError', 'ImportError',
+                         'ModuleNotFoundError', 'TypeError', 'ValueError', 'FileNotFoundError',
+                         'PermissionError', 'Authentication failed', 'Ticket expired', 'Kerberos',
+                         'command not found', 'TOWER_PROBE_ERROR')
+        for text in transient:
+            for field in ('stdout_tail', 'stderr_tail', 'error'):
+                with self.subTest(text=text, field=field):
+                    self.assertTrue(is_transient_probe_error(2, **{field: text}))
+        for text in deterministic:
+            with self.subTest(text=text):
+                self.assertFalse(is_transient_probe_error(2, stderr_tail=text, error='HTTP 503'))
+        self.assertFalse(is_transient_probe_error(2, error='unknown error'))
+        self.assertFalse(is_transient_probe_error(0, stdout_tail='running'))
+
+
 class ScheduleProbeTests(unittest.TestCase):
     def setUp(self):
         data = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.object(paths, 'DATA_DIR', Path(data)))
         self.notice = Mock(return_value='sent')
-        board = SimpleNamespace(bump_event_seq=Mock(), feishu_service=lambda: SimpleNamespace(
-            send_schedule_notice=self.notice,
-        ))
+        board = FakeBoard()
+        board.sessions['session-1'] = {'session_id': 'session-1', 'provider': 'codex', 'status': 'completed'}
+        board.archived_sessions = {}
+        board.feishu_service = lambda: SimpleNamespace(send_schedule_notice=self.notice)
         self.engine = schedule_engine.ScheduleEngine(board)
         self.addCleanup(self.engine.stop)
-        self.session = self.enterContext(patch.object(
-            self.engine, '_session', return_value={'status': 'succeeded', 'summary': '已检查探针故障'},
-        ))
+        self.session = self.enterContext(patch.object(self.engine, '_start_host', return_value=True))
+        self.enterContext(patch.object(schedule_engine, 'bound_worktree', return_value=None))
         self.enterContext(patch.object(self.engine, '_queue_callback', side_effect=lambda entry, callback: callback(entry)))
 
     def payload(self, content, *, script_type='sh', condition='exit_zero', **fields):
@@ -200,7 +223,7 @@ class ScheduleProbeTests(unittest.TestCase):
                          (3, 'probe_error', run['error'], None))
         self.assertIn('退出码', meta['last_check_excerpt'])
         self.session.assert_called_once()
-        prompt = self.session.call_args.args[2]['prompt']
+        prompt = self.session.call_args.args[4]
         for text in ('simulated remote failure', 'exit_code', 'stderr_tail', '严禁重复提交已有外部作业'):
             self.assertIn(text, prompt)
         with self.assertRaises(store.ScheduleValidationError):
@@ -222,6 +245,7 @@ class ScheduleProbeTests(unittest.TestCase):
         self.assertIn('127', current['last_error'])
         self.assertEqual(current['watch_meta']['paused_by'], 'probe_error')
         self.session.assert_not_called()
+        self.notice.assert_called_once()
         self.assertTrue(self.notice.call_args.kwargs['auto_paused'])
 
     def test_restart_settles_exhausted_probe_after_durable_pause(self):
@@ -239,4 +263,38 @@ class ScheduleProbeTests(unittest.TestCase):
         self.assertEqual(store.get_run(run['run_id'])['status'], 'failed')
         self.assertEqual(store.get_job(job['job_id'])['status'], 'paused_error')
         self.session.assert_not_called()
+        self.notice.assert_called_once()
         self.assertTrue(self.notice.call_args.kwargs['auto_paused'])
+
+    def test_transient_probe_job_disappears_before_failure_threshold_is_read(self):
+        job = store.create_job(self.payload('exit 1'))
+        run = store.create_manual_run(job['job_id'])
+        result = {'status': 'failed', 'exit_code': 2, 'stdout_tail': '', 'stderr_tail': 'HTTP 503',
+                  'error': 'HTTP 503', 'triggered_condition': False}
+        with patch.object(self.engine, '_run_script', return_value=result), \
+             patch.object(self.engine, '_record_check', return_value=None), \
+             patch.object(self.engine, '_finish') as finish:
+            self.engine._script(schedule_engine._Execution(job, run))
+        self.assertNotIn('effective_failure_threshold', finish.call_args.kwargs)
+        self.assertEqual(finish.call_args.args[2], 'failed')
+
+    def test_reserved_budget_probe_error_preserves_failure_count_and_single_notice(self):
+        job = store.create_job(self.payload('exit 127', max_wakeups=1))
+        sibling = store.create_job(self.payload('exit 1', root_run_id=job['root_run_id']))
+        reserved_run = store.create_manual_run(sibling['job_id'])
+        store.enqueue_watch_callback(sibling['job_id'], run_id=reserved_run['run_id'], trigger='ready',
+                                     target_session_id='session-1', payload={})
+        with store._connection(write=True) as conn:
+            conn.execute('UPDATE schedule_jobs SET consecutive_failures=2 WHERE job_id=?', (job['job_id'],))
+        run = self.check(job['job_id'])
+        current = store.get_job(job['job_id'])
+        self.assertEqual((run['status'], current['status'], current['consecutive_failures']),
+                         ('failed', 'paused_error', 3))
+        self.assertEqual(current['last_error'], run['error'])
+        self.assertEqual(current['watch_meta']['paused_by'], 'probe_error')
+        self.session.assert_not_called()
+        self.notice.assert_called_once()
+        self.assertTrue(self.notice.call_args.kwargs['auto_paused'])
+        self.engine._execute(schedule_engine._Execution(current, run), True, False)
+        self.assertEqual(store.get_job(job['job_id'])['consecutive_failures'], 3)
+        self.notice.assert_called_once()

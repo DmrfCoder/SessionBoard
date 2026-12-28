@@ -2,7 +2,7 @@ import {el, tr} from '../settings/dom.js';
 import {ZH_CN} from '../i18n/zh-CN.js';
 
 const API = '/api/schedules';
-const STATES = ['active', 'paused', 'paused_error', 'completed'];
+const STATES = ['active', 'paused', 'paused_error', 'callback_pending', 'completed'];
 const TARGETS = ['session_followup', 'new_session', 'script_check'];
 const KINDS = ['once', 'cron', 'interval'];
 const HOSTS = ['codex', 'claude', 'antigravity'];
@@ -96,7 +96,7 @@ export function createSchedules({
     const button = doc.getElementById('open-schedules');
     const badge = doc.getElementById('schedules-badge');
     if (!button || !badge) return;
-    const errors = Number(summary?.paused_error) || 0;
+    const errors = (Number(summary?.paused_error) || 0) + (Number(summary?.callback_pending) || 0);
     const active = Number(summary?.active) || 0;
     const watching = Number(summary?.watching) || 0;
     const count = errors || Math.max(active, watching);
@@ -142,10 +142,34 @@ export function createSchedules({
     className: 'async-watch-tag', text, title, dataset: {tone},
   });
 
+  const callbackTone = watch => watch.status !== 'callback_pending' ? '' :
+    watch.pending_callback?.status === 'dead_letter' || watch.pending_callback?.wait_reason === 'checkpoint_blocked'
+      ? 'error' : 'warning';
+  const redeliverData = watch => ({
+    ...(watch.pending_callback?.needs_confirm_unarchive ? {allow_unarchive: true} : {}),
+    ...(watch.pending_callback?.needs_confirm_restore_worktree ? {allow_restore_worktree: true} : {}),
+  });
+  const redeliverLabel = watch => watch.pending_callback?.needs_confirm_unarchive
+    ? watch.pending_callback?.needs_confirm_restore_worktree ? 'confirmBothRedeliver' : 'confirmUnarchiveRedeliver'
+    : watch.pending_callback?.needs_confirm_restore_worktree ? 'confirmRestoreRedeliver' : 'redeliver';
+  function callbackDetails(watch) {
+    if (watch.status !== 'callback_pending') return null;
+    const callback = watch.pending_callback || {};
+    return node('div', {className: 'async-watch-callback', attrs: {role: callbackTone(watch) === 'error' ? 'alert' : 'status'}},
+      callback.excerpt ? node('p', {className: 'async-watch-excerpt', text: callback.excerpt}) : null,
+      callback.last_error ? node('p', {className: 'async-watch-error', text: callback.last_error}) : null,
+      callback.wait_reason ? muted(callback.wait_reason) : null,
+      muted(t('callbackAttempts', {count: callback.attempt_count ?? 0, max: callback.max_attempts ?? 5})),
+      ['unconfigured', 'not_configured', 'not_ready', 'disabled', 'unavailable'].includes(callback.feishu_notify_status)
+        ? muted(t('feishuUnconfigured')) : null,
+    );
+  }
+
   const limitPauseReason = watch => watch.status === 'paused' &&
     ['limit_expired', 'limit_wakeups', 'limit_stalled'].includes(watch.paused_by || watch.watch_meta?.paused_by)
     ? watch.paused_by || watch.watch_meta?.paused_by : '';
   const watchStatusTag = watch => {
+    if (watch.status === 'callback_pending') return watchTag(t(callbackTone(watch) === 'error' ? 'callback_pending' : 'callbackQueued'), callbackTone(watch));
     const reason = limitPauseReason(watch);
     return reason ? watchTag(t(reason), 'warning') : watchTag(
       watch.status === 'paused_error' ? '探针异常' : watch.status === 'active' ? '守望中' : '已暂停',
@@ -232,7 +256,7 @@ export function createSchedules({
       const message = node('p', {className: 'async-watch-error', attrs: {role: 'alert'}});
       const actions = group();
       const mutationButtons = [];
-      const action = (key, text) => btn(key, async () => {
+      const action = (key, text, data = {}, tone = 'secondary') => btn(key, async () => {
         const existing = pendingWatches.get(watch.job_id);
         if (guest() || net.transport !== transport || !container.contains(actions) ||
           (existing && existing.transport === transport)) return;
@@ -241,7 +265,7 @@ export function createSchedules({
         message.textContent = '';
         for (const button of mutationButtons) button.disabled = true;
         try {
-          await request(`${API}/${encodeURIComponent(watch.job_id)}/${key}`, {method: 'POST'});
+          await request(`${API}/${encodeURIComponent(watch.job_id)}/${key}`, {method: 'POST', data});
           if (net.transport === transport) {
             await refreshSessions?.();
             void refreshSummary();
@@ -253,9 +277,12 @@ export function createSchedules({
           if (pendingWatches.get(watch.job_id) === pending) pendingWatches.delete(watch.job_id);
           for (const button of mutationButtons) button.disabled = false;
         }
-      }, limitPaused && key === 'extend' ? 'primary' : 'secondary', {text});
+      }, limitPaused && key === 'extend' ? 'primary' : tone, {text});
       mutationButtons.push(
-        limitPaused ? action('extend', t('extendContinue')) : active ? action('run-now', '立即复查') : action('resume', '恢复守望'),
+        ...(watch.status === 'callback_pending' ? [
+          action('redeliver', t(redeliverLabel(watch)), redeliverData(watch), 'primary'),
+          action('transfer', t('transfer'), {new_session: true}),
+        ] : [limitPaused ? action('extend', t('extendContinue')) : active ? action('run-now', '立即复查') : action('resume', '恢复守望')]),
         ...(active || (errored && watch.can_extend !== false) ? [action('extend', t('extend'))] : []),
         action('delete', limitPaused ? t('endWatch') : '取消守望'),
       );
@@ -265,13 +292,13 @@ export function createSchedules({
           sessionId: watch.root_run_id ? undefined : task.session_id,
         }), 'secondary', {text: '查看链路'}),
       );
-      return node('article', {className: 'detail-watch-card', dataset: {tone: limitPaused ? 'warning' : errored ? 'error' : ''}},
+      return node('article', {className: 'detail-watch-card', dataset: {tone: callbackTone(watch) || (limitPaused ? 'warning' : errored ? 'error' : '')}},
         group(node('strong', {text: watch.name}),
           watchTag(watch.mode === 'observe' ? '状态观测' : watch.mode === 'session' ? '会话守望' : watch.mode === 'predicate' ? '条件守望' : '定时复查'),
           watchStatusTag(watch),
           watch.stage ? watchTag(watch.stage) : null),
         watchDetails(watch, deadlines, watch.chain_wakeups ?? watch.wakeup_count ?? 0, {showCadence: true}),
-        actions, message,
+        callbackDetails(watch), actions, message,
       );
     }));
     tickWatchDeadlines(deadlines);
@@ -510,8 +537,8 @@ export function createSchedules({
     const watch = job.job_kind === 'async_watch';
     const limitPaused = watch && Boolean(limitPauseReason(job));
     const path = `${API}/${encodeURIComponent(job.job_id)}`;
-    const action = (key, after = showList, tone = 'secondary', label = key) =>
-      btn(label, event => mutate(v, event.currentTarget, `${path}/${key}`, 'POST', {}, () => {
+    const action = (key, after = showList, tone = 'secondary', label = key, data = {}) =>
+      btn(label, event => mutate(v, event.currentTarget, `${path}/${key}`, 'POST', data, () => {
         void refreshSummary();
         return after();
       }), tone);
@@ -529,16 +556,16 @@ export function createSchedules({
     if (job.status === 'active' && job.next_run_at != null) countdowns.push([countdown, job.next_run_at]);
     const schedule = job.schedule_kind === 'cron' ? `${job.cron_expr} · ${job.timezone}`
       : job.schedule_kind === 'interval' ? compactInterval(job.interval_seconds) : titledTime(job.run_at, job.timezone);
-    return node('article', {className: 'schedules-card', dataset: {jobId: job.job_id, tone: limitPaused ? 'warning' : ''}},
+    return node('article', {className: 'schedules-card', dataset: {jobId: job.job_id, tone: callbackTone(job) || (limitPaused ? 'warning' : '')}},
       node('h3', {text: job.name}),
       group(watchTag(watch ? '异步守望' : '定时任务', watch ? 'watching' : undefined),
-        limitPaused ? watchStatusTag(job) : tag(job.status), tag(job.target_kind),
+        limitPaused || job.status === 'callback_pending' ? watchStatusTag(job) : tag(job.status), tag(job.target_kind),
         job.watch_meta?.stage ? watchTag(job.watch_meta.stage) : null,
         watch && job.root_run_id ? watchTag(
           job.root_run_id.length > 16 ? job.root_run_id.slice(0, 15) + '…' : job.root_run_id,
           undefined, job.root_run_id,
         ) : null),
-      watch ? watchDetails(job, deadlines, budget) : null,
+      watch ? watchDetails(job, deadlines, budget) : null, callbackDetails(job),
       muted(`${t(job.schedule_kind)} · ${schedule}`),
       node('p', {className: 'schedules-next'},
         node('span', {text: t('nextAt')}), node('time', {
@@ -554,7 +581,11 @@ export function createSchedules({
       job.last_error ? node('p', {className: 'schedules-error', text: job.last_error}) : null,
       group(
         !watch || job.status === 'active' ? action('run-now', () => showRuns(job), 'secondary', watch ? 'watchRunNow' : 'runNow') : null,
-        limitPaused ? action('extend', showList, 'primary', 'extendContinue')
+        ...(job.status === 'callback_pending' ? [
+          action('redeliver', showList, 'primary', redeliverLabel(job), redeliverData(job)),
+          action('transfer', showList, 'secondary', 'transfer', {new_session: true}),
+        ] : []),
+        job.status === 'callback_pending' ? action('pause') : limitPaused ? action('extend', showList, 'primary', 'extendContinue')
           : job.status !== 'completed' ? (job.status === 'active' ? action('pause') : action('resume', showList, 'secondary', watch ? 'watchResume' : 'resume')) : null,
         watch && (job.status === 'active' || (job.status === 'paused_error' && job.can_extend !== false))
           ? action('extend') : null,

@@ -140,6 +140,24 @@ class ScheduleServiceTests(unittest.TestCase):
         self.assertEqual(self.send(), 'suppressed_handoff')
         self.channel.deliver.assert_not_called()
 
+    def test_acked_callback_suppresses_notice(self):
+        self.run['notify_status'] = 'suppressed_acked'
+        self.assertEqual(self.send(), 'suppressed_acked')
+        self.channel.deliver.assert_not_called()
+
+    def test_dead_letter_notice_optional_and_idempotent(self):
+        self.job.update(job_kind='async_watch', notify_policy='on_error', created_by_session_id='s1')
+        self.run.update(status='callback_dead_letter', callback_event_id='wevt_0123456789abcdef')
+        self.assertEqual(self.send(), 'sent')
+        self.assertEqual(self.channel.deliver.call_args.kwargs['idempotency_key'],
+                         'watch-dead-letter:wevt_0123456789abcdef')
+        self.service._settings['enabled'] = False
+        self.assertEqual(self.send(), 'disabled')
+        self.service._settings['enabled'] = True
+        self.assertEqual(self.send(quiet_silent=True), 'suppressed_quiet')
+        self.job['notify_policy'] = 'never'
+        self.assertEqual(self.send(), 'skipped')
+
     def test_policy_matrix(self):
         expected = {
             'never': set(), 'always': {'succeeded', 'triggered', 'failed', 'missed', 'canceled'},

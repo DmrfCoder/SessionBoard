@@ -267,3 +267,10 @@
 .async-watch-tag[data-tone="dispatch-session"]{color:#637087;background:#f1f4f8;border-color:#e1e6ed}
 .async-watch-tag[data-tone="dispatch-schedule"]{color:#7b6c49;background:#f8f4e9;border-color:#ebe3cf}
 .async-watch-tag[data-tone="dispatch-api"]{color:#6d737c;background:#f3f4f5;border-color:#e4e6e9}
+
+.schedules-card[data-tone="error"] {
+  border-inline-start: 3px solid var(--status-err);
+  background: color-mix(in srgb, var(--status-err) 5%, var(--bg-surface));
+}
+.async-watch-callback { display: grid; gap: 4px; overflow-wrap: anywhere }
+.async-watch-callback p { margin: 0 }

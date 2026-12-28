@@ -182,7 +182,7 @@ ROUTES = (
     Route('POST', '/api/extensions/panels/' + EXT_ID + '/rpc', body=JSON, max_body=PANEL_RPC_MAX_BODY,
           note='扩展面板接口代理'),
     Route('GET', '/api/schedules', params=[Param('session_id', UUID),
-          Param('status', 'active|paused|paused_error|completed'),
+          Param('status', 'active|paused|paused_error|callback_pending|completed'),
           Param('job_kind', 'schedule|async_watch'), Param('root_run_id', '[A-Za-z0-9][A-Za-z0-9_-]{0,127}')]),
     Route('GET', '/api/schedules/runs', params=[Param('limit', NUMBER)]),
     Route('GET', '/api/schedules/' + SCHED_ID, params=[
@@ -196,6 +196,8 @@ ROUTES = (
     Route('POST', '/api/schedules/' + SCHED_ID + '/resume', body=JSON, max_body=4 * KIB),
     Route('POST', '/api/schedules/' + SCHED_ID + '/extend', body=JSON, max_body=4 * KIB),
     Route('POST', '/api/schedules/' + SCHED_ID + '/run-now', body=JSON, max_body=4 * KIB),
+    Route('POST', '/api/schedules/' + SCHED_ID + '/redeliver', body=JSON, max_body=4 * KIB),
+    Route('POST', '/api/schedules/' + SCHED_ID + '/transfer', body=JSON, max_body=4 * KIB),
     Route('POST', '/api/schedules/runs/' + SRUN_ID + '/cancel', body=JSON, max_body=4 * KIB),
     # ---- GET ----
     Route('GET', '/api/summary', note='轻量状态摘要'),

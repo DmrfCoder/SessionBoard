@@ -51,6 +51,46 @@ class ScheduleCliTests(unittest.TestCase):
             code = cli.main(['--port', str(self.server.server_port), *args])
         return code, out.getvalue(), err.getvalue()
 
+    def test_redeliver_transfer_requests_and_auth(self):
+        cases = [
+            (('redeliver', JOB), 'redeliver', {'allow_unarchive': False, 'allow_restore_worktree': False}),
+            (('redeliver', JOB, '--allow-unarchive', '--allow-restore-worktree'), 'redeliver',
+             {'allow_unarchive': True, 'allow_restore_worktree': True}),
+            (('transfer', JOB, '--target-session-id', 'target'), 'transfer', {'target_session_id': 'target'}),
+            (('transfer', JOB, '--new-session'), 'transfer', {'new_session': True}),
+            (('transfer', JOB, '--new-session', '--host', 'claude', '--cwd', '/tmp/project'), 'transfer',
+             {'new_session': True, 'host': 'claude', 'cwd': '/tmp/project'}),
+        ]
+        for args, action, expected in cases:
+            with self.subTest(args=args):
+                self.assertEqual(self.run_cli(*args)[0], 0)
+                method, path, headers, body = self.calls[-1]
+                self.assertEqual((method, path), ('POST', '/api/schedules/' + JOB + '/' + action))
+                self.assertEqual(body, expected)
+                self.assertEqual(headers['X-Board-Token'], 'fake-token')
+        for args in (('redeliver', '../../bad'),
+                     ('transfer', JOB, '--target-session-id', 'target', '--host', 'codex'),
+                     ('transfer', JOB, '--target-session-id', ' ')):
+            self.assertEqual(self.run_cli(*args)[0], 1)
+        for args in (('transfer', JOB), ('transfer', JOB, '--target-session-id', 'target', '--new-session')):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                cli.parser().parse_args(args)
+
+    def test_callback_pending_filter_and_condition_guidance(self):
+        self.assertEqual(self.run_cli('list', '--status', 'callback_pending')[0], 0)
+        self.assertIn('status=callback_pending', self.calls[-1][1])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            cli.parser().parse_args(['watch', '--help'])
+        self.assertIn('observe', out.getvalue())
+        self.assertIn('exit_zero', out.getvalue())
+        copies = [ROOT / 'plugins' / name / 'skills/tower-schedule/SKILL.md'
+                  for name in ('session-board', 'session-board-claude', 'session-board-antigravity')]
+        self.assertEqual(copies[0].read_bytes(), copies[1].read_bytes())
+        self.assertEqual(copies[0].read_bytes(), copies[2].read_bytes())
+        for term in ('callback_pending', 'redeliver', 'transfer', '--condition observe'):
+            self.assertIn(term, copies[0].read_text())
+
     def test_all_commands_routes_and_auth(self):
         cases = [('create', ['--name', '提醒', '--in', '10m'], 'POST', '/api/schedules'),
                  ('list', [], 'GET', '/api/schedules'), ('get', [JOB], 'GET', '/api/schedules/'+JOB),
