@@ -208,5 +208,77 @@ class HookFastpathTests(unittest.TestCase):
             r.connection.assert_called_once_with('127.0.0.1', 12345, timeout=5 if index else 4)
 
 
+class InstalledHookRefreshTests(unittest.TestCase):
+    def test_installed_caches_refresh_atomically_and_idempotently(self):
+        from tatai import identity
+        from tatai.install import app_installer
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, data, plugins = root / 'home', root / 'data', root / 'sources'
+            home.mkdir()
+            data.mkdir()
+            caches = []
+            for host, name, market, script in (
+                    ('codex', identity.CODEX_PLUGIN, identity.CODEX_MARKETPLACE, 'hook_client.py'),
+                    ('claude', identity.CLAUDE_PLUGIN, identity.CLAUDE_MARKETPLACE, 'claude_hook_client.py')):
+                source = plugins / name
+                shutil.copytree(ROOT / 'plugins' / name, source)
+                cache = home / ('.' + host) / 'plugins/cache' / market / name / '1.0.0'
+                shutil.copytree(source, cache)
+                (cache / 'scripts' / script).write_text('old nested Python hook')
+                caches.append((source, cache, script))
+            result = app_installer.sync_registered_host_plugins(data, plugins_root=plugins, home=home)
+            for host in ('codex', 'claude'):
+                self.assertEqual(result[host], {'ok': True, 'synced': True})
+            for source, cache, script in caches:
+                self.assertEqual((cache / 'scripts' / script).read_bytes(), (source / 'scripts' / script).read_bytes())
+                self.assertEqual((cache / 'scripts' / script).stat().st_mode & 0o777,
+                                 0o700 if (source / 'scripts' / script).stat().st_mode & 0o111 else 0o600)
+            self.assertTrue((home / 'plugins' / identity.CODEX_PLUGIN).is_symlink())
+            result = app_installer.sync_registered_host_plugins(data, plugins_root=plugins, home=home)
+            self.assertTrue(all(not result[h]['synced'] and result[h]['ok'] for h in ('codex', 'claude')))
+            self.assertFalse(list(home.rglob('.staging-*')))
+
+    def test_uninstalled_skips_and_redirected_cache_is_never_written(self):
+        from tatai import identity
+        from tatai.install import app_installer
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, data = root / 'home', root / 'data'
+            home.mkdir()
+            data.mkdir()
+            result = app_installer.sync_registered_host_plugins(data, plugins_root=ROOT / 'plugins', home=home)
+            self.assertEqual(result, {})
+            self.assertEqual(list(home.iterdir()), [])
+            outside = root / 'unrelated'
+            outside.mkdir()
+            (outside / 'marker').write_text('untouched')
+            (home / '.codex/plugins').mkdir(parents=True)
+            (home / '.codex/plugins/cache').symlink_to(outside)
+            result = app_installer.sync_registered_host_plugins(data, plugins_root=ROOT / 'plugins', home=home)
+            self.assertFalse(result['codex']['ok'])
+            self.assertEqual(list(outside.iterdir()), [outside / 'marker'])
+
+    def test_atomic_exchange_failure_keeps_old_cache_and_returns_diagnostic(self):
+        from tatai import identity
+        from tatai.install import app_installer
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, data = root / 'home', root / 'data'
+            home.mkdir()
+            data.mkdir()
+            cache = home / '.codex/plugins/cache' / identity.CODEX_MARKETPLACE / identity.CODEX_PLUGIN / '1.0.0'
+            shutil.copytree(ROOT / 'plugins' / identity.CODEX_PLUGIN, cache)
+            script = cache / 'scripts/hook_client.py'
+            script.write_text('old hook')
+            with patch.object(app_installer, '_exchange_plugin_directories', side_effect=OSError('exchange failed')):
+                result = app_installer.sync_registered_host_plugins(data, plugins_root=ROOT / 'plugins', home=home)
+            self.assertFalse(result['codex']['ok'])
+            self.assertEqual(script.read_text(), 'old hook')
+            self.assertFalse(list(home.rglob('.staging-*')))
+
+
 if __name__ == '__main__':
     unittest.main()

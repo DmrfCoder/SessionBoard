@@ -5,7 +5,7 @@ import { constantTimeEqual } from '../relay/crypto.js';
 import { toBytes, toHex } from '../relay/bytes.js';
 import { openBrokerBlob, reassembleBrokerChunks, topicIdFor } from '../relay/broker_crypto.js';
 
-const MAX_MIRROR_BYTES = 16 * 1024 * 1024;
+const MAX_MIRROR_BYTES = 48 * 1024 * 1024;
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const rowId = (row) => row?.sid ?? row?.session_id ?? row?.id;
 const revision = (json) => json?.rev ?? json?.sessions_rev;
@@ -63,9 +63,11 @@ function changedIds(topic, json) {
 }
 
 export class BrokerSubscriber {
-  #agentId; #client = null; #generation = 0; #chain = Promise.resolve(); #grants = new Map(); #topics = new Map();
+  #maxMirrorBytes; #agentId; #client = null; #generation = 0; #chain = Promise.resolve(); #grants = new Map(); #topics = new Map();
   #listeners = new Set(); #watchedSession = null; #fetches = new Map(); #revoked = new Map(); #detach = null; #counters = { received: 0, applied: 0, ignored: 0, resets: 0, resyncs: 0, errors: 0 };
-  constructor({ agentId, client = null, onUpdate = null, onError = null } = {}) {
+  constructor({ agentId, client = null, onUpdate = null, onError = null, maxMirrorBytes = MAX_MIRROR_BYTES } = {}) {
+    if (!Number.isSafeInteger(maxMirrorBytes) || maxMirrorBytes <= 0 || maxMirrorBytes > MAX_MIRROR_BYTES) throw new RangeError('invalid broker mirror budget');
+    this.#maxMirrorBytes = maxMirrorBytes;
     this.#agentId = toBytes(agentId).slice();
     if (this.#agentId.length !== 32) throw new TypeError('agent id must be 32 bytes');
     this.onUpdate = onUpdate;
@@ -288,8 +290,8 @@ export class BrokerSubscriber {
       state.awaiting = false;
       state.json = result.json; state.lastSeq = seq; state.live = true; state.resync = false;
       state.bytes = new TextEncoder().encode(JSON.stringify(state.json)).length;
+      if (!this.#enforceBudget(state)) return;
       this.#counters.applied++;
-      this.#enforceBudget(state);
       this.#finishFetch(state.topic);
       const update = { topic: state.topic, kind, seq, changedSids: result.changedSids };
       try { this.onUpdate?.(update); } catch {}
@@ -298,13 +300,19 @@ export class BrokerSubscriber {
   }
   #chunkBytes() { return [...this.#topics.values()].reduce((sum, state) => sum + (state.chunks?.bytes ?? 0), 0); }
   #enforceBudget(current) {
+    // A single oversized object cannot be made to fit by evicting healthy mirrors or refetching it.
+    if (current.bytes > this.#maxMirrorBytes) {
+      this.#reset(current);
+      this.#finishFetch(current.topic, new RangeError('broker snapshot exceeds mirror budget'));
+      return false;
+    }
     let size = [...this.#topics.values()].reduce((sum, state) => sum + state.bytes, 0);
     for (const state of this.#topics.values()) {
-      if (size <= MAX_MIRROR_BYTES) break;
+      if (size <= this.#maxMirrorBytes) break;
       if (state === current) continue;
       size -= state.bytes; this.#reset(state);
     }
-    if (current.bytes > MAX_MIRROR_BYTES) { this.#reset(current); this.#resync(current); }
+    return true;
   }
   #notify(event) { for (const listener of [...this.#listeners]) { try { listener(event); } catch {} } }
   addUpdateListener(listener) { this.#listeners.add(listener); return () => this.#listeners.delete(listener); }

@@ -163,13 +163,17 @@ test('gzip interoperates and decompression bombs/unknown flags are bounded', asy
   const blob = await B.sealBrokerBlob(channelKey, agentId, channelId, topicId, 1n, 1n, 1, body, { compress: true });
   assert.ok(blob.length < 1000);
   assert.deepEqual(await B.openBrokerBlob(channelKey, agentId, channelId, topicId, 1n, 1n, 1, blob), body);
+  const large = new Uint8Array(5 * 1024 * 1024).fill(120);
+  const largeBlob = await B.sealBrokerBlob(channelKey, agentId, channelId, topicId, 1n, 1n, 1, large, { compress: true });
+  assert.ok(largeBlob.length < 200 * 1024);
+  assert.deepEqual(await B.openBrokerBlob(channelKey, agentId, channelId, topicId, 1n, 1n, 1, largeBlob), large);
   const rawSeal = (plain) => {
     const nonce = new Uint8Array(12).fill(21);
     const cipher = createCipheriv('aes-256-gcm', channelKey, nonce);
     cipher.setAAD(B.brokerAad(agentId, channelId, topicId, 1n, 1n, 1));
     return Buffer.concat([nonce, cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
   };
-  const bomb = rawSeal(Buffer.concat([Buffer.from([1]), gzipSync(Buffer.alloc(C.MAX_BROKER_OBJECT_BYTES + 1))]));
+  const bomb = rawSeal(Buffer.concat([Buffer.from([1]), gzipSync(Buffer.alloc(32 * 1024 * 1024 + 1))]));
   await assert.rejects(B.openBrokerBlob(channelKey, agentId, channelId, topicId, 1n, 1n, 1, bomb), (err) => err.code === C.ErrorCode.MESSAGE_TOO_LARGE);
   await assert.rejects(B.openBrokerBlob(channelKey, agentId, channelId, topicId, 1n, 1n, 1, rawSeal(Uint8Array.of(2, 4))));
   await assert.rejects(B.sealBrokerBlob(channelKey, agentId, channelId, topicId, 1n, 1n, 1, new Uint8Array(C.MAX_BROKER_OBJECT_BYTES + 1)));
@@ -185,6 +189,57 @@ test('chunks reassemble out of order and reject duplicate, mixed, missing and ov
   assert.throws(() => B.reassembleBrokerChunks(chunks.map((c, i) => ({ ...c, seq: BigInt(i) }))));
   assert.throws(() => B.splitBrokerChunks(new Uint8Array(C.MAX_BROKER_OBJECT_BYTES + 1)));
   assert.equal(B.splitBrokerChunks(new Uint8Array()).length, 1);
+});
+
+test('single oversized snapshot rejects pending fetch without eviction or resync', async () => {
+  const client = sub(), events = [];
+  const broker = new BrokerSubscriber({ agentId, client, maxMirrorBytes: 256, onUpdate: (event) => events.push(event) });
+  await broker.subscribe('board:summary');
+  await broker.subscribe('board:sessions');
+  await client.onChannelKey(grant());
+  for (const [topic, json] of [['board:summary', { count: 1 }], ['board:sessions', { sessions: [{ sid: 'a' }] }]]) {
+    for (const packet of await packets(topic, json)) await client.onBrokerEnvelope(packet);
+  }
+  const summary = broker.getCachedJson('board:summary'), sessions = broker.getCachedJson('board:sessions');
+  const topic = 'session:a:messages';
+  await broker.subscribe(topic);
+  const fetched = broker.fetchOnce(topic);
+  const rejected = assert.rejects(fetched, /snapshot exceeds mirror budget/);
+  const oversized = await packets(topic, { messages: ['x'.repeat(300)] });
+  const sent = client.sent.length;
+  for (const packet of oversized) await client.onBrokerEnvelope(packet);
+  await rejected;
+  const after = client.sent.length;
+  for (const packet of oversized) await client.onBrokerEnvelope(packet);
+  assert.ok(after <= sent + 1); // Only the initial FETCH_ONCE may have been queued.
+  assert.equal(client.sent.length, after);
+  assert.equal(broker.stats().resyncs, 0);
+  assert.equal(broker.stats().pendingFetches, 0);
+  assert.equal(broker.stats().applied, 2);
+  assert.equal(broker.getCachedJson(topic), undefined);
+  assert.equal(broker.getCachedJson('board:summary'), summary);
+  assert.equal(broker.getCachedJson('board:sessions'), sessions);
+  assert.equal(broker.isTopicLive('board:summary'), true);
+  assert.equal(broker.isTopicLive('board:sessions'), true);
+  assert.equal(events.filter((event) => event.topic === topic).length, 0);
+  broker.close();
+});
+
+test('legal 17 MiB compressed snapshot fits default mirror alongside board state', async () => {
+  const f = await fixture('board:summary');
+  await deliver(f, { count: 1 });
+  const summary = f.broker.getCachedJson('board:summary');
+  const topic = 'session:a:messages', json = { messages: ['x'.repeat(17 * 1024 * 1024)] };
+  const fetched = f.broker.fetchOnce(topic);
+  const tid = await B.topicIdFor(channelKey, topic);
+  const blob = await B.sealBrokerBlob(channelKey, agentId, channelId, tid, 1n, 1n, K.SNAPSHOT, utf8(JSON.stringify(json)), { compress: true });
+  for (const chunk of B.splitBrokerChunks(blob)) await f.client.onBrokerEnvelope({ type: T.CLIENT_BROKER_DATA,
+    channelId, topicId: tid, seq: 1n, keyEpoch: 1n, kind: K.SNAPSHOT, ...chunk });
+  assert.deepEqual(await fetched, json);
+  assert.equal(f.broker.getCachedJson('board:summary'), summary);
+  assert.equal(f.broker.isTopicLive(topic), true);
+  assert.equal(f.broker.stats().resyncs, 0);
+  f.broker.close();
 });
 
 test('subscriber waits for authenticated key, merges sessions in place and reports changed IDs', async () => {

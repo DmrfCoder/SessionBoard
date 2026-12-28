@@ -132,7 +132,7 @@ class BrokerCryptoTest(unittest.TestCase):
 
     def test_decompression_limit_and_invalid_flag(self):
         from tatai.remote import crypto
-        for plain in (b'\x02abc', b'\x01invalid', b'\x01' + gzip.compress(b'x' * (MAX_BROKER_OBJECT_BYTES + 1))):
+        for plain in (b'\x02abc', b'\x01invalid', b'\x01' + gzip.compress(b'x' * (bc.MAX_BROKER_PLAINTEXT_BYTES + 1))):
             nonce = os.urandom(12)
             blob = nonce + crypto.aes_gcm_seal(KEY, nonce, plain, bc.broker_aad(A, C, T, 1, 1, 1))
             with self.assertRaises(RelayProtocolError):

@@ -3752,7 +3752,6 @@ def broker_topic_snapshot(server, topic, connector_token, *, device_id=None, sha
 
     A share channel is never dispatched as owner, including its metadata subrequests.
     """
-    from tatai.remote.constants import MAX_BROKER_OBJECT_BYTES
     from tatai.remote.share_store import UUID_RE
     from tatai.remote.wire import b64url_encode
     from tatai.web.inprocess import dispatch_inprocess
@@ -3784,7 +3783,7 @@ def broker_topic_snapshot(server, topic, connector_token, *, device_id=None, sha
 
     def read(target, optional=False):
         response = dispatch_inprocess(server, 'GET', target, headers, b'',
-                                      max_response_bytes=MAX_BROKER_OBJECT_BYTES)
+                                      max_response_bytes=32 * 1024 * 1024)
         if response.status != 200:
             if optional and response.status in {403, 404}:
                 return None

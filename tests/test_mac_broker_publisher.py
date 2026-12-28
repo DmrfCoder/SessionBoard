@@ -164,6 +164,140 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(len(self.source.sent), 1)
         self.assertTrue(self.publisher.metrics()['sleeping'])
 
+    def test_precise_change_reads_only_target_and_top_level_not_background_meta(self):
+        names = ['board:summary', 'board:sessions', 'board:approvals',
+                 'session:' + SID + ':meta', 'session:' + SID2 + ':meta']
+        tids = [bc.topic_id_for(self.channel.key.channel_key, name) for name in names]
+        self.publisher.on_event(BrokerDemandChanged(self.channel.id, 5, tids))
+        self.publisher.flush_once()
+        self.assertEqual(len(self.channel.hot), 2)
+        self.assertTrue(all(self.channel.topics[t].name.endswith(':messages') for t in self.channel.hot))
+        self.reads.clear()
+        self.stamps['session:' + SID + ':messages'] += 1
+        self.publisher.board_changed(42, changed_sids=[SID])
+        self.publisher.flush_once()
+        self.assertEqual(set(self.reads), set(names[:4] + ['session:' + SID + ':messages']))
+        self.assertEqual(self.reads['session:' + SID2 + ':messages'], 0)
+        self.assertEqual(self.reads['session:' + SID2 + ':meta'], 0)
+
+    def test_hot_sessions_never_prewarm_unsubscribed_meta(self):
+        self.demand('board:sessions')
+        self.publisher.flush_once()
+        self.assertFalse(any(name.endswith(':meta') for name in self.reads))
+
+    def test_real_large_inprocess_json_compresses_and_publishes(self):
+        from tatai.web import handler
+        from tatai.web.inprocess import dispatch_inprocess
+        name = 'session:' + SID + ':messages'
+        self.board.token, self.board.connector_token = 'board-token', 'token'
+        self.board.auth = SimpleNamespace(enforce=True)
+        self.board.server_port = 38573
+        payload = {'messages': [{'text': 'x' * (5 * 1024 * 1024)}]}
+        def route(h, path, match):
+            h.send_json(200, payload)
+        self.publisher._reader = None
+        self.demand(name)
+        with patch.object(handler, 'GET_ROUTES', [(lambda path: path.endswith('/messages'), route)]), \
+             patch('tatai.web.inprocess.dispatch_inprocess', wraps=dispatch_inprocess) as dispatch:
+            self.publisher.flush_once()
+        self.assertEqual(dispatch.call_args.kwargs['max_response_bytes'], 32 * 1024 * 1024)
+        self.assertEqual(len(self.source.sent), 1)
+        self.assertLess(len(self.source.sent[0][-1]), 200 * 1024)
+        self.assertEqual(self.decode(self.source.sent[0]), payload)
+        self.assertEqual(self.publisher.metrics()['pull_errors'], 0)
+
+    def test_oversize_failure_remembered_until_stamp_changes_and_pull_returns_not_found(self):
+        from tatai.web.inprocess import ResponseTooLarge
+        name = 'session:' + SID + ':messages'
+        for error in (ResponseTooLarge(), bc.BrokerBlobTooLarge('broker ciphertext too large')):
+            with self.subTest(error=type(error).__name__):
+                tid = self.demand(name)
+                topic = self.publisher._index[self.channel.id, tid][1]
+                self.publisher._drop_baseline(self.channel, topic)
+                with patch.object(self.publisher, '_read', side_effect=error) as read, \
+                     patch('tatai.remote.broker_publisher.LOG.warning') as warning, \
+                     patch('tatai.remote.broker_publisher.LOG.exception') as exception:
+                    self.publisher.on_event(BrokerPullRequested(self.channel.id, tid))
+                    self.publisher.flush_once()
+                    for _ in range(4):
+                        self.publisher.board_changed(1, [SID])
+                        self.publisher.on_event(BrokerPullRequested(self.channel.id, tid))
+                        self.publisher.flush_once()
+                    self.assertEqual(read.call_count, 1)
+                    self.assertEqual(warning.call_count, 1)
+                    exception.assert_not_called()
+                    self.assertEqual(self.source.errors[-1], (self.channel.id, tid, BrokerStatus.NOT_FOUND))
+                    self.stamps[name] += 1
+                    self.publisher.board_changed(2, [SID])
+                    self.publisher.flush_once()
+                    self.assertEqual(read.call_count, 2)
+
+    def test_oversized_topics_ignore_unrelated_changes_in_jobs_and_warm(self):
+        for leaf in ('messages', 'meta'):
+            with self.subTest(leaf=leaf):
+                name = 'session:' + SID + ':' + leaf
+                tid = self.demand(name)
+                topic = self.publisher._index[self.channel.id, tid][1]
+                self.publisher._drop_baseline(self.channel, topic)
+                if leaf == 'messages':
+                    self.channel.hot.add(tid)
+                self.publisher.board_changed(1, [SID])
+                original_read = self.publisher._read
+                def read(channel, current):
+                    if current.name == name:
+                        raise bc.BrokerBlobTooLarge('too large')
+                    return original_read(channel, current)
+                with patch.object(self.publisher, '_read', side_effect=read) as reader, \
+                     patch.object(self.publisher, '_stamp', wraps=self.publisher._stamp) as stamp, \
+                     patch('tatai.remote.broker_publisher.LOG.warning') as warning:
+                    self.publisher.flush_once()
+                    self.assertTrue(topic.oversized)
+                    reads, stamps, warnings = reader.call_count, stamp.call_count, warning.call_count
+                    for seq in range(2, 6):
+                        self.publisher.board_changed(seq, [SID2])
+                        self.publisher.flush_once()
+                    self.assertEqual((reader.call_count, stamp.call_count, warning.call_count), (reads, stamps, warnings))
+                    self.stamps[name] += 1
+                    self.publisher.board_changed(6, [SID])
+                    self.publisher.flush_once()
+                    self.assertEqual(reader.call_count, reads + 1)
+                    self.assertEqual(warning.call_count, warnings + 1)
+                    # A repeated pull still evaluates its fingerprint and replies cleanly without rereading it.
+                    self.publisher.on_event(BrokerPullRequested(self.channel.id, tid))
+                    self.publisher.flush_once()
+                    self.assertEqual(self.source.errors[-1][-1], BrokerStatus.NOT_FOUND)
+                    if leaf == 'messages':
+                        self.assertGreater(stamp.call_count, stamps)
+                    self.stamps[name] += 1
+                    self.publisher.board_changed(7, [SID])
+                    self.publisher.on_event(BrokerPullRequested(self.channel.id, tid))
+                    self.publisher.flush_once()
+                    self.assertEqual(reader.call_count, reads + 2)
+
+    def test_compressed_ciphertext_budget_is_still_four_mib(self):
+        from tatai.remote.constants import MAX_BROKER_OBJECT_BYTES
+        with self.assertRaises(bc.BrokerBlobTooLarge):
+            bc.seal_broker_blob(b'k' * 32, A, self.channel.id, b't' * 16, 1, 1,
+                                K.SNAPSHOT, os.urandom(MAX_BROKER_OBJECT_BYTES + 1024))
+
+    def test_pull_wakes_worker_without_debounce(self):
+        self.publisher.flush_once()
+        self.publisher.debounce = 30
+        self.publisher.start()
+        try:
+            sent = threading.Event()
+            original = self.source.send_broker_pub
+            def publish(*args):
+                result = original(*args)
+                sent.set()
+                return result
+            self.source.send_broker_pub = publish
+            tid = bc.topic_id_for(self.channel.key.channel_key, 'board:summary')
+            self.publisher.on_event(BrokerPullRequested(self.channel.id, tid))
+            self.assertTrue(sent.wait(1))
+        finally:
+            self.publisher.stop()
+
     def test_board_list_true_delta_and_full_checkpoint(self):
         self.demand('board:sessions')
         self.publisher.flush_once()
@@ -212,14 +346,14 @@ class PublisherTest(unittest.TestCase):
         self.publisher.flush_once()
         self.assertEqual(self.source.sent[-1][4], K.SNAPSHOT)
 
-    def test_hot_prewarm_bounded_to_twelve_and_sleep_stops_work(self):
+    def test_hot_prewarm_bounded_to_eight_and_sleep_stops_work(self):
         rows = [{'session_id': '00000000-0000-0000-0000-%012d' % i, 'status': 'running'} for i in range(25)]
         self.board.sessions = {row['session_id']: row for row in rows}
         self.payloads['board:sessions']['sessions'] = rows
         self.demand('board:sessions')
         self.publisher.flush_once()
-        self.assertEqual(self.publisher.metrics()['hot_sessions'], 12)
-        self.assertEqual(sum(n for topic, n in self.reads.items() if topic.endswith(':messages')), 12)
+        self.assertEqual(self.publisher.metrics()['hot_sessions'], 8)
+        self.assertEqual(sum(n for topic, n in self.reads.items() if topic.endswith(':messages')), 8)
         self.demand('board:sessions', 0)
         reads = sum(self.reads.values())
         self.publisher.flush_once()

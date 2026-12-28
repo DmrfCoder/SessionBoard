@@ -85,6 +85,7 @@ class _Topic:
     stamp: object = None
     payload_hash: object = None
     deltas: int = 0
+    oversized: bool = False
 
 
 @dataclass
@@ -102,7 +103,7 @@ class _Channel:
 
 class BrokerPublisher:
     def __init__(self, connector, local_server, data_dir, connector_token, *, call=None,
-                 reader=None, stamp_reader=None, debounce=0.25, max_hot_sessions=12):
+                 reader=None, stamp_reader=None, debounce=0.6, max_hot_sessions=8):
         self.connector = connector
         self.server = local_server
         self.keys = BrokerKeyStore(data_dir)
@@ -117,9 +118,10 @@ class BrokerPublisher:
         self._index = {}               # (channel_id, topic_id) -> (_Channel, _Topic)
         self._pulls = set()             # one queued/in-flight job per opaque topic
         self._dirty = True
+        self._change_seq = 0
         self._ready = False
         self._generation = 0
-        self._pending_sids = set()
+        self._dirty_sids = set()
         self._all_sids_dirty = True
         self._baseline_lru = OrderedDict()
         self._baseline_bytes = 0
@@ -148,13 +150,17 @@ class BrokerPublisher:
         if thread is not None and thread is not threading.current_thread():
             thread.join(3)
 
-    def board_changed(self, changed_sids=None):
+    def board_changed(self, seq=None, changed_sids=None):
+        # Board listeners historically pass only a set; also accept (seq, changed_sids).
+        if changed_sids is None and seq is not None and not isinstance(seq, int):
+            changed_sids = seq
         with self._condition:
             self._dirty = True
+            self._change_seq += 1
             if changed_sids is None:
                 self._all_sids_dirty = True
             else:
-                self._pending_sids.update(changed_sids)
+                self._dirty_sids.update(changed_sids)
             self._condition.notify_all()
 
     def _register(self, channel, name):
@@ -165,10 +171,11 @@ class BrokerPublisher:
             self._index[channel.id, topic_id] = (channel, topic)
         return topic_id
 
-    def _refresh_index(self):
-        with self._condition:
-            full, self._all_sids_dirty = self._all_sids_dirty, False
-            pending, self._pending_sids = self._pending_sids, set()
+    def _refresh_index(self, full=None, pending=None):
+        if full is None:
+            with self._condition:
+                full, self._all_sids_dirty = self._all_sids_dirty, False
+                pending, self._dirty_sids = self._dirty_sids, set()
         if not full and not pending:
             return
         from .share_store import UUID_RE
@@ -238,6 +245,7 @@ class BrokerPublisher:
                     channel.hot.clear()
                     for topic in channel.topics.values():
                         topic.snapshot = topic.stamp = topic.payload_hash = None
+                        topic.oversized = False
                         topic.seq = topic.deltas = 0
                 self._all_sids_dirty = True
                 self._dirty = True
@@ -266,6 +274,7 @@ class BrokerPublisher:
                     demanded = set(event.topic_ids) if event.subscriber_count else set()
                     if demanded - channel.demanded or (event.subscriber_count and not channel.subscribers):
                         self._dirty = True
+                        self._all_sids_dirty = True
                     channel.subscribers = event.subscriber_count
                     channel.demanded = demanded
                     if not event.subscriber_count:
@@ -395,11 +404,11 @@ class BrokerPublisher:
         size = self._baseline_lru.pop((channel.id, topic.id), 0)
         self._baseline_bytes -= size
         topic.snapshot = topic.stamp = topic.payload_hash = None
+        topic.oversized = False
 
-    def _retain_baseline(self, channel, topic, payload):
+    def _retain_baseline(self, channel, topic, size):
         pair = (channel.id, topic.id)
         self._baseline_bytes -= self._baseline_lru.pop(pair, 0)
-        size = len(json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode())
         self._baseline_lru[pair] = size
         self._baseline_bytes += size
         while self._baseline_bytes > 16 * 1024 * 1024 and self._baseline_lru:
@@ -410,28 +419,46 @@ class BrokerPublisher:
                 indexed[1].snapshot = None
 
     def _publish(self, channel, topic, generation, force=False):
-        stamp = None
-        if topic.name.endswith(':messages'):
-            stamp = self._stamp(channel, topic)
-            if not force and stamp is not None and topic.payload_hash is not None and topic.stamp == stamp:
-                return
-        payload = self._read(channel, topic)
-        # A reader returns owned JSON; never retain a mutable board object as a delta baseline.
-        payload = json.loads(json.dumps(payload, ensure_ascii=False))
-        if topic.name == 'board:sessions':
-            payload['rev'] = payload['sessions_rev']
-        payload_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False,
-                                                 separators=(',', ':')).encode()).digest()
-        if not force and payload_hash == topic.payload_hash:
-            with self._condition:
-                if generation == self._generation:
-                    topic.stamp = stamp
+        from tatai.web.inprocess import ResponseTooLarge
+        stamp = self._stamp(channel, topic) if topic.name.endswith(':messages') else self._change_seq
+        if topic.oversized and topic.stamp == stamp:
+            if force:
+                self._pull_error((channel.id, topic.id), generation, BrokerStatus.NOT_FOUND)
             return
-        kind, body = (K.SNAPSHOT, payload) if force else self._delta(topic, payload)
-        seq = topic.seq + 1
-        blob = bc.seal_broker_blob(channel.key.channel_key, self.connector.agent_id, channel.id, topic.id,
-                                   channel.key.key_epoch, seq, kind,
-                                   json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode())
+        if (not force and topic.name.endswith(':messages') and stamp is not None
+                and topic.payload_hash is not None and topic.stamp == stamp):
+            return
+        try:
+            payload = self._read(channel, topic)
+            if topic.name == 'board:sessions':
+                payload = dict(payload, rev=payload['sessions_rev'])
+            encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                                 separators=(',', ':')).encode()
+            # External readers may return mutable board objects. Built-in reads already own JSON.
+            if self._reader is not None:
+                payload = json.loads(encoded)
+            payload_hash = hashlib.sha256(encoded).digest()
+            if not force and payload_hash == topic.payload_hash:
+                with self._condition:
+                    if generation == self._generation:
+                        topic.stamp = stamp
+                        topic.oversized = False
+                return
+            kind, body = (K.SNAPSHOT, payload) if force else self._delta(topic, payload)
+            seq = topic.seq + 1
+            body_bytes = encoded if kind == K.SNAPSHOT else json.dumps(
+                body, ensure_ascii=False, separators=(',', ':')).encode()
+            blob = bc.seal_broker_blob(channel.key.channel_key, self.connector.agent_id, channel.id, topic.id,
+                                       channel.key.key_epoch, seq, kind, body_bytes)
+        except (ResponseTooLarge, bc.BrokerBlobTooLarge):
+            with self._condition:
+                if generation != self._generation:
+                    return
+                topic.stamp, topic.oversized = stamp, True
+            LOG.warning('broker topic exceeds size budget: %s', topic.name)
+            if force:
+                self._pull_error((channel.id, topic.id), generation, BrokerStatus.NOT_FOUND)
+            return
 
         def commit():
             with self._condition:
@@ -443,9 +470,10 @@ class BrokerPublisher:
                     return
                 if not self.connector.send_broker_pub(channel.id, topic.id, seq, channel.key.key_epoch, kind, blob):
                     return
-                self._retain_baseline(channel, topic, payload)
+                self._retain_baseline(channel, topic, len(encoded))
                 topic.seq, topic.snapshot, topic.stamp = seq, payload, stamp
                 topic.payload_hash = payload_hash
+                topic.oversized = False
                 if (channel.id, topic.id) not in self._baseline_lru:
                     topic.snapshot = None
                 topic.deltas = topic.deltas + 1 if kind == K.DELTA else 0
@@ -457,8 +485,8 @@ class BrokerPublisher:
                     hot = sorted(rows, key=lambda row: (bool(row.get('needs_input') or row.get('needs_approval')),
                                  row.get('status') in {'running', 'starting'}, bool(row.get('unread')),
                                  row.get('last_activity_at') or row.get('updated_at') or 0), reverse=True)
-                    channel.hot = {self._register(channel, 'session:' + row['session_id'] + ':' + suffix)
-                                   for row in hot[:self.max_hot_sessions] for suffix in ('messages', 'meta')}
+                    channel.hot = {self._register(channel, 'session:' + row['session_id'] + ':messages')
+                                   for row in hot[:self.max_hot_sessions]}
         self._call(commit)
 
     def flush_once(self):
@@ -468,13 +496,20 @@ class BrokerPublisher:
                 return
             generation = self._generation
             dirty, self._dirty = self._dirty, False
+            all_dirty, self._all_sids_dirty = self._all_sids_dirty, False
+            dirty_sids, self._dirty_sids = self._dirty_sids, set()
             pulls = tuple(self._pulls)
         if dirty:
-            self._refresh_index()
+            self._refresh_index(all_dirty, dirty_sids)
         with self._condition:
             jobs = {(channel.id, topic_id): (channel, channel.topics[topic_id])
                     for channel in self._channels.values() if dirty and channel.subscribers
-                    for topic_id in (channel.demanded | channel.hot) if topic_id in channel.topics}
+                    for topic_id in (channel.demanded | channel.hot) if topic_id in channel.topics
+                    and (all_dirty or (channel.topics[topic_id].payload_hash is None
+                                      and not channel.topics[topic_id].oversized)
+                         or channel.topics[topic_id].name.startswith('board:')
+                         or (channel.scope.session_id if channel.scope is not None else
+                             channel.topics[topic_id].name.split(':')[1]) in dirty_sids)}
             for pair in pulls:
                 if pair in self._index:
                     jobs[pair] = self._index[pair]
@@ -496,7 +531,7 @@ class BrokerPublisher:
         # Baselines for the small hot set discovered by this batch are sent in the same cycle.
         with self._condition:
             warm = [(c, c.topics[t]) for c in self._channels.values() if dirty and c.subscribers for t in c.hot
-                    if c.topics[t].payload_hash is None and (c.id, t) not in jobs]
+                    if c.topics[t].payload_hash is None and not c.topics[t].oversized and (c.id, t) not in jobs]
         for channel, topic in warm:
             try:
                 self._publish(channel, topic, generation)
@@ -520,7 +555,7 @@ class BrokerPublisher:
                 if self._stopping:
                     return
                 deadline = time.monotonic() + self.debounce
-                while not self._stopping and time.monotonic() < deadline:
+                while not self._stopping and not self._pulls and time.monotonic() < deadline:
                     self._condition.wait(max(0, deadline - time.monotonic()))
                 if self._stopping:
                     return
@@ -534,5 +569,5 @@ class BrokerPublisher:
             return dict(self._metrics, ready=self._ready,
                         sleeping=not any(c.subscribers for c in self._channels.values()),
                         demanded_topics=sum(len(c.demanded) for c in self._channels.values()),
-                        hot_sessions=sum(len(c.hot) // 2 for c in self._channels.values()),
+                        hot_sessions=sum(len(c.hot) for c in self._channels.values()),
                         pending_pulls=len(self._pulls), baseline_bytes=self._baseline_bytes)

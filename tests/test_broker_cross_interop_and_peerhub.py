@@ -67,6 +67,23 @@ console.log(JSON.stringify({out,owner:hex(await bc.ownerChannelId(a)),share:hex(
             self.assertEqual(bytes.fromhex(result['body']), body)
             self.assertEqual(bc.open_broker_blob(KEY,A,C,T,2,4,1,bytes.fromhex(result['blob'])), body)
 
+    def test_large_compressed_json_cross_language_both_directions(self):
+        body = json.dumps({'messages': [{'text': 'x' * (5 * 1024 * 1024)}]}, separators=(',', ':')).encode()
+        blob = bc.seal_broker_blob(KEY, A, C, T, 2, 4, K.SNAPSHOT, body)
+        code = r'''
+import * as bc from './web/src/relay/broker_crypto.js';
+let text=''; for await (const chunk of process.stdin) text+=chunk;
+const input=JSON.parse(text), b=h=>new Uint8Array(Buffer.from(h,'hex'));
+const [key,a,c,t]=input.ids.map(b);
+const raw=await bc.openBrokerBlob(key,a,c,t,2n,4n,1,b(input.blob));
+const doc=JSON.parse(new TextDecoder().decode(raw));
+const blob=await bc.sealBrokerBlob(key,a,c,t,2n,4n,1,raw,{compress:true});
+console.log(JSON.stringify({length:doc.messages[0].text.length,blob:Buffer.from(blob).toString('hex')}));
+'''
+        result = self.node(code, {'ids': [v.hex() for v in (KEY, A, C, T)], 'blob': blob.hex()})
+        self.assertEqual(result['length'], 5 * 1024 * 1024)
+        self.assertEqual(bc.open_broker_blob(KEY, A, C, T, 2, 4, K.SNAPSHOT, bytes.fromhex(result['blob'])), body)
+
     def test_all_envelopes_and_channel_key_exact_bytes_both_directions(self):
         rows = [envelope.encode_broker_cap(1, 4194304, 16777216),
             envelope.encode_broker_grant(7,C,G.READ),

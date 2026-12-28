@@ -4,6 +4,7 @@ import { concat, toBytes, u8, u64 } from './bytes.js';
 import { aesGcmOpen, aesGcmSeal, constantTimeEqual, hmacSha256, importAesKey, randomBytes, sha256 } from './crypto.js';
 import { RelayProtocolError } from './errors.js';
 
+const MAX_BROKER_PLAINTEXT_BYTES = 32 * 1024 * 1024;
 const utf8 = (text) => new TextEncoder().encode(text);
 const invalid = (detail) => new RelayProtocolError(ErrorCode.PROTOCOL_ERROR, detail);
 const tooLarge = () => new RelayProtocolError(ErrorCode.MESSAGE_TOO_LARGE, 'broker object too large');
@@ -32,7 +33,7 @@ export function brokerAad(agentId, channelId, topicId, keyEpoch, seq, kind) {
     checked64(keyEpoch), checked64(seq), u8(kind));
 }
 
-async function transformBounded(bytes, stream) {
+async function transformBounded(bytes, stream, limit = MAX_BROKER_OBJECT_BYTES) {
   const reader = new Blob([bytes]).stream().pipeThrough(stream).getReader();
   const chunks = [];
   let size = 0;
@@ -41,7 +42,7 @@ async function transformBounded(bytes, stream) {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.length;
-      if (size > MAX_BROKER_OBJECT_BYTES) throw tooLarge();
+      if (size > limit) throw tooLarge();
       chunks.push(value);
     }
   } catch (err) {
@@ -55,7 +56,7 @@ async function transformBounded(bytes, stream) {
 export async function sealBrokerBlob(channelKey, agentId, channelId, topicId, keyEpoch, seq, kind, bodyBytes, { compress = false } = {}) {
   const keyBytes = fixed(channelKey, 32);
   const body = toBytes(bodyBytes);
-  if (body.length > MAX_BROKER_OBJECT_BYTES) throw tooLarge();
+  if (body.length > MAX_BROKER_PLAINTEXT_BYTES) throw tooLarge();
   const aad = brokerAad(agentId, channelId, topicId, keyEpoch, seq, kind);
   let encoded = body, compFlag = 0;
   if (compress) {
@@ -77,7 +78,7 @@ export async function openBrokerBlob(channelKey, agentId, channelId, topicId, ke
   if (plain[0] === 0) return plain.slice(1);
   if (plain[0] !== 1) throw invalid('unknown broker compression');
   if (typeof DecompressionStream !== 'function') throw invalid('gzip decompression unavailable');
-  return transformBounded(plain.subarray(1), new DecompressionStream('gzip'));
+  return transformBounded(plain.subarray(1), new DecompressionStream('gzip'), MAX_BROKER_PLAINTEXT_BYTES);
 }
 export function splitBrokerChunks(blob) {
   const bytes = toBytes(blob);

@@ -10,6 +10,13 @@ from .constants import BrokerKind, ErrorCode, MAX_BROKER_CHUNK_BYTES, MAX_BROKER
 from .errors import RelayProtocolError
 from .wire import u8, u64
 
+MAX_BROKER_PLAINTEXT_BYTES = 32 * 1024 * 1024
+
+
+class BrokerBlobTooLarge(ValueError):
+    pass
+
+
 _PREFIX = b'tatai-broker-v1'
 
 
@@ -43,8 +50,8 @@ def broker_aad(agent_id, channel_id, topic_id, key_epoch, seq, kind):
 def seal_broker_blob(channel_key, agent_id, channel_id, topic_id, key_epoch, seq, kind, body_bytes,
                      compress=True):
     body = bytes(body_bytes)
-    if len(body) > MAX_BROKER_OBJECT_BYTES:
-        raise ValueError('broker plaintext too large')
+    if len(body) > MAX_BROKER_PLAINTEXT_BYTES:
+        raise BrokerBlobTooLarge('broker plaintext too large')
     zipped = gzip.compress(body, compresslevel=1, mtime=0) if compress else body
     flag = 1 if compress and len(zipped) < len(body) else 0
     plain = bytes([flag]) + (zipped if flag else body)
@@ -52,7 +59,7 @@ def seal_broker_blob(channel_key, agent_id, channel_id, topic_id, key_epoch, seq
     blob = nonce + crypto.aes_gcm_seal(_fixed(channel_key, 32), nonce, plain,
                                       broker_aad(agent_id, channel_id, topic_id, key_epoch, seq, kind))
     if len(blob) > MAX_BROKER_OBJECT_BYTES:
-        raise ValueError('broker ciphertext too large')
+        raise BrokerBlobTooLarge('broker ciphertext too large')
     return blob
 
 
@@ -69,10 +76,10 @@ def open_broker_blob(channel_key, agent_id, channel_id, topic_id, key_epoch, seq
         raise RelayProtocolError(ErrorCode.PROTOCOL_ERROR, 'broker compression flag')
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(plain[1:])) as stream:
-            body = stream.read(MAX_BROKER_OBJECT_BYTES + 1)
+            body = stream.read(MAX_BROKER_PLAINTEXT_BYTES + 1)
     except (OSError, EOFError):
         raise RelayProtocolError(ErrorCode.PROTOCOL_ERROR, 'invalid broker gzip') from None
-    if len(body) > MAX_BROKER_OBJECT_BYTES:
+    if len(body) > MAX_BROKER_PLAINTEXT_BYTES:
         raise RelayProtocolError(ErrorCode.MESSAGE_TOO_LARGE, 'broker decompressed body too large')
     return body
 
