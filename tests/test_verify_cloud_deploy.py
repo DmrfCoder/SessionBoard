@@ -17,6 +17,7 @@ from tatai.core import ed25519_sig, runtime_updater
 
 ROOT = Path(__file__).resolve().parents[1]
 NORMAL_CSP = 'sandbox allow-scripts; frame-ancestors https://jofun.net'
+SHELL_CSP = "default-src 'none'; object-src 'none'; media-src 'self' blob:"
 TEST_SEED = bytes(range(32))
 TEST_PUBLIC_KEY = ed25519_sig.public_key_from_seed(TEST_SEED).hex()
 
@@ -26,6 +27,7 @@ class VerifyCloudDeployTests(unittest.TestCase):
         self.html = (b'<meta name="board-base-path" content="/tower">'
                      b'<meta name="board-visual-sandbox" content="sandbox.html">')
         self.headers = {'Content-Security-Policy': NORMAL_CSP}
+        self.shell_headers = {'Content-Security-Policy': SHELL_CSP}
         self.shell = {'index.html': self.html, 'files.json': b'{}\n', 'SHA256SUMS': b'fixture checksum\n'}
         self.manifest = {
             'version': '1.1.94', 'build': 1095, 'content_hash': 'a' * 64,
@@ -41,7 +43,8 @@ class VerifyCloudDeployTests(unittest.TestCase):
                 elif self.path == '/tower/releases/latest.json':
                     self.respond(json.dumps(test.manifest).encode())
                 elif self.path in {'/tower/', '/tower/files.json', '/tower/SHA256SUMS'}:
-                    self.respond(test.shell[self.path.rsplit('/', 1)[1] or 'index.html'])
+                    self.respond(test.shell[self.path.rsplit('/', 1)[1] or 'index.html'],
+                                 test.shell_headers if self.path == '/tower/' else None)
                 else:
                     self.send_error(404)
 
@@ -78,6 +81,17 @@ class VerifyCloudDeployTests(unittest.TestCase):
         self.assertEqual((result, errors), (0, ''))
         self.assertIn('SHA-256 一致', output)
         self.assertIn('云端沙箱：HTTP 200', output)
+
+    def test_missing_or_unsafe_shell_csp_fails(self):
+        for policy in (None, "default-src 'none'; object-src 'none'",
+                       SHELL_CSP.replace(" 'self'", ''), SHELL_CSP.replace(' blob:', ''),
+                       SHELL_CSP.replace("default-src 'none'", "default-src 'self'"),
+                       SHELL_CSP.replace("object-src 'none'", "object-src 'self'")):
+            with self.subTest(policy=policy):
+                self.shell_headers = {} if policy is None else {'Content-Security-Policy': policy}
+                result, _, error = self.verify()
+                self.assertEqual(result, 1)
+                self.assertIn('CSP' if policy else 'Content-Security-Policy', error)
 
     def test_each_shell_file_hash_mismatch_fails(self):
         for name, body in self.shell.items():
@@ -150,6 +164,10 @@ class VerifyCloudDeployTests(unittest.TestCase):
         subprocess.run(['bash', '-n', str(script)], check=True)
         self.assertTrue(os.access(script, os.X_OK))
         source = script.read_text(encoding='utf-8')
+        self.assertIn('sync_nginx_snippet()', source)
+        security = 'sync_nginx_snippet deploy/tower-security-headers.conf /etc/nginx/snippets/tower-security-headers.conf'
+        routes = 'sync_nginx_snippet deploy/jofun-tower.conf /etc/nginx/snippets/jofun-tower.conf'
+        self.assertLess(source.index(security), source.index(routes))
         steps = ['make build-check', 'macos/scripts/build-release-dmg.sh', '--base-path /tower',
                  "--exclude '/releases/'", 'scripts/publish_runtime_update.py',
                  'scripts/verify_cloud_deploy.py', 'macos/scripts/install-app.sh']

@@ -3,6 +3,8 @@ import {readFileSync} from 'node:fs';
 import {setImmediate as turn} from 'node:timers/promises';
 import test from 'node:test';
 import {createComputerPool} from '../web/src/remote/computer-pool.js';
+import {createNet} from '../web/src/net/transport.js';
+import {loadRelayVideo} from '../web/src/net/relay.js';
 import {createTabRelay} from '../web/src/remote/tab-relay.js';
 
 const encoder = new TextEncoder();
@@ -124,6 +126,8 @@ function makeFixture(t, rpcTimeoutMs = 30000) {
         async request({path, method, headers, body, signal}) {
           const request = {owner, agentId: physical.agentId, path, method, headers: new Map(headers), body, signal};
           requests.push(request);
+          if (path === '/api/video-413') return {status: 413, headers: new Map(), body: []};
+          if (path === '/api/video-too-large') throw new Error('MESSAGE_TOO_LARGE: body too large');
           if (path === '/api/slow-body') {
             const chunks = new TransformStream();
             const writer = chunks.writable.getWriter();
@@ -679,4 +683,113 @@ test('the computer pool creates managed secondary connections and removes them g
   await until(() => a.connection.status.reason === 'removed', 'pool removal did not reach the owner');
   assert.deepEqual(removed, ['two']);
   assert.equal(net.transport, b.transport);
+});
+
+test('leader and follower video facade owns independent LRU caches and revokes URLs', async (t) => {
+  const {tab, requests} = makeFixture(t);
+  const a = tab('A'), b = tab('B');
+  a.connection.start('one'); b.connection.start('one');
+  await until(() => b.connection.status.state === 'connected', 'follower not connected');
+  assert.notEqual(a.transport.videos, b.transport.videos);
+  for (const page of [a, b]) {
+    const net = createNet(page.transport);
+    const first = await net.loadVideo('/api/video-1');
+    assert.match(first, /^blob:/);
+    const count = requests.length;
+    assert.equal(await net.loadVideo('/api/video-1'), first);
+    assert.equal(requests.length, count);
+    for (const n of [2, 3]) await net.loadVideo('/api/video-' + n);
+    assert.equal(net.peekVideo('/api/video-1'), first); // Refresh its LRU position.
+    await net.loadVideo('/api/video-4');
+    assert.equal(net.peekVideo('/api/video-2'), null);
+    assert.equal(net.peekVideo('/api/video-1'), first);
+    const revoked = [];
+    const revoke = URL.revokeObjectURL;
+    URL.revokeObjectURL = url => { revoked.push(url); revoke(url); };
+    try { page.transport.dispose(); } finally { URL.revokeObjectURL = revoke; }
+    assert.equal(revoked.length, 3);
+    assert.ok(revoked.includes(first));
+    assert.equal(net.peekVideo('/api/video-1'), null);
+  }
+});
+
+test('both tabs surface video rejection and cancel downloads and uploads', async (t) => {
+  const {tab, requests} = makeFixture(t);
+  const a = tab('A'), b = tab('B');
+  a.connection.start('one'); b.connection.start('one');
+  await until(() => b.connection.status.state === 'connected', 'follower not connected');
+  for (const page of [a, b]) {
+    const net = createNet(page.transport);
+    await assert.rejects(net.loadVideo('/api/video-413'), /升级.*413/);
+    await assert.rejects(net.loadVideo('/api/video-too-large'), /升级电脑端/);
+    const canceled = new AbortController(); canceled.abort();
+    const count = requests.length;
+    await assert.rejects(net.loadVideo('/api/video', {signal: canceled.signal}), {name: 'AbortError'});
+    await assert.rejects(net.upload('/api/upload', new Blob(['v']), 'video/mp4', {signal: canceled.signal}), {name: 'AbortError'});
+    assert.equal(requests.length, count);
+    for (const upload of [false, true]) {
+      const controller = new AbortController();
+      const path = '/api/hang-' + (page === a ? 'leader' : 'follower') + '-' + upload;
+      const pending = upload
+        ? net.upload(path, new Blob(['v']), 'video/mp4', {signal: controller.signal})
+        : net.loadVideo(path, {signal: controller.signal});
+      const rejected = assert.rejects(pending, {name: 'AbortError'});
+      await until(() => requests.at(-1).path === path, 'operation did not reach owner');
+      const request = requests.at(-1);
+      controller.abort(); await rejected;
+      await until(() => request.aborted, 'owner did not cancel operation');
+    }
+  }
+});
+
+test('leader upload passes progress and signal unchanged to underlying transport', async (t) => {
+  const {tab} = makeFixture(t);
+  let received;
+  const page = tab('A', undefined, {createTransport: () => ({
+    request() {}, dispose() {},
+    upload(...args) { received = args; args[3].onProgress({loaded: 1, total: 1}); return Promise.resolve(new Response()); },
+  })});
+  page.connection.start('one');
+  await until(() => page.connection.client, 'leader not connected');
+  const signal = new AbortController().signal, progress = [];
+  const opts = {signal, onProgress: value => progress.push(value)};
+  const body = new Blob(['v']);
+  await createNet(page.transport).upload('/api/upload', body, 'video/mp4', opts);
+  assert.deepEqual(received.slice(0, 3), ['/api/upload', body, 'video/mp4']);
+  assert.equal(received[3], opts);
+  assert.deepEqual(progress, [{loaded: 1, total: 1}]);
+});
+
+test('shared video loader checks 64 MiB, body errors, late abort and disposed cache', async () => {
+  const videos = {peek: () => null, seed: () => { assert.fail('must not cache invalid video'); }};
+  await assert.rejects(loadRelayVideo({videos, path: '/api/v', request: async () => ({
+    ok: true, blob: async () => ({size: 64 * 1024 * 1024 + 1}),
+  })}), /64 MB/);
+  await assert.rejects(loadRelayVideo({videos, path: '/api/v', request: async () => ({
+    ok: true, blob: async () => { throw new Error('size limit'); },
+  })}), /升级电脑端/);
+  const controller = new AbortController();
+  await assert.rejects(loadRelayVideo({videos, path: '/api/v', opts: {signal: controller.signal}, request: async () => ({
+    ok: true, blob: async () => { controller.abort(); return new Blob(['v']); },
+  })}), {name: 'AbortError'});
+  await assert.rejects(loadRelayVideo({videos: {peek: () => null, seed: () => null}, path: '/api/v',
+    request: async () => new Response('v')}), /缓存已释放/);
+});
+
+test('media RPC extends production timeout but keeps explicit short timeouts', async (t) => {
+  for (const timeout of [30000, 50]) {
+    const {tab, requests, timers} = makeFixture(t, timeout);
+    const a = tab('A'), b = tab('B');
+    a.connection.start('one'); b.connection.start('one');
+    await until(() => b.connection.status.state === 'connected', 'follower not connected');
+    const controller = new AbortController();
+    const pending = createNet(b.transport).loadVideo('/api/hang-video', {signal: controller.signal});
+    let settled = false;
+    pending.catch(() => { settled = true; });
+    const rejected = assert.rejects(pending);
+    await until(() => requests.at(-1)?.path === '/api/hang-video', 'video not requested');
+    await timers.advance(timeout);
+    assert.equal(settled, timeout < 30000);
+    controller.abort(); await rejected;
+  }
 });

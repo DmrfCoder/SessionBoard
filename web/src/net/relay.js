@@ -290,6 +290,36 @@ export async function relayFetch(connection, path, init = {}, etagCache = null) 
   return new RelayFetchResponse({status, headers}, {url: path, body});
 }
 
+export async function loadRelayVideo({request, videos, path, opts}) {
+  if (opts?.signal?.aborted) throw abortError(opts.signal);
+  const hit = videos.peek(path);
+  if (hit) return hit;
+  let response;
+  try {
+    response = await request(path, {headers: {accept: 'video/*'}, priority: 'normal',
+      signal: opts?.signal, onDownloadProgress: opts?.onProgress});
+  } catch (err) {
+    if (/MESSAGE_TOO_LARGE|size limit|body too large/i.test(String(err?.message || '') + ' ' + String(err?.cause?.message || ''))) {
+      throw new Error('远程电脑端暂不支持此视频大小，请升级电脑端 Tower 后重试');
+    }
+    throw err;
+  }
+  if (!response.ok) throw new Error(response.status === 413
+    ? '视频过大，请升级远程电脑端 Tower 后重试（413）' : '视频加载失败（HTTP ' + response.status + '）');
+  let blob;
+  try { blob = await response.blob(); } catch (err) {
+    if (/MESSAGE_TOO_LARGE|size limit|body too large/i.test(String(err?.message || '') + ' ' + String(err?.cause?.message || ''))) {
+      throw new Error('远程电脑端暂不支持此视频大小，请升级电脑端 Tower 后重试');
+    }
+    throw err;
+  }
+  if (opts?.signal?.aborted) throw abortError(opts.signal);
+  if (blob.size > 64 * 1024 * 1024) throw new RangeError('视频不能超过 64 MB');
+  const url = videos.seed(path, blob);
+  if (!url) throw new Error('视频缓存已释放');
+  return url;
+}
+
 export function createRelayTransport({connection, images = null, document = globalThis.document} = {}) {
   const videos = createVideoCache();
   const etagCache = createEtagCache(connection);
@@ -306,35 +336,7 @@ export function createRelayTransport({connection, images = null, document = glob
     connection,
     images: cache,
     videos,
-    async loadVideo(path, opts) {
-      if (opts?.signal?.aborted) throw abortError(opts.signal);
-      const hit = videos.peek(path);
-      if (hit) return hit;
-      let response;
-      try {
-        response = await request(path, {headers: {accept: 'video/*'}, priority: 'normal',
-          signal: opts?.signal, onDownloadProgress: opts?.onProgress});
-      } catch (err) {
-        if (/MESSAGE_TOO_LARGE|size limit|body too large/i.test(String(err?.message || '') + ' ' + String(err?.cause?.message || ''))) {
-          throw new Error('远程电脑端暂不支持此视频大小，请升级电脑端 Tower 后重试');
-        }
-        throw err;
-      }
-      if (!response.ok) throw new Error(response.status === 413
-        ? '视频过大，请升级远程电脑端 Tower 后重试（413）' : '视频加载失败（HTTP ' + response.status + '）');
-      let blob;
-      try { blob = await response.blob(); } catch (err) {
-        if (/MESSAGE_TOO_LARGE|size limit|body too large/i.test(String(err?.message || '') + ' ' + String(err?.cause?.message || ''))) {
-          throw new Error('远程电脑端暂不支持此视频大小，请升级电脑端 Tower 后重试');
-        }
-        throw err;
-      }
-      if (opts?.signal?.aborted) throw abortError(opts.signal);
-      if (blob.size > 64 * 1024 * 1024) throw new RangeError('视频不能超过 64 MB');
-      const url = videos.seed(path, blob);
-      if (!url) throw new Error('视频缓存已释放');
-      return url;
-    },
+    loadVideo: (path, opts) => loadRelayVideo({request, videos, path, opts}),
     request,
     upload: (path, body, type, opts) => request(path, {method: 'POST', headers: {'Content-Type': type}, body,
       signal: opts?.signal, onUploadProgress: opts?.onProgress}),

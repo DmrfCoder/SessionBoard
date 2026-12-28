@@ -441,3 +441,24 @@ test('relay in-flight abort cancels body and does not retain video blob',async()
   const transport=createRelayTransport({connection,images:{dispose(){}}}),controller=new AbortController();
   const loading=transport.loadVideo('/api/video',{signal:controller.signal});await tick();assert.ok(started);controller.abort();await assert.rejects(loading,{name:'AbortError'});assert.equal(transport.videos.peek('/api/video'),null);transport.dispose();
 });
+
+test('video gallery carries decoded poster and mobile readiness hides loading without extra load',async()=>{
+  const {context,$,run}=lightboxContext();
+  const card=element('a'),poster=element('img');
+  card.dataset={mediaKind:'video',mediaSrc:'/api/v.mp4'};poster.src='blob:poster';poster.currentSrc='blob:decoded-poster';card.append(poster);
+  context.container={querySelectorAll:()=>[card,poster]};
+  const gallery=run('attachmentGalleryItems(container)');
+  assert.equal(gallery[0].poster,'blob:decoded-poster');
+  context.gallery=gallery;
+  run('openLightbox(gallery[0].src,"clip",gallery)');
+  const video=$('lightbox-video'),loading=$('lightbox-video-loading');
+  assert.equal(video.poster,'blob:decoded-poster');
+  const loads=video.loads;
+  for(const callback of ['onloadedmetadata','onloadeddata','oncanplay']){
+    loading.hidden=false;video[callback]();assert.equal(loading.hidden,true);
+  }
+  await tick();assert.equal(video.loads,loads);
+  run('closeLightbox()');
+  for(const callback of ['onloadedmetadata','onloadeddata','oncanplay'])assert.equal(video[callback],null);
+  assert.equal(video.poster,undefined);
+});
