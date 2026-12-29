@@ -2234,8 +2234,15 @@ class WorkspacePathGateTests(_IsolatedHealthTestCase):
                 with self.subTest(scope=scope):
                     self.assertEqual(collect('root', 1, cwd=cwd,
                         scope_paths=[str(scope)], fallback=False), matching)
-            self.assertEqual(collect('root', 1), raw[:-1])
-            self.assertEqual(collect('root', 1, scope_paths=[raw[0]], fallback=False), [raw[0]])
+            self.assertEqual(collect('root', 1, cwd=None), raw[3:-1])
+            self.assertEqual(collect('root', 1, cwd=None, scope_paths=[raw[0]], fallback=False), [])
+            external = '/projects/repo/src/a.py'
+            entries[0]['meta']['external_changed_files'].append(external)
+            self.assertEqual(collect('root', 1, cwd=None), [*raw[3:-1], external])
+            for scope in (external, '/projects/repo/src'):
+                with self.subTest(external_scope=scope):
+                    self.assertEqual(collect('root', 1, cwd=None,
+                        scope_paths=[scope], fallback=False), [external])
 
     def test_all_green_closing_normalizes_re_review_and_keeps_legacy_behavior(self):
         cwd = str(self.workspace)

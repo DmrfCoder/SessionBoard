@@ -389,7 +389,7 @@ test('sticky composer placeholder is confined to idle dynamic team input', () =>
   ctx.questionGroups = [{}];
   assert.equal(render(task), '可回答上方问题，也可以输入追问…');
   ctx.questionGroups = [];
-  assert.match(render({...task, team: {...task.team, status: 'paused_checkpoint', checkpoint: {kind: 'design_confirm'}}}), /^方案待确认：/);
+  assert.match(render({...task, team: {...task.team, status: 'paused_checkpoint', checkpoint: {kind: 'design_confirm'}}}), /^待确认：/);
   ctx.followup = {status: 'waiting_session'};
   assert.equal(render(task), '输入消息，继续追问…');
 });
@@ -4413,4 +4413,27 @@ test('访客禁写编队记忆，已有会话编辑不写新建偏好，存储�
   assert.doesNotThrow(() => h.ctx.rememberLastTeamPresetId('last'));
   assert.equal(h.ctx.getLastNewSessionTeamPresetId(), '');
   await new Promise(resolve => setImmediate(resolve));
+});
+
+test('delivery gate pauses have specific blockers and retry action, never desktop or human approval copy',()=>{
+  const ctx=vm.createContext({document:sandbox.document});vm.runInContext(teamsSrc,ctx);
+  for(const kind of ['deterministic_gate_pause','orchestration_review_required']){
+    const cp={kind,checkpoint_id:'gate-'+kind,reason:'缺少独立审查',blocked_role_mention:'3-1',next_role_id:'lead',
+      blocker_items:['业务改动未覆盖',{reason:'冲突解决待复核'}]};
+    const task={session_id:'gate-session',status:'completed',team:{enabled:true,status:'paused_checkpoint',mode:'dynamic',checkpoint:cp,
+      roles:[{id:'lead',mention:'3-1',name:'主控',host:'codex'}]}};
+    ctx.tasks=[task];
+    const item={team_meta:{kind:'checkpoint',checkpoint_kind:kind,checkpoint_id:cp.checkpoint_id}};
+    const card=ctx.renderTeamEventCard(item,task.session_id),text=collectText(card);
+    assert.ok(text.includes('交付门禁受阻（@3-1）'));assert.ok(text.includes(cp.reason));
+    assert.ok(text.includes('业务改动未覆盖'));assert.ok(text.includes('冲突解决待复核'));
+    assert.doesNotMatch(text,/确认并交由|等待.*确认|桌面原生通道未连接/);
+    const buttons=collectButtons(card);assert.equal(buttons.length,1);assert.equal(buttons[0].textContent,'让 @3-1 按卡点修复并重试');
+    const legacyItem={team_meta:{kind:'checkpoint',checkpoint_id:cp.checkpoint_id,blocked_role_mention:'3-1'}};
+    assert.match(collectText(ctx.renderTeamEventCard(legacyItem,task.session_id)),/交付门禁受阻/);
+    ctx.continueTeamCheckpoint=(...args)=>ctx.dispatched=args;buttons[0].click();
+    assert.equal(ctx.dispatched[0],task.session_id);assert.match(ctx.dispatched[1],/按交付门禁卡点修复/);
+    const flow=ctx.buildTeamFlowModel(task,[item]);assert.equal(flow.headline,'交付门禁受阻：缺少独立审查');
+    assert.ok(flow.nodes.some(node=>node.subtext==='交付门禁受阻'));assert.doesNotMatch(ctx.teamStateSummaryText(task),/连接桌面端|确认并继续/);
+  }
 });

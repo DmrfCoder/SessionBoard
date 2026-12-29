@@ -13,10 +13,24 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from tatai import paths
-from tatai.core import final_gate, team_orchestrator, teams, write_attribution as attribution
+from tatai.core import final_gate, team_policy, team_orchestrator, teams, write_attribution as attribution
 from tatai.core.board import Board
 from tatai.web.handler import Handler
 import session_hosts
+
+
+def _persistent_fixture(test, root):
+    """Model business workspaces in temp fixtures without bypassing artifact filtering."""
+    original = team_policy.is_ephemeral_temp_path
+    prefix = str(root.resolve()) + '/'
+    def classify(path):
+        norm = team_policy.normalize_changed_path(path)
+        if norm.startswith(prefix):
+            return original(norm[len(prefix):])
+        return original(path)
+    guard = patch.object(team_policy, 'is_ephemeral_temp_path', side_effect=classify)
+    guard.start()
+    test.addCleanup(guard.stop)
 
 
 class WriteTrajectoryTests(unittest.TestCase):
@@ -24,10 +38,27 @@ class WriteTrajectoryTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
+        _persistent_fixture(self, self.base)
         self.cwd = self.base / 'workspace'
         self.cwd.mkdir()
         attribution.ActiveWorkspaceClaims.clear_all()
         self.addCleanup(attribution.ActiveWorkspaceClaims.clear_all)
+
+    def test_ephemeral_external_edits_and_legacy_changes_are_ignored(self):
+        artifacts = ['/tmp/qa/capture.png', '/var/folders/zz/T/layout.xml',
+                     '/private/var/folders/zz/T/app.apk', '/dev/shm/qa/probe.py']
+        trajectory = self._inspect([self._assistant(*[
+            {'name': 'Write', 'kind': 'edit', 'args': {'file_path': path}} for path in artifacts
+        ])])
+        self.assertEqual(trajectory['external_edited_paths'], [])
+        self.assertEqual(trajectory['edited_paths'], [])
+        for path in artifacts:
+            self.assertIsNone(attribution._external_path(self.cwd, path))
+        self.assertEqual(team_orchestrator._collect_external_changes(
+            self.cwd, {}, {}, {'external_edited_paths': artifacts}), [])
+        self.assertEqual(team_orchestrator._step_changed_files({
+            'changed_files': ['src/engine.py'], 'external_changed_files': artifacts,
+        }), ['src/engine.py'])
 
     def test_doc_fetch_cache_is_skipped_in_non_git_and_git_snapshots(self):
         cache = ('doc-fetch-resources/tok/html5_1.html', 'sub/Doc-Fetch-Resources/tok/a.html')
@@ -408,6 +439,7 @@ class OrchestratorWriteAttributionTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
+        _persistent_fixture(self, root)
         self.data = root / 'data'
         self.data.mkdir()
         self.repo = root / 'repo'
@@ -878,6 +910,7 @@ class CowSliceResultRebaseTests(unittest.TestCase):
 
     def test_parent_workspace_paths_rebase_and_sibling_edits_do_not_leak(self):
         with tempfile.TemporaryDirectory() as tmp:
+            _persistent_fixture(self, Path(tmp))
             cwd = str(Path(tmp) / 'repo')
             Path(cwd).mkdir()
             alias = Path(tmp) / 'alias'

@@ -700,10 +700,11 @@ function worktreeBlockedIntegration(state,autoMerge,targetBranch,blocker,blocked
   viewBusySession,lockAction,manualMerge){
   const gateReason=Object.hasOwn(WORKTREE_GATE_BLOCKERS,blocker)?WORKTREE_GATE_BLOCKERS[blocker]:'';
   const reason=gateReason||autoMerge.message||WORKTREE_BLOCKERS[blocker]||'请检查主仓状态后手动合并。';
+  const gateBlockedPause=['deterministic_gate_pause','orchestration_review_required'].includes(state.task.team?.checkpoint?.kind);
   const pausedCheckpoint=blocker==='turn_paused'&&(state.task.team?.status==='paused_checkpoint'||!!state.task.team?.checkpoint);
   const banner=worktreeNode('div','','worktree-alert worktree-auto-merge-blocked'+(pausedCheckpoint?' worktree-lifecycle-neutral':''));
   const text=pausedCheckpoint
-    ?'本轮已暂停，暂缓自动合回 '+targetBranch+'。正在等待下方确认放行，放行并收尾后将恢复自动合回。'
+    ?gateBlockedPause?'交付门禁受阻：'+(state.task.team?.checkpoint?.reason||'需补齐审查或修复阻塞项')+'。按卡点修复并重试后将恢复自动合回。':'本轮已暂停，暂缓自动合回 '+targetBranch+'。正在等待下方确认放行，放行并收尾后将恢复自动合回。'
     :'自动合回 '+targetBranch+' 受阻。'+worktreeBusyMergeReason(reason,busyPeer);
   const explanation=worktreeNode('div',text);
   explanation.setAttribute('role',pausedCheckpoint?'status':'alert');

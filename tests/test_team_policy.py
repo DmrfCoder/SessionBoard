@@ -632,5 +632,40 @@ class ReadonlyInquiryIntentTests(unittest.TestCase):
         self.assertFalse(team_policy.is_light_readonly_inquiry('任意无指令文字'))
 
 
+class EphemeralTempPathTests(unittest.TestCase):
+    def test_system_roots_suffix_and_directory_boundaries(self):
+        for root in ('/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp',
+                     '/var/folders', '/private/var/folders', '/dev/shm'):
+            for path in (root, root + '/qa/out.apk', root + '/qa/a.py (已删除/还原)',
+                         (root + '/qa/log.xml').replace('/', '\\')):
+                with self.subTest(path=path):
+                    self.assertTrue(team_policy.is_ephemeral_temp_path(path))
+            self.assertFalse(team_policy.is_ephemeral_temp_path(root + '_helper/a.py'))
+        for path in ('src/tmp_helper.py', 'tests/temp_fixture.py', 'tmp/helper.py',
+                     'src/doc-fetch-resources-helper/a.py', 'src/.ui-audit-extra/a.py'):
+            self.assertFalse(team_policy.is_ephemeral_temp_path(path))
+
+    def test_artifact_segments_and_review_exclusion(self):
+        artifacts = ['.ui-audit/a.py', '/repo/.ui-audit/screenshot.png',
+                     'doc-fetch-resources/a.xml', 'sub/Doc-Fetch-Resources/a.py', '/tmp/qa/a.py']
+        for path in artifacts:
+            self.assertTrue(team_policy.is_ephemeral_temp_path(path))
+        self.assertEqual(team_policy.real_code_files_for_async_review(
+            [*artifacts, 'src/tmp_helper.py', 'src/tmp_helper.py']), ['src/tmp_helper.py'])
+
+    def test_realpath_and_configured_temp_root_fail_open_for_oserror(self):
+        realpath = team_policy.os.path.realpath
+        with patch.object(team_policy.tempfile, 'gettempdir', return_value='/scratch/jobs'), \
+             patch.object(team_policy.os.path, 'realpath', side_effect=lambda p:
+                          '/tmp/target/a.py' if p == '/repo/link/a.py' else realpath(p)):
+            self.assertTrue(team_policy.is_ephemeral_temp_path('/repo/link/a.py'))
+            self.assertTrue(team_policy.is_ephemeral_temp_path('/scratch/jobs/a.py'))
+            self.assertFalse(team_policy.is_ephemeral_temp_path('/scratch/jobs2/a.py'))
+        with patch.object(team_policy.tempfile, 'gettempdir', side_effect=OSError), \
+             patch.object(team_policy.os.path, 'realpath', side_effect=OSError):
+            self.assertTrue(team_policy.is_ephemeral_temp_path('/tmp/a.py'))
+            self.assertFalse(team_policy.is_ephemeral_temp_path('/repo/src/a.py'))
+
+
 if __name__ == '__main__':
     unittest.main()

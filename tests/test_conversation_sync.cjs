@@ -220,14 +220,14 @@ function fixture(responses){
     const done={session_id:'s1',status:'completed'};
     assert.equal(scope.prefetchPriority(done),2);
     assert.equal(scope.prefetchPriority({...done,unread:true}),0);
-    assert.equal(scope.prefetchPriority(done,new Set(['s1'])),0);
-    assert.equal(scope.prefetchPriority({...done,last_activity_at:Date.now()/1000-119}),0);
+    assert.equal(scope.prefetchPriority(done,new Set(['s1'])),2);
+    assert.equal(scope.prefetchPriority({...done,last_activity_at:Date.now()/1000-119}),2);
     for(const fields of [{status:'running'},{status:'launching'},{team:{status:'running'}},
       {pending_outbox:[{}]},{needs_approval:true},{pending_approvals:1},{awaiting:'question'},{needs_input:true},{pinned:true}]){
       assert.equal(scope.prefetchPriority({...done,...fields}),1,JSON.stringify(fields));
     }
     scope.messageCache.touch('s1',{opened:true});
-    assert.equal(scope.prefetchPriority(done),1);
+    assert.equal(scope.prefetchPriority(done),2);
   }
   {
     const {scope,calls}=fixture([{messages:[{text:'previous computer'}],revision:2,stamp:'done',delay:20},

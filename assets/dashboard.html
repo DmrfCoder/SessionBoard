@@ -32092,19 +32092,21 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
   }
 
   if (tm.kind === 'checkpoint' || tm.kind === 'design_confirm' || tm.kind === 'recovery_human_verify') {
+    const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
+    const activeCp = task?.team?.checkpoint;
+    const matchingCpKind = (!tm.checkpoint_id || tm.checkpoint_id === activeCp?.checkpoint_id) ? activeCp?.kind : '';
     const cpKind = tm.kind === 'design_confirm'
       ? 'design_confirm'
-      : (tm.checkpoint_kind || (tm.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm'));
+      : (tm.checkpoint_kind || matchingCpKind || (tm.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm'));
     const isParseError = cpKind === 'delegation_parse_error';
     const isDesignConfirm = cpKind === 'design_confirm';
+    const isGateBlockedPause = cpKind === 'deterministic_gate_pause' || cpKind === 'orchestration_review_required';
     const isHarnessPause = cpKind === 'harness_unavailable';
     const isCompanyPause = cpKind === 'company_channel';
     const isServiceRestart = cpKind === 'service_restart';
     const isRecoveryHumanVerify = tm.kind === 'recovery_human_verify' || cpKind === 'recovery_human_verify';
     const isConvergencePause = cpKind === 'convergence_guard';
     const isHopLimitPause = cpKind === 'hop_limit_guard';
-    const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
-    const activeCp = task?.team?.checkpoint;
     const isCurrentPause = task?.team?.status === 'paused_checkpoint'
       && (!tm.checkpoint_id || !activeCp?.checkpoint_id || tm.checkpoint_id === activeCp.checkpoint_id);
     if (isDesignConfirm) {
@@ -32117,10 +32119,28 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
       return card;
     }
     card.className = 'team-checkpoint-card'
-      + ((isParseError || isHarnessPause || isCompanyPause || isServiceRestart || isRecoveryHumanVerify || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
+      + ((isGateBlockedPause || isParseError || isHarnessPause || isCompanyPause || isServiceRestart || isRecoveryHumanVerify || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
     const textWrap = document.createElement('div');
     textWrap.className = 'team-checkpoint-body';
-    if (isParseError) {
+    if (isGateBlockedPause) {
+      const mention = normalizeTeamMention(tm.blocked_role_mention || tm.next_role_mention || activeCp?.blocked_role_mention || activeCp?.next_role_mention || '3-1');
+      const title = document.createElement('div');
+      title.className = 'team-checkpoint-title';
+      title.textContent = `交付门禁受阻（@${mention}）`;
+      const detail = document.createElement('div');
+      detail.textContent = tm.reason || activeCp?.reason || '需补齐审查或修复阻塞项';
+      textWrap.append(title, detail);
+      const blockers = tm.blocker_items || (isCurrentPause ? activeCp?.blocker_items : null);
+      if (Array.isArray(blockers) && blockers.length) {
+        const list = document.createElement('ul');
+        for (const blocker of blockers) {
+          const row = document.createElement('li');
+          row.textContent = typeof blocker === 'string' ? blocker : (blocker?.reason || blocker?.message || blocker?.path || JSON.stringify(blocker));
+          list.append(row);
+        }
+        textWrap.append(list);
+      }
+    } else if (isParseError) {
       const title = document.createElement('div');
       title.className = 'team-checkpoint-title';
       title.textContent = delegationParseUiText('delegationParseError');
@@ -32263,7 +32283,15 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
     const act = document.createElement('div');
     act.className = 'team-checkpoint-actions';
     if (isCurrentPause) {
-      if (isParseError) {
+      if (isGateBlockedPause) {
+        const mention = normalizeTeamMention(tm.blocked_role_mention || tm.next_role_mention || activeCp?.blocked_role_mention || activeCp?.next_role_mention || '3-1');
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'send';
+        btn.textContent = `让 @${mention} 按卡点修复并重试`;
+        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '请按交付门禁卡点修复、补齐审查并重试。', '', {btn, card}));
+        act.append(btn);
+      } else if (isParseError) {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'send';
@@ -33026,6 +33054,9 @@ function teamStateSummaryText(task) {
   const effectiveStatus = (tm.status === 'running' && term) ? term : tm.status;
   if (effectiveStatus === 'paused_checkpoint' && tm.checkpoint) {
     const cp = tm.checkpoint;
+    if (cp.kind === 'deterministic_gate_pause' || cp.kind === 'orchestration_review_required') {
+      return `交付门禁受阻：${cp.reason || '需补齐审查或修复阻塞项'}。可按卡点修复并重试。`;
+    }
     if (cp.kind === 'delegation_parse_error') {
       return [delegationParseUiText('delegationParseError'), cp.reason,
         `点击「${delegationParseUiText('redelegate')}」继续。`].filter(Boolean).join(' · ');
@@ -33920,9 +33951,10 @@ function buildTeamFlowModel(task, msgs) {
     const isServiceRestart = cp.kind === 'service_restart';
     const isCompanyPause = cp.kind === 'company_channel';
     const isRecoveryHumanVerify = cp.kind === 'recovery_human_verify';
-    const isHarnessPause = cp.kind === 'harness_unavailable'
+    const isGateBlockedPause = cp.kind === 'deterministic_gate_pause' || cp.kind === 'orchestration_review_required';
+    const isHarnessPause = !isGateBlockedPause && (cp.kind === 'harness_unavailable'
       || (!!cp.blocked_role_mention && !isParseError && !isCompanyPause && !isDesignConfirm
-        && !isHopLimitPause && !isConvergencePause && !isServiceRestart && !isRecoveryHumanVerify);
+        && !isHopLimitPause && !isConvergencePause && !isServiceRestart && !isRecoveryHumanVerify));
     const convergenceSubtext = cp.stall_kind === 'external_wait_stall'
       ? '外部无变化 · 已止损'
       : cp.stall_kind === 'rework_loop' ? '返修未收敛 · 已止损' : '连续无进展 · 已止损';
@@ -33948,7 +33980,7 @@ function buildTeamFlowModel(task, msgs) {
       level: pausedLevel,
       phase_label: pendingHandoff?.escalate || isTeamEscalation(cp) ? TEAM_ESCALATE_LABEL
         : (teamActionLabel(cp.routing_meta, pausedLevel) || teamActionLabel(cp, pausedLevel)),
-      subtext: isRecoveryHumanVerify ? '外部操作待核验' : isParseError ? delegationParseUiText('redelegate') : isCompanyPause ? companyPauseTitle(cp) : isDesignConfirm ? '方案待确认' : isServiceRestart ? '重启恢复中 · 自动续跑' : isHarnessPause ? '等待桌面端/切换 CLI' : isHopLimitPause ? hopLimitSubtext : isConvergencePause ? convergenceSubtext : '等待确认继续',
+      subtext: isGateBlockedPause ? '交付门禁受阻' : isRecoveryHumanVerify ? '外部操作待核验' : isParseError ? delegationParseUiText('redelegate') : isCompanyPause ? companyPauseTitle(cp) : isDesignConfirm ? '方案待确认' : isServiceRestart ? '重启恢复中 · 自动续跑' : isHarnessPause ? '等待桌面端/切换 CLI' : isHopLimitPause ? hopLimitSubtext : isConvergencePause ? convergenceSubtext : '等待确认继续',
       title: isCompanyPause ? `${companyPauseTitle(cp)}。${companyPauseResumeHint(cp)}` : cp.reason || (isDesignConfirm ? '当前事项待确认，确认后继续执行' : '当前阶段已暂停等待确认'),
     });
   }
@@ -34067,7 +34099,9 @@ function buildTeamFlowModel(task, msgs) {
     tone = 'paused';
     const who = tm.checkpoint?.blocked_role_name || tm.checkpoint?.next_role_name || '成员';
     const cpKind = tm.checkpoint?.kind || (tm.checkpoint?.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm');
-    if (cpKind === 'delegation_parse_error') {
+    if (cpKind === 'deterministic_gate_pause' || cpKind === 'orchestration_review_required') {
+      headline = `交付门禁受阻：${tm.checkpoint.reason || '需补齐审查或修复阻塞项'}`;
+    } else if (cpKind === 'delegation_parse_error') {
       headline = [delegationParseUiText('delegationParseError'), tm.checkpoint.reason].filter(Boolean).join(' · ');
     } else if (cpKind === 'design_confirm') {
       const reasonLabel = tm.checkpoint?.design_gate_reason ? designConfirmReasonLabel(tm.checkpoint.design_gate_reason) : '';
@@ -36231,6 +36265,7 @@ function taskStatusLabel(task,detail=false){
     return pending?base+' · '+pending:base
   }
   if(task?.is_draft_creating||task?.status==='launching')return '创建中…';
+  if(task?.team?.status==='paused_checkpoint'&&['deterministic_gate_pause','orchestration_review_required'].includes(task.team.checkpoint?.kind))return '交付门禁受阻';
   if(task?.needs_approval)return uiText('status.needsApproval','待审批');
   if(task?.awaiting==='question'||task?.pending_questions?.length)return uiText('status.awaitingQuestion','待回答');
   if(task?.team?.status==='paused_checkpoint'){
@@ -37400,7 +37435,9 @@ function syncRunningRecentFinishedFor(compId,rawTasks){
     const sid=task.session_id;
     if(!sid)continue;
     byId.set(sid,task);
-    if(isActivelyRunningTask(task)){
+    if(task._unreadPrefetchHeld||(typeof isUnreadPrefetchHeld==='function'&&isUnreadPrefetchHeld(sid,compId))){
+      recent.delete(sid);
+    }else if(isActivelyRunningTask(task)){
       seen.add(sid);
       recent.delete(sid);
     }else if(!task.board_archived&&(hasActiveAsyncWatch(task)||isNonTerminalAutoProgress(task))){
@@ -39122,7 +39159,7 @@ function renderList(restoring=false,force=false){
     return [task.session_id,hit.snippet,hit.match_count]
   })]);
   const expandSig=[...groupExpandOverrides.entries()].map(([k,v])=>k+'='+(v?1:0)).sort().join(',');
-  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+groupQuickFilter+'#'+selectedGroupId+'#'+hostFilter+'#'+statusFilter+'#'+recentKey+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+[...collapsedGroups].join(',')+'#'+expandSig+'#'+ordinary.map(x=>[x.session_id,x.is_draft_creating?1:0,x.provider,x.project_name,x.project_root,x.title,x.custom_title||'',x.group_id||'',x.group_name||'',x.topic_key||'',x.topic_title||'',x.source_kind||'',x.summary_one_liner||'',x.source_url||'',x.cwd,x.status,hasActiveAsyncWatch(x),isRunningListTask(x),typeof taskWatchBadge==='function'?JSON.stringify(taskWatchBadge(x)):'',typeof taskDeployCallbackBadge==='function'?JSON.stringify(taskDeployCallbackBadge(x)):'',x.handoff_report_pending===true?(x.deploy_callback||x.worktree?.deploy_callback)?.batch_seq??true:false,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.pending_questions?.length,x.needs_input,x.standby_until||0,x.unread,x.unread_viewed?1:0,x.last_activity_at||x.updated_at||x.created_at,x.prompt_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof worktreeRowSignature==='function'?worktreeRowSignature(x):'',typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)+':'+(x.team.final_gate_state?.status||'')):''].join(':')).join('|')+'@'+(ordinary.some(task=>task.session_id===selected)?selected:'')+'#'+(typeof draft==='undefined'?'':draft?.id||'')+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'')+'#'+excludedArchivedAll+':'+excludedArchivedByHost+':'+(archivedLoadingNow?1:0);
+  const signature=(tasksLoadingNow?'loading#':'ready#')+listMode+'#'+groupQuickFilter+'#'+selectedGroupId+'#'+hostFilter+'#'+statusFilter+'#'+recentKey+'#'+taskSearchQuery+'#'+[...collapsedProjects].join(',')+'#'+[...collapsedGroups].join(',')+'#'+expandSig+'#'+ordinary.map(x=>[x.session_id,x.is_draft_creating?1:0,x.provider,x.project_name,x.project_root,x.title,x.custom_title||'',x.group_id||'',x.group_name||'',x.topic_key||'',x.topic_title||'',x.source_kind||'',x.summary_one_liner||'',x.source_url||'',x.cwd,x.status,hasActiveAsyncWatch(x),isRunningListTask(x),typeof taskWatchBadge==='function'?JSON.stringify(taskWatchBadge(x)):'',typeof taskDeployCallbackBadge==='function'?JSON.stringify(taskDeployCallbackBadge(x)):'',x.handoff_report_pending===true?(x.deploy_callback||x.worktree?.deploy_callback)?.batch_seq??true:false,x.status_pending,x.needs_approval,x.pending_approvals||0,x.permission_tier||'',x.permission_override||'',x.awaiting,x.pending_questions?.length,x.needs_input,x.standby_until||0,x.unread,x.unread_viewed?1:0,x.last_activity_at||x.updated_at||x.created_at,x.prompt_at,x.subagent_activity_at||0,x.last_turn_tokens,x.last_turn_duration_ms,x.last_error,x.board_archived,x.pinned?1:0,x.pinned_at||0,typeof worktreeRowSignature==='function'?worktreeRowSignature(x):'',typeof runningStaleSeconds==='function'?Math.floor(runningStaleSeconds(x,Date.now(),typeof latestServerMessageMs==='function'?latestServerMessageMs(x):0)/60):0,x.team?.enabled?(x.team.status+':'+(x.team.active_role_id||'')+':'+(x.team.roles?.length||0)+':'+(x.team.final_gate_state?.status||'')+':'+(x.team.checkpoint?.kind||'')):''].join(':')).join('|')+'@'+(ordinary.some(task=>task.session_id===selected)?selected:'')+'#'+(typeof draft==='undefined'?'':draft?.id||'')+'#'+showArchived+'#'+(rowTitleEditSessionId||'')+'#'+(typeof Tatai!=='undefined'&&Tatai.capabilities?Tatai.capabilities.get().pin:'')+'#'+excludedArchivedAll+':'+excludedArchivedByHost+':'+(archivedLoadingNow?1:0);
   const pendingSignature=JSON.stringify([pendingIntegrators.map(task=>[
     task.session_id,task.provider,task.project_name,task.project_root,taskGroupId(task),task.group_name,
     task.status,task.needs_approval,task.pending_approvals,task.awaiting,task.pending_questions?.length,
@@ -44105,6 +44142,28 @@ function optimisticNode(item){
 // Rendering the conversation, from the cache or the board, and marking sessions read.
 
 let pendingCacheLoad=null;
+let autoOlderBackfillState={id:null,generation:null,count:0};
+function scheduleAutoOlderBackfill(preserveViewport=false,prependOlder=false){
+  const generation=typeof selectionGeneration==='undefined'?null:selectionGeneration;
+  if(autoOlderBackfillState.id!==selected||autoOlderBackfillState.generation!==generation){
+    autoOlderBackfillState={id:selected,generation,count:0};
+  }
+  const state=autoOlderBackfillState;
+  const canBackfill=()=>selected&&selected===state.id&&generation===(typeof selectionGeneration==='undefined'?null:selectionGeneration)
+    &&typeof hasOlderMessages!=='undefined'&&hasOlderMessages
+    &&!(typeof loadingOlderMessages!=='undefined'&&loadingOlderMessages)
+    &&!(typeof olderMessagesError!=='undefined'&&olderMessagesError)
+    &&!(typeof syncFailed!=='undefined'&&syncFailed)&&serverMessages.length>0&&state.count<3;
+  if((preserveViewport&&!prependOlder)||!canBackfill()||typeof requestAnimationFrame!=='function')return;
+  requestAnimationFrame(()=>{
+    if(autoOlderBackfillState!==state||!canBackfill()||(lastConversationRender?.preserveViewport&&!prependOlder))return;
+    const view=$('conversation');
+    if(view?.clientHeight>0&&view.scrollHeight<=view.clientHeight+48){
+      state.count++;
+      requestOlderConversationMessages();
+    }
+  });
+}
 const CACHE_LOADING_GRACE_MS=100;
 let conversationLoadingTimer=null;
 
@@ -45056,6 +45115,7 @@ function renderConversation(opts = {}){
   else conversationScroller.afterRender({preserveViewport,hasNewMessages});
   if(opts.windowReset!==true&&opts.prependOlder!==true)scrollToPendingWorktreeBatch();
   if(typeof applyChatSearch==='function')applyChatSearch({preserveIndex:true,scroll:false});
+  scheduleAutoOlderBackfill(preserveViewport,opts.prependOlder===true);
 }
 
 // Loading/retry changes need only a button update, not a transcript signature scan.
@@ -45353,6 +45413,8 @@ function flushPendingViewedSync(){
 }
 
 function markRead(id,{quiet=false,redraw=true}={}){
+  const heldTask=tasks.find(item=>item.session_id===id);
+  if(heldTask?._unreadPrefetchHeld&&typeof releaseUnreadPrefetchHold==='function')releaseUnreadPrefetchHold(readScope(),id,heldTask.content_stamp,{cached:false});
   const task=tasks.find(item=>item.session_id===id);
   if(!id||!task)return Promise.resolve(false);
   const scope=readScope(),key=scope+id;
@@ -45414,6 +45476,24 @@ function markRead(id,{quiet=false,redraw=true}={}){
 // One conversation request at a time, so replies can never land out of order; a request made meanwhile runs right after.
 let messagesInflightTarget=null;
 let recentRemoteMessageRead=null;
+let staleStampRetryState=null;
+function scheduleStaleStampRetry(id,stamp,epoch,generation){
+  const previous=staleStampRetryState;
+  if(!previous||previous.id!==id||previous.stamp!==stamp||previous.epoch!==epoch||previous.generation!==generation){
+    if(previous?.timer)clearTimeout(previous.timer);
+    staleStampRetryState={id,stamp,epoch,generation,count:0,timer:null};
+  }
+  const state=staleStampRetryState;
+  if(state.timer!==null||state.count>=2)return;
+  state.count++;
+  state.timer=setTimeout(()=>{
+    state.timer=null;
+    if(staleStampRetryState!==state||selected!==id||selectionGeneration!==generation||prefetchComputerEpoch()!==epoch)return;
+    if(tasks.find(task=>task.session_id===id)?.content_stamp!==stamp||shownStamp===stamp)return;
+    void refreshMessages();
+  },500);
+  state.timer?.unref?.();
+}
 let syncRetryTimer=null,syncRetryDelay=0;
 const SYNC_RETRY_BASE_MS=2000,SYNC_RETRY_MAX_MS=15000;
 
@@ -45658,7 +45738,7 @@ async function loadMessages(){
       if(typeof messagesLoading!=='undefined')messagesLoading=true;
       showSync();
       const timeoutMs=(typeof boardBase!=='undefined'&&boardBase)||isRemoteBoardTransport()?25000:15000;
-      data=await fetchConversationMessages(id,have,shownRevision,shownStamp,{windowStart:prevWindowStart},path=>fetchBoardJson(path,{signal:controller.signal,priority:'high'},timeoutMs));
+      data=await fetchConversationMessages(id,have,shownRevision,shownStamp,{windowStart:prevWindowStart},path=>fetchBoardJson(path,{signal:controller.signal,priority:'high',expectedStamp:target.stamp},timeoutMs));
     }
     if(controller.signal.aborted||(typeof isCurrentComputerEpoch==='function'&&!isCurrentComputerEpoch(epoch)))return;
     if(selected!==id||generation!==selectionGeneration)return;const merged=mergeMessages(serverMessages,data,typeof serverWindowStart==='number'?serverWindowStart:prevWindowStart); // kept on one line: tests/test_conversation_scroll.cjs matches this text
@@ -45673,9 +45753,13 @@ async function loadMessages(){
       messagesAgain=true;
       return
     }
-    if(isRemoteBoardTransport())recentRemoteMessageRead={id,stamp:target.stamp,epoch,generation,at:Date.now()};
+    if(data.stamp&&(!target.stamp||data.stamp===target.stamp)){
+      if(isRemoteBoardTransport())recentRemoteMessageRead={id,stamp:data.stamp,epoch,generation,at:Date.now()};
+    }else if(data.stamp&&target.stamp&&data.stamp!==target.stamp){
+      scheduleStaleStampRetry(id,target.stamp,epoch,generation);
+    }
     if(typeof olderMessagesError==='string')olderMessagesError='';
-    if(refreshAfterPrefetch)messagesAgain=true;
+    if(refreshAfterPrefetch)scheduleStaleStampRetry(id,currentTask()?.content_stamp,epoch,generation);
     const nextWindowStart=messageResponseWindowStart(data,prevWindowStart,prevMessages.length);
     const nextTotal=data.total??nextWindowStart+merged.length;
     const windowReset=data.window_reset===true||(prevMessages.length>0&&nextWindowStart>=prevWindowStart+prevMessages.length)
@@ -45840,7 +45924,6 @@ function showSync(){
 const inflightPrefetches=new Map();
 const completedPrefetchQueues=new Map();
 const CONVERSATION_PREFETCH_LIMIT=32;
-const RECENT_HISTORY_PREFETCH_LIMIT=24;
 const REMOTE_PREFETCH_LIMIT=8;
 const REMOTE_OTHER_PREFETCH_LIMIT=4;
 const REMOTE_PREFETCH_CONCURRENCY=2;
@@ -45848,6 +45931,111 @@ const REMOTE_RUNNING_PREFETCH_COOLDOWN_MS=9000;
 const remoteRunningPrefetchedAt=new Map();
 const LOCAL_PREFETCH_CONCURRENCY=3;
 let prefetchEpoch=null,prefetchAgain=false;
+
+// Badge visibility follows a fresh local snapshot, with a bounded fail-open grace period.
+const UNREAD_PREFETCH_HOLD_MAX_TASKS=8,UNREAD_PREFETCH_HOLD_MAX_MS=3500;
+const unreadPrefetchHolds=new Map(),releasedUnreadHolds=new Map();
+let unreadHoldEpoch=null,unreadHoldWorkers=0;
+function clearUnreadPrefetchHold(key){
+  const hold=unreadPrefetchHolds.get(key);
+  if(hold)clearTimeout(hold.timer);
+  unreadPrefetchHolds.delete(key);
+}
+function syncUnreadPrefetchHoldScope(scope){
+  const epoch=prefetchComputerEpoch();
+  if(unreadHoldEpoch!==epoch){
+    for(const key of unreadPrefetchHolds.keys())clearUnreadPrefetchHold(key);
+    releasedUnreadHolds.clear();
+    unreadHoldEpoch=epoch;
+  }
+  for(const [key,hold] of unreadPrefetchHolds)if(hold.scope!==scope)clearUnreadPrefetchHold(key);
+}
+function isUnreadPrefetchHeld(id,compIdOrScope=activeConversationCacheScope()){
+  const scope=compIdOrScope===activeConversationCacheScope()||String(compIdOrScope).startsWith('pc:')?compIdOrScope
+    :typeof computerCacheScope==='function'?computerCacheScope(compIdOrScope):compIdOrScope;
+  const hold=unreadPrefetchHolds.get(scope+id);
+  return !!hold&&hold.epoch===prefetchComputerEpoch();
+}
+function releaseUnreadPrefetchHold(scope,id,stamp,{cached=false}={}){
+  const key=scope+id,hold=unreadPrefetchHolds.get(key);
+  if(!hold||hold.stamp!==stamp)return;
+  clearUnreadPrefetchHold(key);
+  if(hold.epoch!==prefetchComputerEpoch()||scope!==activeConversationCacheScope())return;
+  if(!cached)releasedUnreadHolds.set(key,stamp);
+  const task=tasks.find(task=>task.session_id===id);
+  if(task?.content_stamp!==stamp||task._unreadPrefetchHeld!==true)return;
+  task.unread=true;
+  delete task._unreadPrefetchHeld;
+  if(typeof syncRunningRecentFinished==='function')syncRunningRecentFinished();
+  if(typeof syncActiveComputerMetrics==='function')syncActiveComputerMetrics();
+  if(typeof renderList==='function')renderList();
+}
+function applyUnreadPrefetchHolds(items,{scope=activeConversationCacheScope(),authoritative}={}){
+  syncUnreadPrefetchHoldScope(scope);
+  if(authoritative!==true||(typeof isShareGuest==='function'&&isShareGuest())
+    ||typeof messageCache==='undefined'||!messageCache?.peek||!messageCache?.load)return items;
+  for(const [key,stamp] of releasedUnreadHolds){
+    const task=items.find(task=>scope+task?.session_id===key);
+    if(!task||!task.unread||task.content_stamp!==stamp)releasedUnreadHolds.delete(key);
+  }
+  const eligible=task=>task?.unread&&!task.unread_viewed&&!task.board_archived&&task.is_repo_integrator!==true
+    &&task.session_id!==selected&&task.content_stamp
+    &&!(typeof isRunning==='function'?isRunning(task):task.status==='running'||task.status==='starting'||task.status==='launching'||task.team?.status==='running')
+    &&!hasFreshPrefetch(task,messageCache.peek(task.session_id))
+    &&releasedUnreadHolds.get(scope+task.session_id)!==task.content_stamp;
+  const candidates=items.filter(eligible).sort((a,b)=>prefetchActivity(b)-prefetchActivity(a)).slice(0,UNREAD_PREFETCH_HOLD_MAX_TASKS);
+  const held=new Set(candidates.map(task=>task.session_id));
+  for(const [key,hold] of unreadPrefetchHolds){
+    const task=items.find(task=>task?.session_id===hold.id);
+    if(!held.has(hold.id)||task?.content_stamp!==hold.stamp)clearUnreadPrefetchHold(key);
+  }
+  return items.map(task=>{
+    if(!held.has(task?.session_id))return task;
+    const key=scope+task.session_id;
+    if(!unreadPrefetchHolds.has(key)){
+      const hold={id:task.session_id,scope,stamp:task.content_stamp,epoch:prefetchComputerEpoch(),timer:null};
+      hold.timer=setTimeout(()=>releaseUnreadPrefetchHold(scope,hold.id,hold.stamp,{cached:false}),UNREAD_PREFETCH_HOLD_MAX_MS);
+      hold.timer?.unref?.();
+      unreadPrefetchHolds.set(key,hold);
+    }
+    return {...task,unread:false,_unreadPrefetchHeld:true};
+  });
+}
+function kickUnreadPrefetchHolds(){
+  const scope=activeConversationCacheScope();
+  syncUnreadPrefetchHoldScope(scope);
+  for(const hold of unreadPrefetchHolds.values()){
+    if(unreadHoldWorkers>=2)break;
+    if(hold.job)continue;
+    unreadHoldWorkers++;
+    hold.job=(async()=>{
+      try{
+        const task=tasks.find(task=>task.session_id===hold.id);
+        if(!task||task.content_stamp!==hold.stamp)return;
+        const cached=await waitForMessageSource(Promise.resolve(messageCache.load(hold.id)),null,messageCacheWaitMs());
+        if(unreadPrefetchHolds.get(scope+hold.id)!==hold||hold.epoch!==prefetchComputerEpoch())return;
+        if(hasFreshPrefetch(task,cached)){
+          releaseUnreadPrefetchHold(scope,hold.id,hold.stamp,{cached:true});
+          return;
+        }
+        const data=await prefetchSession(task,{unreadHold:true});
+        if(data&&data.stamp!==hold.stamp&&!hasFreshPrefetch(task,messageCache.peek(hold.id))){
+          await new Promise(resolve=>setTimeout(resolve,400));
+          if(unreadPrefetchHolds.get(scope+hold.id)===hold&&hold.epoch===prefetchComputerEpoch()
+            &&tasks.find(task=>task.session_id===hold.id)?.content_stamp===hold.stamp){
+            await prefetchSession(task,{unreadHold:true});
+          }
+        }
+      }catch(e){}finally{
+        unreadHoldWorkers--;
+        if(unreadPrefetchHolds.get(scope+hold.id)===hold){
+          releaseUnreadPrefetchHold(scope,hold.id,hold.stamp,{cached:hasFreshPrefetch({content_stamp:hold.stamp},messageCache.peek(hold.id))});
+        }
+        kickUnreadPrefetchHolds();
+      }
+    })();
+  }
+}
 
 function isRemoteBoardTransport(){
   return typeof Tatai!=='undefined'&&Boolean(Tatai.net?.isRelay||Tatai.computers?.isActiveRemote?.())
@@ -45883,6 +46071,8 @@ function cancelMessagePrefetch(entry){
 }
 
 function cancelOtherMessagePrefetches(id,{intentOnly=false,keepStamp}={}){
+  // select() enters here before changing selected; release the badge without cancelling its shared read.
+  if(!intentOnly&&id)releaseUnreadPrefetchHold(activeConversationCacheScope(),id,keepStamp,{cached:false});
   const keep=prefetchSessionKey(id),epoch=prefetchComputerEpoch();
   for(const entry of inflightPrefetches.values()){
     if(entry.key===keep&&entry.epoch===epoch){
@@ -45899,13 +46089,14 @@ function canPrefetchRemoteDelta(task,cached){
 }
 
 function prefetchSession(task,{scheduled=false,incrementalOnly=false,canRequest=()=>true,
-  claimRequest=()=>true,intent=false}={}){
+  claimRequest=()=>true,intent=false,unreadHold=false}={}){
   const id=task.session_id,stamp=task.content_stamp;
   const key=prefetchSessionKey(id),epoch=prefetchComputerEpoch();
   const completed=pendingCompletedPrefetches();
   const inflight=findInflightPrefetch(id,stamp);
   if(inflight){
     if(intent)inflight.intent=true;
+    if(unreadHold)inflight.unreadHold=true;
     return inflight.promise
   }
   const previous=inflightPrefetches.get(key);
@@ -45917,17 +46108,18 @@ function prefetchSession(task,{scheduled=false,incrementalOnly=false,canRequest=
   if(hasFreshPrefetch(task,peeked)){
     messageCache.setSource?.(id,source);
     completed.delete(id);
+    releaseUnreadPrefetchHold(activeConversationCacheScope(),id,stamp,{cached:true});
     return
   }
   const prefetchScope=scheduled&&source==='prefetch'&&!messageCache.openedAt?.(id)?activeConversationCacheScope():undefined;
   const releaseSlot=prefetchScope!==undefined&&!peeked?messageCache.reservePrefetchSlot?.(prefetchScope):undefined;
   if(releaseSlot===null)return;
   const controller=typeof AbortController==='function'?new AbortController():null;
-  const entry={key,epoch,stamp,controller,intent,foreground:false,promise:null};
+  const entry={key,epoch,stamp,controller,intent,unreadHold,foreground:false,promise:null};
   inflightPrefetches.set(key,entry);
   const signal=controller?.signal;
   const isCurrent=()=>!signal?.aborted&&epoch===prefetchComputerEpoch()&&key===prefetchSessionKey(id)&&inflightPrefetches.get(key)===entry;
-  const userInitiated=()=>entry.foreground||entry.intent;
+  const userInitiated=()=>entry.foreground||entry.intent||entry.unreadHold;
   const canFetch=()=>isCurrent()&&(userInitiated()||canRequest());
   const mustUseDelta=()=>incrementalOnly&&!userInitiated();
   const fetchMessages=async path=>{
@@ -45939,7 +46131,7 @@ function prefetchSession(task,{scheduled=false,incrementalOnly=false,canRequest=
       signal?.addEventListener('abort',stop,{once:true});
       if(signal?.aborted)stop();
     });
-    try{return await Promise.race([fetchBoardJson(path,{signal,priority:userInitiated()?'high':'low',background:!userInitiated(),brokerWatch:false}),aborted])}
+    try{return await Promise.race([fetchBoardJson(path,{signal,priority:(entry.foreground||entry.intent)?'high':(entry.unreadHold?'normal':'low'),background:!userInitiated(),brokerWatch:false,expectedStamp:stamp}),aborted])}
     catch(e){if(signal?.aborted)return null;throw e}
     finally{signal?.removeEventListener('abort',stop)}
   };
@@ -45954,6 +46146,7 @@ function prefetchSession(task,{scheduled=false,incrementalOnly=false,canRequest=
       const cached=loaded?.cached;
       if(hasFreshPrefetch(task,cached)){
         if(tasks.find(t=>t.session_id===id)?.content_stamp===stamp)completed.delete(id);
+        releaseUnreadPrefetchHold(activeConversationCacheScope(),id,stamp,{cached:true});
         return null
       }
       const old=cached?.messages||[];
@@ -45981,6 +46174,10 @@ function prefetchSession(task,{scheduled=false,incrementalOnly=false,canRequest=
       return {...data,unchanged:false,window_reset:true,start:nextWindowStart,window_start:nextWindowStart,has_more:data.has_more??nextWindowStart>0,messages:merged}
     }catch(e){return null}
     finally{
+      if(epoch===prefetchComputerEpoch()&&key===prefetchSessionKey(id)
+        &&(!entry.unreadHold||hasFreshPrefetch(task,messageCache.peek(id)))){
+        releaseUnreadPrefetchHold(activeConversationCacheScope(),id,stamp,{cached:hasFreshPrefetch(task,messageCache.peek(id))});
+      }
       releaseSlot?.();
       if(inflightPrefetches.get(key)===entry)inflightPrefetches.delete(key)
     }
@@ -46003,7 +46200,7 @@ function prefetchActivity(task){
 }
 
 function isPriorityCompletedPrefetch(task,completed=pendingCompletedPrefetches()){
-  return task.status==='completed'&&(task.unread||completed.has(task.session_id)||prefetchActivity(task)>Date.now()/1000-120)
+  return task.status==='completed'&&(task.unread||task._unreadPrefetchHeld)
 }
 
 function hasFreshPrefetch(task,cached){
@@ -46011,8 +46208,8 @@ function hasFreshPrefetch(task,cached){
 }
 
 function prefetchPriority(task,completed=pendingCompletedPrefetches(),scope=activeConversationCacheScope()){
-  if(task.unread||isPriorityCompletedPrefetch(task,completed))return 0;
-  if(messageCache.openedAt?.(task.session_id,scope)||isActiveConversation(task))return 1;
+  if(task.unread||task._unreadPrefetchHeld||isPriorityCompletedPrefetch(task,completed))return 0;
+  if(isActiveConversation(task))return 1;
   return 2
 }
 
@@ -46047,27 +46244,26 @@ async function prefetchConversations(completedIds=[]){
       while(canContinue()&&foregroundMessagesBusy())await foregroundMessagesBusy();
       if(!canContinue())break;
       if(prefetchAgain)continue;
-      const byPriority=[[],[],[]];
+      const byPriority=[[],[]];
       const available=new Set();
       for(const task of tasks){
         if(!task?.session_id||task.session_id===selected||task.board_archived)continue;
         available.add(task.session_id);
-        if(!task.content_stamp)continue;
+        // Held unread snapshots belong exclusively to the bounded hold worker pool.
+        if(isUnreadPrefetchHeld(task.session_id)||!task.content_stamp)continue;
         const cached=messageCache.peek?.(task.session_id);
         if(hasFreshPrefetch(task,cached))completed.delete(task.session_id);
         const priority=prefetchPriority(task,completed);
-        if(remote&&priority!==0&&!canPrefetchRemoteDelta(task,cached))continue;
+        if(priority===2)continue;
         if(remote&&priority===1&&running(task)&&cached&&
           remoteRunningPrefetchedAt.has(prefetchSessionKey(task.session_id)))continue;
-        if(priority!==2||task.status==='completed')byPriority[priority].push(task);
+        byPriority[priority].push(task);
       }
       for(const id of completed)if(!available.has(id))completed.delete(id);
       const priorityActivity=task=>Math.max(messageCache.openedAt?.(task.session_id)||0,prefetchActivity(task)*1000);
       byPriority[0].sort((a,b)=>Number(completed.has(b.session_id))-Number(completed.has(a.session_id))
         ||prefetchActivity(b)-prefetchActivity(a));
       byPriority[1].sort((a,b)=>priorityActivity(b)-priorityActivity(a));
-      const recentOrder=typeof promptTime==='function'?promptTime:prefetchActivity;
-      byPriority[2].sort((a,b)=>recentOrder(b)-recentOrder(a)||a.session_id.localeCompare(b.session_id));
       for(const [priority,group] of byPriority.entries()){
         if(!remaining||!canRequest())break;
         const canStart=()=>remaining>0&&(!remote||priority===0||remoteOther>0)&&canRequest();
@@ -46078,21 +46274,17 @@ async function prefetchConversations(completedIds=[]){
           return true
         };
         let batch=group;
-        if(priority===2){
-          const ordinarySlots=messageCache.prefetchSlots?.(activeConversationCacheScope())??RECENT_HISTORY_PREFETCH_LIMIT;
-          const completedSlots=byPriority[0].filter(task=>!messageCache.openedAt?.(task.session_id)&&!isActiveConversation(task)).length;
-          batch=group.slice(0,Math.min(RECENT_HISTORY_PREFETCH_LIMIT,Math.max(0,ordinarySlots-completedSlots)));
-        }
         let next=0;
         async function worker(){
           while(next<batch.length&&canStart()&&!prefetchAgain){
             const candidate=batch[next++];
             const task=tasks.find(t=>t.session_id===candidate.session_id);
             if(task?.content_stamp===candidate.content_stamp&&task.session_id!==selected&&!task.board_archived
+              &&!isUnreadPrefetchHeld(task.session_id)
               &&!hasFreshPrefetch(task,messageCache.peek?.(task.session_id))){
               const key=prefetchSessionKey(task.session_id);
               const result=await prefetchSession(task,{
-                scheduled:true,incrementalOnly:remote&&(priority!==0||!task.unread),canRequest,claimRequest,
+                scheduled:true,incrementalOnly:remote&&priority===1&&!!messageCache.peek?.(task.session_id)?.messages?.length&&messageCache.peek(task.session_id).revision>=0,canRequest,claimRequest,
               });
               if(result&&remote&&running(task)&&canContinue()&&task.session_id!==selected){
                 remoteRunningPrefetchedAt.set(key,Date.now())
@@ -47601,7 +47793,12 @@ function saveSessionListSnapshot(installedHosts=null){
   let list=typeof teamGateSnapshotTasks==='function'?teamGateSnapshotTasks(tasks):tasks;
   if(typeof archiveSnapshotTasks==='function')list=archiveSnapshotTasks(list);
   else if(typeof confirmedReadSnapshot==='function')list=list.map(task=>confirmedReadSnapshot(task));
-  list=list.filter(task=>task&&!task.is_draft_creating);
+  list=list.filter(task=>task&&!task.is_draft_creating).map(task=>{
+    if(!task._unreadPrefetchHeld)return task;
+    const snapshot={...task,unread:true};
+    delete snapshot._unreadPrefetchHeld;
+    return snapshot;
+  });
   boardSnapshotCache.save(typeof activeComputerScope==='function'?activeComputerScope():'',{tasks:list,selected,installedHosts});
 }
 
@@ -47716,6 +47913,8 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false,forceIncludeArchived
     if(typeof syncScopedSessionReads==='function')syncScopedSessionReads();
     tasks=typeof applySessionListOverrides==='function'?applySessionListOverrides(rawSessions,{startedAt}):rawSessions;
     if(typeof applySessionListOverrides!=='function'&&typeof applyMarkedReadStamps==='function')tasks=applyMarkedReadStamps(tasks,undefined,true,startedAt);
+    if(typeof applyUnreadPrefetchHolds==='function')tasks=applyUnreadPrefetchHolds(tasks,{authoritative:true});
+    if(typeof kickUnreadPrefetchHolds==='function')kickUnreadPrefetchHolds();
     if(typeof applyPendingNewSessions==='function')tasks=applyPendingNewSessions(tasks);
     if(typeof hydrateTasksWithTeamDetails==='function')hydrateTasksWithTeamDetails(tasks);
     if(typeof applyPendingTeamGateRulings==='function')tasks=applyPendingTeamGateRulings(tasks,myEpoch);
@@ -50169,10 +50368,11 @@ function worktreeBlockedIntegration(state,autoMerge,targetBranch,blocker,blocked
   viewBusySession,lockAction,manualMerge){
   const gateReason=Object.hasOwn(WORKTREE_GATE_BLOCKERS,blocker)?WORKTREE_GATE_BLOCKERS[blocker]:'';
   const reason=gateReason||autoMerge.message||WORKTREE_BLOCKERS[blocker]||'请检查主仓状态后手动合并。';
+  const gateBlockedPause=['deterministic_gate_pause','orchestration_review_required'].includes(state.task.team?.checkpoint?.kind);
   const pausedCheckpoint=blocker==='turn_paused'&&(state.task.team?.status==='paused_checkpoint'||!!state.task.team?.checkpoint);
   const banner=worktreeNode('div','','worktree-alert worktree-auto-merge-blocked'+(pausedCheckpoint?' worktree-lifecycle-neutral':''));
   const text=pausedCheckpoint
-    ?'本轮已暂停，暂缓自动合回 '+targetBranch+'。正在等待下方确认放行，放行并收尾后将恢复自动合回。'
+    ?gateBlockedPause?'交付门禁受阻：'+(state.task.team?.checkpoint?.reason||'需补齐审查或修复阻塞项')+'。按卡点修复并重试后将恢复自动合回。':'本轮已暂停，暂缓自动合回 '+targetBranch+'。正在等待下方确认放行，放行并收尾后将恢复自动合回。'
     :'自动合回 '+targetBranch+' 受阻。'+worktreeBusyMergeReason(reason,busyPeer);
   const explanation=worktreeNode('div',text);
   explanation.setAttribute('role',pausedCheckpoint?'status':'alert');

@@ -302,6 +302,7 @@ function taskStatusLabel(task,detail=false){
     return pending?base+' · '+pending:base
   }
   if(task?.is_draft_creating||task?.status==='launching')return '创建中…';
+  if(task?.team?.status==='paused_checkpoint'&&['deterministic_gate_pause','orchestration_review_required'].includes(task.team.checkpoint?.kind))return '交付门禁受阻';
   if(task?.needs_approval)return uiText('status.needsApproval','待审批');
   if(task?.awaiting==='question'||task?.pending_questions?.length)return uiText('status.awaitingQuestion','待回答');
   if(task?.team?.status==='paused_checkpoint'){

@@ -1,6 +1,28 @@
 // Rendering the conversation, from the cache or the board, and marking sessions read.
 
 let pendingCacheLoad=null;
+let autoOlderBackfillState={id:null,generation:null,count:0};
+function scheduleAutoOlderBackfill(preserveViewport=false,prependOlder=false){
+  const generation=typeof selectionGeneration==='undefined'?null:selectionGeneration;
+  if(autoOlderBackfillState.id!==selected||autoOlderBackfillState.generation!==generation){
+    autoOlderBackfillState={id:selected,generation,count:0};
+  }
+  const state=autoOlderBackfillState;
+  const canBackfill=()=>selected&&selected===state.id&&generation===(typeof selectionGeneration==='undefined'?null:selectionGeneration)
+    &&typeof hasOlderMessages!=='undefined'&&hasOlderMessages
+    &&!(typeof loadingOlderMessages!=='undefined'&&loadingOlderMessages)
+    &&!(typeof olderMessagesError!=='undefined'&&olderMessagesError)
+    &&!(typeof syncFailed!=='undefined'&&syncFailed)&&serverMessages.length>0&&state.count<3;
+  if((preserveViewport&&!prependOlder)||!canBackfill()||typeof requestAnimationFrame!=='function')return;
+  requestAnimationFrame(()=>{
+    if(autoOlderBackfillState!==state||!canBackfill()||(lastConversationRender?.preserveViewport&&!prependOlder))return;
+    const view=$('conversation');
+    if(view?.clientHeight>0&&view.scrollHeight<=view.clientHeight+48){
+      state.count++;
+      requestOlderConversationMessages();
+    }
+  });
+}
 const CACHE_LOADING_GRACE_MS=100;
 let conversationLoadingTimer=null;
 
@@ -952,6 +974,7 @@ function renderConversation(opts = {}){
   else conversationScroller.afterRender({preserveViewport,hasNewMessages});
   if(opts.windowReset!==true&&opts.prependOlder!==true)scrollToPendingWorktreeBatch();
   if(typeof applyChatSearch==='function')applyChatSearch({preserveIndex:true,scroll:false});
+  scheduleAutoOlderBackfill(preserveViewport,opts.prependOlder===true);
 }
 
 // Loading/retry changes need only a button update, not a transcript signature scan.
@@ -1249,6 +1272,8 @@ function flushPendingViewedSync(){
 }
 
 function markRead(id,{quiet=false,redraw=true}={}){
+  const heldTask=tasks.find(item=>item.session_id===id);
+  if(heldTask?._unreadPrefetchHeld&&typeof releaseUnreadPrefetchHold==='function')releaseUnreadPrefetchHold(readScope(),id,heldTask.content_stamp,{cached:false});
   const task=tasks.find(item=>item.session_id===id);
   if(!id||!task)return Promise.resolve(false);
   const scope=readScope(),key=scope+id;

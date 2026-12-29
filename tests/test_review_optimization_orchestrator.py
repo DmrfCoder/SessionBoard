@@ -1533,5 +1533,92 @@ class ArchiveEntryPreflightRegressionTests(_ReviewOptTestCase):
         self.assertEqual(replies[0]['meta']['turn_metrics']['duration_ms'], 20)
 
 
+class BranchAttributionAndBlockerTests(_ReviewOptTestCase):
+    def test_merge_excludes_clean_upstream_and_keeps_conflict_even_ours(self):
+        for resolution in ('manual', 'ours', 'theirs'):
+            with self.subTest(resolution=resolution):
+                repo = self.workspace / resolution
+                repo.mkdir()
+                _git(repo, 'init', '-q', '-b', 'main')
+                (repo / 'conflict.py').write_text('base\n')
+                _git(repo, 'add', '.')
+                _git(repo, 'commit', '-qm', 'base')
+                base = _git(repo, 'rev-parse', 'HEAD')
+                _git(repo, 'checkout', '-qb', 'feature')
+                for name in ('branch_a.py', 'branch_b.py'):
+                    (repo / name).write_text('feature\n')
+                (repo / 'conflict.py').write_text('ours\n')
+                _git(repo, 'add', '.')
+                _git(repo, 'commit', '-qm', 'feature')
+                _git(repo, 'checkout', '-q', 'main')
+                for i in range(5):
+                    (repo / f'upstream_{i}.py').write_text('upstream\n')
+                (repo / 'conflict.py').write_text('theirs\n')
+                _git(repo, 'add', '.')
+                _git(repo, 'commit', '-qm', 'upstream')
+                _git(repo, 'checkout', '-q', 'feature')
+                merge = subprocess.run(['git', '-C', str(repo), 'merge', '--no-ff', 'main'],
+                                       capture_output=True, env=_git_env())
+                self.assertNotEqual(merge.returncode, 0)
+                (repo / 'conflict.py').write_text(resolution + '\n')
+                _git(repo, 'add', '.')
+                _git(repo, 'commit', '-qm', 'resolve')
+                files = team_orchestrator._git_changed_files_between(str(repo), base)
+                self.assertEqual(set(files), {'branch_a.py', 'branch_b.py', 'conflict.py'})
+                self.assertEqual(len(files), 3)
+                self.assertEqual(files, team_orchestrator._git_changed_files_between(str(repo), base))
+                # No merge in this range: retain the legacy two-point diff behavior.
+                self.assertEqual(team_orchestrator._git_changed_files_between(str(repo), 'HEAD', 'HEAD'), [])
+
+    def test_historical_temp_paths_do_not_enter_turn_or_step_review(self):
+        entries = [{'entry_kind': 'role_reply', 'seq': 2, 'meta': {
+            'changed_files': ['src/own.py', '/tmp/qa/probe.py'],
+            'external_changed_files': ['/var/folders/zz/T/layout.xml', '/projects/api.py'],
+        }}]
+        with patch.object(teams, 'list_ledger_entries', return_value=entries):
+            self.assertEqual(team_orchestrator._turn_changed_files_since('root', 1),
+                             ['src/own.py', '/projects/api.py'])
+        self.assertEqual(team_orchestrator._step_changed_files(entries[0]['meta']),
+                         ['src/own.py', '/projects/api.py'])
+
+    def test_both_pause_checkpoints_carry_structured_blockers(self):
+        for kind in ('deterministic_gate', 'orchestration_review'):
+            root_sid = 'blocker-' + kind
+            cfg, roles = self._init_tiered_session(root_sid)
+            cfg['max_hops'] = 8
+            if kind == 'orchestration_review':
+                teams.update_team_state(root_sid, async_review_state={
+                    'status': 'running', 'checked_files': ['src/own.py']})
+            summary = 'src/own.py 未覆盖独立审查'
+            items = [{'reason': summary, 'action_required': 'needs_execution'}]
+            captured = []
+            def record(board, sid, checkpoint, **kwargs):
+                captured.append(checkpoint)
+                return 'paused'
+            def executor(role, prompt, instruction):
+                return '完成修复。<tower-merge-to-main />', 'blocker-worker-' + kind
+            with patch.object(team_orchestrator, '_record_dynamic_pause_checkpoint', side_effect=record), \
+                 patch.object(team_orchestrator, '_maybe_schedule_async_code_review', return_value=None), \
+                 patch.object(team_orchestrator.runtime_bridge, 'settle_review_schedule'), \
+                 patch.object(team_orchestrator.runtime_bridge, 'closing_delivery_gate',
+                              return_value=(kind != 'orchestration_review', summary)), \
+                 patch.object(team_orchestrator, '_audit_closing_reply',
+                              return_value={'summary': summary, 'hard_issues': items, 'gate_verdict': 'REJECT'}
+                              if kind == 'deterministic_gate' else None), \
+                 patch.object(team_orchestrator, '_gate_rework_instruction', return_value='补齐审查'):
+                status = team_orchestrator._run_dynamic_flow(
+                    self.board, root_sid, cfg, roles['3-1'], '实现修复', user_goal='实现修复',
+                    turn_user_text='实现修复', worker_executor=executor, stop_event=Event())
+            self.assertEqual(status, 'paused')
+            self.assertEqual(len(captured), 1)
+            checkpoint = captured[0]
+            self.assertEqual(checkpoint['kind'], kind + ('_pause' if kind == 'deterministic_gate' else '_required'))
+            self.assertEqual(checkpoint['blocker_kind'], kind)
+            self.assertEqual(checkpoint['blocker_summary'], summary)
+            self.assertEqual(checkpoint['blocker_items'], items if kind == 'deterministic_gate' else ['src/own.py'])
+            for key in ('reason', 'pending_instruction', 'next_role_id', 'next_role_mention'):
+                self.assertIn(key, checkpoint)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -365,13 +365,62 @@ def _team_incremental_start(messages, index, *, include_previous=True):
     return index
 
 
-def _bounded_window_start(messages, end, size, max_size):
+def _is_folded_process_message(message):
+    """Match the conversation renderer's collapsed process records."""
+    if not isinstance(message, dict):
+        return False
+    if message.get('watch_silent_in_progress') is True or message.get('kind') == 'compaction':
+        return True
+    if message.get('worktree_conflict_child') is True or message.get('worktree_deploy_child') is True:
+        return True
+    meta = message.get('team_meta')
+    meta = meta if isinstance(meta, dict) else {}
+    team_kind = meta.get('kind')
+    checkpoint_kind = meta.get('checkpoint_kind') or message.get('checkpoint_kind')
+    visible_kinds = {'design_confirm', 'mode_divider', 'user_confirmation', 'error',
+                     'worktree_deploy_event', 'worktree_integration_event', 'async_review_alert',
+                     'stage_duration_notice', 'stage_budget_bypassed', 'l4_archive_blocked',
+                     'probe_wait_start', 'probe_wait_done', 'system_trigger'}
+    kinds = (message.get('kind'), team_kind)
+    if (message.get('role') == 'user' or message.get('asks_question')
+            or any(kind in visible_kinds for kind in kinds)
+            or ('checkpoint' in kinds and checkpoint_kind != 'service_restart')):
+        return False
+    if team_kind == 'checkpoint' and checkpoint_kind == 'service_restart':
+        return True
+    if team_kind in {'handoff', 'plan', 'system', 'probe_wait_rejected'}:
+        return True
+    if team_kind == 'gate' and (meta.get('gate_verdict') or message.get('gate_verdict')) in {'PASS', 'REJECT'}:
+        return True
+    if team_kind == 'role_live' and (message.get('phase') != 'final_answer' or meta.get('is_intermediate') is True):
+        return True
+    if (not team_kind or team_kind == 'role_reply') and meta.get('is_intermediate') is True:
+        return True
+    return message.get('role') == 'assistant' and (
+        message.get('tool_only') is True or
+        (message.get('phase') not in (None, '', 'final_answer') and not team_kind))
+
+
+def _bounded_window_start(messages, end, size, max_size, *, visible_floor=False):
     start = max(0, end - size)
     if start == end:
         return start
     for index in range(start, max(0, end - max_size) - 1, -1):
         if _window_turn_boundary(messages[index]):
-            return index
+            start = index
+            break
+    if visible_floor:
+        visible = sum(not _is_folded_process_message(m) for m in messages[start:end])
+        min_visible = min(size, 6)
+        if visible < min_visible and start > 0:
+            lower = max(0, end - max(max_size, min(size * 6, 240)))
+            while start > lower and visible < min_visible:
+                start -= 1
+                visible += not _is_folded_process_message(messages[start])
+            for index in range(start, lower - 1, -1):
+                if _window_turn_boundary(messages[index]):
+                    start = index
+                    break
     return start
 
 
@@ -380,8 +429,9 @@ def transcript_tail_window(data, tail, *, max_tail=None, align_turn=True):
     messages = data.get('messages') or []
     total = len(messages)
     tail = max(1, int(tail))
+    visible_floor = max_tail is None
     max_tail = min(max(tail * 2, tail), 120) if max_tail is None else max(tail, int(max_tail))
-    start = (_bounded_window_start(messages, total, tail, max_tail) if align_turn
+    start = (_bounded_window_start(messages, total, tail, max_tail, visible_floor=visible_floor) if align_turn
              else max(0, total - tail))
     return dict(data, messages=messages[start:], start=start, window_start=start,
                 total=total, has_more=start > 0, window_reset=True)
@@ -393,8 +443,9 @@ def transcript_before_page(data, before, limit, *, max_limit=None):
     total = len(messages)
     end = min(total, max(0, int(before)))
     limit = max(1, int(limit))
+    visible_floor = max_limit is None
     max_limit = min(max(limit * 2, limit), 120) if max_limit is None else max(limit, int(max_limit))
-    start = _bounded_window_start(messages, end, limit, max_limit)
+    start = _bounded_window_start(messages, end, limit, max_limit, visible_floor=visible_floor)
     return dict(data, page=True, messages=messages[start:end], start=start, end=end,
                 total=total, has_more=start > 0,
                 next_anchor_sig=transcript_prefix_sig_v2(messages[end:min(total, end + 3)]))
