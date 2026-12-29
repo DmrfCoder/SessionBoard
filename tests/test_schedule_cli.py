@@ -167,6 +167,71 @@ class ScheduleCliTests(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True):
             return cli.command_request(cli.parser().parse_args(['watch', *options]))
 
+    def test_watch_periodic_defaults_fixed_and_backoff(self):
+        options = ('--session-id', 's', '--prompt', '检查已有审批单')
+        data = self.watch_request(*options)[2]
+        self.assertEqual((data['job_kind'], data['target_kind'], data['schedule_kind']),
+                         ('async_watch', 'session_followup', 'interval'))
+        self.assertEqual((data['interval_seconds'], data['max_wakeups']), (180, 24))
+        self.assertEqual(data['watch_meta']['backoff_intervals'], [180, 300, 600])
+        self.assertNotIn('preflight', data)
+        self.assertNotIn('script_content', data)
+        data = self.watch_request(*options, '--every', '5m')[2]
+        self.assertEqual(data['interval_seconds'], 300)
+        self.assertNotIn('backoff_intervals', data['watch_meta'])
+        data = self.watch_request(*options, '--backoff', ' 1m, 3m,10m ')[2]
+        self.assertEqual(data['interval_seconds'], 60)
+        self.assertEqual(data['watch_meta']['backoff_intervals'], [60, 180, 600])
+        data = self.watch_request(*options, '--every', '2m', '--backoff', '3m,5m,10m')[2]
+        self.assertEqual(data['interval_seconds'], 120)
+        self.assertEqual(data['watch_meta']['backoff_intervals'], [180, 300, 600])
+        data = self.watch_request(*options, '--json', '{"watch_meta":{"backoff_intervals":[30,3600]}}')[2]
+        self.assertEqual(data['interval_seconds'], 30)
+        data = self.watch_request(*options, '--json', '{"schedule_kind":"interval","interval_seconds":240}')[2]
+        self.assertEqual(data['interval_seconds'], 240)
+        self.assertNotIn('backoff_intervals', data['watch_meta'])
+
+    def test_watch_periodic_budget_and_backoff_validation(self):
+        options = ('--session-id', 's', '--prompt', 'p')
+        for budget in (1, 21, 24, 48):
+            self.assertEqual(self.watch_request(*options, '--max-wakeups', str(budget))[2]['max_wakeups'], budget)
+        for budget in (0, 49):
+            with self.assertRaises(cli.ScheduleError):
+                self.watch_request(*options, '--max-wakeups', str(budget))
+        for mode in (['--in', '1m'], ['--script-type', 'sh'], ['--watch-session', 'other']):
+            self.assertEqual(self.watch_request(*options, *mode, '--max-wakeups', '20')[2]['max_wakeups'], 20)
+            with self.assertRaises(cli.ScheduleError):
+                self.watch_request(*options, *mode, '--max-wakeups', '21')
+            with self.assertRaises(cli.ScheduleError):
+                self.watch_request(*options, *mode, '--backoff', '3m,5m')
+        for value in ('', '3m,', ',3m', '29s', '3601s', 'bad', ','.join(['30s'] * 9)):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.watch_request(*options, '--backoff', value)
+        self.assertEqual(cli.backoff_durations(','.join(['30s'] * 8)), [30] * 8)
+        for value in ([], [True], [29], [3601], ['180'], '3m', [30] * 9):
+            with self.assertRaises(cli.ScheduleError):
+                self.watch_request(*options, '--json', json.dumps({'watch_meta': {'backoff_intervals': value}}))
+
+    def test_watch_once_json_timing_remains_legacy(self):
+        for timing in ({'run_at': '2030-01-01T00:00:00Z'}, {'delay_seconds': 600}):
+            data = self.watch_request('--session-id', 's', '--prompt', 'p', '--json', json.dumps(timing))[2]
+            self.assertEqual((data['schedule_kind'], data['max_wakeups']), ('once', 8))
+            self.assertNotIn('interval_seconds', data)
+            self.assertNotIn('backoff_intervals', data['watch_meta'])
+
+    def test_watch_control_tags_do_not_leak_to_titles_or_previews(self):
+        import sys
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from tatai.core.prompts import clean_automatic_title, presented_prompt, strip_prompt_prefixes
+        for tag in ('<tower-watch-still-waiting summary="审核中" />',
+                    "<tower-watch-still-waiting summary='进度 > 50%' />", '<tower-watch-done />'):
+            text = '检查审批' + tag
+            self.assertEqual(clean_automatic_title(text), '检查审批')
+            self.assertEqual(presented_prompt(text)[0], '检查审批')
+            self.assertEqual(strip_prompt_prefixes(text), '检查审批')
+        for tag in ('<tower-watch-still-waiting summary="审', '<tower-watch-done', '<tower-watch-still…'):
+            self.assertEqual(clean_automatic_title('检查审批' + tag), '检查审批')
+
     def test_watch_predicate_defaults_and_overrides(self):
         script = self.folder / 'check.py'
         script.write_text('print("ready")')
@@ -292,7 +357,7 @@ class ScheduleCliTests(unittest.TestCase):
             self.assertIn(expected, err)
 
     def test_watch_invalid_modes_and_budgets(self):
-        for options in ([], ['--every', '2m'], ['--in', '2m', '--target-kind', 'new_session'],
+        for options in (['--cron', '* * * * *'], ['--target-kind', 'new_session'], ['--in', '2m', '--target-kind', 'new_session'],
                         ['--in', '2m', '--ttl', '30s'], ['--in', '2m', '--ttl', '2d'],
                         ['--in', '2m', '--max-wakeups', '0'], ['--in', '2m', '--max-wakeups', '21'],
                         ['--script-type', 'py', '--in', '1m'], ['--in', '1m', '--json', '{"watch_meta":[]}']):

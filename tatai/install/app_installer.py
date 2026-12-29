@@ -321,6 +321,9 @@ def stage_python_runtime(source, target, manifest):
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix='.staging-python-', dir=str(target.parent)))
     exec_set = set(checked['executables'])
+    created_dirs = {temporary}
+    no_follow = getattr(os, 'O_NOFOLLOW', 0)
+    cloexec = getattr(os, 'O_CLOEXEC', 0)
     try:
         for rel, expected_hash in checked['files'].items():
             src_file = source / rel
@@ -330,15 +333,32 @@ def stage_python_runtime(source, target, manifest):
             if hashlib.sha256(body).hexdigest() != expected_hash:
                 raise AppInstallError('Python runtime source content mismatch: ' + rel)
             dest = temporary / rel
-            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            dest.write_bytes(body)
-            os.chmod(dest, 0o700 if rel in exec_set else 0o600)
+            parent = dest.parent
+            if parent not in created_dirs:
+                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                created_dirs.add(parent)
+            mode = 0o700 if rel in exec_set else 0o600
+            fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_EXCL | no_follow | cloexec, mode)
+            try:
+                os.fchmod(fd, mode)
+                view = memoryview(body)
+                written = 0
+                while written < len(view):
+                    written += os.write(fd, view[written:])
+            finally:
+                os.close(fd)
         for rel, link_target in checked['symlinks'].items():
             dest = temporary / rel
-            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            parent = dest.parent
+            if parent not in created_dirs:
+                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                created_dirs.add(parent)
             _validate_internal_symlink(temporary, dest, link_target)
             os.symlink(link_target, dest)
-        verify_python_runtime(temporary, checked, ignore_manifest_file=False)
+        temp_root = temporary.resolve()
+        interp = (temp_root / checked['interpreter']).resolve()
+        if temp_root not in interp.parents or not interp.is_file() or not os.access(interp, os.X_OK):
+            raise AppInstallError('Python runtime interpreter is not executable: ' + str(interp))
         os.rename(temporary, target)
     finally:
         if temporary.exists():

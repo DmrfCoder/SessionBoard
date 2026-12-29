@@ -607,6 +607,56 @@ class TranscriptInstantCacheTests(unittest.TestCase):
                 release_first.set()
             self.assertEqual(first.result(timeout=2)['messages'][0]['text'], 'first')
 
+    def test_read_raw_host_transcript_falls_back_to_task_provider_when_session_hosts_missing_or_corrupt(self):
+        self.add_task(ROOT, provider='antigravity')
+        expected = {'messages': [{'role': 'assistant', 'text': 'from antigravity'}], 'revision': 7}
+        with (
+            patch.object(transcripts.session_hosts, 'owner', return_value={'session_id': ROOT, 'provider': 'codex', 'native_session_id': ROOT}),
+            patch.object(transcripts, 'read_antigravity_transcript', return_value=expected) as read_ag,
+        ):
+            res = transcripts.read_raw_host_transcript(self.board, ROOT)
+        self.assertEqual(res['messages'][0]['text'], 'from antigravity')
+        read_ag.assert_called_once()
+
+        self.add_task(WORKER, provider='antigravity')
+        with (
+            patch.object(transcripts.session_hosts, 'owner', side_effect=RuntimeError('database disk image is malformed')),
+            patch.object(transcripts, 'read_antigravity_transcript', return_value=expected) as read_ag2,
+        ):
+            res2 = transcripts.read_raw_host_transcript(self.board, WORKER)
+        self.assertEqual(res2['messages'][0]['text'], 'from antigravity')
+        read_ag2.assert_called_once()
+
+    def test_integrator_transcript_handles_superseded_batch_without_keyerror(self):
+        integrator = {
+            'session_id': ROOT,
+            'active_run_session_id': None,
+            'meta': {
+                'events': [],
+                'batches': [{
+                    'batch_id': 'b-18',
+                    'batch_seq': 18,
+                    'batch_size': 1,
+                    'kind': 'deploy',
+                    'state': 'superseded',
+                    'target_branch': 'main',
+                    'target_commit': 'abc1234',
+                    'run_session_id': None,
+                    'started_at': None,
+                    'queued_at': 100.0,
+                    'completed_at': 105.0,
+                    'message': '服务重启时该批次尚未开始执行，已自动重新排队',
+                    'post_deploy_commit': None,
+                    'sources': [],
+                    'source_sessions': [],
+                }],
+            },
+        }
+        result = transcripts._integrator_transcript(self.board, integrator, set(), False, {})
+        completed = [m for m in result['messages'] if m.get('event_state') == 'superseded']
+        self.assertEqual(len(completed), 1)
+        self.assertIn('自动重新排队', completed[0]['text'])
+
 
 if __name__ == '__main__':
     unittest.main()

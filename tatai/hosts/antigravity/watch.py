@@ -606,6 +606,11 @@ def sync_antigravity_sessions(board, gemini_home=None):
             }
         except Exception:
             deploy_waiting_sids = set()
+        for item, native_id, sid in registered:
+            if item.get('idle') and not (pre_snap[sid][5] or {}).get('team_turn'):
+                worktree.settle_background_periodic_watch(
+                    board, sid, has_error=sid in antigravity_stops(board),
+                )
         with board.lock:
             tracked_phantoms = getattr(board, '_agy_phantom_launch_sids', None)
             for item, native_id, sid in registered:

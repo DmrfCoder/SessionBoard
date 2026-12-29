@@ -52,6 +52,40 @@ _PROBE_ERROR_STDERR = re.compile(
 )
 
 
+def settle_periodic_watch_turn(board, session_id, request_id, final_text, *, has_error=False,
+                               needs_human=False, now=None):
+    """Common host completion hook; only an explicit safe waiting tag can suppress a turn."""
+    parsed = turn_triggers.parse_watch_control_tags(final_text)
+    verdict = dict(is_periodic=False, quiet_noop=False, done=False, summary=parsed['summary'],
+                   clean_text=parsed['clean_text'], job_id=None)
+    data_dir = getattr(board, 'data_dir', None)
+    trigger = turn_triggers.load_session_triggers(session_id, [request_id], data_dir=data_dir).get(request_id) or {}
+    if trigger.get('kind') != 'async_watch' or trigger.get('watch_trigger') != 'periodic_check':
+        return verdict
+    unsafe = (has_error or needs_human or trigger.get('quiet_noop') is False
+              or turn_triggers._watch_turn_unsafe([trigger])
+              or bool(re.search(r'<tower-(?:worktree|merge-to-main|deploy|checkpoint|question|confirm)\b',
+                                final_text or '', re.I)))
+    done = parsed['done'] or trigger.get('watch_done') is True
+    quiet = bool(parsed['still_waiting'] and not done and not unsafe)
+    summary = parsed['summary'] or parsed['clean_text'][:240]
+    verdict.update(is_periodic=True, quiet_noop=quiet, done=done, summary=summary, job_id=trigger.get('job_id'))
+    turn_triggers.mark_turn_trigger_outcome(session_id, request_id, quiet_noop=quiet,
+                                                     quiet_summary=summary, watch_done=done, data_dir=data_dir)
+    if trigger.get('job_id'):
+        schedule_store.record_periodic_watch_check(trigger['job_id'], run_id=trigger.get('run_id'),
+                                                  request_id=request_id, checked_at=now, summary=summary,
+                                                  outcome='done' if done else 'error' if has_error else
+                                                  'needs_human' if needs_human else 'still_waiting' if quiet else 'report',
+                                                  complete=done)
+    if board is not None and callable(getattr(board, 'bump_event_seq', None)):
+        try:
+            board.bump_event_seq()
+        except Exception as exc:
+            _LOG.warning('Periodic watch event publication failed (%s)', type(exc).__name__)
+    return verdict
+
+
 def _notify_todo_sink(board, method_name, *args, **kwargs):
     try:
         fn = getattr(board, 'notify_todo_sink', None)
@@ -625,7 +659,12 @@ class ScheduleEngine:
                     return
                 entry.job = job = current_job
                 chain = schedule_store.watch_chain_state(job['root_run_id'])
-                if self._watch_now(entry) >= job['expires_at'] or (chain['remaining_wakeups'] <= 0 and job['target_kind'] != 'script_check'):
+                if schedule_store.is_periodic_watch(job):
+                    expired = (self._watch_now(entry) >= job['expires_at']
+                               or self._watch_now(entry) >= chain['expires_at']
+                               or chain['remaining_wakeups'] <= 1)
+                    self._wake_watch(entry, 'expired' if expired else 'periodic_check')
+                elif self._watch_now(entry) >= job['expires_at'] or (chain['remaining_wakeups'] <= 0 and job['target_kind'] != 'script_check'):
                     self._wake_watch(entry, 'expired')
                 elif job['target_kind'] == 'script_check':
                     self._script(entry)
@@ -1494,6 +1533,14 @@ class ScheduleEngine:
         elif stage_expired:
             instructions += ('本阶段等待已到期，整链仍有余量。请核查外部作业状态。若已进入新阶段，可续挂获取新的单段等待窗口。'
                              '若仍在原地续等，将计入空转熔断。')
+        if run['watch_trigger'] == 'periodic_check':
+            instructions += ('这是原会话的静默定时巡检，请使用自己的工具、技能和上下文核查外部实际状态。'
+                             '若仍在等待且没有用户需要阅读的结果，回复末尾附上 '
+                             '<tower-watch-still-waiting summary="简短进度" />，不要输出无意义的巡检汇报。'
+                             '若已就绪、阻塞、采取了行动或需要用户介入，请正常处理或清楚汇报，禁止用继续等待标签隐藏结果。'
+                             '完成等待后注销守望，或在回复末尾附上 <tower-watch-done /> 自动停止定时器。')
+        if run['watch_trigger'] in ('expired', 'stage_expired', 'budget_parked') or parked or budget_parked:
+            instructions += '禁止使用 <tower-watch-still-waiting> 静默标签，必须向用户提交可见的状态与下一步报告。'
         target['prompt'] += (
             '\n\n<tower-async-watch>\n' + instructions + '\n'
             + json.dumps(context, ensure_ascii=False).replace('<', '\\u003c') + '\n</tower-async-watch>'

@@ -254,19 +254,39 @@ def stage_tree(source, target, files):
         return
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=".staging-", dir=str(target.parent)))
+    temp_root = temporary.resolve()
+    created_dirs = {temporary}
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
     try:
         for relative, expected_hash in files.items():
             path = source / relative
             if path.is_symlink() or not path.is_file():
                 raise InstallError("Source file changed while staging: " + relative)
+            st = path.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                raise InstallError("Source file changed while staging: " + relative)
             body = path.read_bytes()
             if hashlib.sha256(body).hexdigest() != expected_hash:
                 raise InstallError("Source content changed while staging: " + relative)
             dest = temporary / relative
-            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            dest.write_bytes(body)
-            os.chmod(dest, 0o700 if path.stat().st_mode & 0o111 else 0o600)
-        _verify_tree(temporary, files)
+            dest_resolved = dest.resolve()
+            if temp_root not in dest_resolved.parents:
+                raise InstallError("Unsafe relative path while staging: " + relative)
+            parent = dest.parent
+            if parent not in created_dirs:
+                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                created_dirs.add(parent)
+            mode = 0o700 if st.st_mode & 0o111 else 0o600
+            fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_EXCL | no_follow | cloexec, mode)
+            try:
+                os.fchmod(fd, mode)
+                view = memoryview(body)
+                written = 0
+                while written < len(view):
+                    written += os.write(fd, view[written:])
+            finally:
+                os.close(fd)
         os.rename(temporary, target)
     finally:
         if temporary.exists():

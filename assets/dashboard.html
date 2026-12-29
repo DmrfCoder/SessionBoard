@@ -745,6 +745,23 @@ summary.system-trigger-summary:hover,.system-trigger-raw>summary:hover{backgroun
 #messages .attachment-video .attachment-video-badges{display:block}
 #messages .attachment-video.is-img-loading{animation:none;background:#111925;min-height:0}
 #messages .attachment-video.is-img-error::after{display:none}
+
+/* Watch provenance belongs to the reply header, never to a trigger row. */
+.message-watch-origin {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
 /* ================= UNIFIED COMPOSER ================= */
 .composer-area{position:relative;overflow:visible;padding:4px clamp(16px,5vw,56px) 14px;background:linear-gradient(180deg,rgba(255,255,255,0) 0%,#FFFFFF 22%);flex:none}
 .composer-inner{max-width:792px;margin:0 auto;position:relative}
@@ -4578,6 +4595,32 @@ textarea.team-acceptance-input{resize:vertical}
 }
 .async-watch-callback { display: grid; gap: 4px; overflow-wrap: anywhere }
 .async-watch-callback p { margin: 0 }
+
+.async-watch-checking { display: inline-flex; align-items: center; gap: 6px }
+.async-watch-checking::before {
+  content: "";
+  flex: 0 0 5px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: watch-check-pulse 1.6s ease-in-out infinite;
+}
+@keyframes watch-check-pulse { 50% { opacity: .35 } }
+@media (prefers-reduced-motion: reduce) { .async-watch-checking::before { animation: none } }
+.async-watch-check-history { min-width: 0; color: var(--text-secondary); font-size: 12px }
+.async-watch-check-history > summary { cursor: pointer; padding-block: 5px }
+.detail-watches :is(summary, button):focus-visible {
+  outline: 2px solid var(--status-run);
+  outline-offset: 2px;
+}
+.async-watch-check-history ol { display: grid; gap: 6px; margin: 4px 0 0; padding: 0; list-style: none }
+.async-watch-check-history li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; min-width: 0 }
+.async-watch-check-history time { font-variant-numeric: tabular-nums }
+.async-watch-check-summary { min-width: 0; overflow-wrap: anywhere }
+@media (max-width: 760px) {
+  .detail-watch-card .cn-btn, .async-watch-check-history > summary { min-height: 44px }
+}
 .cap-sync-dialog.cn-modal {
   position: fixed;
   inset: 0;
@@ -12195,6 +12238,26 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       waterfallChannelLegacyTags: "标签回退"
     },
     schedules: {
+      periodicWatch: "定时守望",
+      watchChecking: "正在静默巡检…",
+      watchActive: "守望中",
+      watchProbeError: "探针异常",
+      watchChecked: "已查 {count} 次",
+      watchLatest: "最近 {time}：{excerpt}",
+      watchNext: "下次 {time}",
+      watchNextDue: "下次即将开始",
+      watchCheckHistory: "巡检记录（最近 {count} 次）",
+      watchOutcome_still_waiting: "继续等待",
+      watchOutcome_done: "已结束",
+      watchOutcome_completed: "已完成",
+      watchOutcome_error: "异常",
+      watchOutcome_expired: "已到期",
+      watchOutcome_visible: "已汇报",
+      watchOutcome_report: "已汇报",
+      watchOutcome_needs_human: "待处理",
+      watchDelete: "取消守望",
+      watchChain: "查看链路",
+      watchPeriodicHelp: "定时唤醒原会话检查；无变化的巡检仅保留在此处，有结果或异常时正常汇报",
       callback_pending: "回调待处理",
       redeliver: "一键重投",
       confirmUnarchiveRedeliver: "确认解归档并重投",
@@ -12539,6 +12602,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       confirmationAnswer: "答",
       questionPrompt: "待确认说明",
       systemTriggerLabel: "系统触发",
+      watchOrigin: "守望自动检查",
+      watchPeriodicTrigger: "定时巡检",
       systemTriggerWatch: "异步守望",
       systemTriggerSchedule: "定时任务",
       systemTriggerScheduleNew: "定时新建会话",
@@ -12939,6 +13004,26 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       waterfallChannelLegacyTags: "Tag Fallback"
     },
     schedules: {
+      periodicWatch: "Periodic Watch",
+      watchChecking: "Checking quietly…",
+      watchActive: "Watching",
+      watchProbeError: "Probe error",
+      watchChecked: "Checked {count} times",
+      watchLatest: "Latest {time}: {excerpt}",
+      watchNext: "Next in {time}",
+      watchNextDue: "Next check due",
+      watchCheckHistory: "Check history (latest {count})",
+      watchOutcome_still_waiting: "Still waiting",
+      watchOutcome_done: "Done",
+      watchOutcome_completed: "Completed",
+      watchOutcome_error: "Error",
+      watchOutcome_expired: "Expired",
+      watchOutcome_visible: "Reported",
+      watchOutcome_report: "Reported",
+      watchOutcome_needs_human: "Needs attention",
+      watchDelete: "Cancel watch",
+      watchChain: "View chain",
+      watchPeriodicHelp: "Wakes the original session periodically; quiet checks stay here, while results and errors appear in the conversation",
       callback_pending: "Callback pending",
       redeliver: "Redeliver",
       confirmUnarchiveRedeliver: "Confirm unarchive and redeliver",
@@ -13162,6 +13247,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       copyMessageTitle: "Copy the message text",
       copyMessageAria: "Copy message",
       systemTriggerLabel: "System trigger",
+      watchOrigin: "Automatic watch check",
+      watchPeriodicTrigger: "Periodic check",
       systemTriggerWatch: "Async watch",
       systemTriggerSchedule: "Scheduled task",
       systemTriggerScheduleNew: "Scheduled new session",
@@ -24848,6 +24935,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       title: title2,
       dataset: { tone }
     });
+    const isPeriodicWatch = (watch) => watch.mode === "periodic" || watch.job_kind === "async_watch" && watch.target_kind === "session_followup" && watch.schedule_kind === "interval";
     const callbackTone = (watch) => watch.status !== "callback_pending" ? "" : watch.pending_callback?.status === "dead_letter" || watch.pending_callback?.wait_reason === "checkpoint_blocked" ? "error" : "warning";
     const redeliverData = (watch) => ({
       ...watch.pending_callback?.needs_confirm_unarchive ? { allow_unarchive: true } : {},
@@ -24870,9 +24958,14 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     const limitPauseReason = (watch) => watch.status === "paused" && ["limit_expired", "limit_wakeups", "limit_stalled"].includes(watch.paused_by || watch.watch_meta?.paused_by) ? watch.paused_by || watch.watch_meta?.paused_by : "";
     const watchStatusTag = (watch) => {
       if (watch.status === "callback_pending") return watchTag(t(callbackTone(watch) === "error" ? "callback_pending" : "callbackQueued"), callbackTone(watch));
+      if (watch.checking_now === true && watch.status === "active") return node("span", {
+        className: "async-watch-tag async-watch-checking",
+        text: t("watchChecking"),
+        attrs: { role: "status", "aria-atomic": "true" }
+      });
       const reason = limitPauseReason(watch);
       return reason ? watchTag(t(reason), "warning") : watchTag(
-        watch.status === "paused_error" ? "探针异常" : watch.status === "active" ? "守望中" : "已暂停",
+        watch.status === "paused_error" ? t("watchProbeError") : watch.status === "active" ? t("watchActive") : t(watch.status),
         watch.status === "paused_error" ? "error" : watch.status === "active" ? "watching" : "paused"
       );
     };
@@ -24891,7 +24984,71 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const minutes = Math.ceil(remaining / 60), hours = Math.floor(minutes / 60), mins = minutes % 60;
       return `${hours ? hours + "h" + (mins ? " " + mins + "m" : "") : mins + "m"} 后复查`;
     }
+    function watchCheckHistory(watch) {
+      const checks = watch.recent_checks ?? watch.watch_meta?.recent_checks;
+      if (!Array.isArray(checks) || !checks.length) return null;
+      const recent = checks.slice(-10).reverse();
+      return node(
+        "details",
+        { className: "async-watch-check-history", dataset: { watchId: watch.job_id } },
+        node("summary", { text: t("watchCheckHistory", { count: recent.length }) }),
+        node("ol", {}, ...recent.map((check) => {
+          const time2 = Number.isFinite(check.at) ? titledTime(check.at, watch.timezone) : "";
+          const outcome = ["still_waiting", "done", "completed", "error", "expired", "visible", "report", "needs_human"].includes(check.outcome) ? t("watchOutcome_" + check.outcome) : check.outcome || t("watchOutcome_visible");
+          return node(
+            "li",
+            {},
+            time2 ? node("time", { text: time2, attrs: { datetime: new Date(check.at * 1e3).toISOString() } }) : null,
+            watchTag(outcome, check.outcome === "error" ? "error" : check.outcome === "needs_human" ? "warning" : void 0),
+            node("span", { className: "async-watch-check-summary", text: String(check.summary || "").slice(0, 240) })
+          );
+        }))
+      );
+    }
+    function periodicWatchDetails(watch, deadlines) {
+      const meta = watch.watch_meta ?? watch;
+      const count2 = watch.check_count ?? meta.check_count ?? 0;
+      const at = watch.last_check_at ?? meta.last_check_at;
+      const excerpt = watch.last_check_excerpt ?? meta.last_check_excerpt;
+      const segments = [t("watchChecked", { count: count2 })];
+      if (Number.isFinite(at)) segments.push(t("watchLatest", { time: wallTime(at, watch.timezone).slice(11, 16) || titledTime(at, watch.timezone), excerpt: String(excerpt || "—").slice(0, 240) }));
+      else if (excerpt) segments.push(excerpt);
+      if (watch.status === "active" && Number.isFinite(watch.next_run_at)) {
+        const next = node("span");
+        deadlines.push([next, watch.next_run_at, "periodic"]);
+        segments.push(next);
+      }
+      const limits = [];
+      if (Number.isFinite(watch.expires_at)) {
+        const stage = node("span");
+        deadlines.push([stage, watch.expires_at, "stage"]);
+        limits.push(stage);
+      }
+      if (Number.isFinite(watch.chain_expires_at) && watch.chain_expires_at > (watch.expires_at || 0) + 60) {
+        const chain = node("span");
+        deadlines.push([chain, watch.chain_expires_at, "chain"]);
+        limits.push(chain);
+      }
+      const error = watch.last_error || (watch.status !== "active" ? meta.paused_reason : "");
+      return node(
+        "div",
+        { className: "async-watch-info" },
+        node(
+          "p",
+          { className: "async-watch-progress", title: t("watchPeriodicHelp") },
+          ...segments.flatMap((part, index) => index ? [" · ", part] : [part])
+        ),
+        limits.length ? node(
+          "p",
+          { className: "async-watch-progress" },
+          ...limits.flatMap((part, index) => index ? [" · ", part] : [part])
+        ) : null,
+        error ? node("p", { className: "async-watch-error", text: error }) : null,
+        watchCheckHistory(watch)
+      );
+    }
     function watchDetails(watch, deadlines, budget, { showCadence = false } = {}) {
+      if (isPeriodicWatch(watch)) return periodicWatchDetails(watch, deadlines);
       const meta = watch.watch_meta ?? watch;
       const ids = meta.external_ids || [];
       const expiry = node("span");
@@ -24927,12 +25084,14 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         { className: "async-watch-info" },
         ids.length ? group(...ids.slice(0, 4).map((id) => watchTag(id)), extraIds) : null,
         node("p", { className: "async-watch-progress", title: watch.mode === "predicate" || watch.interval_seconds > 0 ? "满足条件后会立刻唤醒会话并结束守望；「距超时」仅表示最长等待上限" : "到达复查时间后自动唤醒会话；「距超时」仅表示本链路最长等待上限" }, ...progress),
-        excerpt ? node("p", { className: "async-watch-excerpt", text: excerpt }) : null
+        excerpt ? node("p", { className: "async-watch-excerpt", text: excerpt }) : null,
+        watchCheckHistory(watch)
       );
     }
     function tickWatchDeadlines(deadlines, now = Date.now() / 1e3) {
       for (const [label, expiresAt, kind] of deadlines) {
-        const text = kind === "check" ? nextWatchCheckTime(expiresAt, now) : remainingWatchTime(expiresAt, now, kind);
+        const remaining = Math.max(0, Math.ceil(expiresAt - now));
+        const text = kind === "periodic" ? t(remaining ? "watchNext" : "watchNextDue", { time: remaining < 60 ? `${remaining}s` : remaining < 3600 ? `${Math.ceil(remaining / 60)}m` : `${Math.ceil(remaining / 3600)}h` }) : kind === "check" ? nextWatchCheckTime(expiresAt, now) : remainingWatchTime(expiresAt, now, kind);
         if (label.textContent !== text) label.textContent = text;
       }
     }
@@ -24947,6 +25106,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       clearInterval(detailTimer);
       container.hidden = !watches.length;
       const deadlines = [];
+      const openHistories = new Set([...container.querySelectorAll("details[open]")].map((detail) => detail.dataset.watchId).filter(Boolean));
       container.replaceChildren(...watches.map((watch) => {
         const active = watch.status === "active";
         const errored = watch.status === "paused_error";
@@ -24979,9 +25139,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           ...watch.status === "callback_pending" ? [
             action("redeliver", t(redeliverLabel(watch)), redeliverData(watch), "primary"),
             action("transfer", t("transfer"), { new_session: true })
-          ] : [limitPaused ? action("extend", t("extendContinue")) : active ? action("run-now", "立即复查") : action("resume", "恢复守望")],
+          ] : [limitPaused ? action("extend", t("extendContinue")) : active ? action("run-now", t("watchRunNow")) : action("resume", t("watchResume"))],
           ...active || errored && watch.can_extend !== false ? [action("extend", t("extend"))] : [],
-          action("delete", limitPaused ? t("endWatch") : "取消守望")
+          action("delete", limitPaused ? t("endWatch") : t("watchDelete"))
         );
         actions.append(
           ...mutationButtons,
@@ -24989,14 +25149,14 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
             rootRunId: watch.root_run_id,
             jobKind: "async_watch",
             sessionId: watch.root_run_id ? void 0 : task.session_id
-          }), "secondary", { text: "查看链路" })
+          }), "secondary", { text: t("watchChain") })
         );
         return node(
           "article",
           { className: "detail-watch-card", dataset: { tone: callbackTone(watch) || (limitPaused ? "warning" : errored ? "error" : "") } },
           group(
             node("strong", { text: watch.name }),
-            watchTag(watch.mode === "observe" ? "状态观测" : watch.mode === "session" ? "会话守望" : watch.mode === "predicate" ? "条件守望" : "定时复查"),
+            watchTag(isPeriodicWatch(watch) ? t("periodicWatch") : watch.mode === "observe" ? "状态观测" : watch.mode === "session" ? "会话守望" : watch.mode === "predicate" ? "条件守望" : "定时复查"),
             watchStatusTag(watch),
             watch.stage ? watchTag(watch.stage) : null
           ),
@@ -25006,6 +25166,9 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           message
         );
       }));
+      for (const history of container.querySelectorAll(".async-watch-check-history")) {
+        history.open = openHistories.has(history.dataset.watchId);
+      }
       tickWatchDeadlines(deadlines);
       if (deadlines.length) detailTimer = setInterval(() => tickWatchDeadlines(deadlines), 1e3);
     }
@@ -25266,8 +25429,8 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         { className: "schedules-card", dataset: { jobId: job.job_id, tone: callbackTone(job) || (limitPaused ? "warning" : "") } },
         node("h3", { text: job.name }),
         group(
-          watchTag(watch ? "异步守望" : "定时任务", watch ? "watching" : void 0),
-          limitPaused || job.status === "callback_pending" ? watchStatusTag(job) : tag(job.status),
+          watchTag(isPeriodicWatch(job) ? t("periodicWatch") : watch ? "异步守望" : "定时任务", watch ? "watching" : void 0),
+          limitPaused || job.status === "callback_pending" || job.checking_now ? watchStatusTag(job) : tag(job.status),
           tag(job.target_kind),
           job.watch_meta?.stage ? watchTag(job.watch_meta.stage) : null,
           watch && job.root_run_id ? watchTag(
@@ -25304,7 +25467,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           job.status === "callback_pending" ? action("pause") : limitPaused ? action("extend", showList, "primary", "extendContinue") : job.status !== "completed" ? job.status === "active" ? action("pause") : action("resume", showList, "secondary", watch ? "watchResume" : "resume") : null,
           watch && (job.status === "active" || job.status === "paused_error" && job.can_extend !== false) ? action("extend") : null,
           !watch ? btn("edit", () => showEditor({ jobId: job.job_id })) : null,
-          watch && job.root_run_id && (limitPaused || job.root_run_id !== rootRunId) ? btn("chain", () => open({ rootRunId: job.root_run_id, jobKind: "async_watch" }), "secondary", { text: "查看链路" }) : null,
+          watch && job.root_run_id && (limitPaused || job.root_run_id !== rootRunId) ? btn("chain", () => open({ rootRunId: job.root_run_id, jobKind: "async_watch" }), "secondary", { text: t("watchChain") }) : null,
           btn("runs", () => showRuns(job)),
           remove,
           confirm
@@ -42109,7 +42272,24 @@ function systemTriggerNode(item,msgKey){
   return section
 }
 
+function watchOriginBadgeNode(item){
+  if(item.role!=='assistant'||!item.watch_origin)return null;
+  const origin=item.watch_origin;
+  const badge=document.createElement('span');
+  badge.className='message-watch-origin';
+  badge.textContent=uiText('conversation.watchOrigin','守望自动检查');
+  badge.title=[origin.summary,origin.watch_trigger==='periodic_check'
+    ?uiText('conversation.watchPeriodicTrigger','定时巡检'):origin.watch_trigger].filter(Boolean).join(' · ');
+  return badge;
+}
+
 function messageNode(item,msgKey='',renderContext=null){
+  if(item.watch_silent_in_progress===true){
+    const hidden=document.createElement('section');
+    hidden.hidden=true;
+    hidden.dataset.watchSilent='true';
+    return hidden;
+  }
   if(item.role==='event'&&item.kind==='system_trigger')return systemTriggerNode(item,msgKey);
   if(item.worktree_conflict_trigger===true)return worktreeConflictTriggerNode(item);
   if(item.kind==='worktree_integration_event')return worktreeIntegrationEventNode(item);
@@ -42142,6 +42322,8 @@ function messageNode(item,msgKey='',renderContext=null){
     const summary=document.createElement('summary');
     summary.className='team-step-summary';
     decorateTeamStepSummary(summary,item);
+    const watchBadge=watchOriginBadgeNode(item);
+    if(watchBadge)summary.append(watchBadge);
     const body=document.createElement('div');
     body.className='team-step-body bubble markdown';
     const actions=document.createElement('div');
@@ -42218,6 +42400,8 @@ function messageNode(item,msgKey='',renderContext=null){
     badge.title=replySource==='cli'?uiText('conversation.replyCliTitle','由本机 CLI 回复'):uiText('conversation.replyAppTitle','由桌面端 App 回复');
     head.append(badge)
   }
+  const watchBadge=watchOriginBadgeNode(item);
+  if(watchBadge)head.append(watchBadge);
   if(item.quote){
     const badge=document.createElement('span');
     badge.className='message-context';
@@ -44529,6 +44713,7 @@ function renderConversation(opts = {}){
   messages.className='conversation-inner'+(finalOnly?' final-only-mode':'');
   const groups=[];
   for(const [index,rawItem] of serverMessages.entries()){
+    if(rawItem.watch_silent_in_progress===true)continue;
     const kind=rawItem.team_meta?.kind||rawItem.kind;
     const isTeamCard=teamConversationCards.has(kind);
     const hiddenRestartCheckpoint=isHistoricalServiceRestartCheckpoint(rawItem,currentTask);
@@ -44575,7 +44760,12 @@ function renderConversation(opts = {}){
   }
   const lastServerGroup=groups.findLast(group=>!group.hiddenRestartCheckpoint&&group.items[0]?.kind!=='compaction');
   const activeFollowupForConv=(typeof followup!=='undefined'&&followup&&!(typeof isStaleFollowup==='function'&&isStaleFollowup(currentTask,followup)))?followup:null;
-  const sessionRunning=conversationIsRunning(currentTask,activeFollowupForConv?.status||null);
+  const lastRawMessage=serverMessages.at(-1);
+  const silentReqId=lastRawMessage?.watch_silent_request_id||lastRawMessage?.request_id||'';
+  const activeReqId=activeFollowupForConv?.client_request_id||'';
+  const silentWatchRunning=lastRawMessage?.watch_silent_in_progress===true&&
+    (!activeReqId||(!!silentReqId&&activeReqId===silentReqId));
+  const sessionRunning=!silentWatchRunning&&conversationIsRunning(currentTask,activeFollowupForConv?.status||null);
   const SETTLED_STATES=new Set(['failed','canceled','uncertain','moved']);
   const parseMsgTimeSec=ts=>{
     if(typeof ts==='number')return Number.isFinite(ts)&&ts>0?(ts>1e11?ts/1000:ts):0;

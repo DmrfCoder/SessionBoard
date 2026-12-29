@@ -34,6 +34,10 @@ _WATCH_FIELDS = {'watch_meta', 'ttl_seconds', 'chain_ttl_seconds', 'max_wakeups'
 DEFAULT_WATCH_TTL_SECONDS = 14400
 DEFAULT_CHAIN_TTL_SECONDS = 28800
 DEFAULT_WATCH_MAX_WAKEUPS = 8
+DEFAULT_PERIODIC_WATCH_BACKOFF = (180, 300, 600)
+DEFAULT_PERIODIC_WATCH_INTERVAL = 180
+DEFAULT_PERIODIC_WATCH_MAX_WAKEUPS = 24
+MAX_PERIODIC_WATCH_WAKEUPS = 48
 DEFAULT_EXTEND_SECONDS = 14400
 _MAX_WATCH_TTL_SECONDS = 86400
 _WATCH_LIMIT_REASONS = {
@@ -192,6 +196,12 @@ class WatchStalledError(ScheduleValidationError):
 
     def __init__(self, reason):
         super().__init__(reason, status=409)
+
+
+def is_periodic_watch(job) -> bool:
+    return (job.get('job_kind') == 'async_watch'
+            and job.get('target_kind') == 'session_followup'
+            and job.get('schedule_kind') == 'interval')
 
 
 def _choose(value, choices, field):
@@ -447,9 +457,15 @@ def _root_id(value):
 def _watch_metadata(value, previous):
     text_fields = ('summary', 'stage', 'next_action', 'parent_job_id', 'parent_run_id')
     list_fields = ('external_ids', 'artifact_paths')
-    if not isinstance(value, dict) or value.keys() - set(text_fields + list_fields + ('handoff_at',)):
+    if not isinstance(value, dict) or value.keys() - set(text_fields + list_fields + ('handoff_at', 'backoff_intervals')):
         raise ScheduleValidationError('watch_meta 包含无效字段')
     meta = dict(previous or {})
+    if 'backoff_intervals' in value:
+        intervals = value['backoff_intervals']
+        if not isinstance(intervals, list) or not 1 <= len(intervals) <= 8:
+            raise ScheduleValidationError('watch_meta.backoff_intervals 必须为 1..8 项列表')
+        meta['backoff_intervals'] = [_integer(item, 'backoff_intervals', 30, 3600) for item in intervals]
+    meta['recent_checks'] = list(meta.get('recent_checks') or [])[-20:]
     if 'handoff_at' in value:
         handoff_at = value['handoff_at']
         if type(handoff_at) not in (int, float) or not 0 <= handoff_at < math.inf:
@@ -469,7 +485,8 @@ def _watch_metadata(value, previous):
         else:
             meta.setdefault(key, [])
     for key, default in (('paused_by_user_at', None), ('paused_reason', None),
-                         ('check_count', 0), ('last_check_at', None), ('last_check_excerpt', '')):
+                         ('check_count', 0), ('last_check_at', None), ('last_check_excerpt', ''),
+                         ('last_check_request_id', None)):
         meta.setdefault(key, default)
     return meta
 
@@ -542,14 +559,24 @@ def _validate_payload(payload, *, is_update, existing, now):
     target_kind = data['target_kind'] = _choose(data.get('target_kind'), _TARGET_KINDS, 'target_kind')
     if is_watch:
         _choose(target_kind, ('script_check', 'session_followup', 'session_watch'), 'async_watch.target_kind')
-        watch_kind = 'interval' if target_kind in _WATCH_ESCALATING_KINDS else 'once'
+        meta_input = payload.get('watch_meta', {})
+        data['watch_meta'] = _watch_metadata(meta_input, (existing or {}).get('watch_meta'))
+        periodic_requested = (data.get('interval_seconds') is not None
+                              or isinstance(meta_input, dict) and 'backoff_intervals' in meta_input)
+        watch_kind = 'interval' if target_kind in _WATCH_ESCALATING_KINDS or periodic_requested else 'once'
         data.setdefault('schedule_kind', watch_kind)
-        _choose(data['schedule_kind'], (watch_kind,), 'async_watch.schedule_kind')
-        if watch_kind == 'interval' and data.get('interval_seconds') is None:
-            data['interval_seconds'] = 30 if target_kind == 'session_watch' else 120
+        allowed = ('once', 'interval') if target_kind == 'session_followup' else ('interval',)
+        _choose(data['schedule_kind'], allowed, 'async_watch.schedule_kind')
+        periodic = is_periodic_watch(data)
+        if data['schedule_kind'] == 'interval' and data.get('interval_seconds') is None:
+            data['interval_seconds'] = (DEFAULT_PERIODIC_WATCH_INTERVAL if periodic
+                                        else 30 if target_kind == 'session_watch' else 120)
+            if periodic and isinstance(meta_input, dict) and meta_input.get('backoff_intervals'):
+                data['interval_seconds'] = meta_input['backoff_intervals'][0]
         if not existing or 'max_wakeups' in payload:
-            data['max_wakeups'] = _integer(payload.get('max_wakeups', DEFAULT_WATCH_MAX_WAKEUPS),
-                                           'max_wakeups', 1, 20)
+            default = DEFAULT_PERIODIC_WATCH_MAX_WAKEUPS if periodic else DEFAULT_WATCH_MAX_WAKEUPS
+            data['max_wakeups'] = _integer(payload.get('max_wakeups', default),
+                                           'max_wakeups', 1, MAX_PERIODIC_WATCH_WAKEUPS if periodic else 20)
         else:
             data['max_wakeups'] = existing['max_wakeups']
         ttl = _integer(payload.get('ttl_seconds', DEFAULT_WATCH_TTL_SECONDS),
@@ -559,7 +586,6 @@ def _validate_payload(payload, *, is_update, existing, now):
         if not existing:
             data['chain_ttl_seconds'] = chain_ttl
         data['expires_at'] = now + ttl if not existing or 'ttl_seconds' in payload else existing['expires_at']
-        data['watch_meta'] = _watch_metadata(payload.get('watch_meta', {}), (existing or {}).get('watch_meta'))
         dedupe = payload.get('dedupe_key', (existing or {}).get('dedupe_key'))
         data['dedupe_key'] = None if dedupe is None else _required_text(dedupe, 'dedupe_key', maximum=120).strip()
     elif target_kind == 'session_watch':
@@ -1637,6 +1663,47 @@ _STAGNANT_META_KEYS = frozenset({
 }) | frozenset(getattr(watch_observer, 'STAGNANT_META_KEYS', ()))
 
 
+def record_periodic_watch_check(job_id, *, run_id=None, request_id=None, checked_at=None,
+                                summary='', outcome='still_waiting', complete=False):
+    """Persist a host check result without spending a second wakeup budget."""
+    _check_job_id(job_id)
+    now = _now(checked_at)
+    summary = str(summary or '').strip()
+    with _connection(write=True) as conn:
+        job = _find_job(conn, job_id, required=False)
+        if not job or not is_periodic_watch(job):
+            return None
+        meta = dict(job['watch_meta'])
+        meta['last_check_at'] = now
+        if summary:
+            meta['last_check_excerpt'] = summary
+        if request_id:
+            meta['last_check_request_id'] = request_id
+        if outcome == 'still_waiting':
+            meta['handoff_at'] = now
+        checks = list(meta.get('recent_checks') or [])
+        # Completion can be observed both by the bridge and by the host watcher.
+        checks = [item for item in checks if not (request_id and item.get('request_id') == request_id)]
+        checks.append(dict(at=now, summary=summary, outcome=outcome, request_id=request_id))
+        meta['recent_checks'] = checks[-20:]
+        fields = dict(updated_at=now)
+        if complete:
+            fields.update(status='completed', enabled=False, next_run_at=None)
+            _cancel_job_callbacks(conn, job_id, now, '守望已结束')
+        _update_watch_metadata(conn, job, meta, **fields)
+        if run_id or request_id:
+            conditions, args = [], [summary, job_id]
+            if run_id:
+                conditions.append('run_id=?')
+                args.append(run_id)
+            if request_id:
+                conditions.append('request_id=?')
+                args.append(request_id)
+            conn.execute("UPDATE schedule_runs SET summary=? WHERE job_id=? AND ("
+                         + ' OR '.join(conditions) + ')', args)
+        return _find_job(conn, job_id)
+
+
 def record_watch_check(job_id, *, checked_at, excerpt='', meta_updates=None):
     _check_job_id(job_id)
     with _connection(write=True) as conn:
@@ -2126,9 +2193,24 @@ def enqueue_watch_callback(job_id, *, run_id, trigger, target_session_id, payloa
     with _connection(write=True) as conn:
         job = _find_job(conn, job_id, required=False)
         run = _find_run(conn, run_id, required=False)
-        if (not job or job['job_kind'] != 'async_watch' or job['status'] != 'active' or not run
+        statuses = ('active', 'callback_pending') if job and is_periodic_watch(job) else ('active',)
+        if (not job or job['job_kind'] != 'async_watch' or job['status'] not in statuses or not run
                 or run['job_id'] != job_id or run['status'] != 'running' or run['watch_trigger']):
             return None
+        if is_periodic_watch(job):
+            if conn.execute("SELECT 1 FROM schedule_callback_outbox cb JOIN schedule_runs r ON r.run_id=cb.run_id "
+                            "WHERE cb.job_id=? AND (cb.status IN ('delivering','dead_letter') "
+                            "OR cb.status='pending' AND r.request_id IS NOT NULL)", (job_id,)).fetchone():
+                return None
+            stale = [row['run_id'] for row in conn.execute(
+                "SELECT run_id FROM schedule_callback_outbox WHERE job_id=? AND status='pending'", (job_id,))]
+            conn.execute("UPDATE schedule_callback_outbox SET status='canceled', updated_at=?, "
+                         "next_attempt_at=NULL, wait_reason='superseded' WHERE job_id=? AND status='pending'",
+                         (now, job_id))
+            for stale_id in stale:
+                conn.execute("UPDATE schedule_runs SET status='canceled', finished_at=?, "
+                             "notify_status='suppressed_canceled', summary='已由最新巡检替代' "
+                             "WHERE run_id=? AND status='running' AND request_id IS NULL", (now, stale_id))
         chain = _chain(conn, job['root_run_id'])
         remaining = chain['remaining_wakeups']
         reserved = conn.execute("SELECT COUNT(*) FROM schedule_callback_outbox WHERE root_run_id=? "
@@ -2142,7 +2224,7 @@ def enqueue_watch_callback(job_id, *, run_id, trigger, target_session_id, payloa
         if expired or now >= job['expires_at']:
             trigger = 'expired' if expired or remaining <= 1 else 'stage_expired'
             terminal_status, final_error = 'completed', None
-        elif trigger == 'expired':
+        elif trigger == 'expired' and not (is_periodic_watch(job) and remaining <= 1):
             return None  # concurrent extension won
         body = dict(payload, terminal_status=terminal_status, final_error=final_error)
         event_id = 'wevt_' + secrets.token_hex(8)
@@ -2222,6 +2304,17 @@ def ack_watch_callback(event_id, *, target_session_id, request_id, now=None):
         elif event['trigger'] == 'probe_error':
             changes.update(_probe_pause_fields(job, final_error))
             changes['consecutive_failures'] = job['consecutive_failures'] + 1
+        if (is_periodic_watch(job) and event['trigger'] == 'periodic_check'
+                and not canceled_after_admission and now < chain['expires_at']
+                and now < job['expires_at'] and chain['remaining_wakeups'] > 1):
+            meta = dict(job['watch_meta'])
+            meta['check_count'] = meta.get('check_count', 0) + 1
+            meta.update(last_check_at=now, last_check_request_id=request_id)
+            backoff = meta.get('backoff_intervals') or []
+            delay = backoff[min(meta['check_count'] - 1, len(backoff) - 1)] if backoff else job['interval_seconds']
+            changes.update(status='active', enabled=True,
+                           next_run_at=min(now + delay, job['expires_at'], chain['expires_at']),
+                           watch_meta_json=json.dumps(meta, ensure_ascii=False))
         if canceled_after_admission:
             changes.update(status=job['status'], watch_meta_json=json.dumps(job['watch_meta'], ensure_ascii=False))
         if event['payload'].get('legacy_budget_consumed'):

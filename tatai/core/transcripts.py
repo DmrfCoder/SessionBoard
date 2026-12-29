@@ -215,9 +215,9 @@ def with_system_trigger_messages(board, session_id, result):
         return result
     changes = [(index, message) for index, (before, message) in enumerate(zip(messages, projected))
                if message is not before]
-    if not changes:
+    if not changes and len(messages) == len(projected):
         return result
-    encoded = json.dumps((result.get('revision'), changes), sort_keys=True, separators=(',', ':')).encode('ascii')
+    encoded = json.dumps((result.get('revision'), len(projected), changes), sort_keys=True, separators=(',', ':')).encode('ascii')
     revision = int(hashlib.sha1(encoded).hexdigest()[:12], 16)
     return dict(result, messages=projected, revision=revision)
 
@@ -226,7 +226,7 @@ def human_outbox_messages(board, session_id, messages):
     """Match the outbox against human inputs, including in unprojected host logs."""
     candidates = [message for message in messages if turn_triggers.is_human_user_message(message)
                   and not (is_worktree_conflict_trigger(message) or _is_post_deploy_report_trigger(message))]
-    projected = turn_triggers.project_system_trigger_messages(board, session_id, candidates)
+    projected = turn_triggers.project_system_trigger_messages(board, session_id, candidates, silent_watch_turns=False)
     return [message for message in projected if turn_triggers.is_human_user_message(message)]
 
 
@@ -236,7 +236,7 @@ def outbox_reconcile_messages(board, session_id, messages):
                   if isinstance(message, dict)
                   and (turn_triggers.is_human_user_message(message) or message.get('kind') == 'system_trigger')
                   and not (is_worktree_conflict_trigger(message) or _is_post_deploy_report_trigger(message))]
-    projected = turn_triggers.project_system_trigger_messages(board, session_id, candidates)
+    projected = turn_triggers.project_system_trigger_messages(board, session_id, candidates, silent_watch_turns=False)
     return [message for message in projected
             if turn_triggers.is_human_user_message(message) or message.get('kind') == 'system_trigger']
 
@@ -522,7 +522,15 @@ def read_raw_host_transcript(board, session_id):
                 if cached['image_entry'] is not None:
                     board.transcripts[session_id] = cached['image_entry']
         else:
-            provider = session_hosts.owner(session_id)['provider']
+            try:
+                owner_provider = session_hosts.owner(session_id).get('provider')
+            except Exception:
+                owner_provider = None
+            task_provider = _session_task(board, session_id).get('provider')
+            if owner_provider and (owner_provider != 'codex' or not task_provider or task_provider == 'codex'):
+                provider = owner_provider
+            else:
+                provider = task_provider or 'codex'
             result = _read_host_transcript(board, session_id, provider)
             if stamp is not None:
                 wire_stamp = content_stamp(board, _session_task(board, session_id), include_outbox=False)

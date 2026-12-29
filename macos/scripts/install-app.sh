@@ -44,7 +44,7 @@ PAYLOAD = Path('Contents/Resources/payload')
 HOME_PAGE = 'assets/dashboard.html'
 PENDING_INSTALL_STATE_FILE = 'pending-local-install.json'
 LOCAL_INSTALL_RECEIPT_FILE = 'local-install-receipt.json'
-LAUNCH_READY_TIMEOUT_SECONDS = 75
+LAUNCH_READY_TIMEOUT_SECONDS = 150
 VERIFY_FILES = (
     HOME_PAGE,
     'tatai/core/team_orchestrator.py',

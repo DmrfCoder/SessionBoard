@@ -34,6 +34,7 @@ _WATCH_STATES = {
     'expired': '已超时',
     'probe_error': '探针异常',
     'relay': '中继唤醒',
+    'periodic_check': '定时巡检',
 }
 _DEPLOY_PREFIX = 'Tower 发布终态回执已送达。'
 _DEPLOY_REQUEST_PREFIX = 'worktree_post_deploy_'
@@ -113,6 +114,11 @@ def build_async_watch_trigger(job, run, *, prompt, context, remaining_wakeups=No
         'team_controller_role_id': controller,
         'team_escalated_to_coordinator': meta.get('team_escalated_to_coordinator') is True,
     } if controller else {}
+    if watch_trigger == 'periodic_check':
+        controller_state.update(watch_mode='periodic', silent_trigger=True)
+    elif (job.get('job_kind') == 'async_watch' and job.get('target_kind') == 'session_followup'
+          and job.get('schedule_kind') == 'interval'):
+        controller_state['watch_mode'] = 'periodic'
     return build_trigger_payload(
         'async_watch', summary=' · '.join(filter(None, (_compact(target, 72), state, remaining))),
         prompt=_watch_parts(_schedule_parts(_text(prompt))[0])[0], raw_context=context,
@@ -231,6 +237,51 @@ def record_turn_trigger(session_id, request_id, trigger_payload, *, created_at=N
         ).rowcount
     if changed:
         _note_write()
+
+
+_WATCH_CONTROL_RE = re.compile(
+    r"""<\s*tower-watch-(still-waiting|done)\b((?:[^<>"']|"[^"]*"|'[^']*')*?)/\s*>""", re.I | re.S,
+)
+_WATCH_SUMMARY_RE = re.compile(r"""\bsummary\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.I | re.S)
+
+
+def parse_watch_control_tags(text):
+    """Decode explicit host control tags, leaving the stored raw transcript untouched."""
+    text = _text(text)
+    matches = list(_WATCH_CONTROL_RE.finditer(text))
+    waiting = [match for match in matches if match[1].lower() == 'still-waiting']
+    summary = ''
+    for match in waiting:
+        attr = _WATCH_SUMMARY_RE.search(match[2])
+        if attr:
+            summary = unescape(attr[1] if attr[1] is not None else attr[2]).strip()
+    return dict(still_waiting=bool(waiting), summary=summary,
+                done=any(match[1].lower() == 'done' for match in matches),
+                clean_text=_WATCH_CONTROL_RE.sub('', text).strip())
+
+
+def mark_turn_trigger_outcome(session_id, request_id, *, quiet_noop=None, quiet_summary=None,
+                              watch_done=None, data_dir=None):
+    if not session_id or not request_id:
+        return False
+    updates = {key: value for key, value in (
+        ('quiet_noop', quiet_noop), ('quiet_summary', quiet_summary), ('watch_done', watch_done),
+    ) if value is not None}
+    if not updates or request_id not in load_session_triggers(session_id, [request_id], data_dir=data_dir):
+        return False
+    with db.open_db(data_dir) as conn, db.write_transaction(conn):
+        row = conn.execute('SELECT payload_json FROM turn_triggers WHERE session_id=? AND request_id=?',
+                           (session_id, request_id)).fetchone()
+        if row is None:
+            return False
+        payload = json.loads(row['payload_json'])
+        payload.update(updates)
+        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        changed = conn.execute('UPDATE turn_triggers SET payload_json=? WHERE session_id=? AND request_id=? '
+                               'AND payload_json<>?', (encoded, session_id, request_id, encoded)).rowcount
+    if changed:
+        _note_write()
+    return bool(changed)
 
 
 def bind_turn_trigger_session(request_id, session_id, *, data_dir=None):
@@ -465,16 +516,24 @@ def _potential_legacy_trigger(message):
 
 
 def has_potential_system_trigger(messages):
-    return any(is_human_user_message(msg) and (msg.get('request_id') or _potential_legacy_trigger(msg))
+    return any((is_human_user_message(msg) and (msg.get('request_id') or _potential_legacy_trigger(msg)))
+               or (is_system_trigger_message(msg) and (
+                   (msg.get('trigger') or {}).get('watch_trigger') == 'periodic_check' or
+                   (msg.get('trigger') or {}).get('watch_mode') == 'periodic'))
                for msg in messages)
 
 
-def project_system_trigger_messages(board, session_id, messages, *, data_dir=None):
+def project_system_trigger_messages(board, session_id, messages, *, data_dir=None, silent_watch_turns=True):
     """Project automatic user inputs without mutating the host's transcript."""
-    if not has_potential_system_trigger(messages):
+    if not has_potential_system_trigger(messages) and not any(
+        is_system_trigger_message(msg) and ((msg.get('trigger') or {}).get('watch_trigger') == 'periodic_check'
+                                          or (msg.get('trigger') or {}).get('watch_mode') == 'periodic')
+        for msg in messages
+    ):
         return messages
     data_dir = data_dir if data_dir is not None else getattr(board, 'data_dir', None)
-    request_ids = _request_ids(msg.get('request_id') for msg in messages if is_human_user_message(msg))
+    request_ids = _request_ids(msg.get('request_id') for msg in messages
+                               if is_human_user_message(msg) or is_system_trigger_message(msg))
     recorded = load_session_triggers(session_id, request_ids, data_dir=data_dir)
     missing = set(request_ids).difference(recorded)
     historical = {}
@@ -489,6 +548,8 @@ def project_system_trigger_messages(board, session_id, messages, *, data_dir=Non
                     historical[request_id] = run
     result = []
     for message in messages:
+        if is_system_trigger_message(message) and message.get('request_id') in recorded:
+            message = dict(message, trigger={**(message.get('trigger') or {}), **recorded[message['request_id']]})
         if is_human_user_message(message):
             request_id = _text(message.get('request_id'))
             trigger = recorded.get(request_id)
@@ -501,4 +562,90 @@ def project_system_trigger_messages(board, session_id, messages, *, data_dir=Non
                     trigger, timestamp=message.get('timestamp'), request_id=message.get('request_id'),
                 )
         result.append(message)
-    return result
+    return _project_periodic_watch_turns(board, session_id, result) if silent_watch_turns else result
+
+
+def _watch_turn_unsafe(messages):
+    """Safety wins over explicit quiet tags, including nested host/team event metadata."""
+    signals = frozenset({
+        'error', 'failed', 'stopped', 'question', 'question_prompt', 'ask_question', 'ask_user_question',
+        'approval', 'needs_approval', 'checkpoint', 'design_confirm', 'user_confirmation', 'confirmation',
+        'worktree_deploy_event', 'worktree_integration_event', 'worktree_deploy_child',
+        'worktree_conflict_child', 'changed_files', 'expired', 'stage_expired', 'probe_error', 'budget_parked',
+    })
+    def unsafe(value):
+        if not isinstance(value, dict):
+            return False
+        for key, item in value.items():
+            if key in signals and item:
+                return True
+            if (key in ('role', 'kind', 'type', 'status', 'phase', 'watch_trigger', 'name', 'tool_name')
+                    and isinstance(item, str) and item in signals):
+                return True
+            if isinstance(item, dict) and unsafe(item):
+                return True
+            if isinstance(item, list) and any(unsafe(part) for part in item):
+                return True
+        return False
+    return any(unsafe(message) for message in messages)
+
+
+def _project_periodic_watch_turns(board, session_id, messages):
+    result = []
+    index = 0
+    changed = False
+    while index < len(messages):
+        start = messages[index]
+        trigger = (start.get('trigger') or {}) if isinstance(start, dict) else {}
+        periodic_check = trigger.get('watch_trigger') == 'periodic_check'
+        if not (is_system_trigger_message(start) and trigger.get('kind') == 'async_watch'
+                and (periodic_check or trigger.get('watch_mode') == 'periodic')):
+            result.append(start)
+            index += 1
+            continue
+        changed = True
+        end = index + 1
+        while end < len(messages) and not is_turn_boundary_message(messages[end]):
+            end += 1
+        turn = messages[index:end]
+        replies = [msg for msg in turn[1:] if msg.get('role') == 'assistant']
+        finals = [msg for msg in replies if msg.get('phase') == 'final_answer']
+        finished = end < len(messages) or trigger.get('quiet_noop') is not None or trigger.get('watch_done') is not None
+        if board is not None:
+            session = (getattr(board, 'sessions', {}) or {}).get(session_id) or {}
+            finished = finished or session.get('status') in ('completed', 'failed', 'stopped')
+        final = finals[-1] if finals else (replies[-1] if replies and finished else None)
+        parsed = parse_watch_control_tags(final.get('text')) if final else parse_watch_control_tags('')
+        unsafe = _watch_turn_unsafe(turn) or trigger.get('quiet_noop') is False
+        # A final done or explicit fail-visible settlement always overrides an older quiet verdict.
+        quiet = (periodic_check and not unsafe and not parsed['done'] and not trigger.get('watch_done')
+                 and (trigger.get('quiet_noop') is True
+                      or trigger.get('quiet_noop') is not False and final and parsed['still_waiting']))
+        if quiet:
+            index = end
+            continue
+        if periodic_check and not unsafe and final is None:
+            result.extend(dict(msg, watch_silent_in_progress=True,
+                               watch_silent_request_id=start.get('request_id')) for msg in turn)
+            index = end
+            continue
+        cleaned = [dict(msg, text=parse_watch_control_tags(msg.get('text'))['clean_text'])
+                   if msg.get('role') == 'assistant' else msg for msg in turn[1:]]
+        origin = dict(kind='async_watch', job_id=trigger.get('job_id'), run_id=trigger.get('run_id'),
+                      label='守望自动检查', summary=parsed['summary'] or trigger.get('quiet_summary') or trigger.get('summary', ''),
+                      timestamp=start.get('timestamp'), watch_trigger=trigger.get('watch_trigger'))
+        target = next((i for i, msg in enumerate(cleaned) if msg.get('role') == 'assistant'
+                       and msg.get('phase') == 'final_answer'), None)
+        if target is None:
+            target = next((i for i, msg in enumerate(cleaned) if msg.get('role') == 'assistant'), None)
+        if target is not None:
+            cleaned[target] = dict(cleaned[target], watch_origin=origin)
+        if cleaned:
+            result.extend(cleaned)
+        elif unsafe:
+            # Retain a real failure when the host has not produced any reply yet.
+            result.append(start)
+        else:
+            result.append(dict(start, watch_silent_in_progress=True, watch_silent_request_id=start.get('request_id')))
+        index = end
+    return result if changed else messages

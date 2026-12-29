@@ -609,6 +609,7 @@ function renderConversation(opts = {}){
   messages.className='conversation-inner'+(finalOnly?' final-only-mode':'');
   const groups=[];
   for(const [index,rawItem] of serverMessages.entries()){
+    if(rawItem.watch_silent_in_progress===true)continue;
     const kind=rawItem.team_meta?.kind||rawItem.kind;
     const isTeamCard=teamConversationCards.has(kind);
     const hiddenRestartCheckpoint=isHistoricalServiceRestartCheckpoint(rawItem,currentTask);
@@ -655,7 +656,12 @@ function renderConversation(opts = {}){
   }
   const lastServerGroup=groups.findLast(group=>!group.hiddenRestartCheckpoint&&group.items[0]?.kind!=='compaction');
   const activeFollowupForConv=(typeof followup!=='undefined'&&followup&&!(typeof isStaleFollowup==='function'&&isStaleFollowup(currentTask,followup)))?followup:null;
-  const sessionRunning=conversationIsRunning(currentTask,activeFollowupForConv?.status||null);
+  const lastRawMessage=serverMessages.at(-1);
+  const silentReqId=lastRawMessage?.watch_silent_request_id||lastRawMessage?.request_id||'';
+  const activeReqId=activeFollowupForConv?.client_request_id||'';
+  const silentWatchRunning=lastRawMessage?.watch_silent_in_progress===true&&
+    (!activeReqId||(!!silentReqId&&activeReqId===silentReqId));
+  const sessionRunning=!silentWatchRunning&&conversationIsRunning(currentTask,activeFollowupForConv?.status||null);
   const SETTLED_STATES=new Set(['failed','canceled','uncertain','moved']);
   const parseMsgTimeSec=ts=>{
     if(typeof ts==='number')return Number.isFinite(ts)&&ts>0?(ts>1e11?ts/1000:ts):0;
