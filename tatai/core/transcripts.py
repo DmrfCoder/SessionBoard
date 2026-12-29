@@ -522,7 +522,15 @@ def read_raw_host_transcript(board, session_id):
                 if cached['image_entry'] is not None:
                     board.transcripts[session_id] = cached['image_entry']
         else:
-            provider = session_hosts.owner(session_id)['provider']
+            try:
+                owner_provider = session_hosts.owner(session_id).get('provider')
+            except Exception:
+                owner_provider = None
+            task_provider = _session_task(board, session_id).get('provider')
+            if owner_provider and (owner_provider != 'codex' or not task_provider or task_provider == 'codex'):
+                provider = owner_provider
+            else:
+                provider = task_provider or 'codex'
             result = _read_host_transcript(board, session_id, provider)
             if stamp is not None:
                 wire_stamp = content_stamp(board, _session_task(board, session_id), include_outbox=False)
@@ -648,7 +656,7 @@ def _integrator_transcript(board, row, visited, include_question_cards, image_so
     rows = []
     revisions = []
     live_metrics = None
-    states = {'queued': 'queued', 'started': 'running', 'settled': 'completed', 'blocked': 'blocked'}
+    states = {'queued': 'queued', 'started': 'running', 'settled': 'completed', 'blocked': 'blocked', 'superseded': 'superseded'}
     for batch in batches:
         child_sid = batch['run_session_id']
         batch_kind = batch.get('kind') or 'deploy'
@@ -672,7 +680,7 @@ def _integrator_transcript(board, row, visited, include_question_cards, image_so
             })
         if batch['completed_at']:
             events.append({
-                **base, 'event_state': states[batch['state']], 'timestamp': batch['completed_at'],
+                **base, 'event_state': states.get(batch['state'], batch['state']), 'timestamp': batch['completed_at'],
                 'text': batch['message'],
                 'post_deploy_commit': _deployment_commit_for_timeline(batch['post_deploy_commit']),
             })
@@ -680,7 +688,7 @@ def _integrator_transcript(board, row, visited, include_question_cards, image_so
             continue
         child = read_transcript(
             board, child_sid, include_question_cards=include_question_cards, copy_result=False, _visited=visited,
-            _cache_nested=batch['state'] in {'settled', 'blocked'},
+            _cache_nested=batch['state'] in {'settled', 'blocked', 'superseded'},
         )
         child_messages = child.get('messages') or []
         revisions.append((child_sid, child.get('revision'), len(child_messages)))
