@@ -1895,3 +1895,100 @@ test('sidebar quick utilities and status filters stay pinned inside .listlabel o
   assert.equal(statusSlot.hidden, true, 'loading state clears and hides status-filters-slot');
   assert.equal(statusSlot.children.length, 0);
 });
+
+test('task loading clears every fixed sidebar slot and restores filters after loading', () => {
+  const h = createHarness({tasks: [
+    {session_id: 'loading-codex', provider: 'codex', project_name: 'Proj', title: '会话一', status: 'completed', unread: true, updated_at: 400},
+    {session_id: 'loading-claude', provider: 'claude', project_name: 'Proj', title: '会话二', status: 'running', updated_at: 400},
+  ]});
+  h.scope.setListMode('project');
+  const hostSlot = h.getEl('host-filters-slot');
+  const quickSlot = h.getEl('list-quick-utils');
+  const statusSlot = h.getEl('status-filters-slot');
+  for (const slot of [hostSlot, quickSlot, statusSlot]) assert.ok(slot.children.length > 0);
+  h.scope.tasks = [];
+  h.scope.initialTasksLoaded = false;
+  h.scope.renderList();
+  for (const slot of [hostSlot, quickSlot, statusSlot]) assert.equal(slot.children.length, 0);
+  assert.equal(hostSlot.hidden, true);
+  assert.equal(statusSlot.hidden, true);
+  assert.ok(h.getEl('list').querySelector('.board-loading-list'));
+
+  h.scope.initialTasksLoaded = true;
+  h.scope.tasks = [
+    {session_id: 'new-codex', provider: 'codex', project_name: 'New', title: '新会话一', status: 'completed', unread: true, updated_at: 400},
+    {session_id: 'new-claude', provider: 'claude', project_name: 'New', title: '新会话二', status: 'running', updated_at: 400},
+  ];
+  h.scope.renderList();
+  for (const slot of [hostSlot, quickSlot, statusSlot]) assert.ok(slot.children.length > 0);
+  assert.equal(hostSlot.hidden, false);
+  assert.equal(statusSlot.hidden, false);
+});
+
+test('cold computer switch clears fixed slots and signature, then empty response leaves skeleton', async () => {
+  const h = createHarness();
+  let activeId = 'local';
+  let deliverEmptyResponse;
+  let refreshCount = 0;
+  Object.assign(h.scope, {
+    initialTasksLoaded: true, tasksHydratedFromCache: false,
+    antigravityStatus: null, modelCatalog: [],
+    pollTimer: null, kickTimer: null, eventSource: null, liveEvents: false,
+    messagesAbort: null, messagesBusy: null, messagesAgain: false,
+    refreshBusy: null, refreshAgain: false, syncFailed: false, staleSince: 0,
+    shownStamp: null, lastSelectedSyncSig: '', lastSelectedRunning: null,
+    selectionGeneration: 0, confirmationBySession: new Map(),
+    sessionNodeCaches: new Map(), promptDrafts: {save() {}},
+    setTimeout: () => 1, clearTimeout() {},
+    select: id => { h.scope.selected = id; },
+    connectEvents() {}, schedulePoll() {},
+    loadModels() {}, loadUsageLimits() {}, loadClaudeUsage() {}, loadAntigravityUsage() {},
+    refresh: () => {
+      refreshCount++;
+      return new Promise(resolve => {
+        deliverEmptyResponse = () => {
+          h.scope.tasks = [];
+          h.scope.initialTasksLoaded = true;
+          h.scope.renderList();
+          resolve();
+        };
+      });
+    },
+  });
+  h.scope.Tatai.computers = {activeId: () => activeId};
+  vm.runInContext(legacy('computer-switch.js'), h.scope);
+  h.scope.renderList();
+  // Reproduce the previous computer having the same empty-list signature.
+  const oldSignature = h.scope.listSignature;
+  assert.ok(oldSignature);
+  const hostSlot = h.getEl('host-filters-slot');
+  const quickSlot = h.getEl('list-quick-utils');
+  const statusSlot = h.getEl('status-filters-slot');
+  for (const slot of [hostSlot, quickSlot, statusSlot]) {
+    slot.append(h.scope.document.createElement('button'));
+    slot.hidden = false;
+  }
+  activeId = 'uncached-peer';
+  h.scope.handleComputerSwitched({id: activeId, prevId: 'local', next: {name: '新电脑'}});
+  assert.equal(h.scope.listSignature, '');
+  assert.equal(h.scope.initialTasksLoaded, false);
+  for (const slot of [hostSlot, quickSlot, statusSlot]) assert.equal(slot.children.length, 0);
+  assert.equal(hostSlot.hidden, true);
+  assert.equal(statusSlot.hidden, true);
+  assert.ok(h.getEl('list').querySelector('.board-loading-list'));
+  assert.equal(refreshCount, 1);
+
+  deliverEmptyResponse();
+  await Promise.resolve();
+  assert.equal(h.getEl('list').querySelector('.board-loading-list'), null);
+  assert.ok(h.getEl('list').querySelector('.sidebar-empty'));
+  assert.equal(h.scope.listSignature, oldSignature);
+});
+
+test('fixed sidebar cleanup safely handles missing lookup and absent slots', () => {
+  const scope = vm.createContext({});
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'web/src/legacy/task-list.js'), 'utf8'), scope);
+  assert.doesNotThrow(() => scope.clearSidebarFilterSlots());
+  scope.$ = () => null;
+  assert.doesNotThrow(() => scope.clearSidebarFilterSlots());
+});

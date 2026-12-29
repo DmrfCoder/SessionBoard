@@ -72,7 +72,7 @@ function setup(tasks) {
   const ids = {
     'integrator-dock': 'section', 'integrator-dock-toggle': 'button', 'integrator-dock-title': 'span',
     'integrator-dock-list': 'div', 'integrator-dock-count': 'span', 'integrator-dock-summary': 'span',
-    'total': 'strong', 'running': 'strong', 'list': 'nav', 'list-quick-utils': 'div', 'host-filters-slot': 'div',
+    'total': 'strong', 'running': 'strong', 'list': 'nav', 'list-quick-utils': 'div', 'host-filters-slot': 'div', 'status-filters-slot': 'div',
   };
   const elements = Object.fromEntries(Object.entries(ids).map(([id, tag]) => [id, new Element(tag)]));
   const doc = {
@@ -234,7 +234,8 @@ test('integrators never enter recent, pinned, project, search, status or archive
   assert.equal(elements.list.querySelector('.project-count').textContent, '1');
   assert.equal(elements.list.querySelector('.project-unread'), undefined);
   assert.equal(elements['host-filters-slot'].hidden, true);
-  assert.equal(elements.list.querySelector('.status-filter-archived').textContent, '已归档0');
+  assert.equal(elements['status-filters-slot'].querySelector('.status-filter-archived').textContent, '已归档0');
+  assert.equal(elements.list.querySelector('.status-filter-archived'), undefined);
   assert.equal(elements['list-quick-utils'].querySelector('.archive-toggle'), undefined);
   assert.equal(elements.list.querySelector('.pinned-group'), undefined);
 
@@ -260,7 +261,7 @@ test('integrators never enter recent, pinned, project, search, status or archive
 test('pending integrator popups appear in every pending list mode and return to the deployment dock after resolution', () => {
   const active = integrator('deploy', {status: 'deploying'}, {status: 'running', pinned: true, unread: true});
   const {context, elements, toggle, dockList, summary, navigated, requests} = setup([active, task('ordinary')]);
-  const filter = status => elements.list.findAll(node => node.dataset.status === status)[0];
+  const filter = status => elements['status-filters-slot'].findAll(node => node.dataset.status === status)[0];
   const pending = () => filter('pending');
   for (const [signal, value, label] of [
     ['pending_questions', [{id: 'question'}], '待回答'],
@@ -313,7 +314,7 @@ test('pending filters render when the only session is a deployment awaiting appr
   const {context, elements} = setup([integrator('deploy', {status: 'deploying'}, {needs_approval: true})]);
   context.initialTasksLoaded = false;
   context.renderList();
-  const pending = elements.list.findAll(node => node.dataset.status === 'pending')[0];
+  const pending = elements['status-filters-slot'].findAll(node => node.dataset.status === 'pending')[0];
   assert.equal(pending.textContent, '待处理1');
   pending.click();
   assert.deepEqual(rows(elements.list), ['deploy']);

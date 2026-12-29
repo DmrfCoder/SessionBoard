@@ -2257,6 +2257,19 @@ function setReadAllButtonBusy(button,pending){
   button.textContent=pending?uiText('sidebar.readAllBusy','正在标为已读…'):uiText('sidebar.readAll','全部已读')
 }
 
+function clearSidebarFilterSlots(){
+  if(typeof $!=='function')return;
+  for(const id of ['host-filters-slot','status-filters-slot']){
+    const slot=$(id);
+    if(slot){
+      slot.replaceChildren();
+      slot.hidden=true
+    }
+  }
+  const quickSlot=$('list-quick-utils');
+  if(quickSlot)quickSlot.replaceChildren()
+}
+
 function listTools(mountStatusFilters=true){
   const ordinary=ordinaryListTasks();
   const pool=unarchivedPool(),byHost=new Map();
@@ -2595,13 +2608,7 @@ function renderList(restoring=false,force=false){
   if(listVisible&&!restoring)saveListScroll();
   listSignature=nextSignature;
   activeSwipeWrap=null;
-  if(tasksLoadingNow){
-    const statusSlot=typeof $==='function'?$('status-filters-slot'):null;
-    if(statusSlot){
-      statusSlot.replaceChildren();
-      statusSlot.hidden=true
-    }
-  }
+  if(tasksLoadingNow)clearSidebarFilterSlots();
   const tools=tasksLoadingNow?[]:listTools(hasListTasks);
   const rows=tasksLoadingNow||archivedLoadingNow?[]:listRows();
   restoringListScroll=true;
