@@ -35,8 +35,18 @@ if [ -z "$PYTHON_BIN" ]; then
     echo "deploy: 需要 Python 3.11 或更高版本" >&2
     exit 1
 fi
+rebuilt_dashboard=0
+cleanup_rebuilt_dashboard() {
+    local status=$?
+    if [ "$status" -ne 0 ] && [ "$rebuilt_dashboard" = 1 ]; then
+        git checkout -- assets/dashboard.html >/dev/null 2>&1 || true
+    fi
+    exit "$status"
+}
+trap cleanup_rebuilt_dashboard EXIT
 if ! make build-check; then
     echo "deploy: assets/dashboard.html 与 web/src 不一致，自动重新构建"
+    rebuilt_dashboard=1
     make build
     make build-check
 fi

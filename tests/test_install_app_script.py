@@ -415,8 +415,9 @@ class InstallAppScriptTests(unittest.TestCase):
              f'运行时内容哈希不匹配（期望 new，实际运行时路径 {runtime}）'),
         ):
             with self.subTest(diagnostic=diagnostic):
+                timeout = namespace['LAUNCH_READY_TIMEOUT_SECONDS']
                 clock = SimpleNamespace(
-                    monotonic=Mock(side_effect=[0, 0, 0, 74.9, 74.9, 75]),
+                    monotonic=Mock(side_effect=[0, 0, 0, timeout - 0.1, timeout - 0.1, timeout]),
                     sleep=Mock(),
                 )
                 namespace.update(time=clock, lock_pid=lambda path: recorded,
@@ -428,10 +429,11 @@ class InstallAppScriptTests(unittest.TestCase):
                     installer.launch(executable, (set(), set()), expected_payload=self.target / PAYLOAD)
 
                 launch_command.assert_called_once()
-                self.assertEqual(launch_command.call_args.kwargs['timeout'], 75)
+                self.assertEqual(timeout, 150)
+                self.assertEqual(launch_command.call_args.kwargs['timeout'], timeout)
                 self.assertEqual(clock.sleep.call_count, 2)
                 self.assertAlmostEqual(clock.sleep.call_args.args[0], 0.1)
-                self.assertIn('等待新 App 与健康后端超时（75 秒）', str(error.exception))
+                self.assertIn(f'等待新 App 与健康后端超时（{timeout} 秒）', str(error.exception))
                 self.assertIn(diagnostic, str(error.exception))
 
     def test_legacy_guard_blocks_and_default_force_allows(self):
