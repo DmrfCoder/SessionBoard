@@ -124,8 +124,7 @@ def invoke_control(step_token, name, arguments, *, data_dir=None):
                 valid, result = control_mcp.validate_tool_call(name, arguments,
                     is_team_session=True, is_coordinator=context['is_coordinator'], task_kind=task_kind)
                 if not valid: return result
-                if name in ('tower_read_context', 'tower_update_blackboard'):
-                    return _invoke_context_tool(store, name, arguments, context)
+                if name in ('tower_read_context', 'tower_update_blackboard'): return _invoke_context_tool(store, name, arguments, context)
                 intent = _translate(name, arguments, context)
                 if intent.kind.value == 'submit_result' and intent.payload['status'] == 'running':
                     node = store.get_node(intent.node_id)
@@ -135,10 +134,11 @@ def invoke_control(step_token, name, arguments, *, data_dir=None):
                     store.record_control_intent(context['run_id'], intent)
                     store.append_event(context['run_id'], 'intent_applied', {'intent_id': intent.intent_id, 'kind': intent.kind.value}, intent.node_id)
                     outcome = state_machine.advance_run(store, context['run_id'])
-                else:
-                    outcome = state_machine.apply_control_intent(store, context['run_id'], intent)
-                if intent.kind.value == 'submit_result':
-                    state_machine.advance_run(store, context['run_id'])
+                else: outcome = state_machine.apply_control_intent(store, context['run_id'], intent)
+                if intent.kind.value == 'submit_result': state_machine.advance_run(store, context['run_id'])
+                elif intent.kind.value == 'publish_spec':
+                    run = store.get_run(context['run_id'])
+                    if run: context_store.sync_spec_to_blackboard(store, run.root_session_id, arguments, updated_by=context['role_id'])
                 return {'ok': True, 'run_id': context['run_id'], 'intent_id': intent.intent_id,
                         'accepted_node_ids': [n['node_id'] for n in intent.payload.get('nodes', [])],
                         'delivery_state': outcome.delivery_state.value}

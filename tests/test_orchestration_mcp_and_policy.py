@@ -186,7 +186,7 @@ class MCPTests(unittest.TestCase):
             transport.tools()
 
     def test_effect_and_parallel_scopes(self):
-        external = dict(task(), side_effect_class='external_side_effect')
+        external = dict(task(), task_kind='ops', side_effect_class='external_side_effect')
         self.assertFalse(self.validate('tower_dispatch_tasks', {'tasks': [external]})[0])
         self.assertTrue(self.validate('tower_dispatch_tasks', {'tasks': [dict(external, idempotency_key='key')]})[0])
         code = dict(task(), task_kind='code', side_effect_class='local_isolated_write')
@@ -534,6 +534,50 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_lifecycle_context(compaction_count=invalid)
         self.assertNotIn('<tower-', cold['static_rules'])
+
+    def test_dispatch_task_kind_and_side_effect_alignment(self):
+        # Research and review tasks must stay read_only_idempotent.
+        for kind in ('research', 'review'):
+            for bad_eff in ('local_isolated_write', 'external_side_effect'):
+                task = {'task_kind': kind, 'side_effect_class': bad_eff, 'brief': 'check'}
+                if bad_eff == 'external_side_effect':
+                    task['idempotency_key'] = 'k1'
+                ok, payload = validate_tool_call(
+                    'tower_dispatch_tasks', {'tasks': [task]},
+                    is_team_session=True, is_coordinator=True)
+                self.assertFalse(ok, (kind, bad_eff))
+                self.assertEqual('validation_failed', payload['error'])
+        # Plan tasks may declare local_isolated_write (e.g. authoring a design spec),
+        # but never external_side_effect.
+        ok, _ = validate_tool_call(
+            'tower_dispatch_tasks',
+            {'tasks': [{'task_kind': 'plan', 'side_effect_class': 'local_isolated_write',
+                        'brief': 'write design spec'}]},
+            is_team_session=True, is_coordinator=True)
+        self.assertTrue(ok)
+        ok, payload = validate_tool_call(
+            'tower_dispatch_tasks',
+            {'tasks': [{'task_kind': 'plan', 'side_effect_class': 'external_side_effect',
+                        'idempotency_key': 'k2', 'brief': 'bad plan'}]},
+            is_team_session=True, is_coordinator=True)
+        self.assertFalse(ok)
+        self.assertEqual('validation_failed', payload['error'])
+
+    def test_plan_local_isolated_write_preserves_write_permission(self):
+        from tatai.core import team_orchestrator
+        designer = {'id': 'designer', 'name': '设计师', 'permission_mode': 'write',
+                    'host': 'claude', 'harness': 'cli', 'side_effect_class': 'local_isolated_write'}
+        routed = team_orchestrator._apply_level_and_mode_routing(designer, action_mode='plan')
+        self.assertEqual('write', routed['permission_mode'])
+        self.assertEqual('方案落盘', routed['phase_label'])
+
+        readonly_plan = dict(designer, side_effect_class='read_only_idempotent')
+        routed_ro = team_orchestrator._apply_level_and_mode_routing(readonly_plan, action_mode='plan')
+        self.assertEqual('read_only', routed_ro['permission_mode'])
+
+        static_ro = dict(designer, permission_mode='read_only')
+        routed_static_ro = team_orchestrator._apply_level_and_mode_routing(static_ro, action_mode='plan')
+        self.assertEqual('read_only', routed_static_ro['permission_mode'])
 
     def test_architecture_size_and_import_boundaries(self):
         files = ['tatai/core/orchestration/control_mcp.py', 'scripts/tower_orchestration_mcp.py',

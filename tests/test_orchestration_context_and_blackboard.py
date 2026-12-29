@@ -346,6 +346,56 @@ class ContextAndBlackboardTests(unittest.TestCase):
         )
         self.assertFalse(ok)
 
+    def test_publish_spec_syncs_blackboard_and_read_context_spec(self):
+        from tatai.core.orchestration import runtime_bridge
+
+        spec_args = {
+            "essence": "Allow family members to edit shared bills and view per-member recap",
+            "invariants": ["Unchanged fields must not trigger classification confirmation"],
+            "root_cause_or_exception": "New feature contract",
+            "file_boundaries": ["server/family_bill_edit.py", "ios/FamilyBillEditView.swift"],
+            "verify_commands": ["pytest server/tests/test_family_bill_edit.py"],
+        }
+        data_dir = Path(self.tmp.name)
+        rb_store_path = data_dir / "orchestration.sqlite3"
+        rb_store = OrchestrationStore(str(rb_store_path))
+        try:
+            context_store.update_blackboard(
+                rb_store, "sess-spec", {"decisions": ["Keep delete owner-only"]}, updated_by="coord"
+            )
+            rb_store.create_run(RunRecord("sess-spec:r1", "sess-spec", coordinator_role="coord"))
+            rb_store.add_nodes("sess-spec:r1", [TaskNode("n1", role_id="reviewer", task_kind="review")])
+            coord_tok = rb_store.issue_step_token("sess-spec:r1", "sess-spec", "", "coord", True)
+            worker_tok = rb_store.issue_step_token("sess-spec:r1", "sess-spec", "n1", "reviewer", False)
+        finally:
+            rb_store.close()
+
+        pub = runtime_bridge.invoke_control(coord_tok, "tower_publish_spec", spec_args, data_dir=data_dir)
+        self.assertTrue(pub["ok"], pub)
+
+        bb_ctx = runtime_bridge.get_blackboard_context("sess-spec", data_dir=data_dir)
+        bb = bb_ctx["blackboard"]
+        self.assertIn("Keep delete owner-only", bb["decisions"])
+        self.assertIn(spec_args["essence"], bb["goals"])
+        self.assertIn(spec_args["invariants"][0], bb["contracts"])
+        self.assertIn("boundary: server/family_bill_edit.py", bb["contracts"])
+        self.assertIn("verify: pytest server/tests/test_family_bill_edit.py", bb["constraints"])
+
+        # Worker/reviewer can read verbatim published spec via tower_read_context(kind="spec").
+        read_res = runtime_bridge.invoke_control(worker_tok, "tower_read_context", {"kind": "spec"}, data_dir=data_dir)
+        self.assertTrue(read_res["ok"], read_res)
+        self.assertEqual(read_res["kind"], "spec")
+        self.assertEqual(read_res["run_id"], "sess-spec:r1")
+        self.assertEqual(read_res["spec"], spec_args)
+
+        # Cross-session spec read with explicit run_id fails with PermissionError.
+        rb_store = OrchestrationStore(str(rb_store_path))
+        try:
+            with self.assertRaises(PermissionError):
+                context_store.read_context(rb_store, "other-sess", kind="spec", run_id="sess-spec:r1")
+        finally:
+            rb_store.close()
+
     def test_context_store_architecture_red_lines(self):
         path = Path(__file__).resolve().parents[1] / "tatai/core/orchestration/context_store.py"
         source = path.read_text(encoding="utf-8")

@@ -136,6 +136,71 @@ def update_blackboard(store, root_session_id: str, patch: Dict[str, Any], *,
     return _build_blackboard_dict(sid, version, payload, actor, now)
 
 
+def _merge_items(existing: List[str], additions: List[str]) -> List[str]:
+    merged = list(existing)
+    seen = set(merged)
+    for item in additions:
+        if item and item not in seen:
+            seen.add(item)
+            merged.append(item)
+    return merged
+
+
+def sync_spec_to_blackboard(store, root_session_id: str, spec: Dict[str, Any], *,
+                            updated_by: str = "") -> Dict[str, Any]:
+    """Project a published implementation spec into the session blackboard without dropping prior items."""
+    if not isinstance(spec, dict) or not spec:
+        return get_blackboard(store, root_session_id)
+    current = get_blackboard(store, root_session_id)
+    patch: Dict[str, List[str]] = {}
+    essence = str(spec.get("essence") or "").strip()
+    if essence:
+        patch["goals"] = _merge_items(current.get("goals", []), [essence])
+    contracts_add: List[str] = []
+    for raw in spec.get("invariants") or ():
+        if isinstance(raw, str) and raw.strip():
+            contracts_add.append(raw.strip())
+    for raw in spec.get("file_boundaries") or ():
+        if isinstance(raw, str) and raw.strip():
+            contracts_add.append("boundary: " + raw.strip())
+    if contracts_add:
+        patch["contracts"] = _merge_items(current.get("contracts", []), contracts_add)
+    constraints_add = [
+        "verify: " + raw.strip()
+        for raw in (spec.get("verify_commands") or ())
+        if isinstance(raw, str) and raw.strip()
+    ]
+    if constraints_add:
+        patch["constraints"] = _merge_items(current.get("constraints", []), constraints_add)
+    if not patch:
+        return current
+    return update_blackboard(store, root_session_id, patch, updated_by=updated_by)
+
+
+def _read_published_spec(store, sid: str, run_id: str = "") -> Dict[str, Any]:
+    if run_id:
+        run = store.get_run(run_id)
+        if run is None:
+            raise KeyError(run_id)
+        if run.root_session_id != sid:
+            raise PermissionError("run belongs to another session")
+        return {"kind": "spec", "run_id": run.run_id, "spec": dict(run.spec or {})}
+    with store._lock:
+        rows = store._db.execute(
+            "SELECT run_id, spec_json FROM orch_runs WHERE root_session_id=? "
+            "ORDER BY updated_at DESC, created_at DESC LIMIT 20",
+            (sid,),
+        ).fetchall()
+    for row in rows:
+        try:
+            parsed = json.loads(row["spec_json"] or "{}")
+        except ValueError:
+            parsed = {}
+        if isinstance(parsed, dict) and parsed:
+            return {"kind": "spec", "run_id": row["run_id"], "spec": parsed}
+    return {"kind": "spec", "run_id": "", "spec": {}}
+
+
 def format_blackboard_prompt(blackboard: Dict[str, Any]) -> str:
     if not isinstance(blackboard, dict):
         return ""
@@ -343,6 +408,8 @@ def read_context(
     capped = min(limit, 200)
     if kind == "blackboard":
         return {"kind": "blackboard", "blackboard": get_blackboard(store, sid)}
+    if kind == "spec":
+        return _read_published_spec(store, sid, str(run_id or ""))
     if kind == "handoff":
         return {"kind": "handoff", "handoff": read_handoff_pack(store, sid, handoff_id)}
     if kind == "handoff_list":

@@ -12300,7 +12300,11 @@ def _apply_level_and_mode_routing(
             role.update(host=route['host'], harness=route['harness'], model=route['model'],
                         effort=route['effort'] or 'medium', research_route_applied=dict(route))
     elif action == 'plan':
-        role.update(permission_mode='read_only', archive_mode='read_only', phase_label='方案规划')
+        if (str(role.get('side_effect_class') or '').strip().lower() == 'local_isolated_write'
+                and role.get('permission_mode') != 'read_only'):
+            role.update(archive_mode='read_only', phase_label='方案落盘')
+        else:
+            role.update(permission_mode='read_only', archive_mode='read_only', phase_label='方案规划')
     elif action == 'review':
         role.setdefault('worker_binding_role_id', f"{role['id']}#review")
         role.update(permission_mode='read_only', archive_mode='read_only', session_policy='reuse_within_turn',

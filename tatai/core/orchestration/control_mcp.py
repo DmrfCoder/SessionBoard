@@ -64,9 +64,9 @@ ORCHESTRATION_TOOLS = [
         'essence': _string(), 'invariants': _array(), 'root_cause_or_exception': _string(),
         'file_boundaries': _array(), 'verify_commands': _array(),
     }, 'essence invariants root_cause_or_exception file_boundaries verify_commands')),
-    _tool('tower_read_context', 'Read session-scoped blackboard, handoff pack, or node receipt on demand.',
+    _tool('tower_read_context', 'Read session-scoped blackboard, published spec, handoff pack, or node receipt on demand.',
           _object({
-              'kind': _string('handoff|blackboard|node_receipt|handoff_list'),
+              'kind': _string('handoff|blackboard|node_receipt|handoff_list|spec'),
               'handoff_id': _string(), 'node_id': _string(), 'run_id': _string(),
               'limit': {'type': 'integer', 'minimum': 1},
           }, 'kind')),
@@ -128,7 +128,14 @@ def _dispatch_errors(tasks):
     parallel = sum(task['task_kind'] == 'code' for task in tasks) >= 2
     for index, task in enumerate(tasks):
         prefix = 'arguments.tasks[%s]' % index
-        if task['side_effect_class'] == 'external_side_effect' and not task.get('idempotency_key'):
+        tkind, seff = task['task_kind'], task['side_effect_class']
+        if tkind in ('research', 'review') and seff != 'read_only_idempotent':
+            errors.append({'path': prefix + '.side_effect_class',
+                           'message': 'Read-only %s tasks must use read_only_idempotent' % tkind})
+        elif tkind == 'plan' and seff == 'external_side_effect':
+            errors.append({'path': prefix + '.side_effect_class',
+                           'message': 'Plan tasks cannot declare external_side_effect'})
+        if seff == 'external_side_effect' and not task.get('idempotency_key'):
             errors.append({'path': prefix + '.idempotency_key', 'message': 'External effects require an idempotency key'})
         if task.get('id') in ids:
             errors.append({'path': prefix + '.id', 'message': 'Duplicate task ID'})
