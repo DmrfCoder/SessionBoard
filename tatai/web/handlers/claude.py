@@ -290,6 +290,7 @@ class ClaudeHandlers:
 
     def handle_create_claude_session(self, payload, *, launch=None):
         """Start a brand-new Claude session directly via non-interactive `claude -p` in Turbo mode."""
+        from tatai.core.board import remove_session_row
         from tatai.web.routes import _notify_board_changed, _with_session_summary
 
         from tatai.web.handlers.followups import classify_handler_input, record_verified_input
@@ -475,7 +476,7 @@ class ClaudeHandlers:
             set_session_dispatch_source(self.server, session_id, payload.get('_resolved_dispatch_source'))
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
             with self.server.lock:
-                removed = self.server.sessions.pop(session_id, None)
+                removed = remove_session_row(self.server.sessions, session_id, reason='claude_launch_failed_rollback', source='web.handlers.claude.handle_create_claude_session')
                 self.server.followups.pop(session_id, None)
                 if removed is not None:
                     mark_deleted = getattr(self.server, 'mark_observed_deleted', None)
@@ -967,6 +968,7 @@ class ClaudeHandlers:
     def _record_claude_activity_locked(self, event, continuing=False, standby_until=None, *,
                                        deploy_suppressed=False, watch_armed_at=None):
         """Update in-memory Claude session state under `self.server.lock` and return deferred I/O work."""
+        from tatai.core.board import remove_session_row
         name, sid = event['hook_event_name'], event['session_id']
         root_sid = event.get('root_board_sid') or sid
         is_child = bool(event.get('is_child_continuation'))
@@ -1039,7 +1041,7 @@ class ClaudeHandlers:
             transcripts[sid] = event['transcript_path']
         target_task = None
         if is_child:
-            self.server.sessions.pop(sid, None)
+            remove_session_row(self.server.sessions, sid, reason='merged_cli_child', source='web.handlers.claude._record_claude_activity_locked')
             root_task = self.server.sessions.get(root_sid)
             if root_task is not None:
                 if not worktree.is_background_turn_trigger(

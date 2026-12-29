@@ -422,6 +422,7 @@ class CodexHandlers:
             self.send_json(503, {'error': str(exc)[:500]})
 
     def record_plugin_activity(self, payload):
+        from tatai.core.board import remove_session_row
         import hashlib
         (name, sid) = (payload['hook_event_name'], payload['session_id'])
         if payload.get('provider') != 'trae' and (
@@ -430,7 +431,7 @@ class CodexHandlers:
         ):
             with self.server.lock:
                 self.server.excluded_sessions.add(sid)
-                existed = self.server.sessions.pop(sid, None) is not None
+                existed = remove_session_row(self.server.sessions, sid, reason='codex_ephemeral_or_no_transcript_hook', source='web.handlers.codex.record_plugin_activity', excluded=True) is not None
                 self.server.followups.pop(sid, None)
             if existed:
                 persist_observed(self.server)
@@ -443,7 +444,7 @@ class CodexHandlers:
             if _obs.is_ignored_background_session(existing_row, title=prompt, prompt=prompt):
                 with self.server.lock:
                     self.server.excluded_sessions.add(sid)
-                    existed = self.server.sessions.pop(sid, None) is not None
+                    existed = remove_session_row(self.server.sessions, sid, reason='ignored_background_session', source='web.handlers.codex.record_plugin_activity', excluded=True) is not None
                     self.server.followups.pop(sid, None)
                 if existed:
                     persist_observed(self.server)
@@ -457,7 +458,7 @@ class CodexHandlers:
             now = time.time()
             with self.server.lock:
                 if child_root:
-                    self.server.sessions.pop(sid, None)
+                    remove_session_row(self.server.sessions, sid, reason='merged_cli_child', source='web.handlers.codex.record_plugin_activity')
                 root_task = self.server.sessions.get(target)
                 if root_task is not None:
                     root_task['last_activity_at'] = now

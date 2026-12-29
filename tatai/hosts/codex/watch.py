@@ -259,6 +259,7 @@ def _rollout_contains_user_message(lines):
 
 def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=None):
     """Run one incremental rollout scan pass across `paths.SESSIONS_DIR`."""
+    from tatai.core.board import remove_session_row
     state = getattr(board, '_codex_watch_state', None)
     if not isinstance(state, dict):
         state = {'offsets': {}, 'active_turns': {}, 'stats_by_session': {}}
@@ -327,7 +328,7 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
         with board.lock:
             board.rollout_paths[session_id] = path
             if root_for_codex:
-                board.sessions.pop(session_id, None)
+                remove_session_row(board.sessions, session_id, reason='merged_cli_child', source='codex.watch.watch_rollouts')
             elif is_team_worker and session_id in board.sessions:
                 task = board.sessions[session_id]
                 if not task.get('is_team_worker'):
@@ -353,7 +354,7 @@ def poll_rollouts_once(board, offsets=None, active_turns=None, stats_by_session=
                 if is_subagent_meta(payload):
                     with board.lock:
                         board.excluded_sessions.add(session_id)
-                        board.sessions.pop(session_id, None)
+                        remove_session_row(board.sessions, session_id, reason='codex_subagent_meta', source='codex.watch.watch_rollouts', excluded=True)
                         board.followups.pop(session_id, None)
                     continue
                 if isinstance(payload.get('cwd'), str):
@@ -686,6 +687,7 @@ def _apply_display_project(sid, task, cache):
 
 def refresh_display_metadata_once(board, *, now=None):
     """Refresh one bounded batch. Return whether to keep polling frequently."""
+    from tatai.core.board import remove_session_row
     now = time.time() if now is None else now
     now_mono = time.monotonic()
     cache = getattr(board, '_codex_metadata_cache', None)
@@ -801,7 +803,7 @@ def refresh_display_metadata_once(board, *, now=None):
                     continue
                 if thread.get('ephemeral') is True:
                     board.excluded_sessions.add(sid)
-                    sessions.pop(sid, None)
+                    remove_session_row(sessions, sid, reason='codex_ephemeral_thread', source='codex.watch.refresh_display_metadata_once', excluded=True)
                     board.followups.pop(sid, None)
                     changed = True
                     continue
@@ -837,11 +839,12 @@ def refresh_display_metadata_once(board, *, now=None):
             if (not task or not codex_task(task) or task.get('created_by_board')
                     or sid in board.rollout_paths):
                 continue
-            if stale.get(sid) is task:
+            is_stale = (stale.get(sid) is task)
+            if is_stale:
                 board.excluded_sessions.add(sid)
             elif task.get('observed_by_board') or (task.get('created_at') or 0) >= now - 180:
                 continue
-            sessions.pop(sid, None)
+            remove_session_row(sessions, sid, reason='codex_stale_missing_rollout' if is_stale else 'codex_transient_expired', source='codex.watch.refresh_display_metadata_once', excluded=is_stale)
             board.followups.pop(sid, None)
             transient.pop(sid, None)
             changed = True

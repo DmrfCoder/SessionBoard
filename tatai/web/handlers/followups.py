@@ -74,6 +74,7 @@ from tatai.web.handlers.worktree import (
 from tatai.web.limits import MAX_PROMPT_BODY, MAX_PROMPT_CHARS, MAX_QUESTION_CHARS, MAX_WORKFLOW_PROMPT_CHARS
 
 _LOG = logging.getLogger(__name__)
+_SESSION_STORAGE_UNAVAILABLE = object()
 
 CODEX_CLI_NATIVE_STOP_HINT = '该会话正在终端命令行中运行，无法通过桌面端通道中断，请在对应终端按 Ctrl+C 停止'
 CODEX_MISSING_OWNER_STOP_HINT = '未找到接管该会话的 Codex 桌面端客户端（若正在终端命令行中运行，请在对应终端按 Ctrl+C 停止）'
@@ -1174,6 +1175,21 @@ class FollowupHandlers:
             'outbox': outbox_items,
         })
 
+    def _resolve_followup_session(self, session_id):
+        """Return a snapshot; the sentinel means a 503 was already sent."""
+        with self.server.lock:
+            task = self.server.sessions.get(session_id)
+            if task is not None:
+                return dict(task)
+        resolver = getattr(self.server, 'resolve_or_restore_session', None)
+        if callable(resolver):
+            try:
+                return resolver(session_id)
+            except (storage.StorageError, sqlite3.Error, OSError):
+                self.send_json(503, {'error': '会话存储暂时不可用，请稍后重试'})
+                return _SESSION_STORAGE_UNAVAILABLE
+        return None
+
     def _handle_cli_host_followup(self, session_id, provider, *, workflow=None, request_session_id=None):
         guest_ctx = self._guest_followup_context(request_session_id or session_id)
         max_prompt = MAX_WORKFLOW_PROMPT_CHARS if workflow else MAX_PROMPT_CHARS
@@ -1193,8 +1209,18 @@ class FollowupHandlers:
         if guest_ctx and payload.get('referenced_sessions'):
             self.send_json(403, {'error': '访客无权引用其他会话上下文'})
             return
+        if guest_ctx:
+            if guest_ctx.get('denied'):
+                self.send_json(403, {'error': '该分享链接为仅查看模式，无法发送追问'})
+                return
+            if (payload.get('cancel') is True or 'edit_queued' in payload or 'send_now' in payload
+                    or 'dismiss' in payload or 'dismiss_request_id' in payload):
+                self.send_json(403, {'error': '访客无权管理排队消息或发件箱记录'})
+                return
+        task_snap = self._resolve_followup_session(session_id)
+        if task_snap is _SESSION_STORAGE_UNAVAILABLE:
+            return
         with self.server.lock:
-            task_snap = dict(self.server.sessions[session_id]) if session_id in self.server.sessions else None
             agy_hint = getattr(self.server, 'antigravity_transcripts', {}).get(session_id) if provider == 'antigravity' else None
         if task_snap is None:
             self.send_json(404, {'error': '任务未被看板收录'})
@@ -1767,7 +1793,14 @@ class FollowupHandlers:
             if payload.get('cancel') or 'edit_queued' in payload or 'send_now' in payload:
                 if guest_ctx is not None:
                     self.send_json(403, {'error': '访客无权管理排队消息'})
-                elif payload.get('cancel'):
+                    return
+                known = self._resolve_followup_session(session_id)
+                if known is _SESSION_STORAGE_UNAVAILABLE:
+                    return
+                if known is None:
+                    self.send_json(404, {'error': '任务未被看板收录'})
+                    return
+                if payload.get('cancel'):
                     self._cancel_queued_cli_followup(session_id, 'team', request_id=payload.get('request_id'))
                 elif 'edit_queued' in payload:
                     self._edit_queued_cli_followup(session_id, 'team', payload)
@@ -1817,6 +1850,12 @@ class FollowupHandlers:
                                   provenance_verified=classification.provenance_verified, principal=classification.principal,
                                   input_origin=classification.source)
                 origin_fields = classified_dispatch_fields(self, classification, payload)
+                task = self._resolve_followup_session(session_id)
+                if task is _SESSION_STORAGE_UNAVAILABLE:
+                    return
+                if task is None:
+                    self.send_json(404, {'error': '任务未被看板收录'})
+                    return
                 with self.server.lock:
                     task = self.server.sessions.get(session_id)
                     if task is None:
@@ -1934,6 +1973,10 @@ class FollowupHandlers:
                     self.send_json(409, {'error': '该会话尚未创建主控底层会话。请重新开启多 Agent 协作并完成一轮，或新建单模型会话。'})
                     return
             if target_sid and target_sid != session_id:
+                for sid in (session_id, target_sid):
+                    restored = self._resolve_followup_session(sid)
+                    if restored is _SESSION_STORAGE_UNAVAILABLE:
+                        return
                 with self.server.lock:
                     available = session_id in self.server.sessions and target_sid in self.server.sessions
                 if not available:
@@ -1972,9 +2015,10 @@ class FollowupHandlers:
             if guest_ctx is not None:
                 self.send_json(403, {'error': '访客无权取消排队任务'})
                 return
-            with self.server.lock:
-                known = session_id in self.server.sessions
-            if not known:
+            known = self._resolve_followup_session(session_id)
+            if known is _SESSION_STORAGE_UNAVAILABLE:
+                return
+            if known is None:
                 self.send_json(404, {'error': '任务未被看板收录'})
                 return
             self._cancel_queued_cli_followup(session_id, 'codex', request_id=payload.get('request_id'))
@@ -1983,9 +2027,10 @@ class FollowupHandlers:
             if guest_ctx is not None:
                 self.send_json(403, {'error': '访客无权编辑排队任务'})
                 return
-            with self.server.lock:
-                known = session_id in self.server.sessions
-            if not known:
+            known = self._resolve_followup_session(session_id)
+            if known is _SESSION_STORAGE_UNAVAILABLE:
+                return
+            if known is None:
                 self.send_json(404, {'error': '任务未被看板收录'})
                 return
             self._edit_queued_cli_followup(session_id, 'codex', payload, request_session_id=request_session_id)
@@ -1997,9 +2042,10 @@ class FollowupHandlers:
             if provider != 'codex':
                 self.send_json(409, {'error': MID_TURN_UNSUPPORTED})
                 return
-            with self.server.lock:
-                known = session_id in self.server.sessions
-            if not known:
+            known = self._resolve_followup_session(session_id)
+            if known is _SESSION_STORAGE_UNAVAILABLE:
+                return
+            if known is None:
                 self.send_json(404, {'error': '任务未被看板收录'})
                 return
             self._send_now_queued_cli_followup(session_id, 'codex', payload, request_session_id=request_session_id)
@@ -2047,6 +2093,9 @@ class FollowupHandlers:
                 raise ValueError('effort')
         except (ValueError, TypeError, AttributeError):
             self.send_json(400, {'error': f'请输入不超过 {MAX_PROMPT_CHARS} 字的追问'})
+            return
+        restored = self._resolve_followup_session(session_id)
+        if restored is _SESSION_STORAGE_UNAVAILABLE:
             return
         messages = None
         if quote is not None:

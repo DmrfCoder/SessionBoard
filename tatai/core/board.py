@@ -84,6 +84,53 @@ _EVENT_ROW_KEYS = _OBSERVER_NOTIFY_KEYS | frozenset({
 })
 
 
+class SessionRestoreStorageError(storage.StorageError):
+    """A persistent session could not be read; callers must not report a 404."""
+
+
+def _removal_caller_source():
+    frame = sys._getframe(1)
+    try:
+        while frame is not None:
+            owner = frame.f_locals.get('self')
+            if not isinstance(owner, _TrackedSessionsMap) and frame.f_code.co_name not in {
+                '_removal_caller_source', '_log_session_removal', 'remove_session_row', 'remove_session',
+            }:
+                path = Path(frame.f_code.co_filename)
+                try:
+                    filename = str(path.relative_to(Path(__file__).resolve().parents[2]))
+                except ValueError:
+                    filename = path.name
+                return f'{filename}:{frame.f_lineno}:{frame.f_code.co_name}'
+            frame = frame.f_back
+        return 'unknown'
+    finally:
+        del frame
+
+
+def _log_session_removal(sid, row, *, reason, source=None, excluded=None):
+    provider = (row.get('provider') or 'codex') if isinstance(row, dict) else 'codex'
+    log = _LOG.warning if reason.startswith('direct_') or reason == 'codex_stale_missing_rollout' else _LOG.info
+    args = (sid, provider, reason, source or _removal_caller_source())
+    message = 'session_removed_from_memory session_id=%s provider=%s reason=%s source=%s'
+    if excluded is not None:
+        message += ' excluded=%s'
+        args += (excluded,)
+    log(message, *args)
+
+
+def remove_session_row(sessions, sid, *, reason, source=None, excluded=None):
+    """Remove a present row with a reason, including lightweight plain-dict test servers."""
+    if isinstance(sessions, _TrackedSessionsMap):
+        return sessions.remove(sid, reason=reason, source=source, excluded=excluded)
+    sentinel = object()
+    row = sessions.pop(sid, sentinel)
+    if row is sentinel:
+        return None
+    _log_session_removal(sid, row, reason=reason, source=source, excluded=excluded)
+    return row
+
+
 class _TrackedSessionRow(dict):
     """Session row dict that marks its owning `_TrackedSessionsMap` dirty on persistable mutations."""
 
@@ -355,7 +402,8 @@ class _TrackedSessionsMap(dict):
                 except Exception:
                     pass
 
-    def _on_row_removed(self, sid):
+    def _on_row_removed(self, sid, *, removed_row, reason, source=None, excluded=None):
+        _log_session_removal(sid, removed_row, reason=reason, source=source, excluded=excluded)
         with self._dirty_lock:
             self._mutation_revision += 1
             self._row_revisions.pop(sid, None)
@@ -410,34 +458,39 @@ class _TrackedSessionsMap(dict):
                 self._aliased_sids.discard(sid)
         self._on_row_replaced(sid, row, existed=existed)
 
+    def remove(self, sid, default=None, *, reason='unspecified', source=None, excluded=None):
+        if sid not in self:
+            return default
+        val = super().pop(sid)
+        self._on_row_removed(sid, removed_row=val, reason=reason, source=source, excluded=excluded)
+        return val
+
     def __delitem__(self, sid):
-        super().__delitem__(sid)
-        self._on_row_removed(sid)
+        val = super().pop(sid)
+        self._on_row_removed(sid, removed_row=val, reason='direct_del')
 
     def pop(self, sid, *args):
         if len(args) > 1:
             raise TypeError(f'pop expected at most 2 arguments, got {1 + len(args)}')
         if sid in self:
-            val = super().pop(sid)
-            self._on_row_removed(sid)
-            return val
+            return self.remove(sid, reason='direct_pop')
         if args:
             return args[0]
         raise KeyError(sid)
 
     def popitem(self):
         sid, val = super().popitem()
-        self._on_row_removed(sid)
+        self._on_row_removed(sid, removed_row=val, reason='direct_popitem')
         return sid, val
 
     def clear(self):
-        sids = list(self.keys())
+        rows = list(self.items())
         with self._dirty_lock:
             self._aliased_sids.clear()
             self._row_revisions.clear()
         super().clear()
-        for sid in sids:
-            self._on_row_removed(sid)
+        for sid, val in rows:
+            self._on_row_removed(sid, removed_row=val, reason='direct_clear')
 
     def update(self, *args, **kwargs):
         other = dict(*args, **kwargs) if (args or kwargs) else {}
@@ -875,7 +928,7 @@ class Board(ThreadingHTTPServer):
             )
             if phantom_sids:
                 for sid in phantom_sids:
-                    removed = self.sessions.pop(sid, None)
+                    removed = self.remove_session(sid, reason='antigravity_phantom_launch', source='Board.__init__')
                     if isinstance(removed, dict) and removed.get('created_by_board'):
                         pruned_created = True
                     self._pending_observed_deletions.add(sid)
@@ -1808,6 +1861,73 @@ class Board(ThreadingHTTPServer):
         finally:
             archive_lock.release()
 
+    def remove_session(self, sid, *, reason, source=None):
+        return remove_session_row(
+            self.sessions, sid, reason=reason, source=source,
+            excluded=sid in getattr(self, 'excluded_sessions', ()),
+        )
+
+    def resolve_or_restore_session(self, session_id):
+        """Resolve the memory cache, or atomically mount one persisted historical session."""
+        with self.lock:
+            existing = self.sessions.get(session_id)
+            if existing is not None:
+                return dict(existing)
+            if (session_id in getattr(self, 'excluded_sessions', ())
+                    or session_id in getattr(self, '_pending_observed_deletions', ())):
+                return None
+            obs_path = Path(getattr(self, 'observed_sessions_path', paths.DATA_DIR / observed_sessions.STANDARD_FILENAME))
+        if not isinstance(session_id, str) or not observed_sessions.SESSION_RE.fullmatch(session_id):
+            return None
+        try:
+            ct_dir, ct_extra = _state_target('created_threads', paths.CREATED_THREADS_FILE, _INITIAL_CREATED_THREADS_FILE)
+            created_row = storage.load_created_thread(ct_dir, session_id, extra_sources=ct_extra, readonly=True)
+            observed_row = observed_sessions.read_one(obs_path, session_id, restoring=True, readonly=True)
+            if created_row is None and observed_row is None:
+                return None
+            if created_row is not None and observed_row is not None:
+                created_ts = created_row.get('updated_at') or 0
+                obs_ts = observed_row.get('updated_at') or 0
+                primary, secondary = ((observed_row, created_row) if obs_ts >= created_ts
+                                      else (created_row, observed_row))
+                merged = dict(primary)
+                for key, value in secondary.items():
+                    if merged.get(key) in (None, '') and value not in (None, ''):
+                        merged[key] = value
+                source_table = 'created_threads+observed_sessions'
+            else:
+                merged = dict(created_row if created_row is not None else observed_row)
+                source_table = 'created_threads' if created_row is not None else 'observed_sessions'
+            for flag in ('created_by_board', 'is_team_root'):
+                if any(row is not None and row.get(flag) is True for row in (created_row, observed_row)):
+                    merged[flag] = True
+            if observed_sessions.is_ignored_background_session(merged):
+                return None
+            provider = merged.get('provider') if merged.get('provider') in {'trae', 'claude', 'antigravity'} else 'codex'
+            native_id = merged.get('native_session_id')
+            for identifier in (session_id, native_id) if native_id and native_id != session_id else (session_id,):
+                root = cli_continuations.root_for_child(identifier, provider)
+                if root and root != session_id:
+                    return None
+            restored_row = observed_sessions.metadata(merged, restoring=True)
+            fallback = {'codex': '未命名任务', 'claude': 'Claude 任务', 'antigravity': 'Antigravity 任务'}.get(restored_row['provider'])
+            if fallback and restored_row.get('title'):
+                restored_row['title'] = clean_automatic_title(restored_row['title']) or fallback
+        except (storage.StorageError, sqlite3.Error, OSError, ValueError, TypeError) as exc:
+            _LOG.warning('session_restore_storage_error session_id=%s error=%s', session_id, exc, exc_info=True)
+            raise SessionRestoreStorageError(str(exc)) from exc
+        with self.lock:
+            existing = self.sessions.get(session_id)
+            if existing is not None:
+                return dict(existing)
+            if (session_id in getattr(self, 'excluded_sessions', ())
+                    or session_id in getattr(self, '_pending_observed_deletions', ())):
+                return None
+            mounted = self.sessions.setdefault(session_id, restored_row)
+            _LOG.warning('session_restored_to_memory session_id=%s source_table=%s provider=%s',
+                         session_id, source_table, restored_row.get('provider') or 'codex')
+            return dict(mounted)
+
     def record_rollout_event(self, session_id, event, when, turn_id=None, title=None):
         from tatai.core import team_orchestrator
         from tatai.web.handlers import worktree
@@ -1849,7 +1969,7 @@ class Board(ThreadingHTTPServer):
             if session_id in self.excluded_sessions:
                 return
             if continuation_root is not None:
-                self.sessions.pop(session_id, None)
+                self.remove_session(session_id, reason='merged_cli_child', source='Board.record_rollout_event')
                 return
             current = self.sessions.get(session_id)
             if event == 'task_started':
@@ -1869,7 +1989,7 @@ class Board(ThreadingHTTPServer):
             elif event == 'user_message' and current is not None:
                 if title and observed_sessions.is_ignored_background_session(current, title=title, prompt=title):
                     self.excluded_sessions.add(session_id)
-                    self.sessions.pop(session_id, None)
+                    self.remove_session(session_id, reason='ignored_background_session', source='Board.record_rollout_event')
                     self.followups.pop(session_id, None)
                     ignored_removed = True
                 else:

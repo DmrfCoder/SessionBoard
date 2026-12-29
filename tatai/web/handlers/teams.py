@@ -279,6 +279,7 @@ class TeamHandlers:
         self.send_json(200, {'ok': True, **catalog})
 
     def handle_create_team_session(self, payload, *, launch=None):
+        from tatai.core.board import remove_session_row
         from tatai.web.routes import _notify_board_changed, _with_session_summary
 
         from tatai.web.handlers.followups import classify_handler_input, record_verified_input
@@ -397,7 +398,7 @@ class TeamHandlers:
             )
         except Exception as exc:
             with self.server.lock:
-                self.server.sessions.pop(session_id, None)
+                remove_session_row(self.server.sessions, session_id, reason='team_create_failed_rollback', source='web.handlers.teams.handle_create_team_session')
                 self.server.followups.pop(session_id, None)
                 mark_deleted = getattr(self.server, 'mark_observed_deleted', None)
                 if callable(mark_deleted):

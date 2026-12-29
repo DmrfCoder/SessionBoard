@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -46,7 +47,7 @@ from tatai import identity, paths, storage
 from tatai.storage.wal_keeper import db_and_wal_signature
 from tatai.core import archive_bridge, goal_ledger, hook_protocol, runtime_updater, schedule_store, worktree_integrator
 from tatai.core.approvals.policy import HOST as TIER_HOST, TURBO as TIER_TURBO
-from tatai.core.board import board_archived, CLIENT_DISCONNECT_ERRORS
+from tatai.core.board import board_archived, CLIENT_DISCONNECT_ERRORS, remove_session_row
 from tatai.core.dispatch import terminal_resume_command
 from tatai.core.events import _worktree_snapshot, board_signature, cached_host_stamp_probe, content_stamp
 from tatai.core.followup_state import _is_cli_runner, single_model_task_view
@@ -728,7 +729,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         launches = worktree._deployment_launches_locked(server)
         if prune_children:
             for cid in child_ids:
-                server.sessions.pop(cid, None)
+                remove_session_row(server.sessions, cid, reason='merged_cli_child', source='routes._session_summary_rows')
         board_state = _board_state(server)
         pinned_map = dict(_board_dict(board_state, 'pinned_sessions'))
         custom_titles = dict(_board_dict(board_state, 'custom_titles'))
@@ -1305,7 +1306,7 @@ def _stalled_stop_requests(state):
 def _session_list_memory(server, child_ids=()):
     with server.lock:
         for sid in child_ids:
-            server.sessions.pop(sid, None)
+            remove_session_row(server.sessions, sid, reason='merged_cli_child', source='routes._session_list_memory')
         state = _board_state(server)
         tasks = {sid: dict(task) for sid, task in server.sessions.items()}
         followups = {sid: dict(row) for sid, row in _board_dict(state, 'followups').items()
@@ -1325,7 +1326,7 @@ def _session_list_memory_snapshot(server, child_ids=(), *, question_cache=None):
     if callable(revision_fn):
         with server.lock:
             for sid in child_ids:
-                server.sessions.pop(sid, None)
+                remove_session_row(server.sessions, sid, reason='merged_cli_child', source='routes._session_list_memory_snapshot')
             revision = revision_fn()
             if revision is not None:
                 state = _board_state(server)
@@ -2144,6 +2145,14 @@ def get_messages(self, path, match):
         task = self.server.sessions.get(session_id)
         if task is not None:
             task = dict(task)
+    if task is None:
+        resolver = getattr(self.server, 'resolve_or_restore_session', None)
+        if callable(resolver):
+            try:
+                task = resolver(session_id)
+            except (storage.StorageError, sqlite3.Error, OSError):
+                self.send_json(503, {'error': 'session storage temporarily unavailable'})
+                return
     if task is None:
         snapshot = _worktree_snapshot(self.server, worktree.worktree_store(self.server))
         task = next(iter(worktree_integrator.integrator_session_views(

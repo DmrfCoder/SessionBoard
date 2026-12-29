@@ -391,6 +391,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
     Returns `(changed, dispatch_queued)` where `dispatch_queued` is the list of
     session IDs that just settled to idle while having a queued board follow-up.
     """
+    from tatai.core.board import remove_session_row
     use_delta = (
         antigravity_sessions.discover_sessions is getattr(antigravity_sessions, '_ORIG_DISCOVER_SESSIONS', None)
         and antigravity_sessions._scan_desktop_summaries_with_health is getattr(antigravity_sessions, '_ORIG_SCAN_SUMMARIES', None)
@@ -468,7 +469,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 if sub_sid not in board.excluded_sessions:
                     board.excluded_sessions.add(sub_sid)
                     discovery_exclusions.add(sub_sid)
-                if board.sessions.pop(sub_sid, None) is not None:
+                if remove_session_row(board.sessions, sub_sid, reason='antigravity_subagent_watch', source='antigravity.watch.sync_antigravity_sessions', excluded=True) is not None:
                     board.followups.pop(sub_sid, None)
                     changed = True
 
@@ -631,7 +632,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     extra_titles=(item.get('summary_title'),),
                 ):
                     board.excluded_sessions.add(sid)
-                    if board.sessions.pop(sid, None) is not None:
+                    if remove_session_row(board.sessions, sid, reason='ignored_background_session', source='antigravity.watch.sync_antigravity_sessions', excluded=True) is not None:
                         board.followups.pop(sid, None)
                         changed = True
                     archive_candidates.append((native_id, False))
@@ -640,7 +641,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 if item.get('transcript_path'):
                     board.antigravity_transcripts[sid] = Path(item['transcript_path'])
                 if root_sid:
-                    if board.sessions.pop(sid, None) is not None:
+                    if remove_session_row(board.sessions, sid, reason='merged_cli_child', source='antigravity.watch.sync_antigravity_sessions') is not None:
                         board.followups.pop(sid, None)
                         changed = True
                     root_task = board.sessions.get(root_sid)
@@ -1164,7 +1165,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
             if phantom_sids:
                 mark_deleted = getattr(board, 'mark_observed_deleted', None)
                 for psid in phantom_sids:
-                    board.sessions.pop(psid, None)
+                    remove_session_row(board.sessions, psid, reason='phantom_antigravity_launch_watch', source='antigravity.watch.sync_antigravity_sessions')
                     board.followups.pop(psid, None)
                     phantom_candidates.discard(psid)
                 if callable(mark_deleted):

@@ -825,6 +825,7 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id, *, authoritative=Fal
     already-bound launch. When an authoritative binding later replaces a mismatched
     tentative binding for the same `launch_id`, the stale tentative row is cleaned up.
     """
+    from tatai.core.board import remove_session_row
     if not launch_id or not isinstance(conv_id, str) or not UUID_TEXT.fullmatch(conv_id.lower()):
         return None
     conv_id = conv_id.lower()
@@ -878,7 +879,7 @@ def _bind_antigravity_app_launch(board, launch_id, conv_id, *, authoritative=Fal
                     and prev_task.get('launch_id') == launch_id
                     and not prev_task.get('last_event')
                 ):
-                    board.sessions.pop(prev_sid, None)
+                    remove_session_row(board.sessions, prev_sid, reason='antigravity_tentative_sid_rebound', source='antigravity.app._bind_antigravity_app_launch')
                     board.followups.pop(prev_sid, None)
                     stale_tentative_sid = prev_sid
         info['session_id'] = sid

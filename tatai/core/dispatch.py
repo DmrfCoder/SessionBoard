@@ -347,6 +347,7 @@ def terminal_resume_command(task, *, active_id=None, continuations=None):
 
 def resolve_board_session(board, provider, sid, native_id=None, root_hint=None, cwd=None):
     """Map a child CLI continuation ID to `(root_session_id, True)` or `(sid, False)`."""
+    from tatai.core.board import remove_session_row
     mapped = cli_continuations.root_for_child(sid, provider)
     if not mapped and native_id:
         mapped = cli_continuations.root_for_child(native_id, provider)
@@ -372,7 +373,7 @@ def resolve_board_session(board, provider, sid, native_id=None, root_hint=None, 
         elif unmapped_subagent:
             with board.lock:
                 board.excluded_sessions.add(sid)
-                board.sessions.pop(sid, None)
+                remove_session_row(board.sessions, sid, reason='unmapped_subagent', source='core.dispatch.resolve_board_session', excluded=True)
             return sid, False
     return sid, False
 

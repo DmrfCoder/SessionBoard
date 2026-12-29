@@ -1796,6 +1796,7 @@ def restore_worktree_waiters(board):
 
 
 def settle_waiter(board, waiter, sid=None):
+    from tatai.core.board import remove_session_row
     from tatai.web.routes import _notify_board_changed
 
     store = worktree_store(board)
@@ -1808,7 +1809,7 @@ def settle_waiter(board, waiter, sid=None):
             bound = store.update_waiter(reservation, payload={**current['payload'], 'bound_session_id': sid})
             with board.lock:
                 if sid != reservation:
-                    board.sessions.pop(reservation, None)
+                    remove_session_row(board.sessions, reservation, reason='worktree_waiter_rebound', source='web.handlers.worktree.settle_waiter')
                 target = board.sessions.get(sid)
                 if target is not None:
                     target['worktree_wait'] = public_waiter(bound)

@@ -1703,6 +1703,7 @@ class AntigravityHandlers:
             return task.get('cwd') == record['repo_root']
 
     def handle_antigravity_hook(self):
+        from tatai.core.board import remove_session_row
         try:
             import antigravity_hook_dispatch
             raw = self.read_plugin_json()
@@ -1753,7 +1754,7 @@ class AntigravityHandlers:
                 parent_changed = False
                 with self.server.lock:
                     self.server.excluded_sessions.add(sid)
-                    self.server.sessions.pop(sid, None)
+                    remove_session_row(self.server.sessions, sid, reason='antigravity_subagent_hook', source='web.handlers.antigravity.handle_antigravity_hook', excluded=True)
                     self.server.followups.pop(sid, None)
                     if root_native_id and not antigravity_sessions._is_monitor_agent(agent_name):
                         parent_sid = session_hosts.canonical('antigravity', root_native_id)
@@ -2091,9 +2092,10 @@ class AntigravityHandlers:
             self.send_json(503, {'error': str(exc)[:500]})
 
     def _exclude_antigravity_session_locked(self, event):
+        from tatai.core.board import remove_session_row
         sid = event['session_id']
         self.server.excluded_sessions.add(sid)
-        if self.server.sessions.pop(sid, None) is not None:
+        if remove_session_row(self.server.sessions, sid, reason='antigravity_subagent_hook', source='web.handlers.antigravity._exclude_antigravity_session_locked', excluded=True) is not None:
             event['_persist_excluded'] = True
         self.server.followups.pop(sid, None)
         event['subagent'] = True
@@ -2302,6 +2304,7 @@ class AntigravityHandlers:
 
     def antigravity_decide(self, event):
         """Hook decision for Antigravity Desktop observation, CLI delta injection, and CLI question cards."""
+        from tatai.core.board import remove_session_row
         name, sid = event['hook_event_name'], event['session_id']
         root_sid = event.get('root_board_sid') or sid
         is_child = bool(event.get('is_child_continuation'))
@@ -2326,7 +2329,7 @@ class AntigravityHandlers:
             return (default_out, None, False, None)
         if event.get('transcript_path') and antigravity_sessions.is_subagent_transcript(event['transcript_path']):
             self.server.excluded_sessions.add(sid)
-            self.server.sessions.pop(sid, None)
+            remove_session_row(self.server.sessions, sid, reason='antigravity_subagent_hook', source='web.handlers.antigravity.antigravity_decide', excluded=True)
             self.server.followups.pop(sid, None)
             event['subagent'] = True
             return (default_out, None, False, None)
@@ -2668,6 +2671,7 @@ class AntigravityHandlers:
     def _record_antigravity_activity_locked(self, event, continuing=False, standby_until=None, prefetched_title=None,
                                             *, deploy_suppressed=False, watch_armed_at=None):
         """Update in-memory Antigravity session state under `self.server.lock` and return deferred I/O work."""
+        from tatai.core.board import remove_session_row
         if event.get('subagent'):
             return None
         name, sid = event['hook_event_name'], event['session_id']
@@ -2708,7 +2712,7 @@ class AntigravityHandlers:
         prev_snap = None
         target_task = None
         if is_child:
-            popped_child = self.server.sessions.pop(sid, None) is not None
+            popped_child = remove_session_row(self.server.sessions, sid, reason='merged_cli_child', source='web.handlers.antigravity._record_antigravity_activity_locked') is not None
             root_task = self.server.sessions.get(root_sid)
             if root_task is not None:
                 prev_snap = _observed_persist_snapshot(root_task)

@@ -356,6 +356,7 @@ def _replay_one(board, endpoint_path, payload, created_at, live_snapshot):
 
     Returns `'replayed'`, `'skipped'` (superseded by newer live state), or `'dropped'`.
     """
+    from tatai.core.board import remove_session_row
     _ensure_scripts_on_path()
     shim = SimpleNamespace(server=board)
 
@@ -413,7 +414,7 @@ def _replay_one(board, endpoint_path, payload, created_at, live_snapshot):
         if event.get('transcript_path') and antigravity_sessions.is_subagent_transcript(event['transcript_path']):
             with board.lock:
                 board.excluded_sessions.add(sid)
-                board.sessions.pop(sid, None)
+                remove_session_row(board.sessions, sid, reason='antigravity_subagent_spool', source='core.hook_spool._replay_one', excluded=True)
                 board.followups.pop(sid, None)
             return 'replayed'
         root_sid, is_child = resolve_board_session(

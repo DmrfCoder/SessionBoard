@@ -14,6 +14,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(1, _REPO_ROOT)
 
 from tatai.hosts.origins import resolve_session_origin
+from tatai.storage.stores import read_observed_session as _db_read_one
 from tatai.storage.stores import read_observed_sessions as _db_read_observed
 from tatai.storage.stores import upsert_observed_sessions as _db_upsert_observed
 
@@ -149,6 +150,15 @@ def read(path, *, restoring=False, readonly=False):
     if path.name == STANDARD_FILENAME:
         return _db_read_observed(path.parent, restoring=restoring, readonly=readonly)
     return read_json(path, restoring=restoring)
+
+
+def read_one(path, session_id, *, restoring=False, readonly=True):
+    """Read one session without swallowing persistent storage failures."""
+    if not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id):
+        return None
+    path = Path(path)
+    target = path.parent if path.name == STANDARD_FILENAME else path
+    return _db_read_one(target, session_id, restoring=restoring, readonly=readonly)
 
 
 @contextmanager

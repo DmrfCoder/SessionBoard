@@ -71,6 +71,86 @@ def _read_observed_json_readonly(path, *, restoring=False):
     return result
 
 
+def _read_session_json(path, session_id, *, observed=False, restoring=False):
+    """Read only the requested entry; unrelated legacy rows need not be valid."""
+    loaded = read_regular_bytes(path)
+    if loaded is None:
+        return None
+    raw = json.loads(loaded[0].decode('utf-8'))
+    if not isinstance(raw, dict):
+        raise ValueError('invalid session metadata file')
+    if observed:
+        if raw.get('version') != 1 or not isinstance(raw.get('sessions'), dict):
+            raise ValueError('invalid observed session metadata file')
+        rows = raw['sessions']
+    else:
+        rows = raw
+    if session_id not in rows:
+        return None
+    item = rows[session_id]
+    if observed:
+        item = sanitize_observed_metadata(item, restoring=restoring)
+        if item['session_id'] != session_id:
+            raise ValueError('observed session metadata identity mismatch')
+    elif not isinstance(item, dict):
+        raise ValueError('invalid created thread metadata')
+    return item
+
+
+def read_observed_session(data_dir, session_id, *, restoring=False, extra_sources=None, readonly=True):
+    """Point-read one persisted session without migrating or scanning SQLite in readonly mode."""
+    if not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id):
+        return None
+    target = resolve_data_dir(data_dir)
+    if target.suffix == '.json' and target.name != 'observed-sessions.json':
+        return _read_session_json(target, session_id, observed=True, restoring=restoring)
+    base = resolve_data_dir(target.parent if target.name == 'observed-sessions.json' else target)
+    exists = db_exists(base) if readonly else _prepare_read(base, extra_sources=extra_sources)
+    if exists:
+        with open_db(base, readonly=True) as conn:
+            row = conn.execute(
+                'SELECT session_id, metadata_json FROM observed_sessions WHERE session_id = ?',
+                (session_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        item = sanitize_observed_metadata(json.loads(row['metadata_json']), restoring=restoring)
+        if item['session_id'] != session_id:
+            raise ValueError('observed session metadata identity mismatch')
+        return item
+    return _read_session_json(base / 'observed-sessions.json', session_id, observed=True, restoring=restoring)
+
+
+def load_created_thread(data_dir, session_id, *, extra_sources=None, readonly=True):
+    """Point-read a created thread, with explicit custom JSON fallback on SQLite misses."""
+    if not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id):
+        return None
+    target = resolve_data_dir(data_dir)
+    if target.suffix == '.json' and target.name != 'created-threads.json':
+        return _read_session_json(target, session_id)
+    base = resolve_data_dir(target.parent if target.name == 'created-threads.json' else target)
+    exists = db_exists(base) if readonly else _prepare_read(base, extra_sources=extra_sources)
+    if exists:
+        with open_db(base, readonly=True) as conn:
+            row = conn.execute(
+                'SELECT session_id, payload_json FROM created_threads WHERE session_id = ?',
+                (session_id,),
+            ).fetchone()
+        if row is not None:
+            item = json.loads(row['payload_json'])
+            if not isinstance(item, dict):
+                raise ValueError('invalid created thread metadata')
+            return item
+    custom = (extra_sources or {}).get('created_threads')
+    if custom is not None:
+        item = _read_session_json(custom, session_id)
+        if item is not None:
+            return item
+    if not exists:
+        return _read_session_json(base / 'created-threads.json', session_id)
+    return None
+
+
 def read_observed_sessions(data_dir=None, *, restoring=False, extra_sources=None, readonly=False):
     """Read all observed session metadata rows from `board-state.sqlite3`."""
     base = resolve_data_dir(data_dir)
