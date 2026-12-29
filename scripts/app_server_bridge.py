@@ -50,6 +50,12 @@ BRIDGE_SLOT_WAIT_TIMEOUT = 120.0
 MAX_CONCURRENT_SHORT_RPCS = 4
 SHORT_RPC_SLOT_WAIT_TIMEOUT = 30.0
 IDLE_RECEIVE_TIMEOUT_SECONDS = 900.0
+MODEL_IDLE_RECEIVE_TIMEOUT_SECONDS = 240.0
+AIDEN_DEFAULT_STREAM_IDLE_TIMEOUT_MS = 180_000
+AIDEN_DEFAULT_STREAM_MAX_RETRIES = 1
+_LOCAL_TOOL_ITEM_TYPES = frozenset({
+    "commandExecution", "mcpToolCall", "fileChange", "webSearch", "toolCall", "functionCall",
+})
 CHANNEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _CHANNEL_SECTIONS = ("model_providers", "profiles")
 _PROFILE_KEYS = ("model_provider", "model", "model_reasoning_effort", "reasoning_effort")
@@ -85,6 +91,10 @@ LEGACY_APPROVAL_METHODS = frozenset({"execCommandApproval", "applyPatchApproval"
 
 class BridgeError(Exception):
     pass
+
+
+class BridgeTimeoutError(BridgeError):
+    is_timeout = True
 
 
 class _ReceiveTimeout(BridgeError):
@@ -1368,7 +1378,7 @@ _AIDEN_QUOTA_EXHAUSTION_REASON_RE = re.compile(
     re.IGNORECASE,
 )
 _AIDEN_TIMEOUT_OR_ABORT_REASON_RE = re.compile(
-    r"timed?\s*out|timeout|upstream\s+stream\s+error|\baborted\b|超时|审查命令超过",
+    r"timed?\s*out|timeout|upstream\s+stream\s+error|\baborted\b|超时|审查命令超过|未返回消息",
     re.IGNORECASE,
 )
 _AIDEN_TRANSIENT_NON_QUOTA_REASON_RE = re.compile(
@@ -2306,6 +2316,7 @@ class AppServerBridge:
     INTERRUPT_COMPLETE_GRACE = 5.0
     TRANSIENT_TURN_RETRY_DELAYS = (3.0, 8.0)
     IDLE_RECEIVE_TIMEOUT_SECONDS = IDLE_RECEIVE_TIMEOUT_SECONDS
+    MODEL_IDLE_RECEIVE_TIMEOUT_SECONDS = MODEL_IDLE_RECEIVE_TIMEOUT_SECONDS
 
     def __init__(
         self,
@@ -2396,6 +2407,7 @@ class AppServerBridge:
         self.active_turn_id = None
         self.last_activity_at = time.monotonic()
         self._idle_reap = False
+        self._active_tool_items = set()
 
         self.untrusted_degraded = False
         self.degrade_notice = None
@@ -2641,7 +2653,9 @@ class AppServerBridge:
                     message = json.loads(line)
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     continue
-                self.last_activity_at = time.monotonic()
+                params = message.get("params") if isinstance(message.get("params"), dict) else {}
+                if not (message.get("method") == "error" and params.get("willRetry") is True):
+                    self.last_activity_at = time.monotonic()
                 return message
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -2675,7 +2689,9 @@ class AppServerBridge:
                     raise BridgeError(self._safe_error(str(detail)))
                 return message.get("result", {})
             self.handle_message(message)
-            self.last_activity_at = time.monotonic()
+            params = message.get("params") if isinstance(message.get("params"), dict) else {}
+            if not (message.get("method") == "error" and params.get("willRetry") is True):
+                self.last_activity_at = time.monotonic()
 
     def _waiting_for_human(self):
         with self._open_lock:
@@ -3312,6 +3328,9 @@ class AppServerBridge:
         elif method == "item/started":
             self._record_item_started(params)
             started_item = params.get("item") if isinstance(params.get("item"), dict) else {}
+            item_id = started_item.get("id") or params.get("itemId")
+            if started_item.get("type") in _LOCAL_TOOL_ITEM_TYPES and item_id:
+                self._active_tool_items.add(item_id)
             if str(started_item.get("type") or "") not in {"", "userMessage"}:
                 self._turn_had_items = True
         elif method == "serverRequest/resolved":
@@ -3333,6 +3352,9 @@ class AppServerBridge:
                 self.latest_agent_text = (self.latest_agent_text + delta)[-8000:]
         elif method == "item/completed":
             item = params.get("item") or {}
+            item_id = item.get("id") or params.get("itemId")
+            if item_id:
+                self._active_tool_items.discard(item_id)
             if item.get("type") == "agentMessage":
                 if isinstance(item.get("text"), str) and item["text"].strip():
                     self._turn_had_items = True
@@ -3344,6 +3366,7 @@ class AppServerBridge:
             self.changed(status="running")
         elif method == "turn/completed" and params.get("threadId") in {None, self.task_id}:
             self.completed = True
+            self._active_tool_items.clear()
             self.waiting_on_approval = False
             with self._question_lock:
                 self._pending_question = None
@@ -3465,6 +3488,23 @@ class AppServerBridge:
                     raise BridgeError("Codex 档案的启动参数包含凭据，无法安全启动")
                 cmd.extend(["-c", f"{key}={literal}"])
         if provider == AIDEN_GW_PROVIDER:
+            configured_fields = profile_fields
+            if configured_fields is None:
+                configured_fields = {}
+                try:
+                    if tomllib is not None:
+                        with (_codex_home(env.get("CODEX_HOME")) / "config.toml").open("rb") as source:
+                            configured_fields = tomllib.load(source).get("model_providers", {}).get(AIDEN_GW_PROVIDER, {})
+                except (OSError, ValueError, AttributeError, TypeError):
+                    configured_fields = {}
+            if not isinstance(configured_fields, dict):
+                configured_fields = {}
+            for key, default in (
+                ("stream_idle_timeout_ms", AIDEN_DEFAULT_STREAM_IDLE_TIMEOUT_MS),
+                ("stream_max_retries", AIDEN_DEFAULT_STREAM_MAX_RETRIES),
+            ):
+                if key not in configured_fields:
+                    cmd.extend(["-c", f"model_providers.aiden_gw.{key}={default}"])
             gw_url = (profile_fields.get("base_url") if profile_fields is not None
                       else _read_aiden_gw_config())
             if not gw_url:
@@ -3530,6 +3570,9 @@ class AppServerBridge:
             idle_timeout = _positive_env(
                 "TOWER_CODEX_BRIDGE_IDLE_TIMEOUT", self.IDLE_RECEIVE_TIMEOUT_SECONDS, float,
             )
+            model_idle_timeout = min(_positive_env(
+                "TOWER_CODEX_BRIDGE_MODEL_IDLE_TIMEOUT", self.MODEL_IDLE_RECEIVE_TIMEOUT_SECONDS, float,
+            ), idle_timeout)
             codex = resolve_codex_cli()
             env = {
                 key: value
@@ -3655,6 +3698,7 @@ class AppServerBridge:
                     with self._steer_lock:
                         self.active_turn_id = None
                     self.completed = False
+                    self._active_tool_items.clear()
                     self.turn_error = None
                     self._turn_error_code = ""
                     self._turn_error_http_status = None
@@ -3704,24 +3748,34 @@ class AppServerBridge:
                             break
                         waiting_for_human = self._waiting_for_human()
                         try:
+                            # Retry notifications can arrive faster than receive's poll
+                            # interval; they must not bypass the idle budget either.
+                            active_idle_limit = idle_timeout if self._active_tool_items else model_idle_timeout
+                            if (not waiting_for_human and interrupt_sent_at is None
+                                    and time.monotonic() - self.last_activity_at >= active_idle_limit):
+                                raise _ReceiveTimeout()
                             message = self.receive(timeout=0.5)
                         except _ReceiveTimeout:
                             now = time.monotonic()
+                            active_idle_limit = idle_timeout if self._active_tool_items else model_idle_timeout
                             if waiting_for_human or self._waiting_for_human():
                                 self.last_activity_at = now
-                            elif interrupt_sent_at is None and now - self.last_activity_at >= idle_timeout:
+                            elif interrupt_sent_at is None and now - self.last_activity_at >= active_idle_limit:
                                 self._idle_reap = True
-                                message = f"Codex 超过 {idle_timeout:g} 秒未返回消息，已停止本轮并回收进程，请重试"
+                                phase = "工具执行" if self._active_tool_items else "等待模型响应"
+                                message = f"Codex 超过 {active_idle_limit:g} 秒未返回消息（{phase}超时），已停止本轮并回收进程，请重试"
                                 try:
                                     errors.write(f"[Tower] {message}\n".encode())
                                 except OSError:
                                     pass
                                 self._interrupt_idle_turn()
-                                raise BridgeError(message) from None
+                                raise BridgeTimeoutError(message) from None
                             continue
                         self.handle_message(message)
                         # A blocking question can spend minutes inside the handler.
-                        self.last_activity_at = time.monotonic()
+                        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+                        if not (message.get("method") == "error" and params.get("willRetry") is True):
+                            self.last_activity_at = time.monotonic()
 
                     if (
                         self.turn_error

@@ -55,6 +55,46 @@ class CompanyChannelOrchestratorTests(unittest.TestCase):
     def execute(self, role, **kwargs):
         return orchestrator._execute_role_step(self.board, 'root', self.cfg, role, '验证', **kwargs)
 
+    def test_single_aiden_timeout_clean_retry_once_without_cooldown(self):
+        from app_server_bridge import BridgeTimeoutError
+        role = dict(self.roles['2-1'], fallback_channels=[])
+        for fail_twice in (False, True):
+            errors = [BridgeTimeoutError('未返回消息'), BridgeTimeoutError('未返回消息') if fail_twice else 'ok']
+            with self.subTest(fail_twice=fail_twice), \
+                 patch.object(orchestrator, '_execute_role_step_once', side_effect=errors) as run, \
+                 patch.object(orchestrator, '_classify_company_fallback_progress', return_value={'state': 'clean_retry'}), \
+                 patch.object(orchestrator.app_server_bridge, '_fetch_aiden_model_quota_row', return_value=('', None)), \
+                 patch.object(orchestrator.app_server_bridge, 'mark_aiden_model_exhausted',
+                              wraps=orchestrator.app_server_bridge.mark_aiden_model_exhausted) as mark, \
+                 patch.object(teams, 'append_ledger_entry') as ledger:
+                if fail_twice:
+                    with self.assertRaises(orchestrator._HarnessUnavailablePause):
+                        self.execute(role, resume_attach={'session_id': 'old'}, force_rotate_reason='old')
+                else:
+                    self.assertEqual(self.execute(role, resume_attach={'session_id': 'old'}, force_rotate_reason='old'), 'ok')
+                self.assertEqual(run.call_count, 2)
+                self.assertIsNone(run.call_args.kwargs['resume_attach'])
+                self.assertIsNone(run.call_args.kwargs['force_rotate_reason'])
+                self.assertEqual(sum(c.kwargs.get('meta', {}).get('kind') == 'aiden_timeout_clean_retry'
+                                     for c in ledger.call_args_list), 1)
+                if fail_twice:
+                    self.assertTrue(mark.call_args.kwargs['is_timeout'])
+                self.assertFalse(orchestrator.app_server_bridge.get_aiden_model_cooldown_info('gpt-6.1-sol'))
+
+    def test_single_aiden_timeout_never_retries_with_side_effects(self):
+        from app_server_bridge import BridgeTimeoutError
+        role = dict(self.roles['3-1'], fallback_channels=[])
+        for state in ('ambiguous_external_write', 'verified_resume'):
+            with self.subTest(state=state), \
+                 patch.object(orchestrator, '_execute_role_step_once', side_effect=BridgeTimeoutError('未返回消息')) as run, \
+                 patch.object(orchestrator, '_classify_company_fallback_progress', return_value={'state': state}), \
+                 patch.object(teams, 'append_ledger_entry') as ledger:
+                with self.assertRaises(orchestrator._HarnessUnavailablePause):
+                    self.execute(role)
+                self.assertEqual(run.call_count, 1)
+                self.assertFalse(any(c.kwargs.get('meta', {}).get('kind') == 'aiden_timeout_clean_retry'
+                                     for c in ledger.call_args_list))
+
     def test_local_gate_error_classification_reaches_gate_card(self):
         from tatai import paths
         from tatai.web.handlers import worktree

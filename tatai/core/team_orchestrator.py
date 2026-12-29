@@ -3620,7 +3620,7 @@ def _is_company_fallback_eligible_error(exc, safe_error, channel):
         return False
     if is_quota_exhausted_error(safe_error) or app_server_bridge.is_model_queue_or_quota_error(safe_error):
         return True
-    if _COMPANY_TIMEOUT_OR_GATEWAY_ERROR_RE.search(safe_error):
+    if bool(getattr(exc, 'is_timeout', False)) or _COMPANY_TIMEOUT_OR_GATEWAY_ERROR_RE.search(safe_error):
         return True
     if channel.get('model_provider') == 'aiden_gw' and app_server_bridge.is_aiden_unavailable_error(safe_error):
         return True
@@ -6842,6 +6842,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
             step_kwargs = dict(kwargs, harness_override='app' if app_exempt else 'cli',
                                allow_cli_fallback=False, codex_options=None)
             overflow_fresh_retried = False
+            same_channel_timeout_retried = False
             switched_to_next = False
             while True:
                 stop_event = step_kwargs.get('stop_event')
@@ -7023,11 +7024,24 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                         and not (stop_event is not None and stop_event.is_set())
                     ):
                         nxt = _find_next_valid_company_candidate(cand_idx + 1)
+                        if (nxt is None and channel.get('model_provider') == 'aiden_gw'
+                                and (bool(getattr(exc, 'is_timeout', False))
+                                     or app_server_bridge._is_aiden_timeout_or_abort_reason(detail))
+                                and fallback_progress['state'] == 'clean_retry'
+                                and not same_channel_timeout_retried):
+                            _check_company_stage_budget(exec_role)
+                            same_channel_timeout_retried = True
+                            teams.append_ledger_entry(root_sid, 'system',
+                                '公司通道响应超时且无副作用，自动重建连接重试 1 次。',
+                                role_id=exec_role['id'], meta={'kind': 'aiden_timeout_clean_retry'})
+                            board.bump_event_seq()
+                            step_kwargs.update(resume_attach=None, force_rotate_reason=None)
+                            continue
                         if nxt is not None:
                             _check_company_stage_budget(exec_role)
                             until_ts = personal_reset_at
                             if channel.get('model_provider') == 'aiden_gw' and channel.get('wire_model'):
-                                is_timeout_exc = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
+                                is_timeout_exc = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) or bool(getattr(exc, 'is_timeout', False))
                                 until_ts, _ = app_server_bridge.mark_aiden_model_exhausted(
                                     f"aiden_gw/{channel['wire_model']}",
                                     reason=detail,
@@ -7066,7 +7080,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                             app_server_bridge.mark_aiden_model_exhausted(
                                 f"aiden_gw/{channel['wire_model']}",
                                 reason=detail,
-                                is_timeout=isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)),
+                                is_timeout=isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) or bool(getattr(exc, 'is_timeout', False)),
                             )
                         recovery = 'aiden'
                     raise _company_pause(
@@ -10781,11 +10795,13 @@ def _gate_history(root_sid, turn_start_seq, roles, *, ignore_deploy_handoff_pass
     return list(reversed(history))
 
 
+DETERMINISTIC_GATE_MAX_REJECTIONS = 2
+
 _DELIVERY_TAG_RE = re.compile(r'<tower-(?:merge-to-main|deploy-after-merge)\b', re.I)
 _REVIEW_PASS_CLAIM_RE = re.compile(r'(?:审查|复审|评审|终审).{0,12}(?:已通过|通过|PASS|CLEAN)', re.I)
 _DEPLOY_DONE_CLAIM_RE = re.compile(
     r'(?:已|已经).{0,12}(?:合回|部署|重启|生效)|(?:合回|部署|重启).{0,12}(?:完成|生效)', re.I)
-_PENDING_DEPLOY_RE = re.compile(r'待|等待|尚未|未(?:完成|部署|合回|生效)|未合回|未部署|没有|不(?:会|得|允许)|禁止|后续|之后|将|计划|需要|请求|(?:合回|部署|重启|上线|生效|完成)后|交付.*(?:执行|处理)')
+_PENDING_DEPLOY_RE = re.compile(r'待|等待|尚未|未(?:完成|部署|合回|生效)|未合回|未部署|没有|不(?:会|得|允许)|禁止|后续|之后|将|计划|需要|请求|(?:合回|部署|重启|上线|生效|完成)后|交付.*(?:执行|处理)|前序|上一(?:批|轮|次|版)|第\s*\d+\s*批|此前|先前|之前|历史|刚才|刚刚|中午|昨晚|昨天|原版|基线|v?\d+\.\d+\.\d+\s*版')
 
 
 def _strip_closing_delivery_controls(text):
@@ -10811,14 +10827,15 @@ def _closing_claims_review_pass(draft):
 
 
 def _closing_deterministic_issue(draft, *, review_history=None, worktree_deploy_deferred=False,
-                                 post_deploy_closeout=False, review_waived=False):
+                                 post_deploy_closeout=False, review_waived=False, has_code_changes=None):
     raw_draft = str(draft or '')
     delivery = bool(_DELIVERY_TAG_RE.search(raw_draft))
     visible_draft = _strip_closing_delivery_controls(raw_draft)
     positive_review = _closing_claims_review_pass(visible_draft)
     if (positive_review or (delivery and not review_waived)) and _has_active_review_revise(review_history):
         return '存在未闭合审查打回，须完成集中独立复审后再交付。'
-    if worktree_deploy_deferred and not post_deploy_closeout:
+    if worktree_deploy_deferred and not post_deploy_closeout and (delivery or has_code_changes is not False):
+        visible_draft = re.sub(r'```[\s\S]*?```|`[^`\n]*`|「[^」]*」|“[^”]*”', '', visible_draft)
         for clause in re.split(r'[。！!；;，,\n]', visible_draft):
             if _DEPLOY_DONE_CLAIM_RE.search(clause) and not _PENDING_DEPLOY_RE.search(clause):
                 return '隔离任务尚未结算部署，不得宣称已合回、部署或重启生效。'
@@ -10956,7 +10973,8 @@ def _review_tree_file_entries(cwd, tree_sha, paths):
 
 
 def _delivery_has_current_clean_review(receipts, roles, review_history, current_tree, production_files,
-                                       *, cwd=None, current_content_tree='', current_file_hashes=None):
+                                       *, cwd=None, current_content_tree='', current_file_hashes=None,
+                                       allow_receipt_fallback=True):
     history = [e for e in (review_history or {}).values() if isinstance(e, dict)
                and e.get('verdict') in {'PASS', 'CLEAN'}]
     has_receipt = _receipts_have_clean_independent_review(receipts, roles, cwd=cwd)
@@ -11006,9 +11024,34 @@ def _delivery_has_current_clean_review(receipts, roles, review_history, current_
                   and hashes[path] == current_file_hashes.get(path)
                   and may_use_unchanged_production()):
                 covered.add(path)
-    if unknown_production and not full_certificate:
-        return False
-    return bool(history) and all(p in covered for p in production)
+    if history:
+        if unknown_production and not full_certificate:
+            return False
+        return all(p in covered for p in production)
+    if allow_receipt_fallback and not history and has_receipt and receipts:
+        latest_prod_write_seq = _latest_prod_write_receipt_seq(receipts, roles, cwd=cwd)
+        for seq, entry in _recent_independent_reviews(receipts, roles, latest_prod_write_seq):
+            if seq <= latest_prod_write_seq or not _review_entry_is_clean(entry):
+                continue
+            meta = entry.get('meta') or {}
+            if current_tree and any(meta.get(key) and meta[key] != current_tree
+                                    for key in ('verified_tree_sha', 'tree_sha')):
+                continue
+            if (current_content_tree and meta.get('verified_content_tree_sha')
+                    and meta['verified_content_tree_sha'] != current_content_tree):
+                continue
+            scopes = _normalize_review_rel_paths(meta.get('scope_paths'), cwd=cwd, keep_full_scope=True)
+            if _scope_covers_all_files(scopes):
+                full_certificate = True
+                covered.update(p for p in production if _path_covered_by_scopes(
+                    p, ('.',), allow_dot_for_external=cwd is None))
+            else:
+                covered.update(p for p in production if _path_covered_by_scopes(
+                    p, scopes, allow_dot_for_external=cwd is None))
+        if unknown_production and not full_certificate:
+            return False
+        return all(p in covered for p in production)
+    return False
 
 
 _REVIEW_WAIVER_CONTEXT_RE = re.compile(r'审查|复审|评审|终审|补审|门禁|review', re.I)
@@ -11092,7 +11135,7 @@ def _record_deterministic_gate_rejection(board, root_sid, result, reason, round_
 
 def _audit_closing_reply(
     board, root_sid, team_cfg, role, result, gate_cfg, cwd, *, user_goal, turn_user_text,
-    turn_start_seq, initial_workspace, round_number, stop_event, turn_start_head=None, deterministic_only=False, review_history=None,
+    turn_start_seq, initial_workspace, round_number, stop_event, turn_start_head=None, deterministic_only=False, review_history=None, skip_deterministic=False,
 ):
     from tatai.web.handlers.worktree import bound_worktree, is_authorized_deploy_continue_handoff
 
@@ -11269,8 +11312,10 @@ def _audit_closing_reply(
            if key in (e.get('meta') or {})}})
         for e in (*[e for e in history if is_execution_receipt(e)], *receipt_entries)]
     latest_prod_write_seq = _latest_prod_write_receipt_seq(normalized_receipts, roles, cwd=cwd)
-    if (any(not _is_low_risk_asset_path(p) for p in _normalize_attributed_file_paths(closing_files, cwd))
-            or (result.get('commit_deltas') and not closing_files)):
+    closing_has_prod_write = bool(
+        any(not _is_low_risk_asset_path(p) for p in _normalize_attributed_file_paths(closing_files, cwd))
+        or (result.get('commit_deltas') and not closing_files))
+    if closing_has_prod_write:
         latest_prod_write_seq = max((entry['seq'] for entry in ledger), default=start_seq) + 1
     review_waived = _user_waived_review_gate(
         user_confirmations, turn_user_text=turn_user_text if start_seq >= latest_prod_write_seq else '',
@@ -11279,8 +11324,9 @@ def _audit_closing_reply(
     deterministic_issue = _closing_deterministic_issue(
         draft, review_history=merged_review_history, review_waived=review_waived,
         worktree_deploy_deferred=worktree_deferred, post_deploy_closeout=post_deploy_closeout,
-    )
-    if not deterministic_issue and ((not review_waived and _DELIVERY_TAG_RE.search(draft)) or _closing_claims_review_pass(draft)):
+        has_code_changes=code_changed,
+    ) if not skip_deterministic else None
+    if not skip_deterministic and not deterministic_issue and ((not review_waived and _DELIVERY_TAG_RE.search(draft)) or _closing_claims_review_pass(draft)):
         reviews = _recent_independent_reviews(receipt_entries, roles, 0)
         if any(
             (str((entry.get('meta') or {}).get('verdict') or '').upper()
@@ -11291,12 +11337,13 @@ def _audit_closing_reply(
             for seq, entry in reviews
         ):
             deterministic_issue = '存在未闭合审查打回，须完成集中独立复审后再交付。'
-    if not deterministic_issue and not review_waived and _DELIVERY_TAG_RE.search(draft):
+    if not skip_deterministic and not deterministic_issue and not review_waived and _DELIVERY_TAG_RE.search(draft):
         production_files = [path for path in attributed_changed_files if not _is_low_risk_asset_path(path)]
         if production_files and not _delivery_has_current_clean_review(
                 normalized_receipts, roles, merged_review_history, current_tree, production_files, cwd=cwd,
                 current_content_tree=review_guard.capture_worktree_snapshot_tree(cwd),
-                current_file_hashes=_hash_paths_for_review(cwd, production_files)):
+                current_file_hashes=_hash_paths_for_review(cwd, production_files),
+                allow_receipt_fallback=not closing_has_prod_write):
             deterministic_issue = '交付合回或部署前，须补齐覆盖当前代码树的 CLEAN/PASS 集中独立审查。'
     if deterministic_issue:
         return _record_deterministic_gate_rejection(board, root_sid, result, deterministic_issue, round_number)
@@ -13976,6 +14023,8 @@ def _run_dynamic_flow(
             )
 
     gate_rejects = int(gate_state.get('round') or 0) if gate_state.get('status') == 'reject' else 0
+    deterministic_gate_rejects = 0
+    deterministic_fused = False
     async_review_launched_sig = None
     gate_cfg = teams.normalize_final_gate(team_cfg.get('final_gate'))
     gate_enabled = gate_cfg['enabled'] and not initial_state.get('turn_read_only')
@@ -14947,13 +14996,17 @@ def _run_dynamic_flow(
                            and not (coordinated_workflow or preserve_sticky_role) else {}),
                     )
                     return 'completed'
+                has_delivery_tag = bool(_DELIVERY_TAG_RE.search(res['clean_reply']))
+                turn_current_head = _git_head_sha(gate_cwd) if turn_start_head else ''
+                turn_has_code_changes = bool(turn_written_files or (
+                    turn_start_head and turn_current_head and turn_current_head != turn_start_head))
                 deterministic_audit = _audit_closing_reply(
                     board, root_sid, team_cfg, current_role, res, gate_cfg, gate_cwd,
                     user_goal=user_goal, turn_user_text=turn_user_text, turn_start_seq=turn_start_seq,
                     initial_workspace=initial_workspace, round_number=gate_rejects + 1,
                     stop_event=stop_event, turn_start_head=turn_start_head, deterministic_only=True,
                     review_history=review_history,
-                ) if (_DELIVERY_TAG_RE.search(res['clean_reply']) or _user_waived_review_gate(
+                ) if (has_delivery_tag or not deterministic_fused) and (has_delivery_tag or _user_waived_review_gate(
                     [dict(e, qa_pairs=(e.get('meta') or {}).get('qa_pairs') or [])
                      for e in teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)
                      if e.get('entry_kind') == 'user_confirmation' or
@@ -14962,14 +15015,36 @@ def _run_dynamic_flow(
                     res['clean_reply'], review_history=review_history,
                     worktree_deploy_deferred=bool(checkout and checkout['managed_by_tower']),
                     post_deploy_closeout=initial_state.get('active_internal_worktree_task') == 'post_deploy_continue',
+                    has_code_changes=turn_has_code_changes,
                 )) else None
                 if deterministic_audit:
                     gate_rejects += 1
-                    pending_coordinator_summary = True
-                    current_prompt = _gate_rework_instruction(
-                        deterministic_audit, current_role, is_architect=architect_active,
-                    )
-                    continue
+                    deterministic_gate_rejects += 1
+                    if budget_hops < hop_budget:
+                        budget_hops += 1
+                    teams.update_team_state(root_sid, budget_hop_count=budget_hops)
+                    rework = _gate_rework_instruction(
+                        deterministic_audit, current_role, is_architect=architect_active)
+                    if (deterministic_gate_rejects <= DETERMINISTIC_GATE_MAX_REJECTIONS
+                            and budget_hops < hop_budget and not _stage_budget_reached()):
+                        pending_coordinator_summary = True
+                        current_prompt = rework
+                        continue
+                    if has_delivery_tag:
+                        checkpoint = dict(checkpoint_progress(), kind='deterministic_gate_pause',
+                            checkpoint_id=uuid.uuid4().hex[:12], reason=deterministic_audit['summary'],
+                            pending_instruction=rework, dynamic_resume_role_id=current_role['id'],
+                            next_role_id=current_role['id'], next_role_mention=current_role.get('mention') or '')
+                        return _record_dynamic_pause_checkpoint(board, root_sid, checkpoint,
+                            role_id=current_role['id'], ledger_text=deterministic_audit['summary'])
+                    deterministic_audit = {**deterministic_audit, 'gate_verdict': 'FUSE_WARNING'}
+                    res['reply_meta']['deterministic_final_gate'] = deterministic_audit
+                    teams.append_ledger_entry(root_sid, 'gate', '交付核对有提醒，已停止重复退回',
+                                              meta=deterministic_audit)
+                    teams.update_team_state(root_sid, final_gate_state={
+                        'status': 'fuse_warning', **deterministic_audit})
+                    board.bump_event_seq()
+                    deterministic_fused = True
                 async_review_launched_sig = _maybe_schedule_async_code_review(
                     board,
                     root_sid,
@@ -15013,11 +15088,13 @@ def _run_dynamic_flow(
                     user_goal=user_goal, turn_user_text=turn_user_text, turn_start_seq=turn_start_seq,
                     initial_workspace=initial_workspace, round_number=gate_rejects + 1,
                     stop_event=stop_event, turn_start_head=turn_start_head, review_history=review_history,
-                ) if gate_enabled or _DELIVERY_TAG_RE.search(res['clean_reply']) or _closing_deterministic_issue(
+                    skip_deterministic=bool(deterministic_fused and not has_delivery_tag),
+                ) if gate_enabled or has_delivery_tag or (not deterministic_fused and _closing_deterministic_issue(
                     res['clean_reply'], review_history=review_history,
                     worktree_deploy_deferred=bool(checkout and checkout['managed_by_tower']),
                     post_deploy_closeout=initial_state.get('active_internal_worktree_task') == 'post_deploy_continue',
-                ) else None
+                    has_code_changes=turn_has_code_changes,
+                )) else None
                 if (audit and audit['gate_verdict'] == 'ERROR' and teams.is_company_only_team(team_cfg)
                         and audit.get('channel_error', True) is True):
                     return pause_closing_review('自动复核')

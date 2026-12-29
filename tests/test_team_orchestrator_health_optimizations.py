@@ -2760,5 +2760,191 @@ class ReviewWaiverClosureTests(_IsolatedHealthTestCase):
         self.assertIsNone(issue('已豁免审查。<tower-merge-to-main />', review_history=history, review_waived=True))
         self.assertIsNotNone(issue('审查已通过', review_history=history, review_waived=True))
 
+class DeterministicStopLossTests(_IsolatedHealthTestCase):
+    def test_deployment_claim_scope_and_quoted_history(self):
+        issue = team_orchestrator._closing_deterministic_issue
+        for text in ('已部署并重启生效。', '主干已合回完成。', '部署完成。', '待合回，已部署生效。'):
+            with self.subTest(text=text):
+                self.assertIsNone(issue(text, worktree_deploy_deferred=True, has_code_changes=False))
+                self.assertIsNotNone(issue(text, worktree_deploy_deferred=True, has_code_changes=True))
+                self.assertIsNotNone(issue(text + '<tower-merge-to-main />',
+                    worktree_deploy_deferred=True, has_code_changes=False))
+        for text in ('```text\n已部署生效\n```', '`已部署生效`', '「已部署生效」', '“已合回主干”',
+                     '前序已部署生效。', '第 54 批已部署生效。', '1.1.182 版已部署生效。',
+                     '刚才已部署生效。', '昨晚已合回主干。', '部署完成后再核验。'):
+            self.assertIsNone(issue(text, worktree_deploy_deferred=True, has_code_changes=True), text)
+        self.assertIsNone(issue('已部署生效', worktree_deploy_deferred=True,
+            post_deploy_closeout=True, has_code_changes=True))
+
+    def test_receipt_fallback_requires_fresh_complete_clean_independent_review(self):
+        def review(seq, scopes, verdict='PASS'):
+            return {'seq': seq, 'entry_kind': 'role_reply', 'role_id': '2-2', 'text': '审查通过',
+                'meta': {'verdict': verdict, 'action_mode': 'review', 'permission_mode': 'read_only',
+                         'scope_paths': scopes, 'slice_label': '独立核验'}}
+        write = {'seq': 2, 'entry_kind': 'role_reply', 'role_id': '2-1', 'text': '修改完成',
+            'meta': {'action_mode': 'code', 'permission_mode': 'write', 'changed_files': ['src/a.py']}}
+        certify = team_orchestrator._delivery_has_current_clean_review
+        for scopes in ([], ['.'], ['*']):
+            self.assertTrue(certify([write, review(3, scopes)], {}, {}, 'current', ['src/a.py']))
+        self.assertTrue(certify([write, review(3, [str(self.workspace / 'src/a.py')]),
+            review(4, ['src/b.py'])], {}, {}, 'current', ['src/a.py', 'src/b.py'], cwd=str(self.workspace)))
+        for rows in ([], [write], [review(1, []), write], [write, review(3, ['src/b.py'])],
+                     [write, review(3, [], 'REVISE')]):
+            self.assertFalse(certify(rows, {}, {}, 'current', ['src/a.py']), rows)
+
+    def test_dynamic_deterministic_rejections_stop_and_consume_budget(self):
+        for delivery in (False, True):
+            sid = 'stop-loss-' + str(delivery)
+            cfg = teams.validate_team_config(teams.tiered_dev_preset())
+            cfg['final_gate'] = {'enabled': True}
+            teams.enable_team_session(sid, cfg, virtual_root=True)
+            self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity',
+                                       'cwd': str(self.workspace), 'status': 'running'}
+            role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+            seq = teams.append_ledger_entry(sid, 'user', '核对结果')
+            calls, normal_skips = [], []
+            def worker(_role, _prompt, instruction):
+                calls.append(instruction)
+                self.assertLessEqual(len(calls), 3)
+                return '已核对。' + ('<tower-merge-to-main />' if delivery else ''), 'stop-loss-worker'
+            def audit(*args, **kwargs):
+                if kwargs.get('deterministic_only'):
+                    return team_orchestrator._record_deterministic_gate_rejection(
+                        args[0], args[1], args[4], '确定性问题', kwargs['round_number'])
+                normal_skips.append(kwargs.get('skip_deterministic'))
+                return None
+            with patch.object(team_orchestrator, '_closing_deterministic_issue', return_value='确定性问题'), \
+                 patch.object(team_orchestrator, '_audit_closing_reply', side_effect=audit), \
+                 patch.object(team_orchestrator, '_maybe_schedule_async_code_review', return_value=''), \
+                 patch.object(team_orchestrator.runtime_bridge, 'closing_delivery_gate', return_value=(True, '')):
+                status = team_orchestrator._run_dynamic_flow(self.board, sid, cfg, role, '核对结果',
+                    user_goal='核对结果', turn_user_text='核对结果', turn_start_seq=seq, worker_executor=worker)
+            self.assertEqual(len(calls), team_orchestrator.DETERMINISTIC_GATE_MAX_REJECTIONS + 1)
+            state = teams.get_team_session(sid)['state']
+            self.assertGreaterEqual(state['budget_hop_count'], 3)
+            if delivery:
+                self.assertEqual(status, 'paused_checkpoint')
+                self.assertEqual(state['checkpoint']['kind'], 'deterministic_gate_pause')
+                self.assertFalse(normal_skips)
+            else:
+                self.assertEqual(status, 'completed')
+                self.assertEqual(normal_skips, [True])
+                self.assertEqual(state['final_gate_state']['status'], 'fuse_warning')
+                self.assertEqual(state['final_gate_state']['gate_verdict'], 'FUSE_WARNING')
+                replies = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'role_reply']
+                self.assertEqual(len(replies), 1)
+                self.assertEqual(replies[0]['meta']['deterministic_final_gate']['gate_verdict'], 'FUSE_WARNING')
+
+class DeterministicReviewP1RegressionTests(_IsolatedHealthTestCase):
+    _git = ReviewWaiverClosureTests._git
+    _repo = ReviewWaiverClosureTests._repo
+
+    def _write_and_review(self, review_meta=None):
+        return [
+            {'seq': 2, 'entry_kind': 'role_reply', 'role_id': '2-1', 'text': '修改完成',
+             'meta': {'action_mode': 'code', 'permission_mode': 'write', 'changed_files': ['src/a.py']}},
+            {'seq': 3, 'entry_kind': 'role_reply', 'role_id': '2-2', 'text': '独立审查通过',
+             'meta': {'action_mode': 'review', 'permission_mode': 'read_only', 'verdict': 'PASS',
+                      'scope_paths': ['src/a.py'], **(review_meta or {})}},
+        ]
+
+    def test_stale_structured_review_never_falls_back_to_old_receipt(self):
+        certify = team_orchestrator._delivery_has_current_clean_review
+        for stale in ({'verified_tree_sha': 'old-tree'}, {'verified_content_tree_sha': 'old-content'},
+                      {'verified_file_hashes': {'src/a.py': 'old-hash'}}):
+            history = {'review': {'verdict': 'PASS', 'reviewed_files': ['src/a.py'], **stale}}
+            with self.subTest(stale=stale):
+                self.assertFalse(certify(self._write_and_review(), {}, history, 'current-tree', ['src/a.py'],
+                    current_content_tree='current-content', current_file_hashes={'src/a.py': 'current-hash'}))
+        self.assertTrue(certify(self._write_and_review(), {}, {}, 'current-tree', ['src/a.py']))
+        self.assertFalse(certify(self._write_and_review(), {}, {}, 'current-tree', ['src/a.py'],
+                                 allow_receipt_fallback=False))
+
+    def test_receipt_fingerprints_must_match_when_present(self):
+        certify = team_orchestrator._delivery_has_current_clean_review
+        for key, current in (('verified_tree_sha', 'current-tree'), ('tree_sha', 'current-tree'),
+                             ('verified_content_tree_sha', 'current-content')):
+            for fingerprint in ('old', current, ''):
+                with self.subTest(key=key, fingerprint=fingerprint):
+                    self.assertEqual(certify(self._write_and_review({key: fingerprint}), {}, {},
+                        'current-tree', ['src/a.py'], current_content_tree='current-content'), fingerprint != 'old')
+        # Conflicting metadata cannot hide behind another matching fingerprint.
+        self.assertFalse(certify(self._write_and_review({'verified_tree_sha': 'current-tree', 'tree_sha': 'old'}),
+            {}, {}, 'current-tree', ['src/a.py']))
+
+    def test_closing_production_write_cannot_use_old_clean_receipt(self):
+        self._repo()
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+        for closing_files in ([], ['tests/test_a.py'], ['src/a.py'], [str(self.workspace / 'src/a.py')]):
+            sid = 'closing-write-' + str(closing_files)
+            teams.enable_team_session(sid, cfg, virtual_root=True)
+            start = teams.append_ledger_entry(sid, 'user', '交付')
+            for entry in self._write_and_review():
+                teams.append_ledger_entry(sid, 'role_reply', entry['text'], role_id=entry['role_id'], meta=entry['meta'])
+            result = {'clean_reply': '交付。<tower-merge-to-main />', 'reply_meta': {}, 'changed_files': closing_files}
+            with self.subTest(closing_files=closing_files), \
+                 patch.object(team_orchestrator, '_delivery_has_current_clean_review',
+                              wraps=team_orchestrator._delivery_has_current_clean_review) as certify:
+                audit = team_orchestrator._audit_closing_reply(self.board, sid, cfg, role, result, cfg['final_gate'],
+                    str(self.workspace), user_goal='交付', turn_user_text='交付', turn_start_seq=start,
+                    initial_workspace={}, round_number=1, stop_event=Event(), deterministic_only=True)
+                if any('src/a.py' in p for p in closing_files):
+                    self.assertEqual(audit['gate_verdict'], 'REJECT')
+                    self.assertIn('覆盖当前代码树', audit['summary'])
+                    self.assertFalse(certify.call_args.kwargs['allow_receipt_fallback'])
+                else:
+                    self.assertIsNone(audit)
+                    self.assertTrue(certify.call_args.kwargs['allow_receipt_fallback'])
+
+    def test_delivery_after_non_delivery_fuse_is_still_checked_and_paused(self):
+        self._repo()
+        real_audit = team_orchestrator._audit_closing_reply
+        for tag in ('<tower-merge-to-main />', '<tower-deploy-after-merge>交付</tower-deploy-after-merge>'):
+            sid = 'fused-later-delivery-' + str(len(tag))
+            cfg = teams.validate_team_config(teams.tiered_dev_preset())
+            cfg['final_gate'] = {'enabled': True}
+            teams.enable_team_session(sid, cfg, virtual_root=True)
+            self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity',
+                                       'cwd': str(self.workspace), 'status': 'running'}
+            role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+            start = teams.append_ledger_entry(sid, 'user', '修复并交付')
+            write = self._write_and_review()[0]
+            teams.append_ledger_entry(sid, 'role_reply', write['text'], role_id=write['role_id'], meta=write['meta'])
+            instructions, prechecks, skips = [], [], []
+            def worker(_role, _prompt, instruction):
+                instructions.append(instruction)
+                self.assertLessEqual(len(instructions), 4)
+                return '核对完成。' + (tag if len(instructions) == 4 else ''), 'fused-delivery-worker'
+            def deterministic_issue(*args, **kwargs):
+                return '确定性文案提醒' if len(instructions) <= 3 else None
+            def audit(*args, **kwargs):
+                if kwargs.get('deterministic_only'):
+                    prechecks.append(len(instructions))
+                    if len(instructions) == 4:
+                        return real_audit(*args, **kwargs)
+                    return team_orchestrator._record_deterministic_gate_rejection(
+                        args[0], args[1], args[4], '确定性文案提醒', kwargs['round_number'])
+                skips.append(kwargs.get('skip_deterministic'))
+                return {'gate_verdict': 'REJECT', 'gate_tier': 'model', 'summary': '仍需补充验收',
+                        'hard_issues': [{'reason': '仍需补充验收', 'action_required': 'needs_execution'}]}
+            with self.subTest(tag=tag), \
+                 patch.object(team_orchestrator, '_closing_deterministic_issue', side_effect=deterministic_issue), \
+                 patch.object(team_orchestrator, '_audit_closing_reply', side_effect=audit), \
+                 patch.object(team_orchestrator, '_maybe_schedule_async_code_review', return_value=''), \
+                 patch.object(team_orchestrator.runtime_bridge, 'closing_delivery_gate', return_value=(True, '')):
+                status = team_orchestrator._run_dynamic_flow(self.board, sid, cfg, role, '修复并交付',
+                    user_goal='修复并交付', turn_user_text='修复并交付', turn_start_seq=start, worker_executor=worker)
+            self.assertEqual(status, 'paused_checkpoint')
+            self.assertEqual(prechecks, [1, 2, 3, 4])
+            self.assertEqual(skips, [True])
+            checkpoint = teams.get_team_session(sid)['state']['checkpoint']
+            self.assertEqual(checkpoint['kind'], 'deterministic_gate_pause')
+            self.assertIn('覆盖当前代码树', checkpoint['reason'])
+            gates = [e['meta']['gate_verdict'] for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'gate']
+            self.assertIn('FUSE_WARNING', gates)
+            self.assertFalse(any(e['entry_kind'] == 'role_reply' and e['role_id'] == role['id']
+                                 for e in teams.list_ledger_entries(sid)))
+
 if __name__ == '__main__':
     unittest.main()

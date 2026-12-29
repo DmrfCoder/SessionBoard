@@ -172,6 +172,59 @@ http_headers = { Authorization = "Bearer fake-auth-header", "X-Trace" = "tower" 
             bridge.run()
         return bridge, requests, start, gateway
 
+    def test_aiden_launch_injects_missing_stream_defaults(self):
+        bridge, _, start, _ = self.run_bridge('aiden_gw/gpt-6.1-sol')
+        self.assertIsNone(bridge.start_error)
+        command = start.call_args.args[0]
+        self.assertIn('model_providers.aiden_gw.stream_idle_timeout_ms=180000', command)
+        self.assertIn('model_providers.aiden_gw.stream_max_retries=1', command)
+        self.assertEqual([arg for arg in command if arg.startswith('model_provider=')],
+                         ['model_provider="aiden_gw"'])
+
+    def test_aiden_launch_preserves_explicit_global_and_profile_stream_settings(self):
+        for profile in (False, True):
+            with self.subTest(profile=profile):
+                config = ('[model_providers.aiden_gw]\n'
+                          'base_url = "http://127.0.0.1:24336/v1"\n'
+                          'stream_idle_timeout_ms = 42000\nstream_max_retries = 0\n')
+                (self.home / 'config.toml').write_text(config, encoding='utf-8')
+                options = {}
+                if profile:
+                    options['codex_profile'] = 'aiden-custom'
+                    (self.home / 'aiden-custom.config.toml').write_text(
+                        'model_provider = "aiden_gw"\n[model_providers.aiden_gw]\n'
+                        'stream_idle_timeout_ms = 77000\nstream_max_retries = 3\n', encoding='utf-8')
+                bridge, _, start, _ = self.run_bridge('aiden_gw/gpt-6.1-sol', **options)
+                self.assertIsNone(bridge.start_error)
+                command = start.call_args.args[0]
+                self.assertNotIn('model_providers.aiden_gw.stream_idle_timeout_ms=180000', command)
+                self.assertNotIn('model_providers.aiden_gw.stream_max_retries=1', command)
+                self.assertEqual((self.home / 'config.toml').read_text(encoding='utf-8'), config)
+                if profile:
+                    self.assertIn('model_providers.aiden_gw.stream_idle_timeout_ms=77000', command)
+                    self.assertIn('model_providers.aiden_gw.stream_max_retries=3', command)
+
+    def test_aiden_stream_defaults_are_independent_and_tolerate_bad_config(self):
+        channel = {'codex_profile': None, 'model_provider': 'aiden_gw',
+                   'provider_info': None, 'wire_model': 'gpt-6.1-sol', 'is_official': False}
+        bridge = bridge_module.AppServerBridge('', 'ping', Mock(), self.home / 'bridge.log')
+        for config, expected in (
+            ('[model_providers.aiden_gw]\nstream_max_retries = 0\n',
+             ['model_providers.aiden_gw.stream_idle_timeout_ms=180000']),
+            ('[model_providers.aiden_gw]\nstream_idle_timeout_ms = 42000\n',
+             ['model_providers.aiden_gw.stream_max_retries=1']),
+            ('not valid toml [', ['model_providers.aiden_gw.stream_idle_timeout_ms=180000',
+                                 'model_providers.aiden_gw.stream_max_retries=1']),
+        ):
+            with self.subTest(config=config):
+                (self.home / 'config.toml').write_text(config, encoding='utf-8')
+                with patch.object(bridge_module, '_read_aiden_gw_config', return_value='http://127.0.0.1:24336/v1'), \
+                     patch.object(bridge_module, '_ensure_aiden_gateway_running', return_value=True), \
+                     patch.object(bridge_module, '_apply_aiden_placeholder_env'):
+                    command = bridge._launch_command('codex', channel, {'CODEX_HOME': str(self.home)})
+                defaults = [arg for arg in command if arg.startswith('model_providers.aiden_gw.stream_')]
+                self.assertEqual(defaults, expected)
+
     def test_launch_with_profile_defaults(self):
         bridge, requests, start, gateway = self.run_bridge(codex_profile="ark-coding-plan")
         self.assertIsNone(bridge.start_error)

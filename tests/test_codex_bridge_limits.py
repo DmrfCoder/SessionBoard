@@ -62,6 +62,18 @@ for raw in sys.stdin:
                 time.sleep(0.58)
                 emit({"method": "item/agentMessage/delta", "params": {"delta": "working"}})
             complete()
+        if prompt in ("tool-done", "tool-then-hold", "tool-hold"):
+            emit({"method": "item/started", "params": {"item": {"id": "cmd", "type": "commandExecution"}}})
+            if prompt != "tool-hold":
+                time.sleep(0.7)
+                emit({"method": "item/completed", "params": {"itemId": "cmd", "item": {"type": "commandExecution"}}})
+                if prompt == "tool-done":
+                    complete()
+        if prompt == "retry-notices":
+            for _ in range(8):
+                time.sleep(0.2)
+                emit({"method": "error", "params": {"willRetry": True, "error": {"message": "retrying"}}})
+            complete()
         if prompt == "approval":
             emit({"id": 101, "method": "item/commandExecution/requestApproval",
                   "params": {"command": "echo approved", "itemId": "cmd", "turnId": "turn"}})
@@ -230,6 +242,58 @@ class CodexBridgeLimitTests(unittest.TestCase):
         self.assertEqual(working.test_events[-1]['status'], 'completed')
         self.assertEqual(working.latest_agent_text, 'workingworking')
         self.assertFalse(working._idle_reap)
+
+    def test_model_idle_timeout_is_typed_and_shorter_than_tool_budget(self):
+        silent = self.new_bridge('hold')
+        silent.MODEL_IDLE_RECEIVE_TIMEOUT_SECONDS = 0.08
+        silent.IDLE_RECEIVE_TIMEOUT_SECONDS = 3.0
+        timeout_type = bridge_module.BridgeTimeoutError
+        with patch.object(bridge_module, 'BridgeTimeoutError', wraps=timeout_type) as timeout:
+            silent.run()
+        timeout.assert_called_once()
+        error = timeout_type(timeout.call_args.args[0])
+        self.assertIsInstance(error, bridge_module.BridgeError)
+        self.assertTrue(error.is_timeout)
+        self.assertIn('未返回消息', str(error))
+        self.assertIn('等待模型响应超时', str(error))
+        self.assertTrue(silent._idle_reap)
+
+    def test_local_tool_budget_and_completion_restore_model_timeout(self):
+        for prompt in ('tool-done', 'tool-then-hold', 'tool-hold'):
+            with self.subTest(prompt=prompt):
+                working = self.new_bridge(prompt)
+                working.MODEL_IDLE_RECEIVE_TIMEOUT_SECONDS = 0.08
+                working.IDLE_RECEIVE_TIMEOUT_SECONDS = 1.2
+                working.run()
+                if prompt == 'tool-done':
+                    self.assertEqual(working.test_events[-1]['status'], 'completed')
+                    self.assertFalse(working._idle_reap)
+                    self.assertEqual(working._active_tool_items, set())
+                else:
+                    phase = '工具执行超时' if prompt == 'tool-hold' else '等待模型响应超时'
+                    self.assertIn(phase, working.test_events[-1]['error'])
+                    self.assertTrue(working._idle_reap)
+
+    def test_retry_notices_do_not_extend_model_idle_deadline(self):
+        working = self.new_bridge('retry-notices')
+        working.MODEL_IDLE_RECEIVE_TIMEOUT_SECONDS = 0.3
+        working.IDLE_RECEIVE_TIMEOUT_SECONDS = 3.0
+        working.run()
+        self.assertTrue(working._idle_reap)
+        self.assertIn('等待模型响应超时', working.test_events[-1]['error'])
+
+    def test_all_local_item_types_and_fallback_ids_are_tracked(self):
+        working = self.new_bridge('hold')
+        for item_type in bridge_module._LOCAL_TOOL_ITEM_TYPES:
+            working.handle_message({'method': 'item/started', 'params': {
+                'itemId': item_type, 'item': {'type': item_type},
+            }})
+        working.handle_message({'method': 'item/started', 'params': {
+            'item': {'id': 'model', 'type': 'reasoning'},
+        }})
+        self.assertEqual(working._active_tool_items, set(bridge_module._LOCAL_TOOL_ITEM_TYPES))
+        working.handle_message({'method': 'turn/completed', 'params': {}})
+        self.assertEqual(working._active_tool_items, set())
 
     def test_approval_pause_survives_empty_receives_and_resumes(self):
         ticks = queue.Queue()
@@ -727,11 +791,14 @@ class AidenPerModelCooldownTests(unittest.TestCase):
             for kwargs in (
                 {'reason': "Command 'codex' timed out after 120 seconds", 'is_timeout': True},
                 {'reason': 'upstream stream error: aborted', 'is_timeout': False},
+                {'reason': 'Codex 超过 240 秒未返回消息（等待模型响应超时），已停止本轮并回收进程，请重试'},
+                {'reason': 'Codex 超过 900 秒未返回消息，已停止本轮并回收进程，请重试'},
             ):
                 until, source = bridge_module.mark_aiden_model_exhausted('aiden_gw/gemini-4-neon', **kwargs)
                 self.assertEqual((until, source), (0.0, 'skipped_transient'))
                 self.assertFalse(bridge_module.is_aiden_model_in_cooldown('gemini-4-neon'))
                 self.assertFalse(bridge_module.is_aiden_model_in_cooldown('aiden_gw/gemini-4-neon'))
+                self.assertTrue(bridge_module.is_aiden_unavailable_error(kwargs['reason']))
 
             # 2) 429 / 503 with 87.53% remaining quota -> short transient_ttl (60s), never 24h resetsAt
             for reason in ('HTTP 429 rate limit', '503 Service Unavailable'):
