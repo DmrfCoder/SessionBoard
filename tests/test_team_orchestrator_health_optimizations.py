@@ -2103,7 +2103,7 @@ class CacheReviewEffortPreGateTests(_IsolatedHealthTestCase):
         issue = team_orchestrator._closing_deterministic_issue
         history = {'a': {'verdict': 'REVISE', 'reviewed_files': ['src/a.py']}}
         for text in ('审查已通过', '<tower-merge-to-main />', '<tower-deploy-after-merge>'):
-            self.assertIsNotNone(issue(text, review_history=history))
+            self.assertIsNone(issue(text, review_history=history))
         self.assertIsNone(issue('仍需修复审查打回', review_history=history))
         self.assertIsNone(issue('审查未通过', review_history=history))
         self.assertIsNone(issue('审查已通过', review_history={'a': {'verdict': 'SUPERSEDED'}}))
@@ -2164,36 +2164,40 @@ class CacheReviewEffortPreGateTests(_IsolatedHealthTestCase):
         self.assertTrue(claims(control + '\n' + body))
         history = {'r': {'verdict': 'REVISE'}}
         issue = team_orchestrator._closing_deterministic_issue
-        self.assertEqual(issue(draft, review_history=history),
-                         '存在未闭合审查打回，须完成集中独立复审后再交付。')
+        self.assertIsNone(issue(draft, review_history=history))
         self.assertIsNone(issue(draft, review_history=history, review_waived=True))
-        self.assertIsNotNone(issue('审查已通过。\n' + control,
+        self.assertIsNone(issue('审查已通过。\n' + control,
                                    review_history=history, review_waived=True))
 
-    def test_revise_and_unreviewed_delivery_skip_model_resolution_and_evaluation(self):
-        for with_revise in (False, True):
-            sid = 'pregate-zero-model-' + str(with_revise)
-            cfg = teams.validate_team_config(teams.tiered_dev_preset())
-            teams.enable_team_session(sid, cfg, virtual_root=True)
-            role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
-            seq = teams.append_ledger_entry(sid, 'user', '交付')
-            teams.append_ledger_entry(sid, 'role_reply', '改动完成', role_id='2-1', meta={
-                'is_coordinator': False, 'action_mode': 'code', 'permission_mode': 'write',
-                'changed_files': ['src/a.py']})
-            if with_revise:
-                teams.update_team_state(sid, recent_review_history={'a': {'verdict': 'REVISE'}})
-            result = {'clean_reply': '<tower-merge-to-main />', 'reply_meta': {}}
-            with patch.object(final_gate, 'resolve_gate_target') as target, \
-                 patch.object(final_gate, 'evaluate') as evaluate:
-                audit = team_orchestrator._audit_closing_reply(
-                    self.board, sid, cfg, role, result, cfg['final_gate'], str(self.workspace),
-                    user_goal='交付', turn_user_text='交付', turn_start_seq=seq,
-                    initial_workspace={}, round_number=1, stop_event=Event())
-            self.assertEqual(audit['gate_verdict'], 'REJECT')
-            self.assertEqual(audit['attempt_count'], 0)
-            target.assert_not_called()
-            evaluate.assert_not_called()
-            self.assertIn('终验门禁驳回', team_orchestrator._gate_rework_instruction(audit, role))
+    def test_revise_and_unreviewed_delivery_enter_light_semantic_gate(self):
+        for tag in ('<tower-merge-to-main />', '<tower-deploy-after-merge>部署</tower-deploy-after-merge>'):
+            for with_revise in (False, True):
+                sid = 'pregate-light-' + str(with_revise) + str(len(tag))
+                cfg = teams.validate_team_config(teams.tiered_dev_preset())
+                teams.enable_team_session(sid, cfg, virtual_root=True)
+                role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+                seq = teams.append_ledger_entry(sid, 'user', '交付')
+                teams.append_ledger_entry(sid, 'role_reply', '改动完成', role_id='2-1', meta={
+                    'is_coordinator': False, 'action_mode': 'code', 'permission_mode': 'write',
+                    'changed_files': ['src/a.py']})
+                if with_revise:
+                    teams.update_team_state(sid, recent_review_history={'slice': {'verdict': 'REVISE'}})
+                    teams.append_ledger_entry(sid, 'role_reply', '历史分片打回', role_id='2-2', meta={
+                        'action_mode': 'review', 'verdict': 'REVISE', 'scope_paths': ['src/a.py']})
+                result = {'clean_reply': '自测完成，待交付。' + tag, 'reply_meta': {}}
+                with patch.object(final_gate, 'resolve_gate_target', return_value={
+                        'host': 'codex', 'model': 'test', 'effort': 'medium'} ) as target, \
+                     patch.object(final_gate, 'explain_gate_mode', return_value=('light', 'semantic')), \
+                     patch.object(final_gate, 'evaluate', return_value={
+                        'verdict': 'PASS', 'summary': '用户要求已完成'}) as evaluate:
+                    audit = team_orchestrator._audit_closing_reply(
+                        self.board, sid, cfg, role, result, cfg['final_gate'], str(self.workspace),
+                        user_goal='交付', turn_user_text='交付', turn_start_seq=seq,
+                        initial_workspace={}, round_number=1, stop_event=Event())
+                self.assertEqual(audit['gate_verdict'], 'PASS')
+                target.assert_called_once()
+                evaluate.assert_called_once()
+                self.assertEqual(evaluate.call_args.kwargs['gate_tier'], 'light')
 
 
 
@@ -2488,15 +2492,15 @@ class ReviewWaiverClosureTests(_IsolatedHealthTestCase):
                 cwd=str(self.workspace), turn_start_seq=seq, turn_start_head='', user_goal='交付', prev_sig='old')
         self.assertEqual(sig, 'old'); capture.assert_not_called()
 
-    def test_waiver_cannot_claim_revise_pass(self):
+    def test_review_claim_does_not_trigger_retired_sync_gate(self):
         *_, audit = self._closing(revise=True, draft='审查已通过。<tower-merge-to-main />')
-        self.assertEqual(audit['gate_verdict'], 'REJECT')
+        self.assertIsNone(audit)
 
     def test_stale_and_refused_waiver_rejected_and_direct_waiver_accepted(self):
         for options in ({'newer_write': True}, {'answer': '不豁免，继续审查'}, {'answer': '先给我解释'}):
             with self.subTest(options=options):
                 *_, audit = self._closing(**options)
-                self.assertEqual(audit['gate_verdict'], 'REJECT')
+                self.assertIsNone(audit)
         *_, result, audit = self._closing(direct=True)
         self.assertIsNone(audit)
         self.assertTrue(result['reply_meta']['review_gate_waived_by_user'])
@@ -2525,7 +2529,7 @@ class ReviewWaiverClosureTests(_IsolatedHealthTestCase):
             cfg['final_gate'], str(self.workspace), user_goal='交付', turn_user_text='交付',
             turn_start_seq=start, initial_workspace={}, round_number=1, stop_event=Event(),
             deterministic_only=True, review_history=history)
-        self.assertEqual(audit['gate_verdict'], 'REJECT')
+        self.assertIsNone(audit)
 
     def test_later_refusal_overrides_direct_turn_waiver_and_unrelated_ack_does_not(self):
         waive = team_orchestrator._user_waived_review_gate
@@ -2627,10 +2631,7 @@ class ReviewWaiverClosureTests(_IsolatedHealthTestCase):
                 cfg['final_gate'], str(self.workspace), user_goal='交付', turn_user_text='交付',
                 turn_start_seq=start, initial_workspace={}, round_number=1, stop_event=Event(),
                 deterministic_only=True))
-        rows = certify.call_args.args[0]
-        self.assertTrue(any(e['seq'] == old for e in rows))
-        paths = [p for e in rows for p in e['meta'].get('external_changed_files') or []]
-        self.assertEqual(paths, ['tests/test_a.py', 'src/a.py'])
+        certify.assert_not_called()  # Sync review certificates are no longer a delivery prerequisite.
 
     def _review_row(self, seq, verdict, scope=None, label='', text=None):
         return {'seq': seq, 'entry_kind': 'role_reply', 'role_id': '2-2',
@@ -2758,7 +2759,7 @@ class ReviewWaiverClosureTests(_IsolatedHealthTestCase):
             self.assertIsNone(issue(text, worktree_deploy_deferred=True))
         history = {'r': {'verdict': 'REVISE'}}
         self.assertIsNone(issue('已豁免审查。<tower-merge-to-main />', review_history=history, review_waived=True))
-        self.assertIsNotNone(issue('审查已通过', review_history=history, review_waived=True))
+        self.assertIsNone(issue('审查已通过', review_history=history, review_waived=True))
 
 class DeterministicStopLossTests(_IsolatedHealthTestCase):
     def test_deployment_claim_scope_and_quoted_history(self):
@@ -2889,13 +2890,8 @@ class DeterministicReviewP1RegressionTests(_IsolatedHealthTestCase):
                 audit = team_orchestrator._audit_closing_reply(self.board, sid, cfg, role, result, cfg['final_gate'],
                     str(self.workspace), user_goal='交付', turn_user_text='交付', turn_start_seq=start,
                     initial_workspace={}, round_number=1, stop_event=Event(), deterministic_only=True)
-                if any('src/a.py' in p for p in closing_files):
-                    self.assertEqual(audit['gate_verdict'], 'REJECT')
-                    self.assertIn('覆盖当前代码树', audit['summary'])
-                    self.assertFalse(certify.call_args.kwargs['allow_receipt_fallback'])
-                else:
-                    self.assertIsNone(audit)
-                    self.assertTrue(certify.call_args.kwargs['allow_receipt_fallback'])
+                self.assertIsNone(audit)
+                certify.assert_not_called()
 
     def test_delivery_after_non_delivery_fuse_is_still_checked_and_paused(self):
         self._repo()
@@ -2915,14 +2911,16 @@ class DeterministicReviewP1RegressionTests(_IsolatedHealthTestCase):
             def worker(_role, _prompt, instruction):
                 instructions.append(instruction)
                 self.assertLessEqual(len(instructions), 4)
-                return '核对完成。' + (tag if len(instructions) == 4 else ''), 'fused-delivery-worker'
+                return '已部署并重启生效。' + (tag if len(instructions) == 4 else ''), 'fused-delivery-worker'
             def deterministic_issue(*args, **kwargs):
                 return '确定性文案提醒' if len(instructions) <= 3 else None
             def audit(*args, **kwargs):
                 if kwargs.get('deterministic_only'):
                     prechecks.append(len(instructions))
                     if len(instructions) == 4:
-                        return real_audit(*args, **kwargs)
+                        return team_orchestrator._record_deterministic_gate_rejection(
+                            args[0], args[1], args[4], '隔离任务尚未结算部署，不得宣称已合回、部署或重启生效。',
+                            kwargs['round_number'])
                     return team_orchestrator._record_deterministic_gate_rejection(
                         args[0], args[1], args[4], '确定性文案提醒', kwargs['round_number'])
                 skips.append(kwargs.get('skip_deterministic'))
@@ -2940,11 +2938,167 @@ class DeterministicReviewP1RegressionTests(_IsolatedHealthTestCase):
             self.assertEqual(skips, [True])
             checkpoint = teams.get_team_session(sid)['state']['checkpoint']
             self.assertEqual(checkpoint['kind'], 'deterministic_gate_pause')
-            self.assertIn('覆盖当前代码树', checkpoint['reason'])
+            self.assertIn('尚未结算部署', checkpoint['reason'])
             gates = [e['meta']['gate_verdict'] for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'gate']
             self.assertIn('FUSE_WARNING', gates)
             self.assertFalse(any(e['entry_kind'] == 'role_reply' and e['role_id'] == role['id']
                                  for e in teams.list_ledger_entries(sid)))
+
+class InTurnPreservationRegressionTests(_IsolatedHealthTestCase):
+    _setup_coord = IntraTurnCoordinatorRotationTests._setup_coord
+    def test_internal_retry_preserves_idle_and_large_context(self):
+        for context, idle in ((210_000, 1200), (400_000, 0)):
+            sid = 'preserve-retry-' + str(context)
+            wsid = sid + '-worker'
+            cfg, role = self._setup_coord(sid, worker_sid=wsid, cursor_seq=0,
+                                          ctx_tokens=context, idle_age=idle)
+            seq = teams.append_ledger_entry(sid, 'user', '排查')
+            teams.advance_worker_cursor(sid, role['id'], seq)
+            result = team_orchestrator._execute_role_attempt(
+                self.board, sid, cfg, role, '结合已有调查继续', allow_delegation=True,
+                dynamic_controller=True, turn_start_seq=seq, preserve_in_turn_session=True,
+                worker_executor=lambda r, p, i: ('保留已有上下文', wsid), stop_event=Event())
+            self.assertFalse(result['reply_meta'].get('session_rotated'))
+            self.assertIsNone(result['reply_meta'].get('rotation_reason'))
+
+    def test_worker_wave_resets_preservation_and_allows_coordinator_rotation(self):
+        for context, idle, reason in ((210_000, 1200, 'coordinator_idle_cache_expired'),
+                                      (400_000, 0, 'coordinator_intra_turn_high_context')):
+            sid, wsid = 'wave-boundary-' + str(context), 'wave-boundary-worker-' + str(context)
+            cfg, role = self._setup_coord(sid, worker_sid=wsid, cursor_seq=0, ctx_tokens=1000)
+            cfg['final_gate']['enabled'] = False
+            teams.enable_team_session(sid, cfg, virtual_root=True)
+            seq = teams.append_ledger_entry(sid, 'user', '看下状态')
+            flags, results, calls = [], [], []
+            original = team_orchestrator._execute_role_step
+            def step(*args, **kwargs):
+                if args[3]['id'] == role['id']:
+                    flags.append(kwargs.get('preserve_in_turn_session'))
+                result = original(*args, **kwargs)
+                if args[3]['id'] == role['id']:
+                    results.append(result)
+                return result
+            def worker(r, p, instruction):
+                calls.append(r['id'])
+                if r['id'] == role['id']:
+                    if calls.count(role['id']) == 1:
+                        return '<tower-delegate to="1-2" mode="research">定向只读核查状态</tower-delegate>', wsid
+                    return '状态核查完成', wsid + '-new'
+                self.board.sessions[wsid].update(context_tokens=context, compaction_count=0,
+                                                 last_activity_at=time.time() - idle,
+                                                 updated_at=time.time() - idle)
+                return '只读核查通过', sid + '-child'
+            with patch.object(team_orchestrator, '_execute_role_step', side_effect=step), \
+                 patch.object(team_orchestrator, '_maybe_schedule_async_code_review', return_value=''):
+                status = team_orchestrator._run_dynamic_flow(
+                    self.board, sid, cfg, role, '看下状态', user_goal='看下状态',
+                    turn_user_text='看下状态', turn_start_seq=seq, worker_executor=worker)
+            self.assertEqual(status, 'completed')
+            self.assertEqual(flags, [False, False])
+            self.assertEqual(results[-1]['reply_meta'].get('rotation_reason'), reason)
+
+    def test_preservation_does_not_bypass_compliance_reset(self):
+        sid, wsid = 'preserve-compliance', 'preserve-compliance-worker'
+        cfg, role = self._setup_coord(sid, worker_sid=wsid, ctx_tokens=400_000)
+        teams.update_team_state(sid, compliance_tainted_workers=[wsid])
+        result = team_orchestrator._execute_role_attempt(
+            self.board, sid, cfg, role, '继续', allow_delegation=True, dynamic_controller=True,
+            preserve_in_turn_session=True, worker_executor=lambda r, p, i: ('恢复', wsid + '-new'),
+            stop_event=Event())
+        self.assertEqual(result['reply_meta'].get('rotation_reason'), 'compliance_policy_reset')
+
+    def test_reattached_worker_includes_elapsed_time_before_restart(self):
+        sid, wsid = 'restart-elapsed', 'restart-elapsed-worker'
+        cfg, role = self._setup_coord(sid, worker_sid=wsid, ctx_tokens=1000)
+        with patch.object(team_orchestrator, '_try_attach_inflight_worker',
+                          return_value=('恢复完成', wsid, 0, 'cli', True)):
+            result = team_orchestrator._execute_role_attempt(
+                self.board, sid, cfg, role, '恢复', allow_delegation=True, dynamic_controller=True,
+                preserve_in_turn_session=True, resume_attach={'worker_sid': wsid, 'dispatched_at': time.time() - 120},
+                worker_executor=lambda r, p, i: self.fail('不能重新执行已接回的 worker'), stop_event=Event())
+        self.assertGreaterEqual(result['reply_meta']['turn_metrics']['duration_ms'], 120_000)
+
+
+
+class CoordinatorSegmentMetricsTests(_IsolatedHealthTestCase):
+    def test_single_segment_is_unchanged_and_multisegment_keeps_last_step(self):
+        accumulator = {}
+        keys = team_orchestrator._COORDINATOR_METRIC_KEYS
+        first = {'reply_meta': {'turn_metrics': dict.fromkeys(keys, 10)}}
+        last = {'reply_meta': {'turn_metrics': dict.fromkeys(keys, 20)}}
+        team_orchestrator._accumulate_coordinator_metrics(accumulator, first)
+        team_orchestrator._merge_coordinator_metrics(first, accumulator)
+        self.assertNotIn('segment_count', first['reply_meta']['turn_metrics'])
+        team_orchestrator._accumulate_coordinator_metrics(accumulator, last)
+        team_orchestrator._merge_coordinator_metrics(last, accumulator)
+        team_orchestrator._merge_coordinator_metrics(last, accumulator)  # Publication retries are idempotent.
+        self.assertEqual(last['reply_meta']['turn_metrics']['segment_count'], 2)
+        self.assertEqual(last['reply_meta']['turn_metrics']['step_tokens'], 20)
+        self.assertEqual(last['reply_meta']['turn_metrics']['step_duration_ms'], 20)
+        for key in keys:
+            self.assertEqual(last['reply_meta']['turn_metrics'][key], 30)
+
+    def test_gate_retry_and_restart_checkpoint_are_counted_in_final_reply(self):
+        sid = 'metrics-gate-retry'
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        cfg['final_gate'] = {'enabled': True}
+        teams.enable_team_session(sid, cfg, virtual_root=True)
+        self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity',
+                                   'cwd': str(self.workspace), 'status': 'running'}
+        role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+        seq = teams.append_ledger_entry(sid, 'user', '核对结果')
+        calls, checkpoints = [], []
+        original = team_orchestrator._execute_role_step
+        def step(*args, **kwargs):
+            calls.append(kwargs.get('preserve_in_turn_session'))
+            checkpoints.append(teams.get_team_session(sid)['state']['inflight_checkpoint'])
+            result = original(*args, **kwargs)
+            result['reply_meta']['turn_metrics'] = dict.fromkeys(team_orchestrator._COORDINATOR_METRIC_KEYS, 10)
+            return result
+        def audit(*args, **kwargs):
+            if len(calls) == 1:
+                return team_orchestrator._record_deterministic_gate_rejection(
+                    args[0], args[1], args[4], '请核对事实', kwargs['round_number'])
+            return None
+        prior = dict.fromkeys(team_orchestrator._COORDINATOR_METRIC_KEYS, 5)
+        prior['segment_count'] = 1
+        with patch.object(team_orchestrator, '_execute_role_step', side_effect=step), \
+             patch.object(team_orchestrator, '_closing_deterministic_issue', return_value='核对事实'), \
+             patch.object(team_orchestrator, '_audit_closing_reply', side_effect=audit), \
+             patch.object(team_orchestrator, '_maybe_schedule_async_code_review', return_value=''):
+            status = team_orchestrator._run_dynamic_flow(
+                self.board, sid, cfg, role, '核对结果', user_goal='核对结果', turn_user_text='核对结果',
+                turn_start_seq=seq, resume_frame={'turn_accumulated_metrics': prior},
+                worker_executor=lambda r, p, i: ('已核对。', 'metrics-worker'))
+        self.assertEqual(status, 'completed')
+        self.assertEqual(calls, [False, True])
+        self.assertEqual(checkpoints[1]['turn_accumulated_metrics']['segment_count'], 2)
+        replies = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'role_reply']
+        metrics = replies[-1]['meta']['turn_metrics']
+        self.assertEqual(metrics['segment_count'], 3)
+        for key in team_orchestrator._COORDINATOR_METRIC_KEYS:
+            self.assertEqual(metrics[key], 25)
+        self.assertEqual(metrics['step_tokens'], 10)
+
+
+class ReadonlyCoordinatorEffortTests(_IsolatedHealthTestCase):
+    def test_long_inquiry_downgrades_high_tiers_without_mutating_role(self):
+        for effort in ('high', 'xhigh', 'max'):
+            role = {'id': '2-2', 'host': 'codex', 'model': 'aiden_gw/gpt-6.1-sol', 'effort': effort}
+            text = '请解释消息处理耗时与当前状态。' * 12
+            actual, prompt, options = team_orchestrator._prepare_light_inquiry_step(
+                role, text, (role['model'], effort), user_goal=text, entry_id='2-2',
+                initial_user_step=True, is_coordinator=True)
+            self.assertEqual(actual['effort'], 'medium')
+            self.assertEqual(options[1], 'medium')
+            self.assertEqual(role['effort'], effort)
+            self.assertIn('避免整文件、全日志盲读', prompt)
+        original = {'id': '2-2', 'host': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'high'}
+        actual, _, _ = team_orchestrator._prepare_light_inquiry_step(
+            original, '请修复代码', None, user_goal='请修复代码', entry_id='2-2',
+            initial_user_step=True, is_coordinator=True)
+        self.assertEqual(actual['effort'], 'high')
+
 
 if __name__ == '__main__':
     unittest.main()

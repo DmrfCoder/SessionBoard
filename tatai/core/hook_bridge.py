@@ -942,7 +942,46 @@ def probe_entry_policy(board, *, provider, session_id, root_session_id, role_id,
             if guard.entry_degraded:
                 probe_event['entry_policy_degraded'] = True
             break
-    return request_policy(board, probe_event)
+    result = request_policy(board, probe_event)
+    with board.lock:
+        degraded = any(guard.entry_degraded for (guard_key, _), guard in
+                       getattr(board, '_hook_policy_guard', {}).items() if guard_key == key)
+    if isinstance(result, dict) and not degraded and not result.get('_question_answered_delivery_failed'):
+        _settle_answered_entry_guards(board, probe_event, result.get('context') or (), include_related=False)
+    return result
+
+
+def _settle_answered_entry_guards(board, event, context=(), *, include_related=True):
+    """Settle the entry identities owned by this answer, without changing unrelated workers."""
+    provider = event.get('provider') or 'codex'
+    with board.lock:
+        task = dict(board.sessions.get(event['session_id']) or {})
+    candidates = {value for value in (
+        event['session_id'], event.get('root_board_sid'), event.get('team_root_session_id'),
+        task.get('root_board_sid'), task.get('team_root_session_id'),
+    ) if isinstance(value, str) and value}
+    if not include_related:
+        candidates = {event['session_id']}
+    keys = {_session_key(dict(event, session_id=sid, root_board_sid=sid)) for sid in candidates}
+    keys.add(_session_key(event))
+    extensions = [extension for extension in archive_bridge.hook_extensions()
+                  if 'hook_policy' in extension.capabilities
+                  and extension.handles(_prompt_entry_event(provider))
+                  and (extension.id is not None or not archive_bridge._is_disabled())
+                  and archive_bridge._validate_backend_url(extension.backend_url) and extension.read_token()]
+    active_ids = {extension.id for extension in extensions}
+    with board.lock:
+        guards = getattr(board, '_hook_policy_guard', {})
+        for (guard_key, extension_id), guard in list(guards.items()):
+            if (extension_id in active_ids and guard_key[0] == provider
+                    and (guard_key in keys or candidates.intersection(guard_key[1:]))):
+                guard.settle_entry(context)
+        for key in keys:
+            for extension in extensions:
+                guard = guards.get((key, extension.id))
+                if guard is None:
+                    guard = _policy_guard(board, (key, extension.id))
+                guard.settle_entry(context)
 
 
 def _legacy_question_prompt(questions, answers):
@@ -987,6 +1026,8 @@ def notify_question_answered(board, session_id, question_group, cleaned_answers,
         'event_id': hook_protocol.prompt_fingerprint(json.dumps(identity)) if question_id else uuid4().hex,
         'provider': provider,
         'session_id': session_id,
+        'root_board_sid': task.get('root_board_sid') or session_id,
+        'team_root_session_id': task.get('team_root_session_id'),
         'native_session_id': native_session_id if native_session_id is not None else (task.get('native_session_id') or session_id),
         'source': source,
         'input_kind': 'question_answer',
@@ -1017,12 +1058,14 @@ def notify_question_answered(board, session_id, question_group, cleaned_answers,
                 ))
                 if not (legacy_result or {}).get('_question_answered_delivery_failed'):
                     tracker.mark_reported_all(receipt_key, dedupe_ids)
+                    _settle_answered_entry_guards(board, event, (legacy_result or {}).get('context') or ())
                 return legacy_result or result
             except Exception as exc:
                 print(f'[hook-policy] WARNING: legacy question notification failed '
                       f'session_id={session_id!r} provider={provider} error={type(exc).__name__}', file=sys.stderr)
     if not result.get('_question_answered_delivery_failed'):
         tracker.mark_reported_all(receipt_key, dedupe_ids)
+        _settle_answered_entry_guards(board, event, result.get('context') or ())
     return result
 
 
@@ -1558,7 +1601,8 @@ def request_policy(board, event, *, require_response=False):
                 guard.tool_progress()
             elif name in {'Stop', 'Interrupt'} and (name == 'Interrupt' or not blocked):
                 guard.finish_turn()
-    if name == _QUESTION_ANSWERED and any(not reply.available for _, reply in evaluated):
+    if (name == _QUESTION_ANSWERED or event.get('_legacy_question_reply')) and any(
+            not reply.available for _, reply in evaluated):
         result['_question_answered_delivery_failed'] = True
     return result
 

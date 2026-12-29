@@ -619,5 +619,18 @@ class ModelFamilyAndBTierBypassTests(unittest.TestCase):
                 )
 
 
+class ReadonlyInquiryIntentTests(unittest.TestCase):
+    def test_long_readonly_diagnosis_is_not_an_implementation_request(self):
+        text = '请核对这条消息的处理耗时，解释等待时间偏长的原因。' + ('已有观察只用于排查和复盘，请看一下当前状态与证据。' * 12)
+        self.assertGreater(len(text), 140)
+        self.assertTrue(team_policy.is_light_readonly_inquiry(text))
+        for text in ('请排查原因并修复代码', '分析后实现新机制', '核对状态，然后部署',
+                     '解释原因并写入数据库', '设计方案改造编排', '看下原因，提交修改'):
+            with self.subTest(text=text):
+                self.assertFalse(team_policy.is_light_readonly_inquiry(text))
+        self.assertFalse(team_policy.is_light_readonly_inquiry('解释状态。' * 1000))
+        self.assertFalse(team_policy.is_light_readonly_inquiry('任意无指令文字'))
+
+
 if __name__ == '__main__':
     unittest.main()

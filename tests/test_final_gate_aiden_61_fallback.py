@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import app_server_bridge
@@ -26,6 +26,64 @@ class FinalGateAiden61FallbackTests(unittest.TestCase):
     def setUp(self):
         app_server_bridge.clear_aiden_model_cooldowns()
         self.addCleanup(app_server_bridge.clear_aiden_model_cooldowns)
+
+    def test_process_error_preserves_redacted_key_stderr_line(self):
+        exc = final_gate.GateProcessError(
+            '审查命令退出码 1',
+            stderr_tail='starting\nHTTP 429 daily quota exhausted token=private-value\ncleanup complete',
+            stdout_tail='unrelated stdout',
+        )
+        self.assertTrue(str(exc).startswith('审查命令退出码 1'))
+        self.assertIn('daily quota exhausted', str(exc))
+        self.assertNotIn('private-value', str(exc))
+        target = {'host': 'codex', 'model': 'aiden_gw/gpt-6.1-sol', 'model_provider': 'aiden_gw'}
+        with patch.object(app_server_bridge, 'mark_aiden_model_exhausted') as mark:
+            self.assertTrue(final_gate._mark_aiden_company_exhausted(target, exc))
+        reason = mark.call_args.kwargs['reason']
+        self.assertIn('daily quota exhausted', reason)
+        self.assertNotIn('private-value', reason)
+
+    def test_process_error_falls_back_to_stdout_and_bounds_summary(self):
+        exc = final_gate.GateProcessError('审查命令退出码 2', stderr_tail='  ',
+                                          stdout_tail='authentication failed Authorization: Bearer private-value')
+        self.assertIn('authentication failed', str(exc))
+        self.assertNotIn('private-value', str(exc))
+        long_exc = final_gate.GateProcessError('审查命令退出码 1', stderr_tail='error: ' + 'x ' * 2000)
+        self.assertLess(len(str(long_exc)), 280)
+        self.assertEqual(str(final_gate.GateProcessError('审查命令退出码 1')), '审查命令退出码 1')
+
+    def test_real_process_failure_retains_stderr_summary(self):
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(final_gate.GateProcessError) as caught:
+            final_gate._run_process(
+                [sys.executable, '-B', '-c', 'import sys;sys.stderr.write("HTTP 401 authentication failed\\n");sys.exit(1)'],
+                cwd=tmp, env=None, prompt='', timeout=5, stop_event=None,
+            )
+        self.assertTrue(str(caught.exception).startswith('审查命令退出码 1'))
+        self.assertIn('HTTP 401 authentication failed', str(caught.exception))
+
+    def test_communicate_process_failure_retains_stderr_summary(self):
+        proc = Mock(returncode=1)
+        proc.communicate.return_value = ('', 'network error: connection refused')
+        with self.assertRaises(final_gate.GateProcessError) as caught:
+            final_gate._communicate_process(
+                proc, ['mock-codex'], '', timeout=5, started=final_gate.time.monotonic(), stop_event=None,
+            )
+        self.assertIn('network error: connection refused', str(caught.exception))
+        self.assertTrue(str(caught.exception).startswith('审查命令退出码 1'))
+
+    def test_company_evaluate_passes_key_stderr_before_diagnostic_prefix(self):
+        cfg = next(p for p in teams.default_seed_presets() if p['id'] == 'tiered-dev-company')
+        target = {'host': 'codex', 'model': 'aiden_gw/gpt-6.1-sol', 'model_provider': 'aiden_gw'}
+        exc = final_gate.GateProcessError(
+            '审查命令退出码 1', stderr_tail='routine output ' * 50 + '\nHTTP 429 daily quota exhausted',
+        )
+        with patch.object(final_gate, 'run_readonly_structured_call', side_effect=exc), \
+             patch.object(app_server_bridge, 'mark_aiden_model_exhausted') as mark:
+            result = final_gate.evaluate(target, '', team_cfg=cfg, user_goal='核对', items=[], receipts=[],
+                                         workspace_status=[], draft='')
+        self.assertEqual(result['verdict'], 'ERROR')
+        self.assertIn('daily quota exhausted', mark.call_args.kwargs['reason'])
+        self.assertTrue(mark.call_args.kwargs['reason'].startswith('审查命令退出码 1'))
 
     def test_resolve_gate_target_routing(self):
         cfg = _codex_light_cfg()

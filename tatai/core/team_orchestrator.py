@@ -7872,12 +7872,12 @@ def _prepare_light_inquiry_step(role, instruction, codex_options, *, user_goal, 
             and not role.get('_is_rework_step') and not design_confirm_mode
             and not effort_override and not role.get('effective_effort_override')
             and team_policy.is_light_readonly_inquiry(user_goal)
-            and role.get('effort') == 'high'):
+            and role.get('effort') in {'high', 'xhigh', 'max'}):
         role = apply_step_effort_override(role, 'medium')
         if codex_options is not None:
             codex_options = (codex_options[0], 'medium')
-        instruction += ('\n【轻问答快查】本轮为简短现状确认，优先 2–3 次聚焦只读核查命中关键事实后直接给结论，'
-                        '避免过度深挖无关文件。')
+        instruction += ('\n【轻问答快查】本轮为只读问答或排查，先定向核对关键事实后直接给结论；'
+                        '合并同类查询，避免整文件、全日志盲读和零散重复调用。')
     return role, instruction, codex_options
 
 
@@ -8039,6 +8039,7 @@ def _execute_role_attempt(
     inflight_attach_key=None,
     review_diff_context=None,
     review_warm_reuse=False,
+    preserve_in_turn_session=False,
     review_round=1,
     prior_review_findings=None,
     review_diff_truncated=False,
@@ -8076,7 +8077,7 @@ def _execute_role_attempt(
     company_only = teams.is_company_only_team(team_cfg)
     is_workflow_actor = coordinated_workflow and is_coordinator and not company_only
     defer_terminal_commit = bool(
-        defer_terminal_commit and is_coordinator and (not turn_read_only or not allow_terminal_mermaid)
+        defer_terminal_commit and is_coordinator
     )
     phase_label = phase_label or role.get('phase_label', '')
     with board.lock:
@@ -8334,7 +8335,8 @@ def _execute_role_attempt(
         channel_ttl = _coordinator_channel_cache_ttl_secs(
             role.get('host') or '', effective_model or role.get('model') or '',
         )
-        if idle_age >= channel_ttl and eff_ctx_tokens >= COORDINATOR_IDLE_EXPIRED_ROTATE_MIN_TOKENS:
+        if (not preserve_in_turn_session and idle_age >= channel_ttl
+                and eff_ctx_tokens >= COORDINATOR_IDLE_EXPIRED_ROTATE_MIN_TOKENS):
             existing_worker = None
             session_rotated = True
             rotation_reason = 'coordinator_idle_cache_expired'
@@ -8360,7 +8362,7 @@ def _execute_role_attempt(
                 rotation_reason = 'coordinator_compaction_limit'
         else:
             # The last cold request has already paid to rebuild KV; keep it hot within this batch.
-            if ctx_window > 0 and eff_ctx_tokens >= intra_turn_cap:
+            if not preserve_in_turn_session and ctx_window > 0 and eff_ctx_tokens >= intra_turn_cap:
                 existing_worker = None
                 session_rotated = True
                 rotation_reason = 'coordinator_intra_turn_high_context'
@@ -8738,6 +8740,7 @@ def _execute_role_attempt(
     worker_sid = pre_worker_sid
     canceled = False
     wait_outcome = {}
+    resumed_elapsed_ms = 0
     try:
         for recovery_attempt in range(2):
             try:
@@ -8765,6 +8768,9 @@ def _execute_role_attempt(
                         **({'mid_turn_inject_guard': mid_turn_inject_guard} if mid_turn_inject_guard is not None else {}),
                     )
                     if attached:
+                        dispatched_at = _timestamp_epoch(resume_attach.get('dispatched_at'))
+                        if dispatched_at > 0:
+                            resumed_elapsed_ms = max(0, round((step_started_at - dispatched_at) * 1000))
                         raw_reply = att_reply
                         worker_sid = att_wsid
                         baseline_count = att_base
@@ -9301,7 +9307,7 @@ def _execute_role_attempt(
     blocked_escalation_draft = (
         dynamic_controller and is_coordinator and blocked_escalations and not delegations and not has_probe
     )
-    raw_duration_ms = max(0, round((time.monotonic() - step_started_monotonic) * 1000))
+    raw_duration_ms = resumed_elapsed_ms + max(0, round((time.monotonic() - step_started_monotonic) * 1000))
     human_wait_ms = min(raw_duration_ms, max(0, round(float(step_wait_stats.get('human_wait_secs') or 0.0) * 1000)))
     step_duration_ms = max(0, raw_duration_ms - human_wait_ms)
     step_turn_metrics = {'duration_ms': step_duration_ms}
@@ -10833,9 +10839,6 @@ def _closing_deterministic_issue(draft, *, review_history=None, worktree_deploy_
     raw_draft = str(draft or '')
     delivery = bool(_DELIVERY_TAG_RE.search(raw_draft))
     visible_draft = _strip_closing_delivery_controls(raw_draft)
-    positive_review = _closing_claims_review_pass(visible_draft)
-    if (positive_review or (delivery and not review_waived)) and _has_active_review_revise(review_history):
-        return '存在未闭合审查打回，须完成集中独立复审后再交付。'
     if worktree_deploy_deferred and not post_deploy_closeout and (delivery or has_code_changes is not False):
         visible_draft = re.sub(r'```[\s\S]*?```|`[^`\n]*`|「[^」]*」|“[^”]*”', '', visible_draft)
         for clause in re.split(r'[。！!；;，,\n]', visible_draft):
@@ -11328,25 +11331,6 @@ def _audit_closing_reply(
         worktree_deploy_deferred=worktree_deferred, post_deploy_closeout=post_deploy_closeout,
         has_code_changes=code_changed,
     ) if not skip_deterministic else None
-    if not skip_deterministic and not deterministic_issue and ((not review_waived and _DELIVERY_TAG_RE.search(draft)) or _closing_claims_review_pass(draft)):
-        reviews = _recent_independent_reviews(receipt_entries, roles, 0)
-        if any(
-            (str((entry.get('meta') or {}).get('verdict') or '').upper()
-             in {'REVISE', 'CHANGES_REQUESTED', 'BLOCKED', 'FAIL', 'REJECT'}
-             or (not str((entry.get('meta') or {}).get('verdict') or '').strip()
-                 and teams.parse_verdict(entry.get('text') or '', default=None)[0] == 'REVISE'))
-            and not _review_entry_is_superseded(seq, entry, reviews, cwd=cwd)
-            for seq, entry in reviews
-        ):
-            deterministic_issue = '存在未闭合审查打回，须完成集中独立复审后再交付。'
-    if not skip_deterministic and not deterministic_issue and not review_waived and _DELIVERY_TAG_RE.search(draft):
-        production_files = [path for path in attributed_changed_files if not _is_low_risk_asset_path(path)]
-        if production_files and not _delivery_has_current_clean_review(
-                normalized_receipts, roles, merged_review_history, current_tree, production_files, cwd=cwd,
-                current_content_tree=review_guard.capture_worktree_snapshot_tree(cwd),
-                current_file_hashes=_hash_paths_for_review(cwd, production_files),
-                allow_receipt_fallback=not closing_has_prod_write):
-            deterministic_issue = '交付合回或部署前，须补齐覆盖当前代码树的 CLEAN/PASS 集中独立审查。'
     if deterministic_issue:
         return _record_deterministic_gate_rejection(board, root_sid, result, deterministic_issue, round_number)
     if review_waived:
@@ -13634,6 +13618,29 @@ def _verified_async_handoff(root_sid, directive, turn_started_at, *,
     return None
 
 
+_COORDINATOR_METRIC_KEYS = (
+    'duration_ms', 'tokens', 'input_tokens', 'output_tokens', 'cache_read_tokens',
+    'cache_write_tokens', 'human_wait_ms',
+)
+
+
+def _accumulate_coordinator_metrics(accumulated, result):
+    metrics = (result.get('reply_meta') or {}).get('turn_metrics') or {}
+    for key in _COORDINATOR_METRIC_KEYS:
+        accumulated[key] = _safe_nonneg_int(accumulated.get(key)) + _safe_nonneg_int(metrics.get(key))
+    accumulated['segment_count'] = _safe_nonneg_int(accumulated.get('segment_count')) + 1
+
+
+def _merge_coordinator_metrics(result, accumulated):
+    if _safe_nonneg_int(accumulated.get('segment_count')) <= 1:
+        return
+    meta = result.setdefault('reply_meta', {})
+    step = dict(meta.get('turn_metrics') or {})
+    meta['turn_metrics'] = {**step, **accumulated,
+                            'step_duration_ms': _safe_nonneg_int(step.get('step_duration_ms', step.get('duration_ms'))),
+                            'step_tokens': _safe_nonneg_int(step.get('step_tokens', step.get('tokens')))}
+
+
 def _run_dynamic_flow(
     board,
     root_sid,
@@ -13743,6 +13750,8 @@ def _run_dynamic_flow(
                 continue
             review_history[str(k)] = dict(v)
     archive_preflight_checked_workers = set()
+    turn_accumulated_metrics = dict((frame or {}).get('turn_accumulated_metrics') or {})
+    preserve_in_turn_session = bool((frame or {}).get('preserve_in_turn_session'))
     role_total_calls = {}
 
     def _accumulate_stage_usage(res_list, started_at=None, *, ended_at=None):
@@ -13952,6 +13961,8 @@ def _run_dynamic_flow(
 
     def checkpoint_progress():
         return {
+            'turn_accumulated_metrics': dict(turn_accumulated_metrics),
+            'preserve_in_turn_session': preserve_in_turn_session,
             'dynamic_hops': total_hops,
             'dynamic_budget_hops': budget_hops,
             'dynamic_hop_budget': hop_budget,
@@ -14127,7 +14138,9 @@ def _run_dynamic_flow(
         )
 
     def execute_coordinator(role, prompt, *, during_workers=False, **options):
-        nonlocal coordinator_rotate_reason, coordinator_force_fresh
+        nonlocal coordinator_rotate_reason, coordinator_force_fresh, preserve_in_turn_session
+        options['preserve_in_turn_session'] = preserve_in_turn_session
+        prompt = _archive_entry_before_step(role, prompt, options.get('harness_override'))
         if coordinator_rotate_reason or coordinator_force_fresh:
             options.update(force_rotate_reason=coordinator_rotate_reason, force_fresh=coordinator_force_fresh, resume_attach=None)
             coordinator_rotate_reason, coordinator_force_fresh = None, False
@@ -14153,6 +14166,12 @@ def _run_dynamic_flow(
                 **({'on_worker_bound': on_bound, 'mid_turn_inject_guard': guard} if is_controller else {}),
                 **options,
             )
+            _accumulate_coordinator_metrics(turn_accumulated_metrics, result)
+            preserve_in_turn_session = True
+            checkpoint = ((teams.get_team_session(root_sid) or {}).get('state') or {}).get('inflight_checkpoint')
+            if isinstance(checkpoint, dict):
+                _save_inflight_checkpoint(root_sid, {**checkpoint, **checkpoint_progress()},
+                                          state_lock=state_lock, preserve_attaches=True)
             return result
         finally:
             with ctx.lock, guard.lock:
@@ -14393,6 +14412,48 @@ def _run_dynamic_flow(
     _TRIVIAL_SESSION_ID_CONTEXT_RE = re.compile(
         r'^当前\s+\S+\s+原对话的正式会话\s*ID[：:]\s*\S+[。.]?$'
     )
+
+    def _archive_entry_before_step(role, prompt, harness_override):
+        if initial_state.get('turn_read_only') or not _should_call_archive_bridge(worker_executor):
+            return prompt
+        info = teams.get_team_session(root_sid) or {}
+        worker = (info.get('workers') or {}).get(role.get('worker_binding_role_id') or role['id']) or {}
+        worker_sid = worker.get('worker_session_id')
+        actual_host = worker.get('provider') or role.get('host')
+        actual_harness = harness_override or worker.get('harness') or role.get('harness')
+        if (not worker_sid or teams.resolve_role_archive_mode(
+                team_cfg, role, is_coordinator=True, is_root_worker=worker_sid == root_sid) != 'coordinator_write'
+                or not teams.supports_interactive_archive_binding(actual_host, actual_harness)):
+            return prompt
+        key = (str(actual_host or ''), str(worker_sid))
+        if key in archive_preflight_checked_workers:
+            return prompt
+        try:
+            if not hook_bridge.needs_entry_policy_preflight(
+                    board, actual_host, worker_sid, root_session_id=root_sid):
+                archive_preflight_checked_workers.add(key)
+                return prompt
+            probe = hook_bridge.probe_entry_policy(
+                board, provider=actual_host, session_id=worker_sid, root_session_id=root_sid,
+                role_id=role['id'], cwd=gate_cwd, prompt=turn_user_text or user_goal,
+                archive_mode='coordinator_write', is_coordinator=True,
+                model=worker.get('app_model') or role.get('model') or '')
+            archive_preflight_checked_workers.add(key)
+        except Exception:
+            archive_preflight_checked_workers.add(key)
+            return prompt
+        if not isinstance(probe, dict):
+            return prompt
+        context = probe.get('context') or probe.get('block') or probe.get('stop_reason')
+        if not context or (not (probe.get('block') or probe.get('stop_reason'))
+                           and _TRIVIAL_SESSION_ID_CONTEXT_RE.fullmatch(str(context).strip())):
+            return prompt
+        return prompt + ('\n\n开工前问题档案上下文：\n' + str(context)
+                         + '\n若需要确认绑定，请先调用结构化提问工具完成确认。')
+
+    def commit_coordinator_reply(board, root_sid, role, result, *args, **kwargs):
+        _merge_coordinator_metrics(result, turn_accumulated_metrics)
+        return _commit_role_reply(board, root_sid, role, result, *args, **kwargs)
 
     def _maybe_archive_entry_preflight(step_res, *, deferred_orders='', closing=False):
         if (
@@ -14761,7 +14822,7 @@ def _run_dynamic_flow(
                 )
                 board.bump_event_seq()
             if res.get('frontline_reply_deferred') and not auto_escalation_reason:
-                _commit_role_reply(board, root_sid, current_role, res, clear_active_worker=True)
+                commit_coordinator_reply(board, root_sid, current_role, res, clear_active_worker=True)
             if not delegations and not auto_escalation_reason:
                 directive, probe_error = res.get('probe_directive'), res.get('probe_error')
                 handoff_directive = res.get('async_handoff')
@@ -14780,7 +14841,7 @@ def _run_dynamic_flow(
                         '正在等待外部回调送达，已释放当前回合。'
                     )
                     if res['seq'] is None:
-                        _commit_role_reply(
+                        commit_coordinator_reply(
                             board, root_sid, current_role, res,
                             clear_active_worker=True, allow_mermaid=allow_mermaid,
                         )
@@ -14811,7 +14872,7 @@ def _run_dynamic_flow(
                         res['raw_reply'] = res['clean_reply'] or (
                             f'已登记异步守望 {handoff["watch_id"]}，等待外部结果。'
                         )
-                        _commit_role_reply(
+                        commit_coordinator_reply(
                             board, root_sid, current_role, res,
                             clear_active_worker=True, allow_mermaid=allow_mermaid,
                         )
@@ -14998,7 +15059,7 @@ def _run_dynamic_flow(
                         continue
                     res['reply_meta']['is_intermediate'] = False
                     if res['seq'] is None:
-                        _commit_role_reply(
+                        commit_coordinator_reply(
                             board, root_sid, current_role, res,
                             clear_active_worker=True, allow_mermaid=allow_mermaid,
                         )
@@ -15115,7 +15176,7 @@ def _run_dynamic_flow(
                         and audit.get('channel_error', True) is True):
                     return pause_closing_review('自动复核')
                 if not audit or audit['gate_verdict'] != 'REJECT':
-                    _commit_role_reply(
+                    commit_coordinator_reply(
                         board, root_sid, current_role, res, gate_meta=audit,
                         clear_active_worker=True, allow_mermaid=allow_mermaid,
                     )
@@ -15164,6 +15225,7 @@ def _run_dynamic_flow(
                 )
                 target, brief, *_, routing = delegations[0]
             if routing.get('escalate') and not escalated_to_coordinator:
+                preserve_in_turn_session = False
                 if (
                     routing.get('confirm_design') is True
                     and not design_confirmed_by_checkpoint
@@ -16940,6 +17002,7 @@ def _run_dynamic_flow(
                 ),
             )
             board.bump_event_seq()
+        preserve_in_turn_session = False
         pending_coordinator_summary = True
         closing_disqualified |= any(
             (entry.get('meta') or {}).get(key)
@@ -17831,6 +17894,8 @@ def start_team_turn(
                     # A prelogged legacy wave already used one budget unit at dispatch.
                     legacy_wave_charged = 'dynamic_budget_hops' not in cp and saved_hops > 0 and handoff_logged
                     resume_frame = {
+                        'turn_accumulated_metrics': dict(cp.get('turn_accumulated_metrics') or {}),
+                        'preserve_in_turn_session': cp.get('preserve_in_turn_session') is True,
                         'force_rotate_reason': cp.get('force_rotate_reason'),
                         'force_fresh': cp.get('force_fresh') is True,
                         'hops': saved_hops,

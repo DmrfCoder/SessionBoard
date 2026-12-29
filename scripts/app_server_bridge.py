@@ -1533,6 +1533,11 @@ def mark_aiden_model_exhausted(
         return until, "transient_ttl"
 
     if available_pct is not None and available_pct < AIDEN_61_MIN_QUOTA_PERCENT:
+        if not _is_aiden_quota_exhaustion_reason(reason):
+            original_reason = str(reason or '').strip()[:120]
+            reason = f'配额已耗尽（剩余 {available_pct:g}%）'
+            if original_reason:
+                reason += f'；{original_reason}'
         if resets_at is not None and now < resets_at <= now + 86700.0:
             until = float(resets_at)
             source = "quota_reset"
@@ -1542,9 +1547,11 @@ def mark_aiden_model_exhausted(
         mark_aiden_model_cooldown(model_spec, reason=reason, until=until)
         return until, source
 
-    if pure_timeout:
+    if pure_timeout and not _is_aiden_quota_exhaustion_reason(reason):
         return 0.0, "skipped_transient"
-    if _is_aiden_transient_non_quota_reason(reason):
+    # A normal daily reset timestamp is not evidence of quota exhaustion.
+    # Unknown failures and queue/rate limits must recover after a bounded TTL.
+    if not _is_aiden_quota_exhaustion_reason(reason):
         until = now + short_ttl
         mark_aiden_model_cooldown(model_spec, reason=reason, until=until)
         return until, "transient_ttl"

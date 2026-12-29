@@ -16,7 +16,7 @@ import followup_outbox
 import session_hosts
 from tatai import paths
 from tatai.core import board as core_board
-from tatai.core import final_gate, team_orchestrator, teams
+from tatai.core import archive_bridge, final_gate, team_orchestrator, teams
 from tatai.web import handler as web_handler
 
 
@@ -1441,6 +1441,96 @@ class PlanBOrchestrationFixesTests(_ReviewOptTestCase):
         self.assertEqual(calls, ['3-1', 'operator', '3-1', 'operator', '2-2', '3-1'])
         self.assertIn('串行委派已熔断', coord_prompts[1])
         self.assertIn('@2-2（视觉审查）', coord_prompts[1])
+
+
+class ArchiveEntryPreflightRegressionTests(_ReviewOptTestCase):
+    def _flow(self, sid, cfg, worker, **kwargs):
+        cfg = teams.validate_team_config(cfg)
+        teams.enable_team_session(sid, cfg, virtual_root=True)
+        self.board.sessions[sid] = {'session_id': sid, 'provider': 'codex',
+                                   'cwd': str(self.workspace), 'status': 'running'}
+        return cfg, cfg['roles'][0]
+
+    def test_existing_worker_preflight_precedes_first_model_call_and_fails_open(self):
+        for scenario in ('context', 'block', 'trivial', 'error', 'settled'):
+            with self.subTest(scenario=scenario):
+                sid, wsid = 'preflight-' + scenario, 'existing-' + scenario
+                cfg = teams.daily_dev_preset()
+                cfg.update(max_hops=1, final_gate={'enabled': False})
+                cfg['roles'] = [r for r in cfg['roles'] if r['id'] in {'lead', 'researcher'}]
+                cfg['roles'][0].update(host='codex', harness='cli', model='aiden_gw/gpt-6.1-sol')
+                cfg, role = self._flow(sid, cfg, None)
+                self.board.sessions[wsid] = {'session_id': wsid, 'provider': 'codex',
+                                             'cwd': str(self.workspace), 'status': 'completed'}
+                teams.bind_worker_session(sid, role['id'], wsid, 'codex', wsid)
+                events = []
+                def needs(*args, **kwargs):
+                    events.append('check')
+                    return scenario != 'settled'
+                def probe(*args, **kwargs):
+                    events.append('probe')
+                    if scenario == 'error':
+                        raise TimeoutError('optional service unavailable')
+                    return {'context': '当前 codex 原对话的正式会话 ID：abc-123。'} if scenario == 'trivial' else {
+                        scenario: '请选择绑定问题档案' if scenario == 'block' else '已有定向调查证据'}
+                def executor(r, full_prompt, instruction):
+                    events.append('model')
+                    if scenario in {'context', 'block'}:
+                        self.assertIn('开工前问题档案上下文', instruction)
+                        self.assertIn('结构化提问工具', instruction)
+                    else:
+                        self.assertNotIn('开工前问题档案上下文', instruction)
+                    return '核对完成', wsid
+                with patch.object(team_orchestrator, '_should_call_archive_bridge', return_value=True), \
+                     patch.object(team_orchestrator.hook_bridge, 'needs_entry_policy_preflight', side_effect=needs), \
+                     patch.object(team_orchestrator.hook_bridge, 'probe_entry_policy', side_effect=probe), \
+                     patch.object(archive_bridge, 'notify_worker_delegation'):
+                    status = team_orchestrator._run_dynamic_flow(
+                        self.board, sid, cfg, role, '看下状态', user_goal='看下状态',
+                        turn_user_text='看下状态', worker_executor=executor)
+                self.assertEqual(status, 'completed')
+                self.assertEqual(events, ['check', 'model'] if scenario == 'settled' else ['check', 'probe', 'model'])
+
+    def test_fallback_context_retry_reuses_in_turn_session_and_counts_discarded_segment(self):
+        sid, wsid = 'fallback-preflight', 'fallback-worker'
+        cfg = teams.daily_dev_preset()
+        cfg.update(max_hops=1, final_gate={'enabled': False})
+        cfg['roles'] = [r for r in cfg['roles'] if r['id'] in {'lead', 'researcher'}]
+        cfg['roles'][0].update(host='codex', harness='cli', model='aiden_gw/gpt-6.1-sol')
+        cfg, role = self._flow(sid, cfg, None)
+        events, preserve_flags = [], []
+        original = team_orchestrator._execute_role_step
+        def step(*args, **kwargs):
+            preserve_flags.append(kwargs.get('preserve_in_turn_session'))
+            result = original(*args, **kwargs)
+            self.assertFalse(result['reply_meta'].get('session_rotated'))
+            result['reply_meta']['turn_metrics'] = {'duration_ms': 10, 'tokens': 20}
+            return result
+        def executor(r, p, instruction):
+            events.append(instruction)
+            if len(events) == 1:
+                self.board.sessions[wsid] = {'session_id': wsid, 'provider': 'codex',
+                    'cwd': str(self.workspace), 'status': 'completed', 'context_tokens': 400_000,
+                    'last_activity_at': time.time() - 1200}
+                return '待补档案的原调查草稿', wsid
+            self.assertIn('结单前补取到以下问题档案上下文', instruction)
+            self.assertEqual(len(events), 2)
+            return '结合原调查完成最终回复', wsid
+        with patch.object(team_orchestrator, '_should_call_archive_bridge', return_value=True), \
+             patch.object(team_orchestrator.hook_bridge, 'needs_entry_policy_preflight', return_value=True), \
+             patch.object(team_orchestrator.hook_bridge, 'probe_entry_policy', return_value={'context': '请确认档案绑定'}), \
+             patch.object(archive_bridge, 'notify_worker_delegation'), \
+             patch.object(team_orchestrator, '_execute_role_step', side_effect=step):
+            status = team_orchestrator._run_dynamic_flow(
+                self.board, sid, cfg, role, '看状态', user_goal='看状态',
+                turn_user_text='看状态', worker_executor=executor)
+        self.assertEqual(status, 'completed')
+        self.assertEqual(preserve_flags, [False, True])
+        replies = [e for e in teams.list_ledger_entries(sid) if e['entry_kind'] == 'role_reply']
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0]['meta']['turn_metrics']['segment_count'], 2)
+        self.assertEqual(replies[0]['meta']['turn_metrics']['tokens'], 40)
+        self.assertEqual(replies[0]['meta']['turn_metrics']['duration_ms'], 20)
 
 
 if __name__ == '__main__':

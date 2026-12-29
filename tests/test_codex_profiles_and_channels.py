@@ -367,3 +367,59 @@ http_headers = { Authorization = "Bearer fake-auth-header", "X-Trace" = "tower" 
             self.assertEqual(constructor.call_args.kwargs[key], value)
             self.assertEqual(record.call_args.args[2][key], value)
             self.assertEqual(board.followups[sid][key], value)
+
+
+class AidenCooldownEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        bridge_module.clear_aiden_model_cooldowns()
+        self.addCleanup(bridge_module.clear_aiden_model_cooldowns)
+
+    def mark(self, available_pct, reason, **options):
+        row = {'model': 'gpt-6.1-sol'}
+        with patch.object(bridge_module.time, 'time', return_value=1000.0), \
+             patch.object(bridge_module, '_fetch_aiden_model_quota_row', return_value=('http://fake/v1', row)), \
+             patch.object(bridge_module, '_extract_aiden_quota_available_pct', return_value=available_pct), \
+             patch.object(bridge_module, '_extract_aiden_quota_reset_at', return_value=29800.0):
+            until, source = bridge_module.mark_aiden_model_exhausted('aiden_gw/gpt-6.1-sol', reason=reason, **options)
+            info = bridge_module.get_aiden_model_cooldown_info('aiden_gw/gpt-6.1-sol')
+        return until, source, info
+
+    def test_unknown_quota_never_long_locks_ordinary_errors(self):
+        for reason in ('审查命令退出码 1', 'unknown process failure', 'HTTP 503 Service Unavailable',
+                       'HTTP 429 queued', 'request queued on gateway', 'connection refused', ''):
+            with self.subTest(reason=reason):
+                until, source, _ = self.mark(None, reason)
+                self.assertEqual(source, 'transient_ttl')
+                self.assertEqual(until, 1060.0)
+        until, source, _ = self.mark(None, 'HTTP 429 queued', fallback_ttl_secs=20)
+        self.assertEqual((until, source), (1020.0, 'transient_ttl'))
+
+    def test_unknown_quota_with_explicit_exhaustion_uses_reset(self):
+        for is_timeout in (False, True):
+            with self.subTest(is_timeout=is_timeout):
+                until, source, info = self.mark(None, 'daily quota exhausted', is_timeout=is_timeout)
+                self.assertEqual((until, source), (29800.0, 'quota_reset'))
+                self.assertEqual(info['reason'], 'daily quota exhausted')
+
+    def test_live_exhaustion_explains_bare_exit_code(self):
+        until, source, info = self.mark(0.0, '审查命令退出码 1')
+        self.assertEqual((until, source), (29800.0, 'quota_reset'))
+        self.assertIn('配额已耗尽', info['reason'])
+        self.assertIn('剩余 0%', info['reason'])
+        self.assertIn('审查命令退出码 1', info['reason'])
+
+    def test_healthy_quota_overrides_error_quota_words(self):
+        until, source, _ = self.mark(80.0, 'daily quota exhausted')
+        self.assertEqual((until, source), (1060.0, 'transient_ttl'))
+
+    def test_unknown_or_healthy_quota_timeouts_are_not_cooled_down(self):
+        for pct in (None, 80.0):
+            for reason, options in (('upstream timeout', {}), ('审查命令退出码 1', {'is_timeout': True})):
+                with self.subTest(pct=pct, reason=reason):
+                    until, source, info = self.mark(pct, reason, **options)
+                    self.assertEqual((until, source, info), (0.0, 'skipped_transient', None))
+
+    def test_live_exhaustion_still_locks_after_timeout(self):
+        until, source, info = self.mark(0.0, 'upstream timeout', is_timeout=True)
+        self.assertEqual((until, source), (29800.0, 'quota_reset'))
+        self.assertIn('配额已耗尽', info['reason'])

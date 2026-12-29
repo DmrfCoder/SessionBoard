@@ -559,6 +559,73 @@ class HookBridgeTests(unittest.TestCase):
             self.assertEqual(hook_bridge.get_policy_diagnostics(self.board, clear=True), [])
             self.assertEqual(hook_bridge.get_policy_diagnostics(self.board)[-1], record)
 
+    def test_question_answer_settles_missing_and_degraded_worker_entry_guards(self):
+        self.register_extension('archive', events=['UserPromptSubmit', 'QuestionAnswered'], protocol_version=2)
+        self.board.sessions[WORKER] = {'provider': 'codex', 'team_root_session_id': ROOT,
+                                      'root_board_sid': 'host-root'}
+        self.assertTrue(hook_bridge.needs_entry_policy_preflight(self.board, 'codex', WORKER, root_session_id=ROOT))
+        keys = [('codex', WORKER), ('codex', ROOT), ('codex', 'host-root')]
+        unrelated = hook_bridge._PolicyGuard()
+        unrelated.entry_degraded = True
+        with self.board.lock:
+            hook_bridge._policy_guard(self.board, (('codex', 'unrelated-worker'), 'archive'))
+            self.board._hook_policy_guard[(('codex', 'unrelated-worker'), 'archive')] = unrelated
+            for key in keys[:2]:
+                guard = hook_bridge._policy_guard(self.board, (key, 'archive'))
+                guard.entry_degraded = True
+                guard.unsettled_entry_prompt = '原调查'
+        group = {'id': 'binding-question', 'questions': [{'id': 'archive', 'question': '绑定哪份档案？'}]}
+        with patch.object(hook_bridge, 'request_policy', return_value={}):
+            hook_bridge.notify_question_answered(self.board, WORKER, group, {'archive': '现有档案'},
+                                                 delivery_channel='app_server_sync')
+        self.assertFalse(hook_bridge.needs_entry_policy_preflight(self.board, 'codex', WORKER, root_session_id=ROOT))
+        for key in keys:
+            guard = self.board._hook_policy_guard[(key, 'archive')]
+            self.assertTrue(guard.initial_prompt_entry_settled)
+            self.assertFalse(guard.entry_degraded)
+            self.assertIsNone(guard.unsettled_entry_prompt)
+        self.assertTrue(unrelated.entry_degraded)
+        self.assertFalse(unrelated.initial_prompt_entry_settled)
+
+    def test_question_delivery_failure_does_not_settle_missing_entry(self):
+        self.register_extension('archive', events=['UserPromptSubmit', 'QuestionAnswered'], protocol_version=2)
+        group = {'id': 'binding-question', 'questions': [{'id': 'archive', 'question': '绑定档案？'}]}
+        with patch.object(hook_bridge, 'request_policy', return_value={'_question_answered_delivery_failed': True}):
+            result = hook_bridge.notify_question_answered(self.board, WORKER, group, {'archive': '现有'},
+                                                         delivery_channel='app_server_sync')
+        self.assertTrue(result['_question_answered_delivery_failed'])
+        self.assertTrue(hook_bridge.needs_entry_policy_preflight(self.board, 'codex', WORKER, root_session_id=ROOT))
+
+    def test_legacy_failed_question_receipt_keeps_entry_unsettled(self):
+        self.register_extension('legacy-entry', events=['UserPromptSubmit'], protocol_version=1)
+        group = {'id': 'binding-question', 'questions': [{'id': 'archive', 'question': '绑定档案？'}]}
+        with patch.object(hook_bridge, '_request_extension', return_value=None), patch('sys.stderr', StringIO()):
+            result = hook_bridge.notify_question_answered(self.board, WORKER, group, {'archive': '现有'},
+                                                         delivery_channel='app_server_sync')
+        self.assertTrue(result['_question_answered_delivery_failed'])
+        self.assertTrue(hook_bridge.needs_entry_policy_preflight(self.board, 'codex', WORKER))
+
+    def test_successful_missing_guard_probe_is_settled_and_failed_probe_stays_degraded(self):
+        self.register_extension('archive', events=['UserPromptSubmit'])
+        self.assertEqual(hook_bridge.entry_policy_preflight_reason(self.board, 'codex', WORKER), 'missing_guard')
+        with self.board.lock:
+            root_guard = hook_bridge._policy_guard(self.board, (('codex', ROOT), 'archive'))
+            root_guard.entry_degraded = True
+        with patch.object(hook_bridge, 'request_policy', return_value={'context': '已召回档案'}):
+            result = hook_bridge.probe_entry_policy(self.board, provider='codex', session_id=WORKER,
+                                                   root_session_id=ROOT, role_id='2-1')
+        self.assertEqual(result['context'], '已召回档案')
+        self.assertFalse(hook_bridge.needs_entry_policy_preflight(self.board, 'codex', WORKER))
+        self.assertTrue(root_guard.entry_degraded)  # A worker probe cannot settle a different entry.
+        guard = self.board._hook_policy_guard[(('codex', WORKER), 'archive')]
+        guard.entry_degraded = True
+        guard.initial_prompt_entry_settled = False
+        with patch.object(hook_bridge, 'request_policy', return_value={}):
+            hook_bridge.probe_entry_policy(self.board, provider='codex', session_id=WORKER,
+                                          root_session_id=ROOT, role_id='2-1')
+        self.assertTrue(guard.entry_degraded)
+        self.assertTrue(hook_bridge.needs_entry_policy_preflight(self.board, 'codex', WORKER))
+
     def test_probe_entry_policy_uses_normal_prompt_hook_and_worker_identity(self):
         self._enable_tiered_team()
         self.board.sessions[WORKER] = {'native_session_id': 'native-worker'}

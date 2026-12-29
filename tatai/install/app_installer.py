@@ -890,12 +890,14 @@ def _is_idempotent_current(data_dir, *, expected_release, expected_version, expe
 
 
 def _plugin_path_guard(path, root):
-    """Reject redirected parents and targets before reading or mutating host caches."""
+    """Reject redirected children, while allowing a lexical alias of the owned root itself."""
     path, root = Path(path), Path(root).resolve()
-    if root not in path.parents:
+    boundary = root if root in path.parents else next(
+        (parent for parent in path.parents if parent.resolve() == root), None)
+    if boundary is None or '..' in path.parts:
         raise AppInstallError('Plugin path escapes owned root')
     for parent in (path, *path.parents):
-        if parent == root:
+        if parent == boundary:
             break
         if parent.is_symlink():
             raise AppInstallError('Plugin cache contains a symlink')
@@ -1003,6 +1005,58 @@ def _sync_cached_host_plugin(data, plugins_root, home, *, claude=False):
     return {'ok': True, 'synced': synced}
 
 
+def _refresh_codex_plugin_hook_trust(data, plugins_root, home):
+    """Trust only the verified, synchronized Tower package, never discovered third-party hooks."""
+    data, plugins_root, home = Path(data).resolve(), Path(plugins_root).resolve(), Path(home).resolve()
+    name = identity.CODEX_PLUGIN
+    if name != 'session-board':
+        raise AppInstallError('Unexpected Codex plugin identity')
+    source = plugins_root / name
+    _plugin_path_guard(source, plugins_root)
+    package = install.package_info(data, name, plugins_root=plugins_root)
+    if Path(package['source']).resolve() != source.resolve():
+        raise AppInstallError('Unexpected reviewed plugin source')
+    files = package['files']
+    hooks = json.loads((source / 'hooks/hooks.json').read_text(encoding='utf-8')).get('hooks')
+    expected_command = '/bin/sh "${PLUGIN_ROOT}/scripts/run-python.sh" -B "${PLUGIN_ROOT}/scripts/hook_client.py"'
+    if not isinstance(hooks, dict) or set(hooks) != {'SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Stop', 'Interrupt'}:
+        raise AppInstallError('Unexpected owned plugin hook events')
+    if not {'hooks/hooks.json', 'scripts/run-python.sh', 'scripts/hook_client.py'}.issubset(files):
+        raise AppInstallError('Incomplete reviewed hook package')
+    for groups in hooks.values():
+        if not isinstance(groups, list) or len(groups) != 1:
+            raise AppInstallError('Unexpected owned hook groups')
+        handlers = groups[0].get('hooks')
+        if (not isinstance(handlers, list) or len(handlers) != 1
+                or handlers[0].get('type') != 'command' or handlers[0].get('command') != expected_command):
+            raise AppInstallError('Unreviewed plugin hook command')
+    cache = home / '.codex/plugins/cache' / identity.CODEX_MARKETPLACE / name
+    _plugin_path_guard(cache, home)
+    # Discovery chooses the active cache version; all candidates must be owned and match the package.
+    response = install.rpc('hooks/list', {'cwds': [str(data)], 'forceReload': True})
+    roots = set()
+    for group in response.get('data', []):
+        if group.get('errors'):
+            raise AppInstallError('Codex hook discovery failed')
+        for hook in group.get('hooks', []):
+            if hook.get('pluginId') != package['plugin_id']:
+                continue
+            path = Path(hook.get('sourcePath') or '')
+            target = path.parent.parent
+            _plugin_path_guard(target, home)
+            path, target = path.resolve(), target.resolve()
+            if target.parent != cache.resolve() or path != target / 'hooks/hooks.json':
+                raise AppInstallError('Unowned Codex hook source')
+            install._verify_tree(target, files)
+            roots.add(target)
+    if len(roots) != 1:
+        raise AppInstallError('Owned Codex hooks were not uniquely discovered')
+    package['installed_root'] = str(roots.pop())
+    return {'hooks_trusted': install.trust_reviewed_hooks({
+        'home': str(home), 'project_root': str(data), 'packages': [package],
+    })}
+
+
 def sync_registered_host_plugins(data_dir, *, plugins_root=None, home=None):
     """Best-effort synchronization only of already installed, project-owned host plugins."""
     data = Path(data_dir).resolve()
@@ -1014,6 +1068,11 @@ def sync_registered_host_plugins(data_dir, *, plugins_root=None, home=None):
             outcome = _sync_cached_host_plugin(data, root, home, claude=host == 'claude')
             if outcome.get('reason') != 'not_installed':
                 result[host] = outcome
+                if host == 'codex' and outcome.get('ok'):
+                    try:
+                        outcome.update(_refresh_codex_plugin_hook_trust(data, root, home))
+                    except Exception as exc:
+                        outcome.update(hooks_trust_skipped=True, hooks_trust_error=str(exc)[:500])
         except Exception as exc:
             result[host] = {'ok': False, 'synced': False, 'error': str(exc)[:500]}
     registration = data / 'antigravity-integration.json'

@@ -698,11 +698,30 @@ class GateTimeoutError(subprocess.TimeoutExpired):
 
 class GateProcessError(RuntimeError):
     def __init__(self, message, *, stdout_tail='', stderr_tail='', elapsed_ms=0, returncode=None):
-        super().__init__(message)
+        summary = _process_error_summary(stderr_tail, stdout_tail)
+        safe_message = app_server_bridge.redact_codex_error(str(message))
+        super().__init__(f'{safe_message}：{summary}' if summary else safe_message)
         self.stdout_tail = stdout_tail
         self.stderr_tail = stderr_tail
         self.elapsed_ms = elapsed_ms
         self.returncode = returncode
+
+
+def _process_error_summary(stderr, stdout):
+    """Keep one useful, redacted host error line before diagnostic truncation."""
+    for value in (stderr, stdout):
+        if isinstance(value, bytes):
+            value = value.decode('utf-8', errors='replace')
+        lines = [line.strip() for line in str(value or '')[-_PROCESS_TAIL_LIMIT:].splitlines() if line.strip()]
+        if not lines:
+            continue
+        important = [line for line in lines if re.search(
+            r'error|fail|quota|exhaust|limit|unauthori|forbidden|denied|timeout|connection|'
+            r'\b[45]\d\d\b|错误|失败|额度|配额|余额|鉴权|网络', line, re.I,
+        )]
+        line = (important or lines)[-1]
+        return app_server_bridge.redact_codex_error(line)[:240]
+    return ''
 
 
 def _kill_process_group(proc):
@@ -1473,7 +1492,7 @@ def evaluate(
                         if isinstance(exc, json.JSONDecodeError):
                             return _review_error('无法启动审查命令或读取结构化裁决')
                         return _review_error(str(exc)[:300])
-                    _mark_aiden_company_exhausted(cand, detail)
+                    _mark_aiden_company_exhausted(cand, exc)
                     last_error_msg = (
                         '无法启动审查命令或读取结构化裁决'
                         if isinstance(exc, (OSError, json.JSONDecodeError))

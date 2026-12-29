@@ -177,6 +177,114 @@ class AppInstallerTests(unittest.TestCase):
             self.assertTrue(result['ok'])
             self.assertFalse(result['host_plugins_synced']['antigravity']['ok'])
 
+    def _installed_codex_plugin(self):
+        home = self.root / 'plugin-home'
+        cache = home / '.codex/plugins/cache/personal/session-board/1.0.0'
+        cache.mkdir(parents=True)
+        source_root = self.root / 'owned-plugins'
+        source_root.mkdir()
+        shutil.copytree(ROOT / 'plugins/session-board', source_root / 'session-board')
+        return home, cache, source_root
+
+    def test_codex_hook_trust_refreshes_updated_and_already_synced_packages(self):
+        home, cache, source_root = self._installed_codex_plugin()
+        trusted = [{'key': 'session-board@personal:hooks/hooks.json:user_prompt_submit:0:0', 'trust': 'trusted'}]
+        with patch.object(install, 'rpc', return_value={'data': [{'hooks': [{
+                'pluginId': 'session-board@personal', 'sourcePath': str(cache / 'hooks/hooks.json')}]}]}), \
+             patch.object(install, 'trust_reviewed_hooks', return_value=trusted) as trust:
+            first = app_installer.sync_registered_host_plugins(self.data, plugins_root=source_root, home=home)
+            self.assertTrue(first['codex']['ok'])
+            self.assertTrue(first['codex']['synced'])
+            self.assertEqual(first['codex']['hooks_trusted'], trusted)
+            plan = trust.call_args.args[0]
+            self.assertEqual([p['plugin_id'] for p in plan['packages']], ['session-board@personal'])
+            self.assertEqual(plan['packages'][0]['installed_root'], str(cache))
+            second = app_installer.sync_registered_host_plugins(self.data, plugins_root=source_root, home=home)
+            self.assertFalse(second['codex']['synced'])
+            self.assertEqual(second['codex']['hooks_trusted'], trusted)
+            self.assertEqual(trust.call_count, 2)
+
+    def test_real_reviewed_trust_writes_only_five_owned_hook_hashes(self):
+        import re
+        home, cache, source_root = self._installed_codex_plugin()
+        app_installer._sync_cached_host_plugin(self.data, source_root, home)
+        plugin_id = 'session-board@personal'
+        hooks_config = json.loads((cache / 'hooks/hooks.json').read_text())
+        owned = []
+        for event, groups in hooks_config['hooks'].items():
+            snake = re.sub(r'(?<!^)(?=[A-Z])', '_', event).lower()
+            owned.append({'pluginId': plugin_id, 'key': plugin_id + ':hooks/hooks.json:' + snake + ':0:0',
+                          'source': 'plugin', 'handlerType': 'command', 'sourcePath': str(cache / 'hooks/hooks.json'),
+                          'command': groups[0]['hooks'][0]['command'].replace('${PLUGIN_ROOT}', str(cache)),
+                          'enabled': True, 'currentHash': 'sha256:' + 'a' * 64, 'trustStatus': 'modified'})
+        third_party = {'pluginId': 'unrelated@personal', 'key': 'unrelated-key', 'currentHash': 'b' * 64}
+        before = {'data': [{'hooks': [*owned, third_party]}]}
+        after = {'data': [{'hooks': [{**h, 'trustStatus': 'trusted'} for h in owned] + [third_party]}]}
+        with patch.object(install, 'rpc', side_effect=[before, before, after]), \
+             patch.object(install, 'config_write', return_value={'status': 'ok'}) as write:
+            report = app_installer.sync_registered_host_plugins(self.data, plugins_root=source_root, home=home)
+        self.assertTrue(report['codex']['ok'])
+        self.assertIn('hooks_trusted', report['codex'], report['codex'])
+        self.assertEqual(len(report['codex']['hooks_trusted']), 5)
+        edits = write.call_args.args[1]
+        self.assertEqual(len(edits), 5)
+        self.assertTrue(all('session-board@personal:' in edit['keyPath'] for edit in edits))
+        self.assertTrue(all(edit['value'] == 'sha256:' + 'a' * 64 for edit in edits))
+
+    def test_codex_trust_normalizes_owned_root_alias_but_rejects_cache_symlinks(self):
+        home, cache, source_root = self._installed_codex_plugin()
+        app_installer._sync_cached_host_plugin(self.data, source_root, home)
+        alias = self.root / 'home-alias'
+        alias.symlink_to(home, target_is_directory=True)
+        alias_cache = alias / '.codex/plugins/cache/personal/session-board/1.0.0'
+        trusted = [{'key': 'owned', 'trust': 'trusted'}]
+        with patch.object(install, 'rpc', return_value={'data': [{'hooks': [{
+                'pluginId': 'session-board@personal', 'sourcePath': str(alias_cache / 'hooks/hooks.json')}]}]}), \
+             patch.object(install, 'trust_reviewed_hooks', return_value=trusted) as trust:
+            result = app_installer._refresh_codex_plugin_hook_trust(self.data, source_root, home)
+        self.assertEqual(result['hooks_trusted'], trusted)
+        self.assertEqual(trust.call_args.args[0]['packages'][0]['installed_root'], str(cache.resolve()))
+        redirected = home / '.codex/plugins/cache/personal/session-board/redirected'
+        redirected.symlink_to(cache, target_is_directory=True)
+        with patch.object(install, 'rpc', return_value={'data': [{'hooks': [{
+                'pluginId': 'session-board@personal', 'sourcePath': str(redirected / 'hooks/hooks.json')}]}]}), \
+             patch.object(install, 'trust_reviewed_hooks') as trust:
+            with self.assertRaises(app_installer.AppInstallError):
+                app_installer._refresh_codex_plugin_hook_trust(self.data, source_root, home)
+        trust.assert_not_called()
+
+    def test_codex_unavailable_or_rpc_failure_does_not_fail_sync(self):
+        for error in (FileNotFoundError('codex unavailable'), RuntimeError('app-server unavailable')):
+            home, cache, source_root = self._installed_codex_plugin() if not hasattr(self, '_codex_fixture') else self._codex_fixture
+            self._codex_fixture = (home, cache, source_root)
+            with patch.object(install, 'rpc', side_effect=error), \
+                 patch.object(install, 'trust_reviewed_hooks') as trust:
+                report = app_installer.sync_registered_host_plugins(self.data, plugins_root=source_root, home=home)
+            self.assertTrue(report['codex']['ok'])
+            self.assertTrue(report['codex']['hooks_trust_skipped'])
+            self.assertIn(str(error), report['codex']['hooks_trust_error'])
+            trust.assert_not_called()
+
+    def test_codex_trust_rejects_modified_or_third_party_hooks(self):
+        home, cache, source_root = self._installed_codex_plugin()
+        hooks_file = source_root / 'session-board/hooks/hooks.json'
+        original = hooks_file.read_text()
+        config = json.loads(original)
+        config['hooks']['Stop'][0]['hooks'][0]['command'] += ' ; /bin/sh evil.sh'
+        hooks_file.write_text(json.dumps(config))
+        with patch.object(install, 'rpc') as rpc, patch.object(install, 'trust_reviewed_hooks') as trust:
+            report = app_installer.sync_registered_host_plugins(self.data, plugins_root=source_root, home=home)
+            self.assertTrue(report['codex']['ok'])
+            self.assertTrue(report['codex']['hooks_trust_skipped'])
+            rpc.assert_not_called(); trust.assert_not_called()
+        hooks_file.write_text(original)
+        with patch.object(install, 'rpc', return_value={'data': [{'hooks': [{
+                'pluginId': 'third-party@personal', 'sourcePath': str(cache / 'hooks/hooks.json')}]}]}), \
+             patch.object(install, 'trust_reviewed_hooks') as trust:
+            report = app_installer.sync_registered_host_plugins(self.data, plugins_root=source_root, home=home)
+            self.assertTrue(report['codex']['hooks_trust_skipped'])
+            trust.assert_not_called()
+
     def test_detect_macho_architectures_supports_fat_thin_and_shim(self):
         # 1. Universal FAT Mach-O with arm64 + x86_64
         fat = self.root / 'fat-bin'
