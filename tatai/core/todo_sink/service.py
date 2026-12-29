@@ -10,7 +10,11 @@ import time
 from tatai import paths
 from tatai.storage.db import db_exists
 
-from .client import COUNTERS, OUTCOMES, post_tower_events, outcome_matches_event_type
+from .client import (COUNTERS, OUTCOMES, post_tower_events, outcome_matches_event_type,
+                     post_tower_checkpoints, CHECKPOINT_SUCCESS_OUTCOMES, CHECKPOINT_OUTCOMES)
+from .checkpoint import (build_checkpoint, build_restricted_checkpoint, compute_checkpoint_fingerprint,
+                         checkpoint_has_sensitive_content, is_restricted_checkpoint_header,
+                         build_checkpoints_payload)
 from .config import MAX_HTTP_TIMEOUT_SECONDS, load_ingest_token, load_sink_config
 from .evaluator import (
     _explicit_sources, _hidden_deploys, _record_batches, close_fields, evaluate_session_todo, extract_session_context,
@@ -29,13 +33,16 @@ _NATURAL_REASONS = (None, 'updated', 'completed', 'natural_stop', 'idle')
 class TodoSinkService:
     def __init__(self, board, *, data_dir=None, config_path=None, env=None, model_classifier=None,
                  post_fn=None, backoff_base=2.0, backoff_cap=300.0, http_timeout=4.5,
-                 startup_reconcile=True, startup_reconcile_delay=2.0):
+                 startup_reconcile=True, startup_reconcile_delay=2.0, checkpoint_post_fn=None, git_sampler=None):
         self.board = board
         self.store = TodoSinkStore(paths.DATA_DIR if data_dir is None else data_dir)
         self._config_path = config_path
         self._env = env
         self._model_classifier = model_classifier
         self._post = post_tower_events if post_fn is None else post_fn
+        self._checkpoint_post = post_tower_checkpoints if checkpoint_post_fn is None else checkpoint_post_fn
+        self._git_sampler = git_sampler
+        self._last_session_status = {}
         self._backoff_base = max(0.1, backoff_base)
         self._backoff_cap = max(self._backoff_base, backoff_cap)
         self._http_timeout = min(MAX_HTTP_TIMEOUT_SECONDS, max(0.1, http_timeout))
@@ -159,8 +166,8 @@ class TodoSinkService:
                     delivery = reconcile_report.get('delivery')
                 if delivery is None:
                     delivery = self.flush_once()
-                delay = self.store.next_due_delay() if delivery.get('pending') else None
-                if delivery.get('backoff') or processed.get('errors') or delay == 0:
+                delay = self.store.next_due_delay() if delivery.get('pending') or delivery.get('checkpoint_pending') else None
+                if delivery.get('backoff') or delivery.get('checkpoint_backoff') or processed.get('errors') or delay == 0:
                     delay = min(self._backoff_base, delay) if delay else self._backoff_base
                 wait = _CONFIG_CHECK_SECONDS if delay is None else min(delay, _CONFIG_CHECK_SECONDS)
             except Exception:
@@ -176,19 +183,63 @@ class TodoSinkService:
         return {item['store_key']: item for item in self.store.list_pending_outbox()
                 if item['node'] == config.node}
 
-    def _decision(self, sid, config, *, natural=False, live_fact=False, now=None, hidden_deploys=None):
+    def _decision(self, sid, config, *, natural=False, live_fact=False, now=None, hidden_deploys=None,
+                  include_checkpoint=False, left_running=None):
         return evaluate_session_todo(
             self.board, sid, config=config, allow_natural_followup=natural,
             allow_progress_fact=live_fact, model_classifier=self._model_classifier,
-            now=now, hidden_deploys=hidden_deploys,
+            now=now, hidden_deploys=hidden_deploys, include_checkpoint=include_checkpoint,
+            left_running=(self._last_session_status.get(resolve_session_root(self.board, sid)) == 'running'
+                          if left_running is None else left_running), git_sampler=self._git_sampler,
         )
 
     def _explicit_close(self, sid, config, reason):
         ctx = extract_session_context(self.board, sid, blacklist=config.privacy_blacklist, metadata_only=True)
         fields = {key: ctx[key] for key in ('session_id', 'is_l4', 'is_self_meta', 'exclusion_reasons')}
+        fields.update(privacy_blocked=bool(ctx.get('privacy_blocked')), exists=bool(ctx.get('exists')),
+                      checkpoint_status='archived' if reason == 'session_archived' else 'excluded'
+                      if ctx['exclusion_reasons'] else self._last_session_status.get(ctx['session_id'], 'idle'))
+        if fields['is_l4'] or fields['privacy_blocked']:
+            fields['checkpoint_candidate'] = dict(restricted=True, session_id=ctx['session_id'],
+                is_l4=fields['is_l4'], privacy_blocked=fields['privacy_blocked'], exists=fields['exists'])
         if fields['exclusion_reasons']:
             return dict(fields, kind='excluded')
         return dict(fields, kind='close', event_fields=close_fields(reason))
+
+    def _apply_checkpoint(self, candidate, config, now, *, dry_run=False):
+        if not candidate or not config.checkpoints_url:
+            return 'noop'
+        sid = candidate.get('session_id')
+        try:
+            identity = dict(node=config.node, session_id=sid, checkpoint_version=1, updated_at=max(1, int(now)))
+            fields = {key: value for key, value in candidate.items() if key not in ('restricted', 'exists', 'session_id')}
+            builder = build_restricted_checkpoint if candidate.get('restricted') else build_checkpoint
+            preview = builder(**identity, **fields)
+            fingerprint = compute_checkpoint_fingerprint(preview)
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            return 'noop'
+        has_db = not dry_run or db_exists(self.store.data_dir)
+        queued = next((item for item in self.store.list_pending_checkpoints()
+                       if item['node'] == config.node and item['session_id'] == sid), None) if has_db else None
+        state = (self.store.get_checkpoint_state(config.node, sid) or {}) if has_db else {}
+        if candidate.get('restricted') and not candidate.get('exists') and not queued and not state:
+            return 'noop'
+        if ((queued and queued.get('fingerprint') == fingerprint)
+                or (not queued and state.get('last_fingerprint') == fingerprint
+                    and state.get('last_outcome') in CHECKPOINT_SUCCESS_OUTCOMES)):
+            return 'duplicate'
+        if not dry_run:
+            identity['checkpoint_version'] = self.store.next_checkpoint_version(config.node, sid, now=now)
+            cp = builder(**identity, **fields)
+            self.store.enqueue_checkpoint(cp, fingerprint=fingerprint, now=now)
+        return 'restricted' if is_restricted_checkpoint_header(preview) else 'enqueued'
+
+    def _remember_checkpoint_status(self, decision):
+        sid, status = decision['session_id'], decision.get('checkpoint_status')
+        if status == 'archived':
+            self._last_session_status.pop(sid, None)
+        elif status is not None:
+            self._last_session_status[sid] = status
 
     def _apply(self, decision, config, pending, now, occurred_at, *, dry_run=False):
         kind = decision['kind']
@@ -296,14 +347,18 @@ class TodoSinkService:
         return state.get('last_trigger_reason'), state.get('last_event_type'), state.get('last_event_seq', 0)
 
     def _settled(self, sid, config, preferred, now):
-        decision = self._decision(sid, config, now=now)
+        decision = self._decision(sid, config, now=now, include_checkpoint=True)
         if decision['kind'] in ('excluded', 'close') or (
             decision['kind'] == 'upsert' and decision['event_fields']['trigger_reason'] in (
                 'waiting_confirmation', 'deploy_blocked', 'deploy_in_progress',
             )
         ):
             return decision
-        return self._explicit_close(sid, config, preferred)
+        close = self._explicit_close(sid, config, preferred)
+        if decision.get('checkpoint_candidate'):
+            close['checkpoint_candidate'] = decision['checkpoint_candidate']
+        close['checkpoint_status'] = decision.get('checkpoint_status', close['checkpoint_status'])
+        return close
 
     def _command_decisions(self, command, config, pending, now, *, hidden_deploys=None):
         command_kind, sid, _, detail = command
@@ -339,7 +394,7 @@ class TodoSinkService:
                             yield self._settled(old, config, 'superseded', now)
             else:
                 for source in sources:
-                    decision = self._decision(source, config, live_fact=True, now=now)
+                    decision = self._decision(source, config, live_fact=True, now=now, include_checkpoint=True)
                     yield decision
                     if decision['kind'] not in ('excluded', 'close') and decision.get('progress_fact'):
                         yield decision['progress_fact']
@@ -348,17 +403,23 @@ class TodoSinkService:
         reason = detail.get('reason')
         decision = self._decision(
             sid, config, natural=command_kind == 'evaluate' and reason in _NATURAL_REASONS,
-            live_fact=True, now=now, hidden_deploys=hidden_deploys,
+            live_fact=True, now=now, hidden_deploys=hidden_deploys, include_checkpoint=True,
         )
         trigger, event_type, seq = self._current(decision['session_id'], config, pending)
         if command_kind == 'watch':
             if (decision['kind'] == 'noop' and trigger == 'async_watch' and event_type == 'upsert'
                     and not decision.get('has_active_watch')):
+                previous = decision
                 decision = self._explicit_close(sid, config, 'watch_completed')
+                for key in ('checkpoint_candidate', 'checkpoint_status'):
+                    if key in previous:
+                        decision[key] = previous[key]
         elif (decision['kind'] == 'upsert' and trigger == 'user_replied' and event_type == 'close'
                 and decision['activity_at'] * 1000 <= seq and reason in _NATURAL_REASONS
                 and decision['event_fields']['trigger_reason'] in ('session_followup', 'waiting_confirmation')):
-            return
+            decision = {key: value for key, value in decision.items()
+                        if key not in ('external_watches', 'completion_fact', 'progress_fact')}
+            decision['kind'] = 'noop'
         yield decision
         if decision['kind'] not in ('excluded', 'close'):
             yield from decision.get('external_watches', ())
@@ -427,6 +488,10 @@ class TodoSinkService:
                         hidden_deploys = None
                     for decision in self._command_decisions(command, config, pending, current_time,
                                                             hidden_deploys=hidden_deploys):
+                        checkpoint_action = self._apply_checkpoint(decision.get('checkpoint_candidate'), config, current_time)
+                        if checkpoint_action != 'noop':
+                            result['checkpoints_' + checkpoint_action] += 1
+                        self._remember_checkpoint_status(decision)
                         result[self._apply(decision, config, pending, current_time, command[2])] += 1
                     result['processed'] += 1
                 except (sqlite3.Error, OSError):
@@ -457,7 +522,8 @@ class TodoSinkService:
             return None, 0, 'delivery_retry'
 
     def flush_once(self, *, now=None, max_batches=20):
-        stats = {**dict.fromkeys(COUNTERS, 0), 'batches': 0, 'backoff': 0}
+        stats = {**dict.fromkeys(COUNTERS, 0), 'batches': 0, 'backoff': 0,
+                 'checkpoint_delivery': {}, 'checkpoint_pending': 0, 'checkpoint_backoff': 0}
         with self._operations:
             config = self._load_config()
             self._enabled = config.enabled
@@ -512,9 +578,84 @@ class TodoSinkService:
                 if self._stop.is_set() or not self._queue.empty():
                     break
             stored = self.store.get_stats()
-            return dict(stats, enabled=True, pending=stored['pending'], pushed_active=stored['pushed_active'])
+            checkpoints = self.flush_checkpoints_once(now=now, max_batches=max_batches)
+            return dict(stats, enabled=True, pending=stored['pending'], pushed_active=stored['pushed_active'],
+                        checkpoint_delivery=checkpoints, checkpoint_pending=checkpoints.get('pending', 0),
+                        checkpoint_backoff=checkpoints.get('backoff', 0))
 
-    def _reconcile_decision(self, decision, config, pending, *, recent, now=None):
+    def flush_checkpoints_once(self, *, now=None, max_batches=20):
+        stats = {'batches': 0, 'accepted': 0, 'backoff': 0, 'dropped': 0, 'restricted': 0}
+        with self._operations:
+            config = self._load_config()
+            if not config.enabled or not config.checkpoints_url:
+                return dict(stats, enabled=False, pending=0)
+            token = None
+            for _ in range(max_batches):
+                current_time = time.time() if now is None else now
+                batch = self.store.claim_due_checkpoint_batch(current_time, source_node=config.node)
+                if not batch:
+                    break
+                if token is None:
+                    token, _ = load_ingest_token(config.token_path)
+                    if not token:
+                        return dict(stats, enabled=False, pending=self.store.get_checkpoint_stats()['pending'])
+                safe = []
+                for item in batch:
+                    sid, payload = item['session_id'], item['checkpoint']
+                    ctx = extract_session_context(self.board, sid, blacklist=config.privacy_blacklist, metadata_only=True)
+                    payload_l4, payload_secret, integrity_ok = checkpoint_has_sensitive_content(payload)
+                    cur_l4 = bool(ctx.get('is_l4') or payload_l4)
+                    cur_priv = bool(ctx.get('privacy_blocked') or payload_secret or payload.get('privacy_blocked'))
+                    if cur_l4 or cur_priv:
+                        if not (is_restricted_checkpoint_header(payload) and payload['is_l4'] == cur_l4
+                                and payload['privacy_blocked'] == cur_priv):
+                            version = self.store.next_checkpoint_version(config.node, sid, now=current_time)
+                            cp = build_restricted_checkpoint(node=config.node, session_id=sid,
+                                checkpoint_version=version, updated_at=max(1, int(current_time)),
+                                is_l4=cur_l4, privacy_blocked=cur_priv)
+                            fingerprint = compute_checkpoint_fingerprint(cp)
+                            self.store.enqueue_checkpoint(cp, fingerprint=fingerprint, now=current_time)
+                            item = dict(item, checkpoint=cp, checkpoint_version=version,
+                                        fingerprint=fingerprint, is_restricted=1)
+                            stats['restricted'] += 1
+                    elif ctx.get('is_self_meta') or not integrity_ok:
+                        stats['dropped'] += self.store.drop_checkpoint_outbox_item(config.node, sid, item['checkpoint_version'])
+                        continue
+                    safe.append(item)
+                if not safe:
+                    continue
+                error, result = None, None
+                try:
+                    build_checkpoints_payload(config.node, [item['checkpoint'] for item in safe])
+                    result = self._checkpoint_post(config.checkpoints_url, token, config.node,
+                                                   [item['checkpoint'] for item in safe], timeout=self._http_timeout)
+                    results = result.results_by_key
+                    expected = {(item['node'], item['session_id']) for item in safe}
+                    if not (result.ok and set(results) == expected and all(
+                        isinstance(entry := results[(item['node'], item['session_id'])], dict)
+                        and entry.get('node') == item['node'] and entry.get('session_id') == item['session_id']
+                        and type(entry.get('checkpoint_version')) is int
+                        and entry['checkpoint_version'] == item['checkpoint_version']
+                        and entry.get('outcome') in CHECKPOINT_OUTCOMES for item in safe
+                    )):
+                        error = 'checkpoint_delivery_retry' if result.retryable else 'checkpoint_delivery_protocol_error'
+                except Exception:
+                    error = 'checkpoint_delivery_retry'
+                finished_at = time.time() if now is None else now
+                stats['batches'] += 1
+                if error:
+                    stats['backoff'] += self.store.mark_checkpoint_batch_retry(safe, error, now=finished_at,
+                        base_delay=self._backoff_base, max_delay=self._backoff_cap)
+                    break
+                counts = self.store.ack_checkpoint_batch_results(safe, results, now=finished_at)
+                stats['accepted'] += sum(counts[outcome] for outcome in CHECKPOINT_SUCCESS_OUTCOMES)
+                for outcome in CHECKPOINT_OUTCOMES:
+                    stats[outcome] = stats.get(outcome, 0) + counts[outcome]
+                if self._stop.is_set() or not self._queue.empty():
+                    break
+            return dict(stats, enabled=True, pending=self.store.get_checkpoint_stats()['pending'])
+
+    def _reconcile_decision(self, decision, config, pending, *, recent, now=None, natural_decision=None):
         if decision['kind'] in ('excluded', 'close'):
             return decision
         if decision['kind'] == 'upsert':
@@ -532,7 +673,7 @@ class TodoSinkService:
         else:
             if (trigger == 'session_followup' and recent and not decision.get('hidden')
                     and decision.get('activity_at', 0) * 1000 <= seq):
-                current = self._decision(sid, config, natural=True, now=now)
+                current = natural_decision if natural_decision is not None else self._decision(sid, config, natural=True, now=now)
                 if current['kind'] == 'upsert':
                     return None
             reason = 'user_replied'
@@ -544,7 +685,8 @@ class TodoSinkService:
             config = self._load_config()
             self._enabled = config.enabled
             totals = Counter()
-            report = {'enabled': config.enabled, 'days': days, 'dry_run': dry_run, 'scanned': 0}
+            checkpoint_totals = Counter()
+            report = {'enabled': config.enabled, 'days': days, 'dry_run': dry_run, 'scanned': 0, 'checkpoints': {}}
             if not config.enabled:
                 return dict(report, disabled_reason=config.disabled_reason)
             if not dry_run:
@@ -568,13 +710,28 @@ class TodoSinkService:
                             pending.pop(key, None)
                             if dry_run or self.store.drop_outbox_item(key, item['event_id']):
                                 totals['dropped'] += 1
-                decision = self._reconcile_decision(raw_decision, config, pending, recent=sid in recent, now=now)
+                natural = None
+                if sid in recent:
+                    if raw_decision['kind'] == 'excluded' and (raw_decision.get('is_l4') or raw_decision.get('privacy_blocked')):
+                        candidate = dict(restricted=True, session_id=raw_decision['session_id'],
+                            is_l4=bool(raw_decision.get('is_l4')), privacy_blocked=bool(raw_decision.get('privacy_blocked')),
+                            exists=bool(raw_decision.get('exists')))
+                    elif raw_decision['kind'] not in ('excluded', 'close'):
+                        natural = self._decision(sid, config, natural=True, live_fact=True, include_checkpoint=True,
+                                                 now=now, hidden_deploys=hidden_deploys)
+                        candidate = natural.get('checkpoint_candidate')
+                    else:
+                        candidate = None
+                    checkpoint_totals[self._apply_checkpoint(candidate, config, now, dry_run=dry_run)] += 1
+                    if not dry_run:
+                        self._remember_checkpoint_status(natural or raw_decision)
+                    if natural is not None and natural['kind'] == 'excluded':
+                        raw_decision = natural
+                decision = self._reconcile_decision(raw_decision, config, pending, recent=sid in recent, now=now,
+                                                    natural_decision=natural)
                 if decision is not None:
                     totals[self._apply(decision, config, pending, now, now, dry_run=dry_run)] += 1
-                if sid in recent and raw_decision['kind'] not in ('excluded', 'close'):
-                    natural = self._decision(
-                        sid, config, natural=True, live_fact=True, now=now, hidden_deploys=hidden_deploys,
-                    )
+                if natural is not None:
                     if natural['kind'] not in ('excluded', 'close'):
                         exits = list(natural.get('external_watches', ()))
                         if natural.get('completion_fact'):
@@ -583,6 +740,7 @@ class TodoSinkService:
                             exits.append(natural['progress_fact'])
                         for extra in exits:
                             totals[self._apply(extra, config, pending, now, now, dry_run=dry_run)] += 1
+            report['checkpoints'] = dict(checkpoint_totals)
             report.update(scanned=len(targets), **{key: totals[key] for key in
                                                   ('upsert', 'close', 'dropped', 'duplicate', 'noop', 'fact')})
             if flush and not dry_run:

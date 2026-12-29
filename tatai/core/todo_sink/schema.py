@@ -230,7 +230,11 @@ def extract_entity_anchors(*texts, topic_id=None):
 
 
 def _safe_artifact(value):
-    return not (_CREDENTIAL.search(value)
+    # Local import avoids the filters/schema dependency cycle.
+    from .filters import NON_L3_PUSH_ANDROID_RE, L4_CDPROJECTS_PATH_RE
+    value = value.replace('\\', '/')
+    return not (NON_L3_PUSH_ANDROID_RE.search(value) or L4_CDPROJECTS_PATH_RE.search(value)
+                or _CREDENTIAL.search(value)
                 or re.search(r'/(?:Users|home)/', value)
                 or re.search(r'(?<![\d.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![\d.])', value))
 
@@ -258,6 +262,10 @@ def extract_artifacts(*texts, max_items=MAX_ARTIFACTS):
                 value = match.group(1) if priority == 4 else match.group()
                 if priority == 4 and (len(value) < 3 or value.isdigit()
                         or not re.fullmatch(r'[a-zA-Z0-9_./-]+', value, re.ASCII)):
+                    continue
+                from .filters import NON_L3_PUSH_ANDROID_RE, L4_CDPROJECTS_PATH_RE
+                normalized = value.replace('\\', '/')
+                if NON_L3_PUSH_ANDROID_RE.search(normalized) or L4_CDPROJECTS_PATH_RE.search(normalized):
                     continue
                 if priority == 0:
                     value = value.rsplit('/', 1)[-1]
@@ -395,6 +403,8 @@ def validate_event(event):
     if (('source_url' in event and not validate_http_url(event['source_url']))
             or type(event['is_l4']) is not bool or type(event['is_self_meta']) is not bool):
         raise ValueError('invalid source or exclusion flags')
+    if event['is_l4'] and not (event_type == 'close' and trigger == 'l4_or_excluded'):
+        raise ValueError('excluded session requires a redacted close')
     for name in ('entity_anchors', 'mr_urls', 'settings_deploy_urls', 'uggt_urls'):
         if name in event and (not isinstance(event[name], list)
                               or not all(isinstance(v, str) for v in event[name])):

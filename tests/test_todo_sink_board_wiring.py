@@ -174,17 +174,24 @@ class TodoSinkBoardWiringTest(unittest.TestCase):
                 finally:
                     fixture.doCleanups()
 
-    def test_l4_and_push_metadata_do_not_trigger_exclusion_wiring(self):
-        for fields in ({'is_l4': True}, {'cwd': '/project/Push_Android2'}):
+    def test_real_l4_and_push_metadata_exclusion_wiring(self):
+        from tatai.core.todo_sink.checkpoint import is_restricted_checkpoint_header
+        for fields in ({'is_l4': True}, {'cwd': '/project/Push_Android2'},
+                       {'cwd': '/project/Push_Android_L3'}):
             with self.subTest(fields=fields):
                 fixture = sink_test.TodoSinkTest()
                 fixture.setUp()
                 try:
                     fixture.row('s', needs_input=True, **fields)
-                    fixture.service.notify_session_changed('s', reason='waiting_confirmation')
-                    fixture.step()
-                    self.assertEqual(fixture.sent[-1]['trigger_reason'], 'waiting_confirmation')
-                    self.assertFalse(any(e['trigger_reason'] == 'l4_or_excluded' for e in fixture.sent))
+                    with patch('tatai.core.todo_sink.evaluator.read_transcript', return_value={'messages': []}):
+                        fixture.service.notify_session_changed('s', reason='waiting_confirmation')
+                        fixture.step()
+                    if fields.get('cwd', '').endswith('Push_Android_L3'):
+                        self.assertEqual(fixture.sent[-1]['trigger_reason'], 'waiting_confirmation')
+                    else:
+                        self.assertFalse(fixture.sent)
+                        self.assertEqual(len(fixture.sent_checkpoints), 1)
+                        self.assertTrue(is_restricted_checkpoint_header(fixture.sent_checkpoints[0]))
                 finally:
                     fixture.doCleanups()
 

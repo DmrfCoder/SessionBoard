@@ -328,14 +328,16 @@ class SchemaTests(IsolatedCase):
     def test_l4_bool_compatibility_and_self_meta_rejection(self):
         for base in (event(), fact_event(), event(kind='close')):
             with self.subTest(kind=base['event_type']):
-                self.assertTrue(schema.validate_event(dict(base, is_l4=True))['is_l4'])
+                with self.assertRaises(ValueError):
+                    schema.validate_event(dict(base, is_l4=True))
                 for bad in (1, None, 'true'):
                     with self.assertRaises(ValueError):
                         schema.validate_event(dict(base, is_l4=bad))
                 with self.assertRaises(ValueError):
                     schema.validate_event(dict(base, is_self_meta=True))
         closed = schema.build_sanitized_excluded_close_event(node='devbox', session_id='s', event_seq=1,
-                                                            ui_base_url='http://localhost:19001')
+                                                            ui_base_url='http://localhost:19001', is_l4=True)
+        self.assertTrue(schema.validate_event(closed)['is_l4'])
         self.assertEqual((closed['title'], closed['project_name'], closed['close_reason']),
                          ('Excluded session', 'excluded', 'Session excluded from Todo sync'))
 
@@ -411,9 +413,9 @@ class SchemaTests(IsolatedCase):
             '`>= 41.0.0` 192.0.2.10 config.yaml settings.yml build.gradle Cargo.toml '
             '/code/Push_Android2/private.java /code/Push_Android_L3）/safe.kt token=fixture-only-value secret=fixturesecret password=fixturepassword cookie=fixturecookie Bearer fixturebearer')
         for value in ('1223_honor.txt', '3.9.49-rc.1.1-bugfix', 'dev_v3.9.49',
-                      '/service/settings/v3', 'missing_shared_tag', 'config.yaml', 'safe.kt', 'private.java'):
+                      '/service/settings/v3', 'missing_shared_tag', 'config.yaml', 'safe.kt'):
             self.assertIn(value, arts)
-        for value in ('1128', '192.0.2.10'):
+        for value in ('1128', '192.0.2.10', 'private.java'):
             self.assertNotIn(value, arts)
         self.assertFalse(any('/Users/' in a or '抖音' in a or any(word in a.lower() for word in
                              ('token', 'secret', 'password', 'cookie', 'bearer')) for a in arts))
@@ -687,7 +689,7 @@ class FilterTests(IsolatedCase):
                 self.assertEqual(filters.classify_external_watches({}, assistant_text=text), [])
         self.assertEqual(filters.classify_external_watches({}, assistant_text='已启动实验6120665',
                                                          user_text='什么是实验'), [])
-        self.assertEqual(len(filters.classify_external_watches({'is_l4': True}, assistant_text='已启动实验6120665')), 1)
+        self.assertEqual(filters.classify_external_watches({'is_l4': True}, assistant_text='已启动实验6120665'), [])
 
     def test_completion_fact_evidence_and_negative_matrix(self):
         for text in ('已定位日志根因', '已完成修复', '已推送远程分支', '已升级 SDK 到3.9.49', '已完成核验报告',
@@ -706,24 +708,30 @@ class FilterTests(IsolatedCase):
             self.assertIsNone(filters.classify_completion_fact(ctx, assistant_text='已完成修复'))
         self.assertIsNone(filters.classify_completion_fact({}, assistant_text='已完成修复', user_text='什么是修复'))
 
-    def test_l4_and_non_l3_push_metadata_no_longer_exclude(self):
+    def test_l4_and_non_l3_push_metadata_excluded(self):
         contexts = [{'is_l4': True}, {'security_level': 'L4'}, {'archive_level': 'l4'},
-                    {'topic_meta': {'title': 'L4 investigation'}}]
+                    {'cwd': '/cdProjects/L4/app'}, {'repo_name': 'CoreApp_L4'}]
         contexts += [{'cwd': '/code/' + name} for name in
-                     ('Push_Android', 'Push_Android2', 'Push_Android3', 'Push_Android3_fix', 'Push_Android_L3')]
+                     ('Push_Android', 'Push_Android2', 'Push_Android3', 'Push_Android3_fix')]
         for ctx in contexts:
             with self.subTest(ctx=ctx):
                 result = filters.evaluate_exclusion(ctx)
-                self.assertFalse(result.excluded)
-                self.assertFalse(result.is_l4)
-                self.assertIsNotNone(filters.classify_completion_fact(ctx, assistant_text='已完成修复'))
-                self.assertEqual(len(filters.classify_external_watches(ctx, assistant_text='已启动实验6120665')), 1)
+                self.assertTrue(result.excluded)
+                self.assertTrue(result.is_l4)
+                self.assertIsNone(filters.classify_completion_fact(ctx, assistant_text='已完成修复'))
+                self.assertEqual(filters.classify_external_watches(ctx, assistant_text='已启动实验6120665'), [])
+        for ctx in ({'topic_meta': {'title': '飞书 L4 治理讨论'}}, {'cwd': '/code/Push_Android_L3'}):
+            self.assertFalse(filters.evaluate_exclusion(ctx).excluded)
+            self.assertIsNotNone(filters.classify_completion_fact(ctx, assistant_text='已完成修复'))
 
-    def test_evidence_keeps_push_paths_but_redacts_credentials_home_and_ip(self):
+    def test_evidence_redacts_restricted_paths_credentials_home_and_ip(self):
         text = '/code/Push_Android2/private.java /Users/u/Downloads/log.txt 192.0.2.10 '
         text += 'token=fixturetoken secret=fixturesecret password=fixturepassword cookie=fixturecookie Bearer fixturebearer'
         safe = filters._safe_completion_evidence(text)
-        self.assertIn('/code/Push_Android2/private.java', safe)
+        self.assertNotIn('Push_Android2', safe)
+        self.assertNotIn('/cdProjects/L4', filters._safe_completion_evidence('/cdProjects/L4/app/a.py'))
+        self.assertFalse(schema._safe_artifact('/cdProjects/L4/app/a.py'))
+        self.assertFalse(schema._safe_artifact('/code/Push_Android2/a.py'))
         for value in ('/Users/u/', '192.0.2.10', 'fixturetoken', 'fixturesecret',
                       'fixturepassword', 'fixturecookie', 'fixturebearer'):
             self.assertNotIn(value, safe)
@@ -938,8 +946,8 @@ class StoreTests(IsolatedCase):
         super().setUp()
         self.store = TodoSinkStore(self.data)
 
-    def test_v5_initialization_and_upgrade_from_each_old_version(self):
-        for version in range(1, 5):
+    def test_current_initialization_and_upgrade_from_each_old_version(self):
+        for version in range(1, db_schema.SCHEMA_VERSION):
             data = self.root / f'v{version}'
             data.mkdir()
             target = data / db_schema.DB_FILENAME
@@ -950,12 +958,17 @@ class StoreTests(IsolatedCase):
                         conn.execute('INSERT INTO schema_migrations VALUES(?,?,?)', (number, name, 0))
                 conn.execute(f'PRAGMA user_version={version}')
                 conn.execute("INSERT INTO runtime_kv VALUES('sentinel','42',0)")
+                if version >= 5:
+                    conn.execute("INSERT INTO todo_sink_meta(key,value_int,updated_at) VALUES('sentinel',42,0)")
             self.assertGreater(TodoSinkStore(data).next_event_seq(now=1), 0)
             with open_db(data) as conn:
-                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 5)
+                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], db_schema.SCHEMA_VERSION)
                 tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                self.assertTrue({'todo_sink_meta', 'todo_sink_outbox', 'todo_sink_sessions'} <= tables)
+                self.assertTrue({'todo_sink_meta', 'todo_sink_outbox', 'todo_sink_sessions',
+                                 'todo_sink_checkpoint_outbox', 'todo_sink_checkpoint_state'} <= tables)
                 self.assertEqual(conn.execute("SELECT value_json FROM runtime_kv WHERE key='sentinel'").fetchone()[0], '42')
+                if version >= 5:
+                    self.assertEqual(conn.execute("SELECT value_int FROM todo_sink_meta WHERE key='sentinel'").fetchone()[0], 42)
             close_wal_keeper(data)
         self.assertGreater(self.store.next_event_seq(now=1), 0)
 

@@ -11,7 +11,7 @@ from .schema import (
     extract_settings_deploy_urls, extract_uggt_urls, watch_canonical_key_for,
 )
 
-_PATH_FIELDS = ('cwd', 'project_root', 'repo_root', 'worktree_path', 'project_name')
+_PATH_FIELDS = ('cwd', 'project_root', 'repo_root', 'worktree_path', 'project_name', 'repo_name')
 _TOPIC_FIELDS = ('topic_id', 'topic_key', 'topic_title', 'group_name')
 _SELF_PROJECT = re.compile(r'(?<![a-z0-9])(?:personal[-_]?ai|agent[-_]loop)(?![a-z0-9])', re.I | re.ASCII)
 _SELF_TOPIC = re.compile(r'(?<![a-z0-9])agent-loop-[a-z0-9._-]+', re.I | re.ASCII)
@@ -66,6 +66,65 @@ class ExclusionDecision:
     is_l4: bool
     is_self_meta: bool
     reasons: tuple[str, ...]
+    privacy_blocked: bool = False
+
+
+NON_L3_PUSH_ANDROID_RE = re.compile(r'(?i)(?<![\w])Push_Android(?!_L3(?:\b|_))[A-Za-z0-9_-]*')
+L4_CDPROJECTS_PATH_RE = re.compile(r'(?i)/cdProjects/L4(?:/|\b)')
+L4_REPO_NAME_RE = re.compile(r'(?i)(?<![\w])([A-Za-z0-9][A-Za-z0-9_.-]*_L4)(?:_[0-9]+)?(?![A-Za-z0-9_])')
+_L4_GOVERNANCE = frozenset((
+    'is allow include restricted known blocked explicit has no non test mock fake check '
+    'check_local record_known extra_local guard filter detect exclude verify assert'
+).split())
+_L4_SUFFIXES = tuple('_' + prefix + '_l4' for prefix in _L4_GOVERNANCE)
+
+
+def detect_l4_in_text(*texts) -> tuple[str, ...]:
+    hits = []
+    for text in texts:
+        if not isinstance(text, str):
+            continue
+        text = text.replace('\\', '/')
+        if NON_L3_PUSH_ANDROID_RE.search(text):
+            hits.append('non_l3_push_android')
+        if L4_CDPROJECTS_PATH_RE.search(text):
+            hits.append('l4_path')
+        for match in L4_REPO_NAME_RE.finditer(text):
+            base = match.group(1).rsplit('.', 1)[-1].casefold()
+            if base[:-3] in _L4_GOVERNANCE or base.endswith(_L4_SUFFIXES):
+                continue
+            hits.append('l4_repo')
+    return tuple(dict.fromkeys(hits))
+
+
+_SECRET_FIXED = re.compile(
+    r'-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----|'
+    r'gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|'
+    r'sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|'
+    r'https?://[^\s/:@]+:[^\s/@]+@[^\s/]+')
+_SECRET_ASSIGNMENT = re.compile(
+    r'(?i)(?<![\w])(?:["\']?)(x-focus-ingest-token|api_key|access_token|secret_key|'
+    r'private_key|client_secret|ingest_token)(?:["\']?)\s*[:=]\s*["\']?([^\s,"\';`]+)')
+_SECRET_BEARER = re.compile(r'(?i)authorization\s*:\s*bearer\s+([^\s,"\';`]+)')
+
+
+def _plaintext_secret(value, minimum):
+    return (len(value) >= minimum and value.upper() != '[REDACTED]'
+            and not value.startswith(('<', '${', '{{')))
+
+
+def has_hardcoded_secret_marker(*texts) -> bool:
+    for text in texts:
+        if not isinstance(text, str):
+            continue
+        if _SECRET_FIXED.search(text):
+            return True
+        if any(_plaintext_secret(m.group(2), 12 if m.group(1).lower() == 'x-focus-ingest-token' else 16)
+               for m in _SECRET_ASSIGNMENT.finditer(text)):
+            return True
+        if any(_plaintext_secret(m.group(1), 16) for m in _SECRET_BEARER.finditer(text)):
+            return True
+    return False
 
 
 def _text(value):
@@ -141,7 +200,7 @@ def is_bridge_workspace_session(session_ctx):
     return any(value.casefold() in _BRIDGE_SOURCES for value in _values(rows, ('source_kind',)))
 
 
-def evaluate_exclusion(session_ctx, *, blacklist=None):
+def evaluate_exclusion(session_ctx, *, blacklist=None, extra_texts=()):
     session, metadata, topic, archive, worktree = _context_rows(session_ctx)
     rows = (session, metadata, topic, archive, worktree)
     paths = _values(rows, (*_PATH_FIELDS, 'worktree_dir'))
@@ -162,12 +221,22 @@ def evaluate_exclusion(session_ctx, *, blacklist=None):
         for segment in _path_segments(path)
     )
     personal = personal_path or any(_SELF_TOPIC.search(value) for value in topics)
+    explicit_l4 = any(row.get('is_l4') is True or any(
+        re.match(r'(?i)^l4(?![a-z0-9])', _text(row.get(key)))
+        for key in ('security_level', 'archive_level', 'sec_label_name', 'security_label', 'sensitivity', 'classification')
+    ) for row in rows)
+    l4_hits = detect_l4_in_text(*paths, *topics, *_values(rows, (
+        'title', 'custom_title', 'auto_title', 'summary_one_liner', 'branch_name', 'git_branch'
+    )), *((extra_texts,) if isinstance(extra_texts, str) else extra_texts))
+    is_l4 = bool(explicit_l4 or l4_hits)
     reasons = tuple(reason for hit, reason in (
+        (explicit_l4 or 'l4_path' in l4_hits or 'l4_repo' in l4_hits, 'l4'),
+        ('non_l3_push_android' in l4_hits, 'non_l3_push_android'),
         (private, 'privacy_or_knowledge_excluded'),
         (blacklisted, 'privacy_blacklist'),
         (personal, 'personalai_or_agent_loop'),
     ) if hit)
-    return ExclusionDecision(bool(reasons), False, personal, reasons)
+    return ExclusionDecision(bool(reasons), is_l4, personal, reasons, bool(private or blacklisted))
 
 
 def _suppressed(text):
@@ -241,7 +310,9 @@ def classify_natural_followup(session_ctx, *, assistant_text='', user_text='', m
 
 
 def _safe_completion_evidence(text):
-    text = _text(text)
+    text = _text(text).replace('\\', '/')
+    text = re.sub(r'[^\s]*Push_Android(?!_L3(?:\b|_))[A-Za-z0-9_-]*[^\s]*', '', text, flags=re.I)
+    text = re.sub(r'[^\s]*/cdProjects/L4(?:/|\b)[^\s]*', '', text, flags=re.I)
     text = re.sub(r'https?://[^\s/]+:[^\s/]+@[^\s<>`]+', '[REDACTED]', text, flags=re.I)
     text = re.sub(r'(?i)\bBearer\s+[^\s,;，。；`]+', '[REDACTED]', text)
     text = re.sub(r'(?i)(?:x-focus-ingest-token|token|secret|password|cookie)\s*[:=]\s*["\']?[^\s,;，。；`"\']+', '[REDACTED]', text)

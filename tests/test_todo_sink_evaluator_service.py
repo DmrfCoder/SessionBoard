@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from tatai import paths
-from tatai.core.todo_sink.client import TodoSinkDeliveryResult
+from tatai.core.todo_sink.client import TodoSinkDeliveryResult, CheckpointDeliveryResult
 from tatai.core.todo_sink.config import TodoSinkConfig
 from tatai.core.todo_sink.evaluator import evaluate_session_todo, find_superseded_blocked_sessions
 from tatai.core.todo_sink.service import TodoSinkService
@@ -50,7 +50,8 @@ class TodoSinkTest(unittest.TestCase):
         self.config.write_text(json.dumps({'enabled': True, 'node': 'mac', 'token_path': str(token_path)}))
         self.config.chmod(0o600)
         self.sent = []
-        self.service = TodoSinkService(self.board, data_dir=temp, config_path=self.config, env={}, post_fn=self.post)
+        self.sent_checkpoints = []
+        self.service = TodoSinkService(self.board, data_dir=temp, config_path=self.config, env={}, post_fn=self.post, checkpoint_post_fn=self.post_checkpoints)
 
     def tearDown(self):
         log = os.environ.get("TATAI_TEST_GUARD_LOG")
@@ -67,6 +68,19 @@ class TodoSinkTest(unittest.TestCase):
             'outcome': {'upsert': 'upserted', 'close': 'closed', 'fact': 'fact_saved'}[event['event_type']],
         } for event in events]
         return TodoSinkDeliveryResult(ok=True, accepted=len(results), results=results)
+
+    def post_checkpoints(self, endpoint, token, node, checkpoints, *, timeout):
+        from tatai.core.todo_sink.checkpoint import validate_checkpoint
+        self.assertEqual(token, self.token)
+        self.assertEqual(node, 'mac')
+        self.assertLessEqual(timeout, 5)
+        for item in checkpoints:
+            validate_checkpoint(item)
+        self.sent_checkpoints.extend(deepcopy(checkpoints))
+        results = [dict(node=node, session_id=item['session_id'],
+                        checkpoint_version=item['checkpoint_version'], outcome='saved')
+                   for item in checkpoints]
+        return CheckpointDeliveryResult(ok=True, accepted=len(results), saved=len(results), results=results)
 
     def row(self, sid, **fields):
         self.board.sessions[sid] = {
@@ -399,7 +413,7 @@ class TodoSinkTest(unittest.TestCase):
                  ('deploy_in_progress', 'watching'), ('async_watch', 'watching'), ('session_followup', 'action_now')]
         for index, (trigger, tier) in enumerate(cases):
             self.service = TodoSinkService(self.board, data_dir=self.directory / f'time-store-{index}',
-                                           config_path=self.config, env={}, post_fn=self.post)
+                                           config_path=self.config, env={}, post_fn=self.post, checkpoint_post_fn=self.post_checkpoints)
             self.board.sessions.clear()
             sid = 'time-'+str(index); self.row(sid)
             source_time = self.now-100-index
@@ -583,6 +597,7 @@ class TodoSinkExitTests(unittest.TestCase):
     row = TodoSinkTest.row
     step = TodoSinkTest.step
     post = TodoSinkTest.post
+    post_checkpoints = TodoSinkTest.post_checkpoints
     def transcript(self, text, *, stamp=None):
         return patch('tatai.core.todo_sink.evaluator.read_transcript', return_value={'messages': [
             {'role': 'user', 'text': '/Users/u/Downloads/1223_honor.txt 请处理日志', 'timestamp': self.now - 2},
@@ -650,25 +665,37 @@ class TodoSinkExitTests(unittest.TestCase):
             canonical_key=i['canonical_key'], outcome='closed') for i in batch}, now=self.now-9)
         return cfg
 
-    def test_retired_l4_and_push_gates_historical_backfill(self):
+    def test_real_l4_historical_backfill_is_restricted(self):
+        from tatai.core.todo_sink.checkpoint import is_restricted_checkpoint_header
         for index, fields in enumerate((dict(is_l4=True), dict(security_level='L4'),
                                        dict(cwd='/project/Push_Android2'))):
-            self.row(f'restored-{index}', status='completed', **fields)
-        def messages(board, sid, **kwargs):
-            value = 6120665 + int(sid.rsplit('-', 1)[-1])
-            return {'messages': [dict(role='user', text='更新配置', timestamp=self.now-1),
-                                 dict(role='assistant', text=f'已更新实验 {value} 并保存，未启动待提审。已完成修复验证。',
-                                      timestamp=self.now)]}
-        with patch('tatai.core.todo_sink.evaluator.read_transcript', side_effect=messages):
+            self.row(f'restricted-{index}', status='completed', **fields)
+        with patch('tatai.core.todo_sink.evaluator.read_transcript') as read:
             first = self.service.reconcile_recent_sessions(now=self.now)
             second = self.service.reconcile_recent_sessions(now=self.now+1)
-        self.assertEqual((first['fact'], first['upsert']), (3, 3))
-        self.assertEqual(second['duplicate'], 6)
+            read.assert_not_called()
+        self.assertEqual((first['fact'], first['upsert']), (0, 0))
+        self.assertFalse(self.sent)
+        self.assertEqual(len(self.sent_checkpoints), 3)
+        self.assertTrue(all(is_restricted_checkpoint_header(c) for c in self.sent_checkpoints))
         self.assertEqual(second['delivery']['accepted'], 0)
-        self.assertTrue(all(e['is_l4'] is False for e in self.sent))
+
+    def test_previously_pushed_session_becoming_l4_closes_safely(self):
+        self.row('s', needs_input=True)
+        with patch('tatai.core.todo_sink.evaluator.read_transcript', return_value={'messages': []}):
+            self.service.notify_session_changed('s'); self.step()
+        self.assertEqual(self.sent[-1]['event_type'], 'upsert')
+        self.board.sessions['s']['is_l4'] = True
+        with patch('tatai.core.todo_sink.evaluator.read_transcript') as read:
+            self.service.notify_session_changed('s'); self.step(1)
+            read.assert_not_called()
+        close = self.sent[-1]
+        self.assertEqual((close['event_type'], close['trigger_reason'], close['is_l4']),
+                         ('close', 'l4_or_excluded', True))
+        self.assertNotIn('recent_turns', close)
 
     def test_old_ack_exclusion_restores_exits_not_closed_main(self):
-        self.row('draft', status='completed', is_l4=True, cwd='/project/Push_Android2')
+        self.row('draft', status='completed', cwd='/project/Push_Android_L3')
         self.seed_old_exclusion('draft')
         self.assertEqual(self.service.store.get_fact_state('mac', 'draft')['last_event_type'], 'close')
         self.assertEqual(self.service.store.get_session_state('tower_watch:libra:6120665')['last_event_type'], 'close')
@@ -686,7 +713,7 @@ class TodoSinkExitTests(unittest.TestCase):
 
     def test_obsolete_close_discard_and_deleted_fail_closed(self):
         from tatai.core.todo_sink import schema
-        self.row('restored', status='completed', is_l4=True, cwd='/project/Push_Android2')
+        self.row('restored', status='completed', cwd='/project/Push_Android_L3')
         cfg = self.service._load_config()
         def queue_close(sid):
             event = schema.build_sanitized_excluded_close_event(node='mac', session_id=sid,
@@ -756,7 +783,7 @@ class TodoSinkExitTests(unittest.TestCase):
     def test_startup_background_once_and_nonblocking_stop_delay(self):
         entered, release, flushed = threading.Event(), threading.Event(), threading.Event()
         service = TodoSinkService(self.board, data_dir=self.directory, config_path=self.config, env={},
-                                  startup_reconcile_delay=0)
+                                  startup_reconcile_delay=0, post_fn=self.post, checkpoint_post_fn=self.post_checkpoints)
         self.addCleanup(service.stop)
         self.addCleanup(release.set)
         def reconcile(**kwargs):
@@ -773,7 +800,7 @@ class TodoSinkExitTests(unittest.TestCase):
             service.stop()
             reconcile_mock.assert_called_once_with(days=14, flush=True)
         delayed = TodoSinkService(self.board, data_dir=self.directory, config_path=self.config, env={},
-                                  startup_reconcile_delay=60)
+                                  startup_reconcile_delay=60, post_fn=self.post, checkpoint_post_fn=self.post_checkpoints)
         with patch.object(delayed, 'reconcile_recent_sessions') as reconcile_mock:
             before = time.monotonic(); delayed.start(); delayed.stop()
             self.assertLess(time.monotonic()-before, .5)
@@ -833,7 +860,7 @@ class TodoSinkExitTests(unittest.TestCase):
         self.assertFalse(self.service.store.list_pushed_active())
         self.complete(text, offset=1)
         self.assertEqual(len(self.sent), 1)
-        self.service = TodoSinkService(self.board, data_dir=self.directory, config_path=self.config, env={}, post_fn=self.post)
+        self.service = TodoSinkService(self.board, data_dir=self.directory, config_path=self.config, env={}, post_fn=self.post, checkpoint_post_fn=self.post_checkpoints)
         self.complete(text, offset=2)
         self.assertEqual(len(self.sent), 1)
         self.complete('已完成 PushSDK 3.9.50 升级并验证。', offset=3)
