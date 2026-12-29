@@ -2685,12 +2685,12 @@ def _latest_prod_write_receipt_seq(receipt_entries, roles=None):
     return latest_prod_seq
 
 
-def _receipts_have_unresolved_failure_signal(receipt_entries, roles=None, *, precise_receipts=False):
+def _receipts_have_unresolved_failure_signal(receipt_entries, roles=None, *, precise_receipts=False, cwd=None):
     """Ignore failures resolved by a later write, covering review, or passing verification."""
     role_map = roles or {}
     entries_list = list(receipt_entries or ())
     latest_write_seq = _latest_write_receipt_seq(entries_list, role_map)
-    superseded_reviews = _superseded_review_seqs(entries_list, role_map, latest_write_seq)
+    superseded_reviews = _superseded_review_seqs(entries_list, role_map, latest_write_seq, cwd=cwd)
 
     def has_failure(entry):
         if precise_receipts:
@@ -10367,6 +10367,9 @@ _BENIGN_REVIEW_PHRASE_RE = re.compile(
     r'(?:P[01](?:\s*(?:[/、,，]|或)\s*P[01])*(?:\s*(?:级|类)?\s*阻断(?:性)?(?:缺陷|问题|项)?)?'
     r'|阻断(?:性)?(?:缺陷|问题|项)?|必须修复(?:项|问题)?)'
     r'|(?:无需|不|不用|不必|未)\s*打回'
+    r'|(?<!未)(?<!尚未)(?<!没有)(?<!没)(?<!不)(?<!无法)(?<!未能)'
+    r'(?:闭合|关闭|修复|解决)[^，,。；;\n未没不]{0,16}打回(?:项|问题)?'
+    r'|打回(?:项|问题)?(?:均已|已经|已|全部已|全部|均|保持)(?:闭合|关闭|修复|解决)'
     r'|\b0\s*(?:个|条|项)?\s*(?:P[01](?:\s*(?:[/、,，]|或)\s*P[01])*(?:\s*(?:级|类)?\s*阻断(?:性)?(?:缺陷|问题|项)?)?|阻断(?:性)?(?:缺陷|问题|项)?)'
     r'|(?:P[01](?:\s*(?:[/、,，]|或)\s*P[01])*|阻断(?:性)?(?:缺陷|问题|项)?)\s*[:：=]?\s*0\b'
     r')',
@@ -10395,38 +10398,43 @@ def _review_entry_is_clean(entry):
     text = str(entry.get('text') or '')
     if not text.strip():
         return False
-    if not verdict and teams.parse_verdict(text, default=None)[0] in {'REVISE', 'FAIL', 'REJECT'}:
-        return False
     step_status, _ = _step_status_and_progress(text, meta)
     if step_status in {'failed', 'blocked'}:
         return False
     if _REVIEW_VERDICT_REVISE_RE.search(text):
         return False
+    if verdict in {'PASS', 'CLEAN'}:
+        return True
     cleaned = _BENIGN_REVIEW_PHRASE_RE.sub(' ', text)
+    if not verdict and teams.parse_verdict(text, default=None)[0] in {'REVISE', 'FAIL', 'REJECT'}:
+        return False
     if _REVIEW_BLOCKING_RE.search(cleaned):
         return False
     return True
 
 
-def _review_entry_scope(entry):
+def _review_entry_scope(entry, *, cwd=None):
     meta = entry.get('meta') or {}
-    paths = teams.normalize_delegate_scope(meta.get('scope_paths'))
+    paths = _normalize_attributed_file_paths(teams.normalize_delegate_scope(meta.get('scope_paths')), cwd)
     scopes = teams.normalize_delegate_scope([path.removesuffix(_DELETION_SUFFIX) for path in paths])
     return scopes, teams.normalize_delegate_slice(meta.get('slice_label'))
 
 
-def _review_entry_is_superseded(target_seq, target_entry, recent_reviews):
+def _review_entry_is_superseded(target_seq, target_entry, recent_reviews, *, cwd=None):
     """A later independent review must cover the full scope of this finding."""
     if _review_entry_is_clean(target_entry):
         return False
-    scopes, slice_label = _review_entry_scope(target_entry)
+    scopes, slice_label = _review_entry_scope(target_entry, cwd=cwd)
     later_clean = [
-        _review_entry_scope(entry) for seq, entry in recent_reviews
+        _review_entry_scope(entry, cwd=cwd) for seq, entry in recent_reviews
         if seq > target_seq and _review_entry_is_clean(entry)
     ]
-    if any(not later_scopes and not later_slice for later_scopes, later_slice in later_clean):
+    if any((not later_scopes and not later_slice) or any(p in {'.', '*'} for p in later_scopes)
+           for later_scopes, later_slice in later_clean):
         return True
     if scopes:
+        if any(_scope_covers_all_files(later_scopes) for later_scopes, _ in later_clean):
+            return True
         reviewed_paths = {path for later_scopes, _ in later_clean for path in later_scopes}
         return all(any(
             path == '.' or target == path or target.startswith(path + '/') for path in reviewed_paths
@@ -10446,28 +10454,28 @@ def _recent_independent_reviews(receipt_entries, role_map, latest_write_seq):
     return reviews
 
 
-def _superseded_review_seqs(receipt_entries, role_map, latest_write_seq):
+def _superseded_review_seqs(receipt_entries, role_map, latest_write_seq, *, cwd=None):
     reviews = _recent_independent_reviews(receipt_entries, role_map, latest_write_seq)
     return {
         seq for seq, entry in reviews if not (entry.get('meta') or {}).get('worker_error')
-        and _review_entry_is_superseded(seq, entry, reviews)
+        and _review_entry_is_superseded(seq, entry, reviews, cwd=cwd)
     }
 
 
-def _reviews_clean(recent_reviews):
+def _reviews_clean(recent_reviews, *, cwd=None):
     return any(_review_entry_is_clean(entry) for _, entry in recent_reviews) and all(
-        _review_entry_is_clean(entry) or _review_entry_is_superseded(seq, entry, recent_reviews)
+        _review_entry_is_clean(entry) or _review_entry_is_superseded(seq, entry, recent_reviews, cwd=cwd)
         for seq, entry in recent_reviews
     )
 
 
-def _receipts_have_clean_independent_review(receipt_entries, roles):
+def _receipts_have_clean_independent_review(receipt_entries, roles, *, cwd=None):
     """Require a clean review covering findings since the latest write (or post-PASS low-risk tweaks)."""
     role_map = roles or {}
     entries_list = list(receipt_entries or ())
     latest_write_seq = _latest_write_receipt_seq(entries_list, role_map)
     recent_reviews = _recent_independent_reviews(entries_list, role_map, latest_write_seq)
-    if _reviews_clean(recent_reviews):
+    if _reviews_clean(recent_reviews, cwd=cwd):
         return True
     if latest_write_seq <= 0:
         return False
@@ -10491,9 +10499,9 @@ def _receipts_have_clean_independent_review(receipt_entries, roles):
         return False
     min_review_seq = latest_prod_write_seq if latest_prod_write_seq > 0 else first_write_seq
     prod_reviews = _recent_independent_reviews(entries_list, role_map, min_review_seq)
-    if not _reviews_clean(prod_reviews):
+    if not _reviews_clean(prod_reviews, cwd=cwd):
         return False
-    if _receipts_have_unresolved_failure_signal(entries_list, role_map):
+    if _receipts_have_unresolved_failure_signal(entries_list, role_map, cwd=cwd):
         return False
     return _receipts_have_passing_verification(
         entries_list, changed_files=post_prod_files, after_seq=latest_write_seq,
@@ -10519,11 +10527,11 @@ def _entry_model_and_host(entry, roles) -> tuple[str, str]:
     return model, host
 
 
-def _receipts_have_clean_heterogeneous_review(receipt_entries, roles) -> bool:
+def _receipts_have_clean_heterogeneous_review(receipt_entries, roles, *, cwd=None) -> bool:
     """Return True when every production write file is covered by a cross-family clean independent review."""
     role_map = roles or {}
     entries_list = list(receipt_entries or ())
-    if not _receipts_have_clean_independent_review(entries_list, role_map):
+    if not _receipts_have_clean_independent_review(entries_list, role_map, cwd=cwd):
         return False
     hetero_fn = getattr(team_policy, 'is_heterogeneous_pair', None)
     if not callable(hetero_fn):
@@ -10540,7 +10548,7 @@ def _receipts_have_clean_heterogeneous_review(receipt_entries, roles) -> bool:
             w_model, w_host = _entry_model_and_host(entry, role_map)
             prod_files = [
                 team_policy.normalize_changed_path(f)
-                for f in (files or ())
+                for f in _normalize_attributed_file_paths(files or (), cwd)
                 if team_policy.normalize_changed_path(f)
                 and not team_policy.is_low_risk_asset_path(f, allow_svg_and_readme=False)
             ]
@@ -10554,7 +10562,7 @@ def _receipts_have_clean_heterogeneous_review(receipt_entries, roles) -> bool:
         r_rid = str(r_entry.get('role_id') or '').strip()
         r_base = teams.base_role_id(r_rid)
         r_model, r_host = _entry_model_and_host(r_entry, role_map)
-        r_scopes, _ = _review_entry_scope(r_entry)
+        r_scopes, _ = _review_entry_scope(r_entry, cwd=cwd)
         clean_reviews.append((r_rid, r_base, r_model, r_host, r_scopes))
     if not clean_reviews:
         return False
@@ -10563,7 +10571,7 @@ def _receipts_have_clean_heterogeneous_review(receipt_entries, roles) -> bool:
         if not scopes:
             return True
         return any(
-            path == '.' or target_path == path or target_path.startswith(path + '/')
+            path in {'.', '*'} or target_path == path or target_path.startswith(path + '/')
             for path in scopes
         )
 
@@ -10867,7 +10875,7 @@ def _delivery_has_current_clean_review(receipts, roles, review_history, current_
                                        *, cwd=None, current_content_tree='', current_file_hashes=None):
     history = [e for e in (review_history or {}).values() if isinstance(e, dict)
                and e.get('verdict') in {'PASS', 'CLEAN'}]
-    has_receipt = _receipts_have_clean_independent_review(receipts, roles)
+    has_receipt = _receipts_have_clean_independent_review(receipts, roles, cwd=cwd)
     covered = set()
     fallback_verified = None
     tree_entries = {}
@@ -10876,7 +10884,7 @@ def _delivery_has_current_clean_review(receipts, roles, review_history, current_
     def may_use_unchanged_production():
         nonlocal fallback_verified
         if fallback_verified is None:
-            fallback_verified = (not _receipts_have_unresolved_failure_signal(receipts, roles)
+            fallback_verified = (not _receipts_have_unresolved_failure_signal(receipts, roles, cwd=cwd)
                 and _receipts_have_passing_verification(receipts, changed_files=production))
         return fallback_verified
 
@@ -10912,17 +10920,19 @@ def _delivery_has_current_clean_review(receipts, roles, review_history, current_
     return bool(history) and all(p in covered for p in production)
 
 
-_REVIEW_WAIVER_CONTEXT_RE = re.compile(r'审查|复审|评审|终审|门禁|review', re.I)
-_REVIEW_WAIVER_SUBJECT = r'(?:独立)?(?:代码)?(?:审查|复审|评审|终审|门禁|review)'
+_REVIEW_WAIVER_CONTEXT_RE = re.compile(r'审查|复审|评审|终审|补审|门禁|review', re.I)
+_REVIEW_WAIVER_SUBJECT = r'(?:独立)?(?:代码)?(?:审查|复审|评审|终审|补审|门禁|review)'
 _REVIEW_WAIVER_YES_RE = re.compile(
     r'(?:无需|不需要|不用|不必|免于)[^，,。；;\n]{0,6}(?:再)?(?:做|走|等|跑|进行|补)?' + _REVIEW_WAIVER_SUBJECT
+    + r'|不补审'
     + r'|(?:豁免|跳过|免除)[^，,。；;\n]{0,6}' + _REVIEW_WAIVER_SUBJECT
     + r'|' + _REVIEW_WAIVER_SUBJECT + r'[^，,。；;\n]{0,6}(?:豁免|免审|跳过)', re.I)
 _REVIEW_WAIVER_NO_RE = re.compile(
     r'(?:不(?:同意|允许|接受|要|予|能|可|准|得|行)|别|禁止|严禁)[^，,。；;\n]{0,6}'
     r'(?:豁免|免审|跳过|直接.{0,8}(?:交付|结单|合回|部署))'
     r'|不(?:豁免|免审|跳过|直接.{0,8}(?:交付|结单|合回|部署))'
-    r'|^不(?:同意|允许|接受|要|行|可以)?[。.!！]?$|拒绝|暂缓|补审'
+    r'|^不(?:同意|允许|接受|要|行|可以)?[。.!！]?$|拒绝|暂缓'
+    r'|(?<!不)(?<!不用)(?<!无需)(?<!不必)(?<!免于)(?<!免)补审'
     r'|(?:重新|继续|先|等|等待).{0,8}(?:审查|复审|评审|门禁)'
     r'|(?<!不)需要.{0,6}(?:审查|复审|评审)|必须.{0,6}(?:审查|复审|评审)', re.I)
 _REVIEW_WAIVER_MENTION_RE = re.compile(
@@ -11161,8 +11171,11 @@ def _audit_closing_reply(
 
     merged_review_history = {**(team_state.get('recent_review_history') or {}), **(review_history or {})}
     normalized_receipts = [dict(e, meta={**(e.get('meta') or {}),
-        **{key: _normalize_attributed_file_paths((e.get('meta') or {}).get(key) or (), cwd)
-           for key in ('changed_files', 'scoped_changed_files', 'external_changed_files')}})
+        **{key: _normalize_attributed_file_paths(
+               teams.normalize_delegate_scope((e.get('meta') or {}).get(key)) if key == 'scope_paths'
+               else (e.get('meta') or {}).get(key) or (), cwd)
+           for key in ('changed_files', 'scoped_changed_files', 'external_changed_files', 'scope_paths')
+           if key in (e.get('meta') or {})}})
         for e in (*[e for e in history if is_execution_receipt(e)], *receipt_entries)]
     latest_prod_write_seq = _latest_prod_write_receipt_seq(normalized_receipts, roles)
     if (any(not _is_low_risk_asset_path(p) for p in _normalize_attributed_file_paths(closing_files, cwd))
@@ -11181,8 +11194,9 @@ def _audit_closing_reply(
         if any(
             (str((entry.get('meta') or {}).get('verdict') or '').upper()
              in {'REVISE', 'CHANGES_REQUESTED', 'BLOCKED', 'FAIL', 'REJECT'}
-             or teams.parse_verdict(entry.get('text') or '', default=None)[0] == 'REVISE')
-            and not _review_entry_is_superseded(seq, entry, reviews)
+             or (not str((entry.get('meta') or {}).get('verdict') or '').strip()
+                 and teams.parse_verdict(entry.get('text') or '', default=None)[0] == 'REVISE'))
+            and not _review_entry_is_superseded(seq, entry, reviews, cwd=cwd)
             for seq, entry in reviews
         ):
             deterministic_issue = '存在未闭合审查打回，须完成集中独立复审后再交付。'

@@ -2433,6 +2433,126 @@ class ReviewWaiverClosureTests(_IsolatedHealthTestCase):
         paths = [p for e in rows for p in e['meta'].get('external_changed_files') or []]
         self.assertEqual(paths, ['tests/test_a.py', 'src/a.py'])
 
+    def _review_row(self, seq, verdict, scope=None, label='', text=None):
+        return {'seq': seq, 'entry_kind': 'role_reply', 'role_id': '2-2',
+                'text': text or ('审查打回' if verdict == 'REVISE' else '正式闭合此前全部审查打回项，历史打回保持闭合。'),
+                'meta': {'verdict': verdict, 'action_mode': 'review', 'permission_mode': 'read_only',
+                         'scope_paths': scope or [], 'slice_label': label}}
+
+    def test_structured_review_pass_wins_over_historical_findings_but_not_hard_failures(self):
+        clean = team_orchestrator._review_entry_is_clean
+        for verdict in ('PASS', 'CLEAN'):
+            row = self._review_row(3, verdict)
+            self.assertTrue(clean(row))
+            for key, value in (('worker_error', 'failed'), ('step_status', 'failed'),
+                               ('step_status', 'blocked'), ('verdict', 'REVISE')):
+                bad = dict(row, meta={**row['meta'], key: value})
+                self.assertFalse(clean(bad))
+            self.assertFalse(clean(dict(row, text='')))
+            for verdict_tag in ('REVISE', 'FAIL', 'REJECT'):
+                self.assertFalse(clean(dict(row, text=row['text'] +
+                    '<tower-verdict status="' + verdict_tag + '" />')))
+        for text in ('正式闭合此前全部审查打回项', '历史打回已闭合', '历史打回保持闭合',
+                     '已修复此前打回问题', '打回项均已解决'):
+            row = self._review_row(3, '', text=text)
+            self.assertTrue(clean(row), text)
+        self.assertFalse(clean(self._review_row(3, '', text='仍有打回问题，必须修复')))
+
+    def test_unstructured_review_closure_preserves_negative_findings(self):
+        clean = team_orchestrator._review_entry_is_clean
+        for text in ('打回问题未解决', '打回项尚未闭合', '未闭合此前审查打回',
+                     '尚未解决打回问题', '打回未修复', '没有解决打回问题',
+                     '无法修复打回项', '未能关闭打回项', '闭合尚未修复的打回项'):
+            with self.subTest(text=text):
+                self.assertFalse(clean(self._review_row(3, '', text=text)))
+        for text in ('正式闭合此前全部审查打回项', '历史打回保持闭合',
+                     '弹窗测试兼容性打回已闭合', '打回项均已修复'):
+            with self.subTest(text=text):
+                self.assertTrue(clean(self._review_row(3, '', text=text)))
+
+    def test_unstructured_review_parses_verdict_from_original_text(self):
+        row = self._review_row(3, '', text='正式闭合此前全部审查打回项')
+        with patch.object(teams, 'parse_verdict', return_value=('REVISE', {})) as parse:
+            self.assertFalse(team_orchestrator._review_entry_is_clean(row))
+        parse.assert_called_once_with(row['text'], default=None)
+
+    def test_absolute_revise_and_named_whole_tree_pass_close_with_cwd(self):
+        review = self._review_row
+        absolute = str(self.workspace / 'src/a.py')
+        revise = review(2, 'REVISE', [absolute], 'slice-a')
+        for scope, label in ((['src/a.py'], 'relative'), (None, '全量集中独立复审'),
+                             (['.'], 'whole'), (['*'], 'whole')):
+            rows = [revise, review(3, 'PASS', scope, label)]
+            with self.subTest(scope=scope):
+                self.assertTrue(team_orchestrator._receipts_have_clean_independent_review(
+                    rows, {}, cwd=str(self.workspace)))
+                self.assertFalse(team_orchestrator._receipts_have_unresolved_failure_signal(
+                    rows, cwd=str(self.workspace)))
+                self.assertEqual(team_orchestrator._superseded_review_seqs(
+                    rows, {}, 0, cwd=str(self.workspace)), {2})
+        self.assertFalse(team_orchestrator._receipts_have_clean_independent_review(
+            [revise, review(3, 'PASS', ['src/b.py'])], {}, cwd=str(self.workspace)))
+        # Unscoped labelled findings keep slice isolation unless an explicit full-tree review follows.
+        revise = review(2, 'REVISE', label='slice-a')
+        for scope, label, expected in ((None, 'slice-b', False), (None, 'slice-a', True),
+                                      (['src/a.py'], 'slice-a', False), (['.'], 'slice-b', True),
+                                      (['*'], 'slice-b', True), (None, '', True)):
+            self.assertEqual(team_orchestrator._receipts_have_clean_independent_review(
+                [revise, review(3, 'PASS', scope, label)], {}, cwd=str(self.workspace)), expected)
+
+    def test_historical_pass_and_named_full_review_end_to_end_delivery(self):
+        self._repo()
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        for scope, label in ((['src/a.py'], 'slice-a'), (None, '全量集中独立复审'), (['.'], 'whole')):
+            sid = 'historical-review-' + str(scope)
+            teams.enable_team_session(sid, cfg, virtual_root=True)
+            role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+            start = teams.append_ledger_entry(sid, 'user', '交付')
+            teams.append_ledger_entry(sid, 'role_reply', '代码完成', role_id='2-1', meta={
+                'action_mode': 'code', 'permission_mode': 'write', 'changed_files': ['src/a.py']})
+            for row in (self._review_row(0, 'REVISE', [str(self.workspace / 'src/a.py')], 'slice-a'),
+                        self._review_row(0, 'PASS', scope, label)):
+                teams.append_ledger_entry(sid, 'role_reply', row['text'], role_id='2-2', meta=row['meta'])
+            history = {}
+            team_orchestrator._record_review_history_entry(history, 'new', {'seq': 5, 'verdict': 'PASS'},
+                {'id': '2-2'}, cwd=str(self.workspace), scope_paths=scope)
+            result = {'clean_reply': '审查已通过。<tower-merge-to-main />', 'reply_meta': {}}
+            audit = team_orchestrator._audit_closing_reply(self.board, sid, cfg, role, result,
+                cfg['final_gate'], str(self.workspace), user_goal='交付', turn_user_text='交付',
+                turn_start_seq=start, initial_workspace={}, round_number=1, stop_event=Event(),
+                deterministic_only=True, review_history=history)
+            self.assertIsNone(audit, scope)
+
+    def test_heterogeneous_review_normalizes_writer_and_review_scope_paths(self):
+        rows = [{'seq': 1, 'role_id': '2-1', 'text': '修改完成', 'meta': {
+            'action_mode': 'code', 'permission_mode': 'write', 'model': 'writer', 'host': 'codex',
+            'changed_files': [str(self.workspace / 'src/a.py')] }},
+            self._review_row(2, 'REVISE', [str(self.workspace / 'src/a.py')]),
+            self._review_row(3, 'PASS', ['src/a.py'])]
+        rows[-1]['meta'].update(model='reviewer', host='claude')
+        with patch.object(team_orchestrator.team_policy, 'is_heterogeneous_pair', return_value=True):
+            self.assertTrue(team_orchestrator._receipts_have_clean_heterogeneous_review(
+                rows, {}, cwd=str(self.workspace)))
+            rows[-1]['meta']['scope_paths'] = ['src/b.py']
+            self.assertFalse(team_orchestrator._receipts_have_clean_heterogeneous_review(
+                rows, {}, cwd=str(self.workspace)))
+
+    def test_no_additional_review_waiver_vs_positive_review_requirement(self):
+        waive = team_orchestrator._user_waived_review_gate
+        for text in ('不用补审，直接合回', '无需补审，直接交付', '不补审，直接合回',
+                     '直接上线（不补审）', '不必补审', '免于补审'):
+            self.assertTrue(waive([], turn_user_text=text), text)
+            self.assertTrue(waive([{'seq': 3, 'qa_pairs': [
+                {'question': '是否豁免本轮审查？', 'answer': text}]}]), text)
+        for text in ('需要补审', '先补审', '暂缓，补审', '不豁免，补审', '不用补审？',
+                     '不要跳过审查，补审后交付'):
+            self.assertFalse(waive([], turn_user_text=text), text)
+            self.assertFalse(waive([{'seq': 3, 'qa_pairs': [
+                {'question': '是否豁免本轮审查？', 'answer': text}]}]), text)
+        *_, result, audit = self._closing(answer='不用补审，直接合回', revise=True)
+        self.assertIsNone(audit)
+        self.assertTrue(result['reply_meta']['review_gate_waived_by_user'])
+
     def test_conditional_future_deployment_and_waived_revise_truth(self):
         issue = team_orchestrator._closing_deterministic_issue
         for text in ('合回上线（生效后自动补齐验收）。', '部署完成后再验证。', '重启后确认生效。'):
