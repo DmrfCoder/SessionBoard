@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import stat
 import unicodedata
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from tatai import paths
 
@@ -40,6 +40,7 @@ class TodoSinkConfig:
     config_path: str = ''
     privacy_blacklist: dict = field(default_factory=dict)
     disabled_reason: str = ''
+    checkpoints_url: str = ''
 
 
 def _read_owned_file(path, *, max_bytes=65536, require_private=True):
@@ -174,6 +175,18 @@ def validate_http_url(url):
         return False
 
 
+def derive_checkpoints_url(endpoint: str) -> str:
+    if not validate_http_url(endpoint):
+        raise ValueError('invalid endpoint')
+    parts = urlsplit(endpoint)
+    path = parts.path
+    if path.endswith('/events'):
+        path = path[:-len('/events')] + '/checkpoints'
+    else:
+        path = '/api/focus/tower/checkpoints'
+    return urlunsplit((parts.scheme, parts.netloc, path, '', ''))
+
+
 def scrub_secret_text(text, secret=None, max_len=240):
     if not isinstance(text, str) or not text:
         return ''
@@ -265,6 +278,11 @@ def _sink_config_settings(path, file_key, uid, home, default_port):
     if not validate_http_url(endpoint) or '#' in endpoint:
         config.disabled_reason = 'invalid_endpoint'
         return config, {}
+    checkpoints_url = data.get('checkpoints_url', '')
+    if checkpoints_url != '' and (not validate_http_url(checkpoints_url) or '#' in checkpoints_url):
+        config.disabled_reason = 'invalid_checkpoints_url'
+        return config, {}
+    config.checkpoints_url = checkpoints_url or derive_checkpoints_url(endpoint)
     if not validate_http_url(ui_base_url) or '?' in ui_base_url or '#' in ui_base_url:
         config.disabled_reason = 'invalid_ui_base_url'
         return config, {}

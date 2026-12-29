@@ -1,6 +1,6 @@
 """Schema version registry and DDL for `<DATA_DIR>/board-state.sqlite3`."""
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 DB_FILENAME = 'board-state.sqlite3'
 BACKUP_DIRNAME = 'json-backups'
 
@@ -339,6 +339,39 @@ CREATE INDEX IF NOT EXISTS idx_human_input_events_session_seq
     ON human_input_events(session_id, seq ASC);
 '''
 
+SCHEMA_V7_NAME = 'todo_sink_checkpoints_tables'
+
+SCHEMA_V7_DDL = '''
+CREATE TABLE IF NOT EXISTS todo_sink_checkpoint_outbox (
+    checkpoint_key TEXT PRIMARY KEY,
+    node TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    checkpoint_version INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    integrity_sha256 TEXT NOT NULL,
+    is_restricted INTEGER NOT NULL DEFAULT 0,
+    fingerprint TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at REAL NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_todo_sink_checkpoint_outbox_due
+    ON todo_sink_checkpoint_outbox(next_retry_at ASC, updated_at ASC);
+CREATE TABLE IF NOT EXISTS todo_sink_checkpoint_state (
+    checkpoint_key TEXT PRIMARY KEY,
+    node TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    last_acked_version INTEGER NOT NULL DEFAULT 0,
+    last_fingerprint TEXT NOT NULL DEFAULT '',
+    last_restricted INTEGER NOT NULL DEFAULT 0,
+    last_outcome TEXT NOT NULL DEFAULT '',
+    last_pushed_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
+'''
+
 DATA_TABLES = (
     'observed_sessions',
     'created_threads',
@@ -362,6 +395,8 @@ DATA_TABLES = (
     'todo_sink_outbox',
     'todo_sink_sessions',
     'human_input_events',
+    'todo_sink_checkpoint_outbox',
+    'todo_sink_checkpoint_state',
 )
 
 MIGRATIONS = (
@@ -371,6 +406,7 @@ MIGRATIONS = (
     (4, SCHEMA_V4_NAME, SCHEMA_V4_DDL),
     (5, SCHEMA_V5_NAME, SCHEMA_V5_DDL),
     (6, SCHEMA_V6_NAME, SCHEMA_V6_DDL),
+    (7, SCHEMA_V7_NAME, SCHEMA_V7_DDL),
 )
 
 

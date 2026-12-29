@@ -17,8 +17,11 @@ from tatai.core.transcripts import read_transcript
 from .filters import (
     classify_completion_fact, classify_external_watches, classify_natural_followup,
     classify_progress_fact, evaluate_exclusion, is_bridge_workspace_session,
+    detect_l4_in_text, has_hardcoded_secret_marker, _scrub_completion_text,
 )
-from .schema import extract_entity_anchors, extract_mr_urls, extract_settings_deploy_urls, extract_uggt_urls
+from .checkpoint import sample_git_context, MAX_ROLLING_SUMMARY_LEN, MAX_EXTERNAL_RECEIPTS
+from .config import validate_http_url
+from .schema import build_source_url, extract_entity_anchors, extract_mr_urls, extract_settings_deploy_urls, extract_uggt_urls
 
 _HUMAN_CHECKPOINT_KINDS = frozenset({
     'design_confirm', 'stage_confirm', 'human_confirm', 'manual_confirm', 'user_confirm',
@@ -234,6 +237,7 @@ def _exclusion(ctx, blacklist):
     return {
         'is_l4': any(decision.is_l4 for decision in decisions),
         'is_self_meta': any(decision.is_self_meta for decision in decisions),
+        'privacy_blocked': any(decision.privacy_blocked for decision in decisions),
         'exclusion_reasons': tuple(dict.fromkeys(reason for decision in decisions for reason in decision.reasons)),
     }
 
@@ -368,14 +372,21 @@ def _enrich_context(board, ctx, snapshot=None, *, now=None):
                batch_history=_record_batches(integrator))
 
 
-def _read_recent_messages(board, ctx, *, max_recent_users=20):
+def _read_transcript_snapshot(board, ctx, *, max_recent_users=20, max_recent_turns=10):
+    if _read_recent_messages is not _ORIGINAL_READ_RECENT_MESSAGES:
+        recent = tuple(_read_recent_messages(board, ctx, max_recent_users=max_recent_users))
+        if len(recent) == 4:
+            recent += ((recent[1],) if recent[1] else (),)
+        assistant, user, last_ts, assistant_ts, recent_users = recent
+        turns = [{'role': role, 'text': text} for role, text in
+                 (('user', user), ('assistant', assistant)) if text]
+        scanned = tuple(dict.fromkeys([assistant, user, *(turn['text'] for turn in turns), *recent_users]))
+        return (*recent, turns, scanned)
     try:
         transcript = read_transcript(board, ctx['session_id'], copy_result=False)
-        texts = {}
-        recent_users = []
+        texts, recent_users, reverse_turns = {}, [], []
         first_message = True
-        last_msg_ts = None
-        assistant_msg_ts = None
+        last_msg_ts = assistant_msg_ts = None
         for message in reversed(transcript.get('messages', ())):
             if not isinstance(message, dict) or message.get('synthetic'):
                 continue
@@ -384,19 +395,33 @@ def _read_recent_messages(board, ctx, *, max_recent_users=20):
                 continue
             stamp = _positive_timestamp(message.get('timestamp'))
             if first_message:
-                last_msg_ts = stamp
-                first_message = False
-            if role not in texts and isinstance(message.get('text'), str):
-                texts[role] = message['text']
+                last_msg_ts, first_message = stamp, False
+            text = message.get('text')
+            if not isinstance(text, str):
+                continue
+            if role not in texts:
+                texts[role] = text
                 if role == 'assistant':
                     assistant_msg_ts = stamp
-            if role == 'user' and isinstance(message.get('text'), str) and len(recent_users) < max_recent_users:
-                recent_users.append(message['text'])
-            if len(texts) == 2 and len(recent_users) >= max_recent_users:
+            if role == 'user' and len(recent_users) < max_recent_users:
+                recent_users.append(text)
+            if len(reverse_turns) < max_recent_turns:
+                reverse_turns.append({'role': role, 'text': text})
+            if len(texts) == 2 and len(recent_users) >= max_recent_users and len(reverse_turns) >= max_recent_turns:
                 break
-        return texts.get('assistant', ''), texts.get('user', ''), last_msg_ts, assistant_msg_ts, tuple(recent_users)
+        turns = list(reversed(reverse_turns))
+        assistant, user = texts.get('assistant', ''), texts.get('user', '')
+        scanned = tuple(dict.fromkeys([assistant, user, *(turn['text'] for turn in turns), *recent_users]))
+        return assistant, user, last_msg_ts, assistant_msg_ts, tuple(recent_users), turns, scanned
     except Exception:
-        return '', '', None, None, ()
+        return '', '', None, None, (), [], ()
+
+
+def _read_recent_messages(board, ctx, *, max_recent_users=20):
+    return _read_transcript_snapshot(board, ctx, max_recent_users=max_recent_users)[:5]
+
+
+_ORIGINAL_READ_RECENT_MESSAGES = _read_recent_messages
 
 
 def _read_last_messages(board, ctx):
@@ -412,7 +437,7 @@ def extract_session_context(board, session_id, *, include_transcript=False, blac
     ctx = _metadata_context(board, session_id, snapshot)
     ctx.update(_exclusion(ctx, blacklist))
     if ctx['exclusion_reasons']:
-        return {key: ctx[key] for key in ('session_id', 'is_l4', 'is_self_meta', 'exclusion_reasons')}
+        return {key: ctx[key] for key in ('session_id', 'is_l4', 'is_self_meta', 'privacy_blocked', 'exclusion_reasons', 'exists')}
     if metadata_only or not ctx['exists'] or ctx['archived']:
         return ctx
     _enrich_context(board, ctx, snapshot, now=now)
@@ -513,21 +538,67 @@ def _session_status(ctx, *, waiting, deployment, team):
     return 'idle'
 
 
+_ACTIVE_LOCAL_STATES = frozenset({'queued', 'pending', 'running', 'starting', 'in_progress', 'streaming', 'submitting'})
+
+
+def _checkpoint_runtime_state(ctx, *, waiting=False, deployment=None, team=None,
+                              assistant_msg_ts=None, last_msg_ts=None):
+    team = _mapping(ctx.get('team')) if team is None else team
+    rows = (ctx, *_mapping(ctx.get('source_rows')).values())
+    followups = _mapping(ctx.get('source_followups')).values()
+    local_active = any(row.get('status') in _ACTIVE_LOCAL_STATES for row in followups)
+    running = (any(row.get('status') == 'running' or bool(row.get('status_pending'))
+                   or any(row.get(key) for key in ('active_subagents', 'running_subagents', 'running_tools', 'active_tools'))
+                   for row in rows)
+               or team.get('status') in ('running', 'dispatching', 'merging', 'verifying') or local_active)
+    pending = (bool(waiting) or deployment in ('deploy_in_progress', 'deploy_blocked')
+               or _mapping(ctx.get('worktree')).get('status') in ('creating', 'merging') or local_active)
+    status = ('running' if running else 'waiting_confirmation' if waiting else 'paused'
+              if ctx.get('status') == 'paused' or team.get('status') in ('paused', 'paused_checkpoint')
+              else 'completed' if ctx.get('status') == 'completed' else 'idle')
+    quiescent = not running and not bool(ctx.get('archived')) and ctx.get('status') != 'running'
+    settled = int(_positive_timestamp(assistant_msg_ts, last_msg_ts, ctx.get('completed_at'),
+                                     ctx.get('last_activity_at'), ctx.get('updated_at')) or 0) if quiescent else 0
+    return {'checkpoint_status': status, 'quiescent': quiescent,
+            'has_pending_local_ops': bool(pending), 'turn_settled_at': settled}
+
+
+def _checkpoint_texts(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, child in value.items():
+            yield from _checkpoint_texts(key)
+            yield from _checkpoint_texts(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            yield from _checkpoint_texts(child)
+
+
 def close_fields(reason):
     return {'trigger_reason': reason, 'close_reason': _CLOSE_TEXT[reason]}
 
 
 def evaluate_session_todo(board, session_id, *, config, allow_natural_followup=False,
-                          allow_progress_fact=False, model_classifier=None, now=None, hidden_deploys=None):
+                          allow_progress_fact=False, model_classifier=None, now=None, hidden_deploys=None,
+                          include_checkpoint=False, left_running=False, git_sampler=None):
     ctx = extract_session_context(board, session_id, blacklist=config.privacy_blacklist, now=now)
     decision = {key: ctx[key] for key in ('session_id', 'is_l4', 'is_self_meta', 'exclusion_reasons')}
+    decision.update(privacy_blocked=bool(ctx.get('privacy_blocked')), exists=bool(ctx.get('exists')),
+                    checkpoint_status='excluded' if ctx['exclusion_reasons'] else 'archived')
     if ctx['exclusion_reasons']:
+        if include_checkpoint and (ctx['is_l4'] or ctx.get('privacy_blocked')):
+            decision['checkpoint_candidate'] = dict(restricted=True, session_id=ctx['session_id'],
+                is_l4=bool(ctx['is_l4']), privacy_blocked=bool(ctx.get('privacy_blocked')), exists=bool(ctx.get('exists')))
         return dict(decision, kind='excluded')
     decision['activity_at'] = max((_positive_timestamp(ctx.get(key)) or 0)
                                   for key in ('prompt_at', 'turn_started_at'))
     if not ctx['exists'] or ctx['archived']:
         return dict(decision, kind='close', event_fields=close_fields('session_archived'))
     sid = ctx['session_id']
+    deployment, deploy_terminal, batch = _deployment(ctx)
+    runtime = _checkpoint_runtime_state(ctx, waiting=ctx['waiting_confirmation'], deployment=deployment)
+    decision['checkpoint_status'] = runtime['checkpoint_status']
     if hidden_deploys is None:
         hidden_deploys = _hidden_deploys(board)
     if not _visible(board, ctx, set(), set(), hidden_deploys):
@@ -540,13 +611,6 @@ def evaluate_session_todo(board, session_id, *, config, allow_natural_followup=F
     team = ctx['team']
     worktree = ctx['worktree']
     waiting = ctx['waiting_confirmation']
-    if (worktree.get('state', worktree.get('status')) == 'abandoned' or
-            (not waiting and (ctx.get('manual_stop_active') or ctx.get('stop_requested')
-                              or ctx.get('user_cancelled') or team.get('manual_stop_active')
-                              or team.get('status') == 'stopped'))):
-        return dict(decision, kind='close', event_fields=close_fields('user_abandoned'))
-
-    deployment, deploy_terminal, batch = _deployment(ctx)
     decision['deploy_terminal'] = deploy_terminal
     decision['has_active_watch'] = bool(ctx['active_watches'])
     session_status = _session_status(ctx, waiting=waiting, deployment=deployment, team=team)
@@ -569,8 +633,92 @@ def evaluate_session_todo(board, session_id, *, config, allow_natural_followup=F
                 except (OSError, ValueError, sqlite3.Error):
                     pass
         if transcript_cache is None:
-            transcript_cache = _read_recent_messages(board, ctx)
-        return transcript_cache
+            transcript_cache = _read_transcript_snapshot(board, ctx)
+        return transcript_cache[:5]
+
+    def _excluded_result(l4_hits, secret_hit, *, attach_checkpoint):
+        reasons = tuple(dict.fromkeys([*decision['exclusion_reasons'], *(reason for hit, reason in (
+            ('non_l3_push_android' in l4_hits, 'non_l3_push_android'),
+            ('l4_path' in l4_hits or 'l4_repo' in l4_hits, 'l4'),
+            (secret_hit, 'hardcoded_secret'),
+        ) if hit)]))
+        result = dict(decision, kind='excluded', checkpoint_status='excluded',
+                      is_l4=bool(l4_hits), privacy_blocked=bool(decision['privacy_blocked'] or secret_hit),
+                      exclusion_reasons=reasons)
+        if attach_checkpoint:
+            result['checkpoint_candidate'] = dict(restricted=True, session_id=sid,
+                is_l4=result['is_l4'], privacy_blocked=result['privacy_blocked'], exists=True)
+        return result
+
+    def cached_restriction():
+        scanned = transcript_cache[6]
+        texts = (*scanned, *tuple(_checkpoint_texts(ctx.get('goal_ledger'))),
+                 *tuple(_checkpoint_texts({key: ctx.get(key) for key in (
+                     'title', 'summary_one_liner', 'project_name', 'repo_name', 'git_branch', 'cwd', 'repo_root'
+                 )})))
+        return detect_l4_in_text(*texts), has_hardcoded_secret_marker(*texts)
+
+    def finish(primary):
+        # Every already-read transcript must pass the same gate, even without sampling.
+        if transcript_cache is not None:
+            l4_hits, secret_hit = cached_restriction()
+            if l4_hits or secret_hit:
+                return _excluded_result(l4_hits, secret_hit, attach_checkpoint=include_checkpoint)
+        if not include_checkpoint or not (runtime['checkpoint_status'] in (
+            'completed', 'idle', 'waiting_confirmation', 'paused'
+        ) or left_running and runtime['checkpoint_status'] != 'running'):
+            return primary
+        assistant, user, last_ts, assistant_ts, _ = load_recent()
+        turns = transcript_cache[5]
+        l4_hits, secret_hit = cached_restriction()
+        if l4_hits or secret_hit:
+            return _excluded_result(l4_hits, secret_hit, attach_checkpoint=True)
+        git_cwd = worktree.get('worktree_path') or ctx.get('cwd') or ctx.get('repo_root') or ''
+        try:
+            git = (git_sampler or sample_git_context)(git_cwd)
+        except (OSError, ValueError, TypeError):
+            git = {}
+        git = _mapping(git)
+        metadata = _event_metadata(ctx, assistant, user, *tuple(_checkpoint_texts(ctx.get('goal_ledger'))))
+        receipts = [url for name in ('mr_urls', 'settings_deploy_urls', 'uggt_urls')
+                    for url in metadata.get(name, ())]
+        receipt_batch = batch or next((entry for entry in reversed(ctx.get('batch_history') or ())
+                                      if ctx['related_ids'].intersection(_explicit_sources(entry))), None)
+        if receipt_batch:
+            receipts.append(f"deploy:{_text(receipt_batch.get('state'))}:{_text(receipt_batch.get('target_branch'))}")
+        sampled_texts = (*_checkpoint_texts(git), *receipts)
+        git_l4 = detect_l4_in_text(*sampled_texts)
+        git_secret = has_hardcoded_secret_marker(*sampled_texts)
+        if git_l4 or git_secret:
+            return _excluded_result(git_l4, git_secret, attach_checkpoint=True)
+        summary = (ctx.get('summary_one_liner')
+                   or _mapping(_mapping(primary.get('completion_fact')).get('event_fields')).get('summary')
+                   or _mapping(_mapping(primary.get('progress_fact')).get('event_fields')).get('summary') or assistant)
+        candidate = dict(restricted=False, session_id=sid, is_l4=False, privacy_blocked=False,
+                         title=_text(ctx.get('title')), project_name=_text(ctx.get('project_name')),
+                         topic_id=_text(ctx.get('topic_id') or ctx.get('topic_key')),
+                         repo_name=_text(git.get('repo_name') or ctx.get('repo_name')
+                                         or os.path.basename(_text(ctx.get('repo_root')).rstrip('/'))),
+                         git_branch=_text(git.get('git_branch') or worktree.get('branch_name') or ctx.get('git_branch')), git_head=_text(git.get('git_head')),
+                         diff_stat=_text(git.get('diff_stat')), dirty_files=git.get('dirty_files') or [],
+                         rolling_summary=_scrub_completion_text(_text(summary), MAX_ROLLING_SUMMARY_LEN),
+                         source_url=build_source_url(config.ui_base_url, sid) if validate_http_url(config.ui_base_url) else '',
+                         recent_turns=turns, entity_anchors=metadata.get('entity_anchors', []),
+                         external_receipts=list(dict.fromkeys(receipts))[:MAX_EXTERNAL_RECEIPTS],
+                         raw_meta={'session_status': runtime['checkpoint_status'], 'provider': _text(ctx.get('provider')),
+                                   'is_worktree': bool(worktree.get('worktree_path')), 'is_team': bool(team),
+                                   'active_watch_count': len(ctx.get('active_watches') or ())})
+        state = _checkpoint_runtime_state(ctx, waiting=waiting, deployment=deployment, team=team,
+                                          assistant_msg_ts=assistant_ts, last_msg_ts=last_ts)
+        candidate.update({key: state[key] for key in ('quiescent', 'has_pending_local_ops', 'turn_settled_at')})
+        primary['checkpoint_candidate'] = candidate
+        return primary
+
+    if (worktree.get('state', worktree.get('status')) == 'abandoned' or
+            (not waiting and (ctx.get('manual_stop_active') or ctx.get('stop_requested')
+                              or ctx.get('user_cancelled') or team.get('manual_stop_active')
+                              or team.get('status') == 'stopped'))):
+        return finish(dict(decision, kind='close', event_fields=close_fields('user_abandoned')))
 
     event = None
     occurred_at = None
@@ -612,7 +760,7 @@ def evaluate_session_todo(board, session_id, *, config, allow_natural_followup=F
                     decision, kind='fact', event_occurred_at=int(fact_at),
                     event_fields=_merge_exit_metadata(metadata, pfact),
                 )
-        return primary
+        return finish(primary)
     if allow_natural_followup and session_status in ('completed', 'idle'):
         assistant, user, _, assistant_msg_ts, recent_users = load_recent()
         result = (
@@ -643,7 +791,7 @@ def evaluate_session_todo(board, session_id, *, config, allow_natural_followup=F
             if fact:
                 primary['completion_fact'] = dict(decision, kind='fact', event_occurred_at=int(occurred_at),
                                                   event_fields=_merge_exit_metadata(metadata, fact))
-        return primary
+        return finish(primary)
     if session_status == 'running' and (allow_natural_followup or allow_progress_fact):
         assistant, user, last_msg_ts, assistant_msg_ts, recent_users = load_recent()
         pfact = classify_progress_fact(
@@ -654,11 +802,11 @@ def evaluate_session_todo(board, session_id, *, config, allow_natural_followup=F
             assistant_msg_ts, last_msg_ts, *(ctx.get(field) for field in _SESSION_TIME_FIELDS),
         )
         if pfact and fact_at is not None and int(fact_at) >= 1:
-            return dict(
+            return finish(dict(
                 decision, kind='noop',
                 progress_fact=dict(
                     decision, kind='fact', event_occurred_at=int(fact_at),
                     event_fields=_merge_exit_metadata(_event_metadata(ctx), pfact),
                 ),
-            )
-    return dict(decision, kind='noop')
+            ))
+    return finish(dict(decision, kind='noop'))

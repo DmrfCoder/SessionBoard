@@ -15,14 +15,15 @@ from uuid import uuid4
 import test_board_http as board_http
 
 from tatai.core import schedule_store
-from tatai.core.todo_sink import schema
-from tatai.core.todo_sink.client import post_tower_events
+from tatai.core.todo_sink import schema, checkpoint
+from tatai.core.todo_sink.client import post_tower_events, post_tower_checkpoints
 from tatai.core.todo_sink.service import TodoSinkService
 from tatai.storage.db import open_db
 from tatai.web import auth
 
 
 INGEST = '/api/focus/tower/events'
+CHECKPOINTS = '/api/focus/tower/checkpoints'
 RECONCILE = '/api/todo-sink/reconcile'
 INGEST_HEADER = 'X-Focus-Ingest-Token'
 
@@ -37,6 +38,8 @@ class MockPersonalAI(ThreadingHTTPServer):
         self.delay = Event()
         self.received = []
         self.latest = {}
+        self.received_checkpoints = []
+        self.latest_checkpoints = {}
         self.facts = []
         self.fact_cursors = {}
         self.trap_hits = 0
@@ -87,6 +90,37 @@ class MockPersonalAI(ThreadingHTTPServer):
                 results.append(dict(event_id=event_id, canonical_key=key, outcome=outcome))
         return {'ok': True, 'data': dict(counts, results=results)}
 
+    def receive_checkpoints(self, envelope):
+        counts = dict.fromkeys(('accepted', 'saved', 'ignored_stale', 'rejected'), 0)
+        results = []
+        seen = set()
+        with self.lock:
+            for item in envelope['checkpoints']:
+                node, sid = item.get('node'), item.get('session_id')
+                version = item.get('checkpoint_version')
+                key = (node, sid)
+                try:
+                    checkpoint.validate_checkpoint(item)
+                    if not checkpoint.verify_checkpoint_integrity(item) or node != envelope['source_node'] or key in seen:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    outcome = 'rejected_invalid'
+                    counts['rejected'] += 1
+                else:
+                    seen.add(key)
+                    old = self.latest_checkpoints.get(key)
+                    if old and version <= old['checkpoint_version']:
+                        outcome = 'ignored_stale'
+                        counts['ignored_stale'] += 1
+                    else:
+                        outcome = 'restricted_saved' if checkpoint.is_restricted_checkpoint_header(item) else 'saved'
+                        self.latest_checkpoints[key] = item
+                        counts['accepted'] += 1
+                        counts['saved'] += 1
+                self.received_checkpoints.append(item)
+                results.append(dict(node=node, session_id=sid, checkpoint_version=version, outcome=outcome))
+        return {'ok': True, 'data': dict(counts, results=results)}
+
 
 class MockPersonalAIHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -116,7 +150,7 @@ class MockPersonalAIHandler(BaseHTTPRequestHandler):
         if self.path == '/trap':
             self.do_GET()
             return
-        if self.path != INGEST:
+        if self.path not in (INGEST, CHECKPOINTS):
             self.reply(403)
             return
         if self.headers.get(INGEST_HEADER) != server.token:
@@ -127,10 +161,12 @@ class MockPersonalAIHandler(BaseHTTPRequestHandler):
             if not 1 <= length <= 256 * 1024 or self.headers.get_content_type() != 'application/json':
                 raise ValueError
             body = json.loads(self.rfile.read(length))
-            if (not isinstance(body, dict) or set(body) != {'schema_version', 'source_node', 'events'}
+            items_key = 'checkpoints' if self.path == CHECKPOINTS else 'events'
+            if (not isinstance(body, dict) or set(body) != {'schema_version', 'source_node', items_key}
                     or type(body['schema_version']) is not int or body['schema_version'] != 1
-                    or body['source_node'] not in ('mac', 'devbox') or not isinstance(body['events'], list)
-                    or not 1 <= len(body['events']) <= 50):
+                    or body['source_node'] not in ('mac', 'devbox') or not isinstance(body[items_key], list)
+                    or not 1 <= len(body[items_key]) <= 50
+                    or not all(isinstance(item, dict) for item in body[items_key])):
                 raise ValueError
         except (TypeError, ValueError):
             self.reply(400)
@@ -145,7 +181,7 @@ class MockPersonalAIHandler(BaseHTTPRequestHandler):
             server.delay.wait(2)
             self.reply(503)
         else:
-            self.reply(200, server.receive(body))
+            self.reply(200, server.receive_checkpoints(body) if self.path == CHECKPOINTS else server.receive(body))
 
 
 class TodoSinkMockE2E(unittest.TestCase):
@@ -197,7 +233,7 @@ class TodoSinkMockE2E(unittest.TestCase):
     def assert_no_token_leak(self):
         self.assertFalse(self.token in self.logs.getvalue(), 'ingest credential appeared in captured log')
         with open_db(self.folder) as conn:
-            values = conn.execute('SELECT last_error, payload_json FROM todo_sink_outbox').fetchall()
+            values = conn.execute('SELECT last_error, payload_json FROM todo_sink_outbox UNION ALL SELECT last_error, payload_json FROM todo_sink_checkpoint_outbox').fetchall()
         self.assertFalse(any(self.token in value for row in values for value in row),
                          'ingest credential appeared in outbox')
 
@@ -429,8 +465,11 @@ class TodoSinkMockE2E(unittest.TestCase):
         store.enqueue_event(upsert, now=self.now)
         self.assertEqual([row['event_id'] for row in store.list_pending_outbox()], [close['event_id']])
         for body in (payload([]), payload([upsert] * 51), dict(payload([upsert]), schema_version=True),
-                     dict(payload([upsert]), source_node='other'), b' ' * (256 * 1024 + 1)):
+                     dict(payload([upsert]), source_node='other')):
             self.assertEqual(self.receiver_call(body, headers={'Content-Type': 'application/json'})[0], 400)
+        # Declare oversize with a tiny body: the receiver rejects headers before reading,
+        # so writing a huge body races its early close and can raise BrokenPipeError.
+        self.assertEqual(self.receiver_call({}, headers={'Content-Length': str(256 * 1024 + 1)})[0], 400)
         self.assertEqual(self.receiver_call(payload([upsert]), headers={'Content-Type': 'text/plain'})[0], 400)
 
     def test_503_backoff_coalescing_restart_redirect_and_timeout(self):
@@ -965,56 +1004,26 @@ class TodoSinkMockE2E(unittest.TestCase):
         self.assertEqual(result['duplicate'], 3)
         self.assertEqual(result['delivery']['accepted'], 0)
 
-    def test_startup_restores_old_policy_closed_exits_loopback(self):
-        sid = self.row(status='completed', is_l4=True, security_level='L4', cwd='/project/Push_Android2')
-        skipped = self.row(status='completed', cwd='/project/Push_Android3')
-        private = self.row(status='completed', privacy_excluded=True)
-        self_ref = self.row(status='completed', cwd='/project/PersonalAI')
+    def test_startup_real_l4_never_restores_restricted_content(self):
+        sid = self.row(status='completed', cwd='/project/Push_Android_L3')
         base = dict(node='mac', session_id=sid, ui_base_url=self.ui, title='Old repair', summary='Verified')
-        old_events = [schema.build_fact_event(**base, event_seq=1),
-                      schema.build_upsert_event(**base, event_seq=2, tier='watching', trigger_reason='external_watch',
-                          primary_anchor='libra:6120665', entity_anchors=['libra:6120665'], watch_condition='Review tomorrow')]
-        for event in old_events:
-            self.service.store.enqueue_event(event, now=self.now-2)
+        event = schema.build_fact_event(**base, event_seq=1)
+        self.service.store.enqueue_event(event, now=self.now-2)
         self.service.flush_once(now=self.now-2)
-        closes = [schema.build_sanitized_excluded_close_event(node='mac', session_id=sid,
-                      ui_base_url=self.ui, event_seq=3, canonical_key=key, is_l4=True)
-                  for key in (f'tower:mac:{sid}', 'tower_watch:libra:6120665')]
-        for event in closes:
-            self.service.store.enqueue_event(event, now=self.now-1)
-        batch = self.service.store.claim_due_batch(now=self.now-1)
-        reply = post_tower_events(self.receiver.origin + INGEST, self.token, 'mac', [i['event'] for i in batch])
-        self.assertTrue(reply.ok)
-        self.service.store.ack_batch_results(batch, reply.results_by_id, now=self.now-1)
-        self.assertFalse(self.receiver.facts)
-        # A second old-policy close remains unsent and must not destroy restored outputs.
-        self.service.store.enqueue_event(schema.build_sanitized_excluded_close_event(node='mac', session_id=sid,
-            ui_base_url=self.ui, event_seq=4, is_l4=True), now=self.now)
-        completed = Event()
-        self.service = self.new_service(startup_reconcile_delay=0)
-        self.board._todo_sink = self.service
-        self.addCleanup(self.service.stop)
-        original = self.service.reconcile_recent_sessions
-        def reconcile(**kwargs):
-            result = original(**kwargs); completed.set(); return result
-        def messages(board, session_id, **kwargs):
-            self.assertNotIn(session_id, (private, self_ref))
-            text = ('已更新实验 6120665 配置并保存，当前未启动待提审。已完成修复验证。' if session_id==sid else
-                    '已完成 PushSDK 3.9.49 升级并推送分支 rc/develop。')
-            return {'messages': [dict(role='user', text='处理 1223_honor.txt', timestamp=self.now-1),
-                                 dict(role='assistant', text=text, timestamp=self.now)]}
-        with patch('tatai.core.todo_sink.evaluator.read_transcript', side_effect=messages) as read, \
-             patch.object(self.service, 'reconcile_recent_sessions', side_effect=reconcile) as startup:
-            self.service.start(); self.assertTrue(completed.wait(3)); self.service.stop()
-            startup.assert_called_once_with(days=14, flush=True)
-            self.assertEqual({call.args[1] for call in read.call_args_list}, {sid, skipped})
-        self.assertEqual({f['session_id'] for f in self.receiver.facts}, {sid, skipped})
-        self.assertEqual(self.receiver.latest['tower_watch:libra:6120665']['tier'], 'action_now')
-        self.assertEqual(self.receiver.latest[f'tower:mac:{sid}']['event_type'], 'close')
-        self.assertTrue(all(f['is_l4'] is False for f in self.receiver.facts))
-        with patch('tatai.core.todo_sink.evaluator.read_transcript', side_effect=messages):
+        self.assertEqual(len(self.receiver.facts), 1)
+        self.board.sessions[sid].update(is_l4=True, cwd='/project/Push_Android2')
+        skipped = self.row(status='completed', cwd='/project/Push_Android3')
+        with patch('tatai.core.todo_sink.evaluator.read_transcript') as read:
+            first = self.service.reconcile_recent_sessions(now=self.now)
             again = self.service.reconcile_recent_sessions(now=self.now+1)
-        self.assertEqual((again['duplicate'], again['delivery']['batches']), (3, 0))
+            read.assert_not_called()
+        self.assertEqual((first['fact'], first['upsert']), (0, 0))
+        self.assertFalse(self.receiver.facts)
+        self.assertTrue(self.latest(sid, 'l4_or_excluded')['is_l4'])
+        self.assertFalse(any(e['session_id'] == skipped for e in self.receiver.received))
+        self.assertEqual(len(self.receiver.received_checkpoints), 2)
+        self.assertTrue(all(checkpoint.is_restricted_checkpoint_header(c) for c in self.receiver.received_checkpoints))
+        self.assertEqual(again['delivery']['batches'], 0)
 
     def test_startup_scheme_a_bridge_workspace_and_uggt_live_facts_e2e(self):
         remote_pin = 'pin-secret-never-leak'
@@ -1100,3 +1109,56 @@ class TodoSinkMockE2E(unittest.TestCase):
         with patch('tatai.core.todo_sink.evaluator.read_transcript', side_effect=messages):
             again = self.service.reconcile_recent_sessions(now=self.now + 1)
         self.assertEqual((again['duplicate'], again['delivery']['batches']), (4, 0))
+
+    def test_checkpoint_settlement_and_startup_reconcile_loopback(self):
+        sid = self.row(status='completed')
+        with patch('tatai.core.todo_sink.evaluator.read_transcript', return_value={'messages': [
+            dict(role='assistant', text='已完成修复验证。', timestamp=self.now)]}) as read:
+            self.emit(sid, 'completed'); self.drain()
+            read.assert_called_once()
+        cp = self.receiver.latest_checkpoints[('mac', sid)]
+        self.assertTrue(cp['quiescent'])
+        self.assertTrue(checkpoint.verify_checkpoint_integrity(cp))
+        recent = self.row(status='idle')
+        with patch('tatai.core.todo_sink.evaluator.read_transcript', return_value={'messages': []}) as read:
+            report = self.service.reconcile_recent_sessions(now=self.now+1)
+            self.assertEqual([c.args[1] for c in read.call_args_list].count(recent), 1)
+        self.assertIn(('mac', recent), self.receiver.latest_checkpoints)
+        self.assertGreaterEqual(report['checkpoints'].get('enqueued', 0), 1)
+
+    def test_checkpoint_loopback_retry_then_new_l4_is_safe_header(self):
+        sid = self.row(status='completed')
+        self.receiver.fault = 'unavailable'
+        with patch('tatai.core.todo_sink.evaluator.read_transcript', return_value={'messages': [
+            dict(role='assistant', text='local-original-never-send', timestamp=self.now)]}):
+            self.emit(sid, 'completed'); first = self.drain()
+        self.assertEqual(first['checkpoint_backoff'], 1)
+        old = self.service.store.list_pending_checkpoints()[0]
+        self.assertEqual(old['attempts'], 1)
+        self.assertFalse(self.receiver.received_checkpoints)
+        self.board.sessions[sid]['is_l4'] = True
+        self.receiver.fault = None
+        with patch('tatai.core.todo_sink.evaluator.read_transcript') as read:
+            delivery = self.service.flush_once(now=self.now+20)
+            read.assert_not_called()
+        sent = self.receiver.latest_checkpoints[('mac', sid)]
+        self.assertGreater(sent['checkpoint_version'], old['checkpoint_version'])
+        self.assertTrue(checkpoint.is_restricted_checkpoint_header(sent))
+        self.assertNotIn('local-original-never-send', json.dumps(self.receiver.received_checkpoints))
+        self.assertEqual(delivery['checkpoint_pending'], 0)
+
+    def test_checkpoint_receiver_contract_auth_integrity_and_monotonicity(self):
+        cp = checkpoint.build_checkpoint(node='mac', session_id='cp-' + 'protocol-sample', checkpoint_version=2)
+        payload = checkpoint.build_checkpoints_payload('mac', [cp])
+        self.assertEqual(self.receiver_call(payload, path=CHECKPOINTS, token='wrong')[0], 401)
+        self.assertEqual(self.receiver_call(dict(payload, schema_version=2), path=CHECKPOINTS)[0], 400)
+        self.assertEqual(self.receiver_call(dict(payload, source_node='invalid'), path=CHECKPOINTS)[0], 400)
+        self.assertEqual(self.receiver_call({}, path=CHECKPOINTS, headers={'Content-Length': str(256*1024+1)})[0], 400)
+        first = post_tower_checkpoints(self.receiver.origin+CHECKPOINTS, self.token, 'mac', [cp])
+        self.assertEqual((first.ok, first.saved), (True, 1))
+        stale = post_tower_checkpoints(self.receiver.origin+CHECKPOINTS, self.token, 'mac', [dict(cp, checkpoint_version=1,
+            integrity_sha256=checkpoint.compute_checkpoint_integrity_sha256(dict(cp, checkpoint_version=1)))])
+        self.assertEqual(stale.ignored_stale, 1)
+        invalid = dict(cp, title='tampered')
+        self.assertEqual(post_tower_checkpoints(self.receiver.origin+CHECKPOINTS, self.token, 'mac', [invalid]).rejected, 1)
+        self.assertEqual(self.receiver.latest_checkpoints[('mac','cp-protocol-sample')]['checkpoint_version'], 2)
