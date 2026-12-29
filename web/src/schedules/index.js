@@ -142,6 +142,8 @@ export function createSchedules({
     className: 'async-watch-tag', text, title, dataset: {tone},
   });
 
+  const isPeriodicWatch = watch => watch.mode === 'periodic' ||
+    (watch.job_kind === 'async_watch' && watch.target_kind === 'session_followup' && watch.schedule_kind === 'interval');
   const callbackTone = watch => watch.status !== 'callback_pending' ? '' :
     watch.pending_callback?.status === 'dead_letter' || watch.pending_callback?.wait_reason === 'checkpoint_blocked'
       ? 'error' : 'warning';
@@ -170,9 +172,13 @@ export function createSchedules({
     ? watch.paused_by || watch.watch_meta?.paused_by : '';
   const watchStatusTag = watch => {
     if (watch.status === 'callback_pending') return watchTag(t(callbackTone(watch) === 'error' ? 'callback_pending' : 'callbackQueued'), callbackTone(watch));
+    if (watch.checking_now === true && watch.status === 'active') return node('span', {
+      className: 'async-watch-tag async-watch-checking', text: t('watchChecking'),
+      attrs: {role: 'status', 'aria-atomic': 'true'},
+    });
     const reason = limitPauseReason(watch);
     return reason ? watchTag(t(reason), 'warning') : watchTag(
-      watch.status === 'paused_error' ? '探针异常' : watch.status === 'active' ? '守望中' : '已暂停',
+      watch.status === 'paused_error' ? t('watchProbeError') : watch.status === 'active' ? t('watchActive') : t(watch.status),
       watch.status === 'paused_error' ? 'error' : watch.status === 'active' ? 'watching' : 'paused');
   };
 
@@ -193,7 +199,59 @@ export function createSchedules({
     return `${hours ? hours + 'h' + (mins ? ' ' + mins + 'm' : '') : mins + 'm'} 后复查`;
   }
 
+  function watchCheckHistory(watch) {
+    const checks = watch.recent_checks ?? watch.watch_meta?.recent_checks;
+    if (!Array.isArray(checks) || !checks.length) return null;
+    const recent = checks.slice(-10).reverse();
+    return node('details', {className: 'async-watch-check-history', dataset: {watchId: watch.job_id}},
+      node('summary', {text: t('watchCheckHistory', {count: recent.length})}),
+      node('ol', {}, ...recent.map(check => {
+        const time = Number.isFinite(check.at) ? titledTime(check.at, watch.timezone) : '';
+        const outcome = ['still_waiting', 'done', 'completed', 'error', 'expired', 'visible', 'report', 'needs_human'].includes(check.outcome)
+          ? t('watchOutcome_' + check.outcome) : check.outcome || t('watchOutcome_visible');
+        return node('li', {},
+          time ? node('time', {text: time, attrs: {datetime: new Date(check.at * 1000).toISOString()}}) : null,
+          watchTag(outcome, check.outcome === 'error' ? 'error' : check.outcome === 'needs_human' ? 'warning' : undefined),
+          node('span', {className: 'async-watch-check-summary', text: String(check.summary || '').slice(0, 240)}));
+      })));
+  }
+
+  function periodicWatchDetails(watch, deadlines) {
+    const meta = watch.watch_meta ?? watch;
+    const count = watch.check_count ?? meta.check_count ?? 0;
+    const at = watch.last_check_at ?? meta.last_check_at;
+    const excerpt = watch.last_check_excerpt ?? meta.last_check_excerpt;
+    const segments = [t('watchChecked', {count})];
+    if (Number.isFinite(at)) segments.push(t('watchLatest', {time: wallTime(at, watch.timezone).slice(11, 16) || titledTime(at, watch.timezone), excerpt: String(excerpt || '—').slice(0, 240)}));
+    else if (excerpt) segments.push(excerpt);
+    if (watch.status === 'active' && Number.isFinite(watch.next_run_at)) {
+      const next = node('span');
+      deadlines.push([next, watch.next_run_at, 'periodic']);
+      segments.push(next);
+    }
+    const limits = [];
+    if (Number.isFinite(watch.expires_at)) {
+      const stage = node('span');
+      deadlines.push([stage, watch.expires_at, 'stage']);
+      limits.push(stage);
+    }
+    if (Number.isFinite(watch.chain_expires_at) && watch.chain_expires_at > (watch.expires_at || 0) + 60) {
+      const chain = node('span');
+      deadlines.push([chain, watch.chain_expires_at, 'chain']);
+      limits.push(chain);
+    }
+    const error = watch.last_error || (watch.status !== 'active' ? meta.paused_reason : '');
+    return node('div', {className: 'async-watch-info'},
+      node('p', {className: 'async-watch-progress', title: t('watchPeriodicHelp')},
+        ...segments.flatMap((part, index) => index ? [' · ', part] : [part])),
+      limits.length ? node('p', {className: 'async-watch-progress'},
+        ...limits.flatMap((part, index) => index ? [' · ', part] : [part])) : null,
+      error ? node('p', {className: 'async-watch-error', text: error}) : null,
+      watchCheckHistory(watch));
+  }
+
   function watchDetails(watch, deadlines, budget, {showCadence = false} = {}) {
+    if (isPeriodicWatch(watch)) return periodicWatchDetails(watch, deadlines);
     const meta = watch.watch_meta ?? watch;
     const ids = meta.external_ids || [];
     const expiry = node('span');
@@ -228,12 +286,16 @@ export function createSchedules({
         ? '满足条件后会立刻唤醒会话并结束守望；「距超时」仅表示最长等待上限'
         : '到达复查时间后自动唤醒会话；「距超时」仅表示本链路最长等待上限'}, ...progress),
       excerpt ? node('p', {className: 'async-watch-excerpt', text: excerpt}) : null,
+      watchCheckHistory(watch),
     );
   }
 
   function tickWatchDeadlines(deadlines, now = Date.now() / 1000) {
     for (const [label, expiresAt, kind] of deadlines) {
-      const text = kind === 'check' ? nextWatchCheckTime(expiresAt, now) : remainingWatchTime(expiresAt, now, kind);
+      const remaining = Math.max(0, Math.ceil(expiresAt - now));
+      const text = kind === 'periodic' ? t(remaining ? 'watchNext' : 'watchNextDue', {time:
+        remaining < 60 ? `${remaining}s` : remaining < 3600 ? `${Math.ceil(remaining / 60)}m` : `${Math.ceil(remaining / 3600)}h`})
+        : kind === 'check' ? nextWatchCheckTime(expiresAt, now) : remainingWatchTime(expiresAt, now, kind);
       if (label.textContent !== text) label.textContent = text;
     }
   }
@@ -249,6 +311,8 @@ export function createSchedules({
     clearInterval(detailTimer);
     container.hidden = !watches.length;
     const deadlines = [];
+    const openHistories = new Set([...container.querySelectorAll('details[open]')]
+      .map(detail => detail.dataset.watchId).filter(Boolean));
     container.replaceChildren(...watches.map(watch => {
       const active = watch.status === 'active';
       const errored = watch.status === 'paused_error';
@@ -282,25 +346,28 @@ export function createSchedules({
         ...(watch.status === 'callback_pending' ? [
           action('redeliver', t(redeliverLabel(watch)), redeliverData(watch), 'primary'),
           action('transfer', t('transfer'), {new_session: true}),
-        ] : [limitPaused ? action('extend', t('extendContinue')) : active ? action('run-now', '立即复查') : action('resume', '恢复守望')]),
+        ] : [limitPaused ? action('extend', t('extendContinue')) : active ? action('run-now', t('watchRunNow')) : action('resume', t('watchResume'))]),
         ...(active || (errored && watch.can_extend !== false) ? [action('extend', t('extend'))] : []),
-        action('delete', limitPaused ? t('endWatch') : '取消守望'),
+        action('delete', limitPaused ? t('endWatch') : t('watchDelete')),
       );
       actions.append(...mutationButtons,
         btn('chain', () => open({
           rootRunId: watch.root_run_id, jobKind: 'async_watch',
           sessionId: watch.root_run_id ? undefined : task.session_id,
-        }), 'secondary', {text: '查看链路'}),
+        }), 'secondary', {text: t('watchChain')}),
       );
       return node('article', {className: 'detail-watch-card', dataset: {tone: callbackTone(watch) || (limitPaused ? 'warning' : errored ? 'error' : '')}},
         group(node('strong', {text: watch.name}),
-          watchTag(watch.mode === 'observe' ? '状态观测' : watch.mode === 'session' ? '会话守望' : watch.mode === 'predicate' ? '条件守望' : '定时复查'),
+          watchTag(isPeriodicWatch(watch) ? t('periodicWatch') : watch.mode === 'observe' ? '状态观测' : watch.mode === 'session' ? '会话守望' : watch.mode === 'predicate' ? '条件守望' : '定时复查'),
           watchStatusTag(watch),
           watch.stage ? watchTag(watch.stage) : null),
         watchDetails(watch, deadlines, watch.chain_wakeups ?? watch.wakeup_count ?? 0, {showCadence: true}),
         callbackDetails(watch), actions, message,
       );
     }));
+    for (const history of container.querySelectorAll('.async-watch-check-history')) {
+      history.open = openHistories.has(history.dataset.watchId);
+    }
     tickWatchDeadlines(deadlines);
     if (deadlines.length) detailTimer = setInterval(() => tickWatchDeadlines(deadlines), 1000);
   }
@@ -558,8 +625,8 @@ export function createSchedules({
       : job.schedule_kind === 'interval' ? compactInterval(job.interval_seconds) : titledTime(job.run_at, job.timezone);
     return node('article', {className: 'schedules-card', dataset: {jobId: job.job_id, tone: callbackTone(job) || (limitPaused ? 'warning' : '')}},
       node('h3', {text: job.name}),
-      group(watchTag(watch ? '异步守望' : '定时任务', watch ? 'watching' : undefined),
-        limitPaused || job.status === 'callback_pending' ? watchStatusTag(job) : tag(job.status), tag(job.target_kind),
+      group(watchTag(isPeriodicWatch(job) ? t('periodicWatch') : watch ? '异步守望' : '定时任务', watch ? 'watching' : undefined),
+        limitPaused || job.status === 'callback_pending' || job.checking_now ? watchStatusTag(job) : tag(job.status), tag(job.target_kind),
         job.watch_meta?.stage ? watchTag(job.watch_meta.stage) : null,
         watch && job.root_run_id ? watchTag(
           job.root_run_id.length > 16 ? job.root_run_id.slice(0, 15) + '…' : job.root_run_id,
@@ -591,7 +658,7 @@ export function createSchedules({
           ? action('extend') : null,
         !watch ? btn('edit', () => showEditor({jobId: job.job_id})) : null,
         watch && job.root_run_id && (limitPaused || job.root_run_id !== rootRunId)
-          ? btn('chain', () => open({rootRunId: job.root_run_id, jobKind: 'async_watch'}), 'secondary', {text: '查看链路'})
+          ? btn('chain', () => open({rootRunId: job.root_run_id, jobKind: 'async_watch'}), 'secondary', {text: t('watchChain')})
           : null,
         btn('runs', () => showRuns(job)), remove, confirm,
       ),

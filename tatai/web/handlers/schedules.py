@@ -52,6 +52,17 @@ def _job_or_404(job_id, *, include_script=False):
     return job
 
 
+def _public_job(board, job):
+    if not isinstance(job, dict):
+        return job
+    from tatai.web.summary import periodic_watch_fields
+    sid = _watch_target_session_id(job) or job.get('created_by_session_id')
+    return dict(job, **periodic_watch_fields(
+        job, task=board.sessions.get(sid), followup=board.followups.get(sid), session_id=sid,
+        data_dir=getattr(board, 'data_dir', None),
+    ))
+
+
 def _job_preview(job):
     first = job.get('next_run_at')
     if first is None:
@@ -289,7 +300,7 @@ class ScheduleHandlers:
                     'active', 'paused', 'paused_error', 'callback_pending', 'completed'):
                 raise schedule_store.ScheduleValidationError('无效的任务状态')
             self.send_json(200, {
-                'jobs': schedule_store.list_jobs(**params),
+                'jobs': [_public_job(self.server, job) for job in schedule_store.list_jobs(**params)],
                 'summary': schedule_store.summary_counts(),
                 'timezone': schedule_cron.resolve_timezone()[1],
             })
@@ -314,7 +325,7 @@ class ScheduleHandlers:
             )
             _notify_watch_job(self.server, job, 'created')
             self._schedule_changed()
-            self.send_json(201, {'job': job, 'next_runs': _job_preview(job), **result})
+            self.send_json(201, {'job': _public_job(self.server, job), 'next_runs': _job_preview(job), **result})
 
     def post_schedule_preview(self, path, match):
         with self._schedule_errors():
@@ -338,7 +349,7 @@ class ScheduleHandlers:
             job_id = match.group(1)
             job = _job_or_404(job_id, include_script=include_script == '1')
             self.send_json(200, {
-                'job': job, 'runs': schedule_store.list_runs(job_id, limit=limit), 'next_runs': _job_preview(job),
+                'job': _public_job(self.server, job), 'runs': schedule_store.list_runs(job_id, limit=limit), 'next_runs': _job_preview(job),
             })
 
     def put_schedule_job(self, path, match):
@@ -354,7 +365,7 @@ class ScheduleHandlers:
             job = schedule_store.update_job(job_id, payload, preflight_excerpt=excerpt, preflight_meta=meta,
                                             expected_updated_at=existing['updated_at'] if result else None)
             self._schedule_changed()
-            self.send_json(200, {'job': job, 'next_runs': _job_preview(job), **result})
+            self.send_json(200, {'job': _public_job(self.server, job), 'next_runs': _job_preview(job), **result})
 
     def post_schedule_action(self, path, match):
         with self._schedule_errors():
@@ -367,7 +378,7 @@ class ScheduleHandlers:
                     raise schedule_store.ScheduleValidationError('重投请求仅接受布尔确认字段')
                 result = self.server.scheduler_engine().redeliver_watch_callback(job_id, **payload)
                 self._schedule_changed()
-                self.send_json(202, {'job': result, 'event': result.get('pending_callback') if isinstance(result, dict) else None})
+                self.send_json(202, {'job': _public_job(self.server, result), 'event': result.get('pending_callback') if isinstance(result, dict) else None})
                 return
             elif action == 'transfer':
                 if payload.keys() - {'target_session_id', 'new_session', 'host', 'cwd'}:
@@ -388,21 +399,21 @@ class ScheduleHandlers:
                         raise schedule_store.ScheduleValidationError('转交目录必须是绝对路径')
                 result = self.server.scheduler_engine().transfer_watch_callback(job_id, **payload)
                 self._schedule_changed()
-                self.send_json(202, {'job': result, 'event': result.get('pending_callback') if isinstance(result, dict) else None})
+                self.send_json(202, {'job': _public_job(self.server, result), 'event': result.get('pending_callback') if isinstance(result, dict) else None})
                 return
             elif action == 'pause':
                 reason = payload.get('reason')
                 if payload.keys() - {'reason'} or (reason is not None and not isinstance(reason, str)):
                     raise schedule_store.ScheduleValidationError('暂停请求仅接受文本 reason')
                 job = schedule_store.pause_job(job_id, reason=reason)
-                body = {'job': job}
+                body = {'job': _public_job(self.server, job)}
             elif action == 'extend':
                 if payload.keys() - {'extend_seconds', 'extend_wakeups'}:
                     raise schedule_store.ScheduleValidationError('续期请求仅接受 extend_seconds 和 extend_wakeups')
                 job = schedule_store.extend_watch(job_id, **payload)
                 keys = ('job_id', 'status', 'expires_at', 'chain_expires_at',
                         'max_wakeups', 'remaining_wakeups', 'stalled_wakeups')
-                body = {'job': job, 'next_runs': _job_preview(job), 'extended': {key: job[key] for key in keys}}
+                body = {'job': _public_job(self.server, job), 'next_runs': _job_preview(job), 'extended': {key: job[key] for key in keys}}
             elif payload:
                 raise schedule_store.ScheduleValidationError('此操作仅接受空请求体或 {}')
             elif action == 'delete':
@@ -412,11 +423,11 @@ class ScheduleHandlers:
                 body = {'ok': True, 'deleted': True, 'job_id': job_id}
             elif action == 'resume':
                 job = schedule_store.resume_job(job_id)
-                body = {'job': job, 'next_runs': _job_preview(job)}
+                body = {'job': _public_job(self.server, job), 'next_runs': _job_preview(job)}
             else:
                 run = self.server.scheduler_engine().trigger_now(job_id)
                 self.server.bump_event_seq()
-                self.send_json(202, {'run': run, 'job': _job_or_404(job_id)})
+                self.send_json(202, {'run': run, 'job': _public_job(self.server, _job_or_404(job_id))})
                 return
             if action in {'pause', 'delete'}:
                 engine = self.server.scheduler_engine()

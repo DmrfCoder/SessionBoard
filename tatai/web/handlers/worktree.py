@@ -6,6 +6,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import threading
@@ -451,9 +452,164 @@ def is_background_turn_trigger(trigger=None, *, request_id=None, followup=None, 
     return False
 
 
+def settle_background_periodic_watch(board, session_id, *, request_id=None, final_text=None,
+                                     has_error=False, needs_human=False):
+    """Settle the exact scheduled turn before any host computes delivery/unread state.
+
+    Missing/late transcripts fail visible and are retried by the next observation.
+    The cached verdict is scoped to the request, never to the lifetime of a watch.
+    """
+    from tatai.core import schedule_engine, turn_triggers
+
+    with board.lock:
+        followup = dict(getattr(board, 'followups', {}).get(session_id) or {})
+        task = dict(getattr(board, 'sessions', {}).get(session_id) or {})
+    request_id = request_id or followup.get('client_request_id') or task.get('_periodic_watch_request_id')
+    if not request_id:
+        return {}
+    has_error = bool(has_error or task.get('last_error') or task.get('stop_requested'))
+    needs_human = bool(needs_human or _business_session_needs_human(task, task.get('team'))
+                       or task.get('_conflict_alert_unread') or task.get('_deploy_terminal_notice_unread'))
+    # Stable receipts must short-circuit before SQLite/transcript reads, including failures.
+    cached = task.get('_periodic_watch_verdict') or {}
+    if cached.get('request_id') == request_id:
+        if cached.get('is_periodic') is False:
+            return {}
+        if cached.get('is_periodic') is True:
+            needs_upgrade = ((has_error and not cached.get('settled_has_error')) or
+                             (needs_human and not cached.get('settled_needs_human')))
+            explicit_report = False
+            if final_text is not None and cached.get('quiet_noop') is True:
+                parsed = turn_triggers.parse_watch_control_tags(final_text)
+                explicit_report = (not parsed['still_waiting'] or parsed['done'] or
+                                   bool(re.search(r'<tower-(?:worktree|merge-to-main|deploy|checkpoint|question|confirm)\b',
+                                                  final_text, re.I)))
+            if not needs_upgrade and not explicit_report:
+                return cached
+    trigger = turn_triggers.load_session_triggers(
+        session_id, [request_id], data_dir=getattr(board, 'data_dir', None)).get(request_id) or {}
+    if trigger.get('kind') != 'async_watch' or trigger.get('watch_trigger') != 'periodic_check':
+        if followup.get('system_trigger_kind') != 'async_watch':
+            with board.lock:
+                current = board.sessions.get(session_id)
+                active_request = (board.followups.get(session_id) or {}).get('client_request_id')
+                if current is not None and (not active_request or active_request == request_id):
+                    current['_periodic_watch_verdict'] = dict(request_id=request_id, is_periodic=False)
+        return {}
+    started = _latest_positive_timestamp((followup.get('submitted_at'), task.get('turn_started_at'),
+                                          task.get('prompt_at')))
+    snapshot = task.get('_periodic_watch_snapshot') or {}
+    if snapshot.get('request_id') != request_id:
+        snapshot = dict(request_id=request_id, started_at=started,
+                        last_activity_at=task.get('_bg_prev_activity_at', task.get('last_activity_at')),
+                        app_unread=task.get('_bg_prev_app_unread', task.get('app_unread', False)))
+    with board.lock:
+        current = board.sessions.get(session_id)
+        active_request = (board.followups.get(session_id) or {}).get('client_request_id')
+        if active_request and active_request != request_id:
+            return {}
+        if current is not None:
+            current['_periodic_watch_snapshot'] = snapshot
+            current['_periodic_watch_request_id'] = request_id
+            current['_periodic_watch_pending_started_at'] = started
+    if final_text is None:
+        try:
+            from tatai.core.transcripts import read_raw_host_transcript
+            messages = read_raw_host_transcript(board, session_id).get('messages') or []
+            baseline = followup.get('baseline_count')
+            if isinstance(baseline, int):
+                messages = messages[baseline:]
+            else:
+                from tatai.core.turn_metrics import parse_timestamp_seconds
+                messages = [m for m in messages if m.get('request_id') == request_id or (
+                    started and (ts := parse_timestamp_seconds(m.get('timestamp'))) is not None and ts >= started)]
+            replies = [m for m in messages if m.get('role') == 'assistant' and m.get('text')]
+            final_text = next((m['text'] for m in reversed(replies) if m.get('phase') == 'final_answer'), None)
+            if final_text is None:
+                final_text = next((m['text'] for m in reversed(replies) if m.get('is_final') or
+                                   m.get('final') or m.get('channel') == 'final'), None)
+            if final_text is None and replies:
+                final_text = replies[-1]['text']
+            needs_human = bool(needs_human or turn_triggers._watch_turn_unsafe(messages))
+        except Exception:
+            _LOG.warning('Unable to read periodic watch completion for %s', session_id, exc_info=True)
+            return {}
+    settle = getattr(schedule_engine, 'settle_periodic_watch_turn', None)
+    if not callable(settle) or final_text is None:
+        return {}
+    try:
+        verdict = settle(board, session_id, request_id, final_text,
+                         has_error=has_error, needs_human=needs_human)
+    except Exception:
+        _LOG.exception('Unable to settle periodic watch completion for %s', session_id)
+        return {}
+    if verdict.get('is_periodic'):
+        verdict = dict(verdict, request_id=request_id, started_at=started,
+                       settled_has_error=bool(has_error), settled_needs_human=bool(needs_human))
+        if not verdict.get('quiet_noop') and started:
+            verdict['new_watch_created'] = bool(schedule_store.has_active_watch(session_id, created_after=started))
+        with board.lock:
+            current = board.sessions.get(session_id)
+            active_request = (board.followups.get(session_id) or {}).get('client_request_id')
+            if current is not None and (not active_request or active_request == request_id):
+                current['_periodic_watch_request_id'] = request_id
+                current['_periodic_watch_verdict'] = verdict
+                current.pop('_periodic_watch_pending_started_at', None)
+                if verdict.get('quiet_noop') and current.get('status') == 'completed':
+                    current['last_activity_at'] = snapshot.get('last_activity_at')
+                    seen = getattr(board, 'read_markers', {}).get(session_id, 0)
+                    current['app_unread'] = bool(snapshot.get('app_unread') and
+                                                (snapshot.get('last_activity_at') or 0) > seen)
+    return verdict
+
+
+def periodic_watch_view(job, *, task=None, followup=None, session_id=None, data_dir=None):
+    """Shared safe projection for the session bar and schedule API."""
+    is_periodic = getattr(schedule_store, 'is_periodic_watch', None)
+    periodic = is_periodic(job) if callable(is_periodic) else (
+        job.get('job_kind') == 'async_watch' and job.get('target_kind') == 'session_followup'
+        and job.get('schedule_kind') == 'interval')
+    if not periodic:
+        return {}
+    meta = job.get('watch_meta') or {}
+    task, followup = task or {}, followup or {}
+    request_id = followup.get('client_request_id')
+    team = task.get('team') or {}
+    running = followup.get('status') in _FOLLOWUP_RUNNING or team.get('status') == 'running'
+    trigger = followup.get('system_trigger') or {}
+    if not trigger and running and request_id and session_id:
+        from tatai.core import turn_triggers
+        trigger = turn_triggers.load_session_triggers(session_id, [request_id], data_dir=data_dir).get(request_id) or {}
+    active_check = (trigger.get('kind') == 'async_watch' and trigger.get('watch_trigger') == 'periodic_check'
+                    and trigger.get('job_id') == job.get('job_id'))
+    return dict(mode='periodic', check_count=meta.get('check_count', 0),
+                last_check_at=meta.get('last_check_at'),
+                last_check_excerpt=str(meta.get('last_check_excerpt') or '')[:240],
+                backoff_intervals=list(meta.get('backoff_intervals') or []),
+                recent_checks=[{key: check.get(key) for key in ('at', 'summary', 'outcome', 'request_id')}
+                               for check in (meta.get('recent_checks') or [])[-10:] if isinstance(check, dict)],
+                checking_now=bool(running and ((request_id and request_id == meta.get('last_check_request_id'))
+                                               or active_check or (team.get('turn_id') and
+                                               team['turn_id'] == meta.get('last_check_request_id')))))
+
+
 def watch_handoff_suppressed(task, *, watch_armed_at=None, active_watch=False, team=None,
                              turn_started_at=None) -> bool:
     """Suppress delivery when an active watch belongs to the completed turn."""
+    verdict = task.get('_periodic_watch_verdict') or {}
+    current_start = _latest_positive_timestamp((turn_started_at, task.get('turn_started_at'), task.get('prompt_at')))
+    if ('_periodic_watch_pending_started_at' in task and
+            (not current_start or not task.get('_periodic_watch_pending_started_at') or
+             current_start <= task['_periodic_watch_pending_started_at'])):
+        return False  # No explicit settled quiet receipt: never hide the turn.
+    if (verdict.get('request_id') == task.get('_periodic_watch_request_id') and verdict.get('is_periodic')
+            and (not current_start or not verdict.get('started_at') or current_start <= verdict['started_at'])):
+        if verdict.get('quiet_noop') is True:
+            return True
+        # A visible periodic report must not inherit its old timer's handoff timestamp.
+        turn_start = _latest_positive_timestamp((turn_started_at, task.get('turn_started_at'), task.get('prompt_at')))
+        return bool(verdict.get('new_watch_created') or (turn_start and any(w.get('status') == 'active' and
+            (w.get('created_at') or 0) >= turn_start for w in task.get('async_watches') or ())))
     if watch_armed_at is None and not active_watch and not session_has_active_watch(task):
         return False
     if team is None:

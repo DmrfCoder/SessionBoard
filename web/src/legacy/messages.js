@@ -1122,7 +1122,24 @@ function systemTriggerNode(item,msgKey){
   return section
 }
 
+function watchOriginBadgeNode(item){
+  if(item.role!=='assistant'||!item.watch_origin)return null;
+  const origin=item.watch_origin;
+  const badge=document.createElement('span');
+  badge.className='message-watch-origin';
+  badge.textContent=uiText('conversation.watchOrigin','守望自动检查');
+  badge.title=[origin.summary,origin.watch_trigger==='periodic_check'
+    ?uiText('conversation.watchPeriodicTrigger','定时巡检'):origin.watch_trigger].filter(Boolean).join(' · ');
+  return badge;
+}
+
 function messageNode(item,msgKey='',renderContext=null){
+  if(item.watch_silent_in_progress===true){
+    const hidden=document.createElement('section');
+    hidden.hidden=true;
+    hidden.dataset.watchSilent='true';
+    return hidden;
+  }
   if(item.role==='event'&&item.kind==='system_trigger')return systemTriggerNode(item,msgKey);
   if(item.worktree_conflict_trigger===true)return worktreeConflictTriggerNode(item);
   if(item.kind==='worktree_integration_event')return worktreeIntegrationEventNode(item);
@@ -1155,6 +1172,8 @@ function messageNode(item,msgKey='',renderContext=null){
     const summary=document.createElement('summary');
     summary.className='team-step-summary';
     decorateTeamStepSummary(summary,item);
+    const watchBadge=watchOriginBadgeNode(item);
+    if(watchBadge)summary.append(watchBadge);
     const body=document.createElement('div');
     body.className='team-step-body bubble markdown';
     const actions=document.createElement('div');
@@ -1231,6 +1250,8 @@ function messageNode(item,msgKey='',renderContext=null){
     badge.title=replySource==='cli'?uiText('conversation.replyCliTitle','由本机 CLI 回复'):uiText('conversation.replyAppTitle','由桌面端 App 回复');
     head.append(badge)
   }
+  const watchBadge=watchOriginBadgeNode(item);
+  if(watchBadge)head.append(watchBadge);
   if(item.quote){
     const badge=document.createElement('span');
     badge.className='message-context';

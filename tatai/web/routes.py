@@ -508,7 +508,7 @@ def _notify_board_changed(server):
         bump()
 
 
-def _serialize_session_watch(job):
+def _serialize_session_watch(job, *, task=None, followup=None, data_dir=None):
     """Small, stable public watch view; never expose scripts or continuation prompts."""
     meta = job.get('watch_meta') or {}
     view = {key: job.get(key) for key in (
@@ -551,6 +551,9 @@ def _serialize_session_watch(job):
     for key in ('observe_last_state', 'observe_last_verdict', 'stagnant_last_verdict'):
         if key in meta:
             view[key] = str(meta[key] or '')[:120] if key == 'observe_last_state' else meta[key]
+    from tatai.web.summary import periodic_watch_fields
+    view.update(periodic_watch_fields(job, task=task, followup=followup,
+                                     session_id=(task or {}).get('session_id'), data_dir=data_dir))
     return view
 
 
@@ -900,7 +903,9 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         # Rebuild from the authorized snapshot, including for share-guest views.
         task.pop('async_watches', None)
         if render_watches and watches.get(task['session_id']):
-            task['async_watches'] = [_serialize_session_watch(job) for job in watches[task['session_id']]]
+            task['async_watches'] = [_serialize_session_watch(job, task=task,
+                followup=server.followups.get(task['session_id']), data_dir=getattr(server, 'data_dir', None))
+                for job in watches[task['session_id']]]
         if task.get('is_repo_integrator'):
             task['supports_mid_turn_followup'] = False
             if not slim_list:

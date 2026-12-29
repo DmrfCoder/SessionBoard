@@ -30,8 +30,13 @@ _WATCH_ATTACHMENT_RE = re.compile(
     r'(?:\r?\n\r?\n)?<tower-async-watch-(status|paused)>.*?</tower-async-watch-\1>',
     re.DOTALL,
 )
+_WATCH_CONTROL_RE = re.compile(
+    r'<tower-watch-(?:still-waiting|done)\b(?:[^>\"\']|\"[^\"]*\"|\'[^\']*\')*/\s*>',
+    re.DOTALL,
+)
 _TITLE_TRIGGER_TAGS = (
     'tower-async-watch', 'tower-async-watch-status', 'tower-async-watch-paused', 'tower-schedule-run',
+    'tower-watch-still-waiting', 'tower-watch-done',
 )
 _TITLE_TRIGGER_START = re.compile(r'<(' + '|'.join(_TITLE_TRIGGER_TAGS) + r')(?=[\s>]|$)')
 _TITLE_TRIGGER_BLOCK = re.compile(_TITLE_TRIGGER_START.pattern + r'[^>]*>.*?</\1>', re.DOTALL)
@@ -170,7 +175,7 @@ def strip_reply_style(text):
 
 
 def _strip_prompt_blocks(text):
-    text = strip_reply_style(strip_visual_guidance(strip_referenced_sessions_blocks(text)))
+    text = _WATCH_CONTROL_RE.sub('', strip_reply_style(strip_visual_guidance(strip_referenced_sessions_blocks(text))))
     return _REQUEST_PREFIX_RE.sub('', _WATCH_ATTACHMENT_RE.sub('', text), count=1)
 
 
@@ -195,12 +200,13 @@ def clean_automatic_title(title):
     """Clean host-generated labels, including historical titles clipped inside the injection."""
     if not isinstance(title, str):
         return ''
+    title = _WATCH_CONTROL_RE.sub('', title)
     title = _TITLE_TRIGGER_BLOCK.sub('', title)
     if incomplete := _TITLE_TRIGGER_START.search(title):
         title = title[:incomplete.start()].rstrip()
     prefix, marker, fragment = title.rpartition('<')
     partial_tag = re.sub(r'(?:…|\.{3})$', '', fragment).rstrip()
-    if marker and partial_tag.startswith(('tower-async', 'tower-sch')) and any(
+    if marker and partial_tag.startswith(('tower-async', 'tower-sch', 'tower-watch')) and any(
         tag.startswith(partial_tag) for tag in _TITLE_TRIGGER_TAGS
     ):
         title = prefix.rstrip()

@@ -286,5 +286,166 @@ class AsyncWatchSessionsApiTests(unittest.TestCase):
                          ('observe', 'running', 'running'))
 
 
+
+
+class PeriodicWatchProjectionTests(unittest.TestCase):
+    def job(self):
+        return dict(job_id='sched_periodic', job_kind='async_watch', target_kind='session_followup',
+                    schedule_kind='interval', status='active', interval_seconds=180,
+                    watch_meta=dict(check_count=12, last_check_at=200, last_check_excerpt='审批中',
+                                    last_check_request_id='schedule_check', backoff_intervals=[180, 300, 600],
+                                    recent_checks=[dict(at=i, summary='等待', outcome='still_waiting',
+                                                        request_id=str(i), private='not public') for i in range(15)]))
+
+    def test_public_periodic_fields_and_ring_buffer(self):
+        view = routes._serialize_session_watch(self.job())
+        self.assertEqual(view['mode'], 'periodic')
+        self.assertEqual(view['backoff_intervals'], [180, 300, 600])
+        self.assertEqual((view['check_count'], view['last_check_at'], view['last_check_excerpt']), (12, 200, '审批中'))
+        self.assertEqual([c['at'] for c in view['recent_checks']], list(range(5, 15)))
+        self.assertNotIn('private', view['recent_checks'][0])
+        self.assertFalse(view['checking_now'])
+
+    def test_checking_now_exact_request_and_running_state(self):
+        for state in ('starting', 'running', 'waiting_session'):
+            view = summary.periodic_watch_fields(self.job(), followup=dict(
+                status=state, client_request_id='schedule_check'))
+            self.assertTrue(view['checking_now'])
+        for state, request in (('completed', 'schedule_check'), ('running', 'other')):
+            self.assertFalse(summary.periodic_watch_fields(self.job(), followup=dict(
+                status=state, client_request_id=request))['checking_now'])
+        self.assertTrue(summary.periodic_watch_fields(self.job(), task=dict(
+            team=dict(status='running', turn_id='schedule_check')))['checking_now'])
+
+    def test_pre_ack_checking_now_uses_exact_periodic_trigger(self):
+        job = self.job()
+        fstate = dict(status='running', client_request_id='next_check', system_trigger=dict(
+            kind='async_watch', watch_trigger='periodic_check', job_id=job['job_id']))
+        self.assertTrue(summary.periodic_watch_fields(job, followup=fstate)['checking_now'])
+        fstate['system_trigger']['job_id'] = 'other'
+        self.assertFalse(summary.periodic_watch_fields(job, followup=fstate)['checking_now'])
+
+    def test_periodic_verdict_overrides_old_watch_for_direct_and_team(self):
+        from tatai.web.handlers import worktree
+        for team in (None, dict(enabled=True, last_turn_outcome='awaiting_async')):
+            for quiet in (True, False):
+                with self.subTest(team=team, quiet=quiet):
+                    task = dict(status='completed', prompt_at=200, _periodic_watch_request_id='check',
+                                _periodic_watch_verdict=dict(is_periodic=True, request_id='check',
+                                                            quiet_noop=quiet, started_at=200),
+                                async_watches=[dict(status='active', created_at=100, handoff_at=300)])
+                    self.assertEqual(worktree.silent_background_watch_handoff(
+                        task, is_background_turn=True, team=team, active_watch=True, watch_armed_at=300), quiet)
+
+    def test_quiet_verdict_is_fail_visible_for_error_question_stop_and_deploy(self):
+        from tatai.web.handlers import worktree
+        task = dict(status='completed', _periodic_watch_request_id='check',
+                    _periodic_watch_verdict=dict(is_periodic=True, request_id='check', quiet_noop=True))
+        for fields in (dict(last_error='故障'), dict(needs_input=True), dict(stop_requested=True),
+                       dict(_deploy_terminal_notice_unread=True), dict(_conflict_alert_unread=True)):
+            self.assertFalse(worktree.silent_background_watch_handoff(
+                dict(task, **fields), is_background_turn=True))
+        self.assertFalse(worktree.silent_background_watch_handoff(task, is_background_turn=True, has_error=True))
+
+    def test_new_watch_allows_silent_handoff_but_stale_verdict_does_not(self):
+        from tatai.web.handlers import worktree
+        task = dict(status='completed', prompt_at=200, _periodic_watch_request_id='check',
+                    _periodic_watch_verdict=dict(is_periodic=True, request_id='check', quiet_noop=False,
+                                                started_at=200),
+                    async_watches=[dict(status='active', created_at=210)])
+        self.assertTrue(worktree.silent_background_watch_handoff(task, is_background_turn=True))
+        task.update(prompt_at=500, async_watches=[])
+        task['_periodic_watch_verdict']['quiet_noop'] = True
+        self.assertFalse(worktree.silent_background_watch_handoff(task, is_background_turn=True))
+
+
+
+
+class PeriodicTeamSettlementTests(unittest.TestCase):
+    from tests.test_watch_unread_precision import WatchUnreadPrecisionTests as _Fixture
+    setUp = _Fixture.setUp
+    watch = _Fixture.watch
+
+    def test_quiet_team_pass_skips_gate_review_distill_and_preserves_unread(self):
+        from tests.test_watch_unread_precision import SID as team_sid
+        from tatai.core import schedule_engine, team_orchestrator as orchestrator, teams, turn_triggers, goal_ledger
+        from unittest.mock import Mock
+        import threading
+        job = self.watch()
+        self.task['app_unread'] = True
+        trigger = turn_triggers.build_async_watch_trigger(
+            job, {}, prompt='检查审批状态', context={'watch_trigger': 'periodic_check'})
+        worker = Mock(return_value=('<tower-watch-still-waiting summary="审批中"/>', team_sid))
+        with patch.object(schedule_engine, 'settle_periodic_watch_turn', create=True,
+                          return_value=dict(is_periodic=True, quiet_noop=True, done=False)) as settle, \
+             patch.object(orchestrator, '_audit_closing_reply') as gate, \
+             patch.object(orchestrator, '_maybe_schedule_async_code_review') as review, \
+             patch.object(goal_ledger, 'schedule_distill') as distill:
+            orchestrator.start_team_turn(self.board, team_sid, prompt='检查审批状态',
+                                         system_trigger=trigger, worker_executor=worker)
+            for thread in threading.enumerate():
+                if thread.name == f'team-orch-{team_sid[:8]}':
+                    thread.join(timeout=6)
+                    self.assertFalse(thread.is_alive())
+        self.assertEqual(worker.call_count, 1)
+        self.assertIn('单角色', worker.call_args.args[2])
+        settle.assert_called_once()
+        gate.assert_not_called()
+        review.assert_not_called()
+        distill.assert_not_called()
+        state = teams.get_team_session(team_sid)['state']
+        self.assertEqual(state['last_turn_outcome'], 'awaiting_async', state.get('last_error'))
+        self.assertEqual(self.task['last_activity_at'], self.at)
+        self.assertTrue(self.task['app_unread'])
+
+    def test_visible_periodic_team_report_marks_unread_with_old_watch(self):
+        from tests.test_watch_unread_precision import SID as team_sid
+        from tatai.core import schedule_engine, team_orchestrator as orchestrator, teams, turn_triggers
+        from unittest.mock import Mock
+        import threading
+        job = self.watch()
+        trigger = turn_triggers.build_async_watch_trigger(
+            job, {}, prompt='检查审批状态', context={'watch_trigger': 'periodic_check'})
+        worker = Mock(return_value=('审批通过，已推进下发。', team_sid))
+        with patch.object(schedule_engine, 'settle_periodic_watch_turn', create=True,
+                          return_value=dict(is_periodic=True, quiet_noop=False, done=False)):
+            orchestrator.start_team_turn(self.board, team_sid, prompt='检查审批状态',
+                                         system_trigger=trigger, worker_executor=worker)
+            for thread in threading.enumerate():
+                if thread.name == f'team-orch-{team_sid[:8]}':
+                    thread.join(timeout=6)
+                    self.assertFalse(thread.is_alive())
+        state = teams.get_team_session(team_sid)['state']
+        self.assertEqual(state['last_turn_outcome'], 'completed', state.get('last_error'))
+        self.assertTrue(self.task['app_unread'])
+        self.assertGreater(self.task['last_activity_at'], self.at)
+
+
+
+
+class PeriodicSessionHTTPProjectionTests(unittest.TestCase):
+    setUp = AsyncWatchSessionsApiTests.setUp
+    request = AsyncWatchSessionsApiTests.request
+    sessions = AsyncWatchSessionsApiTests.sessions
+    watch = AsyncWatchSessionsApiTests.watch
+
+    def test_session_list_exposes_live_periodic_check_and_recent_history(self):
+        job = self.watch()
+        periodic = dict(job, schedule_kind='interval', watch_meta=dict(
+            check_count=2, last_check_request_id='schedule_live', last_check_at=100,
+            last_check_excerpt='审批中', backoff_intervals=[180, 300, 600],
+            recent_checks=[dict(at=100, summary='审批中', outcome='still_waiting', request_id='schedule_live')]))
+        self.server.followups[SID] = dict(status='running', client_request_id='schedule_live')
+        with patch.object(schedule_store, 'list_watches_by_session', return_value={SID: [periodic]}):
+            status, _, rows = self.sessions()
+        self.assertEqual(status, 200)
+        watch = next(row for row in rows if row['session_id'] == SID)['async_watches'][0]
+        self.assertEqual(watch['mode'], 'periodic')
+        self.assertTrue(watch['checking_now'])
+        self.assertEqual(watch['check_count'], 2)
+        self.assertEqual(watch['backoff_intervals'], [180, 300, 600])
+        self.assertEqual(watch['recent_checks'][0]['summary'], '审批中')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1952,6 +1952,11 @@ class Board(ThreadingHTTPServer):
                 followup = {}
             same_turn = event != 'task_started' or bool(followup) or task.get('turn_id') == turn_id
             turn_kind = _single_model_turn_kind(self, session_id, followup, task if same_turn else None)
+        if continuation_root is None and not team_active and event in {'task_complete', 'turn_aborted'}:
+            worktree.settle_background_periodic_watch(
+                self, session_id, has_error=event != 'task_complete',
+                needs_human=_followup_needs_attention(followup),
+            )
         if continuation_root is None and event == 'task_complete':
             watch_armed_at = schedule_store.session_watch_armed_at(session_id)
         if continuation_root is None and event in {'task_complete', 'turn_aborted'}:
@@ -2102,6 +2107,12 @@ class Board(ThreadingHTTPServer):
                     self, session_id, pending_followup,
                     completed=values['status'] == 'completed' and not values.get('stopped'),
                 )
+        if values.get('status') in {'completed', 'failed'} and not preserve_task_status:
+            worktree.settle_background_periodic_watch(
+                self, session_id, request_id=cli_request_id,
+                has_error=bool(values.get('error') or values.get('stopped') or values.get('status') == 'failed'),
+                needs_human=_followup_needs_attention(values),
+            )
         with self.lock:
             state = self.followups.get(session_id)
             if state is None or (cli_request_id and state.get('client_request_id') != cli_request_id):
