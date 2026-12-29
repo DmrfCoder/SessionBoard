@@ -116,7 +116,7 @@ class PublisherTest(unittest.TestCase):
         self.source.owners.clear()
         self.reads = Counter()
         self.payloads = {'board:sessions': {'sessions': [
-            {'session_id': SID, 'status': 'running'}, {'session_id': SID2, 'status': 'idle'}],
+            {'session_id': SID, 'status': 'running'}, {'session_id': SID2, 'status': 'idle', 'unread': True}],
             'sessions_rev': '1', 'board_seq': 0}, 'board:summary': {'count': 2},
             'board:approvals': {'approvals': []},
             'share:session': {'session': {'session_id': SID}},
@@ -637,6 +637,21 @@ class PublisherTest(unittest.TestCase):
                                         max_hot_sessions=8).max_hot_sessions, 8)
         self.assertEqual(BrokerPublisher(self.source, self.board, self.temp.name, 'token',
                                         max_hot_sessions=100).max_hot_sessions, 32)
+
+    def test_hot_only_prewarms_active_or_unread_sessions(self):
+        states = [dict(status=status) for status in ('running', 'starting', 'launching')]
+        states += [dict(status='idle', **{flag: True})
+                   for flag in ('needs_input', 'needs_approval', 'awaiting', 'unread')]
+        states += [dict(status='completed', unread=True), dict(status='idle'),
+                   dict(status='completed', unread=False), dict(status='failed')]
+        rows = [dict(state, session_id='00000000-0000-0000-0000-%012d' % i)
+                for i, state in enumerate(states)]
+        self.payloads['board:sessions'] = {'sessions': rows, 'sessions_rev': 'hot'}
+        self.demand('board:sessions')
+        self.publisher.flush_once()
+        chosen = {self.channel.topics[tid].name for tid in self.channel.hot}
+        self.assertEqual(chosen, {'session:' + row['session_id'] + ':messages' for row in rows[:8]})
+        self.assertFalse(any(self.reads['session:' + row['session_id'] + ':messages'] for row in rows[8:]))
 
     def test_integrator_index_and_cold_disk_and_ledger_resolution(self):
         sid3 = '00000000-0000-0000-0000-000000000003'

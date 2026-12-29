@@ -596,8 +596,11 @@ class BrokerPublisher:
                 self._metrics['bytes'] += len(blob)
                 if topic.name == 'board:sessions':
                     rows = payload.get('sessions', [])
-                    hot = sorted(rows, key=lambda row: (bool(row.get('needs_input') or row.get('needs_approval')),
-                                 row.get('status') in {'running', 'starting'}, bool(row.get('unread')),
+                    hot = sorted((row for row in rows if row.get('status') in {'running', 'starting', 'launching'}
+                                  or row.get('needs_input') or row.get('needs_approval') or row.get('awaiting')
+                                  or row.get('unread')),
+                                 key=lambda row: (bool(row.get('needs_input') or row.get('needs_approval') or row.get('awaiting')),
+                                 row.get('status') in {'running', 'starting', 'launching'}, bool(row.get('unread')),
                                  row.get('last_activity_at') or row.get('updated_at') or 0), reverse=True)
                     completed = sorted((r for r in rows if r.get('status') == 'completed' and r.get('unread')),
                                        key=lambda r: r.get('last_activity_at') or r.get('updated_at') or 0,

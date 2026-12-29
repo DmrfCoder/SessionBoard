@@ -173,7 +173,10 @@ test('remote running prefetch cools down by session and scope, with immediate co
   task.status = 'completed';
   task.content_stamp = 'completed';
   await scope.prefetchConversations(['s2']);
-  assert.equal(requests.length, 5);
+  assert.equal(requests.length, 4, 'read completion does not trigger background prefetch');
+  task.unread = true;
+  await scope.prefetchConversations();
+  assert.equal(requests.length, 5, 'unread completion immediately bypasses running cooldown');
   task.status = 'running';
   task.unread = true;
   task.content_stamp = 'unread';

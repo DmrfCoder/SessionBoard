@@ -63,7 +63,7 @@ from tatai.core.convergence_guard import (
     receipts_have_failure_signal as _receipts_have_failure_signal,
     review_slice_key as _review_slice_key,
     stall_trace_entry as _stall_trace_entry,
-    step_changed_files as _step_changed_files,
+    step_changed_files as _raw_step_changed_files,
     step_evidence_keys as _step_evidence_keys,
     step_has_stall_signal as _step_has_stall_signal,
     step_status_and_progress as _step_status_and_progress,
@@ -1780,9 +1780,21 @@ def _tracked_doc_fetch_changes(changed, before, after):
             yield path
 
 
+def _delivery_blocker_fields(kind, summary, items):
+    return {'blocker_kind': kind, 'blocker_summary': summary or '', 'blocker_items': list(items or [])}
+
+
+def _step_changed_files(result, *, scoped=False, cwd=None):
+    """Defensively sanitize old ledger entries at every orchestration consumer."""
+    return [path for path in _raw_step_changed_files(result, scoped=scoped, cwd=cwd)
+            if not team_policy.is_ephemeral_temp_path(path)]
+
+
 def _collect_external_changes(cwd, roots, before, trajectory, *, tracked_doc_fetch=None):
     changes = {}
     for root, scopes in roots.items():
+        if team_policy.is_ephemeral_temp_path(root):
+            continue
         after = _snapshot_workspace_files(root, scope_paths=scopes, external_scope=True)
         scoped = _filter_files_by_scope(_diff_workspace_snapshots(before[root], after), scopes, fallback=False)
         if tracked_doc_fetch is not None:
@@ -1792,10 +1804,11 @@ def _collect_external_changes(cwd, roots, before, trajectory, *, tracked_doc_fet
             )
         for entry in scoped:
             path = _external_path(cwd, os.path.join(root, entry.removesuffix(_DELETION_SUFFIX)))
-            if path:
+            if path and not team_policy.is_ephemeral_temp_path(path):
                 changes[path] = path + (_DELETION_SUFFIX if entry.endswith(_DELETION_SUFFIX) else '')
     for path in trajectory.get('external_edited_paths', ()):
-        changes.setdefault(path, path)
+        if not team_policy.is_ephemeral_temp_path(path):
+            changes.setdefault(path, path)
     return list(changes.values())
 
 
@@ -2046,17 +2059,37 @@ def _git_changed_files_between(cwd, base_ref, target_ref='HEAD') -> list[str]:
         return []
     if (target_ref == 'HEAD' and base_ref == current_head) or base_ref == target_ref:
         return []
-    proc = _run_readonly_git(cwd, ['diff', '--name-only', f'{base_ref}..{target_ref}'])
-    if proc is None or proc.returncode != 0:
+    def paths(args):
+        proc = _run_readonly_git(cwd, args)
+        if proc is None or proc.returncode != 0:
+            return []
+        return [path for line in (proc.stdout or '').splitlines()
+                if (path := _unquote_git_path(line)) and not team_policy.is_ephemeral_temp_path(path)]
+
+    ancestor = _run_readonly_git(cwd, ['merge-base', '--is-ancestor', base_ref, target_ref])
+    merges = (_run_readonly_git(cwd, ['rev-list', '--merges', '--first-parent', f'{base_ref}..{target_ref}'])
+              if ancestor is not None and ancestor.returncode == 0 else None)
+    if merges is None or merges.returncode != 0 or not (merges.stdout or '').strip():
+        return list(dict.fromkeys(paths(['diff', '--name-only', f'{base_ref}..{target_ref}'])))
+    history = _run_readonly_git(cwd, ['rev-list', '--parents', '--first-parent', f'{base_ref}..{target_ref}'])
+    if history is None or history.returncode != 0:
         return []
-    out = []
-    seen = set()
-    for line in (proc.stdout or '').splitlines():
-        path = _unquote_git_path(line)
-        if path and path not in seen:
-            seen.add(path)
-            out.append(path)
-    return out
+    changed = []
+    for line in (history.stdout or '').splitlines():
+        commit, *parents = line.split()
+        if len(parents) < 2:
+            changed.extend(paths(['diff-tree', '--no-commit-id', '--name-only', '-r', '--root', commit]))
+            continue
+        changed.extend(paths(['diff-tree', '--cc', '--no-commit-id', '--name-only', '-r', commit]))
+        for other in parents[1:]:
+            mb = _run_readonly_git(cwd, ['merge-base', parents[0], other])
+            if mb is None or mb.returncode != 0 or not (mb.stdout or '').strip():
+                continue
+            base = mb.stdout.strip()
+            ours = paths(['diff', '--name-only', f'{base}..{parents[0]}'])
+            theirs = set(paths(['diff', '--name-only', f'{base}..{other}']))
+            changed.extend(path for path in ours if path in theirs)
+    return list(dict.fromkeys(changed))
 
 
 def _hash_file_sha256(full_path, *, max_bytes=_SNAPSHOT_MAX_FILE_BYTES):
@@ -2302,7 +2335,7 @@ def _turn_changed_files_since(root_sid, since_seq, *, scope_paths=None, cwd=None
                 norm_path = (teams.canonicalize_workspace_path(
                     path, cwd=cwd, preserve_deletion_suffix=True,
                 ) if cwd else path)
-                if norm_path and norm_path not in seen:
+                if norm_path and norm_path not in seen and not team_policy.is_ephemeral_temp_path(norm_path):
                     seen.add(norm_path)
                     collected.append(norm_path)
     if base_ref and cwd:
@@ -11163,7 +11196,9 @@ def _audit_closing_reply(
     closing_files = _step_changed_files(result, cwd=cwd)
     current_replies = [entry for entry in entries if entry['entry_kind'] == 'role_reply']
     attributed_changed_files = list(dict.fromkeys([
-        *closing_files, *(path for entry in current_replies for path in _step_changed_files(entry['meta'], cwd=cwd)),
+        *(path for path in closing_files if not team_policy.is_ephemeral_temp_path(path)),
+        *(path for entry in current_replies for path in _step_changed_files(entry['meta'], cwd=cwd)
+          if not team_policy.is_ephemeral_temp_path(path)),
     ]))
     current_head = _git_head_sha(cwd)
     turn_committed = bool(
@@ -15110,6 +15145,8 @@ def _run_dynamic_flow(
                     if has_delivery_tag:
                         checkpoint = dict(checkpoint_progress(), kind='deterministic_gate_pause',
                             checkpoint_id=uuid.uuid4().hex[:12], reason=deterministic_audit['summary'],
+                            **_delivery_blocker_fields('deterministic_gate', deterministic_audit['summary'],
+                                deterministic_audit.get('hard_issues') or []),
                             pending_instruction=rework, dynamic_resume_role_id=current_role['id'],
                             next_role_id=current_role['id'], next_role_mention=current_role.get('mention') or '')
                         return _record_dynamic_pause_checkpoint(board, root_sid, checkpoint,
@@ -15139,8 +15176,13 @@ def _run_dynamic_flow(
                 runtime_bridge.settle_review_schedule(root_sid, res)
                 delivery_allowed, delivery_reason = runtime_bridge.closing_delivery_gate(res)
                 if not delivery_allowed:
+                    review_state = (((teams.get_team_session(root_sid) or {}).get('state') or {})
+                                    .get('async_review_state')) or {}
                     checkpoint = dict(checkpoint_progress(), kind='orchestration_review_required',
                         checkpoint_id=uuid.uuid4().hex[:12], reason=delivery_reason,
+                        **_delivery_blocker_fields('orchestration_review', delivery_reason,
+                            res.get('review_blocker_items') or review_state.get('findings')
+                            or review_state.get('checked_files') or []),
                         pending_instruction='请完成独立审查并修复阻塞项后再次提交结构化回执',
                         dynamic_resume_role_id=current_role['id'],
                         next_role_id=current_role['id'],

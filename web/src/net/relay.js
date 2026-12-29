@@ -270,6 +270,9 @@ async function brokerRead(connection, path, signal, init = {}) {
     const sid = data?.session?.session_id ?? data?.session_id;
     if (sid !== route.shareSid) return null; // Never map a different session onto a shared plaintext mirror.
   }
+  const expectedStamp = route.messages && typeof init?.expectedStamp === 'string' ? init.expectedStamp : '';
+  if (expectedStamp && broker.isTopicLive(route.topic) && broker.getCachedJson(route.topic) !== undefined
+    && broker.getCachedJson(route.topic)?.stamp !== expectedStamp) return null;
   if (route.sid && route.messages && !isBackground) await abortable(broker.watchSession(route.sid), signal);
   const data = await abortable(read(route.topic), signal);
   if (signal?.aborted) throw abortError(signal);
@@ -278,6 +281,7 @@ async function brokerRead(connection, path, signal, init = {}) {
   if (connection.broker !== broker || !broker.hasGrant(scope) || !broker.isTopicLive(route.topic)) return null;
   let json = route.field ? data?.[route.field] : data;
   if (json === undefined || json === null) return null;
+  if (expectedStamp && json?.stamp !== expectedStamp) return null;
   if (route.messages && !Array.isArray(json)) {
     const params = route.params, cachedWs = json.window_start ?? json.start ?? 0;
     const cachedTotal = json.total ?? cachedWs + json.messages.length;

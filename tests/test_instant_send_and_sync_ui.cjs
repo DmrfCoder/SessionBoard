@@ -816,43 +816,52 @@ test('pointerdown starts a delta read that the click reuses while keeping cached
   assert.equal(h.getEl('sync-state').hidden, true);
 });
 
-test('refresh starts three concurrent reads for changed and unread completed tasks and catches changes during a batch', async () => {
+test('refresh caches held unread and active sessions, skips sleeping history and catches completion during a batch', async () => {
   const task = (session_id, status, content_stamp, last_activity_at, unread = false) =>
     ({session_id, status, content_stamp, last_activity_at, unread});
   const running = task(SID_B, 'running', 'b1', 50);
   const unread = task(SID_C, 'completed', 'c1', 40, true);
-  const transitioned = task(SID_A, 'completed', 'a2', 20);
-  const updated = task(SID_D, 'completed', 'd2', 30);
-  let sessions = [running, unread, transitioned, updated];
-  const pending = new Map();
-  let onFirstBatchStarted;
-  const firstBatchStarted = new Promise((resolve) => { onFirstBatchStarted = resolve; });
+  const sleeping = [task(SID_A, 'completed', 'a2', 20), task(SID_D, 'completed', 'd2', 30)];
+  let sessions = [running, unread, ...sleeping];
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
   const h = createFullBoardFixture({
-    initialTasks: [running, unread, {...transitioned, status: 'running', content_stamp: 'a1'}, {...updated, content_stamp: 'd1'}],
-    fetchHandler: async (url) => {
+    initialTasks: [running, unread, {...sleeping[0], status: 'running', content_stamp: 'a1'}, {...sleeping[1], content_stamp: 'd1'}],
+    fetchHandler: async url => {
       if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) return boardReply({sessions});
       const id = url.split('/')[3];
-      const requested = sessions.find((entry) => entry.session_id === id);
-      if (id !== SID_B) {
-        await new Promise((resolve) => {
-          pending.set(id, resolve);
-          if (pending.size === 3) onFirstBatchStarted();
-        });
-      }
-      return boardReply({messages: [], revision: 1, stamp: requested.content_stamp});
+      const stamp = sessions.find(entry => entry.session_id === id)?.content_stamp;
+      if (url.includes('/messages')) await gate;
+      return boardReply({messages: [], revision: 1, stamp});
     },
   });
-  const messageIds = () => h.requests.filter((request) => request.url.includes('/messages')).map((request) => request.url.split('/')[3]);
-  await h.scope.refreshOnce();
-  await firstBatchStarted;
-  assert.deepEqual(messageIds(), [SID_D, SID_A, SID_C], 'changed and unread completed sessions fill the three slots before running');
+  const messageIds = () => h.requests.filter(request => request.url.includes('/messages')).map(request => request.url.split('/')[3]);
+  const settleUntil = async predicate => {
+    for (let i = 0; i < 30 && !predicate(); i++) await new Promise(setImmediate);
+    assert.ok(predicate(), 'background work must settle without an unbounded wait');
+  };
+  try {
+    await h.scope.refreshOnce();
+    await settleUntil(() => messageIds().includes(SID_C) && messageIds().includes(SID_B));
+    assert.equal(h.scope.tasks.find(t => t.session_id === SID_C).unread, false);
+    assert.equal(h.scope.tasks.find(t => t.session_id === SID_C)._unreadPrefetchHeld, true);
+    assert.equal(h.scope.messageCache.peek(SID_C), null);
+    assert.ok(h.scope.tasks.filter(t => t._unreadPrefetchHeld).length <= 2);
+    assert.ok(!messageIds().includes(SID_A) && !messageIds().includes(SID_D), 'read completions never join background prefetch');
 
-  sessions = [{...running, status: 'completed', content_stamp: 'b2'}, ...sessions.slice(1)];
-  await h.scope.refreshOnce();
-  for (const id of [SID_D, SID_A, SID_C]) pending.get(id)();
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(messageIds(), [SID_D, SID_A, SID_C, SID_B]);
-  assert.equal(h.scope.messageCache.peek(SID_B)?.stamp, 'b2');
+    sessions = [{...running, status: 'completed', content_stamp: 'b2', unread: true}, unread, ...sleeping];
+    await h.scope.refreshOnce();
+    await settleUntil(() => h.scope.tasks.find(t => t.session_id === SID_B)?._unreadPrefetchHeld === true);
+    assert.equal(h.scope.tasks.find(t => t.session_id === SID_B).unread, false);
+    assert.equal(h.scope.tasks.filter(t => t._unreadPrefetchHeld).length, 2);
+  } finally {
+    release();
+  }
+  await settleUntil(() => h.scope.messageCache.peek(SID_B)?.stamp === 'b2'
+    && h.scope.messageCache.peek(SID_C)?.stamp === 'c1' && !h.scope.prefetching
+    && h.scope.tasks.every(t => !('_unreadPrefetchHeld' in t)));
+  for (const id of [SID_B, SID_C]) assert.equal(h.scope.tasks.find(t => t.session_id === id).unread, true);
+  assert.ok(!messageIds().includes(SID_A) && !messageIds().includes(SID_D));
 });
 
 test('Mobile cross-device flow renders pending outbox immediately and bounds the wait for slow IndexedDB', async () => {
@@ -945,8 +954,9 @@ test('Mobile cross-device flow renders pending outbox immediately and bounds the
   const prefetchedSids = h.requests
     .filter((r) => r.url.includes('/messages'))
     .map((r) => r.url.split('/')[3]);
-  assert.equal(prefetchedSids.length, 4, 'the batch warms all four stale sessions');
-  assert.deepEqual(prefetchedSids, [SID_C, SID_A, SID_B, SID_D], 'unread completed first, then active and history');
+  assert.equal(prefetchedSids.length, 3, 'only unread and active sessions are prefetched');
+  assert.deepEqual([...prefetchedSids].sort(), [SID_C, SID_A, SID_B].sort(), 'independent unread and active workers only fetch eligible sessions');
+  assert.ok(!prefetchedSids.includes(SID_D), 'sleeping read history is not prefetched');
   assert.ok(prefetchedSids.includes(SID_A), 'must prefetch running/pending_outbox session even when unread===false');
   assert.ok(prefetchedSids.includes(SID_B), 'must prefetch running session even when unread===false');
   assert.ok(prefetchedSids.includes(SID_C), 'must prefetch unread session');

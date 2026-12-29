@@ -191,7 +191,12 @@ function saveSessionListSnapshot(installedHosts=null){
   let list=typeof teamGateSnapshotTasks==='function'?teamGateSnapshotTasks(tasks):tasks;
   if(typeof archiveSnapshotTasks==='function')list=archiveSnapshotTasks(list);
   else if(typeof confirmedReadSnapshot==='function')list=list.map(task=>confirmedReadSnapshot(task));
-  list=list.filter(task=>task&&!task.is_draft_creating);
+  list=list.filter(task=>task&&!task.is_draft_creating).map(task=>{
+    if(!task._unreadPrefetchHeld)return task;
+    const snapshot={...task,unread:true};
+    delete snapshot._unreadPrefetchHeld;
+    return snapshot;
+  });
   boardSnapshotCache.save(typeof activeComputerScope==='function'?activeComputerScope():'',{tasks:list,selected,installedHosts});
 }
 
@@ -306,6 +311,8 @@ async function refreshOnce(expectedEpoch,{visibleOnly=false,forceIncludeArchived
     if(typeof syncScopedSessionReads==='function')syncScopedSessionReads();
     tasks=typeof applySessionListOverrides==='function'?applySessionListOverrides(rawSessions,{startedAt}):rawSessions;
     if(typeof applySessionListOverrides!=='function'&&typeof applyMarkedReadStamps==='function')tasks=applyMarkedReadStamps(tasks,undefined,true,startedAt);
+    if(typeof applyUnreadPrefetchHolds==='function')tasks=applyUnreadPrefetchHolds(tasks,{authoritative:true});
+    if(typeof kickUnreadPrefetchHolds==='function')kickUnreadPrefetchHolds();
     if(typeof applyPendingNewSessions==='function')tasks=applyPendingNewSessions(tasks);
     if(typeof hydrateTasksWithTeamDetails==='function')hydrateTasksWithTeamDetails(tasks);
     if(typeof applyPendingTeamGateRulings==='function')tasks=applyPendingTeamGateRulings(tasks,myEpoch);

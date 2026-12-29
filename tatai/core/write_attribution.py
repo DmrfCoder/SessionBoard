@@ -13,7 +13,7 @@ import antigravity_sessions
 import claude_sessions
 import cli_continuations
 
-from tatai.core import teams
+from tatai.core import team_policy, teams
 from tatai.core.transcripts import read_raw_host_transcript
 from tatai.core.turn_metrics import parse_timestamp_seconds
 
@@ -39,6 +39,7 @@ def _relative_path(cwd, value):
 def _external_path(cwd, value):
     if not cwd or not isinstance(value, str) or not value or '\0' in value:
         return None
+    value = team_policy.normalize_changed_path(value)
     if not (os.path.isabs(value) or value.startswith('~') or '..' in value.split(os.sep)):
         return None
     expanded = os.path.expanduser(value)
@@ -46,6 +47,8 @@ def _external_path(cwd, value):
         return None
     root = os.path.realpath(cwd)
     path = os.path.realpath(os.path.join(root, expanded))
+    if team_policy.is_ephemeral_temp_path(path):
+        return None
     return path if os.path.commonpath((root, path)) != root else None
 
 
@@ -590,7 +593,8 @@ def inspect_step_tool_trajectory(board, worker_sid, *, baseline_count=0, cwd='')
                     if paths:
                         trajectory['edited_basenames'].add(os.path.basename(path))
                 elif external := _external_path(cwd, value):
-                    external_edits[external] = None
+                    if not team_policy.is_ephemeral_temp_path(external):
+                        external_edits[external] = None
         else:
             trajectory['has_unknown_writer'] = True
 

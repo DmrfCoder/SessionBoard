@@ -1469,6 +1469,18 @@ class _PeerWorker:
                     parsed = urlsplit(path_with_query)
                     params = parse_qs(parsed.query, keep_blank_values=True)
                     if topic.endswith(':messages') and isinstance(doc, dict):
+                        sid = topic[len('session:'):-len(':messages')] if topic.startswith('session:') else None
+                        mirror = self._sessions_mirror or {}
+                        row = mirror.get('rows_by_id', {}).get(sid) or {}
+                        expected_stamp = row.get('content_stamp')
+                        if not expected_stamp and sid:
+                            board = self._broker_topics.get('board:sessions', {}).get('doc') or {}
+                            row = next((r for r in board.get('sessions', [])
+                                        if isinstance(r, dict) and r.get('session_id') == sid), {})
+                            expected_stamp = row.get('content_stamp')
+                        if expected_stamp and doc.get('stamp') != expected_stamp:
+                            doc = None
+                    if topic.endswith(':messages') and isinstance(doc, dict):
                         cached_ws = (doc.get('window_start') if doc.get('window_start') is not None
                                      else doc.get('start', 0))
                         messages = doc.get('messages')

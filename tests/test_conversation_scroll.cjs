@@ -809,3 +809,48 @@ test('分页边界合并替换首条正文时，回退到第二条存活可见�
   assert.equal(h.view.scrollTop,920);
   assert.equal(h.c.isFollowing(),false);
 });
+
+test('折叠后不足一屏自动补页最多三次，新选中重置预算',()=>{
+  const h=windowRenderFixture(),s=h.scope,frames=[];
+  s.conversation.scrollHeight=400;s.conversation.clientHeight=500;
+  s.$=id=>id==='conversation'?s.conversation:null;
+  s.requestAnimationFrame=fn=>frames.push(fn);
+  let reads=0;s.requestOlderConversationMessages=()=>reads++;
+  for(let i=0;i<5;i++){s.renderConversation();while(frames.length)frames.shift()();}
+  assert.equal(reads,3);
+  s.selectionGeneration++;s.renderConversation();while(frames.length)frames.shift()();
+  assert.equal(reads,4);
+});
+test('自动补页尊重视口保护、移动端零高度、失败与会话切换',()=>{
+  const h=windowRenderFixture(),s=h.scope,frames=[];
+  s.$=id=>id==='conversation'?s.conversation:null;s.requestAnimationFrame=fn=>frames.push(fn);
+  let reads=0;s.requestOlderConversationMessages=()=>reads++;
+  const flush=()=>{while(frames.length)frames.shift()();};
+  s.conversation.scrollHeight=400;s.conversation.clientHeight=500;
+  s.scheduleAutoOlderBackfill(true);flush();assert.equal(reads,0);
+  s.conversation.clientHeight=0;s.scheduleAutoOlderBackfill();flush();assert.equal(reads,0);
+  s.conversation.clientHeight=500;s.olderMessagesError='failed';s.scheduleAutoOlderBackfill();flush();assert.equal(reads,0);
+  s.olderMessagesError='';s.syncFailed=true;s.scheduleAutoOlderBackfill();flush();assert.equal(reads,0);
+  s.syncFailed=false;s.scheduleAutoOlderBackfill();s.selected='different';flush();assert.equal(reads,0);
+});
+
+
+test('prependOlder 全折叠历史页保留正文视口仍继续补至三页上限',()=>{
+  const h=windowRenderFixture(),s=h.scope,frames=[];
+  s.conversation.scrollHeight=400;s.conversation.clientHeight=500;
+  s.$=id=>id==='conversation'?s.conversation:null;
+  s.requestAnimationFrame=fn=>frames.push(fn);
+  let reads=0;s.requestOlderConversationMessages=()=>reads++;
+  const flush=()=>{while(frames.length)frames.shift()();};
+  s.renderConversation();flush();assert.equal(reads,1);
+  s.renderWorktreeConflictProcess=(_steps,body)=>body[0];
+  for(let i=0;i<4;i++){
+    s.serverMessages.unshift({role:'assistant',phase:'final_answer',worktree_conflict_child:true,text:'编排过程 '+i});
+    s.serverWindowStart--;
+    s.renderConversation({prependOlder:true});
+    assert.equal(vm.runInContext('lastConversationRender.preserveViewport',s),true);
+    flush();
+  }
+  assert.equal(reads,3);
+  s.scheduleAutoOlderBackfill(true);flush();assert.equal(reads,3);
+});

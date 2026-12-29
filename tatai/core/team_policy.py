@@ -1,7 +1,9 @@
 """Canonical team routing, risk classification, and deterministic auto-chain policy kernel."""
 from __future__ import annotations
 
+import os
 import re
+import tempfile
 from typing import Any, Callable
 
 import app_server_bridge
@@ -150,6 +152,37 @@ def normalize_changed_path(path: Any) -> str:
     return re.sub(r'^(?:\./)+', '', cleaned)
 
 
+
+def is_ephemeral_temp_path(path: Any) -> bool:
+    """Exclude disposable artifacts using directory boundaries, not filename tokens."""
+    norm = normalize_changed_path(path)
+    if not norm or '\0' in norm:
+        return False
+    norm = os.path.normpath(norm).replace('\\', '/')
+    if {'doc-fetch-resources', '.ui-audit'}.intersection(norm.lower().split('/')):
+        return True
+    if not os.path.isabs(norm):
+        return False
+    roots = ['/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp',
+             '/var/folders', '/private/var/folders', '/dev/shm']
+    try:
+        roots.append(tempfile.gettempdir())
+    except OSError:
+        pass
+    candidates = [norm]
+    try:
+        candidates.append(os.path.realpath(norm))
+    except OSError:
+        pass
+    for root in list(roots):
+        try:
+            roots.append(os.path.realpath(root))
+        except OSError:
+            pass
+    return any(candidate == root.rstrip('/') or candidate.startswith(root.rstrip('/') + '/')
+               for candidate in candidates for root in roots)
+
+
 def is_doc_or_test_path(path: Any) -> bool:
     """Return True if the normalized path is documentation or a unit-test file/directory."""
     norm = normalize_changed_path(path)
@@ -296,7 +329,7 @@ def real_code_files_for_async_review(changed_files: Any) -> list[str]:
     seen: set[str] = set()
     for raw in changed_files or ():
         norm = normalize_changed_path(raw)
-        if not norm or norm.endswith('/') or norm in seen:
+        if not norm or norm.endswith('/') or norm in seen or is_ephemeral_temp_path(norm):
             continue
         if not is_non_code_for_async_review(norm):
             seen.add(norm)

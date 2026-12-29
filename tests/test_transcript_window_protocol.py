@@ -24,6 +24,73 @@ def team(kind, **meta):
 
 
 class WindowProtocolTests(unittest.TestCase):
+    def test_folded_process_classification_respects_visible_boundaries(self):
+        folded = [team(kind) for kind in ('handoff', 'plan', 'system', 'probe_wait_rejected', 'role_live')]
+        folded += [team('gate', gate_verdict='PASS'), team('gate', gate_verdict='REJECT'),
+                   team('role_reply', is_intermediate=True), team('checkpoint', checkpoint_kind='service_restart'),
+                   {'role': 'assistant', 'tool_only': True}, {'role': 'assistant', 'phase': 'analysis'},
+                   {'worktree_conflict_child': True}, {'worktree_deploy_child': True}]
+        visible = [None, 'text', {'role': 'user', 'tool_only': True}, team('role_reply'),
+                   dict(team('role_live'), phase='final_answer'), team('gate', gate_verdict='WAIT'),
+                   dict(team('handoff'), asks_question=True), team('checkpoint', checkpoint_kind='review')]
+        boundaries = ('design_confirm', 'mode_divider', 'user_confirmation', 'error',
+                      'worktree_deploy_event', 'worktree_integration_event', 'async_review_alert',
+                      'stage_duration_notice', 'stage_budget_bypassed', 'l4_archive_blocked',
+                      'probe_wait_start', 'probe_wait_done', 'system_trigger')
+        visible += [team(kind) for kind in boundaries]
+        visible += [dict(team('system'), kind=kind) for kind in boundaries]
+        for message in folded:
+            self.assertTrue(transcripts._is_folded_process_message(message), message)
+        for message in visible:
+            self.assertFalse(transcripts._is_folded_process_message(message), message)
+
+    def test_silent_watch_and_compaction_do_not_consume_visible_floor(self):
+        for message in ({'role': 'assistant', 'watch_silent_in_progress': True},
+                        {'role': 'user', 'watch_silent_in_progress': True},
+                        {'role': 'assistant', 'kind': 'compaction', 'phase': 'final_answer'}):
+            self.assertTrue(transcripts._is_folded_process_message(message), message)
+        for value in (False, None, 'true', 1):
+            message = {'role': 'assistant', 'watch_silent_in_progress': value}
+            self.assertFalse(transcripts._is_folded_process_message(message), message)
+        dialogue = [{'role': 'user' if i % 2 == 0 else 'assistant', 'text': str(i)} for i in range(9)]
+        process = [{'role': 'assistant', 'watch_silent_in_progress': True},
+                   {'role': 'assistant', 'kind': 'compaction', 'phase': 'final_answer'}]
+        messages = dialogue + process * 45
+        for window in (transcripts.transcript_tail_window({'messages': messages}, 40),
+                       transcripts.transcript_before_page({'messages': messages}, len(messages), 40)):
+            self.assertEqual(window['start'], 2)
+            self.assertEqual(window['messages'], messages[2:])
+
+    def test_folded_tail_and_before_expand_visible_dialogue_and_align_turn(self):
+        dialogue = [{'role': 'user' if i % 2 == 0 else 'assistant', 'text': str(i)} for i in range(9)]
+        for count in (38, 70, 90):
+            with self.subTest(count=count):
+                process = [team('system'), team('handoff'), {'worktree_conflict_child': True},
+                           {'worktree_deploy_child': True}, team('checkpoint', checkpoint_kind='service_restart')]
+                messages = dialogue + [process[i % len(process)] for i in range(count)]
+                data = {'messages': messages}
+                tail = transcripts.transcript_tail_window(data, 40)
+                page = transcripts.transcript_before_page({'messages': messages + history(10)}, len(messages), 40)
+                for window in (tail, page):
+                    self.assertEqual(window['start'], 2)
+                    self.assertEqual(window['messages'], messages[2:])
+                    self.assertGreaterEqual(sum(not transcripts._is_folded_process_message(m)
+                                                for m in window['messages']), 6)
+                for window in (transcripts.transcript_tail_window(data, 40, max_tail=80),
+                               transcripts.transcript_before_page(data, len(messages), 40, max_limit=80)):
+                    self.assertEqual(window['start'], transcripts._bounded_window_start(messages, len(messages), 40, 80))
+                self.assertEqual(transcripts.transcript_tail_window(data, 40, align_turn=False)['start'], len(messages) - 40)
+
+    def test_folded_extension_hard_cap_and_beginning(self):
+        messages = history(10) + [team('system') for _ in range(300)]
+        for window in (transcripts.transcript_tail_window({'messages': messages}, 40),
+                       transcripts.transcript_before_page({'messages': messages}, len(messages), 40)):
+            self.assertEqual(window['start'], len(messages) - 240)
+            self.assertEqual(len(window['messages']), 240)
+        short = [{'role': 'user'}] + [team('system') for _ in range(90)]
+        self.assertEqual(transcripts.transcript_tail_window({'messages': short}, 40)['start'], 0)
+        self.assertEqual(len(transcripts.transcript_tail_window({'messages': messages}, 2)['messages']), 12)
+
     def test_tail_alignment_and_bound(self):
         data = {'messages': history(245), 'revision': 7}
         window = transcripts.transcript_tail_window(data, 40)

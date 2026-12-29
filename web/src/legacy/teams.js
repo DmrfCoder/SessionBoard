@@ -2314,19 +2314,21 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
   }
 
   if (tm.kind === 'checkpoint' || tm.kind === 'design_confirm' || tm.kind === 'recovery_human_verify') {
+    const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
+    const activeCp = task?.team?.checkpoint;
+    const matchingCpKind = (!tm.checkpoint_id || tm.checkpoint_id === activeCp?.checkpoint_id) ? activeCp?.kind : '';
     const cpKind = tm.kind === 'design_confirm'
       ? 'design_confirm'
-      : (tm.checkpoint_kind || (tm.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm'));
+      : (tm.checkpoint_kind || matchingCpKind || (tm.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm'));
     const isParseError = cpKind === 'delegation_parse_error';
     const isDesignConfirm = cpKind === 'design_confirm';
+    const isGateBlockedPause = cpKind === 'deterministic_gate_pause' || cpKind === 'orchestration_review_required';
     const isHarnessPause = cpKind === 'harness_unavailable';
     const isCompanyPause = cpKind === 'company_channel';
     const isServiceRestart = cpKind === 'service_restart';
     const isRecoveryHumanVerify = tm.kind === 'recovery_human_verify' || cpKind === 'recovery_human_verify';
     const isConvergencePause = cpKind === 'convergence_guard';
     const isHopLimitPause = cpKind === 'hop_limit_guard';
-    const task = Array.isArray(tasks) ? tasks.find((x) => x.session_id === sessionId) : null;
-    const activeCp = task?.team?.checkpoint;
     const isCurrentPause = task?.team?.status === 'paused_checkpoint'
       && (!tm.checkpoint_id || !activeCp?.checkpoint_id || tm.checkpoint_id === activeCp.checkpoint_id);
     if (isDesignConfirm) {
@@ -2339,10 +2341,28 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
       return card;
     }
     card.className = 'team-checkpoint-card'
-      + ((isParseError || isHarnessPause || isCompanyPause || isServiceRestart || isRecoveryHumanVerify || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
+      + ((isGateBlockedPause || isParseError || isHarnessPause || isCompanyPause || isServiceRestart || isRecoveryHumanVerify || isConvergencePause || isHopLimitPause) ? ' is-warning' : '');
     const textWrap = document.createElement('div');
     textWrap.className = 'team-checkpoint-body';
-    if (isParseError) {
+    if (isGateBlockedPause) {
+      const mention = normalizeTeamMention(tm.blocked_role_mention || tm.next_role_mention || activeCp?.blocked_role_mention || activeCp?.next_role_mention || '3-1');
+      const title = document.createElement('div');
+      title.className = 'team-checkpoint-title';
+      title.textContent = `交付门禁受阻（@${mention}）`;
+      const detail = document.createElement('div');
+      detail.textContent = tm.reason || activeCp?.reason || '需补齐审查或修复阻塞项';
+      textWrap.append(title, detail);
+      const blockers = tm.blocker_items || (isCurrentPause ? activeCp?.blocker_items : null);
+      if (Array.isArray(blockers) && blockers.length) {
+        const list = document.createElement('ul');
+        for (const blocker of blockers) {
+          const row = document.createElement('li');
+          row.textContent = typeof blocker === 'string' ? blocker : (blocker?.reason || blocker?.message || blocker?.path || JSON.stringify(blocker));
+          list.append(row);
+        }
+        textWrap.append(list);
+      }
+    } else if (isParseError) {
       const title = document.createElement('div');
       title.className = 'team-checkpoint-title';
       title.textContent = delegationParseUiText('delegationParseError');
@@ -2485,7 +2505,15 @@ function renderTeamEventCard(item, sessionId, renderContext = null) {
     const act = document.createElement('div');
     act.className = 'team-checkpoint-actions';
     if (isCurrentPause) {
-      if (isParseError) {
+      if (isGateBlockedPause) {
+        const mention = normalizeTeamMention(tm.blocked_role_mention || tm.next_role_mention || activeCp?.blocked_role_mention || activeCp?.next_role_mention || '3-1');
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'send';
+        btn.textContent = `让 @${mention} 按卡点修复并重试`;
+        btn.addEventListener('click', () => continueTeamCheckpoint(sessionId, '请按交付门禁卡点修复、补齐审查并重试。', '', {btn, card}));
+        act.append(btn);
+      } else if (isParseError) {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'send';
@@ -3248,6 +3276,9 @@ function teamStateSummaryText(task) {
   const effectiveStatus = (tm.status === 'running' && term) ? term : tm.status;
   if (effectiveStatus === 'paused_checkpoint' && tm.checkpoint) {
     const cp = tm.checkpoint;
+    if (cp.kind === 'deterministic_gate_pause' || cp.kind === 'orchestration_review_required') {
+      return `交付门禁受阻：${cp.reason || '需补齐审查或修复阻塞项'}。可按卡点修复并重试。`;
+    }
     if (cp.kind === 'delegation_parse_error') {
       return [delegationParseUiText('delegationParseError'), cp.reason,
         `点击「${delegationParseUiText('redelegate')}」继续。`].filter(Boolean).join(' · ');
@@ -4142,9 +4173,10 @@ function buildTeamFlowModel(task, msgs) {
     const isServiceRestart = cp.kind === 'service_restart';
     const isCompanyPause = cp.kind === 'company_channel';
     const isRecoveryHumanVerify = cp.kind === 'recovery_human_verify';
-    const isHarnessPause = cp.kind === 'harness_unavailable'
+    const isGateBlockedPause = cp.kind === 'deterministic_gate_pause' || cp.kind === 'orchestration_review_required';
+    const isHarnessPause = !isGateBlockedPause && (cp.kind === 'harness_unavailable'
       || (!!cp.blocked_role_mention && !isParseError && !isCompanyPause && !isDesignConfirm
-        && !isHopLimitPause && !isConvergencePause && !isServiceRestart && !isRecoveryHumanVerify);
+        && !isHopLimitPause && !isConvergencePause && !isServiceRestart && !isRecoveryHumanVerify));
     const convergenceSubtext = cp.stall_kind === 'external_wait_stall'
       ? '外部无变化 · 已止损'
       : cp.stall_kind === 'rework_loop' ? '返修未收敛 · 已止损' : '连续无进展 · 已止损';
@@ -4170,7 +4202,7 @@ function buildTeamFlowModel(task, msgs) {
       level: pausedLevel,
       phase_label: pendingHandoff?.escalate || isTeamEscalation(cp) ? TEAM_ESCALATE_LABEL
         : (teamActionLabel(cp.routing_meta, pausedLevel) || teamActionLabel(cp, pausedLevel)),
-      subtext: isRecoveryHumanVerify ? '外部操作待核验' : isParseError ? delegationParseUiText('redelegate') : isCompanyPause ? companyPauseTitle(cp) : isDesignConfirm ? '方案待确认' : isServiceRestart ? '重启恢复中 · 自动续跑' : isHarnessPause ? '等待桌面端/切换 CLI' : isHopLimitPause ? hopLimitSubtext : isConvergencePause ? convergenceSubtext : '等待确认继续',
+      subtext: isGateBlockedPause ? '交付门禁受阻' : isRecoveryHumanVerify ? '外部操作待核验' : isParseError ? delegationParseUiText('redelegate') : isCompanyPause ? companyPauseTitle(cp) : isDesignConfirm ? '方案待确认' : isServiceRestart ? '重启恢复中 · 自动续跑' : isHarnessPause ? '等待桌面端/切换 CLI' : isHopLimitPause ? hopLimitSubtext : isConvergencePause ? convergenceSubtext : '等待确认继续',
       title: isCompanyPause ? `${companyPauseTitle(cp)}。${companyPauseResumeHint(cp)}` : cp.reason || (isDesignConfirm ? '当前事项待确认，确认后继续执行' : '当前阶段已暂停等待确认'),
     });
   }
@@ -4289,7 +4321,9 @@ function buildTeamFlowModel(task, msgs) {
     tone = 'paused';
     const who = tm.checkpoint?.blocked_role_name || tm.checkpoint?.next_role_name || '成员';
     const cpKind = tm.checkpoint?.kind || (tm.checkpoint?.blocked_role_mention ? 'harness_unavailable' : 'stage_confirm');
-    if (cpKind === 'delegation_parse_error') {
+    if (cpKind === 'deterministic_gate_pause' || cpKind === 'orchestration_review_required') {
+      headline = `交付门禁受阻：${tm.checkpoint.reason || '需补齐审查或修复阻塞项'}`;
+    } else if (cpKind === 'delegation_parse_error') {
       headline = [delegationParseUiText('delegationParseError'), tm.checkpoint.reason].filter(Boolean).join(' · ');
     } else if (cpKind === 'design_confirm') {
       const reasonLabel = tm.checkpoint?.design_gate_reason ? designConfirmReasonLabel(tm.checkpoint.design_gate_reason) : '';

@@ -1214,3 +1214,41 @@ test('手动已读失败恢复的已看标记不能覆盖前进后的活动水�
   const fresh={...h.scope.tasks[0],unread:true,unread_viewed:false};
   assert.equal(h.scope.applyMarkedViewedStamps([fresh])[0].unread_viewed,false)
 });
+
+test('暂缓未读不提前进入刚完成，释放后同步进入刚完成',()=>{
+  const ctx=recentFinishedHarness();
+  ctx.tasks=[{session_id:SID_A,status:'running',content_stamp:'running',unread:false}];
+  ctx.syncRunningRecentFinished();
+  Object.assign(ctx.tasks[0],{status:'completed',content_stamp:'done',_unreadPrefetchHeld:true});
+  ctx.syncRunningRecentFinished();
+  assert.equal(ctx.seen.has(SID_A),true);assert.equal(ctx.recent.has(SID_A),false);
+  delete ctx.tasks[0]._unreadPrefetchHeld;ctx.tasks[0].unread=true;ctx.syncRunningRecentFinished();
+  assert.equal(ctx.recent.has(SID_A),true);
+});
+
+test('侧栏与自动合回提示将交付门禁受阻与人工确认分开',()=>{
+  const ctx=vm.createContext({document:{createElement:()=>makeEl()}});
+  vm.runInContext(legacy('task-row.js','worktree.js'),ctx);
+  for(const kind of ['deterministic_gate_pause','orchestration_review_required']){
+    const task={team:{status:'paused_checkpoint',checkpoint:{kind,reason:'审查覆盖不足'}}};
+    assert.equal(ctx.taskStatusLabel(task),'交付门禁受阻');
+    assert.equal(ctx.taskStatusLabel({...task,needs_approval:true}),'交付门禁受阻');
+    const banner=ctx.worktreeBlockedIntegration({task},{},'main','turn_paused','','',null,node=>node,()=>makeEl());
+    const text=banner.children[0].textContent;
+    assert.match(text,/交付门禁受阻：审查覆盖不足/);assert.doesNotMatch(text,/等待下方确认放行/);
+  }
+});
+
+
+test('冷加载历史暂缓与释放不伪造运行记录或刚完成',()=>{
+  const ctx=recentFinishedHarness();
+  ctx.tasks=[{session_id:SID_A,status:'completed',unread:false,_unreadPrefetchHeld:true}];
+  ctx.syncRunningRecentFinished();
+  assert.equal(ctx.seen.has(SID_A),false);assert.equal(ctx.recent.has(SID_A),false);
+  delete ctx.tasks[0]._unreadPrefetchHeld;ctx.tasks[0].unread=true;ctx.syncRunningRecentFinished();
+  assert.equal(ctx.seen.has(SID_A),false);assert.equal(ctx.recent.has(SID_A),false);
+});
+
+test('列表签名包含交付门禁卡点类型以触发行重绘',()=>{
+  assert.match(legacy('task-list.js'),/x\.team\.checkpoint\?\.kind\|\|''/);
+});

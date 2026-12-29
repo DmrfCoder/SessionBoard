@@ -253,6 +253,46 @@ class PeerMirrorTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn('window_reset', doc)
             http.assert_not_awaited()
 
+    async def test_messages_http_checks_known_list_stamp_before_cache_hit(self):
+        doc = {'messages': [1, 2], 'window_start': 40, 'total': 42, 'stamp': 'old', 'revision': 7}
+        fallback = (200, (), b'{"messages":[3],"stamp":"new"}')
+        for source in ('mirror', 'broker'):
+            for expected in ('new', 'old', ''):
+                with self.subTest(source=source, expected=expected):
+                    self.w._sessions_mirror = {'rows_by_id': {'one': {'content_stamp': expected}}} if source == 'mirror' else None
+                    self.w._broker_topics['board:sessions'] = {'doc': {'sessions': [
+                        {'session_id': 'other', 'content_stamp': 'unrelated'},
+                        {'session_id': 'one', 'content_stamp': expected if source == 'broker' else ''}]}}
+                    with patch.object(self.w, '_begin_demand'), patch.object(self.w, '_end_demand'), \
+                         patch.object(self.w, '_ensure_connected', AsyncMock()), \
+                         patch.object(self.w, '_broker_get', AsyncMock(return_value=doc)), \
+                         patch.object(self.w, '_request_http', AsyncMock(return_value=fallback)) as http:
+                        path = '/api/sessions/one/messages?tail=40&pv=3'
+                        response = await self.w.request_http('GET', path)
+                        if expected == 'new':
+                            self.assertEqual(response, fallback)
+                            http.assert_awaited_once()
+                            self.assertEqual(http.call_args.args[2], path)
+                        else:
+                            self.assertEqual(dict(response[1])['x-tower-broker'], 'hit')
+                            self.assertEqual(json.loads(response[2])['stamp'], 'old')
+                            http.assert_not_awaited()
+                        self.assertNotIn('window_reset', doc)
+
+    async def test_messages_http_new_mirror_stamp_overrides_old_matching_history(self):
+        self.w._sessions_mirror = {'rows_by_id': {'one': {'content_stamp': 'new'}}}
+        self.w._broker_topics['board:sessions'] = {'doc': {'sessions': [{'session_id': 'one', 'content_stamp': 'old'}]}}
+        doc = {'messages': [1, 2], 'window_start': 40, 'total': 42, 'stamp': 'old', 'revision': 7}
+        fallback = (200, (), b'{"delta":true}')
+        with patch.object(self.w, '_begin_demand'), patch.object(self.w, '_end_demand'), \
+             patch.object(self.w, '_ensure_connected', AsyncMock()), \
+             patch.object(self.w, '_broker_get', AsyncMock(return_value=doc)), \
+             patch.object(self.w, '_request_http', AsyncMock(return_value=fallback)) as http:
+            response = await self.w.request_http('GET', '/api/sessions/one/messages?ws=10&since=42&stamp=old&rev=7')
+            self.assertEqual(response, fallback)
+            http.assert_awaited_once()
+            self.assertNotIn('unchanged', doc)
+
     async def test_rotation_unsubscribes_before_resubscribe_and_revoke_clears(self):
         old_ids = [state['id'] for state in self.w._broker_topics.values()]
         self.w._ws.send.reset_mock()

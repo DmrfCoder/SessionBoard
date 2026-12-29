@@ -78,9 +78,9 @@ function fixture({relay = false} = {}) {
       read.push(id);
       scope.tasks.find(task => task.session_id === id).unread = false;
     },
-    fetchBoardJson(path, {signal, priority} = {}) {
+    fetchBoardJson(path, {signal, priority,expectedStamp,brokerWatch} = {}) {
       const response = deferred();
-      requests.push({path, signal, priority, ...response});
+      requests.push({path, signal, priority,expectedStamp,brokerWatch, ...response});
       return response.promise;
     },
   });
@@ -250,6 +250,7 @@ test('a superseded selection cannot start its deferred panels or leave its appro
 test('an unrelated list event does not requeue an in-flight detail, but a newer selected stamp does', async () => {
   const f = fixture();
   f.scope.prefetchConversations = () => {};
+  f.scope.kickUnreadPrefetchHolds = () => {};
   const fetch = f.scope.fetchBoardJson;
   let list;
   f.scope.fetchBoardJson = (path, opts) => (path === '/api/sessions' || path.startsWith('/api/sessions?')) ? Promise.resolve({sessions: list}) : fetch(path, opts);
@@ -276,7 +277,7 @@ test('an unrelated list event does not requeue an in-flight detail, but a newer 
 
 test('a promoted prefetch retries a drifting prefix and applies its reply before the next list stamp', async () => {
   const f = fixture();
-  f.scope.prefetchSession(f.scope.tasks[0], {scheduled: true, canRequest: () => !f.scope.messagesBusy});
+  f.scope.prefetchSession(f.scope.tasks[0], {intent: true, scheduled: true, canRequest: () => !f.scope.messagesBusy});
   f.scope.select('a', true);
   f.scope.tasks[0].content_stamp = 'later';
   f.requests[0].resolve({start: 1, prefix_sig: 'drifted', messages: [], revision: 2, stamp: 'done'});
@@ -286,6 +287,9 @@ test('a promoted prefetch retries a drifting prefix and applies its reply before
   f.requests[1].resolve(reply());
   await turn();
   assert.equal(f.scope.serverMessages, final);
+  assert.equal(f.requests.length,2);
+  assert.equal(f.hasTimer(500),true);
+  await f.advance(500);
   assert.equal(f.requests[2].priority, 'high');
   assert.deepEqual(f.read, []);
   f.requests[2].resolve({unchanged: true, start: 1, messages: [], revision: 2, stamp: 'later'});
@@ -337,3 +341,107 @@ test('queued Relay message reads overtake normal reads and preserve FIFO within 
   await Promise.all(replies.map(response => response.text()));
   assert.deepEqual(order, ['/occupied', '/foreground-first', '/foreground-second', '/normal-first', '/normal-second']);
 });
+
+test('old stamp is never recorded as a successful read and catches up at most twice at 500ms',async()=>{
+  const f=fixture({relay:true});
+  f.scope.select('a',true);
+  assert.equal(f.requests[0].expectedStamp,'done');
+  f.requests[0].resolve(reply('running'));await f.scope.messagesBusy;
+  assert.equal(vm.runInContext('recentRemoteMessageRead',f.scope),null);
+  assert.equal(f.hasTimer(500),true);
+  for(let i=0;i<2;i++){
+    await f.advance(500);assert.equal(f.requests.length,i+2);
+    assert.equal(f.requests[i+1].expectedStamp,'done');
+    f.requests[i+1].resolve(reply('running'));await f.scope.messagesBusy;
+  }
+  await f.advance(1000);assert.equal(f.requests.length,3);
+  assert.equal(f.hasTimer(500),false);
+  const read=f.scope.refreshMessages();f.requests[3].resolve(reply());await read;
+  assert.equal(vm.runInContext('recentRemoteMessageRead.stamp',f.scope),'done');
+});
+
+test('unread hold timeout fails open without holding the same version again',async()=>{
+  const f=fixture();
+  f.scope.tasks=f.scope.applyUnreadPrefetchHolds(f.scope.tasks,{authoritative:true});
+  assert.equal(f.scope.tasks[0]._unreadPrefetchHeld,true);
+  await f.advance(3499);assert.equal(f.scope.tasks[0].unread,false);
+  await f.advance(1);assert.equal(f.scope.tasks[0].unread,true);
+  f.scope.tasks=f.scope.applyUnreadPrefetchHolds(f.scope.tasks,{authoritative:true});
+  assert.equal(f.scope.tasks[0]._unreadPrefetchHeld,undefined);
+});
+
+test('clicking a held unread releases the badge and reuses its in-flight read',async()=>{
+  const f=fixture();
+  f.scope.tasks=f.scope.applyUnreadPrefetchHolds(f.scope.tasks,{authoritative:true});
+  f.scope.kickUnreadPrefetchHolds();await turn();
+  const original=f.requests.find(request=>request.path.includes('/a/messages'));
+  assert.equal(original.expectedStamp,'done');assert.equal(original.brokerWatch,false);
+  f.scope.select('a',true);assert.equal(f.scope.tasks[0].unread,true);
+  assert.equal(f.requests.filter(request=>request.path.includes('/a/messages')).length,1);
+  original.resolve(reply());await f.scope.messagesBusy;
+  assert.equal(f.scope.shownStamp,'done');assert.equal(f.scope.serverMessages,final);
+});
+
+test('switching computer epoch drops holds and stale completion cannot mutate new tasks',async()=>{
+  const f=fixture();let epoch=1;f.scope.currentComputerEpoch=()=>epoch;
+  f.scope.tasks=f.scope.applyUnreadPrefetchHolds(f.scope.tasks,{authoritative:true});
+  f.scope.kickUnreadPrefetchHolds();await turn();
+  epoch=2;f.scope.tasks=[{session_id:'a',status:'completed',content_stamp:'different',unread:true}];
+  f.scope.tasks=f.scope.applyUnreadPrefetchHolds(f.scope.tasks,{authoritative:true});
+  f.requests[0].resolve(reply());await turn();
+  assert.equal(f.scope.tasks[0].content_stamp,'different');assert.equal(f.scope.tasks[0]._unreadPrefetchHeld,true);
+  await f.advance(3500);assert.equal(f.scope.tasks[0].unread,true);
+});
+
+
+test('未读预拉最多两个 worker，重复启动不扩容且前台意图独享 high',async()=>{
+  const f=fixture();
+  f.scope.tasks=f.scope.applyUnreadPrefetchHolds(f.scope.tasks,{authoritative:true});
+  f.scope.kickUnreadPrefetchHolds();f.scope.kickUnreadPrefetchHolds();await turn();
+  assert.equal(f.requests.length,2);
+  await f.scope.prefetchConversations();
+  assert.equal(f.requests.length,2,'ordinary background prefetch cannot bypass the hold pool');
+  assert.ok(f.requests.every(request=>request.priority==='normal'));
+  f.scope.tasks.push({session_id:'front',status:'completed',content_stamp:'done'});
+  const foreground=f.scope.prefetchSessionIntent('front');await turn();
+  assert.equal(f.requests[2].priority,'high');
+  f.requests[2].resolve(reply());await foreground;
+  f.requests[0].resolve(reply());await turn();
+  assert.equal(f.requests.length,4);assert.equal(f.requests[3].priority,'normal');
+  f.requests[1].resolve(reply());await turn();assert.equal(f.requests.length,5);
+  f.requests[3].resolve(reply());f.requests[4].resolve(reply());await turn();
+  assert.ok(f.scope.tasks.slice(0,4).every(task=>task.unread&&!task._unreadPrefetchHeld));
+});
+
+test('旧版本未读预拉等 400ms 重试命中新版本后才亮未读',async()=>{
+  const f=fixture();f.scope.tasks=f.scope.tasks.slice(0,1);
+  f.scope.tasks=f.scope.applyUnreadPrefetchHolds(f.scope.tasks,{authoritative:true});
+  f.scope.kickUnreadPrefetchHolds();await turn();
+  f.requests[0].resolve(reply('running'));await turn();
+  assert.equal(f.scope.tasks[0].unread,false);assert.equal(f.hasTimer(400),true);
+  await f.advance(399);assert.equal(f.requests.length,1);
+  await f.advance(1);assert.equal(f.requests.length,2);
+  assert.equal(f.scope.tasks[0].unread,false);
+  f.requests[1].resolve(reply());await turn();
+  assert.equal(f.cache.get('a').stamp,'done');assert.equal(f.scope.tasks[0].unread,true);
+  assert.equal(f.scope.tasks[0]._unreadPrefetchHeld,undefined);
+});
+
+for(const outcome of ['old','error','timeout']){
+  test(`未读预拉 ${outcome} 有界兜底放行`,async()=>{
+    const f=fixture();f.scope.tasks=f.scope.tasks.slice(0,1);
+    f.scope.tasks=f.scope.applyUnreadPrefetchHolds(f.scope.tasks,{authoritative:true});
+    f.scope.kickUnreadPrefetchHolds();await turn();
+    if(outcome==='error')f.requests[0].reject(Error('offline'));
+    else{
+      f.requests[0].resolve(reply('running'));await turn();await f.advance(400);
+      assert.equal(f.scope.tasks[0].unread,false);
+      if(outcome==='old')f.requests[1].resolve(reply('running'));
+      else await f.advance(3100);
+    }
+    await turn();assert.equal(f.scope.tasks[0].unread,true);
+    f.scope.tasks=f.scope.applyUnreadPrefetchHolds(f.scope.tasks,{authoritative:true});
+    assert.equal(f.scope.tasks[0]._unreadPrefetchHeld,undefined);
+    if(outcome==='timeout'){f.requests[1].resolve(reply('running'));await turn();}
+  });
+}

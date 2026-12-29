@@ -380,3 +380,25 @@ test('real cold fetch deadline promptly opens E2EE fallback', async t => {
   assert.equal(json.fallback, true); assert.equal(f.broker.stats().pendingFetches, 0);
   assert.equal(f.client.requests.length, 1);
 });
+
+for(const source of ['live','fetch']){
+  test(`expected stamp rejects stale ${source} broker snapshots and immediately falls back`,async t=>{
+    const f=await fixture();t.after(()=>f.broker.close());
+    const topic='session:a:messages';
+    if(source==='live')await f.cache(topic,{stamp:'old',revision:1,messages:[{text:'old'}]});
+    else f.broker.fetchOnce=async()=>{await f.cache(topic,{stamp:'old',revision:1,messages:[{text:'old'}]});return f.broker.getCachedJson(topic);};
+    const response=await relayFetch(f.connection,'/api/sessions/a/messages?tail=40&pv=3',
+      {expectedStamp:'new',brokerWatch:false});
+    assert.deepEqual(await response.json(),{fallback:true});
+    assert.equal(f.client.requests.length,1);
+  });
+}
+test('matching expected stamp retains broker history-page protection',async t=>{
+  const f=await fixture();t.after(()=>f.broker.close());
+  await f.cache('session:a:messages',{stamp:'new',revision:2,messages:[{text:'tail'}],window_start:80,total:81});
+  const response=await relayFetch(f.connection,'/api/sessions/a/messages?since=81&ws=0&rev=2&stamp=new&pv=3',
+    {expectedStamp:'new',brokerWatch:false});
+  const data=await response.json();
+  assert.equal(data.unchanged,true);assert.equal(data.window_reset,false);assert.equal(data.window_start,0);
+  assert.equal(f.client.requests.length,0);
+});
