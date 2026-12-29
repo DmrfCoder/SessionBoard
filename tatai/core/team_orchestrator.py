@@ -10825,11 +10825,12 @@ def _rebase_cow_slice_result_to_workspace(res, gate_cwd, *, slice_scope=None, si
     restored = [path for path in external if not os.path.isabs(path) and keep(path)]
     external = [path for path in external if os.path.isabs(path)]
     for key in ('changed_files', 'scoped_changed_files'):
+        if key == 'scoped_changed_files' and res.get(key) is None and meta.get(key) is None:
+            continue
         values = [*(res.get(key) or ()), *(meta.get(key) or ())]
-        if key in res or key in meta or key == 'changed_files' or restored:
-            rebased = list(dict.fromkeys([*(path for path in canonical(values) if keep(path)), *restored]))
-            res[key] = rebased
-            meta[key] = rebased
+        rebased = list(dict.fromkeys([*(path for path in canonical(values) if keep(path)), *restored]))
+        res[key] = rebased
+        meta[key] = rebased
     res['external_changed_files'] = external
     meta['external_changed_files'] = external
     deltas = meta.get('commit_deltas') or res.get('commit_deltas') or ()

@@ -860,6 +860,22 @@ class OrchestratorWriteAttributionTests(unittest.TestCase):
 
 
 class CowSliceResultRebaseTests(unittest.TestCase):
+    def test_missing_or_none_scoped_paths_preserve_full_changed_files_fallback(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            for explicit_none in (False, True):
+                with self.subTest(explicit_none=explicit_none):
+                    res = {'changed_files': ['src/a.py']}
+                    if explicit_none:
+                        res['reply_meta'] = {'scoped_changed_files': None,
+                                             'external_changed_files': [cwd + '/src/b.py']}
+                    else:
+                        res['external_changed_files'] = [cwd + '/src/b.py']
+                    team_orchestrator._rebase_cow_slice_result_to_workspace(res, cwd)
+                    self.assertIsNone(res.get('scoped_changed_files'))
+                    self.assertIsNone(res['reply_meta'].get('scoped_changed_files'))
+                    self.assertEqual(team_orchestrator._step_changed_files(res, scoped=True, cwd=cwd),
+                                     ['src/a.py', 'src/b.py'])
+
     def test_parent_workspace_paths_rebase_and_sibling_edits_do_not_leak(self):
         with tempfile.TemporaryDirectory() as tmp:
             cwd = str(Path(tmp) / 'repo')
