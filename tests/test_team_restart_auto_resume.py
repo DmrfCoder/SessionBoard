@@ -1311,6 +1311,130 @@ class TeamRestartAutoResumeTests(unittest.TestCase):
         self.assertEqual(st_ledger['status'], 'paused_checkpoint')
         self.assertEqual(st_ledger['checkpoint']['kind'], 'service_restart')
 
+    def test_interpreter_shutdown_during_subtask_dispatch_preserves_checkpoint_for_restart_resume(self):
+        """Regression: `cannot schedule new futures after interpreter shutdown` during Tower restart
+        must NOT overwrite durable `running` + `inflight_checkpoint` with `status='failed'`.
+        """
+        import concurrent.futures
+
+        sid = self._seed_created_session()
+        self.addCleanup(team_orchestrator.reset_service_shutdown)
+
+        def fail_on_submit(*_args, **_kwargs):
+            # Simulate `@3-1` having already persisted its delegation inflight checkpoint
+            # right before Python entered interpreter shutdown and ThreadPoolExecutor.submit rejected work.
+            teams.update_team_state(
+                sid,
+                inflight_checkpoint={
+                    'dynamic_resume_role_id': 'coder',
+                    'dynamic_coordinator_role_id': 'lead',
+                    'pending_instruction': '核对 6032630 漏斗数据',
+                    'updated_at': time.time(),
+                },
+            )
+            raise RuntimeError('cannot schedule new futures after interpreter shutdown')
+
+        with patch.object(team_orchestrator, '_run_dynamic_flow', side_effect=fail_on_submit):
+            team_orchestrator.start_team_turn(self.board, sid, prompt='核对 6032630 漏斗数据')
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+        # Durable state must stay `running` with its inflight_checkpoint intact and NO `last_error`.
+        st_after_shutdown = teams.get_team_session(sid)['state']
+        self.assertEqual(st_after_shutdown['status'], 'running')
+        self.assertIsNone(st_after_shutdown.get('last_error'))
+        self.assertEqual(
+            (st_after_shutdown.get('inflight_checkpoint') or {}).get('dynamic_resume_role_id'),
+            'coder',
+        )
+
+        # On next Tower startup, reconcile_interrupted_team_sessions automatically schedules restart resume.
+        with patch.object(team_orchestrator, '_ensure_native_resume_watcher') as watch_mock:
+            self.assertEqual(team_orchestrator.reconcile_interrupted_team_sessions(self.board), 1)
+        watch_mock.assert_called_once_with(self.board, [sid])
+        st_reconciled = teams.get_team_session(sid)['state']
+        self.assertEqual(st_reconciled['status'], 'paused_checkpoint')
+        self.assertEqual(st_reconciled['checkpoint']['kind'], 'service_restart')
+
+        # Direct `_run_team_subtasks` guard converts ThreadPoolExecutor interpreter shutdown error cleanly.
+        from types import SimpleNamespace
+        fake_ctx = SimpleNamespace(
+            lock=threading.RLock(),
+            subtasks=[],
+            phase='coordinator',
+            stop_event=threading.Event(),
+            wakeup_event=threading.Event(),
+            mid_turn_inbox=[],
+            coordinator_busy=False,
+        )
+        fake_handle = SimpleNamespace(future=None)
+        with patch.object(
+            concurrent.futures.ThreadPoolExecutor,
+            'submit',
+            side_effect=RuntimeError('cannot schedule new futures after interpreter shutdown'),
+        ):
+            with self.assertRaises(team_orchestrator._ServiceShutdownInterrupt):
+                team_orchestrator._run_team_subtasks(
+                    fake_ctx, [fake_handle], lambda *_: None, lambda *_: None,
+                )
+
+    def test_begin_service_shutdown_wakes_and_exits_active_turn_without_marking_failed_or_stopped(self):
+        sid = self._seed_created_session()
+        self.addCleanup(team_orchestrator.reset_service_shutdown)
+        entered = threading.Event()
+
+        def waiting_flow(board, root_sid, cfg, role, instruction, **kwargs):
+            teams.update_team_state(
+                root_sid,
+                inflight_checkpoint={
+                    'dynamic_resume_role_id': 'lead',
+                    'pending_instruction': instruction,
+                    'updated_at': time.time(),
+                },
+            )
+            entered.set()
+            while not team_orchestrator.is_service_shutting_down():
+                time.sleep(0.01)
+            team_orchestrator._check_step_cancellation(kwargs.get('stop_event'))
+            return 'completed'
+
+        with patch.object(team_orchestrator, '_run_dynamic_flow', side_effect=waiting_flow):
+            team_orchestrator.start_team_turn(self.board, sid, prompt='执行巡检核对')
+            self.assertTrue(entered.wait(3.0))
+            team_orchestrator.begin_service_shutdown()
+            self.assertTrue(_wait_until(lambda: not team_orchestrator.is_team_run_active(sid)))
+
+        team_orchestrator.reset_service_shutdown()
+        st = teams.get_team_session(sid)['state']
+        self.assertEqual(st['status'], 'running')
+        self.assertIsNone(st.get('last_error'))
+        self.assertIsNotNone(st.get('inflight_checkpoint'))
+        self.assertFalse(st.get('manual_stop_active'))
+
+    def test_dag_executor_propagates_interpreter_shutdown_without_marking_node_failed(self):
+        import concurrent.futures
+        from tatai.core.orchestration import dag_executor
+        from tatai.core.orchestration.contracts import NodeStatus, RunRecord, SideEffectClass, TaskKind, TaskNode
+        from tatai.core.orchestration.store import OrchestrationStore
+
+        store = OrchestrationStore(self.data / 'orchestration.sqlite3')
+        self.addCleanup(store.close)
+        run_id = 'dag-shutdown-test'
+        store.create_run(RunRecord(run_id, 'sess-1', coordinator_role='3-1'))
+        store.add_nodes(run_id, [TaskNode(
+            'n1', role_id='1-2', task_kind=TaskKind.RESEARCH,
+            side_effect_class=SideEffectClass.READ_ONLY_IDEMPOTENT,
+        )])
+        with patch.object(
+            concurrent.futures.ThreadPoolExecutor,
+            'submit',
+            side_effect=RuntimeError('cannot schedule new futures after interpreter shutdown'),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                dag_executor.execute_dag(store, run_id, lambda *_, **__: {'status': 'completed'})
+        self.assertIn('interpreter shutdown', str(ctx.exception))
+        node = store.list_nodes(run_id)[0]
+        self.assertNotEqual(node.status, NodeStatus.FAILED)
+
 
 if __name__ == '__main__':
     unittest.main()

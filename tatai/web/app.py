@@ -165,6 +165,11 @@ def serve():
         def request_shutdown(signum, frame):
             if not shutdown_requested.is_set():
                 shutdown_requested.set()
+                try:
+                    from tatai.core import team_orchestrator
+                    team_orchestrator.begin_service_shutdown()
+                except Exception:
+                    pass
                 # HTTPServer.shutdown must not run on the serve_forever thread.
                 threading.Thread(target=board.shutdown, daemon=True, name='board-sigterm-shutdown').start()
 
@@ -178,6 +183,11 @@ def serve():
             board.start_todo_sink()
             board.serve_forever(poll_interval=0.5)
         finally:
+            try:
+                from tatai.core import team_orchestrator
+                team_orchestrator.begin_service_shutdown()
+            except Exception:
+                pass
             board.stop_todo_sink()
             log_maintenance.stop()
             try:

@@ -8,6 +8,7 @@ worker sessions, cursor-based delta context sync, sequential pipelines with
 """
 from __future__ import annotations
 
+import atexit
 import concurrent.futures
 from collections import deque
 from copy import deepcopy
@@ -370,9 +371,65 @@ def _parse_cancel_tasks(text):
     return directives
 
 
+class _ServiceShutdownInterrupt(BaseException):
+    """Raised during process shutdown so active team turns exit without wiping restart checkpoints."""
+
+
+_service_shutting_down = threading.Event()
+
+
+def begin_service_shutdown():
+    """Signal Tower process shutdown and wake orchestration loops without flagging manual stop."""
+    _service_shutting_down.set()
+    with _active_runs_lock:
+        contexts = list(_active_runs.values())
+    for ctx in contexts:
+        try:
+            ctx.wakeup_event.set()
+        except Exception:
+            pass
+
+
+def reset_service_shutdown():
+    """Clear the process-shutdown signal (for isolated test cleanup)."""
+    _service_shutting_down.clear()
+
+
+def is_service_shutting_down():
+    """True once Tower shutdown has started or Python is finalizing."""
+    return bool(_service_shutting_down.is_set() or sys.is_finalizing())
+
+
+def _is_interpreter_shutdown_error(exc):
+    """True when `exc` (or its cause/context chain) stems from Python interpreter shutdown."""
+    seen = set()
+    cur = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, _ServiceShutdownInterrupt):
+            return True
+        msg = str(cur).lower()
+        if isinstance(cur, RuntimeError) and (
+            'interpreter shutdown' in msg
+            or 'cannot schedule new futures' in msg
+            or 'cannot create new thread' in msg
+            or "can't start new thread" in msg
+        ):
+            return True
+        if isinstance(cur, ImportError) and 'sys.meta_path is none' in msg:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+atexit.register(begin_service_shutdown)
+
+
 def _check_step_cancellation(stop_event, cancel_event=None):
     if stop_event is not None and stop_event.is_set():
         raise InterruptedError('协同任务已停止')
+    if is_service_shutting_down():
+        raise _ServiceShutdownInterrupt()
     if cancel_event is not None and cancel_event.is_set():
         raise _SubtaskCanceledByCoordinator()
 
@@ -13318,15 +13375,28 @@ def _canceled_subtask_feedback(handle):
 
 def _run_team_subtasks(ctx, handles, run_worker, respond, *, max_workers=None):
     """Wait for worker completion or a follow-up without leaving the orchestration thread."""
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers or len(handles)) as pool:
+    if is_service_shutting_down():
+        raise _ServiceShutdownInterrupt()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers or len(handles))
+    wait_on_exit = True
+    try:
         with ctx.lock:
             ctx.subtasks = handles
             for idx, handle in enumerate(handles):
-                handle.future = pool.submit(run_worker, idx, handle)
+                try:
+                    handle.future = pool.submit(run_worker, idx, handle)
+                except RuntimeError as exc:
+                    if _is_interpreter_shutdown_error(exc) or is_service_shutting_down():
+                        wait_on_exit = False
+                        raise _ServiceShutdownInterrupt(str(exc)) from exc
+                    raise
                 handle.future.add_done_callback(lambda _: ctx.wakeup_event.set())
             ctx.phase = 'workers'
         try:
             while True:
+                if is_service_shutting_down():
+                    wait_on_exit = False
+                    raise _ServiceShutdownInterrupt()
                 with ctx.lock:
                     ctx.wakeup_event.clear()
                     if ctx.stop_event.is_set():
@@ -13348,6 +13418,8 @@ def _run_team_subtasks(ctx, handles, run_worker, respond, *, max_workers=None):
             with ctx.lock:
                 ctx.phase = 'settling'
                 ctx.subtasks = []
+    finally:
+        pool.shutdown(wait=wait_on_exit)
 
 
 def _specialist_receipts(entries, coordinator_role_id):
@@ -17692,9 +17764,12 @@ def start_team_turn(
     def _orchestrate():
         outcome = 'completed'
         err_msg = None
+        interrupted_by_shutdown = False
         try:
             if stop_event.is_set():
                 raise InterruptedError('这条协同任务已在看板上停止')
+            if is_service_shutting_down():
+                raise _ServiceShutdownInterrupt()
             prior_entries = teams.list_ledger_entries(root_session_id)
             fresh_info = teams.get_team_session(root_session_id) or info
             cfg = fresh_info['config']
@@ -18221,247 +18296,293 @@ def start_team_turn(
                     board, root_session_id, cfg, req_id, turn_start_seq,
                     clean_text or st.get('last_user_prompt') or '', worker_executor,
                 )
+        except _ServiceShutdownInterrupt:
+            interrupted_by_shutdown = True
         except InterruptedError as exc:
-            outcome = 'stopped'
-            err_msg = str(exc) or '已停止'
+            if is_service_shutting_down() and not stop_event.is_set():
+                interrupted_by_shutdown = True
+            else:
+                outcome = 'stopped'
+                err_msg = str(exc) or '已停止'
         except Exception as exc:
-            outcome = 'failed'
-            err_msg = str(exc)[:400] or type(exc).__name__
+            if _is_interpreter_shutdown_error(exc) or is_service_shutting_down():
+                interrupted_by_shutdown = True
+            else:
+                outcome = 'failed'
+                err_msg = str(exc)[:400] or type(exc).__name__
+        except BaseException:
+            interrupted_by_shutdown = True
+            raise
         finally:
             ctx = _active_run(root_session_id)
             if ctx is not None:
                 with ctx.lock:
                     ctx.phase = 'settling'
-            if outcome == 'paused_checkpoint' and checkpoint.get('kind') == 'service_restart':
-                current_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
-                next_checkpoint = current_state.get('checkpoint') or {}
-                if next_checkpoint.get('kind') == 'harness_unavailable':
-                    outcome = 'failed'
-                    detail = next_checkpoint.get('reason') or '宿主通道失联'
-                    err_msg = f'Tower 重启后无法启动自动恢复执行器：{detail}'[:400]
-            if stop_event.is_set():
-                outcome = 'stopped'
-            periodic_verdict = {}
-            if is_periodic_check:
-                replies = [e for e in teams.list_ledger_entries(root_session_id, after_seq=turn_start_seq)
-                           if e.get('entry_kind') == 'role_reply']
-                periodic_verdict = worktree_handlers.settle_background_periodic_watch(
-                    board, root_session_id, request_id=req_id,
-                    final_text=replies[-1].get('text', '') if replies else None,
-                    has_error=bool(err_msg or outcome in {'failed', 'stopped'}),
-                    needs_human=outcome == 'paused_checkpoint',
+            if interrupted_by_shutdown or (
+                is_service_shutting_down() and outcome == 'failed' and not stop_event.is_set()
+            ):
+                _LOG.info(
+                    'Team turn %s interrupted by service shutdown; preserving running/inflight checkpoint for restart recovery',
+                    root_session_id,
                 )
-                if periodic_verdict.get('quiet_noop') is True:
-                    outcome = 'awaiting_async'
-            gate_warning = None
-            if outcome == 'completed':
-                final_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
-                last_gate = final_state.get('final_gate_state') or {}
-                if not is_post_deploy_report and last_gate.get('gate_verdict') == 'FUSE_WARNING':
-                    detail = last_gate.get('summary') or '必检项仍需核对'
-                    gate_warning = f'自动复核有提醒。{detail}'[:400]
-            if outcome == 'completed' and not (gate_warning or is_internal or turn_read_only or stop_event.is_set()):
+                claim_workspaces = set()
                 try:
-                    watches = schedule_store.has_active_watch(root_session_id, armed_after=turn_started_at)
-                    if watches:
-                        outcome = 'awaiting_async'
-                        controller, escalated = teams.resolve_active_controller_state(cfg, final_state)
-                        _record_watch_controller(
-                            (job for job in watches if not (job.get('watch_meta') or {}).get('team_controller_role_id')),
-                            controller, escalated,
-                        )
-                except (OSError, sqlite3.Error, schedule_store.ScheduleValidationError):
-                    _LOG.warning('Unable to check newly armed async watches for %s', root_session_id, exc_info=True)
-            waiting_for_deploy = False
-            try:
-                if is_post_deploy_report:
-                    stopped_by_user = outcome == 'stopped' or stop_event.is_set()
-                    worktree_handlers.finish_post_deploy_report(
-                        board, root_session_id, req_id,
-                        completed=outcome == 'completed' and not stopped_by_user,
-                        canceled=stopped_by_user,
-                    )
-                elif outcome == 'completed' and not (gate_warning or is_internal or stop_event.is_set()):
-                    if not (turn_read_only or (user_meta or {}).get('guest_tool_policy')):
-                        _apply_coordinator_deploy_callback_cancel(board, root_session_id, cfg, turn_start_seq)
-                    waiting_for_deploy = worktree_handlers.prepare_post_deploy_report_wait(board, root_session_id)
-            except Exception:
-                _LOG.exception('Unable to update deployment report state for %s', root_session_id)
-            done_at = time.time()
-            claim_workspaces = set()
-            settled_state = {}
-            # Settle durable team state before updating board.sessions/board.followups so UI polls
-            # never observe followup.status == 'failed' while team.status is still 'running'.
-            with board.lock:
-                try:
-                    if stop_event.is_set():
-                        outcome = 'stopped'
-                        gate_warning = None
-                    waiting_for_watch = outcome == 'awaiting_async'
-                    if outcome == 'stopped' and not err_msg:
-                        err_msg = '这条协同任务已在看板上停止'
-                    updates = {
-                        'status': 'idle' if outcome in {'completed', 'awaiting_async'} else outcome,
-                        'last_turn_outcome': 'fuse_warning' if gate_warning and outcome == 'completed' else outcome,
-                        'turn_read_only': outcome == 'paused_checkpoint' and turn_read_only,
-                        'turn_id': None,
-                        'post_stop_turn': None,
-                        'active_internal_worktree_task': None,
-                        'workflow_actor_sid': None,
-                        'active_role_id': None,
-                        'active_role_can_delegate': False,
-                        'active_role_is_coordinator': False,
-                        'active_worker_sid': None,
-                        'active_roles': [],
-                        'active_worker_baseline': 0,
-                        'active_harness': None,
-                        'active_role_name': None,
-                        'active_role_host': None,
-                        'phase_label': None,
-                        'active_probe': None,
-                        'stage_duration_notice': None,
-                        'hold_coordinator_draft': False,
-                        'active_task_brief': None,
-                        'last_error': err_msg if outcome in {'failed', 'stopped'} else None,
-                    }
-                    if outcome == 'paused_checkpoint' and (turn_read_only or req_id.startswith('workflow_')):
-                        finished_info = teams.get_team_session(root_session_id)
-                        next_checkpoint = finished_info['state'].get('checkpoint') if finished_info else None
-                        next_checkpoint = dict(next_checkpoint or {}, turn_read_only=turn_read_only)
-                        if req_id.startswith('workflow_'):
-                            next_checkpoint['workflow_turn_id'] = req_id
-                            next_checkpoint['workflow_actor_sid'] = state_updates['workflow_actor_sid']
-                        updates['checkpoint'] = next_checkpoint
-                    updates['inflight_checkpoint'] = None
-                    if is_worktree_conflict:
-                        updates['final_gate_state'] = state.get('final_gate_state')
-                    if outcome in {'completed', 'awaiting_async', 'stopped'}:
-                        updates['restart_recovery_attempts'] = []
-                    if outcome != 'paused_checkpoint':
-                        updates['checkpoint'] = None
-                        if outcome in {'stopped', 'failed'}:
-                            current_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
-                            if (current_state.get('final_gate_state') or {}).get('status') == 'running':
-                                updates['final_gate_state'] = None
-                    settled_state = teams.update_team_state(
-                        root_session_id, record_manual_stop=outcome == 'stopped', **updates,
-                    ) or {}
-                except Exception:
-                    _LOG.exception('Failed to settle team state for %s', root_session_id)
-                try:
-                    task = board.sessions.get(root_session_id)
-                    actor_task = board.sessions.get(state_updates['workflow_actor_sid']) or {}
-                    claim_workspaces = {(task or {}).get('cwd'), actor_task.get('cwd')}
-                    silent_watch_handoff = worktree_handlers.silent_background_watch_handoff(
-                        task or {}, is_background_turn=is_background_turn, active_watch=waiting_for_watch,
-                        team={'enabled': True, 'last_turn_outcome': outcome,
-                              'checkpoint': settled_state.get('checkpoint'),
-                              'final_gate_state': settled_state.get('final_gate_state')},
-                        has_error=bool(err_msg or gate_warning or outcome in {'failed', 'stopped'}),
-                    )
-                    business_snapshot = None
-                    if silent_watch_handoff:
-                        seen_at = getattr(board, 'read_markers', {}).get(root_session_id, 0)
-                        read_during_turn = (
-                            seen_at > pre_seen_at and seen_at >= (pre_business_activity_at or 0)
-                        )
-                        business_snapshot = {
-                            'last_activity_at': pre_business_activity_at,
-                            'app_unread': pre_app_unread and not read_during_turn,
-                        }
-                    _settle_team_board_session(
-                        board, root_session_id, now=done_at, event='team_turn_done',
-                        error=err_msg if outcome in {'failed', 'stopped'} else None,
-                        unread=not waiting_for_deploy and outcome in {
-                            'completed', 'paused_checkpoint', 'awaiting_async', 'failed',
-                        },
-                        preserve_business_activity=is_worktree_conflict or silent_watch_handoff,
-                        business_snapshot=business_snapshot,
-                    )
-                    fstate = board.followups.get(root_session_id)
-                    if fstate:
-                        fstate.update(
-                            status='failed' if outcome in {'failed', 'stopped'} else 'completed',
-                            stopped=(outcome == 'stopped'),
-                            error=err_msg,
-                            updated_at=done_at,
-                        )
-                finally:
-                    antigravity_stops(board).pop(root_session_id, None)
-                    claude_stops(board).pop(root_session_id, None)
-            if (outcome == 'paused_checkpoint' and not stop_event.is_set()
-                    and (settled_state.get('checkpoint') or {}).get('kind') == 'design_confirm'):
-                _notify_todo_sink(board, 'notify_session_changed', root_session_id, reason='waiting_confirmation')
-            for claim_cwd in claim_workspaces:
-                ActiveWorkspaceClaims.release_session(claim_cwd, root_session_id)
-            try:
-                if not is_worktree_conflict:
-                    try:
-                        followup_outbox.sync_from_followup(
-                            root_session_id,
-                            req_id,
-                            status='failed' if outcome == 'failed' else ('canceled' if outcome == 'stopped' else 'completed'),
-                            error=err_msg,
-                        )
-                    except Exception:
-                        pass
-                try:
-                    persist_observed(board)
+                    with board.lock:
+                        task = board.sessions.get(root_session_id)
+                        actor_task = board.sessions.get(state_updates['workflow_actor_sid']) or {}
+                        claim_workspaces = {(task or {}).get('cwd'), actor_task.get('cwd')}
                 except Exception:
                     pass
-                if stop_event.is_set():
-                    outcome = 'stopped'
-                if outcome == 'paused_checkpoint' and not is_worktree_conflict:
+                for claim_cwd in claim_workspaces:
                     try:
-                        paused_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
-                        if _is_auto_resumable(paused_state, time.time()):
-                            _ensure_native_resume_watcher(board, [root_session_id])
+                        ActiveWorkspaceClaims.release_session(claim_cwd, root_session_id)
                     except Exception:
-                        _LOG.exception('Unable to check automatic checkpoint recovery for %s', root_session_id)
-                elif outcome == 'failed' and checkpoint.get('kind') == 'service_restart':
-                    try:
-                        from tatai.core.dispatch import wake_worktree_waiters
-                        wake_worktree_waiters(board)
-                    except Exception:
-                        _LOG.exception('Unable to wake Worktree waiters for %s', root_session_id)
-            finally:
+                        pass
                 with _active_runs_lock:
-                    if stop_event.is_set():
-                        outcome = 'stopped'
                     if _active_stop_events.get(root_session_id) is stop_event:
                         _active_stop_events.pop(root_session_id, None)
                         _active_runs.pop(root_session_id, None)
-            _notify_scheduler_idle(board, root_session_id)
-            board.bump_event_seq()
-            notify = getattr(board, '_feishu_service', None)
-            if notify is not None and not waiting_for_deploy and not waiting_for_watch:
+                interrupted_by_shutdown = True
+        if interrupted_by_shutdown:
+            return
+        if outcome == 'paused_checkpoint' and checkpoint.get('kind') == 'service_restart':
+            current_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
+            next_checkpoint = current_state.get('checkpoint') or {}
+            if next_checkpoint.get('kind') == 'harness_unavailable':
+                outcome = 'failed'
+                detail = next_checkpoint.get('reason') or '宿主通道失联'
+                err_msg = f'Tower 重启后无法启动自动恢复执行器：{detail}'[:400]
+        if stop_event.is_set():
+            outcome = 'stopped'
+        periodic_verdict = {}
+        if is_periodic_check:
+            replies = [e for e in teams.list_ledger_entries(root_session_id, after_seq=turn_start_seq)
+                       if e.get('entry_kind') == 'role_reply']
+            periodic_verdict = worktree_handlers.settle_background_periodic_watch(
+                board, root_session_id, request_id=req_id,
+                final_text=replies[-1].get('text', '') if replies else None,
+                has_error=bool(err_msg or outcome in {'failed', 'stopped'}),
+                needs_human=outcome == 'paused_checkpoint',
+            )
+            if periodic_verdict.get('quiet_noop') is True:
+                outcome = 'awaiting_async'
+        gate_warning = None
+        if outcome == 'completed':
+            final_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
+            last_gate = final_state.get('final_gate_state') or {}
+            if not is_post_deploy_report and last_gate.get('gate_verdict') == 'FUSE_WARNING':
+                detail = last_gate.get('summary') or '必检项仍需核对'
+                gate_warning = f'自动复核有提醒。{detail}'[:400]
+        if outcome == 'completed' and not (gate_warning or is_internal or turn_read_only or stop_event.is_set()):
+            try:
+                watches = schedule_store.has_active_watch(root_session_id, armed_after=turn_started_at)
+                if watches:
+                    outcome = 'awaiting_async'
+                    controller, escalated = teams.resolve_active_controller_state(cfg, final_state)
+                    _record_watch_controller(
+                        (job for job in watches if not (job.get('watch_meta') or {}).get('team_controller_role_id')),
+                        controller, escalated,
+                    )
+            except (OSError, sqlite3.Error, schedule_store.ScheduleValidationError):
+                _LOG.warning('Unable to check newly armed async watches for %s', root_session_id, exc_info=True)
+        waiting_for_deploy = False
+        try:
+            if is_post_deploy_report:
+                stopped_by_user = outcome == 'stopped' or stop_event.is_set()
+                worktree_handlers.finish_post_deploy_report(
+                    board, root_session_id, req_id,
+                    completed=outcome == 'completed' and not stopped_by_user,
+                    canceled=stopped_by_user,
+                )
+            elif outcome == 'completed' and not (gate_warning or is_internal or stop_event.is_set()):
+                if not (turn_read_only or (user_meta or {}).get('guest_tool_policy')):
+                    _apply_coordinator_deploy_callback_cancel(board, root_session_id, cfg, turn_start_seq)
+                waiting_for_deploy = worktree_handlers.prepare_post_deploy_report_wait(board, root_session_id)
+        except Exception:
+            _LOG.exception('Unable to update deployment report state for %s', root_session_id)
+        done_at = time.time()
+        claim_workspaces = set()
+        settled_state = {}
+        # Settle durable team state before updating board.sessions/board.followups so UI polls
+        # never observe followup.status == 'failed' while team.status is still 'running'.
+        with board.lock:
+            try:
+                if stop_event.is_set():
+                    outcome = 'stopped'
+                    gate_warning = None
+                waiting_for_watch = outcome == 'awaiting_async'
+                if outcome == 'stopped' and not err_msg:
+                    err_msg = '这条协同任务已在看板上停止'
+                updates = {
+                    'status': 'idle' if outcome in {'completed', 'awaiting_async'} else outcome,
+                    'last_turn_outcome': 'fuse_warning' if gate_warning and outcome == 'completed' else outcome,
+                    'turn_read_only': outcome == 'paused_checkpoint' and turn_read_only,
+                    'turn_id': None,
+                    'post_stop_turn': None,
+                    'active_internal_worktree_task': None,
+                    'workflow_actor_sid': None,
+                    'active_role_id': None,
+                    'active_role_can_delegate': False,
+                    'active_role_is_coordinator': False,
+                    'active_worker_sid': None,
+                    'active_roles': [],
+                    'active_worker_baseline': 0,
+                    'active_harness': None,
+                    'active_role_name': None,
+                    'active_role_host': None,
+                    'phase_label': None,
+                    'active_probe': None,
+                    'stage_duration_notice': None,
+                    'hold_coordinator_draft': False,
+                    'active_task_brief': None,
+                    'last_error': err_msg if outcome in {'failed', 'stopped'} else None,
+                }
+                if outcome == 'paused_checkpoint' and (turn_read_only or req_id.startswith('workflow_')):
+                    finished_info = teams.get_team_session(root_session_id)
+                    next_checkpoint = finished_info['state'].get('checkpoint') if finished_info else None
+                    next_checkpoint = dict(next_checkpoint or {}, turn_read_only=turn_read_only)
+                    if req_id.startswith('workflow_'):
+                        next_checkpoint['workflow_turn_id'] = req_id
+                        next_checkpoint['workflow_actor_sid'] = state_updates['workflow_actor_sid']
+                    updates['checkpoint'] = next_checkpoint
+                updates['inflight_checkpoint'] = None
+                if is_worktree_conflict:
+                    updates['final_gate_state'] = state.get('final_gate_state')
+                if outcome in {'completed', 'awaiting_async', 'stopped'}:
+                    updates['restart_recovery_attempts'] = []
+                if outcome != 'paused_checkpoint':
+                    updates['checkpoint'] = None
+                    if outcome in {'stopped', 'failed'}:
+                        current_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
+                        if (current_state.get('final_gate_state') or {}).get('status') == 'running':
+                            updates['final_gate_state'] = None
+                settled_state = teams.update_team_state(
+                    root_session_id, record_manual_stop=outcome == 'stopped', **updates,
+                ) or {}
+            except Exception:
+                _LOG.exception('Failed to settle team state for %s', root_session_id)
+            try:
+                task = board.sessions.get(root_session_id)
+                actor_task = board.sessions.get(state_updates['workflow_actor_sid']) or {}
+                claim_workspaces = {(task or {}).get('cwd'), actor_task.get('cwd')}
+                silent_watch_handoff = worktree_handlers.silent_background_watch_handoff(
+                    task or {}, is_background_turn=is_background_turn, active_watch=waiting_for_watch,
+                    team={'enabled': True, 'last_turn_outcome': outcome,
+                          'checkpoint': settled_state.get('checkpoint'),
+                          'final_gate_state': settled_state.get('final_gate_state')},
+                    has_error=bool(err_msg or gate_warning or outcome in {'failed', 'stopped'}),
+                )
+                business_snapshot = None
+                if silent_watch_handoff:
+                    seen_at = getattr(board, 'read_markers', {}).get(root_session_id, 0)
+                    read_during_turn = (
+                        seen_at > pre_seen_at and seen_at >= (pre_business_activity_at or 0)
+                    )
+                    business_snapshot = {
+                        'last_activity_at': pre_business_activity_at,
+                        'app_unread': pre_app_unread and not read_during_turn,
+                    }
+                _settle_team_board_session(
+                    board, root_session_id, now=done_at, event='team_turn_done',
+                    error=err_msg if outcome in {'failed', 'stopped'} else None,
+                    unread=not waiting_for_deploy and outcome in {
+                        'completed', 'paused_checkpoint', 'awaiting_async', 'failed',
+                    },
+                    preserve_business_activity=is_worktree_conflict or silent_watch_handoff,
+                    business_snapshot=business_snapshot,
+                )
+                fstate = board.followups.get(root_session_id)
+                if fstate:
+                    fstate.update(
+                        status='failed' if outcome in {'failed', 'stopped'} else 'completed',
+                        stopped=(outcome == 'stopped'),
+                        error=err_msg,
+                        updated_at=done_at,
+                    )
+            finally:
+                antigravity_stops(board).pop(root_session_id, None)
+                claude_stops(board).pop(root_session_id, None)
+        if (outcome == 'paused_checkpoint' and not stop_event.is_set()
+                and (settled_state.get('checkpoint') or {}).get('kind') == 'design_confirm'):
+            _notify_todo_sink(board, 'notify_session_changed', root_session_id, reason='waiting_confirmation')
+        for claim_cwd in claim_workspaces:
+            ActiveWorkspaceClaims.release_session(claim_cwd, root_session_id)
+        try:
+            if not is_worktree_conflict:
                 try:
-                    from tatai.core.board import _notify_feishu
-                    _notify_feishu(board)
+                    followup_outbox.sync_from_followup(
+                        root_session_id,
+                        req_id,
+                        status='failed' if outcome == 'failed' else ('canceled' if outcome == 'stopped' else 'completed'),
+                        error=err_msg,
+                    )
                 except Exception:
                     pass
-            if outcome in {'completed', 'awaiting_async'} and not (
-                gate_warning or is_post_deploy_report
-            ):
+            try:
+                persist_observed(board)
+            except Exception:
+                pass
+            if stop_event.is_set():
+                outcome = 'stopped'
+            if outcome == 'paused_checkpoint' and not is_worktree_conflict:
                 try:
-                    from tatai.core import deploy_queue
-                    from tatai.web.handlers.worktree import dispatch_ready_worktree_auto_merges
-                    if outcome == 'completed' and not (turn_read_only or is_worktree_conflict):
-                        deploy_queue.ensure_completed_turn_armed(board, root_session_id, request_id=req_id)
-                    dispatch_ready_worktree_auto_merges(board)
+                    paused_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}
+                    if _is_auto_resumable(paused_state, time.time()):
+                        _ensure_native_resume_watcher(board, [root_session_id])
                 except Exception:
-                    _LOG.exception('Unable to dispatch automatic Worktree merge for %s', root_session_id)
-            if outcome in {'completed', 'awaiting_async', 'stopped'}:
+                    _LOG.exception('Unable to check automatic checkpoint recovery for %s', root_session_id)
+            elif outcome == 'failed' and checkpoint.get('kind') == 'service_restart':
                 try:
-                    from tatai.core import worktree_integrator
-                    worktree_integrator.flush_pending_post_deploy_continuations(board)
+                    from tatai.core.dispatch import wake_worktree_waiters
+                    wake_worktree_waiters(board)
                 except Exception:
-                    _LOG.exception('Unable to flush pending post-deploy continuations for %s', root_session_id)
-                _dispatch_next_team_followup(board, root_session_id)
+                    _LOG.exception('Unable to wake Worktree waiters for %s', root_session_id)
+        finally:
+            with _active_runs_lock:
+                if stop_event.is_set():
+                    outcome = 'stopped'
+                if _active_stop_events.get(root_session_id) is stop_event:
+                    _active_stop_events.pop(root_session_id, None)
+                    _active_runs.pop(root_session_id, None)
+        _notify_scheduler_idle(board, root_session_id)
+        board.bump_event_seq()
+        notify = getattr(board, '_feishu_service', None)
+        if notify is not None and not waiting_for_deploy and not waiting_for_watch:
+            try:
+                from tatai.core.board import _notify_feishu
+                _notify_feishu(board)
+            except Exception:
+                pass
+        if outcome in {'completed', 'awaiting_async'} and not (
+            gate_warning or is_post_deploy_report
+        ):
+            try:
+                from tatai.core import deploy_queue
+                from tatai.web.handlers.worktree import dispatch_ready_worktree_auto_merges
+                if outcome == 'completed' and not (turn_read_only or is_worktree_conflict):
+                    deploy_queue.ensure_completed_turn_armed(board, root_session_id, request_id=req_id)
+                dispatch_ready_worktree_auto_merges(board)
+            except Exception:
+                _LOG.exception('Unable to dispatch automatic Worktree merge for %s', root_session_id)
+        if outcome in {'completed', 'awaiting_async', 'stopped'}:
+            try:
+                from tatai.core import worktree_integrator
+                worktree_integrator.flush_pending_post_deploy_continuations(board)
+            except Exception:
+                _LOG.exception('Unable to flush pending post-deploy continuations for %s', root_session_id)
+            _dispatch_next_team_followup(board, root_session_id)
 
     try:
+        if is_service_shutting_down():
+            raise _ServiceShutdownInterrupt()
         threading.Thread(target=_orchestrate, daemon=True, name=f'team-orch-{root_session_id[:8]}').start()
-    except RuntimeError as exc:
+    except (_ServiceShutdownInterrupt, RuntimeError) as exc:
+        if isinstance(exc, _ServiceShutdownInterrupt) or _is_interpreter_shutdown_error(exc) or is_service_shutting_down():
+            with _active_runs_lock:
+                if _active_stop_events.get(root_session_id) is stop_event:
+                    _active_stop_events.pop(root_session_id, None)
+                    _active_runs.pop(root_session_id, None)
+            return req_id
         _abort_team_start(board, root_session_id, req_id, stop_event, exc,
                           preserve_business_activity=is_worktree_conflict)
         raise

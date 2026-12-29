@@ -5,6 +5,7 @@ import concurrent.futures
 from dataclasses import dataclass, field
 import inspect
 from pathlib import Path
+import sys
 import tempfile
 import time
 from typing import Any, Callable, Optional
@@ -337,6 +338,16 @@ def _append_unique(target: list[str], items: list[str]) -> None:
             seen.add(item)
 
 
+def _is_interpreter_shutdown_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return isinstance(exc, RuntimeError) and (
+        "interpreter shutdown" in msg
+        or "cannot schedule new futures" in msg
+        or "cannot create new thread" in msg
+        or "can't start new thread" in msg
+    )
+
+
 def execute_dag(
     store,
     run_id: str,
@@ -362,7 +373,11 @@ def execute_dag(
 
     ctx = _setup_cow_context(store, run_id, workspace_cwd, enable_cow_parallel_write, slices_root)
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_workers or 4))) as pool:
+        if sys.is_finalizing():
+            raise RuntimeError("cannot schedule new futures after interpreter shutdown")
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_workers or 4)))
+        wait_on_exit = True
+        try:
             while True:
                 _append_unique(canceled_ids, state_machine.propagate_upstream_failures(store, run_id))
                 if cancel_event is not None and cancel_event.is_set():
@@ -379,9 +394,17 @@ def execute_dag(
                         can_launch, node_cwd = _resolve_node_cwd(ready, by_id, ctx, workspace_cwd)
                         if not can_launch:
                             continue
+                        if sys.is_finalizing():
+                            wait_on_exit = False
+                            raise RuntimeError("cannot schedule new futures after interpreter shutdown")
                         t0 = time.time()
                         store.update_node(ready.node_id, status=NodeStatus.RUNNING, started_at=t0)
-                        fut = pool.submit(_invoke_executor, fn, ready, node_cwd)
+                        try:
+                            fut = pool.submit(_invoke_executor, fn, ready, node_cwd)
+                        except RuntimeError as exc:
+                            if _is_interpreter_shutdown_error(exc):
+                                wait_on_exit = False
+                            raise
                         inflight[fut] = (ready.node_id, t0, node_cwd)
                         running_ids.add(ready.node_id)
                 if not inflight:
@@ -395,6 +418,9 @@ def execute_dag(
                     try:
                         out = fut.result()
                     except Exception as exc:
+                        if _is_interpreter_shutdown_error(exc) or sys.is_finalizing():
+                            wait_on_exit = False
+                            raise
                         out = {"status": "failed", "summary": str(exc), "error": str(exc)}
                     node_results[nid] = out
                     final_status = _settle_node(store, nid, out, t0, t1)
@@ -418,6 +444,8 @@ def execute_dag(
                         failed_ids.append(nid)
                 _append_unique(canceled_ids, state_machine.propagate_upstream_failures(store, run_id))
                 state_machine.advance_run(store, run_id)
+        finally:
+            pool.shutdown(wait=wait_on_exit)
         if not cancel_triggered:
             _maybe_integrate_slices(store, run_id, ctx, canceled_ids)
         state_machine.advance_run(store, run_id)
