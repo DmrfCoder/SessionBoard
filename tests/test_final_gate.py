@@ -762,6 +762,8 @@ class FinalGateTests(unittest.TestCase):
         def probe(conv, *, transcript_path):
             self.assertEqual((conv, transcript_path), ('abc-123', '/tmp/t.jsonl'))
             seen_registered.append(final_gate.is_app_gate_conversation(conv))
+            # Never hide/archive while the Antigravity conversation is still running.
+            self.assertEqual(hide.call_count, 0)
             return {'known': True, 'idle': len(seen_registered) >= 2}
 
         with patch.object(agy_app, 'run_direct_agentapi_job', side_effect=run_job), \

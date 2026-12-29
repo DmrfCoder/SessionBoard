@@ -2367,18 +2367,6 @@ class AntigravityHandlers:
                 # The first invocation can arrive with the launch marker or persisted transcript.
                 return (default_out, None, False, None)
             self._exclude_antigravity_session_locked(event)
-            if (
-                matched_ignored_bg
-                and not event.get('isolated_background')
-                and not event.get('annotation_archived')
-                and event.get('native_session_id')
-            ):
-                from tatai.hosts.antigravity.app import schedule_hide_background_conversation
-                schedule_hide_background_conversation(
-                    event['native_session_id'],
-                    preferred_port=event.get('ls_http_port'),
-                    gemini_home=antigravity_sessions.GEMINI_HOME,
-                )
             return (default_out, None, False, None)
         from tatai.core import teams as _teams
         team_root = (
@@ -2386,20 +2374,6 @@ class AntigravityHandlers:
             if '_prefetched_team_root' in event
             else _teams.root_for_worker_session(sid)
         )
-        if (
-            team_root
-            and team_root != sid
-            and not desktop_question
-            and not event.get('annotation_archived')
-            and event.get('native_session_id')
-        ):
-            from tatai.hosts.antigravity.app import schedule_hide_background_conversation
-            schedule_hide_background_conversation(
-                event['native_session_id'],
-                preferred_port=event.get('ls_http_port'),
-                gemini_home=antigravity_sessions.GEMINI_HOME,
-                force=True,
-            )
         launch_id = event.get('launch_id')
         launch_entry = antigravity_launches(self.server).get(launch_id) if (launch_id and not is_child) else None
         if isinstance(launch_entry, dict):
@@ -2425,14 +2399,6 @@ class AntigravityHandlers:
                             native_session_id=event.get('native_session_id'),
                         )
                     team_root = l_root
-                if not desktop_question and not event.get('annotation_archived') and event.get('native_session_id'):
-                    from tatai.hosts.antigravity.app import schedule_hide_background_conversation
-                    schedule_hide_background_conversation(
-                        event['native_session_id'],
-                        preferred_port=event.get('ls_http_port'),
-                        gemini_home=antigravity_sessions.GEMINI_HOME,
-                        force=True,
-                    )
         task = self.server.sessions.get(root_sid) or {}
         effective_launch = launch_id or task.get('launch_id')
         waits = antigravity_waits(self.server)

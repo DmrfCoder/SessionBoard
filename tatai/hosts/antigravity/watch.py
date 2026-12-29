@@ -46,6 +46,7 @@ _DIRECT_ARCHIVE_THRESHOLD = 3
 BACKFILL_ARCHIVE_INTERVAL = 0.05
 BACKFILL_RETRY_INTERVAL = 60.0
 _BACKFILL_MAX_PENDING = 256
+_BACKFILL_MAX_RETRIES = 5
 _COMPLETION_EVENTS = frozenset({
     'Stop', 'team_turn_done', 'browser_followup', 'host_idle_verified', 'board_stopped', 'stopped_by_board',
 })
@@ -64,6 +65,50 @@ def _worktree_deploy_inputs(board, snapshot, worktree_integrator):
     return cached[1:]
 
 
+def _is_native_active_on_board(board, native_id):
+    """True when `native_id` currently has an active turn, launch, hook, or question on `board`."""
+    if not isinstance(native_id, str) or not native_id:
+        return False
+    norm = native_id.strip().lower()
+    if not norm:
+        return False
+    try:
+        from tatai.core import final_gate
+        if final_gate.is_app_gate_conversation(norm):
+            return True
+    except Exception:
+        pass
+    sid = session_hosts.canonical('antigravity', norm)
+    with board.lock:
+        sessions = getattr(board, 'sessions', None) or {}
+        followups = getattr(board, 'followups', None) or {}
+        waits = antigravity_waits(board)
+        for cand_sid in (sid, f'antigravity:{norm}', norm):
+            row = sessions.get(cand_sid)
+            if isinstance(row, dict):
+                if row.get('status_pending') or row.get('desktop_awaiting_question'):
+                    return True
+                if row.get('status') in {'running', 'launching'} and row.get('worker_status') != 'completed':
+                    return True
+            fstate = followups.get(cand_sid)
+            if isinstance(fstate, dict) and fstate.get('status') in {'starting', 'running', 'waiting_relay'}:
+                return True
+            if waits.pending(cand_sid, 'question') or waits.pending(cand_sid, 'permission'):
+                return True
+            if active_antigravity_desktop_takeover(board, cand_sid):
+                return True
+        for info in antigravity_launches(board).values():
+            if not isinstance(info, dict):
+                continue
+            if info.get('session_id') and info.get('bound_authoritative'):
+                continue
+            l_nid = str(info.get('native_session_id') or '').strip().lower()
+            l_sid = str(info.get('session_id') or '')
+            if l_nid == norm or l_sid in {sid, f'antigravity:{norm}', norm}:
+                return True
+    return False
+
+
 def _archive_backfill_state(board):
     state = getattr(board, '_agy_archive_backfill', None)
     if not isinstance(state, dict):
@@ -73,9 +118,12 @@ def _archive_backfill_state(board):
             'queued': set(),
             'worker': None,
             'retry': {},
+            'retry_counts': {},
             'last_retry_at': time.monotonic(),
         }
         board._agy_archive_backfill = state
+    else:
+        state.setdefault('retry_counts', {})
     return state
 
 
@@ -86,6 +134,19 @@ def _run_archive_backfill(board, state):
                 state['worker'] = None
                 return
             native_id, gemini_home, force = state['queue'].pop(0)
+        if _is_native_active_on_board(board, native_id):
+            with state['lock']:
+                state['queued'].discard(native_id)
+                if native_id not in state['retry'] and len(state['retry']) >= _BACKFILL_MAX_PENDING:
+                    evicted = next(iter(state['retry']))
+                    state['retry'].pop(evicted, None)
+                    state['retry_counts'].pop(evicted, None)
+                state['retry'][native_id] = (gemini_home, force)
+                state['last_retry_at'] = time.monotonic()
+                has_more = bool(state['queue'])
+            if has_more and BACKFILL_ARCHIVE_INTERVAL > 0:
+                time.sleep(BACKFILL_ARCHIVE_INTERVAL)
+            continue
         ok = False
         try:
             ok = bool(hide_background_conversation(native_id, gemini_home=gemini_home, force=force))
@@ -96,20 +157,37 @@ def _run_archive_backfill(board, state):
             state['queued'].discard(native_id)
             if ok:
                 state['retry'].pop(native_id, None)
+                state['retry_counts'].pop(native_id, None)
             else:
-                if native_id not in state['retry'] and len(state['retry']) >= _BACKFILL_MAX_PENDING:
-                    state['retry'].pop(next(iter(state['retry'])), None)
-                state['retry'][native_id] = (gemini_home, force)
-                state['last_retry_at'] = time.monotonic()
                 if auth_blocked:
+                    if native_id not in state['retry'] and len(state['retry']) >= _BACKFILL_MAX_PENDING:
+                        evicted = next(iter(state['retry']))
+                        state['retry'].pop(evicted, None)
+                        state['retry_counts'].pop(evicted, None)
+                    state['retry'][native_id] = (gemini_home, force)
+                    state['last_retry_at'] = time.monotonic()
                     while state['queue']:
                         rem_id, rem_ghome, rem_force = state['queue'].pop(0)
                         state['queued'].discard(rem_id)
                         if rem_id not in state['retry'] and len(state['retry']) >= _BACKFILL_MAX_PENDING:
-                            state['retry'].pop(next(iter(state['retry'])), None)
+                            evicted = next(iter(state['retry']))
+                            state['retry'].pop(evicted, None)
+                            state['retry_counts'].pop(evicted, None)
                         state['retry'][rem_id] = (rem_ghome, rem_force)
                     state['worker'] = None
                     return
+                attempts = int(state['retry_counts'].get(native_id) or 0) + 1
+                if attempts >= _BACKFILL_MAX_RETRIES:
+                    state['retry'].pop(native_id, None)
+                    state['retry_counts'].pop(native_id, None)
+                else:
+                    if native_id not in state['retry'] and len(state['retry']) >= _BACKFILL_MAX_PENDING:
+                        evicted = next(iter(state['retry']))
+                        state['retry'].pop(evicted, None)
+                        state['retry_counts'].pop(evicted, None)
+                    state['retry'][native_id] = (gemini_home, force)
+                    state['retry_counts'][native_id] = attempts
+                    state['last_retry_at'] = time.monotonic()
             has_more = bool(state['queue'])
         if has_more and BACKFILL_ARCHIVE_INTERVAL > 0:
             time.sleep(BACKFILL_ARCHIVE_INTERVAL)
@@ -578,11 +656,27 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 )
                 if needs_pq and inflight.get(sid) is None:
                     precomputed_pq[sid] = antigravity_sessions.pending_desktop_question(tpath)
-            if (is_team_worker or archive_worker_launch) and not item.get('archived'):
+            worker_active = bool(
+                item.get('running')
+                or item.get('status_unknown')
+                or item.get('tail_awaiting_reply')
+                or item.get('idle') is False
+                or active_hook
+                or active_bridge
+                or sidecar_running
+            )
+            if (is_team_worker or archive_worker_launch) and not item.get('archived') and not worker_active:
                 with board.lock:
                     current = board.sessions.get(sid) or {}
                     waits_now = antigravity_waits(board)
-                    if (not current.get('desktop_awaiting_question') and not precomputed_pq.get(sid)
+                    row_active = (
+                        current.get('status_pending')
+                        or (current.get('status') in {'running', 'launching'}
+                            and current.get('worker_status') != 'completed')
+                    )
+                    if (not row_active
+                            and not current.get('desktop_awaiting_question')
+                            and not precomputed_pq.get(sid)
                             and not waits_now.pending(sid, 'question')
                             and not waits_now.pending(sid, 'permission')
                             and inflight.get(sid) is None
@@ -640,7 +734,14 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     if remove_session_row(board.sessions, sid, reason='ignored_background_session', source='antigravity.watch.sync_antigravity_sessions', excluded=True) is not None:
                         board.followups.pop(sid, None)
                         changed = True
-                    archive_candidates.append((native_id, False))
+                    bg_active = bool(
+                        item.get('running')
+                        or item.get('status_unknown')
+                        or item.get('tail_awaiting_reply')
+                        or item.get('idle') is False
+                    )
+                    if not bg_active:
+                        archive_candidates.append((native_id, False))
                     continue
                 activity_at = item.get('activity_at', item.get('updated_at'))
                 if item.get('transcript_path'):

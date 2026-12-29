@@ -50,6 +50,7 @@ class AntigravityArchiveProtocolCompatTests(unittest.TestCase):
             agy_app._UNARCHIVING_BG_INFLIGHT.clear()
             agy_app._UNARCHIVE_BG_ATTEMPTED_AT.clear()
             agy_app._ARCHIVE_RPC_PATH_BY_PORT.clear()
+            agy_app._ARCHIVE_AUTH_VERIFIED.clear()
             agy_app._ARCHIVE_AUTH_BLOCKED_UNTIL.clear()
             agy_app._ARCHIVE_WARN_LAST_AT.clear()
 
@@ -60,6 +61,7 @@ class AntigravityArchiveProtocolCompatTests(unittest.TestCase):
             agy_app._UNARCHIVING_BG_INFLIGHT.clear()
             agy_app._UNARCHIVE_BG_ATTEMPTED_AT.clear()
             agy_app._ARCHIVE_RPC_PATH_BY_PORT.clear()
+            agy_app._ARCHIVE_AUTH_VERIFIED.clear()
             agy_app._ARCHIVE_AUTH_BLOCKED_UNTIL.clear()
             agy_app._ARCHIVE_WARN_LAST_AT.clear()
 
@@ -255,6 +257,64 @@ class AntigravityArchiveProtocolCompatTests(unittest.TestCase):
         self.assertEqual(len(logs.output), 1)
         self.assertIn(conv, logs.output[0])
         self.assertIn('404', logs.output[0])
+
+    def test_hide_skips_rpc_when_conversation_already_archived_on_disk(self):
+        conv = str(uuid.uuid4())
+        with tempfile.TemporaryDirectory() as root:
+            gemini = Path(root) / '.gemini'
+            ann = gemini / 'antigravity' / 'annotations' / f'{conv}.pbtxt'
+            ann.parent.mkdir(parents=True, exist_ok=True)
+            ann.write_text('title: "worker"\narchived: true\n', encoding='utf-8')
+            hubs = [{'http_port': 54325, 'csrf_token': 'tok-ls'}]
+            with patch.object(agy_app, '_discover_all_daemon_hubs', return_value=hubs), \
+                    patch('urllib.request.urlopen', side_effect=AssertionError('must not call RPC')):
+                self.assertTrue(agy_app.hide_background_conversation(conv, gemini_home=gemini, force=True))
+                self.assertIn(conv, agy_app._ARCHIVED_BG_CONVERSATIONS)
+
+    def test_hide_refuses_to_archive_running_or_awaiting_conversation(self):
+        conv = str(uuid.uuid4())
+        hubs = [{'http_port': 54326, 'csrf_token': 'tok-ls'}]
+        for probe_state in (
+            {'known': True, 'running': True, 'idle': False, 'tail_awaiting_reply': False, 'status_unknown': False},
+            {'known': True, 'running': False, 'idle': True, 'tail_awaiting_reply': True, 'status_unknown': False},
+            {'known': False, 'running': False, 'idle': False, 'tail_awaiting_reply': False, 'status_unknown': True},
+        ):
+            with self.subTest(probe_state=probe_state):
+                with agy_app._bg_archive_lock:
+                    agy_app._ARCHIVING_BG_INFLIGHT.clear()
+                with patch.object(agy_sessions, 'is_conversation_archived', return_value=False), \
+                        patch.object(agy_sessions, 'probe_conversation_status', return_value=probe_state), \
+                        patch.object(agy_app, '_discover_all_daemon_hubs', return_value=hubs), \
+                        patch('urllib.request.urlopen', side_effect=AssertionError('must not cancel running cascade')):
+                    self.assertFalse(agy_app.hide_background_conversation(conv, force=True))
+
+    def test_per_conversation_404_after_verified_hub_does_not_trip_auth_cooldown(self):
+        ok_conv = str(uuid.uuid4())
+        missing_conv = str(uuid.uuid4())
+        hubs = [{'http_port': 54327, 'csrf_token': 'tok-valid'}]
+        seen = []
+
+        def fake_urlopen(req, timeout=1.5):
+            seen.append(req.full_url)
+            body = json.loads(req.data.decode('utf-8'))
+            cid = body.get('cascadeId') or body.get('conversationId')
+            if req.full_url.endswith(agy_app._ARCHIVE_RPC_ANNOTATIONS_PATH):
+                if cid == ok_conv:
+                    return _FakeResp(200)
+                raise urllib_error.HTTPError(
+                    req.full_url, 404, 'Not Found', hdrs={},
+                    fp=io.BytesIO(b'{"code":"not_found","message":"conversation not found"}'),
+                )
+            raise _http_error(req.full_url, 401, 'Unauthorized')
+
+        with patch.object(agy_app, '_discover_all_daemon_hubs', return_value=hubs), \
+                patch('urllib.request.urlopen', side_effect=fake_urlopen):
+            self.assertTrue(agy_app.hide_background_conversation(ok_conv, force=True))
+            self.assertFalse(agy_app.hide_background_conversation(missing_conv, force=True))
+            self.assertFalse(agy_app.is_archive_auth_blocked())
+        # Must NOT have fallen through to legacy /jetski 401 path after not_found on annotations RPC.
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(all(u.endswith(agy_app._ARCHIVE_RPC_ANNOTATIONS_PATH) for u in seen))
 
 
 class AntigravityBackfillAndDeployArchiveTests(unittest.TestCase):
@@ -548,6 +608,53 @@ class AntigravityBackfillAndDeployArchiveTests(unittest.TestCase):
                 patch.object(agy_watch, 'is_archive_auth_blocked', return_value=True):
             agy_watch._maybe_retry_archive_backfill(self.board)
         self.assertEqual(len(attempts), 1)
+
+    def test_sync_and_backfill_defer_active_running_team_worker_until_idle(self):
+        root_native = str(uuid.uuid4())
+        worker_native = str(uuid.uuid4())
+        root_sid = session_hosts.register('antigravity', root_native, str(self.workspace))
+        worker_sid = session_hosts.register('antigravity', worker_native, str(self.workspace))
+        teams.enable_team_session(root_sid, dict(teams.daily_dev_preset()), data_dir=self.data)
+        teams.bind_worker_session(root_sid, 'coder', worker_sid, 'antigravity', worker_native, data_dir=self.data)
+
+        # Active sidecar worker must NOT be archived during sync or backfill retry.
+        self.board.sessions[worker_sid] = {
+            'session_id': worker_sid, 'provider': 'antigravity', 'native_session_id': worker_native,
+            'is_team_worker': True, 'status': 'running',
+        }
+        self.board.followups[worker_sid] = {
+            'provider': 'antigravity', 'transport': 'app_sidecar', 'status': 'running',
+            'internal_team_step': True,
+        }
+        discovered_running = [
+            {'native_session_id': root_native, 'title': '主会话', 'cwd': str(self.workspace), 'updated_at': 10.0, 'archived': False},
+            {'native_session_id': worker_native, 'title': 'worker', 'cwd': str(self.workspace), 'updated_at': 11.0, 'archived': False, 'running': True, 'idle': False},
+        ]
+        with patch.object(agy_sessions, 'discover_sessions', return_value=(discovered_running, set())), \
+                patch.object(agy_sessions, 'drain_unarchived_background_ids', return_value=[]), \
+                patch.object(agy_watch, 'schedule_hide_background_conversation') as hide_mock:
+            agy_watch.sync_antigravity_sessions(self.board, gemini_home=self.gemini)
+        hide_mock.assert_not_called()
+
+        # Backfill worker must also defer an active worker instead of calling hide_background_conversation.
+        called = []
+        with patch.object(agy_watch, 'BACKFILL_ARCHIVE_INTERVAL', 0.0), \
+                patch.object(agy_watch, 'hide_background_conversation', side_effect=lambda nid, **_: called.append(nid) or True):
+            agy_watch._enqueue_archive_backfill(self.board, [(worker_native, True)], gemini_home=self.gemini)
+            self.assertTrue(self._wait_backfill_idle())
+        self.assertEqual(called, [])
+        self.assertIn(worker_native, self.board._agy_archive_backfill['retry'])
+
+        # Once the worker completes and becomes idle, backfill retry archives it cleanly.
+        self.board.sessions[worker_sid]['status'] = 'completed'
+        self.board.followups[worker_sid]['status'] = 'completed'
+        self.board._agy_archive_backfill['last_retry_at'] -= 61.0
+        with patch.object(agy_watch, 'BACKFILL_ARCHIVE_INTERVAL', 0.0), \
+                patch.object(agy_watch, 'hide_background_conversation', side_effect=lambda nid, **_: called.append(nid) or True):
+            agy_watch._maybe_retry_archive_backfill(self.board)
+            self.assertTrue(self._wait_backfill_idle())
+        self.assertEqual(called, [worker_native])
+        self.assertNotIn(worker_native, self.board._agy_archive_backfill['retry'])
 
 
 if __name__ == '__main__':

@@ -2850,6 +2850,26 @@ def desktop_summaries(gemini_home=None):
     return summaries, subagents
 
 
+def is_conversation_archived(native_id, *, gemini_home=None):
+    """Return True when a local Antigravity annotation file already marks `native_id` archived."""
+    if not isinstance(native_id, str) or not UUID_RE.fullmatch(native_id.strip()):
+        return False
+    cid = native_id.strip().lower()
+    base = Path(gemini_home) if gemini_home else GEMINI_HOME
+    for app in APP_DIRS:
+        ann_path = base / app / 'annotations' / f'{cid}.pbtxt'
+        try:
+            st = ann_path.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 256 * 1024:
+                continue
+        except OSError:
+            continue
+        _ts, _title, archived = _read_annotation_cached(str(ann_path), st)
+        if archived:
+            return True
+    return False
+
+
 def _read_annotation_cached(ann_path_str, st):
     """Read `(view_ts, title, archived)` from an annotation `.pbtxt` file using `_annotation_cache`."""
     stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
@@ -3222,7 +3242,13 @@ def _build_session_item(cid, summary, chosen, mtime, meta, view_ts, ann_title, a
         extra_titles=(ann_title, prompt_title),
         prompt=prompt_title,
     ):
-        if not ann_archived:
+        tail_info = meta['tail_info'] if chosen is not None else _EMPTY_TAIL_INFO
+        bg_running = bool(summary.get('running')) or (
+            summary.get('status') == 'CASCADE_RUN_STATUS_IDLE'
+            and summary.get('not_fully_idle')
+            and tail_info['tail_awaiting_reply']
+        ) or (not summary and tail_info['tail_awaiting_reply'])
+        if not ann_archived and not bg_running and (bool(summary.get('idle')) or not summary):
             with _lock:
                 _lru_set(_unarchived_bg_ids, cid, None, _UNARCHIVED_BG_IDS_MAX)
         return None, True

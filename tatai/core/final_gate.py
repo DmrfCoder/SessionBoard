@@ -1078,20 +1078,16 @@ def _evaluate_via_antigravity_app(
     def await_answer(conv, baseline=None):
         with _active_app_gates_lock:
             _active_app_gates.add(conv)
+        should_hide = False
         try:
-            if baseline is None:
-                hide(conv)
-            else:
+            if baseline is not None:
                 if stop_event is not None and stop_event.is_set():
                     raise InterruptedError('协同任务已停止')
                 # Register the read-only guard before the send can start executing tools.
-                try:
-                    sent = run_direct_agentapi_job({
-                        **job, 'job_id': 'final_gate_' + uuid.uuid4().hex[:8],
-                        'kind': 'send_message', 'native_session_id': conv,
-                    })
-                finally:
-                    hide(conv)
+                sent = run_direct_agentapi_job({
+                    **job, 'job_id': 'final_gate_' + uuid.uuid4().hex[:8],
+                    'kind': 'send_message', 'native_session_id': conv,
+                })
                 if not sent.get('ok'):
                     raise RuntimeError('Gemini 桌面端未能续写后台对话')
             path = None
@@ -1108,6 +1104,7 @@ def _evaluate_via_antigravity_app(
                         path = antigravity_sessions.find_transcript(conv)
                     final = antigravity_sessions.latest_final_answer_step(path) if path is not None else None
                     if final and (baseline is None or final[0] > baseline):
+                        should_hide = True
                         return _extract_json_object(final[1]), final[0]
                 poll_interval = min(APP_GATE_POLL_INTERVAL, max(0, deadline - time.monotonic()))
                 if stop_event is not None:
@@ -1119,10 +1116,13 @@ def _evaluate_via_antigravity_app(
                 cancel_antigravity_invocation(conv)
             except Exception:
                 pass
+            should_hide = True
             raise
         finally:
             with _active_app_gates_lock:
                 _active_app_gates.discard(conv)
+            if should_hide:
+                hide(conv)
 
     def remember(conv, uses, step):
         if reuse_key is not None and uses < max_reuse_turns:

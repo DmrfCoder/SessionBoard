@@ -1596,10 +1596,19 @@ def reconcile_historical_workers(board):
                     task['is_team_worker'] = True
                     changed = True
             if provider == 'antigravity' and native_id:
-                try:
-                    schedule_hide_background_conversation(native_id, force=True)
-                except Exception:
-                    pass
+                with board.lock:
+                    cur_task = dict((getattr(board, 'sessions', None) or {}).get(sid) or {})
+                    cur_fstate = dict((getattr(board, 'followups', None) or {}).get(sid) or {})
+                worker_active = (
+                    cur_task.get('status') in {'running', 'launching'}
+                    or cur_task.get('status_pending')
+                    or cur_fstate.get('status') in {'starting', 'running', 'waiting_relay'}
+                )
+                if not worker_active:
+                    try:
+                        schedule_hide_background_conversation(native_id, force=False)
+                    except Exception:
+                        pass
     if changed:
         try:
             persist_observed(board)
@@ -4856,8 +4865,6 @@ def _launch_or_resume_antigravity_worker(
                 safe_conv = conv_id.lower() if isinstance(conv_id, str) and conv_id.lower() not in excluded_conv_ids else None
                 native_id = (bound_task or {}).get('native_session_id') or safe_conv
             teams.bind_worker_session(root_sid, bind_role_id, bound_sid, 'antigravity', native_id, app_model=model)
-            if bound_sid != root_sid and native_id:
-                schedule_hide_background_conversation(native_id, force=True)
             return bound_sid, 0, 'app'
 
         extra_dirs = [paths.UPLOADS_DIR / root_sid] if image_paths else []
@@ -4915,8 +4922,6 @@ def _launch_or_resume_antigravity_worker(
                 }
             persist_observed(board)
             teams.bind_worker_session(root_sid, bind_role_id, sid, 'antigravity', native_id)
-            if sid != root_sid and native_id:
-                schedule_hide_background_conversation(native_id, force=True)
 
         prompt_with_imgs = cli_dispatch_prompt(board, 'antigravity', None, prompt_with_imgs, req_id)
         env = cli_turn_runner.clean_cli_env(provider='antigravity', launch_id=launch_id,
@@ -5037,8 +5042,6 @@ def _launch_or_resume_antigravity_worker(
             **({'team_step_model': app_model} if app_model else {}),
         }
         dispatch_antigravity_sidecar_followup(board, worker_sid, spec)
-        if worker_sid != root_sid and native:
-            schedule_hide_background_conversation(native, force=True)
         return worker_sid, baseline_count, 'app'
 
     prompt_with_imgs = cli_dispatch_prompt(board, 'antigravity', worker_sid, prompt_with_imgs, req_id)
@@ -5063,8 +5066,6 @@ def _launch_or_resume_antigravity_worker(
             workflow_read_only=workflow_read_only,
             lane='priority' if is_coordinator else 'worker',
         )
-    if worker_sid != root_sid and native:
-        schedule_hide_background_conversation(native, force=True)
     with board.lock:
         followup = board.followups.get(worker_sid)
         if isinstance(followup, dict):
@@ -9319,7 +9320,9 @@ def _execute_role_attempt(
             wtask = dict(board.sessions.get(worker_sid) or {})
         if role.get('host') == 'antigravity' and worker_sid != root_sid:
             w_native = wtask.get('native_session_id')
-            if w_native:
+            with board.lock:
+                wfstate = dict((getattr(board, 'followups', None) or {}).get(worker_sid) or {})
+            if w_native and wfstate.get('status') not in {'starting', 'running', 'waiting_relay'}:
                 schedule_hide_background_conversation(w_native, force=True)
         metrics_baseline = baseline_count
         if (

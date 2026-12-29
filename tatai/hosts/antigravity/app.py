@@ -1324,6 +1324,7 @@ _ARCHIVE_RPC_PATHS = (
     '/jetski.product.v1.ConversationService/UpdateConversation',
 )
 _ARCHIVE_RPC_PATH_BY_PORT = {}
+_ARCHIVE_AUTH_VERIFIED = {}
 _ARCHIVE_AUTH_BLOCKED_UNTIL = {}
 _ARCHIVE_AUTH_COOLDOWN = 300.0
 _ARCHIVE_WARN_LAST_AT = {}
@@ -1519,6 +1520,46 @@ def _trip_hub_auth_block(http_port, csrf_token, detail, *, now=None):
         )
 
 
+def _remember_archive_auth_verified(http_port, csrf_token):
+    key = (http_port, csrf_token)
+    with _bg_archive_lock:
+        if key not in _ARCHIVE_AUTH_VERIFIED and len(_ARCHIVE_AUTH_VERIFIED) >= _MAX_ARCHIVED_BG_CACHE:
+            _ARCHIVE_AUTH_VERIFIED.pop(next(iter(_ARCHIVE_AUTH_VERIFIED)), None)
+        _ARCHIVE_AUTH_VERIFIED[key] = True
+
+
+def _is_archive_auth_verified(http_port, csrf_token):
+    with _bg_archive_lock:
+        return (http_port, csrf_token) in _ARCHIVE_AUTH_VERIFIED
+
+
+def _is_conversation_active_for_archive(native_id, *, gemini_home=None):
+    """True when archiving `native_id` now could cancel an active Antigravity cascade.
+
+    Antigravity Language Server automatically calls CancelCascade(kill_background_tasks=true)
+    whenever UpdateConversationAnnotations(archived=True) is sent, so archiving must be
+    deferred until the conversation is confirmed idle.
+    """
+    cid = native_id.strip().lower()
+    try:
+        from tatai.core import final_gate
+        if final_gate.is_app_gate_conversation(cid):
+            return True
+    except Exception:
+        pass
+    try:
+        status = antigravity_sessions.probe_conversation_status(cid, gemini_home=gemini_home)
+    except Exception:
+        return False
+    if not isinstance(status, dict):
+        return False
+    if status.get('running') or status.get('tail_awaiting_reply') or status.get('status_unknown'):
+        return True
+    if status.get('known') and not status.get('idle'):
+        return True
+    return False
+
+
 def _clear_hub_auth_block(http_port, csrf_token):
     with _bg_archive_lock:
         _ARCHIVE_AUTH_BLOCKED_UNTIL.pop((http_port, csrf_token), None)
@@ -1565,6 +1606,7 @@ def _update_conversation_archive(native_id, archived, *, preferred_port, gemini_
         }
         hub_statuses = []
         hub_last_error = None
+        not_found_conversation = False
         for rpc_path in _ordered_archive_paths(http_port):
             body = _archive_request_body(rpc_path, native_id, archived)
             req = urllib_request.Request(
@@ -1578,16 +1620,23 @@ def _update_conversation_archive(native_id, archived, *, preferred_port, gemini_
                     status = getattr(resp, 'status', 200)
                     if 200 <= status < 300:
                         _clear_hub_auth_block(http_port, csrf_token)
+                        _remember_archive_auth_verified(http_port, csrf_token)
                         _remember_archive_path(http_port, rpc_path)
                         return True
                     hub_statuses.append(status)
                     hub_last_error = f'port={http_port} path={rpc_path} status={status}'
                     last_error = hub_last_error
             except Exception as exc:
+                err_body = ''
                 if isinstance(exc, urllib_error.HTTPError):
                     hub_statuses.append(exc.code)
                     hub_last_error = f'port={http_port} path={rpc_path} status={exc.code} error={exc}'
                     last_error = hub_last_error
+                    try:
+                        raw_err = exc.read(512)
+                        err_body = raw_err.decode('utf-8', 'replace').lower() if isinstance(raw_err, (bytes, bytearray)) else str(raw_err or '').lower()
+                    except Exception:
+                        err_body = ''
                     try:
                         exc.close()
                     except Exception:
@@ -1596,15 +1645,27 @@ def _update_conversation_archive(native_id, archived, *, preferred_port, gemini_
                     hub_statuses.append(None)
                     hub_last_error = f'port={http_port} path={rpc_path} error={exc}'
                     last_error = hub_last_error
+                if (
+                    rpc_path == _ARCHIVE_RPC_ANNOTATIONS_PATH
+                    and hub_statuses[-1] == 404
+                    and 'not_found' in err_body
+                    and 'unimplemented' not in err_body
+                ):
+                    not_found_conversation = True
+                    break
                 reason = getattr(exc, 'reason', None)
                 if isinstance(exc, (TimeoutError, socket.timeout)) or isinstance(reason, (TimeoutError, socket.timeout)):
                     break
                 continue
-        if (
-            hub_statuses
+        primary_auth_rejected = bool(hub_statuses and hub_statuses[0] in {401, 403})
+        unverified_auth_rejected = (
+            not not_found_conversation
+            and not _is_archive_auth_verified(http_port, csrf_token)
+            and bool(hub_statuses)
             and any(code in {401, 403} for code in hub_statuses)
             and all(code in {401, 403, 404} for code in hub_statuses)
-        ):
+        )
+        if primary_auth_rejected or unverified_auth_rejected:
             _trip_hub_auth_block(http_port, csrf_token, hub_last_error or 'HTTP 401/403')
         else:
             non_auth_failed_hubs += 1
@@ -1629,6 +1690,18 @@ def hide_background_conversation(native_id, *, preferred_port=None, gemini_home=
         _ARCHIVING_BG_INFLIGHT[native_id] = now
 
     try:
+        try:
+            already_archived = antigravity_sessions.is_conversation_archived(native_id, gemini_home=gemini_home)
+        except Exception:
+            already_archived = False
+        if already_archived:
+            with _bg_archive_lock:
+                if len(_ARCHIVED_BG_CONVERSATIONS) >= _MAX_ARCHIVED_BG_CACHE:
+                    _ARCHIVED_BG_CONVERSATIONS.pop(next(iter(_ARCHIVED_BG_CONVERSATIONS)), None)
+                _ARCHIVED_BG_CONVERSATIONS[native_id] = True
+            return True
+        if _is_conversation_active_for_archive(native_id, gemini_home=gemini_home):
+            return False
         if not _update_conversation_archive(
             native_id, True, preferred_port=preferred_port, gemini_home=gemini_home, timeout=timeout,
         ):
