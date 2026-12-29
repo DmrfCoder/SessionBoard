@@ -805,6 +805,10 @@ class AntigravityHandlers:
         worker_id = payload.get('worker_id')
         pid = payload.get('pid')
         has_agentapi = bool(payload.get('has_agentapi', True))
+        raw_support = payload.get('supports_send_model')
+        supports_send_model = raw_support if isinstance(raw_support, bool) else False
+        raw_port = payload.get('hub_port')
+        hub_port = raw_port if type(raw_port) is int and 1 <= raw_port <= 65535 else None
         raw_wait = payload.get('wait_seconds')
         if isinstance(raw_wait, (int, float)) and not isinstance(raw_wait, bool):
             wait_seconds = max(0.0, min(float(raw_wait), SIDECAR_POLL_WAIT))
@@ -820,6 +824,8 @@ class AntigravityHandlers:
             worker_id=worker_id if isinstance(worker_id, str) else None,
             pid=pid if isinstance(pid, int) and not isinstance(pid, bool) else None,
             has_agentapi=has_agentapi,
+            supports_send_model=supports_send_model,
+            hub_port=hub_port,
             wait_seconds=wait_seconds,
             on_connect=_notify_connected,
         )
@@ -858,6 +864,7 @@ class AntigravityHandlers:
         result = {
             'ok': ok,
             'returncode': payload.get('returncode'),
+            'unsupported_send_model': bool(payload.get('unsupported_send_model')),
             'stdout': stdout[:4000],
             'stderr': stderr[:4000],
             'conversation_id': conv_id,

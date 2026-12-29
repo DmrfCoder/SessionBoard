@@ -3,6 +3,8 @@ import secrets
 import threading
 import time
 
+from antigravity_app_sidecar import is_unsupported_send_model_error
+
 SIDECAR_POLL_WAIT = 12.0
 SIDECAR_CONNECTED_TTL = 30.0
 
@@ -17,6 +19,10 @@ class AntigravitySidecarQueue:
         self.last_poll_at = 0.0
         self.has_agentapi = False
         self.last_worker = None
+        self._supports_send_model = False
+        self._hub_port = None
+        self._unsupported_send_model_workers = set()
+        self._unsupported_send_model_order = []
         self.jobs = {}
         self.pending_order = []
         self.done_events = {}
@@ -30,6 +36,30 @@ class AntigravitySidecarQueue:
         ts = time.time() if now is None else float(now)
         with self.lock:
             return self._is_connected_locked(ts)
+
+    def supports_send_model(self, now=None):
+        ts = time.time() if now is None else float(now)
+        with self.lock:
+            return bool(self._is_connected_locked(ts) and self.has_agentapi and self._supports_send_model)
+
+    def sidecar_hub_port(self, now=None):
+        ts = time.time() if now is None else float(now)
+        with self.lock:
+            return self._hub_port if self._is_connected_locked(ts) else None
+
+    def _mark_send_model_unsupported_locked(self, worker_id):
+        self._supports_send_model = False
+        if worker_id is not None and worker_id not in self._unsupported_send_model_workers:
+            self._unsupported_send_model_workers.add(worker_id)
+            self._unsupported_send_model_order.append(worker_id)
+            if len(self._unsupported_send_model_order) > 64:
+                self._unsupported_send_model_workers.discard(self._unsupported_send_model_order.pop(0))
+
+    def mark_send_model_unsupported(self, worker_id=None):
+        with self.lock:
+            if worker_id is None:
+                worker_id = (self.last_worker or {}).get('worker_id')
+            self._mark_send_model_unsupported_locked(worker_id)
 
     def _claim_next_locked(self, worker_id):
         while self.pending_order:
@@ -54,13 +84,15 @@ class AntigravitySidecarQueue:
             return claimed
         return None
 
-    def poll(self, *, worker_id=None, pid=None, has_agentapi=True, wait_seconds=SIDECAR_POLL_WAIT, on_connect=None):
+    def poll(self, *, worker_id=None, pid=None, has_agentapi=True, supports_send_model=False, hub_port=None, wait_seconds=SIDECAR_POLL_WAIT, on_connect=None):
         with self.cond:
             now = time.time()
             was_connected = self._is_connected_locked(now)
             self.active_polls += 1
             self.last_poll_at = now
             self.has_agentapi = bool(has_agentapi)
+            self._supports_send_model = bool(supports_send_model) and worker_id not in self._unsupported_send_model_workers
+            self._hub_port = hub_port if type(hub_port) is int and 1 <= hub_port <= 65535 else None
             self.last_worker = {'worker_id': worker_id, 'pid': pid, 'has_agentapi': bool(has_agentapi)}
         if not was_connected and on_connect:
             on_connect()
@@ -115,6 +147,11 @@ class AntigravitySidecarQueue:
                 self.pending_order = [item for item in self.pending_order if item != job_id]
             if job is None:
                 return None
+            if (job['kind'] == 'send_message' and job.get('model') and not result.get('ok')
+                    and (result.get('unsupported_send_model') or is_unsupported_send_model_error(
+                        result.get('stdout'), result.get('stderr')))):
+                self._mark_send_model_unsupported_locked(job.get('worker_id'))
+                result['unsupported_send_model'] = True
             job['completed_at'] = time.time()
             self.results[job_id] = dict(result)
             if notify:

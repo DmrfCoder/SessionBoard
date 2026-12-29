@@ -205,6 +205,9 @@ def discover_local_hubs(*, gemini_home=None, home=None):
             continue
         pid = payload.get('pid')
         http_port = payload.get('httpPort')
+        https_port = payload.get('httpsPort')
+        if not isinstance(https_port, int) or isinstance(https_port, bool) or not (1 <= https_port <= 65535):
+            https_port = None
         csrf_token = payload.get('csrfToken')
         if (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1
                 or not isinstance(http_port, int) or isinstance(http_port, bool) or not (1 <= http_port <= 65535)
@@ -224,6 +227,7 @@ def discover_local_hubs(*, gemini_home=None, home=None):
         raw_hubs.append({
             'pid': pid,
             'http_port': http_port,
+            'https_port': https_port,
             'csrf_token': csrf_token.strip(),
             'ls_version': str(payload.get('lsVersion') or ''),
             'priority': priority,
@@ -400,20 +404,27 @@ def _presence_lock_is_held(lock_file):
 def order_hubs_for_conversation(native_session_id, hubs, *, gemini_home=None, home=None, lsof_runner=None):
     """Put the exact hub daemon holding `presence/<conversation_id>.lock` first when multiple hubs run."""
     ordered = list(hubs or [])
+    owners = _conversation_hub_owner_pids(native_session_id, ordered, gemini_home=gemini_home,
+                                          home=home, lsof_runner=lsof_runner)
+    return [h for h in ordered if h['pid'] in owners] + [h for h in ordered if h['pid'] not in owners]
+
+
+def _conversation_hub_owner_pids(native_session_id, hubs, *, gemini_home=None, home=None, lsof_runner=None):
+    ordered = list(hubs or [])
     if len(ordered) <= 1 or not isinstance(native_session_id, str):
-        return ordered
+        return set()
     conv_id = native_session_id.strip().lower()
     if not UUID_TEXT.fullmatch(conv_id):
-        return ordered
+        return set()
     g_home = _resolve_gemini_home(gemini_home=gemini_home, home=home)
     lock_file = g_home / 'antigravity' / 'presence' / f'{conv_id}.lock'
     try:
         if not lock_file.is_file() or lock_file.is_symlink():
-            return ordered
+            return set()
     except OSError:
-        return ordered
+        return set()
     if lsof_runner is None and not _presence_lock_is_held(lock_file):
-        return ordered
+        return set()
 
     pid_csv = ','.join(str(h['pid']) for h in ordered)
     cmd = ['/usr/sbin/lsof', '-a', '-p', pid_csv, '-t', '--', str(lock_file)]
@@ -422,9 +433,11 @@ def order_hubs_for_conversation(native_session_id, hubs, *, gemini_home=None, ho
             proc = lsof_runner(cmd)
         else:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5)
+        if getattr(proc, 'returncode', 0) != 0:
+            return set()
         stdout = getattr(proc, 'stdout', '') or ''
     except (OSError, subprocess.SubprocessError):
-        return ordered
+        return set()
 
     owner_pids = set()
     for line in stdout.splitlines():
@@ -432,10 +445,22 @@ def order_hubs_for_conversation(native_session_id, hubs, *, gemini_home=None, ho
         if token.isdigit():
             owner_pids.add(int(token))
     if not owner_pids:
-        return ordered
-    owners = [h for h in ordered if h['pid'] in owner_pids]
-    others = [h for h in ordered if h['pid'] not in owner_pids]
-    return owners + others
+        return set()
+    return owner_pids
+
+
+def sidecar_owns_conversation_hub(board, native_session_id, *, gemini_home=None, home=None, lsof_runner=None):
+    """Reject only confirmed ownership by a different live desktop Hub."""
+    port = antigravity_sidecar(board).sidecar_hub_port()
+    if port is None:
+        return True
+    hubs = discover_local_hubs(gemini_home=gemini_home, home=home)
+    if len(hubs) <= 1:
+        return True
+    owners = _conversation_hub_owner_pids(native_session_id, hubs, gemini_home=gemini_home,
+                                          home=home, lsof_runner=lsof_runner)
+    owner_hubs = [hub for hub in hubs if hub['pid'] in owners]
+    return not owner_hubs or any(port in {hub.get('http_port'), hub.get('https_port')} for hub in owner_hubs)
 
 
 _TARGET_PROJECT_MISMATCH_RE = re.compile(r'does not match target project_id\s+\\?"([^"\\]*)\\?"')
@@ -946,6 +971,11 @@ def apply_antigravity_job_result(board, job, result):
     conv_id = result.get('conversation_id') if isinstance(result.get('conversation_id'), str) else None
 
     if kind == 'send_message':
+        unsupported = not ok and (result.get('unsupported_send_model') or (job.get('model') and
+            sidecar_worker.is_unsupported_send_model_error(stdout, stderr)))
+        if unsupported:
+            antigravity_sidecar(board).mark_send_model_unsupported(job.get('worker_id'))
+        error_code = 'antigravity_send_model_unsupported' if unsupported else None
         sid = job.get('session_id')
         if not sid:
             return
@@ -1018,7 +1048,7 @@ def apply_antigravity_job_result(board, job, result):
                                 updated_at=now,
                                 last_activity_at=now,
                             )
-                    state.update(status='running', notice=None, error=None, updated_at=now)
+                    state.update(status='running', notice=None, error=None, error_code=None, updated_at=now)
                     sync_req = state.get('client_request_id')
                     notify = True
             if sync_req:
@@ -1051,7 +1081,7 @@ def apply_antigravity_job_result(board, job, result):
                     board.update_followup(sid, status='failed', stopped=True, error='这条追问已在看板上停止，没有执行完')
                 else:
                     board.update_followup(sid, status='failed', error=f'Antigravity 投递失败：{err_detail}',
-                                          _preserve_task_status=restore_question)
+                                          _preserve_task_status=restore_question, error_code=error_code)
     elif kind == 'new_conversation':
         if ok and conv_id and UUID_TEXT.fullmatch(conv_id.lower()):
             _bind_antigravity_app_launch(board, job.get('launch_id'), conv_id.lower(), authoritative=False)
@@ -1186,6 +1216,9 @@ def send_antigravity_mid_turn_followup(board, session_id, spec) -> dict:
     model = spec.get('team_step_model')
     if model is not None and (not isinstance(model, str) or not sidecar_worker.MODEL_RE.fullmatch(model)):
         raise ValueError('不支持的 Antigravity 模型名称')
+    sidecar = antigravity_sidecar(board)
+    if model is not None and not sidecar.supports_send_model():
+        model = None
     mode = get_antigravity_transport_mode()
     with board.lock:
         task = board.sessions.get(session_id)
@@ -1197,6 +1230,8 @@ def send_antigravity_mid_turn_followup(board, session_id, spec) -> dict:
             raise RuntimeError('Antigravity 当前回合无法直接接收追问')
         native_id = task.get('native_session_id') or session_id
         cwd = task.get('cwd')
+    if model is not None and not sidecar_owns_conversation_hub(board, native_id):
+        model = None
 
     job = {
         'job_id': _MID_TURN_JOB_PREFIX + secrets.token_hex(8),

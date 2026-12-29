@@ -107,6 +107,7 @@ from tatai.hosts.antigravity.app import (
     _bind_antigravity_app_launch,
     cancel_antigravity_invocation,
     direct_bridge_available,
+    sidecar_owns_conversation_hub,
     resolve_project_id_for_cwd,
     excluded_launch_conv_ids,
     run_direct_agentapi_job,
@@ -648,9 +649,11 @@ def check_native_harness_ready(board, host):
         except Exception:
             _LOG.exception('Unable to read the Antigravity direct bridge status')
             direct = False
-        sidecar = antigravity_sidecar(board).is_connected()
+        sidecar_q = antigravity_sidecar(board)
+        sidecar = sidecar_q.is_connected()
         ready = bool(direct or sidecar)
-        return ready, 'ready' if ready else 'disconnected', {'direct': direct, 'sidecar': sidecar}
+        return ready, 'ready' if ready else 'disconnected', {'direct': direct, 'sidecar': sidecar,
+            'sidecar_send_model': bool(sidecar and sidecar_q.supports_send_model())}
     return False, 'unsupported', {}
 
 
@@ -785,18 +788,21 @@ def _pop_resume_worker_attach(worker_attaches, role_id, *, slice_label=None, slo
     return None
 
 
-def checkpoint_sidecar_missing(root_sid, cp, detail):
-    """True when a paused checkpoint still strictly requires the Antigravity App Bridge sidecar.
+def _agy_detail_supports_send_model(detail):
+    return bool((detail or {}).get('sidecar_send_model'))
 
-    Non-root Antigravity worker sub-sessions can switch per-step models by starting a fresh hidden
-    Desktop App conversation via `direct_bridge`, so only root-session model overrides still require
-    an active sidecar when the direct hub bridge is already connected.
-    """
+
+class _AntigravitySendModelUnsupportedError(RuntimeError):
+    pass
+
+
+def checkpoint_sidecar_missing(root_sid, cp, detail):
+    """Check command capability independently from Sidecar connection health."""
     if not (isinstance(cp, dict) and cp.get('requires_sidecar')):
         return False
-    if (detail or {}).get('sidecar'):
+    if _agy_detail_supports_send_model(detail):
         return False
-    if cp.get('blocked_host') == 'antigravity' and (detail or {}).get('direct'):
+    if cp.get('blocked_host') == 'antigravity' and ((detail or {}).get('direct') or (detail or {}).get('sidecar')):
         blocked_role = cp.get('blocked_role_id')
         if blocked_role:
             tinfo = teams.get_team_session(root_sid) or {}
@@ -4964,11 +4970,13 @@ def _launch_or_resume_antigravity_worker(
         wtask_copy = dict(wtask or {})
     app_followup = use_app and wtask_copy.get('endpoint') != 'antigravity_cli'
     app_model = model if app_followup and override_app_model else None
-    if app_model and not sidecar.is_connected():
+    if app_model and not sidecar.supports_send_model():
         raise _HarnessUnavailablePause(
             role=role,
             host='antigravity',
-            reason=f'Antigravity 桌面续写需要启用 {identity.ANTIGRAVITY_SIDECAR_TITLE}，才能按单指定模型。',
+            reason=(f'Antigravity 桌面续写需要启用 {identity.ANTIGRAVITY_SIDECAR_TITLE}，才能按单指定模型。'
+                    if not sidecar.is_connected() else
+                    'Sidecar 已连接，但当前桌面端版本不支持续写切模型。'),
             can_fallback_cli=cli_available,
             requires_sidecar=True,
         )
@@ -5157,6 +5165,8 @@ def _await_worker_completion(
             if f_status == 'failed' and not restored_ag_desktop_q:
                 if f_stopped or stop_event.is_set():
                     raise InterruptedError('协同任务已停止')
+                if fstate.get('error_code') == 'antigravity_send_model_unsupported':
+                    raise _AntigravitySendModelUnsupportedError(f_err or '当前桌面端不支持续写切模型')
                 raise RuntimeError(f_err or '子角色执行失败')
             if f_status == 'canceled':
                 raise InterruptedError('协同任务已取消')
@@ -8291,27 +8301,33 @@ def _execute_role_attempt(
         and (not app_model or app_model != role['model'])
         and (effort_override or role.get('level_model_override') or (app_model and app_model != role['model']))
     )
-    if (
-        host == 'antigravity'
-        and override_app_model
-        and existing_worker
-        and not is_root_worker
-        and (planned_harness == 'app' or (planned_harness == 'auto' and get_antigravity_transport_mode() == 'app'))
-    ):
+    app_model_switch_skipped_reason = None
+    if (host == 'antigravity' and override_app_model and existing_worker
+            and (planned_harness == 'app' or (planned_harness == 'auto' and get_antigravity_transport_mode() == 'app'))):
         with board.lock:
             worker_task = board.sessions.get(existing_worker['worker_session_id']) or {}
             is_app_worker = worker_task.get('endpoint') != 'antigravity_cli'
+            worker_native_id = worker_task.get('native_session_id') or existing_worker['worker_session_id']
         if is_app_worker:
-            _, _, agy_detail = check_native_harness_ready(board, 'antigravity')
-            if agy_detail.get('direct') and not agy_detail.get('sidecar'):
-                # Direct hub bridge natively supports `--model` on `new_conversation` without needing
-                # the external sidecar (`send-message --as-user --model`). Rotate non-root worker
-                # sub-sessions cleanly with full shared-ledger context instead of pausing.
-                existing_worker = None
-                session_rotated = True
-                rotation_reason = 'app_model_switch'
-                cursor_seq = 0
-                override_app_model = False
+            ready, _, agy_detail = check_native_harness_ready(board, 'antigravity')
+            can_switch = (_agy_detail_supports_send_model(agy_detail)
+                          and sidecar_owns_conversation_hub(board, worker_native_id))
+            if not can_switch:
+                if not is_root_worker and ready:
+                    existing_worker = None
+                    session_rotated = True
+                    rotation_reason = 'app_model_switch'
+                    cursor_seq = 0
+                    override_app_model = False
+                elif is_root_worker:
+                    if allow_cli_fallback and not harness_override and antigravity_launch.resolve_agy():
+                        planned_harness = harness_override = 'cli'
+                        harness_notice = CLI_FALLBACK_NOTICE
+                    elif ready:
+                        override_app_model = False
+                        app_model_switch_skipped_reason = 'send_model_unsupported'
+                        if app_model:
+                            effective_model = app_model
     if (allow_cli_fallback and not company_operator_app and not (host == 'codex' and role.get('fallback_channels'))
             and not harness_override and host in NATIVE_HARNESS_HOSTS):
         sidecar_needed = False
@@ -8326,7 +8342,7 @@ def _execute_role_attempt(
             )
         if planned_harness == 'app' or sidecar_needed:
             ready, _, detail = check_native_harness_ready(board, host)
-            if not ready or (sidecar_needed and not detail.get('sidecar')):
+            if not ready or (sidecar_needed and not _agy_detail_supports_send_model(detail)):
                 cli_available = resolve_codex_cli() if host == 'codex' else antigravity_launch.resolve_agy()
                 if cli_available:
                     planned_harness = harness_override = 'cli'
@@ -8445,32 +8461,35 @@ def _execute_role_attempt(
             goal_changed=previous_lifecycle.get('goal') != user_goal,
             spec_changed=previous_lifecycle.get('spec') != turn_spec)
         review_prompt_kw['lifecycle_state'] = lifecycle
-    full_prompt, _ = teams.build_worker_prompt_with_delta(
-        root_sid,
-        team_cfg,
-        role,
-        instruction_text,
-        cursor_seq=cursor_seq,
-        allow_delegation=allow_delegation,
-        expect_verdict=expect_verdict,
-        user_goal=user_goal,
-        role_mandates=role_mandates,
-        phase_label=phase_label,
-        effective_level=role.get('effective_level'),
-        action_mode=role.get('action_mode'),
-        harness=planned_harness,
-        is_coordinator=is_coordinator,
-        is_root_worker=is_root_worker,
-        turn_read_only=turn_read_only,
-        user_input=dispatch_intent['team_meta']['user_input'],
-        verify_mode=effective_verify,
-        parallel_scope_note=parallel_scope_note,
-        allow_async_wait=planned_async_wait,
-        turn_spec=turn_spec or None,
-        review_diff_context=review_diff_context or None,
-        review_warm_reuse=bool(review_warm_reuse),
-        **review_prompt_kw,
-    )
+    def rebuild_worker_prompt(prompt_cursor):
+        return teams.build_worker_prompt_with_delta(
+            root_sid,
+            team_cfg,
+            role,
+            instruction_text,
+            cursor_seq=prompt_cursor,
+            allow_delegation=allow_delegation,
+            expect_verdict=expect_verdict,
+            user_goal=user_goal,
+            role_mandates=role_mandates,
+            phase_label=phase_label,
+            effective_level=role.get('effective_level'),
+            action_mode=role.get('action_mode'),
+            harness=planned_harness,
+            is_coordinator=is_coordinator,
+            is_root_worker=is_root_worker,
+            turn_read_only=turn_read_only,
+            user_input=dispatch_intent['team_meta']['user_input'],
+            verify_mode=effective_verify,
+            parallel_scope_note=parallel_scope_note,
+            allow_async_wait=planned_async_wait,
+            turn_spec=turn_spec or None,
+            review_diff_context=review_diff_context or None,
+            review_warm_reuse=bool(review_warm_reuse),
+            **review_prompt_kw,
+        )
+
+    full_prompt, _ = rebuild_worker_prompt(cursor_seq)
     if lifecycle is not None:
         with (state_lock or threading.RLock()):
             lifecycle_map = dict(((teams.get_team_session(root_sid) or {}).get('state') or {}).get('orchestration_lifecycle') or {})
@@ -8615,280 +8634,311 @@ def _execute_role_attempt(
     canceled = False
     wait_outcome = {}
     try:
-        _check_step_cancellation(stop_event, cancel_event)
-        attached = False
-        if isinstance(resume_attach, dict):
-            att_reply, att_wsid, att_base, att_harness, attached = _try_attach_inflight_worker(
-                board,
-                root_sid,
-                role,
-                resume_attach,
-                stop_event,
-                effective_model=effective_model,
-                parallel_group=update_slot,
-                slot_id=clean_slot_id,
-                state_lock=state_lock,
-                active_brief=active_brief,
-                clean_slot_id=clean_slot_id,
-                valid_instance_index=valid_instance_index,
-                clean_slice_label=clean_slice_label,
-                norm_scope_paths=norm_scope_paths,
-                phase_label=phase_label,
-                **({'cancel_event': cancel_event} if cancel_event is not None else {}),
-                **({'on_worker_bound': on_worker_bound} if on_worker_bound is not None else {}),
-                **({'mid_turn_inject_guard': mid_turn_inject_guard} if mid_turn_inject_guard is not None else {}),
-            )
-            if attached:
-                raw_reply = att_reply
-                worker_sid = att_wsid
-                baseline_count = att_base
-                actual_harness = att_harness or actual_harness
-                if worker_sid:
-                    with board.lock:
-                        att_native_id = (board.sessions.get(worker_sid) or {}).get('native_session_id')
-                    teams.bind_worker_session(
+        for recovery_attempt in range(2):
+            try:
+                _check_step_cancellation(stop_event, cancel_event)
+                attached = False
+                if isinstance(resume_attach, dict):
+                    att_reply, att_wsid, att_base, att_harness, attached = _try_attach_inflight_worker(
+                        board,
                         root_sid,
-                        binding_role_id,
-                        worker_sid,
-                        role['host'],
-                        att_native_id or (existing_worker or {}).get('native_session_id') or worker_sid,
-                        app_model=resume_attach.get('app_model'),
-                    )
-        if (not attached and not callable(worker_executor) and runtime_bridge.current_control_env()
-                and host in ('codex', 'claude', 'antigravity') and planned_harness == 'cli'
-                and not _probe_local_control_plane_ready(board)):
-            raise RuntimeError('Tower 本地编排控制面未就绪，已中止当前步骤以避免静默丢失编排工具。请稍后重试。')
-        if attached:
-            pass
-        elif callable(worker_executor):
-            if is_reused_worker and pre_worker_sid:
-                try:
-                    pre_transcript_msgs = list((read_raw_host_transcript(board, pre_worker_sid) or {}).get('messages') or [])
-                    baseline_count = len(pre_transcript_msgs)
-                except Exception:
-                    pre_transcript_msgs = None
-                    baseline_count = 0
-            executor_kw = {}
-            if cancel_event is not None and _accepts_kwarg(worker_executor, 'cancel_event'):
-                executor_kw['cancel_event'] = cancel_event
-            if on_worker_bound is not None and _accepts_kwarg(worker_executor, 'on_worker_bound'):
-                executor_kw['on_worker_bound'] = on_worker_bound
-            raw_reply, worker_sid = worker_executor(role, full_prompt, instruction_text, **executor_kw)
-            _check_step_cancellation(stop_event, cancel_event)
-            if worker_sid != pre_worker_sid:
-                baseline_count = 0
-                is_reused_worker = False
-                pre_usage_sig = None
-                pre_transcript_msgs = None
-            if worker_sid:
-                teams.bind_worker_session(
-                    root_sid, binding_role_id, worker_sid, role['host'], worker_sid,
-                    app_model=(effective_model or None) if role.get('host') == 'codex' else None,
-                )
-                _record_inflight_worker_attach(
-                    root_sid,
-                    attach_key,
-                    {
-                        'worker_sid': worker_sid,
-                        'baseline_count': baseline_count,
-                        'host': role['host'],
-                        'harness': actual_harness,
-                        'dispatched_at': step_started_at,
-                        **({'app_model': effective_model} if role['host'] == 'codex' else {}),
-                        **attach_channel,
-                        **attach_failover,
-                    },
-                    state_lock=state_lock,
-                    **({'cancel_event': cancel_event} if cancel_event is not None else {}),
-                )
-                if update_slot:
-                    _update_parallel_role_slot(
-                        root_sid,
-                        role['id'],
-                        state_lock,
+                        role,
+                        resume_attach,
+                        stop_event,
+                        effective_model=effective_model,
+                        parallel_group=update_slot,
                         slot_id=clean_slot_id,
-                        slot_patch={'worker_sid': worker_sid, 'harness': actual_harness},
+                        state_lock=state_lock,
+                        active_brief=active_brief,
+                        clean_slot_id=clean_slot_id,
+                        valid_instance_index=valid_instance_index,
+                        clean_slice_label=clean_slice_label,
+                        norm_scope_paths=norm_scope_paths,
+                        phase_label=phase_label,
+                        **({'cancel_event': cancel_event} if cancel_event is not None else {}),
+                        **({'on_worker_bound': on_worker_bound} if on_worker_bound is not None else {}),
+                        **({'mid_turn_inject_guard': mid_turn_inject_guard} if mid_turn_inject_guard is not None else {}),
                     )
-        else:
-            if pre_worker_sid and host in {'codex', 'claude', 'antigravity'}:
-                resume_in_app = (host == 'codex' and planned_harness == 'app') or (
-                    host == 'antigravity' and not reusing_antigravity_cli and (
-                        planned_harness == 'app'
-                        or (planned_harness == 'auto' and get_antigravity_transport_mode() == 'app')
-                    )
-                )
-                _notify_role_delegation(
-                    board, root_sid, team_cfg, role, pre_worker_sid,
-                    archive_mode=archive_mode, actual_harness='app' if resume_in_app else 'cli', cwd=cwd,
-                )
-                notified_delegation = (pre_worker_sid, archive_mode)
-            if host == 'codex':
-                def notify_before_turn_start(new_worker_sid, new_harness):
-                    nonlocal notified_delegation
-                    mode = archive_mode
-                    if new_worker_sid == root_sid and not is_root_worker:
-                        mode = teams.resolve_role_archive_mode(
-                            team_cfg, role, is_coordinator=is_coordinator, is_root_worker=True,
+                    if attached:
+                        raw_reply = att_reply
+                        worker_sid = att_wsid
+                        baseline_count = att_base
+                        actual_harness = att_harness or actual_harness
+                        if worker_sid:
+                            with board.lock:
+                                att_native_id = (board.sessions.get(worker_sid) or {}).get('native_session_id')
+                            teams.bind_worker_session(
+                                root_sid,
+                                binding_role_id,
+                                worker_sid,
+                                role['host'],
+                                att_native_id or (existing_worker or {}).get('native_session_id') or worker_sid,
+                                app_model=resume_attach.get('app_model'),
+                            )
+                if (not attached and not callable(worker_executor) and runtime_bridge.current_control_env()
+                        and host in ('codex', 'claude', 'antigravity') and planned_harness == 'cli'
+                        and not _probe_local_control_plane_ready(board)):
+                    raise RuntimeError('Tower 本地编排控制面未就绪，已中止当前步骤以避免静默丢失编排工具。请稍后重试。')
+                if attached:
+                    pass
+                elif callable(worker_executor):
+                    if is_reused_worker and pre_worker_sid:
+                        try:
+                            pre_transcript_msgs = list((read_raw_host_transcript(board, pre_worker_sid) or {}).get('messages') or [])
+                            baseline_count = len(pre_transcript_msgs)
+                        except Exception:
+                            pre_transcript_msgs = None
+                            baseline_count = 0
+                    executor_kw = {}
+                    if cancel_event is not None and _accepts_kwarg(worker_executor, 'cancel_event'):
+                        executor_kw['cancel_event'] = cancel_event
+                    if on_worker_bound is not None and _accepts_kwarg(worker_executor, 'on_worker_bound'):
+                        executor_kw['on_worker_bound'] = on_worker_bound
+                    raw_reply, worker_sid = worker_executor(role, full_prompt, instruction_text, **executor_kw)
+                    _check_step_cancellation(stop_event, cancel_event)
+                    if worker_sid != pre_worker_sid:
+                        baseline_count = 0
+                        is_reused_worker = False
+                        pre_usage_sig = None
+                        pre_transcript_msgs = None
+                    if worker_sid:
+                        teams.bind_worker_session(
+                            root_sid, binding_role_id, worker_sid, role['host'], worker_sid,
+                            app_model=(effective_model or None) if role.get('host') == 'codex' else None,
                         )
-                    if notified_delegation != (new_worker_sid, mode):
+                        _record_inflight_worker_attach(
+                            root_sid,
+                            attach_key,
+                            {
+                                'worker_sid': worker_sid,
+                                'baseline_count': baseline_count,
+                                'host': role['host'],
+                                'harness': actual_harness,
+                                'dispatched_at': step_started_at,
+                                **({'app_model': effective_model} if role['host'] == 'codex' else {}),
+                                **attach_channel,
+                                **attach_failover,
+                            },
+                            state_lock=state_lock,
+                            **({'cancel_event': cancel_event} if cancel_event is not None else {}),
+                        )
+                        if update_slot:
+                            _update_parallel_role_slot(
+                                root_sid,
+                                role['id'],
+                                state_lock,
+                                slot_id=clean_slot_id,
+                                slot_patch={'worker_sid': worker_sid, 'harness': actual_harness},
+                            )
+                else:
+                    if pre_worker_sid and host in {'codex', 'claude', 'antigravity'}:
+                        resume_in_app = (host == 'codex' and planned_harness == 'app') or (
+                            host == 'antigravity' and not reusing_antigravity_cli and (
+                                planned_harness == 'app'
+                                or (planned_harness == 'auto' and get_antigravity_transport_mode() == 'app')
+                            )
+                        )
                         _notify_role_delegation(
-                            board, root_sid, team_cfg, role, new_worker_sid,
-                            archive_mode=mode, actual_harness=new_harness, cwd=cwd,
+                            board, root_sid, team_cfg, role, pre_worker_sid,
+                            archive_mode=archive_mode, actual_harness='app' if resume_in_app else 'cli', cwd=cwd,
                         )
-                        notified_delegation = (new_worker_sid, mode)
+                        notified_delegation = (pre_worker_sid, archive_mode)
+                    if host == 'codex':
+                        def notify_before_turn_start(new_worker_sid, new_harness):
+                            nonlocal notified_delegation
+                            mode = archive_mode
+                            if new_worker_sid == root_sid and not is_root_worker:
+                                mode = teams.resolve_role_archive_mode(
+                                    team_cfg, role, is_coordinator=is_coordinator, is_root_worker=True,
+                                )
+                            if notified_delegation != (new_worker_sid, mode):
+                                _notify_role_delegation(
+                                    board, root_sid, team_cfg, role, new_worker_sid,
+                                    archive_mode=mode, actual_harness=new_harness, cwd=cwd,
+                                )
+                                notified_delegation = (new_worker_sid, mode)
 
-                before_turn_kw = {}
-                if _accepts_kwarg(_launch_or_resume_codex_worker, 'on_before_turn_start'):
-                    before_turn_kw['on_before_turn_start'] = notify_before_turn_start
-                worker_sid, baseline_count, actual_harness = _launch_or_resume_codex_worker(
-                    board, root_sid, role, cwd, full_prompt, instruction_text, image_paths, existing_worker,
-                    harness_override=harness_override, codex_options=codex_options,
-                    **({'team_cfg': team_cfg} if company_only else {}),
-                    binding_role_id=binding_role_id, dispatch_intent=dispatch_intent,
-                    is_coordinator=is_coordinator,
-                    **before_turn_kw,
-                )
-            elif host == 'claude':
-                worker_sid, baseline_count, actual_harness = _launch_or_resume_claude_worker(
-                    board, root_sid, role, cwd, full_prompt, instruction_text, image_paths, existing_worker,
-                    harness_override=harness_override, binding_role_id=binding_role_id, dispatch_intent=dispatch_intent,
-                )
-            elif host == 'antigravity':
-                worker_sid, baseline_count, actual_harness = _launch_or_resume_antigravity_worker(
-                    board, root_sid, role, cwd, full_prompt, instruction_text, image_paths, existing_worker,
-                    harness_override=harness_override, override_app_model=override_app_model,
-                    binding_role_id=binding_role_id, archive_mode=archive_mode,
-                    is_coordinator=is_coordinator, team_mode=team_cfg.get('mode') or 'dynamic',
-                    dispatch_intent=dispatch_intent, allow_auto_deploy=allow_auto_deploy,
-                    **({'scope_paths': norm_scope_paths} if norm_scope_paths else {}),
-                )
-            elif host == 'trae' and coordinated_workflow and is_coordinator:
-                worker_sid, baseline_count, actual_harness = _resume_trae_coordinator(
-                    board, existing_worker['worker_session_id'], full_prompt, instruction_text, dispatch_intent,
-                )
-            else:
-                raise RuntimeError(f'不支持的角色宿主：{host}')
+                        before_turn_kw = {}
+                        if _accepts_kwarg(_launch_or_resume_codex_worker, 'on_before_turn_start'):
+                            before_turn_kw['on_before_turn_start'] = notify_before_turn_start
+                        worker_sid, baseline_count, actual_harness = _launch_or_resume_codex_worker(
+                            board, root_sid, role, cwd, full_prompt, instruction_text, image_paths, existing_worker,
+                            harness_override=harness_override, codex_options=codex_options,
+                            **({'team_cfg': team_cfg} if company_only else {}),
+                            binding_role_id=binding_role_id, dispatch_intent=dispatch_intent,
+                            is_coordinator=is_coordinator,
+                            **before_turn_kw,
+                        )
+                    elif host == 'claude':
+                        worker_sid, baseline_count, actual_harness = _launch_or_resume_claude_worker(
+                            board, root_sid, role, cwd, full_prompt, instruction_text, image_paths, existing_worker,
+                            harness_override=harness_override, binding_role_id=binding_role_id, dispatch_intent=dispatch_intent,
+                        )
+                    elif host == 'antigravity':
+                        worker_sid, baseline_count, actual_harness = _launch_or_resume_antigravity_worker(
+                            board, root_sid, role, cwd, full_prompt, instruction_text, image_paths, existing_worker,
+                            harness_override=harness_override, override_app_model=override_app_model,
+                            binding_role_id=binding_role_id, archive_mode=archive_mode,
+                            is_coordinator=is_coordinator, team_mode=team_cfg.get('mode') or 'dynamic',
+                            dispatch_intent=dispatch_intent, allow_auto_deploy=allow_auto_deploy,
+                            **({'scope_paths': norm_scope_paths} if norm_scope_paths else {}),
+                        )
+                    elif host == 'trae' and coordinated_workflow and is_coordinator:
+                        worker_sid, baseline_count, actual_harness = _resume_trae_coordinator(
+                            board, existing_worker['worker_session_id'], full_prompt, instruction_text, dispatch_intent,
+                        )
+                    else:
+                        raise RuntimeError(f'不支持的角色宿主：{host}')
 
-            if on_worker_bound is not None and worker_sid:
-                on_worker_bound(worker_sid)
-            _check_step_cancellation(stop_event, cancel_event)
-            if worker_sid:
-                _record_inflight_worker_attach(
-                    root_sid,
-                    attach_key,
-                    {
-                        'worker_sid': worker_sid,
-                        'baseline_count': baseline_count,
-                        'host': host,
-                        'harness': actual_harness,
-                        'dispatched_at': step_started_at,
-                        **({'app_model': effective_model} if host == 'codex' else {}),
-                        **attach_channel,
-                        **attach_failover,
-                    },
-                    state_lock=state_lock,
-                    **({'cancel_event': cancel_event} if cancel_event is not None else {}),
-                )
+                    if on_worker_bound is not None and worker_sid:
+                        on_worker_bound(worker_sid)
+                    _check_step_cancellation(stop_event, cancel_event)
+                    if worker_sid:
+                        _record_inflight_worker_attach(
+                            root_sid,
+                            attach_key,
+                            {
+                                'worker_sid': worker_sid,
+                                'baseline_count': baseline_count,
+                                'host': host,
+                                'harness': actual_harness,
+                                'dispatched_at': step_started_at,
+                                **({'app_model': effective_model} if host == 'codex' else {}),
+                                **attach_channel,
+                                **attach_failover,
+                            },
+                            state_lock=state_lock,
+                            **({'cancel_event': cancel_event} if cancel_event is not None else {}),
+                        )
 
-            if update_slot:
-                _update_parallel_role_slot(
-                    root_sid,
-                    role['id'],
-                    state_lock,
-                    slot_id=clean_slot_id,
-                    slot_patch={'worker_sid': worker_sid, 'harness': actual_harness},
-                    worker_baseline=baseline_count,
-                )
-            else:
-                updated_slot = _make_active_role_slot(
-                    role,
-                    effective_model=effective_model,
-                    harness=actual_harness,
-                    worker_sid=worker_sid,
-                    brief=active_brief,
-                    worker_baseline=baseline_count,
-                    slot_id=clean_slot_id,
-                    instance_index=valid_instance_index,
-                    slice_label=clean_slice_label,
-                    scope_paths=norm_scope_paths,
-                    phase_label=phase_label,
-                    started_at=step_started_at,
-                )
-                teams.update_team_state(
-                    root_sid,
-                    active_roles=[updated_slot],
-                    active_worker_sid=worker_sid,
-                    active_worker_baseline=baseline_count,
-                    active_harness=actual_harness,
-                )
-            board.bump_event_seq()
+                    if update_slot:
+                        _update_parallel_role_slot(
+                            root_sid,
+                            role['id'],
+                            state_lock,
+                            slot_id=clean_slot_id,
+                            slot_patch={'worker_sid': worker_sid, 'harness': actual_harness},
+                            worker_baseline=baseline_count,
+                        )
+                    else:
+                        updated_slot = _make_active_role_slot(
+                            role,
+                            effective_model=effective_model,
+                            harness=actual_harness,
+                            worker_sid=worker_sid,
+                            brief=active_brief,
+                            worker_baseline=baseline_count,
+                            slot_id=clean_slot_id,
+                            instance_index=valid_instance_index,
+                            slice_label=clean_slice_label,
+                            scope_paths=norm_scope_paths,
+                            phase_label=phase_label,
+                            started_at=step_started_at,
+                        )
+                        teams.update_team_state(
+                            root_sid,
+                            active_roles=[updated_slot],
+                            active_worker_sid=worker_sid,
+                            active_worker_baseline=baseline_count,
+                            active_harness=actual_harness,
+                        )
+                    board.bump_event_seq()
 
-        if initial_existing_worker and worker_sid:
-            _retire_replaced_codex_worker(
-                board,
-                root_sid,
-                initial_existing_worker,
-                new_worker_sid=worker_sid,
-                workflow_actor_sid=state.get('workflow_actor_sid'),
-            )
-        eff_archive_mode = archive_mode
-        if worker_sid == root_sid and not is_root_worker:
-            eff_archive_mode = teams.resolve_role_archive_mode(
-                team_cfg, role, is_coordinator=is_coordinator, is_root_worker=True,
-            )
-        if not attached and worker_sid and notified_delegation != (worker_sid, eff_archive_mode):
-            delegation_response = None
-            if not pre_worker_sid and not callable(worker_executor) and host == 'antigravity' and actual_harness == 'app':
-                with board.lock:
-                    launch_id = (board.sessions.get(worker_sid) or {}).get('launch_id')
-                    launch_info = antigravity_launches(board).get(launch_id) or {}
-                    if launch_info.get('delegation_notified_sid') == worker_sid:
-                        delegation_response = launch_info.get('delegation_response')
-            if delegation_response is not None:
-                _record_archive_isolation_warning(
-                    board, root_sid, role, worker_sid, actual_harness, delegation_response,
-                )
-            else:
-                _notify_role_delegation(
-                    board, root_sid, team_cfg, role, worker_sid,
-                    archive_mode=eff_archive_mode, actual_harness=actual_harness, cwd=cwd,
-                    worker_executor=worker_executor,
-                )
+                if initial_existing_worker and worker_sid:
+                    _retire_replaced_codex_worker(
+                        board,
+                        root_sid,
+                        initial_existing_worker,
+                        new_worker_sid=worker_sid,
+                        workflow_actor_sid=state.get('workflow_actor_sid'),
+                    )
+                eff_archive_mode = archive_mode
+                if worker_sid == root_sid and not is_root_worker:
+                    eff_archive_mode = teams.resolve_role_archive_mode(
+                        team_cfg, role, is_coordinator=is_coordinator, is_root_worker=True,
+                    )
+                if not attached and worker_sid and notified_delegation != (worker_sid, eff_archive_mode):
+                    delegation_response = None
+                    if not pre_worker_sid and not callable(worker_executor) and host == 'antigravity' and actual_harness == 'app':
+                        with board.lock:
+                            launch_id = (board.sessions.get(worker_sid) or {}).get('launch_id')
+                            launch_info = antigravity_launches(board).get(launch_id) or {}
+                            if launch_info.get('delegation_notified_sid') == worker_sid:
+                                delegation_response = launch_info.get('delegation_response')
+                    if delegation_response is not None:
+                        _record_archive_isolation_warning(
+                            board, root_sid, role, worker_sid, actual_harness, delegation_response,
+                        )
+                    else:
+                        _notify_role_delegation(
+                            board, root_sid, team_cfg, role, worker_sid,
+                            archive_mode=eff_archive_mode, actual_harness=actual_harness, cwd=cwd,
+                            worker_executor=worker_executor,
+                        )
 
-        if not attached and not callable(worker_executor):
-            wait_supported = not preserve_active_roles and teams.supports_async_wait(
-                host,
-                actual_harness,
-                antigravity_transport_mode=get_antigravity_transport_mode(),
-            )
-            wait_kw = {'wait_stats': step_wait_stats} if _accepts_kwarg(_await_worker_reply, 'wait_stats') else {}
-            if cancel_event is not None:
-                wait_kw['cancel_event'] = cancel_event
-            if mid_turn_inject_guard is not None and _accepts_kwarg(_await_worker_reply, 'mid_turn_inject_guard'):
-                wait_kw['mid_turn_inject_guard'] = mid_turn_inject_guard
-            if _accepts_kwarg(_await_worker_reply, 'wait_outcome'):
-                wait_kw['wait_outcome'] = wait_outcome
-            if update_slot:
-                raw_reply = _await_worker_reply(
-                    board,
-                    root_sid,
-                    worker_sid,
-                    baseline_count,
-                    stop_event,
-                    role_id=role['id'],
-                    slot_id=clean_slot_id,
-                    parallel_group=parallel_group,
-                    **({'preserve_active_roles': True} if preserve_active_roles else {}),
-                    state_lock=state_lock,
-                    **({} if wait_supported else {'allow_wait': False}),
-                    **wait_kw,
-                )
-            elif wait_supported:
-                raw_reply = _await_worker_reply(board, root_sid, worker_sid, baseline_count, stop_event, **wait_kw)
-            else:
-                raw_reply = _await_worker_reply(
-                    board, root_sid, worker_sid, baseline_count, stop_event, allow_wait=False, **wait_kw,
-                )
+                if not attached and not callable(worker_executor):
+                    wait_supported = not preserve_active_roles and teams.supports_async_wait(
+                        host,
+                        actual_harness,
+                        antigravity_transport_mode=get_antigravity_transport_mode(),
+                    )
+                    wait_kw = {'wait_stats': step_wait_stats} if _accepts_kwarg(_await_worker_reply, 'wait_stats') else {}
+                    if cancel_event is not None:
+                        wait_kw['cancel_event'] = cancel_event
+                    if mid_turn_inject_guard is not None and _accepts_kwarg(_await_worker_reply, 'mid_turn_inject_guard'):
+                        wait_kw['mid_turn_inject_guard'] = mid_turn_inject_guard
+                    if _accepts_kwarg(_await_worker_reply, 'wait_outcome'):
+                        wait_kw['wait_outcome'] = wait_outcome
+                    if update_slot:
+                        raw_reply = _await_worker_reply(
+                            board,
+                            root_sid,
+                            worker_sid,
+                            baseline_count,
+                            stop_event,
+                            role_id=role['id'],
+                            slot_id=clean_slot_id,
+                            parallel_group=parallel_group,
+                            **({'preserve_active_roles': True} if preserve_active_roles else {}),
+                            state_lock=state_lock,
+                            **({} if wait_supported else {'allow_wait': False}),
+                            **wait_kw,
+                        )
+                    elif wait_supported:
+                        raw_reply = _await_worker_reply(board, root_sid, worker_sid, baseline_count, stop_event, **wait_kw)
+                    else:
+                        raw_reply = _await_worker_reply(
+                            board, root_sid, worker_sid, baseline_count, stop_event, allow_wait=False, **wait_kw,
+                        )
+                break
+            except _AntigravitySendModelUnsupportedError:
+                if not (recovery_attempt == 0 and host == 'antigravity'
+                        and actual_harness == 'app' and override_app_model):
+                    raise
+                _check_step_cancellation(stop_event, cancel_event)
+                antigravity_sidecar(board).mark_send_model_unsupported()
+                override_app_model = False
+                resume_attach = None
+                wait_outcome.clear()
+                if is_root_worker:
+                    app_model_switch_skipped_reason = 'send_model_unsupported'
+                    if app_model:
+                        effective_model = app_model
+                else:
+                    existing_worker = None
+                    pre_worker_sid = worker_sid = None
+                    is_reused_worker = False
+                    session_rotated = True
+                    rotation_reason = 'app_model_switch'
+                    cursor_seq = 0
+                    pre_usage_sig = pre_transcript_msgs = None
+                    worker_session_start_seq = int(teams.ledger_stamp(root_sid).split(':')[1])
+                    turn_spec = teams.latest_turn_spec(root_sid, after_seq=effective_turn_start_seq) or turn_spec
+                    full_prompt, _ = rebuild_worker_prompt(0)
+                    if not teams.is_operator_role(role):
+                        full_prompt = worktree_deploy_prompt(
+                            full_prompt, checkout, board=board,
+                            allow_auto_merge=allow_auto_deploy, allow_auto_deploy=allow_auto_deploy)
     except _SubtaskCanceledByCoordinator:
         canceled = True
     except OSError as exc:
@@ -9214,6 +9264,8 @@ def _execute_role_attempt(
         'host': role['host'],
         'harness': role['harness'],
         'actual_harness': actual_harness,
+        **({'app_model_switch_skipped_reason': app_model_switch_skipped_reason}
+           if app_model_switch_skipped_reason else {}),
         **({'harness_notice': harness_notice} if harness_notice else {}),
         'model': effective_model or '',
         'permission_mode': role['permission_mode'],

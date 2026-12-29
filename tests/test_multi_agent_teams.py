@@ -890,7 +890,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
         seen = []
 
         def acknowledge_app_delivery(board, _sid, _worker_sid, _baseline, _stop_event):
-            job = sidecar.poll(worker_id='test-sidecar', wait_seconds=0)
+            job = sidecar.poll(worker_id='test-sidecar', supports_send_model=True, wait_seconds=0)
             self.assertEqual(job['native_session_id'], worker_sid)
 
             def fake_run(command, **_):
@@ -905,7 +905,10 @@ class MultiAgentTeamsTests(unittest.TestCase):
             self.assertEqual(teams.get_team_session(sid)['workers'][reviewer['id']]['app_model'], job['model'])
             return '已核验'
 
-        with patch.object(team_orchestrator, 'direct_bridge_available', return_value=True), \
+        with patch.object(team_orchestrator, '_probe_local_control_plane_ready', return_value=True), \
+             patch.object(team_orchestrator, '_preserve_warm_session_effort',
+                          side_effect=lambda _b, _s, r, opts, _w, **kw: (r, opts, None)), \
+             patch.object(team_orchestrator, 'direct_bridge_available', return_value=True), \
              patch.object(agy_app, 'direct_bridge_available', return_value=True), \
              patch.object(sidecar, 'is_connected', return_value=False) as connected, \
              patch.object(team_orchestrator, 'schedule_hide_background_conversation'), \
@@ -949,6 +952,7 @@ class MultiAgentTeamsTests(unittest.TestCase):
             # Re-bind back to original worker_sid to verify sidecar-connected delivery & model restore.
             teams.bind_worker_session(sid, reviewer['id'], worker_sid, 'antigravity', worker_sid)
             connected.return_value = True
+            sidecar.poll(worker_id='test-sidecar', supports_send_model=True, wait_seconds=0)
 
             def interrupt_after_delivery(*args):
                 acknowledge_app_delivery(*args)
@@ -2497,15 +2501,17 @@ class MultiAgentTeamsTests(unittest.TestCase):
         handler = SimpleNamespace(server=self.board, read_browser_json=Mock(return_value={
             'action': 'continue_checkpoint', 'checkpoint_id': 'requires-bridge', 'harness_override': 'app',
         }), send_json=Mock())
-        with patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(
-            True, 'ready', {'direct': True, 'sidecar': False},
-        )), patch.object(team_orchestrator, 'start_team_turn') as start:
-            web_handler.Handler.handle_session_team_action(handler, sid)
-            start.assert_not_called()
-            status, response = handler.send_json.call_args.args
-            self.assertEqual(status, 409)
-            self.assertIn('SessionBoard App Bridge', response['error'])
-            self.assertIn('本轮改用命令行通道继续', response['error'])
+        for connected in (False, True):
+            with patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(
+                True, 'ready', {'direct': True, 'sidecar': connected, 'sidecar_send_model': False},
+            )), patch.object(team_orchestrator, 'start_team_turn') as start:
+                web_handler.Handler.handle_session_team_action(handler, sid)
+                start.assert_not_called()
+                status, response = handler.send_json.call_args.args
+                self.assertEqual(status, 409)
+                self.assertIn('已连接' if connected else '未连接', response['error'])
+                self.assertIn('不支持续写切模型' if connected else 'SessionBoard App Bridge', response['error'])
+                self.assertIn('本轮改用命令行通道继续', response['error'])
 
     def test_continue_checkpoint_validates_stage_budget_bypass_and_forwards_boolean(self):
         sid = 'stage-budget-checkpoint-api'

@@ -194,7 +194,7 @@ class AntigravityMidTurnTests(unittest.TestCase):
 
     def test_sidecar_enqueue_and_real_queue_completion_preserve_original_slot(self):
         sidecar = agy_app.antigravity_sidecar(self.board)
-        self.assertIsNone(sidecar.poll(wait_seconds=0))
+        self.assertIsNone(sidecar.poll(wait_seconds=0, supports_send_model=True))
         available = self._patch(agy_app, 'direct_bridge_available', return_value=True)
         before = dict(self.primary)
         result = agy_app.send_antigravity_mid_turn_followup(
@@ -214,6 +214,25 @@ class AntigravityMidTurnTests(unittest.TestCase):
         self.assertEqual(self.primary['mid_turn_request_ids'], ['mid'])
         self.assertEqual(self.task['turn_started_at'], 10)
         self.outbox.assert_called_once_with(self.sid, 'mid', status='running')
+
+    def test_unsupported_model_falls_back_to_direct_without_model(self):
+        sidecar = agy_app.antigravity_sidecar(self.board)
+        sidecar.poll(wait_seconds=0)
+        self._patch(agy_app, 'direct_bridge_available', return_value=True)
+        send = self._patch(agy_app, 'run_direct_agentapi_job', return_value={'ok': True})
+        result = agy_app.send_antigravity_mid_turn_followup(
+            self.board, self.sid, {**self.spec, 'team_step_model': 'gemini-4-neon-high'})
+        self.assertEqual(result['transport'], 'direct')
+        self.assertNotIn('model', send.call_args.args[0])
+
+    def test_unsupported_model_falls_back_to_plain_sidecar(self):
+        sidecar = agy_app.antigravity_sidecar(self.board)
+        sidecar.poll(wait_seconds=0)
+        self._patch(agy_app, 'direct_bridge_available', return_value=False)
+        result = agy_app.send_antigravity_mid_turn_followup(
+            self.board, self.sid, {**self.spec, 'team_step_model': 'gemini-4-neon-high'})
+        self.assertEqual(result['transport'], 'sidecar')
+        self.assertNotIn('model', sidecar.poll(wait_seconds=0))
 
     def test_disconnected_sidecar_is_rejected(self):
         self._patch(agy_app, 'direct_bridge_available', return_value=False)

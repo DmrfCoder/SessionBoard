@@ -428,6 +428,36 @@ class AntigravityAppSidecarHttpTests(unittest.TestCase):
         self.assertEqual(sw2['mode'], 'app')
         self.assertEqual(sw2['antigravity']['transport'], 'app+hooks')
 
+    def test_poll_capability_validation_and_runtime_complete_latch(self):
+        queue = antigravity_state.antigravity_sidecar(self.board)
+        for raw_support, raw_port, expected_support, expected_port in (
+            (None, None, False, None), ('true', '123', False, None),
+            (1, True, False, None), (True, 123, True, 123), (True, 65536, True, None),
+        ):
+            payload = {'worker_id': 'probe', 'wait_seconds': 0}
+            if raw_support is not None:
+                payload['supports_send_model'] = raw_support
+            if raw_port is not None:
+                payload['hub_port'] = raw_port
+            status, _ = self.sidecar_post('/internal/antigravity-sidecar/poll', payload)
+            self.assertEqual(status, 200)
+            self.assertEqual(queue.supports_send_model(), expected_support)
+            self.assertEqual(queue.sidecar_hub_port(), expected_port)
+        job = queue.enqueue('send_message', model='gemini')
+        self.sidecar_post('/internal/antigravity-sidecar/poll', {
+            'worker_id': 'probe', 'supports_send_model': True, 'wait_seconds': 0})
+        status, _ = self.sidecar_post('/internal/antigravity-sidecar/complete', {
+            'job_id': job['job_id'], 'ok': False, 'unsupported_send_model': True})
+        self.assertEqual(status, 200)
+        self.assertTrue(queue.results[job['job_id']]['unsupported_send_model'])
+        self.sidecar_post('/internal/antigravity-sidecar/poll', {
+            'worker_id': 'probe', 'supports_send_model': True, 'wait_seconds': 0})
+        self.assertFalse(queue.supports_send_model())
+        self.assertFalse(antigravity_state.antigravity_status(self.board)['sidecar_send_model'])
+        from tatai.hosts.antigravity.adapter import AntigravityAdapter
+        self.assertFalse(AntigravityAdapter().hook_status(
+            board=self.board, home=self.root, data_dir=self.data)['sidecar_send_model'])
+
     def test_agentapi_model_override_reports_unsupported_flags_in_chinese(self):
         job = {'job_id': 'j_model', 'kind': 'send_message', 'native_session_id': self.native,
                'prompt': '核验工作区', 'model': 'gemini-4-neon-medium'}
@@ -435,12 +465,14 @@ class AntigravityAppSidecarHttpTests(unittest.TestCase):
             ('', 'Error: unknown flag: --as-user'),
             ('error: unrecognized arguments: --model=gemini-4-neon-medium', ''),
             ('', 'flag provided but not defined: -as-user'),
+            ('', '--as-user can only be used by a sidecar'),
         ):
             with self.subTest(stdout=stdout, stderr=stderr):
                 result = sidecar_worker.execute_job(job, ['agentapi'], True, run=(
                     lambda cmd, **_: subprocess.CompletedProcess(cmd, 2, stdout, stderr)
                 ))
                 self.assertFalse(result['ok'])
+                self.assertTrue(result['unsupported_send_model'])
                 self.assertEqual(result['returncode'], 2)
                 self.assertIn('请升级 Antigravity 桌面端', result['stderr'])
                 self.assertIn('省略派单中的 effort', result['stderr'])
@@ -970,6 +1002,9 @@ sys.exit(1)
         job1_finished = threading.Event()
 
         def fake_run(cmd, **kwargs):
+            if cmd[-2:] == ['send-message', '--help']:
+                self.assertEqual(kwargs.get('timeout'), 5.0)
+                return subprocess.CompletedProcess(cmd, 0, stdout='-title string', stderr='')
             self.assertEqual(kwargs.get('timeout'), 3600)
             target = cmd[-2]
             if target == native1:
@@ -1394,6 +1429,158 @@ class NewConversationTitleTests(unittest.TestCase):
             '修复 a b 问题 第二行',
         )
 
+
+
+class SidecarCapabilityTests(unittest.TestCase):
+    def test_real_help_probe_old_new_and_invalid(self):
+        for output, rc, expected in (
+            ('Usage: send-message -title string', 0, False),
+            ('Usage: send-message --as-user --model string', 0, True),
+            ('-as-user -model string', 0, True),
+            ('--as-user --model string', 1, False),
+            ('--not-as-user --model-extra', 0, False),
+            ('--as-user only', 0, False),
+        ):
+            with self.subTest(output=output, rc=rc):
+                calls = []
+                def run(cmd, **kw):
+                    calls.append((cmd, kw))
+                    return subprocess.CompletedProcess(cmd, rc, output, '')
+                self.assertEqual(sidecar_worker.probe_send_model_support(['agy', 'agentapi'], True, run=run), expected)
+                self.assertEqual(calls[0][0], ['agy', 'agentapi', 'send-message', '--help'])
+        self.assertFalse(sidecar_worker.probe_send_model_support([], False))
+        def timeout(*args, **kw):
+            raise subprocess.TimeoutExpired('help', 5)
+        self.assertFalse(sidecar_worker.probe_send_model_support(['agentapi'], True, run=timeout))
+
+    def test_worker_probes_once_and_latches_before_reporting_completion(self):
+        stop = threading.Event()
+        completed = threading.Event()
+        polls = []
+        calls = []
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, '--as-user --model', '')
+        def post(port, path, payload, token, **kw):
+            if path.endswith('/complete'):
+                completed.set()
+                return 200, {}
+            polls.append(dict(payload))
+            if len(polls) == 1:
+                return 200, {'job': {'job_id': 'j', 'kind': 'send_message'}}
+            self.assertTrue(completed.wait(2))
+            if len(polls) > 2:
+                stop.set()
+            return 200, {}
+        with tempfile.TemporaryDirectory() as root, \
+             patch.object(sidecar_worker, 'resolve_agentapi', return_value=(['agentapi'], True)), \
+             patch.object(sidecar_worker, 'read_token', return_value='test-token'), \
+             patch.object(sidecar_worker, 'post_board', side_effect=post), \
+             patch.object(sidecar_worker, 'execute_job', return_value={'ok': False, 'unsupported_send_model': True}), \
+             patch.object(sidecar_worker, 'log_error'):
+            sidecar_worker.run_worker(data_dir=root, stop_event=stop, run=run,
+                                     env={'ANTIGRAVITY_LS_ADDRESS': 'localhost:123'})
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(polls[0]['supports_send_model'])
+        self.assertFalse(polls[-1]['supports_send_model'])
+        self.assertEqual(polls[-1]['hub_port'], 123)
+
+    def test_hub_port_is_validated_without_token(self):
+        for address, expected in (('localhost:53812', 53812), ('127.0.0.1:123', 123),
+                                  ('http://127.0.0.1:52498', 52498), ('https://localhost:52497', 52497),
+                                  ('localhost:52498', 52498), ('[::1]:52498', 52498),
+                                  ('https://[::1]:52498', 52498), ('http://localhost:0', None),
+                                  ('https://localhost:65536', None), ('ftp://localhost:123', None),
+                                  ('http://localhost:123/path', None), ('https://user@localhost:123', None),
+                                  ('[::1]:65535', 65535), ('localhost:0', None),
+                                  ('localhost:65536', None), ('garbage', None)):
+            self.assertEqual(sidecar_worker.extract_sidecar_hub_port(
+                {'ANTIGRAVITY_LS_ADDRESS': address}), expected)
+        self.assertIsNone(sidecar_worker.extract_sidecar_hub_port({}))
+
+    def test_discover_local_hubs_validates_https_port(self):
+        with tempfile.TemporaryDirectory() as root:
+            daemon = Path(root) / 'antigravity' / 'daemon'
+            daemon.mkdir(parents=True)
+            for value, expected in ((52497, 52497), (1, 1), (65535, 65535),
+                                    (None, None), (0, None), (65536, None),
+                                    (True, None), ('52497', None)):
+                with self.subTest(https_port=value):
+                    payload = {'pid': 123, 'httpPort': 52498, 'csrfToken': 'test-token'}
+                    if value is not None:
+                        payload['httpsPort'] = value
+                    (daemon / 'hub_test.json').write_text(json.dumps(payload), encoding='utf-8')
+                    with patch.object(antigravity_app, '_pid_is_alive', return_value=True), \
+                         patch.object(antigravity_app, '_pid_executable_path', return_value=''):
+                        hubs = antigravity_app.discover_local_hubs(gemini_home=Path(root))
+                    self.assertEqual(len(hubs), 1)
+                    self.assertEqual(hubs[0]['http_port'], 52498)
+                    self.assertEqual(hubs[0]['https_port'], expected)
+
+    def test_runtime_negative_latch_is_worker_scoped_and_bounded(self):
+        queue = antigravity_state.AntigravitySidecarQueue()
+        queue.poll(worker_id='old', wait_seconds=0)
+        self.assertFalse(queue.supports_send_model())
+        queue.poll(worker_id='new', supports_send_model=True, hub_port=123, wait_seconds=0)
+        self.assertTrue(queue.supports_send_model())
+        self.assertEqual(queue.sidecar_hub_port(), 123)
+        job = queue.enqueue('send_message', model='gemini', session_id='s')
+        queue.poll(worker_id='new', supports_send_model=True, wait_seconds=0)
+        result = {'ok': False, 'stderr': 'flag provided but not defined: -as-user'}
+        queue.complete(job['job_id'], result)
+        self.assertTrue(result['unsupported_send_model'])
+        queue.poll(worker_id='new', supports_send_model=True, wait_seconds=0)
+        self.assertFalse(queue.supports_send_model())
+        queue.poll(worker_id='replacement', supports_send_model=True, wait_seconds=0)
+        self.assertTrue(queue.supports_send_model())
+        for i in range(100):
+            queue.mark_send_model_unsupported(str(i))
+        self.assertEqual(len(queue._unsupported_send_model_workers), 64)
+        self.assertFalse(queue.supports_send_model(now=queue.last_poll_at + 31))
+        self.assertIsNone(queue.sidecar_hub_port(now=queue.last_poll_at + 31))
+
+    def test_multi_hub_ownership_rejects_only_confirmed_foreign_owner(self):
+        from types import SimpleNamespace
+        board = SimpleNamespace()
+        queue = antigravity_state.antigravity_sidecar(board)
+        queue.poll(worker_id='w', supports_send_model=True, hub_port=123, wait_seconds=0)
+        hubs = [{'pid': 11, 'http_port': 123, 'https_port': 124},
+                {'pid': 22, 'http_port': 456, 'https_port': 457}]
+        conv = 'aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb'
+        with tempfile.TemporaryDirectory() as root:
+            presence = Path(root) / 'antigravity' / 'presence'
+            presence.mkdir(parents=True)
+            (presence / (conv + '.lock')).touch()
+            with patch.object(antigravity_app, 'discover_local_hubs', return_value=hubs):
+                for owner, expected in (('22', False), ('11', True), ('', True)):
+                    self.assertEqual(antigravity_app.sidecar_owns_conversation_hub(
+                        board, conv, gemini_home=Path(root),
+                        lsof_runner=lambda _cmd: SimpleNamespace(stdout=owner)), expected)
+                self.assertTrue(antigravity_app.sidecar_owns_conversation_hub(board, 'invalid', gemini_home=Path(root)))
+                for port, owner, expected in ((124, '11', True), (124, '22', False),
+                                               (457, '22', True), (457, '11', False)):
+                    queue.poll(worker_id='w', supports_send_model=True, hub_port=port, wait_seconds=0)
+                    self.assertEqual(antigravity_app.sidecar_owns_conversation_hub(
+                        board, conv, gemini_home=Path(root),
+                        lsof_runner=lambda _cmd: SimpleNamespace(stdout=owner)), expected)
+
+    def test_apply_result_writes_structured_error_and_clears_on_running(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        board = SimpleNamespace(lock=threading.RLock(), sessions={'s': {}},
+                                followups={'s': {'sidecar_job_id': 'j', 'status': 'starting'}},
+                                update_followup=Mock(), events=threading.Condition(), event_seq=0)
+        job = {'kind': 'send_message', 'job_id': 'j', 'session_id': 's', 'model': 'gemini', 'created_at': 1}
+        with patch.object(antigravity_app, '_restore_desktop_question_locked', return_value=False):
+            antigravity_app.apply_antigravity_job_result(board, job, {'ok': False, 'unsupported_send_model': True})
+        self.assertEqual(board.update_followup.call_args.kwargs['error_code'], 'antigravity_send_model_unsupported')
+        board.followups['s']['error_code'] = 'antigravity_send_model_unsupported'
+        job.pop('model')
+        board.update_followup.reset_mock()
+        antigravity_app.apply_antigravity_job_result(board, job, {'ok': True})
+        board.update_followup.assert_not_called()
+        self.assertIsNone(board.followups['s']['error_code'])
+        self.assertEqual(board.event_seq, 1)
 
 
 if __name__ == '__main__':

@@ -1020,7 +1020,7 @@ class TeamLevelTests(unittest.TestCase):
 
         for level, effort in (('3-1', 'xhigh'), ('1-2', 'medium')):
             with self.subTest(level=level), \
-                 patch.object(orchestrator, 'check_native_harness_ready', return_value=(True, 'ready', {'sidecar': True})), \
+                 patch.object(orchestrator, 'check_native_harness_ready', return_value=(True, 'ready', {'sidecar': True, 'sidecar_send_model': True})), \
                  patch.object(orchestrator, '_launch_or_resume_antigravity_worker', return_value=(worker_sid, 0, 'app')) as launch, \
                  patch.object(orchestrator, '_notify_role_delegation'), \
                  patch.object(orchestrator, '_await_worker_reply', return_value='完成'):

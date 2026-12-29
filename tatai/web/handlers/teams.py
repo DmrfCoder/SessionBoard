@@ -687,7 +687,9 @@ class TeamHandlers:
                         if not ready or sidecar_missing:
                             if sidecar_missing:
                                 reason = (
-                                    '此派单需要通过 Antigravity 桌面桥接指定模型，请开启或重连'
+                                    'Sidecar 已连接，但当前桌面端版本不支持续写切模型，请升级桌面端'
+                                    if detail.get('sidecar') else
+                                    'Sidecar 未连接，此派单需要通过 Antigravity 桌面桥接指定模型，请开启或重连'
                                     f'「{identity.ANTIGRAVITY_SIDECAR_TITLE}」后再重试'
                                 )
                             elif host == 'codex':
