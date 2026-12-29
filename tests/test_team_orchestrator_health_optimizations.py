@@ -2124,6 +2124,52 @@ class CacheReviewEffortPreGateTests(_IsolatedHealthTestCase):
         with patch.object(team_orchestrator, '_receipts_have_clean_independent_review', return_value=False):
             self.assertFalse(certify([], {}, history, 'current', ['src/a.py']))
 
+    def test_closing_audit_strips_stacked_trailing_delivery_controls(self):
+        from itertools import permutations
+
+        body = '隔离区验证已完成，现提交合回并等待主干部署。'
+        controls = (
+            '<tower-deploy-after-merge>执行本机 Tower 强制覆盖构建安装与重启生效，核验服务健康</tower-deploy-after-merge>',
+            '<tower-merge-to-main />',
+            '<tower-cancel-deploy-callback batch_seq="55" />',
+        )
+        for suffix in [(controls[0],), (controls[1], controls[2]), *permutations(controls)]:
+            with self.subTest(suffix=suffix):
+                draft = body + '\n' + '\n'.join(suffix)
+                visible = team_orchestrator._strip_closing_delivery_controls(draft)
+                self.assertEqual(visible, body)
+                self.assertEqual(team_orchestrator._strip_closing_delivery_controls(visible), body)
+                self.assertIsNone(team_orchestrator._closing_deterministic_issue(
+                    draft, worktree_deploy_deferred=True))
+
+    def test_closing_audit_keeps_visible_and_nontrailing_deployment_claims(self):
+        control = '<tower-deploy-after-merge>本机 Tower 已重启生效</tower-deploy-after-merge>'
+        expected = '隔离任务尚未结算部署，不得宣称已合回、部署或重启生效。'
+        for draft in ('本机 Tower 已重启生效。\n' + control,
+                      control + '\n隔离区验证完成。',
+                      '隔离区验证完成。' + control):
+            with self.subTest(draft=draft):
+                self.assertEqual(team_orchestrator._closing_deterministic_issue(
+                    draft, worktree_deploy_deferred=True), expected)
+        self.assertEqual(team_orchestrator._strip_closing_delivery_controls(
+            control + '\n隔离区验证完成。'), control + '\n隔离区验证完成。')
+
+    def test_closing_review_claims_ignore_controls_but_preserve_delivery_detection(self):
+        body = '隔离区验证完成。'
+        control = '<tower-deploy-after-merge>审查通过，执行构建安装与重启生效</tower-deploy-after-merge>'
+        draft = body + '\n' + control
+        claims = team_orchestrator._closing_claims_review_pass
+        self.assertFalse(claims(draft))
+        self.assertTrue(claims('审查已通过。\n' + control))
+        self.assertTrue(claims(control + '\n' + body))
+        history = {'r': {'verdict': 'REVISE'}}
+        issue = team_orchestrator._closing_deterministic_issue
+        self.assertEqual(issue(draft, review_history=history),
+                         '存在未闭合审查打回，须完成集中独立复审后再交付。')
+        self.assertIsNone(issue(draft, review_history=history, review_waived=True))
+        self.assertIsNotNone(issue('审查已通过。\n' + control,
+                                   review_history=history, review_waived=True))
+
     def test_revise_and_unreviewed_delivery_skip_model_resolution_and_evaluation(self):
         for with_revise in (False, True):
             sid = 'pregate-zero-model-' + str(with_revise)

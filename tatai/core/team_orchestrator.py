@@ -10778,19 +10778,38 @@ _DEPLOY_DONE_CLAIM_RE = re.compile(
 _PENDING_DEPLOY_RE = re.compile(r'待|等待|尚未|未(?:完成|部署|合回|生效)|未合回|未部署|没有|不(?:会|得|允许)|禁止|后续|之后|将|计划|需要|请求|(?:合回|部署|重启|上线|生效|完成)后|交付.*(?:执行|处理)')
 
 
+def _strip_closing_delivery_controls(text):
+    """Audit the same visible prose as the reply commit's trailing-control cleanup."""
+    from tatai.core.worktree_guard import (strip_worktree_deploy_callback_cancel,
+                                          strip_worktree_merge_handoff_tag,
+                                          strip_trailing_worktree_deploy_handoff_tag)
+
+    visible = str(text or '')
+    controls = (strip_worktree_deploy_callback_cancel, strip_worktree_merge_handoff_tag,
+                strip_trailing_worktree_deploy_handoff_tag)
+    while True:
+        previous = visible
+        for strip in controls:
+            visible = strip(visible)
+        if visible == previous:
+            return visible
+
+
 def _closing_claims_review_pass(draft):
     return any(_REVIEW_PASS_CLAIM_RE.search(clause) and not re.search(r'未通过|不通过|尚未|待|等待|需', clause)
-               for clause in re.split(r'[。！!；;，,\n]', str(draft or '')))
+               for clause in re.split(r'[。！!；;，,\n]', _strip_closing_delivery_controls(draft)))
 
 
 def _closing_deterministic_issue(draft, *, review_history=None, worktree_deploy_deferred=False,
                                  post_deploy_closeout=False, review_waived=False):
-    delivery = bool(_DELIVERY_TAG_RE.search(str(draft or '')))
-    positive_review = _closing_claims_review_pass(draft)
+    raw_draft = str(draft or '')
+    delivery = bool(_DELIVERY_TAG_RE.search(raw_draft))
+    visible_draft = _strip_closing_delivery_controls(raw_draft)
+    positive_review = _closing_claims_review_pass(visible_draft)
     if (positive_review or (delivery and not review_waived)) and _has_active_review_revise(review_history):
         return '存在未闭合审查打回，须完成集中独立复审后再交付。'
     if worktree_deploy_deferred and not post_deploy_closeout:
-        for clause in re.split(r'[。！!；;，,\n]', str(draft or '')):
+        for clause in re.split(r'[。！!；;，,\n]', visible_draft):
             if _DEPLOY_DONE_CLAIM_RE.search(clause) and not _PENDING_DEPLOY_RE.search(clause):
                 return '隔离任务尚未结算部署，不得宣称已合回、部署或重启生效。'
     return None
