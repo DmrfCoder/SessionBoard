@@ -594,7 +594,10 @@ test('status filters merge unread into running and preserve the archived view wi
 
   // Active default view hides archived
   assert.equal(h.getEl('list').querySelectorAll('a.task').length, 4);
-  const archBtn = h.getEl('list').querySelector('.status-filter-archived');
+  assert.equal(h.getEl('list').querySelector('.status-filters'), null, 'status filters must stay pinned outside scrollable #list');
+  const statusSlot = h.getEl('status-filters-slot');
+  assert.equal(statusSlot.hidden, false);
+  const archBtn = statusSlot.querySelector('.status-filter-archived');
   assert.ok(archBtn, 'explicit archived filter button must exist');
   assert.match(archBtn.textContent, /已归档1/);
 
@@ -605,7 +608,7 @@ test('status filters merge unread into running and preserve the archived view wi
   assert.ok(titles.some(t => t.includes('待回答任务')));
   assert.ok(titles.some(t => t.includes('待审批任务')));
 
-  const statusButtons = () => h.getEl('list').querySelectorAll('.status-filter');
+  const statusButtons = () => statusSlot.querySelectorAll('.status-filter');
   assert.deepEqual(statusButtons().map(button => button.dataset.status), ['all','running','pending','archived']);
   h.scope.setStatusFilter('unread');
   titles = h.getEl('list').querySelectorAll('.task-title').map(e => e.textContent);
@@ -632,7 +635,8 @@ test('running shows a separate unread count with zero running tasks and a single
     {session_id: 'cold', title: '刚完成的回复', status: 'completed', unread: true, updated_at: 5},
   ]});
   const list = h.getEl('list');
-  const runningButton = () => list.querySelectorAll('.status-filter').find(button => button.dataset.status === 'running');
+  const statusSlot = h.getEl('status-filters-slot');
+  const runningButton = () => statusSlot.querySelectorAll('.status-filter').find(button => button.dataset.status === 'running');
   h.scope.renderList();
   assert.equal(runningButton().querySelector('.filter-count'), null);
   assert.equal(runningButton().querySelector('.filter-unread-count').textContent, '1');
@@ -1518,7 +1522,8 @@ test('running session with needs_input renders amber pending badge in list and i
   h.scope.renderList();
 
   const listEl = h.getEl('list');
-  const statusBtns = listEl.querySelectorAll('.status-filter');
+  const statusSlot = h.getEl('status-filters-slot');
+  const statusBtns = statusSlot.querySelectorAll('.status-filter');
   const runningBtn = statusBtns.find((b) => b.dataset.status === 'running');
   const pendingBtn = statusBtns.find((b) => b.dataset.status === 'pending');
   assert.ok(runningBtn && pendingBtn);
@@ -1551,7 +1556,7 @@ test('running view keeps 刚完成 after opening a session and switching away un
 
   Object.assign(taskA, {status: 'completed', unread: true, updated_at: 310});
   h.scope.renderList();
-  const runningBtn = listEl.querySelectorAll('.status-filter').find((b) => b.dataset.status === 'running');
+  const runningBtn = h.getEl('status-filters-slot').querySelectorAll('.status-filter').find((b) => b.dataset.status === 'running');
   assert.equal(runningBtn.querySelector('.filter-count')?.textContent, '1', 'badge counts only actively running tasks');
   const recentGroup = listEl.querySelector('.recent-finished-group');
   assert.ok(recentGroup, 'finished task must move into 刚完成 section');
@@ -1845,4 +1850,152 @@ test('mobile history search wraps controls without changing the normal single ro
   assert.match(css, /\.chat-search-load-older\{[^}]*min-height:44px/);
   assert.match(css, /\.chat-search-bar\{[^}]*flex-wrap:nowrap/);
   assert.ok(detail.includes('.final-only-mode .message.process:not([data-live="1"]):not(:has(.chat-search-hit.is-active)){display:none}'));
+});
+
+test('hidden status filter slot overrides flex display on desktop and mobile', () => {
+  const css = fs.readFileSync(path.join(ROOT, 'web/src/styles/ui-polish.css'), 'utf8');
+  const hiddenRule = /\.status-filters-slot\[hidden\]\{display:none\}/;
+  assert.match(css, hiddenRule, 'hidden slots must not leave gaps or mobile borders in the layout');
+  assert.match(builtHtml, hiddenRule, 'the built page must include the hidden-slot override');
+});
+
+test('sidebar quick utilities and status filters stay pinned inside .listlabel outside scrollable #list', () => {
+  assert.match(
+    builtHtml,
+    /<div class="listlabel">[\s\S]*?<div class="quick-utils" id="list-quick-utils"><\/div><div class="status-filters-slot" id="status-filters-slot" hidden><\/div><\/div>[\s\S]*?<nav id="list" class="task-list">/,
+    'status-filters-slot must sit in fixed .listlabel directly below quick-utils and outside #list'
+  );
+  const h = createHarness({
+    tasks: [
+      {session_id: 'pin-1', provider: 'codex', project_name: 'Proj', group_id: 'grp-1', group_name: '研发群', title: '群聊会话', status: 'running', updated_at: 300},
+    ],
+  });
+  h.scope.renderList();
+  const listEl = h.getEl('list');
+  const statusSlot = h.getEl('status-filters-slot');
+  assert.equal(statusSlot.hidden, false);
+  assert.ok(statusSlot.querySelector('.status-filters'), 'status-filters must render inside fixed slot');
+  assert.equal(listEl.querySelector('.status-filters'), null, 'status-filters must not scroll inside #list');
+
+  h.scope.setListMode('group');
+  h.scope.setGroupFilter('grp-1');
+  assert.equal(statusSlot.hidden, false);
+  assert.ok(statusSlot.querySelector('.group-quick-filters-wrap'), 'group quick filters must render inside fixed slot');
+  assert.ok(statusSlot.querySelector('.group-active-filter-bar'), 'active group filter bar must render inside fixed slot');
+  assert.equal(listEl.querySelector('.group-quick-filters-wrap'), null);
+  assert.equal(listEl.querySelector('.group-active-filter-bar'), null);
+
+  h.scope.tasks = [];
+  h.scope.listSignature = '';
+  h.scope.renderList();
+  assert.equal(statusSlot.hidden, true, 'empty task list hides status-filters-slot');
+  assert.equal(statusSlot.children.length, 0);
+
+  h.scope.tasks = [{session_id: 'pin-2', provider: 'codex', project_name: 'Proj', title: '加载后任务', status: 'completed', updated_at: 400}];
+  h.scope.listSignature = '';
+  h.scope.renderList();
+  assert.equal(statusSlot.hidden, false);
+  h.scope.tasks = [];
+  h.scope.initialTasksLoaded = false;
+  h.scope.listSignature = '';
+  h.scope.renderList();
+  assert.equal(statusSlot.hidden, true, 'loading state clears and hides status-filters-slot');
+  assert.equal(statusSlot.children.length, 0);
+});
+
+test('task loading clears every fixed sidebar slot and restores filters after loading', () => {
+  const h = createHarness({tasks: [
+    {session_id: 'loading-codex', provider: 'codex', project_name: 'Proj', title: '会话一', status: 'completed', unread: true, updated_at: 400},
+    {session_id: 'loading-claude', provider: 'claude', project_name: 'Proj', title: '会话二', status: 'running', updated_at: 400},
+  ]});
+  h.scope.setListMode('project');
+  const hostSlot = h.getEl('host-filters-slot');
+  const quickSlot = h.getEl('list-quick-utils');
+  const statusSlot = h.getEl('status-filters-slot');
+  for (const slot of [hostSlot, quickSlot, statusSlot]) assert.ok(slot.children.length > 0);
+  h.scope.tasks = [];
+  h.scope.initialTasksLoaded = false;
+  h.scope.renderList();
+  for (const slot of [hostSlot, quickSlot, statusSlot]) assert.equal(slot.children.length, 0);
+  assert.equal(hostSlot.hidden, true);
+  assert.equal(statusSlot.hidden, true);
+  assert.ok(h.getEl('list').querySelector('.board-loading-list'));
+
+  h.scope.initialTasksLoaded = true;
+  h.scope.tasks = [
+    {session_id: 'new-codex', provider: 'codex', project_name: 'New', title: '新会话一', status: 'completed', unread: true, updated_at: 400},
+    {session_id: 'new-claude', provider: 'claude', project_name: 'New', title: '新会话二', status: 'running', updated_at: 400},
+  ];
+  h.scope.renderList();
+  for (const slot of [hostSlot, quickSlot, statusSlot]) assert.ok(slot.children.length > 0);
+  assert.equal(hostSlot.hidden, false);
+  assert.equal(statusSlot.hidden, false);
+});
+
+test('cold computer switch clears fixed slots and signature, then empty response leaves skeleton', async () => {
+  const h = createHarness();
+  let activeId = 'local';
+  let deliverEmptyResponse;
+  let refreshCount = 0;
+  Object.assign(h.scope, {
+    initialTasksLoaded: true, tasksHydratedFromCache: false,
+    antigravityStatus: null, modelCatalog: [],
+    pollTimer: null, kickTimer: null, eventSource: null, liveEvents: false,
+    messagesAbort: null, messagesBusy: null, messagesAgain: false,
+    refreshBusy: null, refreshAgain: false, syncFailed: false, staleSince: 0,
+    shownStamp: null, lastSelectedSyncSig: '', lastSelectedRunning: null,
+    selectionGeneration: 0, confirmationBySession: new Map(),
+    sessionNodeCaches: new Map(), promptDrafts: {save() {}},
+    setTimeout: () => 1, clearTimeout() {},
+    select: id => { h.scope.selected = id; },
+    connectEvents() {}, schedulePoll() {},
+    loadModels() {}, loadUsageLimits() {}, loadClaudeUsage() {}, loadAntigravityUsage() {},
+    refresh: () => {
+      refreshCount++;
+      return new Promise(resolve => {
+        deliverEmptyResponse = () => {
+          h.scope.tasks = [];
+          h.scope.initialTasksLoaded = true;
+          h.scope.renderList();
+          resolve();
+        };
+      });
+    },
+  });
+  h.scope.Tatai.computers = {activeId: () => activeId};
+  vm.runInContext(legacy('computer-switch.js'), h.scope);
+  h.scope.renderList();
+  // Reproduce the previous computer having the same empty-list signature.
+  const oldSignature = h.scope.listSignature;
+  assert.ok(oldSignature);
+  const hostSlot = h.getEl('host-filters-slot');
+  const quickSlot = h.getEl('list-quick-utils');
+  const statusSlot = h.getEl('status-filters-slot');
+  for (const slot of [hostSlot, quickSlot, statusSlot]) {
+    slot.append(h.scope.document.createElement('button'));
+    slot.hidden = false;
+  }
+  activeId = 'uncached-peer';
+  h.scope.handleComputerSwitched({id: activeId, prevId: 'local', next: {name: '新电脑'}});
+  assert.equal(h.scope.listSignature, '');
+  assert.equal(h.scope.initialTasksLoaded, false);
+  for (const slot of [hostSlot, quickSlot, statusSlot]) assert.equal(slot.children.length, 0);
+  assert.equal(hostSlot.hidden, true);
+  assert.equal(statusSlot.hidden, true);
+  assert.ok(h.getEl('list').querySelector('.board-loading-list'));
+  assert.equal(refreshCount, 1);
+
+  deliverEmptyResponse();
+  await Promise.resolve();
+  assert.equal(h.getEl('list').querySelector('.board-loading-list'), null);
+  assert.ok(h.getEl('list').querySelector('.sidebar-empty'));
+  assert.equal(h.scope.listSignature, oldSignature);
+});
+
+test('fixed sidebar cleanup safely handles missing lookup and absent slots', () => {
+  const scope = vm.createContext({});
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'web/src/legacy/task-list.js'), 'utf8'), scope);
+  assert.doesNotThrow(() => scope.clearSidebarFilterSlots());
+  scope.$ = () => null;
+  assert.doesNotThrow(() => scope.clearSidebarFilterSlots());
 });

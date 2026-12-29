@@ -120,7 +120,7 @@ function assertTreeStrictCsp(root) {
 function setup(options = {}) {
   const byId = new Map();
   for (const id of [
-    'list', 'list-label', 'list-quick-utils', 'host-filters-slot', 'integrator-dock',
+    'list', 'list-label', 'list-quick-utils', 'host-filters-slot', 'status-filters-slot', 'integrator-dock',
     'integrator-dock-list', 'integrator-dock-toggle', 'integrator-dock-title',
     'integrator-dock-count', 'integrator-dock-summary',
     'detail-topic-bar', 'detail-archive-binding', 'detail-head', 'detail-title', 'detail-id',
@@ -300,7 +300,10 @@ test('group mode attention ordering, quick filters, adaptive single/multi-topic 
   scope.setListMode('group');
   const listEl = byId.get('list');
 
-  const quickBtns = listEl.querySelectorAll('.group-quick-filter');
+  const statusSlot = byId.get('status-filters-slot');
+  const quickBtns = statusSlot.querySelectorAll('.group-quick-filter');
+  assert.equal(listEl.querySelectorAll('.group-quick-filter').length, 0);
+  assert.equal(listEl.querySelector('.group-active-filter-bar'), null);
   assert.deepEqual(quickBtns.map(b => b.dataset.quickFilter), ['all', 'pending', 'running', 'unread']);
   assert.equal(quickBtns[0].querySelector('.filter-count').textContent, '7');
   assert.equal(quickBtns[1].querySelector('.filter-count').textContent, '1');
@@ -361,7 +364,9 @@ test('group mode attention ordering, quick filters, adaptive single/multi-topic 
   assert.equal(alphaRows.length, 1);
   assert.equal(alphaRows[0].dataset.sessionId, '11111111-1111-4111-8111-111111111111');
   assert.equal(alphaRows[0].querySelector('.task-title').textContent, '登录鉴权排查');
-  assert.ok(listEl.querySelector('.group-active-filter-clear'));
+  assert.ok(statusSlot.querySelector('.group-active-filter-bar'));
+  assert.ok(statusSlot.querySelector('.group-active-filter-clear'));
+  assert.equal(listEl.querySelector('.group-active-filter-bar'), null);
 
   // Search matches topic metadata too.
   scope.setGroupFilter('');
@@ -372,6 +377,7 @@ test('group mode attention ordering, quick filters, adaptive single/multi-topic 
 
   // Backwards compatibility: project mode still groups by project_root.
   scope.setListMode('project');
+  assert.equal(statusSlot.querySelectorAll('.group-quick-filter').length, 0);
   assert.equal(listEl.querySelectorAll('.group-quick-filter').length, 0);
   const projectGroups = listEl.querySelectorAll('.project-group');
   assert.ok(projectGroups.length >= 2);

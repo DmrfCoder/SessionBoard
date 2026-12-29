@@ -712,6 +712,8 @@ function handleComputerSwitched(detail){
       select(null,false);
     }
   }else{
+    listSignature='';
+    if(typeof clearSidebarFilterSlots==='function')clearSidebarFilterSlots();
     tasks=[];
     tasksOwnerComputerId='';
     if(typeof initialTasksLoaded==='boolean')initialTasksLoaded=false;
