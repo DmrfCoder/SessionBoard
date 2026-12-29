@@ -2,6 +2,7 @@
 import atexit
 from collections import OrderedDict
 from functools import lru_cache
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -9,6 +10,11 @@ import stat
 import threading
 import time
 from weakref import ref, WeakSet
+
+logger = logging.getLogger(__name__)
+_NO_CKPT_ON_CLOSE = getattr(sqlite3, 'SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE', None)
+_WAL_CHECK_STALE_HOOK = None
+_WAL_RECOVER_HOOK = None
 
 MAX_IDLE_PER_KEY = 12
 IDLE_TTL_SECONDS = 90.0
@@ -46,6 +52,75 @@ def _close(conn):
         conn.close()
     except sqlite3.Error:
         pass
+
+
+def disable_checkpoint_on_close(conn):
+    """Best-effort guard so read-only / transient handles never checkpoint or unlink WAL on close."""
+    if _NO_CKPT_ON_CLOSE is None or conn is None:
+        return False
+    setconfig = getattr(conn, 'setconfig', None)
+    if not callable(setconfig):
+        return False
+    try:
+        setconfig(_NO_CKPT_ON_CLOSE, True)
+        return True
+    except (sqlite3.Error, AttributeError, TypeError):
+        return False
+
+
+def is_sqlite_io_error(error):
+    """True when ``error`` is a SQLite disk I/O error (``SQLITE_IOERR`` or extended code)."""
+    if not isinstance(error, sqlite3.DatabaseError):
+        return False
+    code = getattr(error, 'sqlite_errorcode', 0) or 0
+    if (code & 0xff) == sqlite3.SQLITE_IOERR:
+        return True
+    return 'disk i/o error' in str(error).lower()
+
+
+def sqlite_error_details(error):
+    """Format extended SQLite error metadata for diagnostics."""
+    code = getattr(error, 'sqlite_errorcode', None)
+    name = getattr(error, 'sqlite_errorname', None)
+    if code is not None or name:
+        return f'{name or "SQLITE_ERROR"}({code}): {error}'
+    return f'{type(error).__name__}: {error}'
+
+
+def register_wal_recovery_hooks(*, check_sidecar_stale=None, recover_db=None):
+    """Register process-wide WAL sidecar divergence detection and reset callbacks."""
+    global _WAL_CHECK_STALE_HOOK, _WAL_RECOVER_HOOK
+    _WAL_CHECK_STALE_HOOK = check_sidecar_stale
+    _WAL_RECOVER_HOOK = recover_db
+
+
+def has_open_handles(path):
+    """True when any pooled, leased, or closing SQLite handle holds an open FD on ``path``."""
+    target = Path(path).absolute()
+    canonical = _pool_path(target)
+    with _LOCK:
+        return any(
+            entry.key[0] == canonical
+            for entry in (*_IDLE, *_LEASED, *_CLOSING)
+        )
+
+
+def _recover_on_io_error(path, error, *, stage):
+    """Flush all idle handles and invoke WAL keeper reset after a SQLite disk I/O error."""
+    logger.warning(
+        'SQLite disk I/O error on %s during %s (%s); resetting pooled connections and WAL keeper',
+        Path(path).name,
+        stage,
+        sqlite_error_details(error),
+    )
+    recover = _WAL_RECOVER_HOOK
+    if callable(recover):
+        try:
+            recover(path, reason=f'sqlite_ioerr:{stage}', error=error)
+            return
+        except Exception:
+            logger.debug('WAL recovery hook failed for %s', path, exc_info=True)
+    close_pooled_connections(path)
 
 
 def _identity(path):
@@ -106,6 +181,8 @@ class _Entry:
         self.reset_timeout = False
         cache_size = READONLY_CACHE_SIZE_KIB if self.readonly else READWRITE_CACHE_SIZE_KIB
         conn.execute(f'PRAGMA cache_size={cache_size}').close()
+        if self.readonly:
+            disable_checkpoint_on_close(conn)
         self.last_shrink_at = time.monotonic()
         conn.set_authorizer(self.authorize)
 
@@ -199,8 +276,10 @@ class _PooledConnectionProxy:
 
     def _note_error(self, error):
         code = getattr(error, 'sqlite_errorcode', 0)
-        if (code & 0xff) in _FATAL_ERRORS:
+        if (code & 0xff) in _FATAL_ERRORS or is_sqlite_io_error(error):
             self._entry.retired = True
+        if is_sqlite_io_error(error):
+            _recover_on_io_error(self._entry.key[0], error, stage='query')
 
     def _call(self, name, *args, **kwargs):
         entry = self._current()
@@ -371,7 +450,23 @@ def acquire_connection(path, *, readonly=False, mode_tag='default', open_fn,
     target = Path(path).absolute()
     key = (_pool_path(target), bool(readonly), mode_tag)
     limit = max(0, min(MAX_IDLE_PER_KEY, max_per_thread))
+    ioerr_retried = False
     while True:
+        check_stale = _WAL_CHECK_STALE_HOOK
+        if callable(check_stale):
+            try:
+                stale_info = check_stale(target)
+            except Exception:
+                stale_info = None
+            if stale_info:
+                recover = _WAL_RECOVER_HOOK
+                if callable(recover):
+                    try:
+                        recover(target, reason='shm_inode_diverged')
+                    except Exception:
+                        close_pooled_connections(target)
+                else:
+                    close_pooled_connections(target)
         opening = False
         try:
             with _LOCK:
@@ -404,42 +499,51 @@ def acquire_connection(path, *, readonly=False, mode_tag='default', open_fn,
         _close_entries(to_close)
         if replaced:
             raise sqlite3.OperationalError(f'Replaced SQLite file still has an active lease: {path}')
-        if opening:
-            break
-
-        proxy = _PooledConnectionProxy(entry, limit)
-        try:
-            if validate is None or (validate(entry.conn) and _identity(target) == entry.identity):
-                return proxy
-        except BaseException:
+        if not opening:
+            proxy = _PooledConnectionProxy(entry, limit)
+            try:
+                if validate is None or (validate(entry.conn) and _identity(target) == entry.identity):
+                    return proxy
+            except BaseException as exc:
+                entry.retired = True
+                proxy.close()
+                if is_sqlite_io_error(exc):
+                    _recover_on_io_error(key[0], exc, stage='validate')
+                    if not ioerr_retried:
+                        ioerr_retried = True
+                        continue
+                raise
             entry.retired = True
             proxy.close()
-            raise
-        entry.retired = True
-        proxy.close()
+            continue
 
-    conn = None
-    try:
-        conn = open_fn()
-        identity = _identity(target)
-        if identity is None or observed is not None and observed != identity:
-            raise sqlite3.OperationalError(f'SQLite file was replaced while opening: {path}')
-        entry.attach(identity, conn)
-        with _LOCK:
-            if _identity(target) != identity:
+        conn = None
+        try:
+            conn = open_fn()
+            identity = _identity(target)
+            if identity is None or observed is not None and observed != identity:
                 raise sqlite3.OperationalError(f'SQLite file was replaced while opening: {path}')
-            _OPENING.remove(entry)
-            _LEASED.add(entry)
-    except BaseException:
-        with _LOCK:
-            _OPENING.discard(entry)
+            entry.attach(identity, conn)
+            with _LOCK:
+                if _identity(target) != identity:
+                    raise sqlite3.OperationalError(f'SQLite file was replaced while opening: {path}')
+                _OPENING.remove(entry)
+                _LEASED.add(entry)
+        except BaseException as exc:
+            with _LOCK:
+                _OPENING.discard(entry)
+                if conn is not None:
+                    entry.conn = conn
+                    _CLOSING.add(entry)
             if conn is not None:
-                entry.conn = conn
-                _CLOSING.add(entry)
-        if conn is not None:
-            _close_entries((entry,))
-        raise
-    return _PooledConnectionProxy(entry, limit)
+                _close_entries((entry,))
+            if is_sqlite_io_error(exc):
+                _recover_on_io_error(key[0], exc, stage='open')
+                if not ioerr_retried:
+                    ioerr_retried = True
+                    continue
+            raise
+        return _PooledConnectionProxy(entry, limit)
 
 
 def close_pooled_connections(path=None):

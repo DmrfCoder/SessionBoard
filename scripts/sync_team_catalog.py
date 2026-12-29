@@ -152,6 +152,12 @@ def database_rows(path):
 
     def read(snapshot_uri):
         with closing(sqlite3.connect(snapshot_uri, uri=True, timeout=1)) as conn:
+            no_ckpt = getattr(sqlite3, 'SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE', None)
+            if no_ckpt is not None and hasattr(conn, 'setconfig'):
+                try:
+                    conn.setconfig(no_ckpt, True)
+                except sqlite3.Error:
+                    pass
             conn.execute('BEGIN')
             tables = {row[0] for row in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' "

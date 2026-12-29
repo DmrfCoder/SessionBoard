@@ -13,6 +13,7 @@ from pathlib import Path
 import threading
 import time
 
+from tatai.storage.conn_pool import disable_checkpoint_on_close, is_sqlite_io_error
 from tatai.storage.db import (
     _OutdatedSchemaVersionError,
     _dir_lock,
@@ -974,8 +975,14 @@ class WorktreeStore:
             yield conn
 
     def _read(self, sql, params=()):
-        with self._reader() as conn:
-            return [] if conn is None else [self._decode(row) for row in conn.execute(sql, params)]
+        for attempt in range(2):
+            try:
+                with self._reader() as conn:
+                    return [] if conn is None else [self._decode(row) for row in conn.execute(sql, params)]
+            except sqlite3.OperationalError as exc:
+                if attempt == 0 and is_sqlite_io_error(exc):
+                    continue
+                raise
 
     def _recovery_read(self, sql, params=()):
         """Recovery hints must never migrate or create the source database."""
@@ -984,6 +991,7 @@ class WorktreeStore:
             return []
         try:
             with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1.0)) as conn:
+                disable_checkpoint_on_close(conn)
                 conn.row_factory = sqlite3.Row
                 return [dict(row) for row in conn.execute(sql, params)]
         except sqlite3.OperationalError as exc:
@@ -1035,19 +1043,29 @@ class WorktreeStore:
             'repo_leases': ('SELECT * FROM worktree_repo_leases WHERE expires_at>? ORDER BY repo_root', (time.time(),)),
             'waiters': ('SELECT * FROM worktree_wait_queue ORDER BY created_at, rowid', ()),
         }
-        with self._reader() as conn:
-            if conn is None:
-                return {**{key: [] for key in queries}, 'settings': self._SETTINGS_DEFAULTS.copy()}
-            conn.execute('BEGIN')
+        for attempt in range(2):
             try:
-                snapshot = {
-                    key: [self._decode(row) for row in conn.execute(sql, params)]
-                    for key, (sql, params) in queries.items()
-                }
-                snapshot['settings'] = self._settings_with_defaults(_read_kv(conn, self._SETTINGS_KEY))
-                return snapshot
-            finally:
-                conn.execute('ROLLBACK')
+                with self._reader() as conn:
+                    if conn is None:
+                        return {**{key: [] for key in queries}, 'settings': self._SETTINGS_DEFAULTS.copy()}
+                    conn.execute('BEGIN')
+                    try:
+                        snapshot = {
+                            key: [self._decode(row) for row in conn.execute(sql, params)]
+                            for key, (sql, params) in queries.items()
+                        }
+                        snapshot['settings'] = self._settings_with_defaults(_read_kv(conn, self._SETTINGS_KEY))
+                        return snapshot
+                    finally:
+                        if conn.in_transaction:
+                            try:
+                                conn.execute('ROLLBACK')
+                            except sqlite3.Error:
+                                pass
+            except sqlite3.OperationalError as exc:
+                if attempt == 0 and is_sqlite_io_error(exc):
+                    continue
+                raise
 
     @contextmanager
     def _write(self):

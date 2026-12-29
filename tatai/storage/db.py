@@ -15,7 +15,12 @@ from weakref import WeakValueDictionary
 
 from tatai import paths
 from tatai.storage import conn_pool
-from tatai.storage.conn_pool import acquire_connection, close_pooled_connections
+from tatai.storage.conn_pool import (
+    acquire_connection,
+    close_pooled_connections,
+    disable_checkpoint_on_close,
+    has_open_handles,
+)
 from tatai.storage.errors import UnsafeStoragePathError, UnsupportedSchemaVersionError
 from tatai.storage.schema import DB_FILENAME, MIGRATIONS, SCHEMA_VERSION, OBSERVED_DOMAIN_TRIGGERS, WORKTREE_SORT_INDEXES
 from tatai.storage.wal_keeper import (
@@ -24,7 +29,9 @@ from tatai.storage.wal_keeper import (
     db_and_wal_signature,
     discard_stale_wal_keeper,
     ensure_wal_keeper,
+    has_active_keeper,
     is_schema_initialized,
+    is_wal_database,
     is_wal_header,
     mark_schema_initialized,
 )
@@ -313,6 +320,14 @@ def connect(data_dir=None, *, readonly=False, require_current_schema=False):
 
 
 def _connect_writable(target, *, initialized_only=False):
+    # Probe the WAL header only while this process holds zero SQLite handles on target,
+    # avoiding POSIX close()-induced fcntl lock cancellation on an active database.
+    cold_wal_hint = (
+        not initialized_only
+        and not has_open_handles(target)
+        and not has_active_keeper(target)
+        and is_wal_header(target)
+    )
     conn = _new_board_connection(target.absolute().as_uri() + '?mode=rw')
     try:
         data_version = conn.execute('PRAGMA data_version').fetchone()[0]
@@ -322,7 +337,7 @@ def _connect_writable(target, *, initialized_only=False):
             if initialized_only:
                 conn.close()
                 return None
-            if not is_wal_header(target):
+            if not cold_wal_hint and not is_wal_database(target, conn=conn):
                 conn.execute('PRAGMA journal_mode=WAL')
         conn.execute('PRAGMA synchronous=NORMAL')
         conn.execute('PRAGMA foreign_keys=ON')
@@ -335,7 +350,7 @@ def _connect_writable(target, *, initialized_only=False):
                 conn.execute(ddl)
             mark_schema_initialized('board_state', target, conn=conn)
         _harden_db_permissions(target)
-        ensure_wal_keeper(target, harden_permissions=True)
+        ensure_wal_keeper(target, harden_permissions=True, assume_wal=True)
         conn.checked_data_version = data_version
     except BaseException:
         conn.close()
@@ -596,7 +611,7 @@ def ensure_healthy_db(data_dir=None):
     _check_db_and_sidecars(target, include_main=False)
 
     corrupt_reason = None
-    if info.st_size > 0:
+    if info.st_size > 0 and not has_open_handles(target) and not has_active_keeper(target):
         flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
         fd = os.open(str(target), flags)
         try:
@@ -615,6 +630,7 @@ def ensure_healthy_db(data_dir=None):
                 timeout=BUSY_TIMEOUT_MS / 1000.0,
                 isolation_level=None,
             )
+            disable_checkpoint_on_close(conn)
             conn.execute('PRAGMA query_only=ON')
             row = conn.execute('PRAGMA quick_check(1)').fetchone()
             if row is None or str(row[0]).lower() != 'ok':
