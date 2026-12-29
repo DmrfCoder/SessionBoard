@@ -32,6 +32,13 @@ def duration(value):
     return seconds
 
 
+def backoff_durations(value):
+    intervals = [duration(part.strip()) for part in value.split(',')]
+    if not 1 <= len(intervals) <= 8 or any(not 30 <= item <= 3600 for item in intervals):
+        raise argparse.ArgumentTypeError('backoff 须为 1–8 个时长，每项 30–3600 秒')
+    return intervals
+
+
 def data_directories(explicit=None):
     home = Path.home()
     candidates = [explicit, *(os.environ.get(key) for key in DATA_DIR_ENV)]
@@ -172,7 +179,7 @@ def parser():
                 sub.add_argument('--name')
                 sub.add_argument('--target-kind', choices=('session_followup', 'new_session', 'script_check', 'session_watch'))
                 for option in ('session-id', 'prompt', 'host', 'cwd', 'model', 'effort', 'team-id', 'script-type', 'condition', 'pattern'):
-                    sub.add_argument('--' + option, **({'help': '外部多阶段工单/审批/查询/构建推荐 observe；exit_zero 仅用于本地确定性文件/进程检查'} if option == 'condition' else {}))
+                    sub.add_argument('--' + option, **({'help': '外部等待默认使用无脚本定时守望；可选脚本观测 observe，或本地确定性检查 exit_zero'} if option == 'condition' else {}))
                 sub.add_argument('--script-file')
                 sub.add_argument('--timeout-seconds', type=int)
                 sub.add_argument('--spawn-depth', type=int)
@@ -181,6 +188,7 @@ def parser():
                 sub.add_argument('--overlap-policy', choices=('queue', 'skip', 'cancel_prev'))
                 sub.add_argument('--misfire-policy', choices=('run_once', 'run_latest', 'skip'))
                 if name == 'watch':
+                    sub.add_argument('--backoff', type=backoff_durations, help='渐进巡检间隔，如 3m,5m,10m（最后一项封顶）')
                     sub.add_argument('--no-preflight', action='store_true')
                     sub.add_argument('--watch-session')
                     sub.add_argument('--delivery-job-id')
@@ -231,7 +239,7 @@ def payload_for(args):
 def watch_payload(args, data):
     """Normalize a bounded watch while preserving explicit JSON settings."""
     data['job_kind'] = 'async_watch'
-    for attr, field, default in (('ttl', 'ttl_seconds', 14400), ('max_wakeups', 'max_wakeups', 8)):
+    for attr, field, default in (('ttl', 'ttl_seconds', 14400),):
         value = getattr(args, attr)
         if value is not None:
             data[field] = value
@@ -245,8 +253,6 @@ def watch_payload(args, data):
         data.setdefault('chain_ttl_seconds', max(28800, data['ttl_seconds']))
     if type(data['chain_ttl_seconds']) is not int or not 60 <= data['chain_ttl_seconds'] <= 86400:
         raise ScheduleError('chain_ttl_seconds 必须为 60–86400 秒')
-    if type(data['max_wakeups']) is not int or not 1 <= data['max_wakeups'] <= 20:
-        raise ScheduleError('max_wakeups 必须为 1–20')
     meta = data.get('watch_meta', {})
     if not isinstance(meta, dict): raise ScheduleError('watch_meta 必须为对象')
     meta = dict(meta)
@@ -264,6 +270,24 @@ def watch_payload(args, data):
     config = dict(data.get('target_config') or {})
     session_watch = bool(args.watch_session or config.get('watch_session_id') or data.get('target_kind') == 'session_watch')
     predicate = bool(args.script_file or args.script_type or config.get('script_type') or 'script_content' in data or data.get('target_kind') == 'script_check')
+    once = data.get('schedule_kind') == 'once' or 'run_at' in data or 'delay_seconds' in data
+    periodic = not session_watch and not predicate and not once
+    if args.backoff is not None:
+        if not periodic:
+            raise ScheduleError('--backoff 仅支持周期定时守望')
+        meta['backoff_intervals'] = args.backoff
+    if 'backoff_intervals' in meta:
+        intervals = meta['backoff_intervals']
+        if (not isinstance(intervals, list) or not 1 <= len(intervals) <= 8
+                or any(type(item) is not int or not 30 <= item <= 3600 for item in intervals)):
+            raise ScheduleError('backoff_intervals 须为 1–8 个整数，每项 30–3600 秒')
+    if args.max_wakeups is not None:
+        data['max_wakeups'] = args.max_wakeups
+    else:
+        data.setdefault('max_wakeups', 24 if periodic else 8)
+    max_wakeups = 48 if periodic else 20
+    if type(data['max_wakeups']) is not int or not 1 <= data['max_wakeups'] <= max_wakeups:
+        raise ScheduleError('max_wakeups 必须为 1–%s' % max_wakeups)
     if session_watch and predicate:
         raise ScheduleError('会话守望（--watch-session）与脚本条件守望不可同时使用')
     if session_watch:
@@ -327,9 +351,17 @@ def watch_payload(args, data):
             if key in config: target[key] = config.pop(key)
         config['escalate_target'] = {'target_kind': 'session_followup', 'target_config': target}
     else:
-        if data.get('target_kind') not in (None, 'session_followup') or data.get('schedule_kind') != 'once':
-            raise ScheduleError('接力守望须使用 --in / --at，且仅可唤醒原会话')
+        if data.get('target_kind') not in (None, 'session_followup') or data.get('schedule_kind') not in (None, 'once', 'interval'):
+            raise ScheduleError('定时守望仅支持周期或 --in / --at 接力，且仅可唤醒原会话')
         data['target_kind'] = 'session_followup'
+        if periodic:
+            data['schedule_kind'] = 'interval'
+            if 'interval_seconds' not in data:
+                if 'backoff_intervals' not in meta:
+                    meta['backoff_intervals'] = [180, 300, 600]
+                data['interval_seconds'] = meta['backoff_intervals'][0]
+        else:
+            data['schedule_kind'] = 'once'
         target = config
     if not isinstance(target.get('session_id'), str) or not target['session_id'].strip() or not isinstance(target.get('prompt'), str) or not target['prompt'].strip():
         raise ScheduleError('守望须提供原会话 session_id 与续跑 prompt')

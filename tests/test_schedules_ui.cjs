@@ -63,6 +63,7 @@ function fixtureDocument() {
     }
 
     querySelectorAll(selector) {
+      if (selector === '.async-watch-check-history') return this.matches(node => node.className === 'async-watch-check-history');
       assert.equal(selector, 'details[open]');
       return this.matches(node => node.tag === 'details' && node.open);
     }
@@ -95,9 +96,10 @@ function fixtureDocument() {
   return doc;
 }
 
-async function fixture(t, {guest = false, withWatches = false} = {}) {
+async function fixture(t, {guest = false, withWatches = false, locale = 'zh-CN'} = {}) {
   const {createSchedules} = await import('../web/src/schedules/index.js');
-  const {createI18n} = await import('../web/src/i18n/index.js');
+  const {createI18n, ZH_CN} = await import('../web/src/i18n/index.js');
+  const {EN_US} = await import('../web/src/i18n/en-US.js');
   const doc = fixtureDocument();
   const calls = [];
   const opened = [];
@@ -172,7 +174,7 @@ async function fixture(t, {guest = false, withWatches = false} = {}) {
       return respond({jobs: matching, timezone: 'UTC', summary: summary()});
     },
   };
-  const module = createSchedules({net, i18n: createI18n(), document: doc, previewDelay: 1});
+  const module = createSchedules({net, i18n: createI18n({locale, locales: {'zh-CN': ZH_CN, 'en-US': EN_US}}), document: doc, previewDelay: 1});
   const tasks = [
     {session_id: SESSION, title: '可定时会话', provider: 'codex'},
     {session_id: TRAE, title: 'TRAE 会话', provider: 'trae'},
@@ -652,4 +654,152 @@ test('callback badges remain prominent even while the target is running', () => 
     assert.equal(badge.label, label);
     assert.equal(badge.tone, tone);
   }
+});
+
+test('periodic watches show live checks, compact progress and expandable safe history on both surfaces', async t => {
+  const f = await fixture(t, {withWatches: true});
+  const job = f.jobs.find(job => job.job_id === WATCH);
+  Object.assign(job, {mode: 'periodic', target_kind: 'session_followup', checking_now: true,
+    check_count: 12, last_check_at: Date.now() / 1000, last_check_excerpt: '审核仍在进行',
+    recent_checks: Array.from({length: 12}, (_, i) => ({at: 1700000000 + i * 60,
+      outcome: i === 11 ? 'visible' : 'still_waiting', summary: i === 11 ? UNSAFE : `静默巡检 ${i}`}))});
+  const task = () => ({...f.tasks[0], async_watches: [{...job}]});
+  let refreshes = 0;
+  f.module.syncSessionWatches(task(), () => { refreshes++; });
+  const detail = f.$('detail-watches');
+  assert.match(detail.textContent, /定时守望.*正在静默巡检….*已查 12 次.*最近 .*审核仍在进行.*下次/s);
+  const live = detail.matches(node => node.className === 'async-watch-tag async-watch-checking')[0];
+  assert.equal(live.getAttribute('role'), 'status');
+  const history = detail.matches(node => node.className === 'async-watch-check-history')[0];
+  assert.ok(!history.open);
+  assert.match(history.textContent, /巡检记录（最近 10 次）.*已汇报.*继续等待/s);
+  assert.equal(history.matches(node => node.tag === 'li').length, 10);
+  assert.equal(history.matches(node => node.tag === 'img').length, 0);
+  history.open = true;
+  job.checking_now = false;
+  f.module.syncSessionWatches(task(), () => { refreshes++; });
+  assert.ok(detail.matches(node => node.className === 'async-watch-check-history')[0].open);
+  assert.doesNotMatch(detail.textContent, /正在静默巡检/);
+  // The modal can infer periodic mode from the core job contract even without mode.
+  delete job.mode;
+  await f.module.open();
+  const card = f.find(node => node.dataset.jobId === WATCH);
+  assert.match(card.textContent, /定时守望.*已查 12 次.*审核仍在进行.*巡检记录/s);
+  await f.button('立即复查', detail).click();
+  await f.button('取消守望', detail).click();
+  assert.ok(f.calls.some(call => call.path === `/api/schedules/${WATCH}/run-now`));
+  assert.ok(f.calls.some(call => call.path === `/api/schedules/${WATCH}/delete`));
+  assert.equal(refreshes, 2);
+});
+
+test('periodic first check gracefully omits absent history and latest progress, and preserves callback recovery', async t => {
+  const f = await fixture(t);
+  const watch = {job_id: WATCH, name: '审批', mode: 'periodic', status: 'active'};
+  const task = () => ({...f.tasks[0], async_watches: [{...watch}]});
+  f.module.syncSessionWatches(task());
+  const detail = f.$('detail-watches');
+  assert.match(detail.textContent, /定时守望.*已查 0 次/);
+  assert.doesNotMatch(detail.textContent, /最近|下次|巡检记录|undefined/);
+  Object.assign(watch, {status: 'callback_pending', checking_now: true,
+    pending_callback: {status: 'dead_letter', last_error: '会话不可用'}});
+  f.module.syncSessionWatches(task());
+  assert.match(detail.textContent, /回调待处理.*会话不可用.*一键重投.*转交新会话/s);
+  assert.doesNotMatch(detail.textContent, /正在静默巡检/);
+});
+
+test('watch origins are compact assistant-only badges and silent messages never enter conversation rendering', () => {
+  const doc = fixtureDocument();
+  const scope = {document: doc, selected: SESSION, tasks: [{session_id: SESSION, status: 'running'}],
+    selectedProvider: () => 'codex', messageNodes: new Map(), serverMessages: [], finalOnly: false,
+    messages: doc.createElement('main'), optimisticBySession: new Map(),
+    conversationScroller: {beforeRender() {}, afterRender() {}}, setTimeout, clearTimeout,
+    empty: text => Object.assign(doc.createElement('p'), {text}),
+  };
+  vm.createContext(scope);
+  vm.runInContext(legacy('messages.js', 'outbox.js', 'conversation.js'), scope);
+  const origin = {summary: UNSAFE, watch_trigger: 'periodic_check'};
+  const badge = scope.watchOriginBadgeNode({role: 'assistant', watch_origin: origin});
+  assert.equal(badge.className, 'message-watch-origin');
+  assert.equal(badge.textContent, '守望自动检查');
+  assert.equal(badge.title, `${UNSAFE} · 定时巡检`);
+  assert.equal(scope.watchOriginBadgeNode({role: 'user', watch_origin: origin}), null);
+  scope.assistantLabel = label => { label.textContent = 'Assistant'; };
+  scope.renderMarkdown = (element, text) => { element.textContent = text; };
+  const reply = scope.messageNode({role: 'assistant', phase: 'final_answer', text: '审批通过', watch_origin: origin});
+  assert.equal(reply.className, 'message assistant');
+  assert.ok(reply.children[0].children.some(child => child.className === 'message-watch-origin'));
+  assert.equal(reply.matches(node => node.className === 'system-trigger').length, 0);
+  const hidden = scope.messageNode({role: 'assistant', watch_silent_in_progress: true, text: UNSAFE});
+  assert.equal(hidden.hidden, true);
+  assert.equal(hidden.textContent, '');
+  // Exercise the real grouping/filtering and synthetic thinking-card path.
+  scope.syncConversationChildren = (container, nodes) => container.replaceChildren(...nodes);
+  scope.messageNode = item => Object.assign(doc.createElement('section'), {dataset: {}, text: item.text});
+  scope.liveTurnMetricsInfo = () => ({text: 'thinking'});
+  scope.liveThinkingCardNode = () => { throw new Error('quiet watch flashed a thinking card'); };
+  scope.serverMessages = [{role: 'assistant', phase: 'final_answer', text: '已有正常回复'},
+    {role: 'event', kind: 'system_trigger', watch_silent_in_progress: true, request_id: 'check'},
+    {role: 'assistant', text: '自动巡检步骤', watch_silent_in_progress: true, request_id: 'check'}];
+  scope.renderConversation();
+  assert.equal(scope.messages.textContent, '已有正常回复');
+  assert.equal(scope.messages.children.length, 1);
+
+  let thinkingCards = 0;
+  scope.liveThinkingCardNode = () => {
+    thinkingCards++;
+    return Object.assign(doc.createElement('section'), {text: 'thinking'});
+  };
+  for (const [active, silent, expectedCards] of [
+    [{client_request_id: 'check', request_id: 'unrelated'},
+      {watch_silent_request_id: 'check', request_id: 'host-id'}, 0],
+    [{client_request_id: 'human-followup', request_id: 'check'},
+      {watch_silent_request_id: 'check', request_id: 'human-followup'}, 1],
+    [{client_request_id: 'check'}, {request_id: 'check'}, 0],
+    [{client_request_id: 'human-followup'}, {request_id: 'check'}, 1],
+    [{client_request_id: 'check'}, {}, 1],
+    [null, {watch_silent_request_id: 'check'}, 0],
+  ]) {
+    scope.followup = active && {...active, status: 'running'};
+    scope.serverMessages = [{role: 'assistant', phase: 'final_answer', text: '已有正常回复'},
+      {role: 'assistant', text: '自动巡检步骤', watch_silent_in_progress: true, ...silent}];
+    scope.messageNodes.clear();
+    thinkingCards = 0;
+    scope.renderConversation();
+    assert.equal(thinkingCards, expectedCards, JSON.stringify({active, silent}));
+    assert.doesNotMatch(scope.messages.textContent, /自动巡检步骤/);
+  }
+});
+
+for (const [locale, report, needsHuman, error] of [
+  ['zh-CN', '已汇报', '待处理', '异常'],
+  ['en-US', 'Reported', 'Needs attention', 'Error'],
+]) test(`periodic report and needs-human history labels and tones in ${locale}`, async t => {
+  const f = await fixture(t, {withWatches: true, locale});
+  const job = f.jobs.find(job => job.job_id === WATCH);
+  Object.assign(job, {mode: 'periodic', target_kind: 'session_followup',
+    recent_checks: ['report', 'needs_human', 'error'].map(outcome => ({
+      at: 1700000000, outcome, summary: outcome + ' summary',
+    }))});
+  f.module.syncSessionWatches({...f.tasks[0], async_watches: [{...job}]});
+  await f.module.open();
+  for (const surface of [f.$('detail-watches'), f.find(node => node.dataset.jobId === WATCH)]) {
+    const history = surface.matches(node => node.className === 'async-watch-check-history')[0];
+    for (const [label, tone] of [[report, undefined], [needsHuman, 'warning'], [error, 'error']]) {
+      const tag = history.matches(node => node.className === 'async-watch-tag' && node.textContent === label)[0];
+      assert.ok(tag, `${locale}: missing ${label}`);
+      assert.equal(tag.dataset.tone, tone);
+    }
+  }
+});
+
+test('periodic watch labels and check history are localized in English', async t => {
+  const f = await fixture(t, {locale: 'en-US'});
+  f.module.syncSessionWatches({...f.tasks[0], async_watches: [{job_id: WATCH, name: 'Approval',
+    mode: 'periodic', status: 'active', checking_now: true, check_count: 1,
+    recent_checks: [{at: 1700000000, outcome: 'still_waiting', summary: 'Approval pending'}]}]});
+  const detail = f.$('detail-watches');
+  assert.match(detail.textContent, /Periodic Watch.*Checking quietly….*Checked 1 times.*Check history \(latest 1\).*Still waiting/s);
+  assert.ok(f.button('Check now', detail));
+  assert.ok(f.button('Cancel watch', detail));
+  assert.doesNotMatch(detail.textContent, /守望|巡检|复查/);
 });

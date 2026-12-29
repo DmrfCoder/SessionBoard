@@ -931,5 +931,199 @@ class ScheduleServeLifecycleTests(unittest.TestCase):
         ])
 
 
+
+
+class PeriodicHostSettlementHTTPTests(unittest.TestCase):
+    setUp = ScheduleHTTPTests.setUp
+    use_patch = ScheduleHTTPTests.use_patch
+    close_board = ScheduleHTTPTests.close_board
+    request = ScheduleHTTPTests.request
+    payload = ScheduleHTTPTests.payload
+    create = ScheduleHTTPTests.create
+    def _prepare_periodic_turn(self, *, unread=False):
+        from tatai.core import turn_triggers
+        self._periodic_counter = getattr(self, '_periodic_counter', 0) + 1
+        request_id = f'schedule_periodic_test_{self._periodic_counter}'
+        self.board.sessions[SID].update(status='completed', last_activity_at=100, updated_at=100,
+                                        app_unread=unread)
+        self.board.followups[SID] = dict(provider='codex', status='starting', client_request_id=request_id,
+                                        submitted_at=time.time(), baseline_count=0, system_trigger_kind='async_watch')
+        turn_triggers.record_turn_trigger(SID, request_id, dict(
+            kind='async_watch', watch_trigger='periodic_check'))
+        self.board.update_followup(SID, status='running', _cli_request_id=request_id)
+        return request_id
+
+    def test_direct_completion_preserves_activity_and_previous_unread_only_for_quiet(self):
+        from tatai.core import schedule_engine
+        from tatai.core import transcripts
+        for quiet in (True, False):
+            for unread in (True, False):
+                with self.subTest(quiet=quiet, unread=unread):
+                    request_id = self._prepare_periodic_turn(unread=unread)
+                    text = '<tower-watch-still-waiting summary="审批中"/>' if quiet else '审批通过，已推进。'
+                    with patch.object(schedule_engine, 'settle_periodic_watch_turn', create=True,
+                                      return_value=dict(is_periodic=True, quiet_noop=quiet, done=False)) as settle, \
+                         patch.object(transcripts, 'read_raw_host_transcript', return_value=dict(
+                             messages=[dict(role='assistant', text=text, is_final=True)])):
+                        self.board.update_followup(SID, status='completed', _cli_request_id=request_id)
+                    settle.assert_called_once()
+                    task = self.board.sessions[SID]
+                    self.assertEqual(task['app_unread'], unread if quiet else True)
+                    if quiet:
+                        self.assertEqual(task['last_activity_at'], 100)
+                    else:
+                        self.assertGreater(task['last_activity_at'], 100)
+
+    def test_late_transcript_settlement_restores_snapshot_and_is_idempotent(self):
+        from tatai.core import schedule_engine, transcripts
+        from tatai.web.handlers import worktree
+        request_id = self._prepare_periodic_turn(unread=True)
+        with patch.object(transcripts, 'read_raw_host_transcript', return_value=dict(messages=[])):
+            self.board.update_followup(SID, status='completed', _cli_request_id=request_id)
+        self.assertGreater(self.board.sessions[SID]['last_activity_at'], 100)
+        with patch.object(schedule_engine, 'settle_periodic_watch_turn', create=True,
+                          return_value=dict(is_periodic=True, quiet_noop=True)) as settle, \
+             patch.object(transcripts, 'read_raw_host_transcript', return_value=dict(
+                 messages=[dict(role='assistant', text='<tower-watch-still-waiting/>', is_final=True)])):
+            worktree.settle_background_periodic_watch(self.board, SID)
+            worktree.settle_background_periodic_watch(self.board, SID)
+        settle.assert_called_once()
+        self.assertEqual(self.board.sessions[SID]['last_activity_at'], 100)
+        self.assertTrue(self.board.sessions[SID]['app_unread'])
+
+    def test_error_completion_is_visible_even_after_prior_quiet_receipt(self):
+        from tatai.core import schedule_engine
+        from tatai.web.handlers import worktree
+        request_id = self._prepare_periodic_turn()
+        with patch.object(schedule_engine, 'settle_periodic_watch_turn', create=True,
+                          side_effect=[dict(is_periodic=True, quiet_noop=True),
+                                       dict(is_periodic=True, quiet_noop=False)]) as settle:
+            worktree.settle_background_periodic_watch(self.board, SID, final_text='<tower-watch-still-waiting/>')
+            worktree.settle_background_periodic_watch(self.board, SID, final_text='失败', has_error=True)
+        self.assertEqual(settle.call_count, 2)
+        self.assertFalse(self.board.sessions[SID]['_periodic_watch_verdict']['quiet_noop'])
+
+    def test_codex_desktop_unread_does_not_repollute_quiet_check(self):
+        from tatai.core import schedule_engine
+        from tatai.hosts.codex import watch
+        from tatai.web.handlers import worktree
+        for quiet in (True, False):
+            self._prepare_periodic_turn()
+            with patch.object(schedule_engine, 'settle_periodic_watch_turn', create=True,
+                              return_value=dict(is_periodic=True, quiet_noop=quiet)):
+                worktree.settle_background_periodic_watch(self.board, SID, final_text='检查结果')
+            task = self.board.sessions[SID]
+            task.update(status='completed', app_unread=False, last_activity_at=100)
+            with patch.object(watch, 'app_unread_ids', return_value={SID}):
+                watch.sync_codex_app_unread(self.board, state={})
+            self.assertEqual(task['app_unread'], not quiet)
+
+    def test_repeated_error_and_human_settlement_does_not_bump_or_read_again(self):
+        from tatai.core import transcripts, turn_triggers
+        from tatai.web.handlers import worktree
+        for flags in ({'has_error': True}, {'needs_human': True}):
+            with self.subTest(flags=flags):
+                self._prepare_periodic_turn()
+                with patch.object(self.board, 'bump_event_seq') as bump, \
+                     patch.object(transcripts, 'read_raw_host_transcript', return_value=dict(messages=[
+                         dict(role='assistant', phase='final_answer', text='<tower-watch-still-waiting/>')])) as read, \
+                     patch.object(turn_triggers, 'load_session_triggers', wraps=turn_triggers.load_session_triggers) as lookup:
+                    verdict = worktree.settle_background_periodic_watch(self.board, SID, **flags)
+                    self.assertFalse(verdict['quiet_noop'])
+                    calls = lookup.call_count
+                    for _ in range(3):
+                        self.assertEqual(worktree.settle_background_periodic_watch(self.board, SID, **flags), verdict)
+                        summary._summary_counts(self.board)
+                    self.assertEqual(lookup.call_count, calls)
+                bump.assert_called_once()
+                read.assert_called_once()
+
+    def test_nonperiodic_request_negative_cache_and_summary_prefilter(self):
+        from tatai.core import turn_triggers, transcripts
+        from tatai.web.handlers import worktree
+        self._prepare_periodic_turn()
+        self.board.followups[SID].update(client_request_id='human-request', system_trigger_kind=None)
+        with patch.object(turn_triggers, 'load_session_triggers', wraps=turn_triggers.load_session_triggers) as lookup, \
+             patch.object(transcripts, 'read_raw_host_transcript') as read:
+            for _ in range(3):
+                self.assertEqual(worktree.settle_background_periodic_watch(self.board, SID), {})
+            lookup.assert_called_once_with(SID, ['human-request'], data_dir=getattr(self.board, 'data_dir', None))
+            read.assert_not_called()
+        with patch.object(worktree, 'settle_background_periodic_watch') as settle:
+            summary._summary_counts(self.board)
+            settle.assert_not_called()
+
+    def test_iso_final_answer_and_unsafe_host_events(self):
+        from tatai.core import transcripts
+        from tatai.web.handlers import worktree
+        for event in (None, dict(role='tool', kind='ask_user_question'), dict(role='error', text='failed')):
+            with self.subTest(event=event):
+                self._prepare_periodic_turn()
+                self.board.followups[SID].pop('baseline_count')
+                ts = datetime.now(timezone.utc).isoformat()
+                messages = [dict(role='assistant', timestamp=ts, phase='final_answer',
+                                 text='<tower-watch-still-waiting summary="审批中"/>'),
+                            dict(role='assistant', timestamp=ts, channel='final', text='晚到的非正式回复')]
+                if event:
+                    messages.append(dict(event, timestamp=ts))
+                with patch.object(transcripts, 'read_raw_host_transcript', return_value=dict(messages=messages)) as read, \
+                     patch.object(self.board, 'bump_event_seq') as bump:
+                    verdict = worktree.settle_background_periodic_watch(self.board, SID)
+                    self.assertEqual(worktree.settle_background_periodic_watch(self.board, SID), verdict)
+                    read.assert_called_once()
+                    bump.assert_called_once()
+                self.assertEqual(verdict['summary'], '审批中')
+                self.assertEqual(verdict['quiet_noop'], event is None)
+                self.assertEqual(verdict['settled_needs_human'], event is not None)
+
+    def test_real_periodic_settlement_end_to_end(self):
+        from tatai.core import transcripts, turn_triggers
+        job = schedule_store.create_job(self.payload(job_kind='async_watch', interval_seconds=180,
+            max_wakeups=24, watch_meta=dict(backoff_intervals=[180, 300, 600])))
+        request_id = self._prepare_periodic_turn()
+        turn_triggers.record_turn_trigger(SID, request_id, turn_triggers.build_async_watch_trigger(
+            job, {}, prompt='检查审批', context={'watch_trigger': 'periodic_check'}))
+        with patch.object(transcripts, 'read_raw_host_transcript', return_value=dict(messages=[
+                dict(role='assistant', phase='final_answer', text='<tower-watch-still-waiting summary="审批中"/>')])):
+            self.board.update_followup(SID, status='completed', _cli_request_id=request_id)
+        self.assertFalse(self.board.sessions[SID]['app_unread'])
+        self.assertEqual(self.board.sessions[SID]['last_activity_at'], 100)
+        current = schedule_store.get_job(job['job_id'])
+        self.assertEqual(current['watch_meta']['recent_checks'][-1]['summary'], '审批中')
+        self.assertTrue(turn_triggers.load_session_triggers(SID, [request_id])[request_id]['quiet_noop'])
+
+    def test_explicit_report_upgrades_cached_quiet_without_error(self):
+        from tatai.web.handlers import worktree
+        self._prepare_periodic_turn()
+        quiet = worktree.settle_background_periodic_watch(self.board, SID,
+            final_text='<tower-watch-still-waiting/>')
+        self.assertTrue(quiet['quiet_noop'])
+        report = worktree.settle_background_periodic_watch(self.board, SID, final_text='已推进下发')
+        self.assertFalse(report['quiet_noop'])
+
+    def test_run_now_returns_updated_periodic_public_job(self):
+        job = self.create()
+        periodic = dict(job, job_kind='async_watch', schedule_kind='interval', watch_meta=dict(
+            check_count=3, last_check_at=100, last_check_excerpt='审批中', backoff_intervals=[180, 300, 600],
+            recent_checks=[dict(at=100, summary='审批中', outcome='still_waiting', request_id='check')]))
+        engine = SimpleNamespace(trigger_now=Mock(return_value=dict(run_id='srun_periodic')))
+        with patch.object(self.board, 'scheduler_engine', return_value=engine), \
+             patch.object(schedule_store, 'get_job', return_value=periodic):
+            status, body = self.request('POST', f'{BASE}/{job["job_id"]}/run-now', {})
+        self.assertEqual(status, 202, body)
+        engine.trigger_now.assert_called_once_with(job['job_id'])
+        self.assertEqual(body['job']['mode'], 'periodic')
+        self.assertEqual(body['job']['check_count'], 3)
+        self.assertEqual(body['job']['recent_checks'][0]['summary'], '审批中')
+
+    def test_periodic_creation_contract_requires_core_periodic(self):
+        status, body = self.request('POST', BASE, self.payload(
+            job_kind='async_watch', interval_seconds=180, max_wakeups=24,
+            watch_meta=dict(backoff_intervals=[180, 300, 600])))
+        self.assertEqual(status, 201, body)
+        self.assertEqual(body['job']['mode'], 'periodic')
+        self.assertEqual(body['job']['backoff_intervals'], [180, 300, 600])
+
+
 if __name__ == '__main__':
     unittest.main()

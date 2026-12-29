@@ -815,6 +815,10 @@ class ClaudeHandlers:
         if name not in {'Stop', 'StopFailure', 'SessionEnd'} or continuing:
             return False, None
         sid = event['session_id']
+        worktree.settle_background_periodic_watch(
+            self.server, sid, has_error=name == 'StopFailure' or bool(
+                event.get('error') or event.get('user_canceled') or event.get('board_stopped')),
+        )
         watch_armed_at = schedule_store.session_watch_armed_at(sid)
         if name != 'Stop':
             return False, watch_armed_at

@@ -558,6 +558,13 @@ def sync_codex_app_unread(board, state=None):
             codex_task(task) and is_background(sid, task)
             for sid in session_ids if (task := board.sessions.get(sid))
         )
+    for session_id in session_ids:
+        task = board.sessions.get(session_id) or {}
+        if codex_task(task) and task.get('status') == 'completed':
+            worktree.settle_background_periodic_watch(
+                board, session_id, has_error=bool(task.get('last_error')),
+                needs_human=bool(task.get('needs_input') or task.get('needs_approval')),
+            )
     active_watch_armed = schedule_store.active_watch_armed_times() if has_background else {}
     with board.lock:
         read_markers = getattr(board, 'read_markers', None)

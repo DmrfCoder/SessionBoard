@@ -8179,7 +8179,9 @@ def _execute_role_attempt(
     passed_before_rotation = None
     if is_coordinator and session_rotated:
         rotation_baseline = goal_ledger.get_session_ledger(root_sid)
-        if rotation_baseline['pending_messages']:
+        if rotation_baseline['pending_messages'] and not (
+                (turn_triggers.load_session_triggers(root_sid, [root_req_id]).get(root_req_id) or {}).get('watch_trigger')
+                == 'periodic_check'):
             goal_ledger.schedule_distill(root_sid, team_cfg=team_cfg, cwd=cwd, debounce=0.0)
         passed_before_rotation = sum(
             item['kind'] == 'north_star' and item['status'] == 'passed' for item in rotation_baseline['items']
@@ -13737,6 +13739,20 @@ def _run_dynamic_flow(
             pending_escalation_takeover = False
             first_step = False
             track_step_writer(current_role, res)
+            if not (res.get('delegations') or res.get('probe_directive')):
+                from tatai.web.handlers import worktree as watch_handlers
+                verdict = watch_handlers.settle_background_periodic_watch(
+                    board, root_sid, request_id=root_req_id, final_text=res.get('clean_reply') or '',
+                    has_error=bool(res.get('probe_error') or res.get('error') or res.get('blocked_escalations')),
+                    needs_human=bool(res.get('control_intents') or res.get('delegation_diagnostics')
+                                     or turn_written_files or (res.get('reply_meta') or {}).get('changed_files')),
+                )
+                if verdict.get('quiet_noop') is True:
+                    res['reply_meta'].update(is_intermediate=False, quiet_noop=True)
+                    if res['seq'] is None:
+                        _commit_role_reply(board, root_sid, current_role, res, clear_active_worker=True,
+                                           allow_mermaid=allow_mermaid)
+                    return 'awaiting_async'
             structured_wait = next((i for i in res.get('control_intents') or []
                                     if i['kind'] == 'wait_or_confirm'), None)
             is_frontline_escalatable = bool(
@@ -16136,7 +16152,8 @@ def start_team_turn(
     if is_post_deploy_report:
         record_user_entry = False
         turn_read_only = True
-    if not is_post_deploy_report:
+    if not is_post_deploy_report and not (isinstance(system_trigger, dict)
+            and system_trigger.get('kind') == 'async_watch' and system_trigger.get('watch_trigger') == 'periodic_check'):
         _cancel_async_code_review(root_session_id, reason='superseded_by_followup')
     workflow_resume_id = checkpoint.get('workflow_turn_id') if resume_checkpoint else None
     conflict_resume_id = checkpoint.get('worktree_conflict_request_id') if service_restart else None
@@ -16153,6 +16170,8 @@ def start_team_turn(
     from tatai.web.handlers import worktree as worktree_handlers
 
     trigger_kind = system_trigger.get('kind') if is_system_trigger else 'human'
+    is_periodic_check = bool(is_system_trigger and trigger_kind == 'async_watch'
+                             and system_trigger.get('watch_trigger') == 'periodic_check')
     is_background_turn = worktree_handlers.is_background_turn_trigger(
         trigger_kind, request_id=req_id, session_id=root_session_id,
     )
@@ -16229,6 +16248,8 @@ def start_team_turn(
                 stage_budget_bypassed=enable_stage_bypass or checkpoint.get('stage_budget_bypassed') is True,
             )
         turn_entry_seq = None
+        if is_periodic_check and not turn_triggers.load_session_triggers(root_session_id, [req_id]).get(req_id):
+            turn_triggers.record_turn_trigger(root_session_id, req_id, system_trigger)
         if record_user_entry and is_system_trigger:
             turn_entry_seq = teams.append_ledger_entry(
                 root_session_id, 'system_trigger', system_trigger.get('summary') or user_text,
@@ -16494,6 +16515,7 @@ def start_team_turn(
                 'submitted_at': now,
                 'client_request_id': req_id,
                 'system_trigger_kind': trigger_kind if is_system_trigger else None,
+                'system_trigger': system_trigger if is_system_trigger else None,
                 'original_prompt': (
                     state.get('last_user_prompt') or state_updates.get('last_user_prompt') or ''
                 ) if is_system_trigger else clean_text,
@@ -16585,6 +16607,8 @@ def start_team_turn(
             prior_entries = teams.list_ledger_entries(root_session_id)
             fresh_info = teams.get_team_session(root_session_id) or info
             cfg = fresh_info['config']
+            if is_periodic_check:
+                cfg = dict(cfg, mode='dynamic')
             if teams.is_company_only_team(team_cfg) and not teams.is_company_only_team(cfg):
                 cfg = team_cfg
             if is_worktree_conflict:
@@ -16947,6 +16971,10 @@ def start_team_turn(
                     '请查看上传的图片并按你的职责处理。' if cfg.get('mode') == 'pipeline'
                     else '请查看上传的图片并统筹处理。'
                 )
+                if is_periodic_check:
+                    instruction += ('\n\n本轮为守望定时巡检：主控单角色直接轻量检查一次。仍在等待时不要派发 Worker 或启动编队流水线，'
+                                    '只输出 <tower-watch-still-waiting summary="简短进展"/>。'
+                                    '仅外部状态确有变化且需要多角色执行时才委派；结束等待时输出 <tower-watch-done />。')
                 if allow_user_mention and not is_internal_turn and not turn_read_only and execution_continuation:
                     if user_goal != followup_text and goal_anchor.strip_continue_goal_prefix(user_goal) != user_goal:
                         instruction = f'{instruction}\n\n{user_goal}'
@@ -17109,6 +17137,18 @@ def start_team_turn(
                     err_msg = f'Tower 重启后无法启动自动恢复执行器：{detail}'[:400]
             if stop_event.is_set():
                 outcome = 'stopped'
+            periodic_verdict = {}
+            if is_periodic_check:
+                replies = [e for e in teams.list_ledger_entries(root_session_id, after_seq=turn_start_seq)
+                           if e.get('entry_kind') == 'role_reply']
+                periodic_verdict = worktree_handlers.settle_background_periodic_watch(
+                    board, root_session_id, request_id=req_id,
+                    final_text=replies[-1].get('text', '') if replies else None,
+                    has_error=bool(err_msg or outcome in {'failed', 'stopped'}),
+                    needs_human=outcome == 'paused_checkpoint',
+                )
+                if periodic_verdict.get('quiet_noop') is True:
+                    outcome = 'awaiting_async'
             gate_warning = None
             if outcome == 'completed':
                 final_state = (teams.get_team_session(root_session_id) or {}).get('state') or {}

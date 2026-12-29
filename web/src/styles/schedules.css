@@ -274,3 +274,29 @@
 }
 .async-watch-callback { display: grid; gap: 4px; overflow-wrap: anywhere }
 .async-watch-callback p { margin: 0 }
+
+.async-watch-checking { display: inline-flex; align-items: center; gap: 6px }
+.async-watch-checking::before {
+  content: "";
+  flex: 0 0 5px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: watch-check-pulse 1.6s ease-in-out infinite;
+}
+@keyframes watch-check-pulse { 50% { opacity: .35 } }
+@media (prefers-reduced-motion: reduce) { .async-watch-checking::before { animation: none } }
+.async-watch-check-history { min-width: 0; color: var(--text-secondary); font-size: 12px }
+.async-watch-check-history > summary { cursor: pointer; padding-block: 5px }
+.detail-watches :is(summary, button):focus-visible {
+  outline: 2px solid var(--status-run);
+  outline-offset: 2px;
+}
+.async-watch-check-history ol { display: grid; gap: 6px; margin: 4px 0 0; padding: 0; list-style: none }
+.async-watch-check-history li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; min-width: 0 }
+.async-watch-check-history time { font-variant-numeric: tabular-nums }
+.async-watch-check-summary { min-width: 0; overflow-wrap: anywhere }
+@media (max-width: 760px) {
+  .detail-watch-card .cn-btn, .async-watch-check-history > summary { min-height: 44px }
+}

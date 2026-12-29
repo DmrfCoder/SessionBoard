@@ -193,6 +193,11 @@ def _has_hook_question(sid, waits, question_ids):
     return sid in question_ids if question_ids is not None else bool(waits and waits.pending(sid, 'question'))
 
 
+def periodic_watch_fields(job, *, task=None, followup=None, session_id=None, data_dir=None):
+    from tatai.web.handlers.worktree import periodic_watch_view
+    return periodic_watch_view(job, task=task, followup=followup, session_id=session_id, data_dir=data_dir)
+
+
 def _summary_counts(board):
     from tatai.core import teams, worktree_integrator
     from tatai.core.events import worktree_view_snapshot
@@ -210,6 +215,18 @@ def _summary_counts(board):
     team_rev_fn = getattr(teams, 'team_summaries_revision', None)
     team_rev = team_rev_fn() if callable(team_rev_fn) else None
     team_summaries = teams.all_team_summaries()
+    with board.lock:
+        completed = [(sid, dict(task)) for sid, task in board.sessions.items()
+                     if task.get('status') == 'completed' and (
+                         (board.followups.get(sid) or {}).get('system_trigger_kind') == 'async_watch'
+                         or '_periodic_watch_pending_started_at' in task
+                         or (task.get('_periodic_watch_request_id') and task['_periodic_watch_request_id'] ==
+                             (board.followups.get(sid) or {}).get('client_request_id')))]
+    for sid, task in completed:
+        worktree.settle_background_periodic_watch(
+            board, sid, has_error=bool(task.get('last_error')),
+            needs_human=bool(task.get('needs_input') or task.get('needs_approval')),
+        )
     active_watch_armed = schedule_store.active_watch_armed_times()
     try:
         callback_attention_sids = {sid for sid, jobs in schedule_store.list_watches_by_session(include_paused=True).items()
