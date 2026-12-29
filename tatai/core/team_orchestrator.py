@@ -10767,7 +10767,7 @@ _DELIVERY_TAG_RE = re.compile(r'<tower-(?:merge-to-main|deploy-after-merge)\b', 
 _REVIEW_PASS_CLAIM_RE = re.compile(r'(?:审查|复审|评审|终审).{0,12}(?:已通过|通过|PASS|CLEAN)', re.I)
 _DEPLOY_DONE_CLAIM_RE = re.compile(
     r'(?:已|已经).{0,12}(?:合回|部署|重启|生效)|(?:合回|部署|重启).{0,12}(?:完成|生效)', re.I)
-_PENDING_DEPLOY_RE = re.compile(r'待|等待|尚未|未(?:完成|部署|合回|生效)|未合回|未部署|没有|不(?:会|得|允许)|禁止|后续|之后|将|计划|需要|请求|交付.*(?:执行|处理)')
+_PENDING_DEPLOY_RE = re.compile(r'待|等待|尚未|未(?:完成|部署|合回|生效)|未合回|未部署|没有|不(?:会|得|允许)|禁止|后续|之后|将|计划|需要|请求|(?:合回|部署|重启|上线|生效|完成)后|交付.*(?:执行|处理)')
 
 
 def _closing_claims_review_pass(draft):
@@ -10776,10 +10776,10 @@ def _closing_claims_review_pass(draft):
 
 
 def _closing_deterministic_issue(draft, *, review_history=None, worktree_deploy_deferred=False,
-                                 post_deploy_closeout=False):
+                                 post_deploy_closeout=False, review_waived=False):
     delivery = bool(_DELIVERY_TAG_RE.search(str(draft or '')))
     positive_review = _closing_claims_review_pass(draft)
-    if (delivery or positive_review) and _has_active_review_revise(review_history):
+    if (positive_review or (delivery and not review_waived)) and _has_active_review_revise(review_history):
         return '存在未闭合审查打回，须完成集中独立复审后再交付。'
     if worktree_deploy_deferred and not post_deploy_closeout:
         for clause in re.split(r'[。！!；;，,\n]', str(draft or '')):
@@ -10788,16 +10788,131 @@ def _closing_deterministic_issue(draft, *, review_history=None, worktree_deploy_
     return None
 
 
-def _delivery_has_current_clean_review(receipts, roles, review_history, current_tree, production_files):
-    if not _receipts_have_clean_independent_review(receipts, roles) or not current_tree:
-        return False
+def _normalize_attributed_file_paths(paths, cwd=None):
+    out = []
+    for raw in paths or ():
+        path = str(raw or '').strip()
+        deleted = path.endswith(_DELETION_SUFFIX)
+        clean = path.removesuffix(_DELETION_SUFFIX)
+        if cwd and os.path.isabs(clean):
+            try:
+                clean = str(Path(clean).resolve().relative_to(Path(cwd).resolve()))
+            except ValueError:
+                pass
+        if clean:
+            out.append(clean + (_DELETION_SUFFIX if deleted else ''))
+    return list(dict.fromkeys(out))
+
+
+def _scope_covers_all_files(scope_paths):
+    return not scope_paths or any(str(p).strip() in {'.', './', '*'} for p in scope_paths)
+
+
+def _hash_paths_for_review(cwd, paths):
+    if not cwd:
+        return {}
+    scopes = _normalize_attributed_file_paths(paths, cwd)
+    try:
+        proc = subprocess.run(['git', 'ls-files', '-co', '--exclude-standard', '-z'],
+                              cwd=cwd, capture_output=True, check=True)
+        files = set(proc.stdout.decode().split('\0')) - {''}
+    except (OSError, subprocess.SubprocessError):
+        files = set()
+    files.update(p.removesuffix(_DELETION_SUFFIX) for p in scopes)
+    hashes = {}
+    for path in files:
+        if scopes and not any(p == path or path.startswith(p.rstrip('/') + '/')
+                              for p in (x.removesuffix(_DELETION_SUFFIX) for x in scopes)):
+            continue
+        target = Path(cwd) / path
+        try:
+            target.absolute().relative_to(Path(cwd).absolute())
+            if '..' in Path(path).parts or os.path.isabs(path):
+                continue
+            if target.is_symlink():
+                data = ('symlink:' + os.readlink(target)).encode()
+            elif target.is_file():
+                data = (b'executable:' if target.stat().st_mode & 0o111 else b'file:') + target.read_bytes()
+            elif not target.exists():
+                hashes[path] = 'deleted'
+                continue
+            else:
+                continue
+            hashes[path] = hashlib.sha256(data).hexdigest()
+        except (OSError, ValueError):
+            continue
+    return hashes
+
+
+def _delivery_has_current_clean_review(receipts, roles, review_history, current_tree, production_files,
+                                       *, cwd=None, current_content_tree='', current_file_hashes=None):
+    history = [e for e in (review_history or {}).values() if isinstance(e, dict)
+               and e.get('verdict') in {'PASS', 'CLEAN'}]
+    has_receipt = _receipts_have_clean_independent_review(receipts, roles)
     covered = set()
-    for entry in (review_history or {}).values():
-        if (isinstance(entry, dict) and entry.get('verdict') in {'PASS', 'CLEAN'}
-                and entry.get('verified_tree_sha') == current_tree):
-            covered.update(entry.get('reviewed_files') or ())
-    return all(any(scope == '.' or path == scope or path.startswith(scope.rstrip('/') + '/')
-                   for scope in covered) for path in production_files)
+    production = [p.removesuffix(_DELETION_SUFFIX)
+                  for p in _normalize_attributed_file_paths(production_files, cwd)]
+    for entry in history:
+        tree_matches = bool(current_tree and entry.get('verified_tree_sha') == current_tree)
+        content_matches = bool(current_content_tree and
+                               entry.get('verified_content_tree_sha') == current_content_tree)
+        scopes = _normalize_attributed_file_paths(entry.get('reviewed_files') or (), cwd)
+        all_files = entry.get('covers_all_files') or '.' in scopes
+        hashes = entry.get('verified_file_hashes') or {}
+        for path in production:
+            in_scope = all_files or any(path == scope or path.startswith(scope.rstrip('/') + '/')
+                                       for scope in scopes)
+            if not in_scope:
+                continue
+            if content_matches or (tree_matches and has_receipt):
+                covered.add(path)
+            elif (current_file_hashes is not None and path in hashes
+                  and hashes[path] == current_file_hashes.get(path)
+                  and _receipts_have_passing_verification(receipts, changed_files=production)):
+                covered.add(path)
+    return bool(history) and all(p in covered for p in production)
+
+
+_REVIEW_WAIVER_CONTEXT_RE = re.compile(r'审查|复审|评审|终审|门禁|review', re.I)
+_REVIEW_WAIVER_YES_RE = re.compile(r'豁免|免审|跳过|无需|不需要|不用|直接.{0,8}(?:交付|结单|合回|部署)', re.I)
+_REVIEW_WAIVER_NO_RE = re.compile(r'不(?:同意|允许|接受|要|予|能|需要).*豁免|拒绝|不豁免|不跳过|不能跳过|不要跳过|不允许跳过|不免审|暂缓|补审|重新.{0,6}(?:审查|复审|评审)|继续.{0,6}(?:审查|复审|评审)|先.{0,8}(?:审查|复审|评审)|(?<!不)需要.{0,6}(?:审查|复审|评审)|必须.{0,6}(?:审查|复审|评审)')
+
+
+def _user_waived_review_gate(user_confirmations, *, turn_user_text='', min_seq=0):
+    waived = False
+    candidates = [(min_seq, {'text': turn_user_text})] if turn_user_text else []
+    candidates.extend(sorted(((int(e.get('seq') or 0), e) for e in user_confirmations or ()),
+                             key=lambda x: x[0]))
+    for seq, entry in candidates:
+        if seq < min_seq:
+            continue
+        pairs = entry.get('qa_pairs') or []
+        decisions = [(str(p.get('question') or ''), str(p.get('answer') or ''))
+                     for p in pairs if isinstance(p, dict)] or [('', str(entry.get('text') or ''))]
+        for question, answer in decisions:
+            if not _REVIEW_WAIVER_CONTEXT_RE.search(question + answer):
+                continue
+            if _REVIEW_WAIVER_NO_RE.search(answer):
+                waived = False
+            elif _REVIEW_WAIVER_YES_RE.search(answer) or (question and answer.strip() in {'同意', '确认', '是'}
+                                                       and _REVIEW_WAIVER_YES_RE.search(question)):
+                waived = True
+    return waived
+
+
+def _dismiss_waived_async_review(root_sid, turn_start_seq):
+    state = (teams.get_team_session(root_sid) or {}).get('state') or {}
+    review = state.get('async_review_state') or {}
+    if review and review.get('turn_seq') not in (None, 0, turn_start_seq):
+        return
+    _cancel_async_code_review(root_sid, reason='user_review_waiver')
+    for entry in teams.list_ledger_entries(root_sid, after_seq=turn_start_seq):
+        meta = entry.get('meta') or {}
+        if meta.get('kind') == 'async_review_alert' and meta.get('alert_id'):
+            teams.resolve_async_review_alert(root_sid, meta['alert_id'], status='dismissed')
+    dismissed = {**review, 'status': 'dismissed', 'turn_seq': turn_start_seq, 'resolved_by': 'user'}
+    teams.update_team_state(root_sid, async_review_state=dismissed)
+    runtime_bridge.sync_async_review_result(root_sid, dismissed)
 
 
 def _record_deterministic_gate_rejection(board, root_sid, result, reason, round_number):
@@ -10813,7 +10928,7 @@ def _record_deterministic_gate_rejection(board, root_sid, result, reason, round_
 
 def _audit_closing_reply(
     board, root_sid, team_cfg, role, result, gate_cfg, cwd, *, user_goal, turn_user_text,
-    turn_start_seq, initial_workspace, round_number, stop_event, turn_start_head=None, deterministic_only=False,
+    turn_start_seq, initial_workspace, round_number, stop_event, turn_start_head=None, deterministic_only=False, review_history=None,
 ):
     from tatai.web.handlers.worktree import bound_worktree, is_authorized_deploy_continue_handoff
 
@@ -10835,9 +10950,9 @@ def _audit_closing_reply(
 
     closing_files = _step_changed_files(result)
     current_replies = [entry for entry in entries if entry['entry_kind'] == 'role_reply']
-    attributed_changed_files = list(dict.fromkeys([
+    attributed_changed_files = _normalize_attributed_file_paths([
         *closing_files, *(path for entry in current_replies for path in _step_changed_files(entry['meta'])),
-    ]))
+    ], cwd)
     current_head = _git_head_sha(cwd)
     turn_committed = bool(
         result.get('commit_deltas') or (turn_start_head and current_head and current_head != turn_start_head)
@@ -10969,35 +11084,6 @@ def _audit_closing_reply(
         'has_independent_review': signals.get('has_independent_review_pass', False),
         'prior_tree_verified': prior_tree_verified,
     }
-    deterministic_issue = _closing_deterministic_issue(
-        draft, review_history=team_state.get('recent_review_history'),
-        worktree_deploy_deferred=worktree_deferred, post_deploy_closeout=post_deploy_closeout,
-    )
-    if not deterministic_issue and (_DELIVERY_TAG_RE.search(draft) or _closing_claims_review_pass(draft)):
-        reviews = _recent_independent_reviews(receipt_entries, roles, 0)
-        if any(
-            (str((entry.get('meta') or {}).get('verdict') or '').upper()
-             in {'REVISE', 'CHANGES_REQUESTED', 'BLOCKED', 'FAIL', 'REJECT'}
-             or teams.parse_verdict(entry.get('text') or '', default=None)[0] == 'REVISE')
-            and not _review_entry_is_superseded(seq, entry, reviews)
-            for seq, entry in reviews
-        ):
-            deterministic_issue = '存在未闭合审查打回，须完成集中独立复审后再交付。'
-    if not deterministic_issue and _DELIVERY_TAG_RE.search(draft):
-        production_files = [path for path in attributed_changed_files if not _is_low_risk_asset_path(path)]
-        if production_files and not _delivery_has_current_clean_review(
-                receipt_entries, roles, team_state.get('recent_review_history'), current_tree, production_files):
-            deterministic_issue = '交付合回或部署前，须补齐覆盖当前代码树的 CLEAN/PASS 集中独立审查。'
-    if deterministic_issue:
-        return _record_deterministic_gate_rejection(board, root_sid, result, deterministic_issue, round_number)
-    if deterministic_only or gate_cfg.get('enabled') is False:
-        return None
-    gate_mode, tier_reason = final_gate.explain_gate_mode(team_cfg, turn_ctx)
-    reply_meta = result['reply_meta']
-    if gate_mode == 'skip':
-        reply_meta['final_gate_skip_reason'] = tier_reason
-        return None
-
     user_confirmations = []
     for entry in (*history, *entries):
         meta = entry['meta']
@@ -11009,6 +11095,54 @@ def _audit_closing_reply(
                 'qa_pairs': meta.get('qa_pairs') or [],
                 'text': goal_anchor.clean_goal_text(entry['text']),
             })
+
+    merged_review_history = {**(team_state.get('recent_review_history') or {}), **(review_history or {})}
+    normalized_receipts = [dict(e, meta={**(e.get('meta') or {}),
+        **{key: _normalize_attributed_file_paths((e.get('meta') or {}).get(key) or (), cwd)
+           for key in ('changed_files', 'scoped_changed_files', 'external_changed_files')}})
+        for e in (*[e for e in history if is_execution_receipt(e)], *receipt_entries)]
+    latest_prod_write_seq = _latest_prod_write_receipt_seq(normalized_receipts, roles)
+    if (any(not _is_low_risk_asset_path(p) for p in _normalize_attributed_file_paths(closing_files, cwd))
+            or (result.get('commit_deltas') and not closing_files)):
+        latest_prod_write_seq = max((entry['seq'] for entry in ledger), default=start_seq) + 1
+    review_waived = _user_waived_review_gate(
+        user_confirmations, turn_user_text=turn_user_text if start_seq >= latest_prod_write_seq else '',
+        min_seq=latest_prod_write_seq)
+    result['reply_meta']['review_gate_waived_by_user'] = review_waived
+    deterministic_issue = _closing_deterministic_issue(
+        draft, review_history=merged_review_history, review_waived=review_waived,
+        worktree_deploy_deferred=worktree_deferred, post_deploy_closeout=post_deploy_closeout,
+    )
+    if not deterministic_issue and ((not review_waived and _DELIVERY_TAG_RE.search(draft)) or _closing_claims_review_pass(draft)):
+        reviews = _recent_independent_reviews(receipt_entries, roles, 0)
+        if any(
+            (str((entry.get('meta') or {}).get('verdict') or '').upper()
+             in {'REVISE', 'CHANGES_REQUESTED', 'BLOCKED', 'FAIL', 'REJECT'}
+             or teams.parse_verdict(entry.get('text') or '', default=None)[0] == 'REVISE')
+            and not _review_entry_is_superseded(seq, entry, reviews)
+            for seq, entry in reviews
+        ):
+            deterministic_issue = '存在未闭合审查打回，须完成集中独立复审后再交付。'
+    if not deterministic_issue and not review_waived and _DELIVERY_TAG_RE.search(draft):
+        production_files = [path for path in attributed_changed_files if not _is_low_risk_asset_path(path)]
+        if production_files and not _delivery_has_current_clean_review(
+                receipt_entries, roles, merged_review_history, current_tree, production_files, cwd=cwd,
+                current_content_tree=review_guard.capture_worktree_snapshot_tree(cwd),
+                current_file_hashes=_hash_paths_for_review(cwd, production_files)):
+            deterministic_issue = '交付合回或部署前，须补齐覆盖当前代码树的 CLEAN/PASS 集中独立审查。'
+    if deterministic_issue:
+        return _record_deterministic_gate_rejection(board, root_sid, result, deterministic_issue, round_number)
+    if review_waived:
+        _dismiss_waived_async_review(root_sid, start_seq)
+        result['reply_meta']['final_gate_skip_reason'] = 'user_review_waiver'
+        return None
+    if deterministic_only or gate_cfg.get('enabled') is False:
+        return None
+    gate_mode, tier_reason = final_gate.explain_gate_mode(team_cfg, turn_ctx)
+    reply_meta = result['reply_meta']
+    if gate_mode == 'skip':
+        reply_meta['final_gate_skip_reason'] = tier_reason
+        return None
 
     coordinator_host = reply_meta.get('aiden_gemini_origin_host') or reply_meta.get('host')
     gate_degraded_channels, gate_degraded_models = _get_session_aiden_degradation(root_sid)
@@ -12847,7 +12981,12 @@ def _record_review_history_entry(
     review_history[rkey]['verified_tree_sha'] = (
         _goal_tree_fingerprint(cwd, resolved_head) if verdict in {'PASS', 'CLEAN'} and cwd and resolved_head else ''
     )
-    if verdict == 'PASS':
+    certified = verdict in {'PASS', 'CLEAN'}
+    review_history[rkey]['covers_all_files'] = bool(certified and _scope_covers_all_files(scope_paths))
+    review_history[rkey]['verified_content_tree_sha'] = snap_fn(cwd) if certified and cwd and callable(snap_fn) else ''
+    review_history[rkey]['verified_file_hashes'] = _hash_paths_for_review(
+        cwd, None if review_history[rkey]['covers_all_files'] else review_history[rkey]['reviewed_files']) if certified else {}
+    if verdict in {'PASS', 'CLEAN'}:
         pass_files = set(_normalize_review_rel_paths(review_history[rkey].get('reviewed_files'), cwd=cwd))
         for other_key, entry in review_history.items():
             if (
@@ -12871,7 +13010,7 @@ def _record_review_history_entry(
 
 
 def _persist_recent_review_history(root_sid, review_history):
-    """Persist up to 8 most recent review history entries into team state across retries."""
+    """Persist up to 24 most recent review history entries into team state across retries."""
     if not root_sid or not isinstance(review_history, dict):
         return
     valid_items = [
@@ -12880,7 +13019,7 @@ def _persist_recent_review_history(root_sid, review_history):
         if isinstance(v, dict)
     ]
     valid_items.sort(key=lambda item: _safe_nonneg_int(item[1].get('last_review_seq')), reverse=True)
-    recent = {k: v for k, v in valid_items[:8]}
+    recent = {k: v for k, v in valid_items[:24]}
     teams.update_team_state(root_sid, recent_review_history=recent)
 
 
@@ -13111,6 +13250,9 @@ def _maybe_schedule_async_code_review(
     prev_sig=None,
 ):
     """Fire-and-forget heterogeneous diff review for large tested code changes (never blocks closing)."""
+    if (closing_result or {}).get('reply_meta', {}).get('review_gate_waived_by_user'):
+        _dismiss_waived_async_review(root_sid, turn_start_seq)
+        return prev_sig
     if turn_read_only or not cwd:
         return prev_sig
     try:
@@ -13367,7 +13509,7 @@ def _run_dynamic_flow(
         for k, v in (initial_state.get('recent_review_history') or {}).items():
             if not (
                 isinstance(v, dict)
-                and str(v.get('verdict') or '').strip().upper() == 'REVISE'
+                and str(v.get('verdict') or '').strip().upper() in {'REVISE', 'PASS', 'CLEAN'}
                 and isinstance(v.get('binding_role_id'), str)
                 and v.get('binding_role_id').strip()
                 and isinstance(v.get('reviewed_files'), list)
@@ -14636,7 +14778,13 @@ def _run_dynamic_flow(
                     user_goal=user_goal, turn_user_text=turn_user_text, turn_start_seq=turn_start_seq,
                     initial_workspace=initial_workspace, round_number=gate_rejects + 1,
                     stop_event=stop_event, turn_start_head=turn_start_head, deterministic_only=True,
-                ) if (_DELIVERY_TAG_RE.search(res['clean_reply']) or _closing_deterministic_issue(
+                    review_history=review_history,
+                ) if (_DELIVERY_TAG_RE.search(res['clean_reply']) or _user_waived_review_gate(
+                    [dict(e, qa_pairs=(e.get('meta') or {}).get('qa_pairs') or [])
+                     for e in teams.list_ledger_entries(root_sid, after_seq=turn_start_seq)
+                     if e.get('entry_kind') == 'user_confirmation' or
+                     (e.get('entry_kind') == 'user' and (e.get('meta') or {}).get('mid_turn'))],
+                    turn_user_text=turn_user_text) or _closing_deterministic_issue(
                     res['clean_reply'], review_history=review_history,
                     worktree_deploy_deferred=bool(checkout and checkout['managed_by_tower']),
                     post_deploy_closeout=initial_state.get('active_internal_worktree_task') == 'post_deploy_continue',
@@ -14690,7 +14838,7 @@ def _run_dynamic_flow(
                     board, root_sid, team_cfg, current_role, res, gate_cfg, gate_cwd,
                     user_goal=user_goal, turn_user_text=turn_user_text, turn_start_seq=turn_start_seq,
                     initial_workspace=initial_workspace, round_number=gate_rejects + 1,
-                    stop_event=stop_event, turn_start_head=turn_start_head,
+                    stop_event=stop_event, turn_start_head=turn_start_head, review_history=review_history,
                 ) if gate_enabled or _DELIVERY_TAG_RE.search(res['clean_reply']) or _closing_deterministic_issue(
                     res['clean_reply'], review_history=review_history,
                     worktree_deploy_deferred=bool(checkout and checkout['managed_by_tower']),

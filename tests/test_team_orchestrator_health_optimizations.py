@@ -2150,5 +2150,198 @@ class CacheReviewEffortPreGateTests(_IsolatedHealthTestCase):
             self.assertIn('终验门禁驳回', team_orchestrator._gate_rework_instruction(audit, role))
 
 
+
+class ReviewWaiverClosureTests(_IsolatedHealthTestCase):
+    def _git(self, *args):
+        import subprocess
+        return subprocess.run(['git', *args], cwd=self.workspace, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def _repo(self):
+        self._git('init')
+        self._git('config', 'user.email', 'test@example.invalid')
+        self._git('config', 'user.name', 'Test')
+        (self.workspace / 'src').mkdir()
+        (self.workspace / 'tests').mkdir()
+        (self.workspace / 'src/a.py').write_text('a=1')
+        (self.workspace / 'src/b.py').write_text('b=1')
+        (self.workspace / 'tests/test_a.py').write_text('test=1')
+        self._git('add', '.')
+        self._git('commit', '-m', 'baseline')
+
+    def test_review_certificates_survive_commit_and_test_only_edits_not_production_edits(self):
+        self._repo()
+        (self.workspace / 'src/a.py').write_text('a=2')
+        history = {}
+        for key, scope in [('a', ['src/a.py']), ('b', ['src/b.py'])]:
+            team_orchestrator._record_review_history_entry(history, key,
+                {'seq': 3, 'verdict': 'PASS'}, {'id': '2-2'}, cwd=str(self.workspace), scope_paths=scope)
+        def certify(paths, verified=True):
+            with patch.object(team_orchestrator, '_receipts_have_clean_independent_review', return_value=True), \
+                 patch.object(team_orchestrator, '_receipts_have_passing_verification', return_value=verified):
+                return team_orchestrator._delivery_has_current_clean_review([], {}, history, 'different', paths,
+                    cwd=str(self.workspace),
+                    current_content_tree=review_guard.capture_worktree_snapshot_tree(str(self.workspace)),
+                    current_file_hashes=team_orchestrator._hash_paths_for_review(str(self.workspace), paths))
+        absolute = [str(self.workspace / 'src/a.py'), 'src/b.py']
+        self.assertTrue(certify(absolute))
+        self._git('add', '.'); self._git('commit', '-m', 'unchanged content')
+        self.assertTrue(certify(absolute))
+        (self.workspace / 'tests/test_a.py').write_text('test=2')
+        self.assertTrue(certify(absolute))
+        self.assertFalse(certify(absolute, verified=False))
+        (self.workspace / 'src/a.py').write_text('a=3')
+        self.assertFalse(certify(absolute))
+        self.assertFalse(certify(['src/missing.py']))
+
+    def test_whole_tree_certificate_and_negative_verdict_clear_authentication(self):
+        self._repo()
+        for scope in (None, ['.']):
+            history = {}
+            team_orchestrator._record_review_history_entry(history, 'all', {'seq': 1, 'verdict': 'CLEAN'},
+                {'id': '2-2'}, cwd=str(self.workspace), scope_paths=scope)
+            entry = history['all']
+            self.assertTrue(entry['covers_all_files'])
+            self.assertIn('src/a.py', entry['verified_file_hashes'])
+            self.assertTrue(team_orchestrator._delivery_has_current_clean_review([], {}, history, '',
+                ['src/a.py', 'src/b.py'], current_content_tree=entry['verified_content_tree_sha']))
+            team_orchestrator._record_review_history_entry(history, 'all', {'seq': 2, 'verdict': 'REVISE'},
+                {'id': '2-2'}, cwd=str(self.workspace), scope_paths=scope)
+            self.assertFalse(history['all']['covers_all_files'])
+            self.assertEqual(history['all']['verified_file_hashes'], {})
+            self.assertEqual(history['all']['verified_content_tree_sha'], '')
+
+    def test_paths_deletion_and_persistence_capacity(self):
+        normalize = team_orchestrator._normalize_attributed_file_paths
+        suffix = team_orchestrator._DELETION_SUFFIX
+        self.assertEqual(normalize([str(self.workspace / 'src/a.py') + suffix], str(self.workspace)),
+                         ['src/a.py' + suffix])
+        self.assertEqual(normalize(['/outside/a.py'], str(self.workspace)), ['/outside/a.py'])
+        with patch.object(teams, 'update_team_state') as update:
+            team_orchestrator._persist_recent_review_history('sid',
+                {str(n): {'last_review_seq': n} for n in range(30)})
+        recent = update.call_args.kwargs['recent_review_history']
+        self.assertEqual(len(recent), 24)
+        self.assertIn('29', recent)
+        self.assertNotIn('0', recent)
+
+    def test_authoritative_waiver_strict_freshness_context_and_later_refusal(self):
+        waived = team_orchestrator._user_waived_review_gate
+        card = {'seq': 5, 'qa_pairs': [{'question': '是否豁免本轮审查门禁并直接合回上线？',
+                                      'answer': '同意豁免，直接合回上线'}]}
+        self.assertTrue(waived([card], min_seq=5))
+        self.assertFalse(waived([card], min_seq=6))
+        self.assertTrue(waived([], turn_user_text='本轮审查豁免，直接交付'))
+        self.assertTrue(waived([], turn_user_text='本轮不需要审查，直接交付'))
+        for answer in ('不豁免', '拒绝豁免', '暂缓，继续审查', '需要补审', '不同意豁免'):
+            later = {'seq': 6, 'qa_pairs': [{'question': '是否豁免审查？', 'answer': answer}]}
+            self.assertFalse(waived([later, card], min_seq=5), answer)
+        self.assertFalse(waived([{'seq': 5, 'qa_pairs': [{'question': '是否安装？', 'answer': '同意'}]}]))
+        self.assertFalse(waived([{'seq': 5, 'text': '豁免端侧抓包，直接结单'}]))
+        self.assertFalse(waived([{'seq': 5, 'qa_pairs': [{'question': '是否豁免审查？',
+                                                       'answer': '先给我解释'}]}]))
+
+    def _closing(self, *, answer='同意豁免本轮审查，直接合回上线', draft=None,
+                 newer_write=False, revise=False, direct=False):
+        sid = 'waiver-closure'
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        teams.enable_team_session(sid, cfg, virtual_root=True)
+        role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+        seq = teams.append_ledger_entry(sid, 'user', '交付')
+        teams.append_ledger_entry(sid, 'role_reply', '修改完成', role_id='2-1', meta={
+            'is_coordinator': False, 'action_mode': 'code', 'permission_mode': 'write',
+            'external_changed_files': [str(self.workspace / 'src/a.py')]})
+        if direct:
+            seq = teams.append_ledger_entry(sid, 'user', answer)
+        else:
+            teams.append_ledger_entry(sid, 'user_confirmation', answer, meta={
+                'source': 'feishu', 'qa_pairs': [{'question': '是否豁免本轮审查？', 'answer': answer}]})
+        if newer_write:
+            teams.append_ledger_entry(sid, 'role_reply', '再次改动', role_id='2-1', meta={
+                'is_coordinator': False, 'action_mode': 'code', 'permission_mode': 'write',
+                'changed_files': ['src/a.py']})
+        teams.update_team_state(sid, async_review_state={'status': 'blocked', 'turn_seq': seq})
+        teams.append_ledger_entry(sid, 'system', '审查告警', meta={
+            'kind': 'async_review_alert', 'alert_id': 'waiver-alert', 'severity': 'P1', 'status': 'open'})
+        result = {'clean_reply': draft or '已按用户确认豁免审查，改动完成。<tower-merge-to-main />', 'reply_meta': {}}
+        with patch.object(final_gate, 'resolve_gate_target') as target, \
+             patch.object(final_gate, 'evaluate') as evaluate, \
+             patch.object(team_orchestrator, '_cancel_async_code_review'):
+            audit = team_orchestrator._audit_closing_reply(self.board, sid, cfg, role, result,
+                cfg['final_gate'], str(self.workspace), user_goal='交付',
+                turn_user_text=answer if direct else '交付', turn_start_seq=seq,
+                initial_workspace={}, round_number=1, stop_event=Event(), deterministic_only=True,
+                review_history={'r': {'verdict': 'REVISE'}} if revise else {})
+            target.assert_not_called(); evaluate.assert_not_called()
+        return sid, seq, result, audit
+
+    def test_real_waiver_card_honest_revise_delivery_and_async_alert_dismissal(self):
+        sid, seq, result, audit = self._closing(revise=True)
+        self.assertIsNone(audit)
+        self.assertTrue(result['reply_meta']['review_gate_waived_by_user'])
+        state = teams.get_team_session(sid)['state']
+        self.assertEqual(state['async_review_state']['status'], 'dismissed')
+        alerts = [e for e in teams.list_ledger_entries(sid) if e['meta'].get('kind') == 'async_review_alert']
+        self.assertEqual(alerts[0]['meta']['status'], 'dismissed')
+        with patch('tatai.core.async_code_review.capture_diff_snapshot') as capture:
+            sig = team_orchestrator._maybe_schedule_async_code_review(self.board, sid,
+                team_cfg={}, roles_by_id={}, current_role={'id': '3-1'}, closing_result=result,
+                cwd=str(self.workspace), turn_start_seq=seq, turn_start_head='', user_goal='交付', prev_sig='old')
+        self.assertEqual(sig, 'old'); capture.assert_not_called()
+
+    def test_waiver_cannot_claim_revise_pass(self):
+        *_, audit = self._closing(revise=True, draft='审查已通过。<tower-merge-to-main />')
+        self.assertEqual(audit['gate_verdict'], 'REJECT')
+
+    def test_stale_and_refused_waiver_rejected_and_direct_waiver_accepted(self):
+        for options in ({'newer_write': True}, {'answer': '不豁免，继续审查'}, {'answer': '先给我解释'}):
+            with self.subTest(options=options):
+                *_, audit = self._closing(**options)
+                self.assertEqual(audit['gate_verdict'], 'REJECT')
+        *_, result, audit = self._closing(direct=True)
+        self.assertIsNone(audit)
+        self.assertTrue(result['reply_meta']['review_gate_waived_by_user'])
+
+    def test_audit_merges_memory_certificates_for_absolute_parallel_changes(self):
+        self._repo()
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        sid = 'parallel-reviewed-delivery'
+        teams.enable_team_session(sid, cfg, virtual_root=True)
+        role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+        start = teams.append_ledger_entry(sid, 'user', '交付')
+        teams.append_ledger_entry(sid, 'role_reply', '代码完成', role_id='2-1', meta={
+            'is_coordinator': False, 'action_mode': 'code', 'permission_mode': 'write',
+            'external_changed_files': [str(self.workspace / 'src/a.py'), str(self.workspace / 'src/b.py')]})
+        history = {}
+        team_orchestrator._record_review_history_entry(history, 'all', {'seq': 3, 'verdict': 'PASS'},
+            {'id': '2-2'}, cwd=str(self.workspace))
+        result = {'clean_reply': '按审查结果交付。<tower-merge-to-main />', 'reply_meta': {}}
+        audit = team_orchestrator._audit_closing_reply(self.board, sid, cfg, role, result,
+            cfg['final_gate'], str(self.workspace), user_goal='交付', turn_user_text='交付',
+            turn_start_seq=start, initial_workspace={}, round_number=1, stop_event=Event(),
+            deterministic_only=True, review_history=history)
+        self.assertIsNone(audit)
+        (self.workspace / 'src/b.py').write_text('b=2')
+        audit = team_orchestrator._audit_closing_reply(self.board, sid, cfg, role, result,
+            cfg['final_gate'], str(self.workspace), user_goal='交付', turn_user_text='交付',
+            turn_start_seq=start, initial_workspace={}, round_number=1, stop_event=Event(),
+            deterministic_only=True, review_history=history)
+        self.assertEqual(audit['gate_verdict'], 'REJECT')
+
+    def test_later_refusal_overrides_direct_turn_waiver_and_unrelated_ack_does_not(self):
+        waive = team_orchestrator._user_waived_review_gate
+        self.assertFalse(waive([{'seq': 9, 'text': '不要跳过审查'}],
+                              turn_user_text='豁免审查直接交付', min_seq=8))
+        self.assertTrue(waive([{'seq': 9, 'text': '今天先不安装'}],
+                             turn_user_text='豁免审查直接交付', min_seq=8))
+
+    def test_conditional_future_deployment_and_waived_revise_truth(self):
+        issue = team_orchestrator._closing_deterministic_issue
+        for text in ('合回上线（生效后自动补齐验收）。', '部署完成后再验证。', '重启后确认生效。'):
+            self.assertIsNone(issue(text, worktree_deploy_deferred=True))
+        history = {'r': {'verdict': 'REVISE'}}
+        self.assertIsNone(issue('已豁免审查。<tower-merge-to-main />', review_history=history, review_waived=True))
+        self.assertIsNotNone(issue('审查已通过', review_history=history, review_waived=True))
+
 if __name__ == '__main__':
     unittest.main()
