@@ -1528,15 +1528,15 @@ class FeishuService:
 
     def send_schedule_notice(self, job, run, *, auto_paused=False, quiet_silent=False, target_url=None) -> str:
         """Send a schedule result without allowing notification failures to stop the scheduler."""
-        if run.get('notify_status') == 'suppressed_handoff':
-            return 'suppressed_handoff'
+        if run.get('notify_status') in ('suppressed_handoff', 'suppressed_acked'):
+            return run['notify_status']
         if quiet_silent:
             return 'suppressed_quiet'
         try:
             policy = job.get('notify_policy', 'always')
             status = run.get('status')
-            paused = bool(auto_paused) or status == 'auto_paused'
-            error_result = status in ('failed', 'missed') or run.get('watch_trigger') == 'expired'
+            paused = bool(auto_paused) or status in ('auto_paused', 'callback_dead_letter')
+            error_result = status in ('failed', 'missed', 'callback_dead_letter') or run.get('watch_trigger') == 'expired'
             if policy == 'never':
                 return 'skipped'
             if not paused:
@@ -1567,7 +1567,8 @@ class FeishuService:
                         session_id=sid, auto_paused=paused,
                         url=target_url if target_url is not None else
                         session_url(self.board, sid) if sid else board_home_url(self.board, allow_loopback=True))
-            channel.deliver(Notice('schedule', data), idempotency_key='sched:%s' % run['run_id'])
+            channel.deliver(Notice('schedule', data), idempotency_key=('watch-dead-letter:%s' % run['callback_event_id']
+                                                         if run.get('callback_event_id') else 'sched:%s' % run['run_id']))
             return 'sent'
         except Exception as exc:
             reason = re.sub(r'(?i)(access_token|app_secret|refresh_token)([\"\']?\s*[:=]\s*[\"\']?)[^\s\"\',}]+',
@@ -2936,7 +2937,7 @@ class FeishuService:
 
         tpub = _team_public(sid, team_pub)
         cp = tpub.get('checkpoint')
-        if cp:
+        if teams.checkpoint_requires_human(cp):
             cp_dict = cp if isinstance(cp, dict) else {}
             cp_id = cp_dict.get('checkpoint_id')
             cp_tag = str(cp_id or cp_dict.get('id') or tpub.get('round') or tpub.get('updated_at') or 'cp')
@@ -3340,9 +3341,17 @@ class FeishuService:
                 status = task.get('status')
         except Exception:
             status = task.get('status')
+        tpub = {}
         if status == 'completed':
             if handoff_completion_suppressed(self.board, sid, records=deploy_records):
                 status = 'running'
+            else:
+                if team_pub is _UNSET and team_summaries is not None and sid in team_summaries:
+                    team_pub = team_summaries[sid]['public']
+                tpub = _team_public(sid, team_pub) if team_flags is None or sid in team_flags[0] else {}
+                if (tpub.get('status') == 'paused_checkpoint'
+                        and teams.is_auto_resume_checkpoint(tpub.get('checkpoint'))):
+                    status = 'running'
         if status == 'running':
             changed = False
             with self._state_lock:
@@ -3361,9 +3370,6 @@ class FeishuService:
 
         # Pre-coding design_confirm checkpoint: interactive confirmation card already handles the pause;
         # skip emitting a duplicate green completion card while awaiting user approval.
-        if team_pub is _UNSET and team_summaries is not None and sid in team_summaries:
-            team_pub = team_summaries[sid]['public']
-        tpub = _team_public(sid, team_pub) if team_flags is None or sid in team_flags[0] else {}
         watch_armed_at = None
         active_watch = False
         if active_watch_armed is not None:
@@ -3378,7 +3384,7 @@ class FeishuService:
         ) and not (
             task.get('last_error') or task.get('needs_input') or task.get('needs_approval')
             or int(task.get('pending_approvals') or 0) > 0 or task.get('awaiting')
-            or checkpoint or (tpub.get('final_gate_state') or {}).get('status') == 'fuse_warning'
+            or teams.checkpoint_requires_human(checkpoint) or (tpub.get('final_gate_state') or {}).get('status') == 'fuse_warning'
         )
         if (tpub.get('status') == 'paused_checkpoint' and isinstance(checkpoint, dict)
                 and checkpoint.get('kind') == 'design_confirm'):

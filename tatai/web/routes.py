@@ -122,7 +122,7 @@ SESSION_SETTLEMENT_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f-]{36})/settlem
 WORKTREE_POST_PATH_RE = re.compile(r'^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/worktree/(merge-preview|merge|resolve-conflict|skip-integration|integrator-deploy|integrator-troubleshoot|integrator-dismiss-blocker|integrator-cancel-queue|deploy-callback|remove|wait-promote|wait-cancel|settings)$')
 SCHEDULE_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})')
 SCHEDULE_RUNS_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})/runs')
-SCHEDULE_ACTION_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})/(delete|pause|resume|extend|run-now)')
+SCHEDULE_ACTION_PATH_RE = re.compile(r'/api/schedules/(sched_[0-9a-f]{12})/(delete|pause|resume|extend|run-now|redeliver|transfer)')
 SCHEDULE_CANCEL_PATH_RE = re.compile(r'/api/schedules/runs/(srun_[0-9a-f]{16})/cancel')
 QUESTIONS_PATH_RE = re.compile('^/api/sessions/([0-9a-f-]{36})/questions$')
 READ_PATH_RE = re.compile('^/api/sessions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/read$')
@@ -514,6 +514,12 @@ def _serialize_session_watch(job):
         'job_id', 'name', 'status', 'root_run_id', 'interval_seconds', 'next_run_at', 'expires_at',
         'chain_expires_at',
     )}
+    if job.get('pending_callback'):
+        view['pending_callback'] = {key: job['pending_callback'].get(key) for key in (
+            'event_id', 'status', 'trigger', 'wait_reason', 'last_error', 'excerpt',
+            'attempt_count', 'max_attempts', 'next_attempt_at', 'needs_confirm_unarchive',
+            'needs_confirm_restore_worktree', 'feishu_notify_status',
+        )}
     target_kind = job.get('target_kind')
     target_cfg = job.get('target_config') or {}
     mode = job.get('mode') or (
@@ -770,6 +776,10 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                            default=None)
             if armed_at is not None:
                 active_watch_armed[sid] = armed_at
+    callback_attention_sids = {sid for sid, jobs in (watches or {}).items()
+                               if any(job.get('status') == 'callback_pending' for job in jobs)}
+    for sid in callback_attention_sids:
+        active_watch_armed.pop(sid, None)
     active_watch_sids = set(active_watch_armed)
     watches = watches or {}
     from tatai.core import team_orchestrator
@@ -1021,7 +1031,7 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
                     task.pop('current_turn_tokens', None)
                     task.pop('current_turn_usage', None)
                     task.pop('active_subagents', None)
-                if tpub.get('checkpoint'):
+                if teams.checkpoint_requires_human(tpub.get('checkpoint')):
                     task['needs_input'] = True
                 wsid = tpub.get('active_worker_sid')
                 active_worker_pairs = _team_active_worker_pairs(tpub)
@@ -1108,6 +1118,8 @@ def _session_summary_rows(server, *, is_local, session_id=None, prune_children=F
         task['unread'] = worktree.business_session_unread(
             task, read_markers.get(sid, 0), watch_armed_at=active_watch_armed.get(sid),
         )
+        if sid in callback_attention_sids:
+            task['unread'] = True
         task['unread_viewed'] = worktree.business_session_unread_viewed(
             task, viewed_markers.get(sid, 0), unread=task['unread'],
         )
@@ -2540,6 +2552,8 @@ def _find_session_questions(server, sids, sources, *, routing_sid=None):
 
 
 def _apply_session_questions(task, data, deadline, *, include_questions):
+    from tatai.core import teams
+
     groups = (data or {}).get('pending')
     if groups:
         first = groups[0]
@@ -2555,7 +2569,7 @@ def _apply_session_questions(task, data, deadline, *, include_questions):
     elif task.get('status') == 'running' and task.get('desktop_awaiting_question'):
         task.update(awaiting='question', needs_input=True)
     elif task.get('provider') == 'antigravity' and not task.get('is_repo_integrator'):
-        if not (task.get('team') or {}).get('checkpoint'):
+        if not teams.checkpoint_requires_human((task.get('team') or {}).get('checkpoint')):
             task['needs_input'] = False
         task.pop('desktop_awaiting_question', None)
 
@@ -3733,3 +3747,72 @@ def post_concurrency_settings_route(self, path, match):
 GET_ROUTES.insert(0, (lambda path: path == '/api/runtime-metrics', get_runtime_metrics))
 GET_ROUTES.insert(0, (lambda path: path == '/api/concurrency/settings', get_concurrency_settings_route))
 POST_ROUTES.insert(0, (lambda path: path == '/api/concurrency/settings', post_concurrency_settings_route))
+
+
+def broker_topic_snapshot(server, topic, connector_token, *, device_id=None, share_scope=None):
+    """Finite Broker reads reuse the HTTP auth/routing/serialization contracts, without sockets.
+
+    A share channel is never dispatched as owner, including its metadata subrequests.
+    """
+    from tatai.remote.share_store import UUID_RE
+    from tatai.remote.wire import b64url_encode
+    from tatai.web.inprocess import dispatch_inprocess
+
+    if share_scope is not None:
+        if topic not in {'share:session', 'share:messages', 'share:meta'}:
+            raise PermissionError('share topic forbidden')
+        sid = share_scope.session_id
+        headers = [('X-Tatai-Principal', 'share-guest'),
+                   ('X-Tatai-Share-Id', share_scope.share_id_str),
+                   ('X-Tatai-Guest-Name', b64url_encode('访客'.encode())),
+                   ('X-Tatai-Connector-Token', connector_token)]
+    else:
+        if device_id is None:
+            raise PermissionError('owner device required')
+        headers = [('X-Tatai-Principal', 'remote-device'),
+                   ('X-Tatai-Device-Id', b64url_encode(device_id)),
+                   ('X-Tatai-Connector-Token', connector_token)]
+        sid = None
+        if topic.startswith('session:'):
+            parts = topic.split(':')
+            if len(parts) != 3 or not UUID_RE.fullmatch(parts[1]) or parts[2] not in {'messages', 'meta'}:
+                raise PermissionError('invalid session topic')
+            sid = parts[1]
+        elif topic not in {'board:summary', 'board:sessions', 'board:approvals'}:
+            raise PermissionError('owner topic forbidden')
+
+    headers.insert(0, ('Host', paths.HOST))
+
+    def read(target, optional=False):
+        response = dispatch_inprocess(server, 'GET', target, headers, b'',
+                                      max_response_bytes=32 * 1024 * 1024)
+        if response.status != 200:
+            if optional and response.status in {403, 404}:
+                return None
+            raise LookupError(response.status)
+        return json.loads(response.body)
+
+    if topic == 'board:summary':
+        return read('/api/summary')
+    if topic == 'board:sessions':
+        result = read('/api/sessions?detail=slim&include_archived=0')
+        # Some older HTTP serializers omit the revision on non-fast paths.
+        result['sessions_rev'] = result.get('sessions_rev') or sha256(
+            json.dumps(result.get('sessions', []), sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:24]
+        result['rev'] = result['sessions_rev']
+        result['board_seq'] = getattr(server, 'event_seq', 0)
+        return result
+    if topic == 'board:approvals':
+        return read('/api/approvals?state=pending')
+    if topic == 'share:session':
+        return read('/api/share/session')
+    if topic.endswith(':messages'):
+        suffix = '' if share_scope else '?include_meta=1'
+        return read('/api/sessions/' + sid + '/messages' + suffix)
+    base = '/api/sessions/' + sid
+    followup = read(base + '/followup')
+    return {'session_id': sid, 'questions': read(base + '/questions'),
+            'followup': followup,
+            'confirmation': None if share_scope else read(base + '/confirmation', optional=True),
+            'team': (read('/api/share/session').get('session', {}).get('team') if share_scope
+                     else read(base + '/team', optional=True))}

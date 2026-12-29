@@ -38,7 +38,8 @@ def _operations(job_id, run_id):
         ('GET', BASE), ('GET', f'{BASE}/runs'), ('GET', root), ('GET', f'{root}/runs'),
         ('POST', BASE), ('POST', f'{BASE}/preview'), ('PUT', root),
         ('POST', f'{root}/delete'), ('POST', f'{root}/pause'), ('POST', f'{root}/resume'),
-        ('POST', f'{root}/run-now'), ('POST', f'{root}/extend'), ('POST', f'{BASE}/runs/{run_id}/cancel'),
+        ('POST', f'{root}/run-now'), ('POST', f'{root}/extend'),
+        ('POST', f'{root}/redeliver'), ('POST', f'{root}/transfer'), ('POST', f'{BASE}/runs/{run_id}/cancel'),
     )
 
 
@@ -130,6 +131,88 @@ class ScheduleHTTPTests(unittest.TestCase):
         self.assertEqual(status, 201, response)
         self.assertIsInstance(response['next_runs'], list)
         return response['job']
+
+    def test_callback_actions_validate_before_engine_and_return_ack(self):
+        job = self.create()
+        root = f'{BASE}/{job["job_id"]}'
+        engine = SimpleNamespace(notify_changed=Mock(), redeliver_watch_callback=Mock(return_value=job),
+                                 transfer_watch_callback=Mock(return_value=job))
+        with patch.object(self.board, 'scheduler_engine', return_value=engine):
+            for payload in ({'unknown': True}, {'allow_unarchive': 1}, {'allow_restore_worktree': None}):
+                self.assertEqual(self.request('POST', root + '/redeliver', payload)[0], 400)
+            for payload in ({}, {'new_session': 1}, {'new_session': False}, {'target_session_id': 'bad'},
+                            {'target_session_id': SID, 'new_session': True}, {'new_session': True, 'host': []},
+                            {'new_session': True, 'cwd': 'relative'}, {'new_session': True, 'cwd': '/bad\npath'},
+                            {'new_session': True, 'extra': 'ignored'}):
+                self.assertEqual(self.request('POST', root + '/transfer', payload)[0], 400)
+            engine.redeliver_watch_callback.assert_not_called()
+            engine.transfer_watch_callback.assert_not_called()
+            for payload in ({}, {'allow_unarchive': True}, {'allow_restore_worktree': True},
+                            {'allow_unarchive': False, 'allow_restore_worktree': False}):
+                code, body = self.request('POST', root + '/redeliver', payload)
+                self.assertEqual(code, 202, body)
+                self.assertIn('event', body)
+                engine.redeliver_watch_callback.assert_called_with(job['job_id'], **payload)
+            for payload in ({'target_session_id': SID}, {'new_session': True},
+                            {'new_session': True, 'host': 'claude', 'cwd': str(self.data)}):
+                code, body = self.request('POST', root + '/transfer', payload)
+                self.assertEqual(code, 202, body)
+                engine.transfer_watch_callback.assert_called_with(job['job_id'], **payload)
+
+    def test_real_callback_api_rearms_and_transfers_persisted_outbox(self):
+        from tatai.core.schedule_engine import _Execution
+        engine = self.board.scheduler_engine()
+        job = self.create(job_kind='async_watch', schedule_kind='once', delay_seconds=120)
+        run = schedule_store.create_manual_run(job['job_id'])
+        body = engine._build_watch_callback_payload(_Execution(job, run))
+        _, event = schedule_store.enqueue_watch_callback(job['job_id'], run_id=run['run_id'],
+            trigger='relay', target_session_id=SID, payload=body)
+        schedule_store.dead_letter_watch_callback(event['event_id'], wait_reason='checkpoint_blocked', error='blocked')
+        root = f'{BASE}/{job["job_id"]}'
+        # Real engine/store; target remains normally busy, so no host process is launched.
+        code, response = self.request('POST', root + '/redeliver', {})
+        self.assertEqual(code, 202, response)
+        self.assertEqual(response['job']['job_id'], job['job_id'])
+        self.assertEqual(response['event']['event_id'], event['event_id'])
+        def parked():
+            return schedule_store.get_callback_event(event['event_id'])['wait_reason'] == 'session_busy'
+        deadline = time.monotonic() + 3
+        while not parked() and time.monotonic() < deadline:
+            threading.Event().wait(.01)
+        self.assertTrue(parked())
+        self.assertEqual(schedule_store.get_callback_event(event['event_id'])['status'], 'pending')
+        self.board.sessions[CHILD_SID] = dict(self.board.sessions[SID], session_id=CHILD_SID)
+        code, response = self.request('POST', root + '/transfer', {'target_session_id': CHILD_SID})
+        self.assertEqual(code, 202, response)
+        self.assertEqual(response['job']['job_id'], job['job_id'])
+        self.assertEqual(response['event']['event_id'], event['event_id'])
+        deadline = time.monotonic() + 3
+        while not parked() and time.monotonic() < deadline:
+            threading.Event().wait(.01)
+        self.assertTrue(parked())
+        transferred = schedule_store.get_callback_event(event['event_id'])
+        self.assertEqual(transferred['target_session_id'], CHILD_SID)
+        self.assertEqual(transferred['idempotency_key'], event['idempotency_key'])
+        self.assertEqual(schedule_store.get_job(job['job_id'])['wakeup_count'], 0)
+
+    def test_pause_and_delete_cancel_inflight_callbacks(self):
+        for action in ('pause', 'delete'):
+            job = self.create()
+            engine = SimpleNamespace(cancel_pending_job_runs=Mock(), cancel_job_callbacks=Mock(), notify_changed=Mock())
+            with patch.object(self.board, 'scheduler_engine', return_value=engine):
+                self.assertEqual(self.request('POST', f'{BASE}/{job["job_id"]}/{action}', {})[0], 200)
+            engine.cancel_pending_job_runs.assert_called_once_with(job['job_id'])
+            engine.cancel_job_callbacks.assert_called_once_with(job['job_id'])
+
+    def test_callback_pending_filter_and_remote_action_parity(self):
+        with patch.object(schedule_store, 'list_jobs', return_value=[]) as listing:
+            self.assertEqual(self.request('GET', BASE + '?status=callback_pending')[0], 200)
+            listing.assert_called_with(status='callback_pending')
+        self.assertTrue(check_request('GET', BASE + '?status=callback_pending', [], 0, {}).allowed)
+        for action in ('redeliver', 'transfer'):
+            path = f'{BASE}/{MISSING_JOB}/{action}'
+            self.assertTrue(check_request('POST', path, [('Content-Type', 'application/json')], 2, {}).allowed)
+            self.assertFalse(check_share_request('POST', path, [('Content-Type', 'application/json')], 2, {}).allowed)
 
     def await_run(self, job_id, *, status):
         deadline = time.monotonic() + 4
@@ -230,28 +313,28 @@ class ScheduleHTTPTests(unittest.TestCase):
                 rid = data['run']['run_id']
                 deadline = time.monotonic() + 4
                 while time.monotonic() < deadline:
-                    if schedule_store.get_run(rid)['target_session_id'] == SID:
+                    current = schedule_store.get_job(job['job_id'])
+                    callback = current.get('pending_callback')
+                    if callback and callback['wait_reason'] == 'session_busy':
                         break
                     threading.Event().wait(0.01)
                 else:
-                    self.fail('守望未进入会话队列')
-
-                with engine._lock:
-                    execution = engine._executions[rid]
-                self.assertEqual(schedule_store.watch_chain_state(job['root_run_id'])['wakeup_count'], 1)
+                    self.fail('守望未进入持久化待投递队列')
+                self.assertEqual(schedule_store.watch_chain_state(job['root_run_id'])['wakeup_count'], 0)
                 status, response = self.request('POST', f'{path}/{action}')
                 self.assertEqual(status, 200, response)
-                self.assertTrue(execution.cancel.is_set())
+                self.assertEqual(schedule_store.get_callback_event(callback['event_id'])['status'], 'canceled')
                 with self.board.lock:
                     self.board.sessions[SID]['status'] = 'completed'
-                execution.future.result(timeout=2)
+                engine.notify_session_idle(SID)
+                engine.tick_once()
                 self.assertEqual(schedule_store.watch_chain_state(job['root_run_id'])['wakeup_count'], 0)
                 dispatcher.assert_not_called()
                 notices.assert_not_called()
                 if action == 'pause':
                     self.assertEqual(response['job']['status'], 'paused')
                     run = schedule_store.get_run(rid)
-                    self.assertEqual((run['status'], run['notify_status']), ('skipped', 'suppressed_canceled'))
+                    self.assertFalse(run['request_id'])
                     status, resumed = self.request('POST', f'{path}/resume')
                     self.assertEqual(status, 200, resumed)
                     self.assertEqual(resumed['job']['status'], 'active')
@@ -729,11 +812,11 @@ class ScheduleHTTPTests(unittest.TestCase):
         schedule_store.create_manual_run(job['job_id'])
         status, data = self.request('GET', '/api/summary')
         self.assertEqual(status, 200)
-        self.assertEqual(data['schedules'], {'active': 1, 'paused': 1, 'paused_error': 1, 'running': 1, 'watching': 0})
+        self.assertEqual(data['schedules'], {'active': 1, 'paused': 1, 'paused_error': 1, 'callback_pending': 0, 'running': 1, 'watching': 0})
         with patch.object(summary.schedule_store, 'summary_counts', side_effect=OSError):
             status, data = self.request('GET', '/api/summary')
             self.assertEqual(status, 200)
-            self.assertEqual(data['schedules'], {'active': 0, 'paused': 0, 'paused_error': 0, 'running': 0})
+            self.assertEqual(data['schedules'], {'active': 0, 'paused': 0, 'paused_error': 0, 'callback_pending': 0, 'running': 0})
             self.assertIn('hosts', data)
 
     def test_scheduler_is_lazy_thread_safe_and_starts_and_stops(self):

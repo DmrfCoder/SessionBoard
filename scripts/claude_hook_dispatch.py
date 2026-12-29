@@ -76,6 +76,7 @@ def normalize(raw):
         'session_title': _text(raw.get('session_title'), 500),
         'permission_mode': _text(raw.get('permission_mode'), 40),
         'tool_name': _text(raw.get('tool_name'), 200),
+        'tool_use_id': _text(raw.get('tool_use_id'), 200),
         'tool_input': tool_input,
         'tool_response': bounded_tool_response(raw.get('tool_response')) if name == 'PostToolUse' else None,
         'notification_type': _text(raw.get('notification_type'), 80),

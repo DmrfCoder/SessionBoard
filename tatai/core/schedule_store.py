@@ -41,7 +41,7 @@ _WATCH_LIMIT_REASONS = {
     'limit_wakeups': '异步守望因果链的唤醒预算已耗尽，已停靠，等待手动续期',
     'limit_stalled': '异步守望连续原地续等，已停靠，等待手动续期',
 }
-_JOB_STATUSES = ('active', 'paused', 'paused_error', 'completed')
+_JOB_STATUSES = ('active', 'paused', 'paused_error', 'callback_pending', 'completed')
 _TERMINAL_RUNS = ('succeeded', 'failed', 'skipped', 'missed', 'triggered', 'canceled')
 _RUN_FIELDS = frozenset({
     'target_session_id', 'request_id', 'exit_code', 'triggered_condition', 'summary',
@@ -72,7 +72,7 @@ _SCHEDULE_JOBS_COLUMNS = f"""
     job_id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)),
-    status TEXT NOT NULL CHECK(status IN ('active', 'paused', 'paused_error', 'completed')),
+    status TEXT NOT NULL CHECK(status IN ('active', 'paused', 'paused_error', 'callback_pending', 'completed')),
     schedule_kind TEXT NOT NULL CHECK(schedule_kind IN ('once', 'cron', 'interval')),
     run_at REAL,
     cron_expr TEXT,
@@ -104,7 +104,7 @@ CREATE INDEX IF NOT EXISTS schedule_jobs_kind ON schedule_jobs(job_kind, status)
 CREATE INDEX IF NOT EXISTS schedule_jobs_root ON schedule_jobs(root_run_id);
 CREATE UNIQUE INDEX IF NOT EXISTS schedule_jobs_watch_dedupe
     ON schedule_jobs(created_by_session_id, dedupe_key)
-    WHERE job_kind = 'async_watch' AND status IN ('active', 'paused', 'paused_error');
+    WHERE job_kind = 'async_watch' AND status IN ('active', 'paused', 'paused_error', 'callback_pending');
 """
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS schedule_jobs (
@@ -143,13 +143,41 @@ CREATE INDEX IF NOT EXISTS schedule_jobs_kind ON schedule_jobs(job_kind, status)
 CREATE INDEX IF NOT EXISTS schedule_jobs_root ON schedule_jobs(root_run_id);
 CREATE UNIQUE INDEX IF NOT EXISTS schedule_jobs_watch_dedupe
     ON schedule_jobs(created_by_session_id, dedupe_key)
-    WHERE job_kind = 'async_watch' AND status IN ('active', 'paused', 'paused_error');
+    WHERE job_kind = 'async_watch' AND status IN ('active', 'paused', 'paused_error', 'callback_pending');
 CREATE TABLE IF NOT EXISTS schedule_watch_chains (
     root_run_id TEXT PRIMARY KEY,
     expires_at REAL NOT NULL,
     max_wakeups INTEGER NOT NULL,
     wakeup_count INTEGER NOT NULL DEFAULT 0
 );
+"""
+
+
+_CALLBACK_SCHEMA = """
+CREATE TABLE IF NOT EXISTS schedule_callback_outbox (
+    event_id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    job_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    root_run_id TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    target_session_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending', 'delivering', 'delivered', 'dead_letter', 'canceled')),
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 5,
+    next_attempt_at REAL,
+    wait_reason TEXT NOT NULL DEFAULT '',
+    last_error TEXT,
+    delivered_request_id TEXT,
+    delivered_session_id TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    delivered_at REAL
+);
+CREATE INDEX IF NOT EXISTS schedule_callback_due ON schedule_callback_outbox(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS schedule_callback_job ON schedule_callback_outbox(job_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS schedule_callback_target ON schedule_callback_outbox(target_session_id, status);
 """
 
 
@@ -769,7 +797,7 @@ def _connection(*, write=False, data_dir=None, query_only=False, immutable=False
             conn.execute('PRAGMA foreign_keys=ON')
             with _DB_INIT_LOCK:
                 if not is_schema_initialized('schedule_store', database, conn=conn):
-                    if conn.execute('PRAGMA user_version').fetchone()[0] < 4:
+                    if conn.execute('PRAGMA user_version').fetchone()[0] < 5:
                         conn.execute('PRAGMA journal_mode=WAL')
                         _migrate(conn)
                     mark_schema_initialized('schedule_store', database, conn=conn)
@@ -789,17 +817,18 @@ def _connection(*, write=False, data_dir=None, query_only=False, immutable=False
 
 def _migrate(conn):
     version = conn.execute('PRAGMA user_version').fetchone()[0]
-    if version >= 4:
+    if version >= 5:
         return
     table_row = conn.execute("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'schedule_jobs'").fetchone()
-    needs_rebuild = 0 < version < 4 and table_row is not None and "'session_watch'" not in (table_row['sql'] or '')
+    needs_rebuild = table_row is not None and any(
+        marker not in (table_row['sql'] or '') for marker in ("'callback_pending'", "'session_watch'"))
     if needs_rebuild:
         conn.execute('PRAGMA foreign_keys=OFF')
     try:
         conn.execute('BEGIN IMMEDIATE')
         with conn:
             version = conn.execute('PRAGMA user_version').fetchone()[0]
-            if version >= 4:
+            if version >= 5:
                 return
             if version == 0:
                 for statement in _SCHEMA.strip().rstrip(';').split(';'):
@@ -826,7 +855,9 @@ def _migrate(conn):
                 conn.execute('ALTER TABLE schedule_jobs_v4 RENAME TO schedule_jobs')
                 for statement in _SCHEDULE_JOBS_INDEXES.strip().rstrip(';').split(';'):
                     conn.execute(statement)
-            conn.execute('PRAGMA user_version=4')
+            for statement in _CALLBACK_SCHEMA.strip().rstrip(';').split(';'):
+                conn.execute(statement)
+            conn.execute('PRAGMA user_version=5')
     finally:
         if needs_rebuild:
             conn.execute('PRAGMA foreign_keys=ON')
@@ -859,6 +890,7 @@ def _run(row):
 
 def _stored_job_fields(job):
     fields = dict(job)
+    fields.pop('pending_callback', None)
     quiet = fields.pop('quiet_hours')
     fields['quiet_hours_json'] = json.dumps(quiet) if quiet is not None else None
     fields['target_config_json'] = json.dumps(fields.pop('target_config'), ensure_ascii=False)
@@ -983,7 +1015,7 @@ def _park_stalled_watch(conn, fields, now):
               SELECT 1 FROM schedule_jobs replacement
               WHERE replacement.created_by_session_id = j.created_by_session_id
                 AND replacement.dedupe_key = j.dedupe_key AND replacement.job_id != j.job_id
-                AND replacement.status IN ('active', 'paused', 'paused_error')
+                AND replacement.status IN ('active', 'paused', 'paused_error', 'callback_pending')
           )
         ORDER BY (j.job_id = ?) DESC, j.created_at DESC, j.rowid DESC LIMIT 1
     """, (fields['root_run_id'], fields['created_by_session_id'],
@@ -1050,9 +1082,12 @@ def create_job(payload, *, now=None, parent_job_id=None, parent_run_id=None, pre
                 existing = _job(conn.execute("""
                     SELECT * FROM schedule_jobs WHERE job_kind = 'async_watch'
                       AND created_by_session_id = ? AND dedupe_key = ?
-                      AND status IN ('active', 'paused', 'paused_error')
+                      AND status IN ('active', 'paused', 'paused_error', 'callback_pending')
                 """, (fields['created_by_session_id'], fields['dedupe_key'])).fetchone())
                 if existing:
+                    if existing['status'] == 'callback_pending':
+                        _attach_callbacks(conn, [existing])
+                        return existing
                     if is_watch_parked(existing):
                         raise ScheduleValidationError(existing['watch_meta']['paused_reason'], status=409)
                     if fields.get('root_run_id') not in (None, existing['root_run_id']):
@@ -1120,6 +1155,7 @@ def get_job(job_id, *, include_script=False):
         job = _job_with_chain(conn.execute(
             _JOB_WITH_CHAIN_SQL + ' WHERE j.job_id = ?', (job_id,),
         ).fetchone())
+        _attach_callbacks(conn, [job] if job else [])
         if include_script and job and job['target_kind'] == 'script_check':
             job['script_content'] = read_managed_script(job_id, job['target_config']['script_type'])
         return job
@@ -1145,6 +1181,7 @@ def list_jobs(*, session_id=None, status=None, job_kind=None, root_run_id=None):
         if conn is None:
             return []
         jobs = [_job_with_chain(row) for row in conn.execute(sql + ' ORDER BY j.created_at DESC, j.job_id', args)]
+        _attach_callbacks(conn, jobs)
     if session_id is None:
         return jobs
     return [job for job in jobs if job['created_by_session_id'] == session_id or (
@@ -1199,6 +1236,8 @@ def update_job(job_id, payload, *, now=None, preflight_excerpt='', preflight_met
         if is_watch and fields.get('next_run_at', job['next_run_at']) is not None:
             fields['next_run_at'] = _cap_slot(fields.get('next_run_at', job['next_run_at']), fields['expires_at'])
 
+        if job['job_kind'] == 'async_watch' and job['status'] == 'callback_pending':
+            raise ScheduleValidationError('回调待处理，请先重投、转交或暂停', status=409)
         fields['updated_at'] = now
         _update(conn, 'schedule_jobs', 'job_id', job_id, _stored_job_fields(fields))
         if content is not None:
@@ -1227,6 +1266,8 @@ def resume_job(job_id, *, now=None):
     now = _now(now)
     with _connection(write=True) as conn:
         job = _find_job(conn, job_id)
+        if job['status'] == 'callback_pending':
+            raise ScheduleValidationError('回调待处理，请使用重投或转交', status=409)
         if job['status'] == 'completed':
             raise ScheduleValidationError('已完成的一次性任务需要设置新的触发时间')
         changes = {}
@@ -1278,6 +1319,8 @@ def extend_watch(job_id, *, extend_seconds=DEFAULT_EXTEND_SECONDS, extend_wakeup
         job = _find_job(conn, job_id)
         if job['job_kind'] != 'async_watch':
             raise ScheduleValidationError('仅异步守望可以续期')
+        if job['status'] == 'callback_pending':
+            raise ScheduleValidationError('回调待处理，请先重投或转交', status=409)
         if job['status'] == 'completed':
             raise ScheduleValidationError('异步守望已结束，无法续期', status=409)
         chain = _chain(conn, job['root_run_id'])
@@ -1331,12 +1374,13 @@ def delete_job(job_id):
 def summary_counts():
     with _connection() as conn:
         if conn is None:
-            return dict(active=0, paused=0, paused_error=0, running=0, watching=0)
+            return dict(active=0, paused=0, paused_error=0, callback_pending=0, running=0, watching=0)
         row = conn.execute("""
             SELECT
                 (SELECT COUNT(*) FROM schedule_jobs WHERE status = 'active') AS active,
                 (SELECT COUNT(*) FROM schedule_jobs WHERE status = 'paused') AS paused,
                 (SELECT COUNT(*) FROM schedule_jobs WHERE status = 'paused_error') AS paused_error,
+                (SELECT COUNT(*) FROM schedule_jobs WHERE status = 'callback_pending') AS callback_pending,
                 (SELECT COUNT(*) FROM schedule_runs WHERE status = 'running') AS running,
                 (SELECT COUNT(*) FROM schedule_jobs WHERE status = 'active' AND job_kind = 'async_watch') AS watching
         """).fetchone()
@@ -1353,12 +1397,12 @@ def _watch_rows(conn, session_id, include_paused, *, for_pause=False):
     """
     if for_pause:
         sql += f"""
-            AND (j.status = 'active' OR EXISTS (
+            AND (j.status IN ('active', 'callback_pending') OR EXISTS (
                 SELECT 1 FROM schedule_runs WHERE job_id = j.job_id AND {_PENDING_WATCH_WAKEUP}
             ))
         """
     elif include_paused:
-        sql += " AND j.status IN ('active', 'paused', 'paused_error')"
+        sql += " AND j.status IN ('active', 'paused', 'paused_error', 'callback_pending')"
     else:
         sql += " AND j.status = 'active'"
     if session_id is not None:
@@ -1371,6 +1415,7 @@ def _watch_rows(conn, session_id, include_paused, *, for_pause=False):
             job['mode'] = watch_observer.OBSERVE_CONDITION
         else:
             job['mode'] = 'predicate' if job['target_kind'] == 'script_check' else 'relay'
+    _attach_callbacks(conn, jobs)
     return jobs
 
 
@@ -1487,11 +1532,13 @@ def mark_watch_handoff(job_id, *, at=None, summary=None, team_controller_role_id
 
 
 def _cancel_pending_watch_wakeups(conn, job, now, reason):
+    _cancel_job_callbacks(conn, job['job_id'], now, reason)
     canceled = conn.execute(f"""
         UPDATE schedule_runs
         SET status = 'skipped', finished_at = ?, duration_ms = MAX(0, ROUND((? - started_at) * 1000)),
             summary = ?, notify_status = 'suppressed_canceled'
         WHERE job_id = ? AND {_PENDING_WATCH_WAKEUP}
+          AND NOT EXISTS (SELECT 1 FROM schedule_callback_outbox cb WHERE cb.run_id = schedule_runs.run_id)
     """, (now, now, reason, job['job_id'])).rowcount
     if canceled:
         conn.execute("""
@@ -1500,6 +1547,11 @@ def _cancel_pending_watch_wakeups(conn, job, now, reason):
         conn.execute("""
             UPDATE schedule_jobs SET wakeup_count = MAX(0, wakeup_count - ?) WHERE job_id = ?
         """, (canceled, job['job_id']))
+    conn.execute(f"""UPDATE schedule_runs SET status='skipped', finished_at=?,
+        duration_ms=MAX(0, ROUND((? - started_at)*1000)), summary=?, notify_status='suppressed_canceled'
+        WHERE job_id=? AND {_PENDING_WATCH_WAKEUP}
+        AND EXISTS (SELECT 1 FROM schedule_callback_outbox cb WHERE cb.run_id=schedule_runs.run_id
+                    AND cb.status='canceled')""", (now, now, reason, job['job_id']))
     return canceled
 
 
@@ -1513,7 +1565,7 @@ def _pause_watch(conn, job, now, *, reason, paused_by, is_error=False, last_erro
         conflict = conn.execute("""
             SELECT 1 FROM schedule_jobs WHERE job_kind = 'async_watch'
               AND created_by_session_id = ? AND dedupe_key = ? AND job_id != ?
-              AND status IN ('active', 'paused', 'paused_error')
+              AND status IN ('active', 'paused', 'paused_error', 'callback_pending')
         """, (job['created_by_session_id'], job['dedupe_key'], job['job_id'])).fetchone()
         if conflict:
             return
@@ -1533,11 +1585,17 @@ def has_active_job_for_session(session_ids):
         return False
     try:
         with _connection() as conn:
+            if conn is None:
+                return False
+            placeholders = ','.join('?' for _ in candidates)
+            if conn.execute(f"SELECT 1 FROM schedule_callback_outbox WHERE target_session_id IN ({placeholders}) "
+                            "AND status IN ('pending','delivering','dead_letter') LIMIT 1", tuple(candidates)).fetchone():
+                return True
             rows = conn.execute(
                 """
                 SELECT created_by_session_id, target_kind, target_config_json
                 FROM schedule_jobs
-                WHERE enabled = 1 OR status IN ('active', 'paused', 'paused_error')
+                WHERE enabled = 1 OR status IN ('active', 'paused', 'paused_error', 'callback_pending')
                 """
             ).fetchall()
     except sqlite3.Error:
@@ -1575,7 +1633,8 @@ def pause_session_watches(session_id, *, reason, paused_by='user_followup', now=
 
 _STAGNANT_META_KEYS = frozenset({
     'stagnant_judge_calls', 'stagnant_last_verdict', 'stagnant_last_reason', 'stagnant_verified_hashes',
-})
+    'stagnant_hash', 'stagnant_unavailable_calls', 'stagnant_last_checked_at',
+}) | frozenset(getattr(watch_observer, 'STAGNANT_META_KEYS', ()))
 
 
 def record_watch_check(job_id, *, checked_at, excerpt='', meta_updates=None):
@@ -1587,6 +1646,16 @@ def record_watch_check(job_id, *, checked_at, excerpt='', meta_updates=None):
         meta = job['watch_meta']
         digest = watch_observer.output_digest(excerpt)
         if digest:
+            if not meta.get('baseline_output_hash'):
+                meta['baseline_output_hash'] = digest
+            stage_key = getattr(watch_observer, 'extract_stage_signature', lambda _: '')(excerpt)
+            if stage_key:
+                if not meta.get('baseline_stage_key'):
+                    meta['baseline_stage_key'] = stage_key
+                meta['last_stage_key'] = stage_key
+            if digest != meta.get('last_output_hash'):
+                meta.update(stagnant_hash=None, stagnant_judge_calls=0, stagnant_unavailable_calls=0,
+                            stagnant_last_checked_at=None, stagnant_last_verdict=None, stagnant_last_reason='')
             if digest == meta.get('last_output_hash') and meta.get('last_change_at') is not None:
                 meta['unchanged_checks'] = int(meta.get('unchanged_checks') or 0) + 1
             else:
@@ -1596,9 +1665,9 @@ def record_watch_check(job_id, *, checked_at, excerpt='', meta_updates=None):
         meta.update(check_count=meta['check_count'] + 1, last_check_at=checked_at, last_check_excerpt=excerpt[:2400])
         if _is_observe(job):
             _apply_observe_metadata(meta, meta_updates)
-        elif isinstance(meta_updates, dict):
+        if isinstance(meta_updates, dict):
             for key, value in meta_updates.items():
-                if key in _STAGNANT_META_KEYS:
+                if key in (_STAGNANT_META_KEYS | frozenset(getattr(watch_observer, 'STAGNANT_META_KEYS', ()))):
                     meta[key] = value
         _update_watch_metadata(conn, job, meta, updated_at=checked_at)
         return dict(job, updated_at=checked_at)
@@ -1615,7 +1684,7 @@ def update_watch_stagnant_meta(job_id, meta_updates, *, updated_at=None):
             return None
         meta = job['watch_meta']
         for key, value in meta_updates.items():
-            if key in _STAGNANT_META_KEYS:
+            if key in (_STAGNANT_META_KEYS | frozenset(getattr(watch_observer, 'STAGNANT_META_KEYS', ()))):
                 meta[key] = value
         _update_watch_metadata(conn, job, meta, updated_at=now)
         return dict(job, updated_at=now)
@@ -1625,6 +1694,15 @@ def _probe_pause_fields(job, error, paused_by='probe_error'):
     meta = dict(job['watch_meta'], paused_by=paused_by, paused_reason=error, paused_by_user_at=None)
     return {'status': 'paused_error', 'enabled': False, 'next_run_at': None, 'last_error': error,
             'watch_meta_json': json.dumps(meta, ensure_ascii=False)}
+
+
+def _exhausted_probe_fields(job, run_id, error):
+    fields = _probe_pause_fields(job, error)
+    meta = json.loads(fields['watch_meta_json'])
+    meta['probe_error_run_id'] = run_id
+    fields.update(watch_meta_json=json.dumps(meta, ensure_ascii=False),
+                  consecutive_failures=job['consecutive_failures'] + 1)
+    return fields
 
 
 def _watch_limit_fields(job, paused_by):
@@ -1662,7 +1740,9 @@ def consume_watch_wakeup(job_id, *, complete=True, final_error=None, now=None, r
             # A concurrent extension can move the deadline before the expiry run consumes it.
             return None
         changes = {'updated_at': now, 'last_error': final_error}
-        if chain_expired or remaining <= 1:
+        if remaining <= 0 and terminal_status == 'paused_error':
+            changes.update(_exhausted_probe_fields(job, run_id, final_error))
+        elif chain_expired or remaining <= 1:
             changes.update(_watch_limit_fields(job, 'limit_expired' if chain_expired else 'limit_wakeups'))
         elif terminal_status == 'paused_error':
             changes.update(_probe_pause_fields(job, final_error, paused_by or 'probe_error'))
@@ -1699,7 +1779,7 @@ def _new_run(job_id, scheduled_for, source, status, now):
     }
 
 
-def _record_terminal(conn, job, run, now):
+def _record_terminal(conn, job, run, now, *, effective_failure_threshold=None):
     changes = {
         'last_run_at': run['started_at'], 'last_run_status': run['status'], 'updated_at': now,
     }
@@ -1709,16 +1789,21 @@ def _record_terminal(conn, job, run, now):
     status = run['status']
     is_watch = job['job_kind'] == 'async_watch'
     auto_paused = False
-    if is_watch and is_watch_parked(job):
+    if is_watch and job['status'] == 'callback_pending':
+        pass
+    elif is_watch and is_watch_parked(job):
         # Callback failures belong to the run and do not overwrite a budget parking reason.
         pass
     elif is_watch and run['watch_trigger'] == 'probe_error':
         # The callback intent already persisted the probe's failure and circuit breaker.
         auto_paused = job['status'] == 'paused_error'
+    elif (is_watch and status == 'failed' and job['status'] == 'paused_error'
+          and job['watch_meta'].get('probe_error_run_id') == run['run_id']):
+        auto_paused = True  # This run's failure was already persisted atomically at budget exhaustion.
     elif status == 'failed':
         failures = job['consecutive_failures'] + 1
         changes.update(consecutive_failures=failures, last_error=run['error'])
-        if failures >= job['max_consecutive_failures']:
+        if failures >= (effective_failure_threshold or job['max_consecutive_failures']):
             if not is_watch:
                 auto_paused = job['status'] != 'paused_error'
                 changes.update(status='paused_error', enabled=False)
@@ -1845,7 +1930,8 @@ def claim_watch_wakeup(run_id, *, target_session_id, request_id):
 
 
 def finish_run(run_id, *, status, summary=None, stdout_tail=None, stderr_tail=None, error=None, exit_code=None,
-               triggered_condition=False, target_session_id=None, request_id=None, notify_status=None, now=None):
+               triggered_condition=False, target_session_id=None, request_id=None, notify_status=None, now=None,
+               effective_failure_threshold=None):
     """Set a terminal result once and return the run fields plus auto_paused."""
     _choose(status, _TERMINAL_RUNS, 'status')
     now = _now(now)
@@ -1867,7 +1953,7 @@ def finish_run(run_id, *, status, summary=None, stdout_tail=None, stderr_tail=No
         _update(conn, 'schedule_runs', 'run_id', run_id, fields)
         run.update(fields)
         job = _find_job(conn, run['job_id'])
-        auto_paused = _record_terminal(conn, job, run, now)
+        auto_paused = _record_terminal(conn, job, run, now, effective_failure_threshold=effective_failure_threshold)
         return dict(run, auto_paused=auto_paused)
 
 
@@ -1961,3 +2047,351 @@ def list_running_runs():
             return []
         rows = conn.execute("SELECT * FROM schedule_runs WHERE status = 'running' ORDER BY started_at, rowid")
         return [_run(row) for row in rows]
+
+
+# Callback intent and delivery are separate from probe execution and chain consumption.
+def _callback_event(row):
+    if row is None:
+        return None
+    event = dict(row)
+    event['payload'] = json.loads(event['payload_json'])
+    return event
+
+
+def _find_callback(conn, event_id):
+    return _callback_event(conn.execute(
+        'SELECT * FROM schedule_callback_outbox WHERE event_id=?', (event_id,),
+    ).fetchone())
+
+
+def _latest_callback(conn, job_id):
+    return _callback_event(conn.execute(
+        'SELECT * FROM schedule_callback_outbox WHERE job_id=? ORDER BY created_at DESC, event_id DESC LIMIT 1',
+        (job_id,),
+    ).fetchone())
+
+
+def _attach_callbacks(conn, jobs):
+    # One batch read for list views (rather than opening nested transactions).
+    by_job = {}
+    ids = [job['job_id'] for job in jobs if job['job_kind'] == 'async_watch']
+    for start in range(0, len(ids), 400):
+        chunk = ids[start:start + 400]
+        placeholders = ','.join('?' for _ in chunk)
+        for row in conn.execute(f'SELECT * FROM schedule_callback_outbox WHERE job_id IN ({placeholders}) '
+                                'ORDER BY created_at DESC, event_id DESC', chunk):
+            by_job.setdefault(row['job_id'], row)
+    for job in jobs:
+        row = by_job.get(job['job_id']) if job['job_kind'] == 'async_watch' else None
+        if row is None:
+            continue
+        payload = json.loads(row['payload_json'])
+        job['pending_callback'] = {key: row[key] for key in (
+            'event_id', 'status', 'trigger', 'wait_reason', 'attempt_count', 'max_attempts',
+            'next_attempt_at', 'last_error',
+        )}
+        job['pending_callback'].update(
+            excerpt=payload.get('excerpt') or '',
+            needs_confirm_unarchive=row['status'] == 'dead_letter' and (bool(payload.get('needs_confirm_unarchive'))
+                or row['wait_reason'] == 'archived_needs_confirm'),
+            needs_confirm_restore_worktree=row['status'] == 'dead_letter' and (bool(payload.get('needs_confirm_restore_worktree'))
+                or row['wait_reason'] == 'worktree_cleaned_needs_confirm'),
+            feishu_notify_status=payload.get('feishu_notify_status'),
+        )
+
+
+def get_callback_event(event_id):
+    with _connection() as conn:
+        return _find_callback(conn, event_id) if conn is not None else None
+
+
+def list_callback_events(*, status=None):
+    with _connection() as conn:
+        if conn is None:
+            return []
+        sql = 'SELECT * FROM schedule_callback_outbox'
+        args = ()
+        if status is not None:
+            sql += ' WHERE status=?'
+            args = (status,)
+        return [_callback_event(row) for row in conn.execute(sql + ' ORDER BY created_at, event_id', args)]
+
+
+def enqueue_watch_callback(job_id, *, run_id, trigger, target_session_id, payload,
+                           terminal_status='completed', final_error=None, now=None):
+    _check_job_id(job_id)
+    _session_id(target_session_id, 'target_session_id')
+    _choose(terminal_status, ('completed', 'paused_error'), 'terminal_status')
+    now = _now(now)
+    with _connection(write=True) as conn:
+        job = _find_job(conn, job_id, required=False)
+        run = _find_run(conn, run_id, required=False)
+        if (not job or job['job_kind'] != 'async_watch' or job['status'] != 'active' or not run
+                or run['job_id'] != job_id or run['status'] != 'running' or run['watch_trigger']):
+            return None
+        chain = _chain(conn, job['root_run_id'])
+        remaining = chain['remaining_wakeups']
+        reserved = conn.execute("SELECT COUNT(*) FROM schedule_callback_outbox WHERE root_run_id=? "
+                                "AND status IN ('pending','delivering','dead_letter')", (job['root_run_id'],)).fetchone()[0]
+        expired = now >= chain['expires_at']
+        if remaining <= reserved:
+            fields = (_exhausted_probe_fields(job, run_id, final_error) if terminal_status == 'paused_error'
+                      else _watch_limit_fields(job, 'limit_expired' if expired else 'limit_wakeups'))
+            _update(conn, 'schedule_jobs', 'job_id', job_id, dict(fields, updated_at=now))
+            return None
+        if expired or now >= job['expires_at']:
+            trigger = 'expired' if expired or remaining <= 1 else 'stage_expired'
+            terminal_status, final_error = 'completed', None
+        elif trigger == 'expired':
+            return None  # concurrent extension won
+        body = dict(payload, terminal_status=terminal_status, final_error=final_error)
+        event_id = 'wevt_' + secrets.token_hex(8)
+        _insert(conn, 'schedule_callback_outbox', dict(
+            event_id=event_id, idempotency_key=f'{job_id}:{run_id}:{trigger}', job_id=job_id, run_id=run_id,
+            root_run_id=job['root_run_id'], trigger=trigger, target_session_id=target_session_id,
+            payload_json=json.dumps(body, ensure_ascii=False), status='pending',
+            next_attempt_at=now, created_at=now, updated_at=now,
+        ))
+        _update(conn, 'schedule_jobs', 'job_id', job_id, dict(
+            status='callback_pending', enabled=False, next_run_at=None, updated_at=now, last_error=final_error,
+        ))
+        _update(conn, 'schedule_runs', 'run_id', run_id, dict(
+            watch_trigger=trigger, triggered_condition=trigger != 'probe_error',
+        ))
+        return _find_job(conn, job_id), _find_callback(conn, event_id)
+
+
+def claim_due_callback_events(now, *, session_id=None):
+    with _connection(write=True) as conn:
+        sql = "SELECT event_id FROM schedule_callback_outbox WHERE status='pending'"
+        args = []
+        if session_id is None:
+            sql += ' AND (next_attempt_at IS NULL OR next_attempt_at<=?)'
+            args.append(now)
+        else:
+            sql += " AND target_session_id=? AND wait_reason='session_busy'"
+            args.append(session_id)
+        sql += " AND EXISTS (SELECT 1 FROM schedule_jobs j WHERE j.job_id=schedule_callback_outbox.job_id AND j.status='callback_pending') ORDER BY created_at"
+        ids = [row['event_id'] for row in conn.execute(sql, args)]
+        for event_id in ids:
+            _update(conn, 'schedule_callback_outbox', 'event_id', event_id, dict(status='delivering', updated_at=now))
+        return [_find_callback(conn, eid) for eid in ids]
+
+
+def claim_callback_event(event_id, *, now=None):
+    now = _now(now)
+    with _connection(write=True) as conn:
+        changed = conn.execute("""UPDATE schedule_callback_outbox SET status='delivering', updated_at=?
+            WHERE event_id=? AND status='pending' AND (next_attempt_at IS NULL OR next_attempt_at<=?)
+            AND EXISTS (SELECT 1 FROM schedule_jobs j WHERE j.job_id=schedule_callback_outbox.job_id
+                        AND j.status='callback_pending')""", (now, event_id, now)).rowcount
+        return _find_callback(conn, event_id) if changed else None
+
+
+def reset_inflight_callback_events(*, now=None):
+    now = _now(now)
+    with _connection(write=True) as conn:
+        return conn.execute("""UPDATE schedule_callback_outbox SET status='pending', next_attempt_at=?, updated_at=?
+            WHERE status='delivering'""", (now, now)).rowcount
+
+
+def ack_watch_callback(event_id, *, target_session_id, request_id, now=None):
+    _session_id(target_session_id, 'target_session_id')
+    _required_text(request_id, 'request_id', maximum=256)
+    now = _now(now)
+    with _connection(write=True) as conn:
+        event = _find_callback(conn, event_id)
+        if not event:
+            return None
+        job = _find_job(conn, event['job_id'], required=False)
+        if not job:
+            return None
+        if event['status'] == 'delivered':
+            return job, event
+        reserved_run = _find_run(conn, event['run_id'])
+        canceled_after_admission = (event['status'] == 'canceled' and reserved_run['status'] == 'running'
+                                   and reserved_run.get('request_id') == request_id and bool(request_id))
+        if not canceled_after_admission and (event['status'] not in ('delivering', 'pending') or job['status'] != 'callback_pending'):
+            return None
+        chain = _chain(conn, job['root_run_id'])
+        final_error = event['payload'].get('final_error')
+        changes = dict(status='completed', enabled=False, next_run_at=None, updated_at=now,
+                       wakeup_count=job['wakeup_count'] + 1, last_error=None)
+        if now >= chain['expires_at'] or chain['remaining_wakeups'] <= 1:
+            changes.update(_watch_limit_fields(job, 'limit_expired' if now >= chain['expires_at'] else 'limit_wakeups'))
+        elif event['trigger'] == 'probe_error':
+            changes.update(_probe_pause_fields(job, final_error))
+            changes['consecutive_failures'] = job['consecutive_failures'] + 1
+        if canceled_after_admission:
+            changes.update(status=job['status'], watch_meta_json=json.dumps(job['watch_meta'], ensure_ascii=False))
+        if event['payload'].get('legacy_budget_consumed'):
+            changes['wakeup_count'] = job['wakeup_count']
+        _update(conn, 'schedule_jobs', 'job_id', job['job_id'], changes)
+        if not event['payload'].get('legacy_budget_consumed'):
+            conn.execute('UPDATE schedule_watch_chains SET wakeup_count=wakeup_count+1 WHERE root_run_id=?',
+                         (job['root_run_id'],))
+        _update(conn, 'schedule_callback_outbox', 'event_id', event_id, dict(
+            status='delivered', delivered_request_id=request_id, delivered_session_id=target_session_id,
+            delivered_at=now, updated_at=now, wait_reason='', last_error=None, next_attempt_at=None,
+        ))
+        _update(conn, 'schedule_runs', 'run_id', event['run_id'], dict(target_session_id=target_session_id,
+                request_id=request_id))
+        # Commit run settlement in the same transaction as consumption. A crash cannot leave an acked run running.
+        run = _find_run(conn, event['run_id'])
+        if run['status'] == 'running':
+            _update(conn, 'schedule_runs', 'run_id', run['run_id'], dict(
+                status='failed' if event['trigger'] == 'probe_error' else 'succeeded',
+                finished_at=now, duration_ms=max(0, round((now-run['started_at'])*1000)),
+                error=final_error, notify_status='suppressed_acked',
+            ))
+            _update(conn, 'schedule_jobs', 'job_id', job['job_id'], dict(
+                last_run_at=run['started_at'], last_run_status='failed' if event['trigger'] == 'probe_error' else 'succeeded'))
+        return _find_job(conn, job['job_id']), _find_callback(conn, event_id)
+
+
+def defer_watch_callback(event_id, *, wait_reason, next_attempt_at, error=None, increment_attempt=True, now=None):
+    now = _now(now)
+    with _connection(write=True) as conn:
+        event = _find_callback(conn, event_id)
+        if not event or event['status'] != 'delivering':
+            return None
+        increment_attempt = increment_attempt and wait_reason != 'session_busy'
+        attempts = event['attempt_count'] + int(increment_attempt)
+        exhausted = increment_attempt and attempts >= event['max_attempts']
+        _update(conn, 'schedule_callback_outbox', 'event_id', event_id, dict(
+            status='dead_letter' if exhausted else 'pending',
+            wait_reason='retry_exhausted' if exhausted else wait_reason,
+            next_attempt_at=None if exhausted else next_attempt_at, last_error=error,
+            attempt_count=attempts, updated_at=now,
+        ))
+        if error:
+            _update(conn, 'schedule_jobs', 'job_id', event['job_id'], dict(last_error=error, updated_at=now))
+        return _find_callback(conn, event_id)
+
+
+def dead_letter_watch_callback(event_id, *, wait_reason, error, now=None, feishu_notify_status=None):
+    now = _now(now)
+    with _connection(write=True) as conn:
+        event = _find_callback(conn, event_id)
+        if not event or event['status'] in ('delivered', 'canceled'):
+            return None
+        body = event['payload']
+        if feishu_notify_status is not None:
+            body['feishu_notify_status'] = feishu_notify_status
+        _update(conn, 'schedule_callback_outbox', 'event_id', event_id, dict(
+            status='dead_letter', wait_reason=wait_reason, last_error=error, next_attempt_at=None, updated_at=now,
+            payload_json=json.dumps(body, ensure_ascii=False),
+        ))
+        _update(conn, 'schedule_jobs', 'job_id', event['job_id'], dict(
+            status='callback_pending', enabled=False, next_run_at=None, last_error=error, updated_at=now,
+        ))
+        return _find_callback(conn, event_id)
+
+
+def rearm_watch_callback(job_id, *, allow_unarchive=False, allow_restore_worktree=False, now=None):
+    if type(allow_unarchive) is not bool or type(allow_restore_worktree) is not bool:
+        raise ScheduleValidationError('恢复确认必须为布尔值')
+    now = _now(now)
+    with _connection(write=True) as conn:
+        job = _find_job(conn, job_id)
+        event = _latest_callback(conn, job_id)
+        if job['status'] != 'callback_pending' or not event or event['status'] not in ('dead_letter', 'pending'):
+            raise ScheduleValidationError('当前守望没有可重投的回调', status=409)
+        body = dict(event['payload'])
+        body.update(allow_unarchive=bool(body.get('allow_unarchive')) or allow_unarchive,
+                    allow_restore_worktree=bool(body.get('allow_restore_worktree')) or allow_restore_worktree)
+        for key in ('needs_confirm_unarchive', 'needs_confirm_restore_worktree'):
+            body.pop(key, None)
+        _update(conn, 'schedule_callback_outbox', 'event_id', event['event_id'], dict(
+            status='pending', attempt_count=0, next_attempt_at=now, wait_reason='', last_error=None,
+            payload_json=json.dumps(body, ensure_ascii=False), updated_at=now,
+            delivered_request_id=None, delivered_session_id=None,
+        ))
+        _update(conn, 'schedule_runs', 'run_id', event['run_id'], dict(request_id=None))
+        _update(conn, 'schedule_jobs', 'job_id', job_id, dict(last_error=None, updated_at=now))
+        return _find_job(conn, job_id), _find_callback(conn, event['event_id'])
+
+
+def transfer_watch_callback_target(job_id, *, target_session_id=None, new_session_config=None, now=None):
+    now = _now(now)
+    if target_session_id:
+        _session_id(target_session_id, 'target_session_id')
+    with _connection(write=True) as conn:
+        job = _find_job(conn, job_id)
+        event = _latest_callback(conn, job_id)
+        if job['status'] != 'callback_pending' or not event or event['status'] not in ('dead_letter', 'pending'):
+            raise ScheduleValidationError('当前回调不可转交', status=409)
+        body = dict(event['payload'], allow_unarchive=False, allow_restore_worktree=False)
+        body.pop('needs_confirm_unarchive', None)
+        body.pop('needs_confirm_restore_worktree', None)
+        body.pop('new_session_config', None)
+        body.pop('new_session_launch_id', None)
+        body.pop('new_session_launch_started_at', None)
+        if new_session_config:
+            body['new_session_config'] = new_session_config
+        _update(conn, 'schedule_callback_outbox', 'event_id', event['event_id'], dict(
+            target_session_id=target_session_id or event['target_session_id'],
+            payload_json=json.dumps(body, ensure_ascii=False), status='pending', attempt_count=0,
+            wait_reason='', last_error=None, next_attempt_at=now, updated_at=now,
+            delivered_request_id=None, delivered_session_id=None,
+        ))
+        _update(conn, 'schedule_runs', 'run_id', event['run_id'], dict(request_id=None))
+        _update(conn, 'schedule_jobs', 'job_id', job_id, dict(last_error=None, updated_at=now))
+        return _find_job(conn, job_id), _find_callback(conn, event['event_id'])
+
+
+def _cancel_job_callbacks(conn, job_id, now, reason):
+    return conn.execute("""UPDATE schedule_callback_outbox SET status='canceled', wait_reason=?, updated_at=?,
+        next_attempt_at=NULL WHERE job_id=? AND status IN ('pending','delivering','dead_letter')""",
+        (reason, now, job_id)).rowcount
+
+
+def cancel_job_callbacks(job_id, *, reason='paused_or_deleted', now=None):
+    with _connection(write=True) as conn:
+        return _cancel_job_callbacks(conn, job_id, _now(now), reason)
+
+
+def update_callback_payload(event_id, fields):
+    with _connection(write=True) as conn:
+        event = _find_callback(conn, event_id)
+        if not event or event['status'] not in ('pending', 'delivering', 'dead_letter'):
+            return event
+        body = dict(event['payload'], **fields)
+        _update(conn, 'schedule_callback_outbox', 'event_id', event_id,
+                dict(payload_json=json.dumps(body, ensure_ascii=False)))
+        return _find_callback(conn, event_id)
+
+
+def defer_transient_watch_probe(job_id, *, next_run_at, now):
+    with _connection(write=True) as conn:
+        job = _find_job(conn, job_id, required=False)
+        if job and job['job_kind'] == 'async_watch' and job['status'] == 'active':
+            _update(conn, 'schedule_jobs', 'job_id', job_id, dict(
+                next_run_at=min(next_run_at, job['expires_at']), updated_at=now,
+            ))
+
+
+def set_callback_target(event_id, target_session_id):
+    with _connection(write=True) as conn:
+        conn.execute("UPDATE schedule_callback_outbox SET target_session_id=? WHERE event_id=? AND status='delivering'",
+                     (target_session_id, event_id))
+
+
+
+def adopt_legacy_watch_callback(job_id, *, run_id, target_session_id, payload, now=None):
+    """Migrate a pre-outbox, already-consumed callback without consuming its budget twice."""
+    now = _now(now)
+    with _connection(write=True) as conn:
+        job, run = _find_job(conn, job_id), _find_run(conn, run_id)
+        if (job['job_kind'] != 'async_watch' or run['status'] != 'running' or not run['watch_trigger']
+                or job['status'] == 'callback_pending' or job['status'] == 'paused' and not is_watch_parked(job)):
+            return None
+        event_id = 'wevt_' + secrets.token_hex(8)
+        _insert(conn, 'schedule_callback_outbox', dict(
+            event_id=event_id, idempotency_key=f"{job_id}:{run_id}:{run['watch_trigger']}", job_id=job_id,
+            run_id=run_id, root_run_id=job['root_run_id'], trigger=run['watch_trigger'],
+            target_session_id=target_session_id, status='pending', next_attempt_at=now, created_at=now, updated_at=now,
+            payload_json=json.dumps(dict(payload, legacy_budget_consumed=True, final_error=run.get('error')), ensure_ascii=False),
+        ))
+        _update(conn, 'schedule_jobs', 'job_id', job_id, dict(status='callback_pending', enabled=False, next_run_at=None))
+        return _find_job(conn, job_id), _find_callback(conn, event_id)

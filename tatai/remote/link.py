@@ -537,7 +537,7 @@ class RelayLink:
         self.dials += 1
         kwargs = dict(compression=None, max_size=MAX_ENVELOPE_SIZE, ping_interval=None, open_timeout=None,
                       close_timeout=3, max_queue=64, user_agent_header='tatai-agent', proxy=self._proxy,
-                      logger=_WS_LOGGER)
+                      logger=_WS_LOGGER, additional_headers={'X-Tower-Broker': '1'})
         if self._ssl is not None:
             kwargs['ssl'] = self._ssl
         try:

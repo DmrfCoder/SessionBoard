@@ -727,7 +727,7 @@ test('relay transport end to end: responses, abort, uploads, event streams, imag
   connection.start(record.agentId);
   const first = await early;
   assert.equal(connection.status.state, 'connected');
-  assert.equal(connection.status.protocolVersion, 2);
+  assert.equal(connection.status.protocolVersion, 3);
   assert.deepEqual([connection.status.agentOnline, connection.status.agentName, connection.status.session], [true, 'Test Mac', 1]);
   assert.deepEqual(seen.slice(0, 2), ['connecting:', 'connected:']);
 

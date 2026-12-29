@@ -869,24 +869,147 @@ def _is_idempotent_current(data_dir, *, expected_release, expected_version, expe
     return {'locator': locator, 'owner': owner}
 
 
-def sync_registered_host_plugins(data_dir, *, plugins_root=None, home=None):
-    """Best-effort synchronization of enabled, project-owned host plugins."""
-    data = Path(data_dir)
-    registration = data / 'antigravity-integration.json'
-    if not registration.is_file():
-        return {}
+def _plugin_path_guard(path, root):
+    """Reject redirected parents and targets before reading or mutating host caches."""
+    path, root = Path(path), Path(root).resolve()
+    if root not in path.parents:
+        raise AppInstallError('Plugin path escapes owned root')
+    for parent in (path, *path.parents):
+        if parent == root:
+            break
+        if parent.is_symlink():
+            raise AppInstallError('Plugin cache contains a symlink')
+
+
+def _exchange_plugin_directories(staged, target):
+    """Atomically exchange two existing directories; never leave the active cache absent."""
+    import ctypes
+    import errno
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == 'darwin':
+        fn = libc.renameatx_np
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        result = fn(-2, os.fsencode(staged), -2, os.fsencode(target), 2)
+    else:
+        fn = libc.renameat2
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        result = fn(-100, os.fsencode(staged), -100, os.fsencode(target), 2)
+    if result:
+        code = ctypes.get_errno() or errno.EIO
+        raise OSError(code, os.strerror(code))
+
+
+def _refresh_host_plugin_cache(source, target, files, home):
+    _plugin_path_guard(target, home)
+    if target.exists() and install.file_manifest(target) == files:
+        return False
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stage = target.with_name('.staging-' + uuid.uuid4().hex)
     try:
-        saved = json.loads(registration.read_text(encoding='utf-8'))
-        if not isinstance(saved, dict) or not saved.get('enabled'):
-            return {}
-        source = Path(plugins_root) if plugins_root is not None else data / 'runtime' / 'plugins'
-        source = source / identity.ANTIGRAVITY_PLUGIN
-        if not source.is_dir():
-            return {'antigravity': {'ok': False, 'synced': False, 'reason': 'missing_package'}}
-        import antigravity_integration
-        return {'antigravity': antigravity_integration.sync_if_stale(data, source=source, home=home)}
-    except Exception as exc:
-        return {'antigravity': {'ok': False, 'synced': False, 'error': str(exc)[:500]}}
+        install.stage_tree(source, stage, files)
+        _plugin_path_guard(target, home)
+        if target.exists():
+            _exchange_plugin_directories(stage, target)
+        else:
+            os.rename(stage, target)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+    return True
+
+
+def _sync_cached_host_plugin(data, plugins_root, home, *, claude=False):
+    name = identity.CLAUDE_PLUGIN if claude else identity.CODEX_PLUGIN
+    marketplace = identity.CLAUDE_MARKETPLACE if claude else identity.CODEX_MARKETPLACE
+    for component in (name, marketplace):
+        if not re.fullmatch(r'[A-Za-z0-9_-]+', component):
+            raise AppInstallError('Invalid owned plugin identity')
+    cache = home / ('.claude' if claude else '.codex') / 'plugins/cache' / marketplace / name
+    _plugin_path_guard(cache, home)
+    registration = home / 'plugins' / name
+    owned = data / 'runtime/plugin-packages' / name
+    registered = False
+    if not claude:
+        _plugin_path_guard(registration.parent, home)
+        if registration.is_symlink():
+            if owned not in registration.resolve().parents:
+                raise AppInstallError('Refusing unrelated plugin registration')
+            registered = True
+        elif registration.exists():
+            raise AppInstallError('Refusing unrelated plugin directory')
+    if not cache.is_dir() and not registered:
+        return {'ok': True, 'synced': False, 'reason': 'not_installed'}
+    source = plugins_root / name
+    if not source.is_dir():
+        return {'ok': False, 'synced': False, 'reason': 'missing_package'}
+    _plugin_path_guard(source, plugins_root)
+    manifest_path = source / ('.claude-plugin' if claude else '.codex-plugin') / 'plugin.json'
+    files = install.file_manifest(source)
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    version = manifest.get('version')
+    if manifest.get('name') != name or not isinstance(version, str) or not re.fullmatch(r'[A-Za-z0-9._-]+', version) or version in {'.', '..'}:
+        raise AppInstallError('Invalid owned plugin manifest')
+    targets = []
+    if cache.is_dir():
+        for child in cache.iterdir():
+            if child.name.startswith('.'):
+                continue
+            _plugin_path_guard(child, home)
+            if child.is_dir():
+                targets.append(child)
+    if not claude and not targets:
+        targets.append(cache / version)
+    # Validate all targets before publishing any update.
+    for target in targets:
+        _plugin_path_guard(target, home)
+        install.file_manifest(target) if target.exists() else None
+    synced = False
+    if not claude:
+        snapshot = owned / install.manifest_hash(files)
+        _plugin_path_guard(snapshot, data)
+        install.stage_tree(source, snapshot, files)
+    for target in targets:
+        synced = _refresh_host_plugin_cache(source, target, files, home) or synced
+    if not claude and (not registered or registration.resolve() != snapshot):
+        registration.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temporary = registration.with_name('.' + name + '.' + uuid.uuid4().hex)
+        try:
+            temporary.symlink_to(snapshot, target_is_directory=True)
+            os.replace(temporary, registration)
+        finally:
+            if temporary.is_symlink():
+                temporary.unlink()
+        synced = True
+    return {'ok': True, 'synced': synced}
+
+
+def sync_registered_host_plugins(data_dir, *, plugins_root=None, home=None):
+    """Best-effort synchronization only of already installed, project-owned host plugins."""
+    data = Path(data_dir).resolve()
+    home = Path(home).resolve() if home is not None else Path.home().resolve()
+    root = Path(plugins_root).resolve() if plugins_root is not None else data / 'runtime/plugins'
+    result = {}
+    for host in ('codex', 'claude'):
+        try:
+            outcome = _sync_cached_host_plugin(data, root, home, claude=host == 'claude')
+            if outcome.get('reason') != 'not_installed':
+                result[host] = outcome
+        except Exception as exc:
+            result[host] = {'ok': False, 'synced': False, 'error': str(exc)[:500]}
+    registration = data / 'antigravity-integration.json'
+    if registration.is_file():
+        try:
+            saved = json.loads(registration.read_text(encoding='utf-8'))
+            if isinstance(saved, dict) and saved.get('enabled'):
+                source = root / identity.ANTIGRAVITY_PLUGIN
+                if not source.is_dir():
+                    result['antigravity'] = {'ok': False, 'synced': False, 'reason': 'missing_package'}
+                else:
+                    import antigravity_integration
+                    result['antigravity'] = antigravity_integration.sync_if_stale(data, source=source, home=home)
+        except Exception as exc:
+            result['antigravity'] = {'ok': False, 'synced': False, 'error': str(exc)[:500]}
+    return result
 
 
 def install_or_upgrade_from_bundle(

@@ -41,7 +41,7 @@ watch --name "等待目标会话收口" --session-id <原会话UUID> --watch-ses
 
 已授权任务推进中及无人值守触发回合的异步守望免弹窗，无需再次请求人工授权。守望单阶段默认 4 小时、整链默认 8 小时、默认最多 8 次模型唤醒（硬顶 20 次），链路共享预算不得绕过；长任务过夜档可按需用 `--chain-ttl` 申请最高 24 小时，单段 `--ttl` 硬顶也为 24 小时。未指定整链窗口且单段超过 8 小时时，整链默认自动拉齐到单段窗口。进入新阶段可在整链剩余额度内自动获得新单段等待窗口；原地无进展连续续等，条件/观测守望达 2 次、定时接力达 3 次时自动停靠熔断。达到整链上限或唤醒预算耗尽时，最后一次唤醒要求汇报并进入停靠态，等待人工续期，不得换根绕过预算。轻量条件检查未命中不唤醒模型。普通定时任务的派生限制仍保留。
 
-外部平台异步作业（Hive/Spark/TQS/Aeolus/CI/云真机等）首选 `--condition observe` 状态观测模式。探针只查询状态并输出 `{"state": "...", "detail": "..."}`：离散状态放 `state`，进度、耗时放 `detail`，勿硬编码 `SUCCESS|FAILED` 终态列表。`exit 0` 表示成功取得当前状态；查询、鉴权或解析失败直接非 0 退出并透传 stderr。Tower 本地缓存已确认运行态，仅出现未缓存新态时调用极轻语义裁判；裁判不可用且状态离开基线时采用失败安全兜底唤醒，受唤醒预算限制。
+外部平台异步作业（Hive/Spark/TQS/Aeolus/CI/云真机等）（包括工单、审批、查询、构建）标准使用 `--condition observe` 状态观测模式。探针只查询状态并输出 `{"state": "...", "detail": "..."}`：离散状态放 `state`，进度、耗时放 `detail`，勿硬编码 `SUCCESS|FAILED` 终态列表。`exit 0` 表示成功取得当前状态；查询、鉴权或解析失败直接非 0 退出并透传 stderr。Tower 本地缓存已确认运行态，出现未缓存新态或已缓存运行态详情连续 12 次且至少 30 分钟冻结时调用极轻语义裁判；停滞复核按输出阶段重置额度，裁判不可用不消耗有效裁决额度，按 5 分钟冷却重试并有界兜底唤醒；裁判不可用且状态离开基线时采用失败安全兜底唤醒，受唤醒预算限制。
 
 ```sh
 watch --name "外部查询状态观测" --session-id <UUID> --external-ids "已有任务ID" --script-type py --script-file /absolute/observe.py --condition observe --every 2m --prompt "复用已有任务取结果，禁止重提" --ttl 4h --chain-ttl 8h --max-wakeups 8
@@ -56,7 +56,7 @@ Shell 探针也会静态拦截 `2>/dev/null`、`&>/dev/null`、`2>&-` 等吞错�
 条件模式默认做语法校验与单次试跑预检，失败或已就绪会拒绝注册；确需跳过试跑可传 `--no-preflight`（静态语法校验仍保留）。严禁吞掉子进程 `stderr`：使用 `capture_output=True` 时须读取并透传至 `sys.stderr`，避免将执行故障误报为等待。
 
 ```sh
-watch --name "查询结果守望" --session-id <UUID> --summary "等待已提交查询" --external-ids "3047674,3047679" --script-type py --script-file /absolute/check.py --every 2m --condition exit_zero --prompt "复用已有查询 ID 拉取结果并汇总，禁止重提 SQL" --dedupe-key query-result --ttl 4h --chain-ttl 8h --max-wakeups 8
+watch --name "本地结果文件守望" --session-id <UUID> --summary "等待本地结果文件" --script-type py --script-file /absolute/check.py --every 2m --condition exit_zero --prompt "读取已生成的本地文件并汇总" --dedupe-key query-result --ttl 4h --chain-ttl 8h --max-wakeups 8
 ```
 
 兜底有界接力（仅当状态必须借助浏览器、MCP 或模型判断时使用）：
@@ -72,3 +72,15 @@ watch --name "查询结果复查" --session-id <UUID> --summary "复查已有查
 自动继承 `TOWER_SCHEDULE_ROOT_RUN_ID`、`TOWER_SCHEDULE_SPAWN_DEPTH`、`TOWER_SCHEDULE_JOB_ID`、`TOWER_SCHEDULE_RUN_ID`；环境因果链根优先于显式根标识，不得用新根逃逸预算。可用 `list --job-kind async_watch --root-run-id <root_run_id>` 查看链路。
 
 普通人工追问不会自动暂停活跃守望，入口会附带 `<tower-async-watch-status>` 活跃守望快照交由主模型自主决策：与守望对应的外部作业无关、仅提问讨论或只需了解现状时不要修改守望；若本轮将提前执行守望后续动作、提前收尾或取消/替换对应外部作业，须先调用 `delete <job_id>` 注销守望（仅中途干预且后续仍需继续等待时用 `pause <job_id>` 暂停，已暂停且确认需续等时用 `resume <job_id>` 恢复）并核对回执；多 Agent 协同由主控在派单第一步统筹落实。暂停或注销会自动作废尚未投递的排队唤醒并退回未消耗的唤醒预算。仅手动点击「停止」按钮会由入口直接暂停关联守望并作废排队唤醒。
+
+## 回调待处理与可靠恢复
+
+守望命中先持久化结果事件，进入 `callback_pending`，目标会话接单或入队确认后才核销；不会等待业务跑完或因业务耗时而强杀回合。会话忙碌会排队，瞬态故障有界退避重试；检查点、归档、已回收工作区或重试耗尽进入死信，仍保留 `callback_pending`。看板未读与待处理卡是无条件兜底，飞书仅为可选尽力通知。
+
+先读 `get <job_id> --format json` 的待投递结果与原因，核实外部真实状态，禁止重新提交外部副作用。经用户明确确认后可操作：
+
+- 重投：`redeliver <job_id>`。归档会话需明确确认并加 `--allow-unarchive`；恢复已回收工作区需明确确认并加 `--allow-restore-worktree`，自动回调绝不擅自恢复。
+- 转交已有会话：`transfer <job_id> --target-session-id <UUID>`。
+- 转交新会话：`transfer <job_id> --new-session --host codex --cwd /absolute/project`（host/cwd 可选，仅用于新会话）。
+
+恢复仅重投同一结果事件，不能盲重做外部提交；不得自动切换到未经可用性、权限合规与同会话幂等验证的备用宿主或通道。每次操作后核对 API 真实回执。

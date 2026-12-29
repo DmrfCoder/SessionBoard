@@ -4,7 +4,7 @@ web/src/relay/constants.js mirrors every value here; keep the two in sync.
 """
 
 PROTOCOL_VERSION = 1
-SUPPORTED_VERSIONS = (2, 1)
+SUPPORTED_VERSIONS = (3, 2, 1)
 ENVELOPE_VERSION = 1
 
 # Domain separation. Every label below is ASCII and is never reused across purposes.
@@ -153,6 +153,16 @@ class EnvelopeType:
     CLIENT_DATA = 0x42
     CLIENT_OPEN_SLUG = 0x43
     CLIENT_SLUG_OPENED = 0x44
+    BROKER_CAP = 0x50
+    BROKER_GRANT = 0x51
+    BROKER_PUB = 0x52
+    BROKER_PURGE = 0x53
+    BROKER_DEMAND = 0x54
+    BROKER_PULL = 0x55
+    BROKER_PULL_ERR = 0x56
+    CLIENT_BROKER_SUB = 0x58
+    CLIENT_BROKER_DATA = 0x59
+    CLIENT_BROKER_SYNC = 0x5A
 
 
 class MuxType:
@@ -162,6 +172,7 @@ class MuxType:
     PING = 0x03
     PONG = 0x04
     WINDOW = 0x05
+    CHANNEL_KEY = 0x06
     REQUEST = 0x10
     RESPONSE = 0x11
     DATA = 0x12
@@ -216,3 +227,41 @@ class ErrorCode:
 
 
 ERROR_NAMES = {value: name.lower() for name, value in vars(ErrorCode).items() if name.isupper()}
+
+
+# Broker v1: opaque channel/topic identifiers and bounded ciphertext chunks.
+BROKER_CHANNEL_ID_SIZE = 16
+BROKER_TOPIC_ID_SIZE = 16
+MAX_BROKER_CHUNK_BYTES = 15360
+MAX_BROKER_OBJECT_BYTES = 4 * 1024 * 1024
+MAX_BROKER_DEMAND_TOPICS = 512
+
+
+class BrokerKind:
+    SNAPSHOT = 1
+    DELTA = 2
+    CACHE_OBJ = 3
+
+
+class BrokerScope:
+    OWNER = 1
+    SHARE = 2
+
+
+class BrokerSubFlags:
+    SUBSCRIBE = 0x01
+    UNSUBSCRIBE = 0x02
+    FETCH_ONCE = 0x04
+
+
+class BrokerGrantFlags:
+    READ = 0x01
+    REVOKE = 0x02
+
+
+class BrokerStatus:
+    UP_TO_DATE = 0
+    SENT = 200
+    FORBIDDEN = 403
+    NOT_FOUND = 404
+    MISS_TIMEOUT = 503

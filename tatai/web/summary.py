@@ -211,6 +211,13 @@ def _summary_counts(board):
     team_rev = team_rev_fn() if callable(team_rev_fn) else None
     team_summaries = teams.all_team_summaries()
     active_watch_armed = schedule_store.active_watch_armed_times()
+    try:
+        callback_attention_sids = {sid for sid, jobs in schedule_store.list_watches_by_session(include_paused=True).items()
+                                   if any(job.get('status') == 'callback_pending' for job in jobs)}
+    except Exception:
+        callback_attention_sids = set()
+    active_watch_armed = {sid: stamp for sid, stamp in active_watch_armed.items()
+                          if sid not in callback_attention_sids}
     _, deployments, children, integrators, conflicts, _ = worktree_view_snapshot(board)
     integrator_runs = {
         item['session_id']: run_sid for item in integrators
@@ -267,13 +274,13 @@ def _summary_counts(board):
         memory_rev, team_rev, team_summaries if team_rev is None else id(team_summaries),
         (wt_gen, conflicts, integrators, hidden_deploys, deploy_views, integrator_runs, integrator_child_rows),
         pending_approval_sids, (c_questions, a_questions), child_ids, hidden_team_workers, followups, booted_at,
-        tuple(sorted(active_watch_armed.items())),
+        tuple(sorted(active_watch_armed.items())), tuple(sorted(callback_attention_sids)),
     )
     dependencies = {
         'child_ids': child_ids, 'hidden_team_workers': hidden_team_workers, 'hidden_deploys': hidden_deploys,
         'conflicts': conflicts, 'deploy_views': deploy_views, 'c_questions': c_questions, 'a_questions': a_questions,
         'followups': followups, 'pending_approval_sids': pending_approval_sids, 'team_summaries': team_summaries,
-        'active_watch_armed': active_watch_armed,
+        'active_watch_armed': active_watch_armed, 'callback_attention_sids': frozenset(callback_attention_sids),
     }
     row_revision_fn = getattr(board, 'session_row_revisions', None)
     cacheable = (memory_rev is not None and callable(row_revision_fn)
@@ -398,8 +405,9 @@ def _count_summary_rows(board, items, **dependencies):
 def _summary_row_contribution(board, item, *, child_ids, hidden_team_workers, hidden_deploys, rollout_paths,
                               conflicts, deploy_views, archived_map, c_waits, a_waits, c_questions, a_questions,
                               followups, pending_approval_sids, team_summaries, read_markers, active_watch_armed,
-                              integrator_runs, integrator_child_rows):
+                              integrator_runs, integrator_child_rows, callback_attention_sids=frozenset()):
     import observed_sessions
+    from tatai.core import teams
     from tatai.web.handlers import worktree
 
     sid = item.get('session_id')
@@ -426,7 +434,9 @@ def _summary_row_contribution(board, item, *, child_ids, hidden_team_workers, hi
     status = item.get('status')
     is_running = status in RUNNING_SESSION_STATUSES
     if board_archived(item, archived_map.get(sid)):
-        return (0, 0, 0, 0, 0, 0, 0, provider, is_running)
+        # Attention is not permission to restore an archived session.
+        attention = sid in callback_attention_sids
+        return (0, attention, attention, 0, 0, 0, attention, provider, is_running)
 
     has_q = False
     needs_approval = bool(item.get('needs_approval'))
@@ -450,7 +460,8 @@ def _summary_row_contribution(board, item, *, child_ids, hidden_team_workers, hi
                        or child.get('awaiting_question') or child.get('awaiting') == 'question')
     needs_input = needs_input or has_q
     needs_approval = needs_approval or sid in pending_approval_sids
-    needs_action = needs_input or needs_approval
+    callback_attention = sid in callback_attention_sids
+    needs_action = needs_input or needs_approval or callback_attention
 
     team = (team_summaries.get(sid) or {}).get('public') or item.get('team')
     needs_ruling = False
@@ -459,21 +470,22 @@ def _summary_row_contribution(board, item, *, child_ids, hidden_team_workers, hi
             if status == 'running':
                 status = 'completed'
             needs_ruling = (team.get('final_gate_state') or {}).get('status') == 'fuse_warning'
-        needs_input = needs_input or bool(team.get('checkpoint'))
+        needs_input = needs_input or teams.checkpoint_requires_human(team.get('checkpoint'))
 
     awaiting = item.get('awaiting')
     needs_approval = needs_approval or int(item.get('pending_approvals') or 0) > 0
-    needs_human = needs_ruling or needs_approval or needs_input or awaiting or item.get('last_error')
+    needs_human = callback_attention or needs_ruling or needs_approval or needs_input or awaiting or item.get('last_error')
     is_unread = worktree.business_session_unread(
         item, read_markers.get(sid, 0), status=status,
         watch_armed_at=active_watch_armed.get(sid), team=team, needs_human=bool(needs_human),
     )
+    is_unread = is_unread or callback_attention
     is_pending = (
         needs_ruling or needs_approval or has_q or awaiting == 'question'
         or (provider == 'antigravity' and status == 'running' and item.get('desktop_awaiting_question'))
         or (status == 'running' and needs_input)
     )
-    active = not is_pending and (
+    active = not callback_attention and not is_pending and (
         status in ('running', 'launching') or bool(item.get('is_draft_creating'))
         or worktree.session_background_executing(
             dict(item, status=status, team=team), active_watch=sid in active_watch_armed,
@@ -528,7 +540,7 @@ def build_summary(board):
     try:
         schedules = schedule_store.summary_counts()
     except Exception:
-        schedules = {'active': 0, 'paused': 0, 'paused_error': 0, 'running': 0}
+        schedules = {'active': 0, 'paused': 0, 'paused_error': 0, 'callback_pending': 0, 'running': 0}
 
     return {
         'running_count': running_count,

@@ -1929,6 +1929,7 @@ class Board(ThreadingHTTPServer):
         if ignored_removed:
             return
         if event in {'task_complete', 'turn_aborted'}:
+            self.notify_scheduler_session_idle(session_id)
             if not is_deploy_report:
                 wake_worktree_waiters(self)
             if not (waiting_for_deploy or waiting_for_watch or repeated_completion) and not team_orchestrator.is_team_run_active(session_id):
@@ -2118,6 +2119,8 @@ class Board(ThreadingHTTPServer):
                 )
             except (sqlite3.Error, OSError):
                 pass
+        if status in {'completed', 'failed', 'canceled'}:
+            self.notify_scheduler_session_idle(session_id)
         if dispatch_queued_next:
             threading.Thread(target=dispatch_ready_cli_followups, args=(self,), daemon=True).start()
         if stats_path:
@@ -2284,8 +2287,48 @@ class Board(ThreadingHTTPServer):
             self._event_full_dirty = False
         return changes
 
-    def bump_event_seq(self, sid=None, *, sids=None, wake_watcher=True):
+    def register_event_listener(self, callback):
+        """Coalesced notifications run on a daemon, never on a board mutation thread."""
+        with self.events:
+            listeners = vars(self).setdefault('_event_listeners', set())
+            listeners.add(callback)
+            thread = getattr(self, '_event_listener_thread', None)
+            if thread is None or not thread.is_alive():
+                self._event_listener_pending = False
+                self._event_listener_sids = set()
+                self._event_listener_all = False
+                self._event_listener_thread = threading.Thread(target=self._dispatch_event_listeners,
+                                                               name='board-event-listeners', daemon=True)
+                self._event_listener_thread.start()
+
+    def unregister_event_listener(self, callback):
+        with self.events:
+            getattr(self, '_event_listeners', set()).discard(callback)
+            self.events.notify_all()
+
+    def _dispatch_event_listeners(self):
+        while True:
+            with self.events:
+                while self._event_listeners and not self._event_listener_pending:
+                    self.events.wait()
+                if not self._event_listeners:
+                    self._event_listener_thread = None
+                    return
+                listeners = tuple(self._event_listeners)
+                changed = None if self._event_listener_all else frozenset(self._event_listener_sids)
+                self._event_listener_pending = False
+                self._event_listener_all = False
+                self._event_listener_sids.clear()
+            for callback in listeners:
+                try:
+                    callback(changed)
+                except Exception:
+                    _LOG.exception('board event listener failed')
+
+    def bump_event_seq(self, sid=None, *, sids=None, changed_sids=None, wake_watcher=True):
         """Publish a change to SSE and optionally invalidate the signature watcher."""
+        if changed_sids is not None:
+            sids = changed_sids
         scope_sids = (frozenset(sids) if sids is not None else None) or (frozenset({sid}) if sid else None)
         wake = getattr(self, 'event_wake', None) if wake_watcher else None
         if wake is not None and scope_sids is not None:
@@ -2297,6 +2340,12 @@ class Board(ThreadingHTTPServer):
                 log = self._event_change_log = deque(maxlen=128)
             self.event_seq += 1
             log.append((self.event_seq, scope_sids))
+            if getattr(self, '_event_listeners', None):
+                self._event_listener_pending = True
+                if scope_sids is None:
+                    self._event_listener_all = True
+                else:
+                    self._event_listener_sids.update(scope_sids)
             self.events.notify_all()
         if wake is not None and scope_sids is None:
             wake.set()
@@ -2657,6 +2706,16 @@ class Board(ThreadingHTTPServer):
 
     # The permission hook uses this view without starting or creating a scheduler.
     schedule_engine = scheduler
+
+    def notify_scheduler_session_idle(self, sid):
+        """Signal a started scheduler only; a host hook must never create the scheduler."""
+        engine = getattr(self, '_scheduler', None)
+        notify = getattr(engine, 'notify_session_idle', None)
+        if callable(notify):
+            try:
+                notify(sid)
+            except Exception:
+                pass
 
     def scheduler_engine(self):
         with self._scheduler_lock:

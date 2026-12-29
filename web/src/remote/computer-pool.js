@@ -350,6 +350,7 @@ export function createComputerPool({
     source.onmessage = (event) => {
       if (entry.eventSource !== source) return;
       markLive();
+      updateBrokerMetrics(entry);
       const dot = event.data.lastIndexOf('.');
       const suffix = event.data.slice(dot + 1);
       const seq = dot >= 0 && /^\d+$/.test(suffix) ? Number(suffix) : NaN;
@@ -464,7 +465,20 @@ export function createComputerPool({
     entry.knownComputersBody = '';
   }
 
+  function updateBrokerMetrics(entry) {
+    const broker = entry.connection?.broker;
+    if (!broker?.hasGrant() || !broker.isTopicLive('board:summary')) return false;
+    const data = broker.getCachedJson('board:summary');
+    if (!data) return false;
+    const unread = data.unread_count ?? 0, pending = data.pending_count ?? data.needs_action_count ?? 0;
+    reportMetrics(entry.id, {total: data.total_count ?? 0,
+      running: data.active_running_count ?? data.running_count ?? 0, unread, pending,
+      attention: data.attention_count ?? unread + pending});
+    return true;
+  }
+
   function probeBackgroundEntry(entry, {force = false} = {}) {
+    if (!backgroundProbesPaused && doc?.visibilityState !== 'hidden' && updateBrokerMetrics(entry)) return;
     const eligible = () => entry && entries.get(entry.id) === entry && entry.id !== activeId
       && entry.connection?.status?.state === 'connected'
       && entry.eventsLive !== true

@@ -4,7 +4,7 @@ import re
 
 from .constants import (ErrorCode, FLAG_END_STREAM, MAX_HEADER_NAME, MAX_HEADER_VALUE, MAX_HEADERS, MAX_PATH_BYTES,
                         MAX_RECORD_PLAINTEXT, MAX_STREAM_ID, MAX_WINDOW, METHOD_NAMES, METHODS, MuxType, PING_SIZE,
-                        request_headers_for, response_headers_for)
+                        request_headers_for, response_headers_for, BrokerScope, BrokerGrantFlags)
 from .errors import RelayProtocolError
 from .wire import Reader, name_field, read_name, u8, u16, u32, u64
 
@@ -19,7 +19,8 @@ class Frame:
     """A decoded frame. Only the attributes relevant to ``type`` are meaningful."""
 
     __slots__ = ('type', 'stream_id', 'code', 'payload', 'increment', 'method', 'path', 'headers', 'body_length',
-                 'status', 'end_stream', 'data', 'max_streams', 'heartbeat', 'agent_time_ms', 'agent_name')
+                 'status', 'end_stream', 'data', 'max_streams', 'heartbeat', 'agent_time_ms', 'agent_name',
+                 'scope', 'channel_id', 'key_epoch', 'channel_key', 'flags')
 
     def __init__(self, type_, stream_id, **fields):
         self.type = type_
@@ -136,7 +137,7 @@ def parse_frame(data, version=1):
     reader = Reader(data)
     type_ = reader.u8()
     stream_id = reader.u32()
-    connection_level = type_ in (MuxType.ACCEPT, MuxType.CLOSE, MuxType.PING, MuxType.PONG)
+    connection_level = type_ in (MuxType.ACCEPT, MuxType.CLOSE, MuxType.PING, MuxType.PONG, MuxType.CHANNEL_KEY)
     if connection_level and stream_id != 0:
         raise _protocol_error('connection frame on a stream')
     if type_ in (MuxType.REQUEST, MuxType.RESPONSE, MuxType.DATA, MuxType.CANCEL) and stream_id == 0:
@@ -148,6 +149,16 @@ def parse_frame(data, version=1):
             raise _protocol_error('invalid session parameters')
         frame = Frame(type_, 0, max_streams=max_streams, heartbeat=heartbeat, agent_time_ms=agent_time_ms,
                       agent_name=agent_name)
+    elif type_ == MuxType.CHANNEL_KEY:
+        if version < 3:
+            raise _protocol_error('channel key requires v3')
+        scope = reader.u8()
+        if scope not in (BrokerScope.OWNER, BrokerScope.SHARE):
+            raise _protocol_error('invalid broker scope')
+        frame = Frame(type_, 0, scope=scope, channel_id=reader.take(16), key_epoch=reader.u64(),
+                      channel_key=reader.take(32), flags=reader.u8())
+        if frame.flags not in (BrokerGrantFlags.READ, BrokerGrantFlags.REVOKE):
+            raise _protocol_error('invalid broker grant flags')
     elif type_ in (MuxType.CLOSE, MuxType.CANCEL):
         frame = Frame(type_, stream_id, code=reader.u16())
     elif type_ in (MuxType.PING, MuxType.PONG):
@@ -179,3 +190,14 @@ def parse_frame(data, version=1):
         raise _protocol_error('unknown frame type')
     reader.end()
     return frame
+
+
+def encode_channel_key(scope, channel_id, key_epoch, channel_key, flags=BrokerGrantFlags.READ, version=3):
+    if version < 3 or scope not in (BrokerScope.OWNER, BrokerScope.SHARE):
+        raise ValueError('channel key requires v3 and a valid scope')
+    if flags not in (BrokerGrantFlags.READ, BrokerGrantFlags.REVOKE):
+        raise ValueError('invalid broker grant flags')
+    if len(channel_id) != 16 or len(channel_key) != 32:
+        raise ValueError('invalid channel id/key size')
+    return (_head(MuxType.CHANNEL_KEY, 0) + u8(scope) + bytes(channel_id) + u64(key_epoch)
+            + bytes(channel_key) + u8(flags))

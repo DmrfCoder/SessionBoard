@@ -10,12 +10,23 @@ from pathlib import Path
 OBSERVE_CONDITION = 'observe'
 OBSERVE_MAX_JUDGE_CALLS = 6
 OBSERVE_MAX_RUNNING_STATES = 16
-OBSERVE_JUDGE_TIMEOUT = 20.0
+OBSERVE_JUDGE_PER_ROUTE_TIMEOUT = 25.0
+OBSERVE_JUDGE_TIMEOUT = 60.0
 OBSERVE_APP_TITLE = 'tower-watch-judge-probe'
 STAGNANT_CHECK_THRESHOLD = 12
 STAGNANT_MIN_SECONDS = 1200.0
 STAGNANT_MAX_JUDGE_CALLS = 3
 STAGNANT_MAX_VERIFIED_HASHES = 8
+STAGNANT_RETRY_COOLDOWN = 300.0
+STAGNANT_MAX_UNAVAILABLE_CALLS = 3
+STAGNANT_MAX_UNAVAILABLE_AFTER_CHANGE = 2
+OBSERVE_STAGNANT_CHECK_THRESHOLD = 12
+OBSERVE_STAGNANT_MIN_SECONDS = 1800.0
+STAGNANT_META_KEYS = (
+    'stagnant_hash', 'stagnant_judge_calls', 'stagnant_unavailable_calls',
+    'stagnant_last_checked_at', 'stagnant_verified_hashes', 'stagnant_last_verdict',
+    'stagnant_last_reason', 'baseline_output_hash', 'baseline_stage_key', 'last_stage_key',
+)
 _VERDICTS = ('running', 'terminal', 'probe_error')
 OBSERVE_JUDGE_SCHEMA = {
     'type': 'object',
@@ -324,13 +335,13 @@ def judge_observation(context: dict, *, cwd: str = '', timeout: float = OBSERVE_
     prompt = f'{_JUDGE_INSTRUCTION}\n\n<observation-data>\n{data}\n</observation-data>'
     error = '没有可用的守望裁判'
     deadline = time.monotonic() + timeout
-    for index, target in enumerate(targets):
+    for target in targets:
         _check_stopped(stop_event)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return {'ok': False, 'error': '守望裁判超时'}
-        # Leave part of the deadline available to later routes if a candidate times out.
-        attempt_timeout = remaining / 2 if index + 1 < len(targets) else remaining
+        # Give each route a usable independent window within the total deadline.
+        attempt_timeout = min(OBSERVE_JUDGE_PER_ROUTE_TIMEOUT, timeout, remaining)
         try:
             answer = runner(
                 target, cwd, prompt, output_schema=OBSERVE_JUDGE_SCHEMA, timeout=attempt_timeout,
@@ -353,7 +364,7 @@ def judge_observation(context: dict, *, cwd: str = '', timeout: float = OBSERVE_
 
 
 def evaluate_observation_transition(job: dict, observation: dict, *, judge_fn, cwd: str = '',
-                                    is_preflight: bool = False, stop_event=None) -> dict:
+                                    is_preflight: bool = False, stop_event=None, now=None) -> dict:
     """Return an action and metadata delta for the caller to persist together."""
     _check_stopped(stop_event)
     meta = job.get('watch_meta') or {}
@@ -383,6 +394,33 @@ def evaluate_observation_transition(job: dict, observation: dict, *, judge_fn, c
         return outcome(action, verdict, reason, error)
 
     if state in running:
+        now_ts = time.time() if now is None else float(now)
+        digest = output_digest(observation['observation_text'])
+        last_change_at = meta.get('last_change_at')
+        frozen = (
+            not is_preflight and digest
+            and digest not in (meta.get('stagnant_verified_hashes') or ())
+            and int(meta.get('unchanged_checks') or 0) >= OBSERVE_STAGNANT_CHECK_THRESHOLD
+            and isinstance(last_change_at, (int, float))
+            and now_ts - float(last_change_at) >= OBSERVE_STAGNANT_MIN_SECONDS
+            and _stagnant_quota_ready(meta, digest, now_ts)
+        )
+        if frozen:
+            result = _judge_stagnant(
+                job, observation['observation_text'], digest, now=now_ts,
+                judge_fn=judge_fn, cwd=cwd, stop_event=stop_event,
+                mode='observe_stagnant_recheck',
+            )
+            updates.update(result['meta_updates'])
+            judge_called = result['judge_called']
+            verdict = result['verdict']
+            if verdict == 'stagnant_terminal':
+                return decide('wake', 'terminal', result['reason'])
+            if verdict == 'stagnant_probe_error':
+                return decide('probe_error', 'probe_error', result['reason'], result['reason'])
+            if verdict == 'stagnant_fallback_wake':
+                return decide('wake', 'fallback_wake', result['reason'])
+            return decide('wait', verdict, result['reason'])
         return decide('wait', 'running')
     if state == last_state and last_verdict == 'probe_error':
         return outcome('probe_error', 'probe_error', last_reason, last_reason or '观测探针异常')
@@ -444,57 +482,94 @@ def output_digest(text: str) -> str:
     return hashlib.sha256(normalized.encode('utf-8')).hexdigest()[:16]
 
 
+def extract_stage_signature(text: str) -> str:
+    """Normalize only discrete stage fields, ignoring unrelated progress detail."""
+    candidates = [text] + list(reversed(text.splitlines()))
+    for candidate in candidates:
+        try:
+            value = json.loads(candidate)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(value, dict):
+            continue
+        fields = {key: value[key] for key in
+                  ('current_stage', 'stage', 'phase', 'status', 'state', 'stages') if key in value}
+        if not fields:
+            return ''
+
+        def normalize(item):
+            if isinstance(item, str):
+                return ' '.join(item.split()).casefold()
+            if isinstance(item, dict):
+                return {key: normalize(val) for key, val in item.items()}
+            if isinstance(item, list):
+                return [normalize(val) for val in item]
+            return item
+
+        return json.dumps(normalize(fields), ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return ''
+
+
+def is_transient_probe_error(exit_code, stdout_tail='', stderr_tail='', error='') -> bool:
+    """Classify transport failures conservatively; deterministic errors win."""
+    text = '\n'.join(str(value or '') for value in (stdout_tail, stderr_tail, error))
+    if re.search(
+        r'SyntaxError|IndentationError|NameError|ImportError|ModuleNotFoundError|TypeError|'
+        r'ValueError|FileNotFoundError|PermissionError|Authentication failed|Ticket expired|'
+        r'Kerberos|command not found|TOWER_PROBE_ERROR', text, re.IGNORECASE,
+    ):
+        return False
+    return bool(re.search(
+        r'connection timed out|banner exchange|connection reset|connection refused|'
+        r'connection closed by|temporary failure in name resolution|TimeoutExpired|'
+        r'托管脚本执行超时|could not resolve host|HTTP[^\n]{0,30}\b(?:429|5\d\d)\b|'
+        r'rate[ -]?limit|too many requests', text, re.IGNORECASE,
+    ))
+
+
+def _stagnant_quota_ready(meta, digest, now):
+    if digest in (meta.get('stagnant_verified_hashes') or ()):
+        return False
+    if meta.get('stagnant_hash') != digest:
+        return True
+    if int(meta.get('stagnant_judge_calls') or 0) >= STAGNANT_MAX_JUDGE_CALLS:
+        return False
+    checked = meta.get('stagnant_last_checked_at')
+    return checked is None or now - float(checked) >= STAGNANT_RETRY_COOLDOWN
+
+
 def should_check_stagnant(job: dict, *, now: float) -> bool:
-    """Check whether a predicate script watch has been outputting identical waiting text long enough to sanity-check."""
+    """Each distinct output gets its own stagnant-check quota and cooldown."""
     if (not isinstance(job, dict) or job.get('job_kind') != 'async_watch'
             or job.get('target_kind') != 'script_check'
             or (job.get('target_config') or {}).get('condition') == OBSERVE_CONDITION):
         return False
     meta = job.get('watch_meta') or {}
     digest = meta.get('last_output_hash') or ''
-    if not digest:
-        return False
-    unchanged = int(meta.get('unchanged_checks') or 0)
     last_change_at = meta.get('last_change_at')
-    if unchanged < STAGNANT_CHECK_THRESHOLD or not isinstance(last_change_at, (int, float)):
-        return False
-    if (now - float(last_change_at)) < STAGNANT_MIN_SECONDS:
-        return False
-    verified = meta.get('stagnant_verified_hashes') or ()
-    if digest in verified:
-        return False
-    if int(meta.get('stagnant_judge_calls') or 0) >= STAGNANT_MAX_JUDGE_CALLS:
-        return False
-    return True
+    return bool(digest and int(meta.get('unchanged_checks') or 0) >= STAGNANT_CHECK_THRESHOLD
+                and isinstance(last_change_at, (int, float))
+                and now - float(last_change_at) >= STAGNANT_MIN_SECONDS
+                and _stagnant_quota_ready(meta, digest, now))
 
 
-def evaluate_stagnant_predicate(job: dict, excerpt: str, *, now: float, judge_fn,
-                                cwd: str = '', stop_event=None) -> dict:
-    """Run a one-shot semantic sanity check on a stagnant predicate watch output."""
-    _check_stopped(stop_event)
+def _judge_stagnant(job, excerpt, digest, *, now, judge_fn, cwd, stop_event, mode):
     meta = job.get('watch_meta') or {}
-    digest = output_digest(excerpt)
-    if not digest or not should_check_stagnant(job, now=now):
-        return {'action': 'wait', 'verdict': None, 'reason': '', 'error': None,
-                'judge_called': False, 'meta_updates': {}}
-    calls = int(meta.get('stagnant_judge_calls') or 0)
-    verified = list(meta.get('stagnant_verified_hashes') or ())
-    unchanged = int(meta.get('unchanged_checks') or 0)
-    last_change_at = float(meta.get('last_change_at') or now)
-    updates = {'stagnant_judge_calls': calls + 1}
+    same = meta.get('stagnant_hash') == digest
+    calls = int(meta.get('stagnant_judge_calls') or 0) if same else 0
+    unavailable = int(meta.get('stagnant_unavailable_calls') or 0) if same else 0
+    updates = {'stagnant_hash': digest, 'stagnant_judge_calls': calls,
+               'stagnant_unavailable_calls': unavailable, 'stagnant_last_checked_at': now}
     context = {
-        'mode': 'stagnant_predicate_sanity_check',
-        'name': _text(job.get('name'))[:120],
+        'mode': mode, 'name': _text(job.get('name'))[:120],
         'summary': _text(meta.get('summary'))[:600],
         'next_action': _text(meta.get('next_action'))[:600],
         'external_ids': [_text(value)[:120] for value in (meta.get('external_ids') or ())[:16]],
-        'unchanged_checks': unchanged,
-        'unchanged_seconds': max(0, int(now - last_change_at)),
+        'unchanged_checks': int(meta.get('unchanged_checks') or 0),
+        'unchanged_seconds': max(0, int(now - float(meta.get('last_change_at', now)))),
         'observation_text': _text(excerpt)[:2400],
-        'note': (
-            '该布尔探针已连续多次输出完全相同内容且未命中退出条件。请根据输出文本判断目标作业是否仍在运行'
-            '（running），或其实已经空闲/完成/阻塞只是探针条件可能写错（terminal），或输出本身表示探针故障（probe_error）。'
-        ),
+        'note': '探针输出或已缓存运行态的详情长期完全不变，请复核是否仍在运行（running），'
+                '或已完成/阻塞而条件写错（terminal），或探针故障（probe_error）。',
     }
     try:
         result = judge_fn(context, cwd=cwd, stop_event=stop_event)
@@ -504,22 +579,39 @@ def evaluate_stagnant_predicate(job: dict, excerpt: str, *, now: float, judge_fn
         result = {'ok': False, 'error': str(exc)}
     _check_stopped(stop_event)
     verdict = result.get('verdict') if isinstance(result, dict) and result.get('ok') else None
-    if verdict == 'running':
-        verified = (verified + [digest])[-STAGNANT_MAX_VERIFIED_HASHES:]
-        updates.update(
-            stagnant_verified_hashes=verified,
-            stagnant_last_verdict='running',
-            stagnant_last_reason=_text(result.get('reason'))[:400],
-        )
-        return {'action': 'wait', 'verdict': 'running', 'reason': updates['stagnant_last_reason'],
-                'error': None, 'judge_called': True, 'meta_updates': updates}
-    if verdict in ('terminal', 'probe_error'):
-        reason = _text(result.get('reason'))[:400] or '探针输出长期未变化，语义复核判定目标可能已结束或条件异常'
-        mapped = 'stagnant_terminal' if verdict == 'terminal' else 'stagnant_probe_error'
-        updates.update(stagnant_last_verdict=mapped, stagnant_last_reason=reason)
-        return {'action': 'wake', 'verdict': mapped, 'reason': reason,
-                'error': None, 'judge_called': True, 'meta_updates': updates}
-    failure = _text(result.get('error'))[:400] if isinstance(result, dict) else '守望裁判暂不可用'
-    updates.update(stagnant_last_verdict='judge_unavailable', stagnant_last_reason=failure)
-    return {'action': 'wait', 'verdict': 'judge_unavailable', 'reason': failure,
-            'error': None, 'judge_called': True, 'meta_updates': updates}
+    action = 'wait'
+    if verdict in _VERDICTS:
+        updates.update(stagnant_judge_calls=calls + 1, stagnant_unavailable_calls=0)
+        reason = _text(result.get('reason'))[:400]
+        if verdict == 'running':
+            verified = list(meta.get('stagnant_verified_hashes') or ())
+            updates['stagnant_verified_hashes'] = (verified + [digest])[-STAGNANT_MAX_VERIFIED_HASHES:]
+        else:
+            action = 'wake'
+            verdict = 'stagnant_' + verdict
+            reason = reason or '探针输出长期未变化，语义复核判定目标可能已结束或条件异常'
+    else:
+        unavailable += 1
+        updates['stagnant_unavailable_calls'] = unavailable
+        changed = meta.get('baseline_output_hash') and meta['baseline_output_hash'] != digest
+        limit = STAGNANT_MAX_UNAVAILABLE_AFTER_CHANGE if changed else STAGNANT_MAX_UNAVAILABLE_CALLS
+        reason = (_text(result.get('error'))[:400] if isinstance(result, dict) else '') or '守望裁判暂不可用'
+        verdict = 'judge_unavailable'
+        if unavailable >= limit:
+            action, verdict = 'wake', 'stagnant_fallback_wake'
+            reason = '探针长期停滞且裁判连续不可用，触发失败安全唤醒，请原会话核对外部进度与守望条件。' + reason
+    updates.update(stagnant_last_verdict=verdict, stagnant_last_reason=reason)
+    return {'action': action, 'verdict': verdict, 'reason': reason, 'error': None,
+            'judge_called': True, 'meta_updates': updates}
+
+
+def evaluate_stagnant_predicate(job: dict, excerpt: str, *, now: float, judge_fn,
+                                cwd: str = '', stop_event=None) -> dict:
+    _check_stopped(stop_event)
+    digest = output_digest(excerpt)
+    check_job = dict(job, watch_meta=dict(job.get('watch_meta') or {}, last_output_hash=digest))
+    if not digest or not should_check_stagnant(check_job, now=now):
+        return {'action': 'wait', 'verdict': None, 'reason': '', 'error': None,
+                'judge_called': False, 'meta_updates': {}}
+    return _judge_stagnant(job, excerpt, digest, now=now, judge_fn=judge_fn, cwd=cwd,
+                           stop_event=stop_event, mode='stagnant_predicate_sanity_check')

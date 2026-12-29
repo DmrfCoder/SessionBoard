@@ -48,6 +48,69 @@ SAMPLE_SID = '0f8fad5b-d9cb-469f-a165-70867728950e'
 
 
 class PeerLocalAttentionTest(unittest.TestCase):
+    def test_auto_resume_checkpoints_do_not_count_as_cross_device_attention(self):
+        from tatai.core import teams
+        from tatai.remote.peer_hub import _session_metrics
+        from tatai.web import routes, summary
+        from tatai.web.handlers import worktree
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(paths, 'DATA_DIR', Path(tmp)):
+            for kind, human in (('service_restart', False), ('desktop_question_resume', False),
+                                ('design_confirm', True), ('recovery_human_verify', True)):
+                with self.subTest(kind=kind):
+                    team = {'enabled': True, 'status': 'paused_checkpoint', 'checkpoint': {'kind': kind}}
+                    task = {'session_id': SAMPLE_SID, 'provider': 'codex', 'status': 'completed',
+                            'observed_by_board': True, 'team': team, 'last_activity_at': 1}
+                    board = SimpleNamespace(sessions={SAMPLE_SID: task}, lock=threading.RLock(),
+                                            read_markers={}, followups={}, rollout_paths={})
+                    handler = peer_handlers.PeerHandlers()
+                    handler.server = board
+                    with (
+                        patch.object(teams, 'all_team_summaries', return_value={SAMPLE_SID: {'public': team}}),
+                        patch.object(worktree, 'conflict_records', return_value={}),
+                        patch.object(worktree, 'deployment_records', return_value={}),
+                        patch.object(peer_handlers.schedule_store, 'active_watch_armed_times', return_value={}),
+                    ):
+                        counts = handler._local_computer_info()
+                    self.assertEqual(counts['attentionCount'], int(human))
+                    self.assertEqual(counts['pendingCount'], 0)
+                    self.assertEqual(_session_metrics(task)[4], human)
+                    self.assertIs(worktree._business_session_needs_human(task, team), human)
+                    from tatai.hosts.codex import watch as codex_watch
+                    unread_task = dict(task, worktree_deploy_running=True, app_unread=False)
+                    unread_board = SimpleNamespace(sessions={SAMPLE_SID: unread_task}, lock=threading.RLock(),
+                                                   read_markers={}, followups={})
+                    with (
+                        patch.object(worktree, 'deployment_records', return_value={SAMPLE_SID: {}}),
+                        patch.object(worktree, 'handoff_completion_suppressed', return_value=True),
+                        patch.object(codex_watch, 'persist_observed'),
+                    ):
+                        codex_watch.sync_codex_app_unread(unread_board, {
+                            'electron-thread-read-state-v1': {'unreadByIdentity': {'owner': {'local': [SAMPLE_SID]}}},
+                        })
+                    self.assertEqual(unread_task['app_unread'], human)
+                    contribution = summary._summary_row_contribution(
+                        board, task, child_ids=set(), hidden_team_workers=set(), hidden_deploys=set(),
+                        rollout_paths={}, conflicts={}, deploy_views={}, archived_map={},
+                        c_waits=None, a_waits=None, c_questions=set(), a_questions=set(),
+                        followups={}, pending_approval_sids=set(), team_summaries={}, read_markers={},
+                        active_watch_armed={}, integrator_runs={}, integrator_child_rows={},
+                    )
+                    self.assertEqual(contribution[6], human)
+                    agy_task = dict(task, provider='antigravity', needs_input=True)
+                    routes._apply_session_questions(agy_task, None, None, include_questions=False)
+                    self.assertEqual(agy_task['needs_input'], human)
+                    with (
+                        patch.object(teams, 'runtime_flags', return_value=(frozenset({SAMPLE_SID}), frozenset(), {})),
+                        patch.object(teams, 'all_hidden_worker_session_ids', return_value=set()),
+                        patch.object(teams, 'all_team_summaries', return_value={SAMPLE_SID: {
+                            'public': team, 'enabled': True, 'worker_sids': (),
+                            'coordinator_worker_sid': None, 'coordinator_role_id': None,
+                        }}),
+                    ):
+                        rows = routes._session_summary_rows(board, is_local=True, slim=True, project_roots={})
+                    self.assertEqual(bool(rows[0].get('needs_input')), human)
+
     def test_peer_event_history_evicts_oldest_without_a_removal(self):
         board = SimpleNamespace(events=threading.Condition(), peer_event_seq=0, peer_event_snapshots={})
         for i in range(65):

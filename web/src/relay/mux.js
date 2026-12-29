@@ -1,6 +1,7 @@
 // Codec for the multiplexing frames carried inside encrypted records (mirrors tatai/remote/mux.py).
 
 import {
+  BrokerScope, BrokerGrantFlags,
   ErrorCode, FLAG_END_STREAM, MAX_HEADER_NAME, MAX_HEADER_VALUE, MAX_HEADERS, MAX_PATH_BYTES, MAX_RECORD_PLAINTEXT,
   MAX_STREAM_ID, MAX_WINDOW, METHOD_NAMES, METHODS, MuxType, PING_SIZE, requestHeadersFor, responseHeadersFor,
 } from './constants.js';
@@ -88,7 +89,7 @@ export function parseFrame(data, version = 1) {
   const reader = new Reader(bytes);
   const type = reader.u8();
   const streamId = reader.u32();
-  if ([MuxType.ACCEPT, MuxType.CLOSE, MuxType.PING, MuxType.PONG].includes(type) && streamId !== 0) throw protocolError('connection frame on a stream');
+  if ([MuxType.ACCEPT, MuxType.CLOSE, MuxType.PING, MuxType.PONG, MuxType.CHANNEL_KEY].includes(type) && streamId !== 0) throw protocolError('connection frame on a stream');
   if ([MuxType.REQUEST, MuxType.RESPONSE, MuxType.DATA, MuxType.CANCEL].includes(type) && streamId === 0) throw protocolError('stream frame on stream 0');
   let frame;
   switch (type) {
@@ -99,6 +100,12 @@ export function parseFrame(data, version = 1) {
       const agentName = readName(reader);
       if (maxStreams < 1 || maxStreams > 256 || heartbeat < 5 || heartbeat > 300) throw protocolError('invalid session parameters');
       frame = { type, streamId, maxStreams, heartbeat, agentTimeMs, agentName };
+      break;
+    }
+    case MuxType.CHANNEL_KEY: {
+      if (version < 3) throw protocolError('channel key requires v3');
+      frame = { type, streamId, scope: reader.u8(), channelId: reader.take(16), keyEpoch: reader.u64(), channelKey: reader.take(32), flags: reader.u8() };
+      checkChannelKey(frame.scope, frame.flags);
       break;
     }
     case MuxType.CLOSE:
@@ -139,4 +146,15 @@ export function parseFrame(data, version = 1) {
   }
   reader.end();
   return frame;
+}
+
+function checkChannelKey(scope, flags) {
+  if (!Object.values(BrokerScope).includes(scope) || !Number.isInteger(flags) || ![BrokerGrantFlags.READ, BrokerGrantFlags.REVOKE].includes(flags)) throw protocolError('invalid channel key');
+}
+export function encodeChannelKey(scope, channelId, keyEpoch, channelKey, flags = BrokerGrantFlags.READ, version = 3) {
+  if (version < 3) throw protocolError('channel key requires v3');
+  checkChannelKey(scope, flags);
+  if (toBytes(channelId).length !== 16 || toBytes(channelKey).length !== 32) throw protocolError('invalid channel key size');
+  if (typeof keyEpoch !== 'bigint' && !Number.isSafeInteger(keyEpoch)) throw protocolError('unsafe epoch');
+  return concat(head(MuxType.CHANNEL_KEY, 0), u8(scope), channelId, u64(keyEpoch), channelKey, u8(flags));
 }

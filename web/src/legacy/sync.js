@@ -2,6 +2,7 @@
 
 // One conversation request at a time, so replies can never land out of order; a request made meanwhile runs right after.
 let messagesInflightTarget=null;
+let recentRemoteMessageRead=null;
 let syncRetryTimer=null,syncRetryDelay=0;
 const SYNC_RETRY_BASE_MS=2000,SYNC_RETRY_MAX_MS=15000;
 
@@ -233,6 +234,13 @@ async function loadMessages(){
       }else cancelMessagePrefetch(inflight);
     }
     if(!data){
+      const stamp=currentTask()?.content_stamp;
+      const quiet=typeof remoteMessageReadIsRecent==='function'
+        ?remoteMessageReadIsRecent(recentRemoteMessageRead,id,stamp,epoch,generation)
+        :!!(stamp&&recentRemoteMessageRead&&recentRemoteMessageRead.id===id&&recentRemoteMessageRead.stamp===stamp
+          &&recentRemoteMessageRead.epoch===epoch&&recentRemoteMessageRead.generation===generation
+          &&Date.now()-recentRemoteMessageRead.at>=0&&Date.now()-recentRemoteMessageRead.at<1500);
+      if(!reloading&&!syncFailed&&isRemoteBoardTransport()&&quiet){finishCachedMessageSync();return}
       const have=fullReload?0:serverMessages.length;
       fullReload=false;
       target.stamp=currentTask()?.content_stamp;
@@ -254,6 +262,7 @@ async function loadMessages(){
       messagesAgain=true;
       return
     }
+    if(isRemoteBoardTransport())recentRemoteMessageRead={id,stamp:target.stamp,epoch,generation,at:Date.now()};
     if(typeof olderMessagesError==='string')olderMessagesError='';
     if(refreshAfterPrefetch)messagesAgain=true;
     const nextWindowStart=messageResponseWindowStart(data,prevWindowStart,prevMessages.length);

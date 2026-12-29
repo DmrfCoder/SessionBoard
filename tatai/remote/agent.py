@@ -15,7 +15,7 @@ import time
 from . import crypto, envelope
 from .constants import (AGENT_LINK_PING_SECONDS, CONFIRMATION_TIMEOUT_SECONDS, DEFAULT_MAX_DEVICES, EnvelopeType,
                         ErrorCode, HANDSHAKE_TIMEOUT_SECONDS, InnerType, MAX_CONFIRMATION_TIMEOUT_SECONDS,
-                        MAX_PAIRING_ATTEMPTS, MAX_PIN_FAILURES, PIN_LOCKOUT_SECONDS, SUPPORTED_VERSIONS)
+                        MAX_PAIRING_ATTEMPTS, MAX_PIN_FAILURES, PIN_LOCKOUT_SECONDS, SUPPORTED_VERSIONS, BrokerGrantFlags)
 from .errors import RelayProtocolError
 from .handshake import AgentHandshake
 from .keys import SystemRandomness
@@ -62,6 +62,26 @@ class MemoryDeviceRegistry:
 
 
 # ----- events ---------------------------------------------------------------------------------------------------
+
+class BrokerReady:
+    def __init__(self, enabled, max_object_bytes=0, max_agent_cache_bytes=0):
+        self.enabled = enabled
+        self.max_object_bytes = max_object_bytes
+        self.max_agent_cache_bytes = max_agent_cache_bytes
+
+
+class BrokerDemandChanged:
+    def __init__(self, channel_id, subscriber_count, topic_ids):
+        self.channel_id = channel_id
+        self.subscriber_count = subscriber_count
+        self.topic_ids = tuple(topic_ids)
+
+
+class BrokerPullRequested:
+    def __init__(self, channel_id, topic_id):
+        self.channel_id = channel_id
+        self.topic_id = topic_id
+
 
 class RelayReady:
     __slots__ = ('max_clients', 'max_devices', 'max_envelope', 'daily_quota_mib')
@@ -125,19 +145,21 @@ class PairingConfirmationEnded:
 
 
 class SessionOpened:
-    __slots__ = ('conn_id', 'device_id')
+    __slots__ = ('conn_id', 'device_id', 'version')
 
-    def __init__(self, conn_id, device_id):
+    def __init__(self, conn_id, device_id, version=1):
         self.conn_id = conn_id
         self.device_id = device_id
+        self.version = version
 
 
 class ShareSessionOpened:
-    __slots__ = ('conn_id', 'share_scope')
+    __slots__ = ('conn_id', 'share_scope', 'version')
 
-    def __init__(self, conn_id, share_scope):
+    def __init__(self, conn_id, share_scope, version=1):
         self.conn_id = conn_id
         self.share_scope = share_scope
+        self.version = version
 
 
 class RemoteRequest:
@@ -237,6 +259,7 @@ class AgentConnector:
         self._events = []
         self._conns = {}
         self._last_data_conn = None
+        self.broker_enabled = False
         self.link_state = 'closed'
         self.require_confirmation = require_confirmation
         self.confirmation_timeout = confirmation_timeout
@@ -252,11 +275,15 @@ class AgentConnector:
         """A new WebSocket to the relay is open; wait for its CHALLENGE."""
         self._drop_all(ErrorCode.SHUTDOWN, by_peer=True)
         self._out = []
+        self.broker_enabled = False
         self.link_state = 'awaiting_challenge'
 
     def link_closed(self):
+        if self.broker_enabled:
+            self._events.append(BrokerReady(False))
         self._drop_all(ErrorCode.SHUTDOWN, by_peer=True)
         self._out = []
+        self.broker_enabled = False
         self.link_state = 'closed'
         return self._take_events()
 
@@ -289,6 +316,7 @@ class AgentConnector:
             self._pin_locked_until = now + PIN_LOCKOUT_SECONDS
 
     def _link_failure(self, code):
+        self.broker_enabled = False
         self.link_state = 'failed'
         self._drop_all(code, by_peer=True)
         self._events.append(LinkFailed(code))
@@ -327,6 +355,18 @@ class AgentConnector:
             pass
         elif self.link_state != 'ready':
             self._link_failure(ErrorCode.UNEXPECTED_MESSAGE)
+        elif kind == EnvelopeType.BROKER_CAP:
+            self.broker_enabled = bool(message.flags & 1)
+            self._events.append(BrokerReady(self.broker_enabled, message.max_object_bytes,
+                                            message.max_agent_cache_bytes))
+        elif kind in (EnvelopeType.BROKER_DEMAND, EnvelopeType.BROKER_PULL):
+            if not self.broker_enabled:
+                self._link_failure(ErrorCode.UNEXPECTED_MESSAGE)
+            elif kind == EnvelopeType.BROKER_DEMAND:
+                self._events.append(BrokerDemandChanged(message.channel_id, message.subscriber_count,
+                                                        message.topic_ids))
+            else:
+                self._events.append(BrokerPullRequested(message.channel_id, message.topic_id))
         elif kind == EnvelopeType.CONN_OPEN:
             if message.conn_id in self._conns:
                 self._link_failure(ErrorCode.PROTOCOL_ERROR)
@@ -581,7 +621,7 @@ class AgentConnector:
         conn.phase, conn.phase_started = 'session', now
         self._flush(conn)
         self._mark_ready(conn)
-        self._events.append(SessionOpened(conn.id, conn.device_id))
+        self._events.append(SessionOpened(conn.id, conn.device_id, conn.session.version))
 
     def _start_share_auth(self, conn, payload, now):
         if self.share_store is None:
@@ -629,7 +669,7 @@ class AgentConnector:
         conn.phase, conn.phase_started = 'session', now
         self._flush(conn)
         self._mark_ready(conn)
-        self._events.append(ShareSessionOpened(conn.id, conn.share_scope))
+        self._events.append(ShareSessionOpened(conn.id, conn.share_scope, conn.session.version))
 
     def _on_session_events(self, conn, events):
         for event in events:
@@ -720,6 +760,52 @@ class AgentConnector:
         if conn is None or conn.session is None or not conn.session.is_open:
             return None
         return conn.session
+
+    def session_version(self, conn_id):
+        session = self._session(conn_id)
+        return session.version if session else None
+
+    def active_owner_conn_ids(self):
+        return tuple(c.id for c in self._conns.values()
+                     if c.share_scope is None and c.device_id is not None and self._session(c.id))
+
+    def active_share_conn_ids(self, share_id=None):
+        return tuple(c.id for c in self._conns.values() if c.share_scope is not None
+                     and (share_id is None or c.share_scope.share_id == share_id) and self._session(c.id))
+
+    def grant_broker_channel(self, conn_id, channel_id, flags=BrokerGrantFlags.READ):
+        if not self.broker_enabled or (self.session_version(conn_id) or 0) < 3:
+            return False
+        self._out.append(envelope.encode_broker_grant(conn_id, channel_id, flags))
+        return True
+
+    def send_channel_key(self, conn_id, scope, channel_id, key_epoch, channel_key, flags=BrokerGrantFlags.READ):
+        session = self._session(conn_id)
+        if not self.broker_enabled or session is None or session.version < 3:
+            return False
+        session.send_channel_key(scope, channel_id, key_epoch, channel_key, flags)
+        return True
+
+    def send_broker_pub(self, channel_id, topic_id, seq, key_epoch, kind, blob):
+        from .broker_crypto import split_broker_chunks
+        if not self.broker_enabled or self.link_state != 'ready':
+            return False
+        chunks = split_broker_chunks(blob)
+        self._out.extend(envelope.encode_broker_pub(channel_id, topic_id, seq, key_epoch, kind, idx,
+                                                   len(chunks), chunk) for idx, chunk in enumerate(chunks))
+        return True
+
+    def send_broker_purge(self, channel_id, topic_id=bytes(16)):
+        if not self.broker_enabled:
+            return False
+        self._out.append(envelope.encode_broker_purge(channel_id, topic_id))
+        return True
+
+    def send_broker_pull_err(self, channel_id, topic_id, code):
+        if not self.broker_enabled:
+            return False
+        self._out.append(envelope.encode_broker_pull_err(channel_id, topic_id, code))
+        return True
 
     def respond(self, conn_id, stream_id, status, headers=(), end_stream=False):
         session = self._session(conn_id)

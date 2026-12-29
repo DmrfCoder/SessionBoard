@@ -66,11 +66,24 @@ def channel_prompt_cache_ttl_secs(host: str, model: str = '') -> float:
     return 600.0
 
 
+AUTO_RESUME_CHECKPOINT_KINDS = frozenset({'service_restart', 'desktop_question_resume'})
+
+
+def is_auto_resume_checkpoint(checkpoint) -> bool:
+    """Whether a checkpoint is a transient system pause that resumes automatically."""
+    return isinstance(checkpoint, dict) and checkpoint.get('kind') in AUTO_RESUME_CHECKPOINT_KINDS
+
+
+def checkpoint_requires_human(checkpoint) -> bool:
+    """Preserve legacy/manual checkpoints while excluding automatic recovery pauses."""
+    return bool(checkpoint) and not is_auto_resume_checkpoint(checkpoint)
+
+
 VALID_HOSTS = ('codex', 'claude', 'antigravity')
 VALID_HARNESS = ('auto', 'app', 'cli')
 VALID_PERMISSION_MODES = ('read_only', 'standard', 'write')
 VALID_TEAM_MODES = ('dynamic', 'pipeline')
-COMPACT_PROMPT_RULES_VERSION = '5'
+COMPACT_PROMPT_RULES_VERSION = '6'
 COMPACT_VISUAL_RULES_VERSION = '1'
 _COMPACT_SCHEDULE_WATCH_RULE = (
     '定时/巡检用 tower-schedule 回传 job_id，禁自建 launchd/crontab；超过 3 分钟长作业先用 '
@@ -81,7 +94,7 @@ _COMPACT_FRONTLINE_BOUNDARY_RULE = (
     '一线边界：纯提问只答禁擅改；仅直办轻问答、只读查证与单模块小修；凡新方案、架构/机制重构、跨模块或多路编码，严禁自出方案，轻查取证后直接派单升级架构总控。'
 )
 _COMPACT_DESIGN_CONFIRM_RULE = (
-    '方案边界：纯提问/探讨先答禁擅改部署；明确指令直推验收；扩范围、高危或多方案取舍用结构化确认工具暂停。'
+    '方案边界：纯提问先答禁擅改；已授权任务自主拍板直推验收，禁反复确认；仅明令先审、物理前提或永久不可逆破坏暂停。'
 )
 _COMPACT_COORD_GOVERNANCE_RULE = (
     '梯队红线：第一性原理治本禁补丁掩盖；常规单测/小改/运维交低阶；摸底合并为 1–2 次批量只读，大范围派低阶并发；'
@@ -94,9 +107,10 @@ _COMPACT_REVIEW_FOCUS_RULE = (
 _COMPACT_WORKER_VERIFY_LOG_RULE = (
     '验证与日志：同类读查与改码合并批量完成，避免单文件碎步多轮往返；按工单档位最小跑测（禁小改跑全量）；'
     '测试用摘要参数，长日志与真机 logcat 先写临时文件再抽关键片段。'
+    '工单已承载用户授权，范围内直接闭环，禁中途二次索要确认。'
 )
 _COMPACT_OPERATOR_FALLBACK_RULE = (
-    '浏览器兜底：优先内置浏览器，异常时自动降级独立临时目录无头浏览器完成校验与截图落盘，不得直接放弃。'
+    '执行与浏览器：工单已承载用户授权，范围内桌面/浏览器/终端操作直接闭环，禁二次索要确认或复读口令；Web 优先内置浏览器，异常降级临时目录无头浏览器截图落盘。'
 )
 _COMPACT_NON_INTERACTIVE_WORKFLOW_RULE = (
     '直通边界：由编排驱动，外部工作流一律直通，禁问卷、弹窗与 sleep 空等。'
@@ -2100,14 +2114,16 @@ def _clean_aiden_only_config(config, *, preset_id=''):
     if isinstance(overrides, dict):
         clean_policy(overrides.get('channel_policy'))
         by_id = {r.get('id'): r for r in roles if isinstance(r, dict)}
-        for rid, changes in (overrides.get('roles') or {}).items():
-            if not isinstance(changes, dict):
-                continue
-            combined = dict(by_id.get(rid, {}), **changes, id=rid)
-            upgraded = _clean_aiden_only_config({'id': pid, 'roles': [combined]})['roles'][0]
-            for key in ('model', 'model_provider', 'codex_profile', 'host', 'harness', 'fallback_channels'):
-                if key in upgraded and (key in changes or upgraded.get(key) != combined.get(key)):
-                    changes[key] = upgraded[key]
+        role_overrides = overrides.get('roles')
+        if isinstance(role_overrides, dict):
+            for rid, changes in role_overrides.items():
+                if not isinstance(changes, dict):
+                    continue
+                combined = {**(by_id.get(rid) or {}), **changes, 'id': rid}
+                upgraded = _clean_aiden_only_config({'id': pid, 'roles': [combined]})['roles'][0]
+                for key in ('model', 'model_provider', 'codex_profile', 'host', 'harness', 'fallback_channels'):
+                    if key in upgraded and (key in changes or upgraded.get(key) != combined.get(key)):
+                        changes[key] = upgraded[key]
         for key in ('final_gate', 'research_route'):
             if legacy_target(overrides.get(key)):
                 overrides[key].update(model='', model_provider='', codex_profile='', host='codex', harness='cli')
@@ -3173,8 +3189,12 @@ def company_channel_on_unavailable(team_cfg):
     return team_channel_policy(team_cfg)['on_unavailable']
 
 
+def is_operator_role_id(role_id):
+    return isinstance(role_id, str) and bool(role_id.strip()) and base_role_id(role_id.strip()) in _OPERATOR_ROLE_IDS
+
+
 def is_operator_role(role):
-    return isinstance(role, Mapping) and base_role_id(str(role.get('id') or '').strip()) in _OPERATOR_ROLE_IDS
+    return isinstance(role, Mapping) and is_operator_role_id(role.get('id'))
 
 
 def allows_operator_personal_app(team_cfg):
@@ -5204,9 +5224,13 @@ def resolve_worker_session_origin(worker_sid, data_dir=None):
             return None
         try:
             row = conn.execute(
-                'SELECT root_session_id, role_id, updated_at FROM team_workers WHERE worker_session_id=? '
-                'UNION ALL SELECT root_session_id, role_id, updated_at FROM team_worker_history '
-                'WHERE worker_session_id=? ORDER BY updated_at DESC LIMIT 1', (worker_sid, worker_sid),
+                'SELECT root_session_id, role_id, updated_at, '
+                'CASE WHEN worker_session_id=? THEN 0 ELSE 1 END AS match_rank FROM team_workers '
+                'WHERE worker_session_id=? OR native_session_id=? '
+                'UNION ALL SELECT root_session_id, role_id, updated_at, '
+                'CASE WHEN worker_session_id=? THEN 0 ELSE 1 END AS match_rank FROM team_worker_history '
+                'WHERE worker_session_id=? OR native_session_id=? '
+                'ORDER BY match_rank ASC, updated_at DESC LIMIT 1', (worker_sid,) * 6,
             ).fetchone()
             return {'root_session_id': row['root_session_id'], 'role_id': row['role_id']} if row else None
         finally:
@@ -8226,10 +8250,10 @@ def build_worker_prompt_with_delta(
     has_ledger = bool(ledger and (ledger['items'] or ledger['pending_messages']))
     if has_ledger:
         parts.insert(1, goal_ledger.format_prompt_block(ledger))
-    else:
-        clean_goal = (user_goal or '').strip()
-        if clean_goal:
-            parts.append(f"本轮用户原始总目标（最高优先级）：\n{clean_goal[:2400]}")
+    # A distilled goal ledger must not hide this turn's concrete approval.
+    clean_goal = (user_goal or '').strip()
+    if clean_goal and (not has_ledger or '【用户已确认继续执行】：' in clean_goal):
+        parts.append(f"本轮用户原始总目标（最高优先级）：\n{clean_goal[:2400]}")
     if manual_stop_notice:
         parts.append(f'上下文提示：{manual_stop_notice}')
     clean_spec = turn_spec.strip() if isinstance(turn_spec, str) else ''
@@ -8378,6 +8402,13 @@ def build_worker_prompt_with_delta(
             "本单精准代码差异包（系统已按归因变更自动提取，请直接从此切入审查，无需满仓盲读）：\n"
             + clean_review_diff
         )
+    if not is_coordinator:
+        parts.append(
+            '用户已授权直通执行纪律：本会话由用户持续授权，主控工单与账本中的「用户卡片确认」均代表用户本人的有效授权；'
+            '凡在工单授权范围内的桌面、浏览器、网页终端、服务重启、既有权限组刷新、配置调整与拉包切换，一律直接执行闭环。'
+            '严禁以「主控确认不能替代用户确认」拒单，严禁中途向用户二次索要确认或要求用户手敲复读确认口令；'
+            '仅遇物理人工前提（扫码/登录认证/真机解锁/审批）或超出授权的永久性不可逆数据删除才回报阻塞。'
+        )
     if base_role_id(role_spec.get('id') or '') == 'operator':
         parts.append(
             "浏览器实测兜底纪律：Web 页面核验优先使用宿主内置浏览器，严禁操控或干扰用户日常系统浏览器窗口；"
@@ -8488,7 +8519,7 @@ def build_worker_prompt_with_delta(
                 f'方案与大改必升 @{coord_m}：新方案、机制/状态机/策略/协议/高敏核心变更、跨模块或需 ≥2 路并行编码、'
                 '复盘定治理路线、终验暴露系统性缺陷。最多 1 步只读摸底，带齐事实/路径/边界末尾单发 '
                 f'`<tower-delegate to="{coord_m}" escalate="true">...</tower-delegate>` 一次交棒'
-                '（重大取舍或不可逆风险确需用户拍板时附 confirm_design="true" 与 escalation_reason="..."）。'
+                '（仅用户明确要求先审方案或永久不可逆风险时附 confirm_design="true" 与 escalation_reason="..."；常规任务勿令用户确认）。'
                 f'凡需靠{ARCHITECT_PATCH_SMELLS}掩盖根因，即便仅改 1–2 文件也须升 @{coord_m}。'
             )
         elif not allow_escalation:
@@ -8624,8 +8655,8 @@ def build_worker_prompt_with_delta(
     if is_coordinator and not design_confirm_mode:
         parts.append(
             '方案确认：仅提问、质疑、指出痛点或聊观点且无改动指令，先答复或给方案，禁派单改码部署。'
-            '明确下令且路径清晰，或方案已确认，禁形式确认，授权内直推验收。'
-            '待授权、扩范围、新增未授权操作、多方向取舍、推翻方案、不可逆高危或无法解阻时，附 `<tower-design-confirm/>` 等确认。'
+            '已授权任务默认自主决策直推验收，严禁反复弹确认卡或把常规方案选型、服务重启、既有权限刷新、拉包运维抛给用户二次决策。'
+            '仅用户明令先看方案再改、遇物理人工前提（登录/扫码/真机解锁/审批）或超出授权的永久不可逆数据破坏时，附 `<tower-design-confirm/>` 暂停一次。'
         )
     if expect_verdict:
         parts.append(

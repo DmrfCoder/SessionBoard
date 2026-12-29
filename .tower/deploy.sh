@@ -144,7 +144,92 @@ sync_nginx_snippet() {
     fi
 }
 
+# Only called by the main-workspace deployment coordinator, never by a worker.
+deploy_cloud_relay() {
+    if [ "${TOWER_DEPLOY_SKIP_CLOUD:-0}" = 1 ] || [ "${TOWER_DEPLOY_SKIP_RELAY:-0}" = 1 ]; then
+        return 0
+    fi
+    local stamp staging
+    stamp="$(date -u +%Y%m%dT%H%M%S).$$"
+    staging="/opt/tower-relay/.staging-tatai.${stamp}"
+    ssh "${ssh_options[@]}" "$cloud_host" "mkdir -p '$staging'"
+    if ! rsync -az --delete --exclude '__pycache__/' --exclude '*.pyc' --timeout=60 \
+        -e "ssh ${ssh_options[*]}" tatai/ "$cloud_host:$staging/"; then
+        ssh "${ssh_options[@]}" "$cloud_host" "rm -rf '$staging'" || true
+        return 1
+    fi
+    ssh "${ssh_options[@]}" "$cloud_host" "bash -s -- '$stamp'" <<'RELAY_REMOTE'
+set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
+cd /opt/tower-relay
+stamp="$1"
+staging=".staging-tatai.${stamp}"
+backup=".backup-tatai.${stamp}"
+preflight=".preflight-tatai.${stamp}"
+replaced=0
+had_previous=0
+committed=0
+rollback() {
+    local status=$?
+    trap - EXIT HUP INT TERM
+    if [ "$committed" != 1 ] && [ "$replaced" = 1 ]; then
+        rm -rf tatai
+        if [ "$had_previous" = 1 ]; then mv "$backup" tatai; fi
+        systemctl restart tower-relay.service || true
+    elif [ "$committed" != 1 ] && [ "$had_previous" = 1 ] && [ ! -e tatai ]; then
+        mv "$backup" tatai
+        systemctl restart tower-relay.service || true
+    fi
+    rm -rf "$staging" "$preflight"
+    exit "$status"
+}
+trap rollback EXIT
+trap 'exit 1' HUP INT TERM
+# Import from a separate package root, so the existing runtime cannot mask failures.
+mkdir "$preflight"
+ln -s "../$staging" "$preflight/tatai"
+(cd "$preflight" && /usr/bin/python3 -B - <<'RELAY_PREFLIGHT'
+import ast
+from pathlib import Path
+import sys
+if sys.version_info < (3, 10):
+    raise RuntimeError('Tower relay requires Python 3.10+')
+for source in Path('tatai').rglob('*.py'):
+    ast.parse(source.read_text(encoding='utf-8'), filename=str(source), feature_version=(3, 10))
+import tatai.remote.relay_server
+import tatai.remote.broker_store
+RELAY_PREFLIGHT
+)
+if [ -e tatai ]; then mv tatai "$backup"; had_previous=1; fi
+mv "$staging" tatai
+replaced=1
+systemctl restart tower-relay.service
+/usr/bin/python3 -B - <<'RELAY_HEALTH'
+import json
+import time
+from urllib.request import urlopen
+from urllib.error import URLError
+from http.client import HTTPException
+deadline = time.monotonic() + 15
+while time.monotonic() < deadline:
+    try:
+        with urlopen('http://127.0.0.1:50560/healthz', timeout=max(0.1, min(1, deadline-time.monotonic()))) as response:
+            payload = json.loads(response.read(65536))
+            if response.status == 200 and payload.get('ok') is True and payload.get('broker_v1') is True:
+                break
+    except (OSError, ValueError, URLError, HTTPException):
+        pass
+    time.sleep(min(0.2, max(0, deadline-time.monotonic())))
+else:
+    raise SystemExit('Tower relay Broker v1 health check failed')
+RELAY_HEALTH
+committed=1
+rm -rf "$backup"
+RELAY_REMOTE
+}
+
 if [ "${TOWER_DEPLOY_SKIP_CLOUD:-0}" != 1 ]; then
+    deploy_cloud_relay
     echo "deploy: 构建 /tower 云端网页"
     rm -rf build/shell-tower
     node web/build.mjs --shell --base-path /tower --out "$shell_dir"

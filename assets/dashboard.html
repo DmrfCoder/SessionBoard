@@ -4563,6 +4563,13 @@ textarea.team-acceptance-input{resize:vertical}
 .async-watch-tag[data-tone="dispatch-session"]{color:#637087;background:#f1f4f8;border-color:#e1e6ed}
 .async-watch-tag[data-tone="dispatch-schedule"]{color:#7b6c49;background:#f8f4e9;border-color:#ebe3cf}
 .async-watch-tag[data-tone="dispatch-api"]{color:#6d737c;background:#f3f4f5;border-color:#e4e6e9}
+
+.schedules-card[data-tone="error"] {
+  border-inline-start: 3px solid var(--status-err);
+  background: color-mix(in srgb, var(--status-err) 5%, var(--bg-surface));
+}
+.async-watch-callback { display: grid; gap: 4px; overflow-wrap: anywhere }
+.async-watch-callback p { margin: 0 }
 .cap-sync-dialog.cn-modal {
   position: fixed;
   inset: 0;
@@ -8055,6 +8062,12 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
     };
   }
 
+  // web/src/net/videos.js
+  var VIDEO_PATH = /^\/api\/sessions\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/uploads\/[A-Za-z0-9_-]{24}\.(?:mp4|mov|webm|m4v)$/;
+  function isPersistableVideoPath(path) {
+    return typeof path === "string" && VIDEO_PATH.test(path);
+  }
+
   // web/src/net/transport.js
   var isThenable = (value) => value !== null && typeof value === "object" && typeof value.then === "function";
   function createNet(initial) {
@@ -8104,10 +8117,10 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       }
     };
   }
-  function createVideoCache({ urlApi = globalThis.URL, maxEntries = 3, maxBytes = 128 * 1024 * 1024 } = {}) {
+  function createVideoCache({ urlApi = globalThis.URL, maxEntries = 3, maxBytes = 128 * 1024 * 1024, store = null } = {}) {
     const entries = /* @__PURE__ */ new Map();
     let size = 0, disposed = false;
-    const evict = (path) => {
+    const remove = (path) => {
       const entry = entries.get(path);
       if (!entry) return false;
       entries.delete(path);
@@ -8123,7 +8136,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         entries.set(path, entry);
         return entry.url;
       },
-      seed(path, blob) {
+      seed(path, blob, { persist = true } = {}) {
         if (disposed || !blob || !blob.size || blob.size > maxBytes) return null;
         const existing = entries.get(path);
         if (existing?.blob === blob) {
@@ -8131,17 +8144,43 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           entries.set(path, existing);
           return existing.url;
         }
-        evict(path);
+        remove(path);
         const url = urlApi.createObjectURL(blob);
         entries.set(path, { url, size: blob.size, blob });
         size += blob.size;
-        while (entries.size > maxEntries || size > maxBytes) evict(entries.keys().next().value);
+        while (entries.size > maxEntries || size > maxBytes) remove(entries.keys().next().value);
+        if (persist && store && isPersistableVideoPath(path)) {
+          try {
+            Promise.resolve(store.put(path, blob)).catch(() => {
+            });
+          } catch {
+          }
+        }
         return url;
       },
-      evict,
+      get disposed() {
+        return disposed;
+      },
+      async loadPersisted(path) {
+        if (disposed || !store || !isPersistableVideoPath(path)) return null;
+        try {
+          return await store.get(path);
+        } catch {
+          return null;
+        }
+      },
+      evict(path) {
+        const removed = remove(path);
+        try {
+          if (store?.delete) Promise.resolve(store.delete(path)).catch(() => {
+          });
+        } catch {
+        }
+        return removed;
+      },
       dispose() {
         disposed = true;
-        for (const path of entries.keys()) evict(path);
+        for (const path of entries.keys()) remove(path);
       }
     };
   }
@@ -12148,6 +12187,15 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       waterfallChannelLegacyTags: "标签回退"
     },
     schedules: {
+      callback_pending: "回调待处理",
+      redeliver: "一键重投",
+      confirmUnarchiveRedeliver: "确认解归档并重投",
+      confirmRestoreRedeliver: "确认恢复目录并重投",
+      confirmBothRedeliver: "确认解归档、恢复目录并重投",
+      transfer: "转交新会话",
+      callbackQueued: "回调排队重试中",
+      callbackAttempts: "投递 {count}/{max} 次",
+      feishuUnconfigured: "飞书未配置；结果已保留在看板",
       limit_expired: "已达上限·待续期",
       limit_wakeups: "唤醒用尽·待续期",
       limit_stalled: "连续无进展·已熔断",
@@ -12883,6 +12931,15 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       waterfallChannelLegacyTags: "Tag Fallback"
     },
     schedules: {
+      callback_pending: "Callback pending",
+      redeliver: "Redeliver",
+      confirmUnarchiveRedeliver: "Confirm unarchive and redeliver",
+      confirmRestoreRedeliver: "Confirm restore folder and redeliver",
+      confirmBothRedeliver: "Confirm unarchive, restore folder and redeliver",
+      transfer: "Transfer to new session",
+      callbackQueued: "Callback queued for retry",
+      callbackAttempts: "Delivery attempts {count}/{max}",
+      feishuUnconfigured: "Feishu not configured; result is retained on the board",
       limit_expired: "Limit reached · extend to continue",
       limit_wakeups: "Wakeups exhausted · extend to continue",
       limit_stalled: "No progress · stopped",
@@ -24638,7 +24695,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
 
   // web/src/schedules/index.js
   var API2 = "/api/schedules";
-  var STATES = ["active", "paused", "paused_error", "completed"];
+  var STATES = ["active", "paused", "paused_error", "callback_pending", "completed"];
   var TARGETS = ["session_followup", "new_session", "script_check"];
   var KINDS2 = ["once", "cron", "interval"];
   var HOSTS2 = ["codex", "claude", "antigravity"];
@@ -24740,7 +24797,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const button = doc2.getElementById("open-schedules");
       const badge2 = doc2.getElementById("schedules-badge");
       if (!button || !badge2) return;
-      const errors = Number(summary?.paused_error) || 0;
+      const errors = (Number(summary?.paused_error) || 0) + (Number(summary?.callback_pending) || 0);
       const active = Number(summary?.active) || 0;
       const watching = Number(summary?.watching) || 0;
       const count2 = errors || Math.max(active, watching);
@@ -24783,8 +24840,28 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       title: title2,
       dataset: { tone }
     });
+    const callbackTone = (watch) => watch.status !== "callback_pending" ? "" : watch.pending_callback?.status === "dead_letter" || watch.pending_callback?.wait_reason === "checkpoint_blocked" ? "error" : "warning";
+    const redeliverData = (watch) => ({
+      ...watch.pending_callback?.needs_confirm_unarchive ? { allow_unarchive: true } : {},
+      ...watch.pending_callback?.needs_confirm_restore_worktree ? { allow_restore_worktree: true } : {}
+    });
+    const redeliverLabel = (watch) => watch.pending_callback?.needs_confirm_unarchive ? watch.pending_callback?.needs_confirm_restore_worktree ? "confirmBothRedeliver" : "confirmUnarchiveRedeliver" : watch.pending_callback?.needs_confirm_restore_worktree ? "confirmRestoreRedeliver" : "redeliver";
+    function callbackDetails(watch) {
+      if (watch.status !== "callback_pending") return null;
+      const callback = watch.pending_callback || {};
+      return node(
+        "div",
+        { className: "async-watch-callback", attrs: { role: callbackTone(watch) === "error" ? "alert" : "status" } },
+        callback.excerpt ? node("p", { className: "async-watch-excerpt", text: callback.excerpt }) : null,
+        callback.last_error ? node("p", { className: "async-watch-error", text: callback.last_error }) : null,
+        callback.wait_reason ? muted(callback.wait_reason) : null,
+        muted(t("callbackAttempts", { count: callback.attempt_count ?? 0, max: callback.max_attempts ?? 5 })),
+        ["unconfigured", "not_configured", "not_ready", "disabled", "unavailable"].includes(callback.feishu_notify_status) ? muted(t("feishuUnconfigured")) : null
+      );
+    }
     const limitPauseReason = (watch) => watch.status === "paused" && ["limit_expired", "limit_wakeups", "limit_stalled"].includes(watch.paused_by || watch.watch_meta?.paused_by) ? watch.paused_by || watch.watch_meta?.paused_by : "";
     const watchStatusTag = (watch) => {
+      if (watch.status === "callback_pending") return watchTag(t(callbackTone(watch) === "error" ? "callback_pending" : "callbackQueued"), callbackTone(watch));
       const reason = limitPauseReason(watch);
       return reason ? watchTag(t(reason), "warning") : watchTag(
         watch.status === "paused_error" ? "探针异常" : watch.status === "active" ? "守望中" : "已暂停",
@@ -24869,7 +24946,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         const message = node("p", { className: "async-watch-error", attrs: { role: "alert" } });
         const actions = group();
         const mutationButtons = [];
-        const action = (key, text) => btn(key, async () => {
+        const action = (key, text, data = {}, tone = "secondary") => btn(key, async () => {
           const existing = pendingWatches.get(watch.job_id);
           if (guest() || net2.transport !== transport || !container.contains(actions) || existing && existing.transport === transport) return;
           const pending = { transport };
@@ -24877,7 +24954,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           message.textContent = "";
           for (const button of mutationButtons) button.disabled = true;
           try {
-            await request(`${API2}/${encodeURIComponent(watch.job_id)}/${key}`, { method: "POST" });
+            await request(`${API2}/${encodeURIComponent(watch.job_id)}/${key}`, { method: "POST", data });
             if (net2.transport === transport) {
               await refreshSessions?.();
               void refreshSummary();
@@ -24889,9 +24966,12 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
             if (pendingWatches.get(watch.job_id) === pending) pendingWatches.delete(watch.job_id);
             for (const button of mutationButtons) button.disabled = false;
           }
-        }, limitPaused && key === "extend" ? "primary" : "secondary", { text });
+        }, limitPaused && key === "extend" ? "primary" : tone, { text });
         mutationButtons.push(
-          limitPaused ? action("extend", t("extendContinue")) : active ? action("run-now", "立即复查") : action("resume", "恢复守望"),
+          ...watch.status === "callback_pending" ? [
+            action("redeliver", t(redeliverLabel(watch)), redeliverData(watch), "primary"),
+            action("transfer", t("transfer"), { new_session: true })
+          ] : [limitPaused ? action("extend", t("extendContinue")) : active ? action("run-now", "立即复查") : action("resume", "恢复守望")],
           ...active || errored && watch.can_extend !== false ? [action("extend", t("extend"))] : [],
           action("delete", limitPaused ? t("endWatch") : "取消守望")
         );
@@ -24905,7 +24985,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         );
         return node(
           "article",
-          { className: "detail-watch-card", dataset: { tone: limitPaused ? "warning" : errored ? "error" : "" } },
+          { className: "detail-watch-card", dataset: { tone: callbackTone(watch) || (limitPaused ? "warning" : errored ? "error" : "") } },
           group(
             node("strong", { text: watch.name }),
             watchTag(watch.mode === "observe" ? "状态观测" : watch.mode === "session" ? "会话守望" : watch.mode === "predicate" ? "条件守望" : "定时复查"),
@@ -24913,6 +24993,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
             watch.stage ? watchTag(watch.stage) : null
           ),
           watchDetails(watch, deadlines, watch.chain_wakeups ?? watch.wakeup_count ?? 0, { showCadence: true }),
+          callbackDetails(watch),
           actions,
           message
         );
@@ -25151,7 +25232,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const watch = job.job_kind === "async_watch";
       const limitPaused = watch && Boolean(limitPauseReason(job));
       const path = `${API2}/${encodeURIComponent(job.job_id)}`;
-      const action = (key, after = showList, tone = "secondary", label = key) => btn(label, (event) => mutate(v, event.currentTarget, `${path}/${key}`, "POST", {}, () => {
+      const action = (key, after = showList, tone = "secondary", label = key, data = {}) => btn(label, (event) => mutate(v, event.currentTarget, `${path}/${key}`, "POST", data, () => {
         void refreshSummary();
         return after();
       }), tone);
@@ -25174,11 +25255,11 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
       const schedule = job.schedule_kind === "cron" ? `${job.cron_expr} · ${job.timezone}` : job.schedule_kind === "interval" ? compactInterval(job.interval_seconds) : titledTime(job.run_at, job.timezone);
       return node(
         "article",
-        { className: "schedules-card", dataset: { jobId: job.job_id, tone: limitPaused ? "warning" : "" } },
+        { className: "schedules-card", dataset: { jobId: job.job_id, tone: callbackTone(job) || (limitPaused ? "warning" : "") } },
         node("h3", { text: job.name }),
         group(
           watchTag(watch ? "异步守望" : "定时任务", watch ? "watching" : void 0),
-          limitPaused ? watchStatusTag(job) : tag(job.status),
+          limitPaused || job.status === "callback_pending" ? watchStatusTag(job) : tag(job.status),
           tag(job.target_kind),
           job.watch_meta?.stage ? watchTag(job.watch_meta.stage) : null,
           watch && job.root_run_id ? watchTag(
@@ -25188,6 +25269,7 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
           ) : null
         ),
         watch ? watchDetails(job, deadlines, budget) : null,
+        callbackDetails(job),
         muted(`${t(job.schedule_kind)} · ${schedule}`),
         node(
           "p",
@@ -25207,7 +25289,11 @@ html[data-theme="peach-cat"] .computer-banner-btn.is-accent {
         job.last_error ? node("p", { className: "schedules-error", text: job.last_error }) : null,
         group(
           !watch || job.status === "active" ? action("run-now", () => showRuns(job), "secondary", watch ? "watchRunNow" : "runNow") : null,
-          limitPaused ? action("extend", showList, "primary", "extendContinue") : job.status !== "completed" ? job.status === "active" ? action("pause") : action("resume", showList, "secondary", watch ? "watchResume" : "resume") : null,
+          ...job.status === "callback_pending" ? [
+            action("redeliver", showList, "primary", redeliverLabel(job), redeliverData(job)),
+            action("transfer", showList, "secondary", "transfer", { new_session: true })
+          ] : [],
+          job.status === "callback_pending" ? action("pause") : limitPaused ? action("extend", showList, "primary", "extendContinue") : job.status !== "completed" ? job.status === "active" ? action("pause") : action("resume", showList, "secondary", watch ? "watchResume" : "resume") : null,
           watch && (job.status === "active" || job.status === "paused_error" && job.can_extend !== false) ? action("extend") : null,
           !watch ? btn("edit", () => showEditor({ jobId: job.job_id })) : null,
           watch && job.root_run_id && (limitPaused || job.root_run_id !== rootRunId) ? btn("chain", () => open({ rootRunId: job.root_run_id, jobKind: "async_watch" }), "secondary", { text: "查看链路" }) : null,
@@ -27995,8 +28081,49 @@ function idbConversationStore(){
   }
 }
 
-const BOARD_SNAPSHOT_PREFIX='tatai.board.tasksCache.v1:';
+const LEGACY_BOARD_SNAPSHOT_PREFIX='tatai.board.tasksCache.v1:';
+const BOARD_SNAPSHOT_PREFIX='tatai.board.tasksCache.v2:';
 const BOARD_SNAPSHOT_MAX_TASKS=120;
+
+function slimIntegratorBatchForCache(batch){
+  if(!batch||typeof batch!=='object'||Array.isArray(batch))return null;
+  const clip=(value,limit)=>typeof value==='string'?value.slice(0,limit):'';
+  const out={dismissed:!!batch.dismissed};
+  for(const key of ['batch_id','kind','state','target_branch','target_commit']){
+    if(typeof batch[key]==='string')out[key]=batch[key];
+  }
+  for(const key of ['batch_seq','started_at','completed_at','queued_at']){
+    if(typeof batch[key]==='string'||typeof batch[key]==='number'&&Number.isFinite(batch[key]))out[key]=batch[key];
+  }
+  const size=typeof batch.batch_size==='number'&&Number.isFinite(batch.batch_size)
+    ?batch.batch_size:(batch.job_ids||batch.source_sessions)?.length;
+  if(Number.isFinite(size))out.batch_size=Math.max(0,Math.floor(size));
+  if(batch.deferred_install?.status)out.deferred_install={status:clip(batch.deferred_install.status,32)};
+  return out
+}
+
+function slimIntegratorForCache(info){
+  const out={slim:true};
+  if(!info||typeof info!=='object'||Array.isArray(info))return out;
+  const clip=(value,limit)=>typeof value==='string'?value.slice(0,limit):'';
+  for(const key of ['repo_root','host','title','status','active_batch_id','active_run_session_id',
+    'last_deployed_commit','target_branch','pending_kind']){
+    if(typeof info[key]==='string')out[key]=info[key];
+  }
+  out.pending=!!info.pending;
+  for(const key of ['pending_merge_count','pending_deploy_count']){
+    const count=Number(info[key]);
+    out[key]=Number.isFinite(count)?Math.max(0,Math.floor(count)):0;
+  }
+  for(const key of ['active_batch','latest_batch','blocked_batch']){
+    const batch=slimIntegratorBatchForCache(info[key]);
+    if(batch)out[key]=batch;
+  }
+  if(info.queue_blocker&&typeof info.queue_blocker==='object'&&!Array.isArray(info.queue_blocker)){
+    out.queue_blocker={reason:clip(info.queue_blocker.reason,64),message:clip(info.queue_blocker.message,200)};
+  }
+  return out
+}
 
 function slimTaskForCache(t){
   if(!t||typeof t!=='object'||!t.session_id)return null;
@@ -28015,6 +28142,14 @@ function slimTaskForCache(t){
     updated_at:t.updated_at||0,
     content_stamp:t.content_stamp||'',
   };
+  for(const key of ['project_root','repo_root']){
+    if(typeof t[key]==='string'&&t[key])out[key]=t[key];
+  }
+  if(t.worktree_deploy_running)out.worktree_deploy_running=true;
+  if(t.is_repo_integrator===true){
+    out.is_repo_integrator=true;
+    out.integrator=slimIntegratorForCache(t.integrator);
+  }
   if(t.custom_title)out.custom_title=t.custom_title;
   if(t.status_pending)out.status_pending=t.status_pending;
   if(t.needs_approval)out.needs_approval=true;
@@ -28148,8 +28283,12 @@ function createBoardSnapshotCache(storage){
   const keyFor=scope=>BOARD_SNAPSHOT_PREFIX+(scope||'local');
   const blockedUnscoped=scope=>!scope&&typeof Tatai!=='undefined'&&Tatai.net?.isRelay
     &&Tatai.computers&&Tatai.computers.mode!=='local';
+  function clearLegacy(scope){
+    try{storage?.removeItem(LEGACY_BOARD_SNAPSHOT_PREFIX+(scope||'local'))}catch(e){}
+  }
   function load(scope){
     if(!storage||blockedUnscoped(scope))return null;
+    clearLegacy(scope);
     try{
       const raw=storage.getItem(keyFor(scope));
       if(!raw)return null;
@@ -28174,10 +28313,14 @@ function createBoardSnapshotCache(storage){
     if(!storage||blockedUnscoped(scope)||!Array.isArray(listItems))return;
     try{
       const slim=[];
+      let ordinaryCount=0;
       for(const item of listItems){
+        if(item?.is_repo_integrator!==true&&ordinaryCount>=BOARD_SNAPSHOT_MAX_TASKS)continue;
         const s=slimTaskForCache(item);
-        if(s)slim.push(s);
-        if(slim.length>=BOARD_SNAPSHOT_MAX_TASKS)break
+        if(s){
+          slim.push(s);
+          if(item.is_repo_integrator!==true)ordinaryCount++;
+        }
       }
       const prev=load(scope);
       const nextSelected=selId||(prev?.selected&&slim.some(t=>t.session_id===prev.selected)?prev.selected:null);
@@ -28187,7 +28330,8 @@ function createBoardSnapshotCache(storage){
         selected:nextSelected,
         installedHosts:nextHosts,
         savedAt:Date.now(),
-      }))
+      }));
+      clearLegacy(scope);
     }catch(e){}
   }
   function touchSelected(scope,selId){
@@ -32717,7 +32861,9 @@ function teamStateSummaryText(task) {
     }
     if (cp.kind === 'design_confirm') {
       const mention = normalizeTeamMention(cp.design_coordinator_mention || cp.next_role_mention || '3-1');
-      return `方案待确认：请确认上方方案后开始编码，或输入修改意见直达 @${mention} 调整。`;
+      return cp.has_pending_wave
+        ? `方案待确认：点击上方「确认开始」执行，或输入补充意见直达 @${mention}。`
+        : `待确认：点击上方「确认开始」继续执行，或输入补充意见直达 @${mention}。`;
     }
     if (cp.kind === 'hop_limit_guard') {
       const ratio = formatTeamHopLimitRatio(cp);
@@ -33632,7 +33778,7 @@ function buildTeamFlowModel(task, msgs) {
       phase_label: pendingHandoff?.escalate || isTeamEscalation(cp) ? TEAM_ESCALATE_LABEL
         : (teamActionLabel(cp.routing_meta, pausedLevel) || teamActionLabel(cp, pausedLevel)),
       subtext: isRecoveryHumanVerify ? '外部操作待核验' : isParseError ? delegationParseUiText('redelegate') : isCompanyPause ? companyPauseTitle(cp) : isDesignConfirm ? '方案待确认' : isServiceRestart ? '重启恢复中 · 自动续跑' : isHarnessPause ? '等待桌面端/切换 CLI' : isHopLimitPause ? hopLimitSubtext : isConvergencePause ? convergenceSubtext : '等待确认继续',
-      title: isCompanyPause ? `${companyPauseTitle(cp)}。${companyPauseResumeHint(cp)}` : cp.reason || (isDesignConfirm ? '方案待确认，等待确认后开始编码' : '当前阶段已暂停等待确认'),
+      title: isCompanyPause ? `${companyPauseTitle(cp)}。${companyPauseResumeHint(cp)}` : cp.reason || (isDesignConfirm ? '当前事项待确认，确认后继续执行' : '当前阶段已暂停等待确认'),
     });
   }
 
@@ -33754,7 +33900,7 @@ function buildTeamFlowModel(task, msgs) {
       headline = [delegationParseUiText('delegationParseError'), tm.checkpoint.reason].filter(Boolean).join(' · ');
     } else if (cpKind === 'design_confirm') {
       const reasonLabel = tm.checkpoint?.design_gate_reason ? designConfirmReasonLabel(tm.checkpoint.design_gate_reason) : '';
-      headline = reasonLabel ? `方案待确认 · ${reasonLabel}` : '方案待确认：等待确认方案后开始编码';
+      headline = reasonLabel ? `方案待确认 · ${reasonLabel}` : (tm.checkpoint?.has_pending_wave ? '方案待确认：等待确认后开始执行' : '待确认：等待确认后继续执行');
     } else if (cpKind === 'recovery_human_verify') {
       headline = '已暂停：待核验外部操作回执';
     } else if (cpKind === 'service_restart') {
@@ -36006,6 +36152,11 @@ function taskDispatchBadge(task){
 
 function taskWatchBadge(task){
   const watches=task.async_watches||[];
+  const callbacks=watches.filter(watch=>watch.status==='callback_pending');
+  if(callbacks.length){
+    const blocked=callbacks.some(watch=>watch.pending_callback?.status==='dead_letter'||watch.pending_callback?.wait_reason==='checkpoint_blocked');
+    return {label:blocked?'回调待处理':'回调排队中',tone:blocked?'error':'warning',title:callbacks.map(watch=>watch.pending_callback?.last_error||watch.pending_callback?.excerpt||'回调排队重试中').join(' · ')}
+  }
   const active=watches.filter(watch=>watch.status==='active');
   if(!active.length){
     return watches.some(watch=>['paused','paused_error'].includes(watch.status))
@@ -40389,7 +40540,7 @@ function renderClaudeComposer(task,action){
   }else if(task?.team?.enabled||designConfirmPaused){
     const stickyMention=task?.team?.mode!=='pipeline'?String(task?.team?.sticky_role_mention||'').trim().replace(/^@/,''):'';
     const idlePlaceholder=stickyMention&&!waiting&&!needsApproval?`当前默认由 @${stickyMention} 处理，输入消息继续追问（输入 @ 可切换）…`:'输入消息，继续追问…';
-    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':confirmPending?'请先确认上方需求，可先写好下一条…':hasActiveQuestion?'可回答上方问题，也可以输入追问…':designConfirmPaused?'方案待确认：点击上方「确认方案并开始编码」，或直接输入修改意见直达 @'+designMention+'…':runningNow?'协同执行中，发送将自动排队…':idlePlaceholder;
+    $('prompt').placeholder=queuedCount>0?'继续输入可追加下一条排队消息…':confirmPending?'请先确认上方需求，可先写好下一条…':hasActiveQuestion?'可回答上方问题，也可以输入追问…':designConfirmPaused?'待确认：点击上方「确认开始」，或直接输入补充意见直达 @'+designMention+'…':runningNow?'协同执行中，发送将自动排队…':idlePlaceholder;
   }else if(agyApp){
     $('prompt').placeholder=hasActiveQuestion?'不想选？可直接输入追问，发送后将自动跳过选项继续…':queuedCount>0?'继续输入可追加下一条排队消息…':waiting?'已排队，本轮结束后自动继续，可先写下一条…':relayWaiting?'正在连接桌面端桥接，发送将自动排队…':cliActive?'执行中，发送将自动排队…':confirmPending&&task?'请先确认上方需求，可先写好下一条…':runningNow?'执行中，发送将自动排队…':'输入消息，直接在 Antigravity 桌面端原会话继续…';
   }else{
@@ -45037,6 +45188,7 @@ function markRead(id,{quiet=false,redraw=true}={}){
 
 // One conversation request at a time, so replies can never land out of order; a request made meanwhile runs right after.
 let messagesInflightTarget=null;
+let recentRemoteMessageRead=null;
 let syncRetryTimer=null,syncRetryDelay=0;
 const SYNC_RETRY_BASE_MS=2000,SYNC_RETRY_MAX_MS=15000;
 
@@ -45268,6 +45420,13 @@ async function loadMessages(){
       }else cancelMessagePrefetch(inflight);
     }
     if(!data){
+      const stamp=currentTask()?.content_stamp;
+      const quiet=typeof remoteMessageReadIsRecent==='function'
+        ?remoteMessageReadIsRecent(recentRemoteMessageRead,id,stamp,epoch,generation)
+        :!!(stamp&&recentRemoteMessageRead&&recentRemoteMessageRead.id===id&&recentRemoteMessageRead.stamp===stamp
+          &&recentRemoteMessageRead.epoch===epoch&&recentRemoteMessageRead.generation===generation
+          &&Date.now()-recentRemoteMessageRead.at>=0&&Date.now()-recentRemoteMessageRead.at<1500);
+      if(!reloading&&!syncFailed&&isRemoteBoardTransport()&&quiet){finishCachedMessageSync();return}
       const have=fullReload?0:serverMessages.length;
       fullReload=false;
       target.stamp=currentTask()?.content_stamp;
@@ -45289,6 +45448,7 @@ async function loadMessages(){
       messagesAgain=true;
       return
     }
+    if(isRemoteBoardTransport())recentRemoteMessageRead={id,stamp:target.stamp,epoch,generation,at:Date.now()};
     if(typeof olderMessagesError==='string')olderMessagesError='';
     if(refreshAfterPrefetch)messagesAgain=true;
     const nextWindowStart=messageResponseWindowStart(data,prevWindowStart,prevMessages.length);
@@ -45871,6 +46031,11 @@ async function syncHiddenSummary(){
 }
 
 const REMOTE_BACKGROUND_REFRESH_MS=1200;
+// Keep list/approval events flowing; only a matching completed conversation read is quiet.
+function remoteMessageReadIsRecent(read,id,stamp,epoch,generation){
+  return !!(read&&stamp&&read.id===id&&read.stamp===stamp&&read.epoch===epoch
+    &&read.generation===generation&&Date.now()-read.at>=0&&Date.now()-read.at<1500)
+}
 let kickFast=false;
 
 function remoteBackgroundDelay(epoch){
@@ -46885,9 +47050,10 @@ async function sendFollowup(item){
         const uploaded=await upload(photo);
         const result=await readJson(uploaded);
         if(!uploaded.ok)throw Error(uploadProblem(uploaded.status,result));
-        if(typeof seedLocalUploadedImage==='function'&&result.image_id){
+        if((typeof seedLocalUploadedMedia==='function'||typeof seedLocalUploadedImage==='function')&&result.image_id){
           const url=(typeof result.url==='string'&&result.url.startsWith('/api/'))?result.url:(typeof sessionUploadImagePath==='function'?sessionUploadImagePath(id,result.image_id):'');
-          seedLocalUploadedImage(url,photo.file)
+          if(typeof seedLocalUploadedMedia==='function')seedLocalUploadedMedia(url,photo.file);
+          else seedLocalUploadedImage(url,photo.file)
         }
         item.imageIds.push(result.image_id)
       }
@@ -55691,16 +55857,21 @@ function handleComputerSwitched(detail){
     const totalEl=$('total'),runEl=$('running');
     const ordinary=tasks.filter(task=>task.is_repo_integrator!==true);
     if(totalEl)totalEl.textContent=String(ordinary.length);
-    if(runEl)runEl.textContent=String(ordinary.filter(x=>x.status==='running'||x.status==='launching'||x.is_draft_creating).length);
+    if(runEl)runEl.textContent=String(ordinary.filter(x=>!x.board_archived&&(
+      typeof isRunningListTask==='function'?isRunningListTask(x)
+        :x.status==='running'||x.status==='launching'||x.is_draft_creating
+    )).length);
     selected=null;
     if(typeof clearSelectedViewIntent==='function')clearSelectedViewIntent();
     listSignature='';
     renderList();
     if(list&&snap?.listScrollTop)list.scrollTop=snap.listScrollTop;
     const realTasks=tasks.filter(task=>!task.is_draft_creating);
+    const ordinaryTasks=realTasks.filter(task=>task.is_repo_integrator!==true);
     const restoredSelection=realTasks.find(task=>task.session_id===snap?.selected);
     const wanted=liveMirror?primaryBackgroundTask({tasks:realTasks,selected:snap.selected})?.session_id
-      :restoredSelection?.session_id||realTasks.find(task=>!task.board_archived)?.session_id||realTasks[0]?.session_id;
+      :restoredSelection?.session_id||ordinaryTasks.find(task=>!task.board_archived)?.session_id
+        ||ordinaryTasks[0]?.session_id||realTasks[0]?.session_id;
     if(targetSessionId){
       select(targetSessionId,true,{skipNetworkIfFresh:liveMirror,explicitView:true});
     }else if(wanted&&matchMedia('(min-width:761px)').matches){
@@ -55852,7 +56023,10 @@ function hydrateInitialBoardCache(){
   const totalEl=$('total'),runEl=$('running');
   const ordinary=tasks.filter(task=>task.is_repo_integrator!==true);
   if(totalEl)totalEl.textContent=String(ordinary.length);
-  if(runEl)runEl.textContent=String(ordinary.filter(x=>x.status==='running').length);
+  if(runEl)runEl.textContent=String(ordinary.filter(x=>!x.board_archived&&(
+    typeof isRunningListTask==='function'?isRunningListTask(x)
+      :x.status==='running'||x.status==='launching'||x.is_draft_creating
+  )).length);
 }
 
 $('approve').addEventListener('click',()=>decide('accept'));

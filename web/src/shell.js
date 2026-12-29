@@ -107,7 +107,7 @@ const primaryConnection = managedPrimary?.connection ?? (isShareRoute
     })
   : new RelayConnection({url: endpoint, store: keys}));
 let activeConnection = primaryConnection;
-const primaryTransport = managedPrimary?.transport ?? createRelayTransport({connection: primaryConnection, document: doc});
+const primaryTransport = managedPrimary?.transport ?? createRelayTransport({connection: primaryConnection, document: doc, videoStore: isShareRoute ? null : undefined});
 
 const capabilities = createCapabilities({isRelay: true});
 const net = createNet(primaryTransport);

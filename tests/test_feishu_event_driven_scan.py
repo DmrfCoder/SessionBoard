@@ -86,6 +86,25 @@ class _ObservableFakeBoard:
             }
 
 
+class CheckpointSemanticsTests(unittest.TestCase):
+    def test_checkpoint_types_preserve_manual_and_legacy_semantics(self):
+        self.assertEqual(teams.AUTO_RESUME_CHECKPOINT_KINDS,
+                         frozenset({'service_restart', 'desktop_question_resume'}))
+        for cp, auto, human in (
+            (None, False, False), ({}, False, False), ('', False, False), (False, False, False),
+            ({'kind': 'service_restart'}, True, False),
+            ({'kind': 'desktop_question_resume'}, True, False),
+            ({'kind': 'design_confirm'}, False, True),
+            ({'kind': 'recovery_human_verify'}, False, True),
+            ({'kind': 'stage_confirm'}, False, True),
+            ({'kind': 'unknown'}, False, True), ({'summary': 'legacy'}, False, True),
+            ('legacy', False, True), (['legacy'], False, True),
+        ):
+            with self.subTest(checkpoint=cp):
+                self.assertIs(teams.is_auto_resume_checkpoint(cp), auto)
+                self.assertIs(teams.checkpoint_requires_human(cp), human)
+
+
 class WaitsPendingSessionIdsTests(unittest.TestCase):
     def test_pending_session_ids_filters_kind_decided_and_expired(self):
         waits = Waits()
@@ -454,6 +473,72 @@ class FeishuEventDrivenScanTests(unittest.TestCase):
                 self.assertEqual(channel.delivered[0][1]['failed'], bool(task.get('last_error')))
                 svc.stop()
 
+    def test_auto_resume_pauses_stay_active_until_real_completion_or_failure(self):
+        from tatai.core import team_orchestrator
+
+        for kind in ('service_restart', 'desktop_question_resume'):
+            for outcome in ('completed', 'failed'):
+                with self.subTest(kind=kind, outcome=outcome):
+                    board = _ObservableFakeBoard()
+                    sid = '11111111-1111-4111-8111-111111111111'
+                    task = board.sessions[sid] = {
+                        'session_id': sid, 'provider': 'codex', 'status': 'completed',
+                        'observed_by_board': True, 'created_at': self.now[0] + 1,
+                        'last_activity_at': self.now[0] + 2,
+                    }
+                    svc, channel = self._make_ready_service(board)
+                    svc._completion_scan_fp[sid] = ('old',)
+                    tpub = {'enabled': True, 'status': 'paused_checkpoint',
+                            'checkpoint': {'kind': kind, 'checkpoint_id': 'restart'}}
+                    summaries = {sid: {'public': tpub}}
+                    with (
+                        patch.object(team_orchestrator, 'is_team_run_active', return_value=False),
+                        patch.object(feishu_service_mod, '_team_public', wraps=feishu_service_mod._team_public) as public,
+                        patch.object(teams, 'public_session_info', side_effect=AssertionError('unexpected DB lookup')),
+                        patch.object(svc, '_read_final_message', return_value={'text': '完成', 'timestamp': self.now[0] + 3}) as final,
+                    ):
+                        svc._scan_task_confirmations(task, svc._settings, channel, set(), team_pub=tpub)
+                        public.reset_mock()
+                        active = svc._state['active_sessions']
+                        scan_active = (active, set(active))
+                        for _ in range(2):
+                            svc._scan_task_completion(task, svc._settings, channel,
+                                                      team_summaries=summaries, scan_active=scan_active)
+                        self.assertEqual(public.call_count, 2)
+                        self.assertIn(sid, svc._state['active_sessions'])
+                        self.assertIn(sid, scan_active[1])
+                        self.assertNotIn(sid, svc._completion_scan_fp)
+                        self.assertEqual(channel.delivered, [])
+                        final.assert_not_called()
+                        public.reset_mock()
+                        svc._scan_task_completion(dict(task, status='running'), svc._settings, channel)
+                        public.assert_not_called()
+                        tpub.update(status=outcome, checkpoint=None)
+                        if outcome == 'failed':
+                            task['last_error'] = 'Tower 重启恢复超时，自动续跑失败。'
+                        for _ in range(2):
+                            svc._scan_task_completion(task, svc._settings, channel, team_summaries=summaries,
+                                                      active_watch_sids=set(), scan_active=scan_active)
+                        self.assertEqual(len(channel.delivered), 1)
+                        self.assertEqual(channel.delivered[0][0], 'completion')
+                        self.assertEqual(channel.delivered[0][1]['failed'], outcome == 'failed')
+                        self.assertNotIn(sid, svc._state['active_sessions'])
+                    svc.stop()
+
+    def test_manual_checkpoints_still_send_confirmations(self):
+        for kind in ('design_confirm', 'recovery_human_verify'):
+            with self.subTest(kind=kind):
+                board = _ObservableFakeBoard()
+                sid = '11111111-1111-4111-8111-111111111111'
+                task = board.sessions[sid] = {'session_id': sid, 'status': 'completed'}
+                svc, channel = self._make_ready_service(board)
+                svc._scan_task_confirmations(task, svc._settings, channel, set(), team_pub={
+                    'status': 'paused_checkpoint', 'checkpoint': {'kind': kind, 'checkpoint_id': kind},
+                })
+                self.assertEqual([card[0] for card in channel.delivered], ['confirmation'])
+                self.assertEqual(channel.delivered[0][1]['checkpoint_kind'], kind)
+                svc.stop()
+
     def test_design_confirm_checkpoint_card_and_no_duplicate_completion(self):
         from tatai.core import team_orchestrator
 
@@ -510,7 +595,7 @@ class FeishuEventDrivenScanTests(unittest.TestCase):
             for col in el.get('columns', [])
             for btn in col.get('elements', []) if btn.get('tag') == 'button'
         ]
-        primary_btn = next(b for b in buttons if b['text']['content'] == '确认方案并开始编码')
+        primary_btn = next(b for b in buttons if b['text']['content'] == '确认继续执行')
         cb_val = next(beh['value'] for beh in primary_btn['behaviors'] if beh.get('type') == 'callback')
         self.assertEqual(cards.parse_action(cb_val), ('confirmation', card_data['request_id'], 'resume_checkpoint'))
 

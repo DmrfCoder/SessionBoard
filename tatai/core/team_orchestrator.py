@@ -583,6 +583,32 @@ def is_team_run_active(session_id):
         return session_id in _active_stop_events
 
 
+def team_admission_state(root_session_id):
+    """Read-only admission classification; persisted 'running' alone is not liveness."""
+    record = teams.get_team_session(root_session_id, allow_migration=False)
+    if not record:
+        return 'not_team'
+    state = record.get('state') or {}
+    if state.get('enabled', True) is False:
+        return 'disabled'
+    if state.get('status') == 'paused_checkpoint':
+        return 'paused_checkpoint'
+    if is_team_run_active(root_session_id):
+        return 'running'
+    if state.get('status') == 'running':
+        return 'stale_running'
+    return 'idle'
+
+
+def _notify_scheduler_idle(board, sid):
+    notify = getattr(board, 'notify_scheduler_session_idle', None)
+    if callable(notify):
+        try:
+            notify(sid)
+        except Exception:
+            pass
+
+
 def codex_app_runs_unattended():
     """True when the Codex desktop App will run Tower-created threads without asking for approval.
 
@@ -4226,6 +4252,7 @@ def _launch_or_resume_codex_worker(
                     'created_by_board': True,
                     'observed_by_board': True,
                     'is_team_worker': True,
+                    'team_role_id': bind_role_id,
                     'status_pending': False,
                     'origin': 'app',
                     'endpoint': 'codex_app',
@@ -4249,6 +4276,7 @@ def _launch_or_resume_codex_worker(
                 board.followups[worker_sid] = {
                     'provider': 'codex',
                     'internal_team_step': True,
+                    'team_role_id': bind_role_id,
                     'status': 'starting',
                     'error': None,
                     'updated_at': now,
@@ -4311,6 +4339,7 @@ def _launch_or_resume_codex_worker(
                 'created_by_board': True,
                 'observed_by_board': True,
                 'is_team_worker': True,
+                'team_role_id': bind_role_id,
                 'status_pending': False,
                 'origin': 'board',
                 'endpoint': 'codex_cli',
@@ -4318,6 +4347,7 @@ def _launch_or_resume_codex_worker(
             board.followups[worker_sid] = {
                 'provider': 'codex',
                 'internal_team_step': True,
+                'team_role_id': bind_role_id,
                 'status': 'running',
                 'error': None,
                 'updated_at': now,
@@ -4350,12 +4380,14 @@ def _launch_or_resume_codex_worker(
             wtask = board.sessions.get(worker_sid)
             if wtask:
                 wtask.pop('completed_at', None)
-                wtask.update(status='running', worker_status='running', status_pending=False, updated_at=now)
+                wtask.update(status='running', worker_status='running', status_pending=False, updated_at=now,
+                             team_role_id=bind_role_id)
                 if worker_sid != root_sid or not wtask.get('_active_background_turn_kind'):
                     wtask['last_activity_at'] = now
             board.followups[worker_sid] = {
                 'provider': 'codex',
                 'internal_team_step': True,
+                'team_role_id': bind_role_id,
                 'status': 'starting',
                 'error': None,
                 'updated_at': now,
@@ -4372,6 +4404,7 @@ def _launch_or_resume_codex_worker(
         wtask = board.sessions.get(worker_sid)
         if wtask:
             wtask['worker_status'] = 'running'
+            wtask['team_role_id'] = bind_role_id
     prompt_with_imgs = cli_dispatch_prompt(board, 'codex', worker_sid, prompt_with_imgs, req_id)
     register_followup_intent(board, worker_sid, intent, prompt_with_imgs)
     with identity.team_runner_identity(team_root_session_id=root_sid, team_role_id=role['id'],
@@ -4393,6 +4426,10 @@ def _launch_or_resume_codex_worker(
             enable_browser_mcp=enable_browser_mcp,
             **channel_options,
         )
+    with board.lock:
+        followup = board.followups.get(worker_sid)
+        if isinstance(followup, dict):
+            followup['team_role_id'] = bind_role_id
     return worker_sid, baseline_count, 'cli'
 
 
@@ -4516,12 +4553,14 @@ def _launch_or_resume_claude_worker(
                 'created_by_board': True,
                 'observed_by_board': True,
                 'is_team_worker': True,
+                'team_role_id': bind_role_id,
                 'origin': 'board',
                 'endpoint': 'claude_cli',
             }
             board.followups[worker_sid] = {
                 'provider': 'claude',
                 'internal_team_step': True,
+                'team_role_id': bind_role_id,
                 'status': 'running',
                 'error': None,
                 'updated_at': now,
@@ -4539,6 +4578,7 @@ def _launch_or_resume_claude_worker(
         wtask = board.sessions.get(worker_sid)
         if wtask:
             wtask['worker_status'] = 'running'
+            wtask['team_role_id'] = bind_role_id
         wtask_copy = dict(wtask or {})
     native = wtask_copy.get('native_session_id') or (existing_worker or {}).get('native_session_id') or worker_sid
     prompt_with_imgs = cli_dispatch_prompt(board, 'claude', worker_sid, prompt_with_imgs, req_id)
@@ -4564,6 +4604,10 @@ def _launch_or_resume_claude_worker(
             read_only_shell=read_only_shell,
             read_only_shell_denied_message=read_only_shell_denied_message,
         )
+    with board.lock:
+        followup = board.followups.get(worker_sid)
+        if isinstance(followup, dict):
+            followup['team_role_id'] = bind_role_id
     return worker_sid, baseline_count, 'cli'
 
 
@@ -4665,11 +4709,13 @@ def _launch_or_resume_antigravity_worker(
                 )
             prefix = f'请在工作目录 {cwd} 下处理以下任务：\n\n' if cwd else ''
             launch_req_id = 'launch_' + launch_id.replace('-', '')
-            envelope = antigravity_queue.delivery_text(
-                antigravity_worktree_prompt(prefix + prompt_with_imgs, record, board=board,
-                                           allow_auto_merge=allow_auto_deploy,
-                                           allow_auto_deploy=allow_auto_deploy), request_id=launch_req_id,
-            )
+            delivery_prompt = prefix + prompt_with_imgs
+            if not teams.is_operator_role(role):
+                delivery_prompt = antigravity_worktree_prompt(
+                    delivery_prompt, record, board=board, allow_auto_merge=allow_auto_deploy,
+                    allow_auto_deploy=allow_auto_deploy,
+                )
+            envelope = antigravity_queue.delivery_text(delivery_prompt, request_id=launch_req_id)
             excluded_conv_ids = excluded_launch_conv_ids(
                 launch_id=launch_id,
                 root_session_id=root_sid,
@@ -4783,6 +4829,10 @@ def _launch_or_resume_antigravity_worker(
                 bound_task = board.sessions.get(bound_sid)
                 if isinstance(bound_task, dict):
                     bound_task['is_team_worker'] = True
+                    bound_task['team_role_id'] = bind_role_id
+                followup = board.followups.get(bound_sid)
+                if isinstance(followup, dict):
+                    followup['team_role_id'] = bind_role_id
                 safe_conv = conv_id.lower() if isinstance(conv_id, str) and conv_id.lower() not in excluded_conv_ids else None
                 native_id = (bound_task or {}).get('native_session_id') or safe_conv
             teams.bind_worker_session(root_sid, bind_role_id, bound_sid, 'antigravity', native_id, app_model=model)
@@ -4828,12 +4878,14 @@ def _launch_or_resume_antigravity_worker(
                     'created_by_board': True,
                     'observed_by_board': True,
                     'is_team_worker': True,
+                    'team_role_id': bind_role_id,
                     'origin': 'board',
                     'endpoint': 'antigravity_cli',
                 }
                 board.followups[sid] = {
                     'provider': 'antigravity',
                     'internal_team_step': True,
+                    'team_role_id': bind_role_id,
                     'status': 'running',
                     'error': None,
                     'updated_at': now,
@@ -4908,6 +4960,8 @@ def _launch_or_resume_antigravity_worker(
     baseline_count = len(read_raw_host_transcript(board, worker_sid).get('messages') or [])
     with board.lock:
         wtask = board.sessions.get(worker_sid)
+        if wtask:
+            wtask['team_role_id'] = bind_role_id
         wtask_copy = dict(wtask or {})
     app_followup = use_app and wtask_copy.get('endpoint') != 'antigravity_cli'
     app_model = model if app_followup and override_app_model else None
@@ -4924,6 +4978,7 @@ def _launch_or_resume_antigravity_worker(
         wtask = board.sessions.get(worker_sid)
         if wtask:
             wtask['worker_status'] = 'running'
+            wtask['team_role_id'] = bind_role_id
         for launch_info in antigravity_launches(board).values():
             if launch_info.get('session_id') == worker_sid:
                 launch_info.update(
@@ -4949,6 +5004,7 @@ def _launch_or_resume_antigravity_worker(
             'provider': 'antigravity',
             'transport': 'app_sidecar',
             'internal_team_step': True,
+            'team_role_id': bind_role_id,
             'coordinator_auto_deploy': allow_auto_deploy,
             'request_id': req_id,
             'prompt': envelope,
@@ -4987,6 +5043,10 @@ def _launch_or_resume_antigravity_worker(
         )
     if worker_sid != root_sid and native:
         schedule_hide_background_conversation(native, force=True)
+    with board.lock:
+        followup = board.followups.get(worker_sid)
+        if isinstance(followup, dict):
+            followup['team_role_id'] = bind_role_id
     return worker_sid, baseline_count, 'cli'
 
 
@@ -8453,9 +8513,10 @@ def _execute_role_attempt(
         is_coordinator and not turn_read_only and not role.get('workflow_read_only')
         and not state.get('active_internal_worktree_task')
     )
-    full_prompt = worktree_deploy_prompt(
-        full_prompt, checkout, board=board, allow_auto_merge=allow_auto_deploy, allow_auto_deploy=allow_auto_deploy,
-    )
+    if not teams.is_operator_role(role):
+        full_prompt = worktree_deploy_prompt(
+            full_prompt, checkout, board=board, allow_auto_merge=allow_auto_deploy, allow_auto_deploy=allow_auto_deploy,
+        )
     if rotation_reason == 'compliance_policy_reset' or compliance_excluded_refs:
         # Shared ledger/delta context must not reintroduce the retired thread's references.
         full_prompt = compliance_sanitizer.redact_compliance_refs(full_prompt, excluded_refs=compliance_excluded_refs)
@@ -13422,6 +13483,7 @@ def _run_dynamic_flow(
         design_confirmed_by_checkpoint = False
         design_gate_reason = ''
 
+    redundant_design_confirm_count = 0
     probe_rejections = min(_PROBE_REJECTION_LIMIT, _safe_nonneg_int((frame or {}).get('probe_rejections')))
 
     def checkpoint_progress():
@@ -14078,12 +14140,28 @@ def _run_dynamic_flow(
             )
             if (not is_frontline_escalatable and structured_wait
                     and structured_wait['payload']['kind'] == 'design_confirm'):
-                checkpoint = dict(checkpoint_progress(), kind='design_confirm',
-                    checkpoint_id=uuid.uuid4().hex[:12],
-                    reason=structured_wait['payload']['summary'],
-                    pending_instruction=current_prompt, dynamic_resume_role_id=current_role['id'])
-                return _record_dynamic_pause_checkpoint(board, root_sid, checkpoint,
-                    role_id=current_role['id'], ledger_text=checkpoint['reason'])
+                if not design_confirmed_by_checkpoint:
+                    checkpoint = dict(checkpoint_progress(), kind='design_confirm',
+                        checkpoint_id=uuid.uuid4().hex[:12],
+                        reason=structured_wait['payload']['summary'],
+                        summary=structured_wait['payload']['summary'], has_pending_wave=False,
+                        user_goal=user_goal, role_mandates=role_mandates, turn_user_text=turn_user_text,
+                        pending_instruction=current_prompt, dynamic_resume_role_id=current_role['id'])
+                    return _record_dynamic_pause_checkpoint(board, root_sid, checkpoint,
+                        role_id=current_role['id'], ledger_text=checkpoint['reason'])
+                redundant_design_confirm_count += 1
+                teams.append_ledger_entry(root_sid, 'system', '已拦截本轮重复确认请求，继续执行。',
+                    role_id=current_role['id'], meta={'kind': 'redundant_design_confirm_blocked',
+                        'count': redundant_design_confirm_count})
+                board.bump_event_seq()
+                if redundant_design_confirm_count <= 2:
+                    current_prompt = (
+                        '用户本轮已确认放行继续执行，禁止重复发起确认卡片或要求用户复读口令。'
+                        '请直接在授权范围内派发执行或直接汇报真实物理阻塞并收口。'
+                    )
+                    continue
+                # Ignore the repeated wait intent and let the ordinary reply settle.
+
             parse_diagnostics = res.get('delegation_diagnostics') or []
             if res.get('blocked_escalations') and not (
                 res['delegations'] or parse_diagnostics or unresolved_delegation_diagnostics
@@ -16429,6 +16507,25 @@ def _resolve_dynamic_turn_entry(cfg, state, *, cur_roles=None, system_trigger=No
     return role_id, role_id == coord_id and coord_id != entry_id
 
 
+def _format_design_confirm_approval_text(checkpoint, note='') -> tuple[str, str]:
+    """Keep the approved operation, rather than inventing a coding instruction."""
+    def compact(value):
+        return ' '.join(str(value or '').split())
+
+    reason = compact(checkpoint.get('reason'))
+    summary = compact(checkpoint.get('summary'))
+    proposal = compact(checkpoint.get('design_proposal'))
+    default_reason = (not reason or reason in {
+        '请确认方案', '请确认后继续', '等待用户确认方案', '等待用户确认',
+    } or ('已完成只读方案规划，等待你确认后派发编码波次' in reason))
+    confirmed_summary = ((proposal or summary) if default_reason else reason)[:280]
+    note = (note or '').strip()
+    approval_text = f"已确认继续执行：{confirmed_summary or note}" if confirmed_summary or note else '已确认，继续执行'
+    if confirmed_summary and note:
+        approval_text += f"\n用户补充：{note}"
+    return approval_text, confirmed_summary
+
+
 def start_team_turn(
     board,
     root_session_id,
@@ -16810,12 +16907,14 @@ def start_team_turn(
                 runtime_bridge.clear_human_recovery_pause(root_session_id)
                 state_updates['checkpoint'] = None
             teams.update_team_state(root_session_id, **state_updates)
-            if resume_checkpoint and checkpoint.get('kind') == 'design_confirm':
+            if checkpoint.get('kind') == 'design_confirm' and (resume_checkpoint or design_reply_intent == 'approve'):
+                approval_text, confirmed_summary = _format_design_confirm_approval_text(checkpoint, note=clean_text)
                 teams.append_ledger_entry(
                     root_session_id,
                     'user_confirmation',
-                    '已确认方案，开始执行编码',
-                    meta={'kind': 'design_confirm_approved', 'checkpoint_id': checkpoint.get('checkpoint_id')},
+                    approval_text,
+                    meta={'kind': 'design_confirm_approved', 'checkpoint_id': checkpoint.get('checkpoint_id'),
+                          **({'confirmed_summary': confirmed_summary} if confirmed_summary else {})},
                 )
             if enable_stage_bypass:
                 teams.append_ledger_entry(
@@ -17145,6 +17244,12 @@ def start_team_turn(
                 if service_restart:
                     restart_context = _build_service_restart_context(board, root_session_id, cp)
                 saved_goal = teams.strip_async_watch_context(cp.get('user_goal') or st.get('last_user_prompt') or '')
+                approval_text, confirmed_summary = ('', '')
+                if cp.get('kind') == 'design_confirm':
+                    approval_text, confirmed_summary = _format_design_confirm_approval_text(
+                        cp, note='' if design_reply_intent == 'approve' else clean_text)
+                    if confirmed_summary and confirmed_summary not in saved_goal:
+                        saved_goal = f"{saved_goal}\n【用户已确认继续执行】：{confirmed_summary}" if saved_goal else approval_text
                 saved_mandates = cp.get('role_mandates') or {}
                 if cp.get('dynamic_resume_role_id'):
                     base_max_hops = max(1, int(cfg.get('max_hops', 12) or 12))
@@ -17178,6 +17283,11 @@ def start_team_turn(
                     )
                     resume_prompt = (cp.get('pending_instruction') or saved_goal or '请继续执行你的职责任务。') + extra
                     coord_id = cp.get('dynamic_coordinator_role_id')
+                    if approval_text and not coord_id:
+                        resume_prompt += (
+                            f"\n\n用户卡片确认：{approval_text}\n"
+                            '请立即在授权范围内执行闭环，严禁再次弹确认卡或让用户复读口令。'
+                        )
                     start_for_resume = dyn_role
                     pending_takeover = cp.get('pending_escalation_takeover')
                     handoff_logged = bool(cp.get('dynamic_handoff_logged', True))
@@ -17654,6 +17764,7 @@ def start_team_turn(
                     if _active_stop_events.get(root_session_id) is stop_event:
                         _active_stop_events.pop(root_session_id, None)
                         _active_runs.pop(root_session_id, None)
+            _notify_scheduler_idle(board, root_session_id)
             board.bump_event_seq()
             notify = getattr(board, '_feishu_service', None)
             if notify is not None and not waiting_for_deploy and not waiting_for_watch:
@@ -17831,6 +17942,7 @@ def _abort_team_start(board, root_session_id, req_id, stop_event, error, *, pres
             if _active_stop_events.get(root_session_id) is stop_event:
                 _active_stop_events.pop(root_session_id, None)
                 _active_runs.pop(root_session_id, None)
+    _notify_scheduler_idle(board, root_session_id)
     if req_id.startswith('workflow_'):
         followup_outbox.sync_from_followup(
             root_session_id, req_id, status='canceled' if stopped else 'failed', error=reason,

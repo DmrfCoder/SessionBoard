@@ -589,3 +589,67 @@ test('probe errors keep resume and only offer extension when permitted', async t
     assert.equal(Boolean(f.button('加时 +4h', card)), canExtend);
   }
 });
+
+for (const [status, wait_reason, tone] of [
+  ['dead_letter', 'archived_needs_confirm', 'error'],
+  ['pending', 'checkpoint_blocked', 'error'],
+  ['pending', 'session_busy', 'warning'],
+]) {
+  test(`callback ${status}/${wait_reason} keeps result, blocker and recovery on both surfaces`, async t => {
+    const f = await fixture(t, {withWatches: true});
+    const watch = f.jobs.find(job => job.job_id === WATCH);
+    watch.status = 'callback_pending';
+    watch.pending_callback = {status, wait_reason, excerpt: '审批完成 ' + UNSAFE, last_error: '投递受阻 ' + UNSAFE,
+      attempt_count: 2, max_attempts: 5, needs_confirm_unarchive: false,
+      needs_confirm_restore_worktree: false, feishu_notify_status: 'unconfigured'};
+    for (const flags of [{}, {needs_confirm_unarchive: true}, {needs_confirm_restore_worktree: true},
+      {needs_confirm_unarchive: true, needs_confirm_restore_worktree: true}]) {
+      Object.assign(watch.pending_callback, {needs_confirm_unarchive: false, needs_confirm_restore_worktree: false}, flags);
+      const label = flags.needs_confirm_unarchive ? flags.needs_confirm_restore_worktree
+        ? '确认解归档、恢复目录并重投' : '确认解归档并重投'
+        : flags.needs_confirm_restore_worktree ? '确认恢复目录并重投' : '一键重投';
+      const expected = {...(flags.needs_confirm_unarchive ? {allow_unarchive: true} : {}),
+        ...(flags.needs_confirm_restore_worktree ? {allow_restore_worktree: true} : {})};
+      f.module.syncSessionWatches(f.watchTask());
+      const detail = f.$('detail-watches');
+      assert.equal(detail.children[0].dataset.tone, tone);
+      assert.match(detail.textContent, /审批完成/);
+      assert.match(detail.textContent, /投递受阻/);
+      assert.match(detail.textContent, /投递 2\/5 次/);
+      assert.match(detail.textContent, /飞书未配置/);
+      assert.equal(f.button('恢复守望', detail), undefined);
+      await f.button(label, detail).click();
+      assert.deepEqual(f.calls.findLast(call => call.path.endsWith('/redeliver')).data, expected);
+      await f.button('转交新会话', detail).click();
+      assert.deepEqual(f.calls.findLast(call => call.path.endsWith('/transfer')).data, {new_session: true});
+      await f.module.open({jobKind: 'async_watch'});
+      const card = f.find(node => node.dataset?.jobId === WATCH);
+      assert.equal(card.dataset.tone, tone);
+      assert.match(card.textContent, /审批完成/);
+      assert.match(card.textContent, /投递受阻/);
+      assert.match(card.textContent, /飞书未配置/);
+      await f.button(label, card).click();
+      assert.deepEqual(f.calls.findLast(call => call.path.endsWith('/redeliver')).data, expected);
+      const refreshed = f.find(node => node.dataset?.jobId === WATCH);
+      await f.button('转交新会话', refreshed).click();
+      assert.deepEqual(f.calls.findLast(call => call.path.endsWith('/transfer')).data, {new_session: true});
+      f.module.close();
+    }
+  });
+}
+
+test('callback badges remain prominent even while the target is running', () => {
+  const scope = {Intl, taskClock: () => '', esc: String, t: key => key};
+  vm.createContext(scope);
+  vm.runInContext(legacy('task-row.js'), scope);
+  for (const [callback, label, tone] of [
+    [{status: 'dead_letter'}, '回调待处理', 'error'],
+    [{status: 'pending', wait_reason: 'checkpoint_blocked'}, '回调待处理', 'error'],
+    [{status: 'pending', wait_reason: 'session_busy'}, '回调排队中', 'warning'],
+  ]) {
+    const badge = scope.taskWatchBadge({status: 'running', async_watches: [
+      {status: 'active'}, {status: 'callback_pending', pending_callback: callback}]});
+    assert.equal(badge.label, label);
+    assert.equal(badge.tone, tone);
+  }
+});

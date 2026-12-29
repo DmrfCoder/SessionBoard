@@ -245,6 +245,12 @@ export class SecureSession {
     this.#controlQueue.push(mux.encodePing(u64(this.#pingCounter)));
   }
 
+  sendChannelKey(scope, channelId, keyEpoch, channelKey, flags = 1) {
+    this.#requireOpen();
+    if (this.role !== 'agent' || this.version < 3) throw new TypeError('only a v3 agent sends channel keys');
+    this.#controlQueue.push(mux.encodeChannelKey(scope, channelId, keyEpoch, channelKey, flags, this.version));
+  }
+
   // ----- outbound streams -------------------------------------------------------------------------------
 
   #requireOpen() {
@@ -421,6 +427,9 @@ export class SecureSession {
     }
     if (this.state !== 'open') throw error(ErrorCode.UNEXPECTED_MESSAGE, 'session not accepted');
     switch (type) {
+      case MuxType.CHANNEL_KEY:
+        if (this.role !== 'device' || this.version < 3) throw error(ErrorCode.UNEXPECTED_MESSAGE, 'only a v3 device receives channel keys');
+        return [{ type: 'channelKey', scope: frame.scope, channelId: frame.channelId, keyEpoch: frame.keyEpoch, channelKey: frame.channelKey, flags: frame.flags }];
       case MuxType.CLOSE: return this.#peerClosed(frame.code);
       case MuxType.PING: this.#controlQueue.push(mux.encodePong(frame.payload)); return [];
       case MuxType.PONG: return [{ type: 'pong', payload: frame.payload }];

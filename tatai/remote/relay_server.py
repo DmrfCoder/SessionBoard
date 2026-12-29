@@ -26,8 +26,10 @@ from .constants import (
     MAX_ENVELOPE_SIZE,
     MAX_INNER_MESSAGE_SIZE,
     PING_SIZE,
+    BrokerGrantFlags, BrokerKind, BrokerStatus, BrokerSubFlags, MAX_BROKER_DEMAND_TOPICS,
 )
 from .errors import RelayProtocolError
+from .broker_store import BrokerQuery, BrokerStore
 
 LOG = logging.getLogger('tower.relay')
 
@@ -45,6 +47,7 @@ MAX_UNREADY_PER_IP = 8
 MAX_REPLACEMENTS_PER_MIN = 6
 REPLACEMENT_COOLDOWN_SECONDS = 60.0
 CLIENT_SEND_QUEUE_MAX = 512
+BROKER_MISS_TIMEOUT = 10.0
 
 
 def _load_websockets():
@@ -92,7 +95,10 @@ class _ClientConn:
         self.last_ping = 0.0
         self.queue = asyncio.Queue(maxsize=CLIENT_SEND_QUEUE_MAX)
         self.closed = False
+        self.failing = False
         self.flushing = False
+        self.granted_channels = set()
+        self.broker_subscriptions = {}
         self.unready_task = None
         self.writer_task = None
 
@@ -121,6 +127,10 @@ class _AgentSlot:
         self.last_recv = time.monotonic()
         self.last_ping = 0.0
         self.send_lock = asyncio.Lock()
+        self.broker_enabled = False
+        self.broker_demands = {}
+        self.broker_pending = {}
+        self.broker_epochs = {}
 
     def unready_count(self):
         return sum(1 for c in self.conns.values() if not c.ready)
@@ -160,6 +170,7 @@ class RelayServer:
         self.feishu_hub = feishu_hub
 
         self.agents = {}
+        self.broker_store = BrokerStore()
         self._slug_owners = {}
         self._load_state()
         if self.feishu_hub is not None and hasattr(self.feishu_hub, 'set_board_url_resolver'):
@@ -213,6 +224,8 @@ class RelayServer:
         self.agents.clear()
         tasks = []
         for slot in slots:
+            self._clear_broker_slot(slot)
+            self.broker_store.drop_agent(slot.agent_id)
             for conn in list(slot.conns.values()):
                 conn.mark_ready_or_closed()
                 tasks.append(self._send_error_and_close(conn.ws, ErrorCode.SHUTDOWN))
@@ -316,6 +329,9 @@ class RelayServer:
             health_doc = {
                 'ok': True,
                 'agents_online': len(self.agents),
+                'broker_v1': True,
+                'broker_cached_bytes': self.broker_store.cached_bytes,
+                'broker_topics': self.broker_store.topic_count,
             }
             if self.feishu_hub is not None:
                 health_doc['feishu_bot'] = self.feishu_hub.public_health()
@@ -465,6 +481,9 @@ class RelayServer:
             return
 
         slot = _AgentSlot(agent_id, ws)
+        slot.broker_enabled = ws.request.headers.get('X-Tower-Broker', '') == '1'
+        # The source establishes a fresh baseline after replacement/reconnect.
+        self.broker_store.drop_agent(agent_id)
         self.agents[agent_id] = slot
         short_id = agent_id.hex()[:8]
 
@@ -484,9 +503,14 @@ class RelayServer:
                     self.daily_quota_mib,
                 )
             )
+            if slot.broker_enabled:
+                await slot.send(envelope.encode_broker_cap(1, self.broker_store.max_object_bytes,
+                                                          self.broker_store.max_agent_cache_bytes))
         except self._ConnectionClosed:
             if self.agents.get(agent_id) is slot:
                 self.agents.pop(agent_id, None)
+                self.broker_store.drop_agent(agent_id)
+            self._clear_broker_slot(slot)
             return
 
         watchdog = asyncio.create_task(self._agent_watchdog(slot))
@@ -498,6 +522,11 @@ class RelayServer:
                     await slot.send(envelope.encode_ping(EnvelopeType.PONG, msg.payload))
                 elif msg.type == EnvelopeType.PONG:
                     continue
+                elif msg.type in (EnvelopeType.BROKER_GRANT, EnvelopeType.BROKER_PUB,
+                                  EnvelopeType.BROKER_PURGE, EnvelopeType.BROKER_PULL_ERR):
+                    if not slot.broker_enabled or self.agents.get(agent_id) is not slot:
+                        raise RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'broker not enabled')
+                    await self._handle_broker_agent(slot, msg)
                 elif msg.type == EnvelopeType.AGENT_SLUG:
                     ack_code = self._register_agent_slug(slot, msg.slug)
                     await slot.send(envelope.encode_agent_slug_ack(ack_code, msg.slug))
@@ -524,6 +553,7 @@ class RelayServer:
                         conn.closed = True
                         conn.flushing = True
                         conn.mark_ready_or_closed()
+                        await self._broker_remove_client(slot, conn)
                         asyncio.create_task(self._flush_and_close_client(conn, 4000 + int(msg.code)))
                 else:
                     raise RelayProtocolError(ErrorCode.UNEXPECTED_MESSAGE, 'unexpected agent envelope')
@@ -533,7 +563,9 @@ class RelayServer:
             await self._send_error_and_close(ws, exc.code)
         finally:
             watchdog.cancel()
+            self._clear_broker_slot(slot)
             if self.agents.get(agent_id) is slot:
+                self.broker_store.drop_agent(agent_id)
                 self.agents.pop(agent_id, None)
                 LOG.info('agent %s offline', short_id)
                 for conn in list(slot.conns.values()):
@@ -544,6 +576,7 @@ class RelayServer:
                 slot.conns.clear()
 
     async def _drop_replaced_slot(self, old):
+        self._clear_broker_slot(old)
         conns = list(old.conns.values())
         old.conns.clear()
         tasks = [self._send_error_and_close(old.ws, ErrorCode.REPLACED)]
@@ -570,10 +603,11 @@ class RelayServer:
             conn.log('closed', 'agent', ws_close_code - 4000, ws_close_code)
 
     async def _fail_client_from_relay(self, slot, conn, error_code):
-        if slot.conns.pop(conn.conn_id, None) is not conn and conn.closed:
+        if slot.conns.pop(conn.conn_id, None) is not conn:
             return
         conn.closed = True
         conn.mark_ready_or_closed()
+        await self._broker_remove_client(slot, conn)
         conn.log('closed', 'relay', error_code, 4000 + error_code, level=logging.WARNING)
         asyncio.create_task(self._send_error_and_close(conn.ws, error_code))
         try:
@@ -692,6 +726,8 @@ class RelayServer:
                         return
                 elif msg.type == EnvelopeType.PONG:
                     continue
+                elif msg.type == EnvelopeType.CLIENT_BROKER_SUB:
+                    await self._handle_broker_sub(slot, conn, msg)
                 elif msg.type == EnvelopeType.CLIENT_DATA:
                     if len(msg.payload) > MAX_INNER_MESSAGE_SIZE:
                         await self._fail_client_from_relay(slot, conn, ErrorCode.MESSAGE_TOO_LARGE)
@@ -713,6 +749,7 @@ class RelayServer:
             was_active = slot.conns.pop(conn_id, None) is conn and not conn.closed
             conn.closed = True
             conn.mark_ready_or_closed()
+            await self._broker_remove_client(slot, conn)
             if conn.writer_task is not None and not conn.flushing:
                 conn.writer_task.cancel()
             if was_active:
@@ -730,6 +767,210 @@ class RelayServer:
                         await slot.send(envelope.encode_conn(EnvelopeType.CONN_CLOSED, conn_id, code))
                     except Exception:
                         pass
+
+    @staticmethod
+    def _clear_broker_slot(slot):
+        for pending in slot.broker_pending.values():
+            pending['task'].cancel()
+        slot.broker_pending.clear()
+        slot.broker_demands.clear()
+
+    def _broker_queue(self, slot, conn, raw):
+        if conn.closed or conn.failing or slot.conns.get(conn.conn_id) is not conn:
+            return False
+        try:
+            conn.queue.put_nowait(('DATA', raw))
+            return True
+        except asyncio.QueueFull:
+            # Mark synchronously so a large fanout schedules only one failure task per slow peer.
+            conn.failing = True
+            asyncio.create_task(self._fail_client_from_relay(slot, conn, ErrorCode.FLOW_CONTROL_ERROR))
+            return False
+
+    def _broker_sync(self, slot, conn, key, latest, status):
+        return self._broker_queue(slot, conn, envelope.encode_client_broker_sync(*key, latest, status))
+
+    def _broker_send_query(self, slot, conn, key, query):
+        if key[0] not in conn.granted_channels:
+            return False
+        for obj in query.objects:
+            for idx, payload in enumerate(obj.chunks):
+                raw = envelope.encode_client_broker_data(obj.channel_id, obj.topic_id, obj.seq, obj.key_epoch,
+                                                         obj.kind, idx, len(obj.chunks), payload)
+                if not self._broker_queue(slot, conn, raw):
+                    return False
+        return self._broker_sync(slot, conn, key, query.latest_seq, query.status)
+
+    async def _broker_demand(self, slot, channel_id):
+        if not slot.broker_enabled or self.agents.get(slot.agent_id) is not slot:
+            return
+        peers, topics = set(), set()
+        for conn in slot.conns.values():
+            if conn.closed or channel_id not in conn.granted_channels:
+                continue
+            selected = {topic for channel, topic in conn.broker_subscriptions if channel == channel_id}
+            if selected:
+                peers.add(conn.conn_id)
+                topics.update(selected)
+        for (channel, topic), pending in slot.broker_pending.items():
+            if channel == channel_id and pending['waiters']:
+                peers.update(pending['waiters'])
+                topics.add(topic)
+        signature = (len(peers), tuple(sorted(topics)))
+        old = slot.broker_demands.get(channel_id)
+        if old == signature or (old is None and signature == (0, ())):
+            return
+        if signature == (0, ()):
+            slot.broker_demands.pop(channel_id, None)
+        else:
+            slot.broker_demands[channel_id] = signature
+        await slot.send(envelope.encode_broker_demand(channel_id, *signature))
+
+    async def _broker_remove_client(self, slot, conn):
+        channels = {key[0] for key in conn.broker_subscriptions}
+        conn.broker_subscriptions.clear()
+        conn.granted_channels.clear()
+        for key, pending in list(slot.broker_pending.items()):
+            if pending['waiters'].pop(conn.conn_id, None) is not None:
+                channels.add(key[0])
+            if not pending['waiters']:
+                pending['task'].cancel()
+                slot.broker_pending.pop(key, None)
+        for channel in channels:
+            try:
+                await self._broker_demand(slot, channel)
+            except Exception:
+                pass
+
+    async def _broker_finish_pending(self, slot, key, status):
+        pending = slot.broker_pending.pop(key, None)
+        if not pending:
+            return
+        if pending['task'] is not asyncio.current_task():
+            pending['task'].cancel()
+        for conn_id in pending['waiters']:
+            conn = slot.conns.get(conn_id)
+            if conn and key[0] in conn.granted_channels:
+                self._broker_sync(slot, conn, key, 0, status)
+        await self._broker_demand(slot, key[0])
+
+    async def _broker_miss_timer(self, slot, key):
+        try:
+            await asyncio.sleep(BROKER_MISS_TIMEOUT)
+            await self._broker_finish_pending(slot, key, BrokerStatus.MISS_TIMEOUT)
+        except asyncio.CancelledError:
+            pass
+
+    async def _handle_broker_sub(self, slot, conn, msg):
+        key = (msg.channel_id, msg.topic_id)
+        if (not slot.broker_enabled or msg.channel_id not in conn.granted_channels
+                or self.agents.get(slot.agent_id) is not slot or conn.closed):
+            self._broker_sync(slot, conn, key, 0, BrokerStatus.FORBIDDEN)
+            return
+        if msg.flags == BrokerSubFlags.UNSUBSCRIBE:
+            conn.broker_subscriptions.pop(key, None)
+            pending = slot.broker_pending.get(key)
+            if pending:
+                pending['waiters'].pop(conn.conn_id, None)
+                if not pending['waiters']:
+                    pending['task'].cancel()
+                    slot.broker_pending.pop(key, None)
+            await self._broker_demand(slot, key[0])
+            return
+        # Limit both persistent and one-shot demand metadata, not only ciphertext bytes.
+        topics = {topic for channel, topic in slot.broker_pending if channel == key[0]}
+        for peer in slot.conns.values():
+            topics.update(topic for channel, topic in peer.broker_subscriptions if channel == key[0])
+        if ((len(topics) >= MAX_BROKER_DEMAND_TOPICS and key[1] not in topics)
+                or (len(conn.broker_subscriptions) >= MAX_BROKER_DEMAND_TOPICS
+                    and key not in conn.broker_subscriptions)
+                or (len(slot.broker_pending) >= 4096 and key not in slot.broker_pending)):
+            self._broker_sync(slot, conn, key, 0, BrokerStatus.MISS_TIMEOUT)
+            return
+        if msg.flags & BrokerSubFlags.SUBSCRIBE:
+            conn.broker_subscriptions[key] = msg.since_seq
+        query = self.broker_store.query_since(slot.agent_id, *key, msg.since_seq)
+        if query.status != BrokerStatus.NOT_FOUND:
+            self._broker_send_query(slot, conn, key, query)
+            if key in conn.broker_subscriptions:
+                conn.broker_subscriptions[key] = query.latest_seq
+            await self._broker_demand(slot, key[0])
+            return
+        pending = slot.broker_pending.get(key)
+        first = pending is None
+        if first:
+            pending = {'waiters': {}, 'task': asyncio.create_task(self._broker_miss_timer(slot, key))}
+            slot.broker_pending[key] = pending
+        pending['waiters'][conn.conn_id] = msg.since_seq
+        await self._broker_demand(slot, key[0])
+        if first and slot.broker_pending.get(key) is pending:
+            await slot.send(envelope.encode_broker_pull(*key))
+
+    async def _handle_broker_agent(self, slot, msg):
+        key = (msg.channel_id, msg.topic_id)
+        if msg.type == EnvelopeType.BROKER_GRANT:
+            conn = slot.conns.get(msg.conn_id)
+            if not conn or conn.closed:
+                return
+            if msg.flags == BrokerGrantFlags.REVOKE:
+                await self._fail_client_from_relay(slot, conn, ErrorCode.REVOKED)
+            else:
+                if len(conn.granted_channels) >= MAX_BROKER_DEMAND_TOPICS:
+                    raise RelayProtocolError(ErrorCode.QUOTA_EXCEEDED, 'too many granted channels')
+                conn.granted_channels.add(msg.channel_id)
+            return
+        if msg.type == EnvelopeType.BROKER_PURGE:
+            self.broker_store.purge(slot.agent_id, *key)
+            for conn in slot.conns.values():
+                for selected in conn.broker_subscriptions:
+                    if selected[0] == key[0] and (key[1] == bytes(16) or selected == key):
+                        conn.broker_subscriptions[selected] = 0
+            for selected, pending in slot.broker_pending.items():
+                if selected[0] == key[0] and (key[1] == bytes(16) or selected == key):
+                    pending['waiters'] = {cid: 0 for cid in pending['waiters']}
+            return
+        if msg.type == EnvelopeType.BROKER_PULL_ERR:
+            await self._broker_finish_pending(slot, key, msg.code)
+            return
+        old_epoch = slot.broker_epochs.get(key[0])
+        try:
+            obj = self.broker_store.publish(slot.agent_id, msg)
+        except ValueError as exc:
+            raise RelayProtocolError(ErrorCode.PROTOCOL_ERROR, str(exc)) from None
+        if old_epoch is None or msg.key_epoch > old_epoch:
+            slot.broker_epochs[key[0]] = msg.key_epoch
+            for conn in slot.conns.values():
+                for selected in conn.broker_subscriptions:
+                    if selected[0] == key[0]:
+                        conn.broker_subscriptions[selected] = 0
+            for selected, pending in slot.broker_pending.items():
+                if selected[0] == key[0]:
+                    pending['waiters'] = {cid: 0 for cid in pending['waiters']}
+        if obj is None:
+            return
+        pending = slot.broker_pending.get(key)
+        waiters = pending['waiters'] if pending else {}
+        for conn in list(slot.conns.values()):
+            if conn.closed or key[0] not in conn.granted_channels:
+                continue
+            since = waiters.get(conn.conn_id, conn.broker_subscriptions.get(key))
+            if since is None:
+                continue
+            query = self.broker_store.query_since(slot.agent_id, *key, since)
+            if query.status == BrokerStatus.NOT_FOUND:
+                # An uncached large object can still serve the current flight directly.
+                if obj.kind != BrokerKind.DELTA or (since > 0 and obj.seq == since + 1):
+                    query = BrokerQuery(BrokerStatus.SENT, obj.seq, (obj,))
+                else:
+                    continue
+            if self._broker_send_query(slot, conn, key, query):
+                waiters.pop(conn.conn_id, None)
+                if key in conn.broker_subscriptions:
+                    conn.broker_subscriptions[key] = query.latest_seq
+        if pending and not waiters:
+            pending['task'].cancel()
+            slot.broker_pending.pop(key, None)
+            await self._broker_demand(slot, key[0])
 
     async def _client_writer(self, conn):
         try:

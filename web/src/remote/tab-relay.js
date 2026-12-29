@@ -1,3 +1,4 @@
+import {createIdbVideoStore} from '../net/videos.js';
 // One relay owner per endpoint and browser storage partition. Other tabs send board
 // requests to that owner and subscribe to its event streams through BroadcastChannel.
 import {dispatchRelayEvent, RelayEventSource} from '../net/events.js';
@@ -219,7 +220,7 @@ export function createTabRelay({
     if (entry) return entry;
     const connection = createConnection({url: endpoint, store: keys});
     // The underlying transport owns the ETag cache. Image URLs belong to each page.
-    const transport = createTransport({connection, document: null, images: {dispose() {}}});
+    const transport = createTransport({connection, videoStore: null, document: null, images: {dispose() {}}});
     entry = {agentId, connection, transport, instance: nextId(), hubs: new Map(), peers: new Set()};
     agents.set(agentId, entry);
     entry.unsubscribe = connection.subscribe((status) => {
@@ -696,7 +697,7 @@ export function createTabRelay({
   }
 
   function createManagedRelay() {
-    const videos = createVideoCache();
+    const videos = createVideoCache({store: createIdbVideoStore()});
     const mediaTimeoutMs = rpcTimeoutMs >= 30000 ? 180000 : rpcTimeoutMs;
     const item = {
       agentId: null, active: false, status: IDLE, session: 0, binding: 0,
