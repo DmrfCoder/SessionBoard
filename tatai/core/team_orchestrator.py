@@ -9705,6 +9705,8 @@ def _record_harness_pause_checkpoint(
     design_confirmed=False,
     design_confirmed_by_checkpoint=False,
     design_gate_reason='',
+    turn_accumulated_metrics=None,
+    preserve_in_turn_session=False,
 ):
     """Record an unavailable channel and transition the team to a resumable checkpoint."""
     paused_at = time.time()
@@ -9780,6 +9782,8 @@ def _record_harness_pause_checkpoint(
         **({'design_confirmed': True} if design_confirmed else {}),
         **({'design_confirmed_by_checkpoint': True} if design_confirmed_by_checkpoint else {}),
         **({'design_gate_reason': design_gate_reason} if design_gate_reason else {}),
+        **({'turn_accumulated_metrics': dict(turn_accumulated_metrics)} if turn_accumulated_metrics else {}),
+        **({'preserve_in_turn_session': True} if preserve_in_turn_session else {}),
     }
     hint = (
         checkpoint['resume_hint'] if company_pause

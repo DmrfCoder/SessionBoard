@@ -3080,6 +3080,37 @@ class CoordinatorSegmentMetricsTests(_IsolatedHealthTestCase):
             self.assertEqual(metrics[key], 25)
         self.assertEqual(metrics['step_tokens'], 10)
 
+    def test_harness_pause_checkpoint_accepts_and_persists_turn_metrics_and_preserve_flag(self):
+        sid = 'pause-metrics-root'
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        teams.enable_team_session(sid, cfg, virtual_root=True)
+        self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity',
+                                   'cwd': str(self.workspace), 'status': 'running'}
+        role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+        seq = teams.append_ledger_entry(sid, 'user', '继续完成改稿')
+        prior = dict.fromkeys(team_orchestrator._COORDINATOR_METRIC_KEYS, 7)
+        prior['segment_count'] = 2
+
+        pause = team_orchestrator._HarnessUnavailablePause(
+            role=role,
+            host='codex',
+            reason='公司渠道暂时不可用',
+            pause_kind='company_channel',
+            recovery_mode='aiden',
+            can_fallback_cli=False,
+        )
+        with patch.object(team_orchestrator, '_execute_role_step', side_effect=pause):
+            status = team_orchestrator._run_dynamic_flow(
+                self.board, sid, cfg, role, '继续完成改稿', user_goal='继续完成改稿', turn_user_text='继续完成改稿',
+                turn_start_seq=seq,
+                resume_frame={'turn_accumulated_metrics': prior, 'preserve_in_turn_session': True},
+            )
+        self.assertEqual(status, 'paused_checkpoint')
+        cp = (teams.get_team_session(sid) or {}).get('state', {}).get('checkpoint') or {}
+        self.assertEqual(cp.get('kind'), 'company_channel')
+        self.assertEqual(cp.get('turn_accumulated_metrics', {}).get('segment_count'), 2)
+        self.assertTrue(cp.get('preserve_in_turn_session'))
+
 
 class ReadonlyCoordinatorEffortTests(_IsolatedHealthTestCase):
     def test_long_inquiry_downgrades_high_tiers_without_mutating_role(self):
