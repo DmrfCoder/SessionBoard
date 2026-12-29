@@ -10809,11 +10809,12 @@ def _scope_covers_all_files(scope_paths):
 
 
 def _hash_paths_for_review(cwd, paths):
-    if not cwd:
-        return {}
     scopes = _normalize_attributed_file_paths(paths, cwd)
+    if not cwd or not scopes or _scope_covers_all_files(scopes):
+        return {}
     try:
-        proc = subprocess.run(['git', 'ls-files', '-co', '--exclude-standard', '-z'],
+        proc = subprocess.run(['git', 'ls-files', '-co', '--exclude-standard', '-z', '--',
+                               *(':(literal)' + p.removesuffix(_DELETION_SUFFIX) for p in scopes)],
                               cwd=cwd, capture_output=True, check=True)
         files = set(proc.stdout.decode().split('\0')) - {''}
     except (OSError, subprocess.SubprocessError):
@@ -10844,14 +10845,41 @@ def _hash_paths_for_review(cwd, paths):
     return hashes
 
 
+def _review_tree_file_entries(cwd, tree_sha, paths):
+    """Read only requested tree entries; never hash or persist the whole repository."""
+    if not cwd or not re.fullmatch(r'[0-9a-fA-F]{40,64}', str(tree_sha or '')) or not paths:
+        return None
+    try:
+        proc = subprocess.run(['git', 'ls-tree', '-rz', '--full-tree', tree_sha, '--',
+                               *(':(literal)' + path for path in paths)],
+                              cwd=cwd, capture_output=True, check=True)
+        entries = {}
+        for row in proc.stdout.split(b'\0'):
+            if row:
+                value, path = row.split(b'\t', 1)
+                entries[os.fsdecode(path)] = value
+        return entries
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def _delivery_has_current_clean_review(receipts, roles, review_history, current_tree, production_files,
                                        *, cwd=None, current_content_tree='', current_file_hashes=None):
     history = [e for e in (review_history or {}).values() if isinstance(e, dict)
                and e.get('verdict') in {'PASS', 'CLEAN'}]
     has_receipt = _receipts_have_clean_independent_review(receipts, roles)
     covered = set()
+    fallback_verified = None
+    tree_entries = {}
     production = [p.removesuffix(_DELETION_SUFFIX)
                   for p in _normalize_attributed_file_paths(production_files, cwd)]
+    def may_use_unchanged_production():
+        nonlocal fallback_verified
+        if fallback_verified is None:
+            fallback_verified = (not _receipts_have_unresolved_failure_signal(receipts, roles)
+                and _receipts_have_passing_verification(receipts, changed_files=production))
+        return fallback_verified
+
     for entry in history:
         tree_matches = bool(current_tree and entry.get('verified_tree_sha') == current_tree)
         content_matches = bool(current_content_tree and
@@ -10859,6 +10887,13 @@ def _delivery_has_current_clean_review(receipts, roles, review_history, current_
         scopes = _normalize_attributed_file_paths(entry.get('reviewed_files') or (), cwd)
         all_files = entry.get('covers_all_files') or '.' in scopes
         hashes = entry.get('verified_file_hashes') or {}
+        previous_entries = current_entries = None
+        if all_files and not content_matches and not (tree_matches and has_receipt):
+            previous_sha = entry.get('verified_content_tree_sha') or ''
+            for sha in (previous_sha, current_content_tree):
+                if sha not in tree_entries:
+                    tree_entries[sha] = _review_tree_file_entries(cwd, sha, production)
+            previous_entries, current_entries = tree_entries[previous_sha], tree_entries[current_content_tree]
         for path in production:
             in_scope = all_files or any(path == scope or path.startswith(scope.rstrip('/') + '/')
                                        for scope in scopes)
@@ -10866,16 +10901,38 @@ def _delivery_has_current_clean_review(receipts, roles, review_history, current_
                 continue
             if content_matches or (tree_matches and has_receipt):
                 covered.add(path)
-            elif (current_file_hashes is not None and path in hashes
+            elif (all_files and previous_entries is not None and current_entries is not None
+                  and previous_entries.get(path) == current_entries.get(path)
+                  and may_use_unchanged_production()):
+                covered.add(path)
+            elif (not all_files and current_file_hashes is not None and path in hashes
                   and hashes[path] == current_file_hashes.get(path)
-                  and _receipts_have_passing_verification(receipts, changed_files=production)):
+                  and may_use_unchanged_production()):
                 covered.add(path)
     return bool(history) and all(p in covered for p in production)
 
 
 _REVIEW_WAIVER_CONTEXT_RE = re.compile(r'审查|复审|评审|终审|门禁|review', re.I)
-_REVIEW_WAIVER_YES_RE = re.compile(r'豁免|免审|跳过|无需|不需要|不用|直接.{0,8}(?:交付|结单|合回|部署)', re.I)
-_REVIEW_WAIVER_NO_RE = re.compile(r'不(?:同意|允许|接受|要|予|能|需要).*豁免|拒绝|不豁免|不跳过|不能跳过|不要跳过|不允许跳过|不免审|暂缓|补审|重新.{0,6}(?:审查|复审|评审)|继续.{0,6}(?:审查|复审|评审)|先.{0,8}(?:审查|复审|评审)|(?<!不)需要.{0,6}(?:审查|复审|评审)|必须.{0,6}(?:审查|复审|评审)')
+_REVIEW_WAIVER_SUBJECT = r'(?:独立)?(?:代码)?(?:审查|复审|评审|终审|门禁|review)'
+_REVIEW_WAIVER_YES_RE = re.compile(
+    r'(?:无需|不需要|不用|不必|免于)[^，,。；;\n]{0,6}(?:再)?(?:做|走|等|跑|进行|补)?' + _REVIEW_WAIVER_SUBJECT
+    + r'|(?:豁免|跳过|免除)[^，,。；;\n]{0,6}' + _REVIEW_WAIVER_SUBJECT
+    + r'|' + _REVIEW_WAIVER_SUBJECT + r'[^，,。；;\n]{0,6}(?:豁免|免审|跳过)', re.I)
+_REVIEW_WAIVER_NO_RE = re.compile(
+    r'(?:不(?:同意|允许|接受|要|予|能|可|准|得|行)|别|禁止|严禁)[^，,。；;\n]{0,6}'
+    r'(?:豁免|免审|跳过|直接.{0,8}(?:交付|结单|合回|部署))'
+    r'|不(?:豁免|免审|跳过|直接.{0,8}(?:交付|结单|合回|部署))'
+    r'|^不(?:同意|允许|接受|要|行|可以)?[。.!！]?$|拒绝|暂缓|补审'
+    r'|(?:重新|继续|先|等|等待).{0,8}(?:审查|复审|评审|门禁)'
+    r'|(?<!不)需要.{0,6}(?:审查|复审|评审)|必须.{0,6}(?:审查|复审|评审)', re.I)
+_REVIEW_WAIVER_MENTION_RE = re.compile(
+    r'[?？]|是否|能否|可否|怎么|如何|为什么|为何|没用|无效|不生效|不管用'
+    r'|豁免.{0,6}(?:弹窗|卡片|按钮|逻辑|机制|问题)', re.I)
+_REVIEW_WAIVER_CARD_YES_RE = re.compile(
+    r'^(?:同意|确认|是|可以|豁免|免审)[。.!！]?$'
+    r'|(?:同意|确认|允许|接受).{0,6}(?:豁免|免审|跳过)'
+    r'|^(?:豁免|免审|跳过)(?:[，,。；;]|$)'
+    r'|直接.{0,8}(?:交付|结单|合回|部署)', re.I)
 
 
 def _user_waived_review_gate(user_confirmations, *, turn_user_text='', min_seq=0):
@@ -10892,10 +10949,16 @@ def _user_waived_review_gate(user_confirmations, *, turn_user_text='', min_seq=0
         for question, answer in decisions:
             if not _REVIEW_WAIVER_CONTEXT_RE.search(question + answer):
                 continue
-            if _REVIEW_WAIVER_NO_RE.search(answer):
+            if _REVIEW_WAIVER_NO_RE.search(answer.strip()):
                 waived = False
-            elif _REVIEW_WAIVER_YES_RE.search(answer) or (question and answer.strip() in {'同意', '确认', '是'}
-                                                       and _REVIEW_WAIVER_YES_RE.search(question)):
+                continue
+            # Only an explicit decision can waive a gate, never a complaint about the waiver UI.
+            if _REVIEW_WAIVER_MENTION_RE.search(answer):
+                continue
+            if _REVIEW_WAIVER_YES_RE.search(answer):
+                waived = True
+            elif (question and _REVIEW_WAIVER_YES_RE.search(question)
+                  and _REVIEW_WAIVER_CARD_YES_RE.search(answer.strip())):
                 waived = True
     return waived
 
@@ -11126,7 +11189,7 @@ def _audit_closing_reply(
     if not deterministic_issue and not review_waived and _DELIVERY_TAG_RE.search(draft):
         production_files = [path for path in attributed_changed_files if not _is_low_risk_asset_path(path)]
         if production_files and not _delivery_has_current_clean_review(
-                receipt_entries, roles, merged_review_history, current_tree, production_files, cwd=cwd,
+                normalized_receipts, roles, merged_review_history, current_tree, production_files, cwd=cwd,
                 current_content_tree=review_guard.capture_worktree_snapshot_tree(cwd),
                 current_file_hashes=_hash_paths_for_review(cwd, production_files)):
             deterministic_issue = '交付合回或部署前，须补齐覆盖当前代码树的 CLEAN/PASS 集中独立审查。'
@@ -12984,8 +13047,9 @@ def _record_review_history_entry(
     certified = verdict in {'PASS', 'CLEAN'}
     review_history[rkey]['covers_all_files'] = bool(certified and _scope_covers_all_files(scope_paths))
     review_history[rkey]['verified_content_tree_sha'] = snap_fn(cwd) if certified and cwd and callable(snap_fn) else ''
-    review_history[rkey]['verified_file_hashes'] = _hash_paths_for_review(
-        cwd, None if review_history[rkey]['covers_all_files'] else review_history[rkey]['reviewed_files']) if certified else {}
+    review_history[rkey]['verified_file_hashes'] = (
+        _hash_paths_for_review(cwd, review_history[rkey]['reviewed_files'])
+        if certified and not review_history[rkey]['covers_all_files'] else {})
     if verdict in {'PASS', 'CLEAN'}:
         pass_files = set(_normalize_review_rel_paths(review_history[rkey].get('reviewed_files'), cwd=cwd))
         for other_key, entry in review_history.items():
@@ -12999,7 +13063,7 @@ def _record_review_history_entry(
                 entry.get('unresolved_files') or entry.get('reviewed_files'),
                 cwd=cwd,
             )
-            if not pass_files or (unresolved and set(unresolved).issubset(pass_files)):
+            if review_history[rkey]['covers_all_files'] or (unresolved and set(unresolved).issubset(pass_files)):
                 entry['verdict'] = 'SUPERSEDED'
                 entry['unresolved_files'] = []
                 entry['superseded_by'] = rkey
