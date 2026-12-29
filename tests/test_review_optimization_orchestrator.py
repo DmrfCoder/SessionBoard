@@ -62,6 +62,12 @@ class _ReviewOptTestCase(unittest.TestCase):
             patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'),
             patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'),
             patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'),
+            patch.object(core_board.Board, 'available_models', return_value=[
+                {'id': 'gpt-6.2-sol', 'default_effort': 'medium', 'efforts': ['low', 'medium', 'high', 'xhigh']}]),
+            patch.object(final_gate, 'resolve_gate_target', return_value={
+                'host': 'codex', 'harness': 'cli', 'model': 'aiden_gw/aiu-gpt-6.1-sol', 'effort': 'medium'}),
+            patch.object(final_gate, 'evaluate', return_value={
+                'verdict': 'PASS', 'summary': '测试隔离复核通过', 'hard_issues': [], 'item_updates': []}),
             patch.object(team_orchestrator, '_should_call_archive_bridge', return_value=False),
             patch.object(team_orchestrator, 'schedule_hide_background_conversation'),
         ]

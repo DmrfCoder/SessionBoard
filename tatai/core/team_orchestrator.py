@@ -220,14 +220,15 @@ AUTO_REVIEW_SHARD_CAP = 2  # Never exceed MAX_PARALLEL_NONWRITE_BATCH
 INTRA_TURN_ROTATE_CONTEXT_RATIO = 0.78
 COORDINATOR_NEW_TURN_ROTATE_CONTEXT_RATIO = 0.78
 COORDINATOR_INTRA_TURN_ROTATE_CONTEXT_RATIO = 0.78
-COORDINATOR_SETTLED_BOUNDARY_WORKING_SET_TOKENS = 200_000
-COORDINATOR_NEW_TURN_MAX_WORKING_SET_TOKENS = 320_000
-COORDINATOR_INTRA_TURN_MAX_WORKING_SET_TOKENS = 500_000
+COORDINATOR_SETTLED_BOUNDARY_WORKING_SET_TOKENS = 150_000
+COORDINATOR_NEW_TURN_MAX_WORKING_SET_TOKENS = 220_000
+COORDINATOR_INTRA_TURN_MAX_WORKING_SET_TOKENS = 260_000
 DEFAULT_FALLBACK_CONTEXT_WINDOW = 200_000
 WORKER_COLD_CACHE_TTL_SECS = 600.0  # 10m KV cache expiry threshold for non-coordinator workers
 WORKER_COLD_ROTATE_MIN_TOKENS = 180_000
 WORKER_MAX_COMPACTIONS = 2
 COORDINATOR_COLD_ROTATE_MIN_TOKENS = 200_000
+COORDINATOR_IDLE_EXPIRED_ROTATE_MIN_TOKENS = 100_000
 COORDINATOR_COLD_CACHE_TTL_SECS = 600.0  # 10m KV cache expiry threshold
 COORDINATOR_INTRA_TURN_COLD_MIN_TOKENS = 200_000
 COORDINATOR_COLD_MISS_MIN_RATIO = 0.45
@@ -7421,6 +7422,25 @@ def _resolve_worker_context_window(wsession, role=None, *, context_tokens: int =
     return DEFAULT_FALLBACK_CONTEXT_WINDOW
 
 
+def _coordinator_idle_age_secs(wsession, worker=None, *, now=None):
+    """Use model activity, not cursor/bookkeeping updates, to measure cache idle age."""
+    ws = wsession or {}
+    last_active = _timestamp_epoch(ws.get('last_activity_at'))
+    if not last_active:
+        last_active = _timestamp_epoch(ws.get('updated_at')) or _timestamp_epoch((worker or {}).get('updated_at'))
+    return max(0.0, (time.time() if now is None else now) - last_active) if last_active else 0.0
+
+
+def _coordinator_channel_cache_ttl_secs(host, model):
+    resolve = getattr(teams, 'channel_prompt_cache_ttl_secs', None)
+    ttl = resolve(host, model) if callable(resolve) else COORDINATOR_COLD_CACHE_TTL_SECS
+    try:
+        ttl = float(ttl)
+    except (TypeError, ValueError):
+        return COORDINATOR_COLD_CACHE_TTL_SECS
+    return ttl if 0 < ttl < float('inf') else COORDINATOR_COLD_CACHE_TTL_SECS
+
+
 def _coordinator_last_step_cold_miss(
     wsession, root_sid, role_id, turn_start_seq, *, context_window: int = 0,
 ) -> tuple[int, bool]:
@@ -8165,7 +8185,15 @@ def _execute_role_attempt(
         intra_turn_cap = min(int(ctx_window * COORDINATOR_INTRA_TURN_ROTATE_CONTEXT_RATIO),
                              COORDINATOR_INTRA_TURN_MAX_WORKING_SET_TOKENS)
         settled_cap = min(new_turn_cap, COORDINATOR_SETTLED_BOUNDARY_WORKING_SET_TOKENS)
-        if _is_new_user_turn(state, is_new_turn):
+        idle_age = _coordinator_idle_age_secs(wsession, existing_worker)
+        channel_ttl = _coordinator_channel_cache_ttl_secs(
+            role.get('host') or '', effective_model or role.get('model') or '',
+        )
+        if idle_age >= channel_ttl and eff_ctx_tokens >= COORDINATOR_IDLE_EXPIRED_ROTATE_MIN_TOKENS:
+            existing_worker = None
+            session_rotated = True
+            rotation_reason = 'coordinator_idle_cache_expired'
+        elif _is_new_user_turn(state, is_new_turn):
             if (ctx_window > 0 and eff_ctx_tokens >= settled_cap
                     and _has_settled_deploy_boundary_since(
                         root_sid, _safe_nonneg_int(existing_worker.get('cursor_seq')), state,
@@ -10576,9 +10604,57 @@ def _gate_history(root_sid, turn_start_seq, roles, *, ignore_deploy_handoff_pass
     return list(reversed(history))
 
 
+_DELIVERY_TAG_RE = re.compile(r'<tower-(?:merge-to-main|deploy-after-merge)\b', re.I)
+_REVIEW_PASS_CLAIM_RE = re.compile(r'(?:审查|复审|评审|终审).{0,12}(?:已通过|通过|PASS|CLEAN)', re.I)
+_DEPLOY_DONE_CLAIM_RE = re.compile(
+    r'(?:已|已经).{0,12}(?:合回|部署|重启|生效)|(?:合回|部署|重启).{0,12}(?:完成|生效)', re.I)
+_PENDING_DEPLOY_RE = re.compile(r'待|等待|尚未|未(?:完成|部署|合回|生效)|未合回|未部署|没有|不(?:会|得|允许)|禁止|后续|之后|将|计划|需要|请求|交付.*(?:执行|处理)')
+
+
+def _closing_claims_review_pass(draft):
+    return any(_REVIEW_PASS_CLAIM_RE.search(clause) and not re.search(r'未通过|不通过|尚未|待|等待|需', clause)
+               for clause in re.split(r'[。！!；;，,\n]', str(draft or '')))
+
+
+def _closing_deterministic_issue(draft, *, review_history=None, worktree_deploy_deferred=False,
+                                 post_deploy_closeout=False):
+    delivery = bool(_DELIVERY_TAG_RE.search(str(draft or '')))
+    positive_review = _closing_claims_review_pass(draft)
+    if (delivery or positive_review) and _has_active_review_revise(review_history):
+        return '存在未闭合审查打回，须完成集中独立复审后再交付。'
+    if worktree_deploy_deferred and not post_deploy_closeout:
+        for clause in re.split(r'[。！!；;，,\n]', str(draft or '')):
+            if _DEPLOY_DONE_CLAIM_RE.search(clause) and not _PENDING_DEPLOY_RE.search(clause):
+                return '隔离任务尚未结算部署，不得宣称已合回、部署或重启生效。'
+    return None
+
+
+def _delivery_has_current_clean_review(receipts, roles, review_history, current_tree, production_files):
+    if not _receipts_have_clean_independent_review(receipts, roles) or not current_tree:
+        return False
+    covered = set()
+    for entry in (review_history or {}).values():
+        if (isinstance(entry, dict) and entry.get('verdict') in {'PASS', 'CLEAN'}
+                and entry.get('verified_tree_sha') == current_tree):
+            covered.update(entry.get('reviewed_files') or ())
+    return all(any(scope == '.' or path == scope or path.startswith(scope.rstrip('/') + '/')
+                   for scope in covered) for path in production_files)
+
+
+def _record_deterministic_gate_rejection(board, root_sid, result, reason, round_number):
+    audit = {'gate_verdict': 'REJECT', 'gate_tier': 'deterministic', 'round': round_number,
+             'summary': reason, 'hard_issues': [{'reason': reason, 'action_required': 'needs_execution'}],
+             'attempt_count': 0, 'duration_ms': 0}
+    result['reply_meta']['deterministic_final_gate'] = audit
+    teams.append_ledger_entry(root_sid, 'gate', '交付核对退回补充', meta=audit)
+    teams.update_team_state(root_sid, final_gate_state={'status': 'reject', **audit})
+    board.bump_event_seq()
+    return audit
+
+
 def _audit_closing_reply(
     board, root_sid, team_cfg, role, result, gate_cfg, cwd, *, user_goal, turn_user_text,
-    turn_start_seq, initial_workspace, round_number, stop_event, turn_start_head=None,
+    turn_start_seq, initial_workspace, round_number, stop_event, turn_start_head=None, deterministic_only=False,
 ):
     from tatai.web.handlers.worktree import bound_worktree, is_authorized_deploy_continue_handoff
 
@@ -10733,6 +10809,29 @@ def _audit_closing_reply(
         'has_independent_review': signals.get('has_independent_review_pass', False),
         'prior_tree_verified': prior_tree_verified,
     }
+    deterministic_issue = _closing_deterministic_issue(
+        draft, review_history=team_state.get('recent_review_history'),
+        worktree_deploy_deferred=worktree_deferred, post_deploy_closeout=post_deploy_closeout,
+    )
+    if not deterministic_issue and (_DELIVERY_TAG_RE.search(draft) or _closing_claims_review_pass(draft)):
+        reviews = _recent_independent_reviews(receipt_entries, roles, 0)
+        if any(
+            (str((entry.get('meta') or {}).get('verdict') or '').upper()
+             in {'REVISE', 'CHANGES_REQUESTED', 'BLOCKED', 'FAIL', 'REJECT'}
+             or teams.parse_verdict(entry.get('text') or '', default=None)[0] == 'REVISE')
+            and not _review_entry_is_superseded(seq, entry, reviews)
+            for seq, entry in reviews
+        ):
+            deterministic_issue = '存在未闭合审查打回，须完成集中独立复审后再交付。'
+    if not deterministic_issue and _DELIVERY_TAG_RE.search(draft):
+        production_files = [path for path in attributed_changed_files if not _is_low_risk_asset_path(path)]
+        if production_files and not _delivery_has_current_clean_review(
+                receipt_entries, roles, team_state.get('recent_review_history'), current_tree, production_files):
+            deterministic_issue = '交付合回或部署前，须补齐覆盖当前代码树的 CLEAN/PASS 集中独立审查。'
+    if deterministic_issue:
+        return _record_deterministic_gate_rejection(board, root_sid, result, deterministic_issue, round_number)
+    if deterministic_only or gate_cfg.get('enabled') is False:
+        return None
     gate_mode, tier_reason = final_gate.explain_gate_mode(team_cfg, turn_ctx)
     reply_meta = result['reply_meta']
     if gate_mode == 'skip':
@@ -11580,6 +11679,11 @@ def _apply_level_and_mode_routing(
             role = apply_step_effort_override(role, target_effort)
             if role['host'] == 'antigravity' and role.get('model') != target_role.get('model'):
                 role['level_model_override'] = True
+    if (role.get('id') == '2-1' and action == 'code'
+            and not teams.normalize_delegate_effort(effort_override)):
+        role = apply_step_effort_override(role, 'medium')
+        if role.get('host') == 'antigravity' and role.get('model') != target_role.get('model'):
+            role['level_model_override'] = True
     return role
 
 
@@ -12069,6 +12173,16 @@ def _route_dynamic_delegation(
         routed = apply_step_effort_override(routed, 'high')
         routed['rework_effort_escalated'] = True
         routed['effective_effort_override'] = 'high'
+
+    if routed_base_id == '2-1' and action == 'code' and not explicit_effort:
+        production_scope = [path for path in scope_paths if not _is_low_risk_asset_path(path)]
+        high_risk = bool(scope_paths and (
+            final_gate.has_high_risk_changed_files(scope_paths)
+            or final_gate.has_sensitive_changes(scope_paths)
+        ))
+        default_effort = 'high' if is_rework_step or high_risk or len(production_scope) >= 5 else 'medium'
+        routed = apply_step_effort_override(routed, default_effort)
+        routed['effective_effort_override'] = default_effort
 
     routed = _apply_aiden_61_dynamic_route(
         routed, action=action, is_rework=effective_rework, root_sid=root_sid, team_cfg=team_cfg,
@@ -12570,6 +12684,9 @@ def _record_review_history_entry(
             'last_findings': last_findings,
             'recorded_at': time.time(),
         }
+    review_history[rkey]['verified_tree_sha'] = (
+        _goal_tree_fingerprint(cwd, resolved_head) if verdict in {'PASS', 'CLEAN'} and cwd and resolved_head else ''
+    )
     if verdict == 'PASS':
         pass_files = set(_normalize_review_rel_paths(review_history[rkey].get('reviewed_files'), cwd=cwd))
         for other_key, entry in review_history.items():
@@ -12752,7 +12869,7 @@ def _build_auto_chain_wave_payload(wave_steps):
         clean_reply = str(res.get('clean_reply') or '')
         step_status, _ = _step_status_and_progress(raw_reply or clean_reply, reply_meta)
         has_wait_tag = bool(teams.parse_wait_directive(raw_reply or clean_reply))
-        worker_error = bool(reply_meta.get('worker_error'))
+        worker_error = bool(res.get('worker_error') or reply_meta.get('worker_error'))
         blocked_or_waiting = (step_status in {'blocked', 'waiting'}) or has_wait_tag
         changed_files = _step_changed_files(res)
         receipt = {
@@ -12772,6 +12889,10 @@ def _build_auto_chain_wave_payload(wave_steps):
         has_failure_signal = (
             worker_error
             or step_status == 'failed'
+            or res.get('verification_passed') is False
+            or reply_meta.get('verification_passed') is False
+            or res.get('has_failure_signal') is True
+            or reply_meta.get('has_failure_signal') is True
             or bool(final_gate_evidence.extract_receipt_signals([receipt]).get('has_failure_signal'))
         )
         slice_label = (
@@ -12799,6 +12920,7 @@ def _build_auto_chain_wave_payload(wave_steps):
             'verdict_reason': res.get('verdict_reason') or '',
             'clean_reply': clean_reply,
             'worker_error': worker_error,
+            'verification_passed': res.get('verification_passed', reply_meta.get('verification_passed')),
             'blocked_or_waiting': blocked_or_waiting,
             'has_failure_signal': has_failure_signal,
         })
@@ -14332,6 +14454,23 @@ def _run_dynamic_flow(
                            and not (coordinated_workflow or preserve_sticky_role) else {}),
                     )
                     return 'completed'
+                deterministic_audit = _audit_closing_reply(
+                    board, root_sid, team_cfg, current_role, res, gate_cfg, gate_cwd,
+                    user_goal=user_goal, turn_user_text=turn_user_text, turn_start_seq=turn_start_seq,
+                    initial_workspace=initial_workspace, round_number=gate_rejects + 1,
+                    stop_event=stop_event, turn_start_head=turn_start_head, deterministic_only=True,
+                ) if (_DELIVERY_TAG_RE.search(res['clean_reply']) or _closing_deterministic_issue(
+                    res['clean_reply'], review_history=review_history,
+                    worktree_deploy_deferred=bool(checkout and checkout['managed_by_tower']),
+                    post_deploy_closeout=initial_state.get('active_internal_worktree_task') == 'post_deploy_continue',
+                )) else None
+                if deterministic_audit:
+                    gate_rejects += 1
+                    pending_coordinator_summary = True
+                    current_prompt = _gate_rework_instruction(
+                        deterministic_audit, current_role, is_architect=architect_active,
+                    )
+                    continue
                 async_review_launched_sig = _maybe_schedule_async_code_review(
                     board,
                     root_sid,
@@ -14375,7 +14514,11 @@ def _run_dynamic_flow(
                     user_goal=user_goal, turn_user_text=turn_user_text, turn_start_seq=turn_start_seq,
                     initial_workspace=initial_workspace, round_number=gate_rejects + 1,
                     stop_event=stop_event, turn_start_head=turn_start_head,
-                ) if gate_enabled else None
+                ) if gate_enabled or _DELIVERY_TAG_RE.search(res['clean_reply']) or _closing_deterministic_issue(
+                    res['clean_reply'], review_history=review_history,
+                    worktree_deploy_deferred=bool(checkout and checkout['managed_by_tower']),
+                    post_deploy_closeout=initial_state.get('active_internal_worktree_task') == 'post_deploy_continue',
+                ) else None
                 if (audit and audit['gate_verdict'] == 'ERROR' and teams.is_company_only_team(team_cfg)
                         and audit.get('channel_error', True) is True):
                     return pause_closing_review('自动复核')
@@ -14649,14 +14792,19 @@ def _run_dynamic_flow(
             explicit_review_requested = bool(
                 callable(explicit_review_fn) and explicit_review_fn(turn_user_text or '')
             )
-            control_active = (not callable(worker_executor) or team_cfg.get('orchestration_control_enabled'))
-            if control_active and runtime_bridge.policy.classify_review_tier(
-                    list(turn_written_files), explicit_review=explicit_review_requested,
-                    auto_merge_or_deploy_planned=_session_plans_auto_merge_or_deploy(
-                        board, root_sid, initial_state, team_cfg)) == 'sync_blocking':
+            wave_payload = _build_auto_chain_wave_payload(completed_wave)
+            wave_files = list(dict.fromkeys([*turn_written_files,
+                *(path for step in wave_payload for path in (step['changed_files'] or step['scope_paths']))]))
+            production_files = [path for path in wave_files if not _is_low_risk_asset_path(path)]
+            immediate_review = bool(
+                explicit_review_requested or len(production_files) >= 5
+                or final_gate.has_high_risk_changed_files(wave_files)
+                or final_gate.has_sensitive_changes(wave_files)
+            )
+            if immediate_review:
                 explicit_review_requested = True
             chain_kwargs = {
-                'wave_steps': _build_auto_chain_wave_payload(completed_wave),
+                'wave_steps': wave_payload,
                 'team_cfg': team_cfg,
                 'current_role': current_role,
                 'write_role_ids': write_role_ids,
@@ -14667,11 +14815,17 @@ def _run_dynamic_flow(
                 'has_unanswered_followups': bool(unanswered_followups),
                 'budget_exhausted': (budget_hops >= hop_budget),
                 'stage_budget_reached': _stage_budget_reached(),
-                'gate_enabled': gate_enabled or (control_active and explicit_review_requested),
+                'gate_enabled': gate_enabled or immediate_review,
                 'already_reviewed_clean': already_reviewed_clean,
             }
             if _accepts_kwarg(team_policy.decide_auto_chain_next, 'explicit_code_review_requested'):
                 chain_kwargs['explicit_code_review_requested'] = explicit_review_requested
+            if _accepts_kwarg(team_policy.decide_auto_chain_next, 'defer_intermediate_sync_review'):
+                chain_kwargs['defer_intermediate_sync_review'] = not immediate_review
+            # Failed verification must never spend a cold review before the coding wave is fixed.
+            if any(step['has_failure_signal'] for step in wave_payload
+                   if step['action_mode'] == 'code' and not step['review_gate']):
+                return
             next_chain = team_policy.decide_auto_chain_next(**chain_kwargs)
             if (next_chain is None or not roles_by_id.get(next_chain['target_role_id'])
                     or teams.is_manual_only_role(roles_by_id[next_chain['target_role_id']])):

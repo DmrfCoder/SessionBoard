@@ -29,6 +29,10 @@ from tatai.web.handlers import worktree as worktree_handlers
 
 class OrchestrationIntegrationTests(unittest.TestCase):
     def setUp(self):
+        model_catalog = patch.object(Board, 'available_models', return_value=[
+            {'id': 'gpt-6.2-sol', 'default_effort': 'medium', 'efforts': ['low', 'medium', 'high', 'xhigh']}])
+        model_catalog.start()
+        self.addCleanup(model_catalog.stop)
         self.temp = tempfile.TemporaryDirectory(prefix='tower-orch-integration-')
         self.addCleanup(self.temp.cleanup)
         self.data = Path(self.temp.name) / 'data'
@@ -558,7 +562,7 @@ class OrchestrationIntegrationTests(unittest.TestCase):
             run('@lead 开始下一批任务')
             self.assertEqual(replies[-1]['reply_meta'].get('rotation_reason'),
                 'coordinator_settled_boundary_working_set')
-            self.board.sessions[fresh].update(context_tokens=250_000, context_window=1_000_000)
+            self.board.sessions[fresh].update(context_tokens=210_000, context_window=1_000_000)
             run('@lead 继续新批次任务')
             self.assertFalse(replies[-1]['reply_meta'].get('session_rotated'))
 
@@ -587,7 +591,7 @@ class OrchestrationIntegrationTests(unittest.TestCase):
             self.assertFalse(resolve(self.board, self.sid, {}, self.cfg))
             self.assertTrue(resolve(self.board, self.sid, {}, {'auto_merge_or_deploy_planned': True}))
 
-    def test_auto_merge_small_production_write_chains_review_before_waking_coordinator(self):
+    def test_auto_merge_small_production_write_defers_review_until_delivery(self):
         self.init_git()
         cfg = dict(self.cfg, entry_role='researcher', auto_chain=True,
                    orchestration_control_enabled=True, auto_merge_or_deploy_planned=True)
@@ -618,8 +622,8 @@ class OrchestrationIntegrationTests(unittest.TestCase):
             status = team_orchestrator._run_dynamic_flow(self.board, self.sid, cfg, lead, '实现小功能',
                 turn_start_seq=turn, worker_executor=worker, resume_frame={})
         self.assertEqual(status, 'completed')
-        self.assertEqual(events, ['lead', 'coder', 'reviewer', 'lead'])
-        self.assertTrue(any((e.get('meta') or {}).get('auto_chained_from') == 'code_wave'
+        self.assertEqual(events, ['lead', 'coder', 'lead'])
+        self.assertFalse(any((e.get('meta') or {}).get('auto_chained_from') == 'code_wave'
                             for e in teams.list_ledger_entries(self.sid)))
 
     def test_dag_cross_role_coders_share_parallel_batch_in_handoffs_and_replies(self):

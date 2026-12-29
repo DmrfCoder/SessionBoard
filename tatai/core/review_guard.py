@@ -978,6 +978,10 @@ def plan_review_shards_by_diff_budget(
         or (len(clean_paths) >= 2 and total_est_chars > target_budget)
     )
 
+    if (len(clean_paths) <= 4 and total_lines <= eff_max_lines
+            and total_est_chars <= int(eff_max_packet_chars * 1.5)):
+        oversized = False
+
     if separate_low_risk and eff_max_shards >= 2:
         low_fn = is_low_risk_path_fn or _default_is_low_risk_path
         prod_paths = [p for p in clean_paths if not low_fn(p)]
@@ -988,27 +992,33 @@ def plan_review_shards_by_diff_budget(
             low_chars = sum(weights[p] for p in low_paths)
             low_lines = sum(line_counts[p] for p in low_paths)
 
-            raw_prod_shards = _needed_shard_count(
-                prod_paths,
-                prod_lines,
-                prod_chars,
-                eff_max_files=eff_max_files,
-                eff_max_lines=eff_max_lines,
-                target_budget=target_budget,
+            tiny_low_group = (
+                len(low_paths) <= 2 and low_chars < int(target_budget * 0.25)
+                and prod_chars + low_chars <= int(eff_max_packet_chars * 1.25)
+                and len(clean_paths) <= eff_max_files
             )
-            raw_low_shards = _needed_shard_count(
-                low_paths,
-                low_lines,
-                low_chars,
-                eff_max_files=eff_max_files,
-                eff_max_lines=eff_max_lines,
-                target_budget=target_budget,
-            )
-            prod_shard_count = min(raw_prod_shards, max(1, eff_max_shards - 1))
-            low_shard_count = min(raw_low_shards, max(1, eff_max_shards - prod_shard_count))
-            prod_shards = _pack_group_shards(prod_paths, weights, target_budget, eff_max_files, prod_shard_count)
-            low_shards = _pack_group_shards(low_paths, weights, target_budget, eff_max_files, low_shard_count)
-            return [*prod_shards, *low_shards]
+            if not tiny_low_group:
+                raw_prod_shards = _needed_shard_count(
+                    prod_paths,
+                    prod_lines,
+                    prod_chars,
+                    eff_max_files=eff_max_files,
+                    eff_max_lines=eff_max_lines,
+                    target_budget=target_budget,
+                )
+                raw_low_shards = _needed_shard_count(
+                    low_paths,
+                    low_lines,
+                    low_chars,
+                    eff_max_files=eff_max_files,
+                    eff_max_lines=eff_max_lines,
+                    target_budget=target_budget,
+                )
+                prod_shard_count = min(raw_prod_shards, max(1, eff_max_shards - 1))
+                low_shard_count = min(raw_low_shards, max(1, eff_max_shards - prod_shard_count))
+                prod_shards = _pack_group_shards(prod_paths, weights, target_budget, eff_max_files, prod_shard_count)
+                low_shards = _pack_group_shards(low_paths, weights, target_budget, eff_max_files, low_shard_count)
+                return [*prod_shards, *low_shards]
 
     if not oversized:
         return [clean_paths]

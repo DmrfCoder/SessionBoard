@@ -53,6 +53,19 @@ def effort_change_preserves_prefix_cache(host: str, model: str = '') -> bool:
     return host == 'codex' or model_name.startswith(('gpt-', 'o1', 'o3', 'o4', 'codex'))
 
 
+def channel_prompt_cache_ttl_secs(host: str, model: str = '') -> float:
+    """Return the shared prompt-cache lifetime for the effective channel."""
+    host = (host or '').strip().lower()
+    model = (model or '').strip().lower()
+    if '/' in model and 'gemini' in model:
+        return 540.0
+    if host == 'antigravity' and '/' not in model:
+        return 1080.0
+    if host == 'claude' or 'claude' in model:
+        return 300.0
+    return 600.0
+
+
 VALID_HOSTS = ('codex', 'claude', 'antigravity')
 VALID_HARNESS = ('auto', 'app', 'cli')
 VALID_PERMISSION_MODES = ('read_only', 'standard', 'write')
@@ -7382,10 +7395,13 @@ def parse_verdict(text, *, default='PASS'):
     if matches:
         last = matches[-1]
         return (last[1].upper(), last[2].strip())
-    explicit = _verdict_prose_match(text, _VERDICT_EXPLICIT_RE)
+    explicit_matches = list(_iter_control_matches(text, _VERDICT_EXPLICIT_RE, 'control'))
+    tail_matches = [m for m in explicit_matches if m.start() >= len(text) - 1000]
+    head_matches = [m for m in explicit_matches if m.end() <= 800]
+    explicit = (tail_matches or head_matches or [None])[-1]
     if explicit:
         tok = explicit[2].upper()
-        if tok in {'REVISE', 'FAIL', 'REJECT', '不通过', '未通过', '打回', '需返修'}:
+        if tok in {'REVISE', 'CHANGES_REQUESTED', 'BLOCKED', 'FAIL', 'REJECT', '不通过', '未通过', '打回', '需返修'}:
             return ('REVISE', text.strip()[-1500:])
         return ('PASS', '')
     has_fail_cue = _verdict_prose_match(text, _VERDICT_FAIL_RE)
@@ -7396,7 +7412,7 @@ def parse_verdict(text, *, default='PASS'):
 
 
 _VERDICT_EXPLICIT_RE = _control_scan_re(
-    r'(?:评审结论|验收结论|审查结论|最终结论|结论|Verdict)\s*[：:]\s*\*?\*?\s*(PASS|REVISE|FAIL|REJECT|通过|不通过|未通过|打回|需返修)\b',
+    r'[*`_]*(?:增量复审结论|复审结论|评审结论|验收结论|审查结论|最终结论|结论|Verdict)[*`_\s]*[：:][*`_\s]*(PASS|CLEAN|REVISE|CHANGES_REQUESTED|BLOCKED|FAIL|REJECT|通过|不通过|未通过|打回|需返修)\b',
     re.IGNORECASE,
 )
 _VERDICT_FAIL_RE = _control_scan_re(

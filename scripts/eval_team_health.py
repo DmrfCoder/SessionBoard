@@ -939,6 +939,7 @@ def evaluate_window(
     low_risk_asset_demoted_count = 0
     review_routed_from_count = 0
     coordinator_rotations_count = 0
+    coordinator_idle_cache_expired_count = 0
     coordinator_intra_turn_rotations_count = 0
     ops_qa_lean_rotations_count = 0
     disjoint_code_rotations_count = 0
@@ -1296,6 +1297,8 @@ def evaluate_window(
             if meta.get('session_rotated'):
                 if rot_reason.startswith('coordinator_'):
                     coordinator_rotations_count += 1
+                    if rot_reason == 'coordinator_idle_cache_expired':
+                        coordinator_idle_cache_expired_count += 1
                     if rot_reason.startswith('coordinator_intra_turn_'):
                         coordinator_intra_turn_rotations_count += 1
                 elif rot_reason == 'ops_qa_lean_context_rotate':
@@ -1420,6 +1423,7 @@ def evaluate_window(
         'light_gate_hit_rate': _safe_div(light_gates, total_gates),
         'pure_query_gate_misfires': pure_query_gate_misfires,
         'coordinator_rotations_count': coordinator_rotations_count,
+        'coordinator_idle_cache_expired_count': coordinator_idle_cache_expired_count,
         'coordinator_intra_turn_rotations_count': coordinator_intra_turn_rotations_count,
         'ops_qa_lean_rotations_count': ops_qa_lean_rotations_count,
         'disjoint_code_rotations_count': disjoint_code_rotations_count,
@@ -1961,7 +1965,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         )
     lines.append(
         f"\n> ℹ️ 缓存轮换与收敛记录: 协调者轮换 (`coordinator_*`) {l2['coordinator_rotations_count']} 次"
-        f" (回合内 {l2['coordinator_intra_turn_rotations_count']} 次) | "
+        f" (回合内 {l2['coordinator_intra_turn_rotations_count']} 次，"
+        f"空闲缓存过期 (`coordinator_idle_cache_expired`) {l2.get('coordinator_idle_cache_expired_count', 0)} 次) | "
         f"运维/QA瘦身轮换 (`ops_qa_lean_context_rotate`) {l2.get('ops_qa_lean_rotations_count', 0)} 次 | "
         f"独立切片编码轮换 (`disjoint_code_slice_fresh`) {l2.get('disjoint_code_rotations_count', 0)} 次 | "
         f"第 2+ 轮 Review 仍 REVISE (`review_round>=2`) {l2['review_round_ge2_revise_count']} 次"

@@ -44,6 +44,36 @@ def _make_board(session_id, provider, **extra):
 
 
 class TurnMetricsUnitTests(unittest.TestCase):
+    def test_channel_prompt_cache_ttl(self):
+        cases = [('codex', 'aiden_gw/gemini-4-neon', 540.0),
+                 ('antigravity', 'proxy/gemini-4', 540.0),
+                 (' ANTIGRAVITY ', ' GEMINI-4 ', 1080.0),
+                 ('claude', '', 300.0), ('codex', 'aiden_gw/claude-opus', 300.0),
+                 ('codex', 'aiden_gw/aiu-gpt-6.1-sol', 600.0),
+                 ('antigravity', 'aiden_gw/gpt-6.1-sol', 600.0),
+                 ('unknown', '', 600.0), (None, None, 600.0)]
+        for host, model, expected in cases:
+            with self.subTest(host=host, model=model):
+                self.assertEqual(teams.channel_prompt_cache_ttl_secs(host, model), expected)
+
+    def test_explicit_verdict_head_tail_and_wrappers(self):
+        for token, expected in [('CLEAN', 'PASS'), ('CHANGES_REQUESTED', 'REVISE'),
+                                ('BLOCKED', 'REVISE'), ('未通过', 'REVISE')]:
+            for prefix in ('增量复审结论', '复审结论', 'Verdict'):
+                with self.subTest(token=token, prefix=prefix):
+                    text = f'**{prefix}：** `{token}`\n' + '正文。' * 600
+                    self.assertEqual(teams.parse_verdict(text, default=None)[0], expected)
+        self.assertEqual(teams.parse_verdict('`复审结论`: `BLOCKED`')[0], 'REVISE')
+        self.assertEqual(teams.parse_verdict('结论：BLOCKED\n' + '正文。' * 600
+                                            + '\n结论：CLEAN\n结论：REVISE')[0], 'REVISE')
+        self.assertEqual(teams.parse_verdict('结论：REVISE\n' + '正文。' * 600
+                                            + '\n结论：CLEAN')[0], 'PASS')
+        for text in ('验收通过\n' + '正文。' * 600,
+                     '正文。' * 300 + '结论：REVISE\n' + '正文。' * 600,
+                     '```\n结论：BLOCKED\n```\n' + '正文。' * 600):
+            self.assertEqual(teams.parse_verdict(text, default=None), (None, ''))
+        self.assertEqual(teams.parse_verdict('正文。' * 600 + '验收不通过')[0], 'REVISE')
+
     def test_prefix_cache_channel_capabilities(self):
         cases = [
             ('codex', '', True), (' CODEX ', ' GPT-6.1-SOL ', True),

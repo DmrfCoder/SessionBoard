@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
@@ -594,6 +595,33 @@ class EstimateFileDiffBytesTests(unittest.TestCase):
 
 
 class PlanReviewShardsByDiffBudgetTests(unittest.TestCase):
+    def test_micro_change_budget_boundary(self):
+        paths = ['a.py', 'b.py', 'c.py', 'tests/test_a.py']
+        for chars, lines, expected_count in ((36000, 800, 1), (36001, 800, 2),
+                                             (36000, 801, 2)):
+            with self.subTest(chars=chars, lines=lines):
+                with patch.object(review_guard, 'estimate_file_diff_bytes',
+                                  return_value={'a.py': chars}), patch.object(
+                        review_guard, '_collect_numstat_line_counts', return_value={'a.py': lines}), patch.object(
+                        review_guard, '_list_untracked_rel_paths', return_value=[]):
+                    result = review_guard.plan_review_shards_by_diff_budget(
+                        str(Path(__file__).resolve().parents[1]), paths,
+                        max_packet_chars=24000, max_lines=800, separate_low_risk=True)
+                self.assertEqual(len(result), expected_count)
+                self.assertEqual(sorted(p for shard in result for p in shard), sorted(paths))
+
+    def test_tiny_low_risk_group_does_not_get_its_own_cold_shard(self):
+        paths = ['a.py', 'b.py', 'c.py', 'd.py', 'tests/test_a.py']
+        with patch.object(review_guard, 'estimate_file_diff_bytes',
+                          return_value={'a.py': 26000, 'tests/test_a.py': 100}), patch.object(
+                review_guard, '_collect_numstat_line_counts', return_value={}), patch.object(
+                review_guard, '_list_untracked_rel_paths', return_value=[]):
+            result = review_guard.plan_review_shards_by_diff_budget(
+                str(Path(__file__).resolve().parents[1]), paths,
+                max_packet_chars=24000, separate_low_risk=True)
+        self.assertEqual(sorted(p for shard in result for p in shard), sorted(paths))
+        self.assertFalse(any(shard == ['tests/test_a.py'] for shard in result))
+
     def test_empty_single_and_small_change_do_not_shard(self):
         self.assertEqual(review_guard.plan_review_shards_by_diff_budget('/tmp', []), [])
         self.assertEqual(review_guard.plan_review_shards_by_diff_budget('/tmp', ['only.py']), [['only.py']])
@@ -672,16 +700,15 @@ class PlanReviewShardsByDiffBudgetTests(unittest.TestCase):
                 max_packet_chars=24000,
                 max_shards=3,
             )
-            self.assertEqual(len(paired_shards), 2)
-            self.assertIn(['pkg/foo.py', 'tests/test_foo.py'], paired_shards)
-            self.assertIn(['pkg/bar.go', 'pkg/bar_test.go'], paired_shards)
+            self.assertEqual(paired_shards, [['pkg/foo.py', 'pkg/bar.go',
+                                              'tests/test_foo.py', 'pkg/bar_test.go']])
 
-        # Oversized pair: foo.py (~14KB) + test_foo.py (~11KB) > 19.2KB -> must split!
+        # A pair exceeding the 1.5x micro-change allowance must still split.
         with tempfile.TemporaryDirectory() as tmp2:
             root2 = Path(tmp2)
             _init_temp_git_repo(root2)
-            foo_lines = _write_large_function_file(root2 / 'foo.py', 'foo_big', 150)
-            tfoo_lines = _write_large_function_file(root2 / 'tests/test_foo.py', 'test_foo_big', 120)
+            foo_lines = _write_large_function_file(root2 / 'foo.py', 'foo_big', 250)
+            tfoo_lines = _write_large_function_file(root2 / 'tests/test_foo.py', 'test_foo_big', 220)
             base2 = _commit_temp_git_repo(root2, 'base')
             foo_lines[75] = '    step_75 = "changed"'
             tfoo_lines[60] = '    step_60 = "changed"'
@@ -716,10 +743,10 @@ class PlanReviewShardsByDiffBudgetTests(unittest.TestCase):
             root = Path(tmp)
             _init_temp_git_repo(root)
             files = {
-                'pkg/engine.py': 70,
-                'pkg/router.py': 70,
-                'tests/test_engine.py': 50,
-                'docs/overview.md': 50,
+                'pkg/engine.py': 130,
+                'pkg/router.py': 130,
+                'tests/test_engine.py': 110,
+                'docs/overview.md': 110,
             }
             originals = {
                 p: _write_large_function_file(root / p, f'fn_{i}', n)

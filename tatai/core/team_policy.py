@@ -926,6 +926,7 @@ def decide_auto_chain_next(
     gate_enabled: bool = True,
     already_reviewed_clean: bool = False,
     explicit_code_review_requested: bool = False,
+    defer_intermediate_sync_review: bool = False,
     review_role_selector: Callable[..., dict[str, Any] | None] | None = None,
 ) -> dict[str, Any] | None:
     """Pure deterministic state machine deciding whether to auto-chain review/rework or wake coordinator."""
@@ -945,7 +946,8 @@ def decide_auto_chain_next(
             for step in wave_steps
         ):
             return None
-        if any(step.get('has_failure_signal') for step in wave_steps):
+        if any(step.get('has_failure_signal') or step.get('verification_passed') is False
+               for step in wave_steps):
             return None
         if already_reviewed_clean:
             return None
@@ -955,6 +957,13 @@ def decide_auto_chain_next(
         if not all_changed:
             return None
         if is_pure_low_risk_asset_changes(all_changed, allow_svg_and_readme=True):
+            return None
+
+        prod_files = [f for f in all_changed if not is_low_risk_asset_path(f, allow_svg_and_readme=True)]
+        if (defer_intermediate_sync_review and not explicit_code_review_requested
+                and len(prod_files) < 5
+                and not has_high_risk_changed_files(all_changed)
+                and not has_sensitive_changes(all_changed)):
             return None
 
         if callable(review_role_selector):
@@ -981,7 +990,6 @@ def decide_auto_chain_next(
             if reviewer is None:
                 return None
 
-        prod_files = [f for f in all_changed if not is_low_risk_asset_path(f, allow_svg_and_readme=True)]
         low_files = [f for f in all_changed if is_low_risk_asset_path(f, allow_svg_and_readme=True)]
         scope_paths = (prod_files + low_files)[:20]
         slices = [str(s.get('slice_label')).strip() for s in wave_steps if str(s.get('slice_label') or '').strip()]

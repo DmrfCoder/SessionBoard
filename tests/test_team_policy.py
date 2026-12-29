@@ -358,6 +358,32 @@ class DecideAutoChainNextTests(unittest.TestCase):
         }
         self.team_cfg = {'entry_role': '3-1', 'coordinator_role': '3-1', 'auto_chain': True}
 
+    def test_failed_verification_wave_never_auto_reviews(self):
+        for failure in ({'worker_error': 'failed'}, {'verification_passed': False},
+                        {'has_failure_signal': True}):
+            with self.subTest(failure=failure):
+                self.assertIsNone(team_policy.decide_auto_chain_next(
+                    wave_steps=[_code_step('2-1', ['src/engine.py'], **failure)],
+                    team_cfg={**self.team_cfg, 'sync_auto_review': True},
+                    current_role=self.roles['3-1'], write_role_ids={'2-1'}, roles=self.roles,
+                    explicit_code_review_requested=True))
+
+    def test_defer_intermediate_review_preserves_quality_boundaries(self):
+        cases = [(['src/engine.py', 'tests/test_engine.py'], False, None),
+                 (['src/engine.py'], True, 'auto_review'),
+                 (['src/auth.py'], False, 'auto_review'),
+                 (['src/migration.py'], False, 'auto_review'),
+                 ([f'src/part{i}.py' for i in range(4)], False, None),
+                 ([f'src/part{i}.py' for i in range(5)], False, 'auto_review')]
+        for changed, explicit, expected in cases:
+            with self.subTest(changed=changed, explicit=explicit):
+                result = team_policy.decide_auto_chain_next(
+                    wave_steps=[_code_step('2-1', changed)],
+                    team_cfg={**self.team_cfg, 'sync_auto_review': True},
+                    current_role=self.roles['3-1'], write_role_ids={'2-1'}, roles=self.roles,
+                    explicit_code_review_requested=explicit, defer_intermediate_sync_review=True)
+                self.assertEqual(result['action'] if result else None, expected)
+
     def test_code_wave_default_option_b_skips_sync_auto_review(self):
         decision = team_policy.decide_auto_chain_next(
             wave_steps=[_code_step('2-1', ['tests/test_engine.py', 'tatai/core/engine.py'])],

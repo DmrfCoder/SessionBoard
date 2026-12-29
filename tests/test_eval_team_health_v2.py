@@ -42,6 +42,19 @@ class ReconstructionHealthTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(self.db.read_bytes()).digest(), before)
         return summary
 
+    def test_idle_cache_expiry_is_a_distinct_coordinator_rotation(self):
+        self.entry('user', 1, '实现功能')
+        self.reply(2, session_rotated=True, rotation_reason='coordinator_idle_cache_expired')
+        self.reply(3, session_rotated=True, rotation_reason='coordinator_intra_turn_context')
+        self.reply(4, session_rotated=False, rotation_reason='coordinator_idle_cache_expired')
+        result = self.evaluate()['layer2_efficiency']
+        self.assertEqual(result['coordinator_rotations_count'], 2)
+        self.assertEqual(result['coordinator_idle_cache_expired_count'], 1)
+        self.assertEqual(result['coordinator_intra_turn_rotations_count'], 1)
+        report = health.run_evaluation(db_path=str(self.db), current_start_str='0', current_end_str='100',
+                                      baseline_hours=0)
+        self.assertIn('空闲缓存过期 (`coordinator_idle_cache_expired`) 1 次', health.render_markdown(report))
+
     def test_contiguous_fix_chain_and_next_user_defect(self):
         self.entry('user', 1, '实现功能')
         self.reply(2, is_cold_session=True, static_rules='cold')

@@ -43,6 +43,12 @@ class _IsolatedHealthTestCase(unittest.TestCase):
             patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'),
             patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'),
             patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'),
+            patch.object(core_board.Board, 'available_models', return_value=[
+                {'id': 'gpt-6.2-sol', 'default_effort': 'medium', 'efforts': ['low', 'medium', 'high', 'xhigh']}]),
+            patch.object(final_gate, 'resolve_gate_target', return_value={
+                'host': 'codex', 'harness': 'cli', 'model': 'aiden_gw/aiu-gpt-6.1-sol', 'effort': 'medium'}),
+            patch.object(final_gate, 'evaluate', return_value={
+                'verdict': 'PASS', 'summary': '测试隔离复核通过', 'hard_issues': [], 'item_updates': []}),
             patch.object(team_orchestrator, '_should_call_archive_bridge', return_value=False),
             patch.object(team_orchestrator, 'schedule_hide_background_conversation'),
         ]
@@ -193,20 +199,20 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_ROTATE_CONTEXT_RATIO, 0.78)
         self.assertEqual(team_orchestrator.COORDINATOR_COLD_MISS_MIN_RATIO, 0.45)
         self.assertEqual(team_orchestrator.COORDINATOR_COLD_MISS_MAX_CACHE_RATIO, 0.25)
-        self.assertEqual(team_orchestrator.COORDINATOR_SETTLED_BOUNDARY_WORKING_SET_TOKENS, 200_000)
-        self.assertEqual(team_orchestrator.COORDINATOR_NEW_TURN_MAX_WORKING_SET_TOKENS, 320_000)
-        self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_MAX_WORKING_SET_TOKENS, 500_000)
+        self.assertEqual(team_orchestrator.COORDINATOR_SETTLED_BOUNDARY_WORKING_SET_TOKENS, 150_000)
+        self.assertEqual(team_orchestrator.COORDINATOR_NEW_TURN_MAX_WORKING_SET_TOKENS, 220_000)
+        self.assertEqual(team_orchestrator.COORDINATOR_INTRA_TURN_MAX_WORKING_SET_TOKENS, 260_000)
 
     def test_intra_turn_rotates_on_cold_cache_and_preserves_turn_spec(self):
-        # P3: Waiting >10m at 210k (< 78% of 512k) MUST NOT rotate on idle time alone;
-        # crossing proportional hard ceiling (>= 78% of 512k = 399,360) rotates and preserves turn_spec.
+        # Idle expiration proactively rotates before the next expensive request;
+        # crossing the intra-turn working-set hard ceiling rotates and preserves turn_spec.
         root_sid = 'intra-cold-cache'
         cfg, coord_role = self._setup_coord(
             root_sid,
             worker_sid='coord-w-intra-cold-cache',
             cursor_seq=0,
             ctx_tokens=210_000,
-            idle_age=660.0,
+            idle_age=1200.0,
         )
         turn_start_seq = teams.append_ledger_entry(root_sid, 'user', '大工程需求')
         spec_seq = teams.append_ledger_entry(
@@ -222,8 +228,9 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
             worker_executor=lambda _r, _p, _i: ('继续沿用主控', 'coord-w-intra-cold-cache'),
             stop_event=Event(),
         )
-        self.assertFalse(res_idle['reply_meta'].get('session_rotated'))
-        self.assertIsNone(res_idle['reply_meta'].get('rotation_reason'))
+        self.assertTrue(res_idle['reply_meta'].get('session_rotated'))
+        self.assertEqual(res_idle['reply_meta'].get('rotation_reason'), 'coordinator_idle_cache_expired')
+        self.board.sessions['coord-w-intra-cold-cache']['last_activity_at'] = time.time()
 
         self.board.sessions['coord-w-intra-cold-cache']['context_tokens'] = 400_000
         captured_turn_specs = []
@@ -306,10 +313,10 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
             ('post_deploy_report', False, 200_000, False, None, 'xhigh'),
             ('post_deploy_report', False, 199_999, False, None, 'xhigh'),
             ('', True, 300_000, True, 'coordinator_settled_boundary_working_set', 'xhigh'),
-            ('', True, 320_000, False, 'coordinator_new_turn_high_context', 'xhigh'),
-            ('', True, 319_999, False, None, 'xhigh'),
-            ('', False, 499_999, False, None, 'xhigh'),
-            ('', False, 500_000, False, 'coordinator_intra_turn_high_context', 'xhigh'),
+            ('', True, 220_000, False, 'coordinator_new_turn_high_context', 'xhigh'),
+            ('', True, 219_999, False, None, 'xhigh'),
+            ('', False, 259_999, False, None, 'xhigh'),
+            ('', False, 260_000, False, 'coordinator_intra_turn_high_context', 'xhigh'),
         ):
             with self.subTest(task=task, new_turn=new_turn, context=context, settled=settled):
                 sid = 'working-set-' + str(context) + task + str(new_turn)
@@ -348,7 +355,7 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
             sid, 999, {'active_internal_worktree_task': 'post_deploy_report'}))
 
     def test_deploy_callbacks_keep_cache_until_real_new_user_turn_without_losing_boundary(self):
-        for context in (200_000, 250_000, 300_000):
+        for context in (150_000, 200_000, 250_000):
             for read_only in (False, True):
                 with self.subTest(context=context, read_only=read_only):
                     sid = f'callback-boundary-{context}-{read_only}'
@@ -380,7 +387,7 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
                     self.assertEqual(result['reply_meta'].get('rotation_reason'),
                         'coordinator_settled_boundary_working_set')
                     fresh = result['worker_sid']
-                    self.board.sessions[fresh].update(context_tokens=context, context_window=1_000_000)
+                    self.board.sessions[fresh].update(context_tokens=210_000, context_window=1_000_000)
                     self.board.sessions[fresh].pop('worker_session_start_seq')
                     turn = teams.append_ledger_entry(sid, 'user', '继续当前新批次')
                     result = team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '继续',
@@ -434,7 +441,7 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
             dynamic_controller=True, turn_start_seq=turn,
             worker_executor=lambda *_: ('开始新任务', fresh), stop_event=Event())
         self.assertEqual(result['reply_meta'].get('rotation_reason'), 'coordinator_settled_boundary_working_set')
-        self.board.sessions[fresh].update(context_tokens=250_000, context_window=1_000_000)
+        self.board.sessions[fresh].update(context_tokens=210_000, context_window=1_000_000)
         turn = teams.append_ledger_entry(sid, 'user', '继续新批次')
         result = team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '继续',
             dynamic_controller=True, turn_start_seq=turn,
@@ -467,7 +474,7 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         for first, window, expected in (
             ({'first_call_input_tokens': 250_000, 'first_call_cache_read_tokens': 0}, 1_000_000, True),
             ({'first_call_input_tokens': 90_000, 'first_call_cache_read_tokens': 0}, 200_000, True),
-            ({'first_call_input_tokens': 199_999, 'first_call_cache_read_tokens': 0}, 1_000_000, False),
+            ({'first_call_input_tokens': 149_999, 'first_call_cache_read_tokens': 0}, 1_000_000, False),
             ({'first_call_input_tokens': 0, 'first_call_cache_read_tokens': 250_000}, 1_000_000, False),
             ({'first_call_input_tokens': 0, 'first_call_cache_read_tokens': 0}, 1_000_000, False),
             ({'first_call_cache_write_tokens': 250_000}, 1_000_000, True),
@@ -490,7 +497,7 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         self.assertEqual((fallback, cold), (250_000, True))
 
     def test_rebuilt_first_call_cache_is_kept_intra_turn_but_rotated_at_next_turn(self):
-        for new_turn, reason in ((False, None), (True, 'coordinator_new_turn_cache_miss')):
+        for new_turn, reason in ((False, None), (True, 'coordinator_new_turn_high_context')):
             sid = 'masked-first-call-' + str(new_turn)
             cfg, role = self._setup_coord(sid, cursor_seq=0, ctx_tokens=250_000, last_turn_usage={
                 'input_tokens': 250_000, 'cache_read_tokens': 500_000,
@@ -527,7 +534,7 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
                     result = team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '继续',
                         allow_delegation=True, dynamic_controller=True, turn_start_seq=turn,
                         worker_executor=lambda *_: ('ok', 'new-turn-fresh'), stop_event=Event())
-                self.assertEqual(result['reply_meta']['rotation_reason'], 'coordinator_new_turn_cache_miss')
+                self.assertEqual(result['reply_meta']['rotation_reason'], 'coordinator_new_turn_high_context')
                 self.assertEqual(specs, ['保留本轮契约'])
 
     def test_cold_miss_fallback_does_not_reuse_replaced_worker_receipt(self):
@@ -541,7 +548,7 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         self.assertFalse(cold)
         self.assertEqual(fallback, 0)
 
-    def test_new_turn_long_idle_warm_cache_is_not_rotated(self):
+    def test_new_turn_long_idle_rotates_before_request(self):
         sid = 'new-turn-long-idle'
         cfg, role = self._setup_coord(sid, cursor_seq=0, ctx_tokens=240_000, idle_age=7200,
             last_turn_usage={'input_tokens': 5_000, 'cache_read_tokens': 235_000})
@@ -551,7 +558,7 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         result = team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '继续',
             allow_delegation=True, dynamic_controller=True, turn_start_seq=turn,
             worker_executor=lambda *_: ('ok', 'coord-worker-1'), stop_event=Event())
-        self.assertFalse(result['reply_meta'].get('session_rotated'))
+        self.assertEqual(result['reply_meta'].get('rotation_reason'), 'coordinator_idle_cache_expired')
 
     def test_intra_turn_no_rotation_when_small_context_or_warm_cache_and_fallback_guard(self):
         # 1. Small context + warm cache hit -> NO rotation, and turn_spec NOT re-injected
@@ -1868,6 +1875,132 @@ class Wave2SliceBGuardrailTests(_IsolatedHealthTestCase):
             sid_unverified, cfg_uv, roles_uv['2-2'], entry_id='2-2', coord_id='3-1',
             turn_start_seq=start_uv, write_role_ids={'1-2'},
         ))
+
+
+
+
+class CacheReviewEffortPreGateTests(_IsolatedHealthTestCase):
+    def test_idle_uses_model_activity_not_cursor_updates_and_handles_missing_data(self):
+        age = team_orchestrator._coordinator_idle_age_secs
+        self.assertEqual(age({'last_activity_at': 100, 'updated_at': 900}, {'updated_at': 999}, now=1000), 900)
+        self.assertEqual(age({'updated_at': 900}, now=1000), 100)
+        self.assertEqual(age({}, now=1000), 0)
+        self.assertEqual(age({'last_activity_at': 1100}, now=1000), 0)
+
+    def test_channel_ttl_real_interface_and_compatible_fallback(self):
+        ttl = team_orchestrator._coordinator_channel_cache_ttl_secs
+        for host, model, expected in (('codex', 'aiden_gw/gemini-4-neon', 540),
+                ('antigravity', 'gemini-4-neon', 1080), ('claude', 'sonnet', 300),
+                ('codex', 'aiden_gw/aiu-gpt-6.1-sol', 600)):
+            self.assertEqual(ttl(host, model), expected)
+        with patch.object(teams, 'channel_prompt_cache_ttl_secs', new=None):
+            self.assertEqual(ttl('codex', 'aiden_gw/gemini-4-neon'), 600)
+
+    def test_idle_expiration_is_two_dimensional_at_both_turn_boundaries(self):
+        for new_turn in (False, True):
+            for ctx, idle, expected in ((99_999, 600, False), (100_000, 539, False),
+                                       (100_000, 540, True), (210_000, 600, True)):
+                with self.subTest(new_turn=new_turn, ctx=ctx, idle=idle):
+                    sid = f'idle-matrix-{new_turn}-{ctx}-{idle}'
+                    helper = IntraTurnCoordinatorRotationTests()
+                    helper.board, helper.workspace = self.board, self.workspace
+                    cfg, role = helper._setup_coord(sid, ctx_tokens=ctx, idle_age=idle)
+                    role = dict(role, host='codex', model='aiden_gw/gemini-4-neon')
+                    self.board.sessions['coord-worker-1']['provider'] = 'codex'
+                    teams.bind_worker_session(sid, '3-1', 'coord-worker-1', 'codex', 'coord-worker-1', app_model=role['model'])
+                    old = teams.append_ledger_entry(sid, 'user', '上一轮')
+                    teams.advance_worker_cursor(sid, '3-1', old)
+                    seq = teams.append_ledger_entry(sid, 'user', '新一轮') if new_turn else old
+                    result = team_orchestrator._execute_role_attempt(
+                        self.board, sid, cfg, role, '继续', allow_delegation=True,
+                        dynamic_controller=True, turn_start_seq=seq,
+                        worker_executor=lambda *_: ('完成', 'fresh-' + sid), stop_event=Event())
+                    self.assertEqual(result['reply_meta'].get('rotation_reason'),
+                                     'coordinator_idle_cache_expired' if expected else None)
+
+    def test_verification_failure_signals_propagate_from_result_and_reply_metadata(self):
+        role = {'id': '2-1', 'action_mode': 'code', 'permission_mode': 'write'}
+        for result in ({'verification_passed': False}, {'reply_meta': {'verification_passed': False}},
+                       {'has_failure_signal': True}, {'reply_meta': {'has_failure_signal': True}},
+                       {'worker_error': 'failed'}):
+            payload = team_orchestrator._build_auto_chain_wave_payload(
+                [(role, '', {}, dict(clean_reply='完成', **result), {})])[0]
+            self.assertTrue(payload['has_failure_signal'])
+        payload = team_orchestrator._build_auto_chain_wave_payload(
+            [(role, '', {}, {'verification_passed': True, 'clean_reply': '完成'}, {})])[0]
+        self.assertFalse(payload['has_failure_signal'])
+        self.assertTrue(payload['verification_passed'])
+
+    def test_omitted_level_code_defaults_medium_without_changing_research_or_explicit_effort(self):
+        role = dict(id='2-1', level='2-1', host='codex', model='aiden_gw/gpt-6.1-sol', effort='high')
+        route = team_orchestrator._apply_level_and_mode_routing
+        self.assertEqual(route(role, action_mode='code')['effort'], 'medium')
+        self.assertEqual(route(role, action_mode='research')['effort'], 'high')
+        self.assertEqual(route(role, action_mode='code', effort_override='high')['effort'], 'high')
+        self.assertEqual(role['effort'], 'high')
+
+    def test_delegated_effort_escalates_only_for_risk_size_or_rework(self):
+        role = dict(id='2-1', level='2-1', host='codex', model='aiden_gw/gpt-6.1-sol', effort='high')
+        for scope, rework, sensitive, expected in ((['src/a.py'], False, False, 'medium'),
+                    ([f'src/{n}.py' for n in range(5)], False, False, 'high'),
+                    (['src/a.py'], True, False, 'high'), (['src/a.py'], False, True, 'high'),
+                    ([f'tests/test_{n}.py' for n in range(5)], False, False, 'medium')):
+            item = (role, '实现', False, None, False, None, {'scope': scope}, {'action_mode': 'code'})
+            with patch.object(final_gate, 'has_high_risk_changed_files', return_value=False), \
+                 patch.object(final_gate, 'has_sensitive_changes', return_value=sensitive), \
+                 patch.object(team_orchestrator, '_apply_aiden_61_dynamic_route', side_effect=lambda r, **kw: r):
+                actual = team_orchestrator._route_dynamic_delegation(item, '3-1', '2-2', is_rework=rework)
+            self.assertEqual(actual['effort'], expected)
+
+    def test_pregate_rejects_contradictions_not_pending_or_post_deploy_reports(self):
+        issue = team_orchestrator._closing_deterministic_issue
+        history = {'a': {'verdict': 'REVISE', 'reviewed_files': ['src/a.py']}}
+        for text in ('审查已通过', '<tower-merge-to-main />', '<tower-deploy-after-merge>'):
+            self.assertIsNotNone(issue(text, review_history=history))
+        self.assertIsNone(issue('仍需修复审查打回', review_history=history))
+        self.assertIsNone(issue('审查未通过', review_history=history))
+        self.assertIsNone(issue('审查已通过', review_history={'a': {'verdict': 'SUPERSEDED'}}))
+        for text in ('已部署并重启生效。', '主干已合回完成。', '部署完成。', '待合回，已部署生效。'):
+            self.assertIsNotNone(issue(text, worktree_deploy_deferred=True))
+            self.assertIsNone(issue(text, worktree_deploy_deferred=True, post_deploy_closeout=True))
+        for text in ('待合回，等待部署。', '尚未生效。', '未合回、未部署。', '交付主干执行部署。'):
+            self.assertIsNone(issue(text, worktree_deploy_deferred=True))
+
+    def test_delivery_certificate_covers_current_tree_and_complete_production_scope(self):
+        certify = team_orchestrator._delivery_has_current_clean_review
+        history = {'a': {'verdict': 'PASS', 'verified_tree_sha': 'current', 'reviewed_files': ['src/a.py']}}
+        with patch.object(team_orchestrator, '_receipts_have_clean_independent_review', return_value=True):
+            self.assertTrue(certify([], {}, history, 'current', ['src/a.py']))
+            self.assertFalse(certify([], {}, history, 'changed', ['src/a.py']))
+            self.assertFalse(certify([], {}, history, 'current', ['src/a.py', 'src/b.py']))
+            self.assertFalse(certify([], {}, {}, 'current', ['src/a.py']))
+        with patch.object(team_orchestrator, '_receipts_have_clean_independent_review', return_value=False):
+            self.assertFalse(certify([], {}, history, 'current', ['src/a.py']))
+
+    def test_revise_and_unreviewed_delivery_skip_model_resolution_and_evaluation(self):
+        for with_revise in (False, True):
+            sid = 'pregate-zero-model-' + str(with_revise)
+            cfg = teams.validate_team_config(teams.tiered_dev_preset())
+            teams.enable_team_session(sid, cfg, virtual_root=True)
+            role = next(r for r in teams.active_roles(cfg) if r['id'] == '3-1')
+            seq = teams.append_ledger_entry(sid, 'user', '交付')
+            teams.append_ledger_entry(sid, 'role_reply', '改动完成', role_id='2-1', meta={
+                'is_coordinator': False, 'action_mode': 'code', 'permission_mode': 'write',
+                'changed_files': ['src/a.py']})
+            if with_revise:
+                teams.update_team_state(sid, recent_review_history={'a': {'verdict': 'REVISE'}})
+            result = {'clean_reply': '<tower-merge-to-main />', 'reply_meta': {}}
+            with patch.object(final_gate, 'resolve_gate_target') as target, \
+                 patch.object(final_gate, 'evaluate') as evaluate:
+                audit = team_orchestrator._audit_closing_reply(
+                    self.board, sid, cfg, role, result, cfg['final_gate'], str(self.workspace),
+                    user_goal='交付', turn_user_text='交付', turn_start_seq=seq,
+                    initial_workspace={}, round_number=1, stop_event=Event())
+            self.assertEqual(audit['gate_verdict'], 'REJECT')
+            self.assertEqual(audit['attempt_count'], 0)
+            target.assert_not_called()
+            evaluate.assert_not_called()
+            self.assertIn('终验门禁驳回', team_orchestrator._gate_rework_instruction(audit, role))
 
 
 if __name__ == '__main__':

@@ -47,6 +47,12 @@ class _AutoChainBaseTestCase(unittest.TestCase):
             patch.object(confirmation_gate, 'SETTINGS_FILE', self.data / 'confirmation-settings.json'),
             patch.object(confirmation_gate, 'PENDING_FILE', self.data / 'confirmation-pending.json'),
             patch.object(confirmation_gate, 'LOCK_FILE', self.data / '.confirmation.lock'),
+            patch.object(core_board.Board, 'available_models', return_value=[
+                {'id': 'gpt-6.2-sol', 'default_effort': 'medium', 'efforts': ['low', 'medium', 'high', 'xhigh']}]),
+            patch.object(final_gate, 'resolve_gate_target', return_value={
+                'host': 'codex', 'harness': 'cli', 'model': 'aiden_gw/aiu-gpt-6.1-sol', 'effort': 'medium'}),
+            patch.object(final_gate, 'evaluate', return_value={
+                'verdict': 'PASS', 'summary': '测试隔离复核通过', 'hard_issues': [], 'item_updates': []}),
             patch.object(team_orchestrator, '_should_call_archive_bridge', return_value=False),
             patch.object(team_orchestrator, 'schedule_hide_background_conversation'),
         ]
@@ -427,7 +433,7 @@ class AutoChainOrchestratorEndToEndTests(_AutoChainBaseTestCase):
         entries = teams.list_ledger_entries(sid, after_seq=turn_start_seq)
         self.assertFalse(any((e.get('meta') or {}).get('auto_chained_from') for e in entries))
 
-        # When team_cfg['sync_auto_review'] = True, ordinary coding tasks auto-chain sync review even without prompt keyword.
+        # A legacy sync_auto_review preference cannot force a cold review on an ordinary intermediate wave.
         sid2 = 'auto-chain-cfg-sync-review'
         cfg2, roles2 = self._init_tiered_session(sid2)
         cfg2['sync_auto_review'] = True
@@ -445,8 +451,8 @@ class AutoChainOrchestratorEndToEndTests(_AutoChainBaseTestCase):
                 coord_calls2 += 1
                 if coord_calls2 == 1:
                     return '<tower-delegate to="2-1" mode="code" scope="app.py">修改 app.py</tower-delegate>', 'coord-2-2'
-                self.assertIn('评审结论：PASS', instr)
-                return '已完成修改并通过同步审查。', 'coord-2-2'
+                self.assertNotIn('评审结论：PASS', instr)
+                return '已完成修改并自测通过。', 'coord-2-2'
             if rid == '2-1' and mode == 'code':
                 (self.workspace / 'app.py').write_text('def run():\n    return 84\n', encoding='utf-8')
                 return '已更新 app.py，Ran 3 tests in 0.1s OK', 'worker-2-1'
@@ -461,12 +467,7 @@ class AutoChainOrchestratorEndToEndTests(_AutoChainBaseTestCase):
                 turn_user_text='修复 app.py 返回值', worker_executor=fake_exec2, stop_event=Event(),
             )
         self.assertEqual(outcome2, 'completed')
-        self.assertEqual(calls2, [
-            ('2-2', None, None),
-            ('2-1', 'code', None),
-            ('2-2', 'review', 'code_wave'),
-            ('2-2', None, None),
-        ])
+        self.assertEqual(calls2, [('2-2', None, None), ('2-1', 'code', None), ('2-2', None, None)])
 
     def test_auto_chain_false_disables_chaining(self):
         self._init_git_repo()
@@ -625,6 +626,93 @@ class PolicyDelegationInOrchestratorTests(_AutoChainBaseTestCase):
         self.assertIs(ret, role)
         self.assertEqual(role['model'], 'aiden_gw/gpt-6.1-sol')
         spy_route.assert_called_once()
+
+
+
+
+class IntermediateReviewTimingTests(_AutoChainBaseTestCase):
+    def _run_wave(self, *, failed=False, high_risk=False, explicit=False, large=False):
+        sid = 'timing-wave'
+        cfg, roles = self._init_tiered_session(sid)
+        seq = teams.append_ledger_entry(sid, 'user', '改动并审查' if explicit else '实现小功能')
+        calls, policy_calls = [], []
+        original = team_policy.decide_auto_chain_next
+        def policy(**kwargs):
+            policy_calls.append(kwargs)
+            return original(**kwargs)
+        def worker(role, *_):
+            calls.append((role['id'], role.get('action_mode')))
+            if role['id'] == '3-1':
+                if len(calls) == 1:
+                    scope = ','.join(f'src/{n}.py' for n in range(5)) if large else 'src/a.py'
+                    return f'<tower-delegate to="2-1" mode="code" scope="{scope}">实现</tower-delegate>', 'coord'
+                return '已完成本轮改动', 'coord'
+            if role.get('action_mode') == 'review':
+                return '<tower-verdict status="PASS">核验通过</tower-verdict>', 'reviewer'
+            for path in ([f'src/{n}.py' for n in range(5)] if large else ['src/a.py']):
+                target = self.workspace / path
+                target.parent.mkdir(exist_ok=True)
+                target.write_text('fixed = True\n')
+            return ('Ran 1 tests in 0.01s\nFAILED (failures=1)' if failed
+                    else 'Ran 1 tests in 0.01s\nOK'), 'coder'
+        with patch.object(team_policy, 'decide_auto_chain_next', new=policy), \
+             patch.object(team_policy, 'user_explicitly_requested_code_review', return_value=explicit), \
+             patch.object(final_gate, 'has_high_risk_changed_files', return_value=high_risk), \
+             patch.object(final_gate, 'has_sensitive_changes', return_value=False):
+            outcome = team_orchestrator._run_dynamic_flow(self.board, sid, cfg, roles['3-1'], '实现小功能',
+                turn_user_text='实现小功能', turn_start_seq=seq, worker_executor=worker, stop_event=Event())
+        self.assertEqual(outcome, 'completed')
+        return policy_calls, calls
+
+    def test_small_wave_defers_with_real_policy_and_gate_enabled(self):
+        policy_calls, calls = self._run_wave()
+        self.assertTrue(policy_calls[0]['defer_intermediate_sync_review'])
+        self.assertFalse(any(action == 'review' for _, action in calls))
+
+    def test_explicit_high_risk_and_large_waves_keep_immediate_review(self):
+        for options in ({'explicit': True}, {'high_risk': True}, {'large': True}):
+            policy_calls, calls = self._run_wave(**options)
+            self.assertFalse(policy_calls[0]['defer_intermediate_sync_review'])
+            self.assertTrue(any(action == 'review' for _, action in calls))
+
+    def test_failed_code_wave_skips_review_policy(self):
+        policy_calls, calls = self._run_wave(failed=True)
+        self.assertEqual(policy_calls, [])
+        self.assertFalse(any(action == 'review' for _, action in calls))
+
+
+class DeliveryIndependentReviewTests(_AutoChainBaseTestCase):
+    def test_delivery_tags_require_concentrated_current_tree_review_even_when_gate_disabled(self):
+        self._init_git_repo()
+        sid = 'delivery-concentrated-review'
+        cfg, roles = self._init_tiered_session(sid, gate_enabled=False)
+        seq = teams.append_ledger_entry(sid, 'user', '实现小功能')
+        coordinator_calls, review_calls = [], []
+        def worker(role, _prompt, instruction):
+            if role['id'] == '3-1':
+                coordinator_calls.append(instruction)
+                if len(coordinator_calls) == 1:
+                    return '<tower-delegate to="2-1" mode="code" scope="src/a.py">实现</tower-delegate>', 'coord'
+                if len(coordinator_calls) == 2:
+                    return '开发完成，待合回。<tower-merge-to-main />', 'coord'
+                if len(coordinator_calls) == 3:
+                    self.assertIn('当前代码树', instruction)
+                    return '<tower-delegate to="2-2" mode="review" scope="src/a.py">集中独立审查</tower-delegate>', 'coord'
+                return '开发完成，待合回。<tower-merge-to-main />', 'coord'
+            if role.get('action_mode') == 'review':
+                review_calls.append(role['id'])
+                return '<tower-verdict status="PASS">核验通过</tower-verdict>', 'reviewer'
+            target = self.workspace / 'src/a.py'
+            target.parent.mkdir(exist_ok=True)
+            target.write_text('fixed = True\n')
+            return 'Ran 1 tests in 0.01s\nOK', 'coder'
+        with patch.object(final_gate, 'evaluate') as evaluate:
+            outcome = team_orchestrator._run_dynamic_flow(self.board, sid, cfg, roles['3-1'], '实现小功能',
+                turn_user_text='实现小功能', turn_start_seq=seq, worker_executor=worker, stop_event=Event())
+        self.assertEqual(outcome, 'completed')
+        self.assertEqual(len(coordinator_calls), 4)
+        self.assertEqual(review_calls, ['2-2'])
+        evaluate.assert_not_called()
 
 
 if __name__ == '__main__':
