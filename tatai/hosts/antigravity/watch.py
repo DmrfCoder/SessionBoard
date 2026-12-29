@@ -40,7 +40,7 @@ from tatai.hosts.origins import apply_session_origin
 
 COMPLETION_GRACE_SECONDS = 20
 MID_TURN_IDLE_GRACE_SECONDS = 8.0
-SIDECAR_UNREPLIED_IDLE_SECONDS = 45.0
+SIDECAR_UNREPLIED_STALL_SECONDS = 600.0
 SIDECAR_UNREPLIED_IDLE_POLLS = 3
 _DIRECT_ARCHIVE_THRESHOLD = 3
 BACKFILL_ARCHIVE_INTERVAL = 0.05
@@ -473,6 +473,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     changed = True
 
     sidecar_idle_completions = []
+    sidecar_idle_timeouts = []
     dispatch_queued = []
 
     if sessions:
@@ -807,8 +808,14 @@ def sync_antigravity_sessions(board, gemini_home=None):
                     and pending_question['step_index'] != current.get('answered_desktop_question_step')
                     and sid not in antigravity_stops(board)
                 )
+                tail_awaiting = bool(item.get('tail_awaiting_reply'))
+                terminal_tail = bool(
+                    not tail_awaiting and (item.get('tail_is_error') or item.get('tail_is_canceled')
+                                           or item.get('terminal_non_idle'))
+                )
                 idle_verified = bool(
-                    item.get('idle')
+                    (item.get('idle') or terminal_tail)
+                    and not (item.get('summary_stale') and tail_awaiting)
                     and not item.get('status_unknown')
                     and not item.get('running')
                     and not active_antigravity_desktop_takeover(board, sid)
@@ -867,10 +874,20 @@ def sync_antigravity_sessions(board, gemini_home=None):
                             sid in antigravity_stops(board)
                             or current.get('last_event') == 'background_wait'
                         )
+                        unreplied_timeout = False
                         if not can_converge:
                             tail_awaiting = bool(item.get('tail_awaiting_reply'))
                             tail_final = bool(item.get('tail_is_final_answer'))
-                            if not sidecar_running:
+                            last_touch = max(
+                                float(current.get('updated_at') or 0.0),
+                                float(activity_at or 0.0),
+                                float(item.get('tail_step_at') or 0.0),
+                                float(item.get('subagent_activity_at') or 0.0),
+                            )
+                            if terminal_tail:
+                                streaks.pop(sid, None)
+                                can_converge = now - last_touch > (8 if sidecar_running else 5)
+                            elif not sidecar_running:
                                 active_hook_turn = (
                                     current.get('last_event') in {'PreInvocation', 'PreToolUse', 'PostToolUse', 'PostInvocation'}
                                     and bool(item.get('transcript_path'))
@@ -880,9 +897,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
                                     streaks.pop(sid, None)
                                     can_converge = (now - float(current.get('updated_at') or 0) > 5)
                                 else:
-                                    last_touch = float(current.get('updated_at') or 0.0)
                                     streak_key = current.get('turn_id') or current.get('prompt_at') or 0
-                                    activity_val = float(activity_at or 0.0)
+                                    activity_val = last_touch
                                     prev = streaks.get(sid)
                                     if (
                                         prev is None
@@ -899,12 +915,13 @@ def sync_antigravity_sessions(board, gemini_home=None):
                                     }
                                     can_converge = (
                                         streak >= SIDECAR_UNREPLIED_IDLE_POLLS
-                                        and (now - last_touch) > SIDECAR_UNREPLIED_IDLE_SECONDS
+                                        and (now - last_touch) >= SIDECAR_UNREPLIED_STALL_SECONDS
                                     )
+                                    unreplied_timeout = can_converge
                             else:
                                 submitted_at = float(fstate.get('submitted_at') or fstate.get('updated_at') or 0.0)
                                 last_touch = max(
-                                    float(current.get('updated_at') or 0.0),
+                                    last_touch,
                                     float(fstate.get('updated_at') or 0.0),
                                     submitted_at,
                                 )
@@ -933,7 +950,7 @@ def sync_antigravity_sessions(board, gemini_home=None):
                                     )
                                     can_converge = (now - elapsed_base > 8)
                                 else:
-                                    activity_val = float(activity_at or 0.0)
+                                    activity_val = last_touch
                                     prev = streaks.get(sid)
                                     if (
                                         prev is None
@@ -950,12 +967,39 @@ def sync_antigravity_sessions(board, gemini_home=None):
                                     }
                                     can_converge = (
                                         streak >= SIDECAR_UNREPLIED_IDLE_POLLS
-                                        and (now - last_touch) > SIDECAR_UNREPLIED_IDLE_SECONDS
+                                        and (now - last_touch) >= SIDECAR_UNREPLIED_STALL_SECONDS
                                     )
+                                    unreplied_timeout = can_converge
                         if can_converge:
                             streaks.pop(sid, None)
                             from tatai.core import team_orchestrator
-                            if team_orchestrator.is_team_run_active(sid):
+                            if unreplied_timeout:
+                                error = ('Antigravity 桌面端长时间静默且未返回最终答复，已按异常超时中断，'
+                                         '请检查桌面端状态后重试')
+                                if team_orchestrator.is_team_run_active(sid):
+                                    current.update(worker_status='failed', last_event='host_unreplied_timeout',
+                                                   last_error=error, updated_at=now, last_activity_at=now)
+                                else:
+                                    silent = worktree.silent_background_watch_handoff(
+                                        current, is_background_turn=is_bg, watch_armed_at=active_watch_armed.get(sid),
+                                        has_error=True,
+                                    )
+                                    current.pop('turn_started_at', None)
+                                    current.pop('current_turn_tokens', None)
+                                    current.pop('current_turn_usage', None)
+                                    current.pop('desktop_awaiting_question', None)
+                                    current.update(status='completed', status_pending=False,
+                                                   last_event='host_unreplied_timeout', last_error=error,
+                                                   updated_at=now, completed_at=now)
+                                    if not silent:
+                                        current['app_unread'] = True
+                                    finish_background_activity(current, silent=silent,
+                                                               seen_at=getattr(board, 'read_markers', {}).get(sid, 0))
+                                antigravity_stops(board).pop(sid, None)
+                                changed = True
+                                if sidecar_running:
+                                    sidecar_idle_timeouts.append((sid, error))
+                            elif team_orchestrator.is_team_run_active(sid):
                                 current.update(worker_status='completed', updated_at=now, last_activity_at=now)
                                 antigravity_stops(board).pop(sid, None)
                                 changed = True
@@ -1138,6 +1182,8 @@ def sync_antigravity_sessions(board, gemini_home=None):
                 elif row.get('last_event') and str(row.get('launch_id') or '').lower() not in unsettled_lids:
                     phantom_candidates.discard(psid)
 
+    for sid, error in sidecar_idle_timeouts:
+        board.update_followup(sid, status='failed', error=error, error_code='antigravity_unreplied_timeout')
     for sid, native_id, tpath, stage in sidecar_idle_completions:
         if stage == 'restating' and (pending_board_request(sid) or {}).get('phase') == 'restating':
             restatement = _latest_antigravity_assistant_text(board, sid, native_id=native_id, transcript_hint=tpath)

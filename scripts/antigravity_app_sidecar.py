@@ -101,6 +101,38 @@ UNSUPPORTED_SEND_MODEL_FLAG_RE = re.compile(
 )
 
 
+def is_unsupported_send_model_error(stdout, stderr=''):
+    text = '\n'.join(value for value in (stdout, stderr) if isinstance(value, str))
+    return bool(UNSUPPORTED_SEND_MODEL_FLAG_RE.search(text) or
+                re.search(r'--as-user can only be used by a sidecar', text, re.IGNORECASE))
+
+
+def probe_send_model_support(base_cmd, has_agentapi, *, run=subprocess.run, timeout=5.0):
+    if not has_agentapi:
+        return False
+    try:
+        proc = run([*base_cmd, 'send-message', '--help'], capture_output=True, text=True, timeout=timeout)
+        output = '\n'.join(value for value in (proc.stdout, proc.stderr) if isinstance(value, str))
+        return proc.returncode == 0 and all(
+            re.search(r'(?<![\w-])-{1,2}' + flag + r'(?![\w-])', output)
+            for flag in ('as-user', 'model'))
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def extract_sidecar_hub_port(env=None):
+    env = os.environ if env is None else env
+    address = env.get('ANTIGRAVITY_LS_ADDRESS')
+    if not isinstance(address, str):
+        return None
+    match = re.fullmatch(r'(?:https?://)?(?:[A-Za-z0-9_.-]+|\[[0-9a-fA-F:]+\]):([0-9]{1,5})', address.strip())
+    if match:
+        port = int(match.group(1))
+        if 1 <= port <= 65535:
+            return port
+    return None
+
+
 def resolve_agentapi(env=None):
     """Resolve `agentapi` following Antigravity 2.34's Sidecar convention."""
     env = os.environ if env is None else env
@@ -237,7 +269,8 @@ def execute_job(job, base_cmd, has_agentapi, *, run=subprocess.run, timeout=AGEN
         rc = 127
         stdout = ''
         stderr = str(exc)
-    if rc and sends_model and UNSUPPORTED_SEND_MODEL_FLAG_RE.search(f'{stderr}\n{stdout}'):
+    unsupported_send_model = bool(rc and sends_model and is_unsupported_send_model_error(stdout, stderr))
+    if unsupported_send_model:
         stderr = (
             '当前 Antigravity 桌面端不支持在续写时指定模型。请升级 Antigravity 桌面端，'
             '或省略派单中的 effort 覆盖后重试，也可改用命令行通道。\n' + stderr
@@ -255,6 +288,7 @@ def execute_job(job, base_cmd, has_agentapi, *, run=subprocess.run, timeout=AGEN
     return {
         'job_id': job_id,
         'ok': rc == 0,
+        **({'unsupported_send_model': True} if unsupported_send_model else {}),
         'returncode': rc,
         'stdout': stdout[:4000],
         'stderr': stderr[:4000],
@@ -337,6 +371,9 @@ def run_worker(
     worker_id = f'agy-sidecar-{os.getpid()}-{secrets.token_hex(4)}'
     sem = threading.BoundedSemaphore(max(1, int(max_concurrent)))
 
+    support_cache = {}
+    support_lock = threading.Lock()
+
     def _sleep(seconds):
         stop.wait(timeout=seconds)
 
@@ -344,6 +381,9 @@ def run_worker(
         try:
             with sem:
                 result = execute_job(job, base_cmd, has_agentapi, run=run)
+            if result.get('unsupported_send_model'):
+                with support_lock:
+                    support_cache[tuple(base_cmd)] = False
             if not result['ok']:
                 log_error(data, job, result)
             for attempt in range(2):
@@ -379,11 +419,20 @@ def run_worker(
             continue
 
         base_cmd, has_agentapi = resolve_agentapi(env)
+        with support_lock:
+            key = tuple(base_cmd)
+            if key not in support_cache:
+                support_cache[key] = probe_send_model_support(base_cmd, has_agentapi, run=run)
+            supports_send_model = support_cache[key]
         poll_body = {
             'worker_id': worker_id,
             'pid': os.getpid(),
             'has_agentapi': has_agentapi,
+            'supports_send_model': supports_send_model,
         }
+        hub_port = extract_sidecar_hub_port(env)
+        if hub_port is not None:
+            poll_body['hub_port'] = hub_port
         if poll_wait_seconds is not None:
             poll_body['wait_seconds'] = poll_wait_seconds
         try:

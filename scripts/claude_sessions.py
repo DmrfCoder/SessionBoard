@@ -477,7 +477,9 @@ def with_phases(messages, open_turn=False):
         item = dict(original)
         if item['role'] == 'user':
             settle(True)
-        tool_only = bool(item.pop('tool_only', False)) and not item.get('text')
+        tool_only = bool(item.get('tool_only')) and not item.get('text')
+        if not tool_only:
+            item.pop('tool_only', None)
         asks_question = bool(item.pop('asks_question', False))
         box_only = item['role'] == 'assistant' and bool(item.get('next_step')) and not item.get('text')
         if item.get('next_step'):

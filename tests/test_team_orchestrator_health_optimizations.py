@@ -626,6 +626,153 @@ class IntraTurnCoordinatorRotationTests(_IsolatedHealthTestCase):
         self.assertTrue(suffered_zero_cr)
 
 
+class AntigravityCapabilityRoutingTests(_IsolatedHealthTestCase):
+    def _route(self, *, root=False, direct=True, sidecar=True, capability=False,
+               owns=True, cli=False, runtime=False, second_failure=False):
+        sid = 'agy-capability-root'
+        cfg = teams.validate_team_config(teams.daily_dev_preset())
+        role = dict(next(r for r in cfg['roles'] if r['id'] == 'coder'),
+                    host='antigravity', harness='app', model='gemini-4-neon-high',
+                    effort='high', session_policy='persistent', level_model_override=True)
+        teams.enable_team_session(sid, cfg, virtual_root=True)
+        wsid = sid if root else sid + '-warm'
+        self.board.sessions[sid] = dict(session_id=sid, provider='antigravity', cwd=str(self.workspace))
+        self.board.sessions[wsid] = dict(session_id=wsid, provider='antigravity', endpoint='antigravity_app',
+                                       native_session_id='native', cwd=str(self.workspace), last_effective_effort='medium')
+        original_model = 'gemini-4-neon-medium'
+        teams.append_ledger_entry(sid, 'spec', '完整施工契约：修复能力分流', role_id='lead')
+        teams.append_ledger_entry(sid, 'handoff', '共享账本事实：旧桌面不能续写切模型', role_id='lead')
+        teams.bind_worker_session(sid, role['id'], wsid, 'antigravity', 'native', app_model=original_model)
+        queue = team_orchestrator.antigravity_sidecar(self.board)
+        queue.poll(worker_id='worker', supports_send_model=True, wait_seconds=0)
+        launches = []
+        prompts = []
+        actual = []
+        def launch(_board, _sid, _role, _cwd, prompt, _clean, _images, existing, **kw):
+            launches.append((existing, kw))
+            prompts.append(prompt)
+            target = existing['worker_session_id'] if existing else sid + '-fresh'
+            actual.append(target)
+            return target, 0, 'cli' if kw.get('harness_override') == 'cli' else 'app'
+        failures = [team_orchestrator._AntigravitySendModelUnsupportedError('unsupported')]
+        failures.append(team_orchestrator._AntigravitySendModelUnsupportedError('unsupported again') if second_failure else '完成')
+        with patch.object(team_orchestrator, '_probe_local_control_plane_ready', return_value=True), \
+             patch.object(team_orchestrator, '_ensure_existing_worker_registered', side_effect=lambda *a: a[-1]), \
+             patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(bool(direct or sidecar), 'ready',
+                          {'direct': direct, 'sidecar': sidecar, 'sidecar_send_model': capability})), \
+             patch.object(team_orchestrator, 'sidecar_owns_conversation_hub', return_value=owns), \
+             patch.object(team_orchestrator.antigravity_launch, 'resolve_agy', return_value='/stub/agy' if cli else None), \
+             patch.object(team_orchestrator, '_launch_or_resume_antigravity_worker', side_effect=launch), \
+             patch.object(team_orchestrator, '_await_worker_reply', side_effect=failures if runtime else None,
+                          return_value='完成'), \
+             patch.object(team_orchestrator, '_notify_role_delegation'), \
+             patch.object(team_orchestrator, 'persist_observed'), \
+             patch.object(team_orchestrator, 'read_raw_host_transcript', return_value={'messages': []}), \
+             patch.object(teams, 'build_worker_prompt_with_delta', wraps=teams.build_worker_prompt_with_delta) as builder:
+            if second_failure:
+                with self.assertRaises(team_orchestrator._AntigravitySendModelUnsupportedError):
+                    team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '核验',
+                        effort_override='high', session_mode='continue', stop_event=Event(), allow_cli_fallback=cli)
+                result = None
+            else:
+                result = team_orchestrator._execute_role_attempt(self.board, sid, cfg, role, '核验',
+                    effort_override='high', session_mode='continue', stop_event=Event(), allow_cli_fallback=cli)
+            build_calls = list(builder.call_args_list)
+        return result, launches, queue, build_calls, teams.get_team_session(sid)['workers'][role['id']]
+
+    def test_old_sidecar_and_foreign_hub_rotate_subroles(self):
+        for direct, capability, owns in ((True, False, True), (False, False, True), (True, True, False)):
+            with self.subTest(direct=direct, capability=capability, owns=owns):
+                result, launches, _, _, _ = self._route(direct=direct, capability=capability, owns=owns)
+                self.assertIsNone(launches[0][0])
+                self.assertFalse(launches[0][1]['override_app_model'])
+                self.assertEqual(result['reply_meta']['rotation_reason'], 'app_model_switch')
+
+    def test_rotation_new_conversation_always_passes_native_target_model(self):
+        from unittest.mock import Mock
+        native = 'aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb'
+        role = dict(next(r for r in teams.daily_dev_preset()['roles'] if r['id'] == 'coder'),
+                    host='antigravity', harness='app', model='gemini-4-neon-high', effort='high')
+        for direct in (True, False):
+            queue = team_orchestrator.antigravity_sidecar(self.board)
+            queue.poll(worker_id='old', wait_seconds=0)
+            response = {'ok': True, 'conversation_id': native}
+            with patch.object(team_orchestrator, 'check_native_harness_ready', return_value=(True, 'ready',
+                              {'direct': direct, 'sidecar': True, 'sidecar_send_model': False})), \
+                 patch.object(team_orchestrator.antigravity_launch, 'resolve_agy', return_value=None), \
+                 patch.object(team_orchestrator, 'run_direct_agentapi_job', return_value=response) as run, \
+                 patch.object(queue, 'wait_result', return_value=(True, response, True)), \
+                 patch.object(team_orchestrator, '_bind_antigravity_app_launch', return_value=native), \
+                 patch.object(team_orchestrator, '_notify_role_delegation'):
+                result = team_orchestrator._launch_or_resume_antigravity_worker(
+                    self.board, 'rotation-root', role, str(self.workspace), '完整任务上下文', '核验', [], None,
+                    override_app_model=False)
+                self.assertEqual(result[2], 'app')
+                if direct:
+                    job = run.call_args.args[0]
+                else:
+                    job = list(queue.jobs.values())[-1]
+                self.assertEqual(job['kind'], 'new_conversation')
+                self.assertEqual(job['model'], role['model'])
+
+    def test_root_preserves_model_or_uses_cli(self):
+        for cli in (False, True):
+            with self.subTest(cli=cli):
+                result, launches, _, _, worker = self._route(root=True, cli=cli)
+                self.assertIsNotNone(launches[0][0])
+                if cli:
+                    self.assertEqual(result['reply_meta']['actual_harness'], 'cli')
+                else:
+                    self.assertFalse(launches[0][1]['override_app_model'])
+                    self.assertEqual(result['reply_meta']['app_model_switch_skipped_reason'], 'send_model_unsupported')
+                    self.assertEqual(result['reply_meta']['model'], 'gemini-4-neon-medium')
+                self.assertEqual(worker['app_model'], 'gemini-4-neon-medium')
+
+    def test_runtime_recovery_is_once_and_latches_capability(self):
+        for root in (False, True):
+            with self.subTest(root=root):
+                result, launches, queue, builds, worker = self._route(root=root, capability=True, runtime=True)
+                self.assertEqual(len(launches), 2)
+                self.assertTrue(launches[0][1]['override_app_model'])
+                self.assertFalse(launches[1][1]['override_app_model'])
+                self.assertFalse(queue.supports_send_model())
+                if root:
+                    self.assertEqual(launches[0][0], launches[1][0])
+                    self.assertEqual(result['reply_meta']['app_model_switch_skipped_reason'], 'send_model_unsupported')
+                    self.assertEqual(worker['app_model'], 'gemini-4-neon-medium')
+                else:
+                    self.assertIsNone(launches[1][0])
+                    self.assertEqual(builds[-1].kwargs['cursor_seq'], 0)
+                    self.assertEqual(builds[-1].kwargs['turn_spec'], '完整施工契约：修复能力分流')
+                    self.assertEqual(result['reply_meta']['rotation_reason'], 'app_model_switch')
+        _, launches, _, _, _ = self._route(capability=True, runtime=True, second_failure=True)
+        self.assertEqual(len(launches), 2)
+
+    def test_structured_failed_followup_raises_dedicated_exception(self):
+        self.board.sessions['failed-worker'] = {'provider': 'antigravity'}
+        self.board.followups['failed-worker'] = {'status': 'failed',
+            'error_code': 'antigravity_send_model_unsupported', 'error': 'unsupported'}
+        with patch.object(team_orchestrator.time, 'sleep'), \
+             patch.object(team_orchestrator, '_worker_waiting_on_human', return_value=False):
+            with self.assertRaises(team_orchestrator._AntigravitySendModelUnsupportedError):
+                team_orchestrator._await_worker_completion(self.board, 'failed-worker', Event())
+
+    def test_health_and_checkpoint_use_explicit_capability_only(self):
+        queue = team_orchestrator.antigravity_sidecar(self.board)
+        queue.poll(wait_seconds=0)
+        with patch.object(team_orchestrator, 'direct_bridge_available', return_value=True):
+            ready, _, detail = team_orchestrator.check_native_harness_ready(self.board, 'antigravity')
+        self.assertTrue(ready)
+        self.assertFalse(detail['sidecar_send_model'])
+        cp = {'requires_sidecar': True, 'blocked_host': 'antigravity', 'blocked_role_id': 'r'}
+        for worker_sid, missing in (('child', False), ('root', True)):
+            with patch.object(teams, 'get_team_session', return_value={'workers': {'r': {'worker_session_id': worker_sid}}}):
+                self.assertEqual(team_orchestrator.checkpoint_sidecar_missing('root', cp,
+                    {'sidecar': True, 'sidecar_send_model': False}), missing)
+                self.assertFalse(team_orchestrator.checkpoint_sidecar_missing('root', cp,
+                    {'sidecar': True, 'sidecar_send_model': True}))
+
+
 class WarmSessionEffortTests(_IsolatedHealthTestCase):
     def test_antigravity_app_main_flow_preserves_downgrade_before_model_switch_and_cli_checks(self):
         for direct, previous, target, expected, rotated, switch in (
@@ -665,7 +812,7 @@ class WarmSessionEffortTests(_IsolatedHealthTestCase):
                 with patch.object(team_orchestrator, '_ensure_existing_worker_registered',
                                   side_effect=lambda *a: a[-1]), \
                      patch.object(team_orchestrator, 'check_native_harness_ready',
-                                  return_value=(True, '', {'direct': direct, 'sidecar': not direct})), \
+                                  return_value=(True, '', {'direct': direct, 'sidecar': not direct, 'sidecar_send_model': not direct})), \
                      patch.object(team_orchestrator.antigravity_launch, 'resolve_agy', return_value='/stub/agy') as cli, \
                      patch.object(team_orchestrator, '_launch_or_resume_antigravity_worker', side_effect=launch), \
                      patch.object(team_orchestrator, '_await_worker_reply', return_value='完成'), \

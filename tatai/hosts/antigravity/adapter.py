@@ -117,6 +117,7 @@ class AntigravityAdapter(HostAdapter):
             'plugin_present': plugin_present,
             'sidecar_configured': sidecar_configured,
             'sidecar_connected': sidecar_connected,
+            'sidecar_send_model': bool(board is not None and antigravity_sidecar(board).supports_send_model()),
             'transport_mode': transport_mode,
             'install_status': install_status,
             'last_install': last_report,

@@ -123,6 +123,25 @@ class ParseLineTests(unittest.TestCase):
         other = {'type': 'user', 'isMeta': True, 'message': {'role': 'user', 'content': 'Stop hook feedback:\n别的钩子'}}
         self.assertIsNone(cs.parse_line(other))
 
+    def test_phases_preserve_empty_tool_only_contract(self):
+        messages = [
+            {'role': 'assistant', 'text': '', 'tool_only': True},
+            {'role': 'assistant', 'text': 'Real reply', 'tool_only': True},
+            {'role': 'assistant', 'text': 'Final reply', 'tool_only': False},
+        ]
+        for opened in (False, True):
+            phased = cs.with_phases(messages, open_turn=opened)
+            self.assertTrue(phased[0]['tool_only'])
+            self.assertEqual(phased[0]['phase'], 'commentary')
+            self.assertNotIn('tool_only', phased[1])
+            self.assertNotIn('tool_only', phased[2])
+            from tatai.hosts.claude.transcript import _compute_claude_phased
+            computed, _, _ = _compute_claude_phased(messages, opened)
+            self.assertTrue(computed[0]['tool_only'])
+            self.assertEqual(computed[0]['phase'], 'commentary')
+            self.assertNotIn('tool_only', computed[1])
+            self.assertNotIn('tool_only', computed[2])
+
     def test_phases_mark_last_answer_before_next_prompt(self):
         messages = [{'role': 'user'}, {'role': 'assistant'}, {'role': 'assistant'}, {'role': 'user'}, {'role': 'assistant'}]
         phases = [m['phase'] for m in cs.with_phases(messages)]

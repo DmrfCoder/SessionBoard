@@ -321,6 +321,7 @@ def antigravity_status(board):
             'transport_mode': mode,
             'transport': 'app+hooks' if mode == 'app' else 'cli+hooks',
             'sidecar_connected': sidecar_connected,
+            'sidecar_send_model': antigravity_sidecar(board).supports_send_model(),
             'sidecar_configured': sidecar_configured,
             'sidecar_title': identity.ANTIGRAVITY_SIDECAR_TITLE,
             'plugin_enabled': plugin_enabled,

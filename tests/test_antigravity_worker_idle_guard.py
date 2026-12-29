@@ -1,4 +1,5 @@
 """Unit tests for Antigravity worker empty-reply re-verification and atomic team settlement."""
+import json
 import sys
 import tempfile
 import threading
@@ -73,6 +74,133 @@ class AntigravityEmptyReplyReverifyTests(unittest.TestCase):
         for p in self.patches:
             p.start()
             self.addCleanup(p.stop)
+
+    def test_real_tool_transcript_never_becomes_a_reply(self):
+        from tatai.hosts.antigravity.transcript import read_antigravity_transcript
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript = Path(tmp) / 'transcript_full.jsonl'
+            transcript.write_text(''.join(json.dumps(record) + '\n' for record in [
+                {'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'content': 'Analyze'},
+                {'type': 'PLANNER_RESPONSE', 'source': 'MODEL',
+                 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'git status'}}]},
+                {'type': 'GENERIC', 'source': 'MODEL', 'status': 'DONE', 'content': 'Tool output'},
+            ]))
+            self.board.transcripts = {}
+            with patch.object(antigravity_sessions, 'find_transcript', return_value=transcript), \
+                 patch('tatai.hosts.antigravity.transcript.cli_continuations.get', return_value=None), \
+                 patch.object(team_orchestrator, 'read_raw_host_transcript', read_antigravity_transcript):
+                messages = read_antigravity_transcript(self.board, self.worker_sid)['messages']
+                tool_messages = [msg for msg in messages if msg.get('role') == 'assistant']
+                self.assertTrue(tool_messages)
+                self.assertTrue(all(msg.get('tool_only') for msg in tool_messages))
+                for final_only in (True, False):
+                    reply = team_orchestrator._extract_latest_assistant_reply(
+                        self.board, self.worker_sid, 0, flush_wait=0, final_only=final_only)
+                    self.assertEqual(reply, '')
+
+    def test_structured_tool_steps_and_errors_are_never_fallback_answers(self):
+        for message in [
+            {'text': '调用 `run_command`：git status', 'tool_steps': [{'name': 'run_command'}]},
+            {'text': '系统重试/异常：connection failed', 'tool_only': True},
+        ]:
+            for phase in ('commentary', 'final_answer'):
+                with self.subTest(message=message, phase=phase), patch.object(
+                    team_orchestrator, 'read_raw_host_transcript', return_value={'messages': [
+                        {'role': 'user', 'text': 'Analyze'}, dict(message, role='assistant', phase=phase),
+                    ]},
+                ):
+                    self.assertEqual(team_orchestrator._extract_latest_assistant_reply(
+                        self.board, self.worker_sid, 0, flush_wait=0, final_only=False), '')
+
+    def test_long_reasoning_and_advancing_log_recovers_delayed_final_with_virtual_clock(self):
+        # Virtual time exercises real 45/300s budgets without sleeping.
+        for mode in ('tail_awaiting_reply', 'summary_stale', 'step_index', 'message_count'):
+            with self.subTest(mode=mode):
+                clock = {'now': 0.0}
+                class ClockEvent:
+                    def is_set(self):
+                        return False
+                    def wait(self, seconds):
+                        clock['now'] += seconds
+
+                def transcript(_board, _sid):
+                    messages = [{'role': 'user', 'text': 'Analyze'}]
+                    if mode == 'message_count':
+                        messages += [{'role': 'assistant', 'tool_only': True, 'text': 'Tool step'}] * int(clock['now'] / 20)
+                    if clock['now'] >= 100:
+                        messages.append({'role': 'assistant', 'phase': 'final_answer', 'text': 'Delayed final answer'})
+                    return {'messages': messages}
+
+                def probe(*_args, **_kwargs):
+                    return {
+                        'known': True, 'has_transcript': True, 'idle': True, 'running': False,
+                        mode: True if mode in ('tail_awaiting_reply', 'summary_stale') else False,
+                        'tail_step_at': 0,
+                        'tail_step_index': int(clock['now'] / 20) if mode == 'step_index' else 0,
+                    }
+
+                with patch.object(team_orchestrator.time, 'monotonic', side_effect=lambda: clock['now']), \
+                     patch.object(team_orchestrator, 'ANTIGRAVITY_EMPTY_REPLY_REVERIFY_TIMEOUT', 45), \
+                     patch.object(team_orchestrator, 'ANTIGRAVITY_AWAITING_REPLY_TIMEOUT', 300), \
+                     patch.object(team_orchestrator, 'ANTIGRAVITY_EMPTY_REPLY_POLL_INTERVAL', 5), \
+                     patch.object(team_orchestrator, 'ANTIGRAVITY_EMPTY_REPLY_PROBE_INTERVAL', 20), \
+                     patch.object(team_orchestrator, 'read_raw_host_transcript', side_effect=transcript), \
+                     patch.object(team_orchestrator, '_probe_antigravity_worker_status', side_effect=probe):
+                    reply, _ = team_orchestrator._reverify_empty_antigravity_reply(
+                        self.board, self.worker_sid, 0, ClockEvent(), deadline=400)
+                self.assertEqual(reply, 'Delayed final answer')
+                self.assertGreaterEqual(clock['now'], 100)
+
+    def test_awaiting_reply_grace_is_bounded_by_stall_and_step_deadline(self):
+        for event, awaiting, stale, deadline, expected in (
+            ('host_idle_verified', True, False, 400, 300),
+            ('host_idle_verified', False, True, 400, 300),
+            ('host_idle_verified', True, False, 60, 60),
+            ('Stop', False, False, 400, 12),
+        ):
+            with self.subTest(event=event, deadline=deadline):
+                clock = {'now': 0.0}
+                class ClockEvent:
+                    def is_set(self):
+                        return False
+                    def wait(self, seconds):
+                        clock['now'] += seconds
+                self.board.sessions[self.worker_sid]['last_event'] = event
+                payload = {'known': True, 'has_transcript': True, 'idle': False, 'running': False,
+                           'tail_awaiting_reply': awaiting, 'summary_stale': stale}
+                with patch.object(team_orchestrator.time, 'monotonic', side_effect=lambda: clock['now']), \
+                     patch.object(team_orchestrator, 'ANTIGRAVITY_AWAITING_REPLY_TIMEOUT', 300), \
+                     patch.object(team_orchestrator, 'ANTIGRAVITY_EMPTY_REPLY_STOP_FLUSH_GRACE', 12), \
+                     patch.object(team_orchestrator, 'ANTIGRAVITY_EMPTY_REPLY_POLL_INTERVAL', 5), \
+                     patch.object(team_orchestrator, 'ANTIGRAVITY_EMPTY_REPLY_PROBE_INTERVAL', 5), \
+                     patch.object(team_orchestrator, 'read_raw_host_transcript', return_value={'messages': []}), \
+                     patch.object(team_orchestrator, '_probe_antigravity_worker_status', return_value=payload):
+                    reply, _ = team_orchestrator._reverify_empty_antigravity_reply(
+                        self.board, self.worker_sid, 0, ClockEvent(), deadline=deadline)
+                self.assertEqual(reply, '')
+                self.assertEqual(clock['now'], expected)
+
+    def test_terminal_probes_exit_quickly_even_with_stale_summary(self):
+        for terminal in ('tail_is_error', 'tail_is_canceled', 'terminal_non_idle'):
+            with self.subTest(terminal=terminal):
+                clock = {'now': 0.0}
+                class ClockEvent:
+                    def is_set(self):
+                        return False
+                    def wait(self, seconds):
+                        clock['now'] += seconds
+                payload = {'known': True, 'has_transcript': True, 'idle': False, 'running': False,
+                           'summary_stale': True, terminal: True}
+                with patch.object(team_orchestrator.time, 'monotonic', side_effect=lambda: clock['now']), \
+                     patch.object(team_orchestrator, 'ANTIGRAVITY_EMPTY_REPLY_STOP_FLUSH_GRACE', 12), \
+                     patch.object(team_orchestrator, 'ANTIGRAVITY_EMPTY_REPLY_POLL_INTERVAL', 1), \
+                     patch.object(team_orchestrator, 'ANTIGRAVITY_EMPTY_REPLY_PROBE_INTERVAL', 2), \
+                     patch.object(team_orchestrator, 'read_raw_host_transcript', return_value={'messages': []}), \
+                     patch.object(team_orchestrator, '_probe_antigravity_worker_status', return_value=payload):
+                    reply, _ = team_orchestrator._reverify_empty_antigravity_reply(
+                        self.board, self.worker_sid, 0, ClockEvent(), deadline=400)
+                self.assertEqual(reply, '')
+                self.assertLessEqual(clock['now'], 12)
 
     def test_recovers_late_reply_when_premature_idle_and_tail_awaiting_reply(self):
         calls = {'n': 0}
@@ -385,14 +513,23 @@ class AtomicTeamSettlementTests(unittest.TestCase):
             'tail_awaiting_reply': False,
             'has_transcript': True,
         }
-        empty_tr = {'messages': [{'role': 'user', 'text': '请检查'}]}
+        from tatai.hosts.antigravity.transcript import read_antigravity_transcript
+        transcript = self.root / 'transcript_full.jsonl'
+        transcript.write_text(''.join(json.dumps(record) + '\n' for record in [
+            {'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'content': 'Analyze'},
+            {'type': 'PLANNER_RESPONSE', 'source': 'MODEL',
+             'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'git status'}}]},
+            {'type': 'GENERIC', 'source': 'MODEL', 'status': 'DONE', 'content': 'Tool output'},
+        ]))
         with patch.object(team_orchestrator, 'ANTIGRAVITY_EMPTY_REPLY_REVERIFY_TIMEOUT', 10.0), \
              patch.object(team_orchestrator, 'ANTIGRAVITY_EMPTY_REPLY_POLL_INTERVAL', 0.01), \
              patch.object(team_orchestrator, 'ANTIGRAVITY_EMPTY_REPLY_PROBE_INTERVAL', 0.02), \
              patch.object(team_orchestrator, 'ANTIGRAVITY_EMPTY_REPLY_CONFIRM_IDLE_POLLS', 3), \
              patch.object(team_orchestrator, '_await_worker_completion', return_value=None), \
              patch.object(team_orchestrator, '_extract_latest_assistant_reply', side_effect=fast_extract), \
-             patch.object(team_orchestrator, 'read_raw_host_transcript', return_value=empty_tr), \
+             patch.object(team_orchestrator, 'read_raw_host_transcript', read_antigravity_transcript), \
+             patch.object(antigravity_sessions, 'find_transcript', return_value=transcript), \
+             patch('tatai.hosts.antigravity.transcript.cli_continuations.get', return_value=None), \
              patch.object(antigravity_sessions, 'probe_conversation_status', return_value=idle_probe, create=True), \
              patch.object(team_orchestrator, '_launch_or_resume_antigravity_worker', return_value=(worker_sid, 0, 'app')), \
              patch.object(team_orchestrator, '_notify_role_delegation'):

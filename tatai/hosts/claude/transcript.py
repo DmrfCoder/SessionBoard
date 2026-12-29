@@ -290,8 +290,10 @@ def _copy_claude_items(items, path):
 def _compute_claude_phased(formatted, open_turn, task=None):
     messages = claude_sessions.with_phases(formatted, open_turn)
     for m in messages:
-        tool_only = bool(m.pop('tool_only', False))
-        if tool_only and not m.get('text'):
+        tool_only = bool(m.get('tool_only')) and not m.get('text')
+        if not tool_only:
+            m.pop('tool_only', None)
+        if tool_only:
             m['phase'] = 'commentary'
     task = task or {}
     cur_metrics, mrev = attach_turn_metrics(
