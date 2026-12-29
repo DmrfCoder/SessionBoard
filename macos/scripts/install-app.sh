@@ -750,11 +750,20 @@ class Installer:
         if not db.is_file():
             return {}
         try:
-            with sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=3) as conn:
+            conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=3)
+            try:
+                no_ckpt = getattr(sqlite3, 'SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE', None)
+                if no_ckpt is not None and hasattr(conn, 'setconfig'):
+                    try:
+                        conn.setconfig(no_ckpt, True)
+                    except sqlite3.Error:
+                        pass
                 rows = conn.execute(
                     "SELECT cwd, MAX(last_activity_at) AS seen FROM observed_sessions "
                     "WHERE cwd IS NOT NULL AND cwd != '' GROUP BY cwd ORDER BY seen DESC"
                 ).fetchall()
+            finally:
+                conn.close()
         except sqlite3.Error:
             return {}
         home = str(Path.home())

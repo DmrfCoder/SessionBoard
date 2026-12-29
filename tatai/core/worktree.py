@@ -285,6 +285,12 @@ def _team_recovery_hints(store, data_dir):
     if not path.is_file():
         return roots, workers, worker_roots
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1.0)) as conn:
+        no_ckpt = getattr(sqlite3, 'SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE', None)
+        if no_ckpt is not None and hasattr(conn, 'setconfig'):
+            try:
+                conn.setconfig(no_ckpt, True)
+            except sqlite3.Error:
+                pass
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if 'team_sessions' in tables:
             roots.update(row[0] for row in conn.execute('SELECT root_session_id FROM team_sessions'))

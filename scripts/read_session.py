@@ -327,6 +327,12 @@ def read_snapshot(path, query):
 
     def run(snapshot_uri):
         with closing(sqlite3.connect(snapshot_uri, uri=True, timeout=1)) as conn:
+            no_ckpt = getattr(sqlite3, 'SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE', None)
+            if no_ckpt is not None and hasattr(conn, 'setconfig'):
+                try:
+                    conn.setconfig(no_ckpt, True)
+                except sqlite3.Error:
+                    pass
             conn.row_factory = sqlite3.Row
             conn.execute('BEGIN')
             return query(conn)
