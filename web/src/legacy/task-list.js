@@ -2257,7 +2257,7 @@ function setReadAllButtonBusy(button,pending){
   button.textContent=pending?uiText('sidebar.readAllBusy','正在标为已读…'):uiText('sidebar.readAll','全部已读')
 }
 
-function listTools(){
+function listTools(mountStatusFilters=true){
   const ordinary=ordinaryListTasks();
   const pool=unarchivedPool(),byHost=new Map();
   for(const t of pool){
@@ -2457,7 +2457,20 @@ function listTools(){
       groupNodes.push(chipBar)
     }
   }
-  return [...hostNodes,statusBar,...groupNodes,...archivedBanner,...notice];
+  const statusSlot=typeof $==='function'?$('status-filters-slot'):null;
+  const inlineStatusNodes=[];
+  if(statusSlot){
+    if(mountStatusFilters){
+      statusSlot.replaceChildren(statusBar,...groupNodes);
+      statusSlot.hidden=false
+    }else{
+      statusSlot.replaceChildren();
+      statusSlot.hidden=true
+    }
+  }else if(mountStatusFilters){
+    inlineStatusNodes.push(statusBar,...groupNodes)
+  }
+  return [...hostNodes,...inlineStatusNodes,...archivedBanner,...notice];
 }
 
 function setAllProjects(collapse){
@@ -2582,7 +2595,14 @@ function renderList(restoring=false,force=false){
   if(listVisible&&!restoring)saveListScroll();
   listSignature=nextSignature;
   activeSwipeWrap=null;
-  const tools=tasksLoadingNow?[]:listTools();
+  if(tasksLoadingNow){
+    const statusSlot=typeof $==='function'?$('status-filters-slot'):null;
+    if(statusSlot){
+      statusSlot.replaceChildren();
+      statusSlot.hidden=true
+    }
+  }
+  const tools=tasksLoadingNow?[]:listTools(hasListTasks);
   const rows=tasksLoadingNow||archivedLoadingNow?[]:listRows();
   restoringListScroll=true;
   try{
