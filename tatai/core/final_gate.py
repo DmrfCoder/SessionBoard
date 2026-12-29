@@ -373,6 +373,8 @@ def explain_gate_mode(team_cfg, turn_ctx) -> tuple[str, str]:
         return 'skip', 'async_handoff_verified'
     if not teams.normalize_final_gate((team_cfg or {}).get('final_gate'))['enabled']:
         return 'skip', 'disabled'
+    if ctx.get('empty_closing_draft') and not ctx.get('turn_read_only'):
+        return 'light', 'empty_closing_draft'
     changed = any(ctx.get(key) for key in ('changed_files', 'workspace_changed', 'turn_committed'))
     if ctx.get('worktree_deploy_continue_verified') is True:
         failure = (ctx['current_tree_failure_seqs'] if 'current_tree_failure_seqs' in ctx

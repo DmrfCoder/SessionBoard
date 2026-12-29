@@ -20,6 +20,21 @@ class FinalGateTests(unittest.TestCase):
     def setUp(self):
         self.cfg = teams.daily_dev_preset()
 
+    def test_empty_closing_draft_cannot_bypass_consultation_review(self):
+        for context in ({'pure_query': True}, {'discussion_or_planning': True},
+                        {'read_only_investigation_only': True}, {}, {'changed_files': []},
+                        {'worktree_deploy_continue_verified': True}):
+            with self.subTest(context=context):
+                self.assertEqual(final_gate.explain_gate_mode(
+                    self.cfg, dict(context, empty_closing_draft=True)), ('light', 'empty_closing_draft'))
+        for context, reason in (({'async_handoff_verified': True}, 'async_handoff_verified'),
+                                ({'turn_read_only': True}, 'read_only')):
+            self.assertEqual(final_gate.explain_gate_mode(
+                self.cfg, dict(context, empty_closing_draft=True)), ('skip', reason))
+        disabled = dict(self.cfg, final_gate={'enabled': False})
+        self.assertEqual(final_gate.explain_gate_mode(
+            disabled, {'empty_closing_draft': True}), ('skip', 'disabled'))
+
     def test_large_file_evidence_retains_step_and_counts(self):
         files = [f'engine/path-{i}.py' for i in range(2500)]
         prompt = final_gate._build_prompt('修复', [], [

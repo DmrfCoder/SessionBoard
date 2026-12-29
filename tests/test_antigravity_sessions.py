@@ -37,6 +37,29 @@ class AntigravitySessionTests(unittest.TestCase):
     def write_jsonl(self, path, rows):
         path.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows), encoding='utf-8')
 
+    def test_tool_only_contract_survives_phases_and_host_reader(self):
+        records = [
+            {'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'tool_calls': [{'name': 'run_command', 'args': {}}]},
+            {'type': 'ERROR_MESSAGE', 'source': 'SYSTEM', 'content': 'Connection failed'},
+        ]
+        full = self.logs / 'transcript_full.jsonl'
+        self.write_jsonl(full, records)
+        raw, _ = agy_sessions.read_messages(full)
+        self.assertEqual(len(raw), 2)
+        for opened in (True, False):
+            for message in agy_sessions.with_phases(raw, open_turn=opened):
+                self.assertTrue(message['tool_only'])
+                self.assertEqual(message['phase'], 'commentary')
+        sid = self.native
+        board = SimpleNamespace(lock=RLock(), sessions={sid: {'native_session_id': sid}}, transcripts={})
+        with patch.object(agy_sessions, 'find_transcript', return_value=full), \
+             patch('tatai.hosts.antigravity.transcript.cli_continuations.get', return_value=None):
+            messages = read_antigravity_transcript(board, sid)['messages']
+        self.assertEqual(len(messages), 2)
+        for message in messages:
+            self.assertTrue(message['tool_only'])
+            self.assertEqual(message['phase'], 'commentary')
+
     def test_prefers_untruncated_full_transcript_and_extracts_messages_and_phases(self):
         media_file = self.gemini / 'antigravity' / 'brain' / self.native / 'shot.png'
         media_file.write_bytes(PNG_BYTES)
@@ -88,6 +111,8 @@ class AntigravitySessionTests(unittest.TestCase):
         self.assertEqual(settled[0]['text'], '分析项目完整结构与模块职责')
         self.assertEqual(len(settled[0]['images']), 1)
         self.assertEqual(settled[1]['phase'], 'commentary')
+        self.assertTrue(settled[1]['tool_only'])
+        self.assertNotIn('tool_only', settled[2])
         self.assertIn('Run unit tests', settled[1]['text'])
         self.assertEqual(settled[2]['phase'], 'final_answer')
         self.assertEqual(settled[3]['text'], '继续检查测试')

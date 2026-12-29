@@ -161,6 +161,7 @@ READONLY_CODEX_FAILOVER_NOTICE = 'Antigravity 不可用，已切换至 Codex CLI
 WORKSPACE_PROBE_TIMEOUT = 3.0
 WORKSPACE_WAIT_INTERVAL = 3.0
 ANTIGRAVITY_EMPTY_REPLY_REVERIFY_TIMEOUT = 45.0
+ANTIGRAVITY_AWAITING_REPLY_TIMEOUT = 300.0
 ANTIGRAVITY_EMPTY_REPLY_STOP_FLUSH_GRACE = 12.0
 ANTIGRAVITY_EMPTY_REPLY_POLL_INTERVAL = 0.5
 ANTIGRAVITY_EMPTY_REPLY_PROBE_INTERVAL = 2.0
@@ -2805,6 +2806,13 @@ def _is_tool_only_assistant_step(msg):
     return not text or bool(msg.get('tool_steps') and '\n' not in text and re.match(r'^调用\s+`[^`]+`', text))
 
 
+def _is_non_answer_assistant_message(message):
+    """Structured tool/error steps are never deliverable assistant prose."""
+    return bool(message.get('tool_only') or (
+        message.get('tool_steps') and _is_tool_only_assistant_step(message)
+    ))
+
+
 def _split_question_explanation_indices(assistant_msgs, *, pending_question):
     explanation_indices = set()
     previous_explanation = None
@@ -2891,7 +2899,8 @@ def _extract_latest_assistant_reply(
     for host disk flush if needed, and never recycles pre-turn baseline messages as the new reply.
     """
     def is_final_answer(message):
-        return message.get('phase', 'final_answer') == 'final_answer' and not message.get('tool_only')
+        return (message.get('phase', 'final_answer') == 'final_answer'
+                and not _is_non_answer_assistant_message(message))
 
     def result(text, index):
         return (text, baseline_msg_count + index + 1) if with_cursor else text
@@ -2909,11 +2918,16 @@ def _extract_latest_assistant_reply(
                 break
             if message.get('role') != 'assistant':
                 continue
+            if _is_non_answer_assistant_message(message):
+                if require_final_tail and not parts:
+                    # A later tool/error step means earlier prose is not a settled final tail.
+                    return None
+                continue
             reply = (message.get('text') or '').strip()
             if not is_final_answer(message):
                 if require_final_tail and not parts:
                     return None
-                if reply and fallback is None and not message.get('tool_only'):
+                if reply and fallback is None and not _is_non_answer_assistant_message(message):
                     fallback = reply, index
                 continue
             if not reply:
@@ -5430,15 +5444,30 @@ def _reverify_empty_antigravity_reply(
 
     now_m = time.monotonic()
     step_deadline = deadline if deadline is not None else (now_m + WORKER_STEP_TIMEOUT)
-    if (
-        wtask.get('last_event') == 'Stop'
-        and not probe.get('running')
-        and not probe.get('tail_awaiting_reply')
-        and not probe.get('status_unknown')
-    ):
-        grace_secs = ANTIGRAVITY_EMPTY_REPLY_STOP_FLUSH_GRACE
-    else:
-        grace_secs = ANTIGRAVITY_EMPTY_REPLY_REVERIFY_TIMEOUT
+    def terminal_probe(value):
+        return bool(
+            not value.get('running') and not value.get('tail_awaiting_reply')
+            and any(value.get(key) for key in ('terminal_non_idle', 'tail_is_error', 'tail_is_canceled'))
+        )
+
+    def grace_for_probe(value):
+        if terminal_probe(value) or (
+            wtask.get('last_event') == 'Stop' and not value.get('running')
+            and not value.get('tail_awaiting_reply') and not value.get('status_unknown')
+        ):
+            return ANTIGRAVITY_EMPTY_REPLY_STOP_FLUSH_GRACE
+        if wtask.get('last_event') != 'Stop' and (
+            value.get('tail_awaiting_reply') or value.get('summary_stale')
+        ):
+            return ANTIGRAVITY_AWAITING_REPLY_TIMEOUT
+        return ANTIGRAVITY_EMPTY_REPLY_REVERIFY_TIMEOUT
+
+    def transcript_message_count():
+        return len((read_raw_host_transcript(board, worker_sid) or {}).get('messages') or ())
+
+    grace_secs = grace_for_probe(probe)
+    progress = (float(probe.get('tail_step_at') or 0.0), int(probe.get('tail_step_index', -1)))
+    message_count = transcript_message_count()
     grace_deadline = min(step_deadline, now_m + max(0.0, float(grace_secs)))
     last_probe_at = now_m
     confirmed_idle_polls = 0
@@ -5488,18 +5517,35 @@ def _reverify_empty_antigravity_reply(
             last_probe_at = now_m
             transcripts = getattr(board, 'antigravity_transcripts', None) or {}
             transcript_hint = transcripts.get(worker_sid) or transcripts.get(native_id) or transcript_hint
+            previous_probe = probe
             probe = _probe_antigravity_worker_status(board, worker_sid, native_id, transcript_hint)
-            if probe.get('running'):
+            next_progress = (float(probe.get('tail_step_at') or 0.0), int(probe.get('tail_step_index', -1)))
+            next_count = transcript_message_count()
+            advanced = any(new > old for new, old in zip(next_progress, progress)) or next_count > message_count
+            progress = tuple(max(old, new) for old, new in zip(progress, next_progress))
+            message_count = max(message_count, next_count)
+            terminal = terminal_probe(probe)
+            if probe.get('running') or advanced:
                 confirmed_idle_polls = 0
-                grace_deadline = min(step_deadline, now_m + ANTIGRAVITY_EMPTY_REPLY_REVERIFY_TIMEOUT)
-            elif probe.get('status_unknown') or probe.get('tail_awaiting_reply'):
-                confirmed_idle_polls = 0
-            elif probe.get('known') and probe.get('idle') and not probe.get('running'):
+                grace = (ANTIGRAVITY_EMPTY_REPLY_REVERIFY_TIMEOUT if probe.get('running')
+                         else grace_for_probe(probe))
+                grace_deadline = min(step_deadline, now_m + grace)
+            elif terminal:
                 confirmed_idle_polls += 1
-                if (
-                    confirmed_idle_polls >= ANTIGRAVITY_EMPTY_REPLY_CONFIRM_IDLE_POLLS
-                    and not probe.get('tail_awaiting_reply')
+                grace_deadline = min(grace_deadline, now_m + ANTIGRAVITY_EMPTY_REPLY_STOP_FLUSH_GRACE)
+                if confirmed_idle_polls >= ANTIGRAVITY_EMPTY_REPLY_CONFIRM_IDLE_POLLS:
+                    break
+            elif probe.get('status_unknown') or probe.get('tail_awaiting_reply') or probe.get('summary_stale'):
+                confirmed_idle_polls = 0
+                # A running -> thinking/stale transition receives its full inference window.
+                if (probe.get('tail_awaiting_reply') or probe.get('summary_stale')) and (
+                    previous_probe.get('running')
+                    or not (previous_probe.get('tail_awaiting_reply') or previous_probe.get('summary_stale'))
                 ):
+                    grace_deadline = min(step_deadline, now_m + grace_for_probe(probe))
+            elif probe.get('known') and probe.get('idle'):
+                confirmed_idle_polls += 1
+                if confirmed_idle_polls >= ANTIGRAVITY_EMPTY_REPLY_CONFIRM_IDLE_POLLS:
                     break
 
         remaining = (step_deadline - now_m) if probe.get('running') else (min(step_deadline, grace_deadline) - now_m)
@@ -10819,6 +10865,7 @@ def _audit_closing_reply(
              ))
     ]
     turn_ctx = {
+        'empty_closing_draft': not bool((draft or '').strip()),
         'turn_read_only': team_state.get('turn_read_only'),
         'worktree_deploy_continue_verified': deploy_handoff,
         'post_deploy_closeout': post_deploy_closeout,

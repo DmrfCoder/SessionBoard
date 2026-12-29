@@ -998,7 +998,9 @@ def with_phases(messages, open_turn=False):
     result = []
     for index, original in enumerate(messages):
         item = dict(original)
-        tool_only = bool(item.pop('tool_only', False))
+        tool_only = bool(item.get('tool_only'))
+        if not tool_only:
+            item.pop('tool_only', None)
         asks_question = bool(item.pop('asks_question', False))
         turn_end = bool(item.pop('turn_end', False))
         stream_continued = bool(item.pop('stream_continued', False))
@@ -1722,7 +1724,7 @@ def has_active_background_task(path, *, now=None, is_subagent=False):
 _SUMMARY_COLUMNS = (
     'conversation_id', 'status', 'not_fully_idle', 'killed', 'last_modified_time',
     'parent_conversation_id', 'nesting_depth', 'agent_name', 'title', 'workspace_uris',
-    'last_user_input_time',
+    'last_user_input_time', 'step_count',
 )
 _SUMMARY_ID_BATCH = 400
 
@@ -1969,6 +1971,7 @@ def _project_summary_rows(rows, app, raw_subagents, raw_parent_by_child):
             'summary_title': title,
             'cwd': _workspace_cwd(data.get('workspace_uris')) or (previous or {}).get('cwd'),
             'updated_at': updated_at,
+            'step_count': _summary_step_count(data),
             'prompt_at': _parse_timestamp(data.get('last_user_input_time')),
             'status': status,
             'not_fully_idle': not_idle,
@@ -2381,14 +2384,8 @@ def _has_active_background_work(cid, children_map, transcripts=None, now=None, *
 
 
 def inspect_transcript_tail(path):
-    """Inspect the last valid JSONL dict record within the last 64KB of `path`."""
-    result = {
-        'exists': False,
-        'tail_is_final_answer': False,
-        'last_final_answer_at': 0.0,
-        'tail_awaiting_reply': False,
-        'tail_step_at': 0.0,
-    }
+    """Inspect the latest non-checkpoint record with a bounded adaptive tail read."""
+    result = dict(_EMPTY_TAIL_INFO)
     chosen = preferred_transcript(path) if path is not None else None
     if chosen is None:
         return result
@@ -2411,18 +2408,37 @@ def inspect_transcript_tail(path):
         with _lock:
             _lru_set(_tail_inspect_cache, key, (stamp, dict(result)), _FILE_META_CACHE_MAX)
         return result
-    try:
-        read_len = min(size, 65536)
-        with chosen.open('rb') as stream:
-            if size > read_len:
-                stream.seek(size - read_len)
-            chunk = stream.read(read_len)
-    except OSError:
-        return result
-    _parse_tail_info_from_chunk(chunk, result)
+    _read_transcript_tail(chosen, result)
     with _lock:
         _lru_set(_tail_inspect_cache, key, (stamp, dict(result)), _FILE_META_CACHE_MAX)
     return result
+
+
+def _read_transcript_tail(chosen, result):
+    """Bounded adaptive JSONL tail read, including oversized full-log records."""
+    try:
+        size = chosen.stat().st_size
+        with chosen.open('rb') as stream:
+            for limit in (65536, 512 * 1024, 4 * 1024 * 1024):
+                offset = max(0, size - limit)
+                stream.seek(offset)
+                chunk = stream.read()
+                # Do not mistake the partial first line for a complete record.
+                if offset:
+                    newline = chunk.find(b'\n')
+                    chunk = chunk[newline + 1:] if newline >= 0 else b''
+                candidate = dict(_EMPTY_TAIL_INFO, exists=True)
+                if _parse_tail_info_from_chunk(chunk, candidate):
+                    result.update(candidate)
+                    return
+                if offset == 0:
+                    break
+        if chosen.name == 'transcript_full.jsonl':
+            compact = chosen.with_name('transcript.jsonl')
+            if compact.is_file():
+                _read_transcript_tail(compact, result)
+    except OSError:
+        return
 
 
 def _parse_tail_info_from_chunk(chunk, result):
@@ -2434,32 +2450,79 @@ def _parse_tail_info_from_chunk(chunk, result):
         try:
             rec = json.loads(line)
         except ValueError:
-            break
+            return False
         if not isinstance(rec, dict):
-            break
+            return False
         step_at = _parse_timestamp(rec.get('created_at')) or 0.0
-        result['tail_step_at'] = step_at
+        result['tail_step_at'] = max(result.get('tail_step_at', 0.0), step_at)
+        step_index = rec.get('step_index')
+        if isinstance(step_index, int) and not isinstance(step_index, bool):
+            result['tail_step_index'] = max(result.get('tail_step_index', -1), step_index)
         rec_type = rec.get('type')
-        rec_source = rec.get('source')
+        if rec_type == 'CHECKPOINT':
+            continue
+        status = rec.get('status')
+        continued = _is_stream_interrupted_continue(rec)
+        is_error = (rec_type == 'PLANNER_RESPONSE' and status == 'ERROR') or (
+            rec_type == 'ERROR_MESSAGE' and not continued)
+        is_canceled = rec_type == 'PLANNER_RESPONSE' and status == 'CANCELED'
         content = rec.get('content')
         is_final = (
-            rec_type == 'PLANNER_RESPONSE'
-            and rec.get('status') == 'DONE'
+            rec_type == 'PLANNER_RESPONSE' and status == 'DONE'
             and not rec.get('tool_calls')
-            and isinstance(content, str)
-            and bool(content.strip())
+            and isinstance(content, str) and bool(content.strip())
         )
         result['tail_is_final_answer'] = is_final
         result['last_final_answer_at'] = step_at if is_final else 0.0
+        result['tail_is_error'] = is_error
+        result['tail_is_canceled'] = is_canceled
         result['tail_awaiting_reply'] = (
             rec_type == 'USER_INPUT'
-            or (rec_type == 'SYSTEM_MESSAGE' and rec_source in {'SYSTEM', 'USER', 'USER_EXPLICIT', 'SYSTEM_SDK'})
+            or (rec_type == 'SYSTEM_MESSAGE' and rec.get('source') in {'SYSTEM', 'USER', 'USER_EXPLICIT', 'SYSTEM_SDK'})
+            or rec_type == 'GENERIC'
+            or (rec_type == 'PLANNER_RESPONSE' and status not in {'ERROR', 'CANCELED'}
+                and (status == 'RUNNING' or (bool(rec.get('tool_calls')) and not _calls_ask_question(rec.get('tool_calls')))))
+            or continued
         )
-        break
+        return True
+    return False
+
+
+def _summary_step_count(summary):
+    value = summary.get('step_count')
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _is_summary_stale_for_tail(summary, tail_info, *, transcript_mtime=0.0):
+    if not tail_info.get('exists'):
+        return False
+    updated_at = summary.get('updated_at') or 0.0
+    return bool(
+        (updated_at > 0 and max(tail_info.get('tail_step_at') or 0.0, transcript_mtime) > updated_at + 2.0)
+        or (_summary_step_count(summary) > 0 and tail_info.get('tail_step_index', -1) >= _summary_step_count(summary))
+    )
+
+
+def _tail_status_fields(summary, tail_info, *, transcript_mtime=0.0):
+    stale = bool(summary and _is_summary_stale_for_tail(summary, tail_info, transcript_mtime=transcript_mtime))
+    return {
+        'tail_step_at': float(tail_info.get('tail_step_at') or 0.0),
+        'tail_step_index': tail_info.get('tail_step_index', -1),
+        'tail_is_error': bool(tail_info.get('tail_is_error')),
+        'tail_is_canceled': bool(tail_info.get('tail_is_canceled')),
+        'summary_stale': stale,
+        'terminal_non_idle': bool(summary and not stale and summary.get('status') in {
+            'CASCADE_RUN_STATUS_CANCELED', 'CASCADE_RUN_STATUS_ERROR', 'CASCADE_RUN_STATUS_FAILED'}),
+    }
+
+
+def _stale_unreplied_tail(fields, tail_info):
+    return bool(fields['summary_stale'] and tail_info['tail_awaiting_reply']
+                and not any(tail_info.get(key) for key in ('tail_is_final_answer', 'tail_is_error', 'tail_is_canceled')))
 
 
 def _transcript_tail_is_final_answer(path):
-    """Return True iff the last valid JSONL record in `path` (within last 64KB) is a completed final PLANNER_RESPONSE."""
+    """Return True iff the latest non-checkpoint record is a completed final reply."""
     return inspect_transcript_tail(path)['tail_is_final_answer']
 
 
@@ -2546,13 +2609,11 @@ def probe_conversation_status(native_id, transcript_path=None, gemini_home=None)
     chosen = preferred_transcript(transcript_path) if transcript_path else None
     if chosen is None and valid_id:
         chosen = find_transcript(native_id, gemini_home=base)
-    tail_info = inspect_transcript_tail(chosen) if chosen is not None else {
-        'exists': False,
-        'tail_is_final_answer': False,
-        'last_final_answer_at': 0.0,
-        'tail_awaiting_reply': False,
-        'tail_step_at': 0.0,
-    }
+    tail_info = inspect_transcript_tail(chosen) if chosen is not None else dict(_EMPTY_TAIL_INFO)
+    try:
+        transcript_mtime = chosen.stat().st_mtime if chosen is not None else 0.0
+    except OSError:
+        transcript_mtime = 0.0
 
     best_summary = None
     best_children = {}
@@ -2574,7 +2635,7 @@ def probe_conversation_status(native_id, transcript_path=None, gemini_home=None)
             try:
                 columns = _summary_columns(conn, (
                     'conversation_id', 'status', 'not_fully_idle', 'killed',
-                    'last_modified_time', 'parent_conversation_id', 'agent_name', 'title',
+                    'last_modified_time', 'parent_conversation_id', 'agent_name', 'title', 'step_count',
                 ))
                 if 'conversation_id' not in columns:
                     any_failed = True
@@ -2600,6 +2661,7 @@ def probe_conversation_status(native_id, transcript_path=None, gemini_home=None)
                 ):
                     local_children = _probe_children_map(conn, native_id, app, columns)
                 best_summary = {
+                    'step_count': _summary_step_count(data),
                     'status': status,
                     'not_fully_idle': not_idle,
                     'updated_at': updated_at,
@@ -2611,6 +2673,7 @@ def probe_conversation_status(native_id, transcript_path=None, gemini_home=None)
             finally:
                 conn.close()
 
+    fields = _tail_status_fields(best_summary, tail_info, transcript_mtime=transcript_mtime)
     if best_summary is not None:
         known = True
         status_unknown = False
@@ -2639,7 +2702,11 @@ def probe_conversation_status(native_id, transcript_path=None, gemini_home=None)
         running = False
         idle = not tail_info['tail_awaiting_reply']
 
+    if _stale_unreplied_tail(fields, tail_info):
+        idle = False
+
     return {
+        **fields,
         'known': bool(known),
         'running': bool(running),
         'idle': bool(idle),
@@ -2879,6 +2946,9 @@ _EMPTY_TAIL_INFO = {
     'last_final_answer_at': 0.0,
     'tail_awaiting_reply': False,
     'tail_step_at': 0.0,
+    'tail_step_index': -1,
+    'tail_is_error': False,
+    'tail_is_canceled': False,
 }
 
 _EMPTY_CONTEXT_INFO = {
@@ -3070,7 +3140,7 @@ def _compute_transcript_meta(chosen, st):
                 _process_line(idx, data[pos:nl + 1], track_stats=True)
                 pos = nl + 1
                 idx += 1
-            _parse_tail_info_from_chunk(data[max(0, size - 65536):], tail_info)
+            _read_transcript_tail(chosen, tail_info)
             if not is_subagent:
                 bg_off = max(0, size - _BG_TASK_TAIL_BYTES)
                 bg_chunk = data[bg_off:]
@@ -3084,8 +3154,7 @@ def _compute_transcript_meta(chosen, st):
                 _process_line(idx, raw, track_stats=(pos > turn_cutoff))
                 pos += len(raw)
             actual_size = pos
-            stream.seek(max(0, actual_size - 65536))
-            _parse_tail_info_from_chunk(stream.read(65536), tail_info)
+            _read_transcript_tail(chosen, tail_info)
             if not is_subagent:
                 bg_off = max(0, actual_size - _BG_TASK_TAIL_BYTES)
                 stream.seek(bg_off)
@@ -3197,7 +3266,11 @@ def _build_session_item(cid, summary, chosen, mtime, meta, view_ts, ann_title, a
         if now - last_activity >= 15.0:
             running = False
             idle = True
+    fields = _tail_status_fields(summary, tail_info, transcript_mtime=mtime or 0.0)
+    if _stale_unreplied_tail(fields, tail_info):
+        idle = False
     item = {
+        **fields,
         'native_session_id': cid,
         'title': effective_title,
         'annotation_title': ann_title,

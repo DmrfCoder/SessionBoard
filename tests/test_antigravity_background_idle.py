@@ -104,7 +104,7 @@ class TataiAntigravityBackgroundIdleTests(unittest.TestCase):
         at = datetime.fromtimestamp(started, timezone.utc).isoformat()
         _write_jsonl(path, [
             {'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'created_at': at, 'content': '执行评测'},
-            {'type': 'GENERIC', 'status': 'ERROR', 'created_at': at, 'content': '权限被拒'},
+            {'type': 'PLANNER_RESPONSE', 'status': 'ERROR', 'created_at': at, 'content': '权限被拒'},
         ])
         os.utime(path, (started, started))
         _create_summaries_db(self.gemini, 'antigravity-cli', [
@@ -137,7 +137,7 @@ class TataiAntigravityBackgroundIdleTests(unittest.TestCase):
             (stay_canceling, 1, self._background_command(native, started)[-1], False, 40, False),
             ('', 0, final, False, 1, True),
             ('', 0, final, True, 40, False),
-            ('', 0, fault, False, 15, True),
+            ('', 0, fault, False, 15, False),
             ('', 1, final, False, 1, False),
             ('CASCADE_RUN_STATUS_CANCELED', 1, fault, False, 1, True),
             ('CASCADE_RUN_STATUS_ERROR', 1, fault, False, 1, True),
@@ -925,6 +925,9 @@ class TataiAntigravityBackgroundIdleTests(unittest.TestCase):
             'last_final_answer_at': 0.0,
             'tail_awaiting_reply': False,
             'tail_step_at': 0.0,
+            'tail_step_index': -1,
+            'tail_is_error': False,
+            'tail_is_canceled': False,
         })
 
         # Tail is SYSTEM_MESSAGE(source='SYSTEM') -> tail_awaiting_reply=True
@@ -947,14 +950,14 @@ class TataiAntigravityBackgroundIdleTests(unittest.TestCase):
         self.assertFalse(probed_unindexed['idle'])
         self.assertTrue(probed_unindexed['tail_awaiting_reply'])
 
-        # Tail is PLANNER_RESPONSE with tool_calls -> neither awaiting nor final answer
+        # Tool calls keep the inference turn open until a real reply arrives
         _write_jsonl(tpath, [
             {'step_index': 0, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'created_at': ts1, 'content': '继续'},
             {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
              'created_at': ts2, 'content': '调用工具', 'tool_calls': [{'name': 'read_file', 'args': {}}]},
         ])
         tail_tool = agy_sessions.inspect_transcript_tail(tpath)
-        self.assertFalse(tail_tool['tail_awaiting_reply'])
+        self.assertTrue(tail_tool['tail_awaiting_reply'])
         self.assertFalse(tail_tool['tail_is_final_answer'])
         self.assertEqual(tail_tool['last_final_answer_at'], 0.0)
 
@@ -980,7 +983,90 @@ class TataiAntigravityBackgroundIdleTests(unittest.TestCase):
         self.assertTrue(probed_done['tail_is_final_answer'])
         self.assertEqual(probed_done['last_final_answer_at'], ts2_epoch)
 
-    def test_watch_guards_pure_thinking_and_team_sidecar_turns_until_reply_or_45s_3_polls(self):
+    def test_tail_truth_table_and_checkpoint_activity(self):
+        cid = 'bbbbbbbb-2222-4333-8444-cccccccccccc'
+        path = self._transcript_path(cid)
+        cases = [
+            ({'type': 'GENERIC', 'status': status}, True, False, False, False)
+            for status in ('DONE', 'RUNNING', 'ERROR')
+        ] + [
+            ({'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'tool_calls': [{'name': 'run_command'}]},
+             True, False, False, False),
+            ({'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'tool_calls': [{'name': 'ask_question'}]},
+             False, False, False, False),
+            ({'type': 'PLANNER_RESPONSE', 'status': 'RUNNING'}, True, False, False, False),
+            ({'type': 'PLANNER_RESPONSE', 'status': 'ERROR'}, False, True, False, False),
+            ({'type': 'PLANNER_RESPONSE', 'status': 'CANCELED'}, False, False, True, False),
+            ({'type': 'ERROR_MESSAGE', 'source': 'SYSTEM', 'content': 'Connection failed'},
+             False, True, False, False),
+            ({'type': 'ERROR_MESSAGE', 'source': 'SYSTEM',
+              'content': 'The stream was interrupted. Please continue.'}, True, False, False, False),
+            ({'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'content': 'Final reply'},
+             False, False, False, True),
+        ]
+        for record, awaiting, error, canceled, final in cases:
+            with self.subTest(record=record):
+                _write_jsonl(path, [
+                    dict(record, step_index=36, created_at='2026-11-27T09:00:00Z'),
+                    {'type': 'CHECKPOINT', 'step_index': 37, 'created_at': '2026-11-27T09:00:02Z'},
+                ])
+                for tail in (agy_sessions.inspect_transcript_tail(path), agy_sessions._inspect_transcript_meta(path)['tail_info']):
+                    self.assertEqual(tail['tail_awaiting_reply'], awaiting)
+                    self.assertEqual(tail['tail_is_error'], error)
+                    self.assertEqual(tail['tail_is_canceled'], canceled)
+                    self.assertEqual(tail['tail_is_final_answer'], final)
+                    self.assertEqual(tail['tail_step_index'], 37)
+                    self.assertEqual(tail['tail_step_at'], agy_sessions._parse_timestamp('2026-11-27T09:00:02Z'))
+
+    def test_adaptive_large_tail_and_compact_fallback(self):
+        cid = 'bbbbbbbb-2222-4333-8444-cccccccccccc'
+        full = self._transcript_path(cid)
+        compact = self._transcript_path(cid, full=False)
+        for size in (100_000, 700_000, 5_000_000):
+            with self.subTest(size=size):
+                generic = {'type': 'GENERIC', 'step_index': 36, 'status': 'DONE', 'content': 'x' * size}
+                _write_jsonl(full, [{'type': 'USER_INPUT', 'content': 'continue'}, generic])
+                _write_jsonl(compact, [dict(generic, content='compact output')])
+                for tail in (agy_sessions.inspect_transcript_tail(full), agy_sessions._inspect_transcript_meta(full)['tail_info']):
+                    self.assertTrue(tail['tail_awaiting_reply'])
+                    self.assertEqual(tail['tail_step_index'], 36)
+
+    def test_stale_idle_summary_cannot_override_tool_tail(self):
+        cid = 'bbbbbbbb-2222-4333-8444-cccccccccccc'
+        path = self._transcript_path(cid)
+        _create_summaries_db(self.gemini, 'antigravity', [
+            (cid, 'Deep reasoning', '', 1, '2026-11-27 09:00:00+00:00', self.ws_json,
+             'CASCADE_RUN_STATUS_IDLE', '', '', 0, 0, 0, '2026-11-27 09:00:00+00:00', 0),
+        ])
+        rows = [
+            {'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'step_index': 0, 'content': 'Deep reasoning',
+             'created_at': '2026-11-27T09:00:00Z'},
+            {'type': 'GENERIC', 'status': 'DONE', 'step_index': 36, 'content': 'tool output',
+             'created_at': '2026-11-27T09:03:00Z'},
+        ]
+        for final in (False, True):
+            _write_jsonl(path, rows + ([{'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+                                       'step_index': 37, 'content': 'Final answer',
+                                       'created_at': '2026-11-27T09:04:00Z'}] if final else []))
+            probe = agy_sessions.probe_conversation_status(cid, transcript_path=path, gemini_home=self.gemini)
+            items, _ = agy_sessions.discover_sessions(gemini_home=self.gemini)
+            item = next(item for item in items if item['native_session_id'] == cid)
+            for status in (probe, item):
+                self.assertTrue(status['summary_stale'])
+                self.assertEqual(status['idle'], final)
+                self.assertFalse(status['running'])
+                self.assertEqual(status['tail_step_index'], 37 if final else 36)
+        self.assertFalse(agy_sessions._is_summary_stale_for_tail(
+            {'updated_at': 100, 'step_count': '1'}, dict(agy_sessions._EMPTY_TAIL_INFO, exists=True, tail_step_at=100)))
+        self.assertTrue(agy_sessions._is_summary_stale_for_tail(
+            {'updated_at': 100, 'step_count': 1}, dict(agy_sessions._EMPTY_TAIL_INFO, exists=True, tail_step_index=1)))
+        self.assertTrue(agy_sessions._is_summary_stale_for_tail(
+            {'updated_at': 100}, dict(agy_sessions._EMPTY_TAIL_INFO, exists=True), transcript_mtime=103))
+        fresh = agy_sessions._tail_status_fields({'status': 'CASCADE_RUN_STATUS_FAILED'},
+                                                 dict(agy_sessions._EMPTY_TAIL_INFO))
+        self.assertTrue(fresh['terminal_non_idle'])
+
+    def test_watch_guards_pure_thinking_and_team_sidecar_turns_until_reply_or_600s_3_polls(self):
         from tatai.hosts.antigravity import watch as agy_watch
 
         t0 = 1_800_000_000.0
@@ -1036,9 +1122,9 @@ class TataiAntigravityBackgroundIdleTests(unittest.TestCase):
             return board, item
 
         # 1) Pure-thinking turn (tail_awaiting_reply=True): 10s & 20s idle polls MUST NOT settle;
-        #    also 3 polls before 45s MUST NOT settle; >= 3 consecutive idle polls past 45s settles cleanly.
+        #    deep reasoning remains running at 60/120/300 seconds; a stall fails explicitly at 600 seconds.
         board, item = setup_board(is_team=False, tail_awaiting=True)
-        for poll_at in (t0 + 10, t0 + 20, t0 + 35):
+        for poll_at in (t0 + 10, t0 + 20, t0 + 35, t0 + 60, t0 + 120, t0 + 300):
             with patch.object(agy_sessions, 'discover_sessions', return_value=([dict(item)], set())), \
                  patch.object(agy_watch.time, 'time', return_value=poll_at):
                 agy_watch.sync_antigravity_sessions(board, gemini_home=self.gemini)
@@ -1047,27 +1133,71 @@ class TataiAntigravityBackgroundIdleTests(unittest.TestCase):
 
         # Streak must NOT be persisted into board.sessions, only in-memory on board._agy_idle_streaks
         self.assertNotIn('_agy_idle_streaks', board.sessions[sid])
-        self.assertEqual(board._agy_idle_streaks[sid]['count'], 3)
+        self.assertEqual(board._agy_idle_streaks[sid]['count'], 6)
 
         # Bumping activity_at resets the consecutive streak back to 1
-        item_bumped = {**item, 'activity_at': t0 + 40, 'updated_at': t0 + 40}
+        item_bumped = {**item, 'activity_at': t0 + 310, 'updated_at': t0 + 310}
         with patch.object(agy_sessions, 'discover_sessions', return_value=([item_bumped], set())), \
-             patch.object(agy_watch.time, 'time', return_value=t0 + 46):
+             patch.object(agy_watch.time, 'time', return_value=t0 + 320):
             agy_watch.sync_antigravity_sessions(board, gemini_home=self.gemini)
         self.assertEqual(board.sessions[sid]['status'], 'running')
         self.assertEqual(board._agy_idle_streaks[sid]['count'], 1)
 
-        # After activity settles: 2 more idle polls past +45s from new last_touch (t0+40) -> streak=3 at t0+86 settles
+        # Progress resets the stall clock; third fresh idle poll at 600s after progress is an error.
         with patch.object(agy_sessions, 'discover_sessions', return_value=([dict(item_bumped)], set())), \
-             patch.object(agy_watch.time, 'time', return_value=t0 + 86):
+             patch.object(agy_watch.time, 'time', return_value=t0 + 909):
             agy_watch.sync_antigravity_sessions(board, gemini_home=self.gemini)
         self.assertEqual(board.sessions[sid]['status'], 'running')
         with patch.object(agy_sessions, 'discover_sessions', return_value=([dict(item_bumped)], set())), \
-             patch.object(agy_watch.time, 'time', return_value=t0 + 88):
+             patch.object(agy_watch.time, 'time', return_value=t0 + 910):
             agy_watch.sync_antigravity_sessions(board, gemini_home=self.gemini)
         self.assertEqual(board.sessions[sid]['status'], 'completed')
-        self.assertEqual(board.followups[sid]['status'], 'completed')
+        self.assertEqual(board.followups[sid]['status'], 'failed')
+        self.assertEqual(board.followups[sid]['error_code'], 'antigravity_unreplied_timeout')
+        self.assertEqual(board.sessions[sid]['last_event'], 'host_unreplied_timeout')
+        self.assertTrue(board.sessions[sid]['app_unread'])
         self.assertNotIn(sid, board._agy_idle_streaks)
+
+        # Stale idle snapshots may not count toward an unreplied timeout.
+        board_stale, item_stale = setup_board()
+        item_stale['summary_stale'] = True
+        for elapsed in (60, 120, 300, 700, 710, 720):
+            with patch.object(agy_sessions, 'discover_sessions', return_value=([item_stale], set())), \
+                 patch.object(agy_watch.time, 'time', return_value=t0 + elapsed):
+                agy_watch.sync_antigravity_sessions(board_stale, gemini_home=self.gemini)
+            self.assertEqual(board_stale.followups[sid]['status'], 'running')
+        self.assertNotIn(sid, board_stale._agy_idle_streaks)
+
+        # Explicit terminal states bypass the unreplied guard even without IDLE.
+        for terminal in ('tail_is_error', 'tail_is_canceled', 'terminal_non_idle'):
+            board_terminal, item_terminal = setup_board(tail_awaiting=False)
+            item_terminal.update(idle=False, **{terminal: True})
+            with patch.object(agy_sessions, 'discover_sessions', return_value=([item_terminal], set())), \
+                 patch.object(agy_watch.time, 'time', return_value=t0 + 10):
+                agy_watch.sync_antigravity_sessions(board_terminal, gemini_home=self.gemini)
+            self.assertEqual(board_terminal.followups[sid]['status'], 'completed')
+            self.assertNotEqual(board_terminal.sessions[sid]['last_event'], 'host_unreplied_timeout')
+
+        # Active team runs receive a failed worker receipt, not a successful completion.
+        board_active, item_active = setup_board(is_team=True)
+        for elapsed in (600, 601, 602):
+            with patch.object(agy_sessions, 'discover_sessions', return_value=([item_active], set())), \
+                 patch.object(agy_watch.time, 'time', return_value=t0 + elapsed), \
+                 patch('tatai.core.team_orchestrator.is_team_run_active', return_value=True):
+                agy_watch.sync_antigravity_sessions(board_active, gemini_home=self.gemini)
+        self.assertEqual(board_active.sessions[sid]['worker_status'], 'failed')
+        self.assertEqual(board_active.sessions[sid]['last_event'], 'host_unreplied_timeout')
+        self.assertEqual(board_active.followups[sid]['status'], 'failed')
+
+        # Tail / subagent progress also reset the stall clock in background turns.
+        for progress_field in ('tail_step_at', 'subagent_activity_at'):
+            board_progress, item_progress = setup_board()
+            item_progress[progress_field] = t0 + 500
+            for elapsed in (600, 601, 602):
+                with patch.object(agy_sessions, 'discover_sessions', return_value=([item_progress], set())), \
+                     patch.object(agy_watch.time, 'time', return_value=t0 + elapsed):
+                    agy_watch.sync_antigravity_sessions(board_progress, gemini_home=self.gemini)
+                self.assertEqual(board_progress.followups[sid]['status'], 'running')
 
         # 2) Team worker (internal_team_step=True) with stale prior-turn final answer (last_final_at < submitted_at - 2)
         #    MUST NOT settle at +10s/+20s, and settles in 1 poll (>8s) once a post-dispatch reply lands!
@@ -1131,6 +1261,13 @@ class TataiAntigravityBackgroundIdleTests(unittest.TestCase):
                  patch.object(agy_watch.time, 'time', return_value=poll_at):
                 agy_watch.sync_antigravity_sessions(board_hook, gemini_home=self.gemini)
             self.assertEqual(board_hook.sessions[sid]['status'], 'running')
+
+        for elapsed in (600, 601, 602):
+            with patch.object(agy_sessions, 'discover_sessions', return_value=([dict(item_hook)], set())), \
+                 patch.object(agy_watch.time, 'time', return_value=t0 + elapsed):
+                agy_watch.sync_antigravity_sessions(board_hook, gemini_home=self.gemini)
+        self.assertEqual(board_hook.sessions[sid]['status'], 'completed')
+        self.assertEqual(board_hook.sessions[sid]['last_event'], 'host_unreplied_timeout')
 
     def test_error_stopped_and_prior_turn_idle_subagent_orphan_does_not_block_root_completion(self):
         root_id = '8bfda651-8fbd-4eaf-b46c-0a1c5f89465e'
