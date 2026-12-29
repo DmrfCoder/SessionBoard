@@ -1852,6 +1852,13 @@ test('mobile history search wraps controls without changing the normal single ro
   assert.ok(detail.includes('.final-only-mode .message.process:not([data-live="1"]):not(:has(.chat-search-hit.is-active)){display:none}'));
 });
 
+test('hidden status filter slot overrides flex display on desktop and mobile', () => {
+  const css = fs.readFileSync(path.join(ROOT, 'web/src/styles/ui-polish.css'), 'utf8');
+  const hiddenRule = /\.status-filters-slot\[hidden\]\{display:none\}/;
+  assert.match(css, hiddenRule, 'hidden slots must not leave gaps or mobile borders in the layout');
+  assert.match(builtHtml, hiddenRule, 'the built page must include the hidden-slot override');
+});
+
 test('sidebar quick utilities and status filters stay pinned inside .listlabel outside scrollable #list', () => {
   assert.match(
     builtHtml,
