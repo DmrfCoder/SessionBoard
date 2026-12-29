@@ -260,6 +260,7 @@ class TeamVisualPromptTests(unittest.TestCase):
             for role_id, rule, options in (
                 ('3-1', teams._COMPACT_DESIGN_CONFIRM_RULE, dict(is_coordinator=True)),
                 ('3-1', teams._COMPACT_COORD_GOVERNANCE_RULE, dict(is_coordinator=True)),
+                ('3-1', teams._COMPACT_PROPOSAL_SELF_CHECK_RULE, dict(is_coordinator=True)),
                 ('2-2', teams._COMPACT_FRONTLINE_BOUNDARY_RULE, dict(is_coordinator=True)),
                 ('2-1', teams._COMPACT_WORKER_VERIFY_LOG_RULE, dict(action_mode='code', user_input=False)))
         ):

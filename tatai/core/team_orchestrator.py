@@ -14753,9 +14753,11 @@ def _run_dynamic_flow(
             allow_probe = not unresolved_delegation_diagnostics and probe_rejections < _PROBE_REJECTION_LIMIT
             step_prompt = current_prompt + restart_context
             restart_context = ''
-            if (architect_active and first_step and not closing_step and not pending_escalation_takeover
-                    and proposal_review.has_proposal_request_signal(proposal_user_text)):
-                step_prompt += '\n\n' + teams.architect_first_principles_nudge('proposal_entry')
+            if architect_active and first_step and not closing_step and not pending_escalation_takeover:
+                if proposal_review.has_proposal_request_signal(proposal_user_text):
+                    step_prompt += '\n\n' + teams.architect_first_principles_nudge('proposal_entry')
+                elif not proposal_review._is_small_fix(proposal_user_text):
+                    step_prompt += '\n\n' + teams._ARCHITECT_NO_PROPOSAL_TAG_HINT
             try:
                 res = execute_coordinator(
                     exec_role,

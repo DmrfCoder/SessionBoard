@@ -118,6 +118,23 @@ class TeamPromptTokenDisciplineTests(unittest.TestCase):
         self.assertLess(p_31.index('主控拆解与委派协议'), p_31.index('架构总控协议'))
         self.assertLess(p_31.index('架构总控协议'), p_31.index('后台等待协议'))
 
+    def test_proposal_self_check_is_short_and_architect_only_in_compact_rules(self):
+        self.assertLessEqual(len(teams._COMPACT_PROPOSAL_SELF_CHECK_RULE), 95)
+        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '7')
+        for role_id, coordinator, frontline in (('3-1', True, False), ('2-2', True, True),
+                                                ('2-1', False, False)):
+            with self.subTest(role=role_id):
+                rules = teams.compact_static_rules_for_role(
+                    self.by_id[role_id], rules_injected=True, is_coordinator=coordinator,
+                    is_first_line=frontline,
+                )
+                self.assertEqual(teams._COMPACT_PROPOSAL_SELF_CHECK_RULE in rules, role_id == '3-1')
+                self.assertLessEqual(sum(map(len, rules)), teams.OUTER_COMPACT_RULES_CHAR_BUDGET)
+        self.assertNotIn('①', teams._ARCHITECT_PROPOSAL_STEPS)
+        self.assertIn('踢出当期方案与收益预期', teams._ARCHITECT_PROPOSAL_STEPS)
+        self.assertIn('<tower-no-proposal/>', teams._ARCHITECT_PROPOSAL_STEPS)
+        self.assertNotIn('方案推导自检：', teams._ARCHITECT_NO_PROPOSAL_TAG_HINT)
+
     def test_internal_workers_keep_evidence_without_user_reply_rule(self):
         for role_id, action_mode in (('1-2', 'research'), ('2-1', 'code'), ('2-2', 'review')):
             with self.subTest(role_id=role_id, action_mode=action_mode):

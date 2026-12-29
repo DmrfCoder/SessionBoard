@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
-from tatai.core import proposal_review as review
+from tatai.core import proposal_review as review, teams
 
 
 # Replay the no-tag shape and evidence from seq 32318, using a concise reconstruction.
@@ -40,7 +40,7 @@ FACT_REPORT = """
 现有调度记录显示再次执行时间排在六小时后。此段记录仅依据日志与状态表，缺失的字段保留为未知。
 历史数据的样本窗口只覆盖当天该次批量执行，暂时无法推及其余日期的任务。负责人已记录这两类
 现象出现的时间以及设备标识。现有监控只保留各阶段的计数，无法从聚合值拆回当次的校验明细。
-设备日志时间统一换算为北京时间，所有完成事件均早于调度记录中的再次执行时间。建议继续观察日志。
+设备日志时间统一换算为北京时间，所有完成事件均早于调度记录中的再次执行时间。
 """.strip()
 
 PASS = {'verdict': 'PASS', 'summary': '证据边界清楚', 'issues': []}
@@ -94,9 +94,9 @@ class ProposalReviewRoutingTests(unittest.TestCase):
     def test_original_case_without_tags_and_readonly_research_handoff(self):
         self.assertGreaterEqual(len(ORIGINAL_DRAFT), 300)
         self.assertNotIn('<tower-', ORIGINAL_DRAFT)
-        self.assertEqual(self.gate(), (True, 'substantive_proposal'))
+        self.assertEqual(self.gate(), (True, 'default_proposal_review'))
         self.assertEqual(self.gate(turn_user_text='根据查证回执继续', has_readonly_research=True),
-                         (False, 'no_proposal'))
+                         (True, 'default_proposal_review'))
 
     def test_direct_first_turn_architecture_proposal(self):
         draft = (
@@ -106,7 +106,64 @@ class ProposalReviewRoutingTests(unittest.TestCase):
             + '对未证假设先以日志确认，再决定适用范围。' * 11
         )
         self.assertEqual(self.gate(turn_user_text='请直接给我一个架构改造方案', draft=draft),
-                         (True, 'substantive_proposal'))
+                         (True, 'default_proposal_review'))
+
+    def test_colloquial_failure_replays_and_short_unstructured_proposals(self):
+        drafts = (
+            '对应的治本解法：把单路研究硬压到 10–15 步，再降低思考档，整体降 40%–60%。',
+            '4 个核心优化方向：缓存、并发、缩短链路、常规排查降档。你看要直接开干吗？',
+            '先把状态边界拆开，失败只重跑对应阶段，保留退出条件。',
+            '完成了。',
+        )
+        for draft in drafts:
+            with self.subTest(draft=draft):
+                self.assertEqual(self.gate(draft=draft, turn_user_text='再总结一下'),
+                                 (True, 'default_proposal_review'))
+
+    def test_explicit_non_proposal_and_structured_priority(self):
+        for tag in ('<tower-no-proposal/>', '<tower-no-proposal />',
+                    '<TOWER-NO-PROPOSAL></TOWER-NO-PROPOSAL>'):
+            with self.subTest(tag=tag):
+                self.assertEqual(self.gate(draft='当前进度已查清。\n' + tag),
+                                 (False, 'no_proposal_declared'))
+                self.assertEqual(self.gate(draft=tag), (False, 'empty_draft'))
+                for structured in ('<tower-spec>拆开状态</tower-spec>', '<tower-design-confirm/>'):
+                    self.assertEqual(self.gate(draft='拟拆开状态。' + structured + tag),
+                                     (True, 'structured_proposal'))
+                for flag in ('has_spec', 'design_confirm_requested'):
+                    self.assertEqual(self.gate(draft='拟拆开状态。' + tag, **{flag: True}),
+                                     (True, 'structured_proposal'))
+
+    def test_examples_do_not_declare_non_proposal(self):
+        for example in ('`<tower-no-proposal/>`', '``<tower-no-proposal/>``',
+                        '```xml\n<tower-no-proposal/>\n```',
+                        '~~~xml\n<tower-no-proposal/>\n~~~',
+                        '    <tower-no-proposal/>', '\t<tower-no-proposal/>',
+                        '> ```xml\n> <tower-no-proposal/>\n> ```'):
+            text = '建议拆开状态。\n' + example
+            with self.subTest(example=example):
+                self.assertEqual(teams.extract_and_strip_no_proposal(text), (False, text))
+                self.assertEqual(self.gate(draft=text), (True, 'default_proposal_review'))
+                self.assertIn(example, teams.clean_display_reply(text))
+
+    def test_no_proposal_parser_and_display_cleanup(self):
+        text = '当前结果。\n\n<tower-no-proposal/>\n\n\n下一段。\n<TOWER-NO-PROPOSAL />'
+        self.assertEqual(teams.extract_and_strip_no_proposal(text), (True, '当前结果。\n\n下一段。'))
+        self.assertEqual(teams.clean_display_reply(text), '当前结果。\n\n下一段。')
+        mixed = '`<tower-no-proposal/>`\n<tower-no-proposal></tower-no-proposal>'
+        self.assertEqual(teams.extract_and_strip_no_proposal(mixed), (True, '`<tower-no-proposal/>`'))
+        for invalid in ('<tower-no-proposal-extra/>', '<tower-no-proposal reason="fact"/>'):
+            self.assertEqual(teams.extract_and_strip_no_proposal(invalid), (False, invalid))
+        envelope = '结果。\n<SYSTEM_MESSAGE>\n[Message] timestamp=123\n<tower-no-proposal/>\n</SYSTEM_MESSAGE>'
+        self.assertEqual(teams.extract_and_strip_no_proposal(envelope), (False, '结果。'))
+
+    def test_direct_ledger_insert_strips_declaration_and_preserves_example(self):
+        conn = Mock()
+        for text, expected in (('结果。\n<tower-no-proposal/>', '结果。'),
+                               ('`<tower-no-proposal/>`', '`<tower-no-proposal/>`')):
+            with self.subTest(text=text):
+                teams._insert_ledger_entry(conn, 'isolated', 'role_reply', text, '3-1', {}, 0)
+                self.assertEqual(conn.execute.call_args.args[1][3], expected)
 
     def test_review_can_proactively_offer_actions_with_confirmation(self):
         drafts = (
@@ -126,9 +183,9 @@ class ProposalReviewRoutingTests(unittest.TestCase):
             for request in ('再复盘一次，看看时间和 Token 是否最优', '看看效果', '排查一下原因'):
                 with self.subTest(draft=draft[:30], request=request):
                     self.assertEqual(self.gate(turn_user_text=request, draft=draft),
-                                     (True, 'substantive_proposal'))
+                                     (True, 'default_proposal_review'))
 
-    def test_proactive_proposal_requires_actions_and_confirmation(self):
+    def test_default_review_does_not_require_actions_or_confirmation(self):
         actions = '### 最小改动\n1. 统一能力判定。\n2. 修正任务边界。\n'
         cases = (
             FACT_REPORT,
@@ -140,12 +197,12 @@ class ProposalReviewRoutingTests(unittest.TestCase):
         for draft in cases:
             with self.subTest(draft=draft[:30]):
                 self.assertEqual(self.gate(turn_user_text='复盘一下效果', draft=draft),
-                                 (False, 'no_proposal'))
+                                 (True, 'default_proposal_review'))
         for cta in ('确认后落地', '回我“落地”', '你确认后', '拍板即可', '确认后我再落地'):
             with self.subTest(cta=cta):
                 draft = actions + FACT_REPORT + '\n' + cta
                 self.assertEqual(self.gate(turn_user_text='复盘一下效果', draft=draft),
-                                 (True, 'substantive_proposal'))
+                                 (True, 'default_proposal_review'))
 
     def test_proactive_proposal_still_obeys_fast_exits(self):
         draft = '### 治本动作\n1. 统一能力。\n2. 修正边界。\n' + FACT_REPORT + '\n确认后落地。'
@@ -157,7 +214,6 @@ class ProposalReviewRoutingTests(unittest.TestCase):
             ({'review_cfg': {'enabled': False}}, 'disabled'),
             ({'round_number': 2}, 'review_limit'),
             ({'turn_user_text': '只修这一处边界判断'}, 'small_fix'),
-            ({'draft': '### 治本动作\n1. 修正能力。\n2. 修正边界。\n确认后落地。'}, 'short_reply'),
         )
         for options, reason in cases:
             with self.subTest(options=options):
@@ -174,11 +230,11 @@ class ProposalReviewRoutingTests(unittest.TestCase):
             (32425, '从用户体验出发制定优化方案给我 review。',
              '### 一、现行缺陷\n### 二、优化架构\n### 三、批次回调与会话交互解耦\n' + FACT_REPORT, True),
             (32349, '为什么部署后没有回调会话？',
-             '### 已查证事实\n### 原因\n' + FACT_REPORT, False),
-            (31903, '报告分享给别人之后，追问会复用我的会话还是新建会话？', FACT_REPORT, False),
-            (31238, '这是要用大模型来做总结对吧，你打算用什么模型来做？', FACT_REPORT, False),
+             '### 已查证事实\n### 原因\n' + FACT_REPORT + '\n<tower-no-proposal/>', False),
+            (31903, '报告分享给别人之后，追问会复用我的会话还是新建会话？', FACT_REPORT + '\n<tower-no-proposal/>', False),
+            (31238, '这是要用大模型来做总结对吧，你打算用什么模型来做？', FACT_REPORT + '\n<tower-no-proposal/>', False),
             (None, '只修这一处空值判断。', ORIGINAL_DRAFT, False),
-            (None, '请先复盘原因。', '### 已查证事实\n### 原因\n' + FACT_REPORT, False),
+            (None, '请先复盘原因。', '### 已查证事实\n### 原因\n' + FACT_REPORT + '\n<tower-no-proposal/>', False),
         )
         for seq, user_text, draft, expected in cases:
             with self.subTest(seq=seq, user_text=user_text):
@@ -214,8 +270,8 @@ class ProposalReviewRoutingTests(unittest.TestCase):
         cases = (
             ({'draft': ''}, 'empty_draft'),
             ({'draft': '<tower-design-confirm/>'}, 'empty_draft'),
-            ({'draft': '调度现在每六小时重试。'}, 'short_reply'),
-            ({'draft': FACT_REPORT, 'has_readonly_research': True}, 'no_proposal'),
+            ({'draft': '调度现在每六小时重试。<tower-no-proposal/>'}, 'no_proposal_declared'),
+            ({'draft': FACT_REPORT + '\n<tower-no-proposal/>', 'has_readonly_research': True}, 'no_proposal_declared'),
             ({'turn_user_text': '只修这一处边界判断。', 'draft': ORIGINAL_DRAFT}, 'small_fix'),
             ({'turn_user_text': '单点小修，处理该空值即可', 'draft': '<tower-spec>将空值条件提前</tower-spec>'},
              'small_fix'),
@@ -260,7 +316,9 @@ class ProposalReviewEvaluationTests(unittest.TestCase):
         )
         self.assertEqual(prompt.count('甲'), 1600)
         self.assertEqual(prompt.count('乙'), 1600)
-        self.assertEqual(prompt.count('丙') + prompt.count('丁') + 1, 3500)
+        evidence = prompt.split('证据摘要\n', 1)[1].split('\n\n方案草稿', 1)[0]
+        self.assertEqual(len(evidence), 3500)
+        self.assertEqual(evidence.count('丙') + evidence.count('丁') + 1, 3500)
         self.assertNotIn('戊', prompt)
         self.assertEqual(prompt.count('己'), 10000)
         categories = review.PROPOSAL_REVIEW_OUTPUT_SCHEMA['properties']['issues']['items']['properties']['category']
@@ -273,9 +331,23 @@ class ProposalReviewEvaluationTests(unittest.TestCase):
         self.assertIn('内部代码事实未知、未确认或相互矛盾时', prompt)
         self.assertIn('既有代码路径或配置值未出现在摘要里就判 REJECT', prompt)
         self.assertIn('此项排除架构师引用的仓库内部源码实现事实', prompt)
-        self.assertIn('加重试/退避、拆错误码或补局部特判', prompt)
+        self.assertIn('盲重试、局部特判', prompt)
         self.assertIn('留下同一失效机制', prompt)
-        self.assertIn('总预算/终止退出策略或不可达硬边界', prompt)
+        self.assertIn('失败退出/预算上限或不可达硬边界', prompt)
+
+    def test_review_prompt_principles_and_hidden_tag_cleanup(self):
+        prompt = review.build_proposal_review_prompt(
+            turn_user_text='给我优化方向', draft='模型耗时占比未知，但降档能省一半。\n<tower-no-proposal/>',
+        )
+        self.assertNotIn('<tower-no-proposal/>', prompt)
+        for principle in ('自相矛盾', '计入当期方案或收益预期', '硬截断步数/范围/数据上限',
+                          '缺实测占比证据前直接下调核心主推理/分析链路的思考档位',
+                          '关键词/正则硬规则替代结构化状态契约', '非方案文本直接 PASS',
+                          '纯进度同步', '纯概念科普', '纯确认反问', '失败退出/预算上限',
+                          '保留核心主推理深度，仅用轻量前置探路/路由辅助',
+                          '降档与激进项明确剥离出当期方案与收益预期',
+                          '单列为待观测后决策项，不属暗中降质，应 PASS'):
+            self.assertIn(principle, prompt)
 
     def test_visual_fences_are_removed_before_draft_truncation(self):
         draft = (

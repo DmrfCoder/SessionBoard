@@ -90,6 +90,10 @@ _COMPACT_SCHEDULE_WATCH_RULE = (
     'tower-schedule watch 注册，再通过结构化等待工具提交 watch_id 让出回合。'
 )
 OUTER_COMPACT_RULES_CHAR_BUDGET = 750
+_COMPACT_PROPOSAL_SELF_CHECK_RULE = (
+    '方案自筛：逐条剔除未实测前提、硬截断、关键词硬判、无证据降思考档等降质凑数项，写明边界退路；'
+    '纯事实问答/进度/科普（无建议解法）末尾单行附 <tower-no-proposal/> 免审。'
+)
 _COMPACT_FRONTLINE_BOUNDARY_RULE = (
     '一线边界：纯提问只答禁擅改；仅直办轻问答、只读查证与单模块小修；凡新方案、架构/机制重构、跨模块或多路编码，严禁自出方案，轻查取证后直接派单升级架构总控。'
 )
@@ -130,6 +134,7 @@ def compact_static_rules_for_role(role_spec, *, rules_injected, is_coordinator=F
         if not design_confirm_mode:
             rules.append(_COMPACT_DESIGN_CONFIRM_RULE)
         rules.append(_COMPACT_COORD_GOVERNANCE_RULE)
+        rules.append(_COMPACT_PROPOSAL_SELF_CHECK_RULE)
     if is_review_step:
         rules.append(_COMPACT_REVIEW_FOCUS_RULE)
     role_id = base_role_id(role_spec.get('id') or '')
@@ -188,6 +193,11 @@ _DESIGN_CONFIRM_SCAN_RE = re.compile(
     r'''(?P<tag><tower-design-confirm\b(?P<attrs>(?:"[^"]*"|'[^']*'|[^'"<>])*?)(?:/>|>(?P<body>.*?)</tower-design-confirm\s*>))'''
     r'|' + _INLINE_CODE_PATTERN,
     re.DOTALL | re.IGNORECASE,
+)
+_NO_PROPOSAL_SCAN_RE = re.compile(
+    r'''^(?: {4}|\t)[^\r\n]*|(?P<tag><tower-no-proposal\s*(?:/\s*>|>\s*</tower-no-proposal\s*>))'''
+    r'|' + _INLINE_CODE_PATTERN,
+    re.DOTALL | re.MULTILINE | re.IGNORECASE,
 )
 _ASYNC_HANDOFF_SCAN_RE = re.compile(
     r'''^(?: {4}|\t)[^\r\n]*|(?P<tag><tower-async-handoff(?=[\s/>]|\Z)(?:(?P<attrs>(?:"[^"]*"|'[^']*'|[^'"<>])*?)(?:/>|>(?P<body>.*?)</tower-async-handoff\s*>)|[^\r\n]*))'''
@@ -5450,6 +5460,9 @@ def enable_team_session(
                             if cleaned_text is None:
                                 continue
                             message = dict(message, text=cleaned_text)
+                        else:
+                            _, cleaned_text = extract_and_strip_no_proposal(message.get('text') or '')
+                            message = dict(message, text=cleaned_text)
                         _insert_ledger_entry(
                             conn, root_session_id, 'user' if role == 'user' else 'role_reply',
                             message.get('text') or '', previous_coordinator if role == 'assistant' else None,
@@ -6092,6 +6105,8 @@ def advance_worker_cursor(root_session_id, role_id, cursor_seq, data_dir=None):
 
 
 def _insert_ledger_entry(conn, root_session_id, entry_kind, text, role_id, meta, created_at):
+    if isinstance(text, str) and '<tower-no-proposal' in text.lower():
+        _, text = extract_and_strip_no_proposal(text)
     cursor = conn.execute(
         'INSERT INTO team_ledger(root_session_id, entry_kind, role_id, text, meta_json, created_at) VALUES(?,?,?,?,?,?)',
         (root_session_id, entry_kind, role_id, text or '', json.dumps(meta or {}, ensure_ascii=False), created_at),
@@ -6751,7 +6766,7 @@ _TURN_ENVELOPE_START = (
 )
 _TURN_ENVELOPE_RE = _control_scan_re(_TURN_ENVELOPE_START, re.MULTILINE | re.IGNORECASE)
 _TOWER_TAG_CONTROL_SCANS = frozenset({
-    _STEP_STATUS_SCAN_RE, _DESIGN_CONFIRM_SCAN_RE, _ASYNC_HANDOFF_SCAN_RE, _PROBE_SCAN_RE,
+    _STEP_STATUS_SCAN_RE, _DESIGN_CONFIRM_SCAN_RE, _NO_PROPOSAL_SCAN_RE, _ASYNC_HANDOFF_SCAN_RE, _PROBE_SCAN_RE,
     _DELEGATION_CONTROL_SCAN_RE, _VERDICT_SCAN_RE, _WAIT_SCAN_RE, _ARCHIVE_POLICY_SCAN_RE,
 })
 _TURN_ENVELOPE_FEATURES = {
@@ -6946,6 +6961,17 @@ def extract_and_strip_design_confirm(text) -> tuple[bool, str, str]:
     return (True, summary, cleaned)
 
 
+def extract_and_strip_no_proposal(text) -> tuple[bool, str]:
+    """Extract the no-proposal declaration outside Markdown code examples."""
+    raw = strip_hallucinated_turn_tail(text)
+    matches = list(_iter_control_matches(raw, _NO_PROPOSAL_SCAN_RE, 'tag'))
+    if not matches:
+        return False, raw
+    cleaned = _replace_control_matches(raw, matches)
+    cleaned = re.sub(r'(?:\r?\n[ \t]*){3,}', '\n\n', cleaned).strip()
+    return True, cleaned
+
+
 def strip_acceptance_tags(text):
     _, text = extract_and_strip_spec(text)
     return _strip_acceptance_blocks(text)
@@ -7092,6 +7118,7 @@ def clean_display_reply(text):
     s, _ = extract_async_handoff_directive(s)
     _, s = extract_and_strip_step_status(s)
     _, _, s = extract_and_strip_design_confirm(s)
+    _, s = extract_and_strip_no_proposal(s)
     s = _replace_control_matches(s, _iter_delegation_matches(s))
     s = strip_wait_tags(s)
     s = _replace_control_matches(
@@ -8006,8 +8033,14 @@ _COORDINATOR_USER_REPLY_RULE = (
     '对外回复纪律：精简大白话先给结论与逻辑；内部坐标/链接仅供核验，用户索要/交付路径除外。'
 )
 _ARCHITECT_PROPOSAL_STEPS = (
-    '事实直答，单点直修，禁套话。系统/机制/流程或通用闭环方案用精简大白话每点一两句点透（默认不贴代码路径/符号）：'
-    '①本质与已确认硬约束（未确认假设单列，未证根因先诊断）；②破除旧假设；③最小完备机制；④覆盖与不可达边界。'
+    '事实直答，单点直修，禁套话。提解法、优化方向或方案前逐条过筛：依赖未实测数据，'
+    '或靠硬截断、关键词硬判、无证据降思考档凑指标的做法踢出当期方案与收益预期（单列待验证），'
+    '写明成立边界与失败退路；纯事实问答、查进度或原理科普（不含任何建议、解法或优化方向）'
+    '末尾单行附 <tower-no-proposal/> 免审。'
+)
+_ARCHITECT_NO_PROPOSAL_TAG_HINT = (
+    '若本轮仅纯事实问答、查进度或原理科普（不含任何解法、优化方向或改造建议），'
+    '末尾单行附 <tower-no-proposal/> 免审。'
 )
 ARCHITECT_PATCH_SMELLS = (
     '魔法阈值、硬截断或丢数据凑上限、正则或文本猜结构化契约、'
@@ -8752,13 +8785,13 @@ def build_worker_prompt_with_delta(
             if entry else ''
         )
         parts.append(
-            f'架构总控协议：{handoff}复用证据，禁重扫全仓。缺证才并发派 @{light_m} mode="research" 分片调研。'
-            + entry_scope + _ARCHITECT_ROOT_CAUSE_RULE + ARCHITECT_ANTI_PATCH_REDLINES
+            f'架构总控协议：{handoff}复用证据禁重扫，缺证派 @{light_m} mode="research" 分片查证。'
+            + entry_scope + ARCHITECT_ANTI_PATCH_REDLINES
             + _ARCHITECT_PROPOSAL_STEPS
-            + '多文件编码先写 <tower-spec>（边界/接口/红线/必测命令），首段写问题本质、核心不变量与根治机制或例外取舍。'
+            + '多文件先写 <tower-spec>（边界/接口/红线/必测命令），首段写本质、不变量与根治机制或例外取舍。'
             '>12 文件或 ≥3 阶段先验 Milestone 1 再开下阶段。'
-            f'均衡并发拆派 @{senior_m} 编码分片（标 slice/scope，单片禁塞 >2–3 大核源码，默认 medium、同批轻重一致防木桶）；'
-            f'测试适配/UI微调/单模块小改与常规 ops 交 @{light_m}（mode="code"/"ops"，medium）。禁将常规 ops 派 @{senior_m}。'
+            f'均衡并发派 @{senior_m} 编码分片（标 slice/scope，单片 ≤2–3 大核源码，默认 medium、同批轻重一致）；'
+            f'测试/UI微调/单模块小改与常规 ops 交 @{light_m}（mode="code"/"ops"，medium）。禁将常规 ops 派 @{senior_m}。'
         )
 
     async_wait_enabled = (

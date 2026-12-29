@@ -282,7 +282,7 @@ class FrontlineAutoEscalationTests(TeamTurnSandbox, unittest.TestCase):
                 meta = receipts[-1]['meta']['proposal_review']
                 self.assertEqual(meta['status'], result)
                 self.assertEqual(meta['verdict'], 'PASS')
-                self.assertEqual(meta['trigger_reason'], 'substantive_proposal')
+                self.assertEqual(meta['trigger_reason'], 'default_proposal_review')
                 self.assertFalse(meta['rework_triggered'])
                 self.assertIsNone(self.state()['phase_label'])
 
@@ -319,7 +319,7 @@ class FrontlineAutoEscalationTests(TeamTurnSandbox, unittest.TestCase):
 
     def test_no_proposal_review_or_entry_nudge_on_facts_small_fixes_and_frontline(self):
         cases = (
-            ('@3-1 这次总结用哪个模型？', '3-1', FACT_REPORT),
+            ('@3-1 这次总结用哪个模型？', '3-1', FACT_REPORT + '\n<tower-no-proposal/>'),
             ('@3-1 只修这一处空值判断。', '3-1', ORIGINAL_DRAFT),
             ('@2-2 这个流程有优化方案吗？', '2-2', ORIGINAL_DRAFT),
         )
@@ -327,12 +327,41 @@ class FrontlineAutoEscalationTests(TeamTurnSandbox, unittest.TestCase):
             with self.subTest(prompt=prompt):
                 def worker(role, full_prompt, instruction):
                     self.assertNotIn('方案推导自检：', instruction)
+                    self.assertEqual(teams._ARCHITECT_NO_PROPOSAL_TAG_HINT in instruction, role_id == '3-1' and '哪个模型' in prompt)
                     return draft, None
 
                 with (patch.dict(os.environ, TOWER_PROPOSAL_REVIEW_ENABLED='1'),
                       patch.object(proposal_review, 'resolve_proposal_review_target') as pick):
-                    self.run_turn(prompt, [role_id], executor=worker)
+                    receipts = self.run_turn(prompt, [role_id], executor=worker)
                 pick.assert_not_called()
+                for entry in receipts:
+                    self.assertNotIn('<tower-no-proposal/>', entry['text'])
+
+    def test_short_colloquial_proposals_without_declaration_are_reviewed(self):
+        for draft in ('对应的治本解法：先硬压单路研究到 10–15 步，再降思考档。',
+                      '4 个核心优化方向：缓存、并发、缩链路、降档。你看要直接开干吗？'):
+            with self.subTest(draft=draft):
+                def worker(role, full_prompt, instruction):
+                    self.assertIn(teams._ARCHITECT_NO_PROPOSAL_TAG_HINT, instruction)
+                    return draft, None
+
+                with (patch.dict(os.environ, TOWER_PROPOSAL_REVIEW_ENABLED='1'),
+                      patch.object(proposal_review, 'resolve_proposal_review_target', return_value={'host': 'claude'}),
+                      patch.object(proposal_review, 'evaluate_proposal', return_value={
+                          'status': 'passed', 'verdict': 'PASS', 'issue_categories': [],
+                      }) as evaluate):
+                    receipts = self.run_turn('@3-1 这次总结用哪个模型？', ['3-1'], executor=worker)
+                evaluate.assert_called_once()
+                self.assertEqual(receipts[-1]['meta']['proposal_review']['trigger_reason'],
+                                 'default_proposal_review')
+
+    def test_no_proposal_declaration_is_removed_from_all_ledger_text(self):
+        for kind in ('role_reply', 'spec', 'system'):
+            teams.append_ledger_entry(self.sid, kind, '内容。\n<tower-no-proposal/>', role_id='3-1')
+        entries = teams.list_ledger_entries(self.sid)
+        self.assertTrue(all('<tower-no-proposal/>' not in entry['text'] for entry in entries))
+        teams.append_ledger_entry(self.sid, 'role_reply', '`<tower-no-proposal/>`', role_id='3-1')
+        self.assertEqual(teams.list_ledger_entries(self.sid)[-1]['text'], '`<tower-no-proposal/>`')
 
     def test_architect_gate_rejection_delivers_root_cause_nudge(self):
         self.cfg['final_gate']['enabled'] = True
