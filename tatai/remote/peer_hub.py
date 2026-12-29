@@ -1002,7 +1002,9 @@ class _PeerWorker:
                 return None
             return 'board:sessions'
         match = re.fullmatch(r'/api/sessions/([a-zA-Z0-9-]+)/messages', parsed.path)
-        if match and not (params.keys() - {'include_meta'}) and params.get('include_meta', ['1']) == ['1']:
+        if (match and not (params.keys() - {'tail', 'since', 'rev', 'stamp', 'pv', 'ws',
+                                              'max_delta', 'tail_fallback', 'include_meta'})
+                and params.get('include_meta', ['0']) == ['0']):
             return 'session:' + match[1] + ':messages'
         match = re.fullmatch(r'/api/sessions/([a-zA-Z0-9-]+)/meta', parsed.path)
         if match and not params:
@@ -1096,12 +1098,26 @@ class _PeerWorker:
                         raise ValueError('invalid broker order')
                     doc = {**prior, **doc, 'sessions': [rows[sid] for sid in order]}
                 elif topic.endswith(':messages'):
-                    if doc.get('base_count') != len(prior['messages']):
+                    if type(doc.get('base_count')) is not int or doc['base_count'] != len(prior['messages']):
                         raise ValueError('invalid message baseline')
-                    doc = {**prior, **doc, 'messages': prior['messages'] + doc['append']}
+                    if ('base_window_start' in doc and
+                            (type(doc['base_window_start']) is not int or
+                             doc['base_window_start'] != prior.get('window_start', 0))):
+                        raise ValueError('invalid window baseline')
+                    trim = doc.get('trim_head', 0)
+                    if type(trim) is not int or not 0 <= trim <= len(prior['messages']):
+                        raise ValueError('invalid window trim')
+                    if not isinstance(doc.get('append'), list):
+                        raise ValueError('invalid message append')
+                    if ('base_window_start' in doc and 'window_start' in doc and
+                            (type(doc['window_start']) is not int or
+                             doc['window_start'] != doc['base_window_start'] + trim)):
+                        raise ValueError('invalid window position')
+                    doc = {**prior, **doc, 'messages': prior['messages'][trim:] + doc['append']}
                 else:
                     raise ValueError('unsupported broker delta')
-                for field in ('delta', 'base_rev', 'base_count', 'append', 'upserts', 'removed', 'order'):
+                for field in ('delta', 'base_rev', 'base_count', 'base_window_start', 'trim_head',
+                              'append', 'upserts', 'removed', 'order'):
                     doc.pop(field, None)
             mirror = _normalize_mirror(doc, None, bare=False) if topic == 'board:sessions' else None
         except (ValueError, KeyError, TypeError):
@@ -1451,7 +1467,34 @@ class _PeerWorker:
                 doc = await self._broker_get(topic, timeout)
                 if doc is not None:
                     parsed = urlsplit(path_with_query)
-                    params = parse_qs(parsed.query)
+                    params = parse_qs(parsed.query, keep_blank_values=True)
+                    if topic.endswith(':messages') and isinstance(doc, dict):
+                        cached_ws = (doc.get('window_start') if doc.get('window_start') is not None
+                                     else doc.get('start', 0))
+                        messages = doc.get('messages')
+                        cached_total = (doc.get('total') if doc.get('total') is not None
+                                        else cached_ws + (len(messages) if isinstance(messages, list) else 0))
+                        req_ws = req_since = None
+                        if 'ws' in params and 'since' in params:
+                            try:
+                                req_ws, req_since = int(params['ws'][0]), int(params['since'][0])
+                            except (ValueError, TypeError):
+                                req_ws = req_since = None
+                        if (req_ws is not None and isinstance(cached_ws, int)
+                                and not isinstance(cached_ws, bool) and req_ws < cached_ws):
+                            req_stamp = params.get('stamp', [None])[0]
+                            req_rev = params.get('rev', [None])[0]
+                            if (req_stamp is not None and req_stamp == doc.get('stamp')
+                                    and req_rev is not None and doc.get('revision') is not None
+                                    and req_rev == str(doc.get('revision')) and req_since == cached_total):
+                                doc = {**doc, 'messages': [], 'start': cached_total, 'total': cached_total,
+                                       'window_start': req_ws, 'has_more': req_ws > 0, 'delta': False,
+                                       'unchanged': True, 'window_reset': False}
+                            else:
+                                doc = None
+                        else:
+                            doc = {**doc, 'delta': False, 'unchanged': False, 'window_reset': True}
+                if doc is not None:
                     if topic == 'board:sessions' and params.get('since_rev'):
                         response = self._local_mirror_response(self._sessions_mirror, 'active',
                                                                params['since_rev'][0], headers)

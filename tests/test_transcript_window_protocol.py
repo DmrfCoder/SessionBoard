@@ -116,6 +116,7 @@ class WindowRouteTests(unittest.TestCase):
               patch.object(routes, 'content_stamp', return_value='stamp'),
               patch.object(routes, 'cached_transcript_snapshot', return_value=snapshot if cached else None),
               patch.object(routes, 'read_transcript', return_value=raw) as read,
+              patch.object(routes, 'persisted_tail_snapshot', return_value=None),
               patch.object(routes.followup_outbox, 'has_unlanded', return_value=unlanded),
               patch.object(routes.goal_ledger, 'serialize_public_ledger', return_value=None)):
             routes.get_messages(handler, url, routes.MESSAGE_PATH_RE.fullmatch(url))
@@ -146,7 +147,6 @@ class WindowRouteTests(unittest.TestCase):
 
     def test_tail_and_page_reuse_valid_snapshot_without_outbox(self):
         for query in ({'tail': 40, 'pv': 3}, {'before': 200, 'limit': 40, 'pv': 3}):
-            query['stamp'] = 'stamp'
             status, _, reads = self.request(query, cached=True)
             self.assertEqual(status, 200)
             self.assertEqual(reads, 0)
@@ -160,6 +160,16 @@ class WindowRouteTests(unittest.TestCase):
         _, data, _ = self.request({'before': 200, 'pv': 3})
         self.assertEqual((data['start'], data['end']), (160, 200))
         self.assertTrue(data['page'])
+
+    def test_broker_owner_and_share_messages_use_bounded_route(self):
+        from tatai.web import inprocess
+        response = SimpleNamespace(status=200, body=b'{"messages": [], "total": 0}')
+        scope = SimpleNamespace(session_id=SID, share_id_str='share-id')
+        for topic, kwargs in ((f'session:{SID}:messages', {'device_id': b'device'}),
+                              ('share:messages', {'share_scope': scope})):
+            with self.subTest(topic=topic), patch.object(inprocess, 'dispatch_inprocess', return_value=response) as read:
+                routes.broker_topic_snapshot(SimpleNamespace(), topic, 'connector', **kwargs)
+                self.assertEqual(read.call_args.args[2], f'/api/sessions/{SID}/messages?tail=40&pv=3')
 
     def test_invalid_window_parameters(self):
         for key in ('ws', 'max_delta', 'tail_fallback', 'before', 'limit'):

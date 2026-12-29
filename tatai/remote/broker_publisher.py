@@ -86,6 +86,9 @@ class _Topic:
     payload_hash: object = None
     deltas: int = 0
     oversized: bool = False
+    error_stamp: object = None
+    error_until: float = 0
+    error_count: int = 0
 
 
 @dataclass
@@ -103,7 +106,7 @@ class _Channel:
 
 class BrokerPublisher:
     def __init__(self, connector, local_server, data_dir, connector_token, *, call=None,
-                 reader=None, stamp_reader=None, debounce=0.6, max_hot_sessions=8):
+                 reader=None, stamp_reader=None, debounce=0.6, max_hot_sessions=16):
         self.connector = connector
         self.server = local_server
         self.keys = BrokerKeyStore(data_dir)
@@ -112,7 +115,7 @@ class BrokerPublisher:
         self._reader = reader
         self._stamp_reader = stamp_reader
         self.debounce = debounce
-        self.max_hot_sessions = min(12, max_hot_sessions)
+        self.max_hot_sessions = max(0, min(32, max_hot_sessions))
         self._condition = threading.Condition(threading.RLock())
         self._channels = {}
         self._index = {}               # (channel_id, topic_id) -> (_Channel, _Topic)
@@ -182,6 +185,11 @@ class BrokerPublisher:
         with self.server.lock:
             sids = (set(self.server.sessions) if full else
                     {sid for sid in pending if sid in self.server.sessions})
+        sids.update(view['session_id'] for view in self._integrator_views()
+                    if full or view['session_id'] in pending)
+        from tatai.core import teams
+        ledger_sids = set(teams.all_ledger_stamps())
+        sids.update(ledger_sids if full else ledger_sids.intersection(pending))
         with self._condition:
             for channel in self._channels.values():
                 if channel.scope is not None:
@@ -202,7 +210,7 @@ class BrokerPublisher:
                     channel.topics.pop(topic_id)
                     channel.hot.discard(topic_id)
                 for sid in sids:
-                    if UUID_RE.fullmatch(sid):
+                    if isinstance(sid, str) and UUID_RE.fullmatch(sid):
                         for suffix in ('messages', 'meta'):
                             self._register(channel, 'session:' + sid + ':' + suffix)
 
@@ -246,6 +254,7 @@ class BrokerPublisher:
                     for topic in channel.topics.values():
                         topic.snapshot = topic.stamp = topic.payload_hash = None
                         topic.oversized = False
+                        self._clear_error(topic)
                         topic.seq = topic.deltas = 0
                 self._all_sids_dirty = True
                 self._dirty = True
@@ -367,15 +376,81 @@ class BrokerPublisher:
         return broker_topic_snapshot(self.server, topic.name, self.token,
                                      device_id=channel.device_id, share_scope=channel.scope)
 
+    def _integrator_views(self, sid=None):
+        # Tiny test/fallback servers do not own a worktree store.
+        if not (getattr(self.server, 'worktree_store', None) or
+                callable(getattr(self.server, 'resolve_or_restore_session', None))):
+            return []
+        from tatai.core import worktree_integrator
+        return worktree_integrator.integrator_session_views(self.server, session_id=sid)
+
+    def _resolve_task(self, sid):
+        with self.server.lock:
+            task = self.server.sessions.get(sid)
+            if task is not None:
+                return dict(task)
+        resolver = getattr(self.server, 'resolve_or_restore_session', None)
+        if callable(resolver):
+            task = resolver(sid)
+            if task is not None:
+                return task
+        return next(iter(self._integrator_views(sid)), None)
+
+    def _resolve_pull(self, pair):
+        """An opaque ID can only be resolved against source-owned legal session IDs."""
+        with self._condition:
+            indexed = self._index.get(pair)
+            channel = self._channels.get(pair[0])
+        if indexed is not None or channel is None or channel.scope is not None:
+            return indexed
+        from tatai.core import teams
+        from .share_store import UUID_RE
+        with self.server.lock:
+            sids = set(self.server.sessions)
+        sids.update(view['session_id'] for view in self._integrator_views())
+        path = getattr(self.server, 'observed_sessions_path', None)
+        if path is not None:
+            import observed_sessions
+            sids.update(observed_sessions.read(path, restoring=True, readonly=True))
+            from pathlib import Path
+            from tatai import storage
+            data_dir = Path(path).parent
+            if storage.db_exists(data_dir):
+                with storage.open_db(data_dir, readonly=True) as conn:
+                    sids.update(row[0] for row in conn.execute('SELECT session_id FROM created_threads'))
+        # Ledger-only historical roots need not have an observed-session row.
+        sids.update(teams.all_ledger_stamps())
+        for sid in sids:
+            if not isinstance(sid, str) or not UUID_RE.fullmatch(sid):
+                continue
+            for suffix in ('messages', 'meta'):
+                name = 'session:' + sid + ':' + suffix
+                if bc.topic_id_for(channel.key.channel_key, name) != pair[1]:
+                    continue
+                if self._resolve_task(sid) is None and not teams.has_team_history(sid):
+                    return None
+                with self._condition:
+                    # Rotation or identity replacement must not register old-key topics.
+                    if self._channels.get(pair[0]) is not channel:
+                        return None
+                    self._register(channel, name)
+                    return self._index.get(pair)
+        return None
+
     def _stamp(self, channel, topic):
         if self._stamp_reader is not None:
             return self._stamp_reader(topic.name, channel.scope)
         from tatai.core.events import content_stamp
+        from tatai.core import teams
         sid = channel.scope.session_id if channel.scope is not None else topic.name.split(':')[1]
-        with self.server.lock:
-            task = self.server.sessions.get(sid)
-            task = dict(task) if task is not None else None
-        return content_stamp(self.server, task) if task is not None else None
+        task = self._resolve_task(sid)
+        return content_stamp(self.server, task) if task is not None else teams.ledger_stamp(sid)
+
+    @staticmethod
+    def _clear_error(topic):
+        topic.error_stamp = None
+        topic.error_until = 0
+        topic.error_count = 0
 
     @staticmethod
     def _delta(topic, payload):
@@ -394,10 +469,18 @@ class BrokerPublisher:
                                  order=list(after))
         if topic.name.endswith(':messages'):
             before, after = old.get('messages'), payload.get('messages')
-            if (isinstance(before, list) and isinstance(after, list) and len(after) >= len(before)
-                    and after[:len(before)] == before):
-                return K.DELTA, dict({k: v for k, v in payload.items() if k != 'messages'}, delta=True,
-                                     base_count=len(before), append=after[len(before):])
+            old_ws, new_ws = old.get('window_start', 0), payload.get('window_start', 0)
+            if (isinstance(before, list) and isinstance(after, list)
+                    and type(old_ws) is int and type(new_ws) is int and 0 <= old_ws <= new_ws):
+                shift = new_ws - old_ws
+                overlap = len(before) - shift
+                if (0 <= shift <= len(before) and len(after) >= overlap
+                        and after[:overlap] == before[shift:]):
+                    body = dict({k: v for k, v in payload.items() if k != 'messages'}, delta=True,
+                                base_count=len(before), base_window_start=old_ws, append=after[overlap:])
+                    if shift:
+                        body['trim_head'] = shift
+                    return K.DELTA, body
         return K.SNAPSHOT, payload
 
     def _drop_baseline(self, channel, topic):
@@ -405,6 +488,7 @@ class BrokerPublisher:
         self._baseline_bytes -= size
         topic.snapshot = topic.stamp = topic.payload_hash = None
         topic.oversized = False
+        self._clear_error(topic)
 
     def _retain_baseline(self, channel, topic, size):
         pair = (channel.id, topic.id)
@@ -420,7 +504,25 @@ class BrokerPublisher:
 
     def _publish(self, channel, topic, generation, force=False):
         from tatai.web.inprocess import ResponseTooLarge
-        stamp = self._stamp(channel, topic) if topic.name.endswith(':messages') else self._change_seq
+        with self._condition:
+            if generation != self._generation or not self._ready or self._stopping:
+                return
+        if topic.error_count and topic.error_stamp is None and time.monotonic() < topic.error_until:
+            if force:
+                self._pull_error((channel.id, topic.id), generation, BrokerStatus.NOT_FOUND)
+            return
+        stamp = None
+        try:
+            stamp = (self._stamp(channel, topic) if topic.name.startswith('session:') or channel.scope is not None
+                     else self._change_seq)
+            if (topic.error_count and topic.error_stamp == stamp
+                    and time.monotonic() < topic.error_until):
+                if force:
+                    self._pull_error((channel.id, topic.id), generation, BrokerStatus.NOT_FOUND)
+                return
+        except Exception:
+            self._record_error(channel, topic, generation, stamp, force)
+            return
         if topic.oversized and stamp is not None and topic.stamp == stamp:
             if force:
                 self._pull_error((channel.id, topic.id), generation, BrokerStatus.NOT_FOUND)
@@ -432,6 +534,13 @@ class BrokerPublisher:
             payload = self._read(channel, topic)
             if topic.name == 'board:sessions':
                 payload = dict(payload, rev=payload['sessions_rev'])
+                if (not force and isinstance(topic.snapshot, dict)
+                        and payload['rev'] == topic.snapshot.get('rev') and payload == topic.snapshot):
+                    with self._condition:
+                        if generation == self._generation:
+                            topic.stamp = stamp
+                            self._clear_error(topic)
+                    return
             encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False,
                                  separators=(',', ':')).encode()
             # External readers may return mutable board objects. Built-in reads already own JSON.
@@ -443,6 +552,7 @@ class BrokerPublisher:
                     if generation == self._generation:
                         topic.stamp = stamp
                         topic.oversized = False
+                        self._clear_error(topic)
                 return
             kind, body = (K.SNAPSHOT, payload) if force else self._delta(topic, payload)
             seq = topic.seq + 1
@@ -459,6 +569,9 @@ class BrokerPublisher:
             if force:
                 self._pull_error((channel.id, topic.id), generation, BrokerStatus.NOT_FOUND)
             return
+        except Exception:
+            self._record_error(channel, topic, generation, stamp, force)
+            return
 
         def commit():
             with self._condition:
@@ -474,6 +587,7 @@ class BrokerPublisher:
                 topic.seq, topic.snapshot, topic.stamp = seq, payload, stamp
                 topic.payload_hash = payload_hash
                 topic.oversized = False
+                self._clear_error(topic)
                 if (channel.id, topic.id) not in self._baseline_lru:
                     topic.snapshot = None
                 topic.deltas = topic.deltas + 1 if kind == K.DELTA else 0
@@ -485,22 +599,65 @@ class BrokerPublisher:
                     hot = sorted(rows, key=lambda row: (bool(row.get('needs_input') or row.get('needs_approval')),
                                  row.get('status') in {'running', 'starting'}, bool(row.get('unread')),
                                  row.get('last_activity_at') or row.get('updated_at') or 0), reverse=True)
-                    channel.hot = {self._register(channel, 'session:' + row['session_id'] + ':messages')
-                                   for row in hot[:self.max_hot_sessions]}
+                    completed = sorted((r for r in rows if r.get('status') == 'completed' and r.get('unread')),
+                                       key=lambda r: r.get('last_activity_at') or r.get('updated_at') or 0,
+                                       reverse=True)
+                    selected = dict.fromkeys(r['session_id'] for r in completed[:self.max_hot_sessions // 2])
+                    for row in hot:
+                        if len(selected) >= self.max_hot_sessions:
+                            break
+                        selected.setdefault(row['session_id'], None)
+                    channel.hot = {self._register(channel, 'session:' + sid + ':messages') for sid in selected}
         self._call(commit)
 
+    def _record_error(self, channel, topic, generation, stamp, force):
+        with self._condition:
+            if generation != self._generation:
+                return
+            topic.error_stamp = stamp
+            topic.error_count += 1
+            topic.error_until = time.monotonic() + min(60, 2 * 2 ** min(topic.error_count - 1, 5))
+        LOG.warning('broker topic read failed; backing off: %s', topic.name, exc_info=True)
+        if force:
+            self._pull_error((channel.id, topic.id), generation, BrokerStatus.NOT_FOUND)
+
+    def _drain_pulls(self, generation):
+        done = set()
+        while True:
+            with self._condition:
+                if generation != self._generation or not self._ready or self._stopping:
+                    return done
+                pair = next(iter(self._pulls), None)
+            if pair is None:
+                return done
+            try:
+                indexed = self._resolve_pull(pair)
+                if indexed is None:
+                    self._pull_error(pair, generation, BrokerStatus.FORBIDDEN)
+                else:
+                    self._publish(*indexed, generation, force=True)
+            except Exception:
+                LOG.exception('broker pull resolution failed')
+                self._pull_error(pair, generation, BrokerStatus.NOT_FOUND)
+            finally:
+                with self._condition:
+                    self._pulls.discard(pair)
+                done.add(pair)
+
     def flush_once(self):
-        """One bounded, debounced batch; also useful for deterministic isolated tests."""
+        """A synchronous batch, preempted between every background read by foreground pulls."""
         with self._condition:
             if not self._ready or self._stopping:
                 return
             generation = self._generation
+        done = self._drain_pulls(generation)
+        with self._condition:
             dirty, self._dirty = self._dirty, False
             all_dirty, self._all_sids_dirty = self._all_sids_dirty, False
             dirty_sids, self._dirty_sids = self._dirty_sids, set()
-            pulls = tuple(self._pulls)
         if dirty:
             self._refresh_index(all_dirty, dirty_sids)
+        done.update(self._drain_pulls(generation))
         with self._condition:
             jobs = {(channel.id, topic_id): (channel, channel.topics[topic_id])
                     for channel in self._channels.values() if dirty and channel.subscribers
@@ -510,33 +667,20 @@ class BrokerPublisher:
                          or channel.topics[topic_id].name.startswith('board:')
                          or (channel.scope.session_id if channel.scope is not None else
                              channel.topics[topic_id].name.split(':')[1]) in dirty_sids)}
-            for pair in pulls:
-                if pair in self._index:
-                    jobs[pair] = self._index[pair]
         for pair, (channel, topic) in jobs.items():
-            try:
-                self._publish(channel, topic, generation, force=pair in pulls)
-            except Exception:
-                LOG.exception('broker topic read failed')
-                if pair in pulls:
-                    self._pull_error(pair, generation, BrokerStatus.NOT_FOUND)
-            finally:
-                with self._condition:
-                    self._pulls.discard(pair)
-        for pair in pulls:
-            if pair not in jobs:
-                self._pull_error(pair, generation, BrokerStatus.FORBIDDEN)
-                with self._condition:
-                    self._pulls.discard(pair)
-        # Baselines for the small hot set discovered by this batch are sent in the same cycle.
+            done.update(self._drain_pulls(generation))
+            if pair not in done:
+                self._publish(channel, topic, generation)
+            done.update(self._drain_pulls(generation))
         with self._condition:
             warm = [(c, c.topics[t]) for c in self._channels.values() if dirty and c.subscribers for t in c.hot
-                    if c.topics[t].payload_hash is None and not c.topics[t].oversized and (c.id, t) not in jobs]
+                    if c.topics[t].payload_hash is None and not c.topics[t].oversized
+                    and (c.id, t) not in jobs and (c.id, t) not in done]
         for channel, topic in warm:
-            try:
+            done.update(self._drain_pulls(generation))
+            if (channel.id, topic.id) not in done:
                 self._publish(channel, topic, generation)
-            except Exception:
-                LOG.exception('broker warm read failed')
+            done.update(self._drain_pulls(generation))
 
     def _pull_error(self, pair, generation, code):
         def send():

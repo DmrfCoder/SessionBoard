@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import followup_outbox
 import session_hosts
 from tatai import paths
-from tatai.core import events, team_orchestrator, teams, transcript_cache, transcripts, worktree_integrator
+from tatai.core import events, team_orchestrator, teams, transcript_cache, transcript_tail_store, transcripts, worktree_integrator
 from tatai.hosts.codex import transcript as codex
 from tatai.storage.stores import WorktreeStore
 from tatai.web import routes
@@ -53,6 +53,7 @@ class TranscriptInstantCacheTests(unittest.TestCase):
             lock=threading.RLock(), events=threading.Condition(), event_seq=0,
             sessions={}, rollout_paths={}, antigravity_transcripts={}, transcripts={},
         )
+        self.addCleanup(lambda: transcript_tail_store.flush(self.board))
 
     def add_task(self, sid, **overrides):
         self.board.sessions[sid] = dict({

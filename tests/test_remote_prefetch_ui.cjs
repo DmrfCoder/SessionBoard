@@ -18,6 +18,7 @@ function fixture({relay = false, remoteComputer = false, desktop = false, count 
     session_id: 's' + i, status: 'completed', content_stamp: 'new', updated_at: count - i,
   }));
   const requests = [];
+  const requestOptions = [];
   const opened = new Set();
   const cached = new Map();
   const disk = new Map();
@@ -26,7 +27,7 @@ function fixture({relay = false, remoteComputer = false, desktop = false, count 
   let active = 0;
   let peak = 0;
   const f = {
-    requests, opened, cached, disk,
+    requests, requestOptions, opened, cached, disk,
     get peak() { return peak; },
     gate: async () => {},
     messageResponse: url => ({messages: [], revision: 2, stamp: 'new', ...(url.includes('?since=') && {start: 1})}),
@@ -38,7 +39,7 @@ function fixture({relay = false, remoteComputer = false, desktop = false, count 
   };
   const scope = f.scope = vm.createContext({
     Tatai: {net: {isRelay: relay}, computers: {isActiveRemote: () => remoteComputer}},
-    document: {visibilityState: 'visible'}, setTimeout, clearTimeout,
+    document: {visibilityState: 'visible'}, setTimeout, clearTimeout, AbortController,
     selected: null, draft: null, tasks, prefetching: false, messagesBusy: null, messagesAgain: false,
     serverMessages: [], shownRevision: -1, shownStamp: 'old', syncFailed: false, lastMessagesAt: 0,
     messageNodes: new Map(), questionGroups: [], messages: {},
@@ -50,9 +51,10 @@ function fixture({relay = false, remoteComputer = false, desktop = false, count 
     renderList() {}, showTask() {},
     currentComputerEpoch: () => epoch,
     isCurrentComputerEpoch: expected => expected === epoch,
-    fetchBoardJson: async url => {
+    fetchBoardJson: async (url, options) => {
       if ((url === '/api/sessions' || url.startsWith('/api/sessions?'))) return {sessions: tasks};
       requests.push(url);
+      requestOptions.push(options);
       peak = Math.max(peak, ++active);
       try {
         await f.gate(url);
@@ -78,7 +80,7 @@ test('remote list cold start only fetches cold unread completions', async () => 
   assert.deepEqual(f.requests, ['/api/sessions/s1/messages?tail=40&pv=3']);
 });
 
-test('a remote computer refreshes at most two opened stale caches, one at a time', async () => {
+test('a remote computer refreshes at most four opened stale caches, two at a time', async () => {
   const f = fixture({remoteComputer: true});
   for (let i = 0; i < 5; i++) f.warm('s' + i);
   f.warm('s5', {stamp: 'new'});
@@ -91,8 +93,10 @@ test('a remote computer refreshes at most two opened stale caches, one at a time
   assert.deepEqual(f.requests, [
     '/api/sessions/s0/messages?since=1&ws=0&max_delta=80&rev=1&stamp=old&pv=3',
     '/api/sessions/s1/messages?since=1&ws=0&max_delta=80&rev=1&stamp=old&pv=3',
+    '/api/sessions/s2/messages?since=1&ws=0&max_delta=80&rev=1&stamp=old&pv=3',
+    '/api/sessions/s3/messages?since=1&ws=0&max_delta=80&rev=1&stamp=old&pv=3',
   ]);
-  assert.equal(f.peak, 1);
+  assert.equal(f.peak, 2);
   assert.equal(f.cached.get('s0').stamp, 'new');
 });
 
@@ -144,12 +148,12 @@ for (const relay of [false, true]) {
     const prefetch = f.scope.prefetchConversations(completed);
     await turn();
     const ids = () => f.requests.map(url => url.split('/')[3]);
-    assert.deepEqual(ids(), completed.slice(0, relay ? 1 : 3));
+    assert.deepEqual(ids(), completed.slice(0, relay ? 2 : 3));
     const foreground = deferred();
     f.scope.messagesBusy = foreground.promise;
     gate.resolve();
     await prefetch;
-    assert.deepEqual(ids(), completed.slice(0, relay ? 1 : 3));
+    assert.deepEqual(ids(), completed.slice(0, relay ? 2 : 3));
     assert.equal(vm.runInContext('pendingCompletedPrefetches().has("s9")', f.scope), true);
 
     f.scope.messagesBusy = null;
@@ -158,17 +162,17 @@ for (const relay of [false, true]) {
     assert.deepEqual(ids().slice(0, 4), completed);
     assert.equal(f.requests[1], '/api/sessions/s7/messages?since=1&ws=0&max_delta=80'+(relay?'':'&tail_fallback=40')+'&rev=1&stamp=old&pv=3');
     assert.equal(vm.runInContext('pendingCompletedPrefetches().size', f.scope), 0);
-    if (relay) assert.equal(f.peak, 1);
+    if (relay) assert.equal(f.peak, 2);
   });
 }
 
-test('remote completion requests have a four-request budget and fresh entries consume none', async () => {
-  const f = fixture({relay: true, count: 8});
+test('remote completion requests have an eight-request budget and fresh entries consume none', async () => {
+  const f = fixture({relay: true, count: 12});
   for (const task of f.scope.tasks) task.unread = true;
   f.warm('s0', {stamp: 'new'});
   await f.scope.prefetchConversations();
-  assert.deepEqual(f.requests.map(url => url.split('/')[3]), ['s1', 's2', 's3', 's4']);
-  assert.equal(f.peak, 1);
+  assert.deepEqual(f.requests.map(url => url.split('/')[3]), ['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8']);
+  assert.equal(f.peak, 2);
 });
 
 test('switching computers preserves the original completion queue without mixing session IDs', async () => {
@@ -216,15 +220,17 @@ for (const [reason, interrupt] of [
     const f = fixture({relay: true});
     f.warm('s0');
     f.warm('s1');
+    f.warm('s2');
+    f.warm('s3');
     const gate = deferred();
     f.gate = () => gate.promise;
     const scheduled = f.scope.prefetchConversations();
     await turn();
-    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests.length, 2);
     interrupt(f);
     gate.resolve();
     await scheduled;
-    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests.length, 2);
   });
 }
 
@@ -255,3 +261,45 @@ for (const autoSelect of [false, true]) {
     ]);
   });
 }
+
+for (const intent of [false, true]) {
+  test(`${intent ? 'hover' : 'background'} prefetch explicitly disables broker watching`, async () => {
+    const f = fixture({relay: true});
+    if (intent) await f.scope.prefetchSessionIntent('s0');
+    else { f.scope.tasks[0].unread = true; await f.scope.prefetchConversations(['s0']); }
+    assert.equal(f.requestOptions.length, 1);
+    const options = f.requestOptions[0];
+    assert.equal(options.brokerWatch, false);
+    assert.equal(options.background, !intent);
+    assert.equal(options.priority, intent ? 'high' : 'low');
+  });
+}
+
+test('running remote prefetch retains its cooldown after the concurrency increase', async () => {
+  const f = fixture({relay: true});
+  f.scope.tasks[0].status = 'running';
+  f.warm('s0');
+  await f.scope.prefetchConversations();
+  assert.equal(f.requests.length, 1);
+  f.warm('s0');
+  await f.scope.prefetchConversations();
+  assert.equal(f.requests.length, 1);
+  vm.runInContext('for(const [key,at] of remoteRunningPrefetchedAt)remoteRunningPrefetchedAt.set(key,at-10000)', f.scope);
+  await f.scope.prefetchConversations();
+  assert.equal(f.requests.length, 2);
+});
+
+test('canceling a hover prefetch aborts its read and prevents a late cache write', async () => {
+  const f = fixture({relay: true});
+  const gate = deferred();
+  f.gate = () => gate.promise;
+  const read = f.scope.prefetchSessionIntent('s0');
+  await turn();
+  assert.equal(f.requestOptions[0].signal.aborted, false);
+  f.scope.cancelOtherMessagePrefetches('s1', {intentOnly: true});
+  assert.equal(f.requestOptions[0].signal.aborted, true);
+  await read;
+  gate.resolve();
+  await turn();
+  assert.equal(f.cached.has('s0'), false);
+});

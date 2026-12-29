@@ -14,7 +14,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from tatai import paths
-from tatai.core import dispatch, events, session_search, team_orchestrator, teams, transcripts, worktree
+from tatai.core import dispatch, events, session_search, team_orchestrator, teams, transcript_tail_store, transcripts, worktree
 from tatai.core import worktree_integrator as integration
 from tatai.hosts.claude import turns as claude_turns
 from tatai.web import routes, summary
@@ -29,6 +29,7 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         self.enterContext(patch.object(paths, 'DATA_DIR', self.data))
         self.store.set_settings({'auto_commit_main_after_deploy': False})
         self.board = self.make_board()
+        self.addCleanup(lambda: transcript_tail_store.flush(self.board))
         self.launched = []
         self.merge_replies = {}
         self.launch = self.enterContext(patch.object(
@@ -922,6 +923,18 @@ class WorktreeIntegratorTests(GitWorktreeFixture):
         code, body = integration.handle_followup(self.board, sid, {'mode': 'deploy', 'prompt': '现在部署'})
         self.assertEqual((code, body['integrator_action'], self.integrator_view()['pending_kind']),
                          (202, 'deploy', 'deploy'))
+
+    def test_transcript_handles_all_batch_states_and_missing_optional_fields(self):
+        row = integration.ensure_repo_integrator(self.store, self.repo)
+        for state in ('queued', 'started', 'settled', 'blocked', 'dismissed', 'superseded',
+                      'canceled', 'deferred_waiting', 'completed', 'failed', 'future_status', None):
+            with self.subTest(state=state):
+                batch = {'state': state, 'completed_at': 3, 'message': '历史批次'}
+                self.store.update_repo_integrator(str(self.repo), meta={'batches': [batch], 'events': []})
+                messages = transcripts.read_transcript(self.board, row['session_id'])['messages']
+                final = next(message for message in messages if message.get('text') == '历史批次')
+                expected = {'started': 'running', 'settled': 'completed'}.get(state, state or 'completed')
+                self.assertEqual(final['event_state'], expected)
 
     def test_dismissal_preserves_history_and_releases_integrator_orphan_lease(self):
         source = self.add_merge('dismiss-me')

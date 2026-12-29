@@ -225,10 +225,11 @@ function brokerRoute(path, broker) {
   }
   if (broker.hasGrant(BrokerScope.SHARE)) {
     const direct = /^\/api\/share\/(session|messages|meta|questions|followup|confirmation)$/.exec(clean);
-    if (direct && only(direct[1] === 'messages' ? ['include_meta', 'tail', 'since', 'rev', 'stamp', 'pv', 'ws', 'max_delta', 'tail_fallback'] : [])) {
+    if (direct && (direct[1] !== 'messages' || params.get('include_meta') !== '1')
+      && only(direct[1] === 'messages' ? ['include_meta', 'tail', 'since', 'rev', 'stamp', 'pv', 'ws', 'max_delta', 'tail_fallback'] : [])) {
       const leaf = direct[1];
       return {topic: `share:${['questions', 'followup', 'confirmation'].includes(leaf) ? 'meta' : leaf}`,
-        field: ['questions', 'followup', 'confirmation'].includes(leaf) ? leaf : null, messages: leaf === 'messages'};
+        field: ['questions', 'followup', 'confirmation'].includes(leaf) ? leaf : null, messages: leaf === 'messages', params};
     }
   }
   const match = /^\/api\/sessions\/([^/]+)\/(messages|questions|followup|confirmation)$/.exec(clean);
@@ -237,11 +238,12 @@ function brokerRoute(path, broker) {
   try { sid = decodeURIComponent(match[1]); } catch { return null; }
   if (!sid || sid.includes(':') || sid.includes('/')) return null;
   const leaf = match[2];
+  if (leaf === 'messages' && params.get('include_meta') === '1') return null;
   if (!only(leaf === 'messages' ? ['include_meta', 'tail', 'since', 'rev', 'stamp', 'pv', 'ws', 'max_delta', 'tail_fallback'] : [])) return null;
   if (broker.hasGrant(BrokerScope.OWNER)) return {topic: `session:${sid}:${leaf === 'messages' ? 'messages' : 'meta'}`,
-    sid, field: leaf === 'messages' ? null : leaf, messages: leaf === 'messages'};
+    sid, field: leaf === 'messages' ? null : leaf, messages: leaf === 'messages', params};
   if (broker.hasGrant(BrokerScope.SHARE)) return {topic: leaf === 'messages' ? 'share:messages' : 'share:meta',
-    shareSid: sid, field: leaf === 'messages' ? null : leaf, messages: leaf === 'messages'};
+    shareSid: sid, field: leaf === 'messages' ? null : leaf, messages: leaf === 'messages', params};
   return null;
 }
 
@@ -255,19 +257,20 @@ function abortable(promise, signal) {
     promise.then((value) => { cleanup(); resolve(value); }, (err) => { cleanup(); reject(err); });
   });
 }
-async function brokerRead(connection, path, signal) {
+async function brokerRead(connection, path, signal, init = {}) {
   const broker = connection.broker;
   if (!broker?.hasGrant() || connection.status?.terminal) return null;
   const route = brokerRoute(path, broker);
   if (!route) return null;
+  const isBackground = init?.brokerWatch === false || init?.background === true || init?.priority === 'low';
   const read = async (topic) => broker.isTopicLive(topic) && broker.getCachedJson(topic) !== undefined
-    ? broker.getCachedJson(topic) : broker.fetchOnce(topic);
+    ? broker.getCachedJson(topic) : broker.fetchOnce(topic, {timeoutMs: init?.brokerTimeoutMs ?? (isBackground ? 3000 : 1800)});
   if (route.shareSid) {
     const data = await abortable(read('share:session'), signal);
     const sid = data?.session?.session_id ?? data?.session_id;
     if (sid !== route.shareSid) return null; // Never map a different session onto a shared plaintext mirror.
   }
-  if (route.sid && route.messages) await abortable(broker.watchSession(route.sid), signal);
+  if (route.sid && route.messages && !isBackground) await abortable(broker.watchSession(route.sid), signal);
   const data = await abortable(read(route.topic), signal);
   if (signal?.aborted) throw abortError(signal);
   // A revoke/reconnect while waiting must not return stale plaintext.
@@ -275,7 +278,17 @@ async function brokerRead(connection, path, signal) {
   if (connection.broker !== broker || !broker.hasGrant(scope) || !broker.isTopicLive(route.topic)) return null;
   let json = route.field ? data?.[route.field] : data;
   if (json === undefined || json === null) return null;
-  if (route.messages && !Array.isArray(json)) json = {...json, delta: false, unchanged: false, window_reset: true};
+  if (route.messages && !Array.isArray(json)) {
+    const params = route.params, cachedWs = json.window_start ?? json.start ?? 0;
+    const cachedTotal = json.total ?? cachedWs + json.messages.length;
+    const reqWs = Number(params.get('ws')), reqSince = Number(params.get('since'));
+    // A tail mirror cannot replace history that this browser has already loaded.
+    if (params.has('ws') && params.has('since') && reqWs < cachedWs) {
+      if (params.get('stamp') !== json.stamp || params.get('rev') !== String(json.revision) || reqSince !== cachedTotal) return null;
+      json = {...json, messages: [], start: cachedTotal, total: cachedTotal, window_start: reqWs,
+        has_more: reqWs > 0, delta: false, unchanged: true, window_reset: false};
+    } else json = {...json, delta: false, unchanged: false, window_reset: true};
+  }
   return new RelayFetchResponse({status: 200, headers: [['content-type', 'application/json;charset=utf-8']]},
     {url: path, body: Promise.resolve(textEncoder.encode(JSON.stringify(json)))});
 }
@@ -354,7 +367,7 @@ export async function relayFetch(connection, path, init = {}, etagCache = null) 
   if (signal?.aborted) throw abortError(signal);
   const parts = requestParts(path, init);
   if (parts.method === 'GET') {
-    try { const cached = await brokerRead(connection, path, signal); if (cached) return cached; }
+    try { const cached = await brokerRead(connection, path, signal, init); if (cached) return cached; }
     catch { if (signal?.aborted) throw abortError(signal); /* cold miss/failure retains the E2EE fallback */ }
   }
   // Separate observer identity for concurrent uploads of the same local File (slice is zero-copy).

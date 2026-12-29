@@ -296,8 +296,7 @@ class PublisherTest(unittest.TestCase):
                     self.publisher.on_event(BrokerPullRequested(self.channel.id, tid))
                     self.publisher.flush_once()
                     self.assertEqual(self.source.errors[-1][-1], BrokerStatus.NOT_FOUND)
-                    if leaf == 'messages':
-                        self.assertGreater(stamp.call_count, stamps)
+                    self.assertGreater(stamp.call_count, stamps)
                     self.stamps[name] += 1
                     self.publisher.board_changed(7, [SID])
                     self.publisher.on_event(BrokerPullRequested(self.channel.id, tid))
@@ -376,14 +375,14 @@ class PublisherTest(unittest.TestCase):
         self.publisher.flush_once()
         self.assertEqual(self.source.sent[-1][4], K.SNAPSHOT)
 
-    def test_hot_prewarm_bounded_to_eight_and_sleep_stops_work(self):
+    def test_hot_prewarm_bounded_to_default_and_sleep_stops_work(self):
         rows = [{'session_id': '00000000-0000-0000-0000-%012d' % i, 'status': 'running'} for i in range(25)]
         self.board.sessions = {row['session_id']: row for row in rows}
         self.payloads['board:sessions']['sessions'] = rows
         self.demand('board:sessions')
         self.publisher.flush_once()
-        self.assertEqual(self.publisher.metrics()['hot_sessions'], 8)
-        self.assertEqual(sum(n for topic, n in self.reads.items() if topic.endswith(':messages')), 8)
+        self.assertEqual(self.publisher.metrics()['hot_sessions'], 16)
+        self.assertEqual(sum(n for topic, n in self.reads.items() if topic.endswith(':messages')), 16)
         self.demand('board:sessions', 0)
         reads = sum(self.reads.values())
         self.publisher.flush_once()
@@ -561,6 +560,202 @@ class PublisherTest(unittest.TestCase):
         self.assertIsNone(topics[0].payload_hash)
         self.assertIsNone(topics[0].stamp)
 
+    def test_sliding_tail_delta_and_snapshot_fallbacks(self):
+        for name in ('session:' + SID + ':messages', 'share:messages'):
+            with self.subTest(name=name):
+                topic = SimpleNamespace(name=name, deltas=0, snapshot={'messages': [1, 2, 3], 'window_start': 7})
+                kind, doc = BrokerPublisher._delta(topic, {'messages': [2, 3, 4], 'window_start': 8})
+                self.assertEqual(kind, K.DELTA)
+                self.assertEqual((doc['base_count'], doc['base_window_start'], doc['trim_head'], doc['append']),
+                                 (3, 7, 1, [4]))
+                kind, doc = BrokerPublisher._delta(topic, {'messages': [1, 2, 3, 4], 'window_start': 7})
+                self.assertEqual(kind, K.DELTA)
+                self.assertEqual(doc['base_window_start'], 7)
+                self.assertNotIn('trim_head', doc)
+                kind, doc = BrokerPublisher._delta(topic, {'messages': [4], 'window_start': 10})
+                self.assertEqual((kind, doc['trim_head'], doc['append']), (K.DELTA, 3, [4]))
+                for payload in ({'messages': [9, 3, 4], 'window_start': 8},
+                                {'messages': [4], 'window_start': 11},
+                                {'messages': [1, 2, 3], 'window_start': 6}):
+                    self.assertEqual(BrokerPublisher._delta(topic, payload)[0], K.SNAPSHOT)
+
+    def test_pull_preempts_dirty_and_new_pulls_preempt_between_background_jobs(self):
+        names = ['board:summary', 'board:approvals', 'board:sessions']
+        self.publisher.on_event(BrokerDemandChanged(self.channel.id, 5, [
+            bc.topic_id_for(self.channel.key.channel_key, n) for n in names]))
+        foreground = 'session:' + SID + ':messages'
+        followup = 'session:' + SID2 + ':messages'
+        tid = bc.topic_id_for(self.channel.key.channel_key, foreground)
+        self.publisher.on_event(BrokerPullRequested(self.channel.id, tid))
+        order = []
+        def read(name, scope):
+            order.append(name)
+            if name.startswith('board:') and followup not in order:
+                self.publisher.on_event(BrokerPullRequested(self.channel.id,
+                    bc.topic_id_for(self.channel.key.channel_key, followup)))
+            return self.read(name, scope)
+        with patch.object(self.publisher, '_reader', side_effect=read):
+            self.publisher.flush_once()
+        self.assertEqual(order[0], foreground)
+        first_background = next(i for i, n in enumerate(order) if n.startswith('board:'))
+        self.assertEqual(order[first_background + 1], followup)
+        self.assertFalse(self.publisher._pulls)
+
+    def test_pull_preempts_newly_discovered_warm_jobs(self):
+        self.demand('board:sessions')
+        order = []
+        def read(name, scope):
+            order.append(name)
+            if name.endswith(':messages') and 'board:summary' not in order:
+                self.publisher.on_event(BrokerPullRequested(self.channel.id,
+                    bc.topic_id_for(self.channel.key.channel_key, 'board:summary')))
+            return self.read(name, scope)
+        with patch.object(self.publisher, '_reader', side_effect=read):
+            self.publisher.flush_once()
+        self.assertEqual(order[0], 'board:sessions')
+        first_warm = next(i for i, name in enumerate(order) if name.endswith(':messages'))
+        self.assertEqual(order[first_warm + 1], 'board:summary')
+        self.assertEqual(sum(name.endswith(':messages') for name in order), 2)
+
+    def test_completed_unread_hot_quota_respects_explicit_limit(self):
+        for limit in (0, 8, 16, 32):
+            with self.subTest(limit=limit):
+                self.publisher.max_hot_sessions = limit
+                rows = [{'session_id': '00000000-0000-0000-0000-%012d' % i,
+                         'status': 'running' if i < 40 else 'completed', 'unread': i >= 40,
+                         'needs_input': i < 40, 'last_activity_at': i} for i in range(60)]
+                self.payloads['board:sessions'] = {'sessions': rows, 'sessions_rev': str(limit)}
+                self.demand('board:sessions')
+                self.publisher.board_changed()
+                self.publisher.flush_once()
+                chosen = [self.channel.topics[tid].name.split(':')[1] for tid in self.channel.hot]
+                self.assertEqual(len(chosen), limit)
+                self.assertGreaterEqual(sum(int(sid[-12:]) >= 40 for sid in chosen), limit // 2)
+                if limit:
+                    self.assertIn(rows[-1]['session_id'], chosen)
+        self.assertEqual(BrokerPublisher(self.source, self.board, self.temp.name, 'token',
+                                        max_hot_sessions=8).max_hot_sessions, 8)
+        self.assertEqual(BrokerPublisher(self.source, self.board, self.temp.name, 'token',
+                                        max_hot_sessions=100).max_hot_sessions, 32)
+
+    def test_integrator_index_and_cold_disk_and_ledger_resolution(self):
+        sid3 = '00000000-0000-0000-0000-000000000003'
+        view = {'session_id': sid3, 'is_repo_integrator': True}
+        with patch.object(self.publisher, '_integrator_views', return_value=[view]):
+            self.publisher._refresh_index(True, set())
+            tid = bc.topic_id_for(self.channel.key.channel_key, 'session:' + sid3 + ':messages')
+            self.assertIn((self.channel.id, tid), self.publisher._index)
+        self.board.observed_sessions_path = Path(self.temp.name) / 'observed.json'
+        for source in ('disk', 'integrator', 'ledger'):
+            with self.subTest(source=source), \
+                 patch('observed_sessions.read', return_value={sid3: view} if source == 'disk' else {}), \
+                 patch.object(self.publisher, '_integrator_views', return_value=[view] if source == 'integrator' else []), \
+                 patch.object(self.publisher, '_resolve_task', return_value=None if source == 'ledger' else view), \
+                 patch('tatai.core.teams.all_ledger_stamps', return_value={sid3: 't1'} if source == 'ledger' else {}), \
+                 patch('tatai.core.teams.has_team_history', return_value=source == 'ledger'):
+                self.publisher._index.pop((self.channel.id, tid), None)
+                self.channel.topics.pop(tid, None)
+                self.publisher.on_event(BrokerPullRequested(self.channel.id, tid))
+                self.publisher.flush_once()
+                self.assertEqual(self.source.sent[-1][1], tid)
+                self.assertIn((self.channel.id, tid), self.publisher._index)
+                self.publisher.on_event(BrokerPullRequested(self.channel.id, b'?' * 16))
+                self.publisher.flush_once()
+                self.assertEqual(self.source.errors[-1][-1], BrokerStatus.FORBIDDEN)
+
+    def test_stamp_resolves_restored_integrator_and_ledger_history(self):
+        topic = self.channel.topics[bc.topic_id_for(self.channel.key.channel_key, 'session:' + SID + ':messages')]
+        self.publisher._stamp_reader = None
+        for task in ({'session_id': SID}, {'session_id': SID, 'is_repo_integrator': True}, None):
+            with self.subTest(task=task), patch.object(self.publisher, '_resolve_task', return_value=task), \
+                 patch('tatai.core.events.content_stamp', return_value='content') as content, \
+                 patch('tatai.core.teams.ledger_stamp', return_value='ledger'):
+                self.assertEqual(self.publisher._stamp(self.channel, topic), 'content' if task else 'ledger')
+                self.assertEqual(content.call_count, int(task is not None))
+
+    def test_poison_read_backoff_and_stamp_change_recovery(self):
+        name = 'session:' + SID + ':messages'
+        tid = self.demand(name)
+        topic = self.channel.topics[tid]
+        clock = [100.0]
+        with patch('tatai.remote.broker_publisher.time.monotonic', side_effect=lambda: clock[0]), \
+             patch.object(self.publisher, '_read', side_effect=ValueError('poison')) as read, \
+             patch('tatai.remote.broker_publisher.LOG.warning'):
+            self.publisher.flush_once()
+            self.assertEqual((topic.error_count, topic.error_until), (1, 102))
+            for i in range(5):
+                self.publisher.board_changed()
+                self.publisher.on_event(BrokerPullRequested(self.channel.id, tid))
+                self.publisher.flush_once()
+            self.assertEqual(read.call_count, 1)
+            self.assertEqual(self.source.errors[-1][-1], BrokerStatus.NOT_FOUND)
+            clock[0] = 102
+            self.publisher.board_changed()
+            self.publisher.flush_once()
+            self.assertEqual((read.call_count, topic.error_count, topic.error_until), (2, 2, 106))
+            self.stamps[name] += 1
+            self.publisher.board_changed()
+            self.publisher.flush_once()
+            self.assertEqual(read.call_count, 3)
+        self.stamps[name] += 1
+        self.publisher.board_changed()
+        self.publisher.flush_once()
+        self.assertEqual((topic.error_count, topic.error_until, topic.error_stamp), (0, 0, None))
+        self.assertEqual(self.source.sent[-1][1], tid)
+
+    def test_stamp_failure_without_version_is_backed_off(self):
+        tid = self.demand('session:' + SID + ':messages')
+        with patch.object(self.publisher, '_stamp', side_effect=ValueError('stamp failed')) as stamp, \
+             patch('tatai.remote.broker_publisher.LOG.warning'):
+            self.publisher.flush_once()
+            for _ in range(4):
+                self.publisher.board_changed()
+                self.publisher.on_event(BrokerPullRequested(self.channel.id, tid))
+                self.publisher.flush_once()
+            self.assertEqual(stamp.call_count, 1)
+            self.assertEqual(self.source.errors[-1][-1], BrokerStatus.NOT_FOUND)
+
+    def test_negative_cache_reset_on_drop_ready_and_rotation(self):
+        name = 'session:' + SID + ':messages'
+        tid = self.demand(name)
+        topic = self.channel.topics[tid]
+        for event in ('drop', 'ready', 'rotate'):
+            with self.subTest(event=event):
+                topic.error_stamp, topic.error_until, topic.error_count = 'bad', 100, 3
+                if event == 'drop':
+                    self.publisher._drop_baseline(self.channel, topic)
+                elif event == 'ready':
+                    self.publisher.on_event(BrokerReady(False))
+                else:
+                    self.publisher.rotate_owner()
+                self.assertEqual((topic.error_stamp, topic.error_until, topic.error_count), (None, 0, 0))
+
+    def test_task_resolution_memory_restore_and_integrator_fallback(self):
+        self.assertEqual(self.publisher._resolve_task(SID), {'session_id': SID})
+        self.board.sessions.pop(SID)
+        self.board.resolve_or_restore_session = lambda sid: {'session_id': sid, 'restored': True}
+        self.assertTrue(self.publisher._resolve_task(SID)['restored'])
+        self.board.resolve_or_restore_session = lambda sid: None
+        with patch.object(self.publisher, '_integrator_views', return_value=[{'session_id': SID, 'is_repo_integrator': True}]):
+            self.assertTrue(self.publisher._resolve_task(SID)['is_repo_integrator'])
+
+    def test_poison_serialization_is_isolated_from_other_topics(self):
+        self.payloads['board:summary'] = {'bad': object()}
+        names = ['board:summary', 'board:approvals']
+        self.publisher.on_event(BrokerDemandChanged(self.channel.id, 1, [
+            bc.topic_id_for(self.channel.key.channel_key, n) for n in names]))
+        with patch('tatai.remote.broker_publisher.LOG.warning'):
+            self.publisher.flush_once()
+        self.assertEqual(len(self.source.sent), 1)
+        self.assertEqual(self.decode(self.source.sent[-1]), {'approvals': []})
+
+    def test_unchanged_board_rev_and_content_skips_serialization(self):
+        self.demand('board:sessions')
+        self.publisher.flush_once()
+        with patch('tatai.remote.broker_publisher.json.dumps', side_effect=AssertionError('serialized unchanged board')):
+            self.publisher.board_changed()
+            self.publisher.flush_once()
+
     def test_worker_and_listener_lifecycle(self):
         self.publisher.start()
         self.assertEqual(len(self.board.listeners), 1)
@@ -700,8 +895,10 @@ class TopicReadContractTest(unittest.TestCase):
             self.assertEqual(result['rev'], result['sessions_rev'])
             self.assertEqual(result['board_seq'], 0)
             broker_topic_snapshot(board, 'session:' + SID + ':messages', 'token', device_id=b'd' * 32)
-            self.assertTrue(calls[-1][0].endswith('?include_meta=1'))
+            self.assertTrue(calls[-1][0].endswith('?tail=40&pv=3'))
             scope = ShareScope(b's' * 16, SID, 'view', 'readonly', 'guest')
+            broker_topic_snapshot(board, 'share:messages', 'token', share_scope=scope)
+            self.assertTrue(calls[-1][0].endswith('?tail=40&pv=3'))
             broker_topic_snapshot(board, 'share:meta', 'token', share_scope=scope)
             for target, headers in calls[2:]:
                 self.assertEqual(headers['X-Tatai-Principal'], 'share-guest')

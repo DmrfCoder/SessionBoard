@@ -34,6 +34,10 @@ def pub(seq=1, epoch=1, kind=K.SNAPSHOT, payload=b'cipher', channel=C, topic=T, 
 
 
 class BrokerEnvelopeTest(unittest.TestCase):
+    def test_broker_miss_timeout_is_short(self):
+        from tatai.remote.relay_server import BROKER_MISS_TIMEOUT
+        self.assertEqual(BROKER_MISS_TIMEOUT, 2.5)
+
     def test_all_envelopes_exact_contract_and_roundtrip(self):
         head = lambda e: bytes((1, e))
         topic = head(E.BROKER_PUB) + C + T

@@ -539,3 +539,40 @@ test('watchSession releases both old topics and listeners fan out independently'
   assert.equal(events.length, 1); assert.equal(removed.length, 0);
   f.broker.close(); assert.equal(f.broker.hasGrant(), false);
 });
+
+test('sliding message tail trims before append, preserves identities and excludes delta controls', async t => {
+  for (const topic of ['session:a:messages', 'share:messages']) {
+    const f = await fixture(topic, topic.startsWith('share:') ? {scope: S.SHARE} : {});
+    t.after(() => f.broker.close());
+    await deliver(f, {messages: [{text: 'one'}, {text: 'two'}], window_start: 10, revision: 1});
+    const old = f.broker.getCachedJson(topic), rows = old.messages;
+    await deliver(f, {delta: true, base_count: 2, base_window_start: 10, trim_head: 1,
+      append: [{text: 'three'}], window_start: 11, total: 13, revision: 2}, 2n, K.DELTA);
+    assert.equal(f.broker.getCachedJson(topic), old);
+    assert.equal(old.messages, rows);
+    assert.deepEqual(rows.map(row => row.text), ['two', 'three']);
+    assert.equal(old.window_start, 11); assert.equal(old.total, 13);
+    assert.equal(old.base_window_start, undefined); assert.equal(old.trim_head, undefined);
+  }
+});
+
+for (const controls of [{base_window_start: 9}, {base_count: 1}, {trim_head: -1}, {trim_head: 3}, {trim_head: 0.5}, {trim_head: '1'}, {trim_head: null}]) {
+  test(`invalid sliding message baseline resyncs without modifying rows: ${JSON.stringify(controls)}`, async t => {
+    const f = await fixture('session:a:messages'); t.after(() => f.broker.close());
+    await deliver(f, {messages: [{text: 'one'}, {text: 'two'}], window_start: 10});
+    await deliver(f, {delta: true, base_count: 2, base_window_start: 10, trim_head: 1,
+      append: [{text: 'wrong'}], ...controls}, 2n, K.DELTA);
+    assert.deepEqual(f.broker.getCachedJson(f.topic).messages.map(row => row.text), ['one', 'two']);
+    assert.equal(f.broker.isTopicLive(f.topic), false);
+    assert.equal(f.client.sent.at(-1)[2], 0n);
+  });
+}
+
+test('sliding message tails accept zero/full trims and legacy start baselines', async t => {
+  const f = await fixture('session:a:messages'); t.after(() => f.broker.close());
+  await deliver(f, {messages: [1, 2], start: 5});
+  await deliver(f, {base_count: 2, base_window_start: 5, trim_head: 0, append: [3]}, 2n, K.DELTA);
+  assert.deepEqual(f.broker.getCachedJson(f.topic).messages, [1, 2, 3]);
+  await deliver(f, {base_count: 3, base_window_start: 5, trim_head: 3, append: [4], start: 8}, 3n, K.DELTA);
+  assert.deepEqual(f.broker.getCachedJson(f.topic).messages, [4]);
+});

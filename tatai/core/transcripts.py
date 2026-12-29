@@ -21,7 +21,7 @@ import followup_outbox
 from inline_images import read_saved_image
 import session_hosts
 
-from tatai.core import turn_triggers
+from tatai.core import turn_triggers, transcript_tail_store
 from tatai.core.events import _worktree_snapshot, content_stamp, raw_transcript_cache_stamp
 from tatai.core.prompts import editable_prompt
 from tatai.core.transcript_cache import (
@@ -648,11 +648,13 @@ def _integrator_transcript(board, row, visited, include_question_cards, image_so
     rows = []
     revisions = []
     live_metrics = None
-    states = {'queued': 'queued', 'started': 'running', 'settled': 'completed', 'blocked': 'blocked'}
+    states = {'queued': 'queued', 'started': 'running', 'settled': 'completed', 'blocked': 'blocked',
+              'dismissed': 'dismissed', 'superseded': 'superseded', 'canceled': 'canceled',
+              'deferred_waiting': 'deferred_waiting', 'completed': 'completed', 'failed': 'failed'}
     for batch in batches:
-        child_sid = batch['run_session_id']
+        child_sid = batch.get('run_session_id')
         batch_kind = batch.get('kind') or 'deploy'
-        fields = {key: batch[key] for key in (
+        fields = {key: batch.get(key) for key in (
             'batch_id', 'batch_seq', 'batch_size', 'target_branch', 'target_commit',
         )}
         base = {**fields, 'role': 'event', 'kind': 'worktree_deploy_event', 'phase': 'event',
@@ -662,25 +664,25 @@ def _integrator_transcript(board, row, visited, include_question_cards, image_so
                 'target_batch_id': batch.get('target_batch_id'), 'target_batch_seq': batch.get('target_batch_seq'),
                 'user_prompt': batch.get('user_prompt'), 'dismissed': bool(batch.get('dismissed')),
                 'dismissed_at': batch.get('dismissed_at')}
-        if batch['started_at'] or batch['state'] == 'queued':
+        if batch.get('started_at') or batch.get('state') == 'queued':
             events.append({
-                **base, 'event_state': 'running' if batch['started_at'] else 'queued',
-                'timestamp': batch['started_at'] or batch['queued_at'],
-                'text': (batch['message'] if batch['state'] == 'queued' else None) or (
+                **base, 'event_state': 'running' if batch.get('started_at') else 'queued',
+                'timestamp': batch.get('started_at') or batch.get('queued_at'),
+                'text': (batch.get('message') if batch.get('state') == 'queued' else None) or (
                     '正在准备或执行主仓排查' if batch_kind == 'troubleshoot' else '正在准备或执行主干部署'
                 ),
             })
-        if batch['completed_at']:
+        if batch.get('completed_at'):
             events.append({
-                **base, 'event_state': states[batch['state']], 'timestamp': batch['completed_at'],
-                'text': batch['message'],
-                'post_deploy_commit': _deployment_commit_for_timeline(batch['post_deploy_commit']),
+                **base, 'event_state': states.get(batch.get('state'), str(batch.get('state') or 'completed')), 'timestamp': batch.get('completed_at'),
+                'text': batch.get('message'),
+                'post_deploy_commit': _deployment_commit_for_timeline(batch.get('post_deploy_commit')),
             })
         if not child_sid or child_sid in visited:
             continue
         child = read_transcript(
             board, child_sid, include_question_cards=include_question_cards, copy_result=False, _visited=visited,
-            _cache_nested=batch['state'] in {'settled', 'blocked'},
+            _cache_nested=batch.get('state') in {'settled', 'blocked', 'dismissed', 'superseded', 'canceled'},
         )
         child_messages = child.get('messages') or []
         revisions.append((child_sid, child.get('revision'), len(child_messages)))
@@ -688,7 +690,7 @@ def _integrator_transcript(board, row, visited, include_question_cards, image_so
             live_metrics = child.get('current_turn_metrics')
         replaced_prompt = False
         for stamp, source, message in _timestamped_messages(
-            child_messages, child_sid, since=batch['started_at'] or batch['queued_at'],
+            child_messages, child_sid, since=batch.get('started_at') or batch.get('queued_at'),
         ):
             if message.get('role') == 'user':
                 prompt = editable_prompt(message.get('text') or '').lstrip()
@@ -698,11 +700,11 @@ def _integrator_transcript(board, row, visited, include_question_cards, image_so
                     replaced_prompt = True
                     if not batch.get('user_prompt'):
                         continue
-                    message = {**message, 'text': batch['user_prompt']}
+                    message = {**message, 'text': batch.get('user_prompt')}
             rows.append((stamp, source, {
-                **message, 'worktree_deploy_child': True, 'worktree_deploy_branch': batch['target_branch'],
+                **message, 'worktree_deploy_child': True, 'worktree_deploy_branch': batch.get('target_branch'),
                 'worktree_deploy_session_id': child_sid, 'worktree_deploy_group': f'deploy:{child_sid}',
-                'batch_id': batch['batch_id'], 'batch_seq': batch['batch_seq'], 'batch_kind': batch_kind,
+                'batch_id': batch.get('batch_id'), 'batch_seq': batch.get('batch_seq'), 'batch_kind': batch_kind,
             }))
     rows.extend(_timestamped_messages(events, sid))
     result = {
@@ -750,7 +752,7 @@ def _full_snapshot_context(board, session_id, *, ledger_only, include_question_c
 
     if integrator is not None:
         batches = integrator['meta'].get('batches', [])
-        if integrator['active_batch_id'] or any(batch['state'] not in {'settled', 'blocked'} for batch in batches):
+        if integrator['active_batch_id'] or any(batch.get('state') not in {'settled', 'blocked', 'dismissed', 'superseded', 'canceled', 'completed', 'failed'} for batch in batches):
             return None
     else:
         view = _session_task(board, session_id, single_model=True)
@@ -831,7 +833,7 @@ def _full_snapshot_context(board, session_id, *, ledger_only, include_question_c
         outbox_sessions.add(session_id)
         child_versions = []
         for batch in batches:
-            child_sid = batch['run_session_id']
+            child_sid = batch.get('run_session_id')
             if child_sid and child_sid not in visited:
                 child_key = dependencies(child_sid, ledger_only=False)
                 if child_key is None:
@@ -883,6 +885,9 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
                         cached = None
                 if cached is not None:
                     visited.update(dependencies)
+                    if _visited is None:
+                        persist_tail_snapshot(board, session_id, cached['result'], ledger_only=ledger_only,
+                                              include_question_cards=include_question_cards, _context=context)
                     return deepcopy(cached['result']) if copy_result else cached['result']
 
     visited.add(session_id)
@@ -901,6 +906,9 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
         if cached and cached['result'] is result and _can_borrow_unprojected(
             board, session_id, result, triggers_projected=True,
         ):
+            if _visited is None:
+                persist_tail_snapshot(board, session_id, result, ledger_only=ledger_only,
+                                      include_question_cards=include_question_cards, _context=context)
             return deepcopy(result) if copy_result else result
 
     if context is not None:
@@ -914,6 +922,9 @@ def read_transcript(board, session_id, *, ledger_only=False, include_question_ca
             )
             if current == context:
                 put_transcript_snapshot(board, 'full', cache_id, key, result, content_stamp=key[0])
+                if _visited is None and _image_sources is None:
+                    persist_tail_snapshot(board, session_id, result, ledger_only=ledger_only,
+                                          include_question_cards=include_question_cards, _context=current)
     if copy_result and (context is not None or integrator is not None):
         return deepcopy(result)
     return result
@@ -1024,6 +1035,76 @@ def _read_projected_transcript(board, session_id, visited, image_sources, *, led
         if live_metrics:
             result['current_turn_metrics'] = live_metrics
     return result
+
+
+
+def _tail_snapshot_context(board, session_id, ledger_only, include_question_cards):
+    inputs = _transcript_worktree_inputs(board)
+    integrator = _snapshot_integrator_row(board, session_id, inputs[1])
+    return _full_snapshot_context(board, session_id, ledger_only=ledger_only,
+                                  include_question_cards=include_question_cards,
+                                  integrator=integrator, worktree_inputs=inputs)
+
+
+def _tail_cache_key(session_id, ledger_only, include_question_cards):
+    return json.dumps([session_id, bool(ledger_only), bool(include_question_cards)], separators=(',', ':'))
+
+
+def _tail_context_stamp(board, context):
+    # Persist semantic inputs, not the process-local trigger counter or SQLite WAL
+    # fingerprints: checkpoints and restarts must not invalidate unchanged windows.
+    data_dir = vars(board).get('data_dir')
+    triggers = {sid: turn_triggers.load_session_triggers(sid, data_dir=data_dir)
+                for sid in sorted(context[1]) if sid}
+    signature = repr(context[0][:-1]) + json.dumps(triggers, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(signature.encode()).hexdigest()
+
+
+def persist_tail_snapshot(board, session_id, result, *, ledger_only=False, include_question_cards=False,
+                          sync=False, _context=None):
+    """Save the raw bounded view, never the TRAE presentation or pending outbox overlay."""
+    try:
+        context = _context or _tail_snapshot_context(board, session_id, ledger_only, include_question_cards)
+        if context is None or any(followup_outbox.has_unlanded(sid) for sid in context[1]):
+            return
+        window = transcript_tail_window(result, 40)
+        window['_tail_context_stamp'] = _tail_context_stamp(board, context)
+        stamp = context[0][0]
+        if stamp is None:
+            from tatai.core import worktree_integrator
+            inputs = _transcript_worktree_inputs(board)
+            views = worktree_integrator.integrator_session_views(board, session_id=session_id, snapshot=inputs[1])
+            if not views:
+                return
+            stamp = content_stamp(board, views[0], include_outbox=False)
+        if stamp is None:
+            return
+        transcript_tail_store.put_tail_snapshot(board, _tail_cache_key(session_id, ledger_only, include_question_cards),
+                                                session_id, stamp, window, sync=sync)
+    except Exception:
+        pass
+
+
+def persisted_tail_snapshot(board, session_id, *, content_stamp=None, tail=40, ledger_only=False,
+                            include_question_cards=False):
+    """Validate an L2 window without parsing any native transcript or ledger."""
+    try:
+        if tail > 40:
+            return None
+        context = _tail_snapshot_context(board, session_id, ledger_only, include_question_cards)
+        if context is None or any(followup_outbox.has_unlanded(sid) for sid in context[1]):
+            return None
+        stamp = context[0][0] if content_stamp is None else content_stamp
+        if stamp is None:
+            return None
+        result = transcript_tail_store.get_tail_snapshot(
+            board, _tail_cache_key(session_id, ledger_only, include_question_cards), stamp, tail)
+        if result is None or result.pop('_tail_context_stamp', None) != _tail_context_stamp(board, context):
+            return None
+        # A smaller request retains the persisted turn-aligned window and its real coordinates.
+        return result
+    except Exception:
+        return None
 
 
 def cached_transcript_snapshot(board, session_id, *, has_history, ledger_only=False, include_question_cards=False):

@@ -3,8 +3,11 @@ import asyncio
 import json
 from pathlib import Path
 import subprocess
+import sys
 import unittest
 from unittest.mock import AsyncMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from tatai.remote import broker_crypto as bc, envelope, mux
 from tatai.remote.constants import (BrokerGrantFlags as G, BrokerKind as K, BrokerScope,
@@ -163,6 +166,92 @@ class PeerMirrorTests(unittest.IsolatedAsyncioTestCase):
         for path in ('/api/sessions?include_archived=1','/api/sessions?include_archived=0&search=foo',
                      '/api/sessions/one/messages?offset=1','/api/sessions?include_archived=0&detail=full'):
             self.assertIsNone(self.w._broker_path(path))
+
+    async def test_sliding_window_delta_and_invalid_baseline_resync(self):
+        topic = 'session:one:messages'
+        await self.w._broker_sub(topic, F.SUBSCRIBE)
+        await self.publish(topic, {'messages': [1, 2, 3], 'window_start': 7})
+        await self.publish(topic, {'base_count': 3, 'base_window_start': 7, 'trim_head': 1,
+                                  'append': [4], 'window_start': 8, 'delta': True}, 2, K.DELTA)
+        doc = self.w._broker_topics[topic]['doc']
+        self.assertEqual(doc, {'messages': [2, 3, 4], 'window_start': 8})
+        for control in ({'base_window_start': 7}, {'trim_head': -1}, {'trim_head': 4},
+                        {'trim_head': True}, {'base_count': True}, {'append': {}}, {'window_start': 10}):
+            with self.subTest(control=control):
+                await self.publish(topic, {'base_count': 3, 'base_window_start': 8, 'trim_head': 1,
+                                          'append': [5], 'window_start': 9, **control}, 3, K.DELTA)
+                self.assertEqual(self.w._broker_topics[topic]['doc'], doc)
+                self.assertEqual(envelope.parse_envelope(self.w._ws.send.call_args.args[0]).since_seq, 0)
+
+    async def test_messages_path_hot_and_cold_split(self):
+        base = '/api/sessions/one/messages'
+        for suffix in ('', '?tail=40&pv=3', '?since=40&rev=x&stamp=s&ws=2&max_delta=40&tail_fallback=40',
+                       '?include_meta=0'):
+            self.assertEqual(self.w._broker_path(base + suffix), 'session:one:messages')
+        for suffix in ('?include_meta=1', '?before=40', '?final_only=1', '?search=foo', '?include_meta=0&include_meta=1'):
+            self.assertIsNone(self.w._broker_path(base + suffix))
+
+    async def test_messages_http_preserves_earlier_history_without_mutating_cache(self):
+        topic = 'session:one:messages'
+        original = {'messages': [1, 2], 'start': 40, 'window_start': 40,
+                    'total': 42, 'stamp': 's', 'revision': 7}
+        await self.w._broker_sub(topic, F.SUBSCRIBE)
+        await self.publish(topic, original)
+        state = self.w._broker_topics[topic]
+        cached = state['doc']
+        with patch.object(self.w, '_begin_demand'), patch.object(self.w, '_end_demand'), \
+             patch.object(self.w, '_ensure_connected', AsyncMock()), \
+             patch.object(self.w, '_broker_get', AsyncMock(return_value=cached)), \
+             patch.object(self.w, '_request_http', AsyncMock()) as http:
+            for ws in (0, 10):
+                with self.subTest(ws=ws):
+                    status, headers, body = await self.w.request_http(
+                        'GET', f'/api/sessions/one/messages?ws={ws}&since=42&stamp=s&rev=7')
+                    self.assertEqual(status, 200)
+                    self.assertEqual(dict(headers)['x-tower-broker'], 'hit')
+                    self.assertEqual(json.loads(body), {**original, 'messages': [], 'start': 42,
+                        'window_start': ws, 'has_more': ws > 0, 'delta': False,
+                        'unchanged': True, 'window_reset': False})
+                    self.assertIs(state['doc'], cached)
+                    self.assertEqual(state['doc'], original)
+            http.assert_not_awaited()
+
+    async def test_messages_http_changed_earlier_history_falls_back_to_e2ee(self):
+        doc = {'messages': [1, 2], 'window_start': 40, 'total': 42, 'stamp': 's', 'revision': 7}
+        fallback = (200, (), b'{"delta":true}')
+        with patch.object(self.w, '_begin_demand'), patch.object(self.w, '_end_demand'), \
+             patch.object(self.w, '_ensure_connected', AsyncMock()), \
+             patch.object(self.w, '_broker_get', AsyncMock(return_value=doc)), \
+             patch.object(self.w, '_request_http', AsyncMock(return_value=fallback)) as http:
+            for query in ('ws=10&since=42&stamp=changed&rev=7',
+                          'ws=10&since=42&stamp=s&rev=8',
+                          'ws=10&since=41&stamp=s&rev=7',
+                          'ws=10&since=42&rev=7', 'ws=10&since=42&stamp=s',
+                          'ws=10&since=42&stamp=&rev=7'):
+                with self.subTest(query=query):
+                    http.reset_mock()
+                    path = '/api/sessions/one/messages?' + query
+                    self.assertEqual(await self.w.request_http('GET', path), fallback)
+                    http.assert_awaited_once()
+                    self.assertEqual(http.call_args.args[2], path)
+
+    async def test_messages_http_ordinary_tail_hit_is_explicit_reset(self):
+        doc = {'messages': [1, 2], 'window_start': 40, 'total': 42, 'stamp': 's', 'revision': 7}
+        with patch.object(self.w, '_begin_demand'), patch.object(self.w, '_end_demand'), \
+             patch.object(self.w, '_ensure_connected', AsyncMock()), \
+             patch.object(self.w, '_broker_get', AsyncMock(return_value=doc)), \
+             patch.object(self.w, '_request_http', AsyncMock()) as http:
+            for query in ('tail=40', 'ws=40&since=42', 'ws=41&since=42',
+                          'ws=invalid&since=42', 'ws=10&since=invalid', 'ws=10'):
+                with self.subTest(query=query):
+                    status, headers, body = await self.w.request_http(
+                        'GET', '/api/sessions/one/messages?' + query)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(dict(headers)['x-tower-broker'], 'hit')
+                    self.assertEqual(json.loads(body), {**doc, 'delta': False,
+                        'unchanged': False, 'window_reset': True})
+                    self.assertNotIn('window_reset', doc)
+            http.assert_not_awaited()
 
     async def test_rotation_unsubscribes_before_resubscribe_and_revoke_clears(self):
         old_ids = [state['id'] for state in self.w._broker_topics.values()]

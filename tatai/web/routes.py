@@ -61,7 +61,7 @@ from tatai.core.prompts import editable_prompt
 from tatai.core.quota_usage import HOSTS as QUOTA_HOSTS, WINDOWS as QUOTA_WINDOWS, valid_model_id
 from tatai.core.session_search import is_visible_session
 from tatai.core.transcripts import (
-    cached_transcript_snapshot, read_transcript, read_transcript_image,
+    cached_transcript_snapshot, persisted_tail_snapshot, read_transcript, read_transcript_image,
     transcript_since, transcript_tail_window, transcript_before_page, transcript_window_since,
 )
 from tatai.core.uploads import UPLOADED_SERVABLE_PATH_RE, uploaded_servable_path, is_video_id, media_content_type
@@ -2194,7 +2194,8 @@ def get_messages(self, path, match):
     except ValueError:
         since_int = -1
     raw = None
-    if not (final_only or include_meta) and stamp_param == str(stamp) and (tail is not None or before is not None or (since_param and rev_param)):
+    tail_snapshot = False
+    if not (final_only or include_meta) and (tail is not None or before is not None or (stamp_param == str(stamp) and since_param and rev_param)):
         cached = cached_transcript_snapshot(
             self.server, session_id, has_history=has_history,
             ledger_only=task is None, include_question_cards=include_question_cards,
@@ -2212,6 +2213,11 @@ def get_messages(self, path, match):
                     snapshot_stamp = stamp if task is None else content_stamp(self.server, task, include_outbox=False)
                     if snapshot_stamp == cached['content_stamp']:
                         raw = cached['result']
+    if raw is None and not (final_only or include_meta) and tail is not None and before is None:
+        snapshot_stamp = stamp if task is None else content_stamp(self.server, task, include_outbox=False)
+        raw = persisted_tail_snapshot(self.server, session_id, content_stamp=snapshot_stamp, tail=tail,
+                                      ledger_only=task is None, include_question_cards=include_question_cards)
+        tail_snapshot = raw is not None
     if raw is None:
         raw = read_transcript(
             self.server, session_id, ledger_only=task is None, include_question_cards=include_question_cards,
@@ -2248,7 +2254,9 @@ def get_messages(self, path, match):
     messages = raw.get('messages') or []
     unchanged = (tail is None and before is None and 0 <= window_start <= len(messages) and since_int == len(messages) and rev_param == str(raw.get('revision', ''))
                  and bool(rev_param) and stamp_param == str(stamp))
-    if before is not None:
+    if tail_snapshot:
+        data = dict(raw, window_reset=True)
+    elif before is not None:
         data = transcript_before_page(raw, before, window_params.get('limit', 40))
     elif tail is not None and protocol_version >= 3:
         data = transcript_tail_window(raw, tail)
@@ -3816,8 +3824,7 @@ def broker_topic_snapshot(server, topic, connector_token, *, device_id=None, sha
     if topic == 'share:session':
         return read('/api/share/session')
     if topic.endswith(':messages'):
-        suffix = '' if share_scope else '?include_meta=1'
-        return read('/api/sessions/' + sid + '/messages' + suffix)
+        return read('/api/sessions/' + sid + '/messages?tail=40&pv=3')
     base = '/api/sessions/' + sid
     followup = read(base + '/followup')
     return {'session_id': sid, 'questions': read(base + '/questions'),

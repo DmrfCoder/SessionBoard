@@ -45,9 +45,14 @@ function mergeJson(topic, old, incoming, kind) {
     const rows = Array.isArray(old) ? old : old.messages;
     const appended = Array.isArray(incoming) ? incoming : incoming.append ?? incoming.messages;
     if (!Array.isArray(rows) || !Array.isArray(appended) || (incoming.base_count !== undefined && incoming.base_count !== rows.length)) throw mismatch();
+    if (incoming.base_window_start !== undefined && incoming.base_window_start !== (old.window_start ?? old.start ?? 0)) throw mismatch();
+    if (incoming.trim_head !== undefined) {
+      if (!Number.isInteger(incoming.trim_head) || incoming.trim_head < 0 || incoming.trim_head > rows.length) throw mismatch();
+      rows.splice(0, incoming.trim_head);
+    }
     rows.push(...appended);
     if (!Array.isArray(old)) {
-      for (const [key, value] of Object.entries(incoming)) if (!['messages', 'append', 'delta', 'base_rev', 'base_count'].includes(key)) old[key] = value;
+      for (const [key, value] of Object.entries(incoming)) if (!['messages', 'append', 'delta', 'base_rev', 'base_count', 'base_window_start', 'trim_head'].includes(key)) old[key] = value;
     }
     return { json: old, changedSids: changedIds(topic, incoming) };
   }

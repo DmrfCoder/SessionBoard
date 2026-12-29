@@ -307,3 +307,76 @@ test('null optional metadata falls back to E2EE instead of returning an HTTP 200
     assert.equal(f.client.requests.length, 2);
   }
 });
+
+test('background and hover reads never switch the watched session or unsubscribe its topics', async t => {
+  const f = await fixture(); t.after(() => f.broker.close());
+  await f.broker.watchSession('active');
+  let watched = 0;
+  const watch = f.broker.watchSession.bind(f.broker);
+  f.broker.watchSession = (...args) => { watched++; return watch(...args); };
+  for (const init of [{brokerWatch: false}, {background: true}, {priority: 'low'}, {brokerWatch: false, priority: 'high'}]) {
+    const read = relayFetch(f.connection, '/api/sessions/prefetch/messages?tail=40&pv=3', init);
+    await turn();
+    await f.deliver('session:prefetch:messages', {messages: ['tail']});
+    assert.deepEqual((await (await read).json()).messages, ['tail']);
+  }
+  assert.equal(watched, 0);
+  assert.equal(f.client.sent.filter(row => row[3] === F.UNSUBSCRIBE).length, 0);
+  const meta = await topicIdFor(channelKey, 'session:prefetch:meta');
+  assert.equal(f.client.sent.some(row => Buffer.from(row[1]).equals(Buffer.from(meta))), false);
+  assert.equal(f.client.requests.length, 0);
+});
+
+test('explicit metadata, history and final-only messages bypass owner and share mirrors', async t => {
+  for (const scope of [S.OWNER, S.SHARE]) {
+    const f = await fixture(scope); t.after(() => f.broker.close());
+    const prefix = scope === S.OWNER ? '/api/sessions/a' : '/api/share';
+    await f.cache(scope === S.OWNER ? 'session:a:messages' : 'share:messages', {messages: ['tail']});
+    for (const query of ['include_meta=1', 'before=40', 'final_only=1']) {
+      assert.equal((await (await relayFetch(f.connection, `${prefix}/messages?${query}`)).json()).fallback, true);
+    }
+    assert.equal((await (await relayFetch(f.connection, `${prefix}/messages?include_meta=0`)).json()).fallback, undefined);
+    assert.equal(f.client.requests.length, 3);
+  }
+});
+
+test('older loaded windows stay unchanged only for matching version and total; changes use E2EE', async t => {
+  const f = await fixture(); t.after(() => f.broker.close());
+  const cached = {messages: ['a', 'b'], window_start: 10, total: 12, stamp: 'same', revision: 3};
+  await f.cache('session:a:messages', cached);
+  const query = '/api/sessions/a/messages?ws=2&since=12&stamp=same&rev=3&pv=3';
+  assert.deepEqual(await (await relayFetch(f.connection, query)).json(), {...cached, messages: [], start: 12,
+    window_start: 2, has_more: true, delta: false, unchanged: true, window_reset: false});
+  for (const path of [query.replace('stamp=same', 'stamp=old'), query.replace('rev=3', 'rev=2'), query.replace('since=12', 'since=11')])
+    assert.equal((await (await relayFetch(f.connection, path)).json()).fallback, true);
+  const sameWindow = await (await relayFetch(f.connection, query.replace('ws=2', 'ws=10'))).json();
+  assert.equal(sameWindow.window_reset, true); assert.deepEqual(sameWindow.messages, cached.messages);
+  assert.equal(f.client.requests.length, 3);
+  assert.deepEqual(f.broker.getCachedJson('session:a:messages'), cached);
+});
+
+test('history guard supports legacy start and inferred totals in the share mirror', async t => {
+  const f = await fixture(S.SHARE); t.after(() => f.broker.close());
+  await f.cache('share:messages', {messages: ['tail'], start: 8, stamp: 'same', revision: 2});
+  const json = await (await relayFetch(f.connection, '/api/share/messages?ws=0&since=9&stamp=same&rev=2')).json();
+  assert.equal(json.unchanged, true); assert.equal(json.window_reset, false);
+  assert.equal(json.total, 9); assert.equal(json.has_more, false);
+  assert.deepEqual(json.messages, []); assert.equal(f.client.requests.length, 0);
+});
+
+test('broker timeout budgets distinguish foreground, prefetch and override; timeouts fall back', async t => {
+  const f = await fixture(); t.after(() => f.broker.close());
+  const budgets = [];
+  f.broker.fetchOnce = async (topic, options) => { budgets.push(options.timeoutMs); throw new Error('broker fetch timeout'); };
+  for (const init of [{}, {priority: 'low'}, {background: true}, {brokerWatch: false}, {brokerTimeoutMs: 7}])
+    assert.equal((await (await relayFetch(f.connection, '/api/sessions/a/messages', init)).json()).fallback, true);
+  assert.deepEqual(budgets, [1800, 3000, 3000, 3000, 7]);
+  assert.equal(f.client.requests.length, 5);
+});
+
+test('real cold fetch deadline promptly opens E2EE fallback', async t => {
+  const f = await fixture(); t.after(() => f.broker.close());
+  const json = await (await relayFetch(f.connection, '/api/sessions/a/messages', {brokerTimeoutMs: 5})).json();
+  assert.equal(json.fallback, true); assert.equal(f.broker.stats().pendingFetches, 0);
+  assert.equal(f.client.requests.length, 1);
+});
