@@ -97,7 +97,7 @@ class ArchitectureGuards(unittest.TestCase):
             compaction_count=2, last_injected_compaction_count=2)['static_rules'], '')
 
     def test_outer_compact_prompt_budget_and_hot_zero_overhead(self):
-        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '6')
+        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '7')
         config = teams.tiered_dev_preset()
         cases = [('3-1', dict(is_coordinator=True)), ('2-2', dict(is_coordinator=True)),
                  ('2-2', dict(action_mode='review')), ('2-1', dict(action_mode='code')),
@@ -140,6 +140,14 @@ class ArchitectureGuards(unittest.TestCase):
                     self.assertEqual(state['static_rules'], '')
                     self.assertEqual(state['outer_rules_chars'], 0)
                     self.assertTrue(all(rule not in hot for rule in rules))
+
+    def test_cold_review_rules_have_one_nonblocking_contract(self):
+        for obsolete in ('自动合回或部署优先自动审查', '异步审查 CLEAN 前禁止自动合回或部署'):
+            self.assertNotIn(obsolete, policy._COLD_RULES)
+        for required in ('常规改动定向自测达标即收口', '非阻塞后台审查',
+                         '仅实锤 P0/P1 拦回', '仅用户明令或高危并发安全核心大改才主路径派同步审查'):
+            self.assertIn(required, policy._COLD_RULES)
+        self.assertLessEqual(len(policy._COLD_RULES), policy.COLD_RULES_CHAR_BUDGET)
 
     def test_health_gate_each_dimension_blocks(self):
         base = {'end_to_end_with_rework_ms': 100, 'gemini_scarce': 100, 'defect_escape_rate': .1}

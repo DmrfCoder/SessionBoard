@@ -6718,6 +6718,7 @@ def _resolve_explicit_aiden_role(root_sid, role, targets, start=0):
     degraded, excluded = _get_session_aiden_degradation(root_sid)
     primary_model = targets[0]['model']
     reason = 'unavailable'
+    persistent_skips = start == 0
     for index in range(start, len(targets)):
         target = targets[index]
         provider, wire = app_server_bridge.parse_model_spec(target['model'])
@@ -6735,6 +6736,8 @@ def _resolve_explicit_aiden_role(root_sid, role, targets, start=0):
             if start == 0 and reason != 'no_aiden_gw' and 'aiden_codex' in degraded:
                 reason = 'session_degraded'
             if not route['available'] or reason == 'session_degraded':
+                persistent_skips = persistent_skips and reason in {
+                    'low_quota', 'all_exhausted', 'no_aiden_gw', 'aiden_gw_unavailable', 'session_degraded'}
                 continue
             selected.update(model=route['model'], model_provider='aiden_gw',
                             aiden_route_tier='aiden_fallback' if index > 0 else 'aiden_primary')
@@ -6745,13 +6748,13 @@ def _resolve_explicit_aiden_role(root_sid, role, targets, start=0):
                             codex_profile=target.get('codex_profile') or '')
             if reason != 'no_aiden_gw':
                 selected.update(aiden_fallback_from=primary_model, aiden_route_tier='official')
-                if reason not in {'session_degraded', 'excluded'}:
+                if persistent_skips and reason != 'session_degraded':
                     _mark_session_aiden_degraded(root_sid, channel='aiden_codex', model=primary_model, reason=reason)
         return selected, index, reason
     raise RuntimeError(f"@{role.get('mention') or role['id']} 没有可用的角色备用通道")
 
 
-def _record_explicit_aiden_fallback(board, root_sid, role, from_model, reason):
+def _record_explicit_aiden_fallback(board, root_sid, role, from_model, reason, *, sticky=True):
     try:
         message = (f"@{role.get('mention') or role['id']} 本轮已降级至 {role['model']} 继续执行。"
                    if str(reason) in {'session_degraded', 'excluded'} else
@@ -6759,7 +6762,7 @@ def _record_explicit_aiden_fallback(board, root_sid, role, from_model, reason):
         teams.append_ledger_entry(root_sid, 'system', message,
             role_id=role['id'], meta=dict(kind='aiden_model_fallback', from_model=from_model,
                 to_model=role['model'], to_tier=role.get('aiden_route_tier'), reason=str(reason)[:160],
-                session_sticky_degraded=True))
+                session_sticky_degraded=sticky))
         board.bump_event_seq()
     except Exception:
         _LOG.exception('Unable to record explicit Aiden role fallback')
@@ -7221,6 +7224,7 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
     _, session_degraded_models = _get_session_aiden_degradation(root_sid)
     excluded_aiden_models = set(session_degraded_models)
     aiden_fallback_hops = 0
+    aiden_timeout_retried = False
     overflow_fresh_retried = False
     safety_fresh_retried = False
     safety_host_fallback_hops = 0
@@ -7324,75 +7328,92 @@ def _execute_role_step(board, root_sid, team_cfg, role, instruction_text, **kwar
                 and not (stop_event is not None and stop_event.is_set())
                 and role.get('host') == 'codex'
                 and app_server_bridge.parse_model_spec(role.get('model'))[0] == app_server_bridge.AIDEN_GW_PROVIDER
-                and aiden_fallback_hops < (len(explicit_targets) - 1 if explicit_aiden_role else 2)
-                and (app_server_bridge.is_aiden_queue_or_quota_error(str(exc))
+                and (app_server_bridge.is_aiden_timeout_error(exc)
+                     or app_server_bridge.is_aiden_queue_or_quota_error(str(exc))
                      or app_server_bridge.is_aiden_unavailable_error(str(exc)))
             ):
                 prev_model = role['model']
-                app_server_bridge.mark_aiden_model_cooldown(prev_model, reason=str(exc)[:160])
-                excluded_aiden_models.add(prev_model)
-                if explicit_aiden_role:
-                    _mark_session_aiden_degraded(root_sid, model=prev_model)
-                    role, explicit_target_index, _ = _resolve_explicit_aiden_role(
+                is_pure_timeout = app_server_bridge.is_aiden_timeout_error(exc)
+                hop_limit = len(explicit_targets) - 1 if explicit_aiden_role else 2
+                if not is_pure_timeout and aiden_fallback_hops >= hop_limit:
+                    raise
+                persistent_failure = False
+                if not is_pure_timeout:
+                    marker = getattr(app_server_bridge, 'mark_aiden_model_exhausted', None)
+                    if marker is not None:
+                        _, cooldown_source = marker(prev_model, reason=str(exc)[:160], is_timeout=False)
+                    else:
+                        app_server_bridge.mark_aiden_model_cooldown(prev_model, reason=str(exc)[:160])
+                        cooldown_source = ''
+                    persistent_failure = (
+                        cooldown_source in {'live_quota', 'reason_quota', 'quota_reset', 'ttl'}
+                        or app_server_bridge._is_aiden_quota_exhaustion_reason(str(exc))
+                        or _is_non_recoverable_aiden_policy_reason(str(exc)))
+                next_role = None
+                next_index = explicit_target_index
+                route_reason = ''
+                if explicit_aiden_role and is_pure_timeout:
+                    for index in range(explicit_target_index + 1, len(explicit_targets)):
+                        target = explicit_targets[index]
+                        provider = target.get('model_provider') or app_server_bridge.parse_model_spec(target['model'])[0]
+                        if provider != app_server_bridge.AIDEN_GW_PROVIDER:
+                            continue
+                        route = app_server_bridge.resolve_aiden_model_availability(
+                            target['model'], exclude_models=excluded_aiden_models | {prev_model})
+                        if route.get('available'):
+                            next_role = dict(role, **target)
+                            next_role.update(model=route['model'], model_provider=app_server_bridge.AIDEN_GW_PROVIDER,
+                                             aiden_route_tier='aiden_fallback')
+                            next_index = index
+                            break
+                elif explicit_aiden_role:
+                    next_role, next_index, route_reason = _resolve_explicit_aiden_role(
                         root_sid, role, explicit_targets, start=explicit_target_index + 1)
-                    if role.get('model_provider') != 'aiden_gw':
-                        _mark_session_aiden_degraded(root_sid, channel='aiden_codex', model=prev_model,
-                                                    reason=str(exc)[:160])
-                    role.update(aiden_fallback_from=prev_model, aiden_route_tier=(
-                        'aiden_fallback' if role.get('model_provider') == 'aiden_gw' else 'official'))
-                    _record_explicit_aiden_fallback(board, root_sid, role, prev_model, str(exc))
-                    kwargs.update(harness_override=('cli' if role.get('model_provider') == 'aiden_gw' else native_harness_override),
-                                  codex_options=None, resume_attach=None)
-                    aiden_fallback_hops += 1
-                    continue
-                next_route = app_server_bridge.resolve_aiden_61_route(
-                    exclude_models=excluded_aiden_models,
-                    official_model='gpt-6.2-sol',
-                )
-                degraded_off_aiden = next_route.get('provider') != app_server_bridge.AIDEN_GW_PROVIDER
-                _mark_session_aiden_degraded(
-                    root_sid,
-                    channel='aiden_codex' if degraded_off_aiden else None,
-                    model=prev_model,
-                    reason=str(exc)[:160] if degraded_off_aiden else None,
-                )
+                else:
+                    route = app_server_bridge.resolve_aiden_61_route(
+                        exclude_models=excluded_aiden_models | {prev_model}, official_model='gpt-6.2-sol')
+                    route_reason = route.get('aiden_unavailable_reason') or route.get('reason')
+                    if not is_pure_timeout or route.get('provider') == app_server_bridge.AIDEN_GW_PROVIDER:
+                        next_role = dict(role, model=route['model'], model_provider=route.get('provider') or '',
+                                         codex_profile='', aiden_route_tier=route['tier'])
+                if is_pure_timeout and next_role is None:
+                    progress = _classify_company_fallback_progress(
+                        board, getattr(exc, '_failed_worker_sid', None),
+                        getattr(exc, '_failed_baseline_count', 0), role,
+                        getattr(exc, '_failed_cwd', '') or kwargs.get('cwd') or '')
+                    if progress['state'] == 'ambiguous_external_write':
+                        raise _HarnessUnavailablePause(role=role, host='codex',
+                            reason='Aiden 超时且存在在途或外部写操作，请先核验真实回执后手动重试',
+                            can_fallback_cli=False, recovery_mode='manual') from None
+                    # The existing classifier calls a side-effect-free attempt "clean".
+                    if progress['state'] in {'clean_retry', 'clean'} and not aiden_timeout_retried:
+                        aiden_timeout_retried = True
+                        try:
+                            teams.append_ledger_entry(root_sid, 'system',
+                                f"@{role.get('mention') or role['id']} 本步 Aiden 超时且无副作用、无其他 Aiden 候选，"
+                                f"将对 {prev_model} 新建连接重试一次，不切官方通道。", role_id=role['id'],
+                                meta={'kind': 'aiden_timeout_retry', 'model': prev_model,
+                                      'session_sticky_degraded': False})
+                            board.bump_event_seq()
+                        except Exception:
+                            _LOG.exception('Unable to record the Aiden timeout retry note')
+                        kwargs.update(resume_attach=None, codex_options=None, force_rotate_reason='aiden_timeout_retry')
+                        continue
+                    raise
+                persistent_failure = persistent_failure or (not is_pure_timeout and route_reason in {
+                    'no_aiden_gw', 'aiden_gw_unavailable', 'all_exhausted'})
+                excluded_aiden_models.add(prev_model)
+                if persistent_failure:
+                    _mark_session_aiden_degraded(root_sid, model=prev_model,
+                        channel='aiden_codex' if next_role.get('model_provider') != app_server_bridge.AIDEN_GW_PROVIDER else None,
+                        reason=str(exc)[:160])
+                next_role['aiden_fallback_from'] = prev_model
+                _record_explicit_aiden_fallback(board, root_sid, next_role, prev_model, str(exc),
+                                                sticky=persistent_failure)
+                role, explicit_target_index = next_role, next_index
                 aiden_fallback_hops += 1
-                next_role = dict(
-                    role,
-                    model=next_route['model'],
-                    model_provider=next_route.get('provider') or '', codex_profile='',
-                    aiden_route_tier=next_route['tier'],
-                    aiden_fallback_from=prev_model,
-                )
-                sticky_tail = (
-                    '，本轮将保持在官方通道，待探测到 Aiden 额度恢复后将于下轮新消息自动回切。'
-                    if degraded_off_aiden
-                    else '，本轮不再回切该网关模型，待额度恢复后将于下轮新消息自动回切。'
-                )
-                note = (
-                    f"@{role['mention']} 所用网关模型 {prev_model} 暂不可用（{str(exc)[:120]}），"
-                    f"本步自动降级至 {next_route['model']} 继续执行{sticky_tail}"
-                )
-                _LOG.warning(
-                    'Aiden gateway model %s failed for role %s; falling back to %s (%s)',
-                    prev_model, role.get('id'), next_route['model'], next_route['tier'],
-                )
-                try:
-                    teams.append_ledger_entry(
-                        root_sid, 'system', note, role_id=role.get('id'),
-                        meta={
-                            'kind': 'aiden_model_fallback',
-                            'from_model': prev_model,
-                            'to_model': next_route['model'],
-                            'to_tier': next_route['tier'],
-                            'session_sticky_degraded': True,
-                        },
-                    )
-                    board.bump_event_seq()
-                except Exception:
-                    _LOG.exception('Unable to record the Aiden model fallback note')
-                role = next_role
-                kwargs.update(harness_override=None, codex_options=None, resume_attach=None)
+                kwargs.update(harness_override=('cli' if role.get('model_provider') == app_server_bridge.AIDEN_GW_PROVIDER
+                                                else native_harness_override), codex_options=None, resume_attach=None)
                 continue
             if not isinstance(exc, RuntimeError):
                 raise
@@ -8076,6 +8097,25 @@ def _coordinator_closing_is_all_green(receipts, roles, written_files, *, disqual
         return bool(turn_read_only or _receipts_have_clean_independent_review(receipts, roles, cwd=cwd))
     return (all(_is_low_risk_asset_path(path) for path in written_files)
             or _receipts_have_clean_independent_review(receipts, roles, cwd=cwd))
+
+
+def _prune_discarded_dag_dispatch(run_id, dag_nodes, delegations):
+    """Settle dropped ready orders without discarding legitimate waiting dependencies."""
+    retained_ids = {item[0].get('_orch_node_id') for item in delegations}
+    discarded_ids = {entry['node_id'] for entry in dag_nodes
+                     if entry.get('ready', not entry.get('depends_on'))
+                     and entry['node_id'] not in retained_ids}
+    for _ in dag_nodes:
+        descendants = {entry['node_id'] for entry in dag_nodes
+                       if discarded_ids.intersection(entry.get('depends_on') or ())}
+        if descendants <= discarded_ids:
+            break
+        discarded_ids.update(descendants)
+    if discarded_ids:
+        runtime_bridge.cancel_dispatch_nodes(run_id, list(discarded_ids), reason='dispatch_discarded')
+        dag_nodes = [entry for entry in dag_nodes if entry['node_id'] not in discarded_ids]
+        delegations = [item for item in delegations if item[0].get('_orch_node_id') not in discarded_ids]
+    return dag_nodes, delegations
 
 
 @runtime_bridge.controlled_step
@@ -9356,6 +9396,10 @@ def _execute_role_attempt(
             [item[0].get('_orch_node_id') for item in delegations if item[7].get('escalate')],
             reason='blocked_escalation')
         delegations = [item for item in delegations if not item[7].get('escalate')]
+    if dag_nodes:
+        env = runtime_bridge.current_control_env() or {}
+        dag_nodes, delegations = _prune_discarded_dag_dispatch(
+            env.get('TOWER_TEAM_RUN_ID'), dag_nodes, delegations)
     frontline = entry_id != coord_id and role['id'] == entry_id and effective_allow_escalation
     deferred_spec_seq = None
     invalid_dispatch_draft = dynamic_controller and defer_terminal_commit and delegation_diagnostics and not delegations
@@ -13748,11 +13792,12 @@ def _accumulate_coordinator_metrics(accumulated, result):
 def _merge_coordinator_metrics(result, accumulated):
     if _safe_nonneg_int(accumulated.get('segment_count')) <= 1:
         return
-    meta = result.setdefault('reply_meta', {})
+    meta = dict(result.get('reply_meta') or {})
     step = dict(meta.get('turn_metrics') or {})
-    meta['turn_metrics'] = {**step, **accumulated,
-                            'step_duration_ms': _safe_nonneg_int(step.get('step_duration_ms', step.get('duration_ms'))),
-                            'step_tokens': _safe_nonneg_int(step.get('step_tokens', step.get('tokens')))}
+    meta['turn_metrics'] = {**step, **accumulated, **{
+        f'step_{key}': _safe_nonneg_int(step.get(f'step_{key}', step.get(key)))
+        for key in ('duration_ms', 'tokens', 'input_tokens', 'output_tokens', 'cache_read_tokens')}}
+    result['reply_meta'] = meta
 
 
 def _run_dynamic_flow(
@@ -15684,6 +15729,11 @@ def _run_dynamic_flow(
             if isinstance(res, dict) and res.get('has_dependencies') and res.get('dag_nodes')
             else []
         )
+        if dag_nodes_from_res and design_gate_active:
+            queued_ids = {item[0].get('_orch_node_id') for item in delegations}
+            runtime_bridge.cancel_dispatch_nodes(orch_run_id,
+                [entry['node_id'] for entry in dag_nodes_from_res if entry['node_id'] not in queued_ids],
+                reason='design_gate_pending')
         has_inline_deps = any(
             isinstance(d, (list, tuple)) and (
                 (len(d) > 6 and isinstance(d[6], dict) and d[6].get('depends_on'))
@@ -16015,6 +16065,8 @@ def _run_dynamic_flow(
                 is_revision=is_rev,
             )
             if design_gate_active and _is_mutating_delegation(routed_role, routing_meta, brief):
+                runtime_bridge.cancel_dispatch_nodes(orch_run_id,
+                    [item[0].get('_orch_node_id') for item in delegations[pos:]], reason='design_gate_pending')
                 if isinstance(res, dict):
                     clean_reply_text = (res.get('clean_reply') or '').strip()
                     spec_text_val = (res.get('spec_text') or '').strip()

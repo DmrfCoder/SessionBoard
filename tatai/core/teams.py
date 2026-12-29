@@ -83,7 +83,7 @@ VALID_HOSTS = ('codex', 'claude', 'antigravity')
 VALID_HARNESS = ('auto', 'app', 'cli')
 VALID_PERMISSION_MODES = ('read_only', 'standard', 'write')
 VALID_TEAM_MODES = ('dynamic', 'pipeline')
-COMPACT_PROMPT_RULES_VERSION = '6'
+COMPACT_PROMPT_RULES_VERSION = '7'
 COMPACT_VISUAL_RULES_VERSION = '1'
 _COMPACT_SCHEDULE_WATCH_RULE = (
     '定时/巡检用 tower-schedule 回传 job_id，禁自建 launchd/crontab；超过 3 分钟长作业先用 '
@@ -516,7 +516,8 @@ _COORDINATOR_HEAVY_OPERATIONS = (
     '要求其返回对应操作与结果的独立原始回执，再据实收口。'
 )
 _PARALLEL_SLICE_REVIEW = (
-    '并发编码合龙后，按聚合模块边界仅派 1–2 张合并的独立只读审查单（mode="review"），'
+    '仅用户明令或高危核心大改需要主路径同步审查时，按聚合模块边界仅派 1–2 张合并独立只读审查单（mode="review"）；'
+    '常规改动定向自测达标即收口（大改/高敏由系统自动触发后台审查）。'
     '严禁按切片机械 1 对 1 拆多张冷审查分片或把常规改动拆碎；每单注明对应 scope 的差异与关联测试。'
     '各自热步内回归回执已全绿且对应代码未变时直接引用回执，严禁重复跑全套回归；'
     '生产源码审查 PASS 后若仅微调纯测试/文档（零生产文件改动）且验证全绿，直接收口免再多绕审查。'

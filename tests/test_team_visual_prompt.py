@@ -253,10 +253,10 @@ class TeamVisualPromptTests(unittest.TestCase):
                                            prior_review_findings=prior, user_input=False)
             self.assertNotIn('上轮审查发现：', prompt)
 
-    def test_prior_hot_sessions_upgrade_to_v6_once_then_return_to_zero(self):
-        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '6')
+    def test_prior_hot_sessions_upgrade_to_v7_once_then_return_to_zero(self):
+        self.assertEqual(teams.COMPACT_PROMPT_RULES_VERSION, '7')
         for old_version, role_id, rule, options in (
-            (version, role_id, rule, options) for version in ('3', '4', '5')
+            (version, role_id, rule, options) for version in ('3', '4', '5', '6')
             for role_id, rule, options in (
                 ('3-1', teams._COMPACT_DESIGN_CONFIRM_RULE, dict(is_coordinator=True)),
                 ('3-1', teams._COMPACT_COORD_GOVERNANCE_RULE, dict(is_coordinator=True)),
@@ -267,6 +267,10 @@ class TeamVisualPromptTests(unittest.TestCase):
                 upgraded = self._compact_state(last_injected_rules_version=old_version,
                                                last_injected_visual_version=teams.COMPACT_VISUAL_RULES_VERSION)
                 prompt, upgraded = self._micro_prompt(role_id, state=upgraded, **options)
+                self.assertIn('常规改动定向自测达标即收口', upgraded['static_rules'])
+                self.assertIn('非阻塞后台审查', upgraded['static_rules'])
+                self.assertNotIn('自动合回或部署优先自动审查', prompt)
+                self.assertNotIn('异步审查 CLEAN 前禁止自动合回或部署', prompt)
                 self.assertIn(rule, prompt)
                 self.assertGreater(upgraded['outer_rules_chars'], 0)
                 self.assertEqual(upgraded['last_injected_rules_version'], teams.COMPACT_PROMPT_RULES_VERSION)
@@ -274,6 +278,14 @@ class TeamVisualPromptTests(unittest.TestCase):
                 self.assertEqual(upgraded['static_rules'], '')
                 self.assertEqual(upgraded['outer_rules_chars'], 0)
                 self.assertNotIn(rule, hot)
+
+    def test_daily_parallel_review_is_conditional_not_per_change(self):
+        lead = next(r for r in teams.daily_dev_preset()['roles'] if r['id'] == 'lead')
+        self.assertNotIn('并发编码合龙后，按聚合模块边界', lead['prompt'])
+        for required in ('仅用户明令或高危核心大改需要主路径同步审查时',
+                         '仅派 1–2 张合并独立只读审查单', '常规改动定向自测达标即收口',
+                         '大改/高敏由系统自动触发后台审查', '严禁重复跑全套回归'):
+            self.assertIn(required, lead['prompt'])
 
     def test_latest_user_instruction_is_once_at_tail_with_goal_ledger(self):
         ledger = {'items': [{'kind': 'north_star'}], 'pending_messages': []}

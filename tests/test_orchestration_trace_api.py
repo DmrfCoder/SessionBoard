@@ -36,6 +36,46 @@ MISSING_SID = '01a13323-1f19-7ec2-af68-1fe2ce0cd899'
 
 
 class TraceKernelTests(unittest.TestCase):
+    def test_node_telemetry_prefers_step_metrics_over_accumulated_turn(self):
+        tm = {'segment_count': 3, 'duration_ms': 9000, 'tokens': 900,
+              'input_tokens': 700, 'output_tokens': 200, 'cache_read_tokens': 500,
+              'step_duration_ms': 120, 'step_input_tokens': 100,
+              'step_output_tokens': 20, 'step_cache_read_tokens': 40,
+              'usage': {'input_tokens': 700, 'output_tokens': 200, 'cached_input_tokens': 500}}
+        result = {'reply_meta': {'turn_metrics': tm}}
+        telemetry = runtime_bridge._extract_node_telemetry(result, {}, 1.0, 3.0)
+        self.assertEqual((telemetry['duration_ms'], telemetry['input_tokens'],
+                          telemetry['output_tokens'], telemetry['cached_input_tokens']), (120, 140, 20, 40))
+        self.assertEqual(result['reply_meta']['turn_metrics']['duration_ms'], 9000)
+        tm.update(step_input_tokens=2000, step_cache_read_tokens=100000)
+        telemetry = runtime_bridge._extract_node_telemetry(result, {}, 1.0, 3.0)
+        self.assertEqual((telemetry['input_tokens'], telemetry['cached_input_tokens']), (102000, 100000))
+        for step_fields, expected in (({'step_input_tokens': 2000}, (2000, 0)),
+                                      ({'step_cache_read_tokens': 100000}, (100000, 100000))):
+            partial = {k: v for k, v in tm.items() if not k.startswith('step_')}
+            partial.update(step_fields)
+            telemetry = runtime_bridge._extract_node_telemetry({'reply_meta': {'turn_metrics': partial}}, {}, 1.0, 3.0)
+            self.assertEqual((telemetry['input_tokens'], telemetry['cached_input_tokens']), expected)
+        for key in ('step_duration_ms', 'step_input_tokens', 'step_output_tokens', 'step_cache_read_tokens'):
+            tm[key] = 0
+        telemetry = runtime_bridge._extract_node_telemetry(result, {}, 1.0, 3.0)
+        self.assertEqual([telemetry[k] for k in ('duration_ms', 'input_tokens', 'output_tokens', 'cached_input_tokens')], [0] * 4)
+
+    def test_multisegment_telemetry_uses_raw_step_usage_and_legacy_fallbacks(self):
+        accumulated = {'segment_count': 2, 'duration_ms': 9000,
+                       'usage': {'input_tokens': 900, 'output_tokens': 300, 'cached_input_tokens': 600}}
+        raw = {'input_tokens': 100, 'output_tokens': 20, 'cached_input_tokens': 40}
+        for location in ('meta', 'result'):
+            result = {'reply_meta': {'turn_metrics': accumulated}}
+            (result['reply_meta'] if location == 'meta' else result)['usage'] = raw
+            telemetry = runtime_bridge._extract_node_telemetry(result, {}, 1.0, 3.0)
+            self.assertEqual((telemetry['input_tokens'], telemetry['output_tokens'],
+                              telemetry['cached_input_tokens']), (100, 20, 40))
+        telemetry = runtime_bridge._extract_node_telemetry({'reply_meta': {'turn_metrics': {
+            'duration_ms': 75, 'usage': raw}}}, {}, 1.0, 3.0)
+        self.assertEqual((telemetry['duration_ms'], telemetry['input_tokens']), (75, 100))
+        self.assertEqual(runtime_bridge._extract_node_telemetry({}, {}, 1.0, 3.0)['duration_ms'], 2000)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

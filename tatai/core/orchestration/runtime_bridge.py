@@ -14,7 +14,6 @@ from .store import OrchestrationStore
 
 _local = threading.local()
 _lock = threading.RLock()
-
 def _db_path(data_dir=None): return Path(data_dir or paths.DATA_DIR) / 'orchestration.sqlite3'
 def _store(data_dir=None): return OrchestrationStore(_db_path(data_dir))
 
@@ -167,14 +166,18 @@ def _extract_node_telemetry(result, role, started_at, finished_at):
     usage = (tm.get('usage') if isinstance(tm.get('usage'), dict)
              else meta.get('usage') if isinstance(meta.get('usage'), dict)
              else res.get('usage') if isinstance(res.get('usage'), dict) else tm)
-    dur = _first_int(tm, 'duration_ms', default=_first_int(meta, 'duration_ms', default=max(0, int(round((finished_at - started_at) * 1000)))))
+    if _first_int(tm, 'segment_count') > 1:
+        usage = meta.get('usage') if isinstance(meta.get('usage'), dict) else res.get('usage') if isinstance(res.get('usage'), dict) else usage
+    dur = _first_int(tm, 'step_duration_ms', 'duration_ms', default=_first_int(meta, 'duration_ms', default=max(0, int(round((finished_at - started_at) * 1000)))))
     raw_in = _first_int(usage, 'input_tokens', 'prompt_tokens', 'input')
     cached_in = _first_int(usage, 'cached_input_tokens', 'cache_read_input_tokens', 'cached_tokens', 'cache_read_tokens')
     total_in = raw_in + cached_in if 'cache_read_tokens' in usage or raw_in < cached_in else raw_in
+    if 'step_input_tokens' in tm or 'step_cache_read_tokens' in tm:
+        total_in, cached_in = _first_int(tm, 'step_input_tokens') + _first_int(tm, 'step_cache_read_tokens'), _first_int(tm, 'step_cache_read_tokens')
     return {'started_at': float(started_at), 'finished_at': float(finished_at), 'duration_ms': int(dur),
             'input_tokens': total_in,
             'cached_input_tokens': cached_in,
-            'output_tokens': _first_int(usage, 'output_tokens', 'completion_tokens', 'output'),
+            'output_tokens': _first_int(tm, 'step_output_tokens', default=_first_int(usage, 'output_tokens', 'completion_tokens', 'output')),
             'model': str(meta.get('effective_model') or meta.get('model') or res.get('model') or role.get('model') or ''),
             'host': str(meta.get('host') or res.get('host') or role.get('host') or ''),
             'attempt': max(1, _first_int(meta, 'attempt', default=_first_int(res, 'attempt', default=1))),
@@ -214,7 +217,6 @@ def _step_conversation_ids(board, sid, role, bound, team_info, *, is_coordinator
                if isinstance(k, str) and isinstance((t := sessions.get(k)), dict) and t.get('native_session_id'))
     excluded = set() if is_coordinator else {x.strip() for x in (sid, root_native) if isinstance(x, str) and x.strip()}
     return [x for x in ids if isinstance(x, str) and x.strip() and x.strip() not in excluded]
-
 def controlled_step(function):
     @wraps(function)
     def execute(*args, **kwargs):
@@ -407,10 +409,12 @@ def _ensure_dag_nodes(store, run_id, nodes_spec):
         store.add_nodes(run_id, to_add)
 def execute_structured_dag(run_id, nodes_spec, executor_fn, *, workspace_cwd='',
                            enable_cow_parallel_write=True, max_workers=4, cancel_event=None, data_dir=None):
+    nodes_spec = list(nodes_spec or ())
     with closing(_store(data_dir)) as store:
         _ensure_dag_nodes(store, run_id, nodes_spec)
         res = dag_executor.execute_dag(store, run_id, executor_fn, workspace_cwd=workspace_cwd,
-            enable_cow_parallel_write=enable_cow_parallel_write, max_workers=max_workers, cancel_event=cancel_event)
+            enable_cow_parallel_write=enable_cow_parallel_write, max_workers=max_workers, cancel_event=cancel_event,
+            target_node_ids=[spec.node_id if isinstance(spec, TaskNode) else spec['node_id'] for spec in nodes_spec])
         return {'ok': not res.failed_node_ids and (res.integration is None or res.integration.ok), 'run_id': run_id,
                 'completed_node_ids': list(res.completed_node_ids), 'failed_node_ids': list(res.failed_node_ids),
                 'canceled_node_ids': list(res.canceled_node_ids), 'results': dict(res.results), 'integration': res.integration}

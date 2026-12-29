@@ -1400,6 +1400,16 @@ def _is_aiden_timeout_or_abort_reason(reason):
     return bool(_AIDEN_TIMEOUT_OR_ABORT_REASON_RE.search(text))
 
 
+def is_aiden_timeout_error(exc_or_text) -> bool:
+    """Identify transient timeouts without overriding explicit quota exhaustion."""
+    text = str(exc_or_text or "")
+    if _is_aiden_quota_exhaustion_reason(text):
+        return False
+    return bool(getattr(exc_or_text, 'is_timeout', False)
+                or isinstance(exc_or_text, TimeoutError)
+                or _is_aiden_timeout_or_abort_reason(text))
+
+
 def _is_aiden_transient_non_quota_reason(reason):
     text = str(reason or "").strip()
     if not text or _is_aiden_quota_exhaustion_reason(text) or re.search(r"\b429\b", text):
@@ -1489,6 +1499,7 @@ def aiden_model_quota_reset_at(wire_model, *, force=False):
 
 
 _ORIG_AIDEN_MODEL_QUOTA_RESET_AT = aiden_model_quota_reset_at
+_ORIG_AIDEN_MODEL_QUOTA_AVAILABLE_PERCENT = _aiden_model_quota_available_percent
 
 
 def mark_aiden_model_exhausted(
@@ -1507,7 +1518,10 @@ def mark_aiden_model_exhausted(
     resets_at = None
     if wire:
         try:
-            if aiden_model_quota_reset_at is _ORIG_AIDEN_MODEL_QUOTA_RESET_AT:
+            if _aiden_model_quota_available_percent is not _ORIG_AIDEN_MODEL_QUOTA_AVAILABLE_PERCENT:
+                # Respect an injected quota reader instead of bypassing it with live I/O.
+                available_pct = _aiden_model_quota_available_percent(_read_aiden_gw_config(), wire, force=True)
+            elif aiden_model_quota_reset_at is _ORIG_AIDEN_MODEL_QUOTA_RESET_AT:
                 base_url, match = _fetch_aiden_model_quota_row(wire, force=True)
                 if match is not None:
                     available_pct = _extract_aiden_quota_available_pct(match)

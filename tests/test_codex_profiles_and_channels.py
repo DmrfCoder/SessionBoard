@@ -423,3 +423,15 @@ class AidenCooldownEvidenceTests(unittest.TestCase):
         until, source, info = self.mark(0.0, 'upstream timeout', is_timeout=True)
         self.assertEqual((until, source), (29800.0, 'quota_reset'))
         self.assertIn('配额已耗尽', info['reason'])
+
+
+class AidenTimeoutClassificationTests(unittest.TestCase):
+    def test_timeout_signals_and_quota_precedence(self):
+        for error in (bridge_module.BridgeTimeoutError('bridge disconnected'), TimeoutError('read failed'),
+                      'Aiden response timed out after 240s', '响应超过 240 秒，超时'):
+            with self.subTest(error=error):
+                self.assertTrue(bridge_module.is_aiden_timeout_error(error))
+        for error in ('HTTP 503 unavailable', 'daily quota exhausted; timeout after 240s',
+                      bridge_module.BridgeTimeoutError('daily quota exhausted'), '', None):
+            with self.subTest(error=error):
+                self.assertFalse(bridge_module.is_aiden_timeout_error(error))

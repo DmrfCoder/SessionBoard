@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from . import cow_worktree, state_machine
 from .contracts import (
@@ -107,6 +107,7 @@ def _setup_cow_context(
     workspace_cwd: str,
     enable_cow_parallel_write: bool,
     slices_root: Optional[str],
+    target_set: Optional[set[str]] = None,
 ) -> _CowContext:
     ctx = _CowContext()
     if not enable_cow_parallel_write or not workspace_cwd:
@@ -115,6 +116,7 @@ def _setup_cow_context(
     write_nodes = [
         n for n in nodes
         if n.side_effect_class == SideEffectClass.LOCAL_ISOLATED_WRITE and n.status not in _TERMINAL
+        and (target_set is None or n.node_id in target_set)
     ]
     if len(write_nodes) < 2:
         return ctx
@@ -310,7 +312,30 @@ def _cancel_pending_nodes(store, run_id: str, reason: str, canceled_ids: list[st
                 canceled_ids.append(node.node_id)
 
 
-def _maybe_integrate_slices(store, run_id: str, ctx: _CowContext, canceled_ids: list[str]) -> None:
+def _cancel_superseded_pending(store, run_id: str, target_set: set[str]) -> None:
+    """Settle abandoned waves atomically, preserving pending dependency ancestors."""
+    with store.transaction():
+        by_id = {n.node_id: n for n in store.list_nodes(run_id)}
+        pending = {nid: n for nid, n in by_id.items() if n.status == NodeStatus.PENDING}
+        keep_pending = set(target_set)
+        stack = list(target_set)
+        while stack:
+            node = by_id.get(stack.pop())
+            if node is not None:
+                additions = (set(node.deps) & pending.keys()) - keep_pending
+                keep_pending.update(additions)
+                stack.extend(additions)
+        _cancel_pending_nodes(store, run_id, "superseded_by_new_wave", [],
+                              only_ids=pending.keys() - keep_pending)
+
+
+def _record_upstream_cancellations(store, run_id, canceled_ids, target_set):
+    canceled = state_machine.propagate_upstream_failures(store, run_id)
+    _append_unique(canceled_ids, [nid for nid in canceled if target_set is None or nid in target_set])
+
+
+def _maybe_integrate_slices(store, run_id: str, ctx: _CowContext, canceled_ids: list[str],
+                            target_set: Optional[set[str]] = None) -> None:
     if ctx.baseline is None or ctx.merged:
         return
     nodes = store.list_nodes(run_id)
@@ -325,6 +350,7 @@ def _maybe_integrate_slices(store, run_id: str, ctx: _CowContext, canceled_ids: 
         blocked = {
             n.node_id for n in nodes
             if n.status == NodeStatus.PENDING and _write_ancestors(n.node_id, by_id, write_set)
+            and (target_set is None or n.node_id in target_set)
         }
         if blocked:
             _cancel_pending_nodes(store, run_id, "merge_conflict", canceled_ids, only_ids=blocked)
@@ -349,20 +375,22 @@ def _is_interpreter_shutdown_error(exc: BaseException) -> bool:
 
 
 def execute_dag(
-    store,
-    run_id: str,
+    store, run_id: str,
     executor_fn: Optional[Callable[..., Any]] = None,
     *,
     worker_fn: Optional[Callable[..., Any]] = None,
     workspace_cwd: str = "",
     enable_cow_parallel_write: bool = True,
-    max_workers: int = 4,
-    cancel_event=None,
+    max_workers: int = 4, cancel_event=None,
     slices_root: Optional[str] = None,
+    target_node_ids: Optional[Iterable[str]] = None,
 ) -> DagExecutionResult:
     fn = executor_fn if executor_fn is not None else worker_fn
     if not callable(fn):
         raise TypeError("execute_dag requires a callable executor_fn")
+    target_set = None if target_node_ids is None else set(target_node_ids)
+    if target_set is not None:
+        _cancel_superseded_pending(store, run_id, target_set)
     completed_ids: list[str] = []
     failed_ids: list[str] = []
     canceled_ids: list[str] = []
@@ -370,8 +398,7 @@ def execute_dag(
     timeline: list[dict[str, Any]] = []
     inflight: dict[concurrent.futures.Future, tuple[str, float, str]] = {}
     cancel_triggered = False
-
-    ctx = _setup_cow_context(store, run_id, workspace_cwd, enable_cow_parallel_write, slices_root)
+    ctx = _setup_cow_context(store, run_id, workspace_cwd, enable_cow_parallel_write, slices_root, target_set)
     try:
         if sys.is_finalizing():
             raise RuntimeError("cannot schedule new futures after interpreter shutdown")
@@ -379,17 +406,17 @@ def execute_dag(
         wait_on_exit = True
         try:
             while True:
-                _append_unique(canceled_ids, state_machine.propagate_upstream_failures(store, run_id))
+                _record_upstream_cancellations(store, run_id, canceled_ids, target_set)
                 if cancel_event is not None and cancel_event.is_set():
                     cancel_triggered = True
-                    _cancel_pending_nodes(store, run_id, "canceled", canceled_ids)
+                    _cancel_pending_nodes(store, run_id, "canceled", canceled_ids, only_ids=target_set)
                 if not cancel_triggered:
-                    _maybe_integrate_slices(store, run_id, ctx, canceled_ids)
+                    _maybe_integrate_slices(store, run_id, ctx, canceled_ids, target_set)
                     nodes = store.list_nodes(run_id)
                     by_id = {n.node_id: n for n in nodes}
                     running_ids = {nid for nid, _, _ in inflight.values()}
                     for ready in state_machine.select_ready_nodes(store, run_id):
-                        if ready.node_id in running_ids:
+                        if ready.node_id in running_ids or (target_set is not None and ready.node_id not in target_set):
                             continue
                         can_launch, node_cwd = _resolve_node_cwd(ready, by_id, ctx, workspace_cwd)
                         if not can_launch:
@@ -442,17 +469,16 @@ def execute_dag(
                         _append_unique(canceled_ids, [nid])
                     else:
                         failed_ids.append(nid)
-                _append_unique(canceled_ids, state_machine.propagate_upstream_failures(store, run_id))
+                _record_upstream_cancellations(store, run_id, canceled_ids, target_set)
                 state_machine.advance_run(store, run_id)
         finally:
             pool.shutdown(wait=wait_on_exit)
         if not cancel_triggered:
-            _maybe_integrate_slices(store, run_id, ctx, canceled_ids)
+            _maybe_integrate_slices(store, run_id, ctx, canceled_ids, target_set)
         state_machine.advance_run(store, run_id)
         final_run = store.get_run(run_id)
     finally:
         _cleanup_cow_context(ctx)
-
     integration = ctx.integration
     return DagExecutionResult(
         run_status=final_run.status,

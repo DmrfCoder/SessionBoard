@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from tatai.core.orchestration.contracts import (
     DeliveryState,
@@ -30,6 +31,7 @@ from tatai.core.orchestration.cow_worktree import (
     spawn_isolated_slice,
 )
 from tatai.core.orchestration.dag_executor import DagExecutionResult, execute_dag
+from tatai.core.orchestration import runtime_bridge
 from tatai.core.orchestration.state_machine import (
     can_auto_merge_or_deploy,
     propagate_upstream_failures,
@@ -66,6 +68,124 @@ class DagExecutorTests(unittest.TestCase, _GitFixtureMixin):
 
     def _new_run(self, run_id: str = "run-1") -> None:
         self.store.create_run(RunRecord(run_id, "root-1", coordinator_role="lead"))
+
+    def test_new_wave_settles_old_orphans_before_cow_and_keeps_terminal_nodes(self):
+        self._new_run("waves")
+        self.store.add_nodes("waves", [
+            TaskNode("old", side_effect_class=SideEffectClass.LOCAL_ISOLATED_WRITE),
+            TaskNode("old-child", deps=["old"]),
+            TaskNode("done", status=NodeStatus.COMPLETED,
+                     receipt=StepReceipt("done", status=NodeStatus.COMPLETED, summary="preserved")),
+            TaskNode("running", status=NodeStatus.RUNNING),
+            TaskNode("new", deps=["done"]), TaskNode("new-child", deps=["new"]),
+        ])
+        executed = []
+
+        def runner(node, cwd=""):
+            executed.append(node.node_id)
+            return {"status": {"new": "completed", "new-child": "completed"}[node.node_id]}
+
+        from tatai.core.orchestration import dag_executor
+        original_setup = dag_executor._setup_cow_context
+
+        def setup(*args):
+            self.assertEqual(self.store.get_node("old").status, NodeStatus.CANCELED)
+            return original_setup(*args)
+
+        with patch.object(dag_executor, "_setup_cow_context", side_effect=setup):
+            result = execute_dag(self.store, "waves", runner, target_node_ids=iter(["new", "new-child"]))
+        self.assertEqual(executed, ["new", "new-child"])
+        self.assertEqual(result.failed_node_ids, [])
+        self.assertEqual(result.canceled_node_ids, [])
+        for nid in ("old", "old-child"):
+            node = self.store.get_node(nid)
+            self.assertEqual(node.status, NodeStatus.CANCELED)
+            self.assertEqual(node.error, "superseded_by_new_wave")
+            self.assertEqual(node.receipt.summary, "superseded_by_new_wave")
+            self.assertEqual(node.receipt.status, NodeStatus.CANCELED)
+        events = [e for e in self.store.list_events("waves") if e.event_kind == "node_canceled"]
+        self.assertEqual({e.node_id for e in events}, {"old", "old-child"})
+        self.assertTrue(all(e.payload == {"reason": "superseded_by_new_wave"} for e in events))
+        self.assertEqual(self.store.get_node("running").status, NodeStatus.RUNNING)
+        self.assertEqual(self.store.get_node("done").receipt.summary, "preserved")
+
+    def test_target_wave_preserves_transitive_pending_dependencies_without_launching_them(self):
+        self._new_run("deps")
+        self.store.add_nodes("deps", [TaskNode("ancestor"), TaskNode("parent", deps=["ancestor"]),
+                                     TaskNode("target", deps=["parent"]), TaskNode("orphan")])
+        runner = unittest.mock.Mock()
+        result = execute_dag(self.store, "deps", runner, target_node_ids=["target"])
+        runner.assert_not_called()
+        for nid in ("ancestor", "parent", "target"):
+            self.assertEqual(self.store.get_node(nid).status, NodeStatus.PENDING)
+        self.assertEqual(self.store.get_node("orphan").status, NodeStatus.CANCELED)
+        self.assertEqual(result.canceled_node_ids, [])
+
+    def test_cancel_event_only_cancels_target_not_pending_ancestors(self):
+        self._new_run("wave-cancel")
+        self.store.add_nodes("wave-cancel", [TaskNode("parent"), TaskNode("target", deps=["parent"])])
+        cancel = threading.Event()
+        cancel.set()
+        result = execute_dag(self.store, "wave-cancel", lambda n: self.fail("must not launch"),
+                             target_node_ids=["target"], cancel_event=cancel)
+        self.assertEqual(result.canceled_node_ids, ["target"])
+        self.assertEqual(self.store.get_node("parent").status, NodeStatus.PENDING)
+
+    def test_structured_bridge_passes_wave_ids_and_preserves_completed_nodes(self):
+        self._new_run("structured")
+        self.store.add_nodes("structured", [TaskNode("old"), TaskNode("old-child", deps=["old"]),
+                                            TaskNode("done", status=NodeStatus.COMPLETED)])
+        called = []
+
+        def runner(node):
+            called.append(node.node_id)
+            return {"status": {"new": "completed", "join": "completed"}[node.node_id]}
+
+        with patch.object(runtime_bridge, "_db_path", return_value=self.root / "orch.sqlite3"):
+            result = runtime_bridge.execute_structured_dag(
+                "structured", iter([TaskNode("new", deps=["done"]), {"node_id": "join", "deps": ["new"]}]),
+                runner, data_dir=self.root)
+        self.assertTrue(result["ok"])
+        self.assertEqual(called, ["new", "join"])
+        self.assertEqual(result["canceled_node_ids"], [])
+        self.assertEqual(self.store.get_node("old-child").error, "superseded_by_new_wave")
+        self.assertEqual(self.store.get_node("done").status, NodeStatus.COMPLETED)
+
+    def test_none_target_preserves_legacy_all_node_execution(self):
+        self._new_run("legacy-wave")
+        self.store.add_nodes("legacy-wave", [TaskNode("old"), TaskNode("new")])
+        result = execute_dag(self.store, "legacy-wave", lambda n: {"status": "completed"}, target_node_ids=None)
+        self.assertEqual(set(result.completed_node_ids), {"old", "new"})
+        self.assertEqual(self.store.list_events("legacy-wave"), [])
+
+    def test_cow_setup_ignores_protected_writer_outside_target(self):
+        self._new_run("cow-filter")
+        self.store.add_nodes("cow-filter", [
+            TaskNode("parent", side_effect_class=SideEffectClass.LOCAL_ISOLATED_WRITE),
+            TaskNode("target", deps=["parent"], side_effect_class=SideEffectClass.LOCAL_ISOLATED_WRITE)])
+        with patch("tatai.core.orchestration.dag_executor.cow_worktree.plan_write_execution") as plan:
+            execute_dag(self.store, "cow-filter", lambda n: self.fail("must not launch"),
+                        workspace_cwd=str(self.root), target_node_ids=["target"])
+        plan.assert_not_called()
+        self.assertEqual(self.store.get_node("parent").status, NodeStatus.PENDING)
+
+    def test_merge_conflict_only_cancels_target_descendants(self):
+        repo = self._init_repo(self.root)
+        self._new_run("merge-filter")
+        self.store.add_nodes("merge-filter", [
+            TaskNode("A", side_effect_class=SideEffectClass.LOCAL_ISOLATED_WRITE),
+            TaskNode("B", side_effect_class=SideEffectClass.LOCAL_ISOLATED_WRITE),
+            TaskNode("protected", deps=["A"]), TaskNode("join", deps=["protected", "B"])])
+
+        def runner(node, cwd=""):
+            (Path(cwd) / "shared.txt").write_text(node.node_id)
+            return {"status": "completed"}
+
+        result = execute_dag(self.store, "merge-filter", runner, workspace_cwd=str(repo),
+                             target_node_ids=["A", "B", "join"])
+        self.assertEqual(result.conflicts, ["shared.txt"])
+        self.assertEqual(result.canceled_node_ids, ["join"])
+        self.assertEqual(self.store.get_node("protected").status, NodeStatus.PENDING)
 
     def test_streaming_non_blocking_fast_branch_completes_before_slow_branch(self):
         self._new_run("stream")

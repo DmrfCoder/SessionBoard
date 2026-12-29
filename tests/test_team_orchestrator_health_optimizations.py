@@ -3140,3 +3140,251 @@ class ReadonlyCoordinatorEffortTests(_IsolatedHealthTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class AidenTransientTimeoutTests(_IsolatedHealthTestCase):
+    SOL = 'aiden_gw/gpt-6.1-sol'
+    AIU = 'aiden_gw/aiu-gpt-6.1-sol'
+
+    def run_step(self, outcomes, *, primary_available=False, progress='clean', explicit=True, cooldown_source='reason_quota'):
+        sid = 'aiden-timeout-isolated'
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        role = dict(next(r for r in cfg['roles'] if r['id'] == '2-1'),
+                    host='codex', harness='cli', model=self.SOL, model_provider='aiden_gw',
+                    fallback_channels=[{'host': 'codex', 'harness': 'cli', 'model': self.AIU,
+                                        'model_provider': 'aiden_gw'},
+                                       {'host': 'codex', 'harness': 'cli', 'model': 'gpt-6.2-sol'}])
+        if not explicit:
+            role['fallback_channels'] = []
+        teams.enable_team_session(sid, cfg, virtual_root=True)
+        calls, ledger = [], []
+        def available(model, **kwargs):
+            ok = (model == self.SOL and primary_available) or model == self.AIU
+            return dict(available=ok, model=model, reason='available' if ok else 'low_quota')
+        def execute(board, root, config, target, instruction, **kwargs):
+            calls.append((target['model'], kwargs))
+            outcome = outcomes[len(calls) - 1]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+        def route(**kwargs):
+            if self.AIU not in kwargs.get('exclude_models', ()):
+                return dict(model=self.AIU, provider='aiden_gw', tier='aiden_fallback', reason='available')
+            return dict(model='gpt-6.2-sol', provider='', tier='official', reason='all_exhausted')
+        with patch.object(app_server_bridge, 'resolve_aiden_model_availability', side_effect=available), \
+             patch.object(app_server_bridge, 'resolve_aiden_61_route', side_effect=route), \
+             patch.object(app_server_bridge, 'record_aiden_recovery'), \
+             patch.object(app_server_bridge, 'mark_aiden_model_cooldown') as cooldown, \
+             patch.object(app_server_bridge, 'mark_aiden_model_exhausted', return_value=(1234, cooldown_source)) as exhausted, \
+             patch.object(team_orchestrator, '_mark_session_aiden_degraded') as degraded, \
+             patch.object(team_orchestrator, '_classify_company_fallback_progress', return_value={'state': progress}), \
+             patch.object(team_orchestrator, '_execute_role_step_once', side_effect=execute), \
+             patch.object(teams, 'append_ledger_entry', side_effect=lambda *a, **kw: ledger.append(kw.get('meta', {}))):
+            try:
+                result = team_orchestrator._execute_role_step(self.board, sid, cfg, role, '完成本步',
+                                                              resume_attach={'worker_sid': 'old'})
+                error = None
+            except (RuntimeError, app_server_bridge.BridgeError, team_orchestrator._HarnessUnavailablePause) as exc:
+                result, error = None, exc
+            evidence = dict(cooldown=cooldown.call_count, exhausted=exhausted.call_count,
+                            degraded=list(degraded.call_args_list), ledger=ledger)
+        evidence['state'] = (teams.get_team_session(sid) or {}).get('state') or {}
+        return result, error, calls, evidence
+
+    def timeout(self):
+        return app_server_bridge.BridgeTimeoutError('Aiden response timed out after 240s')
+
+    def test_aiu_timeout_clean_retry_never_uses_official_or_sticky_state(self):
+        result, error, calls, evidence = self.run_step([self.timeout(), {'clean_reply': 'ok'}])
+        self.assertIsNone(error)
+        self.assertEqual(result['clean_reply'], 'ok')
+        self.assertEqual([model for model, _ in calls], [self.AIU, self.AIU])
+        self.assertEqual(calls[1][1]['force_rotate_reason'], 'aiden_timeout_retry')
+        self.assertIsNone(calls[1][1]['resume_attach'])
+        self.assertIsNone(calls[1][1]['codex_options'])
+        self.assertEqual((evidence['cooldown'], evidence['exhausted'], evidence['degraded']), (0, 0, []))
+        self.assertFalse(any(item['session_sticky_degraded'] for item in evidence['ledger']))
+        self.assertNotIn('aiden_codex', evidence['state'].get('aiden_degraded_channels', []))
+
+    def test_runtime_quota_then_aiu_timeout_only_retries_aiu(self):
+        _, error, calls, evidence = self.run_step([
+            app_server_bridge.BridgeError('daily quota exhausted'), self.timeout(), {'clean_reply': 'ok'}],
+            primary_available=True)
+        self.assertIsNone(error)
+        self.assertEqual([model for model, _ in calls], [self.SOL, self.AIU, self.AIU])
+        self.assertEqual(evidence['exhausted'], 1)
+        self.assertEqual(evidence['cooldown'], 0)
+        self.assertFalse(any(c.kwargs.get('channel') == 'aiden_codex' or c.kwargs.get('model') == self.AIU
+                             for c in evidence['degraded']))
+        self.assertFalse(evidence['ledger'][-1]['session_sticky_degraded'])
+
+    def test_runtime_short_cooldown_never_marks_the_session(self):
+        _, error, calls, evidence = self.run_step([
+            app_server_bridge.BridgeError('HTTP 503 unavailable'),
+            app_server_bridge.BridgeError('HTTP 503 unavailable'), {'clean_reply': 'ok'}],
+            primary_available=True, cooldown_source='transient_ttl')
+        self.assertIsNone(error)
+        self.assertEqual([model for model, _ in calls], [self.SOL, self.AIU, 'gpt-6.2-sol'])
+        self.assertEqual(evidence['exhausted'], 2)
+        self.assertEqual(evidence['degraded'], [])
+        self.assertFalse(any(item['session_sticky_degraded'] for item in evidence['ledger']))
+
+    def test_repeated_timeout_or_side_effect_fails_without_official_leak(self):
+        for progress, expected_count in (('clean', 2), ('verified_resume', 1), ('ambiguous_external_write', 1)):
+            with self.subTest(progress=progress):
+                _, error, calls, evidence = self.run_step([self.timeout(), self.timeout()], progress=progress)
+                self.assertIsNotNone(error)
+                self.assertEqual([model for model, _ in calls], [self.AIU] * expected_count)
+                self.assertEqual((evidence['cooldown'], evidence['exhausted'], evidence['degraded']), (0, 0, []))
+                self.assertNotIn('aiden_codex', evidence['state'].get('aiden_degraded_channels', []))
+
+    def test_primary_timeout_switches_only_this_step_to_aiu(self):
+        for explicit in (True, False):
+            with self.subTest(explicit=explicit):
+                result, error, calls, evidence = self.run_step([self.timeout(), {'clean_reply': 'ok'}],
+                                                             primary_available=True, explicit=explicit)
+                self.assertIsNone(error)
+                self.assertEqual([model for model, _ in calls], [self.SOL, self.AIU])
+                self.assertEqual((evidence['cooldown'], evidence['exhausted'], evidence['degraded']), (0, 0, []))
+                self.assertFalse(evidence['ledger'][0]['session_sticky_degraded'])
+
+    def test_real_quota_exhaustion_still_falls_back(self):
+        _, error, calls, evidence = self.run_step(
+            [app_server_bridge.BridgeError('daily quota exhausted'), {'clean_reply': 'ok'}], primary_available=True)
+        self.assertIsNone(error)
+        self.assertEqual([model for model, _ in calls], [self.SOL, self.AIU])
+        self.assertEqual(evidence['exhausted'], 1)
+        self.assertTrue(evidence['degraded'])
+        self.assertFalse(any(c.kwargs.get('channel') == 'aiden_codex' for c in evidence['degraded']))
+
+    def test_transient_non_timeout_does_not_lock_session_channel(self):
+        with patch.object(app_server_bridge, 'mark_aiden_model_exhausted', return_value=(1234, 'transient_ttl')):
+            # Explicit resolution must not turn a transient exclusion into a sticky channel lock.
+            targets = teams.role_company_channel_targets(dict(id='2-1', host='codex', model=self.SOL,
+                model_provider='aiden_gw', fallback_channels=[{'host': 'codex', 'model': 'gpt-6.2-sol'}]))
+            with patch.object(team_orchestrator, '_get_session_aiden_degradation', return_value=(set(), {self.SOL})), \
+                 patch.object(app_server_bridge, 'resolve_aiden_model_availability',
+                              return_value={'available': False, 'reason': 'excluded'}), \
+                 patch.object(team_orchestrator, '_mark_session_aiden_degraded') as mark:
+                team_orchestrator._resolve_explicit_aiden_role('isolated', {'id': '2-1'}, targets)
+                mark.assert_not_called()
+
+
+class CoordinatorMetricCopyTests(unittest.TestCase):
+    def test_merge_keeps_single_step_fields_and_original_dictionaries(self):
+        old_step = dict(duration_ms=20, tokens=21, input_tokens=22, output_tokens=23, cache_read_tokens=24)
+        old_meta = {'turn_metrics': old_step, 'other': 'kept'}
+        result = {'reply_meta': old_meta}
+        accumulated = dict(duration_ms=200, tokens=210, input_tokens=220, output_tokens=230,
+                           cache_read_tokens=240, segment_count=2)
+        team_orchestrator._merge_coordinator_metrics(result, accumulated)
+        team_orchestrator._merge_coordinator_metrics(result, accumulated)
+        self.assertIsNot(result['reply_meta'], old_meta)
+        self.assertIsNot(result['reply_meta']['turn_metrics'], old_step)
+        self.assertEqual(old_meta, {'turn_metrics': old_step, 'other': 'kept'})
+        for key, value in old_step.items():
+            self.assertEqual(result['reply_meta']['turn_metrics']['step_' + key], value)
+            self.assertEqual(result['reply_meta']['turn_metrics'][key], accumulated[key])
+
+
+class DeferredDispatchCleanupTests(_IsolatedHealthTestCase):
+    def test_design_gate_keeps_queued_readonly_node_and_cancels_unqueued_successor(self):
+        sid = 'design-readonly-dependency'
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        teams.enable_team_session(sid, cfg, virtual_root=True)
+        self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity',
+                                   'cwd': str(self.workspace), 'status': 'running'}
+        role = next(r for r in cfg['roles'] if r['id'] == '3-1')
+        seq = teams.append_ledger_entry(sid, 'user', '先确认方案')
+        original = team_orchestrator._execute_role_step
+        canceled, executed = [], []
+        coordinator_calls = 0
+
+        def cancel(run_id, node_ids, *, reason):
+            self.assertEqual(run_id, 'design-readonly-run')
+            self.assertEqual(reason, 'design_gate_pending')
+            canceled.extend(node_ids)
+            return node_ids
+
+        def step(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if result.get('delegations'):
+                read, write = result['delegations']
+                read = (dict(read[0], _orch_node_id='ready-readonly'), *read[1:])
+                write = (dict(write[0], _orch_node_id='waiting-write'), *write[1:])
+                result.update(delegations=[read], has_dependencies=True,
+                    orchestration_run_id='design-readonly-run', dag_nodes=[
+                        dict(node_id='ready-readonly', delegation=read, ready=True,
+                             depends_on=[], task_id='read-task'),
+                        dict(node_id='waiting-write', delegation=write, ready=False,
+                             depends_on=['ready-readonly'], task_id='write-task')])
+            return result
+
+        def worker(r, prompt, instruction):
+            nonlocal coordinator_calls
+            if r['id'] == '3-1':
+                coordinator_calls += 1
+                if coordinator_calls == 1:
+                    return ('<tower-delegate to="1-2" mode="research">只读查清接口</tower-delegate>\n'
+                            '<tower-delegate to="2-1" mode="code">修改实现</tower-delegate>', 'design-lead')
+                return '只读方案已完成，等待确认后实施。', 'design-lead'
+            self.assertEqual(r['_orch_node_id'], 'ready-readonly')
+            self.assertNotIn('ready-readonly', canceled)
+            executed.append(r['_orch_node_id'])
+            return '只读接口查证完成，无文件改动。', 'design-readonly-worker'
+
+        with patch.object(team_orchestrator, '_execute_role_step', side_effect=step), \
+             patch.object(team_orchestrator.runtime_bridge, 'cancel_dispatch_nodes', side_effect=cancel), \
+             patch.object(team_orchestrator.runtime_bridge, 'execute_structured_dag') as dag:
+            team_orchestrator._run_dynamic_flow(
+                self.board, sid, cfg, role, '先确认方案', user_goal='先确认方案', turn_start_seq=seq,
+                design_gate_state={'design_confirmation_required': True, 'design_confirmed': False,
+                                   'design_gate_reason': 'explicit_confirm_design'}, worker_executor=worker)
+        dag.assert_not_called()
+        self.assertEqual(executed, ['ready-readonly'])
+        self.assertEqual(canceled, ['waiting-write'])
+
+    def test_keeps_waiting_dependencies_and_cancels_only_discarded_branches(self):
+        kept = ({'_orch_node_id': 'kept'},)
+        dropped = ({'_orch_node_id': 'dropped'},)
+        nodes = [dict(node_id='kept', ready=True, depends_on=[]),
+                 dict(node_id='waiting', ready=False, depends_on=['kept']),
+                 dict(node_id='dropped', ready=True, depends_on=[]),
+                 dict(node_id='descendant', ready=False, depends_on=['dropped'])]
+        with patch.object(team_orchestrator.runtime_bridge, 'cancel_dispatch_nodes') as cancel:
+            clean_nodes, clean_orders = team_orchestrator._prune_discarded_dag_dispatch('run', nodes, [kept, dropped])
+            self.assertEqual(clean_nodes, nodes)
+            cancel.assert_not_called()
+            clean_nodes, clean_orders = team_orchestrator._prune_discarded_dag_dispatch('run', nodes, [kept])
+            self.assertEqual([n['node_id'] for n in clean_nodes], ['kept', 'waiting'])
+            self.assertEqual(clean_orders, [kept])
+            self.assertEqual(set(cancel.call_args.args[1]), {'dropped', 'descendant'})
+            self.assertEqual(cancel.call_args.kwargs['reason'], 'dispatch_discarded')
+
+    def test_design_gate_cancels_structured_nodes_before_pausing(self):
+        sid = 'deferred-dag-cleanup'
+        cfg = teams.validate_team_config(teams.tiered_dev_preset())
+        teams.enable_team_session(sid, cfg, virtual_root=True)
+        self.board.sessions[sid] = {'session_id': sid, 'provider': 'antigravity',
+                                   'cwd': str(self.workspace), 'status': 'running'}
+        role = next(r for r in cfg['roles'] if r['id'] == '3-1')
+        seq = teams.append_ledger_entry(sid, 'user', '先确认方案')
+        original = team_orchestrator._execute_role_step
+        def step(*args, **kwargs):
+            result = original(*args, **kwargs)
+            item = result['delegations'][0]
+            item = (dict(item[0], _orch_node_id='pending-design-node'), *item[1:])
+            result.update(delegations=[item], has_dependencies=True, orchestration_run_id='design-run',
+                          dag_nodes=[dict(node_id='pending-design-node', delegation=item,
+                                          depends_on=[], task_id='design-task')])
+            return result
+        with patch.object(team_orchestrator, '_execute_role_step', side_effect=step), \
+             patch.object(team_orchestrator.runtime_bridge, 'cancel_dispatch_nodes') as cancel:
+            status = team_orchestrator._run_dynamic_flow(
+                self.board, sid, cfg, role, '先确认方案', user_goal='先确认方案', turn_start_seq=seq,
+                design_gate_state={'design_confirmation_required': True, 'design_confirmed': False,
+                                   'design_gate_reason': 'explicit_confirm_design'},
+                worker_executor=lambda r, p, i: ('<tower-delegate to="2-1" mode="code">修改实现</tower-delegate>',
+                                                'design-coordinator-worker'))
+        self.assertEqual(status, 'paused_checkpoint')
+        cancel.assert_any_call('design-run', ['pending-design-node'], reason='design_gate_pending')
